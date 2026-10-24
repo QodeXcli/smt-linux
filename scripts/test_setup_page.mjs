@@ -122,7 +122,7 @@ report('3 teachBoardOrigin stores the datum id the origin was taken against',
   const stored = tbo.indexOf('boardOrigin = { x:');
   const hook = tbo.indexOf('setupRefresh();');
   const earlyReturns = [...tbo.matchAll(/return;/g)].map(m => m.index);
-  report('3 teachBoardOrigin reads the checklist again after it stores the origin (F5: the board stage reads it)',
+  report('3 teachBoardOrigin reads the checklist again after it stores the page origin (F5: that read is of the SAVED job file, so it shows the saved origin, not the new one; section F5 below)',
     stored > 0 && hook > stored && earlyReturns.every(r => r < stored), `stored ${stored}, hook ${hook}, returns ${earlyReturns}`);
 }
 
@@ -312,5 +312,44 @@ report('6 a good answer after a failed one clears the error line', dom.getElemen
 const map = run('SETUP_STATES');
 report('5 the state map has exactly the five states of docs/SETUP-STATUS.md',
   Object.keys(map).sort().join(',') === 'done,missing,not_built,not_sensed,partial');
+
+// ============================== F5. a page origin that is not saved is not what the card reports ==============================
+// teachBoardOrigin (the page's own function, run here as it is written) stores the origin in the page's memory and reads the card again.
+// The card's board origin stage reads the SAVED job file (the server holds no page origin), so until a job save the card keeps reporting
+// the saved origin, with the sentence that says so. Nothing is sent but that GET.
+{
+  const savedSentence = 'این همان مبدأی است که در فایل کار ذخیره شده؛ مبدأ تازه‌ای که روی صفحه ثبت شود، تا کار ذخیره نشود اینجا دیده نمی‌شود.';
+  report('3 the server writes the saved-file sentence the card is checked for (the board origin stage)', serverText.includes(savedSentence));
+  run(`let machineState = { datum_set: true, datum_id: 'd2', x: 512, y: 37.5 };
+    let boardOrigin = { x: 100.5, y: 200.25, datum_id: 'd2' };
+    let components = [];
+    function confirm() { return true; }
+    function alert() {}
+    function logAction() {}
+    function clearFidResult() {}
+    function refreshPlacement() {}
+    function switchHomeOn() { return false; }`);
+  vm.runInContext(bodyOf('teachBoardOrigin'), ctx, { filename: 'teach-origin.js' });
+  // The server's answer for the saved job: the origin in job.json (100.5, 200.25), with the sentence the server writes for it.
+  const savedAnswer = { stages: [{ id: 'board_origin', group: 'board', title: 'مبدأ برد', state: 'done',
+    detail: 'مبدأ برد ثبت شده: X ۱۰۰.۵، Y ۲۰۰.۲۵ mm؛ با مرجع فعلی گانتری ثبت شده است. ' + savedSentence, action: '' }],
+    summary: { total: 1 }, generated_at: '2026-10-24T00:00:00Z' };
+  const teachDom = makeDom();
+  ctx.document = teachDom;
+  responder = ok(savedAnswer);
+  const callsBeforeTeach = fetchLog.length;
+  run('teachBoardOrigin()');
+  await flush();
+  const newOrigin = run('boardOrigin');
+  const sinceTeach = fetchLog.slice(callsBeforeTeach);
+  report('3 the teach stores the new origin in the page (its own value is not reverted)', newOrigin.x === 512 && newOrigin.y === 37.5, JSON.stringify(newOrigin));
+  report('3 the teach reads the checklist once, and saves nothing (no job save request)',
+    sinceTeach.length === 1 && sinceTeach[0].path === '/api/setup/status' && sinceTeach[0].method === 'GET', JSON.stringify(sinceTeach));
+  const cardList = teachDom.getElementById('setupList').innerHTML;
+  report('F5 a changed page origin without a save: the card reports the SAVED origin (X 100.5, Y 200.25), not the new one (512, 37.5)',
+    cardList.includes('X ۱۰۰.۵') && cardList.includes('Y ۲۰۰.۲۵') && !cardList.includes('۵۱۲'), cardList.slice(0, 200));
+  report('F5 ... and the card says the origin is the one saved in the job file, and that a new one shows only after a job save',
+    cardList.includes(savedSentence));
+}
 
 done();

@@ -117,5 +117,22 @@ $prodLogFile = $bak
 Check (-not $res.ok -and [string]$res.error -match 'No production log file') "Add-ProductionRecord: with no log file set it writes nothing and says so"
 Check ($script:journal.Count -eq 0) "Add-ProductionRecord writes no journal event of its own (the store reads production-log.jsonl)"
 
+# --- D2 (docs/SETUP-STATUS.md, 2026-10-24): the POST route cannot write the air-run ledger (air-runs.jsonl). Only the cycle executor's
+# completion of an air run writes that file (Write-AirRunLedger, from Complete-Run). A posted record that claims to be an air run, or to have
+# come from the server, is a route test (or production) like any other record, and the ledger is left exactly as it was.
+Check (-not ($recordBody -match 'airRunsFile|AirRunLedger|air-runs') -and -not ($defs -match 'airRunsFile|AirRunLedger|air-runs')) "the production route's body and Add-ProductionRecord name no air-run ledger (no path, no writer)"
+$airRunsFile = Join-Path $dir "air-runs.jsonl"
+Check (-not (Test-Path -LiteralPath $airRunsFile)) "fixture: there is no air-run ledger in the folder"
+$cBefore = Get-ProductionCounters
+$r = Invoke-Body $recordBody '{"kind":"air","mode":"air","source":"server","run_uid":"posted-air-1","boards":1,"placements":2}'
+Check ($r.success -and [int]$r.counters.route_test.panels -eq ([int]$cBefore.route_test.panels + 1) -and [int]$r.counters.production.panels -eq [int]$cBefore.production.panels) "POST /api/production/record accepts a record that claims kind air and source server, and counts it as one route test (never as production)"
+Check (-not (Test-Path -LiteralPath $airRunsFile)) "a posted record claiming kind air and source server does not create the air-run ledger"
+$ledgerText = '{"version":1,"run_uid":"exec-1","mode":"air","outcome":"complete"}' + "`n"
+[System.IO.File]::WriteAllText($airRunsFile, $ledgerText, (New-Object System.Text.UTF8Encoding($false)))
+$r2 = Invoke-Body $recordBody '{"kind":"production","mode":"air","source":"server","run_uid":"posted-air-2","boards":1,"placements":2}'
+Check ($r2.success -and [System.IO.File]::ReadAllText($airRunsFile) -ceq $ledgerText) "with a ledger line already there, posted records that claim to be air runs or server records leave the ledger byte for byte as it was"
+$r3 = Invoke-Body $recordBody '{"kind":"route_test","mode":"air","source":"server","run_uid":"exec-1","boards":1,"placements":2}'
+Check ($r3.success -and [System.IO.File]::ReadAllText($airRunsFile) -ceq $ledgerText -and @(([System.IO.File]::ReadAllLines($airRunsFile)) | Where-Object { $_.Trim() }).Count -eq 1) "a posted record that repeats the executor's run id adds no ledger line either: the ledger keeps one line"
+
 Remove-Item -Recurse -Force $dir
 if ($fails) { "$fails FAILED"; exit 1 } else { "ALL PASS" }

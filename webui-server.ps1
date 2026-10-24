@@ -30,6 +30,9 @@ $jobFile = Join-Path $scriptDir "job.json"
 # counters can be zeroed for a new job or shift without losing the history.
 $prodLogFile = Join-Path $scriptDir "production-log.jsonl"
 $prodCountFile = Join-Path $scriptDir "production-counters.json"
+# The air-run ledger (docs/SETUP-STATUS.md): one line for each air run that COMPLETED, written only by the cycle executor (Write-AirRunLedger,
+# cycle.ps1) through Add-AirRunLedgerLine. The startup checklist's dry-run stage counts these lines and nothing posted from the page.
+$airRunsFile = Join-Path $scriptDir "air-runs.jsonl"
 $calibFile = Join-Path $scriptDir "nozzle-calibration.json"
 # The production-cycle data (plan step 15, docs/CYCLE-DATA.md): feeders.json and cycle.json beside machine-state.json.
 # Machine data, gitignored, and never written over an unreadable copy (Read-DataFile).
@@ -5013,15 +5016,44 @@ function Add-ProductionRecord($rec) {
     }
 }
 
+# Appends ONE line to air-runs.jsonl, the air-run ledger (docs/SETUP-STATUS.md). Called by the cycle executor's Write-AirRunLedger and by
+# nothing else: the production route calls Add-ProductionRecord, which never reaches this file (test_production_counters.ps1 checks it). If the
+# file ends without a line break (a write that was cut short), a break is written first, so that the new line is a line of its own. Returns
+# @{ ok; error }; a path that is not set writes nothing and says so. Touches only that file. Sends nothing.
+function Add-AirRunLedgerLine([string]$line) {
+    $res = @{ ok = $false; error = "" }
+    try {
+        if ([string]$airRunsFile -eq "") { $res.error = "No air-run ledger file is set"; return $res }
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        $lead = ""
+        if (Test-Path -LiteralPath $airRunsFile) {
+            $fs = [System.IO.File]::Open($airRunsFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            try {
+                if ($fs.Length -gt 0) {
+                    [void]$fs.Seek(-1, [System.IO.SeekOrigin]::End)
+                    if ($fs.ReadByte() -ne 10) { $lead = "`n" }
+                }
+            } finally { $fs.Dispose() }
+        }
+        [System.IO.File]::AppendAllText($airRunsFile, ($lead + $line + "`n"), $utf8)
+        $res.ok = $true
+    } catch {
+        $res.error = "the line was not written: " + (($_.Exception.Message -replace '\s+', ' ').Trim())
+    }
+    return $res
+}
+
 # ---- Production-cycle plan step 13: Z as a labelled belief, and the command-trust holes closed ------------------
 # ---------------------------------------------------------------------------------------------------------------------------------
 # The startup checklist (setup stages, step 1): a READ-ONLY status of every setup and calibration stage, so the operator can see what
 # is done and what is missing (GET /api/setup/status; docs/SETUP-STATUS.md). It reads only the server's memory and the files the server
 # already reads: $machineState, $gantryCfg, $homingCfg, $headCfg, nozzle-calibration.json (Read-CalibFile), feeders.json
-# (Get-FeedersFileState), cycle.json (Get-CycleFileState), job.json (Read-SetupJob) and production-counters.json (Read-SetupRunCounts).
+# (Get-FeedersFileState), cycle.json (Get-CycleFileState), job.json (Read-SetupJob), production-counters.json (Read-SetupRunCounts) and the
+# air-run ledger air-runs.jsonl (Read-SetupAirRuns: the dry run counts its complete lines, and nothing else).
 # It writes nothing, changes no state, sends no UDP and no ZMC command, and takes no busy lock. It is served during a run (the busy
 # allowlist) and during a homing or other wait (Test-StopRequested), as a status poll is. Nothing here reads production-log.jsonl: that
-# file grows without limit, and reading it inside the stop poll would delay a STOP (docs/SETUP-STATUS.md, rule 9).
+# file grows without limit, and reading it inside the stop poll would delay a STOP (docs/SETUP-STATUS.md, rule 9). The ledger is read whole,
+# which is small: one line for each completed air run.
 # A stage is done only on a value that was read and checked: a seed, a placeholder (focus 600), a camera matrix that is incomplete or
 # degenerate, a datum that was not set by the home sensors, or a file that is absent is never done. Where the server holds nothing, the
 # stage says so (not_sensed, not_built) instead of guessing. The head Z stage is never done: the boards acknowledge nothing, so a height
@@ -5168,6 +5200,36 @@ function Read-SetupRunCounts {
     return $out
 }
 
+# air-runs.jsonl as the dry-run stage reads it: how many of its lines are COMPLETE air runs, that is, a line that parses as a JSON object
+# with mode 'air', outcome 'complete' and a run_uid. A torn or foreign line is not counted. Read only, the whole file (one line for each
+# completed air run, so it stays small); a file that is there and cannot be read answers with a problem text and no count. A file that is
+# not there answers exists = false and no count. docs/SETUP-STATUS.md, rule 12.
+function Read-SetupAirRuns {
+    $out = @{ exists = $false; complete = 0; problem = "" }
+    if ([string]$airRunsFile -eq "" -or -not (Test-Path -LiteralPath $airRunsFile)) { return $out }
+    $out.exists = $true
+    $sr = $null
+    try {
+        $sr = New-Object System.IO.StreamReader($airRunsFile, [System.Text.Encoding]::UTF8)
+        while ($true) {
+            $line = $sr.ReadLine()
+            if ($null -eq $line) { break }
+            $t = $line.Trim()
+            if (-not ($t.StartsWith("{") -and $t.EndsWith("}"))) { continue }
+            try {
+                $d = $t | ConvertFrom-Json
+                if ([string]$d.mode -ceq 'air' -and [string]$d.outcome -ceq 'complete' -and [string]$d.run_uid -ne "") { $out.complete = [int]$out.complete + 1 }
+            } catch { }
+        }
+    } catch {
+        $out.complete = 0
+        $out.problem = "air-runs.jsonl is not readable"
+    } finally {
+        if ($null -ne $sr) { try { $sr.Dispose() } catch { } }
+    }
+    return $out
+}
+
 # The stages of the startup checklist, in order, each @{ id; group; title; state; detail; action }. The five states are done, partial,
 # missing, not_sensed and not_built. Every rule is written beside its stage below. Reads only (see the header of this section).
 function Get-SetupStatus {
@@ -5185,6 +5247,9 @@ function Get-SetupStatus {
     $runs = Read-SetupRunCounts
     $runNote = ""
     if ([string]$runs.problem -ne "") { $runNote = Get-SetupFileNote "production-counters.json" }
+    $air = Read-SetupAirRuns
+    $airNote = ""
+    if ([string]$air.problem -ne "") { $airNote = Get-SetupFileNote "air-runs.jsonl" }
     $fs = Get-FeedersFileState
     $feedNote = ""
     if ([string]$fs.problem -ne "") { $feedNote = Get-SetupFileNote "feeders.json" }
@@ -5375,11 +5440,15 @@ function Get-SetupStatus {
     if ($st -ne "done") { $ac = "موقعیت هر فیدر را در زبانهٔ «📦 فیدر و کانوایر» با «ثبت جای فیدر» ثبت کنید." }
     $stages.Add((New-SetupStage "feeders_taught" "feeder" "موقعیت فیدرها (X و Y)" $st $dt $ac)) | Out-Null
 
-    # feeder_depth: pick_depth_mm above 0 and no more than 50 mm, for every required feeder.
+    # feeder_depth: pick_depth_mm above 0 and no more than 50 mm, for every required feeder. Never done (B6): the depth is recorded from the
+    # commanded head height (Invoke-FeederDepth), which is a belief like head Z (B2). So partial when any feeder has a valid depth, missing
+    # when none has, whatever the count.
     $tally = Get-SetupFeederTally $req $feedRecs "depth"
-    $st = Get-SetupCountState $tally.good $tally.total
+    $st = "missing"
+    if ($tally.good -gt 0) { $st = "partial" }
     $dt = $feedNote + $scope + ": " + (Format-SetupNum $tally.good) + " از " + (Format-SetupNum $tally.total) + " فیدر عمق برداشت معتبر دارند؛ عمق باید بیشتر از ۰ و تا ۵۰ mm باشد."
     if ($tally.bad.Count -gt 0) { $dt = $dt + " بدون عمق معتبر: " + (Format-SetupList $tally.bad) + "." }
+    $dt = $dt + " این عمق از ارتفاع باورشدهٔ نازل گرفته شده است، نه از خوانش هد؛ پس این مرحله «انجام شد» نمی‌شود."
     $ac = ""
     if ($st -ne "done") { $ac = "عمق برداشت هر فیدر را در زبانهٔ «📦 فیدر و کانوایر» با «ثبت عمق برداشت» ثبت کنید." }
     $stages.Add((New-SetupStage "feeder_depth" "feeder" "عمق برداشت فیدرها" $st $dt $ac)) | Out-Null
@@ -5416,14 +5485,17 @@ function Get-SetupStatus {
             if ($null -ne $o.datum_id) { $oid = [string]$o.datum_id }
             $cid = [string]$machineState.datum_id
             $here = "مبدأ برد ثبت شده: X " + (Format-SetupNum $o.x) + "، Y " + (Format-SetupNum $o.y) + " mm"
+            # The origin this stage reports is the one SAVED in job.json. A new origin taken on the page (teachBoardOrigin) is in the page's
+            # memory only: it reaches this stage when the job is saved, so the detail says so, in every state that reports an origin.
+            $fromFile = "این همان مبدأی است که در فایل کار ذخیره شده؛ مبدأ تازه‌ای که روی صفحه ثبت شود، تا کار ذخیره نشود اینجا دیده نمی‌شود."
             if ($oid -ne "" -and $cid -ne "" -and $oid -ceq $cid) {
-                $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "done" ($here + "؛ با مرجع فعلی گانتری ثبت شده است.") "")) | Out-Null
+                $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "done" ($here + "؛ با مرجع فعلی گانتری ثبت شده است. " + $fromFile) "")) | Out-Null
             } elseif ($oid -eq "") {
-                $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "partial" ($here + "، ولی بدون شناسهٔ مرجع ذخیره شده است؛ معلوم نیست با مرجع فعلی گانتری یکی است.") $originAction)) | Out-Null
+                $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "partial" ($here + "، ولی بدون شناسهٔ مرجع ذخیره شده است؛ معلوم نیست با مرجع فعلی گانتری یکی است. " + $fromFile) $originAction)) | Out-Null
             } else {
                 $now = "مرجع فعلی گانتری تعیین نشده است."
                 if ($cid -ne "") { $now = "مرجع فعلی گانتری عوض شده است (ریست یا مرجع تازه)." }
-                $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "partial" ($here + "، ولی با مرجع دیگری ثبت شده است؛ " + $now) $originAction)) | Out-Null
+                $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "partial" ($here + "، ولی با مرجع دیگری ثبت شده است؛ " + $now + " " + $fromFile) $originAction)) | Out-Null
             }
         } else {
             $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "missing" "مبدأ برد در کار ذخیره‌شده ثبت نشده است." $originAction)) | Out-Null
@@ -5449,18 +5521,26 @@ function Get-SetupStatus {
 
     # ===== run =====
 
-    # dry_run: never done. The counters hold the route tests since their last zeroing (production-counters.json, route_test panels):
-    # partial when there is at least one, missing when there is none. The record route accepts a posted record with any counts of at least
-    # one, and the server does not yet check that a run was carried out, so a counted record is not proof of a run (docs/SETUP-STATUS.md,
-    # rule 12). The route test the page records is «شروع تست مسیر»; an air run that placed no part is refused by the counter writer.
-    if ($runs.dry -gt 0) {
-        $dt = $runNote + (Format-SetupNum $runs.dry) + " تست مسیر از آخرین صفر شدن شمارنده‌ها ثبت شده است. سرور هنوز بررسی نمی‌کند که این اجراها واقعاً انجام شده‌اند، پس این مرحله «انجام شد» نمی‌شود."
-        $ac = "برای «انجام شد» شدن این مرحله، سرور باید خودش یک اجرای آزمایشی را کامل و ثبت کرده باشد؛ این بررسی هنوز ساخته نشده است. «شروع تست مسیر (دوربین روی هر قطعه)» در زبانهٔ «⚡ اجرای خودکار» فقط تست مسیر را ثبت می‌کند."
+    # dry_run (D3, 2026-10-24): done ONLY from the air-run ledger (air-runs.jsonl): at least one COMPLETE air run that the server wrote itself
+    # when the executor's air run completed (Write-AirRunLedger). A route test posted from the page is never done, whatever it counts: the
+    # counters' route_test panels are partial at most, and their detail says they do not count. An unreadable ledger is not done.
+    # docs/SETUP-STATUS.md, rule 12.
+    $airAction = "یک اجرای هوا را از «⚡ اجرای خودکار» کامل کنید؛ فقط اجراهای کامل‌شدهٔ سرور شمرده می‌شوند"
+    $routeAction = "«شروع تست مسیر (دوربین روی هر قطعه)» در زبانهٔ «⚡ اجرای خودکار» فقط تست مسیر را ثبت می‌کند."
+    if ([string]$air.problem -ne "") {
+        $dt = $airNote + $runNote + "از دفتر اجرای هوا چیزی خوانده نشد، پس این مرحله «انجام شد» حساب نمی‌شود."
+        $ac = "فایل را در پوشهٔ برنامه بررسی کنید؛ سرور آن را دست نمی‌زند."
+        $stages.Add((New-SetupStage "dry_run" "run" "اجرای آزمایشی بدون قطعه" "missing" $dt $ac)) | Out-Null
+    } elseif ($air.complete -gt 0) {
+        $dt = $airNote + "اجرای هوای کامل‌شده روی سرور ثبت شده است: " + (Format-SetupNum $air.complete) + " اجرا. سرور این اجراها را خودش ثبت می‌کند؛ تست‌های ارسال‌شده از صفحه در این شمار نیستند."
+        $stages.Add((New-SetupStage "dry_run" "run" "اجرای آزمایشی بدون قطعه" "done" $dt "")) | Out-Null
+    } elseif ($runs.dry -gt 0) {
+        $dt = $runNote + $airNote + "هیچ اجرای هوای کامل‌شده‌ای روی سرور ثبت نشده است. " + (Format-SetupNum $runs.dry) + " تست مسیر در شمارنده‌ها ثبت شده است؛ این تست‌ها شمرده نمی‌شوند."
+        $ac = $airAction + " " + $routeAction
         $stages.Add((New-SetupStage "dry_run" "run" "اجرای آزمایشی بدون قطعه" "partial" $dt $ac)) | Out-Null
     } else {
-        $dt = $runNote + "از آخرین صفر شدن شمارنده‌ها هیچ تست مسیری ثبت نشده است. این مرحله فعلاً «انجام شد» نمی‌شود: سرور هنوز بررسی نمی‌کند که اجرای آزمایشی واقعاً انجام شده باشد."
-        $ac = "«شروع تست مسیر (دوربین روی هر قطعه)» را در زبانهٔ «⚡ اجرای خودکار» بزنید. برای «انجام شد» شدن این مرحله، سرور باید خودش یک اجرای آزمایشی را کامل و ثبت کرده باشد؛ این ثبت هنوز ساخته نشده است."
-        $stages.Add((New-SetupStage "dry_run" "run" "اجرای آزمایشی بدون قطعه" "missing" $dt $ac)) | Out-Null
+        $dt = $runNote + $airNote + "هیچ اجرای هوای کامل‌شده‌ای روی سرور ثبت نشده است؛ این مرحله فعلاً «انجام شد» نمی‌شود."
+        $stages.Add((New-SetupStage "dry_run" "run" "اجرای آزمایشی بدون قطعه" "missing" $dt $airAction)) | Out-Null
     }
 
     # test_placement: never done, and never partial. The run count is the one the counters hold; the measurement after placement is not

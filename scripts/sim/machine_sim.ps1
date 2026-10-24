@@ -1401,7 +1401,9 @@ function Reset-SimWorld([hashtable]$o = @{}) {
     # The production record a completed run writes (plan step 21: Add-ProductionRecord) goes to the model's own folder.
     $script:prodLogFile = Join-Path $script:simDir "production-log.jsonl"
     $script:prodCountFile = Join-Path $script:simDir "production-counters.json"
-    foreach ($p in @($script:calibFile, $script:feedersFile, $script:cycleFile, $script:runPlanFile, $script:runStateFile, $script:prodLogFile, $script:prodCountFile)) {
+    # The air-run ledger (docs/SETUP-STATUS.md) a completed air run writes: its own file in the model's folder, emptied at every reset.
+    $script:airRunsFile = Join-Path $script:simDir "air-runs.jsonl"
+    foreach ($p in @($script:calibFile, $script:feedersFile, $script:cycleFile, $script:runPlanFile, $script:runStateFile, $script:prodLogFile, $script:prodCountFile, $script:airRunsFile)) {
         foreach ($x in @($p, ($p + ".bak"))) { if (Test-Path -LiteralPath $x) { Remove-Item -LiteralPath $x -Force } }
     }
     $calib = New-SimCalib

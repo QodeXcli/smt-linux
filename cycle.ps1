@@ -2925,7 +2925,13 @@ function Complete-Run($r) {
     $r.current = @{ ref = ""; nozzle = 0; feeder = 0; op = "" }
     $script:runActive = $false
     if ([bool]$r.pick_mode) { Set-RunLowerLampOff $r }
-    Complete-RunEnd $r 'completed'
+    # The air-run ledger line is written in the finally, so a Complete-RunEnd that throws still leaves the line for a run that completed
+    # (the exception then goes on as it did before). Write-AirRunLedger never throws, so the finally cannot replace that exception.
+    try {
+        Complete-RunEnd $r 'completed'
+    } finally {
+        [void](Write-AirRunLedger $r)
+    }
     [void](Write-RunProductionRecord $r)
     [void](Set-RunFirstDone ([string]$r.mode))
 }
@@ -3002,6 +3008,47 @@ function Write-RunProductionRecord($r) {
         $held = [long]0
         if (Test-JournalRate "run.record_write_failed" 60 ([ref]$held)) {
             Write-Journal "state.write_failed" ("The record of run " + [string]$r.uid + " was not added to production-log.jsonl (" + $why + "), so its figures are in the run's own events only.") @{ file = "production-log.jsonl"; error = $why; suppressed = $held } "system"
+        }
+    } catch { }
+    return $false
+}
+
+# The air-run ledger line of a run that COMPLETED (air-runs.jsonl, docs/SETUP-STATUS.md): run id, the wall-clock start and end (UTC, ISO-8601),
+# mode 'air', outcome 'complete', whether the run was taken up after a stop, and the plan's summary counts. There is no server version or
+# build tag in this server to write, so none is written; the line carries its own format version. Pure: reads the run and the clock.
+function New-AirRunLedgerLine($r) {
+    $startMs = [long]$r.started_wall_ms
+    $started = (New-Object System.DateTime 1970, 1, 1, 0, 0, 0, ([System.DateTimeKind]::Utc)).AddMilliseconds([double]$startMs).ToString("o", [System.Globalization.CultureInfo]::InvariantCulture)
+    $rec = [ordered]@{
+        version = 1; run_uid = [string]$r.uid; mode = 'air'; outcome = 'complete'
+        started_at = $started; ended_at = (Get-RunWallIso); resumed = [bool]$r.resumed
+        plan = [ordered]@{ placements = [int]$r.total; placed = [int]$r.done; boards = [int]$r.board_n; batches = [int]$r.batch_count; nozzles = @($r.nozzles).Count }
+    }
+    return ($rec | ConvertTo-Json -Compress -Depth 4)
+}
+
+# Appends the ledger line of an AIR run that completed (Complete-Run calls it, once, in the finally around Complete-RunEnd). Any other mode writes nothing.
+# Best-effort: a line that cannot be built or written is journaled (state.write_failed, once a minute) and the run is completed all the same;
+# no exception leaves this function, so the run loop never sees one. Sends nothing; touches only the ledger and the journal.
+# ⚠ The ledger is a RECORD for the startup checklist, not a safety function: it stops nothing, prevents nothing and proves nothing about the
+# machine. The standing residuals are unchanged: the single-channel E-stop that needs a person; no external device monitoring (EDM); no guard
+# interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a
+# Z height and a vacuum are beliefs; and the effect of 106r on a Z lift is unproven.
+function Write-AirRunLedger($r) {
+    $why = ""
+    try {
+        if ([string]$r.mode -cne 'air') { return $false }
+        $line = New-AirRunLedgerLine $r
+        $res = Add-AirRunLedgerLine $line
+        if ([bool]$res.ok) { return $true }
+        $why = [string]$res.error
+    } catch {
+        $why = (($_.Exception.Message -replace '\s+', ' ').Trim())
+    }
+    try {
+        $held = [long]0
+        if (Test-JournalRate "run.ledger_write_failed" 60 ([ref]$held)) {
+            Write-Journal "state.write_failed" ("The air run " + [string]$r.uid + " completed, but its line was not added to air-runs.jsonl (" + $why + "), so the startup checklist does not count it.") @{ file = "air-runs.jsonl"; error = $why; suppressed = $held } "system"
         }
     } catch { }
     return $false

@@ -14,7 +14,9 @@ which start-up steps the server can see as done, and which it cannot see at all.
   save or after a run ends, so it shows its last read until one of the reads above or «به‌روزرسانی» is made.
 - Tests: `scripts/test_setup_status.ps1` (the server's own functions, the route and the homing-wait branch),
   `scripts/test_setup_page.mjs` (the card), and `scripts/test_run_busy_allowlist.ps1`,
-  `scripts/test_production_counters.ps1` and `scripts/test_run_page.mjs`, which the route goes through.
+  `scripts/test_production_counters.ps1` and `scripts/test_run_page.mjs`, which the route goes through. The air-run
+  ledger's one writer and its one reader are checked in `scripts/test_cycle_sim.ps1` (section 13) and
+  `scripts/test_setup_status.ps1`.
 
 ## What it is not
 
@@ -73,13 +75,13 @@ Seeds never count as done. A calibration file that holds only the factory seed (
 | 10 | `nozzle_runout` | nozzle | Always `partial`. The wobble value is stored in the calibration file (`wobble_um`) when the table is saved, but the checklist does not judge it. |
 | 11 | `nozzle_theta` | nozzle | **not_built.** Zero theta is not written yet. |
 | 12 | `feeders_taught` | feeder | Count of the required feeders with a taught X and Y. Required: the feeders the saved job names, or all 80 when the job names none. Count rule. |
-| 13 | `feeder_depth` | feeder | Count of the required feeders whose pick depth is above 0 and no more than 50 mm (0 < depth ≤ 50). Count rule. |
+| 13 | `feeder_depth` | feeder | **Never done (B6).** `partial` when at least one required feeder has a pick depth above 0 and no more than 50 mm (0 < depth ≤ 50); `missing` when none has. The depth is recorded from the commanded head height, a belief as head Z is, so the stage is capped at `partial` whatever the count. The detail says the depth comes from the believed head height. |
 | 14 | `feeder_kind` | feeder | Count of the required feeders whose kind is `pneumatic`. Count rule. |
 | 15 | `feeder_pitch` | feeder | **not_built.** The tape pitch test is not written yet. |
 | 16 | `feeder_window` | feeder | **not_built.** The pick-window camera check is not written yet. |
-| 17 | `board_origin` | board | `missing` with no saved job (the action asks for the CSV) or when the job holds no origin. With an origin saved: `done` when the origin's datum id equals the datum in force now; `partial` when it differs, when the origin has no datum id, or when no datum is in force. An origin with no components is still a loaded job, and reads as `done` when its datum matches. |
+| 17 | `board_origin` | board | `missing` with no saved job (the action asks for the CSV) or when the job holds no origin. With an origin saved: `done` when the origin's datum id equals the datum in force now; `partial` when it differs, when the origin has no datum id, or when no datum is in force. The stage reads the saved job file (`job.json`) only (rule 14). Every branch that has an origin says in its detail that the origin is the one saved in the job file, and that a new teach shows only after a job save. An origin with no components is still a loaded job, and reads as `done` when its datum matches. |
 | 18 | `fiducials` | board | Optional. Count of the two fiducial marks that are finite. `done` with 2, `partial` with 1, `missing` with none. The detail starts «اختیاری؛». |
-| 19 | `dry_run` | run | **Never done.** `partial` when the production counters hold at least one route test since their last zeroing (`production-counters.json`, the route-test panels); the detail gives the count and says the server does not yet check that the runs were carried out. `missing` when there is none. The action names the page's route test («شروع تست مسیر (دوربین روی هر قطعه)») and says that a server-written run record is needed for this stage to show done; that record is not built. An air run that placed no part is refused by the counter writer (it needs at least one board and one placement), so it is not counted; that is the writer's rule, and it is not changed here. |
+| 19 | `dry_run` | run | **Done only from the air-run ledger** (`air-runs.jsonl`, rule 12). `done` when the ledger holds at least one complete air run: a line with mode `air`, outcome `complete` and a run id, written by the executor when an air run completes. `partial` when the ledger has no such line but the production counters hold a route test since their last zeroing (`production-counters.json`, the route-test panels); the detail says those route tests do not count, and the action asks for one completed air run from «⚡ اجرای خودکار». `missing` when there is neither, and when the ledger is there but cannot be read (the detail says so, and the file is not repaired). A route test posted from the page is never `done`, whatever it counts. The counter writer still refuses a record with no board or no placement; that rule is unchanged. |
 | 20 | `test_placement` | run | **Never done and never partial: `not_built`.** The detail gives the number of production runs since the counters were last zeroed, and says that the measurement after placement is not built. |
 | 21 | `first_run` | run | Counts the three modes (air, pick to reject, production) whose first run is recorded in `cycle.json`. `done` when all three are, `partial` for some, `missing` for none. |
 
@@ -96,6 +98,12 @@ Seeds never count as done. A calibration file that holds only the factory seed (
   checklist names it in a detail so the operator can find it on disk.
 - `production-log.jsonl`: the append-only record of every run. **The checklist does not read it** (rule 9). No
   function the route or the stop poll runs refers to it, and the test checks that.
+- `air-runs.jsonl`: one JSON line for each air run that COMPLETED, written by the cycle executor alone
+  (`Write-AirRunLedger`, called from `Complete-Run`). No route, page, stop path or posted record writes it, and the
+  tests check that. A stopped, refused or faulted run writes no line. The write is best-effort: a failed write is
+  journaled as `state.write_failed` and the run still completes. Line format: `version` 1, `run_uid`, `mode` `air`,
+  `outcome` `complete`, `started_at` and `ended_at` (UTC), `resumed`, and `plan` (`placements`, `placed`, `boards`,
+  `batches`, `nozzles`). The checklist's dry run reads the whole file, which holds one short line per completed run.
 - Camera matrices and the datum come from the server's in-memory state (the values the calibration routes set),
   not from the calibration file.
 
@@ -128,8 +136,9 @@ page never shows it). The test checks both facts.
 4. `fiducials` uses the count rule: one mark is `partial`, not `missing`.
 5. Camera values come from the in-memory state, not the file, because the calibration routes set them there.
 6. The checklist is read after Reset and after the sensor check, as the plan says, and also after the Z zero
-   (`zZeroHere`), the head reset (`zHomeBoardRun`), a feeder change, a job save or load, and a board origin,
-   because those stages read them.
+   (`zZeroHere`), the head reset (`zHomeBoardRun`), a feeder change, a job save or load, and a board origin.
+   The read after a board origin does not change the board origin stage, which reads only the saved job file
+   (rule 14).
 7. The homing and wait branch is a targeted addition to the shared `Test-StopRequested`: it answers this route
    only, for a GET. See the stop-path entry in `docs/SAFETY-RESIDUALS.md` (2026-10-24).
 8. The server's Persian strings break the usual convention (server messages are English and the page
@@ -145,11 +154,17 @@ page never shows it). The test checks both facts.
 11. The board origin is tied to the datum it was taken against (`datum_id`, stored by «📍 ثبت مبدأ برد = مرکز
     دوربین»). After a Reset or a new datum the origin reads `partial`, because the board may have moved relative
     to the gantry's new zero.
-12. **The dry run is never done.** The first spec counted an air run. The record route refuses a run that placed no
-    part, and it accepts a posted record with any counts of at least one, so a counted record is not proof that a
-    run was carried out. The stage shows `partial` for a counted route test, with the server's own check named as
-    not built, and `missing` when there is none. A `done` would need a server-written run record that the server
-    checks.
+12. **The dry run is done only from a server-written record.** The first spec counted an air run, and the record
+    route accepts a posted record with any counts of at least one, so a posted route test is not proof that a run
+    was carried out. The stage reads `air-runs.jsonl`, which only the executor writes, and `done` needs one complete
+    air run in it. A counted route test alone shows `partial`, and its detail says the test does not count. The
+    route test in the page is not a dry run.
+13. **The feeder depth is a belief, so its stage is never done** (B6). The depth is recorded from the commanded
+    head height (`Invoke-FeederDepth`), the same belief as head Z, and the server does not read the head's height.
+    The stage is `partial` at most, and its detail says where the depth comes from.
+14. **The board origin reads the saved job, not the page** (F5). The stage reads `job.json` alone. An origin taken
+    on the page does not reach the server until the job is saved, so the stage cannot see it before then. The card is
+    still read after the teach, and its detail says the origin shown is the one saved in the job file.
 
 ## Standing residuals
 
@@ -169,6 +184,7 @@ These are unchanged and still apply to everything the card shows:
     node scripts/test_setup_page.mjs
     pwsh -NoProfile -File scripts/test_run_busy_allowlist.ps1
     pwsh -NoProfile -File scripts/test_production_counters.ps1
+    pwsh -NoProfile -File scripts/test_cycle_sim.ps1
     node scripts/test_run_page.mjs
 
 `test_setup_status.ps1` loads the server's real functions (`scripts/lib/load_server.ps1`) and runs them against a

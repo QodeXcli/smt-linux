@@ -15,13 +15,18 @@
 #   (E) the placeholder focus 600 is never done; a focus on an uncalibrated nozzle does not count (E-b);
 #   (F) the feeders the job names are the ones counted, or all 80 when it names none;
 #   (G) the run counts come from production-counters.json (the counts since its zeroing), through the server's own Add-ProductionRecord;
-#       the dry run's action names the page's route test and promises no air run (F1); a route test is partial, never done, and a log of
-#       posted records is partial, never done (F3);
+#       a route test is partial, never done, and a log of posted records is partial, never done (F3);
+#   (M) the dry run is DONE only from a complete line of air-runs.jsonl (the air-run ledger, D3): no ledger is partial when posted route tests
+#       exist and missing otherwise; a line that is torn, not an air run, or not complete is not counted; an unreadable ledger is not done;
+#       the server's own dry-run check is the ledger alone (the counters' route tests never make it done);
 #   (H) an unreadable calibration file is refused, not replaced: the file is byte for byte as it was, and its stages are not done;
 #   (I) the route is read-only: the files of the temporary folder are unchanged (hash of each) and $machineState is unchanged, for the
 #       route clause, the homing-wait branch and the function itself; the checklist creates no file when none exists (I11c);
-#   (I4) the feeder depth is done only for 0 < depth <= 50 mm (-5, 0, 0.5, 50, 51, 12.5, none), and at its ceiling for a feeder record held
-#       in memory, which the file loader would refuse (50 done; 50.5 and 51 not done): the stage's own input path, not the loader (F4);
+#   (I4) the feeder depth is never done (B6: it comes from the believed head height): partial for 0 < depth <= 50 mm (0.5, 12.5, 50), missing
+#       for the others (-5, 0, 51, none), and at its ceiling for a feeder record held in memory, which the file loader would refuse (50
+#       partial; 50.5 and 51 missing): the stage's own input path, not the loader (F4);
+#   (I5b) the board origin's detail says the origin is the one saved in the job file, and that a new origin taken on the page shows only after a
+#       job save (F5): a changed page origin with no save is still reported as the saved one, with that sentence;
 #   (I5) the vacuum detail says the server does not read the sensor; the air-pressure detail says the server does not read it;
 #   (I6) every control an action names (in «») is a label the page shows (webui/index.html);
 #   (I7) no English in any title, detail or action of the scenarios, except the units and the labels the page itself uses (mm, px, CAD,
@@ -117,19 +122,32 @@ $cycleFile = Join-Path $dir "cycle.json"
 $jobFile = Join-Path $dir "job.json"
 $prodLogFile = Join-Path $dir "production-log.jsonl"
 $prodCountFile = Join-Path $dir "production-counters.json"
+$airRunsFile = Join-Path $dir "air-runs.jsonl"
 $stateFile = Join-Path $dir "machine-state.json"
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 
 function Clear-TestDir { Get-ChildItem -LiteralPath $dir -Force | Remove-Item -Recurse -Force }
 function Write-TestFile([string]$path, [string]$text) { [System.IO.File]::WriteAllText($path, $text, $utf8) }
 function Write-TestJson([string]$path, $obj) { Write-TestFile $path (($obj | ConvertTo-Json -Depth 12)) }
+function Get-TestBytesText([string]$path) { return [System.IO.File]::ReadAllText($path, $utf8) }
+# The folder's fingerprint: each file's content hash AND its last write time, so a file rewritten with the same bytes still changes it (a
+# read-only check must catch a route that writes the same text back, not only one that changes it).
 function Get-TreeHash {
     $h = [ordered]@{}
     foreach ($f in @(Get-ChildItem -LiteralPath $dir -Recurse -File -Force | Sort-Object FullName)) {
-        $h[$f.FullName.Substring($dir.Length)] = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
+        $h[$f.FullName.Substring($dir.Length)] = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash + '@' + [string]$f.LastWriteTimeUtc.Ticks
     }
     return ($h | ConvertTo-Json -Compress)
 }
+# Self-check of the fingerprint: the same bytes written again change it (after a pause, so a coarse file clock would show the write too).
+$probeSameBytes = Join-Path $dir "probe-same-bytes.txt"
+Write-TestFile $probeSameBytes "same"
+$probeBefore = Get-TreeHash
+Start-Sleep -Milliseconds 1100
+Write-TestFile $probeSameBytes "same"
+$probeAfter = Get-TreeHash
+Remove-Item -LiteralPath $probeSameBytes -Force
+Check ($probeBefore -cne $probeAfter -and $probeBefore -cne (Get-TreeHash)) "(tree hash) a file rewritten with the same bytes changes the folder's fingerprint, so a read-only check sees a write-back too"
 
 # The machine's in-memory state as the server holds it, small: only what the checklist reads plus what the other routes touch.
 # $datumId is the id Set-Datum gives the datum in force (null when none is set).
@@ -228,6 +246,20 @@ function Write-TestProdLog([int]$prod, [int]$route, [int]$air) {
     for ($i = 0; $i -lt $air; $i++) { [void]$lines.Add((@{ kind = "route_test"; mode = "air"; run_uid = "a$i"; boards = 1; placements = 0 } | ConvertTo-Json -Compress)) }
     if ($lines.Count -eq 0) { return }
     [System.IO.File]::WriteAllText($prodLogFile, (($lines -join "`n") + "`n"), $utf8)
+}
+
+# The air-run ledger (air-runs.jsonl): $complete lines of a complete air run (the shape the executor writes), then $torn lines cut short, and
+# nothing at all when both are zero. A line that is not an air run, or not complete, is written by the callers that need one (section M).
+function Write-TestLedger([int]$complete, [int]$torn = 0) {
+    $lines = New-Object System.Collections.ArrayList
+    for ($i = 0; $i -lt $complete; $i++) {
+        $rec = [ordered]@{ version = 1; run_uid = "led$i"; mode = 'air'; outcome = 'complete'; started_at = '2026-10-24T00:00:00.0000000Z'
+            ended_at = '2026-10-24T00:01:00.0000000Z'; resumed = $false; plan = [ordered]@{ placements = 2; placed = 2; boards = 1; batches = 1; nozzles = 2 } }
+        [void]$lines.Add(($rec | ConvertTo-Json -Compress -Depth 4))
+    }
+    for ($i = 0; $i -lt $torn; $i++) { [void]$lines.Add('{"version":1,"run_uid":"torn') }
+    if ($lines.Count -eq 0) { if (Test-Path -LiteralPath $airRunsFile) { Remove-Item -LiteralPath $airRunsFile -Force }; return }
+    [System.IO.File]::WriteAllText($airRunsFile, (($lines -join "`n") + "`n"), $utf8)
 }
 
 # One completed run, written through the server's own writer (Add-ProductionRecord: the log line and the counter file). Returns its result.
@@ -348,14 +380,15 @@ Check ($m.top_link.state -eq 'done') "(C) the top link is done with numeric x an
 Check ($m.nozzle_offsets.state -eq 'done' -and $m.nozzle_offsets.detail -match '^۸ از ۸ نازل') "(C) offsets are done for the fitted nozzles, and the detail reads n of 8"
 Check ($m.nozzle_focus.state -eq 'done') "(C) focus is done when every calibrated nozzle has a measured depth"
 Check ($m.nozzle_runout.state -eq 'partial') "(C) runout stays partial by rule"
-Check ($m.feeders_taught.state -eq 'done' -and $m.feeder_depth.state -eq 'done' -and $m.feeder_kind.state -eq 'done') "(C) all 80 feeders taught, with a depth and a pneumatic kind, are done"
+Check ($m.feeders_taught.state -eq 'done' -and $m.feeder_kind.state -eq 'done') "(C) all 80 feeders taught and all pneumatic are done"
+Check ($m.feeder_depth.state -eq 'partial' -and $m.feeder_depth.detail -match 'از خوانش هد') "(B6) all 80 feeders have a depth, and the depth is still partial, never done: it comes from the believed head height"
 Check ($m.board_origin.state -eq 'done' -and $m.fiducials.state -eq 'done') "(I10) the board origin, taken against the datum in force, and two fiducials are done"
-Check ($m.dry_run.state -eq 'partial') "(F3) a route test in the counters makes the dry run partial, never done: the server does not yet check that the run was carried out"
+Check ($m.dry_run.state -eq 'partial') "(F3) a route test in the counters makes the dry run partial, never done: no complete air run is in the ledger"
 Check ($m.test_placement.state -eq 'not_built' -and $m.test_placement.detail -match '^۱ اجرای تولید') "(I8) a production run counted makes no difference to test placement: not built, the detail gives the count"
 Check ($m.first_run.state -eq 'done') "(C) first runs of all three modes make first run done"
 Check ($m.air_pressure.state -eq 'not_sensed' -and $m.vacuum.state -eq 'not_sensed') "(C) the two sensors that are not wired stay not sensed, even on a full machine"
 $sum = Get-SetupSummary $stages
-Check ($sum.done -eq 12 -and $sum.partial -eq 3 -and $sum.missing -eq 0 -and $sum.not_built -eq 4 -and $sum.not_sensed -eq 2) "(C) full machine counts: 12 done, 3 partial (head Z, runout and dry run), 4 not built (theta, pitch, window, test placement), 2 not sensed, 0 missing (got done $($sum.done), partial $($sum.partial), missing $($sum.missing), not built $($sum.not_built), not sensed $($sum.not_sensed))"
+Check ($sum.done -eq 11 -and $sum.partial -eq 4 -and $sum.missing -eq 0 -and $sum.not_built -eq 4 -and $sum.not_sensed -eq 2) "(C) full machine counts: 11 done, 4 partial (head Z, runout, feeder depth and dry run: no ledger line, so partial), 4 not built (theta, pitch, window, test placement), 2 not sensed, 0 missing (got done $($sum.done), partial $($sum.partial), missing $($sum.missing), not built $($sum.not_built), not sensed $($sum.not_sensed))"
 
 # ======================================================================================================================
 # (B1) the datum: done only when set by the home sensors (exactly switch_home) with the switch method; any other source is partial, and its
@@ -520,7 +553,9 @@ Check ($m.feeders_taught.state -eq 'partial' -and $m.feeders_taught.detail -matc
 Check ($m.feeder_depth.state -eq 'partial' -and $m.feeder_kind.state -eq 'partial' -and $m.feeder_kind.detail -match '۱۰ از ۸۰') "(F) 40 of 80 with a depth, 10 pneumatic: depth partial, kind partial with its count"
 
 # (I4) the feeder depth: done only for 0 < depth <= 50 mm, for every feeder the job names (one feeder each here)
-foreach ($case in @(@(-5, 'missing'), @(0, 'missing'), @(0.5, 'done'), @(12.5, 'done'), @(50, 'done'), @(51, 'missing'), @($null, 'missing'))) {
+# B6: the feeder depth is never done, whatever it holds: it is recorded from the commanded head height (a belief, as head Z is). A valid depth
+# is partial and says so; no valid depth is missing. The detail says the depth comes from the believed height in both cases.
+foreach ($case in @(@(-5, 'missing'), @(0, 'missing'), @(0.5, 'partial'), @(12.5, 'partial'), @(50, 'partial'), @(51, 'missing'), @($null, 'missing'))) {
     Clear-TestDir
     Set-TestMachineState $false $null $false @() @()
     Write-TestJson $feedersFile (New-TestFeederSet @(1) 1 $case[0])
@@ -528,14 +563,15 @@ foreach ($case in @(@(-5, 'missing'), @(0, 'missing'), @(0.5, 'done'), @(12.5, '
     $mm = Get-StageMap (Get-SetupStatus)
     Record-Seen $mm
     $shown = "no value"; if ($null -ne $case[0]) { $shown = [string]$case[0] + " mm" }
-    Check ($mm.feeder_depth.state -eq $case[1]) "(I4) a depth of $shown gives feeder depth $($case[1]) (got $($mm.feeder_depth.state))"
+    Check ($mm.feeder_depth.state -eq $case[1] -and $mm.feeder_depth.state -ne 'done') "(I4, B6) a depth of $shown gives feeder depth $($case[1]), never done (got $($mm.feeder_depth.state))"
+    Check ($mm.feeder_depth.detail -match 'از خوانش هد' -and $mm.feeder_depth.detail -match 'از ارتفاع باورشده') "(B6) the depth detail says it comes from the believed height, not a head reading ($shown)"
 }
 Clear-TestDir
 Set-TestMachineState $false $null $false @() @()
 Write-TestJson $feedersFile (New-TestFeederSet @(1, 2, 3, 4) 0 33.0)
 Write-TestJson $jobFile (New-TestJob $false 0 @(1, 2, 3, 4))
 $mm = Get-StageMap (Get-SetupStatus)
-Check ($mm.feeder_depth.state -eq 'done') "(I4) four feeders at 33 mm each (a depth other than the fixture default): feeder depth done"
+Check ($mm.feeder_depth.state -eq 'partial' -and $mm.feeder_depth.detail -match '۴ از ۴ فیدر عمق') "(I4, B6) four feeders at 33 mm each (a depth other than the fixture default): feeder depth partial, 4 of 4 with a depth, never done"
 Write-TestJson $feedersFile (New-TestFeederSet @(1, 2, 3, 4) 0 (-5))
 $mm = Get-StageMap (Get-SetupStatus)
 Check ($mm.feeder_depth.state -eq 'missing' -and $mm.feeder_depth.detail -match 'بدون عمق معتبر: ۱، ۲، ۳، ۴') "(I4) the same four feeders at -5 mm: missing, and the detail names all four as having no valid depth"
@@ -547,7 +583,7 @@ Check ($mm.feeder_depth.state -eq 'missing' -and $mm.feeder_depth.detail -match 
 $script:realFeedersState = ${function:Get-FeedersFileState}
 $script:feedersOverride = $null
 function Get-FeedersFileState { if ($null -ne $script:feedersOverride) { return $script:feedersOverride }; return (& $script:realFeedersState) }
-foreach ($case in @(@(50, 'done'), @(50.5, 'missing'), @(51, 'missing'))) {
+foreach ($case in @(@(50, 'partial'), @(50.5, 'missing'), @(51, 'missing'))) {
     Clear-TestDir
     Set-TestMachineState $false $null $false @() @()
     Write-TestJson $jobFile (New-TestJob $false 0 @(1))
@@ -577,8 +613,9 @@ Check ($m.dry_run.state -eq 'missing') "(G) and so the dry run is still missing 
 $rt = Add-TestRun 'route_test' 'pick_to_reject' 1 2
 Check ([bool]$rt.ok) "(G) a pick-to-reject route test with two placements is written"
 $m = Get-StageMap (Get-SetupStatus)
-Check ($m.dry_run.state -eq 'partial' -and $m.dry_run.detail -match '^۱ تست مسیر') "(F3) one route test (route_test kind) makes the dry run partial, never done, and counts it in the detail"
-Check ($m.dry_run.action -match 'شروع تست مسیر \(دوربین روی هر قطعه\)' -and -not ($m.dry_run.action + ' ' + $m.dry_run.detail).Contains('هوا')) "(F1) the dry run's action names the page's route test «شروع تست مسیر», and promises no air run (no air word in its action or detail)"
+Check ($m.dry_run.state -eq 'partial' -and $m.dry_run.detail -match '۱ تست مسیر در شمارنده' -and $m.dry_run.detail -match 'شمرده نمی') "(F3) one route test (route_test kind) makes the dry run partial, never done, and its detail counts it and says it does not count"
+Check ($m.dry_run.action -match 'شروع تست مسیر \(دوربین روی هر قطعه\)' -and $m.dry_run.action -match 'یک اجرای هوا را از «⚡ اجرای خودکار» کامل کنید؛ فقط اجراهای کامل‌شدهٔ سرور شمرده می‌شوند') "(F1, D3) the partial dry run's action names the air run that counts (the page's «⚡ اجرای خودکار»), and keeps the route test's own sentence, which says it only records a route test"
+Check ($m.dry_run.state -eq 'partial' -and $m.dry_run.detail -match 'هیچ اجرای هوای کامل‌شده‌ای روی سرور ثبت نشده است') "(D3) the partial detail says no complete air run is on the server, so the route test does not make the stage done"
 
 # (G2) the counts are the counts since the counters were zeroed: the log is kept whole, the counters are not
 Write-TestJson $prodCountFile @{ route_test = @{ boards = 0; panels = 0; placements = 0 }; production = @{ boards = 0; panels = 0; placements = 0 }; since = "2026-10-24 00:00 UTC" }
@@ -598,8 +635,8 @@ $logLines = @([System.IO.File]::ReadAllLines($prodLogFile, $utf8) | Where-Object
 Check ($logLines.Count -eq 3 -and @($logLines | Where-Object { $_ -notmatch '"kind":"route_test"' }).Count -eq 0) "(G3) the log holds only the three posted route tests"
 $m = Get-StageMap (Get-SetupStatus)
 Record-Seen $m
-Check ($m.dry_run.state -eq 'partial' -and $m.dry_run.detail -match '^۳ تست مسیر') "(G3) a log of only posted records gives the dry run partial, with the count 3 in its detail"
-Check ($m.dry_run.state -ne 'done' -and $m.dry_run.detail -match 'بررسی\s+نمی.کند') "(G3) it is never done, and its detail says the server does not yet check that the runs were carried out"
+Check ($m.dry_run.state -eq 'partial' -and $m.dry_run.detail -match '۳ تست مسیر در شمارنده') "(G3) a log of only posted records gives the dry run partial, with the count 3 in its detail"
+Check ($m.dry_run.state -ne 'done' -and $m.dry_run.detail -match 'شمرده نمی') "(G3) it is never done, and its detail says the posted route tests do not count"
 
 # (G4) the checklist reads the counters, not the log (rule 9): a log that holds route tests with no counter file is missing, not partial
 Clear-TestDir
@@ -607,6 +644,86 @@ Set-TestMachineState $false $null $false @() @()
 Write-TestProdLog 0 2 0
 $m = Get-StageMap (Get-SetupStatus)
 Check ($m.dry_run.state -eq 'missing' -and -not (Test-Path -LiteralPath $prodCountFile)) "(G4) a log with two route tests and no counter file: dry run missing, because the checklist reads the counters and not the log"
+
+# ======================================================================================================================
+# (M) D3: the dry run is DONE only from a complete line of the air-run ledger (air-runs.jsonl). The counters' route tests are partial at most.
+$airSentence = "یک اجرای هوا را از «⚡ اجرای خودکار» کامل کنید؛ فقط اجراهای کامل‌شدهٔ سرور شمرده می‌شوند"
+Clear-TestDir
+Set-TestMachineState $false $null $false @() @()
+$m = Get-StageMap (Get-SetupStatus)
+Record-Seen $m
+Check ($m.dry_run.state -eq 'missing' -and $m.dry_run.action -ceq $airSentence -and $m.dry_run.detail -match 'هیچ اجرای هوای کامل‌شده‌ای') "(M) no ledger and no route test: the dry run is missing, its action is the air-run sentence, and the detail says no complete air run is on the server"
+Check (-not (Test-Path -LiteralPath $airRunsFile)) "(M) the checklist creates no ledger file when there is none"
+
+# Lines that are not complete air runs are not counted: a pick-to-reject run, a stopped air run, an air run with no run id, a JSON array, a
+# blank line and a line that is not JSON. With no route test in the counters, the dry run stays missing.
+Clear-TestDir
+Set-TestMachineState $false $null $false @() @()
+$notCounted = @(
+    '{"version":1,"run_uid":"x1","mode":"pick_to_reject","outcome":"complete"}',
+    '{"version":1,"run_uid":"x2","mode":"air","outcome":"stopped"}',
+    '{"version":1,"run_uid":"","mode":"air","outcome":"complete"}',
+    '[{"mode":"air","outcome":"complete","run_uid":"x3"}]',
+    '',
+    'air complete, not json'
+)
+[System.IO.File]::WriteAllText($airRunsFile, (($notCounted -join "`n") + "`n"), $utf8)
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.dry_run.state -eq 'missing') "(M) six lines that are not complete air runs (another mode, stopped, no run id, an array, blank, not JSON) are not counted: the dry run is missing"
+
+# One complete air run, written by the server's own line builder and writer (New-AirRunLedgerLine, Add-AirRunLedgerLine): done.
+Clear-TestDir
+Set-TestMachineState $false $null $false @() @()
+$fakeRun = @{ uid = "rt-air-1"; mode = "air"; started_wall_ms = [long]1792800000000; total = 12; done = 12; board_n = 2; batch_count = 4; nozzles = @(1, 2, 3); resumed = $false }
+$line = New-AirRunLedgerLine $fakeRun
+$wr = Add-AirRunLedgerLine $line
+Check ([bool]$wr.ok -and (Test-Path -LiteralPath $airRunsFile)) "(M) the server's own writer writes the completed air run's line"
+$lineObj = $line | ConvertFrom-Json
+Check ($lineObj.run_uid -ceq 'rt-air-1' -and $lineObj.mode -ceq 'air' -and $lineObj.outcome -ceq 'complete' -and [int]$lineObj.plan.placements -eq 12 -and [int]$lineObj.plan.boards -eq 2 -and [int]$lineObj.plan.nozzles -eq 3 -and [int]$lineObj.version -eq 1) "(M) the line carries the run id, mode air, outcome complete, the plan's counts and a version"
+Check ($line -match '"started_at":"2026-10-24T00:00:00\.\d+Z"' -and $line -match '"ended_at":"\d{4}-\d\d-\d\dT[\d:.]+Z"' -and $line -match '"resumed":false') "(M) the line carries the start (from its epoch milliseconds, UTC, as text: ConvertFrom-Json would turn it into a date) and the end time, and whether the run was taken up after a stop"
+$m = Get-StageMap (Get-SetupStatus)
+Record-Seen $m
+Check ($m.dry_run.state -eq 'done' -and $m.dry_run.action -eq '' -and $m.dry_run.detail -match 'اجرای هوای کامل‌شده روی سرور ثبت شده است: ۱ اجرا') "(M) one complete air line, read back: the dry run is done, with no action and the count 1 in its detail"
+
+# A torn last line is a line of its own when the next line is added: the writer starts a new line when the file does not end in one.
+Clear-TestDir
+Set-TestMachineState $false $null $false @() @()
+Write-TestFile $airRunsFile $line
+$wr2 = Add-AirRunLedgerLine ($line.Replace('rt-air-1', 'rt-air-2'))
+$two = @([System.IO.File]::ReadAllLines($airRunsFile, $utf8) | Where-Object { $_.Trim() -ne '' })
+Check ([bool]$wr2.ok -and $two.Count -eq 2 -and ($two[1] | ConvertFrom-Json).run_uid -ceq 'rt-air-2') "(M) a ledger that lacks a final line break gets one before the new line: two lines, the second intact"
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.dry_run.state -eq 'done' -and $m.dry_run.detail -match '۲ اجرا') "(M) and both are counted: the detail says 2"
+
+# Complete lines beside a torn one: the torn one is not counted, and the complete ones are.
+Clear-TestDir
+Set-TestMachineState $false $null $false @() @()
+Write-TestLedger 2 1
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.dry_run.state -eq 'done' -and $m.dry_run.detail -match '۲ اجرا') "(M) two complete lines and one torn line: done, and the count is 2 (the torn line is not counted)"
+
+# Posted route tests beside no ledger: partial, the count is theirs and they do not count; a complete ledger line makes it done and the posted
+# tests are said to be outside the count.
+Clear-TestDir
+Set-TestMachineState $false $null $false @() @()
+foreach ($k in 1..3) { [void](Add-ProductionRecord @{ kind = 'route_test'; boards = 1; placements = 3; run_uid = "posted$k"; job = "posted test" }) }
+Write-TestLedger 0 1
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.dry_run.state -eq 'partial' -and $m.dry_run.detail -match '۳ تست مسیر در شمارنده' -and $m.dry_run.action -ceq ($airSentence + ' «شروع تست مسیر (دوربین روی هر قطعه)» در زبانهٔ «⚡ اجرای خودکار» فقط تست مسیر را ثبت می‌کند.')) "(M) three posted route tests and only a torn line: partial, the detail counts the 3 posted tests as not counted, and the action is the air-run sentence with the route test's own sentence"
+Write-TestLedger 1
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.dry_run.state -eq 'done' -and $m.dry_run.detail -match 'ارسال‌شده از صفحه در این شمار نیستند') "(M) the same three posted route tests and one complete air line: done, from the line alone, and the detail says the posted tests are not in the count"
+Check ($m.dry_run.action -eq '') "(M) a done dry run names no action"
+
+# An unreadable ledger (here: a folder where the file should be) is not done, and the detail says the file was not read.
+Clear-TestDir
+Set-TestMachineState $false $null $false @() @()
+New-Item -ItemType Directory -Path $airRunsFile | Out-Null
+$m = Get-StageMap (Get-SetupStatus)
+Record-Seen $m
+Check ($m.dry_run.state -eq 'missing' -and $m.dry_run.detail -match 'air-runs\.jsonl خوانده نشد و دست نزده شده است' -and $m.dry_run.action -match 'فایل را در پوشهٔ برنامه بررسی کنید') "(M) an unreadable ledger: the dry run is missing, the detail says the file was not read and is left as it is, and the action says where to look"
+Check (Test-Path -LiteralPath $airRunsFile -PathType Container) "(M) and the checklist leaves that unreadable entry as it is"
+Remove-Item -LiteralPath $airRunsFile -Force
 
 # ======================================================================================================================
 # (C3) the top camera with one entry missing is not done; the bottom one is not the same as the top one
@@ -671,6 +788,34 @@ Record-Seen $m
 Check ($m.board_origin.state -eq 'done') "(I10) a saved origin with no components, with its datum matching, reads as done (a loaded job, not no job)"
 Check ($m.feeders_taught.state -eq 'missing' -and $m.dry_run.state -eq 'missing') "(I10) an origin-only job names no feeders, so the feeders are counted against all 80"
 
+# (F5, I5b) the stage reports the origin SAVED in job.json. A new origin taken on the page is in the page's memory until the job is saved, so
+# the checklist keeps reporting the saved one; a save of the new origin changes the answer. The detail says so, in every state that reports one.
+$savedSentence = "این همان مبدأی است که در فایل کار ذخیره شده؛ مبدأ تازه‌ای که روی صفحه ثبت شود، تا کار ذخیره نشود اینجا دیده نمی‌شود."
+Write-TestJson $jobFile (New-TestJob $true 0 @() "d2")
+Set-TestMachineState $true "switch_home" $true @() @() "d2"
+$mSaved = Get-StageMap (Get-SetupStatus)
+Check ($mSaved.board_origin.state -eq 'done' -and $mSaved.board_origin.detail -match 'X ۱۰۰\.۵' -and $mSaved.board_origin.detail.EndsWith($savedSentence)) "(F5) a saved origin against the datum in force: done, the detail gives the saved X and Y, and says it is the origin saved in the job file and that a new one shows only after a save"
+# The page takes a new origin (512, 37.5) and does NOT save: the job file is unchanged, so the checklist still reports the saved origin.
+$jobBytesSaved = Get-TestBytesText $jobFile
+$mNoSave = Get-StageMap (Get-SetupStatus)
+Check ($mNoSave.board_origin.detail -match 'X ۱۰۰\.۵' -and $mNoSave.board_origin.detail -notmatch '۵۱۲' -and (Get-TestBytesText $jobFile) -ceq $jobBytesSaved) "(F5) a changed page origin without a save: the checklist still reports the saved origin (X 100.5), and the job file is unchanged"
+# The save of the new origin changes the answer: the stage reads the file, and only the file.
+$jbNew = New-TestJob $true 0 @() "d2"
+$jbNew.board_origin.x = 512.0; $jbNew.board_origin.y = 37.5
+Write-TestJson $jobFile $jbNew
+$mSaved2 = Get-StageMap (Get-SetupStatus)
+Check ($mSaved2.board_origin.state -eq 'done' -and $mSaved2.board_origin.detail -match 'X ۵۱۲' -and $mSaved2.board_origin.detail.EndsWith($savedSentence)) "(F5) after the job is saved with the new origin, the stage reports the new origin, with the same sentence"
+# The same sentence in the partial states (the datum differs; no datum id).
+Set-TestMachineState $true "switch_home" $true @() @() "d3"
+$mPart = Get-StageMap (Get-SetupStatus)
+Check ($mPart.board_origin.state -eq 'partial' -and $mPart.board_origin.detail.EndsWith($savedSentence)) "(F5) a saved origin against another datum: partial, with the same sentence"
+Set-TestMachineState $true "switch_home" $true @() @() "d2"
+$jbNoId = New-TestJob $true 0 @() $null
+Write-TestJson $jobFile $jbNoId
+$mNoId = Get-StageMap (Get-SetupStatus)
+Check ($mNoId.board_origin.state -eq 'partial' -and $mNoId.board_origin.detail.EndsWith($savedSentence)) "(F5) a saved origin with no datum id: partial, with the same sentence"
+Write-TestJson $jobFile (New-TestJob $true 0 @() "d2")
+
 # ======================================================================================================================
 # (I) read-only: the files are unchanged and $machineState is unchanged, for the function and for the route
 Clear-TestDir
@@ -685,6 +830,8 @@ Write-TestJson $jobFile (New-TestJob $true 2 @() "d-ro")
 [void](Add-TestRun 'production' 'production' 1 4)
 [void](Add-TestRun 'route_test' 'pick_to_reject' 1 2)
 Write-TestFile $stateFile "{ `"machine`": `"unchanged`" }"
+# The air-run ledger is in the folder the hash covers (D3): two complete lines and a torn one, so the dry run is done while the route reads it.
+Write-TestLedger 2 1
 $treeBefore = Get-TreeHash
 $stateBefore = ($script:machineState | ConvertTo-Json -Depth 6 -Compress)
 $valvesBefore = ($script:machineState.valves | ConvertTo-Json -Compress)
@@ -694,6 +841,10 @@ $stateAfter = ($script:machineState | ConvertTo-Json -Depth 6 -Compress)
 Check ($treeBefore -eq $treeAfter) "(I) the function writes no file: every file in the folder hashes the same before and after (machine-state.json, the calibration, feeders, cycle, job, log, counters)"
 Check ($stateBefore -eq $stateAfter -and $valvesBefore -eq ($script:machineState.valves | ConvertTo-Json -Compress)) "(I) the function changes no value in the machine state"
 Check ((Get-StageMap (Get-SetupStatus))['vacuum'].detail -match 'باور سرور \(فرمان داده‌شده، نه خوانش\): ۱ نازل خلأ') "(I5) the vacuum belief reads the commanded valve, labelled as belief (one nozzle commanded)"
+Check ((Get-StageMap (Get-SetupStatus))['dry_run'].state -eq 'done') "(I, D3) with two complete ledger lines in the hashed folder the dry run is done, and the read changed nothing in the folder"
+$ledgerBefore = Get-TreeHash
+$null = Get-SetupStatusAnswer
+Check ((Get-TreeHash) -eq $ledgerBefore) "(I, D3) the answer with the ledger present writes nothing: the ledger, like every file of the folder, hashes the same"
 
 # ======================================================================================================================
 # (K) the route clause of the main loop: once, GET only, and it answers the checklist
@@ -886,7 +1037,8 @@ Check ($ctl.Count -ge 10 -and $notOnPage.Count -eq 0) "(I6) every control an act
 # The file names a stage may name are the ones the checklist reads: four of them the page shows too, and the counters file it does not show
 # (F6; docs/SETUP-STATUS.md). The operator needs them to find the file on disk. They are taken out before the scan, and every file name
 # found must be one of these. The units and labels allowed are mm, px, CAD, Home and CSV (the page's own «فایل CSV» label).
-$fileNames = @('nozzle-calibration.json', 'feeders.json', 'cycle.json', 'job.json', 'production-counters.json')
+# air-runs.jsonl (the air-run ledger, D3) is named only when it cannot be read; the page does not show it, as it does not show the counters.
+$fileNames = @('nozzle-calibration.json', 'feeders.json', 'cycle.json', 'job.json', 'production-counters.json', 'air-runs.jsonl')
 $allowedWords = @('Home', 'CAD', 'mm', 'px', 'CSV')
 $foreign = @()
 $fileOdd = @()

@@ -5133,8 +5133,8 @@ function Get-NozzleTravelProblem([double]$moveMm) {
 # (New-ActuatorRefusal). In order:
 #   a. no nozzle believed down now: $null, nothing sent;
 #   b. a STOP pending or halting the machine, or the machine disarmed: that refusal, nothing sent;
-#   c. a vacuum believed ON on any nozzle: raise_would_drop_part, nothing sent. Kept until the owner decides whether a manual move may carry a
-#      held part; the reset that made the check necessary is no longer used;
+#   c. a vacuum believed ON on any nozzle: raise_would_drop_part, nothing sent. Kept by the owner's decision of 2026-10-24 (a manual move
+#      may not carry a held part; docs/SAFETY-RESIDUALS.md): the reset that made the check necessary is no longer used;
 #   d. for each nozzle believed down: Move-NozzleZ to its believed top, the same primitive as the button and the cycle. A refusal from it, or
 #      a frame that did not leave this PC, is raise_not_sent, and the gantry does not move (nozzles raised earlier in the same call stay up);
 #   e. wait, serving STOP requests (Test-StopRequested), until every raised nozzle's busy window has passed: Get-BelievedDownNozzles counts a

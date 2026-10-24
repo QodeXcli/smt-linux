@@ -5018,16 +5018,20 @@ function Add-ProductionRecord($rec) {
 # The startup checklist (setup stages, step 1): a READ-ONLY status of every setup and calibration stage, so the operator can see what
 # is done and what is missing (GET /api/setup/status; docs/SETUP-STATUS.md). It reads only the server's memory and the files the server
 # already reads: $machineState, $gantryCfg, $homingCfg, $headCfg, nozzle-calibration.json (Read-CalibFile), feeders.json
-# (Get-FeedersFileState), cycle.json (Get-CycleFileState), job.json (Read-SetupJob) and production-log.jsonl (Read-SetupProductionLog).
+# (Get-FeedersFileState), cycle.json (Get-CycleFileState), job.json (Read-SetupJob) and production-counters.json (Read-SetupRunCounts).
 # It writes nothing, changes no state, sends no UDP and no ZMC command, and takes no busy lock. It is served during a run (the busy
-# allowlist) and during a homing or other wait (Test-StopRequested), as a status poll is.
-# A stage is done only on a value that was read and checked: a seed, a placeholder (focus 600) or an absent file is never done. Where
-# the server holds nothing, the stage says so (not_sensed, not_built) instead of guessing.
+# allowlist) and during a homing or other wait (Test-StopRequested), as a status poll is. Nothing here reads production-log.jsonl: that
+# file grows without limit, and reading it inside the stop poll would delay a STOP (docs/SETUP-STATUS.md, rule 9).
+# A stage is done only on a value that was read and checked: a seed, a placeholder (focus 600), a camera matrix that is incomplete or
+# degenerate, a datum that was not set by the home sensors, or a file that is absent is never done. Where the server holds nothing, the
+# stage says so (not_sensed, not_built) instead of guessing. The head Z stage is never done: the boards acknowledge nothing, so a height
+# is the server's belief.
+# The text of a stage is Persian. The raw tokens (state names, datum sources, file keys, the English reasons the readers keep) stay in
+# the code and in the journal; each action names the control the page shows, in the words the page uses for it.
 # ⚠ Not a safety function. A "done" says that a record exists in the server or its files, not that the machine is in that state. The
-# standing residuals, unchanged: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
-# no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height
-# and a vacuum are beliefs; air pressure and vacuum are not sensed; and the effect of 106r on a Z lift is unproven.
-# ---------------------------------------------------------------------------------------------------------------------------------
+# standing residuals, unchanged: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard
+# interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so
+# a Z height and a vacuum are beliefs; air pressure and vacuum are not sensed; and the effect of 106r on a Z lift is unproven.
 
 # The Persian digits (۰ to ۹) for the ASCII digits of a text, so a number in a Persian sentence reads as the page's numbers do.
 function Format-SetupFa([string]$s) {
@@ -5067,8 +5071,24 @@ function Get-SetupCountState([int]$good, [int]$total) {
     return "missing"
 }
 
+# The note a stage puts in front of its detail when one of the files it reads is not read. The reader's own reason is English and is
+# not repeated: the file's name is what the operator needs to find it, and the file is left as it is.
+function Get-SetupFileNote([string]$name) {
+    return ($name + " خوانده نشد و دست نزده شده است. ")
+}
+
+# How the gantry datum was set, as one Persian sentence. The three values are the ones Set-Datum is given: switch_home (the home sensors),
+# mark (the reference mark) and corner_manual (by hand). Any other value, or none, is said to be unrecorded rather than guessed.
+function Get-SetupDatumSentence([string]$source) {
+    if ($source -ceq "switch_home") { return "مبدأ در این نشست با سنسورهای Home تنظیم شده است." }
+    if ($source -ceq "mark") { return "مبدأ در این نشست از روی علامت مرجع دوربین بالا تنظیم شده است." }
+    if ($source -ceq "corner_manual") { return "مبدأ در این نشست با دست تنظیم شده است (گانتری را دستی به گوشه برده‌اید)." }
+    return "روش تنظیم مبدأ در این نشست ثبت نشده است."
+}
+
 # A nozzle's offset counts as MEASURED when the server's own offset_measured holds (calibrated true, the same test
 # Get-NozzleBoardXy uses), both offsets are finite, and the source is not the factory seed ("factory file ... NOT measured").
+# A calibrated nozzle whose offsets came from the factory file is therefore not measured.
 function Test-SetupNozzleMeasured($r) {
     if ($null -eq $r) { return $false }
     if ($r.calibrated -ne $true) { return $false }
@@ -5087,8 +5107,9 @@ function Test-SetupFocusReal($r, [double]$placeholder = 600) {
     return ($v -gt 0 -and $v -ne $placeholder)
 }
 
-# How many of the required feeders have a field that was taught: what = 'taught' (x_mm and y_mm), 'depth' (pick_depth_mm) or 'kind'
-# (kind pneumatic). A feeder with no record counts as not taught. Returns @{ good; total; bad (the numbers not taught) }.
+# How many of the required feeders have a field that was taught: what = 'taught' (x_mm and y_mm), 'depth' (pick_depth_mm, above 0 and
+# no more than 50 mm) or 'kind' (kind pneumatic). A feeder with no record counts as not taught. Returns @{ good; total; bad (the numbers
+# not taught) }.
 function Get-SetupFeederTally([int[]]$required, $recs, [string]$what) {
     $good = 0
     $bad = @()
@@ -5098,7 +5119,7 @@ function Get-SetupFeederTally([int[]]$required, $recs, [string]$what) {
         $ok = $false
         if ($null -ne $r) {
             if ($what -eq 'taught') { $ok = ((Test-FiniteNumber $r.x_mm 2000) -and (Test-FiniteNumber $r.y_mm 2000)) }
-            elseif ($what -eq 'depth') { $ok = (Test-FiniteNumber $r.pick_depth_mm 50) }
+            elseif ($what -eq 'depth') { $ok = ((Test-FiniteNumber $r.pick_depth_mm 50) -and ([double]$r.pick_depth_mm -gt 0)) }
             elseif ($what -eq 'kind') { $ok = ([string]$r.kind -ceq 'pneumatic') }
         }
         if ($ok) { $good++ } else { $bad += $f }
@@ -5106,15 +5127,17 @@ function Get-SetupFeederTally([int[]]$required, $recs, [string]$what) {
     return @{ good = $good; total = $required.Count; bad = @($bad) }
 }
 
-# job.json as the page saves it (/api/job/save): present when it holds at least one component. Read only; the server holds no job in
-# memory, so the saved file is the job it can see. Returns @{ present; data; problem; components }.
+# job.json as the page saves it (/api/job/save). loaded: the file is there and parses to an object, whatever it holds (a saved board
+# origin with no components is loaded). present: loaded and at least one component. Read only; the server holds no job in memory, so the
+# saved file is the job it can see. Returns @{ loaded; present; data; problem; components }.
 function Read-SetupJob {
-    $out = @{ present = $false; data = $null; problem = ""; components = 0 }
+    $out = @{ loaded = $false; present = $false; data = $null; problem = ""; components = 0 }
     if ([string]$jobFile -eq "" -or -not (Test-Path -LiteralPath $jobFile)) { return $out }
     try {
         $text = [System.IO.File]::ReadAllText($jobFile, [System.Text.Encoding]::UTF8)
         $d = $text | ConvertFrom-Json
         $out.data = $d
+        $out.loaded = ($null -ne $d)
         $n = 0
         if ($null -ne $d -and $null -ne $d.components) { $n = @($d.components).Count }
         $out.components = $n
@@ -5123,26 +5146,25 @@ function Read-SetupJob {
     return $out
 }
 
-# production-log.jsonl, counted and not parsed line by line: every record the server writes is one compact JSON line with the kind in
-# it ("kind":"production" or "kind":"route_test"), so a substring test reads the whole log in a few tens of milliseconds, where a parse
-# of each line would take seconds (the route is served during a homing wait too). A line that spells the kind differently is parsed.
-# An air run is a route_test record with mode "air"; a dry run is a route test or an air run. Read only.
-function Read-SetupProductionLog {
+# production-counters.json: the counts the production page shows (Get-ProductionCounters and Add-ProductionRecord use the same file).
+# The checklist takes its run counts from this small file and not from production-log.jsonl, which grows without limit and would make the
+# STOP poll slow when the route is served during a wait. So the counts are the ones since the last zeroing (/api/production/reset-counters),
+# while the log is kept whole. docs/SETUP-STATUS.md, rule 9. Read only: a file that is there and cannot be read is not replaced, and its
+# counts are then taken as none, with a problem text.
+function Read-SetupRunCounts {
     $out = @{ exists = $false; production = 0; dry = 0; problem = "" }
-    if ([string]$prodLogFile -eq "" -or -not (Test-Path -LiteralPath $prodLogFile)) { return $out }
+    if ([string]$prodCountFile -eq "" -or -not (Test-Path -LiteralPath $prodCountFile)) { return $out }
     $out.exists = $true
-    $reader = $null
     try {
-        $reader = New-Object System.IO.StreamReader($prodLogFile, [System.Text.Encoding]::UTF8)
-        while ($null -ne ($line = $reader.ReadLine())) {
-            if ($line.Length -eq 0) { continue }
-            if ($line.Contains('"kind":"production"')) { $out.production = $out.production + 1; continue }
-            if ($line.Contains('"kind":"route_test"') -or $line.Contains('"mode":"air"')) { $out.dry = $out.dry + 1; continue }
-            if ($line -match '"kind"\s*:\s*"production"') { $out.production = $out.production + 1; continue }
-            if ($line -match '"kind"\s*:\s*"route_test"' -or $line -match '"mode"\s*:\s*"air"') { $out.dry = $out.dry + 1 }
-        }
-    } catch { $out.problem = "production-log.jsonl is not readable" }
-    finally { if ($null -ne $reader) { try { $reader.Close() } catch { } } }
+        $d = [System.IO.File]::ReadAllText($prodCountFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ($null -eq $d) { throw "empty" }
+        $out.production = [int]$d.production.panels
+        $out.dry = [int]$d.route_test.panels
+    } catch {
+        $out.production = 0
+        $out.dry = 0
+        $out.problem = "production-counters.json is not readable"
+    }
     return $out
 }
 
@@ -5156,19 +5178,19 @@ function Get-SetupStatus {
     $calRead = Read-CalibFile
     $calData = $calRead.data
     $calNote = ""
-    if ([string]$calRead.problem -ne "") { $calNote = "فایل کالیبراسیون خوانده نشد (" + [string]$calRead.problem + "). " }
+    if ([string]$calRead.problem -ne "") { $calNote = Get-SetupFileNote "nozzle-calibration.json" }
     $job = Read-SetupJob
     $jobNote = ""
-    if ([string]$job.problem -ne "") { $jobNote = "job.json خوانده نشد (" + [string]$job.problem + "). " }
-    $plog = Read-SetupProductionLog
-    $plogNote = ""
-    if ([string]$plog.problem -ne "") { $plogNote = "production-log.jsonl خوانده نشد (" + [string]$plog.problem + "). " }
+    if ([string]$job.problem -ne "") { $jobNote = Get-SetupFileNote "job.json" }
+    $runs = Read-SetupRunCounts
+    $runNote = ""
+    if ([string]$runs.problem -ne "") { $runNote = Get-SetupFileNote "production-counters.json" }
     $fs = Get-FeedersFileState
     $feedNote = ""
-    if ([string]$fs.problem -ne "") { $feedNote = "feeders.json خوانده نشد (" + [string]$fs.problem + "). " }
+    if ([string]$fs.problem -ne "") { $feedNote = Get-SetupFileNote "feeders.json" }
     $cs = Get-CycleFileState
     $cycNote = ""
-    if ([string]$cs.problem -ne "") { $cycNote = "cycle.json خوانده نشد (" + [string]$cs.problem + "). " }
+    if ([string]$cs.problem -ne "") { $cycNote = Get-SetupFileNote "cycle.json" }
 
     # --- nozzle records, for the fitted heads 1..nozzle_count (the server sends nothing to the others) ---
     $nozRec = @{}
@@ -5203,10 +5225,10 @@ function Get-SetupStatus {
     $scope = ""
     if ($jobFeeders.Count -gt 0) {
         $req = @($jobFeeders.Keys | Sort-Object | ForEach-Object { [int]$_ })
-        $scope = "فیدرهای این کار: " + (Format-SetupNum $req.Count)
+        $scope = "فیدرهای این کار"
     } else {
         $req = @(1..$cycleFeederCount)
-        $scope = "همهٔ " + (Format-SetupNum $cycleFeederCount) + " فیدر"
+        $scope = "همهٔ فیدرها"
     }
     $feedRecs = @{}
     if ($fs.problem -eq "" -and $null -ne $fs.data -and $null -ne $fs.data.feeders) {
@@ -5215,22 +5237,27 @@ function Get-SetupStatus {
 
     # ===== start =====
 
-    # datum: done = datum set AND homing method "switch" (the home sensors); partial = datum set on a manual corner or a mark.
+    # datum: done only when the datum was set by the home sensors (datum_source switch_home) AND the homing method is the switch. A datum
+    # set any other way is partial, and its detail says how it was set. A datum not set is missing. (The source names are the values
+    # Set-Datum writes: switch_home, mark, corner_manual.)
     $setDatum = ($machineState.datum_set -eq $true)
-    $method = [string]$homingCfg.method
-    if ($setDatum -and $method -ceq "switch") {
-        $st = "done"; $dt = "ابتدای گانتری با سنسورهای Home تعیین شده است (روش: switch)."; $ac = ""
+    $dsrc = [string]$machineState.datum_source
+    $methodOk = ([string]$homingCfg.method -ceq "switch")
+    if ($setDatum -and $dsrc -ceq "switch_home" -and $methodOk) {
+        $st = "done"; $dt = "ابتدای گانتری با سنسورهای Home تعیین شده است و روش گانتری هم سنسور Home است."; $ac = ""
     } elseif ($setDatum) {
         $st = "partial"
-        $dt = "ابتدا در این نشست تعیین شده، ولی روش گانتری «" + $method + "» است و سنسور Home هنوز تأیید نشده (منبع: " + [string]$machineState.datum_source + ")."
-        $ac = "چک سنسور Home را برای X و Y انجام دهید؛ با تأیید هر دو، روش به switch می‌رود. بعد یک بار ریست بزنید."
+        $dt = Get-SetupDatumSentence $dsrc
+        if (-not $methodOk) { $dt = $dt + " روش گانتری روی «سنسور Home» نیست، پس سنسورها هنوز تأیید نشده‌اند." }
+        $ac = "«بررسی سنسورها» را بزنید؛ با تأیید هر دو سنسور، روش گانتری به سنسور Home می‌رود. بعد «⟲ ریست» را بزنید تا گانتری با سنسورهایش روی مبدأ بیاید."
     } else {
-        $st = "missing"; $dt = "ابتدا در این نشست تعیین نشده است؛ گانتری مبدأ معتبر ندارد."
-        $ac = "ARM و سپس Reset را بزنید؛ اگر سنسورها هنوز بررسی نشده‌اند، اول چک سنسور را انجام دهید"
+        $st = "missing"; $dt = "ابتدای گانتری در این نشست تعیین نشده است؛ گانتری مبدأ معتبر ندارد."
+        $ac = "«⟲ ریست» را بزنید؛ گانتری با سنسورهای Home خودش روی مبدأ می‌رود. اگر سنسورها هنوز بررسی نشده‌اند، اول «بررسی سنسورها» را بزنید."
     }
     $stages.Add((New-SetupStage "datum" "start" "ابتدای گانتری (Home)" $st $dt $ac)) | Out-Null
 
-    # head_z: every fitted nozzle has a known height: the server's own belief, set by a head reset (101w) or the operator's zero.
+    # head_z: NEVER done. The boards acknowledge nothing, so a height is the server's belief: set by a head reset (101w, which homes each
+    # nozzle on its own sensor) and by the operator's zero. missing when no fitted nozzle is known; partial otherwise, however many are.
     $homedAll = ($machineState.z_homed -eq $true)
     $unhomed = @()
     if ($null -ne $machineState.z_unhomed) { $unhomed = @($machineState.z_unhomed | ForEach-Object { [int]$_ }) }
@@ -5238,65 +5265,85 @@ function Get-SetupStatus {
     for ($n = 1; $n -le $nozCount; $n++) {
         if ($homedAll -and -not ($unhomed -contains $n)) { $knownZ += $n } else { $unknownZ += $n }
     }
-    $st = Get-SetupCountState $knownZ.Count $nozCount
-    $dt = (Format-SetupFa ([string]$knownZ.Count)) + " از " + (Format-SetupFa ([string]$nozCount)) + " نازل ارتفاع Z شناخته‌شده دارند (باور فرمان‌شده، نه خوانش هد)."
-    if ($unknownZ.Count -gt 0) { $dt = $dt + " نامشخص: " + (Format-SetupList $unknownZ) + "." }
-    $ac = ""
-    if ($st -ne "done") { $ac = "ریست هد را بزنید (⟲ ریست)؛ یا اگر همهٔ نازل‌ها را با چشم بالا دیده‌اید، از بخش هد «صفر Z اینجا» را بزنید." }
+    $st = "missing"
+    if ($knownZ.Count -gt 0) { $st = "partial" }
+    $beliefTxt = "این باور سرور است (از ریست هد و صفر دستی)، نه خوانش هد."
+    if ($knownZ.Count -eq $nozCount) {
+        $dt = "همهٔ نازل‌ها ارتفاع دارند، ولی " + $beliefTxt + " سرور پاسخ هد را برای ارتفاع نمی‌خواند."
+    } else {
+        $dt = (Format-SetupFa ([string]$knownZ.Count)) + " از " + (Format-SetupFa ([string]$nozCount)) + " نازل ارتفاع دارند، ولی " + $beliefTxt
+        if ($unknownZ.Count -gt 0) { $dt = $dt + " نامشخص: " + (Format-SetupList $unknownZ) + "." }
+    }
+    $ac = "«⌂ ریست هد» را در زبانهٔ «🎯 هد و نازل‌ها» بزنید تا هر نازل روی سنسور بالای خودش Home شود؛ یا اگر همهٔ نازل‌ها را با چشم بالا دیده‌اید، «نازل‌ها بالا هستند» را بزنید."
     $stages.Add((New-SetupStage "head_z" "start" "ارتفاع Z نازل‌ها" $st $dt $ac)) | Out-Null
 
-    # air_pressure: not sensed. The server has no pressure input.
-    $stages.Add((New-SetupStage "air_pressure" "start" "فشار هوا" "not_sensed" "هیچ حسگر فشار به کنترل وصل نیست؛ فشار را روی منبع با دست بخوانید." "فشار منبع هوا را روی منومتر بخوانید و پیش از شروع یادداشت کنید.")) | Out-Null
+    # air_pressure: not sensed. The server reads no pressure input.
+    $stages.Add((New-SetupStage "air_pressure" "start" "فشار هوا" "not_sensed" "سرور حسگر فشار هوا را نمی‌خواند؛ فشار را روی منبع با دست بخوانید." "فشار منبع هوا را روی منومتر بخوانید و پیش از شروع یادداشت کنید.")) | Out-Null
 
-    # vacuum: not sensed. The belief is the server's commanded valve state (valves v_<n>), labelled as belief.
+    # vacuum: not sensed. The belief is the server's commanded valve state (valves v_<n>), labelled as belief. Nothing in the repository
+    # says how the vacuum sensor is wired, so the detail says only what the server does not read.
     $vOn = @()
     for ($n = 1; $n -le $nozCount; $n++) {
         if ($null -ne $machineState.valves -and $machineState.valves.ContainsKey("v_$n") -and [bool]$machineState.valves["v_$n"]) { $vOn += $n }
     }
-    $vDt = "حسگر خلأ ZSE30A به ZMC وصل نیست؛ وجود خلأ فقط فرمان است، نه خوانش."
+    $vDt = "حسگر خلأ نازل‌ها: سرور این حسگر را نمی‌خواند؛ وجود خلأ فقط فرمان است، نه خوانش."
     if ($vOn.Count -gt 0) { $vDt = $vDt + " باور سرور (فرمان داده‌شده، نه خوانش): " + (Format-SetupFa ([string]$vOn.Count)) + " نازل خلأ فرمان‌شده دارد." }
     else { $vDt = $vDt + " باور سرور (فرمان داده‌شده، نه خوانش): هیچ خلأی فرمان داده نشده." }
     $stages.Add((New-SetupStage "vacuum" "start" "خلأ نازل‌ها" "not_sensed" $vDt "پیش از برداشت، خلأ را روی گیج یا با دست بررسی کنید؛ سرور آن را نمی‌خواند.")) | Out-Null
 
-    # top_cal / bottom_cal: done when all four matrix entries are finite; missing otherwise (no partial: a matrix is one fact).
+    # top_cal / bottom_cal: done when all four matrix entries are finite numbers AND the matrix is not degenerate: |det| at least 1.0, the
+    # test the server applies to a camera matrix it is given (POST /api/topcam/cal). missing otherwise (no partial: a matrix is one fact).
     $camSpecs = @(
-        @{ id = "top_cal"; pre = "cam_"; name = "دوربین بالا"; ac = "کالیبراسیون دوربین بالا (vcal B1) را انجام دهید؛ هنوز پاس نشده" },
-        @{ id = "bottom_cal"; pre = "bcam_"; name = "دوربین پایین"; ac = "کالیبراسیون دوربین پایین را انجام دهید؛ هنوز پاس نشده" }
+        @{ id = "top_cal"; pre = "cam_"; name = "دوربین بالا"; ac = "در زبانهٔ «🔬 کالیبره نازل»، بخش «۱) دوربین بالا و مقیاس گانتری با صفحه‌ی شیشه‌ای» را با «اجرای کالیبراسیون صفحه» انجام دهید." },
+        @{ id = "bottom_cal"; pre = "bcam_"; name = "دوربین پایین"; ac = "در راهنمای کالیبراسیون نازل‌ها (زبانهٔ «🔬 کالیبره نازل») «الف) کالیبره‌ی دوربین پایین» را بزنید." }
     )
     foreach ($cam in $camSpecs) {
         $pre = [string]$cam.pre
+        $cname = [string]$cam.name
         $keys = @(($pre + "xx"), ($pre + "xy"), ($pre + "yx"), ($pre + "yy"))
-        $bad = @($keys | Where-Object { -not (Test-FiniteNumber ($gantryCfg[$_]) 1000000) })
-        if ($bad.Count -eq 0) {
-            $dt = "مقیاس " + [string]$cam.name + " ثبت شده: ۱ mm در X = (" + (Format-SetupNum $gantryCfg[$pre + "xx"]) + "، " + (Format-SetupNum $gantryCfg[$pre + "xy"]) + ") px؛ ۱ mm در Y = (" + (Format-SetupNum $gantryCfg[$pre + "yx"]) + "، " + (Format-SetupNum $gantryCfg[$pre + "yy"]) + ") px."
-            $stages.Add((New-SetupStage ([string]$cam.id) "start" ("کالیبراسیون " + [string]$cam.name) "done" $dt "")) | Out-Null
+        $badN = @($keys | Where-Object { -not (Test-FiniteNumber ($gantryCfg[$_]) 1000000) }).Count
+        $st = "missing"; $dt = ""
+        if ($badN -gt 0) {
+            $dt = "ماتریس " + $cname + " کامل نیست: " + (Format-SetupFa ([string]$badN)) + " از ۴ مقدار آن خالی است."
         } else {
-            $dt = "مقیاس " + [string]$cam.name + " ثبت نشده است (" + ($bad -join "، ") + " خالی است)."
-            $stages.Add((New-SetupStage ([string]$cam.id) "start" ("کالیبراسیون " + [string]$cam.name) "missing" $dt ([string]$cam.ac))) | Out-Null
+            $xx = [double]$gantryCfg[$pre + "xx"]; $xy = [double]$gantryCfg[$pre + "xy"]
+            $yx = [double]$gantryCfg[$pre + "yx"]; $yy = [double]$gantryCfg[$pre + "yy"]
+            $det = $xx * $yy - $yx * $xy
+            if ([Math]::Abs($det) -lt 1.0) {
+                $dt = "ماتریس " + $cname + " ثبت شده، ولی بی‌اعتبار است: تغییرهای X و Y موازی یا خیلی کوچک‌اند (دترمینان " + (Format-SetupNum $det) + ")."
+            } else {
+                $st = "done"
+                $dt = "مقیاس " + $cname + " ثبت شده: ۱ mm در X = (" + (Format-SetupNum $xx) + "، " + (Format-SetupNum $xy) + ") px؛ ۱ mm در Y = (" + (Format-SetupNum $yx) + "، " + (Format-SetupNum $yy) + ") px."
+            }
         }
+        $ac = ""
+        if ($st -ne "done") { $ac = [string]$cam.ac }
+        $stages.Add((New-SetupStage ([string]$cam.id) "start" ("کالیبراسیون " + $cname) $st $dt $ac)) | Out-Null
     }
 
     # ===== nozzle =====
 
-    # top_link: done when nozzle-calibration.json has a top_link with numeric x_mm and y_mm (the imprint).
+    # top_link: done when nozzle-calibration.json has a top_link with numeric x_mm and y_mm (the imprint, written by step 1 of the
+    # nozzle-calibration guide).
     $tl = $null
     if ($null -ne $calData) { $tl = $calData.top_link }
     if ($null -ne $tl -and (Test-FiniteNumber $tl.x_mm 1000) -and (Test-FiniteNumber $tl.y_mm 1000)) {
         $dt = "ایمپرینت ثبت شده: نازل ۱ نسبت به دوربین بالا، X " + (Format-SetupNum $tl.x_mm) + "، Y " + (Format-SetupNum $tl.y_mm) + " mm."
         $stages.Add((New-SetupStage "top_link" "nozzle" "ایمپرینت (نازل ۱ تا دوربین بالا)" "done" $dt "")) | Out-Null
     } else {
-        $dt = $calNote + "top_link در nozzle-calibration.json نیست؛ ایمپرینت هنوز انجام نشده است."
-        $stages.Add((New-SetupStage "top_link" "nozzle" "ایمپرینت (نازل ۱ تا دوربین بالا)" "missing" $dt "imprint را انجام دهید")) | Out-Null
+        $dt = $calNote + "ایمپرینت در فایل کالیبراسیون نیست؛ هنوز انجام نشده است."
+        $stages.Add((New-SetupStage "top_link" "nozzle" "ایمپرینت (نازل ۱ تا دوربین بالا)" "missing" $dt "در زبانهٔ «🔬 کالیبره نازل»، راهنمای کالیبراسیون نازل‌ها، مرحلهٔ «۱) جای نازل ۱ با رد فشار» را تا آخر انجام دهید.")) | Out-Null
     }
 
-    # nozzle_offsets: every fitted nozzle is MEASURED (Test-SetupNozzleMeasured). The seed never counts.
+    # nozzle_offsets: every fitted nozzle is MEASURED (Test-SetupNozzleMeasured). The factory values never count.
     $st = Get-SetupCountState $measN.Count $nozCount
-    $dt = $calNote + (Format-SetupFa ([string]$measN.Count)) + " از " + (Format-SetupFa ([string]$nozCount)) + " نازل اندازه‌گیری شده (نازل‌های ۱ تا " + (Format-SetupFa ([string]$nozCount)) + "، همان‌هایی که سرور فرمان می‌دهد). مقدار فابریک (seed) حساب نمی‌شود."
+    $dt = $calNote + (Format-SetupFa ([string]$measN.Count)) + " از " + (Format-SetupFa ([string]$nozCount)) + " نازل اندازه‌گیری شده (نازل‌های ۱ تا " + (Format-SetupFa ([string]$nozCount)) + "، همان‌هایی که سرور فرمان می‌دهد). مقدار فابریک اندازه‌گیری حساب نمی‌شود."
     $ac = ""
-    if ($st -ne "done") { $ac = "آفست نازل‌ها را با کالیبراسیون دوربین پایین اندازه بگیرید؛ مقدار فابریک اندازه‌گیری حساب نمی‌شود." }
+    if ($st -ne "done") { $ac = "آفست نازل‌ها را در راهنمای کالیبراسیون نازل‌ها (زبانهٔ «🔬 کالیبره نازل») اندازه بگیرید؛ مقدار فابریک حساب نمی‌شود." }
     $stages.Add((New-SetupStage "nozzle_offsets" "nozzle" "آفست نازل‌ها" $st $dt $ac)) | Out-Null
 
-    # nozzle_focus: every CALIBRATED nozzle has a measured focus depth (not the placeholder 600). No calibrated nozzle is missing, never done.
+    # nozzle_focus: every CALIBRATED nozzle has a measured focus depth (not the placeholder 600). Only calibrated nozzles are counted: a
+    # focus on an uncalibrated nozzle says nothing. No calibrated nozzle is missing, never done.
     $st = "missing"
     if ($calN.Count -gt 0) { $st = Get-SetupCountState $focusRealN.Count $calN.Count }
     if ($calN.Count -eq 0) {
@@ -5309,41 +5356,41 @@ function Get-SetupStatus {
     if ($st -ne "done") { $ac = "فوکوس هر نازل کالیبره‌شده را با دوربین پایین اندازه بگیرید؛ ۶۰۰ گام جای‌گذار است." }
     $stages.Add((New-SetupStage "nozzle_focus" "nozzle" "فوکوس نازل‌ها" $st $dt $ac)) | Out-Null
 
-    # nozzle_runout: partial by rule. The four-point test exists (index.html, runout test); its figure is kept in nozzle-calibration.json
-    # (wobble_um) when the calibration table is saved, but no checklist rule reads it or judges it.
-    $dt = $calNote + "آزمون لنگی ۴ نقطه‌ای در صفحه هست؛ نتیجه‌اش با ذخیرهٔ جدول کالیبراسیون در فایل (wobble_um) می‌ماند، ولی این چک‌لیست آن را قضاوت نمی‌کند و حدی برای لنگی ندارد. " + (Format-SetupFa ([string]$wobN.Count)) + " از " + (Format-SetupFa ([string]$nozCount)) + " نازل مقدار لنگی ثبت‌شده دارند."
+    # nozzle_runout: partial by rule. The four-point test exists (the nozzle guide's runout test); its figure is kept in nozzle-calibration.json
+    # (the wobble value) when the calibration table is saved, but no checklist rule reads it or judges it.
+    $dt = $calNote + "آزمون لنگی ۴ نقطه‌ای در صفحه هست؛ نتیجه‌اش با ذخیرهٔ جدول کالیبراسیون در فایل می‌ماند، ولی این چک‌لیست آن را قضاوت نمی‌کند و حدی برای لنگی ندارد. " + (Format-SetupFa ([string]$wobN.Count)) + " از " + (Format-SetupFa ([string]$nozCount)) + " نازل مقدار لنگی ثبت‌شده دارند."
     $stages.Add((New-SetupStage "nozzle_runout" "nozzle" "لنگی نازل‌ها" "partial" $dt "لنگی هر نازل را بعد از کالیبراسیون اندازه بگیرید و جدول را ذخیره کنید؛ حد قبولی لنگی هنوز تعریف نشده.")) | Out-Null
 
     # nozzle_theta: not built.
-    $stages.Add((New-SetupStage "nozzle_theta" "nozzle" "زیرو θ (چرخش R)" "not_built" "زیرو θ هنوز ساخته نشده؛ چرخش‌ها از صفر فرض می‌شوند." "تا ساخته شود، زیرو چرخش را نمی‌توان ثبت کرد؛ این ریسک را بپذیرید.")) | Out-Null
+    $stages.Add((New-SetupStage "nozzle_theta" "nozzle" "زیرو θ (چرخش R)" "not_built" "زیرو θ هنوز ساخته نشده؛ چرخش‌ها از صفر فرض می‌شوند." "تا ساخته شود، زیرو چرخش ثبت نمی‌شود؛ چرخش‌ها از صفر فرض می‌شوند، نه اندازه‌گیری.")) | Out-Null
 
     # ===== feeder =====
 
-    # feeders_taught: X and Y in feeders.json for every required feeder.
+    # feeders_taught: X and Y in feeders.json for every required feeder. The scope is named once, and the count is the required number.
     $tally = Get-SetupFeederTally $req $feedRecs "taught"
     $st = Get-SetupCountState $tally.good $tally.total
-    $dt = $feedNote + (Format-SetupNum $tally.good) + " از " + (Format-SetupNum $tally.total) + " فیدر (" + $scope + ") موقعیت X و Y دارند."
+    $dt = $feedNote + $scope + ": " + (Format-SetupNum $tally.good) + " از " + (Format-SetupNum $tally.total) + " فیدر موقعیت X و Y دارند."
     if ($tally.bad.Count -gt 0) { $dt = $dt + " بدون موقعیت: " + (Format-SetupList $tally.bad) + "." }
     $ac = ""
-    if ($st -ne "done") { $ac = "فیدرها را یاد بگیرید: موقعیت هر فیدر را در تب «فیدر و کانوایر» ثبت کنید." }
+    if ($st -ne "done") { $ac = "موقعیت هر فیدر را در زبانهٔ «📦 فیدر و کانوایر» با «ثبت جای فیدر» ثبت کنید." }
     $stages.Add((New-SetupStage "feeders_taught" "feeder" "موقعیت فیدرها (X و Y)" $st $dt $ac)) | Out-Null
 
-    # feeder_depth: pick_depth_mm for every required feeder.
+    # feeder_depth: pick_depth_mm above 0 and no more than 50 mm, for every required feeder.
     $tally = Get-SetupFeederTally $req $feedRecs "depth"
     $st = Get-SetupCountState $tally.good $tally.total
-    $dt = $feedNote + (Format-SetupNum $tally.good) + " از " + (Format-SetupNum $tally.total) + " فیدر (" + $scope + ") عمق برداشت دارند."
-    if ($tally.bad.Count -gt 0) { $dt = $dt + " بدون عمق: " + (Format-SetupList $tally.bad) + "." }
+    $dt = $feedNote + $scope + ": " + (Format-SetupNum $tally.good) + " از " + (Format-SetupNum $tally.total) + " فیدر عمق برداشت معتبر دارند؛ عمق باید بیشتر از ۰ و تا ۵۰ mm باشد."
+    if ($tally.bad.Count -gt 0) { $dt = $dt + " بدون عمق معتبر: " + (Format-SetupList $tally.bad) + "." }
     $ac = ""
-    if ($st -ne "done") { $ac = "عمق برداشت هر فیدر را در تب «فیدر و کانوایر» ثبت کنید." }
+    if ($st -ne "done") { $ac = "عمق برداشت هر فیدر را در زبانهٔ «📦 فیدر و کانوایر» با «ثبت عمق برداشت» ثبت کنید." }
     $stages.Add((New-SetupStage "feeder_depth" "feeder" "عمق برداشت فیدرها" $st $dt $ac)) | Out-Null
 
     # feeder_kind: kind pneumatic for every required feeder (the default is unknown).
     $tally = Get-SetupFeederTally $req $feedRecs "kind"
     $st = Get-SetupCountState $tally.good $tally.total
-    $dt = $feedNote + (Format-SetupNum $tally.good) + " از " + (Format-SetupNum $tally.total) + " فیدر (" + $scope + ") از نوع پنوماتیک ثبت شده‌اند."
-    if ($tally.bad.Count -gt 0) { $dt = $dt + " هنوز نوع «نامعلوم» دارند: " + (Format-SetupList $tally.bad) + "." }
+    $dt = $feedNote + $scope + ": " + (Format-SetupNum $tally.good) + " از " + (Format-SetupNum $tally.total) + " فیدر نوع پنوماتیک دارند."
+    if ($tally.bad.Count -gt 0) { $dt = $dt + " هنوز نوعشان «نامعلوم» است: " + (Format-SetupList $tally.bad) + "." }
     $ac = ""
-    if ($st -ne "done") { $ac = "نوع هر فیدر را در تب «فیدر و کانوایر» مشخص کنید." }
+    if ($st -ne "done") { $ac = "نوع هر فیدر را در زبانهٔ «📦 فیدر و کانوایر» (ستون «نوع فیدر») روی «پنوماتیک» بگذارید." }
     $stages.Add((New-SetupStage "feeder_kind" "feeder" "نوع فیدرها (پنوماتیک)" $st $dt $ac)) | Out-Null
 
     # feeder_pitch / feeder_window: not built.
@@ -5352,29 +5399,46 @@ function Get-SetupStatus {
 
     # ===== board =====
 
-    # board_origin: done when the saved job holds a board origin; missing when no job is loaded.
+    # board_origin: the saved job holds a board origin, and that origin was taken against the datum in force now. The origin is stored with
+    # the datum id it was taken against (the page's «ثبت مبدأ برد»). done: an origin with a datum id equal to the machine's current one.
+    # partial: an origin whose datum differs (a Reset or a new datum since), or one saved without a datum id. missing: no origin, or the file
+    # is not read. A job with an origin and no components is loaded, so it is not "no job".
     $noJob = "کاری بارگذاری نشده است (job.json)."
-    if (-not $job.present) {
-        $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "missing" ($jobNote + $noJob) "فایل CSV را بارگذاری کنید")) | Out-Null
+    $originAction = "در زبانهٔ «📐 برد و چیدمان»، «📍 ثبت مبدأ برد = مرکز دوربین» را بزنید؛ مرکز دوربین بالا را روی نقطهٔ صفر CAD برد بگذارید."
+    if ([string]$job.problem -ne "") {
+        $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "missing" ($jobNote + "مبدأ برد خوانده نشد.") "فایل کار را بررسی کنید؛ سرور آن را دست نمی‌زند.")) | Out-Null
+    } elseif (-not $job.loaded) {
+        $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "missing" $noJob "فایل CSV برد را در زبانهٔ «📐 برد و چیدمان» بارگذاری کنید.")) | Out-Null
     } else {
         $o = $job.data.board_origin
         if ($null -ne $o -and (Test-FiniteNumber $o.x 1000000) -and (Test-FiniteNumber $o.y 1000000)) {
-            $dt = "مبدأ برد ثبت شده: X " + (Format-SetupNum $o.x) + "، Y " + (Format-SetupNum $o.y) + " mm."
-            $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "done" $dt "")) | Out-Null
+            $oid = ""
+            if ($null -ne $o.datum_id) { $oid = [string]$o.datum_id }
+            $cid = [string]$machineState.datum_id
+            $here = "مبدأ برد ثبت شده: X " + (Format-SetupNum $o.x) + "، Y " + (Format-SetupNum $o.y) + " mm"
+            if ($oid -ne "" -and $cid -ne "" -and $oid -ceq $cid) {
+                $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "done" ($here + "؛ با مرجع فعلی گانتری ثبت شده است.") "")) | Out-Null
+            } elseif ($oid -eq "") {
+                $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "partial" ($here + "، ولی بدون شناسهٔ مرجع ذخیره شده است؛ معلوم نیست با مرجع فعلی گانتری یکی است.") $originAction)) | Out-Null
+            } else {
+                $now = "مرجع فعلی گانتری تعیین نشده است."
+                if ($cid -ne "") { $now = "مرجع فعلی گانتری عوض شده است (ریست یا مرجع تازه)." }
+                $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "partial" ($here + "، ولی با مرجع دیگری ثبت شده است؛ " + $now) $originAction)) | Out-Null
+            }
         } else {
-            $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "missing" "مبدأ برد در کار ذخیره‌شده ثبت نشده است." "مبدأ برد را ثبت کنید: مرکز دوربین بالا را روی نقطهٔ صفر CAD برد بگذارید و «ثبت مبدأ برد» را بزنید.")) | Out-Null
+            $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "missing" "مبدأ برد در کار ذخیره‌شده ثبت نشده است." $originAction)) | Out-Null
         }
     }
 
     # fiducials: optional. done when the saved job holds two fiducial marks; missing otherwise.
     $fidN = 0
-    if ($job.present -and $null -ne $job.data.fiducials -and $null -ne $job.data.fiducials.marks) {
+    if ($job.loaded -and $null -ne $job.data.fiducials -and $null -ne $job.data.fiducials.marks) {
         foreach ($m in @($job.data.fiducials.marks | Select-Object -First 2)) {
             if ($null -ne $m -and (Test-FiniteNumber $m.x 1000000) -and (Test-FiniteNumber $m.y 1000000)) { $fidN++ }
         }
     }
-    if (-not $job.present) {
-        $stages.Add((New-SetupStage "fiducials" "board" "مارک‌های برد (فیدوشیال)" "missing" ("اختیاری؛ " + $noJob) "فایل CSV را بارگذاری کنید")) | Out-Null
+    if (-not $job.loaded) {
+        $stages.Add((New-SetupStage "fiducials" "board" "مارک‌های برد (فیدوشیال)" "missing" ("اختیاری؛ " + $noJob) "فایل CSV برد را در زبانهٔ «📐 برد و چیدمان» بارگذاری کنید.")) | Out-Null
     } else {
         $st = Get-SetupCountState $fidN 2
         $dt = "اختیاری؛ " + (Format-SetupFa ([string]$fidN)) + " از ۲ مارک در کار ثبت شده است."
@@ -5385,25 +5449,24 @@ function Get-SetupStatus {
 
     # ===== run =====
 
-    # dry_run: at least one air run or route test in the production log.
-    if ($plog.dry -gt 0) {
-        $dt = $plogNote + (Format-SetupNum $plog.dry) + " اجرای هوا یا تست مسیر در سابقه ثبت شده است."
+    # dry_run: at least one air run or route test since the counters were last zeroed (production-counters.json, route_test panels).
+    if ($runs.dry -gt 0) {
+        $dt = $runNote + (Format-SetupNum $runs.dry) + " اجرای هوا یا تست مسیر از آخرین صفر شدن شمارنده‌ها ثبت شده است."
         $stages.Add((New-SetupStage "dry_run" "run" "اجرای آزمایشی بدون قطعه" "done" $dt "")) | Out-Null
     } else {
-        $dt = $plogNote + "هیچ اجرای هوا یا تست مسیری ثبت نشده است."
-        $stages.Add((New-SetupStage "dry_run" "run" "اجرای آزمایشی بدون قطعه" "missing" $dt "یک اجرای «حرکت هوایی» را بدون برداشتن بزنید.")) | Out-Null
+        $dt = $runNote + "از آخرین صفر شدن شمارنده‌ها هیچ اجرای هوا یا تست مسیری ثبت نشده است."
+        $stages.Add((New-SetupStage "dry_run" "run" "اجرای آزمایشی بدون قطعه" "missing" $dt "یک «حرکت هوایی (بدون برداشتن)» را در زبانهٔ «⚡ اجرای خودکار» بزنید.")) | Out-Null
     }
 
-    # test_placement: partial when production runs exist, not_built when none. The measurement after placement is not built.
-    $pst = "not_built"
-    if ($plog.production -gt 0) { $pst = "partial" }
-    $dt = $plogNote + (Format-SetupNum $plog.production) + " اجرای تولید ثبت شده؛ قرارگیری ثبت شده، اندازه‌گیری بعد از قرارگیری ساخته نشده."
-    $stages.Add((New-SetupStage "test_placement" "run" "اندازه‌گیری بعد از قرارگیری" $pst $dt "تست اندازه‌گیری بعد از قرارگیری هنوز ساخته نشده؛ قرارگیری‌ها را تا آن زمان به‌صورت دستی بررسی کنید.")) | Out-Null
+    # test_placement: never done, and never partial. The run count is the one the counters hold; the measurement after placement is not
+    # built, so the stage is not_built whatever the count is.
+    $dt = $runNote + (Format-SetupNum $runs.production) + " اجرای تولید از آخرین صفر شدن شمارنده‌ها ثبت شده است؛ اندازه‌گیری بعد از قرارگیری ساخته نشده است."
+    $stages.Add((New-SetupStage "test_placement" "run" "اندازه‌گیری بعد از قرارگیری" "not_built" $dt "تست اندازه‌گیری بعد از قرارگیری هنوز ساخته نشده؛ قرارگیری‌ها را تا آن زمان دستی بررسی کنید.")) | Out-Null
 
     # first_run: cycle.json first_run_done for the three modes. done when all three are true (a first run of each mode), partial when some
     # are, missing when none. The file holds three flags, so "is true" is read as all three; see docs/SETUP-STATUS.md.
     $frd = $cs.data.first_run_done
-    $modes = @(@{ k = "air"; fa = "حرکت هوایی" }, @{ k = "pick_to_reject"; fa = "برداشت و دور ریختن" }, @{ k = "production"; fa = "تولید" })
+    $modes = @(@{ k = "air"; fa = "حرکت هوایی" }, @{ k = "pick_to_reject"; fa = "برداشتن و دور ریختن" }, @{ k = "production"; fa = "تولید" })
     $doneModes = @(); $todoModes = @()
     foreach ($md in $modes) {
         $v = $false
@@ -5416,7 +5479,7 @@ function Get-SetupStatus {
     $todoTxt = "هیچ"; if ($todoModes.Count -gt 0) { $todoTxt = $todoModes -join "، " }
     $dt = $cycNote + "اولین اجرای کامل: " + $doneTxt + "؛ باقی‌مانده: " + $todoTxt + "."
     $ac = ""
-    if ($st -ne "done") { $ac = "اولین اجرای هر حالت باقی‌مانده را با دستتان روی دکمهٔ قطع اضطراری انجام دهید؛ با پایان کامل اجرا ثبت می‌شود." }
+    if ($st -ne "done") { $ac = "اولین اجرای هر حالت باقی‌مانده را در زبانهٔ «⚡ اجرای خودکار» انجام دهید، با دستتان روی دکمهٔ قطع اضطراری." }
     $stages.Add((New-SetupStage "first_run" "run" "اولین اجرای کامل" $st $dt $ac)) | Out-Null
 
     # Not "return ,@(...)": the caller takes @(Get-SetupStatus), and the unary comma would hand it one item, the whole list, so the
@@ -5436,13 +5499,14 @@ function Get-SetupSummary($stages) {
 }
 
 # The answer of GET /api/setup/status: {stages, summary, generated_at}. A failure in reading answers with no stages and a problem text
-# (never an error key, which the page treats as a refusal). Read only.
+# (never an error key, which the page treats as a refusal). Read only. The exception's own words are left out of the answer, because they are
+# English and this route writes nothing: not a file, not the journal (a journal entry is a file). The stages the page keeps are its last ones.
 function Get-SetupStatusAnswer {
     $stages = @()
     $problem = ""
-    try { $stages = @(Get-SetupStatus) } catch { $problem = (($_.Exception.Message -replace '\s+', ' ').Trim()) }
+    try { $stages = @(Get-SetupStatus) } catch { $problem = "وضعیت راه‌اندازی خوانده نشد؛ هیچ چیزی تغییر نکرده است. دوباره به‌روزرسانی را بزنید." }
     $ans = [ordered]@{ stages = $stages; summary = (Get-SetupSummary $stages); generated_at = (Get-Date).ToUniversalTime().ToString("o") }
-    if ($problem -ne "") { $ans.problem = "وضعیت راه‌اندازی خوانده نشد: " + $problem }
+    if ($problem -ne "") { $ans.problem = $problem }
     return $ans
 }
 
@@ -7170,7 +7234,10 @@ function Test-StopRequested {
     if (-not $busyFor) { $busyFor = "homing" }
     $busyText = "Busy: the gantry is " + $busyFor + ". Only STOP is served until it finishes."
     # The startup checklist is a read: answered during a wait as a status poll is (Get-SetupStatusAnswer). It changes nothing and is not
-    # journaled, as a status poll is not. A STOP is never refused here: it is taken above, before this read. ⚠ Not a safety function.
+    # journaled, as a status poll is not. It reads the small counter file and never production-log.jsonl, so a long log does not make the
+    # answer slower; the time it takes is measured on pwsh 7 by scripts/test_setup_status.ps1 (section L), and is NOT measured on Windows
+    # PowerShell 5.1. A STOP is never refused here: it is taken above, before this read. This branch is the one stop-path change the
+    # checklist makes, and it is recorded in docs/SAFETY-RESIDUALS.md (2026-10-24). ⚠ Not a safety function.
     # ⚠ The standing residuals are unchanged, and this branch changes none of them (docs/SETUP-STATUS.md): the E-stop is single-channel
     # and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking
     # (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief.

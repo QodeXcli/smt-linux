@@ -18,7 +18,8 @@
 #   (3)  the matrix: for every parsed route, in the states running and pausing, with both verbs, in the spelling the server has and in
 #        upper case and in alternating case: the answer is $null exactly for the pinned allowed set and run_busy for everything else;
 #        /api/arm is let through unless it arms (on=1); a path under /api on no list, and a path that only starts like one, is refused;
-#        the eight reads are exactly the eight (the startup checklist /api/setup/status is the eighth); a paused run, an idle one and no run at all are never refused;
+#        the reads are exactly the gate's own read list, parsed from Get-RunBusyRefusal (the startup checklist /api/setup/status is one of them;
+#        N13: no literal count); a paused run, an idle one and no run at all are never refused;
 #   (4)  Test-IsApiPath, which the origin check, the queue's read-only test and the busy gate rely on: any spelling the routes'
 #        -eq would treat as an /api route is an /api path, in every culture that matters (invariant, fa-IR, tr-TR);
 #   (5)  the queue: an upper-case /API/... request from another origin is refused as forbidden, the same request from this origin is not,
@@ -185,7 +186,17 @@ if ($gateCalls.Count -eq 1) {
 $allowed = @('/api/stop', '/api/status', '/api/run/check', '/api/run/start', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/nozzles-empty', '/api/run/status',
     '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/setup/status')
 $reads = @('/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/setup/status')
-Check ($reads.Count -eq 8) "(3) the reads on the allowlist are eight: the job, the production statistics, the nozzle calibration, the feeders, the cycle data, the Z log, the machine, the startup checklist (/api/setup/status, a read of files and memory)"
+# The gate's own read list ($readOnly in Get-RunBusyRefusal), taken from the server's syntax tree and not typed here: the reads this test
+# expects must be exactly the gate's, in count and in names (N13). The startup checklist (/api/setup/status) reads files and memory only.
+$gateFn = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-RunBusyRefusal' }, $true))
+$gateReads = @()
+if ($gateFn.Count -eq 1) {
+    $gateAsg = @($gateFn[0].Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$readOnly' }, $true))
+    if ($gateAsg.Count -eq 1) { $gateReads = @($gateAsg[0].Right.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { [string]$_.Value }) }
+}
+Check ($gateReads.Count -gt 0) "(3) the gate's read list is found in Get-RunBusyRefusal's text ($($gateReads.Count) entries)"
+Check ($gateReads.Count -eq $reads.Count) "(3) the gate lets through as many reads as this test expects (the gate $($gateReads.Count), this test $($reads.Count))"
+Check ((@($gateReads | Sort-Object) -join ',') -ceq (@($reads | Sort-Object) -join ',')) "(3) the gate's read list and this test's read list name the same routes: the job, the production statistics, the nozzle calibration, the feeders, the cycle data, the Z log, the machine, the startup checklist (/api/setup/status, a read of files and memory)"
 foreach ($a in $allowed) { Check ($routeSet -contains $a) ("(3) the allowed path " + $a + " is a route the server has (a typo or a removed route would let nothing through and say nothing)") }
 function Set-RunState([string]$state) {
     if ($state -eq 'none') { $script:run = $null } else { $script:run = @{ state = $state } }

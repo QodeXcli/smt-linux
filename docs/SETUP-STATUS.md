@@ -6,10 +6,14 @@ which start-up steps the server can see as done, and which it cannot see at all.
 - Route: `GET /api/setup/status`, answered by `Get-SetupStatusAnswer` in `webui-server.ps1`.
 - Answer: `{ stages, summary, generated_at }`. Each stage is `{ id, group, title, state, detail, action }`.
   A read that fails answers with `stages: []` and a `problem` text, never an `error` key (the page treats
-  `error` as a refusal).
+  `error` as a refusal). The page keeps its last list and shows the problem above it.
 - Page: `setupRefresh()` in `webui/index.html` (block between `SETUP-STATUS BEGIN` and `SETUP-STATUS END`).
-- Tests: `scripts/test_setup_status.ps1` (the server's own functions and route), `scripts/test_setup_page.mjs`
-  (the card), and the busy-allowlist and production-counter suites, which the route also goes through.
+  It is read when the Production tab opens, after Reset, the sensor check, the Z zero, the head reset, a feeder
+  change, a job save or load, and a board origin, and on «به‌روزرسانی». The read time (`generated_at`, in the
+  browser's clock) is shown under the list.
+- Tests: `scripts/test_setup_status.ps1` (the server's own functions, the route and the homing-wait branch),
+  `scripts/test_setup_page.mjs` (the card), and `scripts/test_run_busy_allowlist.ps1`,
+  `scripts/test_production_counters.ps1` and `scripts/test_run_page.mjs`, which the route goes through.
 
 ## What it is not
 
@@ -20,9 +24,11 @@ which start-up steps the server can see as done, and which it cannot see at all.
 - **Read only.** The route takes no busy lock, writes no file, sends no UDP and no ZMC command, and changes
   no value in `$machineState`. The tests check this by hashing every file of the working folder, and
   `$machineState`, before and after the route runs.
-- **No SAFETY-RESIDUALS entry is needed for it.** The rule in `CLAUDE.md` requires an entry when the hardware
-  or a safety-relevant behaviour changes. This route changes no state and sends nothing, so there is nothing
-  to record. Nothing in the card may be cited as a safety claim.
+- **One stop-path change, recorded.** The homing-wait branch of `Test-StopRequested` now answers a GET of
+  `/api/setup/status` where it used to refuse it as busy. A STOP is still taken first and is never refused.
+  The branch reads only the small counter file and the small files, never `production-log.jsonl`. The change
+  is logged in `docs/SAFETY-RESIDUALS.md` (2026-10-24, startup checklist, review). Nothing else in the stop path
+  changed.
 
 ## Where it is served
 
@@ -33,15 +39,17 @@ which start-up steps the server can see as done, and which it cannot see at all.
   waiting. Other routes are still answered as busy, and the refusal is journaled as before. The answer is not
   journaled.
 - A STOP does not supersede it: `Test-IsReadOnlyRequest` lists it as a read.
+- Timing: with a log of 20 000 records, the answer comes in under one second (`test_setup_status.ps1`, section L,
+  on pwsh 7). It is not measured on Windows PowerShell 5.1.
 
 ## The states
 
 | state | colour | meaning |
 |---|---|---|
 | `done` | green «انجام شد» | The server has the record the stage needs. Says nothing about the machine now. |
-| `partial` | amber «ناقص» | Some of the records the stage needs exist. The detail says which. |
+| `partial` | amber «ناقص» | Some of the records the stage needs exist, or the record exists but is not the one the stage needs. The detail says which. |
 | `missing` | red «انجام نشده» | The record the stage needs is not there. The action says what to do. |
-| `not_sensed` | grey «حسگر ندارد» | This machine has no sensor the server can read for it. The server does not guess. |
+| `not_sensed` | grey «حسگر ندارد» | The server does not read a sensor for it. The server does not guess. |
 | `not_built` | grey «ساخته نشده» | The software for the check does not exist yet. |
 
 Seeds never count as done. A calibration file that holds only the factory seed (`offset_source` starting with
@@ -51,26 +59,26 @@ Seeds never count as done. A calibration file that holds only the factory seed (
 
 | # | id | group | rule for `done` / `partial` / `missing` |
 |---|---|---|---|
-| 1 | `datum` | start | `done` when the datum is set and the homing method is `switch` (the home sensors). `partial` when it is set on a manual corner (method not `switch`). `missing` otherwise. |
-| 2 | `head_z` | start | Count of fitted nozzles (1 to `nozzle_count`, 8) whose height is known: the server is homed and the nozzle is not in `z_unhomed`. `done` for all, `partial` for some, `missing` for none. The height is the server's own belief. |
-| 3 | `air_pressure` | start | **not_sensed.** No pressure sensor is read by the server. |
-| 4 | `vacuum` | start | **not_sensed.** The ZSE30A vacuum sensor is not connected to the ZMC. The detail counts the vacuum valves the server believes it has commanded open, labelled as a belief. |
-| 5 | `top_cal` | start | `done` when all four top-camera matrix entries are finite numbers. `missing` otherwise. |
+| 1 | `datum` | start | `done` only when the datum was set by the home sensors (`datum_source` is exactly `switch_home`) and the homing method is `switch`. `partial` for any other source (the detail says how it was set, in words), and for `switch_home` with another method. `missing` when no datum is set. |
+| 2 | `head_z` | start | **Never done.** Count of fitted nozzles (1 to `nozzle_count`, 8) whose height the server believes: homed, and not in `z_unhomed`. `partial` when some are, `missing` when none are. The detail says the height is the server's belief, not a reading from the head. The action gives the head reset, or the operator's zero when every nozzle was seen by eye. |
+| 3 | `air_pressure` | start | **not_sensed.** The server does not read a pressure sensor. The detail says the source gauge is read by hand. |
+| 4 | `vacuum` | start | **not_sensed.** The server does not read the vacuum sensor. The detail says so, and counts the nozzles whose vacuum valve the server has commanded open, labelled as a belief (commanded, not read). |
+| 5 | `top_cal` | start | `done` when all four top-camera matrix entries are finite numbers and the determinant `xx·yy − yx·xy` has an absolute value of at least 1.0, the test POST `/api/topcam/cal` applies. `missing` otherwise (a matrix is one fact, so there is no partial). |
 | 6 | `bottom_cal` | start | Same rule for the bottom-camera matrix entries. |
 | 7 | `top_link` | nozzle | `done` when the calibration file has a numeric `top_link` x and y (the imprint). `missing` otherwise. |
 | 8 | `nozzle_offsets` | nozzle | Count of fitted nozzles (1 to 8) with a measured offset: `calibrated` is `true`, the offsets are finite, and the source does not start with `factory`. Count rule. |
-| 9 | `nozzle_focus` | nozzle | `missing` when no nozzle is calibrated (the detail names the placeholder 600). Otherwise a count of calibrated nozzles whose focus is a real value (not 600). Count rule. |
+| 9 | `nozzle_focus` | nozzle | `missing` when no nozzle is calibrated (the detail names the placeholder 600). Otherwise a count of the calibrated nozzles whose focus is a real value (not 600). A focus on an uncalibrated nozzle does not count. Count rule. |
 | 10 | `nozzle_runout` | nozzle | Always `partial`. The wobble value is stored in the calibration file (`wobble_um`) when the table is saved, but the checklist does not judge it. |
 | 11 | `nozzle_theta` | nozzle | **not_built.** Zero theta is not written yet. |
 | 12 | `feeders_taught` | feeder | Count of the required feeders with a taught X and Y. Required: the feeders the saved job names, or all 80 when the job names none. Count rule. |
-| 13 | `feeder_depth` | feeder | Count of the required feeders with a pick depth of 50 mm or less. Count rule. |
+| 13 | `feeder_depth` | feeder | Count of the required feeders whose pick depth is above 0 and no more than 50 mm (0 < depth ≤ 50). Count rule. |
 | 14 | `feeder_kind` | feeder | Count of the required feeders whose kind is `pneumatic`. Count rule. |
 | 15 | `feeder_pitch` | feeder | **not_built.** The tape pitch test is not written yet. |
 | 16 | `feeder_window` | feeder | **not_built.** The pick-window camera check is not written yet. |
-| 17 | `board_origin` | board | `missing` with no saved job (the action asks for the CSV). `done` when the saved job has a board origin. `missing` otherwise. |
+| 17 | `board_origin` | board | `missing` with no saved job (the action asks for the CSV) or when the job holds no origin. With an origin saved: `done` when the origin's datum id equals the datum in force now; `partial` when it differs, when the origin has no datum id, or when no datum is in force. An origin with no components is still a loaded job, and reads as `done` when its datum matches. |
 | 18 | `fiducials` | board | Optional. Count of the two fiducial marks that are finite. `done` with 2, `partial` with 1, `missing` with none. The detail starts «اختیاری؛». |
-| 19 | `dry_run` | run | `done` when the production log holds at least one air run or route test (`kind` `route_test`, or `mode` `air`). `missing` otherwise. |
-| 20 | `test_placement` | run | `partial` when the log holds at least one production run. `not_built` otherwise. The measurement after placement is not built, so this stage never reads `done`. |
+| 19 | `dry_run` | run | `done` when the production counters hold at least one route test since their last zeroing (`production-counters.json`, the route-test panels). `missing` otherwise. An air run that placed no part is refused by the counter writer (it needs at least one board and one placement), so it is not counted; that is the writer's rule as it was before this checklist, and it is not changed here. |
+| 20 | `test_placement` | run | **Never done and never partial: `not_built`.** The detail gives the number of production runs since the counters were last zeroed, and says that the measurement after placement is not built. |
 | 21 | `first_run` | run | Counts the three modes (air, pick to reject, production) whose first run is recorded in `cycle.json`. `done` when all three are, `partial` for some, `missing` for none. |
 
 ## What the files are, and what the route reads
@@ -79,20 +87,22 @@ Seeds never count as done. A calibration file that holds only the factory seed (
   `wobble_um`) and the `top_link`.
 - `feeders.json`: `feeders` keyed by number (`x_mm`, `y_mm`, `pick_depth_mm`, `kind`).
 - `cycle.json`: `first_run_done` for the three modes.
-- `job.json`: the job the page saved (`board_origin`, `fiducials.marks`, `components[].feeder`). The server
-  holds no job in memory, so the saved file is the job it can see.
-- `production-log.jsonl`: one JSON record per line. Counted by substring, not parsed line by line, so 20 000
-  records are read in tens of milliseconds.
+- `job.json`: the job the page saved (`board_origin` with its `datum_id`, `fiducials.marks`,
+  `components[].feeder`). The server holds no job in memory, so the saved file is the job it can see.
+- `production-counters.json`: the counts the production page shows, zeroed by `/api/production/reset-counters`.
+  The checklist takes its run counts from this file alone.
+- `production-log.jsonl`: the append-only record of every run. **The checklist does not read it** (rule 9). No
+  function the route or the stop poll runs refers to it, and the test checks that.
 - Camera matrices and the datum come from the server's in-memory state (the values the calibration routes set),
   not from the calibration file.
 
 An unreadable file is never replaced or repaired. Its stages are not done, and the detail says the file was
-not read.
+not read. The file names in a detail are the names the page shows for them.
 
 ## Not sensed (state `not_sensed`)
 
-- Air pressure: no pressure sensor reaches the controller. The operator reads the source gauge by hand.
-- Vacuum: the ZSE30A sensor is not connected to the ZMC. The server knows only the valve it commanded. A vacuum
+- Air pressure: the server does not read a pressure sensor. The operator reads the source gauge by hand.
+- Vacuum: the server does not read the vacuum sensor. The server knows only the valve it commanded. A vacuum
   is a belief, not a reading.
 
 ## Not built (state `not_built`)
@@ -100,7 +110,7 @@ not read.
 - Zero theta (`nozzle_theta`).
 - Feeder tape pitch test (`feeder_pitch`).
 - Feeder pick-window camera check (`feeder_window`).
-- Measurement after placement (`test_placement` is `partial` at best, never `done`).
+- Measurement after placement (`test_placement`, which is `not_built` whatever the count).
 
 ## Where the rules differ from the first spec, and why
 
@@ -113,11 +123,23 @@ not read.
 4. `fiducials` uses the count rule: one mark is `partial`, not `missing`.
 5. Camera values come from the in-memory state, not the file, because the calibration routes set them there.
 6. The checklist is read after Reset and after the sensor check, as the plan says, and also after the Z zero
-   (`zZeroHere`), because the head Z stage reads that zero.
+   (`zZeroHere`), the head reset (`zHomeBoardRun`), a feeder change, a job save or load, and a board origin,
+   because those stages read them.
 7. The homing and wait branch is a targeted addition to the shared `Test-StopRequested`: it answers this route
-   only, for a GET.
+   only, for a GET. See the stop-path entry in `docs/SAFETY-RESIDUALS.md` (2026-10-24).
 8. The server's Persian strings break the usual convention (server messages are English and the page
-   translates codes). The spec asked for Persian from the server, so the stage text is Persian.
+   translates codes). The spec asked for Persian from the server, so the stage text is Persian. The raw
+   tokens (state names, datum sources, file keys, reader reasons) stay in the code and the journal; a detail
+   says the same thing in Persian words.
+9. **The run counts come from `production-counters.json`, not from `production-log.jsonl`.** The log grows
+   without limit, and the route is served inside the stop poll during a homing wait; a STOP must not wait on a
+   read of it. So the run counts are the ones since the counters were last zeroed. A reset makes the dry run
+   `missing` even though the log still holds runs. The log is kept whole.
+10. `test_placement` is never `partial`. A production run is counted in its detail, not as progress: the
+    measurement it would need is not built.
+11. The board origin is tied to the datum it was taken against (`datum_id`, stored by «📍 ثبت مبدأ برد = مرکز
+    دوربین»). After a Reset or a new datum the origin reads `partial`, because the board may have moved relative
+    to the gantry's new zero.
 
 ## Standing residuals
 
@@ -136,7 +158,10 @@ These are unchanged and still apply to everything the card shows:
     pwsh -NoProfile -File scripts/test_setup_status.ps1
     node scripts/test_setup_page.mjs
     pwsh -NoProfile -File scripts/test_run_busy_allowlist.ps1
+    pwsh -NoProfile -File scripts/test_production_counters.ps1
+    node scripts/test_run_page.mjs
 
 `test_setup_status.ps1` loads the server's real functions (`scripts/lib/load_server.ps1`) and runs them against a
-temporary folder. It opens no socket. The page test runs the card's block in a node vm against a stub DOM and
-the page's real `serverFetch` and `jsonOr`.
+temporary folder. It opens no socket and sends nothing; tripwires count any call to a sender or a stop path, and
+the count must be zero. The page test runs the card's block in a node vm against a stub DOM and the page's real
+`serverFetch` and `jsonOr`.

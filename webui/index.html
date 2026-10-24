@@ -2196,6 +2196,7 @@
       </div>
       <div class="note">این فهرست فقط می‌خواند: آنچه سرور در حافظه و فایل‌هایش دارد را نشان می‌دهد. «انجام شد» یعنی رکوردی هست، نه اینکه دستگاه الان در آن حالت است. «حسگر ندارد» یعنی این ماشین آن را نمی‌بیند؛ «ساخته نشده» یعنی نرم‌افزارش هنوز نوشته نشده. این کارت حرکتی نمی‌دهد و عملکرد ایمنی ندارد.</div>
       <div class="note" id="setupSummary">هنوز خوانده نشده است.</div>
+      <div class="note" id="setupAt"></div>
       <div class="note" id="setupErr" role="status" style="display:none"></div>
       <ul class="su-list" id="setupList"></ul>
     </div>
@@ -7959,11 +7960,13 @@ async function allZUpMasterRun() {
 async function zHomeBoard() { return pageMotion('zHomeBoard', () => zHomeBoardRun()); }
 async function zHomeBoardRun() {
   if (!(await prdResetHeldConfirm('reset'))) { logAction('ریست هد فرستاده نشد: روی نازل‌ها قطعه فرض می‌شد و تأیید نکردید.'); return; }
-  const r = await api('/api/head/z-home');
-  if (r && !r.error) {
-    logAction(r.last || 'ریست هد انجام شد.');
-    if (/NOT homed/.test(r.last || '')) showToast(headResetFa(r.last));
-  }
+  try {
+    const r = await api('/api/head/z-home');
+    if (r && !r.error) {
+      logAction(r.last || 'ریست هد انجام شد.');
+      if (/NOT homed/.test(r.last || '')) showToast(headResetFa(r.last));
+    }
+  } finally { setupRefresh(); }   // the checklist's head Z stage reads the head reset, whatever its answer
 }
 
 async function zZeroHere() {
@@ -8767,6 +8770,7 @@ async function fdhCall(path, describe, texts) {
       const at = document.getElementById('fdhReadAt');
       if (at) at.textContent = 'آخرین پاسخ سرور: ' + FDH.readAt;
       fdhRender();
+      setupRefresh();   // a feeder teach, a depth or a head change moves the checklist's feeder and head stages
       let fa = 'انجام شد.';
       try { fa = describe(d); } catch (e) { fa = 'انجام شد.'; }
       fdhSay(fa + (typeof d.message === 'string' && d.message ? '\n(' + d.message + ')' : ''), 'ok');
@@ -11027,7 +11031,8 @@ function teachBoardOrigin() {
   if (!machineState.datum_set) { alert(switchHomeOn() ? 'اول در زبانه‌ی حرکت یک بار «⟲ ریست» را بزنید تا گانتری Home شود.' : 'اول در زبانه‌ی حرکت مرجع بگیرید: سنسورها هنوز تأیید نشده‌اند، پس فعلاً «📍 مرجع دستی گوشه».'); return; }
   if (!confirm(`مرکز دوربین بالا الان دقیقاً روی مبدأ برد (نقطه‌ی 0,0 فایل CAD) است؟\nموقعیت فعلی: X=${machineState.x} Y=${machineState.y}`)) return;
   const hadOrigin = !!boardOrigin;
-  boardOrigin = { x: +machineState.x, y: +machineState.y };
+  // The origin is stored with the datum it was taken against (datum_id): the checklist's board stage reads a later datum as a different one.
+  boardOrigin = { x: +machineState.x, y: +machineState.y, datum_id: machineState.datum_id || null };
   // Every verified position was verified against the old origin.
   if (hadOrigin) components.forEach(c => c.verified = false);
   clearFidResult('مبدأ برد عوض شد', true);
@@ -11516,6 +11521,7 @@ async function saveJob() {
     const d = await serverFetch('/api/job/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(job) });
     if (d.error) throw new Error(d.error);
     logAction(`کار با ${components.length} قطعه ذخیره شد.`);
+    setupRefresh();   // the checklist's board stages read the saved job
   } catch (e) { alert('ذخیره نشد: ' + e.message); }
 }
 
@@ -11540,6 +11546,7 @@ async function loadJob() {
     selectedIdx = -1; selectedCopy = 0;
     refreshPlacement();
     logAction(`کار ذخیره‌شده (${d.saved_at || ''}) با ${components.length} قطعه بارگذاری شد.`);
+    setupRefresh();   // the checklist is read again after a job load
   } catch (e) { alert('بارگذاری نشد: ' + e.message); }
 }
 
@@ -12078,7 +12085,8 @@ async function resetProductionCounters() {
 // SETUP-STATUS BEGIN
 // The startup checklist card (setup stages, step 1; docs/SETUP-STATUS.md). It draws GET /api/setup/status and nothing else: no
 // poller, no request at boot, no write, no motion. The server decides every state; this only says it. Not a safety function.
-// It is read when the Production tab opens, after Reset and after the sensor check (their own hooks), and on «به‌روزرسانی».
+// It is read when the Production tab opens, after Reset, the sensor check, the Z zero, the head reset, a feeder change, a job save or load
+// (their own hooks), and on «به‌روزرسانی».
 const SETUP_STATES = {
   done:       { fa: 'انجام شد',   cls: 'ok' },
   partial:    { fa: 'ناقص',       cls: 'warn' },
@@ -12107,6 +12115,7 @@ function setupShowErr(text) {
 function setupRender(d) {
   const list = document.getElementById('setupList');
   const sum = document.getElementById('setupSummary');
+  const at = document.getElementById('setupAt');
   if (!list || !sum) return;
   const stages = Array.isArray(d.stages) ? d.stages : [];
   const counts = { done: 0, partial: 0, missing: 0, not_sensed: 0, not_built: 0 };
@@ -12129,6 +12138,9 @@ function setupRender(d) {
       `</li>`;
   }
   list.innerHTML = html;
+  // When the server read the stages (generated_at, its own clock, in UTC), shown in this browser's clock as the other read times are.
+  const when = Date.parse(String(d.generated_at || ''));
+  if (at) at.textContent = Number.isFinite(when) ? 'خوانده‌شده در ساعت ' + new Date(when).toLocaleTimeString() : '';
 }
 
 // Reads the checklist with one GET. A read asked for while one is in flight runs once more after it, so a change made meanwhile
@@ -12144,10 +12156,13 @@ async function setupRefresh() {
   const failed = () => 'پاسخ سرور نرسید؛ دوباره به‌روزرسانی را بزنید.' + (setupShown ? ' فهرست زیر آخرین پاسخ خوانده‌شده است.' : '');
   try {
     const d = await serverFetch('/api/setup/status', { method: 'GET' }, jsonOr(() => null));
-    if (d && typeof d === 'object' && Array.isArray(d.stages)) {
+    if (d && typeof d === 'object' && Array.isArray(d.stages) && d.stages.length > 0) {
       setupRender(d);
       setupShown = true;
       setupShowErr(d.problem ? String(d.problem) : '');
+    } else if (d && typeof d === 'object' && typeof d.problem === 'string' && d.problem) {
+      // A failed read answers with no stages. The card keeps the last answer it drew, and the server's problem text is shown above it.
+      setupShowErr(String(d.problem) + (setupShown ? ' فهرست زیر آخرین پاسخ خوانده‌شده است.' : ''));
     } else {
       setupShowErr(failed());
     }

@@ -11,15 +11,18 @@
 //   2  the card's only control is the refresh button, which calls setupRefresh() and moves nothing (no data-motion, no other
 //      control); the block names no route but /api/setup/status, sends only GET, and has no timer, no storage and no poller;
 //      the server answers that route as a GET;
-//   3  the card's hooks are where the plan says: the Production tab opens with a read, Reset and the sensor check and the Z zero
-//      read the checklist again (the Reset and the Z zero also when their call fails);
+//   3  the card's hooks are where the plan says: the Production tab opens with a read; Reset, the sensor check, the Z zero, the head
+//      reset, a feeder change, a job save or load, and the board origin each read the checklist again (the Reset, the Z zero and
+//      the head reset also when their call fails); the origin is stored with the datum id it was taken against;
 //   4  nothing is requested at boot; one GET per refresh; one read at a time, and a request made meanwhile runs once more after;
 //   5  every stage is drawn in the server's order, grouped, with its state label and class, detail and next step; a value from
 //      the server is escaped (markup in a title, a detail or an action is text); an unknown state reads as unknown; an empty
 //      action draws nothing;
 //   6  the summary counts the stages by state; a failed read (no JSON, a network error, a problem answer) says so and keeps the
 //      last answer drawn; an aborted read (STOP, Disarm) changes nothing and is not an error; the button is disabled while a read
-//      is in flight.
+//      is in flight;
+//   7  the read time (generated_at, in this browser's clock) is shown under the list, and not shown when the answer has none; a
+//      problem answer with no stages keeps the last list and its summary, and shows its text above them (N14, I3).
 //
 // WARNING Nothing here is a safety function, and neither is the card. A green run says the page reads and draws what the server
 // answers; it says nothing about the machine. The standing residuals are unchanged: a single-channel E-stop that needs a person;
@@ -106,6 +109,12 @@ report('3 pressResetRun reads the checklist again, whatever the Reset answers (i
 report('3 sensorCheckAll reads the checklist again in its finally', /finally \{[^}]*setupRefresh\(\);[^}]*\}/.test(bodyOf('sensorCheckAll')));
 report('3 zZeroHere reads the checklist again, whatever the call answers',
   /try \{ await api\('\/api\/head\/z-zero-here'\); \} finally \{ setupRefresh\(\); \}/.test(bodyOf('zZeroHere')));
+report('3 zHomeBoardRun (the head reset) reads the checklist again in its finally', /\} finally \{ setupRefresh\(\); \}/.test(bodyOf('zHomeBoardRun')));
+report('3 fdhCall reads the checklist after a good answer (a feeder teach, a depth or a head change)', /fdhRender\(\);\s*setupRefresh\(\)/.test(bodyOf('fdhCall')));
+report('3 saveJob reads the checklist after a saved job', /setupRefresh\(\)/.test(bodyOf('saveJob')));
+report('3 loadJob reads the checklist after a loaded job', /setupRefresh\(\)/.test(bodyOf('loadJob')));
+report('3 teachBoardOrigin stores the datum id the origin was taken against',
+  /boardOrigin = \{ x: \+machineState\.x, y: \+machineState\.y, datum_id: machineState\.datum_id \|\| null \}/.test(bodyOf('teachBoardOrigin')));
 
 // ============================== 4-6. run the block against a stub DOM and a fake fetch ==============================
 function makeDom() {
@@ -189,6 +198,9 @@ report('5 an empty action draws no next-step line', (list.match(/su-action/g) ||
 report('5 the summary counts the stages by state (6 stages: 1 done, 1 partial, 1 missing, 1 not sensed, 1 not built, 1 unknown)',
   summaryText === '۶ مورد: ۱ انجام شد؛ ۱ ناقص؛ ۱ انجام نشده؛ ۱ حسگر ندارد؛ ۱ ساخته نشده.', summaryText);
 report('5 the summary line is shown, and no error line', dom.getElementById('setupErr').style.display === 'none' && dom.getElementById('setupErr').textContent === '');
+const atText = dom.getElementById('setupAt').textContent;
+report('7 the read time is drawn under the list from generated_at, in this browser clock (N14)',
+  /خوانده.شده در ساعت/.test(atText) && atText.endsWith(new Date(Date.parse(fixture.generated_at)).toLocaleTimeString()), atText);
 
 // 6 failures
 responder = notJson;
@@ -205,11 +217,15 @@ await flush();
 report('6 a network error says so, and the list is still the last answer', /پاسخ سرور نرسید/.test(dom.getElementById('setupErr').textContent) &&
   dom.getElementById('setupList').innerHTML === list);
 
+const sumBeforeProblem = dom.getElementById('setupSummary').textContent;
 responder = ok({ stages: [], summary: {}, problem: 'وضعیت راه‌اندازی خوانده نشد: <b>boom</b>' });
 await run('setupRefresh()');
 await flush();
-report('6 a problem answer shows its text as text, and draws no stages',
-  dom.getElementById('setupErr').textContent === 'وضعیت راه‌اندازی خوانده نشد: <b>boom</b>' && dom.getElementById('setupSummary').textContent.startsWith('۰ مورد'));
+const probErr = dom.getElementById('setupErr').textContent;
+report('6 a problem answer with no stages shows its text as text, above the last answer (I3)',
+  probErr.startsWith('وضعیت راه‌اندازی خوانده نشد: <b>boom</b>') && /فهرست زیر آخرین پاسخ/.test(probErr), probErr);
+report('6 a problem answer with no stages keeps the last list and its summary (I3: they are not cleared)',
+  dom.getElementById('setupList').innerHTML === list && dom.getElementById('setupSummary').textContent === sumBeforeProblem);
 
 // 6 an aborted read changes nothing and is not an error
 responder = ok(fixture);
@@ -273,6 +289,7 @@ await run('setupRefresh()');
 await flush();
 report('5 an unknown group name is drawn escaped, not as markup',
   oddDom.getElementById('setupList').innerHTML.includes('mystery&lt;b&gt;') && !oddDom.getElementById('setupList').innerHTML.includes('mystery<b>'));
+report('7 an answer with no generated_at shows no read time', oddDom.getElementById('setupAt').textContent === '');
 
 // a valid empty answer clears the error line
 ctx.document = dom;

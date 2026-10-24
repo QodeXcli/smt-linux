@@ -1,24 +1,38 @@
 ﻿# Offline test of the startup checklist (setup stages, step 1): Get-SetupStatus, Get-SetupStatusAnswer and the route GET /api/setup/status
 # in webui-server.ps1. It takes the server's REAL functions (scripts/lib/load_server.ps1), runs them against a temporary folder that holds
 # the files they read, and runs the route clause and the homing-wait branch of the server with fake requests. It moves nothing, opens no
-# socket, sends no UDP and no ZMC command, and writes nothing outside its own temporary folder.
+# socket, sends no UDP and no ZMC command, and writes nothing outside its own temporary folder (the production counters and the log are
+# written only by the server's own Add-ProductionRecord, into that folder).
 #
 # What it proves:
 #   (A) the shape: 21 stages in the order of docs/SETUP-STATUS.md, each with id, group, title, state, detail and action; the five states
-#       and the five groups only; no duplicate id; the summary counts add up to the stage count;
+#       and the five groups only; no duplicate id; the summary counts add up to the stage count; every title is Persian;
 #   (B) an empty machine (no files, nothing set): no stage is done, and each stage says what it is (missing, not_sensed, not_built);
-#   (C) every state is reached by a rule, and each rule fires on its own case: done, partial, missing, not_sensed, not_built;
-#   (D) the seed is never measured (a seed-only nozzle file leaves nozzle_offsets and nozzle_focus undone);
-#   (E) the placeholder focus 600 is never done (a calibrated nozzle at 600 leaves nozzle_focus undone, and the detail names 600);
+#   (C) every state is reached by a rule, and each rule fires on its own case: done, partial, missing, not_sensed, not_built. The head Z
+#       stage is never done (B2); test placement is never partial (I8);
+#   (D) the seed is never measured (a seed-only nozzle file leaves nozzle_offsets and nozzle_focus undone), and neither is a calibrated
+#       nozzle whose offsets came from the factory file (D-a);
+#   (E) the placeholder focus 600 is never done; a focus on an uncalibrated nozzle does not count (E-b);
 #   (F) the feeders the job names are the ones counted, or all 80 when it names none;
-#   (G) the production log: a production run is not a dry run, a route test or an air run is; test_placement is not_built with no run;
+#   (G) the run counts come from production-counters.json (the counts since its zeroing), through the server's own Add-ProductionRecord;
 #   (H) an unreadable calibration file is refused, not replaced: the file is byte for byte as it was, and its stages are not done;
 #   (I) the route is read-only: the files of the temporary folder are unchanged (hash of each) and $machineState is unchanged, for the
-#       route clause, the homing-wait branch and the function itself;
+#       route clause, the homing-wait branch and the function itself; the checklist creates no file when none exists (I11c);
+#   (I4) the feeder depth is done only for 0 < depth <= 50 mm (-5, 0, 0.5, 50, 51, 12.5, none);
+#   (I5) the vacuum detail says the server does not read the sensor; the air-pressure detail says the server does not read it;
+#   (I6) every control an action names (in «») is a label the page shows (webui/index.html);
+#   (I7) no English in any title, detail or action of the scenarios, except the units and the labels the page itself uses (mm, px, CAD,
+#       Home, and the single axis letters);
+#   (I8) test placement is never done and never partial, whatever the count;
+#   (I10) the board origin is done only against the datum in force now; partial when the datum differs or is not recorded; an origin
+#       with no components is loaded and reads as done when its datum matches;
+#   (I11) the zero-determinant rule for the camera matrices (|det| at least 1.0), and the checklist creates no file;
 #   (J) the route is served during a run (the busy allowlist lets it through, in any case, and a paused run too) and during a homing or
 #       other wait (Test-StopRequested answers it, and still refuses a state-changing request such as /api/jog as busy);
 #   (K) the route is a read in the queue's terms (a GET that a STOP does not supersede), and the route clause is in the main loop once;
-#   (L) the production log is read in a few tenths of a second even when it holds 20 000 records.
+#   (L) the checklist does not read production-log.jsonl (no function it runs refers to $prodLogFile; a locked-out log with 20 000
+#       records does not change its answer), and it answers in under one second with that log present;
+#   (O) tripwires: no ZMC command, no UDP frame, no gantry move and no datum set was made by any scenario (each sender counts its calls).
 #
 # WARNING None of this is a safety function, and a green run is not a machine check. The checklist states what the files and the server's
 # memory say; a "done" says a record exists, not that the machine is in that state. The standing residuals are unchanged: the E-stop is
@@ -55,6 +69,21 @@ $script:listener = [pscustomobject]@{ IsListening = $false }
 $script:busyWhat = 'homing'
 $script:run = $null
 
+# --- tripwires (O): every sender and every stop path is replaced by a counter. The checklist and the routes and waits tested here must
+# call none of them. Defined after the dot-source, as the stand-ins above are.
+$script:tripCount = 0
+$script:tripNames = New-Object System.Collections.ArrayList
+function Zmc-Exec { $script:tripCount++; [void]$script:tripNames.Add('Zmc-Exec') }
+function Send-Head-Udp { $script:tripCount++; [void]$script:tripNames.Add('Send-Head-Udp') }
+function Send-Gantry-Udp { $script:tripCount++; [void]$script:tripNames.Add('Send-Gantry-Udp') }
+function Send-VacuumFrame { $script:tripCount++; [void]$script:tripNames.Add('Send-VacuumFrame') }
+function Send-StopFrame { $script:tripCount++; [void]$script:tripNames.Add('Send-StopFrame') }
+function Send-StopRapid { $script:tripCount++; [void]$script:tripNames.Add('Send-StopRapid') }
+function Send-StopBoardFrames { $script:tripCount++; [void]$script:tripNames.Add('Send-StopBoardFrames') }
+function Start-GantryMoveTo { $script:tripCount++; [void]$script:tripNames.Add('Start-GantryMoveTo') }
+function Set-Datum { $script:tripCount++; [void]$script:tripNames.Add('Set-Datum') }
+function Invoke-SoftwareStop { $script:tripCount++; [void]$script:tripNames.Add('Invoke-SoftwareStop') }
+
 Add-Type -TypeDefinition @"
 public class SetupFakeResponse {
     public long ContentLength64;
@@ -89,12 +118,13 @@ function Get-TreeHash {
 }
 
 # The machine's in-memory state as the server holds it, small: only what the checklist reads plus what the other routes touch.
-function Set-TestMachineState([bool]$datumSet, [string]$datumSource, [bool]$zHomed, $zUnhomed, $vacuumOn) {
+# $datumId is the id Set-Datum gives the datum in force (null when none is set).
+function Set-TestMachineState([bool]$datumSet, [string]$datumSource, [bool]$zHomed, $zUnhomed, $vacuumOn, [string]$datumId = $null) {
     $valves = @{}
     for ($n = 1; $n -le 12; $n++) { $valves["v_$n"] = $false }
     foreach ($n in @($vacuumOn)) { if ($n) { $valves["v_$n"] = $true } }
     $script:machineState = [hashtable]::Synchronized(@{
-        armed = $false; datum_set = $datumSet; datum_source = $datumSource; datum_id = $null; datum_at = $null
+        armed = $false; datum_set = $datumSet; datum_source = $datumSource; datum_id = $datumId; datum_at = $null
         z_homed = $zHomed; z_unhomed = @($zUnhomed); valves = $valves; last = "test"
         x = 0.0; y = 0.0; homing_active = $false
     })
@@ -123,24 +153,24 @@ function New-MeasuredCalibration([int]$measured, [bool]$withTopLink) {
     return (New-TestCalibration $h $withTopLink)
 }
 
-# Feeders 1..$taught with x, y and depth, the first $pneumatic of them pneumatic, the rest unknown.
-function New-TestFeeders([int]$taught, [int]$pneumatic) {
+# Feeders 1..$taught with x, y and depth, the first $pneumatic of them pneumatic, the rest unknown. The default depth is 12.5 mm.
+function New-TestFeeders([int]$taught, [int]$pneumatic, $depth = 12.5) {
     $f = [ordered]@{}
     for ($n = 1; $n -le $taught; $n++) {
         $kind = "unknown"; if ($n -le $pneumatic) { $kind = "pneumatic" }
-        $f["$n"] = [ordered]@{ x_mm = [double](10 + $n); y_mm = [double](20 + $n); pick_depth_mm = 33.0; depth_source = "test"; kind = $kind }
+        $f["$n"] = [ordered]@{ x_mm = [double](10 + $n); y_mm = [double](20 + $n); pick_depth_mm = $depth; depth_source = "test"; kind = $kind }
     }
     return [ordered]@{ version = 1; feeders = $f }
 }
 
 # Feeders with exactly the numbers given (for a job that names some of them), the first $pneumatic of those pneumatic, the rest unknown.
-function New-TestFeederSet([int[]]$nums, [int]$pneumatic) {
+function New-TestFeederSet([int[]]$nums, [int]$pneumatic, $depth = 12.5) {
     $f = [ordered]@{}
     $i = 0
     foreach ($n in $nums) {
         $i++
         $kind = "unknown"; if ($i -le $pneumatic) { $kind = "pneumatic" }
-        $f["$n"] = [ordered]@{ x_mm = [double](10 + $n); y_mm = [double](20 + $n); pick_depth_mm = 33.0; depth_source = "test"; kind = $kind }
+        $f["$n"] = [ordered]@{ x_mm = [double](10 + $n); y_mm = [double](20 + $n); pick_depth_mm = $depth; depth_source = "test"; kind = $kind }
     }
     return [ordered]@{ version = 1; feeders = $f }
 }
@@ -149,9 +179,10 @@ function New-TestCycle([bool]$air, [bool]$reject, [bool]$production) {
     return [ordered]@{ version = 1; first_run_done = [ordered]@{ air = $air; pick_to_reject = $reject; production = $production } }
 }
 
-function New-TestJob([bool]$withOrigin, [int]$fiducials, [int[]]$feeders) {
+# job.json as the page saves it. The origin carries the datum id it was taken against ($datumId; null for none).
+function New-TestJob([bool]$withOrigin, [int]$fiducials, [int[]]$feeders, [string]$datumId = $null) {
     $origin = $null
-    if ($withOrigin) { $origin = [ordered]@{ x = 100.5; y = 200.25 } }
+    if ($withOrigin) { $origin = [ordered]@{ x = 100.5; y = 200.25; datum_id = $datumId } }
     $marks = @()
     for ($i = 0; $i -lt 2; $i++) {
         if ($i -lt $fiducials) { $marks += [ordered]@{ x = [double](5 + $i); y = [double](6 + $i); ref = "M" + ($i + 1) } } else { $marks += $null }
@@ -168,7 +199,14 @@ function New-TestJob([bool]$withOrigin, [int]$fiducials, [int[]]$feeders) {
         fiducials = [ordered]@{ mode = "panel"; tol_mm = 0.3; marks = $marks }; components = $comps }
 }
 
-# Writes the production log: $prod production records, $route route tests, $air air runs (kind route_test, mode air).
+# A job with an origin and no components (the page saves this after a board origin is taken and before a CSV is loaded).
+function New-TestOriginOnlyJob([string]$datumId = $null) {
+    return [ordered]@{ saved_at = "2026-10-24T00:00:00Z"; name = "origin only"; board_origin = [ordered]@{ x = 100.5; y = 200.25; datum_id = $datumId }
+        flip_x = $false; flip_y = $true; fiducials = [ordered]@{ mode = "panel"; tol_mm = 0.3; marks = @($null, $null) }; components = @() }
+}
+
+# Writes the production LOG (production-log.jsonl): $prod production records, $route route tests, $air air runs. The checklist does NOT read
+# it (section L); this is for the size of the log only.
 function Write-TestProdLog([int]$prod, [int]$route, [int]$air) {
     $lines = New-Object System.Collections.ArrayList
     for ($i = 0; $i -lt $prod; $i++) { [void]$lines.Add((@{ kind = "production"; mode = "production"; run_uid = "p$i"; boards = 1; placements = 4 } | ConvertTo-Json -Compress)) }
@@ -176,6 +214,12 @@ function Write-TestProdLog([int]$prod, [int]$route, [int]$air) {
     for ($i = 0; $i -lt $air; $i++) { [void]$lines.Add((@{ kind = "route_test"; mode = "air"; run_uid = "a$i"; boards = 1; placements = 0 } | ConvertTo-Json -Compress)) }
     if ($lines.Count -eq 0) { return }
     [System.IO.File]::WriteAllText($prodLogFile, (($lines -join "`n") + "`n"), $utf8)
+}
+
+# One completed run, written through the server's own writer (Add-ProductionRecord: the log line and the counter file). Returns its result.
+function Add-TestRun([string]$kind, [string]$mode, [int]$boards, [int]$placements) {
+    $uid = "u" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+    return (Add-ProductionRecord @{ kind = $kind; mode = $mode; run_uid = $uid; boards = $boards; placements = $placements })
 }
 
 # The machine's gantry and camera values as the server holds them: the defaults from the server text, with the camera matrices set or not.
@@ -202,9 +246,16 @@ $groupOf = @{ datum = 'start'; head_z = 'start'; air_pressure = 'start'; vacuum 
     board_origin = 'board'; fiducials = 'board'; dry_run = 'run'; test_placement = 'run'; first_run = 'run' }
 $allStates = @('done', 'partial', 'missing', 'not_sensed', 'not_built')
 
-# Every scenario's stage map is kept, so the test can say which state each rule reached.
+# Every scenario's stage map is kept, so the test can say which state each rule reached, and every stage row is kept for the text checks (I6, I7).
 $seenStates = @{}
-function Record-Seen($map) { foreach ($k in $map.Keys) { if (-not $seenStates.ContainsKey($k)) { $seenStates[$k] = @{} }; $seenStates[$k][[string]$map[$k].state] = $true } }
+$allStageRows = New-Object System.Collections.ArrayList
+function Record-Seen($map) {
+    foreach ($k in $map.Keys) {
+        if (-not $seenStates.ContainsKey($k)) { $seenStates[$k] = @{} }
+        $seenStates[$k][[string]$map[$k].state] = $true
+        [void]$allStageRows.Add($map[$k])
+    }
+}
 
 # ======================================================================================================================
 # (B) an empty machine: no files, nothing set
@@ -213,7 +264,6 @@ Set-TestMachineState $false $null $false @() @()
 Set-TestCameras $false $false
 $headCfg.nozzle_count = 8
 $homingCfg.method = "none"
-$script:prodLogFile = $prodLogFile
 $stages = @(Get-SetupStatus)
 $m = Get-StageMap $stages
 Record-Seen $m
@@ -235,54 +285,115 @@ foreach ($s in $stages) { if ([string]$s.title -notmatch '[؀-ۿ]') { $titleFa =
 Check $titleFa "(A) every title is Persian"
 
 Check (@($stages | Where-Object { $_.state -eq 'done' }).Count -eq 0) "(B) an empty machine: no stage is done"
-Check ($m.datum.state -eq 'missing' -and $m.datum.action -eq "ARM و سپس Reset را بزنید؛ اگر سنسورها هنوز بررسی نشده‌اند، اول چک سنسور را انجام دهید") "(B) datum is missing, with the operator's next step"
+Check ($m.datum.state -eq 'missing' -and $m.datum.action -eq "«⟲ ریست» را بزنید؛ گانتری با سنسورهای Home خودش روی مبدأ می‌رود. اگر سنسورها هنوز بررسی نشده‌اند، اول «بررسی سنسورها» را بزنید.") "(B) datum is missing, with the page's own control names as the next step"
 Check ($m.head_z.state -eq 'missing' -and $m.top_cal.state -eq 'missing' -and $m.bottom_cal.state -eq 'missing' -and $m.top_link.state -eq 'missing') "(B) head Z, both cameras and the imprint are missing"
-Check ($m.top_link.action -eq "imprint را انجام دهید" -and $m.top_cal.action -eq "کالیبراسیون دوربین بالا (vcal B1) را انجام دهید؛ هنوز پاس نشده") "(B) the imprint and top-camera actions are the ones the spec gives"
+Check ($m.top_link.action -match 'مرحلهٔ «۱\) جای نازل ۱ با رد فشار»' -and $m.top_cal.action -match 'اجرای کالیبراسیون صفحه') "(B) the imprint and top-camera actions name the page's steps"
 Check ($m.nozzle_offsets.state -eq 'missing' -and $m.nozzle_focus.state -eq 'missing' -and $m.nozzle_focus.detail -match '۶۰۰') "(B) no calibration file: offsets and focus missing, and the focus detail names the placeholder 600"
 Check ($m.feeders_taught.state -eq 'missing' -and $m.feeders_taught.detail -match '۰ از ۸۰') "(B) no feeder file: feeders taught is missing, counted against all 80"
-Check ($m.board_origin.state -eq 'missing' -and $m.board_origin.action -eq "فایل CSV را بارگذاری کنید") "(B) no job: board origin is missing with the CSV action"
+Check ($m.board_origin.state -eq 'missing' -and $m.board_origin.action -match 'فایل CSV برد را در زبانهٔ «📐 برد و چیدمان» بارگذاری کنید') "(B) no job: board origin is missing with the CSV action"
 Check ($m.fiducials.state -eq 'missing' -and $m.fiducials.detail -match '^اختیاری') "(B) no job: fiducials is missing and says it is optional"
-Check ($m.dry_run.state -eq 'missing' -and $m.test_placement.state -eq 'not_built' -and $m.first_run.state -eq 'missing') "(B) no log and no first run: dry run missing, test placement not built, first run missing"
+Check ($m.dry_run.state -eq 'missing' -and $m.test_placement.state -eq 'not_built' -and $m.first_run.state -eq 'missing') "(B) no counters and no first run: dry run missing, test placement not built, first run missing"
 Check ($m.air_pressure.state -eq 'not_sensed' -and $m.vacuum.state -eq 'not_sensed') "(B) air pressure and vacuum are not sensed"
 Check ($m.nozzle_theta.state -eq 'not_built' -and $m.feeder_pitch.state -eq 'not_built' -and $m.feeder_window.state -eq 'not_built') "(B) zero theta, feeder pitch and feeder window are not built"
 Check ($m.nozzle_runout.state -eq 'partial' -and $m.nozzle_runout.detail -match 'جدول کالیبراسیون') "(B) the runout test is partial, and its detail says the result is kept in the calibration file and not judged here"
-Check ($m.air_pressure.detail -eq "هیچ حسگر فشار به کنترل وصل نیست؛ فشار را روی منبع با دست بخوانید." -and $m.vacuum.detail.StartsWith("حسگر خلأ ZSE30A به ZMC وصل نیست؛ وجود خلأ فقط فرمان است، نه خوانش.")) "(B) the air and vacuum details are the ones the spec gives, the vacuum one with no belief when none is commanded"
-Check ($m.vacuum.detail -match 'هیچ خلأی فرمان داده نشده') "(B) with no vacuum commanded the vacuum detail says so as a belief"
+Check ($m.air_pressure.detail -eq "سرور حسگر فشار هوا را نمی‌خواند؛ فشار را روی منبع با دست بخوانید." -and $m.vacuum.detail.StartsWith("حسگر خلأ نازل‌ها: سرور این حسگر را نمی‌خواند؛ وجود خلأ فقط فرمان است، نه خوانش.")) "(I5) the air and vacuum details say the server does not read the sensor (no claim about the wiring)"
+Check ($m.vacuum.detail -match 'هیچ خلأی فرمان داده نشده') "(I5) with no vacuum commanded the vacuum detail says so as a belief"
 Check ($m.nozzle_theta.detail -eq "زیرو θ هنوز ساخته نشده؛ چرخش‌ها از صفر فرض می‌شوند." -and $m.feeder_pitch.detail -eq "تست گام نوار هنوز ساخته نشده" -and $m.feeder_window.detail -eq "چک پنجرهٔ برداشت با دوربین هنوز ساخته نشده") "(B) the not-built details are the ones the spec gives"
-Check ($m.test_placement.detail -match 'قرارگیری ثبت شده، اندازه‌گیری بعد از قرارگیری ساخته نشده') "(B) test placement names the measurement that is not built"
+Check ($m.test_placement.detail -match 'اندازه‌گیری بعد از قرارگیری ساخته نشده است') "(I8) test placement names the measurement that is not built"
 
 $sum = Get-SetupSummary $stages
 Check ($sum.total -eq 21 -and ($sum.done + $sum.partial + $sum.missing + $sum.not_sensed + $sum.not_built) -eq 21 -and $sum.not_sensed -eq 2 -and $sum.done -eq 0) "(A) the summary counts add up: 21 stages, 2 not sensed, none done on an empty machine"
 
-# ======================================================================================================================
-# (C) the full set: every stage that can be done, is done
+# (I11c) the checklist creates no file: the empty folder is still empty after it has run, and so after the answer too
 Clear-TestDir
-Set-TestMachineState $true "switch_home" $true @() @()
+Set-TestMachineState $false $null $false @() @()
+$null = @(Get-SetupStatus)
+$null = Get-SetupStatusAnswer
+$made = @(Get-ChildItem -LiteralPath $dir -Force)
+Check ($made.Count -eq 0) "(I11) with no file in the folder, the checklist and its answer create none (feeders.json, calibration, cycle, job and counters all stay absent) (got $($made.Count))"
+
+# ======================================================================================================================
+# (C) the full set: every stage that can be done, is done (B1, B2 and I8 hold here too)
+Clear-TestDir
+Set-TestMachineState $true "switch_home" $true @() @() "d-full"
 Set-TestCameras $true $true
 $homingCfg.method = "switch"
 Write-TestJson $calibFile (New-MeasuredCalibration 8 $true)
 Write-TestJson $feedersFile (New-TestFeeders 80 80)
 Write-TestJson $cycleFile (New-TestCycle $true $true $true)
-Write-TestJson $jobFile (New-TestJob $true 2 @())
-Write-TestProdLog 1 1 0
+Write-TestJson $jobFile (New-TestJob $true 2 @() "d-full")
+[void](Add-TestRun 'route_test' 'pick_to_reject' 1 2)
+[void](Add-TestRun 'production' 'production' 1 4)
 $stages = @(Get-SetupStatus)
 $m = Get-StageMap $stages
 Record-Seen $m
-Check ($m.datum.state -eq 'done') "(C) datum set on the home sensors is done"
-Check ($m.head_z.state -eq 'done' -and $m.head_z.action -eq "") "(C) head Z is done when every fitted nozzle is known"
+Check ($m.datum.state -eq 'done') "(C) datum set on the home sensors with method switch is done"
+Check ($m.head_z.state -eq 'partial' -and $m.head_z.action -ne "" -and $m.head_z.detail -match 'باور') "(B2) head Z is never done: with every fitted nozzle known it is partial, its action is given, and the detail says it is a belief"
 Check ($m.top_cal.state -eq 'done' -and $m.bottom_cal.state -eq 'done') "(C) both camera scales are done when all four entries are set"
 Check ($m.top_link.state -eq 'done') "(C) the top link is done with numeric x and y"
 Check ($m.nozzle_offsets.state -eq 'done' -and $m.nozzle_offsets.detail -match '^۸ از ۸ نازل') "(C) offsets are done for the fitted nozzles, and the detail reads n of 8"
 Check ($m.nozzle_focus.state -eq 'done') "(C) focus is done when every calibrated nozzle has a measured depth"
 Check ($m.nozzle_runout.state -eq 'partial') "(C) runout stays partial by rule"
 Check ($m.feeders_taught.state -eq 'done' -and $m.feeder_depth.state -eq 'done' -and $m.feeder_kind.state -eq 'done') "(C) all 80 feeders taught, with a depth and a pneumatic kind, are done"
-Check ($m.board_origin.state -eq 'done' -and $m.fiducials.state -eq 'done') "(C) the board origin and two fiducials are done"
-Check ($m.dry_run.state -eq 'done') "(C) a route test in the log is a done dry run"
-Check ($m.test_placement.state -eq 'partial' -and $m.test_placement.detail -match '^۱ اجرای تولید') "(C) a production run logged makes test placement partial, with its count"
+Check ($m.board_origin.state -eq 'done' -and $m.fiducials.state -eq 'done') "(I10) the board origin, taken against the datum in force, and two fiducials are done"
+Check ($m.dry_run.state -eq 'done') "(G) a route test in the counters is a done dry run"
+Check ($m.test_placement.state -eq 'not_built' -and $m.test_placement.detail -match '^۱ اجرای تولید') "(I8) a production run counted makes no difference to test placement: not built, the detail gives the count"
 Check ($m.first_run.state -eq 'done') "(C) first runs of all three modes make first run done"
 Check ($m.air_pressure.state -eq 'not_sensed' -and $m.vacuum.state -eq 'not_sensed') "(C) the two sensors that are not wired stay not sensed, even on a full machine"
 $sum = Get-SetupSummary $stages
-Check ($sum.done -eq 14 -and $sum.partial -eq 2 -and $sum.missing -eq 0 -and $sum.not_built -eq 3 -and $sum.not_sensed -eq 2) "(C) full machine counts: 14 done, 2 partial (runout and test placement), 3 not built (theta, pitch, window), 2 not sensed, 0 missing (got done $($sum.done), partial $($sum.partial), missing $($sum.missing), not built $($sum.not_built), not sensed $($sum.not_sensed))"
+Check ($sum.done -eq 13 -and $sum.partial -eq 2 -and $sum.missing -eq 0 -and $sum.not_built -eq 4 -and $sum.not_sensed -eq 2) "(C) full machine counts: 13 done, 2 partial (head Z and runout), 4 not built (theta, pitch, window, test placement), 2 not sensed, 0 missing (got done $($sum.done), partial $($sum.partial), missing $($sum.missing), not built $($sum.not_built), not sensed $($sum.not_sensed))"
+
+# ======================================================================================================================
+# (B1) the datum: done only when set by the home sensors (exactly switch_home) with the switch method; any other source is partial, and its
+# detail says how it was set in Persian. Not set is missing, whatever the method.
+Clear-TestDir
+$homingCfg.method = "switch"
+Set-TestMachineState $true "switch_home" $false @() @()
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.datum.state -eq 'done') "(B1) switch_home with the switch method: done"
+Set-TestMachineState $true "switch_home" $false @() @()
+$homingCfg.method = "none"
+$m = Get-StageMap (Get-SetupStatus)
+Record-Seen $m
+Check ($m.datum.state -eq 'partial' -and $m.datum.detail -match 'روش گانتری روی «سنسور Home» نیست') "(B1) switch_home with method none: partial, and the detail says the method is not the switch"
+$homingCfg.method = "switch"
+Set-TestMachineState $true "mark" $false @() @()
+$m = Get-StageMap (Get-SetupStatus)
+Record-Seen $m
+Check ($m.datum.state -eq 'partial' -and $m.datum.detail -match 'از روی علامت مرجع دوربین بالا') "(B1) mark: partial, and the detail names the reference mark in Persian"
+Set-TestMachineState $true "corner_manual" $false @() @()
+$m = Get-StageMap (Get-SetupStatus)
+Record-Seen $m
+Check ($m.datum.state -eq 'partial' -and $m.datum.detail -match 'با دست تنظیم شده') "(B1) corner_manual: partial, and the detail says it was set by hand"
+Set-TestMachineState $true "Switch_Home" $false @() @()
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.datum.state -eq 'partial') "(B1) a source that differs in case (Switch_Home) is not switch_home: partial (the match is exact)"
+Set-TestMachineState $true $null $false @() @()
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.datum.state -eq 'partial' -and $m.datum.detail -match 'ثبت نشده') "(B1) a datum with no recorded source: partial, and the detail says the method is not recorded"
+Set-TestMachineState $true "mark" $false @() @()
+$homingCfg.method = "switch"
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.datum.state -eq 'partial') "(B1) mark with the switch method is still partial: only switch_home is done"
+Set-TestMachineState $false $null $false @() @()
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.datum.state -eq 'missing') "(B1) no datum in this session: missing, whatever the method"
+
+# ======================================================================================================================
+# (B2) head Z: never done. Partial when some nozzles are known (however many), missing when none is, and the detail calls it a belief.
+Clear-TestDir
+Set-TestMachineState $false $null $true @(3, 4) @()
+$stages = @(Get-SetupStatus)
+$m = Get-StageMap $stages
+Record-Seen $m
+Check ($m.head_z.state -eq 'partial' -and $m.head_z.detail -match '^۶ از ۸' -and $m.head_z.detail -match 'نامشخص: ۳، ۴') "(B2) homed, with 3 and 4 not reset: partial, 6 of 8, and the detail names 3 and 4"
+Check ($m.head_z.detail -match 'باور') "(B2) the detail says the height is the server's belief"
+Set-TestMachineState $false $null $false @() @()
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.head_z.state -eq 'missing' -and $m.head_z.action -match 'ریست هد') "(B2) never homed: head Z missing, with the page's head reset as the next step"
+Set-TestMachineState $false $null $true @() @()
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.head_z.state -eq 'partial' -and $m.head_z.detail -match 'همهٔ نازل‌ها' -and $m.head_z.detail -match 'باور') "(B2) homed with nothing unhomed: head Z is partial, not done, and says it is a belief"
 
 # ======================================================================================================================
 # (D) a seed-only nozzle file: the factory seed is never a measurement
@@ -296,6 +407,14 @@ Record-Seen $m
 Check ($m.nozzle_offsets.state -eq 'missing' -and $m.nozzle_offsets.detail -match '^۰ از ۸ نازل') "(D) a seed-only file: nozzle offsets missing, 0 of 8 measured"
 Check ($m.nozzle_focus.state -eq 'missing') "(D) a seed-only file: focus missing (no nozzle is calibrated, and the seed is 600)"
 Check ($m.top_link.state -eq 'missing') "(D) a file with no top link: the imprint is missing"
+
+# (D-a) a calibrated nozzle whose offsets came from the factory file is not measured
+$h = @{}
+for ($n = 1; $n -le 8; $n++) { $h[$n] = (New-TestNozzle $n $true $seedSource 350 ([double](($n - 1) * 22)) 0.0 $null) }
+Write-TestJson $calibFile (New-TestCalibration $h $true)
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.nozzle_offsets.state -eq 'missing' -and $m.nozzle_offsets.detail -match '^۰ از ۸ نازل') "(D-a) eight calibrated nozzles whose offsets are the factory values: offsets missing, 0 of 8 measured"
+Check ($m.nozzle_focus.state -eq 'done') "(D-a) the focus is judged on its own: eight calibrated nozzles at 350 are done for focus"
 
 # ======================================================================================================================
 # (C2) partial offsets: 3 of 8 measured
@@ -323,18 +442,34 @@ Check ($m.nozzle_offsets.state -eq 'done') "(E) the offsets are measured here, s
 $h = @{}
 for ($n = 1; $n -le 8; $n++) { $h[$n] = (New-TestNozzle $n $true "bottom camera, test" $(if ($n -le 4) { 350 } else { 600 }) ([double](($n - 1) * 22)) 0.1 $null) }
 Write-TestJson $calibFile (New-TestCalibration $h $true)
-$stages = @(Get-SetupStatus)
-$m = Get-StageMap $stages
+$m = Get-StageMap (Get-SetupStatus)
 Check ($m.nozzle_focus.state -eq 'partial' -and $m.nozzle_focus.detail -match '۴ از ۸ نازل') "(E) four measured and four at 600: focus partial, the detail names the 600 nozzles"
 $h = @{}
 for ($n = 1; $n -le 8; $n++) { $h[$n] = (New-TestNozzle $n $false "bottom camera, test" 600 ([double](($n - 1) * 22)) 0.1 $null) }
 Write-TestJson $calibFile (New-TestCalibration $h $true)
-$stages = @(Get-SetupStatus)
-$m = Get-StageMap $stages
+$m = Get-StageMap (Get-SetupStatus)
 Check ($m.nozzle_focus.state -eq 'missing' -and $m.nozzle_focus.detail -match 'هیچ نازلی کالیبره نشده') "(E) nothing calibrated: focus missing, never done for having no calibrated nozzle"
 
+# (E-b) a focus on an uncalibrated nozzle does not count: calibrated 1..4 at 600, uncalibrated 5..8 at a real 350
+$h = @{}
+for ($n = 1; $n -le 8; $n++) {
+    if ($n -le 4) { $h[$n] = (New-TestNozzle $n $true "bottom camera, test" 600 ([double](($n - 1) * 22)) 0.1 $null) }
+    else { $h[$n] = (New-TestNozzle $n $false "bottom camera, test" 350 ([double](($n - 1) * 22)) 0.1 $null) }
+}
+Write-TestJson $calibFile (New-TestCalibration $h $true)
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.nozzle_focus.state -eq 'missing') "(E-b) a real focus on the uncalibrated nozzles does not rescue the calibrated ones at 600: focus missing"
+$h = @{}
+for ($n = 1; $n -le 8; $n++) {
+    if ($n -le 4) { $h[$n] = (New-TestNozzle $n $true "bottom camera, test" 350 ([double](($n - 1) * 22)) 0.1 $null) }
+    else { $h[$n] = (New-TestNozzle $n $false "bottom camera, test" 600 ([double](($n - 1) * 22)) 0.1 $null) }
+}
+Write-TestJson $calibFile (New-TestCalibration $h $true)
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.nozzle_focus.state -eq 'done' -and $m.nozzle_focus.detail -match '۴ از ۴') "(E-b) the four calibrated nozzles at 350 are done; the uncalibrated ones at 600 are not counted at all"
+
 # ======================================================================================================================
-# (D2) a file that is there and cannot be read is refused: it is not replaced, and its stages are not done
+# (H) a file that is there and cannot be read is refused: it is not replaced, and its stages are not done
 Clear-TestDir
 Set-TestMachineState $false $null $false @() @()
 Write-TestFile $calibFile "{ this is not json"
@@ -357,36 +492,65 @@ Write-TestJson $jobFile (New-TestJob $false 0 @(3, 5))
 $stages = @(Get-SetupStatus)
 $m = Get-StageMap $stages
 Record-Seen $m
-Check ($m.feeders_taught.state -eq 'missing' -and $m.feeders_taught.detail -match 'فیدرهای این کار: ۲') "(F) the job names feeders 3 and 5, neither taught here (1, 2 and 4 are): missing, counted against 2"
+Check ($m.feeders_taught.state -eq 'missing' -and $m.feeders_taught.detail -match 'فیدرهای این کار: ۰ از ۲') "(F) the job names feeders 3 and 5, neither taught here (1, 2 and 4 are): missing, counted against 2"
 Write-TestJson $feedersFile (New-TestFeederSet @(3, 5) 0)
 $stages = @(Get-SetupStatus)
 $m = Get-StageMap $stages
-Check ($m.feeders_taught.state -eq 'done' -and $m.feeders_taught.detail -match '^۲ از ۲') "(F) feeders 3 and 5 taught and nothing else in the file: done, because only the job's two count"
-Check ($m.feeder_kind.state -eq 'missing' -and $m.feeder_kind.detail -match '۲ از ۲|۰ از ۲') "(F) the kind of the job's feeders is not pneumatic here: feeder kind missing against 2"
+Check ($m.feeders_taught.state -eq 'done' -and $m.feeders_taught.detail -match 'فیدرهای این کار: ۲ از ۲') "(F) feeders 3 and 5 taught and nothing else in the file: done, because only the job's two count"
+Check ($m.feeder_kind.state -eq 'missing' -and $m.feeder_kind.detail -match '۰ از ۲') "(F) the kind of the job's feeders is not pneumatic here: feeder kind missing against 2"
 Write-TestJson $feedersFile (New-TestFeeders 40 10)
 Write-TestJson $jobFile (New-TestJob $false 0 @())
 $stages = @(Get-SetupStatus)
 $m = Get-StageMap $stages
-Check ($m.feeders_taught.state -eq 'partial' -and $m.feeders_taught.detail -match '۴۰ از ۸۰') "(C) no job feeders: 40 of 80 taught makes feeders partial"
-Check ($m.feeder_depth.state -eq 'partial' -and $m.feeder_kind.state -eq 'partial' -and $m.feeder_kind.detail -match '۱۰ از ۸۰') "(C) 40 of 80 with a depth, 10 pneumatic: depth partial, kind partial with its count"
+Check ($m.feeders_taught.state -eq 'partial' -and $m.feeders_taught.detail -match '۴۰ از ۸۰') "(F) no job feeders: 40 of 80 taught makes feeders partial, counted against all 80"
+Check ($m.feeder_depth.state -eq 'partial' -and $m.feeder_kind.state -eq 'partial' -and $m.feeder_kind.detail -match '۱۰ از ۸۰') "(F) 40 of 80 with a depth, 10 pneumatic: depth partial, kind partial with its count"
 
-# ======================================================================================================================
-# (G) the production log: a production run is not a dry run; a route test or an air run is one
+# (I4) the feeder depth: done only for 0 < depth <= 50 mm, for every feeder the job names (one feeder each here)
+foreach ($case in @(@(-5, 'missing'), @(0, 'missing'), @(0.5, 'done'), @(12.5, 'done'), @(50, 'done'), @(51, 'missing'), @($null, 'missing'))) {
+    Clear-TestDir
+    Set-TestMachineState $false $null $false @() @()
+    Write-TestJson $feedersFile (New-TestFeederSet @(1) 1 $case[0])
+    Write-TestJson $jobFile (New-TestJob $false 0 @(1))
+    $mm = Get-StageMap (Get-SetupStatus)
+    Record-Seen $mm
+    $shown = "no value"; if ($null -ne $case[0]) { $shown = [string]$case[0] + " mm" }
+    Check ($mm.feeder_depth.state -eq $case[1]) "(I4) a depth of $shown gives feeder depth $($case[1]) (got $($mm.feeder_depth.state))"
+}
 Clear-TestDir
 Set-TestMachineState $false $null $false @() @()
-Write-TestProdLog 3 0 0
-$stages = @(Get-SetupStatus)
-$m = Get-StageMap $stages
+Write-TestJson $feedersFile (New-TestFeederSet @(1, 2, 3, 4) 0 33.0)
+Write-TestJson $jobFile (New-TestJob $false 0 @(1, 2, 3, 4))
+$mm = Get-StageMap (Get-SetupStatus)
+Check ($mm.feeder_depth.state -eq 'done') "(I4) four feeders at 33 mm each (a depth other than the fixture default): feeder depth done"
+Write-TestJson $feedersFile (New-TestFeederSet @(1, 2, 3, 4) 0 (-5))
+$mm = Get-StageMap (Get-SetupStatus)
+Check ($mm.feeder_depth.state -eq 'missing' -and $mm.feeder_depth.detail -match 'بدون عمق معتبر: ۱، ۲، ۳، ۴') "(I4) the same four feeders at -5 mm: missing, and the detail names all four as having no valid depth"
+
+# ======================================================================================================================
+# (G) the run counts come from production-counters.json: a production run is not a dry run; a route test is one; an air run that placed
+# nothing is refused by the writer (Add-ProductionRecord needs at least one board and one placement), so it is not counted.
+Clear-TestDir
+Set-TestMachineState $false $null $false @() @()
+$r1 = Add-TestRun 'production' 'production' 1 4
+$r2 = Add-TestRun 'production' 'production' 1 4
+$r3 = Add-TestRun 'production' 'production' 1 4
+Check ([bool]$r3.ok -and [bool]$r1.ok) "(G) three production runs written through the server's own writer"
+$m = Get-StageMap (Get-SetupStatus)
 Record-Seen $m
-Check ($m.dry_run.state -eq 'missing' -and $m.test_placement.state -eq 'partial' -and $m.test_placement.detail -match '^۳ اجرای تولید') "(G) three production runs and nothing else: no dry run, test placement partial with 3"
-Write-TestProdLog 0 0 1
-$stages = @(Get-SetupStatus)
-$m = Get-StageMap $stages
-Check ($m.dry_run.state -eq 'done' -and $m.test_placement.state -eq 'not_built') "(G) one air run (route_test, mode air) is a dry run; with no production run test placement is not built"
-Write-TestProdLog 0 1 0
-$stages = @(Get-SetupStatus)
-$m = Get-StageMap $stages
-Check ($m.dry_run.state -eq 'done') "(G) one pick-to-reject route test is a dry run too (kind route_test)"
+Check ($m.dry_run.state -eq 'missing' -and $m.test_placement.state -eq 'not_built' -and $m.test_placement.detail -match '^۳ اجرای تولید') "(G) three production runs and nothing else: no dry run, and test placement still not built, with 3 in its detail"
+$ra = Add-TestRun 'route_test' 'air' 1 0
+Check (-not [bool]$ra.ok) "(G) an air run with no placement is refused by the writer, so no counter moves (the writer's rule, as at HEAD)"
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.dry_run.state -eq 'missing') "(G) and so the dry run is still missing after that refused air run"
+$rt = Add-TestRun 'route_test' 'pick_to_reject' 1 2
+Check ([bool]$rt.ok) "(G) a pick-to-reject route test with two placements is written"
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.dry_run.state -eq 'done' -and $m.dry_run.detail -match '^۱ اجرای') "(G) one route test (route_test kind) is a dry run, counted in its detail"
+
+# (G2) the counts are the counts since the counters were zeroed: the log is kept whole, the counters are not
+Write-TestJson $prodCountFile @{ route_test = @{ boards = 0; panels = 0; placements = 0 }; production = @{ boards = 0; panels = 0; placements = 0 }; since = "2026-10-24 00:00 UTC" }
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.dry_run.state -eq 'missing' -and $m.test_placement.detail -match '^۰ اجرای تولید') "(G2) after the counters are zeroed the checklist counts none, though the log still holds the runs"
 
 # ======================================================================================================================
 # (C3) the top camera with one entry missing is not done; the bottom one is not the same as the top one
@@ -398,81 +562,72 @@ $m = Get-StageMap $stages
 Record-Seen $m
 Check ($m.top_cal.state -eq 'done' -and $m.bottom_cal.state -eq 'missing') "(C) the top camera set and the bottom one not: top done, bottom missing (the two are separate)"
 $gantryCfg.cam_yy = $null
-$stages = @(Get-SetupStatus)
-$m = Get-StageMap $stages
-Check ($m.top_cal.state -eq 'missing' -and $m.top_cal.detail -match 'cam_yy') "(C) one matrix entry missing: the top camera is missing, and the detail names the entry"
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.top_cal.state -eq 'missing' -and $m.top_cal.detail -match 'کامل نیست: ۱ از ۴') "(C) one matrix entry missing: the top camera is missing, and the detail counts the empty entry in Persian"
+
+# (I11d) the camera matrix: done only when all four entries are numbers and |det| is at least 1.0 (the rule POST /api/topcam/cal applies)
+foreach ($case in @(@(1.0, 0.0, 0.0, 1.0, 'done'), @(-2.0, 0.0, 0.0, 1.0, 'done'), @(0.5, 0.0, 0.0, 1.0, 'missing'), @(1.0, 0.0, 0.0, 0.0, 'missing'), @(1.0, 1.0, 1.0, 1.0, 'missing'))) {
+    Set-TestCameras $false $false
+    $gantryCfg.cam_xx = [double]$case[0]; $gantryCfg.cam_xy = [double]$case[1]; $gantryCfg.cam_yx = [double]$case[2]; $gantryCfg.cam_yy = [double]$case[3]
+    $mm = Get-StageMap (Get-SetupStatus)
+    Record-Seen $mm
+    $det = [double]$case[0] * [double]$case[3] - [double]$case[2] * [double]$case[1]
+    Check ($mm.top_cal.state -eq $case[4]) "(I11) a camera matrix with determinant $det gives top camera $($case[4]) (got $($mm.top_cal.state))"
+}
+Check ((Get-StageMap (Get-SetupStatus)).top_cal.detail -match 'بی.اعتبار') "(I11) a degenerate matrix is named as not valid, not as incomplete"
 
 # ======================================================================================================================
-# (C4) the datum: set by a manual corner (method none) is partial, not done; not set is missing
+# (C7 / I10) the board origin is taken against the datum in force now
 Clear-TestDir
-Set-TestMachineState $true "corner_manual" $true @() @()
-$homingCfg.method = "none"
-$stages = @(Get-SetupStatus)
-$m = Get-StageMap $stages
-Record-Seen $m
-Check ($m.datum.state -eq 'partial' -and $m.datum.detail -match 'corner_manual') "(C) datum set on the manual corner with method none: partial"
+Set-TestMachineState $true "switch_home" $true @() @() "d2"
 $homingCfg.method = "switch"
-$stages = @(Get-SetupStatus)
-$m = Get-StageMap $stages
-Check ($m.datum.state -eq 'done') "(C) the same datum with method switch: done"
-Set-TestMachineState $false $null $false @() @()
-$stages = @(Get-SetupStatus)
-$m = Get-StageMap $stages
-Check ($m.datum.state -eq 'missing') "(C) no datum in this session: missing, whatever the method"
-
-# ======================================================================================================================
-# (C5) head Z: partial when some nozzles are known, missing when the head was never homed, done when all are
-Clear-TestDir
-Set-TestMachineState $false $null $true @(3, 4) @()
-$stages = @(Get-SetupStatus)
-$m = Get-StageMap $stages
-Record-Seen $m
-Check ($m.head_z.state -eq 'partial' -and $m.head_z.detail -match '^۶ از ۸' -and $m.head_z.detail -match 'نامشخص: ۳، ۴') "(C) homed, with 3 and 4 not reset: partial, 6 of 8, and the detail names 3 and 4"
-Set-TestMachineState $false $null $false @() @()
-$stages = @(Get-SetupStatus)
-$m = Get-StageMap $stages
-Check ($m.head_z.state -eq 'missing' -and $m.head_z.action -match 'ریست هد') "(C) never homed: head Z missing, with the reset as the next step"
-Set-TestMachineState $false $null $true @() @()
-$stages = @(Get-SetupStatus)
-$m = Get-StageMap $stages
-Check ($m.head_z.state -eq 'done') "(C) homed with nothing unhomed: head Z done"
-
-# ======================================================================================================================
-# (C6) the first run is partial with one mode, and missing with none
-Clear-TestDir
-Set-TestMachineState $false $null $false @() @()
-Write-TestJson $cycleFile (New-TestCycle $true $false $false)
-$stages = @(Get-SetupStatus)
-$m = Get-StageMap $stages
-Record-Seen $m
-Check ($m.first_run.state -eq 'partial' -and $m.first_run.detail -match 'حرکت هوایی' -and $m.first_run.detail -match 'برداشت و دور ریختن') "(C) one first run recorded: partial, and the detail names the mode still to do"
-Write-TestJson $cycleFile (New-TestCycle $false $false $false)
-$stages = @(Get-SetupStatus)
-$m = Get-StageMap $stages
-Check ($m.first_run.state -eq 'missing') "(C) no first run recorded: missing"
-
-# ======================================================================================================================
-# (C7) the board origin with a job but no origin: missing, with the origin's action
-Clear-TestDir
-Set-TestMachineState $false $null $false @() @()
 Write-TestJson $jobFile (New-TestJob $false 1 @())
-$stages = @(Get-SetupStatus)
-$m = Get-StageMap $stages
+$m = Get-StageMap (Get-SetupStatus)
 Record-Seen $m
 Check ($m.board_origin.state -eq 'missing' -and $m.board_origin.action -match 'ثبت مبدأ برد') "(C) a job with no board origin: missing, with the origin's action"
 Check ($m.fiducials.state -eq 'partial' -and $m.fiducials.detail -match '^اختیاری؛ ۱ از ۲') "(C) a job with one fiducial mark: partial (the count rule), counted 1 of 2 as optional"
 
+Write-TestJson $jobFile (New-TestJob $true 0 @() "d2")
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.board_origin.state -eq 'done' -and $m.board_origin.detail -match 'با مرجع فعلی گانتری ثبت شده') "(I10) an origin taken against the datum in force (d2): done"
+Check ($m.board_origin.action -eq "") "(I10) a done origin names no action"
+
+Write-TestJson $jobFile (New-TestJob $true 0 @() "d1")
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.board_origin.state -eq 'partial' -and $m.board_origin.detail -match 'با مرجع دیگری ثبت شده' -and $m.board_origin.action -match 'ثبت مبدأ برد') "(I10) an origin taken against another datum (d1, now d2): partial, and the detail says the reference differs"
+
+Write-TestJson $jobFile (New-TestJob $true 0 @())
+$mo = New-TestJob $true 0 @()
+$mo.board_origin.datum_id = $null
+Write-TestJson $jobFile $mo
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.board_origin.state -eq 'partial' -and $m.board_origin.detail -match 'بدون شناسهٔ مرجع') "(I10) an origin saved with no datum id: partial, and the detail says the reference is not recorded"
+
+Write-TestJson $jobFile (New-TestJob $true 0 @() "d2")
+Set-TestMachineState $true "switch_home" $true @() @() $null
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.board_origin.state -eq 'partial' -and $m.board_origin.detail -match 'مرجع فعلی گانتری تعیین نشده') "(I10) the origin's datum is d2 but no datum id is in force now: partial, and the detail says no reference is set"
+
+Write-TestJson $jobFile (New-TestOriginOnlyJob "d2")
+Set-TestMachineState $true "switch_home" $true @() @() "d2"
+$m = Get-StageMap (Get-SetupStatus)
+Record-Seen $m
+Check ($m.board_origin.state -eq 'done') "(I10) a saved origin with no components, with its datum matching, reads as done (a loaded job, not no job)"
+Check ($m.feeders_taught.state -eq 'missing' -and $m.dry_run.state -eq 'missing') "(I10) an origin-only job names no feeders, so the feeders are counted against all 80"
+
 # ======================================================================================================================
 # (I) read-only: the files are unchanged and $machineState is unchanged, for the function and for the route
 Clear-TestDir
-Set-TestMachineState $true "switch_home" $true @(2) @(1)
+Set-TestMachineState $true "switch_home" $true @(2) @(1) "d-ro"
 Set-TestCameras $true $true
 $homingCfg.method = "switch"
 Write-TestJson $calibFile (New-MeasuredCalibration 8 $true)
 Write-TestJson $feedersFile (New-TestFeeders 80 80)
 Write-TestJson $cycleFile (New-TestCycle $true $true $true)
-Write-TestJson $jobFile (New-TestJob $true 2 @())
-Write-TestProdLog 2 1 1
+Write-TestJson $jobFile (New-TestJob $true 2 @() "d-ro")
+[void](Add-TestRun 'production' 'production' 1 4)
+[void](Add-TestRun 'production' 'production' 1 4)
+[void](Add-TestRun 'route_test' 'pick_to_reject' 1 2)
 Write-TestFile $stateFile "{ `"machine`": `"unchanged`" }"
 $treeBefore = Get-TreeHash
 $stateBefore = ($script:machineState | ConvertTo-Json -Depth 6 -Compress)
@@ -480,9 +635,9 @@ $valvesBefore = ($script:machineState.valves | ConvertTo-Json -Compress)
 $null = Get-SetupStatusAnswer
 $treeAfter = Get-TreeHash
 $stateAfter = ($script:machineState | ConvertTo-Json -Depth 6 -Compress)
-Check ($treeBefore -eq $treeAfter) "(I) the function writes no file: every file in the folder hashes the same before and after (machine-state.json, the calibration, feeders, cycle, job, log)"
+Check ($treeBefore -eq $treeAfter) "(I) the function writes no file: every file in the folder hashes the same before and after (machine-state.json, the calibration, feeders, cycle, job, log, counters)"
 Check ($stateBefore -eq $stateAfter -and $valvesBefore -eq ($script:machineState.valves | ConvertTo-Json -Compress)) "(I) the function changes no value in the machine state"
-Check ((Get-StageMap (Get-SetupStatus))['vacuum'].detail -match 'باور سرور \(فرمان داده‌شده، نه خوانش\): ۱ نازل خلأ') "(I) the vacuum belief reads the commanded valve, labelled as belief (one nozzle commanded)"
+Check ((Get-StageMap (Get-SetupStatus))['vacuum'].detail -match 'باور سرور \(فرمان داده‌شده، نه خوانش\): ۱ نازل خلأ') "(I5) the vacuum belief reads the commanded valve, labelled as belief (one nozzle commanded)"
 
 # ======================================================================================================================
 # (K) the route clause of the main loop: once, GET only, and it answers the checklist
@@ -498,14 +653,14 @@ Check ($routeText -match '\$method -eq "GET"' -and $routeText -match 'Send-Json 
 Check (([string]$srv.server.text) -notmatch '(?i)/api/setup/status[^\r\n]*-eq "(POST|PUT|DELETE)"') "(K) no verb other than GET is given the checklist"
 
 Clear-TestDir
-Set-TestMachineState $true "switch_home" $true @() @()
+Set-TestMachineState $true "switch_home" $true @() @() "d-full"
 Set-TestCameras $true $true
 $homingCfg.method = "switch"
 Write-TestJson $calibFile (New-MeasuredCalibration 8 $true)
 Write-TestJson $cycleFile (New-TestCycle $true $true $true)
 Write-TestJson $feedersFile (New-TestFeeders 80 80)
-Write-TestJson $jobFile (New-TestJob $true 2 @())
-Write-TestProdLog 1 1 0
+Write-TestJson $jobFile (New-TestJob $true 2 @() "d-full")
+[void](Add-TestRun 'route_test' 'pick_to_reject' 1 2)
 $urlPath = "/api/setup/status"; $method = "GET"
 $script:result = $null
 function Send-Json($o, [int]$depth = 5) { $script:result = $o }
@@ -523,7 +678,6 @@ $answerKeys = @($parsed.PSObject.Properties | ForEach-Object { $_.Name })
 Check (($answerKeys -join ',') -eq 'stages,summary,generated_at') "(K) the answer has exactly the keys stages, summary, generated_at (got $($answerKeys -join ','))"
 
 # (J) the busy allowlist: the route is let through during a run, a pause and in any case; a state-changing route is still refused
-$cmp = [System.StringComparison]::OrdinalIgnoreCase
 $script:run = @{ state = 'running' }
 Check ($null -eq (Get-RunBusyRefusal "/api/setup/status" "")) "(J) during a running run the checklist is let through by the busy allowlist"
 Check ($null -eq (Get-RunBusyRefusal "/API/SETUP/STATUS" "")) "(J) the same in upper case: the route ignores case as the other routes do"
@@ -534,7 +688,7 @@ Check ($null -ne (Get-RunBusyRefusal "/api/jog" "") -and (Get-RunBusyRefusal "/a
 $script:run = $null
 
 # (J) the homing wait: Test-StopRequested answers the checklist, and refuses a jog as busy
-Set-TestMachineState $true "switch_home" $true @() @()
+Set-TestMachineState $true "switch_home" $true @() @() "d-full"
 $script:busyWhat = 'homing'
 function New-TestCtx([string]$httpMethod, [string]$path) {
     $resp = New-Object SetupFakeResponse
@@ -574,16 +728,70 @@ Check ((Format-SetupFa "0123456789") -eq "۰۱۲۳۴۵۶۷۸۹") "(A) Format-Set
 Check ((Format-SetupList @(3, 4, 5, 6, 7, 8, 9, 10, 11, 12)) -eq "۳، ۴، ۵، ۶، ۷، ۸، ۹، ۱۰ و ۲ دیگر") "(A) Format-SetupList shows eight numbers and how many more"
 Check ((Format-SetupList @()) -eq "هیچ") "(A) an empty list reads هیچ"
 
-# (L) the production log is counted in well under a second for 20 000 records
-Clear-TestDir
-Write-TestProdLog 10000 10000 0
-$sw = [System.Diagnostics.Stopwatch]::StartNew()
-$plogBig = Read-SetupProductionLog
-$sw.Stop()
-Check ($plogBig.production -eq 10000 -and $plogBig.dry -eq 10000) "(L) 20 000 records: 10 000 production and 10 000 route tests counted (got $($plogBig.production), $($plogBig.dry))"
-Check ($sw.ElapsedMilliseconds -lt 3000) "(L) 20 000 records are counted in under 3 s (took $($sw.ElapsedMilliseconds) ms; the route is served during a homing wait)"
+# ======================================================================================================================
+# (L) the checklist does not read production-log.jsonl. Static: no function the checklist or the wait branch runs refers to $prodLogFile.
+# Dynamic: the log is made 20 000 records long, the counters say none, and the answer counts none and takes under one second.
+$fnAsts = Get-ServerFunctionAsts $srv
+$readers = @('Get-SetupStatus', 'Get-SetupStatusAnswer', 'Get-SetupSummary', 'Read-SetupJob', 'Read-SetupRunCounts', 'Read-CalibFile',
+    'Get-FeedersFileState', 'Get-CycleFileState', 'Read-DataFile', 'Test-StopRequested')
+$leak = @()
+foreach ($rn in $readers) {
+    if (-not $fnAsts.ContainsKey($rn)) { $leak += ("missing " + $rn); continue }
+    if ([string]$fnAsts[$rn].ast.Extent.Text -match '\$prodLogFile') { $leak += $rn }
+}
+Check ($leak.Count -eq 0) "(L) no function the checklist or the wait branch runs refers to the production log (`$prodLogFile) (found: $($leak -join ', '))"
+Check (-not $fnAsts.ContainsKey('Read-SetupProductionLog')) "(L) the function that read the whole log is gone"
 
-# (E2) the spec's detail words for a stage that is not done
+Clear-TestDir
+Set-TestMachineState $false $null $false @() @()
+Write-TestProdLog 10000 10000 0
+Write-TestJson $prodCountFile @{ route_test = @{ boards = 0; panels = 0; placements = 0 }; production = @{ boards = 0; panels = 0; placements = 0 }; since = "2026-10-24 00:00 UTC" }
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+$ansBig = Get-SetupStatusAnswer
+$sw.Stop()
+$mBig = Get-StageMap $ansBig.stages
+Check ($mBig.dry_run.state -eq 'missing' -and $mBig.test_placement.detail -match '^۰ اجرای تولید') "(L) with a log of 20 000 records and zeroed counters the answer counts none: the counters are what it reads"
+Check ($sw.ElapsedMilliseconds -lt 1000) "(L) the answer with a 20 000-record log comes in under one second (took $($sw.ElapsedMilliseconds) ms, pwsh 7; this bound is the one the wait branch relies on)"
+
+# ======================================================================================================================
+# (I6) every control an action names (the text in «») is a label the page shows. (I7) no English in any title, detail or action, except the
+# units and labels (mm, px, CAD, Home, CSV), the single axis letters, and the file names the checklist reads (checked below).
+$pageText = [System.IO.File]::ReadAllText((Join-Path $Root 'webui/index.html'), [System.Text.Encoding]::UTF8)
+$ctl = @()
+foreach ($row in $allStageRows) {
+    foreach ($mt in [regex]::Matches([string]$row.action, '«([^»]+)»')) { $ctl += $mt.Groups[1].Value }
+}
+$ctl = @($ctl | Select-Object -Unique)
+$notOnPage = @($ctl | Where-Object { -not $pageText.Contains($_) })
+Check ($ctl.Count -ge 10 -and $notOnPage.Count -eq 0) "(I6) every control an action names is a label the page shows (named: $($ctl.Count); not on the page: $($notOnPage -join ' | '))"
+
+# The file names a stage may name are the ones the checklist reads and the page itself shows (four of them, and the counters file the page
+# writes): the operator needs them to find the file on disk. They are taken out before the scan, and every file name found must be one of
+# these. The units and labels allowed are mm, px, CAD, Home and CSV (the page's own «فایل CSV» label).
+$fileNames = @('nozzle-calibration.json', 'feeders.json', 'cycle.json', 'job.json', 'production-counters.json')
+$allowedWords = @('Home', 'CAD', 'mm', 'px', 'CSV')
+$foreign = @()
+$fileOdd = @()
+foreach ($row in $allStageRows) {
+    foreach ($fld in @('title', 'detail', 'action')) {
+        $txt = [string]$row[$fld]
+        foreach ($fm in [regex]::Matches($txt, '[A-Za-z0-9_\-]+\.[A-Za-z]+')) { if ($fileNames -cnotcontains $fm.Value) { $fileOdd += $fm.Value } }
+        $txt = [regex]::Replace($txt, '[A-Za-z0-9_\-]+\.json', ' ')
+        foreach ($mt in [regex]::Matches($txt, '[A-Za-z]{2,}')) {
+            if ($allowedWords -cnotcontains $mt.Value) { $foreign += ([string]$row.id + "." + $fld + ": " + $mt.Value) }
+        }
+    }
+}
+$foreignUniq = @($foreign | Select-Object -Unique)
+Check ($foreignUniq.Count -eq 0) "(I7) no English word in any title, detail or action, outside the file names and the units (found: $($foreignUniq -join '; '))"
+Check ($fileOdd.Count -eq 0) "(I7) every file name in a stage is one the checklist reads (odd: $(@($fileOdd | Select-Object -Unique) -join '; '))"
+$allText = (@($allStageRows | ForEach-Object { [string]$_.detail + " " + [string]$_.action }) -join " ")
+Check ($allText -notmatch 'ARM|switch|none|seed|imprint|vcal|cam_|top_link|wobble|ZMC|ZSE|این ریسک را بپذیرید|\(همهٔ') "(I7) none of the banned words or the repeated (همهٔ ۸۰ فیدر) parenthesis appears in any detail or action"
+
+# (O) the tripwires: the checklist, the routes and the waits tested here call no sender and no stop path, and no datum is set
+Check ($script:tripCount -eq 0) "(O) no ZMC command, UDP frame, gantry move, datum set or software stop was made by any scenario (calls: $($script:tripCount) $(@($script:tripNames | Select-Object -Unique) -join ', '))"
+
+# Every stage the scenarios reached is one of the 21, and every one of the five states is reached by a rule in the scenarios.
 Check ($seenStates.Count -eq 21) "(C) every one of the 21 stages was seen in the scenarios"
 $allSeen = $true
 foreach ($st in $allStates) {

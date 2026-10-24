@@ -1004,11 +1004,12 @@ Check ((Format-SetupList @()) -eq "هیچ") "(A) an empty list reads هیچ"
 # Dynamic: the log is made 20 000 records long, the counters say none, and the answer counts none and takes under one second.
 $fnAsts = Get-ServerFunctionAsts $srv
 $readers = @('Get-SetupStatus', 'Get-SetupStatusAnswer', 'Get-SetupSummary', 'Read-SetupJob', 'Read-SetupRunCounts', 'Read-CalibFile',
-    'Get-FeedersFileState', 'Get-CycleFileState', 'Read-DataFile', 'Test-StopRequested')
+    'Get-FeedersFileState', 'Get-CycleFileState', 'Read-DataFile', 'Test-StopRequested', 'Read-SetupAirRuns', 'Get-AirRunLineCount')
 $leak = @()
 foreach ($rn in $readers) {
     if (-not $fnAsts.ContainsKey($rn)) { $leak += ("missing " + $rn); continue }
-    if ([string]$fnAsts[$rn].ast.Extent.Text -match '\$prodLogFile') { $leak += $rn }
+    # The variable under any scope prefix: $prodLogFile, $script:prodLogFile, $global:prodLogFile.
+    if ([string]$fnAsts[$rn].ast.Extent.Text -match '\$(script:|global:)?prodLogFile') { $leak += $rn }
 }
 Check ($leak.Count -eq 0) "(L) no function the checklist or the wait branch runs refers to the production log (`$prodLogFile) (found: $($leak -join ', '))"
 Check (-not $fnAsts.ContainsKey('Read-SetupProductionLog')) "(L) the function that read the whole log is gone"
@@ -1022,7 +1023,7 @@ $ansBig = Get-SetupStatusAnswer
 $sw.Stop()
 $mBig = Get-StageMap $ansBig.stages
 Check ($mBig.dry_run.state -eq 'missing' -and $mBig.test_placement.detail -match '^۰ اجرای تولید') "(L) with a log of 20 000 records and zeroed counters the answer counts none: the counters are what it reads"
-Check ($sw.ElapsedMilliseconds -lt 1000) "(L) the answer with a 20 000-record log comes in under one second (took $($sw.ElapsedMilliseconds) ms, pwsh 7; this bound is the one the wait branch relies on)"
+Check ($sw.ElapsedMilliseconds -lt 1000) "(L) the answer with a 20 000-record log comes in under one second (took $($sw.ElapsedMilliseconds) ms, pwsh 7; the answer does not read this log, so its size should make no difference)"
 
 # ======================================================================================================================
 # (L2) the air-run ledger is read INCREMENTALLY (Read-SetupAirRuns, docs/SAFETY-RESIDUALS.md 2026-10-24): a read parses only the lines added
@@ -1053,14 +1054,30 @@ $rTorn = Read-SetupAirRuns
 [System.IO.File]::AppendAllText($airRunsFile, ($torn.Substring(60) + "`n"), $utf8)
 $rDone = Read-SetupAirRuns
 Check ($rTorn.complete -eq 2001 -and $rTorn.parsed -eq 0 -and $rDone.complete -eq 2002 -and $rDone.parsed -eq 1) ("(L2) a torn last line is not counted while it is torn and counts once when it is completed (torn " + $rTorn.complete + ", completed " + $rDone.complete + ")")
+# A carriage return ends a line too, as StreamReader.ReadLine ended them: two complete lines on one LF-terminated physical line count two.
+$pairCr = (New-TestLedgerLine 2003) + "`r" + (New-TestLedgerLine 2004) + "`n"
+[System.IO.File]::AppendAllText($airRunsFile, $pairCr, $utf8)
+$rCr = Read-SetupAirRuns
+Check ($rCr.complete -eq 2004 -and $rCr.parsed -eq 2) ("(L2) a carriage return ends a line as it did before: two lines on one physical line count two (" + $rCr.complete + " counted, " + $rCr.parsed + " parsed)")
+# A SAME-LENGTH edit to a counted line: the offset guard passes, so only the SHA-256 of the counted bytes can see it. The count must
+# follow the edit (the first line is no longer complete), not the cached 2004.
 $oldOutcome = '"outcome":"complete"'
+$sameOutcome = '"outcome":"completf"'
 $textL = [System.IO.File]::ReadAllText($airRunsFile, $utf8)
 $at = $textL.IndexOf($oldOutcome)
-$editedL = $textL.Substring(0, $at) + '"outcome":"torn"' + $textL.Substring($at + $oldOutcome.Length)
-Write-TestFile $airRunsFile $editedL
-$rEdit = Read-SetupAirRuns
-$rEdit2 = Read-SetupAirRuns
-Check ($rEdit.complete -eq 2001 -and $rEdit.parsed -eq 2002 -and $rEdit2.complete -eq 2001 -and $rEdit2.parsed -eq 0) ("(L2) an edit to a counted line is seen: the whole file is counted again (" + $rEdit.complete + " counted, " + $rEdit.parsed + " parsed), then nothing is parsed again (" + $rEdit2.parsed + ")")
+$sameLen = $textL.Substring(0, $at) + $sameOutcome + $textL.Substring($at + $oldOutcome.Length)
+Write-TestFile $airRunsFile $sameLen
+$rSameLen = Read-SetupAirRuns
+$rSameLen2 = Read-SetupAirRuns
+Check ($sameLen.Length -eq $textL.Length -and $rSameLen.complete -eq 2003 -and $rSameLen.parsed -eq 2004 -and $rSameLen2.complete -eq 2003 -and $rSameLen2.parsed -eq 0) ("(L2) a same-length edit to a counted line is seen: the digest differs, so the whole file is counted again (" + $rSameLen.complete + " counted, " + $rSameLen.parsed + " parsed), then nothing is parsed again (" + $rSameLen2.parsed + ")")
+# A SHORTER edit (the offset is now past the end of the file): the guard fails and the whole file is counted again.
+$shortOutcome = '"outcome":"torn"'
+$textS = [System.IO.File]::ReadAllText($airRunsFile, $utf8)
+$at2 = $textS.IndexOf($sameOutcome)
+$shorter = $textS.Substring(0, $at2) + $shortOutcome + $textS.Substring($at2 + $sameOutcome.Length)
+Write-TestFile $airRunsFile $shorter
+$rShort = Read-SetupAirRuns
+Check ($shorter.Length -lt $textS.Length -and $rShort.complete -eq 2003 -and $rShort.parsed -eq 2004) ("(L2) a shorter edit is seen too: the file is counted again (" + $rShort.complete + " counted, " + $rShort.parsed + " parsed)")
 Remove-Item -LiteralPath $airRunsFile -Force
 $rGone = Read-SetupAirRuns
 Check (-not $rGone.exists -and $rGone.complete -eq 0 -and $null -eq $script:airRunsCount) "(L2) a ledger that is gone answers no file, no count, and drops the held count"

@@ -5210,11 +5210,12 @@ function Read-SetupRunCounts {
 # The answer is always the count of the file as it is now. The first read of a long file is the slow one: it parses every line once.
 $script:airRunsCount = $null
 
-# The complete air-run lines in $text, and how many lines were parsed as JSON objects (the read's own measure, for the test).
+# The complete air-run lines in $text, and how many lines were parsed as JSON objects (the read's own measure, for the test). A line ends at a
+# line feed, a carriage return or both, as StreamReader.ReadLine ended them before the incremental read.
 function Get-AirRunLineCount([string]$text) {
     $complete = [int]0
     $parsed = [int]0
-    foreach ($raw in ($text -split "`n")) {
+    foreach ($raw in ($text -split '[\r\n]')) {
         $t = $raw.Trim().TrimStart([char]0xFEFF).Trim()
         if (-not ($t.StartsWith("{") -and $t.EndsWith("}"))) { continue }
         $parsed = $parsed + 1
@@ -7352,7 +7353,7 @@ function Test-StopRequested {
     # The startup checklist is a read: answered during a wait as a status poll is (Get-SetupStatusAnswer). It changes nothing and is not
     # journaled, as a status poll is not. It reads the counter file and the air-run ledger, and never production-log.jsonl, so a long log does
     # not make the answer slower. The ledger is read incrementally (Read-SetupAirRuns): a steady read costs a hash of the bytes already
-    # counted and a parse of the lines added since, and the first read after start parses it whole (section L2 measures both on pwsh 7).
+    # counted and a parse of the lines added since, and the first read after start parses it whole (section L2 prints both on pwsh 7, and asserts only that a steady read is under half a second).
     # The time the answer takes is measured on pwsh 7 by scripts/test_setup_status.ps1 (sections L and L2), and is NOT measured on Windows
     # PowerShell 5.1. A STOP is never refused here: it is taken above, before this read. The order is pinned by section J of
     # scripts/test_setup_status.ps1: a STOP the second door accepted (Invoke-SentinelStopIfRequested, at the top of this function), a

@@ -97,7 +97,8 @@ Seeds never count as done. A calibration file that holds only the factory seed (
   The checklist takes its run counts from this file alone. The page does not show this file's name; the
   checklist names it in a detail so the operator can find it on disk.
 - `production-log.jsonl`: the append-only record of every run. **The checklist does not read it** (rule 9). No
-  function the route or the stop poll runs refers to it, and the test checks that.
+  function the checklist or the stop poll's wait calls refers to it, and the test checks those functions (section L of
+  `scripts/test_setup_status.ps1`), not every function in the server.
 - `air-runs.jsonl`: one JSON line for each air run that COMPLETED, written by the cycle executor alone
   (`Write-AirRunLedger`, called from `Complete-Run` in a `finally` around the run's end, so a run end that throws still
   leaves its line). No route, page, stop path or posted record writes it, and the tests check the code paths, not the
@@ -106,7 +107,8 @@ Seeds never count as done. A calibration file that holds only the factory seed (
   journaled as `state.write_failed` and the run still completes. Line format: `version` 1, `run_uid`, `mode` `air`,
   `outcome` `complete`, `started_at` and `ended_at` (UTC), `resumed`, and `plan` (`placements`, `placed`, `boards`,
   `batches`, `nozzles`). The checklist's dry run reads this file incrementally: it keeps the count of the bytes it has read and
-  checks that they are unchanged, then parses only the lines added since (`Read-SetupAirRuns`). A changed prefix, such as a hand
+  checks that they are unchanged, then parses only the lines added since (`Read-SetupAirRuns`). The count is taken at
+  server start, and a missing or unreadable file clears it. A changed prefix, such as a hand
   edit, is counted again in full. The first read after the server starts parses every line once.
 - Camera matrices and the datum come from the server's in-memory state (the values the calibration routes set),
   not from the calibration file.

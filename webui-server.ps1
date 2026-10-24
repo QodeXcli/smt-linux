@@ -5205,8 +5205,8 @@ function Read-SetupRunCounts {
 # with a problem text and no count. A file that is not there answers exists = false and no count. docs/SETUP-STATUS.md, rule 12.
 # The read is INCREMENTAL (docs/SAFETY-RESIDUALS.md, 2026-10-24). This file is read inside the stop poll's wait, so its time must follow what
 # was added, not the whole file. The server only appends to it, so the count of the bytes already read is kept in $script:airRunsCount
-# together with a SHA-256 of those bytes. A read checks first that those bytes still hash the same (native code, a few milliseconds per
-# megabyte), and then parses only the lines added since. If they do not (a hand edit, a replaced file), the whole file is counted again.
+# together with a SHA-256 of those bytes. A read checks first that those bytes still hash the same, and then parses only the lines added
+# since. If they do not (a hand edit, a replaced file), the whole file is counted again.
 # The answer is always the count of the file as it is now. The first read of a long file is the slow one: it parses every line once.
 $script:airRunsCount = $null
 
@@ -5242,11 +5242,13 @@ function Read-SetupAirRuns {
                 $start = [int]$held.offset
                 $base = [int]$held.complete
             }
-            # Whole lines only are kept: a last line with no line feed yet is counted for this answer and read again on the next one.
-            $lastFeed = -1
-            for ($i = $bytes.Length - 1; $i -ge $start; $i--) { if ($bytes[$i] -eq 10) { $lastFeed = $i; break } }
+            # Whole lines only are kept: a last line with no terminator yet is counted for this answer and read again on the next one. A line
+            # ends at a line feed or a carriage return (as ReadLine ends it), so a file with CR-only endings still advances the kept count.
+            # A CR at the cut that is followed by a LF later is an empty line then, so no line is counted twice.
+            $lastEnd = -1
+            for ($i = $bytes.Length - 1; $i -ge $start; $i--) { if ($bytes[$i] -eq 10 -or $bytes[$i] -eq 13) { $lastEnd = $i; break } }
             $end = $start
-            if ($lastFeed -ge $start) { $end = $lastFeed + 1 }
+            if ($lastEnd -ge $start) { $end = $lastEnd + 1 }
             $whole = Get-AirRunLineCount ([System.Text.Encoding]::UTF8.GetString($bytes, $start, $end - $start))
             $tail = @{ complete = 0; parsed = 0 }
             if ($bytes.Length -gt $end) { $tail = Get-AirRunLineCount ([System.Text.Encoding]::UTF8.GetString($bytes, $end, $bytes.Length - $end)) }
@@ -7353,7 +7355,8 @@ function Test-StopRequested {
     # The startup checklist is a read: answered during a wait as a status poll is (Get-SetupStatusAnswer). It changes nothing and is not
     # journaled, as a status poll is not. It reads the counter file and the air-run ledger, and never production-log.jsonl, so a long log does
     # not make the answer slower. The ledger is read incrementally (Read-SetupAirRuns): a steady read costs a hash of the bytes already
-    # counted and a parse of the lines added since, and the first read after start parses it whole (section L2 prints both on pwsh 7, and asserts only that a steady read is under half a second).
+    # counted and a parse of the lines added since, and the first read after start parses it whole. Section L2 prints both on pwsh 7 and
+    # asserts only that a read after one appended line is under half a second.
     # The time the answer takes is measured on pwsh 7 by scripts/test_setup_status.ps1 (sections L and L2), and is NOT measured on Windows
     # PowerShell 5.1. A STOP is never refused here: it is taken above, before this read. The order is pinned by section J of
     # scripts/test_setup_status.ps1: a STOP the second door accepted (Invoke-SentinelStopIfRequested, at the top of this function), a

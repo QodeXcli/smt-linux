@@ -97,8 +97,9 @@ Seeds never count as done. A calibration file that holds only the factory seed (
   The checklist takes its run counts from this file alone. The page does not show this file's name; the
   checklist names it in a detail so the operator can find it on disk.
 - `production-log.jsonl`: the append-only record of every run. **The checklist does not read it** (rule 9). No
-  function the checklist or the stop poll's wait calls refers to it, and the test checks those functions (section L of
-  `scripts/test_setup_status.ps1`), not every function in the server.
+  function the checklist or the stop poll's wait calls, directly or through other named functions, refers to it. Section L
+  of `scripts/test_setup_status.ps1` walks those calls by name and checks each one. Calls made through a variable are not
+  followed, and the walk does not reach every function in the server.
 - `air-runs.jsonl`: one JSON line for each air run that COMPLETED, written by the cycle executor alone
   (`Write-AirRunLedger`, called from `Complete-Run` in a `finally` around the run's end, so a run end that throws still
   leaves its line). No route, page, stop path or posted record writes it, and the tests check the code paths, not the
@@ -153,8 +154,10 @@ page never shows it). The test checks both facts.
    says the same thing in Persian words.
 9. **The run counts come from `production-counters.json`, not from `production-log.jsonl`.** The log grows
    without limit, and the route is served inside the stop poll during a homing wait; a STOP must not wait on a
-   read of it. So the run counts are the ones since the counters were last zeroed. A reset makes the dry run
-   `missing` even though the log still holds runs. The log is kept whole.
+   read of it. So the counters are the ones since they were last zeroed. They decide the dry run only when no complete
+   air run is in `air-runs.jsonl` (rule 12): then a reset can take it from `partial` to `missing`. A complete ledger
+   line makes the dry run `done` whatever the counters say, and a counter reset does not touch the ledger. The log is
+   kept whole.
 10. `test_placement` is never `partial`. A production run is counted in its detail, not as progress: the
     measurement it would need is not built.
 11. The board origin is tied to the datum it was taken against (`datum_id`, stored by «📍 ثبت مبدأ برد = مرکز

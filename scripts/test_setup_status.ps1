@@ -342,11 +342,11 @@ Check ($m.board_origin.state -eq 'missing' -and $m.board_origin.action -match '�
 Check ($m.fiducials.state -eq 'missing' -and $m.fiducials.detail -match '^اختیاری') "(B) no job: fiducials is missing and says it is optional"
 Check ($m.dry_run.state -eq 'missing' -and $m.test_placement.state -eq 'not_built' -and $m.first_run.state -eq 'missing') "(B) no counters and no first run: dry run missing, test placement not built, first run missing"
 Check ($m.air_pressure.state -eq 'not_sensed' -and $m.vacuum.state -eq 'not_sensed') "(B) air pressure and vacuum are not sensed"
-Check ($m.nozzle_theta.state -eq 'not_built' -and $m.feeder_pitch.state -eq 'not_built' -and $m.feeder_window.state -eq 'not_built') "(B) zero theta, feeder pitch and feeder window are not built"
+Check ($m.nozzle_theta.state -eq 'not_built' -and $m.feeder_pitch.state -eq 'missing' -and $m.feeder_window.state -eq 'not_built') "(B) zero theta and feeder window are not built, and feeder pitch is missing: no pitch test is recorded on an empty machine"
 Check ($m.nozzle_runout.state -eq 'partial' -and $m.nozzle_runout.detail -match 'جدول کالیبراسیون') "(B) the runout test is partial, and its detail says the result is kept in the calibration file and not judged here"
 Check ($m.air_pressure.detail -eq "سرور حسگر فشار هوا را نمی‌خواند؛ فشار را روی منبع با دست بخوانید." -and $m.vacuum.detail.StartsWith("حسگر خلأ نازل‌ها: سرور این حسگر را نمی‌خواند؛ وجود خلأ فقط فرمان است، نه خوانش.")) "(I5) the air and vacuum details say the server does not read the sensor (no claim about the wiring)"
 Check ($m.vacuum.detail -match 'هیچ خلأی فرمان داده نشده') "(I5) with no vacuum commanded the vacuum detail says so as a belief"
-Check ($m.nozzle_theta.detail -eq "زیرو θ هنوز ساخته نشده؛ چرخش‌ها از صفر فرض می‌شوند." -and $m.feeder_pitch.detail -eq "تست گام نوار هنوز ساخته نشده" -and $m.feeder_window.detail -eq "چک پنجرهٔ برداشت با دوربین هنوز ساخته نشده") "(B) the not-built details are the ones the spec gives"
+Check ($m.nozzle_theta.detail -eq "زیرو θ هنوز ساخته نشده؛ چرخش‌ها از صفر فرض می‌شوند." -and $m.feeder_pitch.detail -match 'آزمون گام نوار را گذرانده‌اند' -and $m.feeder_pitch.detail -notmatch 'هنوز ساخته نشده' -and $m.feeder_window.detail -eq "چک پنجرهٔ برداشت با دوربین هنوز ساخته نشده") "(B) the not-built details are the ones the spec gives"
 Check ($m.test_placement.detail -match 'اندازه‌گیری بعد از قرارگیری ساخته نشده است') "(I8) test placement names the measurement that is not built"
 
 $sum = Get-SetupSummary $stages
@@ -390,7 +390,7 @@ Check ($m.test_placement.state -eq 'not_built' -and $m.test_placement.detail -ma
 Check ($m.first_run.state -eq 'done') "(C) first runs of all three modes make first run done"
 Check ($m.air_pressure.state -eq 'not_sensed' -and $m.vacuum.state -eq 'not_sensed') "(C) the two sensors that are not wired stay not sensed, even on a full machine"
 $sum = Get-SetupSummary $stages
-Check ($sum.done -eq 11 -and $sum.partial -eq 4 -and $sum.missing -eq 0 -and $sum.not_built -eq 4 -and $sum.not_sensed -eq 2) "(C) full machine counts: 11 done, 4 partial (head Z, runout, feeder depth and dry run: no ledger line, so partial), 4 not built (theta, pitch, window, test placement), 2 not sensed, 0 missing (got done $($sum.done), partial $($sum.partial), missing $($sum.missing), not built $($sum.not_built), not sensed $($sum.not_sensed))"
+Check ($sum.done -eq 11 -and $sum.partial -eq 4 -and $sum.missing -eq 1 -and $sum.not_built -eq 3 -and $sum.not_sensed -eq 2) "(C) full machine counts: 11 done, 4 partial (head Z, runout, feeder depth and dry run: no ledger line, so partial), 3 not built (theta, window, test placement), 1 missing (feeder pitch: no pitch test recorded), 2 not sensed (got done $($sum.done), partial $($sum.partial), missing $($sum.missing), not built $($sum.not_built), not sensed $($sum.not_sensed))"
 
 # ======================================================================================================================
 # (B1) the datum: done only when set by the home sensors (exactly switch_home) with the switch method; any other source is partial, and its
@@ -593,6 +593,30 @@ foreach ($case in @(@(50, 'partial'), @(50.5, 'missing'), @(51, 'missing'))) {
     $mm = Get-StageMap (Get-SetupStatus)
     Record-Seen $mm
     Check ($mm.feeder_depth.state -eq $case[1]) "(I4-b) in memory, a feeder at a depth of $([string]$case[0]) mm gives feeder depth $($case[1]) at the ceiling (got $($mm.feeder_depth.state))"
+}
+$script:feedersOverride = $null
+
+# ======================================================================================================================
+# (P) the feeder pitch stage (plan step 2): a required feeder counts only with a passing tape pitch test, pitch_ok the boolean true.
+# Missing with none passing, partial with some, done when every required feeder passes. A word 'true' does not count (the stage read
+# it as a pass before the check was made a type check). Feeders 1 and 2 are required by the job.
+$pitchCases = @(
+    @('none passing', @{ "1" = $false; "2" = $false }, 'missing', '۰ از ۲'),
+    @('both passing', @{ "1" = $true; "2" = $true }, 'done', '۲ از ۲'),
+    @('one passing, one failing', @{ "1" = $true; "2" = $false }, 'partial', '۱ از ۲'),
+    @('one passing, one a word', @{ "1" = $true; "2" = 'true' }, 'partial', '۱ از ۲'),
+    @('one passing, one not tested', @{ "1" = $true }, 'partial', '۱ از ۲')
+)
+foreach ($pc in $pitchCases) {
+    Clear-TestDir
+    Set-TestMachineState $false $null $false @() @()
+    Write-TestJson $jobFile (New-TestJob $false 0 @(1, 2))
+    $feeders = @{}
+    foreach ($k in $pc[1].Keys) { $feeders[$k] = @{ x_mm = 11.0; y_mm = 21.0; kind = "pneumatic"; pick_depth_mm = 12.5; depth_source = "test"; pitch_ok = $pc[1][$k] } }
+    $script:feedersOverride = @{ exists = $true; problem = ""; data = @{ version = 1; feeders = $feeders } }
+    $mm = Get-StageMap (Get-SetupStatus)
+    Record-Seen $mm
+    Check ($mm.feeder_pitch.state -eq $pc[2] -and $mm.feeder_pitch.detail -match [regex]::Escape($pc[3])) "(P) feeder pitch with $($pc[0]) is $($pc[2]) and its detail counts $($pc[3]) (got $($mm.feeder_pitch.state): $($mm.feeder_pitch.detail))"
 }
 $script:feedersOverride = $null
 

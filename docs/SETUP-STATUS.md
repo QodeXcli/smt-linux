@@ -77,7 +77,7 @@ Seeds never count as done. A calibration file that holds only the factory seed (
 | 12 | `feeders_taught` | feeder | Count of the required feeders with a taught X and Y. Required: the feeders the saved job names, or all 80 when the job names none. Count rule. |
 | 13 | `feeder_depth` | feeder | **Never done (B6).** `partial` when at least one required feeder has a pick depth above 0 and no more than 50 mm (0 < depth ≤ 50); `missing` when none has. The depth is recorded from the commanded head height, a belief as head Z is, so the stage is capped at `partial` whatever the count. The detail says the depth comes from the believed head height. |
 | 14 | `feeder_kind` | feeder | Count of the required feeders whose kind is `pneumatic`. Count rule. |
-| 15 | `feeder_pitch` | feeder | **not_built.** The tape pitch test is not written yet. |
+| 15 | `feeder_pitch` | feeder | Count of the required feeders (as in row 12) whose last tape pitch test passed: `pitch_ok` is the boolean `true` (`docs/CYCLE-DATA.md`, the `pitch_*` fields). A test out of limit, or a feeder never tested, does not count; the detail names them. The strokes are commanded and not seen by the server, and the distance is the operator's ruler reading. Count rule. |
 | 16 | `feeder_window` | feeder | **not_built.** The pick-window camera check is not written yet. |
 | 17 | `board_origin` | board | `missing` with no saved job (the action asks for the CSV) or when the job holds no origin. With an origin saved: `done` when the origin's datum id equals the datum in force now; `partial` when it differs, when the origin has no datum id, or when no datum is in force. The stage reads the saved job file (`job.json`) only (rule 14). Every branch that has an origin says in its detail that the origin is the one saved in the job file, and that a new teach shows only after a job save. An origin with no components is still a loaded job, and reads as `done` when its datum matches. |
 | 18 | `fiducials` | board | Optional. Count of the two fiducial marks that are finite. `done` with 2, `partial` with 1, `missing` with none. The detail starts «اختیاری؛». |
@@ -128,7 +128,6 @@ page never shows it). The test checks both facts.
 ## Not built (state `not_built`)
 
 - Zero theta (`nozzle_theta`).
-- Feeder tape pitch test (`feeder_pitch`).
 - Feeder pick-window camera check (`feeder_window`).
 - Measurement after placement (`test_placement`, which is `not_built` whatever the count).
 

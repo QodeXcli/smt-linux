@@ -3495,6 +3495,7 @@ function New-FeederRecord {
         kind = 'unknown'
         advance = 'before_pick'; advance_source = 'assumed'
         enabled = $true
+        pitch_mm = $null; pitch_strokes = $null; pitch_measured_mm = $null; pitch_error_mm = $null; pitch_limit_mm = $null; pitch_ok = $null; pitch_at = $null
     }
 }
 
@@ -3749,7 +3750,14 @@ function Test-FeederRecordShape($rec) {
         (Test-CycleField $rec 'pocket_angle_source' 'text' 0 0 $true),
         (Test-CycleField $rec 'interval_source' 'text' 0 0 $true),
         (Test-CycleField $rec 'tape_settle_source' 'text' 0 0 $true),
-        (Test-CycleField $rec 'advance_source' 'text' 0 0 $true)
+        (Test-CycleField $rec 'advance_source' 'text' 0 0 $true),
+        (Test-CycleField $rec 'pitch_mm' 'number' 0.5 50 $true),
+        (Test-CycleField $rec 'pitch_strokes' 'integer' 10 200 $true),
+        (Test-CycleField $rec 'pitch_measured_mm' 'number' 0 10000 $true),
+        (Test-CycleField $rec 'pitch_error_mm' 'number' -10000 10000 $true),
+        (Test-CycleField $rec 'pitch_limit_mm' 'number' 0 10 $true),
+        (Test-CycleField $rec 'pitch_ok' 'bool' 0 0 $true),
+        (Test-CycleField $rec 'pitch_at' 'text' 0 0 $true)
     )
     foreach ($c in $checks) { if ($c) { return $c } }
     return ""
@@ -4479,6 +4487,82 @@ function Invoke-FeederSet([string]$idText, $values) {
     return (New-CycleSuccess $msg)
 }
 
+# --- the tape pitch test (production-cycle plan step 2, 2026-10-24) ----------------------------------------------------------
+# The operator sends N strokes to one feeder with the page's «فرمان N ضربه» (one /api/feeder/advance per stroke, the same stroke as
+# everywhere else), measures with a ruler how far the tape has moved, and records it here. The server compares the measured distance
+# with N times the pitch the operator gives for the tape, and reports the accumulated error and the error per stroke.
+# Nothing here moves a machine. ⚠ The server never sees the tape move: the gantry board acknowledges nothing, so the distance is the
+# operator's ruler reading and the stroke count is what the page says it sent (the server journals each stroke it commands, which is
+# the check on that count). ⚠ The limit is an ASSUMPTION, not measured on this machine: 0.10 mm of error per stroke. It is written
+# with every result, so a later change of the limit does not rewrite an old one. A ruler at 0.5 mm over ten strokes is 0.05 mm a
+# stroke, which is why ten is the fewest strokes. docs/CYCLE-DATA.md (pitch_* fields), docs/SETUP-STATUS.md (feeder_pitch).
+$feederPitchLimitMm = 0.10
+$feederPitchMinStrokes = 10
+$feederPitchMaxStrokes = 200
+
+# The verdict of one pitch test, as a pure function of the three values the operator gives: the strokes (a whole number, 10 to 200),
+# the tape pitch in mm (0.5 to 50) and the distance measured in mm (0 to 10000). Returns @{ valid; problem; strokes; pitch_mm;
+# measured_mm; expected_mm; error_mm; per_stroke_mm; limit_mm; within }. error_mm is the measured distance minus the expected one,
+# so plus means the tape went further than the pitch says. The test is within when the error per stroke is no more than the limit
+# in either direction. Writes nothing and sends nothing.
+function Get-FeederPitchVerdict([string]$strokesText, [string]$pitchText, [string]$measuredText) {
+    $out = @{ valid = $false; problem = ""; strokes = 0; pitch_mm = 0.0; measured_mm = 0.0; expected_mm = 0.0; error_mm = 0.0; per_stroke_mm = 0.0; limit_mm = $feederPitchLimitMm; within = $false }
+    $s = Read-CycleInteger $strokesText $feederPitchMinStrokes $feederPitchMaxStrokes "strokes"
+    if (-not $s.ok) { $out.problem = $s.why; return $out }
+    $p = Read-CycleNumber $pitchText 0.5 50 "tape pitch (mm)"
+    if (-not $p.ok) { $out.problem = $p.why; return $out }
+    $m = Read-CycleNumber $measuredText 0 10000 "measured advance (mm)"
+    if (-not $m.ok) { $out.problem = $m.why; return $out }
+    $n = [int]$s.value
+    $pitch = [double]$p.value
+    $measured = [double]$m.value
+    $expected = $n * $pitch
+    $err = $measured - $expected
+    $perStroke = [Math]::Round($err / $n, 6)
+    $out.valid = $true
+    $out.strokes = $n
+    $out.pitch_mm = $pitch
+    $out.measured_mm = $measured
+    $out.expected_mm = [Math]::Round($expected, 3)
+    $out.error_mm = [Math]::Round($err, 3)
+    $out.per_stroke_mm = $perStroke
+    $out.within = ([Math]::Abs($perStroke) -le $feederPitchLimitMm)
+    return $out
+}
+
+# Records one pitch test on feeder n: the verdict of Get-FeederPitchVerdict, written into that feeder's record in feeders.json with
+# the values it was judged on, and the time. Refused with nothing written when a value is not valid, when the feeder number is not a
+# feeder, when feeders.json cannot be read, or when the change would leave the file unreadable. Moves nothing and sends nothing.
+function Invoke-FeederPitchRecord([string]$idText, [string]$strokesText, [string]$pitchText, [string]$measuredText) {
+    $id = Read-CycleInteger $idText 1 $cycleFeederCount "feeder"
+    if (-not $id.ok) { return (New-CycleProblem $id.why "feeder_id") }
+    $v = Get-FeederPitchVerdict $strokesText $pitchText $measuredText
+    if (-not $v.valid) { return (New-CycleProblem $v.problem "feeder_value") }
+    $fd = [int]$id.value
+    $st = Get-FeedersFileState
+    if ($st.problem) { return (New-CycleProblem $st.problem "feeders_file") }
+    $key = [string]$fd
+    $rec = $st.data.feeders[$key]
+    if ($null -eq $rec) { $rec = New-FeederRecord }
+    $rec.pitch_mm = $v.pitch_mm
+    $rec.pitch_strokes = $v.strokes
+    $rec.pitch_measured_mm = $v.measured_mm
+    $rec.pitch_error_mm = $v.error_mm
+    $rec.pitch_limit_mm = $v.limit_mm
+    $rec.pitch_ok = $v.within
+    $rec.pitch_at = (Get-Date).ToUniversalTime().ToString("o")
+    $st.data.feeders[$key] = $rec
+    $rb = Get-ReadBackProblem "feeders.json" $st.data
+    if ($rb) { return (New-CycleProblem $rb "readback_refused") }
+    $why = Save-CycleFile $feedersFile $st.data
+    if ($why) { return (New-CycleProblem $why "feeders_write") }
+    $verdict = "within the limit"
+    if (-not $v.within) { $verdict = "outside the limit" }
+    $msg = "Feeder " + $fd + " pitch test: " + $v.strokes + " strokes at " + (Format-CycleNum $v.pitch_mm) + " mm, measured " + (Format-CycleNum $v.measured_mm) + " mm, error " + (Format-CycleNum $v.error_mm) + " mm (" + (Format-CycleNum $v.per_stroke_mm) + " mm a stroke): " + $verdict
+    Write-Journal "config.changed" $msg @{ what = "feeder_pitch_test"; section = "feeders"; file = "feeders.json"; feeder = $fd; pitch_mm = $v.pitch_mm; strokes = $v.strokes; measured_mm = $v.measured_mm; error_mm = $v.error_mm; per_stroke_mm = $v.per_stroke_mm; limit_mm = $v.limit_mm; within = $v.within } "gantry"
+    return (New-CycleSuccess $msg)
+}
+
 # The top camera over feeder n's pocket, through Start-GantryMoveTo (its gates, its texts and its arrival read-back). Refused
 # when the feeder has no taught position. The datum it was taught under is shown in the message when it is not the current one.
 # ⚠ This is the ONLY motion in the cycle data. It moves the top camera under the host's own soft limits, which no controller or
@@ -5153,6 +5237,7 @@ function Get-SetupFeederTally([int[]]$required, $recs, [string]$what) {
             if ($what -eq 'taught') { $ok = ((Test-FiniteNumber $r.x_mm 2000) -and (Test-FiniteNumber $r.y_mm 2000)) }
             elseif ($what -eq 'depth') { $ok = ((Test-FiniteNumber $r.pick_depth_mm 50) -and ([double]$r.pick_depth_mm -gt 0)) }
             elseif ($what -eq 'kind') { $ok = ([string]$r.kind -ceq 'pneumatic') }
+            elseif ($what -eq 'pitch') { $ok = (($r.pitch_ok -is [bool]) -and [bool]$r.pitch_ok) }
         }
         if ($ok) { $good++ } else { $bad += $f }
     }
@@ -5496,8 +5581,17 @@ function Get-SetupStatus {
     if ($st -ne "done") { $ac = "نوع هر فیدر را در زبانهٔ «📦 فیدر و کانوایر» (ستون «نوع فیدر») روی «پنوماتیک» بگذارید." }
     $stages.Add((New-SetupStage "feeder_kind" "feeder" "نوع فیدرها (پنوماتیک)" $st $dt $ac)) | Out-Null
 
-    # feeder_pitch / feeder_window: not built.
-    $stages.Add((New-SetupStage "feeder_pitch" "feeder" "گام نوار" "not_built" "تست گام نوار هنوز ساخته نشده" "گام نوار را تا ساخته شدن تست، با دست و خط‌کش بررسی کنید.")) | Out-Null
+    # feeder_pitch: the tape pitch test passed for a required feeder (pitch_ok, recorded by Invoke-FeederPitchRecord). partial when some
+    # passed, missing when none did, done when all did. The test is the operator's ruler against N strokes the page sent; the server
+    # does not see the tape move (docs/SETUP-STATUS.md, feeder_pitch). feeder_window: not built.
+    $tally = Get-SetupFeederTally $req $feedRecs "pitch"
+    $st = Get-SetupCountState $tally.good $tally.total
+    $dt = $feedNote + $scope + ": " + (Format-SetupNum $tally.good) + " از " + (Format-SetupNum $tally.total) + " فیدر آزمون گام نوار را گذرانده‌اند."
+    if ($tally.bad.Count -gt 0) { $dt = $dt + " نگذرانده یا آزمایش‌نشده: " + (Format-SetupList $tally.bad) + "." }
+    $dt = $dt + " گام و طول اندازه‌گیری‌شده با خط‌کش ثبت می‌شوند؛ سرور حرکت نوار را نمی‌بیند."
+    $ac = ""
+    if ($st -ne "done") { $ac = "در زبانهٔ «📦 فیدر و کانوایر»، فیدر را انتخاب کنید و در کارت «آزمون گام نوار» ضربه بفرستید، طول نوار را با خط‌کش بخوانید و ثبت کنید." }
+    $stages.Add((New-SetupStage "feeder_pitch" "feeder" "گام نوار" $st $dt $ac)) | Out-Null
     $stages.Add((New-SetupStage "feeder_window" "feeder" "پنجرهٔ برداشت با دوربین" "not_built" "چک پنجرهٔ برداشت با دوربین هنوز ساخته نشده" "پنجرهٔ برداشت را تا ساخته شدن چک، با برداشت آزمایشی و با دست بررسی کنید.")) | Out-Null
 
     # ===== board =====
@@ -10111,6 +10205,12 @@ while ($listener.IsListening) {
             }
             if ($urlPath -eq "/api/feeder/set" -and $method -eq "POST") {
                 $cr = Invoke-FeederSet ([string]$request.QueryString["id"]) (Get-CycleQueryValues $request.QueryString)
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            if ($urlPath -eq "/api/feeder/pitch" -and $method -eq "POST") {
+                $cr = Invoke-FeederPitchRecord ([string]$request.QueryString["id"]) ([string]$request.QueryString["strokes"]) ([string]$request.QueryString["pitch"]) ([string]$request.QueryString["measured"])
                 if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
                 Send-Json (Get-CycleAnswer $cr.message)
                 continue

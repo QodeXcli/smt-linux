@@ -123,6 +123,26 @@ record yet is read as the record below with every taught field `null`.
 `datum_id` and `datum_source` are the datum the position was taught under. The teach route copies them from
 `machineState` at the moment of teaching.
 
+### The tape pitch test (`pitch_*`, plan step 2)
+
+The seven `pitch_*` fields hold the feeder's **last** pitch test. All are `null` until a test is recorded, and
+`/api/feeder/pitch` writes them together or not at all:
+
+| field | type, range | meaning |
+|---|---|---|
+| `pitch_mm` | number, 0.5..50 | the tape's pitch, as read from the label on the tape |
+| `pitch_strokes` | integer, 10..200 | the strokes the page sent to this feeder for the run |
+| `pitch_measured_mm` | number, 0..10000 | the tape length that moved, read with a ruler by the operator |
+| `pitch_error_mm` | number, ±10000 | `pitch_measured_mm - pitch_strokes * pitch_mm`: the cumulative error |
+| `pitch_limit_mm` | number, 0..10 | the limit in force, per stroke: **0.10 mm, assumed, not measured on this machine** |
+| `pitch_ok` | boolean | `true` when `abs(pitch_error_mm / pitch_strokes) <= pitch_limit_mm`. The setup checklist counts a feeder only when this is the boolean `true` |
+| `pitch_at` | UTC timestamp text | when the test was recorded |
+
+The strokes are **commanded, never seen**: the gantry board acknowledges nothing, so the server does not know the tape
+moved. The distance is the operator's ruler reading. The server cannot tell a run this page sent from one a script
+sent; the page holds the count it sent and records only a run that was complete (`docs/SETUP-STATUS.md`, `feeder_pitch`).
+Each commanded stroke is counted in the journal for its feeder (`strokes_cmd`), so the journal shows how many were sent.
+
 ## cycle.json
 
 ```
@@ -174,6 +194,7 @@ is `Send-Refusal` with the text and the code below. No route writes after a refu
 | `POST /api/feeder/depth` | `id` (1..80), `nozzle` (1..nozzle_count) | records the pick depth from the nozzle's commanded depth, referred through its tip delta, after these gates: the feeder is taught; the gantry is settled (not moving, no move awaiting its read-back) and not off target; the nozzle is over the pocket (1.0 mm, by belief); the head has not restarted; the nozzle is not in, or holding, a Z move; its height is known, below home and not over `z_max_down_mm`; it has a tip delta. Reads the gantry counter; moves nothing | yes |
 | `POST /api/feeder/set` | `id`, and any of `angle` (-180..180), `interval` (10..500), `settle` (0..1000), `kind`, `advance`, `enabled`. An empty value is ignored; at least one must be given | sets the feeder's settings; each value is checked before anything is written | no |
 | `POST /api/feeder/visit` | `id` | moves the top camera over the pocket through `Start-GantryMoveTo` and its gates. Writes no cycle data | yes, before and after |
+| `POST /api/feeder/pitch` | `id` (1..80), `strokes` (10..200, whole), `pitch` (0.5..50), `measured` (0..10000) | judges the measured distance against `strokes` x `pitch` and writes the seven `pitch_*` fields of the feeder (above). Moves nothing and sends no stroke: the strokes are `/api/feeder/advance`, one request each, which the page sends first | no |
 | `POST /api/cycle/board-touch` | `nozzle` (1..nozzle_count), `job` (text; control characters replaced, cut to 24 characters with `...`) | adds a touch point at the nozzle's place and its commanded depth | yes |
 | `POST /api/cycle/board-clear` | none | removes every touch point. Tips, packages and the reject station are kept | no |
 | `POST /api/cycle/tip` | `nozzle` (1..nozzle_count), `source` (`bottom_focus` or `touch`) | sets the nozzle's tip delta from C6's focus or from a touch pair | no |
@@ -202,12 +223,12 @@ classified by the gate's rule. A gate code is blank for most of the ARM, connect
 
 | code | route(s) | meaning |
 |---|---|---|
-| `feeder_id` | feeder teach, depth, set, visit | the feeder is not a whole number from 1 to 80 |
+| `feeder_id` | feeder teach, depth, set, visit, pitch | the feeder is not a whole number from 1 to 80 |
 | `nozzle_id` | feeder depth, board-touch, tip | the nozzle is not a whole number from 1 to nozzle_count |
-| `feeder_value` | feeder set | an angle, interval, settle, kind, advance or enabled value is not valid |
+| `feeder_value` | feeder set, pitch | feeder set: an angle, interval, settle, kind, advance or enabled value is not valid. Pitch: the strokes, the pitch or the measured distance is outside its range (the record is then not written) |
 | `request_empty` | feeder set, cycle set | nothing to set |
 | `feeders_file` | every feeder route | feeders.json is unreadable, a version this server does not read, missing with a copy beside it, or fails its checks |
-| `feeders_write` | feeder teach, depth, set | feeders.json could not be written; the old file is as it was |
+| `feeders_write` | feeder teach, depth, set, pitch | feeders.json could not be written; the old file is as it was |
 | `cycle_file` | every cycle route | cycle.json is unreadable, a version this server does not read, missing with a copy beside it, or fails its checks |
 | `cycle_write` | every cycle write | cycle.json could not be written; the old file is as it was |
 | `gantry_position_unread` | teach, feeder depth, board-touch, reject set-here | the ZMC did not answer `?DPOS`; nothing was written. Its text does not begin `Cycle data refused`, so it is classified by its own rule |

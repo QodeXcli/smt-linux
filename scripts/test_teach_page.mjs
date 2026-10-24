@@ -26,7 +26,10 @@
 //      is asked about first; the nozzle's ▲ ▼ ▲▲ go by the Z step of the page;
 //   8  (sections 7e to 8) the card's number boxes are text boxes (a typo is never taken for an empty box), the Z step chips show
 //      the page's step, the Z timing question shows the figures in use and calls out a lower one, the motion routines' own
-//      comments restate the residuals, and the feeder panel restates them beside «برو ببین».
+//      comments restate the residuals, and the feeder panel restates them beside «برو ببین»;
+//   9  (section 9) the tape pitch test («فرمان ضربه‌ها», «ثبت اندازه و بررسی», plan step 2): N strokes one at a time at the feeder's
+//      own pace, a refused, lost or stopped stroke ends the run and is not held, a STOP in the pause sends no stroke, a record is
+//      sent only for the run the page sent in full, and the card shows the server's verdict and escapes what it draws;
 //
 // WARNING Nothing here is a safety function, and neither is the card. A green run says the page sends what it should and shows
 // what the server said; it says nothing about the machine. The standing residuals are unchanged: a single-channel E-stop that
@@ -165,17 +168,21 @@ report('the block defines its names with the prefix fdh/FDH only (no name that t
   [...fdh.matchAll(/^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)|^(?:const|let)\s+([A-Za-z_$][\w$]*)/gm)].every(m => /^(fdh|FDH)/.test(m[1] || m[2])));
 
 // What the block may reach. Every route the card names, exactly; nothing that is not in the plan.
+// /api/feeder/advance is the tape stroke of «فرمان ضربه‌ها» (the pitch test, plan step 2); /api/feeder/pitch records its result.
 const ROUTES_EXPECTED = ['/api/cycle/board-clear', '/api/cycle/board-touch', '/api/cycle/data', '/api/cycle/package', '/api/cycle/reject/drop-depth',
-  '/api/cycle/reject/set-here', '/api/cycle/set', '/api/cycle/tip', '/api/cycle/z-timing/set', '/api/feeder/depth', '/api/feeder/set',
-  '/api/feeder/teach', '/api/feeder/visit'];
+  '/api/cycle/reject/set-here', '/api/cycle/set', '/api/cycle/tip', '/api/cycle/z-timing/set', '/api/feeder/advance', '/api/feeder/depth',
+  '/api/feeder/pitch', '/api/feeder/set', '/api/feeder/teach', '/api/feeder/visit'];
 const fdhRoutes = uniq([...fdh.matchAll(/['"`](\/api\/[a-z\/-]+)/g)].map(m => m[1]));
-report('the block names exactly the thirteen routes of the plan (GET /api/cycle/data and twelve POSTs) and no other', JSON.stringify(fdhRoutes) === JSON.stringify(ROUTES_EXPECTED), fdhRoutes.join(', '));
+report('the block names exactly the fifteen routes of the plan (GET /api/cycle/data and fourteen POSTs) and no other', JSON.stringify([...fdhRoutes].sort()) === JSON.stringify(ROUTES_EXPECTED), fdhRoutes.join(', '));
 report('... through serverFetch (so STOP aborts them), never a bare fetch, never api() (its answer is a machine state)',
   !/\bfetch\(/.test(fdh.replace(/serverFetch\(/g, '')) && !/(^|[^A-Za-z])api\(/.test(fdh));
 report('... the nozzle goes through the Heads tab\'s own jogNozZ and nozToTop, which are the page\'s only Z routes it calls',
   /await jogNozZ\(FDH\.nozzle, dir\)/.test(fdh) && /await nozToTop\(FDH\.nozzle\)/.test(fdh) && (fdh.match(/\bjogNozZ\(|\bnozToTop\(/g) || []).length === 2);
-report('the block has no timer, no storage and no document.write (nothing that reads on its own or keeps state outside the page)',
-  !/\bset(Interval|Timeout)\b|localStorage|sessionStorage|document\.write|insertAdjacentHTML|outerHTML|\beval\(|new Function/.test(fdh));
+// The one timer the block may hold is the pacing wait between two strokes of «فرمان ضربه‌ها»: started by a press, ended by the run's
+// own bound (the strokes), never a poll. Any other timer, any storage and any document.write are refused.
+const PACING_WAIT = 'await new Promise(r => setTimeout(r, pause));';
+report('the block has no timer but the one pacing wait between strokes of «فرمان ضربه‌ها», no storage and no document.write (nothing that reads on its own or keeps state outside the page)',
+  fdh.split(PACING_WAIT).length === 2 && !/\bset(Interval|Timeout)\b|localStorage|sessionStorage|document\.write|insertAdjacentHTML|outerHTML|\beval\(|new Function/.test(fdh.replace(PACING_WAIT, '')));
 report('the block writes markup in exactly one place (fdhPut), so every drawn string passes the same door',
   (fdh.match(/\.innerHTML\s*=/g) || []).length === 1 && /host\.innerHTML = html;/.test(fdh));
 report('the blow valve cannot be switched on from the card (its polarity is unproven): no blow_enabled anywhere in the block or the card',
@@ -441,6 +448,18 @@ async function bootPage() {
         fd[q.id] = f;
         return okView(`Feeder ${q.id} settings saved`);
       }
+      case '/api/feeder/advance':
+        // One stroke: the answer is the machine state, as the server's Send-Json $machineState (no error key when it is sent).
+        return { body: clone(world.status) };
+      case '/api/feeder/pitch': {
+        const f = fd[q.id];
+        if (!f || f.x_mm === null) return refusal('Cycle data refused: feeder ' + q.id + ' is not taught yet. Nothing was written.', 'feeder_not_taught');
+        // The simulator checks nothing the server checks; it judges the record the way the server does, so the card has a verdict to show.
+        const k = Number(q.strokes), p = Number(q.pitch), m = Number(q.measured);
+        const err = Math.round((m - k * p) * 1e6) / 1e6;
+        Object.assign(f, { pitch_mm: p, pitch_strokes: k, pitch_measured_mm: m, pitch_error_mm: err, pitch_limit_mm: 0.1, pitch_ok: Math.abs(err / k) <= 0.1, pitch_at: '2026-10-24T10:00:00.0000000Z' });
+        return okView(`Feeder ${q.id} pitch test recorded`);
+      }
       case '/api/feeder/visit': {
         const f = fd[q.id];
         world.visitTarget = f ? [f.x_mm, f.y_mm] : null;
@@ -585,7 +604,7 @@ async function bootPage() {
   };
   // Every control the card shows: the static buttons and those in the hosts the card draws now.
   h.buttons = () => {
-    const hosts = ['fdhFeederList', 'fdhDetail', 'fdhBoard', 'fdhTips', 'fdhPackages', 'fdhReject', 'fdhZTiming', 'fdhSettings'];
+    const hosts = ['fdhFeederList', 'fdhDetail', 'fdhPitch', 'fdhBoard', 'fdhTips', 'fdhPackages', 'fdhReject', 'fdhZTiming', 'fdhSettings'];
     return staticButtons.map(b => Object.assign({ host: '' }, b)).concat(hosts.flatMap(id => parseButtons(h.markup(id)).map(b => Object.assign({ host: id }, b))));
   };
   // A press: the button's own onclick, run on the page; the answer (a promise) is awaited and the page is let to settle.
@@ -1742,6 +1761,190 @@ async function visitPage(extra) {
   const machineHits = pagesToClose.flatMap(p => p.requests).filter(r => /192\.168\./.test(r.origin + r.path + r.search));
   report('no request of any test above named a machine address (192.168.x.x): the page used loopback names only', machineHits.length === 0, machineHits.slice(0, 3).map(r => r.origin + r.path).join(', '));
   report('and the page\'s only origins were the page\'s own server and the camera service on loopback', uniq(pagesToClose.flatMap(p => p.requests).map(r => r.origin)).every(o => /^localhost:80(80|82|83)$/.test(o)), uniq(pagesToClose.flatMap(p => p.requests).map(r => r.origin)).join(', '));
+  h.off();
+}
+
+// ============================== 9. the tape pitch test («فرمان ضربه‌ها», «ثبت اندازه و بررسی», plan step 2) ==============================
+// The strokes are commanded, not seen. The page sends N /api/feeder/advance one at a time, each stroke answered before the next, with
+// the feeder's own stroke time between them; it keeps a run only when all N were sent, and a record is sent only for such a run.
+// The server judges the measured distance (the simulator here judges it the same way, so the card has a verdict to show).
+async function pitchTaught(h, over) {
+  h.world.view.feeders.feeders['3'] = taughtRec(1, 2, Object.assign({ interval_ms: 60, tape_settle_ms: 40 }, over || {}));
+  h.world.view.feeders.feeders['4'] = taughtRec(3, 4);
+  await h.open();
+  await h.click('انتخاب', { host: 'fdhFeederList', onclick: 'fdhSelect(3)' });
+}
+// «فرمان ضربه‌ها» with the count in its box, run to its end on the fake clock: the page's result, or undefined if it does not end.
+async function sendStrokes(h, n) {
+  h.type('fdhPitchN', String(n));
+  const { result } = await h.click('فرمان ضربه‌ها', { noWait: true });
+  return await h.run(result, 120000);
+}
+const strokeSends = (h, from) => h.posts(from).filter(r => r.path === '/api/feeder/advance');
+{
+  const h = await fresh();
+  await pitchTaught(h);
+  report('a feeder with no pitch test shows «آزمون نشده» and the three boxes, with the count at 20 by default',
+    h.markup('fdhPitch').includes('آزمون نشده') && h.el('fdhPitchN').value === '20' && h.el('fdhPitchGap').value === '' && h.el('fdhPitchMeasured').value === '',
+    `${h.el('fdhPitchN').value} / ${h.el('fdhPitchGap').value} / ${h.el('fdhPitchMeasured').value}`);
+  const n0 = h.requests.length;
+  const got = await sendStrokes(h, 12);
+  const sends = strokeSends(h, n0);
+  report('«فرمان ضربه‌ها» with 12 sends exactly 12 strokes to feeder 3 at its own interval (60 ms), and no other request',
+    got !== undefined && JSON.stringify(sends.map(h.sig)) === JSON.stringify(Array(12).fill('POST /api/feeder/advance?id=3&interval=60')) && h.posts(n0).length === 12,
+    `${sends.length} strokes, ${h.posts(n0).length} posts: ${sends.slice(0, 2).map(h.sig).join(', ')}`);
+  const at = sends.map(r => r.at);
+  const gaps = at.slice(1).map((t, i) => t - at[i]);
+  report('... the strokes are spaced by the stroke\'s own length, 2 x 60 + 40 settle + 100 margin = 260 ms, never less',
+    gaps.length === 11 && gaps.every(g => g >= 260), gaps.join(','));
+  report('a run that sent all 12 is held for the record (pitchSent: feeder 3, 12 strokes), the card says so, and the page is free again',
+    JSON.stringify(h.page('FDH.pitchSent')) === '{"feeder":3,"strokes":12}' && h.markup('fdhPitch').includes('ضربهٔ کامل فرستاده است') && h.text('fdhOut').includes('۱۲ ضربه به فیدر ۳ فرستاده شد') && !h.page('FDH.busy'),
+    `${h.page('FDH.pitchSent') && JSON.stringify(h.page('FDH.pitchSent'))} | ${h.text('fdhOut')}`);
+  const kept = { n: h.el('fdhPitchN').value };
+  h.type('fdhPitchGap', '2');
+  h.type('fdhPitchMeasured', '23.9');
+  report('the typed count, pitch and measured distance survive the card\'s own re-draw after the run',
+    h.el('fdhPitchN').value === kept.n && h.el('fdhPitchGap').value === '2' && h.el('fdhPitchMeasured').value === '23.9', `${h.el('fdhPitchN').value} / ${h.el('fdhPitchGap').value} / ${h.el('fdhPitchMeasured').value}`);
+
+  // The record: the count, the pitch and the measured distance; the server's verdict in Persian; the run is then released.
+  const p0 = h.requests.length;
+  await h.click('ثبت اندازه و بررسی');
+  const recs = h.posts(p0).filter(r => r.path === '/api/feeder/pitch');
+  report('«ثبت اندازه و بررسی» sends the count, the pitch and the measured distance, once',
+    recs.length === 1 && recs[0].search === '?id=3&strokes=12&pitch=2&measured=23.9', recs.map(h.sig).join(' | '));
+  report('... the server\'s verdict is shown in Persian: within the limit, with the strokes, the error and the limit',
+    h.text('fdhOut').includes('۱۲ ضربه') && h.text('fdhOut').includes('در حد') && h.text('fdhOut').includes('خطای انباشته') && h.cls('fdhOut').includes('fdh-ok'), h.text('fdhOut'));
+  report('... the record shows as the last test of the feeder, and the run is released (a second record needs a second run)',
+    h.markup('fdhPitch').includes('در حد') && h.page('FDH.pitchSent') === null && h.page('FDH.view.feeders.feeders["3"].pitch_strokes') === 12,
+    h.markup('fdhPitch').slice(0, 200));
+  h.off();
+}
+{
+  // Refused without a run: the record is not sent, and the sentence says which run is missing.
+  const h = await fresh();
+  await pitchTaught(h);
+  h.type('fdhPitchN', '12'); h.type('fdhPitchGap', '2'); h.type('fdhPitchMeasured', '24');
+  const p0 = h.requests.length;
+  await h.click('ثبت اندازه و بررسی');
+  report('«ثبت اندازه و بررسی» with no run sent is refused: nothing is sent, and the sentence says to send the strokes first',
+    h.posts(p0).length === 0 && h.text('fdhOut').includes('فرمان ضربه‌ها') && h.cls('fdhOut').includes('fdh-warn'), h.text('fdhOut'));
+  // A run of 12, then the count changed in the box: the record is refused (its strokes are not the ones the box names).
+  await sendStrokes(h, 12);
+  h.type('fdhPitchN', '13');
+  const p1 = h.requests.length;
+  await h.click('ثبت اندازه و بررسی');
+  report('... after a run of 12 the box says 13: refused, nothing sent, and the run is still held', h.posts(p1).length === 0 && h.page('FDH.pitchSent.strokes') === 12 && h.text('fdhOut').includes('با ۱۳ ضربه') && h.cls('fdhOut').includes('fdh-warn'), h.text('fdhOut'));
+  // The same run, another feeder selected: refused (the page's run is for feeder 3).
+  h.type('fdhPitchN', '12');
+  await h.click('انتخاب', { host: 'fdhFeederList', onclick: 'fdhSelect(4)' });
+  h.type('fdhPitchN', '12'); h.type('fdhPitchGap', '2'); h.type('fdhPitchMeasured', '24');
+  const p2 = h.requests.length;
+  await h.click('ثبت اندازه و بررسی');
+  report('... with feeder 4 selected the record of feeder 3\'s run is refused, and nothing is sent', h.posts(p2).length === 0 && h.text('fdhOut').includes('فیدر ۴') && h.page('FDH.pitchSent.feeder') === 3, h.text('fdhOut'));
+  h.off();
+}
+{
+  // Boxes the page will not send: each refused by its own sentence, before anything is sent.
+  const h = await fresh();
+  await pitchTaught(h);
+  let all = true; const why = [];
+  for (const [id, bad] of [['fdhPitchN', '5'], ['fdhPitchN', '201'], ['fdhPitchN', '12.5'], ['fdhPitchN', 'abc'], ['fdhPitchN', ''], ['fdhPitchN', '-3']]) {
+    h.type(id, bad);
+    const p = h.requests.length;
+    await h.click('فرمان ضربه‌ها');
+    const ok = h.posts(p).length === 0 && h.text('fdhOut').includes('۱۰ تا ۲۰۰') && h.cls('fdhOut').includes('fdh-warn');
+    if (!ok) { all = false; why.push(`${id}=${bad}`); }
+    h.type(id, '12');
+  }
+  report('«فرمان ضربه‌ها» refuses a count that is not a whole number from 10 to 200, sending nothing', all, why.join(' '));
+  h.type('fdhPitchN', '12');
+  h.type('fdhPitchGap', '0'); h.type('fdhPitchMeasured', '24');
+  await sendStrokes(h, 12);
+  let recAll = true; const recWhy = [];
+  for (const [id, bad] of [['fdhPitchGap', '0'], ['fdhPitchGap', 'x'], ['fdhPitchMeasured', '-1']]) {
+    h.type('fdhPitchGap', '2'); h.type('fdhPitchMeasured', '24');
+    h.type(id, bad);
+    const p = h.requests.length;
+    await h.click('ثبت اندازه و بررسی');
+    if (h.posts(p).length !== 0 || !h.cls('fdhOut').includes('fdh-warn')) { recAll = false; recWhy.push(`${id}=${bad}`); }
+  }
+  report('«ثبت اندازه و بررسی» refuses a pitch outside 0.5 to 50 mm or a measured distance below 0, sending nothing', recAll, recWhy.join(' '));
+  h.off();
+}
+{
+  // A stroke the server refuses ends the run there: the strokes after it are not sent, and the run is not held.
+  const h = await fresh();
+  await pitchTaught(h);
+  let k = 0;
+  h.rules.push({ match: r => r.path === '/api/feeder/advance' && ++k === 4, reply: () => h.refusal('Feeder stroke refused: the feeders are halted since the last stop, until the machine is armed again. Nothing was sent', 'feeders_halted'), once: true });
+  const n0 = h.requests.length;
+  await sendStrokes(h, 12);
+  report('a stroke the server refuses ends the run there: four requests, none after the refused one, the run is not held, and the card says how many went',
+    strokeSends(h, n0).length === 4 && h.page('FDH.pitchSent') === null && h.text('fdhOut').includes('فقط ۳ از ۱۲ ضربه فرستاده شد') && h.cls('fdhOut').includes('fdh-bad'), h.text('fdhOut'));
+  h.off();
+}
+{
+  // A stroke whose answer is lost: the run stops there as well, and says the answer did not come.
+  const h = await fresh();
+  await pitchTaught(h);
+  let k = 0;
+  h.rules.push({ match: r => r.path === '/api/feeder/advance' && ++k === 5, reply: () => ({ throws: true }), once: true });
+  const n0 = h.requests.length;
+  await sendStrokes(h, 12);
+  report('a stroke whose answer does not come ends the run: five requests, none after it, the run is not held, and the card says the answer did not come',
+    strokeSends(h, n0).length === 5 && h.page('FDH.pitchSent') === null && h.text('fdhOut').includes('جواب سرور برای ضربه ۵ خوانده نشد') && h.text('fdhOut').includes('فقط ۴ از ۱۲'), h.text('fdhOut'));
+  h.off();
+}
+{
+  // STOP in the pause between two strokes: no request is in flight then, so the abort reaches nothing; the next stroke must not be sent.
+  const h = await fresh();
+  await pitchTaught(h);
+  h.type('fdhPitchN', '12');
+  const n0 = h.requests.length;
+  const { result } = await h.click('فرمان ضربه‌ها', { noWait: true });
+  h.page('abortServerFetches()');
+  const got = await h.run(result, 5000);
+  const sends = strokeSends(h, n0).length;
+  report('a STOP pressed in the pause between two strokes sends no further stroke: the run ends at once, saying STOP, and is not held',
+    got === false && sends === 1 && h.page('FDH.pitchSent') === null && h.text('fdhOut').includes('توقف فشرده شد') && !h.page('FDH.busy'),
+    `${sends} sent, result ${got}: ${h.text('fdhOut')}`);
+  h.off();
+}
+{
+  // A second press while a run is in flight: refused with the card's own wait sentence, nothing sent.
+  const h = await fresh();
+  await pitchTaught(h);
+  h.type('fdhPitchN', '12');
+  const n0 = h.requests.length;
+  const { result } = await h.click('فرمان ضربه‌ها', { noWait: true });
+  const p1 = h.requests.length;
+  await h.click('فرمان ضربه‌ها');
+  const during = h.posts(p1).length;
+  report('a second «فرمان ضربه‌ها» while a run is in flight sends nothing and says to wait for the answer', during === 0 && h.text('fdhOut').includes('هنوز جواب نگرفته است'), `${during} sent: ${h.text('fdhOut')}`);
+  await h.run(result, 60000);
+  report('... and the first run still sends all 12, once', strokeSends(h, n0).length === 12, String(strokeSends(h, n0).length));
+  h.off();
+}
+{
+  // A record the server refuses: the run stays held, so the measurement can be corrected without sending the strokes again.
+  const h = await fresh();
+  await pitchTaught(h);
+  await sendStrokes(h, 12);
+  h.type('fdhPitchGap', '2'); h.type('fdhPitchMeasured', '24');
+  h.rules.push({ match: r => r.path === '/api/feeder/pitch', reply: () => h.refusal('Cycle data refused: the measured distance is not a value the server accepts. Nothing was written.', 'feeder_value'), once: true });
+  const n1 = h.requests.length;
+  await h.click('ثبت اندازه و بررسی');
+  report('a record the server refuses is shown as a refusal and keeps the run, so the measurement can be corrected and sent again',
+    h.cls('fdhOut').includes('fdh-bad') && h.page('FDH.pitchSent.strokes') === 12 && h.posts(n1).length === 1 && h.page('FDH.view.feeders.feeders["3"].pitch_strokes') !== 12, h.text('fdhOut'));
+  h.off();
+}
+{
+  // What the server holds is drawn escaped: a stored stamp with markup in it is text, and the verdict follows pitch_ok being the boolean true.
+  const h = await fresh();
+  await pitchTaught(h, { pitch_strokes: 12, pitch_mm: 2, pitch_measured_mm: 23.9, pitch_error_mm: -0.1, pitch_limit_mm: 0.1, pitch_ok: 'true', pitch_at: '<img src=x onerror=1>' });
+  const m = h.markup('fdhPitch');
+  report('a stored test is drawn escaped, and a pitch_ok that is not the boolean true is shown as out of limit',
+    !m.includes('<img src=x') && m.includes('&lt;img') && m.includes('خارج از حد') && !m.includes('در حد'), m.slice(0, 240));
   h.off();
 }
 done();

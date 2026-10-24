@@ -2084,6 +2084,7 @@
         </div>
         <div id="fdhFeederList"></div>
         <div id="fdhDetail"></div>
+        <div id="fdhPitch"></div>
       </div>
 
       <div class="sub" id="fdhBoardBlock">
@@ -8149,7 +8150,8 @@ async function adjustRailWidth(sign) {
 //
 // What it moves, and only these: «برو ببین» (a gantry move through /api/feeder/visit) and the nozzle's ▲ ▼ and ▲▲ (the page's own
 // Z routes, by jogNozZ and nozToTop). Each carries data-motion. The feeder's «ثبت جای فیدر», «ثبت عمق برداشت», the board touch,
-// the tips, the packages, the reject station, the Z timing model and the settings move nothing: they write a file.
+// the tips, the packages, the reject station, the Z timing model and the settings move nothing: they write a file. The tape pitch
+// test («فرمان ضربه‌ها») strokes the feeder's pneumatic tape, which is not the gantry; it has no data-motion (fdhPitchStrokes).
 //
 // What it does not say: that a nozzle is on a part, that the gantry arrived, or where a Z lift is. A depth here is the depth the
 // server COMMANDED; the head board acknowledges nothing and no sensor sees a nozzle touch. After a visit the card says what the
@@ -8192,6 +8194,7 @@ const FDH = {
   html: {},          // what each host element shows now, so that an unchanged section is not drawn again
   orig: {},          // the stored value each drawn field shows (as text)
   draft: {},         // fields the operator has typed into and not saved: id -> { value, orig }
+  pitchSent: null,   // { feeder, strokes }: a run of the tape pitch test this page sent in full and has not yet recorded (fdhPitchStrokes)
   live: '',          // the live readouts as last drawn
   jobKey: '',        // the job's feeders as last drawn
   readAt: '',        // when the view was read (a clock text)
@@ -8619,6 +8622,7 @@ function fdhRender() {
   fdhRenderNozzle();
   fdhRenderFeeders();
   fdhRenderDetail();
+  fdhRenderPitch();
   fdhRenderBoard();
   fdhRenderTips();
   fdhRenderPackages();
@@ -8791,9 +8795,10 @@ async function fdhCall(path, describe, texts) {
 function fdhSelect(n) {
   n = Number(n);
   if (!Number.isInteger(n) || n < 1 || n > fdhMax()) return false;
-  if (FDH.sel !== n) { fdhClearDrafts('fdhF'); FDH.sel = n; }
+  if (FDH.sel !== n) { fdhClearDrafts('fdhF'); fdhClearDrafts('fdhPitch'); FDH.sel = n; }
   fdhRenderFeeders();
   fdhRenderDetail();
+  fdhRenderPitch();   // the pitch test is the selected feeder's: the card shows that feeder's last test, not the previous one's
   return true;
 }
 function fdhAdd() {
@@ -8930,6 +8935,135 @@ async function fdhFeederSave() {
   const r = await fdhCall(`/api/feeder/set?id=${f}&${col.query.join('&')}`, () => `تنظیم‌های فیدر ${faNum(f)} ذخیره شد: ${col.changed.join('، ')}.`);
   return r.ok;
 }
+// --- The tape pitch test (production-cycle plan step 2, 2026-10-24) -----------------------------------------------------------------
+// «فرمان ضربه‌ها» sends the selected feeder's stroke N times: one /api/feeder/advance per stroke, with the feeder's own stroke time
+// between them. It is not a gantry move and has no data-motion. A STOP of this page ends the run before the next stroke, and the server
+// clears what the feeder had queued. A run that did not send all N strokes is not recorded. «ثبت اندازه و بررسی» sends the count, the
+// pitch and the measured distance; the server judges them (Get-FeederPitchVerdict) and writes the result into feeders.json.
+// The page keeps the count it sent in memory only. The server cannot tell N from a count made up on the page, so a record is refused
+// unless this page sent exactly that count to that feeder.
+// ⚠ The strokes are commanded, never seen to move the tape: the gantry board acknowledges nothing. FDH_RESIDUALS_FA is shown beside it.
+const FDH_PITCH_STROKES_MIN = 10, FDH_PITCH_STROKES_MAX = 200, FDH_PITCH_MARGIN_MS = 100;
+
+// A number box of the pitch test, read the way the card reads its numbers (fdhParse). Returns the number, or null with the sentence to
+// show; a box the browser cannot read is said so, as fdhCollect says it.
+function fdhPitchRead(id, label, min, max, whole) {
+  const el = document.getElementById(id);
+  const raw = el ? String(el.value === undefined || el.value === null ? '' : el.value).trim() : '';
+  if (raw === '' && el && el.validity && el.validity.badInput === true) {
+    fdhSay(`متنی که برای «${label}» نوشته‌اید عدد نیست و مرورگر آن را نمی‌خواند (اعشار را با نقطه یا «٫» بنویسید، ویرگول قبول نیست). هیچ فرمانی فرستاده نشد.`, 'warn');
+    return null;
+  }
+  const t = fdhParse(raw);
+  const x = t === null ? NaN : Number(t);
+  if (!isFinite(x) || (whole && !Number.isInteger(x)) || x < min || x > max) {
+    fdhSay(`«${raw || '—'}» برای «${label}» ${whole ? 'باید عدد صحیح' : 'باید عدد'} از ${faNum(min)} تا ${faNum(max)} باشد. هیچ فرمانی فرستاده نشد.`, 'warn');
+    return null;
+  }
+  return x;
+}
+
+// «فرمان ضربه‌ها»: N strokes to the selected feeder, one at a time. Each is answered (or refused) before the next is sent, and the
+// pause between them is the stroke's own length (two intervals, the settle time and a margin), so the tape has come to rest.
+async function fdhPitchStrokes() {
+  const f = fdhNeedFeeder();
+  if (f === null) return false;
+  if (FDH.busy || FDH.loading) { fdhSay(FDH_WAIT_FA, 'warn'); return false; }
+  const n = fdhPitchRead('fdhPitchN', 'تعداد ضربه', FDH_PITCH_STROKES_MIN, FDH_PITCH_STROKES_MAX, true);
+  if (n === null) return false;
+  const rec = fdhRec(f) || {};
+  const iv = fdhNum(rec.interval_ms) !== null ? rec.interval_ms : FDH_DEFAULT_REC.interval_ms;
+  const settle = fdhNum(rec.tape_settle_ms) !== null ? rec.tape_settle_ms : FDH_DEFAULT_REC.tape_settle_ms;
+  const pause = 2 * iv + settle + FDH_PITCH_MARGIN_MS;
+  FDH.pitchSent = null;
+  FDH.busy = true;
+  fdhBusyUi();
+  const since = stopCount;
+  let sent = 0;
+  let stopped = false;
+  let refusal = '';
+  try {
+    for (let i = 0; i < n; i++) {
+      // A STOP pressed during the pause before this stroke (no request is in flight then, so nothing else aborts it): this stroke is not sent.
+      if (stoppedSince(since)) { stopped = true; break; }
+      fdhSay(`ضربه ${faNum(i + 1)} از ${faNum(n)} به فیدر ${faNum(f)} …`, 'warn');
+      let d = null;
+      try { d = await serverFetch(`/api/feeder/advance?id=${f}&interval=${iv}`, { method: 'POST' }, jsonOr(() => null)); } catch (e) { d = null; }
+      if (stoppedSince(since)) { stopped = true; break; }
+      if (!d || typeof d !== 'object') { refusal = `جواب سرور برای ضربه ${faNum(i + 1)} خوانده نشد؛ نمی‌دانیم ضربه رفته یا نه.`; break; }
+      if (typeof d.error === 'string') { refusal = translateRefusal(d.error, d.code); logAction('⚠️ خطا: ' + d.error); break; }
+      sent++;
+      if (i < n - 1) await new Promise(r => setTimeout(r, pause));
+    }
+  } finally {
+    FDH.busy = false;
+    fdhBusyUi();
+  }
+  const complete = !stopped && refusal === '' && sent === n;
+  if (complete) {
+    FDH.pitchSent = { feeder: f, strokes: n };
+    fdhSay(`${faNum(n)} ضربه به فیدر ${faNum(f)} فرستاده شد. طول نواری را که جلو رفته با خط‌کش بخوانید، وارد کنید و «ثبت اندازه و بررسی» را بزنید.`, 'ok');
+    logAction(`فیدر ${f}: ${n} ضربه برای آزمون گام نوار فرستاده شد.`);
+  } else {
+    const why = stopped ? 'توقف فشرده شد.' : (refusal || 'اجرا کامل نشد.');
+    fdhSay(`${why} فقط ${faNum(sent)} از ${faNum(n)} ضربه فرستاده شد؛ این اجرا ثبت نمی‌شود. دوباره بفرستید.`, 'bad');
+  }
+  fdhRenderPitch();
+  return complete;
+}
+
+// «ثبت اندازه و بررسی»: the server judges the measured distance against N x the pitch and writes the result. Refused here, with nothing
+// sent, unless this page sent exactly N strokes to this feeder and has not recorded them yet.
+async function fdhPitchRecord() {
+  const f = fdhNeedFeeder();
+  if (f === null) return false;
+  const n = fdhPitchRead('fdhPitchN', 'تعداد ضربه', FDH_PITCH_STROKES_MIN, FDH_PITCH_STROKES_MAX, true);
+  if (n === null) return false;
+  const pitch = fdhPitchRead('fdhPitchGap', 'گام نوار (mm)', 0.5, 50, false);
+  if (pitch === null) return false;
+  const measured = fdhPitchRead('fdhPitchMeasured', 'طول اندازه‌گیری‌شده (mm)', 0, 10000, false);
+  if (measured === null) return false;
+  if (!FDH.pitchSent || FDH.pitchSent.feeder !== f || FDH.pitchSent.strokes !== n) {
+    fdhSay(`این صفحه برای فیدر ${faNum(f)} با ${faNum(n)} ضربهٔ کامل نفرستاده است. اول «فرمان ضربه‌ها» را با همین تعداد بزنید؛ ثبت بدون ضربه‌های فرستاده‌شده انجام نمی‌شود.`, 'warn');
+    return false;
+  }
+  const r = await fdhCall(`/api/feeder/pitch?id=${f}&strokes=${n}&pitch=${encodeURIComponent(String(pitch))}&measured=${encodeURIComponent(String(measured))}`, v => {
+    const x = (v.feeders.feeders || {})[String(f)] || {};
+    const per = (fdhNum(x.pitch_error_mm) !== null && fdhNum(x.pitch_strokes)) ? Number((x.pitch_error_mm / x.pitch_strokes).toFixed(3)) : null;
+    return `آزمون گام نوار فیدر ${faNum(f)}: ${fdhT(x.pitch_strokes)} ضربه، گام ${fdhT(x.pitch_mm, 'mm')}، طول ${fdhT(x.pitch_measured_mm, 'mm')}، خطای انباشته ${fdhT(x.pitch_error_mm, 'mm')}` +
+      (per === null ? '' : ` (${fdhT(per, 'mm')} به ازای هر ضربه)`) + `: ${x.pitch_ok === true ? 'در حد' : 'خارج از حد'}.`;
+  });
+  if (r.ok) FDH.pitchSent = null;
+  return r.ok;
+}
+
+// The card's block for the selected feeder: the last test the server holds for it, the three boxes, and the two buttons.
+function fdhRenderPitch() {
+  if (!FDH.view) { fdhPut('fdhPitch', '<div class="note">هنوز از سرور خوانده نشده است.</div>'); return; }
+  const f = FDH.sel;
+  if (f === null) { fdhPut('fdhPitch', ''); return; }
+  const rec = fdhRec(f) || {};
+  const hasTest = fdhNum(rec.pitch_error_mm) !== null && fdhNum(rec.pitch_strokes) !== null;
+  const last = hasTest
+    ? `<b>${rec.pitch_ok === true ? fdhTag('در حد', 'ok') : fdhTag('خارج از حد', 'warn')}</b> <span class="note">${fdhN(rec.pitch_strokes)} ضربه، گام ${fdhN(rec.pitch_mm, 'mm')}، طول ${fdhN(rec.pitch_measured_mm, 'mm')}، خطای انباشته ${fdhN(rec.pitch_error_mm, 'mm')}، حد ${fdhN(rec.pitch_limit_mm, 'mm')} به ازای هر ضربه · ${fdhWhen(rec.pitch_at)}</span>`
+    : '<b class="fdh-pending">آزمون نشده</b><span class="note">ضربه‌ها را بفرستید و طول اندازه‌گیری‌شده را ثبت کنید.</span>';
+  const ready = FDH.pitchSent && FDH.pitchSent.feeder === f
+    ? `<span class="note">این صفحه برای این فیدر ${faNum(FDH.pitchSent.strokes)} ضربهٔ کامل فرستاده است؛ آماده برای ثبت.</span>`
+    : '';
+  fdhPut('fdhPitch',
+    '<div class="fdh-panel"><span class="sub-title">آزمون گام نوار</span>' +
+    `<span class="note">فیدر <span class="num">${faNum(f)}</span>. گام نوار را از برچسب نوار بخوانید (معمولاً ۲، ۴ یا ۸ mm)، تعداد ضربه را بگذارید (ده تا دویست)، «فرمان ضربه‌ها» را بزنید، و طول نواری را که جلو رفته با خط‌کش بخوانید و ثبت کنید. سرور آن را با تعداد ضربه × گام می‌سنجد و خطای انباشته و خطای هر ضربه را نشان می‌دهد. حد پذیرش ۰٫۱ mm به ازای هر ضربه فرض است و روی این ماشین اندازه‌گیری نشده است.</span>` +
+    `<div class="fdh-facts"><div class="fdh-fact"><span class="fl">آخرین آزمون این فیدر</span>${last}</div></div>` +
+    '<div class="row">' +
+    `<label class="field"><span class="fl">گام نوار روی برچسب (mm)</span>${fdhNumInput('fdhPitchGap', rec.pitch_mm, { min: 0.5, max: 50, width: 104 })}</label>` +
+    `<label class="field"><span class="fl">تعداد ضربه (۱۰ تا ۲۰۰)</span>${fdhNumInput('fdhPitchN', rec.pitch_strokes !== undefined && rec.pitch_strokes !== null ? rec.pitch_strokes : 20, { min: FDH_PITCH_STROKES_MIN, max: FDH_PITCH_STROKES_MAX, width: 104 })}</label>` +
+    `<label class="field"><span class="fl">طول اندازه‌گیری‌شده با خط‌کش (mm)</span>${fdhNumInput('fdhPitchMeasured', rec.pitch_measured_mm, { min: 0, max: 10000, width: 120 })}</label>` +
+    '</div>' +
+    '<div class="toolbar"><button class="btn" onclick="fdhPitchStrokes()">فرمان ضربه‌ها</button>' +
+    '<button class="btn btn-primary" onclick="fdhPitchRecord()">ثبت اندازه و بررسی</button></div>' + ready +
+    '<div class="warn-note">⚠ ضربه‌ها به فیدر فرمان داده می‌شوند و سرور نوار را نمی‌بیند؛ عدد ثبت‌شده همان خط‌کش شماست. ماشین باید مسلح باشد و دست از نوار و فیدر دور باشد. با توقف این صفحه، ضربه‌های باقی‌مانده فرستاده نمی‌شود. ' + esc(FDH_RESIDUALS_FA) + '</div></div>');
+}
+
 // «برو ببین»: a gantry move, so a routine of this page in the 0201 card's sense (PAGE_MOTION): refused while a plan of that card runs,
 // and the page's own runner is not interrupted by it. It asks for the move, then waits for a status that says the gantry is idle AND
 // has the counter on the point sent (never for the first idle alone: the server documents that an axis can read idle before its move

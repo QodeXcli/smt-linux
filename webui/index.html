@@ -869,6 +869,21 @@
       #prdCard .prd-facts { grid-template-columns: 1fr 1fr; }
     }
   </style>
+  <style id="setupStyles">
+    /* =================================================================================
+       Startup checklist card (setup stages, step 1; docs/SETUP-STATUS.md). Its own block on the
+       page's tokens; every rule is scoped to #setupCard. It only draws what the server answers.
+       ================================================================================= */
+    #setupCard .su-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-2); }
+    #setupCard .su-group { font-size: 12.5px; font-weight: 700; color: var(--dim); margin-top: var(--sp-2); }
+    #setupCard .su-item { background: var(--bg); border: 1px solid var(--hair); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); display: flex; flex-direction: column; gap: 4px; }
+    #setupCard .su-hd { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    #setupCard .su-hd b { font-size: 13.5px; font-weight: 700; }
+    #setupCard .su-detail { font-size: 12.5px; color: var(--dim); }
+    #setupCard .su-action { font-size: 12.5px; }
+    #setupCard .tag.bad { background: var(--bad-soft); color: var(--bad); }
+    #setupCard[aria-busy="true"] #setupRefreshBtn { opacity: .6; cursor: progress; }
+  </style>
 </head>
 <body>
 
@@ -2167,6 +2182,23 @@
          the PowerShell host); Y1/Y2 racking undetected; the vendor boards acknowledge nothing, so a Z height is a belief;
          no software stop is proven to reach the head board's Z lifts (106r's effect is unproven). The first real run of a
          mode is made with hamed present and a hand on the E-stop. -->
+    <!-- SETUP-STATUS: the startup checklist (setup stages, step 1; docs/SETUP-STATUS.md). It only reads: GET /api/setup/status
+         asks the server what it can see in its memory and files, and the card draws the answer. It starts nothing, moves
+         nothing, writes nothing and sends nothing else. It is not a safety function, and "done" means a record exists, not
+         that the machine is in that state. The standing residuals are unchanged: a single-channel E-stop that needs a person;
+         no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking
+         undetected; the vendor boards acknowledge nothing, so Z heights and vacuum are beliefs; air pressure and the vacuum
+         sensor are not sensed. -->
+    <div class="card" id="setupCard">
+      <div class="card-hd">
+        <h2>وضعیت راه‌اندازی</h2>
+        <button class="btn" id="setupRefreshBtn" onclick="setupRefresh()">به‌روزرسانی</button>
+      </div>
+      <div class="note">این فهرست فقط می‌خواند: آنچه سرور در حافظه و فایل‌هایش دارد را نشان می‌دهد. «انجام شد» یعنی رکوردی هست، نه اینکه دستگاه الان در آن حالت است. «حسگر ندارد» یعنی این ماشین آن را نمی‌بیند؛ «ساخته نشده» یعنی نرم‌افزارش هنوز نوشته نشده. این کارت حرکتی نمی‌دهد و عملکرد ایمنی ندارد.</div>
+      <div class="note" id="setupSummary">هنوز خوانده نشده است.</div>
+      <div class="note" id="setupErr" role="status" style="display:none"></div>
+      <ul class="su-list" id="setupList"></ul>
+    </div>
     <div class="card" id="prdCard">
       <div class="card-hd">
         <h2>اجرای چرخه روی سرور</h2>
@@ -2656,7 +2688,7 @@ function setTab(name) {
   if (name === 'calib') { loadCalibrationData(); if (!VCAL.busy) vcalLoadActive(); vcalB3Render(); vcalFocusRender(); vcalPartRender(); }
   if (name !== 'calib') vcalSharpReset();
   if (name === 'evidence') journalViewShown();   // the records hub's current view (journal step 9)
-  if (name === 'runner') { updateProgress(); loadProductionStats(); prdReadModes(); }
+  if (name === 'runner') { updateProgress(); loadProductionStats(); prdReadModes(); setupRefresh(); }
   if (name === 'feeders') fdhShown();   // the feeders and heights card (production-cycle plan step 16): reads on opening, no poller
 }
 
@@ -2749,7 +2781,8 @@ async function pressResetRun() {
   if (!(await prdResetHeldConfirm('reset'))) { logAction('ریست فرستاده نشد: روی نازل‌ها قطعه فرض می‌شد و تأیید نکردید.'); return; }
   if ((!machineState.armed || !machineState.gantry_enabled)
       && !confirm("ریست: درایوهای X و Y روشن می‌شوند، هد ریست می‌شود و همهٔ نازل‌ها روی سنسور خود بالا می‌روند، گانتری به سنسورهای گوشهٔ راست-عقب می‌رود و بعد روی نقطهٔ Home می‌ایستد.\nدست روی E-Stop باشد. ادامه؟")) return;
-  const r = await api('/api/datum/reset');
+  let r;
+  try { r = await api('/api/datum/reset'); } finally { setupRefresh(); }   // the checklist is read again after a Reset, whatever its answer
   // How far each axis slid past its sensor before stopping: the margin the search speed uses.
   if (r && !r.error && r.home_past_mm) {
     logAction(`ریست شد در ${r.home_seconds} ثانیه. لغزش بعد از سنسور تا ایستادن: X ${r.home_past_mm.x} و Y ${r.home_past_mm.y} میلی‌متر (هر خواندن سنسور ${r.home_ms_per_read} میلی‌ثانیه).`);
@@ -2822,6 +2855,7 @@ async function sensorCheckAll() {
   } finally {
     sensorCheckRunning = false;
     if (btn) btn.disabled = false;
+    setupRefresh();   // the checklist is read again after the sensor check, however it ended
   }
 }
 
@@ -7934,7 +7968,7 @@ async function zHomeBoardRun() {
 
 async function zZeroHere() {
   if (!confirm("همه‌ی نازل‌ها با چشم بالاترین نقطه هستند؟\nاز این لحظه Z=0 همین‌جاست و حداکثر پایین رفتن از اینجا حساب می‌شود.")) return;
-  await api('/api/head/z-zero-here');
+  try { await api('/api/head/z-zero-here'); } finally { setupRefresh(); }   // the checklist's head Z reads the zero it sets
 }
 
 async function toggleMasterPump() {
@@ -12040,6 +12074,95 @@ async function resetProductionCounters() {
   } catch (e) { showToast('سرور جواب نداد.'); return; }
   await loadProductionStats();
 }
+
+// SETUP-STATUS BEGIN
+// The startup checklist card (setup stages, step 1; docs/SETUP-STATUS.md). It draws GET /api/setup/status and nothing else: no
+// poller, no request at boot, no write, no motion. The server decides every state; this only says it. Not a safety function.
+// It is read when the Production tab opens, after Reset and after the sensor check (their own hooks), and on «به‌روزرسانی».
+const SETUP_STATES = {
+  done:       { fa: 'انجام شد',   cls: 'ok' },
+  partial:    { fa: 'ناقص',       cls: 'warn' },
+  missing:    { fa: 'انجام نشده', cls: 'bad' },
+  not_sensed: { fa: 'حسگر ندارد', cls: 'dim' },
+  not_built:  { fa: 'ساخته نشده', cls: 'dim' },
+};
+const SETUP_GROUPS = { start: 'شروع دستگاه', nozzle: 'نازل‌ها', feeder: 'فیدرها', board: 'برد', run: 'اجرا' };
+let setupInflight = false;   // one read at a time
+let setupAgain = false;      // a read was asked for while one was in flight: it runs once more after that one
+let setupShown = false;      // a valid answer has been drawn at least once
+
+function setupState(s) {
+  return Object.prototype.hasOwnProperty.call(SETUP_STATES, s) ? SETUP_STATES[s] : { fa: 'نامشخص', cls: 'bad' };
+}
+
+function setupShowErr(text) {
+  const err = document.getElementById('setupErr');
+  if (!err) return;
+  if (text) { err.textContent = text; err.style.display = ''; }
+  else { err.textContent = ''; err.style.display = 'none'; }
+}
+
+// Draws an answer: the stages in the server's order, grouped, each with its state, detail and next step. Every value that
+// comes from the server is escaped where it is drawn.
+function setupRender(d) {
+  const list = document.getElementById('setupList');
+  const sum = document.getElementById('setupSummary');
+  if (!list || !sum) return;
+  const stages = Array.isArray(d.stages) ? d.stages : [];
+  const counts = { done: 0, partial: 0, missing: 0, not_sensed: 0, not_built: 0 };
+  stages.forEach(s => { const k = String(s.state); if (Object.prototype.hasOwnProperty.call(counts, k)) counts[k]++; });
+  sum.textContent = `${faNum(stages.length)} مورد: ${faNum(counts.done)} انجام شد؛ ${faNum(counts.partial)} ناقص؛ ` +
+    `${faNum(counts.missing)} انجام نشده؛ ${faNum(counts.not_sensed)} حسگر ندارد؛ ${faNum(counts.not_built)} ساخته نشده.`;
+  let html = '';
+  let group = null;
+  for (const s of stages) {
+    const g = String(s.group);
+    if (g !== group) {
+      const gname = Object.prototype.hasOwnProperty.call(SETUP_GROUPS, g) ? SETUP_GROUPS[g] : g;
+      html += `<li class="su-group">${esc(gname)}</li>`;
+      group = g;
+    }
+    const st = setupState(String(s.state));
+    html += `<li class="su-item"><div class="su-hd"><span class="tag ${st.cls}">${esc(st.fa)}</span><b>${esc(s.title)}</b></div>` +
+      `<div class="su-detail">${esc(s.detail)}</div>` +
+      (s.action ? `<div class="su-action">${esc(s.action)}</div>` : '') +
+      `</li>`;
+  }
+  list.innerHTML = html;
+}
+
+// Reads the checklist with one GET. A read asked for while one is in flight runs once more after it, so a change made meanwhile
+// (a Reset, a sensor check) is not drawn over. An aborted read (STOP, Disarm) leaves the card as it is; a failed one keeps the
+// last answer drawn and says so. Never throws.
+async function setupRefresh() {
+  if (setupInflight) { setupAgain = true; return; }
+  setupInflight = true;
+  const btn = document.getElementById('setupRefreshBtn');
+  const card = document.getElementById('setupCard');
+  if (btn) btn.disabled = true;
+  if (card) card.setAttribute('aria-busy', 'true');
+  const failed = () => 'پاسخ سرور نرسید؛ دوباره به‌روزرسانی را بزنید.' + (setupShown ? ' فهرست زیر آخرین پاسخ خوانده‌شده است.' : '');
+  try {
+    const d = await serverFetch('/api/setup/status', { method: 'GET' }, jsonOr(() => null));
+    if (d && typeof d === 'object' && Array.isArray(d.stages)) {
+      setupRender(d);
+      setupShown = true;
+      setupShowErr(d.problem ? String(d.problem) : '');
+    } else {
+      setupShowErr(failed());
+    }
+  } catch (e) {
+    // STOP or Disarm aborted the read: no read is queued after it (a page's loads end with the stop), and the card stays as it was.
+    if (e && e.name === 'AbortError') setupAgain = false;
+    else setupShowErr(failed());
+  } finally {
+    setupInflight = false;
+    if (btn) btn.disabled = false;
+    if (card) card.removeAttribute('aria-busy');
+    if (setupAgain) { setupAgain = false; setupRefresh(); }
+  }
+}
+// SETUP-STATUS END
 
 function renderProduction() {
   const c = prodStats.counters, recent = prodStats.recent.slice().reverse();   // newest first

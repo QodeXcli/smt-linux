@@ -18,7 +18,7 @@
 #   (3)  the matrix: for every parsed route, in the states running and pausing, with both verbs, in the spelling the server has and in
 #        upper case and in alternating case: the answer is $null exactly for the pinned allowed set and run_busy for everything else;
 #        /api/arm is let through unless it arms (on=1); a path under /api on no list, and a path that only starts like one, is refused;
-#        the seven reads are exactly the seven; a paused run, an idle one and no run at all are never refused;
+#        the eight reads are exactly the eight (the startup checklist /api/setup/status is the eighth); a paused run, an idle one and no run at all are never refused;
 #   (4)  Test-IsApiPath, which the origin check, the queue's read-only test and the busy gate rely on: any spelling the routes'
 #        -eq would treat as an /api route is an /api path, in every culture that matters (invariant, fa-IR, tr-TR);
 #   (5)  the queue: an upper-case /API/... request from another origin is refused as forbidden, the same request from this origin is not,
@@ -183,9 +183,9 @@ if ($gateCalls.Count -eq 1) {
 # section 9b), and for a stopped or interrupted run (no gate then) it only records the operator's word. A refusal by the gate would have said "Busy", which is no
 # truer than the handler's own refusal.
 $allowed = @('/api/stop', '/api/status', '/api/run/check', '/api/run/start', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/nozzles-empty', '/api/run/status',
-    '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine')
-$reads = @('/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine')
-Check ($reads.Count -eq 7) "(3) the reads on the allowlist are seven: the job, the production statistics, the nozzle calibration, the feeders, the cycle data, the Z log, the machine"
+    '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/setup/status')
+$reads = @('/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/setup/status')
+Check ($reads.Count -eq 8) "(3) the reads on the allowlist are eight: the job, the production statistics, the nozzle calibration, the feeders, the cycle data, the Z log, the machine, the startup checklist (/api/setup/status, a read of files and memory)"
 foreach ($a in $allowed) { Check ($routeSet -contains $a) ("(3) the allowed path " + $a + " is a route the server has (a typo or a removed route would let nothing through and say nothing)") }
 function Set-RunState([string]$state) {
     if ($state -eq 'none') { $script:run = $null } else { $script:run = @{ state = $state } }

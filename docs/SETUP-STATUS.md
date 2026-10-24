@@ -82,7 +82,7 @@ Seeds never count as done. A calibration file that holds only the factory seed (
 | 17 | `board_origin` | board | `missing` with no saved job (the action asks for the CSV) or when the job holds no origin. With an origin saved: `done` when the origin's datum id equals the datum in force now; `partial` when it differs, when the origin has no datum id, or when no datum is in force. The stage reads the saved job file (`job.json`) only (rule 14). Every branch that has an origin says in its detail that the origin is the one saved in the job file, and that a new teach shows only after a job save. An origin with no components is still a loaded job, and reads as `done` when its datum matches. |
 | 18 | `fiducials` | board | Optional. Count of the two fiducial marks that are finite. `done` with 2, `partial` with 1, `missing` with none. The detail starts «اختیاری؛». |
 | 19 | `dry_run` | run | **Done only from the air-run ledger** (`air-runs.jsonl`, rule 12). `done` when the ledger holds at least one complete air run: a line with mode `air`, outcome `complete` and a run id, written by the executor when an air run completes. `partial` when the ledger has no such line but the production counters hold a route test since their last zeroing (`production-counters.json`, the route-test panels); the detail says those route tests do not count, and the action asks for one completed air run from «⚡ اجرای خودکار». `missing` when there is neither, and when the ledger is there but cannot be read (the detail says so, and the file is not repaired). A route test posted from the page is never `done`, whatever it counts. The counter writer still refuses a record with no board or no placement; that rule is unchanged. |
-| 20 | `test_placement` | run | **Never done and never partial: `not_built`.** The detail gives the number of production runs since the counters were last zeroed, and says that the measurement after placement is not built. |
+| 20 | `test_placement` | run | **`done` only when the stored measurement covers every part the page places, every part is within the limits stated with it, and it is for the saved job** (the job's sha256 in `test-placement.json`; rule 10). `partial` when a part is not measured or is out of its limit, a point matches no part, or the job has changed since the measurement. `missing` when there is no job, no measurement, or the file cannot be read; the detail says which. The detail gives the number of production runs since the counters were last zeroed, as the other run stages do, and that number makes no difference to the state. |
 | 21 | `first_run` | run | Counts the three modes (air, pick to reject, production) whose first run is recorded in `cycle.json`. `done` when all three are, `partial` for some, `missing` for none. |
 
 ## What the files are, and what the route reads
@@ -129,7 +129,6 @@ page never shows it). The test checks both facts.
 
 - Zero theta (`nozzle_theta`).
 - Feeder pick-window camera check (`feeder_window`).
-- Measurement after placement (`test_placement`, which is `not_built` whatever the count).
 
 ## Where the rules differ from the first spec, and why
 
@@ -157,8 +156,10 @@ page never shows it). The test checks both facts.
    air run is in `air-runs.jsonl` (rule 12): then a reset can take it from `partial` to `missing`. A complete ledger
    line makes the dry run `done` whatever the counters say, and a counter reset does not touch the ledger. The log is
    kept whole.
-10. `test_placement` is never `partial`. A production run is counted in its detail, not as progress: the
-    measurement it would need is not built.
+10. `test_placement` is `done` only from a measurement of the saved job's own parts. The operator enters each measured point;
+    the server compares it with the job's CSV x and y (and rot where one was read), and the limits stated with it decide the
+    verdict. A production run is counted in its detail, not as progress. A job saved after the measurement makes the stage
+    `partial`, even when the points still match. The server reads nothing on the board: the points are the operator's.
 11. The board origin is tied to the datum it was taken against (`datum_id`, stored by «📍 ثبت مبدأ برد = مرکز
     دوربین»). After a Reset or a new datum the origin reads `partial`, because the board may have moved relative
     to the gantry's new zero.

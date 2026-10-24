@@ -2301,6 +2301,34 @@
         </table></div></div>
       </details>
     </div>
+  <style id="tpStyles">
+    #tpCard .tp-out { white-space: pre-line; min-height: 1.5em; }
+    #tpCard .tp-ok { color: var(--ok); }
+    #tpCard .tp-bad { color: var(--bad); }
+    #tpCard .tp-warn { color: var(--warn); }
+  </style>
+  <!-- Plan step 3: where the parts landed. The operator reads each placed part and enters its point; the server compares the points with the
+       saved job's CSV and writes test-placement.json. Nothing here moves the machine. -->
+    <div class="card" id="tpCard" aria-busy="false">
+      <div class="card-hd">
+        <h2>📏 اندازه‌گیری جای قطعه</h2>
+        <div class="row">
+          <span class="badge" id="tpState">—</span>
+          <button class="btn btn-xs" onclick="tpLoad()">خواندن گزارش</button>
+        </div>
+      </div>
+      <div class="note">بعد از یک اجرا، جای واقعی هر قطعه را با خط‌کش یا دوربین بخوانید و یک خط برای هر قطعه وارد کنید: <span class="num">ref,x_mm,y_mm</span> یا <span class="num">ref,x_mm,y_mm,rot_deg</span>. مختصات باید همان x و y فایل CSV برد باشند (مختصات روی برد)، نه مختصات ماشین. سرور هیچ قطعه‌ای را روی برد نمی‌خواند؛ این عددها از شماست. این کارت چیزی را حرکت نمی‌دهد و هیچ توقفی را تغییر نمی‌دهد.</div>
+      <div class="note" id="tpFacts">هنوز از سرور خوانده نشده است.</div>
+      <div class="row">
+        <label class="field"><span class="fl">حد فاصله (mm)</span><input id="tpXy" type="number" min="0.005" max="5" step="0.005" value="0.10" style="width:104px"></label>
+        <label class="field"><span class="fl">حد چرخش (درجه)</span><input id="tpRot" type="number" min="0.05" max="5" step="0.05" value="0.5" style="width:104px"></label>
+      </div>
+      <div class="warn-note">⚠ ۰٫۱۰ mm و ۰٫۵ درجه مقدارهای پیش‌فرض این صفحه‌اند و روی این ماشین اندازه‌گیری نشده‌اند. حد را خودتان، با توجه به دقت قطعه و دقت خط‌کش یا دوربینتان، تعیین کنید.</div>
+      <label class="field"><span class="fl">نقطه‌های اندازه‌گیری‌شده (یک خط برای هر قطعه)</span><textarea id="tpText" rows="6" dir="ltr" style="width:100%" placeholder="R1,12.40,8.05"></textarea></label>
+      <div class="toolbar"><button class="btn btn-primary" onclick="tpMeasure()">ثبت اندازه‌گیری</button></div>
+      <div class="note" id="tpOut" role="status" aria-live="polite"></div>
+      <div id="tpTable"></div>
+    </div>
   </div>
 
   <!-- ======================= RECORDS HUB (journal plan step 9) ======================= -->
@@ -2690,7 +2718,7 @@ function setTab(name) {
   if (name === 'calib') { loadCalibrationData(); if (!VCAL.busy) vcalLoadActive(); vcalB3Render(); vcalFocusRender(); vcalPartRender(); }
   if (name !== 'calib') vcalSharpReset();
   if (name === 'evidence') journalViewShown();   // the records hub's current view (journal step 9)
-  if (name === 'runner') { updateProgress(); loadProductionStats(); prdReadModes(); setupRefresh(); }
+  if (name === 'runner') { updateProgress(); loadProductionStats(); prdReadModes(); setupRefresh(); tpLoad(); }
   if (name === 'feeders') fdhShown();   // the feeders and heights card (production-cycle plan step 16): reads on opening, no poller
 }
 
@@ -3092,6 +3120,10 @@ const REFUSAL_CODE_FA = {
   board_degenerate: 'نقاط لمس تخته روی یک خط‌اند و از آن‌ها نمی‌شود سطح ساخت؛ سطح ساخته نشد و جای قطعه روی تخته معلوم نیست. نقطه‌های لمس را از جای دیگری از تخته بگیرید. چیزی نوشته نشد.',
   place_outside_touched_area: 'نقطهٔ قرار دادن بیرون از ناحیه‌ای است که تخته در آن لمس شده (بیش از حاشیهٔ مجاز)؛ عمقی برای آن محاسبه نشد و هیچ فرمانی فرستاده نشد. آن ناحیه را لمس کنید.',
   target_not_number: 'مختصات هدف (X و Y) باید عدد باشند؛ عمقی محاسبه نشد و هیچ فرمانی فرستاده نشد.',
+  placement_value: 'اندازه‌گیری ذخیره نشد: حد فاصله یا حد چرخش عددی در بازهٔ مجاز نیست (فاصله از ۰٫۰۰۵ تا ۵ mm، چرخش از ۰٫۰۵ تا ۵ درجه). چیزی نوشته نشد.',
+  placement_job: 'اندازه‌گیری ذخیره نشد، چون فایل کار (job.json) ذخیره نشده یا خوانده نمی‌شود، یا هیچ قطعه‌ای ندارد که صفحه بگذارد. کار را در زبانهٔ «📐 برد و چیدمان» ذخیره کنید. چیزی نوشته نشد.',
+  placement_csv: 'اندازه‌گیری ذخیره نشد، چون متن نقطه‌ها خوانده نمی‌شود، یا یک قطعه دو بار آمده، یا قطعه‌ای در این کار نیست. هیچ نقطه‌ای نوشته نشد؛ خطی که مشکل دارد در پیغام پایین آمده است.',
+  placement_write: 'اندازه‌گیری ذخیره نشد: فایل test-placement.json نوشته نشد. فایل قبلی (اگر بوده) سر جایش است.',
   readback_refused: 'این تغییر ذخیره نشد، چون شکل فایل پس از تغییر درست نبود و خوانده نمی‌شد؛ فایل قبلی سر جایش است و چیزی تغییر نکرد.',
   nozzle_busy: 'نازل هنوز در حرکت است (بر پایهٔ برآورد زمان Z هنوز نرسیده)؛ صبر کنید تا برسد و بعد ثبت کنید. هیچ فرمانی فرستاده نشد و چیزی نوشته نشد.',
   nozzle_unconfirmed: 'ارتفاع این نازل معلوم نیست، چون فرمان حرکت Z آن از این کامپیوتر فرستاده نشد و ارتفاعش نگه داشته شده است. اول ریست را بزنید. چیزی نوشته نشد.',
@@ -9234,6 +9266,122 @@ async function fdhSettingsSave() {
   return r.ok;
 }
 // === FDH END ===
+
+// === TP BEGIN ===
+// Plan step 3, the measured placement of the parts. The operator's points go to the server, which compares them with the saved job's CSV
+// points and writes test-placement.json (POST /api/test-placement/measure); the report is read from GET /api/test-placement/report. Nothing
+// here moves the machine, and the server reads nothing on the board: the points and both limits are the operator's. The limits shown by
+// default are assumptions, not measured on this machine. The checklist's stage is the server's (Get-TestPlacementStage), not this card's.
+// The card's own formatting and table writer: the same Persian digits and decimal mark as the feeder card, kept here so this block
+// depends on no name of the feeder block.
+const tpFa = v => {
+  if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+  const x = Number(v);
+  if (!Number.isFinite(x)) return null;
+  const t = String(Number(Math.abs(x).toFixed(3)));
+  const s = faNum(t).replace('.', '\u066B');
+  return (x < 0 && Number(t) !== 0) ? '\u200E\u2212' + s : s;
+};
+const tpN = (v, unit) => { const s = tpFa(v); return s === null ? 'نامعلوم' : `<span class="num">${esc(s)}</span>` + (unit ? ' ' + esc(unit) : ''); };
+const tpTag = (text, cls) => `<span class="tag ${cls}">${esc(text)}</span>`;
+let tpHtml = '';
+function tpPut(html) {
+  if (tpHtml === html) return;
+  const host = document.getElementById('tpTable');
+  if (!host) return;
+  host.innerHTML = html;
+  tpHtml = html;
+}
+const TP = { busy: false, view: null };
+function tpSay(text, kind) {
+  const el = document.getElementById('tpOut');
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'note tp-out' + (kind ? ' tp-' + kind : '');
+}
+function tpBusyUi() {
+  const card = document.getElementById('tpCard');
+  if (card) card.setAttribute('aria-busy', String(TP.busy));
+}
+// The card's facts and table, from one view of the server. Both are drawn from the server's answer only.
+function tpShowView(d) {
+  TP.view = d;
+  const badge = document.getElementById('tpState');
+  const facts = document.getElementById('tpFacts');
+  const s = d.report ? d.report.summary : null;
+  const whole = d.why === 'ok' && s && s.all_pass === true && d.job_matches === true;
+  if (badge) badge.textContent = d.why !== 'ok' ? 'ثبت نشده' : (whole ? 'همه در حد' : 'ناقص');
+  if (d.why !== 'ok') {
+    const why = {
+      no_job: 'کاری ذخیره نشده است؛ کار را در زبانهٔ «📐 برد و چیدمان» ذخیره کنید.',
+      job: 'فایل کار خوانده نمی‌شود: ' + (d.job_problem || '') + '.',
+      file: 'فایل اندازه‌گیری خوانده نمی‌شود: ' + (d.file_problem || '') + '. سرور آن را جایگزین نمی‌کند.',
+      no_measurement: 'هنوز اندازه‌گیری‌ای برای این کار ثبت نشده است.',
+    };
+    if (facts) facts.textContent = why[d.why] || 'وضعیت نامعلوم است.';
+    tpPut('');
+    return;
+  }
+  const n = v => tpFa(v) === null ? 'نامعلوم' : tpFa(v);
+  if (facts) facts.textContent = `${n(s.measured)} از ${n(s.parts)} قطعه اندازه‌گیری شده؛ ${n(s.pass)} در حد، ${n(s.fail)} خارج از حد، ${n(s.not_measured)} اندازه‌گیری‌نشده، ${n(s.unmatched)} نقطهٔ بی‌قطعه. حد فاصله ${n(d.limits.xy_mm)} mm و حد چرخش ${n(d.limits.rot_deg)} درجه. ` +
+    (d.job_matches === true ? '' : 'کار از زمان اندازه‌گیری تغییر کرده است؛ اندازه‌گیری را برای کار فعلی تکرار کنید. ') + `ثبت (UTC): ${String(d.measured_at || '').slice(0, 19).replace('T', ' ') || 'نامعلوم'}.`;
+  const rows = d.report.rows.map(r => {
+    const measured = r.status === 'not_measured';
+    const tag = r.status === 'pass' ? tpTag('در حد', 'ok') : r.status === 'fail' ? tpTag('خارج از حد', 'warn') : tpTag('اندازه‌گیری نشده', '');
+    return `<tr><td><bdi>${esc(r.ref)}</bdi></td><td>${tag}</td>` +
+      `<td>${tpN(r.target_x, 'mm')}، ${tpN(r.target_y, 'mm')}</td>` +
+      `<td>${measured ? '—' : tpN(r.measured_x, 'mm') + '، ' + tpN(r.measured_y, 'mm')}</td>` +
+      `<td>${measured ? '—' : tpN(r.dist, 'mm')}</td>` +
+      `<td>${measured || r.drot === null || r.drot === undefined ? '—' : tpN(r.drot, '°')}</td></tr>`;
+  }).join('');
+  tpPut(`<div class="tbl-host"><table><thead><tr><th>قطعه</th><th>نتیجه</th><th>جای روی CSV (x، y)</th><th>جای اندازه‌گیری‌شده</th><th>فاصله</th><th>چرخش</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+}
+// The report, read from the server. A read that is refused or lost says so and changes nothing on the card.
+async function tpLoad() {
+  if (TP.busy) return;
+  try {
+    const d = await serverFetch('/api/test-placement/report', {}, jsonOr(() => null));
+    if (d && typeof d.error === 'string') { tpSay(translateRefusal(d.error, d.code), 'bad'); return; }
+    if (d && d.success === true && d.why !== undefined) { tpShowView(d); return; }
+    tpSay('گزارش اندازه‌گیری خوانده نشد.', 'bad');
+  } catch (e) {
+    tpSay('گزارش اندازه‌گیری خوانده نشد: جواب سرور نرسید.', 'bad');
+  }
+}
+// Records the points typed in the box, with the two limits the card holds. The server refuses a point it cannot place, and then nothing is written.
+async function tpMeasure() {
+  if (TP.busy) { tpSay('یک ثبت دیگر در راه است؛ صبر کنید.', 'warn'); return; }
+  const text = document.getElementById('tpText').value;
+  if (text.trim() === '') { tpSay('نقطه‌ای وارد نشده است. یک خط برای هر قطعه: ref,x_mm,y_mm', 'warn'); return; }
+  const xy = document.getElementById('tpXy').value.trim();
+  const rot = document.getElementById('tpRot').value.trim();
+  TP.busy = true;
+  tpBusyUi();
+  try {
+    let d = null;
+    try {
+      d = await serverFetch(`/api/test-placement/measure?xy=${encodeURIComponent(xy)}&rot=${encodeURIComponent(rot)}`, { method: 'POST', body: text }, jsonOr(() => null));
+    } catch (e) {
+      tpSay('جواب سرور نرسید (توقف، قطع شبکه یا زمان). ممکن است ثبت انجام شده باشد؛ گزارش دوباره خوانده می‌شود.', 'bad');
+      await tpLoad();
+      return;
+    }
+    if (d && typeof d === 'object' && typeof d.error === 'string') {
+      tpSay(translateRefusal(d.error, d.code), 'bad');
+      return;
+    }
+    if (d && d.success === true && d.why !== undefined) {
+      tpShowView(d);
+      tpSay(d.message || 'اندازه‌گیری ثبت شد.', 'ok');
+      return;
+    }
+    tpSay('جواب سرور خوانده نشد. گزارش را بخوانید تا وضعیت واقعی را ببینید.', 'bad');
+  } finally {
+    TP.busy = false;
+    tpBusyUi();
+  }
+}
+// === TP END ===
 
 // === RPL BEGIN ===
 // ================ Run plan: the page builds it, the server checks it, nothing moves (production-cycle plan step 17) ================

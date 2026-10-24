@@ -38,6 +38,9 @@ $calibFile = Join-Path $scriptDir "nozzle-calibration.json"
 # Machine data, gitignored, and never written over an unreadable copy (Read-DataFile).
 $feedersFile = Join-Path $scriptDir "feeders.json"
 $cycleFile = Join-Path $scriptDir "cycle.json"
+# The measured placement points of the test placement report (plan step 3, Get-TestPlacementView). Machine data like the two above.
+$testPlacementFile = Join-Path $scriptDir "test-placement.json"
+$testPlacementMaxParts = 500
 # The run executor's files (plan step 18, docs/CYCLE.md): the plan a run was started with, and its checkpoint. Written atomically
 # (Write-JsonAtomic, with a .bak) and only by a run; a server that starts reads run-state.json (Initialize-RunState) and starts nothing.
 $runPlanFile = Join-Path $scriptDir "run-plan.json"
@@ -4563,6 +4566,282 @@ function Invoke-FeederPitchRecord([string]$idText, [string]$strokesText, [string
     return (New-CycleSuccess $msg)
 }
 
+# --- the test placement report (production-cycle plan step 3, 2026-10-24) ---------------------------------------------------------
+# After a run the operator measures where each part landed and enters the points, one line a part: ref,x_mm,y_mm[,rot_deg]. The report
+# compares each point with the job's own CSV point for that ref, in the board's frame (x and y in mm, the rotation in degrees, the job's
+# numbers as job.json holds them). Each part is judged against the limits the operator states, and a part with no point is not a pass.
+# The parts compared are the ones the page places: top side and not skipped, as the page's plan leaves them out otherwise. Panel copies
+# are not compared; the report covers the one board of the saved job. The measured file keeps the job's sha256, so a report of a job that
+# has changed since says so and cannot pass.
+# ⚠ The points are the operator's reading (a ruler, or a camera read that he transcribes): the server reads nothing on the board.
+# Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no
+# controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of
+# 106r on a Z lift is unproven. The report moves nothing and sends no command.
+
+# The angle from b to a in degrees, in [-180, 180).
+function Get-TestPlacementAngleDelta([double]$a, [double]$b) {
+    $d = ($a - $b) % 360
+    if ($d -ge 180) { $d = $d - 360 } elseif ($d -lt -180) { $d = $d + 360 }
+    return $d
+}
+
+# The job's parts the report compares, read from job.json: {ref, x, y, rot} for each component on the top side that is not skipped, in the
+# CSV's order. present: the job is there. sha: the sha256 of job.json's bytes. problem: the job cannot be read, has a part with no ref or
+# no usable x or y, or names a ref twice (a point could not then say which part it is).
+function Get-TestPlacementJobRows {
+    $out = @{ present = $false; rows = @(); sha = ""; problem = "" }
+    $job = Read-SetupJob
+    if ($job.problem -ne "") { $out.problem = "job.json cannot be read"; return $out }
+    if (-not $job.present) { return $out }
+    $out.present = $true
+    $out.sha = Get-RunFileSha256 $jobFile
+    $rows = New-Object System.Collections.ArrayList
+    $seen = @{}
+    foreach ($c in @($job.data.components)) {
+        if ($null -eq $c -or $c.skip -eq $true -or [string]$c.side -eq "bottom") { continue }
+        $ref = [string]$c.ref
+        if ($ref -eq "") { $out.problem = "a part of the job has no ref"; return $out }
+        if (-not ((Test-FiniteNumber $c.x 10000) -and (Test-FiniteNumber $c.y 10000))) { $out.problem = "the job's part " + $ref + " has no usable x or y"; return $out }
+        if ($seen.ContainsKey($ref)) { $out.problem = "the job names " + $ref + " more than once, so a measured point could not say which part it is"; return $out }
+        $seen[$ref] = $true
+        $rot = 0.0
+        if (Test-FiniteNumber $c.rot 360) { $rot = [double]$c.rot }
+        [void]$rows.Add(@{ ref = $ref; x = [double]$c.x; y = [double]$c.y; rot = $rot })
+    }
+    $out.rows = @($rows)
+    return $out
+}
+
+# The comparison, as a pure function. $jobRows as Get-TestPlacementJobRows gives them; $measured a hashtable ref -> @{ x; y; rot } with rot
+# $null when no angle was read; $xyLimit in mm (the distance from the job's point) and $rotLimit in degrees (judged where an angle was read).
+# Each row has a status: pass, fail or not_measured. A point whose ref the job does not hold is counted as unmatched, and then the report is
+# not complete. Returns @{ rows; summary }.
+function Get-TestPlacementReport($jobRows, $measured, [double]$xyLimit, [double]$rotLimit) {
+    $rows = New-Object System.Collections.ArrayList
+    $sumDx = 0.0; $sumDy = 0.0; $sumSq = 0.0; $maxDist = 0.0; $maxRot = 0.0
+    $nMeasured = 0; $nPass = 0; $nFail = 0; $nNot = 0; $nRot = 0
+    $jobRefs = @{}
+    foreach ($j in @($jobRows)) {
+        $jobRefs[[string]$j.ref] = $true
+        $m = $measured[[string]$j.ref]
+        if ($null -eq $m) {
+            $nNot++
+            [void]$rows.Add(@{ ref = $j.ref; target_x = $j.x; target_y = $j.y; target_rot = $j.rot; status = "not_measured" })
+            continue
+        }
+        $dx = [double]$m.x - [double]$j.x
+        $dy = [double]$m.y - [double]$j.y
+        $dist = [Math]::Sqrt($dx * $dx + $dy * $dy)
+        $drot = $null
+        $rotOk = $true
+        if ($null -ne $m.rot) {
+            $drot = Get-TestPlacementAngleDelta ([double]$m.rot) ([double]$j.rot)
+            $nRot++
+            if ([Math]::Abs($drot) -gt $maxRot) { $maxRot = [Math]::Abs($drot) }
+            $rotOk = ([Math]::Abs($drot) -le $rotLimit)
+        }
+        $ok = ($dist -le $xyLimit) -and $rotOk
+        $nMeasured++
+        if ($ok) { $nPass++ } else { $nFail++ }
+        $sumDx += $dx; $sumDy += $dy; $sumSq += $dist * $dist
+        if ($dist -gt $maxDist) { $maxDist = $dist }
+        $status = "fail"
+        if ($ok) { $status = "pass" }
+        [void]$rows.Add(@{ ref = $j.ref; target_x = $j.x; target_y = $j.y; target_rot = $j.rot; measured_x = [double]$m.x; measured_y = [double]$m.y; measured_rot = $m.rot; dx = $dx; dy = $dy; dist = $dist; drot = $drot; status = $status })
+    }
+    $unmatched = @()
+    foreach ($k in @($measured.Keys)) { if (-not $jobRefs.ContainsKey([string]$k)) { $unmatched += [string]$k } }
+    $nUnmatched = @($unmatched).Count
+    $complete = ($nNot -eq 0 -and $nUnmatched -eq 0)
+    $summary = @{
+        parts = @($jobRows).Count; measured = $nMeasured; pass = $nPass; fail = $nFail; not_measured = $nNot; unmatched = $nUnmatched
+        complete = $complete; all_pass = ($complete -and $nFail -eq 0)
+        mean_dx = $(if ($nMeasured -gt 0) { $sumDx / $nMeasured } else { $null })
+        mean_dy = $(if ($nMeasured -gt 0) { $sumDy / $nMeasured } else { $null })
+        rms = $(if ($nMeasured -gt 0) { [Math]::Sqrt($sumSq / $nMeasured) } else { $null })
+        max_dist = $(if ($nMeasured -gt 0) { $maxDist } else { $null })
+        rot_measured = $nRot; max_abs_drot = $(if ($nRot -gt 0) { $maxRot } else { $null })
+        xy_limit = $xyLimit; rot_limit = $rotLimit; unmatched_refs = @($unmatched | Select-Object -First 20)
+    }
+    return @{ rows = @($rows); summary = $summary }
+}
+
+# The measured file's shape, as its reader checks it. '' when it is read, otherwise why it is refused.
+function Test-TestPlacementShape($d) {
+    if ($null -eq $d) { return "the file is empty" }
+    if (-not (Test-FiniteNumber $d.version 1000) -or [double]$d.version -ne 1) { return "version is not 1" }
+    if ([string]$d.job_sha256 -notmatch '^[0-9a-f]{64}$') { return "job_sha256 is not a sha256" }
+    if (-not (Test-FiniteNumber $d.job_parts 100000)) { return "job_parts is not a number" }
+    if ($null -eq $d.limits -or -not (Test-FiniteNumber $d.limits.xy_mm 5) -or [double]$d.limits.xy_mm -lt 0.005) { return "the xy limit is not from 0.005 to 5 mm" }
+    if (-not (Test-FiniteNumber $d.limits.rot_deg 5) -or [double]$d.limits.rot_deg -lt 0.05) { return "the rotation limit is not from 0.05 to 5 degrees" }
+    if ($null -eq $d.measured) { return "measured is missing" }
+    $n = 0
+    foreach ($m in @($d.measured)) {
+        $n++
+        if ($null -eq $m -or [string]$m.ref -eq "" -or -not (Test-FiniteNumber $m.x 10000) -or -not (Test-FiniteNumber $m.y 10000)) { return "point " + $n + " has no usable ref, x or y" }
+        if ($null -ne $m.rot -and -not (Test-FiniteNumber $m.rot 360)) { return "point " + $n + " has an unusable rot" }
+    }
+    if ($n -gt $testPlacementMaxParts) { return "more than " + $testPlacementMaxParts + " points" }
+    return ""
+}
+
+# test-placement.json as the server reads it: exists, data (null when missing or not read) and problem. Read-DataFile's rules: a file that
+# is there and cannot be read is never replaced, and a missing one with a copy beside it is refused.
+function Get-TestPlacementFileState {
+    $r = Read-DataFile $testPlacementFile "test-placement.json"
+    $out = @{ exists = $r.exists; data = $null; problem = $r.problem }
+    if ($r.problem -ne "" -or $null -eq $r.data) { return $out }
+    $why = Test-TestPlacementShape $r.data
+    if ($why) { $out.problem = "test-placement.json is not read: " + $why + " - not replaced"; return $out }
+    $out.data = $r.data
+    return $out
+}
+
+# The operator's points as the text holds them: one line a part, ref,x_mm,y_mm or ref,x_mm,y_mm,rot_deg. A first line whose ref is "ref" (in
+# any letter case) and whose x_mm is not a number is a header and is skipped, so a point named Ref with a number in x_mm is still a point;
+# blank lines are skipped. Returns @{ ok; problem (naming the line); rows = @{ ref; x; y; rot } }, with rot $null when none was given. A ref
+# may not contain a comma.
+function ConvertFrom-TestPlacementCsv([string]$text) {
+    $out = @{ ok = $false; problem = ""; rows = @() }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $style = [System.Globalization.NumberStyles]::Float
+    $rows = New-Object System.Collections.ArrayList
+    $lines = @(($text -replace "`r", "") -split "`n")
+    $first = $true
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $lineNo = $i + 1
+        $line = ([string]$lines[$i]).Trim()
+        if ($line -eq "") { continue }
+        $f = @($line -split "," | ForEach-Object { ([string]$_).Trim() })
+        $isHeader = $false
+        if ($first -and $f[0].ToLowerInvariant() -eq "ref") {
+            $probe = 0.0
+            $isHeader = ($f.Count -lt 2 -or -not [double]::TryParse($f[1], $style, $inv, [ref]$probe))
+        }
+        $first = $false
+        if ($isHeader) { continue }
+        if ($f.Count -lt 3 -or $f.Count -gt 4) { $out.problem = "line " + $lineNo + " has " + $f.Count + " fields; it must be ref,x_mm,y_mm or ref,x_mm,y_mm,rot_deg"; return $out }
+        $ref = $f[0]
+        if ($ref.Length -gt 64) { $out.problem = "line " + $lineNo + ": the ref is longer than 64 characters"; return $out }
+        if ($ref -eq "") { $out.problem = "line " + $lineNo + ": the ref is empty"; return $out }
+        $x = 0.0
+        if (-not [double]::TryParse($f[1], $style, $inv, [ref]$x) -or -not (Test-FiniteNumber $x 10000)) { $out.problem = "line " + $lineNo + ": x_mm must be a number from -10000 to 10000, not '" + (Limit-CycleText $f[1]) + "'"; return $out }
+        $y = 0.0
+        if (-not [double]::TryParse($f[2], $style, $inv, [ref]$y) -or -not (Test-FiniteNumber $y 10000)) { $out.problem = "line " + $lineNo + ": y_mm must be a number from -10000 to 10000, not '" + (Limit-CycleText $f[2]) + "'"; return $out }
+        $rot = $null
+        if ($f.Count -eq 4) {
+            $r = 0.0
+            if (-not [double]::TryParse($f[3], $style, $inv, [ref]$r) -or -not (Test-FiniteNumber $r 360)) { $out.problem = "line " + $lineNo + ": rot_deg must be a number from -360 to 360, not '" + (Limit-CycleText $f[3]) + "'"; return $out }
+            $rot = $r
+        }
+        if ($rows.Count -ge $testPlacementMaxParts) { $out.problem = "more than " + $testPlacementMaxParts + " points"; return $out }
+        [void]$rows.Add(@{ ref = $ref; x = $x; y = $y; rot = $rot })
+    }
+    if ($rows.Count -eq 0) { $out.problem = "no points: the text is empty"; return $out }
+    $out.ok = $true
+    $out.rows = @($rows)
+    return $out
+}
+
+# POST /api/test-placement/measure: the operator's points for the saved job, with the limits he states, written to test-placement.json with the
+# job's sha256. Refused by name, with nothing written, when a limit is not a number in range, when no job is saved or it cannot be read or
+# has no part the page places, when the text does not read, when a ref is listed twice or is not a part of the job (a point that matches
+# nothing would be dropped without a word, so the whole text is refused), and when the file cannot be written or read back. Moves nothing.
+function Invoke-TestPlacementMeasure([string]$text, [string]$xyText, [string]$rotText) {
+    $xy = Read-CycleNumber $xyText 0.005 5 "the xy limit"
+    if (-not $xy.ok) { return (New-CycleProblem $xy.why "placement_value") }
+    $rot = Read-CycleNumber $rotText 0.05 5 "the rotation limit"
+    if (-not $rot.ok) { return (New-CycleProblem $rot.why "placement_value") }
+    $job = Get-TestPlacementJobRows
+    if ($job.problem -ne "") { return (New-CycleProblem $job.problem "placement_job") }
+    if (-not $job.present) { return (New-CycleProblem "no job is saved (job.json); save the job first" "placement_job") }
+    if (@($job.rows).Count -eq 0) { return (New-CycleProblem "the saved job has no part the page places" "placement_job") }
+    $csv = ConvertFrom-TestPlacementCsv $text
+    if (-not $csv.ok) { return (New-CycleProblem $csv.problem "placement_csv") }
+    $jobRefs = @{}
+    foreach ($j in $job.rows) { $jobRefs[[string]$j.ref] = $true }
+    $seen = @{}
+    $unknown = @()
+    foreach ($r in $csv.rows) {
+        if ($seen.ContainsKey($r.ref)) { return (New-CycleProblem ("the ref " + $r.ref + " is listed twice") "placement_csv") }
+        $seen[$r.ref] = $true
+        if (-not $jobRefs.ContainsKey($r.ref)) { $unknown += $r.ref }
+    }
+    if (@($unknown).Count -gt 0) { return (New-CycleProblem ("not parts of the saved job: " + ((@($unknown) | Select-Object -First 5) -join ", ")) "placement_csv") }
+    $points = New-Object System.Collections.ArrayList
+    foreach ($r in $csv.rows) { [void]$points.Add(@{ ref = $r.ref; x = $r.x; y = $r.y; rot = $r.rot }) }
+    $data = @{
+        version = 1; at = (Get-Date).ToUniversalTime().ToString("o"); job_sha256 = $job.sha; job_parts = @($job.rows).Count
+        limits = @{ xy_mm = $xy.value; rot_deg = $rot.value }; measured = @($points)
+    }
+    $rb = Test-TestPlacementShape $data
+    if ($rb) { return (New-CycleProblem ("the change would leave test-placement.json unreadable (" + $rb + ")") "readback_refused") }
+    $why = Save-CycleFile $testPlacementFile $data
+    if ($why) { return (New-CycleProblem $why "placement_write") }
+    $msg = "Test placement: " + $points.Count + " of " + @($job.rows).Count + " parts measured against the saved job, limits " + (Format-CycleNum $xy.value) + " mm and " + (Format-CycleNum $rot.value) + " degrees"
+    Write-Journal "config.changed" $msg @{ what = "test_placement_measured"; section = "test_placement"; file = "test-placement.json"; measured = $points.Count; parts = @($job.rows).Count; xy_mm = $xy.value; rot_deg = $rot.value; job_sha256 = $job.sha } "gantry"
+    return (New-CycleSuccess $msg)
+}
+
+# What the report page reads (GET /api/test-placement/report, and the checklist through Get-TestPlacementStage): the job's parts, the stored
+# points and limits, and the report when both are there. why says which: ok; job (the job cannot be read); no_job; file (test-placement.json
+# cannot be read); no_measurement. Reads only; moves nothing.
+function Get-TestPlacementView([string]$message) {
+    $job = Get-TestPlacementJobRows
+    $fs = Get-TestPlacementFileState
+    $out = @{
+        success = $true; message = $message; why = ""; parts = @($job.rows).Count; job_present = $job.present; job_sha256 = $job.sha
+        job_problem = $job.problem; file_exists = $fs.exists; file_problem = $fs.problem; measured_at = ""; job_matches = $false
+        limits = $null; points = 0; report = $null
+    }
+    if ($job.problem -ne "") { $out.why = "job"; return $out }
+    if (-not $job.present) { $out.why = "no_job"; return $out }
+    if ($fs.problem -ne "") { $out.why = "file"; return $out }
+    if ($null -eq $fs.data) { $out.why = "no_measurement"; return $out }
+    $map = @{}
+    foreach ($m in @($fs.data.measured)) {
+        $rot = $null
+        if ($null -ne $m.rot) { $rot = [double]$m.rot }
+        $map[[string]$m.ref] = @{ x = [double]$m.x; y = [double]$m.y; rot = $rot }
+    }
+    $out.report = Get-TestPlacementReport $job.rows $map ([double]$fs.data.limits.xy_mm) ([double]$fs.data.limits.rot_deg)
+    $out.why = "ok"
+    $out.measured_at = [string]$fs.data.at
+    $out.job_matches = ([string]$fs.data.job_sha256 -eq $job.sha)
+    $out.limits = @{ xy_mm = [double]$fs.data.limits.xy_mm; rot_deg = [double]$fs.data.limits.rot_deg }
+    $out.points = @($fs.data.measured).Count
+    return $out
+}
+
+# The checklist's test_placement stage, from Get-TestPlacementView. done: the stored points cover every part the page places, every part is
+# within the limits the operator stated, and the job is the one measured. partial: some part is not measured or out of its limit, a point
+# matches no part, or the job has changed since. missing: no job, no measurement, or the file cannot be read. Read only.
+function Get-TestPlacementStage($v) {
+    $out = @{ state = "missing"; detail = ""; action = "" }
+    $why = [string]$v.why
+    if ($why -eq "job") { $out.detail = "فایل کار (job.json) خوانده نمی‌شود، پس جای قطعه‌ها با نقطهٔ CSV مقایسه نمی‌شود: " + $v.job_problem + "."; $out.action = "فایل کار را ببینید؛ سرور آن را جایگزین نمی‌کند."; return $out }
+    if ($why -eq "no_job") { $out.detail = "کاری ذخیره نشده است، پس جای قطعه‌ها با نقطهٔ CSV مقایسه نمی‌شود."; $out.action = "کار را در زبانهٔ «📐 برد و چیدمان» بارگذاری و ذخیره کنید."; return $out }
+    if ($why -eq "file") { $out.detail = "فایل اندازه‌گیری (test-placement.json) خوانده نمی‌شود: " + $v.file_problem + "."; $out.action = "فایل را ببینید؛ سرور آن را جایگزین نمی‌کند."; return $out }
+    if ($why -eq "no_measurement") { $out.detail = "هنوز جای قطعه‌های کار اندازه‌گیری و ثبت نشده است."; $out.action = "بعد از یک اجرا، جای هر قطعه را در کارت «📏 اندازه‌گیری جای قطعه» زبانهٔ «⚡ اجرای خودکار» وارد کنید."; return $out }
+    if ([int]$v.parts -eq 0) { $out.detail = "کار هیچ قطعه‌ای ندارد که صفحه بگذارد."; $out.action = "کار را بررسی کنید."; return $out }
+    $s = $v.report.summary
+    $n = Format-SetupNum $v.parts
+    if ($s.all_pass -eq $true -and $v.job_matches -eq $true) {
+        $out.state = "done"
+        $out.detail = "همهٔ " + $n + " قطعهٔ کار اندازه‌گیری شده‌اند و در حد تعیین‌شده‌اند (" + (Format-SetupNum $s.xy_limit) + " mm و " + (Format-SetupNum $s.rot_limit) + " درجه)؛ اندازه‌گیری مربوط به همین کار است."
+        return $out
+    }
+    $reasons = @()
+    if ([int]$s.not_measured -gt 0) { $reasons += (Format-SetupNum $s.not_measured) + " قطعه اندازه‌گیری نشده" }
+    if ([int]$s.fail -gt 0) { $reasons += (Format-SetupNum $s.fail) + " قطعه خارج از حد" }
+    if ([int]$s.unmatched -gt 0) { $reasons += (Format-SetupNum $s.unmatched) + " نقطه به قطعه‌ای از کار نمی‌خورد" }
+    if ($v.job_matches -ne $true) { $reasons += "کار از زمان اندازه‌گیری تغییر کرده است" }
+    $out.state = "partial"
+    $out.detail = "از " + $n + " قطعه: " + ($reasons -join "، ") + "."
+    if ($v.job_matches -ne $true) { $out.action = "اندازه‌گیری را برای کار فعلی تکرار کنید." } else { $out.action = "قطعه‌های اندازه‌گیری‌نشده یا خارج از حد را دوباره اندازه بگیرید و ثبت کنید." }
+    return $out
+}
+
 # The top camera over feeder n's pocket, through Start-GantryMoveTo (its gates, its texts and its arrival read-back). Refused
 # when the feeder has no taught position. The datum it was taught under is shown in the message when it is not the current one.
 # ⚠ This is the ONLY motion in the cycle data. It moves the top camera under the host's own soft limits, which no controller or
@@ -5671,10 +5950,11 @@ function Get-SetupStatus {
         $stages.Add((New-SetupStage "dry_run" "run" "اجرای آزمایشی بدون قطعه" "missing" $dt $airAction)) | Out-Null
     }
 
-    # test_placement: never done, and never partial. The run count is the one the counters hold; the measurement after placement is not
-    # built, so the stage is not_built whatever the count is.
-    $dt = $runNote + (Format-SetupNum $runs.production) + " اجرای تولید از آخرین صفر شدن شمارنده‌ها ثبت شده است؛ اندازه‌گیری بعد از قرارگیری ساخته نشده است."
-    $stages.Add((New-SetupStage "test_placement" "run" "اندازه‌گیری بعد از قرارگیری" "not_built" $dt "تست اندازه‌گیری بعد از قرارگیری هنوز ساخته نشده؛ قرارگیری‌ها را تا آن زمان دستی بررسی کنید.")) | Out-Null
+    # test_placement (plan step 3): the stored measurement of where the parts landed, against the saved job (Get-TestPlacementStage). The run
+    # count the counters hold comes first in the detail, as it always did; it does not make the stage done or partial.
+    $tp = Get-TestPlacementStage (Get-TestPlacementView "")
+    $dt = $runNote + (Format-SetupNum $runs.production) + " اجرای تولید از آخرین صفر شدن شمارنده‌ها ثبت شده است؛ " + $tp.detail
+    $stages.Add((New-SetupStage "test_placement" "run" "اندازه‌گیری بعد از قرارگیری" $tp.state $dt $tp.action)) | Out-Null
 
     # first_run: cycle.json first_run_done for the three modes. done when all three are true (a first run of each mode), partial when some
     # are, missing when none. The file holds three flags, so "is true" is read as all three; see docs/SETUP-STATUS.md.
@@ -10213,6 +10493,20 @@ while ($listener.IsListening) {
                 $cr = Invoke-FeederPitchRecord ([string]$request.QueryString["id"]) ([string]$request.QueryString["strokes"]) ([string]$request.QueryString["pitch"]) ([string]$request.QueryString["measured"])
                 if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
                 Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            # Plan step 3, the test placement report. GET: the stored points against the saved job (a read; not on the busy gate's list, so
+            # refused while a run runs). POST: the operator's points, one line a part, in the body, with the limits in the query (xy, rot).
+            if ($urlPath -eq "/api/test-placement/report" -and $method -eq "GET") {
+                Send-Json (Get-TestPlacementView "")
+                continue
+            }
+            if ($urlPath -eq "/api/test-placement/measure" -and $method -eq "POST") {
+                $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
+                $body = $reader.ReadToEnd()
+                $cr = Invoke-TestPlacementMeasure $body ([string]$request.QueryString["xy"]) ([string]$request.QueryString["rot"])
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json (Get-TestPlacementView $cr.message)
                 continue
             }
             if ($urlPath -eq "/api/feeder/visit" -and $method -eq "POST") {

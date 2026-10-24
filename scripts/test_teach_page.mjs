@@ -205,6 +205,8 @@ function parseButtons(markup) {
   return out;
 }
 const staticButtons = parseButtons(cardHtml);
+// The test placement card (plan step 3) sits in the runner tab, after the feeders card.
+const tpCardHtml = html.slice(html.indexOf('<div class="card" id="tpCard"'), html.indexOf('<!-- ======================= RECORDS HUB'));
 const handlerName = b => (/^\s*([A-Za-z_$][\w$]*)\(/.exec(b.onclick) || [])[1] || '';
 const byLabel = (list, label) => list.filter(b => b.label === label);
 report('the card\'s static buttons: reload, add, the nozzle\'s three, the board touch and clear, each once, with the handler it should call',
@@ -318,6 +320,8 @@ async function bootPage() {
   const confirms = [];              // the texts the page asked confirm() with
   const confirmAnswers = [];        // what the next confirm() answers (default true)
   const world = { status: baseStatus(), view: mkView(), visitPolls: 2, visitOffset: [0, 0], visitTarget: null, polls: 0 };
+  // The test placement backend (plan step 3): the saved job's parts, and the operator's points with the limits he stated.
+  const tp = { job: true, parts: [{ ref: 'R1', x: 10, y: 20, rot: 0 }, { ref: 'R2', x: 30, y: 20, rot: 90 }, { ref: '<i>Q</i>', x: 50, y: 20, rot: 0 }], measured: null, limits: null, at: null, changed: false };
   const byId = new Map();
   const owned = new Map();          // host id -> the ids its markup created
   const chips = new Map();          // selector -> the chip objects
@@ -427,6 +431,44 @@ async function bootPage() {
   // The simulated server: it answers like the real one in shape (the cycle view and success/message for a write, the machine
   // state and error/code for a refusal), applies each write to `world.view` in the simplest way, and checks nothing the real one checks.
   const okView = message => ({ body: Object.assign(clone(world.view), { success: true, message }) });
+  // Get-TestPlacementView, as the server shapes it: the report only when there is a job and a measurement, and the reasons otherwise.
+  const tpView = message => {
+    const v = { success: true, message: message || '', why: 'ok', parts: tp.parts.length, job_present: tp.job, job_sha256: tp.job ? 'a'.repeat(64) : '',
+      job_problem: '', file_exists: tp.measured !== null, file_problem: '', measured_at: tp.at || '', job_matches: !tp.changed, limits: tp.limits,
+      points: tp.measured ? tp.measured.length : 0, report: null };
+    if (!tp.job) { v.why = 'no_job'; return v; }
+    if (!tp.measured) { v.why = 'no_measurement'; return v; }
+    const by = new Map(tp.measured.map(m => [m.ref, m]));
+    const rows = tp.parts.map(p => {
+      const m = by.get(p.ref);
+      if (!m) return { ref: p.ref, target_x: p.x, target_y: p.y, target_rot: p.rot, status: 'not_measured' };
+      const dx = m.x - p.x, dy = m.y - p.y, dist = Math.sqrt(dx * dx + dy * dy);
+      let drot = null, rotOk = true;
+      if (m.rot !== null && m.rot !== undefined) { drot = ((m.rot - p.rot + 540) % 360) - 180; rotOk = Math.abs(drot) <= tp.limits.rot_deg; }
+      return { ref: p.ref, target_x: p.x, target_y: p.y, target_rot: p.rot, measured_x: m.x, measured_y: m.y, measured_rot: m.rot ?? null, dx, dy, dist, drot,
+        status: dist <= tp.limits.xy_mm && rotOk ? 'pass' : 'fail' };
+    });
+    const got = rows.filter(r => r.status !== 'not_measured');
+    const pass = rows.filter(r => r.status === 'pass').length, fail = rows.filter(r => r.status === 'fail').length;
+    v.report = { rows, summary: { parts: rows.length, measured: got.length, pass, fail, not_measured: rows.length - got.length, unmatched: 0,
+      complete: got.length === rows.length, all_pass: got.length === rows.length && fail === 0, xy_limit: tp.limits.xy_mm, rot_limit: tp.limits.rot_deg } };
+    return v;
+  };
+  const tpReply = r => {
+    if (r.method === 'GET' && r.path === '/api/test-placement/report') return { body: tpView('') };
+    if (r.method === 'POST' && r.path === '/api/test-placement/measure') {
+      if (!tp.job) return refusal('Test placement refused: no job is saved (job.json); save the job first. Nothing was written.', 'placement_job');
+      const pts = String(r.body || '').split('\n').map(l => l.trim()).filter(l => l !== '').map(l => {
+        const f = l.split(',').map(x => x.trim());
+        return { ref: f[0], x: Number(f[1]), y: Number(f[2]), rot: f.length === 4 ? Number(f[3]) : null };
+      });
+      const bad = pts.filter(p => !tp.parts.some(q => q.ref === p.ref)).map(p => p.ref);
+      if (bad.length) return refusal('Test placement refused: not parts of the saved job: ' + bad.join(', ') + '. Nothing was written.', 'placement_csv');
+      tp.measured = pts; tp.limits = { xy_mm: Number(r.query.xy), rot_deg: Number(r.query.rot) }; tp.at = '2026-10-24T10:00:00.0000000Z'; tp.changed = false;
+      return { body: tpView(`Test placement: ${pts.length} of ${tp.parts.length} parts measured against the saved job, limits ${r.query.xy} mm and ${r.query.rot} degrees`) };
+    }
+    return { body: tpView('') };
+  };
   function writeReply(r) {
     const v = world.view, c = v.cycle, q = r.query, st = world.status, fd = v.feeders.feeders;
     const n = Number(q.nozzle);
@@ -528,6 +570,7 @@ async function bootPage() {
   }
   const defaultReply = r => {
     if (r.origin !== 'localhost:8080') return { throws: true };
+    if (r.path.startsWith('/api/test-placement/')) return tpReply(r);
     if (r.method === 'GET' && r.path === '/api/cycle/data') return { body: world.view };
     if (r.method === 'POST' && (r.path.startsWith('/api/feeder/') || r.path.startsWith('/api/cycle/'))) return writeReply(r);
     // Only a poll of /api/status moves the simulated gantry on; a Z jog answers the state as it is.
@@ -537,7 +580,7 @@ async function bootPage() {
     url = String(url);
     opts = opts || {};
     const u = new URL(url, 'http://localhost:8080');
-    const r = { method: (opts.method || 'GET').toUpperCase(), origin: u.host, path: u.pathname, search: u.search, query: Object.fromEntries(u.searchParams), at: clock.now };
+    const r = { method: (opts.method || 'GET').toUpperCase(), origin: u.host, path: u.pathname, search: u.search, query: Object.fromEntries(u.searchParams), body: opts.body, at: clock.now };
     requests.push(r);
     const i = rules.findIndex(x => x.match(r));
     let out;
@@ -586,7 +629,7 @@ async function bootPage() {
   await advance(50);
 
   const h = {
-    requests, errors, world, rules, confirms, confirmAnswers, clock, settle, advance, document, byId,
+    requests, errors, world, tp, tpReply, rules, confirms, confirmAnswers, clock, settle, advance, document, byId,
     page: expr => vm.runInContext(expr, ctx),
     call: (name, ...args) => vm.runInContext(name, ctx)(...args),
     release: () => held.splice(0).forEach(f => f()),
@@ -605,7 +648,7 @@ async function bootPage() {
   // Every control the card shows: the static buttons and those in the hosts the card draws now.
   h.buttons = () => {
     const hosts = ['fdhFeederList', 'fdhDetail', 'fdhPitch', 'fdhBoard', 'fdhTips', 'fdhPackages', 'fdhReject', 'fdhZTiming', 'fdhSettings'];
-    return staticButtons.map(b => Object.assign({ host: '' }, b)).concat(hosts.flatMap(id => parseButtons(h.markup(id)).map(b => Object.assign({ host: id }, b))));
+    return staticButtons.map(b => Object.assign({ host: '' }, b)).concat(parseButtons(tpCardHtml).map(b => Object.assign({ host: '' }, b))).concat(hosts.flatMap(id => parseButtons(h.markup(id)).map(b => Object.assign({ host: id }, b))));
   };
   // A press: the button's own onclick, run on the page; the answer (a promise) is awaited and the page is let to settle.
   h.click = async (label, opts) => {
@@ -1947,4 +1990,76 @@ const strokeSends = (h, from) => h.posts(from).filter(r => r.path === '/api/feed
     !m.includes('<img src=x') && m.includes('&lt;img') && m.includes('خارج از حد') && !m.includes('در حد'), m.slice(0, 240));
   h.off();
 }
+// ============================== 10. the test placement card (plan step 3: the measured placement against the saved job) ==============================
+{
+  // The card sits in the runner tab; its limits start at the stated defaults, and the card says they are assumptions, not measurements.
+  const h = await fresh();
+  report('the placement card sits in the runner tab, its limits start at 0.10 mm and 0.5 degrees, and it says they are assumptions',
+    html.indexOf('id="tpCard"') > html.indexOf('id="tab-runner"') && /id="tpXy"[^>]*value="0\.10"/.test(html) && /id="tpRot"[^>]*value="0\.5"/.test(html) && html.slice(html.indexOf('id="tpCard"'), html.indexOf('<!-- ======================= RECORDS HUB')).includes('مقدارهای پیش‌فرض این صفحه‌اند'), 'the attributes');
+  // Opening the runner tab reads the report once; the card posts nothing to the placement route.
+  const n0 = h.requests.length;
+  h.page("globalThis.event = { target: document.getElementById('tpCard') }; setTab('runner')");
+  await h.settle();
+  const reads = h.requests.slice(n0).filter(r => r.path === '/api/test-placement/report');
+  report('opening the runner tab reads the placement report once, and posts nothing to the placement route',
+    reads.length === 1 && h.posts(n0).filter(r => r.path.startsWith('/api/test-placement/')).length === 0, reads.map(h.sig).join(', '));
+  report('with no measurement yet the badge says it is not recorded, and the facts say so',
+    h.text('tpState') === 'ثبت نشده' && h.text('tpFacts').includes('هنوز اندازه‌گیری‌ای'), h.text('tpFacts'));
+
+  // A measurement: two of the three parts are measured; the third is not, and its ref is drawn as text, not markup.
+  // The harness's DOM does not read value= attributes, so the two limits are typed as the operator would have them (the defaults).
+  h.type('tpXy', '0.10'); h.type('tpRot', '0.5');
+  h.type('tpText', 'R1,10.04,20.03,0.2\nR2,30.5,20,90\n');
+  const p0 = h.requests.length;
+  await h.click('ثبت اندازه‌گیری');
+  const posted = h.posts(p0).filter(r => r.path === '/api/test-placement/measure');
+  report('«ثبت اندازه‌گیری» sends the points once, as the body, with the two limits in the query',
+    posted.length === 1 && posted[0].search === '?xy=0.10&rot=0.5' && posted[0].body === 'R1,10.04,20.03,0.2\nR2,30.5,20,90\n', posted.map(h.sig).join(' | '));
+  report('... the facts give the counts in Persian: two of three measured, one in limit, one out, one not measured, none unmatched',
+    h.text('tpFacts').includes('۲ از ۳ قطعه اندازه‌گیری شده') && h.text('tpFacts').includes('۱ در حد') && h.text('tpFacts').includes('۱ خارج از حد') && h.text('tpFacts').includes('۱ اندازه‌گیری‌نشده') && h.text('tpFacts').includes('۰ نقطهٔ بی‌قطعه'), h.text('tpFacts'));
+  report('... the badge says partial, the table draws each part with its verdict, and the unmeasured ref is escaped',
+    h.text('tpState') === 'ناقص' && h.markup('tpTable').includes('در حد') && h.markup('tpTable').includes('خارج از حد') && h.markup('tpTable').includes('اندازه‌گیری نشده') && h.markup('tpTable').includes('&lt;i&gt;Q') && !h.markup('tpTable').includes('<i>Q'),
+    h.markup('tpTable').slice(0, 200));
+  report('... the server\'s message is shown as the answer, in the good style', h.text('tpOut').includes('Test placement: 2 of 3 parts measured') && h.cls('tpOut').includes('tp-ok'), h.text('tpOut'));
+
+  // A refusal: a point that is not a part of the job is refused by name, nothing is written, and the stored points stay as they were.
+  h.type('tpText', 'R9,1,2\n');
+  await h.click('ثبت اندازه‌گیری');
+  report('a point that is not a part of the saved job is refused by name, with the sentence that nothing was written, and the stored points stay',
+    h.cls('tpOut').includes('tp-bad') && h.text('tpOut').includes('هیچ نقطه‌ای نوشته نشد') && h.text('tpOut').includes('R9') && h.tp.measured.length === 2, h.text('tpOut'));
+
+  // The report read again while the job has changed since the measurement: partial, and the facts say so even though the points still fit.
+  h.tp.changed = true;
+  await h.click('خواندن گزارش');
+  report('a job changed since the measurement is partial, and the facts say the job changed',
+    h.text('tpState') === 'ناقص' && h.text('tpFacts').includes('کار از زمان اندازه‌گیری تغییر کرده'), h.text('tpFacts'));
+  h.tp.changed = false;
+
+  // No job saved: the report says so, and the measurement is refused with the sentence that names the page to save one.
+  h.tp.job = false;
+  await h.click('خواندن گزارش');
+  report('with no job saved the card says so, and names the board page',
+    h.text('tpFacts').includes('کاری ذخیره نشده است') && h.text('tpFacts').includes('📐 برد و چیدمان') && h.markup('tpTable') === '', h.text('tpFacts'));
+  h.tp.job = true;
+  h.off();
+}
+{
+  // A second press while a measurement is in flight sends nothing and says to wait; the first answer lands once it is released.
+  const h = await fresh();
+  h.rules.push({ match: r => r.path === '/api/test-placement/measure', reply: r => Object.assign({ hold: true }, h.tpReply(r)), once: true });
+  h.type('tpXy', '0.10'); h.type('tpRot', '0.5');
+  h.type('tpText', 'R1,10,20\n');
+  const first = await h.click('ثبت اندازه‌گیری', { noWait: true });
+  const p1 = h.requests.length;
+  await h.click('ثبت اندازه‌گیری');
+  report('a second press while a measurement is in flight sends nothing, and says to wait',
+    h.posts(p1).length === 0 && h.text('tpOut').includes('در راه است') && h.page('TP.busy') === true, h.text('tpOut'));
+  h.release();
+  await first.result;
+  await h.settle();
+  report('... and the first answer lands once: the card is free again and shows one part of three measured',
+    h.page('TP.busy') === false && h.text('tpFacts').includes('۱ از ۳ قطعه') && h.tp.measured.length === 1, h.text('tpFacts'));
+  h.off();
+}
+
 done();

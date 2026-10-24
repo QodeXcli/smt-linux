@@ -65,7 +65,7 @@ function Check([bool]$ok, [string]$what) {
 $srv = Open-ServerSource -Root $Root
 # Every function of webui-server.ps1 and cycle.ps1 (defining them does no I/O), then the top-level values the checklist reads.
 . ([scriptblock]::Create((Get-ServerFunctionText $srv)))
-. ([scriptblock]::Create((Get-ServerAssignText $srv @('headCfg', 'gantryCfg', 'homingCfg', 'cycleFeederCount'))))
+. ([scriptblock]::Create((Get-ServerAssignText $srv @('headCfg', 'gantryCfg', 'homingCfg', 'cycleFeederCount', 'testPlacementMaxParts'))))
 
 # --- the stand-ins the server would have at run time: the journal (recorded, not written), the sentinel (nothing pending), the listener
 # (nothing waiting), and the run (none unless a case sets one). Defined after the dot-source so they replace the server's own.
@@ -124,6 +124,7 @@ $prodLogFile = Join-Path $dir "production-log.jsonl"
 $prodCountFile = Join-Path $dir "production-counters.json"
 $airRunsFile = Join-Path $dir "air-runs.jsonl"
 $stateFile = Join-Path $dir "machine-state.json"
+$testPlacementFile = Join-Path $dir "test-placement.json"
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 
 function Clear-TestDir { Get-ChildItem -LiteralPath $dir -Force | Remove-Item -Recurse -Force }
@@ -340,14 +341,14 @@ Check ($m.nozzle_offsets.state -eq 'missing' -and $m.nozzle_focus.state -eq 'mis
 Check ($m.feeders_taught.state -eq 'missing' -and $m.feeders_taught.detail -match '۰ از ۸۰') "(B) no feeder file: feeders taught is missing, counted against all 80"
 Check ($m.board_origin.state -eq 'missing' -and $m.board_origin.action -match 'فایل CSV برد را در زبانهٔ «📐 برد و چیدمان» بارگذاری کنید') "(B) no job: board origin is missing with the CSV action"
 Check ($m.fiducials.state -eq 'missing' -and $m.fiducials.detail -match '^اختیاری') "(B) no job: fiducials is missing and says it is optional"
-Check ($m.dry_run.state -eq 'missing' -and $m.test_placement.state -eq 'not_built' -and $m.first_run.state -eq 'missing') "(B) no counters and no first run: dry run missing, test placement not built, first run missing"
+Check ($m.dry_run.state -eq 'missing' -and $m.test_placement.state -eq 'missing' -and $m.first_run.state -eq 'missing') "(B) no counters and no first run: dry run missing, test placement missing, first run missing"
 Check ($m.air_pressure.state -eq 'not_sensed' -and $m.vacuum.state -eq 'not_sensed') "(B) air pressure and vacuum are not sensed"
 Check ($m.nozzle_theta.state -eq 'not_built' -and $m.feeder_pitch.state -eq 'missing' -and $m.feeder_window.state -eq 'not_built') "(B) zero theta and feeder window are not built, and feeder pitch is missing: no pitch test is recorded on an empty machine"
 Check ($m.nozzle_runout.state -eq 'partial' -and $m.nozzle_runout.detail -match 'جدول کالیبراسیون') "(B) the runout test is partial, and its detail says the result is kept in the calibration file and not judged here"
 Check ($m.air_pressure.detail -eq "سرور حسگر فشار هوا را نمی‌خواند؛ فشار را روی منبع با دست بخوانید." -and $m.vacuum.detail.StartsWith("حسگر خلأ نازل‌ها: سرور این حسگر را نمی‌خواند؛ وجود خلأ فقط فرمان است، نه خوانش.")) "(I5) the air and vacuum details say the server does not read the sensor (no claim about the wiring)"
 Check ($m.vacuum.detail -match 'هیچ خلأی فرمان داده نشده') "(I5) with no vacuum commanded the vacuum detail says so as a belief"
 Check ($m.nozzle_theta.detail -eq "زیرو θ هنوز ساخته نشده؛ چرخش‌ها از صفر فرض می‌شوند." -and $m.feeder_pitch.detail -match 'آزمون گام نوار را گذرانده‌اند' -and $m.feeder_pitch.detail -notmatch 'هنوز ساخته نشده' -and $m.feeder_window.detail -eq "چک پنجرهٔ برداشت با دوربین هنوز ساخته نشده") "(B) the not-built details are the ones the spec gives"
-Check ($m.test_placement.detail -match 'اندازه‌گیری بعد از قرارگیری ساخته نشده است') "(I8) test placement names the measurement that is not built"
+Check ($m.test_placement.state -eq 'missing' -and $m.test_placement.detail -match 'کاری ذخیره نشده است' -and $m.test_placement.action -match '«📐 برد و چیدمان»') "(I8) with no job saved, test placement is missing, says so, and names the board page to save one"
 
 $sum = Get-SetupSummary $stages
 Check ($sum.total -eq 21 -and ($sum.done + $sum.partial + $sum.missing + $sum.not_sensed + $sum.not_built) -eq 21 -and $sum.not_sensed -eq 2 -and $sum.done -eq 0) "(A) the summary counts add up: 21 stages, 2 not sensed, none done on an empty machine"
@@ -386,11 +387,29 @@ Check ($m.feeders_taught.state -eq 'done' -and $m.feeder_kind.state -eq 'done') 
 Check ($m.feeder_depth.state -eq 'partial' -and $m.feeder_depth.detail -match 'از خوانش هد') "(B6) all 80 feeders have a depth, and the depth is still partial, never done: it comes from the believed head height"
 Check ($m.board_origin.state -eq 'done' -and $m.fiducials.state -eq 'done') "(I10) the board origin, taken against the datum in force, and two fiducials are done"
 Check ($m.dry_run.state -eq 'partial') "(F3) a route test in the counters makes the dry run partial, never done: no complete air run is in the ledger"
-Check ($m.test_placement.state -eq 'not_built' -and $m.test_placement.detail -match '^۱ اجرای تولید') "(I8) a production run counted makes no difference to test placement: not built, the detail gives the count"
+Check ($m.test_placement.state -eq 'missing' -and $m.test_placement.detail -match '^۱ اجرای تولید') "(I8) a production run counted makes no difference to test placement: missing (no measurement), the detail gives the count"
 Check ($m.first_run.state -eq 'done') "(C) first runs of all three modes make first run done"
 Check ($m.air_pressure.state -eq 'not_sensed' -and $m.vacuum.state -eq 'not_sensed') "(C) the two sensors that are not wired stay not sensed, even on a full machine"
 $sum = Get-SetupSummary $stages
-Check ($sum.done -eq 11 -and $sum.partial -eq 4 -and $sum.missing -eq 1 -and $sum.not_built -eq 3 -and $sum.not_sensed -eq 2) "(C) full machine counts: 11 done, 4 partial (head Z, runout, feeder depth and dry run: no ledger line, so partial), 3 not built (theta, window, test placement), 1 missing (feeder pitch: no pitch test recorded), 2 not sensed (got done $($sum.done), partial $($sum.partial), missing $($sum.missing), not built $($sum.not_built), not sensed $($sum.not_sensed))"
+Check ($sum.done -eq 11 -and $sum.partial -eq 4 -and $sum.missing -eq 2 -and $sum.not_built -eq 2 -and $sum.not_sensed -eq 2) "(C) full machine counts: 11 done, 4 partial (head Z, runout, feeder depth and dry run: no ledger line, so partial), 2 not built (theta, window), 2 missing (feeder pitch: no pitch test recorded; test placement: no measurement yet), 2 not sensed (got done $($sum.done), partial $($sum.partial), missing $($sum.missing), not built $($sum.not_built), not sensed $($sum.not_sensed))"
+
+# (C2) the checklist reads a measurement written for the saved job, through the same file the route writes: every part within the limits is
+# done; a part outside them is partial and the detail names it; a measurement of an earlier job is partial, even when its points still match.
+$tpJob = Get-TestPlacementJobRows
+$tpPart = @($tpJob.rows)[0]
+Write-TestJson $testPlacementFile ([ordered]@{ version = 1; at = '2026-10-24T10:00:00Z'; job_sha256 = $tpJob.sha; job_parts = @($tpJob.rows).Count
+    limits = [ordered]@{ xy_mm = 0.1; rot_deg = 0.5 }; measured = @([ordered]@{ ref = $tpPart.ref; x = $tpPart.x; y = $tpPart.y; rot = $null }) })
+$mTp = Get-StageMap (Get-SetupStatus)
+Check ($mTp.test_placement.state -eq 'done') "(C2) a measurement of every part, within the limits, for the saved job: test placement is done"
+Write-TestJson $testPlacementFile ([ordered]@{ version = 1; at = '2026-10-24T10:00:00Z'; job_sha256 = $tpJob.sha; job_parts = @($tpJob.rows).Count
+    limits = [ordered]@{ xy_mm = 0.1; rot_deg = 0.5 }; measured = @([ordered]@{ ref = $tpPart.ref; x = ($tpPart.x + 0.5); y = $tpPart.y; rot = $null }) })
+$mTp = Get-StageMap (Get-SetupStatus)
+Check ($mTp.test_placement.state -eq 'partial' -and $mTp.test_placement.detail -match 'خارج از حد') "(C2) a part 0.5 mm out of a 0.1 mm limit: partial, and the detail says it is out of its limit"
+Write-TestJson $testPlacementFile ([ordered]@{ version = 1; at = '2026-10-24T10:00:00Z'; job_sha256 = ('0' * 64); job_parts = @($tpJob.rows).Count
+    limits = [ordered]@{ xy_mm = 0.1; rot_deg = 0.5 }; measured = @([ordered]@{ ref = $tpPart.ref; x = $tpPart.x; y = $tpPart.y; rot = $null }) })
+$mTp = Get-StageMap (Get-SetupStatus)
+Check ($mTp.test_placement.state -eq 'partial' -and $mTp.test_placement.detail -match 'تغییر کرده') "(C2) a measurement of an earlier job: partial, even with its points in the limits, and the detail says the job changed"
+Remove-Item -LiteralPath $testPlacementFile -Force
 
 # ======================================================================================================================
 # (B1) the datum: done only when set by the home sensors (exactly switch_home) with the switch method; any other source is partial, and its
@@ -631,7 +650,7 @@ $r3 = Add-TestRun 'production' 'production' 1 4
 Check ([bool]$r3.ok -and [bool]$r1.ok) "(G) three production runs written through the server's own writer"
 $m = Get-StageMap (Get-SetupStatus)
 Record-Seen $m
-Check ($m.dry_run.state -eq 'missing' -and $m.test_placement.state -eq 'not_built' -and $m.test_placement.detail -match '^۳ اجرای تولید') "(G) three production runs and nothing else: no dry run, and test placement still not built, with 3 in its detail"
+Check ($m.dry_run.state -eq 'missing' -and $m.test_placement.state -eq 'missing' -and $m.test_placement.detail -match '^۳ اجرای تولید') "(G) three production runs and nothing else: no dry run, and test placement still missing (no measurement), with 3 in its detail"
 $ra = Add-TestRun 'route_test' 'air' 1 0
 Check (-not [bool]$ra.ok) "(G) an air run with no placement is refused by the writer, so no counter moves (the writer's rule, as at HEAD)"
 $m = Get-StageMap (Get-SetupStatus)

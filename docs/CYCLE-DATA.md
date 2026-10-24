@@ -22,7 +22,8 @@ safety function.
 | `cycle.json` | the server | `/api/cycle/*` routes only | yes: its Z timing model is loaded, and `/api/cycle/z-timing/set` changes it live |
 
 Both files are beside `machine-state.json` and are gitignored (`.gitignore`: `/feeders.json`, `/cycle.json`, their
-`.bak` copies and the `.<leaf>.<guid>.tmp` temporary copies). Both are machine data. Neither is in the repository.
+`.bak` copies and the `.<leaf>.<guid>.tmp` temporary copies). All three are machine data, and none is in the repository.
+`test-placement.json` (plan step 3, below) is written and gitignored the same way.
 
 ### How the files are read and written
 
@@ -143,6 +144,30 @@ moved. The distance is the operator's ruler reading. The server cannot tell a ru
 sent; the page holds the count it sent and records only a run that was complete (`docs/SETUP-STATUS.md`, `feeder_pitch`).
 Each commanded stroke is counted in the journal for its feeder (`strokes_cmd`), so the journal shows how many were sent.
 
+## test-placement.json (plan step 3)
+
+```
+{ "version": 1, "at": "2026-10-24T10:00:00.0000000Z", "job_sha256": "<64 hex>", "job_parts": 2,
+  "limits": { "xy_mm": 0.1, "rot_deg": 0.5 }, "measured": [ { "ref": "R1", "x": 10.04, "y": 20.03, "rot": 0.2 } ] }
+```
+
+Written only by `POST /api/test-placement/measure`, as a whole, through the same atomic writer as the other files (with a
+`.bak`). Each point is the operator's reading of one placed part, in the job's board frame: the CSV's x and y, not the
+machine's. `rot` is `null` when none was read. `job_sha256` is the hash of `job.json` when the measurement was taken; a job
+saved after it makes the measurement stale (`job_matches` is false) without changing this file.
+
+The limits are the operator's, typed on the card. The card shows 0.10 mm and 0.5 degrees as defaults, and those are
+**assumptions, not measured on this machine**. A part passes when its distance from the job's point is at most `xy_mm` and,
+where a rotation was read, its angle from the job's rotation is at most `rot_deg` (the wrap at 180 degrees is the short way).
+The server records what it is given and compares it. It does not read the board, and nothing here moves a machine or stops one.
+
+Limits on the file: `xy_mm` 0.005..5, `rot_deg` 0.05..5, at most 500 points, a ref of at most 64 characters with no comma, each
+ref once, and every ref a part the job's page places (top side, not skipped). A part the job places with no point is
+`not_measured` and is not a pass. A point whose ref the job does not hold is refused, not dropped, so a typo cannot pass
+without a word. A file that is missing while a `.bak` is beside it is refused, not replaced (`Read-DataFile`'s rule).
+
+The checklist's `test_placement` stage reads this file through the same view as the report (`Get-TestPlacementView`).
+
 ## cycle.json
 
 ```
@@ -195,6 +220,8 @@ is `Send-Refusal` with the text and the code below. No route writes after a refu
 | `POST /api/feeder/set` | `id`, and any of `angle` (-180..180), `interval` (10..500), `settle` (0..1000), `kind`, `advance`, `enabled`. An empty value is ignored; at least one must be given | sets the feeder's settings; each value is checked before anything is written | no |
 | `POST /api/feeder/visit` | `id` | moves the top camera over the pocket through `Start-GantryMoveTo` and its gates. Writes no cycle data | yes, before and after |
 | `POST /api/feeder/pitch` | `id` (1..80), `strokes` (10..200, whole), `pitch` (0.5..50), `measured` (0..10000) | judges the measured distance against `strokes` x `pitch` and writes the seven `pitch_*` fields of the feeder (above). Moves nothing and sends no stroke: the strokes are `/api/feeder/advance`, one request each, which the page sends first | no |
+| `GET /api/test-placement/report` | none | the view: `why` (`ok`, `job`, `no_job`, `file`, `no_measurement`), the job's parts, the stored points and limits, `job_matches`, and the report (per part: `status` pass, fail or not_measured, `dx`, `dy`, `dist`, `drot`; the summary). Reads only. Not on the busy gate's read-only list, so it is refused while a run runs | no |
+| `POST /api/test-placement/measure` | `xy` (0.005..5), `rot` (0.05..5). The body is the points, one line a part: `ref,x_mm,y_mm` or `ref,x_mm,y_mm,rot_deg`; a first line whose ref is `ref` and whose x is not a number is a header | refuses the whole text when a point cannot be read, a ref is listed twice, or a ref is not a part of the saved job; otherwise writes `test-placement.json` and journals `config.changed` (`what = test_placement_measured`). Moves nothing | no |
 | `POST /api/cycle/board-touch` | `nozzle` (1..nozzle_count), `job` (text; control characters replaced, cut to 24 characters with `...`) | adds a touch point at the nozzle's place and its commanded depth | yes |
 | `POST /api/cycle/board-clear` | none | removes every touch point. Tips, packages and the reject station are kept | no |
 | `POST /api/cycle/tip` | `nozzle` (1..nozzle_count), `source` (`bottom_focus` or `touch`) | sets the nozzle's tip delta from C6's focus or from a touch pair | no |
@@ -249,6 +276,10 @@ classified by the gate's rule. A gate code is blank for most of the ARM, connect
 | `nozzle_unconfirmed` | feeder depth, board-touch | the nozzle holds a Z move whose frame never left this PC, so its height is held, not known. Reset clears it |
 | `gantry_moving` | feeder depth | the gantry is moving, or a move is still awaiting its arrival read-back. For teach and board-touch the gate's own sentence (`Axes still moving`) is shown instead, and it carries no code |
 | `readback_refused` | every write | the change would leave the file unreadable by its own reader; refused before the save, and the file is as it was |
+| `placement_value` | measure | a limit is not a number in its range (`xy` 0.005..5 mm, `rot` 0.05..5 degrees); nothing is written |
+| `placement_job` | measure | no job is saved, `job.json` cannot be read, or the job has no part the page places; nothing is written |
+| `placement_csv` | measure | the points cannot be read (the line is named), a ref is listed twice, or a ref is not a part of the saved job; the whole text is refused |
+| `placement_write` | measure | `test-placement.json` could not be written, or could not be read back; the file as it was before is still there |
 | `board_full` | board-touch | the board holds 200 touch points |
 | `tip_is_reference` | tip | the nozzle is the reference nozzle; its tip is the zero |
 | `tip_focus_not_measured` | tip (bottom_focus) | a nozzle has no measured bottom-camera focus (`calibrated` is not `true`, or no `focus_z_steps`) |

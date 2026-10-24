@@ -139,15 +139,17 @@ function Get-TreeHash {
     }
     return ($h | ConvertTo-Json -Compress)
 }
-# Self-check of the fingerprint: the same bytes written again change it (after a pause, so a coarse file clock would show the write too).
+# Self-check of the fingerprint: the same bytes written again change it (after a pause, so a coarse file clock would show the write too), and
+# removing the probe brings the folder back to the fingerprint it had before the probe was written.
 $probeSameBytes = Join-Path $dir "probe-same-bytes.txt"
+$treeBaseline = Get-TreeHash
 Write-TestFile $probeSameBytes "same"
 $probeBefore = Get-TreeHash
 Start-Sleep -Milliseconds 1100
 Write-TestFile $probeSameBytes "same"
 $probeAfter = Get-TreeHash
 Remove-Item -LiteralPath $probeSameBytes -Force
-Check ($probeBefore -cne $probeAfter -and $probeBefore -cne (Get-TreeHash)) "(tree hash) a file rewritten with the same bytes changes the folder's fingerprint, so a read-only check sees a write-back too"
+Check ($probeBefore -cne $probeAfter -and (Get-TreeHash) -ceq $treeBaseline) "(tree hash) a file rewritten with the same bytes changes the folder's fingerprint, so a read-only check sees a write-back too, and removing it restores the fingerprint"
 
 # The machine's in-memory state as the server holds it, small: only what the checklist reads plus what the other routes touch.
 # $datumId is the id Set-Datum gives the datum in force (null when none is set).
@@ -1021,6 +1023,47 @@ $sw.Stop()
 $mBig = Get-StageMap $ansBig.stages
 Check ($mBig.dry_run.state -eq 'missing' -and $mBig.test_placement.detail -match '^۰ اجرای تولید') "(L) with a log of 20 000 records and zeroed counters the answer counts none: the counters are what it reads"
 Check ($sw.ElapsedMilliseconds -lt 1000) "(L) the answer with a 20 000-record log comes in under one second (took $($sw.ElapsedMilliseconds) ms, pwsh 7; this bound is the one the wait branch relies on)"
+
+# ======================================================================================================================
+# (L2) the air-run ledger is read INCREMENTALLY (Read-SetupAirRuns, docs/SAFETY-RESIDUALS.md 2026-10-24): a read parses only the lines added
+# since the last one, after the bytes already counted hash the same. A torn last line counts once, when it is completed. An edit to a
+# counted line is seen (the whole file is counted again). A file that is gone drops the count.
+function New-TestLedgerLine([int]$k) {
+    return ('{"version":1,"run_uid":"ledger-' + $k + '","mode":"air","outcome":"complete","started_at":"2026-10-24T10:00:00.0000000Z","ended_at":"2026-10-24T10:01:00.0000000Z","resumed":false,"plan":{"placements":2,"placed":2,"boards":1,"batches":1,"nozzles":1}}')
+}
+Clear-TestDir
+Set-TestMachineState $false $null $false @() @()
+$sbL = New-Object System.Text.StringBuilder
+for ($li = 1; $li -le 2000; $li++) { [void]$sbL.Append((New-TestLedgerLine $li)).Append("`n") }
+Write-TestFile $airRunsFile $sbL.ToString()
+$swFull = [System.Diagnostics.Stopwatch]::StartNew()
+$rFull = Read-SetupAirRuns
+$swFull.Stop()
+Check ($rFull.complete -eq 2000 -and $rFull.parsed -eq 2000) ("(L2) a ledger of 2000 complete lines is counted whole, every line parsed (" + $rFull.complete + " counted, " + $rFull.parsed + " parsed; the first read took " + $swFull.ElapsedMilliseconds + " ms)")
+[System.IO.File]::AppendAllText($airRunsFile, ((New-TestLedgerLine 2001) + "`n"), $utf8)
+$swInc = [System.Diagnostics.Stopwatch]::StartNew()
+$rInc = Read-SetupAirRuns
+$swInc.Stop()
+Check ($rInc.complete -eq 2001 -and $rInc.parsed -eq 1 -and $swInc.ElapsedMilliseconds -lt 500) ("(L2) after one appended line the read parses 1 line and counts 2001 (" + $rInc.complete + " counted, " + $rInc.parsed + " parsed, " + $swInc.ElapsedMilliseconds + " ms)")
+$rSame = Read-SetupAirRuns
+Check ($rSame.complete -eq 2001 -and $rSame.parsed -eq 0) ("(L2) with nothing added since the last read, nothing is parsed (" + $rSame.complete + " counted, " + $rSame.parsed + " parsed)")
+$torn = New-TestLedgerLine 2002
+[System.IO.File]::AppendAllText($airRunsFile, $torn.Substring(0, 60), $utf8)
+$rTorn = Read-SetupAirRuns
+[System.IO.File]::AppendAllText($airRunsFile, ($torn.Substring(60) + "`n"), $utf8)
+$rDone = Read-SetupAirRuns
+Check ($rTorn.complete -eq 2001 -and $rTorn.parsed -eq 0 -and $rDone.complete -eq 2002 -and $rDone.parsed -eq 1) ("(L2) a torn last line is not counted while it is torn and counts once when it is completed (torn " + $rTorn.complete + ", completed " + $rDone.complete + ")")
+$oldOutcome = '"outcome":"complete"'
+$textL = [System.IO.File]::ReadAllText($airRunsFile, $utf8)
+$at = $textL.IndexOf($oldOutcome)
+$editedL = $textL.Substring(0, $at) + '"outcome":"torn"' + $textL.Substring($at + $oldOutcome.Length)
+Write-TestFile $airRunsFile $editedL
+$rEdit = Read-SetupAirRuns
+$rEdit2 = Read-SetupAirRuns
+Check ($rEdit.complete -eq 2001 -and $rEdit.parsed -eq 2002 -and $rEdit2.complete -eq 2001 -and $rEdit2.parsed -eq 0) ("(L2) an edit to a counted line is seen: the whole file is counted again (" + $rEdit.complete + " counted, " + $rEdit.parsed + " parsed), then nothing is parsed again (" + $rEdit2.parsed + ")")
+Remove-Item -LiteralPath $airRunsFile -Force
+$rGone = Read-SetupAirRuns
+Check (-not $rGone.exists -and $rGone.complete -eq 0 -and $null -eq $script:airRunsCount) "(L2) a ledger that is gone answers no file, no count, and drops the held count"
 
 # ======================================================================================================================
 # (I6) every control an action names (the text in «») is a label the page shows. (I7) no English in any title, detail or action, except the

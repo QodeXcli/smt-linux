@@ -105,7 +105,9 @@ Seeds never count as done. A calibration file that holds only the factory seed (
   stopped, refused or faulted run writes no line. The write is best-effort: a failed write is
   journaled as `state.write_failed` and the run still completes. Line format: `version` 1, `run_uid`, `mode` `air`,
   `outcome` `complete`, `started_at` and `ended_at` (UTC), `resumed`, and `plan` (`placements`, `placed`, `boards`,
-  `batches`, `nozzles`). The checklist's dry run reads the whole file, which holds one short line per completed run.
+  `batches`, `nozzles`). The checklist's dry run reads this file incrementally: it keeps the count of the bytes it has read and
+  checks that they are unchanged, then parses only the lines added since (`Read-SetupAirRuns`). A changed prefix, such as a hand
+  edit, is counted again in full. The first read after the server starts parses every line once.
 - Camera matrices and the datum come from the server's in-memory state (the values the calibration routes set),
   not from the calibration file.
 
@@ -164,7 +166,7 @@ page never shows it). The test checks both facts.
 13. **The feeder depth is a belief, so its stage is never done** (B6). The depth is recorded from the commanded
     head height (`Invoke-FeederDepth`), the same belief as head Z, and the server does not read the head's height.
     The stage is `partial` at most, and its detail says where the depth comes from.
-14. **The board origin reads the saved job, not the page** (F5). The stage reads `job.json` alone. An origin taken
+14. **The board origin reads the saved job, not the page** (F5). The origin is read from the saved job file (`job.json`), and its datum id is compared with the datum the server holds now (`$machineState.datum_id`). An origin taken
     on the page does not reach the server until the job is saved, so the stage cannot see it before then. The card is
     still read after the teach, and its detail says the origin shown is the one saved in the job file.
 

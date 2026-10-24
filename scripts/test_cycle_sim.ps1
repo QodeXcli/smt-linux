@@ -1429,11 +1429,14 @@ foreach ($la in $ledgerAsts) {
     $addCallers += Get-AstContainers $la { param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Add-AirRunLedgerLine' }
     $writeCallers += Get-AstContainers $la { param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Write-AirRunLedger' }
     $readCallers += Get-AstContainers $la { param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Read-SetupAirRuns' }
-    $fileUses += Get-AstContainers $la { param($n) $n -is [System.Management.Automation.Language.VariableExpressionAst] -and $n.VariablePath.UserPath -ceq 'airRunsFile' -and -not ($n.Parent -is [System.Management.Automation.Language.AssignmentStatementAst] -and [object]::ReferenceEquals($n.Parent.Left, $n)) }
+    # The variable under any scope prefix ($airRunsFile, $script:airRunsFile, $global:airRunsFile), so a scoped use cannot slip past the guard.
+    $fileUses += Get-AstContainers $la { param($n) $n -is [System.Management.Automation.Language.VariableExpressionAst] -and (([string]$n.VariablePath.UserPath) -replace '^(script|global|local|private):', '') -ceq 'airRunsFile' -and -not ($n.Parent -is [System.Management.Automation.Language.AssignmentStatementAst] -and [object]::ReferenceEquals($n.Parent.Left, $n)) }
 }
 Check (@($addCallers) -join ',' -ceq 'Write-AirRunLedger') ("(13) the ledger's one writer, Add-AirRunLedgerLine, is called from Write-AirRunLedger and nowhere else (found in: " + (@($addCallers) -join ', ') + ")")
 Check (@($writeCallers) -join ',' -ceq 'Complete-Run') ("(13) Write-AirRunLedger is called from Complete-Run alone, so a run writes its line once, at its completion (found in: " + (@($writeCallers) -join ', ') + ")")
-Check (@($readCallers) -join ',' -ceq 'Get-SetupStatus') ("(13) the checklist's reader, Read-SetupAirRuns, is called from Get-SetupStatus alone (found in: " + (@($readCallers) -join ', ') + ")")
+# The checklist's reader is called from Get-SetupStatus, and once at server start (the top level of webui-server.ps1, which primes the count
+# so the first answer during a wait is incremental). Nothing else reads the ledger.
+Check ((@($readCallers | Sort-Object) -join ',') -ceq ((@('<top>', 'Get-SetupStatus') | Sort-Object) -join ',')) ("(13) the checklist's reader, Read-SetupAirRuns, is called from Get-SetupStatus and from the server's start (<top>) alone (found in: " + (@($readCallers) -join ', ') + ")")
 Check ((@($fileUses | Select-Object -Unique | Sort-Object) -join ',') -ceq 'Add-AirRunLedgerLine,Read-SetupAirRuns') ("(13) only the writer and the checklist's reader name the ledger's path: no route, no tick and no other function does (found in: " + (@($fileUses | Select-Object -Unique | Sort-Object) -join ', ') + ")")
 # The literal file name (not the variable) appears only where it must: the path's own assignment, the checklist's missing-file note and
 # the executor's journal field. A new function that spells out the path to write it would show up here. (The variable check above does

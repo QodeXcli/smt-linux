@@ -5201,31 +5201,62 @@ function Read-SetupRunCounts {
 }
 
 # air-runs.jsonl as the dry-run stage reads it: how many of its lines are COMPLETE air runs, that is, a line that parses as a JSON object
-# with mode 'air', outcome 'complete' and a run_uid. A torn or foreign line is not counted. Read only, the whole file (one line for each
-# completed air run, so it stays small); a file that is there and cannot be read answers with a problem text and no count. A file that is
-# not there answers exists = false and no count. docs/SETUP-STATUS.md, rule 12.
+# with mode 'air', outcome 'complete' and a run_uid. A torn or foreign line is not counted. A file that is there and cannot be read answers
+# with a problem text and no count. A file that is not there answers exists = false and no count. docs/SETUP-STATUS.md, rule 12.
+# The read is INCREMENTAL (docs/SAFETY-RESIDUALS.md, 2026-10-24). This file is read inside the stop poll's wait, so its time must follow what
+# was added, not the whole file. The server only appends to it, so the count of the bytes already read is kept in $script:airRunsCount
+# together with a SHA-256 of those bytes. A read checks first that those bytes still hash the same (native code, a few milliseconds per
+# megabyte), and then parses only the lines added since. If they do not (a hand edit, a replaced file), the whole file is counted again.
+# The answer is always the count of the file as it is now. The first read of a long file is the slow one: it parses every line once.
+$script:airRunsCount = $null
+
+# The complete air-run lines in $text, and how many lines were parsed as JSON objects (the read's own measure, for the test).
+function Get-AirRunLineCount([string]$text) {
+    $complete = [int]0
+    $parsed = [int]0
+    foreach ($raw in ($text -split "`n")) {
+        $t = $raw.Trim().TrimStart([char]0xFEFF).Trim()
+        if (-not ($t.StartsWith("{") -and $t.EndsWith("}"))) { continue }
+        $parsed = $parsed + 1
+        try {
+            $d = $t | ConvertFrom-Json
+            if ([string]$d.mode -ceq 'air' -and [string]$d.outcome -ceq 'complete' -and [string]$d.run_uid -ne "") { $complete = $complete + 1 }
+        } catch { }
+    }
+    return @{ complete = $complete; parsed = $parsed }
+}
+
 function Read-SetupAirRuns {
-    $out = @{ exists = $false; complete = 0; problem = "" }
-    if ([string]$airRunsFile -eq "" -or -not (Test-Path -LiteralPath $airRunsFile)) { return $out }
+    $out = @{ exists = $false; complete = 0; problem = ""; parsed = 0 }
+    if ([string]$airRunsFile -eq "" -or -not (Test-Path -LiteralPath $airRunsFile)) { $script:airRunsCount = $null; return $out }
     $out.exists = $true
-    $sr = $null
     try {
-        $sr = New-Object System.IO.StreamReader($airRunsFile, [System.Text.Encoding]::UTF8)
-        while ($true) {
-            $line = $sr.ReadLine()
-            if ($null -eq $line) { break }
-            $t = $line.Trim()
-            if (-not ($t.StartsWith("{") -and $t.EndsWith("}"))) { continue }
-            try {
-                $d = $t | ConvertFrom-Json
-                if ([string]$d.mode -ceq 'air' -and [string]$d.outcome -ceq 'complete' -and [string]$d.run_uid -ne "") { $out.complete = [int]$out.complete + 1 }
-            } catch { }
-        }
+        $bytes = [System.IO.File]::ReadAllBytes($airRunsFile)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $held = $script:airRunsCount
+            $start = [int]0
+            $base = [int]0
+            if ($null -ne $held -and [int64]$held.offset -le [int64]$bytes.Length -and ([Convert]::ToBase64String($sha.ComputeHash($bytes, 0, [int]$held.offset)) -ceq [string]$held.digest)) {
+                $start = [int]$held.offset
+                $base = [int]$held.complete
+            }
+            # Whole lines only are kept: a last line with no line feed yet is counted for this answer and read again on the next one.
+            $lastFeed = -1
+            for ($i = $bytes.Length - 1; $i -ge $start; $i--) { if ($bytes[$i] -eq 10) { $lastFeed = $i; break } }
+            $end = $start
+            if ($lastFeed -ge $start) { $end = $lastFeed + 1 }
+            $whole = Get-AirRunLineCount ([System.Text.Encoding]::UTF8.GetString($bytes, $start, $end - $start))
+            $tail = @{ complete = 0; parsed = 0 }
+            if ($bytes.Length -gt $end) { $tail = Get-AirRunLineCount ([System.Text.Encoding]::UTF8.GetString($bytes, $end, $bytes.Length - $end)) }
+            $script:airRunsCount = @{ offset = [int64]$end; complete = $base + $whole.complete; digest = [Convert]::ToBase64String($sha.ComputeHash($bytes, 0, $end)) }
+            $out.complete = $base + $whole.complete + $tail.complete
+            $out.parsed = $whole.parsed + $tail.parsed
+        } finally { $sha.Dispose() }
     } catch {
+        $script:airRunsCount = $null
         $out.complete = 0
         $out.problem = "air-runs.jsonl is not readable"
-    } finally {
-        if ($null -ne $sr) { try { $sr.Dispose() } catch { } }
     }
     return $out
 }
@@ -7319,8 +7350,10 @@ function Test-StopRequested {
     if (-not $busyFor) { $busyFor = "homing" }
     $busyText = "Busy: the gantry is " + $busyFor + ". Only STOP is served until it finishes."
     # The startup checklist is a read: answered during a wait as a status poll is (Get-SetupStatusAnswer). It changes nothing and is not
-    # journaled, as a status poll is not. It reads the small counter file and never production-log.jsonl, so a long log does not make the
-    # answer slower; the time it takes is measured on pwsh 7 by scripts/test_setup_status.ps1 (section L), and is NOT measured on Windows
+    # journaled, as a status poll is not. It reads the counter file and the air-run ledger, and never production-log.jsonl, so a long log does
+    # not make the answer slower. The ledger is read incrementally (Read-SetupAirRuns): a steady read costs a hash of the bytes already
+    # counted and a parse of the lines added since, and the first read after start parses it whole (section L2 measures both on pwsh 7).
+    # The time the answer takes is measured on pwsh 7 by scripts/test_setup_status.ps1 (sections L and L2), and is NOT measured on Windows
     # PowerShell 5.1. A STOP is never refused here: it is taken above, before this read. The order is pinned by section J of
     # scripts/test_setup_status.ps1: a STOP the second door accepted (Invoke-SentinelStopIfRequested, at the top of this function), a
     # STOP queued ahead of the read, and a STOP at the listener (Take-OneCompletedRequest) are each carried out with no counter read.
@@ -8815,6 +8848,9 @@ Write-Output "Safe Boundaries Enforced:"
 Write-Output ("  X: " + $cal.x_min_safe_mm + " .. " + $cal.x_max_safe_mm + " mm (relative to the datum set this session)")
 Write-Output ("  Y: " + $cal.y_min_safe_mm + " .. " + $cal.y_max_safe_mm + " mm (relative to the datum set this session)")
 Write-JournalServerStart
+# The air-run ledger is counted once here, so the first checklist answer during a wait is incremental (Read-SetupAirRuns) and not the whole
+# file parsed inside the stop poll. Reads only; a file that cannot be read is answered as a problem when a page asks, as before.
+try { [void](Read-SetupAirRuns) } catch { }
 # Plan step 18: the run executor's checkpoint is read once, here. A run that was running, pausing or paused when the last server
 # went down is loaded as 'interrupted' and written back so; nothing is resumed, started or sent (Initialize-RunState sends nothing,
 # and no run is started by a server that starts). Guarded: cycle.ps1 may not be there.

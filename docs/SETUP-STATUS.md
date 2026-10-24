@@ -99,8 +99,10 @@ Seeds never count as done. A calibration file that holds only the factory seed (
 - `production-log.jsonl`: the append-only record of every run. **The checklist does not read it** (rule 9). No
   function the route or the stop poll runs refers to it, and the test checks that.
 - `air-runs.jsonl`: one JSON line for each air run that COMPLETED, written by the cycle executor alone
-  (`Write-AirRunLedger`, called from `Complete-Run`). No route, page, stop path or posted record writes it, and the
-  tests check that. A stopped, refused or faulted run writes no line. The write is best-effort: a failed write is
+  (`Write-AirRunLedger`, called from `Complete-Run` in a `finally` around the run's end, so a run end that throws still
+  leaves its line). No route, page, stop path or posted record writes it, and the tests check the code paths, not the
+  file: a line typed into the file by hand is not detected, and the checklist does not check who wrote a line. A
+  stopped, refused or faulted run writes no line. The write is best-effort: a failed write is
   journaled as `state.write_failed` and the run still completes. Line format: `version` 1, `run_uid`, `mode` `air`,
   `outcome` `complete`, `started_at` and `ended_at` (UTC), `resumed`, and `plan` (`placements`, `placed`, `boards`,
   `batches`, `nozzles`). The checklist's dry run reads the whole file, which holds one short line per completed run.

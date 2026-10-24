@@ -115,6 +115,16 @@ report('3 saveJob reads the checklist after a saved job', /setupRefresh\(\)/.tes
 report('3 loadJob reads the checklist after a loaded job', /setupRefresh\(\)/.test(bodyOf('loadJob')));
 report('3 teachBoardOrigin stores the datum id the origin was taken against',
   /boardOrigin = \{ x: \+machineState\.x, y: \+machineState\.y, datum_id: machineState\.datum_id \|\| null \}/.test(bodyOf('teachBoardOrigin')));
+// F5: the board origin is read again on its success path: after the origin is stored, not before, and not on the early returns (the
+// datum is not set, or the operator cancels the confirm), which take nothing.
+{
+  const tbo = bodyOf('teachBoardOrigin');
+  const stored = tbo.indexOf('boardOrigin = { x:');
+  const hook = tbo.indexOf('setupRefresh();');
+  const earlyReturns = [...tbo.matchAll(/return;/g)].map(m => m.index);
+  report('3 teachBoardOrigin reads the checklist again after it stores the origin (F5: the board stage reads it)',
+    stored > 0 && hook > stored && earlyReturns.every(r => r < stored), `stored ${stored}, hook ${hook}, returns ${earlyReturns}`);
+}
 
 // ============================== 4-6. run the block against a stub DOM and a fake fetch ==============================
 function makeDom() {

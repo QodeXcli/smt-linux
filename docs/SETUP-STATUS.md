@@ -10,7 +10,8 @@ which start-up steps the server can see as done, and which it cannot see at all.
 - Page: `setupRefresh()` in `webui/index.html` (block between `SETUP-STATUS BEGIN` and `SETUP-STATUS END`).
   It is read when the Production tab opens, after Reset, the sensor check, the Z zero, the head reset, a feeder
   change, a job save or load, and a board origin, and on «به‌روزرسانی». The read time (`generated_at`, in the
-  browser's clock) is shown under the list.
+  browser's clock) is shown under the list. **Known staleness:** the card is not read again after a calibration
+  save or after a run ends, so it shows its last read until one of the reads above or «به‌روزرسانی» is made.
 - Tests: `scripts/test_setup_status.ps1` (the server's own functions, the route and the homing-wait branch),
   `scripts/test_setup_page.mjs` (the card), and `scripts/test_run_busy_allowlist.ps1`,
   `scripts/test_production_counters.ps1` and `scripts/test_run_page.mjs`, which the route goes through.
@@ -25,7 +26,8 @@ which start-up steps the server can see as done, and which it cannot see at all.
   no value in `$machineState`. The tests check this by hashing every file of the working folder, and
   `$machineState`, before and after the route runs.
 - **One stop-path change, recorded.** The homing-wait branch of `Test-StopRequested` now answers a GET of
-  `/api/setup/status` where it used to refuse it as busy. A STOP is still taken first and is never refused.
+  `/api/setup/status` where it used to refuse it as busy. A STOP is still taken first and is never refused;
+  section J of `scripts/test_setup_status.ps1` pins that order, with the counter file's reader counted.
   The branch reads only the small counter file and the small files, never `production-log.jsonl`. The change
   is logged in `docs/SAFETY-RESIDUALS.md` (2026-10-24, startup checklist, review). Nothing else in the stop path
   changed.
@@ -77,7 +79,7 @@ Seeds never count as done. A calibration file that holds only the factory seed (
 | 16 | `feeder_window` | feeder | **not_built.** The pick-window camera check is not written yet. |
 | 17 | `board_origin` | board | `missing` with no saved job (the action asks for the CSV) or when the job holds no origin. With an origin saved: `done` when the origin's datum id equals the datum in force now; `partial` when it differs, when the origin has no datum id, or when no datum is in force. An origin with no components is still a loaded job, and reads as `done` when its datum matches. |
 | 18 | `fiducials` | board | Optional. Count of the two fiducial marks that are finite. `done` with 2, `partial` with 1, `missing` with none. The detail starts «اختیاری؛». |
-| 19 | `dry_run` | run | `done` when the production counters hold at least one route test since their last zeroing (`production-counters.json`, the route-test panels). `missing` otherwise. An air run that placed no part is refused by the counter writer (it needs at least one board and one placement), so it is not counted; that is the writer's rule as it was before this checklist, and it is not changed here. |
+| 19 | `dry_run` | run | **Never done.** `partial` when the production counters hold at least one route test since their last zeroing (`production-counters.json`, the route-test panels); the detail gives the count and says the server does not yet check that the runs were carried out. `missing` when there is none. The action names the page's route test («شروع تست مسیر (دوربین روی هر قطعه)») and says that a server-written run record is needed for this stage to show done; that record is not built. An air run that placed no part is refused by the counter writer (it needs at least one board and one placement), so it is not counted; that is the writer's rule, and it is not changed here. |
 | 20 | `test_placement` | run | **Never done and never partial: `not_built`.** The detail gives the number of production runs since the counters were last zeroed, and says that the measurement after placement is not built. |
 | 21 | `first_run` | run | Counts the three modes (air, pick to reject, production) whose first run is recorded in `cycle.json`. `done` when all three are, `partial` for some, `missing` for none. |
 
@@ -90,14 +92,17 @@ Seeds never count as done. A calibration file that holds only the factory seed (
 - `job.json`: the job the page saved (`board_origin` with its `datum_id`, `fiducials.marks`,
   `components[].feeder`). The server holds no job in memory, so the saved file is the job it can see.
 - `production-counters.json`: the counts the production page shows, zeroed by `/api/production/reset-counters`.
-  The checklist takes its run counts from this file alone.
+  The checklist takes its run counts from this file alone. The page does not show this file's name; the
+  checklist names it in a detail so the operator can find it on disk.
 - `production-log.jsonl`: the append-only record of every run. **The checklist does not read it** (rule 9). No
   function the route or the stop poll runs refers to it, and the test checks that.
 - Camera matrices and the datum come from the server's in-memory state (the values the calibration routes set),
   not from the calibration file.
 
 An unreadable file is never replaced or repaired. Its stages are not done, and the detail says the file was
-not read. The file names in a detail are the names the page shows for them.
+not read. The file names in a detail are the names the operator meets for them: `nozzle-calibration.json`,
+`feeders.json`, `cycle.json` and `job.json` appear on the page too, and `production-counters.json` does not (the
+page never shows it). The test checks both facts.
 
 ## Not sensed (state `not_sensed`)
 
@@ -140,6 +145,11 @@ not read. The file names in a detail are the names the page shows for them.
 11. The board origin is tied to the datum it was taken against (`datum_id`, stored by «📍 ثبت مبدأ برد = مرکز
     دوربین»). After a Reset or a new datum the origin reads `partial`, because the board may have moved relative
     to the gantry's new zero.
+12. **The dry run is never done.** The first spec counted an air run. The record route refuses a run that placed no
+    part, and it accepts a posted record with any counts of at least one, so a counted record is not proof that a
+    run was carried out. The stage shows `partial` for a counted route test, with the server's own check named as
+    not built, and `missing` when there is none. A `done` would need a server-written run record that the server
+    checks.
 
 ## Standing residuals
 

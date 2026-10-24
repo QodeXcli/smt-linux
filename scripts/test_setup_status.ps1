@@ -15,14 +15,17 @@
 #   (E) the placeholder focus 600 is never done; a focus on an uncalibrated nozzle does not count (E-b);
 #   (F) the feeders the job names are the ones counted, or all 80 when it names none;
 #   (G) the run counts come from production-counters.json (the counts since its zeroing), through the server's own Add-ProductionRecord;
+#       the dry run's action names the page's route test and promises no air run (F1); a route test is partial, never done, and a log of
+#       posted records is partial, never done (F3);
 #   (H) an unreadable calibration file is refused, not replaced: the file is byte for byte as it was, and its stages are not done;
 #   (I) the route is read-only: the files of the temporary folder are unchanged (hash of each) and $machineState is unchanged, for the
 #       route clause, the homing-wait branch and the function itself; the checklist creates no file when none exists (I11c);
-#   (I4) the feeder depth is done only for 0 < depth <= 50 mm (-5, 0, 0.5, 50, 51, 12.5, none);
+#   (I4) the feeder depth is done only for 0 < depth <= 50 mm (-5, 0, 0.5, 50, 51, 12.5, none), and at its ceiling for a feeder record held
+#       in memory, which the file loader would refuse (50 done; 50.5 and 51 not done): the stage's own input path, not the loader (F4);
 #   (I5) the vacuum detail says the server does not read the sensor; the air-pressure detail says the server does not read it;
 #   (I6) every control an action names (in «») is a label the page shows (webui/index.html);
 #   (I7) no English in any title, detail or action of the scenarios, except the units and the labels the page itself uses (mm, px, CAD,
-#       Home, and the single axis letters);
+#       Home, CSV, and the single axis letters); the file names a detail may show are on the page, except production-counters.json (F6);
 #   (I8) test placement is never done and never partial, whatever the count;
 #   (I10) the board origin is done only against the datum in force now; partial when the datum differs or is not recorded; an origin
 #       with no components is loaded and reads as done when its datum matches;
@@ -64,7 +67,11 @@ $srv = Open-ServerSource -Root $Root
 $script:journal = New-Object System.Collections.ArrayList
 function Write-Journal([string]$kind, [string]$msg = "", $data = $null, [string]$subj = "") { [void]$script:journal.Add(@{ kind = $kind; msg = $msg; data = $data }) }
 function Write-JournalOutsideRequest([string]$path, $body) { }
-function Invoke-SentinelStopIfRequested { return $false }
+# The second stop door's check: nothing pending, unless a section (J) case turns the real check on (it then carries out the STOP that the
+# test's stop flag holds, through the same tripwire as every stop, and the case counts it).
+$script:useRealSentinel = $false
+$script:realSentinel = ${function:Invoke-SentinelStopIfRequested}
+function Invoke-SentinelStopIfRequested { if ($script:useRealSentinel) { return (& $script:realSentinel) }; return $false }
 $script:listener = [pscustomobject]@{ IsListening = $false }
 $script:busyWhat = 'homing'
 $script:run = $null
@@ -82,7 +89,14 @@ function Send-StopRapid { $script:tripCount++; [void]$script:tripNames.Add('Send
 function Send-StopBoardFrames { $script:tripCount++; [void]$script:tripNames.Add('Send-StopBoardFrames') }
 function Start-GantryMoveTo { $script:tripCount++; [void]$script:tripNames.Add('Start-GantryMoveTo') }
 function Set-Datum { $script:tripCount++; [void]$script:tripNames.Add('Set-Datum') }
-function Invoke-SoftwareStop { $script:tripCount++; [void]$script:tripNames.Add('Invoke-SoftwareStop') }
+# A STOP is a tripwire, except in a section (J) case that expects one: there it is counted in $script:stopCalls and not as a trip.
+$script:stopScenario = $false
+$script:stopCalls = 0
+function Invoke-SoftwareStop { if ($script:stopScenario) { $script:stopCalls++; return }; $script:tripCount++; [void]$script:tripNames.Add('Invoke-SoftwareStop') }
+# The counter file's reader is counted, so a case can show that the checklist's read did or did not happen. The real reader still runs.
+$script:realRunCounts = ${function:Read-SetupRunCounts}
+$script:runCountReads = 0
+function Read-SetupRunCounts { $script:runCountReads++; return (& $script:realRunCounts) }
 
 Add-Type -TypeDefinition @"
 public class SetupFakeResponse {
@@ -336,12 +350,12 @@ Check ($m.nozzle_focus.state -eq 'done') "(C) focus is done when every calibrate
 Check ($m.nozzle_runout.state -eq 'partial') "(C) runout stays partial by rule"
 Check ($m.feeders_taught.state -eq 'done' -and $m.feeder_depth.state -eq 'done' -and $m.feeder_kind.state -eq 'done') "(C) all 80 feeders taught, with a depth and a pneumatic kind, are done"
 Check ($m.board_origin.state -eq 'done' -and $m.fiducials.state -eq 'done') "(I10) the board origin, taken against the datum in force, and two fiducials are done"
-Check ($m.dry_run.state -eq 'done') "(G) a route test in the counters is a done dry run"
+Check ($m.dry_run.state -eq 'partial') "(F3) a route test in the counters makes the dry run partial, never done: the server does not yet check that the run was carried out"
 Check ($m.test_placement.state -eq 'not_built' -and $m.test_placement.detail -match '^۱ اجرای تولید') "(I8) a production run counted makes no difference to test placement: not built, the detail gives the count"
 Check ($m.first_run.state -eq 'done') "(C) first runs of all three modes make first run done"
 Check ($m.air_pressure.state -eq 'not_sensed' -and $m.vacuum.state -eq 'not_sensed') "(C) the two sensors that are not wired stay not sensed, even on a full machine"
 $sum = Get-SetupSummary $stages
-Check ($sum.done -eq 13 -and $sum.partial -eq 2 -and $sum.missing -eq 0 -and $sum.not_built -eq 4 -and $sum.not_sensed -eq 2) "(C) full machine counts: 13 done, 2 partial (head Z and runout), 4 not built (theta, pitch, window, test placement), 2 not sensed, 0 missing (got done $($sum.done), partial $($sum.partial), missing $($sum.missing), not built $($sum.not_built), not sensed $($sum.not_sensed))"
+Check ($sum.done -eq 12 -and $sum.partial -eq 3 -and $sum.missing -eq 0 -and $sum.not_built -eq 4 -and $sum.not_sensed -eq 2) "(C) full machine counts: 12 done, 3 partial (head Z, runout and dry run), 4 not built (theta, pitch, window, test placement), 2 not sensed, 0 missing (got done $($sum.done), partial $($sum.partial), missing $($sum.missing), not built $($sum.not_built), not sensed $($sum.not_sensed))"
 
 # ======================================================================================================================
 # (B1) the datum: done only when set by the home sensors (exactly switch_home) with the switch method; any other source is partial, and its
@@ -526,6 +540,24 @@ Write-TestJson $feedersFile (New-TestFeederSet @(1, 2, 3, 4) 0 (-5))
 $mm = Get-StageMap (Get-SetupStatus)
 Check ($mm.feeder_depth.state -eq 'missing' -and $mm.feeder_depth.detail -match 'بدون عمق معتبر: ۱، ۲، ۳، ۴') "(I4) the same four feeders at -5 mm: missing, and the detail names all four as having no valid depth"
 
+# (I4-b) the ceiling, with the feeder record held in memory. The file loader refuses a depth outside -50..50, so no file can carry 50.5 or 51,
+# and the loop above does not test the ceiling (its 51 is refused by the loader before the stage's rule runs). Here Get-FeedersFileState
+# answers from memory for these cases only (the real reader is kept and restored), so the stage's own rule alone decides: 50 is done;
+# 50.5 and 51 are not. Changing the stage's ceiling to 500 fails this section.
+$script:realFeedersState = ${function:Get-FeedersFileState}
+$script:feedersOverride = $null
+function Get-FeedersFileState { if ($null -ne $script:feedersOverride) { return $script:feedersOverride }; return (& $script:realFeedersState) }
+foreach ($case in @(@(50, 'done'), @(50.5, 'missing'), @(51, 'missing'))) {
+    Clear-TestDir
+    Set-TestMachineState $false $null $false @() @()
+    Write-TestJson $jobFile (New-TestJob $false 0 @(1))
+    $script:feedersOverride = @{ exists = $true; problem = ""; data = @{ version = 1; feeders = @{ "1" = @{ x_mm = 11.0; y_mm = 21.0; pick_depth_mm = [double]$case[0]; kind = "pneumatic" } } } }
+    $mm = Get-StageMap (Get-SetupStatus)
+    Record-Seen $mm
+    Check ($mm.feeder_depth.state -eq $case[1]) "(I4-b) in memory, a feeder at a depth of $([string]$case[0]) mm gives feeder depth $($case[1]) at the ceiling (got $($mm.feeder_depth.state))"
+}
+$script:feedersOverride = $null
+
 # ======================================================================================================================
 # (G) the run counts come from production-counters.json: a production run is not a dry run; a route test is one; an air run that placed
 # nothing is refused by the writer (Add-ProductionRecord needs at least one board and one placement), so it is not counted.
@@ -545,12 +577,36 @@ Check ($m.dry_run.state -eq 'missing') "(G) and so the dry run is still missing 
 $rt = Add-TestRun 'route_test' 'pick_to_reject' 1 2
 Check ([bool]$rt.ok) "(G) a pick-to-reject route test with two placements is written"
 $m = Get-StageMap (Get-SetupStatus)
-Check ($m.dry_run.state -eq 'done' -and $m.dry_run.detail -match '^۱ اجرای') "(G) one route test (route_test kind) is a dry run, counted in its detail"
+Check ($m.dry_run.state -eq 'partial' -and $m.dry_run.detail -match '^۱ تست مسیر') "(F3) one route test (route_test kind) makes the dry run partial, never done, and counts it in the detail"
+Check ($m.dry_run.action -match 'شروع تست مسیر \(دوربین روی هر قطعه\)' -and -not ($m.dry_run.action + ' ' + $m.dry_run.detail).Contains('هوا')) "(F1) the dry run's action names the page's route test «شروع تست مسیر», and promises no air run (no air word in its action or detail)"
 
 # (G2) the counts are the counts since the counters were zeroed: the log is kept whole, the counters are not
 Write-TestJson $prodCountFile @{ route_test = @{ boards = 0; panels = 0; placements = 0 }; production = @{ boards = 0; panels = 0; placements = 0 }; since = "2026-10-24 00:00 UTC" }
 $m = Get-StageMap (Get-SetupStatus)
 Check ($m.dry_run.state -eq 'missing' -and $m.test_placement.detail -match '^۰ اجرای تولید') "(G2) after the counters are zeroed the checklist counts none, though the log still holds the runs"
+
+# (G3) F3: a log of only POSTED records is partial, never done. The page posts a route test to /api/production/record with kind route_test,
+# its boards and its placements (and no mode); the route's writer takes it when those counts are at least one. Three of them are written
+# through the server's own writer (the log line and the counter file), and the dry run must not show done for them.
+Clear-TestDir
+Set-TestMachineState $false $null $false @() @()
+foreach ($k in 1..3) {
+    $pr = Add-ProductionRecord @{ kind = 'route_test'; boards = 1; placements = 3; moves = 3; run_uid = "posted$k"; job = "posted test" }
+    Check ([bool]$pr.ok) "(G3) a posted route test shaped as the page posts it, with counts of one or more, is accepted by the route's writer (posted $k)"
+}
+$logLines = @([System.IO.File]::ReadAllLines($prodLogFile, $utf8) | Where-Object { $_.Trim() -ne '' })
+Check ($logLines.Count -eq 3 -and @($logLines | Where-Object { $_ -notmatch '"kind":"route_test"' }).Count -eq 0) "(G3) the log holds only the three posted route tests"
+$m = Get-StageMap (Get-SetupStatus)
+Record-Seen $m
+Check ($m.dry_run.state -eq 'partial' -and $m.dry_run.detail -match '^۳ تست مسیر') "(G3) a log of only posted records gives the dry run partial, with the count 3 in its detail"
+Check ($m.dry_run.state -ne 'done' -and $m.dry_run.detail -match 'بررسی\s+نمی.کند') "(G3) it is never done, and its detail says the server does not yet check that the runs were carried out"
+
+# (G4) the checklist reads the counters, not the log (rule 9): a log that holds route tests with no counter file is missing, not partial
+Clear-TestDir
+Set-TestMachineState $false $null $false @() @()
+Write-TestProdLog 0 2 0
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.dry_run.state -eq 'missing' -and -not (Test-Path -LiteralPath $prodCountFile)) "(G4) a log with two route tests and no counter file: dry run missing, because the checklist reads the counters and not the log"
 
 # ======================================================================================================================
 # (C3) the top camera with one entry missing is not done; the bottom one is not the same as the top one
@@ -717,6 +773,68 @@ try { $obj2 = $body2 | ConvertFrom-Json } catch { $obj2 = $null }
 Check ($ret -eq $false -and $null -ne $obj2 -and ([string]$obj2.error).StartsWith("Busy: the gantry is homing")) "(J) during the same wait a jog is still refused as busy: the homing wait's behaviour for other routes is unchanged"
 Check (@($script:journal | Where-Object { $_.kind -eq 'refusal' }).Count -eq 1) "(J) and that refusal is journaled once, as before"
 
+# (J-STOP) STOP first (F2). The checklist's read comes after every STOP that is pending in the wait: a STOP the second door accepted
+# (carried out at the top of Test-StopRequested, by the real Invoke-SentinelStopIfRequested), a STOP queued ahead of the read, and a STOP
+# taken from the listener (Take-OneCompletedRequest, before the branch). Each of the three ends the wait with the STOP (true), carries it
+# out once, reads no counter file and answers no GET. Deleting the second door's call, or moving the branch or the take after the read, fails
+# these checks. A STOP is counted by $script:stopCalls, not as a tripwire trip, because a STOP is what these cases expect.
+Clear-TestDir
+Set-TestMachineState $true "switch_home" $true @() @() "d-full"
+Write-TestJson $prodCountFile @{ route_test = @{ boards = 1; panels = 1; placements = 2 }; production = @{ boards = 0; panels = 0; placements = 0 } }
+$script:stopScenario = $true
+
+# (a) a STOP the second door accepted and the main thread has not carried out
+$script:useRealSentinel = $true
+$script:stopSync = @{ lock = (New-Object System.Object); requested = [long]1; handled = [long]0; pending = $null }
+$script:runCountReads = 0; $script:stopCalls = 0
+$ctxS1 = New-TestCtx 'GET' '/api/setup/status'
+$script:readyRest = New-Object System.Collections.ArrayList
+[void]$script:readyRest.Add($ctxS1)
+$retS1 = Test-StopRequested
+Check ($retS1 -eq $true -and $script:stopCalls -eq 1) "(J-STOP) a STOP the second door accepted is carried out first: the wait ends with the STOP (true), and it is carried out once (got $retS1, $($script:stopCalls))"
+Check ($script:runCountReads -eq 0) "(J-STOP) and no counter file is read before it (reads: $($script:runCountReads))"
+Check ($ctxS1.Response.OutputStream.Length -eq 0 -and $script:readyRest.Count -eq 1) "(J-STOP) the checklist's GET is not answered by that wait: it stays queued behind the STOP"
+$script:useRealSentinel = $false
+
+# (b) a STOP queued ahead of the checklist's GET
+$script:runCountReads = 0; $script:stopCalls = 0
+$ctxStop2 = New-TestCtx 'POST' '/api/stop'
+$ctxS2 = New-TestCtx 'GET' '/api/setup/status'
+$script:readyRest = New-Object System.Collections.ArrayList
+[void]$script:readyRest.Add($ctxStop2)
+[void]$script:readyRest.Add($ctxS2)
+$retS2 = Test-StopRequested
+Check ($retS2 -eq $true -and $script:stopCalls -eq 1 -and $script:runCountReads -eq 0) "(J-STOP) a STOP queued ahead of the checklist's GET is carried out first, with no counter read (got $retS2, stops $($script:stopCalls), reads $($script:runCountReads))"
+Check ($ctxS2.Response.OutputStream.Length -eq 0 -and $script:readyRest.Count -eq 1) "(J-STOP) the GET is not answered in that wait; it stays queued behind the STOP"
+
+# (c) a STOP at the listener, taken after the checklist's GET was queued: the take comes before the branch, so the STOP is served first
+$script:listenerCtx = New-TestCtx 'POST' '/api/stop'
+$script:listener = [pscustomobject]@{ IsListening = $true }
+$script:listener | Add-Member -MemberType ScriptMethod -Name BeginGetContext -Value { param($cb, $state) [pscustomobject]@{ IsCompleted = $true } }
+$script:listener | Add-Member -MemberType ScriptMethod -Name EndGetContext -Value { param($res) $script:listenerCtx }
+$script:pendingCtx = $null
+$script:runCountReads = 0; $script:stopCalls = 0
+$ctxS3 = New-TestCtx 'GET' '/api/setup/status'
+$script:readyRest = New-Object System.Collections.ArrayList
+[void]$script:readyRest.Add($ctxS3)
+$retS3 = Test-StopRequested
+Check ($retS3 -eq $true -and $script:stopCalls -eq 1 -and $script:runCountReads -eq 0) "(J-STOP) a STOP taken from the listener while the GET is queued is carried out before the GET is answered, with no counter read (got $retS3, stops $($script:stopCalls), reads $($script:runCountReads))"
+Check ($ctxS3.Response.OutputStream.Length -eq 0) "(J-STOP) the queued GET is not answered in that wait"
+$script:listener = [pscustomobject]@{ IsListening = $false }
+$script:pendingCtx = $null
+$script:readyRest = New-Object System.Collections.ArrayList
+$script:stopScenario = $false
+$script:stopSync = @{ lock = (New-Object System.Object); requested = [long]0; handled = [long]0; pending = $null }
+
+# (d) the read itself, with nothing pending, does read the counter file once: the tripwire is live, so the three cases above prove something
+$script:runCountReads = 0
+$ctxS4 = New-TestCtx 'GET' '/api/setup/status'
+$script:readyRest = New-Object System.Collections.ArrayList
+[void]$script:readyRest.Add($ctxS4)
+$retS4 = Test-StopRequested
+Check ($retS4 -eq $false -and $script:runCountReads -eq 1 -and $ctxS4.Response.OutputStream.Length -gt 0) "(J-STOP) with no STOP pending the GET is answered and the counter file is read once (so the reads counted above are real)"
+$script:readyRest = New-Object System.Collections.ArrayList
+
 # (K) the queue: a read-only GET of the checklist is not superseded by a STOP that arrives after it
 $ctxRead = New-TestCtx 'GET' '/api/setup/status'
 Check ((Test-IsReadOnlyRequest $ctxRead) -eq $true) "(K) the checklist is a read-only request in the queue's sense (a STOP does not supersede it)"
@@ -765,9 +883,9 @@ $ctl = @($ctl | Select-Object -Unique)
 $notOnPage = @($ctl | Where-Object { -not $pageText.Contains($_) })
 Check ($ctl.Count -ge 10 -and $notOnPage.Count -eq 0) "(I6) every control an action names is a label the page shows (named: $($ctl.Count); not on the page: $($notOnPage -join ' | '))"
 
-# The file names a stage may name are the ones the checklist reads and the page itself shows (four of them, and the counters file the page
-# writes): the operator needs them to find the file on disk. They are taken out before the scan, and every file name found must be one of
-# these. The units and labels allowed are mm, px, CAD, Home and CSV (the page's own «فایل CSV» label).
+# The file names a stage may name are the ones the checklist reads: four of them the page shows too, and the counters file it does not show
+# (F6; docs/SETUP-STATUS.md). The operator needs them to find the file on disk. They are taken out before the scan, and every file name
+# found must be one of these. The units and labels allowed are mm, px, CAD, Home and CSV (the page's own «فایل CSV» label).
 $fileNames = @('nozzle-calibration.json', 'feeders.json', 'cycle.json', 'job.json', 'production-counters.json')
 $allowedWords = @('Home', 'CAD', 'mm', 'px', 'CSV')
 $foreign = @()
@@ -785,6 +903,10 @@ foreach ($row in $allStageRows) {
 $foreignUniq = @($foreign | Select-Object -Unique)
 Check ($foreignUniq.Count -eq 0) "(I7) no English word in any title, detail or action, outside the file names and the units (found: $($foreignUniq -join '; '))"
 Check ($fileOdd.Count -eq 0) "(I7) every file name in a stage is one the checklist reads (odd: $(@($fileOdd | Select-Object -Unique) -join '; '))"
+# (F6) the four files the page shows are on the page; production-counters.json is not, and docs/SETUP-STATUS.md says so.
+$pageShows = @('nozzle-calibration.json', 'feeders.json', 'cycle.json', 'job.json')
+$pageMissing = @($pageShows | Where-Object { -not $pageText.Contains($_) })
+Check ($pageMissing.Count -eq 0 -and -not $pageText.Contains('production-counters.json')) "(F6) the four file names the page shows are on the page, and production-counters.json is not (missing from the page: $($pageMissing -join ', '))"
 $allText = (@($allStageRows | ForEach-Object { [string]$_.detail + " " + [string]$_.action }) -join " ")
 Check ($allText -notmatch 'ARM|switch|none|seed|imprint|vcal|cam_|top_link|wobble|ZMC|ZSE|این ریسک را بپذیرید|\(همهٔ') "(I7) none of the banned words or the repeated (همهٔ ۸۰ فیدر) parenthesis appears in any detail or action"
 

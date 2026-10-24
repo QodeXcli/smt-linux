@@ -11037,6 +11037,7 @@ function teachBoardOrigin() {
   if (hadOrigin) components.forEach(c => c.verified = false);
   clearFidResult('مبدأ برد عوض شد', true);
   logAction(`مبدأ برد ثبت شد: X=${boardOrigin.x} Y=${boardOrigin.y}` + (hadOrigin ? ' (تأییدهای قبلی پاک شد)' : ''));
+  setupRefresh();   // the checklist's board origin stage reads the origin just taken (against the datum in force)
   refreshPlacement();
 }
 

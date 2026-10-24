@@ -5449,13 +5449,18 @@ function Get-SetupStatus {
 
     # ===== run =====
 
-    # dry_run: at least one air run or route test since the counters were last zeroed (production-counters.json, route_test panels).
+    # dry_run: never done. The counters hold the route tests since their last zeroing (production-counters.json, route_test panels):
+    # partial when there is at least one, missing when there is none. The record route accepts a posted record with any counts of at least
+    # one, and the server does not yet check that a run was carried out, so a counted record is not proof of a run (docs/SETUP-STATUS.md,
+    # rule 12). The route test the page records is «شروع تست مسیر»; an air run that placed no part is refused by the counter writer.
     if ($runs.dry -gt 0) {
-        $dt = $runNote + (Format-SetupNum $runs.dry) + " اجرای هوا یا تست مسیر از آخرین صفر شدن شمارنده‌ها ثبت شده است."
-        $stages.Add((New-SetupStage "dry_run" "run" "اجرای آزمایشی بدون قطعه" "done" $dt "")) | Out-Null
+        $dt = $runNote + (Format-SetupNum $runs.dry) + " تست مسیر از آخرین صفر شدن شمارنده‌ها ثبت شده است. سرور هنوز بررسی نمی‌کند که این اجراها واقعاً انجام شده‌اند، پس این مرحله «انجام شد» نمی‌شود."
+        $ac = "برای «انجام شد» شدن این مرحله، سرور باید خودش یک اجرای آزمایشی را کامل و ثبت کرده باشد؛ این بررسی هنوز ساخته نشده است. «شروع تست مسیر (دوربین روی هر قطعه)» در زبانهٔ «⚡ اجرای خودکار» فقط تست مسیر را ثبت می‌کند."
+        $stages.Add((New-SetupStage "dry_run" "run" "اجرای آزمایشی بدون قطعه" "partial" $dt $ac)) | Out-Null
     } else {
-        $dt = $runNote + "از آخرین صفر شدن شمارنده‌ها هیچ اجرای هوا یا تست مسیری ثبت نشده است."
-        $stages.Add((New-SetupStage "dry_run" "run" "اجرای آزمایشی بدون قطعه" "missing" $dt "یک «حرکت هوایی (بدون برداشتن)» را در زبانهٔ «⚡ اجرای خودکار» بزنید.")) | Out-Null
+        $dt = $runNote + "از آخرین صفر شدن شمارنده‌ها هیچ تست مسیری ثبت نشده است. این مرحله فعلاً «انجام شد» نمی‌شود: سرور هنوز بررسی نمی‌کند که اجرای آزمایشی واقعاً انجام شده باشد."
+        $ac = "«شروع تست مسیر (دوربین روی هر قطعه)» را در زبانهٔ «⚡ اجرای خودکار» بزنید. برای «انجام شد» شدن این مرحله، سرور باید خودش یک اجرای آزمایشی را کامل و ثبت کرده باشد؛ این ثبت هنوز ساخته نشده است."
+        $stages.Add((New-SetupStage "dry_run" "run" "اجرای آزمایشی بدون قطعه" "missing" $dt $ac)) | Out-Null
     }
 
     # test_placement: never done, and never partial. The run count is the one the counters hold; the measurement after placement is not
@@ -7236,8 +7241,11 @@ function Test-StopRequested {
     # The startup checklist is a read: answered during a wait as a status poll is (Get-SetupStatusAnswer). It changes nothing and is not
     # journaled, as a status poll is not. It reads the small counter file and never production-log.jsonl, so a long log does not make the
     # answer slower; the time it takes is measured on pwsh 7 by scripts/test_setup_status.ps1 (section L), and is NOT measured on Windows
-    # PowerShell 5.1. A STOP is never refused here: it is taken above, before this read. This branch is the one stop-path change the
-    # checklist makes, and it is recorded in docs/SAFETY-RESIDUALS.md (2026-10-24). ⚠ Not a safety function.
+    # PowerShell 5.1. A STOP is never refused here: it is taken above, before this read. The order is pinned by section J of
+    # scripts/test_setup_status.ps1: a STOP the second door accepted (Invoke-SentinelStopIfRequested, at the top of this function), a
+    # STOP queued ahead of the read, and a STOP at the listener (Take-OneCompletedRequest) are each carried out with no counter read.
+    # This branch is the one stop-path change the checklist makes, and it is recorded in docs/SAFETY-RESIDUALS.md (2026-10-24).
+    # ⚠ Not a safety function.
     # ⚠ The standing residuals are unchanged, and this branch changes none of them (docs/SETUP-STATUS.md): the E-stop is single-channel
     # and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking
     # (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief.

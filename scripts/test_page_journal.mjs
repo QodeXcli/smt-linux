@@ -2294,9 +2294,12 @@ const mk = (dx, dy) => ({ dx_px: dx, dy_px: dy, r_px: 0 });
   const P = makePage();
   await P.boot();
   P.el('calibNozSelect').value = '3';
-  P.sandbox.__cam = async () => ({ json: async () => cam.replies.shift() || { detected: false } });
+  // The page's copy of the calibration table, with nozzle 3 measured before (an old phase of 40 that a new test must replace).
+  P.page("calibData = { offset_frame: 'nozzle_1', nozzles: { 3: { id: 3, letter: 'C', offset_x_mm: 1.5, wobble_um: null, runout_phase_deg: 40, wobble_phase_deg: 25, certified_0201: false, calibrated: true } } }");
+  // A fresh reading unless the test says otherwise: online, 100 ms old (the camera's own stale limit is 1.5 s).
+  P.sandbox.__cam = async () => ({ json: async () => ({ online: true, age_ms: 100, ...(cam.replies.shift() || { detected: false }) }) });
   P.page(`
-    rotateNozDeg = async () => {};
+    rotateNozDeg = async () => ({});
     var __origFetch = fetch;
     fetch = (u, o) => (String(u).startsWith('http://localhost:8082/') ? __cam(u) : __origFetch(u, o));
   `);
@@ -2315,8 +2318,14 @@ const mk = (dx, dy) => ({ dx_px: dx, dy_px: dy, r_px: 0 });
     done === 'returned' && w.length === 1 && b.outcome === 'done' && b.wobble_um === 14.1 && b.subject === 'nozzle:3' && b.label === 'نازل ۳'
       && b.t_ms === BASE_NOW && JSON.stringify(b.data.points.map(p => p.deg)) === '[0,90,180,270]' && b.data.seen === 4
       && b.data.certified_0201 === false && b.data.reason === '' && b.data.nozzle === 3, JSON.stringify(b));
-  report('...its verdict says the camera scale is not verified, and the page shows the same figure',
-    b.verdict === 'لنگی شفت: ' + P.page('faNum(14.1)') + ' µm (مقیاس دوربین تأیید نشده)' && P.el('wobbleResult').textContent === 'لنگی شفت: 14.1 µm');
+  // The four points are a circle of 10 um about the centre, with the 0-degree point on the +X axis: the phase is 0.0 (step 4).
+  report('...its verdict says the camera scale is not verified and gives the phase, and the page shows the same figures',
+    b.verdict === 'لنگی شفت: ' + P.page('faNum(14.1)') + ' µm (مقیاس دوربین تأیید نشده) · فاز: ' + P.page("faNum('0.0')") + '° (فریم تصویر دوربین تأیید نشده؛ ثبت‌شده، به چرخش اعمال نمی‌شود)'
+      && P.el('wobbleResult').textContent === 'لنگی شفت: 14.1 µm · فاز: 0.0° (فریم تصویر دوربین تأیید نشده؛ ثبت‌شده، به چرخش اعمال نمی‌شود)', JSON.stringify(b.verdict));
+  report('the phase is stored in the page\'s table copy next to the wobble, the old phase is replaced, and no other field is set',
+    P.page('calibData.nozzles[3].runout_phase_deg') === 0 && P.page('calibData.nozzles[3].wobble_um') === 14.1 && P.page('calibData.nozzles[3].certified_0201') === false
+      && P.page('calibData.nozzles[3].offset_x_mm') === 1.5 && P.page('calibData.nozzles[3].calibrated') === true && P.page('calibData.nozzles[3].letter') === 'C'
+      && P.page('calibData.nozzles[3].runout_phase_deg') !== 40 && P.page('calibData.nozzles[3].wobble_phase_deg') === 25);
   const f = await run([{ detected: true, dx_um: 10, dy_um: 0 }, { detected: false }, { detected: true, dx_um: -10, dy_um: 0 }, { detected: false }]);
   const wf = P.J.posts.filter(p => p.path === '/api/measurements' && p.body.kind === 'wobble').slice(1);
   const bf = wf.length === 1 ? wf[0].body : {};
@@ -2326,7 +2335,83 @@ const mk = (dx, dy) => ({ dx_px: dx, dy_px: dy, r_px: 0 });
     f === 'returned' && wf.length === 1 && bf.outcome === 'failed' && bf.data.points.length === 2 && bf.data.seen === 2 && bf.data.reason === 'points_missing'
       && bf.verdict === 'تست ناموفق: فقط ۲ از ۴ نقطه دیده شد'
       && !('wobble_um' in bf) && P.el('wobbleResult').textContent === 'تست ناموفق: فقط 2 از ۴ نقطه دیده شد', JSON.stringify(bf));
+  // A four-point test whose points show no runout (every point at one place): the phase is null, the page and the record say why, the figure is
+  // written as 0 µm, and the table copy holds null, not the old phase of 40.
+  const z = await run([{ detected: true, dx_um: 5, dy_um: 5 }, { detected: true, dx_um: 5, dy_um: 5 }, { detected: true, dx_um: 5, dy_um: 5 }, { detected: true, dx_um: 5, dy_um: 5 }]);
+  const wz = P.J.posts.filter(p => p.path === '/api/measurements' && p.body.kind === 'wobble').slice(2);
+  const bz = wz.length === 1 ? wz[0].body : {};
+  report('a four-point test with no runout gives no phase: the record says why, the page says why, and the table copy holds null',
+    z === 'returned' && wz.length === 1 && bz.outcome === 'done' && bz.wobble_um === 0 && bz.verdict.includes('· فاز: نامعلوم، لنگی کمتر از ۱ µm است')
+      && P.el('wobbleResult').textContent.startsWith('لنگی شفت: 0 µm · فاز: نامعلوم، ') && P.page('calibData.nozzles[3].runout_phase_deg') === null
+      && P.page('calibData.nozzles[3].wobble_phase_deg') === 25,
+    JSON.stringify(bz));
   report('no error from the wobble test', P.journalErrors().length === 0, P.journalErrors().map(String).join(' | '));
+}
+{
+  // The four-point test's own checks (production-cycle plan step 4): a reading is a point only when the camera is online and its offset is no older than
+  // 1.5 s; a refused turn stops the sequence and reads no camera; a refused return to zero records the test failed and stores nothing; and
+  // points that are not on one circle give no phase, and the record and the page say why.
+  const cam = { replies: [], calls: 0 };
+  const P = makePage();
+  await P.boot();
+  P.el('calibNozSelect').value = '3';
+  const seed = "calibData = { offset_frame: 'nozzle_1', nozzles: { 3: { id: 3, letter: 'C', offset_x_mm: 1.5, wobble_um: null, runout_phase_deg: 40, wobble_phase_deg: 25, certified_0201: false, calibrated: true } } }";
+  P.page(seed);
+  P.sandbox.__cam = async () => { cam.calls++; return { json: async () => ({ online: true, age_ms: 100, ...(cam.replies.shift() || { detected: false }) }) }; };
+  P.sandbox.__rots = [];
+  P.page(`
+    var __origFetch = fetch;
+    fetch = (u, o) => (String(u).startsWith('http://localhost:8082/') ? __cam(u) : __origFetch(u, o));
+  `);
+  const wobbles = () => P.J.posts.filter(p => p.path === '/api/measurements' && p.body.kind === 'wobble');
+  const runWith = async (rotation, replies) => {
+    P.page(seed);
+    P.sandbox.__rots = [];
+    cam.replies = replies.slice();
+    cam.calls = 0;
+    P.page(`rotateNozDeg = ${rotation}; __wob = null; run4PointRunoutTest().then(() => { __wob = 'returned'; }, e => { __wob = 'threw: ' + e; });`);
+    for (let i = 0; i < 200 && P.page('__wob') === null; i++) await P.advance(100);
+    await P.settle();
+    return P.page('__wob');
+  };
+  const four = [{ detected: true, dx_um: 10, dy_um: 0 }, { detected: true, dx_um: 0, dy_um: 10 },
+    { detected: true, dx_um: -10, dy_um: 0 }, { detected: true, dx_um: 0, dy_um: -10 }];
+  const before = wobbles().length;
+  const stale = await runWith('async (noz, deg) => { __rots.push(deg); return {}; }', [
+    { detected: true, dx_um: 10, dy_um: 0 },
+    { detected: true, dx_um: 0, dy_um: 10, age_ms: 2000 },
+    { detected: true, dx_um: -10, dy_um: 0 },
+    { detected: true, dx_um: 0, dy_um: -10, online: false }]);
+  const sb = wobbles().slice(before).map(p => p.body)[0] || {};
+  report('a stale reading (2 s old) and an offline reading are not points: the test fails with the two fresh points, and says how many readings were not fresh',
+    stale === 'returned' && sb.outcome === 'failed' && sb.data.reason === 'points_missing' && JSON.stringify(sb.data.points.map(p => p.deg)) === '[0,180]'
+      && sb.verdict === 'تست ناموفق: فقط ۲ از ۴ نقطه دیده شد (۲ عکس از دوربین تازه نبود)'
+      && P.el('wobbleResult').textContent === 'تست ناموفق: فقط 2 از ۴ نقطه دیده شد (2 عکس از دوربین تازه نبود)' && !('wobble_um' in sb)
+      && P.page('calibData.nozzles[3].runout_phase_deg') === 40, JSON.stringify(sb));
+  const refused = await runWith("async (noz, deg) => { __rots.push(deg); return deg === 90 ? { error: 'refused' } : {}; }", four);
+  const rb = wobbles().slice(before + 1).map(p => p.body)[0] || {};
+  report('a refused turn to 90 degrees ends the test: no camera read follows it, the record is aborted as rotation_refused, and nothing is stored',
+    refused === 'returned' && JSON.stringify(P.page('__rots')) === '[0,90]' && cam.calls === 1 && rb.outcome === 'aborted' && rb.data.reason === 'rotation_refused'
+      && rb.verdict.includes('چرخش نازل به ۹۰° رد شد') && !('wobble_um' in rb) && P.page('calibData.nozzles[3].runout_phase_deg') === 40
+      && P.page('calibData.nozzles[3].wobble_um') === null && P.el('btnRunoutTest').disabled === false, JSON.stringify(rb));
+  const back = await runWith("async (noz, deg) => { __rots.push(deg); return deg === 0 && __rots.length > 1 ? undefined : {}; }", four);
+  const bb = wobbles().slice(before + 2).map(p => p.body)[0] || {};
+  report('a return to zero that the server does not answer records the test failed, stores no wobble and no phase, and says so',
+    back === 'returned' && JSON.stringify(P.page('__rots')) === '[0,90,180,270,0]' && bb.outcome === 'failed' && bb.data.reason === 'rotation_refused'
+      && bb.verdict === 'تست ناموفق: برگشت نازل به صفر رد شد؛ هیچ مقداری ذخیره نشد.' && !('wobble_um' in bb)
+      && P.page('calibData.nozzles[3].runout_phase_deg') === 40 && P.el('wobbleResult').textContent === 'تست ناموفق: برگشت نازل به صفر رد شد - چیزی ذخیره نشد',
+    JSON.stringify(bb));
+  // Four points on an ellipse-like spread (radii 10 and 5 about their mean): the wobble is still written, but the phase is null and the
+  // reason says the points are not on one circle.
+  const off = await runWith('async (noz, deg) => ({})', [
+    { detected: true, dx_um: 10, dy_um: 0 }, { detected: true, dx_um: 0, dy_um: 5 },
+    { detected: true, dx_um: -10, dy_um: 0 }, { detected: true, dx_um: 0, dy_um: -5 }]);
+  const ob = wobbles().slice(before + 3).map(p => p.body)[0] || {};
+  report('four points off one circle: the wobble is written, the phase is null with the reason, and the table holds no phase',
+    off === 'returned' && ob.outcome === 'done' && ob.wobble_um === 11.2 && ob.verdict.includes('· فاز: نامعلوم، نقطه‌ها روی یک دایره حول محور نیستند')
+      && P.page('calibData.nozzles[3].runout_phase_deg') === null && P.el('wobbleResult').textContent.includes('فاز: نامعلوم، نقطه‌ها روی یک دایره'),
+    JSON.stringify(ob));
+  report('no error from the four-point checks', P.journalErrors().length === 0, P.journalErrors().map(String).join(' | '));
 }
 {
   // A STOP after the first point: the sequence ends at its next check, the nozzle is not turned on or back
@@ -2334,11 +2419,11 @@ const mk = (dx, dy) => ({ dx_px: dx, dy_px: dy, r_px: 0 });
   const P = makePage();
   await P.boot();
   P.el('calibNozSelect').value = '3';
-  const cam = { replies: [{ detected: true, dx_um: 10, dy_um: 0 }], calls: 0 };
-  P.sandbox.__cam = async () => { cam.calls++; return { json: async () => cam.replies.shift() || { detected: false } }; };
+  const cam = { replies: [{ detected: true, dx_um: 10, dy_um: 0, online: true, age_ms: 100 }], calls: 0 };
+  P.sandbox.__cam = async () => { cam.calls++; return { json: async () => cam.replies.shift() || { detected: false, online: true, age_ms: 100 } }; };
   P.sandbox.__rots = [];
   P.page(`
-    rotateNozDeg = async (noz, deg) => { __rots.push(deg); if (deg === 90) stopCount++; };
+    rotateNozDeg = async (noz, deg) => { __rots.push(deg); if (deg === 90) stopCount++; return {}; };
     var __origFetch = fetch;
     fetch = (u, o) => (String(u).startsWith('http://localhost:8082/') ? __cam(u) : __origFetch(u, o));
     __wob = null;
@@ -2361,10 +2446,10 @@ const mk = (dx, dy) => ({ dx_px: dx, dy_px: dy, r_px: 0 });
   await P.boot();
   P.el('calibNozSelect').value = '3';
   const cam = { calls: 0 };
-  P.sandbox.__cam = async () => { cam.calls++; P.page('stopCount++'); return { json: async () => ({ detected: true, dx_um: 10, dy_um: 0 }) }; };
+  P.sandbox.__cam = async () => { cam.calls++; P.page('stopCount++'); return { json: async () => ({ detected: true, dx_um: 10, dy_um: 0, online: true, age_ms: 100 }) }; };
   P.sandbox.__rots = [];
   P.page(`
-    rotateNozDeg = async (noz, deg) => { __rots.push(deg); };
+    rotateNozDeg = async (noz, deg) => { __rots.push(deg); return {}; };
     var __origFetch = fetch;
     fetch = (u, o) => (String(u).startsWith('http://localhost:8082/') ? __cam(u) : __origFetch(u, o));
     __wob = null;

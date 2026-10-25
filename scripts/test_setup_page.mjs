@@ -176,7 +176,8 @@ const fixture = {
     { id: 'head_z', group: 'start', title: 'Z هد ' + H, state: 'partial', detail: '6 از 8', action: 'ریست کنید' },
     { id: 'air_pressure', group: 'start', title: 'فشار', state: 'not_sensed', detail: 'هیچ حسگری نیست', action: '' },
     { id: 'top_link', group: 'nozzle', title: 'imprint', state: 'missing', detail: '"></b><script>x()</script>', action: 'imprint را انجام دهید & <i>' },
-    { id: 'nozzle_theta', group: 'nozzle', title: 'زیرو θ', state: 'not_built', detail: 'ساخته نشده', action: '' },
+    // The one not_built stage the server still sends (feeder_window); nozzle_theta is no longer not_built (step 4), so it is not modelled here.
+    { id: 'feeder_window', group: 'feeder', title: 'پنجرهٔ برداشت', state: 'not_built', detail: 'چک پنجرهٔ برداشت با دوربین هنوز ساخته نشده', action: '' },
     { id: 'weird', group: 'run', title: 'نامعلوم', state: 'surprise', detail: 'x', action: '' },
   ],
   summary: { total: 6 },

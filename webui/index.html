@@ -7653,7 +7653,12 @@ function onCalibNozzleChange() {
   const noz = document.getElementById('calibNozSelect').value;
   if (calibData && calibData.nozzles && calibData.nozzles[noz]) {
     const n = calibData.nozzles[noz];
-    document.getElementById('wobbleResult').textContent = (n.wobble_um == null) ? 'لنگی شفت: اندازه‌گیری نشده' : `لنگی شفت: ${n.wobble_um} µm`;
+    // The stored zero-theta phase (step 4, runout_phase_deg from the four-point test) is shown after the figure when it is a finite number,
+    // with the same caveat as the result line of a test: its frame is not verified and it is not applied. The B3 axis session's
+    // wobble_phase_deg is another quantity and is not shown here (docs/SETUP-STATUS.md, rule 15); nothing is said when there is none.
+    const phase = (typeof n.runout_phase_deg === 'number' && Number.isFinite(n.runout_phase_deg))
+      ? ' · ' + runoutPhaseWord({ phase_deg: n.runout_phase_deg, radius_um: null, reason: '' }, x => x) : '';
+    document.getElementById('wobbleResult').textContent = (n.wobble_um == null) ? 'لنگی شفت: اندازه‌گیری نشده' : `لنگی شفت: ${n.wobble_um} µm${phase}`;
   }
 }
 
@@ -7697,6 +7702,73 @@ async function autoCenterAiRun() {
   } catch(e) { console.warn(e); }
 }
 
+// The longest age, in ms, that a nozzle-centre reading may have and still be a point of the four-point test. It is the camera service's own
+// stale limit (FRESH_TIMEOUT_S = 1.5 s in camera_service.py: a frame older than that makes the camera stale).
+const NOZZLE_READ_MAX_AGE_MS = 1500;
+
+// The zero-theta phase of the nozzle tip (production-cycle plan step 4): the direction of the tip's offset from the R axis at R = 0, from the
+// four-point runout test's points {deg, dx, dy} at 0, 90, 180 and 270. RECORDED ONLY: nothing applies it to a rotation, and the rotation
+// commands are unchanged. Returns { phase_deg, radius_um, reason }; phase_deg is null, with the reason in Persian, when the points give none.
+// The axis A is the mean of the four points: points 90 degrees apart on a circle average to its centre. e0 is the 0-degree point minus A, the
+// tip's offset from the axis at R = 0, and phase_deg = atan2(e0y, e0x) in degrees, normalised to (-180, 180] and rounded to 0.1.
+// The order of the points does not matter (each is found by its angle), and neither does the scale: the camera's µm-per-pixel factor cancels
+// out of the direction.
+// ⚠ ASSUMPTION: 1 µm is the smallest offset that gives a direction. Below it the camera's noise decides the direction, so none is given.
+// The 1 µm is in the camera's reported µm, whose scale (MICRONS_PER_PIXEL in camera_service.py) is not verified on this machine, so the gate
+// is only as good as that scale; the direction itself does not depend on it.
+// ⚠ ASSUMPTION: the four points lie on one circle about the axis. Their radii about the axis must agree to within a quarter of their mean (a
+// coefficient of variation of 0.25); a larger spread gives no direction. The 0.25 is a choice, not a measured limit.
+// ⚠ NOT VERIFIED: the direction is in the frame of the dx and dy the camera service reports. How that frame sits against the R axis, and the
+// sign convention, are not checked on this machine. So the phase is a recorded reading, not a measured zero of R.
+// ⚠ NOT VERIFIED: the points are taken at the commanded angles 0, 90, 180 and 270, and a commanded angle is a true one only if the R scale is
+// right. That scale is 17.778 steps per degree, ASSUMED (6400 steps per 360°) and not measured. At a 10% scale error the points sit a few
+// degrees off their angles, which moves the axis and so the phase by a few degrees. docs/SETUP-STATUS.md rule 15 carries the same caveat.
+// It is stored as runout_phase_deg, never in wobble_phase_deg: that field is the B3 axis session's (vision_session.propose_offsets, through
+// apply-offsets), an angle in machine mm at the R of its first view. The two are different quantities (docs/SETUP-STATUS.md, rule 15).
+function runoutPhase(pts) {
+  const faDigits = s => String(s).replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[d]);
+  const none = reason => ({ phase_deg: null, radius_um: null, reason });
+  if (!Array.isArray(pts) || pts.length !== 4) {
+    return none('فقط ' + faDigits(Array.isArray(pts) ? pts.length : 0) + ' نقطه داریم؛ برای جهت لنگی باید ۴ نقطه در ۰، ۹۰، ۱۸۰ و ۲۷۰ درجه باشد.');
+  }
+  for (const p of pts) {
+    if (!p || !Number.isFinite(p.dx) || !Number.isFinite(p.dy)) return none('یکی از مختصات نقطه‌ها عدد معتبر نیست.');
+  }
+  const seen = new Set();
+  for (const p of pts) {
+    if (![0, 90, 180, 270].includes(p.deg) || seen.has(p.deg)) {
+      return none('زاویه‌های نقطه‌ها باید ۰، ۹۰، ۱۸۰ و ۲۷۰ درجه باشند، هر کدام فقط یک بار.');
+    }
+    seen.add(p.deg);
+  }
+  const ax = pts.reduce((s, p) => s + p.dx, 0) / 4;
+  const ay = pts.reduce((s, p) => s + p.dy, 0) / 4;
+  const zero = pts.find(p => p.deg === 0);
+  const ex = zero.dx - ax;
+  const ey = zero.dy - ay;
+  const radius_um = Math.hypot(ex, ey);
+  // ASSUMPTION (see above): 1 µm is the smallest runout that is given a direction. It is a camera µm, on an unverified scale.
+  if (radius_um < 1) return { phase_deg: null, radius_um, reason: 'لنگی کمتر از ۱ µm است (این حد یک فرض است و µm دوربین مقیاس تأیید نشده دارد)؛ جهت آن از این چهار نقطه معلوم نیست.' };
+  // ASSUMPTION (see above): the four points lie on one circle about the axis. The radii about the axis must agree to within a quarter of their
+  // mean; a larger spread means the points are not on one circle, and then no direction is given. rMean is above zero, since the 0-degree point
+  // is at least 1 µm from the axis.
+  const rs = pts.map(p => Math.hypot(p.dx - ax, p.dy - ay));
+  const rMean = rs.reduce((s, r) => s + r, 0) / 4;
+  const rSd = Math.sqrt(rs.reduce((s, r) => s + (r - rMean) * (r - rMean), 0) / 4);
+  if (rSd / rMean > 0.25) return { phase_deg: null, radius_um, reason: 'نقطه‌ها روی یک دایره حول محور نیستند (پراکندگی شعاع بیش از ۲۵٪ میانگین است؛ این حد یک فرض است)؛ جهت لنگی از این چهار نقطه معلوم نیست.' };
+  let deg = Math.round(Math.atan2(ey, ex) * 180 / Math.PI * 10) / 10;
+  if (deg <= -180) deg += 360;
+  if (deg > 180) deg -= 360;
+  return { phase_deg: deg, radius_um, reason: '' };
+}
+
+// The phase as one line of page text: the figure, or why there is none. fmt writes the figure (Latin digits for the wobble line, Persian
+// digits for the journal verdict, as each already writes its wobble figure).
+function runoutPhaseWord(ph, fmt) {
+  if (ph.phase_deg === null) return 'فاز: نامعلوم، ' + ph.reason;
+  return 'فاز: ' + fmt(ph.phase_deg.toFixed(1)) + '° (فریم تصویر دوربین تأیید نشده؛ ثبت‌شده، به چرخش اعمال نمی‌شود)';
+}
+
 // ⚠ A STOP or Disarm ends the wobble sequence: after it no further nozzle rotation, camera read or return to
 // zero is asked for, and the test is recorded aborted (reason stop_during_test). The sequence is the page's own,
 // not a safety function. The standing residuals are unchanged: a single-channel E-stop that needs a person; no
@@ -7714,6 +7786,8 @@ async function run4PointRunoutTestRun() {
 
   const angles = [0, 90, 180, 270];
   const pts = [];
+  let notFresh = 0;      // readings that were not online and fresh, or did not arrive: they are not points
+  let refusedAt = null;  // the first rotation the server refused, if any
   const wobT = Date.now();   // the wobble record's time: when the test started
   const base = { t_ms: wobT, label: 'نازل ' + faNum(noz), subject: 'nozzle:' + noz, nozzle: noz, points: pts };
   const stops = stopCount;
@@ -7723,13 +7797,20 @@ async function run4PointRunoutTestRun() {
   try {
     for (let a of angles) {
       if (stoppedSince(stops)) break;
-      await rotateNozDeg(noz, a);
+      // A refused turn, or one that did not reach the server, leaves the nozzle at its last accepted angle: no camera read follows it.
+      const turn = await rotateNozDeg(noz, a);
+      if (!turn || turn.error) { refusedAt = a; break; }
       await new Promise(r => setTimeout(r, 600));
       if (stoppedSince(stops)) break;
       try {
         const r = await (await fetch('http://localhost:8082/api/vision/nozzle-center')).json();
-        if (r.detected) pts.push({ deg: a, dx: r.dx_um, dy: r.dy_um });
-      } catch(e) {}
+        // A reading is a point only when the camera is online and the offset is no older than the camera service's own stale limit.
+        if (r.online === true && typeof r.age_ms === 'number' && r.age_ms <= NOZZLE_READ_MAX_AGE_MS) {
+          if (r.detected && Number.isFinite(r.dx_um) && Number.isFinite(r.dy_um)) pts.push({ deg: a, dx: r.dx_um, dy: r.dy_um });
+        } else {
+          notFresh++;
+        }
+      } catch(e) { notFresh++; }
     }
     if (stoppedSince(stops)) {
       rec = Object.assign({}, base, { outcome: 'aborted', wobble: undefined, reason: 'stop_during_test', verdict: WOBBLE_STOPPED });
@@ -7737,17 +7818,33 @@ async function run4PointRunoutTestRun() {
       logAction(`تست لنگی نازل ${noz} با STOP متوقف شد؛ نازل به صفر برنگشت و لنگی محاسبه نشد.`);
       return;
     }
-    await rotateNozDeg(noz, 0);
+    if (refusedAt !== null) {
+      rec = Object.assign({}, base, { outcome: 'aborted', wobble: undefined, reason: 'rotation_refused',
+        verdict: 'تست متوقف شد: چرخش نازل به ' + faNum(refusedAt) + '° رد شد؛ از آن نقطه عکسی خوانده نشد و چیزی ذخیره نشد.' });
+      document.getElementById('wobbleResult').textContent = `تست متوقف شد: چرخش نازل به ${refusedAt}° رد شد - چیزی ذخیره نشد`;
+      logAction(`تست لنگی نازل ${noz} متوقف شد: چرخش به ${refusedAt}° رد شد؛ نازل در آخرین زاویهٔ پذیرفته‌شده مانده و چیزی ذخیره نشد.`);
+      return;
+    }
+    const back = await rotateNozDeg(noz, 0);
+    if (!back || back.error) {
+      rec = Object.assign({}, base, { outcome: 'failed', wobble: undefined, reason: 'rotation_refused',
+        verdict: 'تست ناموفق: برگشت نازل به صفر رد شد؛ هیچ مقداری ذخیره نشد.' });
+      document.getElementById('wobbleResult').textContent = 'تست ناموفق: برگشت نازل به صفر رد شد - چیزی ذخیره نشد';
+      logAction(`تست لنگی نازل ${noz} ناموفق بود: برگشت به صفر رد شد؛ چیزی ذخیره نشد.`);
+      return;
+    }
 
     if (pts.length < 4) {
-      document.getElementById('wobbleResult').textContent = `تست ناموفق: فقط ${pts.length} از ۴ نقطه دیده شد`;
+      // The count of readings that were not fresh is said too, so a stale camera is not read as a nozzle that was not seen.
+      const staleNote = notFresh ? ' (' + faNum(notFresh) + ' عکس از دوربین تازه نبود)' : '';
+      document.getElementById('wobbleResult').textContent = `تست ناموفق: فقط ${pts.length} از ۴ نقطه دیده شد` + (notFresh ? ` (${notFresh} عکس از دوربین تازه نبود)` : '');
       logAction(`تست لنگی نازل ${noz} ناموفق بود (${pts.length}/4 نقطه) - چیزی ذخیره نشد.`);
       // The journal keeps the failed test too, with the points that were seen. ⚠ Standing residuals, unchanged:
       // a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no
       // controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards
       // acknowledge nothing; the effect of 106r on a Z lift is unproven.
       rec = Object.assign({}, base, { outcome: 'failed', wobble: undefined, reason: 'points_missing',
-        verdict: 'تست ناموفق: فقط ' + faNum(pts.length) + ' از ۴ نقطه دیده شد' });
+        verdict: 'تست ناموفق: فقط ' + faNum(pts.length) + ' از ۴ نقطه دیده شد' + staleNote });
       return;
     }
     let wobble_um = null;
@@ -7758,13 +7855,17 @@ async function run4PointRunoutTestRun() {
       const spanY = Math.max(...ys) - Math.min(...ys);
       wobble_um = Math.round((Math.sqrt(spanX*spanX + spanY*spanY) / 2.0) * 10) / 10;
     }
+    // The zero-theta phase (step 4) from the same four points: recorded next to the wobble, never applied to a rotation.
+    const ph = runoutPhase(pts);
     rec = Object.assign({}, base, { outcome: 'done', wobble: wobble_um, reason: '',
-      verdict: 'لنگی شفت: ' + faNum(wobble_um) + ' µm (مقیاس دوربین تأیید نشده)' });
-    document.getElementById('wobbleResult').textContent = `لنگی شفت: ${wobble_um} µm`;
-    logAction(`تست لنگی نازل ${noz} با موفقیت انجام شد: لنگی شعاعی = ${wobble_um} µm (مقیاس دوربین تأیید نشده)`);
+      verdict: 'لنگی شفت: ' + faNum(wobble_um) + ' µm (مقیاس دوربین تأیید نشده) · ' + runoutPhaseWord(ph, faNum) });
+    document.getElementById('wobbleResult').textContent = `لنگی شفت: ${wobble_um} µm · ${runoutPhaseWord(ph, x => x)}`;
+    logAction(`تست لنگی نازل ${noz} با موفقیت انجام شد: لنگی شعاعی = ${wobble_um} µm (مقیاس دوربین تأیید نشده) · ${runoutPhaseWord(ph, x => x)}`);
 
     if (calibData && calibData.nozzles && calibData.nozzles[noz]) {
       calibData.nozzles[noz].wobble_um = wobble_um;
+      // The phase is null when these points give no direction: the table then shows that, not an old figure.
+      calibData.nozzles[noz].runout_phase_deg = ph.phase_deg;
       // Not "certified": MICRONS_PER_PIXEL in camera_service.py is an unverified approximation.
       calibData.nozzles[noz].certified_0201 = false;
       renderCalibTable(calibData);
@@ -7784,6 +7885,8 @@ async function loadCalibrationData() {
     if (res && res.error) { showToast(translateRefusal(res.error)); return; }
     calibData = res;
     renderCalibTable(res);
+    // The result line shows the stored file's figures for the selected nozzle, not whatever a test wrote before the reload.
+    onCalibNozzleChange();
   } catch(e) {}
 }
 
@@ -7797,6 +7900,8 @@ function renderCalibTable(data) {
     const lettr = n.letter || NOZZLE_LETTERS[i];
     const isCert = !!n.certified_0201;
     const wob = (n.wobble_um == null) ? '—' : (+n.wobble_um).toFixed(1);
+    // The zero-theta phase (step 4): shown only when it is a finite number. A missing one is «—», not 0 (it was 0 before, which read as a measured zero).
+    const phs = (typeof n.runout_phase_deg === 'number' && Number.isFinite(n.runout_phase_deg)) ? (n.runout_phase_deg.toFixed(1) + '°') : '—';
     const ox = (+n.offset_x_mm || 0).toFixed(3);
     const oy = (+n.offset_y_mm || 0).toFixed(3);
     
@@ -7808,7 +7913,7 @@ function renderCalibTable(data) {
         <td class="mono">${ox}</td>
         <td class="mono">${oy}</td>
         <td class="mono" style="color:${wob < 15 ? 'var(--ok)' : 'var(--warn)'}">${wob}</td>
-        <td class="mono">${esc(n.wobble_phase_deg || 0)}°</td>
+        <td class="mono">${phs}</td>
         <td class="mono">${esc(n.focus_z_steps || 600)}</td>
         <td>
           <span class="tag ${isCert ? 'ok' : 'warn'}">
@@ -7851,6 +7956,12 @@ async function saveCurrentCalibration() {
   const nz = c.nozzles[noz];
   const now = new Date().toISOString().slice(0, 16);
   if (calibData && calibData.nozzles && calibData.nozzles[noz] && calibData.nozzles[noz].wobble_um != null) nz.wobble_um = calibData.nozzles[noz].wobble_um;
+  // The zero-theta phase of the last four-point test (step 4) travels with the wobble, for THIS nozzle only: this button saves the selected
+  // nozzle and refuses unless it is the one on the bottom camera, and the table is reloaded after the save, so a phase held on the page for
+  // another nozzle is not kept by it (docs/SAFETY-RESIDUALS.md, 2026-10-25). It is copied even when null: a test that found no direction must
+  // clear the old one, or the file would keep a phase that belongs to an earlier measurement. A stale page can also clear a newer phase in
+  // the file, the same way (the same entry).
+  if (calibData && calibData.nozzles && calibData.nozzles[noz] && calibData.nozzles[noz].runout_phase_deg !== undefined) nz.runout_phase_deg = calibData.nozzles[noz].runout_phase_deg;
   let said;
   if (noz === 1) {
     const nx = +(+s.x).toFixed(3), ny = +(+s.y).toFixed(3);
@@ -7931,8 +8042,10 @@ function trimNozzleSelects() {
   });
 }
 
+// The server's answer to a rotation: the machine state on success, { error } when the server refused the turn (api() has toasted that), or
+// undefined when the request did not reach the server. The four-point test reads it, and stops on anything but the state.
 async function rotateNozDeg(noz, deg) {
-  await api(`/api/nozzle/rotate-deg?nozzle=${noz}&deg=${deg}`);
+  return await api(`/api/nozzle/rotate-deg?nozzle=${noz}&deg=${deg}`);
 }
 
 async function zeroNozRot(noz) {

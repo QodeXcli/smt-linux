@@ -40,6 +40,8 @@
 #   (K) the route is a read in the queue's terms (a GET that a STOP does not supersede), and the route clause is in the main loop once;
 #   (L) the checklist does not read production-log.jsonl (no function it runs refers to $prodLogFile; a locked-out log with 20 000
 #       records does not change its answer), and it answers in under one second with that log present;
+#   (T) zero theta (production-cycle plan step 4): missing with no phase, partial with some, and never done, even with every fitted nozzle's
+#       phase recorded and every other stage done; a phase counts only as a finite number within 360, on a fitted nozzle;
 #   (O) tripwires: no ZMC command, no UDP frame, no gantry move and no datum set was made by any scenario (each sender counts its calls).
 #
 # WARNING None of this is a safety function, and a green run is not a machine check. The checklist states what the files and the server's
@@ -343,11 +345,11 @@ Check ($m.board_origin.state -eq 'missing' -and $m.board_origin.action -match '�
 Check ($m.fiducials.state -eq 'missing' -and $m.fiducials.detail -match '^اختیاری') "(B) no job: fiducials is missing and says it is optional"
 Check ($m.dry_run.state -eq 'missing' -and $m.test_placement.state -eq 'missing' -and $m.first_run.state -eq 'missing') "(B) no counters and no first run: dry run missing, test placement missing, first run missing"
 Check ($m.air_pressure.state -eq 'not_sensed' -and $m.vacuum.state -eq 'not_sensed') "(B) air pressure and vacuum are not sensed"
-Check ($m.nozzle_theta.state -eq 'not_built' -and $m.feeder_pitch.state -eq 'missing' -and $m.feeder_window.state -eq 'not_built') "(B) zero theta and feeder window are not built, and feeder pitch is missing: no pitch test is recorded on an empty machine"
+Check ($m.nozzle_theta.state -eq 'missing' -and $m.feeder_pitch.state -eq 'missing' -and $m.feeder_window.state -eq 'not_built') "(B) zero theta is missing (no phase recorded), feeder window is not built, and feeder pitch is missing: no pitch test is recorded on an empty machine"
 Check ($m.nozzle_runout.state -eq 'partial' -and $m.nozzle_runout.detail -match 'جدول کالیبراسیون') "(B) the runout test is partial, and its detail says the result is kept in the calibration file and not judged here"
 Check ($m.air_pressure.detail -eq "سرور حسگر فشار هوا را نمی‌خواند؛ فشار را روی منبع با دست بخوانید." -and $m.vacuum.detail.StartsWith("حسگر خلأ نازل‌ها: سرور این حسگر را نمی‌خواند؛ وجود خلأ فقط فرمان است، نه خوانش.")) "(I5) the air and vacuum details say the server does not read the sensor (no claim about the wiring)"
 Check ($m.vacuum.detail -match 'هیچ خلأی فرمان داده نشده') "(I5) with no vacuum commanded the vacuum detail says so as a belief"
-Check ($m.nozzle_theta.detail -eq "زیرو θ هنوز ساخته نشده؛ چرخش‌ها از صفر فرض می‌شوند." -and $m.feeder_pitch.detail -match 'آزمون گام نوار را گذرانده‌اند' -and $m.feeder_pitch.detail -notmatch 'هنوز ساخته نشده' -and $m.feeder_window.detail -eq "چک پنجرهٔ برداشت با دوربین هنوز ساخته نشده") "(B) the not-built details are the ones the spec gives"
+Check ($m.nozzle_theta.detail -eq "۰ از ۸ نازل زاویهٔ زیرو ثبت‌شده دارند، از آزمون لنگی ۴ نقطه‌ای (جهت انحراف نوک از محور چرخش در R = ۰، در فریم تصویر دوربین). به چرخش‌ها اعمال نمی‌شود، با محور R سنجیده نشده، و علامتش روی دستگاه تأیید نشده است. چرخش‌ها هنوز از صفر شروع می‌شوند، پس این مرحله «انجام شد» نمی‌شود." -and $m.nozzle_theta.action -eq "در زبانهٔ «🔬 کالیبره نازل»، برای هر نازل جداگانه: «کالیبره» را بزنید، آزمون لنگی ۴ نقطه‌ای را اجرا کنید، نوک را با جوگ وسط تصویر بیاورید و با «💾 تایید و ذخیره کالیبراسیون» ذخیره کنید. ذخیرهٔ نازل ۲ تا ۸ فقط آفست همان نازل را از موقعیت فعلی گانتری می‌نویسد. ذخیرهٔ نازل ۱ مرکز دوربین پایین را جابه‌جا می‌کند و هیچ آفستی ثبت نمی‌کند." -and $m.feeder_pitch.detail -match 'آزمون گام نوار را گذرانده‌اند' -and $m.feeder_pitch.detail -notmatch 'هنوز ساخته نشده' -and $m.feeder_window.detail -eq "چک پنجرهٔ برداشت با دوربین هنوز ساخته نشده") "(B) the zero-theta detail and action are the ones the step gives; the feeder details are the ones the spec gives"
 Check ($m.test_placement.state -eq 'missing' -and $m.test_placement.detail -match 'کاری ذخیره نشده است' -and $m.test_placement.action -match '«📐 برد و چیدمان»') "(I8) with no job saved, test placement is missing, says so, and names the board page to save one"
 
 $sum = Get-SetupSummary $stages
@@ -391,7 +393,7 @@ Check ($m.test_placement.state -eq 'missing' -and $m.test_placement.detail -matc
 Check ($m.first_run.state -eq 'done') "(C) first runs of all three modes make first run done"
 Check ($m.air_pressure.state -eq 'not_sensed' -and $m.vacuum.state -eq 'not_sensed') "(C) the two sensors that are not wired stay not sensed, even on a full machine"
 $sum = Get-SetupSummary $stages
-Check ($sum.done -eq 11 -and $sum.partial -eq 4 -and $sum.missing -eq 2 -and $sum.not_built -eq 2 -and $sum.not_sensed -eq 2) "(C) full machine counts: 11 done, 4 partial (head Z, runout, feeder depth and dry run: no ledger line, so partial), 2 not built (theta, window), 2 missing (feeder pitch: no pitch test recorded; test placement: no measurement yet), 2 not sensed (got done $($sum.done), partial $($sum.partial), missing $($sum.missing), not built $($sum.not_built), not sensed $($sum.not_sensed))"
+Check ($sum.done -eq 11 -and $sum.partial -eq 4 -and $sum.missing -eq 3 -and $sum.not_built -eq 1 -and $sum.not_sensed -eq 2) "(C) full machine counts: 11 done, 4 partial (head Z, runout, feeder depth and dry run: no ledger line, so partial), 1 not built (window), 3 missing (zero theta: no phase recorded; feeder pitch: no pitch test recorded; test placement: no measurement yet), 2 not sensed (got done $($sum.done), partial $($sum.partial), missing $($sum.missing), not built $($sum.not_built), not sensed $($sum.not_sensed))"
 
 # (C2) the checklist reads a measurement written for the saved job, through the same file the route writes: every part within the limits is
 # done; a part outside them is partial and the detail names it; a measurement of an earlier job is partial, even when its points still match.
@@ -410,6 +412,62 @@ Write-TestJson $testPlacementFile ([ordered]@{ version = 1; at = '2026-10-24T10:
 $mTp = Get-StageMap (Get-SetupStatus)
 Check ($mTp.test_placement.state -eq 'partial' -and $mTp.test_placement.detail -match 'تغییر کرده') "(C2) a measurement of an earlier job: partial, even with its points in the limits, and the detail says the job changed"
 Remove-Item -LiteralPath $testPlacementFile -Force
+
+# ======================================================================================================================
+# (T) the zero-theta phase (production-cycle plan step 4): missing when no fitted nozzle has a runout phase, partial when some do, and never done,
+# even when every fitted nozzle has one and every other stage is done. A phase counts only as a finite number within 360, on a fitted nozzle
+# (1 to 8 here; nozzle 9 is in the file but is not fitted). The B3 axis angle (wobble_phase_deg) is another quantity: it never counts, and a file
+# that holds only B3 angles is missing, with a detail that says they are not counted.
+Clear-TestDir
+$homingCfg.method = "switch"
+Set-TestMachineState $true "switch_home" $true @() @() "d-theta"
+Set-TestCameras $true $true
+$headCfg.nozzle_count = 8
+$calT = New-MeasuredCalibration 8 $true
+$calT.nozzles["2"]["wobble_phase_deg"] = 33.0
+Write-TestJson $calibFile $calT
+$m = Get-StageMap (Get-SetupStatus)
+Record-Seen $m
+Check ($m.nozzle_theta.state -eq 'missing' -and $m.nozzle_theta.detail.StartsWith("۰ از ۸ نازل") -and $m.nozzle_theta.detail -match '۱ نازل مقدار فاز از' -and $m.nozzle_theta.detail -match 'شمرده نمی') "(T) a B3 angle alone (wobble_phase_deg on nozzle 2) does not count: zero theta is missing, the detail counts 0 of 8 and says the one B3 angle is not counted"
+$calT = New-MeasuredCalibration 8 $true
+Write-TestJson $calibFile $calT
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.nozzle_theta.state -eq 'missing' -and $m.nozzle_theta.detail.StartsWith("۰ از ۸ نازل") -and $m.nozzle_theta.detail -notmatch 'B3') "(T) a calibration with no phase on any nozzle: zero theta is missing, the detail counts 0 of 8, and there is no B3 note"
+$calT.nozzles["9"]["runout_phase_deg"] = 40.0
+Write-TestJson $calibFile $calT
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.nozzle_theta.state -eq 'missing') "(T) a runout phase on nozzle 9, which is not fitted (8 fitted), does not count: missing"
+$calT.nozzles["1"]["runout_phase_deg"] = 500.0
+Write-TestJson $calibFile $calT
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.nozzle_theta.state -eq 'missing') "(T) a runout phase beyond 360 does not count: missing"
+$calT.nozzles["1"]["runout_phase_deg"] = -170.0
+$calT.nozzles["2"]["runout_phase_deg"] = $null
+Write-TestJson $calibFile $calT
+$m = Get-StageMap (Get-SetupStatus)
+Check ($m.nozzle_theta.state -eq 'partial' -and $m.nozzle_theta.detail.StartsWith("۱ از ۸ نازل")) "(T) one nozzle with a runout phase (-170) gives partial, and the detail counts 1 of 8; a null phase on nozzle 2 does not count"
+for ($n = 2; $n -le 8; $n++) { $calT.nozzles["$n"]["runout_phase_deg"] = [double](($n * 45) - 180) }
+Write-TestJson $calibFile $calT
+$m = Get-StageMap (Get-SetupStatus)
+Record-Seen $m
+Check ($m.nozzle_theta.state -eq 'partial' -and $m.nozzle_theta.state -ne 'done' -and $m.nozzle_theta.detail.StartsWith("۸ از ۸ نازل")) "(T) every fitted nozzle has a runout phase, and zero theta is still partial, never done"
+
+# The same on a full machine, where every other stage that can be done is done: zero theta is still partial.
+Clear-TestDir
+Set-TestMachineState $true "switch_home" $true @() @() "d-theta-full"
+Set-TestCameras $true $true
+$homingCfg.method = "switch"
+$calF = New-MeasuredCalibration 8 $true
+for ($n = 1; $n -le 8; $n++) { $calF.nozzles["$n"]["runout_phase_deg"] = [double](($n * 45) - 180) }
+Write-TestJson $calibFile $calF
+Write-TestJson $feedersFile (New-TestFeeders 80 80)
+Write-TestJson $cycleFile (New-TestCycle $true $true $true)
+Write-TestJson $jobFile (New-TestJob $true 2 @() "d-theta-full")
+[void](Add-TestRun 'route_test' 'pick_to_reject' 1 2)
+[void](Add-TestRun 'production' 'production' 1 4)
+$m = Get-StageMap (Get-SetupStatus)
+Record-Seen $m
+Check ($m.nozzle_theta.state -eq 'partial' -and $m.datum.state -eq 'done' -and $m.nozzle_offsets.state -eq 'done') "(T) on a full machine with a runout phase on all 8 fitted nozzles, zero theta is partial while the datum and the offsets are done: it is never done"
 
 # ======================================================================================================================
 # (B1) the datum: done only when set by the home sensors (exactly switch_home) with the switch method; any other source is partial, and its

@@ -13,7 +13,8 @@ which start-up steps the server can see as done, and which it cannot see at all.
   browser's clock) is shown under the list. **Known staleness:** the card is not read again after a calibration
   save or after a run ends, so it shows its last read until one of the reads above or «به‌روزرسانی» is made.
 - Tests: `scripts/test_setup_status.ps1` (the server's own functions, the route and the homing-wait branch),
-  `scripts/test_setup_page.mjs` (the card), and `scripts/test_run_busy_allowlist.ps1`,
+  `scripts/test_setup_page.mjs` (the card), `scripts/test_calibration_file.ps1` (the phase the save route accepts or
+  refuses), `scripts/test_runout_phase.mjs` (the phase the runout test computes), and `scripts/test_run_busy_allowlist.ps1`,
   `scripts/test_production_counters.ps1` and `scripts/test_run_page.mjs`, which the route goes through. The air-run
   ledger's one writer and its one reader are checked in `scripts/test_cycle_sim.ps1` (section 13) and
   `scripts/test_setup_status.ps1`.
@@ -73,7 +74,7 @@ Seeds never count as done. A calibration file that holds only the factory seed (
 | 8 | `nozzle_offsets` | nozzle | Count of fitted nozzles (1 to 8) with a measured offset: `calibrated` is `true`, the offsets are finite, and the source does not start with `factory`. Count rule. |
 | 9 | `nozzle_focus` | nozzle | `missing` when no nozzle is calibrated (the detail names the placeholder 600). Otherwise a count of the calibrated nozzles whose focus is a real value (not 600). A focus on an uncalibrated nozzle does not count. Count rule. |
 | 10 | `nozzle_runout` | nozzle | Always `partial`. The wobble value is stored in the calibration file (`wobble_um`) when the table is saved, but the checklist does not judge it. |
-| 11 | `nozzle_theta` | nozzle | **not_built.** Zero theta is not written yet. |
+| 11 | `nozzle_theta` | nozzle | **Never done (step 4).** Count of fitted nozzles (1 to `nozzle_count`, 8) whose `runout_phase_deg` is a finite number within 360 (the bound the save route applies). `missing` when none has one, `partial` when some do, and never `done`, even when every fitted nozzle has one. `runout_phase_deg` is written by the calibration page's four-point test (a convention: the save route checks the value and its bound, not its source). It is the direction of the nozzle tip's offset from the R axis at R = 0, in the camera image frame. The B3 axis session writes a different angle to `wobble_phase_deg` (machine mm, at the R of its first view); it is never counted, and the detail says how many such values the file holds. It is recorded only: nothing applies it to a rotation, its sign and its frame against the R axis are not verified on this machine, the R scale behind the four angles is assumed, and rotations still start from zero. The action names the calibration tab («🔬 کالیبره نازل») and asks, for each nozzle in turn, for the four-point test and the save. A save of nozzle 2 to 8 writes that nozzle's phase and offset; a save of nozzle 1 moves the bottom-camera centre and sets no offset. |
 | 12 | `feeders_taught` | feeder | Count of the required feeders with a taught X and Y. Required: the feeders the saved job names, or all 80 when the job names none. Count rule. |
 | 13 | `feeder_depth` | feeder | **Never done (B6).** `partial` when at least one required feeder has a pick depth above 0 and no more than 50 mm (0 < depth ≤ 50); `missing` when none has. The depth is recorded from the commanded head height, a belief as head Z is, so the stage is capped at `partial` whatever the count. The detail says the depth comes from the believed head height. |
 | 14 | `feeder_kind` | feeder | Count of the required feeders whose kind is `pneumatic`. Count rule. |
@@ -88,7 +89,10 @@ Seeds never count as done. A calibration file that holds only the factory seed (
 ## What the files are, and what the route reads
 
 - `nozzle-calibration.json`: nozzle records (`calibrated`, `offset_source`, offsets, `focus_z_steps`,
-  `wobble_um`) and the `top_link`.
+  `wobble_um`, `wobble_phase_deg`, `runout_phase_deg`) and the `top_link`. `runout_phase_deg` is written by the four-point
+  runout test; `wobble_phase_deg` is the B3 axis session's angle, written through apply-offsets (two keys, two quantities:
+  see rule 15). The save route keeps both (a finite number within 360, or absent or null); the checklist counts only
+  `runout_phase_deg`, in `nozzle_theta`.
 - `feeders.json`: `feeders` keyed by number (`x_mm`, `y_mm`, `pick_depth_mm`, `kind`).
 - `cycle.json`: `first_run_done` for the three modes.
 - `job.json`: the job the page saved (`board_origin` with its `datum_id`, `fiducials.marks`,
@@ -127,8 +131,8 @@ page never shows it). The test checks both facts.
 
 ## Not built (state `not_built`)
 
-- Zero theta (`nozzle_theta`).
-- Feeder pick-window camera check (`feeder_window`).
+- Feeder pick-window camera check (`feeder_window`). Zero theta is no longer here: from step 4 it is recorded (`nozzle_theta`,
+  rule 15), from the four-point runout test. The B3 axis session's angle is not counted.
 
 ## Where the rules differ from the first spec, and why
 
@@ -174,6 +178,32 @@ page never shows it). The test checks both facts.
 14. **The board origin reads the saved job, not the page** (F5). The origin is read from the saved job file (`job.json`), and its datum id is compared with the datum the server holds now (`$machineState.datum_id`). An origin taken
     on the page does not reach the server until the job is saved, so the stage cannot see it before then. The card is
     still read after the teach, and its detail says the origin shown is the one saved in the job file.
+15. **The zero-theta phase is recorded, never applied, and never done** (step 4). The four-point runout test
+    (`run4PointRunoutTestRun` in the calibration tab) takes the nozzle tip's offset from the R axis at R = 0 from its
+    four points, as a direction (`runoutPhase`: the 0-degree point minus the mean of the four, its angle in (-180, 180]
+    to 0.1°). A radius below 1 µm gives no direction (an assumption, stated in the page). The phase is kept as
+    `runout_phase_deg` next to `wobble_um`, and the checklist counts it. It is in the camera image frame, and that
+    frame's orientation against the R axis and the sign convention are not verified on this machine. Nothing applies it
+    to a rotation, the rotation commands are unchanged, and rotations still start from zero. So `nozzle_theta` is
+    `missing` or `partial` and is never `done`, even with every fitted nozzle's phase recorded.
+    **Two quantities, two keys** (owner decision, 2026-10-25: «کلید جدا برای فاز»). The B3 axis session (`propose_offsets`
+    in `vision_session.py`, through apply-offsets) writes `wobble_phase_deg`: the angle of the axis-minus-tip vector in
+    machine mm, at the R of the session's first view (its `phase_r_steps`, which the file does not keep). That is not the
+    four-point quantity: another frame, another R. The four-point test never reads or writes `wobble_phase_deg`, and the
+    checklist never counts it; its detail only says how many nozzles hold one. Whether the B3 writer should keep writing
+    that field at all is still an **owner decision, not taken here**. ⚠ The sign of the B3 angle is not settled either:
+    the comment at `vision_session.py:1714` (in `nozzle_axis`, whose result `propose_offsets` writes out) says tip minus axis, while the
+    expression on that line, `a[None, :] - W`, computes axis minus tip.
+    **Limits of the reading** (production-cycle plan step 4). The points are taken at the commanded angles 0, 90, 180 and 270, so the R scale
+    behind those angles (17.778 steps per degree, **assumed**: 6400 steps per 360°, not measured) enters the phase: a 10% scale error moves it
+    by a few degrees. Four points whose radii about the axis differ by more than a coefficient of variation of 0.25 give no phase (an
+    assumption, stated in `runoutPhase`). A camera reading older than 1.5 s, or from an offline camera, is not a point. `wobble_um` has two
+    writers, the four-point test and the B3 apply through apply-offsets, so the file does not say which one measured it: which writer keeps it
+    is an owner question.
+    **The save** (`saveCurrentCalibration`, the 💾 button) carries the four-point phase of the selected nozzle only, and
+    refuses unless that nozzle is the one on the bottom camera. It re-derives that nozzle's offset too. A phase held on the
+    page for another nozzle is not kept by it. The B3 angle is not copied from the page at all: the save starts from a
+    fresh read of the file, so the file keeps its own value.
 
 ## Standing residuals
 
@@ -186,6 +216,7 @@ These are unchanged and still apply to everything the card shows:
 - Racking (Y1 against Y2) is undetected.
 - The vendor boards acknowledge nothing, so a Z height is a belief, and so is a vacuum.
 - The effect of 106r on a Z lift is unproven.
+- The R-axis angle is commanded, not measured: no feedback is wired (register item 6, `UnverifiedRotationFeedback`).
 
 ## Running the tests
 

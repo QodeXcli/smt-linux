@@ -5662,7 +5662,7 @@ function Get-SetupStatus {
         if ($null -ne $calData -and $null -ne $calData.nozzles) { $r = $calData.nozzles."$n" }
         $nozRec[$n] = $r
     }
-    $measN = @(); $calN = @(); $focusRealN = @(); $wobN = @()
+    $measN = @(); $calN = @(); $focusRealN = @(); $wobN = @(); $phN = @(); $b3PhN = @()
     for ($n = 1; $n -le $nozCount; $n++) {
         $r = $nozRec[$n]
         if ($null -eq $r) { continue }
@@ -5672,6 +5672,10 @@ function Get-SetupStatus {
             if (Test-SetupFocusReal $r) { $focusRealN += $n }
         }
         if (Test-FiniteNumber $r.wobble_um 1000) { $wobN += $n }
+        # The zero-theta phase (step 4) is runout_phase_deg, written by the four-point runout test: a finite number within 360, the same bound
+        # the save route applies. wobble_phase_deg is the B3 axis session's angle, another quantity (rule 15): it is counted apart, never here.
+        if (Test-FiniteNumber $r.runout_phase_deg 360) { $phN += $n }
+        if (Test-FiniteNumber $r.wobble_phase_deg 360) { $b3PhN += $n }
     }
 
     # --- the feeders the job names, or all of them ---
@@ -5824,8 +5828,19 @@ function Get-SetupStatus {
     $dt = $calNote + "آزمون لنگی ۴ نقطه‌ای در صفحه هست؛ نتیجه‌اش با ذخیرهٔ جدول کالیبراسیون در فایل می‌ماند، ولی این چک‌لیست آن را قضاوت نمی‌کند و حدی برای لنگی ندارد. " + (Format-SetupFa ([string]$wobN.Count)) + " از " + (Format-SetupFa ([string]$nozCount)) + " نازل مقدار لنگی ثبت‌شده دارند."
     $stages.Add((New-SetupStage "nozzle_runout" "nozzle" "لنگی نازل‌ها" "partial" $dt "لنگی هر نازل را بعد از کالیبراسیون اندازه بگیرید و جدول را ذخیره کنید؛ حد قبولی لنگی هنوز تعریف نشده.")) | Out-Null
 
-    # nozzle_theta: not built.
-    $stages.Add((New-SetupStage "nozzle_theta" "nozzle" "زیرو θ (چرخش R)" "not_built" "زیرو θ هنوز ساخته نشده؛ چرخش‌ها از صفر فرض می‌شوند." "تا ساخته شود، زیرو چرخش ثبت نمی‌شود؛ چرخش‌ها از صفر فرض می‌شوند، نه اندازه‌گیری.")) | Out-Null
+    # nozzle_theta (production-cycle plan step 4): the zero-theta phase from the four-point runout test (runout_phase_deg), RECORDED ONLY. Missing
+    # when no fitted nozzle has one, partial when some do, and NEVER done: the phase's convention (its sign, and its frame against the R axis) is
+    # not verified on the machine, and rotations still start from zero. Nothing here applies a phase to a rotation; the rotation commands are unchanged.
+    # ⚠ The phase is the server's record of a camera reading, not a measured zero of the R axis.
+    # wobble_phase_deg is the B3 axis session's angle (machine mm, at the R of its first view), another quantity. It is counted apart, and a file
+    # holding only B3 values is missing. Whether the B3 writer should keep that field is an owner decision (docs/SETUP-STATUS.md, rule 15).
+    $st = "missing"
+    if ($phN.Count -gt 0) { $st = "partial" }
+    $b3Note = ""
+    if ($b3PhN.Count -gt 0) { $b3Note = " " + (Format-SetupFa ([string]$b3PhN.Count)) + " نازل مقدار فاز از «۳) محور چرخش نازل‌ها» (B3) دارند که اینجا شمرده نمی‌شود: آن زاویه در مختصات ماشین و در R نمای اول است، نه زاویهٔ این آزمون." }
+    $dt = $calNote + (Format-SetupFa ([string]$phN.Count)) + " از " + (Format-SetupFa ([string]$nozCount)) + " نازل زاویهٔ زیرو ثبت‌شده دارند، از آزمون لنگی ۴ نقطه‌ای (جهت انحراف نوک از محور چرخش در R = ۰، در فریم تصویر دوربین)." + $b3Note + " به چرخش‌ها اعمال نمی‌شود، با محور R سنجیده نشده، و علامتش روی دستگاه تأیید نشده است. چرخش‌ها هنوز از صفر شروع می‌شوند، پس این مرحله «انجام شد» نمی‌شود."
+    $ac = "در زبانهٔ «🔬 کالیبره نازل»، برای هر نازل جداگانه: «کالیبره» را بزنید، آزمون لنگی ۴ نقطه‌ای را اجرا کنید، نوک را با جوگ وسط تصویر بیاورید و با «💾 تایید و ذخیره کالیبراسیون» ذخیره کنید. ذخیرهٔ نازل ۲ تا ۸ فقط آفست همان نازل را از موقعیت فعلی گانتری می‌نویسد. ذخیرهٔ نازل ۱ مرکز دوربین پایین را جابه‌جا می‌کند و هیچ آفستی ثبت نمی‌کند."
+    $stages.Add((New-SetupStage "nozzle_theta" "nozzle" "زیرو θ (چرخش R)" $st $dt $ac)) | Out-Null
 
     # ===== feeder =====
 
@@ -11277,6 +11292,10 @@ while ($listener.IsListening) {
             # server knows) before anything is written, and the old file is kept as .bak.
             # In the nozzle_1 frame nozzle 1's offset is 0 by definition: an imprint written there
             # (the old wizard's step 1) would shift every other nozzle by it, so it is refused.
+            # This route writes the nozzle offsets the machine moves to, so the standing residuals hold for it as for apply-offsets (23b):
+            # the E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock; Y1/Y2
+            # racking is undetected; no controller or drive enforces a travel limit; no vendor board acknowledges anything; the effect
+            # of 106r on a Z lift is unproven; and the R-axis angle is commanded, not measured (register item 6, UnverifiedRotationFeedback).
             if ($urlPath -eq "/api/calibration/save" -and $method -eq "POST") {
                 $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
                 $jsonBody = $reader.ReadToEnd()
@@ -11292,6 +11311,23 @@ while ($listener.IsListening) {
                     }
                     if ($bad) { Send-Refusal "Calibration not saved: nozzle 1 offset must be 0 - the imprint goes to top_link"; continue }
                 }
+                # The zero-theta phase (production-cycle plan step 4) is runout_phase_deg, from the four-point runout test; wobble_phase_deg is the
+                # B3 axis session's angle, another quantity, which the page carries back unchanged. Where a nozzle has either, it must be a finite
+                # number within 360. A null or an absent value passes this check and is written as sent: the body is saved whole, so a null
+                # clears the stored phase, and an absent field leaves the file without one. The phases are recorded only; nothing applies them
+                # to a rotation. The standing residuals of this route are named above it.
+                $phaseBad = ""
+                foreach ($pp in @($data.nozzles.PSObject.Properties)) {
+                    $pv = $pp.Value
+                    if ($null -eq $pv) { continue }
+                    foreach ($phaseKey in "runout_phase_deg", "wobble_phase_deg") {
+                        $phaseVal = $pv.PSObject.Properties[$phaseKey]
+                        if ($null -eq $phaseVal -or $null -eq $phaseVal.Value) { continue }
+                        if (-not (Test-FiniteNumber $phaseVal.Value 360)) { $phaseBad = "nozzle " + $pp.Name + " " + $phaseKey + " must be within 360"; break }
+                    }
+                    if ($phaseBad) { break }
+                }
+                if ($phaseBad) { Send-Refusal ("Calibration not saved: " + $phaseBad); continue }
                 # A body still in the old frame (a page that read the file before it was converted)
                 # is converted the same way before it is written.
                 [void](Convert-CalibToNozzle1Frame $data)

@@ -869,6 +869,30 @@
       #prdCard .prd-facts { grid-template-columns: 1fr 1fr; }
     }
   </style>
+  <style id="setupStyles">
+    /* =================================================================================
+       Startup checklist card (setup stages, step 1; docs/SETUP-STATUS.md). Its own block on the
+       page's tokens; every rule is scoped to #setupCard. It only draws what the server answers.
+       ================================================================================= */
+    #setupCard .su-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-2); }
+    #setupCard .su-group { font-size: 12.5px; font-weight: 700; color: var(--dim); margin-top: var(--sp-2); }
+    #setupCard .su-item { background: var(--bg); border: 1px solid var(--hair); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); display: flex; flex-direction: column; gap: 4px; }
+    #setupCard .su-hd { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    #setupCard .su-hd b { font-size: 13.5px; font-weight: 700; }
+    #setupCard .su-detail { font-size: 12.5px; color: var(--dim); }
+    #setupCard .su-action { font-size: 12.5px; }
+    #setupCard .tag.bad { background: var(--bad-soft); color: var(--bad); }
+    #gaugeCard .gauge-panel { border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); padding: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-3); }
+    #gaugeCard .gauge-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: var(--sp-3); }
+    #gaugeCard .gauge-fact { background: #090d13; border: 1px solid var(--hair); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); display: flex; flex-direction: column; gap: 2px; }
+    #gaugeCard .gauge-fact b { font-size: 13.5px; font-weight: 700; }
+    #gaugeCard .gauge-pending { color: var(--warn); }
+    #gaugeCard .gauge-msg { white-space: pre-line; min-height: 1.5em; }
+    #gaugeCard .gauge-msg.ok { color: var(--ok); }
+    #gaugeCard .gauge-msg.bad { color: var(--bad); }
+    #gaugeCard .gauge-msg.warn { color: var(--warn); }
+    #setupCard[aria-busy="true"] #setupRefreshBtn { opacity: .6; cursor: progress; }
+  </style>
 </head>
 <body>
 
@@ -2069,6 +2093,8 @@
         </div>
         <div id="fdhFeederList"></div>
         <div id="fdhDetail"></div>
+        <div id="fdhPitch"></div>
+        <div id="fdhWindow"></div>
       </div>
 
       <div class="sub" id="fdhBoardBlock">
@@ -2167,6 +2193,32 @@
          the PowerShell host); Y1/Y2 racking undetected; the vendor boards acknowledge nothing, so a Z height is a belief;
          no software stop is proven to reach the head board's Z lifts (106r's effect is unproven). The first real run of a
          mode is made with hamed present and a hand on the E-stop. -->
+    <!-- SETUP-STATUS: the startup checklist (setup stages, step 1; docs/SETUP-STATUS.md). It only reads: GET /api/setup/status
+         asks the server what it can see in its memory and files, and the card draws the answer. It starts nothing, moves
+         nothing, writes nothing and sends nothing else. It is not a safety function, and "done" means a record exists, not
+         that the machine is in that state. The standing residuals are unchanged: a single-channel E-stop that needs a person;
+         no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking
+         undetected; the vendor boards acknowledge nothing, so Z heights and vacuum are beliefs; air pressure and the vacuum
+         sensor are not sensed. -->
+    <div class="card" id="setupCard">
+      <div class="card-hd">
+        <h2>وضعیت راه‌اندازی</h2>
+        <button class="btn" id="setupRefreshBtn" onclick="setupRefresh()">به‌روزرسانی</button>
+      </div>
+      <div class="note">این فهرست فقط می‌خواند: آنچه سرور در حافظه و فایل‌هایش دارد را نشان می‌دهد. «انجام شد» یعنی رکوردی هست، نه اینکه دستگاه الان در آن حالت است. «حسگر ندارد» یعنی این ماشین آن را نمی‌بیند؛ «ساخته نشده» یعنی نرم‌افزارش هنوز نوشته نشده. این کارت حرکتی نمی‌دهد و عملکرد ایمنی ندارد.</div>
+      <div class="note" id="setupSummary">هنوز خوانده نشده است.</div>
+      <div class="note" id="setupAt"></div>
+      <div class="note" id="setupErr" role="status" style="display:none"></div>
+      <ul class="su-list" id="setupList"></ul>
+    </div>
+    <div class="card" id="gaugeCard">
+      <div class="card-hd">
+        <h2>خوانش دستی گیج‌ها</h2>
+      </div>
+      <div class="note">عددی را که گیج هوا و گیج وکیوم نشان می‌دهد، با دست بنویسید و همان واحد گیج را انتخاب کنید. سرور هیچ حسگری از گیج نمی‌خواند: عدد عیناً ذخیره می‌شود، چیزی تبدیل یا سنجیده نمی‌شود، و مرحلهٔ «هوای فشرده» و «وکیوم» با هر خوانش دستی همچنان «حسگر ندارد» می‌ماند.</div>
+      <div id="gaugeRows"><div class="note">هنوز از سرور خوانده نشده است.</div></div>
+      <div class="gauge-msg note" id="gaugeMsg" role="status"></div>
+    </div>
     <div class="card" id="prdCard">
       <div class="card-hd">
         <h2>اجرای چرخه روی سرور</h2>
@@ -2266,6 +2318,34 @@
           <tbody id="prodRecent"></tbody>
         </table></div></div>
       </details>
+    </div>
+  <style id="tpStyles">
+    #tpCard .tp-out { white-space: pre-line; min-height: 1.5em; }
+    #tpCard .tp-ok { color: var(--ok); }
+    #tpCard .tp-bad { color: var(--bad); }
+    #tpCard .tp-warn { color: var(--warn); }
+  </style>
+  <!-- Plan step 3: where the parts landed. The operator reads each placed part and enters its point; the server compares the points with the
+       saved job's CSV and writes test-placement.json. Nothing here moves the machine. -->
+    <div class="card" id="tpCard" aria-busy="false">
+      <div class="card-hd">
+        <h2>📏 اندازه‌گیری جای قطعه</h2>
+        <div class="row">
+          <span class="badge" id="tpState">—</span>
+          <button class="btn btn-xs" onclick="tpLoad()">خواندن گزارش</button>
+        </div>
+      </div>
+      <div class="note">بعد از یک اجرا، جای واقعی هر قطعه را با خط‌کش یا دوربین بخوانید و یک خط برای هر قطعه وارد کنید: <span class="num">ref,x_mm,y_mm</span> یا <span class="num">ref,x_mm,y_mm,rot_deg</span>. مختصات باید همان x و y فایل CSV برد باشند (مختصات روی برد)، نه مختصات ماشین. سرور هیچ قطعه‌ای را روی برد نمی‌خواند؛ این عددها از شماست. این کارت چیزی را حرکت نمی‌دهد و هیچ توقفی را تغییر نمی‌دهد.</div>
+      <div class="note" id="tpFacts">هنوز از سرور خوانده نشده است.</div>
+      <div class="row">
+        <label class="field"><span class="fl">حد فاصله (mm)</span><input id="tpXy" type="number" min="0.005" max="5" step="0.005" value="0.10" style="width:104px"></label>
+        <label class="field"><span class="fl">حد چرخش (درجه)</span><input id="tpRot" type="number" min="0.05" max="5" step="0.05" value="0.5" style="width:104px"></label>
+      </div>
+      <div class="warn-note">⚠ ۰٫۱۰ mm و ۰٫۵ درجه مقدارهای پیش‌فرض این صفحه‌اند و روی این ماشین اندازه‌گیری نشده‌اند. حد را خودتان، با توجه به دقت قطعه و دقت خط‌کش یا دوربینتان، تعیین کنید.</div>
+      <label class="field"><span class="fl">نقطه‌های اندازه‌گیری‌شده (یک خط برای هر قطعه)</span><textarea id="tpText" rows="6" dir="ltr" style="width:100%" placeholder="R1,12.40,8.05"></textarea></label>
+      <div class="toolbar"><button class="btn btn-primary" onclick="tpMeasure()">ثبت اندازه‌گیری</button></div>
+      <div class="note" id="tpOut" role="status" aria-live="polite"></div>
+      <div id="tpTable"></div>
     </div>
   </div>
 
@@ -2656,7 +2736,7 @@ function setTab(name) {
   if (name === 'calib') { loadCalibrationData(); if (!VCAL.busy) vcalLoadActive(); vcalB3Render(); vcalFocusRender(); vcalPartRender(); }
   if (name !== 'calib') vcalSharpReset();
   if (name === 'evidence') journalViewShown();   // the records hub's current view (journal step 9)
-  if (name === 'runner') { updateProgress(); loadProductionStats(); prdReadModes(); }
+  if (name === 'runner') { updateProgress(); loadProductionStats(); prdReadModes(); setupRefresh(); tpLoad(); }
   if (name === 'feeders') fdhShown();   // the feeders and heights card (production-cycle plan step 16): reads on opening, no poller
 }
 
@@ -2749,7 +2829,8 @@ async function pressResetRun() {
   if (!(await prdResetHeldConfirm('reset'))) { logAction('ریست فرستاده نشد: روی نازل‌ها قطعه فرض می‌شد و تأیید نکردید.'); return; }
   if ((!machineState.armed || !machineState.gantry_enabled)
       && !confirm("ریست: درایوهای X و Y روشن می‌شوند، هد ریست می‌شود و همهٔ نازل‌ها روی سنسور خود بالا می‌روند، گانتری به سنسورهای گوشهٔ راست-عقب می‌رود و بعد روی نقطهٔ Home می‌ایستد.\nدست روی E-Stop باشد. ادامه؟")) return;
-  const r = await api('/api/datum/reset');
+  let r;
+  try { r = await api('/api/datum/reset'); } finally { setupRefresh(); }   // the checklist is read again after a Reset, whatever its answer
   // How far each axis slid past its sensor before stopping: the margin the search speed uses.
   if (r && !r.error && r.home_past_mm) {
     logAction(`ریست شد در ${r.home_seconds} ثانیه. لغزش بعد از سنسور تا ایستادن: X ${r.home_past_mm.x} و Y ${r.home_past_mm.y} میلی‌متر (هر خواندن سنسور ${r.home_ms_per_read} میلی‌ثانیه).`);
@@ -2822,6 +2903,7 @@ async function sensorCheckAll() {
   } finally {
     sensorCheckRunning = false;
     if (btn) btn.disabled = false;
+    setupRefresh();   // the checklist is read again after the sensor check, however it ended
   }
 }
 
@@ -3001,6 +3083,11 @@ const REFUSAL_CODE_FA = {
   z_down_no_gantry_state: 'پایین رفتن Z قفل است، چون این سرور وضعیت گانتری را از کنترلر ZMC نمی‌خواند. هیچ فرمانی فرستاده نشد. اول اتصال ZMC را برقرار کنید.',
   z_down_feeder_stroke: 'پایین رفتن Z قفل است، چون یک حرکت فیدر هنوز در جریان است و نازل ممکن است داخل فیدر برود. هیچ فرمانی فرستاده نشد. پس از پایان حرکت فیدر دوباره بزنید.',
   nozzle_down_board: 'فیدر، نوار، گیره یا ریل حرکت نمی‌کند، چون یک نازل هنوز پایین است و ممکن است از روی آن کشیده شود. هیچ فرمانی فرستاده نشد. نازل‌ها را بالا ببرید.',
+  // A manual gantry move (jog, move to) with a nozzle believed down raises that nozzle to its believed top first (the top button's Z up).
+  // Each refusal leaves the gantry where it is; the server's English follows in brackets and names the nozzles.
+  raise_would_drop_part: 'گانتری حرکت نکرد: وکیوم یک نازل روشن باور می‌شود و یک نازل هم پایین است، پس حرکت دستی رد شد. هیچ فرمانی فرستاده نشد. وکیوم آن نازل را ببندید (قطعه‌ی روی آن رها می‌شود) و بعد دوباره حرکت را بزنید.',
+  raise_not_sent: 'گانتری حرکت نکرد: فرمان بالا بردن نازل رد شد یا از این کامپیوتر خارج نشد. علت دقیق در پیغام انگلیسی پایین آمده است. نازل‌هایی که پیش‌تر بالا رفته‌اند، بالا می‌مانند. علت را رفع کنید یا نازل را با ▲▲ بالا ببرید، بعد دوباره حرکت را بزنید.',
+  raise_still_down: 'گانتری حرکت نکرد: فرمان بالا بردن نازل رفت، ولی نازل بعد از حرکتش هنوز پایین باور می‌شود. اگر نازل را بیرون از این نرم‌افزار جابه‌جا کرده‌اید، ارتفاعش معلوم نیست؛ با «⌂ ریست هد» ارتفاع را از سنسور خانه بگیرید و بعد دوباره حرکت را بزنید. هیچ حرکت گانتری فرستاده نشد.',
   // The measurement of a Z move's timing (GET /api/head/z-timing): refused before anything is sent, with its reason.
   z_timing_nozzle: 'این نازل روی دستگاه نصب نیست؛ اندازه‌گیری انجام نشد و هیچ فرمانی فرستاده نشد.',
   z_timing_not_homed: 'ارتفاع این نازل معلوم نیست، چون هنوز Home نشده است؛ اندازه‌گیری انجام نشد و هیچ فرمانی فرستاده نشد. اول ریست کنید.',
@@ -3018,6 +3105,11 @@ const REFUSAL_CODE_FA = {
   request_empty: 'چیزی برای تنظیم داده نشده است؛ یک مقدار بدهید. چیزی نوشته نشد.',
   feeders_file: 'فایل فیدرها (feeders.json) خوانده نمی‌شود یا درست نیست، و این سرور آن را جایگزین نمی‌کند؛ چیزی نوشته نشد. فایل را بررسی کنید.',
   feeders_write: 'فایل فیدرها نوشته نشد؛ فایل قبلی سر جایش است و چیزی تغییر نکرد.',
+  reading_kind: 'نوع خوانش باید «هوا» یا «وکیوم» باشد؛ چیزی ثبت نشد.',
+  reading_value: 'عدد خوانش گیج معتبر نیست (باید عددی از −۱۰۰۰ تا ۱۰۰۰ باشد)؛ چیزی ثبت نشد.',
+  reading_unit: 'واحد انتخاب‌شده برای این گیج در فهرست نیست؛ چیزی ثبت نشد.',
+  gauges_file: 'فایل خوانش‌های دستی (gauges.json) خوانده نمی‌شود یا درست نیست، و این سرور آن را جایگزین نمی‌کند؛ چیزی ثبت نشد. فایل را بررسی کنید.',
+  gauges_write: 'فایل خوانش‌های دستی نوشته نشد؛ فایل قبلی سر جایش است و چیزی تغییر نکرد.',
   cycle_file: 'فایل چرخه (cycle.json) خوانده نمی‌شود یا درست نیست، و این سرور آن را جایگزین نمی‌کند؛ چیزی نوشته نشد. فایل را بررسی کنید.',
   cycle_write: 'فایل چرخه نوشته نشد؛ فایل قبلی سر جایش است و چیزی تغییر نکرد.',
   gantry_position_unread: 'کنترلر ZMC موقعیت گانتری را جواب نداد، پس موقعیت خوانده نشد؛ چیزی نوشته نشد.',
@@ -3051,6 +3143,10 @@ const REFUSAL_CODE_FA = {
   board_degenerate: 'نقاط لمس تخته روی یک خط‌اند و از آن‌ها نمی‌شود سطح ساخت؛ سطح ساخته نشد و جای قطعه روی تخته معلوم نیست. نقطه‌های لمس را از جای دیگری از تخته بگیرید. چیزی نوشته نشد.',
   place_outside_touched_area: 'نقطهٔ قرار دادن بیرون از ناحیه‌ای است که تخته در آن لمس شده (بیش از حاشیهٔ مجاز)؛ عمقی برای آن محاسبه نشد و هیچ فرمانی فرستاده نشد. آن ناحیه را لمس کنید.',
   target_not_number: 'مختصات هدف (X و Y) باید عدد باشند؛ عمقی محاسبه نشد و هیچ فرمانی فرستاده نشد.',
+  placement_value: 'اندازه‌گیری ذخیره نشد: حد فاصله یا حد چرخش عددی در بازهٔ مجاز نیست (فاصله از ۰٫۰۰۵ تا ۵ mm، چرخش از ۰٫۰۵ تا ۵ درجه). چیزی نوشته نشد.',
+  placement_job: 'اندازه‌گیری ذخیره نشد، چون فایل کار (job.json) ذخیره نشده یا خوانده نمی‌شود، یا هیچ قطعه‌ای ندارد که صفحه بگذارد. کار را در زبانهٔ «📐 برد و چیدمان» ذخیره کنید. چیزی نوشته نشد.',
+  placement_csv: 'اندازه‌گیری ذخیره نشد، چون متن نقطه‌ها خوانده نمی‌شود، یا یک قطعه دو بار آمده، یا قطعه‌ای در این کار نیست. هیچ نقطه‌ای نوشته نشد؛ خطی که مشکل دارد در پیغام پایین آمده است.',
+  placement_write: 'اندازه‌گیری ذخیره نشد: فایل test-placement.json نوشته نشد. فایل قبلی (اگر بوده) سر جایش است.',
   readback_refused: 'این تغییر ذخیره نشد، چون شکل فایل پس از تغییر درست نبود و خوانده نمی‌شد؛ فایل قبلی سر جایش است و چیزی تغییر نکرد.',
   nozzle_busy: 'نازل هنوز در حرکت است (بر پایهٔ برآورد زمان Z هنوز نرسیده)؛ صبر کنید تا برسد و بعد ثبت کنید. هیچ فرمانی فرستاده نشد و چیزی نوشته نشد.',
   nozzle_unconfirmed: 'ارتفاع این نازل معلوم نیست، چون فرمان حرکت Z آن از این کامپیوتر فرستاده نشد و ارتفاعش نگه داشته شده است. اول ریست را بزنید. چیزی نوشته نشد.',
@@ -7580,7 +7676,12 @@ function onCalibNozzleChange() {
   const noz = document.getElementById('calibNozSelect').value;
   if (calibData && calibData.nozzles && calibData.nozzles[noz]) {
     const n = calibData.nozzles[noz];
-    document.getElementById('wobbleResult').textContent = (n.wobble_um == null) ? 'لنگی شفت: اندازه‌گیری نشده' : `لنگی شفت: ${n.wobble_um} µm`;
+    // The stored zero-theta phase (step 4, runout_phase_deg from the four-point test) is shown after the figure when it is a finite number,
+    // with the same caveat as the result line of a test: its frame is not verified and it is not applied. The B3 axis session's
+    // wobble_phase_deg is another quantity and is not shown here (docs/SETUP-STATUS.md, rule 15); nothing is said when there is none.
+    const phase = (typeof n.runout_phase_deg === 'number' && Number.isFinite(n.runout_phase_deg))
+      ? ' · ' + runoutPhaseWord({ phase_deg: n.runout_phase_deg, radius_um: null, reason: '' }, x => x) : '';
+    document.getElementById('wobbleResult').textContent = (n.wobble_um == null) ? 'لنگی شفت: اندازه‌گیری نشده' : `لنگی شفت: ${n.wobble_um} µm${phase}`;
   }
 }
 
@@ -7624,6 +7725,73 @@ async function autoCenterAiRun() {
   } catch(e) { console.warn(e); }
 }
 
+// The longest age, in ms, that a nozzle-centre reading may have and still be a point of the four-point test. It is the camera service's own
+// stale limit (FRESH_TIMEOUT_S = 1.5 s in camera_service.py: a frame older than that makes the camera stale).
+const NOZZLE_READ_MAX_AGE_MS = 1500;
+
+// The zero-theta phase of the nozzle tip (production-cycle plan step 4): the direction of the tip's offset from the R axis at R = 0, from the
+// four-point runout test's points {deg, dx, dy} at 0, 90, 180 and 270. RECORDED ONLY: nothing applies it to a rotation, and the rotation
+// commands are unchanged. Returns { phase_deg, radius_um, reason }; phase_deg is null, with the reason in Persian, when the points give none.
+// The axis A is the mean of the four points: points 90 degrees apart on a circle average to its centre. e0 is the 0-degree point minus A, the
+// tip's offset from the axis at R = 0, and phase_deg = atan2(e0y, e0x) in degrees, normalised to (-180, 180] and rounded to 0.1.
+// The order of the points does not matter (each is found by its angle), and neither does the scale: the camera's µm-per-pixel factor cancels
+// out of the direction.
+// ⚠ ASSUMPTION: 1 µm is the smallest offset that gives a direction. Below it the camera's noise decides the direction, so none is given.
+// The 1 µm is in the camera's reported µm, whose scale (MICRONS_PER_PIXEL in camera_service.py) is not verified on this machine, so the gate
+// is only as good as that scale; the direction itself does not depend on it.
+// ⚠ ASSUMPTION: the four points lie on one circle about the axis. Their radii about the axis must agree to within a quarter of their mean (a
+// coefficient of variation of 0.25); a larger spread gives no direction. The 0.25 is a choice, not a measured limit.
+// ⚠ NOT VERIFIED: the direction is in the frame of the dx and dy the camera service reports. How that frame sits against the R axis, and the
+// sign convention, are not checked on this machine. So the phase is a recorded reading, not a measured zero of R.
+// ⚠ NOT VERIFIED: the points are taken at the commanded angles 0, 90, 180 and 270, and a commanded angle is a true one only if the R scale is
+// right. That scale is 17.778 steps per degree, ASSUMED (6400 steps per 360°) and not measured. At a 10% scale error the points sit a few
+// degrees off their angles, which moves the axis and so the phase by a few degrees. docs/SETUP-STATUS.md rule 15 carries the same caveat.
+// It is stored as runout_phase_deg, never in wobble_phase_deg: that field is the B3 axis session's (vision_session.propose_offsets, through
+// apply-offsets), an angle in machine mm at the R of its first view. The two are different quantities (docs/SETUP-STATUS.md, rule 15).
+function runoutPhase(pts) {
+  const faDigits = s => String(s).replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[d]);
+  const none = reason => ({ phase_deg: null, radius_um: null, reason });
+  if (!Array.isArray(pts) || pts.length !== 4) {
+    return none('فقط ' + faDigits(Array.isArray(pts) ? pts.length : 0) + ' نقطه داریم؛ برای جهت لنگی باید ۴ نقطه در ۰، ۹۰، ۱۸۰ و ۲۷۰ درجه باشد.');
+  }
+  for (const p of pts) {
+    if (!p || !Number.isFinite(p.dx) || !Number.isFinite(p.dy)) return none('یکی از مختصات نقطه‌ها عدد معتبر نیست.');
+  }
+  const seen = new Set();
+  for (const p of pts) {
+    if (![0, 90, 180, 270].includes(p.deg) || seen.has(p.deg)) {
+      return none('زاویه‌های نقطه‌ها باید ۰، ۹۰، ۱۸۰ و ۲۷۰ درجه باشند، هر کدام فقط یک بار.');
+    }
+    seen.add(p.deg);
+  }
+  const ax = pts.reduce((s, p) => s + p.dx, 0) / 4;
+  const ay = pts.reduce((s, p) => s + p.dy, 0) / 4;
+  const zero = pts.find(p => p.deg === 0);
+  const ex = zero.dx - ax;
+  const ey = zero.dy - ay;
+  const radius_um = Math.hypot(ex, ey);
+  // ASSUMPTION (see above): 1 µm is the smallest runout that is given a direction. It is a camera µm, on an unverified scale.
+  if (radius_um < 1) return { phase_deg: null, radius_um, reason: 'لنگی کمتر از ۱ µm است (این حد یک فرض است و µm دوربین مقیاس تأیید نشده دارد)؛ جهت آن از این چهار نقطه معلوم نیست.' };
+  // ASSUMPTION (see above): the four points lie on one circle about the axis. The radii about the axis must agree to within a quarter of their
+  // mean; a larger spread means the points are not on one circle, and then no direction is given. rMean is above zero, since the 0-degree point
+  // is at least 1 µm from the axis.
+  const rs = pts.map(p => Math.hypot(p.dx - ax, p.dy - ay));
+  const rMean = rs.reduce((s, r) => s + r, 0) / 4;
+  const rSd = Math.sqrt(rs.reduce((s, r) => s + (r - rMean) * (r - rMean), 0) / 4);
+  if (rSd / rMean > 0.25) return { phase_deg: null, radius_um, reason: 'نقطه‌ها روی یک دایره حول محور نیستند (پراکندگی شعاع بیش از ۲۵٪ میانگین است؛ این حد یک فرض است)؛ جهت لنگی از این چهار نقطه معلوم نیست.' };
+  let deg = Math.round(Math.atan2(ey, ex) * 180 / Math.PI * 10) / 10;
+  if (deg <= -180) deg += 360;
+  if (deg > 180) deg -= 360;
+  return { phase_deg: deg, radius_um, reason: '' };
+}
+
+// The phase as one line of page text: the figure, or why there is none. fmt writes the figure (Latin digits for the wobble line, Persian
+// digits for the journal verdict, as each already writes its wobble figure).
+function runoutPhaseWord(ph, fmt) {
+  if (ph.phase_deg === null) return 'فاز: نامعلوم، ' + ph.reason;
+  return 'فاز: ' + fmt(ph.phase_deg.toFixed(1)) + '° (فریم تصویر دوربین تأیید نشده؛ ثبت‌شده، به چرخش اعمال نمی‌شود)';
+}
+
 // ⚠ A STOP or Disarm ends the wobble sequence: after it no further nozzle rotation, camera read or return to
 // zero is asked for, and the test is recorded aborted (reason stop_during_test). The sequence is the page's own,
 // not a safety function. The standing residuals are unchanged: a single-channel E-stop that needs a person; no
@@ -7641,6 +7809,8 @@ async function run4PointRunoutTestRun() {
 
   const angles = [0, 90, 180, 270];
   const pts = [];
+  let notFresh = 0;      // readings that were not online and fresh, or did not arrive: they are not points
+  let refusedAt = null;  // the first rotation the server refused, if any
   const wobT = Date.now();   // the wobble record's time: when the test started
   const base = { t_ms: wobT, label: 'نازل ' + faNum(noz), subject: 'nozzle:' + noz, nozzle: noz, points: pts };
   const stops = stopCount;
@@ -7650,13 +7820,20 @@ async function run4PointRunoutTestRun() {
   try {
     for (let a of angles) {
       if (stoppedSince(stops)) break;
-      await rotateNozDeg(noz, a);
+      // A refused turn, or one that did not reach the server, leaves the nozzle at its last accepted angle: no camera read follows it.
+      const turn = await rotateNozDeg(noz, a);
+      if (!turn || turn.error) { refusedAt = a; break; }
       await new Promise(r => setTimeout(r, 600));
       if (stoppedSince(stops)) break;
       try {
         const r = await (await fetch('http://localhost:8082/api/vision/nozzle-center')).json();
-        if (r.detected) pts.push({ deg: a, dx: r.dx_um, dy: r.dy_um });
-      } catch(e) {}
+        // A reading is a point only when the camera is online and the offset is no older than the camera service's own stale limit.
+        if (r.online === true && typeof r.age_ms === 'number' && r.age_ms <= NOZZLE_READ_MAX_AGE_MS) {
+          if (r.detected && Number.isFinite(r.dx_um) && Number.isFinite(r.dy_um)) pts.push({ deg: a, dx: r.dx_um, dy: r.dy_um });
+        } else {
+          notFresh++;
+        }
+      } catch(e) { notFresh++; }
     }
     if (stoppedSince(stops)) {
       rec = Object.assign({}, base, { outcome: 'aborted', wobble: undefined, reason: 'stop_during_test', verdict: WOBBLE_STOPPED });
@@ -7664,17 +7841,33 @@ async function run4PointRunoutTestRun() {
       logAction(`تست لنگی نازل ${noz} با STOP متوقف شد؛ نازل به صفر برنگشت و لنگی محاسبه نشد.`);
       return;
     }
-    await rotateNozDeg(noz, 0);
+    if (refusedAt !== null) {
+      rec = Object.assign({}, base, { outcome: 'aborted', wobble: undefined, reason: 'rotation_refused',
+        verdict: 'تست متوقف شد: چرخش نازل به ' + faNum(refusedAt) + '° رد شد؛ از آن نقطه عکسی خوانده نشد و چیزی ذخیره نشد.' });
+      document.getElementById('wobbleResult').textContent = `تست متوقف شد: چرخش نازل به ${refusedAt}° رد شد - چیزی ذخیره نشد`;
+      logAction(`تست لنگی نازل ${noz} متوقف شد: چرخش به ${refusedAt}° رد شد؛ نازل در آخرین زاویهٔ پذیرفته‌شده مانده و چیزی ذخیره نشد.`);
+      return;
+    }
+    const back = await rotateNozDeg(noz, 0);
+    if (!back || back.error) {
+      rec = Object.assign({}, base, { outcome: 'failed', wobble: undefined, reason: 'rotation_refused',
+        verdict: 'تست ناموفق: برگشت نازل به صفر رد شد؛ هیچ مقداری ذخیره نشد.' });
+      document.getElementById('wobbleResult').textContent = 'تست ناموفق: برگشت نازل به صفر رد شد - چیزی ذخیره نشد';
+      logAction(`تست لنگی نازل ${noz} ناموفق بود: برگشت به صفر رد شد؛ چیزی ذخیره نشد.`);
+      return;
+    }
 
     if (pts.length < 4) {
-      document.getElementById('wobbleResult').textContent = `تست ناموفق: فقط ${pts.length} از ۴ نقطه دیده شد`;
+      // The count of readings that were not fresh is said too, so a stale camera is not read as a nozzle that was not seen.
+      const staleNote = notFresh ? ' (' + faNum(notFresh) + ' عکس از دوربین تازه نبود)' : '';
+      document.getElementById('wobbleResult').textContent = `تست ناموفق: فقط ${pts.length} از ۴ نقطه دیده شد` + (notFresh ? ` (${notFresh} عکس از دوربین تازه نبود)` : '');
       logAction(`تست لنگی نازل ${noz} ناموفق بود (${pts.length}/4 نقطه) - چیزی ذخیره نشد.`);
       // The journal keeps the failed test too, with the points that were seen. ⚠ Standing residuals, unchanged:
       // a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no
       // controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards
       // acknowledge nothing; the effect of 106r on a Z lift is unproven.
       rec = Object.assign({}, base, { outcome: 'failed', wobble: undefined, reason: 'points_missing',
-        verdict: 'تست ناموفق: فقط ' + faNum(pts.length) + ' از ۴ نقطه دیده شد' });
+        verdict: 'تست ناموفق: فقط ' + faNum(pts.length) + ' از ۴ نقطه دیده شد' + staleNote });
       return;
     }
     let wobble_um = null;
@@ -7685,13 +7878,17 @@ async function run4PointRunoutTestRun() {
       const spanY = Math.max(...ys) - Math.min(...ys);
       wobble_um = Math.round((Math.sqrt(spanX*spanX + spanY*spanY) / 2.0) * 10) / 10;
     }
+    // The zero-theta phase (step 4) from the same four points: recorded next to the wobble, never applied to a rotation.
+    const ph = runoutPhase(pts);
     rec = Object.assign({}, base, { outcome: 'done', wobble: wobble_um, reason: '',
-      verdict: 'لنگی شفت: ' + faNum(wobble_um) + ' µm (مقیاس دوربین تأیید نشده)' });
-    document.getElementById('wobbleResult').textContent = `لنگی شفت: ${wobble_um} µm`;
-    logAction(`تست لنگی نازل ${noz} با موفقیت انجام شد: لنگی شعاعی = ${wobble_um} µm (مقیاس دوربین تأیید نشده)`);
+      verdict: 'لنگی شفت: ' + faNum(wobble_um) + ' µm (مقیاس دوربین تأیید نشده) · ' + runoutPhaseWord(ph, faNum) });
+    document.getElementById('wobbleResult').textContent = `لنگی شفت: ${wobble_um} µm · ${runoutPhaseWord(ph, x => x)}`;
+    logAction(`تست لنگی نازل ${noz} با موفقیت انجام شد: لنگی شعاعی = ${wobble_um} µm (مقیاس دوربین تأیید نشده) · ${runoutPhaseWord(ph, x => x)}`);
 
     if (calibData && calibData.nozzles && calibData.nozzles[noz]) {
       calibData.nozzles[noz].wobble_um = wobble_um;
+      // The phase is null when these points give no direction: the table then shows that, not an old figure.
+      calibData.nozzles[noz].runout_phase_deg = ph.phase_deg;
       // Not "certified": MICRONS_PER_PIXEL in camera_service.py is an unverified approximation.
       calibData.nozzles[noz].certified_0201 = false;
       renderCalibTable(calibData);
@@ -7711,6 +7908,8 @@ async function loadCalibrationData() {
     if (res && res.error) { showToast(translateRefusal(res.error)); return; }
     calibData = res;
     renderCalibTable(res);
+    // The result line shows the stored file's figures for the selected nozzle, not whatever a test wrote before the reload.
+    onCalibNozzleChange();
   } catch(e) {}
 }
 
@@ -7724,6 +7923,8 @@ function renderCalibTable(data) {
     const lettr = n.letter || NOZZLE_LETTERS[i];
     const isCert = !!n.certified_0201;
     const wob = (n.wobble_um == null) ? '—' : (+n.wobble_um).toFixed(1);
+    // The zero-theta phase (step 4): shown only when it is a finite number. A missing one is «—», not 0 (it was 0 before, which read as a measured zero).
+    const phs = (typeof n.runout_phase_deg === 'number' && Number.isFinite(n.runout_phase_deg)) ? (n.runout_phase_deg.toFixed(1) + '°') : '—';
     const ox = (+n.offset_x_mm || 0).toFixed(3);
     const oy = (+n.offset_y_mm || 0).toFixed(3);
     
@@ -7735,7 +7936,7 @@ function renderCalibTable(data) {
         <td class="mono">${ox}</td>
         <td class="mono">${oy}</td>
         <td class="mono" style="color:${wob < 15 ? 'var(--ok)' : 'var(--warn)'}">${wob}</td>
-        <td class="mono">${esc(n.wobble_phase_deg || 0)}°</td>
+        <td class="mono">${phs}</td>
         <td class="mono">${esc(n.focus_z_steps || 600)}</td>
         <td>
           <span class="tag ${isCert ? 'ok' : 'warn'}">
@@ -7778,6 +7979,12 @@ async function saveCurrentCalibration() {
   const nz = c.nozzles[noz];
   const now = new Date().toISOString().slice(0, 16);
   if (calibData && calibData.nozzles && calibData.nozzles[noz] && calibData.nozzles[noz].wobble_um != null) nz.wobble_um = calibData.nozzles[noz].wobble_um;
+  // The zero-theta phase of the last four-point test (step 4) travels with the wobble, for THIS nozzle only: this button saves the selected
+  // nozzle and refuses unless it is the one on the bottom camera, and the table is reloaded after the save, so a phase held on the page for
+  // another nozzle is not kept by it (docs/SAFETY-RESIDUALS.md, 2026-10-25). It is copied even when null: a test that found no direction must
+  // clear the old one, or the file would keep a phase that belongs to an earlier measurement. A stale page can also clear a newer phase in
+  // the file, the same way (the same entry).
+  if (calibData && calibData.nozzles && calibData.nozzles[noz] && calibData.nozzles[noz].runout_phase_deg !== undefined) nz.runout_phase_deg = calibData.nozzles[noz].runout_phase_deg;
   let said;
   if (noz === 1) {
     const nx = +(+s.x).toFixed(3), ny = +(+s.y).toFixed(3);
@@ -7858,8 +8065,10 @@ function trimNozzleSelects() {
   });
 }
 
+// The server's answer to a rotation: the machine state on success, { error } when the server refused the turn (api() has toasted that), or
+// undefined when the request did not reach the server. The four-point test reads it, and stops on anything but the state.
 async function rotateNozDeg(noz, deg) {
-  await api(`/api/nozzle/rotate-deg?nozzle=${noz}&deg=${deg}`);
+  return await api(`/api/nozzle/rotate-deg?nozzle=${noz}&deg=${deg}`);
 }
 
 async function zeroNozRot(noz) {
@@ -7920,16 +8129,18 @@ async function allZUpMasterRun() {
 async function zHomeBoard() { return pageMotion('zHomeBoard', () => zHomeBoardRun()); }
 async function zHomeBoardRun() {
   if (!(await prdResetHeldConfirm('reset'))) { logAction('ریست هد فرستاده نشد: روی نازل‌ها قطعه فرض می‌شد و تأیید نکردید.'); return; }
-  const r = await api('/api/head/z-home');
-  if (r && !r.error) {
-    logAction(r.last || 'ریست هد انجام شد.');
-    if (/NOT homed/.test(r.last || '')) showToast(headResetFa(r.last));
-  }
+  try {
+    const r = await api('/api/head/z-home');
+    if (r && !r.error) {
+      logAction(r.last || 'ریست هد انجام شد.');
+      if (/NOT homed/.test(r.last || '')) showToast(headResetFa(r.last));
+    }
+  } finally { setupRefresh(); }   // the checklist's head Z stage reads the head reset, whatever its answer
 }
 
 async function zZeroHere() {
   if (!confirm("همه‌ی نازل‌ها با چشم بالاترین نقطه هستند؟\nاز این لحظه Z=0 همین‌جاست و حداکثر پایین رفتن از اینجا حساب می‌شود.")) return;
-  await api('/api/head/z-zero-here');
+  try { await api('/api/head/z-zero-here'); } finally { setupRefresh(); }   // the checklist's head Z reads the zero it sets
 }
 
 async function toggleMasterPump() {
@@ -8107,7 +8318,8 @@ async function adjustRailWidth(sign) {
 //
 // What it moves, and only these: «برو ببین» (a gantry move through /api/feeder/visit) and the nozzle's ▲ ▼ and ▲▲ (the page's own
 // Z routes, by jogNozZ and nozToTop). Each carries data-motion. The feeder's «ثبت جای فیدر», «ثبت عمق برداشت», the board touch,
-// the tips, the packages, the reject station, the Z timing model and the settings move nothing: they write a file.
+// the tips, the packages, the reject station, the Z timing model and the settings move nothing: they write a file. The tape pitch
+// test («فرمان ضربه‌ها») strokes the feeder's pneumatic tape, which is not the gantry; it has no data-motion (fdhPitchStrokes).
 //
 // What it does not say: that a nozzle is on a part, that the gantry arrived, or where a Z lift is. A depth here is the depth the
 // server COMMANDED; the head board acknowledges nothing and no sensor sees a nozzle touch. After a visit the card says what the
@@ -8150,6 +8362,7 @@ const FDH = {
   html: {},          // what each host element shows now, so that an unchanged section is not drawn again
   orig: {},          // the stored value each drawn field shows (as text)
   draft: {},         // fields the operator has typed into and not saved: id -> { value, orig }
+  pitchSent: null,   // { feeder, strokes }: a run of the tape pitch test this page sent in full and has not yet recorded (fdhPitchStrokes)
   live: '',          // the live readouts as last drawn
   jobKey: '',        // the job's feeders as last drawn
   readAt: '',        // when the view was read (a clock text)
@@ -8577,6 +8790,8 @@ function fdhRender() {
   fdhRenderNozzle();
   fdhRenderFeeders();
   fdhRenderDetail();
+  fdhRenderPitch();
+  fdhRenderWindow();
   fdhRenderBoard();
   fdhRenderTips();
   fdhRenderPackages();
@@ -8728,6 +8943,7 @@ async function fdhCall(path, describe, texts) {
       const at = document.getElementById('fdhReadAt');
       if (at) at.textContent = 'آخرین پاسخ سرور: ' + FDH.readAt;
       fdhRender();
+      setupRefresh();   // a feeder teach, a depth or a head change moves the checklist's feeder and head stages
       let fa = 'انجام شد.';
       try { fa = describe(d); } catch (e) { fa = 'انجام شد.'; }
       fdhSay(fa + (typeof d.message === 'string' && d.message ? '\n(' + d.message + ')' : ''), 'ok');
@@ -8748,9 +8964,11 @@ async function fdhCall(path, describe, texts) {
 function fdhSelect(n) {
   n = Number(n);
   if (!Number.isInteger(n) || n < 1 || n > fdhMax()) return false;
-  if (FDH.sel !== n) { fdhClearDrafts('fdhF'); FDH.sel = n; }
+  if (FDH.sel !== n) { fdhClearDrafts('fdhF'); fdhClearDrafts('fdhPitch'); fdhClearDrafts('fdhWin'); FDH.sel = n; }
   fdhRenderFeeders();
   fdhRenderDetail();
+  fdhRenderPitch();   // the pitch test is the selected feeder's: the card shows that feeder's last test, not the previous one's
+  fdhRenderWindow();  // and so is the window check
   return true;
 }
 function fdhAdd() {
@@ -8767,6 +8985,7 @@ function fdhPickNozzle(v) {
   if (!Number.isInteger(n) || n < 1 || n > fdhNozzleCount()) return;
   FDH.nozzle = n;
   fdhRenderLive(machineState, true);
+  fdhRenderWindow();   // the window check is made with the working nozzle, which the card names
 }
 function fdhNeedFeeder() {
   if (FDH.sel === null) { fdhSay('اول یک فیدر را از فهرست انتخاب کنید.', 'warn'); return null; }
@@ -8887,6 +9106,183 @@ async function fdhFeederSave() {
   const r = await fdhCall(`/api/feeder/set?id=${f}&${col.query.join('&')}`, () => `تنظیم‌های فیدر ${faNum(f)} ذخیره شد: ${col.changed.join('، ')}.`);
   return r.ok;
 }
+// --- The tape pitch test (production-cycle plan step 2, 2026-10-24) -----------------------------------------------------------------
+// «فرمان ضربه‌ها» sends the selected feeder's stroke N times: one /api/feeder/advance per stroke, with the feeder's own stroke time
+// between them. It is not a gantry move and has no data-motion. A STOP of this page ends the run before the next stroke, and the server
+// clears what the feeder had queued. A run that did not send all N strokes is not recorded. «ثبت اندازه و بررسی» sends the count, the
+// pitch and the measured distance; the server judges them (Get-FeederPitchVerdict) and writes the result into feeders.json.
+// The page keeps the count it sent in memory only. The server cannot tell N from a count made up on the page, so a record is refused
+// unless this page sent exactly that count to that feeder.
+// ⚠ The strokes are commanded, never seen to move the tape: the gantry board acknowledges nothing. FDH_RESIDUALS_FA is shown beside it.
+const FDH_PITCH_STROKES_MIN = 10, FDH_PITCH_STROKES_MAX = 200, FDH_PITCH_MARGIN_MS = 100;
+
+// A number box of the pitch test, read the way the card reads its numbers (fdhParse). Returns the number, or null with the sentence to
+// show; a box the browser cannot read is said so, as fdhCollect says it.
+function fdhPitchRead(id, label, min, max, whole) {
+  const el = document.getElementById(id);
+  const raw = el ? String(el.value === undefined || el.value === null ? '' : el.value).trim() : '';
+  if (raw === '' && el && el.validity && el.validity.badInput === true) {
+    fdhSay(`متنی که برای «${label}» نوشته‌اید عدد نیست و مرورگر آن را نمی‌خواند (اعشار را با نقطه یا «٫» بنویسید، ویرگول قبول نیست). هیچ فرمانی فرستاده نشد.`, 'warn');
+    return null;
+  }
+  const t = fdhParse(raw);
+  const x = t === null ? NaN : Number(t);
+  if (!isFinite(x) || (whole && !Number.isInteger(x)) || x < min || x > max) {
+    fdhSay(`«${raw || '—'}» برای «${label}» ${whole ? 'باید عدد صحیح' : 'باید عدد'} از ${faNum(min)} تا ${faNum(max)} باشد. هیچ فرمانی فرستاده نشد.`, 'warn');
+    return null;
+  }
+  return x;
+}
+
+// «فرمان ضربه‌ها»: N strokes to the selected feeder, one at a time. Each is answered (or refused) before the next is sent, and the
+// pause between them is the stroke's own length (two intervals, the settle time and a margin), so the tape has come to rest.
+async function fdhPitchStrokes() {
+  const f = fdhNeedFeeder();
+  if (f === null) return false;
+  if (FDH.busy || FDH.loading) { fdhSay(FDH_WAIT_FA, 'warn'); return false; }
+  const n = fdhPitchRead('fdhPitchN', 'تعداد ضربه', FDH_PITCH_STROKES_MIN, FDH_PITCH_STROKES_MAX, true);
+  if (n === null) return false;
+  const rec = fdhRec(f) || {};
+  const iv = fdhNum(rec.interval_ms) !== null ? rec.interval_ms : FDH_DEFAULT_REC.interval_ms;
+  const settle = fdhNum(rec.tape_settle_ms) !== null ? rec.tape_settle_ms : FDH_DEFAULT_REC.tape_settle_ms;
+  const pause = 2 * iv + settle + FDH_PITCH_MARGIN_MS;
+  FDH.pitchSent = null;
+  FDH.busy = true;
+  fdhBusyUi();
+  const since = stopCount;
+  let sent = 0;
+  let stopped = false;
+  let refusal = '';
+  try {
+    for (let i = 0; i < n; i++) {
+      // A STOP pressed during the pause before this stroke (no request is in flight then, so nothing else aborts it): this stroke is not sent.
+      if (stoppedSince(since)) { stopped = true; break; }
+      fdhSay(`ضربه ${faNum(i + 1)} از ${faNum(n)} به فیدر ${faNum(f)} …`, 'warn');
+      let d = null;
+      try { d = await serverFetch(`/api/feeder/advance?id=${f}&interval=${iv}`, { method: 'POST' }, jsonOr(() => null)); } catch (e) { d = null; }
+      if (stoppedSince(since)) { stopped = true; break; }
+      if (!d || typeof d !== 'object') { refusal = `جواب سرور برای ضربه ${faNum(i + 1)} خوانده نشد؛ نمی‌دانیم ضربه رفته یا نه.`; break; }
+      if (typeof d.error === 'string') { refusal = translateRefusal(d.error, d.code); logAction('⚠️ خطا: ' + d.error); break; }
+      sent++;
+      if (i < n - 1) await new Promise(r => setTimeout(r, pause));
+    }
+  } finally {
+    FDH.busy = false;
+    fdhBusyUi();
+  }
+  const complete = !stopped && refusal === '' && sent === n;
+  if (complete) {
+    FDH.pitchSent = { feeder: f, strokes: n };
+    fdhSay(`${faNum(n)} ضربه به فیدر ${faNum(f)} فرستاده شد. طول نواری را که جلو رفته با خط‌کش بخوانید، وارد کنید و «ثبت اندازه و بررسی» را بزنید.`, 'ok');
+    logAction(`فیدر ${f}: ${n} ضربه برای آزمون گام نوار فرستاده شد.`);
+  } else {
+    const why = stopped ? 'توقف فشرده شد.' : (refusal || 'اجرا کامل نشد.');
+    fdhSay(`${why} فقط ${faNum(sent)} از ${faNum(n)} ضربه فرستاده شد؛ این اجرا ثبت نمی‌شود. دوباره بفرستید.`, 'bad');
+  }
+  fdhRenderPitch();
+  return complete;
+}
+
+// «ثبت اندازه و بررسی»: the server judges the measured distance against N x the pitch and writes the result. Refused here, with nothing
+// sent, unless this page sent exactly N strokes to this feeder and has not recorded them yet.
+async function fdhPitchRecord() {
+  const f = fdhNeedFeeder();
+  if (f === null) return false;
+  const n = fdhPitchRead('fdhPitchN', 'تعداد ضربه', FDH_PITCH_STROKES_MIN, FDH_PITCH_STROKES_MAX, true);
+  if (n === null) return false;
+  const pitch = fdhPitchRead('fdhPitchGap', 'گام نوار (mm)', 0.5, 50, false);
+  if (pitch === null) return false;
+  const measured = fdhPitchRead('fdhPitchMeasured', 'طول اندازه‌گیری‌شده (mm)', 0, 10000, false);
+  if (measured === null) return false;
+  if (!FDH.pitchSent || FDH.pitchSent.feeder !== f || FDH.pitchSent.strokes !== n) {
+    fdhSay(`این صفحه برای فیدر ${faNum(f)} با ${faNum(n)} ضربهٔ کامل نفرستاده است. اول «فرمان ضربه‌ها» را با همین تعداد بزنید؛ ثبت بدون ضربه‌های فرستاده‌شده انجام نمی‌شود.`, 'warn');
+    return false;
+  }
+  const r = await fdhCall(`/api/feeder/pitch?id=${f}&strokes=${n}&pitch=${encodeURIComponent(String(pitch))}&measured=${encodeURIComponent(String(measured))}`, v => {
+    const x = (v.feeders.feeders || {})[String(f)] || {};
+    const per = (fdhNum(x.pitch_error_mm) !== null && fdhNum(x.pitch_strokes)) ? Number((x.pitch_error_mm / x.pitch_strokes).toFixed(3)) : null;
+    return `آزمون گام نوار فیدر ${faNum(f)}: ${fdhT(x.pitch_strokes)} ضربه، گام ${fdhT(x.pitch_mm, 'mm')}، طول ${fdhT(x.pitch_measured_mm, 'mm')}، خطای انباشته ${fdhT(x.pitch_error_mm, 'mm')}` +
+      (per === null ? '' : ` (${fdhT(per, 'mm')} به ازای هر ضربه)`) + `: ${x.pitch_ok === true ? 'در حد' : 'خارج از حد'}.`;
+  });
+  if (r.ok) FDH.pitchSent = null;
+  return r.ok;
+}
+
+// The card's block for the selected feeder: the last test the server holds for it, the three boxes, and the two buttons.
+function fdhRenderPitch() {
+  if (!FDH.view) { fdhPut('fdhPitch', '<div class="note">هنوز از سرور خوانده نشده است.</div>'); return; }
+  const f = FDH.sel;
+  if (f === null) { fdhPut('fdhPitch', ''); return; }
+  const rec = fdhRec(f) || {};
+  const hasTest = fdhNum(rec.pitch_error_mm) !== null && fdhNum(rec.pitch_strokes) !== null;
+  const last = hasTest
+    ? `<b>${rec.pitch_ok === true ? fdhTag('در حد', 'ok') : fdhTag('خارج از حد', 'warn')}</b> <span class="note">${fdhN(rec.pitch_strokes)} ضربه، گام ${fdhN(rec.pitch_mm, 'mm')}، طول ${fdhN(rec.pitch_measured_mm, 'mm')}، خطای انباشته ${fdhN(rec.pitch_error_mm, 'mm')}، حد ${fdhN(rec.pitch_limit_mm, 'mm')} به ازای هر ضربه · ${fdhWhen(rec.pitch_at)}</span>`
+    : '<b class="fdh-pending">آزمون نشده</b><span class="note">ضربه‌ها را بفرستید و طول اندازه‌گیری‌شده را ثبت کنید.</span>';
+  const ready = FDH.pitchSent && FDH.pitchSent.feeder === f
+    ? `<span class="note">این صفحه برای این فیدر ${faNum(FDH.pitchSent.strokes)} ضربهٔ کامل فرستاده است؛ آماده برای ثبت.</span>`
+    : '';
+  fdhPut('fdhPitch',
+    '<div class="fdh-panel"><span class="sub-title">آزمون گام نوار</span>' +
+    `<span class="note">فیدر <span class="num">${faNum(f)}</span>. گام نوار را از برچسب نوار بخوانید (معمولاً ۲، ۴ یا ۸ mm)، تعداد ضربه را بگذارید (ده تا دویست)، «فرمان ضربه‌ها» را بزنید، و طول نواری را که جلو رفته با خط‌کش بخوانید و ثبت کنید. سرور آن را با تعداد ضربه × گام می‌سنجد و خطای انباشته و خطای هر ضربه را نشان می‌دهد. حد پذیرش ۰٫۱ mm به ازای هر ضربه فرض است و روی این ماشین اندازه‌گیری نشده است.</span>` +
+    `<div class="fdh-facts"><div class="fdh-fact"><span class="fl">آخرین آزمون این فیدر</span>${last}</div></div>` +
+    '<div class="row">' +
+    `<label class="field"><span class="fl">گام نوار روی برچسب (mm)</span>${fdhNumInput('fdhPitchGap', rec.pitch_mm, { min: 0.5, max: 50, width: 104 })}</label>` +
+    `<label class="field"><span class="fl">تعداد ضربه (۱۰ تا ۲۰۰)</span>${fdhNumInput('fdhPitchN', rec.pitch_strokes !== undefined && rec.pitch_strokes !== null ? rec.pitch_strokes : 20, { min: FDH_PITCH_STROKES_MIN, max: FDH_PITCH_STROKES_MAX, width: 104 })}</label>` +
+    `<label class="field"><span class="fl">طول اندازه‌گیری‌شده با خط‌کش (mm)</span>${fdhNumInput('fdhPitchMeasured', rec.pitch_measured_mm, { min: 0, max: 10000, width: 120 })}</label>` +
+    '</div>' +
+    '<div class="toolbar"><button class="btn" onclick="fdhPitchStrokes()">فرمان ضربه‌ها</button>' +
+    '<button class="btn btn-primary" onclick="fdhPitchRecord()">ثبت اندازه و بررسی</button></div>' + ready +
+    '<div class="warn-note">⚠ ضربه‌ها به فیدر فرمان داده می‌شوند و سرور نوار را نمی‌بیند؛ عدد ثبت‌شده همان خط‌کش شماست. ماشین باید مسلح باشد و دست از نوار و فیدر دور باشد. با توقف این صفحه، ضربه‌های باقی‌مانده فرستاده نمی‌شود. ' + esc(FDH_RESIDUALS_FA) + '</div></div>');
+}
+
+// --- The ruler window check (plan step 5) ----------------------------------------------------------------------------------------
+// The operator puts the working nozzle over the feeder's pocket by eye, reads with a ruler how far the nozzle's centre is from the
+// pocket's centre, and types the offset: dx to the right (X+), dy forward (Y+), the jog buttons' own sense. The server works out the
+// radius, judges it against its limit and writes the check into the feeder's record. The route moves nothing and sends nothing.
+// ⚠ The limit is an assumption, not measured on this machine (the server writes the limit it used with every check).
+const FDH_WINDOW_MAX_MM = 10;
+// The card's block for the selected feeder: the last check the server holds for it (stale when the feeder was taught again after it),
+// the two boxes, and the button. The check's nozzle is the working nozzle the card shows, not the one last checked.
+function fdhRenderWindow() {
+  if (!FDH.view) { fdhPut('fdhWindow', '<div class="note">هنوز از سرور خوانده نشده است.</div>'); return; }
+  const f = FDH.sel;
+  if (f === null) { fdhPut('fdhWindow', ''); return; }
+  const rec = fdhRec(f) || {};
+  const sameTeach = fdhNum(rec.window_x_mm) !== null && fdhNum(rec.window_y_mm) !== null && fdhNum(rec.x_mm) !== null && fdhNum(rec.y_mm) !== null &&
+    Math.abs(rec.window_x_mm - rec.x_mm) <= 1e-6 && Math.abs(rec.window_y_mm - rec.y_mm) <= 1e-6;
+  let last;
+  if (typeof rec.window_ok !== 'boolean') last = '<b class="fdh-pending">بررسی نشده</b><span class="note">نازل را روی جیب ببرید، با خط‌کش فاصله را بخوانید و جابه‌جایی را بنویسید.</span>';
+  else if (!sameTeach) last = `${fdhTag('کهنه', 'warn')} <span class="note">فیدر پس از این بررسی دوباره یاد داده شده؛ بررسی را تکرار کنید. · ${fdhWhen(rec.window_at)}</span>`;
+  else last = `<b>${rec.window_ok === true ? fdhTag('در حد', 'ok') : fdhTag('خارج از حد', 'warn')}</b> <span class="note">نازل ${fdhN(rec.window_nozzle)}، جابه‌جایی X ${fdhN(rec.window_dx_mm, 'mm')}، Y ${fdhN(rec.window_dy_mm, 'mm')}، شعاع ${fdhN(rec.window_error_mm, 'mm')} در برابر حد ${fdhN(rec.window_limit_mm, 'mm')} · ${fdhWhen(rec.window_at)}</span>`;
+  fdhPut('fdhWindow',
+    '<div class="fdh-panel"><span class="sub-title">پنجرهٔ برداشت با خط‌کش</span>' +
+    `<span class="note">فیدر <span class="num">${faNum(f)}</span>، با نازل <span class="num">${faNum(FDH.nozzle)}</span> (نازل انتخاب‌شده در بالای کارت). نازل را با دست روی جیب این فیدر ببرید، سپس با خط‌کش فاصلهٔ مرکز نازل تا مرکز جیب را بخوانید و بنویسید. جابه‌جایی به راست (X+) مثبت است و به جلو (Y+) مثبت. حد ${fdhT(0.5, 'mm')} فرض است و روی این ماشین اندازه‌گیری نشده است.</span>` +
+    `<div class="fdh-facts"><div class="fdh-fact"><span class="fl">آخرین بررسی این فیدر</span>${last}</div></div>` +
+    '<div class="row">' +
+    `<label class="field"><span class="fl">جابه‌جایی در X (mm)، راست مثبت</span>${fdhNumInput('fdhWinDx', rec.window_dx_mm, { min: -FDH_WINDOW_MAX_MM, max: FDH_WINDOW_MAX_MM, width: 120 })}</label>` +
+    `<label class="field"><span class="fl">جابه‌جایی در Y (mm)، جلو مثبت</span>${fdhNumInput('fdhWinDy', rec.window_dy_mm, { min: -FDH_WINDOW_MAX_MM, max: FDH_WINDOW_MAX_MM, width: 120 })}</label>` +
+    '</div>' +
+    '<div class="toolbar"><button class="btn btn-primary" onclick="fdhWindowRecord()">ثبت بررسی پنجره</button></div>' +
+    '<div class="warn-note">⚠ سرور نازل و جیب را نمی‌بیند؛ عدد ثبت‌شده همان خط‌کش شماست. این بررسی هیچ حرکتی نمی‌فرستد. ' + esc(FDH_RESIDUALS_FA) + '</div></div>');
+}
+
+// «ثبت بررسی پنجره»: the two offsets as typed, with the working nozzle, sent to the server, which writes the check. Nothing is sent to a
+// board. A box that the browser cannot read, or a number outside ±10 mm, is said so and nothing is sent.
+async function fdhWindowRecord() {
+  const f = fdhNeedFeeder();
+  if (f === null) return false;
+  const dx = fdhPitchRead('fdhWinDx', 'جابه‌جایی در X (mm)', -FDH_WINDOW_MAX_MM, FDH_WINDOW_MAX_MM, false);
+  if (dx === null) return false;
+  const dy = fdhPitchRead('fdhWinDy', 'جابه‌جایی در Y (mm)', -FDH_WINDOW_MAX_MM, FDH_WINDOW_MAX_MM, false);
+  if (dy === null) return false;
+  const n = FDH.nozzle;
+  const r = await fdhCall(`/api/feeder/window?id=${f}&nozzle=${n}&dx=${encodeURIComponent(String(dx))}&dy=${encodeURIComponent(String(dy))}`, v => {
+    const x = (v.feeders.feeders || {})[String(f)] || {};
+    return `بررسی پنجرهٔ فیدر ${faNum(f)} با نازل ${faNum(n)}: شعاع ${fdhT(x.window_error_mm, 'mm')} در برابر حد ${fdhT(x.window_limit_mm, 'mm')}: ${x.window_ok === true ? 'در حد' : 'خارج از حد'}.`;
+  });
+  return r.ok;
+}
+
 // «برو ببین»: a gantry move, so a routine of this page in the 0201 card's sense (PAGE_MOTION): refused while a plan of that card runs,
 // and the page's own runner is not interrupted by it. It asks for the move, then waits for a status that says the gantry is idle AND
 // has the counter on the point sent (never for the first idle alone: the server documents that an axis can read idle before its move
@@ -9057,6 +9453,122 @@ async function fdhSettingsSave() {
   return r.ok;
 }
 // === FDH END ===
+
+// === TP BEGIN ===
+// Plan step 3, the measured placement of the parts. The operator's points go to the server, which compares them with the saved job's CSV
+// points and writes test-placement.json (POST /api/test-placement/measure); the report is read from GET /api/test-placement/report. Nothing
+// here moves the machine, and the server reads nothing on the board: the points and both limits are the operator's. The limits shown by
+// default are assumptions, not measured on this machine. The checklist's stage is the server's (Get-TestPlacementStage), not this card's.
+// The card's own formatting and table writer: the same Persian digits and decimal mark as the feeder card, kept here so this block
+// depends on no name of the feeder block.
+const tpFa = v => {
+  if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+  const x = Number(v);
+  if (!Number.isFinite(x)) return null;
+  const t = String(Number(Math.abs(x).toFixed(3)));
+  const s = faNum(t).replace('.', '\u066B');
+  return (x < 0 && Number(t) !== 0) ? '\u200E\u2212' + s : s;
+};
+const tpN = (v, unit) => { const s = tpFa(v); return s === null ? 'نامعلوم' : `<span class="num">${esc(s)}</span>` + (unit ? ' ' + esc(unit) : ''); };
+const tpTag = (text, cls) => `<span class="tag ${cls}">${esc(text)}</span>`;
+let tpHtml = '';
+function tpPut(html) {
+  if (tpHtml === html) return;
+  const host = document.getElementById('tpTable');
+  if (!host) return;
+  host.innerHTML = html;
+  tpHtml = html;
+}
+const TP = { busy: false, view: null };
+function tpSay(text, kind) {
+  const el = document.getElementById('tpOut');
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'note tp-out' + (kind ? ' tp-' + kind : '');
+}
+function tpBusyUi() {
+  const card = document.getElementById('tpCard');
+  if (card) card.setAttribute('aria-busy', String(TP.busy));
+}
+// The card's facts and table, from one view of the server. Both are drawn from the server's answer only.
+function tpShowView(d) {
+  TP.view = d;
+  const badge = document.getElementById('tpState');
+  const facts = document.getElementById('tpFacts');
+  const s = d.report ? d.report.summary : null;
+  const whole = d.why === 'ok' && s && s.all_pass === true && d.job_matches === true;
+  if (badge) badge.textContent = d.why !== 'ok' ? 'ثبت نشده' : (whole ? 'همه در حد' : 'ناقص');
+  if (d.why !== 'ok') {
+    const why = {
+      no_job: 'کاری ذخیره نشده است؛ کار را در زبانهٔ «📐 برد و چیدمان» ذخیره کنید.',
+      job: 'فایل کار خوانده نمی‌شود: ' + (d.job_problem || '') + '.',
+      file: 'فایل اندازه‌گیری خوانده نمی‌شود: ' + (d.file_problem || '') + '. سرور آن را جایگزین نمی‌کند.',
+      no_measurement: 'هنوز اندازه‌گیری‌ای برای این کار ثبت نشده است.',
+    };
+    if (facts) facts.textContent = why[d.why] || 'وضعیت نامعلوم است.';
+    tpPut('');
+    return;
+  }
+  const n = v => tpFa(v) === null ? 'نامعلوم' : tpFa(v);
+  if (facts) facts.textContent = `${n(s.measured)} از ${n(s.parts)} قطعه اندازه‌گیری شده؛ ${n(s.pass)} در حد، ${n(s.fail)} خارج از حد، ${n(s.not_measured)} اندازه‌گیری‌نشده، ${n(s.unmatched)} نقطهٔ بی‌قطعه. حد فاصله ${n(d.limits.xy_mm)} mm و حد چرخش ${n(d.limits.rot_deg)} درجه. ` +
+    (d.job_matches === true ? '' : 'کار از زمان اندازه‌گیری تغییر کرده است؛ اندازه‌گیری را برای کار فعلی تکرار کنید. ') + `ثبت (UTC): ${String(d.measured_at || '').slice(0, 19).replace('T', ' ') || 'نامعلوم'}.`;
+  const rows = d.report.rows.map(r => {
+    const measured = r.status === 'not_measured';
+    const tag = r.status === 'pass' ? tpTag('در حد', 'ok') : r.status === 'fail' ? tpTag('خارج از حد', 'warn') : tpTag('اندازه‌گیری نشده', '');
+    return `<tr><td><bdi>${esc(r.ref)}</bdi></td><td>${tag}</td>` +
+      `<td>${tpN(r.target_x, 'mm')}، ${tpN(r.target_y, 'mm')}</td>` +
+      `<td>${measured ? '—' : tpN(r.measured_x, 'mm') + '، ' + tpN(r.measured_y, 'mm')}</td>` +
+      `<td>${measured ? '—' : tpN(r.dist, 'mm')}</td>` +
+      `<td>${measured || r.drot === null || r.drot === undefined ? '—' : tpN(r.drot, '°')}</td></tr>`;
+  }).join('');
+  tpPut(`<div class="tbl-host"><table><thead><tr><th>قطعه</th><th>نتیجه</th><th>جای روی CSV (x، y)</th><th>جای اندازه‌گیری‌شده</th><th>فاصله</th><th>چرخش</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+}
+// The report, read from the server. A read that is refused or lost says so and changes nothing on the card.
+async function tpLoad() {
+  if (TP.busy) return;
+  try {
+    const d = await serverFetch('/api/test-placement/report', {}, jsonOr(() => null));
+    if (d && typeof d.error === 'string') { tpSay(translateRefusal(d.error, d.code), 'bad'); return; }
+    if (d && d.success === true && d.why !== undefined) { tpShowView(d); return; }
+    tpSay('گزارش اندازه‌گیری خوانده نشد.', 'bad');
+  } catch (e) {
+    tpSay('گزارش اندازه‌گیری خوانده نشد: جواب سرور نرسید.', 'bad');
+  }
+}
+// Records the points typed in the box, with the two limits the card holds. The server refuses a point it cannot place, and then nothing is written.
+async function tpMeasure() {
+  if (TP.busy) { tpSay('یک ثبت دیگر در راه است؛ صبر کنید.', 'warn'); return; }
+  const text = document.getElementById('tpText').value;
+  if (text.trim() === '') { tpSay('نقطه‌ای وارد نشده است. یک خط برای هر قطعه: ref,x_mm,y_mm', 'warn'); return; }
+  const xy = document.getElementById('tpXy').value.trim();
+  const rot = document.getElementById('tpRot').value.trim();
+  TP.busy = true;
+  tpBusyUi();
+  try {
+    let d = null;
+    try {
+      d = await serverFetch(`/api/test-placement/measure?xy=${encodeURIComponent(xy)}&rot=${encodeURIComponent(rot)}`, { method: 'POST', body: text }, jsonOr(() => null));
+    } catch (e) {
+      tpSay('جواب سرور نرسید (توقف، قطع شبکه یا زمان). ممکن است ثبت انجام شده باشد؛ گزارش دوباره خوانده می‌شود.', 'bad');
+      await tpLoad();
+      return;
+    }
+    if (d && typeof d === 'object' && typeof d.error === 'string') {
+      tpSay(translateRefusal(d.error, d.code), 'bad');
+      return;
+    }
+    if (d && d.success === true && d.why !== undefined) {
+      tpShowView(d);
+      tpSay(d.message || 'اندازه‌گیری ثبت شد.', 'ok');
+      return;
+    }
+    tpSay('جواب سرور خوانده نشد. گزارش را بخوانید تا وضعیت واقعی را ببینید.', 'bad');
+  } finally {
+    TP.busy = false;
+    tpBusyUi();
+  }
+}
+// === TP END ===
 
 // === RPL BEGIN ===
 // ================ Run plan: the page builds it, the server checks it, nothing moves (production-cycle plan step 17) ================
@@ -10988,11 +11500,13 @@ function teachBoardOrigin() {
   if (!machineState.datum_set) { alert(switchHomeOn() ? 'اول در زبانه‌ی حرکت یک بار «⟲ ریست» را بزنید تا گانتری Home شود.' : 'اول در زبانه‌ی حرکت مرجع بگیرید: سنسورها هنوز تأیید نشده‌اند، پس فعلاً «📍 مرجع دستی گوشه».'); return; }
   if (!confirm(`مرکز دوربین بالا الان دقیقاً روی مبدأ برد (نقطه‌ی 0,0 فایل CAD) است؟\nموقعیت فعلی: X=${machineState.x} Y=${machineState.y}`)) return;
   const hadOrigin = !!boardOrigin;
-  boardOrigin = { x: +machineState.x, y: +machineState.y };
+  // The origin is stored with the datum it was taken against (datum_id): the checklist's board stage reads a later datum as a different one.
+  boardOrigin = { x: +machineState.x, y: +machineState.y, datum_id: machineState.datum_id || null };
   // Every verified position was verified against the old origin.
   if (hadOrigin) components.forEach(c => c.verified = false);
   clearFidResult('مبدأ برد عوض شد', true);
   logAction(`مبدأ برد ثبت شد: X=${boardOrigin.x} Y=${boardOrigin.y}` + (hadOrigin ? ' (تأییدهای قبلی پاک شد)' : ''));
+  setupRefresh();   // the card is read again, but its board origin stage reads the SAVED job file, not this page value: the origin just taken shows there only after a job save
   refreshPlacement();
 }
 
@@ -11477,6 +11991,7 @@ async function saveJob() {
     const d = await serverFetch('/api/job/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(job) });
     if (d.error) throw new Error(d.error);
     logAction(`کار با ${components.length} قطعه ذخیره شد.`);
+    setupRefresh();   // the checklist's board stages read the saved job
   } catch (e) { alert('ذخیره نشد: ' + e.message); }
 }
 
@@ -11501,6 +12016,7 @@ async function loadJob() {
     selectedIdx = -1; selectedCopy = 0;
     refreshPlacement();
     logAction(`کار ذخیره‌شده (${d.saved_at || ''}) با ${components.length} قطعه بارگذاری شد.`);
+    setupRefresh();   // the checklist is read again after a job load
   } catch (e) { alert('بارگذاری نشد: ' + e.message); }
 }
 
@@ -12035,6 +12551,208 @@ async function resetProductionCounters() {
   } catch (e) { showToast('سرور جواب نداد.'); return; }
   await loadProductionStats();
 }
+
+// GAUGES BEGIN
+// --- Hand readings of the air and vacuum gauges (plan step 5) --------------------------------------------------------------------
+// The operator reads a gauge with his eyes, types the number it shows and the unit it shows, and records it. The server stores them as
+// typed: nothing is converted, judged or sensed, and the two stages stay «حسگر ندارد» whatever is recorded. The units are the server's
+// lists (webui-server.ps1, $gaugeUnits); a unit the server does not list is refused, not converted. This block writes (POST
+// /api/gauges/record) and is the only one that does; the checklist block above only reads.
+const GAUGE_KINDS = [
+  { kind: 'air', label: 'هوای فشرده', units: ['bar', 'MPa', 'kPa', 'psi', 'kgf/cm2'] },
+  { kind: 'vacuum', label: 'وکیوم', units: ['kPa', 'mmHg', 'inHg', 'bar', 'psi'] },
+];
+const GAUGE_VALUE_MIN = -1000, GAUGE_VALUE_MAX = 1000;
+let gaugeHtml = '';
+let gaugeBusy = false;
+function gaugeSay(text, kind) {
+  const el = document.getElementById('gaugeMsg');
+  if (!el) return;
+  el.textContent = String(text);
+  el.className = 'gauge-msg note' + (kind ? ' ' + kind : '');
+}
+// Draws the two readings and their entry boxes. Drawn again only when a stored reading or the problem changes, so a box the operator has
+// typed into is kept while the checklist is read again. The kind just recorded starts empty (cleared): its reading has changed.
+function gaugeDraw(g, cleared) {
+  const host = document.getElementById('gaugeRows');
+  if (!host || !g || typeof g !== 'object') return;
+  const problem = typeof g.problem === 'string' ? g.problem : '';
+  let html = problem ? `<div class="warn-note">${esc('خوانش‌های دستی خوانده نشد؛ فایل دست نزده شده است: ' + problem)}</div>` : '';
+  for (const k of GAUGE_KINDS) {
+    const r = g[k.kind];
+    const last = (r && typeof r === 'object' && fdhNum(r.value) !== null)
+      ? `<b><span class="num">${esc(fdhFa(r.value))}</span> ${esc(String(r.unit))}</b><span class="note">${fdhWhen(String(r.at))} · با دست نوشته شده، نه حسگر</span>`
+      : '<b class="gauge-pending">ثبت نشده</b><span class="note">هنوز خوانشی با دست برای این گیج ثبت نشده است.</span>';
+    const opts = k.units.map(u => `<option value="${esc(u)}">${esc(u)}</option>`).join('');
+    html += `<div class="gauge-panel"><span class="sub-title">${esc(k.label)}</span>` +
+      `<div class="gauge-facts"><div class="gauge-fact"><span class="fl">آخرین خوانش دستی</span>${last}</div></div>` +
+      '<div class="row">' +
+      `<label class="field"><span class="fl">عددی که گیج نشان می‌دهد (${esc(fdhT(GAUGE_VALUE_MIN))} تا ${esc(fdhT(GAUGE_VALUE_MAX))})</span><input id="gauge_${k.kind}_value" class="fi num" type="text" inputmode="decimal" dir="ltr" autocomplete="off" style="width:120px"></label>` +
+      `<label class="field"><span class="fl">واحد گیج</span><select id="gauge_${k.kind}_unit" class="fi">${opts}</select></label>` +
+      `<button class="btn btn-primary" onclick="gaugeRecord('${k.kind}')">ثبت خوانش ${esc(k.label)}</button>` +
+      '</div></div>';
+  }
+  if (html === gaugeHtml) return;
+  const keep = {};
+  for (const k of GAUGE_KINDS) {
+    const v = document.getElementById('gauge_' + k.kind + '_value');
+    const u = document.getElementById('gauge_' + k.kind + '_unit');
+    if (v && u && k.kind !== cleared) keep[k.kind] = { value: v.value, unit: u.value };
+  }
+  host.innerHTML = html;
+  gaugeHtml = html;
+  for (const k of GAUGE_KINDS) {
+    const kv = keep[k.kind];
+    if (!kv) continue;
+    const v = document.getElementById('gauge_' + k.kind + '_value');
+    const u = document.getElementById('gauge_' + k.kind + '_unit');
+    if (v) v.value = kv.value;
+    if (u) u.value = kv.unit;
+  }
+}
+// «ثبت خوانش»: the number and unit as typed, refused here (nothing sent) when the box is not a number in range. The server answers with
+// both readings; the page draws them and refreshes the checklist, whose two stages stay «حسگر ندارد».
+async function gaugeRecord(kind) {
+  const k = GAUGE_KINDS.find(x => x.kind === kind);
+  if (!k) return false;
+  if (gaugeBusy) { gaugeSay('خوانش قبلی هنوز جواب نگرفته است؛ صبر کنید.', 'warn'); return false; }
+  const vEl = document.getElementById('gauge_' + kind + '_value');
+  const uEl = document.getElementById('gauge_' + kind + '_unit');
+  const raw = vEl ? String(vEl.value).trim() : '';
+  const t = raw === '' ? null : fdhParse(raw);
+  const x = t === null ? NaN : Number(t);
+  if (!isFinite(x) || x < GAUGE_VALUE_MIN || x > GAUGE_VALUE_MAX) {
+    gaugeSay(`«${raw || '—'}» برای خوانش ${k.label} باید عددی از ${fdhT(GAUGE_VALUE_MIN)} تا ${fdhT(GAUGE_VALUE_MAX)} باشد. هیچ چیزی ثبت نشد.`, 'warn');
+    return false;
+  }
+  const unit = uEl ? String(uEl.value) : '';
+  gaugeBusy = true;
+  let d = null;
+  try {
+    d = await serverFetch(`/api/gauges/record?kind=${encodeURIComponent(kind)}&value=${encodeURIComponent(String(x))}&unit=${encodeURIComponent(unit)}`, { method: 'POST' }, jsonOr(() => null));
+  } catch (e) { d = null; }
+  gaugeBusy = false;
+  if (!d || typeof d !== 'object') {
+    gaugeSay('جواب سرور خوانده نشد؛ نمی‌دانیم خوانش ثبت شده یا نه. «به‌روزرسانی» فهرست را بزنید تا آنچه ثبت شده ببینید.', 'bad');
+    return false;
+  }
+  if (typeof d.error === 'string') {
+    const fa = translateRefusal(d.error, d.code);
+    gaugeSay(fa, 'bad');
+    showToast(fa);
+    logAction('⚠️ خطا: ' + d.error);
+    return false;
+  }
+  if (d.success !== true || !d.gauges || typeof d.gauges !== 'object') {
+    gaugeSay('جواب سرور از نوع انتظار نبود؛ نمی‌دانیم خوانش ثبت شده یا نه. «به‌روزرسانی» فهرست را بزنید.', 'bad');
+    return false;
+  }
+  gaugeDraw(d.gauges, kind);
+  const said = `خوانش ${k.label} ثبت شد: ${fdhT(x)} ${unit}. با دست نوشته شده است؛ وضعیت این مرحله را تغییر نمی‌دهد.`;
+  gaugeSay(said, 'ok');
+  logAction('گیج‌ها: ' + said);
+  setupRefresh();
+  return true;
+}
+// GAUGES END
+
+// SETUP-STATUS BEGIN
+// The startup checklist card (setup stages, step 1; docs/SETUP-STATUS.md). It draws GET /api/setup/status and nothing else: no
+// poller, no request at boot, no write, no motion. The server decides every state; this only says it. Not a safety function.
+// It is read when the Production tab opens, after Reset, the sensor check, the Z zero, the head reset, a feeder change, a job save or load
+// (their own hooks), and on «به‌روزرسانی».
+const SETUP_STATES = {
+  done:       { fa: 'انجام شد',   cls: 'ok' },
+  partial:    { fa: 'ناقص',       cls: 'warn' },
+  missing:    { fa: 'انجام نشده', cls: 'bad' },
+  not_sensed: { fa: 'حسگر ندارد', cls: 'dim' },
+  not_built:  { fa: 'ساخته نشده', cls: 'dim' },
+};
+const SETUP_GROUPS = { start: 'شروع دستگاه', nozzle: 'نازل‌ها', feeder: 'فیدرها', board: 'برد', run: 'اجرا' };
+let setupInflight = false;   // one read at a time
+let setupAgain = false;      // a read was asked for while one was in flight: it runs once more after that one
+let setupShown = false;      // a valid answer has been drawn at least once
+
+function setupState(s) {
+  return Object.prototype.hasOwnProperty.call(SETUP_STATES, s) ? SETUP_STATES[s] : { fa: 'نامشخص', cls: 'bad' };
+}
+
+function setupShowErr(text) {
+  const err = document.getElementById('setupErr');
+  if (!err) return;
+  if (text) { err.textContent = text; err.style.display = ''; }
+  else { err.textContent = ''; err.style.display = 'none'; }
+}
+
+// Draws an answer: the stages in the server's order, grouped, each with its state, detail and next step. Every value that
+// comes from the server is escaped where it is drawn.
+function setupRender(d) {
+  const list = document.getElementById('setupList');
+  const sum = document.getElementById('setupSummary');
+  const at = document.getElementById('setupAt');
+  if (!list || !sum) return;
+  const stages = Array.isArray(d.stages) ? d.stages : [];
+  const counts = { done: 0, partial: 0, missing: 0, not_sensed: 0, not_built: 0 };
+  stages.forEach(s => { const k = String(s.state); if (Object.prototype.hasOwnProperty.call(counts, k)) counts[k]++; });
+  sum.textContent = `${faNum(stages.length)} مورد: ${faNum(counts.done)} انجام شد؛ ${faNum(counts.partial)} ناقص؛ ` +
+    `${faNum(counts.missing)} انجام نشده؛ ${faNum(counts.not_sensed)} حسگر ندارد؛ ${faNum(counts.not_built)} ساخته نشده.`;
+  let html = '';
+  let group = null;
+  for (const s of stages) {
+    const g = String(s.group);
+    if (g !== group) {
+      const gname = Object.prototype.hasOwnProperty.call(SETUP_GROUPS, g) ? SETUP_GROUPS[g] : g;
+      html += `<li class="su-group">${esc(gname)}</li>`;
+      group = g;
+    }
+    const st = setupState(String(s.state));
+    html += `<li class="su-item"><div class="su-hd"><span class="tag ${st.cls}">${esc(st.fa)}</span><b>${esc(s.title)}</b></div>` +
+      `<div class="su-detail">${esc(s.detail)}</div>` +
+      (s.action ? `<div class="su-action">${esc(s.action)}</div>` : '') +
+      `</li>`;
+  }
+  list.innerHTML = html;
+  // When the server read the stages (generated_at, its own clock, in UTC), shown in this browser's clock as the other read times are.
+  const when = Date.parse(String(d.generated_at || ''));
+  if (at) at.textContent = Number.isFinite(when) ? 'خوانده‌شده در ساعت ' + new Date(when).toLocaleTimeString() : '';
+}
+
+// Reads the checklist with one GET. A read asked for while one is in flight runs once more after it, so a change made meanwhile
+// (a Reset, a sensor check) is not drawn over. An aborted read (STOP, Disarm) leaves the card as it is; a failed one keeps the
+// last answer drawn and says so. Never throws.
+async function setupRefresh() {
+  if (setupInflight) { setupAgain = true; return; }
+  setupInflight = true;
+  const btn = document.getElementById('setupRefreshBtn');
+  const card = document.getElementById('setupCard');
+  if (btn) btn.disabled = true;
+  if (card) card.setAttribute('aria-busy', 'true');
+  const failed = () => 'پاسخ سرور نرسید؛ دوباره به‌روزرسانی را بزنید.' + (setupShown ? ' فهرست زیر آخرین پاسخ خوانده‌شده است.' : '');
+  try {
+    const d = await serverFetch('/api/setup/status', { method: 'GET' }, jsonOr(() => null));
+    if (d && typeof d === 'object' && Array.isArray(d.stages) && d.stages.length > 0) {
+      setupRender(d);
+      if (d.gauges) gaugeDraw(d.gauges);
+      setupShown = true;
+      setupShowErr(d.problem ? String(d.problem) : '');
+    } else if (d && typeof d === 'object' && typeof d.problem === 'string' && d.problem) {
+      // A failed read answers with no stages. The card keeps the last answer it drew, and the server's problem text is shown above it.
+      setupShowErr(String(d.problem) + (setupShown ? ' فهرست زیر آخرین پاسخ خوانده‌شده است.' : ''));
+    } else {
+      setupShowErr(failed());
+    }
+  } catch (e) {
+    // STOP or Disarm aborted the read: no read is queued after it (a page's loads end with the stop), and the card stays as it was.
+    if (e && e.name === 'AbortError') setupAgain = false;
+    else setupShowErr(failed());
+  } finally {
+    setupInflight = false;
+    if (btn) btn.disabled = false;
+    if (card) card.removeAttribute('aria-busy');
+    if (setupAgain) { setupAgain = false; setupRefresh(); }
+  }
+}
+// SETUP-STATUS END
 
 function renderProduction() {
   const c = prodStats.counters, recent = prodStats.recent.slice().reverse();   // newest first

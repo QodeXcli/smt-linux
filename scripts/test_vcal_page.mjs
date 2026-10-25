@@ -4388,6 +4388,63 @@ const bridgePosts = p => p.requests.filter(r => r.method === 'POST' && r.path.st
   report('hand calibration, nozzle 2: its offset is the centre - where the gantry stands; the centre and nozzle 1 unchanged',
     f5 && s4.length === 4 && s4[3].nozzles['2'].offset_x_mm === -20.5 && s4[3].nozzles['2'].offset_y_mm === 0.05 && canon(s4[3].bottom_camera_center) === canon(file.bottom_camera_center)
       && s4[3].nozzles['1'].offset_x_mm === 0 && s4[3].nozzles['1'].offset_y_mm === 0, canon(s4[3]));
+  // The four-point phase (production-cycle plan step 4) travels with the save, for the selected nozzle only: the page's table copy holds it,
+  // and the body posts it beside wobble_um. A null is posted as null, so a test that found no direction clears the file's old phase. A nozzle
+  // with no phase field on the page posts none. The save still refuses unless the selected nozzle is the one on the bottom camera.
+  // The B3 axis session's angle, which the file holds for nozzle 2: a save carries it back unchanged, and the four-point phase is a separate field.
+  file.nozzles[2].wobble_phase_deg = 25;
+  p.page("calibData = { offset_frame: 'nozzle_1', nozzles: { 2: { id: 2, wobble_um: 14.1, runout_phase_deg: 40 } } }");
+  p.page("document.getElementById('calibNozSelect').value = '2'; bottomCamNozzle = 2");
+  p.state.x = 140.5; p.state.y = 59.95;
+  const f6 = await run('saveCurrentCalibration()');
+  await p.settle();   // the table reload that the save starts must finish before the page's copy is set again
+  const s5 = posts('/api/calibration/save');
+  report('the four-point phase of the selected nozzle is saved with its wobble: the posted nozzle 2 carries runout_phase_deg 40 and wobble_um 14.1, and the file\'s B3 angle (wobble_phase_deg 25) comes back unchanged',
+    f6 && s5.length === 5 && s5[4].nozzles['2'].runout_phase_deg === 40 && s5[4].nozzles['2'].wobble_um === 14.1 && s5[4].nozzles['2'].wobble_phase_deg === 25,
+    canon(s5[4] && s5[4].nozzles));
+  p.page("calibData = { offset_frame: 'nozzle_1', nozzles: { 2: { id: 2, wobble_um: null, runout_phase_deg: null } } }");
+  p.page("document.getElementById('calibNozSelect').value = '2'; bottomCamNozzle = 2");
+  p.state.x = 140.5; p.state.y = 59.95;
+  const f7 = await run('saveCurrentCalibration()');
+  await p.settle();
+  const s6 = posts('/api/calibration/save');
+  report('a null phase on the page is posted as null: a test that found no direction clears the file\'s old phase',
+    f7 && s6.length === 6 && s6[5].nozzles['2'].runout_phase_deg === null, canon(s6[5] && s6[5].nozzles));
+  p.page("calibData = { offset_frame: 'nozzle_1', nozzles: { 2: { id: 2, wobble_um: 14.1 } } }");
+  p.page("document.getElementById('calibNozSelect').value = '2'; bottomCamNozzle = 2");
+  p.state.x = 140.5; p.state.y = 59.95;
+  const f8 = await run('saveCurrentCalibration()');
+  await p.settle();
+  const s7 = posts('/api/calibration/save');
+  report('a page with no phase field for the nozzle posts no runout phase, and the file\'s B3 angle is posted as the file has it',
+    f8 && s7.length === 7 && !('runout_phase_deg' in s7[6].nozzles['2']) && s7[6].nozzles['2'].wobble_phase_deg === 25 && s7[6].nozzles['2'].wobble_um === 14.1, canon(s7[6] && s7[6].nozzles));
+  // The page's copy holds a B3 angle for nozzle 2 (99) and a phase for nozzle 4 (77). Neither belongs to this save: the file's own B3 angle (25)
+  // comes back for nozzle 2, and nozzle 4 takes no phase from the page.
+  p.page("calibData = { offset_frame: 'nozzle_1', nozzles: { 2: { id: 2, wobble_um: 14.1, runout_phase_deg: 40, wobble_phase_deg: 99 }, 4: { id: 4, runout_phase_deg: 77 } } }");
+  p.page("document.getElementById('calibNozSelect').value = '2'; bottomCamNozzle = 2");
+  p.state.x = 140.5; p.state.y = 59.95;
+  const fB = await run('saveCurrentCalibration()');
+  await p.settle();
+  const sB = posts('/api/calibration/save');
+  // The file holds nozzles 1 and 2 only, so the save must not add a nozzle 4 from the page's copy (its phase 77).
+  report('a save writes the file\'s B3 angle for nozzle 2 (25), not the page\'s copy (99), and takes no phase from the page for nozzle 4 (77), which the file does not hold',
+    fB && sB.length === 8 && sB[7].nozzles['2'].wobble_phase_deg === 25 && sB[7].nozzles['2'].runout_phase_deg === 40
+      && !('4' in sB[7].nozzles), canon(sB[7] && sB[7].nozzles));
+  // The result line when a nozzle is selected: a stored phase is shown with the caveat of a test's result line; none is said when there is none.
+  p.page("calibData = { nozzles: { 3: { wobble_um: 14.1, runout_phase_deg: 40 }, 4: { wobble_um: 9, runout_phase_deg: null }, 5: { wobble_um: null, runout_phase_deg: 12 }, 6: { wobble_um: 9, wobble_phase_deg: 70 } } }");
+  p.page("document.getElementById('calibNozSelect').value = '3'; onCalibNozzleChange()");
+  const sel3 = String(p.page("document.getElementById('wobbleResult').textContent"));
+  p.page("document.getElementById('calibNozSelect').value = '4'; onCalibNozzleChange()");
+  const sel4 = String(p.page("document.getElementById('wobbleResult').textContent"));
+  p.page("document.getElementById('calibNozSelect').value = '5'; onCalibNozzleChange()");
+  const sel5 = String(p.page("document.getElementById('wobbleResult').textContent"));
+  report('selecting a nozzle shows its stored phase with the caveat of a test result, and says nothing of a phase when none is stored',
+    sel3 === 'لنگی شفت: 14.1 µm · فاز: 40.0° (فریم تصویر دوربین تأیید نشده؛ ثبت‌شده، به چرخش اعمال نمی‌شود)' && sel4 === 'لنگی شفت: 9 µm'
+    && sel5 === 'لنگی شفت: اندازه‌گیری نشده', JSON.stringify([sel3, sel4, sel5]));
+  p.page("document.getElementById('calibNozSelect').value = '6'; onCalibNozzleChange()");
+  const sel6 = String(p.page("document.getElementById('wobbleResult').textContent"));
+  report('a B3 angle (wobble_phase_deg) is not shown as the zero-theta phase: a nozzle that holds only that field shows its wobble alone',
+    sel6 === 'لنگی شفت: 9 µm', sel6);
   const fnBody = name => (new RegExp(`^async function ${name}\\(([^)]*)\\) \\{([\\s\\S]*?)^\\}`, 'm').exec(code) || ['', '', ''])[2];
   report('nothing after step 1 needs its imprint (wiz.off1), and step 1 sends no nozzle offset', fnBody('wizImprintRun').length > 100 && !/nozzles/.test(fnBody('wizImprintRun'))
     && !fnBody('wizNozzleOverBottomRun').includes('off1') && !fnBody('saveCurrentCalibration').includes('off1') && fnBody('saveCurrentCalibration').length > 100);
@@ -5337,11 +5394,18 @@ for (const [what, set] of [['the runner', 'autoRunning = true'], ['a hand step',
 // ---- the matrix's own fields: a hostile letter, phase, focus depth or last-cal date is escaped, not written as markup ----
 {
   const pm = await bootPage({ cam_xx: null, bcam_xx: null }, null);
-  pm.page(`renderCalibTable({ nozzles: { 1: { letter: '<i>L</i>', wobble_phase_deg: '<b>p</b>', focus_z_steps: '<u>z</u>', last_cal: '<s>d</s>' } } })`);
+  pm.page(`renderCalibTable({ nozzles: { 1: { letter: '<i>L</i>', runout_phase_deg: '<b>p</b>', focus_z_steps: '<u>z</u>', last_cal: '<s>d</s>' } } })`);
   const tb = String(pm.page("document.getElementById('calibTableBody').innerHTML"));
-  report('C8 matrix: a hostile letter, phase, focus depth and last-cal date are escaped in their cells',
-    tb.includes('&lt;i&gt;L&lt;/i&gt;') && tb.includes('&lt;b&gt;p&lt;/b&gt;') && tb.includes('&lt;u&gt;z&lt;/u&gt;') && tb.includes('&lt;s&gt;d&lt;/s&gt;')
-    && !tb.includes('<i>L</i>') && !tb.includes('<b>p</b>') && !tb.includes('<u>z</u>') && !tb.includes('<s>d</s>'), tb.slice(0, 200));
+  // The phase cell (step 4) is written only from a finite number, so a hostile string there is not written at all: it reads as a dash.
+  report('C8 matrix: a hostile letter, focus depth and last-cal date are escaped in their cells; a phase that is not a number is a dash, not text',
+    tb.includes('&lt;i&gt;L&lt;/i&gt;') && tb.includes('&lt;u&gt;z&lt;/u&gt;') && tb.includes('&lt;s&gt;d&lt;/s&gt;')
+    && !tb.includes('<i>L</i>') && !tb.includes('<u>z</u>') && !tb.includes('<s>d</s>') && !tb.includes('<b>p</b>') && !tb.includes('&lt;b&gt;p'), tb.slice(0, 200));
+  // The phase column: a finite phase is shown to one decimal with the degree sign; a missing one (null, or no field) is a dash, never 0.
+  pm.page(`renderCalibTable({ nozzles: { 1: { runout_phase_deg: 40 }, 2: { runout_phase_deg: null }, 3: { runout_phase_deg: -170.04 }, 4: {}, 5: { wobble_phase_deg: 25 } } })`);
+  const tbp = String(pm.page("document.getElementById('calibTableBody').innerHTML"));
+  const phaseCells = [...tbp.matchAll(/<td class="mono">([^<]*)<\/td>/g)].map(m => m[1]).filter(t => /°$|^—$/.test(t)).slice(0, 5);
+  report('C8 matrix: the phase cell shows 40.0°, -170.0° for finite runout phases, and a dash for null, missing, or a B3 angle alone, never 0°',
+    phaseCells.length === 5 && phaseCells[0] === '40.0°' && phaseCells[1] === '—' && phaseCells[2] === '-170.0°' && phaseCells[3] === '—' && phaseCells[4] === '—', JSON.stringify(phaseCells));
   pm.off();
 }
 

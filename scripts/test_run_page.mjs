@@ -1938,7 +1938,12 @@ for (const [what, answers, want] of [['the first confirm is declined', [false], 
       const before = h.requests.length;
       await h.page('pressReset()');
       const rq = h.requests.slice(before).filter(r => r.path !== '/api/status');
-      report(`the Reset with ${what} asks nothing extra: no held-part confirm and no read of cycle.json, one POST to /api/datum/reset`, confirmsOf(h).length === 0 && rq.length === 1 && rq[0].path === '/api/datum/reset', rq.map(r => r.path).join(','));
+      // The checklist (setup stages, step 1) is read once after a Reset, and that read is the only other request allowed.
+      const others = rq.filter(r => r.path !== '/api/setup/status');
+      const setupReads = rq.filter(r => r.path === '/api/setup/status');
+      report(`the Reset with ${what} asks nothing extra: no held-part confirm and no read of cycle.json, one POST to /api/datum/reset, and the checklist's one read after it`,
+        confirmsOf(h).length === 0 && others.length === 1 && others[0].path === '/api/datum/reset' && setupReads.length === 1 && rq[rq.length - 1].path === '/api/setup/status',
+        rq.map(r => r.path).join(','));
     }
     h.off();
   }

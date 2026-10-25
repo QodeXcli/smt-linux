@@ -19,10 +19,12 @@ safety function.
 | file | owner | written by | read at start-up |
 |---|---|---|---|
 | `feeders.json` | the server | `/api/feeder/*` routes only | no (each route reads it; its start-up state is journalled) |
+| `gauges.json` | the server | `/api/gauges/record` only | no (the setup checklist reads it through `/api/setup/status`) |
 | `cycle.json` | the server | `/api/cycle/*` routes only | yes: its Z timing model is loaded, and `/api/cycle/z-timing/set` changes it live |
 
-Both files are beside `machine-state.json` and are gitignored (`.gitignore`: `/feeders.json`, `/cycle.json`, their
-`.bak` copies and the `.<leaf>.<guid>.tmp` temporary copies). Both are machine data. Neither is in the repository.
+Both files are beside `machine-state.json` and are gitignored (`.gitignore`: `/feeders.json`, `/cycle.json`, `/gauges.json`, their
+`.bak` copies and the `.<leaf>.<guid>.tmp` temporary copies). All of these are machine data, and none is in the repository.
+`test-placement.json` (plan step 3, below) is written and gitignored the same way.
 
 ### How the files are read and written
 
@@ -123,6 +125,87 @@ record yet is read as the record below with every taught field `null`.
 `datum_id` and `datum_source` are the datum the position was taught under. The teach route copies them from
 `machineState` at the moment of teaching.
 
+### The tape pitch test (`pitch_*`, plan step 2)
+
+The seven `pitch_*` fields hold the feeder's **last** pitch test. All are `null` until a test is recorded, and
+`/api/feeder/pitch` writes them together or not at all:
+
+| field | type, range | meaning |
+|---|---|---|
+| `pitch_mm` | number, 0.5..50 | the tape's pitch, as read from the label on the tape |
+| `pitch_strokes` | integer, 10..200 | the strokes the page sent to this feeder for the run |
+| `pitch_measured_mm` | number, 0..10000 | the tape length that moved, read with a ruler by the operator |
+| `pitch_error_mm` | number, ±10000 | `pitch_measured_mm - pitch_strokes * pitch_mm`: the cumulative error |
+| `pitch_limit_mm` | number, 0..10 | the limit in force, per stroke: **0.10 mm, assumed, not measured on this machine** |
+| `pitch_ok` | boolean | `true` when `abs(pitch_error_mm / pitch_strokes) <= pitch_limit_mm`. The setup checklist counts a feeder only when this is the boolean `true` |
+| `pitch_at` | UTC timestamp text | when the test was recorded |
+
+The strokes are **commanded, never seen**: the gantry board acknowledges nothing, so the server does not know the tape
+moved. The distance is the operator's ruler reading. The server cannot tell a run this page sent from one a script
+sent; the page holds the count it sent and records only a run that was complete (`docs/SETUP-STATUS.md`, `feeder_pitch`).
+Each commanded stroke is counted in the journal for its feeder (`strokes_cmd`), so the journal shows how many were sent.
+
+### The ruler window check (`window_*`, plan step 5)
+
+The nine `window_*` fields hold the feeder's **last** window check. All are `null` until a check is recorded, and
+`/api/feeder/window` writes them together or not at all:
+
+| field | type and range | meaning |
+|---|---|---|
+| `window_nozzle` | integer, 1..nozzle_count | the working nozzle the check was made with |
+| `window_dx_mm` | number, ±10 | the nozzle's centre minus the pocket's centre, in X, read with a ruler; **positive to the right (X+)**, the jog buttons' sense |
+| `window_dy_mm` | number, ±10 | the same in Y; **positive forward (Y+)** |
+| `window_error_mm` | number, 0..20 | the radius `sqrt(dx² + dy²)`, rounded to 1e-6 mm before it is compared |
+| `window_limit_mm` | number, 0..10 | the limit in force: **0.50 mm, assumed, not measured on this machine**. Written with each check |
+| `window_ok` | boolean | `true` when `window_error_mm` is at most `window_limit_mm` |
+| `window_x_mm`, `window_y_mm` | number, ±2000 | the feeder's taught X and Y when the check was made. A teach after the check makes it stale (`docs/SETUP-STATUS.md`, row 16) |
+| `window_at` | UTC timestamp text | when the check was recorded |
+
+The check is the operator's ruler reading. The server sees neither the nozzle nor the pocket and moves nothing. The route
+refuses a feeder with no taught X and Y, and a `feeders.json` it cannot read.
+
+## gauges.json (plan step 5)
+
+`gauges.json` holds the operator's hand readings of the air and vacuum gauges. It is `{ "version": 1, "air": ..., "vacuum": ... }`,
+each `null` or an object `{ "value", "unit", "at" }`:
+
+| field | type and range | meaning |
+|---|---|---|
+| `value` | number, -1000..1000 | the number the gauge shows, as typed. Stored as typed: converted to nothing and judged by nothing |
+| `unit` | text, one of the kind's list | `air`: `bar`, `MPa`, `kPa`, `psi`, `kgf/cm2`. `vacuum`: `kPa`, `mmHg`, `inHg`, `bar`, `psi`. Case-sensitive |
+| `at` | UTC timestamp text | when the reading was recorded |
+
+A new reading of a kind replaces the previous one of that kind and keeps the other. The server reads no gauge, so a hand
+reading is not a sensed one: the air and vacuum stages stay `not_sensed` whatever is recorded (`docs/SETUP-STATUS.md`). The
+reading is the operator's reading of the gauge's own scale, and that scale is not calibrated on this machine.
+
+Gitignored as `/gauges.json` and `/gauges.json.bak`. Read and written by the rules of *How the files are read and written*:
+a file that cannot be read or fails its checks is refused and never replaced.
+
+## test-placement.json (plan step 3)
+
+```
+{ "version": 1, "at": "2026-10-24T10:00:00.0000000Z", "job_sha256": "<64 hex>", "job_parts": 2,
+  "limits": { "xy_mm": 0.1, "rot_deg": 0.5 }, "measured": [ { "ref": "R1", "x": 10.04, "y": 20.03, "rot": 0.2 } ] }
+```
+
+Written only by `POST /api/test-placement/measure`, as a whole, through the same atomic writer as the other files (with a
+`.bak`). Each point is the operator's reading of one placed part, in the job's board frame: the CSV's x and y, not the
+machine's. `rot` is `null` when none was read. `job_sha256` is the hash of `job.json` when the measurement was taken; a job
+saved after it makes the measurement stale (`job_matches` is false) without changing this file.
+
+The limits are the operator's, typed on the card. The card shows 0.10 mm and 0.5 degrees as defaults, and those are
+**assumptions, not measured on this machine**. A part passes when its distance from the job's point is at most `xy_mm` and,
+where a rotation was read, its angle from the job's rotation is at most `rot_deg` (the wrap at 180 degrees is the short way).
+The server records what it is given and compares it. It does not read the board, and nothing here moves a machine or stops one.
+
+Limits on the file: `xy_mm` 0.005..5, `rot_deg` 0.05..5, at most 500 points, a ref of at most 64 characters with no comma, each
+ref once, and every ref a part the job's page places (top side, not skipped). A part the job places with no point is
+`not_measured` and is not a pass. A point whose ref the job does not hold is refused, not dropped, so a typo cannot pass
+without a word. A file that is missing while a `.bak` is beside it is refused, not replaced (`Read-DataFile`'s rule).
+
+The checklist's `test_placement` stage reads this file through the same view as the report (`Get-TestPlacementView`).
+
 ## cycle.json
 
 ```
@@ -174,6 +257,11 @@ is `Send-Refusal` with the text and the code below. No route writes after a refu
 | `POST /api/feeder/depth` | `id` (1..80), `nozzle` (1..nozzle_count) | records the pick depth from the nozzle's commanded depth, referred through its tip delta, after these gates: the feeder is taught; the gantry is settled (not moving, no move awaiting its read-back) and not off target; the nozzle is over the pocket (1.0 mm, by belief); the head has not restarted; the nozzle is not in, or holding, a Z move; its height is known, below home and not over `z_max_down_mm`; it has a tip delta. Reads the gantry counter; moves nothing | yes |
 | `POST /api/feeder/set` | `id`, and any of `angle` (-180..180), `interval` (10..500), `settle` (0..1000), `kind`, `advance`, `enabled`. An empty value is ignored; at least one must be given | sets the feeder's settings; each value is checked before anything is written | no |
 | `POST /api/feeder/visit` | `id` | moves the top camera over the pocket through `Start-GantryMoveTo` and its gates. Writes no cycle data | yes, before and after |
+| `POST /api/feeder/pitch` | `id` (1..80), `strokes` (10..200, whole), `pitch` (0.5..50), `measured` (0..10000) | judges the measured distance against `strokes` x `pitch` and writes the seven `pitch_*` fields of the feeder (above). Moves nothing and sends no stroke: the strokes are `/api/feeder/advance`, one request each, which the page sends first | no |
+| `POST /api/feeder/window` | `id` (1..80), `nozzle` (1..nozzle_count), `dx` (-10..10), `dy` (-10..10), in mm; `dx` is positive to the right (X+), `dy` forward (Y+) | judges the radius of the typed offset against the 0.50 mm limit (an assumption) and writes the nine `window_*` fields of the feeder (above). Refused when the feeder has no taught X and Y. Moves nothing and sends nothing to a board | no |
+| `POST /api/gauges/record` | `kind` (`air` or `vacuum`), `value` (-1000..1000), `unit` (one of the kind's list, above) | writes the reading into `gauges.json` under its kind, with the time, and answers both readings. Converts and judges nothing. Moves nothing | no |
+| `GET /api/test-placement/report` | none | the view: `why` (`ok`, `job`, `no_job`, `file`, `no_measurement`), the job's parts, the stored points and limits, `job_matches`, and the report (per part: `status` pass, fail or not_measured, `dx`, `dy`, `dist`, `drot`; the summary). Reads only. Not on the busy gate's read-only list, so it is refused while a run runs | no |
+| `POST /api/test-placement/measure` | `xy` (0.005..5), `rot` (0.05..5). The body is the points, one line a part: `ref,x_mm,y_mm` or `ref,x_mm,y_mm,rot_deg`; a first line whose ref is `ref` and whose x is not a number is a header | refuses the whole text when a point cannot be read, a ref is listed twice, or a ref is not a part of the saved job; otherwise writes `test-placement.json` and journals `config.changed` (`what = test_placement_measured`). Moves nothing | no |
 | `POST /api/cycle/board-touch` | `nozzle` (1..nozzle_count), `job` (text; control characters replaced, cut to 24 characters with `...`) | adds a touch point at the nozzle's place and its commanded depth | yes |
 | `POST /api/cycle/board-clear` | none | removes every touch point. Tips, packages and the reject station are kept | no |
 | `POST /api/cycle/tip` | `nozzle` (1..nozzle_count), `source` (`bottom_focus` or `touch`) | sets the nozzle's tip delta from C6's focus or from a touch pair | no |
@@ -202,12 +290,17 @@ classified by the gate's rule. A gate code is blank for most of the ARM, connect
 
 | code | route(s) | meaning |
 |---|---|---|
-| `feeder_id` | feeder teach, depth, set, visit | the feeder is not a whole number from 1 to 80 |
+| `feeder_id` | feeder teach, depth, set, visit, pitch | the feeder is not a whole number from 1 to 80 |
 | `nozzle_id` | feeder depth, board-touch, tip | the nozzle is not a whole number from 1 to nozzle_count |
-| `feeder_value` | feeder set | an angle, interval, settle, kind, advance or enabled value is not valid |
+| `feeder_value` | feeder set, pitch, window | feeder set: an angle, interval, settle, kind, advance or enabled value is not valid. Pitch: the strokes, the pitch or the measured distance is outside its range (the record is then not written). Window: the nozzle is not a whole number from 1 to nozzle_count, or an offset is outside ±10 mm (nothing is written) |
 | `request_empty` | feeder set, cycle set | nothing to set |
 | `feeders_file` | every feeder route | feeders.json is unreadable, a version this server does not read, missing with a copy beside it, or fails its checks |
-| `feeders_write` | feeder teach, depth, set | feeders.json could not be written; the old file is as it was |
+| `feeders_write` | feeder teach, depth, set, pitch, window | feeders.json could not be written; the old file is as it was |
+| `reading_kind` | gauges record | the kind is not `air` or `vacuum` |
+| `reading_value` | gauges record | the value is not a number from -1000 to 1000 |
+| `reading_unit` | gauges record | the unit is not in the kind's list (case-sensitive) |
+| `gauges_file` | gauges record | gauges.json is unreadable, not of its shape, or fails its checks; it is not replaced |
+| `gauges_write` | gauges record | gauges.json could not be written; the old file is as it was |
 | `cycle_file` | every cycle route | cycle.json is unreadable, a version this server does not read, missing with a copy beside it, or fails its checks |
 | `cycle_write` | every cycle write | cycle.json could not be written; the old file is as it was |
 | `gantry_position_unread` | teach, feeder depth, board-touch, reject set-here | the ZMC did not answer `?DPOS`; nothing was written. Its text does not begin `Cycle data refused`, so it is classified by its own rule |
@@ -216,7 +309,7 @@ classified by the gate's rule. A gate code is blank for most of the ARM, connect
 | `depth_not_below_home` | feeder depth, board-touch | the nozzle is at home. Jog it down first |
 | `depth_over_max` | feeder depth, board-touch | the nozzle's depth is deeper than `z_max_down_mm` |
 | `tip_unknown` | feeder depth | the nozzle has no tip delta; set its tip first |
-| `feeder_not_taught` | feeder depth, feeder visit | the feeder has no taught position |
+| `feeder_not_taught` | feeder depth, feeder visit, feeder window | the feeder has no taught position |
 | `calibration_unreadable` | feeder depth, board-touch, tip | nozzle-calibration.json is unreadable and is not replaced |
 | `calibration_missing` | feeder depth, board-touch | there is no nozzle-calibration.json yet |
 | `calibration_frame` | feeder depth, board-touch, tip | nozzle-calibration.json is still in the old top-camera frame |
@@ -228,6 +321,10 @@ classified by the gate's rule. A gate code is blank for most of the ARM, connect
 | `nozzle_unconfirmed` | feeder depth, board-touch | the nozzle holds a Z move whose frame never left this PC, so its height is held, not known. Reset clears it |
 | `gantry_moving` | feeder depth | the gantry is moving, or a move is still awaiting its arrival read-back. For teach and board-touch the gate's own sentence (`Axes still moving`) is shown instead, and it carries no code |
 | `readback_refused` | every write | the change would leave the file unreadable by its own reader; refused before the save, and the file is as it was |
+| `placement_value` | measure | a limit is not a number in its range (`xy` 0.005..5 mm, `rot` 0.05..5 degrees); nothing is written |
+| `placement_job` | measure | no job is saved, `job.json` cannot be read, or the job has no part the page places; nothing is written |
+| `placement_csv` | measure | the points cannot be read (the line is named), a ref is listed twice, or a ref is not a part of the saved job; the whole text is refused |
+| `placement_write` | measure | `test-placement.json` could not be written, or could not be read back; the file as it was before is still there |
 | `board_full` | board-touch | the board holds 200 touch points |
 | `tip_is_reference` | tip | the nozzle is the reference nozzle; its tip is the zero |
 | `tip_focus_not_measured` | tip (bottom_focus) | a nozzle has no measured bottom-camera focus (`calibrated` is not `true`, or no `focus_z_steps`) |
@@ -267,6 +364,9 @@ checks that the fixed words each sample is built from are still in the server's 
 - Teaching also records `feeder.taught` (the feeder, its position, `datum_id` and `datum_source`).
 - At start-up, an unreadable cycle.json or feeders.json is recorded as `config.file_unreadable`. For cycle.json the Z timing
   model is then the built-in one (`assumed`); for feeders.json no feeder is used until the file is readable.
+- The window check and the hand reading are journalled as `config.changed`: `what` `feeder_window_check` (section `feeders`,
+  file `feeders.json`, subject `gantry`) and `what` `hand_reading` (section `setup`, file `gauges.json`, subject `machine`).
+  Neither moves anything, and the journal says so only in what each records.
 - Refusals are classified by `REFUSAL_RULES`; the first rule, `^Cycle data refused`, makes them `cycle_data`.
 
 ## Park position (shown, not resolved)
@@ -433,6 +533,11 @@ function. Logged in `docs/SAFETY-RESIDUALS.md` (2026-10-21, step 16).
   above stand.
 
 ## Tests
+
+`scripts/test_feeder_window.ps1` and `scripts/test_hand_readings.ps1` (plan step 5, under the same lock) cover the window verdict
+and the hand readings: the refusals, the record and its read-back, the shape of both files, the stale rule and the routes.
+`scripts/test_setup_status.ps1` covers the two stages' states, and `scripts/test_run_busy_allowlist.ps1` that both routes are
+refused during a run.
 
 `scripts/test_teach_page.mjs` (step 16, `node scripts/test_teach_page.mjs [page] [server]`, under the same lock) runs the page's
 one inline script in a node vm against a stand-in DOM, a fake clock and a simulated server on loopback names. It checks that

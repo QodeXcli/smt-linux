@@ -1423,15 +1423,22 @@ start a run or to save a record.
   the far corner, the home point, the profile, the maximum, mean and noise, the camera scale and
   the distance. An aborted one has `outcome: 'aborted'` and `data.reason`: `move_refused`,
   `marker_not_seen`, `not_stopped`, `trip_not_stopped`, `return_not_stopped`,
-  `marker_lost_after_trip`, `stop_before_start`, `stop_during_test` or `exception`. `stop_during_test`
+  `marker_lost_after_trip`, `stop_before_start`, `stop_during_test`, `rotation_refused` or `exception`. `stop_during_test`
   is written whenever a STOP or Disarm came before the end, whatever the test was about to report (a
   marker it could not see, a move the controller refused, a gantry that did not stop). The Persian text the page showed is
   its `verdict`. The page's own `smtRepeatHist` is still written, as before.
 - `run4PointRunoutTest` writes one `wobble` measurement: done, with the four points by angle and
   `wobble_um` (the verdict says the camera scale is not verified), or failed, with the points seen
-  and no `wobble_um`. It is aborted when a STOP or Disarm ended the sequence (reason
-  `stop_during_test`: no further rotation and no return to zero follows it) or when a rotation threw
-  (reason `exception`). Its subject is `nozzle:N`.
+  and no `wobble_um`. A done record's verdict also gives the zero-theta phase from the same four points
+  (production-cycle plan step 4: its figure, with the camera frame stated as not verified and the phase as
+  not applied to a rotation; or «فاز: نامعلوم» with the reason when the points give no direction). The phase is
+  not a field of the record: it reaches the calibration file only when the operator saves the table. The test is
+  aborted when a STOP or Disarm ended the sequence (reason
+  `stop_during_test`: no further rotation and no return to zero follows it), when the server refuses a turn to
+  one of the four angles (reason `rotation_refused`: the nozzle stays at its last accepted angle, no camera read follows
+  the refusal, and nothing is stored), or when a rotation threw (reason `exception`). A return to zero that the server refuses makes the
+  test `failed` with reason `rotation_refused`, and nothing is stored. A camera reading counts as a point only when the camera is online and
+  its offset is no older than 1.5 s; the failed verdict says how many readings were not fresh. Its subject is `nozzle:N`.
 - The runner writes `run.start` once its fiducial read has passed, and not when a STOP, Disarm, pause or cancel came during it, and `run.end` with
   `end_state: 'cancelled'` and `why` one of `stop`, `replaced` or `no_moves`, and `run.paused` only
   from a run that was going. The production record carries the same `run_uid`. The PowerShell

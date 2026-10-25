@@ -30,11 +30,19 @@ $jobFile = Join-Path $scriptDir "job.json"
 # counters can be zeroed for a new job or shift without losing the history.
 $prodLogFile = Join-Path $scriptDir "production-log.jsonl"
 $prodCountFile = Join-Path $scriptDir "production-counters.json"
+# The air-run ledger (docs/SETUP-STATUS.md): one line for each air run that COMPLETED, written only by the cycle executor (Write-AirRunLedger,
+# cycle.ps1) through Add-AirRunLedgerLine. The startup checklist's dry-run stage counts these lines and nothing posted from the page.
+$airRunsFile = Join-Path $scriptDir "air-runs.jsonl"
 $calibFile = Join-Path $scriptDir "nozzle-calibration.json"
 # The production-cycle data (plan step 15, docs/CYCLE-DATA.md): feeders.json and cycle.json beside machine-state.json.
 # Machine data, gitignored, and never written over an unreadable copy (Read-DataFile).
 $feedersFile = Join-Path $scriptDir "feeders.json"
 $cycleFile = Join-Path $scriptDir "cycle.json"
+# The operator's typed readings of the air and vacuum gauges (plan step 5, Invoke-GaugeRecord). Machine data, read the same safe way.
+$gaugesFile = Join-Path $scriptDir "gauges.json"
+# The measured placement points of the test placement report (plan step 3, Get-TestPlacementView). Machine data like the two above.
+$testPlacementFile = Join-Path $scriptDir "test-placement.json"
+$testPlacementMaxParts = 500
 # The run executor's files (plan step 18, docs/CYCLE.md): the plan a run was started with, and its checkpoint. Written atomically
 # (Write-JsonAtomic, with a .bak) and only by a run; a server that starts reads run-state.json (Initialize-RunState) and starts nothing.
 $runPlanFile = Join-Path $scriptDir "run-plan.json"
@@ -3492,6 +3500,8 @@ function New-FeederRecord {
         kind = 'unknown'
         advance = 'before_pick'; advance_source = 'assumed'
         enabled = $true
+        pitch_mm = $null; pitch_strokes = $null; pitch_measured_mm = $null; pitch_error_mm = $null; pitch_limit_mm = $null; pitch_ok = $null; pitch_at = $null
+        window_nozzle = $null; window_dx_mm = $null; window_dy_mm = $null; window_error_mm = $null; window_limit_mm = $null; window_ok = $null; window_x_mm = $null; window_y_mm = $null; window_at = $null
     }
 }
 
@@ -3675,10 +3685,10 @@ function Test-CycleRequired($obj, [string[]]$names, [string]$where) {
 
 # What a write would leave on disk, read back by the same checks the reader makes. A change the reader would refuse is refused
 # BEFORE anything is written (readback_refused), so no route can leave a file the server refuses to start from. $leaf is the
-# file's name ('feeders.json' or 'cycle.json'). Returns '' when the file would read back, else the sentence.
+# file's name ('feeders.json', 'gauges.json' or 'cycle.json'). Returns '' when the file would read back, else the sentence.
 function Get-ReadBackProblem([string]$leaf, $obj) {
     $why = ""
-    if ($leaf -eq 'feeders.json') { $why = Test-FeedersShape $obj } else { $why = Test-CycleShape $obj }
+    if ($leaf -eq 'feeders.json') { $why = Test-FeedersShape $obj } elseif ($leaf -eq 'gauges.json') { $why = Test-GaugesShape $obj } else { $why = Test-CycleShape $obj }
     if ($why) { return ("the change would leave " + $leaf + " unreadable (" + $why + ")") }
     return ""
 }
@@ -3746,7 +3756,23 @@ function Test-FeederRecordShape($rec) {
         (Test-CycleField $rec 'pocket_angle_source' 'text' 0 0 $true),
         (Test-CycleField $rec 'interval_source' 'text' 0 0 $true),
         (Test-CycleField $rec 'tape_settle_source' 'text' 0 0 $true),
-        (Test-CycleField $rec 'advance_source' 'text' 0 0 $true)
+        (Test-CycleField $rec 'advance_source' 'text' 0 0 $true),
+        (Test-CycleField $rec 'pitch_mm' 'number' 0.5 50 $true),
+        (Test-CycleField $rec 'pitch_strokes' 'integer' 10 200 $true),
+        (Test-CycleField $rec 'pitch_measured_mm' 'number' 0 10000 $true),
+        (Test-CycleField $rec 'pitch_error_mm' 'number' -10000 10000 $true),
+        (Test-CycleField $rec 'pitch_limit_mm' 'number' 0 10 $true),
+        (Test-CycleField $rec 'pitch_ok' 'bool' 0 0 $true),
+        (Test-CycleField $rec 'pitch_at' 'text' 0 0 $true),
+        (Test-CycleField $rec 'window_nozzle' 'integer' 1 12 $true),
+        (Test-CycleField $rec 'window_dx_mm' 'number' -10 10 $true),
+        (Test-CycleField $rec 'window_dy_mm' 'number' -10 10 $true),
+        (Test-CycleField $rec 'window_error_mm' 'number' 0 20 $true),
+        (Test-CycleField $rec 'window_limit_mm' 'number' 0 10 $true),
+        (Test-CycleField $rec 'window_ok' 'bool' 0 0 $true),
+        (Test-CycleField $rec 'window_x_mm' 'number' -2000 2000 $true),
+        (Test-CycleField $rec 'window_y_mm' 'number' -2000 2000 $true),
+        (Test-CycleField $rec 'window_at' 'text' 0 0 $true)
     )
     foreach ($c in $checks) { if ($c) { return $c } }
     return ""
@@ -4476,6 +4502,542 @@ function Invoke-FeederSet([string]$idText, $values) {
     return (New-CycleSuccess $msg)
 }
 
+# --- the tape pitch test (production-cycle plan step 2, 2026-10-24) ----------------------------------------------------------
+# The operator sends N strokes to one feeder with the page's «فرمان N ضربه» (one /api/feeder/advance per stroke, the same stroke as
+# everywhere else), measures with a ruler how far the tape has moved, and records it here. The server compares the measured distance
+# with N times the pitch the operator gives for the tape, and reports the accumulated error and the error per stroke.
+# Nothing here moves a machine. ⚠ The server never sees the tape move: the gantry board acknowledges nothing, so the distance is the
+# operator's ruler reading and the stroke count is what the page says it sent (the server journals each stroke it commands, which is
+# the check on that count). ⚠ The limit is an ASSUMPTION, not measured on this machine: 0.10 mm of error per stroke. It is written
+# with every result, so a later change of the limit does not rewrite an old one. A ruler at 0.5 mm over ten strokes is 0.05 mm a
+# stroke, which is why ten is the fewest strokes. docs/CYCLE-DATA.md (pitch_* fields), docs/SETUP-STATUS.md (feeder_pitch).
+$feederPitchLimitMm = 0.10
+$feederPitchMinStrokes = 10
+$feederPitchMaxStrokes = 200
+
+# The verdict of one pitch test, as a pure function of the three values the operator gives: the strokes (a whole number, 10 to 200),
+# the tape pitch in mm (0.5 to 50) and the distance measured in mm (0 to 10000). Returns @{ valid; problem; strokes; pitch_mm;
+# measured_mm; expected_mm; error_mm; per_stroke_mm; limit_mm; within }. error_mm is the measured distance minus the expected one,
+# so plus means the tape went further than the pitch says. The test is within when the error per stroke is no more than the limit
+# in either direction. Writes nothing and sends nothing.
+function Get-FeederPitchVerdict([string]$strokesText, [string]$pitchText, [string]$measuredText) {
+    $out = @{ valid = $false; problem = ""; strokes = 0; pitch_mm = 0.0; measured_mm = 0.0; expected_mm = 0.0; error_mm = 0.0; per_stroke_mm = 0.0; limit_mm = $feederPitchLimitMm; within = $false }
+    $s = Read-CycleInteger $strokesText $feederPitchMinStrokes $feederPitchMaxStrokes "strokes"
+    if (-not $s.ok) { $out.problem = $s.why; return $out }
+    $p = Read-CycleNumber $pitchText 0.5 50 "tape pitch (mm)"
+    if (-not $p.ok) { $out.problem = $p.why; return $out }
+    $m = Read-CycleNumber $measuredText 0 10000 "measured advance (mm)"
+    if (-not $m.ok) { $out.problem = $m.why; return $out }
+    $n = [int]$s.value
+    $pitch = [double]$p.value
+    $measured = [double]$m.value
+    $expected = $n * $pitch
+    $err = $measured - $expected
+    $perStroke = [Math]::Round($err / $n, 6)
+    $out.valid = $true
+    $out.strokes = $n
+    $out.pitch_mm = $pitch
+    $out.measured_mm = $measured
+    $out.expected_mm = [Math]::Round($expected, 3)
+    $out.error_mm = [Math]::Round($err, 3)
+    $out.per_stroke_mm = $perStroke
+    $out.within = ([Math]::Abs($perStroke) -le $feederPitchLimitMm)
+    return $out
+}
+
+# Records one pitch test on feeder n: the verdict of Get-FeederPitchVerdict, written into that feeder's record in feeders.json with
+# the values it was judged on, and the time. Refused with nothing written when a value is not valid, when the feeder number is not a
+# feeder, when feeders.json cannot be read, or when the change would leave the file unreadable. Moves nothing and sends nothing.
+function Invoke-FeederPitchRecord([string]$idText, [string]$strokesText, [string]$pitchText, [string]$measuredText) {
+    $id = Read-CycleInteger $idText 1 $cycleFeederCount "feeder"
+    if (-not $id.ok) { return (New-CycleProblem $id.why "feeder_id") }
+    $v = Get-FeederPitchVerdict $strokesText $pitchText $measuredText
+    if (-not $v.valid) { return (New-CycleProblem $v.problem "feeder_value") }
+    $fd = [int]$id.value
+    $st = Get-FeedersFileState
+    if ($st.problem) { return (New-CycleProblem $st.problem "feeders_file") }
+    $key = [string]$fd
+    $rec = $st.data.feeders[$key]
+    if ($null -eq $rec) { $rec = New-FeederRecord }
+    $rec.pitch_mm = $v.pitch_mm
+    $rec.pitch_strokes = $v.strokes
+    $rec.pitch_measured_mm = $v.measured_mm
+    $rec.pitch_error_mm = $v.error_mm
+    $rec.pitch_limit_mm = $v.limit_mm
+    $rec.pitch_ok = $v.within
+    $rec.pitch_at = (Get-Date).ToUniversalTime().ToString("o")
+    $st.data.feeders[$key] = $rec
+    $rb = Get-ReadBackProblem "feeders.json" $st.data
+    if ($rb) { return (New-CycleProblem $rb "readback_refused") }
+    $why = Save-CycleFile $feedersFile $st.data
+    if ($why) { return (New-CycleProblem $why "feeders_write") }
+    $verdict = "within the limit"
+    if (-not $v.within) { $verdict = "outside the limit" }
+    $msg = "Feeder " + $fd + " pitch test: " + $v.strokes + " strokes at " + (Format-CycleNum $v.pitch_mm) + " mm, measured " + (Format-CycleNum $v.measured_mm) + " mm, error " + (Format-CycleNum $v.error_mm) + " mm (" + (Format-CycleNum $v.per_stroke_mm) + " mm a stroke): " + $verdict
+    Write-Journal "config.changed" $msg @{ what = "feeder_pitch_test"; section = "feeders"; file = "feeders.json"; feeder = $fd; pitch_mm = $v.pitch_mm; strokes = $v.strokes; measured_mm = $v.measured_mm; error_mm = $v.error_mm; per_stroke_mm = $v.per_stroke_mm; limit_mm = $v.limit_mm; within = $v.within } "gantry"
+    return (New-CycleSuccess $msg)
+}
+
+# --- the ruler window check (production-cycle plan step 5, 2026-10-25) -----------------------------------------------------------
+# The operator brings nozzle N over the pick point of feeder F with the teach controls, reads with a ruler the offset between the
+# nozzle tip and the pocket centre, and records dx and dy here. The server takes the radius of that offset, compares it with the
+# limit, and writes the result into the feeder's record. Nothing here moves a machine: the record is a typed reading and the route
+# sends nothing. ⚠ The server does not see the nozzle, the pocket or the ruler. ⚠ The limit is an ASSUMPTION, not measured on this
+# machine: 0.50 mm. It is written with every result, so a later change of the limit does not rewrite an old one. The sign convention is
+# the jog buttons' own: dx is positive to the right (X+), dy is positive forward (Y+). docs/SETUP-STATUS.md (feeder_window), and
+# docs/CYCLE-DATA.md (the window_* fields).
+$feederWindowLimitMm = 0.50
+$feederWindowMaxOffsetMm = 10
+
+# The verdict of one window check, as a pure function of the three values the operator gives: the nozzle (a whole number from 1 to the
+# fitted count), and dx and dy in mm (-10 to 10). Returns @{ valid; problem; nozzle; dx_mm; dy_mm; error_mm; limit_mm; within }. error_mm
+# is the radius of the offset. The radius is rounded to 1e-6 mm (a nanometre) before it is compared, so floating-point noise cannot push an offset that sits
+# exactly on the limit over it; 0.5001 is still over. Writes nothing.
+function Get-FeederWindowVerdict([string]$nozzleText, [string]$dxText, [string]$dyText) {
+    $out = @{ valid = $false; problem = ""; nozzle = 0; dx_mm = 0.0; dy_mm = 0.0; error_mm = 0.0; limit_mm = $feederWindowLimitMm; within = $false }
+    $nz = Read-CycleInteger $nozzleText 1 ([int]$headCfg.nozzle_count) "nozzle"
+    if (-not $nz.ok) { $out.problem = $nz.why; return $out }
+    $dx = Read-CycleNumber $dxText (-$feederWindowMaxOffsetMm) $feederWindowMaxOffsetMm "dx (mm)"
+    if (-not $dx.ok) { $out.problem = $dx.why; return $out }
+    $dy = Read-CycleNumber $dyText (-$feederWindowMaxOffsetMm) $feederWindowMaxOffsetMm "dy (mm)"
+    if (-not $dy.ok) { $out.problem = $dy.why; return $out }
+    $x = [double]$dx.value
+    $y = [double]$dy.value
+    $radius = [Math]::Round([Math]::Sqrt($x * $x + $y * $y), 6)
+    $out.valid = $true
+    $out.nozzle = [int]$nz.value
+    $out.dx_mm = $x
+    $out.dy_mm = $y
+    $out.error_mm = $radius
+    $out.within = ($radius -le $feederWindowLimitMm)
+    return $out
+}
+
+# Records one window check on feeder n: the verdict of Get-FeederWindowVerdict, written into that feeder's record with the feeder's taught
+# X and Y at that moment (window_x_mm, window_y_mm), so that a later teach of the feeder makes the check stale. Refused with nothing
+# written when a value is not valid, when the feeder number is not a feeder, when feeders.json cannot be read, when the feeder has no
+# taught X and Y, when the read-back fails, or when the write fails. Moves nothing and sends nothing.
+function Invoke-FeederWindowRecord([string]$idText, [string]$nozzleText, [string]$dxText, [string]$dyText) {
+    $id = Read-CycleInteger $idText 1 $cycleFeederCount "feeder"
+    if (-not $id.ok) { return (New-CycleProblem $id.why "feeder_id") }
+    $v = Get-FeederWindowVerdict $nozzleText $dxText $dyText
+    if (-not $v.valid) { return (New-CycleProblem $v.problem "feeder_value") }
+    $fd = [int]$id.value
+    $st = Get-FeedersFileState
+    if ($st.problem) { return (New-CycleProblem $st.problem "feeders_file") }
+    $key = [string]$fd
+    $rec = $st.data.feeders[$key]
+    if ($null -eq $rec) { $rec = New-FeederRecord }
+    if (-not ((Test-FiniteNumber $rec.x_mm 2000) -and (Test-FiniteNumber $rec.y_mm 2000))) { return (New-CycleProblem ("feeder " + $fd + " has no taught X and Y") "feeder_not_taught") }
+    $rec.window_nozzle = $v.nozzle
+    $rec.window_dx_mm = $v.dx_mm
+    $rec.window_dy_mm = $v.dy_mm
+    $rec.window_error_mm = $v.error_mm
+    $rec.window_limit_mm = $v.limit_mm
+    $rec.window_ok = $v.within
+    $rec.window_x_mm = [double]$rec.x_mm
+    $rec.window_y_mm = [double]$rec.y_mm
+    $rec.window_at = (Get-Date).ToUniversalTime().ToString("o")
+    $st.data.feeders[$key] = $rec
+    $rb = Get-ReadBackProblem "feeders.json" $st.data
+    if ($rb) { return (New-CycleProblem $rb "readback_refused") }
+    $why = Save-CycleFile $feedersFile $st.data
+    if ($why) { return (New-CycleProblem $why "feeders_write") }
+    $verdict = "within the limit"
+    if (-not $v.within) { $verdict = "outside the limit" }
+    $msg = "Feeder " + $fd + " window check with nozzle " + $v.nozzle + ": offset " + (Format-CycleNum $v.dx_mm) + " mm in X and " + (Format-CycleNum $v.dy_mm) + " mm in Y, radius " + (Format-CycleNum $v.error_mm) + " mm against " + (Format-CycleNum $v.limit_mm) + " mm: " + $verdict
+    Write-Journal "config.changed" $msg @{ what = "feeder_window_check"; section = "feeders"; file = "feeders.json"; feeder = $fd; nozzle = $v.nozzle; error_mm = $v.error_mm; limit_mm = $v.limit_mm; within = $v.within } "gantry"
+    return (New-CycleSuccess $msg)
+}
+
+# --- hand readings of the air and vacuum gauges (production-cycle plan step 5, 2026-10-25) ---------------------------------------------
+# The operator types what the gauge shows, with the unit the gauge shows. The server reads no pressure input, so a typed reading is NOT a
+# sensed one: the stages air_pressure and vacuum stay not_sensed whatever is recorded (Get-SetupStatus says so in their detail). The
+# value and the unit are stored exactly as typed. Nothing is converted and nothing is judged: no limit, no pass or fail.
+# gauges.json is { version, air, vacuum }, each an object {value, unit, at} or null (docs/CYCLE-DATA.md).
+$gaugeUnits = @{ air = @('bar', 'MPa', 'kPa', 'psi', 'kgf/cm2'); vacuum = @('kPa', 'mmHg', 'inHg', 'bar', 'psi') }
+$gaugeValueMin = -1000
+$gaugeValueMax = 1000
+
+# One stored reading: {value, unit, at} with the unit a word of its gauge's list. Returns '' when valid, else the sentence.
+function Test-GaugeReading($obj, [string]$kind) {
+    if (-not (($obj -is [System.Collections.IDictionary]) -or ($obj -is [System.Management.Automation.PSCustomObject]))) { return "the reading is not an object" }
+    $uk = Test-CycleKnownKeys $obj @('value', 'unit', 'at') ""
+    if ($uk) { return $uk }
+    $rq = Test-CycleRequired $obj @('value', 'unit', 'at') ""
+    if ($rq) { return $rq }
+    $checks = @(
+        (Test-CycleField $obj 'value' 'number' $gaugeValueMin $gaugeValueMax),
+        (Test-CycleChoice $obj 'unit' $gaugeUnits[$kind]),
+        (Test-CycleField $obj 'at' 'text')
+    )
+    foreach ($c in $checks) { if ($c) { return $c } }
+    return ""
+}
+
+# Checks gauges.json: an object of version 1 with the two kinds only, each null or a reading that passes Test-GaugeReading.
+function Test-GaugesShape($d) {
+    $uk = Test-CycleKnownKeys $d @('version', 'air', 'vacuum') ""
+    if ($uk) { return $uk }
+    foreach ($k in @('air', 'vacuum')) {
+        $v = Get-CycleValue $d $k
+        if ($null -eq $v) { continue }
+        $why = Test-GaugeReading $v $k
+        if ($why) { return ($k + ": " + $why) }
+    }
+    return ""
+}
+
+# gauges.json with both kinds present (null when none is recorded), and the value and unit as the file gives them.
+function Complete-GaugesData($d) {
+    $out = [ordered]@{ version = 1; air = $null; vacuum = $null }
+    foreach ($k in @('air', 'vacuum')) {
+        $v = Get-CycleValue $d $k
+        # The time is written in its round-trip form (ConvertTo-CycleStored): a parsed ISO time is a DateTime, which a string cast would show in the culture.
+        if ($null -ne $v) { $out[$k] = [ordered]@{ value = [double](Get-CycleValue $v 'value'); unit = [string](Get-CycleValue $v 'unit'); at = [string](ConvertTo-CycleStored (Get-CycleValue $v 'at')) } }
+    }
+    return $out
+}
+
+# gauges.json as the server reads it: data (complete), exists and problem. Nothing is written by reading it. A file that is there and
+# cannot be read is refused and never replaced (Read-DataFile).
+function Get-GaugesFileState {
+    $r = Read-DataFile $gaugesFile "gauges.json"
+    $out = @{ exists = $r.exists; data = (Complete-GaugesData $null); problem = $r.problem }
+    if ($r.problem -ne "" -or $null -eq $r.data) { return $out }
+    $why = Test-GaugesShape $r.data
+    if ($why) { $out.problem = ("gauges.json is not read: " + $why + " - not replaced"); return $out }
+    $out.data = Complete-GaugesData $r.data
+    return $out
+}
+
+# The gauges as the page shows them: the two readings (or null) and the file's problem, '' when it was read.
+function Get-GaugesView {
+    $g = Get-GaugesFileState
+    return [ordered]@{ air = $g.data.air; vacuum = $g.data.vacuum; problem = [string]$g.problem }
+}
+
+# One Persian sentence for a stage's detail: the last typed reading and its time, or that none is recorded, or that the file was not read.
+# It says the reading is typed, not sensed, and that it changes no state. $problem is gauges.json's problem ('' when it was read).
+function Get-GaugeReadingSentence($r, [string]$problem) {
+    if ($problem -ne "") { return "خوانش دستی خوانده نشد (gauges.json)؛ فایل دست نزده شده است." }
+    if ($null -eq $r) { return "هیچ خوانش دستی ثبت نشده است." }
+    $when = [string]$r.at
+    if ($when.Length -ge 16) { $when = $when.Substring(0, 16).Replace('T', ' ') }
+    return "آخرین خوانش دستی: " + (Format-SetupNum $r.value) + " " + [string]$r.unit + " در " + (Format-SetupFa $when) + " (UTC). این عدد با دست نوشته شده، نه حسگر؛ وضعیت این مرحله را تغییر نمی‌دهد."
+}
+
+# The verdict of one typed reading: the kind (air or vacuum, exact words), the value (a number from -1000 to 1000), and the unit (one of the
+# kind's list, case-sensitive). Returns @{ valid; problem; code; kind; value; unit }. Writes nothing.
+function Get-GaugeVerdict([string]$kindText, [string]$valueText, [string]$unitText) {
+    $out = @{ valid = $false; problem = ""; code = ""; kind = ""; value = 0.0; unit = "" }
+    $k = [string]$kindText
+    if (-not (($k -ceq 'air') -or ($k -ceq 'vacuum'))) { $out.problem = "the kind must be air or vacuum, not '" + (Limit-CycleText $kindText) + "'"; $out.code = "reading_kind"; return $out }
+    $v = Read-CycleNumber $valueText $gaugeValueMin $gaugeValueMax "value"
+    if (-not $v.ok) { $out.problem = $v.why; $out.code = "reading_value"; return $out }
+    $u = [string]$unitText
+    if (-not ($gaugeUnits[$k] -ccontains $u)) { $out.problem = ("the unit for " + $k + " must be one of " + ($gaugeUnits[$k] -join ", ") + ", not '" + (Limit-CycleText $unitText) + "'"); $out.code = "reading_unit"; return $out }
+    $out.valid = $true
+    $out.kind = $k
+    $out.value = [double]$v.value
+    $out.unit = $u
+    return $out
+}
+
+# Records one typed reading: the verdict of Get-GaugeVerdict, written into gauges.json under its kind with the time. The previous reading of
+# that kind is replaced; the other kind is kept as it was. Refused with nothing written when a value is not valid, when gauges.json cannot be
+# read, when the read-back fails, or when the write fails. Moves nothing and sends nothing.
+function Invoke-GaugeRecord([string]$kindText, [string]$valueText, [string]$unitText) {
+    $v = Get-GaugeVerdict $kindText $valueText $unitText
+    if (-not $v.valid) { return (New-CycleProblem $v.problem $v.code) }
+    $st = Get-GaugesFileState
+    if ($st.problem) { return (New-CycleProblem $st.problem "gauges_file") }
+    $st.data[$v.kind] = [ordered]@{ value = $v.value; unit = $v.unit; at = (Get-Date).ToUniversalTime().ToString("o") }
+    $rb = Get-ReadBackProblem "gauges.json" $st.data
+    if ($rb) { return (New-CycleProblem $rb "readback_refused") }
+    $why = Save-CycleFile $gaugesFile $st.data
+    if ($why) { return (New-CycleProblem $why "gauges_write") }
+    $msg = "Hand reading recorded: " + $v.kind + " " + (Format-CycleNum $v.value) + " " + $v.unit + ", typed from the gauge; the server reads no sensor and judges nothing"
+    Write-Journal "config.changed" $msg @{ what = "hand_reading"; section = "setup"; file = "gauges.json"; kind = $v.kind; value = $v.value; unit = $v.unit } "machine"
+    return (New-CycleSuccess $msg)
+}
+
+# --- the test placement report (production-cycle plan step 3, 2026-10-24) ---------------------------------------------------------
+# After a run the operator measures where each part landed and enters the points, one line a part: ref,x_mm,y_mm[,rot_deg]. The report
+# compares each point with the job's own CSV point for that ref, in the board's frame (x and y in mm, the rotation in degrees, the job's
+# numbers as job.json holds them). Each part is judged against the limits the operator states, and a part with no point is not a pass.
+# The parts compared are the ones the page places: top side and not skipped, as the page's plan leaves them out otherwise. Panel copies
+# are not compared; the report covers the one board of the saved job. The measured file keeps the job's sha256, so a report of a job that
+# has changed since says so and cannot pass.
+# ⚠ The points are the operator's reading (a ruler, or a camera read that he transcribes): the server reads nothing on the board.
+# Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no
+# controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of
+# 106r on a Z lift is unproven. The report moves nothing and sends no command.
+
+# The angle from b to a in degrees, in [-180, 180).
+function Get-TestPlacementAngleDelta([double]$a, [double]$b) {
+    $d = ($a - $b) % 360
+    if ($d -ge 180) { $d = $d - 360 } elseif ($d -lt -180) { $d = $d + 360 }
+    return $d
+}
+
+# The job's parts the report compares, read from job.json: {ref, x, y, rot} for each component on the top side that is not skipped, in the
+# CSV's order. present: the job is there. sha: the sha256 of job.json's bytes. problem: the job cannot be read, has a part with no ref or
+# no usable x or y, or names a ref twice (a point could not then say which part it is).
+function Get-TestPlacementJobRows {
+    $out = @{ present = $false; rows = @(); sha = ""; problem = "" }
+    $job = Read-SetupJob
+    if ($job.problem -ne "") { $out.problem = "job.json cannot be read"; return $out }
+    if (-not $job.present) { return $out }
+    $out.present = $true
+    $out.sha = Get-RunFileSha256 $jobFile
+    $rows = New-Object System.Collections.ArrayList
+    $seen = @{}
+    foreach ($c in @($job.data.components)) {
+        if ($null -eq $c -or $c.skip -eq $true -or [string]$c.side -eq "bottom") { continue }
+        $ref = [string]$c.ref
+        if ($ref -eq "") { $out.problem = "a part of the job has no ref"; return $out }
+        if (-not ((Test-FiniteNumber $c.x 10000) -and (Test-FiniteNumber $c.y 10000))) { $out.problem = "the job's part " + $ref + " has no usable x or y"; return $out }
+        if ($seen.ContainsKey($ref)) { $out.problem = "the job names " + $ref + " more than once, so a measured point could not say which part it is"; return $out }
+        $seen[$ref] = $true
+        $rot = 0.0
+        if (Test-FiniteNumber $c.rot 360) { $rot = [double]$c.rot }
+        [void]$rows.Add(@{ ref = $ref; x = [double]$c.x; y = [double]$c.y; rot = $rot })
+    }
+    $out.rows = @($rows)
+    return $out
+}
+
+# The comparison, as a pure function. $jobRows as Get-TestPlacementJobRows gives them; $measured a hashtable ref -> @{ x; y; rot } with rot
+# $null when no angle was read; $xyLimit in mm (the distance from the job's point) and $rotLimit in degrees (judged where an angle was read).
+# Each row has a status: pass, fail or not_measured. A point whose ref the job does not hold is counted as unmatched, and then the report is
+# not complete. Returns @{ rows; summary }.
+function Get-TestPlacementReport($jobRows, $measured, [double]$xyLimit, [double]$rotLimit) {
+    $rows = New-Object System.Collections.ArrayList
+    $sumDx = 0.0; $sumDy = 0.0; $sumSq = 0.0; $maxDist = 0.0; $maxRot = 0.0
+    $nMeasured = 0; $nPass = 0; $nFail = 0; $nNot = 0; $nRot = 0
+    $jobRefs = @{}
+    foreach ($j in @($jobRows)) {
+        $jobRefs[[string]$j.ref] = $true
+        $m = $measured[[string]$j.ref]
+        if ($null -eq $m) {
+            $nNot++
+            [void]$rows.Add(@{ ref = $j.ref; target_x = $j.x; target_y = $j.y; target_rot = $j.rot; status = "not_measured" })
+            continue
+        }
+        $dx = [double]$m.x - [double]$j.x
+        $dy = [double]$m.y - [double]$j.y
+        $dist = [Math]::Sqrt($dx * $dx + $dy * $dy)
+        $drot = $null
+        $rotOk = $true
+        if ($null -ne $m.rot) {
+            $drot = Get-TestPlacementAngleDelta ([double]$m.rot) ([double]$j.rot)
+            $nRot++
+            if ([Math]::Abs($drot) -gt $maxRot) { $maxRot = [Math]::Abs($drot) }
+            $rotOk = ([Math]::Abs($drot) -le $rotLimit)
+        }
+        $ok = ($dist -le $xyLimit) -and $rotOk
+        $nMeasured++
+        if ($ok) { $nPass++ } else { $nFail++ }
+        $sumDx += $dx; $sumDy += $dy; $sumSq += $dist * $dist
+        if ($dist -gt $maxDist) { $maxDist = $dist }
+        $status = "fail"
+        if ($ok) { $status = "pass" }
+        [void]$rows.Add(@{ ref = $j.ref; target_x = $j.x; target_y = $j.y; target_rot = $j.rot; measured_x = [double]$m.x; measured_y = [double]$m.y; measured_rot = $m.rot; dx = $dx; dy = $dy; dist = $dist; drot = $drot; status = $status })
+    }
+    $unmatched = @()
+    foreach ($k in @($measured.Keys)) { if (-not $jobRefs.ContainsKey([string]$k)) { $unmatched += [string]$k } }
+    $nUnmatched = @($unmatched).Count
+    $complete = ($nNot -eq 0 -and $nUnmatched -eq 0)
+    $summary = @{
+        parts = @($jobRows).Count; measured = $nMeasured; pass = $nPass; fail = $nFail; not_measured = $nNot; unmatched = $nUnmatched
+        complete = $complete; all_pass = ($complete -and $nFail -eq 0)
+        mean_dx = $(if ($nMeasured -gt 0) { $sumDx / $nMeasured } else { $null })
+        mean_dy = $(if ($nMeasured -gt 0) { $sumDy / $nMeasured } else { $null })
+        rms = $(if ($nMeasured -gt 0) { [Math]::Sqrt($sumSq / $nMeasured) } else { $null })
+        max_dist = $(if ($nMeasured -gt 0) { $maxDist } else { $null })
+        rot_measured = $nRot; max_abs_drot = $(if ($nRot -gt 0) { $maxRot } else { $null })
+        xy_limit = $xyLimit; rot_limit = $rotLimit; unmatched_refs = @($unmatched | Select-Object -First 20)
+    }
+    return @{ rows = @($rows); summary = $summary }
+}
+
+# The measured file's shape, as its reader checks it. '' when it is read, otherwise why it is refused.
+function Test-TestPlacementShape($d) {
+    if ($null -eq $d) { return "the file is empty" }
+    if (-not (Test-FiniteNumber $d.version 1000) -or [double]$d.version -ne 1) { return "version is not 1" }
+    if ([string]$d.job_sha256 -notmatch '^[0-9a-f]{64}$') { return "job_sha256 is not a sha256" }
+    if (-not (Test-FiniteNumber $d.job_parts 100000)) { return "job_parts is not a number" }
+    if ($null -eq $d.limits -or -not (Test-FiniteNumber $d.limits.xy_mm 5) -or [double]$d.limits.xy_mm -lt 0.005) { return "the xy limit is not from 0.005 to 5 mm" }
+    if (-not (Test-FiniteNumber $d.limits.rot_deg 5) -or [double]$d.limits.rot_deg -lt 0.05) { return "the rotation limit is not from 0.05 to 5 degrees" }
+    if ($null -eq $d.measured) { return "measured is missing" }
+    $n = 0
+    foreach ($m in @($d.measured)) {
+        $n++
+        if ($null -eq $m -or [string]$m.ref -eq "" -or -not (Test-FiniteNumber $m.x 10000) -or -not (Test-FiniteNumber $m.y 10000)) { return "point " + $n + " has no usable ref, x or y" }
+        if ($null -ne $m.rot -and -not (Test-FiniteNumber $m.rot 360)) { return "point " + $n + " has an unusable rot" }
+    }
+    if ($n -gt $testPlacementMaxParts) { return "more than " + $testPlacementMaxParts + " points" }
+    return ""
+}
+
+# test-placement.json as the server reads it: exists, data (null when missing or not read) and problem. Read-DataFile's rules: a file that
+# is there and cannot be read is never replaced, and a missing one with a copy beside it is refused.
+function Get-TestPlacementFileState {
+    $r = Read-DataFile $testPlacementFile "test-placement.json"
+    $out = @{ exists = $r.exists; data = $null; problem = $r.problem }
+    if ($r.problem -ne "" -or $null -eq $r.data) { return $out }
+    $why = Test-TestPlacementShape $r.data
+    if ($why) { $out.problem = "test-placement.json is not read: " + $why + " - not replaced"; return $out }
+    $out.data = $r.data
+    return $out
+}
+
+# The operator's points as the text holds them: one line a part, ref,x_mm,y_mm or ref,x_mm,y_mm,rot_deg. A first line whose ref is "ref" (in
+# any letter case) and whose x_mm is not a number is a header and is skipped, so a point named Ref with a number in x_mm is still a point;
+# blank lines are skipped. Returns @{ ok; problem (naming the line); rows = @{ ref; x; y; rot } }, with rot $null when none was given. A ref
+# may not contain a comma.
+function ConvertFrom-TestPlacementCsv([string]$text) {
+    $out = @{ ok = $false; problem = ""; rows = @() }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $style = [System.Globalization.NumberStyles]::Float
+    $rows = New-Object System.Collections.ArrayList
+    $lines = @(($text -replace "`r", "") -split "`n")
+    $first = $true
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $lineNo = $i + 1
+        $line = ([string]$lines[$i]).Trim()
+        if ($line -eq "") { continue }
+        $f = @($line -split "," | ForEach-Object { ([string]$_).Trim() })
+        $isHeader = $false
+        if ($first -and $f[0].ToLowerInvariant() -eq "ref") {
+            $probe = 0.0
+            $isHeader = ($f.Count -lt 2 -or -not [double]::TryParse($f[1], $style, $inv, [ref]$probe))
+        }
+        $first = $false
+        if ($isHeader) { continue }
+        if ($f.Count -lt 3 -or $f.Count -gt 4) { $out.problem = "line " + $lineNo + " has " + $f.Count + " fields; it must be ref,x_mm,y_mm or ref,x_mm,y_mm,rot_deg"; return $out }
+        $ref = $f[0]
+        if ($ref.Length -gt 64) { $out.problem = "line " + $lineNo + ": the ref is longer than 64 characters"; return $out }
+        if ($ref -eq "") { $out.problem = "line " + $lineNo + ": the ref is empty"; return $out }
+        $x = 0.0
+        if (-not [double]::TryParse($f[1], $style, $inv, [ref]$x) -or -not (Test-FiniteNumber $x 10000)) { $out.problem = "line " + $lineNo + ": x_mm must be a number from -10000 to 10000, not '" + (Limit-CycleText $f[1]) + "'"; return $out }
+        $y = 0.0
+        if (-not [double]::TryParse($f[2], $style, $inv, [ref]$y) -or -not (Test-FiniteNumber $y 10000)) { $out.problem = "line " + $lineNo + ": y_mm must be a number from -10000 to 10000, not '" + (Limit-CycleText $f[2]) + "'"; return $out }
+        $rot = $null
+        if ($f.Count -eq 4) {
+            $r = 0.0
+            if (-not [double]::TryParse($f[3], $style, $inv, [ref]$r) -or -not (Test-FiniteNumber $r 360)) { $out.problem = "line " + $lineNo + ": rot_deg must be a number from -360 to 360, not '" + (Limit-CycleText $f[3]) + "'"; return $out }
+            $rot = $r
+        }
+        if ($rows.Count -ge $testPlacementMaxParts) { $out.problem = "more than " + $testPlacementMaxParts + " points"; return $out }
+        [void]$rows.Add(@{ ref = $ref; x = $x; y = $y; rot = $rot })
+    }
+    if ($rows.Count -eq 0) { $out.problem = "no points: the text is empty"; return $out }
+    $out.ok = $true
+    $out.rows = @($rows)
+    return $out
+}
+
+# POST /api/test-placement/measure: the operator's points for the saved job, with the limits he states, written to test-placement.json with the
+# job's sha256. Refused by name, with nothing written, when a limit is not a number in range, when no job is saved or it cannot be read or
+# has no part the page places, when the text does not read, when a ref is listed twice or is not a part of the job (a point that matches
+# nothing would be dropped without a word, so the whole text is refused), and when the file cannot be written or read back. Moves nothing.
+function Invoke-TestPlacementMeasure([string]$text, [string]$xyText, [string]$rotText) {
+    $xy = Read-CycleNumber $xyText 0.005 5 "the xy limit"
+    if (-not $xy.ok) { return (New-CycleProblem $xy.why "placement_value") }
+    $rot = Read-CycleNumber $rotText 0.05 5 "the rotation limit"
+    if (-not $rot.ok) { return (New-CycleProblem $rot.why "placement_value") }
+    $job = Get-TestPlacementJobRows
+    if ($job.problem -ne "") { return (New-CycleProblem $job.problem "placement_job") }
+    if (-not $job.present) { return (New-CycleProblem "no job is saved (job.json); save the job first" "placement_job") }
+    if (@($job.rows).Count -eq 0) { return (New-CycleProblem "the saved job has no part the page places" "placement_job") }
+    $csv = ConvertFrom-TestPlacementCsv $text
+    if (-not $csv.ok) { return (New-CycleProblem $csv.problem "placement_csv") }
+    $jobRefs = @{}
+    foreach ($j in $job.rows) { $jobRefs[[string]$j.ref] = $true }
+    $seen = @{}
+    $unknown = @()
+    foreach ($r in $csv.rows) {
+        if ($seen.ContainsKey($r.ref)) { return (New-CycleProblem ("the ref " + $r.ref + " is listed twice") "placement_csv") }
+        $seen[$r.ref] = $true
+        if (-not $jobRefs.ContainsKey($r.ref)) { $unknown += $r.ref }
+    }
+    if (@($unknown).Count -gt 0) { return (New-CycleProblem ("not parts of the saved job: " + ((@($unknown) | Select-Object -First 5) -join ", ")) "placement_csv") }
+    $points = New-Object System.Collections.ArrayList
+    foreach ($r in $csv.rows) { [void]$points.Add(@{ ref = $r.ref; x = $r.x; y = $r.y; rot = $r.rot }) }
+    $data = @{
+        version = 1; at = (Get-Date).ToUniversalTime().ToString("o"); job_sha256 = $job.sha; job_parts = @($job.rows).Count
+        limits = @{ xy_mm = $xy.value; rot_deg = $rot.value }; measured = @($points)
+    }
+    $rb = Test-TestPlacementShape $data
+    if ($rb) { return (New-CycleProblem ("the change would leave test-placement.json unreadable (" + $rb + ")") "readback_refused") }
+    $why = Save-CycleFile $testPlacementFile $data
+    if ($why) { return (New-CycleProblem $why "placement_write") }
+    $msg = "Test placement: " + $points.Count + " of " + @($job.rows).Count + " parts measured against the saved job, limits " + (Format-CycleNum $xy.value) + " mm and " + (Format-CycleNum $rot.value) + " degrees"
+    Write-Journal "config.changed" $msg @{ what = "test_placement_measured"; section = "test_placement"; file = "test-placement.json"; measured = $points.Count; parts = @($job.rows).Count; xy_mm = $xy.value; rot_deg = $rot.value; job_sha256 = $job.sha } "gantry"
+    return (New-CycleSuccess $msg)
+}
+
+# What the report page reads (GET /api/test-placement/report, and the checklist through Get-TestPlacementStage): the job's parts, the stored
+# points and limits, and the report when both are there. why says which: ok; job (the job cannot be read); no_job; file (test-placement.json
+# cannot be read); no_measurement. Reads only; moves nothing.
+function Get-TestPlacementView([string]$message) {
+    $job = Get-TestPlacementJobRows
+    $fs = Get-TestPlacementFileState
+    $out = @{
+        success = $true; message = $message; why = ""; parts = @($job.rows).Count; job_present = $job.present; job_sha256 = $job.sha
+        job_problem = $job.problem; file_exists = $fs.exists; file_problem = $fs.problem; measured_at = ""; job_matches = $false
+        limits = $null; points = 0; report = $null
+    }
+    if ($job.problem -ne "") { $out.why = "job"; return $out }
+    if (-not $job.present) { $out.why = "no_job"; return $out }
+    if ($fs.problem -ne "") { $out.why = "file"; return $out }
+    if ($null -eq $fs.data) { $out.why = "no_measurement"; return $out }
+    $map = @{}
+    foreach ($m in @($fs.data.measured)) {
+        $rot = $null
+        if ($null -ne $m.rot) { $rot = [double]$m.rot }
+        $map[[string]$m.ref] = @{ x = [double]$m.x; y = [double]$m.y; rot = $rot }
+    }
+    $out.report = Get-TestPlacementReport $job.rows $map ([double]$fs.data.limits.xy_mm) ([double]$fs.data.limits.rot_deg)
+    $out.why = "ok"
+    $out.measured_at = [string]$fs.data.at
+    $out.job_matches = ([string]$fs.data.job_sha256 -eq $job.sha)
+    $out.limits = @{ xy_mm = [double]$fs.data.limits.xy_mm; rot_deg = [double]$fs.data.limits.rot_deg }
+    $out.points = @($fs.data.measured).Count
+    return $out
+}
+
+# The checklist's test_placement stage, from Get-TestPlacementView. done: the stored points cover every part the page places, every part is
+# within the limits the operator stated, and the job is the one measured. partial: some part is not measured or out of its limit, a point
+# matches no part, or the job has changed since. missing: no job, no measurement, or the file cannot be read. Read only.
+function Get-TestPlacementStage($v) {
+    $out = @{ state = "missing"; detail = ""; action = "" }
+    $why = [string]$v.why
+    if ($why -eq "job") { $out.detail = "فایل کار (job.json) خوانده نمی‌شود، پس جای قطعه‌ها با نقطهٔ CSV مقایسه نمی‌شود: " + $v.job_problem + "."; $out.action = "فایل کار را ببینید؛ سرور آن را جایگزین نمی‌کند."; return $out }
+    if ($why -eq "no_job") { $out.detail = "کاری ذخیره نشده است، پس جای قطعه‌ها با نقطهٔ CSV مقایسه نمی‌شود."; $out.action = "کار را در زبانهٔ «📐 برد و چیدمان» بارگذاری و ذخیره کنید."; return $out }
+    if ($why -eq "file") { $out.detail = "فایل اندازه‌گیری (test-placement.json) خوانده نمی‌شود: " + $v.file_problem + "."; $out.action = "فایل را ببینید؛ سرور آن را جایگزین نمی‌کند."; return $out }
+    if ($why -eq "no_measurement") { $out.detail = "هنوز جای قطعه‌های کار اندازه‌گیری و ثبت نشده است."; $out.action = "بعد از یک اجرا، جای هر قطعه را در کارت «📏 اندازه‌گیری جای قطعه» زبانهٔ «⚡ اجرای خودکار» وارد کنید."; return $out }
+    if ([int]$v.parts -eq 0) { $out.detail = "کار هیچ قطعه‌ای ندارد که صفحه بگذارد."; $out.action = "کار را بررسی کنید."; return $out }
+    $s = $v.report.summary
+    $n = Format-SetupNum $v.parts
+    if ($s.all_pass -eq $true -and $v.job_matches -eq $true) {
+        $out.state = "done"
+        $out.detail = "همهٔ " + $n + " قطعهٔ کار اندازه‌گیری شده‌اند و در حد تعیین‌شده‌اند (" + (Format-SetupNum $s.xy_limit) + " mm و " + (Format-SetupNum $s.rot_limit) + " درجه)؛ اندازه‌گیری مربوط به همین کار است."
+        return $out
+    }
+    $reasons = @()
+    if ([int]$s.not_measured -gt 0) { $reasons += (Format-SetupNum $s.not_measured) + " قطعه اندازه‌گیری نشده" }
+    if ([int]$s.fail -gt 0) { $reasons += (Format-SetupNum $s.fail) + " قطعه خارج از حد" }
+    if ([int]$s.unmatched -gt 0) { $reasons += (Format-SetupNum $s.unmatched) + " نقطه به قطعه‌ای از کار نمی‌خورد" }
+    if ($v.job_matches -ne $true) { $reasons += "کار از زمان اندازه‌گیری تغییر کرده است" }
+    $out.state = "partial"
+    $out.detail = "از " + $n + " قطعه: " + ($reasons -join "، ") + "."
+    if ($v.job_matches -ne $true) { $out.action = "اندازه‌گیری را برای کار فعلی تکرار کنید." } else { $out.action = "قطعه‌های اندازه‌گیری‌نشده یا خارج از حد را دوباره اندازه بگیرید و ثبت کنید." }
+    return $out
+}
+
 # The top camera over feeder n's pocket, through Start-GantryMoveTo (its gates, its texts and its arrival read-back). Refused
 # when the feeder has no taught position. The datum it was taught under is shown in the message when it is not the current one.
 # ⚠ This is the ONLY motion in the cycle data. It moves the top camera under the host's own soft limits, which no controller or
@@ -5013,7 +5575,694 @@ function Add-ProductionRecord($rec) {
     }
 }
 
+# Appends ONE line to air-runs.jsonl, the air-run ledger (docs/SETUP-STATUS.md). Called by the cycle executor's Write-AirRunLedger and by
+# nothing else: the production route calls Add-ProductionRecord, which never reaches this file (test_production_counters.ps1 checks it). If the
+# file ends without a line break (a write that was cut short), a break is written first, so that the new line is a line of its own. Returns
+# @{ ok; error }; a path that is not set writes nothing and says so. Touches only that file. Sends nothing.
+function Add-AirRunLedgerLine([string]$line) {
+    $res = @{ ok = $false; error = "" }
+    try {
+        if ([string]$airRunsFile -eq "") { $res.error = "No air-run ledger file is set"; return $res }
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        $lead = ""
+        if (Test-Path -LiteralPath $airRunsFile) {
+            $fs = [System.IO.File]::Open($airRunsFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            try {
+                if ($fs.Length -gt 0) {
+                    [void]$fs.Seek(-1, [System.IO.SeekOrigin]::End)
+                    if ($fs.ReadByte() -ne 10) { $lead = "`n" }
+                }
+            } finally { $fs.Dispose() }
+        }
+        [System.IO.File]::AppendAllText($airRunsFile, ($lead + $line + "`n"), $utf8)
+        $res.ok = $true
+    } catch {
+        $res.error = "the line was not written: " + (($_.Exception.Message -replace '\s+', ' ').Trim())
+    }
+    return $res
+}
+
 # ---- Production-cycle plan step 13: Z as a labelled belief, and the command-trust holes closed ------------------
+# ---------------------------------------------------------------------------------------------------------------------------------
+# The startup checklist (setup stages, step 1): a READ-ONLY status of every setup and calibration stage, so the operator can see what
+# is done and what is missing (GET /api/setup/status; docs/SETUP-STATUS.md). It reads only the server's memory and the files the server
+# already reads: $machineState, $gantryCfg, $homingCfg, $headCfg, nozzle-calibration.json (Read-CalibFile), feeders.json
+# (Get-FeedersFileState), cycle.json (Get-CycleFileState), job.json (Read-SetupJob), production-counters.json (Read-SetupRunCounts) and the
+# air-run ledger air-runs.jsonl (Read-SetupAirRuns: the dry run counts its complete lines, and nothing else).
+# It writes nothing, changes no state, sends no UDP and no ZMC command, and takes no busy lock. It is served during a run (the busy
+# allowlist) and during a homing or other wait (Test-StopRequested), as a status poll is. Nothing here reads production-log.jsonl: that
+# file grows without limit, and reading it inside the stop poll would delay a STOP (docs/SETUP-STATUS.md, rule 9). The ledger is read whole,
+# which is small: one line for each completed air run.
+# A stage is done only on a value that was read and checked: a seed, a placeholder (focus 600), a camera matrix that is incomplete or
+# degenerate, a datum that was not set by the home sensors, or a file that is absent is never done. Where the server holds nothing, the
+# stage says so (not_sensed, not_built) instead of guessing. The head Z stage is never done: the boards acknowledge nothing, so a height
+# is the server's belief.
+# The text of a stage is Persian. The raw tokens (state names, datum sources, file keys, the English reasons the readers keep) stay in
+# the code and in the journal; each action names the control the page shows, in the words the page uses for it.
+# ⚠ Not a safety function. A "done" says that a record exists in the server or its files, not that the machine is in that state. The
+# standing residuals, unchanged: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard
+# interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so
+# a Z height and a vacuum are beliefs; air pressure and vacuum are not sensed; and the effect of 106r on a Z lift is unproven.
+
+# The Persian digits (۰ to ۹) for the ASCII digits of a text, so a number in a Persian sentence reads as the page's numbers do.
+function Format-SetupFa([string]$s) {
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $s.ToCharArray()) {
+        if ($ch -ge [char]'0' -and $ch -le [char]'9') { [void]$sb.Append([char](0x06F0 + ([int]$ch - [int][char]'0'))) }
+        else { [void]$sb.Append($ch) }
+    }
+    return $sb.ToString()
+}
+
+# A number for a sentence: the invariant culture (a Persian-locale PC writes 12.5 as 12,5), Persian digits.
+function Format-SetupNum($v) {
+    if ($null -eq $v) { return (Format-SetupFa "0") }
+    return (Format-SetupFa ([double]$v).ToString("0.###", [System.Globalization.CultureInfo]::InvariantCulture))
+}
+
+# A list of numbers for a sentence: the first $max, then how many more. "هیچ" when empty.
+function Format-SetupList($items, [int]$max = 8) {
+    $arr = @($items)
+    if ($arr.Count -eq 0) { return "هیچ" }
+    $shown = @()
+    foreach ($x in @($arr | Select-Object -First $max)) { $shown += (Format-SetupFa ([string]$x)) }
+    $text = ($shown -join "، ")
+    if ($arr.Count -gt $max) { $text = $text + " و " + (Format-SetupFa ([string]($arr.Count - $max))) + " دیگر" }
+    return $text
+}
+
+function New-SetupStage([string]$id, [string]$group, [string]$title, [string]$state, [string]$detail, [string]$action) {
+    return [ordered]@{ id = $id; group = $group; title = $title; state = $state; detail = $detail; action = $action }
+}
+
+# done when all $total are good, partial when some are, missing when none (and when there is nothing to count).
+function Get-SetupCountState([int]$good, [int]$total) {
+    if ($total -gt 0 -and $good -ge $total) { return "done" }
+    if ($good -gt 0) { return "partial" }
+    return "missing"
+}
+
+# The note a stage puts in front of its detail when one of the files it reads is not read. The reader's own reason is English and is
+# not repeated: the file's name is what the operator needs to find it, and the file is left as it is.
+function Get-SetupFileNote([string]$name) {
+    return ($name + " خوانده نشد و دست نزده شده است. ")
+}
+
+# How the gantry datum was set, as one Persian sentence. The three values are the ones Set-Datum is given: switch_home (the home sensors),
+# mark (the reference mark) and corner_manual (by hand). Any other value, or none, is said to be unrecorded rather than guessed.
+function Get-SetupDatumSentence([string]$source) {
+    if ($source -ceq "switch_home") { return "مبدأ در این نشست با سنسورهای Home تنظیم شده است." }
+    if ($source -ceq "mark") { return "مبدأ در این نشست از روی علامت مرجع دوربین بالا تنظیم شده است." }
+    if ($source -ceq "corner_manual") { return "مبدأ در این نشست با دست تنظیم شده است (گانتری را دستی به گوشه برده‌اید)." }
+    return "روش تنظیم مبدأ در این نشست ثبت نشده است."
+}
+
+# A nozzle's offset counts as MEASURED when the server's own offset_measured holds (calibrated true, the same test
+# Get-NozzleBoardXy uses), both offsets are finite, and the source is not the factory seed ("factory file ... NOT measured").
+# A calibrated nozzle whose offsets came from the factory file is therefore not measured.
+function Test-SetupNozzleMeasured($r) {
+    if ($null -eq $r) { return $false }
+    if ($r.calibrated -ne $true) { return $false }
+    if (-not ((Test-FiniteNumber $r.offset_x_mm 1000) -and (Test-FiniteNumber $r.offset_y_mm 1000))) { return $false }
+    $src = [string]$r.offset_source
+    if ($src.StartsWith("factory", [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    return $true
+}
+
+# A focus depth that was measured: a positive finite step count that is not the placeholder the seed writes (600, the seed in the
+# calibration route, "focus_z_steps = 600"). The placeholder is named here, not read from the seed, because the seed is a literal.
+function Test-SetupFocusReal($r, [double]$placeholder = 600) {
+    if ($null -eq $r) { return $false }
+    if (-not (Test-FiniteNumber $r.focus_z_steps 1000000)) { return $false }
+    $v = [double]$r.focus_z_steps
+    return ($v -gt 0 -and $v -ne $placeholder)
+}
+
+# How many of the required feeders have a field that was taught: what = 'taught' (x_mm and y_mm), 'depth' (pick_depth_mm, above 0 and
+# no more than 50 mm) or 'kind' (kind pneumatic). A feeder with no record counts as not taught. Returns @{ good; total; bad (the numbers
+# not taught) }.
+function Get-SetupFeederTally([int[]]$required, $recs, [string]$what) {
+    $good = 0
+    $bad = @()
+    foreach ($f in $required) {
+        $r = $null
+        if ($recs.ContainsKey($f)) { $r = $recs[$f] }
+        $ok = $false
+        if ($null -ne $r) {
+            if ($what -eq 'taught') { $ok = ((Test-FiniteNumber $r.x_mm 2000) -and (Test-FiniteNumber $r.y_mm 2000)) }
+            elseif ($what -eq 'depth') { $ok = ((Test-FiniteNumber $r.pick_depth_mm 50) -and ([double]$r.pick_depth_mm -gt 0)) }
+            elseif ($what -eq 'kind') { $ok = ([string]$r.kind -ceq 'pneumatic') }
+            elseif ($what -eq 'pitch') { $ok = (($r.pitch_ok -is [bool]) -and [bool]$r.pitch_ok) }
+            elseif ($what -eq 'window') { $ok = ((Get-SetupWindowState $r) -eq 'ok') }
+        }
+        if ($ok) { $good++ } else { $bad += $f }
+    }
+    return @{ good = $good; total = $required.Count; bad = @($bad) }
+}
+
+# One feeder's ruler window check against its taught position (production-cycle plan step 5): 'never' when no check is recorded; 'stale'
+# when the feeder was taught again after the check (its window_x_mm and window_y_mm are not its x_mm and y_mm, within 1e-6 mm), or when it has
+# no taught position now; 'failed' when the check is recorded outside the limit at the current position; 'ok' only when it is recorded within
+# the limit at the current position. Stale is read before failed: a check made at an older position is no answer for this one, either way.
+function Get-SetupWindowState($r) {
+    if ($null -eq $r -or -not ($r.window_ok -is [bool])) { return "never" }
+    $taught = ((Test-FiniteNumber $r.x_mm 2000) -and (Test-FiniteNumber $r.y_mm 2000))
+    $checked = ((Test-FiniteNumber $r.window_x_mm 2000) -and (Test-FiniteNumber $r.window_y_mm 2000))
+    $same = $taught -and $checked -and ([Math]::Abs([double]$r.window_x_mm - [double]$r.x_mm) -le 1e-6) -and ([Math]::Abs([double]$r.window_y_mm - [double]$r.y_mm) -le 1e-6)
+    if (-not $same) { return "stale" }
+    if (-not [bool]$r.window_ok) { return "failed" }
+    return "ok"
+}
+
+# job.json as the page saves it (/api/job/save). loaded: the file is there and parses to an object, whatever it holds (a saved board
+# origin with no components is loaded). present: loaded and at least one component. Read only; the server holds no job in memory, so the
+# saved file is the job it can see. Returns @{ loaded; present; data; problem; components }.
+function Read-SetupJob {
+    $out = @{ loaded = $false; present = $false; data = $null; problem = ""; components = 0 }
+    if ([string]$jobFile -eq "" -or -not (Test-Path -LiteralPath $jobFile)) { return $out }
+    try {
+        $text = [System.IO.File]::ReadAllText($jobFile, [System.Text.Encoding]::UTF8)
+        $d = $text | ConvertFrom-Json
+        $out.data = $d
+        $out.loaded = ($null -ne $d)
+        $n = 0
+        if ($null -ne $d -and $null -ne $d.components) { $n = @($d.components).Count }
+        $out.components = $n
+        $out.present = ($n -gt 0)
+    } catch { $out.problem = "job.json is not readable" }
+    return $out
+}
+
+# production-counters.json: the counts the production page shows (Get-ProductionCounters and Add-ProductionRecord use the same file).
+# The checklist takes its run counts from this small file and not from production-log.jsonl, which grows without limit and would make the
+# STOP poll slow when the route is served during a wait. So the counts are the ones since the last zeroing (/api/production/reset-counters),
+# while the log is kept whole. docs/SETUP-STATUS.md, rule 9. Read only: a file that is there and cannot be read is not replaced, and its
+# counts are then taken as none, with a problem text.
+function Read-SetupRunCounts {
+    $out = @{ exists = $false; production = 0; dry = 0; problem = "" }
+    if ([string]$prodCountFile -eq "" -or -not (Test-Path -LiteralPath $prodCountFile)) { return $out }
+    $out.exists = $true
+    try {
+        $d = [System.IO.File]::ReadAllText($prodCountFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ($null -eq $d) { throw "empty" }
+        $out.production = [int]$d.production.panels
+        $out.dry = [int]$d.route_test.panels
+    } catch {
+        $out.production = 0
+        $out.dry = 0
+        $out.problem = "production-counters.json is not readable"
+    }
+    return $out
+}
+
+# air-runs.jsonl as the dry-run stage reads it: how many of its lines are COMPLETE air runs, that is, a line that parses as a JSON object
+# with mode 'air', outcome 'complete' and a run_uid. A torn or foreign line is not counted. A file that is there and cannot be read answers
+# with a problem text and no count. A file that is not there answers exists = false and no count. docs/SETUP-STATUS.md, rule 12.
+# The read is INCREMENTAL (docs/SAFETY-RESIDUALS.md, 2026-10-24). This file is read inside the stop poll's wait, so its time must follow what
+# was added, not the whole file. The server only appends to it, so the count of the bytes already read is kept in $script:airRunsCount
+# together with a SHA-256 of those bytes. A read checks first that those bytes still hash the same, and then parses only the lines added
+# since. If they do not (a hand edit, a replaced file), the whole file is counted again.
+# The answer is always the count of the file as it is now. The first read of a long file is the slow one: it parses every line once.
+$script:airRunsCount = $null
+
+# The complete air-run lines in $text, and how many lines were parsed as JSON objects (the read's own measure, for the test). A line ends at a
+# line feed, a carriage return or both, as StreamReader.ReadLine ended them before the incremental read.
+function Get-AirRunLineCount([string]$text) {
+    $complete = [int]0
+    $parsed = [int]0
+    foreach ($raw in ($text -split '[\r\n]')) {
+        $t = $raw.Trim().TrimStart([char]0xFEFF).Trim()
+        if (-not ($t.StartsWith("{") -and $t.EndsWith("}"))) { continue }
+        $parsed = $parsed + 1
+        try {
+            $d = $t | ConvertFrom-Json
+            if ([string]$d.mode -ceq 'air' -and [string]$d.outcome -ceq 'complete' -and [string]$d.run_uid -ne "") { $complete = $complete + 1 }
+        } catch { }
+    }
+    return @{ complete = $complete; parsed = $parsed }
+}
+
+function Read-SetupAirRuns {
+    $out = @{ exists = $false; complete = 0; problem = ""; parsed = 0 }
+    if ([string]$airRunsFile -eq "" -or -not (Test-Path -LiteralPath $airRunsFile)) { $script:airRunsCount = $null; return $out }
+    $out.exists = $true
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($airRunsFile)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $held = $script:airRunsCount
+            $start = [int]0
+            $base = [int]0
+            if ($null -ne $held -and [int64]$held.offset -le [int64]$bytes.Length -and ([Convert]::ToBase64String($sha.ComputeHash($bytes, 0, [int]$held.offset)) -ceq [string]$held.digest)) {
+                $start = [int]$held.offset
+                $base = [int]$held.complete
+            }
+            # Whole lines only are kept: a last line with no terminator yet is counted for this answer and read again on the next one. A line
+            # ends at a line feed or a carriage return (as ReadLine ends it), so a file with CR-only endings still advances the kept count.
+            # A CR at the cut that is followed by a LF later is an empty line then, so no line is counted twice.
+            $lastEnd = -1
+            for ($i = $bytes.Length - 1; $i -ge $start; $i--) { if ($bytes[$i] -eq 10 -or $bytes[$i] -eq 13) { $lastEnd = $i; break } }
+            $end = $start
+            if ($lastEnd -ge $start) { $end = $lastEnd + 1 }
+            $whole = Get-AirRunLineCount ([System.Text.Encoding]::UTF8.GetString($bytes, $start, $end - $start))
+            $tail = @{ complete = 0; parsed = 0 }
+            if ($bytes.Length -gt $end) { $tail = Get-AirRunLineCount ([System.Text.Encoding]::UTF8.GetString($bytes, $end, $bytes.Length - $end)) }
+            $script:airRunsCount = @{ offset = [int64]$end; complete = $base + $whole.complete; digest = [Convert]::ToBase64String($sha.ComputeHash($bytes, 0, $end)) }
+            $out.complete = $base + $whole.complete + $tail.complete
+            $out.parsed = $whole.parsed + $tail.parsed
+        } finally { $sha.Dispose() }
+    } catch {
+        $script:airRunsCount = $null
+        $out.complete = 0
+        $out.problem = "air-runs.jsonl is not readable"
+    }
+    return $out
+}
+
+# The stages of the startup checklist, in order, each @{ id; group; title; state; detail; action }. The five states are done, partial,
+# missing, not_sensed and not_built. Every rule is written beside its stage below. Reads only (see the header of this section).
+function Get-SetupStatus {
+    $nozCount = [int]$headCfg.nozzle_count
+    $stages = New-Object System.Collections.ArrayList
+
+    # --- the files the stages read (each read is one the server already makes) ---
+    $calRead = Read-CalibFile
+    $calData = $calRead.data
+    $calNote = ""
+    if ([string]$calRead.problem -ne "") { $calNote = Get-SetupFileNote "nozzle-calibration.json" }
+    $job = Read-SetupJob
+    $jobNote = ""
+    if ([string]$job.problem -ne "") { $jobNote = Get-SetupFileNote "job.json" }
+    $runs = Read-SetupRunCounts
+    $runNote = ""
+    if ([string]$runs.problem -ne "") { $runNote = Get-SetupFileNote "production-counters.json" }
+    $air = Read-SetupAirRuns
+    $airNote = ""
+    if ([string]$air.problem -ne "") { $airNote = Get-SetupFileNote "air-runs.jsonl" }
+    $fs = Get-FeedersFileState
+    $feedNote = ""
+    if ([string]$fs.problem -ne "") { $feedNote = Get-SetupFileNote "feeders.json" }
+    $cs = Get-CycleFileState
+    $cycNote = ""
+    if ([string]$cs.problem -ne "") { $cycNote = Get-SetupFileNote "cycle.json" }
+    # The typed gauge readings (plan step 5). They are shown in the air and vacuum details and never change those stages' state.
+    $gs = Get-GaugesFileState
+    $gaugeProblem = [string]$gs.problem
+
+    # --- nozzle records, for the fitted heads 1..nozzle_count (the server sends nothing to the others) ---
+    $nozRec = @{}
+    for ($n = 1; $n -le $nozCount; $n++) {
+        $r = $null
+        if ($null -ne $calData -and $null -ne $calData.nozzles) { $r = $calData.nozzles."$n" }
+        $nozRec[$n] = $r
+    }
+    $measN = @(); $calN = @(); $focusRealN = @(); $wobN = @(); $phN = @(); $b3PhN = @()
+    for ($n = 1; $n -le $nozCount; $n++) {
+        $r = $nozRec[$n]
+        if ($null -eq $r) { continue }
+        if (Test-SetupNozzleMeasured $r) { $measN += $n }
+        if ($r.calibrated -eq $true) {
+            $calN += $n
+            if (Test-SetupFocusReal $r) { $focusRealN += $n }
+        }
+        if (Test-FiniteNumber $r.wobble_um 1000) { $wobN += $n }
+        # The zero-theta phase (step 4) is runout_phase_deg, written by the four-point runout test: a finite number within 360, the same bound
+        # the save route applies. wobble_phase_deg is the B3 axis session's angle, another quantity (rule 15): it is counted apart, never here.
+        if (Test-FiniteNumber $r.runout_phase_deg 360) { $phN += $n }
+        if (Test-FiniteNumber $r.wobble_phase_deg 360) { $b3PhN += $n }
+    }
+
+    # --- the feeders the job names, or all of them ---
+    $jobFeeders = @{}
+    if ($job.present) {
+        foreach ($c in @($job.data.components)) {
+            if ($null -eq $c -or $null -eq $c.feeder) { continue }
+            $f = 0
+            try { $f = [int]$c.feeder } catch { $f = 0 }
+            if ($f -ge 1 -and $f -le $cycleFeederCount) { $jobFeeders[$f] = $true }
+        }
+    }
+    $req = @()
+    $scope = ""
+    if ($jobFeeders.Count -gt 0) {
+        $req = @($jobFeeders.Keys | Sort-Object | ForEach-Object { [int]$_ })
+        $scope = "فیدرهای این کار"
+    } else {
+        $req = @(1..$cycleFeederCount)
+        $scope = "همهٔ فیدرها"
+    }
+    $feedRecs = @{}
+    if ($fs.problem -eq "" -and $null -ne $fs.data -and $null -ne $fs.data.feeders) {
+        foreach ($k in $fs.data.feeders.Keys) { $feedRecs[[int]$k] = $fs.data.feeders[$k] }
+    }
+
+    # ===== start =====
+
+    # datum: done only when the datum was set by the home sensors (datum_source switch_home) AND the homing method is the switch. A datum
+    # set any other way is partial, and its detail says how it was set. A datum not set is missing. (The source names are the values
+    # Set-Datum writes: switch_home, mark, corner_manual.)
+    $setDatum = ($machineState.datum_set -eq $true)
+    $dsrc = [string]$machineState.datum_source
+    $methodOk = ([string]$homingCfg.method -ceq "switch")
+    if ($setDatum -and $dsrc -ceq "switch_home" -and $methodOk) {
+        $st = "done"; $dt = "ابتدای گانتری با سنسورهای Home تعیین شده است و روش گانتری هم سنسور Home است."; $ac = ""
+    } elseif ($setDatum) {
+        $st = "partial"
+        $dt = Get-SetupDatumSentence $dsrc
+        if (-not $methodOk) { $dt = $dt + " روش گانتری روی «سنسور Home» نیست، پس سنسورها هنوز تأیید نشده‌اند." }
+        $ac = "«بررسی سنسورها» را بزنید؛ با تأیید هر دو سنسور، روش گانتری به سنسور Home می‌رود. بعد «⟲ ریست» را بزنید تا گانتری با سنسورهایش روی مبدأ بیاید."
+    } else {
+        $st = "missing"; $dt = "ابتدای گانتری در این نشست تعیین نشده است؛ گانتری مبدأ معتبر ندارد."
+        $ac = "«⟲ ریست» را بزنید؛ گانتری با سنسورهای Home خودش روی مبدأ می‌رود. اگر سنسورها هنوز بررسی نشده‌اند، اول «بررسی سنسورها» را بزنید."
+    }
+    $stages.Add((New-SetupStage "datum" "start" "ابتدای گانتری (Home)" $st $dt $ac)) | Out-Null
+
+    # head_z: NEVER done. The boards acknowledge nothing, so a height is the server's belief: set by a head reset (101w, which homes each
+    # nozzle on its own sensor) and by the operator's zero. missing when no fitted nozzle is known; partial otherwise, however many are.
+    $homedAll = ($machineState.z_homed -eq $true)
+    $unhomed = @()
+    if ($null -ne $machineState.z_unhomed) { $unhomed = @($machineState.z_unhomed | ForEach-Object { [int]$_ }) }
+    $knownZ = @(); $unknownZ = @()
+    for ($n = 1; $n -le $nozCount; $n++) {
+        if ($homedAll -and -not ($unhomed -contains $n)) { $knownZ += $n } else { $unknownZ += $n }
+    }
+    $st = "missing"
+    if ($knownZ.Count -gt 0) { $st = "partial" }
+    $beliefTxt = "این باور سرور است (از ریست هد و صفر دستی)، نه خوانش هد."
+    if ($knownZ.Count -eq $nozCount) {
+        $dt = "همهٔ نازل‌ها ارتفاع دارند، ولی " + $beliefTxt + " سرور پاسخ هد را برای ارتفاع نمی‌خواند."
+    } else {
+        $dt = (Format-SetupFa ([string]$knownZ.Count)) + " از " + (Format-SetupFa ([string]$nozCount)) + " نازل ارتفاع دارند، ولی " + $beliefTxt
+        if ($unknownZ.Count -gt 0) { $dt = $dt + " نامشخص: " + (Format-SetupList $unknownZ) + "." }
+    }
+    $ac = "«⌂ ریست هد» را در زبانهٔ «🎯 هد و نازل‌ها» بزنید تا هر نازل روی سنسور بالای خودش Home شود؛ یا اگر همهٔ نازل‌ها را با چشم بالا دیده‌اید، «نازل‌ها بالا هستند» را بزنید."
+    $stages.Add((New-SetupStage "head_z" "start" "ارتفاع Z نازل‌ها" $st $dt $ac)) | Out-Null
+
+    # air_pressure: not sensed. The server reads no pressure input. A typed reading (gauges.json, plan step 5) is shown in the detail and never
+    # makes the stage done or partial: a typed reading is not a sensed one.
+    $airDt = "سرور حسگر فشار هوا را نمی‌خواند؛ فشار را روی منبع با دست بخوانید. " + (Get-GaugeReadingSentence $gs.data.air $gaugeProblem)
+    $stages.Add((New-SetupStage "air_pressure" "start" "فشار هوا" "not_sensed" $airDt "فشار منبع هوا را روی منومتر بخوانید و در کارت «خوانش دستی گیج‌ها» ثبت کنید.")) | Out-Null
+
+    # vacuum: not sensed. The belief is the server's commanded valve state (valves v_<n>), labelled as belief. Nothing in the repository
+    # says how the vacuum sensor is wired, so the detail says only what the server does not read.
+    $vOn = @()
+    for ($n = 1; $n -le $nozCount; $n++) {
+        if ($null -ne $machineState.valves -and $machineState.valves.ContainsKey("v_$n") -and [bool]$machineState.valves["v_$n"]) { $vOn += $n }
+    }
+    $vDt = "حسگر خلأ نازل‌ها: سرور این حسگر را نمی‌خواند؛ وجود خلأ فقط فرمان است، نه خوانش."
+    if ($vOn.Count -gt 0) { $vDt = $vDt + " باور سرور (فرمان داده‌شده، نه خوانش): " + (Format-SetupFa ([string]$vOn.Count)) + " نازل خلأ فرمان‌شده دارد." }
+    else { $vDt = $vDt + " باور سرور (فرمان داده‌شده، نه خوانش): هیچ خلأی فرمان داده نشده." }
+    $vDt = $vDt + " " + (Get-GaugeReadingSentence $gs.data.vacuum $gaugeProblem)
+    $stages.Add((New-SetupStage "vacuum" "start" "خلأ نازل‌ها" "not_sensed" $vDt "پیش از برداشت، خلأ را روی گیج بخوانید و در کارت «خوانش دستی گیج‌ها» ثبت کنید؛ سرور آن را نمی‌خواند.")) | Out-Null
+
+    # top_cal / bottom_cal: done when all four matrix entries are finite numbers AND the matrix is not degenerate: |det| at least 1.0, the
+    # test the server applies to a camera matrix it is given (POST /api/topcam/cal). missing otherwise (no partial: a matrix is one fact).
+    $camSpecs = @(
+        @{ id = "top_cal"; pre = "cam_"; name = "دوربین بالا"; ac = "در زبانهٔ «🔬 کالیبره نازل»، بخش «۱) دوربین بالا و مقیاس گانتری با صفحه‌ی شیشه‌ای» را با «اجرای کالیبراسیون صفحه» انجام دهید." },
+        @{ id = "bottom_cal"; pre = "bcam_"; name = "دوربین پایین"; ac = "در راهنمای کالیبراسیون نازل‌ها (زبانهٔ «🔬 کالیبره نازل») «الف) کالیبره‌ی دوربین پایین» را بزنید." }
+    )
+    foreach ($cam in $camSpecs) {
+        $pre = [string]$cam.pre
+        $cname = [string]$cam.name
+        $keys = @(($pre + "xx"), ($pre + "xy"), ($pre + "yx"), ($pre + "yy"))
+        $badN = @($keys | Where-Object { -not (Test-FiniteNumber ($gantryCfg[$_]) 1000000) }).Count
+        $st = "missing"; $dt = ""
+        if ($badN -gt 0) {
+            $dt = "ماتریس " + $cname + " کامل نیست: " + (Format-SetupFa ([string]$badN)) + " از ۴ مقدار آن خالی است."
+        } else {
+            $xx = [double]$gantryCfg[$pre + "xx"]; $xy = [double]$gantryCfg[$pre + "xy"]
+            $yx = [double]$gantryCfg[$pre + "yx"]; $yy = [double]$gantryCfg[$pre + "yy"]
+            $det = $xx * $yy - $yx * $xy
+            if ([Math]::Abs($det) -lt 1.0) {
+                $dt = "ماتریس " + $cname + " ثبت شده، ولی بی‌اعتبار است: تغییرهای X و Y موازی یا خیلی کوچک‌اند (دترمینان " + (Format-SetupNum $det) + ")."
+            } else {
+                $st = "done"
+                $dt = "مقیاس " + $cname + " ثبت شده: ۱ mm در X = (" + (Format-SetupNum $xx) + "، " + (Format-SetupNum $xy) + ") px؛ ۱ mm در Y = (" + (Format-SetupNum $yx) + "، " + (Format-SetupNum $yy) + ") px."
+            }
+        }
+        $ac = ""
+        if ($st -ne "done") { $ac = [string]$cam.ac }
+        $stages.Add((New-SetupStage ([string]$cam.id) "start" ("کالیبراسیون " + $cname) $st $dt $ac)) | Out-Null
+    }
+
+    # ===== nozzle =====
+
+    # top_link: done when nozzle-calibration.json has a top_link with numeric x_mm and y_mm (the imprint, written by step 1 of the
+    # nozzle-calibration guide).
+    $tl = $null
+    if ($null -ne $calData) { $tl = $calData.top_link }
+    if ($null -ne $tl -and (Test-FiniteNumber $tl.x_mm 1000) -and (Test-FiniteNumber $tl.y_mm 1000)) {
+        $dt = "ایمپرینت ثبت شده: نازل ۱ نسبت به دوربین بالا، X " + (Format-SetupNum $tl.x_mm) + "، Y " + (Format-SetupNum $tl.y_mm) + " mm."
+        $stages.Add((New-SetupStage "top_link" "nozzle" "ایمپرینت (نازل ۱ تا دوربین بالا)" "done" $dt "")) | Out-Null
+    } else {
+        $dt = $calNote + "ایمپرینت در فایل کالیبراسیون نیست؛ هنوز انجام نشده است."
+        $stages.Add((New-SetupStage "top_link" "nozzle" "ایمپرینت (نازل ۱ تا دوربین بالا)" "missing" $dt "در زبانهٔ «🔬 کالیبره نازل»، راهنمای کالیبراسیون نازل‌ها، مرحلهٔ «۱) جای نازل ۱ با رد فشار» را تا آخر انجام دهید.")) | Out-Null
+    }
+
+    # nozzle_offsets: every fitted nozzle is MEASURED (Test-SetupNozzleMeasured). The factory values never count.
+    $st = Get-SetupCountState $measN.Count $nozCount
+    $dt = $calNote + (Format-SetupFa ([string]$measN.Count)) + " از " + (Format-SetupFa ([string]$nozCount)) + " نازل اندازه‌گیری شده (نازل‌های ۱ تا " + (Format-SetupFa ([string]$nozCount)) + "، همان‌هایی که سرور فرمان می‌دهد). مقدار فابریک اندازه‌گیری حساب نمی‌شود."
+    $ac = ""
+    if ($st -ne "done") { $ac = "آفست نازل‌ها را در راهنمای کالیبراسیون نازل‌ها (زبانهٔ «🔬 کالیبره نازل») اندازه بگیرید؛ مقدار فابریک حساب نمی‌شود." }
+    $stages.Add((New-SetupStage "nozzle_offsets" "nozzle" "آفست نازل‌ها" $st $dt $ac)) | Out-Null
+
+    # nozzle_focus: every CALIBRATED nozzle has a measured focus depth (not the placeholder 600). Only calibrated nozzles are counted: a
+    # focus on an uncalibrated nozzle says nothing. No calibrated nozzle is missing, never done.
+    $st = "missing"
+    if ($calN.Count -gt 0) { $st = Get-SetupCountState $focusRealN.Count $calN.Count }
+    if ($calN.Count -eq 0) {
+        $dt = $calNote + "هیچ نازلی کالیبره نشده؛ عمق فوکوس همه همان ۶۰۰ گام جای‌گذار است، نه اندازه‌گیری."
+    } else {
+        $ph = @($calN | Where-Object { $focusRealN -notcontains $_ })
+        $dt = $calNote + (Format-SetupFa ([string]$focusRealN.Count)) + " از " + (Format-SetupFa ([string]$calN.Count)) + " نازل کالیبره‌شده فوکوس اندازه‌گیری‌شده دارند. نازل‌هایی که هنوز ۶۰۰ (جای‌گذار) دارند: " + (Format-SetupList $ph) + "."
+    }
+    $ac = ""
+    if ($st -ne "done") { $ac = "فوکوس هر نازل کالیبره‌شده را با دوربین پایین اندازه بگیرید؛ ۶۰۰ گام جای‌گذار است." }
+    $stages.Add((New-SetupStage "nozzle_focus" "nozzle" "فوکوس نازل‌ها" $st $dt $ac)) | Out-Null
+
+    # nozzle_runout: partial by rule. The four-point test exists (the nozzle guide's runout test); its figure is kept in nozzle-calibration.json
+    # (the wobble value) when the calibration table is saved, but no checklist rule reads it or judges it.
+    $dt = $calNote + "آزمون لنگی ۴ نقطه‌ای در صفحه هست؛ نتیجه‌اش با ذخیرهٔ جدول کالیبراسیون در فایل می‌ماند، ولی این چک‌لیست آن را قضاوت نمی‌کند و حدی برای لنگی ندارد. " + (Format-SetupFa ([string]$wobN.Count)) + " از " + (Format-SetupFa ([string]$nozCount)) + " نازل مقدار لنگی ثبت‌شده دارند."
+    $stages.Add((New-SetupStage "nozzle_runout" "nozzle" "لنگی نازل‌ها" "partial" $dt "لنگی هر نازل را بعد از کالیبراسیون اندازه بگیرید و جدول را ذخیره کنید؛ حد قبولی لنگی هنوز تعریف نشده.")) | Out-Null
+
+    # nozzle_theta (production-cycle plan step 4): the zero-theta phase from the four-point runout test (runout_phase_deg), RECORDED ONLY. Missing
+    # when no fitted nozzle has one, partial when some do, and NEVER done: the phase's convention (its sign, and its frame against the R axis) is
+    # not verified on the machine, and rotations still start from zero. Nothing here applies a phase to a rotation; the rotation commands are unchanged.
+    # ⚠ The phase is the server's record of a camera reading, not a measured zero of the R axis.
+    # wobble_phase_deg is the B3 axis session's angle (machine mm, at the R of its first view), another quantity. It is counted apart, and a file
+    # holding only B3 values is missing. Whether the B3 writer should keep that field is an owner decision (docs/SETUP-STATUS.md, rule 15).
+    $st = "missing"
+    if ($phN.Count -gt 0) { $st = "partial" }
+    $b3Note = ""
+    if ($b3PhN.Count -gt 0) { $b3Note = " " + (Format-SetupFa ([string]$b3PhN.Count)) + " نازل مقدار فاز از «۳) محور چرخش نازل‌ها» (B3) دارند که اینجا شمرده نمی‌شود: آن زاویه در مختصات ماشین و در R نمای اول است، نه زاویهٔ این آزمون." }
+    $dt = $calNote + (Format-SetupFa ([string]$phN.Count)) + " از " + (Format-SetupFa ([string]$nozCount)) + " نازل زاویهٔ زیرو ثبت‌شده دارند، از آزمون لنگی ۴ نقطه‌ای (جهت انحراف نوک از محور چرخش در R = ۰، در فریم تصویر دوربین)." + $b3Note + " به چرخش‌ها اعمال نمی‌شود، با محور R سنجیده نشده، و علامتش روی دستگاه تأیید نشده است. چرخش‌ها هنوز از صفر شروع می‌شوند، پس این مرحله «انجام شد» نمی‌شود."
+    $ac = "در زبانهٔ «🔬 کالیبره نازل»، برای هر نازل جداگانه: «کالیبره» را بزنید، آزمون لنگی ۴ نقطه‌ای را اجرا کنید، نوک را با جوگ وسط تصویر بیاورید و با «💾 تایید و ذخیره کالیبراسیون» ذخیره کنید. ذخیرهٔ نازل ۲ تا ۸ فقط آفست همان نازل را از موقعیت فعلی گانتری می‌نویسد. ذخیرهٔ نازل ۱ مرکز دوربین پایین را جابه‌جا می‌کند و هیچ آفستی ثبت نمی‌کند."
+    $stages.Add((New-SetupStage "nozzle_theta" "nozzle" "زیرو θ (چرخش R)" $st $dt $ac)) | Out-Null
+
+    # ===== feeder =====
+
+    # feeders_taught: X and Y in feeders.json for every required feeder. The scope is named once, and the count is the required number.
+    $tally = Get-SetupFeederTally $req $feedRecs "taught"
+    $st = Get-SetupCountState $tally.good $tally.total
+    $dt = $feedNote + $scope + ": " + (Format-SetupNum $tally.good) + " از " + (Format-SetupNum $tally.total) + " فیدر موقعیت X و Y دارند."
+    if ($tally.bad.Count -gt 0) { $dt = $dt + " بدون موقعیت: " + (Format-SetupList $tally.bad) + "." }
+    $ac = ""
+    if ($st -ne "done") { $ac = "موقعیت هر فیدر را در زبانهٔ «📦 فیدر و کانوایر» با «ثبت جای فیدر» ثبت کنید." }
+    $stages.Add((New-SetupStage "feeders_taught" "feeder" "موقعیت فیدرها (X و Y)" $st $dt $ac)) | Out-Null
+
+    # feeder_depth: pick_depth_mm above 0 and no more than 50 mm, for every required feeder. Never done (B6): the depth is recorded from the
+    # commanded head height (Invoke-FeederDepth), which is a belief like head Z (B2). So partial when any feeder has a valid depth, missing
+    # when none has, whatever the count.
+    $tally = Get-SetupFeederTally $req $feedRecs "depth"
+    $st = "missing"
+    if ($tally.good -gt 0) { $st = "partial" }
+    $dt = $feedNote + $scope + ": " + (Format-SetupNum $tally.good) + " از " + (Format-SetupNum $tally.total) + " فیدر عمق برداشت معتبر دارند؛ عمق باید بیشتر از ۰ و تا ۵۰ mm باشد."
+    if ($tally.bad.Count -gt 0) { $dt = $dt + " بدون عمق معتبر: " + (Format-SetupList $tally.bad) + "." }
+    $dt = $dt + " این عمق از ارتفاع باورشدهٔ نازل گرفته شده است، نه از خوانش هد؛ پس این مرحله «انجام شد» نمی‌شود."
+    $ac = ""
+    if ($st -ne "done") { $ac = "عمق برداشت هر فیدر را در زبانهٔ «📦 فیدر و کانوایر» با «ثبت عمق برداشت» ثبت کنید." }
+    $stages.Add((New-SetupStage "feeder_depth" "feeder" "عمق برداشت فیدرها" $st $dt $ac)) | Out-Null
+
+    # feeder_kind: kind pneumatic for every required feeder (the default is unknown).
+    $tally = Get-SetupFeederTally $req $feedRecs "kind"
+    $st = Get-SetupCountState $tally.good $tally.total
+    $dt = $feedNote + $scope + ": " + (Format-SetupNum $tally.good) + " از " + (Format-SetupNum $tally.total) + " فیدر نوع پنوماتیک دارند."
+    if ($tally.bad.Count -gt 0) { $dt = $dt + " هنوز نوعشان «نامعلوم» است: " + (Format-SetupList $tally.bad) + "." }
+    $ac = ""
+    if ($st -ne "done") { $ac = "نوع هر فیدر را در زبانهٔ «📦 فیدر و کانوایر» (ستون «نوع فیدر») روی «پنوماتیک» بگذارید." }
+    $stages.Add((New-SetupStage "feeder_kind" "feeder" "نوع فیدرها (پنوماتیک)" $st $dt $ac)) | Out-Null
+
+    # feeder_pitch: the tape pitch test passed for a required feeder (pitch_ok, recorded by Invoke-FeederPitchRecord). partial when some
+    # passed, missing when none did, done when all did. The test is the operator's ruler against N strokes the page sent; the server
+    # does not see the tape move (docs/SETUP-STATUS.md, feeder_pitch). feeder_window is the next stage.
+    $tally = Get-SetupFeederTally $req $feedRecs "pitch"
+    $st = Get-SetupCountState $tally.good $tally.total
+    $dt = $feedNote + $scope + ": " + (Format-SetupNum $tally.good) + " از " + (Format-SetupNum $tally.total) + " فیدر آزمون گام نوار را گذرانده‌اند."
+    if ($tally.bad.Count -gt 0) { $dt = $dt + " نگذرانده یا آزمایش‌نشده: " + (Format-SetupList $tally.bad) + "." }
+    $dt = $dt + " گام و طول اندازه‌گیری‌شده با خط‌کش ثبت می‌شوند؛ سرور حرکت نوار را نمی‌بیند."
+    $ac = ""
+    if ($st -ne "done") { $ac = "در زبانهٔ «📦 فیدر و کانوایر»، فیدر را انتخاب کنید و در کارت «آزمون گام نوار» ضربه بفرستید، طول نوار را با خط‌کش بخوانید و ثبت کنید." }
+    $stages.Add((New-SetupStage "feeder_pitch" "feeder" "گام نوار" $st $dt $ac)) | Out-Null
+    # feeder_window (production-cycle plan step 5): the ruler window check passed for a required feeder at its CURRENT taught position
+    # (Invoke-FeederWindowRecord, Get-SetupWindowState). A check made before the feeder was taught again is stale and does not count. The
+    # check is the operator's ruler reading: the server does not see the nozzle, and its 0.50 mm limit is an assumption that is not yet
+    # confirmed on this machine. The detail names each feeder that failed, is stale, or was never checked, and the nozzle each check used.
+    $tally = Get-SetupFeederTally $req $feedRecs "window"
+    $st = Get-SetupCountState $tally.good $tally.total
+    $wNever = @(); $wStale = @(); $wFailed = @(); $wNoz = @()
+    foreach ($f in $req) {
+        $r = $null
+        if ($feedRecs.ContainsKey($f)) { $r = $feedRecs[$f] }
+        $ws = Get-SetupWindowState $r
+        $label = Format-SetupFa ([string]$f)
+        if ($ws -eq "never") { $wNever += $f; continue }
+        $nzTxt = "نامعلوم"
+        if (Test-CycleInteger $r.window_nozzle 1 12) { $nzTxt = Format-SetupFa ([string][int]$r.window_nozzle) }
+        $label = $label + " (نازل " + $nzTxt + ")"
+        $wNoz += $label
+        if ($ws -eq "stale") { $wStale += $label } elseif ($ws -eq "failed") { $wFailed += $label }
+    }
+    $dt = $feedNote + $scope + ": " + (Format-SetupNum $tally.good) + " از " + (Format-SetupNum $tally.total) + " فیدر پنجرهٔ برداشت را با خط‌کش گذرانده‌اند. هر بررسی شعاع فاصلهٔ نوک و مرکز جیب را با حد " + (Format-SetupNum $feederWindowLimitMm) + " mm می‌سنجد؛ این حد فرض است و روی این ماشین تأیید نشده است."
+    if ($wFailed.Count -gt 0) { $dt = $dt + " خارج از حد: " + (Format-SetupList $wFailed) + "." }
+    if ($wStale.Count -gt 0) { $dt = $dt + " قدیمی (پس از یاد دادن دوبارهٔ موقعیت؛ دوباره بررسی شود): " + (Format-SetupList $wStale) + "." }
+    if ($wNever.Count -gt 0) { $dt = $dt + " هنوز بررسی نشده: " + (Format-SetupList $wNever) + "." }
+    if ($wNoz.Count -gt 0) { $dt = $dt + " نازل هر بررسی: " + (Format-SetupList $wNoz) + "." }
+    $dt = $dt + " این بررسی خواندن خط‌کش توسط اپراتور است؛ سرور نازل و جیب را نمی‌بیند و هیچ حرکتی نمی‌فرستد."
+    $ac = ""
+    if ($st -ne "done") { $ac = "در زبانهٔ «📦 فیدر و کانوایر»، فیدر را انتخاب کنید، نازل را با ابزار یاد دادن روی جیب قطعه ببرید، فاصلهٔ نوک و مرکز جیب را با خط‌کش بخوانید (راست مثبت، جلو مثبت) و در کارت «پنجرهٔ برداشت با خط‌کش» ثبت کنید." }
+    $stages.Add((New-SetupStage "feeder_window" "feeder" "پنجرهٔ برداشت با خط‌کش" $st $dt $ac)) | Out-Null
+
+    # ===== board =====
+
+    # board_origin: the saved job holds a board origin, and that origin was taken against the datum in force now. The origin is stored with
+    # the datum id it was taken against (the page's «ثبت مبدأ برد»). done: an origin with a datum id equal to the machine's current one.
+    # partial: an origin whose datum differs (a Reset or a new datum since), or one saved without a datum id. missing: no origin, or the file
+    # is not read. A job with an origin and no components is loaded, so it is not "no job".
+    $noJob = "کاری بارگذاری نشده است (job.json)."
+    $originAction = "در زبانهٔ «📐 برد و چیدمان»، «📍 ثبت مبدأ برد = مرکز دوربین» را بزنید؛ مرکز دوربین بالا را روی نقطهٔ صفر CAD برد بگذارید."
+    if ([string]$job.problem -ne "") {
+        $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "missing" ($jobNote + "مبدأ برد خوانده نشد.") "فایل کار را بررسی کنید؛ سرور آن را دست نمی‌زند.")) | Out-Null
+    } elseif (-not $job.loaded) {
+        $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "missing" $noJob "فایل CSV برد را در زبانهٔ «📐 برد و چیدمان» بارگذاری کنید.")) | Out-Null
+    } else {
+        $o = $job.data.board_origin
+        if ($null -ne $o -and (Test-FiniteNumber $o.x 1000000) -and (Test-FiniteNumber $o.y 1000000)) {
+            $oid = ""
+            if ($null -ne $o.datum_id) { $oid = [string]$o.datum_id }
+            $cid = [string]$machineState.datum_id
+            $here = "مبدأ برد ثبت شده: X " + (Format-SetupNum $o.x) + "، Y " + (Format-SetupNum $o.y) + " mm"
+            # The origin this stage reports is the one SAVED in job.json. A new origin taken on the page (teachBoardOrigin) is in the page's
+            # memory only: it reaches this stage when the job is saved, so the detail says so, in every state that reports an origin.
+            $fromFile = "این همان مبدأی است که در فایل کار ذخیره شده؛ مبدأ تازه‌ای که روی صفحه ثبت شود، تا کار ذخیره نشود اینجا دیده نمی‌شود."
+            if ($oid -ne "" -and $cid -ne "" -and $oid -ceq $cid) {
+                $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "done" ($here + "؛ با مرجع فعلی گانتری ثبت شده است. " + $fromFile) "")) | Out-Null
+            } elseif ($oid -eq "") {
+                $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "partial" ($here + "، ولی بدون شناسهٔ مرجع ذخیره شده است؛ معلوم نیست با مرجع فعلی گانتری یکی است. " + $fromFile) $originAction)) | Out-Null
+            } else {
+                $now = "مرجع فعلی گانتری تعیین نشده است."
+                if ($cid -ne "") { $now = "مرجع فعلی گانتری عوض شده است (ریست یا مرجع تازه)." }
+                $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "partial" ($here + "، ولی با مرجع دیگری ثبت شده است؛ " + $now + " " + $fromFile) $originAction)) | Out-Null
+            }
+        } else {
+            $stages.Add((New-SetupStage "board_origin" "board" "مبدأ برد" "missing" "مبدأ برد در کار ذخیره‌شده ثبت نشده است." $originAction)) | Out-Null
+        }
+    }
+
+    # fiducials: optional. done when the saved job holds two fiducial marks; missing otherwise.
+    $fidN = 0
+    if ($job.loaded -and $null -ne $job.data.fiducials -and $null -ne $job.data.fiducials.marks) {
+        foreach ($m in @($job.data.fiducials.marks | Select-Object -First 2)) {
+            if ($null -ne $m -and (Test-FiniteNumber $m.x 1000000) -and (Test-FiniteNumber $m.y 1000000)) { $fidN++ }
+        }
+    }
+    if (-not $job.loaded) {
+        $stages.Add((New-SetupStage "fiducials" "board" "مارک‌های برد (فیدوشیال)" "missing" ("اختیاری؛ " + $noJob) "فایل CSV برد را در زبانهٔ «📐 برد و چیدمان» بارگذاری کنید.")) | Out-Null
+    } else {
+        $st = Get-SetupCountState $fidN 2
+        $dt = "اختیاری؛ " + (Format-SetupFa ([string]$fidN)) + " از ۲ مارک در کار ثبت شده است."
+        $ac = ""
+        if ($st -ne "done") { $ac = "اگر برد روی ریل کج یا جابه‌جاست، دو مارک را بخوانید و برنامه را دوباره بسازید." }
+        $stages.Add((New-SetupStage "fiducials" "board" "مارک‌های برد (فیدوشیال)" $st $dt $ac)) | Out-Null
+    }
+
+    # ===== run =====
+
+    # dry_run (D3, 2026-10-24): done ONLY from the air-run ledger (air-runs.jsonl): at least one COMPLETE air run that the server wrote itself
+    # when the executor's air run completed (Write-AirRunLedger). A route test posted from the page is never done, whatever it counts: the
+    # counters' route_test panels are partial at most, and their detail says they do not count. An unreadable ledger is not done.
+    # docs/SETUP-STATUS.md, rule 12.
+    $airAction = "یک اجرای هوا را از «⚡ اجرای خودکار» کامل کنید؛ فقط اجراهای کامل‌شدهٔ سرور شمرده می‌شوند"
+    $routeAction = "«شروع تست مسیر (دوربین روی هر قطعه)» در زبانهٔ «⚡ اجرای خودکار» فقط تست مسیر را ثبت می‌کند."
+    if ([string]$air.problem -ne "") {
+        $dt = $airNote + $runNote + "از دفتر اجرای هوا چیزی خوانده نشد، پس این مرحله «انجام شد» حساب نمی‌شود."
+        $ac = "فایل را در پوشهٔ برنامه بررسی کنید؛ سرور آن را دست نمی‌زند."
+        $stages.Add((New-SetupStage "dry_run" "run" "اجرای آزمایشی بدون قطعه" "missing" $dt $ac)) | Out-Null
+    } elseif ($air.complete -gt 0) {
+        $dt = $airNote + "اجرای هوای کامل‌شده روی سرور ثبت شده است: " + (Format-SetupNum $air.complete) + " اجرا. سرور این اجراها را خودش ثبت می‌کند؛ تست‌های ارسال‌شده از صفحه در این شمار نیستند."
+        $stages.Add((New-SetupStage "dry_run" "run" "اجرای آزمایشی بدون قطعه" "done" $dt "")) | Out-Null
+    } elseif ($runs.dry -gt 0) {
+        $dt = $runNote + $airNote + "هیچ اجرای هوای کامل‌شده‌ای روی سرور ثبت نشده است. " + (Format-SetupNum $runs.dry) + " تست مسیر در شمارنده‌ها ثبت شده است؛ این تست‌ها شمرده نمی‌شوند."
+        $ac = $airAction + " " + $routeAction
+        $stages.Add((New-SetupStage "dry_run" "run" "اجرای آزمایشی بدون قطعه" "partial" $dt $ac)) | Out-Null
+    } else {
+        $dt = $runNote + $airNote + "هیچ اجرای هوای کامل‌شده‌ای روی سرور ثبت نشده است؛ این مرحله فعلاً «انجام شد» نمی‌شود."
+        $stages.Add((New-SetupStage "dry_run" "run" "اجرای آزمایشی بدون قطعه" "missing" $dt $airAction)) | Out-Null
+    }
+
+    # test_placement (plan step 3): the stored measurement of where the parts landed, against the saved job (Get-TestPlacementStage). The run
+    # count the counters hold comes first in the detail, as it always did; it does not make the stage done or partial.
+    $tp = Get-TestPlacementStage (Get-TestPlacementView "")
+    $dt = $runNote + (Format-SetupNum $runs.production) + " اجرای تولید از آخرین صفر شدن شمارنده‌ها ثبت شده است؛ " + $tp.detail
+    $stages.Add((New-SetupStage "test_placement" "run" "اندازه‌گیری بعد از قرارگیری" $tp.state $dt $tp.action)) | Out-Null
+
+    # first_run: cycle.json first_run_done for the three modes. done when all three are true (a first run of each mode), partial when some
+    # are, missing when none. The file holds three flags, so "is true" is read as all three; see docs/SETUP-STATUS.md.
+    $frd = $cs.data.first_run_done
+    $modes = @(@{ k = "air"; fa = "حرکت هوایی" }, @{ k = "pick_to_reject"; fa = "برداشتن و دور ریختن" }, @{ k = "production"; fa = "تولید" })
+    $doneModes = @(); $todoModes = @()
+    foreach ($md in $modes) {
+        $v = $false
+        if ($null -ne $frd) { $v = ($frd[$md.k] -eq $true) }
+        if ($v) { $doneModes += [string]$md.fa } else { $todoModes += [string]$md.fa }
+    }
+    $st = "missing"
+    if ($todoModes.Count -eq 0) { $st = "done" } elseif ($doneModes.Count -gt 0) { $st = "partial" }
+    $doneTxt = "هیچ"; if ($doneModes.Count -gt 0) { $doneTxt = $doneModes -join "، " }
+    $todoTxt = "هیچ"; if ($todoModes.Count -gt 0) { $todoTxt = $todoModes -join "، " }
+    $dt = $cycNote + "اولین اجرای کامل: " + $doneTxt + "؛ باقی‌مانده: " + $todoTxt + "."
+    $ac = ""
+    if ($st -ne "done") { $ac = "اولین اجرای هر حالت باقی‌مانده را در زبانهٔ «⚡ اجرای خودکار» انجام دهید، با دستتان روی دکمهٔ قطع اضطراری." }
+    $stages.Add((New-SetupStage "first_run" "run" "اولین اجرای کامل" $st $dt $ac)) | Out-Null
+
+    # Not "return ,@(...)": the caller takes @(Get-SetupStatus), and the unary comma would hand it one item, the whole list, so the
+    # answer would be a list of one list. The stages are always 21, so the plain enumeration is the list.
+    return $stages.ToArray()
+}
+
+# The counts per state of a stage list. A stage in a state that is not one of the five counts for nothing (the test catches that).
+function Get-SetupSummary($stages) {
+    $sum = [ordered]@{ total = 0; done = 0; partial = 0; missing = 0; not_sensed = 0; not_built = 0 }
+    foreach ($st in @($stages)) {
+        $sum.total = $sum.total + 1
+        $s = [string]$st.state
+        if ($s -ne "total" -and $sum.Contains($s)) { $sum[$s] = $sum[$s] + 1 }
+    }
+    return $sum
+}
+
+# The answer of GET /api/setup/status: {stages, summary, generated_at}. A failure in reading answers with no stages and a problem text
+# (never an error key, which the page treats as a refusal). Read only. The exception's own words are left out of the answer, because they are
+# English and this route writes nothing: not a file, not the journal (a journal entry is a file). The stages the page keeps are its last ones.
+function Get-SetupStatusAnswer {
+    $stages = @()
+    $problem = ""
+    try { $stages = @(Get-SetupStatus) } catch { $problem = "وضعیت راه‌اندازی خوانده نشد؛ هیچ چیزی تغییر نکرده است. دوباره به‌روزرسانی را بزنید." }
+    # gauges: the two typed readings, for the setup tab's hand-reading card (plan step 5). A typed reading is not a stage's state.
+    $ans = [ordered]@{ stages = $stages; summary = (Get-SetupSummary $stages); generated_at = (Get-Date).ToUniversalTime().ToString("o"); gauges = (Get-GaugesView) }
+    if ($problem -ne "") { $ans.problem = $problem }
+    return $ans
+}
+
 # A nozzle's height is what this server COMMANDED. The head board's z,<pulses>,s reports arrive on their own
 # schedule and are not read back into the belief. Each Z move also records when it was sent and how long it is
 # believed to take (busy_until_ms = now + base_ms + ms_per_mm x |mm|, $zTimingCfg). A nozzle still inside that
@@ -5123,6 +6372,80 @@ function Get-NozzleTravelProblem([double]$moveMm) {
     $text = "Nozzle down: " + ($down -join ", ") + " - raise it before moving the gantry more than " + $motionCfg.travel_jog_mm + " mm"
     if ($used -gt 0) { $text += " in total (" + [Math]::Round($used, 2) + " mm already moved since then)" }
     return $text
+}
+
+# A gantry move that Get-NozzleTravelProblem refuses (a nozzle believed down beyond the travel allowance) runs after that nozzle has been
+# raised to its believed top, by the same Z UP the ▲▲ button sends (/api/head/z-to?mm=0) and the production cycle sends (cycle.ps1, z_up).
+# Owner's decision, 2026-10-23: a head reset ran first. Owner's decision, 2026-10-24: the top button instead, because the reset also
+# switches every vacuum off. Called only by the manual routes (/api/jog, and /api/moveto through Start-GantryMoveTo's switch), never by the
+# cycle, a feeder visit or the bottom camera, which keep refusing as before. Returns $null when the move may proceed, else a refusal
+# (New-ActuatorRefusal). In order:
+#   a. no nozzle believed down now: $null, nothing sent;
+#   b. a STOP pending or halting the machine, or the machine disarmed: that refusal, nothing sent;
+#   c. a vacuum believed ON on any nozzle: raise_would_drop_part, nothing sent. Kept by the owner's decision of 2026-10-24 (a manual move
+#      may not carry a held part; docs/SAFETY-RESIDUALS.md): the reset that made the check necessary is no longer used;
+#   d. for each nozzle believed down: Move-NozzleZ to its believed top, the same primitive as the button and the cycle. A refusal from it, or
+#      a frame that did not leave this PC, is raise_not_sent, and the gantry does not move (nozzles raised earlier in the same call stay up);
+#   e. wait, serving STOP requests (Test-StopRequested), until every raised nozzle's busy window has passed: Get-BelievedDownNozzles counts a
+#      nozzle as down inside its window (30 s at most);
+#   f. a STOP that arrived during the raise: its own code (stop_pending or stop_halted);
+#   g. a nozzle still believed down: raise_still_down;
+#   h. $null: the caller's own checks and its MOVE follow.
+# Every refusal says whether anything was sent. The gantry is not moved here.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or
+# drive-enforced travel limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge
+# nothing. The raise goes to the server's BELIEF of each height: a nozzle moved outside this software (by hand, or from the drive keypad) is
+# raised only from where the server thinks it is, so it can stay down while the gantry moves. The head reset this rule used until 2026-10-24
+# read the home sensors instead; that protection went with it, by the owner's choice (docs/SAFETY-RESIDUALS.md, 2026-10-24). The effect of
+# 106r on a Z lift is unproven.
+function Invoke-RaiseNozzlesForMove {
+    $now = [double](Get-MonoMs)
+    $down = @(Get-BelievedDownNozzles $now)
+    if ($down.Count -eq 0) { return $null }
+    $r = Get-StopRefusal
+    if ($null -ne $r) { return $r }
+    $r = Get-ArmedRefusal
+    if ($null -ne $r) { return $r }
+    $downText = $down -join ", "
+    $on = @()
+    for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
+        if ($null -ne $machineState.valves -and $machineState.valves.ContainsKey("v_$n") -and [bool]$machineState.valves["v_$n"]) { $on += $n }
+    }
+    if ($on.Count -gt 0) {
+        return (New-ActuatorRefusal ("Nozzle down: " + $downText + ". A vacuum is believed on (nozzle " + ($on -join ", ") + "), and a manual move waits while one is on. Nothing was sent: close that vacuum first, which releases the part on it, then move.") "raise_would_drop_part")
+    }
+    $raising = @()
+    for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
+        if (Test-NozzleBelievedDown $n $now) { $raising += $n }
+    }
+    $waitUntil = 0.0
+    foreach ($n in $raising) {
+        $cur = [int]$machineState.z_heights["z_$n"]
+        if ($cur -ne 0) {
+            $why = [string](Move-NozzleZ $n (-$cur))
+            if ($why -ne "") { return (New-ActuatorRefusal ("Nozzle down: " + $downText + ". Raising nozzle " + $n + " was refused: " + $why + " The gantry did not move.") "raise_not_sent") }
+            $zs = $null
+            if ($null -ne $machineState.z_state) { $zs = $machineState.z_state["z_$n"] }
+            if ($null -eq $zs -or -not [bool]$zs.left) { return (New-ActuatorRefusal ("Nozzle down: " + $downText + ". The Z frame for nozzle " + $n + " did not leave this PC, so the gantry did not move.") "raise_not_sent") }
+        }
+        $zs = $null
+        if ($null -ne $machineState.z_state) { $zs = $machineState.z_state["z_$n"] }
+        if ($null -ne $zs -and $null -ne $zs.busy_until_ms) { $waitUntil = [Math]::Max($waitUntil, [double]$zs.busy_until_ms) }
+    }
+    $stopAt = [double](Get-MonoMs) + 30000.0
+    while (([double](Get-MonoMs)) -lt $waitUntil -and ([double](Get-MonoMs)) -lt $stopAt) {
+        if ((Get-Command Test-StopRequested -ErrorAction SilentlyContinue) -and (Test-StopRequested)) { break }
+        Start-Sleep -Milliseconds 50
+    }
+    $machineState.last = "Nozzle " + ($raising -join ", ") + " raised to its believed top before the move (Z up)."
+    # A STOP is checked before the still-down test: a wait that a STOP cut short leaves the window open, and that must read as the STOP.
+    $r = Get-StopRefusal
+    if ($null -ne $r) { return (New-ActuatorRefusal ("A STOP arrived during the raise of nozzle " + ($raising -join ", ") + ". The gantry did not move. " + [string]$r.text) ([string]$r.code)) }
+    $left = @(Get-BelievedDownNozzles ([double](Get-MonoMs)))
+    if ($left.Count -gt 0) {
+        return (New-ActuatorRefusal ("Nozzle down: " + ($left -join ", ") + ". Its raise was sent, but it is still believed down after its move, so the gantry did not move. If it was moved outside this software, its height is not known: set it with the head reset.") "raise_still_down")
+    }
+    return $null
 }
 
 # Records the Z move Move-NozzleZ has just commanded: the commanded height, when it was sent, and the busy window it
@@ -5730,7 +7053,9 @@ function Cancel-GantryAxis([int]$axis) {
 # controllers; there is no external device monitoring (EDM) and no guard interlock; no controller or drive
 # enforces a travel limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected; the
 # vendor boards acknowledge nothing; and the effect of 106r on a Z lift is unproven.
-function Start-GantryMoveTo([double]$x, [double]$y, [double]$capMmS = 0) {
+# With $raiseFirst (plan step 22: /api/moveto only), a travel refusal first runs Invoke-RaiseNozzlesForMove, and the move goes on when that
+# clears every nozzle. Without it (the cycle's call, a feeder visit, the bottom camera) the travel refusal stands, as before.
+function Start-GantryMoveTo([double]$x, [double]$y, [double]$capMmS = 0, [bool]$raiseFirst = $false) {
     $r = Get-ArmedRefusal
     if ($null -ne $r) { return $r }
     $r = Get-StopRefusal
@@ -5757,6 +7082,7 @@ function Start-GantryMoveTo([double]$x, [double]$y, [double]$capMmS = 0) {
     # The travel of this move, in mm, along the straight line between the two positions (Get-GantryMoveLengthMm).
     $lenMm = Get-GantryMoveLengthMm ([Math]::Abs($dx) / $ppmX) ([Math]::Abs($dy) / $ppmY)
     $why = Get-NozzleTravelProblem $lenMm
+    if ($why -and $raiseFirst) { $rr = Invoke-RaiseNozzlesForMove; if ($null -ne $rr) { return $rr }; $why = Get-NozzleTravelProblem $lenMm }
     if ($why) { return (New-ActuatorRefusal $why) }
     $vX = Get-AxisProfileMmS 0 $capMmS
     $vY = Get-AxisProfileMmS 1 $capMmS
@@ -6450,13 +7776,14 @@ function Test-IsApiPath([string]$path) {
 }
 
 # Whether a request changes nothing when it is served: a GET of a page (anything outside /api/), and a
-# status poll (the machine's, and the run's: GET /api/run/status, plan step 19). A state-changing request that arrived before a STOP is
+# status poll (the machine's, and the run's: GET /api/run/status, plan step 19), and the startup checklist (GET /api/setup/status, a read
+# of memory and files; docs/SETUP-STATUS.md, not a safety function). A state-changing request that arrived before a STOP is
 # refused; these are not. A path under /api/ is recognised whatever the case of its letters (Test-IsApiPath), so /API/jog is not
 # mistaken for a page.
 function Test-IsReadOnlyRequest($ctx) {
     if ([string]$ctx.Request.HttpMethod -ne "GET") { return $false }
     $path = [string]$ctx.Request.Url.AbsolutePath
-    return ((-not (Test-IsApiPath $path)) -or ($path -eq "/api/status") -or ($path -eq "/api/run/status"))
+    return ((-not (Test-IsApiPath $path)) -or ($path -eq "/api/status") -or ($path -eq "/api/run/status") -or ($path -eq "/api/setup/status"))
 }
 
 # Whether a request is the console looking at the machine: a poll of /api/status or of /api/run/status, by any method (the page
@@ -6659,6 +7986,24 @@ function Test-StopRequested {
     $busyFor = [string]$script:busyWhat
     if (-not $busyFor) { $busyFor = "homing" }
     $busyText = "Busy: the gantry is " + $busyFor + ". Only STOP is served until it finishes."
+    # The startup checklist is a read: answered during a wait as a status poll is (Get-SetupStatusAnswer). It changes nothing and is not
+    # journaled, as a status poll is not. It reads the counter file and the air-run ledger, and never production-log.jsonl, so a long log does
+    # not make the answer slower. The ledger is read incrementally (Read-SetupAirRuns): a steady read costs a hash of the bytes already
+    # counted and a parse of the lines added since, and the first read after start parses it whole. Section L2 prints both on pwsh 7 and
+    # asserts only that a read after one appended line is under half a second.
+    # The time the answer takes is measured on pwsh 7 by scripts/test_setup_status.ps1 (sections L and L2), and is NOT measured on Windows
+    # PowerShell 5.1. A STOP is never refused here: it is taken above, before this read. The order is pinned by section J of
+    # scripts/test_setup_status.ps1: a STOP the second door accepted (Invoke-SentinelStopIfRequested, at the top of this function), a
+    # STOP queued ahead of the read, and a STOP at the listener (Take-OneCompletedRequest) are each carried out with no counter read.
+    # This branch is the one stop-path change the checklist makes, and it is recorded in docs/SAFETY-RESIDUALS.md (2026-10-24).
+    # ⚠ Not a safety function.
+    # ⚠ The standing residuals are unchanged, and this branch changes none of them (docs/SETUP-STATUS.md): the E-stop is single-channel
+    # and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking
+    # (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief.
+    if (-not $isStop -and [string]$ctx.Request.HttpMethod -eq "GET" -and $path -eq "/api/setup/status") {
+        try { Write-JsonTo $ctx.Response (Get-SetupStatusAnswer) } catch { try { $ctx.Response.Close() } catch { } }
+        return $false
+    }
     if ($isStop) {
         # Stop first, answer after: a stop is never refused and is carried out at once, but its answer
         # follows the stop core's own 300 ms WDOG wait (Disable-Drives). Until
@@ -8141,6 +9486,9 @@ Write-Output "Safe Boundaries Enforced:"
 Write-Output ("  X: " + $cal.x_min_safe_mm + " .. " + $cal.x_max_safe_mm + " mm (relative to the datum set this session)")
 Write-Output ("  Y: " + $cal.y_min_safe_mm + " .. " + $cal.y_max_safe_mm + " mm (relative to the datum set this session)")
 Write-JournalServerStart
+# The air-run ledger is counted once here, so the first checklist answer during a wait is incremental (Read-SetupAirRuns) and not the whole
+# file parsed inside the stop poll. Reads only; a file that cannot be read is answered as a problem when a page asks, as before.
+try { [void](Read-SetupAirRuns) } catch { }
 # Plan step 18: the run executor's checkpoint is read once, here. A run that was running, pausing or paused when the last server
 # went down is loaded as 'interrupted' and written back so; nothing is resumed, started or sent (Initialize-RunState sends nothing,
 # and no run is started by a server that starts). Guarded: cycle.ps1 may not be there.
@@ -8281,7 +9629,7 @@ function Get-RunBusyRefusal([string]$path, [string]$on = "") {
     if (-not $path.StartsWith("/api", $cmp)) { return $null }
     if ($path -eq "/api/stop" -or $path -eq "/api/status" -or $path.StartsWith("/api/run/", $cmp)) { return $null }
     if ($path -eq "/api/arm" -and $on -ne "1") { return $null }
-    $readOnly = @("/api/job/load", "/api/production/stats", "/api/calibration/get", "/api/feeders", "/api/cycle/data", "/api/head/z-log", "/api/machine")
+    $readOnly = @("/api/job/load", "/api/production/stats", "/api/calibration/get", "/api/feeders", "/api/cycle/data", "/api/head/z-log", "/api/machine", "/api/setup/status")
     if ($readOnly -contains $path) { return $null }
     return @{ text = "Busy: a run is in progress - pause or stop it first"; code = "run_busy" }
 }
@@ -8579,7 +9927,14 @@ while ($listener.IsListening) {
                 $offRefusal = Get-GantryOffTargetRefusal
                 if ($null -ne $offRefusal) { Send-Refusal $offRefusal.text $offRefusal.code; continue }
                 $why = Get-NozzleTravelProblem $mm
-                if ($why) { Send-Refusal $why; continue }
+                if ($why) {
+                    # Plan step 22 (owner, 2026-10-23; the top button instead, 2026-10-24): a nozzle believed down beyond the allowance is raised to its
+                    # believed top first (Invoke-RaiseNozzlesForMove). Its refusal is the answer; otherwise the allowance is checked again.
+                    $raised = Invoke-RaiseNozzlesForMove
+                    if ($null -ne $raised) { Send-Refusal $raised.text $raised.code; continue }
+                    $why = Get-NozzleTravelProblem $mm
+                    if ($why) { Send-Refusal $why; continue }
+                }
                 Sync-Hardware-State
 
                 $currentX = [double]$machineState.x
@@ -8656,7 +10011,8 @@ while ($listener.IsListening) {
                 # from the state the controller reported, and the lost-ZMC stop that a sync runs is run by this request.
                 if (-not (Test-GantryReady)) { continue }
                 Sync-Hardware-State
-                $refusal = Start-GantryMoveTo $reqX $reqY 0
+                # Plan step 22: the switch lets a nozzle believed down be raised to its believed top first (Invoke-RaiseNozzlesForMove).
+                $refusal = Start-GantryMoveTo $reqX $reqY 0 $true
                 if ($null -ne $refusal) { Send-Refusal $refusal.text $refusal.code; continue }
                 Sync-Hardware-State
                 Send-Json $machineState
@@ -9368,6 +10724,9 @@ while ($listener.IsListening) {
             # and writes nothing after a refusal. The only route here that moves a motor is /api/feeder/visit, and it moves through
             # Start-GantryMoveTo with that function's gates. ⚠ Residuals: as the header of the step-15 section.
             if ($urlPath -eq "/api/feeders" -and $method -eq "GET") { Send-Json (Get-FeedersView); continue }
+            # The startup checklist (setup stages, step 1): a read of memory and files, changes nothing, served during a run (the busy
+            # allowlist) and during a wait (Test-StopRequested). Get-SetupStatus states what it cannot sense as not_sensed.
+            if ($urlPath -eq "/api/setup/status" -and $method -eq "GET") { Send-Json (Get-SetupStatusAnswer); continue }
             if ($urlPath -eq "/api/cycle/data" -and $method -eq "GET") { Send-Json (Get-CycleView); continue }
 
             if ($urlPath -eq "/api/feeder/teach" -and $method -eq "POST") {
@@ -9388,6 +10747,41 @@ while ($listener.IsListening) {
                 $cr = Invoke-FeederSet ([string]$request.QueryString["id"]) (Get-CycleQueryValues $request.QueryString)
                 if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
                 Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            if ($urlPath -eq "/api/feeder/pitch" -and $method -eq "POST") {
+                $cr = Invoke-FeederPitchRecord ([string]$request.QueryString["id"]) ([string]$request.QueryString["strokes"]) ([string]$request.QueryString["pitch"]) ([string]$request.QueryString["measured"])
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            # Plan step 5, the ruler window check: a typed reading recorded on the feeder. POST only; the route moves nothing and sends nothing.
+            if ($urlPath -eq "/api/feeder/window" -and $method -eq "POST") {
+                $cr = Invoke-FeederWindowRecord ([string]$request.QueryString["id"]) ([string]$request.QueryString["nozzle"]) ([string]$request.QueryString["dx"]) ([string]$request.QueryString["dy"])
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            # Plan step 5, the hand readings of the air and vacuum gauges: typed by the operator, stored as typed, never judged and never a sensed value.
+            # POST only; the answer carries the two readings, so the page draws them without a second read.
+            if ($urlPath -eq "/api/gauges/record" -and $method -eq "POST") {
+                $cr = Invoke-GaugeRecord ([string]$request.QueryString["kind"]) ([string]$request.QueryString["value"]) ([string]$request.QueryString["unit"])
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json ([ordered]@{ success = $true; message = $cr.message; gauges = (Get-GaugesView) })
+                continue
+            }
+            # Plan step 3, the test placement report. GET: the stored points against the saved job (a read; not on the busy gate's list, so
+            # refused while a run runs). POST: the operator's points, one line a part, in the body, with the limits in the query (xy, rot).
+            if ($urlPath -eq "/api/test-placement/report" -and $method -eq "GET") {
+                Send-Json (Get-TestPlacementView "")
+                continue
+            }
+            if ($urlPath -eq "/api/test-placement/measure" -and $method -eq "POST") {
+                $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
+                $body = $reader.ReadToEnd()
+                $cr = Invoke-TestPlacementMeasure $body ([string]$request.QueryString["xy"]) ([string]$request.QueryString["rot"])
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json (Get-TestPlacementView $cr.message)
                 continue
             }
             if ($urlPath -eq "/api/feeder/visit" -and $method -eq "POST") {
@@ -10158,6 +11552,10 @@ while ($listener.IsListening) {
             # server knows) before anything is written, and the old file is kept as .bak.
             # In the nozzle_1 frame nozzle 1's offset is 0 by definition: an imprint written there
             # (the old wizard's step 1) would shift every other nozzle by it, so it is refused.
+            # This route writes the nozzle offsets the machine moves to, so the standing residuals hold for it as for apply-offsets (23b):
+            # the E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock; Y1/Y2
+            # racking is undetected; no controller or drive enforces a travel limit; no vendor board acknowledges anything; the effect
+            # of 106r on a Z lift is unproven; and the R-axis angle is commanded, not measured (register item 6, UnverifiedRotationFeedback).
             if ($urlPath -eq "/api/calibration/save" -and $method -eq "POST") {
                 $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
                 $jsonBody = $reader.ReadToEnd()
@@ -10173,6 +11571,23 @@ while ($listener.IsListening) {
                     }
                     if ($bad) { Send-Refusal "Calibration not saved: nozzle 1 offset must be 0 - the imprint goes to top_link"; continue }
                 }
+                # The zero-theta phase (production-cycle plan step 4) is runout_phase_deg, from the four-point runout test; wobble_phase_deg is the
+                # B3 axis session's angle, another quantity, which the page carries back unchanged. Where a nozzle has either, it must be a finite
+                # number within 360. A null or an absent value passes this check and is written as sent: the body is saved whole, so a null
+                # clears the stored phase, and an absent field leaves the file without one. The phases are recorded only; nothing applies them
+                # to a rotation. The standing residuals of this route are named above it.
+                $phaseBad = ""
+                foreach ($pp in @($data.nozzles.PSObject.Properties)) {
+                    $pv = $pp.Value
+                    if ($null -eq $pv) { continue }
+                    foreach ($phaseKey in "runout_phase_deg", "wobble_phase_deg") {
+                        $phaseVal = $pv.PSObject.Properties[$phaseKey]
+                        if ($null -eq $phaseVal -or $null -eq $phaseVal.Value) { continue }
+                        if (-not (Test-FiniteNumber $phaseVal.Value 360)) { $phaseBad = "nozzle " + $pp.Name + " " + $phaseKey + " must be within 360"; break }
+                    }
+                    if ($phaseBad) { break }
+                }
+                if ($phaseBad) { Send-Refusal ("Calibration not saved: " + $phaseBad); continue }
                 # A body still in the old frame (a page that read the file before it was converted)
                 # is converted the same way before it is written.
                 [void](Convert-CalibToNozzle1Frame $data)

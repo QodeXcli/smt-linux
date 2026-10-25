@@ -1397,6 +1397,186 @@ Invoke-SimOperatorStop
 $null = Wait-SimRunEnd 200
 
 # =====================================================================================================================
+# (13) The air-run ledger (air-runs.jsonl, docs/SETUP-STATUS.md, 2026-10-24): one line when an AIR run COMPLETES, written by Complete-Run
+# alone (Write-AirRunLedger), never by a stop, a refusal or a fault, and never by a write that fails or throws, which does not stop the run.
+# =====================================================================================================================
+function Get-LedgerLines {
+    if (-not (Test-Path -LiteralPath $script:airRunsFile)) { return @() }
+    return @([System.IO.File]::ReadAllLines($script:airRunsFile, [System.Text.Encoding]::UTF8) | Where-Object { $_.Trim() -ne '' })
+}
+# The callers of a command, and the containers of a variable, in the server and the executor files: the name of the function each one is in,
+# or <top> for code outside any function (the route clauses of the main loop are <top>). A variable's own assignment is not a use.
+function Get-AstContainers($ast, [scriptblock]$match) {
+    $out = @()
+    foreach ($n in $ast.FindAll($match, $true)) {
+        $fn = '<top>'
+        $up = $n.Parent
+        while ($null -ne $up) {
+            if ($up -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $fn = [string]$up.Name; break }
+            $up = $up.Parent
+        }
+        $out += $fn
+    }
+    return @($out)
+}
+$ledgerAsts = @()
+foreach ($lf in @('webui-server.ps1', 'cycle.ps1')) {
+    $lt = $null; $le = $null
+    $ledgerAsts += ,[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root $lf), [ref]$lt, [ref]$le)
+}
+$addCallers = @(); $writeCallers = @(); $fileUses = @(); $readCallers = @()
+foreach ($la in $ledgerAsts) {
+    $addCallers += Get-AstContainers $la { param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Add-AirRunLedgerLine' }
+    $writeCallers += Get-AstContainers $la { param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Write-AirRunLedger' }
+    $readCallers += Get-AstContainers $la { param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Read-SetupAirRuns' }
+    # The variable under any scope prefix ($airRunsFile, $script:airRunsFile, $global:airRunsFile), so a scoped use cannot slip past the guard.
+    $fileUses += Get-AstContainers $la { param($n) $n -is [System.Management.Automation.Language.VariableExpressionAst] -and (([string]$n.VariablePath.UserPath) -replace '^(script|global|local|private):', '') -ceq 'airRunsFile' -and -not ($n.Parent -is [System.Management.Automation.Language.AssignmentStatementAst] -and [object]::ReferenceEquals($n.Parent.Left, $n)) }
+}
+Check (@($addCallers) -join ',' -ceq 'Write-AirRunLedger') ("(13) the ledger's one writer, Add-AirRunLedgerLine, is called from Write-AirRunLedger and nowhere else (found in: " + (@($addCallers) -join ', ') + ")")
+Check (@($writeCallers) -join ',' -ceq 'Complete-Run') ("(13) Write-AirRunLedger is called from Complete-Run alone, so a run writes its line once, at its completion (found in: " + (@($writeCallers) -join ', ') + ")")
+# The checklist's reader is called from Get-SetupStatus, and once at server start (the top level of webui-server.ps1, which primes the count
+# so the first answer during a wait is incremental). Nothing else reads the ledger.
+Check ((@($readCallers | Sort-Object) -join ',') -ceq ((@('<top>', 'Get-SetupStatus') | Sort-Object) -join ',')) ("(13) the checklist's reader, Read-SetupAirRuns, is called from Get-SetupStatus and from the server's start (<top>) alone (found in: " + (@($readCallers) -join ', ') + ")")
+Check ((@($fileUses | Select-Object -Unique | Sort-Object) -join ',') -ceq 'Add-AirRunLedgerLine,Read-SetupAirRuns') ("(13) only the writer and the checklist's reader name the ledger's path: no route, no tick and no other function does (found in: " + (@($fileUses | Select-Object -Unique | Sort-Object) -join ', ') + ")")
+# The literal file name (not the variable) appears only where it must: the path's own assignment, the checklist's missing-file note and
+# the executor's journal field. A new function that spells out the path to write it would show up here. (The variable check above does
+# not see a literal path, so this one is needed.)
+$literalUses = @()
+for ($li = 0; $li -lt $ledgerAsts.Count; $li++) {
+    $litFile = @('webui-server.ps1', 'cycle.ps1')[$li]
+    foreach ($fnName in (Get-AstContainers $ledgerAsts[$li] { param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $n.Value -ceq 'air-runs.jsonl' })) {
+        $literalUses += ($litFile + ':' + $fnName)
+    }
+}
+$expectLiteral = @('cycle.ps1:Write-AirRunLedger', 'webui-server.ps1:<top>', 'webui-server.ps1:Get-SetupStatus') | Sort-Object
+Check (((@($literalUses | Select-Object -Unique | Sort-Object)) -join ',') -ceq (@($expectLiteral) -join ',')) ("(13) the literal name air-runs.jsonl is spelled out only in the path's own assignment, the checklist's missing-file note and the executor's journal field (found in: " + ((@($literalUses | Select-Object -Unique | Sort-Object)) -join ', ') + ")")
+
+# Only an air run writes: the function itself, called for another mode, writes nothing and says nothing.
+Reset-SimWorld
+$nonAir = Write-AirRunLedger @{ mode = 'pick_to_reject'; uid = 'nonair-1'; done = 2; total = 2; board_n = 1; batch_count = 1; nozzles = @(1); started_wall_ms = [long](Get-RunWallMs); resumed = $false }
+$nonAirProd = Write-AirRunLedger @{ mode = 'production'; uid = 'nonair-2'; done = 2; total = 2; board_n = 1; batch_count = 1; nozzles = @(1); started_wall_ms = [long](Get-RunWallMs); resumed = $false }
+Check (-not [bool]$nonAir -and -not [bool]$nonAirProd -and (Get-LedgerLines).Count -eq 0 -and -not (Test-Path -LiteralPath $script:airRunsFile)) "(13) Write-AirRunLedger writes nothing for a pick-to-reject run or a production run (no line, no file)"
+
+# (13a) a completed air run: exactly one line, that names the run and its plan
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+$null = Wait-SimRunEnd 1500
+$uid1 = [string]$script:run.uid
+$led1 = @(Get-LedgerLines)
+Check ([string]$script:run.state -ceq 'completed' -and $led1.Count -eq 1) ("(13a) a completed air run writes exactly one ledger line (state " + [string]$script:run.state + ", lines " + $led1.Count + ")")
+$le1 = $null
+if ($led1.Count -ge 1) { $le1 = $led1[0] | ConvertFrom-Json }
+Check ($null -ne $le1 -and [string]$le1.run_uid -ceq $uid1 -and [string]$le1.mode -ceq 'air' -and [string]$le1.outcome -ceq 'complete' -and [int]$le1.version -eq 1 -and [int]$le1.plan.placements -eq 2 -and [int]$le1.plan.placed -eq 2 -and [int]$le1.plan.boards -eq 1 -and [bool]$le1.resumed -eq $false) "(13a) the line names the run, its mode (air), its outcome (complete), its plan counts (2 placed of 2 on 1 board) and that it was not resumed"
+Check ($led1.Count -ge 1 -and $led1[0] -match '"started_at":"\d{4}-\d\d-\d\dT[\d:.]+Z","ended_at":"\d{4}-\d\d-\d\dT[\d:.]+Z"') "(13a) the line carries the wall-clock start and end as UTC text (ISO-8601)"
+Check ((Get-SimJournal 'state.write_failed').Count -eq 0) "(13a) a line written is journaled as nothing: no state.write_failed and no event of its own"
+
+# A second completed air run adds its own line: two lines, two run ids, each the run it names. New-SimPlan gives every plan the same
+# run_uid, so the second plan is given its own.
+$planTwo = New-SimPlan 1 2 4 $false 'air' 'off'
+$planTwo.run_uid = '5f0c2e7a-1b3d-4c9e-8a6f-2d4b6c8e0f13'
+$null = Start-SimRun $planTwo
+$null = Wait-SimRunEnd 1500
+$uid2 = [string]$script:run.uid
+$led2 = @(Get-LedgerLines)
+Check ([string]$script:run.state -ceq 'completed' -and $led2.Count -eq 2 -and ($led2[1] | ConvertFrom-Json).run_uid -ceq $uid2 -and $uid2 -cne $uid1) ("(13a) a second completed air run adds one line for itself (lines " + $led2.Count + ")")
+
+# (13a) an air run the operator STOPPED: no line
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 6 4 $false 'air' 'off')
+Invoke-SimTicks 30
+Invoke-SimOperatorStop
+$null = Wait-SimRunEnd 300
+Check ([string]$script:run.state -ceq 'stopped' -and (Get-LedgerLines).Count -eq 0) "(13a) an air run the operator STOPPED writes no ledger line"
+
+# (13a) an air run a second stop door STOPPED: no line
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 6 4 $false 'air' 'off')
+Invoke-SimTicks 30
+Invoke-SimDoorStop 'ledger'
+$null = Wait-SimRunEnd 300
+Check ([string]$script:run.state -ceq 'stopped' -and (Get-LedgerLines).Count -eq 0) "(13a) an air run the second stop door STOPPED writes no ledger line"
+
+# (13a) an air run a FAULT stopped: no line
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 6 4 $false 'air' 'off')
+Invoke-SimTicks 30
+Send-SimBoardWord 'gantry' 'y+'
+$null = Wait-SimRunEnd 300
+Check ([string]$script:run.state -ceq 'stopped' -and [string]$script:run.why.code -ceq 'limit_token' -and (Get-LedgerLines).Count -eq 0) "(13a) an air run a FAULT stopped (limit_token) writes no ledger line"
+
+# (13a) a start REFUSED by the plan check: no run, no line
+Reset-SimWorld
+$badPlan = New-SimPlan 1 2 4 $false 'air' 'off'
+$badPlan.placements[0].feeder = 9
+$resRefused = Start-Run (ConvertTo-SimPlanObject $badPlan)
+Check (-not $resRefused.ok -and (Get-LedgerLines).Count -eq 0 -and -not (Test-Path -LiteralPath $script:airRunsFile)) ("(13a) a start refused by the plan check (" + [string]$resRefused.code + ") writes no ledger line and no file")
+
+# (13a) an air run stopped while paused, reset, and taken up again: one line, when it COMPLETES, and it says it was resumed
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $true 'air' 'off')
+$null = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 800
+Invoke-SimDoorStop 'ledger resume'
+$null = Wait-SimRunEnd 200
+$linesStopped = (Get-LedgerLines).Count
+$null = Invoke-SimReset
+$rsL = Resume-Run
+$endL = $false
+if ($rsL.ok) { $endL = Wait-SimRunEnd 3000 }
+$ledR = @(Get-LedgerLines)
+Check ($linesStopped -eq 0 -and $rsL.ok -and $endL -and [string]$script:run.state -ceq 'completed' -and $ledR.Count -eq 1 -and [bool](($ledR[0] | ConvertFrom-Json).resumed)) ("(13a) a run stopped while paused and then taken up again writes its one line only when it completes, marked resumed (lines before " + $linesStopped + ", after " + $ledR.Count + ")")
+
+# (13b) a ledger write that FAILS does not stop the run: it completes, its end is on record, and the reason is journaled once. Three ways:
+# a throw from the writer, a refusal from it, and a throw while the line is built. Each is put back after its case.
+$origAddLine = ${function:Add-AirRunLedgerLine}
+$origNewLine = ${function:New-AirRunLedgerLine}
+function Test-LedgerFailureCase([string]$name) {
+    $script:journalSync = @{ rate = @{}; clock = $script:journalClockMs }
+    Reset-SimWorld
+    $null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+    $ended = Wait-SimRunEnd 1500
+    $wfL = @(Get-SimJournal 'state.write_failed' | Where-Object { [string]$_.data.file -ceq 'air-runs.jsonl' })
+    $ledgerNow = @(Get-LedgerLines)
+    $runEnds = @(Get-SimJournal 'run.end')
+    $doneOk = ($ended -and [string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 2)
+    Check ($doneOk -and $ledgerNow.Count -eq 0 -and $wfL.Count -eq 1 -and [string]$wfL[0].subj -ceq 'system' -and $runEnds.Count -eq 1 -and [string]$runEnds[0].data.end_state -ceq 'completed') ("(13b) " + $name + ": the run completes (2 of 2) and its end is on record, no line is written, and the reason is journaled once in the system category (state.write_failed)")
+}
+function Add-AirRunLedgerLine([string]$line) { throw "forced: the ledger disk is full" }
+Test-LedgerFailureCase "the writer throws"
+Set-Item -Path Function:\Add-AirRunLedgerLine -Value $origAddLine
+function Add-AirRunLedgerLine([string]$line) { return @{ ok = $false; error = "forced: the ledger refused the line" } }
+Test-LedgerFailureCase "the writer refuses the line"
+Set-Item -Path Function:\Add-AirRunLedgerLine -Value $origAddLine
+function New-AirRunLedgerLine($r) { throw "forced: the line cannot be built" }
+Test-LedgerFailureCase "the line cannot be built"
+Set-Item -Path Function:\New-AirRunLedgerLine -Value $origNewLine
+Check ((${function:Add-AirRunLedgerLine}).ToString() -ceq $origAddLine.ToString() -and (${function:New-AirRunLedgerLine}).ToString() -ceq $origNewLine.ToString()) "(13b) the writer and the line builder are back to the server's own after the failure cases"
+
+# (13c) the run's end THROWS after a completed air run: the ledger line is still written (it sits in the finally around Complete-RunEnd),
+# and the exception goes on out of Complete-Run as it did before the ledger existed. Complete-RunEnd is put back after the case.
+Reset-SimWorld
+$origRunEnd = ${function:Complete-RunEnd}
+function Complete-RunEnd($r, [string]$endState) { throw "forced: the run end cannot be written" }
+$thrownEnd = $false
+$rEnd = @{ mode = 'air'; uid = 'end-throws-1'; state = 'running'; pick_mode = $false; done = 2; total = 2; board_n = 1; batch_count = 1; nozzles = @(1); started_wall_ms = [long](Get-RunWallMs); resumed = $false; pause_req = $false; why = @{ code = ''; msg = '' }; timers = @{ move_ms = 0; z_ms = 0; r_ms = 0 } }
+try { Complete-Run $rEnd } catch { $thrownEnd = $true }
+Set-Item -Path Function:\Complete-RunEnd -Value $origRunEnd
+$ledEnd = @(Get-LedgerLines)
+$lineEnd = $null
+if ($ledEnd.Count -eq 1) { $lineEnd = $ledEnd[0] | ConvertFrom-Json }
+Check ($thrownEnd -and $ledEnd.Count -eq 1 -and $null -ne $lineEnd -and [string]$lineEnd.run_uid -ceq 'end-throws-1') ("(13c) a completed air run whose run end throws still writes its ledger line, and the exception still leaves Complete-Run (threw " + $thrownEnd + ", lines " + $ledEnd.Count + ")")
+Check ((${function:Complete-RunEnd}).ToString() -ceq $origRunEnd.ToString()) "(13c) Complete-RunEnd is back to the executor's own after the case"
+
+# The writer's own guard: a path that is not set writes nothing, and the run's end is unchanged (it is journaled as a failure, not raised).
+$keepAir = $script:airRunsFile
+$script:airRunsFile = ""
+Reset-SimWorld
+$script:airRunsFile = ""
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+$endNoPath = Wait-SimRunEnd 1500
+$script:airRunsFile = $keepAir
+Check ($endNoPath -and [string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 2) "(13b) with no ledger path set the air run still completes 2 of 2"
+
+# =====================================================================================================================
 # Clean up, and the verdict
 # =====================================================================================================================
 Remove-Item -LiteralPath $simDir -Recurse -Force -ErrorAction SilentlyContinue

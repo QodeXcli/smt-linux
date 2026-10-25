@@ -524,13 +524,88 @@ function Get-RouteComment([string]$routePath) {
     return ($lines -join " ")
 }
 $residualWords = "single-channel", "needs a person", "EDM", "guard interlock", "travel limit", "racking", "acknowledges", "106r"
-foreach ($routePath in "/api/calibration/apply-offsets", "/api/calibration/move-to-bottom-cam") {
+foreach ($routePath in "/api/calibration/apply-offsets", "/api/calibration/move-to-bottom-cam", "/api/calibration/save") {
     $routeComment = Get-RouteComment $routePath
     $lacking = @($residualWords | Where-Object { $routeComment -notlike "*$_*" })
     $lackText = ""
     if ($lacking.Count) { $lackText = " (lacks: " + ($lacking -join ", ") + ")" }
     Check ($routeComment.Length -gt 0 -and $lacking.Count -eq 0) ("the comment above $routePath names every standing residual" + $lackText)
 }
+# The save route stores a phase whose angles are commanded, not measured (the R feedback is not wired), so register item 6 applies to it.
+Check ((Get-RouteComment "/api/calibration/save") -like "*UnverifiedRotationFeedback*") "the comment above /api/calibration/save names the unverified R-axis feedback (register item 6)"
+
+# --- the zero-theta phase and the B3 angle (production-cycle plan step 4) ---------------------------------------------------
+# A nozzle's runout_phase_deg is written by the four-point runout test and read by the setup checklist. wobble_phase_deg is the B3 axis
+# session's angle, another quantity, which the page carries back unchanged. The save route accepts each of them absent, null, or a finite
+# number within 360, and refuses anything else with nothing written. Both are recorded only: nothing in this file applies them to a rotation.
+function Set-NozzleField($nozzle, $name, $value) { $nozzle | Add-Member -NotePropertyName $name -NotePropertyValue $value -Force }
+Reset-Files
+$null = Invoke-Handler $getBody
+$c = Read-Json $calibFile
+Set-NozzleField ($c.nozzles."3") "runout_phase_deg" $null
+Set-NozzleField ($c.nozzles."4") "runout_phase_deg" 359.9
+Set-NozzleField ($c.nozzles."1") "wobble_phase_deg" (-30)
+$r = Invoke-Handler $saveBody @{} ($c | ConvertTo-Json -Depth 8)
+$f = Read-Json $calibFile
+Check ($r.success -and (Near $f.nozzles."4".runout_phase_deg 359.9) -and $null -eq $f.nozzles."3".runout_phase_deg -and -not ($f.nozzles."2".PSObject.Properties.Name -contains "runout_phase_deg") -and (Near $f.nozzles."1".wobble_phase_deg (-30)) -and (Test-NoBom $calibFile)) "save accepts a runout phase that is absent, null, and 359.9, writes 359.9 back, and keeps the B3 angle of nozzle 1 as it was"
+
+$before = Get-FileHash64 $calibFile
+# Windows PowerShell 5.1 cannot read a NaN token, so the body is refused as not valid JSON there; PowerShell 7 reads it and the phase check
+# must name it. The not-valid answer is accepted only on 5.1, so a change that alters only the phase message's text is still caught on 7.
+$phaseMsg = "Calibration not saved: nozzle 1 runout_phase_deg must be within 360"
+$notJsonMsg = "Calibration not saved: not valid calibration JSON"
+$isWinPs5 = $PSVersionTable.PSVersion.Major -lt 7
+$r = Invoke-Handler $saveBody @{} '{"offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":0,"offset_y_mm":0,"runout_phase_deg":NaN}}}'
+Check ((($r.error -eq $phaseMsg) -or ($isWinPs5 -and $r.error -eq $notJsonMsg)) -and (Get-FileHash64 $calibFile) -eq $before) "save refuses a NaN runout phase and the file stays byte-identical"
+$r = Invoke-Handler $saveBody @{} '{"offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":0,"offset_y_mm":0,"runout_phase_deg":1e400}}}'
+Check ((($r.error -eq $phaseMsg) -or ($isWinPs5 -and $r.error -eq $notJsonMsg)) -and (Get-FileHash64 $calibFile) -eq $before) "save refuses an infinite runout phase and the file stays byte-identical"
+
+$c = Read-Json $calibFile
+Set-NozzleField ($c.nozzles."5") "runout_phase_deg" 400
+$r = Invoke-Handler $saveBody @{} ($c | ConvertTo-Json -Depth 8)
+Check ($r.error -eq "Calibration not saved: nozzle 5 runout_phase_deg must be within 360" -and (Get-FileHash64 $calibFile) -eq $before -and -not (Test-Path ($calibFile + ".tmp"))) "save refuses a runout phase of 400 and names the nozzle; the file stays byte-identical, with no .tmp left"
+
+$c = Read-Json $calibFile
+Set-NozzleField ($c.nozzles."5") "runout_phase_deg" "359.9"
+$r = Invoke-Handler $saveBody @{} ($c | ConvertTo-Json -Depth 8)
+Check ($r.error -eq "Calibration not saved: nozzle 5 runout_phase_deg must be within 360" -and (Get-FileHash64 $calibFile) -eq $before) "save refuses a runout phase sent as text, even when it reads 359.9; the file stays byte-identical"
+
+$c = Read-Json $calibFile
+Set-NozzleField ($c.nozzles."5") "runout_phase_deg" $null
+Set-NozzleField ($c.nozzles."5") "wobble_phase_deg" 400
+$r = Invoke-Handler $saveBody @{} ($c | ConvertTo-Json -Depth 8)
+Check ($r.error -eq "Calibration not saved: nozzle 5 wobble_phase_deg must be within 360" -and (Get-FileHash64 $calibFile) -eq $before) "save still refuses a B3 angle of 400 on nozzle 5 and names it; the file stays byte-identical"
+
+# The edges of the bound, from a fresh baseline: -90 is a phase and is written back; 360.5 is beyond the bound for a runout phase and for a B3 angle.
+$before = Get-FileHash64 $calibFile
+$c = Read-Json $calibFile
+Set-NozzleField ($c.nozzles."5") "wobble_phase_deg" $null
+Set-NozzleField ($c.nozzles."5") "runout_phase_deg" (-90)
+$r = Invoke-Handler $saveBody @{} ($c | ConvertTo-Json -Depth 8)
+$f = Read-Json $calibFile
+Check ($r.success -and (Near $f.nozzles."5".runout_phase_deg -90)) "save accepts a runout phase of -90 and writes it back as -90"
+
+$before = Get-FileHash64 $calibFile
+$c = Read-Json $calibFile
+Set-NozzleField ($c.nozzles."5") "runout_phase_deg" 360.5
+$r = Invoke-Handler $saveBody @{} ($c | ConvertTo-Json -Depth 8)
+Check ($r.error -eq "Calibration not saved: nozzle 5 runout_phase_deg must be within 360" -and (Get-FileHash64 $calibFile) -eq $before) "save refuses a runout phase of 360.5 and names it; the file stays byte-identical"
+
+$c = Read-Json $calibFile
+Set-NozzleField ($c.nozzles."5") "runout_phase_deg" $null
+Set-NozzleField ($c.nozzles."5") "wobble_phase_deg" 360.5
+$r = Invoke-Handler $saveBody @{} ($c | ConvertTo-Json -Depth 8)
+Check ($r.error -eq "Calibration not saved: nozzle 5 wobble_phase_deg must be within 360" -and (Get-FileHash64 $calibFile) -eq $before) "save refuses a B3 angle of 360.5 on nozzle 5 and names it; the file stays byte-identical"
+
+Reset-Files
+New-LegacyFile
+$L = Read-Json $calibFile
+Set-NozzleField ($L.nozzles."3") "runout_phase_deg" 121.5
+Set-NozzleField ($L.nozzles."1") "wobble_phase_deg" (-30)
+[System.IO.File]::WriteAllText($calibFile, ($L | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+$r = Invoke-Handler $getBody
+$f = Read-Json $calibFile
+Check (-not $r.error -and $f.offset_frame -eq "nozzle_1" -and (Near $f.nozzles."3".runout_phase_deg 121.5) -and (Near $f.nozzles."1".wobble_phase_deg (-30)) -and $null -eq $f.nozzles."2".runout_phase_deg) "the conversion of an old top-camera file keeps a nozzle's runout phase and the B3 angle of nozzle 1"
 
 Remove-Item -Recurse -Force $dir
 if ($fails) { "$fails FAILED"; exit 1 } else { "ALL PASS" }

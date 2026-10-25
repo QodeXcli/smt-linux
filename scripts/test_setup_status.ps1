@@ -67,7 +67,7 @@ function Check([bool]$ok, [string]$what) {
 $srv = Open-ServerSource -Root $Root
 # Every function of webui-server.ps1 and cycle.ps1 (defining them does no I/O), then the top-level values the checklist reads.
 . ([scriptblock]::Create((Get-ServerFunctionText $srv)))
-. ([scriptblock]::Create((Get-ServerAssignText $srv @('headCfg', 'gantryCfg', 'homingCfg', 'cycleFeederCount', 'testPlacementMaxParts'))))
+. ([scriptblock]::Create((Get-ServerAssignText $srv @('headCfg', 'gantryCfg', 'homingCfg', 'cycleFeederCount', 'testPlacementMaxParts', 'gaugeUnits', 'gaugeValueMin', 'gaugeValueMax'))))
 
 # --- the stand-ins the server would have at run time: the journal (recorded, not written), the sentinel (nothing pending), the listener
 # (nothing waiting), and the run (none unless a case sets one). Defined after the dot-source so they replace the server's own.
@@ -120,6 +120,7 @@ $dir = Join-Path ([System.IO.Path]::GetTempPath()) ("setuptest-" + [guid]::NewGu
 New-Item -ItemType Directory -Path $dir | Out-Null
 $calibFile = Join-Path $dir "nozzle-calibration.json"
 $feedersFile = Join-Path $dir "feeders.json"
+$gaugesFile = Join-Path $dir "gauges.json"
 $cycleFile = Join-Path $dir "cycle.json"
 $jobFile = Join-Path $dir "job.json"
 $prodLogFile = Join-Path $dir "production-log.jsonl"
@@ -345,11 +346,11 @@ Check ($m.board_origin.state -eq 'missing' -and $m.board_origin.action -match '�
 Check ($m.fiducials.state -eq 'missing' -and $m.fiducials.detail -match '^اختیاری') "(B) no job: fiducials is missing and says it is optional"
 Check ($m.dry_run.state -eq 'missing' -and $m.test_placement.state -eq 'missing' -and $m.first_run.state -eq 'missing') "(B) no counters and no first run: dry run missing, test placement missing, first run missing"
 Check ($m.air_pressure.state -eq 'not_sensed' -and $m.vacuum.state -eq 'not_sensed') "(B) air pressure and vacuum are not sensed"
-Check ($m.nozzle_theta.state -eq 'missing' -and $m.feeder_pitch.state -eq 'missing' -and $m.feeder_window.state -eq 'not_built') "(B) zero theta is missing (no phase recorded), feeder window is not built, and feeder pitch is missing: no pitch test is recorded on an empty machine"
+Check ($m.nozzle_theta.state -eq 'missing' -and $m.feeder_pitch.state -eq 'missing' -and $m.feeder_window.state -eq 'missing') "(B) zero theta is missing (no phase recorded), feeder window is missing (no check recorded), and feeder pitch is missing: no pitch test is recorded on an empty machine"
 Check ($m.nozzle_runout.state -eq 'partial' -and $m.nozzle_runout.detail -match 'جدول کالیبراسیون') "(B) the runout test is partial, and its detail says the result is kept in the calibration file and not judged here"
-Check ($m.air_pressure.detail -eq "سرور حسگر فشار هوا را نمی‌خواند؛ فشار را روی منبع با دست بخوانید." -and $m.vacuum.detail.StartsWith("حسگر خلأ نازل‌ها: سرور این حسگر را نمی‌خواند؛ وجود خلأ فقط فرمان است، نه خوانش.")) "(I5) the air and vacuum details say the server does not read the sensor (no claim about the wiring)"
+Check ($m.air_pressure.detail -eq "سرور حسگر فشار هوا را نمی‌خواند؛ فشار را روی منبع با دست بخوانید. هیچ خوانش دستی ثبت نشده است." -and $m.vacuum.detail.StartsWith("حسگر خلأ نازل‌ها: سرور این حسگر را نمی‌خواند؛ وجود خلأ فقط فرمان است، نه خوانش.")) "(I5) the air and vacuum details say the server does not read the sensor (no claim about the wiring)"
 Check ($m.vacuum.detail -match 'هیچ خلأی فرمان داده نشده') "(I5) with no vacuum commanded the vacuum detail says so as a belief"
-Check ($m.nozzle_theta.detail -eq "۰ از ۸ نازل زاویهٔ زیرو ثبت‌شده دارند، از آزمون لنگی ۴ نقطه‌ای (جهت انحراف نوک از محور چرخش در R = ۰، در فریم تصویر دوربین). به چرخش‌ها اعمال نمی‌شود، با محور R سنجیده نشده، و علامتش روی دستگاه تأیید نشده است. چرخش‌ها هنوز از صفر شروع می‌شوند، پس این مرحله «انجام شد» نمی‌شود." -and $m.nozzle_theta.action -eq "در زبانهٔ «🔬 کالیبره نازل»، برای هر نازل جداگانه: «کالیبره» را بزنید، آزمون لنگی ۴ نقطه‌ای را اجرا کنید، نوک را با جوگ وسط تصویر بیاورید و با «💾 تایید و ذخیره کالیبراسیون» ذخیره کنید. ذخیرهٔ نازل ۲ تا ۸ فقط آفست همان نازل را از موقعیت فعلی گانتری می‌نویسد. ذخیرهٔ نازل ۱ مرکز دوربین پایین را جابه‌جا می‌کند و هیچ آفستی ثبت نمی‌کند." -and $m.feeder_pitch.detail -match 'آزمون گام نوار را گذرانده‌اند' -and $m.feeder_pitch.detail -notmatch 'هنوز ساخته نشده' -and $m.feeder_window.detail -eq "چک پنجرهٔ برداشت با دوربین هنوز ساخته نشده") "(B) the zero-theta detail and action are the ones the step gives; the feeder details are the ones the spec gives"
+Check ($m.nozzle_theta.detail -eq "۰ از ۸ نازل زاویهٔ زیرو ثبت‌شده دارند، از آزمون لنگی ۴ نقطه‌ای (جهت انحراف نوک از محور چرخش در R = ۰، در فریم تصویر دوربین). به چرخش‌ها اعمال نمی‌شود، با محور R سنجیده نشده، و علامتش روی دستگاه تأیید نشده است. چرخش‌ها هنوز از صفر شروع می‌شوند، پس این مرحله «انجام شد» نمی‌شود." -and $m.nozzle_theta.action -eq "در زبانهٔ «🔬 کالیبره نازل»، برای هر نازل جداگانه: «کالیبره» را بزنید، آزمون لنگی ۴ نقطه‌ای را اجرا کنید، نوک را با جوگ وسط تصویر بیاورید و با «💾 تایید و ذخیره کالیبراسیون» ذخیره کنید. ذخیرهٔ نازل ۲ تا ۸ فقط آفست همان نازل را از موقعیت فعلی گانتری می‌نویسد. ذخیرهٔ نازل ۱ مرکز دوربین پایین را جابه‌جا می‌کند و هیچ آفستی ثبت نمی‌کند." -and $m.feeder_pitch.detail -match 'آزمون گام نوار را گذرانده‌اند' -and $m.feeder_pitch.detail -notmatch 'هنوز ساخته نشده' -and $m.feeder_window.detail -match 'هنوز بررسی نشده') "(B) the zero-theta detail and action are the ones the step gives; the feeder details are the ones the spec gives"
 Check ($m.test_placement.state -eq 'missing' -and $m.test_placement.detail -match 'کاری ذخیره نشده است' -and $m.test_placement.action -match '«📐 برد و چیدمان»') "(I8) with no job saved, test placement is missing, says so, and names the board page to save one"
 
 $sum = Get-SetupSummary $stages
@@ -393,7 +394,7 @@ Check ($m.test_placement.state -eq 'missing' -and $m.test_placement.detail -matc
 Check ($m.first_run.state -eq 'done') "(C) first runs of all three modes make first run done"
 Check ($m.air_pressure.state -eq 'not_sensed' -and $m.vacuum.state -eq 'not_sensed') "(C) the two sensors that are not wired stay not sensed, even on a full machine"
 $sum = Get-SetupSummary $stages
-Check ($sum.done -eq 11 -and $sum.partial -eq 4 -and $sum.missing -eq 3 -and $sum.not_built -eq 1 -and $sum.not_sensed -eq 2) "(C) full machine counts: 11 done, 4 partial (head Z, runout, feeder depth and dry run: no ledger line, so partial), 1 not built (window), 3 missing (zero theta: no phase recorded; feeder pitch: no pitch test recorded; test placement: no measurement yet), 2 not sensed (got done $($sum.done), partial $($sum.partial), missing $($sum.missing), not built $($sum.not_built), not sensed $($sum.not_sensed))"
+Check ($sum.done -eq 11 -and $sum.partial -eq 4 -and $sum.missing -eq 4 -and $sum.not_built -eq 0 -and $sum.not_sensed -eq 2) "(C) full machine counts: 11 done, 4 partial (head Z, runout, feeder depth and dry run: no ledger line, so partial), 0 not built (none is left: the window is a check now), 4 missing (zero theta: no phase recorded; feeder window: no check recorded; feeder pitch: no pitch test recorded; test placement: no measurement yet), 2 not sensed (got done $($sum.done), partial $($sum.partial), missing $($sum.missing), not built $($sum.not_built), not sensed $($sum.not_sensed))"
 
 # (C2) the checklist reads a measurement written for the saved job, through the same file the route writes: every part within the limits is
 # done; a part outside them is partial and the detail names it; a measurement of an earlier job is partial, even when its points still match.
@@ -985,7 +986,7 @@ $jsonText = $script:result | ConvertTo-Json -Depth 5
 $parsed = $jsonText | ConvertFrom-Json
 Check (@($parsed.stages).Count -eq 21 -and $parsed.summary.total -eq 21 -and [bool]$parsed.generated_at -and -not $parsed.PSObject.Properties['error']) "(K) the answer is {stages, summary, generated_at}, with no error key, and it reads back as JSON"
 $answerKeys = @($parsed.PSObject.Properties | ForEach-Object { $_.Name })
-Check (($answerKeys -join ',') -eq 'stages,summary,generated_at') "(K) the answer has exactly the keys stages, summary, generated_at (got $($answerKeys -join ','))"
+Check (($answerKeys -join ',') -eq 'stages,summary,generated_at,gauges') "(K) the answer has exactly the keys stages, summary, generated_at and gauges (gauges: the two typed readings for the setup card, plan step 5) (got $($answerKeys -join ','))"
 
 # (J) the busy allowlist: the route is let through during a run, a pause and in any case; a state-changing route is still refused
 $script:run = @{ state = 'running' }
@@ -1248,18 +1249,78 @@ Check ($pageMissing.Count -eq 0 -and -not $pageText.Contains('production-counter
 $allText = (@($allStageRows | ForEach-Object { [string]$_.detail + " " + [string]$_.action }) -join " ")
 Check ($allText -notmatch 'ARM|switch|none|seed|imprint|vcal|cam_|top_link|wobble|ZMC|ZSE|این ریسک را بپذیرید|\(همهٔ') "(I7) none of the banned words or the repeated (همهٔ ۸۰ فیدر) parenthesis appears in any detail or action"
 
+# (W) the ruler window stage (plan step 5): a required feeder counts only with a window check that passed at its CURRENT taught position.
+# Missing with none, partial with some, done with all required. A check made before the feeder was taught again is stale and does not count,
+# and the detail names it. A failed check is named. The detail gives the nozzle each check used, and says the limit is an assumption.
+function New-WinTestRec([bool]$checked, $winOk, [int]$nz, [double]$wx, [double]$wy, [double]$x, [double]$y) {
+    $r = @{ x_mm = $x; y_mm = $y; kind = "pneumatic"; pick_depth_mm = 12.5; depth_source = "test"; pitch_ok = $true }
+    if ($checked) { $r.window_ok = $winOk; $r.window_nozzle = $nz; $r.window_dx_mm = 0.1; $r.window_dy_mm = 0.1; $r.window_error_mm = 0.14; $r.window_limit_mm = 0.5; $r.window_x_mm = $wx; $r.window_y_mm = $wy; $r.window_at = '2026-10-25T10:00:00Z' }
+    return $r
+}
+$winCases = @(
+    @('none checked', @{ "1" = (New-WinTestRec $false $null 0 0 0 100 200); "2" = (New-WinTestRec $false $null 0 0 0 100 200) }, 'missing', '۰ از ۲', 'هنوز بررسی نشده'),
+    @('both checked, both within', @{ "1" = (New-WinTestRec $true $true 2 100 200 100 200); "2" = (New-WinTestRec $true $true 3 100 200 100 200) }, 'done', '۲ از ۲', 'نازل هر بررسی'),
+    @('one within, one outside on nozzle 3', @{ "1" = (New-WinTestRec $true $true 2 100 200 100 200); "2" = (New-WinTestRec $true $false 3 100 200 100 200) }, 'partial', '۱ از ۲', 'خارج از حد: ۲ (نازل ۳)'),
+    @('one within, one taught again after its check', @{ "1" = (New-WinTestRec $true $true 2 100 200 100 200); "2" = (New-WinTestRec $true $true 5 100 200 101 200) }, 'partial', '۱ از ۲', 'قدیمی'),
+    @('one within, the other a word for ok', @{ "1" = (New-WinTestRec $true $true 2 100 200 100 200); "2" = (New-WinTestRec $true 'true' 5 100 200 100 200) }, 'partial', '۱ از ۲', 'هنوز بررسی نشده: ۲')
+)
+foreach ($wc in $winCases) {
+    Clear-TestDir
+    Set-TestMachineState $false $null $false @() @()
+    Write-TestJson $jobFile (New-TestJob $false 0 @(1, 2))
+    $script:feedersOverride = @{ exists = $true; problem = ""; data = @{ version = 1; feeders = $wc[1] } }
+    $mm = Get-StageMap (Get-SetupStatus)
+    Record-Seen $mm
+    $fw = $mm.feeder_window
+    Check ($fw.state -eq $wc[2] -and $fw.detail -match [regex]::Escape($wc[3]) -and $fw.detail -match [regex]::Escape($wc[4])) "(W) feeder window with $($wc[0]) is $($wc[2]), counts $($wc[3]), and its detail says '$($wc[4])' (got $($fw.state): $($fw.detail))"
+    Check ($fw.detail -match 'فرض' -and $fw.detail -match 'سرور نازل و جیب را نمی‌بیند') "(W) with $($wc[0]) the detail says the 0.50 mm limit is an assumption and that the server does not see the nozzle or the pocket"
+}
+$script:feedersOverride = $null
+Clear-TestDir
+Set-TestMachineState $false $null $false @() @()
+Write-TestJson $jobFile (New-TestJob $false 0 @(1, 2))
+$script:feedersOverride = @{ exists = $true; problem = ""; data = @{ version = 1; feeders = @{ "1" = (New-WinTestRec $true $true 2 100 200 100 200); "2" = (New-WinTestRec $true $true 3 100 200 100 200) } } }
+$mm = Get-StageMap (Get-SetupStatus)
+Check ($mm.feeder_window.state -eq 'done' -and $mm.feeder_window.action -eq '') "(W) with every required feeder checked at its current position, the window stage is done and has no action to take"
+$script:feedersOverride = $null
+
+# (G) the hand readings (plan step 5): the air and vacuum stages stay not_sensed with a typed reading on file, and their details show it. A typed
+# reading never makes a stage done or partial. The answer of the checklist route carries the two readings for the setup tab's card.
+Clear-TestDir
+Set-TestMachineState $false $null $false @() @()
+Write-TestJson $gaugesFile ([ordered]@{ version = 1; air = [ordered]@{ value = 6; unit = 'bar'; at = '2026-10-25T09:00:00Z' }; vacuum = [ordered]@{ value = -60; unit = 'kPa'; at = '2026-10-25T09:07:00Z' } })
+$mm = Get-StageMap (Get-SetupStatus)
+Record-Seen $mm
+Check ($mm.air_pressure.state -eq 'not_sensed' -and $mm.vacuum.state -eq 'not_sensed') "(G) with a typed air and vacuum reading on file, both stages stay not_sensed: a typed reading is not a sensed one"
+Check ($mm.air_pressure.detail -match '۶ bar' -and $mm.air_pressure.detail -match 'نه حسگر' -and $mm.vacuum.detail -match '-۶۰ kPa') "(G) the air detail shows 6 bar and the vacuum detail shows -60 kPa, each says it is typed, not sensed"
+Check ($mm.air_pressure.action -match 'خوانش دستی گیج‌ها') "(G) the action for air pressure points at the hand-reading card"
+$ga = Get-SetupStatusAnswer
+Check ($ga.gauges.air.value -eq 6 -and $ga.gauges.vacuum.unit -eq 'kPa' -and $ga.gauges.problem -eq '') "(G) the checklist answer carries the two typed readings for the setup tab's card"
+Write-TestFile $gaugesFile '{ torn'
+$mm = Get-StageMap (Get-SetupStatus)
+Check ($mm.air_pressure.state -eq 'not_sensed' -and $mm.air_pressure.detail -match 'خوانش دستی خوانده نشد' -and -not ($mm.air_pressure.detail -match 'هیچ خوانش')) "(G) an unreadable gauges.json is said so in the air detail, and is not read as none recorded"
+Clear-TestDir
+Set-TestMachineState $false $null $false @() @()
+$mm = Get-StageMap (Get-SetupStatus)
+Check ($mm.vacuum.state -eq 'not_sensed' -and $mm.vacuum.detail -match 'هیچ خوانش دستی ثبت نشده است') "(G) with no gauges.json, the vacuum detail says none is recorded, and the stage is not_sensed"
+
 # (O) the tripwires: the checklist, the routes and the waits tested here call no sender and no stop path, and no datum is set
 Check ($script:tripCount -eq 0) "(O) no ZMC command, UDP frame, gantry move, datum set or software stop was made by any scenario (calls: $($script:tripCount) $(@($script:tripNames | Select-Object -Unique) -join ', '))"
 
-# Every stage the scenarios reached is one of the 21, and every one of the five states is reached by a rule in the scenarios.
+# Every stage the scenarios reached is one of the 21, and every state a stage can take now is reached by a rule in the scenarios. not_built is
+# no longer a rule's answer: zero theta (step 4) and the feeder window (step 5) are built, so no stage says not_built any more. The word stays
+# in the allowed list above (the page still draws it), and no scenario may produce it.
 Check ($seenStates.Count -eq 21) "(C) every one of the 21 stages was seen in the scenarios"
 $allSeen = $true
-foreach ($st in $allStates) {
+foreach ($st in @('done', 'partial', 'missing', 'not_sensed')) {
     $hit = $false
     foreach ($id in $seenStates.Keys) { if ($seenStates[$id].ContainsKey($st)) { $hit = $true } }
     if (-not $hit) { $allSeen = $false }
 }
-Check $allSeen "(C) every one of the five states is reached by a rule in the scenarios (done, partial, missing, not_sensed, not_built)"
+Check $allSeen "(C) every one of the four states a stage now takes is reached by a rule in the scenarios (done, partial, missing, not_sensed)"
+$notBuiltSeen = $false
+foreach ($id in $seenStates.Keys) { if ($seenStates[$id].ContainsKey('not_built')) { $notBuiltSeen = $true } }
+Check (-not $notBuiltSeen) "(C) no scenario gives any stage not_built: the feeder window and zero theta are built"
 
 Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
 if ($fails) { "$fails FAILED of $total"; exit 1 } else { "ALL PASS ($total checks)" }

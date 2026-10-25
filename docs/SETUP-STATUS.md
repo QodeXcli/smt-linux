@@ -66,7 +66,7 @@ Seeds never count as done. A calibration file that holds only the factory seed (
 |---|---|---|---|
 | 1 | `datum` | start | `done` only when the datum was set by the home sensors (`datum_source` is exactly `switch_home`) and the homing method is `switch`. `partial` for any other source (the detail says how it was set, in words), and for `switch_home` with another method. `missing` when no datum is set. |
 | 2 | `head_z` | start | **Never done.** Count of fitted nozzles (1 to `nozzle_count`, 8) whose height the server believes: homed, and not in `z_unhomed`. `partial` when some are, `missing` when none are. The detail says the height is the server's belief, not a reading from the head. The action gives the head reset, or the operator's zero when every nozzle was seen by eye. |
-| 3 | `air_pressure` | start | **not_sensed.** The server does not read a pressure sensor. The detail says the source gauge is read by hand. |
+| 3 | `air_pressure` | start | **not_sensed.** The server does not read a pressure sensor. The detail says the source gauge is read by hand, and gives the last hand reading (`gauges.json`, typed on the setup tab's gauge card, `docs/CYCLE-DATA.md`) with its value, unit and time when one is recorded. A typed reading is not a sensed one, and changes nothing in the state. |
 | 4 | `vacuum` | start | **not_sensed.** The server does not read the vacuum sensor. The detail says so, and counts the nozzles whose vacuum valve the server has commanded open, labelled as a belief (commanded, not read). |
 | 5 | `top_cal` | start | `done` when all four top-camera matrix entries are finite numbers and the determinant `xx·yy − yx·xy` has an absolute value of at least 1.0, the test POST `/api/topcam/cal` applies. `missing` otherwise (a matrix is one fact, so there is no partial). |
 | 6 | `bottom_cal` | start | Same rule for the bottom-camera matrix entries. |
@@ -79,7 +79,7 @@ Seeds never count as done. A calibration file that holds only the factory seed (
 | 13 | `feeder_depth` | feeder | **Never done (B6).** `partial` when at least one required feeder has a pick depth above 0 and no more than 50 mm (0 < depth ≤ 50); `missing` when none has. The depth is recorded from the commanded head height, a belief as head Z is, so the stage is capped at `partial` whatever the count. The detail says the depth comes from the believed head height. |
 | 14 | `feeder_kind` | feeder | Count of the required feeders whose kind is `pneumatic`. Count rule. |
 | 15 | `feeder_pitch` | feeder | Count of the required feeders (as in row 12) whose last tape pitch test passed: `pitch_ok` is the boolean `true` (`docs/CYCLE-DATA.md`, the `pitch_*` fields). A test out of limit, or a feeder never tested, does not count; the detail names them. The strokes are commanded and not seen by the server, and the distance is the operator's ruler reading. Count rule. |
-| 16 | `feeder_window` | feeder | **not_built.** The pick-window camera check is not written yet. |
+| 16 | `feeder_window` | feeder | **Built (plan step 5), as a ruler reading and not a camera check.** Count of the required feeders (as in row 12) whose last window check passed: `window_ok` is `true`, and the check was made at the feeder's current taught position. The operator types the working nozzle's offset from the pocket centre, X (right positive) and Y (forward positive), into the feeder card «پنجرهٔ برداشت با خط‌کش»; the server works the radius and judges it against 0.50 mm. That limit is an ASSUMPTION, not measured on this machine, and is written with every check. A check made before the feeder was taught again is `stale` and does not count. `done` when all required feeders pass, `partial` for some, `missing` for none. The detail names each feeder that failed, is stale, or was never checked, and the nozzle each check used. The route moves nothing. |
 | 17 | `board_origin` | board | `missing` with no saved job (the action asks for the CSV) or when the job holds no origin. With an origin saved: `done` when the origin's datum id equals the datum in force now; `partial` when it differs, when the origin has no datum id, or when no datum is in force. The stage reads the saved job file (`job.json`) only (rule 14). Every branch that has an origin says in its detail that the origin is the one saved in the job file, and that a new teach shows only after a job save. An origin with no components is still a loaded job, and reads as `done` when its datum matches. |
 | 18 | `fiducials` | board | Optional. Count of the two fiducial marks that are finite. `done` with 2, `partial` with 1, `missing` with none. The detail starts «اختیاری؛». |
 | 19 | `dry_run` | run | **Done only from the air-run ledger** (`air-runs.jsonl`, rule 12). `done` when the ledger holds at least one complete air run: a line with mode `air`, outcome `complete` and a run id, written by the executor when an air run completes. `partial` when the ledger has no such line but the production counters hold a route test since their last zeroing (`production-counters.json`, the route-test panels); the detail says those route tests do not count, and the action asks for one completed air run from «⚡ اجرای خودکار». `missing` when there is neither, and when the ledger is there but cannot be read (the detail says so, and the file is not repaired). A route test posted from the page is never `done`, whatever it counts. The counter writer still refuses a record with no board or no placement; that rule is unchanged. |
@@ -123,16 +123,25 @@ not read. The file names in a detail are the names the operator meets for them: 
 `feeders.json`, `cycle.json` and `job.json` appear on the page too, and `production-counters.json` does not (the
 page never shows it). The test checks both facts.
 
+- `feeders.json`: the window check of each feeder (`window_nozzle`, `window_dx_mm`, `window_dy_mm`, `window_error_mm`,
+  `window_limit_mm`, `window_ok`, `window_x_mm`, `window_y_mm`, `window_at`; plan step 5). `window_x_mm` and `window_y_mm` are the
+  feeder's taught position when the check was made, so a later teach makes the check `stale`.
+- `gauges.json`: the hand readings of the air and vacuum gauges, `{ version, air, vacuum }`, each `null` or `{ value, unit, at }`
+  (plan step 5). The operator types them; the server reads no gauge.
+
 ## Not sensed (state `not_sensed`)
 
-- Air pressure: the server does not read a pressure sensor. The operator reads the source gauge by hand.
-- Vacuum: the server does not read the vacuum sensor. The server knows only the valve it commanded. A vacuum
-  is a belief, not a reading.
+- Air pressure: the server does not read a pressure sensor. The operator reads the source gauge by hand, and types the reading
+  into the setup tab's gauge card (`gauges.json`). The value and unit are kept as typed, with the time; nothing is converted or
+  judged, and the state stays `not_sensed` whatever is recorded.
+- Vacuum: the server does not read the vacuum sensor. The server knows only the valve it commanded. A vacuum is a belief, not a
+  reading. The same gauge card takes a typed vacuum reading, which changes nothing in the state.
 
 ## Not built (state `not_built`)
 
-- Feeder pick-window camera check (`feeder_window`). Zero theta is no longer here: from step 4 it is recorded (`nozzle_theta`,
-  rule 15), from the four-point runout test. The B3 axis session's angle is not counted.
+Nothing. Every one of the 21 stages has its check, the pick-window check (row 16) included, as the operator's ruler reading.
+The `not_built` state stays in the table above for a stage added later, and the page still labels it. Zero theta is recorded
+from step 4 (`nozzle_theta`, rule 15), from the four-point runout test. The B3 axis session's angle is not counted.
 
 ## Where the rules differ from the first spec, and why
 

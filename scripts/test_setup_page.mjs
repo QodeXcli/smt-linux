@@ -79,8 +79,10 @@ report('1 the setup card is in the Production tab (tab-runner), above the produc
   cardIdx > 0 && cardIdx < prdIdx && cardPanel >= 0 && html.slice(cardPanel, cardIdx).startsWith('<div class="view-panel" id="tab-runner"') &&
   (nextPanel === -1 || nextPanel > cardIdx));
 
-// The card's markup: from its id to the production card's.
-const cardMarkup = cardIdx > 0 && prdIdx > cardIdx ? html.slice(html.lastIndexOf('<div class="card"', cardIdx), prdIdx) : '';
+// The card's markup: from its id to the gauge card's (the next card of the Production tab; that card has its own checks below).
+const gaugeIdx = html.indexOf('id="gaugeCard"');
+const cardEnd = gaugeIdx > cardIdx ? html.lastIndexOf('<div class="card"', gaugeIdx) : prdIdx;
+const cardMarkup = cardIdx > 0 && cardEnd > cardIdx ? html.slice(html.lastIndexOf('<div class="card"', cardIdx), cardEnd) : '';
 const cardButtons = [...cardMarkup.matchAll(/<button\b[^>]*>/g)].map(m => m[0]);
 report('2 the card has exactly one button, the refresh button, and it calls setupRefresh()',
   cardButtons.length === 1 && /id="setupRefreshBtn"/.test(cardButtons[0]) && /onclick="setupRefresh\(\)"/.test(cardButtons[0]), `buttons: ${cardButtons.length}`);
@@ -94,6 +96,32 @@ report('2 the block has no timer, no storage, no socket and no write method',
   !/setInterval|setTimeout|localStorage|sessionStorage|indexedDB|WebSocket|EventSource|method:\s*['"](POST|PUT|DELETE|PATCH)['"]/.test(block));
 report('2 the server answers /api/setup/status as a GET only',
   /\$urlPath -eq "\/api\/setup\/status" -and \$method -eq "GET"/.test(serverText));
+
+// ============================== 2b. the gauge card (plan step 5: the hand readings of the air and vacuum gauges) ==============================
+// A card of its own, after the checklist and before the production card, with its own marked block. It is the page's one write of
+// this card: POST /api/gauges/record, nothing else. Its buttons and boxes are drawn by its block (gaugeDraw), so the static shell
+// holds only the two places they go. The runtime behaviour is in test_teach_page.mjs, which runs the whole page.
+const gaugeCardMarkup = gaugeIdx > 0 && prdIdx > gaugeIdx ? html.slice(html.lastIndexOf('<div class="card"', gaugeIdx), prdIdx) : '';
+report('2b the gauge card sits in the Production tab, after the checklist and before the production card',
+  gaugeIdx > cardIdx && gaugeIdx < prdIdx && html.slice(cardPanel, gaugeIdx).startsWith('<div class="view-panel" id="tab-runner"') && gaugeCardMarkup.length > 0,
+  `checklist ${cardIdx}, gauge ${gaugeIdx}, production ${prdIdx}`);
+report('2b the gauge card\'s static shell has no button, input, select or data-motion control, no route and no storage',
+  !/<(button|input|select|textarea)\b/i.test(gaugeCardMarkup) && !/data-motion/.test(gaugeCardMarkup) && !/\/api\//.test(gaugeCardMarkup) &&
+  !/localStorage|sessionStorage/.test(gaugeCardMarkup) && /id="gaugeRows"/.test(gaugeCardMarkup) && /id="gaugeMsg"/.test(gaugeCardMarkup));
+const gBegin = html.indexOf('// GAUGES BEGIN');
+const gEnd = html.indexOf('// GAUGES END');
+report('2b the gauge block has its BEGIN and END markers, in order, outside the checklist block and the RUN block',
+  gBegin > 0 && gEnd > gBegin && (gEnd < bStart || gBegin > bEnd) && !(gBegin > runBegin && gBegin < runEnd), `gauge ${gBegin}..${gEnd}, checklist ${bStart}..${bEnd}`);
+const gaugeBlock = gBegin > 0 && gEnd > gBegin ? html.slice(gBegin, gEnd) : '';
+const gaugeRoutes = [...new Set([...gaugeBlock.matchAll(/['"`](\/api\/[a-z\/-]+)/g)].map(m => m[1]))];
+report('2b the gauge block names exactly one route, /api/gauges/record, sent as a POST', gaugeRoutes.length === 1 && gaugeRoutes[0] === '/api/gauges/record' && /method:\s*'POST'/.test(gaugeBlock), gaugeRoutes.join(', '));
+report('2b the gauge block has no timer, no storage, no socket and no other write method',
+  !/setInterval|setTimeout|localStorage|sessionStorage|indexedDB|WebSocket|EventSource|method:\s*['"](PUT|DELETE|PATCH)['"]/.test(gaugeBlock) && !/data-motion/.test(gaugeBlock));
+report('2b the gauge block draws both gauges, each with a value box, a unit list and a record button that records only its own kind',
+  /kind: 'air'/.test(gaugeBlock) && /kind: 'vacuum'/.test(gaugeBlock) && /<input id="gauge_\$\{k\.kind\}_value"/.test(gaugeBlock) &&
+  /<select id="gauge_\$\{k\.kind\}_unit"/.test(gaugeBlock) && /onclick="gaugeRecord\('\$\{k\.kind\}'\)"/.test(gaugeBlock));
+report('2b the server answers /api/gauges/record as a POST only',
+  /\$urlPath -eq "\/api\/gauges\/record" -and \$method -eq "POST"/.test(serverText));
 
 // ============================== 3. the hooks ==============================
 function bodyOf(name) {
@@ -176,8 +204,10 @@ const fixture = {
     { id: 'head_z', group: 'start', title: 'Z هد ' + H, state: 'partial', detail: '6 از 8', action: 'ریست کنید' },
     { id: 'air_pressure', group: 'start', title: 'فشار', state: 'not_sensed', detail: 'هیچ حسگری نیست', action: '' },
     { id: 'top_link', group: 'nozzle', title: 'imprint', state: 'missing', detail: '"></b><script>x()</script>', action: 'imprint را انجام دهید & <i>' },
-    // The one not_built stage the server still sends (feeder_window); nozzle_theta is no longer not_built (step 4), so it is not modelled here.
-    { id: 'feeder_window', group: 'feeder', title: 'پنجرهٔ برداشت', state: 'not_built', detail: 'چک پنجرهٔ برداشت با دوربین هنوز ساخته نشده', action: '' },
+    // feeder_window is built since plan step 5 (the ruler check): a stage the server sends as missing until a check is recorded.
+    { id: 'feeder_window', group: 'feeder', title: 'پنجرهٔ برداشت', state: 'missing', detail: 'هیچ بررسی پنجره ثبت نشده است', action: 'بررسی پنجره را با خط‌کش ثبت کنید' },
+    // The server sends no not_built stage now (every stage is built); this row keeps the page's label for that state tested.
+    { id: 'probe_not_built', group: 'feeder', title: 'نمونهٔ ساخته‌نشده', state: 'not_built', detail: 'فقط برای آزمون برچسب این وضعیت', action: '' },
     { id: 'weird', group: 'run', title: 'نامعلوم', state: 'surprise', detail: 'x', action: '' },
   ],
   summary: { total: 6 },
@@ -205,9 +235,10 @@ report('5 the groups are drawn in the server\'s order, each once: start before n
 report('5 markup in a title is text, not a tag (escaped)', !list.includes('<img') && list.includes('&lt;img'));
 report('5 markup in a detail is text, not a script (escaped)', !list.includes('<script>') && list.includes('&lt;script&gt;'));
 report('5 markup in an action is text, not a tag (escaped)', !list.includes('<i>') && list.includes('&lt;i&gt;'));
-report('5 an empty action draws no next-step line', (list.match(/su-action/g) || []).length === 2, `su-action count ${(list.match(/su-action/g) || []).length}`);
-report('5 the summary counts the stages by state (6 stages: 1 done, 1 partial, 1 missing, 1 not sensed, 1 not built, 1 unknown)',
-  summaryText === '۶ مورد: ۱ انجام شد؛ ۱ ناقص؛ ۱ انجام نشده؛ ۱ حسگر ندارد؛ ۱ ساخته نشده.', summaryText);
+// head_z, top_link and feeder_window carry an action; datum, air_pressure, the not_built probe and the unknown row carry none.
+report('5 an empty action draws no next-step line (three of the seven stages carry one)', (list.match(/su-action/g) || []).length === 3, `su-action count ${(list.match(/su-action/g) || []).length}`);
+report('5 the summary counts the stages by state (7 stages: 1 done, 1 partial, 2 missing, 1 not sensed, 1 not built, 1 unknown)',
+  summaryText === '۷ مورد: ۱ انجام شد؛ ۱ ناقص؛ ۲ انجام نشده؛ ۱ حسگر ندارد؛ ۱ ساخته نشده.', summaryText);
 report('5 the summary line is shown, and no error line', dom.getElementById('setupErr').style.display === 'none' && dom.getElementById('setupErr').textContent === '');
 const atText = dom.getElementById('setupAt').textContent;
 report('7 the read time is drawn under the list from generated_at, in this browser clock (N14)',

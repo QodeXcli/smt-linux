@@ -23,12 +23,15 @@ __pycache__/
 /cycle.json
 /run-plan.json
 /run-state.json
+/gauges.json
 /feeders.json.bak
 /cycle.json.bak
 /run-plan.json.bak
 /run-state.json.bak
+/gauges.json.bak
 /.feeders.json.*.tmp
 /.cycle.json.*.tmp
+/.gauges.json.*.tmp
 /test-placement.json
 /test-placement.json.bak
 /.test-placement.json.*.tmp

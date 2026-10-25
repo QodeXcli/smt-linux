@@ -38,6 +38,8 @@ $calibFile = Join-Path $scriptDir "nozzle-calibration.json"
 # Machine data, gitignored, and never written over an unreadable copy (Read-DataFile).
 $feedersFile = Join-Path $scriptDir "feeders.json"
 $cycleFile = Join-Path $scriptDir "cycle.json"
+# The operator's typed readings of the air and vacuum gauges (plan step 5, Invoke-GaugeRecord). Machine data, read the same safe way.
+$gaugesFile = Join-Path $scriptDir "gauges.json"
 # The measured placement points of the test placement report (plan step 3, Get-TestPlacementView). Machine data like the two above.
 $testPlacementFile = Join-Path $scriptDir "test-placement.json"
 $testPlacementMaxParts = 500
@@ -3499,6 +3501,7 @@ function New-FeederRecord {
         advance = 'before_pick'; advance_source = 'assumed'
         enabled = $true
         pitch_mm = $null; pitch_strokes = $null; pitch_measured_mm = $null; pitch_error_mm = $null; pitch_limit_mm = $null; pitch_ok = $null; pitch_at = $null
+        window_nozzle = $null; window_dx_mm = $null; window_dy_mm = $null; window_error_mm = $null; window_limit_mm = $null; window_ok = $null; window_x_mm = $null; window_y_mm = $null; window_at = $null
     }
 }
 
@@ -3682,10 +3685,10 @@ function Test-CycleRequired($obj, [string[]]$names, [string]$where) {
 
 # What a write would leave on disk, read back by the same checks the reader makes. A change the reader would refuse is refused
 # BEFORE anything is written (readback_refused), so no route can leave a file the server refuses to start from. $leaf is the
-# file's name ('feeders.json' or 'cycle.json'). Returns '' when the file would read back, else the sentence.
+# file's name ('feeders.json', 'gauges.json' or 'cycle.json'). Returns '' when the file would read back, else the sentence.
 function Get-ReadBackProblem([string]$leaf, $obj) {
     $why = ""
-    if ($leaf -eq 'feeders.json') { $why = Test-FeedersShape $obj } else { $why = Test-CycleShape $obj }
+    if ($leaf -eq 'feeders.json') { $why = Test-FeedersShape $obj } elseif ($leaf -eq 'gauges.json') { $why = Test-GaugesShape $obj } else { $why = Test-CycleShape $obj }
     if ($why) { return ("the change would leave " + $leaf + " unreadable (" + $why + ")") }
     return ""
 }
@@ -3760,7 +3763,16 @@ function Test-FeederRecordShape($rec) {
         (Test-CycleField $rec 'pitch_error_mm' 'number' -10000 10000 $true),
         (Test-CycleField $rec 'pitch_limit_mm' 'number' 0 10 $true),
         (Test-CycleField $rec 'pitch_ok' 'bool' 0 0 $true),
-        (Test-CycleField $rec 'pitch_at' 'text' 0 0 $true)
+        (Test-CycleField $rec 'pitch_at' 'text' 0 0 $true),
+        (Test-CycleField $rec 'window_nozzle' 'integer' 1 12 $true),
+        (Test-CycleField $rec 'window_dx_mm' 'number' -10 10 $true),
+        (Test-CycleField $rec 'window_dy_mm' 'number' -10 10 $true),
+        (Test-CycleField $rec 'window_error_mm' 'number' 0 20 $true),
+        (Test-CycleField $rec 'window_limit_mm' 'number' 0 10 $true),
+        (Test-CycleField $rec 'window_ok' 'bool' 0 0 $true),
+        (Test-CycleField $rec 'window_x_mm' 'number' -2000 2000 $true),
+        (Test-CycleField $rec 'window_y_mm' 'number' -2000 2000 $true),
+        (Test-CycleField $rec 'window_at' 'text' 0 0 $true)
     )
     foreach ($c in $checks) { if ($c) { return $c } }
     return ""
@@ -4563,6 +4575,190 @@ function Invoke-FeederPitchRecord([string]$idText, [string]$strokesText, [string
     if (-not $v.within) { $verdict = "outside the limit" }
     $msg = "Feeder " + $fd + " pitch test: " + $v.strokes + " strokes at " + (Format-CycleNum $v.pitch_mm) + " mm, measured " + (Format-CycleNum $v.measured_mm) + " mm, error " + (Format-CycleNum $v.error_mm) + " mm (" + (Format-CycleNum $v.per_stroke_mm) + " mm a stroke): " + $verdict
     Write-Journal "config.changed" $msg @{ what = "feeder_pitch_test"; section = "feeders"; file = "feeders.json"; feeder = $fd; pitch_mm = $v.pitch_mm; strokes = $v.strokes; measured_mm = $v.measured_mm; error_mm = $v.error_mm; per_stroke_mm = $v.per_stroke_mm; limit_mm = $v.limit_mm; within = $v.within } "gantry"
+    return (New-CycleSuccess $msg)
+}
+
+# --- the ruler window check (production-cycle plan step 5, 2026-10-25) -----------------------------------------------------------
+# The operator brings nozzle N over the pick point of feeder F with the teach controls, reads with a ruler the offset between the
+# nozzle tip and the pocket centre, and records dx and dy here. The server takes the radius of that offset, compares it with the
+# limit, and writes the result into the feeder's record. Nothing here moves a machine: the record is a typed reading and the route
+# sends nothing. ⚠ The server does not see the nozzle, the pocket or the ruler. ⚠ The limit is an ASSUMPTION, not measured on this
+# machine: 0.50 mm. It is written with every result, so a later change of the limit does not rewrite an old one. The sign convention is
+# the jog buttons' own: dx is positive to the right (X+), dy is positive forward (Y+). docs/SETUP-STATUS.md (feeder_window), and
+# docs/CYCLE-DATA.md (the window_* fields).
+$feederWindowLimitMm = 0.50
+$feederWindowMaxOffsetMm = 10
+
+# The verdict of one window check, as a pure function of the three values the operator gives: the nozzle (a whole number from 1 to the
+# fitted count), and dx and dy in mm (-10 to 10). Returns @{ valid; problem; nozzle; dx_mm; dy_mm; error_mm; limit_mm; within }. error_mm
+# is the radius of the offset. The radius is rounded to 1e-6 mm (a nanometre) before it is compared, so floating-point noise cannot push an offset that sits
+# exactly on the limit over it; 0.5001 is still over. Writes nothing.
+function Get-FeederWindowVerdict([string]$nozzleText, [string]$dxText, [string]$dyText) {
+    $out = @{ valid = $false; problem = ""; nozzle = 0; dx_mm = 0.0; dy_mm = 0.0; error_mm = 0.0; limit_mm = $feederWindowLimitMm; within = $false }
+    $nz = Read-CycleInteger $nozzleText 1 ([int]$headCfg.nozzle_count) "nozzle"
+    if (-not $nz.ok) { $out.problem = $nz.why; return $out }
+    $dx = Read-CycleNumber $dxText (-$feederWindowMaxOffsetMm) $feederWindowMaxOffsetMm "dx (mm)"
+    if (-not $dx.ok) { $out.problem = $dx.why; return $out }
+    $dy = Read-CycleNumber $dyText (-$feederWindowMaxOffsetMm) $feederWindowMaxOffsetMm "dy (mm)"
+    if (-not $dy.ok) { $out.problem = $dy.why; return $out }
+    $x = [double]$dx.value
+    $y = [double]$dy.value
+    $radius = [Math]::Round([Math]::Sqrt($x * $x + $y * $y), 6)
+    $out.valid = $true
+    $out.nozzle = [int]$nz.value
+    $out.dx_mm = $x
+    $out.dy_mm = $y
+    $out.error_mm = $radius
+    $out.within = ($radius -le $feederWindowLimitMm)
+    return $out
+}
+
+# Records one window check on feeder n: the verdict of Get-FeederWindowVerdict, written into that feeder's record with the feeder's taught
+# X and Y at that moment (window_x_mm, window_y_mm), so that a later teach of the feeder makes the check stale. Refused with nothing
+# written when a value is not valid, when the feeder number is not a feeder, when feeders.json cannot be read, when the feeder has no
+# taught X and Y, when the read-back fails, or when the write fails. Moves nothing and sends nothing.
+function Invoke-FeederWindowRecord([string]$idText, [string]$nozzleText, [string]$dxText, [string]$dyText) {
+    $id = Read-CycleInteger $idText 1 $cycleFeederCount "feeder"
+    if (-not $id.ok) { return (New-CycleProblem $id.why "feeder_id") }
+    $v = Get-FeederWindowVerdict $nozzleText $dxText $dyText
+    if (-not $v.valid) { return (New-CycleProblem $v.problem "feeder_value") }
+    $fd = [int]$id.value
+    $st = Get-FeedersFileState
+    if ($st.problem) { return (New-CycleProblem $st.problem "feeders_file") }
+    $key = [string]$fd
+    $rec = $st.data.feeders[$key]
+    if ($null -eq $rec) { $rec = New-FeederRecord }
+    if (-not ((Test-FiniteNumber $rec.x_mm 2000) -and (Test-FiniteNumber $rec.y_mm 2000))) { return (New-CycleProblem ("feeder " + $fd + " has no taught X and Y") "feeder_not_taught") }
+    $rec.window_nozzle = $v.nozzle
+    $rec.window_dx_mm = $v.dx_mm
+    $rec.window_dy_mm = $v.dy_mm
+    $rec.window_error_mm = $v.error_mm
+    $rec.window_limit_mm = $v.limit_mm
+    $rec.window_ok = $v.within
+    $rec.window_x_mm = [double]$rec.x_mm
+    $rec.window_y_mm = [double]$rec.y_mm
+    $rec.window_at = (Get-Date).ToUniversalTime().ToString("o")
+    $st.data.feeders[$key] = $rec
+    $rb = Get-ReadBackProblem "feeders.json" $st.data
+    if ($rb) { return (New-CycleProblem $rb "readback_refused") }
+    $why = Save-CycleFile $feedersFile $st.data
+    if ($why) { return (New-CycleProblem $why "feeders_write") }
+    $verdict = "within the limit"
+    if (-not $v.within) { $verdict = "outside the limit" }
+    $msg = "Feeder " + $fd + " window check with nozzle " + $v.nozzle + ": offset " + (Format-CycleNum $v.dx_mm) + " mm in X and " + (Format-CycleNum $v.dy_mm) + " mm in Y, radius " + (Format-CycleNum $v.error_mm) + " mm against " + (Format-CycleNum $v.limit_mm) + " mm: " + $verdict
+    Write-Journal "config.changed" $msg @{ what = "feeder_window_check"; section = "feeders"; file = "feeders.json"; feeder = $fd; nozzle = $v.nozzle; error_mm = $v.error_mm; limit_mm = $v.limit_mm; within = $v.within } "gantry"
+    return (New-CycleSuccess $msg)
+}
+
+# --- hand readings of the air and vacuum gauges (production-cycle plan step 5, 2026-10-25) ---------------------------------------------
+# The operator types what the gauge shows, with the unit the gauge shows. The server reads no pressure input, so a typed reading is NOT a
+# sensed one: the stages air_pressure and vacuum stay not_sensed whatever is recorded (Get-SetupStatus says so in their detail). The
+# value and the unit are stored exactly as typed. Nothing is converted and nothing is judged: no limit, no pass or fail.
+# gauges.json is { version, air, vacuum }, each an object {value, unit, at} or null (docs/CYCLE-DATA.md).
+$gaugeUnits = @{ air = @('bar', 'MPa', 'kPa', 'psi', 'kgf/cm2'); vacuum = @('kPa', 'mmHg', 'inHg', 'bar', 'psi') }
+$gaugeValueMin = -1000
+$gaugeValueMax = 1000
+
+# One stored reading: {value, unit, at} with the unit a word of its gauge's list. Returns '' when valid, else the sentence.
+function Test-GaugeReading($obj, [string]$kind) {
+    if (-not (($obj -is [System.Collections.IDictionary]) -or ($obj -is [System.Management.Automation.PSCustomObject]))) { return "the reading is not an object" }
+    $uk = Test-CycleKnownKeys $obj @('value', 'unit', 'at') ""
+    if ($uk) { return $uk }
+    $rq = Test-CycleRequired $obj @('value', 'unit', 'at') ""
+    if ($rq) { return $rq }
+    $checks = @(
+        (Test-CycleField $obj 'value' 'number' $gaugeValueMin $gaugeValueMax),
+        (Test-CycleChoice $obj 'unit' $gaugeUnits[$kind]),
+        (Test-CycleField $obj 'at' 'text')
+    )
+    foreach ($c in $checks) { if ($c) { return $c } }
+    return ""
+}
+
+# Checks gauges.json: an object of version 1 with the two kinds only, each null or a reading that passes Test-GaugeReading.
+function Test-GaugesShape($d) {
+    $uk = Test-CycleKnownKeys $d @('version', 'air', 'vacuum') ""
+    if ($uk) { return $uk }
+    foreach ($k in @('air', 'vacuum')) {
+        $v = Get-CycleValue $d $k
+        if ($null -eq $v) { continue }
+        $why = Test-GaugeReading $v $k
+        if ($why) { return ($k + ": " + $why) }
+    }
+    return ""
+}
+
+# gauges.json with both kinds present (null when none is recorded), and the value and unit as the file gives them.
+function Complete-GaugesData($d) {
+    $out = [ordered]@{ version = 1; air = $null; vacuum = $null }
+    foreach ($k in @('air', 'vacuum')) {
+        $v = Get-CycleValue $d $k
+        # The time is written in its round-trip form (ConvertTo-CycleStored): a parsed ISO time is a DateTime, which a string cast would show in the culture.
+        if ($null -ne $v) { $out[$k] = [ordered]@{ value = [double](Get-CycleValue $v 'value'); unit = [string](Get-CycleValue $v 'unit'); at = [string](ConvertTo-CycleStored (Get-CycleValue $v 'at')) } }
+    }
+    return $out
+}
+
+# gauges.json as the server reads it: data (complete), exists and problem. Nothing is written by reading it. A file that is there and
+# cannot be read is refused and never replaced (Read-DataFile).
+function Get-GaugesFileState {
+    $r = Read-DataFile $gaugesFile "gauges.json"
+    $out = @{ exists = $r.exists; data = (Complete-GaugesData $null); problem = $r.problem }
+    if ($r.problem -ne "" -or $null -eq $r.data) { return $out }
+    $why = Test-GaugesShape $r.data
+    if ($why) { $out.problem = ("gauges.json is not read: " + $why + " - not replaced"); return $out }
+    $out.data = Complete-GaugesData $r.data
+    return $out
+}
+
+# The gauges as the page shows them: the two readings (or null) and the file's problem, '' when it was read.
+function Get-GaugesView {
+    $g = Get-GaugesFileState
+    return [ordered]@{ air = $g.data.air; vacuum = $g.data.vacuum; problem = [string]$g.problem }
+}
+
+# One Persian sentence for a stage's detail: the last typed reading and its time, or that none is recorded, or that the file was not read.
+# It says the reading is typed, not sensed, and that it changes no state. $problem is gauges.json's problem ('' when it was read).
+function Get-GaugeReadingSentence($r, [string]$problem) {
+    if ($problem -ne "") { return "خوانش دستی خوانده نشد (gauges.json)؛ فایل دست نزده شده است." }
+    if ($null -eq $r) { return "هیچ خوانش دستی ثبت نشده است." }
+    $when = [string]$r.at
+    if ($when.Length -ge 16) { $when = $when.Substring(0, 16).Replace('T', ' ') }
+    return "آخرین خوانش دستی: " + (Format-SetupNum $r.value) + " " + [string]$r.unit + " در " + (Format-SetupFa $when) + " (UTC). این عدد با دست نوشته شده، نه حسگر؛ وضعیت این مرحله را تغییر نمی‌دهد."
+}
+
+# The verdict of one typed reading: the kind (air or vacuum, exact words), the value (a number from -1000 to 1000), and the unit (one of the
+# kind's list, case-sensitive). Returns @{ valid; problem; code; kind; value; unit }. Writes nothing.
+function Get-GaugeVerdict([string]$kindText, [string]$valueText, [string]$unitText) {
+    $out = @{ valid = $false; problem = ""; code = ""; kind = ""; value = 0.0; unit = "" }
+    $k = [string]$kindText
+    if (-not (($k -ceq 'air') -or ($k -ceq 'vacuum'))) { $out.problem = "the kind must be air or vacuum, not '" + (Limit-CycleText $kindText) + "'"; $out.code = "reading_kind"; return $out }
+    $v = Read-CycleNumber $valueText $gaugeValueMin $gaugeValueMax "value"
+    if (-not $v.ok) { $out.problem = $v.why; $out.code = "reading_value"; return $out }
+    $u = [string]$unitText
+    if (-not ($gaugeUnits[$k] -ccontains $u)) { $out.problem = ("the unit for " + $k + " must be one of " + ($gaugeUnits[$k] -join ", ") + ", not '" + (Limit-CycleText $unitText) + "'"); $out.code = "reading_unit"; return $out }
+    $out.valid = $true
+    $out.kind = $k
+    $out.value = [double]$v.value
+    $out.unit = $u
+    return $out
+}
+
+# Records one typed reading: the verdict of Get-GaugeVerdict, written into gauges.json under its kind with the time. The previous reading of
+# that kind is replaced; the other kind is kept as it was. Refused with nothing written when a value is not valid, when gauges.json cannot be
+# read, when the read-back fails, or when the write fails. Moves nothing and sends nothing.
+function Invoke-GaugeRecord([string]$kindText, [string]$valueText, [string]$unitText) {
+    $v = Get-GaugeVerdict $kindText $valueText $unitText
+    if (-not $v.valid) { return (New-CycleProblem $v.problem $v.code) }
+    $st = Get-GaugesFileState
+    if ($st.problem) { return (New-CycleProblem $st.problem "gauges_file") }
+    $st.data[$v.kind] = [ordered]@{ value = $v.value; unit = $v.unit; at = (Get-Date).ToUniversalTime().ToString("o") }
+    $rb = Get-ReadBackProblem "gauges.json" $st.data
+    if ($rb) { return (New-CycleProblem $rb "readback_refused") }
+    $why = Save-CycleFile $gaugesFile $st.data
+    if ($why) { return (New-CycleProblem $why "gauges_write") }
+    $msg = "Hand reading recorded: " + $v.kind + " " + (Format-CycleNum $v.value) + " " + $v.unit + ", typed from the gauge; the server reads no sensor and judges nothing"
+    Write-Journal "config.changed" $msg @{ what = "hand_reading"; section = "setup"; file = "gauges.json"; kind = $v.kind; value = $v.value; unit = $v.unit } "machine"
     return (New-CycleSuccess $msg)
 }
 
@@ -5517,10 +5713,25 @@ function Get-SetupFeederTally([int[]]$required, $recs, [string]$what) {
             elseif ($what -eq 'depth') { $ok = ((Test-FiniteNumber $r.pick_depth_mm 50) -and ([double]$r.pick_depth_mm -gt 0)) }
             elseif ($what -eq 'kind') { $ok = ([string]$r.kind -ceq 'pneumatic') }
             elseif ($what -eq 'pitch') { $ok = (($r.pitch_ok -is [bool]) -and [bool]$r.pitch_ok) }
+            elseif ($what -eq 'window') { $ok = ((Get-SetupWindowState $r) -eq 'ok') }
         }
         if ($ok) { $good++ } else { $bad += $f }
     }
     return @{ good = $good; total = $required.Count; bad = @($bad) }
+}
+
+# One feeder's ruler window check against its taught position (production-cycle plan step 5): 'never' when no check is recorded; 'stale'
+# when the feeder was taught again after the check (its window_x_mm and window_y_mm are not its x_mm and y_mm, within 1e-6 mm), or when it has
+# no taught position now; 'failed' when the check is recorded outside the limit at the current position; 'ok' only when it is recorded within
+# the limit at the current position. Stale is read before failed: a check made at an older position is no answer for this one, either way.
+function Get-SetupWindowState($r) {
+    if ($null -eq $r -or -not ($r.window_ok -is [bool])) { return "never" }
+    $taught = ((Test-FiniteNumber $r.x_mm 2000) -and (Test-FiniteNumber $r.y_mm 2000))
+    $checked = ((Test-FiniteNumber $r.window_x_mm 2000) -and (Test-FiniteNumber $r.window_y_mm 2000))
+    $same = $taught -and $checked -and ([Math]::Abs([double]$r.window_x_mm - [double]$r.x_mm) -le 1e-6) -and ([Math]::Abs([double]$r.window_y_mm - [double]$r.y_mm) -le 1e-6)
+    if (-not $same) { return "stale" }
+    if (-not [bool]$r.window_ok) { return "failed" }
+    return "ok"
 }
 
 # job.json as the page saves it (/api/job/save). loaded: the file is there and parses to an object, whatever it holds (a saved board
@@ -5654,6 +5865,9 @@ function Get-SetupStatus {
     $cs = Get-CycleFileState
     $cycNote = ""
     if ([string]$cs.problem -ne "") { $cycNote = Get-SetupFileNote "cycle.json" }
+    # The typed gauge readings (plan step 5). They are shown in the air and vacuum details and never change those stages' state.
+    $gs = Get-GaugesFileState
+    $gaugeProblem = [string]$gs.problem
 
     # --- nozzle records, for the fitted heads 1..nozzle_count (the server sends nothing to the others) ---
     $nozRec = @{}
@@ -5744,8 +5958,10 @@ function Get-SetupStatus {
     $ac = "«⌂ ریست هد» را در زبانهٔ «🎯 هد و نازل‌ها» بزنید تا هر نازل روی سنسور بالای خودش Home شود؛ یا اگر همهٔ نازل‌ها را با چشم بالا دیده‌اید، «نازل‌ها بالا هستند» را بزنید."
     $stages.Add((New-SetupStage "head_z" "start" "ارتفاع Z نازل‌ها" $st $dt $ac)) | Out-Null
 
-    # air_pressure: not sensed. The server reads no pressure input.
-    $stages.Add((New-SetupStage "air_pressure" "start" "فشار هوا" "not_sensed" "سرور حسگر فشار هوا را نمی‌خواند؛ فشار را روی منبع با دست بخوانید." "فشار منبع هوا را روی منومتر بخوانید و پیش از شروع یادداشت کنید.")) | Out-Null
+    # air_pressure: not sensed. The server reads no pressure input. A typed reading (gauges.json, plan step 5) is shown in the detail and never
+    # makes the stage done or partial: a typed reading is not a sensed one.
+    $airDt = "سرور حسگر فشار هوا را نمی‌خواند؛ فشار را روی منبع با دست بخوانید. " + (Get-GaugeReadingSentence $gs.data.air $gaugeProblem)
+    $stages.Add((New-SetupStage "air_pressure" "start" "فشار هوا" "not_sensed" $airDt "فشار منبع هوا را روی منومتر بخوانید و در کارت «خوانش دستی گیج‌ها» ثبت کنید.")) | Out-Null
 
     # vacuum: not sensed. The belief is the server's commanded valve state (valves v_<n>), labelled as belief. Nothing in the repository
     # says how the vacuum sensor is wired, so the detail says only what the server does not read.
@@ -5756,7 +5972,8 @@ function Get-SetupStatus {
     $vDt = "حسگر خلأ نازل‌ها: سرور این حسگر را نمی‌خواند؛ وجود خلأ فقط فرمان است، نه خوانش."
     if ($vOn.Count -gt 0) { $vDt = $vDt + " باور سرور (فرمان داده‌شده، نه خوانش): " + (Format-SetupFa ([string]$vOn.Count)) + " نازل خلأ فرمان‌شده دارد." }
     else { $vDt = $vDt + " باور سرور (فرمان داده‌شده، نه خوانش): هیچ خلأی فرمان داده نشده." }
-    $stages.Add((New-SetupStage "vacuum" "start" "خلأ نازل‌ها" "not_sensed" $vDt "پیش از برداشت، خلأ را روی گیج یا با دست بررسی کنید؛ سرور آن را نمی‌خواند.")) | Out-Null
+    $vDt = $vDt + " " + (Get-GaugeReadingSentence $gs.data.vacuum $gaugeProblem)
+    $stages.Add((New-SetupStage "vacuum" "start" "خلأ نازل‌ها" "not_sensed" $vDt "پیش از برداشت، خلأ را روی گیج بخوانید و در کارت «خوانش دستی گیج‌ها» ثبت کنید؛ سرور آن را نمی‌خواند.")) | Out-Null
 
     # top_cal / bottom_cal: done when all four matrix entries are finite numbers AND the matrix is not degenerate: |det| at least 1.0, the
     # test the server applies to a camera matrix it is given (POST /api/topcam/cal). missing otherwise (no partial: a matrix is one fact).
@@ -5877,7 +6094,7 @@ function Get-SetupStatus {
 
     # feeder_pitch: the tape pitch test passed for a required feeder (pitch_ok, recorded by Invoke-FeederPitchRecord). partial when some
     # passed, missing when none did, done when all did. The test is the operator's ruler against N strokes the page sent; the server
-    # does not see the tape move (docs/SETUP-STATUS.md, feeder_pitch). feeder_window: not built.
+    # does not see the tape move (docs/SETUP-STATUS.md, feeder_pitch). feeder_window is the next stage.
     $tally = Get-SetupFeederTally $req $feedRecs "pitch"
     $st = Get-SetupCountState $tally.good $tally.total
     $dt = $feedNote + $scope + ": " + (Format-SetupNum $tally.good) + " از " + (Format-SetupNum $tally.total) + " فیدر آزمون گام نوار را گذرانده‌اند."
@@ -5886,7 +6103,34 @@ function Get-SetupStatus {
     $ac = ""
     if ($st -ne "done") { $ac = "در زبانهٔ «📦 فیدر و کانوایر»، فیدر را انتخاب کنید و در کارت «آزمون گام نوار» ضربه بفرستید، طول نوار را با خط‌کش بخوانید و ثبت کنید." }
     $stages.Add((New-SetupStage "feeder_pitch" "feeder" "گام نوار" $st $dt $ac)) | Out-Null
-    $stages.Add((New-SetupStage "feeder_window" "feeder" "پنجرهٔ برداشت با دوربین" "not_built" "چک پنجرهٔ برداشت با دوربین هنوز ساخته نشده" "پنجرهٔ برداشت را تا ساخته شدن چک، با برداشت آزمایشی و با دست بررسی کنید.")) | Out-Null
+    # feeder_window (production-cycle plan step 5): the ruler window check passed for a required feeder at its CURRENT taught position
+    # (Invoke-FeederWindowRecord, Get-SetupWindowState). A check made before the feeder was taught again is stale and does not count. The
+    # check is the operator's ruler reading: the server does not see the nozzle, and its 0.50 mm limit is an assumption that is not yet
+    # confirmed on this machine. The detail names each feeder that failed, is stale, or was never checked, and the nozzle each check used.
+    $tally = Get-SetupFeederTally $req $feedRecs "window"
+    $st = Get-SetupCountState $tally.good $tally.total
+    $wNever = @(); $wStale = @(); $wFailed = @(); $wNoz = @()
+    foreach ($f in $req) {
+        $r = $null
+        if ($feedRecs.ContainsKey($f)) { $r = $feedRecs[$f] }
+        $ws = Get-SetupWindowState $r
+        $label = Format-SetupFa ([string]$f)
+        if ($ws -eq "never") { $wNever += $f; continue }
+        $nzTxt = "نامعلوم"
+        if (Test-CycleInteger $r.window_nozzle 1 12) { $nzTxt = Format-SetupFa ([string][int]$r.window_nozzle) }
+        $label = $label + " (نازل " + $nzTxt + ")"
+        $wNoz += $label
+        if ($ws -eq "stale") { $wStale += $label } elseif ($ws -eq "failed") { $wFailed += $label }
+    }
+    $dt = $feedNote + $scope + ": " + (Format-SetupNum $tally.good) + " از " + (Format-SetupNum $tally.total) + " فیدر پنجرهٔ برداشت را با خط‌کش گذرانده‌اند. هر بررسی شعاع فاصلهٔ نوک و مرکز جیب را با حد " + (Format-SetupNum $feederWindowLimitMm) + " mm می‌سنجد؛ این حد فرض است و روی این ماشین تأیید نشده است."
+    if ($wFailed.Count -gt 0) { $dt = $dt + " خارج از حد: " + (Format-SetupList $wFailed) + "." }
+    if ($wStale.Count -gt 0) { $dt = $dt + " قدیمی (پس از یاد دادن دوبارهٔ موقعیت؛ دوباره بررسی شود): " + (Format-SetupList $wStale) + "." }
+    if ($wNever.Count -gt 0) { $dt = $dt + " هنوز بررسی نشده: " + (Format-SetupList $wNever) + "." }
+    if ($wNoz.Count -gt 0) { $dt = $dt + " نازل هر بررسی: " + (Format-SetupList $wNoz) + "." }
+    $dt = $dt + " این بررسی خواندن خط‌کش توسط اپراتور است؛ سرور نازل و جیب را نمی‌بیند و هیچ حرکتی نمی‌فرستد."
+    $ac = ""
+    if ($st -ne "done") { $ac = "در زبانهٔ «📦 فیدر و کانوایر»، فیدر را انتخاب کنید، نازل را با ابزار یاد دادن روی جیب قطعه ببرید، فاصلهٔ نوک و مرکز جیب را با خط‌کش بخوانید (راست مثبت، جلو مثبت) و در کارت «پنجرهٔ برداشت با خط‌کش» ثبت کنید." }
+    $stages.Add((New-SetupStage "feeder_window" "feeder" "پنجرهٔ برداشت با خط‌کش" $st $dt $ac)) | Out-Null
 
     # ===== board =====
 
@@ -6013,7 +6257,8 @@ function Get-SetupStatusAnswer {
     $stages = @()
     $problem = ""
     try { $stages = @(Get-SetupStatus) } catch { $problem = "وضعیت راه‌اندازی خوانده نشد؛ هیچ چیزی تغییر نکرده است. دوباره به‌روزرسانی را بزنید." }
-    $ans = [ordered]@{ stages = $stages; summary = (Get-SetupSummary $stages); generated_at = (Get-Date).ToUniversalTime().ToString("o") }
+    # gauges: the two typed readings, for the setup tab's hand-reading card (plan step 5). A typed reading is not a stage's state.
+    $ans = [ordered]@{ stages = $stages; summary = (Get-SetupSummary $stages); generated_at = (Get-Date).ToUniversalTime().ToString("o"); gauges = (Get-GaugesView) }
     if ($problem -ne "") { $ans.problem = $problem }
     return $ans
 }
@@ -10508,6 +10753,21 @@ while ($listener.IsListening) {
                 $cr = Invoke-FeederPitchRecord ([string]$request.QueryString["id"]) ([string]$request.QueryString["strokes"]) ([string]$request.QueryString["pitch"]) ([string]$request.QueryString["measured"])
                 if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
                 Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            # Plan step 5, the ruler window check: a typed reading recorded on the feeder. POST only; the route moves nothing and sends nothing.
+            if ($urlPath -eq "/api/feeder/window" -and $method -eq "POST") {
+                $cr = Invoke-FeederWindowRecord ([string]$request.QueryString["id"]) ([string]$request.QueryString["nozzle"]) ([string]$request.QueryString["dx"]) ([string]$request.QueryString["dy"])
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            # Plan step 5, the hand readings of the air and vacuum gauges: typed by the operator, stored as typed, never judged and never a sensed value.
+            # POST only; the answer carries the two readings, so the page draws them without a second read.
+            if ($urlPath -eq "/api/gauges/record" -and $method -eq "POST") {
+                $cr = Invoke-GaugeRecord ([string]$request.QueryString["kind"]) ([string]$request.QueryString["value"]) ([string]$request.QueryString["unit"])
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json ([ordered]@{ success = $true; message = $cr.message; gauges = (Get-GaugesView) })
                 continue
             }
             # Plan step 3, the test placement report. GET: the stored points against the saved job (a read; not on the busy gate's list, so

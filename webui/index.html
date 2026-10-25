@@ -882,6 +882,15 @@
     #setupCard .su-detail { font-size: 12.5px; color: var(--dim); }
     #setupCard .su-action { font-size: 12.5px; }
     #setupCard .tag.bad { background: var(--bad-soft); color: var(--bad); }
+    #gaugeCard .gauge-panel { border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); padding: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-3); }
+    #gaugeCard .gauge-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: var(--sp-3); }
+    #gaugeCard .gauge-fact { background: #090d13; border: 1px solid var(--hair); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); display: flex; flex-direction: column; gap: 2px; }
+    #gaugeCard .gauge-fact b { font-size: 13.5px; font-weight: 700; }
+    #gaugeCard .gauge-pending { color: var(--warn); }
+    #gaugeCard .gauge-msg { white-space: pre-line; min-height: 1.5em; }
+    #gaugeCard .gauge-msg.ok { color: var(--ok); }
+    #gaugeCard .gauge-msg.bad { color: var(--bad); }
+    #gaugeCard .gauge-msg.warn { color: var(--warn); }
     #setupCard[aria-busy="true"] #setupRefreshBtn { opacity: .6; cursor: progress; }
   </style>
 </head>
@@ -2085,6 +2094,7 @@
         <div id="fdhFeederList"></div>
         <div id="fdhDetail"></div>
         <div id="fdhPitch"></div>
+        <div id="fdhWindow"></div>
       </div>
 
       <div class="sub" id="fdhBoardBlock">
@@ -2200,6 +2210,14 @@
       <div class="note" id="setupAt"></div>
       <div class="note" id="setupErr" role="status" style="display:none"></div>
       <ul class="su-list" id="setupList"></ul>
+    </div>
+    <div class="card" id="gaugeCard">
+      <div class="card-hd">
+        <h2>خوانش دستی گیج‌ها</h2>
+      </div>
+      <div class="note">عددی را که گیج هوا و گیج وکیوم نشان می‌دهد، با دست بنویسید و همان واحد گیج را انتخاب کنید. سرور هیچ حسگری از گیج نمی‌خواند: عدد عیناً ذخیره می‌شود، چیزی تبدیل یا سنجیده نمی‌شود، و مرحلهٔ «هوای فشرده» و «وکیوم» با هر خوانش دستی همچنان «حسگر ندارد» می‌ماند.</div>
+      <div id="gaugeRows"><div class="note">هنوز از سرور خوانده نشده است.</div></div>
+      <div class="gauge-msg note" id="gaugeMsg" role="status"></div>
     </div>
     <div class="card" id="prdCard">
       <div class="card-hd">
@@ -3087,6 +3105,11 @@ const REFUSAL_CODE_FA = {
   request_empty: 'چیزی برای تنظیم داده نشده است؛ یک مقدار بدهید. چیزی نوشته نشد.',
   feeders_file: 'فایل فیدرها (feeders.json) خوانده نمی‌شود یا درست نیست، و این سرور آن را جایگزین نمی‌کند؛ چیزی نوشته نشد. فایل را بررسی کنید.',
   feeders_write: 'فایل فیدرها نوشته نشد؛ فایل قبلی سر جایش است و چیزی تغییر نکرد.',
+  reading_kind: 'نوع خوانش باید «هوا» یا «وکیوم» باشد؛ چیزی ثبت نشد.',
+  reading_value: 'عدد خوانش گیج معتبر نیست (باید عددی از −۱۰۰۰ تا ۱۰۰۰ باشد)؛ چیزی ثبت نشد.',
+  reading_unit: 'واحد انتخاب‌شده برای این گیج در فهرست نیست؛ چیزی ثبت نشد.',
+  gauges_file: 'فایل خوانش‌های دستی (gauges.json) خوانده نمی‌شود یا درست نیست، و این سرور آن را جایگزین نمی‌کند؛ چیزی ثبت نشد. فایل را بررسی کنید.',
+  gauges_write: 'فایل خوانش‌های دستی نوشته نشد؛ فایل قبلی سر جایش است و چیزی تغییر نکرد.',
   cycle_file: 'فایل چرخه (cycle.json) خوانده نمی‌شود یا درست نیست، و این سرور آن را جایگزین نمی‌کند؛ چیزی نوشته نشد. فایل را بررسی کنید.',
   cycle_write: 'فایل چرخه نوشته نشد؛ فایل قبلی سر جایش است و چیزی تغییر نکرد.',
   gantry_position_unread: 'کنترلر ZMC موقعیت گانتری را جواب نداد، پس موقعیت خوانده نشد؛ چیزی نوشته نشد.',
@@ -8768,6 +8791,7 @@ function fdhRender() {
   fdhRenderFeeders();
   fdhRenderDetail();
   fdhRenderPitch();
+  fdhRenderWindow();
   fdhRenderBoard();
   fdhRenderTips();
   fdhRenderPackages();
@@ -8940,10 +8964,11 @@ async function fdhCall(path, describe, texts) {
 function fdhSelect(n) {
   n = Number(n);
   if (!Number.isInteger(n) || n < 1 || n > fdhMax()) return false;
-  if (FDH.sel !== n) { fdhClearDrafts('fdhF'); fdhClearDrafts('fdhPitch'); FDH.sel = n; }
+  if (FDH.sel !== n) { fdhClearDrafts('fdhF'); fdhClearDrafts('fdhPitch'); fdhClearDrafts('fdhWin'); FDH.sel = n; }
   fdhRenderFeeders();
   fdhRenderDetail();
   fdhRenderPitch();   // the pitch test is the selected feeder's: the card shows that feeder's last test, not the previous one's
+  fdhRenderWindow();  // and so is the window check
   return true;
 }
 function fdhAdd() {
@@ -8960,6 +8985,7 @@ function fdhPickNozzle(v) {
   if (!Number.isInteger(n) || n < 1 || n > fdhNozzleCount()) return;
   FDH.nozzle = n;
   fdhRenderLive(machineState, true);
+  fdhRenderWindow();   // the window check is made with the working nozzle, which the card names
 }
 function fdhNeedFeeder() {
   if (FDH.sel === null) { fdhSay('اول یک فیدر را از فهرست انتخاب کنید.', 'warn'); return null; }
@@ -9207,6 +9233,54 @@ function fdhRenderPitch() {
     '<div class="toolbar"><button class="btn" onclick="fdhPitchStrokes()">فرمان ضربه‌ها</button>' +
     '<button class="btn btn-primary" onclick="fdhPitchRecord()">ثبت اندازه و بررسی</button></div>' + ready +
     '<div class="warn-note">⚠ ضربه‌ها به فیدر فرمان داده می‌شوند و سرور نوار را نمی‌بیند؛ عدد ثبت‌شده همان خط‌کش شماست. ماشین باید مسلح باشد و دست از نوار و فیدر دور باشد. با توقف این صفحه، ضربه‌های باقی‌مانده فرستاده نمی‌شود. ' + esc(FDH_RESIDUALS_FA) + '</div></div>');
+}
+
+// --- The ruler window check (plan step 5) ----------------------------------------------------------------------------------------
+// The operator puts the working nozzle over the feeder's pocket by eye, reads with a ruler how far the nozzle's centre is from the
+// pocket's centre, and types the offset: dx to the right (X+), dy forward (Y+), the jog buttons' own sense. The server works out the
+// radius, judges it against its limit and writes the check into the feeder's record. The route moves nothing and sends nothing.
+// ⚠ The limit is an assumption, not measured on this machine (the server writes the limit it used with every check).
+const FDH_WINDOW_MAX_MM = 10;
+// The card's block for the selected feeder: the last check the server holds for it (stale when the feeder was taught again after it),
+// the two boxes, and the button. The check's nozzle is the working nozzle the card shows, not the one last checked.
+function fdhRenderWindow() {
+  if (!FDH.view) { fdhPut('fdhWindow', '<div class="note">هنوز از سرور خوانده نشده است.</div>'); return; }
+  const f = FDH.sel;
+  if (f === null) { fdhPut('fdhWindow', ''); return; }
+  const rec = fdhRec(f) || {};
+  const sameTeach = fdhNum(rec.window_x_mm) !== null && fdhNum(rec.window_y_mm) !== null && fdhNum(rec.x_mm) !== null && fdhNum(rec.y_mm) !== null &&
+    Math.abs(rec.window_x_mm - rec.x_mm) <= 1e-6 && Math.abs(rec.window_y_mm - rec.y_mm) <= 1e-6;
+  let last;
+  if (typeof rec.window_ok !== 'boolean') last = '<b class="fdh-pending">بررسی نشده</b><span class="note">نازل را روی جیب ببرید، با خط‌کش فاصله را بخوانید و جابه‌جایی را بنویسید.</span>';
+  else if (!sameTeach) last = `${fdhTag('کهنه', 'warn')} <span class="note">فیدر پس از این بررسی دوباره یاد داده شده؛ بررسی را تکرار کنید. · ${fdhWhen(rec.window_at)}</span>`;
+  else last = `<b>${rec.window_ok === true ? fdhTag('در حد', 'ok') : fdhTag('خارج از حد', 'warn')}</b> <span class="note">نازل ${fdhN(rec.window_nozzle)}، جابه‌جایی X ${fdhN(rec.window_dx_mm, 'mm')}، Y ${fdhN(rec.window_dy_mm, 'mm')}، شعاع ${fdhN(rec.window_error_mm, 'mm')} در برابر حد ${fdhN(rec.window_limit_mm, 'mm')} · ${fdhWhen(rec.window_at)}</span>`;
+  fdhPut('fdhWindow',
+    '<div class="fdh-panel"><span class="sub-title">پنجرهٔ برداشت با خط‌کش</span>' +
+    `<span class="note">فیدر <span class="num">${faNum(f)}</span>، با نازل <span class="num">${faNum(FDH.nozzle)}</span> (نازل انتخاب‌شده در بالای کارت). نازل را با دست روی جیب این فیدر ببرید، سپس با خط‌کش فاصلهٔ مرکز نازل تا مرکز جیب را بخوانید و بنویسید. جابه‌جایی به راست (X+) مثبت است و به جلو (Y+) مثبت. حد ${fdhT(0.5, 'mm')} فرض است و روی این ماشین اندازه‌گیری نشده است.</span>` +
+    `<div class="fdh-facts"><div class="fdh-fact"><span class="fl">آخرین بررسی این فیدر</span>${last}</div></div>` +
+    '<div class="row">' +
+    `<label class="field"><span class="fl">جابه‌جایی در X (mm)، راست مثبت</span>${fdhNumInput('fdhWinDx', rec.window_dx_mm, { min: -FDH_WINDOW_MAX_MM, max: FDH_WINDOW_MAX_MM, width: 120 })}</label>` +
+    `<label class="field"><span class="fl">جابه‌جایی در Y (mm)، جلو مثبت</span>${fdhNumInput('fdhWinDy', rec.window_dy_mm, { min: -FDH_WINDOW_MAX_MM, max: FDH_WINDOW_MAX_MM, width: 120 })}</label>` +
+    '</div>' +
+    '<div class="toolbar"><button class="btn btn-primary" onclick="fdhWindowRecord()">ثبت بررسی پنجره</button></div>' +
+    '<div class="warn-note">⚠ سرور نازل و جیب را نمی‌بیند؛ عدد ثبت‌شده همان خط‌کش شماست. این بررسی هیچ حرکتی نمی‌فرستد. ' + esc(FDH_RESIDUALS_FA) + '</div></div>');
+}
+
+// «ثبت بررسی پنجره»: the two offsets as typed, with the working nozzle, sent to the server, which writes the check. Nothing is sent to a
+// board. A box that the browser cannot read, or a number outside ±10 mm, is said so and nothing is sent.
+async function fdhWindowRecord() {
+  const f = fdhNeedFeeder();
+  if (f === null) return false;
+  const dx = fdhPitchRead('fdhWinDx', 'جابه‌جایی در X (mm)', -FDH_WINDOW_MAX_MM, FDH_WINDOW_MAX_MM, false);
+  if (dx === null) return false;
+  const dy = fdhPitchRead('fdhWinDy', 'جابه‌جایی در Y (mm)', -FDH_WINDOW_MAX_MM, FDH_WINDOW_MAX_MM, false);
+  if (dy === null) return false;
+  const n = FDH.nozzle;
+  const r = await fdhCall(`/api/feeder/window?id=${f}&nozzle=${n}&dx=${encodeURIComponent(String(dx))}&dy=${encodeURIComponent(String(dy))}`, v => {
+    const x = (v.feeders.feeders || {})[String(f)] || {};
+    return `بررسی پنجرهٔ فیدر ${faNum(f)} با نازل ${faNum(n)}: شعاع ${fdhT(x.window_error_mm, 'mm')} در برابر حد ${fdhT(x.window_limit_mm, 'mm')}: ${x.window_ok === true ? 'در حد' : 'خارج از حد'}.`;
+  });
+  return r.ok;
 }
 
 // «برو ببین»: a gantry move, so a routine of this page in the 0201 card's sense (PAGE_MOTION): refused while a plan of that card runs,
@@ -12478,6 +12552,110 @@ async function resetProductionCounters() {
   await loadProductionStats();
 }
 
+// GAUGES BEGIN
+// --- Hand readings of the air and vacuum gauges (plan step 5) --------------------------------------------------------------------
+// The operator reads a gauge with his eyes, types the number it shows and the unit it shows, and records it. The server stores them as
+// typed: nothing is converted, judged or sensed, and the two stages stay «حسگر ندارد» whatever is recorded. The units are the server's
+// lists (webui-server.ps1, $gaugeUnits); a unit the server does not list is refused, not converted. This block writes (POST
+// /api/gauges/record) and is the only one that does; the checklist block above only reads.
+const GAUGE_KINDS = [
+  { kind: 'air', label: 'هوای فشرده', units: ['bar', 'MPa', 'kPa', 'psi', 'kgf/cm2'] },
+  { kind: 'vacuum', label: 'وکیوم', units: ['kPa', 'mmHg', 'inHg', 'bar', 'psi'] },
+];
+const GAUGE_VALUE_MIN = -1000, GAUGE_VALUE_MAX = 1000;
+let gaugeHtml = '';
+let gaugeBusy = false;
+function gaugeSay(text, kind) {
+  const el = document.getElementById('gaugeMsg');
+  if (!el) return;
+  el.textContent = String(text);
+  el.className = 'gauge-msg note' + (kind ? ' ' + kind : '');
+}
+// Draws the two readings and their entry boxes. Drawn again only when a stored reading or the problem changes, so a box the operator has
+// typed into is kept while the checklist is read again. The kind just recorded starts empty (cleared): its reading has changed.
+function gaugeDraw(g, cleared) {
+  const host = document.getElementById('gaugeRows');
+  if (!host || !g || typeof g !== 'object') return;
+  const problem = typeof g.problem === 'string' ? g.problem : '';
+  let html = problem ? `<div class="warn-note">${esc('خوانش‌های دستی خوانده نشد؛ فایل دست نزده شده است: ' + problem)}</div>` : '';
+  for (const k of GAUGE_KINDS) {
+    const r = g[k.kind];
+    const last = (r && typeof r === 'object' && fdhNum(r.value) !== null)
+      ? `<b><span class="num">${esc(fdhFa(r.value))}</span> ${esc(String(r.unit))}</b><span class="note">${fdhWhen(String(r.at))} · با دست نوشته شده، نه حسگر</span>`
+      : '<b class="gauge-pending">ثبت نشده</b><span class="note">هنوز خوانشی با دست برای این گیج ثبت نشده است.</span>';
+    const opts = k.units.map(u => `<option value="${esc(u)}">${esc(u)}</option>`).join('');
+    html += `<div class="gauge-panel"><span class="sub-title">${esc(k.label)}</span>` +
+      `<div class="gauge-facts"><div class="gauge-fact"><span class="fl">آخرین خوانش دستی</span>${last}</div></div>` +
+      '<div class="row">' +
+      `<label class="field"><span class="fl">عددی که گیج نشان می‌دهد (${esc(fdhT(GAUGE_VALUE_MIN))} تا ${esc(fdhT(GAUGE_VALUE_MAX))})</span><input id="gauge_${k.kind}_value" class="fi num" type="text" inputmode="decimal" dir="ltr" autocomplete="off" style="width:120px"></label>` +
+      `<label class="field"><span class="fl">واحد گیج</span><select id="gauge_${k.kind}_unit" class="fi">${opts}</select></label>` +
+      `<button class="btn btn-primary" onclick="gaugeRecord('${k.kind}')">ثبت خوانش ${esc(k.label)}</button>` +
+      '</div></div>';
+  }
+  if (html === gaugeHtml) return;
+  const keep = {};
+  for (const k of GAUGE_KINDS) {
+    const v = document.getElementById('gauge_' + k.kind + '_value');
+    const u = document.getElementById('gauge_' + k.kind + '_unit');
+    if (v && u && k.kind !== cleared) keep[k.kind] = { value: v.value, unit: u.value };
+  }
+  host.innerHTML = html;
+  gaugeHtml = html;
+  for (const k of GAUGE_KINDS) {
+    const kv = keep[k.kind];
+    if (!kv) continue;
+    const v = document.getElementById('gauge_' + k.kind + '_value');
+    const u = document.getElementById('gauge_' + k.kind + '_unit');
+    if (v) v.value = kv.value;
+    if (u) u.value = kv.unit;
+  }
+}
+// «ثبت خوانش»: the number and unit as typed, refused here (nothing sent) when the box is not a number in range. The server answers with
+// both readings; the page draws them and refreshes the checklist, whose two stages stay «حسگر ندارد».
+async function gaugeRecord(kind) {
+  const k = GAUGE_KINDS.find(x => x.kind === kind);
+  if (!k) return false;
+  if (gaugeBusy) { gaugeSay('خوانش قبلی هنوز جواب نگرفته است؛ صبر کنید.', 'warn'); return false; }
+  const vEl = document.getElementById('gauge_' + kind + '_value');
+  const uEl = document.getElementById('gauge_' + kind + '_unit');
+  const raw = vEl ? String(vEl.value).trim() : '';
+  const t = raw === '' ? null : fdhParse(raw);
+  const x = t === null ? NaN : Number(t);
+  if (!isFinite(x) || x < GAUGE_VALUE_MIN || x > GAUGE_VALUE_MAX) {
+    gaugeSay(`«${raw || '—'}» برای خوانش ${k.label} باید عددی از ${fdhT(GAUGE_VALUE_MIN)} تا ${fdhT(GAUGE_VALUE_MAX)} باشد. هیچ چیزی ثبت نشد.`, 'warn');
+    return false;
+  }
+  const unit = uEl ? String(uEl.value) : '';
+  gaugeBusy = true;
+  let d = null;
+  try {
+    d = await serverFetch(`/api/gauges/record?kind=${encodeURIComponent(kind)}&value=${encodeURIComponent(String(x))}&unit=${encodeURIComponent(unit)}`, { method: 'POST' }, jsonOr(() => null));
+  } catch (e) { d = null; }
+  gaugeBusy = false;
+  if (!d || typeof d !== 'object') {
+    gaugeSay('جواب سرور خوانده نشد؛ نمی‌دانیم خوانش ثبت شده یا نه. «به‌روزرسانی» فهرست را بزنید تا آنچه ثبت شده ببینید.', 'bad');
+    return false;
+  }
+  if (typeof d.error === 'string') {
+    const fa = translateRefusal(d.error, d.code);
+    gaugeSay(fa, 'bad');
+    showToast(fa);
+    logAction('⚠️ خطا: ' + d.error);
+    return false;
+  }
+  if (d.success !== true || !d.gauges || typeof d.gauges !== 'object') {
+    gaugeSay('جواب سرور از نوع انتظار نبود؛ نمی‌دانیم خوانش ثبت شده یا نه. «به‌روزرسانی» فهرست را بزنید.', 'bad');
+    return false;
+  }
+  gaugeDraw(d.gauges, kind);
+  const said = `خوانش ${k.label} ثبت شد: ${fdhT(x)} ${unit}. با دست نوشته شده است؛ وضعیت این مرحله را تغییر نمی‌دهد.`;
+  gaugeSay(said, 'ok');
+  logAction('گیج‌ها: ' + said);
+  setupRefresh();
+  return true;
+}
+// GAUGES END
+
 // SETUP-STATUS BEGIN
 // The startup checklist card (setup stages, step 1; docs/SETUP-STATUS.md). It draws GET /api/setup/status and nothing else: no
 // poller, no request at boot, no write, no motion. The server decides every state; this only says it. Not a safety function.
@@ -12554,6 +12732,7 @@ async function setupRefresh() {
     const d = await serverFetch('/api/setup/status', { method: 'GET' }, jsonOr(() => null));
     if (d && typeof d === 'object' && Array.isArray(d.stages) && d.stages.length > 0) {
       setupRender(d);
+      if (d.gauges) gaugeDraw(d.gauges);
       setupShown = true;
       setupShowErr(d.problem ? String(d.problem) : '');
     } else if (d && typeof d === 'object' && typeof d.problem === 'string' && d.problem) {

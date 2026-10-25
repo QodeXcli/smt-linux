@@ -106,7 +106,7 @@ foreach ($u in $uses) {
 $routeSet = @($routes | Sort-Object -Unique)
 Check ($routeSet.Count -ge 60) ("(0) the parser finds the server's /api routes: " + $routeSet.Count + " distinct paths in " + $routes.Count + " comparisons")
 Check ($routes.Count -eq $routeSet.Count) "(0) every route is compared in one place only (a path compared twice would be two handlers)"
-foreach ($must in @('/api/stop', '/api/status', '/api/arm', '/api/jog', '/api/moveto', '/api/run/start', '/api/run/check', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/nozzles-empty', '/api/run/status', '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/head/valve', '/api/pump', '/api/feeder/advance')) {
+foreach ($must in @('/api/stop', '/api/status', '/api/arm', '/api/jog', '/api/moveto', '/api/run/start', '/api/run/check', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/nozzles-empty', '/api/run/status', '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/head/valve', '/api/pump', '/api/feeder/advance', '/api/feeder/window', '/api/gauges/record')) {
     Check ($routeSet -contains $must) ("(0) the parser found the route " + $must)
 }
 Check ($unknown.Count -eq 0) ("(0) every use of the request path other than a route comparison is one this test has read: an assignment, a call that takes it whole (Test-IsApiPath, Get-RunBusyRefusal, Write-JournalForbidden), the static-file branch, the not-found text" + $(if ($unknown.Count -gt 0) { " - NOT READ: " + (($unknown | Select-Object -Unique) -join " | ") } else { "" }))
@@ -263,6 +263,14 @@ $script:run = @{ state = $null }
 Check ($null -eq (Get-RunBusyRefusal '/api/jog' "")) "(3) a run with no state is not busy"
 $script:run = $null
 Check (-not (Test-RunBusy)) "(3) no run: not busy"
+# The ruler window check (plan step 5) and the hand gauge reading are writes of a file that move nothing; the gate is default-deny, so
+# during a run both are refused like every other write, and with no run the gate lets them through to their own checks.
+Set-RunState 'running'
+Check ($null -ne (Get-RunBusyRefusal '/api/feeder/window' "")) "(3) a window check is refused during a run: it is not on the read list"
+Check ($null -ne (Get-RunBusyRefusal '/api/gauges/record' "")) "(3) a gauge reading is refused during a run: it is not on the read list"
+Set-RunState 'none'
+Check ($null -eq (Get-RunBusyRefusal '/api/feeder/window' "")) "(3) with no run a window check is not refused by the gate"
+Check ($null -eq (Get-RunBusyRefusal '/api/gauges/record' "")) "(3) with no run a gauge reading is not refused by the gate"
 
 # ---- (4) Test-IsApiPath ---------------------------------------------------------------------------------------------------------------
 $cultures = @('', 'fa-IR', 'tr-TR')

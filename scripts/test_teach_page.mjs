@@ -169,11 +169,12 @@ report('the block defines its names with the prefix fdh/FDH only (no name that t
 
 // What the block may reach. Every route the card names, exactly; nothing that is not in the plan.
 // /api/feeder/advance is the tape stroke of «فرمان ضربه‌ها» (the pitch test, plan step 2); /api/feeder/pitch records its result.
+// /api/feeder/window records the ruler window check (plan step 5): a write of feeders.json only, it moves and sends nothing.
 const ROUTES_EXPECTED = ['/api/cycle/board-clear', '/api/cycle/board-touch', '/api/cycle/data', '/api/cycle/package', '/api/cycle/reject/drop-depth',
   '/api/cycle/reject/set-here', '/api/cycle/set', '/api/cycle/tip', '/api/cycle/z-timing/set', '/api/feeder/advance', '/api/feeder/depth',
-  '/api/feeder/pitch', '/api/feeder/set', '/api/feeder/teach', '/api/feeder/visit'];
+  '/api/feeder/pitch', '/api/feeder/set', '/api/feeder/teach', '/api/feeder/visit', '/api/feeder/window'];
 const fdhRoutes = uniq([...fdh.matchAll(/['"`](\/api\/[a-z\/-]+)/g)].map(m => m[1]));
-report('the block names exactly the fifteen routes of the plan (GET /api/cycle/data and fourteen POSTs) and no other', JSON.stringify([...fdhRoutes].sort()) === JSON.stringify(ROUTES_EXPECTED), fdhRoutes.join(', '));
+report('the block names exactly the sixteen routes of the plan (GET /api/cycle/data and fifteen POSTs) and no other', JSON.stringify([...fdhRoutes].sort()) === JSON.stringify(ROUTES_EXPECTED), fdhRoutes.join(', '));
 report('... through serverFetch (so STOP aborts them), never a bare fetch, never api() (its answer is a machine state)',
   !/\bfetch\(/.test(fdh.replace(/serverFetch\(/g, '')) && !/(^|[^A-Za-z])api\(/.test(fdh));
 report('... the nozzle goes through the Heads tab\'s own jogNozZ and nozToTop, which are the page\'s only Z routes it calls',
@@ -502,6 +503,16 @@ async function bootPage() {
         Object.assign(f, { pitch_mm: p, pitch_strokes: k, pitch_measured_mm: m, pitch_error_mm: err, pitch_limit_mm: 0.1, pitch_ok: Math.abs(err / k) <= 0.1, pitch_at: '2026-10-24T10:00:00.0000000Z' });
         return okView(`Feeder ${q.id} pitch test recorded`);
       }
+      case '/api/feeder/window': {
+        // The ruler check (plan step 5): judged the way the server judges it (the radius against 0.5 mm, a 1e-6 mm rounding), and written
+        // into the feeder's record with the taught X and Y at that moment. Moves nothing.
+        const f = fd[q.id];
+        if (!f || f.x_mm === null) return refusal('Cycle data refused: feeder ' + q.id + ' is not taught yet. Nothing was written.', 'feeder_not_taught');
+        const dx = Number(q.dx), dy = Number(q.dy);
+        const radius = Math.round(Math.sqrt(dx * dx + dy * dy) * 1e6) / 1e6;
+        Object.assign(f, { window_nozzle: n, window_dx_mm: dx, window_dy_mm: dy, window_error_mm: radius, window_limit_mm: 0.5, window_ok: radius <= 0.5, window_x_mm: f.x_mm, window_y_mm: f.y_mm, window_at: '2026-10-25T10:00:00.0000000Z' });
+        return okView(`Feeder ${q.id} window check with nozzle ${n}`);
+      }
       case '/api/feeder/visit': {
         const f = fd[q.id];
         world.visitTarget = f ? [f.x_mm, f.y_mm] : null;
@@ -647,7 +658,7 @@ async function bootPage() {
   };
   // Every control the card shows: the static buttons and those in the hosts the card draws now.
   h.buttons = () => {
-    const hosts = ['fdhFeederList', 'fdhDetail', 'fdhPitch', 'fdhBoard', 'fdhTips', 'fdhPackages', 'fdhReject', 'fdhZTiming', 'fdhSettings'];
+    const hosts = ['fdhFeederList', 'fdhDetail', 'fdhPitch', 'fdhWindow', 'fdhBoard', 'fdhTips', 'fdhPackages', 'fdhReject', 'fdhZTiming', 'fdhSettings', 'gaugeRows'];
     return staticButtons.map(b => Object.assign({ host: '' }, b)).concat(parseButtons(tpCardHtml).map(b => Object.assign({ host: '' }, b))).concat(hosts.flatMap(id => parseButtons(h.markup(id)).map(b => Object.assign({ host: id }, b))));
   };
   // A press: the button's own onclick, run on the page; the answer (a promise) is awaited and the page is let to settle.
@@ -1988,6 +1999,149 @@ const strokeSends = (h, from) => h.posts(from).filter(r => r.path === '/api/feed
   const m = h.markup('fdhPitch');
   report('a stored test is drawn escaped, and a pitch_ok that is not the boolean true is shown as out of limit',
     !m.includes('<img src=x') && m.includes('&lt;img') && m.includes('خارج از حد') && !m.includes('در حد'), m.slice(0, 240));
+  h.off();
+}
+// ============================== 9a. the hand readings of the air and vacuum gauges (plan step 5) ==============================
+// The gauge card draws both readings from the checklist's answer, and records one typed reading with one POST. It converts nothing and
+// sends nothing to a board; a box that is not a number in range is refused before anything is sent.
+const setupWithGauges = gauges => ({ stages: [{ id: 'air_pressure', group: 'start', title: 'فشار', state: 'not_sensed', detail: 'هیچ حسگری نیست', action: '' }],
+  summary: { total: 1 }, generated_at: '2026-10-25T10:00:00.0000000Z', gauges });
+{
+  const h = await fresh();
+  h.rules.push({ match: r => r.path === '/api/setup/status', reply: () => ({ body: setupWithGauges({ air: { value: 4.5, unit: 'bar', at: '2026-10-25T04:37:57.0000000Z' }, vacuum: null, problem: '' }) }), once: true });
+  h.page('setupRefresh()');
+  await h.settle();
+  const m = h.markup('gaugeRows');
+  report('the gauge card draws the two readings from the checklist: the air reading in Persian digits with its unit, marked as typed; the vacuum one as not recorded',
+    m.includes('۴٫۵') && m.includes('bar') && m.includes('با دست نوشته شده') && m.includes('ثبت نشده'), m.slice(0, 300));
+  report('... and two entry boxes, two unit lists and one record button per gauge, each recording only its own kind',
+    !!h.el('gauge_air_value') && !!h.el('gauge_vacuum_value') && !!h.el('gauge_air_unit') && !!h.el('gauge_vacuum_unit') &&
+    m.includes("gaugeRecord('air')") && m.includes("gaugeRecord('vacuum')") && (m.match(/<button\b/g) || []).length === 2);
+
+  // A value the card will not send: refused before anything is sent, each with the same sentence.
+  let all = true; const why = [];
+  for (const bad of ['1001', '-1001', 'abc', '', '4,5']) {
+    h.type('gauge_air_value', bad);
+    const p = h.requests.length;
+    await h.click('ثبت خوانش هوای فشرده', { host: 'gaugeRows' });
+    const ok = h.posts(p).length === 0 && h.text('gaugeMsg').includes('هیچ چیزی ثبت نشد') && h.cls('gaugeMsg').includes('warn');
+    if (!ok) { all = false; why.push(bad); }
+  }
+  report('a value outside ±1000, or a box that is not a number (a comma is not a decimal point), is refused before anything is sent', all, why.join(', ') || 'all five refused');
+
+  // One record: one POST with the kind, the value as typed and the unit; the answer is drawn; the box is cleared; the checklist is read again.
+  h.rules.push({ match: r => r.path === '/api/gauges/record', reply: () => ({ body: { success: true, message: 'Hand reading recorded: air 4.5 bar', gauges: { air: { value: 4.5, unit: 'bar', at: '2026-10-25T10:00:00.0000000Z' }, vacuum: null, problem: '' } } }), once: true });
+  // A browser selects a select's first option on its own; the stub DOM does not, so the test selects the first unit as a browser would.
+  h.page("document.getElementById('gauge_air_unit').value = 'bar'");
+  h.type('gauge_air_value', '4.5');
+  const p1 = h.requests.length;
+  await h.click('ثبت خوانش هوای فشرده', { host: 'gaugeRows' });
+  const recs = h.posts(p1).filter(r => r.path === '/api/gauges/record');
+  report('«ثبت خوانش هوای فشرده» sends one POST: the air gauge, the value as typed and the unit the list holds, and nothing else',
+    recs.length === 1 && recs[0].search === '?kind=air&value=4.5&unit=bar' && h.posts(p1).length === 1, h.posts(p1).map(h.sig).join(' | '));
+  report('... the answer is shown in Persian as a good answer, says the reading is typed and changes no stage, and the box is cleared',
+    h.text('gaugeMsg').includes('خوانش هوای فشرده ثبت شد') && h.text('gaugeMsg').includes('با دست نوشته شده') && h.cls('gaugeMsg').includes('ok') && h.el('gauge_air_value').value === '',
+    h.text('gaugeMsg'));
+  report('... the recorded reading is drawn, and the checklist is read again after it',
+    h.markup('gaugeRows').includes('<span class="num">۴٫۵</span> bar') && h.requests.slice(p1).some(r => r.path === '/api/setup/status'), h.markup('gaugeRows').slice(0, 200));
+
+  // The other gauge's typed value and unit survive the redraw that a record of this gauge makes.
+  h.type('gauge_vacuum_value', '-80');
+  h.page("document.getElementById('gauge_vacuum_unit').value = 'kPa'");
+  h.rules.push({ match: r => r.path === '/api/gauges/record', reply: () => ({ body: { success: true, message: 'x', gauges: { air: { value: 5, unit: 'bar', at: '2026-10-25T10:01:00.0000000Z' }, vacuum: null, problem: '' } } }), once: true });
+  h.type('gauge_air_value', '5');
+  await h.click('ثبت خوانش هوای فشرده', { host: 'gaugeRows' });
+  report('a record of one gauge keeps what is typed for the other, its unit included, and draws the new reading',
+    h.el('gauge_vacuum_value').value === '-80' && h.el('gauge_vacuum_unit').value === 'kPa' && h.markup('gaugeRows').includes('<span class="num">۵</span> bar'),
+    `${h.el('gauge_vacuum_value').value} / ${h.el('gauge_vacuum_unit').value}`);
+
+  // A second press while the first is unanswered sends nothing and says to wait; the page takes the next reading after the answer.
+  h.rules.push({ match: r => r.path === '/api/gauges/record', reply: () => ({ hold: true, body: { success: true, message: 'x', gauges: { air: { value: 6, unit: 'bar', at: '2026-10-25T10:02:00.0000000Z' }, vacuum: null, problem: '' } } }), once: true });
+  h.type('gauge_air_value', '6');
+  const p2 = h.requests.length;
+  const first = h.page("gaugeRecord('air')");
+  await h.settle();
+  const second = h.page("gaugeRecord('air')");
+  await h.settle();
+  report('while one reading is unanswered, a second press sends nothing and says to wait', h.posts(p2).length === 1 && h.text('gaugeMsg').includes('صبر کنید'), h.posts(p2).map(h.sig).join(','));
+  h.release();
+  await first; await second; await h.settle();
+  report('... and after the answer the card takes readings again', h.page('gaugeBusy') === false && h.markup('gaugeRows').includes('<span class="num">۶</span> bar'), h.text('gaugeMsg'));
+
+  // The server refuses (the file is not readable): the sentence says so, nothing is redrawn, and the typed value stays.
+  h.rules.push({ match: r => r.path === '/api/gauges/record', reply: () => h.refusal('Cycle data refused: the gauges file cannot be read and is not replaced. Nothing was written.', 'gauges_file'), once: true });
+  h.type('gauge_air_value', '7');
+  await h.click('ثبت خوانش هوای فشرده', { host: 'gaugeRows' });
+  report('a server refusal is shown in Persian with nothing written: the readings are not redrawn and the typed value stays',
+    h.text('gaugeMsg').includes('gauges.json') && h.cls('gaugeMsg').includes('bad') && h.el('gauge_air_value').value === '7' && h.markup('gaugeRows').includes('<span class="num">۶</span> bar'),
+    h.text('gaugeMsg'));
+  report('no page error in the gauge card', h.errors.length === 0, h.errors.map(e => (e && e.message) || String(e)).join(' | '));
+  h.off();
+}
+
+// ============================== 9b. the ruler window check (plan step 5: the nozzle over the pocket, read with a ruler) ==============================
+// The card sends one POST per check: the feeder, the working nozzle and the two offsets as typed. It moves nothing and sends nothing else.
+{
+  // Nothing checked yet: the card says so, the boxes are empty, and opening the card sends nothing to the window route.
+  const h = await fresh();
+  const n0 = h.requests.length;
+  await pitchTaught(h);
+  report('a feeder with no window check shows «بررسی نشده» and two empty boxes, and opening the card sends nothing to the window route',
+    h.markup('fdhWindow').includes('بررسی نشده') && h.el('fdhWinDx').value === '' && h.el('fdhWinDy').value === '' && h.posts(n0).filter(r => r.path === '/api/feeder/window').length === 0,
+    h.markup('fdhWindow').slice(0, 160));
+  h.type('fdhWinDx', '0.3'); h.type('fdhWinDy', '0.4');
+  const w0 = h.requests.length;
+  await h.click('ثبت بررسی پنجره');
+  report('«ثبت بررسی پنجره» sends one window check: feeder 3, the working nozzle 1, the two offsets as typed, and no other request',
+    h.posts(w0).length === 1 && h.posts(w0)[0].path === '/api/feeder/window' && h.posts(w0)[0].search === '?id=3&nozzle=1&dx=0.3&dy=0.4', h.posts(w0).map(h.sig).join(' | '));
+  report('... a radius of exactly 0.5 mm is within the 0.50 mm limit: the answer says so in Persian, with the radius and the limit',
+    h.text('fdhOut').includes('شعاع ۰٫۵ mm در برابر حد ۰٫۵ mm') && h.text('fdhOut').includes('در حد') && h.cls('fdhOut').includes('fdh-ok'), h.text('fdhOut'));
+  report('... the check shows as the feeder\'s last check, and the server holds it as within the limit',
+    h.markup('fdhWindow').includes('در حد') && h.page('FDH.view.feeders.feeders["3"].window_ok') === true, h.markup('fdhWindow').slice(0, 200));
+
+  // The card's own nozzle: picking nozzle 2 makes the next check name nozzle 2, and the card shows nozzle 2 as the working one.
+  h.page('fdhPickNozzle(2)');
+  report('the card names the working nozzle (2 after the picker), and the check is made with it',
+    h.markup('fdhWindow').includes('<span class="num">۲</span>'), h.markup('fdhWindow').slice(0, 200));
+  h.type('fdhWinDx', '3'); h.type('fdhWinDy', '4');
+  const w1 = h.requests.length;
+  await h.click('ثبت بررسی پنجره');
+  const s1 = h.posts(w1).filter(r => r.path === '/api/feeder/window');
+  report('a radius of 5 mm is outside the limit: the check is written with nozzle 2 and says «خارج از حد», and it replaces the last one',
+    s1.length === 1 && s1[0].search === '?id=3&nozzle=2&dx=3&dy=4' && h.text('fdhOut').includes('خارج از حد') && h.page('FDH.view.feeders.feeders["3"].window_ok') === false && h.page('FDH.view.feeders.feeders["3"].window_nozzle') === 2,
+    s1.map(h.sig).join(' | ') + ' / ' + h.text('fdhOut'));
+  h.off();
+}
+{
+  // Boxes the page will not send: each refused by its own sentence, before anything is sent.
+  const h = await fresh();
+  await pitchTaught(h);
+  let all = true; const why = [];
+  for (const [dx, dy] of [['11', '0'], ['0', '-10.5'], ['abc', '0'], ['', '0']]) {
+    h.type('fdhWinDx', dx); h.type('fdhWinDy', dy);
+    const p = h.requests.length;
+    await h.click('ثبت بررسی پنجره');
+    const ok = h.posts(p).length === 0 && h.text('fdhOut').includes('هیچ فرمانی فرستاده نشد') && h.cls('fdhOut').includes('fdh-warn');
+    if (!ok) { all = false; why.push(`${dx}/${dy}`); }
+  }
+  report('a window offset outside ±10 mm, or a box that is not a number, is refused by its own sentence and nothing is sent', all, why.join(', ') || 'all four refused');
+  // The server refuses (a feeder not taught): the sentence says so, the boxes keep what was typed, and the stored check is untouched.
+  h.rules.push({ match: r => r.path === '/api/feeder/window', reply: () => h.refusal('Cycle data refused: feeder 3 is not taught yet. Nothing was written.', 'feeder_not_taught'), once: true });
+  h.type('fdhWinDx', '0.1'); h.type('fdhWinDy', '0.1');
+  const p2 = h.requests.length;
+  await h.click('ثبت بررسی پنجره');
+  report('a server refusal is shown in Persian with nothing written: the boxes keep the typed offsets and the check is not changed',
+    h.posts(p2).length === 1 && h.text('fdhOut').includes('هنوز یاد داده نشده') && h.cls('fdhOut').includes('fdh-bad') && h.el('fdhWinDx').value === '0.1' && h.page('FDH.view.feeders.feeders["3"].window_ok') !== true,
+    h.text('fdhOut'));
+  h.off();
+}
+{
+  // A feeder taught again after its check: the check is stale, and the card does not show it as within or outside the limit.
+  const h = await fresh();
+  await pitchTaught(h, { window_nozzle: 1, window_dx_mm: 0.1, window_dy_mm: 0, window_error_mm: 0.1, window_limit_mm: 0.5, window_ok: true, window_x_mm: 7, window_y_mm: 2, window_at: '2026-10-25T10:00:00.0000000Z' });
+  const m = h.markup('fdhWindow');
+  report('a check made before the feeder was taught again is shown as stale, not as within the limit',
+    m.includes('کهنه') && !m.includes('در حد') && !m.includes('خارج از حد'), m.slice(0, 220));
   h.off();
 }
 // ============================== 10. the test placement card (plan step 3: the measured placement against the saved job) ==============================

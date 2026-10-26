@@ -10539,6 +10539,240 @@ function rigidFrom(N1, N2, P1, P2) {
     cos: Math.cos(th), sin: Math.sin(th), theta_deg: th * 180 / Math.PI, ln, lp, dist_err: lp - ln };
 }
 
+// Four-mark fit: a pure function with no side effects (docs/FOUR-MARKS-DESIGN.md, sections 1 and 2). filePts[i] is where mark i sits
+// on the board file (board mm); measPts[i] is where the top camera read it (machine mm, as locateMark returns it). It returns the
+// similarity fit (rotation, scale, shift) and the gates that decide whether the read is believed. Only the rotation and the shift
+// are applied by the page; the scale and the affine terms are diagnostics. G13 and G14 bound each term's placement effect at the check
+// points, one term at a time; G15 bounds the non-scale terms together (D19). No gate bounds the scale in report mode, and no gate sees
+// an offset common to all four marks (design section 6). Not a safety function: it is arithmetic on the reads, and the residuals in
+// docs/SAFETY-RESIDUALS.md stand unchanged.
+// opts overrides the placeholder defaults below; a missing or non-finite option keeps its default. Every default is an owner decision
+// (design doc section 7): residualWarnUm and residualRefuseUm, pairWarnUm and pairRefuseUm (D3); scaleWarnPpm, scaleRefusePpm (D4);
+// budgetUm (D4, D15: it also bounds G13 and G14); axisWarnPpm and skewWarnMrad (D5); minSpreadMm (D11); collinearFrac (D13).
+// scaleMode: 'report' (default, owner decision 2026-10-26: G2 is shown and not gated), 'ppm' (G2 is |scale - 1| against scaleWarnPpm and
+// scaleRefusePpm), or 'budget' (G2 is |scale - 1| x rMaxMm against budgetUm). rMaxMm is the largest distance from the mark centroid to a placed part. When it is not
+// given, the farthest check point is used, which bounds the parts when the check points are the board's extent.
+// checkPts: board points (board mm) where the placement error is measured, normally the placed parts' extent. When not given, the
+// four corners of the bounding box of the file marks are used. That is the board only when the marks sit at its side midpoints
+// (D1); for marks elsewhere the caller must give checkPts.
+// Returns { ok, reason, refused, warned, theta_deg, scale, tx, ty, dx, dy, residual_um, max_residual_um, affine, gates, dist,
+//   nx, ny, px, py, cos, sin, not_checked }.
+//   tx, ty  the similarity shift, P = scale R N + t; dx, dy  the centroid shift (the fiducials record's dx and dy).
+//   nx, ny, px, py, cos, sin  the applied rigid map, P = R (N - n) + p, in the form of design section 3.3 (boardToMachine).
+//   reason  'ok', a hard refusal (bad_input, length_mismatch, too_few_marks, non_finite, collinear, non_finite_result), or the id of
+//           the first gate at level refuse.
+//   gates   [{ id, name, unit, value, limit, level }], level 'ok', 'warn', 'refuse' or 'report'. A null value is refused.
+//           G1 residual of the similarity fit (largest, um); G2 scale; G3 raw pair distances (largest error, um); G4 affine axis ratio
+//           and G5 affine skew (warn above their limits, refused only when undefined, which is a collapsed read); G6 mirror (det must
+//           be above 0); G8 spread of the file marks (mm); COLL the collinearity of the file marks; G13 placement from one mark, the
+//           largest change at a check point when one mark is left out of the rigid fit (um); G14 placement from the affine skew and
+//           axis ratio, (|skew| + |axis| / 1000) x r / 2 at the farthest check point (um); G15 the corner difference between the applied
+//           rigid map and the affine map with its scale taken out, at the check points (um). G13, G14 and G15 refuse above budgetUm.
+//   not_checked  the gates of design section 2 that this fit does not make: G7 (the search limit per mark: a board turned by 180 deg is
+//           accepted here, and only G7 refuses it), and G9 to G12 (two-mark and copy gates). ok alone does not say the board is the
+//           right way round.
+function fourMarkFit(filePts, measPts, opts) {
+  const D = { residualWarnUm: 15, residualRefuseUm: 40, scaleWarnPpm: 100, scaleRefusePpm: 300, pairWarnUm: 20, pairRefuseUm: 50,
+    axisWarnPpm: 600, skewWarnMrad: 0.6, minSpreadMm: 10, collinearFrac: 0.01, budgetUm: 20 };
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const P = {};
+  for (const key of Object.keys(D)) P[key] = typeof o[key] === 'number' && Number.isFinite(o[key]) ? o[key] : D[key];
+  const scaleMode = o.scaleMode === 'ppm' || o.scaleMode === 'budget' ? o.scaleMode : 'report';
+  const NOT_CHECKED = ['G7', 'G9', 'G10', 'G11', 'G12'];
+
+  const refusal = (reason, gates) => ({ ok: false, reason, refused: [reason], warned: [], theta_deg: null, scale: null, tx: null,
+    ty: null, dx: null, dy: null, nx: null, ny: null, px: null, py: null, cos: null, sin: null, residual_um: [], max_residual_um: null,
+    affine: null, gates: gates || [], dist: [], not_checked: NOT_CHECKED });
+
+  // Input checks: nothing is fitted from a read that is not a set of finite points.
+  if (!Array.isArray(filePts) || !Array.isArray(measPts)) return refusal('bad_input');
+  if (filePts.length !== measPts.length) return refusal('length_mismatch');
+  const k = filePts.length;
+  if (k < 3) return refusal('too_few_marks');
+  const N = [], M = [];
+  for (let i = 0; i < k; i++) {
+    const f = filePts[i], m = measPts[i];
+    if (!f || typeof f !== 'object' || !m || typeof m !== 'object') return refusal('bad_input');
+    if (![f.x, f.y, m.x, m.y].every(v => typeof v === 'number' && Number.isFinite(v))) return refusal('non_finite');
+    N.push({ x: f.x, y: f.y });
+    M.push({ x: m.x, y: m.y });
+  }
+
+  const mean = (pts, key) => pts.reduce((sum, p) => sum + p[key], 0) / k;
+  const muN = { x: mean(N, 'x'), y: mean(N, 'y') }, muP = { x: mean(M, 'x'), y: mean(M, 'y') };
+  const xs = N.map(p => ({ x: p.x - muN.x, y: p.y - muN.y }));   // file marks about their centroid
+  const ys = M.map(p => ({ x: p.x - muP.x, y: p.y - muP.y }));   // measured marks about theirs
+
+  const gates = [];
+  // A value above refuse is refused, above warn is warned, otherwise ok. A null value is refused. A limit of Infinity never refuses.
+  const gate = (id, name, unit, value, warn, refuse) => {
+    const level = value === null || value > refuse ? 'refuse' : value > warn ? 'warn' : 'ok';
+    gates.push({ id, name, unit, value, limit: level === 'refuse' && Number.isFinite(refuse) ? refuse : warn, level });
+  };
+
+  // Scatter of the file marks, C = [[nxx, nxy], [nxy, nyy]]. Four times its determinant over the square of its trace is 1 for a round
+  // spread of marks and 0 for a line. Below collinearFrac the marks are refused (D13). Coincident marks have trace 0 and are refused too.
+  let nxx = 0, nxy = 0, nyy = 0;
+  for (const q of xs) { nxx += q.x * q.x; nxy += q.x * q.y; nyy += q.y * q.y; }
+  const tr = nxx + nyy, detC = nxx * nyy - nxy * nxy;
+  const collFrac = tr > 0 ? 4 * detC / (tr * tr) : 0;
+  gates.push({ id: 'COLL', name: 'collinear_frac', unit: '', value: collFrac, limit: P.collinearFrac,
+    level: collFrac >= P.collinearFrac ? 'ok' : 'refuse' });
+  if (!(tr > 0) || !(collFrac >= P.collinearFrac)) return refusal('collinear', gates);
+
+  // The smaller singular value of the centred file marks: how far the marks reach across the board in the weakest direction.
+  const lam2 = 2 * detC / (tr + Math.sqrt(Math.max(0, tr * tr - 4 * detC)));
+  const spread = Math.sqrt(Math.max(0, lam2));
+
+  // Similarity fit, closed form (Umeyama with the scale free; in 2-D the 2x2 SVD reduces to atan2). With x the file marks and y the
+  // measured marks, both centred, A = sum x.y and B = sum of the cross products x_x y_y - x_y y_x give theta = atan2(B, A) and
+  // scale = |(A, B)| / sum |x|^2. Same sign convention as rigidFrom and boardToMachine.
+  let A = 0, B = 0;
+  for (let i = 0; i < k; i++) {
+    A += xs[i].x * ys[i].x + xs[i].y * ys[i].y;
+    B += xs[i].x * ys[i].y - xs[i].y * ys[i].x;
+  }
+  const theta = Math.atan2(B, A);
+  const scale = Math.hypot(A, B) / tr;
+  const cs = Math.cos(theta), sn = Math.sin(theta);
+  // P = scale R N + t, with t = muP - scale R muN.
+  const tx = muP.x - scale * (cs * muN.x - sn * muN.y);
+  const ty = muP.y - scale * (sn * muN.x + cs * muN.y);
+  const residual_um = xs.map((q, i) => {
+    const qx = muP.x + scale * (cs * q.x - sn * q.y), qy = muP.y + scale * (sn * q.x + cs * q.y);
+    return 1000 * Math.hypot(M[i].x - qx, M[i].y - qy);
+  });
+  const maxRes = Math.max(...residual_um);
+
+  // Affine fit, y = M x + t (six parameters; exact for three marks, so no check there). G[r][c] = sum y_r x_c and M = G C^-1.
+  let g00 = 0, g01 = 0, g10 = 0, g11 = 0;
+  for (let i = 0; i < k; i++) {
+    g00 += ys[i].x * xs[i].x; g01 += ys[i].x * xs[i].y;
+    g10 += ys[i].y * xs[i].x; g11 += ys[i].y * xs[i].y;
+  }
+  const a = (g00 * nyy - g01 * nxy) / detC, b = (g01 * nxx - g00 * nxy) / detC;
+  const c = (g10 * nyy - g11 * nxy) / detC, d = (g11 * nxx - g10 * nxy) / detC;
+  const atx = muP.x - (a * muN.x + b * muN.y), aty = muP.y - (c * muN.x + d * muN.y);
+  // The column (a, c) is M e_x and the column (b, d) is M e_y: their lengths are the axis scales, their angle is the skew.
+  const scaleX = Math.hypot(a, c), scaleY = Math.hypot(b, d);
+  const mirrorDet = a * d - b * c;
+  const degenerate = !(scaleX > 0 && scaleY > 0);
+  const axisPpm = degenerate ? null : (scaleX / scaleY - 1) * 1e6;
+  const skewMrad = degenerate ? null : 1000 * Math.asin(Math.max(-1, Math.min(1, (a * b + c * d) / (scaleX * scaleY))));
+
+  // Raw distances between every pair, measured against the file. A rigid motion cannot change a distance, so the fit cannot absorb a
+  // wrong one; only the scale can, and G2 watches that.
+  const dist = [];
+  for (let i = 0; i < k; i++) {
+    for (let j = i + 1; j < k; j++) {
+      const fileMm = Math.hypot(N[j].x - N[i].x, N[j].y - N[i].y), measMm = Math.hypot(M[j].x - M[i].x, M[j].y - M[i].y);
+      dist.push({ i, j, file_mm: fileMm, meas_mm: measMm, err_um: 1000 * (measMm - fileMm) });
+    }
+  }
+
+  // Check points (board mm): the placed parts' extent, or the corners of the bounding box of the file marks (see the header).
+  const boxCorners = pts => {
+    const x0 = Math.min(...pts.map(p => p.x)), x1 = Math.max(...pts.map(p => p.x));
+    const y0 = Math.min(...pts.map(p => p.y)), y1 = Math.max(...pts.map(p => p.y));
+    return [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }];
+  };
+  const checkPts = Array.isArray(o.checkPts) && o.checkPts.length > 0
+    && o.checkPts.every(q => q && typeof q === 'object' && Number.isFinite(q.x) && Number.isFinite(q.y))
+    ? o.checkPts.map(q => ({ x: q.x, y: q.y })) : boxCorners(N);
+  // The largest distance from the mark centroid to a check point: the lever arm of every placement term below.
+  const rFar = Math.max(...checkPts.map(q => Math.hypot(q.x - muN.x, q.y - muN.y)));
+
+  gate('G1', 'residual_um', 'um', maxRes, P.residualWarnUm, P.residualRefuseUm);
+  if (scaleMode === 'ppm') {
+    gate('G2', 'scale_ppm', 'ppm', Math.abs(scale - 1) * 1e6, P.scaleWarnPpm, P.scaleRefusePpm);
+  } else if (scaleMode === 'budget') {
+    const rMax = typeof o.rMaxMm === 'number' && Number.isFinite(o.rMaxMm) && o.rMaxMm > 0 ? o.rMaxMm : rFar;
+    gate('G2', 'scale_budget_um', 'um', Math.abs(scale - 1) * rMax * 1000, P.budgetUm, P.budgetUm);
+  } else {
+    gates.push({ id: 'G2', name: 'scale_ppm', unit: 'ppm', value: Math.abs(scale - 1) * 1e6, limit: null, level: 'report' });
+  }
+  gate('G3', 'pair_err_um', 'um', Math.max(...dist.map(p => Math.abs(p.err_um))), P.pairWarnUm, P.pairRefuseUm);
+  gate('G4', 'axis_ppm', 'ppm', degenerate ? null : Math.abs(axisPpm), P.axisWarnPpm, Infinity);
+  gate('G5', 'skew_mrad', 'mrad', degenerate ? null : Math.abs(skewMrad), P.skewWarnMrad, Infinity);
+  gates.push({ id: 'G6', name: 'mirror_det', unit: '', value: mirrorDet, limit: 0, level: mirrorDet > 0 ? 'ok' : 'refuse' });
+  gates.push({ id: 'G8', name: 'spread_mm', unit: 'mm', value: spread, limit: P.minSpreadMm,
+    level: spread >= P.minSpreadMm ? 'ok' : 'refuse' });
+
+  // The applied rigid map of a set of marks: the same closed form as above, over the marks listed in idx. Returns the centroids, the
+  // rotation and the trace of the file scatter (zero only for coincident marks).
+  const rigidOn = idx => {
+    const m = idx.length;
+    let nx = 0, ny = 0, px = 0, py = 0;
+    for (const i of idx) { nx += N[i].x; ny += N[i].y; px += M[i].x; py += M[i].y; }
+    nx /= m; ny /= m; px /= m; py /= m;
+    let dot = 0, cross = 0, spread2 = 0;
+    for (const i of idx) {
+      const ax = N[i].x - nx, ay = N[i].y - ny, bx = M[i].x - px, by = M[i].y - py;
+      dot += ax * bx + ay * by; cross += ax * by - ay * bx; spread2 += ax * ax + ay * ay;
+    }
+    const th = Math.atan2(cross, dot);
+    return { nx, ny, px, py, cs: Math.cos(th), sn: Math.sin(th), tr: spread2 };
+  };
+  const applyRigid = (f, q) => ({ x: f.px + f.cs * (q.x - f.nx) - f.sn * (q.y - f.ny), y: f.py + f.sn * (q.x - f.nx) + f.cs * (q.y - f.ny) });
+
+  // G13, placement from one mark: the largest change, at a check point, between the applied rigid map and the rigid map of the other
+  // marks alone, leaving out each mark in turn. A rigid motion moves both maps alike, so a rotated or shifted board does not move this;
+  // a misread mark moves it by 0.25 to 0.65 of its error at the board corners, depending on the mark and its direction (design D15). Refused above budgetUm.
+  const allIdx = [];
+  for (let i = 0; i < k; i++) allIdx.push(i);
+  const applied = rigidOn(allIdx);
+  let leaveOut = 0;
+  for (let j = 0; j < k; j++) {
+    const part = rigidOn(allIdx.filter(i => i !== j));
+    if (!(part.tr > 0)) { leaveOut = Infinity; break; }
+    for (const q of checkPts) {
+      const u = applyRigid(applied, q), v = applyRigid(part, q);
+      leaveOut = Math.max(leaveOut, 1000 * Math.hypot(u.x - v.x, u.y - v.y));
+    }
+  }
+  gate('G13', 'leave_one_out_um', 'um', leaveOut, P.budgetUm, P.budgetUm);
+
+  // G14, placement from the affine terms that the rigid map leaves out: a skew of s mrad moves a point at radius r by about s r / 2 (the
+  // antisymmetric half is the rotation the fit takes), and an axis ratio of rho ppm by about rho r / 2000. The scale is G2's and is not
+  // counted here, so report mode keeps its meaning. Refused above budgetUm; a degenerate affine is refused (G4 and G5 say why).
+  const affineUm = degenerate ? null : (Math.abs(skewMrad) + Math.abs(axisPpm) / 1000) * rFar / 2;
+  gate('G14', 'affine_um', 'um', affineUm, P.budgetUm, P.budgetUm);
+
+  // G15, the non-scale terms together: the largest corner difference, at a check point, between the applied rigid map and the affine
+  // map with its scale taken out (the affine divided by the root of its determinant, about the centroids). A pure scale does not move
+  // it; a skew, an axis ratio and what the affine absorbs of a misread do. Refused above budgetUm in every scale mode, and refused when
+  // the affine is undefined or the read is a mirror (design D19 b).
+  let shapeUm = null;
+  if (!degenerate && mirrorDet > 0) {
+    const root = Math.sqrt(mirrorDet);
+    let worst = 0;
+    for (const q of checkPts) {
+      const u = applyRigid(applied, q);
+      const dqx = q.x - muN.x, dqy = q.y - muN.y;
+      const v = { x: muP.x + (a * dqx + b * dqy) / root, y: muP.y + (c * dqx + d * dqy) / root };
+      worst = Math.max(worst, 1000 * Math.hypot(u.x - v.x, u.y - v.y));
+    }
+    shapeUm = worst;
+  }
+  gate('G15', 'shape_corner_um', 'um', shapeUm, P.budgetUm, P.budgetUm);
+
+  const refused = gates.filter(g => g.level === 'refuse').map(g => g.id);
+  const warned = gates.filter(g => g.level === 'warn').map(g => g.id);
+  const numbers = [theta, scale, tx, ty, maxRes, scaleX, scaleY, mirrorDet, atx, aty, a, b, c, d, ...residual_um, ...dist.map(p => p.err_um)];
+  if (!numbers.every(Number.isFinite)) return refusal('non_finite_result', gates);
+  return {
+    ok: refused.length === 0,
+    reason: refused.length === 0 ? 'ok' : refused[0],
+    refused, warned,
+    theta_deg: theta * 180 / Math.PI, scale, tx, ty,
+    dx: muP.x - muN.x, dy: muP.y - muN.y,
+    nx: muN.x, ny: muN.y, px: muP.x, py: muP.y, cos: cs, sin: sn,
+    residual_um, max_residual_um: maxRes,
+    affine: { a, b, c, d, tx: atx, ty: aty, scale_x: scaleX, scale_y: scaleY, skew_mrad: skewMrad },
+    gates, dist, not_checked: NOT_CHECKED,
+  };
+}
+
 // Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
 // vcalRun while it runs, so the two never command the machine at once.
 async function readFiducials(opts) { return pageMotion('readFiducials', () => readFiducialsRun(opts)); }

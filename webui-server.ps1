@@ -4497,6 +4497,38 @@ function Invoke-FeederVisit([string]$idText) {
     return (New-CycleSuccess ("Feeder " + $fd + ": the top camera is moving to the pocket at X " + (Format-CycleNum $rec.x_mm) + ", Y " + (Format-CycleNum $rec.y_mm) + " mm" + $note))
 }
 
+# Moves the gantry so that nozzle n's TIP is over the given point, in gantry coordinates (the same frame as a feeder's pocket and a
+# board touch): the gantry target is the point less nozzle n's place over the top camera (top_link + its offset). The move goes
+# through Start-GantryMoveTo, so every check of a gantry move applies, including the nozzle travel check: a nozzle believed down
+# refuses any move longer than travel_jog_mm. Nothing raises or lowers a nozzle here, and nothing is written.
+# ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+# no controller- or drive-enforced travel limit (the soft limits live only in this host); racking (Y1 against Y2) undetected; the
+# vendor boards acknowledge nothing, so a Z height is a belief. The tip's place rests on the calibration's top_link and offset.
+function Invoke-NozzleGoTo([string]$nozText, [double]$tipX, [double]$tipY, [string]$what) {
+    $nz = Read-CycleInteger $nozText 1 ([int]$headCfg.nozzle_count) "nozzle"
+    if (-not $nz.ok) { return (New-CycleFailure $nz.why "nozzle_id") }
+    if (-not ((Test-FiniteNumber $tipX 1e6) -and (Test-FiniteNumber $tipY 1e6))) { return (New-CycleFailure "the target is not a number" "bad_target") }
+    $place = Get-NozzleBoardXy ([int]$nz.value) 0.0 0.0
+    if (-not $place.ok) { return (New-CycleFailure $place.why $place.code) }
+    $gx = $tipX - [double]$place.x
+    $gy = $tipY - [double]$place.y
+    $refusal = Start-GantryMoveTo $gx $gy 0
+    if ($null -ne $refusal) { return (New-CycleFailure ([string]$refusal.text) ([string]$refusal.code)) }
+    return (New-CycleSuccess ("Nozzle " + $nz.value + ": the tip is moving over " + $what + " (gantry target X " + (Format-CycleNum $gx) + ", Y " + (Format-CycleNum $gy) + " mm)"))
+}
+
+# Moves nozzle n's tip over feeder f's taught pocket.
+function Invoke-NozzleGoFeeder([string]$nozText, [string]$idText) {
+    $id = Read-CycleInteger $idText 1 $cycleFeederCount "feeder"
+    if (-not $id.ok) { return (New-CycleFailure $id.why "feeder_id") }
+    $fd = [int]$id.value
+    $st = Get-FeedersFileState
+    if ($st.problem) { return (New-CycleFailure $st.problem "feeders_file") }
+    $rec = $st.data.feeders[[string]$fd]
+    if ($null -eq $rec -or $null -eq $rec.x_mm) { return (New-CycleFailure ("feeder " + $fd + " has no taught position yet - teach it first") "feeder_not_taught") }
+    return (Invoke-NozzleGoTo $nozText ([double]$rec.x_mm) ([double]$rec.y_mm) ("feeder " + $fd + "'s pocket"))
+}
+
 # Records a board touch: nozzle n is down on the board, and its place in gantry coordinates (G + top_link + offset_n) and its
 # commanded depth are kept. The depth is referred with the nozzle's tip delta when the surface is worked out, not here. Refused
 # when the gantry is moving or not ready, the nozzle has no known height or is at home or deeper than z_max_down_mm, the
@@ -9393,6 +9425,27 @@ while ($listener.IsListening) {
             if ($urlPath -eq "/api/feeder/visit" -and $method -eq "POST") {
                 Sync-Hardware-State
                 $cr = Invoke-FeederVisit ([string]$request.QueryString["id"])
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Sync-Hardware-State
+                Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            # Nozzle n's tip over feeder f's pocket, or over a point of the board (gantry frame, as a board touch records it).
+            if ($urlPath -eq "/api/nozzle/go-feeder" -and $method -eq "POST") {
+                Sync-Hardware-State
+                $cr = Invoke-NozzleGoFeeder ([string]$request.QueryString["nozzle"]) ([string]$request.QueryString["id"])
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Sync-Hardware-State
+                Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            if ($urlPath -eq "/api/nozzle/go-tip" -and $method -eq "POST") {
+                Sync-Hardware-State
+                $tx = 0.0; $ty = 0.0
+                $okX = [double]::TryParse([string]$request.QueryString["x"], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$tx)
+                $okY = [double]::TryParse([string]$request.QueryString["y"], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$ty)
+                if (-not ($okX -and $okY)) { Send-Refusal "x and y must be numbers (mm, gantry frame)" "bad_target"; continue }
+                $cr = Invoke-NozzleGoTo ([string]$request.QueryString["nozzle"]) $tx $ty ("the board point X " + (Format-CycleNum $tx) + ", Y " + (Format-CycleNum $ty))
                 if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
                 Sync-Hardware-State
                 Send-Json (Get-CycleAnswer $cr.message)

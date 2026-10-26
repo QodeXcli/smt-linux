@@ -2729,6 +2729,13 @@ async function pressResetRun() {
     logAction(`ریست شد در ${r.home_seconds} ثانیه. لغزش بعد از سنسور تا ایستادن: X ${r.home_past_mm.x} و Y ${r.home_past_mm.y} میلی‌متر (هر خواندن سنسور ${r.home_ms_per_read} میلی‌ثانیه).`);
     // Set only when the head reset failed or a nozzle did not reach its sensor.
     if (r.home_head_problem) showToast(headResetFa(r.home_head_problem));
+    // The reset stops at its sensor-stop point (X 566.67, Y 135), then goes on to the saved park, as the vendor's did.
+    // Refused if the reset did not finish cleanly: the park move is never sent after a failed reset.
+    if (!r.home_head_problem) {
+      const p = await api('/api/park');
+      if (p && !p.error) logAction(`پارک: گانتری از نقطهٔ ریست به پارک (X ${p.x}، Y ${p.y}) رفت.`);
+      else if (p) logAction(p.last || 'پارک انجام نشد.');
+    }
   }
   else if (r) logAction(r.last || 'ریست انجام شد.');
 }

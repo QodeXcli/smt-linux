@@ -4875,3 +4875,11 @@ Consequences:
 ## 2026-10-26 (reverted) — the park and the Reset's stop values are back to X 567.67, Y 132.4 (the owner's word: exact), replacing the 567.6 / 131 of the entry above
 
 `machine-state.json`: `park_x_mm` 567.6 to 567.67, `park_y_mm` 131 to 132.4; `homing.x_stop_from_home_mm` 112.4 to 112.33 (= 680 − 567.67), `homing.y_stop_from_home_mm` 131 to 132.4. Reset stops on the park. The values are the owner's measurement, not a sensor; residuals as in the entries above.
+
+## 2026-10-26 (two steps) — Reset now stops at its sensor point (X 566.67, Y 135) and then goes on to the saved park (X 567.67, Y 132.4)
+
+`machine-state.json` `homing`: `x_stop_from_home_mm` 112.33 back to 113.33 and `y_stop_from_home_mm` 132.4 back to 135, so the sensor stop is the vendor's 566.67 / 135 again. The page's Reset now sends `/api/park` after a clean reset (the park's own checks apply: ARM, STOP, soft limits, nozzle travel check). The park move is a second gantry motion after homing, with the park as the owner measured it (567.67 / 132.4). Refused if the reset did not finish cleanly. Residuals as in the entries above: racking (Y1 against Y2) undetected; no controller- or drive-enforced travel limit; the E-stop single-channel and needs a person.
+
+## 2026-10-26 (park) — the saved park is X 567.6, Y 131.9 (the owner's measurement); Reset still stops on its sensor point (X 566.67, Y 135) first
+
+`machine-state.json` `gantry`: `park_x_mm` 567.67 to 567.6, `park_y_mm` 132.4 to 131.9. The `homing` stop values stay at 113.33 and 135, so Reset goes to the sensor point and then to the park, as in the entry above. The park is the owner's measurement, not a sensor; residuals as in the entries above.

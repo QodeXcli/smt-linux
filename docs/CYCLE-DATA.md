@@ -271,7 +271,11 @@ checks that the fixed words each sample is built from are still in the server's 
 
 ## Park position (shown, not resolved)
 
-`/api/cycle/data` returns `park`: the code default (557.0, 118.1 mm, from `gantryCfg`), the `machine-state.json` value
+Owner decision, 2026-10-26: the code default is the owner's measured park, X 567.7 and Y 132.6 mm (before that 557.0, 118.1).
+Reset stops on its sensor point (X 566.67, Y 135) and then the page sends `/api/park` to the park in use. Which park stands when
+the file and the code disagree is still shown and not decided by this report.
+
+`/api/cycle/data` returns `park`: the code default (567.7, 132.6 mm, from `gantryCfg`), the `machine-state.json` value
 read at load (when it has one), and the value in use. When the two disagree the report says so: "Shown, not resolved: the
 owner decides which one stands." The value in use is the `machine-state.json` value, as it always was. In the repository's
 copy of `machine-state.json` it is 560, 94.2 mm, so the code default disagrees on both axes. No code in step 15 chooses

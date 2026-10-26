@@ -2814,11 +2814,12 @@ $gantryCfg = @{
     # back-to-back burst. Only the start block reads it: a stop's rest frames are never delayed. Read
     # once, when the server starts: edit machine-state.json with the server stopped.
     feeder_rest_gap_ms = 50
-    # Park position: where the vendor's reset left the gantry. Read off this UI by the owner
-    # 2026-10-16 with the gantry standing there (matches the vendor's initial stop
-    # X 113.33 from the right end, Y 135, within ~10 mm).
-    park_x_mm = 557.0
-    park_y_mm = 118.1
+    # Park position, the code default: the owner's measured park, X 567.7 and Y 132.6 (2026-10-26). Reset stops on its sensor
+    # point first (X 566.67, Y 135, from homing.x/y_stop_from_home_mm) and the page then sends /api/park to this park. A
+    # machine-state.json park overrides this default when the file has one. The earlier 557.0 / 118.1 (read off this UI
+    # 2026-10-16) is superseded by the owner's measurement and is no longer the code default.
+    park_x_mm = 567.7
+    park_y_mm = 132.6
     # Vision datum: a fixed round mark on the frame, seen by the top camera. mark_* is its
     # position in this machine's coordinates (taught once); cam_* is how the mark moves in
     # the top-camera preview (960x640 px) per +1 mm of gantry X and Y (measured by the UI).
@@ -2955,7 +2956,7 @@ $homingCfg = @{
     #
     # ⚠ This is where the vendor PARKED the gantry after homing, not where the sensor
     # fires: X 113.33 mm in from the right end, Y 135.00 mm. The owner's own reading off
-    # this console with the gantry parked there (gantry.park_x_mm 557.0, park_y_mm 118.1)
+    # this console with the gantry parked there (gantry.park_x_mm 557.0, park_y_mm 118.1, the code default before 2026-10-26)
     # agrees on X to ~0.3 mm against a ~670 mm stroke and differs on Y by ~17 mm.
     # Applied since 2026-10-18 as the last step of Reset, which is what the owner described:
     # "it finds the sensors, goes slower, then comes forward and stops on home". From the
@@ -9444,7 +9445,7 @@ while ($listener.IsListening) {
                 $tx = 0.0; $ty = 0.0
                 $okX = [double]::TryParse([string]$request.QueryString["x"], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$tx)
                 $okY = [double]::TryParse([string]$request.QueryString["y"], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$ty)
-                if (-not ($okX -and $okY)) { Send-Refusal "x and y must be numbers (mm, gantry frame)" "bad_target"; continue }
+                if (-not ($okX -and $okY)) { $cr = New-CycleFailure "x and y must be numbers (mm, gantry frame)" "bad_target"; Send-Refusal $cr.text $cr.code; continue }
                 $cr = Invoke-NozzleGoTo ([string]$request.QueryString["nozzle"]) $tx $ty ("the board point X " + (Format-CycleNum $tx) + ", Y " + (Format-CycleNum $ty))
                 if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
                 Sync-Hardware-State

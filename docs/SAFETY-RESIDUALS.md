@@ -4887,3 +4887,11 @@ Consequences:
 ## 2026-10-26 (final park) — the saved park is X 567.7, Y 132.6 (the owner's measurement); Reset still stops on its sensor point (X 566.67, Y 135) and goes on to the park
 
 `machine-state.json` `gantry`: `park_x_mm` 567.6 to 567.7, `park_y_mm` 131.9 to 132.6. The `homing` stop values stay at 113.33 and 135. The owner's measurement; not a sensor. Residuals as in the entries above: racking (Y1 against Y2; 4.1 mm in the counters of the software-STOP test, not confirmed by a 100 mm tape check, which showed both sides equal); no controller- or drive-enforced travel limit; the E-stop is single-channel and needs a person; the physical STOP cuts the controller's power and loses the position.
+
+## 2026-10-26 (park default) — Reset's two moves: the sensor point first, then the park X 567.7, Y 132.6 (the owner's choice)
+
+Owner decision, on the decision card in the thread (03:15 UTC): Reset goes first to the sensor-stop point in the code (X 566.67, Y 135, from `homing.x_stop_from_home_mm` and `y_stop_from_home_mm`), and then, through the page's `/api/park`, to the park X 567.7, Y 132.6. This is the sequence the code already had; the choice confirms it.
+
+The code default for the park (`gantry.park_x_mm`, `park_y_mm`) is now 567.7 and 132.6, replacing 557.0 and 118.1. The default is used only when `machine-state.json` has no park; a park in the file still wins, and a disagreement between the two is still shown and not decided by the report (`/api/cycle/data`). This changes the destination of the second move only where the file has no park. It is not a hardware change.
+
+Residuals, unchanged by this entry: the Reset's second move is not sent after a head reset that reported a problem, so the gantry then stays on the sensor point, not the park; the sensor point (566.67) depends on the 680 mm stroke, which is not measured; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the E-stop is single-channel and needs a person.

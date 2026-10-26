@@ -2995,6 +2995,7 @@ const REFUSAL_CODE_FA = {
   // are here so that scripts/test_page_board_reports.mjs finds a Persian sentence for every code the server answers with.
   feeder_id: 'شماره فیدر باید عدد صحیح از ۱ تا ۸۰ باشد؛ چیزی نوشته نشد.',
   nozzle_id: 'شماره نازل باید عدد صحیح از ۱ تا تعداد نازل‌های دستگاه باشد؛ چیزی نوشته نشد.',
+  bad_target: 'نقطه‌ی هدف باید عدد باشد: x و y به میلی‌متر، در قاب گانتری. هیچ حرکتی انجام نشد.',
   feeder_value: 'یکی از مقدارهای فیدر (زاویه، فاصله، تأخیر، نوع، پیش‌روی یا روشن/خاموش) معتبر نیست؛ چیزی نوشته نشد.',
   request_empty: 'چیزی برای تنظیم داده نشده است؛ یک مقدار بدهید. چیزی نوشته نشد.',
   feeders_file: 'فایل فیدرها (feeders.json) خوانده نمی‌شود یا درست نیست، و این سرور آن را جایگزین نمی‌کند؛ چیزی نوشته نشد. فایل را بررسی کنید.',
@@ -4259,6 +4260,7 @@ const VCAL_PLAN_WHY_FA = {
 const VCAL_CODE_FA = {
   run_busy: '⛔ چرخه‌ی تولید روی سرور در حال اجراست و سرور این فرمان را نپذیرفت. برنامه‌ی کالیبراسیون همین‌جا ایستاد و فرمان دیگری نفرستاد. رفع: صبر کنید چرخه تمام شود یا آن را متوقف کنید، بعد از اول بزنید.',
   gantry_not_delivered: '⛔ فرمان به برد گانتری نرسید و چیزی فرستاده نشد. برنامه همین‌جا ایستاد. رفع: کابل شبکه و برق برد گانتری را ببینید.',
+  bad_target: '⛔ نقطه‌ی هدف باید عدد باشد: x و y به میلی‌متر، در قاب گانتری. هیچ حرکتی انجام نشد و برنامه همین‌جا ایستاد.',
   // The codes the production-cycle track's server refuses with (merge): each is a refusal, so nothing was sent for it, and this
   // block's reply is the same for all: the plan stops where it is and sends nothing more. The longer wording of each is in
   // REFUSAL_CODE_FA, which the rest of the page shows; the server's English text follows this one in brackets.

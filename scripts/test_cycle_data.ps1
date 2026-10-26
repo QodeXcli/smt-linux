@@ -252,7 +252,7 @@ function Reset-Fixture {
     $machineState.z_heights = @{}
     for ($n = 1; $n -le 8; $n++) { $machineState.z_heights["z_$n"] = 0 }
     $zTimingCfg.base_ms = 300.0; $zTimingCfg.ms_per_mm = 100.0; $zTimingCfg.source = 'assumed'
-    $gantryCfg.park_x_mm = 557.0; $gantryCfg.park_y_mm = 118.1
+    $gantryCfg.park_x_mm = 567.7; $gantryCfg.park_y_mm = 132.6
     Set-Gantry 300.0 50.0
     Set-CalibFixture
 }
@@ -625,19 +625,19 @@ Check ($fa2.ok -and [Math]::Abs([double](Read-Json $cycleFile).hover_mm.mm - 7.5
 # =====================================================================================================================
 Reset-Fixture
 Write-TestText $stateFile (ConvertTo-Json @{ gantry = @{ park_x_mm = 560.0; park_y_mm = 94.2 } })
-$gantryCfg.park_x_mm = 557.0; $gantryCfg.park_y_mm = 118.1; $script:parkFileValue = $null
+$gantryCfg.park_x_mm = 567.7; $gantryCfg.park_y_mm = 132.6; $script:parkFileValue = $null
 . ([scriptblock]::Create($loaderText))
 $pr = Get-ParkReport
-Check ($pr.code_default.x_mm -eq 557.0 -and $pr.code_default.y_mm -eq 118.1) "(11) the code default is the value the server starts from, 557.0 and 118.1"
+Check ($pr.code_default.x_mm -eq 567.7 -and $pr.code_default.y_mm -eq 132.6) "(11) the code default is the value the server starts from, the owner's park 567.7 and 132.6"
 Check ($pr.machine_state_json.x_mm -eq 560.0 -and $pr.machine_state_json.y_mm -eq 94.2) "(11) the machine-state.json value is shown beside it: 560 and 94.2"
 Check ($pr.disagrees -eq $true -and $pr.note -like "*Shown, not resolved*") "(11) a disagreement is shown and says it is not resolved"
 Check ($pr.in_use.x_mm -eq 560.0) "(11) the file's value is the one in use, as it always was, and the report says which"
 Reset-Fixture
 Write-TestText $stateFile (ConvertTo-Json @{ head = @{ nozzle_count = 8 } })
-$gantryCfg.park_x_mm = 557.0; $gantryCfg.park_y_mm = 118.1; $script:parkFileValue = $null
+$gantryCfg.park_x_mm = 567.7; $gantryCfg.park_y_mm = 132.6; $script:parkFileValue = $null
 . ([scriptblock]::Create($loaderText))
 $pr2 = Get-ParkReport
-Check ($null -eq $pr2.machine_state_json -and $pr2.disagrees -eq $false -and $pr2.in_use.x_mm -eq 557.0) "(11) with no park in machine-state.json the report shows the code default alone, and no disagreement"
+Check ($null -eq $pr2.machine_state_json -and $pr2.disagrees -eq $false -and $pr2.in_use.x_mm -eq 567.7) "(11) with no park in machine-state.json the report shows the code default alone, and no disagreement"
 
 # =====================================================================================================================
 # (12): the Z timing model from cycle.json at start-up, and an unreadable one
@@ -673,7 +673,7 @@ Reset-Fixture
 Invoke-CycleRoute "/api/feeders" "GET" @{}
 Check ($null -ne $script:sent -and $script:sent.feeder_count -eq 80) "(13) GET /api/feeders answers the feeder view, with the 80 feeders the machine has"
 Invoke-CycleRoute "/api/cycle/data" "GET" @{}
-Check ($null -ne $script:sent -and $script:sent.park.code_default.x_mm -eq 557.0 -and $script:sent.z_max_down_mm -eq 42.0) "(13) GET /api/cycle/data answers the cycle view, with the park report and the limits in use"
+Check ($null -ne $script:sent -and $script:sent.park.code_default.x_mm -eq 567.7 -and $script:sent.z_max_down_mm -eq 42.0) "(13) GET /api/cycle/data answers the cycle view, with the park report and the limits in use"
 Invoke-CycleRoute "/api/feeder/teach" "GET" @{ id = "3" }
 Check ($null -eq $script:sent -and $null -eq $script:refusal) "(13) a route called with the wrong method falls through with no answer, to the server's 404"
 Invoke-CycleRoute "/api/feeder/teach" "POST" @{ id = "3" }

@@ -4883,3 +4883,7 @@ Consequences:
 ## 2026-10-26 (park) — the saved park is X 567.6, Y 131.9 (the owner's measurement); Reset still stops on its sensor point (X 566.67, Y 135) first
 
 `machine-state.json` `gantry`: `park_x_mm` 567.67 to 567.6, `park_y_mm` 132.4 to 131.9. The `homing` stop values stay at 113.33 and 135, so Reset goes to the sensor point and then to the park, as in the entry above. The park is the owner's measurement, not a sensor; residuals as in the entries above.
+
+## 2026-10-26 (final park) — the saved park is X 567.7, Y 132.6 (the owner's measurement); Reset still stops on its sensor point (X 566.67, Y 135) and goes on to the park
+
+`machine-state.json` `gantry`: `park_x_mm` 567.6 to 567.7, `park_y_mm` 131.9 to 132.6. The `homing` stop values stay at 113.33 and 135. The owner's measurement; not a sensor. Residuals as in the entries above: racking (Y1 against Y2; 4.1 mm in the counters of the software-STOP test, not confirmed by a 100 mm tape check, which showed both sides equal); no controller- or drive-enforced travel limit; the E-stop is single-channel and needs a person; the physical STOP cuts the controller's power and loses the position.

@@ -3,7 +3,7 @@
 **Status: design, plus the pure fit built and tested offline.** `fourMarkFit` is in `webui/index.html` beside the other
 fiducial functions, tested by `scripts/test_four_marks.mjs`. Nothing calls it yet: no card, no read, no plan, no route,
 no button. Changes nothing in `cycle.ps1`, `webui-server.ps1`, the run plan schema, motion code, routes or buttons.
-Every number is a placeholder default and an owner decision (section 7). No micrometre accuracy is claimed. The default scale mode is `report` (owner, 2026-10-26). Open: D19, how the gate terms add up. G15 (the non-scale corner gate, D19 b) is built. Section 6b: the gates bound the estimated
+Every number is a placeholder default and an owner decision (section 7). No micrometre accuracy is claimed. The default scale mode is `report` (owner, 2026-10-26). D19, how the gate terms add up: G15, the non-scale corner gate (D19 b), is built. The owner kept report mode for the scale on 2026-10-26, with this composition in view. Section 6b: the gates bound the estimated
 affine terms, not the true placement error, and the scale can add to it in report mode.
 
 Read: `webui/index.html` (`rplFiducials`, `readFiducialsRun`, `rigidFrom`, `fidReadPlan`, `fidProblems`,
@@ -390,10 +390,10 @@ collinearFrac = FID4_COLLINEAR_FRAC. `scripts/test_four_marks.mjs` checks each d
   is budget mode for every term. (b) A corner gate that leaves the scale out, so report mode keeps its meaning, and the scale
   stays shown only. **Chosen by the owner on 2026-10-26 (the corner budget excluding scale) and built as G15.** Its limit: it does not
   bound the scale. Noiseless, in report mode, an 800 ppm scale with 1 mrad of shear reads 45.5 um at the corners with no refusal
-  (G13 19.0, G14 18.0, G15 16.6; G3 and G5 warn); 290 ppm with 1 mrad reads 27.1 um; 800 ppm alone reads 28.8 um (scratch, section 6b). The owner's
-  choice between keeping report mode with this stated and option (a) is open (card of 2026-10-26). (c) Keep the terms separate and state the combined error in the report. The corner error is cheap to compute:
+  (G13 19.0, G14 18.0, G15 16.6; G3 and G5 warn); 290 ppm with 1 mrad reads 27.1 um; 800 ppm alone reads 28.8 um (scratch, section 6b). The owner
+  chose to keep report mode with this stated (card, 2026-10-26). Option (a) is not built. (c) Keep the terms separate and state the combined error in the report. The corner error is cheap to compute:
   on noiseless reads the affine-minus-rigid corner difference equals the true error, and at 20 um it refuses about 0.05 % of
-  clean 5 um reads (scratch, not committed). Not chosen; (b) is built as G15 and (a) is the open owner decision above.
+  clean 5 um reads (scratch, not committed). Not chosen; (b) is built as G15, and the owner's report-mode choice is recorded above.
 ---
 
 ## 8. What was checked

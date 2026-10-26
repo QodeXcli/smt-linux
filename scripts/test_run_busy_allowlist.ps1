@@ -15,10 +15,11 @@
 #        helper names OrdinalIgnoreCase. A  -ceq / -clike / -cmatch  against an /api path is refused;
 #   (2)  the gate's place in the loop: Get-RunBusyRefusal is called once, before the first route, directly in the request's try block
 #        (no condition around it), after the cross-origin check, and a refusal sends run_busy and CONTINUES (the route never runs);
-#   (3)  the matrix: for every parsed route, in the states running and pausing, with both verbs, in the spelling the server has and in
-#        upper case and in alternating case: the answer is $null exactly for the pinned allowed set and run_busy for everything else;
+#   (3)  the matrix: for every parsed route, in the states running and pausing, in the spelling the server has and in upper case and in
+#        alternating case (the gate is called with no verb: the verb is not part of the test): the answer is $null exactly for the pinned
+#        allowed set ($allowed: the stop, the status, the run routes and the reads) and run_busy for everything else;
 #        /api/arm is let through unless it arms (on=1); a path under /api on no list, and a path that only starts like one, is refused;
-#        the seven reads are exactly the seven; a paused run, an idle one and no run at all are never refused;
+#        a paused run, an idle one and no run at all are never refused;
 #   (4)  Test-IsApiPath, which the origin check, the queue's read-only test and the busy gate rely on: any spelling the routes'
 #        -eq would treat as an /api route is an /api path, in every culture that matters (invariant, fa-IR, tr-TR);
 #   (5)  the queue: an upper-case /API/... request from another origin is refused as forbidden, the same request from this origin is not,
@@ -105,7 +106,7 @@ foreach ($u in $uses) {
 $routeSet = @($routes | Sort-Object -Unique)
 Check ($routeSet.Count -ge 60) ("(0) the parser finds the server's /api routes: " + $routeSet.Count + " distinct paths in " + $routes.Count + " comparisons")
 Check ($routes.Count -eq $routeSet.Count) "(0) every route is compared in one place only (a path compared twice would be two handlers)"
-foreach ($must in @('/api/stop', '/api/status', '/api/arm', '/api/jog', '/api/moveto', '/api/run/start', '/api/run/check', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/nozzles-empty', '/api/run/status', '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/head/valve', '/api/pump', '/api/feeder/advance')) {
+foreach ($must in @('/api/stop', '/api/status', '/api/arm', '/api/jog', '/api/moveto', '/api/run/start', '/api/run/check', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/nozzles-empty', '/api/run/status', '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/head/valve', '/api/pump', '/api/feeder/advance', '/api/nozzle/tip-preview')) {
     Check ($routeSet -contains $must) ("(0) the parser found the route " + $must)
 }
 Check ($unknown.Count -eq 0) ("(0) every use of the request path other than a route comparison is one this test has read: an assignment, a call that takes it whole (Test-IsApiPath, Get-RunBusyRefusal, Write-JournalForbidden), the static-file branch, the not-found text" + $(if ($unknown.Count -gt 0) { " - NOT READ: " + (($unknown | Select-Object -Unique) -join " | ") } else { "" }))
@@ -183,9 +184,7 @@ if ($gateCalls.Count -eq 1) {
 # section 9b), and for a stopped or interrupted run (no gate then) it only records the operator's word. A refusal by the gate would have said "Busy", which is no
 # truer than the handler's own refusal.
 $allowed = @('/api/stop', '/api/status', '/api/run/check', '/api/run/start', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/nozzles-empty', '/api/run/status',
-    '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine')
-$reads = @('/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine')
-Check ($reads.Count -eq 7) "(3) the reads on the allowlist are seven: the job, the production statistics, the nozzle calibration, the feeders, the cycle data, the Z log, the machine"
+    '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/nozzle/tip-preview')
 foreach ($a in $allowed) { Check ($routeSet -contains $a) ("(3) the allowed path " + $a + " is a route the server has (a typo or a removed route would let nothing through and say nothing)") }
 function Set-RunState([string]$state) {
     if ($state -eq 'none') { $script:run = $null } else { $script:run = @{ state = $state } }

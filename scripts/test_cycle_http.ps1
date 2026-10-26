@@ -14,7 +14,7 @@
 #   (2)  the busy allowlist: while a run is RUNNING and while it is PAUSING, jog, moveto, valve, feeder advance, Z, R, the pump, ARM and the
 #        rest answer code run_busy and send NOTHING to any controller (the model's timeline does not grow); the reads on the allowlist
 #        (status, the run routes, the static page, the job, the production counters, the calibration, the feeders, the cycle data, the
-#        Z log, the machine) are answered; the test is by path, ignoring case; while the run is PAUSED everything is allowed again;
+#        Z log, the machine, the nozzle tip preview) are answered; the test is by path, ignoring case; while the run is PAUSED everything is allowed again;
 #   (3)  STOP during a run, under a poll storm (a status poll every 30 ms): the answer, the board stop frames and the ZMC's RAPIDSTOP(2)
 #        all happen within 100 ms of wall time, in the stop core's order, the run is stopped with its cause and every monitor of the model is clean;
 #   (4)  the second stop door (a STOP it accepted) and a disarm (POST /api/arm?on=0, which is the launcher's window-close disarm) each end the
@@ -371,7 +371,7 @@ Rec '(2) ... and the run went on: still running, not complete' ($b.state -eq 'ru
 $h = @($sync.headLog.ToArray()); $g = @($sync.gantryLog.ToArray()); $z = @($sync.zmcLog.ToArray())
 Rec '(2) ... and none of the frames those routes would have sent left: no jog MOVE, no valve open, no R turn of 100 steps, no purge, no feeder 3 advance' (($z -notcontains $px) -and ($z -notcontains $py) -and ($h -notcontains '001k') -and ($h -notcontains '00100a') -and ($h -notcontains '1022r') -and ($g -notcontains '013k') -and ($g -notcontains '013q')) ("zmc " + (($z | Select-Object -Last 4) -join ',') + " head " + (($h | Select-Object -Last 4) -join ',') + " gantry " + (($g | Select-Object -Last 4) -join ','))
 
-$readCalls = @(@('GET', '/api/status'), @('GET', '/api/run/status'), @('GET', '/api/feeders'), @('GET', '/api/cycle/data'), @('GET', '/api/machine'), @('GET', '/api/production/stats'), @('GET', '/api/calibration/get'), @('GET', '/api/head/z-log'), @('GET', '/api/job/load'), @('GET', '/'), @('GET', '/index.html'))
+$readCalls = @(@('GET', '/api/status'), @('GET', '/api/run/status'), @('GET', '/api/feeders'), @('GET', '/api/cycle/data'), @('GET', '/api/machine'), @('GET', '/api/production/stats'), @('GET', '/api/calibration/get'), @('GET', '/api/head/z-log'), @('GET', '/api/job/load'), @('GET', '/'), @('GET', '/index.html'), @('GET', '/api/nozzle/tip-preview?nozzle=1&x=300&y=50'))
 $bad = New-Object System.Collections.ArrayList
 foreach ($c in $readCalls) {
     $r = Call $c[0] $c[1]
@@ -379,7 +379,7 @@ foreach ($c in $readCalls) {
     $fine = $(if ($isPage) { $r.text.StartsWith('<!doctype html>') } else { $r.text -notmatch 'run_busy' -and $r.text.Length -gt 1 })
     if (-not ($r.code -eq 200 -and $fine)) { [void]$bad.Add(($c[0] + ' ' + $c[1] + ' -> ' + (Describe $r))) }
 }
-Rec ("(2) while the run is RUNNING, the " + $readCalls.Count + " reads of the allowlist (status, run status, feeders, cycle data, machine, production stats, calibration, Z log, job, the page) are answered") ($bad.Count -eq 0) ($bad -join ' | ')
+Rec ("(2) while the run is RUNNING, the " + $readCalls.Count + " reads of the allowlist (status, run status, feeders, cycle data, machine, production stats, calibration, Z log, job, the tip preview, the page) are answered") ($bad.Count -eq 0) ($bad -join ' | ')
 $ck = Call 'POST' '/api/run/check' $sync.plan
 Rec '(2) a plan check (a /api/run route) is let through while the run runs: it is answered, not run_busy, and it does not touch the run' ($ck.code -eq 200 -and $ck.json.code -ne 'run_busy' -and (RunBlock).state -eq 'running') (Describe $ck)
 $u = Call 'GET' '/api/job/load'

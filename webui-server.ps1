@@ -3319,13 +3319,17 @@ function Test-FiniteNumber($v, [double]$maxAbs) {
 # seeds would go in, the next write would copy them into .bak, and every measured offset
 # would be gone - so that is refused too, and the copy is put back by hand.
 function Read-CalibFile {
-    $r = @{ exists = $false; data = $null; problem = "" }
+    # code: set only for a missing file with a copy beside it (calibration_missing_copy), so a caller can tell that from a torn file.
+    $r = @{ exists = $false; data = $null; problem = ""; code = "" }
     if (-not (Test-Path -LiteralPath $calibFile)) {
         $left = @()
         foreach ($ext in @(".bak", ".tmp")) {
             if (Test-Path -LiteralPath ($calibFile + $ext)) { $left += ("nozzle-calibration.json" + $ext) }
         }
-        if ($left.Count) { $r.problem = "Calibration file missing - not seeded; " + ($left -join " and ") + $(if ($left.Count -gt 1) { " are there - copy one" } else { " is there - copy it" }) + " back to nozzle-calibration.json" }
+        if ($left.Count) {
+            $r.problem = "Calibration file missing - not seeded; " + ($left -join " and ") + $(if ($left.Count -gt 1) { " are there - copy one" } else { " is there - copy it" }) + " back to nozzle-calibration.json"
+            $r.code = "calibration_missing_copy"
+        }
         return $r
     }
     $r.exists = $true
@@ -4062,7 +4066,11 @@ function Get-CycleSoftLimitProblem([double]$x, [double]$y) {
 function Get-NozzleBoardXy([int]$n, [double]$gx, [double]$gy) {
     $out = @{ ok = $false; x = 0.0; y = 0.0; offset_measured = $false; code = ""; why = "" }
     $rd = Read-CalibFile
-    if ($rd.problem) { $out.code = "calibration_unreadable"; $out.why = $rd.problem; return $out }
+    if ($rd.problem) {
+        $out.code = "calibration_unreadable"
+        if ($rd.code -eq "calibration_missing_copy") { $out.code = "calibration_missing_copy" }
+        $out.why = $rd.problem; return $out
+    }
     $c = $rd.data
     if ($null -eq $c) { $out.code = "calibration_missing"; $out.why = "there is no nozzle-calibration.json yet, so a nozzle's place on the board is not known"; return $out }
     if ((Get-CalibFrame $c) -ne "nozzle_1") { $out.code = "calibration_frame"; $out.why = "nozzle-calibration.json is still in the old top-camera frame, so a nozzle's place on the board is not known"; return $out }
@@ -4516,6 +4524,86 @@ function Invoke-NozzleGoTo([string]$nozText, [double]$tipX, [double]$tipY, [stri
     $refusal = Start-GantryMoveTo $gx $gy 0
     if ($null -ne $refusal) { return (New-CycleFailure ([string]$refusal.text) ([string]$refusal.code)) }
     return (New-CycleSuccess ("Nozzle " + $nz.value + ": the tip is moving over " + $what + " (gantry target X " + (Format-CycleNum $gx) + ", Y " + (Format-CycleNum $gy) + " mm)"))
+}
+
+# The tip preview (GET /api/nozzle/tip-preview): where the gantry would have to go for nozzle n's TIP to be over a point, and whether
+# that gantry target is inside the soft limits. The point is a taught feeder pocket (id=) or a given point (x= and y=), both in the
+# gantry frame, the frame a feeder pocket and a board touch use. The gantry target is the point less nozzle n's place over the top
+# camera (top_link + its offset), worked out as Invoke-NozzleGoTo works it out. That place is PREDICTED from nozzle-calibration.json:
+# offset_measured says whether this nozzle's offset is measured (calibrated) or not, and the answer names the tip's place as a
+# prediction, never as a measurement. It MOVES NOTHING and WRITES NOTHING: no gantry or Z move, no ZMC read, no Sync-Hardware-State, and
+# no write to any data file. A soft-limit problem is reported, never refused and never clamped. A refusal is answered by the route itself,
+# not by Send-Refusal: it is neither journalled nor set as the last message, because a read records nothing.
+# A feeder's pocket was taught under a datum (feeders.json, datum_id). When the current datum is not that one, the frame has moved and
+# the target may be off by the shift: the answer says so (datum_current false) and is not shown as clear.
+# ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no
+# controller- or drive-enforced travel limit (the soft limits live only in this host, and this preview only reports them); racking (Y1
+# against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+function Invoke-TipPreview([string]$nozText, $idText, $xText, $yText) {
+    $hasId = ($null -ne $idText)
+    $hasX = ($null -ne $xText)
+    $hasY = ($null -ne $yText)
+    $hasXY = ($hasX -or $hasY)
+    if (($hasId -eq $hasXY) -or ($hasXY -and -not ($hasX -and $hasY))) {
+        return (New-CycleProblem "the tip preview takes EXACTLY ONE of id (a taught feeder) or x and y (mm, gantry frame), with the nozzle - not both and not neither" "preview_form")
+    }
+    $nz = Read-CycleInteger $nozText 1 ([int]$headCfg.nozzle_count) "nozzle"
+    if (-not $nz.ok) { return (New-CycleProblem $nz.why "nozzle_id") }
+    $noz = [int]$nz.value
+    $kind = "point"
+    $fd = $null
+    # The datum the current frame is under, and the datum the pocket was taught under (a feeder only). Nothing to compare for a point.
+    $curDatum = [string]$machineState.datum_id
+    $feederDatum = $null
+    $datumCurrent = $true
+    if ($hasId) {
+        $id = Read-CycleInteger ([string]$idText) 1 $cycleFeederCount "feeder"
+        if (-not $id.ok) { return (New-CycleProblem $id.why "feeder_id") }
+        $fd = [int]$id.value
+        $st = Get-FeedersFileState
+        if ($st.problem) { return (New-CycleProblem $st.problem "feeders_file") }
+        $rec = $st.data.feeders[[string]$fd]
+        if ($null -eq $rec -or $null -eq $rec.x_mm) { return (New-CycleProblem ("feeder " + $fd + " has no taught position yet - teach it first") "feeder_not_taught") }
+        $px = [double]$rec.x_mm
+        $py = [double]$rec.y_mm
+        $kind = "feeder"
+        $feederDatum = [string]$rec.datum_id
+        # Not current when no datum is set now, or when the pocket was taught under another one (the test the feeder's visit note makes too).
+        $datumCurrent = ($curDatum -ne "" -and $feederDatum -eq $curDatum)
+    } else {
+        $rx = Read-CycleNumber ([string]$xText) (-1000000.0) 1000000.0 "x"
+        $ry = Read-CycleNumber ([string]$yText) (-1000000.0) 1000000.0 "y"
+        if (-not ($rx.ok -and $ry.ok)) {
+            $why = $(if (-not $rx.ok) { $rx.why } else { $ry.why })
+            return (New-CycleProblem ("x and y must be numbers (mm, gantry frame): " + $why) "bad_target")
+        }
+        $px = [double]$rx.value
+        $py = [double]$ry.value
+    }
+    $place = Get-NozzleBoardXy $noz 0.0 0.0
+    if (-not $place.ok) { return (New-CycleProblem $place.why $place.code) }
+    $gx = $px - [double]$place.x
+    $gy = $py - [double]$place.y
+    $sl = Get-CycleSoftLimitProblem $gx $gy
+    $where = "the given point"
+    if ($kind -eq "feeder") { $where = "feeder " + $fd + "'s pocket" }
+    $msg = "Preview only: nothing moved and nothing was written. Nozzle " + $noz + "'s tip would be over " + $where + " with the gantry at X " + (Format-CycleNum $gx) + ", Y " + (Format-CycleNum $gy) + " mm"
+    # The tip's place is a prediction from the calibration file on every answer; it is named as one whether or not the offset is measured.
+    $msg += ". The tip's place is predicted from nozzle-calibration.json"
+    if (-not $place.offset_measured) { $msg += ": nozzle " + $noz + "'s offset is not measured" }
+    if (-not $datumCurrent) {
+        $msg += ". Feeder " + $fd + " was taught under datum " + $feederDatum + ", and the current datum is " + $(if ($curDatum -eq "") { "not set" } else { $curDatum }) + ": the pocket's place in this frame may have moved, so this gantry target may be off by the datum shift"
+    }
+    $preview = [ordered]@{
+        ok = $true; nozzle = $noz; point_kind = $kind; feeder = $fd
+        point = [ordered]@{ x = [Math]::Round($px, 3); y = [Math]::Round($py, 3) }
+        gantry_target = [ordered]@{ x = [Math]::Round($gx, 3); y = [Math]::Round($gy, 3) }
+        tip_offset_mm = [ordered]@{ x = [Math]::Round([double]$place.x, 3); y = [Math]::Round([double]$place.y, 3) }
+        tip_predicted = $true; offset_measured = [bool]$place.offset_measured; soft_limit_problem = [string]$sl
+        feeder_datum_id = $feederDatum; datum_id = $curDatum; datum_current = [bool]$datumCurrent
+        motion = $false; written = $false; message = $msg
+    }
+    return @{ ok = $true; text = ""; code = ""; message = $msg; preview = $preview }
 }
 
 # Moves nozzle n's tip over feeder f's taught pocket.
@@ -8299,9 +8387,11 @@ function Test-RunBusy {
 # The busy allowlist (plan step 19): the refusal a request gets while a run is running or pausing, or $null when it is let through.
 # Let through: everything that is not under /api; /api/stop; /api/arm unless it arms (on=1), which is a disarm and so a stop;
 # /api/status; every /api/run/ route; and the read-only reads - the job, the production statistics, the nozzle calibration, the feeders,
-# the cycle data, the Z log and the machine. Every other /api route is refused with the code run_busy and does nothing. The test is by
-# PATH and by nothing else, ignoring case as the routes' own comparisons do, so a request cannot reach a route by the way it spells it,
-# and the verb does not matter: the page POSTs some of the read-only routes, which answer the same to either. A path that is under
+# the cycle data, the Z log, the machine and the nozzle tip preview (a GET that moves and writes nothing). Every other /api route is refused
+# with the code run_busy and does nothing. The test is by PATH and by nothing else, ignoring case as the routes' own comparisons do, so a
+# request cannot reach a route by the way it spells it, and the verb does not matter: the page POSTs some of the read-only routes, which
+# answer the same to either. The tip preview is the one read that is a GET route only, and the gate does not check the verb: a POST to it
+# is let through, and the dispatch answers it with the not-found text, which moves nothing and writes nothing. A path that is under
 # /api and on no list is refused: a route added later is refused during a run until someone decides it may run.
 # Pure: it reads the run's state and the two strings, and answers @{ text; code } or $null.
 # ⚠ A refusal here is not a safety function and stops nothing: it keeps this server from adding commands to a machine a run is already
@@ -8314,7 +8404,7 @@ function Get-RunBusyRefusal([string]$path, [string]$on = "") {
     if (-not $path.StartsWith("/api", $cmp)) { return $null }
     if ($path -eq "/api/stop" -or $path -eq "/api/status" -or $path.StartsWith("/api/run/", $cmp)) { return $null }
     if ($path -eq "/api/arm" -and $on -ne "1") { return $null }
-    $readOnly = @("/api/job/load", "/api/production/stats", "/api/calibration/get", "/api/feeders", "/api/cycle/data", "/api/head/z-log", "/api/machine")
+    $readOnly = @("/api/job/load", "/api/production/stats", "/api/calibration/get", "/api/feeders", "/api/cycle/data", "/api/head/z-log", "/api/machine", "/api/nozzle/tip-preview")
     if ($readOnly -contains $path) { return $null }
     return @{ text = "Busy: a run is in progress - pause or stop it first"; code = "run_busy" }
 }
@@ -9450,6 +9540,27 @@ while ($listener.IsListening) {
                 if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
                 Sync-Hardware-State
                 Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+
+# GET /api/nozzle/tip-preview?nozzle=N&id=F or &x=X&y=Y: where the gantry would go for nozzle N's tip to be over feeder F's taught pocket,
+            # or over the point X, Y (gantry frame, mm), and whether that gantry target is inside the soft limits. A read: it answers with
+            # the preview (or a refusal with its code) and moves and writes nothing. No Sync-Hardware-State, no ZMC read, no motion (Invoke-TipPreview).
+            # A refusal is answered here, not through Send-Refusal: it is not journalled and does not set the last message, so it leaves no trace.
+            # It is on the busy allowlist as a read (Get-RunBusyRefusal), so it is answered while a run runs.
+            # ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+            # no controller- or drive-enforced travel limit (the soft limits live only in this host, and this preview only reports them);
+            # racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a
+            # Z lift is unproven. The tip's place is predicted from nozzle-calibration.json, not measured on the machine.
+            if ($urlPath -eq "/api/nozzle/tip-preview" -and $method -eq "GET") {
+                $qs = $request.QueryString
+                $idQ = $qs["id"]
+                $xQ = $qs["x"]
+                $yQ = $qs["y"]
+                $nozQ = [string]$qs["nozzle"]
+                $cr = Invoke-TipPreview $nozQ $idQ $xQ $yQ
+                if (-not $cr.ok) { Send-Json @{ ok = $false; error = [string]$cr.text; code = [string]$cr.code; motion = $false; written = $false }; continue }
+                Send-Json $cr.preview
                 continue
             }
 

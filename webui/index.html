@@ -1133,6 +1133,8 @@
                 <button data-motion class="btn btn-grow" onclick="gotoBoardOrigin()">رفتن به مبدأ برد</button>
               </div>
               <button data-motion class="btn btn-primary" onclick="gotoSelected()">۱) بردن دوربین بالا روی قطعه</button>
+              <button class="btn" id="tpvPlaceBtn" onclick="tpvPreviewComponent()" title="پیش‌نمایش: گانتری را حرکت نمی‌دهد و چیزی نمی‌نویسد">نمایش نوک روی این قطعه (بدون حرکت)</button>
+              <div class="note tpv-out" id="tpvPlaceOut" role="status" aria-live="polite"></div>
               <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">
                 <span class="note">جوگ (mm):</span>
                 <select id="vStep" class="fi"><option>0.05</option><option selected>0.1</option><option>0.5</option><option>1</option><option>5</option><option>10</option></select>
@@ -1986,6 +1988,34 @@
       </div>
     </div>
 
+    <!-- ======================= TIP PREVIEW (production-cycle plan step 16; GET /api/nozzle/tip-preview) =======================
+         Where the gantry would have to go for a nozzle's TIP to be over a feeder's pocket. It is a PREVIEW: the server works
+         the gantry target out and reports the soft limits, and moves nothing and writes nothing, so these buttons carry no
+         data-motion mark. The tip's place is predicted from nozzle-calibration.json (top_link and the nozzle's offset); a nozzle
+         whose offset is not measured says so. The same preview for a placed component is under «تأیید موقعیت قطعه».
+         ⚠ None of this is a safety function. The standing residuals (restated on the feeders and heights card below) hold. -->
+    <style id="tpvStyles">
+      .tpv-out { white-space: pre-line; min-height: 1.5em; }
+      .tpv-ok { color: var(--ok); }
+      .tpv-bad { color: var(--bad); }
+      .tpv-warn { color: var(--warn); }
+    </style>
+    <div class="card" id="tpvCard">
+      <div class="card-hd">
+        <h2>نوک نازل روی جای فیدر (پیش‌نمایش)</h2>
+        <span class="badge">فقط پیش‌نمایش</span>
+      </div>
+      <div class="note">این کارت فقط پیش‌نمایش است: می‌گوید گانتری برای اینکه نوک یک نازل روی جیب یک فیدر بیفتد باید کجا برود، و آیا آن هدف داخل حدهای نرم است. نه گانتری و نه نازل را حرکت می‌دهد و نه چیزی را می‌نویسد. برای این کار فایل nozzle-calibration.json لازم است، با top_link و آفست هر نازل؛ جای نوک از روی همین فایل پیش‌بینی می‌شود، نه اندازه‌گیری.</div>
+      <div class="row">
+        <label class="field"><span class="fl">نازل</span><select id="tpvNozzle" class="fi num"></select></label>
+        <label class="field"><span class="fl">شمارهٔ فیدر (۱ تا ۸۰)</span><input id="tpvFeeder" class="fi num" type="text" inputmode="numeric" dir="ltr" autocomplete="off" style="width:96px"></label>
+      </div>
+      <div class="toolbar">
+        <button class="btn" id="tpvFeederBtn" onclick="tpvPreviewFeeder()">نمایش نوک روی جای فیدر (بدون حرکت)</button>
+      </div>
+      <div class="note tpv-out" id="tpvOut" role="status" aria-live="polite"></div>
+    </div>
+
     <!-- ======================= FEEDERS AND HEIGHTS (production-cycle plan step 16) =======================
          What this page teaches the server's two data files, feeders.json and cycle.json (docs/CYCLE-DATA.md): where each
          feeder's pocket is, how deep a nozzle goes to its part, where the board's surface is (touch points), each nozzle's
@@ -2631,7 +2661,7 @@ function setTab(name) {
   if (name === 'calib') { loadCalibrationData(); if (!VCAL.busy) vcalLoadActive(); vcalB3Render(); vcalPartRender(); }
   if (name === 'evidence') journalViewShown();   // the records hub's current view (journal step 9)
   if (name === 'runner') { updateProgress(); loadProductionStats(); prdReadModes(); }
-  if (name === 'feeders') fdhShown();   // the feeders and heights card (production-cycle plan step 16): reads on opening, no poller
+  if (name === 'feeders') { fdhShown(); tpvFillNozzle(); }   // the feeders and heights card (production-cycle plan step 16): reads on opening, no poller; the tip preview's nozzles
 }
 
 // ======================= Power-on: one press, and it is required =======================
@@ -2996,6 +3026,8 @@ const REFUSAL_CODE_FA = {
   feeder_id: 'شماره فیدر باید عدد صحیح از ۱ تا ۸۰ باشد؛ چیزی نوشته نشد.',
   nozzle_id: 'شماره نازل باید عدد صحیح از ۱ تا تعداد نازل‌های دستگاه باشد؛ چیزی نوشته نشد.',
   bad_target: 'نقطه‌ی هدف باید عدد باشد: x و y به میلی‌متر، در قاب گانتری. هیچ حرکتی انجام نشد.',
+  // The tip preview (GET /api/nozzle/tip-preview, production-cycle plan step 16): the form asks for one thing, not both or neither.
+  preview_form: 'پیش‌نمایش نوک فرم درستی ندارد: باید یا شمارهٔ فیدر داده شود، یا x و y (میلی‌متر، قاب گانتری) همراه با شمارهٔ نازل؛ نه هر دو و نه هیچ‌کدام. هیچ حرکتی انجام نشد و چیزی نوشته نشد.',
   feeder_value: 'یکی از مقدارهای فیدر (زاویه، فاصله، تأخیر، نوع، پیش‌روی یا روشن/خاموش) معتبر نیست؛ چیزی نوشته نشد.',
   request_empty: 'چیزی برای تنظیم داده نشده است؛ یک مقدار بدهید. چیزی نوشته نشد.',
   feeders_file: 'فایل فیدرها (feeders.json) خوانده نمی‌شود یا درست نیست، و این سرور آن را جایگزین نمی‌کند؛ چیزی نوشته نشد. فایل را بررسی کنید.',
@@ -3011,6 +3043,7 @@ const REFUSAL_CODE_FA = {
   feeder_not_taught: 'موقعیت این فیدر هنوز یاد داده نشده است؛ اول آن را یاد بدهید. هیچ حرکتی انجام نشد.',
   calibration_unreadable: 'فایل کالیبراسیون نازل (nozzle-calibration.json) خوانده نمی‌شود و جایگزین نمی‌شود؛ چیزی نوشته نشد.',
   calibration_missing: 'فایل کالیبراسیون نازل هنوز وجود ندارد، پس جای نازل روی تخته معلوم نیست؛ چیزی نوشته نشد.',
+  calibration_missing_copy: 'فایل کالیبراسیون نازل نیست، ولی نسخهٔ پشتیبان یا موقت آن کنارش هست؛ این سرور آن را با مقدار پیش‌فرض جایگزین نمی‌کند. آن نسخه را دستی به جای فایل بگذارید؛ تا آن وقت جای نازل روی تخته معلوم نیست. چیزی نوشته نشد.',
   calibration_frame: 'فایل کالیبراسیون نازل هنوز در قاب دوربین بالایی قدیمی است، پس جای نازل روی تخته معلوم نیست؛ چیزی نوشته نشد.',
   top_link_missing: 'در فایل کالیبراسیون نازل، top_link (جای نازل ۱ روی دوربین بالا) نیست؛ جای نازل روی تخته معلوم نیست. چیزی نوشته نشد.',
   offset_missing: 'این نازل در فایل کالیبراسیون نازل آفست ندارد؛ جای آن روی تخته معلوم نیست. چیزی نوشته نشد.',
@@ -8114,6 +8147,125 @@ async function fdhSettingsSave() {
   return r.ok;
 }
 // === FDH END ===
+
+// === TPV BEGIN ===
+// The tip preview (production-cycle plan step 16; GET /api/nozzle/tip-preview). The page only asks and shows the answer: the server
+// works the gantry target out and reports the soft limits, and nothing here moves the gantry or a nozzle or writes a file. The buttons
+// carry no data-motion mark, because they move nothing. A refusal is shown in Persian under its code (REFUSAL_CODE_FA), and the
+// server's English text follows in brackets. Answers go in as text, never as markup, and only the latest question's answer is shown.
+// ⚠ None of this is a safety function. The standing residuals are unchanged: a single-channel E-stop that needs a person; no external
+// device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell
+// host, and this preview only reports them); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is
+// a belief; the effect of 106r on a Z lift is unproven. The tip's place is predicted from nozzle-calibration.json, not measured.
+const TPV_UNMEASURED_FA = 'جای نوک از فایل فاکتوری است؛ این نقطه هنوز اندازه‌گیری نشده';
+const TPV_PREDICTED_FA = 'جای نوک از روی فایل کالیبراسیون پیش‌بینی شده است، نه اندازه‌گیری روی دستگاه.';
+const TPV_DATUM_FA = 'این جیب با دیتوم دیگری یاد گرفته شده و دیتوم فعلی فرق دارد؛ جای جیب در این قاب ممکن است عوض شده باشد، پس این هدف ممکن است به اندازه‌ی جابه‌جایی دیتوم خطا داشته باشد. جیب را با دیتوم فعلی دوباره یاد بگیرید.';
+const TPV_NOT_CLEARANCE_FA = 'این پیش‌نمایش آمادگی حرکت را تأیید نمی‌کند: مرجع گانتری، فرمان، وضعیت نازل‌ها و حدهای ماشین هنوز بررسی هر حرکت واقعی را می‌گذرانند.';
+const TPV_NO_MOTION_FA = 'هیچ حرکتی انجام نشد و چیزی نوشته نشد.';
+const TPV = { seq: 0, nozzles: null };
+
+// The card's nozzle choices, from the count the page has (NOZZLE_COUNT, which the status keeps up to date). The choice still there is kept.
+function tpvFillNozzle() {
+  const sel = document.getElementById('tpvNozzle');
+  if (!sel) return;
+  const n = (Number.isInteger(NOZZLE_COUNT) && NOZZLE_COUNT >= 1) ? NOZZLE_COUNT : 8;
+  const keep = Number(sel.value) || 1;
+  let html = '';
+  for (let i = 1; i <= n; i++) html += `<option value="${i}"${i === keep ? ' selected' : ''}>N${i} (${NOZZLE_LETTERS[i] || i})</option>`;
+  if (html === TPV.nozzles) return;
+  TPV.nozzles = html;
+  sel.innerHTML = html;
+  sel.value = String(keep <= n ? keep : 1);
+}
+
+// What the operator typed, with Persian digits written as ASCII (the server reads ASCII only), and trimmed.
+function tpvAscii(v) {
+  return String(v === null || v === undefined ? '' : v).trim().replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+}
+// A number for people, as the page writes numbers: Persian digits, the Persian decimal point, up to three decimals.
+const tpvFa = v => (typeof v === 'number' && isFinite(v)) ? faNum(String(Number(v.toFixed(3))).replace('.', '٫')) : 'نامعلوم';
+
+function tpvSay(id, text, kind) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.textContent = String(text);
+  el.className = 'note tpv-out' + (kind ? ' tpv-' + kind : '');
+}
+
+// The sentence for an answered preview: that it is a preview, the point, the gantry target, the tip's place as a prediction, the unmeasured
+// warning, a datum the pocket was not taught under, the soft limits, that it is not clearance, and that nothing moved.
+function tpvSuccessText(d, what) {
+  const g = d.gantry_target, p = d.point || {};
+  const lines = [
+    'پیش‌نمایش (بدون حرکت): ' + what,
+    `نقطه (قاب گانتری): X ${tpvFa(p.x)}، Y ${tpvFa(p.y)} میلی‌متر`,
+    `گانتری باید به X ${tpvFa(g.x)}، Y ${tpvFa(g.y)} میلی‌متر برود تا نوک نازل ${faNum(d.nozzle)} روی این نقطه باشد.`,
+    TPV_PREDICTED_FA,
+  ];
+  if (d.offset_measured !== true) lines.push('⚠ ' + TPV_UNMEASURED_FA + '.');
+  if (d.datum_current === false) lines.push('⚠ ' + TPV_DATUM_FA);
+  if (typeof d.soft_limit_problem === 'string' && d.soft_limit_problem !== '') {
+    lines.push('⚠ هدف گانتری بیرون از حدهای نرم است. این فقط هشدار است: پیش‌نمایش آن را رد نمی‌کند و گانتری را به حد نزدیک نمی‌برد.');
+    lines.push('(' + d.soft_limit_problem + ')');
+  }
+  lines.push(TPV_NOT_CLEARANCE_FA);
+  lines.push(TPV_NO_MOTION_FA);
+  if (typeof d.message === 'string' && d.message !== '') lines.push('(' + d.message + ')');
+  return lines.join('\n');
+}
+
+// One GET /api/nozzle/tip-preview, through serverFetch (so STOP aborts it). The answer, or { tpvLost } when none came.
+async function tpvGet(query) {
+  try {
+    return await serverFetch('/api/nozzle/tip-preview?' + query.toString(), { method: 'GET' }, jsonOr(() => null));
+  } catch (e) {
+    return { tpvLost: true };
+  }
+}
+
+// Asks, and shows the answer in the element out. Only the latest question's answer is shown: an older one that comes back late is dropped.
+async function tpvAsk(query, out, what) {
+  const seq = ++TPV.seq;
+  tpvSay(out, 'پیش‌نمایش از سرور خواسته می‌شود؛ هیچ حرکتی فرستاده نمی‌شود.', '');
+  const d = await tpvGet(query);
+  if (seq !== TPV.seq) return;
+  if (d && d.tpvLost) { tpvSay(out, 'جواب سرور نرسید (توقف، قطع شبکه یا زمان). پیش‌نمایش هیچ حرکتی نمی‌کند؛ دوباره بزنید.', 'bad'); return; }
+  if (d && typeof d === 'object' && typeof d.error === 'string') { tpvSay(out, translateRefusal(d.error, d.code), 'bad'); return; }
+  if (d && typeof d === 'object' && d.ok === true && d.gantry_target && typeof d.gantry_target === 'object') {
+    // Never green: a clean answer is only the target, not clearance to move, so it is shown plain; anything unmeasured, stale or past a soft limit is a warning.
+    const clean = d.offset_measured === true && !d.soft_limit_problem && d.datum_current !== false;
+    tpvSay(out, tpvSuccessText(d, what), clean ? '' : 'warn');
+    return;
+  }
+  tpvSay(out, 'جواب سرور برای «نمایش نوک» خوانده نشد، پس نمی‌دانیم هدف درست حساب شده یا نه. پیش‌نمایش هیچ حرکتی نمی‌کند؛ دوباره بزنید.', 'bad');
+}
+
+// The feeders card's button: the nozzle and the feeder's number as the operator typed them. The server checks both.
+async function tpvPreviewFeeder() {
+  const nEl = document.getElementById('tpvNozzle');
+  const fEl = document.getElementById('tpvFeeder');
+  const n = tpvAscii(nEl ? nEl.value : '');
+  const f = tpvAscii(fEl ? fEl.value : '');
+  await tpvAsk(new URLSearchParams({ nozzle: n, id: f }), 'tpvOut', 'نوک نازل ' + faNum(n) + ' روی جیب فیدر ' + faNum(f));
+}
+
+// The placement tab's button: the selected component on the selected copy of the panel, where the page's own board-to-machine
+// conversion puts it (boardToMachine, with the fiducial correction when one was read). Its nozzle is the one assigned to it.
+async function tpvPreviewComponent() {
+  const out = 'tpvPlaceOut';
+  const c = components[selectedIdx];
+  if (!c) { tpvSay(out, 'اول یک قطعه را از جدول یا نقشه انتخاب کنید. چیزی فرستاده نشد.', 'warn'); return; }
+  if (!boardOrigin) { tpvSay(out, 'مبدأ برد ثبت نشده است، پس جای قطعه روی دستگاه معلوم نیست. اول «📍 ثبت مبدأ برد» را بزنید. چیزی فرستاده نشد.', 'warn'); return; }
+  const n = Number(c.nozzle);
+  if (!Number.isInteger(n) || n < 1) { tpvSay(out, 'به این قطعه نازلی داده نشده است؛ نازلش را در جدول انتخاب کنید. چیزی فرستاده نشد.', 'warn'); return; }
+  const m = boardToMachine(c, selectedCopy);
+  if (!isFinite(m.x) || !isFinite(m.y)) { tpvSay(out, 'مختصات قطعه روی دستگاه حساب نشد. چیزی فرستاده نشد.', 'bad'); return; }
+  const fix = fidFor(selectedCopy) ? ' (با اصلاح مارک)' : '';
+  await tpvAsk(new URLSearchParams({ nozzle: String(n), x: String(m.x), y: String(m.y) }), out,
+    copyTag(selectedCopy) + 'قطعهٔ ' + c.ref + ' با نوک نازل ' + faNum(n) + fix);
+}
+tpvFillNozzle();
+// === TPV END ===
 
 // === RPL BEGIN ===
 // ================ Run plan: the page builds it, the server checks it, nothing moves (production-cycle plan step 17) ================

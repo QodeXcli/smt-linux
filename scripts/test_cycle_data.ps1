@@ -42,7 +42,11 @@
 #        scales are read separately;
 #  (22)  the defaults and the nominal package thicknesses are asserted as values;
 #  (23)  the two views (GET /api/feeders, GET /api/cycle/data) fall through for any other method;
-#  (24)  every refusal code the step-15 section and its routes can answer with has a Persian sentence in REFUSAL_CODE_FA.
+#  (24)  every refusal code the step-15 section and its routes can answer with has a Persian sentence in REFUSAL_CODE_FA;
+#  (25)  the tip preview (GET /api/nozzle/tip-preview) is a read: the gantry target over a taught pocket or a point, the offset named
+#        when it is not measured, the soft limits reported and not refused, a pocket taught under another datum named as such, every
+#        refusal with its code as the answer and no journal entry, and a batch of previews that moves nothing, syncs nothing, reads and
+#        sends nothing to the ZMC, journals nothing, sets no last message and leaves the four files byte for byte as they were;
 #
 # WARNING None of this is a safety function, and it adds none. Teaching moves nothing; a pick or place depth is a commanded depth,
 # not a measurement of a lift; the Z timing model a route sets is the operator's figure, not one this server measured; and the
@@ -145,6 +149,9 @@ $script:jlog = New-Object System.Collections.ArrayList
 $script:moveCalls = New-Object System.Collections.ArrayList
 $script:dpos0 = 0
 $script:dpos1 = 0
+# Counts of the ZMC being asked (?DPOS) and told to do something (Zmc-Exec): the tip preview must add to neither.
+$script:zmcReads = 0
+$script:zmcExecs = 0
 $script:controllerConnected = $true
 $script:switchHome = $false
 $script:moveRefusal = $null
@@ -157,6 +164,7 @@ $script:gantryTarget = $null
 $script:gantryOffTarget = $null
 
 function Read-ZmcInteger([string]$cmd) {
+    $script:zmcReads++
     if ($cmd -eq '?DPOS(0)') { return $script:dpos0 }
     if ($cmd -eq '?DPOS(1)') { return $script:dpos1 }
     return $null
@@ -173,6 +181,8 @@ function Start-GantryMoveTo([double]$x, [double]$y, [double]$capMmS = 0) {
     return $script:moveRefusal
 }
 function Sync-Hardware-State { $script:syncs++ }
+# The ZMC's command path, as a counting stub: a route that sent it would show in $script:zmcExecs (and would not return a value).
+function Zmc-Exec([string]$cmd) { $script:zmcExecs++; return $null }
 function Write-Journal([string]$kind, [string]$msg = "", $data = $null, [string]$subj = "") {
     [void]$script:jlog.Add(@{ kind = $kind; msg = $msg; data = $data; subj = $subj })
 }
@@ -252,7 +262,7 @@ function Reset-Fixture {
     $machineState.z_heights = @{}
     for ($n = 1; $n -le 8; $n++) { $machineState.z_heights["z_$n"] = 0 }
     $zTimingCfg.base_ms = 300.0; $zTimingCfg.ms_per_mm = 100.0; $zTimingCfg.source = 'assumed'
-    $gantryCfg.park_x_mm = 557.0; $gantryCfg.park_y_mm = 118.1
+    $gantryCfg.park_x_mm = 567.7; $gantryCfg.park_y_mm = 132.6
     Set-Gantry 300.0 50.0
     Set-CalibFixture
 }
@@ -625,19 +635,19 @@ Check ($fa2.ok -and [Math]::Abs([double](Read-Json $cycleFile).hover_mm.mm - 7.5
 # =====================================================================================================================
 Reset-Fixture
 Write-TestText $stateFile (ConvertTo-Json @{ gantry = @{ park_x_mm = 560.0; park_y_mm = 94.2 } })
-$gantryCfg.park_x_mm = 557.0; $gantryCfg.park_y_mm = 118.1; $script:parkFileValue = $null
+$gantryCfg.park_x_mm = 567.7; $gantryCfg.park_y_mm = 132.6; $script:parkFileValue = $null
 . ([scriptblock]::Create($loaderText))
 $pr = Get-ParkReport
-Check ($pr.code_default.x_mm -eq 557.0 -and $pr.code_default.y_mm -eq 118.1) "(11) the code default is the value the server starts from, 557.0 and 118.1"
+Check ($pr.code_default.x_mm -eq 567.7 -and $pr.code_default.y_mm -eq 132.6) "(11) the code default is the value the server starts from, the owner's park 567.7 and 132.6"
 Check ($pr.machine_state_json.x_mm -eq 560.0 -and $pr.machine_state_json.y_mm -eq 94.2) "(11) the machine-state.json value is shown beside it: 560 and 94.2"
 Check ($pr.disagrees -eq $true -and $pr.note -like "*Shown, not resolved*") "(11) a disagreement is shown and says it is not resolved"
 Check ($pr.in_use.x_mm -eq 560.0) "(11) the file's value is the one in use, as it always was, and the report says which"
 Reset-Fixture
 Write-TestText $stateFile (ConvertTo-Json @{ head = @{ nozzle_count = 8 } })
-$gantryCfg.park_x_mm = 557.0; $gantryCfg.park_y_mm = 118.1; $script:parkFileValue = $null
+$gantryCfg.park_x_mm = 567.7; $gantryCfg.park_y_mm = 132.6; $script:parkFileValue = $null
 . ([scriptblock]::Create($loaderText))
 $pr2 = Get-ParkReport
-Check ($null -eq $pr2.machine_state_json -and $pr2.disagrees -eq $false -and $pr2.in_use.x_mm -eq 557.0) "(11) with no park in machine-state.json the report shows the code default alone, and no disagreement"
+Check ($null -eq $pr2.machine_state_json -and $pr2.disagrees -eq $false -and $pr2.in_use.x_mm -eq 567.7) "(11) with no park in machine-state.json the report shows the code default alone, and no disagreement"
 
 # =====================================================================================================================
 # (12): the Z timing model from cycle.json at start-up, and an unreadable one
@@ -673,7 +683,7 @@ Reset-Fixture
 Invoke-CycleRoute "/api/feeders" "GET" @{}
 Check ($null -ne $script:sent -and $script:sent.feeder_count -eq 80) "(13) GET /api/feeders answers the feeder view, with the 80 feeders the machine has"
 Invoke-CycleRoute "/api/cycle/data" "GET" @{}
-Check ($null -ne $script:sent -and $script:sent.park.code_default.x_mm -eq 557.0 -and $script:sent.z_max_down_mm -eq 42.0) "(13) GET /api/cycle/data answers the cycle view, with the park report and the limits in use"
+Check ($null -ne $script:sent -and $script:sent.park.code_default.x_mm -eq 567.7 -and $script:sent.z_max_down_mm -eq 42.0) "(13) GET /api/cycle/data answers the cycle view, with the park report and the limits in use"
 Invoke-CycleRoute "/api/feeder/teach" "GET" @{ id = "3" }
 Check ($null -eq $script:sent -and $null -eq $script:refusal) "(13) a route called with the wrong method falls through with no answer, to the server's 404"
 Invoke-CycleRoute "/api/feeder/teach" "POST" @{ id = "3" }
@@ -972,6 +982,225 @@ Check ($stepCodes.Count -ge 40 -and $noFa.Count -eq 0) ("(24) every refusal code
 $mustScan = @('pick_depth_missing', 'board_points_insufficient', 'board_degenerate', 'place_outside_touched_area', 'target_not_number', 'readback_refused', 'nozzle_busy', 'nozzle_unconfirmed', 'nozzle_not_at_pocket', 'gantry_moving', 'head_rebooted')
 $notScanned = @($mustScan | Where-Object { $stepCodes -notcontains $_ })
 Check ($notScanned.Count -eq 0) ("(24) the scan finds the codes the pure functions and the new gates answer with (not found: " + ($notScanned -join ", ") + ")")
+
+# =====================================================================================================================
+# (25): the tip preview, GET /api/nozzle/tip-preview. A read: the gantry target for a nozzle's tip over a taught pocket or a point,
+# the soft limits reported and not refused, an unmeasured offset named, every refusal with its code, and nothing moved or written.
+# =====================================================================================================================
+# The route's moves and writes, as one snapshot: the gantry moves (Start-GantryMoveTo), the hardware syncs, the ZMC reads and execs, the
+# journal entries the route wrote (Write-Journal, counted over the batch), the server's last message (machineState.last), and the bytes
+# of the four files the server keeps. Compared before and after a batch of calls.
+$script:tipJournalled = 0
+function Tip-Snapshot {
+    return @{ moves = $script:moveCalls.Count; syncs = $script:syncs; zmcReads = $script:zmcReads; zmcExecs = $script:zmcExecs
+        journalled = $script:tipJournalled; last = [string]$machineState.last
+        feeders = (Read-TestBytes $feedersFile); cycle = (Read-TestBytes $cycleFile); calib = (Read-TestBytes $calibFile); state = (Read-TestBytes $stateFile) }
+}
+function Tip-Unchanged($a, $b) {
+    return ($a.moves -eq $b.moves -and $a.syncs -eq $b.syncs -and $a.zmcReads -eq $b.zmcReads -and $a.zmcExecs -eq $b.zmcExecs `
+        -and $a.journalled -eq $b.journalled -and $a.last -eq $b.last `
+        -and (Same-Bytes $a.feeders $b.feeders) -and (Same-Bytes $a.cycle $b.cycle) -and (Same-Bytes $a.calib $b.calib) -and (Same-Bytes $a.state $b.state))
+}
+# One GET of the preview. The journal is cleared first, so $script:jlog holds what THIS call wrote; the count goes into the batch's total.
+function Tip-Route([hashtable]$q) {
+    $script:jlog.Clear()
+    Invoke-CycleRoute "/api/nozzle/tip-preview" "GET" $q
+    $script:tipJournalled += $script:jlog.Count
+}
+# The refusal the route answered: a refusal is the answer itself, with ok false, error and code (it is not sent through Send-Refusal).
+# $null when the route answered a preview, or nothing.
+function Tip-Refusal {
+    if ($null -ne $script:sent -and $script:sent.ok -eq $false) { return $script:sent }
+    return $null
+}
+Reset-Fixture
+Set-Gantry 300.0 50.0
+[void](Invoke-FeederTeach "3")
+# (a) a taught pocket: nozzle 1's place is top_link (10, 5) and its zero offset, so the gantry target is the pocket less (10, 5)
+Tip-Route @{ nozzle = "1"; id = "3" }
+$tA = $script:sent
+Check ($null -ne $tA -and $tA.ok -eq $true -and [Math]::Abs([double]$tA.gantry_target.x - 290.0) -lt 1e-9 -and [Math]::Abs([double]$tA.gantry_target.y - 45.0) -lt 1e-9) "(25) nozzle 1 over feeder 3's taught pocket (300, 50): the gantry target is X 290, Y 45"
+Check ($null -ne $tA -and [Math]::Abs([double]$tA.point.x - 300.0) -lt 1e-9 -and [Math]::Abs([double]$tA.point.y - 50.0) -lt 1e-9 -and $tA.point_kind -eq "feeder" -and [int]$tA.feeder -eq 3) "(25) the answer names the point (the pocket, X 300, Y 50) and the feeder, as a feeder answer"
+Check ($null -ne $tA -and $tA.offset_measured -eq $true -and $tA.tip_predicted -eq $true -and $tA.motion -eq $false -and $tA.written -eq $false) "(25) the answer is a prediction from the file (tip_predicted), its offset is measured, and it says motion false and written false"
+Check ($null -ne $tA -and $tA.soft_limit_problem -eq "" -and $tA.nozzle -eq 1) "(25) the target inside the soft limits has an empty soft_limit_problem"
+Check ($null -ne $tA -and $tA.message -like "*nothing moved*" -and $tA.message -like "*nothing was written*" -and @($script:jlog | Where-Object { $_.kind -ne "" }).Count -eq 0) "(25) the message says nothing moved and nothing was written, and a successful preview journals nothing"
+# (b) an unmeasured offset, then measured: nozzle 2 (offset 1.5, -2.0, so its place is (11.5, 3)) over the same pocket: gantry (288.5, 47)
+Set-CalibFixture $false
+Tip-Route @{ nozzle = "2"; id = "3" }
+$tBu = $script:sent
+Check ($null -ne $tBu -and $tBu.ok -eq $true -and $tBu.offset_measured -eq $false -and [Math]::Abs([double]$tBu.gantry_target.x - 288.5) -lt 1e-9 -and [Math]::Abs([double]$tBu.gantry_target.y - 47.0) -lt 1e-9) "(25) nozzle 2 with its offset not measured: the target is X 288.5, Y 47, and offset_measured is false"
+Check ($null -ne $tBu -and $tBu.message -like "*not measured*") "(25) ... and the message says the tip's place is predicted and nozzle 2's offset is not measured"
+Set-CalibFixture $true
+Tip-Route @{ nozzle = "2"; id = "3" }
+$tBm = $script:sent
+Check ($null -ne $tBm -and $tBm.ok -eq $true -and $tBm.offset_measured -eq $true -and [Math]::Abs([double]$tBm.gantry_target.x - 288.5) -lt 1e-9 -and $tBm.message -notlike "*not measured*") "(25) the same nozzle once its offset is measured: offset_measured true, the same target, and no unmeasured sentence"
+# (c) the x and y form: the point is the gantry frame's own, a feeder is not read
+Tip-Route @{ nozzle = "1"; x = "310"; y = "55" }
+$tC = $script:sent
+Check ($null -ne $tC -and $tC.ok -eq $true -and $tC.point_kind -eq "point" -and $null -eq $tC.feeder -and [Math]::Abs([double]$tC.gantry_target.x - 300.0) -lt 1e-9 -and [Math]::Abs([double]$tC.gantry_target.y - 50.0) -lt 1e-9) "(25) x=310, y=55 for nozzle 1 is the gantry target X 300, Y 50, as a point answer with no feeder"
+# (d) soft limits are reported, never refused and never clamped: X 700 less 10 is 690, beyond the 660 mm soft limit
+Tip-Route @{ nozzle = "1"; x = "700"; y = "50" }
+$tD = $script:sent
+Check ($null -ne $tD -and $tD.ok -eq $true -and $null -eq (Tip-Refusal) -and [Math]::Abs([double]$tD.gantry_target.x - 690.0) -lt 1e-9 -and $tD.soft_limit_problem -like "*outside the soft limits*") "(25) a target outside the soft limits is answered with soft_limit_problem and not refused, and the target is not clamped (X 690)"
+# (c2) a pocket taught under another datum: still answered, with the datum named, datum_current false and the shift named as a possible error
+Reset-Fixture
+Set-Gantry 300.0 50.0
+[void](Invoke-FeederTeach "3")
+$machineState.datum_id = "d0000000002"
+Tip-Route @{ nozzle = "1"; id = "3" }
+$dS = $script:sent
+Check ($null -ne $dS -and $dS.ok -eq $true -and $dS.datum_current -eq $false -and $dS.feeder_datum_id -eq "d0000000001" -and $dS.datum_id -eq "d0000000002" -and [Math]::Abs([double]$dS.gantry_target.x - 290.0) -lt 1e-9) "(25) a pocket taught under datum d0000000001, with the current datum d0000000002: answered (X 290), with datum_current false and both datums in the answer"
+Check ($null -ne $dS -and $dS.message -like "*taught under datum d0000000001*" -and $dS.message -like "*may be off by the datum shift*") "(25) ... and the message names the datum it was taught under and says the target may be off by the shift"
+$machineState.datum_id = $null
+Tip-Route @{ nozzle = "1"; id = "3" }
+$dN = $script:sent
+Check ($null -ne $dN -and $dN.ok -eq $true -and $dN.datum_current -eq $false -and $dN.message -like "*the current datum is not set*") "(25) with no datum set now, a pocket is not current either, and the message says the datum is not set"
+$machineState.datum_id = "d0000000001"
+Tip-Route @{ nozzle = "1"; id = "3" }
+$dC = $script:sent
+Check ($null -ne $dC -and $dC.datum_current -eq $true -and $dC.message -notlike "*datum*") "(25) the same pocket under the datum it was taught under is current, and its message names no datum"
+Tip-Route @{ nozzle = "1"; x = "300"; y = "50" }
+Check ($null -ne $script:sent -and $script:sent.point_kind -eq "point" -and $script:sent.datum_current -eq $true) "(25) a point given in the gantry frame has no datum to check, and is current"
+# (e) refusals, each with its code and no answer
+Reset-Fixture
+Set-Gantry 300.0 50.0
+[void](Invoke-FeederTeach "3")
+[void](Invoke-FeederSet "5" @{ angle = "10" })
+$refusals = @(
+    @{ name = "both forms"; q = @{ nozzle = "1"; id = "3"; x = "300"; y = "50" }; code = "preview_form" },
+    @{ name = "neither form"; q = @{ nozzle = "1" }; code = "preview_form" },
+    @{ name = "x without y"; q = @{ nozzle = "1"; x = "300" }; code = "preview_form" },
+    @{ name = "y without x, with the nozzle"; q = @{ nozzle = "1"; y = "50" }; code = "preview_form" },
+    @{ name = "x not a number"; q = @{ nozzle = "1"; x = "abc"; y = "50" }; code = "bad_target" },
+    @{ name = "x not a finite number"; q = @{ nozzle = "1"; x = "NaN"; y = "50" }; code = "bad_target" },
+    @{ name = "x past the 1000000 mm bound"; q = @{ nozzle = "1"; x = "2000000"; y = "50" }; code = "bad_target" },
+    @{ name = "y below the -1000000 mm bound"; q = @{ nozzle = "1"; x = "300"; y = "-1000001" }; code = "bad_target" },
+    @{ name = "y infinite"; q = @{ nozzle = "1"; x = "300"; y = "Infinity" }; code = "bad_target" },
+    @{ name = "id not a number"; q = @{ nozzle = "1"; id = "abc" }; code = "feeder_id" },
+    @{ name = "feeder 81 (above 80)"; q = @{ nozzle = "1"; id = "81" }; code = "feeder_id" },
+    @{ name = "feeder 0"; q = @{ nozzle = "1"; id = "0" }; code = "feeder_id" },
+    @{ name = "nozzle 0"; q = @{ nozzle = "0"; x = "300"; y = "50" }; code = "nozzle_id" },
+    @{ name = "nozzle 9 (above the 8 nozzles)"; q = @{ nozzle = "9"; x = "300"; y = "50" }; code = "nozzle_id" },
+    @{ name = "nozzle not given"; q = @{ id = "3" }; code = "nozzle_id" },
+    @{ name = "feeder 4 not taught (no record)"; q = @{ nozzle = "1"; id = "4" }; code = "feeder_not_taught" },
+    @{ name = "feeder 5 with a record but no x_mm (an angle is set, no position)"; q = @{ nozzle = "1"; id = "5" }; code = "feeder_not_taught" }
+)
+foreach ($rf in $refusals) {
+    Tip-Route $rf.q
+    $r = Tip-Refusal
+    # A refusal is the answer: ok false, the Cycle data refused sentence, the code, and nothing written to the journal (no Write-Journal).
+    $ok = ($null -ne $r) -and ($r.code -eq $rf.code) -and ([string]$r.error -like "Cycle data refused*") -and ($script:jlog.Count -eq 0)
+    Check $ok ("(25) " + $rf.name + " is refused with " + $rf.code + ", as the answer, and journals nothing")
+}
+# The upper bounds are answered by the range checks, not refused by them: nozzle 8 (of 8) and feeder 80 (of 80) get past their checks, and
+# are then refused for what they lack (this calibration has no nozzle 8 offset; feeder 80 was never taught), so the code is the later one.
+Tip-Route @{ nozzle = "8"; x = "300"; y = "50" }
+$rUp1 = Tip-Refusal
+Check ($null -ne $rUp1 -and $rUp1.code -eq "offset_missing") "(25) nozzle 8, the upper bound, passes the nozzle range and is refused only for its missing offset (offset_missing)"
+Tip-Route @{ nozzle = "1"; id = "80" }
+$rUp2 = Tip-Refusal
+Check ($null -ne $rUp2 -and $rUp2.code -eq "feeder_not_taught") "(25) feeder 80, the upper bound, passes the feeder range and is refused only for not being taught (feeder_not_taught)"
+# (f) the calibration: missing, missing with a copy beside it, in the old frame, without a top_link, without this nozzle's offset, torn
+Reset-Fixture
+Remove-Item -LiteralPath $calibFile -Force
+Tip-Route @{ nozzle = "1"; x = "300"; y = "50" }
+$rMissing = Tip-Refusal
+Check ($null -ne $rMissing -and $rMissing.code -eq "calibration_missing" -and $script:jlog.Count -eq 0) "(25) with no nozzle-calibration.json the preview is refused: calibration_missing, and journals nothing"
+Reset-Fixture
+Remove-Item -LiteralPath $calibFile -Force
+Write-TestText ($calibFile + ".bak") '{ "version": 1 }'
+Tip-Route @{ nozzle = "1"; x = "300"; y = "50" }
+$rCopy = Tip-Refusal
+Check ($null -ne $rCopy -and $rCopy.code -eq "calibration_missing_copy" -and $rCopy.error -like "*nozzle-calibration.json.bak*" -and -not (Test-Path -LiteralPath $calibFile)) "(25) a missing nozzle-calibration.json with a .bak beside it is refused with its own code, calibration_missing_copy, and the file is not seeded"
+Reset-Fixture
+Reset-Fixture
+$oldFrame = [ordered]@{ version = 1; offset_frame = 'top_camera_legacy'; top_link = [ordered]@{ x_mm = 10.0; y_mm = 5.0 }; nozzles = [ordered]@{ '1' = [ordered]@{ offset_x_mm = 0.0; offset_y_mm = 0.0; calibrated = $true } } }
+Write-TestText $calibFile ($oldFrame | ConvertTo-Json -Depth 6)
+Tip-Route @{ nozzle = "1"; x = "300"; y = "50" }
+$rFrame = Tip-Refusal
+Check ($null -ne $rFrame -and $rFrame.code -eq "calibration_frame") "(25) a nozzle-calibration.json still in the old top-camera frame is refused: calibration_frame"
+Reset-Fixture
+$noTop = [ordered]@{ version = 1; offset_frame = 'nozzle_1'; nozzles = [ordered]@{ '1' = [ordered]@{ offset_x_mm = 0.0; offset_y_mm = 0.0; calibrated = $true } } }
+Write-TestText $calibFile ($noTop | ConvertTo-Json -Depth 6)
+Tip-Route @{ nozzle = "1"; x = "300"; y = "50" }
+$rNoTop = Tip-Refusal
+Check ($null -ne $rNoTop -and $rNoTop.code -eq "top_link_missing") "(25) a calibration with no top_link is refused: top_link_missing"
+Reset-Fixture
+# top_link and an offset are read as numbers only, and within 1000 mm: text, and a value past the bound, are the missing case, never a position.
+$strTop = [ordered]@{ version = 1; offset_frame = 'nozzle_1'; top_link = [ordered]@{ x_mm = "5"; y_mm = 5.0 }; nozzles = [ordered]@{ '1' = [ordered]@{ offset_x_mm = 0.0; offset_y_mm = 0.0; calibrated = $true } } }
+Write-TestText $calibFile ($strTop | ConvertTo-Json -Depth 6)
+Tip-Route @{ nozzle = "1"; x = "300"; y = "50" }
+$rStrTop = Tip-Refusal
+Check ($null -ne $rStrTop -and $rStrTop.code -eq "top_link_missing" -and $script:sent.ok -eq $false) "(25) a top_link whose x_mm is text ('5') is refused: top_link_missing, not read as 5 mm"
+$bigTop = [ordered]@{ version = 1; offset_frame = 'nozzle_1'; top_link = [ordered]@{ x_mm = 5000.0; y_mm = 5.0 }; nozzles = [ordered]@{ '1' = [ordered]@{ offset_x_mm = 0.0; offset_y_mm = 0.0; calibrated = $true } } }
+Write-TestText $calibFile ($bigTop | ConvertTo-Json -Depth 6)
+Tip-Route @{ nozzle = "1"; x = "300"; y = "50" }
+$rBigTop = Tip-Refusal
+Check ($null -ne $rBigTop -and $rBigTop.code -eq "top_link_missing") "(25) a top_link of 5000 mm (past the 1000 mm bound) is refused: top_link_missing"
+Reset-Fixture
+$strOff = [ordered]@{ version = 1; offset_frame = 'nozzle_1'; top_link = [ordered]@{ x_mm = 10.0; y_mm = 5.0 }; nozzles = [ordered]@{ '1' = [ordered]@{ offset_x_mm = 0.0; offset_y_mm = 0.0; calibrated = $true }; '2' = [ordered]@{ offset_x_mm = "1.5"; offset_y_mm = -2.0; calibrated = $true } } }
+Write-TestText $calibFile ($strOff | ConvertTo-Json -Depth 6)
+Tip-Route @{ nozzle = "2"; x = "300"; y = "50" }
+$rStrOff = Tip-Refusal
+Check ($null -ne $rStrOff -and $rStrOff.code -eq "offset_missing") "(25) nozzle 2 whose offset_x_mm is text ('1.5') is refused: offset_missing, not read as 1.5 mm"
+$bigOff = [ordered]@{ version = 1; offset_frame = 'nozzle_1'; top_link = [ordered]@{ x_mm = 10.0; y_mm = 5.0 }; nozzles = [ordered]@{ '1' = [ordered]@{ offset_x_mm = 0.0; offset_y_mm = 0.0; calibrated = $true }; '2' = [ordered]@{ offset_x_mm = 1.5; offset_y_mm = -2000.0; calibrated = $true } } }
+Write-TestText $calibFile ($bigOff | ConvertTo-Json -Depth 6)
+Tip-Route @{ nozzle = "2"; x = "300"; y = "50" }
+$rBigOff = Tip-Refusal
+Check ($null -ne $rBigOff -and $rBigOff.code -eq "offset_missing") "(25) nozzle 2 with an offset of -2000 mm (past the 1000 mm bound) is refused: offset_missing"
+Reset-Fixture
+$noOff = [ordered]@{ version = 1; offset_frame = 'nozzle_1'; top_link = [ordered]@{ x_mm = 10.0; y_mm = 5.0 }; nozzles = [ordered]@{ '1' = [ordered]@{ offset_x_mm = 0.0; offset_y_mm = 0.0; calibrated = $true } } }
+Write-TestText $calibFile ($noOff | ConvertTo-Json -Depth 6)
+Tip-Route @{ nozzle = "2"; x = "300"; y = "50" }
+$rNoOff = Tip-Refusal
+Check ($null -ne $rNoOff -and $rNoOff.code -eq "offset_missing") "(25) nozzle 2 with no offset in the file is refused: offset_missing"
+Tip-Route @{ nozzle = "1"; x = "300"; y = "50" }
+Check ($null -eq (Tip-Refusal) -and $null -ne $script:sent -and $script:sent.ok -eq $true) "(25) ... while nozzle 1, which has its offset, is answered from the same file"
+Reset-Fixture
+Write-TestText $calibFile '{ torn'
+$tornBytes = Read-TestBytes $calibFile
+Tip-Route @{ nozzle = "1"; x = "300"; y = "50" }
+$rTorn = Tip-Refusal
+Check ($null -ne $rTorn -and $rTorn.code -eq "calibration_unreadable" -and (Same-Bytes $tornBytes (Read-TestBytes $calibFile)) -and -not (Test-Path -LiteralPath ($calibFile + ".bak")) -and (Count-Tmp) -eq 0) "(25) a torn nozzle-calibration.json is refused: calibration_unreadable, and the file is byte for byte as it was, with no copy or temp file made"
+Reset-Fixture
+Write-TestText $feedersFile '{"version": 1, "feeders": 5}'
+$feedersBytes = Read-TestBytes $feedersFile
+Tip-Route @{ nozzle = "1"; id = "3" }
+$rFeeders = Tip-Refusal
+Check ($null -ne $rFeeders -and $rFeeders.code -eq "feeders_file" -and (Same-Bytes $feedersBytes (Read-TestBytes $feedersFile)) -and (Count-Tmp) -eq 0) "(25) a feeders.json that is not read refuses a pocket preview: feeders_file, and the file is byte for byte as it was"
+# (g) a POST falls through: the preview is a GET
+Reset-Fixture
+Invoke-CycleRoute "/api/nozzle/tip-preview" "POST" @{ nozzle = "1"; x = "300"; y = "50" }
+Check ($null -eq $script:sent -and $null -eq $script:refusal) "(25) POST /api/nozzle/tip-preview falls through: the preview is a GET"
+# (h) nothing moved, nothing was sent to a controller, nothing was written: the snapshot of the whole batch, from a fixture with a taught pocket
+Reset-Fixture
+Set-Gantry 300.0 50.0
+[void](Invoke-FeederTeach "3")
+$tipBatchStart = Tip-Snapshot
+Tip-Route @{ nozzle = "1"; id = "3" }
+Tip-Route @{ nozzle = "2"; id = "3" }
+Tip-Route @{ nozzle = "1"; x = "700"; y = "50" }
+Tip-Route @{ nozzle = "1"; x = "310"; y = "55" }
+Tip-Route @{ nozzle = "1"; id = "3"; x = "1"; y = "1" }
+Tip-Route @{ nozzle = "9"; x = "1"; y = "1" }
+Tip-Route @{ nozzle = "1"; id = "4" }
+Check (Tip-Unchanged $tipBatchStart (Tip-Snapshot)) "(25) a batch of seven previews (answered, refused and soft-limit) moved no gantry, synchronised nothing, read and sent nothing to the ZMC, journalled nothing, set no last message, and left feeders.json, cycle.json, nozzle-calibration.json and machine-state.json byte for byte"
+Check ($script:moveCalls.Count -eq 0 -and $script:syncs -eq 0) "(25) ... and no Start-GantryMoveTo or Sync-Hardware-State was called"
+# (i) the route's own text: the route and its function name no gate that moves, writes or syncs, and carry the residuals of the step
+$tipFn = [regex]::Match($secFnText, '(?s)function Invoke-TipPreview.*?\r?\n\}').Value
+$tipRoute = [regex]::Match($src, '(?s)# GET /api/nozzle/tip-preview.*?if \(\$urlPath -eq "/api/nozzle/tip-preview".*?\n            \}\n').Value
+$motionWords = @('Sync-Hardware-State', 'Start-GantryMoveTo', 'Invoke-NozzleGo', 'Invoke-FeederVisit', 'Invoke-FeederTeach', 'Invoke-BoardTouch', 'Move-NozzleZ', 'Zmc-Exec', 'Read-ZmcInteger', 'Get-GantryPositionMm', 'Write-JsonAtomic', 'Save-CycleFile', 'Write-Journal', 'Set-Content', 'Out-File')
+# The route's comment says what it does NOT call ("No Sync-Hardware-State ..."), so the scan reads its code lines only.
+$tipRouteCode = (($tipRoute -split "`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+$hitsFn = @($motionWords | Where-Object { $tipFn -match [regex]::Escape($_) })
+$hitsRoute = @($motionWords | Where-Object { $tipRouteCode -match [regex]::Escape($_) })
+Check ($tipFn.Length -gt 500 -and $hitsFn.Count -eq 0) ("(25) Invoke-TipPreview names none of the calls that move, read the ZMC or write (found: " + ($hitsFn -join ", ") + ")")
+Check ($tipFn -notmatch 'machineState\.last\s*=') "(25) Invoke-TipPreview sets no last message (the server's machineState.last is a display of the run, and a read leaves it as it was)"
+Check ($tipRoute.Length -gt 200 -and $hitsRoute.Count -eq 0 -and $tipRouteCode -notmatch 'Send-Refusal' -and $tipRouteCode -notmatch 'machineState' `
+    -and $tipRouteCode -match 'Send-Json @\{ ok = \$false; error = \[string\]\$cr\.text; code = \[string\]\$cr\.code' -and $tipRouteCode -match 'Send-Json \$cr\.preview') `
+    ("(25) the route answers a refusal itself, as the answer (ok false, the text and the code), not through Send-Refusal, and sets no machine state; it names none of the calls that move, read the ZMC or write (found: " + ($hitsRoute -join ", ") + ")")
+Check ($tipRoute -match 'Residuals, restated' -and $tipRoute -match 'E-stop is single-channel') "(25) the route's comment restates the residuals, as its neighbours do"
+Check ($tipFn -match 'motion = \$false' -and $tipFn -match 'written = \$false') "(25) the answer says motion false and written false, as values"
 
 # =====================================================================================================================
 # Clean up, and the verdict

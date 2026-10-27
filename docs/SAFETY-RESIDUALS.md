@@ -4859,3 +4859,56 @@ A review of the step-21 entry above (two lenses, one blocking finding, three sho
 **Why this is logged as a rewrite.** CLAUDE.md allows a ⚠ note to be rewritten only for a confirmed hardware change. None of these edits is one: they correct claims the code does not support, and none removes a residual. They are logged here first so the owner can reject any of them.
 
 **Open for hamed:** keep or roll back the 16.4 px/mm bridge; keep the automatic offset and focus write on accept, or require a second confirm; re-run the nozzle-axes card with nozzle 1 measured.
+
+## 2026-10-24 — a nozzle can now be sent over a feeder's pocket or a board point (`/api/nozzle/go-feeder`, `/api/nozzle/go-tip`)
+
+A new motion path: the gantry moves so that nozzle n's **tip** is over feeder f's taught pocket, or over a gantry-frame point of the board. The target is the point less nozzle n's place over the top camera (`top_link` plus its offset), and the move goes through `Start-GantryMoveTo`, so every check of a gantry move applies: ARM, STOP, the soft limits, and the nozzle travel check (a nozzle believed down refuses any move longer than `travel_jog_mm`). Nothing raises or lowers a nozzle, and nothing is written.
+
+⚠ **Residuals, unchanged and not softened:** the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in this host); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief. A tip over a pocket or a board point rests on the calibration's `top_link` and the nozzle's offset: a wrong offset puts the tip wrong by the same amount, and nothing senses the pocket. Not yet run on the machine.
+
+## 2026-10-26 — the physical STOP cuts the power of the ZMC and the drives, so the ZMC restarts and loses its position (owner, at the machine)
+
+Observed during the planned STOP test: the owner pressed the physical STOP button about a second after a 200 mm Y move began. The gantry stopped about 58 mm from the start. The ZMC then answered nothing: its position counters read 0 (`?DPOS` 0, 0, 0), `LINK_AXIS(2)` was -1, `UNITS(1)` was 302.8 (the factory value set by the factory's autorun MAIN.BAS), and the server recorded "ZMC stopped answering - machine disarmed, datum cleared". The owner confirms that the physical STOP cuts the power of the controller and the drives.
+
+So the "ZMC stopped answering" message and the restart were the STOP itself, not a spontaneous reboot. An earlier note in this file, and the suspicion of a supply dip, was wrong about the cause for this event; an unexplained reboot elsewhere has not been ruled out.
+
+Consequences:
+- After a physical STOP the controller's position is lost: a datum must be taken again before any move, and the ZMC runs its factory program until the server arms it (arming stops task 0 and sets UNITS to 1).
+- The physical STOP is an unbraked power cut, not a controlled deceleration. Its stopping distance is not the software STOP's (RAPIDSTOP), and it is not measured yet: the 58 mm of this test includes the owner's reaction time, so it does not give the distance.
+- The software STOP keeps the power. The stop-distance test must be done with the software STOP, and the physical STOP is a separate test.
+
+⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing.
+
+## 2026-10-26 — the Reset's stop values are set to the park point (X 112.33, Y 132.4 from home), so Reset lands on the park (owner's measurement, 132.4 is the exact park)
+
+`machine-state.json` `homing`: `x_stop_from_home_mm` 113.33 to 112.33 and `y_stop_from_home_mm` 135 to 132.4. Reset stops the gantry at these distances from the home switches, so it now lands on X 567.67, Y 132.4, the saved park. Before, Reset stopped at X 566.67, Y 135, and the park button (saved as X 567.67, Y 132.4 by the park set-here button) went 1 mm in X and 2.6 mm in Y away from where Reset stopped.
+
+⚠ The Reset's stopping point is a belief about where the gantry stopped from the switches; nothing senses the stop. The 1 mm and 2.6 mm differences come from the owner's measurement, not a sensor. Racking (Y1 against Y2, 4.1 mm in the test of 2026-10-26) remains undetected. The E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in this host).
+
+## 2026-10-26 (later) — the park and the Reset's stop values are set to X 567.6, Y 131 (the owner's measurement, which replaces 132.4 of the earlier entry)
+
+`machine-state.json`: `park_x_mm` 567.67 to 567.6, `park_y_mm` 132.4 to 131; `homing.x_stop_from_home_mm` 112.33 to 112.4 (= 680 − 567.6), `homing.y_stop_from_home_mm` 132.4 to 131. Reset now stops on the park. The park's own position is the owner's measurement with a tape, not a sensor. Residuals as in the entry above, unchanged: racking (Y1 against Y2) undetected; the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or drive-enforced travel limit.
+
+## 2026-10-26 (reverted) — the park and the Reset's stop values are back to X 567.67, Y 132.4 (the owner's word: exact), replacing the 567.6 / 131 of the entry above
+
+`machine-state.json`: `park_x_mm` 567.6 to 567.67, `park_y_mm` 131 to 132.4; `homing.x_stop_from_home_mm` 112.4 to 112.33 (= 680 − 567.67), `homing.y_stop_from_home_mm` 131 to 132.4. Reset stops on the park. The values are the owner's measurement, not a sensor; residuals as in the entries above.
+
+## 2026-10-26 (two steps) — Reset now stops at its sensor point (X 566.67, Y 135) and then goes on to the saved park (X 567.67, Y 132.4)
+
+`machine-state.json` `homing`: `x_stop_from_home_mm` 112.33 back to 113.33 and `y_stop_from_home_mm` 132.4 back to 135, so the sensor stop is the vendor's 566.67 / 135 again. The page's Reset now sends `/api/park` after a clean reset (the park's own checks apply: ARM, STOP, soft limits, nozzle travel check). The park move is a second gantry motion after homing, with the park as the owner measured it (567.67 / 132.4). Refused if the reset did not finish cleanly. Residuals as in the entries above: racking (Y1 against Y2) undetected; no controller- or drive-enforced travel limit; the E-stop single-channel and needs a person.
+
+## 2026-10-26 (park) — the saved park is X 567.6, Y 131.9 (the owner's measurement); Reset still stops on its sensor point (X 566.67, Y 135) first
+
+`machine-state.json` `gantry`: `park_x_mm` 567.67 to 567.6, `park_y_mm` 132.4 to 131.9. The `homing` stop values stay at 113.33 and 135, so Reset goes to the sensor point and then to the park, as in the entry above. The park is the owner's measurement, not a sensor; residuals as in the entries above.
+
+## 2026-10-26 (final park) — the saved park is X 567.7, Y 132.6 (the owner's measurement); Reset still stops on its sensor point (X 566.67, Y 135) and goes on to the park
+
+`machine-state.json` `gantry`: `park_x_mm` 567.6 to 567.7, `park_y_mm` 131.9 to 132.6. The `homing` stop values stay at 113.33 and 135. The owner's measurement; not a sensor. Residuals as in the entries above: racking (Y1 against Y2; 4.1 mm in the counters of the software-STOP test, not confirmed by a 100 mm tape check, which showed both sides equal); no controller- or drive-enforced travel limit; the E-stop is single-channel and needs a person; the physical STOP cuts the controller's power and loses the position.
+
+## 2026-10-26 (park default) — Reset's two moves: the sensor point first, then the park X 567.7, Y 132.6 (the owner's choice)
+
+Owner decision, on the decision card in the thread (03:15 UTC): Reset goes first to the sensor-stop point in the code (X 566.67, Y 135, from `homing.x_stop_from_home_mm` and `y_stop_from_home_mm`), and then, through the page's `/api/park`, to the park X 567.7, Y 132.6. This is the sequence the code already had; the choice confirms it.
+
+The code default for the park (`gantry.park_x_mm`, `park_y_mm`) is now 567.7 and 132.6, replacing 557.0 and 118.1. The default is used only when `machine-state.json` has no park; a park in the file still wins, and a disagreement between the two is still shown and not decided by the report (`/api/cycle/data`). This changes the destination of the second move only where the file has no park. It is not a hardware change.
+
+Residuals, unchanged by this entry: the Reset's second move is not sent after a head reset that reported a problem, so the gantry then stays on the sensor point, not the park; the sensor point (566.67) depends on the 680 mm stroke, which is not measured; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the E-stop is single-channel and needs a person.

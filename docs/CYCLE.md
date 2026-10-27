@@ -29,6 +29,7 @@ consistent. It is not a plan known to put a part where it should go.**
 | the production card | `webui/index.html`, `#prdCard` (Runner tab, between `// === RUN BEGIN ===` and `// === RUN END ===`) (step 19) | start, pause, resume, end this run and the progress; a STOP button beside them |
 | the placement ledger and the stop recovery | `cycle.ps1`, `Resume-StoppedRun`, `Set-RunNozzlesEmpty`, `Resolve-RunHeldReleased` (step 21) | what a production run placed, held and let go is kept in the checkpoint; a stopped or interrupted run is taken up again by `POST /api/run/resume` and carries every held part to the reject station first, so no part is placed twice and none is dropped from the books |
 | the production record | `cycle.ps1`, `Write-RunProductionRecord`, and the server's `Add-ProductionRecord` (step 21) | a run that completes adds one record to `production-log.jsonl` (kind `production`, or `route_test` for air and `pick_to_reject`); the page posts nothing for a server run |
+| the tip preview | `webui-server.ps1`, `Invoke-TipPreview` and `GET /api/nozzle/tip-preview`; the page's feeders card (`#tpvCard`) and the placement panel's button (`#tpvPlaceBtn`) | where a nozzle's tip would land over a taught pocket or a point, and the gantry target that needs: a read that moves nothing and writes nothing (`docs/CYCLE-DATA.md`, the routes) |
 | the shared test loader | `scripts/lib/load_server.ps1` | AST-extracts the top-level functions and named state of `webui-server.ps1` and `cycle.ps1` for new tests |
 
 **A run is started by one route and nothing else.** Step 18 added the executor (below) and `Start-Run`; step 19 added the run routes, so
@@ -881,7 +882,7 @@ is not left going behind an error nobody sees. A refusal is HTTP 200 with `error
 `running` or `pausing`, every request under `/api` that is not on the list is answered `run_busy` ("Busy: a run is in progress - pause or stop it
 first") and does nothing. The list: `/api/stop`; `/api/arm` unless it arms (`on=1`; a disarm is a stop and is never held back); `/api/status`;
 everything under `/api/run/`; and the read-only reads `/api/job/load`, `/api/production/stats`, `/api/calibration/get`, `/api/feeders`,
-`/api/cycle/data`, `/api/head/z-log` and `/api/machine`. Anything not under `/api` (the page, its files) is let through. The test is by path and by
+`/api/cycle/data`, `/api/head/z-log`, `/api/machine` and `/api/nozzle/tip-preview` (a GET route: the gate does not check the verb, so a POST to it is let through and answered not found, which moves nothing). Anything not under `/api` (the page, its files) is let through. The test is by path and by
 nothing else, ignoring case, and the verb does not matter (the page POSTs some of the read-only routes, which answer the same to either). **The routes
 ignore the case of a path, so every test of "is this under `/api`" does too** (`Test-IsApiPath`, an ordinal-ignore-case prefix test, used by the busy gate,
 the origin check and the request queue's read-only test): a PowerShell `-eq` on strings is case-insensitive and `String.StartsWith(string)` is not,

@@ -787,12 +787,14 @@ class CameraWorker(threading.Thread):
         fps_count = 0
         last_time = time.time()
         tip_tick, tip_seen = 0, None
+        last_ok = time.time()
 
         while self.running:
             if cam_settings[self.cam_key]["dirty"]:
                 apply_sdk_settings(cam, self.cam_key)
             ret = cam.MV_CC_GetOneFrameTimeout(data_buf, len(data_buf), frame_info, 1000)
             if ret == 0:
+                last_ok = time.time()
                 w = frame_info.nWidth
                 h = frame_info.nHeight
                 
@@ -956,6 +958,14 @@ class CameraWorker(threading.Thread):
                     last_time = now
             else:
                 time.sleep(0.01)
+                # A USB3 camera can stall with the handle still open: every grab then times out and
+                # the preview freezes on the last image forever (machine PC, 2026-10-23, twice in
+                # minutes). No frame for 3 s -> leave, so capture_loop's finally releases the device
+                # and the next pass opens it again.
+                if time.time() - last_ok > 3.0:
+                    print(f"[{self.cam_key.upper()} CAMERA] no frame for 3 s (SDK code {ret:#x}) - reconnecting")
+                    camera_state[self.cam_key]["online"] = False
+                    return
         # The camera is stopped, closed and released by capture_loop's finally.
 
 

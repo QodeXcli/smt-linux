@@ -638,6 +638,10 @@ mod tests {
             pick_at(1, 3, "0402", 300.0, 200.0),
             pick_at(2, 76, "0402", 300.0, 200.0),
             pick_at(3, 20, "0402", 300.0, 200.0),
+            // The two sides of the machine carry the same limits: 44 is the twin of 4 on the
+            // other side, 36 the twin of 76.
+            pick_at(4, 44, "0402", 300.0, 200.0),
+            pick_at(5, 36, "0402", 300.0, 200.0),
         ]));
         let at = |n: i64| map.feeders.iter().find(|f| f.feeder == n).expect("feeder");
         assert_eq!(at(3).eligible, (1..=7).map(HeadId).collect::<Vec<_>>());
@@ -647,7 +651,12 @@ mod tests {
             at(3).unreachable.as_slice(),
             [(HeadId(8), ReachRefusal::Declared { geometry: GeometryVerdict::Disagrees, .. })]
         ));
-        assert_eq!(map.unreachable_report(), vec!["head 1: feeders 76", "head 8: feeders 3"]);
+        assert_eq!(at(44).eligible, (1..=7).map(HeadId).collect::<Vec<_>>());
+        assert_eq!(at(36).eligible, (2..=8).map(HeadId).collect::<Vec<_>>());
+        assert_eq!(
+            map.unreachable_report(),
+            vec!["head 1: feeders 36, 76", "head 8: feeders 3, 44"]
+        );
         assert!(at(3).describe().contains("heads 8 cannot reach it"), "{}", at(3).describe());
         // Without the declarations the same bank loses nothing.
         let plain =

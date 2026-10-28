@@ -30,12 +30,13 @@
 //!
 //! # What the owner declared, and why it outranks the arithmetic
 //!
-//! The owner (2026-10-28) states two physical facts about the head and the feeder bank:
-//! nozzle 8 cannot reach feeders 1 to 6, and from the other end nozzle 1 cannot reach
-//! feeders 74 to 80. The machine has feeders on two sides, 40 on each and 80 in all, numbered
-//! 1 to 80 with one pocket each (owner, 2026-10-28); the arithmetic is per pocket, so it
-//! finds the ends of both sides from the taught pockets, and only these two ranges are
-//! declared. They are held as [`DeclaredReach`] ([`DeclaredReach::owner_2026_10_28`]
+//! The owner (2026-10-28) states two physical facts about the head and the feeder banks:
+//! nozzle 8 cannot reach the first six feeders of a side, and from the other end nozzle 1
+//! cannot reach the last seven. The machine has feeders on two sides, 40 on each and 80 in
+//! all: 1 to 40 on one side and 41 to 80 on the other, 41 facing 1 and 80 facing 40, one
+//! pocket each (owner, 2026-10-28). So nozzle 8 cannot reach feeders 1 to 6 and 41 to 46,
+//! and nozzle 1 cannot reach 34 to 40 and 74 to 80. The arithmetic is per pocket and finds
+//! the ends of both sides from the taught pockets; only these four ranges are declared. They are held as [`DeclaredReach`] ([`DeclaredReach::owner_2026_10_28`]
 //! is the list) and attached to a frame with [`ReachFrame::with_declared`], or by building
 //! it with [`ReachFrame::for_this_machine`]. A declared pair is refused **whatever the
 //! arithmetic says** — also when it cannot say anything (no pocket taught, no offset) and
@@ -273,8 +274,14 @@ impl DeclaredReach {
         self.head == head && (self.first_feeder..=self.last_feeder).contains(&feeder)
     }
 
-    /// What the owner declared on 2026-10-28: nozzle 8 cannot reach feeders 1 to 6, and
-    /// nozzle 1 cannot reach feeders 74 to 80.
+    /// What the owner declared on 2026-10-28: on **each** of the machine's two sides, nozzle 8
+    /// cannot reach the first six feeders and nozzle 1 cannot reach the last seven.
+    ///
+    /// The feeders stand on two sides, numbered 1 to 40 on one and 41 to 80 on the other,
+    /// 41 facing 1 and 80 facing 40, so both sides run the same way along X and the same
+    /// limits hold on each: nozzle 8 loses 1 to 6 and 41 to 46, nozzle 1 loses 34 to 40 and
+    /// 74 to 80. Each side's range is its own declaration, and a test holds the two sides
+    /// alike (every declaration has its twin 40 feeders on).
     ///
     /// Mirrors `REACH_DECLARED` in `webui/index.html`; the two are one list in two
     /// languages and a test in each holds it.
@@ -288,6 +295,22 @@ impl DeclaredReach {
                 first_feeder: 1,
                 last_feeder: 6,
                 side: Side::Low,
+                by: by.clone(),
+                on: on.clone(),
+            },
+            DeclaredReach {
+                head: HeadId(8),
+                first_feeder: 41,
+                last_feeder: 46,
+                side: Side::Low,
+                by: by.clone(),
+                on: on.clone(),
+            },
+            DeclaredReach {
+                head: HeadId(1),
+                first_feeder: 34,
+                last_feeder: 40,
+                side: Side::High,
                 by: by.clone(),
                 on: on.clone(),
             },
@@ -937,22 +960,60 @@ mod tests {
     }
 
     #[test]
-    fn the_owners_declarations_are_two_and_exact_on_their_edges() {
+    fn the_owners_declarations_are_four_and_exact_on_their_edges() {
         let d = DeclaredReach::owner_2026_10_28();
-        assert_eq!(d.len(), 2);
+        assert_eq!(d.len(), 4);
         let cover = |h: u8, f: i64| d.iter().any(|x| x.covers(HeadId(h), f));
-        // Nozzle 8: feeders 1 to 6 and not 0 or 7.
-        assert!(cover(8, 1) && cover(8, 6));
-        assert!(!cover(8, 0) && !cover(8, 7));
-        // Nozzle 1: feeders 74 to 80 and not 73 or 81.
-        assert!(cover(1, 74) && cover(1, 80));
-        assert!(!cover(1, 73) && !cover(1, 81));
-        // Nobody else, and not the other end.
-        assert!(!cover(7, 3) && !cover(2, 76) && !cover(8, 76) && !cover(1, 3));
+        // Nozzle 8: feeders 1 to 6 and 41 to 46, and not the feeder either side of a range.
+        assert!(cover(8, 1) && cover(8, 6) && cover(8, 41) && cover(8, 46));
+        assert!(!cover(8, 0) && !cover(8, 7) && !cover(8, 40) && !cover(8, 47));
+        // Nozzle 1: feeders 34 to 40 and 74 to 80, and not the feeder either side of a range.
+        assert!(cover(1, 34) && cover(1, 40) && cover(1, 74) && cover(1, 80));
+        assert!(!cover(1, 33) && !cover(1, 41) && !cover(1, 73) && !cover(1, 81));
+        // Nobody else, and not the other end of either side.
+        assert!(!cover(7, 3) && !cover(2, 76) && !cover(2, 36) && !cover(2, 43));
+        assert!(!cover(8, 76) && !cover(8, 36) && !cover(1, 3) && !cover(1, 43));
         assert!(d.iter().all(|x| x.by == "the owner" && x.on == "2026-10-28"));
-        // Nozzle 8 loses the low-X end of the bank, nozzle 1 the high-X end.
-        let side = |h: u8| d.iter().find(|x| x.head == HeadId(h)).map(|x| x.side);
-        assert_eq!((side(8), side(1)), (Some(Side::Low), Some(Side::High)));
+        // Nozzle 8 loses the low-X end of each side, nozzle 1 the high-X end of each.
+        for x in &d {
+            let want = if x.head == HeadId(8) { Side::Low } else { Side::High };
+            assert_eq!(x.side, want, "{x:?}");
+        }
+    }
+
+    #[test]
+    fn the_two_sides_are_declared_alike() {
+        // The feeders stand 1 to 40 on one side and 41 to 80 on the other, 41 facing 1 and 80
+        // facing 40, so both sides run the same way along X and the same limits hold on each
+        // (owner, 2026-10-28): every declaration on the first side has its twin 40 feeders on.
+        let d = DeclaredReach::owner_2026_10_28();
+        let first_side: Vec<&DeclaredReach> = d.iter().filter(|x| x.last_feeder <= 40).collect();
+        let second_side: Vec<&DeclaredReach> = d.iter().filter(|x| x.first_feeder >= 41).collect();
+        assert_eq!(first_side.len(), 2);
+        assert_eq!(
+            first_side.len() + second_side.len(),
+            d.len(),
+            "no range may straddle the sides"
+        );
+        for x in &first_side {
+            assert!(
+                second_side.iter().any(|y| y.head == x.head
+                    && y.side == x.side
+                    && y.first_feeder == x.first_feeder + 40
+                    && y.last_feeder == x.last_feeder + 40),
+                "{x:?} has no twin on the other side"
+            );
+        }
+        // And the other way round: nothing on the second side stands alone.
+        for y in &second_side {
+            assert!(
+                first_side.iter().any(|x| y.head == x.head
+                    && y.side == x.side
+                    && y.first_feeder == x.first_feeder + 40
+                    && y.last_feeder == x.last_feeder + 40),
+                "{y:?} has no twin on the first side"
+            );
+        }
     }
 
     #[test]
@@ -1036,8 +1097,8 @@ mod tests {
         let heads: Vec<HeadId> = (1..=8).map(HeadId).collect();
         let lost = declared_frame().unreachable_by_head(&heads, &mid_bank());
         assert_eq!(lost.len(), 2, "{lost:?}");
-        assert_eq!(ranges_text(lost.get(&HeadId(8)).expect("nozzle 8")), "1-6");
-        assert_eq!(ranges_text(lost.get(&HeadId(1)).expect("nozzle 1")), "74-80");
+        assert_eq!(ranges_text(lost.get(&HeadId(8)).expect("nozzle 8")), "1-6, 41-46");
+        assert_eq!(ranges_text(lost.get(&HeadId(1)).expect("nozzle 1")), "34-40, 74-80");
         // The same bank without declarations loses nothing: it is the declarations that
         // did it, not the arithmetic.
         assert!(frame().unreachable_by_head(&heads, &mid_bank()).is_empty());
@@ -1088,6 +1149,13 @@ mod tests {
         // Where the arithmetic reaches the pair is a disagreement.
         assert_eq!(verdict(8, 3, 300.0, 200.0), GeometryVerdict::Disagrees);
         assert_eq!(verdict(1, 76, 300.0, 200.0), GeometryVerdict::Disagrees);
+        // The other side of the machine (41 to 80) is judged the same way, end for end.
+        assert_eq!(verdict(8, 41, 100.0, 200.0), GeometryVerdict::Agrees);
+        assert_eq!(verdict(8, 46, 900.0, 200.0), GeometryVerdict::OtherReason);
+        assert_eq!(verdict(8, 44, 300.0, 200.0), GeometryVerdict::Disagrees);
+        assert_eq!(verdict(1, 34, 690.0, 200.0), GeometryVerdict::Agrees);
+        assert_eq!(verdict(1, 40, 20.0, 200.0), GeometryVerdict::OtherReason);
+        assert_eq!(verdict(1, 37, 300.0, 200.0), GeometryVerdict::Disagrees);
     }
 
     #[test]
@@ -1131,16 +1199,15 @@ mod tests {
     #[test]
     fn slots_follow_the_declarations_by_slot_number() {
         let f = declared_frame();
+        let ids = [1, 6, 7, 33, 34, 40, 41, 46, 47, 73, 74, 80];
         let slots: Vec<Slot> =
-            [1, 6, 7, 73, 74, 80].iter().map(|&id| Slot { id, x_mm: 300.0, y_mm: 200.0 }).collect();
-        // Nozzle 8 alone cannot use slots 1 and 6; nozzle 1 alone cannot use 74 and 80.
-        assert_eq!(f.slots_reachable_by(&slots, &[HeadId(8)]), vec![7, 73, 74, 80]);
-        assert_eq!(f.slots_reachable_by(&slots, &[HeadId(1)]), vec![1, 6, 7, 73]);
+            ids.iter().map(|&id| Slot { id, x_mm: 300.0, y_mm: 200.0 }).collect();
+        // Nozzle 8 alone cannot use slots 1, 6, 41 and 46; nozzle 1 alone cannot use 34, 40,
+        // 74 and 80: the same limits on both sides of the machine.
+        assert_eq!(f.slots_reachable_by(&slots, &[HeadId(8)]), vec![7, 33, 34, 40, 47, 73, 74, 80]);
+        assert_eq!(f.slots_reachable_by(&slots, &[HeadId(1)]), vec![1, 6, 7, 33, 41, 46, 47, 73]);
         // Either of the two reaches every slot between them.
-        assert_eq!(
-            f.slots_reachable_by(&slots, &[HeadId(1), HeadId(8)]),
-            vec![1, 6, 7, 73, 74, 80]
-        );
+        assert_eq!(f.slots_reachable_by(&slots, &[HeadId(1), HeadId(8)]), ids.to_vec());
     }
 
     #[test]

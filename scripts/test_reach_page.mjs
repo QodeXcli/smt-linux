@@ -15,7 +15,8 @@
 // the old frame) is shown as «؟» and is not refused; an assignment that makes an unreachable pair is refused as a whole, with a fresh
 // read first and nothing changed, for the nozzle, for the feeder, for a group and for the manual form; clearing is never refused.
 //
-// And the owner's declared physical facts (nozzle 8 cannot reach feeders 1 to 6, nozzle 1 cannot reach 74 to 80, 2026-10-28): they are
+// And the owner's declared physical facts (the feeders stand 1 to 40 on one side and 41 to 80 on the other, 41 facing 1 and 80 facing 40; on each side
+// nozzle 8 cannot reach the first six and nozzle 1 the last seven, i.e. 1 to 6 and 41 to 46, 34 to 40 and 74 to 80, 2026-10-28): they are
 // refused whatever the arithmetic says (before any read, with nothing readable, with the geometry agreeing, disagreeing, partly agreeing,
 // refusing for another reason or unable to tell, with the pocket not taught), on their exact edges and not beside them; the card says for
 // each whether the arithmetic agrees (it falls off the very end of the X travel the declaration describes), and the Rust planner's list
@@ -206,13 +207,15 @@ const calOf = (over = {}) => {
   return Object.assign(c, over);
 };
 const rec = (x, y, datum = 'D1') => ({ x_mm: x, y_mm: y, datum_id: datum });
-// Feeders 1 to 6 sit at x 100 (nozzles 5 to 8 cannot get over them), 74 to 80 at x 690 (nozzle 1 cannot), 10 exactly on the limit for
-// nozzle 5, 40 and 41 are not taught, feeder 2 was taught under another datum.
+// Two sides, 1 to 40 and 41 to 80, alike along X (41 faces 1, 80 faces 40): on each side the first six feeders sit at x 100 (nozzles 5 to 8 cannot
+// get over them) and the last seven at x 690 (nozzle 1 cannot), feeder 10 is exactly on the limit for nozzle 5, 22 and 62 are not taught, and
+// feeder 2 was taught under another datum.
 function feedersOf() {
   const m = {};
   for (let f = 1; f <= 80; f++) {
-    if (f === 40 || f === 41) continue;
-    m[String(f)] = f <= 6 ? rec(100, 200, f === 2 ? 'D0' : 'D1') : f === 10 ? rec(116.7, 200) : f >= 74 ? rec(690, 200) : rec(300, 200);
+    if (f === 22 || f === 62) continue;
+    const own = f <= 40 ? f : f - 40;   // the number on its own side
+    m[String(f)] = own <= 6 ? rec(100, 200, f === 2 ? 'D0' : 'D1') : f === 10 ? rec(116.7, 200) : own >= 34 ? rec(690, 200) : rec(300, 200);
   }
   return m;
 }
@@ -314,27 +317,29 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
   const rq = reads(h, from);
   report('opening the card reads GET /api/calibration/get and GET /api/cycle/data, once each, and sends no POST', rq.length === 2 && rq.every(r => r.method === 'GET') && h.requests.slice(from).filter(r => r.method === 'POST' && r.path !== '/api/status').length === 0, rq.map(r => r.method + ' ' + r.path).join(', '));
   const m = h.page('(() => { const x = reachMatrix(); return { blocked: x.blocked, untaught: x.untaught, taught: x.taught.length, runs: x.runs.filter(r => r.no.length).map(r => [r.from, r.to, r.ok, r.no]) }; })()');
-  report('the two ends of the bank cost different nozzles: nozzle 1 cannot reach feeders 74 to 80, nozzles 5 to 8 cannot reach 1 to 6 (6 to 8 also 10), nozzles 2 to 4 reach every taught feeder',
-    JSON.stringify(m.blocked['1']) === JSON.stringify([74, 75, 76, 77, 78, 79, 80]) && JSON.stringify(m.blocked['5']) === JSON.stringify([1, 2, 3, 4, 5, 6])
-    && JSON.stringify(m.blocked['6']) === JSON.stringify([1, 2, 3, 4, 5, 6, 10]) && JSON.stringify(m.blocked['8']) === JSON.stringify([1, 2, 3, 4, 5, 6, 10])
+  const seq = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+  report('the two ends of each side cost different nozzles: nozzle 1 cannot reach feeders 34 to 40 and 74 to 80, nozzles 5 to 8 cannot reach 1 to 6 and 41 to 46 (6 to 8 also 10), nozzles 2 to 4 reach every taught feeder',
+    JSON.stringify(m.blocked['1']) === JSON.stringify([...seq(34, 40), ...seq(74, 80)]) && JSON.stringify(m.blocked['5']) === JSON.stringify([...seq(1, 6), ...seq(41, 46)])
+    && JSON.stringify(m.blocked['6']) === JSON.stringify([...seq(1, 6), 10, ...seq(41, 46)]) && JSON.stringify(m.blocked['7']) === JSON.stringify([...seq(1, 6), 10, ...seq(41, 46)])
+    && JSON.stringify(m.blocked['8']) === JSON.stringify([...seq(1, 6), 10, ...seq(41, 46)])
     && m.blocked['2'].length === 0 && m.blocked['3'].length === 0 && m.blocked['4'].length === 0, JSON.stringify(m.blocked));
-  report('... 78 feeders are taught (40 and 41 are not), and the runs of feeders with the same answer are 1 to 6, 10 and 74 to 80',
-    m.taught === 78 && JSON.stringify(m.untaught) === JSON.stringify([40, 41]) && JSON.stringify(m.runs) === JSON.stringify([[1, 6, [1, 2, 3, 4], [5, 6, 7, 8]], [10, 10, [1, 2, 3, 4, 5], [6, 7, 8]], [74, 80, [2, 3, 4, 5, 6, 7, 8], [1]]]), JSON.stringify(m.runs));
+  report('... 78 feeders are taught (22 and 62 are not), and the runs of feeders with the same answer are 1 to 6, 10, 34 to 40, 41 to 46 and 74 to 80',
+    m.taught === 78 && JSON.stringify(m.untaught) === JSON.stringify([22, 62]) && JSON.stringify(m.runs) === JSON.stringify([[1, 6, [1, 2, 3, 4], [5, 6, 7, 8]], [10, 10, [1, 2, 3, 4, 5], [6, 7, 8]], [34, 40, [2, 3, 4, 5, 6, 7, 8], [1]], [41, 46, [1, 2, 3, 4], [5, 6, 7, 8]], [74, 80, [2, 3, 4, 5, 6, 7, 8], [1]]]), JSON.stringify(m.runs));
   const out = h.text('reachOut');
-  report('the status line says 78 feeders were checked and 14 lose a nozzle, lists the untaught ones (40 to 41), the unmeasured nozzles (3 to 8) and the feeder taught under another datum (2)',
-    out.includes('۷۸ فیدر آموزش‌داده‌شده بررسی شد') && out.includes('۱۴ فیدر دست‌کم یک نازل را از دست می‌دهد') && out.includes('۴۰ تا ۴۱') && out.includes('اندازه‌گیری‌شده نیست') && out.includes('۳ تا ۸')
+  report('the status line says 78 feeders were checked and 27 lose a nozzle, lists the untaught ones (22 and 62), the unmeasured nozzles (3 to 8) and the feeder taught under another datum (2)',
+    out.includes('۷۸ فیدر آموزش‌داده‌شده بررسی شد') && out.includes('۲۷ فیدر دست‌کم یک نازل را از دست می‌دهد') && out.includes('۲۲، ۶۲') && out.includes('اندازه‌گیری‌شده نیست') && out.includes('۳ تا ۸')
     && out.includes('۱ فیدر زیر دیتوم دیگری') && out.includes(': ۲.'), out);
   report('... in warning colour (unmeasured offsets and a stale datum), and with the rule written out', h.cls('reachOut').includes('tpv-warn') && out.includes('جای گانتری = (جای جیب − top_link) − آفست نازل'), h.cls('reachOut'));
   const nb = h.markup('reachNozzleBody');
   const rowOf = n => (nb.split('</tr>').find(r => r.includes(`<b>N${n} (`)) || '');
   const tx = r => textOf(r.replace(/<\/t[dh]>/g, ' | '));
-  report('the nozzle table: nozzle 1 loses «۷۴ تا ۸۰» (20 mm short, X high, feeder 74); nozzle 8 loses «۱ تا ۶، ۱۰» (84.8 mm short, X low, feeder 1); nozzle 3 loses nothing',
-    tx(rowOf(1)).includes('۷۴ تا ۸۰') && tx(rowOf(1)).includes('۲۰ میلی‌متر (X بالا، فیدر ۷۴)') && tx(rowOf(8)).includes('۱ تا ۶، ۱۰') && tx(rowOf(8)).includes('۸۴٫۸ میلی‌متر (X پایین، فیدر ۱)')
+  report('the nozzle table: nozzle 1 loses «۳۴ تا ۴۰، ۷۴ تا ۸۰» (20 mm short, X high, feeder 34); nozzle 8 loses «۱ تا ۶، ۱۰، ۴۱ تا ۴۶» (84.8 mm short, X low, feeder 1); nozzle 3 loses nothing',
+    tx(rowOf(1)).includes('۳۴ تا ۴۰، ۷۴ تا ۸۰') && tx(rowOf(1)).includes('۲۰ میلی‌متر (X بالا، فیدر ۳۴)') && tx(rowOf(8)).includes('۱ تا ۶، ۱۰، ۴۱ تا ۴۶') && tx(rowOf(8)).includes('۸۴٫۸ میلی‌متر (X پایین، فیدر ۱)')
     && tx(rowOf(3)).includes('هیچ') && tx(rowOf(5)).includes('۱۶٫۷ میلی‌متر'), [tx(rowOf(1)), tx(rowOf(8)), tx(rowOf(3))].join(' // '));
   report('... offsets are shown with their source: nozzles 1 and 2 measured, the others factory', tx(rowOf(1)).includes('اندازه‌گیری‌شده') && tx(rowOf(2)).includes('۲۲٫۲۵ ، ۰') && tx(rowOf(4)).includes('کارخانه'), tx(rowOf(2)));
   const fb = textOf(h.markup('reachFeederBody').replace(/<\/t[dh]>/g, ' | '));
-  report('the feeder table has exactly the three runs, each with who reaches and who does not (F۱ تا F۶: N۱ تا N۴ / N۵ تا N۸; F۱۰; F۷۴ تا F۸۰: N۱ loses)',
-    (h.markup('reachFeederBody').match(/<tr>/g) || []).length === 3 && fb.includes('F۱ تا F۶') && fb.includes('N۱ تا N۴') && fb.includes('N۵ تا N۸') && fb.includes('F۱۰') && fb.includes('N۶ تا N۸') && fb.includes('F۷۴ تا F۸۰') && fb.includes('N۲ تا N۸'), fb);
+  report('the feeder table has exactly the five runs, each with who reaches and who does not (F۱ تا F۶: N۱ تا N۴ / N۵ تا N۸; F۱۰; F۳۴ تا F۴۰: N۱ loses; F۴۱ تا F۴۶: N۵ تا N۸ lose; F۷۴ تا F۸۰: N۱ loses)',
+    (h.markup('reachFeederBody').match(/<tr>/g) || []).length === 5 && fb.includes('F۱ تا F۶') && fb.includes('N۱ تا N۴') && fb.includes('N۵ تا N۸') && fb.includes('F۱۰') && fb.includes('N۶ تا N۸') && fb.includes('F۳۴ تا F۴۰') && fb.includes('F۴۱ تا F۴۶') && fb.includes('F۷۴ تا F۸۰') && fb.includes('N۲ تا N۸'), fb);
   report('the read time is shown', h.text('reachAt').startsWith('آخرین خواندن از سرور:'), h.text('reachAt'));
 }
 
@@ -357,8 +362,10 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
     [5, 6, 7, 8].every(n => /\sdisabled/.test(opt(noz3, n)) && opt(noz3, n).includes('⛔ نمی‌رسد')) && [1, 2, 3, 4].every(n => !/disabled/.test(opt(noz3, n)) && !opt(noz3, n).includes('⛔')), noz3);
   report('... the nozzle already chosen stays selectable and keeps its mark (nozzleOptions(6, 3)), so the table never hides a bad pair', /<option value="6" selected>/.test(h.page('nozzleOptions(6, 3)')) && !/<option value="6"[^>]*disabled/.test(h.page('nozzleOptions(6, 3)')) && h.page('nozzleOptions(6, 3)').includes('N6 (F) ⛔'));
   const fd6 = h.page('feederOptions(null, 6)');
-  report('the feeder list for nozzle 6 disables feeders 1 to 6 and 10 (and 74 to 80 stay open for it), the list for nozzle 1 disables 74 to 80 and not 1',
-    [1, 2, 6, 10].every(f => /\sdisabled/.test(opt(fd6, f))) && ![7, 9, 11, 74, 80].some(f => /disabled/.test(opt(fd6, f))) && /\sdisabled/.test(opt(h.page('feederOptions(null, 1)'), 74)) && !/disabled/.test(opt(h.page('feederOptions(null, 1)'), 1)));
+  const fd1 = h.page('feederOptions(null, 1)');
+  report('the feeder list for nozzle 6 disables feeders 1 to 6, 10 and 41 to 46 (and 34 to 40 and 74 to 80 stay open for it), the list for nozzle 1 disables 34 to 40 and 74 to 80 and neither 1 nor 41',
+    [1, 2, 6, 10, 41, 43, 46].every(f => /\sdisabled/.test(opt(fd6, f))) && ![7, 9, 11, 34, 40, 47, 74, 80].some(f => /disabled/.test(opt(fd6, f)))
+    && [34, 37, 40, 74, 80].every(f => /\sdisabled/.test(opt(fd1, f))) && ![1, 6, 33, 41, 73].some(f => /disabled/.test(opt(fd1, f))));
   report('no nozzle given -> no feeder disabled; no feeder given -> no nozzle disabled', !/disabled/.test(h.page('feederOptions(null)')) && !/disabled/.test(h.page('nozzleOptions(null)')) && !/disabled/.test(h.page('nozzleOptions(null, null)')));
   report('no error across the table drawing', h.errors.length === 0, h.errors.map(e => String(e && e.message)).join(' | '));
 }
@@ -382,8 +389,8 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
   report('choosing nozzle 3 for it is accepted (it reaches feeder 3)', JSON.stringify(pairs(h)) === JSON.stringify([[3, 3], [20, 6]]), JSON.stringify(pairs(h)));
   // the other half: a feeder for a part that already has a nozzle
   await h.page("assignFeederNozzle(1, 'feeder', '4')");
-  report('choosing feeder 4 for the part with nozzle 6 is refused too (the feeder side of the same pair), with the feeders nozzle 6 cannot reach named (1 to 6 and 10)',
-    JSON.stringify(pairs(h)[1]) === JSON.stringify([20, 6]) && h.text('refusalToast').includes('نازل ۶ به فیدر ۴ نمی‌رسد') && h.text('refusalToast').includes('فیدرهایی که نازل ۶ به آنها نمی‌رسد: ۱ تا ۶، ۱۰'), h.text('refusalToast'));
+  report('choosing feeder 4 for the part with nozzle 6 is refused too (the feeder side of the same pair), with the feeders nozzle 6 cannot reach named (1 to 6, 10 and 41 to 46)',
+    JSON.stringify(pairs(h)[1]) === JSON.stringify([20, 6]) && h.text('refusalToast').includes('نازل ۶ به فیدر ۴ نمی‌رسد') && h.text('refusalToast').includes('فیدرهایی که نازل ۶ به آنها نمی‌رسد: ۱ تا ۶، ۱۰، ۴۱ تا ۴۶'), h.text('refusalToast'));
   await h.page("assignFeederNozzle(1, 'feeder', '30')");
   report('choosing feeder 30 for it is accepted', JSON.stringify(pairs(h)[1]) === JSON.stringify([30, 6]), JSON.stringify(pairs(h)));
   // clearing is never refused
@@ -437,11 +444,11 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
     // Only what the owner declared is in the table then: nozzle 8 and nozzle 1 lose their declared feeders (said so), every other nozzle is «نامعلوم», and there is no feeder table.
     const nbm = h.markup('reachNozzleBody');
     const rowN = n => textOf(nbm.split('</tr>').find(r => r.includes(`<b>N${n} (`)) || '');
-    report(`${name}: the nozzle table lists only the declared feeders (N8: ۱ تا ۶، N1: ۷۴ تا ۸۰, each marked «اعلام‌شده»), says «نامعلوم» for every other nozzle (never «هیچ»), and the feeder table is empty`,
-      rowN(8).includes('۱ تا ۶ (اعلام‌شده)') && rowN(1).includes('۷۴ تا ۸۰ (اعلام‌شده)') && [2, 3, 4, 5, 6, 7].every(n => rowN(n).includes('نامعلوم')) && !nbm.includes('هیچ') && h.markup('reachFeederBody') === '', rowN(8) + ' // ' + rowN(3));
-    report(`${name}: the declared pairs are refused all the same (nozzle 8 on feeder 3, nozzle 1 on feeder 76), with 'geometry' unknown, while an undeclared pair is not`,
-      h.page('reachPair(8, 3).state') === 'no' && h.page('reachPair(8, 3).geometry') === 'unknown' && h.page('reachPair(1, 76).state') === 'no' && h.page('reachPair(1, 76).geometry') === 'unknown'
-      && h.page('reachPair(7, 3).state') === 'unknown' && h.page('reachPair(2, 76).state') === 'unknown');
+    report(`${name}: the nozzle table lists only the declared feeders (N8: ۱ تا ۶، ۴۱ تا ۴۶, N1: ۳۴ تا ۴۰، ۷۴ تا ۸۰, each marked «اعلام‌شده»), says «نامعلوم» for every other nozzle (never «هیچ»), and the feeder table is empty`,
+      rowN(8).includes('۱ تا ۶، ۴۱ تا ۴۶ (اعلام‌شده)') && rowN(1).includes('۳۴ تا ۴۰، ۷۴ تا ۸۰ (اعلام‌شده)') && [2, 3, 4, 5, 6, 7].every(n => rowN(n).includes('نامعلوم')) && !nbm.includes('هیچ') && h.markup('reachFeederBody') === '', rowN(8) + ' // ' + rowN(3));
+    report(`${name}: the declared pairs are refused all the same (nozzle 8 on feeders 3 and 44, nozzle 1 on feeders 76 and 36, one on each side), with 'geometry' unknown, while an undeclared pair is not`,
+      [[8, 3], [8, 44], [1, 76], [1, 36]].every(([n, f]) => h.page(`reachPair(${n}, ${f}).state`) === 'no' && h.page(`reachPair(${n}, ${f}).geometry`) === 'unknown')
+      && [[7, 3], [7, 44], [2, 76], [2, 36]].every(([n, f]) => h.page(`reachPair(${n}, ${f}).state`) === 'unknown'));
   }
   const noOff = calOf(); delete noOff.nozzles['6'];
   let h = await fresh({ cal: noOff });
@@ -449,7 +456,7 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
   report('a nozzle without an offset is unknown (and the others are judged): nozzle 6 unknown, nozzle 5 on feeder 3 refused', h.page('reachPair(6, 3).state') === 'unknown' && h.page('reachPair(5, 3).state') === 'no' && h.page('reachPair(6, 3).why').includes('آفست نازل ۶'));
   h = await fresh();
   await h.page('reachEnsure(true)');
-  report('a feeder not taught is unknown for every nozzle (feeder 40)', [1, 4, 8].every(n => h.page(`reachPair(${n}, 40).state`) === 'unknown') && h.page('reachPair(1, 40).why').includes('آموزش داده نشده'));
+  report('a feeder not taught is unknown for every nozzle (feeders 22 and 62)', [22, 62].every(f => [1, 4, 8].every(n => h.page(`reachPair(${n}, ${f}).state`) === 'unknown')) && h.page('reachPair(1, 22).why').includes('آموزش داده نشده'));
   h.page('machineState.limits = undefined');
   report('limits the status did not carry make every pair unknown, never reachable', h.page('reachPair(1, 3).state') === 'unknown' && h.page('reachPair(1, 3).why').includes('حدهای نرم'));
   h.page("machineState.limits = { x_min_safe_mm: 20, x_max_safe_mm: 660, y_min_safe_mm: 20 }");
@@ -465,11 +472,13 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
 {
   const decl = h => h.page('REACH_DECLARED.map(d => [d.nozzle, d.from, d.to, d.by, d.on, d.side])');
   const h0 = await fresh();
-  report('the declared physical facts are exactly two: nozzle 8 cannot reach feeders 1 to 6 and nozzle 1 cannot reach feeders 74 to 80, both dated 2026-10-28 and attributed to the owner; the list is frozen',
-    JSON.stringify(decl(h0)) === JSON.stringify([[8, 1, 6, 'صاحب دستگاه', '2026-10-28', 'min'], [1, 74, 80, 'صاحب دستگاه', '2026-10-28', 'max']]) && h0.page('Object.isFrozen(REACH_DECLARED) && REACH_DECLARED.every(d => Object.isFrozen(d))') === true, JSON.stringify(decl(h0)));
+  report('the declared physical facts are exactly four, two on each side of the machine: nozzle 8 cannot reach feeders 1 to 6 and 41 to 46, nozzle 1 cannot reach feeders 34 to 40 and 74 to 80, all dated 2026-10-28 and attributed to the owner; the list is frozen',
+    JSON.stringify(decl(h0)) === JSON.stringify([[8, 1, 6, 'صاحب دستگاه', '2026-10-28', 'min'], [8, 41, 46, 'صاحب دستگاه', '2026-10-28', 'min'], [1, 34, 40, 'صاحب دستگاه', '2026-10-28', 'max'], [1, 74, 80, 'صاحب دستگاه', '2026-10-28', 'max']]) && h0.page('Object.isFrozen(REACH_DECLARED) && REACH_DECLARED.every(d => Object.isFrozen(d))') === true, JSON.stringify(decl(h0)));
   const dd = (n, f) => h0.page(`reachDeclared(${n}, ${f}) !== null`);
-  report('reachDeclared is exact on its edges: nozzle 8 on feeders 1 and 6 yes, 7 and 0 no; nozzle 1 on 74 and 80 yes, 73 and 81 no; other nozzles and feeders no; a non-integer is never declared',
-    dd(8, 1) && dd(8, 6) && !dd(8, 7) && !dd(8, 0) && dd(1, 74) && dd(1, 80) && !dd(1, 73) && !dd(1, 81) && !dd(7, 3) && !dd(2, 76) && !dd(8, 76) && !dd(1, 3)
+  report('reachDeclared is exact on its edges, on both sides: nozzle 8 on feeders 1, 6, 41 and 46 yes, 0, 7, 40 and 47 no; nozzle 1 on 34, 40, 74 and 80 yes, 33, 41, 73 and 81 no; other nozzles and the other end of each side no; a non-integer is never declared',
+    dd(8, 1) && dd(8, 6) && dd(8, 41) && dd(8, 46) && !dd(8, 0) && !dd(8, 7) && !dd(8, 40) && !dd(8, 47)
+    && dd(1, 34) && dd(1, 40) && dd(1, 74) && dd(1, 80) && !dd(1, 33) && !dd(1, 41) && !dd(1, 73) && !dd(1, 81)
+    && !dd(7, 3) && !dd(7, 44) && !dd(2, 76) && !dd(2, 36) && !dd(8, 76) && !dd(8, 36) && !dd(1, 3) && !dd(1, 43)
     && h0.page('reachDeclared(8.5, 3)') === null && h0.page("reachDeclared('8', 3)") === null && h0.page('reachDeclared(8, NaN)') === null && h0.page('reachDeclared(null, undefined)') === null);
 
   // The Rust planner holds the same two declarations: one list in two languages.
@@ -481,6 +490,17 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
     const page = decl(h0).map(d => [d[0], d[1], d[2], d[5]]);
     report('the Rust planner (DeclaredReach::owner_2026_10_28) and the page (REACH_DECLARED) hold the same pairs, ranges and ends of travel: ' + JSON.stringify(page),
       at > 0 && JSON.stringify(found) === JSON.stringify(page) && body.includes('"2026-10-28"') && decl(h0).every(d => d[4] === '2026-10-28'), JSON.stringify(found));
+  }
+
+  // The two sides are declared alike: 41 faces 1 and 80 faces 40, so both run the same way along X and the same limits hold on each (owner,
+  // 2026-10-28). Every declaration on the first side (1 to 40) has its twin 40 feeders on, for the same nozzle and the same end of travel, and no
+  // range straddles the two sides.
+  {
+    const d = decl(h0).map(x => ({ nozzle: x[0], from: x[1], to: x[2], side: x[5] }));
+    const first = d.filter(x => x.to <= 40), second = d.filter(x => x.from >= 41);
+    const twin = (a, b) => a.nozzle === b.nozzle && a.side === b.side && b.from === a.from + 40 && b.to === a.to + 40;
+    report('the two sides of the machine are declared alike: no range straddles feeders 40 and 41, every first-side declaration has its twin 40 feeders on, and nothing on the second side stands alone',
+      first.length === 2 && first.length + second.length === d.length && first.every(a => second.some(b => twin(a, b))) && second.every(b => first.some(a => twin(a, b))), JSON.stringify(d));
   }
 
   // a. before any read, and with nothing readable at all: refused, and said so
@@ -521,27 +541,28 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
     report('... its sentence names the declaration, says the arithmetic says the same and then gives the arithmetic\'s own reason (the limit and the shortfall)', why.includes('اعلام کرده است') && why.includes('حساب هندسه هم همین را می‌گوید') && why.includes('حد پایین X برابر ۲۰'), why);
     const out = h.text('reachOut');
     report('the card says for each declared pair that the arithmetic agrees with all of it, and does not turn amber for that (no unmeasured offsets here would add warn, so only the lines are checked)',
-      out.includes('نازل ۸ از نظر فیزیکی به فیدرهای ۱ تا ۶ نمی‌رسد') && out.includes('نازل ۱ از نظر فیزیکی به فیدرهای ۷۴ تا ۸۰ نمی‌رسد') && (out.match(/حساب هندسه با همهٔ آنها موافق است/g) || []).length === 2 && !out.includes('⚠ حساب هندسه می‌گوید'), out);
-    report('the geometry\'s extra refusals (the nozzles in between, and feeder 10 for nozzle 8) are listed apart from the declared ones: nozzle 5 «۱ تا ۶», nozzle 8 «۱۰» only, nozzle 1 not at all',
-      out.includes('حساب هندسه جدا از اعلام صاحب دستگاه این فیدرها را هم رد می‌کند') && out.includes('نازل ۵: ۱ تا ۶') && out.includes('نازل ۸: ۱۰') && !/نازل ۱: /.test(out.split('\n').find(l => l.includes('جدا از اعلام')) || ''), out);
+      out.includes('نازل ۸ از نظر فیزیکی به فیدرهای ۱ تا ۶ نمی‌رسد') && out.includes('نازل ۸ از نظر فیزیکی به فیدرهای ۴۱ تا ۴۶ نمی‌رسد') && out.includes('نازل ۱ از نظر فیزیکی به فیدرهای ۳۴ تا ۴۰ نمی‌رسد') && out.includes('نازل ۱ از نظر فیزیکی به فیدرهای ۷۴ تا ۸۰ نمی‌رسد')
+      && (out.match(/حساب هندسه با همهٔ آنها موافق است/g) || []).length === 4 && !out.includes('⚠ حساب هندسه می‌گوید'), out);
+    report('the geometry\'s extra refusals (the nozzles in between, and feeder 10 for nozzle 8) are listed apart from the declared ones: nozzle 5 «۱ تا ۶، ۴۱ تا ۴۶», nozzle 8 «۱۰» only, nozzle 1 not at all',
+      out.includes('حساب هندسه جدا از اعلام صاحب دستگاه این فیدرها را هم رد می‌کند') && out.includes('نازل ۵: ۱ تا ۶، ۴۱ تا ۴۶') && out.includes('نازل ۸: ۱۰') && !/نازل ۱: /.test(out.split('\n').find(l => l.includes('جدا از اعلام')) || ''), out);
   }
 
   // c. the arithmetic disagrees: the declaration wins, and the card says what to check
   {
     const f = feedersOf();
-    for (let i = 1; i <= 6; i++) f[String(i)] = rec(300, 200);   // by the numbers nozzle 8 reaches these (G = 135.2)
+    for (let i = 1; i <= 6; i++) { f[String(i)] = rec(300, 200); f[String(40 + i)] = rec(300, 200); }   // by the numbers nozzle 8 reaches these, on both sides (G = 135.2)
     f['10'] = rec(300, 200);   // and feeder 10, which the default world takes from it, so that nozzle 8 loses nothing but the declared feeders
     const h = await fresh({ view: viewOf(f) });
     await h.page('reachEnsure(true)');
     const p = h.page('reachPair(8, 3)');
-    report('when the geometry says the nozzle reaches (feeders 1 to 6 taught at x 300, nozzle 8 needs G 135.2), the declared pair is still «no»: geometry ok, no violation, no shortfall',
+    report('when the geometry says the nozzle reaches (feeders 1 to 6 and 41 to 46 taught at x 300, nozzle 8 needs G 135.2), the declared pair is still «no»: geometry ok, no violation, no shortfall',
       p.state === 'no' && p.geometry === 'ok' && p.violations.length === 0 && p.maxShort === 0 && h.page("reachGeometry(8, 3).state") === 'ok', JSON.stringify(p));
     const why = h.page('reachWhyNo(8, 3, reachPair(8, 3))');
     report('... its sentence says the arithmetic says the opposite and that the declaration takes precedence', why.includes('اعلام کرده است') && why.includes('خلاف این را می‌گوید') && why.includes('اعلام صاحب دستگاه مقدم است'), why);
     const out = h.text('reachOut');
     report('... the card says so with a ⚠ naming what can be wrong (top_link, the offset of nozzle 8, the soft limits, the pockets) and goes amber',
-      out.includes('⚠ حساب هندسه می‌گوید نازل ۸ به فیدرهای ۱ تا ۶ می‌رسد') && out.includes('top_link') && out.includes('آفست نازل ۸') && out.includes('حدهای نرم') && h.cls('reachOut').includes('tpv-warn'), out);
-    report('... the other declared pair (nozzle 1, 74 to 80) still agrees and is reported as such', out.includes('حساب هندسه با همهٔ آنها موافق است'), out);
+      out.includes('⚠ حساب هندسه می‌گوید نازل ۸ به فیدرهای ۱ تا ۶ می‌رسد') && out.includes('⚠ حساب هندسه می‌گوید نازل ۸ به فیدرهای ۴۱ تا ۴۶ می‌رسد') && out.includes('top_link') && out.includes('آفست نازل ۸') && out.includes('حدهای نرم') && h.cls('reachOut').includes('tpv-warn'), out);
+    report('... the declared pairs of nozzle 1 (34 to 40 and 74 to 80) still agree and are reported as such', (out.match(/حساب هندسه با همهٔ آنها موافق است/g) || []).length === 2, out);
     setComps(h, [comp('R1', 3, 8), comp('R2', 3, 7), comp('R3', 3, null)]);
     const rows = h.markup('pnpTableBody').split('</tr>');
     const row = ref => rows.find(r => r.includes(`<b>${ref}</b>`)) || '';
@@ -570,14 +591,16 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
   // e. a declared feeder whose pocket is not taught: refused, listed, and the geometry «نامعلوم» for it
   {
     const f = feedersOf();
-    delete f['80']; delete f['5'];
+    delete f['80']; delete f['5']; delete f['36']; delete f['44'];
     const h = await fresh({ view: viewOf(f) });
     await h.page('reachEnsure(true)');
     const m = h.page('(() => { const x = reachMatrix(); return { b1: x.blocked["1"], b8: x.blocked["8"], untaught: x.untaught }; })()');
-    report('an untaught pocket on a declared feeder is still refused and still listed as lost (nozzle 1 loses 80, nozzle 8 loses 5), and the untaught list has them',
-      m.b1.includes(80) && m.b8.includes(5) && JSON.stringify(m.untaught) === JSON.stringify([5, 40, 41, 80]) && h.page('reachPair(8, 5).state') === 'no' && h.page('reachPair(8, 5).geometry') === 'unknown', JSON.stringify(m));
+    report('an untaught pocket on a declared feeder is still refused and still listed as lost, on both sides (nozzle 1 loses 80 and 36, nozzle 8 loses 5 and 44), and the untaught list has them',
+      m.b1.includes(80) && m.b1.includes(36) && m.b8.includes(5) && m.b8.includes(44) && JSON.stringify(m.untaught) === JSON.stringify([5, 22, 36, 44, 62, 80]) && h.page('reachPair(8, 5).state') === 'no' && h.page('reachPair(8, 5).geometry') === 'unknown'
+      && h.page('reachPair(8, 44).state') === 'no' && h.page('reachPair(8, 44).geometry') === 'unknown' && h.page('reachPair(1, 36).state') === 'no' && h.page('reachPair(1, 36).geometry') === 'unknown', JSON.stringify(m));
     const out = h.text('reachOut');
-    report('... the card says the geometry cannot tell for feeder 5 (nozzle 8) and 80 (nozzle 1), and that the pocket is not taught', out.includes('برای فیدرهای ۵ حساب هندسه هنوز چیزی نمی‌تواند بگوید') && out.includes('برای فیدرهای ۸۰ حساب هندسه هنوز چیزی نمی‌تواند بگوید') && out.includes('آموزش داده نشده'), out);
+    report('... the card says the geometry cannot tell for feeders 5 and 44 (nozzle 8) and 36 and 80 (nozzle 1), and that the pocket is not taught',
+      ['۵', '۴۴', '۳۶', '۸۰'].every(n => out.includes(`برای فیدرهای ${n} حساب هندسه هنوز چیزی نمی‌تواند بگوید`)) && out.includes('آموزش داده نشده'), out);
   }
 
   // e2. "the arithmetic agrees" means it falls off the very end of the X travel the declaration describes, nothing else
@@ -601,11 +624,11 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
   // e3. the card is green only when every declared pair is judged and agreed
   {
     const calAll = calOf(); Object.values(calAll.nozzles).forEach(z => { z.calibrated = true; });
-    const f = feedersOf(); f['2'] = rec(100, 200);   // one datum, every pocket taught but 40 and 41
+    const f = feedersOf(); f['2'] = rec(100, 200);   // one datum, every pocket taught but 22 and 62
     const h = await fresh({ cal: calAll, view: viewOf(f) });
     h.page("machineState.datum_id = 'D1'");
     await h.page('reachEnsure(true)');
-    report('with every offset measured, one datum, and both declarations agreed by the arithmetic the card is green (control for the next)', h.cls('reachOut').includes('tpv-ok') && !h.cls('reachOut').includes('tpv-warn'), h.cls('reachOut') + ' | ' + h.text('reachOut'));
+    report('with every offset measured, one datum, and all four declarations agreed by the arithmetic the card is green (control for the next)', h.cls('reachOut').includes('tpv-ok') && !h.cls('reachOut').includes('tpv-warn'), h.cls('reachOut') + ' | ' + h.text('reachOut'));
     const g = feedersOf(); g['2'] = rec(100, 200);
     for (let i = 1; i <= 6; i++) delete g[String(i)];
     const h2 = await fresh({ cal: calAll, view: viewOf(g) });
@@ -621,14 +644,14 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
     const h = await fresh({ view: viewOf(g) });
     await h.page('reachEnsure(true)');
     const out = h.text('reachOut');
-    report('the first line counts only the feeders that were examined: with 1 to 6 untaught it says ۷۲ examined and ۸ losing (10 and 74 to 80), not the 6 declared ones that were never looked at',
-      out.startsWith('۷۲ فیدر آموزش‌داده‌شده بررسی شد؛ ۸ فیدر دست‌کم یک نازل را از دست می‌دهد.'), out.split('\n')[0]);
+    report('the first line counts only the feeders that were examined: with 1 to 6 untaught it says ۷۲ examined and ۲۱ losing (10, 34 to 46 and 74 to 80), not the 6 declared ones that were never looked at',
+      out.startsWith('۷۲ فیدر آموزش‌داده‌شده بررسی شد؛ ۲۱ فیدر دست‌کم یک نازل را از دست می‌دهد.'), out.split('\n')[0]);
     const h0 = await fresh({ view: viewOf({}) });
     await h0.page('reachEnsure(true)');
     const o0 = h0.text('reachOut'), nb = h0.markup('reachNozzleBody');
     const row = n => textOf(nb.split('</tr>').find(r => r.includes(`<b>N${n} (`)) || '');
     report('with no pocket taught at all the card says so instead of «all nozzles reach all of them», and no nozzle is called «none lost» (except by declaration: N8 and N1 list theirs)',
-      o0.startsWith('جای جیب هیچ فیدری آموزش داده نشده است') && !nb.includes('هیچ') && row(5).includes('نامعلوم') && row(8).includes('۱ تا ۶') && row(1).includes('۷۴ تا ۸۰'), o0.split('\n')[0] + ' // ' + row(5));
+      o0.startsWith('جای جیب هیچ فیدری آموزش داده نشده است') && !nb.includes('هیچ') && row(5).includes('نامعلوم') && row(8).includes('۱ تا ۶، ۴۱ تا ۴۶') && row(1).includes('۳۴ تا ۴۰، ۷۴ تا ۸۰'), o0.split('\n')[0] + ' // ' + row(5));
     const noOff = calOf(); delete noOff.nozzles['5'];
     const h5 = await fresh({ cal: noOff });
     await h5.page('reachEnsure(true)');

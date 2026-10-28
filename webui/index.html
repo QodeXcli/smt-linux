@@ -2046,13 +2046,14 @@
          The head carries eight nozzles side by side, so the gantry must stand at different places for different nozzles to be over
          the same feeder pocket: G = (pocket - top_link) - offset_n. A nozzle whose G falls outside the soft limits cannot pick from
          that feeder, and the feeders at the two ends of the bank are where that happens (the low-numbered nozzles lose one end, the
-         high-numbered ones the other). The machine has feeders on two sides, 40 on each, 80 in all (owner, 2026-10-28), so there are
-         ends on both sides; the arithmetic is per pocket and finds each of them from the taught pockets. This card only COMPUTES that, from the taught pockets (cycle data), nozzle-calibration.json and
+         high-numbered ones the other). The machine has feeders on two sides, 1 to 40 on one and 41 to 80 on the other, 41 facing 1 and
+         80 facing 40 (owner, 2026-10-28), so there are ends on both sides; the arithmetic is per pocket and finds each of them from the
+         taught pockets. This card only COMPUTES that, from the taught pockets (cycle data), nozzle-calibration.json and
          the soft limits the server reports, with the same arithmetic and the same inclusive limits as the server's run check
          (cycle.ps1 Get-RunGantryPoint / Test-RunInLimits). It moves nothing and writes nothing; the placement table uses the same
          answers (REACH block) to mark and refuse a feeder/nozzle pair that cannot be reached.
-         The owner's declared physical facts (nozzle 8 cannot reach feeders 1 to 6, nozzle 1 cannot reach feeders 74 to 80;
-         REACH_DECLARED) are refused whatever the arithmetic says, and the card shows for each whether the arithmetic agrees.
+         The owner's declared physical facts (nozzle 8 cannot reach feeders 1 to 6 and 41 to 46, nozzle 1 cannot reach feeders 34 to 40
+         and 74 to 80, the same on both sides of the machine; REACH_DECLARED) are refused whatever the arithmetic says, and the card shows for each whether the arithmetic agrees.
          ⚠ This is a planning refusal, not a safety function. The soft limits live only in the PowerShell host. The standing
          residuals hold: a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no
          controller- or drive-enforced travel limit; Y1/Y2 racking undetected; the vendor boards acknowledge nothing. -->
@@ -2061,7 +2062,7 @@
         <h2>کدام نازل از کدام فیدر می‌تواند بردارد</h2>
         <span class="badge">فقط محاسبه</span>
       </div>
-      <div class="note">هشت نازل کنار هم روی هد هستند، پس برای اینکه نوک هر نازل روی جیب یک فیدر بیفتد گانتری باید جای دیگری بایستد (جای گانتری = جای جیب منهای top_link منهای آفست همان نازل). اگر آن جا بیرون از حدهای نرم گانتری باشد آن نازل از آن فیدر نمی‌تواند بردارد؛ این در دو سر ردیف فیدرها پیش می‌آید (دستگاه دو طرف فیدر دارد، چهل فیدر در هر طرف، هشتاد تا در کل)، و هر سر نازل‌های دیگری را از دست می‌دهد؛ حساب برای هر جیب جداگانه است، پس سرِ هر دو طرف را از روی جیب‌های آموزش‌داده‌شده خودش پیدا می‌کند. این کارت از روی جای جیب‌های آموزش‌داده‌شده، فایل کالیبراسیون نازل و حدهای نرمی که سرور می‌گوید حساب می‌کند، با همان حساب و همان حدهای (شامل خود حد) بررسی اجرای سرور. چیزی را حرکت نمی‌دهد و نمی‌نویسد. حساب فقط حد حرکت را می‌شناسد؛ مانع مکانیکی دیگری در آن نیست. در کنار آن، آنچه صاحب دستگاه از فیزیک دستگاه اعلام کرده است (نازل ۸ به فیدرهای ۱ تا ۶ نمی‌رسد، و نازل ۱ به فیدرهای ۷۴ تا ۸۰) همیشه رد می‌شود، هرچه حساب بگوید؛ کارت زیر می‌گوید حساب با هر کدام از آن‌ها می‌خواند یا نه.</div>
+      <div class="note">هشت نازل کنار هم روی هد هستند، پس برای اینکه نوک هر نازل روی جیب یک فیدر بیفتد گانتری باید جای دیگری بایستد (جای گانتری = جای جیب منهای top_link منهای آفست همان نازل). اگر آن جا بیرون از حدهای نرم گانتری باشد آن نازل از آن فیدر نمی‌تواند بردارد؛ این در دو سر ردیف فیدرها پیش می‌آید (دستگاه دو طرف فیدر دارد: ۱ تا ۴۰ در یک طرف و ۴۱ تا ۸۰ در طرف دیگر، ۴۱ روبروی ۱ و ۸۰ روبروی ۴۰)، و هر سر نازل‌های دیگری را از دست می‌دهد؛ حساب برای هر جیب جداگانه است، پس سرِ هر دو طرف را از روی جیب‌های آموزش‌داده‌شده خودش پیدا می‌کند. این کارت از روی جای جیب‌های آموزش‌داده‌شده، فایل کالیبراسیون نازل و حدهای نرمی که سرور می‌گوید حساب می‌کند، با همان حساب و همان حدهای (شامل خود حد) بررسی اجرای سرور. چیزی را حرکت نمی‌دهد و نمی‌نویسد. حساب فقط حد حرکت را می‌شناسد؛ مانع مکانیکی دیگری در آن نیست. در کنار آن، آنچه صاحب دستگاه از فیزیک دستگاه اعلام کرده است (نازل ۸ به فیدرهای ۱ تا ۶ و ۴۱ تا ۴۶ نمی‌رسد، و نازل ۱ به فیدرهای ۳۴ تا ۴۰ و ۷۴ تا ۸۰؛ در هر دو طرف دستگاه یکسان) همیشه رد می‌شود، هرچه حساب بگوید؛ کارت زیر می‌گوید حساب با هر کدام از آن‌ها می‌خواند یا نه.</div>
       <div class="toolbar">
         <button class="btn" id="reachReloadBtn" onclick="reachReload()">خواندن دوباره از سرور</button>
         <span class="fl" id="reachAt"></span>
@@ -8557,7 +8558,11 @@ async function tipGoComponentRun() {
 // 106r on a Z lift is unproven.
 // What the owner states as physical fact, which the arithmetic above has to agree with and which holds when it cannot speak (no top_link,
 // no taught pocket, the limits not read) or when its inputs are off: owner, 2026-10-28, «the eight nozzles sit side by side on the head, so
-// physically nozzle 8 cannot reach feeders 1 to 6, and from the other end nozzle 1 cannot reach the feeders at that end» (feeders 74 to 80).
+// physically nozzle 8 cannot reach feeders 1 to 6, and from the other end nozzle 1 cannot reach the feeders at that end» (feeders 74 to 80),
+// then, 11:22 to 11:25 UTC the same day, that the feeders stand on two sides, 1 to 40 on one and 41 to 80 on the other, 41 facing 1 and 80
+// facing 40 (so both sides run the same way along X), and that the same limits hold on both sides: nozzle 8 cannot reach 1 to 6 and 41 to
+// 46, nozzle 1 cannot reach 34 to 40 and 74 to 80. The list holds each side's two ranges as their own declaration, and a test holds the
+// two sides alike (every declaration has its twin 40 feeders on), so one side cannot be edited without the other.
 // A declared pair is refused like a computed one (the placement table, the lists, an assignment, the run plan), whatever the arithmetic says;
 // the card then shows, for each declared pair, whether the arithmetic agrees, disagrees or cannot tell, so a wrong top_link, offset, limit or
 // pocket shows up as a disagreement instead of as a nozzle sent where it cannot go. The verdict the page acts on is the arithmetic's PLUS the
@@ -8569,6 +8574,8 @@ async function tipGoComponentRun() {
 // declared pairs are also kept out of the gantry-motion paths that name a feeder: tipGoFeederRun refuses one before any request.
 const REACH_DECLARED = Object.freeze([
   Object.freeze({ nozzle: 8, from: 1, to: 6, side: 'min', by: 'صاحب دستگاه', on: '2026-10-28' }),
+  Object.freeze({ nozzle: 8, from: 41, to: 46, side: 'min', by: 'صاحب دستگاه', on: '2026-10-28' }),
+  Object.freeze({ nozzle: 1, from: 34, to: 40, side: 'max', by: 'صاحب دستگاه', on: '2026-10-28' }),
   Object.freeze({ nozzle: 1, from: 74, to: 80, side: 'max', by: 'صاحب دستگاه', on: '2026-10-28' }),
 ]);
 function reachDeclared(n, f) {
@@ -8686,7 +8693,7 @@ function reachFeedersOf(n) {
   return r;
 }
 // The whole table: per nozzle the feeders it cannot reach (and its worst shortfall), and runs of consecutive taught feeders that have the
-// same reachable nozzles, so «feeders 1 to 6» and «74 to 80» come out as the two ends they are.
+// same reachable nozzles, so «feeders 1 to 6, 41 to 46» and «34 to 40, 74 to 80» come out as the ends of each side they are.
 function reachMatrix() {
   const N = reachNozzleCount(), F = reachFeederCount();
   const taught = [], untaught = [], blocked = {}, worst = {}, runs = [];
@@ -9200,7 +9207,7 @@ function buildRunPlan(opts) {
   }).map(c => c.ref);
   if (noAssign.length) problems.push(`${faNum(noAssign.length)} قطعه فیدر یا نازل درست ندارد: ${noAssign.slice(0, 8).join(', ')}${noAssign.length > 8 ? ' …' : ''}`);
   // The owner's declared physical facts (REACH_DECLARED) are refused here, whatever the arithmetic or the server's own check would say:
-  // the server does not know them, so this is the one place a job that sends nozzle 8 to feeders 1 to 6 (or nozzle 1 to 74 to 80) stops.
+  // the server does not know them, so this is the one place a job that sends nozzle 8 to feeders 1 to 6 or 41 to 46 (or nozzle 1 to 34 to 40 or 74 to 80) stops.
   const noReach = top.filter(c => reachDeclared(Number(c.nozzle), Number(c.feeder)) !== null).map(c => `${c.ref} (نازل ${faNum(Number(c.nozzle))}، فیدر ${faNum(Number(c.feeder))})`);
   if (noReach.length) problems.push(`${faNum(noReach.length)} قطعه نازلی دارد که از نظر فیزیکی (اعلام صاحب دستگاه) به فیدرش نمی‌رسد: ${noReach.slice(0, 8).join('، ')}${noReach.length > 8 ? ' …' : ''}`);
   const noPkg = top.filter(c => String(c.pkg === undefined || c.pkg === null ? '' : c.pkg).trim() === '').map(c => c.ref);

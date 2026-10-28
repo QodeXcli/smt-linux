@@ -36,7 +36,9 @@
 //! all: 1 to 40 on one side and 41 to 80 on the other, 41 facing 1 and 80 facing 40, one
 //! pocket each (owner, 2026-10-28). So nozzle 8 cannot reach feeders 1 to 6 and 41 to 46,
 //! and nozzle 1 cannot reach 34 to 40 and 74 to 80. The arithmetic is per pocket and finds
-//! the ends of both sides from the taught pockets; only these four ranges are declared. They are held as [`DeclaredReach`] ([`DeclaredReach::owner_2026_10_28`]
+//! the ends of both sides from the taught pockets; only these four ranges are declared.
+//!
+//! They are held as [`DeclaredReach`] ([`DeclaredReach::owner_2026_10_28`]
 //! is the list) and attached to a frame with [`ReachFrame::with_declared`], or by building
 //! it with [`ReachFrame::for_this_machine`]. A declared pair is refused **whatever the
 //! arithmetic says** — also when it cannot say anything (no pocket taught, no offset) and
@@ -260,6 +262,9 @@ pub struct DeclaredReach {
     /// The end of the X travel the declaration describes: [`Side::Low`] for a nozzle that loses
     /// the low-X end of the bank (nozzle 8), [`Side::High`] for one that loses the high-X end
     /// (nozzle 1). The arithmetic *agrees* with the declaration only when it falls off that end.
+    ///
+    /// ⚠ This is an end of the X **travel**, not a row of the machine: the two rows of feeders
+    /// (1 to 40 and 41 to 80) are told apart by the feeder numbers a declaration covers.
     pub side: Side,
     /// Who declared it.
     pub by: String,

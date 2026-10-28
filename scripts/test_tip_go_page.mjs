@@ -306,14 +306,14 @@ async function drive(h, expr, maxMs = 45000) {
     const r = await drive(h, 'tipGoFeeder()');
     return { h, r, from };
   };
-  for (const [nz, fd] of [[8, 3], [8, 1], [8, 6], [1, 74], [1, 80]]) {
+  for (const [nz, fd] of [[8, 3], [8, 1], [8, 6], [8, 41], [8, 46], [1, 34], [1, 40], [1, 74], [1, 80]]) {
     const { h, r, from } = await decl(nz, fd);
     const t = h.text('fdhOut');
     report(`nozzle ${nz} to feeder ${fd} (declared unreachable) sends nothing: no preview, no move, the card says why and that nothing was sent, no routine is left behind`,
       r === false && prevReqs(h, from).length === 0 && goReqs(h, from).length === 0
       && t.includes('اعلام کرده است') && t.includes('هیچ فرمان حرکتی فرستاده نشد') && h.cls('fdhOut').includes('fdh-bad') && h.page('TIPGO.busy') === false && h.page('pageMotionCodes().length') === 0, t);
   }
-  for (const [nz, fd] of [[8, 7], [1, 73], [2, 3], [7, 3]]) {
+  for (const [nz, fd] of [[8, 7], [8, 40], [8, 47], [1, 73], [1, 33], [1, 41], [2, 3], [7, 3], [7, 44], [2, 36]]) {
     const { h, r, from } = await decl(nz, fd);
     report(`nozzle ${nz} to feeder ${fd} (not declared) is not held back by this: the preview is asked and the move is sent`, r === true && prevReqs(h, from).length === 1 && goReqs(h, from).length === 1, JSON.stringify([r, prevReqs(h, from).length, goReqs(h, from).length]));
   }

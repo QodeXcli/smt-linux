@@ -405,16 +405,19 @@ async function fixtureScenario(h) {
   h.off();
 }
 
-// the owner's declared physical facts (nozzle 8 cannot reach feeders 1 to 6, nozzle 1 cannot reach feeders 74 to 80): the plan is not built
+// the owner's declared physical facts (on both sides of the machine: nozzle 8 cannot reach feeders 1 to 6 and 41 to 46, nozzle 1 cannot reach 34 to 40 and 74 to 80): the plan is not built
 {
   const h = await fresh();
-  const ok = [comp('A', 'C0402', 10, 5, 0, 3, 7), comp('B', 'C0402', 20, 5, 0, 7, 8), comp('C', 'C0402', 30, 5, 0, 73, 1), comp('D', 'C0402', 40, 5, 0, 74, 2)];
+  const ok = [comp('A', 'C0402', 10, 5, 0, 3, 7), comp('B', 'C0402', 20, 5, 0, 7, 8), comp('C', 'C0402', 30, 5, 0, 73, 1), comp('D', 'C0402', 40, 5, 0, 74, 2),
+    comp('E', 'C0402', 50, 5, 0, 40, 8), comp('F', 'C0402', 60, 5, 0, 47, 8), comp('G', 'C0402', 70, 5, 0, 33, 1), comp('H', 'C0402', 80, 5, 0, 41, 1)];
   setJob(h, { components: ok });
-  report('the edges beside the declared pairs build (nozzle 7 on feeder 3, nozzle 8 on feeder 7, nozzle 1 on feeder 73, nozzle 2 on feeder 74)', build(h).ok === true, JSON.stringify(build(h).problems));
-  setJob(h, { components: [comp('A', 'C0402', 10, 5, 0, 1, 8), comp('B', 'C0402', 20, 5, 0, 6, 8), comp('C', 'C0402', 30, 5, 0, 74, 1), comp('D', 'C0402', 40, 5, 0, 80, 1), comp('E', 'C0402', 50, 5, 0, 3, 2)] });
+  report('the edges beside the declared pairs build, on both sides (nozzle 7 on feeder 3, nozzle 8 on feeders 7, 40 and 47, nozzle 1 on feeders 73, 33 and 41, nozzle 2 on feeder 74)', build(h).ok === true, JSON.stringify(build(h).problems));
+  setJob(h, { components: [comp('A', 'C0402', 10, 5, 0, 1, 8), comp('B', 'C0402', 20, 5, 0, 6, 8), comp('C', 'C0402', 30, 5, 0, 41, 8), comp('D', 'C0402', 40, 5, 0, 46, 8),
+    comp('E', 'C0402', 50, 5, 0, 34, 1), comp('F', 'C0402', 60, 5, 0, 40, 1), comp('G', 'C0402', 70, 5, 0, 74, 1), comp('H', 'C0402', 80, 5, 0, 80, 1), comp('Z', 'C0402', 90, 5, 0, 3, 2)] });
   const b = build(h);
-  report('a job with nozzle 8 on feeders 1 and 6 and nozzle 1 on 74 and 80 has no plan: one problem names the count (4), the owner\'s declaration and the parts with their nozzle and feeder',
-    b.ok === false && b.plan === null && b.problems.length === 1 && b.problems[0].includes('۴ قطعه نازلی دارد') && b.problems[0].includes('اعلام صاحب دستگاه') && b.problems[0].includes('A (نازل ۸، فیدر ۱)') && b.problems[0].includes('D (نازل ۱، فیدر ۸۰)') && !b.problems[0].includes('E ('), JSON.stringify(b.problems));
+  report('a job with nozzle 8 on feeders 1, 6, 41 and 46 and nozzle 1 on 34, 40, 74 and 80 has no plan: one problem names the count (8), the owner\'s declaration and the parts with their nozzle and feeder, on both sides',
+    b.ok === false && b.plan === null && b.problems.length === 1 && b.problems[0].includes('۸ قطعه نازلی دارد') && b.problems[0].includes('اعلام صاحب دستگاه') && b.problems[0].includes('A (نازل ۸، فیدر ۱)') && b.problems[0].includes('D (نازل ۸، فیدر ۴۶)')
+    && b.problems[0].includes('E (نازل ۱، فیدر ۳۴)') && b.problems[0].includes('H (نازل ۱، فیدر ۸۰)') && !b.problems[0].includes('Z ('), JSON.stringify(b.problems));
   setJob(h, { components: [comp('A', 'C0402', 10, 5, 0, 3, 8, { skip: true }), comp('B', 'C0402', 20, 5, 0, 3, 8, { side: 'bottom' }), comp('C', 'C0402', 30, 5, 0, 20, 8)] });
   report('a skipped part and a bottom-side part (which the plan leaves out anyway) do not count', build(h).ok === true, JSON.stringify(build(h).problems));
   setJob(h, { components: Array.from({ length: 12 }, (_, i) => comp('P' + i, 'C0402', i, 5, 0, 1 + (i % 6), 8)) });

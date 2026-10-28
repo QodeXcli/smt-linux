@@ -481,7 +481,7 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
     && !dd(7, 3) && !dd(7, 44) && !dd(2, 76) && !dd(2, 36) && !dd(8, 76) && !dd(8, 36) && !dd(1, 3) && !dd(1, 43)
     && h0.page('reachDeclared(8.5, 3)') === null && h0.page("reachDeclared('8', 3)") === null && h0.page('reachDeclared(8, NaN)') === null && h0.page('reachDeclared(null, undefined)') === null);
 
-  // The Rust planner holds the same two declarations: one list in two languages.
+  // The Rust planner holds the same four declarations: one list in two languages.
   {
     const rs = readFileSync(join(here, '..', 'smt-planner', 'src', 'reach.rs'), 'utf8');
     const at = rs.indexOf('pub fn owner_2026_10_28');
@@ -609,9 +609,14 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
     f['3'] = rec(300, 530);    // nozzle 8: X fine (G 132.7), Y over the high limit: refused, but not at the end the declaration describes
     f['4'] = rec(900, 200);    // nozzle 8: G 732.7, past the HIGH end of X (the end nozzle 1 loses, not nozzle 8)
     f['76'] = rec(20, 200);    // nozzle 1: G 7.5, past the LOW end (the end nozzle 8 loses, not nozzle 1)
+    f['43'] = rec(300, 530);   // the same three on the other side of the machine (nozzle 8: Y over the limit; past the high end)
+    f['44'] = rec(900, 200);
+    f['36'] = rec(20, 200);    // nozzle 1 on the first side: past the low end
     const h = await fresh({ view: viewOf(f) });
     await h.page('reachEnsure(true)');
     const g = (n, ff) => h.page(`reachPair(${n}, ${ff}).geometry`);
+    report('... the same on the other side of the machine: nozzle 8 on feeder 43 (Y over the limit) and 44 (past the high end of X), nozzle 1 on feeder 36 (past the low end) are «other»; nozzle 8 on 45 and 41, nozzle 1 on 35 and 40 (pockets at the declared end) stay «no»',
+      g(8, 43) === 'other' && g(8, 44) === 'other' && g(1, 36) === 'other' && g(8, 45) === 'no' && g(8, 41) === 'no' && g(1, 35) === 'no' && g(1, 40) === 'no', [g(8, 43), g(8, 44), g(1, 36), g(8, 45), g(8, 41), g(1, 35), g(1, 40)].join());
     report('a declared pair the arithmetic refuses for another reason is «other», not agreement: nozzle 8 on feeder 3 (Y over the limit), on feeder 4 (past the high end of X), nozzle 1 on feeder 76 (past the low end); an honest agreement (nozzle 8 on feeder 5, nozzle 1 on feeder 75) stays «no»',
       g(8, 3) === 'other' && g(8, 4) === 'other' && g(1, 76) === 'other' && g(8, 5) === 'no' && g(1, 75) === 'no', [g(8, 3), g(8, 4), g(1, 76), g(8, 5), g(1, 75)].join());
     const why = h.page('reachWhyNo(8, 3, reachPair(8, 3))');

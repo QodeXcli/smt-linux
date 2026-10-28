@@ -405,6 +405,25 @@ async function fixtureScenario(h) {
   h.off();
 }
 
+// the owner's declared physical facts (nozzle 8 cannot reach feeders 1 to 6, nozzle 1 cannot reach feeders 74 to 80): the plan is not built
+{
+  const h = await fresh();
+  const ok = [comp('A', 'C0402', 10, 5, 0, 3, 7), comp('B', 'C0402', 20, 5, 0, 7, 8), comp('C', 'C0402', 30, 5, 0, 73, 1), comp('D', 'C0402', 40, 5, 0, 74, 2)];
+  setJob(h, { components: ok });
+  report('the edges beside the declared pairs build (nozzle 7 on feeder 3, nozzle 8 on feeder 7, nozzle 1 on feeder 73, nozzle 2 on feeder 74)', build(h).ok === true, JSON.stringify(build(h).problems));
+  setJob(h, { components: [comp('A', 'C0402', 10, 5, 0, 1, 8), comp('B', 'C0402', 20, 5, 0, 6, 8), comp('C', 'C0402', 30, 5, 0, 74, 1), comp('D', 'C0402', 40, 5, 0, 80, 1), comp('E', 'C0402', 50, 5, 0, 3, 2)] });
+  const b = build(h);
+  report('a job with nozzle 8 on feeders 1 and 6 and nozzle 1 on 74 and 80 has no plan: one problem names the count (4), the owner\'s declaration and the parts with their nozzle and feeder',
+    b.ok === false && b.plan === null && b.problems.length === 1 && b.problems[0].includes('۴ قطعه نازلی دارد') && b.problems[0].includes('اعلام صاحب دستگاه') && b.problems[0].includes('A (نازل ۸، فیدر ۱)') && b.problems[0].includes('D (نازل ۱، فیدر ۸۰)') && !b.problems[0].includes('E ('), JSON.stringify(b.problems));
+  setJob(h, { components: [comp('A', 'C0402', 10, 5, 0, 3, 8, { skip: true }), comp('B', 'C0402', 20, 5, 0, 3, 8, { side: 'bottom' }), comp('C', 'C0402', 30, 5, 0, 20, 8)] });
+  report('a skipped part and a bottom-side part (which the plan leaves out anyway) do not count', build(h).ok === true, JSON.stringify(build(h).problems));
+  setJob(h, { components: Array.from({ length: 12 }, (_, i) => comp('P' + i, 'C0402', i, 5, 0, 1 + (i % 6), 8)) });
+  const many = build(h);
+  report('more than eight such parts: the first eight are named and the sentence ends with «…», the count is the whole (۱۲)', many.problems.length === 1 && many.problems[0].includes('۱۲ قطعه') && many.problems[0].includes('…') && many.problems[0].includes('P7 (') && !many.problems[0].includes('P8 ('), JSON.stringify(many.problems));
+  report('the page\'s checker (the card) shows the problem and sends nothing: the plan is refused before any request', (() => { const n = h.requests.length; build(h); return h.requests.length === n; })());
+  h.off();
+}
+
 // flips, the way the page maps a board to the machine
 {
   const h = await fresh();
@@ -568,7 +587,7 @@ async function fixtureScenario(h) {
   report('rplFa: Persian digits and «٫», a minus kept, no trailing zeros; null for what is not a number',
     h.call('rplFa', 1.5) === '۱٫۵' && h.call('rplFa', -0.25) === '−۰٫۲۵' && h.call('rplFa', 12) === '۱۲' && h.call('rplFa', -0.0001) === '۰' && h.call('rplFa', NaN) === null && h.call('rplFa', '5') === null);
   // 5000 parts: the plan is within the server's bounds
-  const many = Array.from({ length: 5000 }, (_, i) => comp('P' + i, 'C0402', i % 100, Math.floor(i / 100), 0, 3, (i % 8) + 1));
+  const many = Array.from({ length: 5000 }, (_, i) => comp('P' + i, 'C0402', i % 100, Math.floor(i / 100), 0, 20, (i % 8) + 1));   // feeder 20: every nozzle is allowed there
   setJob(h, { components: many });
   const big = build(h, { batch: 8 });
   const bytes = Buffer.byteLength(JSON.stringify(big.plan));

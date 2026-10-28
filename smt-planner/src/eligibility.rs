@@ -21,7 +21,9 @@
 //! over 155 mm of X, so the pockets at each end of the feeder bank are out of reach of
 //! some of them; a head that carries the right nozzle, unmasked and measured, is still not
 //! eligible for a feeder it cannot reach. Without a [`crate::reach::ReachFrame`] this
-//! module behaves exactly as before and says nothing about reach.
+//! module behaves exactly as before and says nothing about reach. A frame that carries the
+//! owner's declared pairs ([`crate::reach::DeclaredReach`]) refuses them here too, also for
+//! a feeder whose pick point is unknown.
 //!
 //! # Why the refusals are carried, not summarised away
 //!
@@ -132,7 +134,7 @@ impl FeederEligibility {
         if self.eligible.is_empty() {
             let mut reasons: Vec<String> = self.refused.iter().map(|r| r.describe()).collect();
             reasons.extend(self.unreachable.iter().map(|(h, r)| match r {
-                ReachRefusal::Outside { .. } => r.describe(),
+                ReachRefusal::Outside { .. } | ReachRefusal::Declared { .. } => r.describe(),
                 other => format!("head {}: {}", h.0, other.describe()),
             }));
             return format!(
@@ -331,12 +333,14 @@ impl EligibilityView {
                     Ok(_) => match &self.reach {
                         None => eligible.push(cfg.head),
                         Some(frame) => {
-                            let verdict = match point {
+                            let geometry = match point {
                                 PickPoint::Known(x, y) => frame.check(cfg.head, x, y).map(|_| ()),
                                 PickPoint::Unknown => Err(ReachRefusal::PointUnknown),
                                 PickPoint::Disagree => Err(ReachRefusal::PointsDisagree),
                             };
-                            match verdict {
+                            // The owner's declared pairs outrank the arithmetic, also when it
+                            // has no pocket to work from.
+                            match frame.judge_feeder(cfg.head, feeder, geometry) {
                                 Ok(()) => eligible.push(cfg.head),
                                 Err(r) => unreachable.push((cfg.head, r)),
                             }
@@ -363,6 +367,7 @@ impl EligibilityView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reach::GeometryVerdict;
     use smt_contract::head::{HeadCalibration, HeadConfig, HeadOffset, NozzleFitment};
     use smt_job::fetch::PickPlace;
 
@@ -616,6 +621,56 @@ mod tests {
         let missing = PickPlace { pick_x_mm: None, pick_y_mm: None, ..pick(1, 3, "0402") };
         let map = v.of(&sequence(vec![missing, pick_at(2, 3, "0402", 300.0, 200.0)]));
         assert!(map.feeders.first().expect("one feeder").eligible.is_empty());
+    }
+
+    fn eight_heads_with_declared_reach() -> EligibilityView {
+        let mut v = eight_heads_with_reach();
+        v.reach = v.reach.map(|f| f.with_declared(crate::reach::DeclaredReach::owner_2026_10_28()));
+        v
+    }
+
+    #[test]
+    fn the_owners_declared_pairs_are_refused_on_a_bank_the_arithmetic_passes() {
+        // Feeders 3 and 76 both at x 300: the arithmetic lets every nozzle reach them. The
+        // declarations take nozzle 8 off feeder 3 and nozzle 1 off feeder 76 all the same.
+        let v = eight_heads_with_declared_reach();
+        let map = v.of(&sequence(vec![
+            pick_at(1, 3, "0402", 300.0, 200.0),
+            pick_at(2, 76, "0402", 300.0, 200.0),
+            pick_at(3, 20, "0402", 300.0, 200.0),
+        ]));
+        let at = |n: i64| map.feeders.iter().find(|f| f.feeder == n).expect("feeder");
+        assert_eq!(at(3).eligible, (1..=7).map(HeadId).collect::<Vec<_>>());
+        assert_eq!(at(76).eligible, (2..=8).map(HeadId).collect::<Vec<_>>());
+        assert_eq!(at(20).eligible.len(), 8, "nothing declared for feeder 20");
+        assert!(matches!(
+            at(3).unreachable.as_slice(),
+            [(HeadId(8), ReachRefusal::Declared { geometry: GeometryVerdict::Disagrees, .. })]
+        ));
+        assert_eq!(map.unreachable_report(), vec!["head 1: feeders 76", "head 8: feeders 3"]);
+        assert!(at(3).describe().contains("heads 8 cannot reach it"), "{}", at(3).describe());
+        // Without the declarations the same bank loses nothing.
+        let plain =
+            eight_heads_with_reach().of(&sequence(vec![pick_at(1, 3, "0402", 300.0, 200.0)]));
+        assert!(plain.unreachable_report().is_empty());
+    }
+
+    #[test]
+    fn a_declared_pair_holds_for_a_feeder_with_no_pick_point() {
+        // No pocket: the arithmetic cannot tell for any head, so the feeder is unpickable,
+        // and for head 8 the reason is the declaration, not the missing point.
+        let v = eight_heads_with_declared_reach();
+        let missing = PickPlace { pick_x_mm: None, pick_y_mm: None, ..pick(1, 3, "0402") };
+        let map = v.of(&sequence(vec![missing]));
+        let f = map.feeders.first().expect("one feeder");
+        assert!(f.eligible.is_empty());
+        let for8 = f.unreachable.iter().find(|(h, _)| *h == HeadId(8)).expect("head 8");
+        assert!(matches!(
+            for8.1,
+            ReachRefusal::Declared { geometry: GeometryVerdict::CannotTell, .. }
+        ));
+        let for2 = f.unreachable.iter().find(|(h, _)| *h == HeadId(2)).expect("head 2");
+        assert_eq!(for2.1, ReachRefusal::PointUnknown);
     }
 
     #[test]

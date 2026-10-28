@@ -15,6 +15,11 @@
 // the old frame) is shown as «؟» and is not refused; an assignment that makes an unreachable pair is refused as a whole, with a fresh
 // read first and nothing changed, for the nozzle, for the feeder, for a group and for the manual form; clearing is never refused.
 //
+// And the owner's declared physical facts (nozzle 8 cannot reach feeders 1 to 6, nozzle 1 cannot reach 74 to 80, 2026-10-28): they are
+// refused whatever the arithmetic says (before any read, with nothing readable, with the geometry agreeing, disagreeing, partly agreeing
+// or unable to tell, with the pocket not taught), on their exact edges and not beside them, the card says for each whether the
+// arithmetic agrees, and the Rust planner's list (smt-planner/src/reach.rs) is the same list.
+//
 // WARNING Nothing here is a safety function. A green run says the page does the arithmetic the server does and refuses what it should; it
 // says nothing about where a tip really is, about a mechanical reason a nozzle must not pick from a feeder, or about the PowerShell side
 // (no pwsh here). The standing residuals are unchanged: a single-channel E-stop that needs a person, and it is the only stop known to
@@ -427,7 +432,15 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
     await h.page("assignFeederNozzle(0, 'nozzle', '6')");
     report(`${name}: the pair is 'unknown', the assignment goes through, the row carries «؟», and the card says it cannot work it out (${want})`,
       h.page('reachPair(6, 3).state') === 'unknown' && JSON.stringify(pairs(h)) === JSON.stringify([[3, 6]]) && h.markup('pnpTableBody').includes('class="tpv-warn"') && !h.markup('pnpTableBody').includes('⛔ نمی‌رسد</span>')
-      && h.text('reachOut').includes('حساب نمی‌شود') && h.text('reachOut').includes(want) && h.markup('reachNozzleBody') === '' && h.errors.length === 0, h.text('reachOut'));
+      && h.text('reachOut').includes('حساب نمی‌شود') && h.text('reachOut').includes(want) && h.errors.length === 0, h.text('reachOut'));
+    // Only what the owner declared is in the table then: nozzle 8 and nozzle 1 lose their declared feeders (said so), every other nozzle is «نامعلوم», and there is no feeder table.
+    const nbm = h.markup('reachNozzleBody');
+    const rowN = n => textOf(nbm.split('</tr>').find(r => r.includes(`<b>N${n} (`)) || '');
+    report(`${name}: the nozzle table lists only the declared feeders (N8: ۱ تا ۶، N1: ۷۴ تا ۸۰, each marked «اعلام‌شده»), says «نامعلوم» for every other nozzle (never «هیچ»), and the feeder table is empty`,
+      rowN(8).includes('۱ تا ۶ (اعلام‌شده)') && rowN(1).includes('۷۴ تا ۸۰ (اعلام‌شده)') && [2, 3, 4, 5, 6, 7].every(n => rowN(n).includes('نامعلوم')) && !nbm.includes('هیچ') && h.markup('reachFeederBody') === '', rowN(8) + ' // ' + rowN(3));
+    report(`${name}: the declared pairs are refused all the same (nozzle 8 on feeder 3, nozzle 1 on feeder 76), with 'geometry' unknown, while an undeclared pair is not`,
+      h.page('reachPair(8, 3).state') === 'no' && h.page('reachPair(8, 3).geometry') === 'unknown' && h.page('reachPair(1, 76).state') === 'no' && h.page('reachPair(1, 76).geometry') === 'unknown'
+      && h.page('reachPair(7, 3).state') === 'unknown' && h.page('reachPair(2, 76).state') === 'unknown');
   }
   const noOff = calOf(); delete noOff.nozzles['6'];
   let h = await fresh({ cal: noOff });
@@ -441,7 +454,139 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
   h.page("machineState.limits = { x_min_safe_mm: 20, x_max_safe_mm: 660, y_min_safe_mm: 20 }");
   report('... and so does one missing limit out of four', h.page('reachPair(1, 3).state') === 'unknown');
   h = await fresh();
-  report('before any read nothing is marked and nothing is refused: no «؟» on a row, the card asks for the read', (() => { setComps(h, [comp('R1', 3, 6)]); return !h.markup('pnpTableBody').includes('tpv-warn') && !h.markup('pnpTableBody').includes('⛔'); })());
+  report('before any read an undeclared pair is neither marked nor refused (R1: nozzle 6 on feeder 3 carries no «؟» and no «⛔ نمی‌رسد»), and the card asks for the read',
+    (() => { setComps(h, [comp('R1', 3, 6)]); h.page('reachRender()'); return !h.markup('pnpTableBody').includes('tpv-warn') && !h.markup('pnpTableBody').includes('⛔ نمی‌رسد</span>') && h.text('reachOut').includes('هنوز از سرور خوانده نشده'); })());
+  report('... but a declared pair is already refused then (R2: nozzle 8 on feeder 3 carries «⛔ نمی‌رسد» with the owner\'s declaration in its title)',
+    (() => { setComps(h, [comp('R1', 3, 6), comp('R2', 3, 8)]); const rows = h.markup('pnpTableBody').split('</tr>'); const row = ref => rows.find(r => r.includes(`<b>${ref}</b>`)) || ''; return !row('R1').includes('⛔ نمی‌رسد</span>') && row('R2').includes('⛔ نمی‌رسد</span>') && row('R2').includes('اعلام کرده است'); })());
+}
+
+// --- 7b. what the owner declared: refused whatever the arithmetic says, and the card compares ---
+{
+  const decl = h => h.page('REACH_DECLARED.map(d => [d.nozzle, d.from, d.to, d.by, d.on])');
+  const h0 = await fresh();
+  report('the declared physical facts are exactly two: nozzle 8 cannot reach feeders 1 to 6 and nozzle 1 cannot reach feeders 74 to 80, both dated 2026-10-28 and attributed to the owner; the list is frozen',
+    JSON.stringify(decl(h0)) === JSON.stringify([[8, 1, 6, 'صاحب دستگاه', '2026-10-28'], [1, 74, 80, 'صاحب دستگاه', '2026-10-28']]) && h0.page('Object.isFrozen(REACH_DECLARED) && REACH_DECLARED.every(d => Object.isFrozen(d))') === true, JSON.stringify(decl(h0)));
+  const dd = (n, f) => h0.page(`reachDeclared(${n}, ${f}) !== null`);
+  report('reachDeclared is exact on its edges: nozzle 8 on feeders 1 and 6 yes, 7 and 0 no; nozzle 1 on 74 and 80 yes, 73 and 81 no; other nozzles and feeders no; a non-integer is never declared',
+    dd(8, 1) && dd(8, 6) && !dd(8, 7) && !dd(8, 0) && dd(1, 74) && dd(1, 80) && !dd(1, 73) && !dd(1, 81) && !dd(7, 3) && !dd(2, 76) && !dd(8, 76) && !dd(1, 3)
+    && h0.page('reachDeclared(8.5, 3)') === null && h0.page("reachDeclared('8', 3)") === null && h0.page('reachDeclared(8, NaN)') === null && h0.page('reachDeclared(null, undefined)') === null);
+
+  // The Rust planner holds the same two declarations: one list in two languages.
+  {
+    const rs = readFileSync(join(here, '..', 'smt-planner', 'src', 'reach.rs'), 'utf8');
+    const at = rs.indexOf('pub fn owner_2026_10_28');
+    const body = rs.slice(at, rs.indexOf('/// What the arithmetic alone says about a declared pair.'));
+    const found = [...body.matchAll(/head:\s*HeadId\((\d+)\),\s*first_feeder:\s*(\d+),\s*last_feeder:\s*(\d+)/g)].map(m => [Number(m[1]), Number(m[2]), Number(m[3])]);
+    const page = decl(h0).map(d => [d[0], d[1], d[2]]);
+    report('the Rust planner (DeclaredReach::owner_2026_10_28) and the page (REACH_DECLARED) hold the same pairs: ' + JSON.stringify(page),
+      at > 0 && JSON.stringify(found) === JSON.stringify(page) && body.includes('"2026-10-28"') && decl(h0).every(d => d[4] === '2026-10-28'), JSON.stringify(found));
+  }
+
+  // a. before any read, and with nothing readable at all: refused, and said so
+  {
+    const h = await fresh({ cal: { throws: true }, view: { throws: true } });
+    const p = h.page('reachPair(8, 3)');
+    report('with nothing read the declared pair is already «no» (declaration, geometry unknown, no violations, no shortfall), and its sentence names the declaration and says the arithmetic cannot judge yet',
+      p.state === 'no' && p.geometry === 'unknown' && p.violations.length === 0 && p.maxShort === 0 && h.page('reachWhyNo(8, 3, reachPair(8, 3))').includes('اعلام کرده است') && h.page('reachWhyNo(8, 3, reachPair(8, 3))').includes('هنوز نمی‌تواند نظر بدهد'), h.page('reachWhyNo(8, 3, reachPair(8, 3))'));
+    report('... the lists disable it before any read: nozzle 8 is disabled for feeder 3 (and still selectable if already chosen), feeder 3 is disabled for nozzle 8, an undeclared option is left open',
+      /\sdisabled/.test((new RegExp('<option value="8"[^>]*>[^<]*</option>').exec(h.page('nozzleOptions(null, 3)')) || [''])[0]) && !/disabled/.test((new RegExp('<option value="7"[^>]*>[^<]*</option>').exec(h.page('nozzleOptions(null, 3)')) || [''])[0])
+      && !/<option value="8"[^>]*disabled/.test(h.page('nozzleOptions(8, 3)')) && /\sdisabled/.test((new RegExp('<option value="3"[^>]*>[^<]*</option>').exec(h.page('feederOptions(null, 8)')) || [''])[0]));
+    setComps(h, [comp('R1', 3, null), comp('R2', 76, null)]);
+    h.page("document.getElementById('groupAssign').checked = false");
+    await h.page("assignFeederNozzle(0, 'nozzle', '8')");
+    report('choosing nozzle 8 for a part on feeder 3 is refused even though nothing could be read (the arithmetic cannot speak, the declaration does): the part is unchanged and the sentence names the declaration and the feeders nozzle 8 loses',
+      JSON.stringify(pairs(h)) === JSON.stringify([[3, null], [76, null]]) && h.text('refusalToast').includes('نازل ۸ به فیدر ۳ نمی‌رسد') && h.text('refusalToast').includes('اعلام کرده است') && h.text('refusalToast').includes('هیچ تغییری اعمال نشد'), h.text('refusalToast'));
+    await h.page("assignFeederNozzle(1, 'nozzle', '1')");
+    report('... and so is nozzle 1 for a part on feeder 76; nozzle 2 for it is accepted (nothing declared, nothing known)',
+      JSON.stringify(pairs(h)) === JSON.stringify([[3, null], [76, null]]) && h.text('refusalToast').includes('نازل ۱ به فیدر ۷۶ نمی‌رسد'), h.text('refusalToast'));
+    await h.page("assignFeederNozzle(1, 'nozzle', '2')");
+    report('... nozzle 2 for the part on feeder 76 goes through', JSON.stringify(pairs(h)) === JSON.stringify([[3, null], [76, 2]]), JSON.stringify(pairs(h)));
+    setComps(h, []);
+    const fill = (ref, fd, nz) => { const set = (id, v) => { h.el(id).value = v; }; set('mRef', ref); set('mX', '10'); set('mY', '20'); set('mVal', '1k'); set('mPkg', '0402'); set('mRot', '0'); set('mSide', 'top'); set('mFeeder', fd); set('mNozzle', nz); };
+    fill('M1', '5', '8');
+    await h.page('addManualComponent(false)');
+    report('the manual form refuses nozzle 8 on feeder 5 although nothing could be read, and the part is not added', h.page('components.length') === 0 && h.alerts.length === 1 && h.alerts[0].includes('نازل ۸ به فیدر ۵ نمی‌رسد') && h.alerts[0].includes('قطعه اضافه نشد'), h.alerts.join(' | '));
+    report('no error anywhere on this path', h.errors.length === 0, h.errors.map(e => String(e && e.message)).join(' | '));
+  }
+
+  // b. the arithmetic agrees (the default world): the declaration and the geometry say the same, and the card says so
+  {
+    const h = await fresh();
+    await h.page('reachEnsure(true)');
+    const p = h.page('reachPair(8, 3)');
+    report('when the geometry agrees (the default world: nozzle 8 over feeder 3 needs G -64.8) the verdict carries both: state no, declared, geometry no, the shortfall of the arithmetic',
+      p.state === 'no' && p.geometry === 'no' && p.violations.length === 1 && p.maxShort > 0 && p.declared.nozzle === 8, JSON.stringify(p));
+    const why = h.page('reachWhyNo(8, 3, reachPair(8, 3))');
+    report('... its sentence names the declaration, says the arithmetic says the same and then gives the arithmetic\'s own reason (the limit and the shortfall)', why.includes('اعلام کرده است') && why.includes('حساب هندسه هم همین را می‌گوید') && why.includes('حد پایین X برابر ۲۰'), why);
+    const out = h.text('reachOut');
+    report('the card says for each declared pair that the arithmetic agrees with all of it, and does not turn amber for that (no unmeasured offsets here would add warn, so only the lines are checked)',
+      out.includes('نازل ۸ از نظر فیزیکی به فیدرهای ۱ تا ۶ نمی‌رسد') && out.includes('نازل ۱ از نظر فیزیکی به فیدرهای ۷۴ تا ۸۰ نمی‌رسد') && (out.match(/حساب هندسه با همهٔ آنها موافق است/g) || []).length === 2 && !out.includes('⚠ حساب هندسه می‌گوید'), out);
+    report('the geometry\'s extra refusals (the nozzles in between, and feeder 10 for nozzle 8) are listed apart from the declared ones: nozzle 5 «۱ تا ۶», nozzle 8 «۱۰» only, nozzle 1 not at all',
+      out.includes('حساب هندسه جدا از اعلام صاحب دستگاه این فیدرها را هم رد می‌کند') && out.includes('نازل ۵: ۱ تا ۶') && out.includes('نازل ۸: ۱۰') && !/نازل ۱: /.test(out.split('\n').find(l => l.includes('جدا از اعلام')) || ''), out);
+  }
+
+  // c. the arithmetic disagrees: the declaration wins, and the card says what to check
+  {
+    const f = feedersOf();
+    for (let i = 1; i <= 6; i++) f[String(i)] = rec(300, 200);   // by the numbers nozzle 8 reaches these (G = 135.2)
+    f['10'] = rec(300, 200);   // and feeder 10, which the default world takes from it, so that nozzle 8 loses nothing but the declared feeders
+    const h = await fresh({ view: viewOf(f) });
+    await h.page('reachEnsure(true)');
+    const p = h.page('reachPair(8, 3)');
+    report('when the geometry says the nozzle reaches (feeders 1 to 6 taught at x 300, nozzle 8 needs G 135.2), the declared pair is still «no»: geometry ok, no violation, no shortfall',
+      p.state === 'no' && p.geometry === 'ok' && p.violations.length === 0 && p.maxShort === 0 && h.page("reachGeometry(8, 3).state") === 'ok', JSON.stringify(p));
+    const why = h.page('reachWhyNo(8, 3, reachPair(8, 3))');
+    report('... its sentence says the arithmetic says the opposite and that the declaration takes precedence', why.includes('اعلام کرده است') && why.includes('خلاف این را می‌گوید') && why.includes('اعلام صاحب دستگاه مقدم است'), why);
+    const out = h.text('reachOut');
+    report('... the card says so with a ⚠ naming what can be wrong (top_link, the offset of nozzle 8, the soft limits, the pockets) and goes amber',
+      out.includes('⚠ حساب هندسه می‌گوید نازل ۸ به فیدرهای ۱ تا ۶ می‌رسد') && out.includes('top_link') && out.includes('آفست نازل ۸') && out.includes('حدهای نرم') && h.cls('reachOut').includes('tpv-warn'), out);
+    report('... the other declared pair (nozzle 1, 74 to 80) still agrees and is reported as such', out.includes('حساب هندسه با همهٔ آنها موافق است'), out);
+    setComps(h, [comp('R1', 3, 8), comp('R2', 3, 7), comp('R3', 3, null)]);
+    const rows = h.markup('pnpTableBody').split('</tr>');
+    const row = ref => rows.find(r => r.includes(`<b>${ref}</b>`)) || '';
+    report('the row of the declared pair is marked «⛔ نمی‌رسد» although the geometry reaches (R1: N8 on F3); the neighbour N7 on F3 is not (R2)', row('R1').includes('⛔ نمی‌رسد</span>') && !row('R2').includes('⛔ نمی‌رسد</span>'));
+    report('the job summary counts it (⛔ 1 قطعه)', h.text('jobSummary').includes('⛔ 1 قطعه نازلی دارد که به فیدرش نمی‌رسد'), h.text('jobSummary'));
+    h.page("document.getElementById('groupAssign').checked = false");
+    await h.page("assignFeederNozzle(2, 'nozzle', '8')");
+    report('choosing nozzle 8 for a part on feeder 3 is refused although the geometry reaches: nothing changes and the sentence carries the declaration',
+      JSON.stringify(pairs(h)) === JSON.stringify([[3, 8], [3, 7], [3, null]]) && h.text('refusalToast').includes('اعلام کرده است') && h.text('refusalToast').includes('هیچ تغییری اعمال نشد'), h.text('refusalToast'));
+    report('the nozzle table shows it too: nozzle 8 loses «۱ تا ۶» with no shortfall («—»)', (() => { const r = textOf((h.markup('reachNozzleBody').split('</tr>').find(x => x.includes('<b>N8 (')) || '').replace(/<\/t[dh]>/g, ' | ')); return r.includes('۱ تا ۶') && /—\s*\|\s*$/.test(r); })());
+    const n = h.page('reachUnreachableCount()');
+    report('reachUnreachableCount counts the declared pairs (1 here)', n === 1, String(n));
+  }
+
+  // d. mixed: the geometry agrees with part of the declaration only
+  {
+    const f = feedersOf();
+    for (let i = 4; i <= 6; i++) f[String(i)] = rec(300, 200);   // feeders 1 to 3 stay at x 100 (agree), 4 to 6 reach by the numbers
+    const h = await fresh({ view: viewOf(f) });
+    await h.page('reachEnsure(true)');
+    const out = h.text('reachOut');
+    report('a declaration the geometry agrees with in part says which feeders agree and which do not: «با فیدرهای ۱ تا ۳ موافق است» and «نازل ۸ به فیدرهای ۴ تا ۶ می‌رسد»',
+      out.includes('حساب هندسه با فیدرهای ۱ تا ۳ موافق است') && out.includes('⚠ حساب هندسه می‌گوید نازل ۸ به فیدرهای ۴ تا ۶ می‌رسد'), out);
+  }
+
+  // e. a declared feeder whose pocket is not taught: refused, listed, and the geometry «نامعلوم» for it
+  {
+    const f = feedersOf();
+    delete f['80']; delete f['5'];
+    const h = await fresh({ view: viewOf(f) });
+    await h.page('reachEnsure(true)');
+    const m = h.page('(() => { const x = reachMatrix(); return { b1: x.blocked["1"], b8: x.blocked["8"], untaught: x.untaught }; })()');
+    report('an untaught pocket on a declared feeder is still refused and still listed as lost (nozzle 1 loses 80, nozzle 8 loses 5), and the untaught list has them',
+      m.b1.includes(80) && m.b8.includes(5) && JSON.stringify(m.untaught) === JSON.stringify([5, 40, 41, 80]) && h.page('reachPair(8, 5).state') === 'no' && h.page('reachPair(8, 5).geometry') === 'unknown', JSON.stringify(m));
+    const out = h.text('reachOut');
+    report('... the card says the geometry cannot tell for feeder 5 (nozzle 8) and 80 (nozzle 1), and that the pocket is not taught', out.includes('برای فیدرهای ۵ حساب هندسه هنوز چیزی نمی‌تواند بگوید') && out.includes('برای فیدرهای ۸۰ حساب هندسه هنوز چیزی نمی‌تواند بگوید') && out.includes('آموزش داده نشده'), out);
+  }
+
+  // f. the declaration is not widened: a pair next to it is judged by the numbers alone
+  {
+    const h = await fresh();
+    await h.page('reachEnsure(true)');
+    report('feeder 7 for nozzle 8 and feeder 73 for nozzle 1 are not declared: each carries no declaration and goes by the numbers (nozzle 8 on 7 is ok, nozzle 1 on 73 is ok)',
+      h.page('reachPair(8, 7).declared') === undefined && h.page('reachPair(8, 7).state') === 'ok' && h.page('reachPair(1, 73).declared') === undefined && h.page('reachPair(1, 73).state') === 'ok');
+    report('the declared set can only be read, never written, by the page: the block has no assignment to REACH_DECLARED and no splice/push on it', (() => { const b = blkCode; return !/REACH_DECLARED\s*(=[^=]|\.(push|pop|splice|shift|unshift|length\s*=))/.test(b.replace('const REACH_DECLARED = Object.freeze([', '')); })());
+  }
 }
 
 // --- 8. the read fails: what was read stays, and it says so ---

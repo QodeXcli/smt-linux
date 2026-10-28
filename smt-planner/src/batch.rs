@@ -409,7 +409,9 @@ impl Batcher {
         let Some(frame) = &self.reach else {
             return Ok(());
         };
-        frame.check_opt(head, p.pick_x_mm.zip(p.pick_y_mm)).map_err(|r| (ReachStage::Pick, r))?;
+        frame
+            .check_feeder(head, p.feeder, p.pick_x_mm.zip(p.pick_y_mm))
+            .map_err(|r| (ReachStage::Pick, r))?;
         frame.check(head, p.place_x_mm, p.place_y_mm).map_err(|r| (ReachStage::Place, r))?;
         Ok(())
     }
@@ -892,6 +894,46 @@ mod tests {
             plan.batches.first().and_then(|b| b.picks.first()).map(|p| p.head),
             Some(HeadId(2))
         );
+    }
+
+    #[test]
+    fn a_declared_pair_is_refused_at_the_pick_although_the_arithmetic_reaches() {
+        // Both heads reach pick and place on this travel; the owner declared head 2 cannot
+        // pick from feeder 16 (the feeder of TWO_PARTS), so the group is refused at the pick.
+        let (_job, seq) = sequence(TWO_PARTS);
+        let declared = vec![crate::reach::DeclaredReach {
+            head: HeadId(2),
+            first_feeder: 16,
+            last_feeder: 16,
+            by: "the owner".to_owned(),
+            on: "2026-10-28".to_owned(),
+        }];
+        let wide = || frame((-700.0, 700.0), (-700.0, 700.0), 100.0);
+        let b = Batcher {
+            bank: bank_with(&[1, 2]),
+            nozzle_for_footprint: library(501),
+            assignment: HeadAssignment::AsProgrammed,
+            reach: Some(wide()),
+        };
+        assert!(b.batch(&seq).is_complete(), "no declaration, no refusal");
+        let b = Batcher { reach: Some(wide().with_declared(declared)), ..b };
+        let plan = b.batch(&seq);
+        match plan.refusals.first() {
+            Some(BatchRefusal::Unreachable { head, stage, refusal, .. }) => {
+                assert_eq!((*head, *stage), (HeadId(2), ReachStage::Pick));
+                assert!(
+                    matches!(
+                        refusal,
+                        ReachRefusal::Declared {
+                            geometry: crate::reach::GeometryVerdict::Disagrees,
+                            ..
+                        }
+                    ),
+                    "{refusal:?}"
+                );
+            }
+            other => panic!("expected Unreachable, got {other:?}"),
+        }
     }
 
     #[test]

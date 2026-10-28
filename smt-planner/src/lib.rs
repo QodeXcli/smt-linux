@@ -74,5 +74,8 @@ pub use optimize::{CostModel, OptimizedRoute, RouteOptimizer};
 pub use overlap::{FeederAdvance, OverlapPlan, PickEvent};
 pub use planner::{Plan, PlanDefect, Planner};
 pub use program::{MotionProgram, PlannedOp};
-pub use reach::{GantryEnvelope, HeadReachOffset, Reach, ReachFrame, ReachRefusal};
+pub use reach::{
+    DeclaredReach, GantryEnvelope, GeometryVerdict, HeadReachOffset, Reach, ReachFrame,
+    ReachRefusal,
+};
 pub use slots::{SlotPlan, SlotPlanner};

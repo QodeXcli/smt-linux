@@ -84,7 +84,7 @@ file, where most feeders carry a **−15** in their Z-depth column (`fdsj.txt`),
   travel limits; the positive limit is still unmeasured (home each axis to both ends).
 - **`fzku.txt:z_pick/z_place_speed` unit** — *not closed.* Z stroke = 15 mm is known now,
   but the speed unit (2000 = steps/s? mm/min?) is still unstated.
-- **`fdsj.txt:slot.pick_angle`** — *informed.* The feeder angle column is present (mostly 0);
+- **`fdsj.txt:slot.angle_comp`** — *informed.* The feeder angle column is present (mostly 0);
   the 0–360 vs signed convention still needs one placement at a known non-zero angle to pin.
 - **`xjsj.txt:pixel_scale`** — *not closed.* Needs the camera calibration run.
 

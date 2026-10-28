@@ -19,6 +19,37 @@ fn fixtures() -> PathBuf {
 }
 
 #[test]
+fn the_contracts_feeder_snapshot_agrees_with_the_real_export_column_for_column() {
+    // `smt_contract::migration::legacy_snapshot` is typed by hand from the reverse-engineering
+    // report and is a profile-freeze input. It once held the pick height in the angle's place
+    // and the angle in the height's; this pins every slot it carries to the parsed export.
+    let files = load_dir(fixtures()).expect("the fixture directory loads");
+    let feeders = files.feeders.expect("fdsj.txt present");
+    let snapshot = smt_contract::migration::legacy_snapshot().expect("the snapshot is valid");
+    assert!(!snapshot.feeders.is_empty());
+    for row in &snapshot.feeders {
+        let slot = row.slot.value;
+        let parsed = feeders
+            .slots
+            .iter()
+            .find(|s| s.index == slot)
+            .unwrap_or_else(|| panic!("slot {slot} of the snapshot is absent from the export"));
+        assert_eq!(row.x.value(), parsed.x_mm, "slot {slot} x");
+        assert_eq!(row.y.value(), parsed.y_mm, "slot {slot} y");
+        assert_eq!(
+            Some(row.angle_comp.value()),
+            parsed.angle_comp_deg,
+            "slot {slot} angle compensation"
+        );
+        assert_eq!(
+            Some(row.pick_height_legacy.value()),
+            parsed.pick_height_legacy_mm,
+            "slot {slot} pick height"
+        );
+    }
+}
+
+#[test]
 fn the_real_files_load_and_agree_with_the_owners_machine() {
     let files = load_dir(fixtures()).expect("the fixture directory loads");
 

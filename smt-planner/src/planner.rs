@@ -53,7 +53,7 @@ pub enum PlanDefect {
     },
     /// A feeder's 角度补偿 angle compensation is not zero. It is applied at the pick, but
     /// which way a positive compensation turns the nozzle on this machine is unmeasured
-    /// (the contract's `fdsj.txt:slot.pick_angle` gap, which also says a compensation is
+    /// (the contract's `fdsj.txt:slot.angle_comp` gap, which also says a compensation is
     /// never applied to a commanded angle until it is), so a plan carrying this is not
     /// production-ready and must not drive the real machine. Reported once per feeder.
     AngleCompensationSignUnmeasured {

@@ -110,9 +110,10 @@ turns the nozzle is unmeasured, so a non-zero one leaves the plan not production
 (`AngleCompensationSignUnmeasured`), and a lane whose compensation is empty has its
 placements skipped (`AngleCompensationMissing`) rather than picked at whatever rotation the
 last placement left.
-`smt_contract::migration`'s legacy snapshot still carries the report's labels
-(`FeederSlotCalibration::pick_angle` holds the `-15` / `-27` heights); nothing reads it to
-move anything.
+`smt_contract::migration`'s legacy snapshot carries the same labels as the parser
+(`FeederSlotCalibration::angle_comp` is `0.00`, `pick_height_legacy` holds the `-15` /
+`-27` heights); it once swapped them, and a test now pins the two columns. Nothing reads
+it to move anything.
 
 ### 2.4 DECODED — the nozzle table is height + offsets + a mask
 

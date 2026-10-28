@@ -74,7 +74,7 @@ pub struct FeederSlot {
     pub y_mm: f64,
     /// Column 5, 角度补偿: the lane's angle compensation, degrees, signed. `0` on every
     /// lane of the real export. Which way a positive value turns the nozzle on this
-    /// machine is unmeasured (`smt_contract::migration`'s `fdsj.txt:slot.pick_angle`
+    /// machine is unmeasured (`smt_contract::migration`'s `fdsj.txt:slot.angle_comp`
     /// gap).
     pub angle_comp_deg: Option<f64>,
     /// Column 6, 取料高度: the height the vendor software picked at, millimetres in its

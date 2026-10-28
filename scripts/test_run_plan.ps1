@@ -347,11 +347,11 @@ Check ($r0.kind -eq 'run_plan_check') "(3) the answer says what it is: kind run_
 # =====================================================================================================================
 $codes = Get-RunPlanCodes
 $allCodes = @($codes.problems) + @($codes.warnings)
-Check (@($codes.problems).Count -eq 31 -and @($codes.warnings).Count -eq 13) "(1) 31 problem codes and 13 warning codes"
+Check (@($codes.problems).Count -eq 32 -and @($codes.warnings).Count -eq 13) "(1) 32 problem codes and 13 warning codes"
 Check ((@($allCodes | Sort-Object -Unique)).Count -eq $allCodes.Count) "(1) no code is in the list twice, or in both lists"
 Check (@($allCodes | Where-Object { $_ -notmatch '^[a-z][a-z0-9]*(_[a-z0-9]+)*$' }).Count -eq 0) "(1) every code is a stable snake_case name"
 foreach ($c in @('gantry_not_ready', 'head_unreachable', 'head_rebooted', 'gantry_board_restarted', 'gantry_board_silent', 'nozzle_not_fitted', 'nozzle_unhomed', 'calib_unreadable', 'calib_frame', 'top_link_missing', 'offset_missing', 'nozzle_tip_unknown',
-        'feeder_not_taught', 'feeder_kind_unknown', 'feeder_depth_unknown', 'board_not_touched', 'place_outside_touched_area', 'package_thickness_unknown', 'depth_over_max', 'target_outside_limits',
+        'feeder_not_taught', 'feeder_kind_unknown', 'feeder_depth_unknown', 'board_not_touched', 'place_outside_touched_area', 'package_thickness_unknown', 'depth_over_max', 'target_outside_limits', 'nozzle_cannot_reach_feeder',
         'reject_not_taught', 'batch_invalid', 'run_active', 'homing_active', 'bottom_side_part')) {
     Check (@($codes.problems) -contains $c) "(1) the plan's problem code $c is in the list"
 }
@@ -702,6 +702,62 @@ Expect-Alone $res 'target_outside_limits' "(5) a pick point on the lower limit (
 Reset-Machine; $w = New-World; $w.cycle.reject.x_mm = 30.0; $res = Invoke-World $w 'pick_to_reject'
 Expect-Alone $res 'target_outside_limits' "(5) a reject station the nozzles cannot reach (x 30 less 12.5 is 17.5 for nozzle 1): target_outside_limits"
 Check (@(Get-Finding $res.problems 'target_outside_limits' | Where-Object { $_.args.where -eq 'reject' }).Count -ge 1) "(5) ... where reject"
+# the owner's declared pairs (Get-DeclaredReach): a nozzle that cannot physically get over a feeder, whatever the arithmetic says. The base
+# world's pairs (nozzles 1 to 4 on feeders 3, 5 and 7) are not declared, so every fixture below changes placement 0 to the pair it tests.
+# Nozzle 8 is fitted, has an offset (154.0) and, once it has a tip delta, a depth; its place points are put well inside the limits and the
+# touched area (x 250, y 120), so that the declaration is the only thing the plan is refused for.
+function Set-DeclaredPair($w, [int]$nozzle, [int]$feeder) {
+    if (-not $w.cycle.tips.Contains([string]$nozzle) -and $nozzle -ne 1) { $w.cycle.tips[[string]$nozzle] = [ordered]@{ delta_mm = 0.0; source = 'touch' } }
+    if (-not $w.feeders.feeders.Contains([string]$feeder)) { $w.feeders.feeders[[string]$feeder] = New-WorldFeeder 200.0 40.0 20.0 0.0 }
+    $w.plan.placements[0].feeder = $feeder
+    $w.plan.placements[0].nozzle = $nozzle
+    $w.plan.placements[0].x_mm = 250.0
+    $w.plan.placements[0].y_mm = 120.0
+}
+foreach ($pair in @(@(8, 1), @(8, 6), @(8, 41), @(8, 46), @(1, 34), @(1, 40), @(1, 74), @(1, 80))) {
+    Reset-Machine; $w = New-World; Set-DeclaredPair $w $pair[0] $pair[1]; $res = Invoke-World $w
+    Expect-Alone $res 'nozzle_cannot_reach_feeder' ("(5) nozzle " + $pair[0] + " on feeder " + $pair[1] + " (declared by the owner, taught and inside the limits): nozzle_cannot_reach_feeder alone")
+    $df = @(Get-Finding $res.problems 'nozzle_cannot_reach_feeder')
+    Check ($df.Count -eq 1 -and $df[0].args.feeder -eq $pair[1] -and $df[0].args.nozzle -eq $pair[0] -and $df[0].args.on -eq '2026-10-28') ("(5) ... one finding, naming feeder " + $pair[1] + ", nozzle " + $pair[0] + " and the date of the declaration")
+}
+foreach ($pair in @(@(8, 7), @(8, 40), @(8, 47), @(1, 33), @(1, 41), @(1, 73), @(5, 76), @(5, 36), @(7, 3), @(7, 44))) {
+    Reset-Machine; $w = New-World; Set-DeclaredPair $w $pair[0] $pair[1]; $res = Invoke-World $w
+    Expect-Problems $res @() ("(5) nozzle " + $pair[0] + " on feeder " + $pair[1] + ", just outside a declared range, is not refused")
+}
+# every mode visits the pocket, so every mode refuses
+foreach ($mode in @('air', 'pick_to_reject', 'production')) {
+    Reset-Machine; $w = New-World; Set-DeclaredPair $w 8 3; $res = Invoke-World $w $mode
+    Expect-Alone $res 'nozzle_cannot_reach_feeder' ("(5) nozzle 8 on feeder 3 in mode " + $mode + ": nozzle_cannot_reach_feeder")
+}
+# one finding for each declared PAIR: the same pair on two placements is one finding, two pairs are two
+Reset-Machine; $w = New-World; Set-DeclaredPair $w 8 3
+$w.plan.placements[4].nozzle = 8; $w.plan.placements[4].feeder = 3; $w.plan.placements[4].x_mm = 250.0; $w.plan.placements[4].y_mm = 120.0
+$res = Invoke-World $w
+Expect-Alone $res 'nozzle_cannot_reach_feeder' "(5) the same declared pair on two placements (nozzle 8 on feeder 3, idx 0 and 4) is refused"
+Check (@(Get-Finding $res.problems 'nozzle_cannot_reach_feeder').Count -eq 1) "(5) ... as one finding: one per pair, not per placement"
+Reset-Machine; $w = New-World; Set-DeclaredPair $w 8 3
+$w.plan.placements[1].nozzle = 1; $w.plan.placements[1].feeder = 74; $w.plan.placements[1].x_mm = 250.0; $w.plan.placements[1].y_mm = 120.0
+$w.plan.placements[0].nozzle = 8; $w.plan.placements[0].feeder = 3
+$w.feeders.feeders['74'] = New-WorldFeeder 200.0 40.0 20.0 0.0
+$w.plan.batches = @(@(0, 1, 2, 3), @(4, 5))
+$res = Invoke-World $w
+Expect-Alone $res 'nozzle_cannot_reach_feeder' "(5) two different declared pairs (nozzle 8 on feeder 3 and nozzle 1 on feeder 74): refused"
+$df = @(Get-Finding $res.problems 'nozzle_cannot_reach_feeder')
+Check ($df.Count -eq 2 -and ((@($df | ForEach-Object { [string]$_.args.nozzle + "/" + [string]$_.args.feeder } | Sort-Object)) -join ",") -eq "1/74,8/3") "(5) ... as two findings, one for each pair"
+# the declaration needs no feeder or calibration data: it is raised when the feeder was never taught, and when the calibration cannot be read
+Reset-Machine; $w = New-World; Set-DeclaredPair $w 8 3; $w.feeders.feeders.Remove('3'); $res = Invoke-World $w
+Check (@(Get-Finding $res.problems 'nozzle_cannot_reach_feeder').Count -eq 1 -and @(Get-Finding $res.problems 'feeder_not_taught').Count -eq 1) "(5) a declared pair on a feeder that was never taught: the declaration AND feeder_not_taught, neither hides the other"
+Reset-Machine; $w = New-World; Set-DeclaredPair $w 8 3; $w.calibText = "<none>"; $res = Invoke-World $w
+Check (@(Get-Finding $res.problems 'nozzle_cannot_reach_feeder').Count -eq 1 -and @(Get-Finding $res.problems 'calib_unreadable').Count -eq 1) "(5) a declared pair with no nozzle-calibration.json: the declaration AND calib_unreadable"
+# the arithmetic's refusal is raised as well when it also holds: the owner's word and the soft limits say different things
+Reset-Machine; $w = New-World; Set-DeclaredPair $w 8 3; $w.feeders.feeders['3'].x_mm = 95.0; $res = Invoke-World $w
+Expect-Problems $res @('nozzle_cannot_reach_feeder', 'target_outside_limits') "(5) a declared pair whose pocket the soft limits also refuse (95 less 12.5 less 154 is -71.5): both findings, neither hides the other"
+Check (@(Get-Finding $res.problems 'target_outside_limits')[0].args.where -eq 'pick' -and @(Get-Finding $res.problems 'target_outside_limits')[0].args.nozzle -eq 8) "(5) ... the soft-limit one is the pick, for nozzle 8"
+# a bottom-side part is not picked (the page leaves it out too), so its pair is not judged: only bottom_side_part
+Reset-Machine; $w = New-World; Set-DeclaredPair $w 8 3; $w.plan.placements[0].side = 'bottom'; $res = Invoke-World $w
+Expect-Alone $res 'bottom_side_part' "(5) a bottom-side part on a declared pair: only bottom_side_part (a part that is not picked has no pair to judge)"
+# the check reads and writes nothing for it, as for every other finding
+Check ($script:forbiddenCalls.Count -eq 0 -and @($script:zmcCmds | Where-Object { $_ -notlike '?IDLE(*' }).Count -eq 0) "(5) ... and the declared-pair check sent nothing, moved nothing and wrote nothing (its only ZMC commands are the ?IDLE reads)"
 # reject
 Reset-Machine; $w = New-World; $w.cycle.reject = $null; $res = Invoke-World $w 'pick_to_reject'
 Expect-Alone $res 'reject_not_taught' "(5) pick_to_reject with no reject station: reject_not_taught"

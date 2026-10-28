@@ -4606,11 +4606,53 @@ function Invoke-TipPreview([string]$nozText, $idText, $xText, $yText) {
     return @{ ok = $true; text = ""; code = ""; message = $msg; preview = $preview }
 }
 
-# Moves nozzle n's tip over feeder f's taught pocket.
+# The nozzle and feeder pairs the owner declared physically unreachable (2026-10-28), refused whatever the arithmetic says. The head
+# carries the eight nozzles side by side, so the nozzles at either end of it cannot get over the feeders at the end of the bank on their
+# side: nozzle 8 cannot reach feeders 1 to 6 and 41 to 46, nozzle 1 cannot reach 34 to 40 and 74 to 80 (the feeders stand in two rows,
+# 1 to 40 and 41 to 80, 41 facing 1 and 80 facing 40, both running the same way along X). `side` is the END OF THE X TRAVEL a declaration
+# describes ('min' for nozzle 8, 'max' for nozzle 1), not a row of feeders; the rows are told apart by the feeder numbers.
+# ONE LIST IN THREE PLACES, held equal by scripts/test_reach_page.mjs: this one, REACH_DECLARED in webui/index.html and
+# DeclaredReach::owner_2026_10_28 in smt-planner/src/reach.rs. A limit the owner states later goes into all three as its own entry.
+# The run-plan check (cycle.ps1, code nozzle_cannot_reach_feeder) and the nozzle-to-feeder move (Invoke-NozzleGoFeeder) refuse by it.
+# ⚠ A planning refusal, not a safety function: a statement of the owner's, held by this host and nothing else. The E-stop is
+# single-channel and needs a person, and it is the only stop known to reach all three controllers; there is no external device
+# monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the
+# vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven. Only the numbers a nozzle reaches are declared here;
+# a mechanical obstacle the owner has not named is not known to this list.
+function Get-DeclaredReach {
+    return @(
+        @{ nozzle = 8; first = 1; last = 6; side = 'min'; by = 'the owner'; on = '2026-10-28' },
+        @{ nozzle = 8; first = 41; last = 46; side = 'min'; by = 'the owner'; on = '2026-10-28' },
+        @{ nozzle = 1; first = 34; last = 40; side = 'max'; by = 'the owner'; on = '2026-10-28' },
+        @{ nozzle = 1; first = 74; last = 80; side = 'max'; by = 'the owner'; on = '2026-10-28' }
+    )
+}
+
+# The declaration that covers nozzle $n at feeder $f, or $null when none does. Pure: it reads the list and nothing else.
+function Find-DeclaredReach([int]$n, [int]$f) {
+    foreach ($d in @(Get-DeclaredReach)) {
+        if ([int]$d.nozzle -eq $n -and $f -ge [int]$d.first -and $f -le [int]$d.last) { return $d }
+    }
+    return $null
+}
+
+# Moves nozzle n's tip over feeder f's taught pocket. A pair the owner declared unreachable (Get-DeclaredReach) is refused first, taught
+# or not and whatever the arithmetic would say: nothing is read from the feeders file and nothing is sent. An unreadable nozzle number is
+# left to Invoke-NozzleGoTo, which refuses it with its own code, as before.
+# ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no
+# controller- or drive-enforced travel limit (the soft limits live only in this host); racking (Y1 against Y2) undetected; the vendor
+# boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
 function Invoke-NozzleGoFeeder([string]$nozText, [string]$idText) {
     $id = Read-CycleInteger $idText 1 $cycleFeederCount "feeder"
     if (-not $id.ok) { return (New-CycleFailure $id.why "feeder_id") }
     $fd = [int]$id.value
+    $nzDecl = Read-CycleInteger $nozText 1 ([int]$headCfg.nozzle_count) "nozzle"
+    if ($nzDecl.ok) {
+        $dc = Find-DeclaredReach ([int]$nzDecl.value) $fd
+        if ($null -ne $dc) {
+            return (New-CycleFailure ("nozzle " + [int]$nzDecl.value + " cannot physically reach feeder " + $fd + " (declared by " + [string]$dc.by + " on " + [string]$dc.on + "), so no move was sent") "nozzle_cannot_reach_feeder")
+        }
+    }
     $st = Get-FeedersFileState
     if ($st.problem) { return (New-CycleFailure $st.problem "feeders_file") }
     $rec = $st.data.feeders[[string]$fd]

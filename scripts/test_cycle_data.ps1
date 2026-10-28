@@ -47,6 +47,9 @@
 #        when it is not measured, the soft limits reported and not refused, a pocket taught under another datum named as such, every
 #        refusal with its code as the answer and no journal entry, and a batch of previews that moves nothing, syncs nothing, reads and
 #        sends nothing to the ZMC, journals nothing, sets no last message and leaves the four files byte for byte as they were;
+#  (26)  the nozzle-to-feeder move (POST /api/nozzle/go-feeder) refuses the pairs the owner declared physically unreachable (nozzle 8
+#        on feeders 1-6 and 41-46, nozzle 1 on 34-40 and 74-80), before the feeder file or the calibration is read, with
+#        nozzle_cannot_reach_feeder and no move; the pairs next to them are not held back by it; the list is exactly those four;
 #
 # WARNING None of this is a safety function, and it adds none. Teaching moves nothing; a pick or place depth is a commanded depth,
 # not a measurement of a lift; the Z timing model a route sets is the operator's figure, not one this server measured; and the
@@ -1201,6 +1204,134 @@ Check ($tipRoute.Length -gt 200 -and $hitsRoute.Count -eq 0 -and $tipRouteCode -
     ("(25) the route answers a refusal itself, as the answer (ok false, the text and the code), not through Send-Refusal, and sets no machine state; it names none of the calls that move, read the ZMC or write (found: " + ($hitsRoute -join ", ") + ")")
 Check ($tipRoute -match 'Residuals, restated' -and $tipRoute -match 'E-stop is single-channel') "(25) the route's comment restates the residuals, as its neighbours do"
 Check ($tipFn -match 'motion = \$false' -and $tipFn -match 'written = \$false') "(25) the answer says motion false and written false, as values"
+
+# =====================================================================================================================
+# (26): POST /api/nozzle/go-feeder and the pairs the owner declared physically unreachable (Get-DeclaredReach). The head carries the
+# nozzles side by side, so nozzle 8 cannot get over feeders 1 to 6 and 41 to 46 and nozzle 1 cannot get over 34 to 40 and 74 to 80 (two
+# rows of feeders, 1 to 40 and 41 to 80, 41 facing 1 and 80 facing 40). Such a move is refused first, whatever the arithmetic or the
+# soft limits would say; the pairs beside them are left to the checks they always had.
+# =====================================================================================================================
+function Set-CalibWithNozzle8 {
+    $o = [ordered]@{
+        version = 1; offset_frame = 'nozzle_1'
+        top_link = [ordered]@{ x_mm = 10.0; y_mm = 5.0 }
+        nozzles = [ordered]@{
+            '1' = [ordered]@{ offset_x_mm = 0.0; offset_y_mm = 0.0; calibrated = $true; focus_z_steps = 1000 }
+            '2' = [ordered]@{ offset_x_mm = 1.5; offset_y_mm = -2.0; calibrated = $true; focus_z_steps = 1030 }
+            '8' = [ordered]@{ offset_x_mm = 154.0; offset_y_mm = -0.05; calibrated = $true; focus_z_steps = 1100 }
+        }
+    }
+    Write-TestText $calibFile ($o | ConvertTo-Json -Depth 6)
+}
+function Teach-Feeders([int[]]$ids) {
+    Set-Gantry 300.0 50.0
+    foreach ($i in $ids) { [void](Invoke-FeederTeach ([string]$i)) }
+}
+function GoFeeder([string]$nozzle, [string]$id) {
+    $script:moveCalls.Clear()
+    $script:refusalCount = 0
+    Invoke-CycleRoute "/api/nozzle/go-feeder" "POST" @{ nozzle = $nozzle; id = $id }
+}
+
+# (a) the list is exactly the four declarations, and the lookup is exact on its edges
+$dl = @(Get-DeclaredReach)
+Check ($dl.Count -eq 4) "(26) the declared list holds exactly four declarations"
+$dlWant = @(@(8, 1, 6, 'min'), @(8, 41, 46, 'min'), @(1, 34, 40, 'max'), @(1, 74, 80, 'max'))
+$dlHave = @($dl | ForEach-Object { ,@([int]$_.nozzle, [int]$_.first, [int]$_.last, [string]$_.side) })
+$dlSame = ($dlHave.Count -eq 4)
+for ($q = 0; $q -lt $dlHave.Count -and $q -lt 4; $q++) { if (($dlHave[$q] -join ",") -ne ($dlWant[$q] -join ",")) { $dlSame = $false } }
+Check $dlSame "(26) ... nozzle 8 on 1-6 and 41-46 (end of travel min), nozzle 1 on 34-40 and 74-80 (end of travel max), in that order"
+Check (@($dl | Where-Object { $_.by -ne 'the owner' -or $_.on -ne '2026-10-28' }).Count -eq 0) "(26) ... each one by the owner, on 2026-10-28"
+$edges = @(
+    @{ n = 8; f = 1; d = $true }, @{ n = 8; f = 6; d = $true }, @{ n = 8; f = 41; d = $true }, @{ n = 8; f = 46; d = $true },
+    @{ n = 8; f = 0; d = $false }, @{ n = 8; f = 7; d = $false }, @{ n = 8; f = 40; d = $false }, @{ n = 8; f = 47; d = $false },
+    @{ n = 1; f = 34; d = $true }, @{ n = 1; f = 40; d = $true }, @{ n = 1; f = 74; d = $true }, @{ n = 1; f = 80; d = $true },
+    @{ n = 1; f = 33; d = $false }, @{ n = 1; f = 41; d = $false }, @{ n = 1; f = 73; d = $false }, @{ n = 1; f = 81; d = $false },
+    @{ n = 7; f = 3; d = $false }, @{ n = 7; f = 44; d = $false }, @{ n = 2; f = 76; d = $false }, @{ n = 2; f = 36; d = $false },
+    @{ n = 8; f = 76; d = $false }, @{ n = 8; f = 36; d = $false }, @{ n = 1; f = 3; d = $false }, @{ n = 1; f = 43; d = $false }
+)
+$badEdges = @($edges | Where-Object { ($null -ne (Find-DeclaredReach $_.n $_.f)) -ne $_.d } | ForEach-Object { "n" + $_.n + "/f" + $_.f })
+Check ($badEdges.Count -eq 0) ("(26) Find-DeclaredReach is exact on every edge, on both rows (wrong: " + ($badEdges -join ", ") + ")")
+$fdHit = Find-DeclaredReach 8 44
+Check ($fdHit.on -eq '2026-10-28' -and $fdHit.side -eq 'min' -and $fdHit.first -eq 41 -and $fdHit.last -eq 46) "(26) a hit returns the declaration that covers it (nozzle 8 at 44: the 41-46 one, end of travel min)"
+
+# (b) every edge of a declared range is refused, whatever the feeder file and the calibration say: taught or not, with the offset or without
+$declaredEdges = @($edges | Where-Object { $_.d -and $_.f -ge 1 -and $_.f -le 80 })
+foreach ($e in $declaredEdges) {
+    Reset-Fixture
+    Set-CalibWithNozzle8
+    Teach-Feeders @([int]$e.f)
+    $before = Tip-Snapshot
+    GoFeeder ([string]$e.n) ([string]$e.f)
+    $ok = ($script:refusalCount -eq 1 -and $script:refusal.code -eq "nozzle_cannot_reach_feeder" -and $script:moveCalls.Count -eq 0 -and $null -eq $script:sent)
+    $ok = $ok -and ([string]$script:refusal.text -like ("nozzle " + $e.n + " cannot physically reach feeder " + $e.f + " *declared by the owner on 2026-10-28*no move was sent"))
+    Check $ok ("(26) nozzle " + $e.n + " to feeder " + $e.f + " (declared, taught, calibrated) is refused: nozzle_cannot_reach_feeder, no move, the text names the pair and the declaration")
+    $after = Tip-Snapshot
+    Check ($after.moves -eq $before.moves -and $after.zmcExecs -eq $before.zmcExecs -and (Same-Bytes $after.feeders $before.feeders) -and (Same-Bytes $after.cycle $before.cycle) -and (Same-Bytes $after.calib $before.calib)) ("(26) ... and it wrote nothing and sent nothing to the ZMC (nozzle " + $e.n + ", feeder " + $e.f + ")")
+}
+
+# (c) the pairs beside the declared ranges are not held back by the declaration: the move is sent, to the arithmetic's target
+foreach ($e in @($edges | Where-Object { -not $_.d -and $_.f -ge 1 -and $_.f -le 80 -and @(1, 2, 8) -contains $_.n })) {
+    Reset-Fixture
+    Set-CalibWithNozzle8
+    Teach-Feeders @([int]$e.f)
+    GoFeeder ([string]$e.n) ([string]$e.f)
+    $ok = ($script:refusalCount -eq 0 -and $script:moveCalls.Count -eq 1 -and $null -ne $script:sent)
+    Check $ok ("(26) nozzle " + $e.n + " to feeder " + $e.f + " (not declared) is not held back by the declaration: one move is sent")
+}
+Reset-Fixture; Set-CalibWithNozzle8; Teach-Feeders @(7)
+GoFeeder "8" "7"
+Check ($script:moveCalls.Count -eq 1 -and [Math]::Abs([double]$script:moveCalls[0].x - (300.0 - 10.0 - 154.0)) -lt 1e-9 -and [Math]::Abs([double]$script:moveCalls[0].y - (50.0 - 5.0 + 0.05)) -lt 1e-9) "(26) ... and the target is the pocket less top_link less the nozzle's offset (nozzle 8 at feeder 7: X 136, Y 45.05), as before"
+
+# (d) the declaration comes first: before the feeders file is read (an untaught feeder), and before the calibration is asked for the nozzle
+Reset-Fixture; Set-CalibWithNozzle8
+GoFeeder "1" "80"
+Check ($script:refusalCount -eq 1 -and $script:refusal.code -eq "nozzle_cannot_reach_feeder" -and $script:moveCalls.Count -eq 0) "(26) nozzle 1 to feeder 80, which was never taught, is refused as declared, not as feeder_not_taught"
+Reset-Fixture; Teach-Feeders @(3)
+GoFeeder "8" "3"
+Check ($script:refusalCount -eq 1 -and $script:refusal.code -eq "nozzle_cannot_reach_feeder" -and $script:moveCalls.Count -eq 0) "(26) nozzle 8 to feeder 3 with a calibration that has no nozzle 8 is refused as declared, not as offset_missing"
+Reset-Fixture; Teach-Feeders @(10)
+GoFeeder "8" "10"
+Check ($script:refusalCount -eq 1 -and $script:refusal.code -eq "offset_missing" -and $script:moveCalls.Count -eq 0) "(26) nozzle 8 to feeder 10 (not declared) with no nozzle 8 offset is still refused by the calibration: offset_missing"
+Reset-Fixture; Set-CalibWithNozzle8
+GoFeeder "8" "10"
+Check ($script:refusalCount -eq 1 -and $script:refusal.code -eq "feeder_not_taught" -and $script:moveCalls.Count -eq 0) "(26) nozzle 8 to feeder 10 (not declared) that was never taught is still refused by the feeder file: feeder_not_taught"
+
+# (e) what the route refused before it still refuses with its own code: a feeder or nozzle number that is not one
+Reset-Fixture; Set-CalibWithNozzle8; Teach-Feeders @(3)
+GoFeeder "8" "abc"
+Check ($script:refusalCount -eq 1 -and $script:refusal.code -eq "feeder_id") "(26) a feeder number that is not a number is still feeder_id"
+GoFeeder "8" "81"
+Check ($script:refusalCount -eq 1 -and $script:refusal.code -eq "feeder_id") "(26) feeder 81 is still feeder_id"
+GoFeeder "0" "3"
+Check ($script:refusalCount -eq 1 -and $script:refusal.code -eq "nozzle_id" -and $script:moveCalls.Count -eq 0) "(26) nozzle 0 on a taught feeder is still nozzle_id, not read as a declared pair"
+GoFeeder "9" "3"
+Check ($script:refusalCount -eq 1 -and $script:refusal.code -eq "nozzle_id" -and $script:moveCalls.Count -eq 0) "(26) nozzle 9 (above the 8 fitted) is still nozzle_id"
+GoFeeder "abc" "3"
+Check ($script:refusalCount -eq 1 -and $script:refusal.code -eq "nozzle_id" -and $script:moveCalls.Count -eq 0) "(26) a nozzle that is not a number is still nozzle_id"
+GoFeeder "8.0" "3"
+Check ($script:refusalCount -eq 1 -and $script:refusal.code -ne "") "(26) a nozzle written 8.0 is refused one way or the other, never moved"
+Check ($script:moveCalls.Count -eq 0) "(26) ... with no move"
+
+# (f) a move the soft limits refuse is still refused by them: the declaration adds to the checks, it replaces none
+Reset-Fixture; Set-CalibWithNozzle8; Teach-Feeders @(7)
+$script:moveRefusal = @{ text = "the target is outside the soft limits"; code = "outside_limits_test" }
+GoFeeder "8" "7"
+Check ($script:refusalCount -eq 1 -and $script:refusal.code -eq "outside_limits_test" -and $script:moveCalls.Count -eq 1) "(26) a not-declared pair whose move the gantry gate refuses is refused with the gate's own code"
+$script:moveRefusal = $null
+
+# (g) the function and its list carry the residuals of the step, and the page has the sentence for the code
+$goFn = [regex]::Match($secFnText, '(?s)function Invoke-NozzleGoFeeder.*?\r?\n\}').Value
+$dlFn = [regex]::Match($secFnText, '(?s)function Get-DeclaredReach.*?\r?\n\}').Value
+# The comments sit above their functions, outside the function's own text, so they are read from the server file itself.
+$goAt = $src.IndexOf("function Invoke-NozzleGoFeeder", [System.StringComparison]::Ordinal)
+$dlAt = $src.IndexOf("function Get-DeclaredReach", [System.StringComparison]::Ordinal)
+$goHead = $src.Substring([Math]::Max(0, $goAt - 1300), [Math]::Min(1300, $goAt))
+$dlHead = $src.Substring([Math]::Max(0, $dlAt - 1800), [Math]::Min(1800, $dlAt))
+Check ($goFn.Length -gt 300 -and $goFn -match 'Find-DeclaredReach' -and $goHead -match 'Residuals, restated' -and $goHead -match 'E-stop is single-channel') "(26) Invoke-NozzleGoFeeder asks Find-DeclaredReach and restates the residuals"
+Check ($dlFn.Length -gt 200 -and $dlHead -match 'ONE LIST IN THREE PLACES' -and $dlHead -match 'not a safety function' -and $dlHead -match 'single-channel' -and $dlHead -match 'EDM' -and $dlHead -match 'racking') "(26) the declared list says it is one list in three places and not a safety function, and restates the residuals"
+Check ($faKeys -contains 'nozzle_cannot_reach_feeder') "(26) the page has a Persian sentence for the refusal code (REFUSAL_CODE_FA)"
+Check ($stepCodes -contains 'nozzle_cannot_reach_feeder') "(26) the scan of refusal codes finds nozzle_cannot_reach_feeder in the section"
 
 # =====================================================================================================================
 # Clean up, and the verdict

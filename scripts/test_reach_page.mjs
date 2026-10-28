@@ -20,11 +20,13 @@
 // refused whatever the arithmetic says (before any read, with nothing readable, with the geometry agreeing, disagreeing, partly agreeing,
 // refusing for another reason or unable to tell, with the pocket not taught), on their exact edges and not beside them; the card says for
 // each whether the arithmetic agrees (it falls off the very end of the X travel the declaration describes), and the Rust planner's list
-// (smt-planner/src/reach.rs) is the same list.
+// (smt-planner/src/reach.rs) and the server's (Get-DeclaredReach in webui-server.ps1) are the same list, read out of their sources here; the
+// server's run check and its nozzle-to-feeder move are shown to ask it (their behaviour is tested in scripts/test_run_plan.ps1 and
+// scripts/test_cycle_data.ps1).
 //
 // WARNING Nothing here is a safety function. A green run says the page does the arithmetic the server does and refuses what it should; it
 // says nothing about where a tip really is, about a mechanical reason a nozzle must not pick from a feeder, or about the PowerShell side
-// (no pwsh here). The standing residuals are unchanged: a single-channel E-stop that needs a person, and it is the only stop known to
+// beyond reading the server's list out of its text. The standing residuals are unchanged: a single-channel E-stop that needs a person, and it is the only stop known to
 // reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the
 // soft limits live only in the PowerShell host); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height
 // is a belief; the effect of 106r on a Z lift is unproven. Not verified here: a real browser, and anything on the machine.
@@ -490,6 +492,26 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
     const page = decl(h0).map(d => [d[0], d[1], d[2], d[5]]);
     report('the Rust planner (DeclaredReach::owner_2026_10_28) and the page (REACH_DECLARED) hold the same pairs, ranges and ends of travel: ' + JSON.stringify(page),
       at > 0 && JSON.stringify(found) === JSON.stringify(page) && body.includes('"2026-10-28"') && decl(h0).every(d => d[4] === '2026-10-28'), JSON.stringify(found));
+  }
+
+  // The server (webui-server.ps1: Get-DeclaredReach) holds the same four declarations: one list in three places. Its run check
+  // (cycle.ps1, nozzle_cannot_reach_feeder) and its nozzle-to-feeder move (Invoke-NozzleGoFeeder) both ask it through Find-DeclaredReach.
+  {
+    const srv = readFileSync(join(here, '..', 'webui-server.ps1'), 'utf8');
+    const cyc = readFileSync(join(here, '..', 'cycle.ps1'), 'utf8');
+    const at = srv.indexOf('function Get-DeclaredReach');
+    const body = srv.slice(at, srv.indexOf('# The declaration that covers nozzle', at));
+    const found = [...body.matchAll(/@\{\s*nozzle\s*=\s*(\d+);\s*first\s*=\s*(\d+);\s*last\s*=\s*(\d+);\s*side\s*=\s*'(min|max)';\s*by\s*=\s*'the owner';\s*on\s*=\s*'(\d{4}-\d{2}-\d{2})'\s*\}/g)].map(m => [Number(m[1]), Number(m[2]), Number(m[3]), m[4], m[5]]);
+    const page = decl(h0).map(d => [d[0], d[1], d[2], d[5], d[4]]);
+    report('the server (Get-DeclaredReach in webui-server.ps1) and the page (REACH_DECLARED) hold the same pairs, ranges, ends of travel and date, in the same order: ' + JSON.stringify(page),
+      at > 0 && found.length === 4 && JSON.stringify(found) === JSON.stringify(page), JSON.stringify(found));
+    const entries = (body.match(/@\{\s*nozzle\s*=/g) || []).length;
+    report('... and the server\'s list has no entry that this reading missed (4 entries in the function, 4 read)', entries === 4);
+    const go = srv.slice(srv.indexOf('function Invoke-NozzleGoFeeder'), srv.indexOf('function Invoke-BoardTouch'));
+    report('the server\'s nozzle-to-feeder move asks Find-DeclaredReach before it reads the feeders file, and refuses with nozzle_cannot_reach_feeder',
+      /Find-DeclaredReach/.test(go) && go.indexOf('Find-DeclaredReach') < go.indexOf('Get-FeedersFileState') && /"nozzle_cannot_reach_feeder"/.test(go));
+    report('the server\'s run check (cycle.ps1) asks Find-DeclaredReach and raises nozzle_cannot_reach_feeder, once per feeder and nozzle',
+      /\$declared = Find-DeclaredReach \$n \$fd/.test(cyc) && /Add-RunPlanProblem \$rep 'nozzle_cannot_reach_feeder' \(\[string\]\$fd \+ "\|" \+ \[string\]\$n\)/.test(cyc));
   }
 
   // The two sides are declared alike: 41 faces 1 and 80 faces 40, so both run the same way along X and the same limits hold on each (owner,

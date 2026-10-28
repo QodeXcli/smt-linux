@@ -93,7 +93,7 @@ const listOf = name => {
 };
 const problemCodes = listOf('problems');
 const warningCodes = listOf('warnings');
-report('cycle.ps1 lists its problem codes and warning codes (31 and 13)', problemCodes.length === 31 && warningCodes.length === 13, `${problemCodes.length} ${warningCodes.length}`);
+report('cycle.ps1 lists its problem codes and warning codes (32 and 13)', problemCodes.length === 32 && warningCodes.length === 13, `${problemCodes.length} ${warningCodes.length}`);
 const allCodes = problemCodes.concat(warningCodes);
 // The literals passed to a finding, with the argument names of each call.
 const argKeys = {};
@@ -270,7 +270,7 @@ async function fresh() {
   const h = await fresh();
   const keys = h.page('Object.keys(RUN_FA)');
   const missing = allCodes.filter(c => !keys.includes(c));
-  report(`every one of the ${allCodes.length} codes of cycle.ps1 has an entry in RUN_FA (without one: ${missing.join(', ')})`, missing.length === 0 && allCodes.length === 44);
+  report(`every one of the ${allCodes.length} codes of cycle.ps1 has an entry in RUN_FA (without one: ${missing.join(', ')})`, missing.length === 0 && allCodes.length === 45);
   const extra = keys.filter(c => !allCodes.includes(c));
   report('RUN_FA keeps no entry for a code the server does not have', extra.length === 0, extra.join(', '));
   const bad = [];
@@ -779,7 +779,7 @@ const jobSpec = { components: [comp('R1', 'C0402', 10, 5, 0, 3, 1), comp('R2', '
     for (const k of argKeys[c] || []) {
       o[k] = { where: 'pick', missing: 'station', what: 'feeder', reason: 'insufficient', frame: 'top_camera_legacy', nozzle: 3, ref_nozzle: 1, feeder: 5, feeders: '3, 5', nozzles: '2, 4', count: 2, board_k: 0, idx: 4, batch: 2,
         x_mm: 16.4, y_mm: -3.25, base_ms: 280, ms_per_mm: 90, ms_per_deg: 2.5, steps_per_deg: 17.778, used: 2, untipped: 1, packages: '0402', pkg: 'SOT-23', ref: 'R7', gate: 'stop_halted',
-        datum: 'D2', fiducial_datum: 'D1', why: 'the server said so', at: '2026-10-22T08:00:00Z', age_ms: 4200 }[k];
+        datum: 'D2', fiducial_datum: 'D1', why: 'the server said so', at: '2026-10-22T08:00:00Z', age_ms: 4200, on: '2026-10-28' }[k];
     }
     return o;
   };
@@ -798,6 +798,9 @@ const jobSpec = { components: [comp('R1', 'C0402', 10, 5, 0, 3, 1), comp('R2', '
   report('... and is Persian, carries its code, and is a problem (bad) or a warning (warn) as the server lists it', notPersian.length === 0, notPersian.join(', '));
   report('... the arguments are put in as Persian digits and words (target_outside_limits: the pick, nozzle ۳, X ۱۶٫۴)', /برداشتن/.test(html1.target_outside_limits) && /۱۶٫۴/.test(html1.target_outside_limits) && /نازل <bdi>۳<\/bdi>/.test(html1.target_outside_limits), html1.target_outside_limits);
   report('... board_k is counted from 1 for people (bottom_side_part on board_k 0 reads «برد ۱»)', /برد <bdi>۱<\/bdi>/.test(html1.bottom_side_part), html1.bottom_side_part);
+  report('... the owner\'s declared pair is worded as such: nozzle ۳ cannot reach feeder ۵, by the owner\'s declaration of 2026-10-28, and the fix says it is not the geometry and that no controller or drive enforces it',
+    /نازل <bdi>۳<\/bdi> از نظر فیزیکی به فیدر <bdi>۵<\/bdi> نمی‌رسد \(اعلام صاحب دستگاه، <bdi>2026-10-28<\/bdi>\)/.test(html1.nozzle_cannot_reach_feeder)
+    && /نه حساب هندسه/.test(html1.nozzle_cannot_reach_feeder) && /هیچ کنترلر یا درایوی آن را اجرا نمی‌کند/.test(html1.nozzle_cannot_reach_feeder) && /فیدر <bdi>۵<\/bdi> برمی‌دارند/.test(html1.nozzle_cannot_reach_feeder), html1.nozzle_cannot_reach_feeder);
   report('... reject_not_taught says which part of the station is missing (جای ایستگاه ضایعات)', /جای ایستگاه ضایعات/.test(html1.reject_not_taught));
   // hostile strings in every argument of every code
   const hostile = [];

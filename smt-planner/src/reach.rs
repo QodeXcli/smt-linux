@@ -61,9 +61,11 @@
 //! [`ReachFrame::split_feeder`] or [`ReachFrame::judge_feeder`] — [`ReachFrame::check`],
 //! [`ReachFrame::check_opt`] and [`ReachFrame::split`] know no feeder and are arithmetic only.
 //!
-//! ⚠ The production check on the server (`cycle.ps1`) does not know the declared pairs;
-//! it still refuses what the arithmetic refuses. The page and this planner refuse the
-//! declared ones before a plan is sent.
+//! The server holds the same list (`Get-DeclaredReach` in `webui-server.ps1`; one list in
+//! three places, held equal by `scripts/test_reach_page.mjs`): its run check raises
+//! `nozzle_cannot_reach_feeder` for a declared pair, and its nozzle-to-feeder move refuses
+//! one with the same code. The page and this planner refuse the declared ones before a plan
+//! is sent.
 //!
 //! # ⚠ What this does and does not establish
 //!

@@ -2053,7 +2053,8 @@
          (cycle.ps1 Get-RunGantryPoint / Test-RunInLimits). It moves nothing and writes nothing; the placement table uses the same
          answers (REACH block) to mark and refuse a feeder/nozzle pair that cannot be reached.
          The owner's declared physical facts (nozzle 8 cannot reach feeders 1 to 6 and 41 to 46, nozzle 1 cannot reach feeders 34 to 40
-         and 74 to 80, the same on both sides of the machine; REACH_DECLARED) are refused whatever the arithmetic says, and the card shows for each whether the arithmetic agrees.
+         and 74 to 80, the same on both sides of the machine; REACH_DECLARED) are refused whatever the arithmetic says (by the server too:
+         its run check and the nozzle-to-feeder move hold the same list), and the card shows for each whether the arithmetic agrees.
          ⚠ This is a planning refusal, not a safety function. The soft limits live only in the PowerShell host. The standing
          residuals hold: a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no
          controller- or drive-enforced travel limit; Y1/Y2 racking undetected; the vendor boards acknowledge nothing. -->
@@ -3158,6 +3159,7 @@ const REFUSAL_CODE_FA = {
   depth_over_max: 'عمق نازل بیشتر از حد مجاز پایین رفتن (z_max_down_mm) است؛ چیزی نوشته نشد.',
   tip_unknown: 'این نازل هنوز اختلاف نوک ندارد؛ اول نوک آن را تنظیم کنید. چیزی نوشته نشد.',
   feeder_not_taught: 'موقعیت این فیدر هنوز یاد داده نشده است؛ اول آن را یاد بدهید. هیچ حرکتی انجام نشد.',
+  nozzle_cannot_reach_feeder: 'صاحب دستگاه اعلام کرده است که این نازل از نظر فیزیکی به این فیدر نمی‌رسد، پس فرمان حرکتی فرستاده نشد. نازل دیگری انتخاب کنید یا فیدر دیگری را امتحان کنید. هیچ حرکتی انجام نشد.',
   calibration_unreadable: 'فایل کالیبراسیون نازل (nozzle-calibration.json) خوانده نمی‌شود و جایگزین نمی‌شود؛ چیزی نوشته نشد.',
   calibration_missing: 'فایل کالیبراسیون نازل هنوز وجود ندارد، پس جای نازل روی تخته معلوم نیست؛ چیزی نوشته نشد.',
   calibration_missing_copy: 'فایل کالیبراسیون نازل نیست، ولی نسخهٔ پشتیبان یا موقت آن کنارش هست؛ این سرور آن را با مقدار پیش‌فرض جایگزین نمی‌کند. آن نسخه را دستی به جای فایل بگذارید؛ تا آن وقت جای نازل روی تخته معلوم نیست. چیزی نوشته نشد.',
@@ -8505,8 +8507,9 @@ async function tipGoFeederRun() {
   const f = fdhNeedFeeder();
   if (f === null) return false;
   const n = FDH.nozzle;
-  // The owner's declared physical facts (REACH block) hold here too, whatever the preview's arithmetic says: the server does not know them,
-  // so a nozzle that physically cannot reach this feeder is not sent to it. Nothing is asked of the server and nothing is sent.
+  // The owner's declared physical facts (REACH block) hold here too, whatever the preview's arithmetic says: a nozzle that physically cannot
+  // reach this feeder is not sent to it. The server refuses the same pair (/api/nozzle/go-feeder, code nozzle_cannot_reach_feeder), but the
+  // page does not need to ask it: nothing is asked of the server and nothing is sent.
   if (reachDeclared(Number(n), Number(f))) {
     const t = reachWhyNo(Number(n), Number(f), reachPair(Number(n), Number(f))) + '\nهیچ فرمان حرکتی فرستاده نشد.';
     fdhSay(t, 'bad');
@@ -8570,8 +8573,9 @@ async function tipGoComponentRun() {
 // the declared pairs are refused on top, also where the arithmetic says the nozzle reaches (that is the disagreement the card reports). Each
 // declaration says which end of the X travel it describes (side: 'min' for nozzle 8, 'max' for nozzle 1): the arithmetic AGREES only when
 // it falls off that end, so a pocket that is outside the Y travel, or off the other end, is reported as another reason, not as agreement.
-// The server's run check does not know the declared pairs (cycle.ps1 was not touched); it still refuses what the arithmetic refuses. The
-// declared pairs are also kept out of the gantry-motion paths that name a feeder: tipGoFeederRun refuses one before any request.
+// The server holds the same list (Get-DeclaredReach in webui-server.ps1, kept equal to this one by scripts/test_reach_page.mjs): its run check
+// raises nozzle_cannot_reach_feeder for a declared pair, and /api/nozzle/go-feeder refuses one with the same code. The declared pairs are also
+// kept out of the gantry-motion paths that name a feeder on this side: tipGoFeederRun refuses one before any request.
 const REACH_DECLARED = Object.freeze([
   Object.freeze({ nozzle: 8, from: 1, to: 6, side: 'min', by: 'صاحب دستگاه', on: '2026-10-28' }),
   Object.freeze({ nozzle: 8, from: 41, to: 46, side: 'min', by: 'صاحب دستگاه', on: '2026-10-28' }),
@@ -8996,6 +9000,7 @@ const RUN_FA = {
   depth_over_max: { what: 'عمق {where} ({who}) از حد پایین رفتن Z بیشتر است: {why}', fix: 'عمق ثبت‌شده یا ضخامت بسته یا نوک نازل اشتباه است و باید درست شود؛ چیزی پایین‌تر از حد Z فرستاده نمی‌شود.' },
   depth_not_below_home: { what: 'عمق {where} ({who}) پایین‌تر از خانه (Home) نیست: {why}', fix: 'عمق ثبت‌شده یا سطح برد یا نوک نازل اشتباه است و باید درست شود؛ نازل بالاتر از خانه نمی‌رود.' },
   target_outside_limits: { what: 'نقطهٔ گانتری برای {where} ({who}) با نازل {nozzle} (X {x_mm}، Y {y_mm} میلی‌متر) بیرون از محدودهٔ ایمن است.', fix: 'جای فیدر، جای قطعه یا ایستگاه ضایعات را جابه‌جا کنید، یا قطعه را به نازل دیگری بدهید. این حد فقط در همین نرم‌افزار است و هیچ کنترلر یا درایوی آن را اجرا نمی‌کند.' },
+  nozzle_cannot_reach_feeder: { what: 'نازل {nozzle} از نظر فیزیکی به فیدر {feeder} نمی‌رسد (اعلام صاحب دستگاه، {on}).', fix: 'در جدول قطعات برای قطعه‌هایی که از فیدر {feeder} برمی‌دارند نازل دیگری بگذارید، یا آن‌ها را از فیدر دیگری بدهید. این اعلام صاحب دستگاه است، نه حساب هندسه، و فقط در همین نرم‌افزار اجرا می‌شود؛ هیچ کنترلر یا درایوی آن را اجرا نمی‌کند.' },
   reject_not_taught: { what: '{missing} ثبت نشده است.', fix: 'در کارت «فیدرها و ارتفاع‌ها»، بخش ایستگاه ضایعات، جای آن را با نازل روی ظرف ضایعات و عمق انداختن را ثبت کنید.' },
   batch_invalid: { what: 'دستهٔ {batch} درست نیست: {why}', fix: 'صفحه را دوباره بسازید و بررسی را تکرار کنید؛ اگر ماند، اندازهٔ دسته را ۱ بگذارید.' },
   bottom_side_part: { what: 'قطعهٔ {ref} (برد {board_k}) روی لایهٔ پایین است و این دستگاه فعلاً فقط روی لایهٔ بالا می‌گذارد.', fix: 'قطعه‌های لایهٔ پایین را خود صفحه کنار می‌گذارد؛ این پیام یعنی یکی به برنامه رسیده است. صفحه را دوباره بسازید.' },
@@ -9206,8 +9211,9 @@ function buildRunPlan(opts) {
     return !(Number.isInteger(f) && f >= 1 && f <= 80 && Number.isInteger(n) && n >= 1 && n <= NOZZLE_COUNT);
   }).map(c => c.ref);
   if (noAssign.length) problems.push(`${faNum(noAssign.length)} قطعه فیدر یا نازل درست ندارد: ${noAssign.slice(0, 8).join(', ')}${noAssign.length > 8 ? ' …' : ''}`);
-  // The owner's declared physical facts (REACH_DECLARED) are refused here, whatever the arithmetic or the server's own check would say:
-  // the server does not know them, so this is the one place a job that sends nozzle 8 to feeders 1 to 6 or 41 to 46 (or nozzle 1 to 34 to 40 or 74 to 80) stops.
+  // The owner's declared physical facts (REACH_DECLARED) are refused here, whatever the arithmetic says: a job that sends nozzle 8 to feeders 1 to 6
+  // or 41 to 46 (or nozzle 1 to 34 to 40 or 74 to 80) stops before a plan is built. The server's run check refuses the same pairs too
+  // (nozzle_cannot_reach_feeder), for a plan that did not come through here.
   const noReach = top.filter(c => reachDeclared(Number(c.nozzle), Number(c.feeder)) !== null).map(c => `${c.ref} (نازل ${faNum(Number(c.nozzle))}، فیدر ${faNum(Number(c.feeder))})`);
   if (noReach.length) problems.push(`${faNum(noReach.length)} قطعه نازلی دارد که از نظر فیزیکی (اعلام صاحب دستگاه) به فیدرش نمی‌رسد: ${noReach.slice(0, 8).join('، ')}${noReach.length > 8 ? ' …' : ''}`);
   const noPkg = top.filter(c => String(c.pkg === undefined || c.pkg === null ? '' : c.pkg).trim() === '').map(c => c.ref);
@@ -10483,7 +10489,7 @@ const PRD_JUMP_CODE = {
   cycle_unreadable: 'feedersBlock', feeders_unreadable: 'feedersBlock', feeder_not_taught: 'feedersBlock', feeder_disabled: 'feedersBlock',
   feeder_kind_unknown: 'feedersBlock', feeder_depth_unknown: 'feedersBlock', board_not_touched: 'board', place_outside_touched_area: 'board',
   package_thickness_unknown: 'packages', depth_over_max: 'board', depth_not_below_home: 'board', target_outside_limits: 'placement',
-  reject_not_taught: 'reject', batch_invalid: 'runner', bottom_side_part: 'placement', part_check_unavailable: 'runner',
+  nozzle_cannot_reach_feeder: 'placement', reject_not_taught: 'reject', batch_invalid: 'runner', bottom_side_part: 'placement', part_check_unavailable: 'runner',
 };
 
 // --- small helpers ----------------------------------------------------------------------------------------------------------

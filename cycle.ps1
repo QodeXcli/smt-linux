@@ -53,7 +53,7 @@ function Get-RunPlanCodes {
             'gantry_board_restarted', 'gantry_board_silent', 'nozzle_not_fitted', 'nozzle_unhomed', 'calib_unreadable', 'calib_frame', 'top_link_missing', 'offset_missing',
             'nozzle_tip_unknown', 'cycle_unreadable', 'feeders_unreadable', 'feeder_not_taught', 'feeder_disabled',
             'feeder_kind_unknown', 'feeder_depth_unknown', 'board_not_touched', 'place_outside_touched_area',
-            'package_thickness_unknown', 'depth_over_max', 'depth_not_below_home', 'target_outside_limits',
+            'package_thickness_unknown', 'depth_over_max', 'depth_not_below_home', 'target_outside_limits', 'nozzle_cannot_reach_feeder',
             'reject_not_taught', 'batch_invalid', 'bottom_side_part', 'part_check_unavailable'
         )
         warnings = @(
@@ -745,6 +745,12 @@ function Test-RunPlanAgainst($plan, $facts) {
             [void]$positions.Add($row)
             continue
         }
+        # The owner's declared physical facts (Get-DeclaredReach in the server): this nozzle cannot get over this feeder, whatever the
+        # arithmetic below says. One finding per pair, in every mode (each mode visits the pocket), and it needs no calibration or feeder
+        # data, so it is raised even when those cannot be read. The arithmetic's own refusal (target_outside_limits) is raised as well when it
+        # also holds: the two say different things (the owner's word, the soft limits), and neither hides the other.
+        $declared = Find-DeclaredReach $n $fd
+        if ($null -ne $declared) { Add-RunPlanProblem $rep 'nozzle_cannot_reach_feeder' ([string]$fd + "|" + [string]$n) @{ feeder = $fd; nozzle = $n; on = [string]$declared.on } }
         $rec = $feederRec[$fd]
         $off = $null
         if ($offsets.ContainsKey($n)) { $off = $offsets[$n] }

@@ -96,7 +96,7 @@ check("resolve_part: NaN / non-dict are package_unsupported",
       ac.resolve_part({"pkg": "x", "L": float("nan"), "W": 0.4, "term": 0.1})[1] == "package_unsupported"
       and ac.resolve_part(None)[1] == "package_unsupported")
 
-T402 = ac.tolerances(ac.CHIPS["0402"] | {"pkg": "0402"} if hasattr(dict, "__or__") else dict(ac.CHIPS["0402"], pkg="0402"))
+T402 = ac.tolerances(dict(ac.CHIPS["0402"], pkg="0402"))
 check("tolerances: the defaults are a quarter of the width and five degrees",
       abs(T402["pos_mm"] - 0.125) < 1e-9 and T402["ang_deg"] == 5.0)
 T201 = ac.tolerances(dict(ac.CHIPS["0201"], pkg="0201"))

@@ -888,7 +888,10 @@ def judge(m, tol, k=K_GUARD):
     checks["size"] = "bad" if sz == "bad" else ("ok" if sz == "ok" else "uncertain")
     shape = m.get("shape_ok")
     checks["shape"] = "ok" if shape is True else ("uncertain" if shape is None else "bad")
-    order = (("size", "size_mismatch", "size_undetermined"), ("position", "offset", "offset_uncertain"),
+    # The position comes first: a part that is far from its place drags the size and angle fits with it (it
+    # lies half on bare board), so "size_mismatch" for a part that is merely shifted would send the operator
+    # looking for a wrong part. A wrong part is on its place, and then position is ok and size is next.
+    order = (("position", "offset", "offset_uncertain"), ("size", "size_mismatch", "size_undetermined"),
              ("angle", "rotated", "rotated_uncertain"), ("shape", "shape_residual", "shape_residual"))
     # 'bad' on shape is a review, not a failure: the model not explaining the window is not a defect by itself
     if checks["shape"] == "bad":

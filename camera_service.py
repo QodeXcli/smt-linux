@@ -12,6 +12,8 @@ SMT Industrial Dual-Camera Video & Micron Calibration Service
   * Hardware UDP Red LED Lights (1025q/k & 10190q/k)
   * /api/v2: read-only measurements on fresh full-resolution RAW frames, with the camera's
     serial, pixel format and frame age checked (plan0201 section 5.1)
+  * /api/v2/aoi: the top camera's inspection of placed parts, from a picture before and one after
+    placing (aoi_core.py, docs/AOI.md)
 """
 
 import sys
@@ -23,6 +25,7 @@ import socket
 import threading
 import json
 import hashlib
+import shutil
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import cv2
@@ -55,6 +58,16 @@ except Exception as e:
     vsess = None
     VSESS_ERROR = f"{type(e).__name__}: {e}"
     print(f"Error importing vision_session: {e}")
+
+# The inspection of placed parts (aoi_core.py, docs/AOI.md). Guarded the same way: without it
+# /api/v2/aoi/* answers vision_unavailable and everything else keeps working.
+AOI_ERROR = None
+try:
+    import aoi_core as aoi
+except Exception as e:
+    aoi = None
+    AOI_ERROR = f"{type(e).__name__}: {e}"
+    print(f"Error importing aoi_core: {e}")
 
 PORT = 8082
 HEAD_IP = "192.168.2.116"
@@ -1004,6 +1017,10 @@ class CameraWorker(threading.Thread):
 #                                 (disposition report) stores nothing.
 #   /api/v2/session/<id>/cancel   ends the session (and stops nothing that is moving)
 #   /api/v2/cal/activate?id=      makes a warn-level record active; a fail-level one is refused
+#   /api/v2/aoi/capture           {job, role ref|post, part, cam} -> a settled picture of one site, stored lossless
+#   /api/v2/aoi/inspect           {job, part, tol, neighbours, cam_offset_mm} -> is the part there, where, turned how
+#   /api/v2/aoi/board             {job, expected} -> accept / reject / review of the board (GET /api/v2/aoi/job and
+#                                 /api/v2/aoi/jobs read what is kept). See the AOI section below and docs/AOI.md.
 # A session PLANS motion and never sends any: the page executes the plan through the PS server
 # (:8080) and asks for a sample at each measure op. One session at a time: a begin while one
 # exists is session_busy, however long it has been idle - its page may be at an ask step or in
@@ -1908,17 +1925,623 @@ def _v2_cal_activate(qs, data):
     return 200, {"ok": True, "id": rid, "activated": True, "active": act}
 
 
+# ---------------------------------------------------------------------------------------
+# AOI: is each placed part there, where, and turned how (aoi_core.py, docs/AOI.md)
+# ---------------------------------------------------------------------------------------
+# After the board is finished the top camera visits every placed part and the part is judged on the
+# DIFFERENCE between two pictures of the same site: one taken on the bare board before anything was
+# placed (the reference) and one taken after. aoi_core does the judging; this service takes the pictures
+# and keeps them. It sends no motion: the page moves the gantry and asks for a picture when it has
+# arrived, exactly as for the calibration sessions.
+#
+#   POST /api/v2/aoi/capture  {job, role: "ref"|"post", part: {ref, k, pkg|L,W,term}, cam: {J_px_per_mm}}
+#        -> a settled picture of the site, cut round the camera's axis, lossless, under aoi/<job>/
+#   POST /api/v2/aoi/inspect  {job, part: {ref, k, pkg, rot_deg, axis0_deg, ...}, tol, neighbours, cam_offset_mm}
+#        -> aoi_core.inspect_part on the two stored pictures; both pictures go to the evidence archive
+#   POST /api/v2/aoi/board    {job, expected: [{ref, k}]} -> accept / reject / review
+#   GET  /api/v2/aoi/job?job= , /api/v2/aoi/jobs   what a job holds (a page that was reloaded)
+#
+# Refusals use the ids in V2_REASONS only; what is specific to AOI is detail.code:
+#   aoi_no_reference / aoi_no_post     the picture the question needs was never taken (404 not_found)
+#   aoi_reference_locked               a reference may not be re-taken once a post picture exists: it
+#                                      would contain the part and every part would read "missing" (400)
+#   aoi_geometry_changed               the post picture is not cut like the reference, so the two do
+#                                      not line up (400)
+#   aoi_reference_camera               another camera than the reference's took this picture
+#                                      (409 camera_changed / image_size_changed)
+#   aoi_crop_exceeds_frame             the part's crop is larger than the camera's picture (400)
+#   aoi_store_corrupt                  a stored picture no longer hashes to what was recorded (500)
+#   package_unsupported / aoi_scale / aoi_duplicate_expected / aoi_nothing_expected   a bad request (400)
+#
+# WARNING What is NOT claimed here:
+#   * "Settled" means the pictures agree with each other to AOI_SETTLE_PX. A board that is moving in
+#     a way that moves every picture identically cannot be seen from the pictures; and a board with no
+#     texture (bare soldermask) cannot be judged for motion at all - then the settle is recorded as
+#     NOT judged, the registration refuses such a site, and the verdict is "unknown".
+#   * The pictures are the mean of AOI_FRAMES frames, rounded to 8 bits: derived, not a single raw
+#     frame. The frame numbers they were made from are in the metadata.
+#   * Nothing here is a safety function and nothing in it moves the machine. The standing residuals are
+#     unchanged: a single-channel E-stop that needs a person; no external device monitoring (EDM); no
+#     guard interlock; no controller- or drive-enforced travel limit; Y1/Y2 racking undetected; the
+#     vendor boards acknowledge nothing, so where the gantry stood when the picture was taken is a
+#     belief, and the error measured here includes it.
+
+AOI_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aoi")
+AOI_FRAMES = 3                  # fresh frames averaged into one picture
+AOI_SETTLE_PX = 0.15            # the frames may differ by this much (phase correlation) and still be one picture
+AOI_SETTLE_MIN_PEAK = 0.1       # below this correlation peak the frames have no texture to judge motion on
+AOI_KEEP_JOBS = 6               # job folders kept (the newest); older ones are deleted when a new job starts
+AOI_MAX_NEIGHBOURS = 200
+AOI_MAX_EXPECTED = 5000
+AOI_PX_MM = (0.003, 0.1)        # a plausible size of one pixel of the top camera
+AOI_PNG_LEVEL = 3
+AOI_JPEG_QUALITY = 95
+_AOI_JOB = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
+_AOI_REF = re.compile(r"^[A-Za-z0-9_.+-]{1,48}\Z")
+_aoi_lock = threading.Lock()    # a job folder's creation, pruning, results.jsonl and board.json. Not reentrant.
+_aoi_software_cache = []
+
+
+def _aoi_software():
+    """Which code judged: sha256 of aoi_core.py and camera_service.py and the python / OpenCV / numpy versions."""
+    if not _aoi_software_cache:
+        files = {}
+        for name, path in (("aoi_core.py", getattr(aoi, "__file__", None)), ("camera_service.py", os.path.abspath(__file__))):
+            try:
+                with open(path, "rb") as f:
+                    files[name] = hashlib.sha256(f.read()).hexdigest()
+            except Exception:
+                files[name] = None
+        _aoi_software_cache.append({"sha256": files, "python": sys.version.split()[0],
+                                    "cv2": getattr(cv2, "__version__", None), "numpy": getattr(np, "__version__", None),
+                                    "schema": getattr(aoi, "SCHEMA", None)})
+    return _aoi_software_cache[0]
+
+
+def _aoi_bad(param, code=None, **detail):
+    """A 400 bad_request naming the parameter, and detail.code where AOI has a more precise id."""
+    if code is not None:
+        detail["code"] = code
+    return _V2Refusal(400, "bad_request", param=param, **detail)
+
+
+def _aoi_id(data, name, rx):
+    v = data.get(name) if isinstance(data, dict) else None
+    if not isinstance(v, str) or not rx.match(v):
+        raise _V2Refusal(400, "bad_request", param=name, value=v if isinstance(v, str) and len(v) <= 80 else None)
+    return v
+
+
+def _aoi_int(data, name, lo, hi):
+    v = data.get(name) if isinstance(data, dict) else None
+    if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+        raise _V2Refusal(400, "bad_request", param=name, value=v if isinstance(v, (int, float, str)) else None)
+    return v
+
+
+def _aoi_num(v, name, lo, hi):
+    """A finite JSON number in [lo, hi] (a boolean or a string is not one)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not (math.isfinite(v) and lo <= v <= hi):
+        raise _V2Refusal(400, "bad_request", param=name, value=v if isinstance(v, (int, float, str)) else None)
+    return float(v)
+
+
+def _aoi_J(cam):
+    """The 2x2 px-per-machine-mm matrix of the request's cam, checked to be a real camera's."""
+    raw = cam.get("J_px_per_mm") if isinstance(cam, dict) else None
+    if (isinstance(raw, (list, tuple)) and len(raw) == 2 and all(isinstance(r, (list, tuple)) and len(r) == 2 for r in raw)):
+        flat = [x for r in raw for x in r]
+    elif isinstance(raw, (list, tuple)) and len(raw) == 4:
+        flat = list(raw)
+    else:
+        raise _aoi_bad("cam.J_px_per_mm")
+    vals = [_aoi_num(x, "cam.J_px_per_mm", -1e5, 1e5) for x in flat]
+    J = np.array(vals, dtype=np.float64).reshape(2, 2)
+    det = abs(float(J[0, 0] * J[1, 1] - J[0, 1] * J[1, 0]))
+    if det <= 0.0:
+        raise _aoi_bad("cam.J_px_per_mm", "aoi_scale")
+    px = aoi.pixel_size_mm(J)
+    if not (AOI_PX_MM[0] <= px <= AOI_PX_MM[1]):
+        raise _aoi_bad("cam.J_px_per_mm", "aoi_scale", px_mm=round(px, 6), lo=AOI_PX_MM[0], hi=AOI_PX_MM[1])
+    return J
+
+
+def _aoi_key(ref, k):
+    return "%s__%d" % (ref, k)
+
+
+def _aoi_part(data):
+    """The request's part, cleaned: {ref, k, pkg, L, W, term} (the resolved geometry, always explicit)."""
+    part = data.get("part")
+    if not isinstance(part, dict):
+        raise _V2Refusal(400, "bad_request", param="part", value=None)
+    ref = _aoi_id(part, "ref", _AOI_REF)
+    k = _aoi_int(part, "k", 0, 9999)
+    spec, why = aoi.resolve_part(part)
+    if spec is None:
+        raise _aoi_bad("part", why or "package_unsupported", pkg=part.get("pkg") if isinstance(part.get("pkg"), str) else None)
+    return {"ref": ref, "k": k, "pkg": spec["pkg"], "L": spec["L"], "W": spec["W"], "term": spec["term"]}
+
+
+def _aoi_png(img):
+    ok, buf = cv2.imencode(".png", img, [int(cv2.IMWRITE_PNG_COMPRESSION), AOI_PNG_LEVEL])
+    if not ok:
+        raise RuntimeError("PNG encoding of an AOI picture failed")
+    return buf.tobytes()
+
+
+def _aoi_write(path, data):
+    """Write to a temporary name and rename: a crash cannot leave a truncated file under a real name."""
+    tmp = path + ".part"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def _aoi_read_json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _aoi_job_dir(job):
+    return os.path.join(AOI_ROOT, job)
+
+
+def _aoi_meta(job, folder, key):
+    """The stored metadata of one picture, or None when it was never taken. A file that exists and cannot be
+    read RAISES: a picture that cannot be vouched for must not pass for one that was not taken."""
+    path = os.path.join(_aoi_job_dir(job), folder, key + ".json")
+    if not os.path.exists(path):
+        return None
+    meta = _aoi_read_json(path)
+    if not isinstance(meta, dict):
+        raise ValueError("%s is not a JSON object" % path)
+    return meta
+
+
+def _aoi_load_picture(job, folder, key, meta):
+    """The stored picture as a uint8 array, checked against the hash recorded when it was taken."""
+    path = os.path.join(_aoi_job_dir(job), folder, key + ".png")
+    with open(path, "rb") as f:
+        blob = f.read()
+    if hashlib.sha256(blob).hexdigest() != meta.get("sha256"):
+        raise _V2Refusal(500, "internal_error", code="aoi_store_corrupt", file=os.path.join(folder, key + ".png"))
+    img = cv2.imdecode(np.frombuffer(blob, np.uint8), cv2.IMREAD_UNCHANGED)
+    if img is None or img.ndim != 2 or img.dtype != np.uint8:
+        raise _V2Refusal(500, "internal_error", code="aoi_store_corrupt", file=os.path.join(folder, key + ".png"))
+    return img, blob
+
+
+def _aoi_prune_jobs(keep):
+    """Delete all but the newest AOI_KEEP_JOBS job folders (and never `keep`). A job folder holds the lossless
+    pictures, which are the bulk; what the evidence archive holds of a judged part (two JPEGs and a row) is not
+    touched. Under _aoi_lock."""
+    try:
+        names = [n for n in os.listdir(AOI_ROOT) if _AOI_JOB.match(n) and os.path.isdir(os.path.join(AOI_ROOT, n))]
+    except Exception:
+        return []
+    stamped = []
+    for n in names:
+        try:
+            t = float(_aoi_read_json(os.path.join(AOI_ROOT, n, "job.json")).get("t", 0.0))
+        except Exception:
+            t = 0.0
+        stamped.append((t, n))
+    stamped.sort(reverse=True)
+    gone = []
+    for _t, n in stamped[AOI_KEEP_JOBS:]:
+        if n == keep:
+            continue
+        shutil.rmtree(os.path.join(AOI_ROOT, n), ignore_errors=True)
+        gone.append(n)
+    return gone
+
+
+def _aoi_grab():
+    """AOI_FRAMES fresh, agreeing frames of the top camera: (frames, info). The frames must agree with each other
+    to AOI_SETTLE_PX (phase correlation on the middle of the picture) or, for at most SETTLE_TIMEOUT_S, new ones
+    are taken - then not_settled. A frame set with no texture to correlate on is accepted and says so
+    (info.settle.judged 0): the registration refuses such a site later. Camera problems are _fresh_frames's."""
+    t0 = time.monotonic()
+    while True:
+        got = _fresh_frames("top", AOI_FRAMES)
+        imgs = [g[1] for g in got]
+        spread, judged = 0.0, 0
+        for im in imgs[1:]:
+            s = aoi.frame_shift(imgs[0], im)
+            if math.isfinite(s["px"]) and s["peak"] >= AOI_SETTLE_MIN_PEAK:
+                judged += 1
+                spread = max(spread, s["px"])
+        elapsed = time.monotonic() - t0
+        if spread <= AOI_SETTLE_PX:
+            last = got[-1][2]
+            return imgs, {"w": last.get("w"), "h": last.get("h"), "serial": last.get("serial"),
+                          "frame_seqs": [g[0] for g in got], "frame_nums": [g[2].get("frame_num") for g in got],
+                          "exposure": last.get("exposure"), "gain": last.get("gain"),
+                          "settle": {"judged": judged, "spread_px": round(spread, 4), "tol_px": AOI_SETTLE_PX,
+                                     "frames": len(got), "elapsed_ms": round(elapsed * 1000.0, 1)}}
+        if elapsed >= SETTLE_TIMEOUT_S:
+            raise _V2Refusal(200, "not_settled", cam="top", t=round(elapsed, 2), spread=round(spread, 3),
+                             tol=AOI_SETTLE_PX)
+
+
+def _aoi_box(w, h, L, J):
+    """The crop round the camera's axis: the frame's centre ((w-1)/2, (h-1)/2) is the crop's centre, so a side has
+    the frame's parity. Refused when it does not fit the frame."""
+    half = aoi.crop_half_px(L, J)
+    sx, sy = 2 * half + (w % 2), 2 * half + (h % 2)
+    if sx > w or sy > h:
+        raise _aoi_bad("part", "aoi_crop_exceeds_frame", crop_w=sx, crop_h=sy, w=w, h=h)
+    return {"x0": (w - sx) // 2, "y0": (h - sy) // 2, "w": sx, "h": sy}
+
+
+def _aoi_same_J(a, b):
+    return bool(np.allclose(np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64), rtol=1e-6, atol=1e-9))
+
+
+def _v2_aoi_capture(qs, data):
+    """One settled picture of a site, for the reference (role ref, before anything is placed) or for the
+    inspection (role post, after the board is finished). Cut round the camera's axis, so the part's programmed
+    place is the crop's centre, and stored lossless with its metadata."""
+    job = _aoi_id(data, "job", _AOI_JOB)
+    role = data.get("role")
+    if role not in ("ref", "post"):
+        raise _V2Refusal(400, "bad_request", param="role", value=role if isinstance(role, str) and len(role) <= 20 else None)
+    p = _aoi_part(data)
+    J = _aoi_J(data.get("cam"))
+    key = _aoi_key(p["ref"], p["k"])
+    ref_meta = _aoi_meta(job, "refs", key)
+    if role == "post" and ref_meta is None:
+        raise _V2Refusal(404, "not_found", code="aoi_no_reference", job=job, key=key)
+    if role == "ref" and _aoi_meta(job, "posts", key) is not None:
+        raise _aoi_bad("role", "aoi_reference_locked", job=job, key=key)
+    imgs, info = _aoi_grab()
+    w, h = info["w"], info["h"]
+    box = _aoi_box(w, h, p["L"], J)
+    # The camera that took this picture is the one that took the job's others.
+    jd = _aoi_job_dir(job)
+    job_meta = None
+    if os.path.exists(os.path.join(jd, "job.json")):
+        job_meta = _aoi_read_json(os.path.join(jd, "job.json"))
+    against = ref_meta if ref_meta is not None else job_meta
+    if against is not None:
+        if against.get("serial") != info["serial"]:
+            raise _V2Refusal(409, "camera_changed", cam="top", serial=info["serial"], cal_serial=against.get("serial"),
+                             record=None, code="aoi_reference_camera", job=job)
+        if (against.get("w"), against.get("h")) != (w, h):
+            raise _V2Refusal(409, "image_size_changed", cam="top", w=w, h=h, cw=against.get("w"), ch=against.get("h"),
+                             record=None, code="aoi_reference_camera", job=job)
+    if role == "post":
+        if ref_meta.get("box") != box or not _aoi_same_J(ref_meta.get("J_px_per_mm"), J):
+            raise _aoi_bad("cam", "aoi_geometry_changed", job=job, key=key, box=box, ref_box=ref_meta.get("box"))
+    crops = [im[box["y0"]:box["y0"] + box["h"], box["x0"]:box["x0"] + box["w"]] for im in imgs]
+    mean = np.clip(np.rint(np.mean(np.stack(crops, 0).astype(np.float32), axis=0)), 0, 255).astype(np.uint8)
+    blob = _aoi_png(mean)
+    now = time.time()
+    meta = {"schema": "smt-aoi-picture/1", "job": job, "role": role, "ref": p["ref"], "k": p["k"], "key": key,
+            "t": now, "iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+            "sha256": hashlib.sha256(blob).hexdigest(), "bytes": len(blob), "box": box, "w": w, "h": h,
+            "serial": info["serial"], "frame_seqs": info["frame_seqs"], "frame_nums": info["frame_nums"],
+            "exposure": info["exposure"], "gain": info["gain"], "settle": info["settle"],
+            "J_px_per_mm": J.tolist(), "part": {k2: p[k2] for k2 in ("pkg", "L", "W", "term")}}
+    meta = json.loads(vcore.canonical_json(meta))
+    folder = "refs" if role == "ref" else "posts"
+    with _aoi_lock:
+        os.makedirs(os.path.join(jd, "refs"), exist_ok=True)
+        os.makedirs(os.path.join(jd, "posts"), exist_ok=True)
+        if job_meta is None:
+            _aoi_write(os.path.join(jd, "job.json"), json.dumps(
+                {"schema": "smt-aoi-job/1", "job": job, "t": now, "iso": meta["iso"], "serial": info["serial"],
+                 "w": w, "h": h}).encode("utf-8"))
+            _aoi_prune_jobs(job)
+        _aoi_write(os.path.join(jd, folder, key + ".png"), blob)
+        _aoi_write(os.path.join(jd, folder, key + ".json"), json.dumps(meta, sort_keys=True).encode("utf-8"))
+    return 200, {"ok": True, "job": job, "role": role, "ref": p["ref"], "k": p["k"], "key": key, "picture": meta}
+
+
+def _aoi_tol(raw):
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise _V2Refusal(400, "bad_request", param="tol", value=None)
+    out = {}
+    for name, lo, hi in (("pos_mm", 0.005, 2.0), ("ang_deg", 0.1, 45.0), ("size_rel", 0.02, 0.5)):
+        if raw.get(name) is not None:
+            out[name] = _aoi_num(raw[name], "tol." + name, lo, hi)
+    return out
+
+
+def _aoi_neighbours(raw, half_mm):
+    """The other parts' programmed places (machine mm from this part's), cleaned, and only those that can reach
+    the crop - at most AOI_MAX_NEIGHBOURS of them, the nearest."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > AOI_MAX_EXPECTED:
+        raise _V2Refusal(400, "bad_request", param="neighbours", value=None)
+    out = []
+    for nb in raw:
+        if not isinstance(nb, dict):
+            raise _V2Refusal(400, "bad_request", param="neighbours", value=None)
+        x = _aoi_num(nb.get("x"), "neighbours.x", -1000.0, 1000.0)
+        y = _aoi_num(nb.get("y"), "neighbours.y", -1000.0, 1000.0)
+        ang = _aoi_num(nb.get("ang", 0.0), "neighbours.ang", -3600.0, 3600.0)
+        L = _aoi_num(nb.get("L"), "neighbours.L", 0.05, 100.0)
+        W = _aoi_num(nb.get("W"), "neighbours.W", 0.05, 100.0)
+        d = math.hypot(x, y)
+        if d <= math.sqrt(2.0) * half_mm + L:
+            out.append((d, {"x": x, "y": y, "ang": ang, "L": L, "W": W}))
+    out.sort(key=lambda t: t[0])
+    return [nb for _d, nb in out[:AOI_MAX_NEIGHBOURS]]
+
+
+def _aoi_compact(row):
+    """What a page needs of a stored result to draw its table row (the full result stays in results.jsonl)."""
+    res = row.get("result") or {}
+    off, ang, sz = res.get("offset_mm") or {}, res.get("angle") or {}, res.get("size") or {}
+    return {"ref": row.get("ref"), "k": row.get("k"), "t": row.get("t"), "verdict": res.get("verdict"),
+            "code": res.get("code"), "present": res.get("present"),
+            "offset_mm": {"x": off.get("x"), "y": off.get("y"), "r": off.get("r"), "sigma": off.get("sigma")} if off else None,
+            "angle": {"error_deg": ang.get("error_deg"), "sigma_deg": ang.get("sigma_deg")} if ang else None,
+            "size": {"len_mm": sz.get("len_mm"), "wid_mm": sz.get("wid_mm")} if sz else None,
+            "evidence": row.get("evidence"), "notes": res.get("notes")}
+
+
+def _aoi_rows(job):
+    """Every row of the job's results.jsonl, in order. An unreadable line is skipped and counted."""
+    path = os.path.join(_aoi_job_dir(job), "results.jsonl")
+    rows, bad = [], 0
+    if not os.path.exists(path):
+        return rows, bad
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                bad += 1
+                continue
+            if isinstance(r, dict) and isinstance(r.get("result"), dict):
+                rows.append(r)
+            else:
+                bad += 1
+    return rows, bad
+
+
+def _aoi_current(job):
+    """{key: last row} of the results that are about the pictures a key holds NOW: a result of an earlier
+    picture (a post re-taken, a reference re-taken) is stale and is not counted. Returns (current, stale keys)."""
+    rows, _bad = _aoi_rows(job)
+    last = {}
+    for r in rows:
+        last[(r.get("ref"), r.get("k"))] = r
+    cur, stale = {}, []
+    for (ref, k), r in last.items():
+        key = _aoi_key(ref, k) if isinstance(ref, str) and isinstance(k, int) else None
+        try:
+            rm = _aoi_meta(job, "refs", key) if key else None
+            pm = _aoi_meta(job, "posts", key) if key else None
+        except Exception:
+            rm = pm = None
+        if rm and pm and rm.get("sha256") == r.get("ref_sha256") and pm.get("sha256") == r.get("post_sha256"):
+            cur[(ref, k)] = r
+        else:
+            stale.append({"ref": ref, "k": k})
+    return cur, stale
+
+
+def _aoi_evidence(job, key, p, res, ref_img, post_img, ref_sha, post_sha):
+    """Both pictures as JPEGs in the evidence archive, and one row naming them, under _store_lock. A pass is
+    outcome "ok" (its images may be evicted under the budget); a fail or an unknown is not (never evicted)."""
+    ids = {}
+    with _store_lock:
+        _evidence_dirs()
+        digests, nbytes = [], 0
+        for im in (ref_img, post_img):
+            ok, buf = cv2.imencode(".jpg", im, [int(cv2.IMWRITE_JPEG_QUALITY), AOI_JPEG_QUALITY])
+            if not ok:
+                raise RuntimeError("JPEG encoding of an AOI picture failed")
+            b = buf.tobytes()
+            digests.append(_store_image(b))
+            nbytes += len(b)
+        body = {"job": job, "key": key, "ref_sha256": ref_sha, "post_sha256": post_sha, "result": res,
+                "software": _aoi_software()}
+        rid = vcore.record_id("aoi_part", body)
+        verdict = res.get("verdict")
+        now = time.time()
+        row = {"t": now, "iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "cam": "top",
+               "kind": "post_place", "image": digests[1], "crops": digests, "bytes": nbytes,
+               "width": int(post_img.shape[1]), "height": int(post_img.shape[0]),
+               "outcome": "ok" if verdict == "pass" else ("aoi_fail" if verdict == "fail" else "aoi_unknown"),
+               "refdes": p["ref"], "scale_source": "aoi_camera_J", "evidence_id": rid, "aoi_job": job,
+               "note": "AOI %s: %s" % (verdict, res.get("code")), "aoi": body}
+        row = json.loads(vcore.canonical_json(row))
+        _append_record(row)
+        ids = {"id": rid, "ref": digests[0], "post": digests[1]}
+    return ids
+
+
+def _v2_aoi_inspect(qs, data):
+    """Judge one part on its two stored pictures: is it there, where, turned how. The answer is ok true with the
+    verdict inside result (ok says the inspection ran). The pictures go to the evidence archive and the result to
+    the job's results.jsonl, so the board's verdict can be made from what was stored rather than from what a page
+    remembers."""
+    job = _aoi_id(data, "job", _AOI_JOB)
+    p = _aoi_part(data)
+    key = _aoi_key(p["ref"], p["k"])
+    rm = _aoi_meta(job, "refs", key)
+    if rm is None:
+        raise _V2Refusal(404, "not_found", code="aoi_no_reference", job=job, key=key)
+    pm = _aoi_meta(job, "posts", key)
+    if pm is None:
+        raise _V2Refusal(404, "not_found", code="aoi_no_post", job=job, key=key)
+    if rm.get("serial") != pm.get("serial"):
+        raise _V2Refusal(409, "camera_changed", cam="top", serial=pm.get("serial"), cal_serial=rm.get("serial"),
+                         record=None, code="aoi_reference_camera", job=job)
+    if (rm.get("w"), rm.get("h")) != (pm.get("w"), pm.get("h")):
+        raise _V2Refusal(409, "image_size_changed", cam="top", w=pm.get("w"), h=pm.get("h"), cw=rm.get("w"),
+                         ch=rm.get("h"), record=None, code="aoi_reference_camera", job=job)
+    if rm.get("box") != pm.get("box") or not _aoi_same_J(rm.get("J_px_per_mm"), pm.get("J_px_per_mm")):
+        raise _aoi_bad("cam", "aoi_geometry_changed", job=job, key=key, box=pm.get("box"), ref_box=rm.get("box"))
+    J = np.array(pm["J_px_per_mm"], dtype=np.float64).reshape(2, 2)
+    if data.get("cam") is not None and not _aoi_same_J(_aoi_J(data.get("cam")), J):
+        raise _aoi_bad("cam", "aoi_geometry_changed", job=job, key=key)
+    rot = _aoi_num(data["part"].get("rot_deg", 0.0), "part.rot_deg", -3600.0, 3600.0)
+    axis0 = _aoi_num(data["part"].get("axis0_deg", 0.0), "part.axis0_deg", -360.0, 360.0)
+    tol = _aoi_tol(data.get("tol"))
+    nbs = _aoi_neighbours(data.get("neighbours"), aoi.crop_half_mm(p["L"]))
+    co = data.get("cam_offset_mm")
+    if co is None:
+        co = [0.0, 0.0]
+    if not isinstance(co, (list, tuple)) or len(co) != 2:
+        raise _V2Refusal(400, "bad_request", param="cam_offset_mm", value=None)
+    co = (_aoi_num(co[0], "cam_offset_mm", -5.0, 5.0), _aoi_num(co[1], "cam_offset_mm", -5.0, 5.0))
+    ref_img, _rb = _aoi_load_picture(job, "refs", key, rm)
+    post_img, _pb = _aoi_load_picture(job, "posts", key, pm)
+    part = {"ref": p["ref"], "k": p["k"], "pkg": p["pkg"], "L": p["L"], "W": p["W"], "term": p["term"],
+            "rot_deg": rot, "axis0_deg": axis0}
+    t0 = time.monotonic()
+    res = aoi.inspect_part(ref_img, post_img, part, {"J_px_per_mm": J}, tol=tol, neighbours=nbs, cam_offset_mm=co)
+    elapsed = time.monotonic() - t0
+    res = json.loads(vcore.canonical_json(res))
+    res["elapsed_ms"] = round(elapsed * 1000.0, 1)
+    res["capture"] = {"ref": {k2: rm.get(k2) for k2 in ("sha256", "t", "frame_seqs", "exposure", "gain", "settle")},
+                      "post": {k2: pm.get(k2) for k2 in ("sha256", "t", "frame_seqs", "exposure", "gain", "settle")}}
+    if rm.get("exposure") != pm.get("exposure") or rm.get("gain") != pm.get("gain"):
+        res.setdefault("notes", []).append("exposure or gain differ between the reference and the picture after "
+                                           "placing; the registration fits a gain and an offset, the result stands")
+    if rm.get("exposure") is None or pm.get("exposure") is None:
+        res.setdefault("notes", []).append("the camera's exposure is automatic: the two pictures may differ in "
+                                           "brightness, which the registration absorbs up to its gain limit")
+    evidence = None
+    evidence_error = None
+    try:
+        evidence = _aoi_evidence(job, key, p, res, ref_img, post_img, rm["sha256"], pm["sha256"])
+    except Exception as e:
+        evidence_error = "%s: %s" % (type(e).__name__, e)
+    now = time.time()
+    row = {"schema": "smt-aoi-row/1", "t": now, "iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+           "job": job, "key": key, "ref": p["ref"], "k": p["k"], "ref_sha256": rm["sha256"], "post_sha256": pm["sha256"],
+           "result": res, "evidence": evidence, "evidence_error": evidence_error, "software": _aoi_software()}
+    row = json.loads(vcore.canonical_json(row))
+    with _aoi_lock:
+        with open(os.path.join(_aoi_job_dir(job), "results.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+    out = {"ok": True, "job": job, "key": key, "verdict": res.get("verdict"), "code": res.get("code"), "result": res,
+           "evidence": evidence}
+    if evidence_error:
+        out["evidence_error"] = evidence_error
+    return 200, out
+
+
+def _v2_aoi_board(qs, data):
+    """The board's verdict from what is stored: accept only when EVERY expected part has a result, of the pictures
+    it holds now, that passed. expected is required and non-empty - a verdict made from "whatever was inspected"
+    would accept a board whose parts were never looked at."""
+    job = _aoi_id(data, "job", _AOI_JOB)
+    raw = data.get("expected")
+    if not isinstance(raw, list) or not raw:
+        raise _aoi_bad("expected", "aoi_nothing_expected")
+    if len(raw) > AOI_MAX_EXPECTED:
+        raise _aoi_bad("expected", None, max=AOI_MAX_EXPECTED)
+    expected, seen = [], set()
+    for e in raw:
+        if not isinstance(e, dict):
+            raise _V2Refusal(400, "bad_request", param="expected", value=None)
+        ref, k = _aoi_id(e, "ref", _AOI_REF), _aoi_int(e, "k", 0, 9999)
+        if (ref, k) in seen:
+            raise _aoi_bad("expected", "aoi_duplicate_expected", ref=ref, k=k)
+        seen.add((ref, k))
+        expected.append({"ref": ref, "k": k})
+    if not os.path.isdir(_aoi_job_dir(job)):
+        raise _V2Refusal(404, "not_found", code="aoi_no_reference", job=job)
+    cur, stale = _aoi_current(job)
+    verdict = aoi.board_verdict([r["result"] for r in cur.values()], expected)
+    verdict = json.loads(vcore.canonical_json(verdict))
+    verdict["stale"] = stale
+    now = time.time()
+    doc = {"schema": "smt-aoi-board/1", "job": job, "t": now, "iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+           "verdict": verdict, "expected": expected, "software": _aoi_software()}
+    with _aoi_lock:
+        _aoi_write(os.path.join(_aoi_job_dir(job), "board.json"),
+                   json.dumps(json.loads(vcore.canonical_json(doc)), sort_keys=True).encode("utf-8"))
+    return 200, {"ok": True, "job": job, "board": verdict, "t": now}
+
+
+def _v2_aoi_job(qs):
+    """What a job holds, for a page that was reloaded: the pictures taken, the current result of each part and the
+    board's verdict if one was made."""
+    job = _q(qs, "job")
+    if not isinstance(job, str) or not _AOI_JOB.match(job):
+        raise _V2Refusal(400, "bad_request", param="job", value=job if isinstance(job, str) and len(job) <= 80 else None)
+    jd = _aoi_job_dir(job)
+    if not os.path.isdir(jd):
+        raise _V2Refusal(404, "not_found", code="aoi_no_reference", job=job)
+    pics = {}
+    for folder in ("refs", "posts"):
+        d = os.path.join(jd, folder)
+        names = sorted(n[:-5] for n in os.listdir(d) if n.endswith(".json")) if os.path.isdir(d) else []
+        for key in names:
+            m = _aoi_meta(job, folder, key)
+            if m:
+                pics.setdefault(key, {})[folder[:-1]] = {k2: m.get(k2) for k2 in ("ref", "k", "t", "sha256", "exposure", "gain", "settle")}
+    cur, stale = _aoi_current(job)
+    board = None
+    if os.path.exists(os.path.join(jd, "board.json")):
+        board = _aoi_read_json(os.path.join(jd, "board.json"))
+    job_meta = _aoi_read_json(os.path.join(jd, "job.json")) if os.path.exists(os.path.join(jd, "job.json")) else None
+    return 200, {"ok": True, "job": job, "meta": job_meta, "pictures": pics,
+                 "results": [_aoi_compact(r) for r in cur.values()], "stale": stale, "board": board}
+
+
+def _aoi_count(jd, sub):
+    d = os.path.join(jd, sub)
+    return len([f for f in os.listdir(d) if f.endswith(".json")]) if os.path.isdir(d) else 0
+
+
+def _v2_aoi_jobs(qs):
+    """The job folders kept, newest first."""
+    out = []
+    try:
+        names = [n for n in os.listdir(AOI_ROOT) if _AOI_JOB.match(n) and os.path.isdir(os.path.join(AOI_ROOT, n))]
+    except Exception:
+        names = []
+    for n in names:
+        try:
+            m = _aoi_read_json(os.path.join(AOI_ROOT, n, "job.json"))
+        except Exception:
+            m = {}
+        jd = os.path.join(AOI_ROOT, n)
+        out.append({"job": n, "t": m.get("t"), "iso": m.get("iso"), "refs": _aoi_count(jd, "refs"),
+                    "posts": _aoi_count(jd, "posts"), "board": os.path.exists(os.path.join(jd, "board.json"))})
+    out.sort(key=lambda r: r.get("t") or 0.0, reverse=True)
+    # The packages aoi_core knows (their bodies, and the tolerance a part of each is judged against unless the
+    # caller gives one), so the page does not copy the numbers.
+    pk = {}
+    for name, dims in aoi.CHIPS.items():
+        spec, _why = aoi.resolve_part({"pkg": name})
+        pk[name] = {"L": dims["L"], "W": dims["W"], "term": dims["term"], "tol": aoi.tolerances(spec)}
+    return 200, {"ok": True, "jobs": out, "keep": AOI_KEEP_JOBS, "packages": pk, "crop_min_half_mm": aoi.CROP_MIN_HALF_MM,
+                 "software": _aoi_software()}
+
+
 _V2_GET = {
     "/api/v2/health": _v2_health,
     "/api/v2/dots": _v2_dots,
     "/api/v2/tip": _v2_tip,
     "/api/v2/cal/active": _v2_cal_active,
     "/api/v2/cal/history": _v2_cal_history,
+    "/api/v2/aoi/job": _v2_aoi_job,
+    "/api/v2/aoi/jobs": _v2_aoi_jobs,
 }
 # path -> handler(qs, body_dict)
 _V2_POST = {
     "/api/v2/session/begin": _v2_session_begin,
     "/api/v2/cal/activate": _v2_cal_activate,
+    "/api/v2/aoi/capture": _v2_aoi_capture,
+    "/api/v2/aoi/inspect": _v2_aoi_inspect,
+    "/api/v2/aoi/board": _v2_aoi_board,
 }
 # /api/v2/session/<id>/<action> -> handler(id, qs, body_dict); GET /api/v2/cal/record/<id> and
 # GET /api/v2/session/<id> -> handler(id, qs)
@@ -1943,6 +2566,8 @@ def v2_dispatch(method, path, qs, headers, body):
             return 503, {"ok": False, "reason": "vision_unavailable", "detail": {"error": VCORE_ERROR}}
         if vsess is None and path.startswith(("/api/v2/session/", "/api/v2/cal/")):
             return 503, {"ok": False, "reason": "vision_unavailable", "detail": {"error": VSESS_ERROR}}
+        if aoi is None and path.startswith("/api/v2/aoi/"):
+            return 503, {"ok": False, "reason": "vision_unavailable", "detail": {"error": AOI_ERROR}}
         if method == "GET":
             route = _V2_GET.get(path)
             if route is not None:

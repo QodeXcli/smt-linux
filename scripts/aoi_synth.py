@@ -213,7 +213,8 @@ def chip_dict(pkg, x=0.0, y=0.0, ang=0.0, v_term=205.0, v_body=45.0, **kw):
 
 def pair(seed, pkg, J, true=None, programmed_ang=0.0, shape=None, shift=(0.0, 0.0), gain=1.0, offset=0.0,
          noise=1.2, neighbours=(), absent=False, v_body=45.0, v_term=205.0, extra_post=(), pad_ang=None,
-         board_pkg=None, fit_pkg=None, warp=None, noise_corr=0.0, blur=0.55, placed_pkg=None, flat=False):
+         board_pkg=None, fit_pkg=None, warp=None, noise_corr=0.0, blur=0.55, placed_pkg=None, flat=False,
+         noise_stream=0):
     """(ref, post, part, nbs, truth): a site at the camera's axis with its pads, a ref picture and a post
     picture. true = (x, y, ang_deg) of the chip placed (None: derived from programmed_ang with zero error).
     neighbours: [{x, y, ang, pkg}] programmed places of other parts, which ARE placed (perfectly) in post."""
@@ -234,9 +235,11 @@ def pair(seed, pkg, J, true=None, programmed_ang=0.0, shape=None, shift=(0.0, 0.
     t = true if true is not None else (0.0, 0.0, programmed_ang)
     if not absent:
         placed.append(chip_dict(placed_pkg or board_pkg or pkg, t[0], t[1], t[2], v_term=v_term, v_body=v_body))
-    ref = render(layers, shape, J, pads=pads, noise=noise, seed=int(rng.integers(1 << 30)), blur=blur, noise_corr=noise_corr)
+    # noise_stream > 0: the same scenes with another, independent draw of the sensor noise (a camera's next frame).
+    nrng = rng if not noise_stream else np.random.default_rng([int(seed), int(noise_stream)])
+    ref = render(layers, shape, J, pads=pads, noise=noise, seed=int(nrng.integers(1 << 30)), blur=blur, noise_corr=noise_corr)
     post = render(layers, shape, J, shift=shift, gain=gain, offset=offset, pads=pads, chips=placed + list(extra_post),
-                  noise=noise, seed=int(rng.integers(1 << 30)), blur=blur, warp=warp, noise_corr=noise_corr)
+                  noise=noise, seed=int(nrng.integers(1 << 30)), blur=blur, warp=warp, noise_corr=noise_corr)
     part = {"ref": "R%d" % seed, "k": 1, "pkg": fit_pkg or pkg, "rot_deg": programmed_ang, "axis0_deg": 0.0}
     nbs = [{"x": nb["x"], "y": nb["y"], "ang": nb["ang"], "L": ac.CHIPS[nb["pkg"]]["L"], "W": ac.CHIPS[nb["pkg"]]["W"]}
            for nb in neighbours]

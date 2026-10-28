@@ -32,16 +32,28 @@
 //!
 //! The owner (2026-10-28) states two physical facts about the head and the feeder bank:
 //! nozzle 8 cannot reach feeders 1 to 6, and from the other end nozzle 1 cannot reach
-//! feeders 74 to 80. They are held as [`DeclaredReach`] and attached to a frame with
-//! [`ReachFrame::with_declared`] ([`DeclaredReach::owner_2026_10_28`] is the list). A
-//! declared pair is refused **whatever the arithmetic says** — also when it cannot say
-//! anything (no pocket taught, no offset) and when its inputs are off — and the refusal
-//! carries a [`GeometryVerdict`]: did the arithmetic agree, say the opposite, or fail to
-//! tell. A disagreement is how a wrong top link, offset, limit or pocket shows up: as a
-//! nozzle the operator says cannot go there, instead of as a nozzle sent where it cannot.
-//! The arithmetic may refuse **more** than the declared pairs (it does, for the nozzles in
-//! between); it never refuses less. The declarations are keyed by feeder **number** (the
-//! slot a pocket belongs to), which is how the page's `REACH_DECLARED` keys them.
+//! feeders 74 to 80. They are held as [`DeclaredReach`] ([`DeclaredReach::owner_2026_10_28`]
+//! is the list) and attached to a frame with [`ReachFrame::with_declared`], or by building
+//! it with [`ReachFrame::for_this_machine`]. A declared pair is refused **whatever the
+//! arithmetic says** — also when it cannot say anything (no pocket taught, no offset) and
+//! when its inputs are off — and the refusal carries a [`GeometryVerdict`]: did the
+//! arithmetic agree (it falls off the very end of the X travel the declaration describes),
+//! refuse for another reason, say the opposite, or fail to tell. A disagreement is how a
+//! wrong top link, offset, limit or pocket shows up — or a mechanical obstacle this
+//! travel-only arithmetic cannot see — as a nozzle the operator says cannot go there, instead
+//! of as a nozzle sent where it cannot. The verdict used is the arithmetic's **plus** the
+//! declared pairs: everything the arithmetic refuses stays refused (it refuses more than the
+//! declared pairs for the nozzles in between), and the declared pairs are refused on top,
+//! also where the arithmetic alone would let the nozzle through. The declarations are keyed
+//! by feeder **number** (the slot a pocket belongs to), which is how the page's
+//! `REACH_DECLARED` keys them.
+//!
+//! ⚠ **The declarations apply only to a frame that carries them.** [`ReachFrame::new`] is the
+//! bare arithmetic and carries none; nothing in this workspace outside tests builds a frame
+//! yet, so a caller that does must use [`ReachFrame::for_this_machine`] (or
+//! [`ReachFrame::with_declared`]) and a pick must go through [`ReachFrame::check_feeder`],
+//! [`ReachFrame::split_feeder`] or [`ReachFrame::judge_feeder`] — [`ReachFrame::check`],
+//! [`ReachFrame::check_opt`] and [`ReachFrame::split`] know no feeder and are arithmetic only.
 //!
 //! ⚠ The production check on the server (`cycle.ps1`) does not know the declared pairs;
 //! it still refuses what the arithmetic refuses. The page and this planner refuse the
@@ -241,6 +253,10 @@ pub struct DeclaredReach {
     pub first_feeder: i64,
     /// The last feeder number it cannot reach (inclusive).
     pub last_feeder: i64,
+    /// The end of the X travel the declaration describes: [`Side::Low`] for a nozzle that loses
+    /// the low-X end of the bank (nozzle 8), [`Side::High`] for one that loses the high-X end
+    /// (nozzle 1). The arithmetic *agrees* with the declaration only when it falls off that end.
+    pub side: Side,
     /// Who declared it.
     pub by: String,
     /// When, `YYYY-MM-DD`.
@@ -268,10 +284,18 @@ impl DeclaredReach {
                 head: HeadId(8),
                 first_feeder: 1,
                 last_feeder: 6,
+                side: Side::Low,
                 by: by.clone(),
                 on: on.clone(),
             },
-            DeclaredReach { head: HeadId(1), first_feeder: 74, last_feeder: 80, by, on },
+            DeclaredReach {
+                head: HeadId(1),
+                first_feeder: 74,
+                last_feeder: 80,
+                side: Side::High,
+                by,
+                on,
+            },
         ]
     }
 }
@@ -279,10 +303,15 @@ impl DeclaredReach {
 /// What the arithmetic alone says about a declared pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeometryVerdict {
-    /// It also puts the gantry outside the travel: the two agree.
+    /// It also puts the gantry outside the travel, at the very end of the X travel the
+    /// declaration describes: the two agree.
     Agrees,
+    /// It refuses too, but not at that end (the other end of X, or Y): a taught pocket or a
+    /// limit is suspect. The declaration still wins.
+    OtherReason,
     /// It says the head reaches: the declaration and the numbers disagree, and one of the
-    /// top link, the head's offset, the travel or the pocket is wrong. The declaration wins.
+    /// top link, the head's offset, the travel or the pocket is wrong — or there is a
+    /// mechanical obstacle this travel-only arithmetic cannot see. The declaration wins.
     Disagrees,
     /// It cannot tell (no offset, no pocket, a point that is not a number).
     CannotTell,
@@ -335,11 +364,18 @@ impl ReachRefusal {
             ReachRefusal::Declared { declaration: d, feeder, geometry } => {
                 let tail = match geometry {
                     GeometryVerdict::Agrees => "the arithmetic agrees",
+                    GeometryVerdict::OtherReason => {
+                        "the arithmetic refuses it too, but not at the end of the X travel the \
+                         declaration describes, so a taught pocket or a limit is suspect"
+                    }
                     GeometryVerdict::Disagrees => {
                         "the arithmetic says it reaches, so the top link, the head's offset, the \
-                         travel or the pocket is wrong; the declaration takes precedence"
+                         travel or the pocket is wrong, or there is a mechanical obstacle the \
+                         travel-only arithmetic cannot see; the declaration takes precedence"
                     }
-                    GeometryVerdict::CannotTell => "the arithmetic cannot judge it yet",
+                    GeometryVerdict::CannotTell => {
+                        "the arithmetic has nothing to judge it by (no usable pick point or offset)"
+                    }
                 };
                 format!(
                     "head {} cannot reach feeder {feeder}: {} ({}) declared that head {} physically cannot reach feeders {}-{}; {tail}",
@@ -439,6 +475,21 @@ impl ReachFrame {
         })
     }
 
+    /// [`ReachFrame::new`] with the owner's declared pairs
+    /// ([`DeclaredReach::owner_2026_10_28`]) attached: the frame to build for this machine.
+    ///
+    /// # Errors
+    ///
+    /// As [`ReachFrame::new`].
+    pub fn for_this_machine(
+        envelope: GantryEnvelope,
+        top_link_mm: (f64, f64),
+        offsets: BTreeMap<HeadId, HeadReachOffset>,
+    ) -> Result<Self, ReachDefect> {
+        Ok(Self::new(envelope, top_link_mm, offsets)?
+            .with_declared(DeclaredReach::owner_2026_10_28()))
+    }
+
     /// The same frame with the owner's declared pairs attached (see [`DeclaredReach`]).
     /// Replaces any declarations the frame held.
     #[must_use]
@@ -477,7 +528,13 @@ impl ReachFrame {
         };
         let verdict = match &geometry {
             Ok(_) => GeometryVerdict::Disagrees,
-            Err(ReachRefusal::Outside { .. }) => GeometryVerdict::Agrees,
+            Err(ReachRefusal::Outside { violations, .. }) => {
+                if violations.iter().any(|v| v.axis == Axis::X && v.side == d.side) {
+                    GeometryVerdict::Agrees
+                } else {
+                    GeometryVerdict::OtherReason
+                }
+            }
             Err(_) => GeometryVerdict::CannotTell,
         };
         Err(ReachRefusal::Declared { declaration: d.clone(), feeder, geometry: verdict })
@@ -507,6 +564,9 @@ impl ReachFrame {
     /// Whether `head`'s tip can be put over the point `(x_mm, y_mm)`, and where the
     /// gantry must go to do it.
     ///
+    /// ⚠ The arithmetic only: it knows no feeder, so it never applies the declared pairs.
+    /// For a pick use [`ReachFrame::check_feeder`].
+    ///
     /// # Errors
     ///
     /// [`ReachRefusal::Outside`] when the gantry target leaves the travel, otherwise the
@@ -535,7 +595,7 @@ impl ReachFrame {
     }
 
     /// [`ReachFrame::check`] for a point that may be missing. A missing point is a refusal,
-    /// never a pass: an unchecked pick is not a reachable one.
+    /// never a pass: an unchecked pick is not a reachable one. Arithmetic only, like `check`.
     ///
     /// # Errors
     ///
@@ -552,11 +612,33 @@ impl ReachFrame {
     }
 
     /// Split `heads` into those that can and those that cannot reach the point.
+    ///
+    /// ⚠ The arithmetic only, like [`ReachFrame::check`]; for a pick use
+    /// [`ReachFrame::split_feeder`].
     #[must_use]
     pub fn split(&self, heads: &[HeadId], x_mm: f64, y_mm: f64) -> ReachSplit {
         let mut out = ReachSplit::default();
         for &h in heads {
             match self.check(h, x_mm, y_mm) {
+                Ok(_) => out.reachable.push(h),
+                Err(r) => out.refused.push(r),
+            }
+        }
+        out
+    }
+
+    /// [`ReachFrame::split`] for a feeder's pocket, with the declared pairs applied
+    /// ([`ReachFrame::check_feeder`]).
+    #[must_use]
+    pub fn split_feeder(
+        &self,
+        heads: &[HeadId],
+        feeder: i64,
+        point: Option<(f64, f64)>,
+    ) -> ReachSplit {
+        let mut out = ReachSplit::default();
+        for &h in heads {
+            match self.check_feeder(h, feeder, point) {
                 Ok(_) => out.reachable.push(h),
                 Err(r) => out.refused.push(r),
             }
@@ -865,6 +947,9 @@ mod tests {
         // Nobody else, and not the other end.
         assert!(!cover(7, 3) && !cover(2, 76) && !cover(8, 76) && !cover(1, 3));
         assert!(d.iter().all(|x| x.by == "the owner" && x.on == "2026-10-28"));
+        // Nozzle 8 loses the low-X end of the bank, nozzle 1 the high-X end.
+        let side = |h: u8| d.iter().find(|x| x.head == HeadId(h)).map(|x| x.side);
+        assert_eq!((side(8), side(1)), (Some(Side::Low), Some(Side::High)));
     }
 
     #[test]
@@ -904,6 +989,7 @@ mod tests {
             head: HeadId(9),
             first_feeder: 5,
             last_feeder: 5,
+            side: Side::Low,
             by: "the owner".to_owned(),
             on: "2026-10-28".to_owned(),
         }]);
@@ -955,7 +1041,8 @@ mod tests {
     }
 
     #[test]
-    fn the_arithmetic_may_refuse_more_than_the_declarations_but_never_less() {
+    fn the_combined_verdict_refuses_everything_the_arithmetic_refuses_and_the_declarations_on_top()
+    {
         // The 17 mm bank of `the_two_ends_of_a_feeder_bank_cost_opposite_nozzles`: the
         // arithmetic alone already loses 1-6 for nozzle 8 and (74-80) for nozzle 1, and the
         // nozzles in between lose feeders too.
@@ -971,6 +1058,71 @@ mod tests {
         // Nozzle 5 is between the two: the arithmetic refuses it, the declarations do not name it.
         assert!(plain.contains_key(&HeadId(5)));
         assert_eq!(plain.get(&HeadId(5)), declared.get(&HeadId(5)));
+    }
+
+    #[test]
+    fn agreement_means_the_end_of_the_travel_the_declaration_describes() {
+        let f = declared_frame();
+        let verdict = |h: u8, feeder: i64, x: f64, y: f64| match f.check_feeder(
+            HeadId(h),
+            feeder,
+            Some((x, y)),
+        ) {
+            Err(ReachRefusal::Declared { geometry, .. }) => geometry,
+            other => panic!("a declared pair is never reachable: {other:?}"),
+        };
+        // Nozzle 8 (declared at the low-X end): x 100 puts G at -67.3, off the low end of X.
+        assert_eq!(verdict(8, 3, 100.0, 200.0), GeometryVerdict::Agrees);
+        // The same nozzle with the pocket past the HIGH end of X, or over the Y limit: the
+        // arithmetic refuses too, but not where the declaration says.
+        assert_eq!(verdict(8, 3, 900.0, 200.0), GeometryVerdict::OtherReason);
+        assert_eq!(verdict(8, 3, 300.0, 530.0), GeometryVerdict::OtherReason);
+        // Nozzle 1 (declared at the high-X end): x 690 puts G at 677.5, off the high end.
+        assert_eq!(verdict(1, 76, 690.0, 200.0), GeometryVerdict::Agrees);
+        assert_eq!(verdict(1, 76, 20.0, 200.0), GeometryVerdict::OtherReason);
+        // Both axes off, one of them the declared end: that is agreement.
+        assert_eq!(verdict(8, 3, 100.0, 530.0), GeometryVerdict::Agrees);
+        // Where the arithmetic reaches the pair is a disagreement.
+        assert_eq!(verdict(8, 3, 300.0, 200.0), GeometryVerdict::Disagrees);
+        assert_eq!(verdict(1, 76, 300.0, 200.0), GeometryVerdict::Disagrees);
+    }
+
+    #[test]
+    fn the_machines_frame_carries_the_declarations_and_the_bare_one_does_not() {
+        let env = || GantryEnvelope::new(20.0, 660.0, 20.0, 500.0).expect("env");
+        let offsets: BTreeMap<HeadId, HeadReachOffset> = (1_u8..=8)
+            .map(|h| {
+                (
+                    HeadId(h),
+                    HeadReachOffset { x_mm: f64::from(h - 1) * 22.0, y_mm: 0.0, measured: true },
+                )
+            })
+            .collect();
+        let bare = ReachFrame::new(env(), (12.5, 0.0), offsets.clone()).expect("bare");
+        let machine = ReachFrame::for_this_machine(env(), (12.5, 0.0), offsets).expect("machine");
+        assert!(bare.declared().is_empty());
+        assert_eq!(machine.declared(), DeclaredReach::owner_2026_10_28().as_slice());
+        assert!(bare.check_feeder(HeadId(8), 3, Some((300.0, 200.0))).is_ok());
+        assert!(machine.check_feeder(HeadId(8), 3, Some((300.0, 200.0))).is_err());
+        // A defect in the arithmetic's inputs is still a defect, not a declaration.
+        assert_eq!(
+            ReachFrame::for_this_machine(env(), (f64::NAN, 0.0), BTreeMap::new()),
+            Err(ReachDefect::TopLinkNotFinite)
+        );
+    }
+
+    #[test]
+    fn split_feeder_applies_the_declarations_and_split_does_not() {
+        let f = declared_frame();
+        let heads: Vec<HeadId> = (1..=8).map(HeadId).collect();
+        // All pockets at x 300: the arithmetic lets every head through.
+        assert_eq!(f.split(&heads, 300.0, 200.0).reachable, heads);
+        let s = f.split_feeder(&heads, 3, Some((300.0, 200.0)));
+        assert_eq!(s.reachable, (1..=7).map(HeadId).collect::<Vec<_>>());
+        assert_eq!(s.refused.len(), 1);
+        assert!(matches!(s.refused.first(), Some(ReachRefusal::Declared { .. })));
+        // A feeder nobody declared splits exactly as `split` does.
+        assert_eq!(f.split_feeder(&heads, 20, Some((300.0, 200.0))).reachable, heads);
     }
 
     #[test]
@@ -1004,7 +1156,7 @@ mod tests {
         assert!(disagrees.contains("the arithmetic says it reaches"), "{disagrees}");
         assert!(disagrees.contains("the declaration takes precedence"), "{disagrees}");
         let cannot = text(None);
-        assert!(cannot.contains("the arithmetic cannot judge it yet"), "{cannot}");
+        assert!(cannot.contains("the arithmetic has nothing to judge it by"), "{cannot}");
     }
 
     #[test]

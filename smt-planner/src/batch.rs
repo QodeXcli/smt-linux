@@ -905,6 +905,7 @@ mod tests {
             head: HeadId(2),
             first_feeder: 16,
             last_feeder: 16,
+            side: crate::reach::Side::Low,
             by: "the owner".to_owned(),
             on: "2026-10-28".to_owned(),
         }];

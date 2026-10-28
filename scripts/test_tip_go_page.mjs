@@ -297,6 +297,28 @@ async function drive(h, expr, maxMs = 45000) {
   report('... pending ends: FDH.visiting is false, no routine is left in PAGE_MOTION, and the card is not busy', h.page('FDH.visiting') === false && h.page('pageMotionCodes().length') === 0 && h.page('TIPGO.busy') === false);
 }
 
+// --- 2b. the owner's declared physical facts: a nozzle that cannot reach a feeder is not sent to it, whatever the preview says ---
+{
+  const decl = async (nz, fd) => {
+    const h = await fresh();   // the fake server's preview says the target is inside the limits and the move is accepted
+    h.page(`FDH.sel = ${fd}; FDH.nozzle = ${nz};`);
+    const from = h.requests.length;
+    const r = await drive(h, 'tipGoFeeder()');
+    return { h, r, from };
+  };
+  for (const [nz, fd] of [[8, 3], [8, 1], [8, 6], [1, 74], [1, 80]]) {
+    const { h, r, from } = await decl(nz, fd);
+    const t = h.text('fdhOut');
+    report(`nozzle ${nz} to feeder ${fd} (declared unreachable) sends nothing: no preview, no move, the card says why and that nothing was sent, no routine is left behind`,
+      r === false && prevReqs(h, from).length === 0 && goReqs(h, from).length === 0
+      && t.includes('اعلام کرده است') && t.includes('هیچ فرمان حرکتی فرستاده نشد') && h.cls('fdhOut').includes('fdh-bad') && h.page('TIPGO.busy') === false && h.page('pageMotionCodes().length') === 0, t);
+  }
+  for (const [nz, fd] of [[8, 7], [1, 73], [2, 3], [7, 3]]) {
+    const { h, r, from } = await decl(nz, fd);
+    report(`nozzle ${nz} to feeder ${fd} (not declared) is not held back by this: the preview is asked and the move is sent`, r === true && prevReqs(h, from).length === 1 && goReqs(h, from).length === 1, JSON.stringify([r, prevReqs(h, from).length, goReqs(h, from).length]));
+  }
+}
+
 // --- 3. while it waits it is a routine of the page, pending, and ▼ is refused ---
 {
   const h = await fresh({ stat: { x: 1, y: 1, moving: true } });

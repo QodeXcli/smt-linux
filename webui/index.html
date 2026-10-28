@@ -8503,6 +8503,14 @@ async function tipGoFeederRun() {
   const f = fdhNeedFeeder();
   if (f === null) return false;
   const n = FDH.nozzle;
+  // The owner's declared physical facts (REACH block) hold here too, whatever the preview's arithmetic says: the server does not know them,
+  // so a nozzle that physically cannot reach this feeder is not sent to it. Nothing is asked of the server and nothing is sent.
+  if (reachDeclared(Number(n), Number(f))) {
+    const t = reachWhyNo(Number(n), Number(f), reachPair(Number(n), Number(f))) + '\nهیچ فرمان حرکتی فرستاده نشد.';
+    fdhSay(t, 'bad');
+    showToast(t);
+    return false;
+  }
   const q = new URLSearchParams({ nozzle: String(n), id: String(f) });
   return tipGoRun({ nozzle: n, query: q, go: '/api/nozzle/go-feeder?' + q.toString(), what: `جیب فیدر ${faNum(f)}`, say: fdhSay, log: 'فیدرها و ارتفاع‌ها' });
 }
@@ -8551,12 +8559,16 @@ async function tipGoComponentRun() {
 // physically nozzle 8 cannot reach feeders 1 to 6, and from the other end nozzle 1 cannot reach the feeders at that end» (feeders 74 to 80).
 // A declared pair is refused like a computed one (the placement table, the lists, an assignment, the run plan), whatever the arithmetic says;
 // the card then shows, for each declared pair, whether the arithmetic agrees, disagrees or cannot tell, so a wrong top_link, offset, limit or
-// pocket shows up as a disagreement instead of as a nozzle sent where it cannot go. The arithmetic can refuse MORE than the declared pairs
-// (it does, for the nozzles in between); it never refuses less. The server's run check does not know the declared pairs (cycle.ps1 was not
-// touched); it still refuses what the arithmetic refuses.
+// pocket shows up as a disagreement instead of as a nozzle sent where it cannot go. The verdict the page acts on is the arithmetic's PLUS the
+// declared pairs: everything the arithmetic refuses stays refused (it refuses more than the declared pairs for the nozzles in between), and
+// the declared pairs are refused on top, also where the arithmetic says the nozzle reaches (that is the disagreement the card reports). Each
+// declaration says which end of the X travel it describes (side: 'min' for nozzle 8, 'max' for nozzle 1): the arithmetic AGREES only when
+// it falls off that end, so a pocket that is outside the Y travel, or off the other end, is reported as another reason, not as agreement.
+// The server's run check does not know the declared pairs (cycle.ps1 was not touched); it still refuses what the arithmetic refuses. The
+// declared pairs are also kept out of the gantry-motion paths that name a feeder: tipGoFeederRun refuses one before any request.
 const REACH_DECLARED = Object.freeze([
-  Object.freeze({ nozzle: 8, from: 1, to: 6, by: 'صاحب دستگاه', on: '2026-10-28' }),
-  Object.freeze({ nozzle: 1, from: 74, to: 80, by: 'صاحب دستگاه', on: '2026-10-28' }),
+  Object.freeze({ nozzle: 8, from: 1, to: 6, side: 'min', by: 'صاحب دستگاه', on: '2026-10-28' }),
+  Object.freeze({ nozzle: 1, from: 74, to: 80, side: 'max', by: 'صاحب دستگاه', on: '2026-10-28' }),
 ]);
 function reachDeclared(n, f) {
   if (!(Number.isInteger(n) && Number.isInteger(f))) return null;
@@ -8621,20 +8633,29 @@ function reachGeometry(n, f) {
   const base = { gx, gy, violations: v, maxShort: v.reduce((a, x) => Math.max(a, x.short), 0), measured: o.measured };
   return Object.assign({ state: v.length ? 'no' : 'ok' }, base);
 }
+// What the arithmetic alone (g, from reachGeometry) says about a declared pair d: 'no' = it falls off the very end of the X travel the
+// declaration describes (agreement), 'other' = it refuses too but for another reason (the other end, or Y: a pocket or a limit is
+// suspect), 'ok' = it says the nozzle reaches (disagreement), 'unknown' = it cannot tell.
+function reachAgreement(d, g) {
+  if (g.state !== 'no') return g.state;
+  return g.violations.some(v => v.axis === 'X' && v.side === d.side) ? 'no' : 'other';
+}
 // The verdict the page acts on: the arithmetic's, except that a declared pair (REACH_DECLARED) is always 'no'. Such a verdict carries the
-// declaration (declared) and what the arithmetic said (geometry: 'ok' | 'no' | 'unknown'), and empty violations when the arithmetic had none.
+// declaration (declared) and what the arithmetic said (geometry: 'ok' | 'no' | 'other' | 'unknown', see reachAgreement), and empty
+// violations when the arithmetic had none.
 function reachPair(n, f) {
   const g = reachGeometry(n, f);
   const d = reachDeclared(n, f);
   if (!d) return g;
-  return Object.assign({}, g, { state: 'no', declared: d, geometry: g.state, violations: g.violations || [], maxShort: g.maxShort || 0 });
+  return Object.assign({}, g, { state: 'no', declared: d, geometry: reachAgreement(d, g), violations: g.violations || [], maxShort: g.maxShort || 0 });
 }
 function reachWhyNo(n, f, r) {
   if (r.declared) {
     const d = r.declared;
     let t = `نازل ${faNum(n)} به فیدر ${faNum(f)} نمی‌رسد: ${d.by} (${d.on}) اعلام کرده است که نازل ${faNum(d.nozzle)} از نظر فیزیکی به فیدرهای ${faNum(d.from)} تا ${faNum(d.to)} نمی‌رسد.`;
     if (r.geometry === 'no') t += ' حساب هندسه هم همین را می‌گوید: ' + reachWhyNo(n, f, Object.assign({}, r, { declared: null }));
-    else if (r.geometry === 'ok') t += ' حساب هندسه (top_link، آفست و حدهای نرم) خلاف این را می‌گوید و می‌رسد؛ تا این اختلاف روشن نشود اعلام صاحب دستگاه مقدم است.';
+    else if (r.geometry === 'other') t += ' حساب هندسه هم آن را رد می‌کند ولی نه از همان سر حرکتی که اعلام می‌گوید، پس جای جیب یا یکی از حدها مشکوک است: ' + reachWhyNo(n, f, Object.assign({}, r, { declared: null }));
+    else if (r.geometry === 'ok') t += ' حساب هندسه (top_link، آفست و حدهای نرم) خلاف این را می‌گوید و می‌رسد؛ یا یکی از آن‌ها غلط است یا مانعی مکانیکی هست که این حساب (فقط حد حرکت) نمی‌شناسد. تا این اختلاف روشن نشود اعلام صاحب دستگاه مقدم است.';
     else t += ' حساب هندسه هنوز نمی‌تواند نظر بدهد: ' + String(r.why || '');
     return t;
   }
@@ -8721,11 +8742,14 @@ function reachUnreachableCount() {
 // The sentence that refuses an assignment. bad: [{ ref, n, f, r }]; field: what the operator changed.
 function reachRefuseText(bad, field) {
   const b = bad[0];
-  let t = `نازل ${faNum(b.n)} به فیدر ${faNum(b.f)} نمی‌رسد. ` + reachWhyNo(b.n, b.f, b.r);
+  // A declared pair's sentence already opens with the pair; a computed one opens with the arithmetic's own reason.
+  let t = (b.r.declared ? '' : `نازل ${faNum(b.n)} به فیدر ${faNum(b.f)} نمی‌رسد. `) + reachWhyNo(b.n, b.f, b.r);
   if (bad.length > 1) t += ` ${faNum(bad.length - 1)} قطعهٔ دیگر از همین گروه هم همین مشکل را دارند.`;
   if (field === 'nozzle') {
-    const s = reachNozzlesOf(b.f).ok;
-    t += s.length ? ` نازل‌هایی که به فیدر ${faNum(b.f)} می‌رسند: ${reachRanges(s)}.` : ` هیچ نازلی به فیدر ${faNum(b.f)} نمی‌رسد؛ جای جیب را بررسی کنید.`;
+    const w = reachNozzlesOf(b.f);
+    if (w.ok.length) t += ` نازل‌هایی که به فیدر ${faNum(b.f)} می‌رسند: ${reachRanges(w.ok)}.`;
+    else if (w.unknown.length) t += ` حساب هندسه برای نازل‌های ${reachRanges(w.unknown)} هنوز چیزی نمی‌تواند بگوید؛ آن‌ها رد نشده‌اند.`;
+    else t += ` هیچ نازلی به فیدر ${faNum(b.f)} نمی‌رسد؛ جای جیب را بررسی کنید.`;
   } else {
     const s = reachFeedersOf(b.n).no;
     t += ` فیدرهایی که نازل ${faNum(b.n)} به آنها نمی‌رسد: ${reachRanges(s)}.`;
@@ -8774,14 +8798,15 @@ function reachReload() { return reachEnsure(true); }
 function reachShown() { reachRender(); return reachEnsure(true); }
 
 // --- the card ---
-// For each declared pair (REACH_DECLARED), what the arithmetic alone says about each of its feeders: agree (it refuses too), disagree (it
-// says the nozzle reaches), unknown (it cannot tell).
+// For each declared pair (REACH_DECLARED), what the arithmetic alone says about each of its feeders: agree (it refuses at the very end of
+// the X travel the declaration describes), other (it refuses, but for another reason), disagree (it says the nozzle reaches), unknown (it
+// cannot tell).
 function reachDeclaredReport() {
   return REACH_DECLARED.map(d => {
-    const r = { d, agree: [], disagree: [], unknown: [] };
+    const r = { d, agree: [], other: [], disagree: [], unknown: [] };
     for (let f = d.from; f <= d.to; f++) {
-      const g = reachGeometry(d.nozzle, f);
-      (g.state === 'no' ? r.agree : g.state === 'ok' ? r.disagree : r.unknown).push(f);
+      const a = reachAgreement(d, reachGeometry(d.nozzle, f));
+      (a === 'no' ? r.agree : a === 'other' ? r.other : a === 'ok' ? r.disagree : r.unknown).push(f);
     }
     return r;
   });
@@ -8791,10 +8816,11 @@ function reachDeclaredLines(rep) {
   rep.forEach(x => {
     const d = x.d, span = `${faNum(d.from)} تا ${faNum(d.to)}`;
     let t = `${d.by} (${d.on}) اعلام کرده است: نازل ${faNum(d.nozzle)} از نظر فیزیکی به فیدرهای ${span} نمی‌رسد، و همین همیشه رد می‌شود.`;
-    if (x.agree.length === d.to - d.from + 1) t += ' حساب هندسه با همهٔ آنها موافق است.';
+    if (x.agree.length === d.to - d.from + 1) t += ' حساب هندسه با همهٔ آنها موافق است (همان سر حرکت X).';
     else {
       if (x.agree.length) t += ` حساب هندسه با فیدرهای ${reachRanges(x.agree)} موافق است.`;
-      if (x.disagree.length) t += ` ⚠ حساب هندسه می‌گوید نازل ${faNum(d.nozzle)} به فیدرهای ${reachRanges(x.disagree)} می‌رسد؛ این با اعلام نمی‌خواند و یکی از این‌ها غلط است: top_link، آفست نازل ${faNum(d.nozzle)}، حدهای نرم گانتری یا جای جیب آن فیدرها. تا روشن نشود اعلام مقدم است و آن فیدرها رد می‌شوند.`;
+      if (x.other.length) t += ` ⚠ حساب هندسه فیدرهای ${reachRanges(x.other)} را هم رد می‌کند ولی نه از همان سر حرکت X که اعلام می‌گوید (از سر دیگر یا از Y)؛ جای جیب آن فیدرها یا حدها مشکوک است.`;
+      if (x.disagree.length) t += ` ⚠ حساب هندسه می‌گوید نازل ${faNum(d.nozzle)} به فیدرهای ${reachRanges(x.disagree)} می‌رسد؛ این با اعلام نمی‌خواند. یا یکی از این‌ها غلط است: top_link، آفست نازل ${faNum(d.nozzle)}، حدهای نرم گانتری یا جای جیب آن فیدرها، یا مانعی مکانیکی هست که این حساب (فقط حد حرکت) نمی‌شناسد. تا روشن نشود اعلام مقدم است و آن فیدرها رد می‌شوند.`;
       if (x.unknown.length) t += ` برای فیدرهای ${reachRanges(x.unknown)} حساب هندسه هنوز چیزی نمی‌تواند بگوید (جای جیب آموزش داده نشده یا top_link، آفست یا حدها نیست).`;
     }
     lines.push(t);
@@ -8805,13 +8831,13 @@ function reachDeclaredLines(rep) {
 // and the only feeders listed are the declared ones.
 function reachDrawTables(m, nb, fb) {
   let h = '';
-  const known = m.frame.ok;   // without the frame the only feeders a nozzle loses are the declared ones, and «none» would be a claim
+  const known = m.frame.ok;   // without the frame the only feeders a nozzle loses are the declared ones, and «none» would be a claim; so would it for a nozzle with no offset, or with no pocket taught
   for (let n = 1; n <= m.N; n++) {
     const o = reachOffset(n), w = m.worst[n], b = m.blocked[n];
     h += `<tr><td><b>N${n} (${esc(NOZZLE_LETTERS[n] || n)})</b></td>`
       + `<td>${o ? tpvFa(o.x) + ' ، ' + tpvFa(o.y) : 'نامعلوم'}</td>`
       + `<td>${o ? (o.measured ? 'اندازه‌گیری‌شده' : 'کارخانه') : '—'}</td>`
-      + `<td class="${b.length ? 'tpv-bad' : ''}">${b.length ? reachRanges(b) + (known ? '' : ' (اعلام‌شده)') : (known ? 'هیچ' : 'نامعلوم')}</td>`
+      + `<td class="${b.length ? 'tpv-bad' : ''}">${b.length ? reachRanges(b) + (known ? '' : ' (اعلام‌شده)') : (known && o && m.taught.length ? 'هیچ' : 'نامعلوم')}</td>`
       + `<td>${w ? tpvFa(w.short) + ' میلی‌متر (' + w.axis + ' ' + (w.side === 'min' ? 'پایین' : 'بالا') + '، فیدر ' + faNum(w.feeder) + ')' : '—'}</td></tr>`;
   }
   nb.innerHTML = h;
@@ -8830,7 +8856,7 @@ function reachRender() {
   const m = reachMatrix();
   const rep = reachDeclaredReport();
   const decLines = reachDeclaredLines(rep);
-  const decBad = rep.some(x => x.disagree.length);
+  const decBad = rep.some(x => x.disagree.length || x.other.length || x.unknown.length);   // anything but full agreement is not a green card
   if (!REACH.read) {
     tpvSay('reachOut', 'هنوز از سرور خوانده نشده است؛ «خواندن دوباره از سرور» را بزنید.\n' + decLines.join('\n'), 'warn');
     reachDrawTables(m, nb, fb);
@@ -8838,15 +8864,17 @@ function reachRender() {
     return;
   }
   if (!m.frame.ok) {
-    tpvSay('reachOut', `حساب نمی‌شود: ${m.frame.why} تا این درست نشود نمی‌شود گفت کدام نازل به کدام فیدر می‌رسد؛ جدول انتساب فقط جفت‌های اعلام‌شده را رد می‌کند، ولی بررسی اجرای سرور هر جفت را خودش می‌سنجد.` + (REACH.problem ? '\n' + REACH.problem : '') + '\n' + decLines.join('\n'), 'warn');
+    tpvSay('reachOut', `حساب نمی‌شود: ${m.frame.why} تا این درست نشود نمی‌شود گفت کدام نازل به کدام فیدر می‌رسد؛ جدول انتساب فقط جفت‌های اعلام‌شده را رد می‌کند؛ بقیهٔ جفت‌ها را بررسی اجرای سرور خودش می‌سنجد (و آن بررسی جفت‌های اعلام‌شده را نمی‌شناسد).` + (REACH.problem ? '\n' + REACH.problem : '') + '\n' + decLines.join('\n'), 'warn');
     reachDrawTables(m, nb, fb);
     fb.innerHTML = '';
     return;
   }
-  const blockedFeeders = new Set();
-  Object.values(m.blocked).forEach(a => a.forEach(f => blockedFeeders.add(f)));
+  // Only the feeders that were examined (pocket taught) are counted; a declared feeder whose pocket is not taught is refused and listed apart.
+  const lostTaught = m.taught.filter(f => Object.values(m.blocked).some(a => a.includes(f)));
+  const hasUnknown = m.runs.some(r => r.unknown.length);
   const lines = [];
-  lines.push(`${faNum(m.taught.length)} فیدر آموزش‌داده‌شده بررسی شد؛ ${blockedFeeders.size ? faNum(blockedFeeders.size) + ' فیدر دست‌کم یک نازل را از دست می‌دهد.' : 'همهٔ نازل‌ها به همهٔ آنها می‌رسند.'}`);
+  lines.push(!m.taught.length ? 'جای جیب هیچ فیدری آموزش داده نشده است، پس حساب هندسه چیزی برای بررسی ندارد.'
+    : `${faNum(m.taught.length)} فیدر آموزش‌داده‌شده بررسی شد؛ ${lostTaught.length ? faNum(lostTaught.length) + ' فیدر دست‌کم یک نازل را از دست می‌دهد.' : (hasUnknown ? 'هیچ‌کدام رد نشد، ولی برای بعضی جفت‌ها حساب نمی‌شود (آفست نازل در فایل کالیبراسیون نیست).' : 'همهٔ نازل‌ها به همهٔ آنها می‌رسند.')}`);
   decLines.forEach(l => lines.push(l));
   // What the arithmetic refuses on top of what was declared (the nozzles in between lose feeders too).
   const extra = [];

@@ -254,6 +254,12 @@ bad_cases = {
     "J singular": variant(cam={"J_px_per_mm": [[1, 2], [2, 4]]}),
     "J with a pixel of 5 mm": variant(cam={"J_px_per_mm": [[0.2, 0], [0, 0.2]]}),
     "J with a pixel of 1 um": variant(cam={"J_px_per_mm": [[1000, 0], [0, 1000]]}),
+    "target_mm a string": variant(target_mm="10,20"),
+    "target_mm with one number": variant(target_mm=[10.0]),
+    "target_mm with a boolean": variant(target_mm=[True, 2.0]),
+    "target_mm 2 m away": variant(target_mm=[2000.0, 0.0]),
+    "cam_offset_mm of 9 mm": variant(cam_offset_mm=[9.0, 0.0]),
+    "cam_offset_mm with a null": variant(cam_offset_mm=[None, 0.0]),
 }
 wrong = []
 for name, body in bad_cases.items():
@@ -463,6 +469,48 @@ check("a camera offset of 9 mm is refused (5 mm limit)", st == 400)
 st, out = inspect(JOB, sc6, cam_offset_mm=[0.02, -0.01])
 check("a camera offset is accepted and reaches the result's error (offset_mm.cam)",
       st == 200 and out["result"]["offset_mm"].get("cam") is not None, json.dumps(out["result"]["offset_mm"])[:200])
+
+# the camera offset and the target travel with the pictures
+JOBO = "job_off"
+sco = scene(150, "0603")
+
+
+def capture_with(job, sc, role, **extra):
+    feeder.set(sc["ref_frames"] if role == "ref" else sc["post_frames"])
+    time.sleep(0.05)
+    body = {"job": job, "role": role, "part": {"ref": sc["part"]["ref"], "k": 1, "pkg": sc["pkg"]}, "cam": {"J_px_per_mm": JL}}
+    body.update(extra)
+    return v2("POST", "/api/v2/aoi/capture", body)
+
+
+st, a = capture_with(JOBO, sco, "ref", target_mm=[10.5, 20.25], cam_offset_mm=[0.01, -0.02])
+st2, b = capture_with(JOBO, sco, "post", target_mm=[10.5, 20.25], cam_offset_mm=[0.03, 0.04])
+check("a capture stores the target and the camera offset it was given (in the answer's picture block)",
+      st == 200 and st2 == 200 and a["picture"]["target_mm"] == [10.5, 20.25] and a["picture"]["cam_offset_mm"] == [0.01, -0.02]
+      and b["picture"]["cam_offset_mm"] == [0.03, 0.04], json.dumps(b)[:240])
+meta_disk = json.load(open(os.path.join(cs.AOI_ROOT, JOBO, "posts", sco["part"]["ref"] + "__1.json")))
+check("... and in the picture's file on disk", meta_disk["cam_offset_mm"] == [0.03, 0.04] and meta_disk["target_mm"] == [10.5, 20.25])
+st, out = inspect(JOBO, sco)
+check("an inspection that gives no camera offset uses the post picture's: cam_offset_source picture, and the result carries it",
+      st == 200 and out["result"]["cam_offset_source"] == "picture" and out["result"]["offset_mm"]["cam"] == [0.03, 0.04],
+      json.dumps(out["result"]["offset_mm"])[:240])
+st, out = inspect(JOBO, sco, cam_offset_mm=[-0.02, 0.01])
+check("an inspection that gives one uses it instead: cam_offset_source request",
+      st == 200 and out["result"]["cam_offset_source"] == "request" and out["result"]["offset_mm"]["cam"] == [-0.02, 0.01])
+JOBN = "job_nooff"
+scn = scene(151, "0603")
+both(JOBN, scn)
+st, out = inspect(JOBN, scn)
+check("pictures stored without an offset: the inspection says cam_offset_source none and uses 0, 0",
+      st == 200 and out["result"]["cam_offset_source"] == "none" and out["result"]["offset_mm"]["cam"] == [0.0, 0.0],
+      json.dumps(out["result"]["offset_mm"])[:240])
+pj = os.path.join(cs.AOI_ROOT, JOBN, "posts", scn["part"]["ref"] + "__1.json")
+mj = json.load(open(pj))
+mj["cam_offset_mm"] = [99.0, "x"]
+open(pj, "w").write(json.dumps(mj))
+st, out = inspect(JOBN, scn)
+check("a stored offset that is not usable (99, 'x') is not used: cam_offset_source none",
+      st == 200 and out["result"]["cam_offset_source"] == "none", json.dumps(out)[:200])
 
 nb_in = [{"x": 0.05 * (i % 20), "y": 0.05 * (i // 20), "ang": 0, "L": 1.0, "W": 0.5} for i in range(500)]
 kept = cs._aoi_neighbours(nb_in + [{"x": 500, "y": 500, "L": 1, "W": 1}], ac.crop_half_mm(1.6))

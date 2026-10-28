@@ -1934,10 +1934,15 @@ def _v2_cal_activate(qs, data):
 # and keeps them. It sends no motion: the page moves the gantry and asks for a picture when it has
 # arrived, exactly as for the calibration sessions.
 #
-#   POST /api/v2/aoi/capture  {job, role: "ref"|"post", part: {ref, k, pkg|L,W,term}, cam: {J_px_per_mm}}
-#        -> a settled picture of the site, cut round the camera's axis, lossless, under aoi/<job>/
-#   POST /api/v2/aoi/inspect  {job, part: {ref, k, pkg, rot_deg, axis0_deg, ...}, tol, neighbours, cam_offset_mm}
-#        -> aoi_core.inspect_part on the two stored pictures; both pictures go to the evidence archive
+#   POST /api/v2/aoi/capture  {job, role: "ref"|"post", part: {ref, k, pkg|L,W,term}, cam: {J_px_per_mm},
+#                              [target_mm: [x, y], cam_offset_mm: [dx, dy]]}
+#        -> a settled picture of the site, cut round the camera's axis, lossless, under aoi/<job>/;
+#           target_mm (where the camera was sent) and cam_offset_mm (where its status said it stood, minus
+#           the target) are stored with the picture
+#   POST /api/v2/aoi/inspect  {job, part: {ref, k, pkg, rot_deg, axis0_deg, ...}, tol, neighbours, [cam_offset_mm]}
+#        -> aoi_core.inspect_part on the two stored pictures; both pictures go to the evidence archive.
+#           cam_offset_mm, when the request has none, is the one the post picture was stored with
+#           (result.cam_offset_source: request / picture / none)
 #   POST /api/v2/aoi/board    {job, expected: [{ref, k}]} -> accept / reject / review
 #   GET  /api/v2/aoi/job?job= , /api/v2/aoi/jobs   what a job holds (a page that was reloaded)
 #
@@ -2044,6 +2049,24 @@ def _aoi_J(cam):
     if not (AOI_PX_MM[0] <= px <= AOI_PX_MM[1]):
         raise _aoi_bad("cam.J_px_per_mm", "aoi_scale", px_mm=round(px, 6), lo=AOI_PX_MM[0], hi=AOI_PX_MM[1])
     return J
+
+
+def _aoi_pair(raw, name, lim):
+    """An optional [x, y] of finite numbers within +-lim (mm), as a tuple; None when absent."""
+    if raw is None:
+        return None
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        raise _V2Refusal(400, "bad_request", param=name, value=None)
+    return (_aoi_num(raw[0], name, -lim, lim), _aoi_num(raw[1], name, -lim, lim))
+
+
+def _aoi_stored_offset(meta):
+    """The camera offset a picture was stored with: ((dx, dy), True), or ((0, 0), False) when it has none that can be used."""
+    v = meta.get("cam_offset_mm")
+    if (isinstance(v, list) and len(v) == 2 and all(isinstance(x, (int, float)) and not isinstance(x, bool)
+                                                    and math.isfinite(x) and abs(x) <= 5.0 for x in v)):
+        return (float(v[0]), float(v[1])), True
+    return (0.0, 0.0), False
 
 
 def _aoi_key(ref, k):
@@ -2189,6 +2212,10 @@ def _v2_aoi_capture(qs, data):
         raise _V2Refusal(400, "bad_request", param="role", value=role if isinstance(role, str) and len(role) <= 20 else None)
     p = _aoi_part(data)
     J = _aoi_J(data.get("cam"))
+    # Where the page sent the camera, and where its status said the camera stood: stored with the picture, so a
+    # job that is judged again later (other tolerances, another long-axis convention) keeps its camera offset.
+    target = _aoi_pair(data.get("target_mm"), "target_mm", 1000.0)
+    cam_off = _aoi_pair(data.get("cam_offset_mm"), "cam_offset_mm", 5.0)
     key = _aoi_key(p["ref"], p["k"])
     ref_meta = _aoi_meta(job, "refs", key)
     if role == "post" and ref_meta is None:
@@ -2223,7 +2250,9 @@ def _v2_aoi_capture(qs, data):
             "sha256": hashlib.sha256(blob).hexdigest(), "bytes": len(blob), "box": box, "w": w, "h": h,
             "serial": info["serial"], "frame_seqs": info["frame_seqs"], "frame_nums": info["frame_nums"],
             "exposure": info["exposure"], "gain": info["gain"], "settle": info["settle"],
-            "J_px_per_mm": J.tolist(), "part": {k2: p[k2] for k2 in ("pkg", "L", "W", "term")}}
+            "J_px_per_mm": J.tolist(), "part": {k2: p[k2] for k2 in ("pkg", "L", "W", "term")},
+            "target_mm": None if target is None else list(target),
+            "cam_offset_mm": None if cam_off is None else list(cam_off)}
     meta = json.loads(vcore.canonical_json(meta))
     folder = "refs" if role == "ref" else "posts"
     with _aoi_lock:
@@ -2391,12 +2420,13 @@ def _v2_aoi_inspect(qs, data):
     axis0 = _aoi_num(data["part"].get("axis0_deg", 0.0), "part.axis0_deg", -360.0, 360.0)
     tol = _aoi_tol(data.get("tol"))
     nbs = _aoi_neighbours(data.get("neighbours"), aoi.crop_half_mm(p["L"]))
-    co = data.get("cam_offset_mm")
-    if co is None:
-        co = [0.0, 0.0]
-    if not isinstance(co, (list, tuple)) or len(co) != 2:
-        raise _V2Refusal(400, "bad_request", param="cam_offset_mm", value=None)
-    co = (_aoi_num(co[0], "cam_offset_mm", -5.0, 5.0), _aoi_num(co[1], "cam_offset_mm", -5.0, 5.0))
+    # The camera offset: the request's if it gives one, else the one the post picture was stored with, else none.
+    co = _aoi_pair(data.get("cam_offset_mm"), "cam_offset_mm", 5.0)
+    if co is not None:
+        co_source = "request"
+    else:
+        co, stored = _aoi_stored_offset(pm)
+        co_source = "picture" if stored else "none"
     ref_img, _rb = _aoi_load_picture(job, "refs", key, rm)
     post_img, _pb = _aoi_load_picture(job, "posts", key, pm)
     part = {"ref": p["ref"], "k": p["k"], "pkg": p["pkg"], "L": p["L"], "W": p["W"], "term": p["term"],
@@ -2406,6 +2436,7 @@ def _v2_aoi_inspect(qs, data):
     elapsed = time.monotonic() - t0
     res = json.loads(vcore.canonical_json(res))
     res["elapsed_ms"] = round(elapsed * 1000.0, 1)
+    res["cam_offset_source"] = co_source
     res["capture"] = {"ref": {k2: rm.get(k2) for k2 in ("sha256", "t", "frame_seqs", "exposure", "gain", "settle")},
                       "post": {k2: pm.get(k2) for k2 in ("sha256", "t", "frame_seqs", "exposure", "gain", "settle")}}
     if rm.get("exposure") != pm.get("exposure") or rm.get("gain") != pm.get("gain"):

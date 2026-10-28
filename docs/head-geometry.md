@@ -125,3 +125,9 @@ wizard overwrites it either way.
 
 `POST /api/calibration/seed-from-factory` re-seeds on demand and **skips every nozzle the
 operator has measured**. It moves nothing and energises nothing.
+
+## 2026-10-28 — which nozzle can reach which feeder (the head's width costs each end of the bank different nozzles)
+
+The eight nozzles sit in one X row, 154.8 mm wide in the factory table (offsets from nozzle 1: 0, 22.25, 44.2, 66.1, 86.7, 109.6, 133.2, 154.8, all positive). For nozzle n's tip to be over a pocket P the gantry must stand at G = (P − top_link) − offset_n, so the same pocket asks a different gantry X of every nozzle. The gantry's soft limits (X 20 to 660 in the repo's defaults) bound G, which bounds the pockets nozzle n can reach to [x_min + top_link + offset_n, x_max + top_link + offset_n]. A pocket at the **low-X end** is lost by the **high-numbered** nozzles (they need the gantry further left than it can go); a pocket at the **high-X end** is lost by the **low-numbered** ones (nozzle 1 first). Only the middle of the bank, a window 154.8 mm narrower than the gantry's stroke, is reachable by all eight.
+
+This is why "some nozzles cannot pick from feeders 1 to 6" and "from 74 to 80" are two different sets of nozzles, and why it cannot be a fixed table: it moves with `top_link`, with each nozzle's measured offset and with where each pocket was taught. The software therefore computes it from those (`smt-planner/src/reach.rs`; the page's feeders card «کدام نازل از کدام فیدر می‌تواند بردارد»; the placement table's refusal) with the server's own arithmetic and limits, and states what it cannot know: a mechanical obstacle that is not a travel limit. See `docs/SAFETY-RESIDUALS.md` (2026-10-28, reach). The factory offsets above are a seed, not a measurement, so until the owner's measured offsets are in `nozzle-calibration.json` the lists are predictions.

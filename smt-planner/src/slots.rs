@@ -53,9 +53,11 @@
 
 use std::collections::BTreeMap;
 
+use smt_contract::pneumatic::HeadId;
 use smt_job::fetch::PickSequence;
 
 use crate::optimize::CostModel;
+use crate::reach::ReachFrame;
 
 /// A slot the machine can hold a feeder in.
 #[derive(Debug, Clone, PartialEq)]
@@ -218,6 +220,37 @@ impl SlotPlanner {
                 }
             })
             .collect()
+    }
+
+    /// Narrow each part's [`PartDemand::allowed_slots`] to the slots at least one of its
+    /// heads can reach, so the layout never puts a part where none of the nozzles that can
+    /// pick it can get to.
+    ///
+    /// `heads_for` maps a feeder number to the heads that may carry that part — those with
+    /// the right nozzle, unmasked and measured, **before** reach is applied (an
+    /// [`crate::eligibility::EligibilityView`] built without a frame gives exactly that).
+    /// A part with no entry has no known heads and is given **no** slots: with reach asked
+    /// for, "any slot" would be a claim that someone can get there. An existing
+    /// `allowed_slots` list is kept and intersected, never widened.
+    ///
+    /// ⚠ This is the pick side only. Whether the head can then reach every place point of the
+    /// part is the batcher's check ([`crate::batch::Batcher`]).
+    pub fn restrict_to_reach(
+        &self,
+        demands: &mut [PartDemand],
+        heads_for: &BTreeMap<i64, Vec<HeadId>>,
+        reach: &ReachFrame,
+    ) {
+        for d in demands.iter_mut() {
+            let heads: &[HeadId] = heads_for.get(&d.feeder).map_or(&[], Vec::as_slice);
+            let reachable = reach.slots_reachable_by(&self.slots, heads);
+            d.allowed_slots = Some(match d.allowed_slots.take() {
+                Some(existing) => {
+                    existing.into_iter().filter(|id| reachable.contains(id)).collect()
+                }
+                None => reachable,
+            });
+        }
     }
 
     /// Assign parts to slots at least total modelled travel.
@@ -666,5 +699,81 @@ mod tests {
         assert_eq!(plan.current_seconds, None);
         assert_eq!(plan.saved_fraction(), 0.0);
         assert!(!plan.describe().contains("less feeder travel"));
+    }
+
+    #[test]
+    fn reach_beats_travel_a_part_is_never_laid_out_where_its_heads_cannot_go() {
+        use crate::reach::{GantryEnvelope, HeadReachOffset};
+        // Travel X 20..660, no top link. Nozzle 8 (offset 154.8) cannot reach a pocket below
+        // x = 174.8; nozzle 1 (offset 0) cannot reach one above x = 660.
+        let offsets = [(1_u8, 0.0), (8, 154.8)]
+            .iter()
+            .map(|&(h, x)| (HeadId(h), HeadReachOffset { x_mm: x, y_mm: 0.0, measured: true }))
+            .collect();
+        let reach = ReachFrame::new(
+            GantryEnvelope::new(20.0, 660.0, 0.0, 500.0).expect("travel"),
+            (0.0, 0.0),
+            offsets,
+        )
+        .expect("frame");
+        // Slot 1 is next to the board (x 100) and slot 2 is far (x 400). Both parts are placed
+        // at x 100, so on travel alone both want slot 1, and the busier one gets it.
+        let p = planner(vec![slot(1, 100.0, 0.0), slot(2, 400.0, 0.0)]);
+        let mut demands = vec![demand(10, 100, 100.0, 0.0), demand(20, 2, 100.0, 0.0)];
+        // Part 10 can only be carried by nozzle 8, part 20 by nozzle 1.
+        let heads: BTreeMap<i64, Vec<HeadId>> =
+            [(10, vec![HeadId(8)]), (20, vec![HeadId(1)])].into_iter().collect();
+        let free = p.plan(&demands, &BTreeMap::new());
+        assert_eq!(free.assignments.iter().find(|a| a.feeder == 10).map(|a| a.slot), Some(1));
+
+        p.restrict_to_reach(&mut demands, &heads, &reach);
+        assert_eq!(demands.first().and_then(|d| d.allowed_slots.clone()), Some(vec![2]));
+        assert_eq!(demands.get(1).and_then(|d| d.allowed_slots.clone()), Some(vec![1, 2]));
+        let plan = p.plan(&demands, &BTreeMap::new());
+        let busy = plan.assignments.iter().find(|a| a.feeder == 10).expect("part 10");
+        assert_eq!(busy.slot, 2, "nozzle 8 cannot get to slot 1, whatever it would save");
+        let rare = plan.assignments.iter().find(|a| a.feeder == 20).expect("part 20");
+        assert_eq!(rare.slot, 1);
+    }
+
+    #[test]
+    fn a_part_with_no_known_heads_gets_no_slot_when_reach_is_asked_for() {
+        use crate::reach::{GantryEnvelope, HeadReachOffset};
+        let offsets = [(HeadId(1), HeadReachOffset { x_mm: 0.0, y_mm: 0.0, measured: true })]
+            .into_iter()
+            .collect();
+        let reach = ReachFrame::new(
+            GantryEnvelope::new(0.0, 1000.0, 0.0, 1000.0).expect("travel"),
+            (0.0, 0.0),
+            offsets,
+        )
+        .expect("frame");
+        let p = planner(vec![slot(1, 100.0, 0.0)]);
+        let mut demands = vec![demand(10, 5, 100.0, 0.0)];
+        p.restrict_to_reach(&mut demands, &BTreeMap::new(), &reach);
+        assert_eq!(demands.first().and_then(|d| d.allowed_slots.clone()), Some(vec![]));
+        let plan = p.plan(&demands, &BTreeMap::new());
+        assert_eq!(plan.refusals, vec![SlotRefusal::UnknownSlots { feeder: 10 }]);
+    }
+
+    #[test]
+    fn an_existing_allowed_list_is_only_ever_narrowed() {
+        use crate::reach::{GantryEnvelope, HeadReachOffset};
+        let offsets = [(HeadId(1), HeadReachOffset { x_mm: 0.0, y_mm: 0.0, measured: true })]
+            .into_iter()
+            .collect();
+        let reach = ReachFrame::new(
+            GantryEnvelope::new(0.0, 500.0, 0.0, 1000.0).expect("travel"),
+            (0.0, 0.0),
+            offsets,
+        )
+        .expect("frame");
+        let p = planner(vec![slot(1, 100.0, 0.0), slot(2, 300.0, 0.0), slot(3, 900.0, 0.0)]);
+        let mut d = demand(10, 5, 100.0, 0.0);
+        d.allowed_slots = Some(vec![2, 3]); // tape width excludes slot 1; slot 3 is out of reach
+        let mut demands = vec![d];
+        let heads: BTreeMap<i64, Vec<HeadId>> = [(10, vec![HeadId(1)])].into_iter().collect();
+        p.restrict_to_reach(&mut demands, &heads, &reach);
+        assert_eq!(demands.first().and_then(|d| d.allowed_slots.clone()), Some(vec![2]));
     }
 }

@@ -1,0 +1,522 @@
+// Offline test of the page's REACH block and card: which nozzle can pick from which feeder, and the refusal of a feeder/nozzle pair
+// that cannot be reached. The head carries the nozzles side by side, so nozzle n's tip is over a pocket P only with the gantry at
+// G = (P - top_link) - offset_n, rounded to the micron (.NET Math.Round(x, 3), half to even); a G outside the soft limits (the limits
+// themselves allowed) is a pair that cannot pick. The block reads the calibration and the taught pockets, draws the card in the feeders
+// tab, marks and refuses pairs in the placement table, and refuses an assignment as a whole. The page's one inline script runs
+// unchanged in a node vm against a stand-in DOM, a fake clock and a fake server that answers on localhost:8080 only. Nothing is
+// contacted and nothing moves.
+//
+//   node scripts/test_reach_page.mjs [path/to/index.html]
+//
+// What it proves: the card and the block are in the page once each; the block reads exactly two routes (GET only, through serverFetch),
+// writes nothing and moves nothing; the rounding is half-even like the server's; a pair is reachable on the limit itself and not a
+// micron past it, after rounding; both ends of the bank cost different nozzles (nozzle 1 loses the high-X feeders, the high-numbered
+// nozzles lose the low-X ones) and the card says which; a pair the numbers cannot judge (no top_link, no offset, no pocket, no limits,
+// the old frame) is shown as «؟» and is not refused; an assignment that makes an unreachable pair is refused as a whole, with a fresh
+// read first and nothing changed, for the nozzle, for the feeder, for a group and for the manual form; clearing is never refused.
+//
+// WARNING Nothing here is a safety function. A green run says the page does the arithmetic the server does and refuses what it should; it
+// says nothing about where a tip really is, about a mechanical reason a nozzle must not pick from a feeder, or about the PowerShell side
+// (no pwsh here). The standing residuals are unchanged: a single-channel E-stop that needs a person, and it is the only stop known to
+// reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the
+// soft limits live only in the PowerShell host); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height
+// is a belief; the effect of 106r on a Z lift is unproven. Not verified here: a real browser, and anything on the machine.
+import { readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const pagePath = resolve(process.argv[2] || join(here, '..', 'webui', 'index.html'));
+
+let failures = 0;
+function report(name, ok, detail) {
+  if (ok) console.log(`PASS ${name}`);
+  else { console.log(`FAIL ${name}` + (detail ? ` (${detail})` : '')); failures++; }
+}
+function done() {
+  console.log(`failures: ${failures}`);
+  process.exit(failures ? 1 : 0);
+}
+const uniq = a => [...new Set(a)].sort();
+const PERSIAN = /[؀-ۿ]/;
+const clone = o => (o === undefined ? undefined : JSON.parse(JSON.stringify(o)));
+
+const html = readFileSync(pagePath, 'utf8').replace(/^﻿/, '');
+
+const scripts = [...html.matchAll(/<script(\s[^>]*)?>([\s\S]*?)<\/script>/g)].filter(m => !/\ssrc\s*=/.test(m[1] || ''));
+if (scripts.length !== 1) { report(`the page has exactly one inline script (found ${scripts.length})`, false); done(); }
+const code = scripts[0][2];
+const lineOffset = html.slice(0, scripts[0].index + scripts[0][0].indexOf('>') + 1).split('\n').length - 1;
+const syntax = (await import('node:child_process')).spawnSync(process.execPath, ['--check', '-'], { input: code, encoding: 'utf8' });
+report('node --check on the whole inline script', syntax.status === 0, (syntax.stderr || '').trim().split('\n').slice(0, 3).join(' | '));
+if (syntax.status !== 0) done();
+
+function baseStatus() {
+  return {
+    armed: true, gantry_enabled: true, datum_set: true, moving: false, x: 100.5, y: 50.25, datum_id: 'D1', datum_source: 'switch_home',
+    z_homed: true, z_unhomed: [], z_heights: {}, z_belief: { nozzles: [] }, r_steps: {}, rotations: {}, nozzle_count: 8,
+    limits: { x_min_safe_mm: 20, x_max_safe_mm: 660, y_min_safe_mm: 20, y_max_safe_mm: 500 }, z_cfg: { z_pulses_per_mm: 100, nozzle_count: 8 }, motion_cfg: { level: 1 }, gantry_cfg: { cam_xx: null, bcam_xx: null }, last: '', valves: {}, lights: {}, server_started: 'boot-1',
+  };
+}
+const escText = v => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+const textOf = m => String(m).replace(/<[^>]*>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+async function bootPage() {
+  const clock = { now: 9_000_000, timers: new Map(), nextId: 1 };
+  const requests = [];
+  const errors = [];
+  const rules = [];
+  const held = [];
+  const confirms = [];
+  const alerts = [];
+  const answer = { value: true };
+  const byId = new Map();
+  const status = baseStatus();
+  const runStatus = { kind: 'run_status', run: null, modes_built: ['air', 'pick_to_reject', 'production'] };
+  function makeElement(name, preset) {
+    const store = new Map(Object.entries(preset || {}));
+    const kids = new Map();
+    const attrs = new Map();
+    return new Proxy(function () {}, {
+      get(t, p) {
+        if (p === Symbol.toPrimitive) return () => '';
+        if (p === Symbol.iterator) return function* () {};
+        if (typeof p === 'symbol' || p === 'then') return undefined;
+        if (p === 'innerHTML') return store.has('__markup') ? store.get('__markup') : '';
+        if (p === 'textContent' || p === 'innerText') return store.has('__markup') ? textOf(store.get('__markup')) : '';
+        if (p === 'setAttribute') return (k, v) => { attrs.set(k, String(v)); };
+        if (p === 'getAttribute') return k => (attrs.has(k) ? attrs.get(k) : null);
+        if (p === 'removeAttribute') return k => { attrs.delete(k); };
+        if (store.has(p)) return store.get(p);
+        if (p === 'value') return '';
+        if (p === 'checked' || p === 'disabled' || p === 'hidden') return false;
+        if (p === 'length') return 0;
+        if (!kids.has(p)) kids.set(p, makeElement(`${name}.${String(p)}`));
+        return kids.get(p);
+      },
+      set(t, p, v) {
+        if (p === 'innerHTML') store.set('__markup', v === null || v === undefined ? '' : String(v));
+        else if (p === 'textContent' || p === 'innerText') store.set('__markup', escText(v === null || v === undefined ? '' : v));
+        else store.set(p, v);
+        return true;
+      },
+      apply() { return makeElement(`${name}()`); },
+    });
+  }
+  const document = makeElement('document');
+  document.hidden = false;
+  document.getElementById = id => {
+    if (!byId.has(id)) byId.set(id, makeElement(`#${id}`));
+    return byId.get(id);
+  };
+  document.querySelectorAll = () => [];
+  const mkResponse = out => ({
+    ok: out.httpOk !== false, status: out.httpOk === false ? 500 : 200,
+    json: out.garbage ? async () => { throw new SyntaxError('Unexpected token < in JSON'); } : async () => clone(out.body),
+    text: async () => JSON.stringify(out.body),
+  });
+  const deliver = (out, opts) => new Promise((res, rej) => {
+    const sig = opts.signal;
+    const abort = () => rej(new DOMException('The operation was aborted.', 'AbortError'));
+    if (sig) { if (sig.aborted) return abort(); sig.addEventListener('abort', abort, { once: true }); }
+    if (out.throws) return rej(new TypeError('Failed to fetch'));
+    if (out.hold) { held.push(() => res(mkResponse(out))); return; }
+    res(mkResponse(out));
+  });
+  const fetch = (url, opts) => {
+    opts = opts || {};
+    const u = new URL(String(url), 'http://localhost:8080');
+    const r = { method: (opts.method || 'GET').toUpperCase(), origin: u.host, path: u.pathname, search: u.search, query: Object.fromEntries(u.searchParams),
+      body: opts.body === undefined ? null : String(opts.body), at: clock.now };
+    requests.push(r);
+    const i = rules.findIndex(x => x.match(r));
+    let out;
+    if (i >= 0) { const rule = rules[i]; if (rule.once) rules.splice(i, 1); out = rule.reply(r); }
+    else if (r.origin !== 'localhost:8080') out = { throws: true };
+    else if (r.path === '/api/run/status' && r.method === 'GET') out = { body: runStatus };
+    else out = { body: status };
+    return deliver(out, opts);
+  };
+  const sandbox = {
+    document, fetch,
+    setTimeout: (fn, ms, ...a) => { const id = clock.nextId++; clock.timers.set(id, { due: clock.now + Math.max(0, +ms || 0), fn, a, every: 0 }); return id; },
+    setInterval: (fn, ms, ...a) => { const id = clock.nextId++; const every = Math.max(1, +ms || 0); clock.timers.set(id, { due: clock.now + every, fn, a, every }); return id; },
+    clearTimeout: id => clock.timers.delete(id), clearInterval: id => clock.timers.delete(id),
+    performance: { now: () => clock.now },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: { reload() { errors.push(new Error('the page reloaded itself')); } },
+    confirm: m => { confirms.push(String(m)); return answer.value; }, alert: m => { alerts.push(String(m)); }, prompt: () => null,
+    addEventListener() {}, removeEventListener() {},
+    console: { log() {}, info() {}, warn() {}, error() {} },
+    AbortController, AbortSignal, DOMException, URLSearchParams, queueMicrotask,
+  };
+  sandbox.window = sandbox;
+  const ctx = vm.createContext(sandbox);
+  sandbox.__now = () => clock.now;
+  vm.runInContext('Date.now = () => __now();', ctx);
+  const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r)); };
+  const advance = async ms => {
+    const end = clock.now + ms;
+    for (;;) {
+      let next = null;
+      for (const [id, t] of clock.timers) if (t.due <= end && (!next || t.due < next.t.due)) next = { id, t };
+      if (!next) break;
+      clock.now = next.t.due;
+      if (next.t.every) next.t.due += next.t.every; else clock.timers.delete(next.id);
+      try { next.t.fn(...next.t.a); } catch (e) { errors.push(e); }
+      await settle();
+    }
+    clock.now = end;
+    await settle();
+  };
+  const onRejection = e => errors.push(e);
+  process.on('unhandledRejection', onRejection);
+  try { new vm.Script(code, { filename: pagePath, lineOffset }).runInContext(ctx); } catch (e) { errors.push(e); }
+  await settle();
+  await advance(50);
+  const h = {
+    requests, errors, rules, clock, settle, advance, document, confirms, alerts, answer, status,
+    page: expr => vm.runInContext(expr, ctx),
+    release: () => held.splice(0).forEach(f => f()),
+    off: () => process.off('unhandledRejection', onRejection),
+    el: id => document.getElementById(id),
+    markup: id => String(document.getElementById(id).innerHTML),
+    text: id => String(document.getElementById(id).textContent),
+    cls: id => String(document.getElementById(id).className || ''),
+    gets: from => requests.slice(from || 0).filter(r => r.path === '/api/nozzle/tip-preview'),
+    posts: from => requests.slice(from || 0).filter(r => r.method === 'POST' && r.origin === 'localhost:8080' && r.path !== '/api/status'),
+  };
+  return h;
+}
+
+// ============================== the data the fake server holds ==============================
+// Nozzle offsets in X from nozzle 1 (the factory table's pitch); the top camera is 10 mm / 20 mm from nozzle 1. Soft limits 20..660, 20..500.
+const OFF_X = [0, 22.25, 44.2, 66.1, 86.7, 109.6, 133.2, 154.8];
+const calOf = (over = {}) => {
+  const c = {
+    offset_frame: 'nozzle_1', top_link: { x_mm: 10, y_mm: 20, source: 'imprint, top camera' },
+    nozzles: Object.fromEntries(OFF_X.map((x, i) => [String(i + 1), { id: i + 1, letter: 'ABCDEFGH'[i], offset_x_mm: x, offset_y_mm: 0, calibrated: i < 2, offset_source: i < 2 ? 'bottom camera' : 'factory seed' }])),
+  };
+  return Object.assign(c, over);
+};
+const rec = (x, y, datum = 'D1') => ({ x_mm: x, y_mm: y, datum_id: datum });
+// Feeders 1 to 6 sit at x 100 (nozzles 5 to 8 cannot get over them), 74 to 80 at x 690 (nozzle 1 cannot), 10 exactly on the limit for
+// nozzle 5, 40 and 41 are not taught, feeder 2 was taught under another datum.
+function feedersOf() {
+  const m = {};
+  for (let f = 1; f <= 80; f++) {
+    if (f === 40 || f === 41) continue;
+    m[String(f)] = f <= 6 ? rec(100, 200, f === 2 ? 'D0' : 'D1') : f === 10 ? rec(116.7, 200) : f >= 74 ? rec(690, 200) : rec(300, 200);
+  }
+  return m;
+}
+const viewOf = feeders => ({ file: 'cycle.json', cycle: {}, board: {}, nozzle_count: 8, feeders: { feeder_count: 80, feeders } });
+process.setMaxListeners(100);
+const pageRuns = [];
+// A page whose fake server holds h.cal and h.view (a body, or { throws } / { garbage } as the harness' replies).
+async function fresh(opts = {}) {
+  const h = await bootPage();
+  pageRuns.push(h);
+  h.cal = opts.cal === undefined ? calOf() : opts.cal;
+  h.view = opts.view === undefined ? viewOf(feedersOf()) : opts.view;
+  const reply = v => (v && (v.throws || v.garbage) ? v : { body: clone(v) });
+  h.rules.push({ match: r => r.path === '/api/calibration/get', reply: () => reply(h.cal) });
+  h.rules.push({ match: r => r.path === '/api/cycle/data', reply: () => reply(h.view) });
+  h.bootEnd = h.requests.length;
+  return h;
+}
+const reads = (h, from = 0) => h.requests.slice(from).filter(r => r.path === '/api/calibration/get' || r.path === '/api/cycle/data');
+const comp = (ref, feeder, nozzle, extra = {}) => Object.assign({ ref, val: '100n', pkg: '0402', x: 1, y: 2, rot: 0, side: 'top', skip: false, feeder, nozzle, verified: false }, extra);
+const setComps = (h, list) => h.page(`components.length = 0; components.push(...${JSON.stringify(list)}); renderPlacementTable();`);
+const pairs = h => h.page('components.map(c => [c.feeder, c.nozzle])');
+
+// ============================== the page: the card and the block as built ==============================
+const tabFeeders = html.indexOf('<div class="view-panel" id="tab-feeders">');
+const cardAt = html.indexOf('<div class="card" id="reachCard">');
+report('the feeders tab has the card «کدام نازل از کدام فیدر می‌تواند بردارد» once, after the tip preview card and before the feeders card',
+  (html.match(/\sid="reachCard"/g) || []).length === 1 && cardAt > html.indexOf('id="tpvCard"') && cardAt < html.indexOf('id="fdhCard"') && cardAt > tabFeeders);
+const cardHtml = html.slice(cardAt, html.indexOf('<!-- ======================= FEEDERS AND HEIGHTS'));
+report('... it has the badge «فقط محاسبه», the reload button, the read time, the status line and the two tables, and no data-motion, no write button',
+  cardHtml.includes('فقط محاسبه') && cardHtml.includes('onclick="reachReload()"') && cardHtml.includes('id="reachAt"') && cardHtml.includes('id="reachOut"')
+  && cardHtml.includes('id="reachNozzleBody"') && cardHtml.includes('id="reachFeederBody"') && !/data-motion/.test(cardHtml) && (cardHtml.match(/<button/g) || []).length === 1);
+report('... and says in the card that it moves nothing and writes nothing, and that only the travel limit is known (no other mechanical obstacle)',
+  cardHtml.includes('چیزی را حرکت نمی‌دهد و نمی‌نویسد') && cardHtml.includes('مانع مکانیکی دیگری'));
+const b0 = code.indexOf('// === REACH BEGIN ===');
+const b1 = code.indexOf('// === REACH END ===');
+const blk = code.slice(b0, b1);
+const blkCode = blk.replace(/\/\/[^\n]*/g, '');
+report('the block is found between its markers, after the tip-go block and before the run-plan block', b0 > code.indexOf('// === TIPGO END ===') && b1 > b0 && b1 < code.indexOf('// === RPL BEGIN ==='));
+const routes = uniq([...blkCode.matchAll(/['"`](\/api\/[a-z\/-]+)/g)].map(m => m[1]));
+report('the block names exactly two routes, /api/calibration/get and /api/cycle/data (found: ' + routes.join(', ') + '), both read with GET through serverFetch',
+  JSON.stringify(routes) === JSON.stringify(['/api/calibration/get', '/api/cycle/data']) && (blkCode.match(/serverFetch\(/g) || []).length === 1 && /method: 'GET'/.test(blkCode));
+report('... it sends no POST, never a bare fetch or api(), moves nothing (no pageMotion, no jog, no moveto, no nozzle Z) and writes no file or storage',
+  !/method: 'POST'/.test(blkCode) && !/\bfetch\(/.test(blkCode.replace(/serverFetch\(/g, '')) && !/(^|[^A-Za-z])api\(/.test(blkCode) && !/pageMotion|PAGE_MOTION|jogNozZ|moveCameraTo|\/api\/(jog|moveto|head|pump|run|feeder)|localStorage|sessionStorage|writeFile/.test(blkCode));
+report('... no timer of its own, no eval; markup is written only to the two table bodies',
+  !/\bset(Interval|Timeout)\b|document\.write|\beval\(|new Function|insertAdjacentHTML|outerHTML/.test(blkCode)
+  && [...blkCode.matchAll(/(\w+)\.innerHTML\s*=/g)].every(m => ['nb', 'fb'].includes(m[1])));
+report('the block restates the residuals (single-channel E-stop and the only stop to reach all three controllers, EDM, 106r, racking, vendor boards) and says it is not a safety function',
+  /single-channel/.test(blk) && /only stop\s*(\/\/\s*)?known to reach all three controllers/.test(blk) && /EDM/.test(blk) && /106r/.test(blk) && /racking/.test(blk) && /acknowledge nothing/.test(blk) && /not a safety function/.test(blk));
+report('the block uses the same rule as the server: (P - top_link) - offset, rounded half to even to 3 places, limits inclusive',
+  /reachRound3\(\(p\.x - fr\.top\.x\) - o\.x\)/.test(blkCode) && /gx < L\.x_min/.test(blkCode) && /gx > L\.x_max/.test(blkCode) && /gy < L\.y_min/.test(blkCode) && /gy > L\.y_max/.test(blkCode) && /fl % 2 === 0/.test(blkCode));
+report('the tab hooks: opening the placement tab and the feeders tab read (setTab)', /if \(name === 'placement'\) \{ drawPCB\(\); reachEnsure\(true\); \}/.test(code) && /if \(name === 'feeders'\) reachShown\(\);/.test(code));
+report('the placement table uses the marks: both lists get the other half of the pair and the nozzle cell gets the badge',
+  /feederOptions\(c\.feeder, c\.nozzle\)/.test(code) && /nozzleOptions\(c\.nozzle, c\.feeder\)\}<\/select>\$\{reachBadge\(c\)\}/.test(code));
+const asg = code.slice(code.indexOf('async function assignFeederNozzle('), code.indexOf('function toggleComponentSkip('));
+report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE it changes anything, and the change comes after the refusal',
+  /await reachEnsure\(true\)/.test(asg) && asg.indexOf('await reachEnsure(true)') < asg.indexOf('o[field] = v') && asg.indexOf('reachRefuseText') < asg.indexOf('o[field] = v') && /return;\s*\n\s*\}\s*\n\s*\}/.test(asg));
+
+// ============================== 1. boot, and the arithmetic itself ==============================
+{
+  const h = await fresh();
+  report('the page runs its inline script in the vm with no uncaught error, and the block has read nothing at boot (no read in flight, none done, no /api/cycle/data request)', h.errors.length === 0 && h.page('REACH.read') === false && h.page('REACH.loading') === null && reads(h).filter(r => r.path === '/api/cycle/data').length === 0, h.errors.map(e => String(e && e.message)).join(' | '));
+  const v = h.page('[reachRound3(0.0625), reachRound3(0.1875), reachRound3(-0.0625), reachRound3(-0.1875), reachRound3(20), reachRound3(19.9996), reachRound3(19.9994), reachRound3(16.699999999999999)]');
+  report('reachRound3 rounds half to EVEN like .NET Math.Round(x, 3): 0.0625 -> 0.062, 0.1875 -> 0.188, -0.0625 -> -0.062, -0.1875 -> -0.188; and ordinary values as usual',
+    JSON.stringify(v) === JSON.stringify([0.062, 0.188, -0.062, -0.188, 20, 20, 19.999, 16.7]), JSON.stringify(v));
+}
+
+// --- 2. the pair rule on its edges ---
+{
+  const f = feedersOf();
+  f['11'] = rec(29.9996, 200);   // nozzle 1: G = 19.9996, which the server rounds to 20 before it compares
+  f['12'] = rec(29.9994, 200);   // nozzle 1: G = 19.9994 -> 19.999: a micron outside
+  f['13'] = rec(300, 25);        // G_y = 5 for every nozzle: Y, low end
+  f['14'] = rec(300, 530);       // G_y = 510: Y, high end
+  f['15'] = rec(670, 200);       // nozzle 1: G_x = 660 exactly (high end, on the limit)
+  f['16'] = rec(670.0004, 200);  // G_x = 660.0004 -> 660
+  f['17'] = rec(670.0006, 200);  // G_x = 660.0006 -> 660.001
+  const h = await fresh({ view: viewOf(f) });
+  await h.page('reachEnsure(true)');
+  const st = (n, ff) => h.page(`reachPair(${n}, ${ff}).state`);
+  report('nozzle 5 on feeder 10 stands exactly on the low limit (G = 20) and reaches; feeder 10 for nozzle 6 does not', st(5, 10) === 'ok' && st(6, 10) === 'no', [st(5, 10), st(6, 10)].join());
+  report('rounding comes before the comparison, as in the server: G 19.9996 -> 20 reaches, G 19.9994 -> 19.999 does not (nozzle 1, feeders 11 and 12)', st(1, 11) === 'ok' && st(1, 12) === 'no', [st(1, 11), st(1, 12)].join());
+  report('the high limit is inclusive too: G 660 and 660.0004 reach, 660.0006 (-> 660.001) does not (nozzle 1, feeders 15 to 17)', st(1, 15) === 'ok' && st(1, 16) === 'ok' && st(1, 17) === 'no', [st(1, 15), st(1, 16), st(1, 17)].join());
+  const y13 = h.page('reachPair(3, 13)'), y14 = h.page('reachPair(3, 14)');
+  report('Y is judged too: feeder 13 is 15 mm short of the low Y limit, feeder 14 is 10 mm over the high one, each with its own axis and side',
+    y13.state === 'no' && y13.violations.length === 1 && y13.violations[0].axis === 'Y' && y13.violations[0].side === 'min' && y13.violations[0].short === 15
+    && y14.state === 'no' && y14.violations[0].axis === 'Y' && y14.violations[0].side === 'max' && y14.violations[0].short === 10, JSON.stringify([y13, y14]));
+  const both = h.page('reachPair(8, 1)');
+  report('a pair short on X reports the shortfall in mm (nozzle 8, feeder 1: G -64.8, 84.8 short of 20), and says in Persian which way',
+    both.state === 'no' && both.gx === -64.8 && both.violations[0].short === 84.8 && h.page('reachWhyNo(8, 1, reachPair(8, 1))').includes('۸۴٫۸') && h.page('reachWhyNo(8, 1, reachPair(8, 1))').includes('حد پایین X برابر ۲۰'), h.page('reachWhyNo(8, 1, reachPair(8, 1))'));
+}
+
+// ============================== 3. the card: both ends of the bank, and who loses what ==============================
+{
+  const h = await fresh();
+  const from = h.requests.length;
+  h.page('setTabForTest = null');
+  await h.page('reachShown()');
+  const rq = reads(h, from);
+  report('opening the card reads GET /api/calibration/get and GET /api/cycle/data, once each, and sends no POST', rq.length === 2 && rq.every(r => r.method === 'GET') && h.requests.slice(from).filter(r => r.method === 'POST' && r.path !== '/api/status').length === 0, rq.map(r => r.method + ' ' + r.path).join(', '));
+  const m = h.page('(() => { const x = reachMatrix(); return { blocked: x.blocked, untaught: x.untaught, taught: x.taught.length, runs: x.runs.filter(r => r.no.length).map(r => [r.from, r.to, r.ok, r.no]) }; })()');
+  report('the two ends of the bank cost different nozzles: nozzle 1 cannot reach feeders 74 to 80, nozzles 5 to 8 cannot reach 1 to 6 (6 to 8 also 10), nozzles 2 to 4 reach every taught feeder',
+    JSON.stringify(m.blocked['1']) === JSON.stringify([74, 75, 76, 77, 78, 79, 80]) && JSON.stringify(m.blocked['5']) === JSON.stringify([1, 2, 3, 4, 5, 6])
+    && JSON.stringify(m.blocked['6']) === JSON.stringify([1, 2, 3, 4, 5, 6, 10]) && JSON.stringify(m.blocked['8']) === JSON.stringify([1, 2, 3, 4, 5, 6, 10])
+    && m.blocked['2'].length === 0 && m.blocked['3'].length === 0 && m.blocked['4'].length === 0, JSON.stringify(m.blocked));
+  report('... 78 feeders are taught (40 and 41 are not), and the runs of feeders with the same answer are 1 to 6, 10 and 74 to 80',
+    m.taught === 78 && JSON.stringify(m.untaught) === JSON.stringify([40, 41]) && JSON.stringify(m.runs) === JSON.stringify([[1, 6, [1, 2, 3, 4], [5, 6, 7, 8]], [10, 10, [1, 2, 3, 4, 5], [6, 7, 8]], [74, 80, [2, 3, 4, 5, 6, 7, 8], [1]]]), JSON.stringify(m.runs));
+  const out = h.text('reachOut');
+  report('the status line says 78 feeders were checked and 14 lose a nozzle, lists the untaught ones (40 to 41), the unmeasured nozzles (3 to 8) and the feeder taught under another datum (2)',
+    out.includes('۷۸ فیدر آموزش‌داده‌شده بررسی شد') && out.includes('۱۴ فیدر دست‌کم یک نازل را از دست می‌دهد') && out.includes('۴۰ تا ۴۱') && out.includes('اندازه‌گیری‌شده نیست') && out.includes('۳ تا ۸')
+    && out.includes('۱ فیدر زیر دیتوم دیگری') && out.includes(': ۲.'), out);
+  report('... in warning colour (unmeasured offsets and a stale datum), and with the rule written out', h.cls('reachOut').includes('tpv-warn') && out.includes('جای گانتری = (جای جیب − top_link) − آفست نازل'), h.cls('reachOut'));
+  const nb = h.markup('reachNozzleBody');
+  const rowOf = n => (nb.split('</tr>').find(r => r.includes(`<b>N${n} (`)) || '');
+  const tx = r => textOf(r.replace(/<\/t[dh]>/g, ' | '));
+  report('the nozzle table: nozzle 1 loses «۷۴ تا ۸۰» (20 mm short, X high, feeder 74); nozzle 8 loses «۱ تا ۶، ۱۰» (84.8 mm short, X low, feeder 1); nozzle 3 loses nothing',
+    tx(rowOf(1)).includes('۷۴ تا ۸۰') && tx(rowOf(1)).includes('۲۰ میلی‌متر (X بالا، فیدر ۷۴)') && tx(rowOf(8)).includes('۱ تا ۶، ۱۰') && tx(rowOf(8)).includes('۸۴٫۸ میلی‌متر (X پایین، فیدر ۱)')
+    && tx(rowOf(3)).includes('هیچ') && tx(rowOf(5)).includes('۱۶٫۷ میلی‌متر'), [tx(rowOf(1)), tx(rowOf(8)), tx(rowOf(3))].join(' // '));
+  report('... offsets are shown with their source: nozzles 1 and 2 measured, the others factory', tx(rowOf(1)).includes('اندازه‌گیری‌شده') && tx(rowOf(2)).includes('۲۲٫۲۵ ، ۰') && tx(rowOf(4)).includes('کارخانه'), tx(rowOf(2)));
+  const fb = textOf(h.markup('reachFeederBody').replace(/<\/t[dh]>/g, ' | '));
+  report('the feeder table has exactly the three runs, each with who reaches and who does not (F۱ تا F۶: N۱ تا N۴ / N۵ تا N۸; F۱۰; F۷۴ تا F۸۰: N۱ loses)',
+    (h.markup('reachFeederBody').match(/<tr>/g) || []).length === 3 && fb.includes('F۱ تا F۶') && fb.includes('N۱ تا N۴') && fb.includes('N۵ تا N۸') && fb.includes('F۱۰') && fb.includes('N۶ تا N۸') && fb.includes('F۷۴ تا F۸۰') && fb.includes('N۲ تا N۸'), fb);
+  report('the read time is shown', h.text('reachAt').startsWith('آخرین خواندن از سرور:'), h.text('reachAt'));
+}
+
+// ============================== 4. the placement table: marks, and the lists ==============================
+{
+  const h = await fresh();
+  await h.page('reachEnsure(true)');
+  setComps(h, [comp('R1', 3, 6), comp('R2', 3, 2), comp('R3', 76, 1), comp('R4', 20, 8), comp('R5', 3, null), comp('R6', 3, 7, { skip: true })]);
+  const t = h.markup('pnpTableBody');
+  const rows = t.split('</tr>');
+  const row = ref => rows.find(r => r.includes(`<b>${ref}</b>`)) || '';
+  report('a component whose nozzle cannot reach its feeder carries «⛔ نمی‌رسد» with the reason in its title (R1: N6 on F3; R3: N1 on F76); a reachable one carries none (R2, R4)',
+    row('R1').includes('⛔ نمی‌رسد') && row('R1').includes('title="برای اینکه نوک نازل ۶ روی جیب فیدر ۳ بیفتد') && row('R3').includes('⛔ نمی‌رسد') && !row('R2').includes('⛔ نمی‌رسد</span>') && !row('R4').includes('⛔ نمی‌رسد</span>'));
+  report('... a component with no nozzle carries no mark', !row('R5').includes('tpv-bad') && !row('R5').includes('tpv-warn'));
+  const sum = h.text('jobSummary');
+  report('the job summary counts the unreachable pairs of the components that will be placed (R1, R3; the skipped R6 does not count)', sum.includes('⛔ 2 قطعه نازلی دارد که به فیدرش نمی‌رسد'), sum);
+  const noz3 = h.page('nozzleOptions(null, 3)');
+  const opt = (s, v) => (new RegExp(`<option value="${v}"[^>]*>[^<]*</option>`).exec(s) || [''])[0];
+  report('the nozzle list for feeder 3 disables and marks nozzles 5 to 8 and leaves 1 to 4 alone',
+    [5, 6, 7, 8].every(n => /\sdisabled/.test(opt(noz3, n)) && opt(noz3, n).includes('⛔ نمی‌رسد')) && [1, 2, 3, 4].every(n => !/disabled/.test(opt(noz3, n)) && !opt(noz3, n).includes('⛔')), noz3);
+  report('... the nozzle already chosen stays selectable and keeps its mark (nozzleOptions(6, 3)), so the table never hides a bad pair', /<option value="6" selected>/.test(h.page('nozzleOptions(6, 3)')) && !/<option value="6"[^>]*disabled/.test(h.page('nozzleOptions(6, 3)')) && h.page('nozzleOptions(6, 3)').includes('N6 (F) ⛔'));
+  const fd6 = h.page('feederOptions(null, 6)');
+  report('the feeder list for nozzle 6 disables feeders 1 to 6 and 10 (and 74 to 80 stay open for it), the list for nozzle 1 disables 74 to 80 and not 1',
+    [1, 2, 6, 10].every(f => /\sdisabled/.test(opt(fd6, f))) && ![7, 9, 11, 74, 80].some(f => /disabled/.test(opt(fd6, f))) && /\sdisabled/.test(opt(h.page('feederOptions(null, 1)'), 74)) && !/disabled/.test(opt(h.page('feederOptions(null, 1)'), 1)));
+  report('no nozzle given -> no feeder disabled; no feeder given -> no nozzle disabled', !/disabled/.test(h.page('feederOptions(null)')) && !/disabled/.test(h.page('nozzleOptions(null)')) && !/disabled/.test(h.page('nozzleOptions(null, null)')));
+  report('no error across the table drawing', h.errors.length === 0, h.errors.map(e => String(e && e.message)).join(' | '));
+}
+
+// ============================== 5. the refusal, as a whole ==============================
+{
+  const h = await fresh();
+  await h.page('reachEnsure(true)');
+  setComps(h, [comp('R1', 3, null), comp('R2', 20, 6)]);
+  h.page("document.getElementById('groupAssign').checked = false");
+  let k = h.requests.length;
+  await h.page("assignFeederNozzle(0, 'nozzle', '6')");
+  report('choosing nozzle 6 for a part on feeder 3 is refused: nothing is changed, and the answer is a fresh read first and no POST',
+    JSON.stringify(pairs(h)) === JSON.stringify([[3, null], [20, 6]]) && reads(h, k).length === 2 && h.requests.slice(k).filter(r => r.method === 'POST' && r.path !== '/api/status').length === 0, JSON.stringify(pairs(h)) + ' ' + reads(h, k).length);
+  const toast = h.text('refusalToast'), log = h.text('jobLogBox');
+  report('... the refusal says which nozzle and feeder, why (G, the limit and the shortfall in mm), which nozzles do reach feeder 3 (1 to 4), and that nothing changed; it is on the toast and in the job log',
+    toast.includes('نازل ۶ به فیدر ۳ نمی‌رسد') && toast.includes('حد پایین X برابر ۲۰') && toast.includes('نازل‌هایی که به فیدر ۳ می‌رسند: ۱ تا ۴') && toast.includes('هیچ تغییری اعمال نشد') && log.includes('نازل ۶ به فیدر ۳ نمی‌رسد'), toast);
+  report('... and the table is drawn again with the choice it had (the part on feeder 3 has no nozzle)', h.markup('pnpTableBody').includes('<b>R1</b>') && !/<option value="6" selected>/.test(h.markup('pnpTableBody').split('</tr>')[0]));
+  k = h.requests.length;
+  await h.page("assignFeederNozzle(0, 'nozzle', '3')");
+  report('choosing nozzle 3 for it is accepted (it reaches feeder 3)', JSON.stringify(pairs(h)) === JSON.stringify([[3, 3], [20, 6]]), JSON.stringify(pairs(h)));
+  // the other half: a feeder for a part that already has a nozzle
+  await h.page("assignFeederNozzle(1, 'feeder', '4')");
+  report('choosing feeder 4 for the part with nozzle 6 is refused too (the feeder side of the same pair), with the feeders nozzle 6 cannot reach named (1 to 6 and 10)',
+    JSON.stringify(pairs(h)[1]) === JSON.stringify([20, 6]) && h.text('refusalToast').includes('نازل ۶ به فیدر ۴ نمی‌رسد') && h.text('refusalToast').includes('فیدرهایی که نازل ۶ به آنها نمی‌رسد: ۱ تا ۶، ۱۰'), h.text('refusalToast'));
+  await h.page("assignFeederNozzle(1, 'feeder', '30')");
+  report('choosing feeder 30 for it is accepted', JSON.stringify(pairs(h)[1]) === JSON.stringify([30, 6]), JSON.stringify(pairs(h)));
+  // clearing is never refused
+  setComps(h, [comp('R1', 3, 6)]);
+  k = h.requests.length;
+  await h.page("assignFeederNozzle(0, 'nozzle', '')");
+  await h.page("assignFeederNozzle(0, 'feeder', '')");
+  report('clearing a choice is always accepted and reads nothing (the part on F3 with N6 loses both)', JSON.stringify(pairs(h)) === JSON.stringify([[null, null]]) && reads(h, k).length === 0, JSON.stringify(pairs(h)) + ' ' + reads(h, k).length);
+  // a feeder nobody can reach
+  const f = feedersOf(); f['13'] = rec(300, 25);
+  h.view = viewOf(f);
+  setComps(h, [comp('R1', 13, null)]);
+  await h.page("assignFeederNozzle(0, 'nozzle', '2')");
+  report('a feeder no nozzle reaches (feeder 13 is 15 mm short on Y) refuses every nozzle and says so, picking none to suggest',
+    JSON.stringify(pairs(h)) === JSON.stringify([[13, null]]) && h.text('refusalToast').includes('هیچ نازلی به فیدر ۱۳ نمی‌رسد') && h.text('refusalToast').includes('حد پایین Y برابر ۲۰'), h.text('refusalToast'));
+}
+
+// --- 6. the group box: the whole group or nothing ---
+{
+  const h = await fresh();
+  await h.page('reachEnsure(true)');
+  h.page("document.getElementById('groupAssign').checked = true");
+  setComps(h, [comp('A1', 3, null), comp('A2', 80, null), comp('A3', 20, null, { val: '10k' })]);
+  await h.page("assignFeederNozzle(0, 'nozzle', '1')");
+  report('with the group box ticked, nozzle 1 for the part on feeder 3 would also go to the part on feeder 80 (which nozzle 1 cannot reach): the whole assignment is refused, no part changes',
+    JSON.stringify(pairs(h)) === JSON.stringify([[3, null], [80, null], [20, null]]) && h.text('refusalToast').includes('نازل ۱ به فیدر ۸۰ نمی‌رسد'), JSON.stringify(pairs(h)) + h.text('refusalToast'));
+  await h.page("assignFeederNozzle(0, 'nozzle', '2')");
+  report('nozzle 2 reaches both feeders: it goes to both parts of the group and not to the part of another value', JSON.stringify(pairs(h)) === JSON.stringify([[3, 2], [80, 2], [20, null]]), JSON.stringify(pairs(h)));
+  setComps(h, [comp('A1', 3, null), comp('A2', 76, null)]);
+  await h.page("assignFeederNozzle(0, 'nozzle', '1')");
+  report('a group whose second part sits on a feeder nozzle 1 cannot reach (feeder 76) is refused although the first part would be fine: neither part changes, and the sentence names feeder 76', JSON.stringify(pairs(h)) === JSON.stringify([[3, null], [76, null]]) && h.text('refusalToast').includes('نازل ۱ به فیدر ۷۶ نمی‌رسد'), h.text('refusalToast'));
+  setComps(h, [comp('A1', 1, null), comp('A2', 2, null)]);
+  await h.page("assignFeederNozzle(0, 'nozzle', '7')");
+  report('two parts of the group are both unreachable: the sentence counts the other one («۱ قطعهٔ دیگر از همین گروه»)', h.text('refusalToast').includes('۱ قطعهٔ دیگر از همین گروه') && JSON.stringify(pairs(h)) === JSON.stringify([[1, null], [2, null]]), h.text('refusalToast'));
+}
+
+// --- 7. what the numbers cannot judge is shown and not refused ---
+{
+  for (const [name, mk, want] of [
+    ['no top_link', () => calOf({ top_link: undefined }), 'top_link'],
+    ['a calibration still in the old frame', () => calOf({ offset_frame: 'top_camera_legacy' }), 'قاب قدیمی'],
+  ]) {
+    const h = await fresh({ cal: mk() });
+    await h.page('reachEnsure(true)');
+    setComps(h, [comp('R1', 3, null)]);
+    h.page("document.getElementById('groupAssign').checked = false");
+    await h.page("assignFeederNozzle(0, 'nozzle', '6')");
+    report(`${name}: the pair is 'unknown', the assignment goes through, the row carries «؟», and the card says it cannot work it out (${want})`,
+      h.page('reachPair(6, 3).state') === 'unknown' && JSON.stringify(pairs(h)) === JSON.stringify([[3, 6]]) && h.markup('pnpTableBody').includes('class="tpv-warn"') && !h.markup('pnpTableBody').includes('⛔ نمی‌رسد</span>')
+      && h.text('reachOut').includes('حساب نمی‌شود') && h.text('reachOut').includes(want) && h.markup('reachNozzleBody') === '' && h.errors.length === 0, h.text('reachOut'));
+  }
+  const noOff = calOf(); delete noOff.nozzles['6'];
+  let h = await fresh({ cal: noOff });
+  await h.page('reachEnsure(true)');
+  report('a nozzle without an offset is unknown (and the others are judged): nozzle 6 unknown, nozzle 5 on feeder 3 refused', h.page('reachPair(6, 3).state') === 'unknown' && h.page('reachPair(5, 3).state') === 'no' && h.page('reachPair(6, 3).why').includes('آفست نازل ۶'));
+  h = await fresh();
+  await h.page('reachEnsure(true)');
+  report('a feeder not taught is unknown for every nozzle (feeder 40)', [1, 4, 8].every(n => h.page(`reachPair(${n}, 40).state`) === 'unknown') && h.page('reachPair(1, 40).why').includes('آموزش داده نشده'));
+  h.page('machineState.limits = undefined');
+  report('limits the status did not carry make every pair unknown, never reachable', h.page('reachPair(1, 3).state') === 'unknown' && h.page('reachPair(1, 3).why').includes('حدهای نرم'));
+  h.page("machineState.limits = { x_min_safe_mm: 20, x_max_safe_mm: 660, y_min_safe_mm: 20 }");
+  report('... and so does one missing limit out of four', h.page('reachPair(1, 3).state') === 'unknown');
+  h = await fresh();
+  report('before any read nothing is marked and nothing is refused: no «؟» on a row, the card asks for the read', (() => { setComps(h, [comp('R1', 3, 6)]); return !h.markup('pnpTableBody').includes('tpv-warn') && !h.markup('pnpTableBody').includes('⛔'); })());
+}
+
+// --- 8. the read fails: what was read stays, and it says so ---
+{
+  const h = await fresh();
+  await h.page('reachEnsure(true)');
+  h.cal = { throws: true };
+  await h.page('reachEnsure(true)');
+  report('a lost calibration read keeps the earlier numbers (nozzle 6 on feeder 3 is still refused), and the card says it was not read and may be stale',
+    h.page('reachPair(6, 3).state') === 'no' && h.page('REACH.problem').includes('فایل کالیبراسیون') && h.text('reachOut').includes('کهنه'), h.text('reachOut'));
+  h.cal = calOf(); h.view = { garbage: true };
+  await h.page('reachEnsure(true)');
+  report('a pockets answer that is not the cycle data keeps the earlier pockets and says so', h.page('reachPair(6, 3).state') === 'no' && h.page('REACH.problem').includes('جای جیب فیدرها'), h.page('REACH.problem'));
+  h.cal = { error: 'Calibration file is unreadable' }; h.view = viewOf(feedersOf());
+  await h.page('reachEnsure(true)');
+  report('a calibration answer that is a refusal is not taken for a calibration', h.page('REACH.problem').includes('فایل کالیبراسیون') && h.page('reachPair(6, 3).state') === 'no');
+  const h2 = await fresh({ cal: { throws: true }, view: { throws: true } });
+  await h2.page('reachEnsure(true)');
+  setComps(h2, [comp('R1', 3, null)]);
+  h2.page("document.getElementById('groupAssign').checked = false");
+  await h2.page("assignFeederNozzle(0, 'nozzle', '6')");
+  report('with nothing ever read, an assignment goes through (the server run check judges it) and the card says it has nothing; the page does not throw', JSON.stringify(pairs(h2)) === JSON.stringify([[3, 6]]) && h2.text('reachOut').includes('حساب نمی‌شود') && h2.errors.length === 0, h2.text('reachOut'));
+}
+
+// --- 9. one read at a time, and a redraw only for a change ---
+{
+  const h = await fresh();
+  const k = h.requests.length;
+  const a = h.page('reachEnsure(true)'), b = h.page('reachEnsure(true)'), c = h.page('reachEnsure(false)');
+  await Promise.all([a, b, c]);
+  report('three calls while a read is out share it: two requests in all (one per file)', reads(h, k).length === 2, String(reads(h, k).length));
+  setComps(h, [comp('R1', 3, 2)]);
+  h.page("globalThis.__redraws = 0; { const o = renderPlacementTable; renderPlacementTable = function () { __redraws++; return o.apply(this, arguments); }; }");
+  await h.page('reachEnsure(true)');
+  report('a read that finds the same numbers redraws nothing (a redraw would close a list being clicked)', h.page('__redraws') === 0, String(h.page('__redraws')));
+  const f = feedersOf(); f['3'] = rec(300, 200);
+  h.view = viewOf(f);
+  await h.page('reachEnsure(true)');
+  report('a read that finds a changed pocket redraws the table once', h.page('__redraws') === 1, String(h.page('__redraws')));
+  report('the first table with parts in it starts the one read by itself (the page was opened on the placement tab)', await (async () => {
+    const g = await fresh();
+    const n = g.requests.length;
+    setComps(g, [comp('R1', 3, 2)]);
+    await g.advance(10);
+    return reads(g, n).length === 2 && g.page('REACH.read') === true;
+  })());
+}
+
+// --- 10. the manual form ---
+{
+  const h = await fresh();
+  await h.page('reachEnsure(true)');
+  setComps(h, []);
+  const fill = (ref, fd, nz) => {
+    const set = (id, v) => { h.el(id).value = v; };
+    set('mRef', ref); set('mX', '10'); set('mY', '20'); set('mVal', '1k'); set('mPkg', '0402'); set('mRot', '0'); set('mSide', 'top'); set('mFeeder', fd); set('mNozzle', nz);
+  };
+  fill('M1', '3', '6');
+  await h.page('addManualComponent(false)');
+  report('the manual form refuses a pair that cannot be reached: the part is not added and the alert says so and that it was not added',
+    h.page('components.length') === 0 && h.alerts.length === 1 && h.alerts[0].includes('نازل ۶ به فیدر ۳ نمی‌رسد') && h.alerts[0].includes('قطعه اضافه نشد') && !h.alerts[0].includes('هیچ تغییری اعمال نشد'), h.alerts.join(' | '));
+  fill('M1', '3', '2');
+  await h.page('addManualComponent(false)');
+  report('... a reachable pair is added', h.page('components.length') === 1 && h.page('components[0].feeder') === 3 && h.page('components[0].nozzle') === 2);
+  fill('M2', '3', '');
+  await h.page('addManualComponent(false)');
+  report('... a part with only a feeder, or only a nozzle, is added without a check', h.page('components.length') === 2);
+}
+
+// --- 11. the pages' own start: nothing else changed in how the tab opens ---
+{
+  const h = await fresh();
+  report('the page keeps its shape: no error after booting and drawing the card with nothing read', (() => { h.page('reachRender()'); return h.errors.length === 0 && h.text('reachOut').includes('هنوز از سرور خوانده نشده'); })());
+  report('the card\'s own «خواندن دوباره از سرور» reads again', await (async () => { const n = h.requests.length; await h.page('reachReload()'); return reads(h, n).length === 2; })());
+}
+
+for (const h of pageRuns) h.off();
+done();

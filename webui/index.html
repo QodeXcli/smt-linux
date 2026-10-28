@@ -2018,6 +2018,46 @@
       <div class="note tpv-out" id="tpvOut" role="status" aria-live="polite"></div>
     </div>
 
+    <!-- ======================= NOZZLE REACH (which nozzle can pick from which feeder) =======================
+         The head carries eight nozzles side by side, so the gantry must stand at different places for different nozzles to be over
+         the same feeder pocket: G = (pocket - top_link) - offset_n. A nozzle whose G falls outside the soft limits cannot pick from
+         that feeder, and the feeders at the two ends of the bank are where that happens (the low-numbered nozzles lose one end, the
+         high-numbered ones the other). This card only COMPUTES that, from the taught pockets (cycle data), nozzle-calibration.json and
+         the soft limits the server reports, with the same arithmetic and the same inclusive limits as the server's run check
+         (cycle.ps1 Get-RunGantryPoint / Test-RunInLimits). It moves nothing and writes nothing; the placement table uses the same
+         answers (REACH block) to mark and refuse a feeder/nozzle pair that cannot be reached.
+         ⚠ This is a planning refusal, not a safety function. The soft limits live only in the PowerShell host. The standing
+         residuals hold: a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no
+         controller- or drive-enforced travel limit; Y1/Y2 racking undetected; the vendor boards acknowledge nothing. -->
+    <div class="card" id="reachCard">
+      <div class="card-hd">
+        <h2>کدام نازل از کدام فیدر می‌تواند بردارد</h2>
+        <span class="badge">فقط محاسبه</span>
+      </div>
+      <div class="note">هشت نازل کنار هم روی هد هستند، پس برای اینکه نوک هر نازل روی جیب یک فیدر بیفتد گانتری باید جای دیگری بایستد (جای گانتری = جای جیب منهای top_link منهای آفست همان نازل). اگر آن جا بیرون از حدهای نرم گانتری باشد آن نازل از آن فیدر نمی‌تواند بردارد؛ این در دو سر ردیف فیدرها پیش می‌آید، و هر سر نازل‌های دیگری را از دست می‌دهد. این کارت از روی جای جیب‌های آموزش‌داده‌شده، فایل کالیبراسیون نازل و حدهای نرمی که سرور می‌گوید حساب می‌کند، با همان حساب و همان حدهای (شامل خود حد) بررسی اجرای سرور. چیزی را حرکت نمی‌دهد و نمی‌نویسد. فقط حد حرکت را می‌شناسد؛ مانع مکانیکی دیگری در این حساب نیست.</div>
+      <div class="toolbar">
+        <button class="btn" id="reachReloadBtn" onclick="reachReload()">خواندن دوباره از سرور</button>
+        <span class="fl" id="reachAt"></span>
+      </div>
+      <div class="note tpv-out" id="reachOut" role="status" aria-live="polite"></div>
+      <div class="tbl-host" style="max-height:300px;overflow-y:auto">
+        <table>
+          <thead>
+            <tr><th>نازل</th><th>آفست X ، Y (mm)</th><th>آفست</th><th>به این فیدرها نمی‌رسد</th><th>بیشترین کمبود</th></tr>
+          </thead>
+          <tbody id="reachNozzleBody"></tbody>
+        </table>
+      </div>
+      <div class="tbl-host" style="max-height:300px;overflow-y:auto;margin-top:10px">
+        <table>
+          <thead>
+            <tr><th>فیدرها</th><th>این نازل‌ها می‌رسند</th><th>این نازل‌ها نمی‌رسند</th></tr>
+          </thead>
+          <tbody id="reachFeederBody"></tbody>
+        </table>
+      </div>
+    </div>
+
     <!-- ======================= FEEDERS AND HEIGHTS (production-cycle plan step 16) =======================
          What this page teaches the server's two data files, feeders.json and cycle.json (docs/CYCLE-DATA.md): where each
          feeder's pocket is, how deep a nozzle goes to its part, where the board's surface is (touch points), each nozzle's
@@ -2658,12 +2698,13 @@ function setTab(name) {
   document.getElementById(`tab-${name}`).classList.add('active');
   syncCameraStreams();
   if (name === 'motion') drawRadar();
-  if (name === 'placement') drawPCB();
+  if (name === 'placement') { drawPCB(); reachEnsure(true); }   // the pair marks of the table (REACH block)
   if (name === 'alignment') drawProtractor();
   if (name === 'calib') { loadCalibrationData(); if (!VCAL.busy) vcalLoadActive(); vcalB3Render(); vcalPartRender(); }
   if (name === 'evidence') journalViewShown();   // the records hub's current view (journal step 9)
   if (name === 'runner') { updateProgress(); loadProductionStats(); prdReadModes(); }
   if (name === 'feeders') { fdhShown(); tpvFillNozzle(); }   // the feeders and heights card (production-cycle plan step 16): reads on opening, no poller; the tip preview's nozzles
+  if (name === 'feeders') reachShown();   // the reach card (REACH block): reads on opening
 }
 
 // ======================= Power-on: one press, and it is required =======================
@@ -8405,6 +8446,263 @@ async function tipGoComponentRun() {
 }
 // === TIPGO END ===
 
+// === REACH BEGIN ===
+// Which nozzle can pick from which feeder, and the refusal of a feeder/nozzle pair that cannot be reached. The head carries the
+// nozzles side by side, so nozzle n's tip is over a pocket P only when the gantry stands at G = (P - top_link) - offset_n, rounded to
+// the micron the way the server rounds it (.NET Math.Round(x, 3): half to even). A G outside the soft limits (the limits themselves
+// are allowed) is a pair that cannot pick, and it is the two ends of the feeder bank where that happens: the low-numbered nozzles lose
+// one end, the high-numbered ones the other. It is the SAME rule the server refuses a run by (cycle.ps1 Get-RunGantryPoint /
+// Test-RunInLimits, plan finding target_outside_limits) and the Rust planner's reach module applies (smt-planner/src/reach.rs): this
+// block only makes the placement table say so BEFORE a run is built, instead of at its check.
+// What it reads: GET /api/calibration/get (top_link and every nozzle's offset) and GET /api/cycle/data (the taught pockets), through
+// serverFetch (so STOP aborts them), and the soft limits of the status. It writes nothing, sends no POST and moves nothing.
+// What it decides: a pair is 'no' only when the numbers say so. When the numbers are not there (no top_link, no offset, a pocket not
+// taught, the limits not read) the pair is 'unknown': it is shown as such and NOT refused, because refusing would stop the operator
+// from planning before the calibration exists, and the server's run check still refuses the pair then. A pair that is 'no' is refused
+// on assignment (nothing is changed) and its option is disabled in the lists.
+// ⚠ This is a planning refusal, not a safety function. The soft limits live only in the PowerShell host; the gantry position of a
+// nozzle is PREDICTED from nozzle-calibration.json (a nozzle whose offset is the factory seed is marked as not measured); a pocket
+// taught under another datum may have moved. It knows only the travel limit: a mechanical reason a nozzle must not pick from a feeder
+// that is not a limit is not in it. The standing residuals hold: a single-channel E-stop that needs a person, and it is the only stop
+// known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced
+// travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of
+// 106r on a Z lift is unproven.
+const REACH = { cal: null, view: null, read: false, problem: '', seq: 0, loading: null, at: '', sig: '' };
+const reachNum = v => (typeof v === 'number' && isFinite(v)) ? v : null;
+// .NET Math.Round(x, 3): scale, round half to EVEN, unscale (Math.round alone rounds half up).
+function reachRound3(v) {
+  const s = v * 1000, fl = Math.floor(s);
+  const r = (s - fl === 0.5) ? (fl % 2 === 0 ? fl : fl + 1) : Math.round(s);
+  return r / 1000;
+}
+function reachNozzleCount() { return (Number.isInteger(NOZZLE_COUNT) && NOZZLE_COUNT >= 1 && NOZZLE_COUNT <= 12) ? NOZZLE_COUNT : 8; }
+function reachFeederCount() { const n = REACH.view && REACH.view.feeders && REACH.view.feeders.feeder_count; return (Number.isInteger(n) && n >= 1 && n <= 200) ? n : 80; }
+// The soft limits the status carries, or null when any of the four is missing.
+function reachLimits() {
+  const L = (machineState && machineState.limits) || {};
+  const lim = { x_min: reachNum(L.x_min_safe_mm), x_max: reachNum(L.x_max_safe_mm), y_min: reachNum(L.y_min_safe_mm), y_max: reachNum(L.y_max_safe_mm) };
+  return Object.values(lim).every(v => v !== null) ? lim : null;
+}
+// What the arithmetic needs besides one nozzle and one pocket, or why it cannot be had.
+function reachFrame() {
+  const cal = REACH.cal;
+  if (!cal) return { ok: false, why: 'فایل کالیبراسیون نازل هنوز از سرور خوانده نشده است.' };
+  if (cal.offset_frame !== undefined && cal.offset_frame !== null && cal.offset_frame !== 'nozzle_1') return { ok: false, why: 'فایل کالیبراسیون نازل هنوز در قاب قدیمی دوربین بالاست، پس جای هر نازل روی تخته معلوم نیست.' };
+  const tl = cal.top_link;
+  const tx = tl && typeof tl === 'object' ? reachNum(tl.x_mm) : null, ty = tl && typeof tl === 'object' ? reachNum(tl.y_mm) : null;
+  if (tx === null || ty === null) return { ok: false, why: 'در فایل کالیبراسیون نازل، top_link (جای نازل ۱ روی دوربین بالا) نیست؛ مرحلهٔ C6 کارت کالیبراسیون ۰۲۰۱ آن را اندازه می‌گیرد.' };
+  const lim = reachLimits();
+  if (!lim) return { ok: false, why: 'حدهای نرم گانتری هنوز از سرور خوانده نشده‌اند.' };
+  return { ok: true, top: { x: tx, y: ty }, lim };
+}
+function reachOffset(n) {
+  const z = REACH.cal && REACH.cal.nozzles && REACH.cal.nozzles[String(n)];
+  if (!z || typeof z !== 'object') return null;
+  const x = reachNum(z.offset_x_mm), y = reachNum(z.offset_y_mm);
+  return (x === null || y === null) ? null : { x, y, measured: z.calibrated === true };
+}
+function reachFeederPoint(f) {
+  const m = REACH.view && REACH.view.feeders && REACH.view.feeders.feeders;
+  const r = m && typeof m === 'object' ? m[String(f)] : null;
+  if (!r || typeof r !== 'object') return null;
+  const x = reachNum(r.x_mm), y = reachNum(r.y_mm);
+  return (x === null || y === null) ? null : { x, y, datum: r.datum_id === undefined || r.datum_id === null ? '' : String(r.datum_id) };
+}
+// Nozzle n over feeder f's pocket: { state: 'ok' | 'no' | 'unknown', why?, gx, gy, violations: [{ axis, side, limit, short }], maxShort, measured }.
+function reachPair(n, f) {
+  const fr = reachFrame();
+  if (!fr.ok) return { state: 'unknown', why: fr.why };
+  const o = reachOffset(n);
+  if (!o) return { state: 'unknown', why: `آفست نازل ${faNum(n)} در فایل کالیبراسیون نیست.` };
+  const p = reachFeederPoint(f);
+  if (!p) return { state: 'unknown', why: `جای جیب فیدر ${faNum(f)} هنوز آموزش داده نشده است.` };
+  const gx = reachRound3((p.x - fr.top.x) - o.x), gy = reachRound3((p.y - fr.top.y) - o.y);
+  const L = fr.lim, v = [];
+  if (gx < L.x_min) v.push({ axis: 'X', side: 'min', limit: L.x_min, short: reachRound3(L.x_min - gx) });
+  if (gx > L.x_max) v.push({ axis: 'X', side: 'max', limit: L.x_max, short: reachRound3(gx - L.x_max) });
+  if (gy < L.y_min) v.push({ axis: 'Y', side: 'min', limit: L.y_min, short: reachRound3(L.y_min - gy) });
+  if (gy > L.y_max) v.push({ axis: 'Y', side: 'max', limit: L.y_max, short: reachRound3(gy - L.y_max) });
+  const base = { gx, gy, violations: v, maxShort: v.reduce((a, x) => Math.max(a, x.short), 0), measured: o.measured };
+  return Object.assign({ state: v.length ? 'no' : 'ok' }, base);
+}
+function reachWhyNo(n, f, r) {
+  const parts = r.violations.map(v => `${v.axis} باید ${tpvFa(v.axis === 'X' ? r.gx : r.gy)} باشد ولی حد ${v.side === 'min' ? 'پایین' : 'بالای'} ${v.axis} برابر ${tpvFa(v.limit)} است (${tpvFa(v.short)} میلی‌متر ${v.side === 'min' ? 'کم' : 'زیاد'} می‌آید)`);
+  return `برای اینکه نوک نازل ${faNum(n)} روی جیب فیدر ${faNum(f)} بیفتد، گانتری باید روی X ${tpvFa(r.gx)}، Y ${tpvFa(r.gy)} برود: ` + parts.join('؛ ') + '.';
+}
+// 1 2 3 5 -> «۱ تا ۳، ۵».
+function reachRanges(list) {
+  const a = [...new Set(list)].sort((p, q) => p - q), out = [];
+  for (let i = 0; i < a.length;) {
+    let j = i;
+    while (j + 1 < a.length && a[j + 1] === a[j] + 1) j++;
+    out.push(j === i ? faNum(a[i]) : faNum(a[i]) + ' تا ' + faNum(a[j]));
+    i = j + 1;
+  }
+  return out.join('، ');
+}
+// Every nozzle against one feeder / every taught feeder against one nozzle.
+function reachNozzlesOf(f) {
+  const r = { ok: [], no: [], unknown: [] };
+  for (let n = 1; n <= reachNozzleCount(); n++) r[reachPair(n, f).state].push(n);
+  return r;
+}
+function reachFeedersOf(n) {
+  const r = { ok: [], no: [], unknown: [] };
+  for (let f = 1; f <= reachFeederCount(); f++) r[reachPair(n, f).state].push(f);
+  return r;
+}
+// The whole table: per nozzle the feeders it cannot reach (and its worst shortfall), and runs of consecutive taught feeders that have the
+// same reachable nozzles, so «feeders 1 to 6» and «74 to 80» come out as the two ends they are.
+function reachMatrix() {
+  const N = reachNozzleCount(), F = reachFeederCount();
+  const taught = [], untaught = [], blocked = {}, worst = {}, runs = [];
+  for (let n = 1; n <= N; n++) { blocked[n] = []; worst[n] = null; }
+  let cur = null;
+  for (let f = 1; f <= F; f++) {
+    if (!reachFeederPoint(f)) { untaught.push(f); cur = null; continue; }
+    taught.push(f);
+    const ok = [], no = [], unknown = [];
+    for (let n = 1; n <= N; n++) {
+      const r = reachPair(n, f);
+      if (r.state === 'ok') ok.push(n);
+      else if (r.state === 'unknown') unknown.push(n);
+      else {
+        no.push(n);
+        blocked[n].push(f);
+        const v = r.violations.reduce((a, x) => (x.short > a.short ? x : a), r.violations[0]);
+        if (!worst[n] || v.short > worst[n].short) worst[n] = { short: v.short, axis: v.axis, side: v.side, feeder: f };
+      }
+    }
+    const key = [ok, no, unknown].map(a => a.join(',')).join('|');
+    if (cur && cur.key === key) cur.to = f;
+    else { cur = { key, from: f, to: f, ok, no, unknown }; runs.push(cur); }
+  }
+  return { N, F, taught, untaught, blocked, worst, runs, frame: reachFrame() };
+}
+function reachSignature() {
+  const fr = reachFrame(), N = reachNozzleCount(), F = reachFeederCount(), offs = [], pts = [];
+  for (let n = 1; n <= N; n++) offs.push(reachOffset(n));
+  for (let f = 1; f <= F; f++) pts.push(reachFeederPoint(f));
+  return JSON.stringify([fr, offs, pts]);
+}
+
+// The placement table's mark for a component: a pair that cannot be reached, or one that cannot be told.
+function reachBadge(c) {
+  const n = Number(c.nozzle), f = Number(c.feeder);
+  if (!(Number.isInteger(n) && n >= 1 && Number.isInteger(f) && f >= 1) || !REACH.read) return '';
+  const r = reachPair(n, f);
+  if (r.state === 'no') return ` <span class="tpv-bad" title="${esc(reachWhyNo(n, f, r))}">⛔ نمی‌رسد</span>`;
+  if (r.state === 'unknown') return ` <span class="tpv-warn" title="${esc(r.why)}">؟</span>`;
+  return '';
+}
+// How many components of the job (not skipped) have a pair that cannot be reached.
+function reachUnreachableCount() {
+  if (!REACH.read) return 0;
+  return components.filter(c => !c.skip && Number(c.nozzle) >= 1 && Number(c.feeder) >= 1 && reachPair(Number(c.nozzle), Number(c.feeder)).state === 'no').length;
+}
+// The sentence that refuses an assignment. bad: [{ ref, n, f, r }]; field: what the operator changed.
+function reachRefuseText(bad, field) {
+  const b = bad[0];
+  let t = `نازل ${faNum(b.n)} به فیدر ${faNum(b.f)} نمی‌رسد. ` + reachWhyNo(b.n, b.f, b.r);
+  if (bad.length > 1) t += ` ${faNum(bad.length - 1)} قطعهٔ دیگر از همین گروه هم همین مشکل را دارند.`;
+  if (field === 'nozzle') {
+    const s = reachNozzlesOf(b.f).ok;
+    t += s.length ? ` نازل‌هایی که به فیدر ${faNum(b.f)} می‌رسند: ${reachRanges(s)}.` : ` هیچ نازلی به فیدر ${faNum(b.f)} نمی‌رسد؛ جای جیب را بررسی کنید.`;
+  } else {
+    const s = reachFeedersOf(b.n).no;
+    t += ` فیدرهایی که نازل ${faNum(b.n)} به آنها نمی‌رسد: ${reachRanges(s)}.`;
+  }
+  return t + ' هیچ تغییری اعمال نشد.';
+}
+
+// --- reading ---
+const reachIsCal = d => !!d && typeof d === 'object' && !Array.isArray(d) && !d.error && !!d.nozzles && typeof d.nozzles === 'object';
+const reachIsView = d => !!d && typeof d === 'object' && !Array.isArray(d) && !!d.feeders && typeof d.feeders === 'object' && !!d.feeders.feeders && typeof d.feeders.feeders === 'object';
+// One read of the two files. Never rejects. A bad or lost answer leaves what was read before in place and says so (REACH.problem); the
+// table is redrawn only when what the numbers say changed (a redraw closes a list being clicked).
+function reachLoad() {
+  const seq = ++REACH.seq;
+  const p = (async () => {
+    const get = path => serverFetch(path, { method: 'GET' }, jsonOr(() => null)).catch(() => null);
+    // The feeders card may already be reading the cycle data (the tab was just opened): that answer is used instead of a second request.
+    const pockets = FDH.loading ? Promise.resolve(FDH.loading).catch(() => null) : get('/api/cycle/data');
+    const [cal, view] = await Promise.all([get('/api/calibration/get'), pockets]);
+    if (seq !== REACH.seq) return !REACH.problem;
+    const bad = [];
+    if (reachIsCal(cal)) REACH.cal = cal;
+    else bad.push('فایل کالیبراسیون نازل' + (cal && cal.error ? ' (' + String(translateRefusal(cal.error)) + ')' : ''));
+    if (reachIsView(view)) REACH.view = view;
+    else bad.push('جای جیب فیدرها (داده‌های چرخه)');
+    REACH.read = true;
+    REACH.problem = bad.length ? 'از سرور خوانده نشد: ' + bad.join(' و ') + (REACH.cal || REACH.view ? '؛ هرچه پیش‌تر خوانده شده بود نگه داشته شد و ممکن است کهنه باشد.' : '.') : '';
+    REACH.at = new Date().toLocaleTimeString();
+    const sig = reachSignature();
+    const changed = sig !== REACH.sig;
+    REACH.sig = sig;
+    reachRender();
+    if (changed && Array.isArray(components) && components.length) renderPlacementTable();
+    return !REACH.problem;
+  })().finally(() => { if (REACH.loading === p) REACH.loading = null; });
+  REACH.loading = p;
+  return p;
+}
+// The read in flight, or a new one. force: read again unless one is under way (an assignment forces it, so a pocket taught a minute ago counts).
+function reachEnsure(force) {
+  if (REACH.loading) return REACH.loading;
+  if (!force && REACH.read) return Promise.resolve(!REACH.problem);
+  return reachLoad();
+}
+function reachReload() { return reachEnsure(true); }
+function reachShown() { reachRender(); return reachEnsure(true); }
+
+// --- the card ---
+function reachRender() {
+  const nb = document.getElementById('reachNozzleBody'), fb = document.getElementById('reachFeederBody');
+  const at = document.getElementById('reachAt');
+  if (at) at.textContent = REACH.at ? 'آخرین خواندن از سرور: ' + REACH.at : '';
+  if (!nb || !fb) return;
+  const m = reachMatrix();
+  if (!REACH.read) {
+    tpvSay('reachOut', 'هنوز از سرور خوانده نشده است؛ «خواندن دوباره از سرور» را بزنید.', 'warn');
+    nb.innerHTML = ''; fb.innerHTML = ''; return;
+  }
+  if (!m.frame.ok) {
+    tpvSay('reachOut', `حساب نمی‌شود: ${m.frame.why} تا این درست نشود نمی‌شود گفت کدام نازل به کدام فیدر می‌رسد؛ جدول انتساب هیچ جفتی را رد نمی‌کند، ولی بررسی اجرای سرور هر جفت را خودش می‌سنجد.` + (REACH.problem ? '\n' + REACH.problem : ''), 'warn');
+    nb.innerHTML = ''; fb.innerHTML = ''; return;
+  }
+  const blockedFeeders = new Set();
+  Object.values(m.blocked).forEach(a => a.forEach(f => blockedFeeders.add(f)));
+  const lines = [];
+  lines.push(`${faNum(m.taught.length)} فیدر آموزش‌داده‌شده بررسی شد؛ ${blockedFeeders.size ? faNum(blockedFeeders.size) + ' فیدر دست‌کم یک نازل را از دست می‌دهد.' : 'همهٔ نازل‌ها به همهٔ آنها می‌رسند.'}`);
+  if (m.untaught.length) lines.push(`جای جیب این فیدرها هنوز آموزش داده نشده و برایشان چیزی گفته نمی‌شود: ${reachRanges(m.untaught)}.`);
+  const unmeasured = [];
+  for (let n = 1; n <= m.N; n++) { const o = reachOffset(n); if (!o || !o.measured) unmeasured.push(n); }
+  if (unmeasured.length) lines.push(`آفست این نازل‌ها اندازه‌گیری‌شده نیست (عدد کارخانه است) و جدول برایشان پیش‌بینی است: ${reachRanges(unmeasured)}.`);
+  const cur = String((machineState && machineState.datum_id) || '');
+  const stale = m.taught.filter(f => { const p = reachFeederPoint(f); return cur === '' || p.datum !== cur; });
+  if (stale.length) lines.push(`${faNum(stale.length)} فیدر زیر دیتوم دیگری (یا بی‌دیتوم) آموزش داده شده‌اند؛ جایشان در این قاب ممکن است به اندازهٔ جابه‌جایی دیتوم عوض شده باشد: ${reachRanges(stale)}.`);
+  if (REACH.problem) lines.push(REACH.problem);
+  lines.push('حساب: جای گانتری = (جای جیب − top_link) − آفست نازل، گرد شده تا ۰٫۰۰۱ میلی‌متر؛ بیرون از حدهای نرم (خود حد مجاز است) یعنی نمی‌رسد. فقط حد حرکت را می‌شناسد، نه مانع مکانیکی دیگر.');
+  tpvSay('reachOut', lines.join('\n'), (unmeasured.length || stale.length || REACH.problem) ? 'warn' : 'ok');
+  let h = '';
+  for (let n = 1; n <= m.N; n++) {
+    const o = reachOffset(n), w = m.worst[n], b = m.blocked[n];
+    h += `<tr><td><b>N${n} (${esc(NOZZLE_LETTERS[n] || n)})</b></td>`
+      + `<td>${o ? tpvFa(o.x) + ' ، ' + tpvFa(o.y) : 'نامعلوم'}</td>`
+      + `<td>${o ? (o.measured ? 'اندازه‌گیری‌شده' : 'کارخانه') : '—'}</td>`
+      + `<td class="${b.length ? 'tpv-bad' : ''}">${b.length ? reachRanges(b) : 'هیچ'}</td>`
+      + `<td>${w ? tpvFa(w.short) + ' میلی‌متر (' + w.axis + ' ' + (w.side === 'min' ? 'پایین' : 'بالا') + '، فیدر ' + faNum(w.feeder) + ')' : '—'}</td></tr>`;
+  }
+  nb.innerHTML = h;
+  const rows = m.runs.filter(r => r.no.length || r.unknown.length);
+  fb.innerHTML = rows.length ? rows.map(r =>
+    `<tr><td>${r.from === r.to ? 'F' + faNum(r.from) : 'F' + faNum(r.from) + ' تا F' + faNum(r.to)}</td>`
+    + `<td>${r.ok.length ? 'N' + reachRanges(r.ok).replace(/ تا /g, ' تا N').replace(/، /g, '، N') : 'هیچ'}</td>`
+    + `<td class="${r.no.length ? 'tpv-bad' : ''}">${r.no.length ? 'N' + reachRanges(r.no).replace(/ تا /g, ' تا N').replace(/، /g, '، N') : '—'}${r.unknown.length ? ' (نامعلوم: N' + reachRanges(r.unknown).replace(/ تا /g, ' تا N').replace(/، /g, '، N') + ')' : ''}</td></tr>`).join('')
+    : '<tr><td colspan="3" style="text-align:center;color:var(--dim)">هر فیدر آموزش‌داده‌شده برای همهٔ نازل‌ها قابل رسیدن است.</td></tr>';
+}
+// === REACH END ===
+
 // === RPL BEGIN ===
 // ================ Run plan: the page builds it, the server checks it, nothing moves (production-cycle plan step 17) ================
 //
@@ -10050,14 +10348,24 @@ function machineToBoard(mx, my, k = 0) {
 function vStepVal() { return parseFloat(document.getElementById('vStep').value) || 0.1; }
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])); }
 
-function feederOptions(sel) {
+// nozzle / feeder, when given, is the other half of the pair: an option that makes a pair the nozzle cannot reach (REACH block) is
+// disabled and marked, unless it is the one already chosen (that one stays, with its mark, so the table never hides a bad pair).
+function feederOptions(sel, nozzle) {
+  const n = Number(nozzle), asked = Number.isInteger(n) && n >= 1;
   let h = `<option value="" ${!sel ? 'selected' : ''}>—</option>`;
-  for (let i = 1; i <= 80; i++) h += `<option value="${i}" ${sel == i ? 'selected' : ''}>F${i}</option>`;
+  for (let i = 1; i <= 80; i++) {
+    const no = asked && reachPair(n, i).state === 'no';
+    h += `<option value="${i}" ${sel == i ? 'selected' : ''}${no && sel != i ? ' disabled' : ''}>F${i}${no ? ' ⛔ نمی‌رسد' : ''}</option>`;
+  }
   return h;
 }
-function nozzleOptions(sel) {
+function nozzleOptions(sel, feeder) {
+  const f = Number(feeder), asked = Number.isInteger(f) && f >= 1;
   let h = `<option value="" ${!sel ? 'selected' : ''}>—</option>`;
-  for (let i = 1; i <= NOZZLE_COUNT; i++) h += `<option value="${i}" ${sel == i ? 'selected' : ''}>N${i} (${NOZZLE_LETTERS[i]})</option>`;
+  for (let i = 1; i <= NOZZLE_COUNT; i++) {
+    const no = asked && reachPair(i, f).state === 'no';
+    h += `<option value="${i}" ${sel == i ? 'selected' : ''}${no && sel != i ? ' disabled' : ''}>N${i} (${NOZZLE_LETTERS[i]})${no ? ' ⛔ نمی‌رسد' : ''}</option>`;
+  }
   return h;
 }
 
@@ -10203,6 +10511,8 @@ function renderPlacementTable() {
     document.getElementById('jobSummary').textContent = '';
     return;
   }
+  // The first table with parts in it starts the one read of the taught pockets and the calibration the pair marks need (REACH block).
+  if (!REACH.read && !REACH.loading) reachEnsure(false);
 
   let html = '';
   components.forEach((c, idx) => {
@@ -10216,8 +10526,8 @@ function renderPlacementTable() {
         <td><input type="number" step="0.01" class="fi" style="width:74px" value="${c.x}" onchange="editComponent(${idx}, 'x', this.value)"></td>
         <td><input type="number" step="0.01" class="fi" style="width:74px" value="${c.y}" onchange="editComponent(${idx}, 'y', this.value)"></td>
         <td><input type="number" step="0.1" class="fi" style="width:60px" value="${c.rot}" onchange="editComponent(${idx}, 'rot', this.value)"></td>
-        <td><select class="fi" onchange="assignFeederNozzle(${idx}, 'feeder', this.value)">${feederOptions(c.feeder)}</select></td>
-        <td><select class="fi" onchange="assignFeederNozzle(${idx}, 'nozzle', this.value)">${nozzleOptions(c.nozzle)}</select></td>
+        <td><select class="fi" onchange="assignFeederNozzle(${idx}, 'feeder', this.value)">${feederOptions(c.feeder, c.nozzle)}</select></td>
+        <td><select class="fi" onchange="assignFeederNozzle(${idx}, 'nozzle', this.value)">${nozzleOptions(c.nozzle, c.feeder)}</select>${reachBadge(c)}</td>
         <td style="white-space:nowrap"><button class="btn btn-xs btn-quiet" onclick="deleteComponent(${idx})">حذف</button></td>
       </tr>`;
   });
@@ -10232,8 +10542,10 @@ function renderPlacementTable() {
   const active = components.filter(c => !c.skip);
   const unassigned = active.filter(c => !c.feeder || !c.nozzle).length;
   const unverified = active.filter(c => !c.verified).length;
+  const unreachable = reachUnreachableCount();
   document.getElementById('jobSummary').textContent =
-    `${active.length} از ${components.length} قطعه نصب می‌شود · ${unassigned} بدون فیدر/نازل · ${unverified} موقعیت تأییدنشده`;
+    `${active.length} از ${components.length} قطعه نصب می‌شود · ${unassigned} بدون فیدر/نازل · ${unverified} موقعیت تأییدنشده`
+    + (unreachable ? ` · ⛔ ${unreachable} قطعه نازلی دارد که به فیدرش نمی‌رسد` : '');
 }
 
 // A click anywhere on a row selects that component, except on the row's own controls: the
@@ -10263,10 +10575,35 @@ function editComponent(idx, field, value) {
   refreshPlacement();
 }
 
-function assignFeederNozzle(idx, field, value) {
+// A feeder or nozzle chosen for a component (and, with the group box ticked, for every component of the same value and package).
+// A choice that makes a pair the nozzle cannot reach (REACH block: the same arithmetic and limits as the server's run check) is refused
+// as a whole, after one fresh read of the taught pockets and the calibration, and nothing is changed. A pair the numbers cannot judge
+// (no top_link, a pocket not taught, no read) goes through marked «؟»; the server's run check still refuses it then. Clearing a choice
+// is never refused.
+async function assignFeederNozzle(idx, field, value) {
   const v = value ? parseInt(value, 10) : null;
   const c = components[idx];
+  if (!c) { renderPlacementTable(); return; }
   const group = document.getElementById('groupAssign').checked;
+  if (v !== null) {
+    await reachEnsure(true);
+    if (components.indexOf(c) < 0) { refreshPlacement(); return; }   // the list changed while the read was out
+    const bad = [];
+    components.forEach(o => {
+      if (!(o === c || (group && o.val === c.val && o.pkg === c.pkg))) return;
+      const f = field === 'feeder' ? v : Number(o.feeder), nz = field === 'nozzle' ? v : Number(o.nozzle);
+      if (!(Number.isInteger(f) && f >= 1 && Number.isInteger(nz) && nz >= 1)) return;
+      const r = reachPair(nz, f);
+      if (r.state === 'no') bad.push({ ref: o.ref, n: nz, f, r });
+    });
+    if (bad.length) {
+      const t = reachRefuseText(bad, field);
+      logAction('⚠️ ' + t);
+      showToast(t);
+      renderPlacementTable();   // the list shows the choice it had before
+      return;
+    }
+  }
   let n = 0;
   components.forEach(o => {
     if (o === c || (group && o.val === c.val && o.pkg === c.pkg)) { o[field] = v; n++; }
@@ -10295,7 +10632,7 @@ function toggleManualForm() {
   document.getElementById('mNozzle').innerHTML = nozzleOptions(null);
 }
 
-function addManualComponent(fromCamera) {
+async function addManualComponent(fromCamera) {
   const ref = document.getElementById('mRef').value.trim();
   if (!ref) { alert('نام قطعه (Ref) را وارد کنید.'); return; }
   if (components.some(c => c.ref === ref)) { alert(`قطعه‌ای با نام ${ref} قبلاً وجود دارد.`); return; }
@@ -10312,6 +10649,13 @@ function addManualComponent(fromCamera) {
   if (isNaN(x) || isNaN(y)) { alert('X و Y را وارد کنید.'); return; }
   const fd = document.getElementById('mFeeder').value;
   const nz = document.getElementById('mNozzle').value;
+  if (fd && nz) {
+    // The same refusal as the table's: a pair the nozzle cannot reach is not added (REACH block).
+    await reachEnsure(true);
+    const r = reachPair(parseInt(nz, 10), parseInt(fd, 10));
+    if (r.state === 'no') { alert(reachRefuseText([{ ref, n: parseInt(nz, 10), f: parseInt(fd, 10), r }], 'nozzle').replace(' هیچ تغییری اعمال نشد.', ' قطعه اضافه نشد.')); return; }
+    if (components.some(c => c.ref === ref)) { alert(`قطعه‌ای با نام ${ref} قبلاً وجود دارد.`); return; }
+  }
   components.push({
     ref,
     val: document.getElementById('mVal').value.trim(),

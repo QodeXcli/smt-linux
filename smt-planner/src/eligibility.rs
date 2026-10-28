@@ -16,6 +16,13 @@
 //! This module composes the three per feeder. It is a **view**, not a decision: it picks
 //! no head, reorders nothing, and changes no state.
 //!
+//! A fourth fact joins them when the caller supplies one: whether the head's tip can be
+//! **put over the feeder's pocket at all** ([`crate::reach`]). The eight nozzles are spread
+//! over 155 mm of X, so the pockets at each end of the feeder bank are out of reach of
+//! some of them; a head that carries the right nozzle, unmasked and measured, is still not
+//! eligible for a feeder it cannot reach. Without a [`crate::reach::ReachFrame`] this
+//! module behaves exactly as before and says nothing about reach.
+//!
 //! # Why the refusals are carried, not summarised away
 //!
 //! A feeder with no eligible head is not one fact but several different ones — the
@@ -46,6 +53,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use smt_contract::head::{HeadBank, HeadRefusal};
 use smt_contract::pneumatic::{HeadId, NozzleId};
 use smt_job::fetch::PickSequence;
+
+use crate::reach::{ranges_text, ReachFrame, ReachRefusal};
 
 /// Why a feeder's parts cannot be resolved to a nozzle at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +94,10 @@ pub struct FeederEligibility {
     pub eligible: Vec<HeadId>,
     /// Every head that may not, with the reason, in head order.
     pub refused: Vec<HeadRefusal>,
+    /// Heads that would otherwise be eligible but whose tip cannot be put over this
+    /// feeder's pocket, with the reason, in head order. Empty when no
+    /// [`EligibilityView::reach`] was supplied.
+    pub unreachable: Vec<(HeadId, ReachRefusal)>,
     /// Why the nozzle could not be resolved, when it could not.
     pub defects: Vec<FeederDefect>,
 }
@@ -117,7 +130,11 @@ impl FeederEligibility {
             };
         }
         if self.eligible.is_empty() {
-            let reasons: Vec<String> = self.refused.iter().map(|r| r.describe()).collect();
+            let mut reasons: Vec<String> = self.refused.iter().map(|r| r.describe()).collect();
+            reasons.extend(self.unreachable.iter().map(|(h, r)| match r {
+                ReachRefusal::Outside { .. } => r.describe(),
+                other => format!("head {}: {}", h.0, other.describe()),
+            }));
             return format!(
                 "feeder {}: no head can pick from it — {}",
                 self.feeder,
@@ -129,12 +146,17 @@ impl FeederEligibility {
             );
         }
         let heads: Vec<String> = self.eligible.iter().map(|h| h.0.to_string()).collect();
-        format!(
+        let mut line = format!(
             "feeder {}: heads {} may pick (nozzle {})",
             self.feeder,
             heads.join(", "),
             self.nozzle.map_or_else(|| "?".to_owned(), |n| n.0.to_string())
-        )
+        );
+        if !self.unreachable.is_empty() {
+            let lost: Vec<String> = self.unreachable.iter().map(|(h, _)| h.0.to_string()).collect();
+            line.push_str(&format!("; heads {} cannot reach it", lost.join(", ")));
+        }
+        line
     }
 }
 
@@ -158,6 +180,30 @@ impl EligibilityMap {
     #[must_use]
     pub fn blocked_placements(&self) -> usize {
         self.blocked().map(|f| f.placements).sum()
+    }
+
+    /// For each head, the feeders it cannot reach, ascending — the shape the operator asks
+    /// in ("nozzle 8 cannot pick from feeders 1 to 6"). A head that reaches every feeder
+    /// of the job is absent.
+    #[must_use]
+    pub fn unreachable_by_head(&self) -> BTreeMap<HeadId, Vec<i64>> {
+        let mut out: BTreeMap<HeadId, Vec<i64>> = BTreeMap::new();
+        for f in &self.feeders {
+            for (h, _) in &f.unreachable {
+                out.entry(*h).or_default().push(f.feeder);
+            }
+        }
+        out
+    }
+
+    /// [`EligibilityMap::unreachable_by_head`] as one line per head, feeders as ranges:
+    /// `head 8: feeders 1-6`.
+    #[must_use]
+    pub fn unreachable_report(&self) -> Vec<String> {
+        self.unreachable_by_head()
+            .into_iter()
+            .map(|(h, ids)| format!("head {}: feeders {}", h.0, ranges_text(&ids)))
+            .collect()
     }
 
     /// Feeders grouped by the exact set of heads that may pick from them.
@@ -187,6 +233,21 @@ pub struct EligibilityView {
     pub bank: HeadBank,
     /// Footprint → nozzle, from the footprint library. Never inferred from the name.
     pub nozzle_for_footprint: BTreeMap<String, NozzleId>,
+    /// Whether a head's tip can be put over a feeder's pocket. `None` leaves reach
+    /// unchecked, which is how this view behaved before reach existed — and says nothing
+    /// about whether the heads can in fact get there.
+    ///
+    /// With a frame, a feeder whose placements carry no pick point, or disagree about it,
+    /// has **no** eligible head: an unchecked pick is not a reachable one.
+    pub reach: Option<ReachFrame>,
+}
+
+/// What the placements of one feeder say about where its pocket is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PickPoint {
+    Known(f64, f64),
+    Unknown,
+    Disagree,
 }
 
 impl EligibilityView {
@@ -195,24 +256,51 @@ impl EligibilityView {
     pub fn of(&self, sequence: &PickSequence) -> EligibilityMap {
         // Feeder -> the footprints seen on it, and how many placements. BTreeMap so the
         // output is in feeder order, deterministically.
-        let mut seen: BTreeMap<i64, (BTreeSet<String>, usize)> = BTreeMap::new();
+        let mut seen: BTreeMap<i64, (BTreeSet<String>, usize, Option<PickPoint>)> = BTreeMap::new();
         for p in &sequence.steps {
-            let e = seen.entry(p.feeder).or_insert_with(|| (BTreeSet::new(), 0));
+            let here = match (p.pick_x_mm, p.pick_y_mm) {
+                (Some(x), Some(y)) => PickPoint::Known(x, y),
+                _ => PickPoint::Unknown,
+            };
+            let e = seen.entry(p.feeder).or_insert_with(|| (BTreeSet::new(), 0, None));
             e.0.insert(p.footprint.clone());
             e.1 += 1;
+            // One pocket per feeder: the first placement sets it, a later one that differs
+            // or has none makes the feeder's point unusable rather than picking a winner.
+            e.2 = Some(match (e.2, here) {
+                (None, h) => h,
+                (Some(PickPoint::Known(ax, ay)), PickPoint::Known(bx, by))
+                    if ax == bx && ay == by =>
+                {
+                    PickPoint::Known(ax, ay)
+                }
+                (Some(PickPoint::Unknown), _) | (_, PickPoint::Unknown) => PickPoint::Unknown,
+                _ => PickPoint::Disagree,
+            });
         }
 
         let feeders = seen
             .into_iter()
-            .map(|(feeder, (footprints, placements))| {
-                self.one(feeder, footprints.into_iter().collect(), placements)
+            .map(|(feeder, (footprints, placements, point))| {
+                self.one(
+                    feeder,
+                    footprints.into_iter().collect(),
+                    placements,
+                    point.unwrap_or(PickPoint::Unknown),
+                )
             })
             .collect();
         EligibilityMap { feeders }
     }
 
     /// Build the view for the feeders of a single placement set.
-    fn one(&self, feeder: i64, footprints: Vec<String>, placements: usize) -> FeederEligibility {
+    fn one(
+        &self,
+        feeder: i64,
+        footprints: Vec<String>,
+        placements: usize,
+        point: PickPoint,
+    ) -> FeederEligibility {
         let mut defects = Vec::new();
 
         // Resolve each footprint independently, then require agreement. Two footprints
@@ -236,16 +324,39 @@ impl EligibilityView {
 
         let mut eligible = Vec::new();
         let mut refused = Vec::new();
+        let mut unreachable = Vec::new();
         if let Some(n) = nozzle {
             for cfg in self.bank.all() {
                 match self.bank.admits(cfg.head, n) {
-                    Ok(_) => eligible.push(cfg.head),
+                    Ok(_) => match &self.reach {
+                        None => eligible.push(cfg.head),
+                        Some(frame) => {
+                            let verdict = match point {
+                                PickPoint::Known(x, y) => frame.check(cfg.head, x, y).map(|_| ()),
+                                PickPoint::Unknown => Err(ReachRefusal::PointUnknown),
+                                PickPoint::Disagree => Err(ReachRefusal::PointsDisagree),
+                            };
+                            match verdict {
+                                Ok(()) => eligible.push(cfg.head),
+                                Err(r) => unreachable.push((cfg.head, r)),
+                            }
+                        }
+                    },
                     Err(r) => refused.push(r),
                 }
             }
         }
 
-        FeederEligibility { feeder, footprints, nozzle, placements, eligible, refused, defects }
+        FeederEligibility {
+            feeder,
+            footprints,
+            nozzle,
+            placements,
+            eligible,
+            refused,
+            unreachable,
+            defects,
+        }
     }
 }
 
@@ -304,6 +415,7 @@ mod tests {
                 .iter()
                 .map(|(f, n)| ((*f).to_owned(), NozzleId(*n)))
                 .collect(),
+            reach: None,
         }
     }
 
@@ -374,6 +486,138 @@ mod tests {
         assert_eq!(f.placements, 2);
     }
 
+    /// The reach frame of `scripts/test_run_plan.ps1`'s world: travel X 20..660, Y 20..500,
+    /// top link (12.5, -3.25), and these eight offsets.
+    fn reach_frame() -> ReachFrame {
+        use crate::reach::{GantryEnvelope, HeadReachOffset};
+        let offs = [
+            (1_u8, 0.0, 0.0),
+            (2, 22.25, -0.05),
+            (3, 44.2, 0.2),
+            (4, 66.1, 0.15),
+            (5, 86.7, -0.25),
+            (6, 109.6, -0.05),
+            (7, 133.2, 0.25),
+            (8, 154.8, -0.05),
+        ];
+        let offsets = offs
+            .iter()
+            .map(|&(h, x, y)| (HeadId(h), HeadReachOffset { x_mm: x, y_mm: y, measured: false }))
+            .collect();
+        ReachFrame::new(
+            GantryEnvelope::new(20.0, 660.0, 20.0, 500.0).expect("travel"),
+            (12.5, -3.25),
+            offsets,
+        )
+        .expect("frame")
+    }
+
+    fn pick_at(seq: i64, feeder: i64, footprint: &str, x: f64, y: f64) -> PickPlace {
+        PickPlace { pick_x_mm: Some(x), pick_y_mm: Some(y), ..pick(seq, feeder, footprint) }
+    }
+
+    fn eight_heads_with_reach() -> EligibilityView {
+        let all: Vec<(u8, u16)> = (1..=8).map(|h| (h, 501)).collect();
+        let mut v = view(&all, &[("0402", 501)]);
+        v.reach = Some(reach_frame());
+        v
+    }
+
+    #[test]
+    fn the_two_ends_of_the_feeder_bank_each_lose_their_own_nozzles() {
+        // Feeder 3 near the low-X end (x 100): 100 - 12.5 - offset >= 20 only for offsets up
+        // to 67.5, so nozzles 1-4 reach it and 5-8 do not. Feeder 9 near the high-X end
+        // (x 690): 690 - 12.5 - offset <= 660 only for offsets from 17.5, so nozzle 1 does not
+        // and 2-8 do.
+        let v = eight_heads_with_reach();
+        let map = v.of(&sequence(vec![
+            pick_at(1, 3, "0402", 100.0, 200.0),
+            pick_at(2, 9, "0402", 690.0, 200.0),
+        ]));
+
+        let low = map.feeders.iter().find(|f| f.feeder == 3).expect("feeder 3");
+        assert_eq!(low.eligible, (1..=4).map(HeadId).collect::<Vec<_>>());
+        assert_eq!(low.unreachable.iter().map(|(h, _)| h.0).collect::<Vec<_>>(), vec![5, 6, 7, 8]);
+        let high = map.feeders.iter().find(|f| f.feeder == 9).expect("feeder 9");
+        assert_eq!(high.eligible, (2..=8).map(HeadId).collect::<Vec<_>>());
+        assert_eq!(high.unreachable.iter().map(|(h, _)| h.0).collect::<Vec<_>>(), vec![1]);
+
+        // Read the way the operator asks it.
+        assert_eq!(
+            map.unreachable_report(),
+            vec![
+                "head 1: feeders 9",
+                "head 5: feeders 3",
+                "head 6: feeders 3",
+                "head 7: feeders 3",
+                "head 8: feeders 3"
+            ]
+        );
+        // The sentence says who cannot get there, not just who can.
+        assert!(low.describe().contains("heads 5, 6, 7, 8 cannot reach it"), "{}", low.describe());
+        // Reach does not make a feeder pickable that nothing else would allow, and it does
+        // not take a pickable one away from the heads that can get there.
+        assert!(low.is_pickable() && high.is_pickable());
+    }
+
+    #[test]
+    fn a_feeder_nobody_can_reach_is_blocked_and_says_why() {
+        // x 10: even nozzle 1 would need the gantry at -2.5.
+        let v = eight_heads_with_reach();
+        let map = v.of(&sequence(vec![pick_at(1, 1, "0402", 10.0, 200.0)]));
+        let f = map.feeders.first().expect("one feeder");
+        assert!(!f.is_pickable());
+        assert_eq!(f.unreachable.len(), 8);
+        assert!(f.describe().contains("below the lower limit"), "{}", f.describe());
+        assert_eq!(map.blocked_placements(), 1);
+    }
+
+    #[test]
+    fn without_a_reach_frame_nothing_changes() {
+        let all: Vec<(u8, u16)> = (1..=8).map(|h| (h, 501)).collect();
+        let v = view(&all, &[("0402", 501)]);
+        let map = v.of(&sequence(vec![pick_at(1, 3, "0402", 10.0, 200.0)]));
+        let f = map.feeders.first().expect("one feeder");
+        assert_eq!(f.eligible.len(), 8, "reach unchecked: every carrying head stays eligible");
+        assert!(f.unreachable.is_empty());
+        assert!(map.unreachable_report().is_empty());
+    }
+
+    #[test]
+    fn a_feeder_with_no_pick_point_is_unpickable_once_reach_is_asked_for() {
+        let v = eight_heads_with_reach();
+        let missing = PickPlace { pick_x_mm: None, pick_y_mm: None, ..pick(1, 3, "0402") };
+        let map = v.of(&sequence(vec![missing]));
+        let f = map.feeders.first().expect("one feeder");
+        assert!(f.eligible.is_empty());
+        assert!(f.unreachable.iter().all(|(_, r)| *r == ReachRefusal::PointUnknown));
+        assert!(f.describe().contains("no pick point"), "{}", f.describe());
+    }
+
+    #[test]
+    fn placements_that_disagree_about_the_pocket_leave_the_feeder_unpickable() {
+        let v = eight_heads_with_reach();
+        let map = v.of(&sequence(vec![
+            pick_at(1, 3, "0402", 300.0, 200.0),
+            pick_at(2, 3, "0402", 301.0, 200.0),
+        ]));
+        let f = map.feeders.first().expect("one feeder");
+        assert!(f.eligible.is_empty());
+        assert!(f.unreachable.iter().all(|(_, r)| *r == ReachRefusal::PointsDisagree));
+    }
+
+    #[test]
+    fn one_unknown_placement_among_known_ones_also_blocks() {
+        let v = eight_heads_with_reach();
+        let missing = PickPlace { pick_x_mm: None, pick_y_mm: None, ..pick(2, 3, "0402") };
+        let map = v.of(&sequence(vec![pick_at(1, 3, "0402", 300.0, 200.0), missing]));
+        assert!(map.feeders.first().expect("one feeder").eligible.is_empty());
+        // And the order does not matter.
+        let missing = PickPlace { pick_x_mm: None, pick_y_mm: None, ..pick(1, 3, "0402") };
+        let map = v.of(&sequence(vec![missing, pick_at(2, 3, "0402", 300.0, 200.0)]));
+        assert!(map.feeders.first().expect("one feeder").eligible.is_empty());
+    }
+
     #[test]
     fn the_as_built_machine_can_pick_from_nothing() {
         // ⚠ The honest state as of 2026-10-17: no head has been measured against the
@@ -382,6 +626,7 @@ mod tests {
         let v = EligibilityView {
             bank: HeadBank::as_built().expect("as-built bank"),
             nozzle_for_footprint: [("0402".to_owned(), NozzleId(501))].into_iter().collect(),
+            reach: None,
         };
         let map = v.of(&sequence(vec![pick(1, 3, "0402")]));
 

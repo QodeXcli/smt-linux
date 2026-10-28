@@ -66,6 +66,7 @@ pub mod execution;
 pub mod fiducial;
 pub mod planner;
 pub mod program;
+pub mod reach;
 
 pub use eligibility::{EligibilityMap, EligibilityView, FeederEligibility};
 pub use limits::MotionLimits;
@@ -73,4 +74,5 @@ pub use optimize::{CostModel, OptimizedRoute, RouteOptimizer};
 pub use overlap::{FeederAdvance, OverlapPlan, PickEvent};
 pub use planner::{Plan, PlanDefect, Planner};
 pub use program::{MotionProgram, PlannedOp};
+pub use reach::{GantryEnvelope, HeadReachOffset, Reach, ReachFrame, ReachRefusal};
 pub use slots::{SlotPlan, SlotPlanner};

@@ -23,7 +23,11 @@
 //!   and has been measured against the flight camera
 //!   ([`smt_contract::head::HeadBank::admits`]);
 //! * no two members want the same head;
-//! * the batch is no larger than the machine's fitted head count.
+//! * the batch is no larger than the machine's fitted head count;
+//! * when the caller supplies a [`crate::reach::ReachFrame`], the head's tip can be put
+//!   over the part's **pick point and its place point** — the eight nozzles are spread over
+//!   155 mm of X, so some cannot get to the pockets at the ends of the feeder bank or to
+//!   the edge of a board. Without a frame reach is unchecked, as it was before it existed.
 //!
 //! Anything else is a [`BatchRefusal`] naming the member and the reason. Nothing here
 //! silently reassigns a head, splits a group, or drops a placement: reassignment is a
@@ -46,6 +50,28 @@ use std::collections::BTreeMap;
 use smt_contract::head::{HeadBank, HeadRefusal};
 use smt_contract::pneumatic::{HeadId, NozzleId};
 use smt_job::fetch::{PickPlace, PickSequence};
+
+use crate::reach::{ReachFrame, ReachRefusal};
+
+/// Which half of a placement a head could not reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReachStage {
+    /// The feeder's pocket.
+    Pick,
+    /// The spot on the board.
+    Place,
+}
+
+impl ReachStage {
+    /// `"pick"` or `"place"`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            ReachStage::Pick => "pick",
+            ReachStage::Place => "place",
+        }
+    }
+}
 
 /// One pick inside a batch: the placement, and the head that carries it.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +158,31 @@ pub enum BatchRefusal {
         /// Its reference designator.
         refdes: String,
     },
+    /// The nominated head cannot get its tip over the pick or the place point: the gantry
+    /// would have to leave its travel. Nothing reassigns the part — the head the program
+    /// nominated is the head that cannot do it, and which one should is a person's call.
+    Unreachable {
+        /// The placement's sequence index.
+        seq: i64,
+        /// Its reference designator.
+        refdes: String,
+        /// The nominated head.
+        head: HeadId,
+        /// Which half of the placement it cannot reach (the pick is tried first).
+        stage: ReachStage,
+        /// Why, with the distance.
+        refusal: ReachRefusal,
+    },
+    /// Heads with the right nozzle were free, and every one of them was out of reach of the
+    /// pick or the place point.
+    NoReachableHead {
+        /// The placement's sequence index.
+        seq: i64,
+        /// Its reference designator.
+        refdes: String,
+        /// Each free head tried, which half it failed and why.
+        tried: Vec<(HeadId, ReachStage, ReachRefusal)>,
+    },
     /// The placement nominates no head (the column was absent or zero) and the batcher
     /// was asked to honour the program's assignment rather than derive one.
     NoHeadNominated {
@@ -170,6 +221,8 @@ pub struct Batcher {
     pub nozzle_for_footprint: BTreeMap<String, NozzleId>,
     /// How to choose heads.
     pub assignment: HeadAssignment,
+    /// Whether a head's tip can be put over a point. `None` leaves reach unchecked.
+    pub reach: Option<ReachFrame>,
 }
 
 /// The result of batching a whole sequence.
@@ -350,6 +403,17 @@ impl Batcher {
         self.nozzle_for_footprint.get(&p.footprint).copied()
     }
 
+    /// Whether `head` can reach this placement's pick point and then its place point.
+    /// `Ok` when no frame was supplied.
+    fn reach_stage(&self, p: &PickPlace, head: HeadId) -> Result<(), (ReachStage, ReachRefusal)> {
+        let Some(frame) = &self.reach else {
+            return Ok(());
+        };
+        frame.check_opt(head, p.pick_x_mm.zip(p.pick_y_mm)).map_err(|r| (ReachStage::Pick, r))?;
+        frame.check(head, p.place_x_mm, p.place_y_mm).map_err(|r| (ReachStage::Place, r))?;
+        Ok(())
+    }
+
     /// Which head carries this pick, under the configured assignment mode.
     fn choose_head(
         &self,
@@ -366,25 +430,52 @@ impl Batcher {
                     });
                 }
                 let head = HeadId(u8::try_from(p.nozzle).unwrap_or(u8::MAX));
-                self.bank.admits(head, nozzle).map(|_| head).map_err(|refusal| BatchRefusal::Head {
+                self.bank.admits(head, nozzle).map_err(|refusal| BatchRefusal::Head {
                     seq: p.seq,
                     refdes: p.refdes.clone(),
                     refusal,
+                })?;
+                self.reach_stage(p, head).map(|()| head).map_err(|(stage, refusal)| {
+                    BatchRefusal::Unreachable {
+                        seq: p.seq,
+                        refdes: p.refdes.clone(),
+                        head,
+                        stage,
+                        refusal,
+                    }
                 })
             }
-            HeadAssignment::FirstAvailable => self
-                .bank
-                .available_with(nozzle)
-                .map(|h| h.head)
-                .find(|h| !taken.iter().any(|(t, _)| t == h))
-                .ok_or_else(|| BatchRefusal::Head {
+            HeadAssignment::FirstAvailable => {
+                let mut tried: Vec<(HeadId, ReachStage, ReachRefusal)> = Vec::new();
+                let mut any_free = false;
+                for h in self
+                    .bank
+                    .available_with(nozzle)
+                    .map(|h| h.head)
+                    .filter(|h| !taken.iter().any(|(t, _)| t == h))
+                {
+                    any_free = true;
+                    match self.reach_stage(p, h) {
+                        Ok(()) => return Ok(h),
+                        Err((stage, refusal)) => tried.push((h, stage, refusal)),
+                    }
+                }
+                if any_free {
+                    return Err(BatchRefusal::NoReachableHead {
+                        seq: p.seq,
+                        refdes: p.refdes.clone(),
+                        tried,
+                    });
+                }
+                Err(BatchRefusal::Head {
                     seq: p.seq,
                     refdes: p.refdes.clone(),
                     // No *specific* head was refused — none was free with this nozzle. The
                     // nearest true statement is that head 0 (which never exists) was not
                     // admitted, so say it plainly instead.
                     refusal: HeadRefusal::UnknownHead(HeadId(0)),
-                }),
+                })
+            }
         }
     }
 }
@@ -442,6 +533,7 @@ mod tests {
             bank: bank_with(&[1, 2]),
             nozzle_for_footprint: library(501),
             assignment: HeadAssignment::AsProgrammed,
+            reach: None,
         };
         let plan = b.batch(&seq);
         assert!(plan.is_complete(), "refusals: {:?}", plan.refusals);
@@ -469,6 +561,7 @@ mod tests {
             bank,
             nozzle_for_footprint: library(501),
             assignment: HeadAssignment::AsProgrammed,
+            reach: None,
         };
         let plan = b.batch(&seq);
         // ⚠ The whole point: the part does NOT quietly move to head 1.
@@ -494,6 +587,7 @@ mod tests {
             bank: HeadBank::as_built().expect("builds"),
             nozzle_for_footprint: library(501),
             assignment: HeadAssignment::AsProgrammed,
+            reach: None,
         };
         let plan = b.batch(&seq);
         assert!(plan.batches.is_empty());
@@ -513,6 +607,7 @@ mod tests {
             bank: bank_with(&[1, 2]),
             nozzle_for_footprint: library(501),
             assignment: HeadAssignment::AsProgrammed,
+            reach: None,
         };
         let plan = b.batch(&seq);
         assert!(plan.batches.is_empty(), "a group is all-or-nothing");
@@ -567,6 +662,7 @@ mod tests {
             bank: bank_with(&[1, 2, 3, 4, 5, 6, 7, 8]),
             nozzle_for_footprint: library(501),
             assignment: HeadAssignment::AsProgrammed,
+            reach: None,
         };
         let plan = b.batch(&seq);
         match plan.refusals.as_slice() {
@@ -589,6 +685,7 @@ mod tests {
             bank: bank_with(&[1, 2]),
             nozzle_for_footprint: library(501),
             assignment: HeadAssignment::AsProgrammed,
+            reach: None,
         };
         let plan = b.batch(&seq);
         match plan.refusals.as_slice() {
@@ -612,6 +709,7 @@ mod tests {
             bank,
             nozzle_for_footprint: library(501),
             assignment: HeadAssignment::FirstAvailable,
+            reach: None,
         };
         let plan = b.batch(&seq);
         assert!(plan.is_complete(), "refusals: {:?}", plan.refusals);
@@ -630,6 +728,7 @@ mod tests {
             bank: bank_with(&[1]),
             nozzle_for_footprint: library(501), // knows 0201 only
             assignment: HeadAssignment::AsProgrammed,
+            reach: None,
         };
         let plan = b.batch(&seq);
         assert!(matches!(
@@ -651,6 +750,7 @@ mod tests {
             bank: bank_with(&[1, 2]),
             nozzle_for_footprint: library(501),
             assignment: HeadAssignment::AsProgrammed,
+            reach: None,
         };
         let plan = faithful.batch(&seq);
         assert_eq!(plan.gantry_trips(), 2, "no group means no invented batching");
@@ -661,9 +761,148 @@ mod tests {
             bank: bank_with(&[1, 2]),
             nozzle_for_footprint: library(501),
             assignment: HeadAssignment::FirstAvailable,
+            reach: None,
         };
         let plan = derived.batch(&seq);
         assert_eq!(plan.gantry_trips(), 1);
         assert_eq!(plan.placed(), 2);
+    }
+
+    // --- reach ---------------------------------------------------------------------------
+
+    use crate::reach::{GantryEnvelope, HeadReachOffset};
+
+    /// The two-part group of `a_programmed_group_becomes_one_gantry_trip`: pick point
+    /// (-100, -400) from the feeder table, place points (1, 1) and (2, 2), heads 1 and 2.
+    const TWO_PARTS: &str = "===***贴放文件***===\r\n\
+        1,0201/R4K7,1.0,1.0,0,16,1,5,0,运行,试贴,读取,删除,上移,下移,False,R1,\r\n\
+        2,0201/R4K7,2.0,2.0,0,16,2,5,0,运行,试贴,读取,删除,上移,下移,False,R2,\r\n\
+        ===***飞达坐标数据***===\r\n\
+        16,0201/R4K7,0201,-100.0,-400.0,0,-25,50,False,False,运行,打开,校正,模板,4,\r\n";
+
+    /// Head 1 at offset 0, head 2 at offset `off2`, top link zero, and this travel.
+    fn frame(x: (f64, f64), y: (f64, f64), off2: f64) -> ReachFrame {
+        let mut offsets = BTreeMap::new();
+        offsets.insert(HeadId(1), HeadReachOffset { x_mm: 0.0, y_mm: 0.0, measured: true });
+        offsets.insert(HeadId(2), HeadReachOffset { x_mm: off2, y_mm: 0.0, measured: true });
+        ReachFrame::new(
+            GantryEnvelope::new(x.0, x.1, y.0, y.1).expect("travel"),
+            (0.0, 0.0),
+            offsets,
+        )
+        .expect("frame")
+    }
+
+    #[test]
+    fn a_programmed_head_that_cannot_reach_the_place_point_is_refused_not_swapped() {
+        // Travel x -300..-50: the pick (-100) is inside for head 1 (offset 0), the place
+        // (1.0) is 51 mm above the upper limit. Head 2 (offset 100) reaches both.
+        let (_job, seq) = sequence(TWO_PARTS);
+        let b = Batcher {
+            bank: bank_with(&[1, 2]),
+            nozzle_for_footprint: library(501),
+            assignment: HeadAssignment::AsProgrammed,
+            reach: Some(frame((-300.0, -50.0), (-500.0, 10.0), 100.0)),
+        };
+        let plan = b.batch(&seq);
+        assert!(plan.batches.is_empty(), "the group is refused whole, not split");
+        assert_eq!(plan.refusals.len(), 1, "{:?}", plan.refusals);
+        match plan.refusals.first() {
+            Some(BatchRefusal::Unreachable { seq, refdes, head, stage, refusal }) => {
+                assert_eq!(
+                    (*seq, refdes.as_str(), *head, *stage),
+                    (1, "R1", HeadId(1), ReachStage::Place)
+                );
+                assert!(
+                    refusal.describe().contains("X 51.000 mm above the upper limit -50.000"),
+                    "{}",
+                    refusal.describe()
+                );
+            }
+            other => panic!("expected Unreachable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reach_is_asked_of_the_pick_point_first() {
+        // Head 2 at offset 601: the pick would need x = -100 - 601 = -701, below -700.
+        let (_job, seq) = sequence(TWO_PARTS);
+        let b = Batcher {
+            bank: bank_with(&[1, 2]),
+            nozzle_for_footprint: library(501),
+            assignment: HeadAssignment::AsProgrammed,
+            reach: Some(frame((-700.0, 700.0), (-700.0, 700.0), 601.0)),
+        };
+        let plan = b.batch(&seq);
+        match plan.refusals.first() {
+            Some(BatchRefusal::Unreachable { head, stage, .. }) => {
+                assert_eq!((*head, *stage), (HeadId(2), ReachStage::Pick));
+            }
+            other => panic!("expected Unreachable, got {other:?}"),
+        }
+        // At 600 the pick is exactly on the limit, which is inside.
+        let b = Batcher { reach: Some(frame((-700.0, 700.0), (-700.0, 700.0), 600.0)), ..b };
+        assert!(b.batch(&seq).is_complete());
+    }
+
+    #[test]
+    fn first_available_takes_the_first_head_that_can_reach_and_not_a_head_already_taken() {
+        // Same travel as the first test. Placement 1: head 1 cannot reach the place point, head
+        // 2 can, so head 2 carries it. Placement 2: head 2 is taken and head 1 still cannot
+        // reach, so there is no reachable head, and the refusal says what was tried.
+        let (_job, seq) = sequence(TWO_PARTS);
+        let b = Batcher {
+            bank: bank_with(&[1, 2]),
+            nozzle_for_footprint: library(501),
+            assignment: HeadAssignment::FirstAvailable,
+            reach: Some(frame((-300.0, -50.0), (-500.0, 10.0), 100.0)),
+        };
+        let plan = b.batch(&seq);
+        assert!(plan.batches.is_empty());
+        match plan.refusals.first() {
+            Some(BatchRefusal::NoReachableHead { seq, tried, .. }) => {
+                assert_eq!(*seq, 2);
+                assert_eq!(tried.len(), 1);
+                assert_eq!(
+                    tried.first().map(|(h, s, _)| (*h, *s)),
+                    Some((HeadId(1), ReachStage::Place))
+                );
+            }
+            other => panic!("expected NoReachableHead, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn first_available_skips_a_head_that_cannot_reach_for_one_that_can() {
+        // One part only: head 1 cannot reach the place point, head 2 can: head 2 is chosen.
+        let text = "===***贴放文件***===\r\n\
+            1,0201/R4K7,1.0,1.0,0,16,1,5,0,运行,试贴,读取,删除,上移,下移,False,R1,\r\n\
+            ===***飞达坐标数据***===\r\n\
+            16,0201/R4K7,0201,-100.0,-400.0,0,-25,50,False,False,运行,打开,校正,模板,4,\r\n";
+        let (_job, seq) = sequence(text);
+        let b = Batcher {
+            bank: bank_with(&[1, 2]),
+            nozzle_for_footprint: library(501),
+            assignment: HeadAssignment::FirstAvailable,
+            reach: Some(frame((-300.0, -50.0), (-500.0, 10.0), 100.0)),
+        };
+        let plan = b.batch(&seq);
+        assert!(plan.is_complete(), "{:?}", plan.refusals);
+        assert_eq!(
+            plan.batches.first().and_then(|b| b.picks.first()).map(|p| p.head),
+            Some(HeadId(2))
+        );
+    }
+
+    #[test]
+    fn without_a_reach_frame_the_same_group_batches() {
+        let (_job, seq) = sequence(TWO_PARTS);
+        let b = Batcher {
+            bank: bank_with(&[1, 2]),
+            nozzle_for_footprint: library(501),
+            assignment: HeadAssignment::AsProgrammed,
+            reach: None,
+        };
+        assert!(b.batch(&seq).is_complete());
     }
 }

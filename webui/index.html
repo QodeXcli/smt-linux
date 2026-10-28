@@ -1135,6 +1135,8 @@
               <button data-motion class="btn btn-primary" onclick="gotoSelected()">۱) بردن دوربین بالا روی قطعه</button>
               <button class="btn" id="tpvPlaceBtn" onclick="tpvPreviewComponent()" title="پیش‌نمایش: گانتری را حرکت نمی‌دهد و چیزی نمی‌نویسد">نمایش نوک روی این قطعه (بدون حرکت)</button>
               <div class="note tpv-out" id="tpvPlaceOut" role="status" aria-live="polite"></div>
+              <button data-motion class="btn btn-primary" id="tipGoPlaceBtn" onclick="tipGoComponent()" title="گانتری را می‌برد تا نوک نازلِ این قطعه روی مرکز آن بیفتد؛ نازل‌ها باید بالا باشند">بردن نوک نازل روی این قطعه</button>
+              <div class="note tpv-out" id="tipGoPlaceOut" role="status" aria-live="polite">این دکمه گانتری را حرکت می‌دهد (نه نازل را پایین می‌آورد): نوک نازلی که برای این قطعه انتخاب شده روی مرکز قطعه می‌رود. نازل‌ها باید بالا باشند و دست روی E-Stop.</div>
               <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">
                 <span class="note">جوگ (mm):</span>
                 <select id="vStep" class="fi"><option>0.05</option><option selected>0.1</option><option>0.5</option><option>1</option><option>5</option><option>10</option></select>
@@ -2022,7 +2024,7 @@
          tip against the reference nozzle, each package's thickness, the reject bin and the Z timing model. The page only
          asks: every check is the server's, and a refusal is shown in Persian under its code. The script is between the
          FDH markers. Nothing here reads on its own: the card reads when the tab opens and after its own writes.
-         Only «برو ببین» (a gantry move) and the nozzle's ▲ ▼ move anything, and they carry data-motion.
+         Only «برو ببین» and «بردن نوک نازل کاری روی جیب» (gantry moves) and the nozzle's ▲ ▼ move anything, and they carry data-motion.
          ⚠ None of this is a safety function. The standing residuals hold for every move it makes: a single-channel E-stop
          that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced
          travel limit (the soft limits live only in the PowerShell host); Y1/Y2 racking undetected; the vendor boards
@@ -3958,6 +3960,8 @@ const PAGE_MOTION_FA = {
   zHomeBoard: 'ریست هد (Z)',
   zTimingMeasure: 'اندازه‌گیری زمان Z',
   fdhVisit: '«برو ببین» (بردن دوربین بالا روی جیب فیدر)',
+  tipGoFeeder: '«بردن نوک نازل کاری روی جیب» (فیدر)',
+  tipGoComponent: '«بردن نوک نازل روی این قطعه»',
   prdStart: 'شروع اجرای چرخه روی سرور (خواندن مارک‌ها، بررسی و فرستادن برنامه)',
 };
 const VCAL_RUNNING_FA = '⛔ برنامه‌ی کالیبراسیون 0201 در حال اجراست و این کار ماشین را هم حرکت می‌دهد، پس شروع نشد. رفع: صبر کنید برنامه تمام شود، یا «⏹ لغو برنامه بعد از این حرکت» یا STOP را بزنید، بعد دوباره.';
@@ -7197,8 +7201,9 @@ async function adjustRailWidth(sign) {
 // The one place this card repeats a request is after «برو ببین»: it asks /api/status every 150 ms, for at most 30 s, through the
 // page's waitUntilStopped (see the visit routine below).
 //
-// What it moves, and only these: «برو ببین» (a gantry move through /api/feeder/visit) and the nozzle's ▲ ▼ and ▲▲ (the page's own
-// Z routes, by jogNozZ and nozToTop). Each carries data-motion. The feeder's «ثبت جای فیدر», «ثبت عمق برداشت», the board touch,
+// What it moves, and only these: «برو ببین» (a gantry move through /api/feeder/visit), «بردن نوک نازل کاری روی جیب» (a gantry move
+// through /api/nozzle/go-feeder, the TIPGO block below) and the nozzle's ▲ ▼ and ▲▲ (the page's own Z routes, by jogNozZ and
+// nozToTop). Each carries data-motion. The feeder's «ثبت جای فیدر», «ثبت عمق برداشت», the board touch,
 // the tips, the packages, the reject station, the Z timing model and the settings move nothing: they write a file.
 //
 // What it does not say: that a nozzle is on a part, that the gantry arrived, or where a Z lift is. A depth here is the depth the
@@ -7531,9 +7536,11 @@ function fdhRenderDetail() {
     `<div class="fdh-fact"><span class="fl">عمق برداشت (فرمان‌داده‌شده، نه اندازه‌گیری)</span>${depth}</div></div>` +
     '<div class="toolbar"><button class="btn btn-primary" onclick="fdhTeach()">ثبت جای فیدر</button>' +
     '<button class="btn btn-primary" onclick="fdhDepth()">ثبت عمق برداشت</button>' +
-    '<button data-motion class="btn" onclick="fdhVisit()">برو ببین</button></div>' +
+    '<button data-motion class="btn" onclick="fdhVisit()">برو ببین</button>' +
+    '<button data-motion class="btn" onclick="tipGoFeeder()">بردن نوک نازل کاری روی جیب</button></div>' +
     '<div class="note">«ثبت جای فیدر» فقط شمارندهٔ فعلی گانتری را از کنترلر می‌خواند و برای این فیدر می‌نویسد؛ چیزی را حرکت نمی‌دهد. «ثبت عمق برداشت» عمقی را می‌نویسد که الان به نازل کاری فرمان داده شده، با اختلاف نوک آن نسبت به نازل مرجع؛ سرور فقط بررسی می‌کند که نازل، به حساب خودش، نزدیک‌تر از یک میلی‌متر به جیب باشد و نمی‌بیند که نوک روی قطعه است. «برو ببین» دوربین بالا را روی جیب ثبت‌شده می‌برد.</div>' +
-    '<div class="warn-note">⚠ «برو ببین» گانتری را حرکت می‌دهد، با همان بررسی‌های هر حرکت دیگر گانتری، و رسیدنش را فقط شمارندهٔ کنترلر نشان می‌دهد. ' + esc(FDH_RESIDUALS_FA) + '</div>' +
+    '<div class="note">«بردن نوک نازل کاری روی جیب» همان کار را برای نوک نازلی می‌کند که در «نازل کاری و گام Z» بالا انتخاب کرده‌اید: گانتری را طوری می‌برد که نوک آن نازل (نه دوربین بالا) روی جیب ثبت‌شده بیفتد. نازل را پایین نمی‌آورد.</div>' +
+    '<div class="warn-note">⚠ «برو ببین» گانتری را حرکت می‌دهد، با همان بررسی‌های هر حرکت دیگر گانتری، و رسیدنش را فقط شمارندهٔ کنترلر نشان می‌دهد. «بردن نوک نازل کاری روی جیب» هم همین‌طور است، و جای نوک را از فایل کالیبراسیون پیش‌بینی می‌کند، نه اندازه‌گیری. ' + esc(FDH_RESIDUALS_FA) + '</div>' +
     `<div class="row">${fields}</div>` +
     '<div class="toolbar"><button class="btn" onclick="fdhFeederSave()">ذخیرهٔ تنظیم‌های فیدر</button></div>' +
     '<div class="note">این شش مقدار فقط ذخیره می‌شوند؛ هنوز هیچ کدی آن‌ها را به کار نمی‌برد. فقط مقدارهایی ثبت می‌شوند که تغییر داده باشید، تا منبع بقیه (فرضی یا قدیمی) به ناحق «از شما» نشود.</div></div>');
@@ -8268,6 +8275,135 @@ async function tpvPreviewComponent() {
 }
 tpvFillNozzle();
 // === TPV END ===
+
+// === TIPGO BEGIN ===
+// Nozzle n's TIP sent over a feeder's taught pocket, or over the centre of a placement part (POST /api/nozzle/go-feeder and
+// /api/nozzle/go-tip). The preview block above only asks and shows; this one MOVES THE GANTRY, so it is a routine of the page in the
+// 0201 card's sense (pageMotion), its buttons carry data-motion, and the preview block is left as it was. It asks the same preview
+// first (GET /api/nozzle/tip-preview, read-only) for the gantry target the server works out and for what is wrong with it: a target
+// outside the soft limits is not sent, and a pocket taught under another datum or a nozzle whose offset is not measured is asked
+// about (confirm) before anything is sent; a clean target goes at once. Then one POST, then the wait «برو ببین» makes: a status that
+// says the gantry is idle AND has the counter on the target (never the first idle alone, FDH_VISIT_MS at most). FDH.visiting is
+// pending from the moment the request is sent until the wait ends, whatever the answer was, and ▼ of the feeders card is refused
+// meanwhile (fdhJog). Nothing here lowers or raises a nozzle and nothing is written; the server refuses a move longer than
+// travel_jog_mm while a nozzle is believed down (nozzle_down), with every other gate of a gantry move.
+// ⚠ Nothing says the tip ARRIVED over the part. The counter is a reading, the tip's place is PREDICTED from nozzle-calibration.json
+// (top_link and the nozzle's offset), and nothing senses the pocket or the part: look at it. Residuals, unchanged: the E-stop is
+// single-channel and needs a person, and it is the only stop known to reach all three controllers; no external device monitoring
+// (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host);
+// racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z
+// lift is unproven.
+const TIPGO = { busy: false };
+const TIPGO_SEE_FA = 'این فقط خواندن شمارنده است و جای نوک از فایل کالیبراسیون پیش‌بینی شده، نه اندازه‌گیری؛ با چشم ببینید که نوک روی هدف است، و اگر نبود آفست آن نازل و top_link را در کالیبراسیون بررسی کنید.';
+const TIPGO_PENDING_FA = 'یک حرکتِ «برو ببین» یا «بردن نوک نازل» هنوز تمام نشده است (فرمانش فرستاده شده و گانتری ممکن است در حرکت باشد)؛ صبر کنید. هیچ فرمانی فرستاده نشد.';
+const TIPGO_PATH_RUNNING_FA = 'تست مسیر (دکمهٔ «شروع تست مسیر») در حال اجراست و دوربین را خودش جابه‌جا می‌کند؛ بردن نوک نازل شروع نشد. اول آن را متوقف کنید. هیچ فرمانی فرستاده نشد.';
+
+// p: { nozzle, query (URLSearchParams for the preview and the move alike), go (the move's path), what (Persian: the target), say(text, kind), log }
+async function tipGoRun(p) {
+  const say = p.say;
+  const n = p.nozzle;
+  if (autoRunning || stepBusy || handStep) { say(TIPGO_PATH_RUNNING_FA, 'bad'); showToast(TIPGO_PATH_RUNNING_FA); return false; }
+  if (TIPGO.busy || FDH.visiting) { say(TIPGO_PENDING_FA, 'warn'); return false; }
+  TIPGO.busy = true;
+  const stops0 = stopCount;
+  try {
+    say('هدف گانتری از سرور خواسته می‌شود (پیش‌نمایش)؛ هنوز هیچ حرکتی فرستاده نشده است.', '');
+    const d = await tpvGet(p.query);
+    if (d && d.tpvLost) { say('جواب سرور به پیش‌نمایش نیامد (توقف، قطع شبکه یا زمان). هیچ فرمان حرکتی فرستاده نشد؛ دوباره بزنید.', 'bad'); return false; }
+    if (d && typeof d === 'object' && typeof d.error === 'string') { const fa = translateRefusal(d.error, d.code); say(fa + '\nهیچ فرمان حرکتی فرستاده نشد.', 'bad'); showToast(fa); return false; }
+    const g = (d && typeof d === 'object' && d.ok === true && d.gantry_target && typeof d.gantry_target === 'object') ? d.gantry_target : null;
+    if (!g || fdhNum(g.x) === null || fdhNum(g.y) === null) {
+      say('جواب سرور برای هدف نوک خوانده نشد، پس نمی‌دانیم گانتری کجا باید برود. هیچ فرمان حرکتی فرستاده نشد؛ دوباره بزنید.', 'bad');
+      return false;
+    }
+    if (stoppedSince(stops0)) { say('STOP یا Disarm زده شد؛ هیچ فرمان حرکتی فرستاده نشد.', 'warn'); return false; }
+    if (typeof d.soft_limit_problem === 'string' && d.soft_limit_problem !== '') {
+      say(`گانتری برای این هدف باید به X ${fdhT(g.x)}، Y ${fdhT(g.y)} mm برود و آن بیرون از حدهای نرم است، پس هیچ فرمان حرکتی فرستاده نشد.\n(${d.soft_limit_problem})`, 'bad');
+      return false;
+    }
+    const cautions = [];
+    if (d.datum_current === false) cautions.push(TPV_DATUM_FA);
+    if (d.offset_measured !== true) cautions.push(`آفست نازل ${faNum(n)} اندازه‌گیری نشده: ${TPV_UNMEASURED_FA}.`);
+    if (cautions.length) {
+      const ask = `نوک نازل ${faNum(n)} روی ${p.what} برده شود؟ گانتری به X ${fdhT(g.x)}، Y ${fdhT(g.y)} mm می‌رود.\n\n` +
+        cautions.map(c => '⚠ ' + c).join('\n') + '\n\nنازل‌ها باید بالا باشند و دست روی E-Stop. ادامه؟';
+      if (!confirm(ask)) { say('بردن نوک نازل فرستاده نشد.', 'warn'); return false; }
+      if (stoppedSince(stops0)) { say('STOP یا Disarm زده شد؛ هیچ فرمان حرکتی فرستاده نشد.', 'warn'); return false; }
+    }
+    FDH.visiting = true;
+    try {
+      let a = null;
+      let unsure = '';
+      try {
+        a = await serverFetch(p.go, { method: 'POST' }, jsonOr(() => null));
+      } catch (e) {
+        unsure = 'جواب سرور به فرمان حرکت نیامد (توقف، قطع شبکه یا زمان)، پس معلوم نیست فرمان فرستاده شده یا نه. ';
+      }
+      if (a && typeof a === 'object' && typeof a.error === 'string') {
+        const fa = translateRefusal(a.error, a.code);
+        say(fa, 'bad');
+        showToast(fa);
+        logAction('⚠️ خطا: ' + a.error);
+        if (typeof a.armed === 'boolean') { try { updateUI(a); } catch (e) {} }   // a refusal answers the machine state
+        return false;
+      }
+      if (!unsure && !(a && typeof a === 'object' && a.success === true)) unsure = 'جواب سرور به فرمان حرکت خوانده نشد، پس معلوم نیست فرمان فرستاده شده یا نه. ';
+      logAction(`${p.log}: فرمان بردن نوک نازل ${faNum(n)} روی ${p.what} (گانتری به X ${fdhT(g.x)}، Y ${fdhT(g.y)} mm) ${unsure ? 'فرستاده شد یا نشد؛ جواب نیامد' : 'فرستاده شد'}.`);
+      const pt = `هدف گانتری X ${fdhT(g.x)}، Y ${fdhT(g.y)} mm`;
+      let last = null;
+      const st = await waitUntilStopped(FDH_VISIT_MS, 150, { since: stops0, settled: s => { last = s; return s.moving === false && fdhOnPoint(s, g.x, g.y); } });
+      if (!st) {
+        const cause = stoppedSince(stops0) ? 'STOP یا Disarm زده شد'
+          : (machineState && machineState.armed === false ? 'دستگاه دیگر Arm نیست' : `زمان ${fdhT(FDH_VISIT_MS / 1000, 'ثانیه')} تمام شد`);
+        let seen;
+        if (!last) seen = 'هیچ وضعیتی خوانده نشد.';
+        else {
+          const ctr = `شمارنده X ${fdhT(last.x)}، Y ${fdhT(last.y)} mm`;
+          if (last.moving === true) seen = `آخرین وضعیتی که خوانده شد، گانتری را در حرکت نشان می‌داد (${ctr}؛ ${pt}).`;
+          else if (last.moving === false) seen = `آخرین وضعیتی که خوانده شد، گانتری را ایستاده اما دور از هدف نشان می‌داد: ${ctr}؛ ${pt}. ممکن است حرکت هرگز شروع نشده یا جای دیگری تمام شده باشد.`;
+          else seen = `آخرین وضعیتی که خوانده شد، حرکت گانتری را نمی‌گفت (${ctr}؛ ${pt}).`;
+        }
+        say(`${unsure}ایستادن گانتری روی هدف دیده نشد (${cause}). ${seen} جای گانتری را از وضعیت ببینید؛ اگر نباید حرکت کند STOP یا E-Stop را بزنید.`, 'warn');
+        return false;
+      }
+      const clean = !unsure && d.offset_measured === true && d.datum_current !== false;
+      say(`${unsure}وضعیت می‌گوید گانتری ایستاده و شمارندهٔ کنترلر روی هدف است: شمارنده X ${fdhT(st.x)}، Y ${fdhT(st.y)} mm؛ ${pt}. نوک نازل ${faNum(n)} باید روی ${p.what} باشد. ${TIPGO_SEE_FA}`, clean ? 'ok' : 'warn');
+      return true;
+    } finally {
+      FDH.visiting = false;
+    }
+  } finally {
+    TIPGO.busy = false;
+  }
+}
+
+// The feeders card's button: the working nozzle's tip over the selected feeder's taught pocket.
+async function tipGoFeeder() { return pageMotion('tipGoFeeder', () => tipGoFeederRun()); }
+async function tipGoFeederRun() {
+  const f = fdhNeedFeeder();
+  if (f === null) return false;
+  const n = FDH.nozzle;
+  const q = new URLSearchParams({ nozzle: String(n), id: String(f) });
+  return tipGoRun({ nozzle: n, query: q, go: '/api/nozzle/go-feeder?' + q.toString(), what: `جیب فیدر ${faNum(f)}`, say: fdhSay, log: 'فیدرها و ارتفاع‌ها' });
+}
+
+// The placement tab's button: the nozzle assigned to the selected component, over the component's centre on the selected copy of the
+// panel, where the page's own board-to-machine conversion puts it (the point the preview button asks about).
+async function tipGoComponent() { return pageMotion('tipGoComponent', () => tipGoComponentRun()); }
+async function tipGoComponentRun() {
+  const out = (t, k) => tpvSay('tipGoPlaceOut', t, k);
+  const c = components[selectedIdx];
+  if (!c) { out('اول یک قطعه را از جدول یا نقشه انتخاب کنید. چیزی فرستاده نشد.', 'warn'); return false; }
+  if (!boardOrigin) { out('مبدأ برد ثبت نشده است، پس جای قطعه روی دستگاه معلوم نیست. اول «📍 ثبت مبدأ برد» را بزنید. چیزی فرستاده نشد.', 'warn'); return false; }
+  const n = Number(c.nozzle);
+  if (!Number.isInteger(n) || n < 1) { out('به این قطعه نازلی داده نشده است؛ نازلش را در جدول انتخاب کنید. چیزی فرستاده نشد.', 'warn'); return false; }
+  const m = boardToMachine(c, selectedCopy);
+  if (!isFinite(m.x) || !isFinite(m.y)) { out('مختصات قطعه روی دستگاه حساب نشد. چیزی فرستاده نشد.', 'bad'); return false; }
+  const q = new URLSearchParams({ nozzle: String(n), x: String(m.x), y: String(m.y) });
+  const fix = fidFor(selectedCopy) ? ' (با اصلاح مارک)' : '';
+  return tipGoRun({ nozzle: n, query: q, go: '/api/nozzle/go-tip?' + q.toString(), what: `قطعهٔ ${copyTag(selectedCopy)}${c.ref}${fix}`, say: out, log: 'نوک نازل' });
+}
+// === TIPGO END ===
 
 // === RPL BEGIN ===
 // ================ Run plan: the page builds it, the server checks it, nothing moves (production-cycle plan step 17) ================

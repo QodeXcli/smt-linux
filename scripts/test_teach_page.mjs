@@ -182,7 +182,7 @@ report('the blow valve cannot be switched on from the card (its polarity is unpr
   !/blow_enabled/.test(fdh) && !/blow_enabled/.test(cardHtml));
 
 // The buttons: static, and (after a render) dynamic. A button is a motion button when its handler is one of these.
-const MOTION_HANDLERS = ['fdhVisit', 'fdhJog', 'fdhZTop'];
+const MOTION_HANDLERS = ['fdhVisit', 'tipGoFeeder', 'fdhJog', 'fdhZTop'];
 function parseButtons(markup) {
   const out = [];
   for (const m of markup.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)) {
@@ -1732,9 +1732,9 @@ async function visitPage(extra) {
   // The motion buttons of the rendered panels: exactly «برو ببین», and the buttons that write carry no data-motion.
   const all = h.buttons();
   const motionLabels = all.filter(b => b.motion).map(b => b.label).sort();
-  report('of every button the card shows, exactly «برو ببین» and the nozzle\'s ▲ ▼ ▲▲ carry data-motion',
-    JSON.stringify(motionLabels) === JSON.stringify(['برو ببین', '▲ بالا', '▲▲ بالا تا خانه', '▼ پایین'].sort()), motionLabels.join(' | '));
-  report('... and every button whose handler moves something (fdhVisit, fdhJog, fdhZTop) is one of them', all.filter(b => MOTION_HANDLERS.includes(handlerName(b))).every(b => b.motion) && all.filter(b => !MOTION_HANDLERS.includes(handlerName(b))).every(b => !b.motion));
+  report('of every button the card shows, exactly «برو ببین», «بردن نوک نازل کاری روی جیب» (tipGoFeeder, the TIPGO block, tested in scripts/test_tip_go_page.mjs) and the nozzle\'s ▲ ▼ ▲▲ carry data-motion',
+    JSON.stringify(motionLabels) === JSON.stringify(['برو ببین', 'بردن نوک نازل کاری روی جیب', '▲ بالا', '▲▲ بالا تا خانه', '▼ پایین'].sort()), motionLabels.join(' | '));
+  report('... and every button whose handler moves something (fdhVisit, tipGoFeeder, fdhJog, fdhZTop) is one of them', all.filter(b => MOTION_HANDLERS.includes(handlerName(b))).every(b => b.motion) && all.filter(b => !MOTION_HANDLERS.includes(handlerName(b))).every(b => !b.motion));
   report('the page\'s rule paints data-motion buttons with a warning mark (so the operator sees which buttons move something)', /\.btn\[data-motion\]::before/.test(html));
   report('every button of the card has a handler that exists on the page', all.every(b => { const n = handlerName(b); return n && h.page(`typeof ${n}`) === 'function'; }), all.filter(b => !handlerName(b) || h.page(`typeof ${handlerName(b)}`) !== 'function').map(b => b.label).join(' | '));
   report('no page error', h.errors.length === 0, h.errors.map(e => (e && e.message) || String(e)).join(' | '));

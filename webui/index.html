@@ -869,6 +869,30 @@
       #prdCard .prd-facts { grid-template-columns: 1fr 1fr; }
     }
   </style>
+  <style id="aoiStyles">
+    /* =================================================================================
+       AOI card (docs/AOI.md). Its own block, on the page's tokens; every rule is scoped to
+       #aoiCard, so no other card's look changes.
+       ================================================================================= */
+    #aoiCard .aoi-out { white-space: pre-line; min-height: 1.5em; }
+    #aoiCard .aoi-ok { color: var(--ok); }
+    #aoiCard .aoi-bad { color: var(--bad); }
+    #aoiCard .aoi-warn { color: var(--warn); }
+    #aoiCard .aoi-verdict { font-weight: 600; font-size: 13.5px; line-height: 1.7; padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-sm); border: 1px solid var(--hair); background: var(--bg); margin-block: var(--sp-2); }
+    #aoiCard .aoi-verdict.aoi-ok { border-inline-start: 4px solid var(--ok); }
+    #aoiCard .aoi-verdict.aoi-bad { border-inline-start: 4px solid var(--bad); }
+    #aoiCard .aoi-verdict.aoi-warn { border-inline-start: 4px solid var(--warn); }
+    #aoiCard .aoi-verdict .fl { font-weight: 400; }
+    #aoiCard .aoi-tag-bad { background: rgba(248, 81, 73, 0.16); color: var(--bad); }
+    #aoiCard tr.aoi-bad td:first-child { border-inline-start: 3px solid var(--bad); }
+    #aoiCard tr.aoi-warn td:first-child { border-inline-start: 3px solid var(--warn); }
+    #aoiCard td, #aoiCard th { vertical-align: middle; }
+    #aoiCard .aoi-why { font-size: 12px; color: var(--dim); min-width: 220px; }
+    #aoiCard .aoi-imgs { white-space: nowrap; }
+    #aoiCard .aoi-img { width: 64px; height: 64px; object-fit: contain; background: #000; border: 1px solid var(--hair); border-radius: var(--radius-sm); margin-inline-end: 4px; vertical-align: middle; }
+    #aoiCard .fi.num { direction: ltr; text-align: left; }
+    #aoiCard[aria-busy="true"] button:not(#aoiAbortBtn) { opacity: .6; cursor: progress; }
+  </style>
 </head>
 <body>
 
@@ -2314,6 +2338,51 @@
         </table></div></div>
       </details>
     </div>
+
+  <!-- Automatic optical inspection (AOI) by the top camera. After the run: is each placed part there, where, and turned how (docs/AOI.md).
+       The judging is the camera service's (aoi_core.py over /api/v2/aoi/*); this card moves the gantry and shows the answers. It is two tours of the
+       same places: ① on the BARE board a reference picture of each part's place, ② after the placement run the same places again; the service judges each
+       part on the difference of the two pictures, then gives the board's verdict (accept / reject / review). The script is between the AOI markers.
+       The two tour buttons move the gantry (data-motion) and are routines of this page in the 0201 card's sense (pageMotion); nothing here lowers a
+       nozzle, opens a valve or writes a machine file.
+       ⚠ None of this is a safety function. The standing residuals are unchanged: a single-channel E-stop that needs a person; no external device
+       monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host); Y1/Y2
+       racking undetected; the vendor boards acknowledge nothing, so a Z height is a belief; no software stop is proven to reach the head board's Z
+       lifts (106r's effect is unproven). -->
+    <div class="card" id="aoiCard" aria-busy="false">
+      <div class="card-hd">
+        <h2>بازرسی نوری (AOI) با دوربین بالا</h2>
+        <span class="badge" id="aoiBadge">بعد از چیدن: هست؟ سر جاست؟ کج نیست؟</span>
+      </div>
+      <div class="warn-note" id="aoiWarn">⚠ این بازرسی عملکرد ایمنی ندارد. «قابل قبول» فقط یعنی هر قطعهٔ مورد انتظار روی برد هست، در حد مجاز سر جای برنامه‌ریزی‌شده است و کج نیست؛ پلاریته، مقدار قطعه (۱۰۳ یا ۱۰۴)، لحیم، پل لحیم و پایهٔ بلندشده را نمی‌بیند. عددها از عکس‌های ساختگی در آزمایش درآمده‌اند و حدها باید روی اولین برد واقعی تنظیم شوند. خطای جا شامل خطای مطلق گانتری در لحظهٔ عکس هم هست (شمارنده خواندن است، چیزی محل واقعی دوربین را حس نمی‌کند). E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند. دو دکمهٔ اول گانتری را حرکت می‌دهند: فقط با دست روی E-Stop.</div>
+      <div class="note">دو گام، روی همان جای قطعه‌ها. ① روی برد خالی (هنوز هیچ قطعه‌ای نچیده) دوربین بالا روی جای هر قطعه می‌رود و یک عکس مرجع می‌گیرد. ② بعد از تمام شدن چیدن، دوباره همان جاها را می‌رود و عکس می‌گیرد؛ سرویس دوربین هر قطعه را با تفاوتِ دو عکس می‌سنجد (حضور، جا به میکرومتر، زاویه) و حکم برد را می‌دهد: قابل قبول فقط وقتی همهٔ قطعه‌های مورد انتظار «درست» باشند، رد اگر یکی ناموفق باشد، وگرنه بازبینی با چشم. از هر قطعه دو عکس در سوابق می‌ماند. نازلی پایین نمی‌آید و چیزی در فایل‌های دستگاه نوشته نمی‌شود. برای هر فایل و هر برد کار می‌کند؛ فهرست قطعه‌ها همان است که در زبانهٔ چیدمان بارگذاری کرده‌اید.</div>
+      <div class="row">
+        <label class="field"><span class="fl">جهت محور بلند قطعه نسبت به زاویهٔ فایل (درجه)</span><input id="aoiAxis0" class="fi num" type="text" inputmode="decimal" dir="ltr" autocomplete="off" value="0" style="width:80px" oninput="aoiSettingChanged()"></label>
+        <label class="field"><span class="fl">حد جا (mm، خالی = خودکار)</span><input id="aoiTolPos" class="fi num" type="text" inputmode="decimal" dir="ltr" autocomplete="off" value="" style="width:80px" oninput="aoiSettingChanged()"></label>
+        <label class="field"><span class="fl">حد زاویه (درجه، خالی = خودکار)</span><input id="aoiTolAng" class="fi num" type="text" inputmode="decimal" dir="ltr" autocomplete="off" value="" style="width:80px" oninput="aoiSettingChanged()"></label>
+      </div>
+      <div class="note" id="aoiTolLine">—</div>
+      <div id="aoiPkgHost"></div>
+      <div class="toolbar">
+        <button data-motion class="btn btn-primary" id="aoiRefBtn" onclick="aoiScanRef()">① عکس مرجع از برد خالی</button>
+        <button data-motion class="btn btn-primary" id="aoiPostBtn" onclick="aoiScanPost()">② بازرسی بعد از چیدن</button>
+        <button class="btn" id="aoiAbortBtn" onclick="aoiAbortTour()">⏹ لغو بعد از این قطعه</button>
+        <button class="btn" id="aoiNewBtn" onclick="aoiNewJob()">🆕 کار تازه</button>
+        <button class="btn" id="aoiRejudgeBtn" onclick="aoiRejudge()" title="با همان عکس‌های ذخیره‌شده و تنظیمات فعلی؛ نه عکسی گرفته می‌شود نه چیزی حرکت می‌کند">🔁 دوباره قضاوت (بدون عکس‌برداری و بدون حرکت)</button>
+        <button class="btn" id="aoiBoardBtn" onclick="aoiBoardNow()">📋 حکم برد</button>
+        <button class="btn" id="aoiReloadBtn" onclick="aoiReload()" title="خواندن دوبارهٔ کار از سرویس دوربین">↻</button>
+        <label class="rpl-check"><input type="checkbox" id="aoiOnlyBad" onchange="aoiRender()"> فقط ناموفق و نامعلوم</label>
+      </div>
+      <div class="note" id="aoiJobLine">—</div>
+      <div class="note aoi-out" id="aoiOut" role="status" aria-live="polite"></div>
+      <div id="aoiBanner"></div>
+      <div class="tbl-host">
+        <table>
+          <thead><tr><th>قطعه</th><th>بسته</th><th>وضعیت</th><th>خطای جا</th><th>خطای زاویه</th><th>عکس‌ها</th><th>توضیح</th></tr></thead>
+          <tbody id="aoiBody"></tbody>
+        </table>
+      </div>
+    </div>
   </div>
 
   <!-- ======================= RECORDS HUB (journal plan step 9) ======================= -->
@@ -2589,6 +2658,7 @@
             <option value="">همه</option><option value="ok">موفق</option>
             <option value="reject">ردشده</option><option value="abort">متوقف‌شده</option>
             <option value="calibration">کالیبراسیون</option>
+            <option value="aoi_fail">AOI ناموفق</option><option value="aoi_unknown">AOI نامعلوم</option>
           </select></div>
         <div class="field"><label class="fl">رفرنس قطعه</label><input id="evRefdes" class="fi" style="width:110px" placeholder="R47" onchange="loadEvidence()"></div>
         <div class="field"><label class="fl">نازل</label><input id="evNozzle" class="fi" style="width:70px" placeholder="3" onchange="loadEvidence()"></div>
@@ -2702,7 +2772,7 @@ function setTab(name) {
   if (name === 'alignment') drawProtractor();
   if (name === 'calib') { loadCalibrationData(); if (!VCAL.busy) vcalLoadActive(); vcalB3Render(); vcalPartRender(); }
   if (name === 'evidence') journalViewShown();   // the records hub's current view (journal step 9)
-  if (name === 'runner') { updateProgress(); loadProductionStats(); prdReadModes(); }
+  if (name === 'runner') { updateProgress(); loadProductionStats(); prdReadModes(); aoiShown(); }
   if (name === 'feeders') { fdhShown(); tpvFillNozzle(); }   // the feeders and heights card (production-cycle plan step 16): reads on opening, no poller; the tip preview's nozzles
   if (name === 'feeders') reachShown();   // the reach card (REACH block): reads on opening
 }
@@ -2894,10 +2964,10 @@ const EV_KIND_FA = {
   pre_place: 'قبل از نصب', post_place: 'بعد از نصب', nozzle_check: 'بازبینی نازل',
   calibration: 'کالیبراسیون', manual: 'دستی'
 };
-const EV_OUTCOME_FA = { ok: 'موفق', reject: 'ردشده', abort: 'متوقف‌شده', calibration: 'کالیبراسیون' };
+const EV_OUTCOME_FA = { ok: 'موفق', reject: 'ردشده', abort: 'متوقف‌شده', calibration: 'کالیبراسیون', aoi_fail: 'AOI ناموفق', aoi_unknown: 'AOI نامعلوم' };
 // The badge's background per outcome: ok green, calibration neutral (it is not a failure). Any other
 // outcome is shown red, as the grid always has, so an outcome this table lacks reads as a failure.
-const EV_OUTCOME_BG = { ok: '#14532d', calibration: '#334155' };
+const EV_OUTCOME_BG = { ok: '#14532d', calibration: '#334155', aoi_unknown: '#713f12' };
 function evOutcomeBg(o) {
   return Object.prototype.hasOwnProperty.call(EV_OUTCOME_BG, o) ? EV_OUTCOME_BG[o] : '#7f1d1d';
 }
@@ -4004,6 +4074,8 @@ const PAGE_MOTION_FA = {
   tipGoFeeder: '«بردن نوک نازل کاری روی جیب» (فیدر)',
   tipGoComponent: '«بردن نوک نازل روی این قطعه»',
   prdStart: 'شروع اجرای چرخه روی سرور (خواندن مارک‌ها، بررسی و فرستادن برنامه)',
+  aoiScanRef: '«① عکس مرجع از برد خالی» (بازرسی نوری)',
+  aoiScanPost: '«② بازرسی بعد از چیدن» (بازرسی نوری)',
 };
 const VCAL_RUNNING_FA = '⛔ برنامه‌ی کالیبراسیون 0201 در حال اجراست و این کار ماشین را هم حرکت می‌دهد، پس شروع نشد. رفع: صبر کنید برنامه تمام شود، یا «⏹ لغو برنامه بعد از این حرکت» یا STOP را بزنید، بعد دوباره.';
 function pageMotionCodes() { return Array.from(new Set(PAGE_MOTION.values())); }
@@ -4014,6 +4086,11 @@ async function pageMotion(code, fn) {
   if (VCAL.busy) {
     showToast(VCAL_RUNNING_FA);
     logAction(`${PAGE_MOTION_FA[code] || code}: شروع نشد، چون برنامه‌ی کالیبراسیون 0201 در حال اجراست.`);
+    return false;
+  }
+  if (AOI.busy && !AOI_ROUTINES.has(code)) {   // the AOI tour (or its judging) is running: it is one of this page's routines too (AOI block)
+    showToast(AOI_RUNNING_FA);
+    logAction(`${PAGE_MOTION_FA[code] || code}: شروع نشد، چون بازرسی نوری (AOI) در حال اجراست.`);
     return false;
   }
   const t = ++pageMotionSeq;
@@ -9229,6 +9306,862 @@ async function rplCheck() {
 function rplOptionChanged() { rplRenderJobLine(); }
 // === RPL END ===
 
+// === AOI BEGIN ===
+// Automatic optical inspection (AOI) by the top camera: after the board is finished, is each placed part there, where, and turned how.
+// The judging is the camera service's (aoi_core.py, over /api/v2/aoi/*); this block moves the gantry, asks for the pictures and shows the
+// answers. It is two tours of the same sites. ① On the BARE board (nothing placed yet) the camera visits the programmed place of every
+// part and a reference picture is taken. ② After the placement run it visits the same places and a second picture is taken; the service
+// judges each part on the DIFFERENCE of the two (there is no single-picture mode on purpose: bare pads look like a chip's terminals), and
+// then gives the board's verdict: accept only when every expected part passed, reject when any failed, otherwise review.
+// Both tours are routines of this page in the 0201 card's sense (pageMotion): they move the gantry, so their buttons carry data-motion, a
+// 0201 plan does not start beside them and they do not start beside one, and while one runs every other routine of the page is refused
+// (pageMotion's AOI.busy). Nothing here lowers a nozzle, opens a valve or writes a machine file; the only requests to this page's server are
+// the lamp, the status wait and /api/moveto. A STOP, a Disarm, ⏹ or any refusal ends the tour at once, at the part it is on.
+// The camera's place is the programmed place of the part (the page's own boardToMachine, fiducial correction included), so the crop is
+// centred on the camera axis and the error the service reports is relative to that place. The camera scale J comes from the page's cam_*
+// (preview pixels per mm), brought to the camera's full frame by the frame size the service reports, never by a constant.
+// ⚠ What is NOT claimed. The numbers rest on synthetic pictures: every threshold is a decision to be tuned on the first real board.
+// The position error includes the gantry's absolute error at the moment of the picture (the counter is a reading; nothing senses where the
+// camera stood). Polarity, value (103 or 104), solder, bridges and lifted ends are not checked; a chip turned 180 degrees is not an error.
+// A package the service has no geometry for is inspected only if the operator gives its body, and a part the operator sets aside is not
+// inspected (the banner says how many). This is not a safety function. The standing residuals are unchanged: a single-channel E-stop that
+// needs a person (and the only stop known to reach all three controllers); no external device monitoring (EDM); no guard interlock; no
+// controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host); racking (Y1 against Y2) undetected; the
+// vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+const AOI_SETTINGS_KEY = 'smtAoiSettings';          // localStorage: what the operator typed (long-axis convention, tolerances, package bodies)
+const AOI_JOB_KEY = 'smtAoiJob';                    // localStorage: the id of the job this page last worked on
+const AOI_PREVIEW = { w: 960, h: 640 };             // the live picture cam_* are per pixel of (vision_session.PREVIEW_PX['top'])
+const AOI_QUICK_MS = 10000;                         // a request that only reads
+const AOI_CAPTURE_MS = 30000;                       // a picture: three fresh frames and the service's settle check
+const AOI_INSPECT_MS = 120000;                      // one inspection (the registration and the fits run in the service)
+const AOI_MOVE_MS = 30000;                          // the gantry must be reported on its target within this
+const AOI_DWELL_MS = 300;                           // after the counter is on the target: let the board and the camera quieten (the service still checks the frames agree)
+const AOI_SETTLE_RETRIES = 3;                       // a picture the service could not settle is asked for again this many times
+const AOI_SETTLE_WAIT_MS = 500;
+const AOI_MAX_INFLIGHT = 2;                         // inspections running in the service while the gantry goes on to the next part
+const AOI_NEIGHBOUR_MM = 12;                        // other parts this close are given to the service as neighbours (it keeps those that reach the crop)
+const AOI_RENDER_MS = 300;                          // a tour redraws its table at most this often
+const AOI_ROUTINES = new Set(['aoiScanRef', 'aoiScanPost']);
+const AOI = {
+  busy: false,        // a tour is running (set before its first await, cleared in its finally)
+  abort: false,       // ⏹ pressed: the tour ends after the part it is on
+  job: null,          // { id, sig }: the job this page works on
+  info: null,         // GET /aoi/jobs: the packages the service knows (body and default tolerance)
+  settings: null,     // what the operator typed: { axis0, pos, ang, pkg: Map(name -> { L, W, term, skip }) }, as text
+  parts: [],          // the parts as the page's job gives them now (aoiPrepare)
+  problems: [],       // why no part list could be made
+  pkgNames: [],       // the package names listed in the table of bodies
+  pics: {},           // key -> { ref: bool, post: bool }: which pictures the job holds
+  results: {},        // key -> the compact result of the current pictures
+  errors: {},         // key -> { text } or { answer }: why this part has no result
+  unreach: {},        // key -> true: the part's place is outside the soft limits
+  board: null,        // board.json of the job (the service's verdict document)
+  boardOutdated: false,
+  stale: [],
+  lastRender: 0,
+  renderTimer: null,
+};
+const AOI_NAME_FA = { ref: '① عکس مرجع از برد خالی', post: '② بازرسی بعد از چیدن' };
+const AOI_RUNNING_FA = 'بازرسی نوری (AOI) در حال اجراست و دوربین را خودش جابه‌جا می‌کند؛ این کار شروع نشد. اول ⏹ یا STOP را بزنید. هیچ فرمانی فرستاده نشد.';
+const AOI_PATH_RUNNING_FA = 'تست مسیر (دکمهٔ «شروع تست مسیر») یا یک قدم دستی آن در حال اجراست و دوربین را خودش جابه‌جا می‌کند؛ بازرسی شروع نشد. اول آن را متوقف کنید. هیچ فرمانی فرستاده نشد.';
+const AOI_PENDING_FA = 'یک حرکتِ «برو ببین» یا «بردن نوک نازل» هنوز تمام نشده است؛ صبر کنید. هیچ فرمانی فرستاده نشد.';
+const AOI_NO_SCALE_FA = 'مقیاس دوربین بالا هنوز اندازه‌گیری نشده است، و بازرسی بدون آن نمی‌داند هر پیکسل چند میلی‌متر است. رفع: در زبانهٔ «حرکت و سرعت» یک بار «🎯 رفتن دقیق روی نشانگر» را بزنید (یا کالیبراسیون دوربین بالا را در زبانهٔ کالیبراسیون اجرا کنید).';
+const AOI_ONLY_CHIPS_FA = 'این بازرسی فقط قطعه‌های دوپایه‌ای را می‌سنجد که بدنه‌شان مستطیل است (چیپ‌های ۰۲۰۱ تا ۱۲۰۶، یا بسته‌ای که بدنه‌اش را بدهید).';
+
+// What each judgement code means and what to do. The ids are aoi_core's (judge() and inspect_part()).
+const AOI_CODE_FA = {
+  ok: ['قطعه هست، سر جای برنامه‌ریزی‌شده است و زاویه و اندازه‌اش در حد است.', ''],
+  missing: ['قطعه‌ای دیده نشد: بعد از چیدن، این محل نسبت به عکس مرجع تغییری نکرده است.', 'برداشت یا گذاشتن این قطعه را ببینید (فیدر خالی، وکیوم، قطعهٔ افتاده).'],
+  wrong_part: ['چیزی روی این محل آمده ولی شبیه این بسته نیست.', 'با چشم ببینید: بستهٔ دیگر، قطعهٔ ایستاده یا لحیم؟ حلقهٔ فیدر درست است؟'],
+  weak_evidence: ['نشانهٔ کافی نیست که قطعه هست یا نه.', 'روی بردِ ساده و بی‌بافت، نور کم یا تغییر نور بین دو عکس پیش می‌آید؛ خودتان ببینید و چراغ بالا را در هر دو گام یکسان نگه دارید.'],
+  offset: ['قطعه بیشتر از حد مجاز از جای برنامه‌ریزی‌شده دور است.', 'آفست نازل، مارک‌های برد یا مبدأ برد را ببینید؛ اگر همهٔ قطعه‌ها همین‌طورند، علت در همان‌هاست.'],
+  offset_uncertain: ['از جای برنامه‌ریزی‌شده دور است ولی جایش آن‌قدر دقیق اندازه‌گیری نشد که قبول یا رد شود.', 'با چشم ببینید.'],
+  rotated: ['قطعه بیشتر از حد مجاز کج است.', 'جهت قطعه در فایل و چرخش R نازل را ببینید؛ اگر همه حدود ۹۰° کج‌اند، «جهت محور بلند» را ۹۰ بگذارید.'],
+  rotated_uncertain: ['زاویهٔ قطعه به اندازه‌ای دقیق اندازه‌گیری نشد که قبول یا رد شود.', 'با چشم ببینید.'],
+  size_mismatch: ['اندازهٔ دیده‌شده با این بسته نمی‌خواند (ایستاده، دوتایی یا بستهٔ دیگر).', 'با چشم ببینید و نام بسته را در جدول قطعه‌ها بررسی کنید.'],
+  size_undetermined: ['اندازهٔ قطعه به اندازه‌ای دقیق معلوم نشد که قبول یا رد شود.', 'با چشم ببینید.'],
+  shape_residual: ['شکل دیده‌شده کاملاً با مدل قطعه نمی‌خواند (لحیم، سایه یا چیز اضافه).', 'با چشم ببینید.'],
+  registration_failed: ['دو عکس روی هم نشستند: برد بین دو عکس بیش از حد جابه‌جا شده یا بافت کافی برای تطبیق ندارد.', 'اگر برد تکان خورده، کار تازه را بزنید و مرجع را دوباره از برد خالی بگیرید.'],
+  package_unsupported: ['بدنهٔ این بسته در بازرسی پشتیبانی نمی‌شود.', 'طول، عرض و طول پایه را بدهید یا قطعه را کنار بگذارید.'],
+  crop_too_small: ['تصویر برای این محل کوچک است (نزدیک لبهٔ تصویر یا بسته خیلی بزرگ).', ''],
+  bad_input: ['ورودی بازرسی خوانده نشد.', ''],
+};
+// The service's refusals that are AOI's own (detail.code), in Persian.
+const AOI_REFUSAL_FA = {
+  aoi_no_reference: 'برای این قطعه عکس مرجع گرفته نشده است.',
+  aoi_no_post: 'بعد از چیدن از این قطعه عکس گرفته نشده است.',
+  aoi_reference_locked: 'در این کار قبلاً عکس بعد از چیدن گرفته شده است؛ مرجع تازه فقط در کار تازه ممکن است.',
+  aoi_geometry_changed: 'مقیاس یا برش عکس با عکس مرجع فرق دارد (دوربین یا کالیبراسیون عوض شده). کار تازه را بزنید و مرجع را دوباره بگیرید.',
+  aoi_reference_camera: 'دوربین یا اندازهٔ تصویر با عکس مرجع فرق دارد. کار تازه را بزنید و مرجع را دوباره بگیرید.',
+  aoi_crop_exceeds_frame: 'برش لازم برای این قطعه از تصویر دوربین بزرگ‌تر است.',
+  aoi_store_corrupt: 'فایل عکس ذخیره‌شده خراب است (اثر انگشتش با ثبتش نمی‌خواند).',
+  aoi_scale: 'مقیاس دوربین قابل قبول نیست (اندازهٔ هر پیکسل بیرون از ۳ تا ۱۰۰ میکرومتر).',
+  aoi_duplicate_expected: 'یک قطعه دو بار در فهرست قطعه‌های مورد انتظار آمده است.',
+  aoi_nothing_expected: 'فهرست قطعه‌های مورد انتظار خالی است.',
+  package_unsupported: 'بدنهٔ این بسته در بازرسی پشتیبانی نمی‌شود.',
+};
+const AOI_CAPTURE_FATAL = new Set(['camera_offline', 'camera_stale', 'camera_changed', 'image_size_changed', 'pixel_format', 'camera_reconnected',
+  'vision_unavailable', 'internal_error', 'bad_json', 'method_not_allowed', 'origin_refused', 'not_available', 'session_busy']);
+const AOI_PART_CODES = new Set(['aoi_crop_exceeds_frame', 'package_unsupported']);
+
+// --- Small helpers --------------------------------------------------------------------------------------------------------
+const aoiSleep = ms => new Promise(r => setTimeout(r, ms));
+const aoiKeyOf = (ref, k) => `${ref}__${k}`;
+const aoiR4 = v => { const r = Math.round(Number(v) * 10000) / 10000; return r === 0 ? 0 : r; };
+function aoiPlain(html) { return String(html).replace(/<[^>]*>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&'); }
+function aoiOutEl() { return document.getElementById('aoiOut'); }
+// One line above the table: cls is ok, warn or bad.
+function aoiSay(text, cls) { aoiSayHtml(esc(text), cls); }
+function aoiSayHtml(html, cls) {
+  const out = aoiOutEl();
+  if (!out) return;
+  out.innerHTML = html;
+  out.className = 'note aoi-out' + (cls ? ' aoi-' + cls : '');
+}
+function aoiLog(text) { logAction('AOI: ' + text); }
+// A number the operator typed into a box: { empty: true } for nothing, { v } for a plain number, { bad: true } otherwise.
+function aoiNumber(text) {
+  const t = String(text === undefined || text === null ? '' : text).trim();
+  if (t === '') return { empty: true };
+  const p = fdhParse(t);
+  if (p === null) return { bad: true };
+  const v = Number(p);
+  return Number.isFinite(v) ? { v } : { bad: true };
+}
+function aoiFaMm(v, nd) { const s = vcalFa(v, nd); return s === null ? '—' : s; }
+function aoiUm(mm, nd = 0) { return vcalNum(mm) === null ? '—' : vcalFa(mm * 1000, nd); }
+
+// --- What the operator typed (kept in localStorage; every access is guarded: it can be empty or throw) ----------------------------
+function aoiLoadSettings() {
+  let raw = null;
+  try { raw = JSON.parse(localStorage.getItem(AOI_SETTINGS_KEY) || 'null'); } catch (e) { raw = null; }
+  const s = { axis0: '0', pos: '', ang: '', pkg: new Map() };
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const k of ['axis0', 'pos', 'ang']) if (typeof raw[k] === 'string' && raw[k].length <= 20) s[k] = raw[k];
+    if (Array.isArray(raw.pkg)) {
+      for (const e of raw.pkg.slice(0, 200)) {
+        if (!Array.isArray(e) || typeof e[0] !== 'string' || !e[1] || typeof e[1] !== 'object') continue;
+        const o = e[1];
+        const t = v => (typeof v === 'string' && v.length <= 20 ? v : '');
+        s.pkg.set(e[0].slice(0, 64), { L: t(o.L), W: t(o.W), term: t(o.term), skip: o.skip === true });
+      }
+    }
+  }
+  return s;
+}
+function aoiSaveSettings() {
+  const s = AOI.settings;
+  if (!s) return;
+  try { localStorage.setItem(AOI_SETTINGS_KEY, JSON.stringify({ axis0: s.axis0, pos: s.pos, ang: s.ang, pkg: Array.from(s.pkg.entries()) })); } catch (e) {}
+}
+function aoiEnsureSettings() { if (!AOI.settings) AOI.settings = aoiLoadSettings(); return AOI.settings; }
+// The three boxes under the card's title, from the settings (once, when the card is first shown).
+function aoiFillInputs() {
+  const s = aoiEnsureSettings();
+  const put = (id, v) => { const e = document.getElementById(id); if (e) e.value = v; };
+  put('aoiAxis0', s.axis0); put('aoiTolPos', s.pos); put('aoiTolAng', s.ang);
+}
+function aoiSettingChanged() {
+  const s = aoiEnsureSettings();
+  const get = id => { const e = document.getElementById(id); return e ? String(e.value === undefined || e.value === null ? '' : e.value).slice(0, 20) : ''; };
+  s.axis0 = get('aoiAxis0'); s.pos = get('aoiTolPos'); s.ang = get('aoiTolAng');
+  aoiSaveSettings();
+  aoiRefresh(false);
+}
+// The settings as numbers: { ok, problems, axis0, tol (or null), pkg: Map(name -> { skip } | { L, W, term }) }.
+function aoiConfig() {
+  const s = aoiEnsureSettings();
+  const problems = [];
+  let axis0 = 0;
+  const a = aoiNumber(s.axis0);
+  if (a.bad || (a.v !== undefined && (a.v < -360 || a.v > 360))) problems.push('«جهت محور بلند» باید عددی از ۳۶۰- تا ۳۶۰ باشد (۰ یا ۹۰).');
+  else if (a.v !== undefined) axis0 = a.v;
+  const tol = {};
+  for (const [txt, key, lo, hi, fa, unit] of [[s.pos, 'pos_mm', 0.005, 2, 'حد جا', 'mm'], [s.ang, 'ang_deg', 0.1, 45, 'حد زاویه', 'درجه']]) {
+    const n = aoiNumber(txt);
+    if (n.empty) continue;
+    if (n.bad || n.v < lo || n.v > hi) problems.push(`«${fa}» یا خالی باشد (حد خودکار هر بسته) یا عددی از ${faNum(lo).replace('.', '٫')} تا ${faNum(hi)} ${unit}.`);
+    else tol[key] = n.v;
+  }
+  const pkg = new Map();
+  for (const [name, o] of s.pkg) {
+    if (o.skip) { pkg.set(name, { skip: true }); continue; }
+    const L = aoiNumber(o.L), W = aoiNumber(o.W), T = aoiNumber(o.term);
+    if (L.empty && W.empty && T.empty) continue;
+    const okNum = n => !n.empty && !n.bad && n.v > 0 && n.v <= 100;
+    if (!okNum(L) || !okNum(W) || !okNum(T)) { problems.push(`بدنهٔ بستهٔ «${name}»: طول، عرض و طول پایه هر سه باید عدد مثبت (تا ۱۰۰ mm) باشند، یا هر سه خالی.`); continue; }
+    // the service's own test of a two-terminal chip (aoi_core.resolve_part)
+    if (!(L.v > W.v * 1.15 && 2 * T.v <= L.v * 0.9)) { problems.push(`بدنهٔ بستهٔ «${name}» یک چیپ دوپایه نیست: طول باید بیشتر از ۱٫۱۵ برابر عرض و دو پایه کمتر از ۰٫۹ طول باشند.`); continue; }
+    pkg.set(name, { L: L.v, W: W.v, term: T.v });
+  }
+  return { ok: problems.length === 0, problems, axis0, tol: Object.keys(tol).length ? tol : null, pkg };
+}
+function aoiPkgChanged(i) {
+  const name = AOI.pkgNames[i];
+  if (typeof name !== 'string') return;
+  const s = aoiEnsureSettings();
+  const get = id => { const e = document.getElementById(id); return e ? String(e.value === undefined || e.value === null ? '' : e.value).slice(0, 20) : ''; };
+  const sk = document.getElementById('aoiPkS' + i);
+  s.pkg.set(name, { L: get('aoiPkL' + i), W: get('aoiPkW' + i), term: get('aoiPkT' + i), skip: !!(sk && sk.checked) });
+  aoiSaveSettings();
+  aoiRefresh(false);
+}
+
+// --- The parts: the page's job, as the service wants them -------------------------------------------------------------------------
+// The body of a part: kind 'builtin' (the service knows the package), 'custom' (the operator gave L, W, term), 'skip' (the operator sets the
+// package aside) or 'none' (unknown, so not inspected, and a board with such a part is never accepted).
+function aoiDimsFor(pkg, cfg) {
+  const c = cfg.pkg.get(pkg);
+  if (c && c.skip) return { kind: 'skip' };
+  if (c && c.L !== undefined) return { kind: 'custom', L: c.L, W: c.W, term: c.term };
+  const b = AOI.info && AOI.info.packages && Object.prototype.hasOwnProperty.call(AOI.info.packages, pkg) ? AOI.info.packages[pkg] : null;
+  if (b && vcalNum(b.L) !== null && vcalNum(b.W) !== null && vcalNum(b.term) !== null) return { kind: 'builtin', L: b.L, W: b.W, term: b.term };
+  return { kind: 'none' };
+}
+// The ref the service stores a part under: its letters, digits and . _ + - ; anything else becomes _ (two parts that collide are a problem).
+function aoiRefOf(raw) { return String(raw === undefined || raw === null ? '' : raw).trim().replace(/[^A-Za-z0-9_.+-]/g, '_').slice(0, 48); }
+// Every part the job places on the top side, board by board in the job's order (the run plan's order), with its programmed place on the
+// machine, its machine angle and its body. Pure: reads the page's job and writes nothing but AOI.parts / AOI.problems / AOI.unreach.
+function aoiPrepare(cfg) {
+  const problems = [];
+  const parts = [];
+  const unreach = {};
+  const list = Array.isArray(components) ? components : [];
+  const top = list.filter(c => c && !c.skip && c.side !== 'bottom');
+  if (!boardOrigin) problems.push('مبدأ برد ثبت نشده است، پس جای قطعه‌ها روی دستگاه معلوم نیست.');
+  if (!top.length) problems.push(list.some(c => c && !c.skip) ? 'همهٔ قطعه‌ها روی لایهٔ پایین‌اند و بازرسی فقط لایهٔ بالا را می‌بیند.' : 'هیچ قطعه‌ای برای نصب وجود ندارد.');
+  const copies = placedCopies();
+  if (!copies.length) problems.push('همهٔ بردهای پنل کنار گذاشته شده‌اند.');
+  fidProblems().forEach(p => problems.push(p));
+  if (!problems.length) {
+    const seen = new Map();
+    const lim = machineState.limits || {};
+    const bad = [];
+    copies.forEach(k => top.forEach(c => {
+      const ref = aoiRefOf(c.ref);
+      const m = boardToMachine(c, k);
+      const rot = rplMachineAngle(c.rot, k);
+      const pkg = rplPackageName(c.pkg);
+      const key = aoiKeyOf(ref, k);
+      if (ref === '' || !Number.isFinite(m.x) || !Number.isFinite(m.y) || !Number.isFinite(rot) || pkg === '') { bad.push(String(c.ref || '؟')); return; }
+      if (seen.has(key)) { problems.push(`دو قطعه روی برد ${faNum(k + 1)} همان نام «${ref}» را پیدا می‌کنند (حرف‌های غیرمجاز به _ عوض می‌شوند): ${String(seen.get(key))} و ${String(c.ref)}.`); return; }
+      seen.set(key, c.ref);
+      const p = { key, ref, name: String(c.ref), k, pkg, x: rplR3(m.x), y: rplR3(m.y), rot, dims: aoiDimsFor(pkg, cfg), idx: parts.length };
+      if (lim.x_min_safe_mm !== undefined && (p.x < lim.x_min_safe_mm || p.x > lim.x_max_safe_mm || p.y < lim.y_min_safe_mm || p.y > lim.y_max_safe_mm)) unreach[key] = true;
+      parts.push(p);
+    }));
+    if (bad.length) problems.push(`${faNum(bad.length)} قطعه نام، جا، زاویه یا بسته‌ی قابل خواندن ندارد: ${bad.slice(0, 8).join(', ')}${bad.length > 8 ? ' …' : ''}`);
+  }
+  AOI.problems = problems;
+  AOI.parts = problems.length ? [] : parts;
+  AOI.unreach = problems.length ? {} : unreach;
+  return { ok: problems.length === 0, problems, parts: AOI.parts };
+}
+// The body of a part in a request.
+function aoiPartBody(p) {
+  const o = { ref: p.ref, k: p.k, pkg: p.pkg };
+  if (p.dims.kind === 'custom') { o.L = p.dims.L; o.W = p.dims.W; o.term = p.dims.term; }
+  return o;
+}
+const aoiInspectable = p => p.dims.kind === 'builtin' || p.dims.kind === 'custom';
+// The parts that must have passed for the board to be accepted: all but the ones the operator set aside.
+const aoiExpected = () => AOI.parts.filter(p => p.dims.kind !== 'skip').map(p => ({ ref: p.ref, k: p.k }));
+// The other parts near p, as the service wants them: their programmed places relative to p's, in machine mm, with the machine angle of
+// their long axis. A part whose body is unknown cannot be masked (the limit is stated in docs/AOI.md).
+function aoiNeighbours(p, axis0) {
+  const out = [];
+  for (const q of AOI.parts) {
+    if (q === p || !aoiInspectable(q)) continue;
+    const dx = q.x - p.x, dy = q.y - p.y;
+    if (Math.hypot(dx, dy) > AOI_NEIGHBOUR_MM) continue;
+    out.push({ x: rplR3(dx), y: rplR3(dy), ang: rplR3(q.rot + axis0), L: q.dims.L, W: q.dims.W });
+  }
+  return out;
+}
+// A short tour: nearest neighbour from the gantry's counter, then 2-opt until nothing improves (a permutation of the parts; it changes
+// the order only, never what is visited).
+function aoiOrder(list, start) {
+  const n = list.length;
+  if (n < 3) return list.slice();
+  const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  const left = list.slice();
+  const tour = [];
+  let cur = start;
+  while (left.length) {
+    let bi = 0, bd = Infinity;
+    for (let i = 0; i < left.length; i++) { const v = d(cur, left[i]); if (v < bd) { bd = v; bi = i; } }
+    cur = left.splice(bi, 1)[0];
+    tour.push(cur);
+  }
+  for (let pass = 0; pass < 30; pass++) {
+    let improved = false;
+    for (let i = 0; i < n - 2; i++) {
+      for (let j = i + 1; j < n - 1; j++) {
+        const a = i === 0 ? start : tour[i - 1];
+        const gain = d(a, tour[i]) + d(tour[j], tour[j + 1]) - d(a, tour[j]) - d(tour[i], tour[j + 1]);
+        if (gain > 1e-9) { tour.splice(i, j - i + 1, ...tour.slice(i, j + 1).reverse()); improved = true; }
+      }
+    }
+    if (!improved) break;
+  }
+  return tour;
+}
+function aoiTourLength(list, start) {
+  let L = 0, cur = start;
+  for (const p of list) { L += Math.hypot(p.x - cur.x, p.y - cur.y); cur = p; }
+  return L;
+}
+function aoiSig(parts) {
+  return runSha256(JSON.stringify(parts.map(p => [p.key, p.pkg, p.x, p.y, p.rot])));
+}
+
+// --- The camera service: scale, packages, the job ---------------------------------------------------------------------------------
+// J: pixels per machine mm of the camera's FULL frame. cam_* are preview pixels (AOI_PREVIEW) per +1 mm of gantry for a fixed mark, so the
+// full frame's J is -div x [[xx, yx], [xy, yy]], and div is the frame the service reports over the preview's height (it must agree with
+// the width too). Never a constant: a camera at another resolution gives another div.
+async function aoiScale() {
+  const g = machineState.gantry_cfg || {};
+  const m = [g.cam_xx, g.cam_yx, g.cam_xy, g.cam_yy].map(vcalNum);
+  if (m.some(v => v === null)) return { ok: false, html: esc(AOI_NO_SCALE_FA) };
+  const h = await vc('/health?cam=top', null, AOI_QUICK_MS);
+  if (!h.ok) return { ok: false, html: visionFa(h) };
+  const w = vcalNum(h.w), hh = vcalNum(h.h);
+  if (w === null || hh === null || w <= 0 || hh <= 0) return { ok: false, html: esc('سرویس دوربین اندازهٔ تصویر دوربین بالا را نگفت، پس مقیاس عکس معلوم نیست. هیچ حرکتی شروع نشد.') };
+  const div = hh / AOI_PREVIEW.h;
+  if (Math.abs(w / AOI_PREVIEW.w - div) > 1e-6) return { ok: false, html: esc(`نسبت تصویر کامل دوربین (${faNum(w)}×${faNum(hh)}) با تصویر زندهٔ صفحه (${faNum(AOI_PREVIEW.w)}×${faNum(AOI_PREVIEW.h)}) یکی نیست، پس مقیاس دوربین به عکس کامل برگردانده نمی‌شود. هیچ حرکتی شروع نشد.`) };
+  const J = [[-div * m[0], -div * m[1]], [-div * m[2], -div * m[3]]];
+  const det = J[0][0] * J[1][1] - J[0][1] * J[1][0];
+  if (!Number.isFinite(det) || det === 0) return { ok: false, html: esc('ماتریس مقیاس دوربین بالا وارون‌پذیر نیست. کالیبراسیون دوربین را دوباره اجرا کنید. هیچ حرکتی شروع نشد.') };
+  return { ok: true, J, div, w, h: hh };
+}
+async function aoiEnsureInfo() {
+  if (AOI.info) return { ok: true };
+  const a = await vc('/aoi/jobs', null, AOI_QUICK_MS);
+  if (!a.ok) return { ok: false, html: aoiRefusalHtml(a) };
+  if (!a.packages || typeof a.packages !== 'object') return { ok: false, html: esc('سرویس دوربین فهرست بسته‌ها را نفرستاد؛ نسخهٔ سرویس دوربین و صفحه یکی نیست.') };
+  AOI.info = a;
+  return { ok: true };
+}
+// The Persian line (HTML) for a refusal of the camera service: AOI's own code first, then the vision card's text for the reason.
+function aoiRefusalHtml(a) {
+  const code = a && a.detail && typeof a.detail === 'object' ? a.detail.code : null;
+  if (typeof code === 'string' && Object.prototype.hasOwnProperty.call(AOI_REFUSAL_FA, code)) return esc(AOI_REFUSAL_FA[code]);
+  return visionFa(a);
+}
+function aoiNewJobId() {
+  const t = new Date(Date.now()).toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  const r = Math.floor(Math.random() * 0x10000).toString(16).padStart(4, '0');
+  return `aoi-${t}-${r}`;
+}
+function aoiRememberJob() { try { if (AOI.job) localStorage.setItem(AOI_JOB_KEY, AOI.job.id); else localStorage.removeItem(AOI_JOB_KEY); } catch (e) {} }
+function aoiStoredJobId() { try { const v = localStorage.getItem(AOI_JOB_KEY); return typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : null; } catch (e) { return null; } }
+// What the job holds on the service now: the pictures, the current result of each part, the board's verdict. false when the job is gone.
+async function aoiLoadJob(id) {
+  const g = await vc('/aoi/job?job=' + encodeURIComponent(id), null, AOI_QUICK_MS);
+  if (!g.ok) return { ok: false, answer: g };
+  const pics = {};
+  const src = g.pictures && typeof g.pictures === 'object' ? g.pictures : {};
+  for (const key of Object.keys(src)) pics[key] = { ref: !!(src[key] && src[key].ref), post: !!(src[key] && src[key].post) };
+  const results = {};
+  for (const r of Array.isArray(g.results) ? g.results : []) if (r && typeof r.ref === 'string' && Number.isInteger(r.k)) results[aoiKeyOf(r.ref, r.k)] = r;
+  AOI.pics = pics;
+  AOI.results = results;
+  // a part the service now holds a current result for has no error any more; one it holds none for keeps what this page learned about it
+  for (const key of Object.keys(results)) delete AOI.errors[key];
+  AOI.stale = Array.isArray(g.stale) ? g.stale : [];
+  AOI.board = g.board && typeof g.board === 'object' ? g.board : null;
+  // a verdict older than any picture or result of the job is not about what the job holds now
+  const bt = AOI.board ? vcalNum(AOI.board.t) : null;
+  let newest = 0;
+  for (const key of Object.keys(src)) for (const w of ['ref', 'post']) { const t = src[key] && src[key][w] ? vcalNum(src[key][w].t) : null; if (t !== null && t > newest) newest = t; }
+  for (const key of Object.keys(results)) { const t = vcalNum(results[key].t); if (t !== null && t > newest) newest = t; }
+  AOI.boardOutdated = !!AOI.board && (bt === null || newest > bt);
+  return { ok: true };
+}
+// Read the card's state from the camera service (the packages, and the job this page last worked on). Not while a tour runs.
+async function aoiReload() {
+  if (AOI.busy) return;
+  aoiFillInputsOnce();
+  const info = await aoiEnsureInfo();
+  if (!info.ok) { aoiSayHtml(info.html, 'warn'); aoiRefresh(false); return; }
+  const id = AOI.job ? AOI.job.id : aoiStoredJobId();
+  if (id) {
+    const r = await aoiLoadJob(id);
+    if (r.ok) { if (!AOI.job) AOI.job = { id, sig: null }; }
+    else if (r.answer.reason === 'not_found') { AOI.job = null; AOI.pics = {}; AOI.results = {}; AOI.errors = {}; AOI.board = null; AOI.stale = []; aoiRememberJob(); }
+    else aoiSayHtml(aoiRefusalHtml(r.answer), 'warn');
+  }
+  aoiRefresh(true);
+}
+let aoiInputsFilled = false;
+function aoiFillInputsOnce() { if (!aoiInputsFilled) { aoiInputsFilled = true; aoiFillInputs(); } }
+// The runner tab was opened.
+function aoiShown() { aoiFillInputsOnce(); aoiReload(); }
+function aoiNewJob() {
+  if (AOI.busy) { aoiSay(AOI_RUNNING_FA, 'warn'); return; }
+  AOI.job = null; AOI.pics = {}; AOI.results = {}; AOI.errors = {}; AOI.board = null; AOI.boardOutdated = false; AOI.stale = [];
+  aoiRememberJob();
+  aoiSay('کار تازه آماده است: «① عکس مرجع از برد خالی» یک کار تازه می‌سازد. عکس‌ها و نتیجه‌های کار قبلی روی سرویس دوربین می‌مانند (تا شش کار آخر).', '');
+  aoiRefresh(false);
+}
+
+// --- Moving the camera and taking a picture ---------------------------------------------------------------------------------------
+// Why the tour must not go on: a STOP, a disarm, and (only when `soft`, at the top of each part) the operator's ⏹. ⏹ is «after this part»: the
+// part the camera is on gets its picture; only STOP and a disarm cut a part short.
+function aoiHalted(stops0, soft) {
+  if (stoppedSince(stops0)) return { cause: 'stop' };
+  if (machineState && machineState.armed === false) return { cause: 'disarmed' };
+  if (soft && AOI.abort) return { cause: 'abort' };
+  return null;
+}
+// The camera to p's programmed place, and the wait until the status says the gantry is idle AND the counter is on it (never the first idle
+// alone: an axis can read idle before its move has begun). { ok, status, offset } or { ok: false, why, fatal }. Only a place outside the soft
+// limits is per part; anything else (a refusal, a silent server, STOP, a timeout) ends the tour.
+async function aoiGoTo(p, stops0) {
+  const lim = machineState.limits || {};
+  if (lim.x_min_safe_mm !== undefined && (p.x < lim.x_min_safe_mm || p.x > lim.x_max_safe_mm || p.y < lim.y_min_safe_mm || p.y > lim.y_max_safe_mm)) return { ok: false, why: 'limits' };
+  const d = await api(`/api/moveto?x=${p.x.toFixed(3)}&y=${p.y.toFixed(3)}`);
+  let h = aoiHalted(stops0);
+  if (h) return { ok: false, fatal: true, why: h.cause };
+  if (!d || typeof d !== 'object' || typeof d.armed !== 'boolean') return { ok: false, fatal: true, why: 'silent' };
+  if (d.error) return { ok: false, fatal: true, why: 'refused', error: d.error, code: d.code || null };
+  const s = await waitUntilStopped(AOI_MOVE_MS, 100, { since: stops0, settled: st => st.moving === false && fdhOnPoint(st, p.x, p.y) });
+  if (!s) { h = aoiHalted(stops0); return { ok: false, fatal: true, why: h ? h.cause : 'timeout' }; }
+  await aoiSleep(AOI_DWELL_MS);
+  h = aoiHalted(stops0);
+  if (h) return { ok: false, fatal: true, why: h.cause };
+  return { ok: true, status: s, offset: [aoiR4(s.x - p.x), aoiR4(s.y - p.y)] };
+}
+// A picture of p's site, asked again when the service could not settle it (the board or the camera was still moving).
+async function aoiCapture(job, role, p, sc, mv, stops0) {
+  const body = { job, role, part: aoiPartBody(p), cam: { J_px_per_mm: sc.J }, target_mm: [p.x, p.y], cam_offset_mm: mv.offset };
+  let a = null;
+  for (let i = 0; i <= AOI_SETTLE_RETRIES; i++) {
+    a = await vcPost('/aoi/capture', body, AOI_CAPTURE_MS);
+    if (a.ok || a.reason !== 'not_settled') return a;
+    if (aoiHalted(stops0)) return a;
+    await aoiSleep(AOI_SETTLE_WAIT_MS);
+  }
+  return a;
+}
+// A refusal of a capture: 'fatal' ends the tour (the same answer is coming for every part), 'part' marks this part and goes on.
+function aoiFate(a) {
+  const code = a && a.detail && typeof a.detail === 'object' ? a.detail.code : null;
+  if (a.reason === 'not_settled') return 'part';
+  if (a.reason === 'not_found') return code === 'aoi_no_reference' ? 'part' : 'fatal';
+  if (a.reason === 'bad_request') return AOI_PART_CODES.has(code) ? 'part' : 'fatal';
+  return 'fatal';
+}
+function aoiCompact(p, a) {
+  const r = a.result || {};
+  const off = r.offset_mm || null, ang = r.angle || null, sz = r.size || null;
+  return { ref: p.ref, k: p.k, t: Date.now() / 1000, verdict: a.verdict, code: a.code, present: r.present,
+    offset_mm: off ? { x: off.x, y: off.y, r: off.r, sigma: off.sigma } : null,
+    angle: ang ? { error_deg: ang.error_deg, sigma_deg: ang.sigma_deg } : null,
+    size: sz ? { len_mm: sz.len_mm, wid_mm: sz.wid_mm } : null,
+    evidence: a.evidence || null, notes: r.notes || null, evidence_error: a.evidence_error || null };
+}
+// Judge one part on its two stored pictures. Never throws; the row is updated either way.
+async function aoiInspectOne(job, p, cfg, offset) {
+  const part = Object.assign(aoiPartBody(p), { rot_deg: p.rot, axis0_deg: cfg.axis0 });
+  const body = { job, part, neighbours: aoiNeighbours(p, cfg.axis0) };
+  if (cfg.tol) body.tol = cfg.tol;
+  if (offset) body.cam_offset_mm = offset;
+  const a = await vcPost('/aoi/inspect', body, AOI_INSPECT_MS);
+  if (a.ok && typeof a.verdict === 'string') { AOI.results[p.key] = aoiCompact(p, a); delete AOI.errors[p.key]; }
+  else { delete AOI.results[p.key]; AOI.errors[p.key] = { answer: a }; }
+  AOI.boardOutdated = !!AOI.board;
+  aoiRenderSoon();
+  return a;
+}
+
+// --- The tour -------------------------------------------------------------------------------------------------------------------
+const AOI_HALT_FA = {
+  stop: '⏹ STOP (یا خروج از ARM) زده شد؛ بازرسی همین‌جا ایستاد و فرمان دیگری فرستاده نشد.',
+  disarmed: '⛔ دستگاه وسط بازرسی از ARM خارج شد؛ بازرسی همین‌جا ایستاد.',
+  abort: '⏹ بازرسی با «لغو بعد از این قطعه» تمام شد.',
+  timeout: `⛔ گانتری در ${faNum(AOI_MOVE_MS / 1000)} ثانیه روی جای قطعه نایستاد یا وضعیتش نرسید؛ بازرسی همین‌جا ایستاد. رفع: دستگاه را ببینید؛ اگر هنوز حرکت می‌کند STOP بزنید.`,
+  silent: '⛔ سرور دستگاه به فرمان حرکت جواب نداد یا جوابش خوانده نشد؛ معلوم نیست فرمان رفته یا نه، پس بازرسی همین‌جا ایستاد. رفع: وضعیت گانتری را ببینید؛ اگر حرکت می‌کند STOP بزنید.',
+};
+function aoiHaltText(h, p) {
+  const where = p ? ` (قطعهٔ ${copyTag(p.k)}${p.name})` : '';
+  if (h.why === 'refused') return `⛔ سرور حرکت دوربین را نپذیرفت${where}: ${translateRefusal(h.error, h.code)} بازرسی همین‌جا ایستاد و فرمان دیگری فرستاده نشد.`;
+  const t = AOI_HALT_FA[h.why];
+  return t ? t.replace(/^(\S+)/, `$1${where}`) : `بازرسی ایستاد (${h.why}).`;
+}
+function aoiProgress(role, i, n, p) {
+  aoiSay(`${AOI_NAME_FA[role]}: قطعهٔ ${faNum(i)} از ${faNum(n)} (${copyTag(p.k)}${p.name}). برای ایستادن ⏹ یا STOP را بزنید.`, '');
+}
+function aoiConfirmText(role, work, skippedLines, zline) {
+  const first = role === 'ref'
+    ? `${AOI_NAME_FA.ref}\nدوربین بالا به ترتیب روی جای ${faNum(work.length)} قطعه می‌رود و از هر جا یک عکس مرجع می‌گیرد.\n⚠ روی جای قطعه‌ها نباید هیچ قطعه‌ای باشد: برد خالی، بسته‌شده و در همان جایی که قطعه‌ها رویش چیده می‌شوند.`
+    : `${AOI_NAME_FA.post}\nدوربین بالا دوباره به ترتیب روی جای ${faNum(work.length)} قطعه می‌رود و از هر جا عکس می‌گیرد، و سرویس دوربین هر قطعه را با عکس مرجعش می‌سنجد.\n⚠ برد باید همان بردِ مرجع باشد، تکان‌نخورده و چیدنش تمام شده.`;
+  return `${first}\n${skippedLines.length ? '\n' + skippedLines.join('\n') + '\n' : ''}\nچراغ بالا روشن می‌شود و باید تا آخر همین‌طور بماند. هیچ نازلی پایین نمی‌آید و چیزی در فایل‌های دستگاه نوشته نمی‌شود.\n${zline}\n\nنازل‌ها باید بالا باشند و دست روی E-Stop. ادامه؟`;
+}
+async function aoiScanRef() { return pageMotion('aoiScanRef', () => aoiScanRefRun()); }
+async function aoiScanRefRun() { return aoiTour('ref'); }
+async function aoiScanPost() { return pageMotion('aoiScanPost', () => aoiScanPostRun()); }
+async function aoiScanPostRun() { return aoiTour('post'); }
+function aoiAbortTour() {
+  if (!AOI.busy) { aoiSay('بازرسی در حال اجرا نیست.', ''); return; }
+  AOI.abort = true;
+  aoiSay('لغو ثبت شد: بازرسی بعد از قطعه‌ای که الان رویش است می‌ایستد.', 'warn');
+}
+
+async function aoiTour(role) {
+  if (AOI.busy) { aoiSay(AOI_RUNNING_FA, 'warn'); showToast(AOI_RUNNING_FA); return false; }
+  if (autoRunning || stepBusy || handStep) { aoiSay(AOI_PATH_RUNNING_FA, 'bad'); showToast(AOI_PATH_RUNNING_FA); return false; }
+  if (FDH.visiting || TIPGO.busy) { aoiSay(AOI_PENDING_FA, 'warn'); return false; }
+  const others = pageMotionCodes().filter(c => !AOI_ROUTINES.has(c));
+  if (others.length) {
+    const t = `این کار ماشین را هم حرکت می‌دهد و الان ${others.map(c => PAGE_MOTION_FA[c] || c).join('، ')} در جریان است؛ بازرسی شروع نشد. صبر کنید تا تمام شود. هیچ فرمانی فرستاده نشد.`;
+    aoiSay(t, 'warn'); showToast(t); return false;
+  }
+  AOI.busy = true;
+  AOI.abort = false;
+  const stops0 = stopCount;
+  aoiBusyUi();
+  try {
+    return await aoiTourBody(role, stops0);
+  } finally {
+    AOI.busy = false;
+    AOI.abort = false;
+    aoiBusyUi();
+    aoiRefresh(false);
+  }
+}
+async function aoiTourBody(role, stops0) {
+  const isRef = role === 'ref';
+  if (!machineState.armed) { aoiSay('دستگاه ARM نیست؛ بازرسی شروع نشد. هیچ فرمانی فرستاده نشد.', 'bad'); return false; }
+  if (!machineState.datum_set) { aoiSay('اول «⟲ ریست» را بزنید تا گانتری Home شود؛ بازرسی شروع نشد. هیچ فرمانی فرستاده نشد.', 'bad'); return false; }
+  const cfg = aoiConfig();
+  if (!cfg.ok) { aoiSay(cfg.problems.join('\n') + '\nبازرسی شروع نشد. هیچ فرمانی فرستاده نشد.', 'bad'); return false; }
+  const info = await aoiEnsureInfo();
+  if (!info.ok) { aoiSayHtml(info.html + '<br>' + esc('بازرسی شروع نشد. هیچ فرمانی فرستاده نشد.'), 'bad'); return false; }
+  const prep = aoiPrepare(cfg);
+  if (!prep.ok) { aoiSay(prep.problems.join('\n') + '\nبازرسی شروع نشد. هیچ فرمانی فرستاده نشد.', 'bad'); aoiRefresh(false); return false; }
+  if (stoppedSince(stops0)) { aoiSay(AOI_HALT_FA.stop, 'warn'); return false; }
+  const zb = vcalZBeliefs();
+  if (zb.down.length) {
+    aoiSay(`طبق فرمان‌ها نازل ${zb.down.map(o => faNum(o.n)).join('، ')} پایین است و دوربین بالای قطعه‌ها می‌گردد؛ بازرسی شروع نشد. اول با «▲ بالا» نازل را ببرید بالا. هیچ فرمانی فرستاده نشد.`, 'bad');
+    return false;
+  }
+  const sc = await aoiScale();
+  if (!sc.ok) { aoiSayHtml(sc.html + '<br>' + esc('بازرسی شروع نشد. هیچ فرمانی فرستاده نشد.'), 'bad'); return false; }
+  if (stoppedSince(stops0)) { aoiSay(AOI_HALT_FA.stop, 'warn'); return false; }
+
+  // Which job, and which parts.
+  const sig = aoiSig(AOI.parts);
+  let job;
+  let resumed = false;
+  const inspectable = AOI.parts.filter(aoiInspectable);
+  if (isRef) {
+    const j = AOI.job;
+    const hasPost = Object.keys(AOI.pics).some(k => AOI.pics[k].post);
+    const nRef = inspectable.filter(p => AOI.pics[p.key] && AOI.pics[p.key].ref).length;
+    resumed = !!(j && j.sig === sig && !hasPost && nRef > 0 && nRef < inspectable.length);
+    job = resumed ? j : { id: aoiNewJobId(), sig };
+  } else {
+    if (!AOI.job) {
+      const id = aoiStoredJobId();
+      if (id) { const r = await aoiLoadJob(id); if (r.ok) AOI.job = { id, sig: null }; }
+    } else {
+      const r = await aoiLoadJob(AOI.job.id);
+      if (!r.ok) { aoiSayHtml(aoiRefusalHtml(r.answer) + '<br>' + esc('بازرسی شروع نشد. هیچ فرمانی فرستاده نشد.'), 'bad'); return false; }
+    }
+    if (!AOI.job) { aoiSay('هنوز کاری با عکس مرجع نیست. اول «① عکس مرجع از برد خالی» را روی بردِ خالی بزنید. هیچ فرمانی فرستاده نشد.', 'bad'); return false; }
+    job = AOI.job;
+  }
+  const withRef = p => !!(AOI.pics[p.key] && AOI.pics[p.key].ref);
+  const reach = p => !AOI.unreach[p.key];
+  let work = inspectable.filter(reach);
+  if (isRef && resumed) work = work.filter(p => !withRef(p));
+  if (!isRef) work = work.filter(withRef);
+  const lines = [];
+  const unreachN = AOI.parts.filter(p => AOI.unreach[p.key]).length;
+  if (unreachN) lines.push(`⚠ ${faNum(unreachN)} قطعه جایشان بیرون از حدهای نرم گانتری است و عکس گرفته نمی‌شود (در حکم برد «بازرسی‌نشده» می‌مانند).`);
+  const noBody = AOI.parts.filter(p => p.dims.kind === 'none').length;
+  if (noBody) lines.push(`⚠ ${faNum(noBody)} قطعه بدنهٔ شناخته‌شده ندارند و بازرسی نمی‌شوند؛ برد با آن‌ها هرگز «قابل قبول» نمی‌شود، مگر بدنه‌شان را بدهید یا آن بسته را کنار بگذارید.`);
+  const setAside = AOI.parts.filter(p => p.dims.kind === 'skip').length;
+  if (setAside) lines.push(`${faNum(setAside)} قطعه را شما کنار گذاشته‌اید و بازرسی نمی‌شوند.`);
+  if (!isRef) {
+    const noRef = inspectable.filter(p => reach(p) && !withRef(p)).length;
+    if (noRef) lines.push(`⚠ ${faNum(noRef)} قطعه عکس مرجع ندارند و بازرسی نمی‌شوند.`);
+  }
+  if (resumed) lines.push(`ادامهٔ همان کار (${faNum(inspectable.filter(withRef).length)} مرجع از قبل هست).`);
+  if (!work.length) { aoiSay(isRef ? 'هیچ قطعه‌ای برای گرفتن مرجع نمانده است (همه مرجع دارند، یا بدنه یا جایشان مشکل دارد).' : 'هیچ قطعه‌ای نمانده که هم مرجع داشته باشد، هم بدنه‌اش معلوم و جایش در حد باشد. هیچ فرمانی فرستاده نشد.', 'bad'); return false; }
+  const zline = zb.homed ? 'طبق فرمان‌ها هیچ نازلی پایین نیست.' : aoiPlain(vcalZBeliefHtml(zb));
+  if (!confirm(aoiConfirmText(role, work, lines, zline))) { aoiSay('بازرسی شروع نشد: تأیید نکردید. هیچ حرکتی انجام نشد.', 'warn'); return false; }
+  if (stoppedSince(stops0)) { aoiSay(AOI_HALT_FA.stop, 'warn'); return false; }
+
+  // The lamp is the one thing besides the camera that the tour commands.
+  if (!(machineState.lights || {}).upper) {
+    const l = await api('/api/camera/light?cam=upper&state=1');
+    if (stoppedSince(stops0)) { aoiSay(AOI_HALT_FA.stop, 'warn'); return false; }
+    if (!l || typeof l !== 'object' || typeof l.armed !== 'boolean' || l.error) { aoiSay('چراغ بالا روشن نشد' + (l && l.error ? ': ' + translateRefusal(l.error, l.code) : ' (جواب سرور خوانده نشد)') + '. بازرسی شروع نشد.', 'bad'); return false; }
+  }
+
+  if (isRef) {
+    AOI.job = job;
+    if (!resumed) { AOI.pics = {}; AOI.results = {}; AOI.errors = {}; AOI.board = null; AOI.boardOutdated = false; AOI.stale = []; }
+    aoiRememberJob();
+  }
+  aoiLog(`${AOI_NAME_FA[role]}: شروع (${faNum(work.length)} قطعه، کار ${job.id}).`);
+  const order = aoiOrder(work, { x: Number.isFinite(machineState.x) ? machineState.x : 0, y: Number.isFinite(machineState.y) ? machineState.y : 0 });
+  const inflight = [];
+  const problems = [];
+  let ended = null;
+  let taken = 0;
+  for (let i = 0; i < order.length; i++) {
+    const p = order[i];
+    const h = aoiHalted(stops0, true);
+    if (h) { ended = { why: h.cause, p: h.cause === 'abort' ? null : p }; break; }
+    aoiProgress(role, i + 1, order.length, p);
+    const mv = await aoiGoTo(p, stops0);
+    if (!mv.ok) {
+      if (mv.fatal) { ended = Object.assign({ p }, mv); break; }
+      AOI.errors[p.key] = { text: 'جای قطعه بیرون از حدهای نرم گانتری است؛ دوربین نرفت.' };
+      problems.push(p);
+      continue;
+    }
+    const a = await aoiCapture(job.id, role, p, sc, mv, stops0);
+    if (!a.ok) {
+      if (aoiHalted(stops0)) { ended = { why: aoiHalted(stops0).cause, p }; break; }
+      if (aoiFate(a) === 'fatal') { ended = { why: 'camera', answer: a, p }; break; }
+      AOI.errors[p.key] = { answer: a };
+      problems.push(p);
+      continue;
+    }
+    taken++;
+    delete AOI.errors[p.key];
+    delete AOI.results[p.key];
+    AOI.pics[p.key] = Object.assign({}, AOI.pics[p.key], { [role]: true });
+    if (isRef) AOI.pics[p.key].post = !!(AOI.pics[p.key] && AOI.pics[p.key].post);
+    if (!isRef) {
+      inflight.push(aoiInspectOne(job.id, p, cfg, null));
+      while (inflight.length >= AOI_MAX_INFLIGHT) await inflight.shift();
+    }
+    aoiRenderSoon();
+  }
+  await Promise.all(inflight);
+
+  // Say how it ended.
+  let text, cls;
+  if (ended) {
+    cls = 'bad';
+    text = ended.why === 'camera' ? aoiPlain(aoiRefusalHtml(ended.answer)) + `\nبازرسی همین‌جا ایستاد${ended.p ? ` (قطعهٔ ${copyTag(ended.p.k)}${ended.p.name})` : ''}.` : aoiHaltText(ended, ended.p);
+    if (ended.why === 'abort' || ended.why === 'stop') cls = 'warn';
+    text += `\n${faNum(taken)} از ${faNum(order.length)} قطعه عکس گرفته شد.` + (isRef ? ' می‌توانید همین کار را ادامه دهید («① …» دوباره).' : '');
+  } else {
+    cls = problems.length ? 'warn' : 'ok';
+    text = `${AOI_NAME_FA[role]} تمام شد: از ${faNum(order.length)} قطعه ${faNum(taken)} عکس گرفته شد` + (problems.length ? `؛ ${faNum(problems.length)} قطعه مشکل داشت (در جدول ستون «وضعیت»).` : '.');
+  }
+  aoiLog(text.split('\n')[0]);
+  if (!ended && !isRef) {
+    aoiSay(text + '\nحکم برد حساب می‌شود…', cls);
+    await aoiBoardNow(true);
+    if (aoiOutEl() && cls === 'ok') aoiSay(text, 'ok');
+  } else {
+    aoiSay(text, cls);
+  }
+  return !ended;
+}
+
+// --- The board's verdict, and judging again -----------------------------------------------------------------------------------
+// The verdict from what the service stored (not from what this page remembers). quiet: the caller says the rest.
+async function aoiBoardNow(quiet) {
+  if (!AOI.job) { aoiSay('کاری برای حکم دادن نیست؛ اول مرجع و بعد بازرسی را انجام دهید.', 'warn'); return false; }
+  if (!AOI.parts.length) { const c = aoiConfig(); aoiPrepare(c); }
+  if (!AOI.parts.length) { aoiSay(AOI.problems.join('\n') || 'فهرست قطعه‌ها ساخته نشد.', 'bad'); return false; }
+  const expected = aoiExpected();
+  if (!expected.length) { aoiSay('همهٔ قطعه‌ها را کنار گذاشته‌اید، پس چیزی برای حکم دادن نیست.', 'bad'); return false; }
+  const a = await vcPost('/aoi/board', { job: AOI.job.id, expected }, AOI_QUICK_MS);
+  if (!a.ok) { aoiSayHtml(aoiRefusalHtml(a), 'bad'); return false; }
+  const g = await aoiLoadJob(AOI.job.id);
+  if (!g.ok) { aoiSayHtml(aoiRefusalHtml(g.answer), 'warn'); return false; }
+  AOI.boardOutdated = false;
+  aoiRefresh(false);
+  if (!quiet) aoiSay('حکم برد از نتیجه‌های ذخیره‌شدهٔ همین کار حساب شد.', 'ok');
+  return true;
+}
+// Judge every part that has both pictures again, with the settings as they are now (another long-axis convention, other tolerances). The
+// pictures are the stored ones and the camera offset is the one stored with each: no motion, no new picture, no ARM needed.
+async function aoiRejudge() {
+  if (AOI.busy) { aoiSay(AOI_RUNNING_FA, 'warn'); return false; }
+  AOI.busy = true;
+  aoiBusyUi();
+  try {
+    const cfg = aoiConfig();
+    if (!cfg.ok) { aoiSay(cfg.problems.join('\n'), 'bad'); return false; }
+    const info = await aoiEnsureInfo();
+    if (!info.ok) { aoiSayHtml(info.html, 'bad'); return false; }
+    const prep = aoiPrepare(cfg);
+    if (!prep.ok) { aoiSay(prep.problems.join('\n'), 'bad'); return false; }
+    if (!AOI.job) { aoiSay('کاری برای قضاوت دوباره نیست.', 'warn'); return false; }
+    const g = await aoiLoadJob(AOI.job.id);
+    if (!g.ok) { aoiSayHtml(aoiRefusalHtml(g.answer), 'bad'); return false; }
+    const work = AOI.parts.filter(p => aoiInspectable(p) && AOI.pics[p.key] && AOI.pics[p.key].ref && AOI.pics[p.key].post);
+    if (!work.length) { aoiSay('هیچ قطعه‌ای هم عکس مرجع و هم عکس بعد از چیدن ندارد.', 'warn'); return false; }
+    const inflight = [];
+    let n = 0;
+    for (const p of work) {
+      n++;
+      aoiSay(`قضاوت دوباره: قطعهٔ ${faNum(n)} از ${faNum(work.length)} (${copyTag(p.k)}${p.name}).`, '');
+      inflight.push(aoiInspectOne(AOI.job.id, p, cfg, null));
+      while (inflight.length >= AOI_MAX_INFLIGHT) await inflight.shift();
+    }
+    await Promise.all(inflight);
+    await aoiBoardNow(true);
+    aoiSay(`${faNum(work.length)} قطعه دوباره قضاوت شد و حکم برد تازه شد. هیچ عکس تازه‌ای گرفته نشد و چیزی حرکت نکرد.`, 'ok');
+    return true;
+  } finally {
+    AOI.busy = false;
+    aoiBusyUi();
+    aoiRefresh(false);
+  }
+}
+
+// --- Drawing --------------------------------------------------------------------------------------------------------------------
+function aoiBusyUi() {
+  const card = document.getElementById('aoiCard');
+  if (card) card.setAttribute('aria-busy', AOI.busy ? 'true' : 'false');
+}
+// Recompute the part list from the page's job and draw. keepTable: false redraws the bodies table too.
+function aoiRefresh(full) {
+  const cfg = aoiConfig();
+  if (!AOI.busy) {
+    if (AOI.info || cfg.ok) aoiPrepare(cfg.ok ? cfg : { pkg: new Map(), ok: true });
+  }
+  aoiRender(full !== false);
+}
+function aoiRenderSoon() {
+  const now = Date.now();
+  if (now - AOI.lastRender >= AOI_RENDER_MS) { aoiRender(false); return; }
+  if (AOI.renderTimer === null) AOI.renderTimer = setTimeout(() => { AOI.renderTimer = null; aoiRender(false); }, AOI_RENDER_MS);
+}
+const AOI_RANK = { fail: 0, unknown: 1, err: 2, warn: 3, pending: 4, pass: 5, skip: 6 };
+// One part's row model: { rank, cls, state (Persian), why (Persian), res }.
+function aoiRowModel(p) {
+  const key = p.key, pic = AOI.pics[key] || {}, res = AOI.results[key], err = AOI.errors[key];
+  if (p.dims.kind === 'skip') return { rank: 'skip', cls: 'dim', state: 'کنار گذاشته شد', why: `بستهٔ «${p.pkg}» را شما از بازرسی کنار گذاشته‌اید.` };
+  if (p.dims.kind === 'none') return { rank: 'warn', cls: 'warn', state: 'بدنه نامعلوم', why: `بستهٔ «${p.pkg}» را سرویس نمی‌شناسد. ${AOI_ONLY_CHIPS_FA}` };
+  if (AOI.unreach[key]) return { rank: 'warn', cls: 'warn', state: 'بیرون از حد حرکت', why: 'جای این قطعه بیرون از حدهای نرم گانتری است، پس دوربین نمی‌رود.' };
+  if (err) return { rank: 'err', cls: 'warn', state: 'بازرسی نشد', why: err.text || aoiPlain(aoiRefusalHtml(err.answer)) };
+  if (res) {
+    const v = res.verdict;
+    const c = Object.prototype.hasOwnProperty.call(AOI_CODE_FA, res.code) ? AOI_CODE_FA[res.code] : [String(res.code), ''];
+    const why = c[0] + (c[1] ? ' ' + c[1] : '');
+    if (v === 'pass') return { rank: 'pass', cls: 'ok', state: 'درست', why, res };
+    if (v === 'fail') return { rank: 'fail', cls: 'bad', state: 'ناموفق', why, res };
+    return { rank: 'unknown', cls: 'warn', state: 'نامعلوم', why, res };
+  }
+  if (pic.post) return { rank: 'pending', cls: 'warn', state: 'عکس هست، قضاوت نشده', why: 'عکس بعد از چیدن گرفته شد ولی نتیجه‌ای ثبت نشده (قضاوت دوباره را بزنید).' };
+  if (pic.ref) return { rank: 'pending', cls: 'dim', state: 'مرجع گرفته شد', why: 'منتظر چیدن و گام ②.' };
+  return { rank: 'pending', cls: 'dim', state: 'عکسی نیست', why: '' };
+}
+function aoiImgs(res) {
+  const ev = res && res.evidence && typeof res.evidence === 'object' ? res.evidence : null;
+  if (!ev) return res && res.evidence_error ? `<span class="fl" title="${esc(String(res.evidence_error))}">عکس در سوابق ذخیره نشد</span>` : '—';
+  const one = (d, name) => (typeof d === 'string' && /^[0-9a-f]{16,128}$/.test(d)
+    ? `<a href="${CAM}/api/evidence/image/${encodeURIComponent(d)}" target="_blank" rel="noopener" title="${name}"><img class="aoi-img" loading="lazy" src="${CAM}/api/evidence/image/${encodeURIComponent(d)}" alt="${name}"></a>` : '');
+  return one(ev.ref, 'مرجع (برد خالی)') + one(ev.post, 'بعد از چیدن');
+}
+function aoiRowHtml(p, m) {
+  const r = m.res;
+  const off = r && r.offset_mm;
+  const ang = r && r.angle;
+  const offTxt = off && vcalNum(off.r) !== null
+    ? `<span class="num">${esc(aoiUm(off.r))} µm</span> <span class="fl">(±${esc(aoiUm(off.sigma, 1))}؛ X ${esc(vcalFa(off.x * 1000, 0, true))}، Y ${esc(vcalFa(off.y * 1000, 0, true))})</span>` : '—';
+  const angTxt = ang && vcalNum(ang.error_deg) !== null
+    ? `<span class="num">${esc(vcalFa(ang.error_deg, 1, true))}°</span> <span class="fl">(±${esc(vcalFa(ang.sigma_deg, 1))})</span>` : '—';
+  return `<tr class="aoi-row aoi-${m.cls}"><td class="num">${esc(copyTag(p.k))}${esc(p.name)}</td><td>${esc(p.pkg)}</td>` +
+    `<td><span class="tag ${m.cls === 'ok' ? 'ok' : (m.cls === 'dim' ? 'dim' : (m.cls === 'bad' ? 'aoi-tag-bad' : 'warn'))}">${esc(m.state)}</span></td>` +
+    `<td>${offTxt}</td><td>${angTxt}</td><td class="aoi-imgs">${aoiImgs(r)}</td><td class="aoi-why">${esc(m.why)}</td></tr>`;
+}
+// The board's verdict as a banner, and the counts of this page's own rows.
+function aoiBannerHtml(models) {
+  const cnt = { pass: 0, fail: 0, unknown: 0, err: 0, warn: 0, pending: 0, skip: 0 };
+  models.forEach(m => { cnt[m.rank]++; });
+  const total = models.length;
+  const live = `${faNum(total)} قطعه: درست ${faNum(cnt.pass)}، ناموفق ${faNum(cnt.fail)}، نامعلوم ${faNum(cnt.unknown)}، بازرسی‌نشده ${faNum(cnt.err + cnt.warn + cnt.pending)}، کنار گذاشته ${faNum(cnt.skip)}.`;
+  let html = '';
+  const doc = AOI.board;
+  const b = doc && doc.verdict && typeof doc.verdict === 'object' ? doc.verdict : null;
+  if (b) {
+    const c = b.counts || {};
+    const names = arr => (Array.isArray(arr) ? arr.slice(0, 30).map(x => `${esc(x.ref)}${Number.isInteger(x.k) && x.k > 0 ? ' (برد ' + faNum(x.k + 1) + ')' : ''}`).join('، ') + (arr.length > 30 ? ' …' : '') : '');
+    const cl = b.verdict === 'accept' ? 'ok' : (b.verdict === 'reject' ? 'bad' : 'warn');
+    const head = b.verdict === 'accept' ? '✅ برد قابل قبول است' : (b.verdict === 'reject' ? '⛔ برد رد شد' : '⚠ نیاز به بازبینی با چشم');
+    html += `<div class="aoi-verdict aoi-${cl}"><b>${head}</b><br>` +
+      `از ${faNum(c.expected || 0)} قطعهٔ مورد انتظار: درست ${faNum(c.pass || 0)}، ناموفق ${faNum(c.fail || 0)}، نامعلوم ${faNum(c.unknown || 0)}، بازرسی‌نشده ${faNum(c.not_inspected || 0)}.`;
+    if (Array.isArray(b.failed) && b.failed.length) html += `<br>ناموفق: ${names(b.failed)}`;
+    if (Array.isArray(b.unknown) && b.unknown.length) html += `<br>نامعلوم: ${names(b.unknown)}`;
+    if (Array.isArray(b.not_inspected) && b.not_inspected.length) html += `<br>بازرسی‌نشده: ${names(b.not_inspected)}`;
+    if (b.verdict === 'accept') html += '<br><span class="fl">«قابل قبول» یعنی هر قطعهٔ مورد انتظار هست، سر جایش است و کج نیست. پلاریته، مقدار قطعه، لحیم و پل لحیم را این بازرسی نمی‌بیند.</span>';
+    if (b.convention && b.convention.suspect) html += `<br>⚠ بیشتر زاویه‌ها حدود ۹۰° با برنامه فرق دارند؛ احتمالاً محور بلند این بسته‌ها در فایل شما عمودی است: «جهت محور بلند» را ۹۰ بگذارید و «قضاوت دوباره» را بزنید.`;
+    if (Array.isArray(b.stale) && b.stale.length) html += `<br>⚠ نتیجهٔ ${faNum(b.stale.length)} قطعه دیگر دربارهٔ عکس‌های فعلی نیست و به حساب نیامد.`;
+    html += '</div>';
+    if (AOI.boardOutdated) html += `<div class="aoi-verdict aoi-warn">⚠ این حکم قدیمی است: بعد از آن عکس یا نتیجه‌ای تازه ثبت شده. «📋 حکم برد» را دوباره بزنید.</div>`;
+  } else {
+    html += `<div class="aoi-verdict">حکم برد هنوز داده نشده است. بعد از گام ② خودش حساب می‌شود، یا «📋 حکم برد» را بزنید.</div>`;
+  }
+  return html + `<div class="note">${esc(live)}</div>`;
+}
+function aoiJobText() {
+  if (!AOI.job) return 'کار فعلی: ندارد. «① …» یک کار تازه می‌سازد.';
+  const insp = AOI.parts.filter(aoiInspectable);
+  const nRef = insp.filter(p => AOI.pics[p.key] && AOI.pics[p.key].ref).length;
+  const nPost = insp.filter(p => AOI.pics[p.key] && AOI.pics[p.key].post).length;
+  return `کار فعلی: ${AOI.job.id} (مرجع ${faNum(nRef)} از ${faNum(insp.length)}، عکس بعد از چیدن ${faNum(nPost)}).`;
+}
+// The table of bodies: the packages the service has no body for (a chip's L, W and terminal length, or set aside).
+function aoiPkgHtml() {
+  const s = aoiEnsureSettings();
+  const counts = new Map();
+  for (const p of AOI.parts) if (p.dims.kind !== 'builtin' || s.pkg.has(p.pkg)) counts.set(p.pkg, (counts.get(p.pkg) || 0) + 1);
+  AOI.pkgNames = Array.from(counts.keys());
+  if (!AOI.pkgNames.length) return '<div class="note">همهٔ بسته‌های این کار را سرویس می‌شناسد.</div>';
+  return `<div class="tbl-host"><table><thead><tr><th>بسته</th><th>تعداد</th><th>طول (mm)</th><th>عرض (mm)</th><th>طول یک پایه (mm)</th><th>کنار بگذار</th></tr></thead><tbody>` +
+    AOI.pkgNames.map((name, i) => {
+      const o = s.pkg.get(name) || { L: '', W: '', term: '', skip: false };
+      const inp = (id, v) => `<input id="${id}" class="fi num" type="text" inputmode="decimal" dir="ltr" autocomplete="off" value="${esc(v)}" style="width:70px" oninput="aoiPkgChanged(${i})">`;
+      return `<tr><td class="num">${esc(name)}</td><td>${faNum(counts.get(name))}</td><td>${inp('aoiPkL' + i, o.L)}</td><td>${inp('aoiPkW' + i, o.W)}</td><td>${inp('aoiPkT' + i, o.term)}</td>` +
+        `<td><input id="aoiPkS${i}" type="checkbox"${o.skip ? ' checked' : ''} onchange="aoiPkgChanged(${i})"></td></tr>`;
+    }).join('') + '</tbody></table></div>';
+}
+function aoiTolText() {
+  const pk = AOI.info && AOI.info.packages && typeof AOI.info.packages === 'object' ? AOI.info.packages : null;
+  if (!pk) return 'حدهای خودکار از سرویس دوربین خوانده نشد.';
+  return 'حدهای خودکار هر بسته (از سرویس دوربین): ' + Object.keys(pk).map(n => {
+    const t = pk[n] && pk[n].tol;
+    return t ? `${n}: جا ${aoiFaMm(t.pos_mm, 2)} mm، زاویه ${aoiFaMm(t.ang_deg, 0)}°` : n;
+  }).join('؛ ') + '.';
+}
+function aoiRender(full) {
+  AOI.lastRender = Date.now();
+  if (AOI.renderTimer !== null) { clearTimeout(AOI.renderTimer); AOI.renderTimer = null; }
+  const put = (id, html) => { const e = document.getElementById(id); if (e) e.innerHTML = html; };
+  const tolEl = document.getElementById('aoiTolLine');
+  if (tolEl) tolEl.textContent = aoiTolText();
+  if (!AOI.parts.length) {
+    put('aoiBanner', '');
+    put('aoiBody', `<tr><td colspan="7" class="note">${esc(AOI.problems.length ? AOI.problems.join(' ') : 'فهرست قطعه‌ها خالی است (فایل را بارگذاری کنید).')}</td></tr>`);
+    put('aoiJobLine', esc(aoiJobText()));
+    if (full) put('aoiPkgHost', '');
+    return;
+  }
+  const models = AOI.parts.map(p => aoiRowModel(p));
+  put('aoiBanner', aoiBannerHtml(models));
+  put('aoiJobLine', esc(aoiJobText()));
+  const only = document.getElementById('aoiOnlyBad');
+  const filter = !!(only && only.checked);
+  const idx = AOI.parts.map((p, i) => i).filter(i => !filter || ['fail', 'unknown', 'err', 'warn'].includes(models[i].rank));
+  idx.sort((a, b) => AOI_RANK[models[a].rank] - AOI_RANK[models[b].rank] || a - b);
+  put('aoiBody', idx.map(i => aoiRowHtml(AOI.parts[i], models[i])).join('') || `<tr><td colspan="7" class="note">${filter ? 'هیچ قطعهٔ ناموفق یا نامعلومی نیست.' : ''}</td></tr>`);
+  if (full) put('aoiPkgHost', aoiPkgHtml());
+}
+// === AOI END ===
+
 // === RUN BEGIN ===
 // ================ The server's run: start, pause, resume, end, and its progress (production-cycle plan step 19) ================
 //
@@ -11669,6 +12602,7 @@ async function startAutoJob() {
   // height is a belief; no software stop is proven to reach the head board's Z lifts (106r's
   // effect is unproven).
   if (VCAL.busy) { showToast('برنامه‌ی کالیبراسیون 0201 در حال اجراست؛ اول تمام یا لغو شود.'); return; }
+  if (AOI.busy) { showToast(AOI_RUNNING_FA); return; }   // the AOI tour moves the camera by itself (AOI block)
   runAbort = false;
   autoRunning = true;
   runGen++;
@@ -11723,6 +12657,7 @@ async function stepAutoJob() {
   if (autoRunning || handStep) return;   // a running job moves on by itself
   if (prdRunHeld()) { showToast(PRD_ROUTE_REFUSED_FA); return; }   // the server's run holds the machine (plan step 19)
   if (VCAL.busy) { showToast('برنامه‌ی کالیبراسیون 0201 در حال اجراست؛ اول تمام یا لغو شود.'); return; }
+  if (AOI.busy) { showToast(AOI_RUNNING_FA); return; }
   if (components.length === 0) { alert("لطفا ابتدا قطعات را از فایل یا به‌صورت دستی وارد کنید."); return; }
   const p = handStepOnce();
   handStep = p;

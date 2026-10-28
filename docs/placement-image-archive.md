@@ -78,8 +78,11 @@ broken image — "pruned" and "never existed" are different answers.
   `"scale_verified": false`, so a later measured run can be told apart from this one instead
   of the two being averaged together. The UI says so under every micron figure.
 - ⚠ **The archive proves what the camera saw.** It says nothing about where the part ended
-  up: this machine has no post-placement inspection. `ImageKind::PostPlace` means a camera
-  was pointed at the spot afterwards, not that the placement was judged.
+  up on its own: a `post_place` record from the manual capture button, or from this file's
+  other callers, means a camera was pointed at the spot afterwards, not that the placement
+  was judged. The one writer that does judge is the AOI (below), and its records say so in
+  their outcome and `aoi` body. ⚠ That judgement is verified on synthetic pictures only
+  (`docs/AOI.md`).
 - ⚠ Nothing here is a safety function. An image is written after the fact and stops nothing.
   The standing residuals are unchanged: single-channel safety wiring, no external device
   monitoring, no guard interlock, and an E-stop that needs a person.
@@ -103,6 +106,17 @@ evidence about it.
 ⚠ The placement cycle is **not** a caller, because this software does not run one yet. When
 it does, `pick_verify` on every pick and `pick_reject` on every refusal is the Juki
 behaviour the owner described, and the endpoint is the one it calls.
+
+### The AOI writes here too (2026-10-28)
+
+`camera_service.py`'s `/api/v2/aoi/inspect` (`docs/AOI.md`) writes, for every part it judges, **both
+pictures** (the reference taken on the bare board and the one taken after placing) as JPEGs and one
+record: `kind: post_place`, `cam: top`, `refdes`, `evidence_id`, `aoi_job`, the whole result under
+`aoi` and the hash of the code that judged. Its outcome is `ok` for a pass, `aoi_fail` for a fail and
+`aoi_unknown` for an unknown, so under the retention rule above **the pictures of every failed and
+every doubtful part are never evicted**, and only passes can age out. `GET /api/evidence/records?kind=post_place&outcome=aoi_fail`
+lists the parts to go and look at. ⚠ An `ok` here means the AOI found a chip of the right shape near the
+programmed place on synthetic-tuned thresholds, not that the placement was verified on this machine.
 
 ## Re-running the checks
 

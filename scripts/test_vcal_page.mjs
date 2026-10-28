@@ -619,6 +619,11 @@ function prdRunHeld() { return prdServerRun; }
 // RUN block, which this test does not load). Here it records what it was asked and answers what the test sets; the real one is in test_run_page.mjs.
 let prdHeldAsk = [], prdHeldAnswer = true;
 async function prdValveHeldConfirm(n, kind) { prdHeldAsk.push([n, kind]); return prdHeldAnswer; }
+// The AOI tour (AOI block, which this test does not load) is one of the page's routines too: pageMotion refuses every other routine while it
+// runs. Here a flag stands in for it, never set; the real one is in test_aoi_page.mjs.
+const AOI = { busy: false };
+const AOI_ROUTINES = new Set(['aoiScanRef', 'aoiScanPost']);
+const AOI_RUNNING_FA = 'AOI-RUNNING';
 const stoppedSince = since => stopCount !== since;
 let machineState = {};
 let calibData = { offset_frame: 'nozzle_1', nozzles: {} };
@@ -2269,7 +2274,9 @@ const bridgePosts = p => p.requests.filter(r => r.method === 'POST' && r.path.st
     // sequence) is a routine of this page in the same sense as the head reset, so it goes through pageMotion too.
     'zTimingMeasure()',
     // Added by production-cycle plan step 19: the production card's start (a self-moving routine of this page, run by the server).
-    'prdStart()'];
+    'prdStart()',
+    // Added by the AOI card: its two tours move the camera over every part's place (pageMotion, like the 0201 plan's own moves).
+    'aoiScanRef()', 'aoiScanPost()'];
   const leaked = [];
   for (const call of ROUTINES) {
     const expr = call.includes('(') ? call : call + '()';

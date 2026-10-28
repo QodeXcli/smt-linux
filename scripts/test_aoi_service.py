@@ -95,6 +95,7 @@ check("camera_service imported aoi_core and vision_core", cs.aoi is ac and cs.AO
       str(cs.AOI_ERROR))
 
 SEEN_REASONS = set()
+ANSWERS = []    # every (method, path, status, answer) of the run, in order: section 9 picks the ones the page reads
 
 
 def v2(method, path, obj=None, origin="http://localhost:8080", **q):
@@ -104,6 +105,7 @@ def v2(method, path, obj=None, origin="http://localhost:8080", **q):
     out = json.loads(cs.vcore.canonical_json(out).decode("utf-8"))
     if out.get("reason"):
         SEEN_REASONS.add(out["reason"])
+    ANSWERS.append((method, path, status, out))
     return status, out
 
 
@@ -649,6 +651,98 @@ check("starting a new job deletes the older ones beyond AOI_KEEP_JOBS (the new o
 # ---------------------------------------------------------------------------------------------
 check("every reason id this section answered is in V2_REASONS", SEEN_REASONS <= set(cs.V2_REASONS),
       str(sorted(SEEN_REASONS - set(cs.V2_REASONS))))
+# ---------------------------------------------------------------------------------------------
+# 9. The answers the page reads (webui/index.html, the AOI block). scripts/test_aoi_page.mjs replays REAL answers of this
+#    service from scripts/fixtures/aoi_page_answers.json, so its stand-in camera service cannot drift from the real one: this
+#    section compares the shape (every key path and the kind of value at it) of a fresh answer of each kind with the stored
+#    one. A change of an answer's shape fails here until the fixture is rewritten (python3 -I scripts/test_aoi_service.py
+#    --write-answers) and the page's reading of it has been reviewed.
+# ---------------------------------------------------------------------------------------------
+ANSWER_FIXTURE = os.path.join(HERE, "fixtures", "aoi_page_answers.json")
+VARIABLE_KEYS = ("pictures", "packages")     # dicts keyed by data (a part's key, a package's name): one '*' child
+
+
+def kind_of(v):
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "bool"
+    if isinstance(v, (int, float)):
+        return "number"
+    if isinstance(v, str):
+        return "string"
+    return "list" if isinstance(v, list) else "object"
+
+
+def shape(v, path="", out=None):
+    """{key path: sorted kinds seen there}: lists contribute '[]' and the union of their elements, a dict named in
+    VARIABLE_KEYS contributes '*' and the union of its values."""
+    out = {} if out is None else out
+    out.setdefault(path or ".", set()).add(kind_of(v))
+    if isinstance(v, dict):
+        if path.rsplit(".", 1)[-1] in VARIABLE_KEYS:
+            for x in v.values():
+                shape(x, path + ".*", out)
+        else:
+            for k2, x in v.items():
+                shape(x, path + "." + k2, out)
+    elif isinstance(v, list):
+        for x in v:
+            shape(x, path + "[]", out)
+    return {k2: sorted(x) for k2, x in out.items()}
+
+
+def pick(path_end, pred):
+    for method, path, st_, out_ in ANSWERS:
+        if path.endswith(path_end) and pred(st_, out_):
+            return out_
+    return None
+
+
+def inspect_with(verdict):
+    return pick("/aoi/inspect", lambda st_, o: st_ == 200 and o.get("ok") and o.get("verdict") == verdict)
+
+
+def board_with(verdict):
+    return pick("/aoi/board", lambda st_, o: st_ == 200 and o.get("ok") and o["board"]["verdict"] == verdict)
+
+
+fresh = {
+    "capture_ok": pick("/aoi/capture", lambda st_, o: st_ == 200 and o.get("ok")),
+    "inspect_pass": inspect_with("pass"),
+    "inspect_fail": inspect_with("fail"),
+    "inspect_unknown": inspect_with("unknown"),
+    "board_accept": board_with("accept"),
+    "board_reject": board_with("reject"),
+    "board_review": board_with("review"),
+    "job_with_board": pick("/aoi/job", lambda st_, o: st_ == 200 and o.get("ok") and o.get("board") and o.get("results")),
+    "jobs": pick("/aoi/jobs", lambda st_, o: st_ == 200 and o.get("ok") and o.get("packages")),
+    "refusal_not_settled": pick("/aoi/capture", lambda st_, o: o.get("reason") == "not_settled"),
+    "refusal_no_reference": pick("/aoi/job", lambda st_, o: o.get("reason") == "not_found" and (o.get("detail") or {}).get("code") == "aoi_no_reference"),
+    "refusal_bad_request": pick("/aoi/capture", lambda st_, o: o.get("reason") == "bad_request" and (o.get("detail") or {}).get("code") == "package_unsupported"),
+}
+check("the run produced a real answer of every kind the page reads", all(v is not None for v in fresh.values()),
+      ", ".join(k2 for k2, v in fresh.items() if v is None))
+if "--write-answers" in sys.argv:
+    os.makedirs(os.path.dirname(ANSWER_FIXTURE), exist_ok=True)
+    with open(ANSWER_FIXTURE, "w", encoding="utf-8") as f:
+        json.dump(fresh, f, sort_keys=True, indent=1, ensure_ascii=False)
+        f.write("\n")
+    print("wrote " + ANSWER_FIXTURE)
+stored = {}
+if os.path.exists(ANSWER_FIXTURE):
+    with open(ANSWER_FIXTURE, encoding="utf-8") as f:
+        stored = json.load(f)
+check("scripts/fixtures/aoi_page_answers.json holds an answer of every kind", set(stored) == set(fresh), "run with --write-answers")
+for kind in sorted(fresh):
+    a, b = (shape(fresh[kind]) if fresh[kind] is not None else None), (shape(stored[kind]) if kind in stored else None)
+    diff = ""
+    if a is not None and b is not None and a != b:
+        only_a, only_b = sorted(set(a) - set(b)), sorted(set(b) - set(a))
+        changed = sorted(k2 for k2 in set(a) & set(b) if a[k2] != b[k2])
+        diff = "new paths %s, gone paths %s, other kinds at %s" % (only_a[:6], only_b[:6], changed[:6])
+    check("the answer of kind %s has the shape the page test replays" % kind, a is not None and b is not None and a == b, diff)
+
 check("no socket was opened", not SOCKET_ATTEMPTS)
 
 feeder.alive = False

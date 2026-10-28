@@ -568,6 +568,9 @@ function makePage(opts) {
   // inner markup at HEAD before step 9 (a change to the card belongs in that fixture, with a reason).
   {
     const CAL_OPTION = '<option value="calibration">کالیبراسیون</option>';
+    // The AOI card's two outcomes (aoi_fail, aoi_unknown): the camera service stores an inspected part's picture under them, so the outcome
+    // filter offers them. One line, added after the calibration option and nothing else.
+    const AOI_OPTIONS = '<option value="aoi_fail">AOI ناموفق</option><option value="aoi_unknown">AOI نامعلوم</option>';
     const healthCmt = tab.indexOf('<!-- «💾 پشتیبان و سلامت سوابق»');
     const block = tab.slice(tab.indexOf('id="jView-photos"'), healthCmt);
     const inner = block.slice(block.indexOf('>') + 1, block.lastIndexOf('</div>'));
@@ -575,13 +578,15 @@ function makePage(opts) {
     const baseline = lines(readFileSync(join(ROOT, 'scripts', 'fixtures', 'evidence_card_step8.html'), 'utf8'));
     const got = lines(inner);
     const calLines = got.filter(l => l.trim() === CAL_OPTION);
-    const withoutCal = got.filter(l => l.trim() !== CAL_OPTION);
+    const aoiLines = got.filter(l => l.trim() === AOI_OPTIONS);
+    const withoutCal = got.filter(l => l.trim() !== CAL_OPTION && l.trim() !== AOI_OPTIONS);
     let firstDiff = '';
     for (let i = 0; i < Math.max(baseline.length, withoutCal.length) && !firstDiff; i++) {
       if (baseline[i] !== withoutCal[i]) firstDiff = `line ${i + 1}: ${JSON.stringify(baseline[i] || '')} vs ${JSON.stringify(withoutCal[i] || '')}`;
     }
-    report('«📸 عکس قطعه‌ها» is the step-8 evidence card line for line, with only the two calibration options added',
-      calLines.length === 2 && baseline.length > 40 && firstDiff === '' && withoutCal.length === baseline.length, firstDiff || `${calLines.length} calibration options, ${baseline.length} lines`);
+    report('«📸 عکس قطعه‌ها» is the step-8 evidence card line for line, with only the two calibration options and the two AOI outcomes added',
+      calLines.length === 2 && aoiLines.length === 1 && baseline.length > 40 && firstDiff === '' && withoutCal.length === baseline.length,
+      firstDiff || `${calLines.length} calibration options, ${aoiLines.length} AOI outcome lines, ${baseline.length} lines`);
   }
   const health = tab.slice(tab.indexOf('id="jView-health"'));
   report('«💾 پشتیبان و سلامت سوابق» has «💾 پشتیبان‌گیری الان», the backup folder and the restore steps',

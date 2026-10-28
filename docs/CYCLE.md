@@ -1112,6 +1112,7 @@ happens only with hamed present and a hand on the E-stop.**
 
 ## Not built
 
+- The AOI at the end of a run. `docs/AOI.md` describes the top camera's check of every placed part (present, where, turned how, and accept / reject / review for the board), which the operator starts from the runner tab after a run (① on the bare board before placing, ② afterwards). **The cycle does not start it, wait for it or read its verdict**: a production run never knows whether the board it finished is acceptable. Running ② automatically when a run ends, and recording the board's verdict in the run's record, needs PowerShell tests (`pwsh` was not available when the AOI was written). The AOI is not a safety function, and its numbers come from synthetic pictures.
 - The part check (step 22). A production run places with it off and says so: every placement is `placed_unchecked`, and nothing on the machine can tell a part on the pad from none.
   **Production has been run on the machine simulator only: no run has ever been made on the machine, and the first one is made only with hamed present and a hand on the
   E-stop, with the vacuum pump started by him (the cycle never switches it).** Nothing here was verified in Windows PowerShell 5.1 or in a real browser, and the Persian wording has not

@@ -611,11 +611,22 @@ report('the block defines its names with the prefix rpl/RPL, or RUN_FA, buildRun
   blockNames.length > 20 && blockNames.every(n => /^(rpl|RPL)/.test(n) || ['RUN_FA', 'buildRunPlan', 'runSha256'].includes(n)), blockNames.filter(n => !/^(rpl|RPL)/.test(n) && !['RUN_FA', 'buildRunPlan', 'runSha256'].includes(n)).join(', '));
 // A name of the RPL block, as it is spelled: rpl*, RPL*, RUN_FA, buildRunPlan, runSha256 (a css class such as rpl-warn is not one).
 const RPL_NAME_RE = /\brpl[A-Za-z]*(?![-\w])|\bRPL[A-Za-z_]*|\bRUN_FA\b|\bbuildRunPlan\b|\brunSha256\b/g;
-const outside = (code.slice(0, rpl0) + code.slice(rpl1, run0) + code.slice(run1)).replace(/\/\/ === (RPL|RUN) (BEGIN|END) ===/g, '').match(RPL_NAME_RE) || [];
+// The AOI block (docs/AOI.md) is a third reader of the run plan's conventions on purpose: it judges a placed part against the angle and the package
+// name the run plan places it with, so it calls the plan's own functions instead of keeping a second copy that could drift. It is taken out of
+// "outside" here and held to exactly that list in the next check.
+const aoi0 = code.indexOf('// === AOI BEGIN ===');
+const aoi1 = code.indexOf('// === AOI END ===');
+const aoiBlock = aoi0 >= 0 && aoi1 > aoi0 ? code.slice(aoi0, aoi1) : '';
+const afterRpl = code.slice(rpl1, run0);
+const aoiInAfterRpl = aoi0 >= rpl1 && aoi1 <= run0;
+const outside = (code.slice(0, rpl0) + (aoiInAfterRpl ? afterRpl.replace(aoiBlock, '') : afterRpl) + code.slice(run1)).replace(/\/\/ === (RPL|RUN) (BEGIN|END) ===/g, '').match(RPL_NAME_RE) || [];
 report('every rpl/RPL name used outside the RPL block and the RUN block is defined in the RPL block',
   uniq(outside.filter(n => !blockNames.includes(n) && !allIds.includes(n))).length === 0, uniq(outside.filter(n => !blockNames.includes(n) && !allIds.includes(n))).join(', '));
 report('... and the only name of the block that code outside both blocks uses is rplRenderJobLine (refreshPlacement draws the job line); the tables of codes are entries, not calls',
   uniq(outside.filter(n => blockNames.includes(n))).join(',') === 'rplRenderJobLine', uniq(outside).join(', '));
+report('the AOI block sits between the RPL and the RUN block, and the only names of the RPL block it uses are rplMachineAngle, rplPackageName and runSha256 (plus rplR3, the 3-decimal rounding)',
+  aoiInAfterRpl && uniq((aoiBlock.replace(/\/\/[^\n]*/g, '').match(RPL_NAME_RE) || []).filter(n => blockNames.includes(n))).join(',') === 'rplMachineAngle,rplPackageName,runSha256'
+    && /\brplR3\(/.test(aoiBlock), uniq(aoiBlock.match(RPL_NAME_RE) || []).join(', '));
 report('refreshPlacement draws the job line', /function refreshPlacement\(\) \{[\s\S]*?rplRenderJobLine\(\);[\s\S]*?\n\}/.test(code));
 
 report('the block names exactly one route, /api/run/check, and reaches it through serverFetch (so STOP aborts it), never a bare fetch and never api()',

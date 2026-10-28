@@ -483,7 +483,7 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
     && !dd(7, 3) && !dd(7, 44) && !dd(2, 76) && !dd(2, 36) && !dd(8, 76) && !dd(8, 36) && !dd(1, 3) && !dd(1, 43)
     && h0.page('reachDeclared(8.5, 3)') === null && h0.page("reachDeclared('8', 3)") === null && h0.page('reachDeclared(8, NaN)') === null && h0.page('reachDeclared(null, undefined)') === null);
 
-  // The Rust planner holds the same four declarations: one list in two languages.
+  // The Rust planner holds the same four declarations as the page: two of the three lists (the server's is read below).
   {
     const rs = readFileSync(join(here, '..', 'smt-planner', 'src', 'reach.rs'), 'utf8');
     const at = rs.indexOf('pub fn owner_2026_10_28');
@@ -495,7 +495,8 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
   }
 
   // The server (webui-server.ps1: Get-DeclaredReach) holds the same four declarations: one list in three places. Its run check
-  // (cycle.ps1, nozzle_cannot_reach_feeder) and its nozzle-to-feeder move (Invoke-NozzleGoFeeder) both ask it through Find-DeclaredReach.
+  // (cycle.ps1, nozzle_cannot_reach_feeder) is handed the list in the facts (Get-RunPlanFacts reads it from Get-DeclaredReach) and its
+  // nozzle-to-feeder move (Invoke-NozzleGoFeeder) asks it through Find-DeclaredReach.
   {
     const srv = readFileSync(join(here, '..', 'webui-server.ps1'), 'utf8');
     const cyc = readFileSync(join(here, '..', 'cycle.ps1'), 'utf8');
@@ -510,8 +511,12 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
     const go = srv.slice(srv.indexOf('function Invoke-NozzleGoFeeder'), srv.indexOf('function Invoke-BoardTouch'));
     report('the server\'s nozzle-to-feeder move asks Find-DeclaredReach before it reads the feeders file, and refuses with nozzle_cannot_reach_feeder',
       /Find-DeclaredReach/.test(go) && go.indexOf('Find-DeclaredReach') < go.indexOf('Get-FeedersFileState') && /"nozzle_cannot_reach_feeder"/.test(go));
-    report('the server\'s run check (cycle.ps1) asks Find-DeclaredReach and raises nozzle_cannot_reach_feeder, once per feeder and nozzle',
-      /\$declared = Find-DeclaredReach \$n \$fd/.test(cyc) && /Add-RunPlanProblem \$rep 'nozzle_cannot_reach_feeder' \(\[string\]\$fd \+ "\|" \+ \[string\]\$n\)/.test(cyc));
+    report('the server\'s run check (cycle.ps1) judges against the list in its facts and raises nozzle_cannot_reach_feeder, once per feeder and nozzle',
+      /\$declared = Find-RunDeclaredReach \$declaredReach \$n \$fd/.test(cyc) && /Add-RunPlanProblem \$rep 'nozzle_cannot_reach_feeder' \(\[string\]\$fd \+ "\|" \+ \[string\]\$n\)/.test(cyc));
+    report('... the list is read once, from the facts, and a check handed none stops with an exception rather than passing every pair',
+      /\$declaredReach = \$facts\['declared_reach'\]/.test(cyc) && /if \(\$null -eq \$declaredReach\) \{ throw /.test(cyc) && !/Find-DeclaredReach/.test(cyc.slice(cyc.indexOf('function Test-RunPlanAgainst'))));
+    const facts = cyc.slice(cyc.indexOf('function Get-RunPlanFacts'), cyc.indexOf('function Find-RunDeclaredReach'));
+    report('... and the facts the server builds carry the list from Get-DeclaredReach', /\$f\.declared_reach = @\(Get-DeclaredReach\)/.test(facts));
   }
 
   // The two sides are declared alike: 41 faces 1 and 80 faces 40, so both run the same way along X and the same limits hold on each (owner,

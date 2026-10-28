@@ -719,6 +719,7 @@ foreach ($pair in @(@(8, 1), @(8, 6), @(8, 41), @(8, 46), @(1, 34), @(1, 40), @(
     Expect-Alone $res 'nozzle_cannot_reach_feeder' ("(5) nozzle " + $pair[0] + " on feeder " + $pair[1] + " (declared by the owner, taught and inside the limits): nozzle_cannot_reach_feeder alone")
     $df = @(Get-Finding $res.problems 'nozzle_cannot_reach_feeder')
     Check ($df.Count -eq 1 -and $df[0].args.feeder -eq $pair[1] -and $df[0].args.nozzle -eq $pair[0] -and $df[0].args.on -eq '2026-10-28') ("(5) ... one finding, naming feeder " + $pair[1] + ", nozzle " + $pair[0] + " and the date of the declaration")
+    Check ($script:forbiddenCalls.Count -eq 0 -and @($script:zmcCmds | Where-Object { $_ -notlike '?IDLE(*' }).Count -eq 0) ("(5) ... and the check of that plan sent nothing, moved nothing and wrote nothing (its only ZMC commands are the ?IDLE reads)")
 }
 foreach ($pair in @(@(8, 7), @(8, 40), @(8, 47), @(1, 33), @(1, 41), @(1, 73), @(5, 76), @(5, 36), @(7, 3), @(7, 44))) {
     Reset-Machine; $w = New-World; Set-DeclaredPair $w $pair[0] $pair[1]; $res = Invoke-World $w
@@ -744,6 +745,55 @@ $res = Invoke-World $w
 Expect-Alone $res 'nozzle_cannot_reach_feeder' "(5) two different declared pairs (nozzle 8 on feeder 3 and nozzle 1 on feeder 74): refused"
 $df = @(Get-Finding $res.problems 'nozzle_cannot_reach_feeder')
 Check ($df.Count -eq 2 -and ((@($df | ForEach-Object { [string]$_.args.nozzle + "/" + [string]$_.args.feeder } | Sort-Object)) -join ",") -eq "1/74,8/3") "(5) ... as two findings, one for each pair"
+# the key is the PAIR: the same nozzle on two different declared feeders is two findings, not one hidden behind the other (placement 4 is in
+# the second batch, so the nozzle is not repeated inside a batch)
+Reset-Machine; $w = New-World; Set-DeclaredPair $w 8 3
+$w.plan.placements[4].nozzle = 8; $w.plan.placements[4].feeder = 4; $w.plan.placements[4].x_mm = 250.0; $w.plan.placements[4].y_mm = 120.0
+$w.feeders.feeders['4'] = New-WorldFeeder 200.0 40.0 20.0 0.0
+$res = Invoke-World $w
+Expect-Alone $res 'nozzle_cannot_reach_feeder' "(5) nozzle 8 on two declared feeders (3 and 4): refused"
+$df = @(Get-Finding $res.problems 'nozzle_cannot_reach_feeder')
+Check ($df.Count -eq 2 -and ((@($df | ForEach-Object { [string]$_.args.nozzle + "/" + [string]$_.args.feeder } | Sort-Object)) -join ",") -eq "8/3,8/4") "(5) ... as two findings, 8/3 and 8/4: one for each feeder, none hidden behind the nozzle"
+Reset-Machine; $w = New-World; Set-DeclaredPair $w 1 74
+$w.plan.placements[4].nozzle = 1; $w.plan.placements[4].feeder = 75; $w.plan.placements[4].x_mm = 250.0; $w.plan.placements[4].y_mm = 120.0
+$w.feeders.feeders['75'] = New-WorldFeeder 200.0 40.0 20.0 0.0
+$res = Invoke-World $w
+Expect-Alone $res 'nozzle_cannot_reach_feeder' "(5) nozzle 1 on two declared feeders (74 and 75): refused"
+$df = @(Get-Finding $res.problems 'nozzle_cannot_reach_feeder')
+Check ($df.Count -eq 2 -and ((@($df | ForEach-Object { [string]$_.args.nozzle + "/" + [string]$_.args.feeder } | Sort-Object)) -join ",") -eq "1/74,1/75") "(5) ... as two findings, 1/74 and 1/75"
+# the check judges against the list in its FACTS (Get-RunPlanFacts reads it from Get-DeclaredReach), so a test hands it any list; it does not
+# reach for a global of its own, and a check handed no list stops instead of passing every pair
+function Invoke-WorldWithFacts($w, [scriptblock]$edit) {
+    Write-WorldFiles $w
+    $parsed = ConvertFrom-RunPlanText (ConvertTo-TestJson $w.plan)
+    if (-not $parsed.ok) { throw ("the fixture's plan did not parse: " + $parsed.why) }
+    $facts = Get-RunPlanFacts
+    & $edit $facts
+    return (Test-RunPlanAgainst $parsed.plan $facts)
+}
+Reset-Machine; $w = New-World; Write-WorldFiles $w
+$fx = Get-RunPlanFacts
+$srvList = @(Get-DeclaredReach)
+Check ($fx.Contains('declared_reach') -and @($fx.declared_reach).Count -eq $srvList.Count -and $srvList.Count -eq 4 -and (@($fx.declared_reach | ForEach-Object { [string]$_.nozzle + ":" + [string]$_.first + "-" + [string]$_.last }) -join ",") -eq (@($srvList | ForEach-Object { [string]$_.nozzle + ":" + [string]$_.first + "-" + [string]$_.last }) -join ",")) "(5) the facts the server builds carry Get-DeclaredReach's four declarations"
+Reset-Machine; $w = New-World; Set-DeclaredPair $w 5 10
+$res = Invoke-WorldWithFacts $w { param($f) $f.declared_reach = @(@{ nozzle = 5; first = 10; last = 12; side = 'min'; by = 'a test'; on = '2000-01-01' }) }
+Expect-Alone $res 'nozzle_cannot_reach_feeder' "(5) a list handed in the facts is the one judged against (nozzle 5 on feeder 10, declared only by the test's own list)"
+Check (@(Get-Finding $res.problems 'nozzle_cannot_reach_feeder')[0].args.on -eq '2000-01-01') "(5) ... and the finding carries that list's date"
+Reset-Machine; $w = New-World; Set-DeclaredPair $w 8 3
+$res = Invoke-WorldWithFacts $w { param($f) $f.declared_reach = @(@{ nozzle = 5; first = 10; last = 12; side = 'min'; by = 'a test'; on = '2000-01-01' }) }
+Expect-Problems $res @() "(5) with that list in the facts, nozzle 8 on feeder 3 is not refused: the check has no list of its own beside the facts'"
+Reset-Machine; $w = New-World; Set-DeclaredPair $w 8 3
+$res = Invoke-WorldWithFacts $w { param($f) $f.declared_reach = @() }
+Expect-Problems $res @() "(5) an empty list in the facts declares nothing: an empty list is an answer, a missing one is not"
+foreach ($missing in @('absent', 'null')) {
+    Reset-Machine; $w = New-World; Set-DeclaredPair $w 8 3
+    $threw = $false; $why = ""
+    try {
+        if ($missing -eq 'absent') { $res = Invoke-WorldWithFacts $w { param($f) $f.Remove('declared_reach') } }
+        else { $res = Invoke-WorldWithFacts $w { param($f) $f.declared_reach = $null } }
+    } catch { $threw = $true; $why = [string]$_.Exception.Message }
+    Check ($threw -and $why -match 'facts\.declared_reach') ("(5) a check handed facts with the list " + $missing + " stops with an exception that names it, and does not pass nozzle 8 on feeder 3 (" + $why + ")")
+}
 # the declaration needs no feeder or calibration data: it is raised when the feeder was never taught, and when the calibration cannot be read
 Reset-Machine; $w = New-World; Set-DeclaredPair $w 8 3; $w.feeders.feeders.Remove('3'); $res = Invoke-World $w
 Check (@(Get-Finding $res.problems 'nozzle_cannot_reach_feeder').Count -eq 1 -and @(Get-Finding $res.problems 'feeder_not_taught').Count -eq 1) "(5) a declared pair on a feeder that was never taught: the declaration AND feeder_not_taught, neither hides the other"

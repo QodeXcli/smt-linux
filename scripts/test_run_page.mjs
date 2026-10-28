@@ -798,9 +798,9 @@ const jobSpec = { components: [comp('R1', 'C0402', 10, 5, 0, 3, 1), comp('R2', '
   report('... and is Persian, carries its code, and is a problem (bad) or a warning (warn) as the server lists it', notPersian.length === 0, notPersian.join(', '));
   report('... the arguments are put in as Persian digits and words (target_outside_limits: the pick, nozzle ۳, X ۱۶٫۴)', /برداشتن/.test(html1.target_outside_limits) && /۱۶٫۴/.test(html1.target_outside_limits) && /نازل <bdi>۳<\/bdi>/.test(html1.target_outside_limits), html1.target_outside_limits);
   report('... board_k is counted from 1 for people (bottom_side_part on board_k 0 reads «برد ۱»)', /برد <bdi>۱<\/bdi>/.test(html1.bottom_side_part), html1.bottom_side_part);
-  report('... the owner\'s declared pair is worded as such: nozzle ۳ cannot reach feeder ۵, by the owner\'s declaration of 2026-10-28, and the fix says it is not the geometry and that no controller or drive enforces it',
+  report('... the owner\'s declared pair is worded as such: nozzle ۳ cannot reach feeder ۵, by the owner\'s declaration of 2026-10-28, and the fix names that nozzle and that feeder (the parts nozzle ۳ picks from feeder ۵ are what to change), says it is not the geometry and that no controller or drive enforces it',
     /نازل <bdi>۳<\/bdi> از نظر فیزیکی به فیدر <bdi>۵<\/bdi> نمی‌رسد \(اعلام صاحب دستگاه، <bdi>2026-10-28<\/bdi>\)/.test(html1.nozzle_cannot_reach_feeder)
-    && /نه حساب هندسه/.test(html1.nozzle_cannot_reach_feeder) && /هیچ کنترلر یا درایوی آن را اجرا نمی‌کند/.test(html1.nozzle_cannot_reach_feeder) && /فیدر <bdi>۵<\/bdi> برمی‌دارند/.test(html1.nozzle_cannot_reach_feeder), html1.nozzle_cannot_reach_feeder);
+    && /نه حساب هندسه/.test(html1.nozzle_cannot_reach_feeder) && /هیچ کنترلر یا درایوی آن را اجرا نمی‌کند/.test(html1.nozzle_cannot_reach_feeder) && /نازل <bdi>۳<\/bdi> از فیدر <bdi>۵<\/bdi> برمی‌دارد/.test(html1.nozzle_cannot_reach_feeder), html1.nozzle_cannot_reach_feeder);
   report('... reject_not_taught says which part of the station is missing (جای ایستگاه ضایعات)', /جای ایستگاه ضایعات/.test(html1.reject_not_taught));
   // hostile strings in every argument of every code
   const hostile = [];

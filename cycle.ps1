@@ -480,10 +480,23 @@ function Get-RunPlanFacts {
     $f.cycle = Get-CycleFileState
     $f.feeders = Get-FeedersFileState
     $f.z_timing_source = [string]$zTimingCfg.source
+    # The owner's declared nozzle and feeder pairs (Get-DeclaredReach in the server), read once here like every other input, so the
+    # check judges a plan against the list it was handed and a test hands it any list.
+    $f.declared_reach = @(Get-DeclaredReach)
     return $f
 }
 
 # --- the check ---------------------------------------------------------------------------------------------------------------
+
+# The declaration in $list (the facts' declared_reach) that covers nozzle $n at feeder $f, or $null when none does. Pure. The same rule
+# as Find-DeclaredReach in the server, which the nozzle-to-feeder move uses on the server's own list; the tests hold both exact on every
+# edge of every range.
+function Find-RunDeclaredReach($list, [int]$n, [int]$f) {
+    foreach ($d in @($list)) {
+        if ([int]$d.nozzle -eq $n -and $f -ge [int]$d.first -and $f -le [int]$d.last) { return $d }
+    }
+    return $null
+}
 
 # Checks a run plan against the facts and works out every gantry position. Returns
 #   @{ kind = 'run_plan_check'; ok; problems = [{ code; args }]; warnings = [{ code; args }]; summary }
@@ -492,7 +505,8 @@ function Get-RunPlanFacts {
 # reports ends the check with stopped = $true (STOP DURING A CHECK, in the header). Which check applies in which mode:
 #   all modes     - the machine (run, homing, gantry gate, head), the nozzles (fitted, homed, tip), the calibration (readable,
 #                   nozzle_1 frame, top_link, offsets), the feeders' taught places, the batches, bottom-side parts, the soft
-#                   limits of every pick point and (air, production) place point
+#                   limits of every pick point and (air, production) place point, and the owner's declared nozzle and feeder pairs
+#                   (facts.declared_reach; a check handed no list stops with an exception rather than judging without it)
 #   pick modes    - (pick_to_reject, production) the gantry board (it restarted; its position stream is silent), the feeder's kind
 #                   and pick depth, a reject station for pick_to_reject
 #   production    - the board surface, the touched area, the package thickness
@@ -528,6 +542,11 @@ function Test-RunPlanAgainst($plan, $facts) {
     $nowId = [string]$facts.datum_id
     $nowSource = [string]$facts.datum_source
     $zmax = [double]$facts.z_max_mm
+    # The owner's declared pairs come in the facts. A check that was not given the list cannot say a pair is allowed, so it stops here
+    # (an exception: the caller's refusal is run_plan_failed) instead of passing every pair because there is nothing to compare with.
+    $declaredReach = $null
+    if ($facts -is [System.Collections.IDictionary] -and $facts.Contains('declared_reach')) { $declaredReach = $facts['declared_reach'] }
+    if ($null -eq $declaredReach) { throw "Test-RunPlanAgainst was given no facts.declared_reach, so it cannot judge the owner's declared nozzle and feeder pairs" }
 
     # The nozzles and the feeders the plan uses, and the boards it covers.
     $nozzles = @($placements | ForEach-Object { [int]$_.nozzle } | Sort-Object -Unique)
@@ -745,11 +764,11 @@ function Test-RunPlanAgainst($plan, $facts) {
             [void]$positions.Add($row)
             continue
         }
-        # The owner's declared physical facts (Get-DeclaredReach in the server): this nozzle cannot get over this feeder, whatever the
-        # arithmetic below says. One finding per pair, in every mode (each mode visits the pocket), and it needs no calibration or feeder
+        # The owner's declared physical facts (facts.declared_reach, from Get-DeclaredReach in the server): this nozzle cannot get over this
+        # feeder, whatever the arithmetic below says. One finding per pair, in every mode (each mode visits the pocket), and it needs no calibration or feeder
         # data, so it is raised even when those cannot be read. The arithmetic's own refusal (target_outside_limits) is raised as well when it
         # also holds: the two say different things (the owner's word, the soft limits), and neither hides the other.
-        $declared = Find-DeclaredReach $n $fd
+        $declared = Find-RunDeclaredReach $declaredReach $n $fd
         if ($null -ne $declared) { Add-RunPlanProblem $rep 'nozzle_cannot_reach_feeder' ([string]$fd + "|" + [string]$n) @{ feeder = $fd; nozzle = $n; on = [string]$declared.on } }
         $rec = $feederRec[$fd]
         $off = $null

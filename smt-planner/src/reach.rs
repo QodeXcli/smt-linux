@@ -290,8 +290,9 @@ impl DeclaredReach {
     /// 74 to 80. Each side's range is its own declaration, and a test holds the two sides
     /// alike (every declaration has its twin 40 feeders on).
     ///
-    /// Mirrors `REACH_DECLARED` in `webui/index.html`; the two are one list in two
-    /// languages and a test in each holds it.
+    /// Mirrors `REACH_DECLARED` in `webui/index.html` and `Get-DeclaredReach` in
+    /// `webui-server.ps1`: one list in three places, held equal by
+    /// `scripts/test_reach_page.mjs`, which reads this function's source.
     #[must_use]
     pub fn owner_2026_10_28() -> Vec<DeclaredReach> {
         let by = "the owner".to_owned();

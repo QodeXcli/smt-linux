@@ -606,6 +606,18 @@ $pc = @(@($res.check.problems) | ForEach-Object { [string]$_.code })
 Check (-not $res.ok -and $pc -contains 'feeder_kind_unknown' -and $null -eq $script:run) "(7) a feeder whose kind is not known to be pneumatic (feeder 7) is refused: feeder_kind_unknown"
 $airChk = Test-RunPlanAgainst (ConvertTo-SimPlanObject (New-SimPlan 1 4 4 $false 'air' 'off')) (Get-RunPlanFacts)
 Check ([bool]$airChk.ok) "(7) ... which an AIR run does not mind"
+# A pair the owner declared physically unreachable (Get-DeclaredReach) is refused at the START too: the executor's own start asks the same check
+# the page's button asks, so a plan that did not come through the page (or an older page) is stopped here, before anything leaves this PC.
+New-BiteWorld @{}
+foreach ($declared in @(@(8, 3), @(1, 74))) {
+    $mark = Get-Mark
+    $dplan = New-PickPlan 2 2
+    $dplan.placements[0].nozzle = $declared[0]; $dplan.placements[0].feeder = $declared[1]
+    $res = Start-Run (ConvertTo-SimPlanObject $dplan)
+    $pc = @(@($res.check.problems) | ForEach-Object { [string]$_.code })
+    $df = @(@($res.check.problems) | Where-Object { [string]$_.code -ceq 'nozzle_cannot_reach_feeder' })
+    Check (-not $res.ok -and [string]$res.code -ceq 'run_check_failed' -and $pc -contains 'nozzle_cannot_reach_feeder' -and $df.Count -eq 1 -and [int]$df[0].args.nozzle -eq $declared[0] -and [int]$df[0].args.feeder -eq $declared[1] -and $null -eq $script:run -and (Get-SinceMark $mark) -eq 0 -and -not (Test-Path -LiteralPath $script:runStateFile)) ("(7) a pick run that sends nozzle " + $declared[0] + " to feeder " + $declared[1] + " (declared unreachable by the owner) is refused with run_check_failed and nozzle_cannot_reach_feeder: nothing sent, no run, no file (" + [string]$res.code + ", problems " + ($pc -join ',') + ")")
+}
 
 # State refusals, one after the other in one world: each is read from the machine's state at the start, and sends nothing.
 New-BiteWorld @{}

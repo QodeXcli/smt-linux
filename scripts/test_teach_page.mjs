@@ -103,7 +103,7 @@ const MUST_SCAN = ['feeder_id', 'nozzle_id', 'feeder_value', 'request_empty', 'f
   'tip_is_reference', 'tip_focus_not_measured', 'tip_touch_pair_missing', 'tip_source', 'package_unknown', 'package_value',
   'reject_station_missing', 'drop_depth', 'z_timing_value', 'cycle_value', 'blow_polarity_unproven',
   'pick_depth_missing', 'board_points_insufficient', 'board_degenerate', 'place_outside_touched_area', 'target_not_number',
-  'stop_pending', 'stop_halted'];
+  'stop_pending', 'stop_halted', 'nozzle_cannot_reach_feeder'];
 const notScanned = MUST_SCAN.filter(c => !codes.includes(c));
 report('the scan finds every code docs/CYCLE-DATA.md lists, those written through variables among them (not found: ' + notScanned.join(', ') + ')',
   notScanned.length === 0 && stepCodes.length >= 40, `${stepCodes.length} step-15 codes`);

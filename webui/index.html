@@ -2046,7 +2046,8 @@
          The head carries eight nozzles side by side, so the gantry must stand at different places for different nozzles to be over
          the same feeder pocket: G = (pocket - top_link) - offset_n. A nozzle whose G falls outside the soft limits cannot pick from
          that feeder, and the feeders at the two ends of the bank are where that happens (the low-numbered nozzles lose one end, the
-         high-numbered ones the other). This card only COMPUTES that, from the taught pockets (cycle data), nozzle-calibration.json and
+         high-numbered ones the other). The machine has feeders on two sides, 40 on each, 80 in all (owner, 2026-10-28), so there are
+         ends on both sides; the arithmetic is per pocket and finds each of them from the taught pockets. This card only COMPUTES that, from the taught pockets (cycle data), nozzle-calibration.json and
          the soft limits the server reports, with the same arithmetic and the same inclusive limits as the server's run check
          (cycle.ps1 Get-RunGantryPoint / Test-RunInLimits). It moves nothing and writes nothing; the placement table uses the same
          answers (REACH block) to mark and refuse a feeder/nozzle pair that cannot be reached.
@@ -2060,7 +2061,7 @@
         <h2>کدام نازل از کدام فیدر می‌تواند بردارد</h2>
         <span class="badge">فقط محاسبه</span>
       </div>
-      <div class="note">هشت نازل کنار هم روی هد هستند، پس برای اینکه نوک هر نازل روی جیب یک فیدر بیفتد گانتری باید جای دیگری بایستد (جای گانتری = جای جیب منهای top_link منهای آفست همان نازل). اگر آن جا بیرون از حدهای نرم گانتری باشد آن نازل از آن فیدر نمی‌تواند بردارد؛ این در دو سر ردیف فیدرها پیش می‌آید، و هر سر نازل‌های دیگری را از دست می‌دهد. این کارت از روی جای جیب‌های آموزش‌داده‌شده، فایل کالیبراسیون نازل و حدهای نرمی که سرور می‌گوید حساب می‌کند، با همان حساب و همان حدهای (شامل خود حد) بررسی اجرای سرور. چیزی را حرکت نمی‌دهد و نمی‌نویسد. حساب فقط حد حرکت را می‌شناسد؛ مانع مکانیکی دیگری در آن نیست. در کنار آن، آنچه صاحب دستگاه از فیزیک دستگاه اعلام کرده است (نازل ۸ به فیدرهای ۱ تا ۶ نمی‌رسد، و نازل ۱ به فیدرهای ۷۴ تا ۸۰) همیشه رد می‌شود، هرچه حساب بگوید؛ کارت زیر می‌گوید حساب با هر کدام از آن‌ها می‌خواند یا نه.</div>
+      <div class="note">هشت نازل کنار هم روی هد هستند، پس برای اینکه نوک هر نازل روی جیب یک فیدر بیفتد گانتری باید جای دیگری بایستد (جای گانتری = جای جیب منهای top_link منهای آفست همان نازل). اگر آن جا بیرون از حدهای نرم گانتری باشد آن نازل از آن فیدر نمی‌تواند بردارد؛ این در دو سر ردیف فیدرها پیش می‌آید (دستگاه دو طرف فیدر دارد، چهل فیدر در هر طرف، هشتاد تا در کل)، و هر سر نازل‌های دیگری را از دست می‌دهد؛ حساب برای هر جیب جداگانه است، پس سرِ هر دو طرف را از روی جیب‌های آموزش‌داده‌شده خودش پیدا می‌کند. این کارت از روی جای جیب‌های آموزش‌داده‌شده، فایل کالیبراسیون نازل و حدهای نرمی که سرور می‌گوید حساب می‌کند، با همان حساب و همان حدهای (شامل خود حد) بررسی اجرای سرور. چیزی را حرکت نمی‌دهد و نمی‌نویسد. حساب فقط حد حرکت را می‌شناسد؛ مانع مکانیکی دیگری در آن نیست. در کنار آن، آنچه صاحب دستگاه از فیزیک دستگاه اعلام کرده است (نازل ۸ به فیدرهای ۱ تا ۶ نمی‌رسد، و نازل ۱ به فیدرهای ۷۴ تا ۸۰) همیشه رد می‌شود، هرچه حساب بگوید؛ کارت زیر می‌گوید حساب با هر کدام از آن‌ها می‌خواند یا نه.</div>
       <div class="toolbar">
         <button class="btn" id="reachReloadBtn" onclick="reachReload()">خواندن دوباره از سرور</button>
         <span class="fl" id="reachAt"></span>

@@ -32,7 +32,10 @@
 //!
 //! The owner (2026-10-28) states two physical facts about the head and the feeder bank:
 //! nozzle 8 cannot reach feeders 1 to 6, and from the other end nozzle 1 cannot reach
-//! feeders 74 to 80. They are held as [`DeclaredReach`] ([`DeclaredReach::owner_2026_10_28`]
+//! feeders 74 to 80. The machine has feeders on two sides, 40 on each and 80 in all, numbered
+//! 1 to 80 with one pocket each (owner, 2026-10-28); the arithmetic is per pocket, so it
+//! finds the ends of both sides from the taught pockets, and only these two ranges are
+//! declared. They are held as [`DeclaredReach`] ([`DeclaredReach::owner_2026_10_28`]
 //! is the list) and attached to a frame with [`ReachFrame::with_declared`], or by building
 //! it with [`ReachFrame::for_this_machine`]. A declared pair is refused **whatever the
 //! arithmetic says** — also when it cannot say anything (no pocket taught, no offset) and

@@ -4135,3 +4135,266 @@ or refuses, and never falls back.
 - ⚠ The `DATUM()` mode numbers are unverified on this unit.
 
 Logged in `docs/SAFETY-RESIDUALS.md` (2026-10-17, third entry) first, per `CLAUDE.md`.
+
+---
+
+## ⚠⚠ §23 The head controller is a clone PLC (decided 2026-11-01, not fitted)
+
+**DECIDED, NOT FITTED, NOT POWERED.** Nothing in this section moves or powers anything. Every
+physical step is for the owner, at a bench, with the new board alone. The working document is
+[HEAD-PLC.md](HEAD-PLC.md); this section is the evidence record behind it.
+
+Tags used here, besides the three at the top of this file: **SELLER** (marketing text, not a
+measurement), **SEEN** (visible in the owner's photo, a phone screenshot of about 6 px/mm with
+no IC marking legible), **DOC** (a primary document that was opened), **PRECEDENT** (another
+clone family, **not this board**), **GUESS**, **UNKNOWN**.
+
+### 23.1 What happened and what was decided
+
+- REPORTED (owner): the vendor head board (`192.168.2.116:2000`: the twelve Z lifts, twelve rotations and 24 valve
+  outputs of the controller table, `CLAUDE.md:199`) died on **2026-10-29**. Cause unknown; the
+  only change reported before it was the swap to new SAMSR rotation motors
+  (`/mnt/project-files/head-board-burn/head-board-burn-fa.md`, hypothesis 1: the only reported change).
+  Its firmware was never backed up (`CLAUDE.md:252`: it could not be read out over SWD).
+- REPORTED (owner): what the head carries now: **8 vacuum valve coils** (H103-DM, 24 V; the label reads H103-DM,
+  `CLAUDE.md` writes H1O3-DM), **8 Z steppers, 8 R steppers**, and the Z home sensors. The
+  machine is populated with 8 of 12 head positions (`docs/HARDWARE-FINDINGS.md:195`). The old
+  board had 12 home inputs (`docs/HARDWARE-FINDINGS.md:33`), 9 wired, and only suction valves
+  1 to 8 wired (burn report, photo of the front only, outside this repo:
+  `/mnt/project-files/head-board-burn/head-board-burn-fa.md`).
+- REPORTED (owner): on **2026-11-01** the owner bought a Mitsubishi-imitation PLC, listed as
+  `F3U48-30-16H-4AD-2DA-2T-USB-Ethernet` ("仿三菱16轴PLC", 44 in, 28 out, Ethernet, GX Works2),
+  and decided it is the head controller. **It is not fitted and not powered.** He asked for its
+  program to be written too, so the project is not stalled.
+- A five-agent research run, three adversarial verifications and a critic produced the verdict
+  recorded in `HEAD-PLC.md` section 1: **bench evaluation of the board alone: proceed. Fit to
+  the head: NO-GO** until gates G0 to G8 pass, and NO-GO outright if the seller cannot supply a
+  manual that names the pulse instructions and the header pinout.
+
+### 23.2 What each statement rests on
+
+There is **no primary document about this board** in anything reachable: no manual, no maker
+name, no pulse-header pinout, no instruction list. The first three blocks below are about this
+board's listing, this board's photo, and one opened page about the real Mitsubishi family. The fourth is precedent, plus the one
+Mitsubishi Ethernet statement that was read only through a summarising tool.
+
+**Block 1: seller or maker text only (marketing, not measurement)**
+
+| Statement | Tag |
+|---|---|
+| Listing: 16 axes, 44 in, 28 out, Ethernet, GX Works2, new, "仿三菱" (imitation of Mitsubishi) | SELLER |
+| Board silk: "16AXIS 400K", "Interpolation control", "RS485/CAN/Ethernet BUS", "USB download" | SELLER (maker marketing text; silk is not a specification) |
+| Sibling listing, a **different model** (F3U48-32-16H-4AD-2DA, lollette.com): 16 axes "up to 300 kHz", pulse "5V differential (pulse + direction)", outputs "NPN", 24 V | SELLER, other model |
+| Same listing: "Up to 5A" is a spec-table total, not a per-point rating | SELLER, other model |
+| Same listing claims program download over USB, Ethernet or serial and "HMI and MES connection", but lists only Modbus ASCII/RTU. It names no Ethernet protocol, links no manual, does not mention interpolation, and says "compatible alternatives, not original OEM products" | SELLER, other model |
+
+**Block 2: seen in the owner's photo (screenshot resolution)**
+
+| Statement | Tag |
+|---|---|
+| 16 headers silk "DIR+PUL", about 4 pins each. Pin names are not legible; the pin count is a guess | SEEN, pin count GUESS |
+| Input labels X0..X57 and Y40..Y75, in octal | SEEN |
+| `OUT1` G0 + Y40-Y47; `OUT2` Y50-Y57 + G1; `OUT3` Y60-Y67 (no labelled common); `OUT4` Y70-Y75 + 0V; `24V 24V` beside POWER | SEEN |
+| RUN/STOP slide switch, USB-A receptacle, RJ45, round mini-DIN, fitted red AD INPUT connector | SEEN |
+| Coin-cell footprint empty. "DA OUT" and "G0 T+2 T+1" are bare holes. The "2T" legend was not found | SEEN |
+| No safety marking or component is legible. That is absence at screenshot resolution, **not proof of absence** | SEEN |
+| Capacitors: three read about 6.3 V, one probably 35 V, four (two blue-top, two large black) not legible | SEEN, partly legible |
+| No fuse or TVS identified. Three unmarked SMA/SMB-size parts and an empty 2-pad footprint beside POWER cannot be excluded. Two buck-style stages and no transformer are visible, so logic is probably not isolated from 24 V | SEEN (absence), isolation INFERRED |
+
+**Block 3: a primary document opened (the real Mitsubishi family, not this board)**
+
+| Statement | Tag |
+|---|---|
+| Real FX3U/FX3UC main unit: 3 independent axes at 100 kHz. FX3U-2HSY-ADP: 2 axes at 200 kHz, max 2 units (FX3U only). FX3U-1PG: 1 axis at 200 kHz, max 8 units on FX3U and 6 on FX3UC. Interpolation appears only in the page intro, as dedicated positioning modules | DOC: https://www.mitsubishielectric.com/fa/products/cnt/plc_fx/pmerit/contents/positioning/index.html |
+| So "16 axes" and "interpolation control" are maker extensions with no Mitsubishi specification behind them | INFERRED from the DOC row |
+
+**Block 4: precedent, and one document read only through a summarising tool**
+
+| Statement | Tag |
+|---|---|
+| Real FX3U Ethernet modules speak a subset of the A-compatible 1E frame with a 32-word limit per command. 3E/SLMP belongs to Q/L/iQ families and the SLMP manual does not list FX3U | DOC, extracted by a summarising fetch tool and not re-read against the PDF: FX3U-ENET manual JY997D18101 section 3.5 and Mitsubishi FAQ 24702 (ENET-L). Treat as PRECEDENT until checked. The 1E **byte layout** is reconstructed from text fragments and is UNVERIFIED (`HEAD-PLC.md` section 4) |
+| Readback registers differ (D8340 is absent in one family). Some instructions are unsupported. One family is NPN-input only | PRECEDENT (Lingyi FX-32 V6.6 manual) |
+| One family has an aggregate pulse cap: 100 kHz per axis but 250 kHz total. Its manual contradicts itself (200 kHz elsewhere, that figure including high-speed pulse input) | PRECEDENT (same manual, sections 7 and 17) |
+| Ethernet is typically Modbus TCP on port 502 (2 or 4 connections) and/or MC on 5551 and 6551 (one connection per port in one manual), default IP 192.168.1.18 | PRECEDENT |
+| MrPLC admin, 2024-04-19: "For real production i would not use a clone !!!!!" | PRECEDENT, opinion: https://mrplc.com/forums/topic/44097-wrong-values-on-fx3u/ |
+| A hackaday teardown of another small clone found documentation "non-existent" (compatibility listings, not the board's own manual) and a read-protected STM32F103 | PRECEDENT: https://www.hackaday.io/project/187114-repurposing-a-plc-clone-for-use-with-arduino |
+| No reports exist for this board. Absence of reports is not evidence of quality | UNKNOWN |
+
+### 23.3 What is unknown
+
+**UNKNOWN for this board: everything else.** In particular: the maker, the MCU and Ethernet
+chip, the firmware version; the pulse engine (concurrent axes with independent ramps, exact
+pulse counts, behaviour at stop, aggregate frequency cap, "400K" per axis or in total); which
+Y points carry PUL and DIR; the pulse-header pinout and level; the Ethernet protocol, ports,
+default IP, connection count and authentication; the output state at STOP, power-up, CPU or
+watchdog fault and Ethernet loss; scan time; retention (the battery footprint is empty); input
+type and voltage; output type, per-point and per-group rating, clamp diodes and short-circuit
+protection; supply range, isolation and what the `24V` terminals beside POWER are; the PLC type
+to select in GX Works2 and the role of the USB-A port; the real price and return terms.
+
+### 23.4 44 inputs or 48, 28 outputs or 30
+
+| | Seller text | Silk (octal) | Arithmetic |
+|---|---|---|---|
+| Inputs | 44 | X0..X57 | 57 octal is 47 decimal, so **48** points |
+| Outputs | 28 | Y40..Y75 | 40 octal is 32 and 75 octal is 61, so **30** points |
+| Reading that gives the seller's numbers | | X0..X53 and Y40..Y73 | 53 octal is 43 (44 points), 73 octal is 59 (28 points) |
+
+- The reading in the last row is **INFERRED**. No document says it.
+- INFERRED (weak, naming pattern only, from a different model, so this is a pattern and not evidence): the model string reads 48 and 30,
+  as the silk does, and the sibling's URL slug (`48di-32do`) reads the same way for its `-32-` model.
+- Neither pair changes the fit: the head needs 8 inputs and at most 25 outputs (8 vacuum, one
+  lamp, optional enable lines). That budget assumes the 16 PUL and 16 DIR points are separate
+  from Y40..Y75, which is UNKNOWN (seller question 5 asks, with Y0-Y37 as a guess).
+- What the discrepancy does show is that the seller's numbers are not a specification. The
+  usable count is whatever the bench proves (test T1 and the seller's answer to question 8).
+
+### 23.5 Wiring cautions (nothing below is verified for this board)
+
+**Do not wire by cable colour.** Full text in `HEAD-PLC.md` section 3.
+
+- ⚠ **Pulse header level and pinout are UNKNOWN** (not legible; the only statement is the
+  sibling's "5V differential", marketing for a different model). If the four pins are
+  PUL+/PUL-/DIR+/DIR-, pin-to-0V readings are meaningless: measure between candidate pairs.
+- ⚠⚠ **Never put 24 V on a header pin.** No series-resistor value is given until the old
+  driver model and its input stage are identified: the Leadshine DM542E wants 1 kohm at 12 V and
+  2 kohm at 24 V, while the DM556 ships set for 24 V with selector S2 and needs no 2 kohm, so a
+  fixed rule can underdrive one driver or fail to protect another. The old board's flat cable
+  (FC-30P) carried Z1-Z12 signals next to 5V/GND/24V, and a drive-path fault pushing 24 V back
+  into the logic is the burn report's leading hypothesis (hypothesis only, photo of the front).
+- ⚠ **5 V budget:** if a header 5 V pin feeds driver optocouplers, 32 inputs at 7-16 mA is
+  224-512 mA from a rail of unknown rating.
+- ⚠ **Sink or source is unproven.** Outputs are probably NPN sink (weak inference; the sibling
+  says NPN). Inputs depend on the S/S wiring, which is unknown; one unlabelled terminal at the
+  left of block 1 is probably the common (GUESS). Prove outputs with a diode test and a
+  resistor load before any coil.
+- ⚠ **Capacitor ratings.** Any capacitor on the new board's 24 V path must read 35 V or more
+  before first power. STOP if any reads 25 V: the burned board had five 100 uF 25 V capacitors
+  on a 24 V rail. Four capacitors here are not legible.
+- ⚠ **Flyback diodes.** Fit one at every coil (1N4007-class, cathode to the + side) and assume
+  the outputs have no clamp. Fuse each group of at most 4. The old board's ULN2003-class clamp
+  diodes only work if the COM pin is tied to the coil supply, which was never checked (chip
+  identity unconfirmed: report says probably ULN2003A, `docs/HARDWARE-FINDINGS.md:34` says
+  ULN2803-class). If the clamp was absent, valve kick on the shared rail is a burn candidate
+  (GUESS). A plain diode lengthens valve release (GUESS): time it.
+- ⚠ **Group commons.** G0 is on OUT1 and G1 on OUT2; OUT3 has no labelled common; OUT4 carries
+  0V and 24V next to the board's own power. G0/G1 are not Mitsubishi COM terminals. Establish
+  by continuity which common each group returns to.
+- **Hold or drop is the owner's decision and is not yet made** (section 23.6).
+
+### 23.6 Output state at STOP is a decision first, a measurement second
+
+- **UNKNOWN** for this board: every output at RUN to STOP, power-up, CPU or watchdog fault and
+  Ethernet loss.
+- The repo's stop policy is that a stop does not drop a held part
+  (`webui-server.ps1:8444-8451`), and the E-stop cuts motor power, not pneumatics
+  (`docs/SAFETY-RESIDUALS.md:139-140`).
+- On a sink output with energise-to-disable drivers, **"all off" means enabled and holding**,
+  while all valves de-energised means **every held part drops** (3/2 NC valve: de-energised
+  vents, INFERRED, no datasheet). "All off" is therefore **not** automatically the target.
+- The owner decides hold-or-drop, and for how long. Then the per-line target state is written
+  from that decision and each driver's enable polarity (gate G3), and only then are the output
+  states measured against it.
+
+### 23.7 The E-stop arrangement: one option for the owner, not a design
+
+⚠⚠ **This is not the stop design and not a safety function.** It needs a qualified electrical
+review and a docs-first entry before anyone wires it.
+
+- Baseline option: the existing E-stop contact in series with the coil of a contactor `K2` that
+  cuts the driver supply. No PLC output in that path. The PLC logic feed is not cut. An
+  auxiliary contact is read by a PLC input. Use contacts rated for DC inductive switching and
+  allow for driver bulk-capacitor inrush on re-close.
+- A contactor `K1` on the valve supply is a **separate owner decision**. It reverses the
+  recorded property that the E-stop does not cut pneumatics and a held part stays held. It
+  would drop parts on every E-stop.
+- Cutting driver power drops holding torque. If Z is back-drivable it falls. That is measured by
+  hand first (gate G0).
+- This rewires the machine's only protective device. A contactor can weld unmonitored, and the
+  auxiliary-contact read is software.
+- **What the E-stop removes on the head today is unrecorded** (driver supply, valve supply,
+  pump, a held part). A hand on the E-stop does not by itself protect the head until that is
+  measured.
+
+### 23.8 Clone and counterfeit risk
+
+- The listing itself says "仿三菱": an openly unlicensed imitation with no manufacturer support
+  path. The maker is unnamed.
+- Whether the MCU is the part it claims cannot be judged from the photo (GUESS, no evidence
+  either way). Firmware is probably read-protected and cannot be backed up (precedent only).
+- Many footprints are unpopulated (battery, T and DA terminals, protection area). Whether that
+  is intentional is unknown.
+- **Opaque firmware again.** The owner rejected the factory board because its firmware was
+  opaque and buggy; this clone is equally opaque.
+- Back up the GX Works2 project and parameters, record the firmware version, and buy a second
+  unit only after the first passes bench acceptance. Seller-supplied software or drivers are
+  unvetted and go on an isolated laptop, never on the machine PC.
+
+### 23.9 A recorded wish this board does NOT meet
+
+The owner's wish of 2026-10-29 (`/mnt/project-files/head-board-burn/head-controller-selection-fa.md`, line 7) was 4-wire motors screwed under the controller's terminals,
+with the drivers built in. This PLC emits PUL/DIR only. **Sixteen external drivers, their
+supplies and their cables are still needed**, plus 16 PUL/DIR cable sets and the valve and
+sensor wiring, through the drag chain or with the PLC mounted on the head. Where the old
+drivers sit physically has been open since 2026-10-29.
+
+### 23.10 Residuals: restated, not softened, and what is new
+
+Standing, from `SafetyResidual::AS_BUILT` (`smt-contract/src/safety_state.rs:156-161`):
+single-channel safety wiring (the E-stop needs a person), no external device monitoring, no
+guard interlock, no controller-side travel limit. `UnverifiedRotationFeedback` is also active
+(`rotation_feedback_confirmed` is false, `smt-contract/src/safety_state.rs:315`), and it
+concerns the R axes whose motors were just swapped. Still standing: Y1/Y2 racking undetected;
+the vendor boards acknowledge nothing; Z height is a belief.
+
+New, open, and **not retired by anything in this section**:
+
+- ⚠⚠ The head leg of a stop (`106r`, blow-close frames) goes to a dead board and **reaches
+  nothing today**. Head commands are refused by the arm gate, the stop gate, a head restart (`head_rebooted`) and the head gate;
+  the head gate (this PC's head-subnet port up, then an ICMP ping answered) is the only test that a head board exists.
+  Stops are never refused.
+- ⚠⚠ The E-stop is the only stop known to remove gantry motor power. Its effect on the head's
+  driver supply, valve supply, pump and a held part is **unrecorded**.
+- ⚠ Output state at STOP, power-up, fault and Ethernet loss is unknown.
+- ⚠ The cause of the 2026-10-29 loss is unknown, so a new board on the same chain can die the
+  same way.
+- ⚠ The PLC is an **uncertified device with opaque firmware and unknown retention**. Its
+  Ethernet writes are unauthenticated in every candidate protocol.
+- ⚠ A stop must now reach three controllers (the ZMC, the gantry board, the head PLC), and only
+  the E-stop reaches all of them. The arm gate and admission check are per command, not per
+  link (`docs/HARDWARE-FINDINGS.md:2520`, §12); nothing models "accepted by two of three". Still open.
+- **No safety function is claimed.** The ack, heartbeat and watchdog ladder is an interlock
+  inside an uncertified device; it depends on the ladder, the scan, the pulse engine and the
+  outputs all working.
+
+### 23.11 Repo evidence cited (each line verified in the worktree on 2026-11-01)
+
+| Citation | What it shows |
+|---|---|
+| `CLAUDE.md:199` | the head board row of the controller table (`192.168.2.116:2000`) |
+| `CLAUDE.md:252` | the head board's firmware could not be read out over SWD |
+| `CLAUDE.md:284` and `CLAUDE.md:293` | the rule "do not propose ... replacing the controllers", and the 2026-11-01 note under it saying that for the head this is now the owner's own decision |
+| `CLAUDE.md:407` | the Z lift scale, 100 pulses/mm, "read from the configuration file and checked by nothing" (stale on this point, next row) |
+| `docs/SAFETY-RESIDUALS.md:1766` | Z scale confirmed on the old head chain, 1000 steps = 10 mm (2026-10-18); unmeasured on any PLC chain |
+| `docs/SAFETY-RESIDUALS.md:3568` | the 17.778 R steps per degree is carried over, not measured on this machine (and the R motors were swapped) |
+| `docs/SAFETY-RESIDUALS.md:4730`, `:4738` | the blow cannot be reached (`blow_polarity_unproven`); whether the E-stop cuts the pump is not recorded |
+| `docs/HARDWARE-FINDINGS.md:33` | the old head's 12 home inputs plus 5V/GND |
+| `docs/HARDWARE-FINDINGS.md:195` | the machine is an 8-head machine, from `xzsj.txt` |
+| `docs/SAFETY-RESIDUALS.md:139-140` | the E-stop cuts motor power, not pneumatics; a held part stays held |
+| `webui-server.ps1:8444-8451` | a stop does not drop a held part; head-leg effect of `106r` unproven |
+| `docs/CYCLE.md:1041` | the cycle works one nozzle at a time; burst pick deferred |
+| `smt-contract/src/safety_state.rs:156-161`, `:315` | the as-built residual list; rotation feedback |
+
+The 12 `Send-Head-Udp` call sites, the stop door and the ICMP gate are cited in
+`HEAD-PLC.md` section 4.
+
+⚠ **Not done by this section** (the last step of the standing order): the `MigrationGap` rows
+(Z and R scale, home polarity and type, valve polarity, stop behaviour, speed and acceleration
+units, axis assignment, pulse level) are not yet written. `CLAUDE.md` carries a 2026-11-01 note
+under its controller table; the head row itself stays, as a record of what the board was.
+
+Logged in `docs/SAFETY-RESIDUALS.md` (2026-11-01, heading at line 5010) first, per `CLAUDE.md`,
+where the head leg of a stop, the E-stop's unrecorded reach and the gate list G0 to G8 are
+recorded with their own line numbers. Working document, with
+the gates, the wiring, the software link, the bench tests and the seller questions:
+[`docs/HEAD-PLC.md`](HEAD-PLC.md).

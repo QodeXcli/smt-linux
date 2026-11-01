@@ -1,0 +1,262 @@
+; P9_boot_to_safe.il.txt   Boot to safe: a fixed output pattern, a boot counter and an optional scan overrun.   BENCH PROGRAM. NOT COMPILED, NOT RUN. UNVERIFIED ON THE CLONE
+; STATUS (read first):
+;   - NOT compiled in GX Works2 and NOT run on any PLC or on the clone board. No PLC and no GX Works2 existed where this file was
+;     written. Offline evidence is a Python model of this exact text, written by the same author (see INDEX.md). It says nothing
+;     about the clone.
+;   - Standard FX3U instruction names only. Whether the clone accepts each one, and how it behaves, is UNKNOWN. Every part that
+;     depends on clone behaviour is marked CLONE-DEPENDENT.
+;   - DECIDED, NOT FITTED, NOT POWERED. The PLC is on the bench alone. Nothing of the machine is connected to it.
+;   - Not a safety function. It runs on an uncertified device with opaque firmware. The E-stop still needs a person.
+;   - Format: ';' starts an annotation (not typed into GX Works2). One instruction per line. A rung is the run of lines between two
+;     rung comments. The ladder sketch above each rung is drawn from the instruction lines. Entry steps: ladder/LADDER-README.md
+;     section 2. Cards (Persian): bench/BENCH-FA.md.
+; Tags: CONFIRMED (with source), INFERRED, GUESS, UNKNOWN, CLONE-DEPENDENT. Nothing in this file is CONFIRMED on the clone.
+; PURPOSE: see what every Y point does at power-up, RUN to STOP, STOP to RUN, Ethernet unplug and a scan overrun (cards T3 and T12 hardware part)
+;   with a KNOWN pattern held in RUN, over 20 power cycles. The results go on the results sheet.
+; DRIVES: only Y40-Y75 (octal), as a fixed pattern. It never writes Y0-Y37 (the presumed pulse and direction points).
+;   Put NOTHING on Y40-Y75 except test resistors or LEDs with resistors. No valve, no driver, no motor.
+; HOW TO USE:
+;   1. Enter, download, RUN. Pattern D50 = 0 (the default and the value of a cleared memory): points whose last octal digit is even
+;      (Y40 Y42 Y44 Y46 Y50 ... Y74) are ON, the odd ones are OFF. D50 = 1: all ON. D50 = 2: all OFF. Any other value: all OFF.
+;   2. Boot counter D200 (+1 per boot, if this clone keeps it). D2 = seconds since RUN. D0 = scan counter.
+;   3. Scan overrun, ONLY after card T2 showed that D55 is not retained and that the first-scan relay works: write D55 = 100,
+;      then 300, 1000, 2000, 3000, one value at a time. The overrun is D55 x D55 loop passes in one scan, once per write.
+;      Watch D12 of P3 or the monitor for the maximum scan time, the ERR lamp, the outputs and the Ethernet. D55 is clamped to 3000
+;      (9 million passes) so that the overrun is bounded, and it resets itself to 1 after the block. If the PLC trips, note the value.
+;      A PLC with no scan watchdog simply stays busy for the length of the overrun: that is also an answer.
+;   4. Never run the overrun with anything but test loads on Y40-Y75.
+; DEVICES:
+;   D0-D1 scan counter. D2 seconds. D50 pattern select. D55 overrun passes (default 1, clamp 1..3000). D90 scratch counter.
+;   D200 boot counter (retention UNKNOWN, card T2). T0 one-second tick. M8000 M8002 FX3U special relays (CLONE-DEPENDENT).
+
+; R0001 [P9] FIRST SCAN: boot counter +1, overrun disarmed (D55 = 1), seconds from 0. Placed before the overrun block on purpose (CLONE-DEPENDENT: M8002)
+;   |--[ M8002 ]--+-[INC D200]---+
+;   |             +-[MOV K1 D55]-+
+;   |             +-[MOV K0 D2]--+
+LD M8002
+INC D200
+MOV K1 D55
+MOV K0 D2
+
+; R0002 [P9] clamp the overrun: at most 3000
+;   |--[D55 > K3000 ]--[MOV K3000 D55]
+LD> D55 K3000
+MOV K3000 D55
+
+; R0003 [P9] clamp the overrun: at least 1
+;   |--[D55 < K1 ]--[MOV K1 D55]
+LD< D55 K1
+MOV K1 D55
+
+; R0004 [P9] scan counter (32 bit). D0 is the word plc_probe.py reads at address 0: it must change while the PLC runs
+;   |--[ M8000 ]--[DINC D0]
+LD M8000
+DINC D0
+
+; R0005 [P9] one-second tick (period 1.0 s plus one scan, CLONE-DEPENDENT: timer unit)
+;   |--[/T0 ]--(OUT T0 K10)
+LDI T0
+OUT T0 K10
+
+; R0006 [P9] seconds counter
+;   |--[ T0 ]--[INC D2]
+LD T0
+INC D2
+
+; R0007 [P9] pattern: Y40 is ON in pattern 0 (even) and in pattern 1
+;   |--+-[D50 = K0 ]-+--( Y40 )
+;   |  +-[D50 = K1 ]-+         
+LD= D50 K0
+OR= D50 K1
+OUT Y40
+
+; R0008 [P9] pattern: Y41 is ON in pattern 1 only
+;   |--[D50 = K1 ]--( Y41 )
+LD= D50 K1
+OUT Y41
+
+; R0009 [P9] pattern: Y42 is ON in pattern 0 (even) and in pattern 1
+;   |--+-[D50 = K0 ]-+--( Y42 )
+;   |  +-[D50 = K1 ]-+         
+LD= D50 K0
+OR= D50 K1
+OUT Y42
+
+; R0010 [P9] pattern: Y43 is ON in pattern 1 only
+;   |--[D50 = K1 ]--( Y43 )
+LD= D50 K1
+OUT Y43
+
+; R0011 [P9] pattern: Y44 is ON in pattern 0 (even) and in pattern 1
+;   |--+-[D50 = K0 ]-+--( Y44 )
+;   |  +-[D50 = K1 ]-+         
+LD= D50 K0
+OR= D50 K1
+OUT Y44
+
+; R0012 [P9] pattern: Y45 is ON in pattern 1 only
+;   |--[D50 = K1 ]--( Y45 )
+LD= D50 K1
+OUT Y45
+
+; R0013 [P9] pattern: Y46 is ON in pattern 0 (even) and in pattern 1
+;   |--+-[D50 = K0 ]-+--( Y46 )
+;   |  +-[D50 = K1 ]-+         
+LD= D50 K0
+OR= D50 K1
+OUT Y46
+
+; R0014 [P9] pattern: Y47 is ON in pattern 1 only
+;   |--[D50 = K1 ]--( Y47 )
+LD= D50 K1
+OUT Y47
+
+; R0015 [P9] pattern: Y50 is ON in pattern 0 (even) and in pattern 1
+;   |--+-[D50 = K0 ]-+--( Y50 )
+;   |  +-[D50 = K1 ]-+         
+LD= D50 K0
+OR= D50 K1
+OUT Y50
+
+; R0016 [P9] pattern: Y51 is ON in pattern 1 only
+;   |--[D50 = K1 ]--( Y51 )
+LD= D50 K1
+OUT Y51
+
+; R0017 [P9] pattern: Y52 is ON in pattern 0 (even) and in pattern 1
+;   |--+-[D50 = K0 ]-+--( Y52 )
+;   |  +-[D50 = K1 ]-+         
+LD= D50 K0
+OR= D50 K1
+OUT Y52
+
+; R0018 [P9] pattern: Y53 is ON in pattern 1 only
+;   |--[D50 = K1 ]--( Y53 )
+LD= D50 K1
+OUT Y53
+
+; R0019 [P9] pattern: Y54 is ON in pattern 0 (even) and in pattern 1
+;   |--+-[D50 = K0 ]-+--( Y54 )
+;   |  +-[D50 = K1 ]-+         
+LD= D50 K0
+OR= D50 K1
+OUT Y54
+
+; R0020 [P9] pattern: Y55 is ON in pattern 1 only
+;   |--[D50 = K1 ]--( Y55 )
+LD= D50 K1
+OUT Y55
+
+; R0021 [P9] pattern: Y56 is ON in pattern 0 (even) and in pattern 1
+;   |--+-[D50 = K0 ]-+--( Y56 )
+;   |  +-[D50 = K1 ]-+         
+LD= D50 K0
+OR= D50 K1
+OUT Y56
+
+; R0022 [P9] pattern: Y57 is ON in pattern 1 only
+;   |--[D50 = K1 ]--( Y57 )
+LD= D50 K1
+OUT Y57
+
+; R0023 [P9] pattern: Y60 is ON in pattern 0 (even) and in pattern 1
+;   |--+-[D50 = K0 ]-+--( Y60 )
+;   |  +-[D50 = K1 ]-+         
+LD= D50 K0
+OR= D50 K1
+OUT Y60
+
+; R0024 [P9] pattern: Y61 is ON in pattern 1 only
+;   |--[D50 = K1 ]--( Y61 )
+LD= D50 K1
+OUT Y61
+
+; R0025 [P9] pattern: Y62 is ON in pattern 0 (even) and in pattern 1
+;   |--+-[D50 = K0 ]-+--( Y62 )
+;   |  +-[D50 = K1 ]-+         
+LD= D50 K0
+OR= D50 K1
+OUT Y62
+
+; R0026 [P9] pattern: Y63 is ON in pattern 1 only
+;   |--[D50 = K1 ]--( Y63 )
+LD= D50 K1
+OUT Y63
+
+; R0027 [P9] pattern: Y64 is ON in pattern 0 (even) and in pattern 1
+;   |--+-[D50 = K0 ]-+--( Y64 )
+;   |  +-[D50 = K1 ]-+         
+LD= D50 K0
+OR= D50 K1
+OUT Y64
+
+; R0028 [P9] pattern: Y65 is ON in pattern 1 only
+;   |--[D50 = K1 ]--( Y65 )
+LD= D50 K1
+OUT Y65
+
+; R0029 [P9] pattern: Y66 is ON in pattern 0 (even) and in pattern 1
+;   |--+-[D50 = K0 ]-+--( Y66 )
+;   |  +-[D50 = K1 ]-+         
+LD= D50 K0
+OR= D50 K1
+OUT Y66
+
+; R0030 [P9] pattern: Y67 is ON in pattern 1 only
+;   |--[D50 = K1 ]--( Y67 )
+LD= D50 K1
+OUT Y67
+
+; R0031 [P9] pattern: Y70 is ON in pattern 0 (even) and in pattern 1
+;   |--+-[D50 = K0 ]-+--( Y70 )
+;   |  +-[D50 = K1 ]-+         
+LD= D50 K0
+OR= D50 K1
+OUT Y70
+
+; R0032 [P9] pattern: Y71 is ON in pattern 1 only
+;   |--[D50 = K1 ]--( Y71 )
+LD= D50 K1
+OUT Y71
+
+; R0033 [P9] pattern: Y72 is ON in pattern 0 (even) and in pattern 1
+;   |--+-[D50 = K0 ]-+--( Y72 )
+;   |  +-[D50 = K1 ]-+         
+LD= D50 K0
+OR= D50 K1
+OUT Y72
+
+; R0034 [P9] pattern: Y73 is ON in pattern 1 only
+;   |--[D50 = K1 ]--( Y73 )
+LD= D50 K1
+OUT Y73
+
+; R0035 [P9] pattern: Y74 is ON in pattern 0 (even) and in pattern 1
+;   |--+-[D50 = K0 ]-+--( Y74 )
+;   |  +-[D50 = K1 ]-+         
+LD= D50 K0
+OR= D50 K1
+OUT Y74
+
+; R0036 [P9] pattern: Y75 is ON in pattern 1 only
+;   |--[D50 = K1 ]--( Y75 )
+LD= D50 K1
+OUT Y75
+
+; R0037 [P9] scan overrun: D55 x D55 passes of one INC in this scan. The one rung that can make a scan long (bounded: D55 <= 3000, 9 million passes)
+;   |--[FOR D55]--[FOR D55]--[ M8000 ]--[INC D90]--[NEXT]--[NEXT]   (nested loop, no contact in front of FOR)
+FOR D55
+FOR D55
+LD M8000
+INC D90
+NEXT
+NEXT
+
+; R0038 [P9] disarm again after the block: D55 back to 1 (only reached if the scan survived)
+;   |--[ M8000 ]--[MOV K1 D55]
+LD M8000
+MOV K1 D55
+
+; R0039 [P9] end of program
+;   |--[END]
+END

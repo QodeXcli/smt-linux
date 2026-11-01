@@ -1,0 +1,162 @@
+; P4_pulse_probe.il.txt   Single-axis pulse probe: DPLSY on a candidate pin, bounded.   BENCH PROGRAM. NOT COMPILED, NOT RUN. UNVERIFIED ON THE CLONE. TEMPLATE
+; TEMPLATE: THIS FILE HAS NO EXECUTABLE LINES ON PURPOSE. DO NOT DOWNLOAD IT AS IT STANDS.
+;   Every instruction line starts with ';TPL '. Entered into GX Works2 as it stands (comments stripped) the file is an EMPTY
+;   program. The reason: the pulse pin(s) of this board are UNKNOWN. The seller's manual has not named them yet.
+;   To fill it in (a person with the seller's manual in hand):
+;     1. Replace every <<TOKEN>> (list below) by the device the manual names. A line that still contains '<<' is refused by
+;        GX Works2 on purpose.
+;     2. Remove the prefix:  sed -e 's/^;TPL //' P4_pulse_probe.il.txt > filled.il.txt
+;     3. Strip comments and blank lines as ladder/LADDER-README.md section 2 says, then enter the result.
+;   Pulse pin candidates: try Y0, Y1, Y2, ... in the order the seller's manual gives. Y numbers are OCTAL: after Y7 comes Y10.
+;   A real FX3U drives PLSY only from Y0, Y1, Y2 (transistor outputs). Whether this clone does the same is UNKNOWN.
+; STATUS (read first):
+;   - NOT compiled in GX Works2 and NOT run on any PLC or on the clone board. No PLC and no GX Works2 existed where this file was
+;     written. Offline evidence is a Python model of this exact text, written by the same author (see INDEX.md). It says nothing
+;     about the clone.
+;   - Standard FX3U instruction names only. Whether the clone accepts each one, and how it behaves, is UNKNOWN. Every part that
+;     depends on clone behaviour is marked CLONE-DEPENDENT.
+;   - DECIDED, NOT FITTED, NOT POWERED. The PLC is on the bench alone. Nothing of the machine is connected to it.
+;   - Not a safety function. It runs on an uncertified device with opaque firmware. The E-stop still needs a person.
+;   - Format: ';' starts an annotation (not typed into GX Works2). One instruction per line. A rung is the run of lines between two
+;     rung comments. The ladder sketch above each rung is drawn from the instruction lines. Entry steps: ladder/LADDER-README.md
+;     section 2. Cards (Persian): bench/BENCH-FA.md.
+; Tags: CONFIRMED (with source), INFERRED, GUESS, UNKNOWN, CLONE-DEPENDENT. Nothing in this file is CONFIRMED on the clone.
+; TOKENS:
+;   <<PULSE_Y>>  the pulse output point to try, for example Y0 (octal). From the seller's manual.
+;   <<DIR_Y>>    the direction output point that goes with it. From the seller's manual. Nothing is connected to either.
+; PURPOSE: produce a known, bounded pulse train on ONE candidate pulse pin so that its level, frequency and count can be measured (cards T4, T5).
+;   A bounded pulse train on one pin only. Nothing is connected to the header except the measuring instrument.
+; DRIVES: the one pin you put into <<PULSE_Y>> and the one you put into <<DIR_Y>>. NOTHING IS CONNECTED TO THE HEADER except a scope or
+;   logic analyser probe, or at least a LED with a resistor and a frequency-counting multimeter (card T4 says when a LED is allowed).
+;   No driver, no motor, no flat cable. Measure the static levels with a multimeter BEFORE any LED or load goes on a pin.
+; HOW TO USE:
+;   1. Fill the template (header). Download, RUN. Nothing pulses: D70-D73 hold a slow default and M10 is OFF.
+;   2. Set D70-D71 (frequency, Hz, 32 bit) and D72-D73 (pulses, 32 bit). Defaults: 2 Hz and 10 pulses = 5 s, visible on a LED.
+;      A 32 bit value above 32767 needs both words: 100000 = D70 34464 and D71 1; 400000 = 6784 and 6; 1000000 = 16960 and 15.
+;   3. Write M10 = 1 once to start one run. M11 ON sets the DIR point ON. M12 ON aborts at once (pulses stop in that scan).
+;   4. Hard bounds: pulses 1..1,000,000 and frequency 1..400,000 Hz (clamped every scan, never 0), a 60 s cap timer, the manual abort M12,
+;      and the RUN/STOP switch. One run per M10: M10 clears when the run ends. D80 runs finished, D81 aborts, D82 cap timeouts.
+;   5. Ramps: this program has NONE (PLSY has no ramp). A ramp test needs the seller's ramp instruction: see VARIANT B below.
+;   START DEFINITION: 'start' means write 1 into M10 ONCE (Device test, Modify device value; menu names UNVERIFIED, BENCH-FA.md 12.1 step 9).
+;      Do NOT use a forced registration or anything that holds a value against the program: it defeats 'RST M10', so the pass can repeat
+;      and the ABORT bit cannot clear M10. If a run repeats, cancel the force, then write M10 = 0.
+; DEVICES:
+;   D0-D1 scan counter. D70-D71 frequency (Hz). D72-D73 pulse count. D80 D81 D82 counters. M10 GO. M11 DIR level. M12 ABORT.
+;   M13 start pulse. M20 drive latch. M21 completion pulse. T1 cap timer (100 ms unit, K600 = 60 s). M8029 = FX3U 'instruction finished'
+;   flag (CLONE-DEPENDENT, from memory of the FX3U manual, not re-checked). DPLSY operand order S1 frequency, S2 count, D pin:
+;   CLONE-DEPENDENT, not re-checked.
+
+; R0001 [P4] FIRST SCAN: slow harmless defaults (2 Hz, 10 pulses), counters 0, everything disarmed (CLONE-DEPENDENT: M8002)
+;   |--[ M8002 ]--+-[DMOV K2 D70]--+
+;   |             +-[DMOV K10 D72]-+
+;   |             +-[MOV K0 D80]---+
+;   |             +-[MOV K0 D81]---+
+;   |             +-[MOV K0 D82]---+
+;   |             +-(RST M20 )-----+
+;   |             +-(RST M10 )-----+
+;   |             +-(RST M12 )-----+
+;TPL LD M8002
+;TPL DMOV K2 D70
+;TPL DMOV K10 D72
+;TPL MOV K0 D80
+;TPL MOV K0 D81
+;TPL MOV K0 D82
+;TPL RST M20
+;TPL RST M10
+;TPL RST M12
+
+; R0002 [P4] clamp frequency: at most 400000 Hz
+;   |--[D70 D> K400000 ]--[DMOV K400000 D70]
+;TPL LDD> D70 K400000
+;TPL DMOV K400000 D70
+
+; R0003 [P4] clamp frequency: at least 1 Hz
+;   |--[D70 D< K1 ]--[DMOV K1 D70]
+;TPL LDD< D70 K1
+;TPL DMOV K1 D70
+
+; R0004 [P4] clamp pulse count: at most 1000000 (the hard bound)
+;   |--[D72 D> K1000000 ]--[DMOV K1000000 D72]
+;TPL LDD> D72 K1000000
+;TPL DMOV K1000000 D72
+
+; R0005 [P4] clamp pulse count: at least 1 (0 means endless output on an FX3U PLSY)
+;   |--[D72 D< K1 ]--[DMOV K1 D72]
+;TPL LDD< D72 K1
+;TPL DMOV K1 D72
+
+; R0006 [P4] scan counter (32 bit). D0 is the word plc_probe.py reads at address 0: it must change while the PLC runs
+;   |--[ M8000 ]--[DINC D0]
+;TPL LD M8000
+;TPL DINC D0
+
+; R0007 [P4] ABORT: drive off, GO off, abort flag off, count the abort
+;   |--[ M12 ]--+-(RST M20 )-+
+;   |           +-(RST M10 )-+
+;   |           +-(RST M12 )-+
+;   |           +-[INC D81]--+
+;TPL LD M12
+;TPL RST M20
+;TPL RST M10
+;TPL RST M12
+;TPL INC D81
+
+; R0008 [P4] start edge: one-scan pulse when GO turns ON
+;   |--[ M10 ]--(PLS M13 )
+;TPL LD M10
+;TPL PLS M13
+
+; R0009 [P4] start: latch the drive only if it is not already latched
+;   |--[ M13 ]--[/M20 ]--(SET M20 )
+;TPL LD M13
+;TPL ANI M20
+;TPL SET M20
+
+; --------------------------------------------------------------------------------------------------------------
+; VARIANT B (vendor pulse or ramp instruction): if the seller's manual names a different instruction, replace ONLY the
+; rung 'THE pulse instruction' (R0010) by the vendor's instruction, keep the clamps, the drive contact M20, the
+; completion handling and the cap timer. Write the instruction name and operand order on the results sheet.
+; A ramp instruction (acceleration and deceleration) is tested the same way: same bounds, same abort.
+
+; R0010 [P4] THE pulse instruction (the only one). CLONE-DEPENDENT: instruction, operand order, 32 bit form, pin
+;   |--[ M20 ]--[DPLSY D70 D72 <<PULSE_Y>>]
+;TPL LD M20
+;TPL DPLSY D70 D72 <<PULSE_Y>> ;CLONE-DEPENDENT
+
+; R0011 [P4] direction point follows M11
+;   |--[ M11 ]--( <<DIR_Y>> )
+;TPL LD M11
+;TPL OUT <<DIR_Y>> ;CLONE-DEPENDENT
+
+; R0012 [P4] completion edge (CLONE-DEPENDENT: M8029 as the finished flag)
+;   |--[ M20 ]--[ M8029 ]--(PLS M21 )
+;TPL LD M20
+;TPL AND M8029
+;TPL PLS M21
+
+; R0013 [P4] run finished: drive off, GO off, count it
+;   |--[ M21 ]--+-(RST M20 )-+
+;   |           +-(RST M10 )-+
+;   |           +-[INC D80]--+
+;TPL LD M21
+;TPL RST M20
+;TPL RST M10
+;TPL INC D80
+
+; R0014 [P4] cap timer: 60 s after the drive latched (100 ms unit, CLONE-DEPENDENT)
+;   |--[ M20 ]--(OUT T1 K600)
+;TPL LD M20
+;TPL OUT T1 K600
+
+; R0015 [P4] cap expired (also covers a clone whose finished flag is not M8029): drive off, GO off, count it
+;   |--[ T1 ]--+-(RST M20 )-+
+;   |          +-(RST M10 )-+
+;   |          +-[INC D82]--+
+;TPL LD T1
+;TPL RST M20
+;TPL RST M10
+;TPL INC D82
+
+; R0016 [P4] end of program
+;   |--[END]
+;TPL END

@@ -1,0 +1,51 @@
+; P0_smoke.il.txt   Smoke test: connect, download, RUN, counters. No outputs.   BENCH PROGRAM. NOT COMPILED, NOT RUN. UNVERIFIED ON THE CLONE
+; STATUS (read first):
+;   - NOT compiled in GX Works2 and NOT run on any PLC or on the clone board. No PLC and no GX Works2 existed where this file was
+;     written. Offline evidence is a Python model of this exact text, written by the same author (see INDEX.md). It says nothing
+;     about the clone.
+;   - Standard FX3U instruction names only. Whether the clone accepts each one, and how it behaves, is UNKNOWN. Every part that
+;     depends on clone behaviour is marked CLONE-DEPENDENT.
+;   - DECIDED, NOT FITTED, NOT POWERED. The PLC is on the bench alone. Nothing of the machine is connected to it.
+;   - Not a safety function. It runs on an uncertified device with opaque firmware. The E-stop still needs a person.
+;   - Format: ';' starts an annotation (not typed into GX Works2). One instruction per line. A rung is the run of lines between two
+;     rung comments. The ladder sketch above each rung is drawn from the instruction lines. Entry steps: ladder/LADDER-README.md
+;     section 2. Cards (Persian): bench/BENCH-FA.md.
+; Tags: CONFIRMED (with source), INFERRED, GUESS, UNKNOWN, CLONE-DEPENDENT. Nothing in this file is CONFIRMED on the clone.
+; PURPOSE: prove that GX Works2 connects, a program downloads and runs, and something visibly toggles (card T1). Touches no Y point.
+; DRIVES: NOTHING. This program never writes any Y point, so no terminal of the board changes. Only D and M devices move.
+; HOW TO USE:
+;   1. Enter the instruction lines, download, switch to RUN.
+;   2. Monitor D0 (grows every scan), D2 (seconds), M0 (blinks once per second).
+;   3. Switch RUN to STOP and back: D2 and M0 restart from 0 only if this clone clears them (that is a retention fact, card T2).
+; DEVICES:
+;   D0-D1 scan counter (32 bit). D2 seconds since RUN. D3 low bit of D2. M0 follows D3 (blinks). T0 one-second tick (100 ms unit)
+;   M8000 always ON in RUN (FX3U name, CLONE-DEPENDENT). No first-scan relay is used in this program.
+
+; R0001 [P0] scan counter (32 bit). D0 is the word plc_probe.py reads at address 0: it must change while the PLC runs
+;   |--[ M8000 ]--[DINC D0]
+LD M8000
+DINC D0
+
+; R0002 [P0] one-second tick: self-resetting 100 ms timer, the T0 contact is ON for one scan every 1.0 s plus one scan time (CLONE-DEPENDENT: timer unit)
+;   |--[/T0 ]--(OUT T0 K10)
+LDI T0
+OUT T0 K10
+
+; R0003 [P0] seconds counter
+;   |--[ T0 ]--[INC D2]
+LD T0
+INC D2
+
+; R0004 [P0] low bit of the seconds counter
+;   |--[ M8000 ]--[WAND D2 K1 D3]
+LD M8000
+WAND D2 K1 D3
+
+; R0005 [P0] M0 blinks: ON when the low bit is 1 (a coil read of M0 by the probe shows it)
+;   |--[D3 <> K0 ]--( M0 )
+LD<> D3 K0
+OUT M0
+
+; R0006 [P0] end of program
+;   |--[END]
+END

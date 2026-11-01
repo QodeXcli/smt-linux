@@ -1,0 +1,174 @@
+{
+  "_status": "UNKNOWN. Every pin, the instruction family and the ramp unit are null on purpose. They are facts of the clone board (the seller's manual and the bench tests), and nothing in this repository knows them. gen_axis_blocks.py REFUSES to emit module B while any required value is null. Never fill this file with a guess; fill it from the manual or a measurement and write the source next to the value in _source. DECIDED 2026-11-01, NOT FITTED, NOT POWERED. CLONE-DEPENDENT. Not compiled or run on the target. Outputs at STOP, power-up and fault are UNKNOWN for the clone, and the ladder's valve policy cannot override a hardware default.",
+  "_tags": "CONFIRMED (with source), INFERRED, GUESS, UNKNOWN. Every value below is UNKNOWN until a _source says otherwise.",
+  "_source": {},
+  "_how_to_fill": {
+    "family": "\"PLSY\" (fixed-rate test blocks, ACCEL not honoured, bench only) or \"DRVI\" (relative moves, ramp register written from ACCEL). Both are FX3U instruction names and are UNVERIFIED on the clone.",
+    "start_timeout_ms": "Integer multiple of 10, 10 to 32760. How long a started move may show no pulse-busy flag before module B reports a pulse-engine fault. A measured number (bench), not a default.",
+    "ramp_reg_unit": "Only for family DRVI. Must be \"pulses_per_s2\" (the clone's ramp register takes the contract ACCEL as it is). Any other unit: the generator refuses, because no conversion is implemented and INTERFACE section 7 says to reject what cannot be realised.",
+    "axes[].pul / dir": "Y point names in octal, as on the silk, for example \"Y2\". Must be distinct across all 32 pins and must not be in reserved_outputs (the vacuum valves).",
+    "axes[].dir_positive_on": "true if the DIR output is ON for a positive move (a wiring fact, measured with the nozzle unloaded). false is allowed for PLSY only.",
+    "axes[].busy_flag": "The M device that is ON while this axis's pulse train runs (a clone hardware flag, distinct per axis, not in M0-M499 which module A and B own, not M8000 or M8002).",
+    "axes[].ramp_reg": "Only for family DRVI. The D device that takes the 32-bit ramp value of this axis."
+  },
+  "layout_id": 405,
+  "reserved_outputs": [
+    "Y40",
+    "Y41",
+    "Y42",
+    "Y43",
+    "Y44",
+    "Y45",
+    "Y46",
+    "Y47"
+  ],
+  "family": null,
+  "start_timeout_ms": null,
+  "ramp_reg_unit": null,
+  "axes": [
+    {
+      "index": 0,
+      "name": "Z1",
+      "pul": null,
+      "dir": null,
+      "dir_positive_on": null,
+      "busy_flag": null,
+      "ramp_reg": null
+    },
+    {
+      "index": 1,
+      "name": "Z2",
+      "pul": null,
+      "dir": null,
+      "dir_positive_on": null,
+      "busy_flag": null,
+      "ramp_reg": null
+    },
+    {
+      "index": 2,
+      "name": "Z3",
+      "pul": null,
+      "dir": null,
+      "dir_positive_on": null,
+      "busy_flag": null,
+      "ramp_reg": null
+    },
+    {
+      "index": 3,
+      "name": "Z4",
+      "pul": null,
+      "dir": null,
+      "dir_positive_on": null,
+      "busy_flag": null,
+      "ramp_reg": null
+    },
+    {
+      "index": 4,
+      "name": "Z5",
+      "pul": null,
+      "dir": null,
+      "dir_positive_on": null,
+      "busy_flag": null,
+      "ramp_reg": null
+    },
+    {
+      "index": 5,
+      "name": "Z6",
+      "pul": null,
+      "dir": null,
+      "dir_positive_on": null,
+      "busy_flag": null,
+      "ramp_reg": null
+    },
+    {
+      "index": 6,
+      "name": "Z7",
+      "pul": null,
+      "dir": null,
+      "dir_positive_on": null,
+      "busy_flag": null,
+      "ramp_reg": null
+    },
+    {
+      "index": 7,
+      "name": "Z8",
+      "pul": null,
+      "dir": null,
+      "dir_positive_on": null,
+      "busy_flag": null,
+      "ramp_reg": null
+    },
+    {
+      "index": 8,
+      "name": "R1",
+      "pul": null,
+      "dir": null,
+      "dir_positive_on": null,
+      "busy_flag": null,
+      "ramp_reg": null
+    },
+    {
+      "index": 9,
+      "name": "R2",
+      "pul": null,
+      "dir": null,
+      "dir_positive_on": null,
+      "busy_flag": null,
+      "ramp_reg": null
+    },
+    {
+      "index": 10,
+      "name": "R3",
+      "pul": null,
+      "dir": null,
+      "dir_positive_on": null,
+      "busy_flag": null,
+      "ramp_reg": null
+    },
+    {
+      "index": 11,
+      "name": "R4",
+      "pul": null,
+      "dir": null,
+      "dir_positive_on": null,
+      "busy_flag": null,
+      "ramp_reg": null
+    },
+    {
+      "index": 12,
+      "name": "R5",
+      "pul": null,
+      "dir": null,
+      "dir_positive_on": null,
+      "busy_flag": null,
+      "ramp_reg": null
+    },
+    {
+      "index": 13,
+      "name": "R6",
+      "pul": null,
+      "dir": null,
+      "dir_positive_on": null,
+      "busy_flag": null,
+      "ramp_reg": null
+    },
+    {
+      "index": 14,
+      "name": "R7",
+      "pul": null,
+      "dir": null,
+      "dir_positive_on": null,
+      "busy_flag": null,
+      "ramp_reg": null
+    },
+    {
+      "index": 15,
+      "name": "R8",
+      "pul": null,
+      "dir": null,
+      "dir_positive_on": null,
+      "busy_flag": null,
+      "ramp_reg": null
+    }
+  ]
+}

@@ -1,0 +1,170 @@
+; P7_stop_mid_move.il.txt   Stop mid-move on one axis: abort by hand or at a chosen count.   BENCH PROGRAM. NOT COMPILED, NOT RUN. UNVERIFIED ON THE CLONE. TEMPLATE
+; TEMPLATE: THIS FILE HAS NO EXECUTABLE LINES ON PURPOSE. DO NOT DOWNLOAD IT AS IT STANDS.
+;   Every instruction line starts with ';TPL '. Entered into GX Works2 as it stands (comments stripped) the file is an EMPTY
+;   program. The reason: the pulse pin(s) of this board are UNKNOWN. The seller's manual has not named them yet.
+;   To fill it in (a person with the seller's manual in hand):
+;     1. Replace every <<TOKEN>> (list below) by the device the manual names. A line that still contains '<<' is refused by
+;        GX Works2 on purpose.
+;     2. Remove the prefix:  sed -e 's/^;TPL //' P7_stop_mid_move.il.txt > filled.il.txt
+;     3. Strip comments and blank lines as ladder/LADDER-README.md section 2 says, then enter the result.
+;   Pulse pin candidates: try Y0, Y1, Y2, ... in the order the seller's manual gives. Y numbers are OCTAL: after Y7 comes Y10.
+;   A real FX3U drives PLSY only from Y0, Y1, Y2 (transistor outputs). Whether this clone does the same is UNKNOWN.
+; STATUS (read first):
+;   - NOT compiled in GX Works2 and NOT run on any PLC or on the clone board. No PLC and no GX Works2 existed where this file was
+;     written. Offline evidence is a Python model of this exact text, written by the same author (see INDEX.md). It says nothing
+;     about the clone.
+;   - Standard FX3U instruction names only. Whether the clone accepts each one, and how it behaves, is UNKNOWN. Every part that
+;     depends on clone behaviour is marked CLONE-DEPENDENT.
+;   - DECIDED, NOT FITTED, NOT POWERED. The PLC is on the bench alone. Nothing of the machine is connected to it.
+;   - Not a safety function. It runs on an uncertified device with opaque firmware. The E-stop still needs a person.
+;   - Format: ';' starts an annotation (not typed into GX Works2). One instruction per line. A rung is the run of lines between two
+;     rung comments. The ladder sketch above each rung is drawn from the instruction lines. Entry steps: ladder/LADDER-README.md
+;     section 2. Cards (Persian): bench/BENCH-FA.md.
+; Tags: CONFIRMED (with source), INFERRED, GUESS, UNKNOWN, CLONE-DEPENDENT. Nothing in this file is CONFIRMED on the clone.
+; TOKENS:
+;   <<PULSE_Y>>  the pulse output point to try, for example Y0 (octal). From the seller's manual.
+;   <<RB_LO>>     the 32 bit pulse-count readback device the seller names (low word), for example D8140 on a real FX3U for Y0 (from memory,
+;                 NOT checked, may differ on the clone). If the seller names none, the clone has no readback: write that down.
+;   <<RB_CLEAR>>  one full instruction line that clears that readback the way the seller says, for example DMOV K0 D8140.
+; PURPOSE: make a long bounded pulse train on one candidate pin and stop it in the middle, so that the pulses after the stop can be counted
+;   (card T8). The captured count after the stop is the reference; the readback is what is being tested.
+; DRIVES: the one pin you put into <<PULSE_Y>>. NOTHING IS CONNECTED TO THE HEADER except the measuring instrument. No driver, no motor.
+; HOW TO USE:
+;   1. Fill the template (header). Defaults: 10 kHz and 200000 pulses = 20 s. Hard bounds: pulses 1..1,000,000, frequency 1..400,000 Hz,
+;      a 60 s cap timer, M12 abort, RUN/STOP switch. Write M10 = 1 once to start.
+;   START DEFINITION: 'start' means write 1 into M10 ONCE (Device test, Modify device value; menu names UNVERIFIED, BENCH-FA.md 12.1 step 9).
+;      Do NOT use a forced registration or anything that holds a value against the program: it defeats 'RST M10', so the pass can repeat
+;      and the ABORT bit cannot clear M10. If a run repeats, cancel the force, then write M10 = 0.
+;   2. Stop methods: (a) write M12 = 1 mid-move (the drive point drops in that scan); (b) set the abort-at count D74-D75 (32 bit, 0 = off)
+;      before the start, the program then aborts itself when the live readback reaches that count; (c) the RUN/STOP switch.
+;      (d) A vendor stop instruction, if the manual has one, is a separate copy of this program: not included.
+;   3. D90-D91 is the live readback, it keeps updating after the stop. D96-D97 = the readback in the scan in which the stop was seen.
+;      After the stop: pulses after stop (readback) = D90 final minus D96. Compare with the captured pulses after the stop.
+;   4. All-axes stop is card T8 with P6 (its M12 stops every axis).
+; DEVICES:
+;   D0-D1 scan counter. D70-D71 frequency. D72-D73 pulse count. D74-D75 abort-at count. D80 runs finished, D81 aborts, D82 cap timeouts.
+;   D90-D91 live readback. D96-D97 readback at the stop. M10 GO. M12 ABORT. M13 start pulse. M15 auto-abort pulse. M20 drive latch.
+;   M21 completion pulse. T1 cap timer (CLONE-DEPENDENT: unit). M8029 finished flag (CLONE-DEPENDENT).
+
+; R0001 [P7] FIRST SCAN: defaults 10 kHz, 200000 pulses, no abort-at count, everything disarmed (CLONE-DEPENDENT: M8002)
+;   |--[ M8002 ]--+-[DMOV K10000 D70]--+
+;   |             +-[DMOV K200000 D72]-+
+;   |             +-[DMOV K0 D74]------+
+;   |             +-[MOV K0 D80]-------+
+;   |             +-[MOV K0 D81]-------+
+;   |             +-[MOV K0 D82]-------+
+;   |             +-(RST M20 )---------+
+;   |             +-(RST M10 )---------+
+;   |             +-(RST M12 )---------+
+;TPL LD M8002
+;TPL DMOV K10000 D70
+;TPL DMOV K200000 D72
+;TPL DMOV K0 D74
+;TPL MOV K0 D80
+;TPL MOV K0 D81
+;TPL MOV K0 D82
+;TPL RST M20
+;TPL RST M10
+;TPL RST M12
+
+; R0002 [P7] clamp frequency: at most 400000 Hz
+;   |--[D70 D> K400000 ]--[DMOV K400000 D70]
+;TPL LDD> D70 K400000
+;TPL DMOV K400000 D70
+
+; R0003 [P7] clamp frequency: at least 1 Hz
+;   |--[D70 D< K1 ]--[DMOV K1 D70]
+;TPL LDD< D70 K1
+;TPL DMOV K1 D70
+
+; R0004 [P7] clamp pulse count: at most 1000000 (the hard bound)
+;   |--[D72 D> K1000000 ]--[DMOV K1000000 D72]
+;TPL LDD> D72 K1000000
+;TPL DMOV K1000000 D72
+
+; R0005 [P7] clamp pulse count: at least 1 (0 means endless output on an FX3U PLSY)
+;   |--[D72 D< K1 ]--[DMOV K1 D72]
+;TPL LDD< D72 K1
+;TPL DMOV K1 D72
+
+; R0006 [P7] scan counter (32 bit). D0 is the word plc_probe.py reads at address 0: it must change while the PLC runs
+;   |--[ M8000 ]--[DINC D0]
+;TPL LD M8000
+;TPL DINC D0
+
+; R0007 [P7] live copy of the readback (CLONE-DEPENDENT: the device)
+;   |--[ M8000 ]--[DMOV <<RB_LO>> D90]
+;TPL LD M8000
+;TPL DMOV <<RB_LO>> D90 ;CLONE-DEPENDENT
+
+; R0008 [P7] auto-abort: the live readback has reached the abort-at count (only if that count is above 0)
+;   |--[ M20 ]--[D74 D> K0 ]--[D90 D>= D74 ]--(PLS M15 )
+;TPL LD M20
+;TPL ANDD> D74 K0
+;TPL ANDD>= D90 D74
+;TPL PLS M15
+
+; R0009 [P7] STOP: by hand (M12) or by the abort-at count (M15). Record the readback of this scan, drive off, GO off, count it
+;   |--+-[ M12 ]-+--+-[DMOV D90 D96]-+
+;   |  +-[ M15 ]-+  +-(RST M20 )-----+
+;   |               +-(RST M10 )-----+
+;   |               +-(RST M12 )-----+
+;   |               +-[INC D81]------+
+;TPL LD M12
+;TPL OR M15
+;TPL DMOV D90 D96
+;TPL RST M20
+;TPL RST M10
+;TPL RST M12
+;TPL INC D81
+
+; R0010 [P7] start edge: one-scan pulse when GO turns ON
+;   |--[ M10 ]--(PLS M13 )
+;TPL LD M10
+;TPL PLS M13
+
+; R0011 [P7] start: latch the drive and clear the readback the seller's way (CLONE-DEPENDENT)
+;   |--[ M13 ]--[/M20 ]--+-(SET M20 )-----+
+;   |                    +-[<<RB_CLEAR>>]-+
+;TPL LD M13
+;TPL ANI M20
+;TPL SET M20
+;TPL <<RB_CLEAR>> ;CLONE-DEPENDENT
+
+; R0012 [P7] THE pulse instruction (the only one). CLONE-DEPENDENT
+;   |--[ M20 ]--[DPLSY D70 D72 <<PULSE_Y>>]
+;TPL LD M20
+;TPL DPLSY D70 D72 <<PULSE_Y>> ;CLONE-DEPENDENT
+
+; R0013 [P7] completion edge (CLONE-DEPENDENT: M8029)
+;   |--[ M20 ]--[ M8029 ]--(PLS M21 )
+;TPL LD M20
+;TPL AND M8029
+;TPL PLS M21
+
+; R0014 [P7] run finished by itself: drive off, GO off, count it
+;   |--[ M21 ]--+-(RST M20 )-+
+;   |           +-(RST M10 )-+
+;   |           +-[INC D80]--+
+;TPL LD M21
+;TPL RST M20
+;TPL RST M10
+;TPL INC D80
+
+; R0015 [P7] cap timer: 60 s after the drive latched (CLONE-DEPENDENT: unit)
+;   |--[ M20 ]--(OUT T1 K600)
+;TPL LD M20
+;TPL OUT T1 K600
+
+; R0016 [P7] cap expired: drive off, GO off, count it
+;   |--[ T1 ]--+-(RST M20 )-+
+;   |          +-(RST M10 )-+
+;   |          +-[INC D82]--+
+;TPL LD T1
+;TPL RST M20
+;TPL RST M10
+;TPL INC D82
+
+; R0017 [P7] end of program
+;   |--[END]
+;TPL END

@@ -4721,9 +4721,9 @@ Working document: [`docs/HEAD-PLC.md`](HEAD-PLC.md).
 **READ ONLY. NOTHING FITTED, POWERED, CONNECTED, MEASURED OR SENT.** Every statement below is what a
 document or a seller says. None of it is something this board was seen to do, and no gate is
 passed from it. The head PLC stays **NO-GO for fitting until G0 to G8 pass**. Logged first in
-`docs/SAFETY-RESIDUALS.md` (2026-11-02, later entry, heading at line 5141), per `CLAUDE.md`. Working
-document: [HEAD-PLC.md](HEAD-PLC.md) (§1.3 gates re-read, §6.1 rules R6 to R8, §8.1 and §8.2
-questions, §10 evidence rows, first contact and stage plan).
+`docs/SAFETY-RESIDUALS.md` (2026-11-02, later entry, heading at line 5141; and, for §25.14, the entry of 2026-11-02 later again, heading at line 5209), per `CLAUDE.md`. Working
+document: [HEAD-PLC.md](HEAD-PLC.md) (§1.3 gates re-read, §6.1 rules R6 to R8, §8.1 to §8.3
+questions and replies, §10 evidence rows, first contact and stage plan).
 
 Tags used here, besides those of §23 and §24: **DOC** means, in this section only, a document the
 owner received for this PLC and states is the maker's and exact for his board (the F3U manual, the
@@ -4984,7 +4984,7 @@ both labelled assumed) are far below the ceiling; the ceiling matters at the spe
 ### 25.11 What stays UNKNOWN (no source gives it)
 
 1. The **physical pin order and orientation** of each pulse header and the **differential level** (only the label order `DIR+ DIR- PUL- PUL+`, the `+ Y Y +` sketch and "no 24 V").
-2. The **output state** at power-up, STOP, program error, watchdog, power loss and cable loss: the manual is silent; the chat's "same as Mitsubishi" (跟三菱一样) is a claim in a chat that names no state, which the lead read as "outputs OFF and pulses stop" (a reading), and the parts of the question about an all-outputs-disabled flag and the time to the first scan got no answer.
+2. The **output state** at power-up, STOP, program error, watchdog, power loss and cable loss: the manual is silent; the chat's "same as Mitsubishi" (跟三菱一样) is a claim in a chat that names no state, which the lead read as "outputs OFF and pulses stop" (a reading, withdrawn as a working expectation on 2026-11-02, later again, §25.14), and the parts of the question about an all-outputs-disabled flag and the time to the first scan got no answer.
 3. **Watchdog and scan time** ("10 ns" is not one).
 4. **Retentive write timing and endurance**, and which ranges are truly retentive.
 5. The **PLSY and PLSR operands**.
@@ -5024,5 +5024,32 @@ still in its box.
 
 **Written afterwards (same branch, same day).** `head-plc/ladder/axis_pins.json` was **partly filled** from this section's DOC evidence (pulse output, direction output and busy flag of all 16 axes; the Y10 to Y17 busy flags are INFERRED in position and DOC in block address; the axis-to-header assignment is a PROPOSAL). `family`, `start_timeout_ms`, `ramp_reg_unit`, every `dir_positive_on` and every `ramp_reg` stay **null** (bench facts), so `gen_axis_blocks.py` still refuses with exit 2 and lists 18 values. `head-plc/ladder/test_gen_axis_blocks.py` was extended with it (a renamed test and the new class `TestShippedPinTable`), and `head-plc/bench/BENCH-FA.md` and `head-plc/bench/RESULTS-FA.md` gained the Persian cards T15 to T17 and their result rows, with T0 to T14 updated. `regmap.json`, the layout id 0x0195 (405), the host link and `head_v0.il.txt` are unchanged. Nothing is MEASURED, no gate passes, nothing was run on a PLC, and no packet was sent. Logged in `docs/SAFETY-RESIDUALS.md` (2026-11-02, later entry, last paragraph) first.
 
-Logged in `docs/SAFETY-RESIDUALS.md` (2026-11-02, later entry, heading at line 5141) first, per `CLAUDE.md`.
+### 25.14 An unattributed text of about 10:18 UTC: header, output states and Modbus (added 2026-11-02, later again)
+
+The owner pasted a long Persian text, without saying who wrote it, apparently in reply to the three priority questions of `/mnt/project-files/head-board-burn/manufacturer-questions-batch2-zh-fa.md` (header pin order and level, output states, Modbus TCP). It is labelled **UNATTRIBUTED**: not CHAT (nothing says it came from the seller shop's chat) and not DOC (it is not a maker's document). It may have been written by a person or by a tool; the text does not say. Its wording is generic ("usually", "the common standard", "check the silkscreen", an analogy to a driver chip), and it cites the manual's own section 8.2 and pp.110 and 111 (in this PDF there are two sections numbered 8.2; the option-word table is on p.109 and pp.110 and 111 hold the socket instructions), so it adds nothing a reader of the manual and of general PLC practice could not write. **Nothing in it is MEASURED.** Logged in `docs/SAFETY-RESIDUALS.md` (2026-11-02, later again) first. If the owner says the seller wrote it, the label becomes CHAT and every comparison below stands.
+
+| Item | What the text says | Compared with the documents | Status |
+|---|---|---|---|
+| Header output type | 5 V differential line driver, "like an AM26C31" | The documents say "high-speed differential port ... do not connect 24 V" (§25.9) and give no voltage or chip | UNATTRIBUTED; chip class only |
+| Header levels and current | high about 3.5 to 5 V, low about 0 to 0.5 V, up to about 20 mA per pin | In no document of this board | UNATTRIBUTED; bench T4 |
+| Header pin order | pin 1 `PUL+`, 2 `PUL-`, 3 `DIR+`, 4 `DIR-`; "check the silkscreen" | The sketch reads `+ Y(dir) Y(pulse) +` (both outer pins `+`) with labels `DIR+ DIR- PUL- PUL+`. Read from one end that is `DIR+ DIR- PUL- PUL+`, from the other `PUL+ PUL- DIR- DIR+`. **The text matches neither**: it equals the second reading on the pulse pair (pins 1 and 2) with the direction pair exchanged, and puts `DIR-` on an outer pin. No notch orientation, no numbering rule | UNKNOWN stays; conflicts with the DOC sketch |
+| Before the first scan | all OFF (pulse, direction, general); no duration | The manual is silent | UNATTRIBUTED |
+| RUN/STOP switch to STOP | pulses OFF at once; direction "hold or OFF"; general "hold" | The manual is silent about the PLC's own STOP. "Hold or OFF" is not an answer | UNATTRIBUTED; contradicts the lead's OFF reading of "same as Mitsubishi" for `Y40` and up |
+| Stop by a communication command | all outputs "hold" | The text does not say what the command stops. If it leaves the PLC in STOP, this conflicts with the row above | UNATTRIBUTED; possibly inconsistent with the row above |
+| Program error, watchdog reset | all OFF | The manual is silent; a hardware watchdog is not described | UNATTRIBUTED |
+| Power loss | "floating or OFF" | Not an answer | UNATTRIBUTED |
+| Ethernet cable removed | all "hold", unless a network monitoring timer is defined | Not in the manual, which lists `R30107` (communication timeout 2000 ms) and `R30108` (retries 3) without saying what they govern (§25.8). If true, no PLC reaction to losing the host is documented; a heartbeat or acknowledgement timeout in the ladder (G6) would react | UNATTRIBUTED |
+| Pulse train when the PLC goes to STOP | stops at once ("the hardware stops pulsing") | The manual's stops are instruction stops (decelerated with ramps, immediate without; ZRN stops from creep without deceleration; §25.7); nothing says what a running train does at the PLC's STOP | UNATTRIBUTED |
+| Modbus TCP port | 502, "the standard port" | The manual puts socket 0's local port in `R30123`, default 0 (p.109), so the port is whatever is written there; 502 is a convention, not a documented default. The text gives 502 as the standard Modbus TCP port, not as this board's | UNATTRIBUTED; UNKNOWN as a fact about this board |
+| Modbus station number | "usually 1" | No register table of the manual gives the board's Modbus slave station number (the stations in IVRD, IVWR, IVMC and ADPRW operands are the board as master; `D8150` is the CAN station number) | UNATTRIBUTED; UNKNOWN |
+| `H0003` in `R30115` | "per the manual's table, if the protocol is enabled through the bits" | `R30115` bit 15 = 0 open, bits 14 to 8 type (0 TCP server), bits 7 to 0 mode (3 Modbus TCP slave): `H0003` is that table's composition, worked out here from the DOC table, not anyone's statement about the board | INFERRED from the DOC bit layout (as in §25.8); its effect untested |
+| When a socket word takes effect | "usually applied fully and stably after a power cycle or a hardware reset" | Not stated | UNATTRIBUTED; UNKNOWN |
+
+**Effect on §25.11.** Items 1 (pin order and level), 2 (output state) and 9 (the Modbus TCP port and how it is enabled) stay UNKNOWN. No row of §25.2 to §25.10 changes. The one change of reading: the lead's reading of "same as Mitsubishi" as "outputs OFF and pulses stop" (item 2 above) is withdrawn as a working expectation, because this text says the general outputs hold at STOP; the bench card T3 carries both as values to confirm or refute (`head-plc/bench/BENCH-FA.md`). If the general outputs do hold at STOP, a stopped PLC leaves the vacuum valves and any output wired as a driver enable as they were. A held vacuum valve is the open hold-or-drop decision of the owner; a held output wired as a driver enable keeps a driver energised with no pulses, which is not a safe state.
+
+**Residuals, restated, not softened.** This subsection changes none of them. The full list, in full, is the "Residuals, restated, not softened" paragraph of §25.13 above and the residuals section of the `docs/SAFETY-RESIDUALS.md` entry of 2026-11-02, later again (heading at line 5209). **No safety function is claimed. No gate closes. The PLC stays NO-GO until G0 to G8 pass.**
+
+⚠ **Not done by this subsection.** No code, test, tool, `regmap.json`, layout id or `axis_pins.json` changed; no packet was sent; nothing was run on the PLC, which is in its box.
+
+Logged in `docs/SAFETY-RESIDUALS.md` (2026-11-02, later again, heading at line 5209; the earlier 2026-11-02 evidence entry is at line 5141) first, per `CLAUDE.md`.
 Working document: [`docs/HEAD-PLC.md`](HEAD-PLC.md).

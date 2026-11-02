@@ -5052,4 +5052,43 @@ The owner pasted a long Persian text, without saying who wrote it, apparently in
 ⚠ **Not done by this subsection.** No code, test, tool, `regmap.json`, layout id or `axis_pins.json` changed; no packet was sent; nothing was run on the PLC, which is in its box.
 
 Logged in `docs/SAFETY-RESIDUALS.md` (2026-11-02, later again, heading at line 5209; the earlier 2026-11-02 evidence entry is at line 5141) first, per `CLAUDE.md`.
+
+### 25.15 A best-estimate bench build of the whole head program (added 2026-11-02, later still): every gap of the pin table filled with the closest estimate, in a separate file, nothing MEASURED
+
+**Why it exists.** At 10:51 and 10:55 UTC the owner asked for the program to be written in full, each unknown at what is thought closest to reality, so that the bench tests show which estimates hold. The canonical pin table `head-plc/ladder/axis_pins.json` keeps its 18 bench facts null and the generator still refuses it. The estimates live in a **separate** file, `head-plc/ladder/axis_pins.guess.json`, which `gen_axis_blocks.py --guess` reads to fill only what the canonical table leaves null. The output is `head-plc/ladder/head_v0.guess.il.txt` (drawing: `head_v0.guess.ladder.txt`), with every guessed value listed in a banner at the top of the file and again at the top of module B, and `.guess.` forced into the file name. **It is a build for the bench, not a program for the head**: fitting stays NO-GO until G0 to G8 pass (§25.13). Logged in `docs/SAFETY-RESIDUALS.md` (2026-11-02, later still) first.
+
+**Each estimate against the evidence of this section.**
+
+| Estimate | Value in the build | Evidence it rests on | Label | What would make it wrong | Bench test |
+|---|---|---|---|---|---|
+| Instruction family | `DDRVI` (32-bit relative positioning) | DRVI's operands are described (§25.6: count, frequency, pulse output, direction output) and it ramps from the channel's time words (§25.3). PLSY's operands are not described, and PLSY has no ramp | GUESS | DRVI not accepting Y10 to Y17 (the footnotes stop at Y007, §25.4); a ramp that ignores `+8`/`+9` | T5, T16 |
+| D block per channel | `D8340` ... `D8290`, same digits as the M base | §25.2 (bases DOC for all 16) | DOC (layout of Y10 to Y17 INFERRED, §25.3) | a Y10 to Y17 block with another layout | T15 |
+| Ramp words | `+8` and `+9`, both written with the same time | §25.3 (factory: `+8` acceleration, `+9` deceleration) and §25.4 (manual tables swap them) | DOC | a word width other than 16 bits, or a unit other than ms | T15 |
+| Ramp unit | ms | §25.3 (printed on the factory table) | DOC | as above | T15 |
+| Ramp time range | 50 to 5,000 ms | No document of this board prints a range. The value is the original FX3U's range as the author remembers it. The EXTR notes (pp.61 to 67) say a time or speed outside the setting range gives a position control error at start; that DRVI behaves the same is INFERRED | GUESS | a wider or narrower range (the move would be refused needlessly, or start and fault on the board) | T15 (write 49, 50, 5,000 and 5,001) |
+| Speed operand | 10 to 200,000 Hz | §25.5 (DRVI operand, 32-bit) | DOC | none in the documents; whether every channel reaches it is a separate question (§25.5, T6) | T5 |
+| Count operand | ±999,999, 0 excluded | §25.6 (DRVI operand, 32-bit) | DOC | none in the documents | T5 |
+| Maximum-speed and base-speed words | maximum := the move's own speed, base := 0 | §25.3 (`+3`/`+4` maximum, 32-bit by the merged cells; `+2` base) | DOC for the words, PROPOSAL for the values | a maximum below the move's speed clipping the move, or a word the pulse engine does not read | T15 |
+| Ramp enable | `M8338` held ON every scan | §25.3 (one flag for all channels) and §25.7 (OFF means a frequency change with no ramp, described for PLSV) | DOC meaning, GUESS that DRVI uses it | DRVI ramping only with it OFF (unlikely; the manual describes OFF as "no ramp") | T15 |
+| Abort | drive contact OFF, then the block's `+9` flag | §25.3 (`+9` labelled "pulse stop command", no description) and §25.7 (contact OFF gives a decelerated stop and no `M8029`) | DOC label, GUESS meaning | the flag meaning something else on this clone; the stop being decelerated anyway | T15 step 3, T8-09, T8-11, T15-16, T15-17 |
+| Start timeout | 200 ms from the request to the busy flag | none for this board; a scan of 5 to 20 ms is plausible for about 11,600 steps (INFERRED from the FX step formula) | GUESS | a scan above about 20 ms, or a busy flag that rises late | T2, T18-08, T5 |
+| Direction polarity | ON = positive, all 16 | DDRVI drives the direction output itself; ON for a positive count is the original FX3U's convention | INFERRED | the opposite level on this clone (which way a nozzle moves is set at commissioning in any case) | T16-13 |
+| The four ceilings | Z and R: 200,000 pulses/s, 4,000,000 pulses/s² | pulse-engine limits: the 200,000 Hz operand (§25.5) and 1000 x 200,000 / 50 ms | GUESS | they are not mechanical limits and are never used as such | T5 to T7 |
+
+**How the ramp question was removed rather than guessed.** Two things the documents leave open would each change the realised ramp: which of `+8` and `+9` is acceleration (§25.4), and whether a ramp time spans base speed to the maximum-speed register or base speed to the move's own speed (neither the manual nor the factory table says). The build writes the **same** time to both words, and sets the maximum-speed register to the move's own speed with base 0, so both readings of each question give the same ramp. The time is `ceil(1000 x SPEED / ACCEL)` ms, rounded up so that the realised acceleration is never above the request. A move whose time falls outside the guessed range, or whose speed or count falls outside the DOC operand ranges, is **refused** by the PLC as a PULSE_ENGINE fault with a reason code, never clipped or split (`head-plc/INTERFACE.md` §7.2).
+
+**What the build adds to the hazards of §25.4 and §25.7.**
+
+- **COM2 collisions.** Each move writes `+2`, `+3`/`+4`, `+8` and `+9` of the channel block. For Y4 that is `D8412` to `D8414`, `D8418` and `D8419`, all inside the RS2 channel-2 range of §25.4; for Y6 it is `D8438` (the manual's COM2 error code) and `D8439`. No COM2 setting and no RS or RS2 instruction is used. The build reads back every word it wrote in the same scan and refuses the move if one did not keep its value; that cannot show a word that kept the value but is not the one the pulse engine reads. T15 reads the Y4 and Y6 blocks first for this reason.
+- **`M8029` is not used.** §25.7 says it does not operate on an abort. The build uses the busy flag and the start timeout only.
+- **Same output, BUSY ON.** §25.7 says no positioning instruction naming the output can run while its busy flag is ON. Module A already refuses a move to a busy axis; the build adds nothing here.
+- **The abort's `+9` flag is released before the next move** of that channel (in the same rung that writes the ramp words). If the clone latches that flag differently, a channel could stay stopped: T8 checks that the next move after an abort runs.
+
+**What this subsection does not change.** No row of §25.2 to §25.14 changes and no label is raised. §25.11 (what stays UNKNOWN) stands in full: an estimate fills a field in a bench build, it does not answer the question. The canonical `head_v0.il.txt` keeps its ceilings at 0 and so keeps ARM refused; the guess build has non-zero ceilings and so allows ARM, which on the bench with nothing connected drives test loads only. `regmap.json`, the layout id (0x0195, 405) and the host code are unchanged.
+
+**Residuals, restated, not softened.** This subsection changes none of them; the full list is the "Residuals, restated, not softened" paragraph of §25.13 and the residuals section of the `docs/SAFETY-RESIDUALS.md` entry of 2026-11-02, later still. **No safety function is claimed. No gate closes. The PLC stays NO-GO until G0 to G8 pass.**
+
+⚠ **Not run, not fitted.** The build ran only on the repository's Python model of the ladder with a Python stand-in for the pulse engine, written by the same author. It was not compiled in GX Works2 and not loaded on any PLC. No packet was sent; the PLC is in its box.
+
+Logged in `docs/SAFETY-RESIDUALS.md` (2026-11-02, later still, heading at line 5252) first, per `CLAUDE.md`.
 Working document: [`docs/HEAD-PLC.md`](HEAD-PLC.md).

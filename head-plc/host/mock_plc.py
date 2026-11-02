@@ -24,6 +24,13 @@ WHAT IS IDEALISED OR INVENTED (CLONE-DEPENDENT: every item below is UNKNOWN for 
   pulse generation                               IDEALISED trapezoid, an exact pulse tally, no jitter,
                                                  no lost steps, NO pulses after a stop, no ramp unit.
                                                  It models nothing of the clone's pulse engine.
+  body="guess_ms" (optional, added 2026-11-02)   a model of the best-estimate build's motion body
+                                                 (INTERFACE.md section 7.2): after module A accepts a
+                                                 move, the speed, count and ramp-time window is applied
+                                                 and a refusal becomes a PULSE_ENGINE fault with the
+                                                 reason kept in guess_reason (the build's D1100+a). It
+                                                 is written by the same author as the build: a model of
+                                                 the build as section 7.2 states it, never of the board.
   CAP words                                      contract default is 0 (ARM refused). ILLUSTRATIVE_CAPS
                                                  are invented numbers for tests, NOT measured.
   connection limit behaviour                     accept then close when over the limit (a guess)
@@ -49,6 +56,13 @@ REGMAP_PATH = os.path.normpath(os.path.join(HERE, os.pardir, "regmap.json"))
 
 # Invented ceilings so a test can ARM. NOT measured, NOT from the board (the contract default is 0).
 ILLUSTRATIVE_CAPS = (20000, 200000, 40000, 400000)  # Z speed, Z accel, R speed, R accel
+
+# The window of the best-estimate build (INTERFACE.md 7.2), as ladder/axis_pins.guess.json states it (speed and count
+# DOC, ramp time GUESS). A test checks these against that file so the two cannot drift apart silently.
+GUESS_MS_WINDOW = {"speed_hz_min": 10, "speed_hz_max": 200000, "count_abs_max": 999999,
+                   "ramp_time_ms_min": 50, "ramp_time_ms_max": 5000}
+GUESS_MS_CAPS = (200000, 4000000, 200000, 4000000)   # the build's four ceilings (GUESS pulse-engine numbers, not mechanics)
+GUESS_REASON = {"NONE": 0, "RANGE": 1, "READBACK": 2, "START_TIMEOUT": 3}   # D1100+a of the build; only RANGE is modelled
 
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 
@@ -381,7 +395,7 @@ class MockPlc:
                  default_valve_policy=None, retain="latched", power_up_outputs=0, max_connections=4,
                  unit_id=1, modbus_offset=0, mc_offset=0, max_read_regs=125, max_write_regs=123,
                  check_invariants=True, answer_in_stop=True, valve_y_base=0o40, home_x_base=0,
-                 apply_after_close=False):
+                 apply_after_close=False, body="ideal", guess_window=None):
         self.rm = regmap if isinstance(regmap, dict) else load_regmap(regmap)
         self.C = ContractMap(self.rm)
         self.clock = clock if clock is not None else FakeClock()
@@ -402,6 +416,12 @@ class MockPlc:
         # client closed the connection? False: dropped. True: applied (the stale-frame case).
         self.apply_after_close = apply_after_close
         self.valve_y_base, self.home_x_base = valve_y_base, home_x_base
+        if body not in ("ideal", "guess_ms"):
+            raise ValueError("body must be 'ideal' or 'guess_ms'")
+        self.body = body
+        self.guess_window = dict(GUESS_MS_WINDOW, **(guess_window or {}))
+        self.guess_reason = [0] * 16       # the build's D1100+a: reason of the last refusal of axis a (guess_ms only)
+        self.guess_ramp_ms = [0] * 16      # the build's D1072+a: last ramp time of axis a, ms (guess_ms only)
         pol = self.C.regs["CFG_VALVE_POLICY"]["default"] if default_valve_policy is None else default_valve_policy
         self.boot_policy = pol
 
@@ -901,13 +921,35 @@ class MockPlc:
             if name == "SET_COUNT":
                 ax.count, ax.valid, ax.aborted = tgt, True, False
                 continue
+            delta = (tgt - ax.count) if name == "MOVE_ABS" else tgt
+            if self.body == "guess_ms" and delta != 0:      # module B of the best-estimate build (INTERFACE.md 7.2)
+                self.guess_reason[a] = GUESS_REASON["NONE"]  # cleared at each request
+                ok, ac = self._guess_ms_body(a, delta, sp, ac)
+                if not ok:                                   # accepted by module A, refused by module B: a fault, no pulse.
+                    ax.done, ax.aborted = False, False       # module A clears DONE and ABORTED on accepting a move (R0303)
+                    continue
             ax.aborted = False
-            ax.start(now_us, (tgt - ax.count) if name == "MOVE_ABS" else tgt, sp, ac)
+            ax.start(now_us, delta, sp, ac)
             if ax.busy:
                 moving.add(a)
         if moving:
             self.pending.append((seq, moving))
         return 0, None
+
+    def _guess_ms_body(self, a, delta, speed, accel):
+        """Module B of the best-estimate build for one axis (INTERFACE.md 7.2 steps 1 and 2). Returns (ok, realised
+        acceleration). A refusal keeps reason 1 in guess_reason[a] and queues a PULSE_ENGINE fault, which the next
+        scan collects as a stop event (cause FAULT), as PFAULT does in the build. Read-back (2) and the start timeout
+        (3) are not modelled: in this model every word keeps its value and every channel starts."""
+        w = self.guess_window
+        t = (1000 * speed + accel - 1) // accel             # module A refused SPEED or ACCEL of 0
+        self.guess_ramp_ms[a] = t
+        if (not w["speed_hz_min"] <= speed <= w["speed_hz_max"] or abs(delta) > w["count_abs_max"]
+                or not w["ramp_time_ms_min"] <= t <= w["ramp_time_ms_max"]):
+            self.guess_reason[a] = GUESS_REASON["RANGE"]
+            self._pending_faults.append((a, self.C.FAULT["PULSE_ENGINE"]))
+            return False, accel
+        return True, (1000.0 * speed) / t                   # rounding t up keeps the realised value at or below the request
 
     # ---- stage 4 and 5
     def _execute(self, now_us):

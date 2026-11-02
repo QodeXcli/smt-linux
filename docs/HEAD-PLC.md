@@ -116,7 +116,7 @@ it. **No gate is passed.**
 - **G3.** A per-line target state is defined first, from hamed's hold-or-drop vacuum decision and each driver's enable polarity. Then output states are measured at RUN to STOP, power-up, CPU or watchdog fault, and Ethernet loss. "All off" is NOT automatically the target (see section 3.6).
 - **G4.** Concurrent axes with exact counts and independent ramps proven, at the rates needed now and at the speeds the project wants.
 - **G5.** A working Ethernet protocol with at least 3 simultaneous host connections (main, stop door, link worker), plus GX Works2 occupying a slot while commissioning. Two of the documented clone behaviours fail this: the 2-channel Modbus class and the one-connection-per-port MC class.
-- **G6.** The ack, heartbeat and watchdog ladder is proven on the bench. The decision on blocking versus queued writes is made (section 4.5). The stop path is shown not to block.
+- **G6.** The ack, heartbeat and watchdog ladder is proven on the bench. The decision on blocking versus queued writes is made (section 4.5; **made 2026-11-02 12:10 UTC: queued**). The stop path is shown not to block.
 - **G7.** Docs-first entries are written BEFORE any hardware change, including a replacement in Part A, and the stop and E-stop arrangement is decided.
 - **G8.** First-motion conditions: axis uncoupled or nozzle clear of board and feeders, low current, slow speed, homing direction and sensor polarity proven on that axis. No controller-enforced travel limit exists; the 42 mm Z limit is host-only.
 
@@ -136,7 +136,7 @@ heading at line 5141).
 | **G3** target state defined by the owner, then outputs measured at transitions | One chat line, "same as Mitsubishi" (CHAT, about 05:32 UTC), which names no state and no group. The manual is silent (a text search found no power-up statement, no "all outputs off" flag and no cable-loss text). A RUN/STOP slide switch is on the board and is now a thing to test. | The target state is still the owner's hold-or-drop decision. The chat line is not a number and is not a pass for any line. The parts of the question about an all-outputs-disabled flag and the time to the first scan got no answer. **Added later on 2026-11-02:** an UNATTRIBUTED text (about 10:18 UTC, §8.3) says the general outputs "hold" at STOP and after a pulled cable, which is the opposite of the lead's OFF reading of the chat line for `Y40` and up; if a communication stop leaves the PLC in STOP it conflicts with itself (the question asked it as a separate event), and it is not a number either. T3 carries both claims. | NOT PASSED |
 | **G4** concurrent axes, exact counts, independent ramps, at the needed and the target rates | Per-channel speed and ramp registers (DOC for Y0 to Y7; the Y10 to Y17 layout is INFERRED), CHAT per-axis rates (300 kHz for the first 8, 200 kHz for the last 8), instruction operand limits. Planning ceiling: 200 kHz per axis. | No concurrency, exact count, stop behaviour or independence is shown. Any total or CPU-load limit is unanswered. Whether the instructions accept Y10 to Y17 is not documented (footnotes name Y0 to Y7). PLSY and PLSR operands are not described. | NOT PASSED |
 | **G5** a working protocol with at least 3 host connections plus GX Works2 | A documented socket model: 8 sockets, the same IP and port count as one connection, frames handled once per scan, sockets 0 to 3 closed and 4 to 7 open at the factory, Modbus TCP only as socket mode 3 (§25.8). | No connection was ever opened to the board. The Modbus TCP port is not stated. The number of simultaneous host connections, and whether GX Works2 takes a slot, are unmeasured. Documented unauthenticated writes and default-open sockets make the exposure larger (rule R8). | NOT PASSED |
-| **G6** ack, heartbeat and watchdog ladder proven; blocking or queued decided; stop path not blocking | Named hazards the ladder must handle: M8029 does not operate on a mid-move abort, BUSY OFF does not mean stopped, an in-RUN edit decelerates the axis, limit flags are program bits, no cyclic writes to retentive registers (R7). | Nothing is proven on the bench, the blocking-or-queued decision (4.5) is still not made, and `head_v0` writes words every scan in ranges that may be retentive (open item, 10.5). | NOT PASSED |
+| **G6** ack, heartbeat and watchdog ladder proven; blocking or queued decided; stop path not blocking | Named hazards the ladder must handle: M8029 does not operate on a mid-move abort, BUSY OFF does not mean stopped, an in-RUN edit decelerates the axis, limit flags are program bits, no cyclic writes to retentive registers (R7). | Nothing is proven on the bench, and `head_v0` writes words every scan in ranges that may be retentive (open item, 10.5). The blocking-or-queued decision (4.5) was made by the owner on 2026-11-02 at 12:10 UTC (queued); that meets one clause of G6, not the gate. | NOT PASSED |
 | **G7** docs-first before any hardware change; stop and E-stop arrangement decided | Nothing. This update changes no hardware, so no hardware docs-first entry is due by it. | The stop and E-stop arrangement for the head is still the owner's undecided choice (3.7). | NOT PASSED |
 | **G8** first-motion conditions | The homing and jog hazards of the instructions: ZRN stops from creep without deceleration, a DOG on any input other than X0, X1, X4 or X5 is scan dependent, DSZR cases 3 and 4 run onto a limit switch, PLSV sign change, DVIT rules (§25.7). Limit flags are M bits and no page says a physical input feeds them (INFERRED from the silence). | No controller-enforced travel limit exists. A ladder that copies a sensor into a limit flag is an interlock inside an uncertified device, not a limit. The 42 mm Z limit stays host-only. Homing direction and sensor polarity are unproven on every axis. | NOT PASSED |
 
@@ -435,7 +435,7 @@ The register contract is `head-plc/INTERFACE.md`. Its properties:
 - ⚠ These are interlocks inside an uncertified device. They depend on the ladder, the scan, the
   pulse engine and the outputs all working. **They are not a safety function.**
 
-### 4.5 Blocking versus queued writes: a decision is required, and it overturns "keep the return contract"
+### 4.5 Blocking versus queued writes: decided 2026-11-02 (queued), and it overturns "keep the return contract"
 
 - Today `Send-Head-Udp` (`webui-server.ps1:813`) is fire-and-forget and costs microseconds. The
   stop core is ordered boards-first because the board frames cost about 2 ms
@@ -454,7 +454,10 @@ The register contract is `head-plc/INTERFACE.md`. Its properties:
   an unconfirmed command is re-driven only within a bounded age and never after a stop, and the stop door reports a stop as
   acknowledged only on evidence (an acknowledged write, or `STOP_REQ_COUNT` moving). They are rules for a PowerShell port, not
   a proof that one works.
-- Status: **DECISION REQUIRED, NOT MADE** (gate G6).
+- Status: **DECIDED by the owner, 2026-11-02 12:10:25 UTC: queued writes through a link worker, the stop on its own
+  pre-opened connection** (`docs/SAFETY-RESIDUALS.md`, entry "writes to the head PLC go through a queue", logged first).
+  Until then this line read "DECISION REQUIRED, NOT MADE (gate G6)". The decision meets G6's "decided" clause only: the
+  ladder proof on the bench and T13 (the stop path does not block) are still required, and G6 stays NOT PASSED.
 
 ### 4.6 Host changes (later stage; nothing in `webui-server.ps1` or `cycle.ps1` is touched yet)
 
@@ -849,7 +852,7 @@ stands:
 - The motion ladder body (homing, ramps, completion): CLONE-DEPENDENT. The offline parts that can
   be written now, and the parts that wait for the bench, are in 10.5.
 - Host integration into `webui-server.ps1` and `cycle.ps1` (section 4.6): a later stage. The
-  blocking-versus-queued decision (4.5) comes first.
+  blocking-versus-queued decision (4.5) came first, and was made on 2026-11-02 (queued).
 - Any wiring: G0 to G8.
 - `CLAUDE.md` now carries three 2026-11-01 notes: two under the controller table (the head row stays, as a
   record of what the board was and what the host still sends it) and one after the "do not propose" paragraph
@@ -911,12 +914,14 @@ and read-protection byte over a debug probe (a separate decision, with its own d
 before it is done, `docs/HARDWARE-FINDINGS.md` §24.4), and whether to buy the STM32F4 source
 project (its pre-payment questions remain the gate, §24.5). The hold-or-drop decision, the stop
 and E-stop arrangement for the head, and the blocking-or-queued decision of
-`docs/SAFETY-RESIDUALS.md` (2026-11-01, outstanding decisions 1 to 3) are unchanged.
+`docs/SAFETY-RESIDUALS.md` (2026-11-01, outstanding decisions 1 to 3) are unchanged. (Later the same
+day the blocking-or-queued decision was made: queued, 2026-11-02 12:10 UTC, section 4.5.)
 
 **Note, 2026-11-02, later (nothing is decided by it).** The maker's documents and the chat add to
 item 7 only one line, "same as Mitsubishi" (CHAT), which names no state. Items 1 to 8 and the
 decisions above are exactly where they were: the hold-or-drop decision, the stop and E-stop
-arrangement for the head, and the blocking-or-queued decision stay **open and the owner's**. The
+arrangement for the head, and the blocking-or-queued decision stay **open and the owner's** (the last
+was made later the same day, 12:10 UTC: queued, section 4.5). The
 V8.8 note above is a different lineage; where it and §25 disagree for this unit, §25 is the
 working assumption, untested. Whether to send follow-up questions 27 to 39 (8.2), and where to
 keep the evidence files (they are outside this repository), are the owner's calls.
@@ -1164,13 +1169,15 @@ of each channel (DOC, Y10 to Y17 layout INFERRED; T15-03, T15B); the maximum-spe
   `D8000` to `D8511`, which the documents mark retentive and which T17 cannot test (R8). Module A's
   per-scan words are the larger exposure and the open R7 conflict of 10.5 is unchanged: T18 runs only
   after T17 names those ranges volatile, and no soak with repeated moves is run with this build.
-- **Motion through the build has no bench step yet.** Module A needs a heartbeat at least every
+- **Motion through the build needs a laptop program.** Module A needs a heartbeat at least every
   500 ms, ARM with the config words and MOVE with a sequence number and check word; that cannot be
-  done by hand in GX Works2, and the laptop-side script for it has not been written.
+  done by hand in GX Works2. Until 2026-11-02 about 12:10 UTC no such program existed; section 11.5
+  describes the one written then.
 - **Unchanged:** `regmap.json`, the layout id 0x0195 (405), every opcode, code and rejection order;
   the canonical table and build; the gates (G0 to G8 not passed); the verdict (NO-GO for fitting,
   bench evaluation of the board alone on a separate laptop is "proceed"); the open owner decisions
-  (hold or drop, the stop and E-stop arrangement for the head, blocking or queued writes).
+  (hold or drop, and the stop and E-stop arrangement for the head; blocking or queued writes was
+  decided later the same day, 12:10 UTC: queued, section 4.5).
 
 ### 11.4 Residuals (restated, not softened)
 
@@ -1186,3 +1193,59 @@ unknown retention, and its Ethernet writes are unauthenticated; a stop must reac
 over three links, and the arm gate and admission check are per command, not per link. The full list
 is section 9.4 and the `docs/SAFETY-RESIDUALS.md` entry of 2026-11-02, later still.
 **A best-estimate value passes no gate. No safety function is claimed anywhere in this document.**
+
+### 11.5 The bench driver `head-plc/tools/plc_bench.py` (added 2026-11-02, later again)
+
+**Why.** Card T18 step 5 had no steps because nothing could send the heartbeat, ARM and a move
+(11.3). At 11:56 and 11:58 UTC the owner asked for everything to be written, ending in coordination
+with the ZMC, and described the target split: the gantry on the ZMC303X, every nozzle function on
+the new PLC (`docs/SAFETY-RESIDUALS.md`, entry "a bench driver that can write to the head PLC",
+logged first). This section is the bench driver only. The host integration and the coordination
+with the ZMC are a later step with their own entry.
+
+**What it is.** A laptop program on top of the reference link `head-plc/host/plc_link.py` (three
+connections: main, stop door, heartbeat worker). **It writes to the PLC**, unlike `plc_probe.py`.
+Python standard library only; run it with `python -I`.
+
+| Mode | What it does | What it writes |
+|---|---|---|
+| `status` | One read of STATUS, CAPS and the 16 AX_STATUS blocks through the main connection only, printed with the decoded flags | Nothing |
+| `session` | An interactive prompt: `status`, `axes`, `window`, `clear`, `arm`, `disarm`, `zero`, `move`, `moveto`, `valve`, `stop`, `stopall`, `help`, `quit` | The heartbeat, the ARM config and every command typed |
+| `t18` | The guided motion steps of card T18 (step 5, rows T18-13 to T18-26), one at a time, each with what to watch on the scope and the LEDs and what the build is expected to do | The heartbeat, the config and the commands of each step |
+
+**Guards** (code in a laptop program, none a safety function; the full list is the
+`docs/SAFETY-RESIDUALS.md` entry):
+
+- the target is a literal private, loopback or link-local IPv4 address and never one of this
+  machine's recorded addresses (the list is imported from `plc_probe.py`; no override);
+- nothing runs without `--confirm-bench-only`; the Modbus port has no default (§25.8 does not state it);
+- every move is checked against the build's window before it is sent, with the window read from
+  `axis_pins.json` and `axis_pins.guess.json` through `gen_axis_blocks.apply_guess`, so the program
+  and the build cannot disagree; only a command carrying `--outside-window` is sent outside it, for
+  the T18 steps that must show the build refusing such a move;
+- CLEAR_FAULT asks the operator to type the STOP_EPOCH just shown (H11);
+- Ctrl+C sends the stop through the door first; `quit` switches every valve output off, sends the
+  stop and closes, and the PLC's watchdog trips on its own when the heartbeat ends;
+- every command and answer is logged to a JSON line before the next action;
+- the ARM ceilings default to the assumed mechanics of section 2.1 (Z 1,000 pulses/s and
+  20,000 pulses/s², R 5,900 pulses/s and 118,000 pulses/s², GUESS), never to the build's
+  pulse-engine ceilings; the valve policy has no default, and the bench choice is not the owner's
+  hold-or-drop decision for the head.
+
+**What the T18 steps exercise** (axis 0 by default, the header the scope is on): the boot state,
+CLEAR_FAULT with the epoch, ARM, an operator zero, two moves inside the window (−2000 pulses at
+500 Hz with a 300 ms ramp, +2000 at 1000 Hz with a 200 ms ramp), two moves module A accepts and the
+window refuses (a 5 ms ramp and a 6,667 ms ramp, each expected to end as a PULSE_ENGINE fault with
+`D1100` = 1 and no pulse), a stop through the door one second into a 4.3 s move, the next move of the
+same axis after that stop, a valve output on and off, a valve output across a stop under the chosen
+policy, and the watchdog (heartbeat paused for 1.5 s). The program prints and logs what the PLC
+reports; the pulse count and the direction level are what the scope shows, and the operator writes
+those into `head-plc/bench/RESULTS-FA.md`.
+
+**Model.** `head-plc/host/mock_plc.py` has an optional body `guess_ms` that applies the §7.2 window
+after module A accepts a move and turns a refusal into a PULSE_ENGINE fault with the reason kept. It
+is written by the same author as the build, so the tests of the driver against it are circular about
+the build's behaviour: they show the driver reads §7.2 as written, never that the board behaves so.
+
+**What it does not change.** No gate, no owner decision, `regmap.json`, the layout id, `plc_link.py`,
+either ladder or either pin table. Not run on any PLC.

@@ -621,12 +621,13 @@ This file touches a safety-relevant path: stop, watchdog, valves. It adds **no s
 | Item | Status |
 |---|---|
 | Valve policy on a stop (hold or drop) | **PENDING OWNER DECISION.** Default hold. Section 5.4. |
+| Blocking or queued host writes (`docs/HEAD-PLC.md` 4.5, gate G6) | **DECIDED by the owner, 2026-11-02 12:10 UTC: queued.** Commands go through a link worker's queue and their results arrive separately; the stop never enters the queue and uses its own pre-opened connection (H12, H14, H15). G6 stays NOT PASSED until the bench proof and T13. |
 | Blow and purge valves, upper lamp, driver enable lines | Not in v1. Open: which output a purge would use on an 8-coil head is unrecorded. |
 | Z up-moves while the count is unknown | PROPOSAL, mirrors the host (`webui-server.ps1:6588-6596`). Confirm at bench G8. |
 | Ceilings (CAP words) and the real speed and accel limits | Blocked until bench T5 to T7. ARM is refused while a CAP is 0. The best-estimate bench build has guessed pulse-engine ceilings (section 7.2), for the bench only. |
 | HOME | RESERVED. Blocked until the seller's manual and the bench results. |
 | Transport binding (Modbus TCP, MC 1E, MC 3E) | Blocked until the seller proves one. The documents name Modbus TCP only as a socket mode with no port (section 9.1); enabling it is an owner action at the bench (R8). |
 | Ramp conversion (ACCEL in pulses/s^2 to the maker's ms time) | **Not decided for the head.** Four options in section 7.1. Option A is written for the best-estimate bench build (section 7.2) so that the bench can test it; choosing it for the head waits for bench T5, T15 and T7. |
-| Host rule for the millisecond window | **Not written.** `host/plc_link.py` and `host/mock_plc.py` have no rule; a host driving the best-estimate build must keep inside the window of section 7.2 or take a latched PULSE_ENGINE stop. |
+| Host rule for the millisecond window | **Written for the bench driver only** (`tools/plc_bench.py`, 2026-11-02): it reads the window from the pin tables through `gen_axis_blocks.apply_guess` and refuses a move outside it unless the command says `--outside-window`. `host/plc_link.py` has no rule; a server-side host driving the best-estimate build must keep inside the window of section 7.2 or take a latched PULSE_ENGINE stop. `host/mock_plc.py` models the build's refusal with `body="guess_ms"`. |
 | Cyclic writes against rule R7 | **Open conflict.** Section 1 item 5. Waits for bench T17. No word moves before then. |
 | Which header carries which axis | PROPOSAL in `ladder/axis_pins.json` (axis a on channel a). A wiring decision of the owner, never taken from a manual example. |

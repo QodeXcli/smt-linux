@@ -11,6 +11,11 @@ what came back (hex), the latency and the connection behaviour. Nobody has those
 "The documented default address" below; they are not measurements. Evidence
 background: `docs/HEAD-PLC.md` (section 10 for first contact). Stdlib only. Written for Python 3.8 or newer, but it was only ever run on Python 3.13. Run with `python3 -I`.
 
+> **A second tool lives here and it is not read-only.** `plc_bench.py` (added 2026-11-02) writes to the PLC: the
+> heartbeat, ARM, moves, valves and the stop, for card T18 step 5 of `../bench/BENCH-FA.md`. It is run only after the
+> probe has found the Modbus port, on the same bench with nothing of the machine connected. It is described in
+> `docs/HEAD-PLC.md` 11.5, not here. Nothing in this file applies to it except the address rule, which it imports.
+
 ## Read-only is an intention, not a guarantee
 
 - The tool builds read requests only: Modbus FC01 to FC04, MC 1E subheader 00 and 01, MC 3E command 0401.

@@ -57,6 +57,8 @@ enabled, whether a keyword is already set, and what burned the old head board.
 | `tools/plc_probe.py` | First-contact probe to find which Ethernet protocol the board speaks. Read-only by intention, with an allow-list guard and a refusal list of this machine's own boards. See `tools/PROBE-README.md`. | NOT RUN ON THE TARGET. "Read-only" is an intention on undocumented firmware, not a guarantee. |
 | `tools/PROBE-README.md` | How to run the probe on the bench, and what it must never touch. Since 2026-11-02 it carries a first-contact order for the documented default address 192.168.0.150, read-only and connect-only, and says why `discover` is not run against this board yet. | Persian parts for the owner. The tool itself is not changed. |
 | `tools/test_plc_probe.py` | Tests for the probe against loopback mocks. | Passing means the tool matches its author's model only. |
+| `tools/plc_bench.py` | Bench driver for card T18 step 5 (added 2026-11-02): `status` (read only), `session` (interactive) and `t18` (guided). **It writes to the PLC** (heartbeat, ARM, moves, valves, stop) through `host/plc_link.py`. Refuses this machine's addresses (the list is imported from `plc_probe.py`), needs `--confirm-bench-only`, has no default port, checks every move against the build's window from the pin tables, asks the operator to type STOP_EPOCH before a clear, sends the stop on Ctrl+C, logs each command before the next action. See `docs/HEAD-PLC.md` 11.5. | NOT RUN ON THE TARGET. Not a safety function: its stop reaches only this PLC. |
+| `tools/test_plc_bench.py` | Tests for the bench driver against `host/mock_plc.py` with `body="guess_ms"`, in process and on loopback. | Circular about the build: the model and the build have the same author. |
 
 ## Ladder
 

@@ -8,7 +8,7 @@ This is the working document. The evidence record is `docs/HARDWARE-FINDINGS.md`
 safety entry that came before both is `docs/SAFETY-RESIDUALS.md` (2026-11-01). Evidence that
 arrived later on 2026-11-02 is in HARDWARE-FINDINGS §24 (a third-party V8.8 tree) and §25 (the
 maker's manual, a factory diagram and chat answers), logged first in SAFETY-RESIDUALS (heading
-lines 5100 and 5141).
+lines 5100, 5141 and 5209).
 
 **Update 2026-11-02 (DOC and CHAT evidence arrived; nothing measured, nothing decided).** The
 maker's 117-page F3U manual, a factory board diagram with the per-channel register bases, a
@@ -16,8 +16,8 @@ factory register table and short seller chat answers reached the owner. They cha
 **documented** (the channel scheme, the register layout, the rates, the instruction list, the
 Ethernet defaults, the retention class) and change **nothing that was measured**, because nobody
 has measured anything on this PLC. **No gate passes and the verdict is unchanged: NO-GO for
-fitting.** The update lives in: 1.3 (gates re-read), 6.1 (rules R6 to R8), 8.1 and 8.2 (what was
-answered, and follow-up questions 27 to 39), and 10 (evidence rows, first contact, the stage
+fitting.** The update lives in: 1.3 (gates re-read), 6.1 (rules R6 to R8), 8.1 to 8.3 (what was
+answered, follow-up questions 27 to 39, and the first reply to 27, 32 and 36), and 10 (evidence rows, first contact, the stage
 plan). Older statements in this file that the documents overtook are corrected where they stand
 and marked "updated 2026-11-02".
 
@@ -32,7 +32,7 @@ his board (the F3U manual, the factory board diagram, the factory register table
 photos), and **CHAT** means a one-line answer from the seller shop in a chat. The DOC of the
 section 4.1 "real Mitsubishi family" column keeps its older meaning, and `DOC (V8.8)` belongs to
 the V8.8 package only (§24). **Neither DOC nor CHAT is MEASURED, and nothing about this PLC has
-been measured by anyone.** Manual page numbers are PDF page indices.
+been measured by anyone.** Manual page numbers are PDF page indices. **UNATTRIBUTED** means a text the owner pasted without saying who wrote it (§8.3): neither CHAT, DOC nor MEASURED.
 
 **What has and has not been run.** No GX Works2 exists in the authoring environment, so no
 ladder was compiled or run on any PLC. There is no PowerShell there either, so no PowerShell
@@ -126,7 +126,7 @@ heading at line 5141).
 | **G0** E-stop reach, Z fall, isolator | Nothing. No page and no chat line touches the E-stop, the head supply, a carriage falling or a held part. | All three parts are still the owner's measurements. | NOT PASSED |
 | **G1** burn cause, or old chain untrusted | Nothing. No page touches the burn. | The old drivers, wiring, supply, motors, cables and connectors stay untrusted unless a measured fault is fixed. | NOT PASSED |
 | **G2** header voltage and pinout measured and compatible | A claim to confirm: each plug is labelled `DIR+ DIR- PUL- PUL+`, the output is "differential", and the factory says "do not connect 24 V" (§25.9). The 16 pulse and direction pairs are named (§25.2). | No physical pin order, orientation, level, drive current or minimum pulse width is given, and nothing is measured. The old drivers' input stage is still unidentified (§9.3 item 1). A documented "differential" is not a compatibility result, and the rule against 24 V on a header pin stands. | NOT PASSED |
-| **G3** target state defined by the owner, then outputs measured at transitions | One chat line, "same as Mitsubishi" (CHAT, about 05:32 UTC), which names no state and no group. The manual is silent (a text search found no power-up statement, no "all outputs off" flag and no cable-loss text). A RUN/STOP slide switch is on the board and is now a thing to test. | The target state is still the owner's hold-or-drop decision. The chat line is not a number and is not a pass for any line. The parts of the question about an all-outputs-disabled flag and the time to the first scan got no answer. | NOT PASSED |
+| **G3** target state defined by the owner, then outputs measured at transitions | One chat line, "same as Mitsubishi" (CHAT, about 05:32 UTC), which names no state and no group. The manual is silent (a text search found no power-up statement, no "all outputs off" flag and no cable-loss text). A RUN/STOP slide switch is on the board and is now a thing to test. | The target state is still the owner's hold-or-drop decision. The chat line is not a number and is not a pass for any line. The parts of the question about an all-outputs-disabled flag and the time to the first scan got no answer. **Added later on 2026-11-02:** an UNATTRIBUTED text (about 10:18 UTC, §8.3) says the general outputs "hold" at STOP and after a pulled cable, which is the opposite of the lead's OFF reading of the chat line for `Y40` and up; if a communication stop leaves the PLC in STOP it conflicts with itself (the question asked it as a separate event), and it is not a number either. T3 carries both claims. | NOT PASSED |
 | **G4** concurrent axes, exact counts, independent ramps, at the needed and the target rates | Per-channel speed and ramp registers (DOC for Y0 to Y7; the Y10 to Y17 layout is INFERRED), CHAT per-axis rates (300 kHz for the first 8, 200 kHz for the last 8), instruction operand limits. Planning ceiling: 200 kHz per axis. | No concurrency, exact count, stop behaviour or independence is shown. Any total or CPU-load limit is unanswered. Whether the instructions accept Y10 to Y17 is not documented (footnotes name Y0 to Y7). PLSY and PLSR operands are not described. | NOT PASSED |
 | **G5** a working protocol with at least 3 host connections plus GX Works2 | A documented socket model: 8 sockets, the same IP and port count as one connection, frames handled once per scan, sockets 0 to 3 closed and 4 to 7 open at the factory, Modbus TCP only as socket mode 3 (§25.8). | No connection was ever opened to the board. The Modbus TCP port is not stated. The number of simultaneous host connections, and whether GX Works2 takes a slot, are unmeasured. Documented unauthenticated writes and default-open sockets make the exposure larger (rule R8). | NOT PASSED |
 | **G6** ack, heartbeat and watchdog ladder proven; blocking or queued decided; stop path not blocking | Named hazards the ladder must handle: M8029 does not operate on a mid-move abort, BUSY OFF does not mean stopped, an in-RUN edit decelerates the axis, limit flags are program bits, no cyclic writes to retentive registers (R7). | Nothing is proven on the bench, the blocking-or-queued decision (4.5) is still not made, and `head_v0` writes words every scan in ranges that may be retentive (open item, 10.5). | NOT PASSED |
@@ -161,7 +161,7 @@ R6 to R8 are in 6.1.
 | R home | None needed | R has no sensor. After any stop its position is recovered only by an operator SET_COUNT (`head-plc/INTERFACE.md` section 4.5). `UnverifiedRotationFeedback` stays an active residual (`docs/SAFETY-RESIDUALS.md:123`). |
 | Z feedback | None | Open loop. A pulse counter is the commanded position, not a measured height. Z height stays a belief. |
 | Vacuum feedback | None today | The host states "nothing senses the vacuum" (`webui-server.ps1:7231`). The "4AD" silk and the fitted AD INPUT connector are a GUESS at an option, with ranges and any sensor unknown. Updated 2026-11-02: the diagram lists an AD-IN block (`A0 A1 0V 5V`, registers `D8030` and `D8031`, two channels against the silk's "4AD"); ranges and any sensor stay unknown and the head design does not use it. |
-| Valves at STOP or power loss | UNKNOWN | 3/2 NC: de-energised vents, so a held part drops (INFERRED, no datasheet). The repo stop policy is to leave vacuum as it is (`webui-server.ps1:8444-8451`). Updated 2026-11-02: one chat line, "same as Mitsubishi", names no state (1.3, G3). |
+| Valves at STOP or power loss | UNKNOWN | 3/2 NC: de-energised vents, so a held part drops (INFERRED, no datasheet). The repo stop policy is to leave vacuum as it is (`webui-server.ps1:8444-8451`). Updated 2026-11-02: one chat line, "same as Mitsubishi", names no state (1.3, G3); a later UNATTRIBUTED text says the general outputs hold at STOP (8.3), which would leave a held valve held (hold or drop stays the owner's decision); the unsafe part would be a held output wired as a driver enable. |
 
 ### 2.1 Pulse rate arithmetic
 
@@ -282,10 +282,10 @@ R6 to R8 are in 6.1.
   all valves de-energised means every held part drops.
 - **The owner decides hold-or-drop first** (and for how long). G3 tests against that decision.
   Output state at RUN to STOP, power-up, CPU or watchdog fault and Ethernet loss is UNKNOWN for
-  this board. *Updated 2026-11-02:* the manual is silent on all of them and the only statement is
+  this board. *Updated 2026-11-02:* the manual is silent on all of them and the only CHAT statement is
   one chat line, "same as Mitsubishi" (CHAT), which names no state, group or duration. It is a
   claim in a chat, not a measurement and not an answer to the question asked; the target state
-  is still not defined by it.
+  is still not defined by it. A later UNATTRIBUTED text (§8.3; HARDWARE-FINDINGS §25.14) gives per-event claims that conflict with the lead's OFF reading and may conflict with each other; none is a measurement.
 
 ### 3.7 E-stop arrangement: one option for the owner, not the stop design
 
@@ -657,7 +657,7 @@ on any card has been run, and every expected value is DOC or CHAT, never MEASURE
 
 ---
 
-## 8. Questions for the seller (1 to 26 below, answers in 8.1, follow-ups 27 to 39 in 8.2; English and Chinese)
+## 8. Questions for the seller (1 to 26 below, answers in 8.1, follow-ups 27 to 39 in 8.2, the first reply to 27, 32 and 36 in 8.3; English and Chinese)
 
 Send both languages in one message. Do not accept software that is not from the maker's own
 channel (R4). *Updated 2026-11-02:* questions 1 to 26 are kept as written. Which of them were
@@ -790,6 +790,18 @@ anyone to repeat the factory's super-password string, and do not copy it into a 
 | 37 | What do the programming-port protocol sockets (TCP 5556 and 5551) and the UDP sockets (5558 and 5559) permit over the network: program download, device reads and writes, remote RUN and STOP? Is there any authentication? Can they be closed with bit 15 of the option word without losing GX Works2 over USB or the programming port? How is a board recovered after a wrong IP or socket word is written, and when does a new IP take effect? | 编程口协议套接字（TCP 5556和5551）和UDP套接字（5558和5559）通过网络允许做什么：下载程序、读写软元件、远程RUN和STOP？有没有认证？能否通过选项字的第15位把它们关闭，而不影响USB或编程口上的GX Works2？写错IP或套接字选项字后如何恢复？新的IP何时生效？ |
 | 38 | Is a keyword already set on this unit, and how can we check without risk? Does a full memory clear also remove the IP and socket settings? Does a keyword also protect Ethernet and Modbus access? We will not set any keyword. How is the unit restored to the factory state? | 这块板子上现在是否已经设置了密码，如何无风险地检查？完全清除存储器是否也会清除IP和套接字设置？密码是否也保护以太网和Modbus访问？我们不会设置任何密码。如何把板子恢复到出厂状态？ |
 | 39 | How is the firmware updated, and which version is on this board? Can you send the firmware and its version history? How does the USB-A "U-disk download port" work (file system, file name, program format), and can the U-disk generating software come only through the maker's own channel? Does a program on the U-disk ever load by itself at power-up? | 固件如何升级，这块板子上是什么版本？能否提供固件和版本更新记录？USB-A“U盘下载口”怎么用（文件系统、文件名、程序格式）？U盘生成软件能否只通过厂家官方渠道提供？U盘中的程序是否会在上电时自动载入？ |
+
+### 8.3 The first reply to 27, 32 and 36 (about 10:18 UTC, added 2026-11-02): UNATTRIBUTED, nothing closes
+
+The owner pasted a long Persian text, without saying who wrote it, apparently in reply to questions 27, 32 and 36. It may have been written by a person or by a tool; the text does not say. It is **UNATTRIBUTED** (not CHAT, not DOC; the full comparison with the documents is `docs/HARDWARE-FINDINGS.md` §25.14, logged first in `docs/SAFETY-RESIDUALS.md`, 2026-11-02 later again). Its wording is generic and it cites the manual's own section 8.2 and pp.110 and 111 (two sections of the PDF are numbered 8.2; the option-word table is on p.109, and pp.110 and 111 hold the socket instructions). **Do not record a row of it as a fact about this board.** The status words are those of 8.1: **OPEN** here means a text arrived that is neither a document nor the chat, so the question stays open.
+
+| # | Status | What it gives | What stays open |
+|---|---|---|---|
+| 27 pin order, level, current | OPEN | A 5 V differential line driver "like an AM26C31", high about 3.5 to 5 V, low about 0 to 0.5 V, up to about 20 mA per pin (chip-class figures, not this board's). Pin order `PUL+ PUL- DIR+ DIR-` with "check the silkscreen", which **matches neither reading of the maker's `+ Y(dir) Y(pulse) +` sketch** | The physical pin order and orientation (the question asked for a picture with the notch), the level, the current, the minimum pulse width, the direction set-up time, whether the `+` pins are driven. No wire is connected on this text. T4 measures it |
+| 32 output states | OPEN | Per event: all OFF before the first scan; at STOP pulses OFF at once, direction "hold or OFF", general "hold"; by a communication command all "hold"; program error or watchdog all OFF; power loss "floating or OFF"; cable removed all "hold"; a running pulse train stops at once at STOP | If a communication stop leaves the PLC in STOP, the text contradicts itself (the question asked it as a separate event and the text does not say what the command stops); it contains two non-answers ("hold or OFF", "floating or OFF"), gives no duration before the first scan and answers neither the all-outputs-disabled flag nor the time to the first scan. The lead's OFF reading of "same as Mitsubishi" is **withdrawn** as a working expectation (it never rested on a stated value). T3 measures it, and the hold-or-drop decision stays the owner's |
+| 36 Modbus TCP | OPEN | Port 502 (given as the standard Modbus TCP port, not as this board's), station "usually 1", `H0003` in `R30115` "per the manual's table", effect "usually applied fully and stably after a power cycle or a hardware reset" | The manual puts socket 0's local port in `R30123` (default 0), so 502 is a convention, not a documented default. `H0003` is the manual table's composition (bit 15 = 0, type 0 TCP server, mode 3 Modbus TCP slave), INFERRED, not a statement about this board. The slave station number, the port and the moment a socket word takes effect are in no document. **No answer at all** to: does it answer while the PLC is in STOP, does the p.83 table hold over Modbus TCP, is `Y40` coil `0x3320`. Only the owner writes network words (R8) |
+
+**Next, for the owner to decide.** (a) Say whether the seller wrote the text; only then does it become CHAT. (b) Ask 27 again as a request for a photograph or drawing of the plug with its notch, not as a sentence. (c) Do not ask 32 again as text: the target state is the owner's decision first, and T3 is the measurement. (d) Question 28 (`Y10` to `Y17` registers) is untouched and still the next most useful question.
 
 ---
 
@@ -1027,7 +1039,7 @@ are authoritative for the owner's steps. Nothing on any card has been run.
 | T0 | Partly met: the manual and a diagram arrived, a pinout (physical order and level) did not, and the maker is not named. The NO-GO rule for the head is not discharged. |
 | T1 | Try PLC type FX3U/FX3UC first (p.74; unproven). Record whether a keyword is asked for. Use an original FX download cable on the mini-DIN only after the port is identified (10.3 item 5). The USB-A "U-disk download port" is not a PC port. |
 | T2 | Test retention per range: `D0` to `D199`, `M0` to `M499`, `D200` to `D7999`, `R0` upward, and whether the network words `R30100` upward survive. One write per step, never a write loop: the endurance is not stated and must not be found by wearing the part. |
-| T3 | Lines in three groups: pulse Y0 to Y17, direction Y20 to Y37, general Y40 and up. Add the RUN/STOP switch with a pulse train running. The claim to test is "same as Mitsubishi" (CHAT), which names no state. |
+| T3 | Lines in three groups: pulse Y0 to Y17, direction Y20 to Y37, general Y40 and up. Add the RUN/STOP switch with a pulse train running. The claims to test are "same as Mitsubishi" (CHAT), which names no state, and the UNATTRIBUTED per-event claims of §8.3; OFF is not the default expectation. |
 | T4 | The label order `DIR+ DIR- PUL- PUL+` is known and the physical order is not; find it with a meter and measure between candidate pairs. Find out whether the two "+" pins are driven or fixed. Never 24 V on a pin. |
 | T5 | One axis at a time, first on a Y0 to Y7 channel, then on a Y10 to Y17 channel (T15 first). Planning ceiling 200 kHz; the chat claims 300 kHz for the first 8. PLSY and PLSR only if the seller supplies their operands. |
 | T6 | Target 200 kHz on all 16; also first 8 at 300 kHz with the last 8 at 200 kHz, as the chat states. Interpolation is DOC for the first 8 axes only and is not planned for the head. |

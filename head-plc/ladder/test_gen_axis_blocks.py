@@ -7,8 +7,14 @@ stand-in below, honours the A to B interface of DEVICES.md section 3. It proves 
 flags, instruction names and ramp behaviour used here are INVENTED for the test (CLONE-DEPENDENT, UNKNOWN on the board).
 Outputs at STOP, power-up and fault are UNKNOWN for the clone and the ladder's valve policy cannot override a hardware default.
 
-The filled tables in this file exist only inside the test process. Nothing here writes a filled table to axis_pins.json;
-test_zz_shipped_table_never_written proves the shipped file is byte-identical and still all null at the end.
+axis_pins.json was PARTLY FILLED on 2026-11-02 from DOC evidence (the maker's F3U manual and the factory board diagram, which the
+owner states apply to his unit): pul, dir and busy_flag of all 16 axes. Those are the only values it carries. family,
+start_timeout_ms, ramp_reg_unit, every dir_positive_on and every ramp_reg stay null because they are bench facts no document gives.
+TestShippedPinTable pins the filled part to the factory channel table. Nothing in it is MEASURED, and a filled pin passes no gate.
+
+The bench values used to complete a table in this file (family, start timeout, polarity, ramp registers) are invented for the test
+and exist only inside the test process. Nothing here writes a filled table to axis_pins.json; test_zz_shipped_table_never_written
+proves the shipped file is byte-identical and still has every bench fact null at the end.
 
 Run:  python3 -I -m unittest discover -s head-plc/ladder -p 'test_*.py' -v
 """
@@ -76,6 +82,31 @@ def example_table(family, pos_on=True):
     return t
 
 
+# The factory channel table (crop_channel_MD_table.png, 16 rows), written out literally on purpose: it is the evidence, and the
+# test must not recompute it from the same rule the table was filled with. Pulse Yn is paired with direction Y(n + 0o20); the busy
+# flag is the +0 "pulse output monitor" of the channel block. The blocks are not monotonic (Y4 follows Y3 at 8410, Y14 to Y17 at 8260).
+FACTORY_PUL = ["Y0", "Y1", "Y2", "Y3", "Y4", "Y5", "Y6", "Y7", "Y10", "Y11", "Y12", "Y13", "Y14", "Y15", "Y16", "Y17"]
+FACTORY_DIR = ["Y20", "Y21", "Y22", "Y23", "Y24", "Y25", "Y26", "Y27", "Y30", "Y31", "Y32", "Y33", "Y34", "Y35", "Y36", "Y37"]
+FACTORY_BUSY = ["M8340", "M8350", "M8360", "M8370", "M8410", "M8420", "M8430", "M8450",
+                "M8470", "M8480", "M8490", "M8500", "M8260", "M8270", "M8280", "M8290"]
+# What the table lists once for all channels, plus the user interrupt inputs, which sit between blocks (DOC, same table).
+FACTORY_SHARED_M = [8029, 8329, 8336, 8338] + list(range(8440, 8444)) + list(range(8460, 8464))
+FACTORY_SHARED_D = [8158, 8159, 8336, 8337] + list(range(8300, 8308)) + [8460, 8461]
+
+
+def shipped_with_bench_values(family="PLSY", pos_on=True):
+    """The SHIPPED table (its real pul, dir and busy_flag) completed with INVENTED bench values. In memory only."""
+    t = json.loads(read(PINS))
+    t["family"] = family
+    t["start_timeout_ms"] = 100
+    if family == "DRVI":
+        t["ramp_reg_unit"] = "pulses_per_s2"
+    for a, ax in enumerate(t["axes"]):
+        ax["dir_positive_on"] = pos_on
+        ax["ramp_reg"] = ("D%d" % (1064 + 2 * a)) if family == "DRVI" else None
+    return t
+
+
 def refused(table, regmap=None):
     try:
         gen.emit(table, regmap or REGMAP_DOC, "test")
@@ -92,15 +123,18 @@ def run_main(argv):
 
 
 class TestShippedTableRefuses(unittest.TestCase):
-    def test_shipped_table_is_all_null(self):
+    def test_shipped_table_keeps_the_bench_facts_null_and_carries_the_doc_pins(self):
         t = json.loads(read(PINS))
         self.assertIsNone(t["family"])
         self.assertIsNone(t["start_timeout_ms"])
         self.assertIsNone(t["ramp_reg_unit"])
         self.assertEqual(len(t["axes"]), 16)
         for ax in t["axes"]:
-            for k in ("pul", "dir", "dir_positive_on", "busy_flag", "ramp_reg"):
-                self.assertIsNone(ax[k], "axes[%d].%s must stay null until the manual or a bench fills it" % (ax["index"], k))
+            for k in ("dir_positive_on", "ramp_reg"):
+                self.assertIsNone(ax[k], "axes[%d].%s is a bench fact and must stay null until a measurement fills it" % (ax["index"], k))
+            for k in ("pul", "dir", "busy_flag"):
+                self.assertIsInstance(ax[k], str, "axes[%d].%s is filled from the factory channel table" % (ax["index"], k))
+        self.assertEqual(t["layout_id"], 405)
         self.assertEqual(t["reserved_outputs"], ["Y%o" % n for n in range(0o40, 0o50)])
 
     def test_emit_refuses_the_shipped_table(self):
@@ -110,8 +144,9 @@ class TestShippedTableRefuses(unittest.TestCase):
         self.assertIn("NULL family", text)
         self.assertIn("NULL start_timeout_ms", text)
         for a in range(16):
-            for k in ("pul", "dir", "dir_positive_on", "busy_flag"):
-                self.assertIn("NULL axes[%d].%s" % (a, k), text)
+            self.assertIn("NULL axes[%d].dir_positive_on" % a, text)
+            for k in ("pul", "dir", "busy_flag"):
+                self.assertNotIn("NULL axes[%d].%s:" % (a, k), text, "the pins are filled; only bench facts may be reported null")
 
     def test_cli_refuses_in_process_with_nothing_on_stdout(self):
         rc, out, err = run_main([])
@@ -138,6 +173,180 @@ class TestShippedTableRefuses(unittest.TestCase):
             rc, out, err = run_main(["--splice-into", IL, "--out", target])
             self.assertEqual((rc, out), (2, ""))
             self.assertFalse(os.path.exists(target))
+
+
+class TestShippedPinTable(unittest.TestCase):
+    """The part of axis_pins.json that is filled: pul, dir and busy_flag, from the factory channel table (DOC). Whether the axes
+    really sit on these headers is a wiring decision of the owner (PROPOSAL), and nothing here says what the headers do (UNKNOWN)."""
+
+    def test_a_sixteen_distinct_pul_points_and_sixteen_paired_dir_points(self):
+        t = json.loads(read(PINS))
+        pul = [ax["pul"] for ax in t["axes"]]
+        dirs = [ax["dir"] for ax in t["axes"]]
+        self.assertEqual(pul, FACTORY_PUL, "pulse points Y0 to Y7 then Y10 to Y17, axis a on channel a")
+        self.assertEqual(dirs, FACTORY_DIR, "direction points Y20 to Y27 then Y30 to Y37")
+        self.assertEqual(len(set(pul)), 16)
+        self.assertEqual(len(set(dirs)), 16)
+        self.assertEqual(len(set(pul) | set(dirs)), 32, "no pin is used twice, neither as two pulses nor as a pulse and a direction")
+        for a in range(16):
+            self.assertEqual(int(dirs[a][1:], 8), int(pul[a][1:], 8) + 0o20, "axes[%d]: dir is pul plus octal 20" % a)
+        reserved = set(t["reserved_outputs"])
+        self.assertEqual(reserved & (set(pul) | set(dirs)), set(), "no axis pin is a vacuum valve output")
+        for pin in pul + dirs:
+            self.assertRegex(pin, gen._Y.pattern)
+            self.assertLess(int(pin[1:], 8), 0o40, "%s: all 32 axis pins are below Y40, the general outputs" % pin)
+        _, names = gen.regmap_axes(REGMAP_DOC)
+        self.assertEqual([ax["name"] for ax in t["axes"]], names)
+        self.assertEqual(names, ["Z%d" % n for n in range(1, 9)] + ["R%d" % n for n in range(1, 9)])
+
+    def test_b_busy_flags_are_distinct_special_relays_that_match_the_factory_table(self):
+        t = json.loads(read(PINS))
+        flags = [ax["busy_flag"] for ax in t["axes"]]
+        self.assertEqual(flags, FACTORY_BUSY)
+        self.assertEqual(len(set(flags)), 16)
+        for f in flags:
+            self.assertRegex(f, r"^M\d{4}$")
+            n = int(f[1:])
+            self.assertGreater(n, gen.PRIVATE_M_MAX, "%s must stay out of M0 to M499, which modules A and B own" % f)
+            self.assertNotIn(n, (8000, 8002))
+            self.assertLessEqual(n + 9, 8511, "%s: the whole block lies inside the special relays M8000 to M8511 (manual p.83 map)" % f)
+        # The +0 to +9 span of each block (DOC for Y0 to Y7, INFERRED for Y10 to Y17) overlaps no other block and none of the
+        # devices the factory table lists once for all channels. The same digits are the D block, so the D side is checked too.
+        spans = [set(range(int(f[1:]), int(f[1:]) + 10)) for f in flags]
+        for i in range(16):
+            for j in range(i + 1, 16):
+                self.assertEqual(spans[i] & spans[j], set(), "blocks of axes %d and %d overlap" % (i, j))
+            self.assertEqual(spans[i] & set(FACTORY_SHARED_M), set(), "block of axis %d covers a shared M device" % i)
+            self.assertEqual(spans[i] & set(FACTORY_SHARED_D), set(), "block of axis %d covers a shared D device" % i)
+
+    def test_c_the_shipped_table_still_refuses_and_names_only_the_bench_facts(self):
+        problems = refused(json.loads(read(PINS)))
+        self.assertIsNotNone(problems)
+        expected = ["NULL family", "NULL start_timeout_ms"] + ["NULL axes[%d].dir_positive_on" % a for a in range(16)]
+        self.assertEqual(len(problems), len(expected), problems)
+        for want in expected:
+            self.assertEqual(sum(1 for p in problems if p.startswith(want + " ") or p.startswith(want + ":")), 1, want)
+        blob = "\n".join(problems)
+        self.assertNotRegex(blob, r"axes\[\d+\]\.(pul|dir|busy_flag|ramp_reg)\b", "a pin, a busy flag or a ramp register was reported")
+        self.assertNotIn("ramp", blob, "ramp fields are only required once the family is DRVI, and the family is null")
+        self.assertNotIn("reserved", blob)
+        self.assertNotIn("already used", blob)
+
+    def test_c_the_cli_lists_exactly_the_remaining_nulls_and_prints_nothing_on_stdout(self):
+        rc, out, err = run_main([])
+        self.assertEqual((rc, out), (2, ""))
+        self.assertIn("18 required value(s) are null or invalid", err)
+        bullets = [ln for ln in err.splitlines() if ln.startswith("  - ")]
+        self.assertEqual(len(bullets), 18)
+        self.assertEqual(sum(1 for ln in bullets if "dir_positive_on" in ln), 16)
+        self.assertEqual(sum(1 for ln in bullets if "NULL family" in ln or "NULL start_timeout_ms" in ln), 2)
+        p = subprocess.run([sys.executable, "-I", GEN], capture_output=True, text=True, timeout=60)
+        self.assertEqual((p.returncode, p.stdout), (2, ""))
+        self.assertIn("18 required value(s) are null or invalid", p.stderr)
+
+    def test_c_a_drvi_table_with_the_factorys_millisecond_ramp_unit_is_refused(self):
+        """The factory ramp registers are acceleration and deceleration TIMES in ms (D8348, D8349 for Y0), not pulses/s^2, and no
+        conversion exists: the generator refuses DRVI for that unit, and the shipped ramp fields stay null."""
+        t = shipped_with_bench_values("DRVI")
+        t["ramp_reg_unit"] = "ms"
+        for a, ax in enumerate(t["axes"]):
+            ax["ramp_reg"] = "D%d" % (1064 + 2 * a)
+        problems = refused(t)
+        self.assertIsNotNone(problems)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("ramp_reg_unit 'ms'", problems[0])
+        self.assertIn("no conversion", problems[0])
+        shipped = json.loads(read(PINS))
+        self.assertIsNone(shipped["ramp_reg_unit"])
+        self.assertTrue(all(ax["ramp_reg"] is None for ax in shipped["axes"]))
+
+    def test_d_the_shipped_pins_plus_bench_values_still_emit_for_both_families(self):
+        shipped = json.loads(read(PINS))
+        for fam, instr in (("PLSY", "DPLSY"), ("DRVI", "DDRVI")):
+            table = shipped_with_bench_values(fam)
+            self.assertEqual(refused(table), None, fam)
+            with tempfile.TemporaryDirectory() as d:
+                pins = os.path.join(d, "filled_pins.json")
+                with open(pins, "w", encoding="utf-8") as f:
+                    json.dump(table, f)
+                pins_sha = sha(pins)
+                out_path = os.path.join(d, "b.il.txt")
+                rc, out, err = run_main(["--pins", pins, "--out", out_path])
+                self.assertEqual((rc, out, err), (0, "", ""), fam)
+                text = read(out_path)
+                self.assertEqual(text, gen.emit(table, REGMAP_DOC, pins_sha), fam)
+                rungs = [ln.split(";")[0].split() for ln in text.splitlines() if ln.split(";")[0].strip()]
+                emitted = [t for t in rungs if t[0] == instr]
+                self.assertEqual(len(emitted), 16, fam)
+                # operand 3 is the pulse point in both: DPLSY speed count pul, DDRVI count speed pul dir
+                self.assertEqual([t[3] for t in emitted], FACTORY_PUL, "%s: one instruction per axis on its own pulse point" % fam)
+                if instr == "DDRVI":
+                    self.assertEqual([t[4] for t in emitted], FACTORY_DIR)
+                tokens = {tok for t in rungs for tok in t}
+                for pin in FACTORY_PUL + FACTORY_DIR:
+                    self.assertIn(pin, tokens, "%s: %s is used by module B" % (fam, pin))
+                for flag in FACTORY_BUSY:
+                    self.assertIn(flag, tokens, "%s: busy flag %s is read by module B" % (fam, flag))
+                for y in ("Y%o" % n for n in range(0o40, 0o50)):
+                    self.assertNotIn(y, tokens, "a valve output must never appear in module B")
+                spliced = os.path.join(d, "spliced.il.txt")
+                rc, out, err = run_main(["--pins", pins, "--splice-into", IL, "--out", spliced])
+                self.assertEqual((rc, out, err), (0, "", ""), fam)
+                self.assertIn("; B0001", read(spliced))
+                self.assertEqual(sha(pins), pins_sha)
+            self.assertEqual(json.loads(read(PINS)), shipped, "the shipped table is never modified by a run")
+
+    def test_d_a_mixed_polarity_plsy_table_on_the_shipped_pins_emits(self):
+        table = shipped_with_bench_values("PLSY")
+        for a, ax in enumerate(table["axes"]):
+            ax["dir_positive_on"] = (a % 2 == 0)
+        text = gen.emit(table, REGMAP_DOC, "mixed")
+        self.assertIn("RST Y21", text, "axis 1 has dir_positive_on false: a positive delta drives Y21 OFF")
+        self.assertIn("SET Y20", text, "axis 0 has dir_positive_on true: a positive delta drives Y20 ON")
+
+    def test_d_one_bench_value_removed_from_a_filled_copy_refuses_and_names_only_it(self):
+        for key, want in (("family", "NULL family"), ("start_timeout_ms", "NULL start_timeout_ms")):
+            t = shipped_with_bench_values("PLSY")
+            t[key] = None
+            p = refused(t)
+            self.assertEqual(len(p), 1, p)
+            self.assertIn(want, p[0])
+        for a in (0, 7, 8, 15):
+            t = shipped_with_bench_values("PLSY")
+            t["axes"][a]["dir_positive_on"] = None
+            p = refused(t)
+            self.assertEqual(len(p), 1, p)
+            self.assertIn("NULL axes[%d].dir_positive_on" % a, p[0])
+
+    def test_sources_are_tagged_and_the_file_never_claims_a_measurement(self):
+        raw = read(PINS)
+        t = json.loads(raw)
+        src = t["_source"]
+        self.assertTrue(raw.isascii(), "the table stays ASCII so that any editor and locale reads it the same way")
+        pairing = src["axes[].pul and axes[].dir"]
+        self.assertEqual(pairing["tag"], "DOC")
+        self.assertIn("pairing DOC (diagram), axis-to-header assignment PROPOSAL, change it together with the wiring", pairing["summary"])
+        self.assertIn("PROPOSAL", pairing["assignment"])
+        self.assertEqual(src["axes[].busy_flag, axes 0 to 7 (Y0 to Y7)"]["tag"], "DOC")
+        inferred = src["axes[].busy_flag, axes 8 to 15 (Y10 to Y17)"]
+        self.assertEqual(inferred["tag"], "INFERRED")
+        self.assertIn("INFERRED", inferred["evidence"])
+        for name, entry in src.items():
+            self.assertIn(entry["tag"], ("DOC", "INFERRED", "UNKNOWN", "PROPOSAL", "CHAT"), name)
+        for tag in ("MEASURED", "CONFIRMED"):
+            self.assertNotIn(tag, {e["tag"] for e in src.values()}, "nothing in this table was measured on the board")
+        ramp = src["ramp registers (decision for the bench stage)"]
+        self.assertIn("milliseconds", ramp["fact"])
+        self.assertIn("no conversion", ramp["consequence"])
+        self.assertIn("decision for the bench stage", ramp["consequence"])
+        how = t["_how_to_fill"]
+        self.assertIn("decision for the bench stage", how["ramp_reg_unit"])
+        self.assertIn("refuses to emit", t["_status"].lower())
+        self.assertIn("NOTHING WAS RUN ON A PLC", t["_status"])
+        self.assertIn("family, start_timeout_ms and the 16 dir_positive_on", t["_status"])
+        # A keyword-like string (seven or more of one digit in a row) is never written into this file. The guard is a pattern on
+        # purpose: it must not spell the string it forbids, and a hash of a short digit string would be trivially reversible.
+        self.assertNotRegex(raw, r"([1-9])\1{6,}", "no keyword-like run of one repeated digit in the shipped pin table")
 
 
 class TestRefusalRules(unittest.TestCase):
@@ -630,7 +839,12 @@ class TestZShippedTableNeverWritten(unittest.TestCase):
         self.assertEqual(sha(PINS), PINS_SHA_AT_IMPORT, "axis_pins.json changed during the test run")
         t = json.loads(read(PINS))
         self.assertIsNone(t["family"])
-        self.assertTrue(all(ax[k] is None for ax in t["axes"] for k in ("pul", "dir", "dir_positive_on", "busy_flag", "ramp_reg")))
+        self.assertIsNone(t["start_timeout_ms"])
+        self.assertIsNone(t["ramp_reg_unit"])
+        self.assertTrue(all(ax[k] is None for ax in t["axes"] for k in ("dir_positive_on", "ramp_reg")), "a bench fact was filled")
+        self.assertEqual([ax["pul"] for ax in t["axes"]], FACTORY_PUL)
+        self.assertEqual([ax["dir"] for ax in t["axes"]], FACTORY_DIR)
+        self.assertEqual([ax["busy_flag"] for ax in t["axes"]], FACTORY_BUSY)
         self.assertEqual(sha(IL), IL_SHA_AT_IMPORT, "head_v0.il.txt changed during the test run")
         stray = [n for n in sorted(os.listdir(HERE)) if n not in DIR_LISTING_AT_IMPORT and n != "__pycache__"]
         self.assertEqual(stray, [], "the tests left files next to the program")

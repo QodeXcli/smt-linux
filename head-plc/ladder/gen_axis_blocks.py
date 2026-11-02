@@ -4,7 +4,10 @@
 STATUS: PROPOSAL tooling, 2026-11-01. The clone PLC is DECIDED, NOT FITTED, NOT POWERED. Nothing this script emits has been
 compiled in GX Works2 or run on the clone or on any PLC. Every instruction it can emit (DPLSY, DDRVI) is an FX3U name taken
 from the engineer's knowledge and is UNVERIFIED for the clone; every pin, busy flag and ramp register comes from
-axis_pins.json, whose values are all null today. CLONE-DEPENDENT: the whole output.
+axis_pins.json. Since 2026-11-02 its pul, dir and busy_flag values are filled from DOC evidence (the maker's F3U manual and
+factory channel table; DOC for Y0 to Y7, the Y10 to Y17 busy flags INFERRED; none of it MEASURED). The bench facts stay null
+(family, start timeout, DIR polarity, ramp register and unit), and those nulls are what makes this script refuse today.
+CLONE-DEPENDENT: the whole output.
 Outputs at STOP, power-up, CPU or watchdog fault and Ethernet loss are UNKNOWN for the clone, and the valve policy of the
 ladder cannot override a hardware default. The output of this script is not a safety function.
 
@@ -284,7 +287,7 @@ def _refuse(problems, pins_path):
         sys.stderr.write("  - %s\n" % p)
     if len(problems) > 40:
         sys.stderr.write("  ... and %d more\n" % (len(problems) - 40))
-    sys.stderr.write("Module B is BLOCKED on the seller's manual and on bench measurements. Fill axis_pins.json from them,\n"
+    sys.stderr.write("Module B is BLOCKED on bench measurements (no document gives these values). Fill axis_pins.json from them,\n"
                      "with a source for every value, never from a guess. Until then module A rejects every move with RANGE.\n")
     return 2
 

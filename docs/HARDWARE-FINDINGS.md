@@ -4220,6 +4220,11 @@ Mitsubishi Ethernet statement that was read only through a summarising tool.
 | A hackaday teardown of another small clone found documentation "non-existent" (compatibility listings, not the board's own manual) and a read-protected STM32F103 | PRECEDENT: https://www.hackaday.io/project/187114-repurposing-a-plc-clone-for-use-with-arduino |
 | No reports exist for this board. Absence of reports is not evidence of quality | UNKNOWN |
 
+Added 2026-11-02: one third-party open firmware tree (Chuanrenji FX3U-IE V8.8) was read as a
+reference. Its image and pin map are REFUTED as this board's (§24.2), and whether the clone is
+a derivative of that code is UNKNOWN, leaning no. It adds no row to Blocks 1 to 4 and changes
+none; everything it says is V8.8 only and is kept in §24, not here.
+
 ### 23.3 What is unknown
 
 **UNKNOWN for this board: everything else.** In particular: the maker, the MCU and Ethernet
@@ -4398,3 +4403,301 @@ where the head leg of a stop, the E-stop's unrecorded reach and the gate list G0
 recorded with their own line numbers. Working document, with
 the gates, the wiring, the software link, the bench tests and the seller questions:
 [`docs/HEAD-PLC.md`](HEAD-PLC.md).
+
+---
+
+## ⚠⚠ §24 A third-party open firmware tree was found (Chuanrenji FX3U-IE V8.8, 2026-11-02): a read-only reference; its image and pin map are REFUTED as this board's firmware, and whether the clone derives from that family is UNKNOWN
+
+**READ ONLY. NOTHING FITTED, POWERED, FLASHED, BUILT OR SENT.** Nothing in this section changes
+what the board is, what it does, or any gate; the head PLC stays **NO-GO for fitting until G0 to
+G8 pass**. Every statement about the package is **V8.8 only**: it describes those files and says
+nothing about the PLC hamed bought until the seller or a bench test says so. Logged first in
+`docs/SAFETY-RESIDUALS.md` (2026-11-02, heading at line 5100), per `CLAUDE.md`. Working
+document: [HEAD-PLC.md](HEAD-PLC.md) (section 4.1 rows, 4.3 rules, section 8 questions 16 to 26,
+section 9.3 note).
+
+Tags used here, besides those of §23: **SOURCE** (a vendor source file and line, re-opened in this
+session in a scratch copy of the package; nothing from the package is in this repository),
+**DOC** (a PDF in the same package, text-extracted), **INFERRED**, **UNKNOWN**. Every file and
+line below is relative to the package's firmware folder (`FX3U-IE-V8.8/`) and is **cited and
+paraphrased, never copied**. Nothing was run, so "INFERRED" means read from lines, not observed.
+No probability is attached to any verdict.
+
+### 24.1 What the package is, and what is not known about where it came from
+
+- It is a zip that hamed found, held in a third-party mirror; the mirror's own README and
+  LICENSE sit in a sibling folder of the firmware tree. **Who put it there, and under what right,
+  is UNKNOWN.** The mirror's README names no licence (it only calls the code open source), and
+  its LICENSE is an unfilled MIT template with no holder or year; that the template was added by
+  the mirror's owner and not by the firmware's author is INFERRED. The source headers carry the
+  maker's authorship and rights-reserved lines (`users/main.c:5-6`, `users/EXTI.C:5-7`), so the
+  effective licence is **UNKNOWN**. This is not legal advice. The safe reading is a **read-only
+  reference**: no source, README text, table, `.gxw` content or binary from it is copied into this
+  repository, and the build logs contain a Keil licence string that is deliberately not reproduced.
+- The maker is named in the package's own documents as Hangzhou Chuanrenji (DOC). Two different
+  shop identifiers appear, one in a source header (`users/main.c:5-6`) and one in a document
+  (DOC). A paid option to lock reading of the ladder is mentioned in a source comment
+  (`users/main.c:17`). The shipped images are for an STM32F103VE; the `Output/` images for V8.8
+  and V8.10 are byte-identical (compared by hash in this session), and two older V4.0.x images in
+  `Listing/` are a different build.
+- The build log names a Keil MDK 5.14 / ARMCC 5.05 toolchain and a project path inside a
+  download folder, which points to a **rebuild by a third party** (INFERRED), not necessarily
+  the maker's own build. The images agree with the source tree in structure (map entries,
+  vectors, the special-register table), which is a structural match and **not a byte-for-byte
+  rebuild** (INFERRED).
+- No hidden copy-lock, time bomb, UID check or network call was found. That is a static
+  reading and **can miss things**; the only protection seen is a lock on reading the ladder over
+  the serial protocol (INFERRED). `FlyMcu.rar` in the package was **not opened**.
+- The package also holds GX Works2 project files, Modbus documents, a schematic (PCB V3.1, a
+  21-input, 21-output board) and component datasheets. None of them was opened in GX Works2 or
+  run.
+
+### 24.2 Two verdicts, with the evidence
+
+| Question | Verdict | Standing |
+|---|---|---|
+| Is the V8.8 image, or its pin map, for the PLC hamed bought? | **REFUTED** | SOURCE and DOC, V8.8 only. Do not flash it, and do not drive the board by its pin map |
+| Is the bought clone a derivative of the Chuanrenji firmware family? | **UNKNOWN, leaning no** | no number is attached; it is decided by the chip marking, the seller's written answer to question 16, or family-specific behaviour on the bench (§24.4) |
+
+**Evidence for the first verdict** (each row is a reason the V8.8 image and pin map cannot be
+this board's):
+
+| Statement | Tag |
+|---|---|
+| The project targets an STM32F103VE (a 100-pin part). The schematic PDF names a VCT6 part where the project file says VE; both are 100-pin F103 parts, and the difference does not change anything below. The source headers claim testing on an F103RDT6 and a VET6 | SOURCE `MDK/传人记_FX3U_PRO.uvproj:15`, `users/main.c:3`, `users/EXTI.C:3`; DOC (schematic page 1) |
+| Inputs: only X0 to X24 are filtered (the rest are commented out). Outputs: only Y0 to Y17 reach pins (Y20 to Y37 are commented out). The owner's photo reads X0..X57 and Y40..Y75 (§23.2 Block 2) | SOURCE `users/PLC_IO.C:222-265`, `:269-311`; SEEN |
+| Pulse output is compiled out in the shipped configuration (`PWM_OUTPUT_FUNC` is 0; the whole of `pwm_output.c` sits inside that guard; the V8.8 link map lists `pwm_output.o` as an empty entry, and the TIM1 and TIM8 update vectors resolve to the startup default handler) | SOURCE `users/PLC_CONF.H:18`, `users/pwm_output.c:14` and `:912`, `Listing/21I21OE-5AD2DA_V8.8.191216.map:3095`, `:4236`, `:4243` |
+| Even with that switch on there are **two** pulse channels (`gPulse_Pro[2]`; Y0 on PC9, Y1 on PA8). The listing says 16 axes | SOURCE `users/pwm_output.h:63`, `users/pwm_output.c:50-83`; SELLER for the 16 |
+| The interpreter's dispatch has no PLSR, PLSV, DRVI, DRVA, ZRN or DPLSY. PLSY exists and is itself inside the `PWM_OUTPUT_FUNC` guard | SOURCE `users/ladder.c:5942-6171` (PLSY at `:6051`, guard at `:4112`) |
+| The maker names its boards like `21I21OE-5AD2DA`; the listing's name is `F3U48-30-16H-4AD-2DA-2T-USB-Ethernet`. No USB code was found in the package; its serial programming port is a USART, and the role of the listing's USB-A, mini-DIN and "2T" is UNKNOWN | SOURCE (build and schematic file names); SELLER (listing) |
+| Pin budget: 48 inputs, 30 outputs and 32 pulse and direction signals add to about 110 lines, against about 112 GPIO on a 144-pin F103, which would leave nothing for serial, SPI, CAN, ADC and DAC. The assumption that Y0 to Y37 are the pulse and direction lines is itself INFERRED | INFERRED from general STM32 knowledge, not from the package |
+| In the owner's photo the big chip measures about 24 to 26 mm tip to tip against the RJ45 (scale error about 5 to 10 percent), which excludes the 100-pin F103VE only. A 144-pin F103ZE is **not** excluded by size, and nothing is legible on the chip | INFERRED from SEEN; the printed marking decides |
+
+**Why the second verdict is not "no".** The maker sells source and paid options and the code has
+been public for years, so a derivative is possible; the claim set of the listing is simply far
+larger than anything in this code. The network values (a fixed MAC with a W5500 vendor prefix,
+the default IP and port, §24.3) are **weak fingerprints**: the W5500 layer still carries
+development-board sample text (`Ethernet/W5500/w5500_conf.h:25`,
+`Ethernet/W5500/bsp_spi_w5500.c:580`), and similar defaults exist in public W5500 examples (from
+general memory, not from the package; INFERRED). Only two behaviours would be family-specific, the
+layout of the `D7000` block and the malformed exception length (§24.4), and both need the board
+powered and a frame sent.
+
+**What the package is good for.** A readable reference for how one FX2N-class interpreter with
+Modbus TCP on a W5500 behaves, a list of things to measure on any clone, and one testable
+hypothesis (that this board behaves like the V8.8 tree). It is not firmware for this board.
+
+### 24.3 What V8.8 does (V8.8 only; each row is a thing to ask or measure on this board)
+
+Every row holds for that tree. None of it holds for the clone until the clone is proven to run the
+same code.
+
+**Network and programming**
+
+| Statement (V8.8 only) | Tag |
+|---|---|
+| The only protocol is a Modbus TCP server on a W5500, on port **5000** (not 502). The unit id comes from `D8121` and is set to 1 at every boot. A frame for any other unit, including 0 and 255, is dropped **without a reply** | SOURCE `users/PLC_CONF.H:27`, `:160`; `users/main.c:129`; `Ethernet/Internet/tcp_demo.c:55-59` |
+| Ethernet is **off** until bit 15 of `D7000` is set **and the board is power-cycled**; the block is read at boot only. Bit 14 selects a user-set IP and port; bit 0 selects TCP client instead of server, and a client dials its remote address by itself after boot | SOURCE `users/main.c:148-163`, `Ethernet/Internet/tcp_demo.h:13`; DOC (Modbus TCP manual, same bits, same power-cycle rule) |
+| Defaults: IP 192.168.1.88, mask 255.255.255.0, gateway 192.168.1.1, DNS 114.114.114.114, port 5000, remote 192.168.1.99:5000, a fixed MAC. DHCP code is commented out. **192.168.1.88 lies inside the gantry subnet 192.168.1.0/24**, where 192.168.1.116 is a live controller (`HEAD-PLC.md` section 4.1 note) | SOURCE `Ethernet/W5500/w5500_conf.c:19`, `:28-40`, `:141-149` |
+| Eight sockets, serviced **one per main-loop pass**, so each is served about once per eight passes; each frame is one `recv`, with no reassembly; no keep-alive is armed (the call is commented out); established sockets are closed when the cable is absent. A slot held by a client that vanished may stay taken | SOURCE `Ethernet/W5500/types.h:6`, `tcp_demo.c:115-156`, `users/main.c:159-160`, `:218-243`; the once-per-eight arithmetic and the stuck slot are INFERRED |
+| Two coded delays stand on the way to listening: 2000 ms at the start of `main` and a 1600 ms wait after the W5500 reset. Their sum and any PHY-check wait were not traced; **no figure is stated for "time to listening"** | SOURCE `users/main.c:87-89`, `w5500_conf.c:265-271`; total INFERRED |
+| `send()` busy-waits for completion and leaves only when the socket leaves its connected states, inside the same loop that runs the scan, and the watchdog is fed only from that loop. A stalled peer can therefore hold the scan until the watchdog resets the chip | SOURCE for the loop (`Ethernet/W5500/socket.c:174-211`, `users/main.c:270`); the duration is INFERRED |
+| There is **no Ethernet program-write path**. The FX programming protocol is on `USART1` (19200 baud, with 19200 and 9600 switching in the handshake code). The package's own manual says the RS2 serial-communication instruction is not implemented. GX Works2 over Ethernet is therefore not offered by this tree | SOURCE `users/PLC_Com.c:691-697`, `:1052-1058`, `:1085`, `:1120-1153` (the absence of an Ethernet path is a static finding that can miss things); DOC |
+
+**Modbus map (derived from the address windows; not a copy of the vendor table)**
+
+| Statement (V8.8 only) | Tag |
+|---|---|
+| Holding registers: `D n` is at **4096 + n** (`D0` to `D7999` at 4096 to 12095; the window's end constant is 12096). Other windows: C at 1280, C200 at 1536, the old special-register window at 1792 to 2047, T at 2048 | SOURCE `users/PLC_CONF.H:640-653`; `users/PLC_Dialogue.h:97` |
+| Coils and inputs: S from 0, Y from 1280, T from 1536, M from 2048, C from 3584, the M8000 block from 3840, the high M block from 10240; X inputs (function 02) from 1024 | SOURCE `users/PLC_CONF.H:611-634` |
+| Function 04 is a copy of function 03; function 03 checks the window but not the register count; function 0F writes every byte to the same RAM byte; a function 05 write to an unmapped coil **returns success** | SOURCE `MOD/modbus_slave.c:906-937`, `:817-836`, `:845-848`, `:1166-1167`, `:997-1010`; the error assignment in the bit-offset helper is commented out (`:353`) |
+| Function 10 uses an 8-bit loop counter and only requires a frame of 11 bytes before it starts; a register count of 256 or more never ends the loop. The 512-byte receive buffer has no bound check on the received size, and a read count larger than the buffer holds would overrun it | SOURCE `modbus_slave.c:1224`, `:1229`, `:1245-1255`, `tcp_demo.c:138-143`, `users/PLC_CONF.H:664`; the hang until the watchdog and the overrun are INFERRED, nothing was sent |
+| Exception replies: the TCP channel's byte count is **not reset** before the three exception bytes are appended, and the header's length field is computed from the request. The reply on the wire is therefore malformed. A strict client may treat it as a broken frame | SOURCE `modbus_slave.c:186-201`, `tcp_demo.c:61-86`; the exact wire bytes are INFERRED |
+| **No authentication.** Anyone who can reach port 5000 can write Y, M, S, T, C and D. The coil window from 3840 covers the byte the interpreter tests as its run state, so a remote write there can **soft-STOP the ladder, which clears Y and wipes the volatile ranges of the table below**. The combined effect over Modbus was not run | SOURCE for each piece (`users/PLC_CONF.H:611-634`, `users/ladder.c:6311-6322`, `:6570-6583`, `users/PLC_Com.c:174`); the combined effect is INFERRED |
+| Modbus is served in the main loop between scans, not inside one, so a multi-register write is likely applied between scans. **Atomicity of a function 10 write with respect to the scan is INFERRED, never proven**; interrupt handlers that write other regions were not excluded | SOURCE for the call order (`users/main.c:190-272`); INFERRED for atomicity |
+| The version words are set by a special-register table (`D8001` to 0x5EA8 and `D8101` to 0x3F68). The header comments name 0x5EF6 as the FX2N(C) word. That 0x5EA8 is the FX2N reading GX uses is **INFERRED** from those comments, and what 0x3F68 means is UNKNOWN. **Nothing here says `D8001` or `D8101` can be read over Modbus**: in this tree they sit at array index 0x0C01 and 0x0C65, no Modbus window covers those indices, and the word at holding address 1793 (array index 0x0701) is zeroed on every pass. The identity of address and array index is read from the D and C windows and is INFERRED for those indices | SOURCE `users/PLC_Com.c:106-117`, `:17-18`, `users/PLC_IO.h:11-12`, `users/PLC_CONF.H:39-41`, `:640-653`, `users/ladder.c:6620` |
+
+**Retention and what a STOP clears**
+
+| Range (V8.8 only) | At STOP | At power loss |
+|---|---|---|
+| D0 to D199 | zeroed on entry to STOP and on every pass while soft-stopped | not in the save map |
+| D200 to D600 | stays in RAM | saved only if the retention path and the save trigger work; the save loop covers D200 to D599, while the wipe test is inclusive at its end, so D600 is spared but not saved (INFERRED from the loop bounds) |
+| D601 to D7999, **including D7000 to D7029** | zeroed | D7000 to D7029 are in the saved set, so a save made after a STOP may persist zeros over the Ethernet word (INFERRED, not traced to the end) |
+| M0 to M511 | zeroed | not saved |
+| M512 to M1535 | stays | saved |
+
+SOURCE `users/PLC_Dialogue.h:73-109`, `users/PLC_Other.C:201-325` (save loop for D at `:221-222`,
+read loop at `:279-280`, wipe at `:298-325`), `users/ladder.c:6570-6597`. Counters and timers follow
+the same pattern (`users/PLC_Other.C:307-318`) and are not itemised. The retention path is an
+external memory on SPI selected by a build switch (`users/PLC_CONF.H:22`, `users/fr.c`; a source
+comment calls it ferroelectric); **whether this board has any such chip is UNKNOWN**, and the empty
+coin-cell footprint in the photo says nothing either way (INFERRED). The save is triggered by a
+supply-voltage detect or by writing the value 8250 into `D8250` (`MOD/bsp_timer.c:287-323`,
+`users/PLC_CONF.H:289`), and it **clears Y first, then saves**. The consequence for the draft
+ladder under `head-plc/` is recorded in `head-plc/INTERFACE.md` section 10; it is INFERRED and
+changes no word or offset.
+
+**Interpreter hazards (SOURCE for each line; the effect on `head_v0` is INFERRED, nothing was run, and `head_v0` is not called broken)**
+
+| Statement (V8.8 only) | Tag |
+|---|---|
+| An **unknown opcode raises no flag**. The default branch calls the error routine and advances one word; the flag-setting line in that routine is commented out, and only `D8012` and `D8067` to `D8069` are written. The operands that follow are then read as opcodes, so the outcome is indeterminate | SOURCE `users/ladder.c:146-153` (flag line at `:148`), `:6169`; the indeterminate outcome is INFERRED |
+| Two transfer flags (`Transfer_bit`, `Transfer_bit1`) are set to 1 at several sites and **never cleared** anywhere. After a bit-device operand has been decoded, later block moves can use a different stride | SOURCE `users/ladder.c:828-836`, `:920`, `:1022-1025`, `:1195`, `:1322-1325`, `:1474-1481`, strides at `:2267`, `:2297-2300`, `:2336-2347`; the practical effect is INFERRED |
+| A third flag (`Flag_bit`) is set to 0 by bit-device operands (`K#M`, `K#Y`, `K#X`) and reset to 0xFF in some other handlers, **not** by the block-clear instruction, which tests it before choosing between clearing words and clearing bits | SOURCE `users/ladder.c:68`, `:688`, `:734-741`, `:1718-1737` (test at `:1725`), `:2435-2646`, `:2895`; whether a ladder can reach the bit-clearing path is INFERRED |
+| 16-bit arithmetic is signed, wraps silently and has no carry handling. The order of operands in the subtract is **not asserted here**: the source line leaves it to C's evaluation order, so it is a bench test and not a statement | SOURCE `users/ladder.c:1293-1295`, `:2914-2922`, `:3394-3403` |
+| The first-scan relay `M8002` pulses on **every** STOP to RUN as well as at power-up, because the stop path clears the "has scanned" state | SOURCE `users/ladder.c:6213`, `:6339-6343` |
+
+**Boot, watchdog and outputs**
+
+| Statement (V8.8 only) | Tag |
+|---|---|
+| After every reset, including a watchdog reset, `main` busy-waits (coded as 2000 ms; the real duration depends on the clock and was not measured) and only then configures the output pins. What a pin does in that window follows the MCU's reset state (floating inputs) and the board's own pull circuits | SOURCE `users/main.c:87-89`, `users/PLC_timer.c:33-41`; the floating state is INFERRED from general STM32 knowledge; the board's pull circuits are UNKNOWN |
+| The independent watchdog is about 3 s (prescaler 32, reload 3750), fed only from the main loop, and its init returns without starting the watchdog if the low-speed clock never reports ready. The hard-fault handler only increments a counter and returns, so a persistent fault re-enters it without progress, and outputs hold their last values until the watchdog fires | SOURCE `users/main.c:62-79`, `:270`, `users/stm32f10x_it.c:56-62`; the holding of the last values is INFERRED |
+| Outputs are written once per scan from the Y image. A RUN to STOP by the switch clears Y within one scan. During a program download with the switch on RUN, the soft-stop path skips both the Y clearing and the volatile-range wipe, so outputs keep their last state (the switch-STOP path clears regardless). If the switch is on RUN at power-up the stored program starts by itself | SOURCE `users/ladder.c:6347-6348`, `:6570-6579`, `:6585-6591`, `users/PLC_Com.c:174`, `:691-697` |
+| Losing Ethernet or Modbus traffic has no effect on the outputs that was found: nothing in the loop watches for silence, so outputs keep their last value. A brown-out save clears Y first (see retention) | INFERRED (static reading; absence of a path) |
+| Input polarity differs between two groups in the code (X0 to X13 read 1 when the pin is high, X14 to X24 when it is low), while the schematic draws one input circuit for all. **Input polarity on any clone is therefore a bench measurement** | SOURCE `users/PLC_IO.C:226-248`; DOC |
+
+**Pulse engine facts (they predict a 2-channel source and say nothing about 16 axes)**
+
+- The pulse train comes from a hardware timer, but counting and stopping are done in the
+  update-interrupt handlers, so the stop point jitters, the last pulse may be partial, and the
+  count may be off by one (SOURCE `users/pwm_output.c:298-319`, `:445-466`; the consequence is
+  INFERRED and needs a counted bench test).
+- The PLSY frequency operand is a signed 16-bit value (at most 32767 Hz), and PLSY does not manage
+  direction; the ladder drives DIR as an ordinary Y (SOURCE `users/ladder.c:1293-1295`,
+  `:4109-4135`).
+- The timing constants assume a 72 MHz clock while the system-clock file builds for 56 MHz, so if
+  the switch were turned on the real frequency would be about 0.78 of the command (SOURCE
+  `users/pwm_output.c:776-801`, `CMSIS/system_stm32f10x.c:114-115`; the ratio is INFERRED
+  arithmetic, nothing was run).
+- Home and limit inputs have no interrupt or hardware path to the pulse timer (the interrupt file
+  holds only includes and four macros, its functions commented out). A stop is the ladder ceasing to
+  drive PLSY, after the input filter and at least one scan (SOURCE `users/EXTI.C:1-19`, `:54-57`;
+  the latency is INFERRED).
+
+**The V3.1 schematic (a different board)**
+
+The schematic PDF is for the V3.1 board, not the owner's. It draws inputs as optocouplers fed from
+24 V through a resistor (sink type: an input is on when its terminal is pulled to 0 V), a fast
+optocoupler on four inputs, and outputs as three ULN2803-class arrays with their common on 24 V
+(DOC, page 1). The owner's photo is read as showing a separate small power part per output
+(INFERRED, low confidence at screenshot resolution), so **the V3.1 output stage must not be
+assumed for this board**. It is useful only as a checklist of what to measure: sink or source,
+the return diode, the input resistor. The schematic's folder name suggests an RE or VE part, which
+is a naming remark and not evidence.
+
+### 24.4 The identification order (cheapest first; every step can end the work early)
+
+No step connects the board to the machine and none sends anything the tools were not already
+tested to build. The order mirrors `head-plc/tools/PROBE-README.md` ("First contact order"), which
+carries the tool-level detail. Bench-laptop rules are those of `HEAD-PLC.md` section 4.3 and the
+kit, unchanged: a separate laptop, the board alone on a current-limited bench supply, a direct
+cable, the machine network unplugged and the adapter disabled, a static laptop address that is not
+192.168.1.116, 192.168.1.106 or 192.168.1.88, and nothing from the seller installed on the machine
+PC. "Read-only" is an intention, not a guarantee, on undocumented firmware.
+
+| Step | Power | What | What the outcome means |
+|---|---|---|---|
+| 1 | off | Macro photos with low raking light and a ruler: the big chip, the 48-pin chip beside the RJ45, the 16-pin parts by the headers, one output part, the back of the board, the date or revision line near the axis arrows, any label or QR, the cable bag | An STM32F103xx marking keeps the Chuanrenji hypothesis alive (the pin map and pulse engine still differ). STM32F4, GD32F4 or another part makes the F103 images irrelevant. A W5500 legend on the 48-pin chip names the Ethernet chip |
+| 2 | off | The seller's written answer to questions 16 to 26 (`HEAD-PLC.md` section 8). Send 16 first; then 17, 19 and 21; send 26 only if the answer to 16 names that project | "Our own code", "based on Chuanrenji" or "another project" decides which hypothesis stays. A spoken answer is not evidence |
+| 3 | on, Part C of the kit | First power on the bench supply with a current limit. Watch the link and activity LEDs, wait at least 10 s, capture only, send nothing. The laptop's own background packets are not this tool | A MAC with the prefix 00:08:DC is a W5500 vendor prefix and a **weak** signal. Silence refutes nothing, since that family starts with Ethernet off |
+| 4 | on, conditional | GX Works2 "connection test" on the bench laptop only, **and only after the seller has stated in writing what the mini-DIN port is, its pinout, and the cable**. No read of the program, no download, no remote RUN or STOP. Record the PLC type name GX shows | Only the PLC type name GX reports. Raw reply bytes are visible only with a logic analyser on the serial line |
+| 5 | on | `discover` from `plc_probe`, unchanged. It sends frames only to an open port that is 502, 5551 or 6551; if only 5000 is open it makes one connect and closes it | Port 5000 open with 502, 5551 and 6551 closed keeps the V8.8 hypothesis alive |
+| 6 | on, conditional | `identify --family crj`: **specified, not built, not run** (`head-plc/tools/PROBE-README.md`, "Planned mode"). Only if a trigger holds: 5000 is open, the seller names that family or Modbus on 5000 in writing, or the chip is an STM32F103. Five fixed reads, unit 1, one at a time. Note the RUN/STOP switch position | Evidence for and against, **never identity** |
+
+The five reads, in sending order, and what each is for (V8.8 only; HYPOTHESIS until the board
+answers):
+
+1. Holding 4096 (`D0`), one word: only whether unit 1 answers on 5000. No answer means the unit,
+   protocol or Ethernet setup differs, and the work stops there.
+2. Holding 11096 (`D7000`), 23 words: after a normal boot in RUN the first word reads 0x8000 and
+   the rest the defaults of §24.3. A full match is a family signal, not an identity. After any STOP
+   the block reads zero, and that is **not** evidence against the family.
+3. Coils 3840 to 3847: the run-state byte, expected stable in RUN. Weak.
+4. Holding 1793: zero in that tree, and **weak** (any unused memory reads zero); 0x5EA8 or 0x5EF6
+   there means a different map.
+5. Holding 3073, last: in that tree an exception 02 whose length field disagrees with its bytes.
+   A reply with a correct length means different or fixed firmware; a data reply means a
+   different map. It goes last because the stack's state after an error reply was not tested.
+
+**Only two of the five are family-specific signals**: the `D7000` block layout and the
+exception-length quirk. The others are weak by design.
+
+**Outside this order.** Reading the MCU's identification code and read-protection byte over a
+debug probe is a **separate decision** with no bench card, and it needs its own docs-first entry
+before it is done. A PROPOSAL for what that entry would have to say, not a decision: an official
+ST-Link only; connect-under-reset and read the identification code and the protection byte, nothing
+else; no erase, no unprotect, no program, no option-byte change; if protection is on, stop there
+and ask the seller for the firmware; nothing from the package's flashing tool or its zip. Until
+then a macro photo of the chip is enough.
+
+### 24.5 The five STM32F4 screenshots are third-party sales material
+
+Five screenshots of a source-code project for an STM32F4 controller reached this session. They are
+**third-party sales material**: an advertisement for a source project from a seller who is not
+the board's seller (the board's seller has supplied no files). Their provenance is **UNKNOWN**; they
+are **not PRECEDENT** (a clone family's documented behaviour) and **not SEEN** (the owner's photo).
+Their statement that the project is "for this board" is that seller's claim and **untested**.
+
+What is visible in them is a similarity of naming style on the silk of the board's sibling model,
+and a large QFP chip on both. They hold no data about axes, the pulse engine or a protocol. This
+**weakens an earlier remark that the board "looks like the same family"**, which is withdrawn.
+Whether that F4 project has 16 axes, and whether it carries a licence lock, is UNKNOWN. The F4
+project is a **second unproven candidate** with the same standing as the V8.8 tree: neither is this
+board's firmware until the chip marking or the seller's written answer says so. The pre-payment
+questions already drafted for that project's seller (kept outside this repository, per the
+analysis report) **remain the gate before any payment**.
+
+### 24.6 What the package settles, and what it does not
+
+| Holds only if a match is proven (defer until then) | Holds in every case (keep, even if this board has nothing to do with the package) |
+|---|---|
+| The transport profile (port 5000, unit 1, holding offset 4096); the address map of §24.3 | One request at a time on each connection |
+| Host link (`plc_link.py`, not changed): tolerating a reply with a wrong length field as a rule | No write, coil or register, to a PLC that is not identified |
+| The STOP and retention table; the `D7000` block; the old special-register window | A read cap of 125 and a write cap of 123 registers |
+| Coils 3840 to 3847 as the run byte | The two-step mailbox with the sequence word written last |
+| The socket count and the keep-alive picture | A "config lost" indication when status reads zero, the boot count changed, or the check word disagrees |
+| The whole `identify` mode, apart from tolerating an exception reply | Every block instruction (block clear, block move, fill, 32-bit move) tested on the board, with a distinguishable pattern and in the same instruction order as the real ladder, before it is trusted |
+| The warning not to load the draft ladder `head_v0` onto this family | Scan time measured with a free-running counter read between two timestamps, not by trusting a scan-time register |
+| | Output state measured at reset, STOP and link loss |
+| | Do not flash; do not copy code or the Keil string; identify passively first; ask the seller the generic questions (MCU, read protection and encryption, backup, pulse engine, behaviour at STOP) |
+| | The probe's receive-side tolerance of a 9-byte Modbus exception reply whose length field is wrong: BUILT in `head-plc/tools/plc_probe.py` (2026-11-02, covered by `TestExceptionLengthTolerance`). It is match-independent, adds no frame, port or send path, and every other short reply stays unrecognised. The cause on any board is INFERRED, and SOURCE for the V8.8 family only (§24.3) |
+
+**Gates.** No gate from G0 to G8 closes. G0, G1, G2, G7 and G8 are untouched (the package says
+nothing about the E-stop's reach, the burn cause, the pulse header, or first motion, and the
+second half of G7 is still the owner's undecided stop arrangement). **G3 is sharpened, not
+advanced**: it now has named things to ask about and measure (the boot window with unconfigured
+pins, the brown-out clear, the download hold, link loss, STOP, auto-run at power-up). The owner's
+hold-or-drop decision still comes first, and a timeout in a ladder is an interlock inside an
+uncertified device, not a safety function. **G4 gains nothing**: the V8.8 pulse engine is compiled
+out and has two channels. **G5 gains a testable hypothesis** (eight sockets, one served per pass,
+no keep-alive, strict one-request-at-a-time), not a result for this board. **G6 gains hazards**: a
+STOP that zeroes the status, config and mailbox words, an exception reply that cannot be taken as a
+sign of life, and a blocking `send` that can hold the scan until the watchdog.
+
+**Residuals, restated, not softened.** The E-stop is single-channel and needs a person; there is
+no external device monitoring and no guard interlock; no controller or drive enforces a travel
+limit, and the soft limits live only in the server; `UnverifiedRotationFeedback` is active
+(`rotation_feedback_confirmed` is false, `smt-contract/src/safety_state.rs:315-316`) and concerns
+the R axes whose motors were just swapped; Y1/Y2 racking is undetected; the vendor boards
+acknowledge nothing, and for the head leg that note is rewritten only after a bench proof; Z is
+open loop, a pulse count is a commanded position, and a Z height is a belief. Whether a Z carriage
+holds or falls when its driver loses power is UNKNOWN. The head leg of a stop reaches no device
+today; the E-stop's effect on the head's driver supply, valve supply, pump and a held part is
+unrecorded; output state at STOP is unknown; the burn cause is unknown; a stop must reach three
+controllers over three links and the arm gate and admission check are per command, not per link.
+The PLC is an uncertified device with opaque firmware and unknown retention, and the V8.8 stack
+shows what unauthenticated Modbus writes can do (§24.3), including a write that can soft-STOP the
+ladder. The full list is in `docs/SAFETY-RESIDUALS.md` (2026-11-02), which restates the 2026-11-01
+items without shortening them. **No safety function is claimed anywhere in this section.**
+
+⚠ **Not done by this section.** This section changed no code, test or tool; `identify --family crj`
+is not built and not run; no `MigrationGap` rows are written; nothing was run in GX Works2, on
+Windows or on the PLC; no packet was sent to any machine address. A receive-side tolerance for a
+9-byte Modbus exception, and a guard so that a normal 8-byte reply with no byte count is classified
+instead of raising an `IndexError`, were written afterwards in `head-plc/tools/plc_probe.py` (same
+branch, same day); neither adds a frame, port or send path. The PLC is still in its box.
+
+Logged in `docs/SAFETY-RESIDUALS.md` (2026-11-02, heading at line 5100) first, per `CLAUDE.md`.
+Working document: [`docs/HEAD-PLC.md`](HEAD-PLC.md).

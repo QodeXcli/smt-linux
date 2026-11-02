@@ -384,23 +384,52 @@ def _p(cls, detail, **fields):
     return {"class": cls, "detail": detail, "fields": fields}
 
 
+# Exception replies. DOC: Modbus Application Protocol V1.1b3 section 7 gives an exception PDU of two bytes (the request
+# function code with bit 7 set, then the exception code), so on TCP it is 7 + 2 = 9 bytes and its MBAP length field is 3
+# (unit id plus the two PDU bytes).
+EXCEPTION_FRAME_LEN = 9
+EXCEPTION_MBAP_LENGTH = 3
+# Generic reader tolerance for a 9-byte exception whose length field is not 3, on any firmware. Without it such a
+# reply is read as "truncated" and the reader then waits out the idle gap for bytes that never come.
+# The cause below is INFERRED for any board. It is SOURCE for the third-party V8.8 open-source family only (V8.8 only; this
+# board is not known to be that family): the V8.8 TCP front end sets the length field from the request's function code
+# and quantity (FX3U-IE-V8.8/Ethernet/Internet/tcp_demo.c:61-86, called for the TCP channel at :143), and the V8.8
+# error builder, which does not reset the send count for that channel, appends only three bytes after the six-byte
+# header (FX3U-IE-V8.8/MOD/modbus_slave.c:186-201). Nothing is claimed about this board from that.
+EXCEPTION_LENGTH_NOTE = "exception length computed from the request on this stack (INFERRED here, SOURCE for the V8.8 family only)"
+
+
 def parse_modbus_reply(frame, resp):
     if len(resp) < 8:
         return _p("unrecognised", "too short for MBAP plus PDU (%d bytes)" % len(resp))
     tid, pid, length, unit = struct.unpack(">HHHB", resp[:7])
     if pid != 0 or length < 2 or length > 254:
         return _p("unrecognised", "not a Modbus MBAP header (protocol id %d, length %d)" % (pid, length))
-    if len(resp) < 6 + length:
+    # Exactly nine bytes whose function code is the request's with bit 7 set is an exception, whatever its length field says.
+    # Every other short reply is still a truncation and stays unrecognised.
+    exception_frame = len(resp) == EXCEPTION_FRAME_LEN and resp[7] == (frame.fc | 0x80)
+    if len(resp) < 6 + length and not exception_frame:
         return _p("unrecognised", "truncated: MBAP says %d bytes follow, got %d" % (length, len(resp) - 6))
     if tid != frame.tid:
         return _p("unrecognised", "transaction id %d does not match request %d" % (tid, frame.tid))
     fc = resp[7]
     if fc == (frame.fc | 0x80):
         code = resp[8] if len(resp) > 8 else None
-        return _p("protocol_error", "Modbus exception %s (%s)" % (code, MODBUS_EXCEPTIONS.get(code, "unknown")),
-                  exception_code=code, unit=unit)
+        mismatch = length != EXCEPTION_MBAP_LENGTH
+        detail = "Modbus exception %s (%s)" % (code, MODBUS_EXCEPTIONS.get(code, "unknown"))
+        fields = {"exception_code": code, "unit": unit, "mbap_length_field": length, "mbap_length_mismatch": mismatch}
+        if mismatch:
+            detail += "; MBAP length field %d, an exception carries %d" % (length, EXCEPTION_MBAP_LENGTH)
+            if exception_frame:
+                fields["note"] = EXCEPTION_LENGTH_NOTE
+        return _p("protocol_error", detail, **fields)
     if fc != frame.fc:
         return _p("unrecognised", "function code 0x%02X does not echo the request 0x%02X" % (fc, frame.fc))
+    # A normal read reply carries a byte count at offset 8. An eight-byte reply whose length field is 2 and whose function code
+    # echoes the request reaches here with nothing at offset 8, so it is classified instead of indexed (an IndexError used to
+    # end the whole run through main()).
+    if len(resp) < 9:
+        return _p("unrecognised", "normal reply without a byte count (%d bytes)" % len(resp))
     nbytes = (frame.points * 2) if fc in (3, 4) else (frame.points + 7) // 8
     if resp[8] != nbytes or length != 3 + nbytes:
         return _p("unrecognised", "byte count %d, expected %d" % (resp[8], nbytes))
@@ -468,6 +497,8 @@ def classify_reply(frame, resp):
 
 def expected_reply_len(frame, buf):
     """Total reply length once the header shows it, else None (then an idle gap ends the read)."""
+    if frame.protocol == "modbus" and len(buf) >= 8 and buf[2:4] == b"\x00\x00" and buf[7] == (frame.fc | 0x80):
+        return EXCEPTION_FRAME_LEN         # an exception is nine bytes whatever its length field says (see parse_modbus_reply)
     if frame.protocol == "modbus" and len(buf) >= 6 and buf[2:4] == b"\x00\x00":
         return 6 + struct.unpack(">H", buf[4:6])[0]
     if frame.protocol == "mc3e-bin" and len(buf) >= 9 and buf[:2] == b"\xD0\x00":

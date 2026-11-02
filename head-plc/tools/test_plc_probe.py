@@ -214,6 +214,37 @@ def modbus_handler(srv, c):
         c.sendall(struct.pack(">HHHB", tid, 0, len(out) + 1, unit) + out)
 
 
+def scripted_reply_handler(srv, c):
+    """Reads Modbus TCP requests and sends exactly the bytes srv.script(tid, unit, pdu) returns, then keeps the connection
+    open (so a reader that waits for more bytes is held up by its own timers, not by a close)."""
+    while True:
+        tid, pid, ln, unit = struct.unpack(">HHHB", recv_exact(c, 7))
+        if pid != 0 or ln < 2 or ln > 254:
+            return
+        pdu = recv_exact(c, ln - 1)
+        srv.record("modbus", pdu[0])
+        c.sendall(srv.script(tid, unit, pdu))
+
+
+def request_derived_length(pdu):
+    """The MBAP length field the V8.8 source puts in its replies, computed from the request (SOURCE tcp_demo.c:61-86, a model
+    of a third-party family, not of this board): reads of bits 3 + ceil(qty/8), reads of words 3 + 2*qty, else 6."""
+    qty = struct.unpack(">H", pdu[3:5])[0]
+    if pdu[0] in (1, 2):
+        return 3 + (qty + 7) // 8
+    if pdu[0] in (3, 4):
+        return 3 + qty * 2
+    return 6
+
+
+def quirky_exception(length=None, code=2):
+    """script for scripted_reply_handler: a nine-byte exception reply whose MBAP length field is NOT 3 (computed from the
+    request unless `length` is given), although only three bytes follow it."""
+    def script(tid, unit, pdu):
+        return struct.pack(">HHHBBB", tid, 0, request_derived_length(pdu) if length is None else length, unit, pdu[0] | 0x80, code)
+    return script
+
+
 def mc1e_handler(srv, c):
     """srv.trailer decides whether a request is 11 (False) or 12 (True) bytes; ASCII 22 or 24 characters."""
     while True:
@@ -971,6 +1002,177 @@ class TestDiscover(ProbeCase):
         self.assertEqual(plc_probe.candidate_ports(A), [502, 5551, 6551, 5000, 5001, 1025, 8000, 9600, 8080])
         A.no_default_ports = True
         self.assertEqual(plc_probe.candidate_ports(A), [8080, 502])
+
+
+# ============================================================================================
+# 4b. Generic reader tolerance for a nine-byte exception whose MBAP length field is not 3 (plan item 8).
+#     It is the receive side only: no frame, port or send path changes, and the default probe set is untouched.
+#     The quirky server is a MODEL of the V8.8 source family (SOURCE tcp_demo.c:61-86, modbus_slave.c:186-201), written
+#     from the source, and says nothing about the clone board.
+# ============================================================================================
+
+
+def modbus_frame(name, tid):
+    return plc_probe.make_frame(name, tid)
+
+
+class TestExceptionLengthTolerance(ProbeCase):
+    # tid 5 and FC03: the frame whose reply is 00 05 00 00 00 05 01 83 02 (nine bytes, length field 5)
+    def test_a_nine_byte_exception_with_a_wrong_length_field_is_a_protocol_error_with_the_length_recorded(self):
+        for name, tid, raw, want_code, want_length in (
+                ("modbus-fc03-d0-u1", 5, "00 05 00 00 00 05 01 83 02", 2, 5),
+                ("modbus-fc01-m0x8-u1", 3, "00 03 00 00 00 04 01 81 02", 2, 4),
+                ("modbus-fc01-m0x8-u1", 3, "00 03 00 00 00 05 01 81 02", 2, 5),
+                ("modbus-fc03-d0-u1", 5, "00 05 00 00 00 05 01 83 03", 3, 5)):
+            with self.subTest(raw=raw):
+                p = plc_probe.classify_reply(modbus_frame(name, tid), bytes.fromhex(raw))
+                self.assertEqual(p["class"], "protocol_error")
+                self.assertEqual(p["fields"]["exception_code"], want_code)
+                self.assertEqual(p["fields"]["mbap_length_field"], want_length)
+                self.assertIs(p["fields"]["mbap_length_mismatch"], True)
+                self.assertEqual(p["fields"]["unit"], 1)
+                self.assertIn("exception length computed from the request on this stack", p["fields"]["note"])
+                self.assertIn("INFERRED", p["fields"]["note"])
+                self.assertIn("V8.8 family only", p["fields"]["note"])
+                self.assertIn("MBAP length field %d" % want_length, p["detail"])
+        self.assertIn("ILLEGAL DATA ADDRESS", plc_probe.classify_reply(modbus_frame("modbus-fc03-d0-u1", 5), bytes.fromhex("00 05 00 00 00 05 01 83 02"))["detail"])
+
+    def test_a_well_formed_exception_is_unchanged_and_not_flagged(self):
+        p = plc_probe.classify_reply(modbus_frame("modbus-fc03-d0-u1", 5), bytes.fromhex("00 05 00 00 00 03 01 83 02"))
+        self.assertEqual(p["class"], "protocol_error")
+        self.assertEqual(p["detail"], "Modbus exception 2 (ILLEGAL DATA ADDRESS)")
+        self.assertEqual(p["fields"], {"exception_code": 2, "unit": 1, "mbap_length_field": 3, "mbap_length_mismatch": False})
+
+    def test_every_other_short_reply_stays_unrecognised(self):
+        fc03, fc01 = modbus_frame("modbus-fc03-d0-u1", 5), modbus_frame("modbus-fc01-m0x8-u1", 3)
+        cases = (
+            ("normal FC03 reply one byte short", fc03, "00 05 00 00 00 05 01 03 02 12", "truncated"),
+            ("normal FC03 reply, nine bytes, length field 5", fc03, "00 05 00 00 00 05 01 03 02", "truncated"),
+            ("normal FC03 header with a length field of 3 and a wrong byte count", fc03, "00 05 00 00 00 03 01 03 02", "byte count"),
+            ("normal FC01 reply, nine bytes, length field 4", fc01, "00 03 00 00 00 04 01 01 01", "truncated"),
+            ("exception without its code", fc03, "00 05 00 00 00 05 01 83", "truncated"),
+            ("exception one byte too long for the tolerance", fc03, "00 05 00 00 00 05 01 83 02 00", "truncated"),
+            ("exception code of a different function", fc03, "00 05 00 00 00 05 01 84 02", "truncated"),
+            ("exception for the other request's function", fc03, "00 05 00 00 00 04 01 81 02", "truncated"),
+            ("nine-byte exception with another transaction id", fc03, "00 06 00 00 00 05 01 83 02", "transaction id"),
+            ("nine-byte exception with a non-zero protocol id", fc03, "00 05 00 01 00 05 01 83 02", "not a Modbus MBAP header"),
+            ("seven bytes", fc03, "00 05 00 00 00 05 01", "too short"),
+        )
+        for label, frame, raw, why in cases:
+            with self.subTest(label):
+                p = plc_probe.classify_reply(frame, bytes.fromhex(raw))
+                self.assertEqual(p["class"], "unrecognised", p)
+                self.assertIn(why, p["detail"])
+                self.assertNotIn("mbap_length_mismatch", p["fields"])
+
+    def test_an_eight_byte_normal_reply_without_a_byte_count_is_classified_and_does_not_raise(self):
+        # Pre-existing gap, closed here: length field 2 and the request's own function code reached resp[8] and raised an
+        # IndexError, which main() reported as an internal error and ended the run with a partial log.
+        for name, tid, raw in (("modbus-fc03-d0-u1", 5, "00 05 00 00 00 02 01 03"),
+                               ("modbus-fc01-m0x8-u1", 3, "00 03 00 00 00 02 01 01"),
+                               ("modbus-fc03-d0-u1", 5, "00 05 00 00 00 02 01 04")):
+            with self.subTest(raw=raw):
+                frame = modbus_frame(name, tid)
+                try:
+                    p = plc_probe.classify_reply(frame, bytes.fromhex(raw))
+                except IndexError as e:  # pragma: no cover - only on a regression
+                    self.fail("classify_reply raised %r" % (e,))
+                self.assertEqual(p["class"], "unrecognised", p)
+                self.assertNotIn("mbap_length_mismatch", p["fields"])
+        self.assertIn("without a byte count (8 bytes)", plc_probe.classify_reply(modbus_frame("modbus-fc03-d0-u1", 5), bytes.fromhex("00 05 00 00 00 02 01 03"))["detail"])
+
+    def test_loopback_an_eight_byte_normal_reply_does_not_end_the_run(self):
+        # end to end through discover: one odd reply must leave the other probes running and the exit code 0
+        def script(tid, unit, pdu):
+            return struct.pack(">HHHBB", tid, 0, 2, unit, pdu[0])
+        srv = self.serve(scripted_reply_handler, script=script)
+        with tap_frames() as sent:
+            code, doc, *_ = self.discover(srv.port)
+        self.assertEqual(code, 0)
+        port = doc["result"]["ports"][str(srv.port)]
+        self.assertEqual(len([q for q in port["probes"] if q["protocol"] == "modbus"]), len(MODBUS_NAMES))
+        self.assertEqual(sorted(port["evidence"]["modbus"]["unrecognised"]), sorted(MODBUS_NAMES))
+        self.assertEqual(len(sent), 15)
+
+    def test_expected_reply_len_completes_an_exception_at_nine_bytes_and_nothing_else(self):
+        fc03, fc01 = modbus_frame("modbus-fc03-d0-u1", 5), modbus_frame("modbus-fc01-m0x8-u1", 3)
+        elen = plc_probe.expected_reply_len
+        self.assertEqual(elen(fc03, bytes.fromhex("00 05 00 00 00 05 01 83")), 9)
+        self.assertEqual(elen(fc03, bytes.fromhex("00 05 00 00 00 05 01 83 02")), 9)
+        self.assertEqual(elen(fc01, bytes.fromhex("00 03 00 00 00 04 01 81")), 9)
+        self.assertEqual(elen(fc03, bytes.fromhex("00 05 00 00 00 03 01 83")), 9, "a well-formed exception is nine bytes too")
+        # unchanged rules: a normal reply is as long as its length field says, an exception of another function is not this one's
+        self.assertEqual(elen(fc03, bytes.fromhex("00 05 00 00 00 05 01 03")), 11)
+        self.assertEqual(elen(fc03, bytes.fromhex("00 05 00 00 00 05 01 84")), 11)
+        self.assertEqual(elen(fc03, bytes.fromhex("00 05 00 00 00 05 01")), 11, "seven bytes: the header rule, not the exception rule")
+        self.assertIsNone(elen(fc03, bytes.fromhex("00 05 00 01 00 05 01 83")), "a non-zero protocol id is not MBAP")
+        self.assertIsNone(elen(fc03, b"\x00\x05\x00"))
+        # other protocols are untouched
+        for name in ("mc1e-bin-word-d0-trailer", "mc3e-bin-word-d0"):
+            self.assertIsNone(elen(plc_probe.make_frame(name, 1), bytes.fromhex("00 05 00 00 00 05 01 83")), name)
+
+    def run_one(self, handler_script, name, timeout, idle_gap):
+        srv = self.serve(scripted_reply_handler, script=handler_script)
+        sess = plc_probe.TcpSession("127.0.0.1", srv.port, 1.0)
+        self.assertEqual(sess.open()["outcome"], "open")
+        self.addCleanup(sess.close)
+        t0 = time.monotonic()
+        res = sess.exchange(name, timeout, idle_gap, keep="never")
+        return res, time.monotonic() - t0, srv
+
+    def test_loopback_exception_with_a_wrong_length_field_does_not_wait_for_the_timeout(self):
+        # timeout 5 s and idle gap 3 s: a reader that read the reply as "truncated" would sit out the 3 s idle gap, so
+        # finishing in well under a second shows the reader knew the reply was complete at nine bytes.
+        for model, script in (("length from the request", quirky_exception()), ("length field 5 for both", quirky_exception(5))):
+            for name, want_length in (("modbus-fc03-d0-u1", 5), ("modbus-fc01-m0x8-u1", 5 if "both" in model else 4)):
+                with self.subTest(model=model, frame=name):
+                    res, elapsed, srv = self.run_one(script, name, 5.0, 3.0)
+                    self.assertLess(elapsed, 1.0, "the exchange waited for a timer instead of ending at nine bytes")
+                    self.assertEqual(res["outcome"], "protocol_error_reply")
+                    self.assertEqual(res["response_len"], 9)
+                    self.assertFalse(res["peer_closed"], "the server kept the connection open, so a close did not end the read")
+                    self.assertLess(res["latency_ms"], 1000.0)
+                    f = res["parse"]["fields"]
+                    self.assertEqual(f["exception_code"], 2)
+                    self.assertIs(f["mbap_length_mismatch"], True)
+                    self.assertEqual(f["mbap_length_field"], want_length)
+                    self.assertEqual(res["response_hex"], "00 01 00 00 00 %02X 01 %02X 02" % (want_length, (1 if "fc01" in name else 3) | 0x80))
+                    self.assertEqual(len(srv.requests), 1)
+                    self.assertIn(srv.requests[0][1], (1, 3))
+
+    def test_discover_reads_every_modbus_probe_of_a_quirky_server_as_a_protocol_error(self):
+        srv = self.serve(scripted_reply_handler, script=quirky_exception())
+        with tap_frames() as sent:
+            code, doc, *_ = self.discover(srv.port)
+        self.assertEqual(code, 0)
+        port = doc["result"]["ports"][str(srv.port)]
+        self.assertEqual(sorted(port["evidence"]["modbus"]["protocol_error"]), sorted(MODBUS_NAMES))
+        self.assertEqual(port["evidence"]["modbus"]["unrecognised"], [])
+        self.assertEqual(port["evidence"]["modbus"]["valid"], [])
+        for q in (q for q in port["probes"] if q["protocol"] == "modbus"):
+            self.assertEqual(q["outcome"], "protocol_error_reply", q["probe"])
+            self.assertEqual(q["parse"]["fields"]["exception_code"], 2, q["probe"])
+            self.assertIs(q["parse"]["fields"]["mbap_length_mismatch"], True, q["probe"])
+            self.assertEqual(q["response_len"], 9, q["probe"])
+        self.assertEqual(len(sent), 15, "the tolerance adds no frame: exactly the 15 spec probes")
+        for proto, data in sent:
+            self.assertTrue(is_read_only_raw(data), (proto, data.hex()))
+        self.assertTrue(any("protocol error" in line and "MBAP length field" in line for line in doc["summary_en"]))
+        self.assertFalse(doc["result"]["stopped_early"])
+
+    def test_a_short_normal_reply_still_waits_for_the_idle_gap_and_is_unrecognised(self):
+        # one byte missing from a normal FC03 reply (length field 5, ten of eleven bytes), and the same reply cut at nine bytes
+        for label, tail in (("ten of eleven bytes", bytes.fromhex("03 02 12")), ("nine bytes", bytes.fromhex("03 02"))):
+            with self.subTest(label):
+                def script(tid, unit, pdu, tail=tail):
+                    return struct.pack(">HHHB", tid, 0, 5, unit) + tail
+                res, elapsed, _srv = self.run_one(script, "modbus-fc03-d0-u1", 1.0, 0.2)
+                self.assertEqual(res["outcome"], "unrecognised_reply")
+                self.assertEqual(res["parse"]["class"], "unrecognised")
+                self.assertIn("truncated", res["parse"]["detail"])
+                self.assertGreaterEqual(elapsed, 0.15, "a normal reply must still wait out the idle gap for the missing bytes")
+                self.assertLess(elapsed, 0.9, "the idle gap, not the whole timeout, ends the read")
+                self.assertNotIn("mbap_length_mismatch", res["parse"]["fields"])
 
 
 # ============================================================================================

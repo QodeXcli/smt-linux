@@ -25,6 +25,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -58,10 +59,14 @@ def read(path):
 
 gen = load_by_path("gen_axis_blocks_under_test", GEN)
 chk = load_by_path("check_il_parity_under_test", CHK)
-chk.APP_OPS.update({"DPLSY": 3, "DDRVI": 4})          # the two pulse instructions, modelled below (test copy only)
+chk.APP_OPS.update({"DPLSY": 3, "DDRVI": 4, "DMUL": 3, "DDIV": 3})   # pulse and 32-bit arithmetic, modelled below (test copy only)
+GUESS = os.path.join(HERE, "axis_pins.guess.json")
+GUESS_IL = os.path.join(HERE, "head_v0.guess.il.txt")
+GUESS_LAD = os.path.join(HERE, "head_v0.guess.ladder.txt")
 
 PINS_SHA_AT_IMPORT = sha(PINS)
 IL_SHA_AT_IMPORT = sha(IL)
+GUESS_SHAS_AT_IMPORT = {p: sha(p) for p in (GUESS, GUESS_IL, GUESS_LAD)}
 DIR_LISTING_AT_IMPORT = sorted(os.listdir(HERE))
 REGMAP_DOC = json.loads(read(REGMAP))
 
@@ -244,21 +249,26 @@ class TestShippedPinTable(unittest.TestCase):
         self.assertEqual((p.returncode, p.stdout), (2, ""))
         self.assertIn("18 required value(s) are null or invalid", p.stderr)
 
-    def test_c_a_drvi_table_with_the_factorys_millisecond_ramp_unit_is_refused(self):
-        """The factory ramp registers are acceleration and deceleration TIMES in ms (D8348, D8349 for Y0), not pulses/s^2, and no
-        conversion exists: the generator refuses DRVI for that unit, and the shipped ramp fields stay null."""
+    def test_c_a_drvi_table_with_the_ms_unit_but_without_the_ms_facts_is_refused_and_names_them(self):
+        """The factory ramp registers are acceleration and deceleration TIMES in ms (D8348, D8349 for Y0). Since 2026-11-02 the
+        generator has an ms path (INTERFACE 7.2), but it needs the ranges, the block of each axis and the two flags; a table that
+        only says 'ms' is refused and every missing fact is named. The shipped ramp fields stay null."""
         t = shipped_with_bench_values("DRVI")
         t["ramp_reg_unit"] = "ms"
         for a, ax in enumerate(t["axes"]):
             ax["ramp_reg"] = "D%d" % (1064 + 2 * a)
         problems = refused(t)
         self.assertIsNotNone(problems)
-        self.assertEqual(len(problems), 1, problems)
-        self.assertIn("ramp_reg_unit 'ms'", problems[0])
-        self.assertIn("no conversion", problems[0])
+        want = ["NULL %s" % k for k, _, _ in gen.MS_LIMITS] + ["NULL ramp_enable_flag", "NULL abort_stop_flag"] + \
+               ["NULL axes[%d].d_block" % a for a in range(16)]
+        self.assertEqual(len(problems), len(want), problems)
+        for w in want:
+            self.assertEqual(sum(1 for p in problems if p.startswith(w + ":") or p.startswith(w + " ")), 1, w)
+        self.assertNotIn("no conversion", "\n".join(problems))
         shipped = json.loads(read(PINS))
         self.assertIsNone(shipped["ramp_reg_unit"])
         self.assertTrue(all(ax["ramp_reg"] is None for ax in shipped["axes"]))
+        self.assertTrue(all("d_block" not in ax for ax in shipped["axes"]), "the shipped table carries no d_block: that is a guess-file field")
 
     def test_d_the_shipped_pins_plus_bench_values_still_emit_for_both_families(self):
         shipped = json.loads(read(PINS))
@@ -337,7 +347,8 @@ class TestShippedPinTable(unittest.TestCase):
             self.assertNotIn(tag, {e["tag"] for e in src.values()}, "nothing in this table was measured on the board")
         ramp = src["ramp registers (decision for the bench stage)"]
         self.assertIn("milliseconds", ramp["fact"])
-        self.assertIn("no conversion", ramp["consequence"])
+        self.assertIn("INTERFACE section 7.2", ramp["consequence"])
+        self.assertIn("best-estimate build", ramp["consequence"])
         self.assertIn("decision for the bench stage", ramp["consequence"])
         how = t["_how_to_fill"]
         self.assertIn("decision for the bench stage", how["ramp_reg_unit"])
@@ -817,6 +828,480 @@ class TestModuleBAgainstModuleA(unittest.TestCase):
         self.assertEqual((plc.emitted[8], plc.jobs, h.axst(8)["state"] & 1), (0, {}, 0))
 
 
+# ------------------------------------------------------------------------------------------------ best-estimate build
+def guess_doc():
+    return json.loads(read(GUESS))
+
+
+def guess_table():
+    """The shipped table completed from axis_pins.guess.json, exactly as the generator's --guess does it. In memory only."""
+    table, used, kept, caps = gen.apply_guess(json.loads(read(PINS)), guess_doc())
+    return table, used, kept, caps
+
+
+def b_specials(table):
+    """The special devices module B may use for this table: busy flags, +9 stop flags, the ramp enable flag, and the
+    +2, +3, +4, +8, +9 registers of each block (base speed, maximum speed, the two ramp times)."""
+    out = set()
+    for ax in table["axes"]:
+        n = int(ax["busy_flag"][1:])
+        out |= {"M%d" % n, "M%d" % (n + 9)}
+        b = int(ax["d_block"][1:])
+        out |= {"D%d" % (b + k) for k in (2, 3, 4, 8, 9)}
+    if table.get("ramp_enable_flag"):
+        out.add(table["ramp_enable_flag"])
+    return out
+
+
+class MsPulseInterp(PulseInterp):
+    """PulseInterp plus a STAND-IN for the ms ramp path: DMUL and DDIV, the channel blocks' special registers and flags named
+    by the table, the +9 pulse stop command (ON: the train stops at once and no new train starts), and a record of the ramp
+    words seen when each train starts. NOT the clone: still a constant-rate train, the ramp is only recorded.
+    protected: special registers whose writes are ignored (a stand-in for a word that does not take its value)."""
+
+    def __init__(self, prog, overrides, table, stuck=(), protected=()):
+        PulseInterp.__init__(self, prog, overrides, table, stuck)
+        self.M = bytearray(8600)
+        self.D = [0] * 8600
+        self.block = [int(ax["d_block"][1:]) for ax in self.axes]
+        self.stopn = [n + 9 for n in self.busyn]
+        rf = table.get("ramp_enable_flag")
+        self.rampflag = int(rf[1:]) if rf else None
+        self.readable_m = set(self.busyn) | set(self.stopn) | ({self.rampflag} if self.rampflag else set())
+        self.writable_m = set(self.stopn) | ({self.rampflag} if self.rampflag else set())
+        self.regs = {b + k for b in self.block for k in (2, 3, 4, 8, 9)}
+        self.protected = set(protected)
+        self.starts = []           # (axis, accel ms, decel ms, max speed, base speed, ramp flag, count, rate)
+        self.flag_stops = []
+
+    def bit(self, o):
+        if o[0] == "M" and o[1] >= 8000 and o[1] not in (8000, 8002):
+            if o[1] not in self.readable_m:
+                raise chk.ILError("special relay M%d is not modelled" % o[1])
+            return bool(self.M[o[1]])
+        return chk.Interp.bit(self, o)
+
+    def setbit(self, o, v):
+        if o[0] == "M" and o[1] >= 8000:
+            if o[1] not in self.writable_m:
+                raise chk.ILError("write to special relay M%d" % o[1])
+            self.M[o[1]] = 1 if v else 0
+            if v and o[1] in self.stopn:
+                a = self.stopn.index(o[1])
+                pul = chk.decode(self.axes[a]["pul"])[1]
+                if pul in self.jobs:
+                    del self.jobs[pul]
+                    self.M[self.busyn[a]] = 0
+                    self.flag_stops.append(a)
+            return
+        chk.Interp.setbit(self, o, v)
+
+    def _wreg(self, n, v):
+        if n not in self.regs:
+            raise chk.ILError("D%d is not a modelled special register" % n)
+        if n not in self.protected:
+            self.D[n] = v & 0xFFFF
+
+    def ww(self, o, v):
+        if o[0] == "D" and o[1] >= 8000:
+            return self._wreg(o[1], v)
+        return chk.Interp.ww(self, o, v)
+
+    def wd(self, o, v):
+        if o[0] == "D" and o[1] >= 8000:
+            self._wreg(o[1], v & 0xFFFF)
+            self._wreg(o[1] + 1, (v >> 16) & 0xFFFF)
+            return
+        return chk.Interp.wd(self, o, v)
+
+    def apply(self, ins, power, r):
+        a_ = [chk.decode(t) for t in ins.args]
+        if ins.op == "DMUL":
+            if power:
+                p = (chk.s32(self.rd(a_[0])) * chk.s32(self.rd(a_[1]))) & 0xFFFFFFFFFFFFFFFF
+                for i in range(4):
+                    self.ww(("D", a_[2][1] + i), (p >> (16 * i)) & 0xFFFF)
+            return
+        if ins.op == "DDIV":
+            if power:
+                x, y = chk.s32(self.rd(a_[0])), chk.s32(self.rd(a_[1]))
+                if y == 0:
+                    raise chk.ILError("DDIV by zero in %s" % r.rid)
+                q = abs(x) // abs(y) * (1 if (x >= 0) == (y > 0) else -1)
+                self.wd(a_[2], q)
+                self.wd(("D", a_[2][1] + 2), x - q * y)
+            return
+        if ins.op == "DDRVI" and power:
+            pul = a_[2][1]
+            a = self.pul[pul]
+            if self.M[self.stopn[a]]:
+                return                                  # stand-in: no train starts while the stop command is ON
+            fresh = pul not in self.jobs and pul not in self.done_latch and a not in self.stuck
+            PulseInterp.apply(self, ins, power, r)
+            if fresh and pul in self.jobs:
+                b = self.block[a]
+                self.starts.append((a, self.D[b + 8], self.D[b + 9], self.D[b + 3] | (self.D[b + 4] << 16), self.D[b + 2],
+                                    bool(self.M[self.rampflag]) if self.rampflag else None,
+                                    chk.s32(self.rd(a_[0])), self.rd(a_[1])))
+            return
+        return PulseInterp.apply(self, ins, power, r)
+
+
+def make_guess_bench(stuck=(), protected=()):
+    """The COMMITTED best-estimate file, run as it is (its CAP lines included), with the guess-completed table."""
+    table = guess_table()[0]
+    text = read(GUESS_IL)
+    plc = MsPulseInterp(chk.parse(text), {"POLICY_DEFAULT": 0}, table, stuck, protected)
+    C = chk.Contract(chk.load_regmap())
+    h = chk.Host(plc, C)
+    h.run(3)
+    r = h.clear()
+    assert r["status"] == 1, r
+    r = h.arm(zs=20000, za=200000, rs=40000, ra=400000)
+    assert r["status"] == 1, r
+    return plc, h, C, table, text
+
+
+def ceil_t(speed, accel):
+    return -(-1000 * speed // accel)
+
+
+class TestBestEstimateFile(unittest.TestCase):
+    """axis_pins.guess.json: every value labelled, none MEASURED, each with the bench test that replaces it."""
+
+    def test_every_entry_is_labelled_explained_and_never_a_measurement(self):
+        raw = read(GUESS)
+        self.assertTrue(raw.isascii())
+        g = json.loads(raw)
+        self.assertIn(gen.GUESS_MARK, g["_status"])
+        for needle in ("NOTHING here is MEASURED", "BENCH ONLY", "NO-GO", "never merged into it", "needs a person"):
+            self.assertIn(needle, g["_status"], needle)
+        entries = [("top." + k, e) for k, e in g["top"].items()] + [("axes." + k, e) for k, e in g["axes"].items()] + \
+                  [("caps." + k, e) for k, e in g["caps"].items()]
+        self.assertEqual(sorted(g["top"]), sorted(gen.GUESS_TOP))
+        self.assertEqual(sorted(g["axes"]), sorted(gen.GUESS_AXIS))
+        self.assertEqual(sorted(g["caps"]), sorted(gen.CAP_TAGS))
+        for name, e in entries:
+            self.assertIn(e["label"], gen.GUESS_LABELS, name)
+            self.assertGreater(len(e["why"]), 20, name)
+            self.assertTrue(e["settled_by"].strip(), name)
+            self.assertNotIn(e["label"], ("MEASURED", "CONFIRMED"), name)
+        self.assertNotRegex(raw, r"([1-9])\1{6,}", "no keyword-like run of one repeated digit")
+
+    def test_the_document_values_match_the_factory_table_and_the_manual(self):
+        g = guess_doc()
+        self.assertEqual(g["axes"]["d_block"]["values"], ["D" + f[1:] for f in FACTORY_BUSY], "D base = the M base digits")
+        self.assertEqual(g["axes"]["ramp_reg"]["values"], ["D%d" % (int(f[1:]) + 8) for f in FACTORY_BUSY], "+8 acceleration time")
+        top = g["top"]
+        self.assertEqual((top["speed_hz_min"]["value"], top["speed_hz_max"]["value"], top["count_abs_max"]["value"]), (10, 200000, 999999))
+        self.assertEqual({k: top[k]["label"] for k in ("ramp_reg_unit", "speed_hz_min", "speed_hz_max", "count_abs_max")},
+                         {"ramp_reg_unit": "DOC", "speed_hz_min": "DOC", "speed_hz_max": "DOC", "count_abs_max": "DOC"})
+        self.assertEqual(top["ramp_reg_unit"]["value"], "ms")
+        for k in ("family", "start_timeout_ms", "ramp_time_ms_min", "ramp_time_ms_max", "ramp_enable_flag", "abort_stop_flag"):
+            self.assertEqual(top[k]["label"], "GUESS", k)
+        self.assertEqual(g["caps"]["CAP_Z_MAX_ACCEL"]["value"], 1000 * top["speed_hz_max"]["value"] // top["ramp_time_ms_min"]["value"])
+
+    def test_it_fills_exactly_the_shipped_nulls_and_the_ms_facts_and_the_result_is_usable(self):
+        shipped = json.loads(read(PINS))
+        table, used, kept, caps = guess_table()
+        self.assertEqual(json.loads(read(PINS)), shipped, "apply_guess never modifies its input")
+        self.assertEqual(kept, [], "the shipped table has no value that differs from the guess file")
+        fields = {f for f, _, _ in used}
+        shipped_nulls = {k for k in ("family", "start_timeout_ms", "ramp_reg_unit") if shipped[k] is None}
+        shipped_nulls |= {"axes[%d].%s" % (a, k) for a, ax in enumerate(shipped["axes"]) for k in ("dir_positive_on", "ramp_reg") if ax[k] is None}
+        self.assertLessEqual(shipped_nulls, fields, "every shipped null is filled")
+        extra = fields - shipped_nulls
+        self.assertEqual(extra, {k for k, _, _ in gen.MS_LIMITS} | {"ramp_enable_flag", "abort_stop_flag"} |
+                         {"axes[%d].d_block" % a for a in range(16)}, "only the ms-path facts are added beyond the nulls")
+        self.assertEqual(gen.check_table(table, REGMAP_DOC), [])
+        self.assertEqual(sorted(caps), sorted(gen.CAP_TAGS))
+
+    def test_a_value_already_in_axis_pins_always_wins(self):
+        pins = json.loads(read(PINS))
+        pins["family"] = "PLSY"
+        pins["start_timeout_ms"] = 120
+        pins["axes"][3]["dir_positive_on"] = False
+        table, used, kept, caps = gen.apply_guess(pins, guess_doc())
+        self.assertEqual((table["family"], table["start_timeout_ms"], table["axes"][3]["dir_positive_on"]), ("PLSY", 120, False))
+        self.assertIn(("family", "PLSY", "DRVI"), kept)
+        self.assertIn(("start_timeout_ms", 120, 200), kept)
+        self.assertIn(("axes[3].dir_positive_on", False, True), kept)
+        self.assertNotIn("family", {f for f, _, _ in used})
+        self.assertEqual(pins["axes"][4]["dir_positive_on"], None, "the input copy is untouched")
+
+    def test_a_malformed_guess_file_is_refused(self):
+        def bad(fn):
+            g = guess_doc()
+            fn(g)
+            with self.assertRaises(gen.Refusal):
+                gen.apply_guess(json.loads(read(PINS)), g)
+
+        bad(lambda g: g["top"]["family"].update(label="MEASURED"))
+        bad(lambda g: g["top"]["family"].update(label="CONFIRMED"))
+        bad(lambda g: g["top"]["family"].pop("settled_by"))
+        bad(lambda g: g["top"]["family"].update(why="x"))
+        bad(lambda g: g["top"]["family"].pop("value"))
+        bad(lambda g: g.update(layout_id=404))
+        bad(lambda g: g.update(_status="filled"))
+        bad(lambda g: g["top"].update(pul={"value": "Y0", "label": "GUESS", "why": "x" * 30, "settled_by": "T4"}))
+        bad(lambda g: g["axes"]["d_block"]["values"].pop())
+        bad(lambda g: g["caps"]["CAP_Z_MAX_SPEED"].update(value=0))
+        bad(lambda g: g["caps"]["CAP_Z_MAX_SPEED"].update(value=True))
+        bad(lambda g: g["caps"].update(CAP_X={"value": 1, "label": "GUESS", "why": "x" * 30, "settled_by": "T5"}))
+        with self.assertRaises(gen.Refusal):
+            gen.apply_guess(json.loads(read(PINS)), [])
+
+    def test_ms_table_rules(self):
+        base = guess_table()[0]
+
+        def mut(fn):
+            t = copy.deepcopy(base)
+            fn(t)
+            return gen.check_table(t, REGMAP_DOC)
+
+        self.assertEqual(mut(lambda t: None), [])
+        cases = [
+            lambda t: t.update(ramp_time_ms_min=6000),
+            lambda t: t.update(ramp_time_ms_min=0),
+            lambda t: t.update(ramp_time_ms_max=40000),
+            lambda t: t.update(speed_hz_min=300000),
+            lambda t: t.update(speed_hz_max=True),
+            lambda t: t.update(speed_hz_max=3000000),
+            lambda t: t.update(count_abs_max="999999"),
+            lambda t: t.update(ramp_enable_flag="M100"),
+            lambda t: t.update(ramp_enable_flag="M8000"),
+            lambda t: t.update(ramp_enable_flag="M8345"),
+            lambda t: t.update(ramp_enable_flag=True),
+            lambda t: t.update(abort_stop_flag=None),
+            lambda t: t.update(abort_stop_flag=1),
+            lambda t: t["axes"][0].update(d_block="D8350"),
+            lambda t: t["axes"][0].update(d_block="D340"),
+            lambda t: t["axes"][0].update(d_block="D8505"),
+            lambda t: t["axes"][0].update(d_block="M8340"),
+            lambda t: t["axes"][0].update(ramp_reg="D8349"),
+            lambda t: t["axes"][0].update(ramp_reg=None),
+            lambda t: t["axes"][0].update(dir_positive_on=False),
+        ]
+        for i, fn in enumerate(cases):
+            self.assertTrue(mut(fn), "case %d must refuse" % i)
+        self.assertEqual(mut(lambda t: t.update(ramp_enable_flag=False)), [], "false means no flag is driven")
+        self.assertEqual(mut(lambda t: t.update(abort_stop_flag=False)), [])
+
+
+class TestBestEstimateBuild(unittest.TestCase):
+    """head_v0.guess.il.txt and its drawing: reproducible from the committed inputs, marked, and run on the model."""
+
+    def test_the_committed_build_is_exactly_what_the_generator_makes(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "head_v0.guess.il.txt")
+            rc, so, se = run_main(["--guess", GUESS, "--splice-into", IL, "--out", out])
+            self.assertEqual((rc, so, se), (0, "", ""))
+            self.assertEqual(read(out), read(GUESS_IL), "regenerate head_v0.guess.il.txt (LADDER-README section 7)")
+        self.assertEqual(chk.draw_ladder(read(GUESS_IL)), read(GUESS_LAD), "redraw head_v0.guess.ladder.txt")
+
+    def test_the_build_is_marked_at_the_top_and_in_module_b_and_lists_every_guess(self):
+        text = read(GUESS_IL)
+        head = text.split("\n", 40)[:40]
+        self.assertTrue(head[1].startswith("; BEST-ESTIMATE BUILD. NOT FOR THE HEAD. BENCH ONLY"), head[1])
+        self.assertEqual(text.count("; BEST-ESTIMATE BUILD. NOT FOR THE HEAD. BENCH ONLY"), 2, "top of file and top of module B")
+        for needle in ("NOTHING here is MEASURED", "Gates G0-G8 stay NOT PASSED", "needs a person", "module B IS present",
+                       sha(GUESS), sha(PINS)):
+            self.assertIn(needle, text, needle)
+        _, used, _, caps = guess_table()
+        banner = text[:text.index("; head_v0.il.txt  Head PLC ladder v0")]
+        for field, value, label in used:
+            key = re.sub(r"axes\[\d+\]\.", "axes[*].", field)
+            self.assertIn(";   %s = " % key, banner, field)
+        for tag in gen.CAP_TAGS:
+            self.assertIn(";   %s = %d" % (tag, caps[tag][0]), banner)
+            self.assertRegex(text, r"(?m)^DMOV K%d D\d+ ;@%s ; GUESS from axis_pins.guess.json, NOT MEASURED$" % (caps[tag][0], tag))
+        self.assertNotIn(";@B_INSERT", banner.replace(";@B_INSERT_BEGIN\n", ""), "the banner never spells a marker")
+
+    def test_module_a_is_unchanged_in_the_build_except_the_four_cap_lines(self):
+        a = read(IL).split("\n")
+        g = read(GUESS_IL)
+        g = g[g.index("; head_v0.il.txt  Head PLC ladder v0"):].split("\n")
+        bi, ei = g.index(";@B_INSERT_BEGIN"), g.index(";@B_INSERT_END")
+        g = g[:bi + 1] + g[ei:]
+        self.assertEqual(len(a), len(g))
+        diff = [(x, y) for x, y in zip(a, g) if x != y]
+        self.assertEqual(len(diff), 4, diff)
+        for x, y in diff:
+            self.assertRegex(x, r"^DMOV K0 D98\d ;@CAP_")
+            self.assertRegex(y, r"^DMOV K[1-9]\d* D98\d ;@CAP_")
+
+    def test_out_name_without_guess_is_refused_and_nothing_written(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("head_v1.il.txt", "guess.il.txt", "headguess.il.txt"):
+                out = os.path.join(d, name)
+                rc, so, se = run_main(["--guess", GUESS, "--splice-into", IL, "--out", out])
+                self.assertEqual((rc, so), (2, ""), name)
+                self.assertIn("'.guess.'", se)
+                self.assertFalse(os.path.exists(out))
+
+    def test_guess_without_splice_prints_module_b_with_the_banner_and_no_cap_line(self):
+        rc, so, se = run_main(["--guess", GUESS])
+        self.assertEqual((rc, se), (0, ""))
+        self.assertTrue(so.startswith("; ===="))
+        self.assertIn("BEST-ESTIMATE BUILD", so)
+        self.assertNotIn("CAP_Z_MAX_SPEED", so, "no CAP line exists in module B alone")
+        self.assertIn("DDRVI D1000 D1032 Y0 Y20", so)
+
+    def test_the_guess_file_is_never_an_output_and_the_canonical_table_still_refuses(self):
+        rc, so, se = run_main(["--guess", GUESS, "--out", GUESS])
+        self.assertEqual(rc, 2)
+        self.assertIn("names an input file", se)
+        rc, so, se = run_main([])
+        self.assertEqual((rc, so), (2, ""))
+        self.assertIn("18 required value(s)", se)
+        self.assertIn("--guess axis_pins.guess.json", se)
+
+    def test_patch_caps_keeps_a_typed_ceiling_and_skips_comment_lines(self):
+        il = read(IL).replace("DMOV K0 D980 ;@CAP_Z_MAX_SPEED", "DMOV K12345 D980 ;@CAP_Z_MAX_SPEED")
+        il = "; a comment that mentions ;@CAP_R_MAX_SPEED\n" + il
+        caps = {k: (v, l) for k, (v, l) in guess_table()[3].items()}
+        text, used, kept = gen.patch_caps(il, caps)
+        self.assertEqual(kept, [("CAP_Z_MAX_SPEED", 12345)])
+        self.assertEqual(sorted(t for t, _ in used), ["CAP_R_MAX_ACCEL", "CAP_R_MAX_SPEED", "CAP_Z_MAX_ACCEL"])
+        self.assertIn("DMOV K12345 D980 ;@CAP_Z_MAX_SPEED\n", text)
+        self.assertTrue(text.startswith("; a comment that mentions ;@CAP_R_MAX_SPEED\n"))
+        with self.assertRaises(gen.Refusal):
+            gen.patch_caps(read(IL).replace(";@CAP_R_MAX_ACCEL", ""), caps)
+        banner = gen.guess_banner([], [], [], kept, "p", "g")
+        self.assertEqual(banner, [], "nothing guessed, no banner")
+
+    def test_static_rules_hold_with_the_narrow_relaxation_and_fail_without_it(self):
+        table = guess_table()[0]
+        allowed = b_specials(table)
+        C = chk.Contract(chk.load_regmap())
+        text = read(GUESS_IL)
+        ck = chk.Checks(quiet=True)
+        chk.static_checks(ck, C, text, b_specials=allowed)
+        rows = [r for r in ck.rows if r[0] in ("static: syntax and device rules", "static: write ownership (INTERFACE 1.4) and publication")]
+        self.assertTrue(len(rows) > 10)
+        self.assertEqual([r for r in rows if not r[2]], [])
+        ck = chk.Checks(quiet=True)
+        chk.static_checks(ck, C, text)
+        failed = [r[1] for r in ck.rows if not r[2]]
+        self.assertIn("only M8000 and M8002 special devices (no D8xxx)", failed, "without the relaxation the specials are caught")
+        for stray, where in (("MOV K0 D8000", "B"), ("MOV K0 D8000", "R"), ("SET M8100", "B")):
+            lines = text.split("\n")
+            i = next(k for k, ln in enumerate(lines) if ln.startswith("; %s0" % where) and "[" in ln) + 1
+            if where == "B":
+                i = next(k for k, ln in enumerate(lines) if ln.startswith("; B0003 ")) + 1
+            j = next(k for k in range(i, len(lines)) if not lines[k].strip())
+            lines.insert(j, stray)
+            ck = chk.Checks(quiet=True)
+            chk.static_checks(ck, C, "\n".join(lines), b_specials=allowed)
+            self.assertTrue([r for r in ck.rows if not r[2]], "%s in a %s rung must be caught" % (stray, where))
+
+
+class TestBestEstimateOnTheModel(unittest.TestCase):
+    """The committed build on check_il_parity's model with the ms stand-in. Proves the text does what INTERFACE 7.2 says
+    under the model; nothing about the clone."""
+
+    def test_a_move_writes_the_ramp_words_from_speed_and_accel_then_counts_and_completes(self):
+        plc, h, C, table, text = make_guess_bench()
+        self.assertEqual(plc.M[46], 1, "BODY")
+        self.assertEqual(plc.M[8338], 1, "ramp enable held ON")
+        r = move_rel(h, {8: -300}, speed=10000, accel=123456)
+        self.assertEqual((r["status"], r["err"]), (1, 0), r)
+        h.run(40)
+        t = ceil_t(10000, 123456)
+        self.assertEqual(t, 82)
+        self.assertEqual(plc.starts, [(8, t, t, 10000, 0, True, -300, 10000)])
+        self.assertEqual(plc.D[1072 + 8], t)
+        self.assertEqual(plc.D[1100 + 8], 0)
+        self.assertLessEqual(1000 * 10000 / t, 123456, "realised acceleration never above the request")
+        self.assertEqual((plc.net[8], plc.emitted[8], h.axst(8)["count"]), (-300, 300, -300))
+        self.assertEqual(plc.Y[plc.dirpin[8]], 0, "DDRVI drives DIR OFF for a negative move")
+        self.assertEqual(h.axst(8)["state"] & 0b11, 0b10)
+        self.assertEqual(h.rd("DONE_SEQ"), h.rd("ACK_SEQ"))
+        self.assertEqual(plc.M[8479], 0, "pulse stop command released")
+
+    def test_z_and_r_together_each_on_its_own_block(self):
+        plc, h, C, table, text = make_guess_bench()
+        h.send("SET_COUNT", mask=1, axes={0: (0, 0, 0)})
+        r = move_rel(h, {0: -500, 15: 700}, speed=8000, accel=100000)
+        self.assertEqual((r["status"], r["err"]), (1, 0), r)
+        h.run(60)
+        t = ceil_t(8000, 100000)
+        self.assertEqual(sorted(plc.starts), [(0, t, t, 8000, 0, True, -500, 8000), (15, t, t, 8000, 0, True, 700, 8000)])
+        self.assertEqual((plc.D[8348], plc.D[8298]), (t, t), "Y0 block D8340 and Y17 block D8290")
+        self.assertEqual((plc.net[0], plc.net[15], h.rd("AXIS_BUSY_MASK")), (-500, 700, 0))
+
+    def test_unrealisable_moves_are_never_started_and_say_why(self):
+        cases = (
+            ("ramp too short", 8, 1000, 10000, 400000),        # t = 25 ms < 50
+            ("ramp too long", 8, 1000, 10000, 1000),           # t = 10000 ms > 5000
+            ("speed below 10 Hz", 8, 1000, 5, 100),            # t = 50 ms, speed 5 Hz
+            ("count above 999999", 9, 1000000, 10000, 100000),
+        )
+        for label, a, d, spd, acc in cases:
+            plc, h, C, table, text = make_guess_bench()
+            b = int(table["axes"][a]["d_block"][1:])
+            r = move_rel(h, {a: d}, speed=spd, accel=acc)
+            self.assertEqual((r["status"], r["err"]), (1, 0), "%s: module A accepts (within its ceilings)" % label)
+            h.run(5)
+            st = h.axst(a)
+            self.assertEqual(h.rd("FAULT_CODE"), 1, "%s: PULSE_ENGINE" % label)
+            self.assertEqual((st["err"], st["state"] & 0b10001), (1, 0b10000), "%s: axis FAULT, never BUSY" % label)
+            self.assertEqual((plc.emitted[a], plc.starts), (0, []), label)
+            self.assertEqual(plc.D[1100 + a], 1, "%s: reason 1" % label)
+            self.assertEqual((plc.D[b + 8], plc.D[b + 3]), (0, 0), "%s: no register written" % label)
+            r = h.clear()
+            self.assertEqual((r["status"], r["err"]), (1, 0), label)
+
+    def test_a_register_that_does_not_take_its_value_refuses_the_move(self):
+        plc, h, C, table, text = make_guess_bench(protected=(8478,))
+        r = move_rel(h, {8: 200}, speed=10000, accel=100000)
+        self.assertEqual((r["status"], r["err"]), (1, 0))
+        h.run(5)
+        self.assertEqual(h.rd("FAULT_CODE"), 1)
+        self.assertEqual((plc.D[1100 + 8], plc.emitted[8], plc.starts), (2, 0, []))
+
+    def test_an_engine_that_never_shows_busy_is_reason_3_after_the_start_timeout(self):
+        plc, h, C, table, text = make_guess_bench(stuck=(8,))
+        move_rel(h, {8: 200}, speed=10000, accel=100000)
+        h.run(30)
+        self.assertEqual(h.rd("FAULT_CODE"), 0, "inside 200 ms")
+        h.run(20)
+        self.assertEqual((h.rd("FAULT_CODE"), plc.D[1100 + 8]), (1, 3))
+
+    def test_a_stop_sets_the_pulse_stop_command_and_the_next_move_releases_it(self):
+        plc, h, C, table, text = make_guess_bench()
+        move_rel(h, {8: 40000}, speed=10000, accel=100000)
+        h.run(10)
+        self.assertEqual(h.axst(8)["state"] & 1, 1)
+        before = plc.emitted[8]
+        self.assertTrue(0 < before < 40000)
+        h.p.put(C.A["STOP_REQ"], 1)
+        h.run(1)
+        self.assertEqual(plc.M[8479], 1, "the +9 pulse stop command of the R1 block is ON")
+        self.assertIn(8, plc.flag_stops + plc.cut)
+        stopped_at = plc.emitted[8]
+        h.run(40)
+        self.assertEqual(plc.emitted[8], stopped_at, "no pulse after the stop")
+        self.assertEqual(h.axst(8)["state"] & 0b00111, 0b100, "ABORTED")
+        r = h.clear()
+        self.assertEqual(r["status"], 1, r)
+        r = h.arm(zs=20000, za=200000, rs=40000, ra=400000)
+        self.assertEqual(r["status"], 1, r)
+        r = move_rel(h, {8: 100}, speed=10000, accel=100000)
+        self.assertEqual((r["status"], r["err"]), (1, 0), r)
+        h.run(1)
+        self.assertEqual(plc.M[8479], 0, "released on the request")
+        h.run(40)
+        self.assertEqual(plc.emitted[8], stopped_at + 100)
+        self.assertEqual(h.axst(8)["state"] & 0b11, 0b10)
+
+    def test_the_guess_ceilings_let_arm_succeed_and_module_a_still_refuses_above_them(self):
+        plc, h, C, table, text = make_guess_bench()
+        self.assertEqual(h.rd("CAP_Z_MAX_SPEED", 2)[0] | (h.rd("CAP_Z_MAX_SPEED", 2)[1] << 16), 200000)
+        r = move_rel(h, {8: 100}, speed=50000, accel=100000)
+        self.assertEqual((r["status"], r["err"], r["axis"]), (2, 21, 8), "above the ARM ceiling rs=40000: RANGE at module A")
+
+
 class TestLadderDrawing(unittest.TestCase):
     def test_shipped_ladder_is_exactly_what_draw_makes_from_the_il(self):
         self.assertEqual(chk.draw_ladder(read(IL)), read(os.path.join(HERE, "head_v0.ladder.txt")))
@@ -826,6 +1311,15 @@ class TestLadderDrawing(unittest.TestCase):
             before = sha(target)
             self.assertEqual(chk.main(["--draw", target]), 2, target)
             self.assertEqual(sha(target), before)
+
+    def test_draw_source_draws_another_text_and_never_overwrites_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "g.ladder.txt")
+            self.assertEqual(chk.main(["--draw", out, "--source", GUESS_IL]), 0)
+            self.assertEqual(read(out), read(GUESS_LAD))
+        before = sha(GUESS_IL)
+        self.assertEqual(chk.main(["--draw", GUESS_IL, "--source", GUESS_IL]), 2)
+        self.assertEqual(sha(GUESS_IL), before)
 
     def test_draw_handles_a_spliced_text(self):
         plc, h, C, table, text = make_bench("PLSY")
@@ -846,6 +1340,9 @@ class TestZShippedTableNeverWritten(unittest.TestCase):
         self.assertEqual([ax["dir"] for ax in t["axes"]], FACTORY_DIR)
         self.assertEqual([ax["busy_flag"] for ax in t["axes"]], FACTORY_BUSY)
         self.assertEqual(sha(IL), IL_SHA_AT_IMPORT, "head_v0.il.txt changed during the test run")
+        for p, h in GUESS_SHAS_AT_IMPORT.items():
+            self.assertEqual(sha(p), h, "%s changed during the test run" % os.path.basename(p))
+        self.assertTrue(all("d_block" not in ax for ax in t["axes"]), "a guess-file field reached axis_pins.json")
         stray = [n for n in sorted(os.listdir(HERE)) if n not in DIR_LISTING_AT_IMPORT and n != "__pycache__"]
         self.assertEqual(stray, [], "the tests left files next to the program")
 

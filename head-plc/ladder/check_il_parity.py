@@ -12,6 +12,7 @@ Run:  python3 -I check_il_parity.py            (all checks, exit code 0 only if 
       python3 -I check_il_parity.py -v         (print every check)
       python3 -I check_il_parity.py --selftest (mutate the IL text in memory and require the checks to notice each mutation)
       python3 -I check_il_parity.py --draw FILE (redraw head_v0.ladder.txt from head_v0.il.txt into FILE)
+      python3 -I check_il_parity.py --draw FILE --source IL (draw another IL text, for example head_v0.guess.il.txt)
 
 What it does
   1. static checks on the IL text: END present and last (it is no rung), operand syntax, no D device above D1199, no special
@@ -1351,7 +1352,11 @@ def devices_used(prog):
     return used
 
 
-def static_checks(ck, C, text):
+def static_checks(ck, C, text, b_specials=None):
+    """b_specials: None for module A alone (the rules are unchanged). For a text with a generated module B, the set of special
+    devices (for example M8340, D8348) that module B alone may use: the rules then hold for every rung outside module B
+    exactly as before, and inside module B only those devices, M8000 and M8002 may be special or above D1199.
+    A deliberate, narrow relaxation (LADDER-README section 7), never a blanket one."""
     S(ck, "static: syntax and device rules")
     try:
         prog = parse(text)
@@ -1382,10 +1387,25 @@ def static_checks(ck, C, text):
                     decode(t)
     except ILError as e:
         ck.ck("operands decode", False, str(e))
-    specials = {t for r in prog.rungs for i in r.ins for t in i.args if re.match(r"^[DM]8\d{3}$", t)}
-    ck.eq("only M8000 and M8002 special devices (no D8xxx)", sorted(specials), ["M8000", "M8002"])
-    hi = sorted({t for r in prog.rungs for i in r.ins for t in i.args if re.match(r"^D(\d+)$", t) and int(t[1:]) >= 1200})
-    ck.eq("no D device above D1199", hi, [])
+    if b_specials is None:
+        specials = {t for r in prog.rungs for i in r.ins for t in i.args if re.match(r"^[DM]8\d{3}$", t)}
+        ck.eq("only M8000 and M8002 special devices (no D8xxx)", sorted(specials), ["M8000", "M8002"])
+        hi = sorted({t for r in prog.rungs for i in r.ins for t in i.args if re.match(r"^D(\d+)$", t) and int(t[1:]) >= 1200})
+        ck.eq("no D device above D1199", hi, [])
+    else:
+        allowed = set(b_specials)
+        outside = [r for r in prog.rungs if not r.rid.startswith("B")]
+        inside = [r for r in prog.rungs if r.rid.startswith("B")]
+        ck.ck("module B present for the relaxed rules (rungs B0001 ...)", bool(inside))
+        sp_out = {t for r in outside for i in r.ins for t in i.args if re.match(r"^[DM]8\d{3}$", t)}
+        ck.eq("outside module B: only M8000 and M8002 special devices (no D8xxx)", sorted(sp_out), ["M8000", "M8002"])
+        hi_out = sorted({t for r in outside for i in r.ins for t in i.args if re.match(r"^D(\d+)$", t) and int(t[1:]) >= 1200})
+        ck.eq("outside module B: no D device above D1199", hi_out, [])
+        sp_in = {t for r in inside for i in r.ins for t in i.args if re.match(r"^[DM]8\d{3}$", t)}
+        ck.eq("inside module B: only the special devices the pin table names, M8000 and M8002", sorted(sp_in - allowed - {"M8000", "M8002"}), [])
+        hi_in = sorted({t for r in inside for i in r.ins for t in i.args
+                        if re.match(r"^D(\d+)$", t) and 1200 <= int(t[1:]) and t not in allowed})
+        ck.eq("inside module B: no D device above D1199 except the named special registers", hi_in, [])
     grp_bad = sorted({t for r in prog.rungs for i in r.ins for t in i.args
                       if _GRP.match(t) and decode(t)[3] % 8})
     ck.eq("every KnM/KnX/KnY digit group starts at a multiple of 8 (octal for X and Y), the form the manuals show", grp_bad, [])
@@ -2003,11 +2023,23 @@ def main(argv):
             sys.stderr.write("--draw needs an output path\n")
             return 3
         target = os.path.realpath(argv[i + 1])
-        if target in {os.path.realpath(p) for p in (IL_PATH, DEV_PATH, REGMAP_PATH, os.path.abspath(__file__))}:
+        source = None
+        if "--source" in argv:
+            j = argv.index("--source")
+            if j + 1 >= len(argv):
+                sys.stderr.write("--source needs an IL path\n")
+                return 3
+            source = argv[j + 1]
+        if target in {os.path.realpath(p) for p in (IL_PATH, DEV_PATH, REGMAP_PATH, os.path.abspath(__file__), source or IL_PATH)}:
             sys.stderr.write("--draw refuses to overwrite an input or this program\n")
             return 2
+        if source is None:
+            text = read_il()
+        else:
+            with open(source, "r", encoding="utf-8") as f:
+                text = f.read()
         with open(target, "w", encoding="utf-8") as f:
-            f.write(draw_ladder(read_il()))
+            f.write(draw_ladder(text))
         return 0
     verbose = "-v" in argv
     ck = Checks(verbose)

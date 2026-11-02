@@ -22,7 +22,8 @@ WHAT IS IDEALISED OR INVENTED (CLONE-DEPENDENT: every item below is UNKNOWN for 
   output state at STOP, power-up, fault          configurable (power_up_outputs, freeze(outputs_to=))
   retention                                      configurable ('latched', 'none', 'all')
   pulse generation                               IDEALISED trapezoid, an exact pulse tally, no jitter,
-                                                 no lost steps, NO pulses after a stop, no ramp unit.
+                                                 no lost steps, NO pulses after a stop (except with
+                                                 guess_decel_on_abort below), no ramp unit.
                                                  It models nothing of the clone's pulse engine.
   body="guess_ms" (optional, added 2026-11-02)   a model of the best-estimate build's motion body
                                                  (INTERFACE.md section 7.2): after module A accepts a
@@ -31,6 +32,14 @@ WHAT IS IDEALISED OR INVENTED (CLONE-DEPENDENT: every item below is UNKNOWN for 
                                                  reason kept in guess_reason (the build's D1100+a). It
                                                  is written by the same author as the build: a model of
                                                  the build as section 7.2 states it, never of the board.
+  guess_decel_on_abort=True (guess_ms only)      after an abort the axis's hardware pulse train runs on and
+                                                 decelerates to a stop at the move's own acceleration (the
+                                                 drive rung OFF, a decelerated stop, DOC), as if the +9
+                                                 pulse stop command did not stop it at once (GUESS either
+                                                 way; bench T8 and T15 decide). A move request on that axis
+                                                 while its train still runs is refused with reason 4
+                                                 (BUSY): PULSE_ENGINE fault, no pulse, never DONE. Default
+                                                 False: the train is cut at the abort, as before.
   CAP words                                      contract default is 0 (ARM refused). ILLUSTRATIVE_CAPS
                                                  are invented numbers for tests, NOT measured.
   connection limit behaviour                     accept then close when over the limit (a guess)
@@ -62,7 +71,10 @@ ILLUSTRATIVE_CAPS = (20000, 200000, 40000, 400000)  # Z speed, Z accel, R speed,
 GUESS_MS_WINDOW = {"speed_hz_min": 10, "speed_hz_max": 200000, "count_abs_max": 999999,
                    "ramp_time_ms_min": 50, "ramp_time_ms_max": 5000}
 GUESS_MS_CAPS = (200000, 4000000, 200000, 4000000)   # the build's four ceilings (GUESS pulse-engine numbers, not mechanics)
-GUESS_REASON = {"NONE": 0, "RANGE": 1, "READBACK": 2, "START_TIMEOUT": 3}   # D1100+a of the build; only RANGE is modelled
+# D1100+a of the build. RANGE and BUSY are modelled; BUSY only matters with guess_decel_on_abort=True, since otherwise
+# no train runs on after an abort. READBACK and START_TIMEOUT are not modelled (every word keeps its value, every
+# channel starts).
+GUESS_REASON = {"NONE": 0, "RANGE": 1, "READBACK": 2, "START_TIMEOUT": 3, "BUSY": 4}
 
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 
@@ -285,6 +297,11 @@ class Axis:
         self.issued = 0
         self.speed = self.accel = 0
         self.t_acc = self.t_cruise = self.v_pk = self.total_s = 0.0
+        # a train still decelerating after an abort (MockPlc(guess_decel_on_abort=True) only): the channel's hardware
+        # busy flag is ON until hw_until_us; 0 means no train runs on
+        self.hw_until_us = self.hw_start_us = 0
+        self.hw_v0 = self.hw_a = 0.0
+        self.hw_left = self.hw_issued = 0
 
     @property
     def fault(self):
@@ -331,9 +348,45 @@ class Axis:
         if n >= self.dist:
             self.busy, self.done = False, True
 
-    def abort(self):
-        """Idealised: the pulse train is cut where it is. A real stop is CLONE-DEPENDENT (bench T8)."""
+    def velocity_at(self, t):
+        """Pulse rate of the trapezoid t seconds after the start, pulses/s."""
+        if t <= 0 or t >= self.total_s:
+            return 0.0
+        a = float(self.accel)
+        if t <= self.t_acc:
+            return a * t
+        if t <= self.t_acc + self.t_cruise:
+            return self.v_pk
+        return a * (self.total_s - t)
+
+    def abort(self, now_us=None, run_on=False):
+        """Idealised: the pulse train is cut where it is. With run_on (MockPlc(guess_decel_on_abort=True)) the train
+        instead decelerates from its rate at the abort to a stop at the move's own acceleration, never past the end of
+        the move, and the channel's hardware busy flag stays ON until then. Either way the contract view is the same:
+        BUSY and DONE clear, ABORTED set, COUNT_VALID clear, and the reported count stays where the abort left it.
+        A real stop is CLONE-DEPENDENT (bench T8)."""
+        if run_on and now_us is not None and self.accel:
+            v0 = self.velocity_at((now_us - self.start_us) / 1e6)
+            if v0 > 0:
+                self.hw_start_us, self.hw_v0, self.hw_a, self.hw_issued = now_us, v0, float(self.accel), 0
+                self.hw_left = max(0, self.dist - self.issued)
+                self.hw_until_us = now_us + max(1, int(math.ceil(v0 / self.hw_a * 1e6)))
         self.busy, self.done, self.aborted, self.valid = False, False, True, False
+
+    def hw_running(self, now_us):
+        """The channel's hardware busy flag: ON while a train runs on after an abort."""
+        return now_us < self.hw_until_us
+
+    def run_on(self, now_us):
+        """Tally the pulses of a train decelerating after an abort into emitted (the physical test counter)."""
+        if not self.hw_until_us:
+            return
+        t = (min(now_us, self.hw_until_us) - self.hw_start_us) / 1e6
+        n = min(self.hw_left, max(self.hw_issued, int(self.hw_v0 * t - 0.5 * self.hw_a * t * t)))
+        self.emitted += n - self.hw_issued
+        self.hw_issued = n
+        if now_us >= self.hw_until_us:
+            self.hw_until_us = 0
 
 
 # ------------------------------------------------------------------------------------------------
@@ -395,7 +448,7 @@ class MockPlc:
                  default_valve_policy=None, retain="latched", power_up_outputs=0, max_connections=4,
                  unit_id=1, modbus_offset=0, mc_offset=0, max_read_regs=125, max_write_regs=123,
                  check_invariants=True, answer_in_stop=True, valve_y_base=0o40, home_x_base=0,
-                 apply_after_close=False, body="ideal", guess_window=None):
+                 apply_after_close=False, body="ideal", guess_window=None, guess_decel_on_abort=False):
         self.rm = regmap if isinstance(regmap, dict) else load_regmap(regmap)
         self.C = ContractMap(self.rm)
         self.clock = clock if clock is not None else FakeClock()
@@ -419,6 +472,11 @@ class MockPlc:
         if body not in ("ideal", "guess_ms"):
             raise ValueError("body must be 'ideal' or 'guess_ms'")
         self.body = body
+        if guess_decel_on_abort and body != "guess_ms":
+            raise ValueError("guess_decel_on_abort models the best-estimate build and needs body='guess_ms'")
+        # GUESS either way: True = after an abort the hardware train decelerates to a stop instead of being cut (the
+        # drive rung OFF without an effective +9 pulse stop command), so the channel's busy flag stays ON for that ramp
+        self.guess_decel_on_abort = bool(guess_decel_on_abort)
         self.guess_window = dict(GUESS_MS_WINDOW, **(guess_window or {}))
         self.guess_reason = [0] * 16       # the build's D1100+a: reason of the last refusal of axis a (guess_ms only)
         self.guess_ramp_ms = [0] * 16      # the build's D1072+a: last ramp time of axis a, ms (guess_ms only)
@@ -739,7 +797,7 @@ class MockPlc:
             if ax.busy:
                 ax.update(now_us)
                 if ax.busy:
-                    ax.abort()
+                    ax.abort(now_us, run_on=self.guess_decel_on_abort)
 
     def _stop_sources(self, s, now_us):
         A, C = self.C.A, self.C
@@ -924,7 +982,7 @@ class MockPlc:
             delta = (tgt - ax.count) if name == "MOVE_ABS" else tgt
             if self.body == "guess_ms" and delta != 0:      # module B of the best-estimate build (INTERFACE.md 7.2)
                 self.guess_reason[a] = GUESS_REASON["NONE"]  # cleared at each request
-                ok, ac = self._guess_ms_body(a, delta, sp, ac)
+                ok, ac = self._guess_ms_body(a, delta, sp, ac, now_us)
                 if not ok:                                   # accepted by module A, refused by module B: a fault, no pulse.
                     ax.done, ax.aborted = False, False       # module A clears DONE and ABORTED on accepting a move (R0303)
                     continue
@@ -936,17 +994,26 @@ class MockPlc:
             self.pending.append((seq, moving))
         return 0, None
 
-    def _guess_ms_body(self, a, delta, speed, accel):
-        """Module B of the best-estimate build for one axis (INTERFACE.md 7.2 steps 1 and 2). Returns (ok, realised
-        acceleration). A refusal keeps reason 1 in guess_reason[a] and queues a PULSE_ENGINE fault, which the next
-        scan collects as a stop event (cause FAULT), as PFAULT does in the build. Read-back (2) and the start timeout
-        (3) are not modelled: in this model every word keeps its value and every channel starts."""
+    def _guess_ms_body(self, a, delta, speed, accel, now_us):
+        """Module B of the best-estimate build for one axis (INTERFACE.md 7.2 steps 1 and 2, and the busy refusal of
+        2026-11-02). Returns (ok, realised acceleration). A refusal keeps its reason in guess_reason[a] and queues a
+        PULSE_ENGINE fault, which the next scan collects as a stop event (cause FAULT), as PFAULT does in the build:
+        reason 1 (RANGE) for the window, reason 4 (BUSY) when the channel's hardware busy flag is already ON in the
+        request scan (a train still decelerating after an abort, guess_decel_on_abort only). The refused move sends no
+        pulse and is never reported DONE, and the old train ending later does not finish it. When both apply this model
+        keeps reason 1, the window being checked first. Read-back (2) and the start timeout (3) are not modelled: in
+        this model every word keeps its value and every channel starts."""
         w = self.guess_window
         t = (1000 * speed + accel - 1) // accel             # module A refused SPEED or ACCEL of 0
         self.guess_ramp_ms[a] = t
+        reason = GUESS_REASON["NONE"]
         if (not w["speed_hz_min"] <= speed <= w["speed_hz_max"] or abs(delta) > w["count_abs_max"]
                 or not w["ramp_time_ms_min"] <= t <= w["ramp_time_ms_max"]):
-            self.guess_reason[a] = GUESS_REASON["RANGE"]
+            reason = GUESS_REASON["RANGE"]
+        elif self.axes[a].hw_running(now_us):
+            reason = GUESS_REASON["BUSY"]
+        if reason:
+            self.guess_reason[a] = reason
             self._pending_faults.append((a, self.C.FAULT["PULSE_ENGINE"]))
             return False, accel
         return True, (1000.0 * speed) / t                   # rounding t up keeps the realised value at or below the request
@@ -955,6 +1022,7 @@ class MockPlc:
     def _execute(self, now_us):
         for ax in self.axes:
             ax.update(now_us)
+            ax.run_on(now_us)
         while self.pending and not any(self.axes[a].busy for a in self.pending[0][1]):
             self.pending.popleft()
         self.outputs = self.valve_cmd & 0xFF

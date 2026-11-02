@@ -620,6 +620,128 @@ class TestMotion(unittest.TestCase):
         self.assertEqual(self.plc.get("DONE_SEQ"), r["ack"])
 
 
+class TestGuessMsBusyAfterAbort(unittest.TestCase):
+    """body='guess_ms' with guess_decel_on_abort=True: a model of the best-estimate build's reason 4 (2026-11-02). After an
+    abort the hardware train decelerates instead of being cut (GUESS; bench T8 and T15 decide which), and a move request
+    on that axis while its busy flag is still ON is refused by module B: PULSE_ENGINE fault, reason 4, no pulse, never
+    DONE. A model of the build as its author states it, never of the clone."""
+
+    LONG = (20000, 5000, 5000)          # R axis: 5000 Hz, ramp t = 1000 ms, so a stop while cruising runs on for 1 s
+
+    def setUp(self):
+        self.plc, self.host = make(body="guess_ms", guess_decel_on_abort=True)
+        to_armed(self.plc, self.host)
+
+    def _stop_while_cruising(self, axis=8):
+        self.assertTrue(self.host.cmd("MOVE_REL", axes={axis: self.LONG})["ok"])
+        self.plc.step(300)                                                   # 1.5 s: past the 1 s ramp, cruising
+        self.plc.put("STOP_REQ", 1)
+        self.plc.step(2)
+        ax = self.plc.axes[axis]
+        self.assertEqual((ax.busy, ax.done, ax.aborted, ax.valid), (False, False, True, False))
+        self.assertTrue(ax.hw_running(self.plc.clock.now_us()), "the train still decelerates after the abort")
+        return ax
+
+    def _rearm(self):
+        to_idle(self.plc, self.host)
+        self.host.write_config()
+        self.assertTrue(self.host.cmd("ARM")["ok"])
+
+    def _done_bit(self, axis):
+        return self.plc.get(self.plc.C.ax_status(axis)) >> self.plc.C.AXB["DONE"] & 1
+
+    def test_reason_four_is_busy(self):
+        self.assertEqual(M.GUESS_REASON["BUSY"], 4)
+        self.assertEqual(M.GUESS_REASON["RANGE"], 1)
+
+    def test_the_option_needs_the_guess_body(self):
+        with self.assertRaises(ValueError):
+            M.MockPlc(guess_decel_on_abort=True)
+        self.assertFalse(M.MockPlc(body="guess_ms").guess_decel_on_abort, "off by default")
+
+    def test_a_move_while_the_train_runs_on_is_refused_with_reason_four_and_never_done(self):
+        ax = self._stop_while_cruising()
+        count_at_abort, e_stop = ax.count, ax.emitted
+        self._rearm()
+        self.assertTrue(ax.hw_running(self.plc.clock.now_us()))
+        r = self.host.cmd("MOVE_REL", axes={8: (1000, 5000, 5000)})
+        self.assertTrue(r["ok"], r)                                          # module A accepts it
+        self.assertEqual(self.plc.guess_reason[8], 4)
+        self.assertEqual(state(self.plc)["fault_code"], 0, "PFAULT in the request scan, FAULT_CODE in the next")
+        self.plc.step(1)
+        s = state(self.plc)
+        self.assertEqual(s["fault_code"], self.plc.C.FAULT["PULSE_ENGINE"])
+        self.assertEqual(s["fault_code"], 1)
+        self.assertTrue(s["stop_latched"])
+        self.assertFalse(s["armed"])
+        self.assertEqual(self.plc.C.CAUSE_name[s["stop_cause"]], "FAULT")
+        self.assertEqual((ax.busy, ax.done, ax.aborted), (False, False, False), "DONE and ABORTED cleared, not started")
+        for _ in range(300):                                                 # the old train ends inside this
+            self.plc.step(1)
+            self.assertFalse(ax.done or self._done_bit(8), "the old train must not finish the refused move")
+        self.assertFalse(ax.hw_running(self.plc.clock.now_us()))
+        run_on = ax.emitted - e_stop
+        self.assertTrue(2400 < run_on <= 2500, run_on)                        # about v^2 / 2a = 2500 pulses of deceleration
+        e_end = ax.emitted
+        self.plc.step(100)
+        self.assertEqual(ax.emitted, e_end, "no pulse of the refused move")
+        self.assertEqual(ax.count, count_at_abort, "the reported count stays where the abort left it")
+        self.assertEqual(self.plc.guess_reason[8], 4)
+
+    def test_once_the_train_has_stopped_the_same_move_runs(self):
+        ax = self._stop_while_cruising()
+        self.plc.step(220)                                                   # 1.1 s: the 1 s deceleration is over
+        self.assertFalse(ax.hw_running(self.plc.clock.now_us()))
+        self._rearm()
+        self.assertTrue(self.host.cmd("MOVE_REL", axes={8: (1000, 5000, 5000)})["ok"])
+        self.plc.step(1)
+        self.assertEqual(self.plc.guess_reason[8], 0)
+        self.assertEqual(state(self.plc)["fault_code"], 0)
+        self.assertTrue(ax.busy)
+        self.plc.step(400)
+        self.assertTrue(ax.done and self._done_bit(8))
+
+    def test_other_axes_are_not_refused_and_the_refusal_aborts_them_like_reason_one(self):
+        self._stop_while_cruising()
+        self._rearm()
+        self.assertTrue(self.host.cmd("MOVE_REL", axes={9: self.LONG})["ok"])  # a different channel: accepted
+        self.plc.step(1)
+        self.assertEqual(self.plc.guess_reason[9], 0)
+        self.assertTrue(self.plc.axes[9].busy)
+        self.assertTrue(self.host.cmd("MOVE_REL", axes={8: (1000, 5000, 5000)})["ok"])
+        self.assertEqual(self.plc.guess_reason[8], 4)
+        self.plc.step(1)                                                     # the PULSE_ENGINE stop event
+        a9 = self.plc.axes[9]
+        self.assertEqual((a9.busy, a9.aborted), (False, True))
+        self.assertTrue(a9.hw_running(self.plc.clock.now_us()), "axis 9 now runs on too")
+
+    def test_disarm_also_leaves_the_train_running_on(self):
+        self.assertTrue(self.host.cmd("MOVE_REL", axes={8: self.LONG})["ok"])
+        self.plc.step(300)
+        self.assertTrue(self.host.cmd("DISARM")["ok"])
+        self.assertTrue(self.plc.axes[8].hw_running(self.plc.clock.now_us()))
+
+    def test_default_off_cuts_the_train_and_the_next_move_runs(self):
+        plc, host = make(body="guess_ms")
+        to_armed(plc, host)
+        self.assertTrue(host.cmd("MOVE_REL", axes={8: self.LONG})["ok"])
+        plc.step(300)
+        plc.put("STOP_REQ", 1)
+        plc.step(2)
+        ax = plc.axes[8]
+        self.assertFalse(ax.hw_running(plc.clock.now_us()))
+        e_stop = ax.emitted
+        plc.step(5)
+        self.assertEqual(ax.emitted, e_stop, "IDEALISED: no pulse after the stop")
+        to_idle(plc, host)
+        host.write_config()
+        self.assertTrue(host.cmd("ARM")["ok"])
+        self.assertTrue(host.cmd("MOVE_REL", axes={8: (1000, 5000, 5000)})["ok"])
+        plc.step(1)
+        self.assertEqual((plc.guess_reason[8], state(plc)["fault_code"]), (0, 0))
+        self.assertTrue(ax.busy)
+
+
 class TestStopAndWatchdog(unittest.TestCase):
     def test_stop_req_latches_with_epoch_cause_and_counter(self):
         plc, host = make()

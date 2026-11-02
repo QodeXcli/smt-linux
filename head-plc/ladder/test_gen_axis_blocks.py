@@ -432,6 +432,11 @@ class TestRefusalRules(unittest.TestCase):
             ("DRVI", lambda t: t["axes"][2].update(ramp_reg="X3")),
             ("DRVI", lambda t: t["axes"][1].update(ramp_reg=t["axes"][0]["ramp_reg"])),
             ("DRVI", lambda t: t["axes"][1].update(ramp_reg="D1065")),
+            # review finding 3: a pulses/s^2 ramp register never lies in the special registers (the clone's time words live there)
+            ("DRVI", lambda t: t["axes"][0].update(ramp_reg="D8348")),
+            ("DRVI", lambda t: t["axes"][0].update(ramp_reg="D7999")),
+            ("DRVI", lambda t: t["axes"][0].update(ramp_reg="D8000")),
+            ("DRVI", lambda t: t["axes"][0].update(ramp_reg="D8511")),
         ]
         for i, (fam, fn) in enumerate(cases):
             self.assertTrue(mut(fam, fn), "case %d (%s) must refuse" % (i, fam))
@@ -469,10 +474,67 @@ class TestEmission(unittest.TestCase):
                 self.assertNotIn(y, [tok for t in lines for tok in t], "a valve output must never appear in module B")
             ids = [ln.split()[1] for ln in text.splitlines() if ln.startswith("; B0")]
             self.assertEqual(len(ids), len(set(ids)))
-            per_axis = 12 if fam == "PLSY" else 10
+            per_axis = 13 if fam == "PLSY" else 11
             self.assertEqual(len(ids), 1 + 16 * per_axis + 1, "rungs: BODY, %d per axis, FAULT_COND" % per_axis)
         self.assertIn("FIXED-RATE TEST BODY", gen.emit(example_table("PLSY"), REGMAP_DOC))
         self.assertNotIn("FIXED-RATE TEST BODY", gen.emit(example_table("DRVI"), REGMAP_DOC))
+
+    def test_dir_known_limit_is_stated_per_family(self):
+        """Only PLSY writes DIR from a rung, in the request scan. DDRVI drives DIR itself when it starts, so the DRVI headers
+        must not promise a one-scan DIR setup margin that the ladder does not give (review finding 6)."""
+        plsy = gen.emit(example_table("PLSY"), REGMAP_DOC)
+        self.assertIn("DIR is set one scan before the first pulse", plsy)
+        drvi = [gen.emit(example_table("DRVI"), REGMAP_DOC), read(GUESS_IL)]
+        for text in drvi:
+            self.assertNotIn("DIR is set one scan before the first pulse", text)
+            self.assertIn("DDRVI drives DIR itself when it starts; no rung writes DIR", text)
+            self.assertIn("DIR-to-first-pulse setup time is the clone's (UNKNOWN)", text)
+            b = text[text.index("; B0001"):]
+            b = b[:b.index(";@B_INSERT_END")] if ";@B_INSERT_END" in b else b
+            bcode =[ln.split(";")[0].split() for ln in b.splitlines() if ln.split(";")[0].strip()]
+            self.assertTrue(any(t[0] == "DDRVI" for t in bcode))
+            writers = [t for t in bcode if t[0] in ("SET", "RST", "OUT") and t[1] in FACTORY_DIR + ["Y%o" % (2 * a + 1) for a in range(16)]]
+            self.assertEqual(writers, [], "no rung of a DRVI module B writes a DIR output")
+
+    def test_busy_channel_refusal_and_seen_rung_on_both_paths(self):
+        """Review findings 2 and 5: on every path a request whose channel busy flag is ON in its request scan is refused
+        (PFAULT; reason 4 on the ms path), the later request rungs are gated by PFAULT, and the seen latch carries ANI REQ."""
+        tables = [("PLSY", example_table("PLSY")), ("DRVI", example_table("DRVI")), ("ms", guess_table()[0])]
+        for name, table in tables:
+            prog = chk.parse(gen.emit(table, REGMAP_DOC))
+            for a in range(16):
+                hw = table["axes"][a]["busy_flag"]
+                req, pf, busy, seen = "M%d" % (432 + a), "M%d" % (480 + a), "M%d" % (304 + 8 * a), "M%d" % (240 + a)
+                rungs = [r for r in prog.rungs if r.title.startswith("axis %d " % a)]
+                ref = [r for r in rungs if "channel still busy from an earlier train" in r.title]
+                self.assertEqual(len(ref), 1, (name, a))
+                code = [(i.op, i.args) for i in ref[0].ins]
+                self.assertEqual(code[:2], [("LD", [req]), ("AND", [hw])], (name, a))
+                self.assertIn(("SET", [pf]), code, (name, a))
+                if name == "ms":
+                    self.assertEqual(code[-1], ("MOV", ["K%d" % gen.REASON_BUSY, "D%d" % (1100 + a)]), (name, a))
+                    self.assertIn(("ANI", [pf]), code, "a range refusal in the same scan keeps reason 1")
+                after = rungs[rungs.index(ref[0]) + 1:]
+                for r in after:
+                    if r.ins[0].op == "LD" and r.ins[0].args == [req]:
+                        self.assertIn(("ANI", [pf]), [(i.op, i.args) for i in r.ins], "%s axis %d: %s must be gated by PFAULT" % (name, a, r.title))
+                for r in rungs:
+                    if any(i.op == "SET" and i.args == [busy] for i in r.ins):
+                        self.assertGreater(rungs.index(r), rungs.index(ref[0]), "BUSY is set only after the busy refusal")
+                sn = [r for r in rungs if any(i.op == "SET" and i.args == [seen] for i in r.ins)]
+                self.assertEqual(len(sn), 1, (name, a))
+                self.assertEqual([(i.op, i.args) for i in sn[0].ins], [("LD", [hw]), ("AND", [busy]), ("ANI", [req]), ("SET", [seen])], (name, a))
+        self.assertEqual(gen.REASON_BUSY, 4)
+
+    def test_module_b_header_of_the_best_estimate_build_never_calls_a_guess_a_fact(self):
+        """Review finding 7. The plain build's wording is kept; a --guess build says where its values come from."""
+        text = read(GUESS_IL)
+        b = text[text.index("; MODULE B, GENERATED"):text.index("; B0001")]
+        self.assertNotIn("facts of the clone board", b)
+        self.assertIn("comes from axis_pins.json with its nulls filled from axis_pins.guess.json", b)
+        self.assertIn("never MEASURED", b)
+        self.assertIn("(reason 4)", b)
+        self.assertIn("facts of the clone board", gen.emit(example_table("DRVI"), REGMAP_DOC), "the plain build's header is unchanged")
 
     def test_emission_is_deterministic_and_pure(self):
         t = example_table("PLSY")
@@ -607,10 +669,19 @@ class TestEmission(unittest.TestCase):
 class PulseInterp(chk.Interp):
     """check_il_parity.Interp plus a STAND-IN for DPLSY and DDRVI. NOT the clone: a constant-rate pulse train (no ramp; a ramp
     register is only recorded), the busy flag ON while a job runs, a rung that goes OFF cuts the train in that scan.
-    Direction is read from the DIR output at each emitted pulse."""
+    Direction is read from the DIR output at each emitted pulse. No instruction starts on a channel whose train still runs.
+    coast_scans > 0 is the DECELERATED-STOP variant (review findings 2 and 5): a drive rung that goes OFF does not cut the
+    train; it keeps running, busy flag ON, for that many more scans (or until its count is done), as opening the drive
+    contact of a positioning instruction does on this clone (DOC: a decelerated stop). In this variant an instruction also
+    starts only on the rising edge of its drive contact (the FX3U convention, UNVERIFIED for the clone): a contact that
+    turns ON while the channel is busy starts nothing, then or later. Still a stand-in, not the clone."""
 
-    def __init__(self, prog, overrides, table, stuck=()):
+    def __init__(self, prog, overrides, table, stuck=(), coast_scans=0):
         chk.Interp.__init__(self, prog, overrides)
+        self.coast_scans = coast_scans
+        self.prev_on = {}          # pulse point -> drive contact state at the instruction's last execution
+        self.coasting = []         # axes whose train went on running after its drive rung opened
+        self.coast_ends = []       # axes whose coasting train has ended
         self.axes = table["axes"]
         self.pul = {chk.decode(ax["pul"])[1]: a for a, ax in enumerate(self.axes)}
         self.dirpin = [chk.decode(ax["dir"])[1] for ax in self.axes]
@@ -625,6 +696,14 @@ class PulseInterp(chk.Interp):
 
     def scan(self, dt=None):
         d = self.dt if dt is None else dt
+        for pul, job in list(self.jobs.items()):
+            if "coast" in job:
+                job["coast"] -= 1
+                if job["coast"] <= 0:
+                    a = self.pul[pul]
+                    del self.jobs[pul]
+                    self.M[self.busyn[a]] = 0
+                    self.coast_ends.append(a)
         for pul, job in list(self.jobs.items()):
             a = self.pul[pul]
             job["carry"] += job["rate"] * d / 1000.0
@@ -652,8 +731,15 @@ class PulseInterp(chk.Interp):
         else:
             count, rate, pul = chk.s32(self.rd(a_[0])), self.rd(a_[1]), a_[2][1]
         a = self.pul[pul]
+        was_on, self.prev_on[pul] = self.prev_on.get(pul, False), bool(power)
+        if power and was_on and self.coast_scans:
+            return                                      # decelerated-stop variant: a start needs a rising edge of the contact
         if not power:
-            if pul in self.jobs:
+            if pul in self.jobs and self.coast_scans:
+                if "coast" not in self.jobs[pul]:
+                    self.jobs[pul]["coast"] = self.coast_scans
+                    self.coasting.append(a)
+            elif pul in self.jobs:
                 del self.jobs[pul]
                 self.M[self.busyn[a]] = 0
                 self.cut.append(a)
@@ -670,12 +756,12 @@ class PulseInterp(chk.Interp):
         self.M[self.busyn[a]] = 1
 
 
-def make_bench(family, stuck=(), pos_on=True):
+def make_bench(family, stuck=(), pos_on=True, coast_scans=0):
     table = example_table(family, pos_on=pos_on)
     text = gen.splice(read(IL), gen.emit(table, REGMAP_DOC, "test"))
     caps = chk.CAPS_ILLUSTRATIVE
     ov = {"POLICY_DEFAULT": 0, "CAP_Z_MAX_SPEED": caps[0], "CAP_Z_MAX_ACCEL": caps[1], "CAP_R_MAX_SPEED": caps[2], "CAP_R_MAX_ACCEL": caps[3]}
-    plc = PulseInterp(chk.parse(text), ov, table, stuck)
+    plc = PulseInterp(chk.parse(text), ov, table, stuck, coast_scans=coast_scans)
     C = chk.Contract(chk.load_regmap())
     h = chk.Host(plc, C)
     h.run(3)
@@ -790,6 +876,37 @@ class TestModuleBAgainstModuleA(unittest.TestCase):
             r = h.send("MOVE_REL", mask=1, axes={0: (-10, 1000, 1000)})
             self.assertEqual((r["status"], r["err"]), (2, 10), "STOP_LATCHED: refused")
 
+    def test_a_move_while_an_aborted_train_still_runs_is_refused_on_the_plain_paths(self):
+        """Review findings 2 and 5 on the PLSY and pulses/s^2 DRVI paths (no reason word there): with the decelerated-stop variant
+        of the stand-in, a move sent while the aborted train still runs is NOT STARTED and reported as PFAULT; its DIR is not
+        touched under the running train, and the old train's end is never reported as DONE."""
+        for fam in gen.FAMILIES:
+            plc, h, C, table, text = make_bench(fam, coast_scans=200)
+            r = move_rel(h, {8: -40000})
+            self.assertEqual((r["status"], r["err"]), (1, 0), fam)
+            h.run(10)
+            count0 = h.axst(8)["count"]
+            h.p.put(C.A["STOP_REQ"], 1)
+            h.run(1)
+            self.assertEqual((plc.coasting, plc.cut), ([8], []), "%s: the train runs on after its rung opened" % fam)
+            self.assertEqual(h.clear()["status"], 1, fam)
+            self.assertEqual(h.arm(zs=20000, za=200000, rs=40000, ra=400000)["status"], 1, fam)
+            dpin = plc.dirpin[8]
+            dir_before = plc.Y[dpin]
+            r = move_rel(h, {8: 500})
+            self.assertEqual((r["status"], r["err"]), (1, 0), fam)
+            self.assertEqual(plc.Y[dpin], dir_before, "%s: DIR untouched under the running train" % fam)
+            h.run(2)
+            st = h.axst(8)
+            self.assertEqual(h.rd("FAULT_CODE"), 1, "%s: PULSE_ENGINE" % fam)
+            self.assertEqual(st["state"] & 0b10111, 0b10000, "%s: axis FAULT, not BUSY, DONE or ABORTED" % fam)
+            h.run(220)
+            st = h.axst(8)
+            self.assertEqual((plc.coast_ends, plc.jobs), ([8], {}), "%s: the old train ended and no new one started" % fam)
+            self.assertEqual(st["state"] & 0b10111, 0b10000, "%s: never DONE" % fam)
+            self.assertEqual(st["count"], count0, "%s: COUNT never advanced" % fam)
+            self.assertEqual(plc.dir_flips, [], "%s: DIR never changed while pulses ran" % fam)
+
     def test_pulse_engine_that_never_shows_busy_is_a_pulse_fault(self):
         plc, h, C, table, text = make_bench("PLSY", stuck=(8,))
         r = move_rel(h, {8: 1000})
@@ -857,10 +974,13 @@ class MsPulseInterp(PulseInterp):
     """PulseInterp plus a STAND-IN for the ms ramp path: DMUL and DDIV, the channel blocks' special registers and flags named
     by the table, the +9 pulse stop command (ON: the train stops at once and no new train starts), and a record of the ramp
     words seen when each train starts. NOT the clone: still a constant-rate train, the ramp is only recorded.
-    protected: special registers whose writes are ignored (a stand-in for a word that does not take its value)."""
+    protected: special registers whose writes are ignored (a stand-in for a word that does not take its value).
+    flag_cuts False: the +9 pulse stop command does NOT stop a running train (the GUESS it rests on is wrong, or the table's
+    abort_stop_flag is false). With coast_scans that is the case where the old train outlives an abort."""
 
-    def __init__(self, prog, overrides, table, stuck=(), protected=()):
-        PulseInterp.__init__(self, prog, overrides, table, stuck)
+    def __init__(self, prog, overrides, table, stuck=(), protected=(), coast_scans=0, flag_cuts=True):
+        PulseInterp.__init__(self, prog, overrides, table, stuck, coast_scans=coast_scans)
+        self.flag_cuts = flag_cuts
         self.M = bytearray(8600)
         self.D = [0] * 8600
         self.block = [int(ax["d_block"][1:]) for ax in self.axes]
@@ -886,7 +1006,7 @@ class MsPulseInterp(PulseInterp):
             if o[1] not in self.writable_m:
                 raise chk.ILError("write to special relay M%d" % o[1])
             self.M[o[1]] = 1 if v else 0
-            if v and o[1] in self.stopn:
+            if v and o[1] in self.stopn and self.flag_cuts:
                 a = self.stopn.index(o[1])
                 pul = chk.decode(self.axes[a]["pul"])[1]
                 if pul in self.jobs:
@@ -935,6 +1055,7 @@ class MsPulseInterp(PulseInterp):
             pul = a_[2][1]
             a = self.pul[pul]
             if self.M[self.stopn[a]]:
+                self.prev_on[pul] = True
                 return                                  # stand-in: no train starts while the stop command is ON
             fresh = pul not in self.jobs and pul not in self.done_latch and a not in self.stuck
             PulseInterp.apply(self, ins, power, r)
@@ -947,11 +1068,12 @@ class MsPulseInterp(PulseInterp):
         return PulseInterp.apply(self, ins, power, r)
 
 
-def make_guess_bench(stuck=(), protected=()):
-    """The COMMITTED best-estimate file, run as it is (its CAP lines included), with the guess-completed table."""
+def make_guess_bench(stuck=(), protected=(), coast_scans=0, flag_cuts=True, text=None):
+    """The COMMITTED best-estimate file, run as it is (its CAP lines included), with the guess-completed table.
+    text: a mutated copy of it instead (for the tests that prove a check can fail)."""
     table = guess_table()[0]
-    text = read(GUESS_IL)
-    plc = MsPulseInterp(chk.parse(text), {"POLICY_DEFAULT": 0}, table, stuck, protected)
+    text = read(GUESS_IL) if text is None else text
+    plc = MsPulseInterp(chk.parse(text), {"POLICY_DEFAULT": 0}, table, stuck, protected, coast_scans=coast_scans, flag_cuts=flag_cuts)
     C = chk.Contract(chk.load_regmap())
     h = chk.Host(plc, C)
     h.run(3)
@@ -1029,6 +1151,56 @@ class TestBestEstimateFile(unittest.TestCase):
         self.assertNotIn("family", {f for f, _, _ in used})
         self.assertEqual(pins["axes"][4]["dir_positive_on"], None, "the input copy is untouched")
 
+    def test_a_kept_pulses_per_s2_unit_is_never_mixed_with_the_millisecond_registers(self):
+        """Review finding 3. If axis_pins.json says pulses_per_s2, the guess file's d_block and ramp_reg (time words such as D8348)
+        must not fill its nulls: the build would write a 32-bit ACCEL across the two time words. Refused, nothing written."""
+        for fam in (None, "DRVI", "PLSY"):
+            pins = json.loads(read(PINS))
+            pins["ramp_reg_unit"] = "pulses_per_s2"
+            pins["family"] = fam
+            with self.assertRaises(gen.Refusal) as cm:
+                gen.apply_guess(pins, guess_doc())
+            msg = "\n".join(cm.exception.problems)
+            self.assertIn("refusing to mix units", msg, fam)
+            self.assertIn("'pulses_per_s2' (kept from axis_pins.json)", msg, fam)
+            self.assertIn("d_block and ramp_reg", msg, fam)
+        with tempfile.TemporaryDirectory() as d:
+            pins = json.loads(read(PINS))
+            pins["ramp_reg_unit"] = "pulses_per_s2"
+            path = os.path.join(d, "pins.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(pins, f)
+            out = os.path.join(d, "head_v0.guess.il.txt")
+            rc, so, se = run_main(["--pins", path, "--guess", GUESS, "--splice-into", IL, "--out", out])
+            self.assertEqual((rc, so), (2, ""))
+            self.assertIn("refusing to mix units", se)
+            self.assertFalse(os.path.exists(out))
+        # The message names where the unit came from (verifier, finding 3 wording): from the guess file itself, or from neither file.
+        g = guess_doc()
+        g["top"]["ramp_reg_unit"]["value"] = "pulses_per_s2"
+        with self.assertRaises(gen.Refusal) as cm:
+            gen.apply_guess(json.loads(read(PINS)), g)
+        msg = "\n".join(cm.exception.problems)
+        self.assertIn("refusing to mix units", msg)
+        self.assertIn("'pulses_per_s2' (from the guess file)", msg)
+        self.assertNotIn("neither file gives one", msg)
+        self.assertNotIn("kept from axis_pins.json", msg)
+        g = guess_doc()
+        del g["top"]["ramp_reg_unit"]
+        with self.assertRaises(gen.Refusal) as cm:
+            gen.apply_guess(json.loads(read(PINS)), g)
+        msg = "\n".join(cm.exception.problems)
+        self.assertIn("refusing to mix units", msg)
+        self.assertIn("None (neither file gives one)", msg)
+        # and the direct route: a pulses_per_s2 table whose ramp_reg is a time word is refused by check_table itself
+        t = guess_table()[0]
+        t["ramp_reg_unit"] = "pulses_per_s2"
+        problems = gen.check_table(t, REGMAP_DOC)
+        self.assertEqual(sum(1 for p in problems if "lies in the special registers D8000-D8511" in p), 16, problems)
+        self.assertIsNotNone(refused(t))
+        # the shipped table plus the guess file still completes (its unit is null, the guess file's "ms" fills it)
+        self.assertEqual(gen.check_table(guess_table()[0], REGMAP_DOC), [])
+
     def test_a_malformed_guess_file_is_refused(self):
         def bad(fn):
             g = guess_doc()
@@ -1097,7 +1269,158 @@ class TestBestEstimateBuild(unittest.TestCase):
             rc, so, se = run_main(["--guess", GUESS, "--splice-into", IL, "--out", out])
             self.assertEqual((rc, so, se), (0, "", ""))
             self.assertEqual(read(out), read(GUESS_IL), "regenerate head_v0.guess.il.txt (LADDER-README section 7)")
-        self.assertEqual(chk.draw_ladder(read(GUESS_IL)), read(GUESS_LAD), "redraw head_v0.guess.ladder.txt")
+        self.assertEqual(chk.draw_ladder(read(GUESS_IL), "head_v0.guess.il.txt"), read(GUESS_LAD), "redraw head_v0.guess.ladder.txt")
+
+    def test_the_drawing_carries_the_banners_and_never_says_module_b_is_absent(self):
+        """Review findings 15 and 24: the drawing is part of the build, so it carries the BEST-ESTIMATE banner and the note
+        under it, names its own source, draws module B under its own header, and keeps the NOT MEASURED notes on the CAP rung."""
+        lad = read(GUESS_LAD)
+        for needle in ("BEST-ESTIMATE", "NOT MEASURED", "BENCH ONLY", "ARM is possible", "NOTHING here is MEASURED",
+                       "Gates G0-G8 stay NOT PASSED", "needs a person", "module B IS present",
+                       "ASCII ladder of head_v0.guess.il.txt (module A and the generated module B)", "(reason 4)",
+                       "NOT compiled", "UNKNOWN", sha(GUESS), sha(PINS)):
+            self.assertIn(needle, lad, needle)
+        for stale in ("is not drawn", "Not drawn in v0", "head_v0.ladder.txt  ASCII ladder of head_v0.il.txt (module A)",
+                      "BLOCKED on the seller's manual", "facts of the clone board"):
+            self.assertNotIn(stale, lad, stale)
+        first = lad.splitlines()[:3]
+        self.assertTrue(first[0].startswith("=" * 20) and first[1].startswith("BEST-ESTIMATE BUILD. NOT FOR THE HEAD. BENCH ONLY"), first)
+        self.assertEqual(lad.count("BEST-ESTIMATE BUILD. NOT FOR THE HEAD. BENCH ONLY"), 2, "top of the drawing and top of module B")
+        cap = lad[lad.index("R0009 [S1]"):lad.index("R0010 [S1]")]
+        _, _, _, caps = guess_table()
+        for tag in gen.CAP_TAGS:
+            self.assertRegex(cap, r"(?m)^    IL: DMOV K%d D\d+ ;@%s ; GUESS from axis_pins.guess.json, NOT MEASURED$" % (caps[tag][0], tag))
+        self.assertIn("ARM is possible with these guessed ceilings", cap)
+        self.assertLess(lad.index("MODULE B INSERTION POINT"), lad.index("B0001 [S4]"))
+        self.assertEqual(lad.rstrip().splitlines()[-1], "|--[END]|")
+        # The plain drawing is untouched by all of this.
+        plain = read(os.path.join(HERE, "head_v0.ladder.txt"))
+        self.assertTrue(plain.startswith(chk.LAD_HEADER))
+        for absent in ("BEST-ESTIMATE", "ARM is possible", "IL: DMOV", "ARM stays refused", "DEVICES.md section 3"):
+            self.assertNotIn(absent, plain, absent)
+
+    def test_the_drawing_points_module_b_repeats_at_section_3_and_says_the_file_is_generated(self):
+        """Verifier, finding 24 residual: a module B repeat range is not strided by DEVICES.md section 2. And the note under the
+        banner says the build is GENERATED, so module A's 'hand-maintained' comment is not taken for this file."""
+        lad = read(GUESS_LAD)
+        self.assertIn(chk.LAD_READING_B, lad)
+        b_rep = [ln for ln in lad.splitlines() if ln.startswith("  ... repeat for axes 2..15: rungs B")]
+        self.assertTrue(b_rep, "module B has a repeat range")
+        for ln in b_rep:
+            self.assertIn("DEVICES.md section 3", ln)
+            self.assertNotIn("DEVICES.md section 2", ln)
+        r_rep = [ln for ln in lad.splitlines() if ln.startswith("  ... repeat for axes 2..15: rungs R")]
+        self.assertTrue(r_rep and all("DEVICES.md section 2" in ln for ln in r_rep))
+        text = read(GUESS_IL)
+        for doc in (text, lad):
+            self.assertIn("This build is GENERATED: the IL by gen_axis_blocks.py --guess, its drawing from the IL by "
+                          "check_il_parity.py --draw.", doc)
+            self.assertIn("Never edit either file", doc)
+            self.assertNotIn("This file is GENERATED by gen_axis_blocks.py", doc)
+            # The R8 / COM2 refusal of axes 4 and 6 travels with the build, in both files, computed from the table used.
+            self.assertIn("No move on those axes goes through this build until hamed resolves the COM2 collision (T15-14)", doc)
+            self.assertIn("axis 4 (channel Y4): D8412 to D8414, D8418 and D8419.", doc)
+            self.assertIn("axis 6 (channel Y6): D8438 (its other writes, D8432 to D8434 and D8439, lie outside the span).", doc)
+            self.assertEqual(len(re.findall(r"(?m)^;?\s*axis \d+ \(channel Y\d+\): D", doc)), 2, "only axes 4 and 6 write in the span")
+        self.assertLess(text.index("This build is GENERATED"), text.index("; head_v0.il.txt  Head PLC ladder v0"))
+
+    def test_arm_is_never_claimed_while_a_ceiling_is_still_zero(self):
+        """Verifier, findings 15/24: a guess file that fills only some CAP lines leaves the others at K0, and module A refuses ARM
+        while any ceiling is 0. Neither the IL banner nor the drawing may then say that ARM is possible."""
+        g = guess_doc()
+        del g["caps"]["CAP_R_MAX_SPEED"]
+        del g["caps"]["CAP_R_MAX_ACCEL"]
+        with tempfile.TemporaryDirectory() as d:
+            gp = os.path.join(d, "two_caps.guess.json")
+            with open(gp, "w", encoding="utf-8") as f:
+                json.dump(g, f)
+            out = os.path.join(d, "two_caps.guess.il.txt")
+            rc, so, se = run_main(["--guess", gp, "--splice-into", IL, "--out", out])
+            self.assertEqual((rc, so, se), (0, "", ""))
+            text = read(out)
+        lad = chk.draw_ladder(text, "two_caps.guess.il.txt")
+        for doc in (text, lad):
+            self.assertNotIn("ARM is possible", doc)
+            self.assertIn("ARM stays refused", doc)
+        self.assertRegex(text, r"(?m)^DMOV K0 D984 ;@CAP_R_MAX_SPEED$")
+        self.assertRegex(text, r"(?m)^DMOV K0 D986 ;@CAP_R_MAX_ACCEL$")
+        self.assertIn("2 of the 4 CAP lines still", text)
+        self.assertIn("hold K0 (CAP_R_MAX_SPEED CAP_R_MAX_ACCEL; neither guessed nor measured).", text)
+        cap = lad[lad.index("R0009 [S1]"):lad.index("R0010 [S1]")]
+        self.assertIn("DMOV K0 D984", cap)
+        self.assertIn("ARM stays refused while any ceiling is 0: 2 of the 4 ceilings here are 0 (CAP_R_MAX_SPEED CAP_R_MAX_ACCEL)", cap)
+        # No CAP line guessed at all: the banner still says ARM stays refused, all four at K0.
+        g = guess_doc()
+        g["caps"] = {}
+        with tempfile.TemporaryDirectory() as d:
+            gp = os.path.join(d, "no_caps.guess.json")
+            with open(gp, "w", encoding="utf-8") as f:
+                json.dump(g, f)
+            out = os.path.join(d, "no_caps.guess.il.txt")
+            rc, so, se = run_main(["--guess", gp, "--splice-into", IL, "--out", out])
+            self.assertEqual((rc, so, se), (0, "", ""))
+            text = read(out)
+        self.assertNotIn("ARM is possible", text)
+        self.assertIn("4 of the 4 CAP lines still", text)
+        self.assertNotIn("ARM is possible", chk.draw_ladder(text, "no_caps.guess.il.txt"))
+        # All four guessed, as committed: the claim is made, once per CAP line in each banner and once on the CAP rung.
+        committed = read(GUESS_IL)
+        self.assertEqual(committed.count("ARM is possible with this build"), 2 * len(gen.CAP_TAGS))
+        self.assertNotIn("ARM stays refused", committed)
+        self.assertEqual(read(GUESS_LAD).count("ARM is possible with these guessed ceilings"), 1)
+
+    def test_the_r8_note_follows_the_table_and_is_absent_when_no_channel_word_is_written(self):
+        """Verifier, after the review round: the axes-4/6 note must come from the table actually used. A PLSY table (a
+        plausible T16 result) writes no channel word, so the build must carry no R8 note and no D84xx write."""
+        with open(PINS, "r", encoding="utf-8") as f:
+            pins = json.load(f)
+        pins["family"] = "PLSY"
+        with tempfile.TemporaryDirectory() as d:
+            pp = os.path.join(d, "plsy.pins.json")
+            with open(pp, "w", encoding="utf-8") as f:
+                json.dump(pins, f)
+            out = os.path.join(d, "plsy.guess.il.txt")
+            rc, so, se = run_main(["--pins", pp, "--guess", GUESS, "--splice-into", IL, "--out", out])
+            self.assertEqual((rc, so), (0, ""), se)
+            text = read(out)
+        code = [ln.split(";", 1)[0] for ln in text.splitlines() if not ln.lstrip().startswith(";")]
+        self.assertFalse([c for c in code if re.search(r"\bD84[0-9]{2}\b", c)], "a PLSY build writes no channel word")
+        self.assertNotIn("Bench rule R8 keeps", text)
+        self.assertNotIn("Bench rule R8 keeps", chk.draw_ladder(text, "plsy.guess.il.txt"))
+        # The unit tests of the helper itself: the span, the rendering, and the ms-only condition.
+        self.assertEqual(gen._words([8412, 8413, 8414, 8418, 8419]), "D8412 to D8414, D8418 and D8419")
+        self.assertEqual(gen._words([8438]), "D8438")
+        self.assertEqual(gen.r8_note({"family": "DRVI", "ramp_reg_unit": "pulses_per_s2", "axes": [{"d_block": "D8410"}]}), "")
+        note = gen.r8_note({"family": "DRVI", "ramp_reg_unit": "ms", "axes": [{"d_block": "D8340", "busy_flag": "M8340", "pul": "Y0"},
+                                                                                {"d_block": "D8430", "busy_flag": "M8429", "pul": "Yx"}]})
+        self.assertNotIn("axis 0", note)
+        self.assertIn("axis 1 (channel Yx): D8438 and M8438 on an abort", note)
+
+    def test_a_ceiling_typed_into_the_il_is_never_called_a_guess_in_the_drawing(self):
+        """Lead, after the review round: patch_caps keeps a CAP line that already holds a non-zero value, and the IL banner lists
+        it as 'kept from the IL'. The drawing's CAP-rung note must not then call every ceiling a guess."""
+        il_text = read(IL)
+        typed = re.sub(r"(?m)^DMOV K0 (D\d+) ;@CAP_Z_MAX_SPEED$", r"DMOV K12345 \1 ;@CAP_Z_MAX_SPEED", il_text, count=1)
+        self.assertNotEqual(typed, il_text, "the CAP_Z_MAX_SPEED line was found and typed in")
+        with tempfile.TemporaryDirectory() as d:
+            il = os.path.join(d, "typed.il.txt")
+            with open(il, "w", encoding="utf-8", newline="") as f:
+                f.write(typed)
+            out = os.path.join(d, "typed.guess.il.txt")
+            rc, so, se = run_main(["--guess", GUESS, "--splice-into", il, "--out", out])
+            self.assertEqual((rc, so, se), (0, "", ""))
+            text = read(out)
+        self.assertIn("kept from the IL: CAP_Z_MAX_SPEED = 12345 (the line was not K0)", text)
+        lad = chk.draw_ladder(text, "typed.guess.il.txt")
+        cap = lad[lad.index("R0009 [S1]"):lad.index("R0010 [S1]")]
+        self.assertNotIn("Each is a GUESS", cap)
+        self.assertNotIn("ARM is possible with these guessed ceilings", cap)
+        self.assertIn("ARM is possible with these ceilings: none of them is 0. Those marked NOT MEASURED above are a GUESS;", cap)
+        self.assertIn("CAP_Z_MAX_SPEED kept from the IL as typed there", cap)
+        self.assertIn("The title's '0 = not measured' describes a ceiling line still at K0; none is here.", cap)
+        self.assertNotIn("where all four are 0", cap, "the spliced IL was not all zeros")
+        self.assertEqual(sum(1 for ln in cap.splitlines() if ln.startswith("    IL: ") and ";@CAP_" in ln), 3,
+                         "three guessed CAP lines are copied with their note; the typed one carries none")
 
     def test_the_build_is_marked_at_the_top_and_in_module_b_and_lists_every_guess(self):
         text = read(GUESS_IL)
@@ -1193,7 +1516,43 @@ class TestBestEstimateBuild(unittest.TestCase):
             lines.insert(j, stray)
             ck = chk.Checks(quiet=True)
             chk.static_checks(ck, C, "\n".join(lines), b_specials=allowed)
-            self.assertTrue([r for r in ck.rows if not r[2]], "%s in a %s rung must be caught" % (stray, where))
+            # Review finding 1: the build already fails the uniform-sections row (its busy flags are not linear in the axis
+            # index), so "some row failed" proves nothing. The row that names the stray must be the one that fails.
+            want = ("inside module B: only the special devices the pin table names, M8000 and M8002" if where == "B"
+                    else "outside module B: only M8000 and M8002 special devices (no D8xxx)")
+            self.assertIn(want, [r[1] for r in ck.rows if not r[2]], "%s in a %s rung must be caught" % (stray, where))
+        # and the unmodified build passes exactly those rows, so the assertion above can fail
+        ck = chk.Checks(quiet=True)
+        chk.static_checks(ck, C, text, b_specials=allowed)
+        names = {r[1]: r[2] for r in ck.rows}
+        for row in ("inside module B: only the special devices the pin table names, M8000 and M8002",
+                    "outside module B: only M8000 and M8002 special devices (no D8xxx)",
+                    "every B rung lies between the module B insertion markers",
+                    "every rung between the module B insertion markers is a B rung"):
+            self.assertTrue(names[row], row)
+
+    def test_the_relaxation_follows_the_markers_not_the_rung_id(self):
+        """Review finding 4: a rung that carries a B id but sits in module A gets the strict rules, and is reported."""
+        allowed = b_specials(guess_table()[0])
+        C = chk.Contract(chk.load_regmap())
+        lines = read(GUESS_IL).split("\n")
+        for before in ("; R0001 ", "; R0100 "):
+            mod = list(lines)
+            i = next(k for k, ln in enumerate(mod) if ln.startswith(before))
+            mod[i:i] = ["; B9999 [S1] stray rung with a module B id inside module A", "LD M8000", "MOV K0 D8348", ""]
+            ck = chk.Checks(quiet=True)
+            chk.static_checks(ck, C, "\n".join(mod), b_specials=allowed)
+            failed = [r[1] for r in ck.rows if not r[2]]
+            self.assertIn("outside module B: only M8000 and M8002 special devices (no D8xxx)", failed, before)
+            self.assertIn("outside module B: no D device above D1199", failed, before)
+            self.assertIn("every B rung lies between the module B insertion markers", failed, before)
+        # an R rung moved between the markers is reported as well
+        mod = list(lines)
+        i = next(k for k, ln in enumerate(mod) if ln.startswith("; B0003 "))
+        mod[i:i] = ["; R9999 [S4] stray module A rung between the markers", "LD M8000", "MOV K0 D8348", ""]
+        ck = chk.Checks(quiet=True)
+        chk.static_checks(ck, C, "\n".join(mod), b_specials=allowed)
+        self.assertIn("every rung between the module B insertion markers is a B rung", [r[1] for r in ck.rows if not r[2]])
 
 
 class TestBestEstimateOnTheModel(unittest.TestCase):
@@ -1294,6 +1653,96 @@ class TestBestEstimateOnTheModel(unittest.TestCase):
         h.run(40)
         self.assertEqual(plc.emitted[8], stopped_at + 100)
         self.assertEqual(h.axst(8)["state"] & 0b11, 0b10)
+
+    COAST = 200      # scans an aborted train runs on in the decelerated-stop variant (1 s at the model's 5 ms scan)
+
+    def _abort_then_move(self, how, text=None):
+        """Long move on axis 8 (R1), abort it while the old train keeps running (decelerated stop, +9 flag not honoured), re-arm,
+        then MOVE_REL 500 on the same axis while the old train still runs. Returns what the tests need."""
+        plc, h, C, table, _ = make_guess_bench(coast_scans=self.COAST, flag_cuts=False, text=text)
+        hw = int(table["axes"][8]["busy_flag"][1:])
+        r = move_rel(h, {8: 40000}, speed=10000, accel=100000)
+        self.assertEqual((r["status"], r["err"]), (1, 0), r)
+        h.run(10)
+        self.assertEqual(h.axst(8)["state"] & 1, 1, "BUSY")
+        count0 = h.axst(8)["count"]
+        if how == "stop":
+            h.p.put(C.A["STOP_REQ"], 1)
+            h.run(1)
+            self.assertEqual(h.axst(8)["state"] & 0b111, 0b100, "ABORTED")
+            r = h.clear()
+            self.assertEqual(r["status"], 1, r)
+        else:
+            r = h.send("DISARM")
+            self.assertEqual(r["status"], 1, r)
+            self.assertEqual(h.axst(8)["state"] & 1, 0, "the abort cleared BUSY")
+        r = h.arm(zs=20000, za=200000, rs=40000, ra=400000)
+        self.assertEqual(r["status"], 1, r)
+        self.assertEqual(plc.coasting, [8], "the drive rung opened and the old train ran on")
+        self.assertEqual((plc.M[hw], plc.coast_ends), (1, []), "the old train is still running when the next move is sent")
+        before = len(plc.starts)
+        r = move_rel(h, {8: 500}, speed=10000, accel=100000)
+        self.assertEqual((r["status"], r["err"]), (1, 0), "module A cannot see the old train and accepts the move")
+        return plc, h, C, hw, count0, before
+
+    def test_a_move_sent_while_the_aborted_train_still_runs_is_refused_with_reason_4(self):
+        """Review findings 2 and 5, on the decelerated-stop variant of the model: the request scan sees the channel's busy flag
+        ON, so the move is NOT STARTED, reported as PFAULT with reason 4, and the old train's end is never reported as FIN."""
+        for how in ("stop", "disarm"):
+            plc, h, C, hw, count0, before = self._abort_then_move(how)
+            h.run(2)
+            st = h.axst(8)
+            self.assertEqual(h.rd("FAULT_CODE"), 1, "%s: PULSE_ENGINE" % how)
+            self.assertEqual(plc.D[1100 + 8], gen.REASON_BUSY, "%s: reason 4 in D1108" % how)
+            self.assertEqual((st["err"], st["state"] & 0b10111), (1, 0b10000), "%s: axis FAULT; not BUSY, DONE or ABORTED" % how)
+            self.assertEqual(len(plc.starts), before, "%s: no new train was started" % how)
+            self.assertEqual(plc.M[240 + 8], 0, "%s: the seen latch was never set from the old train" % how)
+            h.run(self.COAST + 20)
+            self.assertEqual((plc.coast_ends, plc.M[hw]), ([8], 0), "%s: the old train has ended" % how)
+            st = h.axst(8)
+            self.assertEqual(st["state"] & 0b10111, 0b10000, "%s: the old train's end was never reported as DONE" % how)
+            self.assertEqual(st["count"], count0, "%s: COUNT never advanced by the refused move's DELTA" % how)
+            self.assertEqual(len(plc.starts), before, how)
+            self.assertEqual(plc.D[1100 + 8], gen.REASON_BUSY, how)
+            # once the old train has ended, the next move after CLEAR and ARM goes through normally
+            self.assertEqual(h.clear()["status"], 1, how)
+            self.assertEqual(h.arm(zs=20000, za=200000, rs=40000, ra=400000)["status"], 1, how)
+            emitted = plc.emitted[8]
+            r = move_rel(h, {8: 300}, speed=10000, accel=100000)
+            self.assertEqual((r["status"], r["err"]), (1, 0), how)
+            h.run(40)
+            st = h.axst(8)
+            self.assertEqual((st["state"] & 0b11, plc.D[1100 + 8], plc.emitted[8] - emitted), (0b10, 0, 300), how)
+            self.assertEqual(st["count"], count0 + 300, how)
+            self.assertEqual(len(plc.starts), before + 1, how)
+
+    def test_without_the_busy_refusal_the_same_sequence_is_a_false_completion(self):
+        """Proves the variant can expose the defect: the committed build with axis 8's busy refusal removed and its seen rung
+        back to LD/AND/SET reports the refused move DONE, with COUNT advanced, though its train never started."""
+        text = read(GUESS_IL)
+        lines = text.split("\n")
+        i = next(k for k, ln in enumerate(lines) if ln.startswith("; B") and "axis 8 (R1): channel still busy" in ln)
+        j = next(k for k in range(i, len(lines)) if not lines[k].strip())
+        del lines[i:j + 1]
+        k = next(k for k, ln in enumerate(lines) if ln.startswith("; B") and "axis 8 (R1): pulse-busy flag seen" in ln)
+        self.assertEqual(lines[k + 3], "ANI M440")
+        del lines[k + 3]
+        plc, h, C, hw, count0, before = self._abort_then_move("stop", text="\n".join(lines))
+        h.run(self.COAST + 20)
+        st = h.axst(8)
+        self.assertEqual(len(plc.starts), before, "the new train never started (the channel was busy)")
+        self.assertEqual(st["state"] & 0b11, 0b10, "yet the axis is reported DONE")
+        self.assertEqual(st["count"], count0 + 500, "and COUNT was advanced by DELTA for pulses never issued")
+
+    def test_back_to_back_moves_are_not_refused(self):
+        """The refusal reads the busy flag only in the request scan: a move sent after DONE never sees the previous train's flag."""
+        plc, h, C, table, text = make_guess_bench(coast_scans=self.COAST, flag_cuts=False)
+        for d in (300, -200, 150):
+            r = move_rel(h, {8: d}, speed=10000, accel=100000)
+            self.assertEqual((r["status"], r["err"]), (1, 0), r)
+            h.run(40)
+            self.assertEqual((h.axst(8)["state"] & 0b11, h.rd("FAULT_CODE"), plc.D[1100 + 8]), (0b10, 0, 0), d)
+        self.assertEqual((h.axst(8)["count"], len(plc.starts), plc.coasting), (250, 3, []))
 
     def test_the_guess_ceilings_let_arm_succeed_and_module_a_still_refuses_above_them(self):
         plc, h, C, table, text = make_guess_bench()

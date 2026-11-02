@@ -39,6 +39,14 @@ THE WINDOW (head-plc/INTERFACE.md 7.2)
   from ladder/axis_pins.guess.json by gen_axis_blocks.apply_guess, the same function the build is generated with,
   so the two cannot disagree. A move outside it is refused here unless that one command carries --outside-window.
 
+AXES 4 AND 6 ARE NOT MOVED (decided 2026-11-02, until bench rule R8 changes)
+  The channel blocks of pulse channels Y4 (axis 4, Z5) and Y6 (axis 6, Z7) overlap the span bench rule R8 keeps
+  read-only, D8410 to D8419, M8438 and D8438 (the manual names D8410 to D8416 as RS2 channel-2 words, D8419 as a
+  display of unstated scope and D8438 as the COM2 error code; DOC against DOC, HARDWARE-FINDINGS 25.4). On a move of
+  those channels the best-estimate build writes D8412, D8413, D8418 and D8419 (axis 4) and D8438 (axis 6). So this program refuses MOVE_REL, MOVE_ABS and the T18 card on axes 4 and 6
+  before anything is written. No flag overrides it. The refusal lifts only when hamed resolves the COM2 collision
+  (row T15-14) and changes R8. Reading the status of those axes is still allowed.
+
 Python standard library only. Run it with python -I.
 """
 from __future__ import annotations
@@ -71,6 +79,15 @@ WINDOW_KEYS = ("speed_hz_min", "speed_hz_max", "count_abs_max", "ramp_time_ms_mi
 # acceleration at the top of the window for that speed. Never the build's pulse-engine ceilings.
 DEFAULT_Z_SPEED, DEFAULT_Z_ACCEL = 1000, 20000
 DEFAULT_R_SPEED, DEFAULT_R_ACCEL = 5900, 118000
+
+# The one list of axes this program never moves: axis -> (its pulse channel, the words inside the R8 span a move of it writes in the
+# best-estimate build). The Y4 block (D8410 to D8419) and the Y6 word D8438 lie in the span bench rule R8 keeps read-only
+# (COM2 per the maker's manual, DOC against DOC, HARDWARE-FINDINGS 25.4; the manual does not name D8417 or D8418). Each axis's block-register rung in ladder/head_v0.guess.il.txt writes the words listed
+# here; D8413 is a 32-bit DMOV and so also covers D8414. Bench rule R8 keeps that span read-only, so a move of
+# these axes is refused before anything is sent, with no override, until hamed resolves the COM2 collision (row
+# T15-14) and changes R8. Reading their status stays allowed. test_plc_bench.py checks this table against the IL.
+COM2_BLOCKED_AXES = {4: ("Y4", ("D8412", "D8413", "D8418", "D8419")),
+                     6: ("Y6", ("D8438",))}
 
 OUTCOME_FA = {"ACCEPTED": "پذیرفته شد", "REJECTED": "رد شد", "UNCONFIRMED": "نامعلوم (نه پذیرش و نه رد ثابت شد)",
               "REFUSED": "فرستاده نشد", "RESTARTED": "PLC ری‌استارت شد", "DROPPED": "از صف حذف شد"}
@@ -107,7 +124,10 @@ class Window:
     def load(cls, pins_path=PINS_PATH, guess_path=GUESS_PATH):
         pins, _ = G.load_json(pins_path)
         guess, _ = G.load_json(guess_path)
-        table, used, _kept, _caps = G.apply_guess(pins, guess)
+        try:
+            table, used, _kept, _caps = G.apply_guess(pins, guess)
+        except G.Refusal as exc:                         # the generator refuses the merge: no window, nothing sent
+            raise Refused("the pin tables cannot be merged: %s" % "; ".join(exc.problems))
         from_guess = {k: lab for k, _v, lab in used}
         missing = [k for k in WINDOW_KEYS + ("family", "ramp_reg_unit") if table.get(k) is None]
         if missing:
@@ -220,6 +240,24 @@ def check_target(host):
 
 def axis_name(a):
     return ("Z%d" % (a + 1)) if a < 8 else ("R%d" % (a - 7))
+
+
+def com2_refusal(axis):
+    """The refusal text for a move on an axis of COM2_BLOCKED_AXES, or None if the axis may be moved."""
+    if axis not in COM2_BLOCKED_AXES:
+        return None
+    chan, words = COM2_BLOCKED_AXES[axis]
+    return ("no move on axis %d (%s, pulse channel %s): a move of it in the best-estimate build writes %s, inside "
+            "the span bench rule R8 keeps read-only (D8410 to D8419, M8438, D8438; the manual gives D8410 to D8416, M8438 and D8438 to COM2). This refusal lifts only when "
+            "hamed resolves the COM2 collision (T15-14) and changes R8. Reading its status is still allowed" % (
+                axis, axis_name(axis), chan, ", ".join(words)))
+
+
+def check_axis_movable(axis):
+    """Refuse a move on an axis of COM2_BLOCKED_AXES. Called before anything is read or written for the move."""
+    why = com2_refusal(axis)
+    if why is not None:
+        raise Refused(why)
 
 
 def parse_int(text):
@@ -371,6 +409,7 @@ class Bench:
         return probs
 
     def cmd_move(self, axis, value, speed, accel, outside=False, absolute=False, wait=True):
+        check_axis_movable(axis)                             # axes 4 and 6: refused before any read or write (R8)
         if absolute:
             ax = self.axis_status([axis]).get(axis)
             if ax is None or not ax.count_valid:
@@ -433,6 +472,7 @@ class Bench:
         "فرمان‌ها (عددها دهدهی، یا 0x برای هگز):",
         "  status                       وضعیت PLC",
         "  axes [a ...]                 وضعیت محورها (0 تا 7 = Z1..Z8، 8 تا 15 = R1..R8)",
+        "  محورهای 4 و 6 (Z5 و Z7) حرکت داده نمی‌شوند: کلمه‌های محدوده‌ی R8 (برخورد COM2). خواندن وضعیت‌شان آزاد است.",
         "  window SPEED ACCEL           زمان رمپ و اینکه داخل پنجره‌ی برنامه هست یا نه",
         "  clear                        پاک کردن توقف (عدد STOP_EPOCH را می‌پرسد)",
         "  arm | disarm",
@@ -584,6 +624,11 @@ class T18:
     def run(self):
         b, a = self.b, self.axis
         n = axis_name(a)
+        why = com2_refusal(a)
+        if why is not None:                                  # before any step, so nothing is written
+            b.con.say("کارت T18 اجرا نمی‌شود: %s" % why)
+            b.log.event("t18_refused", axis=a, reason=why)
+            return self.rows
         try:
             short, long_ = self._outside_params()
         except Refused as exc:
@@ -685,7 +730,18 @@ class T18:
         r, rep = self.b.cmd_move(self.axis, delta, speed, accel)
         ax = self._count()
         ok = bool(r and r.accepted and rep and rep.done and ax and ax.count == want)
-        self._row(rid, ok, "count %s (expected %d); pulses and DIR level: read the scope" % (ax.count if ax else "?", want))
+        note = "count %s (expected %d); pulses and DIR level: read the scope" % (ax.count if ax else "?", want)
+        if not ok:
+            # Say why, so the operator can tell a refusal of the build (PULSE_ENGINE, with its reason in D1100+a, a private
+            # word of module B that the contract does not carry) from a count that came out wrong.
+            st = self._status()
+            note += "; mailbox %s, FAULT_CODE %s, cause %s" % (
+                r.outcome if r else "not sent", st.fault_code if st else "?", st.stop_cause_name if st else "?")
+            if st and st.fault_code == 1:
+                note += ("; PULSE_ENGINE: read D%d in GX Works2 (1 outside the window, 2 a word did not read back, 3 no start "
+                         "within the timeout, 4 the channel was still busy from an earlier train: wait for it to end, then "
+                         "CLEAR and ARM)" % (1100 + self.axis))
+        self._row(rid, ok, note)
         return ok or False
 
     def s_move1(self):
@@ -833,7 +889,8 @@ def build_parser():
         p.add_argument("--r-max-speed", type=int, default=DEFAULT_R_SPEED)
         p.add_argument("--r-max-accel", type=int, default=DEFAULT_R_ACCEL)
         if name == "t18":
-            p.add_argument("--axis", type=int, default=0, help="axis 0..15 (default 0, the header the scope is on)")
+            p.add_argument("--axis", type=int, default=0, help="axis 0..15 except 4 and 6, which are refused until bench "
+                                                                "rule R8 changes (default 0, the header the scope is on)")
             p.add_argument("--valve", type=int, default=0, help="valve bit 0..7 (default 0, nozzle 1, Y40)")
     return ap
 
@@ -866,6 +923,9 @@ def main(argv=None, console=None, link_factory=None):
         return 2
     if not 1 <= args.port <= 65535:
         con.say("اجرا رد شد: پورت باید بین 1 و 65535 باشد.")
+        return 2
+    if args.mode == "t18" and com2_refusal(args.axis) is not None:
+        con.say("اجرا رد شد: %s." % com2_refusal(args.axis))
         return 2
     log = EventLog(args.log or default_log_path())
     log.event("start", tool="plc_bench", version=TOOL_VERSION, argv=list(argv) if argv is not None else sys.argv[1:],

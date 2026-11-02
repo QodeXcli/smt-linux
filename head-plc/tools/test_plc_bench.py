@@ -256,8 +256,19 @@ class TestMainRefusals(Guarded):
         self.assertEqual(rc, 0, con.text())
         self.assertEqual(len(plc.write_log), before)
         self.assertIn("STOP_LATCHED", con.text())
-        self.assertIn("Z1", con.text())
+        for name in ("Z1", "Z5", "Z7"):                                    # axes 4 and 6 are still read
+            self.assertIn(name, con.text())
         self.assertEqual(self.log_lines()[0]["event"], "start")
+
+    def test_t18_on_axis_4_or_6_is_refused_at_argument_validation(self):
+        for axis in sorted(B.COM2_BLOCKED_AXES):
+            con = ScriptConsole()
+            rc = B.main(["--host", "127.0.0.1", "--port", "5020", "--confirm-bench-only", "--log", self.logpath, "t18",
+                         "--valve-policy", "drop", "--axis", str(axis)], console=con, link_factory=self._never)
+            self.assertEqual(rc, 2, axis)
+            for word in ("R8", "T15-14", "COM2", "hamed"):
+                self.assertIn(word, con.text(), axis)
+            self.assertFalse(os.path.exists(self.logpath), "refused before the log is opened")
 
 
 class TestBenchCommands(Guarded):
@@ -433,6 +444,34 @@ class TestT18(Guarded):
         finally:
             r.close()
 
+    def test_a_move_refused_with_reason_four_says_why(self):
+        """Lead, after the review round: when the old train still runs after an abort (guess_decel_on_abort), the next move
+        of that axis is refused with reason 4. The row must say FAULT_CODE 1 and point the operator at D1100+a and reason 4,
+        so a refusal of the build is not read as a count that came out wrong."""
+        con = ScriptConsole()
+        r = Rig(self.logpath, console=con, plc_kw={"guess_decel_on_abort": True})
+        try:
+            t = B.T18(r.bench)
+            t.s_boot(); t.s_clear(); t.s_arm(); t.s_zero()
+            # A long, slow move with a long ramp, stopped mid-way: the train decelerates for its ramp after the abort.
+            mv, _ = r.bench.cmd_move(0, 2000, 500, 100, wait=False)          # up, inside the Z limits; ramp 5000 ms
+            self.assertTrue(mv is not None and mv.accepted, con.text())
+            r.bench.sleep(1.0)
+            r.bench.cmd_stop(why="test")
+            self.assertTrue(t._clear_and_arm("x"), con.text())
+            zr = r.bench.cmd_zero(0, t.home)
+            self.assertTrue(zr is not None and zr.accepted, con.text())
+            ok = t._move("T18-22", 500, 500, 1667, t.home + 500)
+            self.assertFalse(ok)
+            self.assertEqual(r.plc.guess_reason[0], 4, con.text())
+            rid, matches, note = t.rows[-1]
+            self.assertEqual((rid, matches), ("T18-22", False))
+            self.assertIn("FAULT_CODE 1", note)
+            self.assertIn("read D1100 in GX Works2", note)
+            self.assertIn("4 the channel was still busy from an earlier train", note)
+        finally:
+            r.close()
+
     def test_a_plc_without_the_window_is_reported_as_a_mismatch(self):
         """Against a body that does not refuse (the idealised mock), T18-19 must come out as a mismatch, not a pass."""
         con = ScriptConsole()
@@ -464,6 +503,106 @@ class TestT18(Guarded):
             self.assertEqual(rows, [])
             self.assertEqual(len(r.plc.consumed), n0)
             self.assertIn("بهترین تخمین نیست", con.text())
+        finally:
+            r.close()
+
+
+class TestCom2Axes(Guarded):
+    """Axes 4 and 6 (Z5, Z7; channels Y4, Y6) are never moved: the best-estimate build would write COM2 words that bench
+    rule R8 keeps read-only (decided 2026-11-02, until hamed resolves T15-14 and changes R8). Reading them stays allowed."""
+
+    R8_SPAN = {"D%d" % n for n in range(8410, 8420)} | {"D8438"}
+    MAILBOX = set(range(160, 168)) | set(range(210, 306))                   # MB_OPCODE..MB_SEQ and AX_CMD[0..15]
+
+    def test_the_table_matches_what_the_build_writes(self):
+        """Every word of the R8 span a MOV or DMOV of head_v0.guess.il.txt writes (a DMOV also writes the next word) belongs to an
+        axis of COM2_BLOCKED_AXES, and the words listed there are exactly the destinations of those moves."""
+        rung_axis = re.compile(r"^; B\d+ \[S\d\] axis (\d+) \(")
+        move = re.compile(r"^(D?)MOVP?\s+\S+\s+(D\d+)\s*$")
+        named, covered, axis = {}, {}, None
+        with open(os.path.join(LADDER, "head_v0.guess.il.txt"), encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith(";"):
+                    m = rung_axis.match(line)
+                    axis = int(m.group(1)) if m else (None if line.startswith("; B") or line.startswith("; R") else axis)
+                    continue
+                m = move.match(line)
+                if not m:
+                    continue
+                dest = int(m.group(2)[1:])
+                words = ["D%d" % dest] + (["D%d" % (dest + 1)] if m.group(1) else [])
+                hit = [w for w in words if w in self.R8_SPAN]
+                if hit:
+                    self.assertIsNotNone(axis, "a word of the R8 span written outside an axis rung: %s" % line)
+                    covered.setdefault(axis, set()).update(hit)
+                    if m.group(2) in self.R8_SPAN:
+                        named.setdefault(axis, set()).add(m.group(2))
+        self.assertEqual(set(covered), set(B.COM2_BLOCKED_AXES))
+        for a, (chan, words) in B.COM2_BLOCKED_AXES.items():
+            self.assertEqual(set(words), named.get(a), a)
+        self.assertEqual(covered[4], {"D8412", "D8413", "D8414", "D8418", "D8419"})   # the DMOV to D8413 covers D8414
+        with open(os.path.join(LADDER, "axis_pins.json"), encoding="utf-8") as f:
+            pins = {x["index"]: x for x in json.load(f)["axes"]}
+        for a, (chan, _words) in B.COM2_BLOCKED_AXES.items():
+            self.assertEqual(pins[a]["pul"], chan, a)
+
+    def test_session_moves_on_axes_4_and_6_are_refused_and_reach_no_mailbox_word(self):
+        con = ScriptConsole(["move 4 100 1000 5000", "moveto 4 -200 1000 5000", "move 6 100 1000 5000",
+                             "moveto 6 -200 1000 5000 --outside-window", "axes 4 6", "quit"])
+        r = Rig(self.logpath, console=con)
+        try:
+            r.armed()
+            n0, w0 = len(r.plc.consumed), len(r.plc.write_log)
+            r.bench.session()
+            self.assertEqual(len(r.plc.consumed), n0, "no command may reach the mailbox")
+            touched = [w for w in list(r.plc.write_log)[w0:] if w[1] in self.MAILBOX]
+            self.assertEqual(touched, [], "no mailbox or AX_CMD word may be written")
+            txt = con.text()
+            for word in ("R8", "T15-14", "D8412", "D8438", "COM2", "hamed"):
+                self.assertIn(word, txt)
+            self.assertIn("Z5", txt)
+            self.assertIn("Z7", txt)                                         # reading their status still works
+            refused = [e for e in self.log_lines() if e["event"] == "refused"]
+            self.assertEqual(len(refused), 4)
+        finally:
+            r.close()
+
+    def test_the_axis_check_comes_before_any_read(self):
+        r = Rig(self.logpath)
+        try:
+            r.armed()
+            n_req = len(r.plc.requests_log)
+            for a in sorted(B.COM2_BLOCKED_AXES):
+                for absolute in (False, True):
+                    with self.assertRaises(B.Refused) as cm:
+                        r.bench.cmd_move(a, -200, 1000, 5000, absolute=absolute)
+                    self.assertIn("R8", str(cm.exception))                   # not "MOVE_ABS needs a valid count"
+            self.assertEqual(len(r.plc.requests_log), n_req, "nothing read or written")
+        finally:
+            r.close()
+
+    def test_axis_5_is_still_moved(self):
+        r = Rig(self.logpath)
+        try:
+            r.armed()
+            r.bench.cmd_zero(5, -2100)
+            res, rep = r.bench.cmd_move(5, -200, 1000, 5000)
+            self.assertTrue(res.accepted and rep.done, (res, rep))
+            self.assertEqual(r.plc.axes[5].count, -2300)
+        finally:
+            r.close()
+
+    def test_the_t18_card_refuses_axis_6_before_any_write(self):
+        con = ScriptConsole()
+        r = Rig(self.logpath, console=con)
+        try:
+            n0, w0 = len(r.plc.consumed), len(r.plc.write_log)
+            self.assertEqual(B.T18(r.bench, axis=6).run(), [])
+            self.assertEqual(len(r.plc.consumed), n0)
+            self.assertEqual([w for w in list(r.plc.write_log)[w0:] if w[1] in self.MAILBOX], [])
+            self.assertIn("R8", con.text())
+            self.assertEqual(con.prompts, [], "no step was offered")
         finally:
             r.close()
 

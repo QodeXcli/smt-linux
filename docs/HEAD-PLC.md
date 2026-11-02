@@ -223,9 +223,19 @@ entry before anyone wires it (G7). Full discussion: `docs/HARDWARE-FINDINGS.md` 
 | MC 3E / SLMP | UNKNOWN (GUESS: unlikely) | No evidence. | Q/L/iQ families. The SLMP manual does not list FX3U. |
 | GX Works2 over Ethernet | UNKNOWN | **Conflicting** in two manuals of the same maker. | A separate "MELSOFT connection", frame not documented in what was read. Shares the connection budget. |
 | Vendor-private / "Ethernet BUS" | The silk says "Ethernet BUS" beside "RS485 BUS" and "CAN BUS". It may be the maker's expansion bus, not a server (GUESS). | n/a | n/a |
+| Modbus TCP on port 5000 (one third-party tree, Chuanrenji FX3U-IE V8.8; `docs/HARDWARE-FINDINGS.md` §24) | UNKNOWN. The V8.8 image and pin map are REFUTED as this board's; whether the clone derives from that code is UNKNOWN, leaning no. A hypothesis to test, not a protocol to assume. | **V8.8 only** (SOURCE, DOC), one tree and not PRECEDENT of this board's class: server only, port 5000 (not 502), unit id 1 with any other unit dropped without a reply, Ethernet off until `D7000` bit 15 is set and the board is power-cycled, 8 sockets served one per loop pass, no keep-alive, no authentication, exception replies with a wrong length field, `D n` at holding address 4096 + n. Default IP 192.168.1.88. | n/a (not a Mitsubishi design) |
+| GX Works2 over Ethernet, in the V8.8 tree | UNKNOWN. The role of the listing's USB-A and mini-DIN is UNKNOWN. | **V8.8 only** (SOURCE, a static finding that can miss things): no Ethernet program-write path; the FX programming protocol is on a serial port (`USART1`). | n/a |
 
 Default IP in the clone class is 192.168.1.18, set through D8470/D8471 (PRECEDENT). For this
 board: UNKNOWN.
+
+The default IP in the V8.8 tree is 192.168.1.88 (V8.8 only; UNKNOWN for this board). **It lies
+inside the gantry subnet 192.168.1.0/24**, where 192.168.1.116 is a live controller and
+192.168.1.106 is the machine PC. If the seller, a capture or a probe result suggests that
+default, pull the machine network cable and disable the adapter first, use a direct cable from the
+bench laptop, and give the laptop a static address that is none of .116, .106 and .88.
+`plc_probe`'s `MACHINE_ADDRESSES` refuses the machine's own addresses and does not hold .88,
+because that may be this board's own address (`head-plc/tools/PROBE-README.md`).
 
 ### 4.2 Why Modbus TCP first and MC 1E as the fallback
 
@@ -246,6 +256,24 @@ proven. The reason is connection count (INFERRED from the class manuals):
 - Every candidate protocol offers unauthenticated remote write and (in 1E) remote RUN/STOP.
   **Keep the head NIC isolated permanently**, not only for first contact. Prove that a remote
   RUN does not energise outputs or pulses (test T9).
+- **First contact is reads only, and an unidentified PLC gets no write.** One request at a time on
+  each connection; at most 125 registers per read and 123 per write; no write of any kind (coil
+  or register) is sent by this repo's tools or host to a PLC that has not been identified. Identified
+  means the seller's written manual names the address and the function, or a bench card that is
+  explicitly a write test says so. The GX Works2 program download and device writes that the bench
+  cards use are another path, with the conditions of their own cards (T1 and later); this rule does
+  not license them and they do not satisfy it. A reply with a wrong length field is logged as a possible quirk, not read as a link
+  failure and not as proof of a family. Nothing from the seller, and nothing from the third-party
+  firmware package of `docs/HARDWARE-FINDINGS.md` §24, is installed on the machine PC, flashed,
+  run, or copied from, on any machine; that package's licence is UNKNOWN.
+- **On a clone, block instructions, scan time and output state are measured, not trusted.**
+  Before a ladder relies on a block instruction (block clear, block move, fill, 32-bit move), test
+  it on the board with a distinguishable pattern and in the same instruction order as the real
+  ladder. Measure scan time with a free-running counter in the ladder read between two
+  timestamps, not by trusting a scan-time register. Measure output state at reset, STOP and link
+  loss (questions 11 and 19). These come from reading one third-party tree (`docs/HARDWARE-FINDINGS.md`
+  §24.3, V8.8 only); they are written as rules because they cost little on any clone, related to
+  that code or not.
 - The tool for first contact is `head-plc/tools/plc_probe.py`. Run it only on the bench laptop.
 - Byte layouts: the 3E layout and device codes (D=A8, M=90, X=9C, Y=9D) match the SLMP manual
   (SH-080956ENG), which covers Q/L/iQ-R, not FX3U. Only the request-data bodies of two manual
@@ -476,7 +504,7 @@ pass. No head motor is connected before G0. Fitting to the head needs all of G0 
 
 ---
 
-## 8. Questions for the seller (all 15, English and Chinese)
+## 8. Questions for the seller (all 26, English and Chinese)
 
 Send both languages in one message. Do not accept software that is not from the maker's own
 channel (R4).
@@ -498,6 +526,35 @@ channel (R4).
 | 13 | Which PLC type should be selected in GX Works2, and what are the USB port role (device or host), cable (A-to-A?) and driver? Please do not send any software that is not from the maker's own channel. | GX Works2中应选择哪种PLC型号？USB口是设备口还是主机口？线缆（A对A？）和驱动是什么？请不要提供非厂家官方渠道的软件。 |
 | 14 | The battery footprint is empty. How are programs and D/M registers kept after power-off? What is the program capacity, and which FX3U instructions and devices are not supported? | 板上电池座是空的，程序和D/M寄存器断电后如何保存？程序容量多大？哪些FX3U指令和软元件不支持？ |
 | 15 | What is the pinout of the pre-crimped cables in the bag, and is it normal that the DA OUT and T+1/T+2 terminals are not fitted? What are the warranty and return terms? | 随货附带的预压端子线的接线定义是什么？DA OUT和T+1/T+2端子未焊接是否正常？质保和退换货条款是什么？ |
+| 16 | Is the firmware on this board your own development, or modified from an open-source PLC project or third-party code? If it is based on an existing project, please name the project and its source. Please give the full MCU part number (including package), the firmware version string and the production date. | 这块板子的固件是你们自己开发的，还是基于开源PLC项目或第三方代码修改的？如果基于现有项目，请写明项目名称和来源。请给出MCU的完整型号（含封装）、固件版本字符串和生产日期。 |
+| 17 | Can you provide the firmware source code for this exact board? If not, please at least send the compiled hex or bin file, the project file, and a copy of the factory firmware image, so that we can restore the board if the chip is erased by mistake. Is the chip read-protected (RDP)? Is the firmware encrypted, or bound to the chip serial number, a licence file or a time limit? Which tool and which interface (SWD, or BOOT0 with a serial port) do you use to program it? If we read out or erase the chip, can the board still be restored? | 能否提供这块板子固件的源代码？如果不能提供源代码，至少提供编译好的hex或bin文件、工程文件，以及一份出厂固件的备份镜像，以便芯片被误擦除后可以恢复。芯片是否开启了读保护（RDP）？固件是否加密，或与芯片序列号、授权文件、时间限制绑定？你们用什么工具、哪些接口（SWD，或BOOT0加串口）烧录？如果我们读出或擦除芯片，还能恢复吗？ |
+| 18 | What hardware generates the 16 pulse streams: MCU timers, DMA, an FPGA or CPLD, or a dedicated pulse chip? Are the pulse counting and the stop point done in hardware, or decided in an interrupt routine? Is the frequency operand 16-bit or 32-bit? Is the acceleration and deceleration of each axis done independently in hardware? How many extra pulses are emitted after a stop command? | 16路脉冲具体由什么硬件产生：MCU定时器、DMA、FPGA/CPLD，还是专用脉冲芯片？脉冲个数的计数和停止点由硬件完成，还是在中断程序里判断？频率操作数是16位还是32位？每一路的加减速是否独立由硬件完成？停止指令发出后还会多输出多少个脉冲？ |
+| 19 | On RUN to STOP, are the outputs cleared by software within one scan, or cut by hardware? Is there an "all outputs disabled" function like M8034? Do outputs hold or clear while a program is being downloaded? After a reset or a watchdog reset, for how long are the outputs undriven (floating)? (One open-source firmware we looked at leaves the pins floating for about 2 seconds after every reset.) If the RUN switch is at RUN when power comes on, does the stored program start by itself? | RUN转STOP时，输出是由软件在一个扫描周期内清零，还是由硬件切断？是否有类似M8034的“全部输出禁止”功能？下载程序期间输出是保持还是清零？复位或看门狗复位之后，输出有多长时间处于未驱动（悬空）状态？（我们看过的一份开源固件在每次复位后约有2秒引脚悬空。）如果RUN开关在上电时处于RUN位置，已保存的程序会自动运行吗？ |
+| 20 | When the PLC goes to STOP, which D, M, T and C ranges are cleared and which are kept? Is power-off retention done with FRAM or flash? What circuit or condition triggers the save (for example a power-fail detector), and what is the write endurance? | PLC转入STOP时，哪些D、M、T、C区间会被清零，哪些会保留？断电保持使用FRAM还是闪存？由什么电路或条件触发保存（例如掉电检测），写入寿命是多少？ |
+| 21 | Is Ethernet enabled at the factory, or must a D register be set and the board power-cycled? What are the default IP, port and Modbus unit id, and can the unit id be changed? Is the MAC address unique per board? Is the frame format of Modbus exception replies standard? Can two requests be sent in one TCP segment? Does it close idle or dead connections (keep-alive)? | 以太网在出厂时是否已启用，还是必须设置某个D寄存器并重新上电？默认IP、端口、Modbus站号分别是多少，站号可以修改吗？每块板的MAC地址是否唯一？Modbus异常应答的帧格式是否标准？能否在同一个TCP包里连发两个请求？是否会关闭空闲或已失联的连接（保活）？ |
+| 22 | Is the scan free-running or fixed-period? What is the scan time of an empty program, and can it be read over Ethernet? Are network writes applied only between scans, or can they land in the middle of a scan? Is a write of many registers (up to 123) applied as one block? | 扫描周期是自由运行还是固定周期？空程序的扫描时间是多少，能否通过以太网读出？网络写入只在两个扫描周期之间生效，还是可能落在扫描过程中？一次写入多个寄存器（最多123个）是作为整体生效的吗？ |
+| 23 | Please send the Modbus address table for this exact board: the coil addresses for X0-X57 and Y40-Y75 (octal labels), the D register addresses, the special register (D8000 area) addresses, and whether the special registers can be read over Modbus. | 请提供这块板子的Modbus地址表：X0-X57和Y40-Y75（八进制编号）对应的线圈地址，D寄存器地址，特殊寄存器（D8000区）地址，以及特殊寄存器能否通过Modbus读取。 |
+| 24 | When the firmware meets an instruction it does not support, does it set a program-error flag (such as M8064 or M8065) and stop, or silently skip it? Do ZRST, BMOV, FMOV and DMOV still work correctly on D registers in a program that has earlier used bit-group operands such as K4M or K2Y? What is the maximum program size in steps, and what happens above it? | 遇到不支持的指令时，固件是置位程序错误标志（如M8064、M8065）并停止，还是静默跳过？在同一个程序里先使用过K4M、K2Y这类位组合操作数之后，ZRST、BMOV、FMOV、DMOV对D寄存器是否仍然正确？程序最大步数是多少，超出后会怎样？ |
+| 25 | What do the "48", "30", "16" and "H" in the model name "F3U48-30-16H" stand for? The silk shows X0-X57 and Y40-Y75, while the listing says 44 inputs and 28 outputs. Which is correct? Are Y0-Y37 taken by the 16 pulse and direction signals? | 型号“F3U48-30-16H”中的“48”“30”“16”和“H”分别代表什么？丝印是X0-X57和Y40-Y75，而商品页写的是44入28出，哪一个才是准确的？Y0-Y37是否被16路脉冲和方向信号占用？ |
+| 26 | (Ask only if the answer to question 16 says the firmware is based on "Chuanrenji FX3U-IE" or a similar open-source project.) Please explain your relationship to that project, which version you use, and which parts you modified, especially the pulse output (that open-source project has only two pulse outputs, Y0 and Y1, with a 16-bit PLSY frequency operand capped at 32767 Hz), and where the 16-axis pulse code for this board comes from. | （仅当问题16的回答是基于“传人记（Chuanrenji）FX3U-IE”或类似开源项目时再问。）请说明你们与该项目的关系，使用的是哪个版本，哪些部分做了修改，特别是脉冲输出部分（该开源项目只有Y0、Y1两路脉冲，PLSY的频率操作数为16位，上限32767Hz），以及这块板子的16轴脉冲代码是从哪里来的。 |
+
+**Questions 16 to 26 were added on 2026-11-02**, after a third-party firmware tree was read
+(`docs/HARDWARE-FINDINGS.md` §24). They extend, and do not replace, questions 1 to 15:
+
+- 16 asks for the firmware's origin, the MCU part and the version. 17 asks for the source or a
+  backup image, read protection, binding and the programming interface.
+- 18 extends 4, 6 and 7 (the pulse engine and the stop point). 19 extends 11 (output state at
+  STOP, reset, download and power-up). 20 extends 14 (what STOP clears, retention). 21 extends 12
+  (Ethernet defaults and stack behaviour). 22 asks about scan behaviour and write atomicity. 23
+  asks for the Modbus address table. 24 asks about unsupported instructions, block operations
+  and program size. 25 asks what the model name and the point counts mean.
+- **Send 16 first and wait for the answer. Send 26 only if the answer to 16 names that project or
+  a similar one**, because naming a project early invites a yes to please you. Ask for answers in
+  writing; a spoken answer is not evidence.
+- Questions 16 to 25 are generic. They can also go to the seller of the STM32F4 source project,
+  if buying it is still being considered (`docs/HARDWARE-FINDINGS.md` §24.5). Do not send 26 there.
+- Nothing the seller sends (hex, tool, driver, project file) is installed on the machine PC or
+  flashed. A separate bench laptop only (R4).
 
 ---
 
@@ -564,6 +621,20 @@ clone-dependent parts **CLONE-DEPENDENT**.
    current? Which valve would a purge or blow use on an 8-coil head?
 8. What was paid, can the board be returned and for how long, and did the seller promise a
    manual or supply any software or driver?
+
+**Note, 2026-11-02 (nothing is decided by it).** Reading one third-party firmware tree
+(`docs/HARDWARE-FINDINGS.md` §24, V8.8 only) adds to item 7 and decides nothing. In that tree
+outputs are held across a program download and across loss of Ethernet (static reading, INFERRED),
+are cleared by a RUN-to-STOP switch and by a brown-out save, and are unconfigured for about 2 s
+after every reset, which is INFERRED to mean floating. So the answer to the hold-or-drop question
+of item 7 is also a property of what this board does, which only the seller's answers (questions
+11 and 19) and the bench tests can show. Item 7 stays **open and the owner's**. Two
+other things stay open and are not decided here: whether to read the chip's identification code
+and read-protection byte over a debug probe (a separate decision, with its own docs-first entry
+before it is done, `docs/HARDWARE-FINDINGS.md` §24.4), and whether to buy the STM32F4 source
+project (its pre-payment questions remain the gate, §24.5). The hold-or-drop decision, the stop
+and E-stop arrangement for the head, and the blocking-or-queued decision of
+`docs/SAFETY-RESIDUALS.md` (2026-11-01, outstanding decisions 1 to 3) are unchanged.
 
 ### 9.4 Residuals (restated, not softened)
 

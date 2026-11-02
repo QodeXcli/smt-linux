@@ -120,3 +120,15 @@ Every digit group (KnM, KnX, KnY) in the program starts at a multiple of 8 (octa
 - Which X and Y points exist on the board that was bought, and what they are wired to: UNKNOWN.
 - The pulse instruction family, its ramp unit, its busy flag and its count readback: UNKNOWN (module B).
 - Nothing here has been run on hardware.
+
+## 7. Family note on `Y40-Y47` (V8.8 only; a note, no row above changed)
+
+- `Y40-Y47` stay exactly as written in section 5 and in `head_v0.il.txt`. They are the numbers printed on this clone's own terminal silk,
+  and the ladder uses them for that reason, not because of any firmware.
+- Whether a write to those points reaches a pin on the clone is UNKNOWN until a bench write is observed (gate G3, bench T3 and T11).
+- In one third-party firmware tree (Chuanrenji FX3U-IE, version V8.8; any tie to the clone is UNKNOWN, leaning no) the output refresh
+  drives pins for Y0 to Y17 (octal) only, the lines for Y20 onward are commented out, and the pin macros stop at Y17
+  (`users/PLC_IO.C:269-311`, `users/PLC_IO.h:176-192`; SOURCE, re-opened). No Y40 to Y47 text appears in that tree's C and H files
+  (a search; SOURCE). So "Y40 to Y47 have no pin" is true of V8.8 only and must not be written as a fact about the clone.
+- The same tree filters X0 to X13 as active-high and X14 to X24 as active-low (`users/PLC_IO.C:226-248`; SOURCE, V8.8 only). The
+  polarity of this board's inputs is UNKNOWN until bench card T1B. See `LADDER-README.md` section 10 for the interpreter hazards.

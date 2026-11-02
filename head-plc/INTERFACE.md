@@ -123,6 +123,8 @@ Request sizes stay within the MC 1E cap of 32 words per command (PRECEDENT: the 
 | MAILBOX_SEQ: D167 | 1 | SEQ alone, after the payload response (step 4). |
 | AX_CMD_Z1_Z5: D210-D239 | 30 | Example: five axes in one request. Never split one axis across two requests. |
 
+**No snapshot of the whole image.** The contract image, D100 to D399, is 300 words. It cannot be read in one frame on any stack with a 125-word cap (Modbus allows 125 registers per read, Modbus Application Protocol V1.1b3 section 6.3; MC 1E allows 32), so there is no single snapshot of it. The coherence unit is the read group above, one frame each. A host never treats two groups as read in the same scan, and never combines a value from one group with a value from another as if they were taken together. The check word and the SEQ-last rule already assume this; the note makes it explicit so that nobody later adds a "read the whole map" call and trusts it. Whether even one group is a scan-consistent snapshot is UNKNOWN (section 9, "Scan time and request servicing").
+
 ## 3. Bits and codes (stable numbers)
 
 ### STATE bits (D104)
@@ -481,6 +483,30 @@ The contract fixes the interface to the per-axis driver and nothing about how it
 | A4 | A 16-bit add wraps modulo 65536 without error. |
 | A5 | A write confirmed by its response is visible to the ladder no later than the next scan, and writes of one connection are applied in the order they were confirmed. |
 | A6 | At least three simultaneous host connections are served (main, stop door, link worker). |
+
+**Status for this board, unchanged: A1 to A6 are all UNKNOWN until the bench proves them. None is flipped to confirmed by anything below.**
+
+### 10.1 Family evidence from one third-party tree (V8.8 only; a note, not a rule change)
+
+On 2026-11-02 a third-party open firmware tree for a different board (the Chuanrenji FX3U-IE family, version V8.8: STM32F103, 21 inputs, 16 outputs, two pulse channels) was read, read-only. It is a reference for what ONE FX3U-style interpreter does. Nothing was run, flashed or sent to any device. Its image and pin map are REFUTED as this board's firmware (`docs/HARDWARE-FINDINGS.md` section 24); whether the clone is a derivative of the same code is UNKNOWN, leaning no. So every row below holds for that tree only and says nothing about the clone. Paths are inside the tree's `FX3U-IE-V8.8/` folder (third-party, not in this repo; cited by path:line and paraphrased, never copied). Tags: SOURCE (line re-read), INFERRED (reasoned from the lines, not run).
+
+| Id | What the V8.8 tree shows (V8.8 only) | Tag |
+|---|---|---|
+| A1 | Holding register 4096 + n is the array element the interpreter uses for D n (D200 sits at element 0x1000 + 200), and a read copies elements out directly (`users/PLC_CONF.H:652-653`, `MOD/modbus_slave.c:832-836`, `users/PLC_Dialogue.h:97`). | SOURCE |
+| A2 | MOV, DMOV, ADD, SUB, INC, word logic, compare contacts and the V and Z index registers exist (`users/ladder.c:1678-1697`, `2690`, `2786`, `2914-2922`, `3394-3402`, `4423-4456`, `745`, `795-803`). A 32-bit store is a native 32-bit write at the D address, so the low word lands first. | SOURCE for the instructions; INFERRED for the word order (little-endian MCU, `users/PLC_Dialogue.h:143`) |
+| A3 | The first-scan relay M8002 is ON for the first scan after power-up and again for the first scan after every STOP to RUN, because the stop path clears its "has scanned" flag (`users/ladder.c:6213`, `6339-6343`, `6557-6558`). | SOURCE |
+| A4 | A 16-bit ADD forms the sum in a 32-bit temporary and the D destination takes the low 16 bits, with no overflow handling in those lines (`users/ladder.c:2918`, `933`). | SOURCE (the wrap itself was not run) |
+| A5 | The main loop runs one scan, then one socket's frame, then the next pass (`users/main.c:190-272`). So a Modbus request is likely served between scans and not inside one. | INFERRED (static order of calls; interrupt handlers that write other regions were not excluded; **FC16 atomicity with respect to the scan is INFERRED, never proven**) |
+| A6 | Eight W5500 sockets are each opened as a listener on one port and serviced one per loop pass (`Ethernet/W5500/types.h:6`, `Ethernet/Internet/tcp_demo.c:115-156`). No keep-alive is armed (`users/main.c:159-160`, commented out). | SOURCE for the loop; INFERRED for how many clients the chip really accepts |
+
+### 10.2 If the clone clears low D registers on STOP (hypothesis; no rule changes)
+
+In the V8.8 tree a STOP clears D0 to D199 and D601 to D7999 and M0 to M511, once on entry for the switch and on every pass while the program is soft-stopped, and leaves D200 to D600 in RAM (`users/PLC_Other.C:298-325`, `users/PLC_Dialogue.h:73-98`, `users/ladder.c:6570-6597`; SOURCE, V8.8 only). Nothing says the clone does this. If it does, then:
+
+- STATUS (D100-D123), CONFIG (D144-D158) and MAILBOX (D160-D167) all read zero after any STOP, and a host write into them while the program is soft-stopped is erased on the next pass. A zero `IF_MAGIC` already makes the host refuse to go on (H1).
+- The host therefore treats an **all-zero STATUS, a `BOOT_COUNT` change or a check-word mismatch as "config lost"**, and writes CONFIG again, then ARMs, in the order H11 already gives. It never pre-loads CONFIG while the PLC is stopped and never claims a "last known state" across a STOP. H9 (restart detection) and H11 (reset) already cover restart and re-arm; this adds no rule and changes no word, offset, code or the layout id 0x0195.
+- `BOOT_COUNT_LATCHED` (D200 in head_v0) is written by an `INC` on the first-scan relay. On a family where that relay pulses on every STOP to RUN (A3 above), the word counts **run-starts**, not power-ups. That matches the contract's own text, where a STOP-to-RUN is a boot (section 5.3). It also means the word is only useful as a restart signal, never as a power-cycle count, and it may fall back to 1 after a power loss if D200 is not retained (retention across power loss needs FRAM and a power-fail save in that tree, `users/PLC_CONF.H:22`, `MOD/bsp_timer.c:287-323`; UNKNOWN on the clone).
+- The head_v0 private words D400 to D599 sit inside the range that tree keeps across STOP (D200-D600), and its private M devices (all at or below M499) sit inside the range it wipes. This is noted for the bench only; head_v0 is not changed.
 
 ## 11. Residuals (restated, not softened) and change rules
 

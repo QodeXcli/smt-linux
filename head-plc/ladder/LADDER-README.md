@@ -14,7 +14,13 @@ person, no external device monitoring, no guard interlock, no controller-side tr
 courtesy duplicate of a host check, on counts that can be wrong), an uncertified controller with opaque firmware, and a stop
 accepted by this PLC says nothing about the other controllers (a stop must reach all of them, over separate links).
 
-Tags: CONFIRMED (with source), INFERRED, GUESS, UNKNOWN, PROPOSAL, CLONE-DEPENDENT.
+**Hazards of one known interpreter (V8.8 only; a note, section 10).** One third-party firmware tree (Chuanrenji FX3U-IE, version
+V8.8, outside this repository, read-only) was read on 2026-11-02. Whether the clone has any tie to it is UNKNOWN (leaning no). If it
+had one, `head_v0.il.txt` is **not for the V8.8 family until an opcode sweep and block-operation bench tests pass** on the actual
+board. That is INFERRED from a static read of that tree. Nothing was compiled or run, and `head_v0.il.txt` was not changed because of it.
+
+Tags: CONFIRMED (with source), INFERRED, GUESS, UNKNOWN, PROPOSAL, CLONE-DEPENDENT. Section 10 also uses SOURCE: a line of the third-party
+tree that was re-opened and read, cited as path:line and paraphrased.
 
 ## 1. Files
 
@@ -114,6 +120,11 @@ and step counts are from the author's knowledge of the FX3U, and every one is CL
 | `K` and `H` constants | 16 and 32 bit, `K-1`, `HA5A5`, `HFF00` | UNVERIFIED how GX Works2 or the clone treats `K-1` in a 16-bit `MOV` |
 | `DPLSY`, `DDRVI` | module B only, never in `head_v0.il.txt` | UNVERIFIED, names only, see section 7 |
 
+**Family warning (V8.8 only).** In the one known interpreter, `BMOV` and `ZRST` on `D` registers change behaviour after a `K#M`, `K#Y` or `K#X`
+digit-group operand has run, and an instruction the interpreter lacks is skipped without a visible flag (section 10). Every row above stays
+UNVERIFIED for the clone. `head_v0.il.txt` is **not for the V8.8 family until an opcode sweep and block-operation bench tests pass**. The
+effect on `head_v0.il.txt` is INFERRED from a static read; nothing was run.
+
 ## 5. Scan order and why
 
 Per scan, in file order (INTERFACE section 4.4):
@@ -192,3 +203,78 @@ python3 -I head-plc/ladder/check_il_parity.py --draw FILE  # redraw the ladder t
 python3 -I -m unittest discover -s head-plc/ladder -p 'test_*.py' -v
 python3 -I head-plc/ladder/gen_axis_blocks.py              # refuses while axis_pins.json is null (exit 2)
 ```
+
+## 10. Hazards of one known interpreter (V8.8 only)
+
+Status: a NOTE, not a rule change. Source: one third-party tree (Chuanrenji FX3U-IE, version V8.8). It is outside this repository,
+read-only, and cited here as path:line under its `users/` and `MOD/` folders, paraphrased. Whether the clone runs anything of that
+lineage is UNKNOWN (leaning no). Every effect on `head_v0.il.txt` below is INFERRED from a static read. Nothing was compiled or run, and
+`head_v0.il.txt`, the ladder drawing and `DEVICES.md` rows were not changed for any of it. This section states no program-size cap.
+
+### 10.1 Sticky bit-group flags
+
+- **Mechanism (SOURCE, V8.8 only).** The interpreter keeps three 8-bit globals, `Flag_bit` (starts at 0xFF), `Transfer_bit` and
+  `Transfer_bit1` (`users/ladder.c:68`). Reading a `K#M`, `K#Y` or `K#X` operand sets `Flag_bit` to 0 (`ladder.c:688`, `734-741`) and
+  `Transfer_bit1` to 1 (`ladder.c:1022-1025`); writing such a target sets `Transfer_bit` to 1 (`ladder.c:828-836`).
+- **Nothing clears them (SOURCE, V8.8 only).** The only assignments to `Transfer_bit` and `Transfer_bit1` are the sets above. `Flag_bit` goes
+  back to 0xFF only in a few compare-type instructions (`ladder.c:2435-2646`, for example `ZCP` and `TCMP`) and in `MEAN` (`ladder.c:2895`).
+- **Effect on `ZRST` (SOURCE for the branch, INFERRED for the consequence).** `ZRST` clears the range as bits when `Flag_bit` is 0 and as
+  16-bit words otherwise (`ladder.c:1718-1734`, the test at 1725). After any digit-group operand has run, a `ZRST` on `D` registers may clear
+  the wrong thing.
+- **Effect on `BMOV` (SOURCE for the stride, INFERRED for the consequence).** `BMOV` advances source and target by 16 address units per
+  element when the corresponding flag is set and by 2 otherwise (`ladder.c:2324-2349`, the test at 2336-2347). After a digit-group operand
+  has run, a `BMOV` between `D` registers may read or write cells other than the ones named.
+- **Effect on `head_v0.il.txt` (INFERRED from a static read; nothing run).** The ladder uses digit groups from line 73 on
+  (`MOV K0 K2Y40`, `MOV K2Y40 D621`, then `K4M..` moves in rung R0011 every scan). Whichever of lines 73 and 78 runs on the first scan runs
+  before `BMOV D140 D420 K28` and `BMOV D210 D500 K96` (lines 92-93, rung R0010, every scan), and every `ZRST` on `D` registers after
+  line 78 (for example `ZRST D650 D665`, line 2032). On this interpreter those copies and clears would not do what the text says.
+  On the first scan after power-up the first-scan `ZRST` lines 28-54 come before any digit group. After a STOP to RUN they would not, because
+  nothing in that tree clears the flags (INFERRED).
+- **The bench kit has the same pattern (INFERRED).** `programs/P2_input_echo.il.txt` reads `K4X0`, `K4X20`, `K4X40` and `K2X0` every scan
+  and later runs `ZRST D3 D6` (rung R0006). On this interpreter that clear would act on bits, and the change counters read in card T1B
+  (T1B-18) would not be cleared. Not changed here.
+
+### 10.2 An unsupported opcode is skipped, without a visible flag
+
+- SOURCE (V8.8 only): the opcode switch ends in a default branch that calls the error routine and moves on by exactly **one** word
+  (`ladder.c:6169`). The line in that routine that would set the error relay is commented out (`ladder.c:148`), so no `M8065` is set.
+  The routine writes the error id and the step into `D8067`, `D8068` and `D8069` once, while `D8068` is still 0, and clears `D8012`
+  (`ladder.c:146-153`).
+- INFERRED: the operand words of the skipped instruction are then read as if they were opcodes, so one missing instruction can derail
+  everything after it. The program keeps running.
+- Which instructions of `head_v0.il.txt` that interpreter implements was not checked here (UNKNOWN). The sweep in 10.5 settles it on the
+  actual board.
+
+### 10.3 Retention classes per range
+
+Same source as `INTERFACE.md` section 10.2 (SOURCE, V8.8 only: `users/PLC_Other.C:298-325`, `users/PLC_Dialogue.h:73-98`,
+`users/ladder.c:6570-6597`). A STOP clears `D0-D199`, `D601-D7999` and `M0-M511` and leaves `D200-D600` and `M512-M1535` in RAM. Power-loss
+retention in that tree needs FRAM and a power-fail save (`users/PLC_CONF.H:22`, `MOD/bsp_timer.c:287-323`; UNKNOWN for the clone).
+The first-scan relay `M8002` pulses again on every STOP to RUN (`users/ladder.c:6213`, `6339-6343`, `6557-6558`; SOURCE). For
+`head_v0.il.txt`: the first-scan rungs already zero `M0-M499` and `D400-D1199`, so the private words are re-initialised on every run-start. If the clone behaved like that tree,
+the published words below `D200` would read zero after a STOP; the host rules in `INTERFACE.md` section 10.2 already cover that.
+
+### 10.4 Input polarity and output refresh
+
+- SOURCE (V8.8 only): `X0` to `X13` (octal) are filtered as active when the pin reads high, `X14` to `X24` as active when it reads low
+  (`users/PLC_IO.C:226-248`). The polarity of this board's inputs is UNKNOWN until bench card T1B. The raw image of `X0-X7` is published
+  and never interpreted by this ladder, so nothing here depends on it.
+- SOURCE (V8.8 only): the output refresh drives pins for `Y0` to `Y17` (octal) only, the lines for `Y20` onward are commented out
+  (`users/PLC_IO.C:269-311`, `users/PLC_IO.h:176-192`), and no `Y40` to `Y47` text appears in that tree's C and H files (a search). That
+  is true of V8.8 only and is not a fact about the clone: see `DEVICES.md` section 7.
+
+### 10.5 The rule that does not depend on any match
+
+Do not trust any block operation on the clone, whether or not it belongs to a known family, until it has been tried on the actual board.
+Use the real instruction order, not an isolated rung:
+
+1. Put distinctive patterns in the source and neighbouring cells (a different value in every word, including words just outside the range).
+2. Run a digit-group operand first (a `MOV` with `K2Y40` as target, one with `K4M` as source, one with `K2X0` as source), then the block
+   operation, in the same order as `head_v0.il.txt` does.
+3. Read back every cell of the range and the cells on both sides of it, after the first scan and again after STOP to RUN.
+4. Do this for `ZRST`, `BMOV`, `FMOV` and `DMOV`.
+5. Add an opcode sweep: one rung per instruction family that `head_v0.il.txt` uses, each setting a marker word only if it executes, with a
+   value that proves the result. An instruction that is skipped silently shows up as a marker that never appears.
+
+Until that passes, a result from a block operation on the clone is not evidence. The bench kit's own programs P2 and P3 do not settle it:
+P2 has the digit-group pattern (10.1) and P3 clears words with no digit group before it.

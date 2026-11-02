@@ -19,8 +19,15 @@ V8.8, outside this repository, read-only) was read on 2026-11-02. Whether the cl
 had one, `head_v0.il.txt` is **not for the V8.8 family until an opcode sweep and block-operation bench tests pass** on the actual
 board. That is INFERRED from a static read of that tree. Nothing was compiled or run, and `head_v0.il.txt` was not changed because of it.
 
+**The maker's documents of 2026-11-02 (DOC and CHAT; section 11).** A 117-page F3U manual, the factory board diagram and channel register table, and five
+lines of seller chat arrived. They are paper evidence: nothing was run, no instruction became verified, and no gate passes. They add hazards a ladder
+must respect (the limit flags are program bits, ZRN and PLSV have traps, `M8029` is one shared flag), a ramp register that is a time in ms (the options are in
+`INTERFACE.md` section 7.1 and none is chosen), and rule R7 (no cyclic writes to retentive registers), which `head_v0.il.txt` breaks today. The record is
+`docs/HARDWARE-FINDINGS.md` section 25. `head_v0.il.txt` is not changed by any of it.
+
 Tags: CONFIRMED (with source), INFERRED, GUESS, UNKNOWN, PROPOSAL, CLONE-DEPENDENT. Section 10 also uses SOURCE: a line of the third-party
-tree that was re-opened and read, cited as path:line and paraphrased.
+tree that was re-opened and read, cited as path:line and paraphrased. Section 11 uses DOC (a manufacturer-supplied document or factory image that the owner
+states applies to his unit; one scope note, `docs/HARDWARE-FINDINGS.md` section 25.1) and CHAT (a one-line seller answer in a chat). Nothing is tagged MEASURED.
 
 ## 1. Files
 
@@ -29,19 +36,23 @@ tree that was re-opened and read, cited as path:line and paraphrased.
 | `head_v0.il.txt` | Module A (supervisor) as instruction list: 477 rungs holding 2351 instructions, then one `END` line (not a rung, not counted in the 477; 2352 lines once comments are stripped). About 7300 steps (INFERRED from the FX-series step formula 1 + 2 per 16-bit operand, 1 + 4 per 32-bit operand; the clone's program memory is UNKNOWN). One instruction per line, a comment per rung, the module B insertion point (before `END`), header statements. | PROPOSAL. Standard instructions only. Not compiled. Hand-maintained: see section 8. |
 | `head_v0.ladder.txt` | ASCII ladder of the same logic, ending with `|--[END]|`. Axes 0 and 1 are drawn, axes 2 to 15 are listed as repeat ranges. | Redrawn from the IL by `check_il_parity.py --draw`; a test proves the shipped file is that output. |
 | `DEVICES.md` | Every D, M, T, X, Y device used. The Z home inputs `X0-X7` are placeholders. | PROPOSAL. A check proves every device the IL uses is listed. |
-| `axis_pins.json` | 16 axes, every PUL, DIR, polarity and busy flag, the instruction family, the start timeout and the ramp unit. ALL NULL. | UNKNOWN. Nothing in the repository knows these. |
+| `axis_pins.json` | 16 axes, every PUL, DIR, polarity and busy flag, the instruction family, the start timeout and the ramp unit. PUL, DIR and busy flag are FILLED (2026-11-02) from the maker's factory channel table; family, start timeout, ramp unit, every DIR polarity and every ramp register are null. | Pins DOC (the axis-to-header assignment is a PROPOSAL, the busy flags of Y10 to Y17 INFERRED at the +0 position); nothing MEASURED. The null bench facts are UNKNOWN, so the generator still refuses (the refusal lists exactly family, start timeout and the 16 polarities). |
 | `gen_axis_blocks.py` | Generator for module B (the clone-dependent motion blocks). REFUSES to emit while anything is null. | Tested against a Python pulse-engine stand-in only. |
 | `check_il_parity.py` | Python model of the IL subset used, scenario suite, differential run against `host/mock_plc.py`, mutation self-test, ladder redraw. | Runs here. Proves the text against the model, not the clone. |
 | `test_gen_axis_blocks.py` | Unit tests for the generator and for module B spliced into module A. | Runs here. |
 
-Module B is BLOCKED on the seller's manual: pulse instruction family, header pinout, polarity, busy flags, ramp unit and count
-readback are all UNKNOWN. Until it exists, `M46` (motion body present) stays OFF and module A refuses every MOVE_ABS and MOVE_REL
+Module B is BLOCKED on the bench: the pulse instruction family, DIR polarity, start timeout, ramp unit and count readback are
+UNKNOWN (PUL, DIR and busy flags now come from the maker's factory table, DOC; the physical pin order and level of the headers
+are still UNKNOWN). Until it exists, `M46` (motion body present) stays OFF and module A refuses every MOVE_ABS and MOVE_REL
 with RANGE on the first named axis. That is deliberate: a body that cannot move must not pretend to.
 
 ## 2. How to enter it into GX Works2
 
 The clone's own programming software is UNKNOWN (the seller may supply something else, or GX Works2 may not accept the board).
-The mnemonics are FX3U names, so the steps below assume GX Works2 with project type FX3U. This has not been tried.
+The mnemonics are FX3U names, so the steps below assume GX Works2 with project type FX3U. This has not been tried. The maker's manual's own example
+connects over serial USB with CPU type FX3U/FX3UC (DOC, p.74); that is where bench card T1 starts, not a proven type for this board. **Never set a keyword,
+and never use a write option that asks for one (rule R6):** the strongest kinds are released only by a full memory clear. Never change the address, socket or
+serial words from GX Works2 or any tool except as the owner at the bench (rule R8).
 
 1. New project, series FXCPU, type FX3U, language Ladder. Open the instruction-list view.
 2. `;` starts an annotation in `head_v0.il.txt` and is not part of the program. Strip comments and blank lines:
@@ -102,6 +113,12 @@ A table of contents of an FX3U manual mirror was fetched on 2026-11-01. It gave 
 instruction pages did not load, so nothing below rests on it. Every row is UNVERIFIED: operand order, D-prefix forms, flags, ranges
 and step counts are from the author's knowledge of the FX3U, and every one is CLONE-DEPENDENT (the clone is a copy, not the original).
 
+**Added 2026-11-02.** The maker's manual (DOC) lists the pulse and positioning instructions by name and, for some, by operand: PLSY (p.21), PLSR, PLSV (pp.58 to
+60), DRVI and DRVA (pp.51 to 54), ZRN (pp.43 to 47), DSZR, DVIT, with the 32-bit forms shown only as a `DPLSY` example (p.34) and `DDRVI` (p.51). **PLSY and PLSR operands
+are not described** (the manual defers to the original FX3U manual), and the footnotes name `Y0` to `Y7` only as pulse outputs, so whether any of them accepts `Y10` to
+`Y17` is not documented and is bench card T16. The manual defines these instructions by its own Chinese labels, so no standard FX3U meaning is assumed (HARDWARE-FINDINGS
+25.6). The status of every row below stays UNVERIFIED on the clone.
+
 | Instruction | Use here | Status |
 |---|---|---|
 | `LD LDI AND ANI OR ORI ANB ORB OUT SET RST` | contacts, coils, latches | standard FX instructions, INFERRED present on any Mitsubishi-compatible clone; UNVERIFIED on this one |
@@ -118,7 +135,8 @@ and step counts are from the author's knowledge of the FX3U, and every one is CL
 | `OUT T200 K6554` | timer coil with a setpoint: heartbeat age timer. 6554 x 10 ms = 65540 ms, just above the 65535 ms at which `HOST_HB_AGE_MS` saturates, so the timer never stops short of the saturation point. 10 ms is the unit of the FX3U class T200-T245 | UNVERIFIED on the clone; unit, range and whether a timer coil takes a `K` setpoint in this form are UNKNOWN. A different unit scales every watchdog time; a lower range makes the age saturate early |
 | `END` | last instruction of the program, once | FX3U name; GX Works2 refuses to convert a program without it. The checker requires it as the last instruction and counts it as no rung |
 | `K` and `H` constants | 16 and 32 bit, `K-1`, `HA5A5`, `HFF00` | UNVERIFIED how GX Works2 or the clone treats `K-1` in a 16-bit `MOV` |
-| `DPLSY`, `DDRVI` | module B only, never in `head_v0.il.txt` | UNVERIFIED, names only, see section 7 |
+| `DPLSY`, `DDRVI` | module B only, never in `head_v0.il.txt` | UNVERIFIED. Names and a `DDRVI` operand list are in the maker's manual (DOC); PLSY's operands are not; neither is documented above `Y7`. See sections 7 and 11 |
+| `DRVA`, `PLSV`, `ZRN`, `DSZR`, `DVIT` | not emitted by the generator and not in any file here | UNVERIFIED. Documented by name and operands (DOC) with the hazards of section 11. Any ladder draft that uses them is a draft that is never compiled here |
 
 **Family warning (V8.8 only).** In the one known interpreter, `BMOV` and `ZRST` on `D` registers change behaviour after a `K#M`, `K#Y` or `K#X`
 digit-group operand has run, and an instruction the interpreter lacks is skipped without a visible flag (section 10). Every row above stays
@@ -172,15 +190,23 @@ and when two axes would share an output, a pin is one of the valve outputs `Y40-
 regmap or the splice source is refused, and so is any `--out` that already exists (the file is created exclusively, so the IL, the
 drawn ladder and `DEVICES.md` cannot be overwritten by a slip in the command line). To splice into a copy of the IL: `--splice-into head_v0.il.txt --out NEW.il.txt`.
 
-- `PLSY` is a FIXED-RATE TEST BODY. ACCEL is not honoured. That deviates from INTERFACE section 7, and is for bench measurement only.
+- `PLSY` is a FIXED-RATE TEST BODY. ACCEL is not honoured. That deviates from INTERFACE section 7, and is for bench measurement only. Its operands are not described in the
+  maker's manual (DOC), so the generated operand order is still the author's knowledge of the FX3U, UNVERIFIED.
+- The direction output of a channel is Y(n+0o20) for pulse Yn (DOC, the factory diagram). The manual's own examples ("Y0 direction Y2") are for 4- and 8-channel models and
+  are never copied into this ladder. Which axis sits on which header is the owner's wiring decision (a PROPOSAL in `axis_pins.json`).
 - `DRVI` is emitted only when the table says the ramp register takes pulses/s^2. No unit conversion exists, so a clone whose
-  ramp is in milliseconds gets a refusal, not a guess. DDRVI drives DIR itself with the FX3U convention (ON = positive), so
+  ramp is in milliseconds gets a refusal, not a guess. **This clone's ramp registers are times in milliseconds** (DOC: `D8348` acceleration and `D8349` deceleration for
+  `Y0`, in ms, one cell each), so `ramp_reg_unit` stays null and the generator keeps refusing DRVI. That refusal is the de facto rejection of the ms ramp. Four ways to
+  go on (convert in the ladder, reject, one fixed ramp, change the contract) are written in `INTERFACE.md` section 7.1; **none is chosen, and the choice waits for the
+  bench (T5, T15, T7)**. Never put `D8348` into `ramp_reg` and call it a pulses/s^2 register. DDRVI drives DIR itself with the FX3U convention (ON = positive), so
   `dir_positive_on` must be true.
 - Known limits, also printed in the generated header: a move that finishes in less than one scan may never show its busy flag
   and is then reported as a pulse-engine fault by the start timeout; DIR is set one scan before the first pulse and whether that
   is enough setup time for the drive is UNKNOWN; how a stop ends the pulse train is the clone's behaviour (UNKNOWN).
-- Real busy flags are likely `M8xxx` specials. `check_il_parity.py` allows only `M8000` and `M8002`, so its special-device rule must
-  be relaxed deliberately (and the new specials modelled) before the spliced text is checked again.
+- The busy flags now in `axis_pins.json` are `M8xxx` specials from the factory table (DOC, not monotonic: `M8340` ... `M8290`).
+  `check_il_parity.py` allows only `M8000` and `M8002` and wants device numbers linear in the axis index, so both rules must be
+  relaxed deliberately (and the specials modelled) before a text spliced from the shipped pins is checked again. The model runs in
+  `test_gen_axis_blocks.py` keep using invented flags (`M600+a`) for that reason.
 
 ## 8. Provenance
 
@@ -201,10 +227,13 @@ python3 -I head-plc/ladder/check_il_parity.py              # static checks, scen
 python3 -I head-plc/ladder/check_il_parity.py --selftest   # 17 mutations of the IL text, each must be caught
 python3 -I head-plc/ladder/check_il_parity.py --draw FILE  # redraw the ladder text
 python3 -I -m unittest discover -s head-plc/ladder -p 'test_*.py' -v
-python3 -I head-plc/ladder/gen_axis_blocks.py              # refuses while axis_pins.json is null (exit 2)
+python3 -I head-plc/ladder/gen_axis_blocks.py              # refuses while a required value in axis_pins.json is null (exit 2)
 ```
 
 ## 10. Hazards of one known interpreter (V8.8 only)
+
+**Read section 11 first for this unit.** What the maker's documents say about this board is in section 11 (DOC). This section stays V8.8 only, and where the two disagree for
+this unit the DOC value is the working assumption, untested.
 
 Status: a NOTE, not a rule change. Source: one third-party tree (Chuanrenji FX3U-IE, version V8.8). It is outside this repository,
 read-only, and cited here as path:line under its `users/` and `MOD/` folders, paraphrased. Whether the clone runs anything of that
@@ -278,3 +307,59 @@ Use the real instruction order, not an isolated rung:
 
 Until that passes, a result from a block operation on the clone is not evidence. The bench kit's own programs P2 and P3 do not settle it:
 P2 has the digit-group pattern (10.1) and P3 clears words with no digit group before it.
+
+## 11. What the maker's documents say a ladder must respect (DOC and CHAT, 2026-11-02)
+
+Status: paper evidence only. **Nothing here was compiled, run, measured or sent, no instruction on this board is verified by it, and no gate passes.** Source:
+`docs/HARDWARE-FINDINGS.md` sections 25.3, 25.4 and 25.7, which carry the page numbers of the manual and are not copied here. Device layout is in `DEVICES.md` section 8.
+`head_v0.il.txt` and `head_v0.ladder.txt` are not changed by this section; a ladder that would use any of it is a draft that this repository never compiles.
+
+### 11.1 Limit flags are program bits
+
+The forward and reverse limit flags of a channel (offsets +3 and +4 of its block) are M bits. The manual never says that a physical input feeds them, and no file in this
+repository wires one. **Expected, and to be confirmed at bench T16: an input reaches a flag only through a rung that copies it.** So any ladder that wants a limit
+stop must copy the sensor into the flag itself, every scan, from an input whose polarity is known (T1B). Three consequences, all DOC:
+
+- the stop is a **deceleration** (immediate only for PLSV without ramps) and sets `M8329`, so a travel limit that is hit at speed is overrun by the deceleration distance;
+- `M8029` is not named for it, and that it stays off is INFERRED, so completion logic must not rely on `M8029`;
+- a copy rung is an interlock inside an uncertified device with opaque firmware. **It is not a travel limit,** and no controller or drive enforces one on any axis of this
+  machine. The Z limit words of the contract stay a host-side duplicate.
+
+### 11.2 Completion, abort and BUSY
+
+- `M8029` is one instruction end flag shared by all channels. A contact switched OFF in the middle of a move gives a decelerated stop and `M8029` does **not** operate; a
+  ladder that waits on `M8029` never sees an abort. Use the per-channel BUSY flag (offset +0) with a timeout.
+- While a channel's BUSY is ON, no positioning instruction naming that output can start, even with its contact OFF; the instruction cannot be started again until the
+  deceleration is over. After a PLSV frequency of zero, wait for BUSY OFF and then one more scan.
+- Operand changes during a move are ignored until the next drive. An edit made in RUN that changes the ON state of a positioning block decelerates that axis to a stop:
+  no in-RUN edit while an axis moves.
+- The output buffer: ordinary Y results reach the pins at the end of the scan, and the manual does not say whether pulse outputs bypass it, so the latency of a stop
+  through the scan is UNKNOWN (T8).
+
+### 11.3 PLSV
+
+PLSV has a signed frequency and no pulse count. **Never change the sign of the frequency while pulsing.** To reverse, set the frequency to zero, wait until the axis has
+stopped, then change the sign. **BUSY going OFF does not mean the axis has stopped:** the pulses stop and BUSY goes OFF while the motor may still be turning. With `M8338`
+OFF a frequency change takes effect with no ramp. `M8338` is one flag for all channels, so clearing it for one axis clears it for all. The manual's own wording for a sign
+change under way includes damage to the machinery. A counted move (`MOVE_ABS`, `MOVE_REL`) needs an instruction that takes a pulse count, so PLSV is not the body for it (PROPOSAL).
+
+### 11.4 ZRN and DOG
+
+ZRN stops from creep speed **without deceleration**, so the creep speed must be low and the stop point moves with the creep and
+return speeds. Only `X0`, `X1`, `X4` and `X5` are fast DOG inputs; a DOG on any other input is handled in the scan, so the DOG must stay ON long enough for the axis to slow
+to creep speed and the result depends on the scan time. DSZR cases 3 and 4 run onto or start on a limit switch as part of normal homing, which a Z or R axis would meet by
+design. The ZRN mode digit and the offset register are not documented for `Y10` to `Y17`, so no ZRN offset is used on them, and `HOME` stays RESERVED (gate G8).
+
+### 11.5 Retention and the ladder (rule R7)
+
+`head_v0.il.txt` writes the published words and many private words during every scan, and the first-scan rungs rewrite `M0` to `M499` and `D400` to `D1199` at every run start.
+The maker's documents call `D200` to `D7999` retentive Flash and give no write timing or endurance, so this is an **open conflict with rule R7** (`DEVICES.md` section 8.3 has
+the table). It is recorded and not fixed: the fix waits for bench T17, which names the volatile ranges. The bench programs P0, P2, P3 and P6 count into D cells every scan, so
+they run bounded only. No soak starts on a real board before T17.
+
+### 11.6 What this section does not do
+
+It does not verify an instruction, does not choose a ramp conversion, does not fill `family`, `start_timeout_ms`, any `dir_positive_on` or any `ramp_reg`, and does not claim
+a safety function. The standing residuals are unchanged: single-channel E-stop that needs a person, no external device monitoring, no guard interlock, no enforced travel
+limit, `UnverifiedRotationFeedback` active, Y1/Y2 racking undetected, the vendor boards acknowledge nothing, Z height is a belief, the head leg of every software stop reaches
+no device, and the PLC is an uncertified device with opaque firmware and unauthenticated Ethernet.

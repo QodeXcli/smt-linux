@@ -5,7 +5,9 @@ The program is NOT compiled in GX Works2 and NOT run on any PLC or clone. Only `
 the IL (it checks that every device the IL uses is listed here). CLONE-DEPENDENT: every device number and device class below
 is an FX3U-style assumption (UNKNOWN for the clone until the seller's manual or the bench says otherwise).
 
-Tags: CONFIRMED (with source), INFERRED, GUESS, UNKNOWN, PROPOSAL, PRECEDENT (another clone family's manual).
+Tags: CONFIRMED (with source), INFERRED, GUESS, UNKNOWN, PROPOSAL, PRECEDENT (another clone family's manual). Added 2026-11-02: DOC
+(a manufacturer-supplied document or factory image that the owner states applies to his unit; scope note recorded once in
+`docs/HARDWARE-FINDINGS.md` section 25.1) and CHAT (a one-line seller answer in a chat). Neither is MEASURED, and nothing here is.
 
 Output state: what the Y points do at STOP, power-up, CPU or watchdog fault and Ethernet loss is UNKNOWN for the clone
 (gate G3, bench T3). The valve policy in the ladder (HOLD or DROP) can NOT override a hardware default. This ladder is not a
@@ -111,8 +113,8 @@ Every digit group (KnM, KnX, KnY) in the program starts at a multiple of 8 (octa
 | Device | Use | State |
 |---|---|---|
 | `X0-X7` | Z home inputs Z1-Z8, mirrored to `M64-M71` and `D123` | PLACEHOLDER. Sensor wiring is UNKNOWN, so which X point feeds which Z axis is a GUESS. Edit the lines tagged `;@ZHOME` in `head_v0.il.txt` (and nothing else) when the wiring is known. Type and polarity UNKNOWN; the raw image is published and never interpreted. |
-| `Y40-Y47` | vacuum valves bit 0-7 of `VALVE_CMD` | PROPOSAL. The ladder writes `K2Y40` from the VALVE_CMD master on every scan except the first. Sink or source, relay or transistor, and the state at STOP, power-up and fault are UNKNOWN (gates G3, bench T3, T4). |
-| PUL, DIR of 16 axes | module B | NOT ASSIGNED. All null in `axis_pins.json`. They must not collide with `Y40-Y47`; the generator refuses a collision. |
+| `Y40-Y47` | vacuum valves bit 0-7 of `VALVE_CMD` | PROPOSAL. The ladder writes `K2Y40` from the VALVE_CMD master on every scan except the first. Sink or source, relay or transistor, and the state at STOP, power-up and fault were UNKNOWN. The maker's documents now say the general outputs are NPN open collector, "24V 3A" (DOC; CHAT says NPN), with the valve coil between +24 V and the output; that is a document claim to confirm at bench T3 and T11, and the state at STOP, power-up and fault stays UNKNOWN (gates G3, bench T3, T4). See section 8.6. |
+| PUL, DIR of 16 axes | module B | PROPOSAL (2026-11-02), from the maker's factory diagram: pulse `Y0-Y7` and `Y10-Y17`, direction `Y20-Y27` and `Y30-Y37` (pulse Yn with direction Y(n+0o20); pairing DOC, which axis sits on which header is a wiring decision of the owner). Busy flags are the `+0` pulse output monitor of each channel block, `M8340` ... `M8290` (DOC; `Y10-Y17` INFERRED). Not MEASURED, and still unusable while family, start timeout and DIR polarity are null in `axis_pins.json`. They must not collide with `Y40-Y47`; the generator refuses a collision. |
 
 ## 6. What this table does not know
 
@@ -120,6 +122,7 @@ Every digit group (KnM, KnX, KnY) in the program starts at a multiple of 8 (octa
 - Which X and Y points exist on the board that was bought, and what they are wired to: UNKNOWN.
 - The pulse instruction family, its ramp unit, its busy flag and its count readback: UNKNOWN (module B).
 - Nothing here has been run on hardware.
+- The maker's documents of 2026-11-02 answer some of this on paper (section 8) and leave the rest UNKNOWN: the pin order and level of the pulse headers, the output state at STOP, power-up and fault, which ranges are retentive in practice, and whether an X input feeds a limit flag.
 
 ## 7. Family note on `Y40-Y47` (V8.8 only; a note, no row above changed)
 
@@ -132,3 +135,97 @@ Every digit group (KnM, KnX, KnY) in the program starts at a multiple of 8 (octa
   (a search; SOURCE). So "Y40 to Y47 have no pin" is true of V8.8 only and must not be written as a fact about the clone.
 - The same tree filters X0 to X13 as active-high and X14 to X24 as active-low (`users/PLC_IO.C:226-248`; SOURCE, V8.8 only). The
   polarity of this board's inputs is UNKNOWN until bench card T1B. See `LADDER-README.md` section 10 for the interpreter hazards.
+
+## 8. The maker's documents (DOC, 2026-11-02): channel blocks, shared devices, retention classes, DOG inputs
+
+Paper evidence only. Nothing in this section was measured, connected, powered or sent, no row passes a gate, and every DOC row is an expected value
+for a bench test to confirm or refute. The record, with page numbers, the one scope note about the model name and the disagreements between the
+manual and the factory, is `docs/HARDWARE-FINDINGS.md` section 25 (channel table 25.2, block layout 25.3, disagreements 25.4, hazards 25.7, I/O 25.9,
+retention 25.10). **That section is not copied here.** None of the devices in 8.1 and 8.2 is used by `head_v0.il.txt` (module A); module B would use some
+of them, and `check_il_parity.py` checks only the devices the IL uses. Its special-device rule allows `M8000` and `M8002` only.
+Section 8.3 is the opposite case: it lists the words `head_v0.il.txt` **does** write, set against the retention classes.
+
+### 8.1 Channel blocks (what module B would touch)
+
+- Each of the 16 pulse channels has a block of ten flags (`M`) and ten registers (`D`) at a base that is read from the factory table. **The bases are not
+  monotonic** (for example `Y3` is `M8370`, `Y4` is `M8410`, `Y14` to `Y17` are `M8260` to `M8290`), so a block address is never computed from the channel
+  number. The table in use is `axis_pins.json`; the full list is HARDWARE-FINDINGS 25.2.
+- Offsets inside a block (DOC for `Y0` to `Y7`, **INFERRED** for `Y10` to `Y17`, where the factory sent no layout and the same layout is assumed):
+
+| Offset | Flag (M) | Register (D) | Used by module B |
+|---|---|---|---|
+| +0 | pulse output monitor (BUSY/READY) | current value, 32 bit (+0 and +1) | the flag is `busy_flag` in `axis_pins.json`; the current value is a candidate for the count readback (UNKNOWN, bench T5) |
+| +2 | origin return direction | base speed | not used (HOME is RESERVED) |
+| +3, +4 | forward limit, reverse limit | maximum speed (+3, +4) | the limit flags are program bits (8.4); not used |
+| +5 to +7 | near-point, zero-point and interrupt logic inverts | creep speed (+5), origin return speed (+6, +7) | not used |
+| +8 | positioning instruction driving | acceleration time, ms | the time register is NOT a pulses/s^2 register (`INTERFACE.md` section 7.1) |
+| +9 | pulse stop command (a label only, no description) | deceleration time, ms | same; a swapped +8 and +9 pair is a bench check (T15) |
+
+- The D side of the Y4 block (`D8410` to `D8419`) is also where the manual puts the COM2 serial registers. DOC against DOC, no basis chosen: no RS or RS2
+  instruction and no COM2 setting is used until a bench read shows what those words hold (rule R8).
+- A second collision of the same kind: the manual's COM2 communication-error latch `M8438` and error code `D8438` (pp.86, 107) sit at the `+8` offset of the
+  Y6 block (`M8430` to `M8439`, `D8430` to `D8439`), where the factory table puts the positioning-instruction-driving flag and the acceleration-time register.
+  DOC against DOC, no basis chosen. The Y6 busy flag `M8430` (`+0`) is not affected, so `axis_pins.json` is unaffected; a ladder that later writes the Y6
+  ramp word would be writing a word the manual calls the COM2 error code, which is why no ramp register is filled. T15 reads `M8438`, `D8438` and `D8439`
+  read-only.
+
+### 8.2 Devices shared by all channels
+
+| Device | What it is (DOC) | Consequence |
+|---|---|---|
+| `M8029` | instruction end flag, **one flag for all channels**; it does not operate when a contact is switched OFF mid-move | never the completion signal of a 16-axis body; use the per-channel BUSY flag and a timeout |
+| `M8329` | instruction abnormal end flag | the error signal of a limit stop (that `M8029` stays off is INFERRED) |
+| `M8338` | acceleration and deceleration on or off, **one flag for all channels**; OFF means a frequency change takes effect with no ramp | a ladder that clears it for one axis clears it for all |
+| `M8336`, `D8336`-`D8337` | interrupt input designation valid, and the designation | DVIT only; named for `Y0`; not used on `Y10` to `Y17` |
+| `D8158`-`D8159` | ZRN origin-return mode select (digits for at most 8 channels, INFERRED) | no mode digit is documented for `Y10` to `Y17` |
+| `D8300`-`D8307` | ZRN origin offset, one per channel `Y0` to `Y7` | no offset register is documented for `Y10` to `Y17` |
+| `D8460.n`, `D8461.n` | change target position, change pulse frequency during a run, bit n for `Y0` to `Y7`; labels only | undescribed by the manual; not used |
+
+No rung writes a special device of `D8000` and up, or an `R` register. The whole network configuration block `R30100` to `R30156` (address, option words, local ports, peer addresses and ports) and the serial words `D8120` and `D8400` are
+changed only by the owner at the bench (rule R8).
+
+### 8.3 Retention classes against what the ladder and the host write (rule R7)
+
+The documents say Flash with no battery, `D200` to `D7999` and `R0` to `R32767` retentive, `D0` to `D199` and `M0` to `M499` "supports retention"
+(ambiguous), and give **no write timing and no endurance** (DOC, HARDWARE-FINDINGS 25.10). Rule R7 (`docs/HEAD-PLC.md` 6.1): no cyclic write to a retentive
+register until bench T17 names the volatile ranges. Against that rule, as the kit stands (nothing here is changed by this note):
+
+| Words | Class (DOC) | Who writes them and how often | R7 |
+|---|---|---|---|
+| `D100`-`D123`, `D128`-`D135` | `D0`-`D199`, ambiguous | the ladder, every scan (`D100` changes every scan) | **open conflict** |
+| `D140` HOST_HB | `D0`-`D199`, ambiguous | the host link worker, every 100 ms | **open conflict** |
+| `D141`, `D144`-`D167` | `D0`-`D199`, ambiguous | the host, on events (stop, config, command) | not cyclic; confirm at T17 |
+| `D200` BOOT_COUNT_LATCHED | `D200`-`D7999`, retentive | the ladder, on the first scan of each run | confirm that it is written at boot only |
+| `D210`-`D305` AX_CMD | retentive | the host, once per command | not cyclic |
+| `D306`-`D369` AX_STATUS | retentive | the ladder, every scan | **open conflict** |
+| `D400`-`D999` private masters, samples and scalars (for example `D420`-`D447`, `D500`-`D595`, `D600`-`D623`, `D730`) | retentive | the ladder, during every scan | **open conflict** |
+| `M0`-`M499` | ambiguous | the ladder, bits change as the logic runs | unknown whether a bit write reaches Flash; T17 |
+| bench programs P0, P2, P3, P6 | `D0`-`D199` and some `D500`, `D1100` | counters and copies every scan, or every second | bounded runs only; see `bench/programs/INDEX.md` |
+
+This is recorded, not fixed: `head_v0.il.txt` is not edited, no word moves, and the layout id 0x0195 (405) is unchanged. The fix (move the words, slow them,
+or find a volatile range) waits for T17. Until then no soak and no long run starts on a real board.
+
+### 8.4 Limit flags are program bits
+
+The forward and reverse limit flags of a channel (`+3`, `+4`, for example `M8343` and `M8344` for `Y0`) are M bits. The manual never says that a physical input
+feeds them (DOC), and nothing in this repository assigns an X input to any of them. **Expected, to be confirmed at bench T16: an input reaches the flag only through
+a rung that copies it.** A module B that wants a limit stop must copy the sensor into the flag itself, and then the stop is a **deceleration** and sets `M8329`.
+That is an interlock inside an uncertified device, not a travel limit. No controller or drive enforces a limit on any axis, and the soft limits live only in the
+host.
+
+### 8.5 Home sensors and the DOG inputs
+
+For ZRN the near-point (DOG) input is fast only on `X0`, `X1`, `X4` and `X5` (DOC, generic manual statement; the mapping on this board is not given). A DOG on any
+other input is handled in the scan, so the stop point depends on the scan time and the DOG must stay ON long enough for the axis to slow to creep speed. The
+placeholder Z home inputs `X0` to `X7` of section 5 therefore fall in both groups: `X0`, `X1`, `X4`, `X5` are the fast ones and `X2`, `X3`, `X6`, `X7` are
+scan dependent. Which sensor feeds which axis stays the owner's wiring decision (GUESS in section 5), and ZRN stops from creep speed without deceleration.
+
+### 8.6 General outputs and inputs (DOC, CHAT)
+
+- Outputs `Y40` to `Y75` (silk; the factory diagram shows `Y40` to `Y77`): NPN open collector, "24V 3A" (DOC; CHAT: NPN), the valve coil wired between +24 V and
+  the output. A sinking output pulls the load low when ON. Whether 3 A is per point, per group or in total, the protection, and the state at STOP, power-up,
+  fault and power loss are not stated (UNKNOWN; CHAT "same as Mitsubishi" names no state and is an expected value for T3 to confirm or refute).
+- Inputs `X0` to `X57`: NPN, one common terminal (DOC; CHAT: NPN). Which common level makes an input read ON, the threshold and the filter time are not stated, so
+  no sensor is wired from the diagram and the polarity stays UNKNOWN until T1B.
+- Pulse and direction outputs are differential, on four-pin plugs labelled `DIR+ DIR- PUL- PUL+`, "do not connect 24 V" (DOC). The physical pin order and the level
+  are UNKNOWN until bench T4 with a meter and no driver.

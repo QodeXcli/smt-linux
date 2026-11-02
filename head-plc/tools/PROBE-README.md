@@ -6,8 +6,10 @@ written by the tool's author. No PLC and no GX Works2 existed where it was writt
 the clone's real behaviour are marked CLONE-DEPENDENT in the source.
 
 Purpose: find out which Ethernet protocol the board speaks, before anything else is built on it. It records
-what came back (hex), the latency and the connection behaviour. Nobody has those facts today. Evidence
-background: `docs/HEAD-PLC.md`. Stdlib only. Written for Python 3.8 or newer, but it was only ever run on Python 3.13. Run with `python3 -I`.
+what came back (hex), the latency and the connection behaviour. Nobody has those facts from the board today. Since 2026-11-02 there are paper facts
+(DOC and CHAT: the maker's manual, diagram and chat lines, `docs/HARDWARE-FINDINGS.md` section 25) and they change the order of first contact, see
+"The documented default address" below; they are not measurements. Evidence
+background: `docs/HEAD-PLC.md` (section 10 for first contact). Stdlib only. Written for Python 3.8 or newer, but it was only ever run on Python 3.13. Run with `python3 -I`.
 
 ## Read-only is an intention, not a guarantee
 
@@ -26,13 +28,18 @@ background: `docs/HEAD-PLC.md`. Stdlib only. Written for Python 3.8 or newer, bu
   The list is `MACHINE_ADDRESSES` in the source; add an address there when one is recorded.
 - The laptop's machine-facing NIC must be disabled while the probe runs (see the bench card T9). A refused address is
   a safety net for a typo, not a substitute for that.
+- **Two TCP sockets (5556 and 5551) and two UDP sockets (5558 and 5559) are open by default on this board, with the programming-port protocol and a search and
+  direct-connect mode, and no authentication is described** (DOC, `docs/HARDWARE-FINDINGS.md` section 25.8). What those sockets permit (program transfer, device
+  writes, remote RUN and STOP) is not stated, and the factory diagram claims program download through any communication port. So a "read" frame sent to them is not
+  known to be harmless. The tool's allow-list stops it from building a write; it cannot know what the board does with a foreign read. See the next sections.
 
 ## Before you run it
 
 1. A separate laptop, not the machine PC. Nothing from the seller is installed on it.
 2. Every output wire, motor, driver, valve coil and sensor is disconnected from the PLC.
 3. The laptop is cabled straight to the PLC on its own NIC. No router, no machine network.
-4. You know the board's IP address and have set the laptop NIC to the same subnet. The tool does not find IPs.
+4. You know the board's IP address and have set the laptop NIC to the same subnet. The tool does not find IPs. The maker's documents give the factory default
+   `192.168.0.150/24` (DOC, unproven on this unit); see "The documented default address" below for how to set the laptop.
 5. Note the RUN/STOP switch position (`--note "switch=STOP"`). Results may differ between the two.
 
 ## First contact order
@@ -46,21 +53,56 @@ tested to build. The bench card for this order is card TI in `bench/BENCH-FA.md`
    `-flash` in the file name), the 48-pin chip next to the RJ45, the SOIC-16
    parts by the headers, one output part, the back of the board, and the date or revision line near the axis arrows, with a
    ruler. The marking on the big chip decides whether any firmware family from outside is even possible.
-2. **Seller answers, in writing.** Questions 16 to 26 (`docs/HEAD-PLC.md` section 8). Send 16 first. A spoken answer is not evidence.
+2. **Seller answers, in writing.** Questions 16 to 26 (`docs/HEAD-PLC.md` section 8) and the follow-ups 27 to 39 (section 8.2; 27, 32 and 36 first). A spoken answer is not
+   evidence, and neither is a one-line chat reply that names no value (the 2026-11-02 chat is CHAT, not measurement).
 3. **Passive observation at first power.** Board alone on the bench supply (Part C), laptop on a direct cable, this tool NOT
    running. Watch the link and activity LEDs, wait at least 10 s and capture only. The laptop's own operating system still sends
-   background packets (ARP and others). That is not this tool, but note it.
+   background packets (ARP and others). That is not this tool, but note it. Then, still without this tool: the laptop's ARP table, a ping (the manual does not say
+   whether the board answers), and **bare TCP connects with no data** (the laptop's own connect test, closed at once) to the two documented open ports 5556 and 5551 and, as a
+   control, to 502 and 5000. A closed 502 is expected: Modbus TCP exists only as a socket mode that must be switched on first. No UDP of any kind. Nothing is sent after a connect.
+   Record accept, refuse or time out, and whether the peer closes. A silent board is a result, not a conclusion (the address may have been changed, or the manual may not
+   describe this unit).
 4. **GX Works2 connection test (conditional).** Only after the seller has stated in writing what the mini-DIN port is and its
    pinout, with the right cable, on the bench laptop only. The connection test only: no read of the program, no download, no
-   remote RUN or STOP. Record the PLC type name GX shows.
-5. **`discover`, unchanged.** It sends frames only to an open port that is 502, 5551 or 6551 (or one you name with `--ports`).
-   If only 5000 is open, nothing is sent to it: the scan makes one connect and closes it, so an open 5000 is scan-only. Do not
-   add `--ports 5000` for this board: `discover` would send it MC frames and units 0 and 255 (PROPOSAL, not a measured hazard).
+   remote RUN or STOP. Record the PLC type name GX shows (the manual's own example uses FX3U/FX3UC, p.74, DOC and unproven). **Never set a keyword** (rule R6) and never change
+   an address, socket or serial word from GX or from any tool (rule R8); watch only whether a connect asks for a keyword.
+5. **`discover` is NOT run against this board for now (changed 2026-11-02).** It sends frames only to an open port that is 502, 5551 or 6551 (or one you name with `--ports`),
+   and 5551 is now a documented default-open programming-port socket whose reply to a foreign frame is not stated: 15 read probes (Modbus, MC 1E, MC 3E) would go to it. Until a
+   later code stage makes 5551, 5556, 5558 and 5559 connect-only (`docs/HEAD-PLC.md` 10.5), **do not run `discover` or `udp-discover` against this board, and do not pass 5551, 5556,
+   5558 or 5559 through `--ports`**. This is a procedure rule only; the tool is not changed by it. The rest of this step is how `discover` behaves, for a board that is not this one or
+   for later: if only 5000 is open, nothing is sent to it (one connect, then close, so an open 5000 is scan-only). Do not add `--ports 5000`: `discover` would send it MC frames and
+   units 0 and 255 (PROPOSAL, not a measured hazard).
 6. **`identify --family crj` (conditional, NOT BUILT).** Only if a trigger holds. See "Planned mode" below.
 
-## The family default address 192.168.1.88 is inside the gantry subnet
+## The documented default address 192.168.0.150 is inside the ZMC subnet (DOC, 2026-11-02)
 
-A note for the case where the seller, a capture or a probe result suggests that the board uses the default address of one
+What the maker's manual says (paraphrased, with the full table in `docs/HARDWARE-FINDINGS.md` section 25.8; nothing here was seen on the board): the address words are
+`R30100` to `R30105`, with factory defaults that decode to IP `192.168.0.150`, mask `255.255.255.0` and router `192.168.0.1`; there is no instruction to set the address, and
+when a new value takes effect is not stated. There are 8 sockets (the same IP and the same port count as one connection, which is ambiguous for several connections from one
+laptop); sockets 4 and 5 are open TCP on ports 5556 and 5551 with the programming-port protocol, sockets 6 and 7 are open UDP on 5558 and 5559, sockets 0 to 3 are closed.
+Modbus TCP exists only as a socket mode and **its port is not stated**. No authentication is described, and `Y` and the special registers are writable over Modbus. Frames are
+served once per scan, so latency follows the scan time.
+
+- **192.168.0.150 lies inside the ZMC subnet 192.168.0.0/24**, where the ZMC is `192.168.0.11` and the machine PC has an address. Pull the machine network cable and also disable the
+  adapter. Use a direct cable from the bench laptop to the board, no router, no default gateway on the laptop. Give the laptop a static address on `192.168.0.0/24` that is none of
+  `.11`, `.106` and `.150`. (The board's own address could have been changed, so `.150` is a starting assumption, not a fact.)
+- `MACHINE_ADDRESSES` refuses the machine's own addresses today. It deliberately does **not** hold 192.168.0.150, because that is this board's documented own address. The existing
+  modes do not warn about it, so apply this note by hand.
+- **Read-only first, laptop alone.** The first contact is lights, ARP, ping and bare TCP connects (First contact order, step 3). No frame, no UDP, no probe mode. Any frame to any
+  port is a later, separate decision, taken docs-first, once what the open sockets permit is known (question 37).
+- **Why not `discover`.** It would send 15 read probes to the open 5551. `udp-discover` sends the same 15 as datagrams to its candidate ports, 5551 among them, and 5558 and 5559 are
+  documented open in a search and direct-connect mode. None of those replies is documented. `latency` and `connections` send frames too, so they are used only against a port that
+  the owner has first made a Modbus TCP port, never against 5551, 5556, 5558 or 5559. Whether `connections` counts as one connection or several when they come from one address to one
+  port is an open question and is itself a bench result.
+- **Never set a keyword** (rule R6): the strongest kinds are released only by a full memory clear, which removes the program and may remove the network settings (not stated). The
+  factory's fixed super-password string is deliberately written nowhere in this repository. **Never change the address, socket or serial words** from this tool or any software (rule R8):
+  that is the owner's act at the bench, in GX Works2, on the board alone.
+- **V8.8 is a different lineage.** The next section's address and port (192.168.1.88, port 5000) belong to one third-party firmware tree and stay labelled V8.8 only. For this unit
+  the working assumption is the DOC address above, untested. Do not mix the two.
+
+## The family default address 192.168.1.88 is inside the gantry subnet (V8.8 only)
+
+**Since 2026-11-02 the working assumption for this unit is the documented address above, not this one.** A note for the case where the seller, a capture or a probe result suggests that the board uses the default address of one
 third-party firmware family (the Chuanrenji FX3U-IE tree, version V8.8: 192.168.1.88, mask 255.255.255.0, gateway 192.168.1.1;
 SOURCE for that tree only, `FX3U-IE-V8.8/Ethernet/W5500/w5500_conf.c:31-33`; UNKNOWN for this board). Paths here are inside the
 third-party tree (not in this repo), cited by path:line and paraphrased.
@@ -98,6 +140,9 @@ summary is printed before the files are saved.
 
 A fifth mode, `identify --family crj`, is specified under "Planned mode" below. **It is NOT BUILT.** The four modes above are all
 there is today.
+
+**For this board, only after the owner has enabled a Modbus TCP port:** `discover` and `udp-discover` are not run against it at all for now (see above), and `latency` and
+`connections` go only to that port. Until then the tool is not used on the board, and first contact is the laptop's own connect test.
 
 Frame names for `--frame` are the probe names in the JSON (for example `modbus-fc03-d0-u1`,
 `mc1e-bin-word-d0-trailer`, `mc3e-bin-word-d0`). Use one that was `valid_reply` in discover.
@@ -236,7 +281,9 @@ to prove only read opcodes exist. All mock reply layouts are the author's model.
 ## Limits
 
 No evidence from the real board exists yet. This tool will not tell you the pulse engine, the output state at
-STOP or power-up, or the retention. It is one step of gate G5 and nothing more. It is not a safety function.
+STOP or power-up, or the retention (the maker's documents leave those open too, and a chat line "same as Mitsubishi" is a claim, not a result). It is one step of gate G5
+and nothing more. It is not a safety function: the standing residuals are unchanged (single-channel E-stop that needs a person, no external device monitoring, no guard
+interlock, no enforced travel limit), and the PLC is an uncertified device with opaque firmware and unauthenticated Ethernet.
 
 ## Quick start in Persian (شروع سریع)
 
@@ -249,10 +296,10 @@ STOP or power-up, or the retention. It is one step of gate G5 and nothing more. 
 از ارزان‌ترین گام شروع کنید. هر گام می‌تواند کار را زودتر تمام کند. هیچ گامی برد را به ماشین وصل نمی‌کند. کارت میز این ترتیب، کارت TI در `bench/BENCH-FA.md` است.
 
 1. عکس ماکرو با برق خاموش. یک چراغ قوه جدا را خیلی کم‌زاویه کنار چیپ بزرگ نگه دارید (مثل PH-04). فلش گوشی فقط تلاش دوم است، اگر نوشته خوانا نشد، و اسم فایل باید `-flash` داشته باشد. از چیپ 48 پایه کنار RJ45، قطعه‌های SOIC-16 کنار هدرها، یک قطعه خروجی، پشت برد و خط تاریخ و نسخه کنار فلش‌های محور عکس بگیرید و خط‌کش کنارش بگذارید. نوشته روی چیپ بزرگ تعیین می‌کند که اصلاً خانواده‌ای از بیرون ممکن است یا نه.
-2. پاسخ کتبی فروشنده به سؤال‌های 16 تا 26 (`docs/HEAD-PLC.md` بخش 8). اول فقط سؤال 16 را بفرستید. پاسخ شفاهی مدرک نیست.
-3. اولین برق و فقط تماشا. برد تنها روی منبع رومیزی (Part C) و لپ‌تاپ با کابل مستقیم. این ابزار را اجرا نکنید. چراغ‌های link و activity را ببینید، حداقل 10 ثانیه صبر کنید و فقط بسته‌ها را ضبط کنید. سیستم‌عامل لپ‌تاپ خودش چند بسته پس‌زمینه می‌فرستد. این کار ابزار ما نیست، ولی یادداشتش کنید.
-4. تست اتصال GX Works2 (مشروط). فقط وقتی فروشنده کتبی نقش پورت mini-DIN و پین‌های آن را گفته و کابل درست دارید. فقط روی لپ‌تاپ میز و فقط «Connection Test». بدون خواندن برنامه، بدون دانلود، بدون RUN و STOP از راه دور. نام نوع PLC را که GX نشان می‌دهد یادداشت کنید.
-5. `discover` بدون تغییر. فقط به پورت باز 502 یا 5551 یا 6551 بسته می‌فرستد. اگر فقط 5000 باز باشد، ابزار فقط یک بار وصل می‌شود و می‌بندد و چیزی نمی‌فرستد. گزینه `--ports 5000` را برای این برد ننویسید.
+2. پاسخ کتبی فروشنده به سؤال‌های 16 تا 26 (`docs/HEAD-PLC.md` بخش 8) و سؤال‌های پیگیری 27 تا 39 (بخش 8.2؛ اول 27 و 32 و 36). پاسخ شفاهی مدرک نیست. یک جمله کوتاه در چت که هیچ مقداری نمی‌گوید هم مدرک نیست. چت روز 2 نوامبر 2026 فقط «CHAT» است، نه اندازه‌گیری.
+3. اولین برق و فقط تماشا. برد تنها روی منبع رومیزی (Part C) و لپ‌تاپ با کابل مستقیم. این ابزار را اجرا نکنید. چراغ‌های link و activity را ببینید، حداقل 10 ثانیه صبر کنید و فقط بسته‌ها را ضبط کنید. سیستم‌عامل لپ‌تاپ خودش چند بسته پس‌زمینه می‌فرستد. این کار ابزار ما نیست، ولی یادداشتش کنید. بعد از آن، باز هم بدون این ابزار: جدول ARP لپ‌تاپ را ببینید، یک بار ping بزنید (دفترچه نمی‌گوید برد جواب می‌دهد یا نه)، و با ابزار اتصال خود سیستم‌عامل فقط یک «اتصال خالی TCP» بدون هیچ داده‌ای به پورت‌های 5556 و 5551 بزنید و فوراً ببندید. برای مقایسه همین کار را با پورت‌های 502 و 5000 هم بکنید. بسته بودن 502 انتظار می‌رود، چون Modbus TCP فقط یک حالت سوکت است که باید اول روشن شود. هیچ بسته UDP نفرستید. بعد از اتصال چیزی نفرستید. بنویسید که اتصال پذیرفته شد، رد شد یا زمان تمام شد، و اینکه برد خودش اتصال را بست یا نه. برد ساکت یک نتیجه است، نه یک حکم: شاید آدرس عوض شده باشد، یا دفترچه مال این برد نباشد.
+4. تست اتصال GX Works2 (مشروط). فقط وقتی فروشنده کتبی نقش پورت mini-DIN و پین‌های آن را گفته و کابل درست دارید. فقط روی لپ‌تاپ میز و فقط «Connection Test». بدون خواندن برنامه، بدون دانلود، بدون RUN و STOP از راه دور. نام نوع PLC را که GX نشان می‌دهد یادداشت کنید. مثال خود دفترچه نوع FX3U/FX3UC را می‌گوید (صفحه 74، DOC و ثابت‌نشده). هرگز کلمه عبور (keyword) نگذارید و هرگز آدرس یا تنظیم سوکت و سریال را از GX یا از هیچ ابزاری عوض نکنید. فقط ببینید آیا هنگام اتصال کلمه عبور می‌خواهد یا نه.
+5. `discover` فعلاً برای این برد اجرا نمی‌شود (تغییر 2 نوامبر 2026). این دستور به پورت باز 502 یا 5551 یا 6551 بسته می‌فرستد. پورت 5551 حالا طبق مستندات یک سوکت باز با پروتکل پورت برنامه‌نویسی است و جواب آن به بسته بیگانه معلوم نیست. 15 بسته خواندن به آن می‌رسید. تا وقتی مرحله بعدی کد این پورت‌ها را «فقط اتصال» نکرده است، دستورهای `discover` و `udp-discover` را برای این برد اجرا نکنید و پورت‌های 5551 و 5556 و 5558 و 5559 را با `--ports` ندهید. این فقط یک قاعده روش کار است و ابزار تغییر نکرده است. توضیح بقیه این گام درباره بردی است که این برد نیست، یا درباره بعد: اگر فقط 5000 باز باشد، ابزار فقط یک بار وصل می‌شود و می‌بندد و چیزی نمی‌فرستد. گزینه `--ports 5000` را ننویسید.
 6. `identify --family crj` (مشروط و هنوز ساخته نشده). فقط وقتی یکی از این‌ها برقرار است: پورت 5000 باز است، فروشنده نام Chuanrenji یا Modbus روی 5000 را کتبی گفته، یا چیپ STM32F103 است. تا ابزار ساخته نشده، این گام را «انجام نشد، ابزار ساخته نشده» بنویسید.
 
 ### پیش از شروع
@@ -260,7 +307,7 @@ STOP or power-up, or the retention. It is one step of gate G5 and nothing more. 
 1. یک لپ‌تاپ جداگانه بردارید. از کامپیوتر خود ماشین استفاده نکنید.
 2. همه سیم‌های خروجی PLC را جدا کنید. موتورها، درایورها، سیم‌پیچ شیرها و سنسورها هم باید جدا باشند.
 3. لپ‌تاپ را با یک کابل شبکه مستقیم به PLC وصل کنید. روتر و شبکه ماشین نباید در مسیر باشد.
-4. آدرس IP برد را از فروشنده بپرسید. این ابزار آدرس را پیدا نمی‌کند.
+4. آدرس IP برد را از فروشنده بپرسید. این ابزار آدرس را پیدا نمی‌کند. آدرس پیش‌فرض کارخانه طبق مستندات 192.168.0.150 است (DOC، روی این برد ثابت‌نشده).
 5. آدرس IP لپ‌تاپ را دستی در همان زیرشبکه برد تنظیم کنید.
 6. Python 3 باید نصب باشد. چیز دیگری لازم نیست.
 7. وضعیت کلید RUN و STOP را یادداشت کنید و با گزینه `--note` در log بنویسید.
@@ -272,7 +319,7 @@ STOP or power-up, or the retention. It is one step of gate G5 and nothing more. 
 پیش از اجرا کارت شبکه‌ای را که به شبکه ماشین وصل است غیرفعال کنید.
 روی Windows به جای `python3` بنویسید `py -3`.
 
-1. پیدا کردن پروتکل:
+1. پیدا کردن پروتکل (برای برد جدید با آدرس 192.168.0.150 فعلاً اجرا نکنید، توضیح در بخش بعد):
    `python3 -I plc_probe.py discover --host 192.168.77.18 --confirm-all-disconnected`
 2. اندازه‌گیری سرعت پاسخ، با پورت و فریمی که در مرحله اول پاسخ معتبر داد:
    `python3 -I plc_probe.py latency --host 192.168.77.18 --port 502 --frame modbus-fc03-d0-u1 --confirm-all-disconnected`
@@ -292,9 +339,25 @@ STOP or power-up, or the retention. It is one step of gate G5 and nothing more. 
 - اگر برای 1E هیچ پاسخی نیامد، نتیجه قطعی نیست، چون ساختار فریم 1E هنوز تأیید نشده است.
 - اگر ابزار نوشت «نشانه مشکل دیده شد»، دست نگه دارید و دوباره اجرا نکنید. فایل log را برای پروژه بفرستید.
 
+### آدرس پیش‌فرض مستند 192.168.0.150 (DOC، 2 نوامبر 2026)
+
+این بخش از دفترچه و نقشه کارخانه آمده است. هیچ‌کدام روی برد دیده نشده است. جدول کامل در `docs/HARDWARE-FINDINGS.md` بخش 25.8 است.
+
+- آدرس پیش‌فرض کارخانه 192.168.0.150 با ماسک 255.255.255.0 و روتر 192.168.0.1 است. این آدرس داخل همان زیرشبکه ZMC است. ZMC روی 192.168.0.11 است و کامپیوتر ماشین هم روی همین زیرشبکه آدرس دارد.
+- پیش از اولین برق، کابل شبکه ماشین را از لپ‌تاپ بکشید و کارت شبکه ماشین را هم غیرفعال کنید. لپ‌تاپ فقط با یک کابل مستقیم به برد وصل باشد. روتر نباشد و برای لپ‌تاپ gateway ننویسید.
+- آدرس لپ‌تاپ را دستی روی 192.168.0.x بگذارید و آن را روی 192.168.0.11 یا 192.168.0.106 یا 192.168.0.150 نگذارید. آدرس برد ممکن است عوض شده باشد، پس 150 یک فرض شروع است، نه یک واقعیت.
+- فهرست آدرس‌های ممنوع ابزار عمداً 192.168.0.150 را ندارد، چون آدرس خود این برد است. ابزار هشدار نمی‌دهد. مراقبت با خودتان است.
+- برد 8 سوکت دارد. سوکت‌های 4 و 5 باز هستند و روی TCP پورت 5556 و 5551 با پروتکل پورت برنامه‌نویسی کار می‌کنند. سوکت‌های 6 و 7 روی UDP پورت 5558 و 5559 باز هستند. سوکت‌های 0 تا 3 بسته‌اند. Modbus TCP فقط یک حالت سوکت است و پورت آن در دفترچه نیامده است. احراز هویتی توصیف نشده است.
+- دفترچه نمی‌گوید این سوکت‌های باز چه چیزی را اجازه می‌دهند. نقشه کارخانه حتی می‌گوید برنامه از هر پورت ارتباطی قابل دانلود است. پس تا ثابت نشده، فرض کنید این سوکت‌ها می‌توانند برنامه یا نوشتن بپذیرند. به این پورت‌ها هیچ بسته‌ای نفرستید.
+- اولین تماس فقط خواندن است و فقط با لپ‌تاپ تنها: چراغ‌ها، ARP، ping و اتصال خالی TCP بدون داده (گام 3). هیچ بسته، هیچ UDP و هیچ حالت probe. فرستادن هر بسته بعداً و جداگانه تصمیم گرفته می‌شود، اول در سند و بعد در عمل.
+- دستورهای `latency` و `connections` هم بسته می‌فرستند. آن‌ها را فقط روی پورتی بزنید که خود مالک آن را پورت Modbus TCP کرده است، نه روی 5551 یا 5556 یا 5558 یا 5559.
+- هرگز کلمه عبور (keyword) نگذارید. نوع قوی آن فقط با پاک کردن کامل حافظه باز می‌شود و برنامه را پاک می‌کند و شاید تنظیمات شبکه را هم. رشته ثابت کارخانه برای رمز خاص در هیچ جای این مخزن نوشته نشده است و نباید نوشته شود.
+- آدرس و سوکت و تنظیم سریال را هرگز با این ابزار یا نرم‌افزار دیگر عوض نکنید. این کار فقط با خود مالک است، روی میز و با GX Works2 و روی برد تنها.
+- آدرس 192.168.1.88 و پورت 5000 در بخش بعد مال یک خانواده دیگر (V8.8) است و فقط با همین نام می‌ماند. این دو را قاطی نکنید.
+
 ### نکته‌های ایمنی درباره آدرس 192.168.1.88
 
-آدرس پیش‌فرض یک خانواده از PLCهای مشابه، 192.168.1.88 است. این آدرس داخل زیرشبکه برد گانتری ماشین (192.168.1.x) قرار دارد. اینکه برد شما این آدرس را دارد یا نه، هنوز مشخص نیست. نکته‌ها برای احتیاط هستند.
+آدرس پیش‌فرض یک خانواده از PLCهای مشابه (V8.8)، 192.168.1.88 است. این آدرس داخل زیرشبکه برد گانتری ماشین (192.168.1.x) قرار دارد. اینکه برد شما این آدرس را دارد یا نه، هنوز مشخص نیست. از 2 نوامبر 2026 فرض کاری برای این برد همان آدرس مستند 192.168.0.150 است. نکته‌های این بخش فقط برای احتیاط هستند.
 
 - پیش از اولین برق، کابل شبکه ماشین را از لپ‌تاپ جدا کنید. لپ‌تاپ فقط با یک کابل مستقیم به PLC وصل باشد.
 - آدرس لپ‌تاپ را روی 192.168.1.116 یا 192.168.1.106 یا 192.168.1.88 نگذارید.

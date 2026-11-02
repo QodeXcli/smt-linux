@@ -28,6 +28,15 @@ canonical pin table still refuses, **no gate passes, and the verdict is unchange
 Section 11 is the working view; the record is `docs/HARDWARE-FINDINGS.md` §25.15, logged first in
 `docs/SAFETY-RESIDUALS.md` (heading line 5252).
 
+**Update 2026-11-02, review (software only; nothing measured, nothing decided).** A review of the
+best-estimate build found miscounts and a citation that did not hold, a defect in module B (a
+channel still busy after an abort could be taken for the next move's start, now refused as reason
+4) and a conflict with rule R8 on channels Y4 and Y6 (moves on axes 4 and 6 are now refused by the
+bench driver). The corrections stand where they apply, in 10.5 and 11.1 to 11.5, each marked as
+coming from the review, and are logged in `docs/SAFETY-RESIDUALS.md` (entry headed "2026-11-02
+(review, software only, nothing fitted)"). **No gate passes and the verdict is unchanged: NO-GO for
+fitting.**
+
 **Tags.** CONFIRMED (source named), INFERRED (reasoned, must be checked), GUESS (no evidence
 either way), UNKNOWN (nobody has the fact), SELLER (marketing text, not a measurement), SEEN (in
 the owner's photo, a phone screenshot of about 6 px/mm), DOC (a primary document that was
@@ -989,7 +998,7 @@ again here. The evidence files are kept outside this repository.
 | Block bases | M and D bases per channel: Y0 8340, Y1 8350, Y2 8360, Y3 8370, Y4 8410, Y5 8420, Y6 8430, Y7 8450, Y10 8470, Y11 8480, Y12 8490, Y13 8500, Y14 8260, Y15 8270, Y16 8280, Y17 8290 (not monotonic; never computed from the channel number) | DOC | `crop_channel_MD_table.png`; §25.2 | ladder generator (10.5) |
 | Layout inside a block | Offsets +0 to +9: BUSY monitor, direction, limits, logic inverts, driving, stop command; D side: current value, base, maximum, creep, origin-return speed, acceleration time and deceleration time in ms | DOC for Y0 to Y7; **INFERRED** for Y10 to Y17 | `seller_register_table_8_channels.jpg`; §25.3 | 10.4 (T15), 10.5 |
 | Basis where the manual disagrees | The factory table wins: `D8348` acceleration and `D8349` deceleration; ZRN mode in `D8158` and `D8159`; ZRN offset in `D8300` to `D8307`; directions from the diagram, never from a manual example | DOC against DOC | manual pp.44 to 47, 56, 62 to 71; §25.4 | 10.5 |
-| Unresolved collisions | (1) The manual gives `D8410` to `D8419` to COM2 serial registers (pp.104, 107, 108); the factory table gives the same addresses to the Y4 block. (2) The manual gives `M8438` (COM2 error latch) and `D8438` (COM2 error code) (pp.86, 107); the factory table gives them to the Y6 block's `+8` words (driving flag, acceleration time). The Y6 busy flag `M8430` is not affected. No basis chosen | DOC against DOC | §25.4 | R8, T15 |
+| Unresolved collisions | (1) The manual gives ~~`D8410` to `D8419`~~ `D8410` to `D8416` to COM2 serial registers (RS2 channel 2, pp.104, 107, 108) and lists `D8419` as a read-only display of unstated scope (p.102) (corrected 2026-11-02, review); the factory table gives `D8410` to `D8419` to the Y4 block. (2) The manual gives `M8438` (COM2 error latch) and `D8438` (COM2 error code) (pp.86, 107); the factory table gives them to the Y6 block's `+8` words (driving flag, acceleration time). The Y6 busy flag `M8430` is not affected. No basis chosen | DOC against DOC | §25.4 | R8, T15 |
 | Rates | First 8 axes 300 kHz, last 8 axes 200 kHz (CHAT; which axes is INFERRED). Silk 400K, diagram 500K, manual tables 300K, 500K, 1M, operands of ZRN, DRVI, DRVA and DVIT to 200,000 Hz (32-bit), PLSV to 999,999 Hz (p.58). **Planning ceiling 200 kHz per axis** (this repository's choice, not enforced by the board); 16-axis concurrency and any total or CPU limit unknown | CHAT, DOC | chat 1; manual pp.1, 43, 51, 55, 58, 60, 61, 63; §25.5 | 2.1, G4 |
 | Instruction list | PLSY, PWM, PLSR, PLSV, DRVI, DRVA, ZRN, DSZR, DVIT, TBL, EXTR 0 to 2, and the Modbus instructions IVRD, IVWR, IVMC, ADPRW. PLSY and PLSR operands are not described. The footnotes name only Y0 to Y7 as pulse outputs | DOC | pp.19, 21, 23, 24, 44 to 67; §25.6 | 10.5 |
 | Hazards | Limit flags are M bits; ZRN stops from creep without deceleration; scan-dependent DOG outside X0, X1, X4, X5; PLSV sign change; BUSY OFF is not stopped; M8029 not set on a mid-move abort; in-RUN edit decelerates the axis | DOC | pp.44 to 70; §25.7 | 1.3 (G6, G8) |
@@ -1102,14 +1111,14 @@ passes a gate.
 
 | Item | Offline now | What stands in the way or must be decided |
 |---|---|---|
-| Fill `head-plc/ladder/axis_pins.json` | **DONE in part (2026-11-02):** `pul`, `dir` and `busy_flag` of all 16 axes, each with a `_source` and a tag (DOC for Y0 to Y7; the busy flags of Y10 to Y17 INFERRED in position; the axis-to-header assignment, axis a on channel a, is a PROPOSAL). `family`, `start_timeout_ms`, `ramp_reg_unit`, every `dir_positive_on` and every `ramp_reg` stay **null**, so the generator still refuses to emit (exit 2, 18 values listed) until the bench supplies them. | Two conflicts first, which is why the ramp fields stay null. The file's `ramp_reg_unit` accepts only pulses/s^2 and its ramp register is one 32-bit word per axis, while the factory's ramp times are one register each, in milliseconds (one for acceleration, one for deceleration). Its `family` offers PLSY or DRVI, and PLSY's operands are not described. Which header carries which of Z1 to Z8 and R1 to R8 is a wiring fact. |
+| Fill `head-plc/ladder/axis_pins.json` | **DONE in part (2026-11-02):** `pul`, `dir` and `busy_flag` of all 16 axes, each with a `_source` and a tag (DOC for Y0 to Y7; the busy flags of Y10 to Y17 INFERRED in position; the axis-to-header assignment, axis a on channel a, is a PROPOSAL). `family`, `start_timeout_ms`, `ramp_reg_unit`, every `dir_positive_on` and every `ramp_reg` stay **null**, so the generator still refuses to emit (exit 2, 18 values listed) until the bench supplies them. | Two conflicts first, which is why the ramp fields stay null. The file's `ramp_reg_unit` accepted only pulses/s^2 with one 32-bit ramp word per axis; since 2026-11-02, later still, it also accepts "ms" (`head-plc/INTERFACE.md` §7.2, used only by the best-estimate build), and the canonical table keeps it null (updated 2026-11-02, review), while the factory's ramp times are one register each, in milliseconds (one for acceleration, one for deceleration). Its `family` offers PLSY or DRVI, and PLSY's operands are not described. Which header carries which of Z1 to Z8 and R1 to R8 is a wiring fact. |
 | Ramp conversion (ACCEL in pulses/s^2 to the factory's ms) | Specify only. **Written later the same day for the best-estimate bench build only** (option A, `head-plc/INTERFACE.md` §7.2, section 11 below); not chosen for the head. | What the ramp time means (the time from which speed to which) is not stated; INFERRED to be base speed to maximum speed, which T15 and T5 must settle. Until then the ladder rejects what it cannot realise, as `INTERFACE.md` section 7 requires. |
 | A one-axis motion draft in ladder (DRVI, DRVA, PLSV, ZRN) | Yes, as a draft that is never compiled here. | The four fast DOG inputs are X0, X1, X4 and X5; the other home sensors are scan dependent (DOC). Which X input each Z home sensor uses is the owner's wiring decision. A limit flag is a program bit: the draft copies sensors into flags, and that is an interlock in an uncertified device, not a limit. |
 | Modbus address table for this board | Yes: holding address n for `Dn`, coil addresses for Y and X from p.83, labelled DOC with the Y40 arithmetic INFERRED. No frame is sent. | Whether the serial table holds over Modbus TCP (question 36). |
 | `plc_probe` | Yes, with tests: make TCP 5551 and 5556 and UDP 5558 and 5559 connect-only, put 5556 in the connect scan, refuse them in `--ports`. | A later code stage. Until then 10.3 item 4 stands. `MACHINE_ADDRESSES` deliberately does not hold .150. |
 | `head_v0` retention conflict | Specify only. `head_v0` writes `D100` and the `D500` to `D851` words every scan (`head-plc/ladder/DEVICES.md`), in ranges that may be retentive. The fix is to move them, or slow them, after T17 names the volatile ranges. | No range is documented as volatile for this unit, so the choice waits for T17. `D200` (`BOOT_COUNT_LATCHED`) sits in the documented retentive class and should be confirmed to be written only at boot. `head_v0` is not changed. |
 | `regmap.json` and layout id 0x0195 (405) | Unchanged. Any contract change would bump the id; none is planned. | |
-| Generator tests for the filled pins | **DONE (2026-11-02):** `head-plc/ladder/test_gen_axis_blocks.py` has a renamed test and a new class `TestShippedPinTable` that pins the filled part to the factory channel table, keeps every bench fact null, forbids a MEASURED tag and a keyword-like digit run in the file, and checks that the shipped table still refuses with exactly the 18 bench facts. | A pass proves the file matches the factory table as transcribed, not that the board does. |
+| Generator tests for the filled pins | **DONE (2026-11-02):** `head-plc/ladder/test_gen_axis_blocks.py` has a renamed test and a new class `TestShippedPinTable` that pins the filled part to the factory channel table, keeps every bench fact null, forbids a MEASURED tag and a keyword-like digit run in the file, and checks that the shipped table still refuses with exactly 18 of its null bench facts listed (the family, the start timeout and the 16 polarities; the table holds 35 null bench facts, and the ramp fields are not listed while the family is null; updated 2026-11-02, review). | A pass proves the file matches the factory table as transcribed, not that the board does. |
 | Persian bench cards | **DONE (2026-11-02):** cards T15 to T17 and the first-contact notes added to `head-plc/bench/BENCH-FA.md` in plain full sentences, result rows in `head-plc/bench/RESULTS-FA.md`, T0 to T14 updated with the DOC and CHAT expected values. | Nothing on a card has been run. Every expected value is DOC or CHAT. |
 | `CLAUDE.md` pointer to §25 | Later, a separate edit. **Not done**: its "nothing about it is documented" sentence is stale and is recorded as an open item (SAFETY-RESIDUALS, 2026-11-02 later entry). | See 9.2. |
 
@@ -1134,12 +1143,12 @@ take any open owner decision; nothing in the instruction says so.
 
 | Piece | What it is | Status |
 |---|---|---|
-| `head-plc/ladder/axis_pins.json` | The canonical pin table | **Unchanged in value.** Every bench fact stays null (18), and `gen_axis_blocks.py` without `--guess` still refuses it with exit 2. Its text notes now point at the guess file and the ms path |
+| `head-plc/ladder/axis_pins.json` | The canonical pin table | **Unchanged in value.** Every bench fact stays null (35 fields; the refusal lists 18; corrected 2026-11-02, review, from "(18)"), and `gen_axis_blocks.py` without `--guess` still refuses it with exit 2. Its text notes now point at the guess file and the ms path |
 | `head-plc/ladder/axis_pins.guess.json` | One estimate per null field, each with a label (DOC, INFERRED, GUESS), a reason and the bench test that replaces it | A separate file, never merged into the canonical one. MEASURED and CONFIRMED are refused |
 | `gen_axis_blocks.py --guess` | Fills **only** the nulls of the canonical table (a canonical value always wins), lists each filled value in a banner at the top of the file and again at the top of module B, puts the four guessed ceilings into the `CAP_*` lines, and refuses an output whose name lacks `.guess.` | Tested offline |
 | The millisecond ramp path | Option A of `head-plc/INTERFACE.md` §7.1, written up as §7.2: `t = ceil(1000 x SPEED / ACCEL)` ms into both ramp words, the maximum-speed word := `SPEED`, base := 0, read back in the same scan; a move outside the guessed or documented ranges is refused as a PULSE_ENGINE fault with a reason code | Written for this build; **not chosen for the head** |
-| `head-plc/ladder/head_v0.guess.il.txt` and `head_v0.guess.ladder.txt` | Module A (unchanged except the four ceiling lines) plus module B for 16 axes, about 11,600 program steps by the FX step formula (INFERRED), and its drawing | Generated and reproducible; a test fails if either differs from what the generator makes from the committed inputs. Not compiled in GX Works2, not run on any PLC |
-| `check_il_parity.py` | A narrow, explicit relaxation of the special-device rule, for module B rungs only (the specials module B is allowed to touch), and `--draw --source` | The canonical checks are unchanged |
+| `head-plc/ladder/head_v0.guess.il.txt` and `head_v0.guess.ladder.txt` | Module A (unchanged except the four ceiling lines) plus module B for 16 axes, about 11,700 program steps by the FX step formula (INFERRED; about 11,600 before the reason-4 rungs, updated 2026-11-02, review), and its drawing | Generated and reproducible; a test fails if either differs from what the generator makes from the committed inputs. The drawing carries the IL's BEST-ESTIMATE banner and the note under it, and now carries the GUESS, NOT MEASURED note on the `CAP_*` rung (it carried neither the banner nor that note until 2026-11-02, review; the rung's title "ARM is refused while any is 0" was false for this build, and the drawing now says that title describes `head_v0.il.txt`). Not compiled in GX Works2, not run on any PLC |
+| `check_il_parity.py` | A narrow, explicit relaxation of the special-device rule, for module B rungs only (the specials module B is allowed to touch), and `--draw --source`. Since 2026-11-02 (review) module B is the rungs between the `;@B_INSERT_BEGIN` and `;@B_INSERT_END` markers, chosen by position, not by the letter of a rung id | The canonical checks are unchanged |
 | Bench card T18 and the added steps of T3, T8, T15 and T16 | Load the build, read the boot state and the scan time, and set each estimate against its test (table T18T) | Nothing has been run |
 
 ### 11.2 The estimates, and the test that replaces each
@@ -1149,8 +1158,9 @@ In short: the family `DDRVI` (GUESS; T16, T15B); the start timeout 200 ms (GUESS
 ramp unit ms and the `+8`/`+9` words (DOC; T15-04 to T15-06); the ramp range 50 to 5,000 ms (GUESS, the
 original FX3U's; T15-10, T15-18); `M8338` held ON (GUESS; T15-19); the `+9` pulse stop command on an
 abort (GUESS; T15 step 3, T8-11, T15-16, T15-17); direction ON = positive (INFERRED; T16-13); the D block
-of each channel (DOC, Y10 to Y17 layout INFERRED; T15-03, T15B); the maximum-speed and base words
-(DOC words, PROPOSAL values; T15-20); the DRVI speed and count ranges (DOC; T5, T6); the four ceilings
+of each channel (DOC, Y10 to Y17 layout INFERRED; T15-03, T15B); the maximum-speed words
+(DOC words, PROPOSAL values; T15-20) and the base words (`+2` of each block, `D8342` for Y0; DOC words, PROPOSAL values; no bench step varies them,
+so they stay a guess; corrected 2026-11-02, review); the DRVI speed range (DOC, §25.5) and count range (labelled DOC in the guess file, which cites the manual's pp.51 to 54; no section of §25 records it; corrected 2026-11-02, review) (T5, T6); the four ceilings
 (GUESS pulse-engine numbers, never mechanical limits; T5 to T7).
 
 ### 11.3 What it changes, and what it does not
@@ -1161,14 +1171,39 @@ of each channel (DOC, Y10 to Y17 layout INFERRED; T15-03, T15B); the maximum-spe
 - **An unrealisable move is accepted by module A and then faulted by module B** (PULSE_ENGINE, a
   latched stop), because RANGE is a module A decision and module A is not changed for a guess.
   `INTERFACE.md` §7.2 states this deviation from §7 and the window a host must keep. No host rule
-  for it exists; `plc_link.py` and `mock_plc.py` are unchanged.
+  for it exists; `plc_link.py` and `mock_plc.py` are unchanged. (Overtaken later the same day:
+  the bench driver of 11.5 checks the window and `mock_plc.py` has a `guess_ms` model;
+  `plc_link.py` still has no rule.)
+- **A request on a channel that is still busy is refused (added 2026-11-02, review).** An abort
+  clears the axis's contract BUSY bit at once, but the drive contact going OFF gives a decelerated
+  stop (§25.7), so the channel's busy flag can still be ON when the next move of that axis arrives.
+  As first generated, the build could latch that old flag as the new move's start and report the
+  old train's end as FIN. Module B now refuses such a request with reason 4 (`D1100+a` = 4): the
+  same path as reason 1, a PULSE_ENGINE fault and a latched stop, with DONE and ABORTED cleared.
+  The pulse-seen latch is never set in the request scan (`INTERFACE.md` §7.2). This is the build's
+  behaviour, not the board's; how long a channel stays busy after an abort is T8 and T15.
 - **Module B writes channel registers on every move,** including the Y4 and Y6 words the manual
   also gives to COM2 (§25.4). The read-back catches a word that did not keep its value, not a word
   that kept it but is not the one the pulse engine reads. T15 step 7 reads those words first.
-- **Retention (R7).** Module B writes per move, not per scan, but its channel words lie in
-  `D8000` to `D8511`, which the documents mark retentive and which T17 cannot test (R8). Module A's
+- **Rule R8 conflict on Y4 and Y6 (added 2026-11-02, review).** R8 (6.1) allows no COM2 setting
+  until the bench shows what `D8410` to `D8419`, `M8438` and `D8438` hold, so those words are
+  treated as read-only. Yet a move of axis 4 (Z5, channel Y4) writes `D8412`, `D8413` (a 32-bit
+  write that covers `D8414` too), `D8418` and `D8419`, and a move of axis 6 (Z7, channel Y6)
+  writes `D8438` inside R8's span (its other writes, `D8432` to `D8434` and `D8439`, lie outside
+  it). Until hamed resolves the COM2 collision (T15-14) and changes R8, no move on axis
+  4 or 6 goes through this build. The bench driver refuses those moves (11.5); the build itself
+  does not, so GX Works2 or any other writer can still request one.
+- **Retention (R7).** Module B writes its registers per move, not per scan, but it holds the coils
+  `M46` and `M8338` ON every scan (`M46` lies in `M0` to `M499`, which the documents call
+  "supports retention", ambiguous; the retention class of `M8000` and up is not documented), its
+  channel words lie in `D8000` to `D8511`, which the documents mark retentive and which T17 cannot
+  test (R8), and its private words `D1000` to `D1115` lie in `D512` to `D7999`, which the documents
+  also mark retentive (corrected 2026-11-02, review: this bullet first said only "Module B writes
+  per move, not per scan, but its channel words lie in `D8000` to `D8511`"). Module A's
   per-scan words are the larger exposure and the open R7 conflict of 10.5 is unchanged: T18 runs only
   after T17 names those ranges volatile, and no soak with repeated moves is run with this build.
+  Row T17-12 of `head-plc/bench/RESULTS-FA.md`, as written, names `D100` to `D199`, `D306` to
+  `D369`, `D400` to `D999` and the M bits, and not `D1000` to `D1115` (noted 2026-11-02, review).
 - **Motion through the build needs a laptop program.** Module A needs a heartbeat at least every
   500 ms, ARM with the config words and MOVE with a sequence number and check word; that cannot be
   done by hand in GX Works2. Until 2026-11-02 about 12:10 UTC no such program existed; section 11.5
@@ -1230,7 +1265,18 @@ Python standard library only; run it with `python -I`.
 - the ARM ceilings default to the assumed mechanics of section 2.1 (Z 1,000 pulses/s and
   20,000 pulses/s², R 5,900 pulses/s and 118,000 pulses/s², GUESS), never to the build's
   pulse-engine ceilings; the valve policy has no default, and the bench choice is not the owner's
-  hold-or-drop decision for the head.
+  hold-or-drop decision for the head;
+- **no move on axis 4 or 6** (added 2026-11-02, review): MOVE_REL, MOVE_ABS and the T18 card are
+  refused on axes 4 and 6 (Z5 and Z7, pulse channels Y4 and Y6) before anything is read or
+  written, with a message that names rule R8 and the COM2 words, and no flag overrides it. The
+  reason: on a move of those channels the best-estimate build writes `D8412`, `D8413` (32-bit, so
+  `D8414` too), `D8418` and `D8419` (axis 4) and `D8438` (axis 6), all inside the span `D8410`
+  to `D8419` plus `M8438` and `D8438` that R8 (6.1) keeps untouched until the bench shows what it
+  holds (§25.4 names `D8410` to `D8416` as RS2 channel-2 registers, lists `D8419` with its scope
+  unstated and gives `D8438` to COM2 as an error code; `D8418` is not named there). The refusal lifts only when hamed resolves the COM2 collision
+  (T15-14) and changes R8. Reading the status of those axes is still allowed, and so is
+  SET_COUNT (`zero`) on them, which writes only the module A mailbox and no channel word. The
+  build itself does not refuse such a move (11.3).
 
 **What the T18 steps exercise** (axis 0 by default, the header the scope is on): the boot state,
 CLEAR_FAULT with the epoch, ARM, an operator zero, two moves inside the window (−2000 pulses at
@@ -1240,12 +1286,19 @@ window refuses (a 5 ms ramp and a 6,667 ms ramp, each expected to end as a PULSE
 same axis after that stop, a valve output on and off, a valve output across a stop under the chosen
 policy, and the watchdog (heartbeat paused for 1.5 s). The program prints and logs what the PLC
 reports; the pulse count and the direction level are what the scope shows, and the operator writes
-those into `head-plc/bench/RESULTS-FA.md`.
+those into `head-plc/bench/RESULTS-FA.md`. Since 2026-11-02 (review), if the axis's old train is
+still running when the next move after the stop arrives, the build refuses that move with reason 4
+(`D1100+a` = 4, a PULSE_ENGINE fault, `INTERFACE.md` §7.2). A fault at that step with that
+reason is what the build was written to do; it tells the bench that the train outlasted the wait,
+which is a T8 question. The T18 card cannot be run on axis 4 or 6 (the guard above).
 
 **Model.** `head-plc/host/mock_plc.py` has an optional body `guess_ms` that applies the §7.2 window
 after module A accepts a move and turns a refusal into a PULSE_ENGINE fault with the reason kept. It
 is written by the same author as the build, so the tests of the driver against it are circular about
 the build's behaviour: they show the driver reads §7.2 as written, never that the board behaves so.
+With `guess_decel_on_abort=True` the train runs on after an abort, and a request on that axis while
+it runs is refused with reason 4 (BUSY), as in the build; reason 1 wins when both apply (added
+2026-11-02, review).
 
 **What it does not change.** No gate, no owner decision, `regmap.json`, the layout id, `plc_link.py`,
 either ladder or either pin table. Not run on any PLC.

@@ -87,12 +87,13 @@ is the separate best-estimate bench build `head_v0.guess.il.txt` (2026-11-02, la
 | B private | `T201-T216` | | proposed range for B timers; not used by module A |
 | B private, ms path | `D1064-D1071` | | best-estimate build only: scratch for the ramp time, `DMUL` product (`D1064-D1067`) and `DDIV` quotient and remainder (`D1068-D1071`) |
 | B private, ms path | `D1072-D1087` | `D1072+a` | best-estimate build only: last ramp time `t` of axis a, ms |
-| B private, ms path | `D1100-D1115` | `D1100+a` | best-estimate build only: why axis a's last request was not started: 0 none (cleared at each request), 1 range, 2 read-back, 3 start timeout. For the GX Works2 monitor; not a contract word |
+| B private, ms path | `D1100-D1115` | `D1100+a` | best-estimate build only: why axis a's last request was not started: 0 none (cleared at each request), 1 range, 2 read-back, 3 start timeout, 4 the channel's busy flag already ON in the request scan (added 2026-11-02, review). For the GX Works2 monitor; not a contract word |
 
 **Specials written by module B in the best-estimate build** (`head_v0.guess.il.txt`; `head_v0.il.txt` writes none): `M8338` held ON every scan; per move, the
 channel block words `+2` (base speed := 0), `+3`/`+4` (maximum speed := SPEED), `+8` and `+9` (ramp time := t), each read back in the same scan; on an abort the
 block's `+9` flag (`M8349` for Y0), released by the next move of that axis. Block addresses are in 8.1 and `axis_pins.guess.json`. All of `D1000` to `D1115` lie in
-module A's first-scan clear (`D400` to `D1199`).
+module A's first-scan clear (`D400` to `D1199`). Since 2026-11-02 (review) module B also reads each channel's busy flag in the request scan: a busy flag
+already ON there refuses the move (`PFAULT`, reason 4 in `D1100+a`), and the pulse-seen latch `M240+a` is set only outside the request scan.
 
 ## 4. Other private devices of module A
 
@@ -152,7 +153,9 @@ Paper evidence only. Nothing in this section was measured, connected, powered or
 for a bench test to confirm or refute. The record, with page numbers, the one scope note about the model name and the disagreements between the
 manual and the factory, is `docs/HARDWARE-FINDINGS.md` section 25 (channel table 25.2, block layout 25.3, disagreements 25.4, hazards 25.7, I/O 25.9,
 retention 25.10). **That section is not copied here.** None of the devices in 8.1 and 8.2 is used by `head_v0.il.txt` (module A); module B would use some
-of them, and `check_il_parity.py` checks only the devices the IL uses. Its special-device rule allows `M8000` and `M8002` only.
+of them, and `check_il_parity.py` checks only the devices the IL uses. Its special-device rule allows `M8000` and `M8002` only (for `head_v0.il.txt`; a
+build with a generated module B, such as `head_v0.guess.il.txt`, is checked with the narrow module B relaxation of `LADDER-README.md` section 7; qualified
+2026-11-02, review).
 Section 8.3 is the opposite case: it lists the words `head_v0.il.txt` **does** write, set against the retention classes.
 
 ### 8.1 Channel blocks (what module B would touch)
@@ -171,13 +174,17 @@ Section 8.3 is the opposite case: it lists the words `head_v0.il.txt` **does** w
 | +8 | positioning instruction driving | acceleration time, ms | the time register is NOT a pulses/s^2 register (`INTERFACE.md` section 7.1). Best-estimate build: written := t per move and read back (`INTERFACE.md` section 7.2); the flag is not used |
 | +9 | pulse stop command (a label only, no description) | deceleration time, ms | same; a swapped +8 and +9 pair is a bench check (T15). Best-estimate build: the register is written := t (the same value as +8, so a swap changes nothing); the flag is set on an abort (GUESS: stops at once) and released by the next move |
 
-- The D side of the Y4 block (`D8410` to `D8419`) is also where the manual puts the COM2 serial registers. DOC against DOC, no basis chosen: no RS or RS2
+- The D side of the Y4 block (`D8410` to `D8419`) overlaps the manual's COM2 serial registers (RS2 channel 2, `D8410` to `D8416`, pp.104, 107, 108) and its read-only display `D8419` (p.102, scope unstated); corrected 2026-11-02, review, from "is also where the manual puts the COM2 serial registers". DOC against DOC, no basis chosen: no RS or RS2
   instruction and no COM2 setting is used until a bench read shows what those words hold (rule R8).
 - A second collision of the same kind: the manual's COM2 communication-error latch `M8438` and error code `D8438` (pp.86, 107) sit at the `+8` offset of the
   Y6 block (`M8430` to `M8439`, `D8430` to `D8439`), where the factory table puts the positioning-instruction-driving flag and the acceleration-time register.
   DOC against DOC, no basis chosen. The Y6 busy flag `M8430` (`+0`) is not affected, so `axis_pins.json` is unaffected; a ladder that later writes the Y6
   ramp word would be writing a word the manual calls the COM2 error code, which is why no ramp register is filled. T15 reads `M8438`, `D8438` and `D8439`
   read-only.
+- Added 2026-11-02 (review): no ramp register is filled in `axis_pins.json`, but the best-estimate build does write these words. A move of axis 4 (channel Y4)
+  writes `D8412`, `D8413` (32-bit, so `D8414` too), `D8418` and `D8419`, and a move of axis 6 (channel Y6) writes `D8438` (its other writes, `D8432` to `D8434` and `D8439`, lie outside R8's span). Rule R8 keeps that span (`D8410` to `D8419`, `M8438`, `D8438`) untouched, so
+  until hamed resolves the collision (T15-14) and changes R8, `../tools/plc_bench.py` refuses moves on axes 4 and 6 and still reads their status. The build
+  itself does not refuse such a move.
 
 ### 8.2 Devices shared by all channels
 
@@ -191,7 +198,8 @@ Section 8.3 is the opposite case: it lists the words `head_v0.il.txt` **does** w
 | `D8300`-`D8307` | ZRN origin offset, one per channel `Y0` to `Y7` | no offset register is documented for `Y10` to `Y17` |
 | `D8460.n`, `D8461.n` | change target position, change pulse frequency during a run, bit n for `Y0` to `Y7`; labels only | undescribed by the manual; not used |
 
-No rung writes a special device of `D8000` and up, or an `R` register. The whole network configuration block `R30100` to `R30156` (address, option words, local ports, peer addresses and ports) and the serial words `D8120` and `D8400` are
+No rung of `head_v0.il.txt` writes a special device of `D8000` and up, or an `R` register; the best-estimate build `head_v0.guess.il.txt` writes the
+channel-block words listed in sections 3 and 8.1, and no `R` register (qualified 2026-11-02, review). The whole network configuration block `R30100` to `R30156` (address, option words, local ports, peer addresses and ports) and the serial words `D8120` and `D8400` are
 changed only by the owner at the bench (rule R8).
 
 ### 8.3 Retention classes against what the ladder and the host write (rule R7)

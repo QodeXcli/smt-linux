@@ -224,7 +224,7 @@ scan dependent. Which sensor feeds which axis stays the owner's wiring decision 
 
 - Outputs `Y40` to `Y75` (silk; the factory diagram shows `Y40` to `Y77`): NPN open collector, "24V 3A" (DOC; CHAT: NPN), the valve coil wired between +24 V and
   the output. A sinking output pulls the load low when ON. Whether 3 A is per point, per group or in total, the protection, and the state at STOP, power-up,
-  fault and power loss are not stated (UNKNOWN; CHAT "same as Mitsubishi" names no state and is an expected value for T3 to confirm or refute).
+  fault and power loss are not stated (UNKNOWN; CHAT "same as Mitsubishi" names no state and is an expected value for T3 to confirm or refute; a later UNATTRIBUTED text adds conflicting per-event claims, `docs/HARDWARE-FINDINGS.md` §25.14, also for T3).
 - Inputs `X0` to `X57`: NPN, one common terminal (DOC; CHAT: NPN). Which common level makes an input read ON, the threshold and the filter time are not stated, so
   no sensor is wired from the diagram and the polarity stays UNKNOWN until T1B.
 - Pulse and direction outputs are differential, on four-pin plugs labelled `DIR+ DIR- PUL- PUL+`, "do not connect 24 V" (DOC). The physical pin order and the level

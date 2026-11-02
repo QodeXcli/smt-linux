@@ -443,7 +443,7 @@ The contract fixes the interface to the per-axis driver and nothing about how it
 - **In, per axis:** start (a signed pulse count, a direction, SPEED, ACCEL, already validated by the supervisor), stop-now.
 - **Out, per axis:** busy, done, pulses issued (the commanded count), fault code (0 or a FAULT_CODE value).
 - Stop-now ceases pulse output. Deceleration or abrupt cut, and the pulses that follow, are CLONE-DEPENDENT and must be documented by bench T8.
-- If the clone cannot run the requested axes at once with independent starts and ramps (gate G4), the body rejects what it cannot do, with RANGE for an unrealisable SPEED or ACCEL; it never substitutes silently.
+- If the clone cannot run the requested axes at once with independent starts and ramps (gate G4), the body rejects what it cannot do, with RANGE for an unrealisable SPEED or ACCEL; it never substitutes silently. (The best-estimate bench build cannot answer RANGE from the body and faults the axis with PULSE_ENGINE instead; section 7.2 states the deviation.)
 
 ### 7.1 The ramp register is a time in milliseconds: four options, none chosen (added 2026-11-02)
 
@@ -461,6 +461,40 @@ The contract fixes the interface to the per-axis driver and nothing about how it
 | D. Change the contract | `AX_CMD[a].ACCEL` becomes a ramp time in ms (or a new word is added) | an owner decision, and a docs-first entry | any change of a word's meaning changes the layout id 0x0195 (405), `regmap.json`, `plc_link.py`, the mock and the tests. **Nothing in this update touches them** |
 
 Whichever option is chosen later, three things hold now: the body never substitutes a ramp silently; `D8348` is never entered as a pulses/s^2 register; and an unknown span is reported as unknown. The same shared-flag caveat applies to all four: `M8338` is one flag for all 16 channels, so a ladder that clears it for one axis clears it for every axis.
+
+### 7.2 Option A as written for the best-estimate bench build (added 2026-11-02, later still): written so the bench can test it, not chosen for the head
+
+**Status.** On the owner's instruction to write the whole program with each unknown at its closest estimate (`docs/SAFETY-RESIDUALS.md`, 2026-11-02, later still), option A of section 7.1 is implemented in `ladder/gen_axis_blocks.py` (`ramp_reg_unit = "ms"`) and used by the best-estimate build `ladder/head_v0.guess.il.txt` only. **It is not the choice section 7.1 waits for.** That choice stays with the bench stage and the owner, after T5, T15 and T7. `ladder/axis_pins.json` keeps its bench facts null and the generator still refuses it without `--guess`. The ranges below are those of `ladder/axis_pins.guess.json`: the speed and count ranges are DOC, the ramp time range is a GUESS.
+
+**How the open questions of 7.1 are taken out of the result, not answered.**
+
+- Both ramp words of the channel block, `+8` and `+9`, get the **same** time, so whether the manual or the factory table names them correctly changes nothing.
+- The block's maximum-speed register (`+3`, 32 bit) is set to the move's own `SPEED` and its base speed (`+2`) to 0, so "base to maximum" and "base to the move's speed" are the same span. Whether the pulse engine reads these words at all is a bench question (T15).
+
+**Per move, in the scan that receives the request (module B, per axis a):**
+
+1. `t = ceil(1000 x SPEED / ACCEL)` ms, computed as `(1000 x SPEED + ACCEL - 1) DIV ACCEL` with `DMUL`, `DADD`, `DSUB` and `DDIV` into private words. It is exact: module A has already refused `SPEED` or `ACCEL` of 0 or above the class ceiling (RANGE), and the generator refuses a table where `1000 x speed_hz_max + ACCEL ceiling` reaches 2^31.
+2. Refuse (reason 1) if `SPEED` is outside 10 to 200,000 Hz, `|DELTA|` is above 999,999, `ACCEL` is above 4,000,000 pulses/s², or `t` is outside 50 to 5,000 ms. A zero delta never reaches module B (module A completes it at once).
+3. Otherwise write base := 0, maximum := `SPEED`, `+8` := `t`, `+9` := `t`, and release the channel's pulse stop command flag (`+9` of its M block).
+4. Read the four words back in the same scan; refuse (reason 2) if any did not keep its value. This cannot detect a word that kept its value but is not the one the pulse engine uses (the COM2 overlaps of `docs/HARDWARE-FINDINGS.md` §25.4).
+5. Hand the speed and the signed count to `DDRVI` and set BUSY. The drive contact closes from the next scan.
+6. Refuse (reason 3) if the channel's busy flag has not risen within the start timeout (200 ms, GUESS).
+
+**The realised acceleration** is `1000 x SPEED / t`. Rounding `t` up keeps it at or below the request, and with `t` at least 50 ms it is above 98 % of the request (`t < x + 1` where `x = 1000 x SPEED / ACCEL > 49`). The ceiling words `CAP_Z_MAX_ACCEL` and `CAP_R_MAX_ACCEL` of this build hold 4,000,000, the largest acceleration the build can realise (1000 x 200,000 / 50); they are guesses about the pulse engine and say nothing about what Z or R can survive.
+
+**The window a host must keep.** With the guessed ramp range: `SPEED x 1000 / 5000 <= ACCEL <= SPEED x 1000 / 50`, together with 10 <= `SPEED` <= 200,000 and `|DELTA|` <= 999,999. At the assumed Z speed of 1,000 pulses/s (`docs/HEAD-PLC.md` §2.1) that is `ACCEL` from 200 to 20,000 pulses/s²; at the assumed R speed of 5,900 pulses/s, from 1,180 to 118,000. **No host rule for this window exists**: `host/plc_link.py` and `host/mock_plc.py` are unchanged.
+
+**A deviation from section 7, stated.** Section 7 asks the body to reject an unrealisable `SPEED` or `ACCEL` with RANGE. In this build it cannot: RANGE is a mailbox rejection decided by module A before the body runs, and module A is not changed for a guess. So a move that module A accepts and module B cannot realise is **accepted and then faulted**: `PFAULT` of the axis gives FAULT_CODE PULSE_ENGINE (1), which is a stop event (section 5.1, cause FAULT): every moving axis is aborted, ARMED is cleared, and the host must CLEAR_FAULT. Nothing is substituted, clipped or split. The reason is kept in a private word for the GX Works2 monitor only; the contract does not carry it.
+
+| Private word | Meaning |
+|---|---|
+| `D1100+a` | Reason of the last refusal of axis a: 0 none (cleared at each request), 1 range, 2 read-back, 3 start timeout |
+| `D1072+a` | Last ramp time `t` of axis a, ms |
+| `D1064` to `D1071` | Scratch: the DMUL product and the DDIV quotient and remainder |
+
+**Ramp enable and abort (both GUESS).** `M8338` is held ON every scan (one flag for all 16 channels; OFF would mean a frequency change with no ramp). An abort opens the drive contact (a decelerated stop, DOC) and sets the channel's `+9` pulse stop command flag, expected to stop the train at once as on the original FX3U. The flag stays set until the next move of that axis releases it. Bench T8 measures what each does; if the flag means something else on this clone, the build is wrong in that line and nothing is wired before T8.
+
+**What this section does not change.** The word map, `regmap.json`, the layout id 0x0195 (405), every opcode, code and rejection order, and module A apart from the four ceiling lines of the guess build. The canonical `ladder/head_v0.il.txt` keeps its ceilings at 0, so ARM stays refused there.
 
 ## 8. What the contract does NOT provide
 
@@ -482,7 +516,7 @@ Whichever option is chosen later, three things hold now: the body never substitu
 |---|---|
 | Pulse instruction family | Nothing. Only the axis-driver interface (section 7) is fixed. Which instruction (PLSY, PLSV, DRVI, DRVA, ZRN, DSZR or a maker-specific one) moves a pulse train is the ladder body's business. |
 | Pulse pins and header | Nothing. Which header or Y point carries PUL and DIR of which axis, their levels and pinout, is a wiring fact in the ladder I/O table (gate G2). The maker's diagram now gives the pairing (pulse Yn with direction Y(n+0o20), 16 channels, DOC) and the label order `DIR+ DIR- PUL- PUL+`; the physical pin order, the level and the drive current are still UNKNOWN (section 9.1). |
-| Ramp units | ACCEL is pulses/s^2 at the contract. The ladder converts to the clone's ramp unit and must reject (RANGE) what it cannot realise. **No conversion is specified, and none is chosen.** The clone's ramp registers are times in ms (DOC): the options and what each needs are in section 7.1, and the choice waits for the bench. |
+| Ramp units | ACCEL is pulses/s^2 at the contract. The ladder converts to the clone's ramp unit and must reject (RANGE) what it cannot realise. **No conversion is chosen for the head.** The clone's ramp registers are times in ms (DOC): the options and what each needs are in section 7.1, and the choice waits for the bench. Option A is written for the best-estimate bench build only, so the bench can test it (section 7.2). |
 | Count readback registers | COUNT is a commanded count. Whether it is read from a pulse counter, or computed by the ladder, and its width and reset behaviour, are not specified. |
 | Output state at STOP, power-up, CPU or watchdog fault, Ethernet loss | Nothing. UNKNOWN until bench T3. The contract defines what the ladder writes, never what the pins do when the ladder is not running (gate G3). A glitch pulse on PUL at those transitions is not excluded. |
 | Pulse behaviour at a stop | Nothing about deceleration, pulses after the stop, or lost steps (bench T8). |
@@ -492,7 +526,7 @@ Whichever option is chosen later, three things hold now: the body never substitu
 | Retention | Nothing. The contract comes up safe whatever is retained (boot rules). Only BOOT_COUNT_LATCHED uses retention, and nothing depends on it. The maker's documents give classes (section 1 item 5; Flash, no battery, endurance not stated) and rule R7 forbids cyclic writes to retentive registers until bench T17; the conflict with the cyclic words is recorded in section 1 item 5. |
 | Timer resolution and first-scan flag | The contract needs a first-scan pulse and an age resolution of 10 ms or better; whether the clone offers them is UNKNOWN (PRECEDENT: M8002 exists in another clone family's manual). |
 | Input and output numbering, polarity, type | Nothing. X and Y numbering is octal on the silk (X0..X57, Y40..Y75). Home sensor type and polarity, and whether the output points sink or source, are bench facts (T3, T4, T11). |
-| Aggregate and per-axis frequency caps | Nothing. The CAP words stay 0 until bench T5 to T7 measured them, and ARM is refused while they are 0. |
+| Aggregate and per-axis frequency caps | Nothing. The CAP words stay 0 until bench T5 to T7 measured them, and ARM is refused while they are 0. That holds for the canonical `ladder/head_v0.il.txt`. The best-estimate bench build carries guessed pulse-engine ceilings so that ARM can be exercised on the bench (section 7.2); they are not measurements and never go to the head. |
 
 ### 9.1 What the maker's documents now say about these items (DOC and CHAT, 2026-11-02; pointers, not a copy)
 
@@ -577,7 +611,7 @@ This file touches a safety-relevant path: stop, watchdog, valves. It adds **no s
 - ⚠ The PLC is an uncertified device with opaque firmware and unknown retention. Its Ethernet writes are unauthenticated: keep the head NIC isolated permanently. The maker's documents add no protection: they describe none, they list `Y` and the special registers as writable over Modbus, and two TCP sockets and two UDP sockets are open by default with a protocol whose permissions are not stated (`docs/HARDWARE-FINDINGS.md` section 25.8). The default address `192.168.0.150` lies inside the ZMC subnet.
 - ⚠ The PLC's forward and reverse limit flags are program bits, not enforced limits (section 8 item 5). No controller or drive enforces a travel limit on any axis of this machine.
 - ⚠ The hold-or-drop decision (section 5.4) and the stop and E-stop arrangement for the head are open owner decisions. Whether a Z carriage holds or falls when its driver loses power is UNKNOWN, and Z is open loop.
-- ⚠ DOC and CHAT evidence passes no gate. This file contains no row tagged MEASURED.
+- ⚠ DOC and CHAT evidence passes no gate, and neither does a best-estimate value (section 7.2). This file contains no row tagged MEASURED.
 - ⚠ A stop must reach three controllers (the ZMC, the gantry board, this PLC) over three links. `smt-contract`'s arm gate and admission check are per command, not per link, and nothing models "accepted by two of three". That gap is open and this contract does not close it.
 
 **Change rules.** A change that adds, moves, renumbers or reinterprets a word, bit, opcode or code: edit `regmap.json`, run `python3 -I host/regmap_check.py`, put the printed value of `python3 -I host/regmap_check.py --print-layout-id` into `contract.layout_id`, bump `contract.version` if the change is not backward compatible, and regenerate the tables here. A hardware-facing change (valve policy, STOP behaviour, limits) is logged in `docs/SAFETY-RESIDUALS.md` first, then `docs/HARDWARE-FINDINGS.md`, as the standing rule requires.
@@ -589,9 +623,10 @@ This file touches a safety-relevant path: stop, watchdog, valves. It adds **no s
 | Valve policy on a stop (hold or drop) | **PENDING OWNER DECISION.** Default hold. Section 5.4. |
 | Blow and purge valves, upper lamp, driver enable lines | Not in v1. Open: which output a purge would use on an 8-coil head is unrecorded. |
 | Z up-moves while the count is unknown | PROPOSAL, mirrors the host (`webui-server.ps1:6588-6596`). Confirm at bench G8. |
-| Ceilings (CAP words) and the real speed and accel limits | Blocked until bench T5 to T7. ARM is refused while a CAP is 0. |
+| Ceilings (CAP words) and the real speed and accel limits | Blocked until bench T5 to T7. ARM is refused while a CAP is 0. The best-estimate bench build has guessed pulse-engine ceilings (section 7.2), for the bench only. |
 | HOME | RESERVED. Blocked until the seller's manual and the bench results. |
 | Transport binding (Modbus TCP, MC 1E, MC 3E) | Blocked until the seller proves one. The documents name Modbus TCP only as a socket mode with no port (section 9.1); enabling it is an owner action at the bench (R8). |
-| Ramp conversion (ACCEL in pulses/s^2 to the maker's ms time) | **Not decided.** Four options in section 7.1, none chosen. Waits for bench T5, T15 and T7. |
+| Ramp conversion (ACCEL in pulses/s^2 to the maker's ms time) | **Not decided for the head.** Four options in section 7.1. Option A is written for the best-estimate bench build (section 7.2) so that the bench can test it; choosing it for the head waits for bench T5, T15 and T7. |
+| Host rule for the millisecond window | **Not written.** `host/plc_link.py` and `host/mock_plc.py` have no rule; a host driving the best-estimate build must keep inside the window of section 7.2 or take a latched PULSE_ENGINE stop. |
 | Cyclic writes against rule R7 | **Open conflict.** Section 1 item 5. Waits for bench T17. No word moves before then. |
 | Which header carries which axis | PROPOSAL in `ladder/axis_pins.json` (axis a on channel a). A wiring decision of the owner, never taken from a manual example. |

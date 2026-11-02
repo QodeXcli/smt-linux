@@ -21,6 +21,13 @@ answered, follow-up questions 27 to 39, and the first reply to 27, 32 and 36), a
 plan). Older statements in this file that the documents overtook are corrected where they stand
 and marked "updated 2026-11-02".
 
+**Update 2026-11-02, later still (a best-estimate bench build; nothing measured, nothing decided).**
+On the owner's instruction the whole program was written with each unknown at its closest estimate,
+in a separate file and a separate build, so that the bench tests show which estimates hold. The
+canonical pin table still refuses, **no gate passes, and the verdict is unchanged: NO-GO for fitting.**
+Section 11 is the working view; the record is `docs/HARDWARE-FINDINGS.md` §25.15, logged first in
+`docs/SAFETY-RESIDUALS.md` (heading line 5252).
+
 **Tags.** CONFIRMED (source named), INFERRED (reasoned, must be checked), GUESS (no evidence
 either way), UNKNOWN (nobody has the fact), SELLER (marketing text, not a measurement), SEEN (in
 the owner's photo, a phone screenshot of about 6 px/mm), DOC (a primary document that was
@@ -1071,6 +1078,14 @@ New tests (cards T15 to T17 exist in `BENCH-FA.md`; none has been run):
   set from the host as the diagram says. No write loop (R7). Pass: the volatile ranges the cyclic
   words may use are named.
 
+**Added later on 2026-11-02 (section 11).** A card **T18** loads the best-estimate build on the board
+alone and sets each estimate against the test that replaces it (table T18T). To give every estimate
+a test, small steps were added: T3 step 16 (a stop by GX Works2's own remote STOP, which tests the
+unattributed "communication stop: all hold" claim), T8 step 10 (the `+9` pulse stop command instead
+of a contact OFF), T15 steps 3, 6, 6b and 6c (the next move after `+9`, a move with `+9` ON, ramp
+times 49, 50, 5,000 and 5,001 ms, `M8338` ON and OFF, a maximum-speed word below the command), and
+T16 step 3 (the direction level for a positive and a negative move). None has been run.
+
 ### 10.5 Stage plan: what can be written offline, and what waits for the bench
 
 **Offline now** means documentation or code that needs no hardware and no packet, written against
@@ -1083,7 +1098,7 @@ passes a gate.
 | Item | Offline now | What stands in the way or must be decided |
 |---|---|---|
 | Fill `head-plc/ladder/axis_pins.json` | **DONE in part (2026-11-02):** `pul`, `dir` and `busy_flag` of all 16 axes, each with a `_source` and a tag (DOC for Y0 to Y7; the busy flags of Y10 to Y17 INFERRED in position; the axis-to-header assignment, axis a on channel a, is a PROPOSAL). `family`, `start_timeout_ms`, `ramp_reg_unit`, every `dir_positive_on` and every `ramp_reg` stay **null**, so the generator still refuses to emit (exit 2, 18 values listed) until the bench supplies them. | Two conflicts first, which is why the ramp fields stay null. The file's `ramp_reg_unit` accepts only pulses/s^2 and its ramp register is one 32-bit word per axis, while the factory's ramp times are one register each, in milliseconds (one for acceleration, one for deceleration). Its `family` offers PLSY or DRVI, and PLSY's operands are not described. Which header carries which of Z1 to Z8 and R1 to R8 is a wiring fact. |
-| Ramp conversion (ACCEL in pulses/s^2 to the factory's ms) | Specify only. | What the ramp time means (the time from which speed to which) is not stated; INFERRED to be base speed to maximum speed, which T15 and T5 must settle. Until then the ladder rejects what it cannot realise, as `INTERFACE.md` section 7 requires. |
+| Ramp conversion (ACCEL in pulses/s^2 to the factory's ms) | Specify only. **Written later the same day for the best-estimate bench build only** (option A, `head-plc/INTERFACE.md` §7.2, section 11 below); not chosen for the head. | What the ramp time means (the time from which speed to which) is not stated; INFERRED to be base speed to maximum speed, which T15 and T5 must settle. Until then the ladder rejects what it cannot realise, as `INTERFACE.md` section 7 requires. |
 | A one-axis motion draft in ladder (DRVI, DRVA, PLSV, ZRN) | Yes, as a draft that is never compiled here. | The four fast DOG inputs are X0, X1, X4 and X5; the other home sensors are scan dependent (DOC). Which X input each Z home sensor uses is the owner's wiring decision. A limit flag is a program bit: the draft copies sensors into flags, and that is an interlock in an uncertified device, not a limit. |
 | Modbus address table for this board | Yes: holding address n for `Dn`, coil addresses for Y and X from p.83, labelled DOC with the Y40 arithmetic INFERRED. No frame is sent. | Whether the serial table holds over Modbus TCP (question 36). |
 | `plc_probe` | Yes, with tests: make TCP 5551 and 5556 and UDP 5558 and 5559 connect-only, put 5556 in the connect scan, refuse them in `--ports`. | A later code stage. Until then 10.3 item 4 stands. `MACHINE_ADDRESSES` deliberately does not hold .150. |
@@ -1101,3 +1116,73 @@ the ramp time; the PLC type in GX Works2 and the USB-A role; the `D8410` to `D84
 against COM2); and the `M8438` and `D8438` collision (Y6 against the COM2 error flag and code).
 Host integration (4.6) starts only after G5 and G6. Suggested order: the answers to questions 27, 32
 and 36; T1 to T4 on the board alone; T15 to T17; then the offline fill and generator work above.
+
+## 11. A best-estimate bench build of the whole program (added 2026-11-02, later still)
+
+**Why.** At 10:51 and 10:55 UTC the owner asked for the program to be written in full, each unknown
+at what is thought closest to reality, so that the bench tests show which estimates hold
+(`docs/SAFETY-RESIDUALS.md`, heading line 5252, logged first; record in `docs/HARDWARE-FINDINGS.md`
+§25.15). Read as: a build for the bench. **Not** read as a decision to fit, to pass a gate, or to
+take any open owner decision; nothing in the instruction says so.
+
+### 11.1 What exists now
+
+| Piece | What it is | Status |
+|---|---|---|
+| `head-plc/ladder/axis_pins.json` | The canonical pin table | **Unchanged in value.** Every bench fact stays null (18), and `gen_axis_blocks.py` without `--guess` still refuses it with exit 2. Its text notes now point at the guess file and the ms path |
+| `head-plc/ladder/axis_pins.guess.json` | One estimate per null field, each with a label (DOC, INFERRED, GUESS), a reason and the bench test that replaces it | A separate file, never merged into the canonical one. MEASURED and CONFIRMED are refused |
+| `gen_axis_blocks.py --guess` | Fills **only** the nulls of the canonical table (a canonical value always wins), lists each filled value in a banner at the top of the file and again at the top of module B, puts the four guessed ceilings into the `CAP_*` lines, and refuses an output whose name lacks `.guess.` | Tested offline |
+| The millisecond ramp path | Option A of `head-plc/INTERFACE.md` §7.1, written up as §7.2: `t = ceil(1000 x SPEED / ACCEL)` ms into both ramp words, the maximum-speed word := `SPEED`, base := 0, read back in the same scan; a move outside the guessed or documented ranges is refused as a PULSE_ENGINE fault with a reason code | Written for this build; **not chosen for the head** |
+| `head-plc/ladder/head_v0.guess.il.txt` and `head_v0.guess.ladder.txt` | Module A (unchanged except the four ceiling lines) plus module B for 16 axes, about 11,600 program steps by the FX step formula (INFERRED), and its drawing | Generated and reproducible; a test fails if either differs from what the generator makes from the committed inputs. Not compiled in GX Works2, not run on any PLC |
+| `check_il_parity.py` | A narrow, explicit relaxation of the special-device rule, for module B rungs only (the specials module B is allowed to touch), and `--draw --source` | The canonical checks are unchanged |
+| Bench card T18 and the added steps of T3, T8, T15 and T16 | Load the build, read the boot state and the scan time, and set each estimate against its test (table T18T) | Nothing has been run |
+
+### 11.2 The estimates, and the test that replaces each
+
+The full list, with the evidence of each, is `docs/HARDWARE-FINDINGS.md` §25.15 and the file itself.
+In short: the family `DDRVI` (GUESS; T16, T15B); the start timeout 200 ms (GUESS; T2, T18-08); the
+ramp unit ms and the `+8`/`+9` words (DOC; T15-04 to T15-06); the ramp range 50 to 5,000 ms (GUESS, the
+original FX3U's; T15-10, T15-18); `M8338` held ON (GUESS; T15-19); the `+9` pulse stop command on an
+abort (GUESS; T15 step 3, T8-11, T15-16, T15-17); direction ON = positive (INFERRED; T16-13); the D block
+of each channel (DOC, Y10 to Y17 layout INFERRED; T15-03, T15B); the maximum-speed and base words
+(DOC words, PROPOSAL values; T15-20); the DRVI speed and count ranges (DOC; T5, T6); the four ceilings
+(GUESS pulse-engine numbers, never mechanical limits; T5 to T7).
+
+### 11.3 What it changes, and what it does not
+
+- **ARM becomes possible with this build** (its ceilings are guesses, not zeros). The canonical
+  `head_v0.il.txt` keeps its ceilings at 0, so ARM stays refused there. The host's `CFG_*`
+  ceilings must come from the Z and R mechanics (section 2.1), never from the guessed ceilings.
+- **An unrealisable move is accepted by module A and then faulted by module B** (PULSE_ENGINE, a
+  latched stop), because RANGE is a module A decision and module A is not changed for a guess.
+  `INTERFACE.md` §7.2 states this deviation from §7 and the window a host must keep. No host rule
+  for it exists; `plc_link.py` and `mock_plc.py` are unchanged.
+- **Module B writes channel registers on every move,** including the Y4 and Y6 words the manual
+  also gives to COM2 (§25.4). The read-back catches a word that did not keep its value, not a word
+  that kept it but is not the one the pulse engine reads. T15 step 7 reads those words first.
+- **Retention (R7).** Module B writes per move, not per scan, but its channel words lie in
+  `D8000` to `D8511`, which the documents mark retentive and which T17 cannot test (R8). Module A's
+  per-scan words are the larger exposure and the open R7 conflict of 10.5 is unchanged: T18 runs only
+  after T17 names those ranges volatile, and no soak with repeated moves is run with this build.
+- **Motion through the build has no bench step yet.** Module A needs a heartbeat at least every
+  500 ms, ARM with the config words and MOVE with a sequence number and check word; that cannot be
+  done by hand in GX Works2, and the laptop-side script for it has not been written.
+- **Unchanged:** `regmap.json`, the layout id 0x0195 (405), every opcode, code and rejection order;
+  the canonical table and build; the gates (G0 to G8 not passed); the verdict (NO-GO for fitting,
+  bench evaluation of the board alone on a separate laptop is "proceed"); the open owner decisions
+  (hold or drop, the stop and E-stop arrangement for the head, blocking or queued writes).
+
+### 11.4 Residuals (restated, not softened)
+
+This section adds no safety function and changes no residual. The E-stop is single-channel and
+needs a person; there is no external device monitoring and no guard interlock; no controller or
+drive enforces a travel limit, and the PLC's limit flags are program bits that this build does not
+drive; `UnverifiedRotationFeedback` is active and concerns the swapped R motors; Y1/Y2 racking is
+undetected; the vendor boards acknowledge nothing; Z is open loop and a Z height is a belief; whether
+a Z carriage holds or falls when its driver loses power is UNKNOWN. The head leg of every software
+stop reaches no device today; what the E-stop removes on the head is unrecorded; output state at
+STOP is unknown; the burn cause is unknown; the PLC is an uncertified device with opaque firmware and
+unknown retention, and its Ethernet writes are unauthenticated; a stop must reach three controllers
+over three links, and the arm gate and admission check are per command, not per link. The full list
+is section 9.4 and the `docs/SAFETY-RESIDUALS.md` entry of 2026-11-02, later still.
+**A best-estimate value passes no gate. No safety function is claimed anywhere in this document.**

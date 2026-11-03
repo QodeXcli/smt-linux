@@ -175,6 +175,7 @@ step 9 the page posts `note` («✍ یادداشت»); it starts posting the oth
 | `server.main_gap` | system | info | فاصلهٔ زمانی رشتهٔ اصلی سرور در دقیقهٔ گذشته (فقط اندازه‌گیری؛ رفتاری عوض نمی‌شود) | server: `Write-MainGapRow`, at the end of the tick, once a minute, from the gaps `Note-MainAlive` records at the lease points (the tick, `Test-StopRequested`, `Wait-AxesIdle`) *(head-backend step S1)* |
 | `head.plc_link` | homing | warning | Head PLC link changed (English until step S13) | the head PLC sidecar's link state, step S8b; no row is written in S8b |
 | `head.plc_fault` | homing | warning | Head PLC reported a fault or a watchdog trip while armed (English until step S13) | the head PLC sidecar and the server, step S8b; no row is written in S8b |
+| `head.plc_ticket` | homing | notice | Head PLC command ticket ended (English until step S13) | the server, `Set-HeadPlcRestartLoss` through the tick, step S9b: LOST rows only, at a sidecar restart; DONE, REFUSED and EXPIRED rows are not written yet (`docs/HEAD-BACKEND.md` section 8.4) |
 | `journal.gap` | system | warning | شکاف ثبت: شمارهٔ رویدادها پیوسته نیست | the store (derived) |
 | `journal.bad_line` | system | warning | خط خوانده‌نشده در فایل صف | the store (derived) |
 | `clock.jump` | system | warning | ساعت ویندوز جابه‌جا شد | the store (derived) |
@@ -2869,6 +2870,10 @@ Step S3b of `docs/HEAD-BACKEND.md` finishes the journal items that step S3 left 
 ### Where the head-backend design was silent (step S8b)
 
 Step S8b of `docs/HEAD-BACKEND.md` registers the three head-PLC causes of section 8.4, and the two kinds of its section 8.4 that its paths name: `head.plc_link` and `head.plc_fault`, both `warning`, both English until step S13 (the Persian strings of the head PLC are that step's). The causes are `safe_state` causes at severity `stop`; a safe-state row carries them as `data.cause`, and their rules read the server's own texts `Stopped: the head PLC link was lost | watchdog tripped | reported a fault while the machine was armed.`, for a row written without it. `CLASSIFIER_VERSION` goes from 19 to 20, because the three causes add rules. A database stored under 19 is re-classified at its next start. The step S12 bump of the head-backend design becomes 21. Nothing is fitted, so no production database holds these causes.
+
+### Where the head-backend design was silent (step S9b)
+
+Step S9b of `docs/HEAD-BACKEND.md` registers `head.plc_ticket`, which section 8.4 names among its kinds with the rule DONE, REFUSED, EXPIRED and LOST only. The category is `homing`, as for the other head-PLC kinds. The severity is `notice`, because the design gives none. A LOST row reports a ticket whose outcome is unknown, which is more than a notice; raising it to `warning` needs a rule and a bump of `CLASSIFIER_VERSION`, which is the owner's choice and is not made here. The English title is provisional until step S13. The kind adds no refusal rule and no cause, so `CLASSIFIER_VERSION` stays at 20. S9b writes only the LOST rows of the restart classification. The rows of DONE, REFUSED and EXPIRED are not written in this step, and no step names their writer yet.
 
 ## Not yet run on the machine PC
 

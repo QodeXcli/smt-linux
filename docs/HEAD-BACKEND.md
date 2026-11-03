@@ -552,7 +552,7 @@ One ASCII line per message: `VERB k=v k=v ...\n`.
 - Numbers are written and parsed with `[Globalization.CultureInfo]::InvariantCulture`.
 - **The sockets never block.**
   - The server's HL1 socket has `Blocking = $false`. Every send checks `Poll(0, SelectWrite)` first.
-  - A `WOULDBLOCK` (10035) or a short send is treated as **HL1 loss**, not waited out. Supervision restarts the
+  - A `WOULDBLOCK` (10035) or a short send is treated as **HL1 loss**, not waited out. [S7b: the code reads the condition from `SocketErrorCode`, `WouldBlock`, which is 10035 on Windows and errno 11 on Linux .NET; see the S7b addendum in `docs/SAFETY-RESIDUALS.md`.] Supervision restarts the
     sidecar (§2.6), and the lease stops, so the beat stops (§7.1).
   - The sidecar's writer thread owns its socket. It keeps an ordered outbound queue for RES, GRANT, DENY and LINK lines,
     and **a single slot for ST**, where the newest line replaces an unsent one. A server that stops reading for 30 s

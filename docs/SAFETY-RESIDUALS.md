@@ -6165,3 +6165,44 @@ This addendum corrects the entry above where it says what the step adds. It does
 - The full `scripts/run_ps_tests.ps1` under pwsh 7.4.14 in this environment. No Windows PowerShell 5.1 run has been done, and none is claimed.
 
 **Commit order.** This entry, and the status marks in `docs/HEAD-BACKEND.md` section 10 and `docs/HEAD-PLC.md`, are the first commit, "SAFETY-RESIDUALS and design docs: step S7b". The code and the tests are the second, "step S7b: the server side of the head PLC sidecar". `docs/JOURNAL.md` and `head-plc/INTERFACE.md` are not changed, since no journal kind is added and `head-plc/` is left untouched by this step's brief.
+
+## 2026-11-03 (software, nothing fitted) - step S7b addendum: the server side of the sidecar is in the tree, its tests have run, and four departures are stated
+
+This addendum records what the step S7b code commit does and what its tests showed. It does not change the S7b entry above or its warnings.
+
+- **Written.** The code commit, "step S7b: the server side of the head PLC sidecar", changes `headplc.ps1` (the sidecar's process functions, the non-blocking HL1 send and its WOULDBLOCK test, the supervisor, the Reconnect function, the BYE-and-kill stop, and the `STOPPED` line that `Invoke-HeadPlcStopFire` sends after the leg's `Fire` returns), `webui-server.ps1` (the sidecar starts after the stop leg starts, under `plc-sim` and `plc-bench` only; the nudge port is set after READY; the lease and the supervision run once per pass of the main loop, after the tick; the route `POST /api/head-plc/reconnect`; and the shutdown block sends BYE, waits up to 1 s, and kills the process if it has not gone), `Launch-SMT-Studio.ps1` (the `Stop-Ours` match of a command line that contains `\head_link_service.py`, as `head_link`), and the tests `scripts/test_head_plc_link.ps1` (new), `scripts/test_head_backend_isolation.ps1` (its `$wantHits` now names the 22 headplc calls the server makes), `scripts/test_launcher_journal.ps1` (the `head_link` pin) and `scripts/test_run_busy_allowlist.ps1`.
+
+- **Results.** Run under pwsh 7.4.14 in this environment, from the step's working copy. Nothing here is a Windows PowerShell 5.1 run.
+  - `scripts/test_head_plc_link.ps1`: 137 checks, 0 failures. Its first run had 2 failures, both in the WOULDBLOCK check, because the error code was read as the raw 10035 (departure 1 below). The code was changed to read the condition the way .NET reports it on this platform. The expectation was not weakened.
+  - `scripts/test_head_backend_isolation.ps1`: 0 failures, with 22 names in `$wantHits`, equal to the names the server calls.
+  - `scripts/test_head_plc_stop_core.ps1`: 35 of 35. `scripts/test_head_plc_stop_leg.ps1`: 86 of 86. `scripts/test_stop_legs_vendor.ps1`: 50 of 50.
+  - `scripts/test_launcher_journal.ps1`: 0 failures, including the new check (9) for `head_link`. `scripts/test_run_busy_allowlist.ps1`: 96 checks, 0 failures.
+  - `python3 -I -m unittest discover -s head-plc/host -p "test_head_*.py"`: 110 tests, OK.
+  - The full `scripts/run_ps_tests.ps1 -Node /opt/node22/bin/node -TimeoutSec 280`: 63 passed, 1 failed, 0 not run. The failure is `scripts/test_vendor_udp_golden.ps1`, which reports that `scripts/golden/vendor-udp-frames.txt` is missing. That file has never been committed on this branch, and the same failure is on the step S1 head, so it is not caused by this step. It stays open until the golden is captured on the final head.
+  - `scripts/test_stop_order.ps1` failed once in three CI runs of the S7 code commit aeb0561, and passed on the re-run and in the full local run above. Its checks depend on fixed short sleeps between queued requests. It is open, and it is not relaxed here.
+  - A live check on a scratch copy, on loopback only, with `/usr/bin/python3`: `Start-HeadLinkProcess` received READY (TCP and nudge), wrote the token to stdin, sent HELLO and LEASE, sent STOPPED and BYE, and the process exited with code 0. The sidecar's log records `exit 0`. The scratch copy used a backslash-named file, because the server builds the path with a backslash. This was not run on the machine PC.
+
+- **Departures, stated in the code and in this entry.** Departure 1 of the S7 entry (the lease comes from the main loop) is now real in the code. The S7 entry's departures 2, 4 and 5 stand.
+  1. The WOULDBLOCK test (`Test-HeadLinkWouldBlock`) reads `SocketErrorCode`, not the raw 10035 that `docs/HEAD-BACKEND.md` section 2.3 names. On Windows the value is 10035. On Linux .NET reports the same condition as errno 11, so a raw comparison would miss it there. The design rule is unchanged: a WOULDBLOCK, or a short send, is HL1 loss and is never waited out. Section 2.3 carries a note beside the rule.
+  2. The Reconnect route is refused in each case the brief requires, with two answers. While a run is active, the generic busy allowlist answers `run_busy` first, since the route is on no allowlist of its own. `head_plc_reconnect_busy` answers while the run is paused or the machine is armed. Its text is English until step S13.
+  3. The stop leg's keeper disposal (`docs/HEAD-BACKEND.md` section 7.3, step 3) is not written. The shutdown block sends BYE, waits up to 1 s, and kills the process if it has not gone.
+  4. Under `plc-sim` and `plc-bench` a request that waits more than 5 s stops the lease, so the sidecar exits as an orphan. The supervisor restarts it, and after five restarts in five minutes it stops until the operator presses Reconnect. This is noise in the log and a stopped status, with no effect on any PLC, and step S8 removes it. The supervisor's state is not in the journal or in `/api/status`, and no journal kind is added.
+  - `plc-t13` and `plc-machine` start no sidecar in this step.
+
+- **Not done, and not claimed.** No Windows PowerShell 5.1 run has been done. Its constructs were checked by reading and by check (2) of `scripts/test_head_plc_link.ps1`. The sidecar has not been started on the machine PC. Decisions 16 and 17 are untouched. `docs/HEAD-PLC-GATE.json` is not touched and the verdict stays NO-GO. `head-plc/` and `head_link_service.py` are unchanged in this step.
+
+- **Residuals, restated and not softened.**
+  - ⚠ The E-stop is single-channel and needs a person. It is installed and cuts the motor power path, and nothing stops this machine automatically except software that may itself have failed. Its state is mapped to no controller input, so a press is not recorded, and `STOP_CAUSE` has no E-stop value.
+  - ⚠ There is no external device monitoring (EDM) and no guard interlock.
+  - ⚠ No controller or drive enforces a travel limit. The gantry's soft limits live only in this server.
+  - ⚠ Y1 and Y2 racking is undetected on every topology described in this repo.
+  - ⚠ The vendor boards acknowledge nothing. "Sent" means "left this PC".
+  - ⚠ The effect of 106r on a Z lift is unproven, and its warning stays in every stop text.
+  - ⚠ A stop must reach three controllers over three links. Only the E-stop is known to reach all three. The arm gate and the admission check are per command, not per link. Residual 8 of `docs/HEAD-BACKEND.md` stays open.
+  - ⚠ The sidecar is not a safety function. Its lease, its Reset window and its orphan exit are host-side rules that the PLC does not see. A watchdog trip on the PLC is the designed stop when the beat stops, and that is unproven until G6.
+  - ⚠ The head PLC is an uncertified device with opaque firmware and unknown retention, and its Ethernet writes are unauthenticated.
+  - ⚠ A verdict of ACKNOWLEDGED shows that the PLC latched the stop and consumed STOP_REQ. It does not show that the axes stopped.
+  - ⚠ The nudge is loopback UDP, so its arrival is not ordered with the PLC write. The section 6.3 window stands.
+  - ⚠ The `Stop-Ours` kill of `head_link` on a launch is a kill without a disarm. The launcher comment says so, with these residuals.
+
+**Commit order.** This addendum and the in-place note in `docs/HEAD-BACKEND.md` section 2.3 are the third commit, "SAFETY-RESIDUALS: step S7b addendum". The code is the second, "step S7b: the server side of the head PLC sidecar". The S7b entry is the first, already on the branch as 224d494.

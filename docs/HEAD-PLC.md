@@ -521,7 +521,7 @@ The register contract is `head-plc/INTERFACE.md`. Its properties:
 
 ### 4.6 Host changes (later stage; nothing in `webui-server.ps1` or `cycle.ps1` is touched yet)
 
-[Superseded in place, 2026-11-03: the heading above is no longer true. `webui-server.ps1` and `headplc.ps1` have been touched since step S3, under the backend test only, and step S7 adds the sidecar's start, lease, supervision and Reconnect route. See `docs/HEAD-BACKEND.md` section 10.]
+[Superseded in place, 2026-11-03: the heading above is no longer true. `webui-server.ps1` and `headplc.ps1` have been touched since step S3, under the backend test only, and step S7 adds the sidecar's start, lease, supervision and Reconnect route. See `docs/HEAD-BACKEND.md` section 10.] [Superseded in place, 2026-11-03 (step S7b): under `plc-sim` and `plc-bench` the server now starts the sidecar, sets its nudge port on the stop leg, sends its lease and supervises it from the main loop, has the Reconnect route and sends BYE at shutdown. Nothing of this is wired to a PLC, and `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S7b) records what is not done.]
 
 - Keep the vendor frame strings as the internal command language. Put a pure translator and a
   typed link layer behind the name `Send-Head-Udp`. Keeping the name keeps the call-graph tests

@@ -511,6 +511,8 @@ not in Python at all.
 
 ### 2.2 Starting the sidecar
 
+[Narrowed in place by step S7b: the server starts the sidecar under `plc-sim` and `plc-bench` only, as the step brief has it. `plc-t13` and `plc-machine` start none in S7b. The arguments, the quoting and the handshake below are as S7b writes them. See the S7b status in section 10 and `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S7b), departures 2, 5 and 6.]
+
 - The server starts it only when `$script:headBackend` begins with `plc-`. It uses `[Diagnostics.Process]::Start` with
   the `link.python` executable.
   - **The arguments:** `-I "<scriptDir>\head_link_service.py" --parent-pid $PID --host <ip> --port <p> --mode <mode>`.
@@ -738,6 +740,8 @@ throughout has a fresh ST. Code that did not drain drains first, takes the coale
 A gap since the last *tick* never counts as staleness.
 
 ### 2.6 Reconnect and supervision
+
+[Read in place by step S7b: Reconnect clears the supervisor's restart history, so the operator's press starts a new budget of five restarts. A supervisor stopped by its budget is started again at once by the press, and not five minutes later. See `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S7b), departure 3. The lease is sent from the main loop once per pass, not from the tick, until step S8 (the S7 departure 1, now real in code).]
 
 - **The sidecar** reconnects #1 and #2 with backoff 0.5, 1, 2 and 4 s (capped at 4). It sends `LINK st=down` at the
   first missed-poll threshold.
@@ -1866,6 +1870,7 @@ sends CLEAR_FAULT before the window opens must fail.
   - Then it closes all sockets (linger 0) and exits.
 - **Orphan.** No HELLO within 5 s of start, or no lease for 5 s while disarmed, means the sidecar exits.
 - **Orderly shutdown** (the server's shutdown block :11938-11969):
+  [Step S7b writes steps 1 and 2, BYE and the 1 s wait with the kill, under `plc-sim` and `plc-bench`. Step 3, the disposal of the stop leg's keeper, is not written and no step names it yet. See `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S7b), departure 7.]
   1. `BYE`. The sidecar stops the heartbeat, queues DISARM (a host write, so queued), flushes with a 500 ms bound, and
      exits.
   2. The server waits up to 1 s for exit, then kills.
@@ -2286,7 +2291,9 @@ S0 to S15 need no hardware, and no decision except S10's sub-item, S11's two rec
 - Owned by step S8, as the row says: the connections #1 and #2, the lease sender in the tick and in `Step-HeadPlcLink`, `observe_stop_epoch` being called with each STOP_EPOCH read, the parent-death STOP_REQ on #2 (pending decision 16), and the listener that drops queued jobs on a generation bump.
 - Owned by step S13: the Persian text of `head_plc_reconnect_busy`.
 
-Recorded in `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S7 addendum). No PowerShell test has been run in any environment for S7.
+Recorded in `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S7 addendum). No PowerShell test has been run in any environment for S7. [Superseded in place by the step S7b status below: S7 is complete.]
+
+**Status, 2026-11-03 (step S7b).** S7 is complete, and its entry is `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S7b). The server side is written under `plc-sim` and `plc-bench` only: the sidecar's process functions in `headplc.ps1` (the command line in the server's quoting form, the READY parse, the start with its 5 s READY bound and its 2 s connect bound, the token on stdin after READY, the nudge port set on the leg after READY, the HELLO, a non-blocking HL1 send in which WOULDBLOCK is HL1 loss, the lease line, the backoff of 1, 2, 5 and 10 s with at most five restarts in five minutes and then `stopped`, the Reconnect refusal, and the BYE-and-kill stop); the TCP connect, the lease, the supervision and the Reconnect route in `webui-server.ps1`, with the route refused while a run is active or paused or the machine is armed; the shutdown BYE; the HL1 `STOPPED` line after `Invoke-HeadPlcStopFire`; and the launcher's `head_link` match with its pin. `scripts/test_head_plc_link.ps1` is written as the S7 part of its row. Still open, with the step that owns each: the link's #1 and #2 connections, the lease from the tick and from Step-HeadPlcLink, the parent-death STOP_REQ on #2, STOPACK and `observe_stop_epoch` (step S8, decision 16 for the parent-death write); the Persian text of `head_plc_reconnect_busy` (step S13); the stop leg's keeper disposal in the shutdown block (no step names it); the status or journal row of the supervisor (no step names it); and the start under `plc-t13` and `plc-machine` (step S17 and the gate). The door's stop sends no `STOPPED` line, as step S7 departure 4 has it; that stands. Residual 8 stays open, and nothing in this step models a stop accepted by two of the three controllers.
 
 **What runs end to end in CI.** Under `plc-sim`, everything through S13 runs in CI in two halves, because machine_sim
 runs on a model clock and the mock in real time (§1.4):

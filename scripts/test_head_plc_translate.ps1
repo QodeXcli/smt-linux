@@ -111,7 +111,9 @@ if ($null -ne $fnAst) {
 try {
     . (Join-Path $Root 'headplc.ps1')
     $script:sentLines = @()
-    function Send-HeadLinkLine($sock, [string]$line) { $script:sentLines += $line; return 'sent' }
+    # $script:sendAnswer is what the stub answers once it is set (section (5) makes a write fail); '' answers 'sent', as before.
+    $script:sendAnswer = ''
+    function Send-HeadLinkLine($sock, [string]$line) { $script:sentLines += $line; if ([string]$script:sendAnswer -ceq '') { return 'sent' }; return [string]$script:sendAnswer }
 
     Check ((Test-HeadPlcSeqReached 5 5) -and (-not (Test-HeadPlcSeqReached 6 5))) '(3) serial compare: DONE_SEQ has reached SEQ when equal, and not when behind'
     Check ((Test-HeadPlcSeqReached 65535 0) -and (-not (Test-HeadPlcSeqReached 0 65535))) '(3) serial compare holds across the 16-bit wrap'
@@ -437,6 +439,146 @@ try {
 }
 catch {
     'FAIL  (4) the S9b checks threw: ' + $_.Exception.Message + ' at ' + [string]$_.InvocationInfo.ScriptLineNumber
+    $fails = $fails + 1
+}
+
+# ============ (5) step S9c: the head.plc_ticket rows (docs/HEAD-BACKEND.md section 8.4) ============
+# A row is queued on the link once, when a ticket reaches DONE (the DONE sweep), REFUSED (a REQ write that the socket refuses, or the
+# sidecar's RES st=REFUSED) or EXPIRED (the sidecar's RES st=EXPIRED). The tick writes the queue, through Apply-HeadPlcTicketRows in
+# webui-server.ps1. The builders, the queue, the writers and the tick are checked here. The tick is Update-HeadPlcLink and
+# Apply-HeadPlcTicketRows, taken from webui-server.ps1 by their syntax trees. Send-HeadLinkLine is the stub of section (3), and
+# $script:sendAnswer makes a write fail. No socket is opened and nothing is sent.
+try {
+    $script:headBackend = 'plc-sim'
+    $script:s9cEnter = @()
+    function Enter-HeadPlcSafeState([string]$cause) { $script:s9cEnter += $cause }
+    . ([scriptblock]::Create((Get-WebuiFnText 'Apply-HeadPlcTicketRows')))
+    . ([scriptblock]::Create((Get-WebuiFnText 'Update-HeadPlcLink')))
+    $okFields9c = @{ done_seq = '100'; done = '4'; aborted = '0' }
+    # A link with its sidecar socket (a stub), its id counter at lastId and an empty queue.
+    function New-LinkS9c([long]$lastId) {
+        $hx = New-HeadLinkState
+        $hx.nextId = $lastId
+        $hx.sock = 'stub'
+        $hx.linkUp = $true
+        return $hx
+    }
+    # The head.plc_ticket calls the tick has made, in order. Each entry is the stub's array (kind, message, data).
+    function Get-S9cRows {
+        $rows = @($script:journalRows | Where-Object { [string]$_[0] -ceq 'head.plc_ticket' })
+        return ,$rows
+    }
+
+    # ---- the pure builders
+    $tkX = @{ seq = [long]-1; op = 'MOVE_REL' }
+    $rowDone = New-HeadPlcTicketRow 9 @{ seq = [long]30; op = 'MOVE_ABS' } 'DONE' ''
+    Check ((([long]$rowDone.ticket) -eq 9) -and ([string]$rowDone.state -ceq 'DONE') -and ([long]$rowDone.seq -eq 30) -and ([string]$rowDone.outcome -ceq 'done: DONE_SEQ reached the SEQ, the axis DONE bit is set and ABORTED is clear')) '(5) the DONE row: the ticket, the DONE state, its seq and the outcome text'
+    Check ([string](New-HeadPlcTicketRow 7 $tkX 'REFUSED' '').outcome -ceq 'refused: no reason given') '(5) a REFUSED row with no reason says so'
+    Check ([string](New-HeadPlcTicketRow 7 $tkX 'REFUSED' 'busy').why -ceq 'busy') '(5) a REFUSED row carries its reason'
+    Check ([string](New-HeadPlcTicketRow 7 $tkX 'EXPIRED' '').outcome -ceq 'expired: queued past the sidecar bound, reported by the sidecar as never sent') '(5) an EXPIRED row says what the sidecar reported'
+    Check (($null -eq (New-HeadPlcTicketRow 7 $tkX 'DROPPED' 'stop')) -and ($null -eq (New-HeadPlcTicketRow 7 $tkX 'LOST' 'unconfirmed')) -and ($null -eq (New-HeadPlcTicketRow 7 $tkX 'ACKED' ''))) '(5) no row for DROPPED, LOST or ACKED (the S9b restart rows keep their own writer)'
+
+    # ---- the DONE sweep queues one row per ticket, and a valve ticket none
+    $script:headLink = New-LinkS9c 0
+    $hl = $script:headLink
+    $tkD = @{ id = 9; kind = 'move'; op = 'MOVE_ABS'; state = 'ACKED'; seq = [long]100; axes = @(2); journaled = $false; why = '' }
+    $hl.tickets['9'] = $tkD
+    $hl.tickets['10'] = @{ id = 10; kind = 'valve'; op = 'VALVE_SET'; state = 'ACKED'; seq = [long]101; axes = @(); journaled = $false; why = '' }
+    $movedS = Update-HeadPlcDone $hl.tickets $okFields9c $hl
+    Check (($movedS -eq 1) -and ($hl.journal.Count -eq 1)) '(5) DONE sweep: one move ticket moves and queues one row, and the valve ticket queues none'
+    Check ((([long]$hl.journal[0].ticket) -eq 9) -and ([string]$hl.journal[0].op -ceq 'MOVE_ABS') -and ([long]$hl.journal[0].seq -eq 100) -and ([string]$hl.journal[0].state -ceq 'DONE')) '(5) the DONE row names the ticket, its op, its seq and the DONE state'
+    Check ([bool]$tkD.journaled) '(5) the moved ticket carries its journaled mark'
+    $movedS2 = Update-HeadPlcDone $hl.tickets $okFields9c $hl
+    Check (($movedS2 -eq 0) -and ($hl.journal.Count -eq 1)) '(5) one row per ticket: a DONE ticket is not moved again and queues no second row'
+    Check ((-not (Add-HeadPlcTicketRow $hl 9 $tkD 'REFUSED' 'busy')) -and ($hl.journal.Count -eq 1)) '(5) one row per ticket: a journaled ticket takes no second row, whatever its state'
+
+    # ---- a REQ write that the socket refuses is a REFUSED row; a refusal before the write is not
+    $script:sendAnswer = 'would_block'
+    $script:headLink = New-LinkS9c 4
+    $hlW = $script:headLink
+    $rW = Submit-HeadPlcLine 'op=MOVE_REL ax=2 tgt=50 spd=1000 acc=20000 want=Z' 'MOVE_REL'
+    Check ((-not $rW.ok) -and ([string]$rW.why -ceq 'would_block') -and ([bool]$hlW.lost)) '(5) a REQ write that would block is REFUSED with its result, and the link is marked lost'
+    Check (($hlW.journal.Count -eq 1) -and ([long]$hlW.journal[0].ticket -eq 5) -and ([string]$hlW.journal[0].outcome -ceq 'refused: would_block') -and ([string]$hlW.journal[0].op -ceq 'MOVE_REL') -and ([long]$hlW.journal[0].seq -eq -1)) '(5) the failed write queues one REFUSED row: ticket 5, outcome refused: would_block, op MOVE_REL, seq -1 (none)'
+    $script:sendAnswer = 'short_write'
+    $script:headLink = New-LinkS9c 0
+    $hlS = $script:headLink
+    [void](Submit-HeadPlcLine 'op=VALVE_SET mask=1 value=1' 'VALVE_SET')
+    Check (($hlS.journal.Count -eq 1) -and ([string]$hlS.journal[0].outcome -ceq 'refused: short_write')) '(5) a short write is REFUSED too: refused: short_write'
+    $script:sendAnswer = ''
+    $script:headLink = New-LinkS9c 0
+    $hlNL = $script:headLink
+    $hlNL.sock = $null
+    $rNL = Submit-HeadPlcLine 'op=VALVE_SET mask=1 value=1' 'VALVE_SET'
+    Check (([string]$rNL.why -ceq 'no_link') -and ($hlNL.journal.Count -eq 0)) '(5) no_link is answered to the caller and is not journaled'
+    $hlNL.sock = 'stub'
+    $rBB = Submit-HeadPlcLine 'op=bad;body' 'MOVE_ABS'
+    Check (([string]$rBB.why -ceq 'bad_body') -and ($hlNL.journal.Count -eq 0)) '(5) bad_body is answered to the caller and is not journaled'
+    $hlOk = New-LinkS9c 0
+    $script:headLink = $hlOk
+    $rOk = Submit-HeadPlcOp (New-HeadPlcValveOp 1 $true)
+    Check (($rOk.ok) -and ($hlOk.journal.Count -eq 0) -and ([string]$hlOk.tickets['1'].state -ceq 'SUBMITTED') -and ([string]$hlOk.tickets['1'].op -ceq 'VALVE_SET')) '(5) a written REQ queues no row, and its ticket keeps its op'
+
+    # ---- the sidecar's RES lines: REFUSED and EXPIRED are queued with the ticket's op; DROPPED is not; a second end queues nothing
+    $script:headLink = New-LinkS9c 0
+    $hlRes = $script:headLink
+    [void](Submit-HeadPlcLine 'op=MOVE_ABS ax=2 tgt=50 spd=1000 acc=20000 want=Z' 'MOVE_ABS')
+    [void](Submit-HeadPlcLine 'op=MOVE_ABS ax=2 tgt=60 spd=1000 acc=20000 want=Z' 'MOVE_ABS')
+    [void](Submit-HeadPlcLine 'op=MOVE_ABS ax=2 tgt=70 spd=1000 acc=20000 want=Z' 'MOVE_ABS')
+    $resA = Set-HeadPlcLinkLine $hlRes 'RES id=1 st=REFUSED why=busy' 0.0
+    Check ((($resA -ceq 'RES')) -and ($hlRes.journal.Count -eq 1) -and ([string]$hlRes.journal[0].outcome -ceq 'refused: busy') -and ([string]$hlRes.journal[0].op -ceq 'MOVE_ABS') -and ([string]$hlRes.tickets['1'].state -ceq 'REFUSED')) '(5) RES st=REFUSED why=busy: one REFUSED row, with the op of the ticket and outcome refused: busy'
+    $resB = Set-HeadPlcLinkLine $hlRes 'RES id=2 st=DROPPED why=stop' 0.0
+    Check ((($resB -ceq 'RES')) -and ($hlRes.journal.Count -eq 1) -and ([string]$hlRes.tickets['2'].state -ceq 'DROPPED')) '(5) RES st=DROPPED: the ticket is DROPPED and no row is queued'
+    $resC = Set-HeadPlcLinkLine $hlRes 'RES id=3 st=EXPIRED' 0.0
+    Check ((($resC -ceq 'RES')) -and ($hlRes.journal.Count -eq 2) -and ([string]$hlRes.journal[1].outcome -ceq 'expired: queued past the sidecar bound, reported by the sidecar as never sent') -and ([long]$hlRes.journal[1].seq -eq -1)) '(5) RES st=EXPIRED: one EXPIRED row, with seq -1 (none)'
+    $resD = Set-HeadPlcLinkLine $hlRes 'RES id=1 st=REFUSED why=again' 0.0
+    Check (($hlRes.journal.Count -eq 2) -and ([string]$hlRes.tickets['1'].why -ceq 'busy')) '(5) a second end for an ended ticket queues nothing, and keeps the first reason'
+    [void](Submit-HeadPlcLine 'op=MOVE_ABS ax=2 tgt=80 spd=1000 acc=20000 want=Z' 'MOVE_ABS')
+    $hlRes.tickets['4'].kind = 'move'
+    $hlRes.tickets['4'].state = 'ACKED'
+    $hlRes.tickets['4'].seq = [long]100
+    $hlRes.tickets['4'].axes = @(2)
+    [void](Update-HeadPlcDone $hlRes.tickets $okFields9c $hlRes)
+    Check (($hlRes.journal.Count -eq 3) -and ([string]$hlRes.journal[2].state -ceq 'DONE')) '(5) the sweep queues the DONE row of ticket 4 after the REFUSED and EXPIRED rows'
+    [void](Set-HeadPlcLinkLine $hlRes 'RES id=4 st=REFUSED why=late' 0.0)
+    Check ($hlRes.journal.Count -eq 3) '(5) a REFUSED end that follows a DONE row queues no second row for that ticket'
+
+    # ---- the tick: the queue is written in the order it was queued, and a later tick writes nothing more
+    $script:journalRows = @()
+    $script:s9cEnter = @()
+    $script:headLink = New-LinkS9c 10
+    $hlT = $script:headLink
+    $hlT.st = @{ fields = @{ done_seq = '30'; done = '4'; aborted = '0'; cv = '0'; z = '0:0:0:0:0:0:0:0'; r = '0:0:0:0:0:0:0:0' }; ageMs = 0.0; recvMs = 0.0 }
+    $hlT.tickets['9'] = @{ id = 9; kind = 'move'; op = 'MOVE_ABS'; state = 'ACKED'; seq = [long]30; axes = @(2); journaled = $false; why = '' }
+    $script:sendAnswer = 'busy'
+    [void](Submit-HeadPlcOp (New-HeadPlcValveOp 1 $true))
+    $script:sendAnswer = ''
+    Check ((([string]$hlT.tickets['11'].state) -ceq 'REFUSED') -and ($hlT.journal.Count -eq 1)) '(5) the valve ticket 11 is REFUSED by a busy write and queued once, before the tick'
+    $hlT.sock = $null
+    Update-HeadPlcLink
+    $tickRows = Get-S9cRows
+    Check ($tickRows.Count -eq 2) ('(5) the tick writes the two queued rows (found ' + $tickRows.Count + ')')
+    if ($tickRows.Count -eq 2) {
+        Check ([string]$tickRows[0][1] -ceq 'head PLC ticket 11: refused: busy (op VALVE_SET, seq none)') '(5) the first row written is the REFUSED one of ticket 11, which was queued first'
+        Check ([string]$tickRows[1][1] -ceq 'head PLC ticket 9: done: DONE_SEQ reached the SEQ, the axis DONE bit is set and ABORTED is clear (op MOVE_ABS, seq 30)') '(5) the second row written is the DONE row of ticket 9, from the sweep of the same tick'
+        Check ([long]$tickRows[0][2].ticket -eq 11) '(5) the row data is the row itself (ticket 11)'
+    }
+    Check ($hlT.journal.Count -eq 0) '(5) the queue is empty after the tick'
+    Update-HeadPlcLink
+    Check ((Get-S9cRows).Count -eq 2) '(5) a later tick writes no second row'
+
+    # ---- under vendor-udp the tick writes nothing and drains nothing
+    $script:headBackend = 'vendor-udp'
+    $hlV = New-LinkS9c 0
+    [void]$hlV.journal.Add(@{ ticket = 1; op = 'MOVE_ABS'; seq = [long]-1; state = 'REFUSED'; why = 'x'; outcome = 'refused: x'; result = '' })
+    $script:headLink = $hlV
+    $script:journalRows = @()
+    Apply-HeadPlcTicketRows
+    Update-HeadPlcLink
+    Check (((Get-S9cRows).Count -eq 0) -and ($hlV.journal.Count -eq 1)) '(5) under vendor-udp the tick writes no head.plc_ticket row and leaves the queue as it is'
+    $script:headBackend = 'plc-sim'
+}
+catch {
+    'FAIL  (5) the S9c checks threw: ' + $_.Exception.Message + ' at ' + [string]$_.InvocationInfo.ScriptLineNumber
     $fails = $fails + 1
 }
 

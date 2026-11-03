@@ -45,6 +45,8 @@
 #       Update-HeadPlcLink, Get-HeadBoardProblem, Wait-HeadPlcTicket, Get-ServedStopText and, step S8b, Enter-HeadPlcSafeState.
 #   (15) step S8b: Send-HeadPlcStopAck (the STOPACK line, its epoch from the newest fresh ST, its refusals and its HL1 loss), and the
 #       static wiring of Update-HeadPlcStopVerdict, which sends it once, under the ACKNOWLEDGED verdict only.
+#   (16) step S9c: the drain queues the head.plc_ticket rows of its RES lines and writes none, and the tick's wiring (the DONE sweep,
+#       then the queue, written once, under its guard).
 #
 # What it does NOT prove: that the sidecar starts and answers on this machine (the live process is not run here; the Python sidecar's
 # own suite covers its side of the protocol), that the Windows PowerShell 5.1 parse and run of this file have been done (they have
@@ -1197,6 +1199,46 @@ Check $ackUnderIf '(15) the STOPACK call is under the ACKNOWLEDGED test, not und
 $hpRaw = [System.IO.File]::ReadAllText($Headplc)
 $ackAt = $hpRaw.IndexOf('function Send-HeadPlcStopAck')
 Check (($ackAt -gt 0) -and ($hpRaw.Substring([Math]::Max(0, $ackAt - 1000), [Math]::Min(1000, $ackAt)).Contains('pending decision 16'))) '(15) the STOPACK sender'"'"'s comment names pending decision 16, and says the parent-death write is not this line'
+
+# ============ (16) step S9c: the drain queues its head.plc_ticket rows and writes none; the tick's wiring ============
+# Step-HeadPlcLink (the drain) queues the REFUSED and EXPIRED rows of the RES lines it reads, on the link, and writes no journal row
+# itself. Write-Journal is a stub here that records each call, and the count must stay at zero. The tick's wiring is read from the syntax
+# trees of webui-server.ps1 and headplc.ps1. The tick itself is run in translate section (5).
+function Write-Journal([string]$kind, [string]$msg = '', $data = $null, [string]$subj = '') { $script:s16Kinds += $kind }
+$script:s16Kinds = @()
+$script:headBackend = 'plc-sim'
+$script:fakeNowMs = 0.0
+$h16 = New-S13Link ("RES id=1 st=REFUSED why=busy`nRES id=2 st=EXPIRED`nRES id=3 st=DROPPED why=stop`n")
+$h16.mainTid = [int][System.Threading.Thread]::CurrentThread.ManagedThreadId
+$h16.nextId = [long]3
+$h16.tickets['1'] = @{ id = 1; kind = 'valve'; op = 'VALVE_SET'; state = 'QUEUED'; seq = [long]-1; why = ''; journaled = $false; axes = @() }
+$h16.tickets['2'] = @{ id = 2; kind = 'move'; op = 'MOVE_REL'; state = 'QUEUED'; seq = [long]-1; why = ''; journaled = $false; axes = @(2) }
+$h16.tickets['3'] = @{ id = 3; kind = 'move'; op = 'MOVE_REL'; state = 'QUEUED'; seq = [long]-1; why = ''; journaled = $false; axes = @(2) }
+$script:headLink = $h16
+$cause16 = [string](Step-HeadPlcLink $true)
+Check ((@($h16.journal).Count -eq 2) -and ([string]$h16.journal[0].outcome -ceq 'refused: busy') -and ([string]$h16.journal[0].op -ceq 'VALVE_SET') -and ([long]$h16.journal[0].ticket -eq 1)) '(16) the drain queues the REFUSED row of ticket 1, with its op and outcome refused: busy'
+Check ((([string]$h16.journal[1].outcome).StartsWith('expired:')) -and ([long]$h16.journal[1].ticket -eq 2)) '(16) the drain queues the EXPIRED row of ticket 2'
+Check ((([string]$h16.tickets['3'].state) -ceq 'DROPPED') -and (-not [bool]$h16.tickets['3'].journaled)) '(16) a DROPPED ticket is not queued'
+Check (@($script:s16Kinds).Count -eq 0) '(16) the drain writes no journal row: Write-Journal is never called'
+
+# The tick's wiring. The queue is written by one call in Update-HeadPlcLink, behind its own ${function:} guard, and after the DONE sweep,
+# which is called with the link so that the rows it queues are on it.
+$applyDefs16 = @(Get-TopFn $srv 'Apply-HeadPlcTicketRows')
+Check ($applyDefs16.Count -eq 1) ('(16) Apply-HeadPlcTicketRows is defined once, at the top level of webui-server.ps1 (found ' + $applyDefs16.Count + ')')
+$applyCalls16 = @(Get-CommandsNamed $srv 'Apply-HeadPlcTicketRows')
+Check (($applyCalls16.Count -eq 1) -and ((Get-EnclosingFnName $applyCalls16[0]) -ceq 'Update-HeadPlcLink')) ('(16) the queue is written by one call, in Update-HeadPlcLink (found ' + $applyCalls16.Count + ')')
+$applyGuard16 = $false
+if ($applyCalls16.Count -eq 1) {
+    $ifp = $applyCalls16[0].Parent
+    while (($null -ne $ifp) -and (-not ($ifp -is [System.Management.Automation.Language.IfStatementAst]))) { $ifp = $ifp.Parent }
+    if (($null -ne $ifp) -and ([string]$ifp.Clauses[0].Item1.Extent.Text).Contains('function:Apply-HeadPlcTicketRows')) { $applyGuard16 = $true }
+}
+Check $applyGuard16 '(16) that call sits behind ${function:Apply-HeadPlcTicketRows}, so a missing function is not thrown'
+$doneCalls16 = @()
+foreach ($dc in @(Get-CommandsNamed $srv 'Update-HeadPlcDone')) { if ((Get-EnclosingFnName $dc) -ceq 'Update-HeadPlcLink') { $doneCalls16 += $dc } }
+Check (($doneCalls16.Count -eq 1) -and ([string]$doneCalls16[0].CommandElements[-1].Extent.Text -ceq '$script:headLink')) '(16) the tick calls the DONE sweep once, with the link as its third argument'
+Check (($doneCalls16.Count -eq 1) -and ($applyCalls16.Count -eq 1) -and ($doneCalls16[0].Extent.StartOffset -lt $applyCalls16[0].Extent.StartOffset)) '(16) the DONE sweep comes before the queue is written, so a row the sweep queues goes out in the same tick'
+Check (@(Get-CommandsNamed $hp 'Write-Journal').Count -eq 0) '(16) headplc.ps1 calls Write-Journal nowhere: the rows reach the journal only through the tick'
 
 "checks: $($script:total), failures: $($script:fails)"
 if ($script:fails -gt 0) { exit 1 }

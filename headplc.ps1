@@ -1413,8 +1413,9 @@ function Get-HeadPlcDoneReport($ticket, $fields, [int]$axis) {
 }
 
 # Moves every ACKED move ticket to DONE when the rule above holds for each of its axes (its ticket.axes). Called with the newest ST fields.
-# Returns the number of tickets it moved. Nothing is sent.
-function Update-HeadPlcDone($tickets, $fields) {
+# Returns the number of tickets it moved. Nothing is sent. Step S9c: when the link $hl is given, each ticket that moves is queued for its
+# head.plc_ticket row on that link (section 8.4), and the tick writes it. Without a link nothing is queued.
+function Update-HeadPlcDone($tickets, $fields, $hl = $null) {
     $moved = 0
     if ($null -eq $tickets) { return 0 }
     foreach ($key in @($tickets.Keys)) {
@@ -1426,7 +1427,10 @@ function Update-HeadPlcDone($tickets, $fields) {
             $rep = Get-HeadPlcDoneReport $t $fields ([int]$a)
             if (-not $rep.done) { $allDone = $false }
         }
-        if ($allDone -and (Set-HeadPlcTicketState $t 'DONE' '')) { $moved = $moved + 1 }
+        if ($allDone -and (Set-HeadPlcTicketState $t 'DONE' '')) {
+            $moved = $moved + 1
+            [void](Add-HeadPlcTicketRow $hl ([long]$key) $t 'DONE' '')
+        }
     }
     return $moved
 }
@@ -1633,13 +1637,14 @@ function Submit-HeadPlcOp($op = $null) {
     }
     $conv = ConvertTo-HeadPlcRequest $op
     if (-not $conv.ok) { return @{ ok = $false; code = [string]$conv.code; why = [string]$conv.why; ticket = [long]0; state = '' } }
-    $r = Submit-HeadPlcLine ([string]$conv.body)
+    $r = Submit-HeadPlcLine ([string]$conv.body) ([string]$op.op)
     $hl = $script:headLink
     if (($r.ticket -gt 0) -and ($null -ne $hl)) {
         $t = $hl.tickets[[string]$r.ticket]
         if ($null -ne $t) {
             if ([string]$op.op -ceq 'VALVE_SET') {
                 $t.kind = 'valve'
+                $t.op = 'VALVE_SET'
                 $t.value = [long]$op.value
                 $t.mask = [long]$op.mask
             } else {
@@ -2421,7 +2426,7 @@ function New-HeadLinkState {
     return @{ proc = $null; sock = $null; token = ''; tcp = 0; nudge = 0; mainTid = 0; leaseN = 0; lastLeaseMs = -1.0; lost = $false; stopGen = 0; sup = (New-HeadLinkSupervisor)
         nextId = 0; tickets = @{}; tokenAnswers = @{}; inbuf = ''; st = $null; linkUp = $false; linkWhy = ''; contractBad = $false
         unresolved = $null; restart = $null; malformed = 0; unhandled = 0; stepBusy = $false; wasArmed = $false; epochBase = [long]0; bootBase = [long]0
-        lastDrainMs = -1.0 }
+        lastDrainMs = -1.0; journal = (New-Object System.Collections.ArrayList) }
 }
 
 $script:headLink = New-HeadLinkState
@@ -2508,9 +2513,11 @@ function Get-HeadPlcNumField($fields, [string]$key) {
     return [long]$v
 }
 
-# A new ticket (section 2.4). The state is the one the server last received, and why is the reason it gave when it ended.
-function New-HeadPlcTicket([long]$id, [string]$state, [string]$why) {
-    return @{ id = $id; state = $state; why = $why; seq = [long]-1 }
+# A new ticket (section 2.4). The state is the one the server last received, and why is the reason it gave when it ended. op is the
+# op the ticket was submitted with (step S9c names it in the ticket's row; '' when the caller gives none). journaled is set once the
+# ticket's head.plc_ticket row is queued (section 8.4, step S9c).
+function New-HeadPlcTicket([long]$id, [string]$state, [string]$why, [string]$op = '') {
+    return @{ id = $id; state = $state; why = $why; seq = [long]-1; op = $op; journaled = $false }
 }
 
 # Moves a ticket to the state the sidecar reported (section 2.4). It never moves backward, and an ended ticket stays ended, so a ticket never
@@ -2529,6 +2536,46 @@ function Set-HeadPlcTicketState($ticket, [string]$state, [string]$why) {
     if ($newRank -eq 0) { return $false }
     if ($newRank -le (Get-HeadPlcTicketRank $cur)) { return $false }
     $ticket.state = $state
+    return $true
+}
+
+# ---- Step S9c (docs/HEAD-BACKEND.md section 8.4; docs/SAFETY-RESIDUALS.md, step S9c): the ordinary head.plc_ticket rows ----
+# A ticket that the DONE sweep moves to DONE, or that the sidecar ends REFUSED or EXPIRED, is queued once, on its link, as one row.
+# Nothing here writes to the journal or sends
+# anything: the tick writes the queue (Apply-HeadPlcTicketRows, webui-server.ps1), so a row queued by a drain inside a wait is written
+# at the next tick. WARNING: not a safety function. A row is the host's reading of what the sidecar reported and of the ST it read. The
+# standing residuals of docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs a person; there is no external device
+# monitoring and no guard interlock; racking (Y1 against Y2) is undetected; residual 8 of docs/HEAD-BACKEND.md is open.
+
+# The row for one ticket that reached DONE, REFUSED or EXPIRED (section 8.4). Returns $null for any other state. The outcome is
+# '<state>: <detail>', in the pattern of the LOST rows (section 2.3). seq is -1 when the ticket has none. Pure.
+function New-HeadPlcTicketRow([long]$id, $ticket, [string]$state, [string]$why) {
+    $seq = [long]$ticket.seq
+    $op = [string]$ticket.op
+    if ($state -ceq 'DONE') {
+        return @{ ticket = $id; op = $op; seq = $seq; state = 'DONE'; why = ''; outcome = 'done: DONE_SEQ reached the SEQ, the axis DONE bit is set and ABORTED is clear'; result = '' }
+    }
+    if ($state -ceq 'REFUSED') {
+        $reason = $why
+        if ($reason -ceq '') { $reason = 'no reason given' }
+        return @{ ticket = $id; op = $op; seq = $seq; state = 'REFUSED'; why = $reason; outcome = ('refused: ' + $reason); result = '' }
+    }
+    if ($state -ceq 'EXPIRED') {
+        return @{ ticket = $id; op = $op; seq = $seq; state = 'EXPIRED'; why = ''; outcome = 'expired: queued past the sidecar bound, reported by the sidecar as never sent'; result = '' }
+    }
+    return $null
+}
+
+# Queues the row of a ticket that has just reached DONE, REFUSED or EXPIRED, on the link's journal list. Returns $true when a row was
+# queued. A ticket is queued at most once (its journaled mark). $hl is the link; $null queues nothing. Nothing is written to the journal here.
+function Add-HeadPlcTicketRow($hl, [long]$id, $ticket, [string]$state, [string]$why) {
+    if (($null -eq $hl) -or ($null -eq $ticket)) { return $false }
+    if ([bool]$ticket.journaled) { return $false }
+    $row = New-HeadPlcTicketRow $id $ticket $state $why
+    if ($null -eq $row) { return $false }
+    if ($null -eq $hl.journal) { $hl.journal = New-Object System.Collections.ArrayList }
+    [void]$hl.journal.Add($row)
+    $ticket.journaled = $true
     return $true
 }
 
@@ -2552,9 +2599,10 @@ function Test-HeadPlcTicketReached([long]$id, [string]$untilState) {
 # The non-blocking submit (section 2.4). Writes one REQ line on the HL1 socket and returns at once, with the ticket in state SUBMITTED. The body
 # is the command's fields after the id; it may hold only the HL1 value set and spaces, and it may not be longer than 400 characters. Any send that
 # is not 'sent' (a WOULDBLOCK, a short write, another error) is HL1 loss: the ticket is REFUSED with that result as its reason, and the link is
-# marked lost, so the pass restarts the sidecar. With no socket nothing is sent and the ticket is REFUSED with no_link. No caller in this step
-# (step S9 wires the call sites); Submit-HeadPlcOp still refuses.
-function Submit-HeadPlcLine([string]$body) {
+# marked lost, so the pass restarts the sidecar. With no socket nothing is sent and the ticket is REFUSED with no_link. Submit-HeadPlcOp is its caller (step S9). Step S9c: a write that the
+# socket refuses is also queued for its REFUSED row (section 8.4);
+# a refusal before the write (no_link, bad_body) is not queued.
+function Submit-HeadPlcLine([string]$body, [string]$op = '') {
     $hl = $script:headLink
     if ($null -eq $hl) { return @{ ok = $false; ticket = [long]0; state = 'REFUSED'; why = 'no_link' } }
     $hl.nextId = [long]$hl.nextId + 1
@@ -2570,10 +2618,12 @@ function Submit-HeadPlcLine([string]$body) {
     $inv = [System.Globalization.CultureInfo]::InvariantCulture
     $r = Send-HeadLinkLine $hl.sock ('REQ id=' + $id.ToString($inv) + ' ' + $body)
     if ($r -ceq 'sent') {
-        $hl.tickets[[string]$id] = (New-HeadPlcTicket $id 'SUBMITTED' '')
+        $hl.tickets[[string]$id] = (New-HeadPlcTicket $id 'SUBMITTED' '' $op)
         return @{ ok = $true; ticket = $id; state = 'SUBMITTED'; why = '' }
     }
-    $hl.tickets[[string]$id] = (New-HeadPlcTicket $id 'REFUSED' $r)
+    $tkW = (New-HeadPlcTicket $id 'REFUSED' $r $op)
+    $hl.tickets[[string]$id] = $tkW
+    [void](Add-HeadPlcTicketRow $hl $id $tkW 'REFUSED' $r)
     $hl.lost = $true
     return @{ ok = $false; ticket = $id; state = 'REFUSED'; why = $r }
 }
@@ -2655,8 +2705,16 @@ function Set-HeadPlcLinkLine($hl, [string]$line, [double]$nowMs) {
             if (Set-HeadPlcTicketState $t 'ACKED' '') { $t.seq = $seq }
             return 'RES'
         }
+        # A RES st=DONE moves the ticket to DONE here and queues no row: the sidecar sends it only for a CFG job, which the host never
+        # submits. A move's DONE row is written by the sweep (Update-HeadPlcDone), see the S9c block.
         if ((Get-HeadPlcTicketRank $st) -gt 0) { [void](Set-HeadPlcTicketState $t $st ''); return 'RES' }
-        if (Test-HeadPlcTicketEnded $st) { [void](Set-HeadPlcTicketState $t $st ([string]$f['why'])); return 'RES' }
+        if (Test-HeadPlcTicketEnded $st) {
+            # Step S9c: a REFUSED or EXPIRED end is queued for its head.plc_ticket row (section 8.4). DROPPED and LOST are not written here.
+            if (Set-HeadPlcTicketState $t $st ([string]$f['why'])) {
+                if (($st -ceq 'REFUSED') -or ($st -ceq 'EXPIRED')) { [void](Add-HeadPlcTicketRow $hl $id $t $st ([string]$t.why)) }
+            }
+            return 'RES'
+        }
         $hl.malformed = [long]$hl.malformed + 1
         return 'malformed'
     }

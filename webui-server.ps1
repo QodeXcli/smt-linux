@@ -6981,6 +6981,28 @@ function Apply-HeadPlcRestartLoss {
     }
 }
 
+# Step S9c (docs/HEAD-BACKEND.md section 8.4; docs/SAFETY-RESIDUALS.md, step S9c): writes the head.plc_ticket rows queued on the link, in
+# the order they were queued (headplc.ps1: New-HeadPlcTicketRow and Add-HeadPlcTicketRow). Under plc-sim and plc-bench only. Sends nothing
+# and moves nothing. The rows record the host's reading of what the sidecar reported, and they stop nothing. WARNING: not a safety
+# function. The standing residuals of docs/SAFETY-RESIDUALS.md hold: no external device monitoring, no guard interlock, a single-channel
+# E-stop that needs a person, and racking undetected.
+function Apply-HeadPlcTicketRows {
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        try {
+            $hl = $script:headLink
+            if (($null -eq $hl) -or ($null -eq $hl.journal)) { return }
+            $rows = @($hl.journal.ToArray())
+            $hl.journal.Clear()
+            foreach ($row in $rows) {
+                $seqText = 'none'
+                if ([long]$row.seq -ge 0) { $seqText = [string]$row.seq }
+                $msg = 'head PLC ticket ' + [string]$row.ticket + ': ' + [string]$row.outcome + ' (op ' + [string]$row.op + ', seq ' + $seqText + ')'
+                Write-Journal "head.plc_ticket" $msg $row ""
+            }
+        } catch { }
+    }
+}
+
 # ---- Production-cycle plan step 13: measuring Z timing (/api/head/z-timing) --------------------------------
 # A measurement makes two strokes through Move-NozzleZ, down to the depth and back up to the height the nozzle had. For
 # each stroke, every head report that arrives within window_ms of its command is timed from the command: the head
@@ -9331,12 +9353,15 @@ function Update-HeadPlcLink {
     }
     # Step S9: the DONE rule over the newest ST, and the valve belief from the tickets and VALVE_STATE.
     if (($null -ne $script:headLink) -and ($null -ne $script:headLink.st) -and ($null -ne ${function:Update-HeadPlcDone})) {
-        try { [void](Update-HeadPlcDone $script:headLink.tickets $script:headLink.st.fields) } catch { }
+        try { [void](Update-HeadPlcDone $script:headLink.tickets $script:headLink.st.fields $script:headLink) } catch { }
         if ($null -ne ${function:Sync-HeadPlcValveBelief}) { Sync-HeadPlcValveBelief }
     }
     # Step S9b: the RESTART line's tickets (applied once, each journalled), then the Z heights read back from the ST count (after the DONE sweep,
     # so a move that has just reached DONE is read back at once). Both sit behind the backend test in their own functions.
     if ($null -ne ${function:Apply-HeadPlcRestartLoss}) { Apply-HeadPlcRestartLoss }
+    # Step S9c: the head.plc_ticket rows queued on the link (the DONE rows of the sweep above, and the REFUSED and EXPIRED rows of the
+    # drain and of a failed REQ write), one journal row each, in the order they were queued. Behind the backend test in its own function.
+    if ($null -ne ${function:Apply-HeadPlcTicketRows}) { Apply-HeadPlcTicketRows }
     if ($null -ne ${function:Sync-HeadPlcZHeights}) { Sync-HeadPlcZHeights }
 }
 

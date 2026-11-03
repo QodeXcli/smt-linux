@@ -6617,3 +6617,27 @@ Each row carries the ticket id, its `op`, its `seq` (`none` when unknown), its `
 - The vendor golden file: not this step's. `scripts/test_vendor_udp_golden.ps1` stays red until it is committed.
 - Windows PowerShell 5.1: none of this step's tests have been run on it.
 - `scripts/test_journal_store.py` has one FAIL that predates this step ("A STOP arrived during the raise of nozzle N", named in the S9b addendum). It is not changed here.
+
+## 2026-11-03 (software, nothing fitted) - step S9c addendum: the checks, what they found, and what stays open
+
+**Checks run.** Under pwsh 7.4.14, on Linux. The Windows PowerShell 5.1 run has not been done.
+- `scripts/test_head_plc_translate.ps1`: 194 ok, 0 failures. Section (5) is the new S9c section.
+- `scripts/test_head_plc_link.ps1`: 255 checks, 0 failures. Section (16) is the new S9c section.
+- `scripts/test_head_backend_isolation.ps1`: 36 ok, 0 failures. Section (7) is the new S9c section.
+- `scripts/test_supervision.ps1`: 112 ok. `scripts/test_head_backend_resolve.ps1`: 185 ok. `scripts/test_head_plc_waits.ps1`: 22 ok. `scripts/test_event_log.ps1`: 161 ok. All 0 failures.
+- Python: `python3 -I -m unittest discover -s head-plc/host -p "test_head_*.py"`: 171 tests, OK.
+- `python3 -I scripts/test_journal_store.py`: 382 PASS and 1 FAIL, "every refusal message classifies to a cause other than refusal_other". That is the failure the S9b addendum names. This step does not change it.
+- Full suite, `scripts/run_ps_tests.ps1 -Node /opt/node22/bin/node -TimeoutSec 280`: 64 passed, 1 failed, which is `scripts/test_vendor_udp_golden.ps1`. The failure is `scripts/golden/vendor-udp-frames.txt is missing`, as the entry above expects. Nothing else failed.
+
+**Reading check for Windows PowerShell 5.1.** The lines this step adds contain no ternary, no `??`, no `?.`, no `&&`, no `||` and no `ForEach-Object -Parallel`. The three test files are ASCII. `headplc.ps1` is ASCII after its byte-order mark. `webui-server.ps1` has the same 363 non-ASCII lines as the commit before this step, and it is byte-order-marked.
+
+**Found while testing, and changed.**
+- A comment in `Submit-HeadPlcLine` still said that no caller existed in this step. It now names `Submit-HeadPlcOp` as the caller. Comment only.
+- The S9c block of `headplc.ps1` said every ticket that reaches DONE is queued. That is not true of one path. A `RES st=DONE` from the sidecar moves a ticket to DONE in `Set-HeadPlcLinkLine` and queues no row. The sidecar sends that line only for a CFG job (`head-plc/host/head_link_service.py`, `_run_cfg_jobs`), and the host never submits CFG, so no move ticket reaches that path today. The comment now says so, and the gap is listed under open items.
+
+**Found, not changed.** A `RES st=REFUSED` that arrives after the DONE sweep has marked a ticket DONE moves its state to REFUSED. That is the existing rule of `Set-HeadPlcTicketState`, and this step does not change it. The journal keeps the DONE row, so the one-row rule holds, but the ticket's state and its row then disagree.
+
+**Open, in addition to the list in the entry above.**
+- A `RES st=DONE` from the sidecar writes no row. It can occur only for a CFG job, so it is not reached today. A future step that submits CFG, or that reads a DONE from any other path, must queue the row.
+- The state and the row disagree after a REFUSED that follows a DONE, as stated above.
+- Nothing has run on Windows PowerShell 5.1. The reading check above is the only check of that dialect.

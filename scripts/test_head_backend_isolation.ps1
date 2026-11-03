@@ -17,6 +17,9 @@
 #       of a head-backend test, and that branch records one not_applicable entry for the head frames.
 #   (6) The stop table carries the backend to the door's runspace (section 3.1), and no headplc function name is defined in any
 #       other root script.
+#   (7) Step S9c: Apply-HeadPlcTicketRows, the one writer of the head.plc_ticket rows of the link, is defined once in webui-server.ps1,
+#       behind the backend test, and its one caller is the tick, behind its ${function:} guard. headplc.ps1 calls Write-Journal nowhere,
+#       and its row builders name no journal write and no forbidden command.
 #
 # What it does NOT prove: that the guards are correct in every path, that the resolver is right, or anything about the PLC, the
 # machine or any gate. Its checks are static: a green run says the calls are where section 9.3 says they are. The PowerShell 5.1
@@ -202,6 +205,8 @@ try {
         # readback plan, the restart plan's applier, and Get-HeadPropertyValue, which reads plc.motion and the scale in Move-NozzleZPlc and
         # Move-NozzleRPlc (it is defined in headplc.ps1, so it counts here). Each call sits in the backend test's try, as the S9 calls do.
         'Get-HeadPlcZSyncPlan', 'Get-HeadPropertyValue', 'New-HeadPlcRMoveOp', 'New-HeadPlcZMoveOp', 'Set-HeadPlcRestartLoss'
+        # Step S9c adds no headplc call from webui-server.ps1: Update-HeadPlcDone takes the link as a third argument (the same function), and
+        # Apply-HeadPlcTicketRows is defined in webui-server.ps1, not in headplc.ps1, so it is not listed here (section (7) checks it).
     )
     $gotHits = @($hitsInServer | Sort-Object -Unique)
     $missingHits = @($wantHits | Where-Object { $gotHits -notcontains $_ })
@@ -327,6 +332,62 @@ try {
     Check ($clashes.Count -eq 0) ('(6) no other root-level script defines a headplc function name' + $(if ($clashes.Count -gt 0) { ' (' + ($clashes -join '; ') + ')' } else { '' }))
 } catch {
     'FAIL  (6) the stop-table or name-clash check threw: ' + $_.Exception.Message
+    $fails = $fails + 1
+}
+
+# ============ (7) step S9c: the head.plc_ticket writer is in webui-server.ps1, behind the backend test; headplc.ps1 writes nothing ============
+# Apply-HeadPlcTicketRows is the one place the S9c rows reach the journal. It is defined once. Its first statement is the backend test, and
+# its one Write-Journal call sits inside that test. Its one caller is the tick (Update-HeadPlcLink), behind its own ${function:} guard. The
+# row builders in headplc.ps1 (New-HeadPlcTicketRow and Add-HeadPlcTicketRow) name no journal call and no forbidden command, and headplc.ps1
+# calls Write-Journal nowhere.
+try {
+    $applyDefs = @($wRead.Tree.FindAll({ param($a) ($a -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($a.Name -ceq 'Apply-HeadPlcTicketRows') }, $true))
+    Check ($applyDefs.Count -eq 1) ('(7) Apply-HeadPlcTicketRows is defined once in webui-server.ps1 (found ' + $applyDefs.Count + ')')
+    if ($applyDefs.Count -eq 1) {
+        $apFn = $applyDefs[0]
+        $apBody = @(Get-FnStatements $apFn)
+        $apFirst = $apBody[0]
+        $apFirstOk = $false
+        if ($apFirst -is [System.Management.Automation.Language.IfStatementAst]) {
+            $apCond = $apFirst.Clauses[0].Item1.Extent.Text
+            $apFirstOk = $apCond.Contains('headBackend') -and $apCond.Contains('plc-sim') -and $apCond.Contains('plc-bench')
+        }
+        Check $apFirstOk '(7) the first statement of Apply-HeadPlcTicketRows is the backend test (plc-sim or plc-bench), before any row is read'
+        $apWrites = @(Get-Commands $apFn | Where-Object { [string]$_.GetCommandName() -ceq 'Write-Journal' })
+        Check ($apWrites.Count -eq 1) ('(7) Apply-HeadPlcTicketRows calls Write-Journal once (found ' + $apWrites.Count + ')')
+        if (($apWrites.Count -eq 1) -and ($apFirst -is [System.Management.Automation.Language.IfStatementAst])) {
+            $apBlock = $apFirst.Clauses[0].Item2.Extent
+            $inBackend = ($apWrites[0].Extent.StartOffset -ge $apBlock.StartOffset) -and ($apWrites[0].Extent.EndOffset -le $apBlock.EndOffset)
+            Check $inBackend '(7) that Write-Journal call is inside the backend test, so vendor-udp writes no row'
+        }
+    }
+    $apCalls = @(Get-Commands $wRead.Tree | Where-Object { [string]$_.GetCommandName() -ceq 'Apply-HeadPlcTicketRows' })
+    Check ($apCalls.Count -eq 1) ('(7) webui-server.ps1 calls Apply-HeadPlcTicketRows once (found ' + $apCalls.Count + ')')
+    if ($apCalls.Count -eq 1) {
+        $apCaller = Get-Ancestor $apCalls[0] 'FunctionDefinitionAst'
+        $apCallerName = ''
+        if ($null -ne $apCaller) { $apCallerName = [string]$apCaller.Name }
+        Check ($apCallerName -ceq 'Update-HeadPlcLink') '(7) that call is in Update-HeadPlcLink, the tick'
+        $apGuard = Get-Ancestor $apCalls[0] 'IfStatementAst'
+        $apGuardOk = ($null -ne $apGuard) -and $apGuard.Clauses[0].Item1.Extent.Text.Contains('function:Apply-HeadPlcTicketRows')
+        Check $apGuardOk '(7) that call sits behind ${function:Apply-HeadPlcTicketRows}, so a missing function is not thrown'
+    }
+    $rowFnNames = @('New-HeadPlcTicketRow', 'Add-HeadPlcTicketRow')
+    $rowCallCount = 0
+    $rowBad = @()
+    foreach ($c in $hpCmds) {
+        $encFn = Get-Ancestor $c 'FunctionDefinitionAst'
+        if (($null -ne $encFn) -and ($rowFnNames -contains [string]$encFn.Name)) {
+            $rowCallCount++
+            $rnm = [string]$c.GetCommandName()
+            if (($rnm -ceq 'Write-Journal') -or ($forbidden -contains $rnm)) { $rowBad += ($rnm + '@' + $c.Extent.StartLineNumber) }
+        }
+    }
+    Check (($rowCallCount -gt 0) -and ($rowBad.Count -eq 0)) ('(7) the S9c row builders in headplc.ps1 call no journal write and no forbidden command (their calls: ' + $rowCallCount + '; bad: ' + ($rowBad -join '; ') + ')')
+    $hpJournal = @($hpCmds | Where-Object { [string]$_.GetCommandName() -ceq 'Write-Journal' })
+    Check ($hpJournal.Count -eq 0) ('(7) headplc.ps1 calls Write-Journal nowhere (found ' + $hpJournal.Count + ')')
+} catch {
+    'FAIL  (7) the S9c writer checks threw: ' + $_.Exception.Message
     $fails = $fails + 1
 }
 

@@ -6206,3 +6206,69 @@ This addendum records what the step S7b code commit does and what its tests show
   - ⚠ The `Stop-Ours` kill of `head_link` on a launch is a kill without a disarm. The launcher comment says so, with these residuals.
 
 **Commit order.** This addendum and the in-place note in `docs/HEAD-BACKEND.md` section 2.3 are the third commit, "SAFETY-RESIDUALS: step S7b addendum". The code is the second, "step S7b: the server side of the head PLC sidecar". The S7b entry is the first, already on the branch as 224d494.
+
+## 2026-11-03 (software, nothing fitted) - step S8: the head PLC link client in PowerShell (tickets, non-blocking submit, Step-HeadPlcLink and the lease), its wiring into the stop-serving waits and the tick, the link-down and PLC self-stop causes, and the wait texts; the sidecar's own connections to the PLC are not in this step
+
+**What this is.** Step S8 of `docs/HEAD-BACKEND.md` section 10, whose row names the step. It implements the server's side of the HL1 link as that row and sections 2.1, 2.3 to 2.6, 2.8, 6.3, 7.1 and 7.2 of the design describe it. Nothing here sends a datagram to any machine address, writes to a PLC, commands motion, arms anything or powers anything. Every socket this step touches is the server's loopback HL1 socket to the sidecar, and under `vendor-udp` none is touched. This entry is written before the code, as the standing rule requires.
+
+**What the step changes (planned; the code commit lands it).**
+
+- `headplc.ps1`, on the main thread, under `plc-sim` and `plc-bench` only:
+  - an HL1 line reader with the sidecar's rules (verb, key and value patterns, a line of at most 1024 characters, malformed lines dropped and counted);
+  - a ticket table that moves only forward, never reports a later state than it received, and ends in a terminal state (`REFUSED`, `DROPPED`, `EXPIRED` or `LOST`) that nothing overwrites;
+  - `Submit-HeadPlcLine`, the non-blocking submit: one `REQ` line on the non-blocking HL1 socket, returning `@{ ticket; state = 'SUBMITTED' }` at once. A WOULDBLOCK, a short write or any other error on the send is HL1 loss: the ticket is `REFUSED` and the link is marked lost;
+  - a non-blocking drain of the HL1 socket (`Available` and `Receive`, never a blocking read), which keeps the newest `ST` line with its receipt time, the `LINK` state, the `RES` answers, and the grants, denials, `UNRESOLVED` and `RESTART` lines for later steps;
+  - `Test-HeadPlcStStale`: the `ST` line is stale when its `age_ms` plus the time since its receipt is over 300 ms, judged after a drain;
+  - `Step-HeadPlcLink`, the only lease sender besides the tick: it sends `LEASE` when one is due (250 ms), drains, and returns a stop cause or `$null`. It calls none of the tick's functions and never enters the safe state itself;
+  - `Get-HeadPlcStepCause`, the causes of section 2.8, found only while the machine is armed: `head_plc_link_lost` (`LINK st=down`, or a stale `ST`), `head_plc_watchdog` (the PLC reads `STOP_LATCHED` or `WDOG_TRIPPED`, or `STOP_CAUSE` is `WATCHDOG`, or `STOP_EPOCH` moves), and `head_plc_fault` (a `FAULT` word that is not zero, or a `BOOT_COUNT` that changes while armed);
+  - `Get-HeadPlcProblem`, the problem text that `Get-HeadBoardProblem` returns under `plc` (`head_plc_link_down`, `head_plc_contract`), judged from the newest `ST` as of the last drain;
+  - `Get-HeadPlcCauseWords` and the wait text it builds: `Stopped: the head PLC <link was lost | watchdog tripped | reported a fault> during <what>.`
+- `webui-server.ps1`:
+  - `Test-StopRequested` calls `Step-HeadPlcLink` after its door check, under the inline backend test. A cause sets `$script:stopServedCause`, enters the safe state with that cause, and returns `$true`;
+  - `Wait-AxesIdle` calls `Step-HeadPlcLink` on each pass under the same test;
+  - `Wait-IdleServingStop`, `Exit-HomeSensor` and `Invoke-GantryHome` clear `$script:stopServedCause` on entry and pick the head-PLC wait text when a head-PLC cause was served. Under `vendor-udp` the cause is never set and the vendor text is unchanged;
+  - `Update-HeadPlcLink` is the tick's step, inserted after `Update-BoardReports`. It calls `Step-HeadPlcLink` and enters the safe state with a cause when the machine is armed;
+  - `Wait-HeadPlcTicket` waits for a ticket with a bound of 1500 ms, calling `Test-StopRequested` on every pass, and answers the state last received;
+  - `Get-HeadBoardProblem` returns `Get-HeadPlcProblem` under `plc`;
+  - `Invoke-HeadLinkPass` no longer sends the lease. It keeps the process, HL1-loss and supervision checks.
+- `scripts/test_supervision.ps1` gains `Step-HeadPlcLink` in `$homingFns` and `Update-HeadPlcLink` in `$tickCallers`.
+- `scripts/test_head_plc_link.ps1` is extended to the S8 part of its row. `scripts/test_head_backend_isolation.ps1` `$wantHits` names the new calls the server makes.
+
+**What the step does not change.**
+
+- `vendor-udp` stays the default. Its frames and their order do not change. Every new call from existing code sits behind the backend test or a function guard, with a try and a catch.
+- `head_link_service.py`, `head-plc/` and `docs/JOURNAL.md` are not changed. **The sidecar's connections #1 `main` and #2 `hb` are not in this step**, so the sidecar still sends no `ST`, `LINK`, `RES` or `GRANT` line that a PLC produced. Under `plc-sim` the link is therefore down in practice, and nothing arms. The sidecar's STOPACK and `observe_stop_epoch` calls, the parent-death STOP_REQ on #2 and the listener that drops queued jobs on a generation bump are not in this step either.
+- `Submit-HeadPlcOp` still answers `head_backend_refused` until step S9 wires the call sites. `Submit-HeadPlcLine` has no caller in this step, and no REQ is sent.
+- No ARM, no CFG, no TOK, no RESOLVE and no ACKRESTART is sent. The lease carries `resetwin=0` and `armgen=0`, as in step S7b.
+- `docs/HEAD-PLC-GATE.json` is not touched and the verdict stays NO-GO. Nothing is written between the gate markers.
+- No journal kind is added. `head_plc_link_lost`, `head_plc_watchdog` and `head_plc_fault` are passed to `Enter-SafeState` as causes, and `journal_store.py` does not classify them yet (`docs/HEAD-BACKEND.md` section 8.4 names them, and no step's row owns their registration).
+- `SafetyResidual::AS_BUILT`, `smt-contract` and the C# source of the stop leg (with its SHA-256 pin) are unchanged. No safety function is added.
+- `test_head_plc_waits.ps1` is not written. Its claim, that a 30 s homing wait does not trip the PLC's watchdog, needs a sidecar that beats, and the beat needs connection #2 and an armed PLC. Both are later steps.
+
+**Departures and readings, each stated.**
+
+1. **The lease moves.** Step S7b sent the lease from `Invoke-HeadLinkPass`, once per main-loop pass, and noted that a wait longer than 5 s could orphan the sidecar (S7b departure 1, S7b addendum departure 4). From this step the lease is sent by `Update-HeadPlcLink` in the tick and by `Step-HeadPlcLink` in each stop-serving wait, as sections 2.1 and 7.1 have it. The orphan exit of a long wait is removed by this change, once the wait calls `Step-HeadPlcLink`.
+2. **`Get-HeadPlcProblem` does not drain.** Section 2.5 says that code which did not drain drains first. A route that drained would have to keep any stop cause the drain found, and this step has nowhere to keep one. So the problem text is judged from the newest `ST` as of the last drain, and the tick drains on every pass.
+3. **`Wait-HeadPlcTicket` sleeps 10 ms between passes**, not `Socket.Poll(20000 µs)` as section 2.4 has it. The socket is an object that `headplc.ps1` does not name, and a sleep keeps the wait's stop check on the same cadence as the other waits in `webui-server.ps1`.
+4. **The staleness rule runs on every drain**, not only in the wait. A stale `ST` with the machine not armed is the link-down state of `Get-HeadPlcProblem`, not a stop.
+5. **The head-PLC causes are registered in the wait texts and the safe-state reasons only**, not in the journal (departure list above).
+
+**Decisions.** Decisions 16 and 17 of `docs/HEAD-BACKEND.md` section 12 are **not decided**. The parent-death STOP_REQ on #2 is pending decision 16 and is not written in this step. Nothing in this step decides the nudge's place or the double write. Decision 15 stays as recorded in the 2026-11-03 decision 15 entry.
+
+**Residuals, restated and not softened.**
+
+- ⚠ The E-stop is single-channel and needs a person. It is installed and cuts the motor power path, and nothing stops this machine automatically except software that may itself have failed. Its state is mapped to no controller input, so a press is not recorded, and `STOP_CAUSE` has no E-stop value.
+- ⚠ There is no external device monitoring (EDM) and no guard interlock.
+- ⚠ No controller or drive enforces a travel limit. The gantry's soft limits live only in this server, and the head PLC's Z limits apply only to commands that carry a valid count.
+- ⚠ Y1 and Y2 racking is undetected on every topology described in this repo.
+- ⚠ The vendor boards acknowledge nothing. "Sent" means "left this PC".
+- ⚠ The effect of 106r on a Z lift is unproven, and its warning stays in every stop text.
+- ⚠ A stop must reach three controllers over three links. Only the E-stop is known to reach all three. The arm gate and the admission check are per command, not per link. This step adds no model of a stop accepted by two of the three. Residual 8 of `docs/HEAD-BACKEND.md` stays open.
+- ⚠ The lease, the staleness rule, the wait texts and the causes are host-side rules. They are not a safety function, and the PLC does not see the lease. A watchdog trip on the PLC is the designed stop when the beat stops, and that is unproven until G6 (residual 11 of `docs/HEAD-BACKEND.md`).
+- ⚠ The head PLC is an uncertified device with opaque firmware and unknown retention, and its Ethernet writes are unauthenticated.
+- ⚠ A verdict of ACKNOWLEDGED shows that the PLC latched the stop and consumed STOP_REQ. It does not show that the axes stopped.
+- ⚠ While the sidecar has no PLC connection, a head-PLC cause cannot come from the PLC at all. The link-down state is then the honest state, and it is not a measurement that the PLC is unreachable.
+
+**Checks the step is written to pass.** `scripts/test_head_plc_link.ps1` (its S8 part), `scripts/test_supervision.ps1` (the two names), `scripts/test_head_backend_isolation.ps1` (the hit list), `scripts/test_head_backend_resolve.ps1` (unchanged expectations), `scripts/test_head_plc_stop_core.ps1`, `scripts/test_head_plc_stop_leg.ps1`, `scripts/test_head_plc_door.ps1`, `scripts/test_stop_legs_vendor.ps1`, `scripts/test_main_gap.ps1`, `scripts/test_launcher_journal.ps1`, `scripts/test_run_busy_allowlist.ps1`, and `python3 -I -m unittest discover -s head-plc/host -p "test_head_*.py"` (unchanged, since no Python file changes). The full `scripts/run_ps_tests.ps1` is run under pwsh 7.4.14 in this environment. Windows PowerShell 5.1 is not available here, so the 5.1 constructs are checked by reading.
+
+**Commit order.** This entry and the in-place marks in `docs/HEAD-BACKEND.md` are the first commit, "SAFETY-RESIDUALS and design docs: step S8". The code and the tests are the second, "step S8: the head PLC link client in PowerShell". The third, "SAFETY-RESIDUALS: step S8 addendum", records what the tests showed and what is not done.

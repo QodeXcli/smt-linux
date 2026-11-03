@@ -5693,3 +5693,62 @@ Residuals 9 to 13 of `docs/HEAD-BACKEND.md` are not touched, and none is closed 
 **Not run, not fitted.** Nothing was run against any machine, and nothing was fitted. No PowerShell is installed where this was written, so `scripts/test_head_plc_python.ps1` is checked by reading only and is not claimed to pass; it runs in CI and on the machine PC. The Python tests are run after their code is written, and the result is reported with the step, not claimed here.
 
 **Written with this entry (same branch, same day), in this order.** This entry, then `docs/HEAD-BACKEND.md` (one status line added to §9.1 and one to §9.3, after the existing text, which is not changed). The first commit of the step holds those two documents. The second commit holds the three new files named above and nothing else. No statement is reworded and no `⚠` line is touched.
+
+## 2026-11-03 (software, nothing fitted) - step S3: headplc.ps1 skeleton, backend resolution, the gate and modes, the evidence latch
+
+**What this is.** Step S3 of `docs/HEAD-BACKEND.md` (§10, the S3 row, and §1, §3.1, §9.3) adds the host side of backend selection. It is written so that `vendor-udp`, the default and the only backend a machine without `head-backend.json` can have, runs as it did before. Nothing here sends a datagram to any machine address, writes to a PLC, commands motion or powers anything. The step adds:
+
+- `headplc.ps1` (new, at the repo root, dot-sourced by `webui-server.ps1` beside `cycle.ps1`). It holds `Resolve-HeadBackend`, which reads `head-backend.json` and the gate file `docs/HEAD-PLC-GATE.json`, checks both, and returns one of `vendor-udp`, `plc-sim`, `plc-bench`, `plc-t13` or `refused`; the gate's validation and its GO check, which recomputes the SHA-256 of the body between the two gate markers and honours a GO only when it equals `residuals_sha256`; the T13 window check (at most 120 minutes, containing the current UTC time); the literal-address rules, which refuse the ZMC, gantry and head /24s derived from `$ZmcIp`, `$GantryIp` and `$HeadIp`; the machine-evidence test (`$controllerConnected` unless `$script:zmcSimulated` is set, a local NIC on a refused /24 other than loopback, and a gantry board report unless `$script:zmcSimulated` is set); a C# 5 `SmtHeadPlc.V1.NetWatch`, which only sets a flag when `NetworkChange.NetworkAddressChanged` fires, so that no PowerShell delegate runs on a thread-pool thread; the latch, which in `plc-sim` and `plc-bench` calls `Enter-SafeState` with cause `head_backend_evidence` and then latches `refused`, and in `plc-t13` latches `refused` with cause `head_backend_t13_expired` once `t13_window.to` has passed; and two refusal stubs, `Submit-HeadPlcOp` and `Get-HeadArmRefusal`, which answer `head_backend_refused` because no PLC site is wired yet.
+- `webui-server.ps1`:
+  - `headplc.ps1` is dot-sourced behind `Test-Path`, beside `cycle.ps1`.
+  - Backend resolution runs once, straight after `$stateFile`, before the first `Try-ConnectZmc`.
+  - `Try-ConnectZmc` returns `$false` as its first statement, before any ping or ZMC call, under `plc-sim` and `plc-bench`, and records `ZMC connection refused: head backend <mode> forbids a machine`. That covers its four callers.
+  - `Send-Head-Udp` returns `$false` before it opens a socket when the backend is not `vendor-udp`, and sets `$script:headUdpError`.
+  - `$stopSync` carries `headBackend` into the door's runspace, and the door's preamble reads it.
+  - When the backend is not `vendor-udp`, `Invoke-SentinelDoor` records one `not_applicable` entry (`Add-SentinelNotApplicable`) in place of its two head frames. That entry is not counted, and `Invoke-SoftwareStop` files it under `frames_not_applicable`, never under `frames_sent` or `frames_not_sent`. Under `vendor-udp` no entry carries the flag and the record is unchanged.
+  - `Invoke-Arm` refuses before it releases any halt when the backend is not `vendor-udp`, with `head_backend_refused: head PLC not wired`. It does not set `armed`.
+  - `Update-BoardReports` calls `Invoke-HeadEvidenceCheck` under `plc-sim`, `plc-bench` and `plc-t13`, inside a try that fails closed (a throw latches `refused`).
+- `scripts/sim/machine_sim.ps1` sets `$script:zmcSimulated = $true` beside its `$script:controllerConnected = $true`. No other file sets it.
+- `.gitignore` gains `/head-backend.json`, and `head-backend.example.json` is committed at the repo root with `vendor-udp`.
+- Tests: `scripts/test_head_backend_resolve.ps1` is extended, `scripts/test_head_plc_translate.ps1` is new and covers the Send-Head-Udp guard only, and `scripts/test_head_backend_isolation.ps1` is new and is a static scan only.
+
+**What it does not change.**
+
+- `vendor-udp` stays the default. Its frames and their order do not change: each new call from existing code sits behind the inline backend test, and the door's `not_applicable` entry and the `frames_not_applicable` line are reached only when the backend is not `vendor-udp`.
+- No gate moves. `docs/HEAD-PLC-GATE.json` stays NO-GO with every gate open, and nothing is written between the gate markers of this file.
+- Decision 15 is DECIDED (option A), as its own entry records, and this step does not change that. Decisions 16 and 17 are NOT decided. S3 needs neither. Where S3's code depends on them, it is labelled "pending decision 16" or "pending decision 17" in the code.
+- ⚠ **Pending decision 16.** Under `plc-sim` and `plc-bench` a software stop reaches no head device and no PLC in this step: the head frames are recorded as `not_applicable`, and the stop leg (the C# `Fire()` of S5 and S6) does not exist yet. The record now says "not applicable", not "not sent". It does not say that anything was stopped, and it must not be read as a stop. The head board already reaches no device, and that is unchanged.
+- No journal kind and no cause are added. `docs/JOURNAL.md` and `journal_store.py` are unchanged. The latch passes `head_backend_evidence` and `head_backend_t13_expired` to `Enter-SafeState`, as the design states them, and `journal_store.py` `CAUSES` does not classify them yet. Registering them changes the classifier version, so it belongs with the journal change (open below).
+- Nothing is sent to the PLC, not even to the mock. No file under `head-plc/` changes, and the Python tests of `head-plc/host` are not changed by this step.
+- `SafetyResidual::AS_BUILT` (`smt-contract/src/safety_state.rs`) is unchanged, and no safety function is added.
+
+**What is not done in this step (open, with the reason).**
+
+1. `scripts/test_head_plc_door.ps1` (real loopback receivers under plc) is not written.
+2. The third replay mode of `scripts/test_vendor_udp_golden.ps1` is not added. The golden file is still not committed.
+3. The header chip, `/api/status.head_backend`, `/api/machine.head_backend`, the startup console line and the page are not done.
+4. The journal kind `head.backend` and the causes `head_backend_evidence` and `head_backend_t13_expired` are not registered in `journal_store.py` or `docs/JOURNAL.md`.
+5. `Submit-HeadPlcOp` is the only PLC refusal. The twelve call sites and their early PLC branches are step S9.
+6. The Reset route's checks after Invoke-Arm are step S11. Until then a refused arm under `plc` can still reach the Reset route's usual text. The Persian refusal text for `refused` is step S13.
+7. `scripts/test_head_backend_isolation.ps1` is a static scan of the names this step adds. It is not the test of §9.3 that loads `webui-server.ps1` alone with `headplc.ps1` absent.
+8. The §9.3 checks that need a running server (the four Try-ConnectZmc callers in a live run, the resolution order at run time) are checked by static text only.
+9. `scripts/test_head_plc_translate.ps1` checks only the Send-Head-Udp guard. The rest of its row is step S9.
+
+**Residuals, as they stand after this entry (restated, not softened).** The standing residuals of `docs/HEAD-BACKEND.md` and of this file are carried unchanged:
+
+- ⚠ The E-stop is single-channel and needs a person. Nothing stops this machine automatically except software that may itself have failed.
+- ⚠ There is no external device monitoring (EDM) and no guard interlock.
+- ⚠ No controller or drive enforces a travel limit, and Y1/Y2 racking is undetected.
+- ⚠ The vendor boards acknowledge nothing: "sent" means "left this PC".
+- ⚠ The effect of 106r on a Z lift is unproven.
+- ⚠ Nothing models a stop accepted by two of three controllers.
+- ⚠ The head leg of every software stop reaches no device today: the vendor head board burned on 2026-10-29, and the head PLC is not fitted. Under `plc-sim` and `plc-bench` it is recorded as not applicable (pending decision 16).
+- ⚠ The PLC's Z and R positions are commanded counts, not measurements. Whether a train runs on after an abort is UNKNOWN until T8 and T15.
+- ⚠ The PLC's interlocks are not a safety function. Under `plc`, no home sensor confirms a nozzle's top.
+- ⚠ `UnverifiedRotationFeedback` stays active.
+- ⚠ The hold-or-drop decision and the stop and E-stop arrangement for the head remain open owner decisions (decisions 1 and 16).
+- ⚠ The machine-evidence latch is a proxy. It notices a ZMC, a NIC on the machine's /24s or a gantry report, and it notices nothing else. An E-stop press is still recorded nowhere.
+
+**Not run, not fitted.** Nothing was run against any machine, and nothing was fitted. No PowerShell is installed where this was written, so every .ps1 this step adds or changes is checked by reading only. `scripts/test_head_backend_resolve.ps1`, `scripts/test_head_plc_translate.ps1` and `scripts/test_head_backend_isolation.ps1` are not claimed to pass. They run in CI (pwsh 7) and on the machine PC under Windows PowerShell 5.1 through `scripts/run_ps_tests.ps1`. The Python tests of `head-plc/host` were run, and their result is reported with the step.
+
+**Written with this entry (same branch, same day), in this order.** This entry; then `docs/HEAD-BACKEND.md`, which gets one status note at the end of §1.2, §1.4, §1.5, §3.1, §9.2 and §9.3 and one after the paragraph below the §10 table. No existing statement is reworded or deleted, and no `⚠` line is touched. `docs/HEAD-PLC.md`, `head-plc/INTERFACE.md` and `docs/JOURNAL.md` are unchanged, because S3 changes no PLC contract, no ladder and no journal kind. The first commit of the step holds this entry and the design document. The second holds the code and the tests.

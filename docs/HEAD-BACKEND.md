@@ -347,6 +347,8 @@ if (Test-Path $hbFile) {
 - `camera_service.py`, which reads the same file (§3.6);
 - the launcher, which reads it only through `/api/status` for `launcher.session_end`.
 
+**Status, 2026-11-03 (step S3).** Written: `Resolve-HeadBackend` in `headplc.ps1` (dot-sourced beside `cycle.ps1`), the resolution block straight after `$stateFile`, and the refusal as the first statement of `Try-ConnectZmc`. The resolver takes its text as a parameter as well as a path, so its checks run without a file. Resolution runs at the top level before the first `Try-ConnectZmc` call. Not written in S3: the `head_backend` blocks of `/api/status` and `/api/machine`, the startup console line and the page (S3 row and S13).
+
 ### 1.3 No auto-switch
 
 - A PLC that is unreachable, mismatched or faulted **never** falls back to `vendor-udp`.
@@ -416,6 +418,8 @@ G6 needs T13, and B's gate made T13 impossible. Card T13 of `head-plc/bench/BENC
 integration under the name `Send-Head-Udp`; this design reads it as the host integration of this document (the
 sidecar's link worker and the stop leg on #3), not as a translator behind that name (§3.1).
 
+**Status, 2026-11-03 (step S3).** Written: the gate validation with the recomputed GO hash, the mode rules in `Resolve-HeadBackend`, the T13 window check, and the latch on the end of a T13 window (`head_backend_t13_expired`). The latch runs on every tick through `Invoke-HeadEvidenceCheck`, called from `Update-BoardReports`. `plc-machine` resolves to `refused` in every case in S3. The two cause names are not yet registered in `journal_store.py`; see `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S3).
+
 ### 1.5 Machine evidence
 
 Each item below is evidence that the machine is present:
@@ -436,6 +440,8 @@ Each item below is evidence that the machine is present:
 
 In `plc-sim` or `plc-bench`, the first evidence calls `Enter-SafeState` (:8701) with cause `head_backend_evidence`, then
 latches `refused`. A journal row records which evidence it was. The cause is added to `journal_store.py` CAUSES (:419).
+
+**Status, 2026-11-03 (step S3).** Written: the three evidence items as `Test-HeadMachineEvidence`, a pure function over the values it is given; the NIC flag, set only by the C# handler of `SmtHeadPlc.V1.NetWatch`; `$script:zmcSimulated`, set in `scripts/sim/machine_sim.ps1` and in no other file; and the latch in `plc-sim` and `plc-bench` through `Invoke-HeadEvidenceCheck`. Not written: the journal row that names the evidence, because the kind `head.backend` is not registered yet.
 
 ### 1.6 What the operator does and sees
 
@@ -841,6 +847,8 @@ the stop never enters the queue (§6).
   ("keep the vendor frame strings as the internal command language … behind the name `Send-Head-Udp`"). The reason:
   a translator behind that name would turn every missed branch into a silent PLC write, where the guard turns it into
   a recorded frame that did not leave. S0 records the deviation.
+
+**Status, 2026-11-03 (step S3).** Written: the Send-Head-Udp guard as the first statement of the body, `$stopSync.headBackend` and the door preamble line, Invoke-SentinelDoor's backend branch with `Add-SentinelNotApplicable`, and the `na` filing in Invoke-SoftwareStop (`frames_not_applicable`). Not written: the early PLC branch at each queued site, which is S9. Pending decision 16: under `plc` the door records `not_applicable`, and no head stop leg exists until S5 and S6, so a software stop under `plc-sim` or `plc-bench` sends no head stop anywhere.
 
 ### 3.2 Units, scale, the 7.2 window
 
@@ -2070,6 +2078,8 @@ The `safe_state` row gains `data.legs`. Journal depth 6 is sufficient. `CLASSIFI
   itself, `scripts/golden/vendor-udp-frames.txt`, is **not** committed by S1: it is bootstrapped from a CI log, as the
   README says, so the test prints one FAIL line until then. Recorded in `docs/SAFETY-RESIDUALS.md` (2026-11-03, step S1).
 
+**Status, 2026-11-03 (step S3).** The third replay mode (with `headplc.ps1` loaded) is not added yet. `scripts/test_vendor_udp_golden.ps1` keeps its two modes, and the golden file is still not committed.
+
 ### 9.3 New PS tests (all `scripts/test_*.ps1`, discovered by run_ps_tests.ps1:82-83)
 
 A row describes the test as it stands after S18. Each step adds the assertions for the code it lands, as §10 says.
@@ -2091,6 +2101,8 @@ A row describes the test as it stands after S18. Each step adds the assertions f
 | `test_head_plc_ui_strings.mjs` | §8.3 |
 | `test_head_plc_mutation.ps1` | §9.5 |
 | `test_head_plc_machine.ps1` | **Windows, PS 5.1, real hardware only**: skipped when `$PSVersionTable.PSEdition -eq 'Core'` or there is no gate. Absolute bounds: Fire → socket send ≤ 10 ms; the keeper's coalesced write ≤ 5 ms; stop frames leave the PC within the T13 limit; the Windows parent watch. |
+
+**Status, 2026-11-03 (step S3).** Written: the S3 extensions of `scripts/test_head_backend_resolve.ps1` (the modes, the T13 window, the refused /24s, the evidence rules, the NIC flag's handler, the `zmcSimulated` rule, the count of `Try-ConnectZmc` call sites, and the static token guard over `headplc.ps1`, `webui-server.ps1` and `cycle.ps1`), `scripts/test_head_plc_translate.ps1` (the Send-Head-Udp guard only) and `scripts/test_head_backend_isolation.ps1` (a static scan only). Not written: `test_head_plc_door.ps1`, the isolation test as this row states it, and the rest of the translate test. Recorded in `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S3).
 
 **Python tests, run in the ps-tests job through `scripts/test_head_plc_python.ps1`.**
 
@@ -2213,6 +2225,8 @@ a step that needs hamed.
 | **S18** | The gate flip to GO, after G0 to G8, with the entry between the markers in SAFETY-RESIDUALS and its hash in the gate file. | **H** |
 
 S0 to S15 need no hardware, and no decision except S10's sub-item, S11's two recorded decisions and S14's drop half.
+
+**Status, 2026-11-03 (step S3).** S3 is partly done. What the entry `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S3) records as done is in the tree, and the rest of that entry's list of open items is not. The open items include the header chip and the `head_backend` status blocks, the golden's third replay mode, `test_head_plc_door.ps1`, the journal kind and its two causes, the PLC refusal at each site beyond `Submit-HeadPlcOp`, and the static isolation scan's full form. S4 has not started.
 
 **What runs end to end in CI.** Under `plc-sim`, everything through S13 runs in CI in two halves, because machine_sim
 runs on a model clock and the mock in real time (§1.4):

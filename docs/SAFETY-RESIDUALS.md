@@ -6826,3 +6826,61 @@ What the model does NOT cover, so that nothing here reads as a claim about it: t
 - The LEASE fields from the server, and the R8 declaration they carry (decision 17, pending).
 - Decision 5 (the bottom-camera centring allowance): not decided; implemented as no allowance, labelled pending.
 - Windows PowerShell 5.1: none of the PowerShell tests has been run on it.
+
+## 2026-11-03 (software, nothing fitted) - step S10b: the server side of the gantry token
+
+**Scope.** `docs/HEAD-BACKEND.md` section 10 has no table row named S10b. The S10 row is authoritative, and the S10 status and the S10 addendum list what that row left unwritten. S10b takes that list as its scope: the server side of the gantry token, the Z-down gate of section 5.2, the strict and pending beliefs of section 5.4, the `LEASE` fields `fit=` and `r8ok=`, and the interlock and mutation tests. The sidecar's arbiter is not changed.
+
+**What this step changes.** The server asks for the gantry token G before every gantry motion, releases it once the gantry has settled, and refuses a Z down without it. Step S10 wrote the sidecar's side and left the server sending no `TOK` and no `REL`, so the token restricted nothing on the machine. From this step the server sends both, and under `plc` the Z-down gate of section 5.2 is live. It runs under `plc-sim` and `plc-bench` only. Under `vendor-udp` no line of the new code runs, and a test pins that the vendor path sends no `TOK` and no `REL`. Nothing reaches a machine address, no motion is commanded, no PLC is written except the mock, and nothing is powered.
+
+- **`cycle.ps1`.** `Step-GantryTokenRequest` is the executor's request, and it never waits. It returns `held`, `pending`, `denied` or `refused`. The move op calls it before `Start-GantryMoveTo`: `held` lets the move go, `pending` and `denied` keep the op current, and `refused` faults with `gantry_token`. The z_down op waits while G is held or a `TOK` is out, for at most 1000 ms, and then refuses. `cycle.ps1` names no headplc function (section 9.4), so it calls the webui helpers below.
+- **`webui-server.ps1`.** The token state is `$script:gantryToken`, and the stamp of the last gantry MOVE is `$script:gantryLastMoveMs`. The helpers are `Send-GantryTokRequest`, `Read-GantryTokAnswer`, `Send-GantryTokRelease`, `Test-GantryIdleAttested`, `Test-GantryTokenHeld`, `Test-GantryTokenBusy`, `New-GantryTokenRefusal`, `Test-ZmcRefusedByToken`, `Reset-GantryTokenState` and `Get-NozzleZDownTokenRefusal`. The routes use `Request-GantryToken`, which is bounded at 300 ms, serves a stop while it waits, and refuses at once while a server-side Z ticket is pending, and `Release-GantryTokenIfSettled`. The tick calls `Update-GantryTokenRelease` from `Update-HeadPlcLink`, after the arrival read-back. `Invoke-Stop` revokes the server's G under `plc` and makes no request. The `Zmc-Exec` backstop refuses every motion verb of section 5.1 while G is not held, and it never opens a connection (`CONNECT(` is not matched). The `.refused` checks are at the twelve raw MOVE sites (Invoke-GantryMoveCommand, Exit-HomeSensor, the two MOVEs of Invoke-GantryHome, the two of jog, of park, of the stop position after homing and of the bottom camera) and at the gantry-board init. Start-GantryMoveTo checks G before its profile writes and, with `$raiseFirst`, requests it after the raise. The feeder visit route requests G. `/api/gantry-board/init` requests G and is refused while `$controllerConnected`.
+- **The Z-down gate (section 5.2).** `Move-NozzleZPlc` calls `Get-NozzleZDownTokenRefusal` for a down move, before anything is recorded or submitted. The gate replaces the S9 `gantry_token` refusal that `New-HeadPlcZMoveOp` made. The rule itself is `Get-HeadPlcZDownGate` in `headplc.ps1`: a pure function over eight facts, each read from live state. A fact that cannot be read is false, so the move is refused. Each condition alone refuses (tests).
+- **Beliefs (section 5.4).** Under `plc`, `Test-NozzleBelievedDown` calls `Test-HeadPlcNozzleBelievedDown`. A nozzle whose COUNT_VALID is clear is believed down (strict, unknown is down). A pending Z is believed at its target when the target is below clear. A parked nozzle is believed down unless its declaration is current (pending decision 17).
+- **`LEASE`.** The server sends `fit=`, the bit mask of fitted nozzles from `nozzle_count` (255 when the count is outside 1 to 8, so the sidecar judges all eight axes), and `r8ok=`, the current declaration.
+- **Link loss.** When the head link is lost, the server clears its token state, because the sidecar that held G is gone or is being restarted.
+
+**Decisions taken in this step, labelled in the code.**
+- **Pending decision 17, option A (the recommended option).** `r8ok` carries the declaration. No code writes that declaration yet, because it is the Reset dialog of step S11. `$script:headPlcR8Declared` is therefore `$false`, `r8ok=0` is sent, and **every grant under `plc` is refused `r8_undeclared` until S11 writes the declaration**. So under `plc` no gantry motion is granted in this step. This is the fail-closed state that the S10 addendum describes, and from this step it is in force, not inert. It changes what a `plc-sim` run can do, which is why it is stated here. Decision 17 is not decided.
+- **Pending decision 5, no allowance (the recommended option).** Unchanged. The centring move needs G, so the route raises, moves and lowers again. Labelled in the code. Decision 5 is not decided.
+- **The executor's wait (a departure, not in section 5.1).** Section 5.1 does not say what the executor's Z down does while G is still held after an arrival. G is released by the tick after the settle time, so a Z down that follows an arrival would meet G and fault. The z_down op therefore waits up to 1000 ms for G to be released, and then faults `gantry_token`. The gate still refuses while G is held. The wait decides only when the executor asks again.
+- **A stale grant (a departure).** A `GRANT` for a `TOK` sent before the server's last stop (`hl.stopGen` has moved since) is not held. The server keeps its gepoch as an orphan, and the tick sends `REL` for that gepoch once the gantry is attested idle. Until then the sidecar refuses every Z move with `token`, so the stale grant restricts Z and does not let a gantry move run.
+- **The run code.** The executor maps the `gantry_token` refusal to the existing run fault `op_refused`, not to a new run code `gantry_token` of section 8.1. A new run code needs its RUN_FA entry, and `scripts/test_run_page.mjs` counts 44 codes. Both belong to S12.
+- **New refusal codes (English only; their Persian text is S13's).** `z_down_r_busy` (the nozzle's R is busy or its R ticket is pending), `z_down_unhomed` (COUNT_VALID is clear, or the nozzle is parked) and `gantry_board_zmc_owns_axes` (the gantry-board init while the ZMC is connected). The other gate codes are the ones section 5.2 and section 8.1 already name: `z_down_no_gantry_state`, `z_down_gantry_moving` and `gantry_token`.
+- **The constants.** The token answer wait is 1000 ms (`token_wait`, the design's `token_wait_ms`), and the route bound is 300 ms. Both are constants of `headplc.ps1`. The settle time is the plc key `gantry_settle_ms`, default 150.
+
+**What this step does not change.**
+- `vendor-udp` stays the default. Under it no line of the new code runs, and the frames and their order are unchanged. A test pins that the vendor path sends no `TOK` and no `REL`.
+- No new `head.plc_ticket` row and no new journal kind. A TOK, a GRANT, a DENY and a REL write no row. `CLASSIFIER_VERSION` stays 21.
+- `head_link_service.py` is not changed. The S10 arbiter is taken as written, and no defect was found in it. The model checker is not run again by this step's code, but the Python suite runs it.
+- The three owner-review items of S10 are unchanged: departure 9 (M4), departure 11 (the axis snapshot dropped at a stop) and departure 12 (M5).
+- Decisions 16 and 17 are not decided. Decision 15 stays option A.
+- `docs/HEAD-PLC-GATE.json` is not touched, no line between the `head-plc-gate` markers is written, and the verdict stays NO-GO.
+- The golden file stays missing. That is not this step's.
+- No PowerShell test has been run on Windows PowerShell 5.1. Each `.ps1` change is checked by reading for 5.1, and the summary says so.
+
+**Residuals, restated and not softened.** The S10 residuals stand, and each line below is a limit of what this step adds.
+- ⚠ **The gantry token is a host rule, enforced in two places that are both software.** The `Zmc-Exec` backstop is in this PC's process and the sidecar's grant is in the sidecar. Nothing on the ZMC, the head PLC or the drives enforces it. A second process, or a direct ZMC call that does not pass the backstop, bypasses it.
+- ⚠ **G is held on the server's word, with idle and settle read from the ZMC's flags and a timer.** The release reads `?IDLE(0)`, `?IDLE(1)`, `?LINK_AXIS(2)`, `?VP_SPEED(2)` and the settle time. An unreadable flag refuses the release. Racking (Y1 against Y2) stays undetected.
+- ⚠ **Under `plc` no gantry motion is granted until S11 writes the Reset declaration** (pending decision 17). This is a fail-closed state. It is not a safety function, and it is not a reason to weaken the rule.
+- ⚠ **The H15 window stands** (section 6.3). A Z move or a gantry move dispatched before a stop the sidecar has not read can still reach the PLC after that stop. The grant and the ledger clear at that read.
+- ⚠ **A stale grant restricts Z until its `REL` is sent**, which needs the gantry to be attested idle. A stop does not release it on the sidecar. It is released by the tick's `REL`, not by the stop.
+- ⚠ **Decision 5 is pending.** The recommended no-allowance option is in the code, and it is not a decision. Its weakening, a 2 mm centring move with a nozzle down, is not allowed.
+- ⚠ **Parked nozzles 5 and 7 are excluded from the token only while the declaration is current** (decision 17, pending). A PLC boot, an E-stop proxy event or a link loss clears it, as section 3.4 states.
+- Residual 8 (a stop that two of three controllers accept) stays open, and nothing here models it. The S10 model checker covers the sidecar only. The PowerShell tests of this step check the server's order and each condition of the gate with fake state. They are not a model of the server.
+- The E-stop is single-channel and needs a person. There is no external device monitoring and no guard interlock. No controller or drive enforces a travel limit.
+
+**Documents amended in place (first commit).** `docs/HEAD-BACKEND.md`: the S10 status paragraph of section 10 carries a superseded mark; the S10b status paragraph is added there; the LEASE row of section 2.3 carries a superseded mark for `fit=` and `r8ok=`; section 12 decisions 5 and 17 carry status lines. `head-plc/INTERFACE.md`: the S10b status line in section 4.8. `docs/JOURNAL.md`: a paragraph for step S10b. `docs/HEAD-PLC.md` is not amended: its gantry-token line (near line 1492) names no rule that this step changes.
+
+**Test files.** New: `scripts/test_head_plc_interlock.ps1` and `scripts/test_head_plc_mutation.ps1`. Changed where their expectation was the S9 refusal or the old LEASE text: `scripts/test_head_plc_translate.ps1` and `scripts/test_head_plc_link.ps1`. Changed for the new callers: `scripts/test_head_backend_isolation.ps1`, which lists the new headplc calls of `webui-server.ps1`.
+
+**Commit order.** This entry and the in-place marks form the first commit, "SAFETY-RESIDUALS and design docs: step S10b". The code, the tests and the status paragraphs with their results form the second, "step S10b: the server side of the gantry token".
+
+**Open, with the review that owns each.**
+- Decision 17 (pending): the owner, with the declaration that step S11 writes.
+- Decision 5 (pending): hamed.
+- Departures 9, 11 and 12 of step S10: the owner.
+- The run code `gantry_token` and its RUN_FA entry: step S12.
+- The Persian texts of the three new codes: step S13.
+- The stale-grant release: a bench check that a GRANT judged after a stop is answered as this step expects, not a decision.
+- Windows PowerShell 5.1: none of the PowerShell tests has run on it.

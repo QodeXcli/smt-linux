@@ -168,6 +168,10 @@ SEARCH_DATA_CHARS = 4000             # how much of an event's data its search te
 # run_refused, for a start, pause, resume or abandon the executor refused ("Run refused: <why>"). A start refused for its body ("Run
 # plan refused: ...") keeps run_plan. A console that was not heard pauses the run (run.paused with data.reason console_lost) and is
 # not a safe state: the console_lost safe-state cause stays reserved, as before, for a stop (hamed decided it is a pause).
+# Head-backend step S1 (CLASSIFIER_VERSION stays 18): one new registered kind, server.main_gap (category system, info), written once a minute by
+# the server's tick. No rule and no cause is new, seed_catalogue upserts the kind at every start, and RECLASSIFIED_KINDS does not involve it, so
+# no database needs re-classifying and no stored row of the kind can predate it. A bump would also take the 19 that docs/HEAD-BACKEND.md sections 8.1 and
+# 8.4 reserve for the head backend's refusal rules.
 CLASSIFIER_VERSION = 18              # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
@@ -397,6 +401,11 @@ EVENT_KINDS = [
     # Production-cycle plan step 9: machine-state.json could not be written (the previous file is kept and
     # the next sync tries again). Recorded at most once a minute; the state itself is not lost from memory.
     ("state.write_failed", "system", "warning", "فایل وضعیت ماشین نوشته نشد؛ فایل قبلی نگه داشته شد و همگام‌سازی بعدی دوباره تلاش می‌کند"),
+    # Head-backend step S1 (docs/HEAD-BACKEND.md section 7.2): once a minute the server's tick writes the largest gap, p50, p99 and p99.9 of the
+    # time between the main thread's lease points (the tick, Test-StopRequested, Wait-AxesIdle). A measurement of a thread, not a safety
+    # function, and it changes no behaviour. Stored (not in NOT_STORED): the rows are the evidence the head PLC's lease numbers are set from.
+    # No CLASSIFIER_VERSION bump: no rule and no cause, seed_catalogue registers the kind at every start, and no stored row can predate it.
+    ("server.main_gap", "system", "info", "فاصلهٔ زمانی رشتهٔ اصلی سرور در دقیقهٔ گذشته (فقط اندازه‌گیری؛ رفتاری عوض نمی‌شود)"),
     ("journal.gap", "system", "warning", "شکاف ثبت: شمارهٔ رویدادها پیوسته نیست"),
     ("journal.bad_line", "system", "warning", "خط خوانده‌نشده در فایل صف"),
     ("clock.jump", "system", "warning", "ساعت ویندوز جابه‌جا شد"),

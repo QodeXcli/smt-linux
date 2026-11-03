@@ -2868,6 +2868,16 @@ check("every Write-Journal call names its kind as a quoted constant", not not_co
 unknown = sorted({k for k in written + own if k not in js.KIND_INFO or not js.KIND_INFO[k][2].strip()})
 check("every kind webui-server.ps1 writes is in EVENT_KINDS with a Persian title", not unknown, unknown)
 check("... and none of them is an E-stop kind", not [k for k in written + own if re.search(r"(^|\.)e_?stop", k)])
+# Head-backend step S1 (docs/HEAD-BACKEND.md section 7.2): the server's tick writes server.main_gap once a minute, the gaps between the
+# main thread's lease points. A measurement of a thread, not a safety function; the classifier version does not move for it.
+check("step S1: server.main_gap is registered (system, info) with a Persian title, is stored, and the server writes it from one place",
+      js.KIND_INFO.get("server.main_gap", (None, None, ""))[:2] == ("system", "info")
+      and re.search(r"[\u0600-\u06FF]", js.KIND_INFO["server.main_gap"][2]) is not None
+      and "server.main_gap" not in js.NOT_STORED
+      and written.count("server.main_gap") == 1,
+      {"info": js.KIND_INFO.get("server.main_gap"), "written": written.count("server.main_gap")})
+check("step S1: the title says it is only a measurement and changes nothing (فقط اندازه‌گیری)",
+      "فقط اندازه‌گیری" in js.KIND_INFO.get("server.main_gap", (None, None, ""))[2])
 busy = re.findall(r'Write-Journal "refusal" "((?:[^"`]|`.)*)"', SERVER)
 check("the busy answer recorded during homing classifies as busy",
       busy and all(js.classify_refusal(subst(t)) == "busy" for t in busy), busy)

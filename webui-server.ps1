@@ -765,6 +765,113 @@ function Get-MonoMs {
     return ([System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency)
 }
 
+# The gaps between this server's main-thread LEASE POINTS (head-backend design step S1, docs/HEAD-BACKEND.md section 7.2; recorded in
+# docs/SAFETY-RESIDUALS.md, 2026-11-03). A lease point is a place where, under the head PLC design, a lease would be renewed: the tick,
+# every call of Test-StopRequested, and every pass of Wait-AxesIdle (every other stop-serving wait reaches Test-StopRequested on each
+# pass, so none has a call of its own). Note-MainAlive, called there, stores the time since the previous call in this ring buffer; the
+# tick closes each minute with Write-MainGapRow, which writes one server.main_gap journal row (the largest gap, p50, p99, p99.9 and the
+# sample count) and starts the next minute. The numbers set the head PLC's lease and watchdog from evidence instead of a guess
+# (docs/HEAD-BACKEND.md section 12, decision 4).
+#   - A MEASUREMENT ONLY. It sends nothing to any board, the ZMC or any PLC, changes no answer, adds no wait, no refusal and no fault.
+#     Each call from existing code is behind a function-drive guard and a try, so a failure of it never reaches the stop path.
+#   - The state is made HERE, by the server's top level, and nowhere else: a test that loads every function but never runs this line has
+#     no state, so Note-MainAlive returns at once and Write-MainGapRow writes nothing. The clock is the performance counter
+#     (Stopwatch.GetTimestamp: monotonic, not the wall clock), never Get-MonoMs, which a simulator replaces with a model clock.
+#   - Main thread only, a plain hashtable, no lock. Note-MainAlive writes into the buffer and does nothing else: no sort, no journal call.
+#   - 65536 gaps are kept in a ring. More than that in one minute (a tight poll loop can) and the percentiles are over the newest 65536
+#     (the row says kept); the largest gap stays exact. The first call has no predecessor and records no gap.
+#   - KNOWN LIMITS: a Start-Sleep of 10 or 50 ms inside a wait is rounded up to the system timer tick, about 15.6 ms on Windows PowerShell
+#     5.1, so a gap measured inside a wait is expected near that, not near the sleep (the counter itself is finer; the row carries hi_res).
+#     A served STOP shows as a gap of at least 300 ms (the stop core's WDOG wait runs inside the poll that serves it). A thread that hangs
+#     writes no row. The cost of a call is NOT measured on Windows PowerShell 5.1.
+# WARNING Not a safety function, and it adds none. The standing residuals: the E-stop is single-channel and needs a person, and it is the
+# only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller or drive enforces
+# a travel limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so
+# a Z height is a belief; the head leg of a software stop reaches no device today; and the effect of 106r on a Z lift is unproven.
+$mainGap = @{
+    buf = (New-Object 'double[]' 65536)
+    cap = 65536
+    pos = 0
+    n = [long]0
+    maxMs = 0.0
+    last = [long]-1
+    since = [long]-1
+    msPerTick = (1000.0 / [double][System.Diagnostics.Stopwatch]::Frequency)
+    hiRes = [bool][System.Diagnostics.Stopwatch]::IsHighResolution
+    windowMs = 60000.0
+}
+
+# Records the time since the previous lease point. Returns nothing, whatever happens; called only through the guard
+# if ($null -ne ${function:Note-MainAlive}) { try { Note-MainAlive } catch { } } so that it may be absent and may fail. ⚠ Not a safety
+# function. The standing residuals: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three
+# controllers; no EDM; no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the
+# vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+function Note-MainAlive {
+    $g = $script:mainGap
+    if ($null -eq $g) { return }
+    $t = [System.Diagnostics.Stopwatch]::GetTimestamp()
+    $prev = [long]$g.last
+    $g.last = $t
+    if ($prev -lt 0) { return }
+    $ms = [double]($t - $prev) * [double]$g.msPerTick
+    if ($ms -lt 0.0) { $ms = 0.0 }
+    $p = [int]$g.pos
+    $g.buf[$p] = $ms
+    $p = $p + 1
+    if ($p -ge [int]$g.cap) { $p = 0 }
+    $g.pos = $p
+    $g.n = [long]$g.n + 1
+    if ($ms -gt [double]$g.maxMs) { $g.maxMs = $ms }
+}
+
+# Closes the minute: when at least windowMs have passed since the last row, writes one server.main_gap row from the gaps noted since,
+# and starts the next minute (the largest gap and the count are cleared; the last call's time is kept, so a gap that straddles the
+# boundary is still counted). Called ONLY from the end of the tick, after the run executor's step, never from a stop poll and never from
+# another thread: it copies and sorts the buffer, which a stop poll must not pay for. Nearest-rank percentiles (the value at rank
+# ceil(kept x q) of the sorted gaps, so each is a gap that really happened). No row when no gap was noted. The window closes at a
+# tick, so window_ms can exceed 60000 after a long handler, and the row says so. The state is cleared BEFORE the row is queued, so a
+# row that failed is lost rather than retried on every tick. Writes nothing to any controller. ⚠ Not a safety function. The standing
+# residuals: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; no EDM; no
+# guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge
+# nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+function Write-MainGapRow {
+    $g = $script:mainGap
+    if ($null -eq $g) { return }
+    $now = [System.Diagnostics.Stopwatch]::GetTimestamp()
+    if ([long]$g.since -lt 0) { $g.since = $now; return }
+    $spanMs = [double]($now - [long]$g.since) * [double]$g.msPerTick
+    if ($spanMs -lt [double]$g.windowMs) { return }
+    $count = [long]$g.n
+    $peak = [double]$g.maxMs
+    $kept = 0
+    $sorted = $null
+    if ($count -gt 0) {
+        $kept = [int][Math]::Min([long]$g.cap, $count)
+        $sorted = New-Object 'double[]' $kept
+        [Array]::Copy($g.buf, $sorted, $kept)
+        [Array]::Sort($sorted)
+    }
+    $g.n = [long]0
+    $g.pos = 0
+    $g.maxMs = 0.0
+    $g.since = $now
+    if ($count -le 0) { return }
+    $perMille = @(500, 990, 999)
+    $pct = New-Object 'double[]' 3
+    for ($k = 0; $k -lt 3; $k++) {
+        $ix = ([int][Math]::Floor(([double]$kept * [double]$perMille[$k] + 999.0) / 1000.0)) - 1
+        if ($ix -lt 0) { $ix = 0 }
+        if ($ix -ge $kept) { $ix = $kept - 1 }
+        $pct[$k] = [Math]::Round([double]$sorted[$ix], 2)
+    }
+    $peak = [Math]::Round($peak, 2)
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $secs = [long][Math]::Round($spanMs / 1000.0)
+    $msg = "Main thread gaps over the last " + $secs.ToString($inv) + " s: largest " + $peak.ToString("0.##", $inv) + " ms, p50 " + $pct[0].ToString("0.##", $inv) + " ms, p99 " + $pct[1].ToString("0.##", $inv) + " ms, p99.9 " + $pct[2].ToString("0.##", $inv) + " ms (" + $count.ToString($inv) + " samples)."
+    $data = @{ window_ms = [Math]::Round($spanMs, 1); samples = $count; kept = $kept; max_ms = $peak; p50_ms = $pct[0]; p99_ms = $pct[1]; p999_ms = $pct[2]; hi_res = [bool]$g.hiRes }
+    Write-Journal "server.main_gap" $msg $data "system"
+}
+
 # UDP Communication helpers
 #
 # One socket per vendor board (production-cycle plan step 4, 2026-10-19). Until then every frame
@@ -2750,6 +2857,13 @@ function Wait-AxesIdle([int]$timeoutMs) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
         if ($null -ne ${function:Invoke-SentinelStopIfRequested} -and (Invoke-SentinelStopIfRequested)) { return $false }
+        # A lease point (server.main_gap, docs/HEAD-BACKEND.md section 7.2, step S1): one call notes the time since the previous lease point.
+        # A measurement only: it sends nothing, changes no answer, and a failure of it is swallowed here. Nothing in production code calls
+        # this function today, so this call measures nothing until something does. ⚠ Not a safety function. The standing residuals: the E-stop
+        # is single-channel and needs a person, and it is the only stop known to reach all three controllers; no EDM; no guard interlock; no
+        # controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z
+        # height is a belief; the effect of 106r on a Z lift is unproven.
+        if ($null -ne ${function:Note-MainAlive}) { try { Note-MainAlive } catch { } }
         if (Test-AxesIdle) { return $true }
         Start-Sleep -Milliseconds 50
     }
@@ -7970,6 +8084,13 @@ function Test-StopRequested {
     # so a Z height is a belief; and no software stop is proven to reach the head board's Z lifts (the effect of 106r is
     # unproven).
     if ($null -ne ${function:Invoke-SentinelStopIfRequested} -and (Invoke-SentinelStopIfRequested)) { return $true }
+    # A lease point (server.main_gap, docs/HEAD-BACKEND.md section 7.2, step S1): one call notes the time since the previous lease point (the
+    # tick, this function, Wait-AxesIdle). Every wait that serves a STOP reaches this function on each pass, so each pass is counted once,
+    # here. After the door check, so a STOP the door took returns before it. A measurement only: it sends nothing, changes no answer, and a
+    # failure of it is swallowed here. ⚠ Not a safety function. The standing residuals: the E-stop is single-channel and needs a person, and it
+    # is the only stop known to reach all three controllers; no EDM; no guard interlock; no controller or drive enforces a travel limit; racking
+    # (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+    if ($null -ne ${function:Note-MainAlive}) { try { Note-MainAlive } catch { } }
     # A listener failure in the take is the listener's, not the waiting request's: it is recorded as route
     # listener with request number 0, as the drain's and the tick's are, and the wait goes on. While the
     # listener keeps failing no STOP can be taken; each check records the failure again, and the wait ends at
@@ -9559,6 +9680,12 @@ function Invoke-MachineTick {
         try {
             Update-BoardReports
         } catch { try { Write-JournalException $_ "tick" "" } catch {} }
+        # A lease point (server.main_gap, docs/HEAD-BACKEND.md section 7.2, step S1): one call notes the time since the previous lease point
+        # (a stop poll or an earlier tick). A measurement only: it sends nothing, changes no answer, and a failure of it is swallowed here.
+        # ⚠ Not a safety function. The standing residuals: the E-stop is single-channel and needs a person, and it is the only stop known to
+        # reach all three controllers; no EDM; no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is
+        # undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+        if ($null -ne ${function:Note-MainAlive}) { try { Note-MainAlive } catch { } }
         # Plan step 9: each step in its own block, so that one that throws does not stop the others. None of
         # them waits; the ZMC calls inside Invoke-Supervision take milliseconds.
         # Plan step 10: a STOP the second stop door accepted is carried out here if the loop has not yet; the door's
@@ -9580,6 +9707,13 @@ function Invoke-MachineTick {
         # function drive, as Step-Run is, and in a block of its own: one that throws does not keep the step back.
         try { if ($null -ne ${function:Update-RunPresence}) { [void](Update-RunPresence) } } catch { Write-TickFault $_ "run_presence" }
         try { if ($null -ne ${function:Step-Run}) { Step-Run } } catch { Write-TickFault $_ "run_step" }
+        # Head-backend step S1: the minute's server.main_gap row, last of all, so that its copy and sort of the buffer are never paid for inside
+        # a stop poll and the step before it is not held back. In a block of its own, in this tick's own style: a broken writer is recorded
+        # here (Write-TickFault, at most once a minute). Looked up on the function drive. A measurement only: it sends nothing to any controller
+        # and stops nothing. ⚠ Not a safety function. The standing residuals: the E-stop is single-channel and needs a person, and it is the only
+        # stop known to reach all three controllers; no EDM; no guard interlock; no controller or drive enforces a travel limit; racking (Y1
+        # against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+        try { if ($null -ne ${function:Write-MainGapRow}) { Write-MainGapRow } } catch { Write-TickFault $_ "main_gap" }
     } catch {
         try { Write-JournalException $_ "tick" "" } catch {}
     } finally {

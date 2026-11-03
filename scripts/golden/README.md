@@ -1,0 +1,67 @@
+# scripts/golden
+
+This folder holds the **golden** of the vendor UDP frames: a capture of every datagram this server sends to the two
+vendor boards, in the order it sends them. Step S1 of `docs/HEAD-BACKEND.md` (section 9.2) adds it, and the test that
+checks it, `scripts/test_vendor_udp_golden.ps1`.
+
+## What the golden file is
+
+`scripts/golden/vendor-udp-frames.txt` (not yet committed, see below) is one line per frame:
+
+    <scenario> <board> <payload>
+
+- `<board>` is `head` (the head board, `192.168.2.116:2000`), `gantry` (the gantry board, `192.168.1.116:1000`) or
+  `zmc` (a command the server sends to the ZMC, recorded only in the stop scenarios; queries are never recorded).
+- `<scenario>` names the scenario of the test that sent the frame (reset, homing, z-down, z-up, r, valve-on, valve-off,
+  all-valves-on, all-valves-off, blow, purge, lamp-upper-on, ..., stop-boards-first, stop-zmc-first,
+  stop-homing-search, door, software-stop, sender-socket), or `cycle head <payload>` for the 22 head datagrams of the
+  cycle run.
+- The file is plain ASCII, LF line ends, and records no times. Each line is a frame, not an acknowledgement: the vendor
+  boards acknowledge nothing, so a line says the frame left this server, not that a board received it.
+
+The test replays the scenarios twice, once with `$script:headBackend` undefined and once with it set to `vendor-udp`,
+and asserts that both replays are identical to each other and to the golden. Step S3 adds a third replay, with the
+head PLC script loaded and the backend still `vendor-udp`. No hash of the golden is pinned by S1.
+
+## Where it comes from
+
+The golden is a capture, not a hand-written list. The test prints it between two marker lines, `GOLDEN-BEGIN` and
+`GOLDEN-END`, each captured line behind `G| `, when the file is missing. It does this only when the run has no other
+failure, because a capture from a failing run is not what the server sends. The file is then made from a CI log:
+
+    sed -n '/GOLDEN-BEGIN/,/GOLDEN-END/p' log.txt | grep -E '^ *G\| ' | sed -E 's/^ *G\| //' > scripts/golden/vendor-udp-frames.txt
+
+Read the captured lines against the scenarios listed in the header of `scripts/test_vendor_udp_golden.ps1` before
+committing them. The first run is the first time anyone sees them.
+
+**Status:** the file is not in the repository yet. It was not captured when step S1 was written, because no PowerShell
+was available there. Until it is committed, `scripts/test_vendor_udp_golden.ps1` prints one FAIL line on every run, and
+the CI run that includes it is expected to fail on that line.
+
+## When it may change
+
+A change to the golden is allowed **only for a deliberate change to the vendor frames**: a frame the server should now
+send differently, added, or no longer sent. Before the golden is regenerated:
+
+1. The change is recorded in the docs first: the design (`docs/HEAD-BACKEND.md`), `docs/udp-protocol.md` where the frame
+   is described, and a dated entry in `docs/SAFETY-RESIDUALS.md` if the change touches a stop path.
+2. The difference is read line by line, and the scenarios it touches are named in the commit message.
+
+The test can write the file itself, with `-WriteGolden`, from a capture in which the two replays agree and nothing
+failed. That is for a deliberate change only. A golden is never regenerated to turn the test green without the
+difference being understood. A test that fails on the golden is telling you that the frames changed.
+
+## What the golden does not prove
+
+- That a board received or understood a frame: the boards acknowledge nothing, so this is a list of what left the server.
+- That the network, the clock or the ZMC behave as the test's stand-ins do. The ZMC stand-in answers a fixed idle,
+  linked, stopped machine. The homing search is a stub that succeeds (its own test is `scripts/test_homing_sim.ps1`).
+- Any timing. The golden has no times.
+- Anything about Windows PowerShell 5.1 unless the test is run there.
+
+**WARNING.** None of this is a safety function, and a green run proves only that the server sends the frames this file
+lists, in this order, against recorders. The standing residuals are unchanged: the E-stop is single-channel and needs a
+person, and it is the only stop known to reach all three controllers; there is no external device monitoring (EDM) and
+no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor
+boards acknowledge nothing; the head leg of a software stop reaches no device today (the vendor head board burned on
+2026-10-29, and the head PLC is not fitted); and the effect of 106r on a Z lift is unproven.

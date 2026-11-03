@@ -5553,3 +5553,38 @@ The two marker lines below, the begin marker and the end marker, delimit the fut
 **Not run, not fitted.** Nothing was run against any PLC or any machine. No packet was sent to any machine address, and no hardware was powered, connected or measured. The design was checked by reading the repository at `2ce7b0b`. The pin test `scripts/test_head_backend_resolve.ps1` was not run when it was written, because the machine it was written on has no `pwsh`; it runs in CI (pwsh 7) and on the machine PC under the 32-bit Windows PowerShell 5.1 when `scripts/run_ps_tests.ps1` is run there. The PLC is in its box.
 
 **Written with this entry (same branch, same day), in this order.** This entry; `docs/HEAD-BACKEND.md` (the design); `docs/HEAD-PLC.md` (a header note, the notes under G5 and G7 in §1.3, one note in §4.4, §4.5, §4.6, §4.7, §4.8, §9.2 (one mark), §9.3 item 10, §10.5 and a new §12 pointing to the design); `head-plc/INTERFACE.md` (one-line notes under rules H3 and H12 in §4.8); `docs/HEAD-PLC-GATE.json`; `scripts/test_head_backend_resolve.ps1`. Nothing in them is MEASURED and none passes a gate.
+
+## 2026-11-03 (owner decision, software only, nothing fitted) — decision 15: under the head PLC a nozzle's top is confirmed by the operator's declaration, not by a home sensor
+
+**The decision.** At 02:52:56 UTC hamed tapped option A on the decision card that asked «صفر شدن نازل‌ها در ریست با PLC جدید چطور تأیید شود؟» ("how should the nozzle zeroing at Reset be confirmed with the new PLC?"). The option's label was «تیک اپراتور (پیشنهادی)» ("operator tick (recommended)"). The platform records the tap; the wording of the question and the label is the card's, not text he typed. It answers only what the card asked: decision 15 of `docs/HEAD-BACKEND.md` §12, option A. It answers nothing else.
+
+**What it decides.** Under the `plc` backend, a nozzle becomes `z_homed` in exactly two ways, as `docs/HEAD-BACKEND.md` §4.2 designs them:
+
+- by `MOVE_ABS 0` to a commanded count, for a nozzle whose count is valid and not marked suspect (residual 10); or
+- by the operator's tick in the Reset dialog («I have looked: nozzles ... are at their top stop») followed by `SET_COUNT 0`, labelled "declared at top by operator".
+
+**No home sensor confirms the top.** The vendor head reset confirmed each nozzle by its sensor report (z1 to zN) and marked the rest `z_unhomed`. Under `plc` nothing does, and that removal is now recorded here as hamed's explicit decision, which the 2026-11-02 design entry required before step S11 merges. Option B (confirmation by `Z_HOME_RAW`, D123, once G0 or a T-card has measured its polarity per axis) was not chosen. It is not forbidden for ever, but choosing it later is a change recorded in a new entry here first, D123's polarity stays UNKNOWN, and the host does not read D123 for any decision.
+
+**What this means in safety terms.**
+
+- It removes a sensor check. A person's look replaces a sensor's report.
+- A tick on a nozzle that is not at its top records a count of 0 where the carriage is lower. Nothing in this system can detect that: the Z axes are open loop, with no encoder, and a pulse count is a commanded position, not a measured one. The gantry token and the Z-down gate decide from the same belief, so a wrong tick defeats both.
+- An unticked nozzle stops the Reset before any gantry `MOVE`, as designed. Nozzles 5 and 7 are not covered by this decision; decision 17 is still open.
+- **This is not a safety function.** It is a host-side declaration by a person, recorded by software that may itself have failed.
+
+**What it does not do.**
+
+- **No code changes.** `webui-server.ps1`, `cycle.ps1`, `head-plc/` and the Rust crates stay as they are. The Reset dialog and `Invoke-HeadInitPlc` are step S11 and do not exist yet, so nothing behaves differently today.
+- **Decisions 16 and 17 are not decided by it.** Decision 17 (nozzles 5 and 7) must still be recorded in an entry here before S11 merges. Decision 16 (the software half of the stop arrangement) stays open, and the hardware half of the stop and E-stop arrangement (the contactor of `docs/HEAD-PLC.md` §3.7) stays open whatever he chooses there.
+- **No gate closes.** G0 to G8 stay NOT PASSED, `docs/HEAD-PLC-GATE.json` stays NO-GO, the two gate markers above stay empty, and fitting the PLC to the head stays **NO-GO**.
+- **`vendor-udp` is unchanged,** including its z1 to zN sensor confirmation, which today feeds a board that burned on 2026-10-29.
+- **The 2026-11-02 design entry is not edited.** It listed decision 15 as open, which was true when it was written; from today this entry supersedes that one item, and only that item. Other statements of the design entry that mention decision 15 as pending are likewise dated, not wrong.
+- **Nothing was run, fitted, powered, connected, measured or sent.** The PLC is in its box.
+
+**Residuals, as they stand after this entry (restated, not softened).**
+
+- Unchanged: the E-stop is single-channel and needs a person, and nothing automatic stops this machine except software that may itself have failed; there is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; the head leg of every software stop reaches no device today; a Z height is a belief, not a measurement; `UnverifiedRotationFeedback` stays active.
+- Residual 13 of `docs/HEAD-BACKEND.md` ("under `plc`, no home sensor confirms a nozzle's top") stays in force and is now the owner's recorded decision rather than an open question. It is not closed.
+- `SafetyResidual::AS_BUILT` (`smt-contract/src/safety_state.rs:156-161`) is unchanged. No `⚠` note in the code or the documents is rewritten or softened by this entry.
+
+**Written with this entry (same branch, same day), in this order.** This entry; then `docs/HEAD-BACKEND.md` (§12.15 gains a "Decided" line, and the two places that call it open are marked in place) and `docs/HEAD-PLC.md` §9.3 item 10 (one line). No statement is reworded and no `⚠` line is touched.

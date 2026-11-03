@@ -5953,3 +5953,81 @@ Residuals 9 to 13 of `docs/HEAD-BACKEND.md` are not touched, and none is closed 
 5. Nothing has been run on the machine, and no PowerShell test has been run in any environment.
 
 **Commit order.** This entry and the design-document notes are the first commit, "SAFETY-RESIDUALS and design docs: step S5". The code, the vectors and the tests are the second, "step S5: head PLC stop leg, keeper and parity vectors".
+
+## 2026-11-03 (software, nothing fitted) - step S6: the head PLC stop leg wired into the stop core, the homing stop and the door, under plc-sim and plc-bench only
+
+**What this is.** Step S6 of `docs/HEAD-BACKEND.md` section 10, whose row names the step, and sections 6.2 to 6.4 and 8.3 of that document, which it implements. Nothing here sends a datagram to any machine address, writes to a PLC, commands motion or powers anything. The step's tests run against loopback sockets, a loopback mock PLC (`head-plc/host/mock_plc_serve.py` on 127.0.0.1) and stubs. It adds, in `headplc.ps1`:
+
+- **`Start-HeadPlcStopLeg`**, which runs only under `plc-sim` and `plc-bench`. It compiles the leg's C# source with `Add-Type` when the type is not yet there, sets the leg's endpoint to `plc.host` and `plc.port` from `head-backend.json`, and starts its keeper. Any failure leaves the head leg `NOT SENT`, with the reason.
+- **`Invoke-HeadPlcStopFire`**, which makes one `Fire` of the leg for a stop and returns `SENT`, `COALESCED` or `NOT_SENT`, with a reason and the fire's sequence number. The server calls it only behind the backend test.
+- **`Update-HeadPlcStopVerdict`**, which the tick calls. It moves the latest stop's head leg to the keeper's verdict once that verdict is final, and returns the stop's legs when it changed them.
+
+And, in `webui-server.ps1`:
+
+- `Invoke-Stop` fires once after `Set-StopHalts` and before `RAPIDSTOP` and the vendor boards. `Stop-HomingSearch` fires after `Set-StopHalts` and before its board frames.
+- The second stop door calls the leg's `Fire` **before `$s.lock` is taken**, through `$stopSync.headPlcStopType`, a type name that the door's runspace resolves with `-as [type]`. The runspace has no `Add-Type` and no `headplc.ps1` function.
+- `New-StopLegs` reads the head leg from the fire outcome. `SENT` and `COALESCED` give `SENT NOT CONFIRMED`, with the verdict pending and `coalesced` set for a coalesced write. `NOT_SENT` gives `NOT SENT`, with the reason.
+- `Invoke-SoftwareStop` writes the PLC text built from the legs when the backend is not `vendor-udp`: the leg's state, the vendor's ZMC clause, the NOT SENT clause for the gantry frames, and the 106r warning word for word.
+- The door's `legs:` line reads the fire outcome under a PLC backend.
+- The tick writes one more `stop.legs` row, and one console line, when the head verdict of the latest stop is final.
+- `webui/index.html` gains a REFUSAL_FA function entry for `SOFTWARE STOP (head PLC): `, placed before the vendor's `SOFTWARE STOP: ` entry.
+
+**Deviations, each labelled "pending decision 16" in the code.** Decision 16 is not decided by this entry. Decision 17 is not used. Decision 15 stays DECIDED (option A).
+
+1. `Invoke-Stop` fires even when `Stop-HomingSearch` or the door already fired for the same stop, so a door stop under a PLC backend sends two STOP_REQ writes. The second is harmless, because a stop is idempotent, but the design's order does not name it. The record keeps the latest fire's outcome.
+2. The PLC software-stop text's NOT SENT clause lists the gantry frames only, because the head leg has its own clause. The journal's `frames_not_sent` still lists `STOP_REQ head PLC` when that write did not leave.
+3. The head verdict reaches the record from the tick, not from a wait inside the stop core. `verdict_ms` is not measured, so it is null.
+4. The PLC text's closing sentence says that the gantry board returns no acknowledgement. The design's wording, that no board confirms receipt, would be false for an ACKNOWLEDGED leg, which is a read-back of the PLC's latch.
+
+**What the step does not change.**
+
+- `vendor-udp` stays the default. Its frames and their order do not change. Under `vendor-udp` every new branch is skipped: the backend test is false, and no headplc function is called. `Invoke-SoftwareStop`'s vendor text is the same statement, unedited.
+- The leg runs under `plc-sim` and `plc-bench` only, as the row says. Under `plc-t13` and `plc-machine` no leg is fired, and the head leg of a software stop stays `NOT SENT`, labelled as not wired for that backend. Under `refused` nothing is fired either.
+- No sidecar, HL1 line, STOPACK, gantry token or ZMC command is added. The nudge port is not set, so `Fire` sends no nudge from the server in this step. The H15 order of `docs/HEAD-BACKEND.md` section 6.3 is therefore not yet in force in the server; it needs step S7.
+- No gate moves. `docs/HEAD-PLC-GATE.json` is not touched, the verdict stays NO-GO, and nothing is written between the gate markers of this file.
+- No PLC contract, ladder, register or C# source changes. `head-plc/regmap.json`, `head-plc/host/plc_link.py` and the C# source of `headplc.ps1`, with its SHA-256 pin, are unchanged.
+- `SafetyResidual::AS_BUILT` (`smt-contract/src/safety_state.rs`) and the `smt-contract` crate are unchanged. No safety function is added.
+
+**Residual 8, as it stands after this step.**
+
+- ⚠ Under `plc-sim` and `plc-bench` a software stop now writes STOP_REQ to the head PLC. Residual 8 is closed **in code** for those two modes: a stop's legs carry one outcome per controller, and the most a stop can acknowledge is 2 of 3 (the ZMC leg and the head leg). An acknowledged head leg means that the PLC latched the stop and consumed STOP_REQ, and that its count moved. It is not a measurement that anything stopped (residual 11 of `docs/HEAD-BACKEND.md`).
+- ⚠ Residual 8 is not closed physically. It is not closed under `plc-t13` or `plc-machine`, where no head stop is fired. The E-stop is still the only stop known to reach all three controllers.
+
+**Residuals, restated and not softened.**
+
+- ⚠ The E-stop is single-channel and needs a person. It is installed and cuts the motor power path, and nothing stops this machine automatically except software that may itself have failed. Its state is mapped to no controller input, so a press is not recorded, and `STOP_CAUSE` has no E-stop value.
+- ⚠ There is no external device monitoring (EDM) and no guard interlock.
+- ⚠ No controller or drive enforces a travel limit. The gantry's soft limits live only in this server.
+- ⚠ Y1 and Y2 racking is undetected on every topology described in this repo.
+- ⚠ The vendor boards acknowledge nothing. "Sent" means "left this PC".
+- ⚠ The effect of 106r on a Z lift is unproven, and its warning stays in every stop text.
+- ⚠ The E-stop is the only stop known to reach all three controllers. Under `plc-t13` and `plc-machine` the head leg of a software stop reaches no device. Under `plc-sim` and `plc-bench` it reaches the PLC only through its own stop write, and a verdict of ACKNOWLEDGED does not show that anything stopped.
+- ⚠ The head PLC is an uncertified device with opaque firmware and unknown retention, and its Ethernet writes are unauthenticated. Its interlocks are not a safety function.
+- ⚠ A stop must reach three controllers over three links. The arm gate and the admission check are per command, not per link.
+- ⚠ A verdict of ACKNOWLEDGED shows that the PLC latched the stop and consumed STOP_REQ. It does not show that the axes stopped (residual 11 of `docs/HEAD-BACKEND.md`).
+- ⚠ Under `plc-sim` and `plc-bench` the server sends no nudge in this step, because there is no sidecar and so no nudge port. The generation that the nudge would move before a write is therefore not moved. A command issued before the stop can still reach the PLC after it, over a window wider than the microseconds H15 states (`docs/HEAD-BACKEND.md` section 6.3, recorded in section 12.16).
+- ⚠ Two STOP_REQ writes can leave for one stop under a PLC backend (deviation 1 above). Neither write is a safety function.
+- Residuals 9 to 13 of `docs/HEAD-BACKEND.md` (the PLC's counts, the PLC's interlocks, the axes refused under R8, the unconfirmed Z home, and the E-stop's effect on the head) are unchanged by this step, and this step does not close any of them.
+
+**Checks the step is written to pass.**
+
+- `scripts/test_head_plc_door.ps1` (extended): the door's `Fire` is textually before the take of `$s.lock` in `Invoke-SentinelDoor`; the worker resolves the leg by `$stopSync.headPlcStopType` with `-as [type]` and has no `Add-Type`; under a PLC backend with no compiled leg the record holds a `NOT_SENT` head fire, no head datagram is sent, and the 202 legs line names the head PLC leg as not sent with its reason.
+- `scripts/test_head_plc_stop_leg.ps1` (extended): check (9) is restated for step S6, so that only `headplc.ps1` calls the leg by name, and the door's worker does not name it at all.
+- `scripts/test_head_plc_stop_core.ps1` (new): under `plc-sim`, `Invoke-Stop` and `Stop-HomingSearch` reach the leg only through `Invoke-HeadPlcStopFire`, make no token request and call no `Test-StopRequested`; `New-StopLegs` reads `SENT`, `COALESCED` and `NOT_SENT` from the record; the PLC software-stop text is built from the legs, keeps the warning sentence word for word and the vendor's ZMC clause; and against `head-plc/host/mock_plc_serve.py` on 127.0.0.1 the legs reach 2 of 3, the head leg moving from `SENT NOT CONFIRMED` to `ACKNOWLEDGED` when the tick's verdict update runs.
+- `scripts/test_head_plc_ui_strings.mjs` (new): the REFUSAL_FA PLC entry gives the E-stop sentence and the 106r warning for each of the three head outcomes, does not match the vendor's `SOFTWARE STOP: ` text, and names a NOT SENT gantry frame.
+- `scripts/test_head_backend_isolation.ps1` (updated): the list of headplc functions that `webui-server.ps1` calls grows from five to eight (`Invoke-HeadPlcStopFire`, `Start-HeadPlcStopLeg`, `Update-HeadPlcStopVerdict`), each still behind the backend test or its `${function:}` guard inside a try.
+- `scripts/test_stop_core.ps1`, `scripts/test_stop_legs_vendor.ps1`, `scripts/test_stop_order.ps1` and `scripts/test_head_plc_python.ps1` are not edited. Their pins hold for the code as written: the call lists of `Invoke-Stop` and `Stop-HomingSearch` do not change, and the vendor texts are the same statements.
+
+No PowerShell was installed where this step was written, so the PowerShell tests above were checked by reading only. Only the `.mjs` test and the Python tests were run, and the step does not claim a PowerShell result in any environment.
+
+**Not done in this step (open, with the reason).**
+
+1. **plc-t13 is not fired.** The row names `plc-sim` and `plc-bench` only. The stop-only T13 mode of `docs/HEAD-BACKEND.md` section 1.4 needs its head leg to be fired before any T13 window is run, so no T13 window may be committed until this is extended and recorded.
+2. **The nudge port and the HL1 `STOPPED` line** are step S7. The verdict's STOPACK is steps S7 and S8.
+3. **Whether a loss of #3 while armed enters a safe state** (`docs/HEAD-BACKEND.md` section 2.8) is open, and this step does not decide it.
+4. **`verdict_ms` is not measured.**
+5. **The door's nudge-before-write order is checked statically only.** The leg's own order of nudge and write is the step S5 test's.
+6. **The C# source of step S5 has never been compiled by a PowerShell run,** so the `Add-Type` path that this step calls at start-up is unverified until the tests run.
+7. **No PowerShell test has been run in any environment,** including the machine's Windows PowerShell 5.1.
+
+**Commit order.** This entry and the design-document notes are the first commit, "SAFETY-RESIDUALS and design docs: step S6". The code, the pins and the tests are the second, "step S6: head PLC stop leg in the stop core, the homing stop and the door".

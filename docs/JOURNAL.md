@@ -173,6 +173,8 @@ step 9 the page posts `note` («✍ یادداشت»); it starts posting the oth
 | `log.gap` | system | warning | شکاف ثبت: صف حافظه پر شد و رویدادهایی ثبت نشد | server's journal worker, after its queue dropped events *(step 5)* |
 | `state.write_failed` | system | warning | فایل وضعیت ماشین نوشته نشد؛ فایل قبلی نگه داشته شد و همگام‌سازی بعدی دوباره تلاش می‌کند | server: `Save-MachineState`, when `Write-JsonAtomic` throws; at most one every 60 s, with `data.suppressed` *(step 9)* |
 | `server.main_gap` | system | info | فاصلهٔ زمانی رشتهٔ اصلی سرور در دقیقهٔ گذشته (فقط اندازه‌گیری؛ رفتاری عوض نمی‌شود) | server: `Write-MainGapRow`, at the end of the tick, once a minute, from the gaps `Note-MainAlive` records at the lease points (the tick, `Test-StopRequested`, `Wait-AxesIdle`) *(head-backend step S1)* |
+| `head.plc_link` | homing | warning | Head PLC link changed (English until step S13) | the head PLC sidecar's link state, step S8b; no row is written in S8b |
+| `head.plc_fault` | homing | warning | Head PLC reported a fault or a watchdog trip while armed (English until step S13) | the head PLC sidecar and the server, step S8b; no row is written in S8b |
 | `journal.gap` | system | warning | شکاف ثبت: شمارهٔ رویدادها پیوسته نیست | the store (derived) |
 | `journal.bad_line` | system | warning | خط خوانده‌نشده در فایل صف | the store (derived) |
 | `clock.jump` | system | warning | ساعت ویندوز جابه‌جا شد | the store (derived) |
@@ -244,6 +246,9 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `server_error` | `safe_state` | stop | خطای داخلی سرور در میانهٔ کار |
 | `head_backend_evidence` | `safe_state` | stop | ماشین دیده شد، در حالتی که نباید دیده شود؛ پشتیبان هد رد شد |
 | `head_backend_t13_expired` | `safe_state` | stop | پنجرهٔ آزمون T13 تمام شد؛ پشتیبان هد رد شد |
+| `head_plc_link_lost` | `safe_state` | stop | Head PLC link lost while armed (English until step S13) |
+| `head_plc_watchdog` | `safe_state` | stop | Head PLC watchdog tripped or the PLC stopped itself while armed (English until step S13) |
+| `head_plc_fault` | `safe_state` | stop | Head PLC reported a fault or a boot change while armed (English until step S13) |
 | `other` | `safe_state` | stop | حالت امن با علت دسته‌بندی‌نشده |
 | `arm_gate` | `refusal` | notice | دستگاه ARM نیست |
 | `arm_not_taken` | `refusal` | warning | ARM یا ریست نگرفت |
@@ -2860,6 +2865,10 @@ Step S3b of `docs/HEAD-BACKEND.md` finishes the journal items that step S3 left 
 - **Which texts the rules read.** The two safe-state causes arrive as `data.cause`, which the classifier reads first, so their reason texts matter only for a row written without it. Their rules are `^machine evidence under plc-(sim|bench):` and `^the T13 window has ended`. The store's own equality test needs one rule per safe-state cause.
 - **The head.backend kind is not registered.** No row of that kind is written in S3b, so no kind is added. The T13 expiry row and the startup row that `docs/HEAD-BACKEND.md` §1.4 and §1.6 name are later steps' work.
 - **Stored rows.** Nothing is fitted, so no production database should hold these causes. A development database written by a `plc-sim` server may hold the two safe-state rows under cause `other`; a database stored under 18 is re-classified at its next start, and the rows take the new causes.
+
+### Where the head-backend design was silent (step S8b)
+
+Step S8b of `docs/HEAD-BACKEND.md` registers the three head-PLC causes of section 8.4, and the two kinds of its section 8.4 that its paths name: `head.plc_link` and `head.plc_fault`, both `warning`, both English until step S13 (the Persian strings of the head PLC are that step's). The causes are `safe_state` causes at severity `stop`; a safe-state row carries them as `data.cause`, and their rules read the server's own texts `Stopped: the head PLC link was lost | watchdog tripped | reported a fault while the machine was armed.`, for a row written without it. `CLASSIFIER_VERSION` goes from 19 to 20, because the three causes add rules. A database stored under 19 is re-classified at its next start. The step S12 bump of the head-backend design becomes 21. Nothing is fitted, so no production database holds these causes.
 
 ## Not yet run on the machine PC
 

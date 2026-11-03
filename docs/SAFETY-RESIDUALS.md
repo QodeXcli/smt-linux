@@ -5887,3 +5887,68 @@ Residuals 9 to 13 of `docs/HEAD-BACKEND.md` are not touched, and none is closed 
 6. The golden file `scripts/golden/vendor-udp-frames.txt` is still not committed, so `scripts/test_vendor_udp_golden.ps1` still prints its one FAIL line.
 
 **Commit order.** This entry and the design-document notes are the first commit, "SAFETY-RESIDUALS and design docs: step S4". The code and the tests are the second, "step S4: per-leg stop outcome on the vendor path".
+
+## 2026-11-03 (software, nothing fitted) - step S5: the head PLC stop leg in C#, its keeper and the parity vectors
+
+**What this is.** Step S5 of `docs/HEAD-BACKEND.md` section 10, whose row names the step, and sections 6.1 to 6.3 of that document, which it implements. Nothing here sends a datagram to any machine address, writes to a PLC, commands motion or powers anything. Nothing calls the new code: the stop path reaches `Fire()` only in step S6. The step's tests run against loopback sockets, a loopback mock PLC and a loopback listener that never answers. It adds:
+
+- **`$script:HeadPlcStopLegSource`** (`headplc.ps1`). A C# 5 source string that defines the static class `SmtHeadPlc.V1.HeadPlcStopLeg` and the type `SmtHeadPlc.V1.Reading`. The server compiles it with `Add-Type` when a later step needs it. The class holds connection #3 `stop` and nothing else.
+- **`Fire(src)`.** Sends the loopback nudge `STOPPED src=<door|main|unknown> fire=<n>` first, then makes one non-blocking send of a pre-built STOP_REQ write on #3, and returns `SENT`, `COALESCED` or `NOT_SENT`. It never reads and never waits for a reply. When its 5 ms try on the send lock fails, the write is left to the keeper and the call returns `COALESCED`. A write that did not leave this PC is `NOT_SENT`, and that verdict is published at once.
+- **The keeper.** One background thread (`IsBackground` is true), driven by `Step(nowMs)`. On each pass it reconnects #3 with a backoff from 500 ms to 2 s, sends a coalesced write, reads replies matched by MBAP transaction id, reads D100 once a second (three misses mark #3 down), and runs the readback of each fire: STATUS (D100, 24 words), then STOP_REQ (D141), every 20 ms for 150 ms from the first pass that sees the write. Its verdict is the rule of `plc_link._stop_readback`, and `HeadPlcStopLeg.Verdict` implements that rule.
+- **Pending decision 16, the second write.** The keeper writes STOP_REQ a second time only when no reply to the first write has come within 250 ms, and only once. This is the recommended option of decision 16 of `docs/HEAD-BACKEND.md` section 12, and the code labels it "pending decision 16". Decision 16 is not decided by this entry.
+- **Parity vectors.** `head-plc/host/gen_stop_leg_vectors.py` drives `plc_link._stop_readback` over a set of readback scripts and writes `head-plc/host/stop_leg_vectors.txt`. The header of that file carries the SHA-256 of `plc_link.py`, read in its LF form. `python3 -I head-plc/host/gen_stop_leg_vectors.py --write` regenerates the file. A stale header fails the Python test and the PowerShell test, and each message names that command.
+- **The C# source's own pin.** `scripts/test_head_plc_stop_leg.ps1` pins the SHA-256 of the C# source text. A change to the source changes that pin in the same commit.
+- **Tests.** `scripts/test_head_plc_stop_leg.ps1` (new) and `head-plc/host/test_head_stop_leg_vectors.py` (new), listed under "Checks" below.
+
+**What the step does not change.**
+
+- `vendor-udp` stays the default. Its frames and their order do not change, and no vendor function is edited.
+- Under a PLC backend the head leg of a software stop is still `NOT SENT`, and `Submit-HeadPlcOp` still refuses with `head_backend_refused`. No call site reaches `Fire()`, `Step()` or the keeper. Those are step S6.
+- No ZMC, gantry board, vendor head board, sidecar, HL1 line or journal row is added. `docs/JOURNAL.md` is not changed, because the step writes no row.
+- No gate moves. `docs/HEAD-PLC-GATE.json` is not touched, the verdict stays NO-GO, and nothing is written between the gate markers of this file.
+- `head-plc/host/plc_link.py` and `head-plc/regmap.json` are not edited. The vectors are read from them.
+- `SafetyResidual::AS_BUILT` and the `smt-contract` crate are unchanged. No safety function is added.
+- Decision 16 is not decided, and decision 17 is not used. Decision 15 stays DECIDED (option A).
+
+**Residual 8, as it stands after this step.**
+
+- ⚠ Nothing models a stop accepted by two of three controllers in the running software. This step writes the head leg's code and connects it to nothing. The stop path still reports the head leg as `NOT SENT` under a PLC backend, so residual 8 is open at the call level, as it was after S4.
+- An acknowledged head leg will mean that the PLC latched the stop and consumed STOP_REQ, and that its count moved. It will not be a measurement that anything stopped.
+
+**Deviations from the design, each recorded in `docs/HEAD-BACKEND.md` section 6.3.**
+
+1. The C# source is a here-string in `headplc.ps1`, beside the NIC watcher's source, and it is compiled as its own `Add-Type` unit. The NIC watcher's source and its tests are not touched.
+2. The readback window starts at the first keeper pass that sees the write, at most 2 ms after `Fire()`, and not at the call. `Fire()` reads no clock.
+3. The send lock is taken with `Monitor.TryEnter` and a timeout everywhere: 5 ms in `Fire()`, 2 ms in the keeper's sends, and 50 ms to close a socket. Nothing in the step waits on the lock. The read path never takes it.
+4. The keeper reads replies by non-blocking polls on each pass, and the thread waits 2 ms between passes, woken by `Fire()`. There are no reply waits in 2 ms slices.
+5. The stop leg has two test instruments, `TestHoldSendLock` and `Reset`. No production code calls them, and the test checks that by a text scan.
+
+**Residuals, restated and not softened.**
+
+- ⚠ The E-stop is single-channel and needs a person. It is installed and cuts the motor power path, and nothing stops this machine automatically except software that may itself have failed. Its state is mapped to no controller input, so a press is not recorded, and `STOP_CAUSE` has no E-stop value.
+- ⚠ There is no external device monitoring (EDM) and no guard interlock.
+- ⚠ No controller or drive enforces a travel limit. The gantry's soft limits live only in this server.
+- ⚠ Y1 and Y2 racking is undetected on every topology described in this repo.
+- ⚠ The vendor boards acknowledge nothing. "Sent" means "left this PC".
+- ⚠ The effect of 106r on a Z lift is unproven, and its warning stays in every stop text.
+- ⚠ The E-stop is the only stop known to reach all three controllers. The head leg of a software stop still reaches no device under a PLC backend, because this step does not connect it.
+- ⚠ The head PLC is an uncertified device with opaque firmware and unknown retention, and its Ethernet writes are unauthenticated. Its interlocks are not a safety function.
+- ⚠ A stop must reach three controllers over three links. The arm gate and the admission check are per command, not per link.
+- ⚠ A verdict of ACKNOWLEDGED shows that the PLC latched the stop and consumed STOP_REQ. It does not show that the axes stopped (residual 11 of `docs/HEAD-BACKEND.md`).
+- Residuals 9 to 13 of `docs/HEAD-BACKEND.md` (the PLC's counts, the PLC's interlocks, the axes refused under R8, the unconfirmed Z home, and the E-stop's effect on the head) are unchanged by this step, and this step closes none of them.
+
+**Checks the step is written to pass.**
+
+- `scripts/test_head_plc_stop_leg.ps1` (new). The source checks: no C# 6 feature, the pin, no blocking lock anywhere, the send lock used only through timed tries, the nudge sent before the write, the keeper thread a background thread, and the period, window and gap constants. The compile by `Add-Type`. The parity: the header hash of `plc_link.py`, the STOP_LATCHED bit, the window and the gap, and each vector's verdict and count replayed through `Verdict`. Against `head-plc/host/mock_plc_serve.py` on 127.0.0.1: the connection, a `SENT` that returns before any reply, an `ACKNOWLEDGED` verdict, the nudge datagram, a contended send that is `COALESCED` and goes out once after the lock is freed, `SENT NOT CONFIRMED` under `no_stop_latch`, and the background keeper's verdict. Against a loopback listener that never answers, under a fake clock: no verdict inside the window, exactly one resend and no second, a window that closes with `SENT NOT CONFIRMED`, and three missed D100 reads that mark #3 down.
+- `head-plc/host/test_head_stop_leg_vectors.py` (new). The generator is reproducible and the committed file is current. Its header names the regeneration command. Each rule mutant is killed by at least one vector.
+- No PowerShell was installed where this was written, and no C# compiler was available. The PowerShell test and the C# source are therefore checked by reading and by the Python parity only. CI (pwsh 7) and the machine's Windows PowerShell 5.1 have not run them, and no PowerShell result is claimed here.
+
+**Not done in this step (open, with the reason).**
+
+1. The call sites: `Invoke-Stop`, `Stop-HomingSearch`, the door, and the PLC text built from the legs with its `REFUSAL_FA` entry. These are step S6. Its tests extend `test_head_plc_door.ps1` (Fire before `$s.lock`, the nudge before the STOP_REQ bytes) and `test_head_plc_stop_leg.ps1` (the door resolves the type with no Add-Type).
+2. The server does not yet call `SetEndpoint`, `SetNudgePort`, `StartKeeper` or `Reset`, so no nudge is sent and no keeper runs. Steps S6 and S7 wire them.
+3. No surface reads the keeper's verdict. `/api/status.stop_legs` and the head leg of `New-StopLegs` are S6.
+4. Whether a loss of #3 while armed should enter a safe state is open, as `docs/HEAD-BACKEND.md` section 2.8 and decision 16 say, and this step does not decide it.
+5. Nothing has been run on the machine, and no PowerShell test has been run in any environment.
+
+**Commit order.** This entry and the design-document notes are the first commit, "SAFETY-RESIDUALS and design docs: step S5". The code, the vectors and the tests are the second, "step S5: head PLC stop leg, keeper and parity vectors".

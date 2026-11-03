@@ -517,6 +517,7 @@ The register contract is `head-plc/INTERFACE.md`. Its properties:
     for a reply (its only wait is `Monitor.TryEnter(_sendLock, 5)`, at most 5 ms).
     H12 itself is unchanged; `head-plc/INTERFACE.md` §4.8 carries a one-line note under H12 recording both and the
     H15 departure above.
+  *Status, 2026-11-03 (step S5).* The stop leg's code is written as `docs/HEAD-BACKEND.md` section 6.3 states it: `Fire()` writes STOP_REQ once; the keeper writes it a second time only when no reply to the first has come within 250 ms (pending decision 16, labelled in the code, not decided here); and the verdict is the rule of `plc_link._stop_readback`, replayed over `head-plc/host/stop_leg_vectors.txt`. Nothing calls it yet (step S6).
 
 ### 4.6 Host changes (later stage; nothing in `webui-server.ps1` or `cycle.ps1` is touched yet)
 

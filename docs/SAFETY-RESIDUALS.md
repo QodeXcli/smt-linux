@@ -6884,3 +6884,41 @@ What the model does NOT cover, so that nothing here reads as a claim about it: t
 - The Persian texts of the three new codes: step S13.
 - The stale-grant release: a bench check that a GRANT judged after a stop is answered as this step expects, not a decision.
 - Windows PowerShell 5.1: none of the PowerShell tests has run on it.
+
+## 2026-11-03 (software, nothing fitted) - step S10c: finish step S10b, its code and its checks
+
+**Scope.** `docs/HEAD-BACKEND.md` section 10 has no table row named S10c, and S10b has no row of its own either (its entry and the S10 addendum state its scope). This step is the workflow's S10c, and its scope is the completion of step S10b, which its writer returned partial: the S10b code was left uncommitted in the working copy, and the full PowerShell run stopped before its summary. S10c commits that code, fixes the two defects the full run exposed, fills the S10b status placeholders with the results, and runs the checks. It adds no server behaviour.
+
+**What this step changes.**
+- **The S10b code is committed**, as "step S10b: the server side of the gantry token": `cycle.ps1`, `headplc.ps1`, `webui-server.ps1`, the changed tests, and the two new tests `scripts/test_head_plc_interlock.ps1` and `scripts/test_head_plc_mutation.ps1`. Its content is the S10b entry above. Its commit message names the two defects that the S10b tests found before the commit, both fixed in the working tree and both checked by reading it in this step. `Zmc-Exec` called `Test-ZmcMotionVerb`, which was never defined, so under `plc-sim` and `plc-bench` every `Zmc-Exec` would have thrown. `Test-HeadPlcNozzleBelievedDown` assigned to `$host`, a read-only automatic variable, so every strict belief under `plc` read down. The fix is a rename to `$hostSteps`.
+- **Defect (1), `scripts/test_cycle_data.ps1`: `Test-GantryTokenMode` is not recognised.** The test extracts a fixed list of top-level functions from `webui-server.ps1` and runs them. The step-15 section that it extracts has `Invoke-FeederVisit`, which calls `Test-GantryTokenMode` (step S10b). That function was not on the list, so the call failed. The fix is one name added to the list. It is a test fix, and no check was changed. `Request-GantryToken`, the other token call in that section, is not added: it is reached only under `plc-sim` or `plc-bench`, which this test never sets.
+- **Defect (2), `scripts/test_board_send.ps1`: the run stops in check (4).** The output's "Cannot access a disposed object. Object name: 'System.Net.Sockets.UdpClient'" lines are not the failure. They are the `why:` explanations of the two checks of (2), which close a socket under the server on purpose and expect the send to throw; both checks passed. The run stopped after the PASS of (3), with an uncaught "`Test-GantryTokenMode` is not recognized" error. S10b caused it: the gantry-board init route (`/api/gantry-board/init`) now calls `Test-GantryTokenMode`, and check (4) runs that route body through the test's recorders without loading the function. The fix is one name added to the test's function list, in the test. Under the test `$script:headBackend` is unset, so the route takes the vendor path and sends the golden frames. `Send-Head-Udp` and `Send-Gantry-Udp` are not changed, and neither calls a token function.
+- **Documents.** `docs/HEAD-BACKEND.md` section 10: the S10b code-commit placeholder is marked superseded in place, and a status paragraph for S10c is added. The S10b status placeholders are filled in the third commit, with the run results. `docs/HEAD-PLC.md` and `head-plc/INTERFACE.md` are not amended by the first commit.
+
+**What this step does not change.**
+- `vendor-udp` stays the default. Its frames and their order are unchanged, and this step edits neither send function nor any vendor route. No check is removed, skipped, re-timed or weakened. The two defects are test-loader defects; the code under them is not changed by this step.
+- No line reaches any machine address. No ZMC connection is made, no motion is commanded, no PLC is written except the mock, and nothing is powered.
+- `head_link_service.py` is not changed. `docs/HEAD-PLC-GATE.json` is not touched, no line between the `head-plc-gate` markers is written, and the verdict stays NO-GO.
+- Decision 15 stays option A. Decisions 16 and 17 are not decided: decision 17 is implemented as option A, so every grant under `plc` is refused `r8_undeclared` until S11 writes the declaration, labelled pending in the code. Decision 5 is implemented as its recommended option, no allowance, labelled pending.
+- The golden file that `scripts/test_vendor_udp_golden.ps1` reads stays missing. That is not this step's.
+- The Persian texts of the new codes are step S13's.
+
+**Residuals, restated and not softened.** Every residual of the S10b entry stands, and this step adds none of its own. A green PowerShell run shows that the server's code does what it intends with fakes and on loopback. It is not a model of the server and not a safety function.
+- ⚠ The gantry token is a host rule, enforced in two places that are both software. Nothing on the ZMC, the head PLC or the drives enforces it.
+- ⚠ G is held on the server's word, with idle and settle read from the ZMC's flags and a timer. Racking (Y1 against Y2) is undetected.
+- ⚠ Under `plc` no gantry motion is granted until S11 writes the Reset declaration (pending decision 17). This is a fail-closed state, not a safety function.
+- ⚠ The H15 window stands (section 6.3 of the design): a move dispatched before a stop that the sidecar has not read can still reach the PLC.
+- ⚠ A stale grant restricts Z until its `REL` is sent, and that `REL` needs the gantry to be attested idle.
+- ⚠ The E-stop is single-channel and needs a person. There is no external device monitoring and no guard interlock. No controller or drive enforces a travel limit.
+- Residual 8 (a stop that two of three controllers accept) stays open, and nothing here models it.
+
+**Commit order.** This entry, and the in-place mark on the S10b placeholder, form the first commit of this step, "SAFETY-RESIDUALS and design docs: step S10c". The code and its tests form the second, "step S10b: the server side of the gantry token". The S10b brief names that subject, so the subject is kept, and this entry is the record of the step that made the commit. The results and the filled status placeholders form the third, "SAFETY-RESIDUALS and design docs: step S10b status".
+
+**Checks.** The PowerShell tests run under pwsh 7.4.14 on this machine. Windows PowerShell 5.1 is not available here, so each `.ps1` change is checked by reading for 5.1, and the third commit says so. No PowerShell test is recorded as passed unless its output in this run showed the pass.
+
+**Open, with the review that owns each.**
+- There is no S10c row in `docs/HEAD-BACKEND.md` section 10. The owner may add one, or accept this scope.
+- Departures 9, 11 and 12 of step S10: the owner.
+- Decision 5 (pending): hamed. Decision 17 (pending): the owner, with the declaration that step S11 writes.
+- The departures of step S10b, which stay recorded: the executor's 1000 ms wait for G before a Z down; the orphan `REL` for a grant answered before the last stop; the `op_refused` mapping for `gantry_token`; the English-only new codes; and the gantry-board init, which sends no ZMC command and so has no `.refused` check (a departure from section 5.1, pinned by the interlock test).
+- Windows PowerShell 5.1: none of the PowerShell tests has been run on it.

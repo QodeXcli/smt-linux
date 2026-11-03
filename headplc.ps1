@@ -1863,7 +1863,354 @@ function Stop-HeadLinkSidecar([int]$waitMs) {
 # token, the main thread's id that the lease must come from, the lease clock, the lost flag that a failed HL1 send sets, the server's stop
 # count that the STOPPED line carries, and the supervisor.
 function New-HeadLinkState {
-    return @{ proc = $null; sock = $null; token = ''; tcp = 0; nudge = 0; mainTid = 0; leaseN = 0; lastLeaseMs = -1.0; lost = $false; stopGen = 0; sup = (New-HeadLinkSupervisor) }
+    return @{ proc = $null; sock = $null; token = ''; tcp = 0; nudge = 0; mainTid = 0; leaseN = 0; lastLeaseMs = -1.0; lost = $false; stopGen = 0; sup = (New-HeadLinkSupervisor)
+        nextId = 0; tickets = @{}; tokenAnswers = @{}; inbuf = ''; st = $null; linkUp = $false; linkWhy = ''; contractBad = $false
+        unresolved = $null; restart = $null; malformed = 0; unhandled = 0; stepBusy = $false; wasArmed = $false; epochBase = [long]0; bootBase = [long]0
+        lastDrainMs = -1.0 }
 }
 
 $script:headLink = New-HeadLinkState
+
+# ------------------------------------------------------------ the head PLC link client (step S8, docs/HEAD-BACKEND.md sections 2.3 to 2.5, 2.8)
+#
+# Main thread only, under plc-sim and plc-bench only. Nothing here sends to a PLC or a board. The only bytes this section writes go to the
+# sidecar's loopback HL1 socket: the LEASE line and the REQ line. The sidecar sends no PLC traffic in this step (docs/SAFETY-RESIDUALS.md,
+# step S8), so until it does, the link is down and nothing arms.
+#
+# WARNING: not a safety function. The lease is a host-side rule the PLC does not see. The causes below are the server's reading of what
+# the sidecar reports, and they end a stop only when the machine is armed. The standing residuals hold: the E-stop is single-channel and
+# needs a person, and it is the only stop known to reach all three controllers; there is no external device monitoring; there is no guard
+# interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing;
+# the effect of 106r on a Z lift is unproven; a stop must reach three controllers over three links (residual 8 of docs/HEAD-BACKEND.md).
+
+# The words a head-PLC stop cause reads as in a wait's text and in the safe-state reason (section 2.4). '' for any other cause.
+function Get-HeadPlcCauseWords([string]$cause) {
+    if ($cause -ceq 'head_plc_link_lost') { return 'link was lost' }
+    if ($cause -ceq 'head_plc_watchdog') { return 'watchdog tripped' }
+    if ($cause -ceq 'head_plc_fault') { return 'reported a fault' }
+    return ''
+}
+
+# The text a wait gives when a head-PLC cause ended it (section 2.4): "Stopped: the head PLC <words> during <what>.". It reads the cause that
+# Test-StopRequested recorded, and returns '' when the stop served was not a head-PLC cause, so that the caller keeps its vendor text.
+function Get-HeadPlcStoppedText([string]$what) {
+    $w = Get-HeadPlcCauseWords ([string]$script:stopServedCause)
+    if ($w -ceq '') { return '' }
+    return ('Stopped: the head PLC ' + $w + ' during ' + $what + '.')
+}
+
+# The reason the safe state records for a head-PLC cause (section 2.8). Its words are the same as the wait text's.
+function Get-HeadPlcSafeStateText([string]$cause) {
+    $w = Get-HeadPlcCauseWords $cause
+    if ($w -ceq '') { return 'Stopped: the head PLC reported a problem while the machine was armed.' }
+    return ('Stopped: the head PLC ' + $w + ' while the machine was armed.')
+}
+
+# The ticket states, in order (section 2.4). Rank 0 is no state. The ended states are not ranked: they end a ticket from any state.
+function Get-HeadPlcTicketRank([string]$state) {
+    if ($state -ceq 'SUBMITTED') { return 1 }
+    if ($state -ceq 'QUEUED') { return 2 }
+    if ($state -ceq 'WRITING') { return 3 }
+    if ($state -ceq 'ACKED') { return 4 }
+    if ($state -ceq 'DONE') { return 5 }
+    return 0
+}
+
+# Whether a ticket state is one that ends it (section 2.4): REFUSED, DROPPED, EXPIRED or LOST.
+function Test-HeadPlcTicketEnded([string]$state) {
+    return (@('REFUSED', 'DROPPED', 'EXPIRED', 'LOST') -contains $state)
+}
+
+# One HL1 line as its verb and fields (section 2.3), by the sidecar's rules: the verb is [A-Z][A-Z0-9_]{0,31}, each key is [a-z_]{1,32}, each
+# value is [A-Za-z0-9_.:+-]{1,256}, and a line is at most 1024 characters. Returns @{ ok; verb; fields }. A line that does not meet them is not
+# ok, and the caller counts it as malformed. Pure: it reads and sends nothing.
+function Read-HeadPlcLine([string]$line) {
+    $bad = @{ ok = $false; verb = ''; fields = @{} }
+    if ($null -eq $line) { return $bad }
+    if ($line.Length -gt 1024) { return $bad }
+    $parts = @($line.Trim() -split ' ' | Where-Object { $_ -ne '' })
+    if ($parts.Count -lt 1) { return $bad }
+    $verb = [string]$parts[0]
+    if (-not [regex]::IsMatch($verb, '^[A-Z][A-Z0-9_]{0,31}$')) { return $bad }
+    $fields = @{}
+    for ($i = 1; $i -lt $parts.Count; $i++) {
+        $p = [string]$parts[$i]
+        $eq = $p.IndexOf('=')
+        if ($eq -lt 1) { return $bad }
+        $k = $p.Substring(0, $eq)
+        $v = $p.Substring($eq + 1)
+        if (-not [regex]::IsMatch($k, '^[a-z_]{1,32}$')) { return $bad }
+        if (-not [regex]::IsMatch($v, '^[A-Za-z0-9_.:+\-]{1,256}$')) { return $bad }
+        $fields[$k] = $v
+    }
+    return @{ ok = $true; verb = $verb; fields = $fields }
+}
+
+# A field as a non-negative whole number, or -1 when it is missing or is not digits (at most 18 of them).
+function Get-HeadPlcNumField($fields, [string]$key) {
+    $v = [string]$fields[$key]
+    if (-not [regex]::IsMatch($v, '^[0-9]{1,18}$')) { return [long]-1 }
+    return [long]$v
+}
+
+# A new ticket (section 2.4). The state is the one the server last received, and why is the reason it gave when it ended.
+function New-HeadPlcTicket([long]$id, [string]$state, [string]$why) {
+    return @{ id = $id; state = $state; why = $why; seq = [long]-1 }
+}
+
+# Moves a ticket to the state the sidecar reported (section 2.4). It never moves backward, and an ended ticket stays ended, so a ticket never
+# reports a later state than it received. ACKED is taken only with a sequence number (the caller passes it). Returns $true when the state
+# changed.
+function Set-HeadPlcTicketState($ticket, [string]$state, [string]$why) {
+    if ($null -eq $ticket) { return $false }
+    $cur = [string]$ticket.state
+    if (Test-HeadPlcTicketEnded $cur) { return $false }
+    if (Test-HeadPlcTicketEnded $state) {
+        $ticket.state = $state
+        $ticket.why = $why
+        return $true
+    }
+    $newRank = Get-HeadPlcTicketRank $state
+    if ($newRank -eq 0) { return $false }
+    if ($newRank -le (Get-HeadPlcTicketRank $cur)) { return $false }
+    $ticket.state = $state
+    return $true
+}
+
+# The state of a ticket of the head PLC link, by id. A ticket that is not in the table answers REFUSED with no_ticket, so that a wait does not
+# hold for a ticket that will never move.
+function Get-HeadPlcTicketState([long]$id) {
+    $hl = $script:headLink
+    if ($null -eq $hl) { return 'REFUSED' }
+    $t = $hl.tickets[[string]$id]
+    if ($null -eq $t) { return 'REFUSED' }
+    return [string]$t.state
+}
+
+# Whether a route's wait for a ticket may end (section 2.4): the ticket has reached the state asked for, or it has ended.
+function Test-HeadPlcTicketReached([long]$id, [string]$untilState) {
+    $cur = Get-HeadPlcTicketState $id
+    if (Test-HeadPlcTicketEnded $cur) { return $true }
+    return ((Get-HeadPlcTicketRank $cur) -ge (Get-HeadPlcTicketRank $untilState))
+}
+
+# The non-blocking submit (section 2.4). Writes one REQ line on the HL1 socket and returns at once, with the ticket in state SUBMITTED. The body
+# is the command's fields after the id; it may hold only the HL1 value set and spaces, and it may not be longer than 400 characters. Any send that
+# is not 'sent' (a WOULDBLOCK, a short write, another error) is HL1 loss: the ticket is REFUSED with that result as its reason, and the link is
+# marked lost, so the pass restarts the sidecar. With no socket nothing is sent and the ticket is REFUSED with no_link. No caller in this step
+# (step S9 wires the call sites); Submit-HeadPlcOp still refuses.
+function Submit-HeadPlcLine([string]$body) {
+    $hl = $script:headLink
+    if ($null -eq $hl) { return @{ ok = $false; ticket = [long]0; state = 'REFUSED'; why = 'no_link' } }
+    $hl.nextId = [long]$hl.nextId + 1
+    $id = [long]$hl.nextId
+    if (-not [regex]::IsMatch($body, '^[A-Za-z0-9_.:+= \-]{1,400}$')) {
+        $hl.tickets[[string]$id] = (New-HeadPlcTicket $id 'REFUSED' 'bad_body')
+        return @{ ok = $false; ticket = $id; state = 'REFUSED'; why = 'bad_body' }
+    }
+    if ($null -eq $hl.sock) {
+        $hl.tickets[[string]$id] = (New-HeadPlcTicket $id 'REFUSED' 'no_link')
+        return @{ ok = $false; ticket = $id; state = 'REFUSED'; why = 'no_link' }
+    }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $r = Send-HeadLinkLine $hl.sock ('REQ id=' + $id.ToString($inv) + ' ' + $body)
+    if ($r -ceq 'sent') {
+        $hl.tickets[[string]$id] = (New-HeadPlcTicket $id 'SUBMITTED' '')
+        return @{ ok = $true; ticket = $id; state = 'SUBMITTED'; why = '' }
+    }
+    $hl.tickets[[string]$id] = (New-HeadPlcTicket $id 'REFUSED' $r)
+    $hl.lost = $true
+    return @{ ok = $false; ticket = $id; state = 'REFUSED'; why = $r }
+}
+
+# Reads what the sidecar has sent, without waiting (section 2.4). While the socket has bytes waiting, one Receive, and never a read when none
+# are waiting. The bytes join the link's buffer, and each whole line comes back in order, empty lines skipped. A read that gives no bytes is the
+# sidecar's close, and any other error is HL1 loss: both set the lost flag. The socket is an object, so this file names no socket class.
+function Read-HeadLinkLines($hl) {
+    $sock = $hl.sock
+    if ($null -eq $sock) { return @() }
+    try {
+        $reads = 0
+        while (([int]$sock.Available -gt 0) -and ($reads -lt 64)) {
+            $reads = $reads + 1
+            $buf = New-Object byte[] 4096
+            $n = [int]$sock.Receive($buf)
+            if ($n -le 0) { $hl.lost = $true; break }
+            $hl.inbuf = [string]$hl.inbuf + [System.Text.Encoding]::ASCII.GetString($buf, 0, $n)
+        }
+        # Nothing waiting and the socket readable: the sidecar has closed it (a read would give zero bytes), which is HL1 loss.
+        if (([int]$sock.Available -le 0) -and [bool]$sock.Poll(0, [System.Net.Sockets.SelectMode]::SelectRead)) { $hl.lost = $true }
+    } catch {
+        $hl.lost = $true
+    }
+    $text = [string]$hl.inbuf
+    $cut = $text.LastIndexOf([string][char]10)
+    if ($cut -lt 0) {
+        if ($text.Length -gt 4096) { $hl.inbuf = ''; $hl.malformed = [long]$hl.malformed + 1 }
+        return @()
+    }
+    $whole = $text.Substring(0, $cut)
+    $hl.inbuf = $text.Substring($cut + 1)
+    $out = @()
+    foreach ($piece in @($whole.Split([char]10))) {
+        if (([string]$piece).Trim() -ne '') { $out += [string]$piece }
+    }
+    return $out
+}
+
+# Takes one line from the sidecar into the link's state (section 2.3). Nothing is sent. Returns the verb it handled, or 'malformed' or
+# 'unhandled'. An ST line is kept as the newest, with its age and the time it arrived, when its age, state, epoch, boot and fault are all
+# present; a line that lacks one is malformed, so the old ST keeps ageing and goes stale. LINK sets the link. RES moves its ticket (ACKED needs its
+# seq). GRANT and DENY are kept for step S10, UNRESOLVED and RESTART for steps S8 and S11.
+function Set-HeadPlcLinkLine($hl, [string]$line, [double]$nowMs) {
+    $p = Read-HeadPlcLine $line
+    if (-not $p.ok) { $hl.malformed = [long]$hl.malformed + 1; return 'malformed' }
+    $f = $p.fields
+    $verb = [string]$p.verb
+    if ($verb -ceq 'ST') {
+        $age = Get-HeadPlcNumField $f 'age_ms'
+        $epoch = Get-HeadPlcNumField $f 'epoch'
+        $boot = Get-HeadPlcNumField $f 'boot'
+        $fault = Get-HeadPlcNumField $f 'fault'
+        $state = [string]$f['state']
+        if (($age -lt 0) -or ($epoch -lt 0) -or ($boot -lt 0) -or ($fault -lt 0) -or ($state -eq '')) {
+            $hl.malformed = [long]$hl.malformed + 1
+            return 'malformed'
+        }
+        $hl.st = @{ fields = $f; ageMs = [double]$age; recvMs = $nowMs }
+        return 'ST'
+    }
+    if ($verb -ceq 'LINK') {
+        $st = [string]$f['st']
+        if ($st -ceq 'up') { $hl.linkUp = $true; $hl.linkWhy = ''; return 'LINK' }
+        if ($st -ceq 'down') { $hl.linkUp = $false; $hl.linkWhy = [string]$f['why']; return 'LINK' }
+        if ($st -ceq 'contract_mismatch') { $hl.linkUp = $false; $hl.contractBad = $true; $hl.linkWhy = 'contract_mismatch'; return 'LINK' }
+        $hl.malformed = [long]$hl.malformed + 1
+        return 'malformed'
+    }
+    if ($verb -ceq 'RES') {
+        $id = Get-HeadPlcNumField $f 'id'
+        $st = [string]$f['st']
+        if ($id -lt 0) { $hl.malformed = [long]$hl.malformed + 1; return 'malformed' }
+        $t = $hl.tickets[[string]$id]
+        if ($null -eq $t) { $hl.unhandled = [long]$hl.unhandled + 1; return 'unhandled' }
+        if ($st -ceq 'ACKED') {
+            $seq = Get-HeadPlcNumField $f 'seq'
+            if ($seq -lt 0) { $hl.malformed = [long]$hl.malformed + 1; return 'malformed' }
+            if (Set-HeadPlcTicketState $t 'ACKED' '') { $t.seq = $seq }
+            return 'RES'
+        }
+        if ((Get-HeadPlcTicketRank $st) -gt 0) { [void](Set-HeadPlcTicketState $t $st ''); return 'RES' }
+        if (Test-HeadPlcTicketEnded $st) { [void](Set-HeadPlcTicketState $t $st ([string]$f['why'])); return 'RES' }
+        $hl.malformed = [long]$hl.malformed + 1
+        return 'malformed'
+    }
+    if ($verb -ceq 'SUBMITTED') {
+        $id = Get-HeadPlcNumField $f 'id'
+        if ($id -lt 0) { $hl.malformed = [long]$hl.malformed + 1; return 'malformed' }
+        if ($null -eq $hl.tickets[[string]$id]) { $hl.unhandled = [long]$hl.unhandled + 1; return 'unhandled' }
+        return 'SUBMITTED'
+    }
+    if (($verb -ceq 'GRANT') -or ($verb -ceq 'DENY')) {
+        $id = Get-HeadPlcNumField $f 'id'
+        if ($id -lt 0) { $hl.malformed = [long]$hl.malformed + 1; return 'malformed' }
+        $hl.tokenAnswers[[string]$id] = @{ verb = $verb; fields = $f }
+        return $verb
+    }
+    if ($verb -ceq 'UNRESOLVED') {
+        $hl.unresolved = @{ fields = $f; atMs = $nowMs }
+        return 'UNRESOLVED'
+    }
+    if ($verb -ceq 'RESTART') {
+        $hl.restart = @{ fields = $f; atMs = $nowMs }
+        return 'RESTART'
+    }
+    $hl.unhandled = [long]$hl.unhandled + 1
+    return 'unhandled'
+}
+
+# Whether the newest ST line is stale (section 2.5): its age when it was written, plus the time since it arrived, is over 300 ms. Judged after a
+# drain. A link that has never read an ST is stale.
+function Test-HeadPlcStStale($hl, [double]$nowMs) {
+    if ($null -eq $hl.st) { return $true }
+    $age = [double]$hl.st.ageMs + ($nowMs - [double]$hl.st.recvMs)
+    return ($age -gt 300.0)
+}
+
+# The head-PLC causes that the drain finds (section 2.8). They end a stop only while the machine is armed, and the baseline of the epoch and the
+# boot is taken on the first armed pass. Returns the cause, or ''. Nothing is sent and nothing is entered: the caller enters the safe state.
+#   head_plc_link_lost: LINK st=down or contract_mismatch, or a stale ST;
+#   head_plc_watchdog:  the PLC reads STOP_LATCHED or WDOG_TRIPPED, STOP_CAUSE is WATCHDOG, or STOP_EPOCH moved while armed;
+#   head_plc_fault:     FAULT is not zero, or BOOT_COUNT changed while armed.
+# While the machine is not armed the baseline is dropped, so the next arm starts a new one.
+function Get-HeadPlcStepCause([bool]$armed, $hl, [double]$nowMs) {
+    if (-not $armed) {
+        $hl.wasArmed = $false
+        return ''
+    }
+    if ($null -eq $hl.st) { return 'head_plc_link_lost' }
+    $f = $hl.st.fields
+    $epoch = Get-HeadPlcNumField $f 'epoch'
+    $boot = Get-HeadPlcNumField $f 'boot'
+    if (-not $hl.wasArmed) {
+        $hl.wasArmed = $true
+        $hl.epochBase = $epoch
+        $hl.bootBase = $boot
+    }
+    if ((-not [bool]$hl.linkUp) -or (Test-HeadPlcStStale $hl $nowMs)) { return 'head_plc_link_lost' }
+    $state = [string]$f['state']
+    $cause = [string]$f['cause']
+    if (($state -ceq 'STOP_LATCHED') -or ($state -ceq 'WDOG_TRIPPED') -or ($cause -ceq 'WATCHDOG')) { return 'head_plc_watchdog' }
+    $fault = Get-HeadPlcNumField $f 'fault'
+    if ($fault -ne 0) { return 'head_plc_fault' }
+    if ($boot -ne [long]$hl.bootBase) { return 'head_plc_fault' }
+    if ($epoch -ne [long]$hl.epochBase) { return 'head_plc_watchdog' }
+    return ''
+}
+
+# The head PLC's problem as the text a refusal gives (section 1.2): Get-HeadBoardProblem returns it under plc. '' when the link is up, its newest
+# ST is fresh and the contract is not refused. It judges the state as of the last drain, which the tick makes on every pass (departure 2 of
+# docs/SAFETY-RESIDUALS.md, step S8). Sends nothing and drains nothing.
+function Get-HeadPlcProblem([double]$nowMs) {
+    $hl = $script:headLink
+    if ($null -eq $hl) { return 'head_plc_link_down: no head PLC link is started' }
+    if ([bool]$hl.contractBad) { return 'head_plc_contract: the head PLC program does not match this software; nothing is written to it' }
+    if ((-not [bool]$hl.linkUp) -or (Test-HeadPlcStStale $hl $nowMs)) { return 'head_plc_link_down: the head PLC link is down (no fresh status)' }
+    return ''
+}
+
+# One pass of the head PLC link on the main thread (sections 2.4, 2.8 and 7.1; step S8). It sends the LEASE when one is due, drains what the
+# sidecar has sent without waiting, and returns the head-PLC cause that the drain or the lease found while the machine is armed, or ''. It never
+# enters the safe state: its caller does. It calls none of the tick's functions, because the stop-serving waits call it. A re-entrant call returns
+# '' at once. Under plc-sim and plc-bench only, and only with a socket; otherwise it does nothing. A send that fails, or a lease that cannot be sent
+# from this thread, is HL1 loss: the lost flag is set and the pass restarts the sidecar. If an error is thrown while the machine is armed, the
+# result is head_plc_link_lost, since the link's state is then unknown.
+function Step-HeadPlcLink([bool]$armed) {
+    if (($script:headBackend -cne 'plc-sim') -and ($script:headBackend -cne 'plc-bench')) { return '' }
+    $hl = $script:headLink
+    if (($null -eq $hl) -or ($null -eq $hl.sock)) { return '' }
+    if ([bool]$hl.stepBusy) { return '' }
+    $hl.stepBusy = $true
+    try {
+        $now = [double](Get-MonoMs)
+        if (Test-HeadLinkLeaseDue ([double]$hl.lastLeaseMs) $now) {
+            if (Test-HeadLinkMainThread ([int]$hl.mainTid) ([int][Threading.Thread]::CurrentThread.ManagedThreadId)) {
+                $hl.leaseN = [long]$hl.leaseN + 1
+                $line = Get-HeadLinkLeaseLine ([long]$hl.leaseN) ([int]$hl.mainTid) $false ([long]$hl.stopGen) ([long]0)
+                $r = Send-HeadLinkLine $hl.sock $line
+                if ($r -ceq 'sent') { $hl.lastLeaseMs = $now } else { $hl.lost = $true }
+            } else {
+                $hl.lost = $true
+            }
+        }
+        foreach ($line in @(Read-HeadLinkLines $hl)) { [void](Set-HeadPlcLinkLine $hl ([string]$line) $now) }
+        $hl.lastDrainMs = $now
+        return (Get-HeadPlcStepCause $armed $hl $now)
+    } catch {
+        $hl.lost = $true
+        if ($armed) { return 'head_plc_link_lost' }
+        return ''
+    } finally {
+        $hl.stepBusy = $false
+    }
+}

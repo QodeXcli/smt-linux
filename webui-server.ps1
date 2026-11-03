@@ -1021,6 +1021,14 @@ function Get-BoardPortProblem([string]$ip) {
 # live only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; and
 # the effect of 106r on a Z lift is unproven.
 function Get-HeadBoardProblem {
+    # Under a PLC backend the head board is the head PLC, and its problem is the link's (docs/HEAD-BACKEND.md section 1.2, step S8).
+    # Under vendor-udp this block is not reached and nothing here changes.
+    if ([string]$script:headBackend -clike 'plc-*') {
+        if ($null -ne ${function:Get-HeadPlcProblem}) {
+            try { return [string](Get-HeadPlcProblem ([double](Get-MonoMs))) } catch { return 'head_plc_link_down: the head PLC link check threw' }
+        }
+        return 'head_plc_link_down: the head PLC link check is not loaded'
+    }
     $port = Get-BoardPortProblem $HeadIp
     if ($port) { return $port }
     $now = $null
@@ -2915,6 +2923,19 @@ function Wait-AxesIdle([int]$timeoutMs) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
         if ($null -ne ${function:Invoke-SentinelStopIfRequested} -and (Invoke-SentinelStopIfRequested)) { return $false }
+        # The head PLC link (docs/HEAD-BACKEND.md section 2.4, step S8): called here directly, because this wait does not go through
+        # Test-StopRequested. Under a PLC backend only. Not a safety function; the residuals above hold.
+        if ([string]$script:headBackend -and ([string]$script:headBackend -cne 'vendor-udp')) {
+            $hpCause = ''
+            if ($null -ne ${function:Step-HeadPlcLink}) { try { $hpCause = [string](Step-HeadPlcLink ([bool]$machineState.armed)) } catch { $hpCause = '' } }
+            if ($hpCause -ne '') {
+                $script:stopServedCause = $hpCause
+                $hpText = ''
+                if ($null -ne ${function:Get-HeadPlcSafeStateText}) { try { $hpText = [string](Get-HeadPlcSafeStateText $hpCause) } catch { $hpText = '' } }
+                Enter-SafeState $hpText $hpCause
+                return $false
+            }
+        }
         # A lease point (server.main_gap, docs/HEAD-BACKEND.md section 7.2, step S1): one call notes the time since the previous lease point.
         # A measurement only: it sends nothing, changes no answer, and a failure of it is swallowed here. Nothing in production code calls
         # this function today, so this call measures nothing until something does. ⚠ Not a safety function. The standing residuals: the E-stop
@@ -8171,6 +8192,19 @@ function Test-StopRequested {
     # so a Z height is a belief; and no software stop is proven to reach the head board's Z lifts (the effect of 106r is
     # unproven).
     if ($null -ne ${function:Invoke-SentinelStopIfRequested} -and (Invoke-SentinelStopIfRequested)) { return $true }
+    # The head PLC link (docs/HEAD-BACKEND.md section 2.4, step S8). Under a PLC backend only: one drain of the link and the lease when one is due,
+    # and a head-PLC cause found while the machine is armed ends the wait as a stop. Not a safety function; the residuals above hold.
+    if ([string]$script:headBackend -and ([string]$script:headBackend -cne 'vendor-udp')) {
+        $hpCause = ''
+        if ($null -ne ${function:Step-HeadPlcLink}) { try { $hpCause = [string](Step-HeadPlcLink ([bool]$machineState.armed)) } catch { $hpCause = '' } }
+        if ($hpCause -ne '') {
+            $script:stopServedCause = $hpCause
+            $hpText = ''
+            if ($null -ne ${function:Get-HeadPlcSafeStateText}) { try { $hpText = [string](Get-HeadPlcSafeStateText $hpCause) } catch { $hpText = '' } }
+            Enter-SafeState $hpText $hpCause
+            return $true
+        }
+    }
     # A lease point (server.main_gap, docs/HEAD-BACKEND.md section 7.2, step S1): one call notes the time since the previous lease point (the
     # tick, this function, Wait-AxesIdle). Every wait that serves a STOP reaches this function on each pass, so each pass is counted once,
     # here. After the door check, so a STOP the door took returns before it. A measurement only: it sends nothing, changes no answer, and a
@@ -8282,8 +8316,46 @@ function Test-RunPlanStopPoll {
 # limits live only in this host); racking (Y1 against Y2) is undetected; the vendor boards
 # acknowledge nothing, so a Z height is a belief; and no software stop is proven to reach the head
 # board's Z lifts (the effect of 106r is unproven).
+# The text a wait gives when a STOP ended it (docs/HEAD-BACKEND.md section 2.4, step S8). When a head-PLC cause served the stop, the text names
+# that cause; otherwise the caller's vendor text comes back unchanged. Under vendor-udp no cause is ever recorded. The head-PLC text is built in
+# headplc.ps1 and is asked for only when that function is loaded.
+function Get-ServedStopText([string]$vendorText, [string]$what) {
+    if ([string]$script:stopServedCause -eq '') { return $vendorText }
+    if ($null -ne ${function:Get-HeadPlcStoppedText}) {
+        $hpText = ''
+        try { $hpText = [string](Get-HeadPlcStoppedText $what) } catch { $hpText = '' }
+        if ($hpText -ne '') { return $hpText }
+    }
+    return $vendorText
+}
+
+# A route's wait for a head-PLC ticket (docs/HEAD-BACKEND.md sections 2.4 and 12, decision 21; step S8). It waits for the ticket to reach untilState
+# or to end, for at most boundMs, and it calls Test-StopRequested on every pass, so a STOP is served during the wait. Returns @{ state; stopped }:
+# the state last received for the ticket, and whether a STOP ended the wait. A route that gets a state short of untilState answers that state,
+# labelled as the last one received. Under a PLC backend only.
+function Wait-HeadPlcTicket([long]$id, [string]$untilState, [int]$boundMs = 1500) {
+    $stopped = $false
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $reached = $true
+        if ($null -ne ${function:Test-HeadPlcTicketReached}) {
+            try { $reached = [bool](Test-HeadPlcTicketReached $id $untilState) } catch { $reached = $true }
+        }
+        if ($reached) { break }
+        if ($sw.ElapsedMilliseconds -ge $boundMs) { break }
+        if (Test-StopRequested) { $stopped = $true; break }
+        Start-Sleep -Milliseconds 10
+    }
+    $state = 'REFUSED'
+    if ($null -ne ${function:Get-HeadPlcTicketState}) {
+        try { $state = [string](Get-HeadPlcTicketState $id) } catch { $state = 'REFUSED' }
+    }
+    return @{ state = $state; stopped = $stopped }
+}
+
 function Wait-IdleServingStop([int]$timeoutMs, [string]$what, [bool]$stopOnTimeout = $true) {
     $script:idleWaitOutcome = "idle"
+    $script:stopServedCause = ''
     # The homing waits keep the text the journal files as a homing failure. A park, a camera move or a purge
     # is not a homing search, and the word 'homing' would be wrong for it.
     $stoppedText = $(if ($stopOnTimeout) { "Stopped by the operator during homing ($what)." } else { "The operator's STOP ended the wait for $what." })
@@ -8291,13 +8363,13 @@ function Wait-IdleServingStop([int]$timeoutMs, [string]$what, [bool]$stopOnTimeo
     while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
         # The queue is looked at before the axes are polled, so a ZMC that does not answer cannot hold back a
         # STOP that has arrived (production-cycle plan step 7, review).
-        if (Test-StopRequested) { $script:idleWaitOutcome = "stopped"; return $stoppedText }
+        if (Test-StopRequested) { $script:idleWaitOutcome = "stopped"; return (Get-ServedStopText $stoppedText $what) }
         # The poll gets 100 ms, not the 1000 ms of an ordinary ZMC call (Zmc-Exec reads $script:zmcCallTimeoutMs).
         $script:zmcCallTimeoutMs = 100
         try { $idle = Test-AxesIdle } finally { $script:zmcCallTimeoutMs = $null }
         if ($idle) {
             # A STOP that arrived while the axes were polled is served before the caller moves anything.
-            if (Test-StopRequested) { $script:idleWaitOutcome = "stopped"; return $stoppedText }
+            if (Test-StopRequested) { $script:idleWaitOutcome = "stopped"; return (Get-ServedStopText $stoppedText $what) }
             return ""
         }
         Start-Sleep -Milliseconds 10
@@ -8335,6 +8407,7 @@ function Wait-SlicesServingStop([int]$ms) {
 # off - away from its end stop, so inward - until the input clears; the search then runs from
 # just outside. Returns "" when the sensor is clear, otherwise why not.
 function Exit-HomeSensor([int]$axis, [int]$datumIn, [int]$ctrlDir, [int]$activeLevel, [double]$pulsesPerMm) {
+    $script:stopServedCause = ''
     $maxMm = [Math]::Abs($homingCfg.sensor_escape_max_mm)
     $maxPulses = [int][Math]::Round($maxMm * $pulsesPerMm)
     Zmc-Exec "BASE($axis)" | Out-Null
@@ -8343,7 +8416,7 @@ function Exit-HomeSensor([int]$axis, [int]$datumIn, [int]$ctrlDir, [int]$activeL
     $r = Wait-HomeEdge $axis $datumIn $activeLevel $timeoutMs
     switch ($r.how) {
         "edge" { }
-        "stopped" { return "Stopped by the operator during homing." }
+        "stopped" { return (Get-ServedStopText "Stopped by the operator during homing." "leaving the home sensor") }
         "ended" { return ("Axis $axis is still on its home sensor after moving " + $maxMm + " mm off it. Either its flag is longer than that, or the sensor is stuck on. Nothing else was moved.") }
         "lost" { return "Axis ${axis}: the controller stopped answering while moving off the home sensor - RAPIDSTOP sent." }
         default { return ("Axis $axis did not leave its home sensor within " + [Math]::Round($timeoutMs / 1000) + " s - stopped.") }
@@ -8446,6 +8519,7 @@ function Wait-HomeEdges([object[]]$axes, [int]$base, [int]$timeoutMs) {
 # LAN, so a stalled link stalls the stop too. Run the first home with a hand on the E-stop.
 # Racking between Y1 and Y2 is not detected by anything while this runs.
 function Invoke-GantryHome([object[]]$axes) {
+    $script:stopServedCause = ''
     foreach ($a in $axes) {
         if ($null -eq $a.level) { return @{ err = ("Axis " + $a.axis + ": the home sensor's polarity was never recorded - run the sensor check for this axis again.") } }
         $a.level = [int]$a.level
@@ -8501,7 +8575,7 @@ function Invoke-GantryHome([object[]]$axes) {
         $failed = @($axes | Where-Object { $_.axis -eq $r.axis }) | Select-Object -First 1
         switch ($r.how) {
             "edge" { }
-            "stopped" { return @{ err = "Stopped by the operator during homing." } }
+            "stopped" { return @{ err = (Get-ServedStopText "Stopped by the operator during homing." "homing") } }
             "ended" { return @{ err = ("Axis " + $r.axis + " travelled " + [Math]::Round($failed.maxMm) + " mm without reaching its home sensor - stopped.") } }
             "lost" { return @{ err = ("Axis " + $r.axis + ": the controller stopped answering during the home search - RAPIDSTOP sent. Use the E-stop if anything is still moving.") } }
             default { return @{ err = ("Axis " + $r.axis + " did not reach its home sensor within " + [Math]::Round($timeoutMs / 1000) + " s - stopped.") } }
@@ -8517,14 +8591,14 @@ function Invoke-GantryHome([object[]]$axes) {
             $stopPos = Zmc-Exec ("?DPOS(" + $a.axis + ")")
             $escPulses = [int][Math]::Round([Math]::Abs($homingCfg.sensor_escape_max_mm) * $a.ppm)
             # A STOP that arrived during the wait before this move ends the search before the move (production-cycle plan step 7).
-            if (Test-StopRequested) { return @{ err = "Stopped by the operator during homing." } }
+            if (Test-StopRequested) { return @{ err = (Get-ServedStopText "Stopped by the operator during homing." "homing") } }
             Set-AxisParams $a.axis ([ordered]@{ SPEED = $homingCfg.creep_speed })
             Zmc-Exec ("MOVE(" + (-$a.dir * $escPulses) + ")") | Out-Null
             $creepMs = [int](($escPulses / [Math]::Max(1, $homingCfg.creep_speed)) * 1000) + 5000
             $e = Wait-HomeEdge $a.axis $a.input $a.level $creepMs
             switch ($e.how) {
                 "edge" { }
-                "stopped" { return @{ err = "Stopped by the operator during homing." } }
+                "stopped" { return @{ err = (Get-ServedStopText "Stopped by the operator during homing." "homing") } }
                 "ended" { return @{ err = ("Axis " + $a.axis + " is still on its home sensor after creeping " + $homingCfg.sensor_escape_max_mm + " mm off it. Either its flag is longer than that, or the sensor is stuck on.") } }
                 "lost" { return @{ err = ("Axis " + $a.axis + ": the controller stopped answering while creeping off the home sensor - RAPIDSTOP sent.") } }
                 default { return @{ err = ("Axis " + $a.axis + " did not leave its home sensor within " + [Math]::Round($creepMs / 1000) + " s - stopped.") } }
@@ -9041,6 +9115,7 @@ function Start-HeadLinkSidecar([bool]$restart) {
                 return
             }
             $hl.sock = $sock
+            $hl.inbuf = ''
             $hello = Get-HeadLinkHelloLine ([string]$st.token) $PID ([int]$hl.mainTid)
             $r = Send-HeadLinkLine $sock $hello
             if ($r -ne 'sent') {
@@ -9055,6 +9130,27 @@ function Start-HeadLinkSidecar([bool]$restart) {
             try { [void](Stop-HeadLinkSidecar 0) } catch { }
             try { [void](Register-HeadLinkLoss $script:headLink.sup (Get-MonoMs) $why) } catch { }
         }
+    }
+}
+
+# The tick's head PLC step (docs/HEAD-BACKEND.md sections 2.1 and 2.4; step S8). It runs once per tick, after Update-BoardReports. It drains the
+# link and sends the lease when one is due, through Step-HeadPlcLink. A head-PLC cause that the drain finds while the machine is armed enters the
+# safe state with that cause. Under plc-sim and plc-bench only. Not a safety function: the lease is a host-side rule the PLC does not see, and its
+# absence is a watchdog trip only once G6 is passed (residual 11 of docs/HEAD-BACKEND.md). The standing residuals hold: the E-stop is
+# single-channel and needs a person; there is no external device monitoring and no guard interlock; racking (Y1 against Y2) is undetected.
+function Update-HeadPlcLink {
+    if (($script:headBackend -cne 'plc-sim') -and ($script:headBackend -cne 'plc-bench')) { return }
+    $cause = ''
+    if ($null -ne ${function:Step-HeadPlcLink}) {
+        try { $cause = [string](Step-HeadPlcLink ([bool]$machineState.armed)) } catch { $cause = '' }
+    }
+    if (($cause -ne '') -and [bool]$machineState.armed) {
+        $script:stopServedCause = $cause
+        $reason = ''
+        if ($null -ne ${function:Get-HeadPlcSafeStateText}) {
+            try { $reason = [string](Get-HeadPlcSafeStateText $cause) } catch { $reason = '' }
+        }
+        Enter-SafeState $reason $cause
     }
 }
 
@@ -9075,12 +9171,8 @@ function Invoke-HeadLinkPass {
                 elseif (-not (Test-HeadLinkMainThread ([int]$hl.mainTid) ([int][Threading.Thread]::CurrentThread.ManagedThreadId))) {
                     $why = 'the lease would leave a thread that is not the main thread'
                 }
-                if (($why -eq '') -and (Test-HeadLinkLeaseDue ([double]$hl.lastLeaseMs) $now)) {
-                    $hl.leaseN = [long]$hl.leaseN + 1
-                    $line = Get-HeadLinkLeaseLine ([long]$hl.leaseN) ([int]$hl.mainTid) $false ([long]$hl.stopGen) ([long]0)
-                    $r = Send-HeadLinkLine $hl.sock $line
-                    if ($r -eq 'sent') { $hl.lastLeaseMs = $now } else { $why = 'the lease was not sent to the head PLC sidecar: ' + $r }
-                }
+                # The lease is not sent here any more (step S8): Update-HeadPlcLink in the tick and Step-HeadPlcLink in each stop-serving
+                # wait send it, and a lease that cannot be sent sets the lost flag that the check above reads.
                 if ($why -ne '') {
                     [void](Stop-HeadLinkSidecar 0)
                     [void](Register-HeadLinkLoss $hl.sup $now $why)
@@ -10170,6 +10262,9 @@ function Invoke-MachineTick {
         try {
             Update-BoardReports
         } catch { try { Write-JournalException $_ "tick" "" } catch {} }
+        # The head PLC link's step (docs/HEAD-BACKEND.md section 2.1, step S8): under plc-sim and plc-bench, one drain and the lease, and a
+        # head-PLC cause found while armed enters the safe state. Under vendor-udp it does nothing.
+        if ($null -ne ${function:Update-HeadPlcLink}) { try { Update-HeadPlcLink } catch { try { Write-JournalException $_ "tick" "" } catch {} } }
         # A lease point (server.main_gap, docs/HEAD-BACKEND.md section 7.2, step S1): one call notes the time since the previous lease point
         # (a stop poll or an earlier tick). A measurement only: it sends nothing, changes no answer, and a failure of it is swallowed here.
         # ⚠ Not a safety function. The standing residuals: the E-stop is single-channel and needs a person, and it is the only stop known to

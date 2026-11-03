@@ -185,12 +185,16 @@ try {
     # Step S7b adds the sidecar's calls (docs/HEAD-BACKEND.md sections 2.2 to 2.6, 7.1 and 7.3): the process, the HL1 line and its socket
     # send, the supervisor, the lease, the STOPPED line through Invoke-HeadPlcStopFire, the Reconnect refusal and the BYE-and-kill stop.
     # The list is a set: a name that is called in more than one place is listed once.
+    # Step S8 adds the link client's calls (docs/HEAD-BACKEND.md sections 2.4, 2.8 and 7.1): Step-HeadPlcLink, the wait texts, the ticket state
+    # and the ticket wait, and Get-HeadPlcProblem under Get-HeadBoardProblem. The lease line and its cadence are no longer called from the
+    # server (Invoke-HeadLinkPass sends none), so they leave the list. Update-HeadPlcLink is defined in webui-server.ps1, not in headplc.ps1.
     $wantHits = @(
-        'Get-HeadArmRefusal', 'Get-HeadBackendStatus', 'Get-HeadLinkDueAction', 'Get-HeadLinkHelloLine', 'Get-HeadLinkLeaseLine',
-        'Get-HeadPlcReconnectRefusal', 'Invoke-HeadBackendLatch', 'Invoke-HeadEvidenceCheck', 'Invoke-HeadPlcStopFire', 'Read-HeadLinkConfig',
-        'Register-HeadLinkLoss', 'Register-HeadLinkRestart', 'Reset-HeadLinkSupervisor', 'Resolve-HeadBackend', 'Send-HeadLinkLine',
-        'Start-HeadLinkProcess', 'Start-HeadPlcStopLeg', 'Stop-HeadLinkSidecar', 'Test-HeadLinkLeaseDue', 'Test-HeadLinkMainThread',
-        'Test-HeadLinkProcessAlive', 'Update-HeadPlcStopVerdict'
+        'Get-HeadArmRefusal', 'Get-HeadBackendStatus', 'Get-HeadLinkDueAction', 'Get-HeadLinkHelloLine', 'Get-HeadPlcProblem',
+        'Get-HeadPlcReconnectRefusal', 'Get-HeadPlcSafeStateText', 'Get-HeadPlcStoppedText', 'Get-HeadPlcTicketState', 'Invoke-HeadBackendLatch',
+        'Invoke-HeadEvidenceCheck', 'Invoke-HeadPlcStopFire', 'Read-HeadLinkConfig', 'Register-HeadLinkLoss', 'Register-HeadLinkRestart',
+        'Reset-HeadLinkSupervisor', 'Resolve-HeadBackend', 'Send-HeadLinkLine', 'Start-HeadLinkProcess', 'Start-HeadPlcStopLeg',
+        'Step-HeadPlcLink', 'Stop-HeadLinkSidecar', 'Test-HeadLinkMainThread', 'Test-HeadLinkProcessAlive', 'Test-HeadPlcTicketReached',
+        'Update-HeadPlcStopVerdict'
     )
     $gotHits = @($hitsInServer | Sort-Object -Unique)
     $missingHits = @($wantHits | Where-Object { $gotHits -notcontains $_ })

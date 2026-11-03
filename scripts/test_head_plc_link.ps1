@@ -12,7 +12,8 @@
 # Cases.
 #   (1) Source: both files parse; each step S7b function is defined once; the sidecar's start is a top-level statement after the
 #       stop leg's start and before the request loop, under the backend test; Invoke-HeadLinkPass is a top-level statement of the loop
-#       after the tick; the lease line is built and sent only in Invoke-HeadLinkPass, and the HELLO only in Start-HeadLinkSidecar;
+#       after the tick; the lease line is built and sent only in Step-HeadPlcLink (step S8; before S8 it was Invoke-HeadLinkPass), and
+#       the HELLO only in Start-HeadLinkSidecar;
 #       the Reconnect route refuses before it acts, sits after the busy gate, and is on no read list; the shutdown BYE follows the
 #       loop, under the backend test; SetNudgePort follows the process's start; Invoke-HeadPlcStopFire sends STOPPED after the fire and
 #       not on the vendor-udp path; the connect is to loopback only.
@@ -32,6 +33,16 @@
 #       sidecar gets its leases on the cadence, and a sidecar that exited, lost a send, could not take a lease, or is on another thread
 #       is stopped with BYE and rescheduled. Under vendor-udp nothing runs. Connect-HeadLinkSocket connects to a listener and returns
 #       nothing for a port with none.
+#   (10) step S8, the static wiring: Test-StopRequested and Wait-AxesIdle call Step-HeadPlcLink under the backend test; the tick
+#       calls Update-HeadPlcLink after Update-BoardReports; Get-HeadBoardProblem answers from Get-HeadPlcProblem under a PLC backend;
+#       every stop-serving wait reaches Step-HeadPlcLink; the step S8 server functions use nothing Windows PowerShell 5.1 lacks.
+#   (11) step S8, the pure functions: the line parser, the ticket states, the staleness boundary at 300 ms, the cause words and texts.
+#   (12) step S8, a real loopback socket: a submit writes one REQ line without waiting, a body with a line break is refused, a partial
+#       line is held until its line break arrives, and a closed sidecar is HL1 loss.
+#   (13) step S8, Step-HeadPlcLink against a stub that reads and sends: the causes (link lost, watchdog, fault, the baseline of each
+#       arm), the LEASE, malformed lines, RES lines, and each HL1 loss.
+#   (14) step S8, the server's functions loaded from webui-server.ps1 and run against stubs: Test-StopRequested, Wait-AxesIdle,
+#       Update-HeadPlcLink, Get-HeadBoardProblem, Wait-HeadPlcTicket and Get-ServedStopText.
 #
 # What it does NOT prove: that the sidecar starts and answers on this machine (the live process is not run here; the Python sidecar's
 # own suite covers its side of the protocol), that the Windows PowerShell 5.1 parse and run of this file have been done (they have
@@ -141,7 +152,11 @@ function Test-Ascii([string]$text) { return (-not [regex]::IsMatch($text, '[^\x0
 # A socket-like object with the three methods the link uses. Its mode says what Send does; every line sent is kept in log.
 function New-StubSock([bool]$writable, [string]$mode) {
     $s = [pscustomobject]@{ writable = $writable; mode = $mode; sends = 0; log = (New-Object System.Collections.ArrayList) }
-    $s | Add-Member -MemberType ScriptMethod -Name Poll -Value { param($timeout, $selectMode) return [bool]$this.writable }
+    $s | Add-Member -MemberType ScriptMethod -Name Poll -Value {
+        param($timeout, $selectMode)
+        if ([string]$selectMode -ceq 'SelectRead') { return $false }
+        return [bool]$this.writable
+    }
     $s | Add-Member -MemberType ScriptMethod -Name Send -Value {
         param($buf)
         $this.sends = [int]$this.sends + 1
@@ -207,16 +222,17 @@ for ($i = 0; $i -lt $whileBody.Count; $i++) {
 Check (($passIdx -ge 0) -and ($tickIdx -ge 0) -and ($tickIdx -lt $passIdx)) ('(1) Invoke-HeadLinkPass is a top-level statement of the request loop, after the tick (tick at ' + $tickIdx + ', pass at ' + $passIdx + ')')
 Check ((@(Get-CommandsNamed $srv 'Invoke-HeadLinkPass')).Count -eq 1) '(1) Invoke-HeadLinkPass is called once in the server'
 
-$leaseCalls = @(Get-CommandsNamed $srv 'Get-HeadLinkLeaseLine')
-Check (($leaseCalls.Count -eq 1) -and ((Get-EnclosingFnName $leaseCalls[0]) -ceq 'Invoke-HeadLinkPass')) ('(1) the lease line is built once, in Invoke-HeadLinkPass (found ' + $leaseCalls.Count + ')')
+$leaseCallsSrv = @(Get-CommandsNamed $srv 'Get-HeadLinkLeaseLine')
+$leaseCalls = @(Get-CommandsNamed $hp 'Get-HeadLinkLeaseLine')
+Check (($leaseCallsSrv.Count -eq 0) -and ($leaseCalls.Count -eq 1) -and ((Get-EnclosingFnName $leaseCalls[0]) -ceq 'Step-HeadPlcLink')) ('(1) the lease line is built once, in Step-HeadPlcLink, and not by the server (step S8; found ' + $leaseCalls.Count + ')')
 $helloCalls = @(Get-CommandsNamed $srv 'Get-HeadLinkHelloLine')
 Check (($helloCalls.Count -eq 1) -and ((Get-EnclosingFnName $helloCalls[0]) -ceq 'Start-HeadLinkSidecar')) ('(1) the HELLO line is built once, in Start-HeadLinkSidecar (found ' + $helloCalls.Count + ')')
 $sendOk = $true
 foreach ($c in @(Get-CommandsNamed $srv 'Send-HeadLinkLine')) {
     $f = Get-EnclosingFnName $c
-    if (($f -cne 'Start-HeadLinkSidecar') -and ($f -cne 'Invoke-HeadLinkPass')) { $sendOk = $false }
+    if ($f -cne 'Start-HeadLinkSidecar') { $sendOk = $false }
 }
-Check $sendOk '(1) the server sends on the HL1 link only from Start-HeadLinkSidecar (the HELLO) and Invoke-HeadLinkPass (the leases)'
+Check $sendOk '(1) the server sends on the HL1 link only from Start-HeadLinkSidecar (the HELLO); the leases are sent by Step-HeadPlcLink (step S8)'
 
 $route = $null
 $routeIfs = @($srv.FindAll({ param($n) ($n -is [System.Management.Automation.Language.IfStatementAst]) -and $n.Clauses[0].Item1.Extent.Text.Contains('"/api/head-plc/reconnect"') }, $true))
@@ -523,10 +539,11 @@ $hlA.sock = (New-StubSock $true 'ok')
 $hlA.mainTid = [int][System.Threading.Thread]::CurrentThread.ManagedThreadId
 $hlA.sup.status = 'up'
 $script:fakeNowMs = 0.0
-Invoke-HeadLinkPass
+[void](Step-HeadPlcLink $false)
 $script:fakeNowMs = 100.0
-Invoke-HeadLinkPass
+[void](Step-HeadPlcLink $false)
 $script:fakeNowMs = 250.0
+[void](Step-HeadPlcLink $false)
 Invoke-HeadLinkPass
 $tidNow = [int][System.Threading.Thread]::CurrentThread.ManagedThreadId
 Check (($hlA.sock.log.Count -eq 2) -and ($hlA.sock.log[0] -ceq ('LEASE n=1 tid=' + $tidNow + ' resetwin=0 stopgen=0 armgen=0' + "`n")) -and ($hlA.sock.log[1] -ceq ('LEASE n=2 tid=' + $tidNow + ' resetwin=0 stopgen=0 armgen=0' + "`n"))) ('(9) a running sidecar gets a lease when one is due, at 0 and 250 ms, and not at 100 ms (lines ' + $hlA.sock.log.Count + ')')
@@ -567,8 +584,10 @@ $hlD.sock = (New-StubSock $false 'ok')
 $hlD.mainTid = $tidNow
 $hlD.sup.status = 'up'
 $script:fakeNowMs = 0.0
+[void](Step-HeadPlcLink $false)
+Check ([bool]$hlD.lost) '(9) a lease that cannot be sent is HL1 loss'
 Invoke-HeadLinkPass
-Check (($hlD.sup.status -ceq 'waiting') -and ([string]$hlD.sup.why).StartsWith('the lease was not sent to the head PLC sidecar')) '(9) a lease that cannot be sent is HL1 loss'
+Check (($hlD.sup.status -ceq 'waiting') -and ([string]$hlD.sup.why).StartsWith('an HL1 send to the head PLC sidecar was lost')) '(9) and the pass stops the sidecar and reschedules it'
 Check ($script:tickFaults -eq 0) '(9) none of these passes threw'
 
 $lstC = New-Object System.Net.Sockets.TcpListener -ArgumentList ([System.Net.IPAddress]::Loopback), 0
@@ -591,6 +610,505 @@ $portD = [int]$lstD.LocalEndpoint.Port
 $lstD.Stop()
 $noConn = Connect-HeadLinkSocket $portD 2000
 Check ($null -eq $noConn) '(9) a connect to a loopback port with no listener returns nothing and throws nothing'
+
+# ============ (10) step S8: the static wiring of the link client into the server (docs/HEAD-BACKEND.md sections 2.1, 2.4 and 7.2) ============
+function Get-CallNames($node) {
+    $names = @()
+    foreach ($c in @($node.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))) {
+        $nm = [string]$c.GetCommandName()
+        if ($nm -ne '') { $names += $nm }
+    }
+    return $names
+}
+function Get-AnyFnNode([string]$name) {
+    $n = Get-FnNode $srv $name
+    if ($null -eq $n) { $n = Get-FnNode $hp $name }
+    return $n
+}
+# True when the node sits under an if whose condition names the vendor backend (the inline backend test of section 9.4).
+function Test-UnderVendorGuard($node) {
+    $p = $node.Parent
+    while ($null -ne $p) {
+        if ($p -is [System.Management.Automation.Language.IfStatementAst]) {
+            $c = $p.Clauses[0].Item1.Extent.Text
+            if ($c.Contains('headBackend') -and $c.Contains('vendor-udp')) { return $true }
+        }
+        $p = $p.Parent
+    }
+    return $false
+}
+# True when the name reaches Step-HeadPlcLink through the calls of the server and of headplc.ps1 (a breadth-first walk, bounded).
+function Test-ReachesStep([string]$start) {
+    $seen = @{}
+    $queue = New-Object System.Collections.ArrayList
+    [void]$queue.Add($start)
+    $steps = 0
+    while (($queue.Count -gt 0) -and ($steps -lt 400)) {
+        $steps = $steps + 1
+        $cur = [string]$queue[0]
+        $queue.RemoveAt(0)
+        if ($cur -ceq 'Step-HeadPlcLink') { return $true }
+        if ($seen.ContainsKey($cur)) { continue }
+        $seen[$cur] = $true
+        $node = Get-AnyFnNode $cur
+        if ($null -eq $node) { continue }
+        foreach ($nm in @(Get-CallNames $node)) { if (-not $seen.ContainsKey($nm)) { [void]$queue.Add($nm) } }
+    }
+    return $false
+}
+
+$tsrNode = Get-FnNode $srv 'Test-StopRequested'
+$tsrStep = @(Get-CommandsNamed $tsrNode 'Step-HeadPlcLink')
+Check (($tsrStep.Count -eq 1) -and (Test-UnderVendorGuard $tsrStep[0])) ('(10) Test-StopRequested calls Step-HeadPlcLink once, under the inline backend test (found ' + $tsrStep.Count + ')')
+$waNode = Get-FnNode $srv 'Wait-AxesIdle'
+$waStep = @(Get-CommandsNamed $waNode 'Step-HeadPlcLink')
+Check (($waStep.Count -eq 1) -and (Test-UnderVendorGuard $waStep[0])) ('(10) Wait-AxesIdle calls Step-HeadPlcLink once, under the inline backend test (found ' + $waStep.Count + ')')
+$mtNode = Get-FnNode $srv 'Invoke-MachineTick'
+$mtUpd = @(Get-CommandsNamed $mtNode 'Update-HeadPlcLink')
+$mtBoard = @(Get-CommandsNamed $mtNode 'Update-BoardReports')
+Check (($mtUpd.Count -eq 1) -and ($mtBoard.Count -ge 1) -and ($mtUpd[0].Extent.StartOffset -gt $mtBoard[0].Extent.StartOffset)) ('(10) Invoke-MachineTick calls Update-HeadPlcLink once, after Update-BoardReports (found ' + $mtUpd.Count + ')')
+$updCalls = @(Get-CommandsNamed $srv 'Update-HeadPlcLink')
+Check (($updCalls.Count -eq 1) -and ((Get-EnclosingFnName $updCalls[0]) -ceq 'Invoke-MachineTick')) ('(10) Update-HeadPlcLink is called from nowhere else in the server (found ' + $updCalls.Count + ')')
+$gbpNode = Get-FnNode $srv 'Get-HeadBoardProblem'
+$gbpText = [string]$gbpNode.Extent.Text
+$gbpDispatch = $gbpText.IndexOf("-clike 'plc-*'")
+$gbpPing = $gbpText.IndexOf('Get-BoardPortProblem $HeadIp')
+Check (($gbpDispatch -ge 0) -and ($gbpText.IndexOf('Get-HeadPlcProblem') -gt $gbpDispatch) -and ($gbpPing -gt $gbpDispatch)) '(10) Get-HeadBoardProblem answers from Get-HeadPlcProblem under a PLC backend, before its vendor ping'
+Check ((@(Get-CommandsNamed $srv 'Get-HeadPlcProblem')).Count -eq 1) '(10) Get-HeadPlcProblem is called once, in Get-HeadBoardProblem'
+$wtNode = Get-FnNode $srv 'Wait-HeadPlcTicket'
+Check (($null -ne $wtNode) -and (@(Get-CommandsNamed $wtNode 'Test-StopRequested')).Count -ge 1 -and ([string]$wtNode.Extent.Text).Contains('1500')) '(10) Wait-HeadPlcTicket calls Test-StopRequested on each pass and is bounded at 1500 ms by default'
+$stwNode = Get-FnNode $srv 'Get-ServedStopText'
+Check (($null -ne $stwNode) -and (@(Get-CommandsNamed $stwNode 'Get-HeadPlcStoppedText')).Count -eq 1) '(10) Get-ServedStopText asks for the head-PLC text, and the vendor text is its fallback'
+$waits = @('Wait-IdleServingStop', 'Wait-GantryServingStop', 'Wait-SlicesServingStop', 'Wait-HomeEdge', 'Wait-HomeEdges', 'Exit-HomeSensor', 'Invoke-GantryHome', 'Wait-HeadPlcTicket', 'Wait-AxesIdle')
+$noStep = @()
+foreach ($w in $waits) {
+    if (($null -eq (Get-AnyFnNode $w)) -or (-not (Test-ReachesStep $w))) { $noStep += $w }
+}
+Check ($noStep.Count -eq 0) ('(10) every stop-serving wait reaches Step-HeadPlcLink (' + $waits.Count + ' checked, not reaching: ' + ($noStep -join ', ') + ')')
+$newWebui = ''
+foreach ($nm in @('Get-ServedStopText', 'Wait-HeadPlcTicket', 'Update-HeadPlcLink')) { $newWebui += (Get-FnText $srv $nm) }
+Check (Test-Ascii $newWebui) '(10) the step S8 server functions hold no character above 127'
+$s8Bad = @(Get-Bad51Nodes (Get-FnNode $srv 'Get-ServedStopText')) + @(Get-Bad51Nodes (Get-FnNode $srv 'Wait-HeadPlcTicket')) + @(Get-Bad51Nodes (Get-FnNode $srv 'Update-HeadPlcLink'))
+Check ($s8Bad.Count -eq 0) ('(10) the step S8 server functions use nothing Windows PowerShell 5.1 lacks' + $(if ($s8Bad.Count -gt 0) { ' (' + (($s8Bad | Select-Object -Unique) -join ', ') + ')' } else { '' }))
+
+# ============ (11) step S8: the pure functions of the link client ============
+$pl1 = Read-HeadPlcLine 'ST age_ms=12 state=STOP_LATCHED epoch=3 boot=1 fault=0'
+Check (($pl1.ok) -and ($pl1.verb -ceq 'ST') -and ($pl1.fields['age_ms'] -ceq '12') -and ($pl1.fields['state'] -ceq 'STOP_LATCHED')) '(11) a valid ST line parses to its verb and fields'
+$badLines = @('st age_ms=1', 'ST age_ms', 'ST Age=1', 'ST age_ms=1 x', 'ST age_ms=1/2', 'ST a=', '', '   ', ('ST ' + ('a' * 1025)))
+$badOk = 0
+foreach ($bl in $badLines) { if ((Read-HeadPlcLine $bl).ok) { $badOk = $badOk + 1 } }
+Check ($badOk -eq 0) '(11) a line with a lower-case verb, no equals sign, an upper-case key, a bad value, an empty field or over 1024 characters is not ok'
+Check ((-not (Read-HeadPlcLine $null).ok) -and ((Read-HeadPlcLine 'LINK st=up').ok)) '(11) a null line is not ok, and LINK st=up is'
+$bareHl = New-HeadLinkState
+Check (((Read-HeadPlcLine 'ST').ok) -and ((Set-HeadPlcLinkLine $bareHl 'ST' 0.0) -ceq 'malformed') -and ($null -eq $bareHl.st)) '(11) a bare ST verb parses, and the ST handler refuses it as malformed with no status kept'
+Check (((Get-HeadPlcTicketRank 'SUBMITTED') -lt (Get-HeadPlcTicketRank 'QUEUED')) -and ((Get-HeadPlcTicketRank 'WRITING') -lt (Get-HeadPlcTicketRank 'ACKED')) -and ((Get-HeadPlcTicketRank 'ACKED') -lt (Get-HeadPlcTicketRank 'DONE')) -and ((Get-HeadPlcTicketRank 'FOO') -eq 0)) '(11) the ticket states are ranked SUBMITTED, QUEUED, WRITING, ACKED, DONE, and an unknown state has no rank'
+$tk = New-HeadPlcTicket 5 'SUBMITTED' ''
+Check ((Set-HeadPlcTicketState $tk 'QUEUED' '') -and ($tk.state -ceq 'QUEUED')) '(11) a ticket moves forward: SUBMITTED to QUEUED'
+Check ((-not (Set-HeadPlcTicketState $tk 'SUBMITTED' '')) -and ($tk.state -ceq 'QUEUED')) '(11) a ticket never moves backward: a SUBMITTED report after QUEUED is ignored'
+Check ((Set-HeadPlcTicketState $tk 'WRITING' '') -and (Set-HeadPlcTicketState $tk 'ACKED' '') -and (Set-HeadPlcTicketState $tk 'DONE' '') -and ($tk.state -ceq 'DONE')) '(11) a ticket reaches DONE through WRITING and ACKED'
+Check ((-not (Set-HeadPlcTicketState $tk 'WRITING' '')) -and ($tk.state -ceq 'DONE')) '(11) DONE is not moved back by a later WRITING'
+$tk2 = New-HeadPlcTicket 6 'SUBMITTED' ''
+Check ((Set-HeadPlcTicketState $tk2 'REFUSED' 'busy') -and ($tk2.state -ceq 'REFUSED') -and ($tk2.why -ceq 'busy')) '(11) REFUSED ends a ticket from SUBMITTED, with its reason'
+Check ((-not (Set-HeadPlcTicketState $tk2 'ACKED' '')) -and (-not (Set-HeadPlcTicketState $tk2 'LOST' 'x')) -and ($tk2.state -ceq 'REFUSED')) '(11) an ended ticket stays ended, whatever arrives after it'
+Check ((-not (Set-HeadPlcTicketState (New-HeadPlcTicket 7 'QUEUED' '') 'FOO' '')) -and (Test-HeadPlcTicketEnded 'EXPIRED') -and (-not (Test-HeadPlcTicketEnded 'ACKED'))) '(11) an unknown state is ignored, and EXPIRED ends a ticket while ACKED does not'
+$stHl = @{ st = @{ fields = @{}; ageMs = 0.0; recvMs = 0.0 } }
+Check ((-not (Test-HeadPlcStStale $stHl 300.0)) -and (Test-HeadPlcStStale $stHl 301.0)) '(11) an ST is fresh at exactly 300 ms of age and stale past it'
+$stHl2 = @{ st = @{ fields = @{}; ageMs = 250.0; recvMs = 0.0 } }
+Check (Test-HeadPlcStStale $stHl2 60.0) '(11) the age the PLC wrote counts with the time since it arrived (250 + 60 is over 300)'
+Check (Test-HeadPlcStStale @{ st = $null } 0.0) '(11) a link that has never read an ST is stale'
+Check (((Get-HeadPlcCauseWords 'head_plc_link_lost') -ceq 'link was lost') -and ((Get-HeadPlcCauseWords 'head_plc_watchdog') -ceq 'watchdog tripped') -and ((Get-HeadPlcCauseWords 'head_plc_fault') -ceq 'reported a fault') -and ((Get-HeadPlcCauseWords 'other') -ceq '')) '(11) the three head-PLC causes read as their words, and any other cause reads as nothing'
+$script:stopServedCause = 'head_plc_watchdog'
+Check-Eq (Get-HeadPlcStoppedText 'homing') 'Stopped: the head PLC watchdog tripped during homing.' '(11) the wait text names the cause and the wait'
+$script:stopServedCause = 'other'
+Check-Eq (Get-HeadPlcStoppedText 'homing') '' '(11) a stop that is not a head-PLC cause gives no head-PLC text'
+$script:stopServedCause = ''
+Check-Eq (Get-HeadPlcSafeStateText 'head_plc_fault') 'Stopped: the head PLC reported a fault while the machine was armed.' '(11) the safe-state reason names the cause'
+$hpNone = $script:headLink
+$script:headLink = $null
+Check ((Get-HeadPlcProblem 0.0) -ceq 'head_plc_link_down: no head PLC link is started') '(11) with no link, the problem is the link being down'
+$script:headLink = New-HeadLinkState
+$script:headLink.contractBad = $true
+Check (([string](Get-HeadPlcProblem 0.0)).StartsWith('head_plc_contract:')) '(11) a refused contract is the head_plc_contract problem'
+$script:headLink.contractBad = $false
+Check (([string](Get-HeadPlcProblem 0.0)).StartsWith('head_plc_link_down:')) '(11) a link that has read no ST is down'
+$script:headLink.linkUp = $true
+$script:headLink.st = @{ fields = @{}; ageMs = 0.0; recvMs = 0.0 }
+Check ((Get-HeadPlcProblem 10.0) -ceq '') '(11) a link that is up with a fresh ST has no problem'
+$script:headLink = $hpNone
+
+# ============ (12) step S8: a real loopback socket, the non-blocking submit and the drain ============
+$lstS = New-Object System.Net.Sockets.TcpListener -ArgumentList ([System.Net.IPAddress]::Loopback), 0
+$lstS.Start()
+$s8Port = [int]$lstS.LocalEndpoint.Port
+$s8Client = $null
+$s8Peer = $null
+try {
+    $s8Client = Connect-HeadLinkSocket $s8Port 2000
+    $s8Peer = $lstS.AcceptSocket()
+    $s8Peer.ReceiveTimeout = 3000
+    $script:headBackend = 'plc-sim'
+    $script:headLink = New-HeadLinkState
+    $script:headLink.sock = $s8Client
+    $sub = Submit-HeadPlcLine 'op=MOVE_ABS ax=2 tgt=-3300 spd=1000 acc=20000 want=Z'
+    Check (($sub.ok) -and ($sub.state -ceq 'SUBMITTED') -and ($sub.ticket -eq 1)) '(12) the submit answers at once with ticket 1 in SUBMITTED'
+    $rbuf = New-Object byte[] 256
+    $rn = $s8Peer.Receive($rbuf)
+    $rtext = [System.Text.Encoding]::ASCII.GetString($rbuf, 0, $rn)
+    Check ($rtext -ceq ("REQ id=1 op=MOVE_ABS ax=2 tgt=-3300 spd=1000 acc=20000 want=Z" + "`n")) '(12) the peer receives one REQ line with the id, and nothing else'
+    $bad = Submit-HeadPlcLine ("op=MOVE_ABS`nREQ id=9")
+    Check ((-not $bad.ok) -and ($bad.why -ceq 'bad_body') -and ($s8Client.Available -eq 0)) '(12) a body with a line break is refused, and nothing is sent'
+    $peerLine = [System.Text.Encoding]::ASCII.GetBytes("ST age_ms=5 state=OPEN epoch=3 boot=1 fault=0")
+    [void]$s8Peer.Send($peerLine)
+    $gotSt = @()
+    $dl = [double](Get-Date).AddSeconds(3).Ticks
+    while ((([string]$script:headLink.inbuf).Length -lt 10) -and ([double](Get-Date).Ticks -lt $dl)) { $gotSt = @(Read-HeadLinkLines $script:headLink); Start-Sleep -Milliseconds 5 }
+    $gotSt = @(Read-HeadLinkLines $script:headLink)
+    Check (($gotSt.Count -eq 0) -and (-not $script:headLink.lost) -and ([string]$script:headLink.inbuf -ceq 'ST age_ms=5 state=OPEN epoch=3 boot=1 fault=0')) '(12) a partial line is not returned before its line break arrives'
+    $peerRest = [System.Text.Encoding]::ASCII.GetBytes("`nLINK st=up`n")
+    [void]$s8Peer.Send($peerRest)
+    $gotAll = @()
+    $dl2 = [double](Get-Date).AddSeconds(3).Ticks
+    while (($gotAll.Count -lt 2) -and ([double](Get-Date).Ticks -lt $dl2)) { $gotAll += @(Read-HeadLinkLines $script:headLink); Start-Sleep -Milliseconds 5 }
+    Check (($gotAll.Count -eq 2) -and ($gotAll[0] -ceq 'ST age_ms=5 state=OPEN epoch=3 boot=1 fault=0') -and ($gotAll[1] -ceq 'LINK st=up')) '(12) the drain returns whole lines in order once the line break has arrived'
+    $s8Peer.Close()
+    $dl3 = [double](Get-Date).AddSeconds(3).Ticks
+    while ((-not $script:headLink.lost) -and ([double](Get-Date).Ticks -lt $dl3)) { [void](Read-HeadLinkLines $script:headLink) ; Start-Sleep -Milliseconds 5 }
+    Check ([bool]$script:headLink.lost) '(12) a sidecar that closes its end is HL1 loss, found by the drain'
+} finally {
+    if ($null -ne $s8Client) { try { $s8Client.Close() } catch { } }
+    if ($null -ne $s8Peer) { try { $s8Peer.Close() } catch { } }
+    $lstS.Stop()
+}
+
+# ============ (13) step S8: Step-HeadPlcLink, against a stub link that reads and sends ============
+# A socket-like object that reads: its inbound text is what Available and Receive give, and Poll answers SelectRead with closed.
+function New-StubIn([string]$inbound) {
+    $s = [pscustomobject]@{ pending = $inbound; closed = $false; writable = $true; sends = 0; log = (New-Object System.Collections.ArrayList) }
+    $s | Add-Member -MemberType ScriptProperty -Name Available -Value { [int]([System.Text.Encoding]::ASCII.GetByteCount([string]$this.pending)) }
+    $s | Add-Member -MemberType ScriptMethod -Name Poll -Value {
+        param($timeout, $selectMode)
+        if ([string]$selectMode -ceq 'SelectRead') { return [bool]$this.closed }
+        return [bool]$this.writable
+    }
+    $s | Add-Member -MemberType ScriptMethod -Name Send -Value {
+        param($buf)
+        $this.sends = [int]$this.sends + 1
+        [void]$this.log.Add([System.Text.Encoding]::ASCII.GetString($buf))
+        return [int]$buf.Length
+    }
+    $s | Add-Member -MemberType ScriptMethod -Name Receive -Value {
+        param($buf)
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes([string]$this.pending)
+        $n = [int][Math]::Min([int]$bytes.Length, [int]$buf.Length)
+        [Array]::Copy($bytes, 0, $buf, 0, $n)
+        $this.pending = [string]$this.pending.Substring($n)
+        return $n
+    }
+    $s | Add-Member -MemberType ScriptMethod -Name Close -Value { return }
+    return $s
+}
+# A link for the causes: LINK st=up and one ST line, the machine's state fixed by the test, the lease due at once.
+function New-S13Link([string]$first) {
+    $hx = New-HeadLinkState
+    $hx.sock = (New-StubIn ("LINK st=up`n" + $first))
+    $hx.mainTid = [int][System.Threading.Thread]::CurrentThread.ManagedThreadId
+    $hx.proc = New-StubProc
+    $hx.sup.status = 'up'
+    return $hx
+}
+$tid13 = [int][System.Threading.Thread]::CurrentThread.ManagedThreadId
+
+# Under vendor-udp nothing is read, sent or decided, even with a socket and a line waiting.
+$script:headBackend = 'vendor-udp'
+$h0 = New-HeadLinkState
+$h0.sock = (New-StubIn ("LINK st=up`n"))
+$h0.mainTid = $tid13
+$script:headLink = $h0
+$script:fakeNowMs = 0.0
+$c0 = [string](Step-HeadPlcLink $true)
+Check (($c0 -ceq '') -and ($h0.sock.sends -eq 0) -and (-not [bool]$h0.linkUp) -and ([string]$h0.sock.pending -ceq ("LINK st=up`n"))) '(13) under vendor-udp Step-HeadPlcLink sends nothing, reads nothing and decides nothing'
+$script:headBackend = 'plc-sim'
+
+# With no socket nothing happens.
+$h1 = New-HeadLinkState
+$h1.mainTid = $tid13
+$script:headLink = $h1
+Check (([string](Step-HeadPlcLink $true)) -ceq '') '(13) with no socket Step-HeadPlcLink returns nothing'
+
+# A re-entrant call returns at once and leaves the busy flag as it found it.
+$h2 = New-HeadLinkState
+$h2.sock = (New-StubIn ("LINK st=up`n"))
+$h2.mainTid = $tid13
+$h2.stepBusy = $true
+$script:headLink = $h2
+$c2 = [string](Step-HeadPlcLink $true)
+Check (($c2 -ceq '') -and ($h2.sock.sends -eq 0) -and ([string]$h2.sock.pending -ceq ("LINK st=up`n")) -and [bool]$h2.stepBusy) '(13) a re-entrant call returns nothing, reads and sends nothing, and leaves the busy flag set'
+
+# plc-bench is the same as plc-sim: one lease goes out when one is due.
+$script:headBackend = 'plc-bench'
+$hB = New-S13Link "ST age_ms=0 state=OPEN epoch=3 boot=1 fault=0`n"
+$script:headLink = $hB
+$script:fakeNowMs = 0.0
+$cB = [string](Step-HeadPlcLink $true)
+Check (($cB -ceq '') -and ($hB.sock.sends -eq 1)) '(13) under plc-bench the same pass runs: one LEASE is sent and the link is read'
+$script:headBackend = 'plc-sim'
+
+# Armed and healthy: one LEASE, the LINK and the ST read, and no cause.
+$hA = New-S13Link "ST age_ms=5 state=OPEN epoch=3 boot=1 fault=0`n"
+$script:headLink = $hA
+$script:fakeNowMs = 0.0
+$a1 = [string](Step-HeadPlcLink $true)
+Check (($a1 -ceq '') -and [bool]$hA.linkUp -and ($null -ne $hA.st) -and ($hA.sock.sends -eq 1) -and ([string]$hA.sock.log[0] -ceq ("LEASE n=1 tid=" + $tid13 + " resetwin=0 stopgen=0 armgen=0" + "`n"))) ('(13) armed and healthy: one LEASE goes out, the LINK and the ST are read, and there is no cause (cause [' + $a1 + '])')
+# 100 ms on: no lease is due, and the ST of 5 ms plus 100 ms is still fresh.
+$script:fakeNowMs = 100.0
+$a2 = [string](Step-HeadPlcLink $true)
+Check (($a2 -ceq '') -and ($hA.sock.sends -eq 1)) '(13) 100 ms on, no lease is due, and a fresh ST is no cause'
+# 400 ms on: the ST is stale (5 ms plus 400 ms is over 300 ms), and the lease at 400 ms is due and goes out.
+$script:fakeNowMs = 400.0
+$a3 = [string](Step-HeadPlcLink $true)
+Check (($a3 -ceq 'head_plc_link_lost') -and ($hA.sock.sends -eq 2)) ('(13) 400 ms on the ST is stale, so the cause is head_plc_link_lost, and the lease at 400 ms went out (cause [' + $a3 + '])')
+# A fresh ST that reads STOP_LATCHED is the watchdog.
+$hA.sock.pending = ("ST age_ms=0 state=STOP_LATCHED epoch=3 boot=1 fault=0`n")
+$script:fakeNowMs = 450.0
+$a4 = [string](Step-HeadPlcLink $true)
+Check ($a4 -ceq 'head_plc_watchdog') ('(13) a fresh ST that reads STOP_LATCHED is head_plc_watchdog (cause [' + $a4 + '])')
+# An ST without its fault field is malformed, and the newest good ST is kept.
+$hA.sock.pending = ("ST age_ms=1 state=OPEN epoch=3 boot=1`n")
+$script:fakeNowMs = 460.0
+[void](Step-HeadPlcLink $true)
+Check ((([long]$hA.malformed) -eq 1) -and ([string]$hA.st.fields['state'] -ceq 'STOP_LATCHED')) '(13) an ST without its fault field is malformed, and the newest good ST is kept'
+
+# Fault, epoch, boot and the cause word, each against the baseline of its own first armed pass.
+$hF = New-S13Link "ST age_ms=0 state=OPEN epoch=3 boot=1 fault=0`n"
+$script:headLink = $hF
+$script:fakeNowMs = 0.0
+$f1 = [string](Step-HeadPlcLink $true)
+$hF.sock.pending = ("ST age_ms=0 state=OPEN epoch=3 boot=1 fault=7`n")
+$script:fakeNowMs = 10.0
+$f2 = [string](Step-HeadPlcLink $true)
+Check (($f1 -ceq '') -and ($f2 -ceq 'head_plc_fault')) ('(13) the first armed pass takes the baseline; a fault of 7 is head_plc_fault (causes [' + $f1 + '] then [' + $f2 + '])')
+
+$hEp = New-S13Link "ST age_ms=0 state=OPEN epoch=3 boot=1 fault=0`n"
+$script:headLink = $hEp
+$script:fakeNowMs = 0.0
+$e1 = [string](Step-HeadPlcLink $true)
+$hEp.sock.pending = ("ST age_ms=0 state=OPEN epoch=4 boot=1 fault=0`n")
+$script:fakeNowMs = 10.0
+$e2 = [string](Step-HeadPlcLink $true)
+Check (($e1 -ceq '') -and ($e2 -ceq 'head_plc_watchdog')) ('(13) an epoch that moves while armed is head_plc_watchdog (causes [' + $e1 + '] then [' + $e2 + '])')
+
+$hBt = New-S13Link "ST age_ms=0 state=OPEN epoch=3 boot=1 fault=0`n"
+$script:headLink = $hBt
+$script:fakeNowMs = 0.0
+$b1 = [string](Step-HeadPlcLink $true)
+$hBt.sock.pending = ("ST age_ms=0 state=OPEN epoch=3 boot=2 fault=0`n")
+$script:fakeNowMs = 10.0
+$b2 = [string](Step-HeadPlcLink $true)
+Check (($b1 -ceq '') -and ($b2 -ceq 'head_plc_fault')) ('(13) a boot count that changes while armed is head_plc_fault (causes [' + $b1 + '] then [' + $b2 + '])')
+
+$hCw = New-S13Link "ST age_ms=0 state=OPEN epoch=3 boot=1 fault=0 cause=WATCHDOG`n"
+$script:headLink = $hCw
+$script:fakeNowMs = 0.0
+$cw = [string](Step-HeadPlcLink $true)
+Check ($cw -ceq 'head_plc_watchdog') ('(13) a PLC that reports STOP_CAUSE WATCHDOG is head_plc_watchdog (cause [' + $cw + '])')
+
+# Disarmed: no cause, and the next arm takes a new baseline (the boot count changed while disarmed is not a fault).
+$hDis = New-S13Link "ST age_ms=0 state=OPEN epoch=3 boot=1 fault=0`n"
+$script:headLink = $hDis
+$script:fakeNowMs = 0.0
+$d1 = [string](Step-HeadPlcLink $true)
+$hDis.sock.pending = ("ST age_ms=0 state=OPEN epoch=3 boot=2 fault=0`n")
+$script:fakeNowMs = 10.0
+$d2 = [string](Step-HeadPlcLink $false)
+$script:fakeNowMs = 20.0
+$d3 = [string](Step-HeadPlcLink $true)
+Check (($d1 -ceq '') -and ($d2 -ceq '') -and ($d3 -ceq '') -and (-not [bool]$hDis.lost)) ('(13) disarmed, nothing is judged; the next arm takes its baseline from the new boot count (causes [' + $d1 + '], [' + $d2 + '], [' + $d3 + '])')
+
+# The sidecar's tickets: a RES line moves its ticket, an ACKED carries its sequence, and a RES for no ticket is unhandled.
+$hT = New-S13Link "ST age_ms=0 state=OPEN epoch=3 boot=1 fault=0`n"
+$script:headLink = $hT
+$script:fakeNowMs = 0.0
+[void](Step-HeadPlcLink $false)
+$sub13 = Submit-HeadPlcLine 'op=MOVE_ABS ax=2 tgt=0 spd=1 acc=1 want=Z'
+$hT.sock.pending = ("RES id=1 st=WRITING`nRES id=1 st=ACKED seq=4`nRES id=9 st=DONE`n")
+$script:fakeNowMs = 10.0
+[void](Step-HeadPlcLink $false)
+$tk13 = [string](Get-HeadPlcTicketState 1)
+Check (($sub13.ok) -and ($tk13 -ceq 'ACKED') -and (([long]$hT.tickets['1'].seq) -eq 4) -and (([long]$hT.unhandled) -eq 1)) ('(13) RES lines drained by Step move ticket 1 to ACKED with seq 4, and a RES for no ticket is unhandled (state ' + $tk13 + ')')
+
+# HL1 loss: an error inside the step while armed is head_plc_link_lost; a lease that cannot be written now is lost; a lease from another thread is lost.
+$hX = New-HeadLinkState
+$hX.sock = (New-StubIn '')
+$hX.mainTid = $tid13
+$hX.lastLeaseMs = 'not a number'
+$script:headLink = $hX
+$script:fakeNowMs = 0.0
+$x1 = [string](Step-HeadPlcLink $true)
+Check (($x1 -ceq 'head_plc_link_lost') -and [bool]$hX.lost -and (-not [bool]$hX.stepBusy)) ('(13) an error inside the step while armed is head_plc_link_lost, sets the lost flag, and clears the busy flag (cause [' + $x1 + '])')
+$hX.lost = $false
+$hX.lastLeaseMs = 'not a number'
+$x2 = [string](Step-HeadPlcLink $false)
+Check (($x2 -ceq '') -and [bool]$hX.lost) '(13) an error while not armed is the lost flag, with no cause'
+
+$hW = New-HeadLinkState
+$hW.sock = (New-StubIn '')
+$hW.sock.writable = $false
+$hW.mainTid = $tid13
+$script:headLink = $hW
+$script:fakeNowMs = 0.0
+$w1 = [string](Step-HeadPlcLink $false)
+Check (($w1 -ceq '') -and [bool]$hW.lost -and ([double]$hW.lastLeaseMs -eq -1.0) -and ($hW.sock.sends -eq 0)) '(13) a LEASE that cannot be written now is HL1 loss, and the lease is not counted as sent'
+
+$hL = New-HeadLinkState
+$hL.sock = (New-StubIn '')
+$hL.mainTid = $tid13 + 1
+$script:headLink = $hL
+$script:fakeNowMs = 0.0
+$l1 = [string](Step-HeadPlcLink $true)
+Check (($l1 -ceq 'head_plc_link_lost') -and [bool]$hL.lost -and ($hL.sock.sends -eq 0)) ('(13) a LEASE from another thread is HL1 loss and is not sent (cause [' + $l1 + '])')
+
+# ============ (14) step S8: the server's functions, loaded from webui-server.ps1 and run against stubs ============
+$s14Src = @()
+$s14Ok = $true
+foreach ($nm in @('Test-StopRequested', 'Wait-AxesIdle', 'Update-HeadPlcLink', 'Get-HeadBoardProblem', 'Wait-HeadPlcTicket', 'Get-ServedStopText')) {
+    $fnHits = @(Get-TopFn $srv $nm)
+    if ($fnHits.Count -ne 1) { $s14Ok = $false }
+    $s14Src += $fnHits
+}
+Check $s14Ok '(14) the six server functions are top-level and each is defined once'
+. ([scriptblock]::Create((@($s14Src | ForEach-Object { $_.Extent.Text })) -join "`n`n"))
+
+# The stubs these call: the second stop door (no stop), the listener (nothing queued), the safe state (recorded), the vendor ping and the
+# axis poll (counted).
+$script:s14EnterCount = 0
+$script:s14EnterReason = ''
+$script:s14EnterCause = ''
+$script:s14PortCalls = 0
+$script:s14IdleCalls = 0
+$script:s14IdleAnswer = $true
+function Invoke-SentinelStopIfRequested { return $false }
+function Take-OneCompletedRequest { return }
+function Enter-SafeState([string]$reason, [string]$cause = 'other') {
+    $script:s14EnterCount = [int]$script:s14EnterCount + 1
+    $script:s14EnterReason = $reason
+    $script:s14EnterCause = $cause
+}
+function Get-BoardPortProblem([string]$ip) {
+    $script:s14PortCalls = [int]$script:s14PortCalls + 1
+    return ''
+}
+function Test-AxesIdle {
+    $script:s14IdleCalls = [int]$script:s14IdleCalls + 1
+    return [bool]$script:s14IdleAnswer
+}
+# Sets the backend, the armed flag, a fresh link with the given inbound text, and clears the counters.
+function Set-S14State([string]$backend, [bool]$armed, [string]$inbound) {
+    $script:headBackend = $backend
+    $script:machineState = @{ armed = $armed }
+    $script:stopServedCause = ''
+    $script:s14EnterCount = 0
+    $script:s14EnterReason = ''
+    $script:s14EnterCause = ''
+    $script:s14PortCalls = 0
+    $script:s14IdleCalls = 0
+    $script:s14IdleAnswer = $true
+    $script:readyRest = New-Object System.Collections.ArrayList
+    $script:fakeNowMs = 0.0
+    $hs = New-HeadLinkState
+    $hs.sock = (New-StubIn $inbound)
+    $hs.mainTid = [int][System.Threading.Thread]::CurrentThread.ManagedThreadId
+    $hs.proc = New-StubProc
+    $hs.sup.status = 'up'
+    $script:headLink = $hs
+    return $hs
+}
+$latched = "ST age_ms=0 state=STOP_LATCHED epoch=3 boot=1 fault=0`n"
+$healthy = "LINK st=up`nST age_ms=0 state=OPEN epoch=3 boot=1 fault=0`n"
+
+# Test-StopRequested: a latched PLC is nothing under vendor-udp, and nothing while the machine is not armed.
+$hv = Set-S14State 'vendor-udp' $true ("LINK st=up`n" + $latched)
+$rv = [bool](Test-StopRequested)
+Check ((-not $rv) -and ($script:s14EnterCount -eq 0) -and ([string]$hv.sock.pending -ceq ("LINK st=up`n" + $latched))) '(14) under vendor-udp Test-StopRequested answers false, enters nothing, and does not read the link'
+$hu = Set-S14State 'plc-sim' $false ("LINK st=up`n" + $latched)
+$ru = [bool](Test-StopRequested)
+Check ((-not $ru) -and ($script:s14EnterCount -eq 0)) '(14) under plc-sim with the machine not armed, a latched PLC is not a stop'
+# Armed and healthy: the wait goes on.
+$null = Set-S14State 'plc-sim' $true $healthy
+$rh = [bool](Test-StopRequested)
+Check ((-not $rh) -and ($script:s14EnterCount -eq 0)) '(14) armed and healthy, Test-StopRequested answers false'
+# Armed, the first pass set the baseline; then a latched PLC ends the wait as a stop, with its cause and its reason.
+$hw = Set-S14State 'plc-sim' $true $healthy
+[void](Test-StopRequested)
+$hw.sock.pending = $latched
+$script:fakeNowMs = 5.0
+$rw = [bool](Test-StopRequested)
+Check (($rw) -and ($script:s14EnterCount -eq 1) -and ($script:s14EnterCause -ceq 'head_plc_watchdog') -and ($script:s14EnterReason -ceq 'Stopped: the head PLC watchdog tripped while the machine was armed.') -and ($script:stopServedCause -ceq 'head_plc_watchdog')) '(14) armed, a latched PLC ends the wait as a stop: it enters the safe state once with its cause and reason, and records the cause'
+# Armed with no status at all: the link was lost, and that is the cause.
+$null = Set-S14State 'plc-sim' $true "LINK st=up`n"
+$rl = [bool](Test-StopRequested)
+Check (($rl) -and ($script:s14EnterCause -ceq 'head_plc_link_lost') -and ($script:s14EnterReason -ceq 'Stopped: the head PLC link was lost while the machine was armed.')) '(14) armed with no status, Test-StopRequested ends the wait as head_plc_link_lost'
+
+# Update-HeadPlcLink (the tick): nothing under vendor-udp or while unarmed; one entry for a cause while armed.
+$null = Set-S14State 'plc-sim' $true $healthy
+Update-HeadPlcLink
+$script:headLink.sock.pending = $latched
+Update-HeadPlcLink
+Check (($script:s14EnterCount -eq 1) -and ($script:s14EnterCause -ceq 'head_plc_watchdog') -and ($script:stopServedCause -ceq 'head_plc_watchdog')) '(14) the tick enters the safe state once for a head-PLC cause while armed, with the cause recorded'
+$null = Set-S14State 'vendor-udp' $true $latched
+$tv = [string]$script:headLink.sock.pending
+Update-HeadPlcLink
+Check (($script:s14EnterCount -eq 0) -and ([string]$script:headLink.sock.pending -ceq $tv)) '(14) under vendor-udp the tick does not read the link and enters nothing'
+$null = Set-S14State 'plc-sim' $false $latched
+Update-HeadPlcLink
+Check ($script:s14EnterCount -eq 0) '(14) unarmed, the tick enters nothing for a latched PLC'
+
+# Wait-AxesIdle: a cause while armed ends the wait with false before the axes are polled; a healthy link lets the poll answer.
+$null = Set-S14State 'plc-sim' $true "LINK st=up`n"
+$wa1 = [bool](Wait-AxesIdle 500)
+Check ((-not $wa1) -and ($script:s14EnterCount -eq 1) -and ($script:s14EnterCause -ceq 'head_plc_link_lost') -and ($script:s14IdleCalls -eq 0)) '(14) Wait-AxesIdle: a head-PLC cause while armed ends the wait with false, enters the safe state once, and does not poll the axes'
+$null = Set-S14State 'plc-sim' $true $healthy
+$wa2 = [bool](Wait-AxesIdle 500)
+Check (($wa2) -and ($script:s14EnterCount -eq 0) -and ($script:s14IdleCalls -eq 1)) '(14) Wait-AxesIdle: a healthy link and idle axes answer true, and the poll is made'
+
+# Get-HeadBoardProblem: under a PLC backend the head board is the link's problem, and the vendor ping is not made.
+$null = Set-S14State 'plc-sim' $true $healthy
+[void](Step-HeadPlcLink $false)
+$gb0 = [string](Get-HeadBoardProblem)
+Check (($gb0 -ceq '') -and ($script:s14PortCalls -eq 0)) '(14) under plc-sim a fresh link is no problem for the head board, and the vendor ping is not made'
+$script:fakeNowMs = 400.0
+$gb1 = [string](Get-HeadBoardProblem)
+Check (($gb1.StartsWith('head_plc_link_down:')) -and ($script:s14PortCalls -eq 0)) ('(14) under plc-sim a status 400 ms old is the link being down, and the vendor ping is not made (' + $gb1 + ')')
+$script:headLink = $null
+$gb2 = [string](Get-HeadBoardProblem)
+Check (($gb2 -ceq 'head_plc_link_down: no head PLC link is started') -and ($script:s14PortCalls -eq 0)) '(14) under plc-sim with no link, the head board is down, and the vendor ping is not made'
+
+# Wait-HeadPlcTicket: it ends at its bound with the state it last received; a reply that reaches the state ends it; a STOP ends it; no link is REFUSED.
+$null = Set-S14State 'plc-sim' $false $healthy
+$subq = Submit-HeadPlcLine 'op=MOVE_ABS ax=2 tgt=0 spd=1 acc=1 want=Z'
+$wq1 = Wait-HeadPlcTicket ([long]$subq.ticket) 'ACKED' 40
+Check (([string]$wq1.state -ceq 'SUBMITTED') -and (-not [bool]$wq1.stopped)) '(14) Wait-HeadPlcTicket: with no reply the wait ends at its bound in SUBMITTED, and no stop is taken'
+$script:headLink.sock.pending = ("RES id=1 st=ACKED seq=9`n")
+$wq2 = Wait-HeadPlcTicket ([long]$subq.ticket) 'ACKED' 1000
+Check (([string]$wq2.state -ceq 'ACKED') -and (-not [bool]$wq2.stopped)) '(14) Wait-HeadPlcTicket: a reply that reaches the state asked for ends the wait with that state'
+$null = Set-S14State 'plc-sim' $true $healthy
+$subs = Submit-HeadPlcLine 'op=MOVE_ABS ax=2 tgt=0 spd=1 acc=1 want=Z'
+[void](Test-StopRequested)
+$script:headLink.sock.pending = $latched
+$wq3 = Wait-HeadPlcTicket ([long]$subs.ticket) 'DONE' 1000
+Check (([bool]$wq3.stopped) -and ([string]$wq3.state -ceq 'SUBMITTED') -and ($script:s14EnterCount -eq 1)) '(14) Wait-HeadPlcTicket: a latched PLC while the machine is armed ends the wait as a stop, not as a reply, with the ticket still SUBMITTED'
+$script:headLink = $null
+$wq4 = Wait-HeadPlcTicket 1 'DONE' 1000
+Check (([string]$wq4.state -ceq 'REFUSED') -and (-not [bool]$wq4.stopped)) '(14) Wait-HeadPlcTicket: with no link the ticket is REFUSED, so the wait ends at once'
+
+# Get-ServedStopText: the vendor text unless a head-PLC cause served the stop.
+$script:stopServedCause = ''
+Check-Eq (Get-ServedStopText 'vendor text' 'homing') 'vendor text' '(14) Get-ServedStopText: with no stop cause the vendor text comes back'
+$script:stopServedCause = 'head_plc_watchdog'
+Check-Eq (Get-ServedStopText 'vendor text' 'homing') 'Stopped: the head PLC watchdog tripped during homing.' '(14) Get-ServedStopText: with a head-PLC cause the head-PLC text names the cause and the wait'
+$script:stopServedCause = 'other'
+Check-Eq (Get-ServedStopText 'vendor text' 'homing') 'vendor text' '(14) Get-ServedStopText: with a cause that is not a head-PLC cause the vendor text comes back'
+$script:stopServedCause = ''
+$script:headBackend = 'vendor-udp'
 
 "checks: $($script:total), failures: $($script:fails)"
 if ($script:fails -gt 0) { exit 1 }

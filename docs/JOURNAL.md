@@ -2885,7 +2885,7 @@ Step S9d of `docs/HEAD-BACKEND.md` closes three items that the S9c addendum reco
 
 ### Where the head-backend design was silent (step S10)
 
-Step S10 of `docs/HEAD-BACKEND.md` adds the gantry token (section 5.1) and the sidecar's arbiter (section 5.3). It writes no `head.plc_ticket` row and no new journal kind. A GRANT, a DENY and a REL are answered on the link and write nothing, and a Z move refused at receipt is reported as a `token` refusal on the route or the cycle, with the existing `gantry_token` text. The design gives no journal row for a token refusal, so this step adds none. The departures of the step are in `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S10).
+Step S10 of `docs/HEAD-BACKEND.md` adds the gantry token (section 5.1) and the sidecar's arbiter (section 5.3). It writes no `head.plc_ticket` row and no new journal kind. A GRANT, a DENY and a REL are answered on the link and write nothing, and a Z move refused at receipt is reported as a `token` refusal on the route or the cycle, with the existing `gantry_token` text. The design gives no journal row for a token refusal, so this step adds none. The departures of the step are in `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S10). The model checker found one thing the design did not say: a grant after a stop could rest on the status read taken before it, so `on_stop` now drops the snapshot (departure 11). M4 and M5 cannot fail on their own (departures 9 and 12), which the design had not foreseen.
 
 ## Not yet run on the machine PC
 

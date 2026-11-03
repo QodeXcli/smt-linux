@@ -85,7 +85,7 @@ EXIT_BIND = 16
 EXIT_HL1_LOST = 17
 
 _VERB = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
-_KEY = re.compile(r"^[a-z_]{1,32}$")
+_KEY = re.compile(r"^[a-z_][a-z0-9_]{0,31}$")     # digits after the first character: step S10's r8ok (section 5.1)
 _VALUE = re.compile(r"^[A-Za-z0-9_.:+\-]{1,256}$")
 _DIGITS = re.compile(r"^[0-9]{1,18}$")
 _TOKEN = re.compile(r"^[0-9a-fA-F]{32}$")
@@ -342,6 +342,8 @@ class Sidecar:
         self.last_status = None     # the newest STATUS the link worker read: epoch, stop_latched and the time
         self.stopack = None         # the newest STOPACK: fire, epoch, its receipt order and whether it was used
         self.stopack_count = 0
+        self.arbiter = GantryArbiter()      # the gantry token G and the Z ledger (section 5.1, 5.3; step S10)
+        self.generation.add_listener(self._on_generation)
 
     # --- the token and HELLO -----------------------------------------------------------------------------------------------
 
@@ -409,7 +411,11 @@ class Sidecar:
             if verb == "REQ":
                 return self._on_req(fields)
             if verb == "TOK":
-                return self._refuse_not_wired(verb, fields)
+                return self._on_tok(fields, now)
+            if verb == "REL":
+                return self._on_rel(fields)
+            if verb == "SUSPECT":
+                return self._on_suspect(fields)
             if verb == "HELLO":
                 self.counts["extra_hello"] += 1
                 return "unhandled", []
@@ -429,7 +435,11 @@ class Sidecar:
         stopgen = _digits(fields.get("stopgen"))
         armgen = _digits(fields.get("armgen"))
         resetwin = fields.get("resetwin")
-        if None in (tid, n, stopgen, armgen) or resetwin not in ("0", "1"):
+        # Step S10 (section 5.1): fit= is the Z axes of the fitted nozzles on this PLC, and r8ok= the parked nozzles' declaration. An absent
+        # fit reads as all eight axes and an absent r8ok as no declaration, so an old lease line refuses the grant for a parked axis.
+        fit = 255 if "fit" not in fields else _digits(fields.get("fit"))
+        r8ok = fields.get("r8ok", "0")
+        if None in (tid, n, stopgen, armgen) or resetwin not in ("0", "1") or fit is None or fit > 255 or r8ok not in ("0", "1"):
             self.counts["bad_lease"] += 1
             return
         if tid != self.main_tid:
@@ -440,6 +450,7 @@ class Sidecar:
         self.lease_n = n
         self.stopgen_lease = stopgen
         self.armgen_lease = armgen
+        self.arbiter.note_lease(now, fit, r8ok == "1")
         self.counts["lease"] += 1
         self._track_window(resetwin == "1", now)
 
@@ -499,19 +510,82 @@ class Sidecar:
         if link is None:
             self.counts["req_refused"] += 1
             return "ok", ["SUBMITTED id=%d" % ident, "RES id=%d st=REFUSED why=no_link" % ident]
+        if _is_z_move(op, axes) and fields.get("want") != "Z":
+            # Section 5.1, item 9: every Z move carries want=Z. A Z move without it would pass the gantry token unasked, so it is refused.
+            self.counts["req_refused"] += 1
+            return "ok", ["SUBMITTED id=%d" % ident, "RES id=%d st=REFUSED why=token" % ident]
         self.emit_ordered("SUBMITTED id=%d" % ident)
         link.submit_req(ident, op, axes, args)
         return "ok", []
 
-    def _refuse_not_wired(self, verb, fields):
+    # ---- the gantry token and the Z ledger, as the HL1 lines carry them (section 2.3, 5.1; step S10) ----------------------------
+    def _on_tok(self, fields, now):
+        """TOK id=N want=G (section 5.1). Judged on receipt, under this lock, and answered at once: GRANT with the gepoch, or DENY with its
+        reason and the axis that named it. Nothing is pending on this side, so a TOK is never waited on by the sidecar."""
         ident = _digits(fields.get("id"))
         if ident is None:
-            self._malformed(verb)
+            self._malformed("TOK")
             return "malformed", []
-        self.counts["refused_not_wired"] += 1
-        if verb == "REQ":
-            return "ok", ["SUBMITTED id=%d" % ident, "RES id=%d st=REFUSED why=not_wired" % ident]
-        return "ok", ["DENY id=%d why=not_wired" % ident]
+        if fields.get("want") != "G":
+            self.counts["tok_bad"] += 1
+            return "ok", ["DENY id=%d why=bad_req" % ident]
+        verb, gepoch, why, axis = self.arbiter.grant(now)
+        if verb == "GRANT":
+            return "ok", ["GRANT id=%d tok=G gepoch=%d" % (ident, gepoch)]
+        line = "DENY id=%d why=%s" % (ident, why)
+        if axis is not None:
+            line += " ax=%d" % axis
+        return "ok", [line]
+
+    def _on_rel(self, fields):
+        """REL tok=G gepoch=E idle=0|1 att_ms=N (section 2.3). Releases G only when the arbiter's own checks pass (note there)."""
+        gepoch = _digits(fields.get("gepoch"))
+        idle = fields.get("idle")
+        if fields.get("tok") != "G" or gepoch is None or idle not in ("0", "1"):
+            self._malformed("REL")
+            return "malformed", []
+        self.arbiter.release(gepoch, idle == "1")
+        return "ok", []
+
+    def _on_suspect(self, fields):
+        """SUSPECT axes=a:b:... (section 4.5). The mask replaces the last one; axes=none clears it. A suspect axis is not z_homed."""
+        raw = fields.get("axes")
+        if raw == "none":
+            mask = 0
+        elif raw is None:
+            self._malformed("SUSPECT")
+            return "malformed", []
+        else:
+            mask = 0
+            for part in raw.split(":"):
+                if (not _DIGITS.match(part)) or int(part) > 7:
+                    self._malformed("SUSPECT")
+                    return "malformed", []
+                mask |= 1 << int(part)
+        with self._lock:
+            self.arbiter.note_suspect(mask)
+        return "ok", []
+
+    def _on_generation(self, value):
+        """A generation bump (the nudge, HL1 STOPPED, an observed STOP_EPOCH, or a stop's own send_stop) revokes G and empties the ledger
+        (section 5.3, departure 5 of docs/SAFETY-RESIDUALS.md step S10). It runs as a listener of StopGeneration, after the bump's lock is
+        released, and it takes this lock, which is an RLock."""
+        with self._lock:
+            self.arbiter.on_stop()
+
+    def note_axes(self, now, cache, fault, done_seq):
+        """The axis snapshot of a fresh axis read (section 5.1): the grant's z_homed test and the ledger's DONE read it. Called by the link
+        worker only after a read has succeeded, so the snapshot is never older than its own time."""
+        snap = {}
+        for axis, s in cache.items():
+            snap[int(axis)] = (bool(s.count_valid), int(s.count), bool(s.busy), bool(s.aborted), bool(s.done))
+        with self._lock:
+            self.arbiter.note_status(now, snap, fault, done_seq)
+
+    def dispatch_z(self, zaxes):
+        """The dispatch check of a Z move, called by HeadLink's refusal hook under the link's lock (section 5.3). '' when it may go."""
+        with self._lock:
+            return self.arbiter.dispatch_refusal(zaxes)
 
     def _on_stopack(self, fields):
         """STOPACK fire=<n> epoch=<n> (section 2.3, step S8b): the server's acknowledgement of one fire. The newest one is kept, and
@@ -548,6 +622,7 @@ class Sidecar:
         """The link worker's view: up when #1 and #2 are connected and the contract check has passed. Down means not armed as well."""
         with self._lock:
             self.link_up = bool(up)
+            self.arbiter.set_link(up)
             if not up:
                 self.armed = False
             elif armed is not None:
@@ -716,6 +791,238 @@ class ReqError(Exception):
     def __init__(self, why):
         super().__init__(why)
         self.why = why
+
+
+# ---- The gantry token G and the Z ledger (docs/HEAD-BACKEND.md sections 3.4, 5.1 to 5.3; step S10) -----------------------------
+# WARNING: not a safety function. The token is a host rule. This arbiter and the server's ZMC backstop enforce it, and nothing on a
+# controller does. The grant does not read the ZMC for idleness; the server releases G only after its own idle and settle reads, which
+# are flags and a timer, and racking (Y1 against Y2) is undetected. A stop that the sidecar has not read leaves the H15 window open
+# (section 6.3). Residual 8 (a stop that two of three controllers accept) is not modelled here. Decisions 16 and 17 are not decided, and
+# decision 5 is implemented as its recommended option, labelled pending. docs/SAFETY-RESIDUALS.md, step S10, states the departures.
+PARKED_Z_AXES = (4, 6)              # R8 under plc: nozzles 5 and 7 (decision 17, option A, pending)
+ZW_QUEUED = "queued"                # admitted at receipt, not yet dispatched
+ZW_WRITTEN = "written"              # dispatch allowed; the PLC write is in progress
+ZW_ACKED = "acked"                  # the PLC accepted it; not DONE yet
+ZW_LOST = "lost"                    # UNCONFIRMED: it may have run; in flight until the next stop
+
+
+def _seq_reached(done, seq):
+    """The rule of plc_link.seq_reached: DONE_SEQ has reached seq, serial arithmetic mod 65536."""
+    return ((done - seq) & 0xFFFF) < 0x8000
+
+
+class ZAxes(dict):
+    """The axes of a Z move, carried to dispatch. It is a dict of axis -> (target, speed, accel), and it names its ledger entry (`ident`)
+    and the gantry-token generation current when it was admitted (`gepoch`). plc_link's refusal hook receives this object, so the check at
+    dispatch reads these two attributes from it. A move without them is refused at dispatch (fail closed)."""
+    ident = None
+    gepoch = None
+
+
+class ZItem:
+    """One Z move in the ledger: the Z axes it moves, the token generation it was admitted under, and its state (ZW_*)."""
+    __slots__ = ("ident", "axes", "gepoch", "state", "seq")
+
+    def __init__(self, ident, axes, gepoch):
+        self.ident = ident
+        self.axes = tuple(sorted(axes))
+        self.gepoch = gepoch
+        self.state = ZW_QUEUED
+        self.seq = None
+
+
+class GantryArbiter:
+    """The gantry token G (section 5.1) and the Z ledger (section 5.3). The sidecar's lock is held by every caller, so this class takes
+    no lock of its own. The clock is given to each method, so the model checker drives it with a fake one.
+
+    G is granted only when the link is up, the axis snapshot and the lease are fresh, no fault is set, no Z is queued or in flight, and
+    every fitted, non-parked Z is at 0 by count (COUNT_VALID set, not BUSY, not suspect). A parked axis (R8) is excluded only while the
+    server's declaration is current (r8ok). Each grant moves gepoch on. A Z move is admitted at receipt, and refused `token` while G is
+    held. At dispatch it is refused `token` when G is held or its gepoch is no longer current. A stop revokes G and empties the ledger.
+    The ledger's release points are stated in docs/SAFETY-RESIDUALS.md, step S10, departure 4.
+    """
+
+    def __init__(self):
+        self.held = False
+        self.gepoch = 0
+        self.link_up = False
+        self.snap = {}              # axis -> (count_valid, count, busy, aborted, done), from the last axis read
+        self.snap_fault = False
+        self.snap_done_seq = 0
+        self.snap_at = None
+        self.lease_at = None
+        self.fit = 0xFF             # bit a: Z axis a is a fitted nozzle on this PLC (LEASE fit=); absent means all eight
+        self.r8ok = False           # LEASE r8ok=; absent means no declaration, which refuses the grant for a parked axis
+        self.suspect = 0            # bit a: the server has marked Z axis a suspect (SUSPECT)
+        self.items = {}             # ident -> ZItem
+        self.counts = collections.Counter()
+
+    def set_link(self, up):
+        self.link_up = bool(up)
+
+    def note_lease(self, now, fit, r8ok):
+        self.lease_at = now
+        self.fit = int(fit) & 0xFF
+        self.r8ok = bool(r8ok)
+
+    def note_suspect(self, mask):
+        self.suspect = int(mask) & 0xFF
+        self.counts["suspect"] += 1
+
+    def note_status(self, now, snap, fault, done_seq):
+        """The axis snapshot of a fresh status read. An ACKED Z item leaves the ledger here when every axis it moves reads DONE: the DONE
+        bit set, ABORTED clear, and DONE_SEQ at or past its SEQ (section 2.4). Returns the idents that finished."""
+        self.snap = dict(snap)
+        self.snap_fault = bool(fault)
+        self.snap_done_seq = int(done_seq)
+        self.snap_at = now
+        finished = []
+        for ident, item in list(self.items.items()):
+            if item.state != ZW_ACKED:
+                continue
+            if all(self._axis_done(a, item.seq) for a in item.axes):
+                del self.items[ident]
+                self.counts["z_done"] += 1
+                finished.append(ident)
+        return finished
+
+    def _axis_done(self, axis, seq):
+        s = self.snap.get(axis)
+        if s is None or seq is None:
+            return False
+        return bool(s[4]) and (not bool(s[3])) and _seq_reached(self.snap_done_seq, seq)
+
+    def _homed(self, axis):
+        """section 5.1: COUNT_VALID, COUNT = 0, not BUSY, no FAULT (checked by the caller), and not suspect."""
+        if (self.suspect >> axis) & 1:
+            return False
+        s = self.snap.get(axis)
+        if s is None:
+            return False
+        count_valid, count, busy = bool(s[0]), int(s[1]), bool(s[2])
+        return count_valid and count == 0 and not busy
+
+    def _refusal(self, now):
+        """The first reason the grant is refused, and the axis it names, or ('', None). The order is the order of section 5.1."""
+        if not self.link_up:
+            return ("no_link", None)
+        if (self.snap_at is None) or ((now - self.snap_at) >= STATUS_FRESH_S):
+            return ("stale_st", None)
+        if (self.lease_at is None) or ((now - self.lease_at) >= LEASE_TIMEOUT_S):
+            return ("lease", None)
+        if self.snap_fault:
+            return ("fault", None)
+        if any(it.state == ZW_QUEUED for it in self.items.values()):
+            return ("z_queued", None)
+        if any(it.state in (ZW_WRITTEN, ZW_ACKED, ZW_LOST) for it in self.items.values()):
+            return ("z_inflight", None)
+        for axis in Z_AXES:
+            if not (self.fit >> axis) & 1:
+                continue
+            if axis in PARKED_Z_AXES:
+                if not self.r8ok:
+                    return ("r8_undeclared", axis)
+                continue
+            if not self._homed(axis):
+                return ("z_not_up", axis)
+        return ("", None)
+
+    def grant(self, now):
+        """TOK want=G, judged on receipt. Returns (verb, gepoch, why, axis): GRANT with the current gepoch, or DENY with its reason."""
+        if self.held:
+            self.counts["tok_held"] += 1
+            return ("GRANT", self.gepoch, "", None)
+        why, axis = self._refusal(now)
+        if why:
+            self.counts["tok_denied"] += 1
+            return ("DENY", None, why, axis)
+        self.held = True
+        self.gepoch += 1
+        self.counts["tok_granted"] += 1
+        return ("GRANT", self.gepoch, "", None)
+
+    def release(self, gepoch, idle):
+        """REL tok=G gepoch=E idle=1. Releases G only when it is held, the gepoch is the current one, and the server attests the gantry
+        idle. Anything else keeps G: a token that stays held refuses Z moves, and a wrong release would let Z move under a gantry move."""
+        if not self.held:
+            self.counts["rel_not_held"] += 1
+            return False
+        if int(gepoch) != self.gepoch:
+            self.counts["rel_stale"] += 1
+            return False
+        if not idle:
+            self.counts["rel_not_idle"] += 1
+            return False
+        self.held = False
+        self.counts["rel"] += 1
+        return True
+
+    def admit(self, ident, axes):
+        """A Z move at receipt (section 5.3). Returns (why, zaxes): why is '' and zaxes is the ZAxes to submit, or why is 'token' and nothing
+        is admitted. The move is refused while G is held."""
+        if self.held:
+            self.counts["z_refused_held"] += 1
+            return ("token", None)
+        zaxes = ZAxes(axes)
+        zaxes.ident = ident
+        zaxes.gepoch = self.gepoch
+        self.items[ident] = ZItem(ident, [a for a in zaxes if a in Z_AXES], self.gepoch)
+        self.counts["z_admitted"] += 1
+        return ("", zaxes)
+
+    def dispatch_refusal(self, zaxes):
+        """At dispatch, before the first byte of a Z move: G must not be held, the move's gepoch must be current, and the move must still be
+        in the ledger. Returns '' and marks the item WRITTEN when the move may go, else the refusal text."""
+        ident = getattr(zaxes, "ident", None)
+        if self.held:
+            self.counts["z_dispatch_held"] += 1
+            return "token: the gantry token is held, so this queued Z move does not go"
+        if getattr(zaxes, "gepoch", None) != self.gepoch:
+            self.counts["z_dispatch_gepoch"] += 1
+            return "token: the gantry token changed after this Z move was admitted"
+        item = self.items.get(ident)
+        if item is None:
+            self.counts["z_dispatch_no_entry"] += 1
+            return "token: this Z move has no ledger entry"
+        item.state = ZW_WRITTEN
+        return ""
+
+    def settle(self, ident, outcome, seq=None):
+        """The PLC's answer to a Z move. ACCEPTED: ACKED, with its SEQ. REJECTED, DROPPED and REFUSED: never written, so the item leaves the
+        ledger (plc_link returns REFUSED only before the first byte of a command). Anything else (UNCONFIRMED, RESTARTED, an exception):
+        the move may have run, so it stays in flight until the next stop."""
+        item = self.items.get(ident)
+        if item is None:
+            return
+        if outcome == "ACCEPTED":
+            item.state = ZW_ACKED
+            item.seq = seq
+            return
+        if outcome in ("REJECTED", "DROPPED", "REFUSED"):
+            del self.items[ident]
+            self.counts["z_not_written"] += 1
+            return
+        item.state = ZW_LOST
+        self.counts["z_lost"] += 1
+
+    def on_stop(self):
+        """A stop moved the generation: G is revoked on the sidecar, as the server's stop core revokes its own, gepoch moves on, and the
+        ledger is emptied. The PLC aborts the moving axes and clears their COUNT_VALID. The axis snapshot read before the stop no longer
+        describes the axes, so it is dropped: a grant is refused `stale_st` until a status read follows the stop (the model checker found
+        a grant on the pre-stop snapshot, docs/SAFETY-RESIDUALS.md step S10, departure 11)."""
+        self.held = False
+        self.gepoch += 1
+        self.items.clear()
+        self.snap = {}
+        self.snap_at = None
+        self.counts["stop_revoke"] += 1
+
+
+def _is_z_move(op, axes):
+    """True for a MOVE that carries a Z axis. A VALVE_SET never does."""
+    if op not in ("MOVE_ABS", "MOVE_REL") or not axes:
+        return False
+    return any(a in Z_AXES for a in axes)
 
 
 def _axis_bits(axes):
@@ -1056,6 +1363,7 @@ def head_link_class(plc_module):
             sc.observe_stop_epoch(st.stop_epoch)
             try:
                 self._axis_cache = self.read_axis_status()
+                sc.note_axes(now, self._axis_cache, st.fault, st.done_seq)     # the token's snapshot (section 5.1, step S10)
             except plc_module.TransportError as exc:
                 log.warning("axis status read failed: %s", exc)     # the last good cache stays until the next pass
             if self.restart_count != self._restart_seen:
@@ -1142,21 +1450,48 @@ def head_link_class(plc_module):
             if self.hl_state != "up":
                 sc.emit_ordered("RES id=%d st=REFUSED why=link_down" % ident)
                 return
+            if _is_z_move(op, axes):
+                # Section 5.3 (step S10): a Z move is admitted on receipt, or refused `token` while G is held. Admission comes before the
+                # submit, so that the dispatch check finds its ledger entry; the entry's ZAxes object is what is queued.
+                with sc._lock:
+                    why, axes = sc.arbiter.admit(ident, axes)
+                if why:
+                    sc.emit_ordered("RES id=%d st=REFUSED why=%s" % (ident, why))
+                    return
             ticket = self.queue.submit(op, axes, args, label="REQ %d" % ident)
             if ticket.state == "NOT_QUEUED":                  # the queue settled it at once, so the future already holds the result
-                sc.emit_ordered(res_line(ident, ticket.future.result()))
+                res = ticket.future.result()
+                with sc._lock:
+                    sc.arbiter.settle(ident, res.outcome, getattr(res, "seq", None))
+                sc.emit_ordered(res_line(ident, res))
                 return
             sc.emit_ordered("RES id=%d st=QUEUED" % ident)
             ticket.future.add_done_callback(lambda fut: self._on_req_settled(ident, fut))
 
         def _on_req_settled(self, ident, fut):
+            sc = self.sidecar
             try:
                 res = fut.result()
             except Exception:                                 # cancelled, or the worker raised: the PLC may or may not have it
                 log.exception("REQ %d settled with an exception", ident)
-                self.sidecar.emit_ordered("RES id=%d st=LOST why=exception outcome=unknown" % ident)
+                with sc._lock:
+                    sc.arbiter.settle(ident, "EXCEPTION")     # may have run: it stays in flight until a stop (section 5.3)
+                sc.emit_ordered("RES id=%d st=LOST why=exception outcome=unknown" % ident)
                 return
-            self.sidecar.emit_ordered(res_line(ident, res))
+            with sc._lock:
+                sc.arbiter.settle(ident, res.outcome, getattr(res, "seq", None))
+            sc.emit_ordered(res_line(ident, res))
+
+        def _norm_axes(self, axes):
+            """plc_link's normalisation, which builds a new dict. A ZAxes keeps its ledger identity through it (step S10): the dispatch
+            check reads ident and gepoch from the object that reaches the refusal hook, so they are copied onto the normalised one."""
+            out = super()._norm_axes(axes)
+            if isinstance(axes, ZAxes):
+                kept = ZAxes(out)
+                kept.ident = axes.ident
+                kept.gepoch = axes.gepoch
+                return kept
+            return out
 
         def _refusal(self, code, axes, args):
             """plc_link's own refusals first, then the dispatch checks of section 3.4. Called under the link's lock, immediately
@@ -1189,24 +1524,13 @@ def head_link_class(plc_module):
                     return "busy: AXIS_BUSY_MASK 0x%04x overlaps the axes 0x%04x" % (st.busy_mask, bits)
                 if sc.abort_hold_active(now) and bits & _aborted_mask(self._axis_cache):
                     return "abort_hold: an axis is ABORTED inside the hold after a STOP_EPOCH advance"
-                if self._may_go_down(name, axes):
-                    return "token: a Z move that may go down needs the gantry token, which step S10 adds"
+                if _is_z_move(name, axes):
+                    # Section 5.3 (step S10): a Z move, up or down, goes only when G is not held and its gepoch is current. The ledger
+                    # marks it written when it may go. A Z move without a ledger entry is refused (fail closed).
+                    if not isinstance(axes, ZAxes):
+                        return "token: a Z move without a ledger entry is not sent"
+                    return sc.dispatch_z(axes)
             return ""
-
-        def _may_go_down(self, name, axes):
-            """True for a Z move that lowers a nozzle, or that the last count does not show to be a raise. MOVE_REL is down when
-            its delta is negative. MOVE_ABS is down unless the count is valid and the target is at or above it."""
-            for a, p in (axes or {}).items():
-                if a not in Z_AXES:
-                    continue
-                if name == "MOVE_REL":
-                    if p.target < 0:
-                        return True
-                    continue
-                s = self._axis_cache.get(a)
-                if s is None or not s.count_valid or p.target < s.count:
-                    return True
-            return False
 
         # ---- the beat (section 7.1)
         def beat_pass(self):

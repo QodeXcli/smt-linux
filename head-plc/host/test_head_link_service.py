@@ -78,8 +78,14 @@ def dead_pid():
     return child.pid
 
 
-def lease(n=1, tid=7, resetwin=0, stopgen=0, armgen=0):
-    return "LEASE n=%d tid=%d resetwin=%d stopgen=%d armgen=%d" % (n, tid, resetwin, stopgen, armgen)
+def lease(n=1, tid=7, resetwin=0, stopgen=0, armgen=0, fit=None, r8ok=None):
+    """A LEASE line. fit= and r8ok= (step S10) are written only when given, so an old-style line is the default."""
+    line = "LEASE n=%d tid=%d resetwin=%d stopgen=%d armgen=%d" % (n, tid, resetwin, stopgen, armgen)
+    if fit is not None:
+        line += " fit=%d" % fit
+    if r8ok is not None:
+        line += " r8ok=%d" % r8ok
+    return line
 
 
 class ParseHl1Tests(unittest.TestCase):
@@ -627,20 +633,20 @@ class SidecarProcessTests(unittest.TestCase):
         self.assertEqual(self.wait_exit(proc, 5.0), hl.EXIT_PARENT_GONE)
         good.close()
 
-    def test_the_not_wired_replies_and_a_bye_that_exits_zero(self):
-        # Step S8b: TOK is still not wired. CFG is handled now; with no PLC behind the sidecar, a good CFG is refused as write_failed.
+    def test_the_no_link_reply_and_a_bye_that_exits_zero(self):
+        # Steps S8b and S10: CFG is handled; with no PLC behind the sidecar, a good CFG is refused as write_failed.
         proc = self.start()
         port, _ = self.ready(proc)
         sock = self.connect(port)
         sock.sendall(("HELLO token=%s pid=%d main_tid=7\n" % (TOKEN, os.getpid())).encode("ascii"))
         sock.sendall(b"TOK id=3 want=G\nCFG id=4 wdog=500 vpol=0 zlo=-4200 zspd=1000 zacc=20000 rspd=1000 racc=20000\n")
-        self.assertEqual(self.read_lines(sock, 2), ["DENY id=3 why=not_wired",
+        # Step S10: TOK is answered by the arbiter. With no link up the grant is refused as no_link (not as not_wired, which is gone).
+        self.assertEqual(self.read_lines(sock, 2), ["DENY id=3 why=no_link",
                                                      "RES id=4 st=REFUSED why=write_failed"])
         sock.sendall(b"BYE\n")
         self.assertEqual(self.wait_exit(proc, 5.0), hl.EXIT_BYE)
         sock.close()
         self.assertIn("exit 0:", self.log_text())
-        self.assertIn("refused_not_wired=1", self.log_text())
 
     def test_the_abort_hold_argument_reaches_the_process(self):
         proc = self.start(abort_hold_ms=1500)
@@ -1360,47 +1366,41 @@ class ReqDispatchTests(ReqCase):
         self.assertEqual(len(lines), 3)
         self.assertEqual(self.sc.counts["req"], 1)
 
-    def test_a_z_move_that_may_go_down_is_refused_as_token_and_nothing_is_written(self):
+    def test_a_z_lowering_is_admitted_while_the_token_is_not_held_and_the_plc_count_rule_answers_it(self):
+        # Step S10, departure 6: the S9 rule that refused a Z lowering on a count it could not vouch for is gone. The gantry token is the
+        # gate for Z moves, so while G is not held a lowering is admitted, and the PLC's own count rule answers it (the mock refuses a
+        # lowering with COUNT_VALID clear). The refusal is the PLC's, not the sidecar's, and it leaves the ledger.
         self.armed_plc()
         link = self.up_link()
         self.lease_now(n=1)
-        lines = self.req(link, "REQ id=10 op=MOVE_REL ax=0 tgt=-50 spd=1000 acc=20000 want=Z")
-        self.assertEqual(lines, ["SUBMITTED id=10", "RES id=10 st=QUEUED", "RES id=10 st=REFUSED why=token"])
-        self.assertEqual(link.status.busy_mask, 0)
+        lines = self.req(link, "REQ id=10 op=MOVE_REL ax=2 tgt=-50 spd=1000 acc=20000 want=Z")
+        self.assertEqual(lines[:2], ["SUBMITTED id=10", "RES id=10 st=QUEUED"])
+        self.assertEqual(lines[2], "RES id=10 st=REFUSED why=count_invalid")
+        self.assertNotIn(10, self.sc.arbiter.items)
+        self.assertEqual(self.sc.arbiter.counts["z_not_written"], 1)
 
-    def test_an_absolute_move_with_no_valid_count_is_treated_as_down(self):
+    def test_a_z_move_with_no_want_z_is_refused_token_at_receipt_and_nothing_is_admitted(self):
         self.armed_plc()
         link = self.up_link()
         self.lease_now(n=1)
-        lines = self.req(link, "REQ id=11 op=MOVE_ABS ax=1 tgt=0 spd=1000 acc=20000 want=Z")
-        self.assertEqual(lines[-1], "RES id=11 st=REFUSED why=token")
-
-    def test_an_absolute_move_at_or_above_a_valid_count_is_not_down(self):
-        self.armed_plc()
-        link = self.up_link()
-        self.lease_now(n=1)
-        link._axis_cache = {1: self.plc_mod.AxisStatus(axis=1, state=0, err=0, count=-100, busy=False, done=False,
-                                                       aborted=False, count_valid=True, fault=False)}
-        P = self.plc_mod.AxisParams
-
-        def down(name, axis, target):
-            return link._may_go_down(name, {axis: P(target, 1000, 20000)})
-
-        self.assertFalse(down("MOVE_ABS", 1, -100))           # equal to the count: not a lowering
-        self.assertFalse(down("MOVE_ABS", 1, -50))            # above the count: a raise
-        self.assertTrue(down("MOVE_ABS", 1, -101))            # below the count: a lowering
-        self.assertFalse(down("MOVE_REL", 1, 30))
-        self.assertTrue(down("MOVE_REL", 1, -1))
-        self.assertFalse(down("MOVE_REL", 8, -1))             # an R axis is never a Z lowering
-        self.assertTrue(down("MOVE_ABS", 2, 0))               # axis 2 has no cached count: unknown, so it counts as down
+        self.assertEqual(self.sc.handle_line("REQ id=11 op=MOVE_ABS ax=1 tgt=0 spd=1000 acc=20000"),
+                         ("ok", ["SUBMITTED id=11", "RES id=11 st=REFUSED why=token"]))
+        self.assertNotIn(11, self.sc.arbiter.items)
+        self.assertEqual(self.sc.arbiter.counts["z_admitted"], 0)
 
     def test_r8_nozzles_are_refused_on_their_z_and_r_axes_and_in_a_mask(self):
         self.armed_plc()
         link = self.up_link()
         self.lease_now(n=1)
         for ax in ("4", "6", "12", "14", "1:4", "9:14"):
-            lines = self.req(link, "REQ id=20 op=MOVE_REL ax=%s tgt=10:10 spd=1000:1000 acc=20000:20000" % ax
-                             if ":" in ax else "REQ id=20 op=MOVE_REL ax=%s tgt=10 spd=1000 acc=20000" % ax)
+            # Step S10: a request that moves a Z axis carries want=Z; the R-only ones do not need it.
+            has_z = any(int(part) < 8 for part in ax.split(":"))
+            extra = " want=Z" if has_z else ""
+            if ":" in ax:
+                line = "REQ id=20 op=MOVE_REL ax=%s tgt=10:10 spd=1000:1000 acc=20000:20000%s" % (ax, extra)
+            else:
+                line = "REQ id=20 op=MOVE_REL ax=%s tgt=10 spd=1000 acc=20000%s" % (ax, extra)
+            lines = self.req(link, line)
             self.assertEqual(lines[-1], "RES id=20 st=REFUSED why=r8", ax)
 
     def test_a_stale_lease_refuses_a_move_and_a_valve_on_but_not_a_valve_off(self):
@@ -1442,10 +1442,10 @@ class ReqDispatchTests(ReqCase):
         self.sc.observe_stop_epoch(2)
         link._axis_cache = {2: self.plc_mod.AxisStatus(axis=2, state=0, err=0, count=0, busy=False, done=False,
                                                        aborted=True, count_valid=True, fault=False)}
-        lines = self.req(link, "REQ id=40 op=MOVE_REL ax=2 tgt=10 spd=1000 acc=20000")
+        lines = self.req(link, "REQ id=40 op=MOVE_REL ax=2 tgt=10 spd=1000 acc=20000 want=Z")
         self.assertEqual(lines[-1], "RES id=40 st=REFUSED why=abort_hold")
         self.sc.epoch_moved_at -= self.sc.abort_hold_s + 1.0
-        lines = self.req(link, "REQ id=41 op=MOVE_REL ax=2 tgt=10 spd=1000 acc=20000")
+        lines = self.req(link, "REQ id=41 op=MOVE_REL ax=2 tgt=10 spd=1000 acc=20000 want=Z")
         self.assertNotIn("abort_hold", lines[-1])
 
     def test_a_sequence_lost_at_restart_refuses_every_req_for_the_process(self):
@@ -1505,6 +1505,249 @@ class ReqDispatchTests(ReqCase):
         self.assertEqual(len(fields["r"].split(":")), 8)
         self.assertNotIn("DONE", "".join(lines))
 
+
+def _axis_cache(counts, busy=()):
+    """A fresh axis read: count_valid for every axis in counts, with the given counts, and BUSY on the axes in busy."""
+    cache = {}
+    for axis, count in counts.items():
+        cache[axis] = types.SimpleNamespace(count_valid=True, count=count, busy=axis in busy, aborted=False, done=False)
+    return cache
+
+
+class GantryTokenWireTests(unittest.TestCase):
+    """TOK, REL, SUSPECT and LEASE fit=/r8ok= on the sidecar, with no PLC behind it (step S10, section 5.1 and 2.3). The
+    grant's reasons are checked in the order of section 5.1, one axis or condition at a time."""
+
+    ALL_HOMED = {0: 0, 1: 0, 2: 0, 3: 0, 5: 0, 7: 0}       # every non-parked Z axis at count 0 (4 and 6 are R8, parked)
+
+    def homed(self, fit=None, r8ok=1, counts=None):
+        sc, clock = make_sidecar()
+        clock.now = 100.0
+        sc.set_link(True, armed=True)
+        sc.handle_line(lease(fit=fit, r8ok=r8ok))
+        sc.note_axes(clock.now, _axis_cache(self.ALL_HOMED if counts is None else counts), False, 0)
+        return sc, clock
+
+    def tok(self, sc, ident=7):
+        return sc.handle_line("TOK id=%d want=G" % ident)
+
+    def test_tok_is_granted_when_homed_and_the_ledger_is_empty(self):
+        sc, _ = self.homed()
+        self.assertEqual(self.tok(sc), ("ok", ["GRANT id=7 tok=G gepoch=1"]))
+        self.assertTrue(sc.arbiter.held)
+        self.assertEqual(sc.arbiter.counts["tok_granted"], 1)
+
+    def test_a_second_tok_while_held_answers_the_same_gepoch(self):
+        sc, _ = self.homed()
+        self.tok(sc, 7)
+        self.assertEqual(self.tok(sc, 8), ("ok", ["GRANT id=8 tok=G gepoch=1"]))
+        self.assertEqual(sc.arbiter.gepoch, 1)
+
+    def test_a_tok_that_does_not_ask_for_g_is_denied_bad_req(self):
+        sc, _ = self.homed()
+        self.assertEqual(sc.handle_line("TOK id=3 want=Z"), ("ok", ["DENY id=3 why=bad_req"]))
+        self.assertFalse(sc.arbiter.held)
+        self.assertEqual(sc.counts["tok_bad"], 1)
+
+    def test_a_tok_without_an_id_is_malformed(self):
+        sc, _ = self.homed()
+        self.assertEqual(sc.handle_line("TOK want=G"), ("malformed", []))
+
+    def test_the_denial_names_the_first_failing_condition_and_its_axis(self):
+        # no link
+        sc, clock = self.homed()
+        sc.set_link(False)
+        self.assertEqual(self.tok(sc), ("ok", ["DENY id=7 why=no_link"]))
+        # a stale axis read
+        sc, clock = self.homed()
+        clock.now += hl.STATUS_FRESH_S + 0.01
+        self.assertEqual(self.tok(sc), ("ok", ["DENY id=7 why=stale_st"]))
+        # no lease at all
+        sc = make_sidecar()[0]
+        sc.set_link(True, armed=True)
+        sc.note_axes(100.0, _axis_cache(self.ALL_HOMED), False, 0)
+        self.assertEqual(self.tok(sc), ("ok", ["DENY id=7 why=lease"]))
+        # a fault
+        sc, clock = self.homed()
+        sc.note_axes(clock.now, _axis_cache(self.ALL_HOMED), True, 0)
+        self.assertEqual(self.tok(sc), ("ok", ["DENY id=7 why=fault"]))
+        # R8 not declared: the parked axis 4 refuses the grant, with ax=4
+        sc, _ = self.homed(r8ok=0)
+        self.assertEqual(self.tok(sc), ("ok", ["DENY id=7 why=r8_undeclared ax=4"]))
+        # an axis not at count 0
+        counts = dict(self.ALL_HOMED)
+        counts[2] = 5
+        sc, _ = self.homed(counts=counts)
+        self.assertEqual(self.tok(sc), ("ok", ["DENY id=7 why=z_not_up ax=2"]))
+        # an axis that is BUSY
+        sc, clock = self.homed()
+        sc.note_axes(clock.now, _axis_cache(self.ALL_HOMED, busy=(3,)), False, 0)
+        self.assertEqual(self.tok(sc), ("ok", ["DENY id=7 why=z_not_up ax=3"]))
+        # an axis COUNT_VALID clear
+        sc, clock = self.homed()
+        cache = _axis_cache(self.ALL_HOMED)
+        cache[1] = types.SimpleNamespace(count_valid=False, count=0, busy=False, aborted=False, done=False)
+        sc.note_axes(clock.now, cache, False, 0)
+        self.assertEqual(self.tok(sc), ("ok", ["DENY id=7 why=z_not_up ax=1"]))
+
+    def test_a_suspect_axis_is_not_homed_until_the_mask_clears(self):
+        sc, _ = self.homed()
+        self.assertEqual(sc.handle_line("SUSPECT axes=5"), ("ok", []))
+        self.assertEqual(self.tok(sc), ("ok", ["DENY id=7 why=z_not_up ax=5"]))
+        self.assertEqual(sc.handle_line("SUSPECT axes=none"), ("ok", []))
+        self.assertEqual(self.tok(sc), ("ok", ["GRANT id=7 tok=G gepoch=1"]))
+
+    def test_a_queued_or_in_flight_z_move_denies_the_grant(self):
+        sc, _ = self.homed()
+        sc.arbiter.admit(21, {2: (50, 1000, 20000)})
+        self.assertEqual(self.tok(sc), ("ok", ["DENY id=7 why=z_queued"]))
+        sc.arbiter.items[21].state = "acked"
+        sc.arbiter.items[21].seq = 3
+        self.assertEqual(self.tok(sc), ("ok", ["DENY id=7 why=z_inflight"]))
+
+    def test_a_fitted_subset_is_homed_only_on_its_own_axes(self):
+        # fit=0x07: only nozzles 1 to 3 are on this PLC. Axis 5 is not fitted, so its count does not matter, and R8 needs no declaration.
+        sc, _ = self.homed(fit=0x07, r8ok=0, counts={0: 0, 1: 0, 2: 0, 5: 9})
+        self.assertEqual(self.tok(sc), ("ok", ["GRANT id=7 tok=G gepoch=1"]))
+
+    def test_rel_releases_only_for_the_current_gepoch_and_an_idle_server(self):
+        sc, _ = self.homed()
+        self.tok(sc)
+        self.assertEqual(sc.handle_line("REL tok=G gepoch=0 idle=1"), ("ok", []))     # stale gepoch
+        self.assertTrue(sc.arbiter.held)
+        self.assertEqual(sc.handle_line("REL tok=G gepoch=1 idle=0"), ("ok", []))     # not idle
+        self.assertTrue(sc.arbiter.held)
+        self.assertEqual(sc.handle_line("REL tok=G gepoch=1 idle=1"), ("ok", []))     # released
+        self.assertFalse(sc.arbiter.held)
+        self.assertEqual(sc.arbiter.counts["rel"], 1)
+        self.assertEqual(sc.arbiter.counts["rel_stale"], 1)
+        self.assertEqual(sc.arbiter.counts["rel_not_idle"], 1)
+        sc.handle_line("REL tok=G gepoch=1 idle=1")                                    # not held any more
+        self.assertEqual(sc.arbiter.counts["rel_not_held"], 1)
+
+    def test_a_malformed_rel_is_dropped(self):
+        sc, _ = self.homed()
+        self.tok(sc)
+        for bad in ("REL tok=X gepoch=1 idle=1", "REL tok=G gepoch=1 idle=2", "REL tok=G idle=1"):
+            with self.subTest(line=bad):
+                self.assertEqual(sc.handle_line(bad), ("malformed", []))
+        self.assertTrue(sc.arbiter.held)
+
+    def test_suspect_replaces_its_mask_and_none_clears_it(self):
+        sc, _ = self.homed()
+        sc.handle_line("SUSPECT axes=2:5")
+        self.assertEqual(sc.arbiter.suspect, (1 << 2) | (1 << 5))
+        sc.handle_line("SUSPECT axes=7")
+        self.assertEqual(sc.arbiter.suspect, 1 << 7)
+        self.assertEqual(sc.handle_line("SUSPECT axes=9"), ("malformed", []))
+        self.assertEqual(sc.arbiter.suspect, 1 << 7)
+        sc.handle_line("SUSPECT axes=none")
+        self.assertEqual(sc.arbiter.suspect, 0)
+
+    def test_a_stop_revokes_the_token_empties_the_ledger_and_the_next_grant_needs_a_fresh_count(self):
+        sc, clock = self.homed()
+        # a Z move in flight (acked, not DONE) holds the grant off, and a stop empties the ledger
+        sc.arbiter.admit(22, {1: (10, 1000, 20000)})
+        sc.arbiter.items[22].state = "acked"
+        self.assertEqual(self.tok(sc), ("ok", ["DENY id=7 why=z_inflight"]))
+        sc.generation.bump("nudge")
+        self.assertEqual(sc.arbiter.items, {})
+        self.assertEqual(self.tok(sc), ("ok", ["DENY id=7 why=stale_st"]))     # the snapshot read before the stop is dropped
+        sc.note_axes(clock.now, _axis_cache(self.ALL_HOMED), False, 0)
+        self.assertEqual(self.tok(sc), ("ok", ["GRANT id=7 tok=G gepoch=2"]))
+        # a second stop revokes G; the PLC aborted axis 2 and cleared its COUNT_VALID, so until axis 2 is read again, no grant
+        sc.generation.bump("nudge")
+        self.assertFalse(sc.arbiter.held)
+        self.assertEqual(sc.arbiter.gepoch, 3)
+        cache = _axis_cache(self.ALL_HOMED)
+        cache[2] = types.SimpleNamespace(count_valid=False, count=0, busy=False, aborted=True, done=False)
+        sc.note_axes(clock.now, cache, False, 0)
+        self.assertEqual(self.tok(sc), ("ok", ["DENY id=7 why=z_not_up ax=2"]))
+
+    def test_a_grant_after_a_stop_waits_for_a_status_read_after_it(self):
+        # Departure 11 (step S10): the snapshot read before a stop describes axes the PLC has since aborted. Until a read follows the stop,
+        # the grant is refused stale_st, even though the snapshot read before the stop was fresh.
+        sc, clock = self.homed()
+        self.assertEqual(self.tok(sc), ("ok", ["GRANT id=7 tok=G gepoch=1"]))
+        sc.generation.bump("nudge")
+        self.assertEqual(self.tok(sc), ("ok", ["DENY id=7 why=stale_st"]))
+        sc.note_axes(clock.now, _axis_cache(self.ALL_HOMED), False, 0)
+        self.assertEqual(self.tok(sc), ("ok", ["GRANT id=7 tok=G gepoch=3"]))
+
+    def test_the_lease_fit_and_r8ok_fields_are_read_and_an_old_lease_closes_the_parked_axes(self):
+        sc, _ = make_sidecar()
+        sc.handle_line(lease())                                    # an old line: no fit, no r8ok
+        self.assertEqual((sc.arbiter.fit, sc.arbiter.r8ok), (255, False))
+        sc.handle_line(lease(fit=5, r8ok=1))
+        self.assertEqual((sc.arbiter.fit, sc.arbiter.r8ok), (5, True))
+        sc.handle_line(lease(fit=256, r8ok=1))                     # out of range: the whole line is dropped
+        sc.handle_line(lease(fit=5, r8ok=2))                       # not 0 or 1: dropped
+        self.assertEqual((sc.arbiter.fit, sc.arbiter.r8ok), (5, True))
+        self.assertEqual(sc.counts["bad_lease"], 2)
+
+
+class GantryTokenDispatchTests(ReqCase):
+    """The admission and the dispatch check of a Z move through the real mock link (step S10, section 5.3). The grant itself refuses
+    while a Z move is queued, so the held-token and gepoch checks at dispatch are tested by moving the arbiter under a queued move:
+    they are the second line of defence, and the test says so."""
+
+    def test_a_z_move_while_the_token_is_held_is_refused_at_receipt_and_nothing_is_admitted(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        self.sc.arbiter.held = True
+        lines = self.req(link, "REQ id=62 op=MOVE_REL ax=2 tgt=10 spd=1000 acc=20000 want=Z")
+        self.assertEqual(lines, ["SUBMITTED id=62", "RES id=62 st=REFUSED why=token"])
+        self.assertNotIn(62, self.sc.arbiter.items)
+        self.assertEqual(self.sc.arbiter.counts["z_refused_held"], 1)
+
+    def test_a_queued_z_move_is_refused_at_dispatch_when_the_token_is_held(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        lines = self.req(link, "REQ id=60 op=MOVE_REL ax=2 tgt=50 spd=1000 acc=20000 want=Z", pump=False)
+        self.assertEqual(lines, ["SUBMITTED id=60", "RES id=60 st=QUEUED"])
+        self.sc.arbiter.held = True                 # a grant that a queued Z move should have blocked
+        self.assertEqual(link.queue.pump(), 1)
+        self.assertEqual(drain(self.sc.outbox), ["RES id=60 st=REFUSED why=token"])
+        self.assertEqual(self.sc.arbiter.counts["z_dispatch_held"], 1)
+        self.assertNotIn(60, self.sc.arbiter.items)
+
+    def test_a_queued_z_move_is_refused_at_dispatch_when_the_gepoch_has_moved(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        lines = self.req(link, "REQ id=61 op=MOVE_REL ax=2 tgt=50 spd=1000 acc=20000 want=Z", pump=False)
+        self.assertEqual(lines, ["SUBMITTED id=61", "RES id=61 st=QUEUED"])
+        self.sc.arbiter.gepoch += 1                 # the token changed after this move was admitted
+        self.assertEqual(link.queue.pump(), 1)
+        self.assertEqual(drain(self.sc.outbox), ["RES id=61 st=REFUSED why=token"])
+        self.assertEqual(self.sc.arbiter.counts["z_dispatch_gepoch"], 1)
+
+    def test_a_queued_z_move_that_dispatches_with_the_token_free_is_acked_and_marked_written(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        lines = self.req(link, "REQ id=63 op=MOVE_REL ax=2 tgt=50 spd=1000 acc=20000 want=Z")
+        self.assertRegex(lines[-1], r"^RES id=63 st=ACKED seq=[0-9]+$")
+        self.assertEqual(self.sc.arbiter.items[63].state, "acked")
+
+    def test_a_non_z_move_is_not_gated_by_the_token(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        self.sc.arbiter.held = True
+        lines = self.req(link, "REQ id=64 op=MOVE_REL ax=8 tgt=10 spd=1000 acc=20000")
+        self.assertRegex(lines[-1], r"^RES id=64 st=ACKED seq=[0-9]+$")
+        self.assertNotIn(64, self.sc.arbiter.items)
+
+    def test_the_status_read_feeds_the_arbiter_link_state_and_snapshot(self):
+        self.armed_plc()
+        link = self.up_link()
+        link.link_step()                    # the pass that connected did not read STATUS; the next one does
+        self.assertTrue(self.sc.arbiter.link_up)
+        self.assertIsNotNone(self.sc.arbiter.snap_at)
+        self.assertTrue(self.sc.arbiter.snap)
 
 
 if __name__ == "__main__":

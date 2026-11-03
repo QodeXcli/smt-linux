@@ -2040,6 +2040,11 @@ The `safe_state` row gains `data.legs`. Journal depth 6 is sufficient. `CLASSIFI
   - `cfg_fault=<drop_before_apply|drop_after_apply|tear:K>` (one shot: `MockPlc.add_fault(action, kind="write",
     addr=144, keep=K)`), for the failing config write of `test_head_plc_reset.ps1`.
 - The watchdog stays live in every state, as in the contract.
+- **Status, 2026-11-03: step S2 wrote `head-plc/host/mock_plc_serve.py` and `head-plc/host/test_head_mock_serve.py`.** Every
+  injection above is implemented. Two meanings are chosen where this section leaves them open, and recorded in
+  `docs/SAFETY-RESIDUALS.md` (2026-11-03, step S2): `drop_after=N` answers the first N requests on a connection and drops
+  the next one before it is applied; `run_on_ms=N` fixes the hardware busy window at N ms, with the train's deceleration set
+  so that the train stops at the end of that window. `mock_plc.py` is unchanged.
 - Today `mock_plc.py`'s `__main__` only prints its docstring.
 
 ### 9.2 Vendor byte-identical (step S1, before any code change)
@@ -2106,6 +2111,11 @@ A row describes the test as it stands after S18. Each step adds the assertions f
     cap (bench only).
   - `head-plc/host/test_head_arb_model.py` (§5.3).
   - `head-plc/host/test_head_stop_leg_vectors.py`: the generator is reproducible and its hash is current.
+- **Status, 2026-11-03: step S2 wrote `scripts/test_head_plc_python.ps1` and the first file it runs,
+  `head-plc/host/test_head_mock_serve.py`.** The runner fails on a skipped test as well as on a failing one, and on a
+  Python that cannot be found, because a test that does not run must not pass. It looks for `python3`, then `python`, then
+  `C:\Python314\python.exe`, and uses the first one that runs (the other tests that call Python do the same). Recorded in
+  `docs/SAFETY-RESIDUALS.md` (2026-11-03, step S2).
 
 **Static guards, added to the existing token guard** (test_launcher_journal.ps1:118-132):
 

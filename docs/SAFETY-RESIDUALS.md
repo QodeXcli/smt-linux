@@ -5636,3 +5636,60 @@ The two marker lines below, the begin marker and the end marker, delimit the fut
 **Not run, not fitted.** Nothing was run against any machine. No packet was sent to any machine address and no hardware was powered, connected or measured. The machine this was written on has no PowerShell, so `scripts/test_main_gap.ps1` and `scripts/test_vendor_udp_golden.ps1` were not run when they were written. They run in CI (pwsh 7) and on the machine PC under the 32-bit Windows PowerShell 5.1 when `scripts/run_ps_tests.ps1` is run there. The percentile rule was re-checked in Python against every expected value the measurement test uses. The golden test reports one FAIL until its golden file is committed from a CI log (an open item). `scripts/test_journal_store.py` has one check that fails on the branch before this step too: "every refusal message classifies to a cause other than refusal_other", on the message at `webui-server.ps1` that commit 04ad433 added ("A STOP arrived during the raise of nozzle"). This step changes no classifier rule and does not fix that check; it is recorded here, not hidden. The PLC is in its box.
 
 **Written with this entry (same branch, same day), in this order.** This entry; then `docs/JOURNAL.md` (the new kind's two table rows and a decisions note), `docs/HEAD-BACKEND.md` (one status line in §7.2 and one in §9.2); then `webui-server.ps1` (the state, `Note-MainAlive`, `Write-MainGapRow`, three guarded calls and the row block at the end of the tick) and `journal_store.py` (the kind); then `scripts/test_main_gap.ps1` (new), `scripts/test_vendor_udp_golden.ps1` (new), `scripts/golden/README.md` (new), `scripts/test_supervision.ps1` (`Note-MainAlive` added to its list of stop-path functions that must not call the tick or its steps, `Write-MainGapRow` to its list of tick steps, and both to its list of comment blocks that must restate the residuals) and `scripts/test_journal_store.py` (two checks). The first commit of the step holds this entry and the two design and journal documents; the second holds the code, the tests and the golden README. No statement is reworded and no `⚠` line is touched.
+
+## 2026-11-03 (software, nothing fitted) - step S2: mock_plc_serve with injections, and the Python test runner
+
+**What this is.** Step S2 of `docs/HEAD-BACKEND.md` (§9.1, §9.3, §10) adds a test instrument for the head PLC's host code, and the runner that runs its Python tests. It adds three files and changes no existing program file:
+
+- `head-plc/host/mock_plc_serve.py` (new). It serves the existing `mock_plc.MockPlc` on `127.0.0.1` over TCP, on a port the operating system chooses, and prints `MOCK READY port=<n>`. It exits when its standard input reaches end of file. It takes `--inject` options, listed below. It is a subclass that overrides a few methods. `head-plc/host/mock_plc.py` is not edited, because another team is editing that file.
+- `head-plc/host/test_head_mock_serve.py` (new). Tests of each injection: in process on a fake clock, and over loopback for the process, the port, and the lower bound on the timing of the injections.
+- `scripts/test_head_plc_python.ps1` (new). It runs `python3 -I -m unittest discover -s head-plc/host -p "test_head_*.py" -v` from the repository root. It fails when unittest exits non-zero, when fewer than one test runs, when any test is skipped, and when no Python 3.8 or later is found. A Python that cannot be found is a failure, never a skip. It looks for `python3`, then `python`, then `C:\Python314\python.exe`, as the other tests that call Python do, and uses the first one that runs.
+
+**The injections, as implemented.** §9.1 names each one. Where that section leaves the meaning open, this entry fixes it.
+
+- `drop_after=N` (N of 0 or more): on each connection the first N requests are answered. The next request is dropped before it is applied, and its connection is closed. The cut lands before the apply, not after, so a write that would have changed the PLC does not.
+- `delay_ms=N`: every request is served N ms after it arrives, measured on the clock the mock runs on.
+- `no_stop_latch`: a STOP_REQ is consumed and counted in STOP_REQ_COUNT, and nothing else happens: no latch, no step of STOP_EPOCH, no axis abort. The other stop causes (watchdog, fault, STOP_CMD) are unchanged, and a test shows that the watchdog still latches with this injection on.
+- `wrong_layout`: LAYOUT_ID reads 406, not the 405 that `regmap.json` gives. The change is made to a copy in memory. The file is not changed.
+- `run_on_ms=N` (N of 1 or more): selects `body="guess_ms"` and `guess_decel_on_abort=True`, as §9.1 says. The mock's own run-on model cannot honour a duration: its window follows from the move's acceleration. So this step fixes the hardware busy window after an abort at exactly N ms, and sets the train's deceleration so that the train stops at the end of that window. A move on the same axis inside the window is refused with reason 4 (BUSY), as the mock's model already does. With no injection nothing runs on after an abort. Which of these the real board does is UNKNOWN until T8 and T15.
+- `max_connections=K` (K of 1 or more): the mock's own limit. A connection beyond K is accepted and closed at once.
+- `cfg_fault=drop_before_apply`, `cfg_fault=drop_after_apply` or `cfg_fault=tear:K` (K from 1 to 13): one shot, on the first write that touches D144, the start of the 14-word configuration block D144 to D157. `tear:K` applies the first K words and closes the connection. The address is read from `regmap.json` (CFG_VALVE_POLICY) and checked against CFG_CHECK, which must sit 14 words after it, rather than typed in.
+
+An unknown name, a value where none is allowed, a missing value, zero where a count must be positive, a repeated name, and `--host` are all refused with exit status 2. `--host` is not an option at all: the server binds loopback and has no way to bind anything else.
+
+**What it is not.**
+
+- It is not a model of the head board. The statement in the `mock_plc.py` docstring applies unchanged: a green test here proves that the host code matches this model of the contract, never that the board behaves like it. Each injection describes a failure a test needs to see. None is a fault the head PLC is known to have.
+- It is not a safety function, and it adds none. Nothing in the server, the sidecar or the stop path reads it. Its tests check the mock and the host code against the mock, not the stop path on the machine.
+- It is not a measurement. The timing checks assert a lower bound (a delayed request is not answered early) and never an absolute time.
+
+**What it does not change.**
+
+- `vendor-udp` stays the default, and its frames stay byte-identical. No PowerShell file of the server, the cycle or the launcher changes, and no existing test changes.
+- Nothing is sent to any machine address. The server binds `127.0.0.1` only, and `MockPlc.serve()` refuses every other host, as it did before this step. The Python tests open a socket only to that loopback address.
+- Nothing is written to any PLC, no motion is commanded, nothing is powered, and nothing is run against hardware.
+- No gate passes. `docs/HEAD-PLC-GATE.json` is not touched, and the verdict stays NO-GO.
+- No decision is taken. Decision 15 stays as recorded (option A). Decisions 16 and 17 are not decided, and this step needs neither. Decision 7 of §12 (writing STOP_REQ on a mismatched layout) is not decided either: `wrong_layout` is an instrument for testing the host's refusal and is not a choice about that decision.
+- No journal kind is added, so `docs/JOURNAL.md` is unchanged. `docs/HEAD-PLC.md` and `head-plc/INTERFACE.md` are unchanged, because neither states anything about the mock server or the Python runner.
+- `SafetyResidual::AS_BUILT` (`smt-contract/src/safety_state.rs`) is unchanged.
+
+**Residuals, as they stand after this entry (restated, not softened).** The standing residuals of `docs/HEAD-BACKEND.md` are carried unchanged:
+
+- ⚠ The E-stop is single-channel and needs a person. Nothing stops this machine automatically except software that may itself have failed.
+- ⚠ There is no external device monitoring (EDM) and no guard interlock.
+- ⚠ No controller or drive enforces a travel limit, and Y1/Y2 racking is undetected.
+- ⚠ The vendor boards acknowledge nothing: "sent" means "left this PC".
+- ⚠ The effect of 106r on a Z lift is unproven.
+- ⚠ Nothing models a stop accepted by two of three controllers.
+- ⚠ The head leg of every software stop reaches no device today: the vendor head board burned on 2026-10-29, and the head PLC is not fitted.
+- ⚠ The PLC's Z and R positions are commanded counts, not measurements, and whether a train runs on after an abort is UNKNOWN until T8 and T15. `run_on_ms` lets the host be tested against one answer. It measures nothing.
+- ⚠ The PLC's interlocks are not a safety function.
+- ⚠ Under `plc`, no home sensor confirms a nozzle's top.
+- ⚠ `UnverifiedRotationFeedback` stays active.
+- ⚠ The hold-or-drop decision and the stop and E-stop arrangement for the head remain open owner decisions.
+
+Residuals 9 to 13 of `docs/HEAD-BACKEND.md` are not touched, and none is closed by this entry.
+
+**Not run, not fitted.** Nothing was run against any machine, and nothing was fitted. No PowerShell is installed where this was written, so `scripts/test_head_plc_python.ps1` is checked by reading only and is not claimed to pass; it runs in CI and on the machine PC. The Python tests are run after their code is written, and the result is reported with the step, not claimed here.
+
+**Written with this entry (same branch, same day), in this order.** This entry, then `docs/HEAD-BACKEND.md` (one status line added to §9.1 and one to §9.3, after the existing text, which is not changed). The first commit of the step holds those two documents. The second commit holds the three new files named above and nothing else. No statement is reworded and no `⚠` line is touched.

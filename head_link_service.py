@@ -68,6 +68,11 @@ LOOP_STALE_S = 0.5              # beat condition loop_stale: the link worker's l
 MISSED_POLLS_DOWN = 3           # link_lost_after_missed_polls, when the regmap timing does not give it (section 2.3)
 BEAT_FAIL_DOWN = 3              # consecutive failed HOST_HB writes that take the link down and reconnect it (step S8b)
 STATUS_FRESH_S = 0.3            # a STATUS read is fresh for this long; the server's stale rule is 300 ms (headplc.ps1)
+# plc.abort_hold_ms (step S9b, docs/HEAD-BACKEND.md section 3.4): the server passes it as --abort-hold-ms. Without the argument the
+# sidecar holds the default. The range is the one the server's config reader accepts (headplc.ps1, Read-HeadLinkConfig).
+ABORT_HOLD_DEFAULT_MS = 5000
+ABORT_HOLD_MIN_MS = 1
+ABORT_HOLD_MAX_MS = 60000
 
 EXIT_BYE = 0
 EXIT_PARENT_GONE = 10
@@ -298,9 +303,11 @@ class Sidecar:
     can all call it. The clock is injected, so the tests run on a fake one.
     """
 
-    def __init__(self, mode, parent_pid, clock=time.monotonic):
+    def __init__(self, mode, parent_pid, clock=time.monotonic, abort_hold_ms=ABORT_HOLD_DEFAULT_MS):
         if mode not in MODES:
             raise ValueError("mode %r is not one of %s" % (mode, ", ".join(MODES)))
+        if not (ABORT_HOLD_MIN_MS <= int(abort_hold_ms) <= ABORT_HOLD_MAX_MS):
+            raise ValueError("abort_hold_ms %r is outside %d..%d" % (abort_hold_ms, ABORT_HOLD_MIN_MS, ABORT_HOLD_MAX_MS))
         self.mode = mode
         self.parent_pid = parent_pid
         self._clock = clock
@@ -330,6 +337,7 @@ class Sidecar:
         self.malformed_logged = 0
         self.link = None            # the HeadLink, set when the sidecar is built under main(); None in the S7 tests
         self.epoch_moved_at = None  # when the last STOP_EPOCH advance was observed: the abort hold of section 3.4 (step S9)
+        self.abort_hold_s = int(abort_hold_ms) / 1000.0     # the abort hold of section 3.4, from plc.abort_hold_ms (step S9b)
         self.loop_at = None         # when the link worker last completed a pass (beat condition loop_stale)
         self.last_status = None     # the newest STATUS the link worker read: epoch, stop_latched and the time
         self.stopack = None         # the newest STOPACK: fire, epoch, its receipt order and whether it was used
@@ -619,12 +627,12 @@ class Sidecar:
         return self.lease_at is not None and (now - self.lease_at) < LEASE_TIMEOUT_S
 
     def abort_hold_active(self, now=None):
-        """True inside ABORT_HOLD_S of the last observed STOP_EPOCH advance (section 3.4)."""
+        """True inside the abort hold (abort_hold_s, from plc.abort_hold_ms) of the last observed STOP_EPOCH advance (section 3.4)."""
         moved = self.epoch_moved_at
         if moved is None:
             return False
         now = self._clock() if now is None else now
-        return (now - moved) < ABORT_HOLD_S
+        return (now - moved) < self.abort_hold_s
 
     def beat_conditions(self, now=None):
         """The conditions of section 7.1 that hold the heartbeat. Returns the names of those that fail; an empty list means
@@ -687,7 +695,6 @@ class Sidecar:
 
 
 # ---- REQ: the server's queued writes (section 2.3, section 3.4, step S9) ---------------------------------------
-ABORT_HOLD_S = 5.0              # plc.abort_hold_ms, default 5000 (head-backend.example.json); the sidecar's command line carries no config yet
 Z_AXES = tuple(range(8))        # axis a = n-1: the Z lift of nozzle n
 R_AXES = tuple(range(8, 16))    # axis 8+(n-1): the R rotation of nozzle n
 R8_AXES = (4, 6, 12, 14)        # nozzles 5 and 7: their Z axes (R8) and, by decision 17 option A (pending), their R axes
@@ -858,6 +865,8 @@ def head_link_class(plc_module):
             self._restart_seen = 0
             self._unresolved_key = None
             self._unresolved_mark = None
+            self._restart_classified = False  # the first link-up of this process has been classified (section 2.3, step S9b)
+            self._lost_seq = None           # (seq, op name) of a SEQ this process found written and not consumed: refused for the life of the process
             self._axis_cache = {}           # AXSTAT per axis from the last pass (section 2.3 ST masks, step S9)
             self._cfg_jobs = collections.deque()
             self._cfg_lock = threading.Lock()
@@ -966,6 +975,11 @@ def head_link_class(plc_module):
                 return
             reason = self.open()
             if reason == "":
+                try:
+                    self._classify_first_link()
+                except plc_module.TransportError as exc:
+                    reason = "restart classification: %s" % exc      # fail closed: the link is not up until the read succeeds
+            if reason == "":
                 self._backoff_i = 0
                 self._next_try = None
                 self.hl_missed = 0
@@ -980,6 +994,34 @@ def head_link_class(plc_module):
             self._backoff_i += 1
             self._next_try = now + delay
             self.sidecar.counts["link_retry"] += 1
+
+        def _classify_first_link(self):
+            """Section 2.3 and section 10 step S9b: at the first link-up of this process, read MB_OPCODE through MB_SEQ once and compare
+            MB_SEQ with the ACK_SEQ that open() has just read. Equal: the last SEQ was consumed, and the RESTART line says so with the
+            ACK_STATUS name. One ahead: the SEQ was written and not consumed, so it is reported on UNRESOLVED and refused for the life of
+            this process (a PLC scan may still take it). Any other difference classifies nothing. Runs once; a failed read raises
+            TransportError and the next attempt reads again."""
+            if self._restart_classified:
+                return
+            C, sc = self.C, self.sidecar
+            A = C.A
+            n = A.MB_SEQ - A.MB_OPCODE + 1
+            with self._lock:
+                words = self._main.read_words(A.MB_OPCODE, n)
+                st = self._last
+            if st is None:
+                raise plc_module.TransportError("no status was read at open")
+            op_code, seq = words[0], words[n - 1]
+            if seq == st.ack_seq:
+                names = {code: name for name, code in C.ACKST.items()}
+                sc.emit_ordered("RESTART boot=%d lost=%d lost_outcome=consumed ack=%s" % (
+                    st.boot_count, seq, _value(names.get(st.ack_status, "?"))))
+            elif seq == plc_module.seq_next(st.ack_seq):
+                op_name = C.OP_name.get(op_code, str(op_code))
+                self._lost_seq = (seq, op_name)
+                sc.emit_ordered("UNRESOLVED seq=%d op=%s id=none" % (seq, _value(op_name)))
+                sc.emit_ordered("RESTART boot=%d lost=%d lost_outcome=written_not_consumed" % (st.boot_count, seq))
+            self._restart_classified = True
 
         def _go_down(self, now, state, why):
             """The link is down (or its contract is refused): the sockets are closed, the sidecar's state says so, the queued CFG jobs are
@@ -1129,6 +1171,9 @@ def head_link_class(plc_module):
             bits = _axis_bits(axes)
             if name in ("MOVE_ABS", "MOVE_REL", "SET_COUNT") and bits & R8_MASK:
                 return "r8: nozzles 5 and 7 are parked under plc (axes 4, 6, 12 and 14): nothing is sent"
+            if self._lost_seq is not None:
+                return ("unresolved: SEQ %d (%s) was written by an earlier sidecar and is not confirmed (lost at restart)"
+                        % self._lost_seq)
             if self._unresolved is not None:
                 return "unresolved: SEQ %d (%s) was written and is not confirmed" % (self._unresolved.seq, self._unresolved.name)
             on_bits = name == "VALVE_SET" and args[1] != 0
@@ -1288,7 +1333,10 @@ def parse_args(argv):
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--mode", required=True, choices=MODES)
     parser.add_argument("--log-dir", default=DEFAULT_LOG_DIR)
+    parser.add_argument("--abort-hold-ms", type=int, default=ABORT_HOLD_DEFAULT_MS)
     args = parser.parse_args(argv)
+    if not (ABORT_HOLD_MIN_MS <= args.abort_hold_ms <= ABORT_HOLD_MAX_MS):
+        parser.error("--abort-hold-ms must be from %d to %d" % (ABORT_HOLD_MIN_MS, ABORT_HOLD_MAX_MS))
     problem = check_endpoint(args.host, args.port, args.mode)
     if problem:
         parser.error(problem)
@@ -1482,8 +1530,9 @@ def main(argv=None):
         log.error("plc_link did not load: %s", exc)
         sys.stderr.write("head_link_service: plc_link did not load: %s\n" % exc)
         return EXIT_NO_PLC_LINK
-    sc = Sidecar(args.mode, args.parent_pid, clock=time.monotonic)
+    sc = Sidecar(args.mode, args.parent_pid, clock=time.monotonic, abort_hold_ms=args.abort_hold_ms)
     sc.started_at = started
+    log.info("abort hold %d ms (plc.abort_hold_ms)", args.abort_hold_ms)
     try:
         build_head_link(plc_module, sc, args.host, args.port)
     except Exception as exc:

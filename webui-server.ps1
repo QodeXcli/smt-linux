@@ -6773,6 +6773,9 @@ function Move-NozzleZ([int]$noz, [int]$steps) {
     if (-not $nozzleLetters.ContainsKey($noz) -or $noz -gt $headCfg.nozzle_count) { return "Nozzle $noz is not fitted" }
     if ($steps -eq 0) { return "" }
     if ($machineState.head_needs_reset) { return (Get-HeadRebootedText) }
+    # Step S9b (docs/HEAD-BACKEND.md section 3.3, site 4): under a PLC backend the move is the head PLC's, in Move-NozzleZPlc. The vendor
+    # body below is unchanged, and it runs only under vendor-udp.
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { return (Move-NozzleZPlc $noz $steps) }
     # A nozzle that did not report its home sensor in the last head reset has no known height,
     # exactly like every nozzle before any home: up only, with no top bound to check against.
     $unhomed = [bool]($machineState.z_unhomed -and ($machineState.z_unhomed -contains $noz))
@@ -6835,6 +6838,147 @@ function Move-NozzleZ([int]$noz, [int]$steps) {
     # board reports no height).
     if ($zSent -and $steps -gt 0) { Add-JournalCount ("nozzle:" + $noz) "z_down_cmd" }
     return ""
+}
+
+# ---- Step S9b: the head PLC's Z move (site 4), its R move (site 6) and the two ticks (docs/HEAD-BACKEND.md sections 2.3, 3.3, 4.1) -------
+# Under plc-sim and plc-bench only. Each body sits inside the backend test, so under vendor-udp nothing here runs. A Z move is a typed op
+# for Submit-HeadPlcOp: MOVE_ABS to the PLC count of a known Z, a bounded MOVE_REL up on an unknown one, and a Z down is refused with
+# gantry_token until step S10. The vendor record's height is written before the submit, at the deeper of the old and the target height
+# (section 3.3, row 4). A refused submit leaves that belief until the next readback. Nothing is sent to any machine address.
+# ⚠ Residuals, S9b: R by step count is unmeasured (17.778 steps per degree is the vendor's assumption, and the rig records -17.81, signed);
+# the Z and R beliefs on the PLC are beliefs, corrected only at a count readback; suspect nozzles (section 4.5) and the CAPS speed clamp
+# (section 3.2) are not applied, and the PLC's own limits (CFG_Z_LIMIT_LO and HI) are the only soft bound below and above the host's;
+# a written-not-consumed SEQ stays refused for the life of the process. The host refusals here are not a safety function. The standing
+# residuals hold: the E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock;
+# racking (Y1 against Y2) is undetected.
+
+# Move one nozzle's Z under the head PLC (site 4). Returns "" when the op was submitted, else the reason. The code of a refusal is kept
+# in $script:headPlcLastCode. Only the stop gate (Get-StopRefusal), the link (Get-HeadBoardProblem) and the ARM belief are asked here; the
+# vendor's gantry and feeder gate (Get-NozzleZDownRefusal) reads the ZMC, which is not in the path under the PLC.
+function Move-NozzleZPlc([int]$noz, [int]$steps) {
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+        try {
+            $script:headPlcLastCode = ''
+            if (([string]$script:headBackend -cne 'plc-sim') -and ([string]$script:headBackend -cne 'plc-bench')) {
+                $script:headPlcLastCode = 'head_backend_refused'
+                return ('head_backend_refused: head PLC is not wired under ' + [string]$script:headBackend + ' (plc-sim and plc-bench only). Nothing was sent.')
+            }
+            $hl = $script:headLink
+            if (($null -eq $hl) -or ($null -eq $hl.st)) {
+                $script:headPlcLastCode = 'head_plc_link_down'
+                return 'Head board command not delivered: head_plc_link_down: no status has been read from the head PLC. Nothing was sent.'
+            }
+            if (-not [bool]$machineState.armed) {
+                $script:headPlcLastCode = 'head_plc_not_armed'
+                return 'Machine is DISARMED - arm first. Nothing was sent.'
+            }
+            $sr = Get-StopRefusal
+            if ($null -ne $sr) { $script:headPlcLastCode = [string]$sr.code; return [string]$sr.text }
+            $why = Get-HeadBoardProblem
+            if ($why) { $script:headPlcLastCode = 'head_plc_link_down'; return ('Head board command not delivered: ' + [string]$why + '.') }
+            $plcPpm = Get-HeadPropertyValue $script:headPlcCfg 'z_pulses_per_mm'
+            $mot = Get-HeadPropertyValue $script:headPlcCfg 'motion'
+            $zSpeed = Get-HeadPropertyValue $mot 'z_speed'
+            $zAccel = Get-HeadPropertyValue $mot 'z_accel'
+            $unk = Get-HeadPropertyValue $script:headPlcCfg 'z_unknown_raise_max_mm'
+            $curHost = [long]$machineState.z_heights["z_$noz"]
+            $op = New-HeadPlcZMoveOp $noz ([long]$steps) $curHost $headCfg.z_pulses_per_mm $plcPpm $hl.st.fields $hl.tickets $zSpeed $zAccel $unk
+            if (-not [bool]$op.ok) { $script:headPlcLastCode = [string]$op.code; return [string]$op.why }
+            # The vendor record before the submit: the deeper of the old and the target height (section 3.3, row 4), with the busy window.
+            $newHost = $curHost
+            if ($null -ne $op.hostTarget) { $newHost = [Math]::Max($curHost, [long]$op.hostTarget) }
+            Reset-GantryTravelIfClear ([double](Get-MonoMs))
+            $machineState.z_heights["z_$noz"] = $newHost
+            Set-NozzleZBelief $noz $steps $curHost ([bool]$op.known) $newHost $true
+            $r = Submit-HeadPlcOp $op
+            if (-not [bool]$r.ok) {
+                $script:headPlcLastCode = [string]$r.code
+                return ('Head PLC refused the Z move (' + [string]$r.code + '): ' + [string]$r.why + '.')
+            }
+            return ""
+        } catch {
+            $script:headPlcLastCode = 'head_plc_threw'
+            return ('the head PLC call threw: ' + $_.Exception.Message)
+        }
+    }
+    return 'head_backend_refused: the head PLC branch ran under the vendor backend. Nothing was sent.'
+}
+
+# Step S9b (site 6): one R rotation under the head PLC, as Move-NozzleR answers it (@{ refusal; cmd; letter }). The R state moves only when the
+# op was submitted, as the vendor path moves it only when its frame left. The R scale and the 17.778 are unmeasured (see the block above).
+function Move-NozzleRPlc([int]$noz, [int]$steps, [string]$mode = 'step', [double]$deg = 0.0) {
+    $letter = ""
+    if ($nozzleLetters.ContainsKey($noz)) { $letter = $nozzleLetters[$noz].ToLower() }
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+        try {
+            if (([string]$script:headBackend -cne 'plc-sim') -and ([string]$script:headBackend -cne 'plc-bench')) {
+                return @{ refusal = (New-ActuatorRefusal ('head_backend_refused: head PLC is not wired under ' + [string]$script:headBackend + ' (plc-sim and plc-bench only). Nothing was sent.') "head_backend_refused"); cmd = ""; letter = $letter }
+            }
+            $hl = $script:headLink
+            if (($null -eq $hl) -or ($null -eq $hl.st)) {
+                return @{ refusal = (New-ActuatorRefusal "Head board command not delivered: head_plc_link_down: no status has been read from the head PLC. Nothing was sent." "head_plc_link_down"); cmd = ""; letter = $letter }
+            }
+            if (-not [bool]$machineState.armed) {
+                return @{ refusal = (New-ActuatorRefusal "Machine is DISARMED - arm first. Nothing was sent." "head_plc_not_armed"); cmd = ""; letter = $letter }
+            }
+            $sr = Get-StopRefusal
+            if ($null -ne $sr) { return @{ refusal = $sr; cmd = ""; letter = $letter } }
+            $why = Get-HeadBoardProblem
+            if ($why) { return @{ refusal = (New-ActuatorRefusal ('Head board command not delivered: ' + [string]$why + '.') "head_plc_link_down"); cmd = ""; letter = $letter } }
+            $rppd = Get-HeadPropertyValue $script:headPlcCfg 'r_pulses_per_deg'
+            $mot = Get-HeadPropertyValue $script:headPlcCfg 'motion'
+            $op = New-HeadPlcRMoveOp $noz ([long]$steps) $rppd (Get-HeadPropertyValue $mot 'r_speed') (Get-HeadPropertyValue $mot 'r_accel')
+            if (-not [bool]$op.ok) { return @{ refusal = (New-ActuatorRefusal ([string]$op.why) ([string]$op.code)); cmd = ""; letter = $letter } }
+            $r = Submit-HeadPlcOp $op
+            if (-not [bool]$r.ok) {
+                return @{ refusal = (New-ActuatorRefusal ('Head PLC refused the R move (' + [string]$r.code + '): ' + [string]$r.why + '.') ([string]$r.code)); cmd = ""; letter = $letter }
+            }
+            if ($mode -eq 'absolute') {
+                $machineState.rotations["r_$noz"] = [Math]::Round($deg, 1)
+            } else {
+                $machineState.rotations["r_$noz"] = [double]($machineState.rotations["r_$noz"]) + ($steps / $script:HeadPlcRStepsPerDeg)
+            }
+            $machineState.r_steps["r_$noz"] = [int]$machineState.r_steps["r_$noz"] + $steps
+            return @{ refusal = $null; cmd = ("head PLC MOVE_REL ticket " + [string]$r.ticket); letter = $letter }
+        } catch {
+            return @{ refusal = (New-ActuatorRefusal ('the head PLC call threw: ' + $_.Exception.Message) "head_plc_threw"); cmd = ""; letter = $letter }
+        }
+    }
+    return @{ refusal = (New-ActuatorRefusal "head_backend_refused: the head PLC branch ran under the vendor backend. Nothing was sent." "head_backend_refused"); cmd = ""; letter = $letter }
+}
+
+# Step S9b (section 4.1): the Z heights of the vendor record, read back from the ST count for each nozzle whose COUNT_VALID is set and that has
+# no move pending on its axis. Under plc-sim and plc-bench only, and only while the link is up with a fresh status. The tick calls it.
+function Sync-HeadPlcZHeights {
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        try {
+            $hl = $script:headLink
+            if (($null -eq $hl) -or ($null -eq $hl.st)) { return }
+            if ([string](Get-HeadPlcProblem ([double](Get-MonoMs))) -ne '') { return }
+            $plcPpm = Get-HeadPropertyValue $script:headPlcCfg 'z_pulses_per_mm'
+            $plan = Get-HeadPlcZSyncPlan $hl.tickets $hl.st.fields $headCfg.z_pulses_per_mm $plcPpm
+            foreach ($row in @($plan)) {
+                $n = [int]$row.nozzle
+                if (($n -le [int]$headCfg.nozzle_count) -and [bool]$row.set) { $machineState.z_heights["z_$n"] = [long]$row.steps }
+            }
+        } catch { }
+    }
+}
+
+# Step S9b (section 2.3): the tickets that a RESTART line with lost= takes to LOST, applied once, each with one head.plc_ticket row (section 8.4).
+# Under plc-sim and plc-bench only. The tick calls it, after the link's pass.
+function Apply-HeadPlcRestartLoss {
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        try {
+            $hl = $script:headLink
+            if (($null -eq $hl) -or ($null -eq $hl.restart)) { return }
+            $rows = @(Set-HeadPlcRestartLoss $hl.restart $hl.tickets)
+            foreach ($row in $rows) {
+                $msg = 'head PLC ticket ' + [string]$row.ticket + ' LOST at a sidecar restart: ' + [string]$row.outcome + ' (result ' + [string]$row.result + ')'
+                Write-Journal "head.plc_ticket" $msg $row ""
+            }
+        } catch { }
+    }
 }
 
 # ---- Production-cycle plan step 13: measuring Z timing (/api/head/z-timing) --------------------------------
@@ -7493,6 +7637,9 @@ function Move-NozzleR([int]$noz, [int]$steps, [string]$mode = 'step', [double]$d
     if (-not $nozzleLetters.ContainsKey($noz)) { return @{ refusal = (New-ActuatorRefusal "Nozzle $noz is not fitted"); cmd = ""; letter = "" } }
     $letter = $nozzleLetters[$noz].ToLower()
     if ($mode -eq 'absolute' -and $steps -eq 0) { return @{ refusal = $null; cmd = ""; letter = $letter } }
+    # Step S9b (docs/HEAD-BACKEND.md section 3.3, site 6): under a PLC backend the rotation is the head PLC's, in Move-NozzleRPlc. The vendor
+    # body below is unchanged, and it runs only under vendor-udp.
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { return (Move-NozzleRPlc $noz $steps $mode $deg) }
     # A rotation is a motion, so the STOP gate is checked here as well as by its routes (Get-NozzleRGate): a STOP pending or a
     # halted machine sends no R frame and changes no R state.
     $stopRefusal = Get-StopRefusal
@@ -9187,6 +9334,10 @@ function Update-HeadPlcLink {
         try { [void](Update-HeadPlcDone $script:headLink.tickets $script:headLink.st.fields) } catch { }
         if ($null -ne ${function:Sync-HeadPlcValveBelief}) { Sync-HeadPlcValveBelief }
     }
+    # Step S9b: the RESTART line's tickets (applied once, each journalled), then the Z heights read back from the ST count (after the DONE sweep,
+    # so a move that has just reached DONE is read back at once). Both sit behind the backend test in their own functions.
+    if ($null -ne ${function:Apply-HeadPlcRestartLoss}) { Apply-HeadPlcRestartLoss }
+    if ($null -ne ${function:Sync-HeadPlcZHeights}) { Sync-HeadPlcZHeights }
 }
 
 # One pass of the head PLC link on the main thread (section 7.1, step S7b). It runs once per pass of the main loop, after the tick, and never

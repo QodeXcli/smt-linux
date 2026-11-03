@@ -145,7 +145,7 @@ Check ($jPat -eq '*\journal_service.py*' -and ('"C:\SMT-Studio\journal_service.p
 # (the interpreter with -I, then the quoted script path, then the arguments of Get-HeadLinkArguments) must match, and a test run of
 # scripts\test_head_link_service.py from this folder must not. The pattern is taken from the source, as the journal's is.
 $hPat = $(if ($src -match '\$cl -like "([^"]*head_link_service\.py\*)"') { [string]$Matches[1] } else { "" })
-$hLine = '"C:\Python314\python.exe" -I "C:\SMT-Studio\head_link_service.py" --parent-pid 4242 --host 192.168.3.10 --port 502 --mode plc-bench'
+$hLine = '"C:\Python314\python.exe" -I "C:\SMT-Studio\head_link_service.py" --parent-pid 4242 --host 192.168.3.10 --port 502 --mode plc-bench --abort-hold-ms 5000'
 $hOk = ($hPat -eq '*\head_link_service.py*') -and ($hLine -like $hPat) -and -not ('"C:\Python314\python.exe" -I "C:\SMT-Studio\scripts\test_head_link_service.py"' -like $hPat)
 $hBranch = $src.Contains('elseif ($cl -like "*\head_link_service.py*") { $what = "head_link" }')
 $hPinned = ($hOk -and $hBranch)

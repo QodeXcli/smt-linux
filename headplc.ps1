@@ -1646,12 +1646,210 @@ function Submit-HeadPlcOp($op = $null) {
                 $t.kind = 'move'
                 $t.axes = @($conv.axes)
                 $t.targets = @($conv.targets)
+                # Step S9b: the op's name, and for an absolute Z move the host height it goes to (the next move on that axis starts from it).
+                $t.op = [string]$op.op
+                if (($op -is [hashtable]) -and ($null -ne $op['hostTarget'])) { $t.hostTarget = [long]$op['hostTarget'] }
             }
         }
     }
     $code = 'submitted'
     if (-not $r.ok) { $code = 'head_plc_refused' }
     return @{ ok = [bool]$r.ok; code = $code; why = [string]$r.why; ticket = [long]$r.ticket; state = [string]$r.state }
+}
+
+# ---- Step S9b (docs/HEAD-BACKEND.md sections 2.3, 3.2, 3.3 sites 4 and 6, 4.1; docs/SAFETY-RESIDUALS.md, step S9b) ----------------
+# Pure functions, except that the call sites in webui-server.ps1 do the I/O. The Z and R builders return an op for Submit-HeadPlcOp, or
+# a refusal (ok = false, code, why). Windows PowerShell 5.1 and pwsh 7 both run this: no ternary, no null-conditional, no && or ||.
+
+# The vendor's steps per degree of R (its rotate-deg route, 6400 steps per 360 degrees). An ASSUMPTION carried over from webui-server.ps1:
+# it is not measured on this machine (the S9b residuals), and scripts/test_camera_v2.py records the rig's own figure as -17.81 steps per degree.
+$script:HeadPlcRStepsPerDeg = 17.778
+
+# The Z counts of the ST line (z=c0:...:c7, axes 0 to 7, signed), as eight whole numbers, or $null when the field is not eight of them.
+function Get-HeadPlcZCounts($fields) {
+    $parts = @(([string]$fields['z']) -split ':')
+    if ($parts.Count -ne 8) { return $null }
+    $out = @()
+    foreach ($p in $parts) {
+        if (-not [regex]::IsMatch([string]$p, '^-?[0-9]{1,18}$')) { return $null }
+        $out += [long]$p
+    }
+    return $out
+}
+
+# Whether the ST line says that the count of an axis is valid: bit a of the cv mask.
+function Test-HeadPlcCountValid($fields, [int]$axis) {
+    $cv = Get-HeadPlcNumField $fields 'cv'
+    if ($cv -lt 0) { return $false }
+    return ((($cv -shr $axis) -band 1) -eq 1)
+}
+
+# Whether a move ticket that is not yet DONE sits on an axis: SUBMITTED, QUEUED, WRITING or ACKED, the states the beliefs read.
+function Test-HeadPlcAxisPending($tickets, [int]$axis) {
+    if ($null -eq $tickets) { return $false }
+    foreach ($key in @($tickets.Keys)) {
+        $t = $tickets[$key]
+        if ([string]$t.kind -cne 'move') { continue }
+        if (@('SUBMITTED', 'QUEUED', 'WRITING', 'ACKED') -cnotcontains [string]$t.state) { continue }
+        if (@($t.axes) -contains $axis) { return $true }
+    }
+    return $false
+}
+
+# The host height (steps, positive down) that the newest pending absolute Z move on an axis goes to, or $null when none is pending. The next
+# move starts from it, so two up moves in flight do not both start from the same height (the vendor record holds the deeper height meanwhile).
+function Get-HeadPlcPendingZHostTarget($tickets, [int]$axis) {
+    if ($null -eq $tickets) { return $null }
+    $bestId = [long]-1
+    $best = $null
+    foreach ($key in @($tickets.Keys)) {
+        $t = $tickets[$key]
+        if ([string]$t.kind -cne 'move') { continue }
+        if ([string]$t.op -cne 'MOVE_ABS') { continue }
+        if (@('SUBMITTED', 'QUEUED', 'WRITING', 'ACKED') -cnotcontains [string]$t.state) { continue }
+        if ($null -eq $t.hostTarget) { continue }
+        if (-not (@($t.axes) -contains $axis)) { continue }
+        if ([long]$t.id -gt $bestId) { $bestId = [long]$t.id; $best = [long]$t.hostTarget }
+    }
+    return $best
+}
+
+# The Z move op (site 4, section 3.2 and 3.3). steps is in the host scale, positive down; curHost is the vendor record's height (host steps).
+# A known Z (COUNT_VALID set) gets MOVE_ABS to the PLC count of the target height, with DELTA = target less the believed count. An unknown Z
+# (COUNT_VALID clear) gets a bounded MOVE_REL up, at most unknownRaiseMaxMm; a down move on it is refused. A down move on a known Z is refused
+# with gantry_token until step S10 adds the gantry token. Nozzles 5 and 7 are refused (decision 17, option A, pending). Nothing is sent here.
+# Returns the op (ok = true, with op, axes, targets, speeds, accels, deltas, hostTarget, known) or a refusal.
+function New-HeadPlcZMoveOp([int]$noz, [long]$steps, [long]$curHost, $hostPpm, $plcPpm, $fields, $tickets, $zSpeed, $zAccel, $unknownRaiseMaxMm) {
+    if (($noz -lt 1) -or ($noz -gt 8)) { return (New-HeadPlcRefusal 'nozzle_not_on_plc' ('nozzle ' + [string]$noz + ' is not on the head PLC. Nothing was sent.')) }
+    if (Test-HeadPlcNozzleParked $noz) { return (New-HeadPlcRefusal 'nozzle_r8_parked' ('Nozzle ' + [string]$noz + ' is parked (decision 17, option A, pending): its Z does not move under the head PLC. Nothing was sent.')) }
+    if ($steps -eq 0) { return (New-HeadPlcRefusal 'head_plc_bad_op' 'a zero Z move is not sent') }
+    if (($null -eq $hostPpm) -or ($null -eq $plcPpm) -or ([double]$hostPpm -le 0) -or ([double]$plcPpm -le 0)) {
+        return (New-HeadPlcRefusal 'head_scale_unset' 'Head PLC scale not set (plc.z_pulses_per_mm); no motion is sent. Set it in head-backend.json and restart.')
+    }
+    if (($null -eq $zSpeed) -or ($null -eq $zAccel)) { return (New-HeadPlcRefusal 'head_plc_window' 'plc.motion has no z_speed or z_accel. Nothing was sent.') }
+    $axis = $noz - 1
+    $counts = Get-HeadPlcZCounts $fields
+    $known = (($null -ne $counts) -and (Test-HeadPlcCountValid $fields $axis))
+    $mm = [double]$steps / [double]$hostPpm
+    if (-not $known) {
+        $cap = 2.0
+        if ($null -ne $unknownRaiseMaxMm) { $cap = [double]$unknownRaiseMaxMm }
+        if ($steps -gt 0) { return (New-HeadPlcRefusal 'z_unknown_raise_cap' ('Nozzle ' + [string]$noz + ' height is unknown: only up moves are allowed, at most ' + [string]$cap + ' mm each. Nothing was sent.')) }
+        if ((-$mm) -gt $cap) { return (New-HeadPlcRefusal 'z_unknown_raise_cap' ('Nozzle ' + [string]$noz + ' height is unknown: only up moves are allowed, at most ' + [string]$cap + ' mm each. Nothing was sent.')) }
+        $delta = [long](ConvertTo-HeadPlcCount $mm $plcPpm)
+        $win = Test-HeadPlcWindow ([long]$zSpeed) ([long]$zAccel) $delta
+        if ($win -cne '') { return (New-HeadPlcRefusal 'head_plc_window' ('nozzle ' + [string]$noz + ': ' + $win + '. Nothing was sent.')) }
+        return @{ ok = $true; code = ''; why = ''; body = ''; op = 'MOVE_REL'; axes = @($axis); targets = @($delta); speeds = @([long]$zSpeed); accels = @([long]$zAccel); deltas = @($delta); hostTarget = $null; known = $false }
+    }
+    if ($steps -gt 0) { return (New-HeadPlcRefusal 'gantry_token' 'Z down waits for the gantry token, which step S10 adds: under the head PLC a Z down is refused until then. Nothing was sent.') }
+    $base = Get-HeadPlcPendingZHostTarget $tickets $axis
+    if ($null -eq $base) { $base = $curHost }
+    $targetHost = [long]$base + $steps
+    $targetCount = [long](ConvertTo-HeadPlcCount ([double]$targetHost / [double]$hostPpm) $plcPpm)
+    $believed = Get-HeadPlcBelievedZCount $tickets $noz $true ([long]$counts[$axis])
+    $delta = [long]$targetCount - [long]$believed
+    $win = Test-HeadPlcWindow ([long]$zSpeed) ([long]$zAccel) $delta
+    if ($win -cne '') { return (New-HeadPlcRefusal 'head_plc_window' ('nozzle ' + [string]$noz + ': ' + $win + '. Nothing was sent.')) }
+    return @{ ok = $true; code = ''; why = ''; body = ''; op = 'MOVE_ABS'; axes = @($axis); targets = @($targetCount); speeds = @([long]$zSpeed); accels = @([long]$zAccel); deltas = @($delta); hostTarget = [long]$targetHost; known = $true }
+}
+
+# The R move op (site 6, section 3.3): MOVE_REL on axis 8+(n-1), with pulses = round(steps / 17.778 x plc.r_pulses_per_deg), AwayFromZero.
+# The 17.778 is an assumption (see above). Nozzles 5 and 7 are refused (decision 17, option A, pending). Nothing is sent here.
+function New-HeadPlcRMoveOp([int]$noz, [long]$steps, $plcRppd, $rSpeed, $rAccel) {
+    if (($noz -lt 1) -or ($noz -gt 8)) { return (New-HeadPlcRefusal 'nozzle_not_on_plc' ('nozzle ' + [string]$noz + ' is not on the head PLC. Nothing was sent.')) }
+    if (Test-HeadPlcNozzleParked $noz) { return (New-HeadPlcRefusal 'nozzle_r8_parked' ('Nozzle ' + [string]$noz + ' is parked (decision 17, option A, pending): its R does not turn under the head PLC. Nothing was sent.')) }
+    if ($steps -eq 0) { return (New-HeadPlcRefusal 'head_plc_bad_op' 'a zero R move is not sent') }
+    if (($null -eq $plcRppd) -or ([double]$plcRppd -le 0)) {
+        return (New-HeadPlcRefusal 'head_scale_unset' 'Head PLC scale not set (plc.r_pulses_per_deg); no motion is sent. Set it in head-backend.json and restart.')
+    }
+    if (($null -eq $rSpeed) -or ($null -eq $rAccel)) { return (New-HeadPlcRefusal 'head_plc_window' 'plc.motion has no r_speed or r_accel. Nothing was sent.') }
+    $deg = [double]$steps / $script:HeadPlcRStepsPerDeg
+    $pulses = [long][Math]::Round($deg * [double]$plcRppd, [MidpointRounding]::AwayFromZero)
+    if ($pulses -eq 0) { return (New-HeadPlcRefusal 'head_plc_bad_op' 'the R move is under one pulse. Nothing was sent.') }
+    $axis = 8 + $noz - 1
+    $win = Test-HeadPlcWindow ([long]$rSpeed) ([long]$rAccel) $pulses
+    if ($win -cne '') { return (New-HeadPlcRefusal 'head_plc_window' ('nozzle ' + [string]$noz + ' R: ' + $win + '. Nothing was sent.')) }
+    return @{ ok = $true; code = ''; why = ''; body = ''; op = 'MOVE_REL'; axes = @($axis); targets = @($pulses); speeds = @([long]$rSpeed); accels = @([long]$rAccel); deltas = @($pulses); hostTarget = $null; known = $true }
+}
+
+# The Z readback plan (section 4.1): for each nozzle 1 to 8, the host height that the ST count gives, when COUNT_VALID is set and no move is
+# pending on its axis. Pure: one row per nozzle, with set false where nothing is to be written. A null scale gives set false.
+function Get-HeadPlcZSyncPlan($tickets, $fields, $hostPpm, $plcPpm) {
+    $rows = @()
+    $counts = Get-HeadPlcZCounts $fields
+    for ($n = 1; $n -le 8; $n++) {
+        $axis = $n - 1
+        $row = @{ nozzle = $n; set = $false; steps = [long]0 }
+        if (($null -ne $counts) -and (Test-HeadPlcCountValid $fields $axis) -and (-not (Test-HeadPlcAxisPending $tickets $axis))) {
+            $h = ConvertFrom-HeadPlcCount ([long]$counts[$axis]) $hostPpm $plcPpm
+            if ($null -ne $h) { $row.set = $true; $row.steps = [long]$h }
+        }
+        $rows += $row
+    }
+    return $rows
+}
+
+# The restart plan (section 2.3, step S9b). Pure: it reads the RESTART line's fields and the ticket table and changes nothing. A line with no
+# lost= is a PLC reboot seen while running, and takes nothing. consumed: the ACKED tickets whose SEQ is at or below lost (serial compare), each
+# with the ACK status name as its result when its SEQ is lost, and unknown otherwise. written_not_consumed: the one WRITING ticket (the link keeps
+# one command in flight), when there is exactly one; its result is unknown, since the PLC may have run it. Returns @{ kind; lost; takes; why }
+# with takes = @( @{ id; outcome; result } ) in id order.
+function Get-HeadPlcRestartPlan($fields, $tickets) {
+    $plan = @{ kind = 'none'; lost = [long]-1; takes = @(); why = '' }
+    $lost = Get-HeadPlcNumField $fields 'lost'
+    if ($lost -lt 0) { $plan.why = 'the RESTART line has no SEQ'; return $plan }
+    $plan.lost = $lost
+    if ($null -eq $tickets) { $plan.why = 'no ticket table'; return $plan }
+    $outcome = [string]$fields['lost_outcome']
+    $ack = [string]$fields['ack']
+    if ($ack -eq '') { $ack = 'unknown' }
+    $ids = @()
+    foreach ($key in @($tickets.Keys)) { $ids += [long]$key }
+    $ids = @($ids | Sort-Object)
+    $takes = @()
+    if ($outcome -ceq 'consumed') {
+        $plan.kind = 'consumed'
+        foreach ($id in $ids) {
+            $t = $tickets[[string]$id]
+            if ([string]$t.state -cne 'ACKED') { continue }
+            $seq = [long]$t.seq
+            if ($seq -lt 0) { continue }
+            if (-not (Test-HeadPlcSeqReached $seq $lost)) { continue }
+            $result = 'unknown'
+            if ($seq -eq $lost) { $result = $ack }
+            $takes += @{ id = $id; outcome = 'lost: consumed'; result = $result }
+        }
+    } elseif ($outcome -ceq 'written_not_consumed') {
+        $plan.kind = 'written_not_consumed'
+        $writing = @()
+        foreach ($id in $ids) { if ([string]$tickets[[string]$id].state -ceq 'WRITING') { $writing += $id } }
+        if ($writing.Count -eq 1) { $takes += @{ id = $writing[0]; outcome = 'lost: written_not_consumed'; result = 'unknown' } }
+        else { $plan.why = ('WRITING tickets: ' + [string]$writing.Count + ' (exactly one is taken)') }
+    } else {
+        $plan.why = 'lost_outcome is neither consumed nor written_not_consumed'
+        return $plan
+    }
+    $plan.takes = $takes
+    return $plan
+}
+
+# Applies the restart plan once (step S9b). Each taken ticket moves to LOST with why sidecar_restart and carries its outcome and result. The
+# RESTART line is marked handled, so the next tick does not apply it again. Returns one row per ticket taken, for the tick to journal.
+function Set-HeadPlcRestartLoss($restart, $tickets) {
+    $rows = @()
+    if (($null -eq $restart) -or ($null -eq $tickets)) { return $rows }
+    if ([bool]$restart.handled) { return $rows }
+    $restart.handled = $true
+    $plan = Get-HeadPlcRestartPlan $restart.fields $tickets
+    foreach ($take in @($plan.takes)) {
+        $t = $tickets[[string]$take.id]
+        if ($null -eq $t) { continue }
+        if (-not (Set-HeadPlcTicketState $t 'LOST' 'sidecar_restart')) { continue }
+        $t.outcome = [string]$take.outcome
+        $t.result = [string]$take.result
+        $rows += @{ ticket = [long]$take.id; kind = [string]$t.kind; seq = [long]$t.seq; state = 'LOST'; why = 'sidecar_restart'; outcome = [string]$take.outcome; result = [string]$take.result; lost = [long]$plan.lost; restart = [string]$plan.kind }
+    }
+    return $rows
 }
 
 # The text Invoke-Arm sets when the backend is not vendor-udp. It refuses before any halt is released, so the feeders and the
@@ -1867,11 +2065,11 @@ function ConvertTo-HeadLinkArgText([string]$a) {
 
 # The argument text the server starts the sidecar with (section 2.2): -I, the absolute quoted script path, the server's pid, the PLC's host
 # and port, and the mode. The path is written with a backslash, as the launcher's Stop-Ours matches \head_link_service.py.
-function Get-HeadLinkArguments([string]$root, [int]$parentPid, [string]$plcHost, [int]$plcPort, [string]$mode) {
+function Get-HeadLinkArguments([string]$root, [int]$parentPid, [string]$plcHost, [int]$plcPort, [string]$mode, [int]$abortHoldMs) {
     $scriptPath = $root.TrimEnd('\', '/') + '\head_link_service.py'
     $inv = [System.Globalization.CultureInfo]::InvariantCulture
     return ('-I ' + (ConvertTo-HeadLinkArgText $scriptPath) + ' --parent-pid ' + $parentPid.ToString($inv) + ' --host ' + $plcHost +
-        ' --port ' + $plcPort.ToString($inv) + ' --mode ' + $mode)
+        ' --port ' + $plcPort.ToString($inv) + ' --mode ' + $mode + ' --abort-hold-ms ' + $abortHoldMs.ToString($inv))
 }
 
 # The READY line (section 2.2, step 1), `HL1 READY port=<tcp> nudge=<udp>`, which is the sidecar's only stdout line. The parse is strict: the
@@ -2085,7 +2283,7 @@ function Test-HeadLinkPython([string]$python) {
 # The settings of the start, from head-backend.json: the PLC's address and port (checked by Read-HeadPlcStopEndpoint), the mode (the backend
 # the server resolved, which must be plc-sim or plc-bench) and link.python. Nothing is sent. Returns @{ ok; python; host; port; mode; why }.
 function Read-HeadLinkConfig([string]$hbPath) {
-    $bad = @{ ok = $false; python = ''; host = ''; port = 0; mode = ''; why = '' }
+    $bad = @{ ok = $false; python = ''; host = ''; port = 0; mode = ''; abort_hold_ms = 0; why = '' }
     if (($script:headBackend -cne 'plc-sim') -and ($script:headBackend -cne 'plc-bench')) {
         $bad.why = 'the head backend is ' + [string]$script:headBackend + ', so no sidecar is started'
         return $bad
@@ -2093,16 +2291,34 @@ function Read-HeadLinkConfig([string]$hbPath) {
     $ep = Read-HeadPlcStopEndpoint $hbPath
     if (-not $ep.ok) { $bad.why = [string]$ep.why; return $bad }
     $python = ''
+    $plcBlock = $null
     try {
         $utf8 = New-Object System.Text.UTF8Encoding($false, $true)
         $hb = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($hbPath, $utf8))
         $python = [string](Get-HeadPropertyValue (Get-HeadPropertyValue $hb 'link') 'python')
+        $plcBlock = Get-HeadPropertyValue $hb 'plc'
     } catch {
         $bad.why = 'head-backend.json could not be read for the sidecar: ' + $_.Exception.Message
         return $bad
     }
     if (-not (Test-HeadLinkPython $python)) { $bad.why = 'link.python is not an absolute path'; return $bad }
-    return @{ ok = $true; python = $python; host = [string]$ep.host; port = [int]$ep.port; mode = [string]$script:headBackend; why = 'link.python and the PLC endpoint are read' }
+    # Step S9b (docs/HEAD-BACKEND.md section 3.5): plc.abort_hold_ms. Absent gives the default, 5000 ms. Present must be a JSON whole number
+    # from 1 to 60000; a null, a string, a fraction or a boolean is refused, and the sidecar is not started (fail closed).
+    $abortHoldMs = 5000
+    $hasAbortHold = $false
+    if ($plcBlock -is [System.Management.Automation.PSCustomObject]) {
+        foreach ($pp in $plcBlock.PSObject.Properties) { if ($pp.Name -ceq 'abort_hold_ms') { $hasAbortHold = $true } }
+    }
+    if ($hasAbortHold) {
+        $raw = Get-HeadPropertyValue $plcBlock 'abort_hold_ms'
+        $isWhole = (($raw -is [int]) -or ($raw -is [long]))
+        if ((-not $isWhole) -or ($raw -lt 1) -or ($raw -gt 60000)) {
+            $bad.why = 'plc.abort_hold_ms must be a whole number of milliseconds from 1 to 60000 in head-backend.json, so no sidecar is started'
+            return $bad
+        }
+        $abortHoldMs = [int]$raw
+    }
+    return @{ ok = $true; python = $python; host = [string]$ep.host; port = [int]$ep.port; mode = [string]$script:headBackend; abort_hold_ms = $abortHoldMs; why = 'link.python, the PLC endpoint and plc.abort_hold_ms are read' }
 }
 
 # Ends a process that is still running, and disposes it. Never throws.
@@ -2126,7 +2342,7 @@ function Start-HeadLinkProcess([string]$root, $cfg) {
         return $bad
     }
     $token = New-HeadLinkToken
-    $cmdArgs = Get-HeadLinkArguments $root $PID ([string]$cfg.host) ([int]$cfg.port) ([string]$cfg.mode)
+    $cmdArgs = Get-HeadLinkArguments $root $PID ([string]$cfg.host) ([int]$cfg.port) ([string]$cfg.mode) ([int]$cfg.abort_hold_ms)
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = [string]$cfg.python
     $psi.Arguments = $cmdArgs
@@ -2461,7 +2677,10 @@ function Set-HeadPlcLinkLine($hl, [string]$line, [double]$nowMs) {
         return 'UNRESOLVED'
     }
     if ($verb -ceq 'RESTART') {
-        $hl.restart = @{ fields = $f; atMs = $nowMs }
+        # Step S9b: a RESTART line with lost= is the first-link classification and is kept until the tick applies it. A later line with no lost=
+        # (a PLC reboot seen while running) does not replace one that is still waiting, so the classification is not lost in the same pass.
+        $waiting = (($null -ne $hl.restart) -and (-not [bool]$hl.restart.handled))
+        if ((-not $waiting) -or $f.ContainsKey('lost')) { $hl.restart = @{ fields = $f; atMs = $nowMs; handled = $false } }
         return 'RESTART'
     }
     $hl.unhandled = [long]$hl.unhandled + 1

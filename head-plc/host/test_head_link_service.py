@@ -10,10 +10,12 @@ sockets and the stdlib only. They say nothing about a PLC, a board, or the machi
 Run from the repository root:  python3 -I -m unittest discover -s head-plc/host -p 'test_head_*.py' -v
 scripts/test_head_plc_python.ps1 runs that command and fails on a skipped test and on zero tests. No test here is skipped.
 """
+import contextlib
 import copy
 import hmac
 import importlib
 import importlib.util
+import io
 import logging
 import os
 import socket
@@ -522,9 +524,11 @@ class SidecarProcessTests(unittest.TestCase):
                     pass
         self._tmp.cleanup()
 
-    def start(self, parent_pid=None, mode="plc-sim", host="127.0.0.1", cwd=None, token=TOKEN, port=1502):
+    def start(self, parent_pid=None, mode="plc-sim", host="127.0.0.1", cwd=None, token=TOKEN, port=1502, abort_hold_ms=None):
         argv = [sys.executable, "-I", SCRIPT, "--parent-pid", str(os.getpid() if parent_pid is None else parent_pid),
                 "--host", host, "--port", str(port), "--mode", mode, "--log-dir", self.logdir]
+        if abort_hold_ms is not None:
+            argv += ["--abort-hold-ms", str(abort_hold_ms)]
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 cwd=cwd or self.tmp)
         self.procs.append(proc)
@@ -567,16 +571,19 @@ class SidecarProcessTests(unittest.TestCase):
 
     @staticmethod
     def read_lines(sock, count):
+        """`count` lines, read a byte at a time, so that no byte after the last line returned is taken from the socket. Two
+        lines can arrive in one segment (the RESTART line of step S9b arrives with LINK), and the second must not be lost."""
         out = []
-        buf = b""
-        while len(out) < count:
-            chunk = sock.recv(1024)
-            if not chunk:
-                break
-            buf += chunk
-            while b"\n" in buf and len(out) < count:
-                raw, buf = buf.split(b"\n", 1)
-                out.append(raw.decode("ascii"))
+        for _ in range(count):
+            raw = b""
+            while True:
+                ch = sock.recv(1)
+                if not ch:
+                    return out
+                if ch == b"\n":
+                    break
+                raw += ch
+            out.append(raw.decode("ascii"))
         return out
 
     def test_ready_is_printed_then_stdout_is_closed_and_output_goes_to_the_log(self):
@@ -634,6 +641,11 @@ class SidecarProcessTests(unittest.TestCase):
         sock.close()
         self.assertIn("exit 0:", self.log_text())
         self.assertIn("refused_not_wired=1", self.log_text())
+
+    def test_the_abort_hold_argument_reaches_the_process(self):
+        proc = self.start(abort_hold_ms=1500)
+        self.ready(proc)
+        self.assertTrue(self.wait_for_log("abort hold 1500 ms"), self.log_text())
 
     def test_with_a_plc_behind_it_the_sidecar_says_link_up_sends_st_and_byes_cleanly(self):
         # Step S8b, end to end: the sidecar's main() builds the HeadLink, the link worker connects #1 and #2 to a mock PLC on loopback,
@@ -842,7 +854,9 @@ class LinkConnectionTests(HeadLinkCase):
         self.serve_plc()
         link = self.link()
         self.assertEqual(link.link_step(), "up")
-        self.assertEqual(drain(self.sc.outbox), ["LINK st=up"])
+        first = drain(self.sc.outbox)                   # the first link-up classifies the SEQ (section 2.3, step S9b)
+        self.assertRegex(first[0], r"^RESTART boot=[0-9]+ lost=0 lost_outcome=consumed ack=NONE$")
+        self.assertEqual(first[1:], ["LINK st=up"])
         self.assertEqual(link.link_step(), "up")
         lines = drain(self.sc.outbox)
         self.assertEqual(len(lines), 1, lines)
@@ -1085,6 +1099,122 @@ class UnresolvedAndRestartTests(HeadLinkCase):
         self.assertTrue(any(x.startswith("RESTART boot=") for x in drain(self.sc.outbox)))
 
 
+class FirstLinkClassificationTests(HeadLinkCase):
+    """Step S9b, docs/HEAD-BACKEND.md section 2.3: the first link-up of a process reads MB_OPCODE through MB_SEQ once and compares
+    MB_SEQ with the ACK_SEQ that open() has read. Equal: consumed. One ahead: written and not consumed, refused for the process."""
+
+    def connect(self, link):
+        self.assertEqual(link.link_step(), "up")
+        return drain(self.sc.outbox)
+
+    def serve_seeded(self, seed, frozen=False):
+        """A mock PLC whose mailbox holds what `seed` puts there when the link connects. The mock's first scan clears every
+        host-owned word (its first-scan rule), so the first scan is run here, once, before the seed and before the scan thread
+        starts. Then the seed stands. A frozen mock is one that does not scan, so the seed is not consumed."""
+        self.plc = self.M.MockPlc(clock=self.M.RealClock(), scan_ms=2)
+        self.addCleanup(self.plc.close)
+        self.plc.fire(self.plc._next_end_us)            # the scan that is due, run on this thread; start() comes later
+        seed(self.plc)
+        if frozen:
+            self.plc.freeze()
+        self.port = self.plc.serve()
+
+    def test_consumed_reports_the_lost_seq_with_the_ack_name(self):
+        self.serve_seeded(lambda plc: plc.force_ack_seq(7))     # ACK_SEQ 7 and MB_SEQ 7: the last SEQ was consumed
+        lines = self.connect(self.link())
+        self.assertRegex(lines[0], r"^RESTART boot=[0-9]+ lost=7 lost_outcome=consumed ack=NONE$")
+        self.assertEqual(lines[1], "LINK st=up")
+        self.assertFalse(any(x.startswith("UNRESOLVED") for x in lines))
+
+    def test_written_not_consumed_is_reported_and_refused_for_the_process(self):
+        def seed(plc):
+            plc.put(plc.C.A.MB_OPCODE, plc.C.OP["MOVE_REL"])
+            plc.put(plc.C.A.MB_SEQ, 1)                  # ACK_SEQ is 0, so MB_SEQ is one ahead of it
+        self.serve_seeded(seed, frozen=True)           # no scan: the SEQ stays written and unconsumed
+        C = self.plc.C
+        link = self.link()
+        lines = self.connect(link)
+        self.assertEqual(lines[0], "UNRESOLVED seq=1 op=MOVE_REL id=none")
+        self.assertRegex(lines[1], r"^RESTART boot=[0-9]+ lost=1 lost_outcome=written_not_consumed$")
+        self.assertEqual(link._lost_seq, (1, "MOVE_REL"))
+        res = link.send_command("DISARM")               # every mailbox command of this process, not only REQ
+        self.assertEqual(res.outcome, "REFUSED")
+        self.assertIn("unresolved: SEQ 1 (MOVE_REL)", res.reason)
+        self.assertEqual(self.plc.ack_seq, 0)           # nothing was written
+
+    def test_any_other_difference_classifies_nothing(self):
+        def seed(plc):
+            plc.force_ack_seq(7)
+            plc.put(plc.C.A.MB_SEQ, 9)                  # two ahead of ACK_SEQ: neither consumed nor one unconfirmed
+        self.serve_seeded(seed)
+        link = self.link()
+        self.assertEqual(self.connect(link), ["LINK st=up"])
+        self.assertIsNone(link._lost_seq)
+        self.assertTrue(link._restart_classified)
+
+    def test_the_classification_runs_once_per_process(self):
+        self.serve_seeded(lambda plc: plc.force_ack_seq(7))
+        link = self.link()
+        self.connect(link)
+        link._go_down(time.monotonic(), "down", "test")
+        link._next_try = None
+        self.assertEqual(link.link_step(), "up")
+        lines = drain(self.sc.outbox)
+        self.assertIn("LINK st=up", lines)
+        self.assertFalse(any(x.startswith("RESTART") for x in lines), lines)
+
+    def test_a_failed_read_leaves_the_link_down_and_the_next_attempt_classifies(self):
+        self.serve_seeded(lambda plc: plc.force_ack_seq(7))
+        link = self.link()
+        C = self.plc.C
+        real_read = link._main.read_words
+        failed = []
+
+        def flaky_read(d_addr, count):
+            if d_addr == C.A.MB_OPCODE and not failed:
+                failed.append(d_addr)
+                raise self.plc_mod.TransportError("injected read failure")
+            return real_read(d_addr, count)
+
+        link._main.read_words = flaky_read
+        self.assertEqual(link.link_step(), "down")      # fail closed: no LINK up, no RESTART
+        self.assertFalse(any(x.startswith("RESTART") for x in drain(self.sc.outbox)))
+        link._next_try = None
+        self.assertEqual(link.link_step(), "up")
+        lines = drain(self.sc.outbox)
+        self.assertRegex(lines[0], r"^RESTART boot=[0-9]+ lost=7 lost_outcome=consumed ack=NONE$")
+
+
+class AbortHoldSettingTests(unittest.TestCase):
+    """Step S9b: plc.abort_hold_ms reaches the sidecar as an instance value, from the command line. The default is 5000 ms."""
+
+    def test_the_default_is_5000_ms(self):
+        self.assertEqual(hl.ABORT_HOLD_DEFAULT_MS, 5000)
+        self.assertEqual(hl.Sidecar("plc-sim", PARENT, clock=FakeClock()).abort_hold_s, 5.0)
+
+    def test_a_configured_value_is_the_hold_after_an_epoch_advance(self):
+        clock = FakeClock()
+        sc = hl.Sidecar("plc-sim", PARENT, clock=clock, abort_hold_ms=1500)
+        self.assertEqual(sc.abort_hold_s, 1.5)
+        sc.observe_stop_epoch(1)
+        sc.observe_stop_epoch(2)
+        clock.advance(1.4)
+        self.assertTrue(sc.abort_hold_active())
+        clock.advance(0.2)
+        self.assertFalse(sc.abort_hold_active())
+
+    def test_the_argument_is_read_and_a_value_out_of_range_is_refused(self):
+        base = ["--parent-pid", str(PARENT), "--host", "127.0.0.1", "--port", "1502", "--mode", "plc-sim"]
+        self.assertEqual(hl.parse_args(base).abort_hold_ms, 5000)
+        self.assertEqual(hl.parse_args(base + ["--abort-hold-ms", "1500"]).abort_hold_ms, 1500)
+        for bad in ("0", "60001", "soon"):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    hl.parse_args(base + ["--abort-hold-ms", bad])
+        with self.assertRaises(ValueError):
+            hl.Sidecar("plc-sim", PARENT, abort_hold_ms=0)
+
+
 class BuildTests(HeadLinkCase):
     def test_build_head_link_makes_two_connections_and_no_stop_door(self):
         link = hl.build_head_link(self.plc_mod, self.sc, PLC_HOST, 1)
@@ -1314,9 +1444,18 @@ class ReqDispatchTests(ReqCase):
                                                        aborted=True, count_valid=True, fault=False)}
         lines = self.req(link, "REQ id=40 op=MOVE_REL ax=2 tgt=10 spd=1000 acc=20000")
         self.assertEqual(lines[-1], "RES id=40 st=REFUSED why=abort_hold")
-        self.sc.epoch_moved_at -= hl.ABORT_HOLD_S + 1.0
+        self.sc.epoch_moved_at -= self.sc.abort_hold_s + 1.0
         lines = self.req(link, "REQ id=41 op=MOVE_REL ax=2 tgt=10 spd=1000 acc=20000")
         self.assertNotIn("abort_hold", lines[-1])
+
+    def test_a_sequence_lost_at_restart_refuses_every_req_for_the_process(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        link._lost_seq = (5, "MOVE_ABS")                  # found written and not consumed at the first link-up (section 2.3, step S9b)
+        lines = self.req(link, "REQ id=13 op=MOVE_REL ax=2 tgt=50 spd=1000 acc=20000 want=Z")
+        self.assertEqual(lines[-1], "RES id=13 st=REFUSED why=unresolved")
+        self.assertEqual(link.status.busy_mask, 0)
 
     def test_a_stop_before_the_write_drops_the_queued_request(self):
         self.armed_plc()

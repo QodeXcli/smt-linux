@@ -228,6 +228,218 @@ catch {
     $fails = $fails + 1
 }
 
+# ============ (4) step S9b: the Z and R builders, the readback plan, the restart plan, and the two webui branches ============
+# The builders, plans and the link line are checked by value. The webui functions (Move-NozzleZPlc, Move-NozzleRPlc, Sync-HeadPlcZHeights,
+# Apply-HeadPlcRestartLoss) are taken from webui-server.ps1 by their syntax trees and run here, with the vendor's helpers stubbed. Nothing
+# is sent: Send-HeadLinkLine is a stub that keeps the line, and every backend the checks use is plc-sim.
+try {
+    function Get-WebuiFnText([string]$name) {
+        $tk = $null
+        $er = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'webui-server.ps1'), [ref]$tk, [ref]$er)
+        $hits = @($ast.FindAll({ param($a) ($a -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($a.Name -ceq $name) }, $true))
+        if ($hits.Count -ne 1) { throw ('function ' + $name + ' is defined ' + $hits.Count + ' times') }
+        return $hits[0].Extent.Text
+    }
+    # Stubs for the vendor helpers the extracted functions call. Each records what it was asked.
+    $script:stopRef = $null
+    $script:boardProblem = ''
+    $script:journalRows = @()
+    $script:zBelief = @()
+    $script:journalCount = @()
+    function Get-StopRefusal { return $script:stopRef }
+    function Get-HeadBoardProblem { return [string]$script:boardProblem }
+    function Get-MonoMs { return [double]1000 }
+    function Reset-GantryTravelIfClear([double]$now) { }
+    function Set-NozzleZBelief([int]$noz, [int]$steps, [int]$fromSteps, [bool]$fromKnown, [int]$newSteps, [bool]$left) {
+        $script:zBelief += ,@($noz, $steps, $fromSteps, $fromKnown, $newSteps, $left)
+    }
+    function Add-JournalCount([string]$k, [string]$c) { $script:journalCount += $k }
+    function Write-Journal([string]$kind, [string]$msg = '', $data = $null, [string]$subj = '') { $script:journalRows += ,@($kind, $msg, $data) }
+    . ([scriptblock]::Create((Get-WebuiFnText 'New-ActuatorRefusal')))
+    . ([scriptblock]::Create((Get-WebuiFnText 'Move-NozzleZPlc')))
+    . ([scriptblock]::Create((Get-WebuiFnText 'Move-NozzleRPlc')))
+    . ([scriptblock]::Create((Get-WebuiFnText 'Sync-HeadPlcZHeights')))
+    . ([scriptblock]::Create((Get-WebuiFnText 'Apply-HeadPlcRestartLoss')))
+    $nozzleLetters = @{ 1 = 'A'; 2 = 'B'; 3 = 'C'; 4 = 'D'; 5 = 'E'; 6 = 'F'; 7 = 'G'; 8 = 'H' }
+    $headCfg = [pscustomobject]@{ z_pulses_per_mm = 100; nozzle_count = 8 }
+    $machineState = @{ armed = $true; z_heights = @{}; z_state = @{}; rotations = @{}; r_steps = @{} }
+    for ($n = 1; $n -le 8; $n++) { $machineState.z_heights["z_$n"] = 0; $machineState.rotations["r_$n"] = 0.0; $machineState.r_steps["r_$n"] = 0 }
+    $script:headPlcCfg = ConvertFrom-Json -InputObject '{"host":"127.0.0.1","port":1502,"z_pulses_per_mm":100,"r_pulses_per_deg":100,"z_unknown_raise_max_mm":2,"motion":{"z_speed":1000,"z_accel":20000,"r_speed":5900,"r_accel":118000}}'
+    $script:headBackend = 'plc-sim'
+    $script:headLink = New-HeadLinkState
+    $script:headLink.sock = 'stub'
+    $script:headLink.linkUp = $true
+    $script:headLink.st = @{ fields = @{ cv = '1'; z = '-3300:0:0:0:0:0:0:0'; r = '0:0:0:0:0:0:0:0'; done_seq = '0'; done = '0'; aborted = '0' }; ageMs = 0.0; recvMs = 0.0 }
+    $script:sentLines = @()
+    $script:zBelief = @()
+
+    # ---- the pure builders and plans
+    $zf = @{ cv = '3'; z = '-3300:0:0:0:0:0:0:0' }
+    Check ((@(Get-HeadPlcZCounts $zf)).Count -eq 8 -and [long](Get-HeadPlcZCounts $zf)[0] -eq -3300) '(4) Z counts: the ST z field reads as eight signed counts'
+    Check ($null -eq (Get-HeadPlcZCounts @{ z = '1:2' })) '(4) Z counts: a z field that is not eight counts is not read'
+    Check ((Test-HeadPlcCountValid $zf 0) -and (Test-HeadPlcCountValid $zf 1) -and (-not (Test-HeadPlcCountValid $zf 2))) '(4) COUNT_VALID: bit a of cv, axes 0 and 1 valid, axis 2 not'
+
+    $zUp = New-HeadPlcZMoveOp 1 -500 3300 100 100 $zf @{} 1000 20000 2.0
+    Check ($zUp.ok -and ($zUp.op -ceq 'MOVE_ABS') -and ([long]$zUp.targets[0] -eq -2800) -and ([long]$zUp.deltas[0] -eq 500) -and ([long]$zUp.hostTarget -eq 2800) -and $zUp.known) '(4) Z up, known: MOVE_ABS to the count of the target, with DELTA = target less the believed count'
+    $zUpReq = ConvertTo-HeadPlcRequest $zUp
+    Check ($zUpReq.ok -and ($zUpReq.body -ceq 'op=MOVE_ABS ax=0 tgt=-2800 spd=1000 acc=20000 want=Z')) '(4) Z up, known: the REQ body names axis 0, the target count and the Z token'
+    Check ((New-HeadPlcZMoveOp 1 500 3300 100 100 $zf @{} 1000 20000 2.0).code -ceq 'gantry_token') '(4) Z down, known: refused with gantry_token until step S10'
+    Check ((New-HeadPlcZMoveOp 5 -100 0 100 100 $zf @{} 1000 20000 2.0).code -ceq 'nozzle_r8_parked') '(4) Z: nozzle 5 is refused as parked (decision 17, option A)'
+    Check ((New-HeadPlcZMoveOp 7 -100 0 100 100 $zf @{} 1000 20000 2.0).code -ceq 'nozzle_r8_parked') '(4) Z: nozzle 7 is refused as parked'
+    Check ((New-HeadPlcZMoveOp 9 -100 0 100 100 $zf @{} 1000 20000 2.0).code -ceq 'nozzle_not_on_plc') '(4) Z: nozzle 9 is not on the PLC'
+    Check ((New-HeadPlcZMoveOp 1 -100 0 $null 100 $zf @{} 1000 20000 2.0).code -ceq 'head_scale_unset') '(4) Z: a null plc.z_pulses_per_mm is head_scale_unset'
+    Check ((New-HeadPlcZMoveOp 1 -100 0 100 $null $zf @{} 1000 20000 2.0).code -ceq 'head_scale_unset') '(4) Z: a null host scale is head_scale_unset'
+    Check ((New-HeadPlcZMoveOp 1 -500 3300 100 100 $zf @{} 1000 1 2.0).code -ceq 'head_plc_window') '(4) Z up, known: a move outside the 7.2 window is refused'
+    $zPend = @{ 1 = @{ id = 1; kind = 'move'; op = 'MOVE_ABS'; state = 'ACKED'; axes = @(0); targets = @(-2800); hostTarget = 2800 } }
+    $zNext = New-HeadPlcZMoveOp 1 -500 3300 100 100 $zf $zPend 1000 20000 2.0
+    Check (($zNext.ok) -and ([long]$zNext.hostTarget -eq 2300) -and ([long]$zNext.targets[0] -eq -2300)) '(4) Z up with a move in flight: the next move starts from the pending target, not the vendor record'
+    $zUnk = @{ cv = '0'; z = '0:0:0:0:0:0:0:0' }
+    $zUk1 = New-HeadPlcZMoveOp 2 -150 0 100 100 $zUnk @{} 1000 20000 2.0
+    Check (($zUk1.ok) -and ($zUk1.op -ceq 'MOVE_REL') -and ([long]$zUk1.targets[0] -eq 150) -and (-not $zUk1.known)) '(4) Z up, unknown: a bounded MOVE_REL up, 150 counts for 1.5 mm'
+    Check ((New-HeadPlcZMoveOp 2 -300 0 100 100 $zUnk @{} 1000 20000 2.0).code -ceq 'z_unknown_raise_cap') '(4) Z up, unknown: 3 mm is over the 2 mm cap (z_unknown_raise_cap)'
+    Check ((New-HeadPlcZMoveOp 2 -200 0 100 100 $zUnk @{} 1000 20000 $null).ok) '(4) Z up, unknown: exactly 2 mm, with no configured cap, is the default cap and is admitted'
+    Check ((New-HeadPlcZMoveOp 2 -201 0 100 100 $zUnk @{} 1000 20000 $null).code -ceq 'z_unknown_raise_cap') '(4) Z up, unknown: 2.01 mm is over the default cap'
+    Check ((New-HeadPlcZMoveOp 2 100 0 100 100 $zUnk @{} 1000 20000 2.0).code -ceq 'z_unknown_raise_cap') '(4) Z down, unknown: refused (z_unknown_raise_cap)'
+
+    $rOk = New-HeadPlcRMoveOp 1 1778 100 5900 118000
+    Check (($rOk.ok) -and ($rOk.op -ceq 'MOVE_REL') -and ([long]$rOk.targets[0] -eq 10001) -and ([long]$rOk.axes[0] -eq 8)) '(4) R: 1778 steps is 100.011 degrees, 10001 pulses on axis 8 (MOVE_REL)'
+    $rReq = ConvertTo-HeadPlcRequest $rOk
+    Check ($rReq.ok -and ($rReq.body -ceq 'op=MOVE_REL ax=8 tgt=10001 spd=5900 acc=118000 want=none')) '(4) R: the REQ body names axis 8 and carries want=none'
+    Check (([long](New-HeadPlcRMoveOp 1 -1 100 5900 118000).targets[0]) -eq -6) '(4) R: -1 step is -0.056 degrees, -5.6 pulses, rounded away from zero to -6'
+    Check ((New-HeadPlcRMoveOp 5 100 100 5900 118000).code -ceq 'nozzle_r8_parked') '(4) R: nozzle 5 is refused as parked'
+    Check ((New-HeadPlcRMoveOp 7 100 100 5900 118000).code -ceq 'nozzle_r8_parked') '(4) R: nozzle 7 is refused as parked'
+    Check ((New-HeadPlcRMoveOp 1 100 $null 5900 118000).code -ceq 'head_scale_unset') '(4) R: a null plc.r_pulses_per_deg is head_scale_unset'
+    Check ((New-HeadPlcRMoveOp 1 1 1 5900 118000).code -ceq 'head_plc_bad_op') '(4) R: a move under one pulse (1 step at 1 pulse per degree) is not sent'
+
+    $syncF = @{ cv = '3'; z = '-3300:0:0:0:0:0:0:0' }
+    $sp = Get-HeadPlcZSyncPlan @{} $syncF 100 100
+    Check (($sp.Count -eq 8) -and [bool]$sp[0].set -and ([long]$sp[0].steps -eq 3300) -and [bool]$sp[1].set -and ([long]$sp[1].steps -eq 0)) '(4) readback: COUNT_VALID axes 0 and 1 give 3300 and 0 down on the host scale'
+    Check ((-not [bool]$sp[2].set) -and (-not [bool]$sp[7].set)) '(4) readback: an axis with COUNT_VALID clear is not written'
+    $spPend = @{ 1 = @{ kind = 'move'; state = 'QUEUED'; axes = @(0); targets = @(-2800); id = 1; op = 'MOVE_ABS' } }
+    Check (-not [bool](Get-HeadPlcZSyncPlan $spPend $syncF 100 100)[0].set) '(4) readback: a nozzle with a move pending on its axis is not read back'
+    Check (-not [bool](Get-HeadPlcZSyncPlan @{} $syncF 100 $null)[0].set) '(4) readback: a null PLC scale writes nothing'
+
+    $rsTk = @{
+        '1' = @{ id = 1; kind = 'move'; state = 'ACKED'; seq = [long]10; axes = @(2); targets = @(-100); op = 'MOVE_ABS' }
+        '2' = @{ id = 2; kind = 'move'; state = 'ACKED'; seq = [long]11; axes = @(2); targets = @(-200); op = 'MOVE_ABS' }
+        '3' = @{ id = 3; kind = 'move'; state = 'ACKED'; seq = [long]12; axes = @(2); targets = @(-300); op = 'MOVE_ABS' }
+        '4' = @{ id = 4; kind = 'move'; state = 'WRITING'; seq = [long]-1; axes = @(3); targets = @(-50); op = 'MOVE_ABS' }
+        '5' = @{ id = 5; kind = 'move'; state = 'DONE'; seq = [long]9; axes = @(2); targets = @(-10); op = 'MOVE_ABS' }
+    }
+    $rpC = Get-HeadPlcRestartPlan @{ lost = '11'; lost_outcome = 'consumed'; ack = 'ACCEPTED'; boot = '3' } $rsTk
+    $rpCids = @($rpC.takes | ForEach-Object { [long]$_.id })
+    Check (($rpC.kind -ceq 'consumed') -and ($rpCids.Count -eq 2) -and ($rpCids[0] -eq 1) -and ($rpCids[1] -eq 2)) '(4) restart, consumed: the ACKED tickets at or below lost are taken, and the later and the DONE ones are not'
+    Check (([string]$rpC.takes[0].result -ceq 'unknown') -and ([string]$rpC.takes[1].result -ceq 'ACCEPTED') -and ([string]$rpC.takes[0].outcome -ceq 'lost: consumed')) '(4) restart, consumed: the ACK name is the result only for the ticket whose SEQ is lost'
+    $rpW = Get-HeadPlcRestartPlan @{ lost = '11'; lost_outcome = 'written_not_consumed' } @{ '7' = @{ id = 7; kind = 'move'; state = 'WRITING'; seq = [long]-1; axes = @(2); targets = @(-5) }; '8' = @{ id = 8; kind = 'move'; state = 'ACKED'; seq = [long]9; axes = @(2); targets = @(-5) } }
+    Check (($rpW.kind -ceq 'written_not_consumed') -and (@($rpW.takes).Count -eq 1) -and ([long]$rpW.takes[0].id -eq 7) -and ([string]$rpW.takes[0].result -ceq 'unknown')) '(4) restart, written-not-consumed: the one WRITING ticket is taken, with an unknown result'
+    $rpW2 = Get-HeadPlcRestartPlan @{ lost = '11'; lost_outcome = 'written_not_consumed' } @{ '7' = @{ id = 7; kind = 'move'; state = 'WRITING'; seq = [long]-1 }; '8' = @{ id = 8; kind = 'move'; state = 'WRITING'; seq = [long]-1 } }
+    Check ((@($rpW2.takes).Count -eq 0) -and ([string]$rpW2.why).Contains('exactly one')) '(4) restart, written-not-consumed: with two WRITING tickets none is taken, and the reason says so'
+    Check (((Get-HeadPlcRestartPlan @{ boot = '4' } $rsTk).takes).Count -eq 0) '(4) restart: a RESTART line with no lost= (a PLC reboot) takes nothing'
+    $rpWrap = Get-HeadPlcRestartPlan @{ lost = '1'; lost_outcome = 'consumed'; ack = 'NONE' } @{ '1' = @{ id = 1; kind = 'move'; state = 'ACKED'; seq = [long]65535; axes = @(2) } }
+    Check ((@($rpWrap.takes).Count -eq 1) -and ([string]$rpWrap.takes[0].result -ceq 'unknown')) '(4) restart, consumed: a SEQ before the 16-bit wrap is taken when lost has passed it'
+
+    # ---- applying the restart plan once, and the RESTART line's keeping
+    $tkApply = @{ '1' = @{ id = 1; kind = 'move'; state = 'ACKED'; seq = [long]10; axes = @(2); targets = @(-100); op = 'MOVE_ABS' } }
+    $rsObj = @{ fields = @{ lost = '11'; lost_outcome = 'consumed'; ack = 'ACCEPTED'; boot = '3' }; atMs = 0.0; handled = $false }
+    $appRows = @(Set-HeadPlcRestartLoss $rsObj $tkApply)
+    Check (($appRows.Count -eq 1) -and ([string]$tkApply['1'].state -ceq 'LOST') -and ([string]$tkApply['1'].why -ceq 'sidecar_restart') -and ([string]$tkApply['1'].outcome -ceq 'lost: consumed')) '(4) restart apply: the taken ticket reads LOST, with why sidecar_restart and its outcome'
+    Check (([bool]$rsObj.handled) -and (@(Set-HeadPlcRestartLoss $rsObj $tkApply).Count -eq 0)) '(4) restart apply: the line is handled once, and a second apply takes nothing'
+    $hlR = @{ restart = $null; malformed = 0; unhandled = 0 }
+    [void](Set-HeadPlcLinkLine $hlR 'RESTART boot=3 lost=11 lost_outcome=consumed ack=ACCEPTED' 0.0)
+    [void](Set-HeadPlcLinkLine $hlR 'RESTART boot=4' 1.0)
+    Check (($hlR.restart.fields.ContainsKey('lost')) -and (-not [bool]$hlR.restart.handled)) '(4) RESTART line: a boot-only RESTART does not replace a classification still waiting for the tick'
+    $hlR.restart.handled = $true
+    [void](Set-HeadPlcLinkLine $hlR 'RESTART boot=4' 2.0)
+    Check (-not $hlR.restart.fields.ContainsKey('lost')) '(4) RESTART line: once the classification is handled, a later RESTART line is kept as the newest'
+
+    # ---- the webui functions: the Z branch
+    $script:headLink.tickets = @{}
+    $script:headLink.nextId = [long]0
+    $script:sentLines = @()
+    $script:headBackend = 'vendor-udp'
+    $vz = Move-NozzleZPlc 1 -500
+    Check (($vz -like 'head_backend_refused*') -and ($script:sentLines.Count -eq 0)) '(4) Move-NozzleZPlc under vendor-udp refuses, and sends nothing'
+    $script:headBackend = 'plc-sim'
+    $machineState.z_heights['z_1'] = 3300
+    $machineState.armed = $false
+    $nz = Move-NozzleZPlc 1 -500
+    Check (($nz -like 'Machine is DISARMED*') -and ($script:headPlcLastCode -ceq 'head_plc_not_armed') -and ($script:sentLines.Count -eq 0)) '(4) Move-NozzleZPlc: not armed is head_plc_not_armed (the DISARMED text), and nothing is sent'
+    $machineState.armed = $true
+    $script:stopRef = @{ text = 'A STOP is being carried out - nothing was sent.'; code = 'stop_pending' }
+    $ns = Move-NozzleZPlc 1 -500
+    Check (($ns -like 'A STOP*') -and ($script:headPlcLastCode -ceq 'stop_pending') -and ($script:sentLines.Count -eq 0)) '(4) Move-NozzleZPlc: the STOP gate answers first, with its code'
+    $script:stopRef = $null
+    $script:boardProblem = 'head_plc_link_down: the head PLC link is down (no fresh status)'
+    $nb = Move-NozzleZPlc 1 -500
+    Check (($nb -like 'Head board command not delivered*') -and ($script:sentLines.Count -eq 0)) '(4) Move-NozzleZPlc: the link check refuses and sends nothing'
+    $script:boardProblem = ''
+    $script:zBelief = @()
+    $machineState.z_heights['z_1'] = 3300
+    $z1 = Move-NozzleZPlc 1 -500
+    Check (($z1 -ceq '') -and ($script:sentLines.Count -eq 1) -and ($script:sentLines[0] -ceq 'REQ id=1 op=MOVE_ABS ax=0 tgt=-2800 spd=1000 acc=20000 want=Z')) '(4) Move-NozzleZPlc: a known up move submits one MOVE_ABS line'
+    Check (([long]$machineState.z_heights['z_1'] -eq 3300) -and ($script:zBelief.Count -eq 1) -and ([long]$script:zBelief[0][4] -eq 3300)) '(4) Move-NozzleZPlc: the vendor record holds the deeper height (3300), not the up target, while the move is pending'
+    $z2 = Move-NozzleZPlc 1 -500
+    Check (($z2 -ceq '') -and ($script:sentLines[1] -ceq 'REQ id=2 op=MOVE_ABS ax=0 tgt=-2300 spd=1000 acc=20000 want=Z')) '(4) Move-NozzleZPlc: a second up move starts from the pending target (2800), so it goes to 2300'
+    $z3 = Move-NozzleZPlc 1 500
+    Check (($z3 -like '*gantry_token*' -or $script:headPlcLastCode -ceq 'gantry_token') -and ($script:sentLines.Count -eq 2)) '(4) Move-NozzleZPlc: a Z down is refused with gantry_token, and nothing is sent'
+    $z5 = Move-NozzleZPlc 5 -100
+    Check (($script:headPlcLastCode -ceq 'nozzle_r8_parked') -and ($script:sentLines.Count -eq 2)) '(4) Move-NozzleZPlc: nozzle 5 is refused as parked, and nothing is sent'
+    $script:headLink.sock = $null
+    $zRefused = Move-NozzleZPlc 2 -100
+    Check (($zRefused -like 'Head PLC refused the Z move (head_plc_refused)*no_link*') -and ($script:headPlcLastCode -ceq 'head_plc_refused')) '(4) Move-NozzleZPlc: a submit that the link refuses answers with its code (a stated residual: the belief stays deeper)'
+    $script:headLink.sock = 'stub'
+
+    # ---- the webui functions: the R branch
+    $script:sentLines = @()
+    $rr1 = Move-NozzleRPlc 1 1778 'step' 0.0
+    Check (($null -eq $rr1.refusal) -and ($script:sentLines.Count -eq 1) -and ($script:sentLines[0] -cmatch '^REQ id=[0-9]+ op=MOVE_REL ax=8 tgt=10001 spd=5900 acc=118000 want=none$')) '(4) Move-NozzleRPlc: one MOVE_REL line on axis 8, with the pulses'
+    Check (([int]$machineState.r_steps['r_1'] -eq 1778) -and ([Math]::Abs([double]$machineState.rotations['r_1'] - 100.011) -lt 0.01)) '(4) Move-NozzleRPlc: the R record moves as the vendor path moves it (steps added, degrees by 17.778)'
+    $rr7 = Move-NozzleRPlc 7 100 'step' 0.0
+    Check (($rr7.refusal.code -ceq 'nozzle_r8_parked') -and ($script:sentLines.Count -eq 1)) '(4) Move-NozzleRPlc: nozzle 7 is refused as parked, and nothing is sent'
+    $rrAbs = Move-NozzleRPlc 2 1778 'absolute' 45.0
+    Check (($null -eq $rrAbs.refusal) -and ([Math]::Abs([double]$machineState.rotations['r_2'] - 45.0) -lt 0.01)) '(4) Move-NozzleRPlc: an absolute move sets the degree record, as the vendor does'
+    $script:headBackend = 'vendor-udp'
+    $linesBeforeV = $script:sentLines.Count
+    $rrV = Move-NozzleRPlc 1 100 'step' 0.0
+    Check (($rrV.refusal.code -ceq 'head_backend_refused') -and ($script:sentLines.Count -eq $linesBeforeV)) '(4) Move-NozzleRPlc under vendor-udp refuses, and sends nothing'
+    $script:headBackend = 'plc-sim'
+
+    # ---- the readback tick and the restart tick
+    $script:headLink.tickets = @{}
+    $script:headLink.st.recvMs = [double](Get-MonoMs)
+    $machineState.z_heights['z_3'] = 999
+    $script:headLink.st.fields = @{ cv = '5'; z = '-1200:0:-700:0:0:0:0:0'; r = '0:0:0:0:0:0:0:0' }
+    Sync-HeadPlcZHeights
+    Check (([long]$machineState.z_heights['z_1'] -eq 1200) -and ([long]$machineState.z_heights['z_3'] -eq 700) -and ([long]$machineState.z_heights['z_2'] -eq 0)) '(4) readback tick: the Z heights are read from the count on the host scale (cv bits 0 and 2)'
+    Check (([long]$machineState.z_heights['z_4'] -eq 0)) '(4) readback tick: a nozzle with COUNT_VALID clear keeps its record'
+    $script:headLink.st.fields = @{ cv = '1'; z = '-1200:0:0:0:0:0:0:0' }
+    $machineState.z_heights['z_1'] = 1200
+    Sync-HeadPlcZHeights
+    Check ([long]$machineState.z_heights['z_1'] -eq 1200) '(4) readback tick: a value that agrees is written unchanged'
+    $script:headLink.tickets = @{ '40' = @{ id = 40; kind = 'move'; op = 'MOVE_ABS'; state = 'QUEUED'; seq = [long]-1; axes = @(0); targets = @(-100); hostTarget = 100 } }
+    $machineState.z_heights['z_1'] = 555
+    Sync-HeadPlcZHeights
+    Check ([long]$machineState.z_heights['z_1'] -eq 555) '(4) readback tick: a nozzle with a move pending on its axis is not read back'
+    $script:headLink.tickets = @{ '1' = @{ id = 1; kind = 'move'; state = 'ACKED'; seq = [long]10; axes = @(2); targets = @(-100); op = 'MOVE_ABS' } }
+    $script:headLink.restart = @{ fields = @{ lost = '10'; lost_outcome = 'consumed'; ack = 'REJECTED'; boot = '3' }; atMs = 0.0; handled = $false }
+    $script:journalRows = @()
+    Apply-HeadPlcRestartLoss
+    Check ((@($script:journalRows).Count -eq 1) -and ([string]$script:journalRows[0][0] -ceq 'head.plc_ticket') -and ([string]$script:headLink.tickets['1'].state -ceq 'LOST')) '(4) restart tick: one head.plc_ticket row for the ticket taken, and the ticket reads LOST'
+    Apply-HeadPlcRestartLoss
+    Check (@($script:journalRows).Count -eq 1) '(4) restart tick: the line is applied once, so a later tick writes no second row'
+    $script:headBackend = 'vendor-udp'
+    $script:journalRows = @()
+    $script:headLink.restart = @{ fields = @{ lost = '10'; lost_outcome = 'consumed'; ack = 'REJECTED' }; atMs = 0.0; handled = $false }
+    Apply-HeadPlcRestartLoss
+    Check (@($script:journalRows).Count -eq 0) '(4) restart tick under vendor-udp writes nothing'
+    $script:headBackend = 'plc-sim'
+}
+catch {
+    'FAIL  (4) the S9b checks threw: ' + $_.Exception.Message + ' at ' + [string]$_.InvocationInfo.ScriptLineNumber
+    $fails = $fails + 1
+}
+
 "failures: $fails"
 if ($fails -gt 0) { exit 1 }
 exit 0

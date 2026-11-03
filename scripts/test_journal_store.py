@@ -1097,8 +1097,25 @@ check("... and a reclassification from version 4 applies data.cause to rows alre
       # head_backend_t13_expired (docs/HEAD-BACKEND.md section 8.4 reserves 19 for them; a changed rule is a bump).
       # 20, not 19: head-backend step S8b added the three head-PLC causes and their rules (a changed rule is a bump). Step S3b took 19, so
       # the S12 bump that docs/HEAD-BACKEND.md section 10 once gave 19 is 21 now.
-      and js.CLASSIFIER_VERSION == 20)
+      # 21, not 20: head-backend step S9b added two refusal rules (the vacuum valves' and the purge's PLC texts, which had none). The
+      # S12 bump that section 10 reserved for 21 is therefore 22.
+      and js.CLASSIFIER_VERSION == 21)
 conn.close()
+
+# Head-backend step S9b (docs/HEAD-BACKEND.md section 8.4): head.plc_ticket is registered as a homing kind at severity notice, with a title,
+# and it is documented in docs/JOURNAL.md. It adds no cause of its own; the classifier's version is 21 for the two refusal rules below (the pin above).
+# Each of the two texts that step S9 gives under a PLC backend classifies to the cause its rule names, not to refusal_other.
+check("the vacuum valves' PLC refusal reads as head_link (step S9b)",
+      js.classify_refusal("Head PLC command not sent for the vacuum valves: 1.") == "head_link")
+check("the purge refusal under a PLC backend reads as blow_policy (step S9b)",
+      js.classify_refusal("Head PLC: purge needs a blow-off valve, which is not on the head PLC; nothing was sent.") == "blow_policy")
+_ticket_kinds = {k: (c, s, t) for k, c, s, t in js.EVENT_KINDS}
+check("head.plc_ticket is registered: homing, notice, with a title (docs/HEAD-BACKEND.md section 8.4, step S9b)",
+      _ticket_kinds.get("head.plc_ticket", ("", "", ""))[:2] == ("homing", "notice") and _ticket_kinds["head.plc_ticket"][2] != "",
+      _ticket_kinds.get("head.plc_ticket"))
+with open(os.path.join(ROOT, "docs", "JOURNAL.md"), encoding="utf-8") as _doc:
+    check("docs/JOURNAL.md has the head.plc_ticket row (step S9b)",
+          "| `head.plc_ticket` | homing | notice |" in _doc.read())
 
 # Production-cycle plan step 8 (CLASSIFIER_VERSION 6): what the vendor boards said on UDP 6666.
 # board.report and board.motion_token are registered kinds in the zmc category, info and warning,
@@ -1185,7 +1202,8 @@ check("... and a reclassification from version 5 applies the new rule to rows st
       # "18", not "17": production-cycle plan step 21 registered cycle.reject and made it 18 (see above)
       # "19", not "18": head-backend step S3b added the head_backend_refused rule and two causes (see the pin above)
       # "20", not "19": head-backend step S8b added the three head-PLC causes and their rules (see the pin above)
-      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "20", changed8)
+      # "21", not "20": head-backend step S9b added the two PLC refusal rules (see the pin above)
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "21", changed8)
 conn.close()
 
 # ==========================================================================================

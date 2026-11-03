@@ -197,7 +197,11 @@ try {
         'Update-HeadPlcStopVerdict',
         # Step S9 adds the site branches' calls (docs/HEAD-BACKEND.md section 3.3): the valve op builders and the submit, the all-valves
         # builder, the valve mask and the belief, and the DONE sweep in the tick. Each sits behind the backend test in a try.
-        'Get-HeadPlcBelievedValveOn', 'Get-HeadPlcValveMask', 'New-HeadPlcAllValvesOp', 'New-HeadPlcValveOp', 'Submit-HeadPlcOp', 'Update-HeadPlcDone'
+        'Get-HeadPlcBelievedValveOn', 'Get-HeadPlcValveMask', 'New-HeadPlcAllValvesOp', 'New-HeadPlcValveOp', 'Submit-HeadPlcOp', 'Update-HeadPlcDone',
+        # Step S9b adds the site branches 4 and 6 and the two ticks (docs/HEAD-BACKEND.md section 3.3 and 2.3): the Z and R op builders, the Z
+        # readback plan, the restart plan's applier, and Get-HeadPropertyValue, which reads plc.motion and the scale in Move-NozzleZPlc and
+        # Move-NozzleRPlc (it is defined in headplc.ps1, so it counts here). Each call sits in the backend test's try, as the S9 calls do.
+        'Get-HeadPlcZSyncPlan', 'Get-HeadPropertyValue', 'New-HeadPlcRMoveOp', 'New-HeadPlcZMoveOp', 'Set-HeadPlcRestartLoss'
     )
     $gotHits = @($hitsInServer | Sort-Object -Unique)
     $missingHits = @($wantHits | Where-Object { $gotHits -notcontains $_ })

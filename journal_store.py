@@ -180,7 +180,11 @@ SEARCH_DATA_CHARS = 4000             # how much of an event's data its search te
 # head_plc_fault, all safe_state at stop), their rules for a row written without data.cause, and the texts of the two generic S8 safe-state
 # lines. The 20 is not the 19 of step S3b, which took it; step S12's bump becomes 21 (docs/HEAD-BACKEND.md section 10). The kinds
 # head.plc_link and head.plc_fault are registered with no writer yet. Their titles are English until step S13, as the causes' are.
-CLASSIFIER_VERSION = 20              # bump when a rule below changes: old rows are re-classified
+# Head-backend step S9b (CLASSIFIER_VERSION 21): two refusal texts that step S9 gives under a PLC backend had no rule, so the journal's
+# refusal_other count went up by two. "Head PLC command not sent for the vacuum valves" now reads as head_link (the head board command
+# did not reach the board), and "Head PLC: purge needs a blow-off valve" as blow_policy (the blow valve is not offered). The 21 takes the
+# number that docs/HEAD-BACKEND.md section 10 reserved for step S12; S12's own bump is therefore 22. A row stored under 20 is re-classified.
+CLASSIFIER_VERSION = 21              # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -339,6 +343,9 @@ EVENT_KINDS = [
     # Head-backend step S8b: registered with no writer yet (docs/HEAD-BACKEND.md section 8.4). English titles until step S13.
     ("head.plc_link", "homing", "warning", "Head PLC link changed (English until step S13)"),
     ("head.plc_fault", "homing", "warning", "Head PLC reported a fault or a watchdog trip while armed (English until step S13)"),
+    # Head-backend step S9b (docs/HEAD-BACKEND.md section 8.4): a ticket that ended. The rule is DONE, REFUSED, EXPIRED and LOST only.
+    # S9b writes the LOST rows of the restart classification. This kind adds no cause; the refusal rules S9b does add are at CLASSIFIER_VERSION 21.
+    ("head.plc_ticket", "homing", "notice", "Head PLC command ticket ended (English until step S13)"),
     # the ZMC and its link
     ("zmc.connected", "zmc", "info", "به کنترلر ZMC وصل شد"),
     ("zmc.connect_failed", "zmc", "warning", "اتصال به کنترلر ZMC برقرار نشد"),
@@ -561,11 +568,14 @@ REFUSAL_RULES = [
     # failure, as "Head board command not delivered" is (CLASSIFIER_VERSION 7). Review 3 (CLASSIFIER_VERSION 8):
     # the phrase is matched wherever it stands, so the same cause is the same cause whatever else the message
     # says, and whether or not the head board said anything in the reset's wait.
-    ("head_link", r"^Head board command not delivered|^Head reset NOT done\.|The reset command 101w did not leave this PC"),
+    # Head-backend step S9b (CLASSIFIER_VERSION 21): the vacuum valves' refusal under a PLC backend says the head PLC command was not sent.
+    ("head_link", r"^Head board command not delivered|^Head reset NOT done\.|The reset command 101w did not leave this PC"
+                  r"|^Head PLC command not sent for the vacuum valves"),
     ("lamp_link", r"^Camera lamp command not delivered"),
     ("gantry_not_delivered", r"^Gantry board command not delivered"),
     ("removed_endpoint", r"^Plain datum removed"),
-    ("blow_policy", r"^Blow valve on/off is not offered"),
+    # Head-backend step S9b (CLASSIFIER_VERSION 21): the purge under a PLC backend needs the blow-off valve, which the head PLC does not carry.
+    ("blow_policy", r"^Blow valve on/off is not offered|^Head PLC: purge needs a blow-off valve"),
     ("homing_unavailable", r"^(Homing is not available|Reset cannot home this machine yet)"),
     # Production-cycle plan step 8: UDP 6666 not bound, so the head reset could not hear the boards.
     # Before nozzle_down, whose "Reset stopped before" texts are about a nozzle left down. "Reset armed

@@ -323,9 +323,9 @@ Check-Eq (ConvertTo-HeadLinkArgText 'C:\SMT Studio\head_link_service.py') '"C:\S
 Check-Eq (ConvertTo-HeadLinkArgText 'a"b') '"a\"b"' 'argument text: a quote is escaped inside the quotes'
 Check-Eq (ConvertTo-HeadLinkArgText 'C:\dir with space\') '"C:\dir with space\\"' 'argument text: the backslashes at the end are doubled before the closing quote'
 Check-Eq (ConvertTo-HeadLinkArgText '') '""' 'argument text: an empty argument is two quotes'
-Check-Eq (Get-HeadLinkArguments 'C:\SMT-Studio' 4242 '192.168.3.10' 502 'plc-bench') '-I C:\SMT-Studio\head_link_service.py --parent-pid 4242 --host 192.168.3.10 --port 502 --mode plc-bench' 'arguments: the server form, with the path written with a backslash'
-Check-Eq (Get-HeadLinkArguments 'C:\SMT-Studio\' 4242 '192.168.3.10' 502 'plc-bench') '-I C:\SMT-Studio\head_link_service.py --parent-pid 4242 --host 192.168.3.10 --port 502 --mode plc-bench' 'arguments: a root with a trailing backslash gives the same path'
-Check-Eq (Get-HeadLinkArguments 'C:\SMT Studio' 4242 '192.168.3.10' 502 'plc-sim') '-I "C:\SMT Studio\head_link_service.py" --parent-pid 4242 --host 192.168.3.10 --port 502 --mode plc-sim' 'arguments: a root with a space is quoted'
+Check-Eq (Get-HeadLinkArguments 'C:\SMT-Studio' 4242 '192.168.3.10' 502 'plc-bench' 5000) '-I C:\SMT-Studio\head_link_service.py --parent-pid 4242 --host 192.168.3.10 --port 502 --mode plc-bench --abort-hold-ms 5000' 'arguments: the server form, with the path written with a backslash, and the abort hold (step S9b)'
+Check-Eq (Get-HeadLinkArguments 'C:\SMT-Studio\' 4242 '192.168.3.10' 502 'plc-bench' 5000) '-I C:\SMT-Studio\head_link_service.py --parent-pid 4242 --host 192.168.3.10 --port 502 --mode plc-bench --abort-hold-ms 5000' 'arguments: a root with a trailing backslash gives the same path'
+Check-Eq (Get-HeadLinkArguments 'C:\SMT Studio' 4242 '192.168.3.10' 502 'plc-sim' 1500) '-I "C:\SMT Studio\head_link_service.py" --parent-pid 4242 --host 192.168.3.10 --port 502 --mode plc-sim --abort-hold-ms 1500' 'arguments: a root with a space is quoted, and a configured hold reaches the text'
 
 $rdy = Read-HeadLinkReady 'HL1 READY port=40123 nudge=40124'
 Check ($rdy.ok -and ($rdy.tcp -eq 40123) -and ($rdy.nudge -eq 40124)) 'READY: the two ports of a good line are read'
@@ -379,6 +379,37 @@ Check ((-not $pNoFile.ok) -and ([string]$pNoFile.why).StartsWith('link.python is
 $script:headBackend = 'vendor-udp'
 $cfgV = Read-HeadLinkConfig $script:hbFile
 Check ((-not $cfgV.ok) -and ([string]$cfgV.why).Contains('no sidecar is started')) 'config: under vendor-udp no sidecar is configured'
+
+# ============ (S9b) plc.abort_hold_ms: absent is 5000, a whole number from 1 to 60000 is that value, anything else refuses the start ============
+# The file is written with a plc block that has the loopback endpoint and the interpreter; only the hold varies. The fields are written as
+# JSON text, so a string, a fraction, a boolean and null are each their own case.
+$ahPy = ([System.IO.Path]::GetFullPath('python3')).Replace('\', '\\')
+function Write-AbortHoldCfg($holdJson) {
+    $extra = ''
+    if ($null -ne $holdJson) { $extra = ',"abort_hold_ms":' + [string]$holdJson }
+    $p = Join-Path ([System.IO.Path]::GetTempPath()) ('head-backend-abort-' + [guid]::NewGuid().ToString('N') + '.json')
+    $text = '{"head":{"backend":"plc-sim"},"plc":{"host":"127.0.0.1","port":1502' + $extra + '},"link":{"python":"' + $ahPy + '"}}'
+    [System.IO.File]::WriteAllText($p, $text, (New-Object System.Text.UTF8Encoding($false)))
+    return $p
+}
+$script:headBackend = 'plc-sim'
+$ahAbsent = Read-HeadLinkConfig (Write-AbortHoldCfg $null)
+Check (($ahAbsent.ok) -and ([int]$ahAbsent.abort_hold_ms -eq 5000)) 'abort hold: absent gives the default, 5000 ms'
+$ahSet = Read-HeadLinkConfig (Write-AbortHoldCfg '1500')
+Check (($ahSet.ok) -and ([int]$ahSet.abort_hold_ms -eq 1500)) 'abort hold: a configured 1500 is read as 1500 ms'
+Check ((Read-HeadLinkConfig (Write-AbortHoldCfg '1')).abort_hold_ms -eq 1) 'abort hold: the lower edge, 1 ms, is read'
+Check ((Read-HeadLinkConfig (Write-AbortHoldCfg '60000')).abort_hold_ms -eq 60000) 'abort hold: the upper edge, 60000 ms, is read'
+foreach ($bad in @('0', '60001', '-5', '"1500"', '1.5', 'true', 'null')) {
+    $cb = Read-HeadLinkConfig (Write-AbortHoldCfg $bad)
+    Check ((-not $cb.ok) -and ([string]$cb.why).Contains('plc.abort_hold_ms') -and ([string]$cb.why).Contains('no sidecar is started')) ('abort hold: ' + $bad + ' refuses the start and names the key')
+}
+$argsHold = Get-HeadLinkArguments 'C:\SMT-Studio' 4242 '127.0.0.1' 1502 'plc-sim' 1500
+Check ($argsHold -ceq '-I C:\SMT-Studio\head_link_service.py --parent-pid 4242 --host 127.0.0.1 --port 1502 --mode plc-sim --abort-hold-ms 1500') 'abort hold: the configured value is on the sidecar command line as --abort-hold-ms'
+# The start passes the configured hold on: the builder's call in Start-HeadLinkProcess reads cfg.abort_hold_ms (checked on the syntax tree).
+$hlAst = [System.Management.Automation.Language.Parser]::ParseFile($Headplc, [ref]$null, [ref]$null)
+$startFn = @($hlAst.FindAll({ param($a) ($a -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($a.Name -ceq 'Start-HeadLinkProcess') }, $true))
+Check (($startFn.Count -eq 1) -and $startFn[0].Extent.Text.Contains('([int]$cfg.abort_hold_ms)')) 'abort hold: Start-HeadLinkProcess passes the configured hold to the argument builder'
+$script:headBackend = 'vendor-udp'
 
 # ============ (5) the HL1 send through stub sockets ============
 Check-Eq (Send-HeadLinkLine $null 'LINE') 'no_link' 'send: no socket is no_link'
@@ -676,7 +707,7 @@ $gbpText = [string]$gbpNode.Extent.Text
 $gbpDispatch = $gbpText.IndexOf("-clike 'plc-*'")
 $gbpPing = $gbpText.IndexOf('Get-BoardPortProblem $HeadIp')
 Check (($gbpDispatch -ge 0) -and ($gbpText.IndexOf('Get-HeadPlcProblem') -gt $gbpDispatch) -and ($gbpPing -gt $gbpDispatch)) '(10) Get-HeadBoardProblem answers from Get-HeadPlcProblem under a PLC backend, before its vendor ping'
-Check ((@(Get-CommandsNamed $srv 'Get-HeadPlcProblem')).Count -eq 1) '(10) Get-HeadPlcProblem is called once, in Get-HeadBoardProblem'
+Check ((@(Get-CommandsNamed $srv 'Get-HeadPlcProblem')).Count -eq 2) '(10) Get-HeadPlcProblem is called in Get-HeadBoardProblem and once more, in the readback of the Z heights (step S9b), and nowhere else'
 $wtNode = Get-FnNode $srv 'Wait-HeadPlcTicket'
 Check (($null -ne $wtNode) -and (@(Get-CommandsNamed $wtNode 'Test-StopRequested')).Count -ge 1 -and ([string]$wtNode.Extent.Text).Contains('1500')) '(10) Wait-HeadPlcTicket calls Test-StopRequested on each pass and is bounded at 1500 ms by default'
 $stwNode = Get-FnNode $srv 'Get-ServedStopText'

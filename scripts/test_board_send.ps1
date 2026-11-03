@@ -51,7 +51,9 @@ $FuncAst = [System.Management.Automation.Language.FunctionDefinitionAst]
 $IfAst = [System.Management.Automation.Language.IfStatementAst]
 
 # Plan step 13: the feeders', conveyor's, clamp's and rail's gate on a nozzle believed down (Get-NozzleDownBoardRefusal), and what it reads.
-$wantTop = 'Send-Head-Udp', 'Send-Gantry-Udp', 'Add-FeederStroke', 'Clear-FeederQueue', 'Start-BoardInit', 'Complete-BoardInit', 'Get-MonoMs', 'Get-NozzleDownBoardRefusal', 'Get-BelievedDownNozzles', 'Test-NozzleBelievedDown'
+# Step S10b: the gantry-board init route calls Test-GantryTokenMode, which golden check (4) runs. It reads $script:headBackend, which this test
+# never sets, so the vendor path runs and the route sends its golden frames.
+$wantTop = 'Send-Head-Udp', 'Send-Gantry-Udp', 'Add-FeederStroke', 'Clear-FeederQueue', 'Start-BoardInit', 'Complete-BoardInit', 'Get-MonoMs', 'Get-NozzleDownBoardRefusal', 'Get-BelievedDownNozzles', 'Test-NozzleBelievedDown', 'Test-GantryTokenMode'
 $topFns = @($top | Where-Object { $_ -is $FuncAst -and $wantTop -contains $_.Name })
 $realSends = (@($topFns | Where-Object { $_.Name -like 'Send-*-Udp' }) | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $feederFns = (@($topFns | Where-Object { $_.Name -notlike 'Send-*-Udp' }) | ForEach-Object { $_.Extent.Text }) -join "`n`n"

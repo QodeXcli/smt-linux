@@ -754,6 +754,302 @@ $zmcHandle = [IntPtr]::Zero
 $controllerConnected = $false
 [void](Try-ConnectZmc)
 
+# ------------------------------------------------------------ the gantry token, server side (step S10b; docs/HEAD-BACKEND.md sections 5.1 to 5.4)
+# Under plc-sim and plc-bench only. Under vendor-udp none of this sends or waits, and the backstop in Zmc-Exec does nothing. The token is a host rule:
+# it is enforced here (the Zmc-Exec backstop and the request and release functions) and in the sidecar (GantryArbiter). Nothing on the ZMC, the head
+# PLC or a drive enforces it, and a second process or a direct ZMC call that does not pass the backstop bypasses it.
+# WARNING: not a safety function. The standing residuals of docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs a person; there is
+# no external device monitoring and no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected.
+
+# The token state, main thread only. held: the sidecar granted G and it is not yet released. gepoch: the epoch of that grant. tokId: the id of the TOK
+# out (0 when none). tokSentStops and stops: the stop count when that TOK was sent, and the count now. grantMs: when the grant was taken (-1 before any).
+# orphan: the epoch of a grant that is to be released once the gantry is idle, or -1. lastDenyWhy: the reason of the last denial, for the text.
+$script:gantryToken = @{ held = $false; gepoch = [long]0; tokId = [long]0; tokSentStops = [long]0; stops = [long]0; grantMs = [double]-1.0; orphan = [long]-1; lastDenyWhy = '' }
+# The time (Get-MonoMs) of the last gantry MOVE that the backstop let through; -1 before any. The settle time counts from the later of it and the grant.
+$script:gantryLastMoveMs = -1.0
+# The raw motion verbs that the backstop holds back (docs/HEAD-BACKEND.md section 5.1). CONNECT( is not one of them, on purpose.
+$script:gantryMotionVerbPattern = '(?i)\b(MOVE\w*|VMOVE|FORWARD|REVERSE|DATUM|CONNPATH|CAMBOX|CAM|MOVELINK|MOVESLINK|MHELICAL|MSPHERICAL|ADDAX)\s*\('
+
+# Whether a command is a raw motion verb that the backstop holds back (section 5.1). Pure: it reads the pattern above and sends nothing.
+function Test-ZmcMotionVerb([string]$cmd) {
+    return ([string]$cmd -match $script:gantryMotionVerbPattern)
+}
+
+function Test-GantryTokenMode {
+    return (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench'))
+}
+
+function Test-GantryTokenHeld { return [bool]$script:gantryToken.held }
+
+function Test-GantryTokenBusy { return ([long]$script:gantryToken.tokId -gt 0) }
+
+function Get-GantryTokenLastDenyWhy { return [string]$script:gantryToken.lastDenyWhy }
+
+# The executor's denial bound and the route's wait, in ms (section 5.1). The constants live in headplc.ps1 with the other token constants.
+function Get-GantryTokenWaitMs {
+    if ($null -ne $script:headPlcTokenWaitMs) { return [double]$script:headPlcTokenWaitMs }
+    return 1000.0
+}
+function Get-GantryTokenRouteMs {
+    if ($null -ne $script:headPlcTokenRouteMs) { return [double]$script:headPlcTokenRouteMs }
+    return 300.0
+}
+
+# The refusal a gantry move answers with when the token is not granted (code gantry_token). English only: its Persian text is step S13's.
+function New-GantryTokenRefusal([string]$why) {
+    return (New-ActuatorRefusal ('The gantry token was not granted (' + $why + '). A gantry move waits until every Z is up and no Z is moving. Nothing was sent.') 'gantry_token')
+}
+
+# Whether the last Zmc-Exec call was refused by the backstop for want of the token.
+function Test-ZmcRefusedByToken {
+    if ($null -eq $script:zmcLast) { return $false }
+    return ([string]$script:zmcLast.refused -ceq 'gantry_token')
+}
+
+# The settle time (plc.gantry_settle_ms, default 150): the gantry must have been still this long after its last MOVE before G is released.
+function Get-GantrySettleMs {
+    $v = $null
+    try { if ($null -ne $script:headPlcCfg) { $v = $script:headPlcCfg.gantry_settle_ms } } catch { $v = $null }
+    $d = 0.0
+    if (([string]$v -ne '') -and [double]::TryParse([string]$v, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$d) -and ($d -ge 0.0) -and ($d -le 60000.0)) { return $d }
+    return 150.0
+}
+
+# Whether the Y2 follower is linked and still (section 5.2, item 3): LINK_AXIS(2) = 1 and VP_SPEED(2) = 0. An unreadable flag is false.
+function Test-GantryY2Still {
+    if (-not $controllerConnected) { return $false }
+    $link = Read-ZmcInteger "?LINK_AXIS(2)"
+    if (($null -eq $link) -or ([long]$link -ne 1)) { return $false }
+    $vp = Read-ZmcInteger "?VP_SPEED(2)"
+    if ($null -eq $vp) { return $false }
+    return ([long]$vp -eq 0)
+}
+
+# Whether the gantry has been still for the settle time since the later of its last MOVE and the last grant (section 5.1).
+function Test-GantrySettled([double]$nowMs) {
+    $since = [double]$script:gantryLastMoveMs
+    if ([double]$script:gantryToken.grantMs -gt $since) { $since = [double]$script:gantryToken.grantMs }
+    if ($since -lt 0.0) { return $true }
+    return (($nowMs - $since) -ge (Get-GantrySettleMs))
+}
+
+# The release conditions of section 5.1 that the server reads from the ZMC: no gantry move awaits its arrival, axes 0 and 1 are idle, Y2 is linked and
+# still, and the settle time has passed. An unreadable flag is false. Reads the ZMC; sends nothing.
+function Test-GantryIdleAttested([double]$nowMs) {
+    if ($null -ne $script:gantryTarget) { return $false }
+    if (-not (Test-AxesIdle)) { return $false }
+    if (-not (Test-GantryY2Still)) { return $false }
+    return (Test-GantrySettled $nowMs)
+}
+
+# Takes the answer to the TOK out, if the link has read one (Get-HeadPlcTokAnswer). A GRANT is held, unless a stop was carried out after the TOK was
+# sent: then the grant names an epoch the sidecar has moved past, it is an orphan, it is not held here, and the tick releases it once the gantry is idle.
+# A DENY is recorded with its reason. Returns 'GRANT', 'DENY' (an orphan counts as DENY: it is not granted here), or '' when no answer has come.
+function Read-GantryTokAnswer {
+    $gt = $script:gantryToken
+    $id = [long]$gt.tokId
+    if ($id -le 0) { return '' }
+    $a = $null
+    if ((Test-GantryTokenMode) -and ($null -ne ${function:Get-HeadPlcTokAnswer})) {
+        try { $a = Get-HeadPlcTokAnswer $id } catch { $a = $null }
+    }
+    $verb = ''
+    if ($null -ne $a) { $verb = [string]$a.verb }
+    if ($verb -ceq '') { return '' }
+    $gt.tokId = [long]0
+    if ($verb -ceq 'GRANT') {
+        if ([long]$gt.tokSentStops -ne [long]$gt.stops) {
+            $gt.orphan = [long]$a.gepoch
+            $gt.lastDenyWhy = 'a stop was carried out after the request, so its grant is released'
+            return 'DENY'
+        }
+        $gt.held = $true
+        $gt.gepoch = [long]$a.gepoch
+        $gt.grantMs = [double](Get-MonoMs)
+        $gt.lastDenyWhy = ''
+        return 'GRANT'
+    }
+    $why = [string]$a.why
+    if ([int]$a.ax -ge 0) { $why = $why + ' on axis ' + [string]$a.ax }
+    $gt.lastDenyWhy = $why
+    return 'DENY'
+}
+
+# Sends TOK want=G when none is out (Submit-HeadPlcTok). Returns 'sent', or why it was not sent. Nothing is waited for.
+function Send-GantryTokRequest {
+    if (Test-GantryTokenBusy) { return 'sent' }
+    $t = $null
+    if ((Test-GantryTokenMode) -and ($null -ne ${function:Submit-HeadPlcTok})) {
+        try { $t = Submit-HeadPlcTok } catch { $t = @{ ok = $false; id = [long]0; why = 'exception' } }
+    }
+    if ($null -eq $t) { return 'no_link' }
+    if (-not [bool]$t.ok) { return [string]$t.why }
+    $script:gantryToken.tokId = [long]$t.id
+    $script:gantryToken.tokSentStops = [long]$script:gantryToken.stops
+    return 'sent'
+}
+
+# Whether a Z move that has not reached DONE is pending on the server (section 5.1). A failure reads as pending: the request then refuses.
+function Test-GantryPendingZ {
+    $tickets = $null
+    if ($null -ne $script:headLink) { $tickets = $script:headLink.tickets }
+    if ((Test-GantryTokenMode) -and ($null -ne ${function:Test-HeadPlcAnyZPending})) {
+        try { return [bool](Test-HeadPlcAnyZPending $tickets) } catch { return $true }
+    }
+    return $false
+}
+
+# The route's request for G (section 5.1, Request-GantryToken). Returns $null when the server holds G, else the refusal to answer with (code
+# gantry_token). It refuses at once while a Z move is pending on the server, with no round trip. Otherwise it sends TOK want=G when none is out, and
+# waits up to 300 ms, serving a STOP (Test-StopRequested renews the lease). Under vendor-udp it returns $null and sends nothing.
+function Request-GantryToken {
+    if (-not (Test-GantryTokenMode)) { return $null }
+    [void](Read-GantryTokAnswer)
+    if (Test-GantryTokenHeld) { return $null }
+    if (Test-GantryPendingZ) { return (New-GantryTokenRefusal 'a Z move is pending on the server') }
+    $sent = Send-GantryTokRequest
+    if ($sent -cne 'sent') { return (New-GantryTokenRefusal ('TOK not sent: ' + $sent)) }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $got = Read-GantryTokAnswer
+        if (Test-GantryTokenHeld) { return $null }
+        if ($got -ceq 'DENY') { return (New-GantryTokenRefusal (Get-GantryTokenLastDenyWhy)) }
+        if ($sw.ElapsedMilliseconds -ge (Get-GantryTokenRouteMs)) { break }
+        if (Test-StopRequested) { return (New-GantryTokenRefusal 'a STOP was carried out while the request waited') }
+        Start-Sleep -Milliseconds 10
+    }
+    return (New-GantryTokenRefusal 'no answer within 300 ms')
+}
+
+# Releases G (section 5.1). The local hold is cleared before REL is sent, so no MOVE passes the backstop after the release. The caller has attested
+# the gantry idle. Returns the send's result.
+function Send-GantryTokRelease {
+    $gt = $script:gantryToken
+    $ge = [long]$gt.gepoch
+    $gt.held = $false
+    $r = 'no_link'
+    if ((Test-GantryTokenMode) -and ($null -ne ${function:Send-HeadPlcRel})) {
+        try { $r = [string](Send-HeadPlcRel $ge $true ([long]0)) } catch { $r = 'exception' }
+    }
+    return $r
+}
+
+# The route's release (section 5.1, Release-GantryTokenIfSettled), after an arrival wait: it judges a move the arrival read-back has not judged yet,
+# then waits at most the settle time (plus a margin), serving a STOP, for the gantry to be attested idle, and releases G. Returns $true when G was
+# released. $false leaves G to the tick's Update-GantryTokenRelease.
+function Release-GantryTokenIfSettled {
+    if (-not (Test-GantryTokenMode)) { return $false }
+    if (-not (Test-GantryTokenHeld)) { return $false }
+    $limit = (Get-GantrySettleMs) + 100.0
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        if ($null -ne $script:gantryTarget) { [void](Test-GantryArrived) }
+        if (Test-GantryIdleAttested ([double](Get-MonoMs))) { break }
+        if ($sw.ElapsedMilliseconds -ge $limit) { return $false }
+        if (Test-StopRequested) { return $false }
+        Start-Sleep -Milliseconds 10
+    }
+    [void](Send-GantryTokRelease)
+    return $true
+}
+
+# The tick's part of the token (section 5.1): it takes the answer to a TOK out, releases a held G once the gantry is attested idle, and releases an
+# orphan grant the same way. It reads the ZMC only while G is held or an orphan is owed. Returns 'released', 'orphan' or ''.
+function Update-GantryTokenRelease {
+    if (-not (Test-GantryTokenMode)) { return '' }
+    [void](Read-GantryTokAnswer)
+    $gt = $script:gantryToken
+    if ((-not [bool]$gt.held) -and ([long]$gt.orphan -lt 0)) { return '' }
+    if (-not (Test-GantryIdleAttested ([double](Get-MonoMs)))) { return '' }
+    if ([bool]$gt.held) {
+        [void](Send-GantryTokRelease)
+        return 'released'
+    }
+    $og = [long]$gt.orphan
+    $gt.orphan = [long]-1
+    $r = 'no_link'
+    if ((Test-GantryTokenMode) -and ($null -ne ${function:Send-HeadPlcRel})) {
+        try { $r = [string](Send-HeadPlcRel $og $true ([long]0)) } catch { $r = 'exception' }
+    }
+    return 'orphan'
+}
+
+# A stop revokes the token here, as the sidecar's stop revokes its own (section 5.1). Under plc only. No frame is sent and no request is made. A TOK
+# out is still read, and a grant for it is then an orphan.
+function Revoke-GantryTokenOnStop {
+    if (-not (Test-GantryTokenMode)) { return }
+    $gt = $script:gantryToken
+    $gt.held = $false
+    $gt.stops = [long]$gt.stops + 1
+    $gt.lastDenyWhy = 'a stop was carried out'
+}
+
+# The link lost (section 2.8): the sidecar that held G is gone or is being restarted, so the token state is cleared. No frame is sent.
+function Reset-GantryTokenState {
+    $gt = $script:gantryToken
+    $gt.held = $false
+    $gt.tokId = [long]0
+    $gt.orphan = [long]-1
+    $gt.lastDenyWhy = ''
+}
+
+# The Z-down gate of section 5.2 for one nozzle under plc (Get-HeadPlcZDownGate over eight facts, each read here). Null when a Z down may be sent,
+# else the refusal (text and code). Reads the ZMC and sends nothing. A fact that cannot be read is false.
+function Get-NozzleZDownTokenRefusal([int]$noz) {
+    if (-not (Test-GantryTokenMode)) { return $null }
+    $now = [double](Get-MonoMs)
+    $facts = @{
+        controllerConnected = [bool]$controllerConnected
+        gantryIdle = $false
+        y2Still = $false
+        gantryTargetClear = ($null -eq $script:gantryTarget)
+        settled = $false
+        tokenFree = ((-not (Test-GantryTokenHeld)) -and (-not (Test-GantryTokenBusy)))
+        rNotBusy = $false
+        nozzleReady = $false
+    }
+    if ([bool]$controllerConnected) {
+        $facts.gantryIdle = [bool](Test-AxesIdle)
+        $facts.y2Still = [bool](Test-GantryY2Still)
+    }
+    $facts.settled = [bool](Test-GantrySettled $now)
+    $tickets = $null
+    $fields = $null
+    if ($null -ne $script:headLink) {
+        $tickets = $script:headLink.tickets
+        if ($null -ne $script:headLink.st) { $fields = $script:headLink.st.fields }
+    }
+    if ((Test-GantryTokenMode) -and ($null -ne ${function:Test-HeadPlcRBusy})) {
+        try { $facts.rNotBusy = (-not [bool](Test-HeadPlcRBusy $tickets $noz)) } catch { $facts.rNotBusy = $false }
+    }
+    if ((Test-GantryTokenMode) -and ($null -ne ${function:Test-HeadPlcNozzleReady})) {
+        try { $facts.nozzleReady = [bool](Test-HeadPlcNozzleReady $noz $fields) } catch { $facts.nozzleReady = $false }
+    }
+    $g = $null
+    if ((Test-GantryTokenMode) -and ($null -ne ${function:Get-HeadPlcZDownGate})) {
+        try { $g = Get-HeadPlcZDownGate $facts } catch { $g = $null }
+    }
+    if ($null -eq $g) { return (New-ActuatorRefusal 'Z down refused: the gate could not run. Nothing was sent.' 'z_down_no_gantry_state') }
+    if ([bool]$g.ok) { return $null }
+    return (New-ActuatorRefusal ('Z down refused (nozzle ' + [string]$noz + '): ' + [string]$g.why + '. Nothing was sent.') ([string]$g.code))
+}
+
+# The strict belief of one nozzle under plc (section 5.4): Test-HeadPlcNozzleBelievedDown over the newest ST and the tickets. Until a status has been
+# read, a nozzle is believed down. A failure reads as down (fail closed).
+function Test-NozzleBelievedDownPlc([int]$noz) {
+    if ($null -eq $script:headLink) { return $true }
+    if ($null -eq $script:headLink.st) { return $true }
+    if ((Test-GantryTokenMode) -and ($null -ne ${function:Test-HeadPlcNozzleBelievedDown})) {
+        try {
+            $lim = [double][Math]::Round([double]$motionCfg.z_travel_clear_mm * [double]$headCfg.z_pulses_per_mm)
+            $plcPpm = $null
+            if ($null -ne $script:headPlcCfg) { $plcPpm = $script:headPlcCfg.z_pulses_per_mm }
+            return [bool](Test-HeadPlcNozzleBelievedDown $noz $script:headLink.st.fields $script:headLink.tickets $lim $headCfg.z_pulses_per_mm $plcPpm ([bool]$script:headPlcR8Declared))
+        } catch { return $true }
+    }
+    return $true
+}
+
 # The ZMC's answer to a command. A call waits up to 1000 ms, or what a wait has set in $script:zmcCallTimeoutMs
 # for its poll (Wait-IdleServingStop sets 100 ms; null otherwise).
 $script:zmcCallTimeoutMs = $null
@@ -771,6 +1067,16 @@ function Zmc-Exec([string]$cmd) {
     $callStart = 0.0
     try { $callStart = [double](Get-MonoMs) } catch { $callStart = 0.0 }
     $script:zmcLast = @{ cmd = $cmd; rc = $null; ms = 0.0 }
+    # Step S10b (section 5.1, the backstop): under plc a raw motion verb is not sent unless the server holds the gantry token. Nothing is sent, and the
+    # answer is null with zmcLast.refused set, so the caller answers gantry_token. A motion verb sent while the token is held stamps the time the
+    # settle time counts from. Not a safety function: a direct ZMC call that does not pass here is not held back by it.
+    if ((([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) -and (Test-ZmcMotionVerb $cmd)) {
+        if (-not [bool]$script:gantryToken.held) {
+            $script:zmcLast = @{ cmd = $cmd; rc = $null; ms = 0.0; refused = 'gantry_token' }
+            return $null
+        }
+        $script:gantryLastMoveMs = [double](Get-MonoMs)
+    }
     if (-not $controllerConnected -or $zmcHandle -eq [IntPtr]::Zero) { return "" }
     $timeoutMs = 1000
     if ($null -ne $script:zmcCallTimeoutMs) { $timeoutMs = [int]$script:zmcCallTimeoutMs }
@@ -5242,6 +5548,11 @@ function Invoke-FeederVisit([string]$idText) {
     if ($st.problem) { return (New-CycleProblem $st.problem "feeders_file") }
     $rec = $st.data.feeders[[string]$fd]
     if ($null -eq $rec -or $null -eq $rec.x_mm) { return (New-CycleProblem ("feeder " + $fd + " has no taught position yet - teach it first") "feeder_not_taught") }
+    # Step S10b (section 5.1): under plc the move needs the token, which this route asks for before it.
+    if (Test-GantryTokenMode) {
+        $tkFeeder = Request-GantryToken
+        if ($null -ne $tkFeeder) { return (New-CycleFailure ([string]$tkFeeder.text) ([string]$tkFeeder.code)) }
+    }
     $refusal = Start-GantryMoveTo ([double]$rec.x_mm) ([double]$rec.y_mm) 0
     if ($null -ne $refusal) { return (New-CycleFailure ([string]$refusal.text) ([string]$refusal.code)) }
     $note = ""
@@ -6478,6 +6789,8 @@ function Get-SetupStatusAnswer {
 # the effect of 106r on a Z lift is unproven. A nozzle whose height is unknown (not homed) is believed up here, as
 # before this step: that is an open decision, not a closed hole (docs/SAFETY-RESIDUALS.md, 2026-10-21, step 13).
 function Test-NozzleBelievedDown([int]$noz, [double]$now) {
+    # Step S10b (section 5.4): under plc the belief is the head PLC's, strict, from the ST count and the tickets (Test-NozzleBelievedDownPlc).
+    if (Test-GantryTokenMode) { return (Test-NozzleBelievedDownPlc $noz) }
     $lim = [int][Math]::Round($motionCfg.z_travel_clear_mm * $headCfg.z_pulses_per_mm)
     if ([int]$machineState.z_heights["z_$noz"] -gt $lim) { return $true }
     if ($null -eq $machineState.z_state) { return $false }
@@ -6876,6 +7189,11 @@ function Move-NozzleZPlc([int]$noz, [int]$steps) {
             if ($null -ne $sr) { $script:headPlcLastCode = [string]$sr.code; return [string]$sr.text }
             $why = Get-HeadBoardProblem
             if ($why) { $script:headPlcLastCode = 'head_plc_link_down'; return ('Head board command not delivered: ' + [string]$why + '.') }
+            # Step S10b (section 5.2): the Z-down gate for a move down, before anything is recorded or submitted.
+            if ($steps -gt 0) {
+                $zg = Get-NozzleZDownTokenRefusal $noz
+                if ($null -ne $zg) { $script:headPlcLastCode = [string]$zg.code; return [string]$zg.text }
+            }
             $plcPpm = Get-HeadPropertyValue $script:headPlcCfg 'z_pulses_per_mm'
             $mot = Get-HeadPropertyValue $script:headPlcCfg 'motion'
             $zSpeed = Get-HeadPropertyValue $mot 'z_speed'
@@ -7371,7 +7689,10 @@ function Get-TrapezoidMs([double]$mm, [double]$vMmS, [double]$accMmS2, [double]$
 # A refused MOVE is not proof that the axis stayed still: the controller may have started it before it answered, and the
 # CANCEL sent after the refusal is the only thing that stops it. The text says so, and says the target was not recorded.
 function Invoke-GantryMoveCommand([int]$axis, [long]$pulses) {
+    # Step S10b (section 5.1): under plc the MOVE needs the token, which the caller has requested. Nothing is sent without it.
+    if ((Test-GantryTokenMode) -and (-not (Test-GantryTokenHeld))) { return (New-GantryTokenRefusal ('the gantry token is not held for the MOVE on axis ' + [string]$axis)) }
     Zmc-Exec ("MOVE(" + $pulses + ")") | Out-Null
+    if (Test-ZmcRefusedByToken) { return (New-GantryTokenRefusal ('the MOVE on axis ' + [string]$axis + ' was refused by the backstop')) }
     $rc = $script:zmcLastRc
     $after = " CANCEL was sent to both axes, and its answer is not read. The axis may already have moved before that CANCEL, so its position was not confirmed and must be read back before the next command. The target was not recorded."
     if ($null -eq $rc) { return (New-ActuatorRefusal ("ZMC not answering: the MOVE on axis $axis got no return code." + $after)) }
@@ -7439,6 +7760,17 @@ function Start-GantryMoveTo([double]$x, [double]$y, [double]$capMmS = 0, [bool]$
     $lenMm = Get-GantryMoveLengthMm ([Math]::Abs($dx) / $ppmX) ([Math]::Abs($dy) / $ppmY)
     $why = Get-NozzleTravelProblem $lenMm
     if ($why -and $raiseFirst) { $rr = Invoke-RaiseNozzlesForMove; if ($null -ne $rr) { return $rr }; $why = Get-NozzleTravelProblem $lenMm }
+    if ($why) { return (New-ActuatorRefusal $why) }
+    # Step S10b (section 5.1): under plc the move needs the token before its first profile write. With $raiseFirst the route asks here, after the
+    # raise (Request-GantryToken waits). The cycle and the feeder visit ask before they call, and the cycle's move op has asked already.
+    if (Test-GantryTokenMode) {
+        if ($raiseFirst) {
+            $tkRaise = Request-GantryToken
+            if ($null -ne $tkRaise) { return $tkRaise }
+        } elseif (-not (Test-GantryTokenHeld)) {
+            return (New-GantryTokenRefusal 'the gantry token is not held for this move')
+        }
+    }
     if ($why) { return (New-ActuatorRefusal $why) }
     $vX = Get-AxisProfileMmS 0 $capMmS
     $vY = Get-AxisProfileMmS 1 $capMmS
@@ -8615,7 +8947,13 @@ function Exit-HomeSensor([int]$axis, [int]$datumIn, [int]$ctrlDir, [int]$activeL
     $maxMm = [Math]::Abs($homingCfg.sensor_escape_max_mm)
     $maxPulses = [int][Math]::Round($maxMm * $pulsesPerMm)
     Zmc-Exec "BASE($axis)" | Out-Null
+    # Step S10b (section 5.1): under plc the escape MOVE needs the token. A denial returns its text before any wait (the caller answers with it).
+    if (Test-GantryTokenMode) {
+        $tkEscape = Request-GantryToken
+        if ($null -ne $tkEscape) { return [string]$tkEscape.text }
+    }
     Zmc-Exec ("MOVE(" + (-$ctrlDir * $maxPulses) + ")") | Out-Null
+    if (Test-ZmcRefusedByToken) { $tkEscRef = New-GantryTokenRefusal 'the escape MOVE was refused by the backstop'; return [string]$tkEscRef.text }
     $timeoutMs = [int](($maxPulses / [Math]::Max(1, $homingCfg.search_speed)) * 1000) + 5000
     $r = Wait-HomeEdge $axis $datumIn $activeLevel $timeoutMs
     switch ($r.how) {
@@ -8767,12 +9105,18 @@ function Invoke-GantryHome([object[]]$axes) {
         #    search that has not met its sensor by then is not moving toward it. The MOVEs go
         #    out last axis first, so BASE is left on X, which from the stop position meets
         #    its sensor first and so is cancelled with no BASE round trip in between.
+        # Step S10b (section 5.1): under plc the search MOVEs below need the token, requested once before the first one. A denial answers at once.
+        if (Test-GantryTokenMode) {
+            $tkSearch = Request-GantryToken
+            if ($null -ne $tkSearch) { return @{ err = [string]$tkSearch.text } }
+        }
         $timeoutMs = 0
         for ($i = $axes.Count - 1; $i -ge 0; $i--) {
             $a = $axes[$i]
             $pulses = [int][Math]::Round([Math]::Abs($a.maxMm) * $a.ppm)
             Zmc-Exec ("BASE(" + $a.axis + ")") | Out-Null
             Zmc-Exec ("MOVE(" + ($a.dir * $pulses) + ")") | Out-Null
+            if (Test-ZmcRefusedByToken) { $tkSearchRef = New-GantryTokenRefusal 'the search MOVE was refused by the backstop'; return @{ err = [string]$tkSearchRef.text } }
             $timeoutMs = [Math]::Max($timeoutMs, [int](($pulses / [Math]::Max(1, $homingCfg.search_speed)) * 1000) + 5000)
         }
         $r = Wait-HomeEdges $axes $axes[0].axis $timeoutMs
@@ -8797,7 +9141,12 @@ function Invoke-GantryHome([object[]]$axes) {
             # A STOP that arrived during the wait before this move ends the search before the move (production-cycle plan step 7).
             if (Test-StopRequested) { return @{ err = (Get-ServedStopText "Stopped by the operator during homing." "homing") } }
             Set-AxisParams $a.axis ([ordered]@{ SPEED = $homingCfg.creep_speed })
+            if (Test-GantryTokenMode) {
+                $tkCreep = Request-GantryToken
+                if ($null -ne $tkCreep) { return @{ err = [string]$tkCreep.text } }
+            }
             Zmc-Exec ("MOVE(" + (-$a.dir * $escPulses) + ")") | Out-Null
+            if (Test-ZmcRefusedByToken) { $tkCreepRef = New-GantryTokenRefusal 'the creep MOVE was refused by the backstop'; return @{ err = [string]$tkCreepRef.text } }
             $creepMs = [int](($escPulses / [Math]::Max(1, $homingCfg.creep_speed)) * 1000) + 5000
             $e = Wait-HomeEdge $a.axis $a.input $a.level $creepMs
             switch ($e.how) {
@@ -9363,6 +9712,12 @@ function Update-HeadPlcLink {
     # drain and of a failed REQ write), one journal row each, in the order they were queued. Behind the backend test in its own function.
     # Step S9d adds the LOST rows of the drain, the DONE rows of a RES st=DONE line, and the labelled row of a REFUSED or EXPIRED after a DONE.
     if ($null -ne ${function:Apply-HeadPlcTicketRows}) { Apply-HeadPlcTicketRows }
+    # Step S10b (section 5.1): the token's answers are read and a held G is released once the gantry is attested idle and settled. A lost link clears
+    # the token state, since the sidecar that held G is gone or is being restarted. Both functions test the backend.
+    if (($null -ne $script:headLink) -and (([bool]$script:headLink.lost) -or (-not [bool]$script:headLink.linkUp))) {
+        if ($null -ne ${function:Reset-GantryTokenState}) { try { Reset-GantryTokenState } catch { } }
+    }
+    if ($null -ne ${function:Update-GantryTokenRelease}) { try { [void](Update-GantryTokenRelease) } catch { } }
     if ($null -ne ${function:Sync-HeadPlcZHeights}) { Sync-HeadPlcZHeights }
 }
 
@@ -9423,6 +9778,8 @@ function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '
     # Production-cycle plan step 12: a gantry move awaited by the arrival read-back is forgotten first, before any stage
     # that could throw, so that no later tick judges that move once a stop has been taken.
     $script:gantryTarget = $null
+    # Step S10b (section 5.1): a stop revokes the gantry token here, as the sidecar revokes its own. Under plc only, and no frame is sent.
+    if ($null -ne ${function:Revoke-GantryTokenOnStop}) { try { Revoke-GantryTokenOnStop } catch { } }
     # A homing search that failed in this request has already sent stages 0 and 1 and
     # RAPIDSTOP(2) (Stop-HomingSearch): this stop continues its record. Taken once, whatever
     # the request.
@@ -10962,15 +11319,22 @@ while ($listener.IsListening) {
                 # Execute Real Motion on ZMC
                 # Plan step 13: the jog's length is counted against the travel allowance since a nozzle went below clear (before the MOVE).
                 Add-GantryTravelSinceClear $mm
+                # Step S10b (section 5.1): under plc the jog's MOVE needs the token. A denial is answered before the profile write and the MOVE.
+                if (Test-GantryTokenMode) {
+                    $tkJog = Request-GantryToken
+                    if ($null -ne $tkJog) { Send-Refusal ([string]$tkJog.text) ([string]$tkJog.code); continue }
+                }
                 if ($true) {
                     if ($axis -eq "x") {
                         $pulses = $cal.x_sign * [int][Math]::Round($mm * $cal.pulses_per_mm_x)
                         Set-GantryProfile 0
                         Zmc-Exec "MOVE($pulses)"
+                        if (Test-ZmcRefusedByToken) { $tkJogRef = New-GantryTokenRefusal 'the jog MOVE was refused by the backstop'; Send-Refusal ([string]$tkJogRef.text) ([string]$tkJogRef.code); continue }
                     } elseif ($axis -eq "y") {
                         $pulses = [int][Math]::Round($mm * $cal.pulses_per_mm_y)
                         Set-GantryProfile 1
                         Zmc-Exec "MOVE($pulses)"
+                        if (Test-ZmcRefusedByToken) { $tkJogRef = New-GantryTokenRefusal 'the jog MOVE was refused by the backstop'; Send-Refusal ([string]$tkJogRef.text) ([string]$tkJogRef.code); continue }
                     }
                     $machineState.last = "Moving $axis by $mm mm (target: X=$targetX mm, Y=$targetY mm)"
                 }
@@ -11024,8 +11388,14 @@ while ($listener.IsListening) {
                 # Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief;
                 # and no software stop is proven to reach the head board's Z lifts (106r is unproven).
                 if ([Math]::Abs($dx) -gt 0.01) {
+                    # Step S10b (section 5.1): under plc the X MOVE needs the token. A denial answers before the profile write and the MOVE.
+                    if (Test-GantryTokenMode) {
+                        $tkParkX = Request-GantryToken
+                        if ($null -ne $tkParkX) { Send-Refusal ([string]$tkParkX.text) ([string]$tkParkX.code); continue }
+                    }
                     Set-GantryProfile 0 200
                     Zmc-Exec ("MOVE(" + ($cal.x_sign * [int][Math]::Round($dx * $cal.pulses_per_mm_x)) + ")") | Out-Null
+                    if (Test-ZmcRefusedByToken) { $tkParkXRef = New-GantryTokenRefusal 'the park X MOVE was refused by the backstop'; Send-Refusal ([string]$tkParkXRef.text) ([string]$tkParkXRef.code); continue }
                     # STOP is served during this wait; its answer follows the 300 ms WDOG wait (see above).
                     $parkErr = Wait-GantryServingStop 30000 "parking" "park X"
                     if ($parkErr) {
@@ -11036,8 +11406,14 @@ while ($listener.IsListening) {
                 if ([Math]::Abs($dy) -gt 0.01) {
                     # A STOP that has arrived since the X wait ended is served before Y moves (production-cycle plan step 7).
                     if (Test-StopRequested) { Send-Json $machineState; continue }
+                    # Step S10b (section 5.1): under plc the Y MOVE needs the token, as the X MOVE did (the token is still held unless released).
+                    if (Test-GantryTokenMode) {
+                        $tkParkY = Request-GantryToken
+                        if ($null -ne $tkParkY) { Send-Refusal ([string]$tkParkY.text) ([string]$tkParkY.code); continue }
+                    }
                     Set-GantryProfile 1 120
                     Zmc-Exec ("MOVE(" + [int][Math]::Round($dy * $cal.pulses_per_mm_y) + ")") | Out-Null
+                    if (Test-ZmcRefusedByToken) { $tkParkYRef = New-GantryTokenRefusal 'the park Y MOVE was refused by the backstop'; Send-Refusal ([string]$tkParkYRef.text) ([string]$tkParkYRef.code); continue }
                     # STOP is served during this wait; its answer follows the 300 ms WDOG wait (see above).
                     $parkErr = Wait-GantryServingStop 30000 "parking" "park Y"
                     if ($parkErr) {
@@ -11045,6 +11421,8 @@ while ($listener.IsListening) {
                         Enter-SafeState "Park: Y did not arrive within 30 s" "move_timeout"; Send-Json $machineState; continue
                     }
                 }
+                # Step S10b (section 5.1): the park waited for its arrival, so the token is released once the gantry has settled (under plc only).
+                if (Test-GantryTokenMode) { [void](Release-GantryTokenIfSettled) }
                 Sync-Hardware-State
                 $machineState.last = "Parked at X=" + $gantryCfg.park_x_mm + " Y=" + $gantryCfg.park_y_mm + " mm"
                 Send-Json $machineState
@@ -11517,12 +11895,21 @@ while ($listener.IsListening) {
                 # stroke, not a search. Both ends of the line are inside the soft limits (checked
                 # above), so every point between them is too.
                 $machineState.last = "Homing: moving to the stop position..."
+                # Step S10b (section 5.1): under plc the stop-position MOVEs need the token. A denial enters homing_failed with its text, before any wait.
+                if (Test-GantryTokenMode) {
+                    $tkStop = Request-GantryToken
+                    if ($null -ne $tkStop) { Enter-SafeState ([string]$tkStop.text) "homing_failed"; $machineState.homing_active = $false; Send-Refusal ([string]$tkStop.text) ([string]$tkStop.code); continue }
+                }
                 Set-GantryProfile 0
                 Zmc-Exec ("MOVE(" + ($cal.x_sign * [int][Math]::Round(($stopX - $xNow) * $cal.pulses_per_mm_x)) + ")") | Out-Null
+                if (Test-ZmcRefusedByToken) { $tkStopRef = New-GantryTokenRefusal 'the stop-position MOVE was refused by the backstop'; Enter-SafeState ([string]$tkStopRef.text) "homing_failed"; $machineState.homing_active = $false; Send-Refusal ([string]$tkStopRef.text) ([string]$tkStopRef.code); continue }
                 Set-GantryProfile 1
                 Zmc-Exec ("MOVE(" + [int][Math]::Round(($stopY - $yNow) * $cal.pulses_per_mm_y) + ")") | Out-Null
+                if (Test-ZmcRefusedByToken) { $tkStopRefY = New-GantryTokenRefusal 'the stop-position MOVE was refused by the backstop'; Enter-SafeState ([string]$tkStopRefY.text) "homing_failed"; $machineState.homing_active = $false; Send-Refusal ([string]$tkStopRefY.text) ([string]$tkStopRefY.code); continue }
                 $err = Wait-IdleServingStop 30000 "the move to the stop position"
                 if ($err) { Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue }
+                # Step S10b (section 5.1): the stop position waited for its arrival, so the token is released once the gantry has settled (under plc only).
+                if (Test-GantryTokenMode) { [void](Release-GantryTokenIfSettled) }
 
                 $machineState.homing_active = $false
                 Sync-Hardware-State
@@ -12168,6 +12555,12 @@ while ($listener.IsListening) {
             if ($urlPath -eq "/api/gantry-board/init") {
                 if (-not (Test-Armed)) { continue }
                 if (-not (Test-GantryBoardReachable)) { continue }
+                # Step S10b (section 5.1): under plc the vendor's parameter frames need the token, and are refused while the ZMC is connected, because it owns X and Y.
+                if (Test-GantryTokenMode) {
+                    if ([bool]$controllerConnected) { Send-Refusal "Gantry board init refused: the ZMC is connected and owns X and Y, so a parameter frame to the gantry board could command an axis it also commands. Nothing was sent." "gantry_board_zmc_owns_axes"; continue }
+                    $tkInit = Request-GantryToken
+                    if ($null -ne $tkInit) { Send-Refusal ([string]$tkInit.text) ([string]$tkInit.code); continue }
+                }
                 $frames = @("10666r", "5111333S", "5213500S", "6110S", "6210S", "7150S", "7250S", "73400S",
                             "74800S", "815S", "825S", "91900S", "92900S", "10187k")
                 # The first frame that cannot be sent ends the push: the rest, 10187k among them
@@ -12802,15 +13195,22 @@ while ($listener.IsListening) {
                     $deltaX = $safeX - $curX
                     $deltaY = $safeY - $curY
 
+                    # Step S10b (section 5.1): under plc the moves need the token. A denial is answered before the light, the wait and the nozzle.
+                    if ((Test-GantryTokenMode) -and (([Math]::Abs($deltaX) -gt 0.005) -or ([Math]::Abs($deltaY) -gt 0.005))) {
+                        $tkBc = Request-GantryToken
+                        if ($null -ne $tkBc) { Send-Refusal ([string]$tkBc.text) ([string]$tkBc.code); continue }
+                    }
                     if ([Math]::Abs($deltaX) -gt 0.005) {
                         $pulsesX = $cal.x_sign * [int][Math]::Round($deltaX * $cal.pulses_per_mm_x)
                         Set-GantryProfile 0 300
                         Zmc-Exec "MOVE($pulsesX)"
+                        if (Test-ZmcRefusedByToken) { $tkBcRef = New-GantryTokenRefusal 'the bottom-camera MOVE was refused by the backstop'; Send-Refusal ([string]$tkBcRef.text) ([string]$tkBcRef.code); continue }
                     }
                     if ([Math]::Abs($deltaY) -gt 0.005) {
                         $pulsesY = [int][Math]::Round($deltaY * $cal.pulses_per_mm_y)
                         Set-GantryProfile 1 160
                         Zmc-Exec "MOVE($pulsesY)"
+                        if (Test-ZmcRefusedByToken) { $tkBcRefY = New-GantryTokenRefusal 'the bottom-camera MOVE was refused by the backstop'; Send-Refusal ([string]$tkBcRefY.text) ([string]$tkBcRefY.code); continue }
                     }
                     # MOVE does not wait. The nozzle must not come down until the gantry has arrived.
                     # The wait serves STOP (production-cycle plan step 6): a STOP ends this request
@@ -12821,6 +13221,8 @@ while ($listener.IsListening) {
                     $bcErr = Wait-GantryServingStop 20000 "moving to the bottom camera" "the move to the bottom camera"
                     $moved = ($bcErr -eq "")
                     $bcStopped = ($script:idleWaitOutcome -eq "stopped")
+                    # Step S10b (section 5.1): the arrival wait is over, so the token is released once settled, before the Z down (under plc only).
+                    if (Test-GantryTokenMode) { [void](Release-GantryTokenIfSettled) }
                 }
 
                 if (-not $moved -and $bcStopped) { Send-Json $machineState; continue }

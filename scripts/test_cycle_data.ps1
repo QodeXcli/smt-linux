@@ -107,7 +107,9 @@ function Get-TopFunctionText([string[]]$names) {
     }
     return ($out -join "`n`n")
 }
-$serverFnText = Get-TopFunctionText @('Test-FiniteNumber', 'Get-CalibFrame', 'Read-CalibFile', 'Write-JsonAtomic', 'New-ActuatorRefusal', 'Get-ArmedRefusal', 'Get-GantryReadyProblem', 'Get-GantryOffTargetRefusal', 'Get-HeadRebootedText')
+# Step S10b: the section's feeder visit calls Test-GantryTokenMode, so it is loaded too. It reads $script:headBackend, which this test never sets,
+# so the vendor path runs and no token request is made (the token's own calls are not loaded, and are not reached).
+$serverFnText = Get-TopFunctionText @('Test-FiniteNumber', 'Get-CalibFrame', 'Read-CalibFile', 'Write-JsonAtomic', 'New-ActuatorRefusal', 'Get-ArmedRefusal', 'Get-GantryReadyProblem', 'Get-GantryOffTargetRefusal', 'Get-HeadRebootedText', 'Test-GantryTokenMode')
 
 function Get-TopAssignText([string[]]$names) {
     $out = New-Object System.Collections.ArrayList

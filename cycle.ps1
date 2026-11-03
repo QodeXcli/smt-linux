@@ -2079,7 +2079,9 @@ function Resolve-RunRefusal($r, $refusal) {
     # A ZMC that stopped answering shows up as the gantry gates' own words ("Gantry moving", "Axes still moving": the idle flags could not
     # be read), so those words name the ZMC when the link is down or the ZMC's last call got no return code or a non-zero one.
     $zmcSilent = ((-not [bool]$controllerConnected) -or ($null -ne $script:zmcLast -and ($null -eq $script:zmcLast.rc -or [int]$script:zmcLast.rc -ne 0)))
-    if ($text -like 'ZMC refused*' -or $text -like 'The * profile was not written*' -or $text -like 'The Y MOVE was not sent*') { $fc = 'zmc_move_refused' }
+    # Step S10b: a refusal coded gantry_token maps to op_refused before the text patterns. RUN_FA has no run code for it yet (step S12).
+    if ($code -ceq 'gantry_token') { $fc = 'op_refused' }
+    elseif ($text -like 'ZMC refused*' -or $text -like 'The * profile was not written*' -or $text -like 'The Y MOVE was not sent*') { $fc = 'zmc_move_refused' }
     elseif ($text -like 'ZMC not answering*' -or $text -like 'ZMC not connected*') { $fc = 'zmc_not_answering' }
     elseif ($zmcSilent -and ($text -like 'Gantry moving*' -or $text -like 'Axes still moving*')) { $fc = 'zmc_not_answering' }
     elseif ([bool]$machineState.head_needs_reset) { $fc = 'head_rebooted' }
@@ -2398,6 +2400,34 @@ function Resolve-RunReleasing($r) {
 
 # --- one op ----------------------------------------------------------------------------------------------------------------------
 
+# Step S10b (section 5.1, Step-GantryTokenRequest): the executor's request for the gantry token. It never waits. It returns 'held' (the server holds G),
+# 'pending' (a TOK is out, or none is needed yet), 'denied' (the last answer was DENY, or a Z move is pending on the server, and the denial has lasted
+# less than token_wait_ms) or 'refused' (the denial has lasted token_wait_ms, or the TOK could not be sent: the op then faults with gantry_token).
+# Under vendor-udp it returns 'held' and sends nothing. $op keeps the start of a denial, so an op that is dropped leaves none behind.
+function Step-GantryTokenRequest($op) {
+    if (-not (Test-GantryTokenMode)) { return 'held' }
+    $now = [double](Get-MonoMs)
+    $ans = Read-GantryTokAnswer
+    if (Test-GantryTokenHeld) { $op.token_denied_ms = $null; return 'held' }
+    if (($ans -ceq 'DENY') -and ($null -eq $op.token_denied_ms)) { $op.token_denied_ms = $now }
+    if ($null -ne $op.token_denied_ms) {
+        if (($now - [double]$op.token_denied_ms) -gt (Get-GantryTokenWaitMs)) { return 'refused' }
+    }
+    if (Test-GantryTokenBusy) {
+        if ($null -eq $op.token_denied_ms) { return 'pending' }
+        return 'denied'
+    }
+    if (Test-GantryPendingZ) {
+        if ($null -eq $op.token_denied_ms) { $op.token_denied_ms = $now }
+        $script:gantryToken.lastDenyWhy = 'a Z move is pending on the server'
+        return 'denied'
+    }
+    $sent = Send-GantryTokRequest
+    if ($sent -cne 'sent') { $script:gantryToken.lastDenyWhy = 'TOK not sent: ' + $sent; return 'refused' }
+    if ($null -eq $op.token_denied_ms) { return 'pending' }
+    return 'denied'
+}
+
 # Runs one op. Returns
 #   'done'    - the op is complete (a move was issued, a wait is over, a count was made): the caller goes on to the next;
 #   'wait'    - the op is waiting on a deadline or on the tick's read-back: the caller returns, and the op is asked again on the next tick;
@@ -2428,6 +2458,11 @@ function Invoke-RunOp($r, $op) {
     }
 
     if ($k -ceq 'move') {
+        # Step S10b (section 5.1): under plc the gantry move waits for the token before anything is recorded. 'held' lets it go; 'pending' and 'denied'
+        # keep the op current; 'refused' faults with gantry_token, which Resolve-RunRefusal maps to op_refused.
+        $tkState = [string](Step-GantryTokenRequest $op)
+        if ($tkState -ceq 'refused') { return (Resolve-RunRefusal $r (New-GantryTokenRefusal (Get-GantryTokenLastDenyWhy))) }
+        if ($tkState -cne 'held') { return 'wait' }
         if ([bool]$op.first) { $r.place_start_ms = $now }
         # The move to the PLACE point of a production placement (step 21 review): the held part's entry says it is on its way ('to_place') in the
         # checkpoint BEFORE the move is sent, so a server that dies with the carriage under way does not remember a part still at the feeder.
@@ -2524,6 +2559,14 @@ function Invoke-RunOp($r, $op) {
         if ($k -ceq 'z_down') { $steps = [int][Math]::Round([double]$op.mm * [double]$r.z_ppm) - $cur }
         else { $steps = -$cur }
         if (($k -ceq 'z_down' -and $steps -le 0) -or ($k -ceq 'z_up' -and $steps -ge 0)) { return 'done' }
+        # Step S10b (section 5.1, the executor's wait for G): under plc a Z down waits while the server holds G or a TOK is out, for at most token_wait_ms
+        # (the tick releases G after the settle time), and then faults with gantry_token. Nothing is sent while it waits.
+        if (($k -ceq 'z_down') -and (Test-GantryTokenMode) -and ((Test-GantryTokenHeld) -or (Test-GantryTokenBusy))) {
+            if ($null -eq $op.token_since_ms) { $op.token_since_ms = $now }
+            if (($now - [double]$op.token_since_ms) -le (Get-GantryTokenWaitMs)) { return 'wait' }
+            Stop-RunFault $r 'op_refused' ('gantry_token: the gantry token was still held or requested ' + [string][int](Get-GantryTokenWaitMs) + ' ms after nozzle ' + [string]$n + ' was to go down, so it stays up')
+            return 'fault'
+        }
         # A production place (step 21): the nozzle's held entry says it is AT THE PLACE POINT before the frame that takes it down leaves, and the
         # checkpoint says so too. A head reset that lets go of a part there (00<n>q, vacuum off, wherever the nozzle is) can leave it on the board,
         # and the stop recovery counts such a placement placed and unverified instead of picking another part for it: a gap the operator can see,

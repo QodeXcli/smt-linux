@@ -154,8 +154,11 @@ $denied = @('Send-Head-Udp', 'Send-Gantry-Udp', 'Send-VacuumFrame', 'Send-Sentin
 $hit = @()
 foreach ($d in $denied) { if ($cmdNames.ContainsKey($d)) { $hit += $d } }
 Check ($hit.Count -eq 0) ("(0) the executor calls no sender, sleep, stop-core internal or file command, and no frame sender of its own: " + ($hit -join ", "))
-$sendLike = @($cmdNames.Keys | Where-Object { $_ -like 'Send-*' -or $_ -like 'Zmc-*' -or $_ -like '*Udp*' })
-Check ($sendLike.Count -eq 0) ("(0) the executor calls nothing named Send-*, Zmc-* or *Udp*: " + ($sendLike -join ", "))
+# Send-GantryTokRequest is the one Send-* name the executor may call (plan step S10b, section 5.1): it sends the TOK request to the head-PLC
+# sidecar and nothing to a board or the ZMC. The reachability check below proves that (it is not one of the nine primitives), and its one
+# call site is pinned with the others. The exemption was added in step S10c; see docs/SAFETY-RESIDUALS.md (2026-11-03, step S10c).
+$sendLike = @($cmdNames.Keys | Where-Object { ($_ -like 'Send-*' -and $_ -ne 'Send-GantryTokRequest') -or $_ -like 'Zmc-*' -or $_ -like '*Udp*' })
+Check ($sendLike.Count -eq 0) ("(0) the executor calls nothing named Send-*, Zmc-* or *Udp* except Send-GantryTokRequest (pinned below): " + ($sendLike -join ", "))
 $pumpLike = @($cmdNames.Keys | Where-Object { $_ -match 'Pump' })
 Check ($pumpLike.Count -eq 0) ("(0) the executor calls nothing that names the pump (the cycle never switches it): " + ($pumpLike -join ", "))
 # The call sites, exactly. A site is 'function | the call as written': a new call, a moved call and a call with other arguments each fail.
@@ -183,6 +186,8 @@ Test-CallSites "Add-CycleFeederStroke is called once, only in Invoke-RunOp (the 
 Test-CallSites "Set-Lamp is called once, only in Set-RunLowerLampOff and only to switch the lower lamp OFF" 'Set-Lamp' @("Set-RunLowerLampOff | Set-Lamp 'lower' `$false")
 Test-CallSites "Set-RunLowerLampOff is called once, only in Complete-Run (a run that completed)" 'Set-RunLowerLampOff' @('Complete-Run | Set-RunLowerLampOff $r')
 Test-CallFunctions "Test-FeederAtRest (the one fact of a stroke) is read once, in Invoke-RunOp (waitfeed)" 'Test-FeederAtRest' @('Invoke-RunOp')
+# The gantry token request (plan step S10b, section 5.1): the executor asks the server for G from Step-GantryTokenRequest, and from nowhere else.
+Test-CallSites "Send-GantryTokRequest is called once, only in Step-GantryTokenRequest (the TOK request to the sidecar; it sends no motion)" 'Send-GantryTokRequest' @('Step-GantryTokenRequest | Send-GantryTokRequest')
 # Nothing starts or steers a run by itself: the server calls the executor's four entry points only from the four POST run routes of plan
 # step 19, each from its own route and once (no start-up code, no tick, no helper function and no other route does), and the page's
 # only reference to the start route is the production card's. A run starts only when a person presses Start (step 19's page test).

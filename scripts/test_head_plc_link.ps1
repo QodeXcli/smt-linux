@@ -345,8 +345,9 @@ Check (-not (Test-HeadLinkToken ('A' * 32))) 'token: an upper-case token is refu
 Check (-not (Test-HeadLinkToken ('a' * 31))) 'token: a short token is refused'
 Check (-not (Test-HeadLinkToken ('a' * 33))) 'token: a long token is refused'
 Check-Eq (Get-HeadLinkHelloLine ('a' * 32) 4242 1) ('HELLO token=' + ('a' * 32) + ' pid=4242 main_tid=1') 'HELLO: the line the server sends first'
-Check-Eq (Get-HeadLinkLeaseLine 7 1 $false 3 0) 'LEASE n=7 tid=1 resetwin=0 stopgen=3 armgen=0' 'LEASE: resetwin 0 in step S7b'
-Check-Eq (Get-HeadLinkLeaseLine 8 1 $true 3 0) 'LEASE n=8 tid=1 resetwin=1 stopgen=3 armgen=0' 'LEASE: resetwin 1 when the window is open'
+Check-Eq (Get-HeadLinkLeaseLine 7 1 $false 3 0 255 $false) 'LEASE n=7 tid=1 resetwin=0 stopgen=3 armgen=0 fit=255 r8ok=0' 'LEASE: resetwin 0 in step S7b, with fit and r8ok (step S10b)'
+Check-Eq (Get-HeadLinkLeaseLine 9 1 $false 3 0 31 $true) 'LEASE n=9 tid=1 resetwin=0 stopgen=3 armgen=0 fit=31 r8ok=1' 'LEASE: fit and r8ok are written as given (step S10b)'
+Check-Eq (Get-HeadLinkLeaseLine 8 1 $true 3 0 255 $false) 'LEASE n=8 tid=1 resetwin=1 stopgen=3 armgen=0 fit=255 r8ok=0' 'LEASE: resetwin 1 when the window is open'
 Check-Eq (Get-HeadLinkStoppedLine 2 0) 'STOPPED gen=2 epoch_seen=0' 'STOPPED: gen and epoch_seen'
 Check (Test-HeadLinkLeaseDue -1.0 0.0) 'lease cadence: the first lease is always due'
 Check (-not (Test-HeadLinkLeaseDue 0.0 249.0)) 'lease cadence: not due 249 ms after the last'
@@ -582,7 +583,7 @@ $script:fakeNowMs = 250.0
 [void](Step-HeadPlcLink $false)
 Invoke-HeadLinkPass
 $tidNow = [int][System.Threading.Thread]::CurrentThread.ManagedThreadId
-Check (($hlA.sock.log.Count -eq 2) -and ($hlA.sock.log[0] -ceq ('LEASE n=1 tid=' + $tidNow + ' resetwin=0 stopgen=0 armgen=0' + "`n")) -and ($hlA.sock.log[1] -ceq ('LEASE n=2 tid=' + $tidNow + ' resetwin=0 stopgen=0 armgen=0' + "`n"))) ('(9) a running sidecar gets a lease when one is due, at 0 and 250 ms, and not at 100 ms (lines ' + $hlA.sock.log.Count + ')')
+Check (($hlA.sock.log.Count -eq 2) -and ($hlA.sock.log[0] -ceq ('LEASE n=1 tid=' + $tidNow + ' resetwin=0 stopgen=0 armgen=0 fit=255 r8ok=0' + "`n")) -and ($hlA.sock.log[1] -ceq ('LEASE n=2 tid=' + $tidNow + ' resetwin=0 stopgen=0 armgen=0 fit=255 r8ok=0' + "`n"))) ('(9) a running sidecar gets a lease when one is due, at 0 and 250 ms, and not at 100 ms (lines ' + $hlA.sock.log.Count + ')')
 Check ($hlA.sup.status -ceq 'up') '(9) and it stays up while its leases go out'
 
 $stubSockA = $hlA.sock
@@ -894,7 +895,7 @@ $hA = New-S13Link "ST age_ms=5 state=OPEN epoch=3 boot=1 fault=0`n"
 $script:headLink = $hA
 $script:fakeNowMs = 0.0
 $a1 = [string](Step-HeadPlcLink $true)
-Check (($a1 -ceq '') -and [bool]$hA.linkUp -and ($null -ne $hA.st) -and ($hA.sock.sends -eq 1) -and ([string]$hA.sock.log[0] -ceq ("LEASE n=1 tid=" + $tid13 + " resetwin=0 stopgen=0 armgen=0" + "`n"))) ('(13) armed and healthy: one LEASE goes out, the LINK and the ST are read, and there is no cause (cause [' + $a1 + '])')
+Check (($a1 -ceq '') -and [bool]$hA.linkUp -and ($null -ne $hA.st) -and ($hA.sock.sends -eq 1) -and ([string]$hA.sock.log[0] -ceq ("LEASE n=1 tid=" + $tid13 + " resetwin=0 stopgen=0 armgen=0 fit=255 r8ok=0" + "`n"))) ('(13) armed and healthy: one LEASE goes out, the LINK and the ST are read, and there is no cause (cause [' + $a1 + '])')
 # 100 ms on: no lease is due, and the ST of 5 ms plus 100 ms is still fresh.
 $script:fakeNowMs = 100.0
 $a2 = [string](Step-HeadPlcLink $true)

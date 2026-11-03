@@ -263,6 +263,19 @@ try {
     . ([scriptblock]::Create((Get-WebuiFnText 'Move-NozzleRPlc')))
     . ([scriptblock]::Create((Get-WebuiFnText 'Sync-HeadPlcZHeights')))
     . ([scriptblock]::Create((Get-WebuiFnText 'Apply-HeadPlcRestartLoss')))
+    # Step S10b: the Z-down gate of section 5.2 is applied by Move-NozzleZPlc before the builder, with its eight facts read here.
+    . ([scriptblock]::Create((Get-WebuiFnText 'Test-GantryTokenMode')))
+    . ([scriptblock]::Create((Get-WebuiFnText 'Test-GantryTokenHeld')))
+    . ([scriptblock]::Create((Get-WebuiFnText 'Test-GantryTokenBusy')))
+    . ([scriptblock]::Create((Get-WebuiFnText 'Test-GantryY2Still')))
+    . ([scriptblock]::Create((Get-WebuiFnText 'Get-GantrySettleMs')))
+    . ([scriptblock]::Create((Get-WebuiFnText 'Test-GantrySettled')))
+    . ([scriptblock]::Create((Get-WebuiFnText 'Get-NozzleZDownTokenRefusal')))
+    function Test-AxesIdle { return $false }
+    function Read-ZmcInteger([string]$cmd) { return $null }
+    $script:gantryToken = @{ held = $false; gepoch = [long]0; tokId = [long]0; tokSentStops = [long]0; stops = [long]0; grantMs = [double]-1.0; orphan = [long]-1; lastDenyWhy = '' }
+    $script:gantryLastMoveMs = -1.0
+    $script:gantryTarget = $null
     $nozzleLetters = @{ 1 = 'A'; 2 = 'B'; 3 = 'C'; 4 = 'D'; 5 = 'E'; 6 = 'F'; 7 = 'G'; 8 = 'H' }
     $headCfg = [pscustomobject]@{ z_pulses_per_mm = 100; nozzle_count = 8 }
     $machineState = @{ armed = $true; z_heights = @{}; z_state = @{}; rotations = @{}; r_steps = @{} }
@@ -286,7 +299,7 @@ try {
     Check ($zUp.ok -and ($zUp.op -ceq 'MOVE_ABS') -and ([long]$zUp.targets[0] -eq -2800) -and ([long]$zUp.deltas[0] -eq 500) -and ([long]$zUp.hostTarget -eq 2800) -and $zUp.known) '(4) Z up, known: MOVE_ABS to the count of the target, with DELTA = target less the believed count'
     $zUpReq = ConvertTo-HeadPlcRequest $zUp
     Check ($zUpReq.ok -and ($zUpReq.body -ceq 'op=MOVE_ABS ax=0 tgt=-2800 spd=1000 acc=20000 want=Z')) '(4) Z up, known: the REQ body names axis 0, the target count and the Z token'
-    Check ((New-HeadPlcZMoveOp 1 500 3300 100 100 $zf @{} 1000 20000 2.0).code -ceq 'gantry_token') '(4) Z down, known: refused with gantry_token until step S10'
+    Check ((New-HeadPlcZMoveOp 1 500 3300 100 100 $zf @{} 1000 20000 2.0).ok) '(4) Z down, known: the builder makes the MOVE_ABS; the Z-down gate (step S10b) is applied before it, in Move-NozzleZPlc'
     Check ((New-HeadPlcZMoveOp 5 -100 0 100 100 $zf @{} 1000 20000 2.0).code -ceq 'nozzle_r8_parked') '(4) Z: nozzle 5 is refused as parked (decision 17, option A)'
     Check ((New-HeadPlcZMoveOp 7 -100 0 100 100 $zf @{} 1000 20000 2.0).code -ceq 'nozzle_r8_parked') '(4) Z: nozzle 7 is refused as parked'
     Check ((New-HeadPlcZMoveOp 9 -100 0 100 100 $zf @{} 1000 20000 2.0).code -ceq 'nozzle_not_on_plc') '(4) Z: nozzle 9 is not on the PLC'
@@ -384,7 +397,7 @@ try {
     $z2 = Move-NozzleZPlc 1 -500
     Check (($z2 -ceq '') -and ($script:sentLines[1] -ceq 'REQ id=2 op=MOVE_ABS ax=0 tgt=-2300 spd=1000 acc=20000 want=Z')) '(4) Move-NozzleZPlc: a second up move starts from the pending target (2800), so it goes to 2300'
     $z3 = Move-NozzleZPlc 1 500
-    Check (($z3 -like '*gantry_token*' -or $script:headPlcLastCode -ceq 'gantry_token') -and ($script:sentLines.Count -eq 2)) '(4) Move-NozzleZPlc: a Z down is refused with gantry_token, and nothing is sent'
+    Check (($script:headPlcLastCode -ceq 'z_down_no_gantry_state') -and ($z3 -like '*Nothing was sent*') -and ($script:sentLines.Count -eq 2)) '(4) Move-NozzleZPlc: a Z down is refused by the Z-down gate (no controller here, so z_down_no_gantry_state), and nothing is sent'
     $z5 = Move-NozzleZPlc 5 -100
     Check (($script:headPlcLastCode -ceq 'nozzle_r8_parked') -and ($script:sentLines.Count -eq 2)) '(4) Move-NozzleZPlc: nozzle 5 is refused as parked, and nothing is sent'
     $script:headLink.sock = $null

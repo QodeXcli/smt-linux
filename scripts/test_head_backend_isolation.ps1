@@ -204,7 +204,11 @@ try {
         # Step S9b adds the site branches 4 and 6 and the two ticks (docs/HEAD-BACKEND.md section 3.3 and 2.3): the Z and R op builders, the Z
         # readback plan, the restart plan's applier, and Get-HeadPropertyValue, which reads plc.motion and the scale in Move-NozzleZPlc and
         # Move-NozzleRPlc (it is defined in headplc.ps1, so it counts here). Each call sits in the backend test's try, as the S9 calls do.
-        'Get-HeadPlcZSyncPlan', 'Get-HeadPropertyValue', 'New-HeadPlcRMoveOp', 'New-HeadPlcZMoveOp', 'Set-HeadPlcRestartLoss'
+        'Get-HeadPlcZSyncPlan', 'Get-HeadPropertyValue', 'New-HeadPlcRMoveOp', 'New-HeadPlcZMoveOp', 'Set-HeadPlcRestartLoss',
+        # Step S10b adds the gantry token's calls (docs/HEAD-BACKEND.md sections 5.1, 5.2 and 5.4): the TOK and REL lines, the answer read, the pending-Z
+        # and R-busy tests, the Z-down gate and the strict belief, and the readiness part of the gate. Each sits behind the backend test or its guard.
+        'Get-HeadPlcTokAnswer', 'Get-HeadPlcZDownGate', 'Send-HeadPlcRel', 'Submit-HeadPlcTok', 'Test-HeadPlcAnyZPending',
+        'Test-HeadPlcNozzleBelievedDown', 'Test-HeadPlcNozzleReady', 'Test-HeadPlcRBusy'
         # Step S9c adds no headplc call from webui-server.ps1: Update-HeadPlcDone takes the link as a third argument (the same function), and
         # Apply-HeadPlcTicketRows is defined in webui-server.ps1, not in headplc.ps1, so it is not listed here (section (7) checks it).
     )

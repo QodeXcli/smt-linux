@@ -1721,8 +1721,8 @@ function Get-HeadPlcPendingZHostTarget($tickets, [int]$axis) {
 
 # The Z move op (site 4, section 3.2 and 3.3). steps is in the host scale, positive down; curHost is the vendor record's height (host steps).
 # A known Z (COUNT_VALID set) gets MOVE_ABS to the PLC count of the target height, with DELTA = target less the believed count. An unknown Z
-# (COUNT_VALID clear) gets a bounded MOVE_REL up, at most unknownRaiseMaxMm; a down move on it is refused. A down move on a known Z is refused
-# with gantry_token until step S10 adds the gantry token. Nozzles 5 and 7 are refused (decision 17, option A, pending). Nothing is sent here.
+# (COUNT_VALID clear) gets a bounded MOVE_REL up, at most unknownRaiseMaxMm; a down move on it is refused. A down move on a known Z is gated
+# by the Z-down gate of section 5.2 (step S10b), which Move-NozzleZPlc applies before this builder is called. Nozzles 5 and 7 are refused (decision 17, option A, pending). Nothing is sent here.
 # Returns the op (ok = true, with op, axes, targets, speeds, accels, deltas, hostTarget, known) or a refusal.
 function New-HeadPlcZMoveOp([int]$noz, [long]$steps, [long]$curHost, $hostPpm, $plcPpm, $fields, $tickets, $zSpeed, $zAccel, $unknownRaiseMaxMm) {
     if (($noz -lt 1) -or ($noz -gt 8)) { return (New-HeadPlcRefusal 'nozzle_not_on_plc' ('nozzle ' + [string]$noz + ' is not on the head PLC. Nothing was sent.')) }
@@ -1746,7 +1746,6 @@ function New-HeadPlcZMoveOp([int]$noz, [long]$steps, [long]$curHost, $hostPpm, $
         if ($win -cne '') { return (New-HeadPlcRefusal 'head_plc_window' ('nozzle ' + [string]$noz + ': ' + $win + '. Nothing was sent.')) }
         return @{ ok = $true; code = ''; why = ''; body = ''; op = 'MOVE_REL'; axes = @($axis); targets = @($delta); speeds = @([long]$zSpeed); accels = @([long]$zAccel); deltas = @($delta); hostTarget = $null; known = $false }
     }
-    if ($steps -gt 0) { return (New-HeadPlcRefusal 'gantry_token' 'Z down waits for the gantry token, which step S10 adds: under the head PLC a Z down is refused until then. Nothing was sent.') }
     $base = Get-HeadPlcPendingZHostTarget $tickets $axis
     if ($null -eq $base) { $base = $curHost }
     $targetHost = [long]$base + $steps
@@ -2113,12 +2112,16 @@ function Get-HeadLinkHelloLine([string]$token, [int]$serverPid, [int]$mainTid) {
 }
 
 # A LEASE line (section 2.3). The server's main thread sends it; resetwin is 0 in step S7b, because no route opens the Reset window before step S11.
-function Get-HeadLinkLeaseLine([long]$n, [int]$tid, [bool]$resetWin, [long]$stopGen, [long]$armGen) {
+# Step S10b (section 5.1): fit= is the Z axes of the fitted nozzles (bit a for axis a), and r8ok= the parked nozzles' declaration (decision 17,
+# pending). The sidecar reads an absent fit as all eight axes and an absent r8ok as no declaration.
+function Get-HeadLinkLeaseLine([long]$n, [int]$tid, [bool]$resetWin, [long]$stopGen, [long]$armGen, [int]$fit, [bool]$r8ok) {
     $inv = [System.Globalization.CultureInfo]::InvariantCulture
     $rw = '0'
     if ($resetWin) { $rw = '1' }
+    $r8 = '0'
+    if ($r8ok) { $r8 = '1' }
     return ('LEASE n=' + $n.ToString($inv) + ' tid=' + $tid.ToString($inv) + ' resetwin=' + $rw + ' stopgen=' + $stopGen.ToString($inv) +
-        ' armgen=' + $armGen.ToString($inv))
+        ' armgen=' + $armGen.ToString($inv) + ' fit=' + ([int]$fit).ToString($inv) + ' r8ok=' + $r8)
 }
 
 # The STOPPED line the server sends after a stop it served (section 2.3). gen is the server's stop count; epoch_seen is the STOP_EPOCH the
@@ -2854,7 +2857,9 @@ function Step-HeadPlcLink([bool]$armed) {
         if (Test-HeadLinkLeaseDue ([double]$hl.lastLeaseMs) $now) {
             if (Test-HeadLinkMainThread ([int]$hl.mainTid) ([int][Threading.Thread]::CurrentThread.ManagedThreadId)) {
                 $hl.leaseN = [long]$hl.leaseN + 1
-                $line = Get-HeadLinkLeaseLine ([long]$hl.leaseN) ([int]$hl.mainTid) $false ([long]$hl.stopGen) ([long]0)
+                $cnt = 0
+                if ($null -ne $headCfg) { $cnt = $headCfg.nozzle_count }
+                $line = Get-HeadLinkLeaseLine ([long]$hl.leaseN) ([int]$hl.mainTid) $false ([long]$hl.stopGen) ([long]0) (Get-HeadPlcLeaseFit $cnt) ([bool]$script:headPlcR8Declared)
                 $r = Send-HeadLinkLine $hl.sock $line
                 if ($r -ceq 'sent') { $hl.lastLeaseMs = $now } else { $hl.lost = $true }
             } else {
@@ -2871,4 +2876,136 @@ function Step-HeadPlcLink([bool]$armed) {
     } finally {
         $hl.stepBusy = $false
     }
+}
+
+# ------------------------------------------------------------ the gantry token, server side (step S10b, docs/HEAD-BACKEND.md sections 5.1 to 5.4)
+#
+# Under plc-sim and plc-bench only. The sidecar arbitrates G and the Z tokens (head_link_service.py, GantryArbiter). This section is the server's
+# side: the TOK and REL lines, the reading of GRANT and DENY, the Z-down gate of section 5.2 and the strict belief of section 5.4. Nothing here
+# waits: the waits are the callers' (webui-server.ps1 and cycle.ps1). WARNING: not a safety function. The token is a host rule, enforced by the
+# Zmc-Exec backstop in this process and by the sidecar's grant. Nothing on the ZMC, the head PLC or a drive enforces it. The standing residuals of
+# docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs a person; there is no external device monitoring and no guard interlock;
+# no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected.
+
+# Decision 17 (option A, pending): the parked nozzles' declaration, sent as r8ok on every LEASE. Nothing sets it until step S11 writes the Reset
+# declaration, so r8ok is 0, and every grant under plc is refused r8_undeclared until then. This is a state, not a decision.
+$script:headPlcR8Declared = $false
+# Section 5.1: a denied TOK is retried until this long has passed since the first denial, and then the executor refuses (gantry_token).
+$script:headPlcTokenWaitMs = 1000
+# Section 5.1: a route waits this long for its answer to a TOK, serving a STOP (Request-GantryToken).
+$script:headPlcTokenRouteMs = 300
+
+# The LEASE fit= mask (section 5.1): bit a is Z axis a, set for nozzles 1 to the configured count. A count outside 1 to 8 gives 255, so the sidecar
+# judges all eight axes. Pure.
+function Get-HeadPlcLeaseFit($nozzleCount) {
+    $n = 0
+    try { $n = [int]$nozzleCount } catch { $n = 0 }
+    if (($n -lt 1) -or ($n -gt 8)) { return 255 }
+    return [int]((1 -shl $n) - 1)
+}
+
+# The part of the Z-down gate that the nozzle's own state gives (section 5.2, item 8): not parked, and COUNT_VALID set on its axis. Pure.
+function Test-HeadPlcNozzleReady([int]$nozzle, $fields) {
+    if ($null -eq $fields) { return $false }
+    if (Test-HeadPlcNozzleParked $nozzle) { return $false }
+    $counts = Get-HeadPlcZCounts $fields
+    if ($null -eq $counts) { return $false }
+    return (Test-HeadPlcCountValid $fields ($nozzle - 1))
+}
+
+# Sends TOK want=G (section 5.1) and returns at once. The answer is read on a later pass (Get-HeadPlcTokAnswer). Returns @{ ok; id; why }: the id of
+# the TOK out, and why it was not sent (no_link, or the send's result; a send that is not 'sent' is HL1 loss, as Submit-HeadPlcLine treats it).
+function Submit-HeadPlcTok {
+    $hl = $script:headLink
+    if (($null -eq $hl) -or ($null -eq $hl.sock)) { return @{ ok = $false; id = [long]0; why = 'no_link' } }
+    $hl.nextId = [long]$hl.nextId + 1
+    $id = [long]$hl.nextId
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $r = Send-HeadLinkLine $hl.sock ('TOK id=' + $id.ToString($inv) + ' want=G')
+    if ($r -ceq 'sent') { return @{ ok = $true; id = $id; why = '' } }
+    $hl.lost = $true
+    return @{ ok = $false; id = $id; why = [string]$r }
+}
+
+# The answer to a TOK, taken out of the link's table once it has come: @{ verb; gepoch; why; ax }. verb is GRANT or DENY, or '' when no answer has
+# come yet. Nothing is waited for.
+function Get-HeadPlcTokAnswer([long]$id) {
+    $none = @{ verb = ''; gepoch = [long]-1; why = ''; ax = -1 }
+    $hl = $script:headLink
+    if (($null -eq $hl) -or ($null -eq $hl.tokenAnswers)) { return $none }
+    $key = [string]$id
+    $a = $hl.tokenAnswers[$key]
+    if ($null -eq $a) { return $none }
+    [void]$hl.tokenAnswers.Remove($key)
+    $f = $a.fields
+    return @{ verb = [string]$a.verb; gepoch = [long](Get-HeadPlcNumField $f 'gepoch'); why = [string]$f['why']; ax = [int](Get-HeadPlcNumField $f 'ax') }
+}
+
+# REL tok=G gepoch=E idle=1 att_ms=N (section 2.3): one HL1 line, sent once the caller has attested the gantry idle. The sidecar releases only for the
+# current gepoch. Returns the send's result ('sent' on success).
+function Send-HeadPlcRel([long]$gepoch, [bool]$idle, [long]$attMs) {
+    $hl = $script:headLink
+    if (($null -eq $hl) -or ($null -eq $hl.sock)) { return 'no_link' }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $idleText = '0'
+    if ($idle) { $idleText = '1' }
+    $r = Send-HeadLinkLine $hl.sock ('REL tok=G gepoch=' + $gepoch.ToString($inv) + ' idle=' + $idleText + ' att_ms=' + $attMs.ToString($inv))
+    if ($r -cne 'sent') { $hl.lost = $true }
+    return [string]$r
+}
+
+# Whether a move that has not reached DONE sits on any Z axis (0 to 7): the server's pending-Z rule of section 5.1. Pure.
+function Test-HeadPlcAnyZPending($tickets) {
+    for ($a = 0; $a -le 7; $a++) {
+        if (Test-HeadPlcAxisPending $tickets $a) { return $true }
+    }
+    return $false
+}
+
+# Whether the R of a nozzle is BUSY (section 5.2, item 7): a move on its R axis (8 + nozzle - 1) that has not reached DONE. Pure.
+function Test-HeadPlcRBusy($tickets, [int]$nozzle) {
+    return (Test-HeadPlcAxisPending $tickets (8 + $nozzle - 1))
+}
+
+# The strict belief of a nozzle under plc (section 5.4): $true when it is believed DOWN, at or below the clear height. A parked nozzle is believed down
+# unless the declaration is current. An unknown count (COUNT_VALID clear) is believed down whatever is pending; a pending move is believed at the
+# deeper of its old count and its target (Get-HeadPlcBelievedZCount). $clearSteps is the clear height in host steps, positive down. A count that
+# cannot be converted is believed down. Pure.
+function Test-HeadPlcNozzleBelievedDown([int]$nozzle, $fields, $tickets, [double]$clearSteps, $hostPpm, $plcPpm, [bool]$declared) {
+    if (Test-HeadPlcNozzleParked $nozzle) { return (-not $declared) }
+    if ($null -eq $fields) { return $true }
+    $counts = Get-HeadPlcZCounts $fields
+    $countValid = (($null -ne $counts) -and (Test-HeadPlcCountValid $fields ($nozzle - 1)))
+    $read = [long]0
+    if ($countValid) { $read = [long]$counts[$nozzle - 1] }
+    $believed = Get-HeadPlcBelievedZCount $tickets $nozzle $countValid $read
+    if ($null -eq $believed) { return $true }
+    # Not named $host: that is a read-only automatic variable in PowerShell, and the assignment threw (caught by the caller, so every belief read down).
+    $hostSteps = ConvertFrom-HeadPlcCount ([long]$believed) $hostPpm $plcPpm
+    if ($null -eq $hostSteps) { return $true }
+    return ([double]$hostSteps -gt $clearSteps)
+}
+
+# The Z-down gate of section 5.2: a pure function over eight facts. The caller reads each one from live state: controllerConnected; gantryIdle (axes
+# 0 and 1 idle); y2Still (LINK_AXIS(2) = 1 and VP_SPEED(2) = 0); gantryTargetClear (no gantry move awaits its arrival); settled (the settle time has
+# passed since the last gantry MOVE); tokenFree (G not held and no TOK out); rNotBusy (the nozzle's R is not BUSY); nozzleReady (Test-HeadPlcNozzleReady).
+# A missing fact is false, and each fact refuses on its own. Returns @{ ok; code; why; fact }: the first false fact, in the order of section 5.2.
+function Get-HeadPlcZDownGate($facts) {
+    $checks = @(
+        @('controllerConnected', 'z_down_no_gantry_state', 'the ZMC is not connected, so the gantry state cannot be read'),
+        @('gantryIdle', 'z_down_gantry_moving', 'the gantry axes 0 and 1 are not idle'),
+        @('y2Still', 'z_down_gantry_moving', 'the Y2 follower is not linked and still'),
+        @('gantryTargetClear', 'z_down_gantry_moving', 'a gantry move still awaits its arrival'),
+        @('settled', 'z_down_gantry_moving', 'the gantry has not yet settled for the settle time'),
+        @('tokenFree', 'gantry_token', 'the gantry token is held, or a request for it is out'),
+        @('rNotBusy', 'z_down_r_busy', 'the R of this nozzle is busy'),
+        @('nozzleReady', 'z_down_unhomed', 'this nozzle is unhomed or parked')
+    )
+    foreach ($c in $checks) {
+        $name = [string]$c[0]
+        $v = $false
+        if (($null -ne $facts) -and $facts.ContainsKey($name)) { $v = [bool]$facts[$name] }
+        if (-not $v) { return @{ ok = $false; code = [string]$c[1]; why = [string]$c[2]; fact = $name } }
+    }
+    return @{ ok = $true; code = ''; why = ''; fact = '' }
 }

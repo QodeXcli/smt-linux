@@ -104,7 +104,9 @@ $want = 'Write-Journal', 'Add-JournalCount', 'Get-JournalStatus', 'Write-Journal
     # directions, then the Z-down gate), the superseding of an unsent move's hold (the operator's zero, /api/head/z-zero-here), and
     # the travel's Euclidean length
     'Get-NozzleZMoveRefusal', 'Get-StopRefusal', 'Test-StopFlag', 'Test-ActuatorsHalted', 'Set-NozzleZBeliefSuperseded',
-    'Get-GantryMoveLengthMm'
+    'Get-GantryMoveLengthMm',
+    # step S4 (docs/HEAD-BACKEND.md section 6): the legs of a software stop, which Invoke-Stop calls
+    'New-StopLegs', 'Get-StopLegsSummary', 'Get-StopLegWord', 'Get-StopZmcCallText', 'Set-StopZmcAnswer'
 $fnAsts = @($top | Where-Object { $_ -is $F -and $want -contains $_.Name })
 $defs = ($fnAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'axisAlarmMask', 'machineState', 'nozzleLetters'
@@ -323,7 +325,7 @@ $r = Invoke-Captured { Test-EncoderLimits }
 Check (Test-OnlyBool $r.out $false) "following error: Test-EncoderLimits still returns exactly one `$false"
 $r = Invoke-Captured { -not (Test-EncoderLimits) }
 Check (Test-OnlyBool $r.out $true) "... and -not (Test-EncoderLimits) is `$true, as Sync-Hardware-State reads it"
-[void]$expect.Add("safe_state"); [void]$expect.Add("safe_state")
+[void]$expect.Add("safe_state"); [void]$expect.Add("stop.legs"); [void]$expect.Add("safe_state"); [void]$expect.Add("stop.legs")
 
 # Enter-SafeState with feeders queued, named as /api/arm?on=0 names it. The stop core's order
 # (production-cycle plan step 5): the feeders, the vendor boards' frames, then the drives.
@@ -332,7 +334,7 @@ Reset-Machine
 $script:cancelled = @(3, 17)
 $r = Invoke-Captured { Enter-SafeState "Operator disarmed" "operator_disarm" }
 Check ($r.out.Count -eq 0 -and (($script:log -join ",") -eq $coreOrder) -and -not $machineState.armed) "Enter-SafeState: nothing on the pipeline, the stop core's actions in its order"
-[void]$expect.Add("safe_state")
+[void]$expect.Add("safe_state"); [void]$expect.Add("stop.legs")
 
 # Test-StopRequested: STOP, disarm, a jog (busy) and a status poll during homing.
 # Not $stopOrder: that name is the server's, which Invoke-Stop reads.
@@ -341,12 +343,12 @@ Reset-Machine
 $script:reqPath = "/api/stop"; $script:reqOn = $null
 $r = Invoke-Captured { Test-StopRequested }
 Check ((Test-OnlyBool $r.out $true) -and (($script:log -join ",") -eq $wantOrder)) "STOP during homing: exactly one `$true, the stop core's frames with no RAPIDSTOP(2) of its own ahead of them"
-[void]$expect.Add("safe_state"); [void]$expect.Add("stop.software")
+[void]$expect.Add("safe_state"); [void]$expect.Add("stop.legs"); [void]$expect.Add("stop.software")
 Reset-Machine
 $script:reqPath = "/api/arm"; $script:reqOn = "0"
 $r = Invoke-Captured { Test-StopRequested }
 Check ((Test-OnlyBool $r.out $true) -and -not $machineState.armed) "disarm during homing: exactly one `$true, and the stop is carried out"
-[void]$expect.Add("safe_state"); [void]$expect.Add("stop.software")
+[void]$expect.Add("safe_state"); [void]$expect.Add("stop.legs"); [void]$expect.Add("stop.software")
 Reset-Machine
 $script:reqPath = "/api/jog"; $script:reqOn = $null
 $r = Invoke-Captured { Test-StopRequested }
@@ -370,7 +372,7 @@ $script:journalRoute = "/api/stop"; $script:journalReq = 41
 $script:controllerConnected = $false
 $r = Invoke-Captured { Invoke-SoftwareStop }
 Check ($r.out.Count -eq 0 -and (($script:log -join ",") -eq $wantOrder)) "Invoke-SoftwareStop: nothing on the pipeline, the stop core's frames in its order"
-[void]$expect.Add("safe_state"); [void]$expect.Add("stop.software")
+[void]$expect.Add("safe_state"); [void]$expect.Add("stop.legs"); [void]$expect.Add("stop.software")
 $script:journalRoute = ""
 
 # One STOP during the homing route's head reset: the watch's software stop, then the route's
@@ -384,7 +386,7 @@ $hi = @{ ok = $false; homed = @(1, 2); missing = @(); msg = "Stopped by the oper
 $script:log.Clear()
 $r2 = Invoke-Captured { foreach ($once in 1) { . ([scriptblock]::Create($stoppedIf.Extent.Text)) } }
 Check ((Test-OnlyBool $r.out $true) -and $r2.out.Count -eq 0 -and (($script:log -join ",") -eq $coreOrder) -and -not $machineState.homing_active -and $script:answer.error -eq $hi.msg) "STOP during the homing route's head reset: the watch stops, then the route enters the safe state and refuses, as before"
-[void]$expect.Add("safe_state"); [void]$expect.Add("stop.software"); [void]$expect.Add("safe_state"); [void]$expect.Add("head.reset"); [void]$expect.Add("refusal")
+[void]$expect.Add("safe_state"); [void]$expect.Add("stop.legs"); [void]$expect.Add("stop.software"); [void]$expect.Add("safe_state"); [void]$expect.Add("stop.legs"); [void]$expect.Add("head.reset"); [void]$expect.Add("refusal")
 $script:journalRoute = ""
 
 # The REAL Disable-Drives and Lock-Gantry: Y2 found unlinked is relinked after WDOG=0, and the
@@ -401,7 +403,7 @@ foreach ($linked in "0", "1") {
     $r = Invoke-Captured { Invoke-SoftwareStop }
     $relinkLogs += ,@($script:log)
     Check ($r.out.Count -eq 0) "the REAL Disable-Drives and Lock-Gantry (Y2 link read as $linked): nothing on the pipeline"
-    [void]$expect.Add("safe_state"); [void]$expect.Add("stop.software")
+    [void]$expect.Add("safe_state"); [void]$expect.Add("stop.legs"); [void]$expect.Add("stop.software")
 }
 $script:journalRoute = ""
 $gantryCfg.y2_direction_verified = $savedVerified
@@ -456,7 +458,7 @@ foreach ($lostStops in $true, $false) {
     $sent = @($script:log | Where-Object { -not $_.StartsWith("?") }) -join ","
     if ($lostStops) {
         Check ($r.out.Count -eq 0 -and @($r.console | Where-Object { $_ -like "*ZMC stopped answering (ping: Success)" }).Count -eq 1 -and -not $controllerConnected -and -not $machineState.gantry_enabled -and -not $machineState.armed -and $sent -eq $coreOrder -and $machineState.last -like "SAFE STATE: ZMC stopped answering*") "ZMC not answering ($what): the same log line with the ping status, on the console and not the pipeline, then the stop core, disarmed"
-        [void]$expect.Add("safe_state")
+        [void]$expect.Add("safe_state"); [void]$expect.Add("stop.legs")
     } else {
         Check ($r.out.Count -eq 0 -and @($r.console | Where-Object { $_ -like "*ZMC stopped answering (ping: Success)" }).Count -eq 1 -and -not $controllerConnected -and -not $machineState.gantry_enabled -and $machineState.armed -and $sent -eq "") "ZMC not answering ($what): the same log line with the ping status, on the console, the same flags cleared, nothing sent"
     }
@@ -468,7 +470,7 @@ foreach ($lostStops in $true, $false) {
     $sent = @($script:log | Where-Object { -not $_.StartsWith("?") }) -join ","
     if ($lostStops) {
         Check ($r.out.Count -eq 0 -and -not $machineState.gantry_enabled -and -not $machineState.armed -and $sent -eq $coreOrder -and $machineState.last -like "SAFE STATE: ZMC connection lost - machine disarmed*") "ZMC connection lost ($what): the stop core, disarmed"
-        [void]$expect.Add("safe_state")
+        [void]$expect.Add("safe_state"); [void]$expect.Add("stop.legs")
     } else {
         Check ($r.out.Count -eq 0 -and -not $machineState.gantry_enabled -and $machineState.armed -and $sent -eq "") "ZMC connection lost ($what): flags cleared, armed left as it was, nothing sent (recorded, not fixed)"
     }
@@ -479,7 +481,7 @@ foreach ($lostStops in $true, $false) {
     $sent = @($script:log | Where-Object { -not $_.StartsWith("?") }) -join ","
     if ($lostStops) {
         Check ($r.out.Count -eq 0 -and @($r.console | Where-Object { $_ -like "*ZMC program running again - controller reboot?" }).Count -eq 1 -and -not $machineState.datum_set -and -not $machineState.gantry_enabled -and -not $machineState.armed -and $sent.StartsWith($coreOrder) -and $machineState.last -like "SAFE STATE: ZMC program restarted*") "ZMC program restarted ($what): the same log line, on the console, the stop core, disarmed"
-        [void]$expect.Add("safe_state")
+        [void]$expect.Add("safe_state"); [void]$expect.Add("stop.legs")
     } else {
         Check ($r.out.Count -eq 0 -and @($r.console | Where-Object { $_ -like "*ZMC program running again - controller reboot?" }).Count -eq 1 -and -not $machineState.datum_set -and -not $machineState.gantry_enabled -and $machineState.armed -and -not ($script:log -contains "Disable-Drives") -and $machineState.last -like "ZMC program restarted*") "ZMC program restarted ($what): the same log line, on the console, the same flags cleared, no stop"
     }
@@ -623,9 +625,9 @@ Check ($safeIdx -ge 0 -and $safeIdx -lt $stopIdx) "a stop's safe_state comes bef
 # The homing route's safe state after the watch's STOP, in the same request.
 $again = @($safe | Where-Object { $_.msg -eq "Stopped by the operator during the head reset." })
 $againIdx = $(if ($again.Count) { [array]::IndexOf($objs, $again[0]) } else { -1 })
-Check ($again.Count -eq 1 -and $again[0].data.follows_stop -eq $true -and $againIdx -ge 2 -and $objs[$againIdx - 1] -eq $stops[3] -and $objs[$againIdx - 2].kind -eq "safe_state" -and $objs[$againIdx - 2].data.follows_stop -eq $false -and $objs[$againIdx - 2].req -eq $again[0].req -and $stops[3].data.via -eq "homing_watch_stop") "the homing route's safe state after a STOP the same request took says follows_stop; the stop's own does not"
+Check ($again.Count -eq 1 -and $again[0].data.follows_stop -eq $true -and $againIdx -ge 3 -and $objs[$againIdx - 1] -eq $stops[3] -and $objs[$againIdx - 2].kind -eq "stop.legs" -and $objs[$againIdx - 3].kind -eq "safe_state" -and $objs[$againIdx - 3].data.follows_stop -eq $false -and $objs[$againIdx - 3].req -eq $again[0].req -and $stops[3].data.via -eq "homing_watch_stop") "the homing route's safe state after a STOP the same request took says follows_stop; the stop's own does not"
 Check (@($safe | Where-Object { $_.data.follows_stop -ne $false }).Count -eq 1) "... and no other safe state says it (each case is a request of its own)"
-Check ($objs[$againIdx + 1].kind -eq "head.reset" -and $objs[$againIdx + 1].data.via -eq "homing" -and $objs[$againIdx + 1].data.ok -eq $false -and $objs[$againIdx + 2].kind -eq "refusal" -and $objs[$againIdx + 2].msg -eq "Stopped by the operator during the head reset.") "... then head.reset (via homing), after the safe state and never before it, then the refusal"
+Check ($objs[$againIdx + 1].kind -eq "stop.legs" -and $objs[$againIdx + 2].kind -eq "head.reset" -and $objs[$againIdx + 2].data.via -eq "homing" -and $objs[$againIdx + 2].data.ok -eq $false -and $objs[$againIdx + 3].kind -eq "refusal" -and $objs[$againIdx + 3].msg -eq "Stopped by the operator during the head reset.") "... then head.reset (via homing), after the safe state and never before it, then the refusal"
 $relinkSent = @()
 foreach ($lg in $relinkLogs) {
     $relinkSent += ,@($lg | Where-Object { $_ -ne "Clear-FeederQueue" -and -not $_.StartsWith("?") } | ForEach-Object { if ($_ -like "GANTRY:*") { $_.Substring(7) + " gantry" } elseif ($_ -like "HEAD:*") { $_.Substring(5) + " head" } else { $_ } })
@@ -649,7 +651,7 @@ $lostOk = $true
 foreach ($pair in @(@("zmc.not_answering", "zmc_not_answering"), @("zmc.connection_lost", "zmc_lost"), @("zmc.program_restarted", "zmc_restarted"))) {
     $z = $k[$pair[0]][0]
     $zi = [array]::IndexOf($objs, $z)
-    $before = $(if ($zi -ge 1) { $objs[$zi - 1] } else { $null })
+    $before = $(if ($zi -ge 2) { $objs[$zi - 2] } else { $null })
     if ($null -eq $before -or $before.kind -ne "safe_state" -or $before.data.cause -ne $pair[1] -or $before.data.follows_stop -ne $false -or
         $z.data.safe_state -ne $true -or $z.data.armed_left -ne $false -or $z.msg -notlike "*entered the safe state*") { $lostOk = $false; "      " + $pair[0] + ": " + ($z | ConvertTo-Json -Compress -Depth 4) }
 }

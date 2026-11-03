@@ -238,7 +238,11 @@ $seq = @('$uiProc.WaitForExit()', 'Invoke-DisarmPost "http://localhost:$port/api
 $at = @(); $from = 0
 foreach ($s in $seq) { $i = $src.IndexOf($s, $from); $at += $i; if ($i -ge 0) { $from = $i + 1 } }
 Check ($closeAt -gt 0 -and -not ($at -contains -1)) "(1) at the window's close: the disarm POST (5 s), launcher.session_end with disarm_post and ps_pid, 500 ms, Stop-Ours, spool.close, in that order"
-$closeText = $(if ($closeAt -gt 0) { $src.Substring($closeAt, [Math]::Max(0, $src.IndexOf('} else {', $closeAt) - $closeAt)) } else { "" })
+# The window ends where the browser branch starts, not at the first '} else {' after the close: since step S4 the session_end call
+# holds an inline '$(if ... } else { ... })' (Launch-SMT-Studio.ps1), which that first '} else {' would match, and the window would lose
+# the Stop-Ours call. The marker occurs once in the launcher; if it is missing the window is empty and the check fails.
+$browserAt = $(if ($closeAt -gt 0) { $src.IndexOf('Start-Process "http://localhost:$port/index.html"', $closeAt, [System.StringComparison]::Ordinal) } else { -1 })
+$closeText = $(if ($closeAt -gt 0 -and $browserAt -gt $closeAt) { $src.Substring($closeAt, $browserAt - $closeAt) } else { "" })
 Check (([regex]::Matches($closeText, 'Stop-Ours')).Count -eq 1 -and ([regex]::Matches($closeText, 'Invoke-DisarmPost')).Count -eq 1) "(1) the close posts the disarm once and stops the services once"
 
 # Every way out of the launcher ends its spool with spool.close, after its launcher.session_end.

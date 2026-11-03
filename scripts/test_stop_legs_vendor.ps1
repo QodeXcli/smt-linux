@@ -308,7 +308,13 @@ Check (($mutLegsGantry.gantry.st -ceq 'ACKNOWLEDGED') -and ($realGantry.gantry.s
 # ---- static: the server's wiring, the route, the door, the launcher, the journal kind ----
 $srvText = [System.IO.File]::ReadAllText($Server, [System.Text.Encoding]::UTF8)
 $stopText = Get-FnText 'Invoke-Stop'
-Check ($stopText.Contains('$legs = New-StopLegs $rec') -and $stopText.Contains('legs = $legs } catch') -and $stopText.Contains('Write-Journal "stop.legs"')) 'Invoke-Stop reads the legs after the ZMC calls, keeps them in lastStop, and writes the stop.legs row'
+# The lastStop line closes its hashtable with '}', then its try with '}', then 'catch' (webui-server.ps1, Invoke-Stop), so the text
+# to find is 'legs = $legs } } catch'. The earlier 'legs = $legs } catch' matched no version of that line, so the check could not pass.
+Check ($stopText.Contains('$legs = New-StopLegs $rec') -and $stopText.Contains('legs = $legs } } catch') -and $stopText.Contains('Write-Journal "stop.legs"')) 'Invoke-Stop reads the legs after the ZMC calls, keeps them in lastStop, and writes the stop.legs row'
+# The name says 'after the ZMC calls', which the presence checks above do not test: the legs are read after Disable-Drives.
+$iDrives = $stopText.IndexOf('Disable-Drives $rec', [System.StringComparison]::Ordinal)
+$iLegs = $stopText.IndexOf('$legs = New-StopLegs $rec', [System.StringComparison]::Ordinal)
+Check ($iDrives -ge 0 -and $iLegs -gt $iDrives) 'Invoke-Stop reads the legs after its Disable-Drives call (the ZMC calls)'
 $routeStart = $srvText.IndexOf('if ($urlPath -eq "/api/status")', [System.StringComparison]::Ordinal)
 $routeEnd = $srvText.IndexOf('# 2. API: Machine Info', [Math]::Max(0, $routeStart), [System.StringComparison]::Ordinal)
 $route = ''

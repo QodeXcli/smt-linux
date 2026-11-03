@@ -212,13 +212,15 @@ Reset-Machine
 $script:cancelled = @(3, 17)
 $r = Invoke-Captured { Enter-SafeState "test reason" }
 Check ($r.out.Count -eq 0) "Enter-SafeState writes nothing to the pipeline"
-Check ($r.console.Count -eq 2 -and $r.console[0] -eq "Stop cancelled queued feeder strokes: 3, 17" -and $r.console[1] -eq "SAFE STATE: test reason") "... and prints the cancelled feeders, then SAFE STATE, on the console"
+# Since step S4 a stop also prints one STOP legs line after SAFE STATE (docs/HEAD-BACKEND.md section 6.1), so three lines here.
+Check ($r.console.Count -eq 3 -and $r.console[0] -eq "Stop cancelled queued feeder strokes: 3, 17" -and $r.console[1] -eq "SAFE STATE: test reason" -and $r.console[2] -like "STOP legs: *") "... and prints the cancelled feeders, then SAFE STATE, then the STOP legs line, on the console"
 $coreOrder = "Clear-FeederQueue,HEAD:106r,GANTRY:101n,GANTRY:102n,GANTRY:106r,Disable-Drives"
 Check ((($script:log -join ",") -eq $coreOrder) -and (Test-SafeStateEntered) -and $machineState.last -eq "SAFE STATE: test reason") "... clears the feeder queue, sends the vendor boards' stop frames, then the drives, and sets the same state as before"
 
 Reset-Machine
 $r = Invoke-Captured { Enter-SafeState "nothing queued" }
-Check ($r.out.Count -eq 0 -and $r.console.Count -eq 1 -and $r.console[0] -eq "SAFE STATE: nothing queued") "with no feeder queued only the SAFE STATE line is printed"
+# Since step S4 the STOP legs line follows SAFE STATE here too (see the check above).
+Check ($r.out.Count -eq 0 -and $r.console.Count -eq 2 -and $r.console[0] -eq "SAFE STATE: nothing queued" -and $r.console[1] -like "STOP legs: *") "with no feeder queued only the SAFE STATE line and the STOP legs line are printed"
 
 # A console that throws on every write (a broken stdout redirect) must not stop the stop.
 Reset-Machine
@@ -289,7 +291,8 @@ $guarded = @($writes | Where-Object {
     }
     $inTry
 })
-Check ($writes.Count -eq 2 -and $guarded.Count -eq 2) "both of its console writes sit inside a try with a catch"
+# Three console writes in Invoke-Stop since step S4 (cancelled feeders, SAFE STATE, STOP legs), each inside its own try.
+Check ($writes.Count -eq 3 -and $guarded.Count -eq 3) "all three of its console writes sit inside a try with a catch"
 
 $srcLines = [System.IO.File]::ReadAllLines((Resolve-Path $Server).Path)
 $at = $esa.Extent.StartLineNumber - 1

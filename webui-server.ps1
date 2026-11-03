@@ -8974,7 +8974,11 @@ function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '
     Write-Journal "safe_state" $reason @{ feeders_cancelled = @($cancelled); zmc_connected = [bool]$controllerConnected; follows_stop = ($script:journalStopReq -eq $script:journalReq); cause = $cause; frames = @($rec.frames); relink_skipped = [bool]$rec.relink_skipped; legs = $legs } "machine"
     # The stop's legs as their own row, after its safe_state (step S4). Severity info, not stop: the v_stop view counts every stop-severity
     # row as a stop, and this row describes the stop that safe_state already records.
-    Write-Journal "stop.legs" ("STOP legs: " + (Get-StopLegsSummary $legs)) @{ cause = $cause; legs = $legs } "machine"
+    # The row is a record. Its summary is made under a guard, so a summary that cannot be made cannot escape the stop core (the
+    # frames have gone out already); the row is then written with a note in its place. The record stays the last statement.
+    $legsText = '(summary not made)'
+    try { $legsText = Get-StopLegsSummary $legs } catch { }
+    Write-Journal "stop.legs" ("STOP legs: " + $legsText) @{ cause = $cause; legs = $legs } "machine"
 }
 
 # Force the machine to a safe state: stop the ZMC axes, remove drive enable, forget the datum.

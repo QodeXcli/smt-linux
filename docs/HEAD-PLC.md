@@ -37,6 +37,14 @@ coming from the review, and are logged in `docs/SAFETY-RESIDUALS.md` (entry head
 (review, software only, nothing fitted)"). **No gate passes and the verdict is unchanged: NO-GO for
 fitting.**
 
+**Update 2026-11-02, design (software only; nothing fitted, nothing measured).** The head backend
+selection and head-PLC host integration design is recorded in `docs/HEAD-BACKEND.md`, logged first in
+`docs/SAFETY-RESIDUALS.md` (entry headed "2026-11-02 (design, software only, nothing fitted)", called
+"the 2026-11-02 design entry" below). Where the design departs from this file, the older text is
+marked where it stands and an amendment dated "2026-11-02 (design)" gives the reason: 1.3 (notes
+under G5 and G7), 4.4 (one note), 4.5 to 4.8, 9.2 (one mark), 9.3 (item 10) and 10.5. Section 12 is the pointer. **No gate passes
+and the verdict is unchanged: NO-GO for fitting.**
+
 **Tags.** CONFIRMED (source named), INFERRED (reasoned, must be checked), GUESS (no evidence
 either way), UNKNOWN (nobody has the fact), SELLER (marketing text, not a measurement), SEEN (in
 the owner's photo, a phone screenshot of about 6 px/mm), DOC (a primary document that was
@@ -145,8 +153,10 @@ heading at line 5141).
 | **G3** target state defined by the owner, then outputs measured at transitions | One chat line, "same as Mitsubishi" (CHAT, about 05:32 UTC), which names no state and no group. The manual is silent (a text search found no power-up statement, no "all outputs off" flag and no cable-loss text). A RUN/STOP slide switch is on the board and is now a thing to test. | The target state is still the owner's hold-or-drop decision. The chat line is not a number and is not a pass for any line. The parts of the question about an all-outputs-disabled flag and the time to the first scan got no answer. **Added later on 2026-11-02:** an UNATTRIBUTED text (about 10:18 UTC, §8.3) says the general outputs "hold" at STOP and after a pulled cable, which is the opposite of the lead's OFF reading of the chat line for `Y40` and up; if a communication stop leaves the PLC in STOP it conflicts with itself (the question asked it as a separate event), and it is not a number either. T3 carries both claims. | NOT PASSED |
 | **G4** concurrent axes, exact counts, independent ramps, at the needed and the target rates | Per-channel speed and ramp registers (DOC for Y0 to Y7; the Y10 to Y17 layout is INFERRED), CHAT per-axis rates (300 kHz for the first 8, 200 kHz for the last 8), instruction operand limits. Planning ceiling: 200 kHz per axis. | No concurrency, exact count, stop behaviour or independence is shown. Any total or CPU-load limit is unanswered. Whether the instructions accept Y10 to Y17 is not documented (footnotes name Y0 to Y7). PLSY and PLSR operands are not described. | NOT PASSED |
 | **G5** a working protocol with at least 3 host connections plus GX Works2 | A documented socket model: 8 sockets, the same IP and port count as one connection, frames handled once per scan, sockets 0 to 3 closed and 4 to 7 open at the factory, Modbus TCP only as socket mode 3 (§25.8). | No connection was ever opened to the board. The Modbus TCP port is not stated. The number of simultaneous host connections, and whether GX Works2 takes a slot, are unmeasured. Documented unauthenticated writes and default-open sockets make the exposure larger (rule R8). | NOT PASSED |
+| *Note to G5, 2026-11-02 (design)* | The host design (`docs/HEAD-BACKEND.md` §2.1; the 2026-11-02 design entry) names the three host connections #1 `main`, #2 `hb` and #3 `stop`, with the 8081 door sharing #3, instead of main, stop door and link worker (4.7, amendment). | The count is unchanged: three host connections, plus GX Works2 in a fourth slot while commissioning. The gate's wording is unchanged, and no connection was ever opened to the board. | NOT PASSED |
 | **G6** ack, heartbeat and watchdog ladder proven; blocking or queued decided; stop path not blocking | Named hazards the ladder must handle: M8029 does not operate on a mid-move abort, BUSY OFF does not mean stopped, an in-RUN edit decelerates the axis, limit flags are program bits, no cyclic writes to retentive registers (R7). | Nothing is proven on the bench, and `head_v0` writes words every scan in ranges that may be retentive (open item, 10.5). The blocking-or-queued decision (4.5) was made by the owner on 2026-11-02 at 12:10 UTC (queued); that meets one clause of G6, not the gate. | NOT PASSED |
 | **G7** docs-first before any hardware change; stop and E-stop arrangement decided | Nothing. This update changes no hardware, so no hardware docs-first entry is due by it. | The stop and E-stop arrangement for the head is still the owner's undecided choice (3.7). | NOT PASSED |
+| *Note to G7, 2026-11-02 (design)* | The host design implements one stop and E-stop arrangement for the head, in software only (`docs/HEAD-BACKEND.md` §6 and §7.3; the 2026-11-02 design entry). | That arrangement is the software half of the stop and E-stop arrangement, decision 16 of `docs/HEAD-BACKEND.md` §12, and it stays open and hamed's: writing it decides nothing. The design changes no hardware. The hardware arrangement of 3.7 stays undecided; decision 16 does not cover it, and accepting 16 alone does not meet G7's second clause. | NOT PASSED |
 | **G8** first-motion conditions | The homing and jog hazards of the instructions: ZRN stops from creep without deceleration, a DOG on any input other than X0, X1, X4 or X5 is scan dependent, DSZR cases 3 and 4 run onto a limit switch, PLSV sign change, DVIT rules (§25.7). Limit flags are M bits and no page says a physical input feeds them (INFERRED from the silence). | No controller-enforced travel limit exists. A ladder that copies a sensor into a limit flag is an interlock inside an uncertified device, not a limit. The 42 mm Z limit stays host-only. Homing direction and sensor polarity are unproven on every axis. | NOT PASSED |
 
 **Rules R1 to R5 (6.1), re-read.** R1 (no connection to the old head wiring, supply or drivers
@@ -430,7 +440,7 @@ The register contract is `head-plc/INTERFACE.md`. Its properties:
   stale-frame window by at most one scan. It does not close it, because the main thread and the
   stop door use different connections with no ordering guarantee.
 - The independent-worker heartbeat does not catch a hung request thread or cycle executor, for
-  example a nozzle left down. Only the door or the E-stop does.
+  example a nozzle left down. Only the door or the E-stop does. *(For the host design, 2026-11-02: the heartbeat is leased from the server's main thread, so a main thread that is truly stuck stops the beat and is designed to trip the PLC watchdog, which is unproven until G6; an executor that keeps running but leaves a nozzle down is still not caught. See `docs/HEAD-BACKEND.md` §7.1.)*
 - Retention is unknown (empty battery footprint). The latched STOP and boot counter must come up
   with STOP_LATCHED set (cause BOOT) on every boot. *Updated 2026-11-02 (DOC):* the manual says
   data and the program are kept in Flash with no battery (p.1), marks `D200` to `D7999` and
@@ -462,17 +472,57 @@ The register contract is `head-plc/INTERFACE.md`. Its properties:
   queued writer needs as H12, H14 and H15 of `head-plc/INTERFACE.md` section 4.8: a command issued before a stop is refused after it,
   an unconfirmed command is re-driven only within a bounded age and never after a stop, and the stop door reports a stop as
   acknowledged only on evidence (an acknowledged write, or `STOP_REQ_COUNT` moving). They are rules for a PowerShell port, not
-  a proof that one works.
+  a proof that one works. *(For the host design, 2026-11-02: the rules run in `plc_link.py` itself, unchanged, inside a Python sidecar, and the stop leg is C#; see the added bullet below, which records where the host design departs from H12 and H15. "Never after a stop" above is shorthand for H14, whose own procedure re-drives a stale command once after a stop, under the stop latch, through `resolve_stale()`; see the H14 sub-bullet.)*
 - Status: **DECIDED by the owner, 2026-11-02 12:10:25 UTC: queued writes through a link worker, the stop on its own
   pre-opened connection** (`docs/SAFETY-RESIDUALS.md`, entry "writes to the head PLC go through a queue", logged first).
   Until then this line read "DECISION REQUIRED, NOT MADE (gate G6)". The decision meets G6's "decided" clause only: the
   ladder proof on the bench and T13 (the stop path does not block) are still required, and G6 stays NOT PASSED.
+- *Added 2026-11-02 (design).* **How the host design implements H12, H14 and H15** (`docs/HEAD-BACKEND.md`
+  §2.1, §2.3, §2.4, §6.3 and §7.3; the 2026-11-02 design entry). Nothing of it is written yet beyond the documents.
+  - **The queue and the link worker** are connection #1 of a Python sidecar, `head_link_service.py`, which the
+    server starts. Every mailbox command (ARM, DISARM, CLEAR_FAULT, SET_COUNT, MOVE_ABS, MOVE_REL, VALVE_SET) goes
+    through that queue, and its results come back separately as tickets; the config write is run by the link worker
+    itself, serialised with the queue, the stale command that `resolve_stale()` re-drives under the stop latch is
+    written outside the queue, and HOST_HB is written by the leased heartbeat on #2 (`docs/HEAD-BACKEND.md` §2.4).
+  - **The stop never enters the queue.** It goes over the server's pre-opened connection #3, held by a C# stop leg
+    inside `webui-server.ps1`. Its `Fire()` makes one non-blocking send with hard short timeouts (a 5 ms attempt at
+    the send lock, no read, no wait for a reply); a background keeper does the readback and the H12 verdict, and sends
+    the second write only if needed.
+  - **H15, and a departure from it.** The sidecar's stop generation moves on a loopback nudge that `Fire()` sends
+    before the stop bytes, on the server's HL1 `STOPPED` line, and on an observed STOP_EPOCH advance. "Before" is
+    send order on two sockets, not receipt order: a write the sidecar has already put on #1 can still reach the PLC
+    before STOP_REQ or after it. One that lands first executes: the stop aborts a move that is still running, but a
+    valve-on stays on under the hold policy (under drop the stop turns every valve off) and a SET_COUNT stays in
+    effect. One that lands after the latch is refused if it is a move, a valve-on or a SET_COUNT, while a valve-off is
+    accepted even under the latch, so under hold a vacuum-off already in flight can still drop a held part. What the
+    nudge guarantees is that no new write is dispatched once the sidecar has read it. That window is wider than the
+    microseconds H15 describes inside one process, which makes it a departure from H15, part of decision 16 of
+    `docs/HEAD-BACKEND.md` §12 and hamed's to accept or refuse. None of this is a safety function.
+  - **H14.** The sidecar runs `plc_link.py` unchanged with no stop connection of its own. Its subclass reports the
+    stop leg's ACKNOWLEDGED verdict once, so the unchanged `resolve_stale()` can consume a stale command under the
+    latch. Consuming it re-drives the stale command once, with the same SEQ and the same content, after a stop and
+    into the latched PLC, and only from the Reset route once the operator's answer names its SEQ. A stale command
+    that the latch does not gate still executes when it is consumed: a DISARM or a valve-off, and the design treats
+    a SET_COUNT as one that may execute too. So under hold, a stale vacuum-off can drop a held part. The Reset
+    dialog names the command first (`docs/HEAD-BACKEND.md` §2.4, §4.2 step 5 and §4.3).
+  - **Two deviations from H12.** First, on the server's death while the PLC is armed, the sidecar writes STOP_REQ
+    once on #2, its heartbeat connection, as an extra beside the watchdog starvation that follows anyway, which the
+    design treats as the primary stop in that case (unproven until G6). The reason
+    (`docs/HEAD-BACKEND.md` §7.3): H12 puts the stop on its own pre-opened connection, but #3 belongs to the server,
+    which has just died, and of the sidecar's two connections #1 may be mid-transaction while #2 is idle once the
+    beat has stopped, so the write goes on #2; it is an active stop rather than a wait for the watchdog. Second,
+    `Fire()` writes STOP_REQ once with no read first, and the keeper sends the second write of `stop_door_writes = 2`
+    only if needed, after reading the reply (the condition is pinned in step S5), where H12 writes twice before any
+    read. The reason (`docs/HEAD-BACKEND.md` §2.1 and §6.3): `Fire()` must make one non-blocking send and never wait
+    for a reply (its only wait is `Monitor.TryEnter(_sendLock, 5)`, at most 5 ms).
+    H12 itself is unchanged; `head-plc/INTERFACE.md` §4.8 carries a one-line note under H12 recording both and the
+    H15 departure above.
 
 ### 4.6 Host changes (later stage; nothing in `webui-server.ps1` or `cycle.ps1` is touched yet)
 
 - Keep the vendor frame strings as the internal command language. Put a pure translator and a
   typed link layer behind the name `Send-Head-Udp`. Keeping the name keeps the call-graph tests
-  meaningful.
+  meaningful. *(Superseded for the host design, 2026-11-02: see the amendment at the end of this section.)*
 - **The 12 call sites** (all verified in this worktree). Six of the nine executor primitives
   reach the head.
 
@@ -493,7 +543,7 @@ The register contract is `head-plc/INTERFACE.md`. Its properties:
 
 - **The stop door** on port 8081 copies the sender's source text (`webui-server.ps1:7692`, door
   at `:7619` and `:9450`). That copied text must be self-contained. If it fails to load, the
-  door deliberately does not listen. The door also needs its own pre-opened PLC session.
+  door deliberately does not listen. The door also needs its own pre-opened PLC session. *(Superseded for the host design, 2026-11-02: see the amendment at the end of this section.)*
   `scripts/test_stop_sentinel.ps1:152` pins the door's head port to the server's.
 - **ICMP gate replacement.** Head commands are refused today by the arm gate, the stop gate, a head restart
   (`head_rebooted`) and the head gate, and the head gate is the only check that a head board exists: this PC's
@@ -502,7 +552,7 @@ The register contract is `head-plc/INTERFACE.md`. Its properties:
   `:933`, `Update-HeadPing` `:954`). A ping answers the network stack, not the lifts. Replace it
   with a dedicated link-worker runspace, and synthesise the head reports `Invoke-HeadInit`
   waits for (`webui-server.ps1:1937`; the old board reported `z,<pulses>,s`, `D`, `z1..z8`, `P`,
-  `docs/SAFETY-RESIDUALS.md:1755`) and the restart signal.
+  `docs/SAFETY-RESIDUALS.md:1755`) and the restart signal. *(Superseded for the host design, 2026-11-02: see the amendment at the end of this section.)*
 - **`camera_service.py:512-530`** sends the upper-lamp frames `1025q`/`1025k` straight to the
   head and **bypasses the stop gate**. Re-point it or remove it. The Rust console's `106r` UDP
   sender (`smt-link/src/udp.rs:1035`) and the UI strings that name the head also change. The
@@ -514,25 +564,91 @@ The register contract is `head-plc/INTERFACE.md`. Its properties:
   `test_stop_during_waits`, `test_stop_order`, `test_stop_core`, `test_head_commands`,
   `test_supervision`, `test_board_send`, `test_interlocks`, `test_homing_sim`,
   `test_safe_state_output`), plus the simulator `scripts/sim/machine_sim.ps1`. The simulator
-  still models 12 lifts (`scripts/sim/machine_sim.ps1:12`) while the server uses 8 nozzles.
+  still models 12 lifts (`scripts/sim/machine_sim.ps1:12`) while the server uses 8 nozzles. *(Narrowed for the host design, 2026-11-02: see the amendment at the end of this section.)*
 - **Regression oracle:** the repo's golden of the 22 head datagrams of a four-part run
   (`docs/CYCLE.md:750`).
+
+**Amendment, 2026-11-02 (design).** The host design (`docs/HEAD-BACKEND.md`, logged first in the
+2026-11-02 design entry) departs from this section in the points below. The heading still holds:
+nothing in `webui-server.ps1` or `cycle.ps1` is touched by the design yet.
+
+- **No translator behind the name `Send-Head-Udp`.** `Send-Head-Udp` stays the vendor sender. It gains
+  one guard line that fails closed: under any backend other than `vendor-udp` it refuses, and the frame
+  is recorded as one that did not leave. Each of the 12 call sites in the table above is handled under a
+  PLC backend, most by an early PLC branch; the second and third blow sites get none, because everything that
+  reaches them is refused first, and the guard fails closed if either is reached anyway (`docs/HEAD-BACKEND.md`
+  §3.3). The vacuum, Z and rotation sites submit a typed operation to
+  the queue through `Submit-HeadPlcOp`. The parameter frames (site 1) are not sent; `write_config`
+  replaces them inside the PLC arm sequence. HOME (site 3) is never sent; the arm sequence and the
+  raise-and-declare sequence replace it. The blow (sites 7 to 9) is refused or unreachable, and the upper
+  lamp (site 10) is refused. The two stop sites (the stop core's `Send-StopFrame` and the door's
+  `Send-SentinelFrame`) send no head frame and record it as not applicable, because the head leg of a stop
+  is the C# `Fire()` on #3 and the stop never enters the queue. The reason (§3.1 there): a
+  translator behind that name would turn every missed branch into a silent PLC write, where the guard
+  turns it into a recorded frame that did not leave. Vendor frames are mapped to PLC operations only by
+  pure functions used in tests, never at run time. Under `vendor-udp` the guard does nothing, so the 16
+  test stand-ins of `Send-Head-Udp` listed above are not edited and the vendor golden stays
+  byte-identical (§9.2 there); the new tests are listed in §9.3 there.
+- **The door shares the server's connection #3 through `Fire()`** instead of opening its own PLC
+  session. The reason (`docs/HEAD-BACKEND.md` §12.16): a fourth host connection would cost the slot that
+  G5 keeps for GX Works2 while commissioning. `Fire()` runs before the door takes its lock and blocks
+  neither the door nor the main thread (§6.3 there). The door's runspace learns the backend through
+  `$stopSync` and records its head frames as not applicable under a PLC backend (§3.1 there). Accepting or
+  refusing this, as part of the software half of the stop and E-stop arrangement for the head, is decision 16 of
+  §12 there, open and hamed's;
+  the hardware half (3.7) stays open and is not decided by it.
+- **The ICMP gate replacement becomes `Get-HeadPlcProblem`**, dispatched from `Get-HeadBoardProblem`
+  under a PLC backend (`docs/HEAD-BACKEND.md` §1.2). The link worker lives in the sidecar process, not in
+  a PowerShell runspace (4.5, last bullet). `Invoke-HeadInit` gets an early PLC branch,
+  `Invoke-HeadInitPlc` (§4.2 there), instead of synthesised vendor reports, and a PLC restart reaches the
+  server as the sidecar's HL1 `RESTART` line (§2.3 there). The reason (§4.2 there): a synthesised z1 to zN report
+  would claim a home-sensor event that no sensor made (residual 13 of `docs/HEAD-BACKEND.md`), and the PLC's own
+  status and tickets carry what the server needs.
+- **The upper lamp and the Rust console.** `camera_service.py`'s lamp frames are handled in step S13
+  (§3.6 there). In step S15 (§10 there) the Rust console refuses the head half of its soft stop, the
+  `106r` sender named above, when the backend file says PLC, and says so.
+
+The call-site table above stays as it is; the design's own per-site table is `docs/HEAD-BACKEND.md` §3.3.
 
 ### 4.7 Connections and latency
 
 - Plan for at most **three host connections** to the PLC (main, door, link worker). GX Works2
   takes one more slot while commissioning. Polled status blocks are capped (32 words in 1E, 125
-  registers in Modbus).
+  registers in Modbus). *(Roles reassigned for the host design, 2026-11-02: the three are main, hb and stop, with the door on stop; the count, the GX Works2 slot and the block caps are unchanged. See the amendment at the end of this section.)*
 - If the clone serves one request per scan, the three share one slot per scan, so the link
   worker's polling competes with commands and the stop.
 - Latency is unmeasured. The model (about one scan per request, about two per acknowledged
   command) is a model of an assumption, not a latency budget. Batch writes in blocks, queue
   ahead, set TCP NoDelay, measure (T9).
 
+**Amendment, 2026-11-02 (design).** The host design (`docs/HEAD-BACKEND.md` §2.1, logged first in the
+2026-11-02 design entry) uses three host connections:
+
+- #1 `main`, in the sidecar `head_link_service.py`: the queue and the link worker, the status polls
+  (every 100 ms, every 50 ms while a ticket is in flight; design values, GUESS) and the gantry-token
+  arbiter;
+- #2 `hb`, in the sidecar: the leased heartbeat, which writes HOST_HB only while the server's main thread
+  keeps renewing a lease (§7.1 there);
+- #3 `stop`, in the server: the C# stop leg, shared by `Invoke-Stop` and the 8081 door through `Fire()`,
+  with a liveness read every 1 s.
+
+GX Works2 takes a fourth slot while commissioning. G5's count of three host connections is unchanged;
+their roles are reassigned (main, hb and stop instead of main, door and link worker): the link worker and the
+queued commands share #1, the heartbeat has #2 to itself, apart from the single STOP_REQ the sidecar writes there
+when the server dies while the PLC is armed (4.5), the server's main thread has no PLC connection of its
+own, and the door shares #3 with the main thread's stops. The reason: the
+heartbeat keeps a connection of its own, so a stalled queue cannot stall the beat (rule H3 of
+`head-plc/INTERFACE.md` §4.8), and the door sharing #3 keeps the count at three plus GX Works2, which is
+what G5 asks for. If the clone serves fewer than four connections, G5 fails. Folding the heartbeat into
+#1 is decision 13 of `docs/HEAD-BACKEND.md` §12, recommended no, because a stalled queue would then stall
+the heartbeat too.
+If the clone serves one request per scan, the polls on #1 and the liveness read on #3 compete with the
+commands and the stop for that slot (second bullet above), and the latency stays unmeasured (T9).
+
 ### 4.8 What Stage 1 does not touch
 
 `webui-server.ps1`, `cycle.ps1`, every Rust crate and every existing test script. Host
-integration is a later stage, after the bench results.
+integration is a later stage, after the bench results. *(Superseded for the host design, 2026-11-02: see the amendment in 10.5.)*
 
 ### 4.9 Effort (GUESS)
 
@@ -860,7 +976,7 @@ stands:
   the protocol table in 4.1 has a DOC row for this board and no tested cell.
 - The motion ladder body (homing, ramps, completion): CLONE-DEPENDENT. The offline parts that can
   be written now, and the parts that wait for the bench, are in 10.5.
-- Host integration into `webui-server.ps1` and `cycle.ps1` (section 4.6): a later stage. The
+- Host integration into `webui-server.ps1` and `cycle.ps1` (section 4.6): a later stage. *(Superseded for the host design, 2026-11-02: see the amendment in 10.5.)* The
   blocking-versus-queued decision (4.5) came first, and was made on 2026-11-02 (queued).
 - Any wiring: G0 to G8.
 - `CLAUDE.md` now carries three 2026-11-01 notes: two under the controller table (the head row stays, as a
@@ -910,6 +1026,26 @@ stands:
    inputs.** The board has none. Which drivers, whether the old ones can be reused (item 1 decides),
    who supplies and mounts them, and how the pulse cables are routed are all unrecorded. This is a
    need on the owner's side, not a decision taken by the evidence.
+10. *(Added 2026-11-02, design.)* **Open decisions of the host design.** `docs/HEAD-BACKEND.md` §12 lists
+    twenty-one decisions for hamed, each with a recommended option, and records none of them as taken (the
+    2026-11-02 design entry). Items 15 to 21 are summarised here:
+    - 15, Z home confirmation, sensor or declaration: recommended, until G0 and the T-cards, the operator's declaration ("declared at top by operator") instead of a home-sensor report.
+    - 16, the stop and E-stop arrangement for the head, software half only: recommended, the arrangement the design implements (§12.16 there; 4.5 to 4.7 here); the hardware half (3.7) stays open, and accepting 16 alone does not meet G7's second clause.
+    - 17, nozzles 5 and 7, whose Z moves rule R8 refuses: recommended, parked (no motion, no SET_COUNT by the design's choice, no place in a plan).
+    - 18, Z-down at the bench: recommended, the server lowers no Z in `plc-bench`, and a bench Z-down goes through `plc_bench.py`.
+    - 19, `gantry.zmc_lost_stops` under a PLC backend: recommended `true` (the default), so a ZMC loss stops the head too.
+    - 20, `/api/head/z-zero-here` under a PLC backend: recommended refused, with a pointer to the Reset tick.
+    - 21, the bounded waits of the manual routes, of the PLC arm sequence and of the raise and declare sequence (Invoke-HeadInitPlc), which hold their caller where owner decision A's entry says the caller is never held for the PLC's round trip: recommended, keep them as designed (bounded, serving the stop).
+
+    Of these, 16 shares its name with the item open since 2026-11-01 (the notes below, 3.7 and G7), but
+    covers only the software half: it puts before hamed the software arrangement the design implements,
+    which is new, for him to accept or refuse. The contactor arrangement of 3.7 stays open, and accepting
+    16 alone does not meet G7's second clause. §12's item 1, hold or drop, is item 7 here and was already open too. Item 15 removes a sensor check
+    that the vendor head reset made, so it is hamed's explicit decision, not a design default. Items 15
+    and 17 must each be recorded in a `docs/SAFETY-RESIDUALS.md` entry before step S11 merges. Items 2 to
+    10 and 12 to 14 of §12 are open as well and are put to hamed for the first time by the design (the design
+    entry names those that take up older questions); item 11 is the T15-14 item that the 2026-11-02 review entry
+    left with hamed. All are listed there.
 
 **Note, 2026-11-02 (nothing is decided by it).** Reading one third-party firmware tree
 (`docs/HARDWARE-FINDINGS.md` §24, V8.8 only) adds to item 7 and decides nothing. In that tree
@@ -1128,8 +1264,41 @@ of those outputs; 16-axis concurrency and rates; whether any input feeds the lim
 Modbus TCP port and the option word; whether a keyword is set; scan time and watchdog; the meaning of
 the ramp time; the PLC type in GX Works2 and the USB-A role; the `D8410` to `D8419` collision (Y4
 against COM2); and the `M8438` and `D8438` collision (Y6 against the COM2 error flag and code).
-Host integration (4.6) starts only after G5 and G6. Suggested order: the answers to questions 27, 32
+Host integration (4.6) starts only after G5 and G6. *(Amended 2026-11-02, design: see the next paragraph.)* Suggested order: the answers to questions 27, 32
 and 36; T1 to T4 on the board alone; T15 to T17; then the offline fill and generator work above.
+
+**Amendment, 2026-11-02 (design).** The host integration may be written and tested offline and on the bench
+now, in steps S0 to S15 of `docs/HEAD-BACKEND.md` §10, which need no hardware (tests against the mock
+PLC and the simulator), and then in S16 and S17, which need hamed (a bench session, then the T13 window).
+S18, the gate flip, comes only after G0 to G8 pass. Nothing in it becomes usable on the machine before
+G5, G6 and the gate file `docs/HEAD-PLC-GATE.json` say GO, except the stop-only `plc-t13` mode, which
+runs inside a committed T13 window of at most 120 minutes (when the window's end passes, the running server enters
+a safe state and latches `refused`) with STOP_REQ on #3, read-only polls on #1 and
+no queued head write, heartbeat, ARM or gantry motion, because T13, and so G6, needs it; the file says
+NO-GO with every gate open, and the backend `plc-machine` is refused while it does (§1.4 there). A T13 window
+puts the board on the machine PC's network beside the live ZMC and gantry board. Section 7 connects nothing of the
+machine to the board until Part A (R1) is done and G1 to G3 have passed, and the single rule of
+`head-plc/bench/BENCH-FA.md` connects nothing of the machine, naming the machine computer and the machine network
+among it, until the gates (G0 to G8) have passed, with no exception; T13 cannot wait for all of them, because G6
+needs T13. Rule R4 of section 6.1 (also R4 in `head-plc/bench/BENCH-FA.md` §3) puts bench work on a separate
+laptop, and section 1.1 says to use a separate laptop, not the machine PC, while T13 runs the host stop path on the
+machine PC. Whether and how those rules admit the T13 link to the machine PC is hamed's reading and is open
+(decision 9 of `docs/HEAD-BACKEND.md` §12); no T13 window is committed before he records it, and in any case not
+before Part A is done and G1 to G3 have passed. The mode checks neither: neither hamed's reading nor Part A has a
+field in the gate file, and G1 to G3 could be checked through the gate file's per-gate fields, but those are
+recorded as `pass` before the overall verdict only if hamed takes decision 12 of `docs/HEAD-BACKEND.md` §12 (step
+S14's drop already waits on such a record for G3); whether `plc-t13` should then also require G1 to G3 recorded as
+`pass` is open under decision 9 there. The reason for the change of order is
+the owner's instruction at 11:56 UTC to write it completely («بنویس کامل»; at 11:58 UTC he gave the target
+split: the gantry on the ZMC303X, every nozzle function on the new PLC, the server coordinating both; both
+messages are quoted in the 2026-11-02 design entry), and the fact that the offline work (S0 to S15) needs no hardware
+and S16 needs only the bench, with nothing of the machine connected; the T13 link to the machine PC in S17 is not
+covered by this reason and stays open under decision 9. The design entry adds a third reason: bench T13, which G6 needs, can only run once a host
+integration exists (card T13 in `head-plc/bench/BENCH-FA.md` is headed "only after host integration"), so
+holding the host integration until after G6 would make G6 unreachable. Status when this was written: S0
+only (the design, these amendments, the notes under H3 and H12 in `head-plc/INTERFACE.md`, the gate file and its pin test, logged first in the 2026-11-02 design
+entry); no code in `webui-server.ps1`, `cycle.ps1` or any other existing program file has changed. The
+suggested order above still holds for the bench work.
 
 ## 11. A best-estimate bench build of the whole program (added 2026-11-02, later still)
 
@@ -1302,3 +1471,62 @@ it runs is refused with reason 4 (BUSY), as in the build; reason 1 wins when bot
 
 **What it does not change.** No gate, no owner decision, `regmap.json`, the layout id, `plc_link.py`,
 either ladder or either pin table. Not run on any PLC.
+
+---
+
+## 12. Host integration design (added 2026-11-02, design, nothing fitted)
+
+`docs/HEAD-BACKEND.md` is the design for choosing the head backend and joining the head PLC to the host,
+so that the server coordinates the ZMC (the gantry) and the PLC (every nozzle function), as the owner
+asked at 11:56 and 11:58 UTC. It was logged first in the 2026-11-02 design entry. Nothing in it is fitted,
+measured or a safety function, and only step S0 exists. Its deviations from this file are amended where
+they stand: 1.3, 4.4, 4.5 to 4.8, 9.2 (one mark), 9.3 (item 10) and 10.5.
+
+- **Sidecar.** `head_link_service.py` (Python, started by the server) holds PLC connection #1 `main` (the
+  queue of owner decision A, the polls, the gantry-token arbiter) and #2 `hb` (the leased heartbeat).
+- **Stop leg.** A C# 5 static class in `webui-server.ps1`, `SmtHeadPlc.V1.HeadPlcStopLeg`, holds #3 `stop`;
+  `Invoke-Stop` and the 8081 door share it through `Fire()`, PLC leg first, without blocking.
+- **Gantry token** with a `Zmc-Exec` backstop: no gantry move unless every fitted, non-parked Z is at count 0 by PLC
+  count (a commanded count, not a measurement), nozzles 5 and 7 carry a current operator declaration, and no Z is
+  queued or in flight; no Z down unless the ZMC is idle; under a PLC backend an unknown Z counts as down. Both see
+  only what passes through this server and its sidecar: something else commanding the ZMC (ZDevelop, a stray tool)
+  is not covered, a writer that reaches the PLC without the sidecar (GX Works2, `plc_bench.py`) bypasses the token
+  and the dispatch checks, and the stop core's Y2 relink (`CONNECT`) is outside the token.
+- **Per-leg stop outcome:** at most 1 of 3 acknowledged on `vendor-udp`, 2 of 3 on a PLC backend; an
+  acknowledgement is a latch read back (the PLC leg) or a return code of 0 (the ZMC leg), not a measurement that
+  anything stopped.
+- **Gate file.** `docs/HEAD-PLC-GATE.json` says NO-GO with G0 to G8 open, pinned by
+  `scripts/test_head_backend_resolve.ps1`; a GO needs hamed's commit and the hash of its entry.
+- **Modes** (design §1.4; the server resolves `head-backend.json` to one of them once, at startup, as
+  `$script:headBackend`, design §1.2): `vendor-udp` (default, byte-identical), `plc-sim`, `plc-bench`, `plc-t13`,
+  `plc-machine` (refused while NO-GO) and `refused`. Nothing falls back from one to another.
+
+**Steps.** S0 to S15 need no hardware. Of them, only one sub-item of S10 (decision 5) and the two decisions to be
+recorded before S11 merges (15 and 17) wait on hamed, and the drop half of S14 waits on gate G3. S16 to S18 (bench
+session, T13, gate flip) need hamed.
+
+**Residuals (restated, not softened).**
+
+- This section adds no safety function. The design adds residuals 9 to 13 (`docs/HEAD-BACKEND.md` opening block), and
+  none is closed.
+- PLC Z and R positions are commanded counts, and run-on after an abort is UNKNOWN until T8 and T15 (9); an E-stop
+  that cuts the head driver supply mid-move, or unpowered Z carriages that fall (G0(a) and G0(b), both unproven),
+  would leave COUNT_VALID set on a wrong count, and every fitted Z is marked suspect only by proxy, on the events the
+  server detects, because an E-stop press is recorded nowhere (10); the PLC's interlocks are inside an uncertified
+  device and are not a safety function (11); nozzles 5 and 7 are parked, and the gantry relies on an operator's look
+  at each Reset (12).
+- The E-stop is single-channel and needs a person; no external device monitoring, no guard interlock, and
+  no controller or drive enforces a travel limit (the PLC's limit flags are program bits).
+- `UnverifiedRotationFeedback` is active (the swapped R motors); Y1/Y2 racking is undetected; the vendor boards acknowledge
+  nothing; the effect of `106r` on a Z lift is unproven; Z is open loop and a Z height is a belief, and
+  under the design no home sensor confirms a nozzle's top (decision 15); whether a Z carriage holds or
+  falls when its driver loses power is UNKNOWN.
+- The head leg of every software stop reaches no device today; what the E-stop removes on the head is
+  unrecorded; output state at STOP and the burn cause are unknown; the PLC is an uncertified device
+  with opaque firmware and unknown retention, and its Ethernet writes are unauthenticated.
+- A stop must reach three controllers over three links; nothing models two of three until steps S4 and
+  S6 land, and then only in code; `smt-contract`'s arm gate and admission check stay per command, not
+  per link.
+
+The full list is 9.4, 11.4 and the opening block of `docs/HEAD-BACKEND.md`. **No gate passes and the
+verdict is unchanged: NO-GO for fitting. No safety function is claimed anywhere in this document.**

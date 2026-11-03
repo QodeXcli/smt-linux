@@ -1,0 +1,2470 @@
+# Head backend selection and head-PLC host integration (design)
+
+This design was recorded docs-first on 2026-11-02 by the `docs/SAFETY-RESIDUALS.md` entry headed
+"2026-11-02 (design, software only, nothing fitted) — head backend selection and head-PLC host integration: the design is recorded before its code, a software stop reports an outcome per controller, and fitting stays NO-GO".
+It is a design: nothing in it is fitted, and nothing in it is implemented yet beyond the gate file and its pin test.
+Besides that entry, step S0 (§10) writes only this document, the amendments to `docs/HEAD-PLC.md`, one-line notes
+under rules H3 and H12 in `head-plc/INTERFACE.md` §4.8, `docs/HEAD-PLC-GATE.json` and its pin test
+`scripts/test_head_backend_resolve.ps1`.
+`vendor-udp` stays the default. Fitting the head PLC to the machine stays NO-GO until G0 to G8 pass. §0.5 says how the
+design was chosen and reviewed.
+
+**Anchors.** Every line number below was verified against the worktree. `webui-server.ps1` (11969 lines),
+`cycle.ps1` (3820), `webui/index.html` (14978) and `webui/operator-console.html` were read at `f7b2a09`; they are
+unchanged at `2ce7b0b`, which is the current HEAD of `claude/project-thread-79uqon`. Files under `head-plc/` change
+often, so this document names them by **symbol**, not by line. The exceptions are `head-plc/INTERFACE.md` section
+numbers and a few quoted contract lines, which were re-read at `2ce7b0b`. Line numbers refer to commit `2ce7b0b` and
+drift as the files change; the function name is the stable reference.
+
+**Status.** This is a design. Nothing in it is fitted, and nothing in it is a safety function.
+
+- ⚠ **Fitting the head PLC to the machine is NO-GO until G0 to G8 pass** (`docs/HEAD-PLC.md` §1.2).
+- `vendor-udp` stays the default, and every vendor test stays green and byte-identical.
+- ⚠ The host integration described here is **software to be written now and tested offline and on the bench**. That
+  differs from `docs/HEAD-PLC.md` §10.5 ("Host integration (4.6) starts only after G5 and G6"). Step S0 amends that
+  line docs-first and records why (§10, S0). Nothing in this design makes the PLC path usable on the machine before the gate
+  says GO, except the stop-only `plc-t13` mode inside a committed T13 window of at most 120 minutes (§1.4): STOP_REQ on
+  #3, read-only polls on #1, and no queued head write, heartbeat, ARM or gantry motion. T13, and so G6, needs it.
+
+---
+
+## Standing residuals (restated, not softened)
+
+Every safety-relevant path this design touches keeps this block in its comment. This design closes none of them unless
+a line says so explicitly.
+
+1. ⚠ **The E-stop is single-channel and needs a person.** It is installed and cuts the motor power path. Nothing stops
+   this machine automatically except software that may itself have failed.
+   - Its state is mapped to **no controller input** (`webui-server.ps1:60-62`), so a press cannot be recorded.
+   - `STOP_CAUSE` (D105) has **no E-stop value**.
+2. ⚠ **No external device monitoring (EDM).**
+3. ⚠ **No guard interlock.**
+4. ⚠ **No controller or drive enforces a travel limit.** The gantry's soft limits live only in this server, nothing
+   reads the ZMC's inputs, and the head PLC's Z limits (CFG_Z_LIMIT_LO..0, where the host writes CFG_Z_LIMIT_LO =
+   -round(z × `plc.z_pulses_per_mm`) with z at most 42 mm, §1.1; regmap's default of -4200 assumes the vendor's 100
+   pulses/mm, which is not inherited) apply only to commands that carry a valid count.
+5. ⚠ **Y1/Y2 racking is undetected** on every topology described in this repo.
+6. ⚠ **The vendor boards acknowledge nothing.** "Sent" means "left this PC".
+7. ⚠ **The effect of 106r on a Z lift is unproven.** 106r still goes to the gantry board under `plc`, and its warning
+   stays word for word in every stop text (§6.2, §8.3).
+8. ⚠ **Nothing models a stop accepted by two of three controllers.**
+   - This design closes that gap **in code** (§6) once steps S4 and S6 land: per-leg outcomes and an `acknowledged`
+     count.
+   - It does not close it physically. An acknowledged leg means the PLC read back its stop latch, or the ZMC returned
+     0 for `RAPIDSTOP(2)` and `WDOG=0`. It is not a measurement that anything stopped.
+
+The SAFETY-RESIDUALS entry (§11.3) adds these residuals specific to the head PLC:
+
+9. ⚠ The PLC's Z and R positions are **commanded counts**, not measurements: the axes are open loop, with no encoder.
+   - `Z_HOME_RAW` (D123) has unknown polarity and is not used.
+   - Pulses after an abort are clone-dependent. Whether a train runs on after an abort is UNKNOWN until T8 and T15, so
+     the host assumes it can (the build's own record puts it at up to 5 s with the guessed ramp range). In the
+     best-estimate build, a move requested while the channel's hardware busy flag is still ON is refused with reason 4,
+     which latches a PULSE_ENGINE fault and a stop.
+10. ⚠ Whether the E-stop cuts the head driver supply mid-move is **G0(a)** (what the E-stop removes on the head), and
+    whether unpowered Z carriages fall is **G0(b)** (`docs/HEAD-PLC.md` §1.2). Either would leave `COUNT_VALID` set on
+    a count that is wrong, **including on axes that were idle**. Both are unproven.
+    - Until G0(a) and G0(b) have both been answered by measurement, and for as long as either answer is yes, every
+      axis alarm, Y2 unlink, ZMC loss, ZMC not answering or ZMC program restart marks **every fitted Z** suspect,
+      whatever `gantry.zmc_lost_stops` says (§4.5).
+    - The server sees these events only where it checks for them: a ZMC loss and a ZMC that stops answering whatever
+      the flag says, but only while the machine is armed, has a datum set or has the gantry enabled
+      (`webui-server.ps1:9528-9532`), or when a route runs Sync-Hardware-State; an axis alarm or a Y2 unlink only while
+      the gantry is enabled (`webui-server.ps1:9217-9218`); and a ZMC program restart only while a datum is set or
+      while armed with `gantry.zmc_lost_stops` true (`webui-server.ps1:9343`). With the flag false and no datum (a ZMC
+      loss or a ZMC that stops answering clears the datum when the gantry was enabled), a restart marks nothing, and an
+      event that is not seen marks nothing.
+    - That is a proxy. An E-stop press itself is recorded nowhere.
+11. ⚠ The PLC's interlocks are inside an uncertified device that depends on the ladder, the scan and the pulse engine.
+    **They are not a safety function.**
+12. ⚠ Axes 4 and 6 (Z5, Z7) are refused under bench rule R8 until T15-14 resolves the COM2 collision. Under `plc`,
+    nozzles 5 and 7 are **parked**: they get no motion, no SET_COUNT and no place in a plan. The gantry relies on an
+    operator's look at each Reset that they are at their top stop (§3.4, §12.17).
+13. ⚠ Under `plc`, **no home sensor confirms a nozzle's top**. "Up" is either a commanded count of 0 or an operator's
+    declaration. The vendor head reset confirmed each nozzle by its sensor report (z1..zN). Removing that check is
+    hamed's decision (§12.15).
+
+Carried unchanged from `docs/SAFETY-RESIDUALS.md` (residual block of the 2026-11-02 design entry); this design closes
+none of them:
+
+- ⚠ `UnverifiedRotationFeedback` stays active; it concerns the R axes whose motors were just swapped.
+- ⚠ The head leg of every software stop reaches no device today: the vendor head board burned on 2026-10-29 and the
+  PLC is not fitted.
+- ⚠ What the E-stop removes on the head (driver supply, valve supply, pump, a held part) is unrecorded. Output state
+  at STOP is unknown. The burn cause is unknown.
+- ⚠ The PLC is an uncertified device with opaque firmware and unknown retention, and its Ethernet writes are
+  unauthenticated.
+- ⚠ The hold-or-drop decision (§12.1) and the stop and E-stop arrangement for the head are open owner decisions. The
+  arrangement's software half is §12.16. Its hardware half (outstanding decision 2 of the 2026-11-01 entry, whose only
+  recorded option is the existing E-stop contact in series with the coil of a contactor that cuts the head driver
+  supply, `docs/HEAD-PLC.md` §3.7) stays open and is not decided by §12.16, and §12.16 alone does not meet G7's second
+  clause.
+- ⚠ A stop must reach three controllers over three links, and `smt-contract`'s arm gate and admission check are per
+  command, not per link.
+
+---
+
+## 0. Decisions taken and why
+
+### 0.1 Base architecture: C
+
+| Lens (weight) | Why C over A and B |
+|---|---|
+| Safety (highest) | The stop leg is on its own pre-opened connection inside the server process. The 8081 door uses it without Add-Type and without the stop core's lock. HOST_HB comes from a separate process, and it beats only while the server's **main thread** keeps renewing a lease. The lease goes out from the tick and from every wait that serves the stop (§7.1). A frozen main thread therefore stops the beat, and the PLC's watchdog is designed to abort when the beat stops, so a hung PowerShell process is designed not to keep the head armed; that holds only if the PLC's watchdog works as `head-plc/INTERFACE.md` §5.2 says, which is unproven until G6 (residual 11). |
+| Testability | The link logic is Python, so it reuses `plc_link.py` and its tests unchanged. CI runs it against `mock_plc.serve` on loopback with no setup step. The PS side is a thin client that tests can fake line by line. |
+| Fit | No change to the main thread's ZMC rule (zmotion.dll is called from the main thread only). PS 5.1 code stays small. The server starts and supervises the sidecar, so the launcher needs only one match added. |
+
+C's shape is kept:
+
+- **Sidecar.** `head_link_service.py` at the repo root holds connections #1 `main` and #2 `hb`.
+- **Stop leg.** A C# 5 static `SmtHeadPlc.V1.HeadPlcStopLeg` in the server holds connection #3 `stop`.
+
+### 0.2 Grafts
+
+| From | Idea | Where it lands |
+|---|---|---|
+| A | One-button Reset raises every nozzle with a **valid** count by `MOVE_ABS 0` (auto-raise). | §4.3 |
+| A | A heartbeat **session cap**, which reduces the cyclic-write exposure under R7. It applies in **`plc-bench` only**. | §7.4 |
+| B | Passive `server.main_gap` measurement, running **now** under `vendor-udp`. It measures the gap between **lease points**, not between ticks. It changes no behaviour, and its data sets the lease and watchdog numbers. | §7.2, step S1 |
+| B | A gate file with named modes. B's gate made T13 impossible, so a time-boxed `t13` mode is added. | §1.4 |
+| B | A legs object on **both** backends, so the vendor stop also reports per leg. | §6 |
+
+### 0.3 Major flaws the reviews raised, and their fixes
+
+| Flaw (source) | Fix |
+|---|---|
+| C put the ZMC on 192.168.1.0/24. It is `$ZmcIp = 192.168.0.11` (`webui-server.ps1:1-10`). | The refused subnets are **derived** from `$ZmcIp`, `$GantryIp` and `$HeadIp` (three /24s). A NIC on any of them counts as machine evidence (§1.5). |
+| C's PLC stop text began `SOFTWARE STOP: `, which `index.html:3435` (`/^SOFTWARE STOP: /`) renders as vendor Persian about 106r. | The prefix is `SOFTWARE STOP (head PLC): `. It has its own `REFUSAL_FA` entry, placed **before** :3435, which is built from the legs and keeps the vendor's E-stop and 106r sentence word for word. A test proves that :3435 does not match it (§8.3). |
+| C cited `Invoke-HeadInit` at 1955. | It is at **:1937**. |
+| C cited `scripts/test-leds.ps1`. | The file is at the **repo root**. |
+| C named `ZAux_Execute`. | The DllImports are `ZMC_OpenEth`, `ZMC_Execute`, `ZMC_Close` (`:671-678`). |
+| C used a fake rc of -9001, which Invoke-GantryMoveCommand (`:7017-7023`) would show as "ZMC refused MOVE (rc -9001)". | A distinct marker `zmcLast.refused = 'gantry_token'` with `rc = $null`. Invoke-GantryMoveCommand and **every raw MOVE site** check it first (§5.1). |
+| C derived the ZMC leg's ACK from `?IDLE` reads made on the stop path. | The verdict comes **only** from the return codes of `RAPIDSTOP(2)` and `WDOG=0`. They are captured additively in Disable-Drives (`:2579-2599`) and Send-StopRapid (`:8518`), following the Invoke-StartRestState precedent (`:2667/2670`). No new ZMC call is added to the stop path. |
+| New unguarded calls into a new file break tests that load `webui-server.ps1` alone (test_motion_primitives :71-79, test_stop_during_homing) or a fixed function list (test_safe_state_output :41-59). | **Isolation rule** (§9.4): every new call from existing code sits behind an inline backend test, or behind a function-drive guard plus try/catch. Helpers the vendor path needs live in `webui-server.ps1`. A new test loads `webui-server.ps1` alone under `$ErrorActionPreference='Stop'`. |
+| Sidecar orphans. The launcher force-kills the server (Stop-Ours, `Launch-SMT-Studio.ps1:357-378`). | The server starts the sidecar by its **absolute, quoted path** (`"<root>\head_link_service.py"`), so Stop-Ours's `*$root*` and `*\head_link_service.py*` tests both match (§2.2). The sidecar gets `--parent-pid` and writes STOP_REQ once on parent death while armed. As an orphan it exits after 5 s with no HELLO or lease. Sockets linger 0. The server supervises restarts, and the operator has a Reconnect action (§2.6). |
+| C's 20 ms synchronous REQ→QUEUED wait breaks the executor's 5 ms step budget (`cycle.ps1:1129`). | Submit is **non-blocking** and returns a SUBMITTED ticket. The cycle checks tickets on later steps, and its token operations never wait either (§5.1). Routes use a bounded wait that serves the stop and renews the lease (§2.4). |
+| HL1 as JSON costs `ConvertFrom-Json` time on PS 5.1. | HL1 is line-oriented ASCII `key=value` (§2.3). |
+| Windows WSAECONNRESET 10054 on loopback UDP. | Loopback is TCP, so 10054 does not arise on HL1. The one loopback UDP path, the C# leg's mandatory `STOPPED` nudge, sets `SIO_UDP_CONNRESET` off inside a try and catches SocketException 10054 on every send (§2.3). |
+| Absolute time bounds asserted in CI. | CI asserts **order**. Absolute bounds live in `test_head_plc_machine.ps1` (Windows only, not in CI) and in T13 (§9). |
+| No mutation step. | A mutation-kill in `test_head_arb_model.py`, plus a PS mutation harness whose mutants must parse and fail on a Check, not on an exception (§9.5). |
+| Weak Reset UX: C allowed only manual 2 mm raises. | A's auto-raise, a bounded assisted raise for aborted nozzles (off until T8 measures run-on), and a single named tick for the rest. The dialog shows the last stop's legs and STOP_EPOCH (§4.3). |
+| No host cap on up moves with an unknown count. The PLC accepts `MOVE_REL` delta>0 with no limit check. | `plc.z_unknown_raise_max_mm` (default 2) is enforced in Move-NozzleZPlc. The assisted raise is bounded by `abs(max(S,T))` minus a measured run-on margin (§4.4). |
+| B's gate blocked T13 and therefore G6. | A `t13` mode behind a committed, time-boxed `t13_window`. It allows the ZMC and machine evidence, but no queued head write, no HOST_HB and no ARM. Only STOP_REQ is written, and the gantry token is always refused (§1.4). |
+
+### 0.4 Gaps all three designs missed, filled here
+
+- **Reason 4 BUSY and run-on (added to the best-estimate build at 2ce7b0b).**
+  - A move on an axis whose pulse train still runs latches a PULSE_ENGINE fault and a stop.
+  - The contract cannot show run-on (D119 clears at the abort), so the sidecar holds moves on aborted axes for a
+    bounded time (§3.4).
+- **R8 (Y4, Y6).** Under `plc`, nozzles 5 and 7 are parked until T15-14. Bits 4 and 6 are masked out of every
+  multi-axis command, because the build itself does not refuse a move on them (`head-plc/INTERFACE.md` §7.2, the R8
+  paragraph) (§3.4).
+- **8 versus 12** is enumerated site by site (§8.2). The PLC has Z1..Z8, R1..R8 and 8 valve bits.
+- **The lamp.** `camera_service.py:522` sends `1025q/k` to `HEAD_IP:HEAD_PORT` (:60-61) on its own. The page switches
+  the lamp on automatically at four places (`index.html` 7352, 7515, 11825, 11863). Both are handled (§3.6).
+- **The vendor X/Y parameter frames.** `/api/gantry-board/init` (`:11146`) sends them, which is the rewiring hazard.
+  Under `plc` the route goes under the gantry token, and it is refused while a ZMC is connected (§5.1).
+- **Lock-Gantry's `CONNECT(ratio, 1)`** (`:2553`) is a gear link, not a positioning move. It is deliberately **not**
+  under the gantry backstop. Arm (`Enable-Drives` :2517), the stop core's relink (`Disable-Drives` :2595),
+  Sync-Hardware-State (:9370), Try-ConnectZmc (:707) and Set-GantryCounters (:7494) all call it, and Lock-Gantry
+  already refuses while `?IDLE(1) ≠ -1` (:2550). Putting it under the token deadlocked Reset and reached into the stop
+  core (§5.1).
+- **E-stop counts.** A proxy marks every fitted Z suspect on any event that suggests the motor power went (axis alarm,
+  Y2 unlinked, ZMC lost, ZMC not answering, ZMC program restarted), keyed on the event itself and not on a safe state,
+  so it fires whatever `gantry.zmc_lost_stops` says on every such event the server detects; a ZMC loss or a ZMC that
+  stops answering is detected only while the machine is armed, has a datum set or has the gantry enabled, or when a
+  route runs Sync-Hardware-State; an axis alarm or a Y2 unlink only while the gantry is enabled; and a ZMC program
+  restart only while a datum is set or while armed with the flag true (§4.5).
+- **The Rust console.** `smt-link/src/udp.rs:1035` sends `SOFT_STOP_BOTH_BOARDS = "106r"` to head port 2000. Under
+  `plc` that is a stop to a burned board. It is recorded as a residual, and step S15 adds a backend check.
+- **pwsh 7 cannot catch C# 6 features.** Roslyn compiles them and PS 5.1's csc does not. A static guard covers this,
+  and a windows-latest PS 5.1 job is proposed (§9.6).
+- **The waits that serve the stop never ran the tick.** Homing (30 s), park (30 s), the bottom camera (20 s), the
+  pre-move raise (30 s) and the route ticket waits would have let the lease lapse and the PLC watchdog trip mid-Reset.
+  Step-HeadPlcLink renews the lease and drains HL1 from inside those waits (§2.4, §7.1).
+
+### 0.5 Review history
+
+The design was drafted as three candidate architectures:
+
+- **A**, PowerShell-native;
+- **B**, a Python sidecar;
+- **C**, a hybrid with a direct stop leg in the server.
+
+Three reviews judged the candidates, one per lens: safety (highest weight), testability and fit. C was chosen, with the
+grafts of §0.2. §0.3 lists the major flaws those reviews raised, and §0.4 the gaps all three candidates missed.
+
+A further review then checked the chosen design against the worktree at `2ce7b0b` and raised 34 defects. All 34 are
+fixed in the sections above and below. Appendix A gives the evidence, and the five fixes whose form differs from the
+reviewer's wording.
+
+A second pass over those fixes re-verified each one against the code, and corrected what the first round of fixes had
+left wrong or open:
+
+- Try-ConnectZmc has **four** callers, not three: Invoke-Supervision also calls it directly at :9530 (§1.2, §9.3).
+- test_supervision's pin is textual and per function, so the design now says which list each new name joins. A stop
+  served by Step-HeadPlcLink inside a homing wait (Wait-IdleServingStop) is no longer worded as the operator's (§2.4).
+- The door snippet used an undefined `$ms`. Invoke-SoftwareStop files any entry whose `ok` is not `$false` under
+  `frames_sent` (:7723), so a not-applicable entry with `ok = $null` would have been reported as a head frame **sent**.
+  It now goes to a list of its own (§3.1, §6.2).
+- Where the PLC branches sit is now stated. The PLC arm runs first in Invoke-Arm, before it releases the feeder and
+  door halts and sets `armed` (:2700-2703), so a refused PLC arm releases nothing. The Reset route then reads that
+  refusal before its "Reset armed the machine but the gantry is not live" (:10400-10404), which would have been false.
+  Invoke-HeadInit's PLC branch sits after its rx check, which test_board_reports (13) pins (§4.2).
+- A STOP served inside the arm sequence's waits now ends the sequence with nothing armed (§4.2).
+- The ARM button no longer clears a PULSE_ENGINE FAULT. Only the Reset, whose dialog shows the fault, clears it, as
+  reset≠fault-clear requires (§4.2).
+- When only the gantry half of an arm fails, the head PLC now stays armed, as Invoke-Arm's own comment has it for the
+  vendor head (:2713-2716, "the head, the feeders and the conveyor stay armed by design"). The first round of fixes had
+  disarmed the PLC there (§4.2).
+- How the Reset dialog's ticks, the R8 look and the restart confirmation reach the server is now stated (§4.3).
+- The assisted-raise bound `≤ 0 - margin` assumed no overshoot past the move's end, which is exactly what the margin
+  measures. The arithmetic now includes it (§4.4).
+- "The generation moves first" is send order on two different sockets, not receipt order at the sidecar, and that limit
+  is now stated. The keeper's reply reads could delay a coalesced fire; they now poll in short slices (§6.3).
+- Two other Persian stop texts (`index.html` :3433, :3434) say the stop went to the **head board**. Under `plc` each
+  gets a variant (§8.3).
+- machine_sim replaces Send-Head-Udp (its :968), runs on a model clock and watches only its own head model, so it
+  cannot see the mock PLC's Z. What it can and cannot prove under `plc` is now stated (§1.4, §10).
+
+Step S0 was then reviewed against the repository at `2ce7b0b` before commit, in several rounds, and their findings were
+corrected in place in this document. The substantive changes include the BUSY check and the abort hold (§3.4), and
+the hold's effect on the assisted raise (§3.4, §4.2); the WRITING ticket state (§2.4); HeadLink's `open()` override
+(§2.1, §2.7, §11.1); the config write outside QueuedWriter (§2.4, §4.2); CAPS without an axis count (§2.7, §8.2); the
+PULSE_ENGINE reason not read by the host (§2.8, §4.2, §8.1); G0(a) beside G0(b), and where the server sees the
+E-stop proxy's events (residual 10, §0.4, §4.5); the second H12 deviation (§2.1) and the parent-death reasoning
+(§7.3); the departure from rule H3 (§7.1); the reason for not synthesising the vendor head reports (§4.2); the
+simulated-ZMC marker for machine evidence (§1.4, §1.5, §5.2); the plan check in Test-RunPlanAgainst (§8.1, §8.2); the
+nozzle grids' source (§8.2, row 10); the third ZMC-loss text, :3432 (§8.3); the homing texts of Exit-HomeSensor and
+Invoke-GantryHome (§2.4); the lamp's `both` target (§3.6); the /api/moveto token (§5.1); the z-home route (§4.2); G1
+(§11.2); decision 16's scope (§12.16); the end of a T13 window, which latches `refused` (§1.4); the restart SEQ on
+the `UNRESOLVED` line (§2.3, §4.2), and how that SEQ clears, which is open (§11.1); the unconfirmed command's
+confirmation (§4.3); and H15 recorded as not met (§5.3, §12.16). This list is not complete; the full record is in
+the review report of this step, not in the tree.
+
+---
+
+## 1. Backend selection
+
+### 1.1 The file
+
+`head-backend.json` sits **beside `machine-state.json`** (`$stateFile`, `webui-server.ps1:27`), like `feeders.json` and
+`cycle.json` (:37-40).
+
+- It is per machine and gitignored (`.gitignore` gains `/head-backend.json` in S3).
+- A committed `head-backend.example.json` at the repo root (step S3) documents every key.
+- A missing file means `vendor-udp`, with no change in behaviour.
+
+```json
+{
+  "schema": 1,
+  "head": { "backend": "vendor-udp" },
+  "plc": {
+    "mode": "sim",
+    "host": "127.0.0.1", "port": 502,
+    "z_pulses_per_mm": null, "r_pulses_per_deg": null,
+    "z_max_down_mm": null,
+    "z_unknown_raise_max_mm": 2,
+    "abort_run_on_max_mm": null,
+    "abort_hold_ms": 5000,
+    "gantry_settle_ms": 150,
+    "lease_timeout_ms": 1500,
+    "valve_policy_on_stop": "hold",
+    "bench_session": null,
+    "bench_session_cap_min": 30,
+    "motion": { "z_speed": 1000, "z_accel": 20000, "r_speed": 5900, "r_accel": 118000 }
+  },
+  "link": { "python": "C:\\Python314\\python.exe" }
+}
+```
+
+How the keys are used:
+
+- **`plc.z_pulses_per_mm` and `plc.r_pulses_per_deg` default to `null`.** A null scale refuses every PLC motion with
+  code `head_scale_unset`, and a null `plc.z_pulses_per_mm` also refuses the PLC arm sequence (§4.2, step 1).
+  - The vendor's 100 pulses/mm (`$headCfg.z_pulses_per_mm`, :2990-2999) and 17.778 steps/deg (`cycle.ps1:1129`,
+    `Move-NozzleR` :7265) describe the **vendor** board's drivers.
+  - They are not inherited: inheriting them would be a fabricated calibration.
+- **`CFG_Z_LIMIT_LO`** = `-round(z × plc.z_pulses_per_mm)`.
+  - `z` is the **in-memory** `$headCfg.z_max_down_mm` (42, the owner's figure at :2993).
+  - When `plc.z_max_down_mm` is set, `z` is the smaller of the two: the key can only narrow the bound.
+  - The machine-state loader is **not changed**. It deliberately does not read `z_max_down_mm` back
+    (`webui-server.ps1:3167-3169`): a stale 15 mm in `machine-state.json` would override the owner's 42 mm and refuse
+    every feeder pick. The vendor Z bounds are therefore unchanged.
+- **`plc.abort_run_on_max_mm`** is the measured run-on margin after an abort (T8). It defaults to `null`, and while it
+  is null the assisted raise is not offered (§4.4).
+- **`plc.abort_hold_ms`** (default 5000, the longest ramp time the 7.2 window admits) is how long the sidecar holds
+  moves on an aborted axis after it observes a STOP_EPOCH advance (§3.4). T8 and T15 may shorten it.
+- **`plc.bench_session_cap_min`** applies in `plc-bench` only (§7.4).
+- **Speeds and accelerations.** These are bench defaults. Each is clamped to `min(config, CAPS ceiling)`. The existing
+  `z_factor` scales speed and acceleration **together**, so the 7.2 window time stays fixed (§3.2).
+
+### 1.2 Where resolution lives, and what reads it
+
+**Where.** An inline top-level statement in `webui-server.ps1`, immediately after `$stateFile` (:27).
+
+- That is **before** the first `Try-ConnectZmc` call at :718, and long before the machine-state loader. Resolution
+  needs neither: it reads only `head-backend.json`, `docs/HEAD-PLC-GATE.json` (and, only when its verdict is GO,
+  `docs/SAFETY-RESIDUALS.md` to recompute the entry hash), the NIC list and the three IP constants defined at :1-10.
+- `Resolve-HeadBackend` lives in a new **`headplc.ps1`**. It is dot-sourced at :21 behind `Test-Path`, beside
+  `cycle.ps1`, so it is defined by :27.
+
+```powershell
+$script:headBackend = 'vendor-udp'
+$script:headBackendWhy = 'no head-backend.json'
+$hbFile = Join-Path (Split-Path $stateFile) 'head-backend.json'
+if (Test-Path $hbFile) {
+    if ($null -ne ${function:Resolve-HeadBackend}) {
+        try { $hbRes = Resolve-HeadBackend $hbFile; $script:headBackend = $hbRes.backend; $script:headBackendWhy = $hbRes.why }
+        catch { $script:headBackend = 'refused'; $script:headBackendWhy = 'resolver threw: ' + $_.Exception.Message }
+    } else { $script:headBackend = 'refused'; $script:headBackendWhy = 'head-backend.json present but headplc.ps1 not loaded' }
+}
+```
+
+- `$script:headBackend` takes one of five values: `vendor-udp`, `plc-sim`, `plc-bench`, `plc-t13`, `refused`.
+  `plc-machine` exists in the code but resolves to `refused` while the gate says NO-GO.
+- It is resolved **once**, at startup, and never re-resolved while the process runs. The only runtime changes are the
+  latches to `refused`: on machine evidence in `plc-sim` and `plc-bench` (§1.5), and on the end of the T13 window in
+  `plc-t13` (§1.4). A change takes a restart.
+- **The ZMC in `plc-sim` and `plc-bench`.** `Try-ConnectZmc` (:691) itself returns `$false` and records
+  `ZMC connection refused: head backend <mode> forbids a machine` when `$script:headBackend` is `plc-sim` or
+  `plc-bench`. Putting the refusal inside the function covers all **four** callers: startup :718, Sync-Hardware-State
+  :9287, the startup block at :9421, and Invoke-Supervision's own direct call at :9530 (besides the one it reaches
+  through Sync-Hardware-State). `test_head_backend_resolve.ps1` drives each caller, and a static count of
+  `Try-ConnectZmc` call sites fails if a fifth appears outside that list.
+
+**Readers:**
+
+- the Send-Head-Udp guard (§3.1), in the main runspace and, through `$stopSync.headBackend`, in the door's;
+- every head call site's PLC branch;
+- Get-HeadBoardProblem (:876), which dispatches to Get-HeadPlcProblem under `plc`;
+- Try-ConnectZmc (:691), as above;
+- Invoke-Arm (:2697);
+- startup (:9414-9482), which prints `Head: PLC <mode> <host>` instead of `Head Controller: ${HeadIp}:2000`;
+- `/api/status` and `/api/machine`, which carry a `head_backend` block;
+- the page and `/console`;
+- `camera_service.py`, which reads the same file (§3.6);
+- the launcher, which reads it only through `/api/status` for `launcher.session_end`.
+
+### 1.3 No auto-switch
+
+- A PLC that is unreachable, mismatched or faulted **never** falls back to `vendor-udp`.
+- A vendor failure never tries the PLC.
+- A latched `refused` stays latched until the process restarts.
+- A test pins all three.
+
+### 1.4 The NO-GO gate and the modes
+
+The gate file is **`docs/HEAD-PLC-GATE.json`**, committed:
+
+```json
+{ "schema": 1, "verdict": "NO-GO",
+  "gates": { "G0": "open", "G1": "open", "G2": "open", "G3": "open", "G4": "open",
+             "G5": "open", "G6": "open", "G7": "open", "G8": "open" },
+  "t13_window": null, "bench_sessions": [], "r7_hb_ok": false, "residuals_sha256": null }
+```
+
+- `test_head_backend_resolve.ps1` pins `verdict = NO-GO` and every gate `open`. Changing either needs a commit carrying
+  hamed's decision.
+- **What the hash covers.** `residuals_sha256` is the SHA-256 of the **body of the SAFETY-RESIDUALS entry** that records
+  the GO decision.
+  - The body is the bytes strictly between the `head-plc-gate:begin` and `head-plc-gate:end` marker lines (HTML
+    comments; the exact text is pinned in `scripts/test_head_backend_resolve.ps1`) in `docs/SAFETY-RESIDUALS.md`, read
+    as UTF-8 with LF line endings.
+  - A `GO` is honoured only if that hash equals `residuals_sha256`.
+  - The test **recomputes** the hash from the file, so the value is a hash of a real document, not of a hex string
+    in a marker. Editing the entry after the flip invalidates the GO.
+
+| Mode | Allowed when | What it may do | What it never does |
+|---|---|---|---|
+| `plc-sim` | `plc.host` is a loopback literal (`127.0.0.1` or `::1`, checked through `require_ip_literal`), and there is no machine evidence. | Everything, against `mock_plc_serve.py`. This is the CI and dev-PC mode. In CI tests, `scripts/sim/machine_sim.ps1`'s ZMC stand-in sits behind the real Zmc-Exec, so Z-down and the gantry token run end to end. Neither the stand-in's `$controllerConnected` nor its gantry position stream is machine evidence, because machine_sim also sets `$script:zmcSimulated` (§1.5, items 1 and 3). | Connect a real ZMC (Try-ConnectZmc refuses itself). Use any non-loopback address. On a dev PC with no stand-in, Z-down is refused with the existing `z_down_no_gantry_state` (:6495), which is honest. |
+| `plc-bench` | `plc.host` is a literal IP outside the three refused /24s, `plc.bench_session` names an entry in the gate's `bench_sessions` (added by hamed, step S16), and there is no machine evidence. | The real PLC on the bench, with the machine absent: up moves, R, valves, the stop leg, the heartbeat and arming. Nothing of the machine, its head wiring, supply, drivers and motors included, is connected to it until Part A is done (R1) and G1 to G3 pass, and no head motor before G0; a bench driver or motor is connected only as card T14 allows, after G0 to G2 (`docs/HEAD-PLC.md` §1.2, §6.1 R1, §7 and card T14; the single rule of `head-plc/bench/BENCH-FA.md` is stricter and connects nothing of the machine until the gates pass). This mode cannot check that; the bench procedure carries it. | Connect a ZMC. Use any address on the ZMC, gantry or head /24. **Lower a Z from the server**: with no ZMC, Z-down is refused (`z_down_no_gantry_state`). A Z-down at the bench goes through `head-plc/tools/plc_bench.py` only (§12.18). |
+| `plc-t13` | `plc.host` is a literal IP outside the three refused /24s (as for `plc-bench`), and `t13_window = {from, to (UTC), operator, max_minutes ≤ 120}` is committed, and now lies inside it (checked at startup and again on every tick; see below the table). A T13 window puts the board on the machine PC's network beside the live ZMC and gantry board. `docs/HEAD-PLC.md` §7 connects nothing of the machine to the board until Part A (R1) is done and G1 to G3 have passed, and the single rule of `head-plc/bench/BENCH-FA.md` connects nothing of the machine, naming the machine computer and the machine network among it, until the gates (G0 to G8) have passed, with no exception; T13 cannot wait for all of them, because G6 needs T13. Rule R4 of `docs/HEAD-PLC.md` §6.1 (also R4 in `head-plc/bench/BENCH-FA.md` §3) puts bench work on a separate laptop, and §1.1 of `docs/HEAD-PLC.md` says to use a separate laptop, not the machine PC, while T13 runs the host stop path on the machine PC. Whether and how those rules admit the T13 link to the machine PC is hamed's reading and is open (§12.9); no T13 window is committed before he records it, and in any case not before Part A is done and G1 to G3 have passed. The mode checks neither. Neither hamed's reading nor Part A has a field in the gate file. G1 to G3 could be checked through the gate file's per-gate fields, but those are recorded as `pass` before the overall verdict only if hamed takes §12.12 (S14's drop already waits on such a record for G3). Whether `plc-t13` should then also require G1 to G3 recorded as `pass` is open under §12.9. | ZMC connected and gantry board heard (machine evidence is allowed). Connection #3 writes STOP_REQ. Connection #1 polls **read-only**. With no HOST_HB (#2 is never connected in this mode, §2.1), the PLC sits watchdog-tripped throughout, which is expected (§7.1). | Queued head writes, HOST_HB, ARM to the PLC, or the gantry token: the backstop refuses every gantry MOVE. |
+| `plc-machine` | `verdict = GO` and the recomputed entry hash matches. | Normal production. | Send any head UDP datagram (the guard, §3.1) or HOME (§3.3). The mode is unreachable today. |
+| `refused` | Anything else: a parse error, an unknown key value, a gate mismatch, headplc.ps1 missing, latched evidence, or the latched end of a T13 window. | Gantry motion under `vendor-udp` rules, plus the gantry board's stop frames. Head outputs are refused with `head_backend_refused`, and **Arm is refused**. | Send any head datagram or PLC write except the stop leg, if it is already open. |
+
+**The end of a T13 window.** Under `plc-t13` the server compares the current UTC time with `t13_window.to` on every
+tick. When `to` has passed, it calls `Enter-SafeState` (:8701) with a new cause, `head_backend_t13_expired`, added to
+`journal_store.py` CAUSES (:419) beside `head_backend_evidence`. It writes a `head.backend` journal row naming the
+expired window and latches `refused`, whose rules then apply: Arm is refused, and no PLC write is sent except the stop
+leg if it is already open. As for any latched `refused` (§1.3), only a restart leaves it.
+
+**What machine_sim can prove under `plc-sim`, and what it cannot.** `scripts/sim/machine_sim.ps1` is the ZMC stand-in
+named above, and three of its properties limit it:
+
+- It **replaces Send-Head-Udp** (its :968) with a call into its own head-board model. Under `plc` nothing should reach
+  that function, so the plc-sim tests that use machine_sim assert that its head model receives **zero** frames. The
+  guard line itself is tested on the server's real function text (`test_head_plc_translate.ps1`), never on the stand-in.
+- Its **clock is a model clock** (its Get-MonoMs and Start-Sleep), while `mock_plc_serve.py` runs in real time in another
+  process. Coupling the two would make every test timing-dependent. So:
+  - **Model-clock tests** (the cycle under machine_sim) use the **fake sidecar**: a scripted HL1 stub driven on the model
+    clock, which answers REQ, TOK and REL and keeps its own Z counts.
+  - **Real-time tests** (the sidecar against the mock) use no machine_sim. They assert order, not time.
+- Its physical monitors (`drag`, `z_down_moving`, `after_stop`) watch **its own lift model**. Under `plc` the Z counts
+  live in the fake sidecar instead. The fake sidecar therefore mirrors each DONE count into machine_sim's lift model, so
+  `drag` (a nozzle below clear while the gantry moves) still fires. A test proves the mirror: a scripted Z left down
+  during a gantry MOVE must raise `drag`.
+
+That is still the author's model of the machine, as machine_sim's own header says. It proves the server does what it is
+written to do; it measures nothing about the PLC.
+
+Why `t13` exists: T13 (`docs/HEAD-PLC.md` §7, row T13; `head-plc/bench/BENCH-FA.md` card T13, "only after host
+integration") times when the gantry-board and ZMC stop frames leave the PC, first with the PLC cable pulled and then
+with the PLC in STOP. That needs the real stop path, the ZMC and the gantry board, and **no motion and no head writes**.
+G6 needs T13, and B's gate made T13 impossible. Card T13 of `head-plc/bench/BENCH-FA.md` names its prerequisite as a host
+integration under the name `Send-Head-Udp`; this design reads it as the host integration of this document (the
+sidecar's link worker and the stop leg on #3), not as a translator behind that name (§3.1).
+
+### 1.5 Machine evidence
+
+Each item below is evidence that the machine is present:
+
+1. `$controllerConnected` (ZMC), unless `$script:zmcSimulated` is set. `scripts/sim/machine_sim.ps1` gains
+   `$script:zmcSimulated = $true` beside its `$script:controllerConnected = $true` (its :1372) in step S3, and no other
+   file sets it. `test_head_backend_resolve.ps1` pins that `webui-server.ps1` never sets it.
+2. A local NIC address inside the /24 of `$ZmcIp`, `$GantryIp` or `$HeadIp`.
+   - Loopback addresses (127.0.0.0/8, ::1) are never counted. machine_sim sets `$ZmcIp = 127.0.0.1` (its :1370), so a
+     derived 127.0.0.0/24 must not match the loopback adapter.
+   - The NICs are enumerated at startup, and again only after `NetworkChange.NetworkAddressChanged` fires.
+   - The handler is **C#** (`SmtHeadPlc.V1.NetWatch`, in the same C# 5 source as the stop leg). It only sets a
+     `volatile bool`. The tick reads and clears that flag and re-enumerates on the main thread.
+   - A PowerShell scriptblock delegate is **not** used. The event fires on a thread-pool thread with no runspace, and on
+     PS 5.1 that throws and takes the process down.
+3. A gantry board report heard by Update-BoardReports, unless `$script:zmcSimulated` is set (machine_sim feeds its own
+   gantry position stream into `$boardRx`, its :1340).
+
+In `plc-sim` or `plc-bench`, the first evidence calls `Enter-SafeState` (:8701) with cause `head_backend_evidence`, then
+latches `refused`. A journal row records which evidence it was. The cause is added to `journal_store.py` CAUSES (:419).
+
+### 1.6 What the operator does and sees
+
+- **The operator does nothing day to day.** hamed edits `head-backend.json` and restarts. The operator never switches
+  backends from the UI, and no route changes the backend.
+- **The header chip** comes from `/api/status.head_backend`. Its English and Persian go through a REFUSAL_CODE_FA-style
+  lookup.
+
+| Backend | Chip (en) | Chip (fa) | Colour |
+|---|---|---|---|
+| vendor-udp | Head: vendor board (UDP) | هد: برد سازنده (UDP) | grey |
+| plc-sim | Head: PLC SIMULATOR, no machine | هد: شبیه‌ساز PLC، بدون ماشین | blue |
+| plc-bench | Head: PLC BENCH session X, no machine | هد: PLC روی میز آزمون، بدون ماشین | amber |
+| plc-t13 | Head: PLC T13 window until HH:MM UTC, stop path only | هد: PLC، پنجرهٔ آزمون T13 تا ساعت HH:MM، فقط مسیر توقف | amber |
+| refused | Head: REFUSED: why | هد: رد شد: دلیل | red |
+
+- In `refused`, the Arm button shows `انتخاب پشتیبان هد رد شد؛ مسلح‌سازی ممکن نیست: <why>`.
+- Startup prints one console line. A journal row of kind `head.backend` (new in EVENT_KINDS, `journal_store.py:304`)
+  records the backend, mode, host and gate hash.
+
+---
+
+## 2. Link architecture
+
+### 2.1 Processes, threads, runspaces
+
+| Process | Thread or runspace | Owns | Connection |
+|---|---|---|---|
+| `webui-server.ps1` (PS 5.1 x86) | main thread | HTTP loop, tick, all `zmotion.dll` calls, the HL1 client (non-blocking socket), the lease sender (the tick and Step-HeadPlcLink, §2.4) | uses #3 through `Fire()` (Invoke-Stop, Stop-HomingSearch and the PLC arm sequence, §4.2); the HL1 client on 127.0.0.1; no PLC connection of its own |
+| same | door runspace (8081, `$stopSentinelWorker` :8717) | the door. It calls the stop leg's static `Fire()` through `$stopSync.headPlcStopType` (a type-name string resolved with `-as [type]`). **No Add-Type in the runspace.** It reads `$stopSync.headBackend` into `$script:headBackend` (§3.1). | uses #3 |
+| same | C# `HeadPlcStopLeg` keeper (background `Thread`, `IsBackground = true`) | reconnects #3, reads D100 on #3 every 1 s for liveness, sends a pending (coalesced) STOP_REQ write, reads the replies (matched by MBAP transaction id), reads back, gives the H12 verdict, resends once if needed (the condition is pinned in step S5; §6.3) | **#3 `stop`** |
+| `head_link_service.py` (`python -I`, started by the server) | link worker | `HeadLink(PlcLink)` with main and hb transports and `stop=None`, `QueuedWriter(link, max_queue=32, max_age_s=5.0)`, the status poll, the token arbiter, dispatch-time checks, the STOPACK and ACKRESTART handling (§2.3) | **#1 `main`** |
+| same | heartbeat | `LeasedHeartbeat`: `HeadLink` is built with `hb=<#2 transport>`, `autostart_threads=False` and `external_heartbeat=True` (all existing `PlcLink` constructor arguments), so `open()` starts no heartbeat thread of its own and `health()` does not report HEARTBEAT_NOT_RUNNING. `PlcLink.open()` would still write one HOST_HB beat on #2 before it connects #1 and checks the contract, so `HeadLink` overrides `open()` too: it connects #1 through `_connect_main_locked()` and runs the §2.7 check first, connects #2 only after that check passes (never in `plc-t13`), and writes no beat until the §7.1 conditions hold. The sidecar's own thread calls `link.heartbeat.beat()` every 100 ms only while the beat conditions hold (§7.1). | **#2 `hb`** |
+| same | HL1 server and writer | one loopback TCP client (the server). The writer thread never blocks the link worker, and ST lines are coalesced (§2.3). | 127.0.0.1 |
+| same | nudge listener | a loopback UDP port for the C# leg's `STOPPED` nudge (§6.3) | 127.0.0.1 |
+| same | parent watch | `--parent-pid`. On Windows, `OpenProcess(SYNCHRONIZE)` + `WaitForSingleObject` through ctypes. Elsewhere, an `os.kill(pid, 0)` poll. Stdin EOF is a second signal. | none |
+
+**Connections counted.**
+
+- #1 `main` and #2 `hb` from the sidecar, and #3 `stop` from the server, make 3 host connections.
+- GX Works2 at the bench makes 4. That equals `mock_plc.serve`'s `max_connections=4`, and G5 requires it
+  ("at least 3 host connections plus GX Works2").
+- **The 8081 door opens no connection.** It shares #3 through the static type. `docs/HEAD-PLC.md` §4.6 says the door
+  needs its own PLC session, and §4.7 counts "main, door, link worker". This design deviates: the door and the main
+  thread share the server's #3 through `Fire()`, which never blocks the other (§6.3). S0 amends both sections
+  docs-first and records why (§12.16).
+- **The parent-death STOP_REQ goes on #2** (§7.3), not on a stop connection. That deviates from H12. #2 is chosen
+  because it is idle once the parent is dead, while #1 may be mid-transaction. It is recorded in S0 too.
+- **And a single first write.** H12 writes STOP_REQ = 1 twice before any read. `Fire()` writes once, and the keeper
+  sends the second write of `stop_door_writes = 2` only if needed, after reading the reply. The condition is pinned in
+  step S5. The reason (§6.3): `Fire()` must make one non-blocking send and never wait for a reply (its only wait is
+  `Monitor.TryEnter(_sendLock, 5)`, at most 5 ms). That is a second deviation from H12 (§12.16). Aligning with H12's
+  two writes instead is a change taken in S5 with its own record.
+- If the clone serves fewer than 4 connections, G5 fails. The F1 interleaved heartbeat (hb on #1) is a decision for
+  hamed (§12.13), because it weakens H3.
+
+`plc_link.PlcLink` requires distinct transports, which holds: #1 and #2 are separate `ModbusTcpTransport`s, and #3 is
+not in Python at all.
+
+### 2.2 Starting the sidecar
+
+- The server starts it only when `$script:headBackend` begins with `plc-`. It uses `[Diagnostics.Process]::Start` with
+  the `link.python` executable.
+  - **The arguments:** `-I "<scriptDir>\head_link_service.py" --parent-pid $PID --host <ip> --port <p> --mode <mode>`.
+  - The script path is **absolute and quoted**, using the same quoting rule as `ConvertTo-ArgText`
+    (`scripts/run_ps_tests.ps1:94`), with a server-side copy of that function.
+  - The command line therefore contains `$root` and `\head_link_service.py`. Stop-Ours (`Launch-SMT-Studio.ps1:357-378`)
+    needs both: it skips any command line without `*$root*`.
+- The working directory is the repo root.
+- `plc_link.py` is loaded with `importlib.util.spec_from_file_location` from `head-plc/host/plc_link.py`.
+  - **It is registered first:** `sys.modules["plc_link"] = module` before `spec.loader.exec_module(module)`.
+  - Without that, `dataclasses` together with `from __future__ import annotations` fails at import (verified with
+    `python3 -I` 3.13: `AttributeError: 'NoneType' object has no attribute '__dict__'`).
+  - `test_head_link_service.py` imports the sidecar the same way.
+  - With `-I`, nothing from the current directory or `PYTHONPATH` is imported.
+- **Standard streams.** Only `READY` uses stdout.
+  - The server sets `RedirectStandardOutput = $true` to read the first line and `RedirectStandardError = $false`.
+  - After `READY`, the sidecar flushes and closes stdout (fd 1). It points `sys.stdout` and `sys.stderr` at
+    `logs\head_link_service.log`, which is size-capped and rotated.
+  - No later print can fill the roughly 4 KB Windows pipe that the server never reads again.
+- The handshake:
+  1. The sidecar binds TCP `127.0.0.1:0` and UDP `127.0.0.1:0`. Its first stdout line is
+     `HL1 READY port=<tcp> nudge=<udp>`.
+  2. The server reads that line with a 5 s bound, then connects.
+  3. The server's first line is `HELLO token=<128-bit hex> pid=<server pid> main_tid=<ManagedThreadId>`.
+  4. The token also goes on the sidecar's **stdin**, not in argv, because argv is visible to other processes. Stdin
+     then stays open, and EOF on it means the parent is gone.
+  5. A connection whose first line is wrong is closed.
+  6. The server passes the nudge port to the C# leg (`HeadPlcStopLeg.SetNudgePort`).
+
+### 2.3 HL1: the server ↔ sidecar protocol
+
+One ASCII line per message: `VERB k=v k=v ...\n`.
+
+- Keys are `[a-z_]+`. Values are `[A-Za-z0-9_.:+-]+`. Values contain no spaces, and there is no JSON. A list uses `:`
+  as its separator (`z=-3300:0:0:0:0:0:0:0`).
+- PS 5.1 parses a line with `-split ' '` and `IndexOf('=')` into a hashtable. A malformed line is counted and dropped.
+- Numbers are written and parsed with `[Globalization.CultureInfo]::InvariantCulture`.
+- **The sockets never block.**
+  - The server's HL1 socket has `Blocking = $false`. Every send checks `Poll(0, SelectWrite)` first.
+  - A `WOULDBLOCK` (10035) or a short send is treated as **HL1 loss**, not waited out. Supervision restarts the
+    sidecar (§2.6), and the lease stops, so the beat stops (§7.1).
+  - The sidecar's writer thread owns its socket. It keeps an ordered outbound queue for RES, GRANT, DENY and LINK lines,
+    and **a single slot for ST**, where the newest line replaces an unsent one. A server that stops reading for 30 s
+    therefore cannot block the link worker or fill the buffer with stale ST lines.
+
+| Direction | Verb | Example | Meaning |
+|---|---|---|---|
+| S→P | `REQ` | `REQ id=812 op=MOVE_ABS ax=2 tgt=-3300 spd=1000 acc=20000 want=Z` | submit one queued write. Every Z move carries `want=Z`: the arbiter grants a Z token **atomically on receipt**, or answers `RES st=REFUSED why=token` while G is held or pending (§5.3). No separate round trip. |
+| S→P | `CFG` | `CFG id=821 wdog=<ms> vpol=<0/1> zlo=<count> zspd=<p/s> zacc=<p/s²> rspd=<p/s> racc=<p/s²>` | run `write_config` on the link worker, serialised with the queue and outside QueuedWriter (§2.4). CFG_Z_LIMIT_HI is not carried: the sidecar leaves ArmConfig's default 0 (the top), which §4.4 relies on. The answer is `RES id=821 st=DONE` when the block write returned (the words are written, not yet in force: ARM latches them), `st=DROPPED why=stop` when a stop moved the generation after receipt, or `st=REFUSED why=write_failed` when the write raised a transport error, which the arm sequence reports as `head_plc_not_armed` naming the config write, never as a `head_plc_nak_*` code. It never passes QUEUED, WRITING or ACKED. A CFG line that lacks any of `wdog`, `vpol`, `zlo`, `zspd`, `zacc`, `rspd` or `racc` is answered `st=REFUSED why=bad_cfg`: the sidecar never fills a missing word from ArmConfig's defaults, and only CFG_Z_LIMIT_HI keeps its default 0. Only the PLC arm sequence sends it (§4.2, step 7). |
+| S→P | `TOK` | `TOK id=813 want=G` | ask for the gantry token. Routes wait for the answer with a bound; the executor polls it on later steps (§5.1). |
+| S→P | `REL` | `REL tok=G gepoch=41 idle=1 att_ms=12` | release a token, with the idle attestation's age |
+| S→P | `LEASE` | `LEASE n=99120 tid=1 resetwin=0 stopgen=7 armgen=7` | main-thread lease (§7.1), sent by the tick and by Step-HeadPlcLink |
+| S→P | `STOPPED` | `STOPPED gen=8 epoch_seen=12` | the server ran a stop (H14 bookkeeping). It is sent non-blocking after `Fire()`. It is also one of the three generation bumps (§6.3): if the UDP nudge, which `Fire()` sends before the STOP_REQ bytes, was lost, the generation moves here instead, after the STOP_REQ write. Neither the nudge nor this line is guaranteed to be read before the PLC receives STOP_REQ (§6.3). |
+| S→P | `STOPACK` | `STOPACK fire=31 epoch=13` | the C# leg's verdict for fire 31 was ACKNOWLEDGED, with STOP_EPOCH 13 read back. It enables `HeadLink.send_stop()` to report that verdict once, so plc_link's own `resolve_stale()` can run (below). |
+| S→P | `RESOLVE` | `RESOLVE id=820` | run `resolve_stale()` now. Sent only by the PLC arm sequence, and only from the Reset route (§4.2, step 5). |
+| S→P | `ACKRESTART` | `ACKRESTART boot=4 by=operator` | the operator confirmed a PLC restart in the Reset dialog. The sidecar calls `link.acknowledge_restart()` only if `boot` equals the BOOT_COUNT it reads now. |
+| S→P | `SUSPECT` | `SUSPECT axes=0:1:2:3:4:5:6:7` | counts the server marks suspect (§4.5) |
+| S→P | `BYE` | `BYE` | orderly shutdown (§7.3) |
+| P→S | `SUBMITTED` | `SUBMITTED id=812` | the line was parsed |
+| P→S | `RES` | `RES id=812 st=QUEUED` … `st=WRITING` … `st=ACKED seq=5521` … `st=DONE` / `st=REFUSED why=busy` / `st=DROPPED why=stop` / `st=EXPIRED` / `st=LOST why=sidecar_restart outcome=consumed` | per-ticket progress |
+| P→S | `GRANT` / `DENY` | `GRANT id=813 tok=G gepoch=42` / `DENY id=813 why=z_not_up ax=2` | gantry token answers |
+| P→S | `ST` | `ST age_ms=12 state=… cause=… epoch=… boot=… ack_seq=… mb_seq=… done_seq=… busy=<mask> done=<mask> aborted=<mask> cv=<mask> fault=… fcode=… valve_cmd=… valve_state=… valve_policy=… hb_age=… wdog=… z=<8 counts> r=<8 counts> link=… contract=…` | one per status poll (100 ms; 50 ms while a ticket is in flight). `age_ms` is the age of the underlying PLC read when the line was written. **Per-axis DONE, ABORTED, BUSY and COUNT_VALID are masks** (bit a = axis a). |
+| P→S | `LINK` | `LINK st=up ack_seq=… mb_seq=…` / `st=down why=…` / `st=contract_mismatch magic=… layout=…` | link state changes |
+| P→S | `UNRESOLVED` | `UNRESOLVED seq=5521 op=VALVE_SET id=812` / `UNRESOLVED seq=none` | plc_link reported an UNCONFIRMED command (its `UNCONFIRMED` event, or the health flag UNRESOLVED_COMMAND). Sent when it appears and again when it clears. It is also sent for a SEQ that a previous sidecar left written but not consumed (the restart classification below). The sidecar takes `op` from MB_OPCODE (D160), which it reads beside MB_SEQ (D167) at open, sets `id=none`, and the server matches the line against the ticket the old sidecar left in WRITING or ACKED. When that case clears, the sidecar sends `UNRESOLVED seq=none`. The Reset dialog's unconfirmed-command line and the Reset route's `stale_ack` check read it (§4.2, step 5; §4.3). |
+| P→S | `RESTART` | `RESTART boot=4 lost=5521 lost_outcome=written_not_consumed` | REHOME_REQUIRED, or a SEQ the previous sidecar left unresolved (below) |
+
+**H14 and restart handling in the sidecar** (the sidecar runs plc_link with `stop=None`):
+
+- **The problem.** With `stop=None`, `PlcLink.send_stop()` returns NOT_SENT, so plc_link's `resolve_stale()` would
+  always refuse. After a stop that followed an UNCONFIRMED command, every later send would be refused with
+  UNRESOLVED_COMMAND until the sidecar restarted, and a restart forgets the unresolved command. Nothing ever called
+  `acknowledge_restart()`, so after a PLC boot every MOVE and valve-ON would be refused with REHOME_REQUIRED.
+- **`HeadLink`** is a subclass of `PlcLink` in `head_link_service.py`. Because `head-plc/` belongs to another team,
+  `plc_link.py` is not edited.
+  - It overrides `send_stop()` and `open()` (§2.1). The `send_stop()` override bumps `_stop_gen` and runs the stop
+    listeners, as the base does, and writes nothing.
+  - It returns ACKNOWLEDGED **once** for the newest STOPACK, and only if all of these hold:
+    - that STOPACK's `epoch` equals the STOP_EPOCH it reads now;
+    - STATE shows STOP_LATCHED;
+    - the fire happened after the unresolved command was issued.
+  - Otherwise it returns NOT_SENT with the reason.
+  - plc_link's unchanged `resolve_stale()` then re-drives the stale command into the latched PLC, exactly as H14
+    intends.
+  - **Only `resolve_stale()` consumes a STOPACK.** The three generation bumps (the UDP nudge, HL1 `STOPPED`, an observed
+    STOP_EPOCH advance, §3.4) call `HeadLink._bump_stop_generation()`, which does the override's first two steps
+    (`_stop_gen += 1` under `_gen_lock`, then the stop listeners, so `QueuedWriter` drops its queued jobs) and never
+    returns a verdict. A nudge that arrives after a STOPACK therefore cannot use it up before the PLC arm sequence's
+    `RESOLVE`.
+  - A test pins the override against plc_link's `resolve_stale()` with the mock's `drop_after` injection.
+- **`ACKRESTART`** reaches `acknowledge_restart()` only from the Reset dialog's operator confirmation (§4.3). The ARM
+  button never sends it.
+- **A supervised sidecar restart** reads ACK_SEQ (D107), ACK_STATUS (D108), MB_OPCODE (D160) and MB_SEQ (D167) at
+  open, **before** any CLEAR_FAULT. The server's ticket table survives the restart, and every ticket the old sidecar
+  left in WRITING or ACKED is classified:
+  - **consumed**, when the ticket's SEQ ≤ ACK_SEQ (serial compare). If it equals ACK_SEQ, ACK_STATUS gives the result;
+    otherwise the result is unknown. Journal `head.plc_ticket` with outcome `lost: consumed`.
+  - **written, not consumed**, when MB_SEQ equals the SEQ and ACK_SEQ is one behind. The new sidecar refuses every
+    send (`UNRESOLVED_COMMAND`), and reports the SEQ on the `UNRESOLVED` line as well as on `RESTART`. A scanning PLC
+    consumes it at its next scan (`head-plc/INTERFACE.md` §4.1 rule 4), outside any stop of ours, and it may have
+    run. How the sidecar then clears it, and what outcome it reports, is open (§11.1). Until that is recorded, the
+    sidecar keeps refusing and the PLC arm sequence refuses with `head_plc_unresolved_command`.
+  - The sidecar reports either case with `RESTART lost=<seq> lost_outcome=…`.
+
+The one loopback **UDP** path, the C# leg's `STOPPED` nudge to the sidecar, sets
+`IOControl(-1744830452, [byte[]](0,0,0,0), $null)` inside a try (`SIO_UDP_CONNRESET` off; the call throws off Windows)
+and catches `SocketException` 10054 on every send. The sidecar's UDP receive does the same.
+
+### 2.4 Queue and result path: owner decision A
+
+Owner decision A, 2026-11-02 12:10:25 UTC, is not re-asked. This design implements it as follows.
+
+1. **Every mailbox command except STOP_REQ** (ARM, DISARM, CLEAR_FAULT, SET_COUNT, MOVE_ABS, MOVE_REL, VALVE_SET) **is
+   queued** through `QueuedWriter.submit()` on the link worker.
+   - The config write (`write_config`, CFG D144-D158) is not an opcode and QueuedWriter cannot carry it, so the link
+     worker runs it itself, serialised with the queue. The server submits it with the HL1 `CFG` line (§2.3). The link
+     worker records its own stop generation when it receives that line and refuses the write if a stop has moved that
+     generation since (`plc_link.write_config` has no such check).
+   - HOST_HB (D140) is not a command. It is the heartbeat worker's register, on its own connection, as `plc_link`'s
+     three-transport design and `docs/HEAD-PLC.md` §4.7 lay out.
+   - The RESOLVE re-drive (§2.3; §4.2 step 5) is not a new command. plc_link's `resolve_stale()` writes the stale
+     command again, with the same content and SEQ, outside QueuedWriter. It does so only after the stop leg's verdict
+     is ACKNOWLEDGED, into a PLC under STOP_LATCHED. A command the latch does not gate still executes when it is
+     consumed. Under the contract (`head-plc/INTERFACE.md` §4.5 and §4.6) these are DISARM and a valve-off; a stale
+     CLEAR_FAULT is also open under the latch, but it carries an epoch that the stop has since moved, so it is refused
+     with NOT_RESET (§5.1 there). plc_link's docstring also names SET_COUNT, which the contract refuses under
+     STOP_LATCHED, and the design treats SET_COUNT as one that may execute. This is why the dialog names the command
+     first (§4.3).
+2. **Results come back separately.** The server's ticket moves through
+   `SUBMITTED → QUEUED → WRITING → ACKED → DONE`, or it ends `REFUSED`, `DROPPED`, `EXPIRED` or `LOST`.
+   - **WRITING is not "sent".** It means the link worker has started writing the command and ACK_SEQ has not yet
+     reached its SEQ. H8 (`head-plc/INTERFACE.md` §4.8) forbids reporting a command as sent before ACK_SEQ equals its
+     SEQ, so no ticket label says "sent". A ticket whose SEQ is consumed with ACK_STATUS ≠ 1 ends `REFUSED` and is
+     never shown as ACKED.
+   - No API answer, journal row or UI label ever reports a later state than the one received.
+   - Route answers carry `head_state: "queued"` or `"acknowledged"`, never "done", unless DONE arrived.
+   - The page renders the Persian `در صف` (queued), `در حال نوشتن` (writing), `پذیرفته شد` (acknowledged) and
+     `انجام شد` (done).
+   - **When a Z ticket is DONE** (H8, `head-plc/INTERFACE.md` §4.8): DONE_SEQ has reached its SEQ, the axis's DONE bit is
+     set and its ABORTED bit is clear.
+     - A height is recorded only when COUNT_VALID is also set (§4.1).
+     - A capped up move on an unknown count can be DONE and still record nothing.
+     - DONE_SEQ alone also advances after an abort, so it never makes a ticket DONE.
+3. **The stop never enters the queue.** It uses its own pre-opened connection #3, in the server process (§6).
+
+**Submit is non-blocking.** `Submit-HeadPlcOp` writes one line on the non-blocking HL1 socket (§2.3) and returns
+`@{ ticket = id; state = 'SUBMITTED' }` at once.
+
+**Two functions read HL1. Both run on the main thread only.**
+
+- **`Step-HeadPlcLink`** (new, narrow). It sends the `LEASE` line if one is due (every 250 ms). Then it drains every
+  waiting line without blocking, using `Available` and `Receive`.
+  - The drain updates tickets, the newest ST, grants and the link state.
+  - It returns a **stop cause** (`head_plc_link_lost`, `head_plc_watchdog`, `head_plc_fault`) when one is due while the
+    server is armed (§2.8, §4.6), or `$null`. It never calls Enter-SafeState itself; its caller does.
+  - It calls nothing the tick calls. `scripts/test_supervision.ps1:422-430` forbids the homing functions, including
+    Test-StopRequested, from calling `Invoke-MachineTick`, `Invoke-Supervision`, `Update-HeadPing`,
+    `Update-BoardLiveness` or `Update-BoardReports`. Step-HeadPlcLink calls none of them. That check is textual and
+    per function (Get-TopText), so the test gains two names:
+    - **Step-HeadPlcLink joins `$homingFns`**, so its own text must name none of the tick's functions;
+    - **Update-HeadPlcLink joins `$tickCallers`**, so no homing function, Test-StopRequested included, may call the
+      tick's heavier step.
+  - A re-entrancy flag makes a nested call a no-op.
+  - **The wait's own words.** A stop that Step-HeadPlcLink causes inside a wait must not be worded as the operator's.
+    Test-StopRequested records the cause in `$script:stopServedCause` before it returns `$true`. Wait-IdleServingStop
+    (:8081, both variants), Exit-HomeSensor (:8138) and Invoke-GantryHome (:8296, :8312, :8319) pick their text from
+    `$script:stopServedCause` after the stop. When it is a `head_plc_*` cause, they say
+    `Stopped: the head PLC <link was lost | watchdog tripped | reported a fault> during <what>.` instead of
+    `Stopped by the operator during homing (<what>).`, `The operator's STOP ended the wait for <what>.` or
+    `Stopped by the operator during homing.`. The variable is cleared at the top of each wait. Under `vendor-udp` it is
+    never set, and the vendor text is unchanged.
+  - The first `safe_state` row carries the true cause (`head_plc_link_lost`, `head_plc_watchdog` or `head_plc_fault`).
+    The route's own `Enter-SafeState … "homing_failed"` that follows (:10545) is a second stop, exactly as it is today
+    after a door stop inside the same wait.
+- **`Update-HeadPlcLink`** (the tick's step, inserted in Invoke-MachineTick :9550-9589 right after
+  Update-BoardReports). It calls Step-HeadPlcLink, then does the heavier work: journal rows, stop-verdict updates,
+  token release, NIC re-enumeration and supervision.
+
+**Who calls Step-HeadPlcLink, under `plc` only** (inline backend test, §9.4):
+
+- **Test-StopRequested** (:7963), right after the door check. If Step-HeadPlcLink returns a cause, Test-StopRequested
+  calls `Enter-SafeState $text $cause` and returns `$true`, so the wait ends as stopped.
+- Through Test-StopRequested, every wait that serves the stop:
+  - Wait-IdleServingStop (:8077);
+  - Wait-GantryServingStop (:8106), used by park (:10050, :10062) and the bottom camera (:11799);
+  - Wait-SlicesServingStop (:8117);
+  - Wait-HomeEdge and Wait-HomeEdges (:8152, :8185);
+  - the stop-position wait (:10544);
+  - Invoke-RaiseNozzlesForMove's loop (:6401);
+  - Wait-HeadPlcTicket.
+- **Wait-AxesIdle** (:2749) calls Invoke-SentinelStopIfRequested rather than Test-StopRequested, so it calls
+  Step-HeadPlcLink directly.
+- A static test asserts that each of these loops reaches Step-HeadPlcLink.
+
+**The cycle executor** (`step_budget_ms 5.0`, `cycle.ps1:1129`) never waits. A `z` op submits, and the following
+`wait_z` op (:2552-2558) checks the ticket state on later steps instead of `busy_until_ms`. Its gantry-token operations
+are non-blocking too (§5.1). It never calls Test-StopRequested, Step-HeadPlcLink or any `Wait-*`.
+
+**Routes** (manual moves) use `Wait-HeadPlcTicket $id $untilState $boundMs`:
+
+- The bound defaults to 1500 ms.
+- It loops `Socket.Poll(20000 µs)`, then **`Test-StopRequested`**, which serves the door and calls Step-HeadPlcLink, on
+  every iteration.
+- When the bound runs out, the route answers with the state last received, honestly labelled.
+- A route is therefore held up to its bound, where owner decision A's entry says the caller is never held for the
+  PLC's round trip; that is decision 21 (§12.21), hamed's to accept or refuse.
+
+### 2.5 Timeouts (regmap values are GUESS)
+
+| Item | Value | Source |
+|---|---|---|
+| Modbus request and connect | 0.25 s / 0.5 s | `ModbusTcpTransport` defaults |
+| ack_wait, resend | 250 ms, 2 | regmap timing |
+| Status poll | 100 ms (50 ms while any ticket is in flight) | regmap |
+| link_lost_after_missed_polls | 3 | regmap |
+| HL1 READY / connect | 5 s / 2 s | this design |
+| Route bounded wait | 1500 ms | this design |
+| Auto-raise DONE wait | longest commanded travel at the clamped CFG speed and acceleration + margin (margin not yet chosen, set in S11) | this design |
+| Lease cadence / timeout | 250 ms / 1500 ms (decision §12.4, from `main_gap` data) | this design |
+| `ST` stale at the server | after a drain: newest ST's `age_ms` + (now − its receipt) > 300 ms | 3 × poll |
+| Reset window cap | 60 s, after which the sidecar ignores `resetwin=1` | this design |
+| QueuedWriter max age | 5 s → EXPIRED | `QueuedWriter` |
+
+**Staleness is judged by the newest ST line's own age, once the drain has finished.** A long wait that drained
+throughout has a fresh ST. Code that did not drain drains first, takes the coalesced newest line, and only then judges.
+A gap since the last *tick* never counts as staleness.
+
+### 2.6 Reconnect and supervision
+
+- **The sidecar** reconnects #1 and #2 with backoff 0.5, 1, 2 and 4 s (capped at 4). It sends `LINK st=down` at the
+  first missed-poll threshold.
+- **The server** supervises the sidecar process.
+  - On exit or HL1 loss, it restarts the sidecar with backoff 1, 2, 5 and 10 s, up to 5 attempts in 5 min. After that it
+    stops until the operator acts.
+  - The operator action is **`POST /api/head-plc/reconnect`**, labelled "Reconnect head PLC" (`اتصال دوباره به PLC هد`).
+  - **It is not added to Get-RunBusyRefusal's `$readOnly` list** (:9632). That list is an allowlist, and adding the
+    route would permit Reconnect during a run. A new `/api` route is refused during a running run by default, and
+    `scripts/test_run_busy_allowlist.ps1` finds it.
+  - The route itself also refuses with `head_plc_reconnect_busy` while `Test-RunActive` (:9602) is true, which includes
+    a **paused** run (Test-RunBusy :9607 lets everything through while paused), or while the machine is armed.
+- **The keeper** reconnects #3 on its own thread, with backoff capped at 2 s. Its 1 s D100 read detects a half-open
+  connection. While #3 is down, the head leg of any stop is `NOT SENT`.
+
+### 2.7 Contract check at open
+
+On every (re)connect of #1, before any write:
+
+1. Read STATUS D100 (24 words). Require IF_MAGIC D101 = `0x4850`, LAYOUT_ID D103 = `0x0195`, and version 1.
+2. Read CAPS D128 (8 words): four 32-bit ceilings, CAP_Z_MAX_SPEED, CAP_Z_MAX_ACCEL, CAP_R_MAX_SPEED and
+   CAP_R_MAX_ACCEL. `head-plc/regmap.json` gives each only a default of 0 ("not measured"), so there is nothing to
+   compare them with. The values read are recorded and used as the ceilings of §3.2.
+   - A cap of 0 refuses ARM, as the contract says.
+   - CAPS carries no axis count. The nozzle count is `min($headCfg.nozzle_count, 8)` (§8.2).
+3. Read ACK_SEQ and MB_SEQ for the restart classification (§2.3).
+
+"Before any write" holds only because `HeadLink` overrides `open()` (§2.1): the base `PlcLink.open()` writes one
+HOST_HB beat on #2 before it connects #1 and checks the contract. A test against the mock with `--inject wrong_layout`
+asserts that no D140 write precedes the contract check.
+
+A mismatch gives `LINK st=contract_mismatch`:
+
+- #1 keeps polling read-only for display.
+- #2 is not connected, so it never beats.
+- No `REQ` is accepted (`REFUSED why=contract`).
+- The UI shows `head_plc_contract` with the magic and layout read.
+- Whether the stop leg #3 still writes STOP_REQ on a mismatched layout is decision §12.7. The recommendation is to
+  write and cap the verdict at SENT NOT CONFIRMED.
+
+### 2.8 Link-down and PLC self-stop behaviour
+
+| Event | Effect |
+|---|---|
+| #1 down (3 missed polls), or `ST` stale by §2.5's rule | All Z beliefs become `unknown`, which is believed down (§5.4). The gantry token cannot be granted. Head ops refuse with `head_plc_link_down`. A running cycle faults (`Resolve-RunRefusal` code path, §8.1). **If armed: `Enter-SafeState` cause `head_plc_link_lost`**, which fires the stop leg on #3. |
+| #2 down | No heartbeat, so the PLC's watchdog trips (STOP_CAUSE 4). The server sees it in `ST` and enters a safe state as in the next row. |
+| **PLC self-stop while armed**: STOP_EPOCH advances with no Fire of ours in its verdict window, or STATE goes to STOP_LATCHED or WDOG_TRIPPED, or BOOT_COUNT changes | `Enter-SafeState` with cause `head_plc_watchdog` (STOP_CAUSE = WATCHDOG) or `head_plc_fault` (FAULT_CODE, for example PULSE_ENGINE with the axis from AXIS_FAULT_MASK, or a boot). The reason of a PULSE_ENGINE fault is in the best-estimate build's private word D1100+a, which the contract does not carry. The host never reads it, and the UI tells the operator to read it in GX Works2. The gantry, the run and the other legs follow, as on any safe state. Found by Step-HeadPlcLink, so a self-stop in the middle of a homing wait is acted on there. |
+| #3 down | The stop leg is `NOT SENT` until the keeper reconnects. Arm is refused while #3 is down (`head_plc_stop_leg_down`): **the machine never arms while the head PLC's stop connection is down**. A loss of #3 while the machine is armed does not disarm it in this design: until the keeper reconnects, the head leg of any stop is `NOT SENT`, and a stop then reaches the head only through the heartbeat it ends; the PLC's watchdog is designed to abort when the beat stops, which is unproven until G6 (residual 11). Whether such a loss should enter a safe state, as a loss of #1 does, is open (§12.16). The gantry board's stop path is not checked at Arm and cannot be: it acknowledges nothing (residual 6). |
+| sidecar dies | HL1 loss is treated as #1 down. The PLC starves of HOST_HB and trips its watchdog. If the PLC is armed when the sidecar dies because its parent died, the sidecar writes STOP_REQ first (§7.3). |
+
+While the server is **disarmed**, a watchdog trip is the PLC's designed rest state (§7.1). It is not a self-stop, and
+it does not enter a safe state.
+
+---
+
+## 3. Translator: all 12 Send-Head-Udp call sites
+
+### 3.1 The rule
+
+Send-Head-Udp (:813-836) gets **one guard line**, first in its body:
+
+```powershell
+if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { $script:headUdpError = 'head backend is ' + [string]$script:headBackend + ': no UDP head frame'; return $false }
+```
+
+- It **fails closed** and never translates. A vendor frame that reaches it under `plc` is a missed branch, and it is
+  reported as a frame that did not leave.
+- Under `vendor-udp` or an absent value (an empty string is treated as absent), the line does nothing. That keeps the 16
+  test stand-ins and the golden output byte-identical.
+- **The door's runspace.** `$stopSync.senderText` (:7692) copies the function text, but the copy reads a
+  `$script:headBackend` that the door's worker preamble (:8717-8729) never defined, so the guard would pass there.
+  - `$stopSync` gains `headBackend = $script:headBackend` (no cast). That works because resolution now runs at :27 and
+    `$stopSync` is built later.
+  - The preamble gains `$script:headBackend = $s.headBackend` (no cast). A test that builds `$stopSync` without the
+    :27 resolution, as `scripts/test_stop_sentinel.ps1` does, leaves it `$null`, which the guard treats as absent.
+  - That alone would still make the door record `106r head` with `ok = $false`. So **Invoke-SentinelDoor** (:8769)
+    gets an explicit backend branch around its head frames (:8795-8809), below.
+  - The not-applicable entry goes through a new worker-local helper, `Add-SentinelNotApplicable`, defined beside
+    `Add-SentinelFrame` (:8755). It takes `ms` the same way and **does not touch** `doorFrameCount` or
+    `doorNotSentCount`.
+
+```powershell
+function Add-SentinelNotApplicable($rec, [string]$f) {
+    $ms = [Math]::Round([double]$s.clock.Elapsed.TotalMilliseconds - [double]$rec.t0, 2)
+    [void]$rec.frames.Add([ordered]@{ f = $f; ms = $ms; ok = $null; na = $true })
+}
+# in Invoke-SentinelDoor, in place of the two head-frame blocks at :8795-8809:
+if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+    Add-SentinelNotApplicable $rec 'head: not_applicable (head PLC)'
+} else {
+    # the existing 106r and blow-close frames, unchanged
+}
+```
+
+- A `na` entry is not counted, so the 202 answer counts no head frame.
+- The main thread's carry-out (`$script:preStop`, Invoke-SentinelStopIfRequested :8994) passes the record into
+  Invoke-Stop unchanged.
+- **How the software stop files it.** Invoke-SoftwareStop (:7722-7725) puts every frame whose `ok` is not `$false` under
+  `frames_sent`, so an `ok = $null` entry would be reported as a head frame **sent**. Its loop gains one line first:
+  an entry with `na` goes to a new `frames_not_applicable` list, never to `frames_sent` or `frames_not_sent`. The stop
+  core's own not-applicable head entries (Send-StopFrame under `plc`, §3.3 row 11) are filed the same way. Under
+  `vendor-udp` no entry carries `na`, and the record is byte-identical.
+- The head leg from the door is `Fire()`, which runs before `$s.lock` is taken (§6.2).
+
+Each queued call site (the vacuum, Z and rotation sites 2, 4, 5, 5a and 6 of §3.3) gets an **early PLC branch**: a typed
+call to `Submit-HeadPlcOp`, written behind the inline backend test. Sites 1, 3 and 7 to 12 submit nothing (§3.3). In
+particular the stop sites 11 and 12 never call `Submit-HeadPlcOp`, because the head leg of a stop is `Fire()` on #3 and
+the stop never enters the queue (§6).
+
+- The pure functions `ConvertTo-HeadPlcRequest` (typed op → HL1 `REQ`) and `ConvertFrom-HeadFrame` (vendor frame →
+  typed op) exist for verification only.
+- They map the 22-datagram golden (`docs/CYCLE.md:750`) and every frame in the vendor golden capture (S1) to the PLC
+  op each one becomes, or to a documented refusal.
+- The runtime **never** parses a vendor frame to decide what to send. That deviates from `docs/HEAD-PLC.md` §4.6
+  ("keep the vendor frame strings as the internal command language … behind the name `Send-Head-Udp`"). The reason:
+  a translator behind that name would turn every missed branch into a silent PLC write, where the guard turns it into
+  a recorded frame that did not leave. S0 records the deviation.
+
+### 3.2 Units, scale, the 7.2 window
+
+- **Scale.** Z: `pulses = round(mm × plc.z_pulses_per_mm)`. R: `pulses = round(deg × plc.r_pulses_per_deg)`.
+  - Both use `[Math]::Round(x, [MidpointRounding]::AwayFromZero)` with InvariantCulture parsing.
+  - A null scale refuses with `head_scale_unset`.
+- **Sign.** The PLC contract's Z runs from CFG_Z_LIMIT_LO (regmap default -4200; under this design
+  -round(z × `plc.z_pulses_per_mm`) with z at most 42 mm, §1.1) to CFG_Z_LIMIT_HI (0), with 0 at the top and down
+  negative. The host's `z_heights` is positive for down, in `$headCfg.z_pulses_per_mm` units. The readback conversion
+  is in §4.1. A test pins "down on the page is negative on the PLC" in both directions.
+- **SPEED and ACCEL** come from `plc.motion`, clamped to `min(config, CAPS ceiling)`.
+  - The existing per-nozzle `z_factor` (z-timing route :10701) multiplies **both** speed and accel. The window
+    `t = ceil(1000 × SPEED / ACCEL)` ms is therefore unchanged by the factor.
+- **The INTERFACE 7.2 window**, checked host-side before submit and refused with `head_plc_window`:
+  - `t` in 50..5000 ms;
+  - SPEED in 10..200000;
+  - |DELTA| ≤ 999999;
+  - ACCEL ≤ 4000000.
+
+  The bench defaults (Z 1000/20000, R 5900/118000) give t = 50 ms, at the window's lower edge by construction.
+- **Which opcode:**
+  - MOVE_ABS only on a `z_known` Z (COUNT_VALID set and not suspect, §4.1).
+  - MOVE_REL **only** for an up move on a `z_unhomed` Z (COUNT_VALID clear, or a suspect nozzle whose COUNT_VALID is
+    still set, §4.4), capped as in §4.4; for a suspect nozzle the PLC also checks the limit and refuses with LIMIT (30)
+    any raise that would end above 0.
+  - R uses MOVE_REL. R has no datum on this machine: `r_steps` is relative today (:7265-7290).
+- **Masks.** Every multi-axis command (auto-raise, raise-before-move, all-Z) has bits 4 and 6 masked out before submit
+  (§3.4).
+
+### 3.3 Site table
+
+| # | Site | Vendor frame | PLC branch | Notes |
+|---|---|---|---|---|
+| 1 | Invoke-HeadInit :1969 | Z parameter set `50100.00p 61100p 6210p $zHigh 72100p $zAcc 8210p 91300p` | **Not sent.** Replaced by `write_config` (CFG D144-D158: watchdog, valve policy, Z limit low, speed ceilings), run by the link worker inside the PLC arm sequence, serialised with the queue (§2.4). | §4.2 |
+| 2 | Invoke-HeadInit :1983 | `00<n>q` vacuum off, except kept nozzles | one masked `VALVE_SET`: mask = the non-kept bits, value = 0 | the belief follows the **VALVE_STATE readback** (D122), not the frame |
+| 3 | Invoke-HeadInit :1998 | `101w` (head reset, homes the lifts) | **HOME (19) is reserved and never sent.** Replaced by the PLC arm sequence (in Invoke-Arm) and the raise and declare sequence (Invoke-HeadInitPlc). | §4.2. Sensor confirmation is lost: residual 13, §12.15. |
+| 4 | Move-NozzleZ :6629 | `00<steps*sign><A..N>` | Move-NozzleZPlc: MOVE_ABS (`z_known`) or a bounded MOVE_REL up (`z_unhomed`), under the Z gate (§5.2) | **While the ticket is pending** (SUBMITTED to ACKED), the nozzle is believed at the **deeper** of its old and target heights, so a Z-down is believed down from the moment it is submitted. The height is recorded at **DONE with COUNT_VALID**, from the ST count converted by §4.1. Vendor behaviour (record even if the send fails, locked by test_event_log) is unchanged under vendor. |
+| 5 | Send-VacuumFrame :7224 | `00<n>k` / `00<n>q` | **masked** VALVE_SET (INTERFACE §4.5, VALVE_SET): `mask = 1 << (n-1)`, `value = on ? mask : 0` | No read-modify-write of a 100 ms-old VALVE_CMD, so queued VALVE_SETs never overwrite each other. **Belief:** a pending VALVE-ON counts as ON from submit, and a VALVE-OFF keeps the nozzle counted as ON until VALVE_STATE reads 0. VALVE-ON is refused at dispatch when the lease is stale. |
+| 5a | all-valves route :11104-11108 | 12 frames in a loop | **one** VALVE_SET over the effective nozzle mask | `machineState.last` names the effective count, not "All 12" |
+| 6 | Move-NozzleR :7274 | `00<steps><a..n>` | MOVE_REL on axis 8+(n-1). Refused on parked nozzles 5 and 7. | the R count is shown, labelled "commanded" |
+| 7 | Start-BlowPair :7300 | `00<n+12>k` | **refused**: `head_plc_no_blow` | no blow valve on the PLC |
+| 8 | Start-BlowPair :7305 | `00<n+12>q` (close after a failed open) | not reached (7 is refused) | none |
+| 9 | End-BlowPair :7320 | `00<n+12>q` | **Not reached, and no PLC branch.** Its only callers never run under plc: the purge (refused at its top, `head_plc_no_purge`) and the run's `blow_off` op (a plan that uses the blow is refused before its run, `head_plc_no_blow`). If it is reached anyway, the guard fails closed: no frame leaves, End-BlowPair returns `$false` and, as after any unsent close, leaves `b_<n>` believed open; a `blow_off` op then faults with `frame_not_sent`, and the purge reports that its closing frame did not leave. | none |
+| 10 | Set-Lamp :7352 | upper `1025q/k` to the head | **refused**: `lamp_no_driver` (§3.6). The lower lamp `10190q/k` to the gantry is unchanged. | none |
+| 11 | Send-StopFrame :8489 (stop core) | `106r` to the head, blow closes `00<k+12>q` | The head frames are **not sent**. The head leg is the C# `Fire()` (§6). The record lists them as `not_applicable: head PLC`, with the Persian text. | none |
+| 12 | door Send-SentinelFrame :8747 (called from Invoke-SentinelDoor :8795-8809) | the same frames, from the door | Invoke-SentinelDoor's explicit backend branch (§3.1): no head frame is attempted, and a `na` entry is recorded. The door calls `Fire()` before `$s.lock`. | none |
+
+Invoke-PurgePulse (:7375) reaches the head through Send-VacuumFrame and Start-BlowPair. Under `plc` it is refused at its
+top with `head_plc_no_purge`, **before** the vacuum-off, so a purge never half-runs.
+
+### 3.4 Dispatch-time refusals in the sidecar (closing the queue-to-dispatch gap, part 1)
+
+The link worker re-checks each item under the arbiter lock **immediately before writing it**:
+
+- **BUSY.** The axis bit is set in AXIS_BUSY_MASK (D119): `REFUSED why=busy` (module A would answer BUSY 32 anyway).
+  D119 mirrors the contract BUSY bit, which a stop event clears in the same scan (`head-plc/INTERFACE.md` §5.1). So
+  D119 cannot show a train that runs on after an abort, and this check does not prevent reason 4. Reason 1 is prevented
+  by the host-side window check (§3.2).
+- **Abort hold.** After it observes a STOP_EPOCH advance, the sidecar refuses MOVE_ABS and MOVE_REL on every axis whose
+  ABORTED bit is set (`REFUSED why=abort_hold`) for `plc.abort_hold_ms`.
+  - The default is 5000, the longest ramp time the 7.2 window admits. INFERRED: an abort is a decelerated stop at the
+    move's own ramp (DOC, `docs/HARDWARE-FINDINGS.md` §25.7; `head-plc/INTERFACE.md` §7.2). T8 and T15 may shorten it.
+  - Whether a train runs on at all is UNKNOWN until T8 and T15.
+  - Auto-raise never addresses an aborted axis, because its COUNT_VALID is clear.
+  - The hold also applies to the assisted raise (§4.4) and to a manual capped raise on an aborted axis. Inside the hold
+    both are refused (`why=abort_hold`), and a Reset pressed inside it leaves those nozzles under the tick.
+  - A move that still meets run-on takes reason 4: a latched PULSE_ENGINE fault and a stop, which moves nothing.
+- **R8.** Any item whose AXIS_MASK contains bit 4 or 6, for MOVE_ABS, MOVE_REL or SET_COUNT, gives `REFUSED why=r8`.
+  - SET_COUNT is included by this design's parking choice (§12.17), not by R8 as recorded: SET_COUNT writes only the
+    module A mailbox and no channel word (`docs/HEAD-PLC.md` §11.5), and `plc_bench.py` allows it. The identifier stays
+    `why=r8`.
+  - The build itself holds the motion rungs of both axes and **does not refuse such a move**
+    (`head-plc/INTERFACE.md`, the R8 paragraph of §7.2).
+  - So the host first masks bits 4 and 6 out of every multi-axis command, and refuses single-axis requests with
+    `nozzle_r8_parked`. The sidecar is the second line.
+  - Valve bits 4 and 6 are not pulse channels and are not affected.
+- **A Z REQ while G is held or a `TOK want=G` is pending** gives `REFUSED why=token` at receipt (§5.3). At dispatch,
+  the item's Z token and `gepoch` must still be current.
+- **MOVE or VALVE-ON while the lease is stale** gives `REFUSED why=lease`.
+- **Anything while the item's generation is older than the current stop generation** gives `DROPPED`. The generation
+  moves on the UDP nudge, on HL1 `STOPPED`, and when ST shows STOP_EPOCH advance (§6.3).
+- **Anything while a SEQ is written but not consumed after a restart** gives `REFUSED why=unresolved` (§2.3).
+
+**R8 under `plc`: nozzles 5 and 7 are parked** (decision §12.17, recommended option):
+
+- They get no Z or R move and no SET_COUNT, and they are refused by the plan check (`nozzle_r8_parked`). R8 refuses only
+  the moves of their Z axes (4 and 6); their R moves (axes 12 and 14) and SET_COUNT are refused by this design's own
+  parking choice.
+- Each Reset dialog asks for one look: "nozzles 5 and 7 are at their top stop". The answer is a **host-side
+  declaration**, journaled as `head.reset_declared` with `r8_parked = true`. Nothing is written to the PLC.
+- The gantry token's set (§5.1) excludes them **only while that declaration is current**. A PLC boot, an E-stop proxy
+  event (§4.5) or a link loss clears it.
+- The page shows the `nozzle_r8_parked` notice once per session.
+
+### 3.5 Refusal texts (Persian first in the UI, English in the API and journal)
+
+Each text names the check that blocked and what clears it, as the owner prefers.
+
+| Code | English (API) | Persian (page) |
+|---|---|---|
+| `head_plc_no_blow` | Head PLC: no blow-off valve is fitted; the blow was not sent. Turn off "blow" for this run. | PLC هد شیر دمیدن هوا ندارد؛ فرمان دمیدن فرستاده نشد. گزینهٔ «دمیدن» را برای این اجرا خاموش کنید. |
+| `head_plc_no_purge` | Head PLC: purge needs a blow-off valve, which is not fitted; nothing was sent. | پاک‌سازی نازل به شیر دمیدن هوا نیاز دارد که روی PLC هد نیست؛ هیچ فرمانی فرستاده نشد. |
+| `head_plc_stop_no_blow_close` (stop record, informational) | Stop: no blow-close frames, because the head PLC has no blow-off valve. | توقف: فرمان بستن دمیدن هوا لازم نبود؛ PLC هد شیر دمیدن ندارد. |
+| `lamp_no_driver` | Upper lamp has no driver: the vendor head board is out and the head PLC has no lamp output. The lamp was not switched. | چراغ بالایی راه‌انداز ندارد: برد هد سازنده از کار افتاده و PLC هد خروجی چراغ ندارد. چراغ روشن یا خاموش نشد. |
+| `head_scale_unset` | Head PLC scale not set (plc.z_pulses_per_mm / r_pulses_per_deg); no motion is sent. Set it in head-backend.json and restart. | مقیاس پالس محورهای Z و R برای PLC هد تنظیم نشده؛ هیچ حرکتی فرستاده نمی‌شود. آن را در head-backend.json تنظیم کنید و سرور را دوباره راه بیندازید. |
+| `nozzle_not_on_plc` | Nozzle N is not on the head PLC (it drives nozzles 1 to 8). Change the plan to use nozzles 1 to 8. | نازل N روی PLC هد نیست (این PLC فقط نازل ۱ تا ۸ را می‌راند). برنامه را طوری تغییر دهید که فقط از نازل ۱ تا ۸ استفاده کند. |
+| `nozzle_r8_parked` | Nozzles 5 and 7 are parked under the head PLC until bench test T15-14 resolves rule R8: no Z or R move and no place in a plan. Each Reset asks you to confirm by eye that they are at their top stop. | نازل ۵ و ۷ تا روشن شدن آزمون T15-14 (قاعدهٔ R8) زیر PLC هد پارک هستند: حرکت Z و R ندارند و در برنامهٔ تولید جا ندارند. هر ریست از شما می‌خواهد با چشم تأیید کنید که در بالاترین نقطه‌اند. |
+| `head_plc_window` | Head PLC refused host-side: speed/acceleration outside INTERFACE 7.2. Correct plc.motion in head-backend.json. | سرعت یا شتاب بیرون از بازهٔ مجاز PLC هد است؛ فرمان فرستاده نشد. مقادیر plc.motion را در head-backend.json درست کنید. |
+| `head_backend_refused` | Head backend refused: why. Head outputs and Arm are refused. Correct head-backend.json (or the gate) and restart. | انتخاب پشتیبان هد رد شد: دلیل. خروجی‌های هد و مسلح‌سازی ممکن نیست. فایل head-backend.json (یا فایل دروازه) را درست کنید و سرور را دوباره راه بیندازید. |
+| `head_plc_busy_after_abort` | Head PLC: an axis still reports BUSY (an accepted move in flight); Reset waited 2 s and stopped. Wait for the move to finish, then press Reset again. | PLC هد: یک محور هنوز BUSY گزارش می‌کند (حرکتی پذیرفته‌شده در جریان است)؛ ریست ۲ ثانیه صبر کرد و متوقف شد. صبر کنید تا حرکت تمام شود، سپس دوباره ریست را بزنید. |
+| `head_plc_hb_not_reaching` | Head PLC does not hear the heartbeat (its age is over the watchdog window), so it cannot be armed. Check the link, then press Reset. | PLC هد ضربان میزبان را دریافت نمی‌کند (عمر ضربان بیش از پنجرهٔ نگهبان است)، پس مسلح نمی‌شود. ارتباط را بررسی کنید و سپس ریست را بزنید. |
+| `head_plc_config_mismatch` | Head PLC: the watchdog window read back after ARM differs from the one sent. The PLC was sent a stop. Check plc.* in head-backend.json, then press Reset. | PLC هد: پنجرهٔ نگهبانی که پس از مسلح‌سازی بازخوانی شد با مقدار فرستاده‌شده یکی نیست. فرمان توقف به PLC فرستاده شد. تنظیمات plc را در head-backend.json بررسی کنید و سپس ریست را بزنید. |
+| `valve_policy_mismatch` | Head PLC: the vacuum-on-stop policy read back after ARM (D118) differs from plc.valve_policy_on_stop. The PLC was sent a stop. Correct the setting, then press Reset. | PLC هد: سیاست وکیوم هنگام توقف که پس از مسلح‌سازی بازخوانی شد (D118) با plc.valve_policy_on_stop یکی نیست. فرمان توقف به PLC فرستاده شد. تنظیم را درست کنید و سپس ریست را بزنید. |
+| `head_plc_stop_leg_down` | Head PLC stop connection is down, so the machine was not armed: a stop could not reach the head. Check the PLC's network cable; arming works once the connection is back. | اتصال توقف PLC هد قطع است، پس دستگاه مسلح نشد: فرمان توقف به هد نمی‌رسید. کابل شبکهٔ PLC را بررسی کنید؛ وقتی اتصال برگشت، مسلح‌سازی ممکن است. |
+| `head_plc_link_down` | Head PLC link is down (no fresh status for 300 ms); head commands are refused. Check the PLC's power and network cable, press "Reconnect head PLC", then Reset. | ارتباط با PLC هد قطع است (۳۰۰ میلی‌ثانیه وضعیت تازه نرسید)؛ فرمان‌های هد رد می‌شوند. برق و کابل شبکهٔ PLC را بررسی کنید، «اتصال دوباره به PLC هد» را بزنید و سپس ریست را. |
+| `head_plc_contract` | Head PLC program does not match this software (magic/layout read: …); nothing is written to it. Load the ladder for layout 0x0195, or the software version that matches the PLC. | برنامهٔ PLC هد با این نرم‌افزار جور نیست (شناسهٔ خوانده‌شده: …)؛ چیزی روی آن نوشته نمی‌شود. برنامهٔ لدر layout 0x0195 را بارگذاری کنید یا نسخهٔ نرم‌افزاری را که با PLC جور است. |
+| `head_plc_not_armed` | Head PLC is not armed: check. Nothing was enabled. Press Reset. | PLC هد مسلح نیست: علت. چیزی فعال نشد. ریست را بزنید. |
+| `head_plc_restart_unacknowledged` | Head PLC restarted (BOOT_COUNT a→b): every Z count is unknown and held parts are presumed dropped. Press Reset and confirm the restart in its dialog. | PLC هد از نو راه‌اندازی شد (BOOT_COUNT از a به b): شمارش همهٔ Zها نامعلوم است و قطعه‌های روی نازل افتاده فرض می‌شوند. ریست را بزنید و راه‌اندازی دوباره را در پنجرهٔ آن تأیید کنید. |
+| `head_plc_unresolved_command` | Head PLC command seq N (op) was never confirmed, and it may already have run. Reset first stops the PLC, then, if the PLC has not already taken that command, lets it take it under the stop latch, which refuses any motion. If the machine is armed, press Disarm first; then press Reset and confirm the command in its dialog. | فرمان شمارهٔ N (op) به PLC هد هرگز تأیید نشد و ممکن است پیش‌تر اجرا شده باشد. ریست ابتدا PLC را متوقف می‌کند و سپس، اگر PLC آن فرمان را هنوز مصرف نکرده باشد، می‌گذارد زیر قفل توقف مصرف شود، که هر حرکتی را رد می‌کند. اگر دستگاه مسلح است، ابتدا آن را از حالت مسلح خارج کنید؛ سپس ریست را بزنید و فرمان را در پنجرهٔ آن تأیید کنید. |
+| `z_unknown_raise_cap` | Nozzle N height is unknown: only up moves of at most 2 mm each are allowed. Raise in steps, look, then declare it at the top in the Reset dialog. | ارتفاع نازل N معلوم نیست: فقط حرکت رو به بالا و هر بار حداکثر ۲ میلی‌متر مجاز است. کم‌کم بالا ببرید، نگاه کنید، و سپس در پنجرهٔ ریست اعلام کنید که در بالاترین نقطه است. |
+| `nozzle_not_declared` | Stopped before the gantry moved: nozzle N has no known height (not raised to 0 by PLC count and not ticked). Look at it, tick it in the Reset dialog, and press Reset. | پیش از حرکت گانتری متوقف شد: ارتفاع نازل N معلوم نیست (با شمارش PLC به صفر نرسیده و تیک هم نخورده). به آن نگاه کنید، در پنجرهٔ ریست تیکش را بزنید و ریست را بزنید. |
+| `head_plc_no_z_timing` | Z timing uses the vendor head board's reports and is not available with the head PLC. Nothing was moved. | اندازه‌گیری زمان Z به گزارش‌های برد هد سازنده نیاز دارد و با PLC هد در دسترس نیست. چیزی حرکت نکرد. |
+| `head_plc_z_zero_use_reset` | With the head PLC, "nozzles are at the top" is declared in the Reset dialog, which sets the PLC count. Nothing was changed. | با PLC هد، «نازل‌ها در بالا هستند» در پنجرهٔ ریست اعلام می‌شود که شمارش PLC را تنظیم می‌کند. چیزی تغییر نکرد. |
+| `head_plc_reconnect_busy` | Reconnect refused: a run is active (or paused) or the machine is armed. Stop or finish the run and disarm first. | اتصال دوباره رد شد: یک اجرای تولید فعال (یا متوقف موقت) است یا دستگاه مسلح است. ابتدا اجرا را متوقف یا تمام کنید و دستگاه را از حالت مسلح خارج کنید. |
+| `gantry_token` | Gantry not moved: not every Z is at 0 by PLC count, or a Z command is queued. Wait for the Z command, or press Reset to raise and declare every nozzle. | گانتری حرکت نکرد: همهٔ Zها با شمارش PLC در بالا تأیید نشده‌اند یا فرمان Z در صف است. صبر کنید تا فرمان Z تمام شود، یا ریست را بزنید تا همهٔ نازل‌ها بالا بروند و اعلام شوند. |
+
+### 3.6 Lamp: the server, camera_service.py, the page, test-leds.ps1
+
+- **Server.** Set-Lamp (:7338) under `plc`: its head part (`upper`, `top`, or the head half of `both`) is refused with
+  `lamp_no_driver` before the Get-BoardPortProblem check (:7347), and nothing goes to the head. The lower part
+  (`lower`, `bottom`, the gantry half of `both`) is unchanged (gantry `10190q/k`).
+- **camera_service.py.** `set_camera_light` (:522) sends `1025q/k` to `HEAD_IP:HEAD_PORT` (:60-61) itself.
+  - It gains `head_backend_file()`, which returns the path from env `SMT_HEAD_BACKEND_FILE`. The launcher sets that to
+    the file the server uses; without it, the path is beside the repo-root `machine-state.json`.
+  - If the file says `plc`, the head part of the target (`upper`, `top`, or the head half of `both`) returns
+    `{"ok": false, "code": "lamp_no_driver"}` and sends nothing to HEAD_IP. The lower or bottom part to GANTRY_IP is
+    unchanged.
+  - An unreadable file fails toward **not sending** the head part, with that code.
+  - Vendor behaviour is unchanged when the file is absent.
+- **The page.** The automatic lamp-on calls at `index.html` 7352, 7515, 11825 and 11863, the light op at 5426 and the
+  toggle at 8155 receive the coded refusal.
+  - An automatic lamp-on shows a sticky, non-modal notice **once per session**: "upper lamp: no driver (head PLC)". It
+    is not a refusal dialog on every vision step.
+  - The manual toggle shows the refusal.
+  - Vision under `plc` therefore runs with the upper lamp dark. That is honest, and it is recorded as an open item for
+    hamed (it affects G3, the target state).
+- **test-leds.ps1** (repo root) sends `1025q/k` to 192.168.2.116:2000. Its first lines read `head-backend.json` and
+  print "head backend is plc: upper lamp skipped". It keeps the gantry `10190` part.
+
+---
+
+## 4. Arming, reset and the Z datum
+
+### 4.1 States the server keeps under `plc`, derived from `ST`, never assumed
+
+**Readback conversion.**
+
+- A PLC count is negative for down, in `plc.z_pulses_per_mm`. The host's `z_heights` is positive for down, in
+  `$headCfg.z_pulses_per_mm`, and Test-NozzleBelievedDown (:6291) compares it with
+  `z_travel_clear_mm × $headCfg.z_pulses_per_mm`.
+- So: `z_heights["z_n"] = round(-count × $headCfg.z_pulses_per_mm / plc.z_pulses_per_mm)`, AwayFromZero.
+- Example: a count of -3300 at a PLC scale of 100 is `z_heights` 3300 at a host scale of 100, which is 33 mm down.
+- Storing the raw count would make every nozzle read "up". `test_head_plc_translate.ps1` pins the conversion with both
+  signs and with unequal scales.
+
+| Per nozzle n (axis a = n-1) | Definition |
+|---|---|
+| `z_homed` | COUNT_VALID(a), COUNT(a) = 0, not BUSY, no FAULT, `ST` fresh, not suspect |
+| `z_known` | COUNT_VALID(a) and not suspect (any count) |
+| `z_unhomed` | COUNT_VALID clear, or suspect |
+| `z_pending` | a Z ticket of this nozzle in SUBMITTED, QUEUED, WRITING or ACKED |
+| `abort_span[a]` | (S, T) of the ticket in flight when an abort cleared COUNT_VALID (§4.4) |
+| `r8_declared` (n = 5, 7) | the current host-side "at top" declaration (§3.4) |
+
+**`head_needs_reset` under `plc` is narrowed.** It is set only when one of these holds:
+
+- BOOT_COUNT (D115) changed since the last acknowledged restart;
+- the contract check failed, or LAYOUT_ID changed;
+- STATE is STOP_LATCHED or WDOG_TRIPPED, or FAULT is set.
+
+It is **not** set because a nozzle is `z_unhomed`. Today a set `head_needs_reset` refuses every move at the top of
+Move-NozzleZ (:6585) and in Get-HeadReachableRefusal (:6877). That would make the capped raise (§4.4) and
+Invoke-RaiseNozzlesForMove unreachable. Instead:
+
+- **The per-nozzle gate is on `z_unhomed`.** It allows only the capped up move (§4.4).
+- **Get-HeadRebootedText** (:910) gets a `plc` version that names the cause: "the head PLC restarted (BOOT_COUNT a→b)",
+  or "the head PLC has a latched stop (cause …)". Under `plc` it never mentions UDP 6666.
+- **Resolve-RunRefusal** (`cycle.ps1:2085`) maps `head_needs_reset` to `head_rebooted` under `plc` **only** for the
+  BOOT_COUNT case. A latched state maps to `head_plc_fault`, and the code-first mapping (§8.1) comes before both.
+- While the server is disarmed, the PLC is normally watchdog-tripped (§7.1), so `head_needs_reset` reads true. That is
+  harmless: Get-HeadOutputGate asks Get-ArmedRefusal first.
+
+The page's `head_restarted` chip (`index.html:3247`) shows for the BOOT_COUNT case only.
+
+### 4.2 The arm sequence and the Invoke-HeadInit replacement (HOME is reserved)
+
+**Why the order matters.** The PLC's watchdog runs **in every state, from the first scan** (`head-plc/INTERFACE.md`
+§5.2). A heartbeat that resumes does nothing: only CLEAR_FAULT clears WDOG_TRIPPED, and CLEAR_FAULT and ARM are refused
+with HOST_SILENT while the heartbeat's age is over the window. ACTIVE_WDOG_MS (D117) and ACTIVE_VALVE_POLICY (D118) are
+**latched at ARM** (`head-plc/INTERFACE.md` §2, D117/D118, and §4.5, ARM). So the beat must reach the PLC **before**
+CLEAR_FAULT, and the readback must come **after** ARM.
+
+The work is split in two, so that the vendor order of the Reset route stays exactly as pinned:
+
+- **Reset → rx check → `$resetArmedHere = $true` → Invoke-Arm → homing route → Invoke-HeadInit → sweep.**
+- `scripts/test_board_reports.ps1` (13) pins the first part (:739, :741). The homing route calls Invoke-HeadInit before
+  the sweep at :10476.
+
+**`Invoke-HeadPlcArm`** (plc only). Invoke-Arm (:2697) calls it **first in its body**, behind the inline backend test,
+so the Reset route and the ARM button both reach it. "First" matters: Invoke-Arm's first lines release the feeder halt
+(:2700) and the door halt (:2702) and set `armed` (:2703). If the PLC sequence refuses, none of those has happened, so
+a refused arm releases nothing.
+
+**A STOP served inside the sequence.** Every wait below serves the stop (Wait-HeadPlcTicket → Test-StopRequested). The
+sequence reads the server's stop generation before step 2 and again after every wait. If it moved, the sequence ends at
+once with nothing armed and no further write queued, and Invoke-Arm returns without arming. The stop that was served
+has already fired every leg. Its own `Fire()` in step 5.1 moves the generation like any stop. The sequence takes its
+baseline again immediately after that `Fire()` returns, before it waits for the verdict, so any other stop during that
+wait still ends it.
+
+1. **Preconditions.** LINK up, contract OK, #3 up (`head_plc_stop_leg_down` otherwise), sidecar running, and
+   `plc.z_pulses_per_mm` set (`head_scale_unset` otherwise), so no CFG line is built without a scale.
+2. **Open the Reset window**: `LEASE resetwin=1`. It is exempt from beat condition 4 and capped at 60 s (§7.1). From
+   here HOST_HB beats while the PLC is still latched.
+3. **Wait, bounded at 2 s and serving the stop**, until ST shows both:
+   - HOST_HB_AGE (D116) < ACTIVE_WDOG_MS (D117), meaning the beat reaches the PLC (`head_plc_hb_not_reaching`
+     otherwise);
+   - BUSY = 0 on every axis, meaning no accepted move is in flight (`head_plc_busy_after_abort` otherwise). This does
+     not show run-on (§3.4).
+4. **Read STOP_EPOCH e** from that fresh ST.
+5. **Resolve and acknowledge**, before any CLEAR_FAULT:
+   - A lost SEQ from a sidecar restart is reported first (§2.3).
+   - **An unresolved command** (the sidecar's `UNRESOLVED` line, §2.3):
+     - From the **ARM button**, refuse with `head_plc_unresolved_command` ("press Reset", with Disarm first if the
+       machine is armed, §3.5).
+     - From the **Reset route**, only when the request's `stale_ack` names the SEQ the sidecar reports now in its
+       `UNRESOLVED` line; otherwise refuse the same way, naming the SEQ. If the server has seen an UNRESOLVED_COMMAND
+       refusal but no `UNRESOLVED` line, the Reset route refuses as if `stale_ack` did not match (fail closed), until
+       the next `UNRESOLVED` line arrives. Then, for the Reset route:
+     1. `Fire()` (reason `resolve_stale`).
+     2. When the verdict is ACKNOWLEDGED: `STOPACK fire= epoch=`, then `RESOLVE`. plc_link's `resolve_stale()`
+        drives the old SEQ into the latched PLC. For a SEQ left by a previous sidecar, plc_link holds no record, so
+        `RESOLVE` re-drives nothing. Its commit word is already in the PLC, and a scanning PLC consumes MB_SEQ =
+        next(ACK_SEQ) at its next scan (`head-plc/INTERFACE.md` §4.1 rule 4). Steps 1 and 3 already needed a
+        scanning PLC, so by this stop the PLC has taken that SEQ outside this stop's latch, and it may have run.
+        How the sidecar clears such a SEQ, and what outcome it reports, is open (§11.1), to be recorded before S11
+        merges. Until then the sequence refuses with `head_plc_unresolved_command`, and Reset cannot clear such a
+        SEQ.
+     3. Re-read e.
+     4. Without ACKNOWLEDGED, refuse with `head_plc_unresolved_command`.
+   - **REHOME_REQUIRED (the PLC restarted):**
+     - `ACKRESTART boot=` is sent only when the Reset dialog carried the operator's confirmation.
+     - From the ARM button, refuse with `head_plc_restart_unacknowledged`, which says to press Reset.
+   - **A latched FAULT** (FAULT set, or STOP_CAUSE = FAULT, for example PULSE_ENGINE. In the best-estimate build its
+     reason sits in the private word D1100+a, which the contract does not carry and the host does not read):
+     - From the **ARM button**, refuse with `head_plc_not_armed`, naming the fault code (FAULT_CODE, D106) and the axis
+       (AXIS_FAULT_MASK D120, AX_STATUS[a].ERR), and "press Reset". The ARM button never clears a FAULT
+       (reset≠fault-clear, ARCH axiom). It clears only the designed rest state (WATCHDOG) and a stop of ours (STOP_REQ).
+     - From the **Reset route**, the dialog has shown the fault (§4.3), and pressing Reset is the operator's act that
+       clears it, through step 6, **only when** the request's `fault_seen` names the fault ST shows now. Without it, or
+       for a different fault, the Reset stops with the same refusal, naming the fault now latched.
+6. **`CLEAR_FAULT(e)`** (`plc_link.clear_fault(epoch)`). Wait for ACKED (accepted).
+   - On NOT_RESET (STOP_EPOCH moved), re-read e and retry once.
+   - CLEAR_FAULT does **not** restore COUNT_VALID.
+7. **`write_config(ArmConfig)`**: the watchdog, valve policy (§6.6), `CFG_Z_LIMIT_LO` (§1.1) and the speed ceilings.
+   Wait for the link worker's result (the `RES` to its `CFG` line, §2.3). The write has no SEQ, so it has no ACKED
+   state: the result is that the block write returned, or that it was refused because a stop moved the link worker's
+   generation after it received the CFG line (§2.4). Unless the link worker reports that the block write returned (`plc_link.write_config` returned
+   True), the sequence stops before ARM with `head_plc_not_armed`, naming the config write, and sends no ARM. ARM
+   (step 8) verifies CFG_CHECK and the range and CAP checks, and refuses with CONFIG_INVALID otherwise. It then latches
+   the values, and step 9 reads back the two that the PLC reports as in force, ACTIVE_WDOG_MS and
+   ACTIVE_VALVE_POLICY. That is why a failed write stops the sequence: it may have landed in full, in part (the
+   contract treats a torn block write as possible: `head-plc/INTERFACE.md` §4.2 leaves block-write atomicity with
+   respect to the scan UNKNOWN, CLONE-DEPENDENT, §4.3 calls the check word a torn-write guard, and the mock's `tear`
+   applies part of a write before it drops the connection) or not at all, because a transport error after the PLC
+   applied the request looks the same as one before it, so D144-D158 may still hold older words. ARM's
+   CONFIG_INVALID check covers only the check word, the ranges and the CAPs, so ARM
+   would latch an older valid config, and step 9 does not read back CFG_Z_LIMIT_LO or the speed ceilings.
+8. **`ARM`.** Wait for ACKED and ST STATE = armed. Record `armgen = stopgen`, so beat condition 4 holds from here.
+9. **Read back ACTIVE_WDOG_MS and ACTIVE_VALVE_POLICY**, now latched by ARM.
+   - On a mismatch, call `Fire()` (STOP_REQ on #3) and refuse with `head_plc_config_mismatch` or
+     `valve_policy_mismatch`.
+10. **Close the Reset window** when called from the ARM button. When called from the Reset route, the window stays open
+    until Invoke-HeadInitPlc ends, and a `finally` closes it either way.
+
+**Invoke-Arm under `plc`** (see Appendix A, "The ARM button under `plc`"):
+
+- It prints `ARMED - head, feeders and conveyor live` only when ST shows the PLC armed.
+- If Invoke-HeadPlcArm refuses, Invoke-Arm enables nothing, leaves `$script:armRefusal` set to the coded refusal, and
+  the ARM route answers `head_plc_not_armed`, naming the check and its remedy (§3.5).
+- **The Reset route reads that refusal first.** Today, right after Invoke-Arm, the route answers "Reset armed the
+  machine but the gantry is not live" whenever `gantry_enabled` is false (:10400-10404). After a refused PLC arm that
+  sentence would be false. So under `plc` one check goes between Invoke-Arm and that line: when `$script:armRefusal`
+  is set, the route answers "Reset stopped before anything moved: the head PLC was not armed: <check>. Nothing was
+  enabled." with the refusal's code, and goes no further. The check sits **after** Invoke-Arm, so the pinned order
+  (rx check, `$resetArmedHere = $true`, Invoke-Arm) is untouched.
+- If the gantry half fails afterwards, the existing failure path disables only the drives this arm enabled, and **the
+  head PLC stays armed**, exactly as Invoke-Arm's own comment has it for the vendor head (:2713-2716: "the head, the
+  feeders and the conveyor stay armed by design"). The message names both halves. The beat continues by condition 3.
+  Z-down stays refused while the gantry is not live (§5.2 items 1 to 3), so an armed head with a dead gantry can raise,
+  rotate and hold a part, and nothing more.
+- **When the Reset route skips Invoke-Arm.** The route calls Invoke-Arm only when the machine is not armed or the
+  gantry is not live (:10396). An armed server with a live gantry and a PLC that is not armed should not persist,
+  because a PLC self-stop while armed enters the safe state, which disarms (§2.8). If it is seen anyway,
+  Invoke-HeadInitPlc's step 1 refuses with `head_plc_not_armed` ("press Disarm, then Reset") before any write.
+  The same holds for an unresolved command while the server is armed and the gantry live: the resolve runs only
+  inside the arm sequence (step 5), which the route skips, so Invoke-HeadInitPlc's step 1 refuses with
+  `head_plc_unresolved_command` ("press Disarm, then Reset and confirm the command") before any write. After a
+  Disarm, the Reset route runs Invoke-Arm, and step 5 resolves the command, except a SEQ left by a previous
+  sidecar, which step 5 refuses (open, §11.1).
+
+**`Invoke-HeadInitPlc`** (plc only). It is Invoke-HeadInit's early branch (:1937), called from the homing route
+(:10476), which the Reset route continues into, and from `/api/head/z-home` (:10852).
+
+- **Where the branch sits.** After the rx check (:1941-1942) and the `Get-HeadBoardProblem` line (:1943-1944, which
+  dispatches to Get-HeadPlcProblem under `plc`), and before `$since` and the first `Send-Head-Udp`. The 6666 refusal
+  is therefore kept (§4.6), and test_board_reports (13)'s pin, rx check before the first `Send-Head-Udp`, holds.
+- **No synthesised reports.** `docs/HEAD-PLC.md` §4.6 says to synthesise the head reports Invoke-HeadInit waits for.
+  The branch does not: a synthesised z1 to zN report would claim a home-sensor event that no sensor made (residual 13),
+  and the PLC's own status and tickets carry what the server needs. A PLC restart reaches the server as the sidecar's
+  HL1 `RESTART` line (§2.3). S0 records the deviation.
+- Every step is a queued write with its own ticket, and every wait serves the stop and renews the lease. A STOP served
+  inside a wait ends the sequence as in Invoke-HeadPlcArm.
+
+1. **The PLC must be armed** (ST), and the sidecar must report no unresolved command (the `UNRESOLVED` line of §2.3).
+   Otherwise return `head_plc_not_armed`, or `head_plc_unresolved_command` ("press Disarm, then Reset and confirm the
+   command") before any write. Invoke-Arm should have armed it.
+2. **Auto-raise.** One `MOVE_ABS 0` over every `z_known` nozzle with COUNT ≠ 0, with bits 4 and 6 masked out. Wait for
+   DONE, serving the stop, bounded by the longest commanded travel in counts at the clamped CFG speed and acceleration
+   plus a margin not yet chosen (PROPOSAL to be set in S11 and recorded in §2.5 before S11 merges; not the 1500 ms
+   route default). A nozzle whose DONE has not arrived when the bound runs out stays not homed, so it is listed in
+   `undeclared`, and the result says the wait timed out.
+3. **Assisted raise**, only when `plc.abort_run_on_max_mm` is set (§4.4), and refused while the abort hold of §3.4 is
+   in force.
+4. **Declarations from the dialog.** One `SET_COUNT 0` over the ticked nozzles (never bits 4 or 6). The parked nozzles'
+   declaration is recorded host-side (§3.4). Journal `head.reset_declared` (which nozzles, and who).
+5. **Valves.** One masked VALVE_SET that clears every bit except kept nozzles (`Get-HeadResetKeptNozzles` :1900, under
+   `head_reset_keeps_held`). The belief follows VALVE_STATE, and `Resolve-RunAfterHeadReset` is called per cleared
+   nozzle, as today.
+6. **Close the Reset window.**
+7. **The result** carries `ok`, the `z_homed` list and `undeclared`: every fitted, non-parked nozzle still `z_unhomed`,
+   plus a parked nozzle without a current declaration.
+
+Under `plc`, the homing route reads `undeclared` right after Invoke-HeadInit returns. If it is not empty, the route
+stops **before any gantry MOVE** with `nozzle_not_declared`, which names each nozzle and says what clears it (look,
+tick, Reset). The 6666 refusals before it are kept (§4.6).
+
+`/api/head/z-home` (:10852) carries none of the dialog's answers, so Invoke-HeadInitPlc runs it as "nothing ticked,
+nothing confirmed" (§4.3). The route then reads `undeclared` exactly as the homing route does, and refuses with
+`nozzle_not_declared` when it is not empty.
+
+### 4.3 One-button Reset, preserved
+
+The operator still presses **one** Reset button. The dialog before it is extended, not split. The order is the vendor
+order of §4.2: the PLC arm sequence runs inside Invoke-Arm, before the gantry is enabled, and the raise and declare
+sequence runs inside Invoke-HeadInit, before the sweep.
+
+- **Last stop.** It shows `$script:lastStop.legs` (§6) and STOP_EPOCH, for example:
+  "Last stop: ZMC acknowledged; gantry board sent, not confirmed; head PLC acknowledged (epoch 12)".
+- **PLC restart.** When BOOT_COUNT changed, one confirmation:
+  "The head PLC restarted: counts are unknown and held parts are presumed dropped"
+  (`PLC هد از نو راه‌اندازی شد: شمارش‌ها نامعلوم‌اند و قطعه‌های روی نازل افتاده فرض می‌شوند`).
+  That confirmation is what sends `ACKRESTART`.
+- **An unconfirmed command**, when the sidecar reports one (`unresolved` in `/api/status.head_plc`, §8.1), gets one
+  line: "Command seq N (op) was never confirmed, and it may already have run: Reset stops the PLC first, then, if the
+  PLC has not already taken that command, lets it take it under the stop latch." While the machine is armed with the
+  gantry live, the line also says to press Disarm first, because the Reset route then skips the arm sequence that
+  resolves it (§4.2). It carries one confirmation, as the restart line does: "I have read command seq N (op); it may
+  already have run; if it has not, Reset lets the PLC take it under the stop latch, and a DISARM, a valve-off or a
+  SET_COUNT still takes effect"
+  (`فرمان شمارهٔ N (op) را خواندم؛ ممکن است پیش‌تر اجرا شده باشد؛ اگر نشده، ریست می‌گذارد PLC آن را زیر قفل توقف مصرف کند، و DISARM، خاموش کردن یک شیر یا SET_COUNT همچنان اثر می‌کند`).
+  Only that confirmation sends `stale_ack`.
+  - Why the line and its confirmation say the command may already have run: plc_link's own `UNCONFIRMED` event says
+    "The SEQ may still be consumed", so even for a command plc_link holds, the PLC may take it before Reset's stop;
+    and a SEQ that a previous sidecar left written but not consumed is taken at the PLC's next scan, before the PLC
+    arm sequence can stop the PLC (§2.3, §4.2 step 5). Reset does not clear that second case: the arm sequence
+    refuses with `head_plc_unresolved_command`, and how the sidecar clears it is open (§11.1).
+- **Auto-raise (graft A).** Every nozzle that is `z_known` with COUNT ≠ 0 gets `MOVE_ABS 0`. The list is shown:
+  "Nozzles 1, 3 will be raised to 0 by PLC count."
+- **Assisted raise.** Shown only when `plc.abort_run_on_max_mm` is set: "raised by up to X mm; not homed" (§4.4).
+- **A single named tick** covers every nozzle left `z_unhomed`, plus the parked nozzles 5 and 7:
+  "I have looked: nozzles 2, 6 are at their top stop" (`نگاه کردم: نازل ۲ و ۶ در بالاترین نقطه هستند`).
+  - It expands to per-nozzle ticks if the operator wants to declare only some.
+  - A ticked nozzle gets `SET_COUNT 0`. A ticked parked nozzle gets the host-side declaration only.
+  - **An unticked nozzle stops the Reset before any gantry MOVE**, with `nozzle_not_declared` naming it. The dialog
+    says so beside the tick: the sweep cannot run with a nozzle of unknown height, because the gantry token would never
+    be granted.
+- **A latched FAULT**, when there is one, gets one line naming the fault code and the axis, and for PULSE_ENGINE "read
+  D(1100+a) in GX Works2 for the reason (best-estimate build only)", as `head-plc/tools/plc_bench.py` does:
+  "Reset clears this fault." That line is what makes Reset, and not the ARM button, the act that clears a FAULT
+  (§4.2, step 5).
+
+**How the answers reach the server.** The dialog reads its content from `/api/status.head_plc`. Its answers travel on
+the Reset request itself, as query parameters of `POST /api/datum/reset`:
+
+- `declared=<n:n:…>`, the ticked nozzles;
+- `r8_look=1`, the look at parked nozzles 5 and 7;
+- `restart_ack=<boot>`, the BOOT_COUNT the dialog showed;
+- `stale_ack=<seq>`, the SEQ the operator confirmed;
+- `fault_seen=<code>`, the fault the dialog showed.
+
+The server checks each one against ST **at the moment of use**, not against what the page believed:
+
+- a `restart_ack` for a different BOOT_COUNT, a `stale_ack` for a different SEQ, or a `fault_seen` for a different
+  fault, is not honoured, and the Reset stops with the same refusal it would give without it, naming the new value;
+- a declared nozzle that has a valid count by then is raised by count (auto-raise) instead, and the journal row says so.
+
+A Reset with no answers (the operator console, an older page, a script) behaves as "nothing ticked, nothing
+confirmed". Under `vendor-udp` the parameters are ignored, so the vendor route is unchanged.
+
+### 4.4 Up moves with an unknown count
+
+- **Manual.** `/api/head/z` and z-to under `plc` on a `z_unhomed` nozzle accept only up moves, each capped at
+  `plc.z_unknown_raise_max_mm` (2 mm), sent as MOVE_REL.
+  - The per-nozzle gate of §4.1 allows them. `head_needs_reset` does not block them unless the PLC itself is latched,
+    and then MOVE_REL is refused by the PLC anyway.
+  - While COUNT_VALID is clear (after an abort or a boot), the PLC applies **no** limit check to these moves, so the
+    host cap is the only bound. Larger requests are refused with `z_unknown_raise_cap`.
+  - A nozzle that is `z_unhomed` only because it is **suspect** (§4.5) still has COUNT_VALID set on the PLC (residual
+    10). The PLC then checks count + delta against [CFG_Z_LIMIT_LO, CFG_Z_LIMIT_HI] (`head-plc/INTERFACE.md` §4.5,
+    MOVE_REL) and refuses with LIMIT (30) any raise that would end above CFG_Z_LIMIT_HI (0). From count 0 no manual
+    raise is possible, and that nozzle goes under the Reset tick (§4.3).
+- **Assisted. UNKNOWN until T8.** For an aborted move from S to T (both ≤ 0, 0 at the top):
+  - A stop short of the target leaves the real position p between S and T.
+  - **Run-on continues in the move's direction.** For an aborted **down** move it goes further down, past nothing above
+    S, so p ≤ S = max(S,T). For an aborted **up** move it goes toward T, so p ≤ T = max(S,T) holds **only if run-on
+    never passes the move's end**.
+  - `mock_plc` models exactly that ("never past the end of the move"). It is an idealisation, and run-on is
+    clone-dependent (T8).
+  - **The margin.** `margin = plc.abort_run_on_max_mm × plc.z_pulses_per_mm`, where `abort_run_on_max_mm` is the
+    largest distance an axis was measured to travel after an abort (T8). It bounds any overshoot past the move's end,
+    so for every aborted move `p ≤ max(S,T) + margin`. (For a down move the overshoot is downward, so `p ≤ S` holds even
+    without it.)
+  - **The raise** is `abs(max(S,T)) - margin`. It ends at `p + abs(max(S,T)) - margin ≤ max(S,T) + margin +
+    abs(max(S,T)) - margin = 0`. So it never commands the carriage past the top stop, whatever the run-on was, up to the
+    measured margin.
+  - When `abs(max(S,T)) ≤ margin`, the raise would be zero or negative, and **no assisted raise is offered**. The nozzle
+    goes under the tick.
+  - While the margin is `null`, **the assisted raise is not offered** at all. The nozzle goes under the tick, and the
+    manual capped raise stays available.
+  - It is still not homing. The nozzle stays `z_unhomed` until the tick, because its real position after the raise is
+    known only to lie at or below 0, by up to the aborted move's span plus the margin.
+  - `test_head_plc_reset.ps1` aborts an **up** move with `--inject run_on_ms` and asserts the bound with and without a
+    margin.
+- **The operator console's allZUp** (`operator-console.html:540-547`, 12 × `steps=-2000`) is capped by the server under
+  `plc`: each request over the cap is refused. The page uses the effective nozzle count from `/api/machine` (§8.2).
+
+### 4.5 Belief after an abort, and the E-stop proxy
+
+**After any stop or abort** (ours, the watchdog, a fault, or a PLC boot):
+
+- Every axis with a ticket in `WRITING` or `ACKED` that had not reached DONE gets `abort_span = (S, T)` and is believed
+  `unknown`. Under `plc`, unknown is believed **down** (§5.4).
+- Queued tickets are DROPPED.
+- Idle axes keep their counts, because the contract keeps COUNT_VALID on idle axes.
+
+**The E-stop proxy** (residual 10, G0(a) and G0(b)):
+
+- **What triggers it.** These events are the server's only signs that motor power may have gone:
+  - axis alarm (:9230);
+  - Y2 unlinked (:9222);
+  - ZMC lost (:9276);
+  - ZMC not answering (:9312);
+  - ZMC program restarted (:9359).
+- The proxy is keyed on **the event itself**, detected in Invoke-Supervision and Sync-Hardware-State, **whatever
+  `gantry.zmc_lost_stops` says**. It does not depend on a safe state running. The server sees these events only where
+  it checks for them: a ZMC loss and a ZMC that stops answering whatever the flag says, but only while the machine is
+  armed, has a datum set or has the gantry enabled (`webui-server.ps1:9528-9532`), or when a route runs
+  Sync-Hardware-State; an axis alarm or a Y2 unlink only while the gantry is enabled (`webui-server.ps1:9217-9218`);
+  and a ZMC program restart only while a datum is set or while armed with `gantry.zmc_lost_stops` true
+  (`webui-server.ps1:9343`). With the flag false and no datum (a ZMC loss or a ZMC that stops answering clears the
+  datum when the gantry was enabled), a restart marks nothing, and an event that is not seen marks nothing.
+- **What it does.** Until G0(a) and G0(b) have both been answered by measurement, and for as long as either answer is
+  yes, it marks **every fitted Z** suspect (`SUSPECT axes=…`), not only those with a ticket in flight.
+  - An idle Z keeps COUNT_VALID through a stop. If unpowered carriages fall, its count of 0 would be a lie, and the
+    token would be granted over a fallen nozzle.
+  - A suspect axis is `z_unhomed`, with `abort_span` from its ticket if it had one, and it goes through §4.3.
+  - Parked nozzles lose their declaration.
+- **With `gantry.zmc_lost_stops = false`**, no safe state runs on a ZMC loss (:9254, :9310, :9357; hamed's decision,
+  `docs/SAFETY-RESIDUALS.md` 2026-10-21 step 9). Under `plc`:
+  - The head PLC **stays armed and beating**.
+  - The proxy still marks every fitted Z suspect. Only capped up moves are possible, and only from a count below
+    CFG_Z_LIMIT_HI: a suspect nozzle at count 0 keeps COUNT_VALID, and the PLC refuses its raise with LIMIT (§4.4).
+  - Z-down is refused twice over: by `z_unhomed`, and by `z_down_no_gantry_state` while the ZMC is gone.
+  - Valves and R stay available, so a held part stays held.
+  - The gantry cannot move without a ZMC.
+  - The recommendation (§12.19) is to keep `zmc_lost_stops = true` under `plc`.
+- This is a proxy, and it is labelled as one. Mapping the E-stop to an input is hamed's decision (§12.8).
+
+### 4.6 Recovery paths
+
+- **Watchdog trip while armed:** STOP_CAUSE = WATCHDOG (4). Step-HeadPlcLink or the tick enters the safe state
+  `head_plc_watchdog` (§2.8). ARM or Reset re-arms through §4.2, and the dialog names the cause.
+- **Watchdog trip while disarmed:** the rest state. Nothing happens until ARM or Reset.
+- **PULSE_ENGINE or another fault while armed:** safe state `head_plc_fault`, with the fault code and the axis (the
+  reason is not on the contract).
+- **PLC boot** (BOOT_COUNT changed): safe state `head_plc_fault` if armed. Every COUNT_VALID is clear, so Reset with the
+  restart confirmation and the tick.
+- **Link lost and back:** Reset. The contract check runs again at open.
+- **The 6666 refusals under `plc`** (Reset :10389, homing :10455, head init :1941-1942 through
+  `Get-BoardRxRefusalParts`) are **kept**, and reworded to name the gantry board's reports. Removing them would remove a
+  safety check, which needs hamed's decision.
+
+### 4.7 Routes that touch the Z belief directly
+
+- **`/api/head/z-zero-here`** (:10677). It is ungated today: it sets every `z_heights` to 0 and sets `z_homed` with no
+  PLC write. Under `plc` it is **refused** with `head_plc_z_zero_use_reset`, which points to the Reset tick. The host
+  belief therefore can never diverge from the PLC count. The alternative, routing it to SET_COUNT when armed, is
+  §12.20.
+- **`/api/head/z-timing`** (:10701) waits for vendor `z,<pulses>,s` reports on UDP 6666. Under `plc` it is refused with
+  `head_plc_no_z_timing`.
+- **Get-NozzleWorkGate** (:4130) reads `z_state.busy_until_ms` and `unconfirmed`. Under `plc` it also refuses
+  (`nozzle_moving`) while the nozzle is `z_pending`, and (`nozzle_unconfirmed`) while it is `z_unhomed`. A height is
+  never recorded from a nozzle whose ticket is still open.
+
+---
+
+## 5. Interlocks
+
+### 5.1 (a) No gantry motion unless every Z reads up and no Z command is queued or in flight
+
+**The token.** The sidecar arbitrates the G (gantry) and Z tokens under **one lock**, because it alone sees both the Z
+queue and the PLC status. It grants `G` only when all of these hold:
+
+- `ST` is fresh (§2.5);
+- the contract is OK and the lease is fresh;
+- every fitted, **non-parked** nozzle is `z_homed` (COUNT_VALID, COUNT = 0, not BUSY, no FAULT, not suspect);
+- every parked nozzle (5, 7) has a current declaration (§3.4), which the server passes on as part of the lease
+  (`r8ok=1`);
+- no Z item is QUEUED, WRITING or ACKED-but-not-DONE;
+- no Z token is outstanding.
+
+Each grant increments `gepoch`.
+
+**Two ways to ask, so that the executor never waits.**
+
+- **`Request-GantryToken`** (routes only). It refuses locally, without a round trip, if any server-side pending-Z ticket
+  exists. Otherwise it sends `TOK want=G` and waits up to 300 ms. Its loop calls Test-StopRequested, which serves the
+  door and renews the lease. It returns the `gantry_token` refusal (§3.5).
+- **`Step-GantryTokenRequest`** (the executor; also used by Invoke-GantryMoveCommand). It never waits.
+  - It returns `held` when the server holds G.
+  - It returns `pending` when a `TOK` is out, sending one if none is out.
+  - It returns `denied` when the last answer was DENY.
+  - The cycle's gantry op calls it on each step. It calls Start-GantryMoveTo (`cycle.ps1:2452`) only on `held`, and
+    stays current on `pending`.
+  - On `denied`, it retries until `token_wait_ms` (1000 ms; DENY is normal while a raise's DONE has not yet reached ST),
+    then refuses with `gantry_token`, which Resolve-RunRefusal maps to a fault.
+- **Invoke-GantryMoveCommand** (:7017-7023) under `plc` calls only `Test-GantryTokenHeld`. If G is not held, it returns
+  the coded `gantry_token` refusal at once. It never calls Request-GantryToken, so the cycle's path
+  Step-Run → Start-GantryMoveTo → Invoke-GantryMoveCommand never reaches Test-StopRequested.
+- `test_cycle_sim.ps1`'s call-graph pins (:226-260) gain a rule: Step-Run reaches no Test-StopRequested,
+  Step-HeadPlcLink, Request-GantryToken or `Wait-*`. The walk leaves out every statement block of Start-GantryMoveTo
+  whose condition names `$raiseFirst`. Those blocks hold Invoke-RaiseNozzlesForMove (its loop calls
+  Test-StopRequested, :6437) and the /api/moveto Request-GantryToken call, and the cycle never takes them. The same
+  test asserts that every call of Start-GantryMoveTo inside Step-Run's call graph (today only Invoke-RunOp,
+  `cycle.ps1:2452`) passes no fourth positional argument and no `-raiseFirst`, so leaving those blocks out cannot hide
+  a real path.
+
+**Entry sites** (12 raw MOVE sites, plus gantry-board init). Under `plc` only, each one is preceded by
+Request-GantryToken in its route and **followed by a check of `$script:zmcLast.refused`** after each `Zmc-Exec "MOVE…"`:
+
+- Invoke-GantryMoveCommand (:7018), which Start-GantryMoveTo (:7058-7139) and its callers use. Every route that
+  reaches it calls Request-GantryToken first (for `/api/moveto`, after its raise; see below), and a static test
+  enumerates those routes from the call graph.
+- On `/api/moveto` (:10015, the only caller that sets Start-GantryMoveTo's `$raiseFirst`; the raise line is at :7085),
+  Start-GantryMoveTo calls Request-GantryToken whenever `$raiseFirst` is set, right after the raise line (:7085) and
+  its `if ($why)` refusal (:7086). When a raise ran, the call comes after Invoke-RaiseNozzlesForMove and the re-check
+  of Get-NozzleTravelProblem. It is also made when no raise was needed. In both cases it comes before the first
+  profile write and Invoke-GantryMoveCommand. Called earlier, it would be denied while a nozzle is down, and a held G
+  would refuse the raise's `want=Z`. The cycle (`cycle.ps1:2452`) and the feeder visit (:5055) call
+  Start-GantryMoveTo without `$raiseFirst`, so the executor still never waits. The static route test counts this call
+  as that route's request.
+- Exit-HomeSensor (:8133) and Invoke-GantryHome (:8289, :8314). On a token denial, Exit-HomeSensor returns the
+  gantry_token text as a string (its caller at :8275-8276 wraps it in `@{ err = }`), and Invoke-GantryHome returns
+  `@{ err = <gantry_token text> }`, both **before any wait**, so homing does not run into Wait-HomeEdge and report a
+  misleading "edge not found".
+- Jog (:9989, :9993). A refused MOVE answers `gantry_token`, not success.
+- Park (:10048, :10060). A refused MOVE answers `gantry_token` before Wait-GantryServingStop.
+- The stop position after homing (:10541, :10543). A refused MOVE enters `homing_failed` with the token text.
+- The bottom camera (:11786, :11791). A refused MOVE answers `gantry_token` before the wait, the light and the Z.
+- `/api/gantry-board/init` (:11146), below.
+
+**Lock-Gantry's `CONNECT(ratio, 1)` (:2553) is not an entry point and is not under the backstop.**
+
+- It is a gear link, not a positioning move: Y2 follows Y1 only while Y1 moves, and Lock-Gantry refuses while
+  `?IDLE(1) ≠ -1` (:2550).
+- Putting it under the token would have deadlocked one-button Reset. Invoke-Arm → Enable-Drives (:2517) →
+  Lock-Gantry needs CONNECT, at a time when no Z is homed yet.
+- It would also have reached inside the stop core: Disable-Drives (:2595) relinks right after the stop revoked G.
+- And it would have broken Sync-Hardware-State's relink (:9370), Try-ConnectZmc (:707) and Set-GantryCounters
+  (:7494). In `plc-t13` Y2 would never link at all.
+- Tests assert, under `plc`, that Invoke-Stop makes **no** token request, and that the `safe_state` record still lists
+  the relink commands (`BASE(2)`, `AXIS_MODE=0`, `CLUTCH_RATE=1000000`, `CONNECT(…)`).
+
+**The backstop in Zmc-Exec** (:726-756). It is active only under `plc`, through the inline backend test, and it sits
+before the dll call at :742:
+
+- If the command matches
+  `(?i)\b(MOVE\w*|VMOVE|FORWARD|REVERSE|DATUM|CONNPATH|CAMBOX|CAM|MOVELINK|MOVESLINK|MHELICAL|MSPHERICAL|ADDAX)\s*\(`
+  and `$script:gantryToken.held` is false:
+  - it does not call the dll;
+  - it sets `$script:zmcLastRc = $null` and
+    `$script:zmcLast = @{cmd=$cmd; rc=$null; ms=0.0; refused='gantry_token'}`;
+  - it returns `$null`.
+- If the command matches and the token **is** held, it stamps `$script:gantryLastMoveMs`.
+- The pattern does **not** match `CONNECT(` (a test asserts it), `DATUM_IN=-1` (:2492, an assignment) or `?IDLE(0)`.
+- A verb outside the list is not caught, and neither is a listed verb written with a prefix: `SINGLE_MOVE(` does not
+  match, because `\b` does not fall between `_` and `M`. Of the motion verbs, the server sends only `MOVE(` today, and
+  the relink's `CONNECT(` is left out on purpose (above).
+- Invoke-GantryMoveCommand checks `.refused` **first** and returns the coded `gantry_token` refusal, not "ZMC refused
+  MOVE". `Resolve-RunRefusal` maps the code before its text patterns (§8.1).
+- The non-literal callers (:2425 profile writes, :2464 BASE, :6964 reads, :8356 restore) send no motion verb. A test
+  asserts that the pattern does not match any of their command forms.
+
+**`/api/gantry-board/init`** sends the vendor X/Y parameter frames (10666r, 5111333S, …, 10187k). Under `plc`:
+
+- it needs the token;
+- it is **refused while `$controllerConnected`**. The ZMC owns X/Y, and `docs/HARDWARE-FINDINGS.md` §12.1's rewiring
+  hazard means a stale datagram to `:1000` commands an axis the ZMC also commands.
+
+**Feeders, conveyor, clamp, rail.** These are gantry-board outputs, not gantry motion. Under `plc` they use the
+**strict** belief (§5.4) in their existing nozzle-down checks:
+
+- Get-NozzleDownBoardRefusal (:6526) uses Get-BelievedDownNozzles, which uses Test-NozzleBelievedDown.
+- Under `plc`, Test-NozzleBelievedDown returns true for a nozzle that is `z_unhomed`, or `z_pending` with either its old
+  or its target height below clear, or `z_known` below clear.
+- A nozzle whose Z-down is queued or in flight therefore blocks a feeder stroke or a board move from the moment it is
+  submitted, as Move-NozzleZ's write at send does today.
+
+**Release.**
+
+- **The tick's `Update-GantryTokenRelease`** releases G when all of these hold:
+  - `gantryTarget` is clear (Invoke-GantryArrivalCheck :7205 has run);
+  - `Test-AxesIdle` (:2735, axes 0 and 1) is true;
+  - `?LINK_AXIS(2) = 1`;
+  - `?VP_SPEED(2) = 0` (**UNKNOWN** whether a still follower reads 0; a bench check);
+  - `now − gantryLastMoveMs ≥ gantry_settle_ms` (150).
+- **Routes call `Release-GantryTokenIfSettled`** after their arrival wait. It checks the same conditions, and waits at
+  most `gantry_settle_ms` for the settle time, serving the stop.
+  - Park and the stop position after homing call it. `/api/jog` (:9920) and `/api/moveto` (:10004) have no arrival
+    wait, so their G is released by the tick's `Update-GantryTokenRelease`.
+  - So does the bottom camera, between its wait (:11799) and its Z-down (:11824). Without it, Z-down item 6 below would
+    always refuse that route, because the tick never runs inside one request.
+- The server clears its local `held` **before** sending `REL`, so no MOVE passes the backstop after a release.
+
+### 5.2 (b) No Z down unless the ZMC is idle on axes 0, 1 and 2 and no gantry move is queued or awaiting arrival
+
+A Z move with a downward component means either `MOVE_ABS` to a target below the current count, or `MOVE_REL` with a
+negative delta. It needs **all** of these, checked by the server immediately before submit:
+
+1. `$controllerConnected`.
+   - In `plc-sim` CI tests, machine_sim's ZMC stand-in provides it. machine_sim also sets `$script:zmcSimulated`, so
+     this is not machine evidence (§1.5, items 1 and 3).
+   - In `plc-bench`, there is no ZMC, so the server refuses every Z-down (`z_down_no_gantry_state`), and a bench Z-down
+     goes through `plc_bench.py` (§1.4, §12.18).
+2. `Test-AxesIdle`: `?IDLE(0)` and `?IDLE(1)`.
+3. Axis 2: `?LINK_AXIS(2) = 1` and `?VP_SPEED(2) = 0`. `?IDLE(2)` is unusable while Y2 follows: "its CONNECT is itself a
+   running move" (:2735-2741).
+4. `gantryTarget` is null.
+5. `now − gantryLastMoveMs ≥ gantry_settle_ms`. "An axis can read idle before its move has begun" (:6931-6933).
+6. No G token held and no `TOK want=G` pending.
+7. R of the same nozzle is not BUSY.
+8. The nozzle is not `z_unhomed` and not parked.
+9. Then the server submits `REQ … want=Z`. The arbiter grants the Z token **atomically on receipt**, or refuses with
+   `RES st=REFUSED why=token`. There is no separate TOK round trip. The server registers `pendingZ[a] = ticket` at
+   submit.
+
+The existing Get-NozzleZDownRefusal (:6493, code `z_down_gantry_moving`) becomes the vendor half. Under `plc`, items 3
+to 9 are added, and its `steps ≤ 0` early return is replaced by the direction test above.
+
+**Other decisions:**
+
+- **Z up:** no gantry condition. Up is the safe direction. It is bounded by the limit 0, or by §4.4. It still carries
+  `want=Z`, which the arbiter refuses while G is held. While G is held every Z is at 0, so there is no up move to make.
+- **R:** allowed when armed, including during gantry moves (it does not change Z), except for item 7's coupling. It is
+  refused on parked nozzles.
+- **Valves:** allowed when armed, including during gantry moves (a held part must stay held). VALVE-ON is refused when
+  the lease is stale (§3.4).
+
+### 5.3 (c) Closing the gap between queue time and dispatch time
+
+| Gap | How it is closed |
+|---|---|
+| Z queued, then the gantry granted before the Z is written | G is never granted while any Z item is queued or in flight (one lock in the sidecar). |
+| Gantry granted, then a Z submitted | A Z REQ arriving while G is held or pending is REFUSED at receipt (`why=token`). The server also refuses locally while `held`. |
+| The server checks idle, then the gantry moves before dispatch | The gantry can only move while holding G (backstop). HL1 is one ordered stream, so a `TOK want=G` sent after a `REQ want=Z` is judged after it, and is denied while the Z is in flight. At dispatch, the sidecar re-checks that the item's Z token and `gepoch` are current. |
+| A stop between submit and dispatch | `Fire()` sends the UDP nudge **before** the STOP_REQ bytes, and the generation moves when the sidecar reads it. That is send order, not receipt order: a write already dispatched on #1 can still reach the PLC before or after STOP_REQ, and the latch aborts or refuses only some of those writes (§6.3). So H15 is not met: until the sidecar has read a stop signal (the nudge or, if the nudge is lost, HL1 `STOPPED` or an observed STOP_EPOCH advance), and for any write it has already started, a command issued before the stop can still reach the PLC after it, over a window wider than the microseconds H15 states (a departure from H15, §12.16). HL1 `STOPPED` and an observed STOP_EPOCH advance move it too, if the nudge is lost. Dispatch checks the generation, and the PLC refuses anything that moves under STOP_LATCHED. |
+| A lease lost between submit and dispatch | Dispatch refuses MOVE and VALVE-ON when the lease is stale. |
+| An axis still running on after an abort, at dispatch | Not visible through the contract. Dispatch holds moves on aborted axes (§3.4). |
+| A queued write and a door stop at the same time | The door's `Fire()` sends the same nudge first. The model checker includes the door stop (below). |
+
+**Proof in tests:**
+
+- **`head-plc/host/test_head_arb_model.py`.** A model checker over interleavings.
+  - **The alphabet:**
+    - submit Z (up and down) and dispatch;
+    - DONE;
+    - TOK G and grant;
+    - gantry MOVE, arrival, the settle tick and REL;
+    - the main-thread stop and **the door stop**, each with the nudge delivered or lost;
+    - an observed STOP_EPOCH advance;
+    - link drop, lease loss, and the lease renewed inside a wait;
+    - BUSY run-on, with the hardware busy flag modelled separately from D119 (which a stop clears).
+  - It covers 2 nozzles at depth 10.
+  - **It explores states, not sequences.** It runs breadth-first search with a visited set over a canonical state hash
+    (the arbiter's state, the fake PLC, the fake gantry and the generation), plus partial-order reduction for letters
+    that commute (two submits on different axes). That replaces roughly 6e12 raw sequences (the 19 letters above, each
+    variant counted separately, to depth 10, before duplication per nozzle).
+  - It prints the states explored and the time taken. The test **fails if it exceeds its budget**: 120 s, well inside
+    run_ps_tests' 300 s per file. The budget is measured on CI and recorded in the test.
+  - It drives the **real** arbiter class from `head_link_service.py` with a fake clock.
+  - **Invariants:**
+    - **I1:** no state in which the gantry is moving and either some non-parked Z is not `z_homed` or a Z item is in
+      flight.
+    - **I2:** no Z-down dispatch unless the gantry is still and settled with G unheld.
+    - **I3:** no dispatch on an axis with D119 set, and none on an aborted axis inside its hold.
+    - **I4:** no write is dispatched after a stop (main or door) whose nudge was delivered, and no write after the
+      STOP_EPOCH advance was observed.
+- **Mutation-kill.** Eleven named mutants, each removing one guard:
+  - the queued-Z check in grant;
+  - the in-flight check;
+  - the token check at REQ receipt;
+  - the gepoch check at dispatch;
+  - the generation check;
+  - the STOP_EPOCH generation bump;
+  - the lease check;
+  - the BUSY check;
+  - the abort hold;
+  - release-before-REL;
+  - the R8 mask.
+
+  Each must produce a counterexample. A mutant that survives fails the test.
+- **`scripts/test_head_plc_interlock.ps1`.** Against a fake sidecar (a loopback TCP stub that scripts its replies) and a
+  fake `ZMC_Execute`, it asserts **order**:
+  - no MOVE reaches the fake dll before GRANT;
+  - no Z REQ leaves before the idle and settle checks;
+  - each of the 12 MOVE sites plus gantry-board init is preceded by Request-GantryToken (routes) or
+    Step-GantryTokenRequest (the executor), and followed by a `.refused` check (a static check through
+    `Get-ServerFunctionText`);
+  - the backstop refuses a bare MOVE when no token is held, and does not match `CONNECT(`.
+
+### 5.4 (d) Honest labelling of what is still a belief
+
+| UI or API label | What it actually is |
+|---|---|
+| "Z at 0 by PLC count (not measured)" (`با شمارش PLC، اندازه‌گیری نشده`) | The PLC's commanded pulse count. Open loop, no encoder. |
+| "Z declared at top by operator" (`اعلام‌شده توسط اپراتور`) | A person's look, recorded in `head.reset_declared`. For parked nozzles, no PLC count exists at all. |
+| "Gantry still (ZMC idle flags + settle; Y2 speed read UNKNOWN)" | Controller flags plus a timer. Racking is undetected. |
+| "Head PLC acknowledged the stop" | STOP_LATCHED read back. It does not mean the axes stopped, because run-on is clone-dependent. |
+| "Gantry board: sent, not confirmed" | The datagram left this PC. The board acknowledges nothing. |
+| "Vacuum open (PLC VALVE_STATE)" | The PLC's output word. Not a vacuum reading. A pending VALVE-ON already counts as open. |
+| "Z moving: believed at the deeper of old and target" | A Z ticket between SUBMITTED and DONE. |
+| "Z unknown: believed down" | **Strict belief under `plc`**: unknown is believed down. This **reverses** the vendor rule at :6288-6289 (unknown believed up), and only under `plc`. It is a strengthening. |
+
+---
+
+## 6. The three-way stop with per-leg outcomes
+
+### 6.1 Legs and outcomes
+
+| Leg | ACKNOWLEDGED | SENT NOT CONFIRMED | NOT SENT |
+|---|---|---|---|
+| ZMC | `RAPIDSTOP(2)` rc = 0 **and** `WDOG=0` rc = 0. rc = 0 means the ZMC executed the commands, not that axes stopped. | either call made with rc ≠ 0 or `$null` (timeout) | ZMC not connected, or the door (which cannot reach the ZMC) |
+| Gantry board | never; it acknowledges nothing | **every** frame of the leg (feeders, 101n, 102n, 106r) left this PC | any frame did not leave. The list is recorded. |
+| Head, vendor | never | 106r and the blow closes all left | any did not leave |
+| Head, PLC | the H12 verdict on #3: STOP_LATCHED, STOP_REQ = 0, STOP_REQ_COUNT ≥ 1, and (acked ≥ 1 or the count moved from `_door_count_seen`), by the rule of `plc_link._stop_readback`, applied to `Fire()`'s single write and the keeper's resend if any (§6.3) | the write went out on #3, or was coalesced into the keeper's pending write (§6.3), but no verdict arrived within ack_wait × (resend + 1) | #3 down, or a send error |
+
+`New-StopLegs` (in `webui-server.ps1`, so the vendor path never needs headplc.ps1) returns:
+
+```
+@{ zmc=@{st;why}; gantry=@{st;why;unsent=@()}; head=@{st;why;verdict_ms;coalesced}; acknowledged=<0..3>; total=3; backend }
+```
+
+- The most possible today is **1 of 3** on `vendor-udp` and **2 of 3** on `plc`.
+- This is the model of "a stop accepted by two of three controllers" that residual 8 says nothing had.
+
+### 6.2 Ordering
+
+**Invoke-Stop** (:8616-8670), with the default `$stopOrder = 'boards_first'` (:8471):
+
+0. Clear `gantryTarget`, Set-StopHalts (:8508). Unchanged.
+1. **New: `Invoke-HeadPlcStopFire`** (plc only; inline backend test plus function-drive guard). It calls the C#
+   `Fire(reason)`, which sends the UDP `STOPPED` nudge to the sidecar and then the STOP_REQ write on #3. Neither send
+   blocks (§6.3). It then sends HL1 `STOPPED gen` non-blocking (§2.3). A WOULDBLOCK there is recorded as HL1 loss and
+   never waited out.
+2. RAPIDSTOP if `zmc_first`. Unchanged.
+3. Send-StopBoardFrames (:8530): feeders, then the head frames (vendor only; under `plc` they are recorded as
+   not-applicable), then gantry 101n, 102n, 106r.
+4. Disable-Drives (:2579): RAPIDSTOP(2), Add-StopFrame, 300 ms, WDOG=0, then the Y2 relink through Lock-Gantry.
+   - **New:** the rcs are captured into the record, additively.
+   - The relink's CONNECT is not under the backstop (§5.1), so the stop core makes no token request and calls no
+     Test-StopRequested.
+5. State, `$script:lastStop` (now with `legs`), journal `safe_state` with `data.legs`.
+
+**Ordering rationale.** The PLC leg goes first in **both** orders because it cannot block. It is a pre-built Modbus write
+on an already-connected, non-blocking socket. The ZMC and the vendor boards follow, unchanged in order and content, so
+the vendor golden capture is unchanged.
+
+**Other entry points:**
+
+- **Stop-HomingSearch** (:8602): Fire first, then its Send-StopBoardFrames.
+- **The door** (Invoke-SentinelDoor :8769): **Fire before `$s.lock` is taken.** A main thread holding the lock cannot
+  delay the head leg, and the nudge leaves before the STOP_REQ bytes, as from the main thread. Then the gantry frames
+  in order. The head frames are skipped by the explicit backend branch (§3.1).
+- **Software stop** (Invoke-SoftwareStop :7715-7758) under `plc`. **Both texts are built from the legs**, so NOT SENT
+  shows as NOT SENT. The English `machineState.last` is:
+
+  `SOFTWARE STOP (head PLC): head PLC stop request <ACKNOWLEDGED (latch read back, not motion stopped) | SENT, NOT CONFIRMED | NOT SENT (<why>)> on its own connection; stop frames to the gantry board (101n, 102n, 106r), `
+  followed by the vendor's own ZMC clause (`then RAPIDSTOP(2) and WDOG=0 to the ZMC. ` or
+  `and nothing to the ZMC, which is not connected. `), then the vendor's NOT SENT clause
+  (`NOT SENT (this PC could not send them): … . `), then **word for word**:
+  `WARNING: 106r is inferred, not proven - use the E-stop if anything keeps moving.`
+
+  - The head verdict is usually still pending when the text is built, so it says `SENT, NOT CONFIRMED`. The banner and
+    `/api/status.stop_legs` update when the verdict arrives.
+  - `not_reached` stays `head Z lifts and rotations`, with the note
+    `(head PLC: <leg outcome>; a latch read back is not motion stopped)`.
+  - `frames_not_sent` lists unsent gantry frames, and an unsent head leg as `STOP_REQ head PLC`.
+
+### 6.3 Timing and locks
+
+- **`Fire(reason)`.**
+  1. It sends one UDP datagram `STOPPED src=<door|main> fire=<n>` to the sidecar's nudge port, with
+     `SIO_UDP_CONNRESET` off, non-blocking, errors counted and never thrown. This **mandatory** nudge goes first in both
+     callers, so the nudge is sent before the stop is written, and the sidecar's generation moves when it reads the
+     nudge (H15; the docstring of `plc_link.send_stop()`:
+     "the stop generation moves first (commands issued earlier never write after it), then the door writes").
+     - ⚠ **The honest limit.** "First" is **send order on two different sockets**: a loopback datagram to the sidecar,
+       then a TCP write to the PLC. It is not receipt order. A queued write the link worker has already put on #1 when
+       the nudge arrives can still reach the PLC before STOP_REQ does, or after it. If it arrives first, the PLC
+       executes it. The stop then aborts a move that is still running (a finished move stays done, how many pulses
+       follow is clone-dependent, and run-on is UNKNOWN until T8 and T15), but a VALVE_SET that turns a valve on stays
+       on under the hold policy (the default, §6.6; `head-plc/INTERFACE.md` §5.1, HOLD = unchanged; only drop turns
+       every valve off), and a SET_COUNT stays in effect, because an idle axis keeps COUNT_VALID through a stop. If it
+       arrives after the latch, a move, a SET_COUNT or a valve-on is refused under STOP_LATCHED, while a valve-off or a
+       DISARM is still accepted (`head-plc/INTERFACE.md` §4.5 and §4.6), so under hold an in-flight vacuum-off can
+       still drop a held part after a stop. What the nudge guarantees is narrower: once the sidecar has read it,
+       **no new** write is dispatched. plc_link has the same property in one process (`send_stop()` bumps `_stop_gen`
+       under `_gen_lock`, and a send already past its check still completes), but here the window is wider than the
+       microseconds H15 states, a departure from H15 that S0 records (§12.16). Not a safety function; residual 11.
+  2. It takes `Monitor.TryEnter(_sendLock, 5)`, then makes one non-blocking `Socket.Send` of a pre-built Modbus TCP write
+     (STOP_REQ D141 = 1, with the transaction id incremented), then releases the lock and signals the keeper.
+  3. If **TryEnter is lost** (the keeper or the other caller is mid-Send), it sets the volatile `_pendingFire` flag and
+     signals. The keeper sends the pending write within 5 ms, and Fire returns `COALESCED`, recorded as "sent by the
+     keeper (coalesced)". A lost TryEnter is never NOT SENT, because one of the two writes is about to go.
+  4. It returns `SENT`, `COALESCED` or `NOT_SENT` (#3 down, or a send error).
+  - It never reads, never waits for a reply, and never takes `$s.lock` or any PowerShell lock.
+- **The keeper thread** (`IsBackground = true`).
+  - It holds `_sendLock` **only around its own `Send` calls**. Replies are read outside the lock and matched by MBAP
+    transaction id, so a readback or a reconnect never holds the lock while it waits.
+  - It sends a pending fire first. Its reply reads poll in slices of at most 2 ms and check `_pendingFire` between
+    slices, so a coalesced fire waits at most one slice behind a readback. While it is reconnecting, #3 is down and
+    Fire returns `NOT_SENT` itself, so no fire is left pending on a reconnect.
+  - It owns the reply read and the readback (STATUS D100 + D141 + D114). It computes the verdict with an injectable
+    clock (`Step(nowMs)` for tests), and resends once if needed (the second write of `stop_door_writes = 2`; the
+    condition is pinned in step S5, and §2.1 records it as a deviation from H12).
+  - It publishes the verdict through a volatile field and a `ManualResetEvent`.
+  - **Liveness:** it reads D100 on #3 every 1 s. Three failed reads mark #3 down and start a reconnect. That catches a
+    half-open connection, whose behaviour on the clone's idle timeout is unknown. Arm reads this link state (§2.8).
+- **The server** updates `$script:lastStop.legs.head` in the tick (`Update-HeadPlcStopVerdict`). When the verdict is
+  final, or at 1 s, it writes a `stop.legs` journal row and, if ACKNOWLEDGED, sends `STOPACK fire= epoch=` (§2.3). The
+  `safe_state` row carries the legs **as known at that moment**.
+- **The door** waits for the verdict for at most 300 ms in its own runspace, which does not block main. It then writes
+  its 202 text.
+- **Parity.** `head-plc/host/gen_stop_leg_vectors.py` drives `plc_link._stop_readback` over a vector set and writes
+  `stop_leg_vectors.txt` with the **sha256 of `plc_link.py`** in its header.
+  - The C# test replays the vectors through `HeadPlcStopLeg.Verdict(...)`.
+  - The parity covers the verdict rule. The number of writes differs from `send_stop()`, which writes twice (§2.1).
+  - A stale hash fails the test with a message that names the regeneration command
+    (`python3 -I head-plc/host/gen_stop_leg_vectors.py --write`). Because another team edits `plc_link.py`, the pin
+    lands in S5, with that script, not in S1.
+  - The C# source carries its own hash, pinned by `test_head_plc_stop_leg.ps1`. The namespace is versioned as
+    `SmtHeadPlc.V1`, because Add-Type cannot redefine a type in one process.
+
+### 6.4 Where the outcome is shown
+
+| Place | Content |
+|---|---|
+| `/api/status.stop_legs` | the last stop's legs object, updated as verdicts arrive |
+| `/api/stop` answer | the legs as known when it returns, plus `head.st` pending |
+| door 202 text | a line appended to "STOP accepted by the second stop door…" (~:8875): `legs: head PLC SENT, NOT CONFIRMED (verdict pending); gantry board SENT NOT CONFIRMED; ZMC NOT SENT (the door cannot reach the ZMC; the server carries the stop out)` |
+| journal | `safe_state.data.legs` and a final `stop.legs` row (new kind in EVENT_KINDS) |
+| server console | one line: `STOP legs: ZMC ACK, gantry SENT-NC, head ACK (2/3)` |
+| page | a stop banner with three rows in Persian: `پذیرفته شد` / `فرستاده شد، تأیید نشد` / `فرستاده نشد`, followed by "۲ از ۳ کنترلر توقف را تأیید کردند؛ برد گانتری هیچ تأییدی برنمی‌گرداند." and, word for word, "اگر چیزی هنوز حرکت می‌کند، E-Stop را بزنید." |
+| Reset dialog | the last stop's legs and STOP_EPOCH (§4.3) |
+| `launcher.session_end` | `stop_legs` of the last stop, read from `/api/status` before Stop-Ours |
+
+### 6.5 Effect on beliefs
+
+On any stop:
+
+- G is revoked (`gepoch++`) and `pendingZ` is cleared to DROPPED.
+- Aborted axes get `abort_span` and become unknown, which is believed down (§4.5).
+- Under `plc`, the vacuum belief comes from the next VALVE_STATE readback, never from the policy alone.
+- Under `vendor-udp`, beliefs are unchanged from today.
+
+### 6.6 Vacuum on stop: hold or drop
+
+| | Hold (**default**, the current behaviour) | Drop |
+|---|---|---|
+| Today's vendor | The stop sends 106r and the blow closes and **no vacuum-off**. Initialize-RunState re-believes held vacuums open (`cycle.ps1:3769-3775`). | not applicable (the vendor stop sends no vacuum-off) |
+| PLC config | `ACTIVE_VALVE_POLICY = hold` in `write_config` | `= drop` |
+| After a stop | Parts stay on the nozzles while air holds. The held list is kept. Reset honours `head_reset_keeps_held`. | All valves are off by PLC policy. The belief clears only when the VALVE_STATE readback shows 0. `Resolve-RunAfterHeadReset` runs per nozzle, and the run's held list is emptied. |
+| Hazard | A held part over a board while the operator reaches in. Air loss drops it. | Parts fall where the head stands: onto the board or into the machine. |
+| Who decides | hamed, as for drop (§12, decision 1) | hamed, under **G3** (target state defined by the owner, then outputs measured). |
+
+- `plc.valve_policy_on_stop` selects the policy.
+- Arm is refused (`valve_policy_mismatch`) if D118, read back **after ARM** (§4.2 step 9), shows anything other than the
+  configured policy. A stop is fired first.
+- The UI shows "vacuum on stop: HOLD (PLC readback)".
+
+---
+
+## 7. Heartbeat and watchdog
+
+### 7.1 Beat conditions
+
+The heartbeat thread writes HOST_HB (D140) every 100 ms (regmap GUESS) on #2, only while **all** of these hold:
+
+1. **The lease is fresh.** A `LEASE` line arrived less than `lease_timeout_ms` (1500) ago, with `tid = main_tid` from
+   HELLO.
+   - The server sends leases **from the main thread only**: the tick's Update-HeadPlcLink, and Step-HeadPlcLink, which
+     Test-StopRequested and every stop-serving wait call (§2.4). Each send checks
+     `[Threading.Thread]::CurrentThread.ManagedThreadId` against the id recorded at startup.
+   - A 30 s homing sweep, a park, the bottom-camera move, the pre-move raise and a route's ticket wait therefore keep
+     the lease alive, because each of them serves the stop.
+   - The door runspace and timers cannot keep the lease alive.
+   - A main thread that is truly stuck (a hung dll call, a blocked send) sends no lease.
+2. **The sidecar's self-check passes:**
+   - #1 is up with `ST` fresh;
+   - the contract is OK;
+   - the link worker's loop age is under 500 ms;
+   - the parent is alive.
+3. **The PLC is armed** (from `ST`), **or** the lease carries `resetwin=1`. The sidecar honours `resetwin=1` for at most
+   60 s from its first appearance.
+4. **No stop since the last successful ARM.** The lease's `stopgen` equals the `armgen` recorded at that ARM (§4.2
+   step 8). **`resetwin=1` is exempt.** Before this fix the condition read "since the last Reset", which made the beat
+   after any stop wait for a Reset that itself needed the beat.
+
+When any condition fails, the heartbeat stops. HOST_HB_AGE (D116) grows, and at ACTIVE_WDOG_MS the PLC aborts with
+STOP_CAUSE = WATCHDOG (4). This is **active starvation**: a host that stalls or dies stops the head by failing to beat,
+without having to act, provided the PLC's watchdog works as `head-plc/INTERFACE.md` §5.2 says, which is unproven until
+G6 (residual 11). A host that keeps renewing the lease while misbehaving is not caught this way.
+
+**A departure from rule H3.** Rule H3 of `head-plc/INTERFACE.md` §4.8 asks for a link worker independent of the request
+thread that adds 1 to HOST_HB every period and starts before any command, and its §5.2 says the heartbeat must come
+from such a worker. This heartbeat thread runs in the sidecar, but it beats only while the conditions above hold: the
+server's main thread has renewed its lease, the sidecar's self-check passes, and the PLC is armed with no stop since
+that ARM or a Reset window is open. It therefore depends on the request thread on purpose, and nothing beats while the
+server is disarmed and no Reset window is open. The reason (§0.1): a main thread that is truly stuck then stops the
+beat and the PLC's watchdog is designed to abort, which an independent worker cannot do, so a hung PowerShell process
+is designed not to keep the head armed. That is unproven until G6 (residual 11), and an executor that keeps running
+while it leaves a nozzle down is still not caught. S0 records the departure in a note under H3 in `head-plc/INTERFACE.md` §4.8 and in the note in
+`docs/HEAD-PLC.md` §4.4. H3 itself is unchanged.
+
+**The watchdog runs in every state** (`head-plc/INTERFACE.md` §5.2). While the server is disarmed and no Reset window is
+open, nothing beats, so the PLC sits WDOG_TRIPPED and STOP_LATCHED. That is the designed rest state: it holds nothing
+armed, and only the arm sequence of §4.2 (window first, then CLEAR_FAULT) leaves it. Each disarmed period's watchdog
+trip adds one stop event to STOP_EPOCH. STOP_REQ_COUNT does not move for it, because it counts only consumed STOP_REQ
+writes (`head-plc/INTERFACE.md`, D114). A STOP_REQ fired by the disarm moves both, by one for each scan that consumes
+it. The server attributes those events to the rest state, not to a self-stop (§2.8).
+
+`test_head_plc_reset.ps1` runs the arm sequence against the mock with the watchdog live in every state. It asserts that
+CLEAR_FAULT is accepted (not HOST_SILENT), that ARM is accepted, and that ACTIVE_* is read after ARM. The mutant that
+sends CLEAR_FAULT before the window opens must fail.
+
+### 7.2 Main-thread stalls
+
+- Under `plc`, a stall longer than the lease timeout trips the watchdog **by design**.
+- To set that number from evidence instead of a guess, step S1 adds **`server.main_gap`** under `vendor-udp` now
+  (graft B).
+  - **It measures the gap between lease points**, which are the places a lease would be sent: the tick, and every
+    Test-StopRequested and Wait-AxesIdle iteration. A `Note-MainAlive` call at those points records the gap even under
+    `vendor-udp`, where no lease is sent.
+  - It is **not** the gap between ticks. That gap includes deliberate stop-serving waits of up to 30 s, and "lease = 3 ×
+    p99.9" would come out at about 90 s.
+  - It writes the largest gap, p50, p99 and p99.9 as a journal row once a minute.
+  - It changes no behaviour.
+  - It runs on the real machine on PS 5.1, with 15.6 ms timer granularity (noted near :2150).
+- The lease and watchdog values in §12.4 come from those rows.
+- `test_head_plc_waits.ps1` runs a 30 s homing wait (Wait-IdleServingStop with the stand-in reporting not idle) against
+  `mock_plc_serve` in `plc-sim`, with a 500 ms watchdog and a fake clock where possible. It asserts that STOP_CAUSE never
+  becomes WATCHDOG and that the lease gap stays under 500 ms. A second case stops calling Test-StopRequested and must
+  trip the watchdog.
+
+### 7.3 Parent death and shutdown
+
+- **Parent death.** The watch thread fires.
+  - If the PLC is armed, it writes STOP_REQ = 1 **once on #2 (`hb`)**. This is an active stop, not a wait for the
+    watchdog, and it is the only STOP_REQ the sidecar ever writes (its other writes that do not pass through
+    QueuedWriter are the heartbeat on #2 and the config write, §2.4, and plc_link's `resolve_stale()` re-drive of a
+    stale command, §2.3). It is a stop, so decision A's "the stop never enters the queue" applies.
+  - ⚠ H12 says the stop uses **its own pre-opened connection**. #3 belongs to the server, which has just died. The
+    sidecar still holds #1 and #2: #1 carries the link worker's poll and queued writes, and may be mid-transaction,
+    while #2 is idle, because the beat stops once the parent is dead (§7.1, condition 2). So the write goes on #2. The
+    watchdog, which starves within ACTIVE_WDOG_MS anyway, is the primary stop here (unproven until G6, residual 11),
+    and this write is an extra. **This is a recorded deviation from H12**, amended docs-first in S0 (§12.16).
+  - Then it closes all sockets (linger 0) and exits.
+- **Orphan.** No HELLO within 5 s of start, or no lease for 5 s while disarmed, means the sidecar exits.
+- **Orderly shutdown** (the server's shutdown block :11938-11969):
+  1. `BYE`. The sidecar stops the heartbeat, queues DISARM (a host write, so queued), flushes with a 500 ms bound, and
+     exits.
+  2. The server waits up to 1 s for exit, then kills.
+  3. It disposes the stop leg (#3).
+  4. The existing runspace disposal and ZMC_Close follow.
+- **The launcher.**
+  - Stop-Ours (`Launch-SMT-Studio.ps1:357-378`) gains `elseif ($cl -like "*\head_link_service.py*") { $what =
+    "head_link" }`. Its existing `*$root*` test also passes, because the server starts the sidecar by its absolute path
+    (§2.2). This is a launcher change. `test_launcher_journal.ps1`'s Stop-Ours pin is extended with a command line in
+    exactly the server's form.
+  - Its close path is unchanged: door POST `/stop`, `/api/arm?on=0`, `launcher.session_end`, 500 ms, Stop-Ours.
+  - A force-kill of the server is covered by parent death.
+
+### 7.4 R7 (proposals, not decided)
+
+**The conflict.** R7 says no retentive register is written cyclically until the bench shows which ranges are retentive.
+HOST_HB is D140, inside D0..D199, which the manual says "supports retention" (ambiguous). A 10 Hz heartbeat is a
+cyclic write. `head_v0` itself already breaks R7 (`docs/HEAD-PLC.md` §6.1, R7).
+
+| Proposal | Effect | Cost |
+|---|---|---|
+| **P1** beat only while armed or in the Reset window | Already part of §7.1. Writes happen only during real use. | none |
+| **P2** move HOST_HB to a range T17 shows volatile | Removes the conflict. | A layout change (new LAYOUT_ID) after T17. |
+| **P3** a coil or M-bit heartbeat in a proven-volatile range | Same as P2. | Ladder and contract change. |
+| **P4** gate field `r7_hb_ok` in HEAD-PLC-GATE.json, required for the `plc-bench` heartbeat | Makes the exposure an explicit, recorded decision. | none |
+| **Session cap (graft A), `plc-bench` only** | After `plc.bench_session_cap_min` (default 30) the heartbeat stops, which disarms through starvation. A warning with the minutes left shows 5 min and 1 min before. It is **not applied** in `plc-sim` or `plc-machine`: in production it would trip the watchdog mid-pick. | The operator re-arms at the bench. |
+
+The recommendation is in §12.2.
+
+---
+
+## 8. Status, faults and UI
+
+### 8.1 Codes
+
+**Refusal codes** (New-ActuatorRefusal(text, code), :6836):
+
+| Group | Codes |
+|---|---|
+| Backend and link | `head_backend_refused`, `head_plc_link_down`, `head_plc_contract`, `head_plc_stop_leg_down`, `head_plc_reconnect_busy` |
+| Arming | `head_plc_not_armed`, `head_plc_hb_not_reaching`, `head_plc_restart_unacknowledged`, `head_plc_unresolved_command` |
+| Motion | `head_scale_unset`, `head_plc_window`, `head_plc_busy_after_abort`, `z_unknown_raise_cap`, `gantry_token`, `z_down_gantry_moving` (existing), `nozzle_not_declared` |
+| Nozzles | `nozzle_not_on_plc`, `nozzle_r8_parked` |
+| Outputs | `head_plc_no_blow`, `head_plc_no_purge`, `lamp_no_driver` |
+| Z belief routes | `head_plc_z_zero_use_reset`, `head_plc_no_z_timing` |
+| Config | `valve_policy_mismatch`, `head_plc_config_mismatch` |
+
+**PLC refusal reasons from tickets** map as follows:
+
+- `RES st=REFUSED why=<NAK>` becomes `head_plc_nak_<reason>`, for example `head_plc_nak_busy` or
+  `head_plc_nak_count_invalid`.
+- PULSE_ENGINE faults (FAULT_CODE 1) become `head_plc_pulse_engine`, with the axis named from AXIS_FAULT_MASK (D120).
+  There is one code, not one per reason. The reason (1 RANGE, 2 READBACK, 3 START_TIMEOUT, 4 BUSY) is in the
+  best-estimate build's private word D1100+a, which the contract does not carry (`head-plc/INTERFACE.md` §7.2), so the
+  text tells the operator to read it in GX Works2.
+
+**The cycle.**
+
+- **`Resolve-RunRefusal`** (`cycle.ps1:2063`) gains a **code-first** mapping, placed before the text patterns at
+  :2083-2087 and before the `head_needs_reset` branch at :2085. `$code` is already parsed at its top.
+  - `head_plc_*` maps to the run fault codes `head_plc_link`, `head_plc_refused` and `head_plc_fault`.
+  - `gantry_token` maps to `gantry_token`.
+  - Under `plc`, the `head_needs_reset` branch yields `head_rebooted` for the BOOT_COUNT case only (§4.1).
+- **Lists the new codes join**, each with its fixture:
+  - Get-RunFaultCodes (:1161).
+  - **RUN_FA** in `index.html` (`const RUN_FA` :9635): a Persian entry for every new run fault and plan code.
+  - **Get-RunPlanCodes** (`cycle.ps1:47-49`). Its comment requires a RUN_FA entry and one fixture in
+    `scripts/test_run_plan.ps1` for each code. The new plan codes are `nozzle_not_on_plc`, `nozzle_r8_parked` and
+    `head_plc_no_blow`.
+  - **Journal classifier.** `CLASSIFIER_VERSION` in `journal_store.py:171` goes from 18 to 19, with refusal-classifier
+    rules for the new codes. The pin `js.CLASSIFIER_VERSION == 18` at `scripts/test_journal_store.py:1090` moves with
+    it, with the reason written beside it, as for 11 to 18.
+- **Blow under `plc`.** A plan whose rows have `blow_enabled` (the cycle adds `blow_on` ops at `cycle.ps1:1927`, :1948,
+  :2010) is refused **before the run starts** by Test-RunPlanAgainst (`cycle.ps1:504`), with `head_plc_no_blow`. It
+  reads cycle.json `blow.enabled` from `$facts.cycle`, which Get-RunPlanFacts (`cycle.ps1:449`, :480) already provides,
+  together with a new `head_backend` fact from Get-RunPlanFacts. A run therefore never faults mid-place on its first
+  blow.
+- **Get-RunPlanHeadProblem** (`cycle.ps1:421`) is read by Get-RunPlanFacts (:466, filed as `head_unreachable` at
+  :545) and by Get-RunPreflightProblem (:1589-1590). It checks the vendor head board's port and the tick's ping of it.
+  Under `plc` it returns the head-PLC link problem that Get-HeadPlcProblem reads from the last ST, and sends nothing.
+  That way a plan or preflight is not refused because the burned board does not answer.
+
+**Status.** `/api/status.head_plc` carries:
+
+- `link`, `contract`, `state`, `stop_cause`, `stop_epoch`, `boot_count`;
+- `unresolved` (`seq` and `op` from the sidecar's `UNRESOLVED` line, §2.3, or null), `fault_code` and `fault_axes`
+  (FAULT_CODE D106 and AXIS_FAULT_MASK D120, from ST), which the Reset dialog's lines and its `stale_ack` and
+  `fault_seen` answers need (§4.3);
+- `hb_age_ms`, `wdog_ms`, `valve_policy`, `lease_age_ms`, `resetwin`;
+- a `nozzles[]` array with `z_count`, `z_mm`, `count_valid`, `homed`, `pending`, `suspect`, `busy`, `done`, `aborted`,
+  `fault`, `abort_span` and `parked`;
+- `token` with `held`, `gepoch` and `pending_z`;
+- `stop_legs`.
+
+`ConvertTo-Json -Depth 5` (`Send-Json`'s default depth, :9690-9692, which `/api/status` calls at :9855) is enough,
+because the structure is at most 4 deep.
+
+### 8.2 8 versus 12: every place
+
+`Get-HeadNozzleMax` returns 12 under vendor and 8 under `plc` (CAPS carries no axis count). The effective count is
+`min($headCfg.nozzle_count, Get-HeadNozzleMax)`. `$headCfg.nozzle_count` already defaults to 8 (:2990) and is clamped to
+1..12 (:3165-3176).
+
+| # | Place | Under `plc` |
+|---|---|---|
+| 1 | `$nozzleLetters` 1..12 (:3196-3200) | unchanged (vendor letters). The PLC path uses axis indices. |
+| 2 | cycle.json field validation `nozzle 1..12` (:3811, :3982), window_nozzle (:6120), the route at :11645 | schema bounds unchanged, because files are shared across backends |
+| 3 | Plan check: Test-RunPlanAgainst's nozzle loop (`cycle.ps1:557-561`), fed by Get-RunPlanFacts (`cycle.ps1:449`). Under `plc`, two checks go before the `nozzle_not_fitted` check at :559-560: a nozzle above 8 gives `nozzle_not_on_plc`, and nozzle 5 or 7 gives `nozzle_r8_parked`. Get-RunPlanFacts' `nozzle_count` (:471) becomes the effective count, so a nozzle above the configured count stays `nozzle_not_fitted`, and the facts gain a `head_backend` fact. | refuses a plan naming a nozzle above 8 with `nozzle_not_on_plc`, nozzle 5 or 7 with `nozzle_r8_parked`, a nozzle above the configured count with `nozzle_not_fitted` (unchanged), or blow with `head_plc_no_blow` |
+| 4 | 分组 batch clamp to 12 (`docs/udp-protocol.md` §10.23) | clamped to the effective count |
+| 5 | Blow 1..12 (:7300, :7305, :7320, :7435) | refused or unreachable (§3.3) |
+| 6 | Stop blow closes k 1..12 (:8564, :8805) | not applicable, recorded |
+| 7 | `/api/machine` (:9860-9868): `head_controller = "${HeadIp}:2000"` and the flat `nozzles = 12` | **`nozzles` keeps its vendor value 12**, so nothing that reads it changes. A **new** field `head_backend = @{ kind; host; port; nozzles_effective; parked = @(5,7) }` is added. Under `plc`, `head_controller` reads `head PLC <ip>:<port>`. |
+| 8 | `link_up` status text (:5465) `Head board (12-Z + 12-R + 24-Valves)` | under `plc`: `Head PLC (8-Z + 8-R + 8-Valves)`, with the PLC's ip and port and its link state from ST instead of "Unknown (UDP, unacknowledged)" |
+| 9 | operator-console.html (:181, :223, :542, :606, :637; fallback board list :770-778) | reads `/api/machine.head_backend.nozzles_effective`. The fallback list says `head PLC <ip>`, nozzles 8, and purge and blow are disabled with Persian tooltips. |
+| 10 | index.html nozzle grids | They do **not** read `/api/machine`. They are sized by `NOZZLE_COUNT` (`index.html:2691`), which the page takes from `/api/status.nozzle_count` (:10995-10998; row 11), so slots above the effective count are not shown. Slots 5 and 7 are greyed with `nozzle_r8_parked`, from `/api/status.head_plc.nozzles[].parked` (§8.1). |
+| 11 | `$machineState.nozzle_count` (:5440), filled from `$headCfg.nozzle_count` and served as `/api/status.nozzle_count`; read by index.html's `NOZZLE_COUNT` (:10995-10998) and `vcalNozzleCount` (`index.html:4765`) | under `plc` it carries the effective count, so a config `nozzle_count` above 8 never shows nozzles 9 to 12 on the page |
+
+### 8.3 Persian messages and the 106r warnings
+
+- **New REFUSAL_CODE_FA entries** (`index.html:3056`): every code in §8.1, using the §3.5 texts.
+- **New REFUSAL_FA entry** (:3383), inserted **before** :3435. It is a **function** like the vendor's, not a fixed
+  string, and it reads the legs from the message:
+
+```js
+[/^SOFTWARE STOP \(head PLC\): /, (msg) => 'توقف نرم‌افزاری (PLC هد): '
+  + (/head PLC stop request ACKNOWLEDGED/.test(msg) ? 'PLC هد قفل توقف را بازخوانی کرد (این یعنی قفل گرفته شد، نه اینکه حرکت ایستاد)'
+     : /head PLC stop request NOT SENT/.test(msg) ? 'درخواست توقف به PLC هد فرستاده نشد'
+     : 'درخواست توقف به PLC هد فرستاده شد، ولی هنوز تأیید نشده')
+  + '؛ فرمان‌های توقف برای برد گانتری فرستاده شد'
+  + (/NOT SENT \(this PC could not send them\): ([^.]+)\./.test(msg) ? '، جز این‌ها که از این کامپیوتر بیرون نرفتند: ' + /NOT SENT \(this PC could not send them\): ([^.]+)\./.exec(msg)[1] + ' (کابل شبکه‌ای را که به همان برد می‌رود بررسی کنید)' : '')
+  + (/then RAPIDSTOP\(2\)/.test(msg) ? '، و بعد برای ZMC.' : '؛ ZMC وصل نبود و چیزی به آن نرسید.')
+  + ' هیچ بردی رسیدن فرمان را تأیید نمی‌کند و اثر 106r روی Z نازل‌ها ثابت نشده: اگر چیزی هنوز حرکت می‌کند، E-Stop را بزنید.']
+```
+
+  - The NOT SENT clause, the ZMC clause and the closing sentence are the vendor entry's own (:3435), **word for word**.
+    The closing sentence keeps both the 106r warning and "اگر چیزی هنوز حرکت می‌کند، E-Stop را بزنید.".
+- **A new entry** for `/^Head PLC command not queued/`. Under `plc`, the English refusals say "Head PLC command not
+  queued: …", never "Head board command not delivered". The unanchored `/Head board command not delivered/` entry names
+  192.168.2.116, so it is not shown for the PLC.
+- **The three ZMC-loss texts that name the head board.** The Persian entries for `ZMC connection lost - machine
+  disarmed` (:3432), `ZMC stopped answering - machine disarmed` (:3433) and `ZMC program restarted` (:3434) say the
+  stop went "به برد هد" (to the head board). Under `plc` that is false: the head leg went to the head PLC. Each gains a
+  `plc` variant, chosen by the page from `/api/status.head_backend`.
+  - Each variant names "PLC هد" in place of "برد هد".
+  - Each variant takes the head leg's verdict from the stop's legs object, in place of the blanket clause that none of
+    them confirms receipt ("هیچ‌کدام رسیدن آن را تأیید نمی‌کنند"). The gantry board's leg still says it confirms nothing.
+  - The ZMC clause and the E-stop sentence stay **word for word**. `test_head_plc_ui_strings.mjs` asserts that the
+    E-stop sentence survives in every variant.
+- **The 106r warnings** (the vendor Persian at :3435, and the `106r head` texts in Invoke-SoftwareStop and the door's
+  202) stay word for word under `vendor-udp`. Under `plc`, the English warning sentence stays word for word too (§6.2).
+  The per-leg strings go into:
+  - `New-StopLegs`' `why` fields (English);
+  - REFUSAL_CODE_FA under `stop_leg_head_plc_*` (Persian);
+  - and the page's stop banner, which reads codes rather than matching text, and ends with the E-stop sentence.
+- **`test_head_plc_ui_strings.mjs` asserts:**
+  - every new code has a Persian entry;
+  - `/^SOFTWARE STOP: /` does not match the PLC text;
+  - the order holds;
+  - the PLC entry's output contains `اگر چیزی هنوز حرکت می‌کند، E-Stop را بزنید.` and `اثر 106r` for all three head
+    outcomes;
+  - a NOT SENT gantry frame in the message appears in the output.
+
+### 8.4 Journal rows
+
+New EVENT_KINDS (`journal_store.py:304`):
+
+- `head.backend`, `head.plc_link`, `head.plc_ticket` (DONE, REFUSED, EXPIRED and LOST only, so it does not flood);
+- `head.plc_fault`, `head.token_denied`, `stop.legs`, `server.main_gap`, `head.reset_declared` (the tick: which
+  nozzles, who, and `r8_parked`), `head.plc_restart_ack`.
+
+New CAUSES (:419): `head_backend_evidence`, `head_backend_t13_expired`, `head_plc_link_lost`, `head_plc_watchdog`,
+`head_plc_fault`.
+
+The `safe_state` row gains `data.legs`. Journal depth 6 is sufficient. `CLASSIFIER_VERSION` goes to 19 (§8.1).
+
+---
+
+## 9. Tests
+
+### 9.1 A mock you can serve
+
+`head-plc/host/mock_plc_serve.py` is a **new** file, because the other team is editing `mock_plc.py`. It wraps
+`mock_plc.serve(kind="mbap", host="127.0.0.1", port=0)`:
+
+- It prints `MOCK READY port=<n>` and exits on stdin EOF.
+- `--inject` options:
+  - `drop_after=N`;
+  - `delay_ms=N`;
+  - `no_stop_latch` (STOP_REQ is accepted but never latches, for SENT NOT CONFIRMED);
+  - `wrong_layout`;
+  - `run_on_ms=N` (busy after an abort, for reason 4 and the assisted-raise bound; it sets
+    `MockPlc(guess_decel_on_abort=True)`);
+  - `max_connections=K`;
+  - `cfg_fault=<drop_before_apply|drop_after_apply|tear:K>` (one shot: `MockPlc.add_fault(action, kind="write",
+    addr=144, keep=K)`), for the failing config write of `test_head_plc_reset.ps1`.
+- The watchdog stays live in every state, as in the contract.
+- Today `mock_plc.py`'s `__main__` only prints its docstring.
+
+### 9.2 Vendor byte-identical (step S1, before any code change)
+
+- `scripts/golden/vendor-udp-frames.txt` is captured with a recording Send-Head-Udp and Send-Gantry-Udp stand-in over
+  these scenarios:
+  - Reset;
+  - homing with head init;
+  - Z, R, valve, all-valves, blow, purge and lamp (upper and lower);
+  - Invoke-Stop in both orders;
+  - Stop-HomingSearch;
+  - the door;
+  - the software stop;
+  - the cycle's 22-datagram golden (`docs/CYCLE.md:750`).
+- `scripts/test_vendor_udp_golden.ps1` replays them and asserts **identical sequences**: board, payload and order, with
+  times excluded.
+  - In S1 it replays two ways: with no `$script:headBackend`, and with `'vendor-udp'`.
+  - S3, which creates `headplc.ps1`, adds the third way: with `headplc.ps1` loaded.
+- The 16 scripts with Send-Head-Udp stand-ins are **not edited**.
+- test_cycle_pick's gap of 20 ms or less with order (:296-306) stays green.
+
+### 9.3 New PS tests (all `scripts/test_*.ps1`, discovered by run_ps_tests.ps1:82-83)
+
+A row describes the test as it stands after S18. Each step adds the assertions for the code it lands, as §10 says.
+
+| Test | What it proves |
+|---|---|
+| `test_head_backend_resolve.ps1` | modes; resolution at :27 runs before :718; Try-ConnectZmc refuses itself in `plc-sim` and `plc-bench` from all four callers (:718, :9287, :9421, :9530), and a static count fails on a fifth; refused subnets derived from `$ZmcIp`, `$GantryIp`, `$HeadIp`; the gate file is NO-GO with all gates open; the entry hash is **recomputed** from the SAFETY-RESIDUALS markers; t13 window bounds and the t13 address check; a clock driven past `t13_window.to` under plc-t13 enters the safe state and latches refused; evidence → safe state → latched refused; the NIC flag set by the C# handler (no scriptblock delegate); no auto-switch; headplc.ps1 missing → refused; `$script:zmcSimulated` is set by machine_sim only, never by `webui-server.ps1`; a gantry report is not evidence while `$script:zmcSimulated` is set, and is evidence otherwise; loopback addresses never count as a machine NIC |
+| `test_head_backend_isolation.ps1` | `webui-server.ps1` loaded **alone** under EAP Stop: every edited function runs with headplc.ps1 absent. A static scan shows every new call in webui-server.ps1 and cycle.ps1 sits behind the inline backend test or `$null -ne ${function:X}` plus try/catch. test_safe_state_output's `$want` list still loads. |
+| `test_head_plc_translate.ps1` | the site table (§3.3) row by row; the 7.2 window; InvariantCulture under `de-DE` and `fa-IR` thread cultures; scale unset; the count conversion of §4.1 with both signs and unequal scales; a Z ticket is DONE only with the DONE bit, ABORTED clear and DONE_SEQ reached, and records a height only with COUNT_VALID; **8 queued masked VALVE_SETs end with all 8 bits as commanded** against the mock; all-valves is one VALVE_SET; 8-vs-12; bits 4 and 6 masked out of every multi-axis command; the 22-golden → PLC op mapping table; the Send-Head-Udp guard returns `$false` under plc |
+| `test_head_plc_link.ps1` | HL1 parsing (malformed lines dropped); the ticket state machine never reports a later state than received; a WOULDBLOCK on send is HL1 loss and never a wait; Step-HeadPlcLink sends the lease when due and drains without blocking; staleness by ST age after a drain; the bounded wait calls Test-StopRequested on every iteration; every stop-serving loop reaches Step-HeadPlcLink (static); Step-HeadPlcLink calls nothing in test_supervision's tick list, and test_supervision gains Step-HeadPlcLink in `$homingFns` and Update-HeadPlcLink in `$tickCallers`; a head-PLC stop inside Wait-IdleServingStop (both variants), Exit-HomeSensor or Invoke-GantryHome is worded with its cause, never "by the operator", and the vendor text is unchanged; supervision backoff with a fake sidecar; the Reconnect route refused while a run is active (running **or paused**) or armed, and absent from the `$readOnly` allowlist; a PLC self-stop while armed → `Enter-SafeState head_plc_watchdog/head_plc_fault`, found inside a wait |
+| `test_head_plc_waits.ps1` | §7.2: a 30 s homing wait against `mock_plc_serve` with a 500 ms watchdog does not trip it; a wait that stops serving the stop does trip it |
+| `test_head_plc_door.ps1` | modelled on `test_stop_sentinel.ps1`, with **real loopback receivers** under plc: the head receiver gets **0 datagrams**; the gantry receiver gets the feeders, 101n, 102n and 106r in order; the 202 count excludes head frames; the carry-out records `not_applicable`, never NOT SENT; `stop.software` files the entry under `frames_not_applicable`, in neither `frames_sent` nor `frames_not_sent`; Fire runs before `$s.lock`; the nudge datagram precedes the STOP_REQ bytes |
+| `test_head_plc_stop_leg.ps1` | C# 5 compile; Fire non-blocking; TryEnter contention → COALESCED, and the keeper's next Send carries the pending write (order asserted; the 5 ms bound is checked in `test_head_plc_machine.ps1`); the keeper holds the lock only around Send; the 1 s D100 read marks a half-open #3 down; the keeper is a background thread; parity vectors with the hash header and the regeneration message; keeper verdict through `Step()`; against `mock_plc_serve --inject no_stop_latch` → SENT NOT CONFIRMED; the door path resolves the type with no Add-Type in the runspace |
+| `test_stop_legs_vendor.ps1` | under vendor-udp: ZMC rc capture in Disable-Drives and Send-StopRapid; gantry never ACKNOWLEDGED; partial frames → NOT SENT with a list; journal `safe_state.data.legs`; `/api/status.stop_legs`; frames byte-identical (with §9.2) |
+| `test_head_plc_stop_core.ps1` | under plc: Invoke-Stop makes **no** token request and calls no Test-StopRequested; the `safe_state` record still lists the relink commands; the software-stop text is built from the legs, shows NOT SENT as NOT SENT, keeps the warning sentence word for word, and keeps `head Z lifts and rotations` in `not_reached` |
+| `test_head_plc_interlock.ps1` | §5.3: order assertions; the backstop pattern (and `CONNECT(` unmatched); static site coverage; each raw MOVE site checks `.refused`; Invoke-GantryHome and Exit-HomeSensor return `err` before any wait on a denial; Release-GantryTokenIfSettled lets the bottom-camera route lower its Z; `refused='gantry_token'` mapped before `zmc_move_refused`; the pending-Z strict belief blocks a feeder stroke from submit (**mutation:** remove the pending branch → the test fails); a pending VALVE-ON counts as ON and a VALVE-OFF stays ON until VALVE_STATE is 0 (**mutation** likewise) |
+| `test_head_plc_reset.ps1` | Invoke-Arm → Invoke-HeadPlcArm order: window, HB age, epoch, resolve and acknowledge, CLEAR_FAULT, config, ARM, readback after ARM; a config write that fails (`--inject cfg_fault=drop_before_apply`, `cfg_fault=drop_after_apply` and `cfg_fault=tear:K` on the CFG write to D144) stops the sequence before ARM and sends no ARM, against the mock with the watchdog live in every state; Invoke-HeadPlcArm runs before the feeder and door halts are released and before `armed` is set, so a refusal leaves both halts set; a STOP served inside any of its waits ends it with nothing armed and nothing further queued; the ARM button with a latched FAULT refuses and sends no CLEAR_FAULT, while Reset with `fault_seen` matching clears it; a gantry-half failure leaves the PLC armed; a refused PLC arm from Reset answers "Reset stopped before anything moved" with the refusal's code, never "Reset armed the machine"; a non-default watchdog gives no false mismatch; a readback mismatch fires a stop; Invoke-Arm under plc prints "head live" only when the PLC is armed; the Reset route under plc reaches the sweep with the pinned order, and Invoke-HeadInitPlc sits after Invoke-HeadInit's rx check; the dialog's answers (`declared`, `r8_look`, `restart_ack`, `stale_ack`, `fault_seen`) are checked against ST at use, a stale `restart_ack` is not honoured, a `stale_ack` for a different SEQ is not honoured, the ARM button with an unresolved command refuses with `head_plc_unresolved_command` and sends no RESOLVE, the Reset route with the server armed, the gantry live and an unresolved command refuses with `head_plc_unresolved_command` before any write, and Disarm then Reset resolves the command, a Reset whose dialog showed the unconfirmed-command line without its confirmation carries no `stale_ack` and refuses with `head_plc_unresolved_command`, and a Reset with no answers is "nothing ticked"; auto-raise with bits 4 and 6 masked; an auto-raise whose DONE does not arrive within the bound lists the nozzle in `undeclared` and reports the timeout; assisted raise off while the margin is null or `abs(max(S,T)) ≤ margin`, and on an aborted **up** move with `run_on_ms` the raise of `abs(max(S,T)) - margin` never commands the mock's carriage past 0; tick → SET_COUNT; unticked → `nozzle_not_declared` before any gantry MOVE; parked declarations; STOPACK → `resolve_stale` with `drop_after`; ACKRESTART only from the dialog; a sidecar restart reports the lost SEQ before CLEAR_FAULT; z-zero-here and z-timing refused; Get-NozzleWorkGate refuses while `z_pending` |
+| `test_head_plc_cycle.ps1` | under machine_sim with the fake sidecar on the model clock: machine_sim's head model receives zero frames; a scripted Z left down during a gantry MOVE raises machine_sim's `drag` through the count mirror; the executor submits without waiting (its step time is measured but **not** asserted absolutely; order asserted); wait_z reads tickets; the gantry op uses Step-GantryTokenRequest and stays current on `pending`; Step-Run's call graph, leaving out Start-GantryMoveTo's `$raiseFirst`-guarded blocks, reaches no Test-StopRequested, Step-HeadPlcLink, Request-GantryToken or `Wait-*`, and no call of Start-GantryMoveTo inside that graph passes `$raiseFirst`; code-first Resolve-RunRefusal; a blow plan refused before start; vacuum VALVE_SET queued before the Z MOVE (FIFO order replaces the 20 ms gap) |
+| `test_head_plc_ui_strings.mjs` | §8.3 |
+| `test_head_plc_mutation.ps1` | §9.5 |
+| `test_head_plc_machine.ps1` | **Windows, PS 5.1, real hardware only**: skipped when `$PSVersionTable.PSEdition -eq 'Core'` or there is no gate. Absolute bounds: Fire → socket send ≤ 10 ms; the keeper's coalesced write ≤ 5 ms; stop frames leave the PC within the T13 limit; the Windows parent watch. |
+
+**Python tests, run in the ps-tests job through `scripts/test_head_plc_python.ps1`.**
+
+- The script runs `python3 -I -m unittest discover -s head-plc/host -p "test_head_*.py" -v`, because run_ps_tests.ps1
+  discovers only `.ps1` and `.mjs`.
+- `python3 -I -m unittest head-plc/host/test_x.py` does **not** work: the path has a hyphen and `-I` drops the current
+  directory (verified).
+- The script fails when unittest exits non-zero, or when it reports 0 tests.
+- **The files:**
+  - `head-plc/host/test_head_link_service.py`: the sidecar against the mock. It covers the `sys.modules` import, queue
+    states, contract mismatch (no D140 write before the contract check, `--inject wrong_layout`), the lease, the Reset
+    window cap, parent death simulated with a dummy pid, the orphan exit, BUSY, the abort hold and R8 at dispatch, the
+    non-blocking HL1 writer and ST coalescing (a reader that stops for 30 s), the nudge and STOP_EPOCH generation bumps,
+    `HeadLink.send_stop()` with STOPACK, a nudge after a STOPACK does not consume it (`_bump_stop_generation()`),
+    ACKRESTART, the restart lost-SEQ classification, a sidecar restart with a SEQ written but not consumed
+    (in-process `MockPlc.freeze()` before the new sidecar opens) produces an `UNRESOLVED` line, and after `resume()`
+    ACK_SEQ reaches the SEQ with no stop while the sidecar still reports it and refuses every send, and the session
+    cap (bench only).
+  - `head-plc/host/test_head_arb_model.py` (§5.3).
+  - `head-plc/host/test_head_stop_leg_vectors.py`: the generator is reproducible and its hash is current.
+
+**Static guards, added to the existing token guard** (test_launcher_journal.ps1:118-132):
+
+- `headplc.ps1`, `webui-server.ps1` and `cycle.ps1` are all scanned for `??`, `?.`, ternary, `&&`, `||`, `-AsHashtable`,
+  `-Parallel` and `Join-String`. The two existing files pass today; scanning them whole catches new code in them.
+- All three must start with a UTF-8 BOM (both existing files do) and use LF line endings.
+- The C# source must avoid `$"`, `?.`, `=>` members, `nameof`, `out var` and auto-property initialisers (C# 5).
+
+### 9.4 The isolation rule, which every step obeys
+
+Every call from existing code into headplc.ps1 is written in one of two forms:
+
+```powershell
+if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { ... }
+```
+
+or
+
+```powershell
+if ($null -ne ${function:Invoke-HeadPlcStopFire}) { try { ... } catch { ... } }
+```
+
+Helpers the vendor path needs (`New-StopLegs`, the rc capture, the `refused` check in Invoke-GantryMoveCommand,
+`Note-MainAlive`) live in `webui-server.ps1`. Tests never run the `webui-server.ps1` top level; they use
+`scripts/lib/load_server.ps1`'s Open-ServerSource and Get-ServerFunctionText.
+
+### 9.5 Mutation
+
+- **Python:** the eleven arbiter mutants (§5.3).
+- **PS** (`test_head_plc_mutation.ps1`): for each guard line in a list, it builds a mutated copy of the function text
+  from Get-ServerFunctionText with that line removed.
+  - **Each mutant must parse.** `[Parser]::ParseInput` must return zero errors. A mutant that does not parse is
+    reported `invalid`, and the guard list entry is fixed (for example, by removing a whole `if` block).
+  - It defines the copy in a child scope and runs the matching assertion from the interlock, translate, reset or stop
+    core tests.
+  - **A mutant is killed only by a Check failure.** An exception thrown while running it is reported `error`, not
+    `killed`, and fails the harness.
+  - It prints one line per mutant: `killed`, `survived`, `invalid` or `error`. Anything but `killed` fails.
+- **The guard list:**
+  - the backstop's `held` test;
+  - Request-GantryToken at each route entry, and Step-GantryTokenRequest in the executor;
+  - each raw MOVE site's `.refused` check;
+  - the Z-down checks 3 to 9;
+  - the `.refused` check in Invoke-GantryMoveCommand;
+  - the Send-Head-Udp guard and the door's backend branch;
+  - the unknown-raise cap;
+  - the strict-belief branch, the pending-Z branch and the pending-valve branch;
+  - Invoke-HeadPlcArm's window-before-CLEAR_FAULT order, its place before Invoke-Arm releases the halts, its stop-generation check after each wait, and the ARM button's refusal to clear a FAULT;
+  - the `na` filing line in Invoke-SoftwareStop;
+  - Step-HeadPlcLink's call in Test-StopRequested.
+
+### 9.6 pwsh 7 on ubuntu versus PS 5.1 on the machine
+
+| Difference | Handling |
+|---|---|
+| Add-Type: Roslyn (C# latest) on 7, csc C# 5 on 5.1 | the static C# 5 guard (§9.3) |
+| ConvertFrom-Json has no `-AsHashtable` on 5.1 | HL1 is not JSON. The gate and config files are read with ConvertFrom-Json into PSCustomObject and accessed by property only. |
+| Files without a BOM read as ANSI on 5.1 | the BOM check, over all three files |
+| `SIO_UDP_CONNRESET` throws off Windows | inside try (§2.3) |
+| Event delegates from scriptblocks on thread-pool threads crash 5.1 | C# handlers only (§1.5) |
+| ctypes Windows parent watch | the sidecar picks the implementation by `os.name`. Tests run the POSIX one. The Windows one is checked in `test_head_plc_machine.ps1`. |
+| x86 process, 15.6 ms timer | absolute timing only in machine tests and T13 |
+
+**Proposed for hamed (§12.10):** a `windows-latest` job running `powershell.exe -NoProfile -File scripts/run_ps_tests.ps1`
+over a subset (headplc, stop leg, isolation, golden). `.github/workflows/ci.yml` says the machine runs PS 5.1 x86, and no
+job runs it today.
+
+---
+
+## 10. Ordered small pushable steps
+
+Each step is finished, tested and green on CI. `vendor-udp` stays the default and byte-identical throughout. **H** marks
+a step that needs hamed.
+
+| Step | Content | Needs |
+|---|---|---|
+| **S0** | **Docs first.**<br>1. The SAFETY-RESIDUALS entry (§11.3), with the `head-plc-gate:begin/end` markers placed but no GO.<br>2. This design as `docs/HEAD-BACKEND.md`.<br>3. **Amend `docs/HEAD-PLC.md` docs-first, recording each deviation and its reason:**<br>  - §4.6: no translator behind the name `Send-Head-Udp`, only a fail-closed guard plus typed branches; the door shares the server's #3 through `Fire()` instead of its own session.<br>  - §4.6: the ICMP gate becomes `Get-HeadPlcProblem`, `Invoke-HeadInit` gets the early branch `Invoke-HeadInitPlc` instead of synthesised reports (§4.2), a PLC restart arrives as the HL1 `RESTART` line, and the list of tests that must change is narrowed (the 16 stand-ins are not edited).<br>  - §4.7: three connections, main, hb and stop, with the door on stop.<br>  - §4.5: H12 and H15 as implemented, including the two deviations from H12, the **parent-death STOP_REQ on #2** and `Fire()`'s **single first write**, and the departure from H15, a window wider than the microseconds H15 states (§6.3).<br>  - §4.4: one note: the heartbeat is leased from the server's main thread, a departure from rule H3 (§7.1).<br>  - §10.5: host integration **may be written and tested offline and on the bench now**; nothing becomes usable on the machine before G5, G6 and the gate, except the stop-only `plc-t13` mode inside a committed T13 window (§1.4).<br>  - §4.8: its closing sentence ("Host integration is a later stage, after the bench results") is marked superseded, pointing to the §10.5 amendment.<br>  - §9.2: its host-integration bullet is marked superseded, pointing to the §10.5 amendment.<br>  - A header note, notes under G5 and G7 in §1.3, and a new §12 pointing to this design.<br>4. `docs/HEAD-PLC-GATE.json` (NO-GO) and its pin test.<br>5. §12's decisions 15 to 21 listed as open (`docs/HEAD-PLC.md` §9.3, item 10).<br>6. One-line notes in `head-plc/INTERFACE.md` §4.8: under H3 (the leased heartbeat, §7.1) and under H12 (the two deviations: the parent-death STOP_REQ on #2 and the single first write; and the H15 window, wider than the microseconds H15 states). | none |
+| **S1** | Vendor golden capture (§9.2), replayed two ways, and its test. `server.main_gap` measured at **lease points** through `Note-MainAlive` (the tick, Test-StopRequested, Wait-AxesIdle) under vendor-udp. **No hash pin here.** | none |
+| **S2** | `mock_plc_serve.py` with injections. `scripts/test_head_plc_python.ps1` using `unittest discover`. | none |
+| **S3** | `headplc.ps1` skeleton. Backend resolution at :27. Try-ConnectZmc's own refusal, covering all four callers. The gate and modes, with the recomputed entry hash. The evidence latch, with the C# NIC flag, and the latch on the end of a T13 window (§1.4). `scripts/sim/machine_sim.ps1` gains the `$script:zmcSimulated` marker (§1.5). The header chip. The Send-Head-Udp guard, `$stopSync.headBackend`, the door preamble line, **Invoke-SentinelDoor's backend branch** with `Add-SentinelNotApplicable`, and the `na` filing in Invoke-SoftwareStop (`frames_not_applicable`). Every PLC site returns `head_backend_refused` (not wired yet). Arm refused under plc with "head PLC not wired". The isolation test. **The golden's third replay mode.** The static guards over all three files. `test_head_plc_door.ps1`. `test_head_plc_translate.ps1`, created with its Send-Head-Udp guard assertion (the rest of its row lands in S9). `.gitignore` gains `/head-backend.json`, and `head-backend.example.json` is committed at the repo root. | none |
+| **S4** | Vendor per-leg stop outcome: New-StopLegs, rc capture in Disable-Drives and Send-StopRapid, `/api/status.stop_legs`, journal, console, door line, page banner, Reset dialog, session_end. **This closes residual 8 in code for the vendor path (1 of 3).** | none |
+| **S5** | The C# `SmtHeadPlc.V1.HeadPlcStopLeg`: Fire with nudge first, coalescing, the keeper holding the lock only around Send, the 1 s D100 read, a background thread. Parity vectors, **the `plc_link.py` hash pin with `gen_stop_leg_vectors.py --write` and a failure message naming it**, the keeper with `Step()`, tests against the mock. Not called from anything yet. | none |
+| **S6** | Wire Fire into Invoke-Stop, Stop-HomingSearch and the door (before `$s.lock`), plus `$stopSync.headPlcStopType`. Legs reach 2 of 3 under `plc-sim`. The PLC software-stop text built from the legs, the REFUSAL_FA function entry, and the E-stop sentence test. Under plc, the stop core makes no token request. The arrangement this implements is §12.16, which stays hamed's decision; the code lands under `plc-sim` and `plc-bench` only. It extends `test_head_plc_door.ps1` (Fire before `$s.lock`, the nudge before the STOP_REQ bytes) and `test_head_plc_stop_leg.ps1` (the door resolves the type with no Add-Type). | none (decision §12.16 recorded before G7) |
+| **S7** | Sidecar skeleton: HL1, the `sys.modules` import, the absolute-path start, stdout closed after READY, the log file, the HELLO token, the lease, the Reset window cap, the parent watch, the orphan exit, supervision, the Reconnect route (refused while a run is active or the machine is armed, not allowlisted), the Stop-Ours match (a launcher edit) and its pin, shutdown BYE, the non-blocking writer with ST coalescing, the nudge listener and the STOP_EPOCH generation bump. | none |
+| **S8** | Link client: non-blocking submit on a non-blocking socket, tickets, **Step-HeadPlcLink in Test-StopRequested and Wait-AxesIdle**, test_supervision's two added names, the wait text that names a head-PLC cause, Update-HeadPlcLink in the tick, staleness by ST age, bounded route waits, Get-HeadBoardProblem → Get-HeadPlcProblem dispatch, contract check, link-down safe state, PLC self-stop safe state, `test_head_plc_waits.ps1`. | none |
+| **S9** | Translator: ConvertTo-HeadPlcRequest, ConvertFrom-HeadFrame (verification only), site branches 1 to 12, scale and window, the count conversion, the ticket DONE rule, masked VALVE_SET and one-shot all-valves, pending Z and valve beliefs, 8-vs-12, R8 masking and parking, dispatch-time BUSY and the abort hold. | none |
+| **S10** | Gantry token: Request-GantryToken for routes, Step-GantryTokenRequest for the executor, `REQ want=Z`. The Zmc-Exec backstop **without CONNECT**. 12 MOVE sites plus init with `.refused` checks. Release-GantryTokenIfSettled. Strict and pending beliefs. The Z-down gate, pending-Z, the model checker (state hashing, a time budget, the door in the alphabet) and the mutation tests. **H:** the bottom-camera centring allowance under plc (§12.5). | H (one sub-item) |
+| **S11** | Arm, reset and datum: Invoke-HeadPlcArm first in Invoke-Arm, before the halts are released (window, HB age, epoch, STOPACK and RESOLVE, ACKRESTART, CLEAR_FAULT, config, ARM, readback), ending with nothing armed when a STOP is served inside it, refusing a FAULT or an unresolved command from the ARM button, keeping the PLC armed when only the gantry half fails, and the Reset route's `$script:armRefusal` check after Invoke-Arm; Invoke-HeadInitPlc after Invoke-HeadInit's rx check; the dialog's answers on the Reset request, checked against ST at use; Invoke-HeadInitPlc, the dialog (restart confirmation, unconfirmed command with its confirmation, auto-raise, tick, parked nozzles), the unticked stop, `head.reset_declared`, the auto-raise DONE bound, whose margin is set here and recorded in §2.5 (§4.2, step 2), the assisted raise (off until T8 sets the margin), the E-stop proxy keyed on the events, `head_needs_reset` narrowed, z-zero-here and z-timing refusals, Get-NozzleWorkGate. `CFG_Z_LIMIT_LO` from the in-memory `$headCfg.z_max_down_mm`, **with no loader change**. It adds Invoke-HeadPlcArm's four guard lines to `test_head_plc_mutation.ps1`. | **H** (§12.15 and §12.17 recorded before S11 merges) |
+| **S12** | Cycle: the fake sidecar on machine_sim's model clock with the count mirror into its lift model, tickets in z and wait_z, the non-blocking gantry token, code-first Resolve-RunRefusal, Test-RunPlanAgainst and Get-RunPlanFacts (8-vs-12, parked, blow), Get-RunPlanHeadProblem dispatched under plc, run fault codes, RUN_FA, Get-RunPlanCodes with fixtures, `CLASSIFIER_VERSION` 19. | none |
+| **S13** | Lamp (server, camera_service, page notice, test-leds.ps1), blow and purge refusals, /console caps, the `/api/machine.head_backend` field, the :5465 and :9863-9866 strings, the `plc` variants of the :3432, :3433 and :3434 Persian stop texts, all Persian strings and the mjs test. | none |
+| **S14** | Valve policy: `hold` wired with the post-ARM readback. `drop` is implemented behind config and refused until the gate records G3. | **H** (G3) |
+| **S15** | Rust console: `smt-link/src/bin/console.rs` refuses `encode_soft_stop_all`'s head half when the backend file says plc, and says so. Optional: a `StopLegs` type in `smt-contract`. | none |
+| **S16** | Bench enablement: hamed adds a `bench_sessions` entry and the PLC address. Decide R7 (P1, P4, the bench-only cap). | **H** |
+| **S17** | The `t13_window` commit, then run T13. A T13 window puts the board on the machine PC's network beside the live ZMC and gantry board. `docs/HEAD-PLC.md` §7 connects nothing of the machine to the board until Part A (R1) is done and G1 to G3 have passed, and the single rule of `head-plc/bench/BENCH-FA.md` connects nothing of the machine, naming the machine computer and the machine network among it, until the gates (G0 to G8) have passed, with no exception; T13 cannot wait for all of them, because G6 needs T13. Rule R4 of `docs/HEAD-PLC.md` §6.1 (also R4 in `head-plc/bench/BENCH-FA.md` §3) puts bench work on a separate laptop, and §1.1 of `docs/HEAD-PLC.md` says to use a separate laptop, not the machine PC, while T13 runs the host stop path on the machine PC. Whether and how those rules admit the T13 link to the machine PC is hamed's reading and is open (§12.9); no T13 window is committed before he records it, and in any case not before Part A is done and G1 to G3 have passed. The mode checks neither. Neither hamed's reading nor Part A has a field in the gate file. G1 to G3 could be checked through the gate file's per-gate fields, but those are recorded as `pass` before the overall verdict only if hamed takes §12.12 (S14's drop already waits on such a record for G3). Whether `plc-t13` should then also require G1 to G3 recorded as `pass` is open under §12.9. | **H** |
+| **S18** | The gate flip to GO, after G0 to G8, with the entry between the markers in SAFETY-RESIDUALS and its hash in the gate file. | **H** |
+
+S0 to S15 need no hardware, and no decision except S10's sub-item, S11's two recorded decisions and S14's drop half.
+
+**What runs end to end in CI.** Under `plc-sim`, everything through S13 runs in CI in two halves, because machine_sim
+runs on a model clock and the mock in real time (§1.4):
+
+- **On the model clock:** the server, the cycle and the gantry token, with **machine_sim's ZMC stand-in behind
+  Zmc-Exec** for the gantry and the Z-down gate, and the **fake sidecar** for the head, mirroring its Z counts into
+  machine_sim's lift model so that machine_sim's monitors see them.
+- **In real time:** the real sidecar against `mock_plc_serve.py`, and the real C# stop leg against the same mock. These
+  assert order, not time.
+
+The model checker (§5.3) drives the real arbiter class and joins the two halves' assumptions. On a dev PC with no
+stand-in, `plc-sim` refuses Z-down. At the bench (`plc-bench`), the server lowers no Z, and Z-down goes through
+`plc_bench.py` (§12.18).
+
+---
+
+## 11. Risks, what stays unproven, and the docs-first entry
+
+### 11.1 Risks
+
+| Risk | Mitigation, or why it stays |
+|---|---|
+| A main-thread stall longer than the lease timeout trips the head mid-pick. | By design: it fails toward a watchdog stop in an uncertified PLC, which is not a safety function (residual 11). Sized from `server.main_gap` data measured between lease points. The stop-serving waits renew the lease (§2.4). |
+| A wait that does not serve the stop (a new one, added later) lets the lease lapse. | The static test that every stop-serving loop reaches Step-HeadPlcLink. A new long wait without Test-StopRequested already breaks the project's stop rule. |
+| The clone serves fewer than 4 connections. | G5. F1 is a decision. |
+| `?VP_SPEED(2)` does not read 0 on a still follower. | UNKNOWN. If it fails at the bench, the Z-down gate refuses for ever (it fails closed). A bench check comes before S16. |
+| Run-on after an abort outlasts the abort hold (§3.4). | Run-on outlasts the hold: the move takes reason 4, a latched stop. T8 and T15 measure it. |
+| Run-on passes the end of an aborted up move. | The assisted raise is off until T8 sets `abort_run_on_max_mm` (§4.4). |
+| The UDP nudge is lost. | The sidecar also bumps its generation on HL1 `STOPPED` and on an observed STOP_EPOCH advance, and the PLC refuses motion under STOP_LATCHED. |
+| The PLC's count is wrong after an E-stop. | Residual 10. The proxy marks every fitted Z. G0(a) and G0(b). |
+| Parked nozzles 5 and 7 are not where the operator declared. | Residual 12. A person's look each Reset. §12.17. |
+| Something other than this server commands the ZMC (ZDevelop, a stray tool). | Not covered. The backstop is in this server only. Residual. |
+| The vendor board's X/Y pulse wiring is still connected (two line drivers). | Out of software scope (`docs/HARDWARE-FINDINGS.md` §12.1). Under `plc`, gantry-board init is refused while the ZMC is connected. |
+| The Rust console's 106r goes to a burned board. | S15, plus a residual until then. |
+| The upper lamp is dark under plc. | Recorded. Affects vision. G3 and hamed. |
+| The parity of the C# and Python verdicts drifts. | Hash-pinned vectors with a named regeneration script. |
+| A SEQ that a previous sidecar left written but not consumed is taken at the PLC's next scan, before the PLC arm sequence can stop the PLC, and may have run (§2.3, §4.2 step 5). | Open: how the sidecar clears it and what outcome it reports, to be recorded before S11 merges. Until then the sidecar keeps refusing and the PLC arm sequence refuses with `head_plc_unresolved_command`. Reset does not clear it, so that refusal's "press Reset" does not resolve this case. |
+| The other team changes `PlcLink.send_stop()`, `resolve_stale()` or `open()`. | `HeadLink`'s overrides are pinned by a test against the real `resolve_stale()`, and by a test that no D140 write precedes the contract check (mock with `wrong_layout`). Each fails on a change. |
+
+### 11.2 What stays unproven until T13, T18 and the G-gates
+
+- **T13:** that the gantry-board and ZMC stop frames leave the PC with no added delay when the PLC is unreachable or in
+  STOP, and the absolute Fire → send time on PS 5.1 x86.
+- **T18** (the full best-estimate program, the last bench card before host integration): that module B behaves as the
+  mock does (reason 4, run-on, the 7.2 window), and that the CAPS ceilings are right.
+- **T8:** the run-on after an abort, which sets `abort_run_on_max_mm` and enables the assisted raise.
+- **T15-14, R8:** whether nozzles 5 and 7 can move at all.
+- **T17:** retention, which decides R7 and P2/P3.
+- **G0:** E-stop reach and Z fall (and so residual 10).
+- **G1:** the burn cause found, or every old-chain part in the head path (the old drivers, wiring and supply, the new
+  SAMSR motors, their cables and connectors) treated as untrusted and replaced (`docs/HEAD-PLC.md` §1.2).
+- **G2:** header voltage and pinout.
+- **G3:** valve state on stop (hold or drop), the lamp, and the target state.
+- **G4:** concurrent axes and exact counts. Until G4, "Z at 0 by PLC count" has no measured meaning.
+- **G5:** 3 host connections plus GX Works2.
+- **G6:** the ack, heartbeat and watchdog ladder; decision A implemented as here; the stop path shown not to block (T13).
+- **G7:** docs-first, and the stop and E-stop arrangement decided. Its software half is §12.16; its hardware half
+  (`docs/HEAD-PLC.md` §3.7) stays open, and §12.16 alone does not meet this clause.
+- **G8:** first-motion conditions.
+
+### 11.3 Outline of the docs-first SAFETY-RESIDUALS entry (step S0)
+
+`## 2026-11-02 (design, software only, nothing fitted) — head backend selection and head-PLC host integration: the design is recorded before its code, a software stop reports an outcome per controller, and fitting stays NO-GO`
+
+- **What changes.** Software design only. No hardware change. Fitting stays NO-GO (G0 to G8).
+- **The new stop model.** Three legs, an outcome per leg, and the `acknowledged` count.
+  - This closes "nothing models a stop accepted by two of three controllers" **in code**, once steps S4 and S6 land: at
+    most 1 of 3 on vendor and 2 of 3 on plc.
+  - It does not close it physically. An acknowledgement is a latch read back (the PLC leg) or a return code of 0 (the
+    ZMC leg), not a measurement that anything stopped.
+- **The new interlocks** (gantry token, Z-down gate, strict and pending beliefs): interlocks in software and in an
+  uncertified PLC. **Not a safety function.**
+- **Deliberate differences from vendor behaviour under plc**, each named:
+  - unknown Z is believed down;
+  - a Z with a queued or in-flight move is believed at the deeper of its old and target heights;
+  - the height is recorded at DONE with COUNT_VALID;
+  - Reset uses SET_COUNT by operator declaration, because HOME is reserved, and **no home sensor confirms the top**
+    (§12.15: hamed's decision, still open. The entry describes the recommended option and records no choice; his
+    choice goes in a new entry before S11 merges);
+  - nozzles 5 and 7 are parked, on a person's look (§12.17);
+  - blow, purge, z-zero-here, z-timing and the upper lamp are not available;
+  - the stop core's Y2 relink is not under the gantry token.
+- **Deviations from `docs/HEAD-PLC.md`, amended in the same step:** §4.6 (no translator behind Send-Head-Udp; the door
+  shares #3; the ICMP gate becomes Get-HeadPlcProblem, Invoke-HeadInitPlc instead of synthesised reports, HL1
+  `RESTART`, the tests list narrowed), §4.7 (connections), §4.4 and rule H3 (the leased heartbeat, §7.1), H12 (two
+  deviations: the parent-death STOP_REQ on #2, and `Fire()`'s single first write with the keeper's second write only
+  if needed), H15 (the stop generation moves on a loopback nudge, so the window is wider than the microseconds H15
+  states, §6.3; noted under H12), §4.8 (its closing sentence superseded by the §10.5 amendment), §9.2 (its host-integration bullet marked
+  superseded, pointing to the §10.5 amendment), §10.5 (the software may be written and
+  tested now, the machine after the gate, except the stop-only `plc-t13` mode). `head-plc/INTERFACE.md` §4.8 gets
+  one-line notes under H3 and H12.
+- **`gantry.zmc_lost_stops = false` under plc:** the head stays armed, and every Z is suspect (§4.5).
+- **Residuals restated, not softened:** 1 to 13 and the carried open items, as in this document's opening block,
+  including the PLC-specific ones.
+- **Owner decisions referenced:** A (2026-11-02 12:10:25 UTC).
+- **Open decisions** listed with §12's recommendations, including the software half of the stop and E-stop
+  arrangement (§12.16). SAFETY-RESIDUALS :5343 and :5411 list the arrangement as open; its hardware half (outstanding
+  decision 2 of the 2026-11-01 entry, `docs/HEAD-PLC.md` §3.7) stays open and is not decided by §12.16.
+- **The gate markers** `head-plc-gate:begin` / `head-plc-gate:end`: placed around the future GO
+  entry's body, which stays empty until S18.
+
+---
+
+## 12. Open decisions for hamed (each with a recommended option)
+
+1. **Vacuum on stop: hold or drop.** Recommend **hold** (the current behaviour) until G3 defines the target state.
+   Drop is built and refused behind the gate.
+2. **R7 and the heartbeat.** Recommend **P1 + P4 + a 30-minute session cap in `plc-bench` only**, and **P2** (move
+   HOST_HB to a range proven volatile) after T17. Do not run the heartbeat until P4 is recorded. The cap never applies
+   in production.
+3. **The PLC address.** Recommend a **dedicated /24**: never the ZMC (192.168.0.0/24), gantry (192.168.1.0/24) or head
+   (192.168.2.0/24) subnet, and never 192.168.2.116. hamed sets it at the bench under R8, in GX Works2 on a direct
+   cable. The `plc-bench` and `plc-t13` modes already refuse a `plc.host` inside those three /24s (§1.4), so choosing
+   one of them needs a design change recorded docs-first, not only this decision.
+4. **The lease and watchdog numbers.** Recommend keeping 1500 ms (lease) and 500 ms (bench watchdog) **until** two weeks
+   of `server.main_gap` rows, measured between lease points, exist. Then set the lease to max(p99.9 gap × 3, 500 ms) and
+   the watchdog to at least the lease plus 200 ms.
+5. **The bottom-camera centring allowance under plc.** Under strict top, a nozzle lowered to focus height (:11824)
+   blocks all gantry moves, including the centring move (`travel_jog_mm` 2 mm, :6365). Recommend **no allowance**: raise,
+   move and lower again. Allowing a 2 mm move with one nozzle down is a **weakening**, so it is his.
+6. **`z_top_tolerance > 0`.** Recommend **0** (exact count 0). Any tolerance is a weakening.
+7. **Writing STOP_REQ on a mismatched layout.** Recommend **write, with the verdict capped at SENT NOT CONFIRMED**. A
+   stop to the wrong layout is less harmful than no stop to a PLC that may be driving axes. The alternative is not to
+   write.
+8. **The E-stop input.** Recommend mapping the E-stop state to a ZMC input (24 are unread), so a press is recorded and
+   counts are marked suspect exactly rather than by proxy. This is a hardware and wiring decision that G0 as worded does
+   not contain: G0(a) only measures what the E-stop removes on the head and decides no rewiring. It needs its own
+   docs-first entry in `docs/SAFETY-RESIDUALS.md` before any wire is changed.
+9. **The T13 window and the T13-04 limit.** Recommend a 120-minute window, the operator named, and the limit for "stop
+   frames leave the PC" set from the vendor-path measurement taken in the same window.
+   - Open, with no recommendation: how `docs/HEAD-PLC.md` §7, rule R4 of `docs/HEAD-PLC.md` §6.1 ("Bench work on a
+     separate laptop", repeated as R4 in `head-plc/bench/BENCH-FA.md` §3), the verdict in `docs/HEAD-PLC.md` §1.1 for
+     bench evaluation of the board alone ("Use a separate laptop, not the machine PC") and the single rule of
+     `head-plc/bench/BENCH-FA.md` ("nothing of the machine connected", which names the machine computer and the
+     machine network) read for the T13 link to the machine PC. No T13 window is committed before hamed records his
+     reading, and in any case not before Part A is done and G1 to G3 have passed. Also open: whether `plc-t13` should
+     then also require G1 to G3 recorded as `pass` in the gate file, which it can check only once per-gate records
+     exist (§12.12, §1.4).
+10. **A windows-latest PS 5.1 CI job.** Recommend **yes**, for a subset. It is the only way to compile the C# with PS
+    5.1's own csc and run the tests under PS 5.1, which catches the C# 6 and PS 7-only constructs the static guards of
+    §9.3 do not list, before they reach the machine.
+11. **Y4/Y6 (T15-14).** Recommend keeping nozzles 5 and 7 refused until T15-14 resolves the COM2 collision. R8 stays as
+    written.
+12. **The gate flip.** Recommend flipping only per gate, with evidence links in HEAD-PLC-GATE.json, and the overall
+    verdict only when G0 to G8 are all `pass`.
+13. **F1, an interleaved heartbeat on #1 for a 2-channel clone at the bench.** Recommend **no**. If G5 shows fewer than
+    3 connections, stop and decide then. F1 weakens H3, because a stalled queue would also stall the heartbeat.
+14. **The upper lamp under plc.** Recommend accepting a dark upper lamp until G3, rather than wiring a spare PLC output
+    outside the contract.
+15. **Z home confirmation: sensor or declaration.** The vendor head reset confirms each nozzle by its home-sensor report
+    (z1..zN) and marks the rest `z_unhomed` (:1937 onward). Under `plc`, a nozzle becomes `z_homed` only by
+    `MOVE_ABS 0` to a commanded count, or by the operator's tick followed by `SET_COUNT 0`. Removing a sensor check
+    needs his explicit decision.
+    - **Option A (recommended until G0 and the T-cards):** declaration, as designed, labelled "declared at top by
+      operator", with residual 13.
+    - **Option B:** confirmation by `Z_HOME_RAW` (D123) once G0 or a T-card measures its polarity per axis. Then
+      `z_homed` additionally requires the home bit, and a disagreement refuses the token.
+    - Whichever he chooses is recorded in a new `docs/SAFETY-RESIDUALS.md` entry, dated when he chooses, before S11
+      merges. The S0 entry lists it as open and is not edited.
+16. **The stop and E-stop arrangement for the head** (open in `docs/SAFETY-RESIDUALS.md` :5343 and :5411, and part of
+    G7). This item is its **software half only**: this design implements one software arrangement, and it is his to
+    accept. The hardware half (outstanding decision 2 of the 2026-11-01 entry: the E-stop contact in series with a
+    contactor on the head driver supply, `docs/HEAD-PLC.md` §3.7) stays open and is not decided by this item, and G7's
+    second clause is not met by this item alone. **Recommended:**
+    - The PLC leg goes first in both stop orders. It is a non-blocking write on the server's pre-opened #3.
+    - The door and the main thread share #3 through `Fire()`. `Fire()` runs before the door's lock, sends the nudge
+      before the stop bytes, and coalesces a contended send.
+    - On parent death the sidecar writes STOP_REQ once on #2, as an extra beside watchdog starvation. #2 is idle once
+      the parent is dead, while #1 may be mid-transaction (a deviation from H12, §7.3).
+    - `Fire()` writes STOP_REQ once, and the keeper sends the second write only if needed, after reading the reply (the
+      condition is pinned in S5), where H12 writes twice before any read (a second deviation from H12, §2.1).
+    - `Fire()` sends the nudge before the stop bytes. That is send order only, so H15 is not met: until the sidecar has
+      read a stop signal (the nudge or, if the nudge is lost, the HL1 `STOPPED` line or an observed STOP_EPOCH
+      advance), and for any write it has already started, a command issued before the stop can still reach the PLC
+      after it, over a window wider than the microseconds H15 states (a departure from H15, §6.3).
+    - Active watchdog starvation is the backstop for a host that stalls, and for one that dies it is the primary
+      stop, with the parent-death write as an extra (§7.3); it does not cover a host that keeps renewing the lease
+      while misbehaving, and it is unproven until G6 (residual 11).
+    - The vacuum on a stop is decision 1 (§12.1), which this item does not decide.
+    - The E-stop stays the only stop known to reach all three controllers. What it removes on the head today is
+      for G0(a) to measure, and nobody has measured it yet; G0(a) decides no rewiring. Whether it should also cut the
+      head driver supply is the hardware half above, which this item does not decide. Mapping its state to a ZMC input
+      is decision 8 (§12.8).
+    - **Alternatives:** a separate door session on a fourth connection, as `docs/HEAD-PLC.md` §4.6 has it (it costs G5's
+      GX Works2 slot); or no parent-death write (the watchdog alone); or `Fire()` writing STOP_REQ twice before any read,
+      as H12 has it (§2.1).
+    - **Not an alternative to this item, and not decided by it:** the hardware half, the E-stop contact in series with
+      the coil of a contactor that cuts the head driver supply (`docs/HEAD-PLC.md` §3.7). It is hardware, needs a
+      qualified electrical review and its own entry first, and stays open whichever software arrangement is chosen.
+    - **Open, with no recommendation:** whether a loss of #3 while armed should enter a safe state, as a loss of #1
+      does (§2.8).
+17. **R8 nozzles 5 and 7 under plc.** With `nozzle_count` 8, no move allowed on axes 4 and 6 (R8) and no SET_COUNT on
+    them (this design's choice), they could never be `z_homed`, and the gantry token would never be granted.
+    - **Option A (recommended):** parked. No motion, no SET_COUNT and no place in a plan. They are excluded from the
+      token's `z_homed` set only while a host-side "at top" declaration from the current Reset is in force.
+    - **Option B:** allow `SET_COUNT` on axes 4 and 6, so that they can join the token set with their moves still
+      refused until T15-14. R8 does not stand in its way, because SET_COUNT writes only the module A mailbox and no
+      channel word (`docs/HEAD-PLC.md` §11.5 and the 2026-11-02 review entry in `docs/SAFETY-RESIDUALS.md`).
+    - Physically locking nozzles 5 and 7 up, or removing them, makes A's declaration a formality.
+18. **Z-down at the bench.** Recommend that **the server lowers no Z in `plc-bench`** (the existing
+    `z_down_no_gantry_state` refusal holds, because no ZMC exists), and that bench Z-down goes through `plc_bench.py`.
+    The alternative is a named, docs-first "no gantry exists" rule for `plc-bench`, guaranteed by the evidence latch. It
+    would let the server lower a Z with no gantry check, which is a weakening, so it is his.
+19. **`gantry.zmc_lost_stops` under plc.** Recommend **true** (the default), so a ZMC loss stops the head too. With
+    `false`, the head stays armed while the ZMC is gone (§4.5).
+20. **`/api/head/z-zero-here` under plc.** Recommend **refused**, with a pointer to the Reset tick (§4.7). The
+    alternative routes it to `SET_COUNT 0` when armed, with a `head.reset_declared` row. That is a second declaration
+    path outside Reset, so it is his.
+21. **Bounded waits that hold a caller.** Owner decision A's entry says that the caller is never held for the PLC's
+    round trip. In this design that holds for the cycle executor and the stop core. A manual route waits for its ticket
+    through `Wait-HeadPlcTicket`, bounded at 1500 ms and serving the stop on every iteration (§2.4), and the PLC arm
+    sequence waits, bounded and serving the stop, for its tickets (§4.2); the raise and declare sequence that the
+    homing and z-home routes run (Invoke-HeadInitPlc) waits for its tickets the same way, bounded (§4.2) and serving the stop. Those
+    callers are therefore held up to their bounds.
+    - **Recommended:** keep them as designed.
+    - **Alternative:** a route answers `queued` at once, and the page follows the ticket.
+    - Either way it is his to accept or refuse; decision A itself is not re-asked.
+
+---
+
+## Appendix A. Anchors re-verified, and where the design departs from a reviewer's wording
+
+Every finding of the review of the chosen design (§0.5) was verified against the worktree at `2ce7b0b`. Evidence that
+supports the fixes:
+
+- Test-StopRequested (:7963) and the Wait-* loops never call the tick, and the tick runs only from the main loop
+  (:11930).
+- INTERFACE §5.2 says CLEAR_FAULT and ARM are refused with HOST_SILENT, and that the watchdog runs in every state.
+- The Reset route calls Invoke-Arm before the head init (:10396-10404, then :10476), and Enable-Drives → Lock-Gantry →
+  CONNECT (:2517, :2553).
+- The door preamble (:8717-8729) defines no `headBackend`, and the door's head frames are unconditional (:8795-8809).
+- `Move-NozzleZ` refuses on `head_needs_reset` (:6585).
+- The loader comment at :3167-3169, the first Try-ConnectZmc at :718, and the `$readOnly` allowlist (:9632).
+- Stop-Ours's `*$root*` test (`Launch-SMT-Studio.ps1:361`).
+- `python3 -I` 3.13 reproduced both the import failure and the `-m unittest <path>` failure.
+
+The second pass over the fixes (§0.5) re-checked each one against the code at `2ce7b0b`. What it checked, beyond the
+list above:
+
+- Try-ConnectZmc is called at :718, :9287, :9421 and :9530 (Invoke-Supervision's direct call), four sites in all.
+- `scripts/test_supervision.ps1:421-430` checks each name in `$homingFns` by text (Get-TopText), not transitively.
+- `Add-SentinelFrame` (:8755-8760) is the only place that counts a door frame, and Invoke-SoftwareStop (:7722-7725) files
+  every entry whose `ok` is not `$false` as sent.
+- Invoke-Arm releases the halts and sets `armed` at :2700-2703, and keeps the head armed when only its gantry half fails
+  (:2713-2716).
+- Invoke-HeadInit's rx check (:1941-1942) precedes its first `Send-Head-Udp`, which test_board_reports (13) pins.
+- `PlcLink.__init__` takes `autostart_threads` and `external_heartbeat`. `send_command` checks the stop generation as
+  "the last look before the first byte" and leaves the overtaking write to the PLC's STOP_LATCHED refusal.
+  `_stale_reason` makes any command issued before a stop stale.
+- `scripts/sim/machine_sim.ps1:968` replaces Send-Head-Udp, and its clock is its own Get-MonoMs.
+- `index.html:3432-3434` name "برد هد" in three ZMC-loss stop texts.
+
+Five fixes were applied in a form that differs from a reviewer's wording, without weakening them:
+
+- **The ARM button under `plc`.** The ARM button under `plc` does not simply refuse unless the PLC is armed. Invoke-Arm **runs** the PLC
+  arm sequence (§4.2) itself, first in its body, and it refuses with "press Reset" when that sequence needs an operator
+  act (a restart to confirm, a stale command to resolve, **a latched FAULT to clear**) or fails. It still never prints
+  "head live" unless ST shows the PLC armed. The reason: the watchdog trip after every disarmed period is the PLC's
+  designed rest state, and requiring a full Reset, with its homing sweep, to leave it would cut against the owner's
+  one-button preference with no added hazard guarded. A FAULT is different: under reset≠fault-clear it is cleared
+  only by the Reset, whose dialog shows it. That part follows the reviewer's wording exactly.
+- **Where the PLC branches sit.** "Invoke-HeadInitPlc before the sweep in a plc-only branch" is realised as two halves in the pinned
+  vendor order: the PLC arm sequence inside Invoke-Arm, and the raise and declare sequence inside Invoke-HeadInit's
+  early branch. No new branch sits between the rx check and Invoke-Arm, so `test_board_reports.ps1` (13) holds
+  unchanged.
+- **The token mechanism.** Both offered mechanisms are used: `TOK want=G` polled by the executor, and `REQ want=Z` granted
+  atomically on receipt.
+- **The resolve_stale variant.** The "resolve_stale variant" is a `PlcLink` subclass in the sidecar that overrides
+  `send_stop()` to report the STOPACK verdict. plc_link's own `resolve_stale()` then runs unchanged, because
+  `head-plc/` belongs to another team.
+- **What the gate hash covers.** The hash covers the body between two markers (begin and end), not a single marker line, so the
+  test can recompute it from the document itself.

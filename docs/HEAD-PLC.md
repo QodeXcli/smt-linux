@@ -1029,7 +1029,7 @@ stands:
 10. *(Added 2026-11-02, design.)* **Open decisions of the host design.** `docs/HEAD-BACKEND.md` §12 lists
     twenty-one decisions for hamed, each with a recommended option, and records none of them as taken (the
     2026-11-02 design entry). Items 15 to 21 are summarised here:
-    - 15, Z home confirmation, sensor or declaration: recommended, until G0 and the T-cards, the operator's declaration ("declared at top by operator") instead of a home-sensor report.
+    - 15, Z home confirmation, sensor or declaration: recommended, until G0 and the T-cards, the operator's declaration ("declared at top by operator") instead of a home-sensor report. **Decided 2026-11-03: option A, the declaration** (`docs/SAFETY-RESIDUALS.md`, entry of that date); option B was not chosen.
     - 16, the stop and E-stop arrangement for the head, software half only: recommended, the arrangement the design implements (§12.16 there; 4.5 to 4.7 here); the hardware half (3.7) stays open, and accepting 16 alone does not meet G7's second clause.
     - 17, nozzles 5 and 7, whose Z moves rule R8 refuses: recommended, parked (no motion, no SET_COUNT by the design's choice, no place in a plan).
     - 18, Z-down at the bench: recommended, the server lowers no Z in `plc-bench`, and a bench Z-down goes through `plc_bench.py`.

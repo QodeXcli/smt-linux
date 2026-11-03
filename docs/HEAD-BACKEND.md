@@ -349,6 +349,8 @@ if (Test-Path $hbFile) {
 
 **Status, 2026-11-03 (step S3).** Written: `Resolve-HeadBackend` in `headplc.ps1` (dot-sourced beside `cycle.ps1`), the resolution block straight after `$stateFile`, and the refusal as the first statement of `Try-ConnectZmc`. The resolver takes its text as a parameter as well as a path, so its checks run without a file. Resolution runs at the top level before the first `Try-ConnectZmc` call. Not written in S3: the `head_backend` blocks of `/api/status` and `/api/machine`, the startup console line and the page (S3 row and S13).
 
+**Status, 2026-11-03 (step S3b).** Written: the `head_backend` block of `/api/status`, with one field, `backend`, from `Get-HeadBackendStatus` in `headplc.ps1`, and the page's header chip that reads it (plain labels; §1.6). Not written: the `head_backend` block of `/api/machine` (S13) and the startup console line.
+
 ### 1.3 No auto-switch
 
 - A PLC that is unreachable, mismatched or faulted **never** falls back to `vendor-udp`.
@@ -420,6 +422,8 @@ sidecar's link worker and the stop leg on #3), not as a translator behind that n
 
 **Status, 2026-11-03 (step S3).** Written: the gate validation with the recomputed GO hash, the mode rules in `Resolve-HeadBackend`, the T13 window check, and the latch on the end of a T13 window (`head_backend_t13_expired`). The latch runs on every tick through `Invoke-HeadEvidenceCheck`, called from `Update-BoardReports`. `plc-machine` resolves to `refused` in every case in S3. The two cause names are not yet registered in `journal_store.py`; see `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S3).
 
+**Status, 2026-11-03 (step S3b).** Registered: `head_backend_evidence` and `head_backend_t13_expired` in `journal_store.py` `CAUSES` (kind `safe_state`, severity `stop`), with their `SAFE_STATE_RULES` entries, under `CLASSIFIER_VERSION` 19. Not registered, and not emitted in S3b: the `head.backend` row that the T13 expiry is to write. The expiry's `safe_state` row carries its cause and the window's end in its reason (`docs/SAFETY-RESIDUALS.md`, step S3b, open item 1).
+
 ### 1.5 Machine evidence
 
 Each item below is evidence that the machine is present:
@@ -443,6 +447,8 @@ latches `refused`. A journal row records which evidence it was. The cause is add
 
 **Status, 2026-11-03 (step S3).** Written: the three evidence items as `Test-HeadMachineEvidence`, a pure function over the values it is given; the NIC flag, set only by the C# handler of `SmtHeadPlc.V1.NetWatch`; `$script:zmcSimulated`, set in `scripts/sim/machine_sim.ps1` and in no other file; and the latch in `plc-sim` and `plc-bench` through `Invoke-HeadEvidenceCheck`. Not written: the journal row that names the evidence, because the kind `head.backend` is not registered yet.
 
+**Status, 2026-11-03 (step S3b).** The latch's `safe_state` row now classifies under its cause (`head_backend_evidence`), and its reason names the evidence, for example `machine evidence under plc-sim: ZMC connected`. The separate `head.backend` row is still not written, because that kind is not emitted in S3b.
+
 ### 1.6 What the operator does and sees
 
 - **The operator does nothing day to day.** hamed edits `head-backend.json` and restarts. The operator never switches
@@ -461,6 +467,8 @@ latches `refused`. A journal row records which evidence it was. The cause is add
 - In `refused`, the Arm button shows `انتخاب پشتیبان هد رد شد؛ مسلح‌سازی ممکن نیست: <why>`.
 - Startup prints one console line. A journal row of kind `head.backend` (new in EVENT_KINDS, `journal_store.py:304`)
   records the backend, mode, host and gate hash.
+
+**Status, 2026-11-03 (step S3b): superseded in part for S3b.** The header chip is written with plain labels, as the step brief requires: `Head:` followed by the backend name from `/api/status.head_backend.backend`, and `unknown` before the first status arrives. It carries no reason, no window, no colour and no Persian text. The table above is the target for S13 and is not met in S3b. The startup console line is not written in S3b, and no `head.backend` row is written at startup.
 
 ---
 
@@ -2027,6 +2035,8 @@ New CAUSES (:419): `head_backend_evidence`, `head_backend_t13_expired`, `head_pl
 
 The `safe_state` row gains `data.legs`. Journal depth 6 is sufficient. `CLASSIFIER_VERSION` goes to 19 (§8.1).
 
+**Status, 2026-11-03 (step S3b).** `CLASSIFIER_VERSION` is 19 from step S3b, with the rule for `head_backend_refused` and the causes `head_backend_evidence` and `head_backend_t13_expired` (`docs/SAFETY-RESIDUALS.md`, step S3b). Step S12's own bump, which §10 gives as 19, becomes 20 when S12 adds its rules. The `head.backend` kind is not registered in S3b.
+
 ---
 
 ## 9. Tests
@@ -2080,6 +2090,8 @@ The `safe_state` row gains `data.legs`. Journal depth 6 is sufficient. `CLASSIFI
 
 **Status, 2026-11-03 (step S3).** The third replay mode (with `headplc.ps1` loaded) is not added yet. `scripts/test_vendor_udp_golden.ps1` keeps its two modes, and the golden file is still not committed.
 
+**Status, 2026-11-03 (step S3b).** The third replay is written as the step brief states it: `headplc.ps1` is loaded at script scope, and `$script:headBackend` is set to `plc-sim` and then to `refused`. Under each, the server's own `Send-Head-Udp` guard runs, and no head frame may be recorded. The replay with `headplc.ps1` loaded and the backend `vendor-udp` is not added in S3b. The golden file is still not committed.
+
 ### 9.3 New PS tests (all `scripts/test_*.ps1`, discovered by run_ps_tests.ps1:82-83)
 
 A row describes the test as it stands after S18. Each step adds the assertions for the code it lands, as §10 says.
@@ -2103,6 +2115,8 @@ A row describes the test as it stands after S18. Each step adds the assertions f
 | `test_head_plc_machine.ps1` | **Windows, PS 5.1, real hardware only**: skipped when `$PSVersionTable.PSEdition -eq 'Core'` or there is no gate. Absolute bounds: Fire → socket send ≤ 10 ms; the keeper's coalesced write ≤ 5 ms; stop frames leave the PC within the T13 limit; the Windows parent watch. |
 
 **Status, 2026-11-03 (step S3).** Written: the S3 extensions of `scripts/test_head_backend_resolve.ps1` (the modes, the T13 window, the refused /24s, the evidence rules, the NIC flag's handler, the `zmcSimulated` rule, the count of `Try-ConnectZmc` call sites, and the static token guard over `headplc.ps1`, `webui-server.ps1` and `cycle.ps1`), `scripts/test_head_plc_translate.ps1` (the Send-Head-Udp guard only) and `scripts/test_head_backend_isolation.ps1` (a static scan only). Not written: `test_head_plc_door.ps1`, the isolation test as this row states it, and the rest of the translate test. Recorded in `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S3).
+
+**Status, 2026-11-03 (step S3b).** Written: `scripts/test_head_plc_door.ps1`, the part of its row that S3 can meet: under `plc-sim` and `refused` the head board gets no datagram, the gantry frames arrive in order, the frame count excludes the head frames, and the one head entry is not applicable, never sent; the static filing in `Invoke-SoftwareStop` is checked too. The Fire and nudge checks wait for S5 and S6. The chip's static checks are in `scripts/test_head_backend_resolve.ps1`. Recorded in `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S3b).
 
 **Python tests, run in the ps-tests job through `scripts/test_head_plc_python.ps1`.**
 
@@ -2227,6 +2241,8 @@ a step that needs hamed.
 S0 to S15 need no hardware, and no decision except S10's sub-item, S11's two recorded decisions and S14's drop half.
 
 **Status, 2026-11-03 (step S3).** S3 is partly done. What the entry `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S3) records as done is in the tree, and the rest of that entry's list of open items is not. The open items include the header chip and the `head_backend` status blocks, the golden's third replay mode, `test_head_plc_door.ps1`, the journal kind and its two causes, the PLC refusal at each site beyond `Submit-HeadPlcOp`, and the static isolation scan's full form. S4 has not started.
+
+**Status, 2026-11-03 (step S3b).** Closed by S3b: the header chip with plain labels and its `/api/status.head_backend` block; the golden's third replay (`plc-sim` and `refused`); `test_head_plc_door.ps1`, its S3 part; the three journal causes and `CLASSIFIER_VERSION` 19. Still open, with the step that owns each: the `head.backend` kind and its rows (no step yet), `/api/machine.head_backend` and the Persian labels (S13), the PLC refusal at each call site (S9), the Reset route's check on `$script:armRefusal` (S11), the runtime form of the isolation test (no step names it yet; the static scan remains), and the golden file (bootstrapped from a CI log). Recorded in `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S3b).
 
 **What runs end to end in CI.** Under `plc-sim`, everything through S13 runs in CI in two halves, because machine_sim
 runs on a model clock and the mock in real time (§1.4):

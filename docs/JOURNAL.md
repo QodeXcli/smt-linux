@@ -2848,6 +2848,15 @@ step S1). The standing residuals are unchanged.
 - **No version bump.** The kind adds no rule and no cause, and the store registers every kind at each start, so a database
   stored under 18 needs no re-classification and no stored row of the kind can predate it.
 
+### Where the head-backend design was silent (step S3b)
+
+Step S3b of `docs/HEAD-BACKEND.md` finishes the journal items that step S3 left open: three causes and their rules. `CLASSIFIER_VERSION` goes from 18 to 19, because the three causes add rules to `REFUSAL_RULES` and `SAFE_STATE_RULES`, and `docs/HEAD-BACKEND.md` §8.4 gives 19 to the head backend's refusal rules (`docs/SAFETY-RESIDUALS.md`, 2026-11-03, step S3b). The standing residuals are unchanged. Nothing here is a safety function.
+
+- **The causes and their kinds.** `head_backend_evidence` and `head_backend_t13_expired` are `safe_state` causes at severity `stop`: the server enters the safe state on either, and the latch that calls it is a proxy for the machine's presence (`docs/HEAD-BACKEND.md` §1.5). `head_backend_refused` is a `refusal` at severity `warning`, for the text `head_backend_refused: ...` that `Get-HeadArmRefusal` makes. Its rule stands before `arm_not_taken`, because an arm refusal may carry the text after "Arm did not take.".
+- **Which texts the rules read.** The two safe-state causes arrive as `data.cause`, which the classifier reads first, so their reason texts matter only for a row written without it. Their rules are `^machine evidence under plc-(sim|bench):` and `^the T13 window has ended`. The store's own equality test needs one rule per safe-state cause.
+- **The head.backend kind is not registered.** No row of that kind is written in S3b, so no kind is added. The T13 expiry row and the startup row that `docs/HEAD-BACKEND.md` §1.4 and §1.6 name are later steps' work.
+- **Stored rows.** Nothing is fitted, so no production database should hold these causes. A development database written by a `plc-sim` server may hold the two safe-state rows under cause `other`; a database stored under 18 is re-classified at its next start, and the rows take the new causes.
+
 ## Not yet run on the machine PC
 
 Everything above is tested on Linux. These Windows behaviours are not, and need a run on the

@@ -5752,3 +5752,55 @@ Residuals 9 to 13 of `docs/HEAD-BACKEND.md` are not touched, and none is closed 
 **Not run, not fitted.** Nothing was run against any machine, and nothing was fitted. No PowerShell is installed where this was written, so every .ps1 this step adds or changes is checked by reading only. `scripts/test_head_backend_resolve.ps1`, `scripts/test_head_plc_translate.ps1` and `scripts/test_head_backend_isolation.ps1` are not claimed to pass. They run in CI (pwsh 7) and on the machine PC under Windows PowerShell 5.1 through `scripts/run_ps_tests.ps1`. The Python tests of `head-plc/host` were run, and their result is reported with the step.
 
 **Written with this entry (same branch, same day), in this order.** This entry; then `docs/HEAD-BACKEND.md`, which gets one status note at the end of §1.2, §1.4, §1.5, §3.1, §9.2 and §9.3 and one after the paragraph below the §10 table. No existing statement is reworded or deleted, and no `⚠` line is touched. `docs/HEAD-PLC.md`, `head-plc/INTERFACE.md` and `docs/JOURNAL.md` are unchanged, because S3 changes no PLC contract, no ladder and no journal kind. The first commit of the step holds this entry and the design document. The second holds the code and the tests.
+
+## 2026-11-03 (software, nothing fitted) - step S3b: the header chip, the golden's third replay, the door test and the journal causes
+
+**What this is.** Step S3b of `docs/HEAD-BACKEND.md`. It finishes the open items of step S3 that the step brief gives it, and it records which items of the S3 entry above stay open. Nothing here sends a datagram to any machine address, writes to a PLC, commands motion or powers anything. The step adds:
+
+- **The header chip, with plain labels** (`docs/HEAD-BACKEND.md` §1.6, §9.3). `/api/status` carries `head_backend`, a block with one field, `backend`: the name the resolver gave (`vendor-udp`, `plc-sim`, `plc-bench`, `plc-t13` or `refused`). The page's header shows `Head:` and that name, or `unknown` until the first status arrives. It shows nothing else: no reason, no window, no colour. The richer labels of §1.6 are not written in this step.
+- **`Get-HeadBackendStatus`** in `headplc.ps1`, which returns that one field. The `/api/status` call is guarded by `${function:}` and try/catch, and a failure reports `refused`.
+- **The journal causes.** `journal_store.py` `CAUSES` registers `head_backend_evidence` and `head_backend_t13_expired` (kind `safe_state`, severity `stop`) and `head_backend_refused` (kind `refusal`, severity `warning`), with the rules that name their texts. `CLASSIFIER_VERSION` goes from 18 to 19, which `docs/HEAD-BACKEND.md` §8.4 gives for the head backend's refusal rules. A database stored under 18 is re-classified at its next start, because `safe_state` and `refusal` are in `RECLASSIFIED_KINDS`. The pin in `scripts/test_journal_store.py` moves with it, with its reason beside it.
+- **The golden's third replay** (`docs/HEAD-BACKEND.md` §9.2). `scripts/test_vendor_udp_golden.ps1` loads `headplc.ps1` at script scope and replays the vendor scenarios with `$script:headBackend` set to `plc-sim`, then to `refused`. Its head stand-in calls the server's own `Send-Head-Udp` for those two replays, so the guard itself is what runs. No head frame may be recorded under either. The two existing replays are unchanged. The golden file is still **not** committed.
+- **`scripts/test_head_plc_door.ps1`** (`docs/HEAD-BACKEND.md` §9.3, the part of its row that step S3 can meet). The second stop door's functions run in process against loopback boards. Under `plc-sim` and under `refused` the head board receives no datagram; the gantry board receives the feeder cancels, `101n`, `102n` and `106r` in that order; the door's frame count excludes the head frames; and the one head entry is recorded as not applicable, never as sent. A control run under `vendor-udp` shows the two head frames the door sends in that backend. The static part checks that `Invoke-SoftwareStop` files a not-applicable entry under `frames_not_applicable` and in neither `frames_sent` nor `frames_not_sent`. ⚠ The checks that the nudge datagram precedes the STOP_REQ bytes and that Fire runs before `$s.lock` belong to steps S5 and S6, which decision 16 governs. They are not in this file and are not claimed.
+- **Checked, unchanged.** `.gitignore` carries `/head-backend.json`, and `head-backend.example.json` is at the repo root and parses as JSON (both added in S3).
+
+**What it does not change.**
+
+- `vendor-udp` stays the default. Its frames and their order do not change: the new status call and the new journal causes add no frame, and the golden's two existing replays are not edited.
+- No gate moves. `docs/HEAD-PLC-GATE.json` is not touched and the verdict stays NO-GO with every gate open. Nothing is written between the gate markers of this file.
+- No PLC contract changes. `docs/HEAD-PLC.md` and `head-plc/INTERFACE.md` are not amended by this step, because nothing in it changes a PLC contract, a ladder or a register.
+- Decision 15 stays DECIDED (option A), as its own entry records. **Decisions 16 and 17 are NOT decided.** Where a line of this step depends on decision 16 it says "pending decision 16". Decision 17 is not used.
+- Under `plc-sim` and `plc-bench` a software stop still reaches no head device. Its head entry is recorded as not applicable (pending decision 16), and the record never says that it was sent. The head board already reaches no device, and that is unchanged.
+- `SafetyResidual::AS_BUILT` (`smt-contract/src/safety_state.rs`) is unchanged, and no safety function is added.
+
+**What is not done in this step (open, with the reason).**
+
+1. The journal kind `head.backend` is **not registered and not emitted**. The startup row and the T13 expiry row of `docs/HEAD-BACKEND.md` §1.4 and §1.6 are not written. The latch's own `safe_state` row carries the evidence or the window in its reason text and in its cause, which the classifier now reads. The kind is a later step's change, with its own rows.
+2. `/api/machine.head_backend`, the startup console line, the Persian chip labels and the colours of §1.6: S13 and later. The chip shows the name only, as this step's brief requires; §1.6's table is not met in S3b.
+3. The PLC refusal at each of the twelve call sites, and the callers of `Submit-HeadPlcOp`: S9.
+4. The Reset route's check on `$script:armRefusal` (S11), and the Persian refusal text (S13). The arm route still answers "Arm did not take." with the text `$machineState.last` holds afterwards, and `Sync-Hardware-State` may replace it. The `head_backend_refused` text therefore reaches the operator only when a later step sends it.
+5. The isolation test of §9.3 that loads `webui-server.ps1` alone with `headplc.ps1` absent. `scripts/test_head_backend_isolation.ps1` remains the static scan, with its count of headplc calls kept current.
+6. The golden file `scripts/golden/vendor-udp-frames.txt` is not committed.
+7. The Fire and nudge checks of `test_head_plc_door.ps1` (S5 and S6), and the rest of `test_head_plc_translate.ps1` (S9).
+8. Nothing here has been run. No PowerShell is installed where this was written, so every `.ps1` this step adds or changes is checked by reading only. The PowerShell tests run in CI (pwsh 7) and on the machine PC under Windows PowerShell 5.1 through `scripts/run_ps_tests.ps1`. Their results are not claimed.
+9. `scripts/test_journal_store.py` has one failure from commit 04ad433. It is reported with this step and not fixed in it.
+
+**Residuals, as they stand after this entry (restated, not softened).** The residuals of the S3 entry above are carried unchanged:
+
+- ⚠ The E-stop is single-channel and needs a person. Nothing stops this machine automatically except software that may itself have failed.
+- ⚠ There is no external device monitoring (EDM) and no guard interlock.
+- ⚠ No controller or drive enforces a travel limit, and Y1/Y2 racking is undetected.
+- ⚠ The vendor boards acknowledge nothing: "sent" means "left this PC".
+- ⚠ The effect of 106r on a Z lift is unproven.
+- ⚠ Nothing models a stop accepted by two of three controllers.
+- ⚠ The head leg of every software stop reaches no device today: the vendor head board burned on 2026-10-29, and the head PLC is not fitted. Under `plc-sim` and `plc-bench` it is recorded as not applicable (pending decision 16).
+- ⚠ The PLC's Z and R positions are commanded counts, not measurements. Whether a train runs on after an abort is UNKNOWN until T8 and T15.
+- ⚠ The PLC's interlocks are not a safety function. Under `plc`, no home sensor confirms a nozzle's top.
+- ⚠ `UnverifiedRotationFeedback` stays active.
+- ⚠ The hold-or-drop decision and the stop and E-stop arrangement for the head remain open owner decisions (decisions 1 and 16).
+- ⚠ The machine-evidence latch is a proxy. It notices a ZMC, a NIC on the machine's /24s or a gantry report, and it notices nothing else. An E-stop press is still recorded nowhere.
+- ⚠ The chip shows the backend the resolver chose. It does not show that anything is connected, that any PLC answers, or that a stop reaches a device. A `refused` chip is not a safe state by itself.
+
+**Not run, not fitted.** Nothing was run against any machine, and nothing was fitted. Nothing was sent to any address, and no file under `head-plc/` changed. The Python tests of `journal_store.py` were run, and their result is reported with the step.
+
+**Written with this entry (same branch, same day), in this order.** The first commit holds this entry, the status notes in `docs/HEAD-BACKEND.md` (§1.2, §1.4, §1.5, §1.6, §8.4, §9.2, §9.3 and §10, each a new paragraph after the existing text, with no existing statement reworded or deleted), and a decision section in `docs/JOURNAL.md`. No `⚠` line of any document was touched. The second commit holds the code, the tests and the journal's table rows.

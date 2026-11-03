@@ -10050,6 +10050,12 @@ while ($listener.IsListening) {
                 # Plan step 18: the run block (memory only; $null when there has been no run since the server started).
                 $machineState.run = $null
                 if ($null -ne ${function:Get-RunStatus}) { $machineState.run = Get-RunStatus }
+                # The head backend (docs/HEAD-BACKEND.md section 1.6, step S3b): one field, the backend name the resolver gave, which the header
+                # chip shows. A failure reports refused, which fails closed. Not a safety function, and it changes no backend.
+                $machineState.head_backend = @{ backend = [string]$script:headBackend }
+                if ($null -ne ${function:Get-HeadBackendStatus}) {
+                    try { $machineState.head_backend = Get-HeadBackendStatus } catch { $machineState.head_backend = @{ backend = 'refused' } }
+                }
                 Send-Json $machineState
                 continue
             }

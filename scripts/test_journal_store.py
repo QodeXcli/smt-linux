@@ -1087,7 +1087,9 @@ check("... and a reclassification from version 4 applies data.cause to rows alre
       # 17, not 16: plan step 19 added the run_busy and run_refused rules (the busy allowlist and the run routes).
       # 18, not 17: plan step 21 registered cycle.reject and gave run.resumed and cycle.place new titles (no rule changed; the version is
       # bumped with the registry, as at step 18, so a database stored under 17 is re-classified at its next start).
-      and js.CLASSIFIER_VERSION == 18)
+      # 19, not 18: head-backend step S3b added the head_backend_refused rule and the causes head_backend_evidence and
+      # head_backend_t13_expired (docs/HEAD-BACKEND.md section 8.4 reserves 19 for them; a changed rule is a bump).
+      and js.CLASSIFIER_VERSION == 19)
 conn.close()
 
 # Production-cycle plan step 8 (CLASSIFIER_VERSION 6): what the vendor boards said on UDP 6666.
@@ -1173,7 +1175,8 @@ check("... and a reclassification from version 5 applies the new rule to rows st
       # "16", not "15": production-cycle plan step 18 registered the executor's kinds and made it 16 (see above)
       # "17", not "16": production-cycle plan step 19 added the run_busy and run_refused rules and made it 17 (see above)
       # "18", not "17": production-cycle plan step 21 registered cycle.reject and made it 18 (see above)
-      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "18", changed8)
+      # "19", not "18": head-backend step S3b added the head_backend_refused rule and two causes (see the pin above)
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "19", changed8)
 conn.close()
 
 # ==========================================================================================
@@ -3328,6 +3331,40 @@ for what, kind, data in (("a run.end with an end_state of its own", "run.end", {
         refused = True
     check("%s is a bad line, not an event" % what, refused)
 conn.close()
+
+# Head-backend step S3b (docs/HEAD-BACKEND.md sections 1.4, 1.5 and 8.4). The three causes the head backend's code names are registered,
+# their rules read the texts headplc.ps1 writes, and the arm refusal's text is a refusal, not refusal_other. The texts are copied from
+# headplc.ps1 and read from it, so a change to either side fails here.
+HEADPLC = open(os.path.join(ROOT, "headplc.ps1"), encoding="utf-8-sig").read()
+latch_causes = sorted(set(re.findall(r"Invoke-HeadBackendLatch '([a-z0-9_]+)'", HEADPLC)))
+check("headplc.ps1 names exactly the two latch causes the store must know",
+      latch_causes == ["head_backend_evidence", "head_backend_t13_expired"], latch_causes)
+check("... both are safe-state causes with a stop severity, each with a Persian title",
+      all(js.CAUSE_INFO.get(c, (None, None, ""))[:2] == ("safe_state", "stop") and any("\u0600" <= ch <= "\u06ff" for ch in js.CAUSE_INFO[c][2])
+          for c in latch_causes))
+check("the refusal cause is a refusal, warning, with a Persian title",
+      js.CAUSE_INFO.get("head_backend_refused", (None, None, ""))[:2] == ("refusal", "warning")
+      and any("\u0600" <= ch <= "\u06ff" for ch in js.CAUSE_INFO["head_backend_refused"][2]))
+evid_text = "machine evidence under plc-sim: ZMC connected"
+check("the latch's safe-state reason classifies to its cause, with or without data.cause",
+      js.classify_safe_state(evid_text, {"cause": "head_backend_evidence"}) == "head_backend_evidence"
+      and js.classify_safe_state(evid_text) == "head_backend_evidence"
+      and js.classify_safe_state("machine evidence under plc-bench: a gantry board report") == "head_backend_evidence",
+      [js.classify_safe_state(evid_text), js.classify_safe_state(evid_text, {"cause": "head_backend_evidence"})])
+t13_text = "the T13 window has ended (t13_window.to has passed): refused"
+check("the T13 expiry's reason is in headplc.ps1 as written, and classifies to its cause",
+      t13_text in HEADPLC and js.classify_safe_state(t13_text) == "head_backend_t13_expired"
+      and js.classify_safe_state(t13_text, {"cause": "head_backend_t13_expired"}) == "head_backend_t13_expired", t13_text)
+for mode in ("plc-sim", "plc-bench", "plc-t13", "refused"):
+    arm_text = "head_backend_refused: head backend is " + mode + ": head PLC not wired"
+    check("the head backend's refusal, under %s, classifies to head_backend_refused, as an arm or as itself" % mode,
+          js.classify_refusal(arm_text) == "head_backend_refused"
+          and js.classify_refusal("Arm did not take. " + arm_text) == "head_backend_refused",
+          [js.classify_refusal(arm_text), js.classify_refusal("Arm did not take. " + arm_text)])
+check("headplc.ps1 writes the refusal text the rule reads",
+      "'head_backend_refused: head backend is ' + [string]$script:headBackend + ': head PLC not wired'" in HEADPLC)
+check("an ordinary arm refusal still classifies to arm_not_taken (the new rule does not take it)",
+      js.classify_refusal("Arm did not take. Machine is DISARMED - arm first") == "arm_not_taken")
 
 shutil.rmtree(TMP, ignore_errors=True)
 print()

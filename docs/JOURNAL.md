@@ -241,6 +241,8 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `console_lost` | `safe_state` | stop | صفحهٔ کنترل اپراتور مدتی به سرور سر نزد |
 | `sentinel_stop` | `safe_state` | stop | STOP از درِ دوم توقف |
 | `server_error` | `safe_state` | stop | خطای داخلی سرور در میانهٔ کار |
+| `head_backend_evidence` | `safe_state` | stop | ماشین دیده شد، در حالتی که نباید دیده شود؛ پشتیبان هد رد شد |
+| `head_backend_t13_expired` | `safe_state` | stop | پنجرهٔ آزمون T13 تمام شد؛ پشتیبان هد رد شد |
 | `other` | `safe_state` | stop | حالت امن با علت دسته‌بندی‌نشده |
 | `arm_gate` | `refusal` | notice | دستگاه ARM نیست |
 | `arm_not_taken` | `refusal` | warning | ARM یا ریست نگرفت |
@@ -276,6 +278,7 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `run_plan` | `refusal` | notice | بررسی برنامهٔ اجرا انجام نشد (برنامه خوانده نشد، سرور بررسی را نداشت، بررسی با خطا تمام شد، یا STOP آن را قطع کرد) |
 | `run_busy` | `refusal` | notice | درخواست رد شد: یک اجرا ماشین را در دست دارد (اول مکث یا STOP) |
 | `run_refused` | `refusal` | notice | اجرا شروع یا ادامه نیافت، یا مکث و پایان آن پذیرفته نشد (برنامه، آمادگی دستگاه یا وضعیت اجرا) |
+| `head_backend_refused` | `refusal` | warning | پشتیبان هد فرمان را رد کرد: چیزی به هد فرستاده نشد |
 | `refusal_other` | `refusal` | notice | علت دسته‌بندی‌نشده |
 
 The cycle data (production-cycle plan step 15, `CLASSIFIER_VERSION` 12). Every refusal of a cycle route begins

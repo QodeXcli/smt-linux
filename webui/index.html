@@ -915,6 +915,9 @@
       <div class="badge"><span class="dot" id="dotMargin"></span><b>محدوده ایمن:</b> ۲ سانتی‌متر، فقط نرم‌افزاری</div>
       <div class="badge"><span class="dot" id="dotCam"></span><b>دوربین‌ها:</b> <span id="camStatusText">آنلاین (Top/Bottom)</span></div>
       <div class="badge"><span class="dot" id="dotHead"></span><b>هد:</b> :2000</div>
+      <!-- The head backend chip (docs/HEAD-BACKEND.md section 1.6, step S3b): the backend name the server's resolver chose at its start, from
+           /api/status.head_backend.backend. Plain labels: the name and nothing more. It is a label, not a safety indication. -->
+      <div class="badge" id="badgeHeadBackend"><b>Head:</b> <span id="headBackendText">unknown</span></div>
       <div class="badge"><span class="dot" id="dotGantry"></span><b>فیدر:</b> :1000</div>
       <!-- The journal (journal plan step 9): today's stops as the record has them, and a chip
            that shows only when the record itself has a problem. Both are a RECORD, not a safety
@@ -10950,8 +10953,19 @@ async function zTimingMeasureRun() {
   if (st) st.textContent = (data && !data.error) ? 'اندازه‌گیری تمام شد.' : '';
 }
 
+// The head backend chip (docs/HEAD-BACKEND.md section 1.6, step S3b). It shows the backend name from /api/status.head_backend and nothing
+// more: no reason, window or colour. It is a label. A 'refused' chip does not stop, prevent or enable anything on this page.
+function renderHeadBackendChip(s) {
+  const el = document.getElementById('headBackendText');
+  if (!el) return;
+  const hb = s && s.head_backend;
+  const name = (hb && typeof hb.backend === 'string') ? hb.backend : '';
+  el.textContent = name || 'unknown';
+}
+
 function updateUI(s) {
   try {
+    renderHeadBackendChip(s);
     const hb = document.getElementById('homeBlockers');
     if (hb) {
       const why = (s && s.homing_blockers) || [];

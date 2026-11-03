@@ -720,6 +720,15 @@ foreach ($pf in @('headplc.ps1', 'webui-server.ps1', 'cycle.ps1')) {
     } catch { "FAIL (6) " + $pf + " could not be scanned: " + $_.Exception.Message; $fails++ }
 }
 
+# The statements of a function body. The parser keeps a function's statements in Body.EndBlock (pwsh 7 gives Body.Statements as
+# null for a function, so an index into it fails), and in Body.Statements in some other shapes. The first that holds them is used.
+function Get-FnStatements($fnAst) {
+    $st = $fnAst.Body.Statements
+    if ($null -eq $st) { $st = $fnAst.Body.EndBlock.Statements }
+    if ($null -eq $st) { return @() }
+    return @($st)
+}
+
 # ============ (7) Try-ConnectZmc: four callers, and its own refusal first (section 1.2) ============
 try {
     $wTk = $null
@@ -740,7 +749,10 @@ try {
     $tcGot = @($tcOwners | Sort-Object)
     Check ((@($tcGot) -join ',') -ceq (@($tcWant) -join ',')) ('(7) Try-ConnectZmc has exactly the four callers of section 1.2 (found: ' + ($tcGot -join ', ') + ')')
     $tcFn = @($wAst.FindAll({ param($a) ($a -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($a.Name -ceq 'Try-ConnectZmc') }, $true))[0]
-    $tcFirst = $tcFn.Body.Statements[0]
+    $tcStmts = @()
+    if ($null -ne $tcFn) { $tcStmts = @(Get-FnStatements $tcFn) }
+    $tcFirst = $null
+    if ($tcStmts.Count -gt 0) { $tcFirst = $tcStmts[0] }
     Check (($tcFirst -is [System.Management.Automation.Language.IfStatementAst]) -and $tcFirst.Extent.Text.Contains('forbids a machine') -and $tcFirst.Extent.Text.Contains("'plc-sim'")) '(7) the refusal is the first statement of Try-ConnectZmc, before any ping or ZMC call'
 } catch { "FAIL (7) the Try-ConnectZmc checks threw: " + $_.Exception.Message; $fails++ }
 
@@ -764,6 +776,37 @@ try {
     $exRes = Invoke-HpResolve $exText ''
     Check ($exRes.backend -ceq 'vendor-udp') '(9) head-backend.example.json resolves to vendor-udp, the default'
 } catch { "FAIL (9) the example or the ignore rule could not be checked: " + $_.Exception.Message; $fails++ }
+
+# ============ (10) the header chip and the /api/status block (section 1.6, step S3b) ============
+# The chip shows the backend name the resolver gave, and nothing more. These checks read the function text and the page text, and run the
+# block's function on each of the five backend values.
+try {
+    $cpHp = [System.IO.File]::ReadAllText($hpPath)
+    $cpWeb = [System.IO.File]::ReadAllText((Join-Path $Root 'webui-server.ps1'))
+    $cpHtml = [System.IO.File]::ReadAllText((Join-Path $Root 'webui/index.html'), (New-Object System.Text.UTF8Encoding($false, $true)))
+    $cpAll = $true
+    foreach ($cpB in @('vendor-udp', 'plc-sim', 'plc-bench', 'plc-t13', 'refused')) {
+        $script:headBackend = $cpB
+        $cpSt = Get-HeadBackendStatus
+        if (($cpSt -isnot [hashtable]) -or (@($cpSt.Keys).Count -ne 1) -or ($cpSt['backend'] -cne $cpB)) { $cpAll = $false }
+    }
+    Check $cpAll '(10) Get-HeadBackendStatus returns one key, backend, carrying the resolver name, for each of the five backends'
+    $cpBody = [regex]::Match($cpHp, 'function Get-HeadBackendStatus \{([^}]*)\}').Groups[1].Value
+    Check (($cpBody.Length -gt 0) -and (-not ($cpBody -match '(?i)why|window|t13|colour|color|reason'))) '(10) the block function carries no reason, window or colour'
+    $cpRoute = ''
+    $cpRs = $cpWeb.IndexOf('if ($urlPath -eq "/api/status")')
+    $cpRe = $cpWeb.IndexOf('# 2. API: Machine Info', [Math]::Max(0, $cpRs))
+    if (($cpRs -gt 0) -and ($cpRe -gt $cpRs)) { $cpRoute = $cpWeb.Substring($cpRs, $cpRe - $cpRs) }
+    Check ($cpRoute.Contains('$machineState.head_backend = Get-HeadBackendStatus')) '(10) the /api/status route carries the head_backend block from Get-HeadBackendStatus'
+    Check ([regex]::Matches($cpWeb, [regex]::Escape('$machineState.head_backend = Get-HeadBackendStatus')).Count -eq 1) '(10) that assignment is made once in webui-server.ps1'
+    Check ($cpRoute.Contains('if ($null -ne ${function:Get-HeadBackendStatus})') -and $cpRoute.Contains('catch { $machineState.head_backend = @{ backend = ''refused'' } }')) '(10) the block is guarded by its function test, and a failure reports refused'
+    Check ([regex]::Matches($cpHtml, 'id="headBackendText"').Count -eq 1 -and [regex]::Matches($cpHtml, 'id="badgeHeadBackend"').Count -eq 1) '(10) the page has one header chip, with one value element'
+    $cpBadge = [regex]::Match($cpHtml, '<div class="badge" id="badgeHeadBackend">[\s\S]*?</div>').Value
+    Check (($cpBadge -cmatch '<b>Head:</b> <span id="headBackendText">unknown</span>') -and (-not [regex]::IsMatch($cpBadge, '[\u0600-\u06FF]'))) '(10) the chip is the plain label Head: and a value that starts as unknown, with no Persian text'
+    $cpFn = [regex]::Match($cpHtml, 'function renderHeadBackendChip\(s\) \{([\s\S]*?)\n\}').Groups[1].Value
+    Check (($cpFn.Contains('s.head_backend')) -and ($cpFn.Contains('.backend')) -and (-not ($cpFn -match '(?i)why|window|t13|reason|colou?r|class'))) '(10) renderHeadBackendChip reads the backend name from s.head_backend and nothing else'
+    Check ([regex]::IsMatch($cpHtml, 'function updateUI\(s\) \{\s*try \{\s*renderHeadBackendChip\(s\);')) '(10) updateUI draws the chip first, on every status it is given'
+} catch { "FAIL (10) the chip and status checks threw: " + $_.Exception.Message; $fails++ }
 
 "failures: $fails"
 if ($fails -gt 0) { exit 1 }

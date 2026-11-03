@@ -5,8 +5,9 @@
 # What it checks:
 #   (1) webui-server.ps1 dot-sources headplc.ps1 behind Test-Path. The backend default (vendor-udp) comes before the resolution,
 #       and the resolution (Resolve-HeadBackend) comes before the first top-level Try-ConnectZmc call.
-#   (2) Of the root-level scripts, only webui-server.ps1 calls a function that headplc.ps1 defines, and it calls exactly four:
-#       Resolve-HeadBackend, Invoke-HeadEvidenceCheck, Invoke-HeadBackendLatch and Get-HeadArmRefusal. Each call sits inside a
+#   (2) Of the root-level scripts, only webui-server.ps1 calls a function that headplc.ps1 defines, and it calls exactly five:
+#       Resolve-HeadBackend, Invoke-HeadEvidenceCheck, Invoke-HeadBackendLatch, Get-HeadArmRefusal and Get-HeadBackendStatus
+#       (the last is the status block's one call, docs/HEAD-BACKEND.md section 1.6). Each call sits inside a
 #       try block, inside an if that tests $script:headBackend or ${function:<the callee>}. The other root scripts do not name any
 #       headplc function at all, in code or in comments, so a parse error in one of them cannot hide a call.
 #   (3) headplc.ps1 calls none of the functions that send to a board or move a machine (the frame senders, Try-ConnectZmc,
@@ -69,14 +70,25 @@ function Test-GuardedCall($call, [string]$callee) {
     return $false
 }
 
+# The statements of a function body. The parser keeps a function's statements in Body.EndBlock (pwsh 7 gives Body.Statements as
+# null for a function, so an index into it fails), and in Body.Statements in some other shapes. The first that holds them is used.
+# Read by the caller with @(), which gives an empty array when there are none.
+function Get-FnStatements($fnAst) {
+    $st = $fnAst.Body.Statements
+    if ($null -eq $st) { $st = $fnAst.Body.EndBlock.Statements }
+    if ($null -eq $st) { return @() }
+    return @($st)
+}
+
+# The else branch of an if is ElseClause, a StatementBlockAst (a property named ElseCase does not exist, and reading it gives $null).
 # Whether a node lies inside the else branch of an if that tests the head backend, below the given function.
 function Test-InBackendElse($node, $fnAst) {
     $p = $node.Parent
     while ($null -ne $p) {
         if ([object]::ReferenceEquals($p, $fnAst)) { break }
-        if ($p.GetType().Name -ceq 'IfStatementAst' -and $null -ne $p.ElseCase) {
+        if ($p.GetType().Name -ceq 'IfStatementAst' -and $null -ne $p.ElseClause) {
             $cond = $p.Clauses[0].Item1.Extent.Text
-            $e = $p.ElseCase.Extent
+            $e = $p.ElseClause.Extent
             if ($cond.Contains('headBackend') -and ($node.Extent.StartOffset -ge $e.StartOffset) -and ($node.Extent.EndOffset -le $e.EndOffset)) { return $true }
         }
         $p = $p.Parent
@@ -169,9 +181,10 @@ try {
             }
         }
     }
-    $wantHits = @('Get-HeadArmRefusal', 'Invoke-HeadBackendLatch', 'Invoke-HeadEvidenceCheck', 'Resolve-HeadBackend')
+    # Step S3b adds Get-HeadBackendStatus, the status block's one call (docs/HEAD-BACKEND.md section 1.6), guarded in webui-server.ps1.
+    $wantHits = @('Get-HeadArmRefusal', 'Get-HeadBackendStatus', 'Invoke-HeadBackendLatch', 'Invoke-HeadEvidenceCheck', 'Resolve-HeadBackend')
     $gotHits = @($hitsInServer | Sort-Object)
-    Check (((@($gotHits)) -join ',') -ceq ((@($wantHits)) -join ',')) ('(2) webui-server.ps1 calls exactly the four headplc functions (found: ' + ($gotHits -join ', ') + ')')
+    Check (((@($gotHits)) -join ',') -ceq ((@($wantHits)) -join ',')) ('(2) webui-server.ps1 calls exactly the five headplc functions (found: ' + ($gotHits -join ', ') + ')')
     $unguarded = @($serverGuarded | Where-Object { $_.EndsWith('=False') })
     Check ($unguarded.Count -eq 0) ('(2) every headplc call in webui-server.ps1 is inside a try and an if on the backend or its ${function:} guard' + $(if ($unguarded.Count -gt 0) { ' (unguarded: ' + ($unguarded -join '; ') + ')' } else { '' }))
     Check ($otherHits.Count -eq 0) ('(2) no other root-level script names a headplc function' + $(if ($otherHits.Count -gt 0) { ' (' + ($otherHits -join '; ') + ')' } else { '' }))
@@ -215,7 +228,7 @@ try {
     $armFns = @($wRead.Tree.FindAll({ param($a) ($a -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($a.Name -ceq 'Invoke-Arm') }, $true))
     Check ($armFns.Count -eq 1) ('(4) Invoke-Arm is defined once (found ' + $armFns.Count + ')')
     if ($armFns.Count -eq 1) {
-        $armBody = @($armFns[0].Body.Statements)
+        $armBody = @(Get-FnStatements $armFns[0])
         $first = $armBody[0]
         $firstOk = $false
         if ($first -is [System.Management.Automation.Language.IfStatementAst]) {
@@ -255,7 +268,7 @@ try {
         $backendIf = $null
         $ifs = @($door.FindAll({ param($a) $a -is [System.Management.Automation.Language.IfStatementAst] }, $true))
         foreach ($i in $ifs) {
-            if (($null -ne $i.ElseCase) -and $i.Clauses[0].Item1.Extent.Text.Contains('headBackend')) { $backendIf = $i; break }
+            if (($null -ne $i.ElseClause) -and $i.Clauses[0].Item1.Extent.Text.Contains('headBackend')) { $backendIf = $i; break }
         }
         Check ($null -ne $backendIf) '(5) the door has an if on the head backend with an else branch'
         if ($null -ne $backendIf) {

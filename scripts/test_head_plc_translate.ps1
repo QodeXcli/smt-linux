@@ -32,6 +32,15 @@ function Check([bool]$ok, [string]$what) {
     if ($ok) { '  ok    ' + $what } else { 'FAIL  ' + $what; $script:fails = $script:fails + 1 }
 }
 
+# The statements of a function body. The parser keeps a function's statements in Body.EndBlock (pwsh 7 gives Body.Statements as
+# null for a function, so an index into it fails), and in Body.Statements in some other shapes. The first that holds them is used.
+function Get-FnStatements($fnAst) {
+    $st = $fnAst.Body.Statements
+    if ($null -eq $st) { $st = $fnAst.Body.EndBlock.Statements }
+    if ($null -eq $st) { return @() }
+    return @($st)
+}
+
 # ============ (1) the guard is the first statement of Send-Head-Udp, read by its syntax tree ============
 $fnAst = $null
 $fnText = ''
@@ -47,7 +56,7 @@ try {
     if ($sendFns.Count -eq 1) {
         $fnAst = $sendFns[0]
         $fnText = $fnAst.Extent.Text
-        $body = @($fnAst.Body.Statements)
+        $body = @(Get-FnStatements $fnAst)
         $guard = $body[0]
         $isIf = ($guard -is [System.Management.Automation.Language.IfStatementAst])
         Check $isIf '(1) the first statement of Send-Head-Udp is an if: the backend guard, before any socket is made'

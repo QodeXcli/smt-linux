@@ -13,7 +13,10 @@
 # The two captures must be identical to each other AND to scripts/golden/vendor-udp-frames.txt. Nothing in this step makes the
 # backend matter: the variable is set correctly now, so that step S3 (which adds the Send-Head-Udp guard, $stopSync.headBackend and the
 # door's backend branch) is held to the same bytes. S3 ALSO adds a THIRD replay, with headplc.ps1 loaded at script scope and the
-# backend still 'vendor-udp'; this file has a marker for it ($modes below). The 16 test scripts that define a Send-Head-Udp
+# backend still 'vendor-udp'; this file has a marker for it ($modes below).
+# S3b (docs/HEAD-BACKEND.md section 9.2): the third replay is written as the step brief states it, with headplc.ps1 loaded and the
+# backend set to 'plc-sim', then to 'refused'. Under each, the server's own Send-Head-Udp guard runs (through the stand-in below), and
+# no vendor head frame may be recorded. The vendor-udp replay with headplc.ps1 loaded is not added in S3b. The two replays above are unchanged. The 16 test scripts that define a Send-Head-Udp
 # stand-in of their own are not edited, and this one is the 17th definer.
 #
 # HOW IT RUNS. Nothing is sent and no socket, listener, runspace or controller exists: the server's own functions are loaded by AST
@@ -135,6 +138,8 @@ function Get-GoldenValues([string[]]$names) {
 }
 
 $script:now = 0.0
+$script:guardReplay = $false
+$script:guardReturns = New-Object System.Collections.ArrayList
 $script:scn = ''
 $script:recordZmc = $false
 $script:rec = New-Object System.Collections.ArrayList
@@ -156,6 +161,8 @@ function Start-Sleep {
     $script:now += [double]$Milliseconds + 1000.0 * [double]$Seconds
 }
 function Send-Head-Udp([string]$cmd) {
+    # S3b: in the plc replays the server's real Send-Head-Udp runs (Invoke-RealHeadSend), so its guard is what is tested.
+    if ($script:guardReplay) { $gr = [bool](Invoke-RealHeadSend $cmd); [void]$script:guardReturns.Add($gr); return $gr }
     $script:now += 0.05
     Add-Frame 'head' $cmd
     # The head board answers its reset with one zN per fitted nozzle, then P.
@@ -366,7 +373,7 @@ $scenarios = @(
 # One scenario in its own try/catch: a harness error is a FAIL line naming the scenario, and the other scenarios still run. A
 # scenario that was refused, recorded nothing, or (when it is not a stop) entered a safe state would put a refusal path or a stop into
 # the capture, so each of those is a FAIL too.
-function Invoke-Scenario($sc, [string]$mode) {
+function Invoke-Scenario($sc, [string]$mode, [switch]$Guard) {
     $before = 0
     $err = $null
     $orig = [Console]::Out
@@ -377,6 +384,8 @@ function Invoke-Scenario($sc, [string]$mode) {
         [Console]::SetOut($con)
         try { $null = @(& $sc.act) } finally { [Console]::SetOut($orig) }
     } catch { $err = ($_.Exception.Message -replace '\s+', ' ') }
+    # S3b: the plc replays assert nothing about the scenarios (a refused head command is the guard working); they only record.
+    if ($Guard) { return }
     if ($null -ne $err) {
         'FAIL scenario ' + $sc.n + ' (' + $mode + ') threw: ' + $err
         $script:fails++
@@ -399,6 +408,37 @@ foreach ($m in $modes) {
     $script:rec = New-Object System.Collections.ArrayList
     foreach ($sc in $scenarios) { Invoke-Scenario $sc $m.label }
     $capture[$m.label] = $script:rec
+}
+
+# S3b (docs/HEAD-BACKEND.md section 9.2): the third replay. headplc.ps1 is loaded at script scope, and the backend is set to plc-sim, then to
+# refused. The scenarios run with their assertions off (Invoke-Scenario -Guard): refusals and errors are the guard working. What is checked
+# is the capture: no vendor head frame may be recorded under either PLC backend, and the gantry frames are still there, so the replay ran.
+# The golden file is neither read nor written by this block. Phase 2 below applies its own modes again.
+$headplcFile = Join-Path $Root 'headplc.ps1'
+if (Test-Path -LiteralPath $headplcFile) { . $headplcFile }
+$plcCapture = @{}
+$plcReturns = @{}
+foreach ($plcMode in @('plc-sim', 'refused')) {
+    $script:headBackend = $plcMode
+    $script:guardReplay = $true
+    $script:rec = New-Object System.Collections.ArrayList
+    $script:refusals = New-Object System.Collections.ArrayList
+    $script:guardReturns = New-Object System.Collections.ArrayList
+    foreach ($sc in $scenarios) { Invoke-Scenario $sc $plcMode -Guard }
+    $script:guardReplay = $false
+    $plcCapture[$plcMode] = @($script:rec)
+    $plcReturns[$plcMode] = @($script:guardReturns)
+}
+foreach ($plcMode in @('plc-sim', 'refused')) {
+    $headFrames = @($plcCapture[$plcMode] | Where-Object { $_.Contains(' head ') })
+    $gantryFrames = @($plcCapture[$plcMode] | Where-Object { $_.Contains(' gantry ') })
+    # The recorder above is the stand-in's vendor branch, which the guard replay never reaches, so "no head frame" alone cannot fail
+    # when the guard is missing. The return values are what the server's real Send-Head-Udp gave: each head send must be refused.
+    $headSends = @($plcReturns[$plcMode])
+    $accepted = @($headSends | Where-Object { $_ })
+    Check ($headFrames.Count -eq 0) ('the replay with headBackend ' + $plcMode + ' records no vendor head frame (found ' + $headFrames.Count + ')')
+    Check (($headSends.Count -gt 0) -and ($accepted.Count -eq 0)) ('the replay with headBackend ' + $plcMode + ' sends ' + $headSends.Count + ' head frame(s) through the real Send-Head-Udp, and the guard refused every one (accepted ' + $accepted.Count + ')')
+    Check ($gantryFrames.Count -gt 0) ('the replay with headBackend ' + $plcMode + ' still records gantry frames, so it ran (found ' + $gantryFrames.Count + ')')
 }
 
 # ---------------------------------------------------------------------------------------------------------------------

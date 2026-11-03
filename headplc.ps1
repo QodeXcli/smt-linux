@@ -143,7 +143,16 @@ function Test-HeadHostIsMachine([string]$h, $prefixes) {
 # ------------------------------------------------------------ the T13 window
 
 # A UTC time of the form 2026-11-05T09:00:00Z, or $null. Read with AssumeUniversal, so that no local time zone shifts it.
+# ConvertFrom-Json types an ISO 8601 string as a DateTime under pwsh 7 and keeps it a string under Windows PowerShell 5.1. A DateTime
+# whose Kind is Utc came from a text ending in Z, whatever the local zone; it is accepted when it has whole seconds. Any other
+# DateTime (an offset, or no zone) is refused, as the text form is. pwsh 7 also takes a lower-case z and a zero fraction, which 5.1
+# refuses as text: a window written that way is accepted under pwsh 7 and refused on the machine, which fails closed (step S3b).
 function Read-HeadUtcText($text) {
+    if ($text -is [DateTime]) {
+        $dt = [DateTime]$text
+        if (($dt.Kind -ne [DateTimeKind]::Utc) -or (($dt.Ticks % 10000000) -ne 0)) { return $null }
+        return $dt
+    }
     $t = [string]$text
     if ($t -cnotmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$') { return $null }
     $d = [DateTime]::MinValue
@@ -371,8 +380,12 @@ function Resolve-HeadBackendText([string]$hbText, [string]$gateText, [string]$re
         if (Test-HeadHostIsMachine $plcHost $prefixes) { return (New-HeadRefusal 'plc.host lies in a refused /24 (ZMC, gantry or head)') }
         $session = Get-HeadPropertyValue $plc 'bench_session'
         if ((-not ($session -is [string])) -or ($session.Length -eq 0)) { return (New-HeadRefusal 'plc-bench needs plc.bench_session') }
+        # The list is kept in a variable first. Get-HeadPropertyValue returns an array value as one item (return ,value), so
+        # @(Get-HeadPropertyValue ...) wraps the whole list as a single entry, and no session would be found. The same return rule
+        # holds in Windows PowerShell 5.1, but only pwsh 7.4 was run. Found by the resolve test's plc-bench case (step S3b).
+        $benchList = Get-HeadPropertyValue $gate 'bench_sessions'
         $found = $false
-        foreach ($b in @(Get-HeadPropertyValue $gate 'bench_sessions')) {
+        foreach ($b in @($benchList)) {
             if ((Get-HeadPropertyValue $b 'id') -ceq $session) { $found = $true }
         }
         if (-not $found) { return (New-HeadRefusal 'plc.bench_session names no entry in the gate file bench_sessions') }
@@ -462,4 +475,13 @@ function Submit-HeadPlcOp {
 # door stay halted (step S11 completes the arm sequence and the Reset route's check).
 function Get-HeadArmRefusal {
     return ('head_backend_refused: head backend is ' + [string]$script:headBackend + ': head PLC not wired')
+}
+
+# The head backend block of /api/status (docs/HEAD-BACKEND.md section 1.6, step S3b): one field, the backend name the resolver gave.
+# The header chip shows that name and nothing more, so the block carries no reason, window or colour. It reports the backend and changes
+# none. It is a label, not a safety indication: a refused or a PLC backend shown here does not mean that anything is connected, that a
+# PLC answers, or that a stop reaches a device. The standing residuals of this file hold. (Plain ASCII on purpose: see the resolve test's
+# section (5), which keeps this file ASCII after its BOM so that Windows PowerShell 5.1 reads it as written.)
+function Get-HeadBackendStatus {
+    return @{ backend = [string]$script:headBackend }
 }

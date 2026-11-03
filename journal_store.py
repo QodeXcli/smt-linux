@@ -172,7 +172,11 @@ SEARCH_DATA_CHARS = 4000             # how much of an event's data its search te
 # the server's tick. No rule and no cause is new, seed_catalogue upserts the kind at every start, and RECLASSIFIED_KINDS does not involve it, so
 # no database needs re-classifying and no stored row of the kind can predate it. A bump would also take the 19 that docs/HEAD-BACKEND.md sections 8.1 and
 # 8.4 reserve for the head backend's refusal rules.
-CLASSIFIER_VERSION = 18              # bump when a rule below changes: old rows are re-classified
+# Head-backend step S3b (CLASSIFIER_VERSION 19): three causes and their rules. head_backend_evidence and head_backend_t13_expired are
+# safe_state causes (stop); head_backend_refused is a refusal (warning), for the text Get-HeadArmRefusal makes. The 19 is the one
+# docs/HEAD-BACKEND.md sections 8.1 and 8.4 reserve for the head backend's refusal rules; step S12 of its section 10 is then 20. A row
+# stored under 18 is re-classified at its next start (safe_state and refusal are in RECLASSIFIED_KINDS).
+CLASSIFIER_VERSION = 19              # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -444,6 +448,10 @@ CAUSES = [
     ("console_lost", "safe_state", "stop", "صفحهٔ کنترل اپراتور مدتی به سرور سر نزد"),
     ("sentinel_stop", "safe_state", "stop", "STOP از درِ دوم توقف"),
     ("server_error", "safe_state", "stop", "خطای داخلی سرور در میانهٔ کار"),
+    # Head-backend step S3b (CLASSIFIER_VERSION 19): the machine was seen under a backend that forbids it, or the T13 window ended, and the
+    # server latched refused. Both enter the safe state (docs/HEAD-BACKEND.md sections 1.4 and 1.5). Named in data.cause by headplc.ps1.
+    ("head_backend_evidence", "safe_state", "stop", "ماشین دیده شد، در حالتی که نباید دیده شود؛ پشتیبان هد رد شد"),
+    ("head_backend_t13_expired", "safe_state", "stop", "پنجرهٔ آزمون T13 تمام شد؛ پشتیبان هد رد شد"),
     ("other", "safe_state", "stop", "حالت امن با علت دسته‌بندی‌نشده"),
     # refused commands, in the groups of the server map
     ("arm_gate", "refusal", "notice", "دستگاه ARM نیست"),
@@ -489,6 +497,9 @@ CAUSES = [
     # Production-cycle plan step 19 (CLASSIFIER_VERSION 17): the busy allowlist and the run routes. Nothing was started, moved or sent.
     ("run_busy", "refusal", "notice", "درخواست رد شد: یک اجرا ماشین را در دست دارد (اول مکث یا STOP)"),
     ("run_refused", "refusal", "notice", "اجرا شروع یا ادامه نیافت، یا مکث و پایان آن پذیرفته نشد (برنامه، آمادگی دستگاه یا وضعیت اجرا)"),
+    # Head-backend step S3b (CLASSIFIER_VERSION 19): a head backend other than vendor-udp refused a head command, or the arm. Its text is
+    # "head_backend_refused: ..." (headplc.ps1's Get-HeadArmRefusal). Nothing was sent to the head.
+    ("head_backend_refused", "refusal", "warning", "پشتیبان هد فرمان را رد کرد: چیزی به هد فرستاده نشد"),
     ("refusal_other", "refusal", "notice", "علت دسته‌بندی‌نشده"),
 ]
 CAUSE_INFO = {c: (k, s, t) for c, k, s, t in CAUSES}
@@ -512,6 +523,9 @@ REFUSAL_RULES = [
     ("busy", r"^Busy:"),
     ("feeders_halted", r"^Feeder stroke refused: the feeders are halted"),
     ("arm_gate", r"^Machine is DISARMED"),
+    # Head-backend step S3b (CLASSIFIER_VERSION 19): the head backend's refusal text. It stands before arm_not_taken, whose "Arm did not
+    # take." may begin the same message.
+    ("head_backend_refused", r"head_backend_refused: "),
     ("arm_not_taken", r"^(Arm did not take|Armed, but the gantry is not live|Reset armed the machine but the gantry is not live)"),
     ("zmc_down", r"^ZMC not connected|^ZMC not answering|^The \S+ (profile was not written|MOVE was not sent): ZMC not answering"),
     # Production-cycle plan step 12 (CLASSIFIER_VERSION 10): the actuators' STOP gates, and a MOVE or a profile write the
@@ -593,6 +607,9 @@ SAFE_STATE_RULES = [
     ("server_error", r"^Server error"),
     ("homing_failed", r"^Stopped by the operator during homing|home sensor|home search|home input|^Both sensors found"
                       r"|^Homed, but|Y not homed|did not finish within"),
+    # Head-backend step S3b (CLASSIFIER_VERSION 19): the reason texts headplc.ps1 gives the two latches, for a row written without data.cause.
+    ("head_backend_evidence", r"^machine evidence under plc-(sim|bench):"),
+    ("head_backend_t13_expired", r"^the T13 window has ended"),
 ]
 SAFE_STATE_FALLBACK = "other"
 # The safe-state causes a server may name itself in data.cause (production-cycle plan step 5:

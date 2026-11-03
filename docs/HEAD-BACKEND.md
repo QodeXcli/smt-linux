@@ -1821,6 +1821,9 @@ sends CLEAR_FAULT before the window opens must fail.
   - It changes no behaviour.
   - It runs on the real machine on PS 5.1, with 15.6 ms timer granularity (noted near :2150).
 - The lease and watchdog values in §12.4 come from those rows.
+- **Status, 2026-11-03: step S1 wrote it.** `Note-MainAlive` and `Write-MainGapRow` are in `webui-server.ps1` and the
+  `server.main_gap` kind is in `journal_store.py`. No row exists yet, because nothing has run on the machine PC.
+  Recorded in `docs/SAFETY-RESIDUALS.md` (2026-11-03, step S1).
 - `test_head_plc_waits.ps1` runs a 30 s homing wait (Wait-IdleServingStop with the stand-in reporting not idle) against
   `mock_plc_serve` in `plc-sim`, with a 500 ms watchdog and a fake clock where possible. It asserts that STOP_CAUSE never
   becomes WATCHDOG and that the lease gap stays under 500 ms. A second case stops calling Test-StopRequested and must
@@ -2057,6 +2060,10 @@ The `safe_state` row gains `data.legs`. Journal depth 6 is sufficient. `CLASSIFI
   - S3, which creates `headplc.ps1`, adds the third way: with `headplc.ps1` loaded.
 - The 16 scripts with Send-Head-Udp stand-ins are **not edited**.
 - test_cycle_pick's gap of 20 ms or less with order (:296-306) stays green.
+- **Status, 2026-11-03: step S1 wrote `scripts/test_vendor_udp_golden.ps1` and `scripts/golden/README.md`.** The test
+  replays the vendor frames over the server's own functions against recorders, in the two ways above. The golden file
+  itself, `scripts/golden/vendor-udp-frames.txt`, is **not** committed by S1: it is bootstrapped from a CI log, as the
+  README says, so the test prints one FAIL line until then. Recorded in `docs/SAFETY-RESIDUALS.md` (2026-11-03, step S1).
 
 ### 9.3 New PS tests (all `scripts/test_*.ps1`, discovered by run_ps_tests.ps1:82-83)
 

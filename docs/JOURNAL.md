@@ -171,6 +171,7 @@ step 9 the page posts `note` («✍ یادداشت»); it starts posting the oth
 | `alive` | system | info | نشانهٔ زنده بودن (ذخیره نمی‌شود) | server's journal worker, every 60 s *(step 5)* |
 | `log.gap` | system | warning | شکاف ثبت: صف حافظه پر شد و رویدادهایی ثبت نشد | server's journal worker, after its queue dropped events *(step 5)* |
 | `state.write_failed` | system | warning | فایل وضعیت ماشین نوشته نشد؛ فایل قبلی نگه داشته شد و همگام‌سازی بعدی دوباره تلاش می‌کند | server: `Save-MachineState`, when `Write-JsonAtomic` throws; at most one every 60 s, with `data.suppressed` *(step 9)* |
+| `server.main_gap` | system | info | فاصلهٔ زمانی رشتهٔ اصلی سرور در دقیقهٔ گذشته (فقط اندازه‌گیری؛ رفتاری عوض نمی‌شود) | server: `Write-MainGapRow`, at the end of the tick, once a minute, from the gaps `Note-MainAlive` records at the lease points (the tick, `Test-StopRequested`, `Wait-AxesIdle`) *(head-backend step S1)* |
 | `journal.gap` | system | warning | شکاف ثبت: شمارهٔ رویدادها پیوسته نیست | the store (derived) |
 | `journal.bad_line` | system | warning | خط خوانده‌نشده در فایل صف | the store (derived) |
 | `clock.jump` | system | warning | ساعت ویندوز جابه‌جا شد | the store (derived) |
@@ -1675,6 +1676,7 @@ served:
 | `board.stream_resumed` | `Update-BoardLiveness`, the stream heard again after a `board.stream_silent` (held back by the same 10 s gate and written at a later pass, never dropped) *(step 9)* | `The gantry board's position stream (x,X,Y,s) is heard again.` | `board:gantry` | `board`, `suppressed` |
 | `server.exception` | the loop's 500 catch, after the 500 answer; also a tick step that throws (route `tick`, at most one a minute per step, *(step 9)*) | the error | | `route`, `method`, `type`, `line` |
 | `state.write_failed` | `Save-MachineState`, when `Write-JsonAtomic` throws, at most one every 60 s *(step 9)* | `machine-state.json was not written (<error>). The previous file is kept, and the next sync tries again.` | `system` | `error`, `suppressed` |
+| `server.main_gap` | `Write-MainGapRow`, called at the end of the tick (after `Step-Run`); one row for each minute in which at least one gap was noted; never from a stop poll and never from the worker's thread *(head-backend step S1)* | `Main thread gaps over the last <n> s: largest <x> ms, p50 <x> ms, p99 <x> ms, p99.9 <x> ms (<n> samples).` | `system` | `window_ms`, `samples`, `kept`, `max_ms`, `p50_ms`, `p99_ms`, `p999_ms`, `hi_res` |
 | `server.start` | once the listener is up | `Server started on port <n>.` | | `ps_version`, `clr`, `is64`, `culture`, `tz`, `port`, `pid`, `script_sha256`, `data_root`, `spool`, `zmc_connected`, `wdog_at_start`, `machine_state_load`, `wdog_cleared`, `feeders_rested` *(production-cycle step 11)* |
 | `config.file_unreadable` | with `server.start`, when `machine-state.json` was missing or not read | `machine-state.json: <why>. …` | | `file`, `load` |
 | `gantry.move_error` | `Test-GantryArrived` (the tick's read-back), when both axes report idle, past the predicted time, with X or Y off the target; the move is then not awaited, and nothing is stopped; a later motion is refused until the datum is set again *(step 12)* | `Gantry move ended off target by <n> pulses (X <x>, Y <y> pulses from the target).` | `zmc` | `off_x`, `off_y`, `target_x`, `target_y`, `predicted_ms`, `elapsed_ms` |
@@ -2810,6 +2812,41 @@ Production-cycle plan step 15 names the functions and the routes; these choices 
   readable. Neither file is written over.
 - **The watcher reads both files whole** (`feeders.json` and `cycle.json`, both with no sections), so a hand edit is a
   `config.file_changed`, as `nozzle-calibration.json`'s is.
+
+### Where the head-backend design was silent (step S1)
+
+Step S1 of `docs/HEAD-BACKEND.md` names the measurement (`server.main_gap`, §7.2) and where it is called from; these choices
+are the rest. `CLASSIFIER_VERSION` stays 18. The row is a measurement of the server's main thread and nothing else: it is not a
+safety function, it changes no behaviour, and no stop, move or datagram depends on it (`docs/SAFETY-RESIDUALS.md`, 2026-11-03,
+step S1). The standing residuals are unchanged.
+
+- **What a gap is.** The time between two calls of `Note-MainAlive`, read from `Stopwatch.GetTimestamp` (monotonic, not the
+  wall clock). The calls are at the lease points: the tick (right after `Update-BoardReports`), and one call in
+  `Test-StopRequested` and one in `Wait-AxesIdle`. Every other stop-serving wait reaches `Test-StopRequested` on each
+  iteration, so each iteration is counted once through that call and none of them has a call of its own. A gap that runs from
+  the last call of one minute to the first of the next is counted in the new minute.
+- **Where the row is written.** At the end of the tick, after `Step-Run`, in a block of its own: a failure is a tick fault
+  (`Write-TickFault`, at most one a minute). Never inside a stop poll, and never from a background thread. The minute closes at
+  a tick, so `window_ms` can be a little over 60 000 after a long handler; the row carries the real figure.
+- **No row without a sample.** A minute with no gap writes nothing. The first call after the server starts has no previous call
+  and records no gap. About 1 440 rows a day while the server runs; the kind is stored (not like `alive`), because the rows
+  are the evidence for the lease numbers.
+- **Percentiles are nearest-rank.** `p50_ms`, `p99_ms` and `p999_ms` are the sorted value at rank ceil(kept × q), so every
+  figure is a gap that really happened, never an interpolation; `max_ms` is the largest of the minute. Figures are rounded to
+  0.01 ms.
+- **The buffer holds 65 536 gaps.** `samples` is how many gaps were noted in the minute and `kept` how many the percentiles
+  are over: the newest 65 536 when more arrived (a tight poll loop can), otherwise all of them. `max_ms` is exact in both
+  cases.
+- **Resolution.** The counter is finer than a millisecond when `hi_res` is true. What limits a gap measured inside a wait is
+  the sleep: a `Start-Sleep` of 10 or 50 ms is rounded up to the system timer tick, about 15.6 ms on Windows unless another
+  process has raised the resolution, so the p50 inside a wait is expected near 15.6 ms. Known limit, not corrected.
+- **A served STOP is a long gap.** The stop core's `WDOG=0` wait runs inside the poll that serves a STOP, so a gap of at least
+  300 ms around a STOP is the stop being carried out, not a stall.
+- **A hung server writes nothing.** The row is written by the thread it measures; a stall that never ends leaves no row.
+- **Nothing was measured when this was written.** No row of the kind exists yet, and nothing here gives a lease or a watchdog
+  number: `docs/HEAD-BACKEND.md` §12, decision 4, waits for two weeks of rows from the machine PC under Windows PowerShell 5.1.
+- **No version bump.** The kind adds no rule and no cause, and the store registers every kind at each start, so a database
+  stored under 18 needs no re-classification and no stored row of the kind can predate it.
 
 ## Not yet run on the machine PC
 

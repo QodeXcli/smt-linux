@@ -6561,3 +6561,59 @@ This addendum records what the step S8 code commit does and what its tests showe
 - Decisions 16 and 17 are undecided. The gate verdict stays NO-GO, and `docs/HEAD-PLC-GATE.json` and its markers are untouched.
 
 **Residuals.** The residuals of the entry above stand unchanged, and this addendum relaxes none of them. AS_BUILT is unchanged, and no safety function is claimed.
+
+## 2026-11-03 (software, nothing fitted) - step S9c: the ordinary head.plc_ticket rows (DONE, REFUSED, EXPIRED)
+
+**What this step changes.** Step S9c writes the ordinary `head.plc_ticket` rows that step S9b registered and did not write (`docs/HEAD-BACKEND.md` section 8.4; departure 3 of the S9b entry). It runs under `plc-sim` and `plc-bench` only. Nothing reaches any machine address.
+
+There is no S9c row in the table of section 10 of `docs/HEAD-BACKEND.md`. The S9b status paragraph of that section says the rows "are a continuation step, S9c", and the special brief for this step names items (a) to (f). This entry takes its scope from those two sources, and the S9c status paragraph of section 10 says the same.
+
+The three writers, and the place where each ticket reaches its state:
+
+- **DONE**: `Update-HeadPlcDone` (`headplc.ps1`), when a move ticket meets the DONE rule of section 2.4. The rule is unchanged.
+- **REFUSED**, in two cases. (a) The sidecar's `RES id=N st=REFUSED why=...`, applied by `Set-HeadPlcLinkLine` after the REQ line was written. (b) The host's failed write of a REQ line in `Submit-HeadPlcLine`, when the socket answers `would_block`, `short_write` or `error`. A refusal before any write (`no_link`, `bad_body`) is answered to the caller and is not journaled.
+- **EXPIRED**: the server applies `RES id=N st=EXPIRED`, which is the sidecar's `QueuedWriter` bound (section 2.5, max age 5 s). The server holds no bound of its own for tickets.
+
+Each row carries the ticket id, its `op`, its `seq` (`none` when unknown), its `state`, its `why` and an `outcome`: `done: ...`, `refused: <reason>` or `expired: ...`. A row is queued on the link where the ticket reaches its state. `Apply-HeadPlcTicketRows` in `webui-server.ps1` writes the queued rows, and `Update-HeadPlcLink` (the tick) calls it after the DONE sweep. `headplc.ps1` writes nothing to the journal, because it is pure and its drain runs inside homing waits. S9b's LOST rows keep their direct write. Each ticket gets at most one row, by a mark on the ticket.
+
+**What this step does not change.**
+- `CLASSIFIER_VERSION` stays 21. A `head.plc_ticket` row takes no cause, and no refusal text is added or moved. The kind's registration is unchanged.
+- `vendor-udp` stays the default and byte-identical in its frames and their order. Every writer is reached only under `plc-sim` or `plc-bench`, and the flush sits behind the backend test.
+- No datagram reaches any machine address. No motion is commanded. No PLC is written to except the mock. `docs/HEAD-PLC-GATE.json` is not touched, no line between the `head-plc-gate` markers is written, and the verdict stays NO-GO.
+- Decisions 16 and 17 are not decided. The parent-death STOP_REQ, STOPACK and the R8 parking keep their earlier text.
+- The LOST rows of the restart classification and the S9b residuals are unchanged.
+- No Persian text. The titles and outcomes stay English until step S13.
+- The vendor golden file stays missing. That is not this step's.
+- No safety function is claimed. A row is the host's reading of what the sidecar reported and of the ST it read. It is not a measurement of the machine.
+
+**Departures, stated before the code.**
+1. The writers sit in the transition functions named above, but the rows reach the journal through the tick. S9b's restart rows are written by the tick from a pure plan (`Set-HeadPlcRestartLoss`). This step makes the same rule the rule for every ticket row, with a queue on the link. The brief says "DONE in Update-HeadPlcDone": that function queues the DONE row, and the tick writes it.
+2. "After it was written" is read as "after the REQ line was handed to the link". So a failed write is journaled as REFUSED, and a refusal before any write is not. No host refusal after a successful write exists in the code, so the host side of the REFUSED rule is the failed write.
+3. The design gives no outcome text for DONE, REFUSED or EXPIRED. The outcomes follow the `lost: consumed` pattern of section 2.3, as `<state>: <detail>`.
+4. One row per ticket. A ticket's first row-state is journaled, and a later state of the same ticket is not.
+5. Valve tickets now keep their `op` (`VALVE_SET`). A valve ticket never reaches DONE (section 2.4), so it writes no DONE row.
+6. The severity stays `notice`, as S9b's departure 4 has it.
+7. `RES ... st=LOST` (an unconfirmed command, or an exception on the sidecar's worker) ends a ticket LOST and is not journaled by any writer in this step. The design's rule names LOST, but no step names this writer, so it stays open (below). DROPPED is not in the rule and is not written.
+
+**Residuals, restated and not softened.** The residuals of the S9b entry stand unchanged. This step adds:
+- ⚠ **A DONE row is a host reading of ST.** It records that the DONE rule of section 2.4 held on the newest ST that the host read. It does not show that the lift is where the row says, and nothing on the bench has yet confirmed that rule against a moved nozzle (the bench tests of `docs/HEAD-BACKEND.md` section 11.2).
+- ⚠ **A REFUSED row from a failed write does not say whether the PLC ran the command.** A short write may have put part of a line on the wire, and a `would_block` says nothing about the PLC. The only place that says anything about a command the PLC may have run is the restart classification of section 2.3.
+- ⚠ **An EXPIRED row is the sidecar's report that the command was never sent.** Its 5 s bound is a GUESS in the Python queue (`head-plc/host/plc_link.py`: "tune at bench").
+- **Rows wait for the tick.** During a long stop-serving wait the rows are queued and written at the next tick. A row is a record. It stops nothing.
+- The refusals and rows of this step are host-side rules, not a safety function. A watchdog trip on the PLC remains the designed stop when the beat stops, and that is unproven until G6 (residual 11 of `docs/HEAD-BACKEND.md`).
+- Residual 8 stays open: nothing here models a stop accepted by two of the three controllers.
+- The standing residuals of AS_BUILT stand: the E-stop is single-channel and needs a person; there is no external device monitoring and no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected.
+
+**Documents amended in place (first commit).** `docs/HEAD-BACKEND.md`: the S9b status of section 2.3, the S9b status of section 8.4, and the S9b status of section 10, each marked superseded in place; and the S9c status paragraph of section 10. `docs/JOURNAL.md`: the `head.plc_ticket` row of the table, its S9b paragraph (marked in place), and an S9c paragraph. `docs/HEAD-PLC.md` and `head-plc/INTERFACE.md` name no writer for these rows and are not amended.
+
+**Checks the step is written to pass.** Python: `python3 -I -m unittest discover -s head-plc/host -p "test_head_*.py"`, with no change expected. PowerShell, under pwsh 7.4.14 (the brief's later note replaces rule 6 for this step): `scripts/test_head_plc_translate.ps1` (a new section for the DONE writer, the two REFUSED writers, the EXPIRED writer, one row per ticket, the tick's flush, and its refusal under `vendor-udp`), `scripts/test_head_plc_link.ps1` (a new section showing that the drain queues its rows and writes none, through `Step-HeadPlcLink`), `scripts/test_head_backend_isolation.ps1` (the call list, if a new call is added), `scripts/test_supervision.ps1` (the homing functions), `scripts/test_head_backend_resolve.ps1` (the ASCII rule for `headplc.ps1`) and `scripts/test_journal_store.py` (the kind is unchanged and its pins hold). No PowerShell test was run on Windows PowerShell 5.1; that is checked by reading only.
+
+**Commit order.** This entry, and the in-place marks in `docs/HEAD-BACKEND.md` and `docs/JOURNAL.md`, form the first commit, "SAFETY-RESIDUALS and design docs: step S9c". The code and the tests are the second, "step S9c: the ordinary head.plc_ticket rows (DONE, REFUSED, EXPIRED)".
+
+**Open, with the step that owns each.**
+- The writer of `RES ... st=LOST` rows (the design's LOST rule outside the restart classification): no step names it.
+- The Persian titles and outcomes of `head.plc_ticket`: step S13.
+- Decision 16 and decision 17: not decided.
+- The vendor golden file: not this step's. `scripts/test_vendor_udp_golden.ps1` stays red until it is committed.
+- Windows PowerShell 5.1: none of this step's tests have been run on it.
+- `scripts/test_journal_store.py` has one FAIL that predates this step ("A STOP arrived during the raise of nozzle N", named in the S9b addendum). It is not changed here.

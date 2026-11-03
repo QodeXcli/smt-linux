@@ -6412,3 +6412,61 @@ This addendum records what the step S8 code commit does and what its tests showe
 **Residuals, restated and not softened.** Single-channel E-stop that needs a person, no external device monitoring, no guard interlock, racking undetected, and the three-controller stop gap (`docs/HEAD-BACKEND.md` residual 8) are all unchanged. Decision 16 is not decided; the parent-death STOP_REQ is still labelled "pending decision 16".
 
 **Commits.** Commit 2, "step S8b: the head PLC sidecar connections and the wait tests", holds the code, the tests, `webui/index.html` (the three words), `scripts/test_cycle_data.ps1` (the pin) and `docs/JOURNAL.md` (the watchdog row). This addendum is commit 3, as in S8.
+
+## 2026-11-03 (software, nothing fitted) - step S9: the head PLC translator, the site branches and the sidecar's dispatch checks
+
+**What this step writes.** Step S9 of `docs/HEAD-BACKEND.md` section 10, as its row states it, under `plc-sim` and `plc-bench` only. Nothing reaches any machine address. Every test writes to the mock PLC on loopback, or to no PLC at all.
+
+- **`head_link_service.py` (the sidecar).** `REQ` stops being refused as `not_wired`. An accepted `REQ` is queued on the link's queued writer, and its progress is answered as `RES` lines. Before a command is written, the link refuses it, with `REFUSED why=…`, when:
+  - an axis in its mask is one of the parked R8 axes (`why=r8`, below);
+  - an axis in its mask is BUSY in AXIS_BUSY_MASK (`why=busy`);
+  - an axis in its mask has ABORTED set, inside `plc.abort_hold_ms` of an observed STOP_EPOCH advance (`why=abort_hold`);
+  - the command is a MOVE, or a VALVE_SET that turns a valve on, while the lease is stale (`why=lease`);
+  - a SEQ is written but not consumed after a restart (`why=unresolved`);
+  - the command is a Z-down move, which needs the gantry token that step S10 adds (`why=token`).
+
+  A queued command whose stop generation has moved is `DROPPED why=stop` (the queued writer's own rule, §3.4). The sidecar never emits `DONE`: the server derives DONE from ST (the ticket DONE rule, below).
+- **`ST` carries the fields that section 2.3 lists and step S8b left out:** per-axis `done`, `aborted` and `cv` masks (bit a = axis a), and the `z` and `r` counts (eight each, PLC counts, signed). This is the count mirror that step S12 consumes.
+- **`headplc.ps1` (the translator).** `ConvertTo-HeadPlcRequest` (a typed op to one `REQ` line) and `ConvertFrom-HeadFrame` (a vendor frame to a typed op, or a documented refusal, used for verification only and never at run time). `ConvertTo-HeadPlcCount` and `ConvertFrom-HeadPlcCount` (§4.1 readback conversion, AwayFromZero). `Test-HeadPlcWindow` (INTERFACE 7.2, §3.2). The ticket DONE rule: DONE only when the ticket's SEQ is at or below DONE_SEQ by serial compare, the axis DONE bit is set, and ABORTED is clear. The masked VALVE_SET builder (`mask = 1 << (n-1)`, `value = on ? mask : 0`) and the one-shot all-valves request over the effective nozzles `1..min(nozzle_count, 8)`. The R8 parking test for nozzles 5 and 7 (decision 17, option A, recommended, labelled "pending decision 17"). The pending beliefs: a pending Z is believed at the deeper of its old and target heights; a pending valve-ON counts as ON from submit; a pending valve-OFF keeps the nozzle counted ON until VALVE_STATE reads 0. `Submit-HeadPlcOp` answers `head_backend_refused` under `vendor-udp` as before, and under `plc-sim` and `plc-bench` builds the `REQ` and submits it through `Submit-HeadPlcLine`.
+- **`webui-server.ps1` (the site branches, §3.3).** Behind the inline backend test, and only under `plc-sim` and `plc-bench`:
+  - site 5, `Send-VacuumFrame`, becomes one masked `VALVE_SET`;
+  - site 5a, the all-valves route, becomes one `VALVE_SET` over the effective mask, and `machineState.last` names the effective count;
+  - site 6, `Move-NozzleR`, becomes a `MOVE_REL` on axis 8+(n-1), refused with `nozzle_r8_parked` on nozzles 5 and 7;
+  - site 4, `Move-NozzleZ`, becomes a `MOVE_ABS` on a known Z or a bounded up `MOVE_REL` on an unknown Z, with the window and scale checks and the pending-Z belief. A Z-down move is refused with `gantry_token` until step S10;
+  - site 7, `Start-BlowPair`, is refused with `head_plc_no_blow` before anything is sent.
+
+  Sites 1, 2 and 3 (the Invoke-HeadInit sequence) and site 10 (the lamp) are not in this step's branches: S11 owns site 1 and 3, and S13 owns the lamp. Site 2 is open, see below.
+
+**What this step does not change.**
+- `vendor-udp` is the default and is byte-identical: the same frames, in the same order. Every new branch sits behind `-cne 'vendor-udp'`, and `scripts/test_cycle_guards.ps1`'s 22 datagrams are unchanged.
+- No motion is commanded, no PLC is written to by anything but the mock, and `docs/HEAD-PLC-GATE.json` is not touched. The verdict stays NO-GO.
+- Decision 16 is not decided. The parent-death STOP_REQ and the STOPACK path keep their S8b text. Decision 17 is implemented as its recommended option A, labelled "pending decision 17" in the code, and is not decided by this step.
+- The head PLC's Z-down path stays closed until S10. Before S10 a Z-down move under `plc` is refused by the sidecar with `why=token`, as well as by the vendor gate `Get-NozzleZMoveRefusal`. The vendor gate is the only Z-down check that existed before this step, so the sidecar's refusal is an added, fail-closed layer, not a replacement for it.
+- No lease, staleness or cause rule is changed, and no journal kind is added. The `head.plc_ticket` kind keeps no owner step (open).
+
+**Departures, stated before the code.**
+1. A Z-down move is refused at the sidecar with `why=token` until the gantry token exists (S10). §3.4 names `why=token` only for a Z REQ while G is held or a `TOK` is pending. Under S9 no G exists, so the refusal is a fail-closed reading, and it is this step's own.
+2. R axes 12 and 14 (nozzles 5 and 7) are refused with `why=r8` on the sidecar. §3.4 names the identifier only for the Z axes 4 and 6 and for SET_COUNT. The parking choice of decision 17 is the reason for the R axes, and `why=r8` is the identifier the design already uses for the parked nozzles.
+3. The sidecar's dispatch checks run inside the queued writer's worker, in the link's `send_command`, immediately before the write. They do not run at receipt. A command can therefore wait in the queue (max 5.0 s) and then be refused, which is the design's intent in §3.4 ("re-checks each item ... immediately before writing it").
+
+**Not done in this step, and the step that owns each.** The restart classification of a SEQ left unresolved (the consumed and written-not-consumed cases of §2.3, with `RESTART lost=` and the `head.plc_ticket` journal row) is open, owned by no step yet, and the sidecar still sends only `RESTART boot=` and `UNRESOLVED`. Site 2 (the vacuum-off inside Invoke-HeadInit) is open until S11, which owns Invoke-HeadInitPlc. Gantry-token refusals other than the Z-down refusal of departure 1 are S10's. Any part that is not written when the step ends is named in its status paragraph in `docs/HEAD-BACKEND.md` section 10, and the addendum of this entry records what the tests showed.
+
+**Residuals, restated and not softened.** The bullets below are the residual list of step S8b, copied as they stand. This step adds no residual beyond the list. Under `plc` the sidecar refuses every Z-down move until S10, so no nozzle is lowered under `plc-sim` or `plc-bench` before S10. That refusal is a host-side rule, not a safety function, and the residual list below stands.
+
+- ⚠ The E-stop is single-channel and needs a person. It is installed and cuts the motor power path, and nothing stops this machine automatically except software that may itself have failed. Its state is mapped to no controller input, so a press is not recorded, and `STOP_CAUSE` has no E-stop value.
+- ⚠ There is no external device monitoring (EDM) and no guard interlock.
+- ⚠ No controller or drive enforces a travel limit. The gantry's soft limits live only in this server, and the head PLC's Z limits apply only to commands that carry a valid count.
+- ⚠ Y1 and Y2 racking is undetected on every topology described in this repo.
+- ⚠ The vendor boards acknowledge nothing. "Sent" means "left this PC".
+- ⚠ The effect of 106r on a Z lift is unproven, and its warning stays in every stop text.
+- ⚠ A stop must reach three controllers over three links. Only the E-stop is known to reach all three. The arm gate and the admission check are per command, not per link. This step adds no model of a stop accepted by two of the three. Residual 8 of `docs/HEAD-BACKEND.md` stays open.
+- ⚠ The lease, the staleness rule, the wait texts and the causes are host-side rules. They are not a safety function, and the PLC does not see the lease. A watchdog trip on the PLC is the designed stop when the beat stops, and that is unproven until G6 (residual 11 of `docs/HEAD-BACKEND.md`).
+- ⚠ **The lease can be stale for 5.2 s.** A main-thread request with no lease point, of 5.0 s, leaves a gap of 5 211 to 5 213 ms between lease sends, against a lease timeout of 1 500 ms (measured above). While armed, the heartbeat stops and the PLC's watchdog trips by design. While disarmed, a gap of 5 s or more makes the sidecar exit as an orphan, and the supervisor restarts it, within its budget of five restarts in five minutes. A route that holds the main thread for a long time, without serving the stop, is the cause. Open: which routes do so, and whether they should serve the stop (step S8b does not change them).
+- ⚠ The head PLC is an uncertified device with opaque firmware and unknown retention, and its Ethernet writes are unauthenticated.
+- ⚠ A verdict of ACKNOWLEDGED shows that the PLC latched the stop and consumed STOP_REQ. It does not show that the axes stopped.
+- ⚠ The parent-death STOP_REQ is an extra beside watchdog starvation, and it is written only while the PLC is armed. It is pending decision 16, not decided, and it does not reach the PLC if #2 is down and cannot reconnect in time.
+- ⚠ While the sidecar has no PLC connection, a head-PLC cause cannot come from the PLC at all. In S8b the sidecar has connections, so a cause can now come from the PLC under `plc-sim` against the mock. On the machine nothing is connected, and the link-down state is the honest state there.
+
+**Checks the step is written to pass.** `head-plc/host/test_head_link_service.py` (its S9 cases: the REQ answers, each dispatch refusal, DROPPED on a stop, the ST masks and counts), `scripts/test_head_plc_translate.ps1` (extended from its S3 guard assertion: the conversions, the window, the count readback with unequal scales, the DONE rule, the masks, the beliefs, the R8 parking, and the vendor refusal of `Submit-HeadPlcOp`), `scripts/test_head_backend_isolation.ps1` (the call list gains the S9 calls), `scripts/test_head_backend_resolve.ps1` and `scripts/test_cycle_guards.ps1` (unchanged expectations), `python3 -I -m unittest discover -s head-plc/host -p "test_head_*.py"`, and the full `scripts/run_ps_tests.ps1` under pwsh 7.4.14. Windows PowerShell 5.1 is not available in this environment, so its constructs are checked by reading and by the syntax-tree tests.
+
+**Commit order.** This entry, the in-place marks in `docs/HEAD-BACKEND.md` (section 3.1, section 9.3, section 10 and decision 17 of section 12) and the note in `head-plc/INTERFACE.md` section 4.8 are the first commit, "SAFETY-RESIDUALS and design docs: step S9". The code and the tests are the second, "step S9: head PLC translator, site branches, dispatch checks". Any addendum that records what the tests showed, or a departure found after the code, is a third commit, as in S8.

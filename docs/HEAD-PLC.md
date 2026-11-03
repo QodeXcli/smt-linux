@@ -478,7 +478,7 @@ The register contract is `head-plc/INTERFACE.md`. Its properties:
   Until then this line read "DECISION REQUIRED, NOT MADE (gate G6)". The decision meets G6's "decided" clause only: the
   ladder proof on the bench and T13 (the stop path does not block) are still required, and G6 stays NOT PASSED.
 - *Added 2026-11-02 (design).* **How the host design implements H12, H14 and H15** (`docs/HEAD-BACKEND.md`
-  §2.1, §2.3, §2.4, §6.3 and §7.3; the 2026-11-02 design entry). Nothing of it is written yet beyond the documents.
+  §2.1, §2.3, §2.4, §6.3 and §7.3; the 2026-11-02 design entry). Nothing of it is written yet beyond the documents. [Superseded in place by the step S7 status of `docs/HEAD-BACKEND.md` section 10: the stop leg is written (step S5) and wired under `plc-sim` and `plc-bench` (step S6), and step S7 writes the sidecar skeleton, with no PLC connection yet.]
   - **The queue and the link worker** are connection #1 of a Python sidecar, `head_link_service.py`, which the
     server starts. Every mailbox command (ARM, DISARM, CLEAR_FAULT, SET_COUNT, MOVE_ABS, MOVE_REL, VALVE_SET) goes
     through that queue, and its results come back separately as tickets; the config write is run by the link worker
@@ -520,6 +520,8 @@ The register contract is `head-plc/INTERFACE.md`. Its properties:
   *Status, 2026-11-03 (step S5).* The stop leg's code is written as `docs/HEAD-BACKEND.md` section 6.3 states it: `Fire()` writes STOP_REQ once; the keeper writes it a second time only when no reply to the first has come within 50 ms (pending decision 16, labelled in the code, not decided here); and the verdict is the rule of `plc_link._stop_readback`, replayed over `head-plc/host/stop_leg_vectors.txt`. Nothing calls it yet (step S6).
 
 ### 4.6 Host changes (later stage; nothing in `webui-server.ps1` or `cycle.ps1` is touched yet)
+
+[Superseded in place, 2026-11-03: the heading above is no longer true. `webui-server.ps1` and `headplc.ps1` have been touched since step S3, under the backend test only, and step S7 adds the sidecar's start, lease, supervision and Reconnect route. See `docs/HEAD-BACKEND.md` section 10.]
 
 - Keep the vendor frame strings as the internal command language. Put a pure translator and a
   typed link layer behind the name `Send-Head-Udp`. Keeping the name keeps the call-graph tests

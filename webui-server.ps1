@@ -8984,6 +8984,134 @@ function Invoke-StopHeadPlcFire($rec, [string]$src) {
     try { $rec['head_plc'] = $fire } catch { }
 }
 
+# ------------------------------------------------------------ the head PLC sidecar in the server (step S7b, docs/HEAD-BACKEND.md sections 2.1 to 2.6, 7.1 and 7.3)
+#
+# The sidecar's link is held here, on the main thread: its process, its ports and token, the thread whose id the lease must carry, the lease
+# clock and the supervisor (headplc.ps1 holds the state, the pure functions and the process functions). Every function below runs under
+# plc-sim and plc-bench only, and says so in its own test. The sidecar sends no beat, no ST and no write in this step, and it opens no
+# connection to a PLC, so a start, a restart, a loss or a stop changes nothing the PLC sees. Not a safety function. The standing residuals
+# hold: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-
+# enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+
+# The one TCP client of the sidecar (section 2.1). It is loopback only: the address is 127.0.0.1 and no other. The connect is bounded by
+# timeoutMs, and the socket is non-blocking after it, so no later send waits. Returns the socket, or $null. headplc.ps1 names no socket
+# class, so the client lives here.
+function Connect-HeadLinkSocket([int]$port, [int]$timeoutMs) {
+    $sock = $null
+    try {
+        $sock = New-Object -TypeName System.Net.Sockets.Socket -ArgumentList ([System.Net.Sockets.AddressFamily]::InterNetwork), ([System.Net.Sockets.SocketType]::Stream), ([System.Net.Sockets.ProtocolType]::Tcp)
+        $ar = $sock.BeginConnect([System.Net.IPAddress]::Loopback, $port, $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne($timeoutMs)) { $sock.Close(); return $null }
+        $sock.EndConnect($ar)
+        $sock.Blocking = $false
+        return $sock
+    } catch {
+        if ($null -ne $sock) { try { $sock.Close() } catch { } }
+        return $null
+    }
+}
+
+# Starts the sidecar and its link (section 2.2), on the main thread: the process and its READY (headplc.ps1), the nudge port set on the stop leg
+# after READY (SetNudgePort), the TCP connect, and the HELLO. $restart is $true for a restart the supervisor makes, which counts against the
+# window, and $false for the first start at boot and for the operator's Reconnect. A failure at any step stops what was started, and is a loss
+# for the supervisor, which schedules the next restart or stops. Under plc-sim and plc-bench only: under any other backend nothing runs.
+function Start-HeadLinkSidecar([bool]$restart) {
+    if (($script:headBackend -ceq 'plc-sim') -or ($script:headBackend -ceq 'plc-bench')) {
+        try {
+            $hl = $script:headLink
+            $now = Get-MonoMs
+            if ($restart) { Register-HeadLinkRestart $hl.sup $now }
+            $cfg = Read-HeadLinkConfig $hbFile
+            $st = Start-HeadLinkProcess $scriptDir $cfg
+            if (-not $st.ok) { [void](Register-HeadLinkLoss $hl.sup $now ([string]$st.why)); return }
+            $hl.proc = $st.proc
+            $hl.token = [string]$st.token
+            $hl.tcp = [int]$st.tcp
+            $hl.nudge = [int]$st.nudge
+            $hl.mainTid = [int][Threading.Thread]::CurrentThread.ManagedThreadId
+            $hl.lost = $false
+            $hl.lastLeaseMs = -1.0
+            $hl.leaseN = 0
+            $leg = $script:HeadPlcStopLegType -as [type]
+            if ($null -ne $leg) { $leg::SetNudgePort([int]$st.nudge) }
+            $sock = Connect-HeadLinkSocket ([int]$st.tcp) ([int]$script:HeadLinkConnectMs)
+            if ($null -eq $sock) {
+                [void](Stop-HeadLinkSidecar 0)
+                [void](Register-HeadLinkLoss $hl.sup $now 'the head PLC sidecar did not accept its HL1 connection within 2 s')
+                return
+            }
+            $hl.sock = $sock
+            $hello = Get-HeadLinkHelloLine ([string]$st.token) $PID ([int]$hl.mainTid)
+            $r = Send-HeadLinkLine $sock $hello
+            if ($r -ne 'sent') {
+                [void](Stop-HeadLinkSidecar 0)
+                [void](Register-HeadLinkLoss $hl.sup $now ('the HELLO was not sent to the head PLC sidecar: ' + $r))
+                return
+            }
+            $hl.sup.status = 'up'
+            $hl.sup.why = ''
+        } catch {
+            $why = 'the head PLC sidecar did not start: ' + $_.Exception.Message
+            try { [void](Stop-HeadLinkSidecar 0) } catch { }
+            try { [void](Register-HeadLinkLoss $script:headLink.sup (Get-MonoMs) $why) } catch { }
+        }
+    }
+}
+
+# One pass of the head PLC link on the main thread (section 7.1, step S7b). It runs once per pass of the main loop, after the tick, and never
+# inside a request's wait, so a request that waits sends no lease, as section 7.3 requires. It checks that the sidecar is running and that no
+# HL1 send was lost, sends the lease when one is due, and runs the supervisor, which starts the sidecar again when its backoff has run out. A
+# sidecar that is lost is stopped with BYE, and then killed. Under plc-sim and plc-bench only. Not a safety function: the lease is a host-side
+# rule the PLC does not see, and its absence is a watchdog trip only once G6 is passed (residual 11 of docs/HEAD-BACKEND.md).
+function Invoke-HeadLinkPass {
+    if (($script:headBackend -ceq 'plc-sim') -or ($script:headBackend -ceq 'plc-bench')) {
+        try {
+            $hl = $script:headLink
+            $now = Get-MonoMs
+            if ($hl.sup.status -ceq 'up') {
+                $why = ''
+                if (-not (Test-HeadLinkProcessAlive $hl.proc)) { $why = 'the head PLC sidecar exited' }
+                elseif ($hl.lost) { $why = 'an HL1 send to the head PLC sidecar was lost' }
+                elseif (-not (Test-HeadLinkMainThread ([int]$hl.mainTid) ([int][Threading.Thread]::CurrentThread.ManagedThreadId))) {
+                    $why = 'the lease would leave a thread that is not the main thread'
+                }
+                if (($why -eq '') -and (Test-HeadLinkLeaseDue ([double]$hl.lastLeaseMs) $now)) {
+                    $hl.leaseN = [long]$hl.leaseN + 1
+                    $line = Get-HeadLinkLeaseLine ([long]$hl.leaseN) ([int]$hl.mainTid) $false ([long]$hl.stopGen) ([long]0)
+                    $r = Send-HeadLinkLine $hl.sock $line
+                    if ($r -eq 'sent') { $hl.lastLeaseMs = $now } else { $why = 'the lease was not sent to the head PLC sidecar: ' + $r }
+                }
+                if ($why -ne '') {
+                    [void](Stop-HeadLinkSidecar 0)
+                    [void](Register-HeadLinkLoss $hl.sup $now $why)
+                }
+            }
+            if ((Get-HeadLinkDueAction $hl.sup $now) -ceq 'restart') { Start-HeadLinkSidecar $true }
+        } catch {
+            Write-TickFault $_ "head_link"
+        }
+    }
+}
+
+# The operator's Reconnect (POST /api/head-plc/reconnect, section 2.6, step S7b). The route has already refused a run that is active or paused,
+# and an armed machine. The sidecar that is running, if any, is stopped with BYE and the bounded kill, the supervisor's history is cleared (a new
+# budget: departure 3 of docs/SAFETY-RESIDUALS.md, step S7b), and the sidecar is started at once. Under plc-sim and plc-bench only. Returns the
+# supervisor's status, or 'none' under any other backend.
+function Invoke-HeadLinkReconnect {
+    if (($script:headBackend -ceq 'plc-sim') -or ($script:headBackend -ceq 'plc-bench')) {
+        try {
+            $hl = $script:headLink
+            [void](Stop-HeadLinkSidecar ([int]$script:HeadLinkByeMs))
+            Reset-HeadLinkSupervisor $hl.sup
+            Start-HeadLinkSidecar $false
+            return ([string]$hl.sup.status)
+        } catch {
+            return 'error'
+        }
+    }
+    return 'none'
+}
+
 # The stop core. Returns nothing, whatever happens: a PowerShell function's pipeline output IS
 # its return value, and its callers' returns are read (Test-EncoderLimits, Test-StopRequested).
 function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '') {
@@ -10144,6 +10272,12 @@ function Get-RunBusyRefusal([string]$path, [string]$on = "") {
     return @{ text = "Busy: a run is in progress - pause or stop it first"; code = "run_busy" }
 }
 
+# The head PLC sidecar (step S7b, docs/HEAD-BACKEND.md section 2.2): started once, here, before the request loop and after the stop leg, under
+# plc-sim and plc-bench only. A failed start is a loss for the supervisor, which starts it again on its backoff, and the server runs on either
+# way. Not a safety function: the sidecar sends no beat and no write in this step.
+if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+    try { Start-HeadLinkSidecar $false } catch { }
+}
 while ($listener.IsListening) {
     # One pass: wait up to $script:requestWaitMs for a request, then take every request that is
     # waiting and serve them in the order Get-ReadyRequests left them, STOP first. The tick runs
@@ -11648,6 +11782,29 @@ while ($listener.IsListening) {
             # residuals are the ones stated at /api/park: the E-stop is single-channel and needs a person,
             # no EDM, no guard interlock, no controller-enforced travel limit, racking undetected, a Z
             # height is a belief, and no software stop is proven to reach the head board's Z lifts.
+            # The operator's Reconnect of the head PLC sidecar (step S7b, docs/HEAD-BACKEND.md section 2.6, POST /api/head-plc/reconnect). Refused with
+            # head_plc_reconnect_busy while a run is active or paused, or the machine is armed (Get-HeadPlcReconnectRefusal). A running run is refused
+            # earlier, by the busy allowlist (run_busy), since this route is on no allowlist. Under any other backend it is refused and does nothing.
+            # Otherwise the sidecar is stopped with BYE and the bounded kill, the supervisor's history is cleared, and the sidecar is started again.
+            # Not a safety function: the sidecar sends no beat and no write in this step. Residuals, unchanged: the E-stop is single-channel and
+            # needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking
+            # (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+            if ($urlPath -eq "/api/head-plc/reconnect") {
+                if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+                    try {
+                        $rr = Get-HeadPlcReconnectRefusal ([bool](Test-RunActive)) ([bool]$machineState.armed)
+                        if ($null -ne $rr) { Send-Refusal $rr.text $rr.code; continue }
+                        $hlStatus = [string](Invoke-HeadLinkReconnect)
+                        Send-Json @{ ok = ($hlStatus -ceq 'up'); status = $hlStatus; backend = [string]$script:headBackend }
+                    } catch {
+                        Send-Refusal 'Reconnect failed: the head PLC sidecar could not be started (see the journal).' 'head_plc_reconnect_failed'
+                    }
+                    continue
+                }
+                Send-Refusal 'head_backend_refused: the head PLC is not wired under this backend, so there is no sidecar to reconnect.' 'head_backend_refused'
+                continue
+            }
+
             if ($urlPath -eq "/api/head/purge") {
                 $noz = [int]($request.QueryString["nozzle"])
                 # Production-cycle plan step 12: the gate, the pulse's range (20..300 ms) and the pulse itself are
@@ -12452,10 +12609,19 @@ while ($listener.IsListening) {
         $tickError = $_
         Write-JournalOutsideRequest "tick" { Write-JournalException $tickError "" "" }
     }
+    # The head PLC link (step S7b, docs/HEAD-BACKEND.md section 7.1): once per pass, after the tick, so a request that waits sends no lease
+    # (section 7.3). It sends the lease when one is due, checks the sidecar, and runs the supervisor. Under plc-sim and plc-bench only, and it
+    # never throws. Not a safety function: the lease is a host-side rule that the PLC does not see (see the section above Connect-HeadLinkSocket).
+    Invoke-HeadLinkPass
 }
 # With what Test-JournalRate still held back, so no ZMC execute error or cross-origin request
 # goes uncounted.
 Write-Journal "server.stop" "The server's request loop ended." @{ suppressed = (Get-JournalSuppressed) }
+# The head PLC sidecar (step S7b, docs/HEAD-BACKEND.md section 7.3): BYE, a wait of at most HeadLinkByeMs for its exit, then the kill. Under
+# plc-sim and plc-bench only. The stop leg's keeper is not disposed here: that is open in step S7b (section 7.3, step 3).
+if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+    try { [void](Stop-HeadLinkSidecar ([int]$script:HeadLinkByeMs)) } catch { }
+}
 
 $feederSync.run = $false
 try { $feederShell.Dispose() } catch {}

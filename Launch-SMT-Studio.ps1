@@ -381,6 +381,13 @@ function Stop-Ours {
         # racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; and the effect of
         # 106r on a Z lift is unproven.
         elseif ($cl -like "*\journal_service.py*") { $what = "journal" }
+        # The head PLC sidecar (step S7b, docs/HEAD-BACKEND.md section 2.2) is matched by its file name with the folder before it, as the
+        # journal is, so a run of scripts\test_head_link_service.py is not one of ours. The server starts it as "$root\head_link_service.py" under
+        # plc-sim or plc-bench, and a launch kills it with the old server, as it kills the journal. ⚠ This is a kill without a disarm and it is
+        # not a stop of the PLC: in step S7b the sidecar sends no beat and no write. The standing residuals are unchanged: a
+        # single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced
+        # travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; and the effect of 106r on a Z lift is unproven.
+        elseif ($cl -like "*\head_link_service.py*") { $what = "head_link" }
         if (-not $what) { continue }
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
         @{ pid = [int]$p.ProcessId; what = $what }

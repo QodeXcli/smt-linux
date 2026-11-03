@@ -59,6 +59,9 @@
 #       exited, writes nothing else to the pipeline and raises nothing. Open-ProcessHandle makes
 #       an object looked up by id (what 5.1's Start-Process hands back) keep its handle, and
 #       raises nothing for $null or a process already gone. Each start is followed by it.
+#   (9) Stop-Ours matches the head PLC sidecar (head_link_service.py, step S7b) by its file name
+#       with its folder before it, as it matches the journal service; a test run of
+#       scripts\test_head_link_service.py from this folder is not matched.
 #
 # WARNING The journal is a RECORD, not a safety function, and a green run here says nothing about
 # the machine. The disarm at the window's close is the software's disarm: "ok" means the server
@@ -138,6 +141,15 @@ Check ($stopOurs.Count -eq 1 -and $stopOurs[0].Extent.Text.Contains('"*\journal_
 # scripts\test_journal_service.py from this folder (which a bare "journal_service.py" would match).
 $jPat = $(if ($src -match '\$cl -like "([^"]*journal_service\.py\*)"') { [string]$Matches[1] } else { "" })
 Check ($jPat -eq '*\journal_service.py*' -and ('"C:\SMT-Studio\journal_service.py" --data-root "C:\SMT Data"' -like $jPat) -and -not ('C:\SMT-Studio\scripts\test_journal_service.py' -like $jPat)) "(8) Stop-Ours matches the journal service by its file name with its folder before it (pattern '$jPat'): the launcher's own service is stopped, a test run of test_journal_service.py from this folder is not"
+# (9) The head PLC sidecar (step S7b, docs/HEAD-BACKEND.md section 2.2) is matched the same way, as "head_link": the command line the server gives it
+# (the interpreter with -I, then the quoted script path, then the arguments of Get-HeadLinkArguments) must match, and a test run of
+# scripts\test_head_link_service.py from this folder must not. The pattern is taken from the source, as the journal's is.
+$hPat = $(if ($src -match '\$cl -like "([^"]*head_link_service\.py\*)"') { [string]$Matches[1] } else { "" })
+$hLine = '"C:\Python314\python.exe" -I "C:\SMT-Studio\head_link_service.py" --parent-pid 4242 --host 192.168.3.10 --port 502 --mode plc-bench'
+$hOk = ($hPat -eq '*\head_link_service.py*') -and ($hLine -like $hPat) -and -not ('"C:\Python314\python.exe" -I "C:\SMT-Studio\scripts\test_head_link_service.py"' -like $hPat)
+$hBranch = $src.Contains('elseif ($cl -like "*\head_link_service.py*") { $what = "head_link" }')
+$hPinned = ($hOk -and $hBranch)
+Check $hPinned "(9) Stop-Ours matches the head PLC sidecar by its file name with its folder before it, as head_link (pattern '$hPat'): the server's own sidecar is stopped, a test run of test_head_link_service.py from this folder is not"
 # Stop-Started kills through the Process object it was given, whose handle was kept at the start.
 # A Stop-Process, taskkill or a kill by process id there would reach a process that took a reused PID.
 $ssFn = @($top | Where-Object { $_ -is $FuncAst -and $_.Name -eq 'Stop-Started' })

@@ -5,9 +5,8 @@
 # What it checks:
 #   (1) webui-server.ps1 dot-sources headplc.ps1 behind Test-Path. The backend default (vendor-udp) comes before the resolution,
 #       and the resolution (Resolve-HeadBackend) comes before the first top-level Try-ConnectZmc call.
-#   (2) Of the root-level scripts, only webui-server.ps1 calls a function that headplc.ps1 defines, and it calls exactly five:
-#       Resolve-HeadBackend, Invoke-HeadEvidenceCheck, Invoke-HeadBackendLatch, Get-HeadArmRefusal and Get-HeadBackendStatus
-#       (the last is the status block's one call, docs/HEAD-BACKEND.md section 1.6). Each call sits inside a
+#   (2) Of the root-level scripts, only webui-server.ps1 calls a function that headplc.ps1 defines, and it calls exactly the
+#       functions listed in $wantHits below (the set; each is named where it is first added, in the comments there). Each call sits inside a
 #       try block, inside an if that tests $script:headBackend or ${function:<the callee>}. The other root scripts do not name any
 #       headplc function at all, in code or in comments, so a parse error in one of them cannot hide a call.
 #   (3) headplc.ps1 calls none of the functions that send to a board or move a machine (the frame senders, Try-ConnectZmc,
@@ -183,9 +182,20 @@ try {
     }
     # Step S3b adds Get-HeadBackendStatus, the status block's one call (docs/HEAD-BACKEND.md section 1.6), guarded in webui-server.ps1.
     # Step S6 adds the head PLC stop leg's three calls (docs/HEAD-BACKEND.md section 6.2), each behind the backend test or its ${function:} guard.
-    $wantHits = @('Get-HeadArmRefusal', 'Get-HeadBackendStatus', 'Invoke-HeadBackendLatch', 'Invoke-HeadEvidenceCheck', 'Invoke-HeadPlcStopFire', 'Resolve-HeadBackend', 'Start-HeadPlcStopLeg', 'Update-HeadPlcStopVerdict')
-    $gotHits = @($hitsInServer | Sort-Object)
-    Check (((@($gotHits)) -join ',') -ceq ((@($wantHits)) -join ',')) ('(2) webui-server.ps1 calls exactly the eight headplc functions (found: ' + ($gotHits -join ', ') + ')')
+    # Step S7b adds the sidecar's calls (docs/HEAD-BACKEND.md sections 2.2 to 2.6, 7.1 and 7.3): the process, the HL1 line and its socket
+    # send, the supervisor, the lease, the STOPPED line through Invoke-HeadPlcStopFire, the Reconnect refusal and the BYE-and-kill stop.
+    # The list is a set: a name that is called in more than one place is listed once.
+    $wantHits = @(
+        'Get-HeadArmRefusal', 'Get-HeadBackendStatus', 'Get-HeadLinkDueAction', 'Get-HeadLinkHelloLine', 'Get-HeadLinkLeaseLine',
+        'Get-HeadPlcReconnectRefusal', 'Invoke-HeadBackendLatch', 'Invoke-HeadEvidenceCheck', 'Invoke-HeadPlcStopFire', 'Read-HeadLinkConfig',
+        'Register-HeadLinkLoss', 'Register-HeadLinkRestart', 'Reset-HeadLinkSupervisor', 'Resolve-HeadBackend', 'Send-HeadLinkLine',
+        'Start-HeadLinkProcess', 'Start-HeadPlcStopLeg', 'Stop-HeadLinkSidecar', 'Test-HeadLinkLeaseDue', 'Test-HeadLinkMainThread',
+        'Test-HeadLinkProcessAlive', 'Update-HeadPlcStopVerdict'
+    )
+    $gotHits = @($hitsInServer | Sort-Object -Unique)
+    $missingHits = @($wantHits | Where-Object { $gotHits -notcontains $_ })
+    $extraHits = @($gotHits | Where-Object { $wantHits -notcontains $_ })
+    Check (($missingHits.Count -eq 0) -and ($extraHits.Count -eq 0)) ('(2) webui-server.ps1 calls exactly the ' + $wantHits.Count + ' headplc functions listed in $wantHits (found: ' + ($gotHits -join ', ') + '; missing: ' + ($missingHits -join ', ') + '; extra: ' + ($extraHits -join ', ') + ')')
     $unguarded = @($serverGuarded | Where-Object { $_.EndsWith('=False') })
     Check ($unguarded.Count -eq 0) ('(2) every headplc call in webui-server.ps1 is inside a try and an if on the backend or its ${function:} guard' + $(if ($unguarded.Count -gt 0) { ' (unguarded: ' + ($unguarded -join '; ') + ')' } else { '' }))
     Check ($otherHits.Count -eq 0) ('(2) no other root-level script names a headplc function' + $(if ($otherHits.Count -gt 0) { ' (' + ($otherHits -join '; ') + ')' } else { '' }))

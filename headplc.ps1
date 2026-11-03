@@ -1443,26 +1443,33 @@ function Start-HeadPlcStopLeg([string]$hbPath) {
 # loaded or the fire throws. The server calls this only under plc-sim and plc-bench. Fire sends the nudge first (it is sent only once a
 # nudge port is set, which is step S7) and then the STOP_REQ write. Nothing is waited for here: the verdict is read by
 # Update-HeadPlcStopVerdict on a later tick.
+# [Superseded in place by step S7b: the nudge port is set after READY, by Start-HeadLinkSidecar. After the Fire, this function also sends the
+# HL1 STOPPED line, on the main thread, whatever the outcome (Send-HeadLinkStopped). Pending decision 16 still governs the double write and
+# the nudge's place, which this step does not change.]
 function Invoke-HeadPlcStopFire([string]$src) {
     if (($script:headBackend -cne 'plc-sim') -and ($script:headBackend -cne 'plc-bench')) {
         return @{ outcome = 'NOT_SENT'; seq = -1; why = 'the head PLC stop leg is not fired under ' + [string]$script:headBackend }
     }
+    $fire = @{ outcome = 'NOT_SENT'; seq = -1; why = [string]$script:headPlcStopWhy }
     $leg = $null
     if ([string]$script:headPlcStopType -ne '') { $leg = ([string]$script:headPlcStopType) -as [type] }
-    if ($null -eq $leg) {
-        return @{ outcome = 'NOT_SENT'; seq = -1; why = [string]$script:headPlcStopWhy }
+    if ($null -ne $leg) {
+        try {
+            $out = [string]$leg::Fire($src)
+            $seq = [int]$leg::LatestSeq
+            $why = ''
+            if ($out -ceq 'COALESCED') { $why = 'the STOP_REQ write is queued for the link; the verdict is pending' }
+            if ($out -ceq 'SENT') { $why = 'the STOP_REQ write left this PC; the verdict is pending' }
+            if ($out -ceq 'NOT_SENT') { $why = 'the STOP_REQ write did not leave this PC' }
+            $fire = @{ outcome = $out; seq = $seq; why = $why }
+        } catch {
+            $fire = @{ outcome = 'NOT_SENT'; seq = -1; why = 'the head PLC stop leg threw: ' + $_.Exception.Message }
+        }
     }
-    try {
-        $out = [string]$leg::Fire($src)
-        $seq = [int]$leg::LatestSeq
-        $why = ''
-        if ($out -ceq 'COALESCED') { $why = 'the STOP_REQ write is queued for the link; the verdict is pending' }
-        if ($out -ceq 'SENT') { $why = 'the STOP_REQ write left this PC; the verdict is pending' }
-        if ($out -ceq 'NOT_SENT') { $why = 'the STOP_REQ write did not leave this PC' }
-        return @{ outcome = $out; seq = $seq; why = $why }
-    } catch {
-        return @{ outcome = 'NOT_SENT'; seq = -1; why = 'the head PLC stop leg threw: ' + $_.Exception.Message }
-    }
+    # Step S7b: the HL1 STOPPED line follows the Fire whatever its outcome, so the sidecar's generation moves on every stop the server served
+    # under plc, including one whose leg was not loaded (departure 5 of docs/SAFETY-RESIDUALS.md, step S7b). A failure here is not the stop's.
+    try { [void](Send-HeadLinkStopped) } catch { }
+    return $fire
 }
 
 # The head verdict of the latest stop (step S6, docs/HEAD-BACKEND.md section 6.2), read by the tick. When the keeper has published the verdict of
@@ -1497,3 +1504,366 @@ function Update-HeadPlcStopVerdict {
     $ls.head_seq = 0
     return $legs
 }
+
+# ------------------------------------------------------------ the head PLC sidecar in the server (step S7b, docs/HEAD-BACKEND.md sections 2.2 to 2.6)
+
+# The sidecar is head_link_service.py, started by webui-server.ps1 under plc-sim and plc-bench only (section 2.2, narrowed by step S7b). The
+# functions below build its command line, read its READY line, make its HELLO and lease lines, send HL1 lines without blocking, keep the
+# supervisor's restart budget and stop the process. Every socket is in webui-server.ps1: this file names no socket class, as
+# test_head_backend_isolation.ps1 (3) requires. Nothing here sends to a machine address, writes to a PLC, commands motion or powers anything.
+# The sidecar opens no connection to a PLC in step S7b, and every socket this step opens is a loopback socket.
+#
+# Standing residuals, restated (not softened). This section closes none of them.
+# - The E-stop is single-channel and needs a person. Nothing stops this machine automatically except software that may itself have failed.
+# - There is no external device monitoring (EDM) and no guard interlock.
+# - No controller or drive enforces a travel limit. Y1 and Y2 racking is undetected.
+# - The vendor boards acknowledge nothing: "sent" means "left this PC".
+# - The effect of 106r on a Z lift is unproven.
+# - A stop must reach three controllers over three links. Nothing models a stop accepted by two of the three (residual 8).
+# - The sidecar is not a safety function. Its lease, its orphan exit and its supervisor's restart budget are host-side rules that the PLC
+#   does not see. A watchdog trip on the PLC is the designed stop when the beat stops, and that is unproven until G6 (residual 11).
+# - While the sidecar is down, the nudge and the HL1 STOPPED line have nothing to reach. Nothing in step S7b depends on the sidecar.
+#
+# Pending decision 16 governs the parent-death STOP_REQ on #2, which is step S8's and is not written here. Decision 17 is not reached here.
+
+$script:HeadLinkReadyMs = 5000             # section 2.2, step 2: READY within 5 s
+$script:HeadLinkConnectMs = 2000           # section 2.5: the TCP connect within 2 s
+$script:HeadLinkByeMs = 1000               # section 7.3: the sidecar exits within 1 s of BYE, or it is killed
+$script:HeadLinkLeaseMs = 250              # section 2.5: the lease cadence
+$script:HeadLinkBackoffS = @(1, 2, 5, 10)  # section 2.6: the backoff before a restart, by the restarts already in the window
+$script:HeadLinkRestartMax = 5             # section 2.6: at most five restarts ...
+$script:HeadLinkRestartWindowMs = 300000   # ... in five minutes
+
+# The quoting rule of scripts/run_ps_tests.ps1 (ConvertTo-ArgText), copied and not shared with the Python: one argument, quoted when it holds a
+# space or a quote, with the backslashes before a quote doubled, and the backslashes at its end doubled, so that the closing quote is not escaped.
+function ConvertTo-HeadLinkArgText([string]$a) {
+    if ($a -ne '' -and $a -notmatch '[\s"]') { return $a }
+    $q = $a -replace '(\\*)"', '$1$1\"'
+    $q = $q -replace '(\\+)$', '$1$1'
+    return '"' + $q + '"'
+}
+
+# The argument text the server starts the sidecar with (section 2.2): -I, the absolute quoted script path, the server's pid, the PLC's host
+# and port, and the mode. The path is written with a backslash, as the launcher's Stop-Ours matches \head_link_service.py.
+function Get-HeadLinkArguments([string]$root, [int]$parentPid, [string]$plcHost, [int]$plcPort, [string]$mode) {
+    $scriptPath = $root.TrimEnd('\', '/') + '\head_link_service.py'
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    return ('-I ' + (ConvertTo-HeadLinkArgText $scriptPath) + ' --parent-pid ' + $parentPid.ToString($inv) + ' --host ' + $plcHost +
+        ' --port ' + $plcPort.ToString($inv) + ' --mode ' + $mode)
+}
+
+# The READY line (section 2.2, step 1), `HL1 READY port=<tcp> nudge=<udp>`, which is the sidecar's only stdout line. The parse is strict: the
+# whole line must match, and each port must be 1 to 65535. Returns @{ ok; tcp; nudge; why }.
+function Read-HeadLinkReady([string]$line) {
+    $bad = @{ ok = $false; tcp = 0; nudge = 0; why = '' }
+    $m = [regex]::Match($line, '\AHL1 READY port=([0-9]{1,5}) nudge=([0-9]{1,5})\z')
+    if (-not $m.Success) { $bad.why = 'the first line of the sidecar is not an HL1 READY line'; return $bad }
+    $tcp = [int]$m.Groups[1].Value
+    $udp = [int]$m.Groups[2].Value
+    if (($tcp -lt 1) -or ($tcp -gt 65535) -or ($udp -lt 1) -or ($udp -gt 65535)) {
+        $bad.why = 'a port in the sidecar''s READY line is outside 1 to 65535'
+        return $bad
+    }
+    return @{ ok = $true; tcp = $tcp; nudge = $udp; why = 'READY' }
+}
+
+# A token of 128 random bits, as 32 lower-case hex digits (section 2.2, step 3). It goes to the sidecar's stdin, and never on its command line.
+function New-HeadLinkToken {
+    $bytes = New-Object byte[] 16
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    return (-join ($bytes | ForEach-Object { $_.ToString('x2') }))
+}
+
+function Test-HeadLinkToken([string]$token) {
+    return [regex]::IsMatch($token, '\A[0-9a-f]{32}\z')
+}
+
+# The HELLO line, the first line the server sends on the HL1 connection (section 2.2, step 3).
+function Get-HeadLinkHelloLine([string]$token, [int]$serverPid, [int]$mainTid) {
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    return ('HELLO token=' + $token + ' pid=' + $serverPid.ToString($inv) + ' main_tid=' + $mainTid.ToString($inv))
+}
+
+# A LEASE line (section 2.3). The server's main thread sends it; resetwin is 0 in step S7b, because no route opens the Reset window before step S11.
+function Get-HeadLinkLeaseLine([long]$n, [int]$tid, [bool]$resetWin, [long]$stopGen, [long]$armGen) {
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $rw = '0'
+    if ($resetWin) { $rw = '1' }
+    return ('LEASE n=' + $n.ToString($inv) + ' tid=' + $tid.ToString($inv) + ' resetwin=' + $rw + ' stopgen=' + $stopGen.ToString($inv) +
+        ' armgen=' + $armGen.ToString($inv))
+}
+
+# The STOPPED line the server sends after a stop it served (section 2.3). gen is the server's stop count; epoch_seen is the STOP_EPOCH the
+# server last read, which is 0 until step S8 reads ST.
+function Get-HeadLinkStoppedLine([long]$gen, [long]$epochSeen) {
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    return ('STOPPED gen=' + $gen.ToString($inv) + ' epoch_seen=' + $epochSeen.ToString($inv))
+}
+
+# Whether a lease is due (section 2.5): the first one always is, and then one every HeadLinkLeaseMs.
+function Test-HeadLinkLeaseDue([double]$lastMs, [double]$nowMs) {
+    if ($lastMs -lt 0) { return $true }
+    return (($nowMs - $lastMs) -ge $script:HeadLinkLeaseMs)
+}
+
+# Whether the lease would leave the thread the server recorded at start (section 7.1): the main thread, and only that one.
+function Test-HeadLinkMainThread([int]$recordedTid, [int]$currentTid) {
+    return (($recordedTid -gt 0) -and ($recordedTid -eq $currentTid))
+}
+
+# Whether a failed send is a WOULDBLOCK (section 2.3). The socket error is read from the exception the call carries, walking the inner exceptions,
+# by its SocketErrorCode, which names the error the same way on every platform: WouldBlock is 10035 on Windows, and .NET on Linux reports the
+# EAGAIN of a full buffer as the same value (its raw ErrorCode is 11 there, so a raw code is not compared). Duck-typed, so this file names no
+# socket class. False when no such error is found.
+function Test-HeadLinkWouldBlock($err) {
+    $e = $null
+    try { $e = $err.Exception } catch { return $false }
+    $depth = 0
+    while (($null -ne $e) -and ($depth -lt 8)) {
+        if ($null -ne $e.PSObject.Properties['SocketErrorCode']) { return ([string]$e.SocketErrorCode -ceq 'WouldBlock') }
+        $e = $e.InnerException
+        $depth = $depth + 1
+    }
+    return $false
+}
+
+# One HL1 line to the sidecar, through a non-blocking socket (section 2.3). The socket arrives as an object, because this file names no socket
+# class. The send is never waited for and never retried. A socket that is not writable now, a WOULDBLOCK (10035) on the send, a short write and
+# any other error are each HL1 loss, which the caller answers by restarting the sidecar. Returns 'sent', 'no_link' (there is no socket),
+# 'would_block', 'short_write' or 'error'.
+function Send-HeadLinkLine($sock, [string]$line) {
+    if ($null -eq $sock) { return 'no_link' }
+    $bytes = [System.Text.Encoding]::ASCII.GetBytes($line + "`n")
+    try {
+        if (-not $sock.Poll(0, [System.Net.Sockets.SelectMode]::SelectWrite)) { return 'would_block' }
+        $sent = [int]$sock.Send($bytes)
+        if ($sent -ne $bytes.Length) { return 'short_write' }
+        return 'sent'
+    } catch {
+        if (Test-HeadLinkWouldBlock $_) { return 'would_block' }
+        return 'error'
+    }
+}
+
+# The STOPPED line for one stop the server served (step S7b). Main thread only: Invoke-HeadPlcStopFire calls it after the leg's Fire returns.
+# gen is the server's stop count, kept here. A failed send is HL1 loss, and sets the lost flag that the pass answers. Nothing is waited for.
+function Send-HeadLinkStopped {
+    $hl = $script:headLink
+    if ($null -eq $hl) { return 'no_link' }
+    $hl.stopGen = [long]$hl.stopGen + 1
+    $r = Send-HeadLinkLine $hl.sock (Get-HeadLinkStoppedLine ([long]$hl.stopGen) 0)
+    if (($r -ne 'sent') -and ($r -ne 'no_link')) { $hl.lost = $true }
+    return $r
+}
+
+# The backoff before a restart (section 2.6): 1, 2, 5 and 10 s, by the 0-based index of the restart within the window. An index past the list
+# keeps its last value.
+function Get-HeadLinkBackoffS([int]$index) {
+    $list = @($script:HeadLinkBackoffS)
+    $i = $index
+    if ($i -lt 0) { $i = 0 }
+    if ($i -ge $list.Count) { $i = $list.Count - 1 }
+    return [int]$list[$i]
+}
+
+# The supervisor (section 2.6). status is 'none' (never started), 'starting' (a restart is being made), 'up', 'waiting' (a restart is due at
+# nextMs) or 'stopped' (the restart budget is spent, and only the operator's Reconnect starts the sidecar again). restartMs holds the times
+# of the restarts the supervisor made.
+function New-HeadLinkSupervisor {
+    return @{ status = 'none'; restartMs = @(); nextMs = -1.0; why = '' }
+}
+
+# The restarts whose time lies within the window that ends at nowMs. A restart exactly HeadLinkRestartWindowMs old has left the window.
+function Get-HeadLinkRestartsInWindow($restartMs, [double]$nowMs) {
+    $n = 0
+    foreach ($t in @($restartMs)) {
+        $age = $nowMs - [double]$t
+        if (($age -ge 0) -and ($age -lt $script:HeadLinkRestartWindowMs)) { $n = $n + 1 }
+    }
+    return $n
+}
+
+# The sidecar was lost: it exited, its HL1 send failed, or it did not start. The next restart is scheduled with the backoff for the restarts
+# already in the window, or, when the window already holds HeadLinkRestartMax restarts, the supervisor stops until the operator presses
+# Reconnect. Returns 'scheduled' or 'stopped'.
+function Register-HeadLinkLoss($sup, [double]$nowMs, [string]$why) {
+    $sup.nextMs = -1.0
+    $sup.why = $why
+    $inWindow = Get-HeadLinkRestartsInWindow $sup.restartMs $nowMs
+    if ($inWindow -ge $script:HeadLinkRestartMax) {
+        $sup.status = 'stopped'
+        $sup.why = $why + ': five restarts in five minutes, so the head PLC sidecar is stopped until the operator presses Reconnect'
+        return 'stopped'
+    }
+    $sup.nextMs = $nowMs + (1000.0 * (Get-HeadLinkBackoffS $inWindow))
+    $sup.status = 'waiting'
+    return 'scheduled'
+}
+
+# 'restart' when a restart is waiting and its time has come, otherwise 'none'.
+function Get-HeadLinkDueAction($sup, [double]$nowMs) {
+    if (($sup.status -ceq 'waiting') -and ($sup.nextMs -ge 0) -and ($nowMs -ge $sup.nextMs)) { return 'restart' }
+    return 'none'
+}
+
+# A restart the supervisor is about to make. Its time counts against the window, and the times that have left the window are dropped.
+function Register-HeadLinkRestart($sup, [double]$nowMs) {
+    $kept = @()
+    foreach ($t in @($sup.restartMs)) {
+        $age = $nowMs - [double]$t
+        if (($age -ge 0) -and ($age -lt $script:HeadLinkRestartWindowMs)) { $kept += [double]$t }
+    }
+    $kept += $nowMs
+    $sup.restartMs = @($kept)
+    $sup.nextMs = -1.0
+    $sup.status = 'starting'
+}
+
+# The operator's Reconnect (section 2.6). Step S7b reads it as a new budget: the history is cleared, so the press starts the sidecar at once.
+function Reset-HeadLinkSupervisor($sup) {
+    $sup.restartMs = @()
+    $sup.nextMs = -1.0
+    $sup.status = 'none'
+    $sup.why = ''
+}
+
+# The refusal of POST /api/head-plc/reconnect (section 8.1, step S7b): refused while a run is active, which Test-RunActive counts as paused as
+# well, and while the machine is armed. Pure. Returns @{ text; code }, or $null when the Reconnect may proceed.
+function Get-HeadPlcReconnectRefusal([bool]$runActive, [bool]$armed) {
+    if ($runActive -or $armed) {
+        return @{ text = 'Reconnect refused: a run is active (or paused) or the machine is armed. Stop or finish the run and disarm first.'; code = 'head_plc_reconnect_busy' }
+    }
+    return $null
+}
+
+# The interpreter path must be absolute (section 2.2). Whether the file exists is checked when the sidecar is started.
+function Test-HeadLinkPython([string]$python) {
+    if ([string]::IsNullOrEmpty($python)) { return $false }
+    return [System.IO.Path]::IsPathRooted($python)
+}
+
+# The settings of the start, from head-backend.json: the PLC's address and port (checked by Read-HeadPlcStopEndpoint), the mode (the backend
+# the server resolved, which must be plc-sim or plc-bench) and link.python. Nothing is sent. Returns @{ ok; python; host; port; mode; why }.
+function Read-HeadLinkConfig([string]$hbPath) {
+    $bad = @{ ok = $false; python = ''; host = ''; port = 0; mode = ''; why = '' }
+    if (($script:headBackend -cne 'plc-sim') -and ($script:headBackend -cne 'plc-bench')) {
+        $bad.why = 'the head backend is ' + [string]$script:headBackend + ', so no sidecar is started'
+        return $bad
+    }
+    $ep = Read-HeadPlcStopEndpoint $hbPath
+    if (-not $ep.ok) { $bad.why = [string]$ep.why; return $bad }
+    $python = ''
+    try {
+        $utf8 = New-Object System.Text.UTF8Encoding($false, $true)
+        $hb = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($hbPath, $utf8))
+        $python = [string](Get-HeadPropertyValue (Get-HeadPropertyValue $hb 'link') 'python')
+    } catch {
+        $bad.why = 'head-backend.json could not be read for the sidecar: ' + $_.Exception.Message
+        return $bad
+    }
+    if (-not (Test-HeadLinkPython $python)) { $bad.why = 'link.python is not an absolute path'; return $bad }
+    return @{ ok = $true; python = $python; host = [string]$ep.host; port = [int]$ep.port; mode = [string]$script:headBackend; why = 'link.python and the PLC endpoint are read' }
+}
+
+# Ends a process that is still running, and disposes it. Never throws.
+function Stop-HeadLinkProcessNow($proc) {
+    if ($null -eq $proc) { return }
+    try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
+    try { [void]$proc.WaitForExit(2000) } catch { }
+    try { $proc.Dispose() } catch { }
+}
+
+# Starts the sidecar process (section 2.2), on the main thread. It runs the interpreter with -I and the command line of Get-HeadLinkArguments.
+# Its standard input is redirected: the token goes there after READY, and the stream stays open, because EOF on it means the parent is gone.
+# Its standard output is redirected, and only the READY line is read from it. Its standard error is left to the server. READY is waited for
+# at most HeadLinkReadyMs. A missing or wrong READY line, or a process that exits before it, ends the process and is a failed start. Returns
+# @{ ok; proc; token; tcp; nudge; why }. The token is made here and returned, so that the HELLO carries the same one.
+function Start-HeadLinkProcess([string]$root, $cfg) {
+    $bad = @{ ok = $false; proc = $null; token = ''; tcp = 0; nudge = 0; why = '' }
+    if (-not $cfg.ok) { $bad.why = [string]$cfg.why; return $bad }
+    if (-not (Test-Path -LiteralPath ([string]$cfg.python) -PathType Leaf)) {
+        $bad.why = 'link.python is not a file: ' + [string]$cfg.python
+        return $bad
+    }
+    $token = New-HeadLinkToken
+    $cmdArgs = Get-HeadLinkArguments $root $PID ([string]$cfg.host) ([int]$cfg.port) ([string]$cfg.mode)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = [string]$cfg.python
+    $psi.Arguments = $cmdArgs
+    $psi.WorkingDirectory = $root
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $false
+    $psi.CreateNoWindow = $true
+    $p = $null
+    try { $p = [System.Diagnostics.Process]::Start($psi) } catch { $bad.why = 'the sidecar did not start: ' + $_.Exception.Message; return $bad }
+    if ($null -eq $p) { $bad.why = 'the sidecar did not start'; return $bad }
+    $pending = $p.StandardOutput.ReadLineAsync()
+    $got = $false
+    try { $got = $pending.Wait($script:HeadLinkReadyMs) } catch { $got = $false }
+    $line = ''
+    if ($got) { $line = [string]$pending.Result }
+    $rd = Read-HeadLinkReady $line
+    if ((-not $got) -or (-not $rd.ok)) {
+        Stop-HeadLinkProcessNow $p
+        if (-not $got) { $bad.why = 'the sidecar gave no READY line within 5 s' } else { $bad.why = [string]$rd.why }
+        return $bad
+    }
+    try {
+        $p.StandardInput.Write($token + "`n")
+        $p.StandardInput.Flush()
+    } catch {
+        Stop-HeadLinkProcessNow $p
+        $bad.why = 'the token could not be written to the sidecar: ' + $_.Exception.Message
+        return $bad
+    }
+    return @{ ok = $true; proc = $p; token = $token; tcp = [int]$rd.tcp; nudge = [int]$rd.nudge; why = 'READY' }
+}
+
+# Whether the sidecar process is still running. A process that cannot be asked is not running.
+function Test-HeadLinkProcessAlive($proc) {
+    if ($null -eq $proc) { return $false }
+    try { return (-not $proc.HasExited) } catch { return $false }
+}
+
+# The stop of the sidecar's process (section 7.3): it waits at most waitMs for the exit, which follows the BYE the caller sent, and kills it
+# when it has not gone. Returns 'none' (there is no process), 'exited' or 'killed'.
+function Stop-HeadLinkProcess($proc, [int]$waitMs) {
+    if ($null -eq $proc) { return 'none' }
+    $exited = $false
+    try { $exited = [bool]$proc.WaitForExit($waitMs) } catch { $exited = $false }
+    if ($exited) {
+        try { $proc.Dispose() } catch { }
+        return 'exited'
+    }
+    Stop-HeadLinkProcessNow $proc
+    return 'killed'
+}
+
+# The BYE-and-kill stop of the sidecar (section 7.3, step S7b): BYE on the HL1 socket when there is one, the wait and the kill of
+# Stop-HeadLinkProcess, then the socket is closed. It is called at shutdown, with HeadLinkByeMs, and by the operator's Reconnect. Returns the
+# outcome of the process stop, and never throws. It stops nothing else: the stop leg on #3 belongs to the server, and it is not touched here.
+function Stop-HeadLinkSidecar([int]$waitMs) {
+    $hl = $script:headLink
+    if ($null -eq $hl) { return 'none' }
+    if ($null -ne $hl.sock) { [void](Send-HeadLinkLine $hl.sock 'BYE') }
+    $how = 'none'
+    try { $how = [string](Stop-HeadLinkProcess $hl.proc $waitMs) } catch { $how = 'error' }
+    $hl.proc = $null
+    if ($null -ne $hl.sock) { try { $hl.sock.Close() } catch { } }
+    $hl.sock = $null
+    $hl.lost = $false
+    $hl.lastLeaseMs = -1.0
+    return $how
+}
+
+# The state of the link, held by webui-server.ps1 on the main thread: the process, the HL1 socket (an object made there), the ports and the
+# token, the main thread's id that the lease must come from, the lease clock, the lost flag that a failed HL1 send sets, the server's stop
+# count that the STOPPED line carries, and the supervisor.
+function New-HeadLinkState {
+    return @{ proc = $null; sock = $null; token = ''; tcp = 0; nudge = 0; mainTid = 0; leaseN = 0; lastLeaseMs = -1.0; lost = $false; stopGen = 0; sup = (New-HeadLinkSupervisor) }
+}
+
+$script:headLink = New-HeadLinkState

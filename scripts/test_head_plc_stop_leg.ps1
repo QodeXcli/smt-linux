@@ -1,0 +1,487 @@
+# Tests of the head PLC stop leg (docs/HEAD-BACKEND.md section 6.3; step S5): the C# class SmtHeadPlc.V1.HeadPlcStopLeg in
+# headplc.ps1, its keeper, and the parity vectors of head-plc/host/stop_leg_vectors.txt.
+#
+# WHAT IT CHECKS, in order.
+#  (1) The C# 5 source: plain ASCII with LF endings, no C# 6 feature, no lock statement and no untimed Monitor call, every
+#      TryEnter with a timeout, the keeper a background thread, no Thread.Sleep except the test instrument's, the nudge sent
+#      before the write in Fire, the constants (150 ms window, 20 ms gap, 1 s liveness, 50 ms resend), and the labels "pending
+#      decision 16" and "not a safety function". Each of these checks is run on a mutant of the source that it must catch.
+#  (2) The SHA-256 pin of that source, $sourcePin below. A change to the source changes the pin in the same commit.
+#  (3) The source compiles with Add-Type, as C# 5.
+#  (4) The constants the C# holds equal the header of stop_leg_vectors.txt, and the header's SHA-256 of plc_link.py is current.
+#  (5) The parity vectors: each row is replayed through HeadPlcStopLeg.Verdict and must give the verdict and count the file
+#      records. The file's rows are the same ones head-plc/host/test_head_stop_leg_vectors.py pins.
+#  (6) Fire with no stop door connected: NOT_SENT, published at once; the nudge datagram text is STOPPED src=<door|main|unknown>
+#      fire=<n> and is sent to the port set; an unknown source is recorded as unknown.
+#  (7) Fire never waits for a reply: with the stop door connected and no keeper running, Fire returns SENT and publishes no
+#      verdict. Against scripts/mock_plc_serve (head-plc/host/mock_plc_serve.py) on 127.0.0.1:
+#        - the keeper's verdict is ACKNOWLEDGED, and its fire is the latest;
+#        - a fire made while the send lock is held is COALESCED, and the keeper sends it once after the lock is freed;
+#        - with the no_stop_latch injection the verdict is SENT NOT CONFIRMED, with the count moved.
+#  (8) Against a loopback listener that never answers, under a fake clock (Step with a millisecond time of its own):
+#        - no verdict inside the 150 ms window, and the window closes with SENT NOT CONFIRMED;
+#        - exactly one resend (pending decision 16), and no later write;
+#        - three unanswered liveness reads (D100, every 1 s, 250 ms timeout) mark the link down.
+#  (9) No production code reaches the stop leg in step S5: no .ps1 file except this one names HeadPlcStopLeg]:: .
+#
+# WHAT IT OPENS. Loopback sockets only (127.0.0.1), and one head-plc/host/mock_plc_serve.py process per mock case, started
+# from this file and stopped at its end. Nothing is sent to any machine address, nothing is written to a PLC, nothing moves,
+# and nothing is powered. The fake-clock cases pass their own times to Step.
+#
+#   pwsh -NoProfile -File scripts/test_head_plc_stop_leg.ps1                                  (CI)
+#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\test_head_plc_stop_leg.ps1  (the machine PC, 5.1)
+#
+# This file is written to run under pwsh 7 and under Windows PowerShell 5.1. No PowerShell and no C# compiler was available
+# where it was written: it was checked by reading and by the Python parity (test_head_stop_leg_vectors.py) only. It has not
+# been run on either shell, and no result of it is claimed.
+#
+# WARNING. None of this is a safety function. A green run says that the C# matches its pin, compiles, replays the vectors and
+# behaves as its loopback cases show. It says nothing about the head board, the stop path on the machine, or whether the PLC
+# acts on a stop. ACKNOWLEDGED shows that the PLC latched the stop and consumed STOP_REQ; it does not show that an axis stopped.
+# The standing residuals are unchanged (docs/SAFETY-RESIDUALS.md, 2026-11-03, step S5): the E-stop is single-channel and needs
+# a person, and nothing stops this machine automatically except software that may itself have failed; there is no external
+# device monitoring and no guard interlock; no controller or drive enforces a travel limit; racking is undetected; the vendor
+# boards acknowledge nothing; and the head leg of a software stop reaches no device in this step.
+
+$ErrorActionPreference = 'Stop'
+
+$Root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $Root 'headplc.ps1')
+
+# The SHA-256 of the C# source as headplc.ps1 holds it (the LF form, no final newline). Computed by
+#   python3 -I head-plc/host/gen_stop_leg_vectors.py --source-pin
+$sourcePin = 'c2b4f88999e555f3831ca42eb402fed2380a03fc17b016d84faf274d2d38d051'
+
+$script:total = 0
+$script:fails = 0
+function Check([bool]$ok, [string]$name, [string]$detail = '') {
+    $script:total = $script:total + 1
+    if ($ok) { 'PASS ' + $name } else { $script:fails = $script:fails + 1; 'FAIL ' + $name + $(if ($detail -ne '') { ' (' + $detail + ')' } else { '' }) }
+}
+
+# ------------------------------------------------------------ the source guard (pure: text in, problems out)
+# Returns the problems the guard finds in the text of the C# source. An empty list means none was found.
+function Get-StopLegSourceProblems([string]$src) {
+    $problems = New-Object System.Collections.ArrayList
+    if ($src -cmatch '[^\x00-\x7F]') { [void]$problems.Add('the source is not plain ASCII') }
+    if ($src.Contains("`r")) { [void]$problems.Add('the source has a CR character') }
+    foreach ($bad in @('=>', 'nameof', 'out var', '$"', '?.', '??', 'async ', 'await ')) {
+        if ($src.Contains($bad)) { [void]$problems.Add('a C# 6 or later feature or a lambda: ' + $bad) }
+    }
+    if ($src -cmatch '\block\s*\(') { [void]$problems.Add('a lock statement, which waits without a timeout') }
+    if ($src -cmatch 'Monitor\.Enter\s*\(') { [void]$problems.Add('Monitor.Enter, which waits without a timeout') }
+    if ($src.Contains('.Join()')) { [void]$problems.Add('Join without a timeout') }
+    $tries = [regex]::Matches($src, 'Monitor\.TryEnter\(')
+    $timed = [regex]::Matches($src, 'Monitor\.TryEnter\(\w+, \w+\)')
+    if ($tries.Count -lt 1) { [void]$problems.Add('no TryEnter at all') }
+    if ($tries.Count -ne $timed.Count) { [void]$problems.Add('a TryEnter without a timeout argument') }
+    if (-not $src.Contains('IsBackground = true')) { [void]$problems.Add('the keeper thread is not a background thread') }
+    if ([regex]::Matches($src, 'Thread\.Sleep\(').Count -ne 1) { [void]$problems.Add('Thread.Sleep must occur once, in the test instrument only') }
+    foreach ($req in @('public const int WindowMs = 150;', 'public const int GapMs = 20;', 'public const int LivenessMs = 1000;', 'public const int LivenessTimeoutMs = 250;', 'public const int LivenessMisses = 3;', 'public const int ResendNoReplyMs = 50;', 'public const int StopLatchedBit = 1;')) {
+        if (-not $src.Contains($req)) { [void]$problems.Add('missing the constant: ' + $req) }
+    }
+    if (-not [regex]::IsMatch($src, 'pending decision 16', 'IgnoreCase')) { [void]$problems.Add('the pending decision 16 label is missing') }
+    if (-not [regex]::IsMatch($src, 'not a safety function', 'IgnoreCase')) { [void]$problems.Add('the statement that this is not a safety function is missing') }
+    $iNudge = $src.IndexOf('SendNudge(who, rec.Seq);')
+    $iWrite = $src.IndexOf('if (SendLocked(rec.Frame))')
+    if (($iNudge -lt 0) -or ($iWrite -lt 0) -or ($iNudge -gt $iWrite)) { [void]$problems.Add('the nudge must be sent before the write in Fire') }
+    return ,$problems.ToArray()
+}
+
+# ------------------------------------------------------------ helpers for the loopback cases
+function Find-HeadPython {
+    foreach ($candidate in @('python3', 'python', 'C:\Python314\python.exe')) {
+        $cmd = Get-Command $candidate -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $cmd) { continue }
+        # one line: the version as 1000 * major + minor. No double quote in the code: 5.1 does not escape them in arguments.
+        $probe = @(& $cmd.Source -I -c 'import sys; print(sys.version_info[0] * 1000 + sys.version_info[1])' 2>$null)
+        $probeCode = $LASTEXITCODE
+        $number = 0
+        if (($probeCode -eq 0) -and ($probe.Count -ge 1) -and [int]::TryParse(([string]$probe[0]).Trim(), [ref]$number) -and ($number -ge 3008)) {
+            return $cmd.Source
+        }
+    }
+    return ''
+}
+
+function Start-StubPlc([string]$python, [string]$inject) {
+    $mock = Join-Path (Join-Path (Join-Path $Root 'head-plc') 'host') 'mock_plc_serve.py'
+    $argText = '-I "' + $mock + '"'
+    if ($inject -ne '') { $argText = $argText + ' --inject ' + $inject }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $python
+    $psi.Arguments = $argText
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $line = ''
+    $task = $proc.StandardOutput.ReadLineAsync()
+    if ($task.Wait(8000)) { $line = [string]$task.Result }
+    if ($line -cmatch '^MOCK READY port=([1-9][0-9]*)$') {
+        return @{ Proc = $proc; Port = [int]$Matches[1] }
+    }
+    try { $proc.Kill() } catch { }
+    throw ('the mock PLC did not start (its first line was: ' + $line + ')')
+}
+
+function Stop-StubPlc($stub) {
+    if ($null -eq $stub) { return }
+    try { $stub.Proc.StandardInput.Close() } catch { }
+    if (-not $stub.Proc.WaitForExit(3000)) { try { $stub.Proc.Kill() } catch { } }
+}
+
+function Wait-Until([scriptblock]$cond, [int]$ms) {
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($ms)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if (& $cond) { return $true }
+        [System.Threading.Thread]::Sleep(10)
+    }
+    return $false
+}
+
+# The 12-byte requests a socket has received so far. Every request the stop leg sends is 12 bytes, so the split is exact.
+$script:requestBytes = New-Object System.Collections.Generic.List[byte]
+function Get-NewRequests($sock) {
+    while ($sock.Available -gt 0) {
+        $buf = New-Object byte[] 4096
+        $n = $sock.Receive($buf, 0, $buf.Length, [System.Net.Sockets.SocketFlags]::None)
+        for ($i = 0; $i -lt $n; $i++) { $script:requestBytes.Add($buf[$i]) }
+    }
+    $reqs = New-Object System.Collections.ArrayList
+    $all = $script:requestBytes.ToArray()
+    for ($i = 0; ($i + 12) -le $all.Length; $i += 12) {
+        [void]$reqs.Add(@{ Fc = [int]$all[$i + 7]; Addr = ([int]$all[$i + 8] * 256) + [int]$all[$i + 9]; Value = ([int]$all[$i + 10] * 256) + [int]$all[$i + 11] })
+    }
+    return ,$reqs.ToArray()
+}
+
+function Reset-Requests {
+    $script:requestBytes = New-Object System.Collections.Generic.List[byte]
+}
+
+function Count-StopWrites($reqs) {
+    return @($reqs | Where-Object { ($_.Fc -eq 6) -and ($_.Addr -eq 141) -and ($_.Value -eq 1) }).Count
+}
+
+function Count-StatusReads($reqs) {
+    return @($reqs | Where-Object { ($_.Fc -eq 3) -and ($_.Addr -eq 100) }).Count
+}
+
+function New-Reading([bool]$ok, [int]$state, [int]$req, [int]$count) {
+    return New-Object SmtHeadPlc.V1.Reading -ArgumentList @($ok, $state, $req, $count)
+}
+
+# ------------------------------------------------------------ (1) and (2): the source, its guard and its pin
+$src = [string]$script:HeadPlcStopLegSource
+$srcProblems = @(Get-StopLegSourceProblems $src)
+Check ($srcProblems.Count -eq 0) 'the C# stop leg source passes its guard' (($srcProblems) -join '; ')
+
+$real = $src
+Check ((@(Get-StopLegSourceProblems ($real + "`n" + 'Monitor.Enter(sendLock);')).Count) -gt 0) 'the guard catches a Monitor.Enter'
+Check ((@(Get-StopLegSourceProblems ($real + "`n" + 'var f = x => x;')).Count) -gt 0) 'the guard catches a lambda'
+Check ((@(Get-StopLegSourceProblems ($real.Replace('SendNudge(who, rec.Seq);', ''))).Count) -gt 0) 'the guard catches a Fire that sends no nudge'
+Check ((@(Get-StopLegSourceProblems ($real.Replace('Thread.Sleep(Ms);', 'Thread.Sleep(Ms); Thread.Sleep(1);'))).Count) -gt 0) 'the guard catches a second Thread.Sleep'
+Check ((@(Get-StopLegSourceProblems ($real.Replace('Monitor.TryEnter(sendLock, KeeperLockMs)', 'Monitor.TryEnter(sendLock)'))).Count) -gt 0) 'the guard catches a TryEnter with no timeout'
+Check ((@(Get-StopLegSourceProblems ($real.Replace('public const int GapMs = 20;', 'public const int GapMs = 25;'))).Count) -gt 0) 'the guard catches a changed gap'
+
+$srcHash = Get-HeadSha256Hex $src
+Check ($srcHash -ceq $sourcePin) 'the C# source matches its pin' ('it hashes to ' + $srcHash + '; change the pin in the same commit')
+
+# ------------------------------------------------------------ (3): it compiles as C# 5
+$compiled = $false
+try {
+    if ($null -eq ('SmtHeadPlc.V1.HeadPlcStopLeg' -as [type])) {
+        Add-Type -TypeDefinition $src -Language CSharp
+    }
+    $compiled = ($null -ne ('SmtHeadPlc.V1.HeadPlcStopLeg' -as [type])) -and ($null -ne ('SmtHeadPlc.V1.Reading' -as [type]))
+} catch {
+    'compile error: ' + $_.Exception.Message
+}
+Check $compiled 'the stop leg compiles with Add-Type (C# 5)'
+
+if (-not $compiled) {
+    "$($script:total - $script:fails) of $($script:total) checks passed, $($script:fails) failed"
+    'failures: ' + $script:fails
+    exit 1
+}
+$stopLeg = [SmtHeadPlc.V1.HeadPlcStopLeg]
+
+# ------------------------------------------------------------ (4) the constants and the vectors' header
+$constChecks = @(
+    @('WindowMs', 150), @('GapMs', 20), @('PollCount', 8), @('StopLatchedBit', 1), @('ResendNoReplyMs', 50),
+    @('LivenessMs', 1000), @('LivenessTimeoutMs', 250), @('LivenessMisses', 3), @('FireLockMs', 5), @('KeeperLockMs', 2),
+    @('CloseLockMs', 50), @('BackoffMinMs', 500), @('BackoffMaxMs', 2000), @('RegStopReq', 141), @('IdxState', 4), @('IdxCount', 14)
+)
+foreach ($pair in $constChecks) {
+    $got = [int]($stopLeg.GetField($pair[0]).GetValue($null))
+    Check ($got -eq [int]$pair[1]) ('the constant ' + $pair[0] + ' is ' + $pair[1]) ('it is ' + $got)
+}
+
+$vecDir = Join-Path (Join-Path $Root 'head-plc') 'host'
+$vecPath = Join-Path $vecDir 'stop_leg_vectors.txt'
+$plcPath = Join-Path $vecDir 'plc_link.py'
+$utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+$vecText = [System.IO.File]::ReadAllText($vecPath, $utf8Strict)
+$plcText = [System.IO.File]::ReadAllText($plcPath, $utf8Strict)
+$plcHash = Get-HeadSha256Hex $plcText
+$hdrHash = [regex]::Match($vecText, '(?m)^# plc_link\.py sha256: ([0-9a-f]{64})\r?$')
+Check ($hdrHash.Success -and ($hdrHash.Groups[1].Value -ceq $plcHash)) 'the vectors were written from the current plc_link.py' 'stale: regenerate with: python3 -I head-plc/host/gen_stop_leg_vectors.py --write'
+$hdrWindow = [regex]::Match($vecText, '(?m)^# window_ms: ([0-9]+)\r?$')
+$hdrGap = [regex]::Match($vecText, '(?m)^# gap_ms: ([0-9]+)\r?$')
+$hdrBit = [regex]::Match($vecText, '(?m)^# stop_latched_bit: ([0-9]+)\r?$')
+Check ($hdrWindow.Success -and ([int]$hdrWindow.Groups[1].Value -eq $stopLeg::WindowMs)) 'the vectors name the same window as the C#'
+Check ($hdrGap.Success -and ([int]$hdrGap.Groups[1].Value -eq $stopLeg::GapMs)) 'the vectors name the same gap as the C#'
+Check ($hdrBit.Success -and ([int]$hdrBit.Groups[1].Value -eq $stopLeg::StopLatchedBit)) 'the vectors name the same STOP_LATCHED bit as the C#'
+
+# ------------------------------------------------------------ (5) the parity vectors, replayed through Verdict
+$rows = 0
+$rowFails = 0
+foreach ($ln in ($vecText -split "`n")) {
+    $line = $ln.TrimEnd("`r")
+    if (($line -eq '') -or $line.StartsWith('#')) { continue }
+    $f = @($line -split '\|' | ForEach-Object { $_.Trim() })
+    if ($f.Count -ne 6) { $rowFails++; 'FAIL a vector row does not have six fields: ' + $line; continue }
+    $rows++
+    $readings = New-Object 'System.Collections.Generic.List[SmtHeadPlc.V1.Reading]'
+    foreach ($tok in @($f[3] -split ' ' | Where-Object { $_ -ne '' })) {
+        if ($tok -ceq 'x') {
+            $readings.Add((New-Reading $false 0 0 0))
+        } elseif ($tok -cmatch '^p([0-9]+)\.([0-9]+)$') {
+            $readings.Add((New-Reading $false ([int]$Matches[1]) 0 ([int]$Matches[2])))
+        } elseif ($tok -cmatch '^s([0-9]+)\.([0-9]+)\.([0-9]+)$') {
+            $readings.Add((New-Reading $true ([int]$Matches[1]) ([int]$Matches[2]) ([int]$Matches[3])))
+        } else {
+            throw ('a bad poll token in ' + $f[0] + ': ' + $tok)
+        }
+    }
+    $baseKnown = ($f[2] -ne 'none')
+    $base = 0
+    if ($baseKnown) { $base = [int]$f[2] }
+    $out = $stopLeg::Verdict([int]$f[1], [bool]$baseKnown, [int]$base, $readings)
+    $wantText = 'NC'
+    if ($out.Verdict -ceq 'ACKNOWLEDGED') { $wantText = 'ACK' }
+    $afterText = [string]$out.CountAfter
+    if ($out.CountAfter -lt 0) { $afterText = 'none' }
+    $ok = ($wantText -ceq $f[4]) -and ($afterText -ceq $f[5])
+    if (-not $ok) { $rowFails++ }
+    Check $ok ('vector ' + $f[0]) ('the C# gives ' + $wantText + ' ' + $afterText + ', the file says ' + $f[4] + ' ' + $f[5])
+}
+Check (($rows -ge 18) -and ($rowFails -eq 0)) ('the vectors replay: ' + $rows + ' rows, ' + $rowFails + ' not matched')
+
+# ------------------------------------------------------------ the python of the loopback cases
+$python = Find-HeadPython
+Check ($python -ne '') 'a Python 3.8 or later is found for the mock PLC cases' 'tried python3, python and C:\Python314\python.exe'
+
+# ------------------------------------------------------------ (6) no stop door: NOT_SENT at once, and the nudge
+$stopLeg::Reset()
+$probeUdp = New-Object System.Net.Sockets.UdpClient -ArgumentList 0
+try {
+    $probeUdp.Client.ReceiveTimeout = 2000
+    $nudgePort = ([System.Net.IPEndPoint]$probeUdp.Client.LocalEndPoint).Port
+    $stopLeg::SetNudgePort($nudgePort)
+    $fireNone = $stopLeg::Fire('door')
+    Check ($fireNone -ceq 'NOT_SENT') 'with no stop door the fire is NOT_SENT'
+    Check ($stopLeg::LastOutcome.Verdict -ceq 'NOT SENT') 'the NOT_SENT verdict is published at once'
+    $ep = New-Object System.Net.IPEndPoint -ArgumentList @([System.Net.IPAddress]::Any, 0)
+    $bytes = $probeUdp.Receive([ref]$ep)
+    $nudgeText = [System.Text.Encoding]::ASCII.GetString($bytes)
+    Check ($nudgeText -ceq ('STOPPED src=door fire=' + $stopLeg::LatestSeq)) 'the nudge is sent, as STOPPED src=door fire=<n>, before the write is judged' ('it was: ' + $nudgeText)
+    $fireBad = $stopLeg::Fire('bogus')
+    $bytes2 = $probeUdp.Receive([ref]$ep)
+    $nudgeText2 = [System.Text.Encoding]::ASCII.GetString($bytes2)
+    Check (($fireBad -ceq 'NOT_SENT') -and ($nudgeText2 -ceq ('STOPPED src=unknown fire=' + $stopLeg::LatestSeq))) 'an unknown source is recorded as unknown' ('it was: ' + $nudgeText2)
+    Check ($stopLeg::Nudges -ge 2) 'both nudges were counted as sent'
+} catch {
+    'FAIL (6) the nudge cases threw: ' + $_.Exception.Message
+    $script:fails++
+    $script:total++
+} finally {
+    $probeUdp.Close()
+}
+
+if ($python -ne '') {
+    # ------------------------------------------------------------ (7) a fire does not wait; the keeper's verdicts on the mock
+    $stub = $null
+    try {
+        $stopLeg::Reset()
+        $stub = Start-StubPlc $python ''
+        $stopLeg::SetEndpoint('127.0.0.1', $stub.Port)
+        $stopLeg::Step(0)
+        Check ($stopLeg::LinkUp) 'the stop door connects to the mock PLC on 127.0.0.1'
+        $fireNoKeeper = $stopLeg::Fire('door')
+        Check ($fireNoKeeper -ceq 'SENT') 'with the door connected and no keeper running, the fire is SENT'
+        Check (-not $stopLeg::WaitForVerdict(50)) 'Fire published no verdict: it read no reply and waited for none'
+        Check (-not $stopLeg::KeeperRunning) 'no keeper thread was started for that check'
+    } catch {
+        'FAIL (7) the fire-without-keeper case threw: ' + $_.Exception.Message
+        $script:fails++
+        $script:total++
+    } finally {
+        $stopLeg::Reset()
+        Stop-StubPlc $stub
+    }
+
+    try {
+        $stub = Start-StubPlc $python ''
+        $stopLeg::Reset()
+        $stopLeg::SetEndpoint('127.0.0.1', $stub.Port)
+        $stopLeg::StartKeeper()
+        Check (Wait-Until { [SmtHeadPlc.V1.HeadPlcStopLeg]::LinkUp } 3000) 'the keeper connects to the mock PLC'
+        $fireOn = $stopLeg::Fire('door')
+        Check (($fireOn -ceq 'SENT') -or ($fireOn -ceq 'COALESCED')) 'a fire on the mock is SENT or COALESCED' ('it was ' + $fireOn)
+        $gotVerdict = $stopLeg::WaitForVerdict(3000)
+        Check $gotVerdict 'the keeper publishes a verdict within 3 s'
+        $v = $stopLeg::LastOutcome
+        Check (($null -ne $v) -and ($v.Seq -eq $stopLeg::LatestSeq) -and ($v.Verdict -ceq 'ACKNOWLEDGED')) 'the mock latches the stop: ACKNOWLEDGED for the latest fire' ('verdict ' + $(if ($null -ne $v) { $v.Verdict } else { 'none' }))
+        Check (($null -ne $v) -and ($v.CountAfter -ge 1)) 'the verdict carries the consumed count'
+        [void]$stopLeg::StopKeeper()
+    } catch {
+        'FAIL (7) the keeper case threw: ' + $_.Exception.Message
+        $script:fails++
+        $script:total++
+    } finally {
+        $stopLeg::Reset()
+        Stop-StubPlc $stub
+    }
+
+    try {
+        $stub = Start-StubPlc $python ''
+        $stopLeg::Reset()
+        $stopLeg::SetEndpoint('127.0.0.1', $stub.Port)
+        $stopLeg::StartKeeper()
+        [void](Wait-Until { [SmtHeadPlc.V1.HeadPlcStopLeg]::LinkUp } 3000)
+        $before = $stopLeg::WritesSent
+        $stopLeg::TestHoldSendLock(200)
+        $fireHeld = $stopLeg::Fire('main')
+        Check ($fireHeld -ceq 'COALESCED') 'a fire made while the send lock is held is COALESCED' ('it was ' + $fireHeld)
+        $gotHeld = $stopLeg::WaitForVerdict(3000)
+        Check $gotHeld 'the coalesced fire gets a verdict once the lock is free'
+        $vHeld = $stopLeg::LastOutcome
+        Check (($null -ne $vHeld) -and ($vHeld.Verdict -ceq 'ACKNOWLEDGED')) 'the coalesced stop is ACKNOWLEDGED'
+        Check (($stopLeg::WritesSent - $before) -eq 1) 'the coalesced write went out exactly once' ('writes sent: ' + ($stopLeg::WritesSent - $before))
+        [void]$stopLeg::StopKeeper()
+    } catch {
+        'FAIL (7) the coalesced case threw: ' + $_.Exception.Message
+        $script:fails++
+        $script:total++
+    } finally {
+        $stopLeg::Reset()
+        Stop-StubPlc $stub
+    }
+
+    try {
+        $stub = Start-StubPlc $python 'no_stop_latch'
+        $stopLeg::Reset()
+        $stopLeg::SetEndpoint('127.0.0.1', $stub.Port)
+        $stopLeg::StartKeeper()
+        [void](Wait-Until { [SmtHeadPlc.V1.HeadPlcStopLeg]::LinkUp } 3000)
+        $stopLeg::Fire('door') | Out-Null
+        $gotNc = $stopLeg::WaitForVerdict(3000)
+        Check $gotNc 'with no_stop_latch the keeper still publishes a verdict'
+        $vNc = $stopLeg::LastOutcome
+        Check (($null -ne $vNc) -and ($vNc.Verdict -ceq 'SENT NOT CONFIRMED')) 'with no_stop_latch the verdict is SENT NOT CONFIRMED (the latch is not set)'
+        Check (($null -ne $vNc) -and ($vNc.CountAfter -ge 1)) 'with no_stop_latch the count moved, and the verdict says so'
+        [void]$stopLeg::StopKeeper()
+    } catch {
+        'FAIL (7) the no_stop_latch case threw: ' + $_.Exception.Message
+        $script:fails++
+        $script:total++
+    } finally {
+        $stopLeg::Reset()
+        Stop-StubPlc $stub
+    }
+} else {
+    'SKIP (7) the mock PLC cases need Python, and none was found'
+}
+
+# ------------------------------------------------------------ (8) the fake clock, and a listener that never answers
+$lst = $null
+try {
+    $stopLeg::Reset()
+    $lst = New-Object System.Net.Sockets.TcpListener -ArgumentList @([System.Net.IPAddress]::Loopback, 0)
+    $lst.Start()
+    $lport = ([System.Net.IPEndPoint]$lst.LocalEndpoint).Port
+    $stopLeg::SetEndpoint('127.0.0.1', $lport)
+    $stopLeg::Step(0)
+    Check ($stopLeg::LinkUp) 'the fake-clock stop door connects to the silent listener'
+    $acc = $lst.AcceptSocket()
+    Reset-Requests
+    $fireSilent = $stopLeg::Fire('door')
+    Check ($fireSilent -ceq 'SENT') 'the fake-clock fire is SENT'
+    $silentSeq = $stopLeg::LatestSeq
+    $stopLeg::Step(10)
+    $inside = $false
+    foreach ($t in @(30, 60, 90, 120, 150, 159)) {
+        $stopLeg::Step($t)
+        if ($stopLeg::WaitForVerdict(0)) { $inside = $true }
+    }
+    Check (-not $inside) 'no verdict inside the 150 ms window'
+    Check ($stopLeg::Resends -eq 1) 'one resend after 50 ms with no reply (pending decision 16)' ('resends: ' + $stopLeg::Resends)
+    $stopLeg::Step(160)
+    Check ($stopLeg::WaitForVerdict(0)) 'the window closes with a verdict'
+    $vSilent = $stopLeg::LastOutcome
+    Check (($null -ne $vSilent) -and ($vSilent.Verdict -ceq 'SENT NOT CONFIRMED')) 'the window closes with SENT NOT CONFIRMED'
+    Check (($null -ne $vSilent) -and ($vSilent.CountAfter -eq -1) -and ($vSilent.Seq -eq $silentSeq)) 'no count was read, and the verdict is for the fire that was sent'
+    $stopLeg::Step(400)
+    $stopLeg::Step(500)
+    $reqsSilent = Get-NewRequests $acc
+    Check ((Count-StopWrites $reqsSilent) -eq 2) 'exactly two STOP_REQ writes reached the door: the fire and its one resend' ('writes: ' + (Count-StopWrites $reqsSilent))
+    Check ((Count-StatusReads $reqsSilent) -ge 8) 'the readback took its eight polls' ('STATUS reads: ' + (Count-StatusReads $reqsSilent))
+    $acc.Close()
+} catch {
+    'FAIL (8) the silent-listener case threw: ' + $_.Exception.Message
+    $script:fails++
+    $script:total++
+} finally {
+    $stopLeg::Reset()
+    if ($null -ne $lst) { $lst.Stop() }
+}
+
+# ------------------------------------------------------------ (8b) three unanswered liveness reads mark the link down
+$lst = $null
+try {
+    $stopLeg::Reset()
+    $lst = New-Object System.Net.Sockets.TcpListener -ArgumentList @([System.Net.IPAddress]::Loopback, 0)
+    $lst.Start()
+    $lport = ([System.Net.IPEndPoint]$lst.LocalEndpoint).Port
+    $stopLeg::SetEndpoint('127.0.0.1', $lport)
+    $stopLeg::Step(0)
+    $acc = $lst.AcceptSocket()
+    Reset-Requests
+    $stopLeg::Step(250)
+    Check ($stopLeg::LinkUp) 'one unanswered liveness read does not mark the link down'
+    $stopLeg::Step(1000)
+    $stopLeg::Step(1250)
+    Check ($stopLeg::LinkUp) 'two unanswered liveness reads do not mark the link down'
+    $stopLeg::Step(2000)
+    $stopLeg::Step(2250)
+    Check (-not ($stopLeg::LinkUp)) 'three unanswered liveness reads mark the link down'
+    Check ($stopLeg::LastError -like '*liveness*') 'the link-down reason names the liveness reads'
+    $reqsLive = Get-NewRequests $acc
+    Check ((Count-StatusReads $reqsLive) -ge 3) 'the liveness reads were one second apart and read D100' ('D100 reads: ' + (Count-StatusReads $reqsLive))
+    $acc.Close()
+} catch {
+    'FAIL (8b) the liveness case threw: ' + $_.Exception.Message
+    $script:fails++
+    $script:total++
+} finally {
+    $stopLeg::Reset()
+    if ($null -ne $lst) { $lst.Stop() }
+}
+
+# ------------------------------------------------------------ (9) nothing in production reaches the stop leg in step S5
+$callers = @()
+foreach ($pf in @(Get-ChildItem -LiteralPath $Root -Recurse -File -Filter '*.ps1')) {
+    if (($pf.FullName -match '[\\/]\.git[\\/]') -or ($pf.Name -eq 'test_head_plc_stop_leg.ps1')) { continue }
+    if ([System.IO.File]::ReadAllText($pf.FullName).Contains('HeadPlcStopLeg]::')) { $callers += $pf.Name }
+}
+Check ($callers.Count -eq 0) 'no other .ps1 file calls the stop leg in step S5' (($callers) -join ', ')
+
+# ------------------------------------------------------------ the verdict
+$stopLeg::Reset()
+"$($script:total - $script:fails) of $($script:total) checks passed, $($script:fails) failed"
+'failures: ' + $script:fails
+if ($script:fails -gt 0) { exit 1 }
+exit 0

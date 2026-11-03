@@ -12,7 +12,7 @@
 # - The vendor boards acknowledge nothing: "sent" means "left this PC".
 # - Nothing models a stop accepted by two of the three controllers.
 # - Under plc the head leg of a software stop reaches no device in this step. The door records it as not applicable
-#   (pending decision 16), and the PLC's own stop leg does not exist until steps S5 and S6.
+#   (pending decision 16), and the PLC's stop leg is written in step S5, but nothing calls it until step S6.
 # - The machine-evidence latch is a proxy. It notices a ZMC, a NIC on a machine /24 or a gantry board report, and nothing else.
 #
 # Nothing here is a safety function. docs/HEAD-PLC-GATE.json is a record, and it says NO-GO with every gate open, so
@@ -59,6 +59,867 @@ namespace SmtHeadPlc.V1 {
             if (!changed) return false;
             changed = false;
             return true;
+        }
+    }
+}
+'@
+
+# The head PLC stop leg (docs/HEAD-BACKEND.md section 6.3; step S5). C# 5 only, compiled by Add-Type as a unit of its own,
+# beside the NIC watcher's source and not inside it. Nothing calls it in step S5: the head leg of a software stop stays NOT SENT
+# under a PLC backend until step S6 wires it. Nothing here is a safety function. Its residuals are restated at the top of the class.
+$script:HeadPlcStopLegSource = @'
+using System;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+
+namespace SmtHeadPlc.V1 {
+    // One reading for the verdict: STATE (D104) and STOP_REQ_COUNT (D114) from the STATUS group (D100 x24), and STOP_REQ
+    // (D141). Ok is true only when both reads of the poll answered. A poll whose STATUS read worked and whose STOP_REQ read
+    // failed is not Ok, and its state and count are not evidence: plc_link._stop_readback assigns them only after both
+    // reads have succeeded.
+    public sealed class Reading {
+        public readonly bool Ok;
+        public readonly int State;
+        public readonly int Req;
+        public readonly int Count;
+
+        public Reading(bool ok, int state, int req, int count) {
+            Ok = ok;
+            State = state;
+            Req = req;
+            Count = count;
+        }
+    }
+
+    // The outcome of a readback, or of a replayed verdict. CountAfter is -1 when no poll read STOP_REQ_COUNT. Seq and Acks
+    // are set by the keeper and are zero in a replayed verdict.
+    public sealed class StopOutcome {
+        public readonly string Verdict;
+        public readonly int CountAfter;
+        public readonly string Detail;
+        public int Seq;
+        public int Acks;
+
+        public StopOutcome(string verdict, int countAfter, string detail) {
+            Verdict = verdict;
+            CountAfter = countAfter;
+            Detail = detail;
+        }
+    }
+
+    // The head PLC stop leg (docs/HEAD-BACKEND.md section 6.3; step S5). It holds connection #3, the stop door, and nothing
+    // else. It is static: the server process has one stop leg.
+    //
+    // Standing residuals, restated and not softened. Nothing in this class is a safety function. The head PLC is an
+    // uncertified device with opaque firmware and unknown retention, and its Ethernet writes are unauthenticated. ACKNOWLEDGED
+    // means that the PLC latched the stop and consumed STOP_REQ, and that its count moved. It does not mean that any axis
+    // stopped (residual 11). Nothing calls this class in step S5, so the head leg of a software stop is still NOT SENT under a
+    // PLC backend. The E-stop is single-channel and needs a person. There is no external device monitoring and no guard
+    // interlock.
+    //
+    // Threads. Fire is called from any thread and never waits for a reply. The keeper thread is the only reader of the socket,
+    // and the only thread that counts replies, runs the readback and reconnects. Both threads send, and each takes the send
+    // lock only with a timed TryEnter. Nothing takes that lock without a timeout.
+    public static class HeadPlcStopLeg {
+        public const int WindowMs = 150;
+        public const int GapMs = 20;
+        public const int PollCount = WindowMs / GapMs + 1;
+        public const int StopLatchedBit = 1;
+
+        // Pending decision 16 (docs/HEAD-BACKEND.md section 12). The keeper writes STOP_REQ a second time only when no reply to
+        // the first write has come within this many milliseconds of the first sight of the write, and only once. It has to fall
+        // inside the readback window, or a resend could never change the verdict. The value is the recommended option of
+        // decision 16 and is not decided.
+        public const int ResendNoReplyMs = 50;
+
+        public const int LivenessMs = 1000;
+        public const int LivenessTimeoutMs = 250;
+        public const int LivenessMisses = 3;
+        public const int FireLockMs = 5;
+        public const int KeeperLockMs = 2;
+        public const int CloseLockMs = 50;
+        public const int ConnectTimeoutMs = 500;
+        public const int KeeperPassMs = 2;
+        public const int BackoffMinMs = 500;
+        public const int BackoffMaxMs = 2000;
+        public const int RegStopReq = 141;
+        public const int RegStatusStart = 100;
+        public const int RegStatusCount = 24;
+        public const int IdxState = 4;
+        public const int IdxCount = 14;
+        public const string VerdictAcked = "ACKNOWLEDGED";
+        public const string VerdictNotConfirmed = "SENT NOT CONFIRMED";
+        public const string VerdictNotSent = "NOT SENT";
+
+        private const int PendStatus = 1;
+        private const int PendReq = 2;
+        private const int MaxPdu = 260;
+
+        private static readonly object sendLock = new object();
+        private static readonly ManualResetEvent decided = new ManualResetEvent(false);
+        private static readonly ManualResetEvent wake = new ManualResetEvent(false);
+        private static readonly Dictionary<int, Pend> pends = new Dictionary<int, Pend>();
+
+        private static volatile bool connected;
+        private static volatile bool stopRequested;
+        private static volatile Socket sock;
+        private static volatile IPEndPoint endpoint;
+        private static volatile Socket nudgeSock;
+        private static volatile IPEndPoint nudgeEp;
+        private static volatile FireRec latest;
+        private static volatile FireRec pending;
+        private static volatile StopOutcome lastOutcome;
+        private static volatile Thread keeper;
+        private static volatile string lastError = "";
+
+        private static int fireSeq;
+        private static int tidSeq;
+        private static int writesSent;
+        private static int resends;
+        private static int nudges;
+        private static int nudgeErrors;
+        private static int keeperErrors;
+
+        // Keeper state. Only the keeper thread, or a test that calls Step itself, reads or writes these.
+        private static bool keeperUp;
+        private static int backoffMs = BackoffMinMs;
+        private static int nextConnectMs;
+        private static int nextLivenessMs;
+        private static int livenessTid = -1;
+        private static int livenessSentMs;
+        private static int misses;
+        private static byte[] rx;
+        private static int rxLen;
+        private static bool countKnown;
+        private static int countSeen;
+        private static bool rbActive;
+        private static FireRec seen;
+        private static int rbStartMs;
+        private static bool baseKnown;
+        private static int baseCount;
+        private static List<Poll> polls = new List<Poll>();
+        private static int evalIdx;
+        private static int nextPoll;
+        private static bool haveOk;
+        private static int lastOk;
+
+        // ------------------------------------------------------------------ public surface
+
+        public static bool LinkUp { get { return connected; } }
+        public static bool KeeperRunning { get { Thread t = keeper; return t != null && t.IsAlive; } }
+        public static int WritesSent { get { return writesSent; } }
+        public static int Resends { get { return resends; } }
+        public static int Nudges { get { return nudges; } }
+        public static int NudgeErrors { get { return nudgeErrors; } }
+        public static int KeeperErrors { get { return keeperErrors; } }
+        public static string LastError { get { return lastError; } }
+        public static int CountSeen { get { return countSeen; } }
+        public static bool CountKnown { get { return countKnown; } }
+        public static StopOutcome LastOutcome { get { return lastOutcome; } }
+
+        public static int LatestSeq {
+            get {
+                FireRec r = latest;
+                return r == null ? -1 : r.Seq;
+            }
+        }
+
+        public static void SetEndpoint(string host, int port) {
+            IPAddress ip;
+            if (host == null || !IPAddress.TryParse(host, out ip) || ip.AddressFamily != AddressFamily.InterNetwork) {
+                throw new ArgumentException("the stop leg needs an IPv4 literal address");
+            }
+            if (port < 1 || port > 65535) throw new ArgumentOutOfRangeException("port");
+            endpoint = new IPEndPoint(ip, port);
+            backoffMs = BackoffMinMs;
+            nextConnectMs = 0;
+        }
+
+        // The nudge goes to the loopback address only: it is the sidecar's port on this PC.
+        public static void SetNudgePort(int port) {
+            if (port < 1 || port > 65535) throw new ArgumentOutOfRangeException("port");
+            Socket u = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            try {
+                u.IOControl(unchecked((int)0x9800000C), new byte[] { 0 }, null);
+            } catch (Exception) {
+            }
+            u.Blocking = false;
+            Socket old = nudgeSock;
+            nudgeEp = new IPEndPoint(IPAddress.Loopback, port);
+            nudgeSock = u;
+            CloseQuiet(old);
+        }
+
+        public static void StartKeeper() {
+            Thread t = keeper;
+            if (t != null && t.IsAlive) {
+                if (!stopRequested) return;
+                if (!t.Join(2000)) throw new InvalidOperationException("the previous keeper thread has not stopped");
+            }
+            stopRequested = false;
+            Thread fresh = new Thread(KeeperLoop);
+            fresh.IsBackground = true;
+            fresh.Name = "smt-head-plc-stop-leg";
+            keeper = fresh;
+            fresh.Start();
+        }
+
+        public static bool StopKeeper() {
+            Thread t = keeper;
+            if (t == null) return true;
+            if (t == Thread.CurrentThread) return false;
+            stopRequested = true;
+            wake.Set();
+            if (!t.Join(2000)) return false;
+            keeper = null;
+            return true;
+        }
+
+        public static bool WaitForVerdict(int ms) {
+            return decided.WaitOne(ms);
+        }
+
+        // Test instrument: holds the send lock on a background thread for ms milliseconds, and returns once it is held.
+        public static void TestHoldSendLock(int ms) {
+            HoldJob job = new HoldJob();
+            job.Ms = ms;
+            job.Held = new ManualResetEvent(false);
+            Thread t = new Thread(job.Run);
+            t.IsBackground = true;
+            t.Start();
+            job.Held.WaitOne(2000);
+        }
+
+        // Test instrument: stops the keeper, closes the link and forgets every fire, so that one test cannot see another.
+        public static void Reset() {
+            StopKeeper();
+            bool got = Monitor.TryEnter(sendLock, CloseLockMs);
+            try {
+                CloseSocket();
+            } finally {
+                if (got) Monitor.Exit(sendLock);
+            }
+            endpoint = null;
+            Socket u = nudgeSock;
+            nudgeSock = null;
+            nudgeEp = null;
+            CloseQuiet(u);
+            pending = null;
+            latest = null;
+            lastOutcome = null;
+            seen = null;
+            rbActive = false;
+            keeperUp = false;
+            livenessTid = -1;
+            misses = 0;
+            pends.Clear();
+            polls = new List<Poll>();
+            rxLen = 0;
+            backoffMs = BackoffMinMs;
+            nextConnectMs = 0;
+            nextLivenessMs = 0;
+            countKnown = false;
+            countSeen = 0;
+            writesSent = 0;
+            resends = 0;
+            nudges = 0;
+            nudgeErrors = 0;
+            keeperErrors = 0;
+            lastError = "";
+            decided.Reset();
+        }
+
+        // The verdict rule of plc_link._stop_readback over a list of readings, in poll order. It is the rule the live readback
+        // applies one reading at a time (Satisfied), so a replay and the keeper cannot disagree about one reading.
+        public static StopOutcome Verdict(int acked, bool baseKnownIn, int baseCountIn, List<Reading> readings) {
+            bool any = false;
+            int last = -1;
+            for (int i = 0; i < readings.Count; i++) {
+                Reading r = readings[i];
+                if (r.Ok) {
+                    any = true;
+                    last = r.Count;
+                }
+                if (Satisfied(r, acked, baseKnownIn, baseCountIn)) {
+                    return new StopOutcome(VerdictAcked, r.Count, "replayed: STOP_LATCHED set, STOP_REQ 0, count " + r.Count);
+                }
+            }
+            return new StopOutcome(VerdictNotConfirmed, any ? last : -1, "replayed: no poll satisfied the rule");
+        }
+
+        // One reading against the rule: latched, STOP_REQ consumed, count at least one, and either a write was acknowledged or
+        // the count moved from the door's earlier count.
+        public static bool Satisfied(Reading r, int acked, bool baseKnownIn, int baseCountIn) {
+            if (!r.Ok) return false;
+            bool latched = ((r.State >> StopLatchedBit) & 1) == 1;
+            bool moved = baseKnownIn && r.Count != baseCountIn;
+            return latched && r.Req == 0 && r.Count >= 1 && (acked >= 1 || moved);
+        }
+
+        // Fire sends the nudge first, then makes one non-blocking send of the pre-built STOP_REQ write under a timed try of the
+        // send lock, and returns SENT, COALESCED or NOT_SENT. It never reads and never waits for a reply. A lost try is
+        // COALESCED: the keeper sends the write once the lock is free. A write that did not leave this PC is NOT_SENT, and that
+        // verdict is published at once. Not a safety function: it reaches only the head PLC, through a network and a scan.
+        public static string Fire(string src) {
+            string who = NormalSource(src);
+            FireRec rec = new FireRec();
+            rec.Seq = Interlocked.Increment(ref fireSeq);
+            rec.Src = who;
+            SendNudge(who, rec.Seq);
+            int tid = NextTid();
+            rec.Tid1 = tid;
+            rec.Frame = WriteFrame(tid, RegStopReq, 1);
+            decided.Reset();
+            latest = rec;
+            if (Monitor.TryEnter(sendLock, FireLockMs)) {
+                try {
+                    if (SendLocked(rec.Frame)) {
+                        rec.Sent = true;
+                        rec.Outcome = "SENT";
+                        Interlocked.Increment(ref writesSent);
+                    } else {
+                        rec.Outcome = "NOT_SENT";
+                    }
+                } finally {
+                    Monitor.Exit(sendLock);
+                }
+                if (rec.Outcome == "NOT_SENT") {
+                    Publish(rec, VerdictNotSent, -1, "no stop write left this PC: the stop door is not connected or the send failed");
+                }
+                wake.Set();
+                return rec.Outcome;
+            }
+            rec.Outcome = "COALESCED";
+            pending = rec;
+            wake.Set();
+            return rec.Outcome;
+        }
+
+        // One pass of the keeper. The keeper thread calls it every KeeperPassMs. A test that does not start the keeper calls it
+        // itself, with a clock of its own. nowMs is a millisecond clock, such as Environment.TickCount.
+        public static void Step(int nowMs) {
+            if (keeperUp && !connected) OnDisconnected(nowMs);
+            if (!connected) TryConnect(nowMs);
+            if (connected) ReadReplies();
+            if (connected) SendPending();
+            if (!connected) DropPending();
+            if (connected) Liveness(nowMs);
+            Readback(nowMs);
+        }
+
+        // ------------------------------------------------------------------ fires and sends (any thread)
+
+        private static string NormalSource(string src) {
+            if (src == "door" || src == "main") return src;
+            return "unknown";
+        }
+
+        private static void SendNudge(string who, int seq) {
+            Socket u = nudgeSock;
+            IPEndPoint to = nudgeEp;
+            if (u == null || to == null) {
+                Interlocked.Increment(ref nudgeErrors);
+                return;
+            }
+            try {
+                byte[] b = Encoding.ASCII.GetBytes("STOPPED src=" + who + " fire=" + seq.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                u.SendTo(b, 0, b.Length, SocketFlags.None, to);
+                Interlocked.Increment(ref nudges);
+            } catch (Exception) {
+                Interlocked.Increment(ref nudgeErrors);
+            }
+        }
+
+        private static int NextTid() {
+            int t = Interlocked.Increment(ref tidSeq) & 0xFFFF;
+            if (t == 0) t = Interlocked.Increment(ref tidSeq) & 0xFFFF;
+            return t;
+        }
+
+        // A Modbus TCP write of one holding register (function 6), twelve bytes, unit 1.
+        private static byte[] WriteFrame(int tid, int addr, int value) {
+            byte[] f = new byte[12];
+            f[0] = (byte)(tid >> 8);
+            f[1] = (byte)tid;
+            f[2] = 0;
+            f[3] = 0;
+            f[4] = 0;
+            f[5] = 6;
+            f[6] = 1;
+            f[7] = 6;
+            f[8] = (byte)(addr >> 8);
+            f[9] = (byte)addr;
+            f[10] = (byte)(value >> 8);
+            f[11] = (byte)value;
+            return f;
+        }
+
+        // A Modbus TCP read of holding registers (function 3), twelve bytes, unit 1.
+        private static byte[] ReadFrame(int tid, int addr, int qty) {
+            byte[] f = WriteFrame(tid, addr, qty);
+            f[7] = 3;
+            return f;
+        }
+
+        // Caller holds sendLock. True only when every byte went to the socket. A partial send closes the link, because the PLC
+        // can never complete a partial write, so the write did not reach it.
+        private static bool SendLocked(byte[] f) {
+            Socket s = sock;
+            if (s == null || !connected) return false;
+            try {
+                int n = s.Send(f, 0, f.Length, SocketFlags.None);
+                if (n == f.Length) return true;
+                CloseSocket();
+                return false;
+            } catch (SocketException ex) {
+                if (ex.SocketErrorCode == SocketError.WouldBlock) return false;
+                CloseSocket();
+                return false;
+            } catch (Exception) {
+                CloseSocket();
+                return false;
+            }
+        }
+
+        // Caller holds sendLock, or could not get it within the timeout.
+        private static void CloseSocket() {
+            connected = false;
+            Socket s = sock;
+            sock = null;
+            CloseQuiet(s);
+        }
+
+        private static void CloseQuiet(Socket s) {
+            if (s == null) return;
+            try {
+                s.Close();
+            } catch (Exception) {
+            }
+        }
+
+        // Called by the keeper, which does not hold the lock.
+        private static void MarkDown() {
+            bool got = Monitor.TryEnter(sendLock, CloseLockMs);
+            try {
+                CloseSocket();
+            } finally {
+                if (got) Monitor.Exit(sendLock);
+            }
+        }
+
+        // Publishes the outcome of a fire, if it is still the latest one. An older fire never gets a verdict.
+        private static void Publish(FireRec rec, string verdict, int countAfter, string detail) {
+            if (!ReferenceEquals(latest, rec)) return;
+            StopOutcome o = new StopOutcome(verdict, countAfter, detail);
+            o.Seq = rec.Seq;
+            o.Acks = rec.Acks;
+            lastOutcome = o;
+            decided.Set();
+        }
+
+        // ------------------------------------------------------------------ the keeper (one thread)
+
+        private static void KeeperLoop() {
+            while (!stopRequested) {
+                try {
+                    Step(Environment.TickCount);
+                } catch (Exception ex) {
+                    keeperErrors++;
+                    lastError = "keeper: " + ex.GetType().Name + ": " + ex.Message;
+                }
+                wake.WaitOne(KeeperPassMs);
+                wake.Reset();
+            }
+        }
+
+        private static void OnDisconnected(int now) {
+            keeperUp = false;
+            livenessTid = -1;
+            misses = 0;
+            pends.Clear();
+            rxLen = 0;
+            FailIncompletePolls();
+            nextConnectMs = unchecked(now + backoffMs);
+        }
+
+        private static void TryConnect(int now) {
+            IPEndPoint ep = endpoint;
+            if (ep == null) return;
+            if (unchecked(now - nextConnectMs) < 0) return;
+            Socket s = null;
+            try {
+                s = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                IAsyncResult ar = s.BeginConnect(ep, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(ConnectTimeoutMs)) throw new TimeoutException("no connection within the timeout");
+                s.EndConnect(ar);
+                s.NoDelay = true;
+                s.Blocking = false;
+            } catch (Exception ex) {
+                CloseQuiet(s);
+                lastError = "connect to the stop door failed: " + ex.Message;
+                backoffMs = Math.Min(backoffMs * 2, BackoffMaxMs);
+                nextConnectMs = unchecked(now + backoffMs);
+                return;
+            }
+            if (!Monitor.TryEnter(sendLock, CloseLockMs)) {
+                CloseQuiet(s);
+                return;
+            }
+            try {
+                sock = s;
+                rxLen = 0;
+                pends.Clear();
+                livenessTid = -1;
+                misses = 0;
+                nextLivenessMs = now;
+                backoffMs = BackoffMinMs;
+                keeperUp = true;
+                lastError = "";
+                connected = true;
+            } finally {
+                Monitor.Exit(sendLock);
+            }
+        }
+
+        private static void ReadReplies() {
+            Socket s = sock;
+            if (s == null) return;
+            try {
+                while (s.Available > 0) {
+                    if (rx == null) rx = new byte[1024];
+                    if (rxLen == rx.Length) {
+                        if (rx.Length >= 65536) {
+                            MarkDown();
+                            return;
+                        }
+                        Array.Resize(ref rx, rx.Length * 2);
+                    }
+                    int n = s.Receive(rx, rxLen, rx.Length - rxLen, SocketFlags.None);
+                    if (n <= 0) {
+                        MarkDown();
+                        return;
+                    }
+                    rxLen += n;
+                }
+            } catch (SocketException ex) {
+                if (ex.SocketErrorCode != SocketError.WouldBlock) {
+                    MarkDown();
+                    return;
+                }
+            } catch (Exception) {
+                MarkDown();
+                return;
+            }
+            ParseFrames();
+        }
+
+        private static void ParseFrames() {
+            int off = 0;
+            while (rxLen - off >= 7) {
+                int len = (rx[off + 4] << 8) | rx[off + 5];
+                if (len < 2 || len > MaxPdu) {
+                    MarkDown();
+                    return;
+                }
+                int total = 6 + len;
+                if (rxLen - off < total) break;
+                int tid = (rx[off] << 8) | rx[off + 1];
+                int fc = rx[off + 7];
+                HandleReply(tid, fc, off + 8, total - 8);
+                off += total;
+            }
+            if (off > 0) {
+                Buffer.BlockCopy(rx, off, rx, 0, rxLen - off);
+                rxLen -= off;
+            }
+        }
+
+        // pdu is the index of the byte after the function code; pduLen counts the bytes from there to the end of the frame.
+        private static void HandleReply(int tid, int fc, int pdu, int pduLen) {
+            bool bad = (fc & 0x80) != 0;
+            Pend pe;
+            if (pends.TryGetValue(tid, out pe)) {
+                pends.Remove(tid);
+                Poll p = pe.Owner;
+                if (p.Closed) return;
+                if (pe.Kind == PendStatus) {
+                    p.SDone = true;
+                    if (!bad && fc == 3 && pduLen >= 49 && rx[pdu] == 48) {
+                        p.State = Word(pdu + 1, IdxState);
+                        p.Count = Word(pdu + 1, IdxCount);
+                        p.SGood = true;
+                    }
+                } else {
+                    p.RDone = true;
+                    if (!bad && fc == 3 && pduLen >= 3 && rx[pdu] == 2) {
+                        p.Req = Word(pdu + 1, 0);
+                        p.RGood = true;
+                    }
+                }
+                return;
+            }
+            if (tid == livenessTid) {
+                livenessTid = -1;
+                misses = 0;
+                if (!bad && fc == 3 && pduLen >= 49 && rx[pdu] == 48) {
+                    countSeen = Word(pdu + 1, IdxCount);
+                    countKnown = true;
+                }
+                return;
+            }
+            if (!bad && fc == 6) {
+                FireRec lt = latest;
+                if (lt != null && (tid == lt.Tid1 || tid == lt.Tid2)) lt.Acks++;
+            }
+        }
+
+        private static int Word(int at, int idx) {
+            return (rx[at + 2 * idx] << 8) | rx[at + 2 * idx + 1];
+        }
+
+        private static void SendPending() {
+            FireRec p = pending;
+            if (p == null) return;
+            if (!Monitor.TryEnter(sendLock, KeeperLockMs)) return;
+            bool sent;
+            try {
+                if (ReferenceEquals(pending, p)) pending = null;
+                sent = SendLocked(p.Frame);
+            } finally {
+                Monitor.Exit(sendLock);
+            }
+            if (sent) {
+                p.Sent = true;
+                Interlocked.Increment(ref writesSent);
+            } else {
+                p.Outcome = "NOT_SENT";
+                Publish(p, VerdictNotSent, -1, "the coalesced write did not leave this PC");
+            }
+        }
+
+        private static void DropPending() {
+            FireRec p = pending;
+            if (p == null) return;
+            pending = null;
+            p.Outcome = "NOT_SENT";
+            Publish(p, VerdictNotSent, -1, "the coalesced write was dropped: the stop door is not connected");
+        }
+
+        private static void Liveness(int now) {
+            if (livenessTid >= 0 && unchecked(now - livenessSentMs) >= LivenessTimeoutMs) {
+                livenessTid = -1;
+                misses++;
+                if (misses >= LivenessMisses) {
+                    lastError = "three liveness reads (D100) on the stop door were not answered";
+                    MarkDown();
+                    return;
+                }
+            }
+            if (livenessTid >= 0 || unchecked(now - nextLivenessMs) < 0) return;
+            if (!Monitor.TryEnter(sendLock, KeeperLockMs)) return;
+            try {
+                int t = NextTid();
+                if (SendLocked(ReadFrame(t, RegStatusStart, RegStatusCount))) {
+                    livenessTid = t;
+                    livenessSentMs = now;
+                    nextLivenessMs = unchecked(now + LivenessMs);
+                }
+            } finally {
+                Monitor.Exit(sendLock);
+            }
+        }
+
+        // ------------------------------------------------------------------ the readback (keeper only)
+
+        private static void Readback(int now) {
+            FireRec lt = latest;
+            if (rbActive && !ReferenceEquals(lt, seen)) rbActive = false;
+            if (!rbActive) {
+                if (lt == null || ReferenceEquals(lt, seen)) return;
+                if (lt.Outcome == "NOT_SENT") {
+                    seen = lt;
+                    return;
+                }
+                if (!lt.Sent) return;
+                StartReadback(lt, now);
+            }
+            // Pending decision 16: one second write, only when nothing has answered the first within ResendNoReplyMs.
+            if (!seen.Resent && seen.Acks == 0 && connected && unchecked(now - rbStartMs) >= ResendNoReplyMs) {
+                TryResend();
+            }
+            while (nextPoll < PollCount && unchecked(now - rbStartMs) >= nextPoll * GapMs) {
+                if (!IssuePoll()) break;
+                nextPoll++;
+            }
+            EvaluateReadback(now);
+        }
+
+        private static void StartReadback(FireRec lt, int now) {
+            rbActive = true;
+            seen = lt;
+            rbStartMs = now;
+            baseKnown = countKnown;
+            baseCount = countSeen;
+            polls = new List<Poll>();
+            evalIdx = 0;
+            nextPoll = 0;
+            haveOk = false;
+            lastOk = -1;
+        }
+
+        // Caller is the keeper. Sends the second write of the fire, once.
+        private static void TryResend() {
+            if (!Monitor.TryEnter(sendLock, KeeperLockMs)) return;
+            try {
+                if (!connected || sock == null) return;
+                int t = NextTid();
+                seen.Tid2 = t;
+                seen.Resent = true;
+                if (SendLocked(WriteFrame(t, RegStopReq, 1))) Interlocked.Increment(ref resends);
+            } finally {
+                Monitor.Exit(sendLock);
+            }
+        }
+
+        // One readback poll: the STATUS group and STOP_REQ in one send. False when the send lock was busy, and the poll is
+        // then issued on the next pass. A poll that cannot be sent is a failed reading.
+        private static bool IssuePoll() {
+            if (!Monitor.TryEnter(sendLock, KeeperLockMs)) return false;
+            try {
+                Poll p = new Poll();
+                polls.Add(p);
+                int t1 = NextTid();
+                int t2 = NextTid();
+                pends[t1] = new Pend(PendStatus, p);
+                pends[t2] = new Pend(PendReq, p);
+                byte[] a = ReadFrame(t1, RegStatusStart, RegStatusCount);
+                byte[] b = ReadFrame(t2, RegStopReq, 1);
+                byte[] both = new byte[a.Length + b.Length];
+                Buffer.BlockCopy(a, 0, both, 0, a.Length);
+                Buffer.BlockCopy(b, 0, both, a.Length, b.Length);
+                if (!SendLocked(both)) {
+                    FailPoll(p);
+                    pends.Remove(t1);
+                    pends.Remove(t2);
+                }
+            } finally {
+                Monitor.Exit(sendLock);
+            }
+            return true;
+        }
+
+        private static void EvaluateReadback(int now) {
+            if (unchecked(now - rbStartMs) >= WindowMs) {
+                FailIncompletePolls();
+                while (polls.Count < PollCount) {
+                    Poll f = new Poll();
+                    FailPoll(f);
+                    polls.Add(f);
+                }
+                nextPoll = PollCount;
+            }
+            while (evalIdx < polls.Count && polls[evalIdx].Complete) {
+                Reading r = polls[evalIdx].ToReading();
+                evalIdx++;
+                if (r.Ok) {
+                    haveOk = true;
+                    lastOk = r.Count;
+                }
+                if (Satisfied(r, seen.Acks, baseKnown, baseCount)) {
+                    Conclude(VerdictAcked, r.Count, "stop latched in the PLC and STOP_REQ consumed (STOP_REQ_COUNT " + r.Count + ", writes acknowledged " + seen.Acks + ")");
+                    return;
+                }
+            }
+            if (evalIdx >= PollCount) {
+                int after = haveOk ? lastOk : -1;
+                Conclude(VerdictNotConfirmed, after, "readback did not prove this stop (writes acknowledged " + seen.Acks + ", last good STOP_REQ_COUNT " + after + ")");
+            }
+        }
+
+        private static void Conclude(string verdict, int countAfter, string detail) {
+            rbActive = false;
+            if (haveOk) {
+                countSeen = lastOk;
+                countKnown = true;
+            }
+            Publish(seen, verdict, countAfter, detail);
+        }
+
+        private static void FailPoll(Poll p) {
+            p.SDone = true;
+            p.RDone = true;
+            p.SGood = false;
+            p.RGood = false;
+            p.Closed = true;
+        }
+
+        private static void FailIncompletePolls() {
+            for (int i = 0; i < polls.Count; i++) {
+                if (!polls[i].Complete) FailPoll(polls[i]);
+            }
+        }
+
+        // ------------------------------------------------------------------ helper types
+
+        private sealed class FireRec {
+            public int Seq;
+            public string Src;
+            public byte[] Frame;
+            public int Tid1 = -1;
+            public int Tid2 = -1;
+            public int Acks;
+            public bool Resent;
+            public volatile bool Sent;
+            public volatile string Outcome;
+        }
+
+        private sealed class Poll {
+            public bool SDone;
+            public bool RDone;
+            public bool SGood;
+            public bool RGood;
+            public bool Closed;
+            public int State;
+            public int Count;
+            public int Req;
+
+            public bool Complete { get { return SDone && RDone; } }
+            public bool Ok { get { return SGood && RGood; } }
+
+            public Reading ToReading() {
+                return new Reading(Ok, State, Req, Count);
+            }
+        }
+
+        private sealed class Pend {
+            public readonly int Kind;
+            public readonly Poll Owner;
+
+            public Pend(int kind, Poll owner) {
+                Kind = kind;
+                Owner = owner;
+            }
+        }
+
+        private sealed class HoldJob {
+            public int Ms;
+            public ManualResetEvent Held;
+
+            public void Run() {
+                if (!Monitor.TryEnter(sendLock, 1000)) {
+                    Held.Set();
+                    return;
+                }
+                try {
+                    Held.Set();
+                    Thread.Sleep(Ms);
+                } finally {
+                    Monitor.Exit(sendLock);
+                }
+            }
         }
     }
 }

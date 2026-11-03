@@ -1,0 +1,29 @@
+# stop_leg_vectors.txt: parity vectors of the head PLC stop leg (docs/HEAD-BACKEND.md section 6.3; step S5).
+# They record plc_link._stop_readback over scripted polls. HeadPlcStopLeg.Verdict replays them in
+# scripts/test_head_plc_stop_leg.ps1. Written by head-plc/host/gen_stop_leg_vectors.py. Do not edit by hand.
+# Regenerate with: python3 -I head-plc/host/gen_stop_leg_vectors.py --write
+# plc_link.py sha256: 51282b432b1557321f2398f923e40c046b1fe133da2d5973e9fb9d0e74b279de
+# stop_latched_bit: 1
+# window_ms: 150
+# gap_ms: 20
+# polls: x = both reads failed; p<state>.<count> = STATUS read ok, STOP_REQ read failed; s<state>.<req>.<count> = both ok
+# want: ACK = ACKNOWLEDGED; NC = SENT NOT CONFIRMED. after = STOP_REQ_COUNT the readback reports, or none.
+# name | acked | base | polls | want | after
+ack_first_poll | 1 | none | s2.0.1 | ACK | 1
+ack_on_moved_count_without_write_ack | 0 | 3 | s2.0.4 | ACK | 4
+nc_count_not_moved | 0 | 4 | s2.0.4 s2.0.4 s2.0.4 s2.0.4 s2.0.4 s2.0.4 s2.0.4 s2.0.4 | NC | 4
+nc_every_read_fails | 2 | none | x x x x x x x x | NC | none
+nc_request_still_set | 1 | 0 | s2.1.1 s2.1.1 s2.1.1 s2.1.1 s2.1.1 s2.1.1 s2.1.1 s2.1.1 | NC | 1
+nc_not_latched | 1 | 0 | s0.0.3 s0.0.3 s0.0.3 s0.0.3 s0.0.3 s0.0.3 s0.0.3 s0.0.3 | NC | 3
+nc_count_zero | 1 | none | s2.0.0 s2.0.0 s2.0.0 s2.0.0 s2.0.0 s2.0.0 s2.0.0 s2.0.0 | NC | 0
+ack_after_two_failures | 1 | none | x x s2.0.1 | ACK | 1
+partial_read_is_no_evidence | 0 | 2 | p2.3 x x x x x x x | NC | none
+moved_needs_a_known_base | 0 | none | s2.0.5 s2.0.5 s2.0.5 s2.0.5 s2.0.5 s2.0.5 s2.0.5 s2.0.5 | NC | 5
+base_moves_on_a_later_poll | 0 | 1 | s2.0.1 s2.0.1 s2.0.2 | ACK | 2
+request_clears_on_a_later_poll | 1 | 0 | s2.1.1 s2.1.1 s2.0.1 | ACK | 1
+latch_is_required_even_with_acks | 1 | 0 | s0.0.3 s2.0.3 | ACK | 3
+nc_keeps_last_successful_count | 0 | 1 | s2.1.5 x x x x x x x | NC | 5
+ack_on_the_eighth_poll | 0 | 0 | x x x x x x x s2.0.2 | ACK | 2
+request_never_clears | 2 | 0 | s2.1.3 s2.1.3 s2.1.3 s2.1.3 s2.1.3 s2.1.3 s2.1.3 s2.1.3 | NC | 3
+acks_alone_suffice | 2 | 3 | s2.0.3 | ACK | 3
+nc_count_moves_between_polls | 0 | 1 | s2.1.2 s2.1.5 x x x x x x | NC | 5

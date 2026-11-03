@@ -1744,6 +1744,8 @@ the vendor golden capture is unchanged.
 | Reset dialog | the last stop's legs and STOP_EPOCH (§4.3) |
 | `launcher.session_end` | `stop_legs` of the last stop, read from `/api/status` before Stop-Ours |
 
+**Status, 2026-11-03 (step S4).** The vendor path writes every row of this table. `/api/status.stop_legs` is the legs object of §6.1, with `unsent` on the head leg too: the design's head shape gives no list, and a NOT SENT head should say which frame did not leave. `verdict_ms` and `coalesced` are null on the vendor path, because a vendor verdict is final when the stop returns, so there is nothing to time. The `stop.legs` row is therefore written at once, after `safe_state`. It has severity `info`, so `v_stop` does not count it as a second stop (§8.4). The launcher reads `stop_legs` after the disarm and before Stop-Ours (step S4 entry).
+
 ### 6.5 Effect on beliefs
 
 On any stop:
@@ -2037,6 +2039,8 @@ The `safe_state` row gains `data.legs`. Journal depth 6 is sufficient. `CLASSIFI
 
 **Status, 2026-11-03 (step S3b).** `CLASSIFIER_VERSION` is 19 from step S3b, with the rule for `head_backend_refused` and the causes `head_backend_evidence` and `head_backend_t13_expired` (`docs/SAFETY-RESIDUALS.md`, step S3b). Step S12's own bump, which §10 gives as 19, becomes 20 when S12 adds its rules. The `head.backend` kind is not registered in S3b.
 
+**Status, 2026-11-03 (step S4).** `stop.legs` is registered in step S4 with category `stop` and severity `info`, not `stop`. The `v_stop` view counts every row of severity `stop` except `stop.software` as a stop, and a `stop.legs` row describes a stop that `safe_state` already records. The other kinds of this section are still unregistered. `CLASSIFIER_VERSION` is unchanged by S4, because it adds no refusal rule.
+
 ---
 
 ## 9. Tests
@@ -2117,6 +2121,8 @@ A row describes the test as it stands after S18. Each step adds the assertions f
 **Status, 2026-11-03 (step S3).** Written: the S3 extensions of `scripts/test_head_backend_resolve.ps1` (the modes, the T13 window, the refused /24s, the evidence rules, the NIC flag's handler, the `zmcSimulated` rule, the count of `Try-ConnectZmc` call sites, and the static token guard over `headplc.ps1`, `webui-server.ps1` and `cycle.ps1`), `scripts/test_head_plc_translate.ps1` (the Send-Head-Udp guard only) and `scripts/test_head_backend_isolation.ps1` (a static scan only). Not written: `test_head_plc_door.ps1`, the isolation test as this row states it, and the rest of the translate test. Recorded in `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S3).
 
 **Status, 2026-11-03 (step S3b).** Written: `scripts/test_head_plc_door.ps1`, the part of its row that S3 can meet: under `plc-sim` and `refused` the head board gets no datagram, the gantry frames arrive in order, the frame count excludes the head frames, and the one head entry is not applicable, never sent; the static filing in `Invoke-SoftwareStop` is checked too. The Fire and nudge checks wait for S5 and S6. The chip's static checks are in `scripts/test_head_backend_resolve.ps1`. Recorded in `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S3b).
+
+**Status, 2026-11-03 (step S4).** Written: `scripts/test_stop_legs_vendor.ps1`, the vendor part of its row. It covers the legs of a vendor stop, the captured return codes, the frames and their order (unchanged), the journal and status surfaces, the door's line, the page strings and the launcher's record, and it runs one mutation of `New-StopLegs` in a child scope. The PLC part of this row, `test_head_plc_stop_leg.ps1` and the door's Fire checks, belongs to S5 and S6. No PowerShell is installed where this was written, so the file was checked by reading only; CI (pwsh 7) and the machine's PowerShell 5.1 have not run it.
 
 **Python tests, run in the ps-tests job through `scripts/test_head_plc_python.ps1`.**
 
@@ -2240,9 +2246,11 @@ a step that needs hamed.
 
 S0 to S15 need no hardware, and no decision except S10's sub-item, S11's two recorded decisions and S14's drop half.
 
-**Status, 2026-11-03 (step S3).** S3 is partly done. What the entry `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S3) records as done is in the tree, and the rest of that entry's list of open items is not. The open items include the header chip and the `head_backend` status blocks, the golden's third replay mode, `test_head_plc_door.ps1`, the journal kind and its two causes, the PLC refusal at each site beyond `Submit-HeadPlcOp`, and the static isolation scan's full form. S4 has not started.
+**Status, 2026-11-03 (step S3).** S3 is partly done. What the entry `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S3) records as done is in the tree, and the rest of that entry's list of open items is not. The open items include the header chip and the `head_backend` status blocks, the golden's third replay mode, `test_head_plc_door.ps1`, the journal kind and its two causes, the PLC refusal at each site beyond `Submit-HeadPlcOp`, and the static isolation scan's full form. S4 has not started. [Superseded in place by the step S4 status below: S4 is done on the vendor path.]
 
 **Status, 2026-11-03 (step S3b).** Closed by S3b: the header chip with plain labels and its `/api/status.head_backend` block; the golden's third replay (`plc-sim` and `refused`); `test_head_plc_door.ps1`, its S3 part; the three journal causes and `CLASSIFIER_VERSION` 19. Still open, with the step that owns each: the `head.backend` kind and its rows (no step yet), `/api/machine.head_backend` and the Persian labels (S13), the PLC refusal at each call site (S9), the Reset route's check on `$script:armRefusal` (S11), the runtime form of the isolation test (no step names it yet; the static scan remains), and the golden file (bootstrapped from a CI log). Recorded in `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S3b).
+
+**Status, 2026-11-03 (step S4).** S4 is done on the vendor path, and its entry is `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S4). `New-StopLegs` returns the legs of a software stop from the stop core's record, and `Send-StopRapid` and `Disable-Drives` keep the ZMC's return codes for it. `/api/status.stop_legs`, `safe_state.data.legs`, a `stop.legs` row (severity `info`, see §8.4), the console line, the door's `legs:` line, the page banner, the Reset confirmation's last-stop line and the launcher's `stop_legs` are in. On `vendor-udp` the most a stop acknowledges is the ZMC leg, so 1 of 3, and no frame differs from the golden. Under a PLC backend the head leg is `NOT SENT` until S5 and S6 wire it, a state labelled pending decision 16. Residual 8 is closed in code for the vendor path only, and it is not closed physically (§6.1).
 
 **What runs end to end in CI.** Under `plc-sim`, everything through S13 runs in CI in two halves, because machine_sim
 runs on a model clock and the mock in real time (§1.4):

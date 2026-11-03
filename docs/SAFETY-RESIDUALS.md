@@ -5838,3 +5838,52 @@ Residuals 9 to 13 of `docs/HEAD-BACKEND.md` are not touched, and none is closed 
 - Commit order: the entry above names two commits, but the step has three: 0c2da86 (this entry, the design notes and the journal section), then the docs commit that carries this correction, then the code commit.
 
 **Written with this entry (same branch, same day), in this order.** The first commit holds this entry, the status notes in `docs/HEAD-BACKEND.md` (§1.2, §1.4, §1.5, §1.6, §8.4, §9.2, §9.3 and §10, each a new paragraph after the existing text, with no existing statement reworded or deleted), and a decision section in `docs/JOURNAL.md`. No `⚠` line of any document was touched. The second commit holds the code, the tests and the journal's table rows.
+
+## 2026-11-03 (software, nothing fitted) - step S4: the per-leg stop outcome on the vendor path
+
+**What this is.** Step S4 of `docs/HEAD-BACKEND.md` section 10, whose row is the one that names the step, and section 6 of that document, which it implements for the vendor path. Nothing here sends a datagram to any machine address, writes to a PLC, commands motion or powers anything. The step's tests run against recorders and loopback sockets. It adds, on the vendor path:
+
+- **`New-StopLegs`** (`webui-server.ps1`) returns one outcome per controller, read from the stop core's record: `zmc`, `gantry`, `head`, `acknowledged` (out of 3) and `backend` (`docs/HEAD-BACKEND.md` section 6.1). A leg is `ACKNOWLEDGED`, `SENT NOT CONFIRMED` or `NOT SENT`. The gantry leg is never `ACKNOWLEDGED`, and neither is the vendor head leg, because those boards acknowledge nothing. The ZMC leg is `ACKNOWLEDGED` only when `RAPIDSTOP(2)` and `WDOG=0` both returned 0. That shows the ZMC executed two commands, not that an axis stopped. On `vendor-udp` the most a stop can acknowledge is 1 of 3.
+- **The ZMC's return codes are captured.** `Send-StopRapid` and `Disable-Drives` keep the code `Zmc-Exec` leaves in `$script:zmcLastRc` for each call they make: in the stop's record, and in that call's frame entry as `rc`. A call that did not reach the controller records no code, and a call that was never made is not recorded at all.
+- **`/api/status.stop_legs`** carries the last stop's legs, or null until a stop has been taken since the server started.
+- **The journal.** `safe_state.data.legs` carries the legs. A new kind, `stop.legs`, is written once per software stop, after its `safe_state`, with the cause and the legs. It is registered with severity `info`, not `stop`, because the `v_stop` view counts every `stop`-severity row as a stop and this row describes a stop already recorded.
+- **The server console** prints one line per stop: `STOP legs: ZMC ACK, gantry SENT-NC, head SENT-NC (1/3)`.
+- **The second stop door's 202 answer** gains a `legs:` line describing the door's own frames. The door sends no ZMC command, so its ZMC leg reads `NOT SENT`; the server carries the stop out and records the ZMC leg itself.
+- **The page** shows a stop banner (`#stopLegsBar`) with one Persian row per controller, the count, the clause that the 106r effect is not proven, and the E-stop sentence word for word. The Reset confirmation names the last stop's legs before its question.
+- **The launcher's `launcher.session_end`** gains `stop_legs`, read from `/api/status` after the disarm POST and before the server is stopped, with a 3 s timeout. A read that fails records null.
+
+**What the step does not change.**
+
+- `vendor-udp` stays the default. **Its frames and their order do not change:** no datagram is added, removed or reordered. `Invoke-SoftwareStop`'s English `machine.last` text is unchanged, and its test pins it. The status poll sends no command to any controller, and its test pins that too.
+- Under a PLC backend the head leg is reported `NOT SENT`, with the reason that the head PLC stop leg is not wired yet. That is the truth at this step: steps S5 and S6 wire the leg, and nothing reaches the PLC here. The code that says so is labelled **pending decision 16** (`docs/HEAD-BACKEND.md` section 12, item 16). Decision 16 is not decided by this entry. Decision 17 is not used. Decision 15 stays DECIDED (option A).
+- No gate moves. `docs/HEAD-PLC-GATE.json` is not touched, the verdict stays NO-GO, and nothing is written between the gate markers of this file.
+- No PLC contract, ladder or register changes, so `docs/HEAD-PLC.md` and `head-plc/INTERFACE.md` are not amended by this step. `docs/JOURNAL.md` gains the `stop.legs` row and `docs/HEAD-BACKEND.md` gains status notes in sections 6.4, 8.4, 9.3 and 10. No existing statement in them is reworded or deleted; the superseded sentence in the section 10 status for step S3 ("S4 has not started.") is marked in place.
+- `SafetyResidual::AS_BUILT` (`smt-contract/src/safety_state.rs`) is unchanged, and no safety function is added.
+
+**Residual 8, as it stands after this step.**
+
+- ⚠ Nothing models a stop accepted by two of three controllers. Step S4 closes that gap **in code for the vendor path only**: the model now carries one outcome per controller, and the most a vendor stop can acknowledge is the ZMC leg (1 of 3). It does not close the gap physically. A ZMC leg `ACKNOWLEDGED` means the ZMC returned 0 for `RAPIDSTOP(2)` and for `WDOG=0`. It is not a measurement that anything stopped. The gantry board and the vendor head board acknowledge nothing, so their legs are `SENT NOT CONFIRMED` at most. The head PLC leg belongs to steps S5 and S6.
+
+**Residuals, restated and not softened.**
+
+- ⚠ The E-stop is single-channel and needs a person. It is installed and cuts the motor power path, and nothing stops this machine automatically except software that may itself have failed. Its state is mapped to no controller input, so a press is not recorded, and `STOP_CAUSE` has no E-stop value.
+- ⚠ There is no external device monitoring (EDM) and no guard interlock.
+- ⚠ No controller or drive enforces a travel limit. The gantry's soft limits live only in this server.
+- ⚠ Y1 and Y2 racking is undetected on every topology described in this repo.
+- ⚠ The vendor boards acknowledge nothing. "Sent" means "left this PC".
+- ⚠ The effect of 106r on a Z lift is unproven, and its warning stays in every stop text.
+- ⚠ The E-stop is the only stop known to reach all three controllers. The head leg of a software stop still reaches no device under a PLC backend until steps S5 and S6 land and the gate passes.
+- Residuals 9 to 13 of `docs/HEAD-BACKEND.md` (the PLC's counts, the PLC's interlocks, the axes refused under R8, the unconfirmed Z home, and the E-stop's effect on the head) are unchanged by this step, and this step does not close any of them.
+
+**Checks the step is written to pass.** `scripts/test_stop_legs_vendor.ps1` (new): the legs of a vendor stop, the captured return codes, the frame order and content of a vendor stop (unchanged), the `safe_state` and `stop.legs` rows, the console line, `/api/status.stop_legs`, the door's 202 line, the journal kind, the page banner and the launcher's record, each against a defect it exists to catch. `scripts/test_safe_state_output.ps1` gains the new names it loads. `scripts/test_journal_store.py` is not changed. `head-plc/host`'s `unittest discover` is not changed.
+
+**Not done in this step (open, with the reason).**
+
+1. The head PLC leg (`Fire`, the keeper, the verdict, `plc` text built from the legs): steps S5 and S6. Until then a PLC-backend stop reports its head leg `NOT SENT`, and `stop.legs` under a PLC backend carries that.
+2. The page banner and the Reset line are checked by reading and by the page's offline test. No browser has run them on the machine.
+3. `scripts/test_journal_store.py` has one failing check, carried over from step S3b (item 9 of its entry): `A STOP arrived during the raise of nozzle 1, 1. The gantry did not move.` (`webui-server.ps1`) is not classified. Fixing it is a classifier change that moves `CLASSIFIER_VERSION`, which step S12 owns, so this step leaves it.
+4. The launcher's `stop_legs` is read after the disarm. If the server does not answer within 3 s the record holds null, which means "not read", not "no stop".
+5. PowerShell tests run in CI (pwsh 7) and on the machine PC under Windows PowerShell 5.1. No PowerShell test is claimed by this entry.
+6. The golden file `scripts/golden/vendor-udp-frames.txt` is still not committed, so `scripts/test_vendor_udp_golden.ps1` still prints its one FAIL line.
+
+**Commit order.** This entry and the design-document notes are the first commit, "SAFETY-RESIDUALS and design docs: step S4". The code and the tests are the second, "step S4: per-leg stop outcome on the vendor path".

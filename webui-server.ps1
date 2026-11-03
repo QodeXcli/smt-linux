@@ -22,6 +22,7 @@ if (Test-Path -LiteralPath (Join-Path $scriptDir 'cycle.ps1')) { . (Join-Path $s
 # The head backend (docs/HEAD-BACKEND.md sections 1 and 3.1, step S3): headplc.ps1 holds the resolver, the gate and mode checks, the
 # machine-evidence latch and the refusals. It is loaded behind Test-Path, as cycle.ps1 is. ⚠ Nothing in it is a safety function, and
 # the standing residuals hold: under plc the head leg of a software stop reaches no device in this step (pending decision 16).
+# [Superseded in place by step S6: under plc-sim and plc-bench the head leg is fired by the stop core, the homing stop and the second stop door.]
 if (Test-Path -LiteralPath (Join-Path $scriptDir 'headplc.ps1')) { . (Join-Path $scriptDir 'headplc.ps1') }
 $webuiDir = Join-Path $scriptDir "smt-linux-claude-pick-and-place-software-yl6sia\webui"
 if (-not (Test-Path $webuiDir)) {
@@ -43,6 +44,16 @@ if (Test-Path -LiteralPath $hbFile) {
             $script:headBackendWhy = [string]$hbRes.why
         } catch { $script:headBackend = 'refused'; $script:headBackendWhy = 'resolver threw: ' + $_.Exception.Message }
     } else { $script:headBackend = 'refused'; $script:headBackendWhy = 'head-backend.json present but headplc.ps1 not loaded' }
+}
+# The head PLC stop leg (step S6, docs/HEAD-BACKEND.md section 6.2): started here, once, under plc-sim and plc-bench only, with the endpoint
+# from head-backend.json. Under vendor-udp nothing is loaded and nothing is called. A failure leaves the head leg NOT SENT, with its reason,
+# and the server runs on. Not a safety function: the standing residuals hold (single-channel E-stop, no EDM, no guard interlock, no
+# controller-enforced travel limit, racking undetected, the vendor boards acknowledge nothing, the effect of 106r is unproven).
+$script:headPlcStopType = ''
+if ((($script:headBackend -ceq 'plc-sim') -or ($script:headBackend -ceq 'plc-bench')) -and (Test-Path -LiteralPath $hbFile)) {
+    if ($null -ne ${function:Start-HeadPlcStopLeg}) {
+        try { [void](Start-HeadPlcStopLeg $hbFile) } catch { $script:headPlcStopType = ''; $script:headPlcStopWhy = 'the head PLC stop leg did not start: ' + $_.Exception.Message }
+    }
 }
 $jobFile = Join-Path $scriptDir "job.json"
 # One line per finished run, and the counters the operator page shows. Kept apart so the
@@ -7847,6 +7858,8 @@ $stopSync = [hashtable]::Synchronized(@{
     refusals = (New-Object System.Collections.ArrayList)
     # The head backend, for the door's runspace (docs/HEAD-BACKEND.md section 3.1). The guard there reads it.
     headBackend = $script:headBackend
+    # The head PLC stop leg's type name (step S6). The door's runspace resolves it with -as [type] and compiles nothing.
+    headPlcStopType = [string]$script:headPlcStopType
     # The text of Send-Head-Udp and Send-Gantry-Udp, which the door's runspace defines for itself (below).
     senderText = ""
 })
@@ -7889,10 +7902,23 @@ function Invoke-SoftwareStop([string]$via = "", [string]$path = "", [string]$cau
             if ($fr.f -eq "RAPIDSTOP(2)") { $zmcSent = $true }
         }
     }
+    # Step S6: under a PLC backend the text is built from the legs (docs/HEAD-BACKEND.md section 8.3). Under vendor-udp it is the vendor statement, unchanged.
+    $vendorStop = ([string]$script:headBackend -ceq 'vendor-udp')
+    $headStateNow = 'NOT SENT'
+    if ($vendorStop) {
     $machineState.last = "SOFTWARE STOP: stop frames to the vendor boards (106r head; 101n, 102n, 106r gantry), " +
         $(if ($zmcSent) { "then RAPIDSTOP(2) and WDOG=0 to the ZMC. " } else { "and nothing to the ZMC, which is not connected. " }) +
         $(if ($notSent.Count) { "NOT SENT (this PC could not send them): " + ($notSent -join ", ") + ". " } else { "" }) +
         "WARNING: 106r is inferred, not proven - use the E-stop if anything keeps moving."
+    } else {
+        try { if (($null -ne $script:lastStop) -and ($null -ne $script:lastStop.legs)) { $headStateNow = [string]$script:lastStop.legs.head.st } } catch { }
+        $gantryPart = 'no gantry board frame was left unsent, and the gantry board acknowledges nothing. '
+        if ($notSent.Count) { $gantryPart = 'NOT SENT (this PC could not send them): ' + ($notSent -join ", ") + '. ' }
+        $zmcPart = 'The ZMC is not connected, so nothing was sent to it. '
+        if ($zmcSent) { $zmcPart = 'RAPIDSTOP(2) and WDOG=0 went to the ZMC. ' }
+        $machineState.last = 'SOFTWARE STOP (head PLC): the head PLC leg is ' + $headStateNow + '. ' + $gantryPart + $zmcPart +
+            "WARNING: 106r is inferred, not proven - use the E-stop if anything keeps moving."
+    }
     # Recorded after the stop, never before it. frames_sent are the commands this stop SENT, in
     # the order sent (the stop core's record, $script:lastStop): the board frames first, the
     # feeders' rest frames among them, then the ZMC's only while it was connected
@@ -7914,7 +7940,13 @@ function Invoke-SoftwareStop([string]$via = "", [string]$path = "", [string]$cau
         zmc_connected = [bool]$controllerConnected
         shown = [string]$machineState.last
     }
-    if ($notSent.Count) { $journalData.frames_not_sent = $notSent }
+    # Step S6: under a PLC backend the head PLC write is listed in frames_not_sent when it did not leave this PC, and its leg is recorded.
+    $journalNotSent = @($notSent)
+    if (-not $vendorStop) {
+        $journalData.head_plc_leg = [string]$headStateNow
+        try { if (($null -ne $script:lastStop) -and (@($script:lastStop.legs.head.unsent) -contains 'STOP_REQ head PLC')) { $journalNotSent = @($journalNotSent) + 'STOP_REQ head PLC' } } catch { }
+    }
+    if ($journalNotSent.Count) { $journalData.frames_not_sent = $journalNotSent }
     if ($notApplicable.Count) { $journalData.frames_not_applicable = $notApplicable }
     Write-Journal "stop.software" "Software STOP: stop frames sent, none acknowledged." $journalData "machine"
 }
@@ -8723,6 +8755,7 @@ function Get-StopLegsSummary($legs) {
 # verdict_ms and coalesced belong to the head PLC leg (step S6) and are null here.
 # Under a PLC backend the head leg is NOT SENT: the head PLC stop leg is not wired yet (steps S5 and S6, pending decision 16), and this
 # step sends nothing to the PLC.
+# [Superseded in place by step S6: under plc-sim and plc-bench the head leg is the outcome of the fire the stop recorded, read below.]
 # Residuals, unchanged: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers;
 # there is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit; racking (Y1
 # against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no software stop is proven to reach
@@ -8769,8 +8802,28 @@ function New-StopLegs($rec) {
     $hst = 'NOT SENT'
     $hwhy = 'no head board frame was recorded for this stop'
     $hUnsent = @()
+    # Step S6: under plc-sim and plc-bench the head leg is the outcome of the fire that this stop recorded as head_plc (New-StopLegs reads only
+    # the record). A NOT_SENT fire lists its write as unsent; SENT and COALESCED wait for the verdict, which the tick reads.
+    $headFire = $null
+    try { if ($null -ne $rec) { $headFire = $rec['head_plc'] } } catch { $headFire = $null }
+    $hcoalesced = $false
     if ($backend -cne 'vendor-udp') {
-        $hwhy = 'the head PLC stop leg is not wired yet (steps S5 and S6, pending decision 16): nothing was sent to the PLC'
+        if (($null -ne $headFire) -and (($backend -ceq 'plc-sim') -or ($backend -ceq 'plc-bench'))) {
+            $fo = [string]$headFire.outcome
+            if ($fo -ceq 'NOT_SENT') {
+                $hwhy = 'the STOP_REQ write to the head PLC did not leave this PC: ' + [string]$headFire.why
+                $hUnsent = @('STOP_REQ head PLC')
+            } else {
+                $hst = 'SENT NOT CONFIRMED'
+                $hcoalesced = ($fo -ceq 'COALESCED')
+                if ($hcoalesced) { $hwhy = 'the STOP_REQ write to the head PLC is queued for the link; the verdict is pending' }
+                else { $hwhy = 'the STOP_REQ write to the head PLC left this PC; the verdict is pending' }
+            }
+        } elseif (($backend -ceq 'plc-t13') -or ($backend -ceq 'plc-machine')) {
+            $hwhy = 'the head PLC stop leg is not fired under ' + $backend + ' (not wired for that backend, pending decision 16): nothing was sent to the PLC'
+        } else {
+            $hwhy = 'the head PLC stop leg is not wired yet (steps S5 and S6, pending decision 16): nothing was sent to the PLC'
+        }
     } else {
         $hFrames = @($frames | Where-Object { (([string]$_.f).EndsWith(' head', [System.StringComparison]::Ordinal)) -and ($_.na -ne $true) })
         $hUnsent = @($hFrames | Where-Object { $_.ok -eq $false } | ForEach-Object { [string]$_.f })
@@ -8790,7 +8843,7 @@ function New-StopLegs($rec) {
     return @{
         zmc = @{ st = $zst; why = $zwhy };
         gantry = @{ st = $gst; why = $gwhy; unsent = @($gUnsent) };
-        head = @{ st = $hst; why = $hwhy; unsent = @($hUnsent); verdict_ms = $null; coalesced = $false };
+        head = @{ st = $hst; why = $hwhy; unsent = @($hUnsent); verdict_ms = $null; coalesced = $hcoalesced };
         acknowledged = $ack;
         total = 3;
         backend = $backend
@@ -8901,6 +8954,8 @@ function Stop-HomingSearch {
     $rec = New-StopRecord
     $rec.req = $script:journalReq
     Set-StopHalts 'homing_failed'
+    # The head PLC stop leg (step S6): fired after Set-StopHalts and before the board frames, under plc-sim and plc-bench only.
+    Invoke-StopHeadPlcFire $rec 'main'
     $zmcFirst = ([string]$script:stopOrder -eq 'zmc_first')
     if ($zmcFirst) { Send-StopRapid $rec }
     Send-StopBoardFrames $rec
@@ -8908,6 +8963,23 @@ function Stop-HomingSearch {
     $script:preStop = $rec
 }
 $script:preStop = $null
+
+# The head PLC stop leg for one stop (step S6, docs/HEAD-BACKEND.md section 6.2): one Fire of the leg, kept in the stop's record as head_plc.
+# Under plc-sim and plc-bench only: under any other backend it does nothing, and the head leg keeps the reading New-StopLegs gives it. The Fire
+# is not waited for; its verdict reaches the record from the tick (Update-HeadPlcStopVerdict). Never throws.
+# Not a safety function. The head PLC is an uncertified device with opaque firmware and unknown retention; its Ethernet writes are
+# unauthenticated; its interlocks are not a safety function. ACKNOWLEDGED shows that the PLC latched the stop and consumed STOP_REQ, and not
+# that any axis stopped (residual 11 of docs/HEAD-BACKEND.md). The E-stop is single-channel and needs a person, and it is the only stop known
+# to reach all three controllers. There is no external device monitoring (EDM) and no guard interlock.
+function Invoke-StopHeadPlcFire($rec, [string]$src) {
+    if ($null -eq $rec) { return }
+    if (([string]$script:headBackend -cne 'plc-sim') -and ([string]$script:headBackend -cne 'plc-bench')) { return }
+    $fire = @{ outcome = 'NOT_SENT'; seq = -1; why = 'the head PLC stop leg is not loaded (headplc.ps1 did not load)' }
+    if ($null -ne ${function:Invoke-HeadPlcStopFire}) {
+        try { $fire = Invoke-HeadPlcStopFire $src } catch { $fire = @{ outcome = 'NOT_SENT'; seq = -1; why = 'the head PLC stop leg threw: ' + $_.Exception.Message } }
+    }
+    try { $rec['head_plc'] = $fire } catch { }
+}
 
 # The stop core. Returns nothing, whatever happens: a PowerShell function's pipeline output IS
 # its return value, and its callers' returns are read (Test-EncoderLimits, Test-StopRequested).
@@ -8928,6 +9000,9 @@ function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '
 
     # 0. Memory only.
     Set-StopHalts $cause
+    # The head PLC stop leg (step S6, docs/HEAD-BACKEND.md section 6.2, step 1): fired before RAPIDSTOP and the vendor boards, under plc-sim and
+    # plc-bench only. Pending decision 16: a stop that the homing stop or the second door already fired fires again here.
+    Invoke-StopHeadPlcFire $rec 'main'
 
     $zmcFirst = ([string]$script:stopOrder -eq 'zmc_first')
     if ($zmcFirst) { Send-StopRapid $rec }
@@ -8941,6 +9016,9 @@ function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '
     # calls have returned. A failure leaves them null, which the status and the journal report as not recorded.
     $legs = $null
     try { $legs = New-StopLegs $rec } catch { $legs = $null }
+    # The sequence of the head PLC fire whose verdict the tick still has to read (step S6). -1 when there is none, or when the fire did not leave.
+    $headSeq = -1
+    try { $hp = $rec['head_plc']; if (($null -ne $hp) -and ([string]$hp.outcome -cne 'NOT_SENT')) { $headSeq = [int]$hp.seq } } catch { $headSeq = -1 }
 
     # 3. This server's state, then the record.
     $cancelled = @()
@@ -8965,7 +9043,7 @@ function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '
     # One line for the stop's legs (step S4): what each controller answered, and how many acknowledged. An ACK is a return code, not a
     # stopped axis.
     try { [Console]::Out.WriteLine("STOP legs: " + (Get-StopLegsSummary $legs)) } catch { }
-    try { $script:lastStop = @{ cause = $cause; via = $via; reason = $reason; frames = @($rec.frames); relink_skipped = [bool]$rec.relink_skipped; legs = $legs } } catch { }
+    try { $script:lastStop = @{ cause = $cause; via = $via; reason = $reason; frames = @($rec.frames); relink_skipped = [bool]$rec.relink_skipped; legs = $legs; head_seq = $headSeq } } catch { }
     # What was ASKED of the drives, after it was asked: nothing confirms they switched off.
     # follows_stop: this request already took a software stop (Invoke-SoftwareStop), so this
     # is the homing route ending on it ("Stopped by the operator ..."), the same press entering
@@ -9096,6 +9174,29 @@ $stopSentinelWorker = {
     # 106r to the gantry board). The lock is held while they go, so the main thread never takes the record half written.
     function Invoke-SentinelDoor([string]$source) {
         $t0 = [double]$s.clock.Elapsed.TotalMilliseconds
+        # The head PLC stop leg, fired before $s.lock is taken (step S6, docs/HEAD-BACKEND.md section 6.2), under plc-sim and plc-bench only.
+        # This runspace names no type and compiles nothing: stopSync.headPlcStopType carries the type's name, -as [type] finds the type, which
+        # the main runspace compiled into this process. A failure is NOT_SENT with its reason, and nothing is waited for. Pending decision 16.
+        $headFire = $null
+        if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+            $headFire = @{ outcome = 'NOT_SENT'; seq = -1; why = 'the head PLC stop leg is not loaded in this process' }
+            $legName = [string]$s.headPlcStopType
+            if ($legName -ne '') {
+                try {
+                    $legClass = $legName -as [type]
+                    if ($null -ne $legClass) {
+                        $fireOut = [string]$legClass::Fire('door')
+                        $fireSeq = $legClass::LatestSeq
+                        $fireWhy = ''
+                        if ($fireOut -ceq 'NOT_SENT') { $fireWhy = 'the STOP_REQ write did not leave this PC' }
+                        $headFire = @{ outcome = $fireOut; seq = [int]$fireSeq; why = $fireWhy }
+                    }
+                } catch {
+                    $headFire = @{ outcome = 'NOT_SENT'; seq = -1; why = 'the head PLC stop leg threw: ' + $_.Exception.Message }
+                }
+            }
+        }
+        $script:doorHeadFire = $headFire
         [System.Threading.Monitor]::Enter($s.lock)
         try {
             $s.requested = [long]$s.requested + 1
@@ -9105,6 +9206,7 @@ $stopSentinelWorker = {
                 $s.pending = @{ t0 = $t0; frames = (New-Object System.Collections.ArrayList); cancelled = (New-Object System.Collections.ArrayList); relink_skipped = $false; req = $null }
             }
             $rec = $s.pending
+            if ($null -ne $headFire) { $rec['head_plc'] = $headFire }
             $s.halt = $true
             $queue = $feederSync.queue
             $fds = New-Object System.Collections.ArrayList
@@ -9178,7 +9280,18 @@ $stopSentinelWorker = {
     function Get-SentinelLegsText {
         $head = ''
         if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
-            $head = 'head PLC NOT SENT (the head PLC stop leg is not wired yet, so nothing was sent to it)'
+            if ($null -ne $script:doorHeadFire) {
+                $fo = [string]$script:doorHeadFire.outcome
+                if ($fo -ceq 'NOT_SENT') {
+                    $head = 'head PLC NOT SENT (' + [string]$script:doorHeadFire.why + ')'
+                } elseif ($fo -ceq 'COALESCED') {
+                    $head = 'head PLC SENT NOT CONFIRMED (the STOP_REQ write is queued for the link; the verdict is pending)'
+                } else {
+                    $head = 'head PLC SENT NOT CONFIRMED (the STOP_REQ write left this PC; the verdict is pending)'
+                }
+            } else {
+                $head = 'head PLC NOT SENT (the head PLC stop leg is not wired yet, so nothing was sent to it)'
+            }
         } elseif ([int]$script:doorHeadCount -eq 0) {
             $head = 'head board NOT SENT (no head frame was sent)'
         } elseif ([int]$script:doorHeadNotSent -gt 0) {
@@ -9939,6 +10052,20 @@ function Invoke-MachineTick {
         try { Invoke-SentinelStopOutside } catch { Write-TickFault $_ "sentinel_stop" }
         try { Write-StopSentinelRefusals } catch { Write-TickFault $_ "sentinel_refusals" }
         try { Set-StopDoorStatus } catch { Write-TickFault $_ "stop_door_status" }
+        # Step S6 (docs/HEAD-BACKEND.md section 6.2): the head PLC's verdict of the latest stop, once it is final, moves that stop's head leg, and
+        # the tick writes one more stop.legs row with the legs as they now stand. Under plc-sim and plc-bench only. It sends nothing and waits for
+        # nothing. Not a safety function: ACKNOWLEDGED shows that the PLC latched the stop, not that an axis stopped.
+        if (($null -ne ${function:Update-HeadPlcStopVerdict}) -and (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench'))) {
+            try {
+                $changedLegs = Update-HeadPlcStopVerdict
+                if ($null -ne $changedLegs) {
+                    $verdictText = '(summary not made)'
+                    try { $verdictText = Get-StopLegsSummary $changedLegs } catch { }
+                    try { [Console]::Out.WriteLine("STOP legs: " + $verdictText) } catch { }
+                    Write-Journal "stop.legs" ("STOP legs: " + $verdictText) @{ cause = [string]$script:lastStop.cause; legs = $changedLegs; head_verdict = 'final' } "machine"
+                }
+            } catch { Write-TickFault $_ "head_plc_verdict" }
+        }
         try { Update-HeadPing } catch { Write-TickFault $_ "head_ping" }
         try { Update-BoardLiveness } catch { Write-TickFault $_ "board_liveness" }
         # Plan step 12: a gantry move that was sent is read back here, and a move past its deadline is a stop.

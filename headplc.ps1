@@ -13,6 +13,8 @@
 # - Nothing models a stop accepted by two of the three controllers.
 # - Under plc the head leg of a software stop reaches no device in this step. The door records it as not applicable
 #   (pending decision 16), and the PLC's stop leg is written in step S5, but nothing calls it until step S6.
+#   [Superseded in place by step S6: under plc-sim and plc-bench the stop core, the homing stop and the second stop door fire
+#   the leg, from the functions at the end of this file. Under plc-t13 and plc-machine nothing fires it.]
 # - The machine-evidence latch is a proxy. It notices a ZMC, a NIC on a machine /24 or a gantry board report, and nothing else.
 #
 # Nothing here is a safety function. docs/HEAD-PLC-GATE.json is a record, and it says NO-GO with every gate open, so
@@ -1345,4 +1347,153 @@ function Get-HeadArmRefusal {
 # section (5), which keeps this file ASCII after its BOM so that Windows PowerShell 5.1 reads it as written.)
 function Get-HeadBackendStatus {
     return @{ backend = [string]$script:headBackend }
+}
+
+# ------------------------------------------------------------ the head PLC stop leg (step S6, docs/HEAD-BACKEND.md section 6.2)
+
+# The type the stop leg's source defines. webui-server.ps1 hands its name to the second stop door's runspace as stopSync.headPlcStopType,
+# and the runspace resolves it with -as [type]: that runspace names no type of its own and compiles nothing.
+$script:HeadPlcStopLegType = 'SmtHeadPlc.V1.HeadPlcStopLeg'
+$script:headPlcStopType = ''
+$script:headPlcStopWhy = 'the head PLC stop leg is not started'
+
+# The head PLC's address for the stop leg, read from head-backend.json (plc.host and plc.port). The resolver has checked that file already,
+# but it returns only the backend, the window and the reason, so the leg reads the two values again. Returns @{ ok; host; port; why }.
+# Nothing is sent. ok is false, with the reason, for a backend other than plc-sim or plc-bench, for a host that is not a literal IPv4
+# address, for a port outside 1 to 65535, and under plc-sim for a host that is not a loopback literal.
+function Read-HeadPlcStopEndpoint([string]$hbPath) {
+    $bad = @{ ok = $false; host = ''; port = 0; why = '' }
+    $mode = ''
+    $h = ''
+    $p = $null
+    try {
+        $utf8 = New-Object System.Text.UTF8Encoding($false, $true)
+        $hb = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($hbPath, $utf8))
+        $mode = [string](Get-HeadPropertyValue (Get-HeadPropertyValue $hb 'head') 'backend')
+        $plc = Get-HeadPropertyValue $hb 'plc'
+        $h = [string](Get-HeadPropertyValue $plc 'host')
+        $p = Get-HeadPropertyValue $plc 'port'
+    } catch {
+        $bad.why = 'head-backend.json could not be read for the stop leg: ' + $_.Exception.Message
+        return $bad
+    }
+    if (($mode -cne 'plc-sim') -and ($mode -cne 'plc-bench')) {
+        $bad.why = 'head.backend is ' + $mode + ', so the stop leg is not started'
+        return $bad
+    }
+    $port = 0
+    if ((-not [int]::TryParse([string]$p, [ref]$port)) -or ($port -lt 1) -or ($port -gt 65535)) {
+        $bad.why = 'plc.port is not a port number from 1 to 65535'
+        return $bad
+    }
+    if (-not (Test-HeadIpv4Literal $h)) {
+        $bad.why = 'plc.host is not a literal IPv4 address'
+        return $bad
+    }
+    if (($mode -ceq 'plc-sim') -and (-not (Test-HeadLoopbackLiteral $h))) {
+        $bad.why = 'plc-sim needs plc.host 127.0.0.1 or ::1'
+        return $bad
+    }
+    return @{ ok = $true; host = $h; port = $port; why = 'plc.host and plc.port read from head-backend.json' }
+}
+
+# Starts the head PLC stop leg for this run (step S6): under plc-sim and plc-bench only. It compiles the leg's source with Add-Type when the
+# type is not loaded yet, sets the endpoint from head-backend.json and starts the keeper, which connects to the PLC and reads its status. Any
+# failure leaves the head leg NOT SENT, with the reason in $script:headPlcStopWhy, and the server runs on. The keeper sends nothing but its
+# link check until a stop is fired. Returns @{ ok; why }. Not a safety function: see the standing residuals at the top of this file.
+function Start-HeadPlcStopLeg([string]$hbPath) {
+    $script:headPlcStopType = ''
+    if (($script:headBackend -cne 'plc-sim') -and ($script:headBackend -cne 'plc-bench')) {
+        $script:headPlcStopWhy = 'the head PLC stop leg is not started under ' + [string]$script:headBackend + ' (pending decision 16)'
+        return @{ ok = $false; why = $script:headPlcStopWhy }
+    }
+    $ep = Read-HeadPlcStopEndpoint $hbPath
+    if (-not $ep.ok) {
+        $script:headPlcStopWhy = 'the head PLC stop leg did not start: ' + [string]$ep.why
+        return @{ ok = $false; why = $script:headPlcStopWhy }
+    }
+    $leg = $script:HeadPlcStopLegType -as [type]
+    if ($null -eq $leg) {
+        try {
+            Add-Type -TypeDefinition $script:HeadPlcStopLegSource -Language CSharp -ErrorAction Stop
+        } catch {
+            $script:headPlcStopWhy = 'the head PLC stop leg did not compile: ' + $_.Exception.Message
+            return @{ ok = $false; why = $script:headPlcStopWhy }
+        }
+        $leg = $script:HeadPlcStopLegType -as [type]
+        if ($null -eq $leg) {
+            $script:headPlcStopWhy = 'the head PLC stop leg compiled but its type did not load'
+            return @{ ok = $false; why = $script:headPlcStopWhy }
+        }
+    }
+    try {
+        $leg::SetEndpoint([string]$ep.host, [int]$ep.port)
+        $leg::StartKeeper()
+    } catch {
+        $script:headPlcStopWhy = 'the head PLC stop leg did not start: ' + $_.Exception.Message
+        return @{ ok = $false; why = $script:headPlcStopWhy }
+    }
+    $script:headPlcStopType = $script:HeadPlcStopLegType
+    $script:headPlcStopWhy = 'the head PLC stop leg is started, endpoint ' + [string]$ep.host + ':' + [string]$ep.port
+    return @{ ok = $true; why = $script:headPlcStopWhy }
+}
+
+# One fire of the stop leg for one stop (step S6). The stop core and the homing stop call it from the main thread. Returns
+# @{ outcome; seq; why }, where outcome is SENT, COALESCED or NOT_SENT. The outcome is NOT_SENT, with the reason, when the type is not
+# loaded or the fire throws. The server calls this only under plc-sim and plc-bench. Fire sends the nudge first (it is sent only once a
+# nudge port is set, which is step S7) and then the STOP_REQ write. Nothing is waited for here: the verdict is read by
+# Update-HeadPlcStopVerdict on a later tick.
+function Invoke-HeadPlcStopFire([string]$src) {
+    if (($script:headBackend -cne 'plc-sim') -and ($script:headBackend -cne 'plc-bench')) {
+        return @{ outcome = 'NOT_SENT'; seq = -1; why = 'the head PLC stop leg is not fired under ' + [string]$script:headBackend }
+    }
+    $leg = $null
+    if ([string]$script:headPlcStopType -ne '') { $leg = ([string]$script:headPlcStopType) -as [type] }
+    if ($null -eq $leg) {
+        return @{ outcome = 'NOT_SENT'; seq = -1; why = [string]$script:headPlcStopWhy }
+    }
+    try {
+        $out = [string]$leg::Fire($src)
+        $seq = [int]$leg::LatestSeq
+        $why = ''
+        if ($out -ceq 'COALESCED') { $why = 'the STOP_REQ write is queued for the link; the verdict is pending' }
+        if ($out -ceq 'SENT') { $why = 'the STOP_REQ write left this PC; the verdict is pending' }
+        if ($out -ceq 'NOT_SENT') { $why = 'the STOP_REQ write did not leave this PC' }
+        return @{ outcome = $out; seq = $seq; why = $why }
+    } catch {
+        return @{ outcome = 'NOT_SENT'; seq = -1; why = 'the head PLC stop leg threw: ' + $_.Exception.Message }
+    }
+}
+
+# The head verdict of the latest stop (step S6, docs/HEAD-BACKEND.md section 6.2), read by the tick. When the keeper has published the verdict of
+# the fire that the latest stop recorded (its head_seq), the stop's head leg is moved to it, the stop's ACKNOWLEDGED count is recounted, and the
+# stop's legs are returned, so that the tick can write one more stop.legs row. Otherwise it returns $null. It sends nothing and waits for nothing.
+# A verdict is taken once: head_seq is set to 0 after it is read, so a later tick returns $null. ACKNOWLEDGED means that the PLC latched the stop and
+# consumed STOP_REQ. It does not mean that any axis stopped (residual 11 of docs/HEAD-BACKEND.md). Not a safety function.
+function Update-HeadPlcStopVerdict {
+    $ls = $script:lastStop
+    if ($null -eq $ls) { return $null }
+    if (($script:headBackend -cne 'plc-sim') -and ($script:headBackend -cne 'plc-bench')) { return $null }
+    $seq = -1
+    try { $seq = [int]$ls.head_seq } catch { return $null }
+    if ($seq -lt 1) { return $null }
+    $leg = $null
+    if ([string]$script:headPlcStopType -ne '') { $leg = ([string]$script:headPlcStopType) -as [type] }
+    if ($null -eq $leg) { return $null }
+    $last = $leg::LastOutcome
+    if (($null -eq $last) -or ([int]$last.Seq -ne $seq)) { return $null }
+    $legs = $ls.legs
+    if ($null -eq $legs) { return $null }
+    $verdict = [string]$last.Verdict
+    $st = 'SENT NOT CONFIRMED'
+    if ($verdict -ceq 'ACKNOWLEDGED') { $st = 'ACKNOWLEDGED' }
+    if ($verdict -ceq 'NOT SENT') { $st = 'NOT SENT' }
+    $legs.head.st = $st
+    $legs.head.why = [string]$last.Detail
+    $acked = 0
+    if ([string]$legs.zmc.st -ceq 'ACKNOWLEDGED') { $acked = $acked + 1 }
+    if ($st -ceq 'ACKNOWLEDGED') { $acked = $acked + 1 }
+    $legs.acknowledged = $acked
+    $ls.head_seq = 0
+    return $legs
 }

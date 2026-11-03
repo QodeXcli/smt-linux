@@ -20,10 +20,14 @@
 # The static part checks that Invoke-SoftwareStop files the not_applicable entry under frames_not_applicable, and in neither
 # frames_sent nor frames_not_sent.
 #
-# NOT covered here, by design: the Fire() of the PLC stop leg, the nudge datagram that precedes the STOP_REQ bytes, and the order of
-# Fire against $s.lock. Those are steps S5 and S6 (docs/HEAD-BACKEND.md section 9.3), which decision 16 governs. This file does not
-# claim them. Nor does it test the console text: Invoke-SoftwareStop's machine.last line still names "106r head" under a PLC backend
-# (recorded as an open item in docs/SAFETY-RESIDUALS.md, S3b).
+# Step S6 (docs/HEAD-BACKEND.md section 6.2): the door fires the head PLC stop leg before $s.lock is taken, through the type's name in
+# $s.headPlcStopType and -as [type], and the runspace compiles nothing. Here no leg is compiled, so under plc-sim the fire is NOT_SENT with
+# its reason, the head is still not a frame of the record, and the 202 legs line says the head PLC leg did not send. The fire is kept in
+# the record as head_plc, never in its frames. Under vendor-udp the door makes no fire at all.
+#
+# NOT covered here, by design: a compiled stop leg reached through the door (test_head_plc_stop_core.ps1 and the step S5 test cover it),
+# the nudge datagram that precedes the STOP_REQ bytes (the nudge port is set by step S7), and the console text. Under a PLC backend that
+# text is now built from the legs (step S6); the S3b open item about "106r head" is recorded in docs/SAFETY-RESIDUALS.md and is not closed by this file.
 #
 # WARNING: this is not a safety function, and it proves what this server does with the frames it is given, not what a machine does
 # with them. The standing residuals are unchanged: the E-stop is single-channel and needs a person, and it is the only stop known to
@@ -59,14 +63,14 @@ if ($null -ne $parseErrors) { $parseErrCount = @($parseErrors).Count }
 $top = @($ast.EndBlock.Statements)
 $senderFns = @($top | Where-Object { ($_ -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and (@('Send-Head-Udp', 'Send-Gantry-Udp') -ccontains $_.Name) })
 $workerStmt = @($top | Where-Object { ($_ -is [System.Management.Automation.Language.AssignmentStatementAst]) -and ((Get-AssignRoot $_) -ceq 'stopSentinelWorker') })
-$doorNames = @('Send-SentinelFrame', 'Add-SentinelFrame', 'Add-SentinelNotApplicable', 'Invoke-SentinelDoor')
+$doorNames = @('Send-SentinelFrame', 'Add-SentinelFrame', 'Add-SentinelNotApplicable', 'Invoke-SentinelDoor', 'Get-SentinelLegsText')
 $doorFns = @()
 if ($workerStmt.Count -eq 1) {
     $doorFns = @($workerStmt[0].FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($doorNames -ccontains $n.Name) }, $true))
 }
 $found = @($doorFns | ForEach-Object { $_.Name })
-$structOk = ($parseErrCount -eq 0) -and ($senderFns.Count -eq 2) -and ($workerStmt.Count -eq 1) -and ($doorFns.Count -eq 4)
-Check $structOk ('webui-server.ps1 parses, and has the two board senders and the four functions of the second stop door (found senders ' + $senderFns.Count + ', door ' + ($found -join ', ') + ', parse errors ' + $parseErrCount + ')')
+$structOk = ($parseErrCount -eq 0) -and ($senderFns.Count -eq 2) -and ($workerStmt.Count -eq 1) -and ($doorFns.Count -eq 5)
+Check $structOk ('webui-server.ps1 parses, and has the two board senders and the five functions of the second stop door (found senders ' + $senderFns.Count + ', door ' + ($found -join ', ') + ', parse errors ' + $parseErrCount + ')')
 if (-not $structOk) {
     "$($script:total - $script:fails) of $($script:total) checks passed, $($script:fails) failed"
     'failures: ' + $script:fails
@@ -166,12 +170,41 @@ function Test-PlcDoorCase([string]$label, [string]$backend) {
 Test-PlcDoorCase 'plc-sim' 'plc-sim'
 Test-PlcDoorCase 'refused' 'refused'
 
+# Step S6: the head fire under plc-sim. This runspace has no compiled leg, so the fire is NOT_SENT with its reason; the record holds it as
+# head_plc, and the 202 legs line reads it.
+$simFire = Invoke-DoorCase 'plc-sim' @('3', '7') @(2)
+$fireRec = $null
+try { $fireRec = $simFire.rec['head_plc'] } catch { }
+Check (($null -ne $fireRec) -and ($fireRec['outcome'] -ceq 'NOT_SENT') -and ([string]$fireRec['why']).Contains('not loaded in this process')) 'plc-sim with no compiled leg: the door records a NOT_SENT head fire, with its reason, under head_plc'
+Check (@(@($simFire.rec.frames) | Where-Object { ([string]$_.f).Contains(' head') -and ($_.na -ne $true) }).Count -eq 0) 'plc-sim: the head fire is not one of the record''s frames'
+Check ((Get-SentinelLegsText).StartsWith('legs: head PLC NOT SENT (the head PLC stop leg is not loaded in this process)')) 'plc-sim: the 202 legs line names the head PLC leg as not sent, with its reason'
+$vendorFire = Invoke-DoorCase 'vendor-udp' @('3') @()
+Check ($null -eq $script:doorHeadFire) 'vendor-udp: the door makes no head PLC fire (doorHeadFire is null)'
+Check ($null -eq $vendorFire.rec['head_plc']) 'vendor-udp: the record holds no head_plc entry'
+
 # The control: under vendor-udp the same queue and blow pair put two head frames on the head board, in order, and seven frames in all.
 $v = Invoke-DoorCase 'vendor-udp' @('3', '7') @(2)
 Check (($v.head -join ',') -ceq '106r,0014q') ('control, vendor-udp: the head board receives 106r, then the blow close 0014q (found ' + ($v.head -join ',') + ')')
 Check (($v.gantry -join ',') -ceq '013k,017k,101n,102n,106r') 'control, vendor-udp: the gantry board receives the same five frames in the same order'
 Check ($v.frames -eq 7) ('control, vendor-udp: the door counts all seven frames, the two head frames among them (counted ' + $v.frames + ')')
 Check (@(@($v.rec.frames) | Where-Object { $_.na -eq $true }).Count -eq 0) 'control, vendor-udp: no not_applicable entry is recorded'
+
+# ---- static, step S6: the fire comes before the lock; the worker resolves the type by name and compiles nothing ----
+$doorFnText = ''
+$doorFnOnly = @($doorFns | Where-Object { $_.Name -ceq 'Invoke-SentinelDoor' })
+if ($doorFnOnly.Count -eq 1) { $doorFnText = $doorFnOnly[0].Extent.Text }
+$iFire = $doorFnText.IndexOf('$legClass::Fire(' + "'door'" + ')')
+$iLock = $doorFnText.IndexOf('[System.Threading.Monitor]::Enter($s.lock)')
+Check (($iFire -gt 0) -and ($iLock -gt $iFire)) ('static: Invoke-SentinelDoor fires the head PLC leg before it takes $s.lock (positions ' + $iFire + ', ' + $iLock + ')')
+$workerText = ''
+if ($workerStmt.Count -eq 1) { $workerText = $workerStmt[0].Extent.Text }
+Check ($workerText.Contains('$s.headPlcStopType') -and $workerText.Contains('-as [type]')) 'static: the door worker resolves the leg by stopSync.headPlcStopType with -as [type]'
+Check ((-not $workerText.Contains('Add-Type')) -and (-not $workerText.Contains('HeadPlcStopLeg'))) 'static: the door worker has no Add-Type and names no leg type'
+# The nudge goes before the STOP_REQ bytes inside the fire the door calls. The nudge port is set by step S7, so this is textual only.
+$hpText = [System.IO.File]::ReadAllText((Join-Path $Root 'headplc.ps1'))
+$iNudge = $hpText.IndexOf('SendNudge(who, rec.Seq);')
+$iWriteBytes = $hpText.IndexOf('if (SendLocked(rec.Frame))')
+Check (($iNudge -gt 0) -and ($iWriteBytes -gt $iNudge)) ('static: the leg sends its nudge before the STOP_REQ bytes, in the fire the door calls (positions ' + $iNudge + ', ' + $iWriteBytes + ')')
 
 # ---- static: Invoke-SoftwareStop files a not_applicable entry apart from the sent and not-sent lists ----
 $sw = @($top | Where-Object { ($_ -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($_.Name -ceq 'Invoke-SoftwareStop') })

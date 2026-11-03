@@ -22,7 +22,9 @@
 #        - no verdict inside the 150 ms window, and the window closes with SENT NOT CONFIRMED;
 #        - exactly one resend (pending decision 16), and no later write;
 #        - three unanswered liveness reads (D100, every 1 s, 250 ms timeout) mark the link down.
-#  (9) No production code reaches the stop leg in step S5: no .ps1 file except this one names HeadPlcStopLeg]:: .
+#  (9) Step S6 restates it: no .ps1 file except this one and headplc.ps1 names HeadPlcStopLeg]:: or the type's full name, so the
+#      stop core, the homing stop and the second stop door reach the leg only through headplc.ps1's functions, and the door's worker
+#      names neither the type nor Add-Type. [Superseded in place by step S6: the leg is called from webui-server.ps1 through headplc.ps1.]
 #
 # WHAT IT OPENS. Loopback sockets only (127.0.0.1), and one head-plc/host/mock_plc_serve.py process per mock case, started
 # from this file and stopped at its end. Nothing is sent to any machine address, nothing is written to a PLC, nothing moves,
@@ -471,13 +473,26 @@ try {
     if ($null -ne $lst) { $lst.Stop() }
 }
 
-# ------------------------------------------------------------ (9) nothing in production reaches the stop leg in step S5
+# ------------------------------------------------------------ (9) step S6: only headplc.ps1 names the stop leg's type
 $callers = @()
+$leakers = @()
 foreach ($pf in @(Get-ChildItem -LiteralPath $Root -Recurse -File -Filter '*.ps1')) {
-    if (($pf.FullName -match '[\\/]\.git[\\/]') -or ($pf.Name -eq 'test_head_plc_stop_leg.ps1')) { continue }
-    if ([System.IO.File]::ReadAllText($pf.FullName).Contains('HeadPlcStopLeg]::')) { $callers += $pf.Name }
+    if (($pf.FullName -match '[\\/]\.git[\\/]') -or ($pf.Name -eq 'test_head_plc_stop_leg.ps1') -or ($pf.Name -eq 'headplc.ps1')) { continue }
+    $pfText = [System.IO.File]::ReadAllText($pf.FullName)
+    if ($pfText.Contains('HeadPlcStopLeg]::') -or $pfText.Contains('SmtHeadPlc.V1.HeadPlcStopLeg')) { $callers += $pf.Name }
+    if ($pf.Name -eq 'webui-server.ps1') {
+        $wStart = $pfText.IndexOf('$stopSentinelWorker = {')
+        $wEnd = -1
+        if ($wStart -ge 0) { $wEnd = $pfText.IndexOf("`n}`n", $wStart) }
+        if (($wStart -lt 0) -or ($wEnd -lt 0)) { $leakers += 'the door worker was not found' }
+        else {
+            $wText = $pfText.Substring($wStart, $wEnd - $wStart)
+            if ($wText.Contains('HeadPlcStopLeg') -or $wText.Contains('Add-Type')) { $leakers += 'the door worker names the type or Add-Type' }
+        }
+    }
 }
-Check ($callers.Count -eq 0) 'no other .ps1 file calls the stop leg in step S5' (($callers) -join ', ')
+Check ($callers.Count -eq 0) 'no other .ps1 file names the stop leg by its type (steps S5 and S6)' (($callers) -join ', ')
+Check ($leakers.Count -eq 0) 'the second stop door worker names neither the leg type nor Add-Type (step S6)' (($leakers) -join ', ')
 
 # ------------------------------------------------------------ the verdict
 $stopLeg::Reset()

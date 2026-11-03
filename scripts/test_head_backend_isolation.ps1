@@ -182,9 +182,10 @@ try {
         }
     }
     # Step S3b adds Get-HeadBackendStatus, the status block's one call (docs/HEAD-BACKEND.md section 1.6), guarded in webui-server.ps1.
-    $wantHits = @('Get-HeadArmRefusal', 'Get-HeadBackendStatus', 'Invoke-HeadBackendLatch', 'Invoke-HeadEvidenceCheck', 'Resolve-HeadBackend')
+    # Step S6 adds the head PLC stop leg's three calls (docs/HEAD-BACKEND.md section 6.2), each behind the backend test or its ${function:} guard.
+    $wantHits = @('Get-HeadArmRefusal', 'Get-HeadBackendStatus', 'Invoke-HeadBackendLatch', 'Invoke-HeadEvidenceCheck', 'Invoke-HeadPlcStopFire', 'Resolve-HeadBackend', 'Start-HeadPlcStopLeg', 'Update-HeadPlcStopVerdict')
     $gotHits = @($hitsInServer | Sort-Object)
-    Check (((@($gotHits)) -join ',') -ceq ((@($wantHits)) -join ',')) ('(2) webui-server.ps1 calls exactly the five headplc functions (found: ' + ($gotHits -join ', ') + ')')
+    Check (((@($gotHits)) -join ',') -ceq ((@($wantHits)) -join ',')) ('(2) webui-server.ps1 calls exactly the eight headplc functions (found: ' + ($gotHits -join ', ') + ')')
     $unguarded = @($serverGuarded | Where-Object { $_.EndsWith('=False') })
     Check ($unguarded.Count -eq 0) ('(2) every headplc call in webui-server.ps1 is inside a try and an if on the backend or its ${function:} guard' + $(if ($unguarded.Count -gt 0) { ' (unguarded: ' + ($unguarded -join '; ') + ')' } else { '' }))
     Check ($otherHits.Count -eq 0) ('(2) no other root-level script names a headplc function' + $(if ($otherHits.Count -gt 0) { ' (' + ($otherHits -join '; ') + ')' } else { '' }))

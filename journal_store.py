@@ -316,6 +316,9 @@ EVENT_KINDS = [
     # while the ZMC is not connected, and keeps no answer when it is).
     ("stop.software", "stop", "stop", "درخواست توقف نرم‌افزاری (STOP)"),
     ("safe_state", "stop", "stop", "حالت امن: سرور خاموش کردن درایوهای گانتری را خواست (فرستاده شدن یا انجام شدنش تأیید نمی‌شود)"),
+    # The legs of a software stop, one row after its safe_state (docs/HEAD-BACKEND.md section 8.4, step S4). Severity info, not stop: the
+    # v_stop view counts every stop-severity row as a stop, and this row describes the stop safe_state already records.
+    ("stop.legs", "stop", "info", "نتیجهٔ توقف برای هر کنترلر: پذیرفته یعنی کنترلر فرمان را پاسخ داد، نه اینکه حرکتی را متوقف کرده باشد"),
     # refused commands
     ("refusal", "refusal", "notice", "فرمان رد شد"),
     ("request.forbidden", "refusal", "warning", "درخواستی از صفحهٔ دیگر رد شد"),

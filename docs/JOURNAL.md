@@ -121,7 +121,7 @@ step 9 the page posts `note` («✍ یادداشت»); it starts posting the oth
 |---|---|---|---|---|
 | `stop.software` | stop | stop | درخواست توقف نرم‌افزاری (STOP) | server: `/api/stop`, the homing watch (`data.via`) *(step 5)*, and the second stop door on Port+1 (`data.via` = `sentinel`) *(step 10)* |
 | `safe_state` | stop | stop | حالت امن: سرور خاموش کردن درایوهای گانتری را خواست (فرستاده شدن یا انجام شدنش تأیید نمی‌شود) | server: `Enter-SafeState` *(step 5)* |
-| `stop.legs` | stop | info | نتیجهٔ توقف برای هر کنترلر (پذیرفته یعنی کنترلر جواب داد، نه اینکه چیزی ایستاد) | server: `Invoke-Stop`, once per software stop, after its `safe_state` *(step S4)*; severity `info`, so `v_stop` does not count it as a stop |
+| `stop.legs` | stop | info | نتیجهٔ توقف برای هر کنترلر: پذیرفته یعنی کنترلر فرمان را پاسخ داد، نه اینکه حرکتی را متوقف کرده باشد | server: `Invoke-Stop`, once per software stop, after its `safe_state` *(step S4)*; severity `info`, so `v_stop` does not count it as a stop |
 | `refusal` | refusal | notice | فرمان رد شد | server: `Send-Refusal`, and the busy answer during homing (`data.during`) *(step 5)* |
 | `request.forbidden` | refusal | warning | درخواستی از صفحهٔ دیگر رد شد | server: the cross-origin check, at most one every 10 s *(step 6)* |
 | `arm` | arm | info | ARM زده شد | server: `Invoke-Arm` *(step 5)* |

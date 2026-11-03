@@ -117,7 +117,7 @@ $journalSync = [hashtable]::Synchronized(@{
     queue = [System.Collections.Queue]::Synchronized((New-Object System.Collections.Queue))
     max = 20000
     # Stop-class kinds: these may go keepExtra past max before they too are dropped.
-    keep = @{ "stop.software" = $true; "safe_state" = $true }
+    keep = @{ "stop.software" = $true; "safe_state" = $true; "stop.legs" = $true }
     keepExtra = 1000
     # Drops: in total and by kind for this process, and the current gap (under gapLock) that
     # the worker turns into a log.gap line.
@@ -2721,12 +2721,15 @@ function Lock-Gantry {
 function Disable-Drives($rec = $null) {
     if ($controllerConnected -and $zmcHandle -ne [IntPtr]::Zero) {
         Zmc-Exec "RAPIDSTOP(2)" | Out-Null
-        if ($null -ne $rec) { Add-StopFrame $rec "RAPIDSTOP(2)" $null }
+        # Each call's return code is kept for the stop's legs (step S4). A call that did not reach the controller leaves none.
+        $rapidRc = $script:zmcLastRc
+        if ($null -ne $rec) { Add-StopFrame $rec "RAPIDSTOP(2)" $null $rapidRc; Set-StopZmcAnswer $rec 'rapid' $rapidRc }
         Start-Sleep -Milliseconds 300
         $wdogAt = $null
         try { $wdogAt = [double](Get-MonoMs) } catch { $wdogAt = $null }
         Zmc-Exec "WDOG=0" | Out-Null
-        if ($null -ne $rec) { Add-StopFrame $rec "WDOG=0" $null }
+        $wdogRc = $script:zmcLastRc
+        if ($null -ne $rec) { Add-StopFrame $rec "WDOG=0" $null $wdogRc; Set-StopZmcAnswer $rec 'wdog' $wdogRc }
         # For the journal only, after the stop: Lock-Gantry lists here the relink it sends.
         $script:journalRelinkSent = @()
         $slow = $false
@@ -8642,9 +8645,15 @@ $stopOrder = 'boards_first'
 
 # One entry in the stop core's record (Invoke-Stop's $rec). Never throws, and does nothing
 # without a record.
-function Add-StopFrame($rec, [string]$f, $ok) {
+# $rc, when given, is the ZMC's return code for a ZMC command (RAPIDSTOP(2), WDOG=0); it is kept as rc in that entry, and a board
+# frame's entry has none (step S4, docs/HEAD-BACKEND.md section 6.1).
+function Add-StopFrame($rec, [string]$f, $ok, $rc = $null) {
     if ($null -eq $rec) { return }
-    try { [void]$rec.frames.Add([ordered]@{ f = $f; ms = [Math]::Round([double](Get-MonoMs) - [double]$rec.t0, 2); ok = $ok }) } catch { }
+    try {
+        $entry = [ordered]@{ f = $f; ms = [Math]::Round([double](Get-MonoMs) - [double]$rec.t0, 2); ok = $ok }
+        if ($null -ne $rc) { $entry['rc'] = [int]$rc }
+        [void]$rec.frames.Add($entry)
+    } catch { }
 }
 
 # One of the stop's board frames, through Send-Head-Udp or Send-Gantry-Udp and nothing else, so
@@ -8667,9 +8676,125 @@ function Send-StopFrame($rec, [string]$board, [string]$f) {
 # A new record for the stop core: t0 on Get-MonoMs, the frames in the order sent, the feeders
 # whose queued frames the stop dropped, and whether the relink was left out.
 function New-StopRecord {
-    $rec = @{ t0 = [double]0; frames = (New-Object System.Collections.ArrayList); cancelled = (New-Object System.Collections.ArrayList); relink_skipped = $false; req = $null }
+    $rec = @{ t0 = [double]0; frames = (New-Object System.Collections.ArrayList); cancelled = (New-Object System.Collections.ArrayList); relink_skipped = $false; req = $null; zmc = @{ rapid = $null; wdog = $null } }
     try { $rec.t0 = [double](Get-MonoMs) } catch { }
     return $rec
+}
+
+# The stop core's record of the ZMC's answer to one of its calls: 'rapid' for RAPIDSTOP(2), 'wdog' for WDOG=0. $rc is the return code
+# the call left in $script:zmcLastRc, or $null when the call did not reach the controller (or threw). Only the last answer of each
+# kind is kept: a 'zmc_first' stop calls RAPIDSTOP(2) twice. Never throws (step S4, docs/HEAD-BACKEND.md section 6.1).
+function Set-StopZmcAnswer($rec, [string]$which, $rc) {
+    if ($null -eq $rec) { return }
+    try {
+        if ($null -eq $rec['zmc']) { $rec['zmc'] = @{ rapid = $null; wdog = $null } }
+        $rec['zmc'][$which] = @{ rc = $rc }
+    } catch { }
+}
+
+# One ZMC call's words in a leg's reason: "RAPIDSTOP(2) returned 0", "... returned no code" or "... was not sent". Pure.
+function Get-StopZmcCallText([string]$name, $ask) {
+    if ($null -eq $ask) { return ($name + ' was not sent') }
+    if ($null -eq $ask['rc']) { return ($name + ' returned no code (no answer, or the call threw)') }
+    return ($name + ' returned ' + [string]([int]$ask['rc']))
+}
+
+# One leg's word for the console line and the journal row: ACK, SENT-NC or NOT SENT. Pure.
+function Get-StopLegWord($st) {
+    if ([string]$st -ceq 'ACKNOWLEDGED') { return 'ACK' }
+    if ([string]$st -ceq 'SENT NOT CONFIRMED') { return 'SENT-NC' }
+    return 'NOT SENT'
+}
+
+# The one-line summary of a stop's legs, for the server console and the journal's stop.legs row, for example
+# "ZMC ACK, gantry SENT-NC, head SENT-NC (1/3)". "not recorded" when there are no legs. Pure.
+function Get-StopLegsSummary($legs) {
+    if ($null -eq $legs) { return 'not recorded' }
+    return ('ZMC ' + (Get-StopLegWord ($legs.zmc.st)) + ', gantry ' + (Get-StopLegWord ($legs.gantry.st)) + ', head ' + (Get-StopLegWord ($legs.head.st)) + ' (' + [string]$legs.acknowledged + '/' + [string]$legs.total + ')')
+}
+
+# The per-leg outcome of one software stop, read from the stop core's record (docs/HEAD-BACKEND.md sections 6.1 and 6.4, step S4).
+# It takes the frames that left this PC and the ZMC's return codes, and nothing else. It never throws, and it never reports a leg
+# ACKNOWLEDGED that a return code does not show. Returns
+#   @{ zmc = @{ st; why }; gantry = @{ st; why; unsent }; head = @{ st; why; unsent; verdict_ms; coalesced }; acknowledged; total; backend }
+# where st is ACKNOWLEDGED, SENT NOT CONFIRMED or NOT SENT. Only the ZMC leg can be ACKNOWLEDGED, and only when RAPIDSTOP(2) and WDOG=0
+# both returned 0. That shows that the ZMC executed the two commands; it does not show that an axis stopped. The gantry board and the
+# vendor head board acknowledge nothing, so their legs are never ACKNOWLEDGED. unsent lists the frames that did not leave this PC.
+# verdict_ms and coalesced belong to the head PLC leg (step S6) and are null here.
+# Under a PLC backend the head leg is NOT SENT: the head PLC stop leg is not wired yet (steps S5 and S6, pending decision 16), and this
+# step sends nothing to the PLC.
+# Residuals, unchanged: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers;
+# there is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit; racking (Y1
+# against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no software stop is proven to reach
+# the head board's Z lifts (the effect of 106r is unproven).
+function New-StopLegs($rec) {
+    $backend = 'vendor-udp'
+    try { if ([string]$script:headBackend -ne '') { $backend = [string]$script:headBackend } } catch { }
+    $frames = @()
+    try { if ($null -ne $rec) { $frames = @($rec.frames) } } catch { $frames = @() }
+
+    # The ZMC. Set-StopZmcAnswer keeps each call's answer; a call that was never made leaves $null.
+    $askRapid = $null; $askWdog = $null
+    try { if ($null -ne $rec -and $null -ne $rec['zmc']) { $askRapid = $rec['zmc']['rapid']; $askWdog = $rec['zmc']['wdog'] } } catch { }
+    $zst = 'NOT SENT'
+    $zwhy = 'no ZMC command was recorded for this stop (the ZMC is not connected, or the stop had no record)'
+    if (($null -ne $askRapid) -or ($null -ne $askWdog)) {
+        $rapidOk = (($null -ne $askRapid) -and ($null -ne $askRapid['rc']) -and ([int]$askRapid['rc'] -eq 0))
+        $wdogOk = (($null -ne $askWdog) -and ($null -ne $askWdog['rc']) -and ([int]$askWdog['rc'] -eq 0))
+        if ($rapidOk -and $wdogOk) {
+            $zst = 'ACKNOWLEDGED'
+            $zwhy = 'RAPIDSTOP(2) and WDOG=0 both returned 0: the ZMC executed the two commands. That does not show that an axis stopped.'
+        } else {
+            $zst = 'SENT NOT CONFIRMED'
+            $zwhy = (Get-StopZmcCallText 'RAPIDSTOP(2)' $askRapid) + '; ' + (Get-StopZmcCallText 'WDOG=0' $askWdog) + '.'
+        }
+    }
+
+    # The gantry board: the feeder cancels and 101n, 102n and 106r. Every frame that did not leave is listed.
+    $gFrames = @($frames | Where-Object { ([string]$_.f).EndsWith(' gantry', [System.StringComparison]::Ordinal) })
+    $gUnsent = @($gFrames | Where-Object { $_.ok -eq $false } | ForEach-Object { [string]$_.f })
+    $gst = 'NOT SENT'
+    $gwhy = 'no gantry board frame was recorded for this stop'
+    if ($gFrames.Count -gt 0) {
+        if ($gUnsent.Count -gt 0) {
+            $gwhy = [string]$gUnsent.Count + ' of ' + [string]$gFrames.Count + ' gantry board frames did not leave this PC'
+        } else {
+            $gst = 'SENT NOT CONFIRMED'
+            $gwhy = 'all ' + [string]$gFrames.Count + ' gantry board frames left this PC; the gantry board acknowledges nothing'
+        }
+    }
+
+    # The head board. Vendor: the 106r and the blow closes, each of which must have left this PC. Under a PLC backend (pending decision
+    # 16) the head leg is the PLC's and is not wired until steps S5 and S6, so it is NOT SENT here, and nothing is sent to the PLC.
+    $hst = 'NOT SENT'
+    $hwhy = 'no head board frame was recorded for this stop'
+    $hUnsent = @()
+    if ($backend -cne 'vendor-udp') {
+        $hwhy = 'the head PLC stop leg is not wired yet (steps S5 and S6, pending decision 16): nothing was sent to the PLC'
+    } else {
+        $hFrames = @($frames | Where-Object { (([string]$_.f).EndsWith(' head', [System.StringComparison]::Ordinal)) -and ($_.na -ne $true) })
+        $hUnsent = @($hFrames | Where-Object { $_.ok -eq $false } | ForEach-Object { [string]$_.f })
+        if ($hFrames.Count -gt 0) {
+            if ($hUnsent.Count -gt 0) {
+                $hwhy = [string]$hUnsent.Count + ' of ' + [string]$hFrames.Count + ' head board frames did not leave this PC'
+            } else {
+                $hst = 'SENT NOT CONFIRMED'
+                $hwhy = 'all ' + [string]$hFrames.Count + ' head board frames left this PC; the head board acknowledges nothing'
+            }
+        }
+    }
+
+    $ack = 0
+    if ($zst -ceq 'ACKNOWLEDGED') { $ack = $ack + 1 }
+    if ($hst -ceq 'ACKNOWLEDGED') { $ack = $ack + 1 }
+    return @{
+        zmc = @{ st = $zst; why = $zwhy };
+        gantry = @{ st = $gst; why = $gwhy; unsent = @($gUnsent) };
+        head = @{ st = $hst; why = $hwhy; unsent = @($hUnsent); verdict_ms = $null; coalesced = $false };
+        acknowledged = $ack;
+        total = 3;
+        backend = $backend
+    }
 }
 
 # The stop core's stage 0, memory only: the feeder worker halts ($feederSync.halt, set again by
@@ -8689,7 +8814,10 @@ function Send-StopRapid($rec) {
     try {
         if ($controllerConnected -and $zmcHandle -ne [IntPtr]::Zero) {
             Zmc-Exec "RAPIDSTOP(2)" | Out-Null
-            Add-StopFrame $rec "RAPIDSTOP(2)" $null
+            # The call's return code, for the stop's legs (step S4). A call that did not reach the controller leaves none.
+            $rc = $script:zmcLastRc
+            Add-StopFrame $rec "RAPIDSTOP(2)" $null $rc
+            Set-StopZmcAnswer $rec 'rapid' $rc
         }
     } catch { }
 }
@@ -8809,6 +8937,10 @@ function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '
 
     # 2. The ZMC (Disable-Drives sends nothing while it is not connected).
     try { Disable-Drives $rec } catch { }
+    # The stop's legs (step S4, docs/HEAD-BACKEND.md section 6.1): one outcome per controller, read from the record now that the ZMC's
+    # calls have returned. A failure leaves them null, which the status and the journal report as not recorded.
+    $legs = $null
+    try { $legs = New-StopLegs $rec } catch { $legs = $null }
 
     # 3. This server's state, then the record.
     $cancelled = @()
@@ -8830,13 +8962,19 @@ function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '
         try { [Console]::Out.WriteLine("Stop cancelled queued feeder strokes: " + ($cancelled -join ", ")) } catch { }
     }
     try { [Console]::Out.WriteLine("SAFE STATE: $reason") } catch { }
-    try { $script:lastStop = @{ cause = $cause; via = $via; reason = $reason; frames = @($rec.frames); relink_skipped = [bool]$rec.relink_skipped } } catch { }
+    # One line for the stop's legs (step S4): what each controller answered, and how many acknowledged. An ACK is a return code, not a
+    # stopped axis.
+    try { [Console]::Out.WriteLine("STOP legs: " + (Get-StopLegsSummary $legs)) } catch { }
+    try { $script:lastStop = @{ cause = $cause; via = $via; reason = $reason; frames = @($rec.frames); relink_skipped = [bool]$rec.relink_skipped; legs = $legs } } catch { }
     # What was ASKED of the drives, after it was asked: nothing confirms they switched off.
     # follows_stop: this request already took a software stop (Invoke-SoftwareStop), so this
     # is the homing route ending on it ("Stopped by the operator ..."), the same press entering
     # the safe state a second time. The store counts it once. cause is the caller's, which the
     # store prefers to its own reading of the reason; frames is the stop's record.
-    Write-Journal "safe_state" $reason @{ feeders_cancelled = @($cancelled); zmc_connected = [bool]$controllerConnected; follows_stop = ($script:journalStopReq -eq $script:journalReq); cause = $cause; frames = @($rec.frames); relink_skipped = [bool]$rec.relink_skipped } "machine"
+    Write-Journal "safe_state" $reason @{ feeders_cancelled = @($cancelled); zmc_connected = [bool]$controllerConnected; follows_stop = ($script:journalStopReq -eq $script:journalReq); cause = $cause; frames = @($rec.frames); relink_skipped = [bool]$rec.relink_skipped; legs = $legs } "machine"
+    # The stop's legs as their own row, after its safe_state (step S4). Severity info, not stop: the v_stop view counts every stop-severity
+    # row as a stop, and this row describes the stop that safe_state already records.
+    Write-Journal "stop.legs" ("STOP legs: " + (Get-StopLegsSummary $legs)) @{ cause = $cause; legs = $legs } "machine"
 }
 
 # Force the machine to a safe state: stop the ZMC axes, remove drive enable, forget the datum.
@@ -8929,6 +9067,14 @@ $stopSentinelWorker = {
         [void]$rec.frames.Add([ordered]@{ f = $f; ms = $ms; ok = $ok })
         $script:doorFrameCount = [int]$script:doorFrameCount + 1
         if (-not $ok) { $script:doorNotSentCount = [int]$script:doorNotSentCount + 1 }
+        # Per board, for the legs line of the 202 answer (step S4). A head frame is one whose name ends in " head".
+        if ($f.EndsWith(' head', [System.StringComparison]::Ordinal)) {
+            $script:doorHeadCount = [int]$script:doorHeadCount + 1
+            if (-not $ok) { $script:doorHeadNotSent = [int]$script:doorHeadNotSent + 1 }
+        } else {
+            $script:doorGantryCount = [int]$script:doorGantryCount + 1
+            if (-not $ok) { $script:doorGantryNotSent = [int]$script:doorGantryNotSent + 1 }
+        }
     }
     # One entry for a head frame that the backend does not send (docs/HEAD-BACKEND.md section 3.1). It is not a frame that left, it is
     # counted in neither doorFrameCount nor doorNotSentCount, and so the 202 answer counts no head frame.
@@ -9021,6 +9167,32 @@ $stopSentinelWorker = {
         } catch { }
         try { $resp.Close() } catch { }
     }
+    # The legs line of the 202 answer (docs/HEAD-BACKEND.md section 6.4, step S4), from the counts of this request's frames. The door sends
+    # no ZMC command, so the ZMC leg reads NOT SENT here: the server carries the stop out and records the ZMC leg itself. Under a PLC
+    # backend the head leg reads NOT SENT, because the head PLC stop leg is not wired yet (steps S5 and S6, pending decision 16) and this
+    # door sends nothing to the PLC.
+    function Get-SentinelLegsText {
+        $head = ''
+        if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+            $head = 'head PLC NOT SENT (the head PLC stop leg is not wired yet, so nothing was sent to it)'
+        } elseif ([int]$script:doorHeadCount -eq 0) {
+            $head = 'head board NOT SENT (no head frame was sent)'
+        } elseif ([int]$script:doorHeadNotSent -gt 0) {
+            $head = 'head board NOT SENT (' + [string][int]$script:doorHeadNotSent + ' of ' + [string][int]$script:doorHeadCount + ' frames did not leave this PC)'
+        } else {
+            $head = 'head board SENT NOT CONFIRMED'
+        }
+        $gantry = ''
+        if ([int]$script:doorGantryCount -eq 0) {
+            $gantry = 'gantry board NOT SENT (no gantry frame was sent)'
+        } elseif ([int]$script:doorGantryNotSent -gt 0) {
+            $gantry = 'gantry board NOT SENT (' + [string][int]$script:doorGantryNotSent + ' of ' + [string][int]$script:doorGantryCount + ' frames did not leave this PC)'
+        } else {
+            $gantry = 'gantry board SENT NOT CONFIRMED'
+        }
+        return ('legs: ' + $head + '; ' + $gantry + '; ZMC NOT SENT (the door cannot reach the ZMC; the server carries the stop out).')
+    }
+
     # One request. The origin check is the main server's (Test-IsForbiddenRequest): an Origin other than this server's two
     # is refused with 403 and nothing is sent. The site check is that test's too, with one difference: same-site is
     # accepted here, as plan step 10 specifies, where Test-IsForbiddenRequest refuses it. That is harmless because a
@@ -9052,12 +9224,18 @@ $stopSentinelWorker = {
         if ($origin -ne "") { $source = Limit-SentinelText $origin }
         $script:doorFrameCount = 0
         $script:doorNotSentCount = 0
+        $script:doorHeadCount = 0
+        $script:doorHeadNotSent = 0
+        $script:doorGantryCount = 0
+        $script:doorGantryNotSent = 0
         Invoke-SentinelDoor $source
         # The answer says how many of the frames left this PC: a frame whose send failed is not reported as sent.
         $total = [int]$script:doorFrameCount
         $notLeft = [int]$script:doorNotSentCount
         $answer = "STOP accepted by the second stop door: its $total frames left this PC, and the server carries the stop out."
         if ($notLeft -gt 0) { $answer = "STOP accepted by the second stop door: $notLeft of its $total frames did not leave this PC, and the server carries the stop out." }
+        # The legs of this request's frames (step S4): the head and gantry boards as the door sent them, and the ZMC, which the door never reaches.
+        $answer = $answer + "`n" + (Get-SentinelLegsText)
         Send-SentinelAnswer $resp 202 $answer ""
     }
     # What a failed bind says, as the page's code: another program holds the port, Windows refused it, or anything else.
@@ -10056,6 +10234,10 @@ while ($listener.IsListening) {
                 if ($null -ne ${function:Get-HeadBackendStatus}) {
                     try { $machineState.head_backend = Get-HeadBackendStatus } catch { $machineState.head_backend = @{ backend = 'refused' } }
                 }
+                # The last stop's legs (docs/HEAD-BACKEND.md section 6.4, step S4): null until a stop has been taken since the server started.
+                # Read from the record of the last stop only; nothing is sent to any controller here.
+                $machineState.stop_legs = $null
+                try { if ($null -ne $script:lastStop) { $machineState.stop_legs = $script:lastStop.legs } } catch { $machineState.stop_legs = $null }
                 Send-Json $machineState
                 continue
             }

@@ -112,6 +112,17 @@ function New-LauncherJournal([string]$dataRoot) {
 # left behind gets a newline first, so it stays a line of its own. Times are the invariant
 # culture's, so a Persian-calendar Windows still writes a Gregorian t. Any failure is kept in
 # launcherJournal.error and swallowed: the launch goes on.
+# The last stop's legs, read from the server's /api/status before the server is stopped (docs/HEAD-BACKEND.md section 6.4, step S4), for
+# the launcher.session_end record. Read-only: it sends no command to any controller. Null when the server does not answer within 3 s, or
+# has no record of a stop; a null means "not read", not "no stop". Never throws.
+function Get-LauncherStopLegs([int]$port) {
+    try {
+        $st = Invoke-RestMethod -Uri ("http://localhost:" + [string]$port + "/api/status") -Method Get -TimeoutSec 3
+        if ($null -eq $st) { return $null }
+        return $st.stop_legs
+    } catch { return $null }
+}
+
 function Write-LauncherEvent([string]$kind, $data = $null, [string]$msg = "") {
     $j = $script:launcherJournal
     if ($null -eq $j) { return }
@@ -581,12 +592,12 @@ if ($browser) {
     $disarmPost = ""
     try { $disarmPost = Invoke-DisarmPost "http://localhost:$port/api/arm?on=0" 5 } catch { $disarmPost = Get-DisarmPostResult $_ }
     if ($null -ne $uiProc) {
-        Write-LauncherEvent "launcher.session_end" @{ ended = "window_closed"; disarm_post = $disarmPost; ps_pid = $srvPid; server_running = $serverRunning }
+        Write-LauncherEvent "launcher.session_end" @{ ended = "window_closed"; disarm_post = $disarmPost; ps_pid = $srvPid; server_running = $serverRunning; stop_legs = $(if ($serverRunning) { Get-LauncherStopLegs $port } else { $null }) }
     }
     # No window was ever shown (its start threw): the record says so, and the disarm and the kill
     # above and below run all the same, as they did before this record existed.
     if ($null -eq $uiProc) {
-        Write-LauncherEvent "launcher.session_end" @{ ended = "ui_not_started"; error = $uiError; disarm_post = $disarmPost; ps_pid = $srvPid; server_running = $serverRunning } ("the window did not open: " + $uiError)
+        Write-LauncherEvent "launcher.session_end" @{ ended = "ui_not_started"; error = $uiError; disarm_post = $disarmPost; ps_pid = $srvPid; server_running = $serverRunning; stop_legs = $(if ($serverRunning) { Get-LauncherStopLegs $port } else { $null }) } ("the window did not open: " + $uiError)
     }
     Start-Sleep -Milliseconds 500
     $stopped = @(Stop-Ours)

@@ -975,6 +975,12 @@
 <!-- Power-on banner. The one thing to do after switching the machine on. It is here, above
      every tab, because the machine does not know where its gantry is until it is done, and
      a message inside one tab is a message an operator can be looking away from. -->
+<!-- The last stop's legs (docs/HEAD-BACKEND.md section 6.4, step S4): one row per controller. A confirmation is a controller's answer, not a stop. -->
+<div id="stopLegsBar" style="display:none;border:2px solid;border-radius:8px;padding:8px 12px;margin:8px 0" role="status">
+  <b id="stopLegsTitle"></b>
+  <div id="stopLegsRows" style="white-space:pre-line"></div>
+  <div id="stopLegsWhy" class="note"></div>
+</div>
 <div id="powerOnBar" class="poweron" style="display:none">
   <div class="poweron-txt">
     <b id="powerOnTitle">⏻ دستگاه تازه روشن شده</b>
@@ -2755,6 +2761,48 @@ function setTab(name) {
 // happen. The software's job is to make the press REQUIRED and SUFFICIENT, not to replace
 // the person: the server refuses to move from a hand-pushed reference once a real home is
 // available, and this banner stays up until the datum exists.
+// The last stop's legs (docs/HEAD-BACKEND.md section 6.4, step S4), from /api/status.stop_legs. A confirmation here is a controller's
+// answer, not a stop: the ZMC confirms that it ran two commands, and the vendor boards confirm nothing. The banner says so and ends with
+// the E-stop sentence, word for word.
+const STOP_LEG_FA = { 'ACKNOWLEDGED': 'پذیرفته شد', 'SENT NOT CONFIRMED': 'فرستاده شد، تأیید نشد', 'NOT SENT': 'فرستاده نشد' };
+function stopLegsRowsFa(legs) {
+  const plc = !!(legs.backend && legs.backend !== 'vendor-udp');
+  const names = {
+    zmc: 'کنترلر ZMC گانتری (RAPIDSTOP و WDOG)',
+    gantry: 'برد گانتری (101n، 102n، 106r)',
+    head: (plc ? 'PLC هد' : 'برد هد') + ' (' + (plc ? 'توقف PLC' : '106r و بستن دمش') + ')'
+  };
+  return ['zmc', 'gantry', 'head'].filter(k => legs[k]).map(k => {
+    const leg = legs[k];
+    const unsent = (leg.unsent && leg.unsent.length) ? ' (جز این‌ها که از این کامپیوتر بیرون نرفتند: ' + leg.unsent.join('، ') + ')' : '';
+    return names[k] + ': ' + (STOP_LEG_FA[leg.st] || 'وضعیت نامعلوم') + unsent;
+  });
+}
+function stopLegsSummaryFa(legs) {
+  const boards = (legs.backend && legs.backend !== 'vendor-udp') ? 'برد گانتری هیچ تأییدی برنمی‌گرداند.' : 'برد گانتری و برد هد هیچ تأییدی برنمی‌گردانند.';
+  return faNum((legs.acknowledged | 0)) + ' از ' + faNum(legs.total || 3) + ' کنترلر توقف را تأیید کرد؛ ' + boards
+    + ' تأیید یعنی کنترلر فرمان را پاسخ داد؛ این نشان نمی‌دهد که چیزی ایستاده است. اثر 106r روی Z نازل‌ها ثابت نشده. اگر چیزی هنوز حرکت می‌کند، E-Stop را بزنید.';
+}
+function renderStopLegsBar(s) {
+  const bar = document.getElementById('stopLegsBar');
+  if (!bar) return;
+  const legs = s && s.stop_legs;
+  if (!legs || !legs.zmc) { bar.style.display = 'none'; return; }
+  const title = document.getElementById('stopLegsTitle');
+  const rows = document.getElementById('stopLegsRows');
+  const why = document.getElementById('stopLegsWhy');
+  if (title) title.textContent = 'آخرین توقف نرم‌افزاری';
+  if (rows) rows.textContent = stopLegsRowsFa(legs).join('\n');
+  if (why) why.textContent = stopLegsSummaryFa(legs);
+  bar.style.display = '';
+}
+// The line the Reset confirmation shows first about the last stop (step S4). Empty when the server has no record of a stop.
+function stopLegsResetLineFa() {
+  const legs = machineState && machineState.stop_legs;
+  if (!legs || !legs.zmc) return '';
+  return 'آخرین توقف: ' + stopLegsRowsFa(legs).join('؛ ') + '. ' + stopLegsSummaryFa(legs) + '\n';
+}
+
 function renderPowerOnBar(st) {
   const bar = document.getElementById('powerOnBar');
   if (!bar || !st) return;
@@ -2831,7 +2879,7 @@ async function pressResetRun() {
   // A held part: the reset's 00<n>q lets it go where the head stands (plan step 21). Asked before anything is sent; the press then goes on or is dropped.
   if (!(await prdResetHeldConfirm('reset'))) { logAction('ریست فرستاده نشد: روی نازل‌ها قطعه فرض می‌شد و تأیید نکردید.'); return; }
   if ((!machineState.armed || !machineState.gantry_enabled)
-      && !confirm("ریست: درایوهای X و Y روشن می‌شوند، هد ریست می‌شود و همهٔ نازل‌ها روی سنسور خود بالا می‌روند، گانتری به سنسورهای گوشهٔ راست-عقب می‌رود و بعد روی نقطهٔ Home می‌ایستد.\nدست روی E-Stop باشد. ادامه؟")) return;
+      && !confirm(stopLegsResetLineFa() + "ریست: درایوهای X و Y روشن می‌شوند، هد ریست می‌شود و همهٔ نازل‌ها روی سنسور خود بالا می‌روند، گانتری به سنسورهای گوشهٔ راست-عقب می‌رود و بعد روی نقطهٔ Home می‌ایستد.\nدست روی E-Stop باشد. ادامه؟")) return;
   let r;
   try { r = await api('/api/datum/reset'); } finally { setupRefresh(); }   // the checklist is read again after a Reset, whatever its answer
   // How far each axis slid past its sensor before stopping: the margin the search speed uses.
@@ -10974,6 +11022,7 @@ function updateUI(s) {
         : 'آماده است: کنترلر هر محور را تا سنسور Home می‌برد.';
     }
     renderPowerOnBar(s);
+    try { renderStopLegsBar(s); } catch (e) {}
     try { renderBoardReports(s); } catch (e) {}
     try { renderBoardAlerts(s); } catch (e) {}
     try { fdhRenderLive(s); } catch (e) {}   // the feeders card's live readouts only (production-cycle plan step 16)

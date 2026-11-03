@@ -11898,14 +11898,14 @@ while ($listener.IsListening) {
                 # Step S10b (section 5.1): under plc the stop-position MOVEs need the token. A denial enters homing_failed with its text, before any wait.
                 if (Test-GantryTokenMode) {
                     $tkStop = Request-GantryToken
-                    if ($null -ne $tkStop) { Enter-SafeState ([string]$tkStop.text) "homing_failed"; $machineState.homing_active = $false; Send-Refusal ([string]$tkStop.text) ([string]$tkStop.code); continue }
+                    if ($null -ne $tkStop) { $tkErr = [string]$tkStop.text; Enter-SafeState $tkErr "homing_failed"; $machineState.homing_active = $false; Send-Refusal ([string]$tkStop.text) ([string]$tkStop.code); continue }
                 }
                 Set-GantryProfile 0
                 Zmc-Exec ("MOVE(" + ($cal.x_sign * [int][Math]::Round(($stopX - $xNow) * $cal.pulses_per_mm_x)) + ")") | Out-Null
-                if (Test-ZmcRefusedByToken) { $tkStopRef = New-GantryTokenRefusal 'the stop-position MOVE was refused by the backstop'; Enter-SafeState ([string]$tkStopRef.text) "homing_failed"; $machineState.homing_active = $false; Send-Refusal ([string]$tkStopRef.text) ([string]$tkStopRef.code); continue }
+                if (Test-ZmcRefusedByToken) { $tkStopRef = New-GantryTokenRefusal 'the stop-position MOVE was refused by the backstop'; $tkErr = [string]$tkStopRef.text; Enter-SafeState $tkErr "homing_failed"; $machineState.homing_active = $false; Send-Refusal ([string]$tkStopRef.text) ([string]$tkStopRef.code); continue }
                 Set-GantryProfile 1
                 Zmc-Exec ("MOVE(" + [int][Math]::Round(($stopY - $yNow) * $cal.pulses_per_mm_y) + ")") | Out-Null
-                if (Test-ZmcRefusedByToken) { $tkStopRefY = New-GantryTokenRefusal 'the stop-position MOVE was refused by the backstop'; Enter-SafeState ([string]$tkStopRefY.text) "homing_failed"; $machineState.homing_active = $false; Send-Refusal ([string]$tkStopRefY.text) ([string]$tkStopRefY.code); continue }
+                if (Test-ZmcRefusedByToken) { $tkStopRefY = New-GantryTokenRefusal 'the stop-position MOVE was refused by the backstop'; $tkErr = [string]$tkStopRefY.text; Enter-SafeState $tkErr "homing_failed"; $machineState.homing_active = $false; Send-Refusal ([string]$tkStopRefY.text) ([string]$tkStopRefY.code); continue }
                 $err = Wait-IdleServingStop 30000 "the move to the stop position"
                 if ($err) { Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue }
                 # Step S10b (section 5.1): the stop position waited for its arrival, so the token is released once the gantry has settled (under plc only).

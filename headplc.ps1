@@ -1235,7 +1235,7 @@ function Resolve-HeadBackendText([string]$hbText, [string]$gateText, [string]$re
     if ($backend -ceq 'plc-sim') {
         if (-not (Test-HeadLoopbackLiteral $plcHost)) { return (New-HeadRefusal 'plc-sim needs plc.host 127.0.0.1 or ::1') }
         if ($nicOnMachine) { return (New-HeadRefusal 'machine evidence at startup under plc-sim: a local NIC on a machine /24') }
-        return @{ backend = 'plc-sim'; why = 'head-backend.json selects plc-sim (mock PLC, no machine)'; t13 = $null }
+        return @{ backend = 'plc-sim'; why = 'head-backend.json selects plc-sim (mock PLC, no machine)'; t13 = $null; plc = $plc }
     }
 
     if ($backend -ceq 'plc-bench') {
@@ -1253,7 +1253,7 @@ function Resolve-HeadBackendText([string]$hbText, [string]$gateText, [string]$re
         }
         if (-not $found) { return (New-HeadRefusal 'plc.bench_session names no entry in the gate file bench_sessions') }
         if ($nicOnMachine) { return (New-HeadRefusal 'machine evidence at startup under plc-bench: a local NIC on a machine /24') }
-        return @{ backend = 'plc-bench'; why = 'head-backend.json selects plc-bench (bench session, no machine)'; t13 = $null }
+        return @{ backend = 'plc-bench'; why = 'head-backend.json selects plc-bench (bench session, no machine)'; t13 = $null; plc = $plc }
     }
 
     if ($backend -ceq 'plc-t13') {
@@ -1287,6 +1287,9 @@ function Resolve-HeadBackend([string]$hbPath, [string]$gatePath, [string]$residu
         $res = Resolve-HeadBackendText $hbText $gateText $residualsText ([DateTime]::UtcNow) $prefixes $script:headNicOnMachine
     }
     $script:headT13Window = $res.t13
+    # The plc block, kept for the translator's scale and motion values (step S9). Only the two PLC backends that build a link keep it.
+    $script:headPlcCfg = $null
+    if (($res.backend -ceq 'plc-sim') -or ($res.backend -ceq 'plc-bench')) { $script:headPlcCfg = $res.plc }
     return $res
 }
 
@@ -1329,9 +1332,326 @@ function Invoke-HeadEvidenceCheck {
 
 # ------------------------------------------------------------ refusals with no PLC behind them
 
-# Every PLC operation answers this until step S9 wires the call sites. Nothing is sent, and no head PLC write is made.
-function Submit-HeadPlcOp {
-    return @{ ok = $false; code = 'head_backend_refused'; why = 'head PLC not wired (step S9)' }
+# ---- The head PLC translator (step S9, docs/HEAD-BACKEND.md sections 3.2 to 3.4, 4.1 and 3.5) -----------------------------------
+# Pure functions, except Submit-HeadPlcOp, which writes one REQ line through Submit-HeadPlcLine and only under plc-sim and plc-bench.
+# Nothing here translates a vendor frame at run time: ConvertFrom-HeadFrame exists for the verification test, and the site
+# branches build typed ops (section 3.1). Windows PowerShell 5.1 and pwsh 7 both run this: no ternary, no null-conditional
+# or null-coalescing operator, no && or ||.
+
+$script:HeadPlcNozzleLettersUpper = @('A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'M', 'N')
+$script:HeadPlcNozzleLettersLower = @('a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'm', 'n')
+$script:HeadPlcParkedNozzles = @(5, 7)
+
+# Axis a = n-1 is the Z lift of nozzle n (0..7); axis 8+(n-1) is its R rotation (8..15). Decision 17, option A (recommended, pending):
+# nozzles 5 and 7 are parked, so their Z axes (4 and 6, R8) and their R axes (12 and 14) take no move.
+function Get-HeadPlcParkedAxisMask {
+    return [long]((1 -shl 4) -bor (1 -shl 6) -bor (1 -shl 12) -bor (1 -shl 14))
+}
+
+function New-HeadPlcRefusal([string]$code, [string]$detail) {
+    return @{ ok = $false; code = $code; why = $detail; body = '' }
+}
+
+# The text of a whole number for an HL1 line, in the invariant culture.
+function ConvertTo-HeadPlcText($value) {
+    return ([long]$value).ToString([System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# Serial compare over 16 bits (section 2.3): DONE_SEQ has reached SEQ when the difference, modulo 65536, is below 32768.
+function Test-HeadPlcSeqReached([long]$seq, [long]$doneSeq) {
+    $d = ($doneSeq - $seq) -band 0xFFFF
+    return ($d -lt 32768)
+}
+
+# Milliseconds of the 7.2 window (section 3.2): t = ceil(1000 x SPEED / ACCEL), which must lie in 50..5000. Returns '' when the window
+# admits the motion, and the reason when it does not. DELTA is the count the motion moves: the target for a relative move, and the
+# target less the believed count for an absolute one.
+function Test-HeadPlcWindow([long]$speed, [long]$accel, [long]$delta) {
+    if (($speed -lt 10) -or ($speed -gt 200000)) { return 'SPEED outside 10..200000' }
+    if (($accel -lt 1) -or ($accel -gt 4000000)) { return 'ACCEL outside 1..4000000' }
+    if ([Math]::Abs([double]$delta) -gt 999999) { return '|DELTA| over 999999' }
+    $t = [long][Math]::Ceiling(1000.0 * [double]$speed / [double]$accel)
+    if (($t -lt 50) -or ($t -gt 5000)) { return ('t ' + (ConvertTo-HeadPlcText $t) + ' ms outside 50..5000') }
+    return ''
+}
+
+# The PLC count of a Z move (section 3.2): the host gives the depth in mm, positive down, and the PLC count is negative down, so
+# the count is minus the rounded product. Null when the scale is not set (head_scale_unset). AwayFromZero, as section 3.2 has it.
+function ConvertTo-HeadPlcCount([double]$downMm, $plcPpm) {
+    if ($null -eq $plcPpm) { return $null }
+    $scale = [double]$plcPpm
+    if ($scale -le 0) { return $null }
+    $r = [Math]::Round($downMm * $scale, [MidpointRounding]::AwayFromZero)
+    return [long](0 - $r)
+}
+
+# The host's z_heights, positive down in the host scale, from a PLC count (section 4.1): round(-count x host / plc), AwayFromZero.
+# Storing the raw count would read every nozzle as up.
+function ConvertFrom-HeadPlcCount([long]$count, $hostPpm, $plcPpm) {
+    if (($null -eq $hostPpm) -or ($null -eq $plcPpm)) { return $null }
+    if (([double]$plcPpm) -le 0) { return $null }
+    $r = [Math]::Round(([double](0 - $count)) * ([double]$hostPpm) / ([double]$plcPpm), [MidpointRounding]::AwayFromZero)
+    return [long]$r
+}
+
+# The DONE rule (section 2.4 and 3.4). A move ticket is DONE only when it was ACKED with a SEQ, DONE_SEQ has reached that SEQ by the serial
+# compare, the axis DONE bit is set in the ST mask, and the ABORTED bit is clear. Returns @{ done; why }. A valve ticket has no DONE: its
+# belief follows the VALVE_STATE readback instead (Get-HeadPlcBelievedValveOn).
+function Get-HeadPlcDoneReport($ticket, $fields, [int]$axis) {
+    if ([string]$ticket.state -cne 'ACKED') { return @{ done = $false; why = 'not_acked' } }
+    $seq = [long]$ticket.seq
+    if ($seq -lt 0) { return @{ done = $false; why = 'no_seq' } }
+    $doneSeq = Get-HeadPlcNumField $fields 'done_seq'
+    if ($doneSeq -lt 0) { return @{ done = $false; why = 'no_done_seq' } }
+    if (-not (Test-HeadPlcSeqReached $seq $doneSeq)) { return @{ done = $false; why = 'seq_not_reached' } }
+    $doneMask = Get-HeadPlcNumField $fields 'done'
+    $abortedMask = Get-HeadPlcNumField $fields 'aborted'
+    if (($doneMask -lt 0) -or ($abortedMask -lt 0)) { return @{ done = $false; why = 'no_mask' } }
+    if ((($doneMask -shr $axis) -band 1) -ne 1) { return @{ done = $false; why = 'done_bit_clear' } }
+    if ((($abortedMask -shr $axis) -band 1) -ne 0) { return @{ done = $false; why = 'aborted' } }
+    return @{ done = $true; why = '' }
+}
+
+# Moves every ACKED move ticket to DONE when the rule above holds for each of its axes (its ticket.axes). Called with the newest ST fields.
+# Returns the number of tickets it moved. Nothing is sent.
+function Update-HeadPlcDone($tickets, $fields) {
+    $moved = 0
+    if ($null -eq $tickets) { return 0 }
+    foreach ($key in @($tickets.Keys)) {
+        $t = $tickets[$key]
+        if ([string]$t.state -cne 'ACKED') { continue }
+        if ([string]$t.kind -cne 'move') { continue }
+        $allDone = $true
+        foreach ($a in @($t.axes)) {
+            $rep = Get-HeadPlcDoneReport $t $fields ([int]$a)
+            if (-not $rep.done) { $allDone = $false }
+        }
+        if ($allDone -and (Set-HeadPlcTicketState $t 'DONE' '')) { $moved = $moved + 1 }
+    }
+    return $moved
+}
+
+# Valve masks (section 3.3, site 5): nozzle n is bit n-1, for nozzles 1 to 8 only (the PLC drives 1 to 8). -1 for any other nozzle.
+function Get-HeadPlcValveMask([int]$nozzle) {
+    if (($nozzle -lt 1) -or ($nozzle -gt 8)) { return -1 }
+    return [long](1 -shl ($nozzle - 1))
+}
+
+# The effective nozzle count under plc (section 3.3, site 5a): the PLC drives eight, so a larger configured count is capped at eight.
+function Get-HeadPlcEffectiveNozzleCount($nozzleCount) {
+    $n = [int]$nozzleCount
+    if ($n -gt 8) { return 8 }
+    if ($n -lt 0) { return 0 }
+    return $n
+}
+
+# One VALVE_SET for every effective nozzle at once (section 3.3, site 5a): mask the effective bits, value them when on, else zero.
+function New-HeadPlcAllValvesOp($nozzleCount, [bool]$on) {
+    $n = Get-HeadPlcEffectiveNozzleCount $nozzleCount
+    $mask = [long](0)
+    if ($n -gt 0) { $mask = [long]((1 -shl $n) - 1) }
+    $value = [long](0)
+    if ($on) { $value = $mask }
+    return @{ op = 'VALVE_SET'; mask = $mask; value = $value; nozzles = $n }
+}
+
+# The typed op for one masked valve (section 3.3, site 5): mask = 1 << (n-1), value = on ? mask : 0. Refused for a nozzle the PLC does not drive.
+function New-HeadPlcValveOp([int]$nozzle, [bool]$on) {
+    $mask = Get-HeadPlcValveMask $nozzle
+    if ($mask -lt 0) { return (New-HeadPlcRefusal 'nozzle_not_on_plc' ('nozzle ' + [string]$nozzle + ' is not on the head PLC')) }
+    $value = [long]0
+    if ($on) { $value = $mask }
+    return @{ op = 'VALVE_SET'; mask = $mask; value = $value; nozzles = 1 }
+}
+
+# The HL1 body of a typed op (the text after id= in a REQ line, section 2.3), or a refusal. Every move is checked here before it is
+# submitted: its axes are in 0..15, the R8 parked axes are masked out of a multi-axis command and refused alone (section 3.4, decision 17),
+# and each remaining axis passes the 7.2 window. A VALVE_SET names only nozzles 1 to 8 and no value bit outside its mask. The sidecar checks
+# the same things again at dispatch, so this check is the first line, not the only one.
+#   move:  @{ op = 'MOVE_ABS' | 'MOVE_REL'; axes = @(); targets = @(); speeds = @(); accels = @(); deltas = @() }
+#   valve: @{ op = 'VALVE_SET'; mask; value }
+# Returns @{ ok; code; why; body; axes; targets; masked }.
+function ConvertTo-HeadPlcRequest($op) {
+    if ($null -eq $op) { return (New-HeadPlcRefusal 'head_plc_bad_op' 'no operation') }
+    $name = [string]$op.op
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    if ($name -ceq 'VALVE_SET') {
+        $mask = [long]$op.mask
+        $value = [long]$op.value
+        if (($mask -lt 1) -or ($mask -gt 255)) { return (New-HeadPlcRefusal 'nozzle_not_on_plc' 'the valve mask names a nozzle outside 1 to 8') }
+        if (($value -band $mask) -ne $value) { return (New-HeadPlcRefusal 'head_plc_valve_mask' 'a value bit lies outside its mask') }
+        $body = 'op=VALVE_SET mask=' + (ConvertTo-HeadPlcText $mask) + ' value=' + (ConvertTo-HeadPlcText $value)
+        return @{ ok = $true; code = ''; why = ''; body = $body; axes = @(); targets = @(); masked = @() }
+    }
+    if (($name -cne 'MOVE_ABS') -and ($name -cne 'MOVE_REL')) { return (New-HeadPlcRefusal 'head_plc_bad_op' ('no PLC op named ' + $name)) }
+    $axes = @($op.axes)
+    $targets = @($op.targets)
+    $speeds = @($op.speeds)
+    $accels = @($op.accels)
+    $deltas = @($op.deltas)
+    if (($axes.Count -lt 1) -or ($axes.Count -ne $targets.Count) -or ($axes.Count -ne $speeds.Count) -or ($axes.Count -ne $accels.Count) -or ($axes.Count -ne $deltas.Count)) {
+        return (New-HeadPlcRefusal 'head_plc_bad_op' 'the axis lists do not agree in length')
+    }
+    $parked = [long](Get-HeadPlcParkedAxisMask)
+    $keptAxes = @()
+    $keptTargets = @()
+    $keptSpeeds = @()
+    $keptAccels = @()
+    $masked = @()
+    for ($i = 0; $i -lt $axes.Count; $i++) {
+        $a = [long]$axes[$i]
+        if (($a -lt 0) -or ($a -gt 15)) { return (New-HeadPlcRefusal 'head_plc_bad_axis' ('axis ' + (ConvertTo-HeadPlcText $a) + ' is outside 0..15')) }
+        if ((($parked -shr [int]$a) -band 1) -eq 1) {
+            $masked += $a
+            continue
+        }
+        $sp1 = [long]$speeds[$i]
+        $ac1 = [long]$accels[$i]
+        $dl1 = [long]$deltas[$i]
+        $win = Test-HeadPlcWindow $sp1 $ac1 $dl1
+        if ($win -cne '') { return (New-HeadPlcRefusal 'head_plc_window' ('axis ' + (ConvertTo-HeadPlcText $a) + ': ' + $win)) }
+        $keptAxes += $a
+        $keptTargets += [long]$targets[$i]
+        $keptSpeeds += [long]$speeds[$i]
+        $keptAccels += [long]$accels[$i]
+    }
+    if ($keptAxes.Count -eq 0) { return (New-HeadPlcRefusal 'nozzle_r8_parked' 'every axis asked for is parked (nozzles 5 and 7)') }
+    $zAxis = $false
+    foreach ($a in $keptAxes) { if ($a -le 7) { $zAxis = $true } }
+    $want = 'none'
+    if ($zAxis) { $want = 'Z' }
+    $ax = @(); $tg = @(); $sp = @(); $ac = @()
+    foreach ($a in $keptAxes) { $ax += (ConvertTo-HeadPlcText $a) }
+    foreach ($v in $keptTargets) { $tg += (ConvertTo-HeadPlcText $v) }
+    foreach ($v in $keptSpeeds) { $sp += (ConvertTo-HeadPlcText $v) }
+    foreach ($v in $keptAccels) { $ac += (ConvertTo-HeadPlcText $v) }
+    $body = 'op=' + $name + ' ax=' + ($ax -join ':') + ' tgt=' + ($tg -join ':') + ' spd=' + ($sp -join ':') + ' acc=' + ($ac -join ':') + ' want=' + $want
+    return @{ ok = $true; code = ''; why = ''; body = $body; axes = $keptAxes; targets = $keptTargets; masked = $masked }
+}
+
+# A vendor frame read back to its meaning (section 3.3), for the verification test ONLY. The runtime never calls this (section 3.1).
+#   00<steps><A..N>  a Z lift, steps signed (negative is down); the PLC op it becomes is MOVE_ABS, or a bounded up MOVE_REL when unknown
+#   00<steps><a..n>  an R rotation; the PLC op it becomes is MOVE_REL
+#   00<n>k / 00<n>q  a vacuum valve on / off for n 1 to 12; n 13 to 24 is the blow-off pair, refused under plc (site 7)
+# Returns @{ ok; kind; nozzle; steps; on; plc; why }. A frame of any other shape is ok = false with why 'unmapped'.
+function ConvertFrom-HeadFrame([string]$frame) {
+    if ($frame -cmatch '^00(-?[0-9]{1,6})([A-Z])$') {
+        $steps = [long]$matches[1]
+        $idx = [array]::IndexOf([string[]]$script:HeadPlcNozzleLettersUpper, [string]$matches[2])
+        if ($idx -lt 0) { return @{ ok = $false; kind = ''; nozzle = 0; steps = 0; on = $false; plc = ''; why = 'unmapped letter' } }
+        $n = $idx + 1
+        if ($n -gt 8) { return @{ ok = $false; kind = 'z'; nozzle = $n; steps = $steps; on = $false; plc = 'refused'; why = 'nozzle_not_on_plc' } }
+        return @{ ok = $true; kind = 'z'; nozzle = $n; steps = $steps; on = $false; plc = 'MOVE_ABS'; why = '' }
+    }
+    if ($frame -cmatch '^00(-?[0-9]{1,6})([a-jmn])$') {
+        $steps = [long]$matches[1]
+        $idx = [array]::IndexOf([string[]]$script:HeadPlcNozzleLettersLower, [string]$matches[2])
+        if ($idx -lt 0) { return @{ ok = $false; kind = ''; nozzle = 0; steps = 0; on = $false; plc = ''; why = 'unmapped letter' } }
+        $n = $idx + 1
+        if ($n -gt 8) { return @{ ok = $false; kind = 'r'; nozzle = $n; steps = $steps; on = $false; plc = 'refused'; why = 'nozzle_not_on_plc' } }
+        return @{ ok = $true; kind = 'r'; nozzle = $n; steps = $steps; on = $false; plc = 'MOVE_REL'; why = '' }
+    }
+    if ($frame -cmatch '^00([0-9]{1,2})([kq])$') {
+        $n = [int]$matches[1]
+        $on = ($matches[2] -ceq 'k')
+        if (($n -ge 1) -and ($n -le 12)) {
+            if ($n -gt 8) { return @{ ok = $true; kind = 'valve'; nozzle = $n; steps = 0; on = $on; plc = 'refused'; why = 'nozzle_not_on_plc' } }
+            return @{ ok = $true; kind = 'valve'; nozzle = $n; steps = 0; on = $on; plc = 'VALVE_SET'; why = '' }
+        }
+        if (($n -ge 13) -and ($n -le 24)) { return @{ ok = $true; kind = 'blow'; nozzle = ($n - 12); steps = 0; on = $on; plc = 'refused'; why = 'head_plc_no_blow' } }
+    }
+    return @{ ok = $false; kind = ''; nozzle = 0; steps = 0; on = $false; plc = ''; why = 'unmapped' }
+}
+
+# Whether a nozzle is parked under plc (decision 17, option A, pending).
+function Test-HeadPlcNozzleParked([int]$nozzle) {
+    return (@($script:HeadPlcParkedNozzles) -contains $nozzle)
+}
+
+# The believed Z count of a nozzle (section 3.3, site 4). A pending Z (a move ticket on its axis that is SUBMITTED, QUEUED or WRITING, or
+# ACKED and not yet DONE) is believed at the deeper of its old count and its target: the more negative count. A count that is not valid
+# is unknown whatever is pending, and returns $null: the caller treats an unknown nozzle as down (strict under plc).
+function Get-HeadPlcBelievedZCount($tickets, [int]$nozzle, [bool]$countValid, [long]$readCount) {
+    $axis = $nozzle - 1
+    $deepest = $null
+    if ($null -ne $tickets) {
+        foreach ($key in @($tickets.Keys)) {
+            $t = $tickets[$key]
+            if ([string]$t.kind -cne 'move') { continue }
+            $st = [string]$t.state
+            if (@('SUBMITTED', 'QUEUED', 'WRITING', 'ACKED') -cnotcontains $st) { continue }
+            $axes = @($t.axes)
+            for ($i = 0; $i -lt $axes.Count; $i++) {
+                if ([int]$axes[$i] -ne $axis) { continue }
+                $targets = @($t.targets)
+                $target = [long]$targets[$i]
+                if (($null -eq $deepest) -or ($target -lt $deepest)) { $deepest = $target }
+            }
+        }
+    }
+    if (-not $countValid) { return $null }
+    if ($null -eq $deepest) { return [long]$readCount }
+    if ($readCount -lt $deepest) { return [long]$readCount }
+    return [long]$deepest
+}
+
+# The believed ON state of a valve (section 3.3, site 5). A pending VALVE-ON (SUBMITTED, QUEUED or WRITING) counts as ON from submit. After
+# that the VALVE_STATE readback decides, so a valve-OFF stays ON until the readback reads 0.
+function Get-HeadPlcBelievedValveOn($tickets, [int]$nozzle, $fields) {
+    $bit = Get-HeadPlcValveMask $nozzle
+    if ($bit -lt 0) { return $false }
+    $readback = Get-HeadPlcNumField $fields 'valve_state'
+    $readOn = $false
+    if ($readback -ge 0) { $readOn = ((($readback -band $bit) -ne 0)) }
+    if ($null -ne $tickets) {
+        foreach ($key in @($tickets.Keys)) {
+            $t = $tickets[$key]
+            if ([string]$t.kind -cne 'valve') { continue }
+            $st = [string]$t.state
+            if (@('SUBMITTED', 'QUEUED', 'WRITING') -cnotcontains $st) { continue }
+            if ((([long]$t.value) -band $bit) -ne 0) { return $true }
+        }
+    }
+    return $readOn
+}
+
+# Submits one typed op to the head PLC (section 2.4). Under plc-sim and plc-bench only: under any other backend nothing is written and the
+# answer is head_backend_refused, as before. The op is checked by ConvertTo-HeadPlcRequest first; a refusal there writes nothing. On a
+# submitted ticket the table keeps what the ticket means (its kind, its axes and targets, or its valve value), for the DONE rule and the
+# beliefs. Returns @{ ok; code; why; ticket; state }.
+function Submit-HeadPlcOp($op = $null) {
+    $b = [string]$script:headBackend
+    if (($b -cne 'plc-sim') -and ($b -cne 'plc-bench')) {
+        if (($b -eq '') -or ($b -ceq 'vendor-udp')) {
+            return @{ ok = $false; code = 'head_backend_refused'; why = 'head backend is vendor-udp: no head PLC write'; ticket = [long]0; state = '' }
+        }
+        return @{ ok = $false; code = 'head_backend_refused'; why = ('head PLC is not wired under ' + $b + ' (plc-sim and plc-bench only)'); ticket = [long]0; state = '' }
+    }
+    # A refusal made by a builder (New-HeadPlcValveOp for a nozzle the PLC does not drive) is passed on with its own code, not read as a bad op.
+    if (($op -is [hashtable]) -and $op.ContainsKey('ok') -and (-not [bool]$op.ok)) {
+        return @{ ok = $false; code = [string]$op.code; why = [string]$op.why; ticket = [long]0; state = '' }
+    }
+    $conv = ConvertTo-HeadPlcRequest $op
+    if (-not $conv.ok) { return @{ ok = $false; code = [string]$conv.code; why = [string]$conv.why; ticket = [long]0; state = '' } }
+    $r = Submit-HeadPlcLine ([string]$conv.body)
+    $hl = $script:headLink
+    if (($r.ticket -gt 0) -and ($null -ne $hl)) {
+        $t = $hl.tickets[[string]$r.ticket]
+        if ($null -ne $t) {
+            if ([string]$op.op -ceq 'VALVE_SET') {
+                $t.kind = 'valve'
+                $t.value = [long]$op.value
+                $t.mask = [long]$op.mask
+            } else {
+                $t.kind = 'move'
+                $t.axes = @($conv.axes)
+                $t.targets = @($conv.targets)
+            }
+        }
+    }
+    $code = 'submitted'
+    if (-not $r.ok) { $code = 'head_plc_refused' }
+    return @{ ok = [bool]$r.ok; code = $code; why = [string]$r.why; ticket = [long]$r.ticket; state = [string]$r.state }
 }
 
 # The text Invoke-Arm sets when the backend is not vendor-udp. It refuses before any halt is released, so the feeders and the

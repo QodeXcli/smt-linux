@@ -613,7 +613,9 @@ class SidecarProcessTests(unittest.TestCase):
         good = self.connect(port)
         good.sendall(("HELLO token=%s pid=%d main_tid=7\n" % (TOKEN, os.getpid())).encode("ascii"))
         good.sendall(b"REQ id=5 op=MOVE_ABS ax=2 tgt=0 spd=1000 acc=20000 want=Z\n")
-        self.assertEqual(self.read_lines(good, 2), ["SUBMITTED id=5", "RES id=5 st=REFUSED why=not_wired"])
+        # Step S9: REQ is answered by the link. This sidecar has a link with no PLC behind it, so it is down and refuses
+        # the write as link_down, not as not_wired (the S7 and S8 placeholder).
+        self.assertEqual(self.read_lines(good, 2), ["SUBMITTED id=5", "RES id=5 st=REFUSED why=link_down"])
         proc.stdin.close()
         self.assertEqual(self.wait_exit(proc, 5.0), hl.EXIT_PARENT_GONE)
         good.close()
@@ -1093,6 +1095,277 @@ class BuildTests(HeadLinkCase):
         self.assertIs(self.sc.link, link)
         self.assertFalse(link.autostart_threads)
         self.assertTrue(link.external_heartbeat)
+
+
+class ReqParseTests(unittest.TestCase):
+    """The REQ grammar (section 2.3, step S9). Pure: no PLC, no link."""
+
+    def parse(self, line):
+        verb, fields = hl.parse_hl1(line)
+        self.assertEqual(verb, "REQ")
+        return hl.parse_req(fields)
+
+    def test_a_move_carries_its_axes_targets_speeds_and_accels(self):
+        op, axes, args = self.parse("REQ id=1 op=MOVE_ABS ax=2:9 tgt=-3300:40 spd=1000:5900 acc=20000:118000 want=Z")
+        self.assertEqual(op, "MOVE_ABS")
+        self.assertEqual(axes, {2: (-3300, 1000, 20000), 9: (40, 5900, 118000)})
+        self.assertEqual(args, (0, 0, 0, 0))
+
+    def test_a_valve_set_carries_its_mask_and_value(self):
+        op, axes, args = self.parse("REQ id=2 op=VALVE_SET mask=4 value=4")
+        self.assertEqual((op, axes, args), ("VALVE_SET", None, (4, 4, 0, 0)))
+        self.assertEqual(self.parse("REQ id=3 op=VALVE_SET mask=128 value=0")[2], (128, 0, 0, 0))
+
+    def test_an_unknown_or_missing_op_is_bad_op(self):
+        for line in ("REQ id=4 op=SET_COUNT ax=2 tgt=0 spd=1 acc=1", "REQ id=4 ax=2 tgt=0 spd=1 acc=1", "REQ id=4 op=HOME"):
+            with self.assertRaises(hl.ReqError) as cm:
+                self.parse(line)
+            self.assertEqual(cm.exception.why, "bad_op")
+
+    def test_a_value_bit_outside_the_mask_is_valve_mask(self):
+        with self.assertRaises(hl.ReqError) as cm:
+            self.parse("REQ id=5 op=VALVE_SET mask=4 value=6")
+        self.assertEqual(cm.exception.why, "valve_mask")
+
+    def test_every_malformed_move_is_bad_req(self):
+        bad = [
+            "REQ id=6 op=MOVE_ABS ax=16 tgt=0 spd=1 acc=1",           # axis out of 0..15
+            "REQ id=6 op=MOVE_ABS ax=2:3 tgt=0 spd=1 acc=1",          # lists of different lengths
+            "REQ id=6 op=MOVE_ABS ax=2:2 tgt=0:0 spd=1:1 acc=1:1",    # the same axis twice
+            "REQ id=6 op=MOVE_ABS ax=2 tgt=0 spd=-1 acc=1",           # a negative speed
+            "REQ id=6 op=MOVE_ABS ax=2 tgt=2147483648 spd=1 acc=1",   # a target outside i32
+            "REQ id=6 op=MOVE_ABS ax=2 tgt=0 acc=1",                  # a missing field
+            "REQ id=6 op=MOVE_ABS ax=2 tgt=0 spd=1 acc=1 want=G",     # a token this grammar does not know
+            "REQ id=6 op=MOVE_ABS ax=x tgt=0 spd=1 acc=1",
+        ]
+        for line in bad:
+            with self.assertRaises(hl.ReqError, msg=line) as cm:
+                self.parse(line)
+            self.assertEqual(cm.exception.why, "bad_req", line)
+
+
+class ReplyTextTests(unittest.TestCase):
+    """The RES line for each settled result (section 2.3): DONE is never written here."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.R = hl.load_plc_link().CommandResult
+
+    def res(self, outcome, **kw):
+        return hl.res_line(4, self.R(outcome=outcome, opcode=1, opcode_name="MOVE_ABS", **kw))
+
+    def test_an_accepted_command_is_acked_with_its_seq(self):
+        self.assertEqual(self.res("ACCEPTED", seq=7), "RES id=4 st=ACKED seq=7")
+
+    def test_a_plc_rejection_is_refused_with_the_error_name(self):
+        self.assertEqual(self.res("REJECTED", error_name="BUSY"), "RES id=4 st=REFUSED why=busy")
+        self.assertEqual(self.res("REJECTED", error_name="VALVE_MASK"), "RES id=4 st=REFUSED why=valve_mask")
+        self.assertEqual(self.res("REJECTED", error_name="?"), "RES id=4 st=REFUSED why=unknown")
+
+    def test_an_unconfirmed_command_is_lost_with_an_unknown_outcome(self):
+        self.assertEqual(self.res("UNCONFIRMED", reason="no ack"), "RES id=4 st=LOST why=unconfirmed outcome=unknown")
+
+    def test_a_stale_drop_is_expired_and_a_stop_drop_is_dropped_for_stop(self):
+        self.assertEqual(self.res("DROPPED", reason="stale: queued 6.0 s ago, never sent"), "RES id=4 st=EXPIRED")
+        self.assertEqual(self.res("DROPPED", reason="a stop was requested while it waited: never sent"),
+                         "RES id=4 st=DROPPED why=stop")
+
+    def test_a_stop_refusal_is_dropped_for_stop_and_the_others_keep_their_tokens(self):
+        cases = (
+            ("STOP_REQUESTED: a stop was requested after this command was issued", "RES id=4 st=DROPPED why=stop"),
+            ("r8: nozzles 5 and 7 are parked", "RES id=4 st=REFUSED why=r8"),
+            ("busy: AXIS_BUSY_MASK 0x0100 overlaps", "RES id=4 st=REFUSED why=busy"),
+            ("token: a Z move that may go down", "RES id=4 st=REFUSED why=token"),
+            ("LINK_DOWN: refusing new commands", "RES id=4 st=REFUSED why=link_down"),
+            ("link_down: the status read failed before the write (no answer)", "RES id=4 st=REFUSED why=link_down"),
+            ("REHOME_REQUIRED: the PLC restarted", "RES id=4 st=REFUSED why=rehome_required"),
+            ("UNRESOLVED_COMMAND: blocked", "RES id=4 st=REFUSED why=unresolved"),
+            ("the write queue is full", "RES id=4 st=REFUSED why=queue_full"),
+            ("something plc_link did not name", "RES id=4 st=REFUSED why=link_refused"),
+        )
+        for reason, want in cases:
+            self.assertEqual(self.res("REFUSED", reason=reason), want, reason)
+
+    def test_a_restart_refusal_is_refused_not_acked(self):
+        self.assertEqual(self.res("RESTARTED", reason="restart"), "RES id=4 st=REFUSED why=restart")
+
+
+class ReqCase(HeadLinkCase):
+    """A sidecar with a link to a mock PLC. The mock is armed by the test, because the sidecar does not ARM until step S11."""
+
+    def armed_plc(self):
+        self.serve_plc()
+        self.plc.latched = {"z_lo": -4200, "z_hi": 0, "z_speed": 5000, "z_accel": 50000, "r_speed": 5000, "r_accel": 50000}
+
+    def up_link(self):
+        """The link up, then the mock armed. The mock does not answer a connect made while it is armed (the test is about the
+        sidecar, not the mock), so the arm comes after the connection. The watchdog is long, because no heartbeat runs here."""
+        link = self.link()
+        self.assertEqual(link.link_step(), "up")
+        self.plc.active_wdog = 60000
+        self.plc.stop_latched = False             # the mock boots latched (cause BOOT); a real start clears it with CLEAR_FAULT and ARM
+        self.plc.stop_cause = 0
+        self.plc.armed = True
+        drain(self.sc.outbox)
+        return link
+
+    def req(self, link, line, pump=True):
+        """Submits one REQ and, by default, runs the queue on this thread. Returns the lines written for it."""
+        before = len(drain(self.sc.outbox))
+        self.assertEqual(before, 0)
+        self.assertEqual(self.sc.handle_line(line), ("ok", []))
+        if pump:
+            link.queue.pump()
+        return drain(self.sc.outbox)
+
+
+class ReqDispatchTests(ReqCase):
+    def test_a_move_up_is_queued_then_acked_with_its_seq_and_no_done(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        lines = self.req(link, "REQ id=9 op=MOVE_REL ax=2 tgt=50 spd=1000 acc=20000 want=Z")
+        self.assertEqual(lines[:2], ["SUBMITTED id=9", "RES id=9 st=QUEUED"])
+        self.assertRegex(lines[2], r"^RES id=9 st=ACKED seq=[0-9]+$")
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(self.sc.counts["req"], 1)
+
+    def test_a_z_move_that_may_go_down_is_refused_as_token_and_nothing_is_written(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        lines = self.req(link, "REQ id=10 op=MOVE_REL ax=0 tgt=-50 spd=1000 acc=20000 want=Z")
+        self.assertEqual(lines, ["SUBMITTED id=10", "RES id=10 st=QUEUED", "RES id=10 st=REFUSED why=token"])
+        self.assertEqual(link.status.busy_mask, 0)
+
+    def test_an_absolute_move_with_no_valid_count_is_treated_as_down(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        lines = self.req(link, "REQ id=11 op=MOVE_ABS ax=1 tgt=0 spd=1000 acc=20000 want=Z")
+        self.assertEqual(lines[-1], "RES id=11 st=REFUSED why=token")
+
+    def test_an_absolute_move_at_or_above_a_valid_count_is_not_down(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        link._axis_cache = {1: self.plc_mod.AxisStatus(axis=1, state=0, err=0, count=-100, busy=False, done=False,
+                                                       aborted=False, count_valid=True, fault=False)}
+        P = self.plc_mod.AxisParams
+
+        def down(name, axis, target):
+            return link._may_go_down(name, {axis: P(target, 1000, 20000)})
+
+        self.assertFalse(down("MOVE_ABS", 1, -100))           # equal to the count: not a lowering
+        self.assertFalse(down("MOVE_ABS", 1, -50))            # above the count: a raise
+        self.assertTrue(down("MOVE_ABS", 1, -101))            # below the count: a lowering
+        self.assertFalse(down("MOVE_REL", 1, 30))
+        self.assertTrue(down("MOVE_REL", 1, -1))
+        self.assertFalse(down("MOVE_REL", 8, -1))             # an R axis is never a Z lowering
+        self.assertTrue(down("MOVE_ABS", 2, 0))               # axis 2 has no cached count: unknown, so it counts as down
+
+    def test_r8_nozzles_are_refused_on_their_z_and_r_axes_and_in_a_mask(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        for ax in ("4", "6", "12", "14", "1:4", "9:14"):
+            lines = self.req(link, "REQ id=20 op=MOVE_REL ax=%s tgt=10:10 spd=1000:1000 acc=20000:20000" % ax
+                             if ":" in ax else "REQ id=20 op=MOVE_REL ax=%s tgt=10 spd=1000 acc=20000" % ax)
+            self.assertEqual(lines[-1], "RES id=20 st=REFUSED why=r8", ax)
+
+    def test_a_stale_lease_refuses_a_move_and_a_valve_on_but_not_a_valve_off(self):
+        self.armed_plc()
+        link = self.up_link()
+        lines = self.req(link, "REQ id=21 op=MOVE_REL ax=8 tgt=10 spd=1000 acc=20000")
+        self.assertEqual(lines[-1], "RES id=21 st=REFUSED why=lease")
+        lines = self.req(link, "REQ id=22 op=VALVE_SET mask=2 value=2")
+        self.assertEqual(lines[-1], "RES id=22 st=REFUSED why=lease")
+        lines = self.req(link, "REQ id=23 op=VALVE_SET mask=2 value=0")
+        self.assertNotIn("why=lease", lines[-1])
+        self.assertRegex(lines[-1], r"^RES id=23 st=ACKED seq=[0-9]+$")
+
+    def test_a_busy_axis_refuses_a_second_move_on_it(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        first = self.req(link, "REQ id=30 op=MOVE_REL ax=8 tgt=500 spd=10 acc=20 want=none")
+        self.assertRegex(first[-1], r"^RES id=30 st=ACKED seq=[0-9]+$")
+        second = self.req(link, "REQ id=31 op=MOVE_REL ax=8 tgt=10 spd=1000 acc=20000")
+        self.assertEqual(second[-1], "RES id=31 st=REFUSED why=busy")
+        self.assertTrue(link.status.busy_mask & 0x0100)
+
+    def test_an_unresolved_sequence_refuses_the_next_command_and_nothing_is_written(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        link._unresolved = types.SimpleNamespace(seq=5, name="MOVE_ABS")     # a SEQ written and not confirmed (section 2.3)
+        lines = self.req(link, "REQ id=12 op=MOVE_REL ax=2 tgt=50 spd=1000 acc=20000 want=Z")
+        self.assertEqual(lines, ["SUBMITTED id=12", "RES id=12 st=QUEUED", "RES id=12 st=REFUSED why=unresolved"])
+        self.assertEqual(link.status.busy_mask, 0)
+        self.assertIsNotNone(link._unresolved)                               # the refusal does not clear it
+
+    def test_an_aborted_axis_is_held_for_the_hold_after_an_epoch_advance(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        self.sc.observe_stop_epoch(1)
+        self.sc.observe_stop_epoch(2)
+        link._axis_cache = {2: self.plc_mod.AxisStatus(axis=2, state=0, err=0, count=0, busy=False, done=False,
+                                                       aborted=True, count_valid=True, fault=False)}
+        lines = self.req(link, "REQ id=40 op=MOVE_REL ax=2 tgt=10 spd=1000 acc=20000")
+        self.assertEqual(lines[-1], "RES id=40 st=REFUSED why=abort_hold")
+        self.sc.epoch_moved_at -= hl.ABORT_HOLD_S + 1.0
+        lines = self.req(link, "REQ id=41 op=MOVE_REL ax=2 tgt=10 spd=1000 acc=20000")
+        self.assertNotIn("abort_hold", lines[-1])
+
+    def test_a_stop_before_the_write_drops_the_queued_request(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        link.queue._resolver = lambda fn: fn()          # settle inline, so the test sees the drop at once
+        lines = self.req(link, "REQ id=50 op=MOVE_REL ax=8 tgt=10 spd=1000 acc=20000", pump=False)
+        self.assertEqual(lines, ["SUBMITTED id=50", "RES id=50 st=QUEUED"])
+        self.sc.generation.bump("nudge")
+        self.assertEqual(drain(self.sc.outbox), ["RES id=50 st=DROPPED why=stop"])
+        self.assertEqual(link.queue.pump(), 0)
+
+    def test_a_full_queue_refuses_the_request_at_once(self):
+        self.armed_plc()
+        link = self.up_link()
+        for ident in range(1, link.queue._q.maxsize + 1):
+            self.assertEqual(self.sc.handle_line("REQ id=%d op=VALVE_SET mask=2 value=0" % ident), ("ok", []))
+        drain(self.sc.outbox)
+        self.assertEqual(self.sc.handle_line("REQ id=99 op=VALVE_SET mask=2 value=0"), ("ok", []))
+        self.assertEqual(drain(self.sc.outbox), ["SUBMITTED id=99", "RES id=99 st=REFUSED why=queue_full"])
+
+    def test_a_request_with_no_link_or_a_down_link_is_refused_by_name(self):
+        self.assertEqual(self.sc.handle_line("REQ id=60 op=VALVE_SET mask=2 value=0"),
+                         ("ok", ["SUBMITTED id=60", "RES id=60 st=REFUSED why=no_link"]))
+        link = self.link()
+        self.assertEqual(link.hl_state, "down")
+        self.assertEqual(self.sc.handle_line("REQ id=61 op=VALVE_SET mask=2 value=0"), ("ok", []))
+        self.assertEqual(drain(self.sc.outbox), ["SUBMITTED id=61", "RES id=61 st=REFUSED why=link_down"])
+
+    def test_a_malformed_request_is_counted_and_a_bad_one_is_refused_with_its_token(self):
+        self.assertEqual(self.sc.handle_line("REQ op=VALVE_SET mask=2 value=0"), ("malformed", []))
+        self.assertEqual(self.sc.handle_line("REQ id=62 op=SET_COUNT ax=2 tgt=0 spd=1 acc=1"),
+                         ("ok", ["SUBMITTED id=62", "RES id=62 st=REFUSED why=bad_op"]))
+        self.assertEqual(self.sc.counts["req_refused"], 1)
+
+    def test_the_st_line_carries_the_masks_and_the_counts_of_every_axis(self):
+        self.armed_plc()
+        link = self.up_link()
+        link.link_step()
+        lines = drain(self.sc.outbox)
+        st = [x for x in lines if x.startswith("ST ")]
+        self.assertTrue(st, lines)
+        fields = dict(part.split("=", 1) for part in st[-1].split(" ")[1:])
+        for key in ("done_seq", "done", "aborted", "cv"):
+            self.assertRegex(fields[key], r"^[0-9]+$")
+        self.assertEqual(len(fields["z"].split(":")), 8)
+        self.assertEqual(len(fields["r"].split(":")), 8)
+        self.assertNotIn("DONE", "".join(lines))
+
 
 
 if __name__ == "__main__":

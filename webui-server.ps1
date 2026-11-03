@@ -7410,10 +7410,47 @@ function Invoke-GantryArrivalCheck {
 # a Z lift is unproven.
 function Send-VacuumFrame([int]$noz, [bool]$on) {
     if ($on -and $null -ne (Get-StopRefusal)) { return $false }
+    # Step S9 (docs/HEAD-BACKEND.md section 3.3, site 5): under a PLC backend the valve is one masked VALVE_SET. The vendor frame is never built.
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+        return (Send-HeadPlcValve $noz $on)
+    }
     $cmd = "00" + $noz + $(if ($on) { "k" } else { "q" })
     $sent = [bool](Send-Head-Udp $cmd)
     if ($sent) { $machineState.valves["v_$noz"] = $on }
     return $sent
+}
+
+# Step S9 (section 3.3, sites 5 and 5a). One nozzle's valve under plc-sim or plc-bench: a masked VALVE_SET, submitted and not waited for.
+# The valve record follows the belief (Get-HeadPlcBelievedValveOn): a pending ON shows at once, and an OFF shows only once VALVE_STATE
+# has read it. Returns $true when the write was submitted. A nozzle the PLC does not drive, or a backend that is not a PLC one, is $false.
+function Send-HeadPlcValve([int]$noz, [bool]$on) {
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+        try {
+            if ((Get-HeadPlcValveMask $noz) -lt 0) { $script:headPlcLastWhy = 'nozzle_not_on_plc'; return $false }
+            $r = Submit-HeadPlcOp (New-HeadPlcValveOp $noz $on)
+            if (-not [bool]$r.ok) { $script:headPlcLastWhy = [string]$r.why; return $false }
+            Sync-HeadPlcValveBelief
+            return $true
+        } catch {
+            $script:headPlcLastWhy = 'the head PLC call threw: ' + $_.Exception.Message
+            return $false
+        }
+    }
+    return $false
+}
+
+# Step S9: the valve record of nozzles 1 to 8 from the belief, under plc-sim and plc-bench. The tick calls it after the link's pass.
+function Sync-HeadPlcValveBelief {
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        try {
+            if ($null -eq $script:headLink) { return }
+            $fields = $null
+            if ($null -ne $script:headLink.st) { $fields = $script:headLink.st.fields }
+            for ($n = 1; $n -le 8; $n++) {
+                $machineState.valves["v_$n"] = [bool](Get-HeadPlcBelievedValveOn $script:headLink.tickets $n $fields)
+            }
+        } catch { }
+    }
 }
 
 # One nozzle's vacuum valve, as /api/head/valve. ON needs the head output gate (ARM, the head board, no STOP);
@@ -7486,6 +7523,8 @@ function Move-NozzleR([int]$noz, [int]$steps, [string]$mode = 'step', [double]$d
 function Start-BlowPair([int]$noz) {
     if ($null -eq $script:blowOpen) { $script:blowOpen = [hashtable]::Synchronized(@{}) }
     if ($null -ne (Get-StopRefusal)) { return $false }
+    # Step S9 (section 3.3, site 7): the head PLC has no blow-off valve (head_plc_no_blow). Refused before any state is set or any frame built.
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { $script:headPlcLastWhy = 'head_plc_no_blow'; return $false }
     $script:blowOpen[$noz] = $true
     $opened = [bool](Send-Head-Udp ("00" + ($noz + 12) + "k"))
     if ($opened) {
@@ -7565,6 +7604,8 @@ function Set-Lamp([string]$cam, [bool]$on) {
 function Invoke-PurgePulse([int]$noz, [string]$msText) {
     $r = Get-HeadOutputGate
     if ($null -ne $r) { return $r }
+    # Step S9 (section 3.3): under a PLC backend the purge needs the blow-off valve, which the head PLC does not have. Refused before the vacuum-off.
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { return (New-ActuatorRefusal "Head PLC: purge needs a blow-off valve, which is not on the head PLC; nothing was sent." "head_plc_no_purge") }
     $ms = 120
     $msOk = $true
     if ($msText) {
@@ -9140,6 +9181,11 @@ function Update-HeadPlcLink {
     }
     if (($cause -ne '') -and [bool]$machineState.armed) {
         Enter-HeadPlcSafeState $cause
+    }
+    # Step S9: the DONE rule over the newest ST, and the valve belief from the tickets and VALVE_STATE.
+    if (($null -ne $script:headLink) -and ($null -ne $script:headLink.st) -and ($null -ne ${function:Update-HeadPlcDone})) {
+        try { [void](Update-HeadPlcDone $script:headLink.tickets $script:headLink.st.fields) } catch { }
+        if ($null -ne ${function:Sync-HeadPlcValveBelief}) { Sync-HeadPlcValveBelief }
     }
 }
 
@@ -11855,6 +11901,25 @@ while ($listener.IsListening) {
                 if ($act -eq "vacuum_on") {
                     $r = Get-HeadOutputGate
                     if ($null -ne $r) { Send-Refusal $r.text $r.code; continue }
+                }
+                if (($act -eq "vacuum_on" -or $act -eq "vacuum_off") -and [string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+                    # Step S9 (section 3.3, site 5a): under a PLC backend, one VALVE_SET over the effective nozzles (at most eight).
+                    $on = ($act -eq "vacuum_on")
+                    $allWhy = ""
+                    $allSent = $false
+                    $allNozzles = 0
+                    try {
+                        $allOp = New-HeadPlcAllValvesOp $headCfg.nozzle_count $on
+                        $allNozzles = [int]$allOp.nozzles
+                        $allRes = Submit-HeadPlcOp $allOp
+                        $allSent = [bool]$allRes.ok
+                        $allWhy = [string]$allRes.why
+                    } catch { $allWhy = "the head PLC call threw: " + $_.Exception.Message }
+                    if (-not $allSent) { Send-Refusal ("Head PLC command not sent for the vacuum valves: " + $allWhy + "."); continue }
+                    if ($null -ne ${function:Sync-HeadPlcValveBelief}) { Sync-HeadPlcValveBelief }
+                    $machineState.last = "All " + [string]$allNozzles + " Vacuum Valves " + $(if ($on) { "OPEN" } else { "CLOSED" }) + " (one VALVE_SET)"
+                    Send-Json $machineState
+                    continue
                 }
                 if ($act -eq "vacuum_on" -or $act -eq "vacuum_off") {
                     $on = ($act -eq "vacuum_on")

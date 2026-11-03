@@ -329,6 +329,7 @@ class Sidecar:
         self.counts = collections.Counter()
         self.malformed_logged = 0
         self.link = None            # the HeadLink, set when the sidecar is built under main(); None in the S7 tests
+        self.epoch_moved_at = None  # when the last STOP_EPOCH advance was observed: the abort hold of section 3.4 (step S9)
         self.loop_at = None         # when the link worker last completed a pass (beat condition loop_stale)
         self.last_status = None     # the newest STATUS the link worker read: epoch, stop_latched and the time
         self.stopack = None         # the newest STOPACK: fire, epoch, its receipt order and whether it was used
@@ -397,7 +398,9 @@ class Sidecar:
                 return self._on_cfg(fields)
             if verb == "STOPACK":
                 return self._on_stopack(fields)
-            if verb in ("REQ", "TOK"):
+            if verb == "REQ":
+                return self._on_req(fields)
+            if verb == "TOK":
                 return self._refuse_not_wired(verb, fields)
             if verb == "HELLO":
                 self.counts["extra_hello"] += 1
@@ -469,6 +472,27 @@ class Sidecar:
         self.server_epoch_seen = epoch
         self.counts["stopped_line"] += 1
         self.generation.bump("hl1")
+        return "ok", []
+
+    def _on_req(self, fields):
+        """A REQ (section 2.3, step S9). The reply lines are written here, in order: SUBMITTED, then QUEUED or the first
+        refusal. Whatever the worker settles afterwards is written by the link, after QUEUED."""
+        ident = _digits(fields.get("id"))
+        if ident is None:
+            self._malformed("REQ")
+            return "malformed", []
+        self.counts["req"] += 1
+        try:
+            op, axes, args = parse_req(fields)
+        except ReqError as exc:
+            self.counts["req_refused"] += 1
+            return "ok", ["SUBMITTED id=%d" % ident, "RES id=%d st=REFUSED why=%s" % (ident, exc.why)]
+        link = self.link
+        if link is None:
+            self.counts["req_refused"] += 1
+            return "ok", ["SUBMITTED id=%d" % ident, "RES id=%d st=REFUSED why=no_link" % ident]
+        self.emit_ordered("SUBMITTED id=%d" % ident)
+        link.submit_req(ident, op, axes, args)
         return "ok", []
 
     def _refuse_not_wired(self, verb, fields):
@@ -581,13 +605,26 @@ class Sidecar:
         if previous is None or previous == epoch:
             return False
         self.counts["epoch_advance"] += 1
+        self.epoch_moved_at = self._clock()
         self.generation.bump("epoch")
         return True
 
     def lease_fresh(self, now=None):
         with self._lock:
-            now = self._clock() if now is None else now
-            return self.lease_at is not None and (now - self.lease_at) < LEASE_TIMEOUT_S
+            return self.lease_is_fresh(now)
+
+    def lease_is_fresh(self, now=None):
+        """The lease test without the lock: one attribute read, so the link worker may call it under its own lock (step S9)."""
+        now = self._clock() if now is None else now
+        return self.lease_at is not None and (now - self.lease_at) < LEASE_TIMEOUT_S
+
+    def abort_hold_active(self, now=None):
+        """True inside ABORT_HOLD_S of the last observed STOP_EPOCH advance (section 3.4)."""
+        moved = self.epoch_moved_at
+        if moved is None:
+            return False
+        now = self._clock() if now is None else now
+        return (now - moved) < ABORT_HOLD_S
 
     def beat_conditions(self, now=None):
         """The conditions of section 7.1 that hold the heartbeat. Returns the names of those that fail; an empty list means
@@ -647,6 +684,117 @@ class Sidecar:
             bumps = ["%s=%d" % (k, v) for k, v in sorted(self.generation.bumps.items())]
             return "counts %s stop_gen=%d bumps %s" % (" ".join(parts) or "none", self.generation.value,
                                                      " ".join(bumps) or "none")
+
+
+# ---- REQ: the server's queued writes (section 2.3, section 3.4, step S9) ---------------------------------------
+ABORT_HOLD_S = 5.0              # plc.abort_hold_ms, default 5000 (head-backend.example.json); the sidecar's command line carries no config yet
+Z_AXES = tuple(range(8))        # axis a = n-1: the Z lift of nozzle n
+R_AXES = tuple(range(8, 16))    # axis 8+(n-1): the R rotation of nozzle n
+R8_AXES = (4, 6, 12, 14)        # nozzles 5 and 7: their Z axes (R8) and, by decision 17 option A (pending), their R axes
+R8_MASK = sum(1 << a for a in R8_AXES)
+REQ_OPS = ("MOVE_ABS", "MOVE_REL", "VALVE_SET")
+S9_REFUSALS = ("r8", "busy", "abort_hold", "lease", "unresolved", "token", "link_down")   # link_down: a status read failed before the write
+INT32_MIN, INT32_MAX = -(1 << 31), (1 << 31) - 1
+UINT32_MAX = (1 << 32) - 1
+_REFUSAL_PREFIXES = (
+    ("STOP_REQUESTED", "stop"), ("REHOME_REQUIRED", "rehome_required"), ("UNRESOLVED_COMMAND", "unresolved"),
+    ("LINK_DOWN", "link_down"), ("LINK_CLOSED", "link_closed"), ("PLC_STOPPED", "plc_stopped"),
+    ("contract mismatch", "contract"), ("no status", "no_status"), ("the write queue", "queue_full"),
+)
+
+
+class ReqError(Exception):
+    """A REQ refused before it is queued. `why` is the token the server reads."""
+
+    def __init__(self, why):
+        super().__init__(why)
+        self.why = why
+
+
+def _axis_bits(axes):
+    return sum(1 << a for a in (axes or {}))
+
+
+def _aborted_mask(cache):
+    return sum(1 << a for a, s in cache.items() if s.aborted)
+
+
+def _split_ints(text, lo, hi):
+    """A ':'-separated list of integers, each in lo..hi. Anything else is ReqError('bad_req')."""
+    if text is None:
+        raise ReqError("bad_req")
+    out = []
+    for part in text.split(":"):
+        if not _INT.match(part):
+            raise ReqError("bad_req")
+        value = int(part)
+        if not lo <= value <= hi:
+            raise ReqError("bad_req")
+        out.append(value)
+    return out
+
+
+def parse_req(fields):
+    """A REQ line's fields as (op, axes, args). For a move, axes is {axis: (target, speed, accel)} and args is zero; for
+    VALVE_SET, axes is None and args is (mask, value, 0, 0). Raises ReqError with bad_op, bad_req or valve_mask."""
+    op = fields.get("op")
+    if op not in REQ_OPS:
+        raise ReqError("bad_op")
+    if fields.get("want", "none") not in ("Z", "none"):
+        raise ReqError("bad_req")
+    if op == "VALVE_SET":
+        mask = _split_ints(fields.get("mask"), 0, 0xFFFF)
+        value = _split_ints(fields.get("value"), 0, 0xFFFF)
+        if len(mask) != 1 or len(value) != 1:
+            raise ReqError("bad_req")
+        if value[0] & ~mask[0]:
+            raise ReqError("valve_mask")
+        return op, None, (mask[0], value[0], 0, 0)
+    axes = _split_ints(fields.get("ax"), 0, 15)
+    targets = _split_ints(fields.get("tgt"), INT32_MIN, INT32_MAX)
+    speeds = _split_ints(fields.get("spd"), 0, UINT32_MAX)
+    accels = _split_ints(fields.get("acc"), 0, UINT32_MAX)
+    if not len(axes) == len(targets) == len(speeds) == len(accels) or len(set(axes)) != len(axes):
+        raise ReqError("bad_req")
+    return op, {a: (t, s, c) for a, t, s, c in zip(axes, targets, speeds, accels)}, (0, 0, 0, 0)
+
+
+def _slug(text):
+    out = re.sub(r"[^a-z0-9_]+", "_", str(text).lower()).strip("_")
+    return out or "unknown"
+
+
+def refusal_why(reason):
+    """The why= token for a refusal reason: this module's own tokens, then plc_link's by prefix, then link_refused."""
+    head = reason.split(":", 1)[0].strip()
+    if head in S9_REFUSALS:
+        return head
+    for prefix, why in _REFUSAL_PREFIXES:
+        if reason.startswith(prefix):
+            return why
+    return "link_refused"
+
+
+def res_line(ident, res):
+    """The RES line for one settled CommandResult (section 2.3). DONE is never written here: the server derives it from ST."""
+    head = "RES id=%d" % ident
+    outcome = res.outcome
+    if outcome == "ACCEPTED":
+        return head + " st=ACKED seq=%d" % res.seq
+    if outcome == "REJECTED":
+        return head + " st=REFUSED why=%s" % _slug(res.error_name)
+    if outcome == "UNCONFIRMED":
+        return head + " st=LOST why=unconfirmed outcome=unknown"
+    if outcome == "RESTARTED":
+        return head + " st=REFUSED why=restart"
+    if outcome == "DROPPED":
+        if res.reason.startswith("stale"):
+            return head + " st=EXPIRED"
+        return head + " st=DROPPED why=%s" % ("stop" if "stop" in res.reason else "flushed")
+    why = refusal_why(res.reason)
+    if why == "stop":
+        return head + " st=DROPPED why=stop"
+    return head + " st=REFUSED why=%s" % why
 
 
 def parse_cfg(fields):
@@ -710,6 +858,7 @@ def head_link_class(plc_module):
             self._restart_seen = 0
             self._unresolved_key = None
             self._unresolved_mark = None
+            self._axis_cache = {}           # AXSTAT per axis from the last pass (section 2.3 ST masks, step S9)
             self._cfg_jobs = collections.deque()
             self._cfg_lock = threading.Lock()
             self._halt = threading.Event()
@@ -863,6 +1012,10 @@ def head_link_class(plc_module):
             sc.set_link(True, armed=st.armed)
             sc.note_status(st.stop_epoch, st.stop_latched, now)
             sc.observe_stop_epoch(st.stop_epoch)
+            try:
+                self._axis_cache = self.read_axis_status()
+            except plc_module.TransportError as exc:
+                log.warning("axis status read failed: %s", exc)     # the last good cache stays until the next pass
             if self.restart_count != self._restart_seen:
                 self._restart_seen = self.restart_count
                 sc.emit_ordered("RESTART boot=%d" % st.boot_count)
@@ -891,11 +1044,18 @@ def head_link_class(plc_module):
                 state = "ARMED"
             else:
                 state = "IDLE"
+            cache = self._axis_cache
+            done = sum(1 << a for a, s in cache.items() if s.done)
+            aborted = _aborted_mask(cache)
+            cv = sum(1 << a for a, s in cache.items() if s.count_valid)
+            z = ":".join(str(cache[a].count) if a in cache else "0" for a in Z_AXES)
+            r = ":".join(str(cache[a].count) if a in cache else "0" for a in R_AXES)
             return ("ST age_ms=0 epoch=%d boot=%d fault=%d fcode=%d state=%s cause=%s link=up contract=ok ack_seq=%d "
-                    "hb_age=%d wdog=%d busy=%d valve_cmd=%d valve_state=%d valve_policy=%d" % (
+                    "hb_age=%d wdog=%d busy=%d valve_cmd=%d valve_state=%d valve_policy=%d done_seq=%d done=%d aborted=%d cv=%d z=%s r=%s" % (
                         st.stop_epoch, st.boot_count, 1 if st.fault else 0, st.fault_code, state,
                         _value(st.stop_cause_name), st.ack_seq, st.host_hb_age_ms, 1 if st.wdog_tripped else 0,
-                        st.busy_mask, st.valve_cmd, st.valve_state, st.active_valve_policy))
+                        st.busy_mask, st.valve_cmd, st.valve_state, st.active_valve_policy,
+                        st.done_seq, done, aborted, cv, z, r))
 
         # ---- CFG (section 2.3, step S8b)
         def queue_cfg(self, ident, cfg):
@@ -931,6 +1091,77 @@ def head_link_class(plc_module):
                     self.sidecar.emit_ordered("RES id=%d st=DONE" % ident)
                 else:
                     self.sidecar.emit_ordered("RES id=%d st=REFUSED why=write_failed" % ident)
+
+        # ---- REQ (section 2.3, section 3.4, step S9)
+        def submit_req(self, ident, op, axes, args):
+            """Queues one parsed REQ. The caller has written SUBMITTED. QUEUED is written before the settle callback is attached,
+            so the worker cannot write ACKED ahead of it."""
+            sc = self.sidecar
+            if self.hl_state != "up":
+                sc.emit_ordered("RES id=%d st=REFUSED why=link_down" % ident)
+                return
+            ticket = self.queue.submit(op, axes, args, label="REQ %d" % ident)
+            if ticket.state == "NOT_QUEUED":                  # the queue settled it at once, so the future already holds the result
+                sc.emit_ordered(res_line(ident, ticket.future.result()))
+                return
+            sc.emit_ordered("RES id=%d st=QUEUED" % ident)
+            ticket.future.add_done_callback(lambda fut: self._on_req_settled(ident, fut))
+
+        def _on_req_settled(self, ident, fut):
+            try:
+                res = fut.result()
+            except Exception:                                 # cancelled, or the worker raised: the PLC may or may not have it
+                log.exception("REQ %d settled with an exception", ident)
+                self.sidecar.emit_ordered("RES id=%d st=LOST why=exception outcome=unknown" % ident)
+                return
+            self.sidecar.emit_ordered(res_line(ident, res))
+
+        def _refusal(self, code, axes, args):
+            """plc_link's own refusals first, then the dispatch checks of section 3.4. Called under the link's lock, immediately
+            before the first byte of the command, so every check sees the state the write would meet."""
+            why = super()._refusal(code, axes, args)
+            return why or self._s9_refusal(code, axes, args)
+
+        def _s9_refusal(self, code, axes, args):
+            C, sc = self.C, self.sidecar
+            name = C.OP_name.get(code, "")
+            now = sc._clock()
+            bits = _axis_bits(axes)
+            if name in ("MOVE_ABS", "MOVE_REL", "SET_COUNT") and bits & R8_MASK:
+                return "r8: nozzles 5 and 7 are parked under plc (axes 4, 6, 12 and 14): nothing is sent"
+            if self._unresolved is not None:
+                return "unresolved: SEQ %d (%s) was written and is not confirmed" % (self._unresolved.seq, self._unresolved.name)
+            on_bits = name == "VALVE_SET" and args[1] != 0
+            if (name in ("MOVE_ABS", "MOVE_REL") or on_bits) and not sc.lease_is_fresh(now):
+                return "lease: the lease is stale, so no axis moves and no valve turns on"
+            if name in ("MOVE_ABS", "MOVE_REL"):
+                try:
+                    self._read_status_locked()                 # a fresh AXIS_BUSY_MASK, not the poll's
+                except plc_module.TransportError as exc:
+                    return "link_down: the status read failed before the write (%s)" % exc
+                st = self._last
+                if st is not None and bits & st.busy_mask:
+                    return "busy: AXIS_BUSY_MASK 0x%04x overlaps the axes 0x%04x" % (st.busy_mask, bits)
+                if sc.abort_hold_active(now) and bits & _aborted_mask(self._axis_cache):
+                    return "abort_hold: an axis is ABORTED inside the hold after a STOP_EPOCH advance"
+                if self._may_go_down(name, axes):
+                    return "token: a Z move that may go down needs the gantry token, which step S10 adds"
+            return ""
+
+        def _may_go_down(self, name, axes):
+            """True for a Z move that lowers a nozzle, or that the last count does not show to be a raise. MOVE_REL is down when
+            its delta is negative. MOVE_ABS is down unless the count is valid and the target is at or above it."""
+            for a, p in (axes or {}).items():
+                if a not in Z_AXES:
+                    continue
+                if name == "MOVE_REL":
+                    if p.target < 0:
+                        return True
+                    continue
+                s = self._axis_cache.get(a)
+                if s is None or not s.count_valid or p.target < s.count:
+                    return True
+            return False
 
         # ---- the beat (section 7.1)
         def beat_pass(self):

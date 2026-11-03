@@ -194,7 +194,10 @@ try {
         'Invoke-HeadEvidenceCheck', 'Invoke-HeadPlcStopFire', 'Read-HeadLinkConfig', 'Register-HeadLinkLoss', 'Register-HeadLinkRestart',
         'Reset-HeadLinkSupervisor', 'Resolve-HeadBackend', 'Send-HeadLinkLine', 'Start-HeadLinkProcess', 'Start-HeadPlcStopLeg',
         'Step-HeadPlcLink', 'Stop-HeadLinkSidecar', 'Test-HeadLinkMainThread', 'Test-HeadLinkProcessAlive', 'Test-HeadPlcTicketReached',
-        'Update-HeadPlcStopVerdict'
+        'Update-HeadPlcStopVerdict',
+        # Step S9 adds the site branches' calls (docs/HEAD-BACKEND.md section 3.3): the valve op builders and the submit, the all-valves
+        # builder, the valve mask and the belief, and the DONE sweep in the tick. Each sits behind the backend test in a try.
+        'Get-HeadPlcBelievedValveOn', 'Get-HeadPlcValveMask', 'New-HeadPlcAllValvesOp', 'New-HeadPlcValveOp', 'Submit-HeadPlcOp', 'Update-HeadPlcDone'
     )
     $gotHits = @($hitsInServer | Sort-Object -Unique)
     $missingHits = @($wantHits | Where-Object { $gotHits -notcontains $_ })

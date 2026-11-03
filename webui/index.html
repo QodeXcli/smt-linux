@@ -3105,6 +3105,8 @@ function axisAlarmFa(msg) {
 
 // A refusal's code (the answer's "code"), which the page reads before the English text.
 const REFUSAL_CODE_FA = {
+  // Step S9 (docs/HEAD-BACKEND.md section 3.3, site 7): a purge needs the blow-off valve, which the head PLC does not have. Nothing is sent.
+  head_plc_no_purge: 'پرج این نازل از PLC هد ممکن نیست: پرج به شیر دمیدن نیاز دارد و آن شیر روی PLC هد نیست، پس هیچ چیزی فرستاده نشد.',
   board_reports_unbound: 'ریست انجام نشد و هیچ فرمانی فرستاده نشد، چون این سرور گزارش‌های بردها را روی پورت 6666 نمی‌شنود. بیشتر وقت‌ها پورت 6666 در دست برنامهٔ دیگری است؛ نرم‌افزار کارخانه را ببندید. علت دقیق در نوار قرمز بالای صفحه و در پیغام انگلیسی پایین آمده است. سرور یک ثانیه پس از آزاد شدن پورت خودش آن را می‌گیرد، و بعد می‌توانید دوباره «⟲ ریست» را بزنید.',
   // Reset armed the machine in the same press, and only then found UDP 6666 not heard (the port was lost
   // between its two checks): the drives are on, so this one must not say that nothing was sent.

@@ -6470,3 +6470,31 @@ This addendum records what the step S8 code commit does and what its tests showe
 **Checks the step is written to pass.** `head-plc/host/test_head_link_service.py` (its S9 cases: the REQ answers, each dispatch refusal, DROPPED on a stop, the ST masks and counts), `scripts/test_head_plc_translate.ps1` (extended from its S3 guard assertion: the conversions, the window, the count readback with unequal scales, the DONE rule, the masks, the beliefs, the R8 parking, and the vendor refusal of `Submit-HeadPlcOp`), `scripts/test_head_backend_isolation.ps1` (the call list gains the S9 calls), `scripts/test_head_backend_resolve.ps1` and `scripts/test_cycle_guards.ps1` (unchanged expectations), `python3 -I -m unittest discover -s head-plc/host -p "test_head_*.py"`, and the full `scripts/run_ps_tests.ps1` under pwsh 7.4.14. Windows PowerShell 5.1 is not available in this environment, so its constructs are checked by reading and by the syntax-tree tests.
 
 **Commit order.** This entry, the in-place marks in `docs/HEAD-BACKEND.md` (section 3.1, section 9.3, section 10 and decision 17 of section 12) and the note in `head-plc/INTERFACE.md` section 4.8 are the first commit, "SAFETY-RESIDUALS and design docs: step S9". The code and the tests are the second, "step S9: head PLC translator, site branches, dispatch checks". Any addendum that records what the tests showed, or a departure found after the code, is a third commit, as in S8.
+
+**Addendum, 2026-11-03 (step S9, code commit): what the code and the tests show.** The entry above states the plan. This addendum records what was built, what was not, and the results of the commit that carries it. The S8b residual list above stands unchanged, and this step removes no residual. The verdict stays NO-GO, and `docs/HEAD-PLC-GATE.json` is not touched. Step S9 is **partial**.
+
+**Built.**
+- `head_link_service.py`: `REQ` is answered by the link, with `SUBMITTED`, `QUEUED`, `RES st=ACKED seq=`, `REFUSED why=`, `DROPPED why=stop`, `LOST` and `EXPIRED` as section 2.3 states. The dispatch refusals run in the link's `_refusal`, immediately before the write: `r8`, `busy`, `abort_hold`, `lease`, `unresolved`, `token`, and `link_down` when the status read fails before the write. `ST` carries `done_seq`, `done`, `aborted`, `cv`, `z` and `r`. `done_seq` is not in the entry's list; the DONE rule and the count mirror both need it.
+- `headplc.ps1`: the translator the entry lists. `Submit-HeadPlcOp` writes one `REQ` line under `plc-sim` and `plc-bench` only. A refusal from a builder is passed on with its own code.
+- `webui-server.ps1`: site 5 (`Send-VacuumFrame` becomes one masked `VALVE_SET`), site 5a (one `VALVE_SET` over the effective nozzles, and `machineState.last` names that count), and site 7 (`Start-BlowPair` and `Invoke-PurgePulse` are refused under `plc` before any state changes or frame is built). The tick applies the DONE rule and the valve belief.
+- `webui/index.html`: `REFUSAL_CODE_FA` has `head_plc_no_purge`. The entry does not list it. A test requires every refusal code the server answers with to have a Persian entry, so the code could not stand without one. Its sentence is written in this step, and S13 reviews it with the other head-PLC strings.
+
+**Not built, and open.**
+- **Sites 4 (`Move-NozzleZ`) and 6 (`Move-NozzleR`) are not branched.** Under `plc-sim` and `plc-bench` both stay fail-closed: `Send-Head-Udp` refuses every head frame when the backend is not `vendor-udp`, so nothing is sent. The entry puts them in scope, so this is a departure. The reason is that the R scale (vendor steps against `plc.r_pulses_per_deg`, where the 17.778 steps per degree figure is not measured) and the Z count path are not settled. A branch built on an unmeasured scale would turn a nozzle by a number nobody checked. No step names these two sites yet.
+- Site 2 (the vacuum-off inside `Invoke-HeadInit`) is open until S11. Sites 1 and 3 are S11. The lamp (site 10) is S13. Gantry-token refusals other than Z-down are S10.
+- The restart classification of a SEQ left unresolved (`RESTART lost=` and the `head.plc_ticket` row) is still not written, and no step names it.
+- `abort_hold_ms` is the constant `ABORT_HOLD_S = 5.0` in `head_link_service.py`. The sidecar's command line carries no config, so `plc.abort_hold_ms` is not read yet.
+- The `link_down` status-read refusal is tested through the reason table, not by making a read fail.
+- The Persian texts of the other new codes are S13's.
+
+**Departures, beyond the entry's three.**
+4. `head-plc/host/test_head_link_service.py`: the process test expected `why=not_wired` for `REQ`. `REQ` is now answered by the link, and with no PLC behind it the answer is `why=link_down`. The old expectation tested the placeholder this step removes, so it was changed, and a comment says so.
+5. The Python tests arm the mock directly, because ARM is S11. The mock boots latched, so each test connects first and then arms it.
+6. `head_plc_no_purge` and its Persian entry, as above.
+7. `Submit-HeadPlcOp` passes a builder's refusal on with its own code. Review found this; no current call site reaches it, and a test covers it.
+
+**Test results, for the commit that carries this addendum.**
+- `python3 -I -m unittest discover -s head-plc/host -p "test_head_*.py"`: 161 tests, OK.
+- Full PowerShell suite (`scripts/run_ps_tests.ps1`, pwsh 7, Node 22): 64 passed, 1 failed. The failure is `scripts/test_vendor_udp_golden.ps1`: `scripts/golden/vendor-udp-frames.txt` is missing, as it was before this step. The golden stays missing.
+- `scripts/test_teach_page.mjs` and `scripts/test_page_board_reports.mjs` pass. The first full run had both failing, on `head_plc_no_purge`, before the entry was added.
+- `scripts/test_head_plc_translate.ps1` (failures 0), `scripts/test_head_backend_isolation.ps1` (failures 0), `scripts/test_head_plc_link.ps1` (232 checks, failures 0), `scripts/test_cycle_guards.ps1` (the vendor-udp datagrams are unchanged), `scripts/test_head_backend_resolve.ps1`, `scripts/test_head_plc_python.ps1` and `scripts/test_main_gap.ps1` pass.

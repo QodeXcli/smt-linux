@@ -1,0 +1,837 @@
+#!/usr/bin/env python3
+"""head_link_service.py: the head PLC sidecar, the step S7 skeleton (docs/HEAD-BACKEND.md sections 2.1 to 2.3, 2.6, 7.1 and 7.3).
+
+WHAT IT IS. A process the server starts under plc-sim and plc-bench only, as
+    python3 -I "<root>/head_link_service.py" --parent-pid <pid> --host <ip> --port <p> --mode <mode>
+It has no PLC connection in this step. Connections #1 `main` and #2 `hb` are step S8, and #3 `stop` belongs to the server.
+What this step gives it: the HL1 line protocol with the server (one loopback TCP connection), the HELLO token from stdin,
+the lease and its Reset window cap, the beat conditions (computed, never acted on: nothing beats in this step), the parent
+watch and the stdin EOF, the orphan exit, BYE, a non-blocking writer whose ST slot coalesces, and the stop generation that
+the UDP nudge, the HL1 STOPPED line and an observed STOP_EPOCH advance each move.
+
+STANDING RESIDUALS, RESTATED (docs/SAFETY-RESIDUALS.md, 2026-11-03, step S7). This file closes none of them and is not a
+safety function.
+- The E-stop is single-channel and needs a person. Nothing stops this machine automatically except software that may itself
+  have failed. An E-stop press is recorded nowhere, and STOP_CAUSE has no E-stop value.
+- There is no external device monitoring (EDM) and no guard interlock.
+- No controller or drive enforces a travel limit. Y1 and Y2 racking is undetected.
+- The vendor boards acknowledge nothing. "Sent" means "left this PC".
+- A stop must reach three controllers over three links. Only the E-stop is known to reach all three. Nothing here models
+  a stop accepted by two of the three.
+- The lease, the Reset window and the orphan exit are host-side rules the PLC does not see. A watchdog trip on the PLC is
+  the designed stop when the beat stops, and that is unproven until G6 (residual 11 of docs/HEAD-BACKEND.md).
+- The head PLC is an uncertified device with opaque firmware. Its Ethernet writes are unauthenticated.
+
+PENDING DECISION 16. The parent-death STOP_REQ (section 7.3) and the nudge's place in the stop arrangement belong to
+decision 16, which is not decided. In this step the parent-death write is not made, because there is no connection to write
+it on; step S8 adds it, labelled pending decision 16.
+
+Standard library only. It binds 127.0.0.1 only and sends nothing to any machine address.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import hmac
+import importlib.util
+import ipaddress
+import logging
+import logging.handlers
+import os
+import re
+import select
+import socket
+import sys
+import threading
+import time
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+PLC_LINK_PATH = os.path.join(ROOT, "head-plc", "host", "plc_link.py")
+DEFAULT_LOG_DIR = os.path.join(ROOT, "logs")
+LOG_NAME = "head_link_service.log"
+
+MODES = ("plc-sim", "plc-bench", "plc-t13")
+HELLO_DEADLINE_S = 5.0          # no HELLO within this many seconds of start: orphan (section 7.3)
+ORPHAN_LEASE_S = 5.0            # no lease for this long while not armed: orphan (section 7.3)
+LEASE_TIMEOUT_S = 1.5           # a LEASE is fresh for this long (section 7.1, decision 4)
+RESET_WINDOW_CAP_S = 60.0       # the Reset window is honoured for this long (section 2.5)
+BYE_FLUSH_S = 0.5               # BYE flushes the outbox for at most this long (section 7.3)
+PARENT_POLL_S = 0.5             # the parent is polled this often
+ORDERED_MAX = 256               # the ordered outbound queue's bound
+MAX_LINE = 1024                 # the longest HL1 line accepted
+SEND_TIMEOUT_S = 5.0            # the writer thread gives up a send after this long, and that is HL1 loss
+
+EXIT_BYE = 0
+EXIT_PARENT_GONE = 10
+EXIT_NO_HELLO = 11
+EXIT_NO_LEASE = 12
+EXIT_BAD_TOKEN = 13
+EXIT_BAD_ARGS = 14
+EXIT_NO_PLC_LINK = 15
+EXIT_BIND = 16
+EXIT_HL1_LOST = 17
+
+_VERB = re.compile(r"^[A-Z][A-Z0-9_]{0,31}$")
+_KEY = re.compile(r"^[a-z_]{1,32}$")
+_VALUE = re.compile(r"^[A-Za-z0-9_.:+\-]{1,256}$")
+_DIGITS = re.compile(r"^[0-9]{1,18}$")
+_TOKEN = re.compile(r"^[0-9a-fA-F]{32}$")
+
+log = logging.getLogger("head_link_service")
+
+
+def parse_hl1(line):
+    """One HL1 line, `VERB k=v k=v ...`, as (verb, fields), or None when it is malformed.
+
+    Strict on purpose (section 2.3): keys are lower-case, values carry no spaces, every field is `key=value` with a key and
+    a value, no key repeats, and the line is at most MAX_LINE bytes. Only ASCII is accepted. A line that fails is dropped by
+    the caller, and counted.
+    """
+    if not isinstance(line, str):
+        return None
+    text = line.rstrip("\r\n")
+    if len(text) > MAX_LINE or not text.isascii():
+        return None
+    parts = text.split(" ")
+    verb = parts[0]
+    if not _VERB.match(verb):
+        return None
+    fields = {}
+    for item in parts[1:]:
+        if item == "" or item.count("=") != 1:
+            return None
+        key, value = item.split("=", 1)
+        if not _KEY.match(key) or not _VALUE.match(value) or key in fields:
+            return None
+        fields[key] = value
+    return verb, fields
+
+
+def _digits(value):
+    """The integer of a field that must be decimal digits, or None."""
+    if value is None or not _DIGITS.match(value):
+        return None
+    return int(value)
+
+
+def parent_alive(pid):
+    """Whether the process `pid` is still running. POSIX: a signal-0 probe. Windows: a SYNCHRONIZE handle, which is
+    signalled when the process has ended. Neither sends the process anything.
+    """
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        return _parent_alive_windows(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def _parent_alive_windows(pid):
+    # Checked by reading only where this was written: the tests run the POSIX branch. An ACCESS_DENIED open means the process
+    # exists and is not ours to open, so it counts as alive. Any other failure to open means the process is gone.
+    import ctypes
+    from ctypes import wintypes
+
+    synchronize = 0x00100000
+    wait_timeout = 0x102
+    error_access_denied = 5
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel32.OpenProcess(synchronize, False, pid)
+    if not handle:
+        return ctypes.get_last_error() == error_access_denied
+    try:
+        return kernel32.WaitForSingleObject(handle, 0) == wait_timeout
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+class StopGeneration:
+    """The sidecar's stop generation (section 6.3). Each bump adds one, under a lock, and then calls the listeners. Step S8
+    attaches the link's queue as a listener, so that queued jobs are dropped. Nothing listens in this step.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._value = 0
+        self._listeners = []
+        self.bumps = collections.Counter()
+
+    @property
+    def value(self):
+        with self._lock:
+            return self._value
+
+    def add_listener(self, fn):
+        with self._lock:
+            self._listeners.append(fn)
+
+    def bump(self, source):
+        with self._lock:
+            self._value += 1
+            self.bumps[source] += 1
+            value = self._value
+            listeners = list(self._listeners)
+        log.info("stop generation %d (%s)", value, source)
+        for fn in listeners:
+            fn(value)
+        return value
+
+
+class Outbox:
+    """The sidecar's outbound queue to the server. Nothing here blocks: `put_ordered` and `put_st` only take a lock.
+
+    Replies (RES, GRANT, DENY, LINK and the rest) go in order, up to ORDERED_MAX. An ST line takes one slot, and a newer ST
+    replaces an unsent one (section 2.3), so a server that stops reading cannot fill the queue with stale status.
+    """
+
+    def __init__(self, ordered_max=ORDERED_MAX):
+        self._cv = threading.Condition()
+        self._ordered = collections.deque()
+        self._st = None
+        self._ordered_max = ordered_max
+        self._closed = False
+        self.st_coalesced = 0
+        self.ordered_refused = 0
+
+    def put_ordered(self, line):
+        """True when the line is queued. False when the queue is full, or closed: the caller then treats the link as lost."""
+        with self._cv:
+            if self._closed:
+                return False
+            if len(self._ordered) >= self._ordered_max:
+                self.ordered_refused += 1
+                return False
+            self._ordered.append(line)
+            self._cv.notify()
+            return True
+
+    def put_st(self, line):
+        with self._cv:
+            if self._closed:
+                return False
+            if self._st is not None:
+                self.st_coalesced += 1
+            self._st = line
+            self._cv.notify()
+            return True
+
+    def pending(self):
+        with self._cv:
+            return len(self._ordered) + (0 if self._st is None else 1)
+
+    def close(self):
+        with self._cv:
+            self._closed = True
+            self._cv.notify_all()
+
+    def closed(self):
+        with self._cv:
+            return self._closed
+
+    def get(self, timeout):
+        """The next line, ordered lines first, or None after `timeout` seconds with nothing to send."""
+        with self._cv:
+            if not self._ordered and self._st is None and not self._closed:
+                self._cv.wait(timeout)
+            if self._ordered:
+                return self._ordered.popleft()
+            if self._st is not None:
+                line = self._st
+                self._st = None
+                return line
+            return None
+
+
+class Writer(threading.Thread):
+    """Owns the sending side of the connection. Only this thread sends. A send that fails or times out reports HL1 loss
+    through `on_lost`, and the thread ends.
+    """
+
+    def __init__(self, sock, outbox, on_lost):
+        super().__init__(name="hl1-writer", daemon=True)
+        self._sock = sock
+        self._outbox = outbox
+        self._on_lost = on_lost
+
+    def run(self):
+        while True:
+            line = self._outbox.get(0.2)
+            if line is None:
+                if self._outbox.closed() and self._outbox.pending() == 0:
+                    return
+                continue
+            try:
+                self._sock.sendall((line + "\n").encode("ascii"))
+            except OSError as exc:
+                self._on_lost("send failed: %s" % exc)
+                return
+
+
+class Sidecar:
+    """The sidecar's state and its HL1 rules. Every method takes the lock, so the stdin thread, the writer and the main loop
+    can all call it. The clock is injected, so the tests run on a fake one.
+    """
+
+    def __init__(self, mode, parent_pid, clock=time.monotonic):
+        if mode not in MODES:
+            raise ValueError("mode %r is not one of %s" % (mode, ", ".join(MODES)))
+        self.mode = mode
+        self.parent_pid = parent_pid
+        self._clock = clock
+        self._lock = threading.RLock()
+        self.started_at = clock()
+        self.token = None
+        self.hello_ok = False
+        self.hello_at = None
+        self.server_pid = None
+        self.main_tid = None
+        self.lease_at = None
+        self.lease_n = None
+        self.stopgen_lease = None
+        self.armgen_lease = None
+        self.armed = False          # step S8 reads ST. Until then the sidecar counts itself as not armed.
+        self.link_up = False        # step S8 opens #1 and sets this. Until then there is no PLC link.
+        self.parent_dead = False
+        self.bye = False
+        self.link_lost = None
+        self.server_epoch_seen = None
+        self.last_epoch = None
+        self.window_open_since = None
+        self.window_spent = False
+        self.generation = StopGeneration()
+        self.outbox = None
+        self.counts = collections.Counter()
+        self.malformed_logged = 0
+
+    # --- the token and HELLO -----------------------------------------------------------------------------------------------
+
+    def set_token(self, text):
+        """The token from stdin. Returns False, and keeps no token, when it is not 128 bits of hex."""
+        with self._lock:
+            if not isinstance(text, str) or not _TOKEN.match(text):
+                self.token = None
+                return False
+            self.token = text.lower()
+            return True
+
+    def _accept_hello(self, fields, now):
+        if self.token is None:
+            return False
+        token = fields.get("token")
+        pid = _digits(fields.get("pid"))
+        tid = _digits(fields.get("main_tid"))
+        if token is None or pid is None or tid is None or not _TOKEN.match(token):
+            return False
+        if not hmac.compare_digest(token.lower(), self.token):
+            return False
+        if pid != self.parent_pid:
+            return False
+        self.server_pid = pid
+        self.main_tid = tid
+        self.hello_ok = True
+        self.hello_at = now
+        self.lease_at = None
+        return True
+
+    # --- the line dispatch ---------------------------------------------------------------------------------------------
+
+    def handle_line(self, line):
+        """Handles one line from the server. Returns (status, replies): status is 'hello', 'bad_hello', 'ok', 'malformed'
+        or 'unhandled', and replies are the lines to send back, in order.
+        """
+        with self._lock:
+            now = self._clock()
+            parsed = parse_hl1(line)
+            if parsed is None:
+                self._malformed(line)
+                return "malformed", []
+            verb, fields = parsed
+            if not self.hello_ok:
+                if verb == "HELLO" and self._accept_hello(fields, now):
+                    log.info("HELLO accepted: server pid %s, main thread %s", self.server_pid, self.main_tid)
+                    return "hello", []
+                self.counts["bad_hello"] += 1
+                log.warning("first line refused: not a valid HELLO")
+                return "bad_hello", []
+            if verb == "LEASE":
+                self._on_lease(fields, now)
+                return "ok", []
+            if verb == "STOPPED":
+                return self._on_stopped(fields)
+            if verb == "BYE":
+                self.bye = True
+                log.info("BYE received")
+                return "ok", []
+            if verb in ("REQ", "CFG", "TOK"):
+                return self._refuse_not_wired(verb, fields)
+            if verb == "HELLO":
+                self.counts["extra_hello"] += 1
+                return "unhandled", []
+            self.counts["unhandled"] += 1
+            return "unhandled", []
+
+    def _malformed(self, line):
+        self.counts["malformed"] += 1
+        if self.malformed_logged < 10:
+            self.malformed_logged += 1
+            shown = repr(line)[:80] if isinstance(line, str) else "<not text>"
+            log.warning("malformed HL1 line dropped: %s", shown)
+
+    def _on_lease(self, fields, now):
+        tid = _digits(fields.get("tid"))
+        n = _digits(fields.get("n"))
+        stopgen = _digits(fields.get("stopgen"))
+        armgen = _digits(fields.get("armgen"))
+        resetwin = fields.get("resetwin")
+        if None in (tid, n, stopgen, armgen) or resetwin not in ("0", "1"):
+            self.counts["bad_lease"] += 1
+            return
+        if tid != self.main_tid:
+            # Section 7.1, condition 1: only the main thread renews the lease. A lease from another thread is not one.
+            self.counts["bad_lease_tid"] += 1
+            return
+        self.lease_at = now
+        self.lease_n = n
+        self.stopgen_lease = stopgen
+        self.armgen_lease = armgen
+        self.counts["lease"] += 1
+        self._track_window(resetwin == "1", now)
+
+    def _track_window(self, requested, now):
+        """The Reset window cap (section 2.5). A run of resetwin=1 leases opens the window at its first lease; the window is
+        honoured for RESET_WINDOW_CAP_S, and then it stays closed until a resetwin=0 lease has been seen.
+        """
+        if not requested:
+            if self.window_open_since is not None:
+                log.info("Reset window closed by the server")
+            self.window_open_since = None
+            self.window_spent = False
+            return
+        if self.window_spent or self.window_open_since is not None:
+            return
+        self.window_open_since = now
+        log.info("Reset window opened")
+
+    def reset_window_open(self, now=None):
+        with self._lock:
+            now = self._clock() if now is None else now
+            if self.window_open_since is None:
+                return False
+            if now - self.window_open_since >= RESET_WINDOW_CAP_S:
+                self.window_open_since = None
+                self.window_spent = True
+                self.counts["reset_window_capped"] += 1
+                log.info("Reset window capped at %d s; resetwin=1 is ignored until a resetwin=0 lease", int(RESET_WINDOW_CAP_S))
+                return False
+            return True
+
+    def _on_stopped(self, fields):
+        gen = _digits(fields.get("gen"))
+        epoch = _digits(fields.get("epoch_seen"))
+        if gen is None or epoch is None:
+            self._malformed("STOPPED")
+            return "malformed", []
+        self.server_epoch_seen = epoch
+        self.counts["stopped_line"] += 1
+        self.generation.bump("hl1")
+        return "ok", []
+
+    def _refuse_not_wired(self, verb, fields):
+        ident = _digits(fields.get("id"))
+        if ident is None:
+            self._malformed(verb)
+            return "malformed", []
+        self.counts["refused_not_wired"] += 1
+        if verb == "REQ":
+            return "ok", ["SUBMITTED id=%d" % ident, "RES id=%d st=REFUSED why=not_wired" % ident]
+        if verb == "CFG":
+            return "ok", ["RES id=%d st=REFUSED why=not_wired" % ident]
+        return "ok", ["DENY id=%d why=not_wired" % ident]
+
+    # --- the nudge, the STOP_EPOCH and the beat conditions ----------------------------------------------------------
+
+    def on_nudge(self, data):
+        """One datagram on the nudge port. `STOPPED src=<door|main> fire=<n>` moves the generation. Anything else is dropped."""
+        try:
+            text = data.decode("ascii")
+        except (UnicodeDecodeError, AttributeError):
+            self.counts["nudge_bad"] += 1
+            return False
+        parsed = parse_hl1(text)
+        if parsed is None or parsed[0] != "STOPPED":
+            self.counts["nudge_bad"] += 1
+            return False
+        fields = parsed[1]
+        src = fields.get("src")
+        if src not in ("door", "main") or _digits(fields.get("fire")) is None:
+            self.counts["nudge_bad"] += 1
+            return False
+        self.counts["nudge"] += 1
+        self.generation.bump("nudge")
+        return True
+
+    def observe_stop_epoch(self, epoch):
+        """Called by step S8 with each STOP_EPOCH it reads. A change after the first reading moves the generation, and the
+        first reading only sets the baseline. Returns True when it moved the generation.
+        """
+        with self._lock:
+            previous = self.last_epoch
+            self.last_epoch = epoch
+        if previous is None or previous == epoch:
+            return False
+        self.counts["epoch_advance"] += 1
+        self.generation.bump("epoch")
+        return True
+
+    def lease_fresh(self, now=None):
+        with self._lock:
+            now = self._clock() if now is None else now
+            return self.lease_at is not None and (now - self.lease_at) < LEASE_TIMEOUT_S
+
+    def beat_conditions(self, now=None):
+        """The conditions of section 7.1 that hold the heartbeat. Returns the names of those that fail; an empty list means
+        the beat would be permitted. This step computes them and never beats: there is no link to beat on.
+        """
+        with self._lock:
+            now = self._clock() if now is None else now
+            failing = []
+            if self.mode == "plc-t13":
+                failing.append("plc_t13_no_beat")
+            if not self.lease_fresh(now):
+                failing.append("lease_stale")
+            if self.parent_dead:
+                failing.append("parent_gone")
+            if not self.link_up:
+                failing.append("no_link")
+            window = self.reset_window_open(now)
+            if not (self.armed or window):
+                failing.append("disarmed")
+            if not window and self.stopgen_lease != self.armgen_lease:
+                failing.append("stop_since_arm")
+            return failing
+
+    def orphan_reason(self, now=None):
+        """The orphan rules of section 7.3: no HELLO within HELLO_DEADLINE_S of start, or no lease for ORPHAN_LEASE_S while
+        not armed. Returns the exit code to use, or None.
+        """
+        with self._lock:
+            now = self._clock() if now is None else now
+            if not self.hello_ok:
+                return EXIT_NO_HELLO if now - self.started_at >= HELLO_DEADLINE_S else None
+            if not self.armed:
+                since = self.lease_at if self.lease_at is not None else self.hello_at
+                if now - since >= ORPHAN_LEASE_S:
+                    return EXIT_NO_LEASE
+            return None
+
+    # --- the events that end the process ----------------------------------------------------------------------------
+
+    def note_parent_dead(self):
+        with self._lock:
+            if not self.parent_dead:
+                self.parent_dead = True
+                log.warning("parent process %d is gone (armed=%s)", self.parent_pid, self.armed)
+
+    def note_link_lost(self, why):
+        with self._lock:
+            if self.link_lost is None:
+                self.link_lost = why
+                log.warning("HL1 lost: %s", why)
+
+    def summary(self):
+        with self._lock:
+            parts = ["%s=%d" % (k, v) for k, v in sorted(self.counts.items())]
+            bumps = ["%s=%d" % (k, v) for k, v in sorted(self.generation.bumps.items())]
+            return "counts %s stop_gen=%d bumps %s" % (" ".join(parts) or "none", self.generation.value,
+                                                     " ".join(bumps) or "none")
+
+
+def load_plc_link(path=PLC_LINK_PATH):
+    """Loads head-plc/host/plc_link.py by its explicit path. The module is registered in sys.modules before it runs, because
+    dataclasses with `from __future__ import annotations` need the module there (docs/HEAD-BACKEND.md section 2.2).
+    """
+    spec = importlib.util.spec_from_file_location("plc_link", path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load %s" % path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["plc_link"] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop("plc_link", None)
+        raise
+    return module
+
+
+def setup_log(log_dir):
+    """The log file, size-capped and rotated. Returns its path."""
+    os.makedirs(log_dir, exist_ok=True)
+    path = os.path.join(log_dir, LOG_NAME)
+    handler = logging.handlers.RotatingFileHandler(path, maxBytes=256 * 1024, backupCount=3, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    log.propagate = False
+    return path
+
+
+class _LogStream:
+    """Stands in for sys.stdout and sys.stderr after READY. Writes go to the log, through its rotation."""
+
+    def write(self, text):
+        for piece in str(text).splitlines():
+            if piece.strip():
+                log.info("stdio: %s", piece)
+        return len(text)
+
+    def flush(self):
+        return None
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(prog="head_link_service.py", add_help=True)
+    parser.add_argument("--parent-pid", type=int, required=True)
+    parser.add_argument("--host", required=True)
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--mode", required=True, choices=MODES)
+    parser.add_argument("--log-dir", default=DEFAULT_LOG_DIR)
+    args = parser.parse_args(argv)
+    problem = check_endpoint(args.host, args.port, args.mode)
+    if problem:
+        parser.error(problem)
+    return args
+
+
+def check_endpoint(host, port, mode):
+    """The problem with the PLC endpoint, as text, or None. Under plc-sim the host must be loopback."""
+    try:
+        address = ipaddress.IPv4Address(host)
+    except ValueError:
+        return "--host must be an IPv4 literal"
+    if not (1 <= port <= 65535):
+        return "--port must be 1 to 65535"
+    if mode == "plc-sim" and not address.is_loopback:
+        return "under plc-sim the host must be a loopback address"
+    return None
+
+
+def serve(sc, tcp_listen, udp, stdin_eof):
+    """The main loop. Returns the exit code. Runs on the main thread, which reads the HL1 connection and the nudge port."""
+    conn = None
+    buf = b""
+    writer = None
+    next_parent_poll = 0.0
+    while True:
+        readable = [udp, tcp_listen] if conn is None else [udp, conn]
+        ready, _, _ = select.select(readable, [], [], 0.1)
+        for sock in ready:
+            if sock is udp:
+                try:
+                    data = udp.recv(512)
+                except OSError:
+                    data = b""
+                if data:
+                    sc.on_nudge(data)
+            elif sock is tcp_listen:
+                if conn is not None:
+                    extra, _ = tcp_listen.accept()
+                    extra.close()
+                    sc.counts["extra_connection"] += 1
+                    continue
+                conn, _ = tcp_listen.accept()
+                conn.settimeout(SEND_TIMEOUT_S)
+                buf = b""
+                outbox = Outbox()
+                with sc._lock:
+                    sc.outbox = outbox
+                writer = Writer(conn, outbox, sc.note_link_lost)
+                writer.start()
+            else:
+                try:
+                    chunk = conn.recv(4096)
+                except OSError as exc:
+                    chunk = b""
+                    sc.note_link_lost("recv failed: %s" % exc)
+                if not chunk:
+                    sc.note_link_lost("the server closed the connection")
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    if len(raw) > MAX_LINE + 1:
+                        sc.counts["malformed"] += 1
+                        continue
+                    try:
+                        line = raw.decode("ascii")
+                    except UnicodeDecodeError:
+                        line = None
+                    status, replies = sc.handle_line(line if line is not None else "")
+                    for reply in replies:
+                        if not sc.outbox.put_ordered(reply):
+                            sc.note_link_lost("the reply queue is full")
+                    if status == "bad_hello":
+                        _close(conn, writer, sc)
+                        conn = None
+                        writer = None
+                        break
+        now = sc._clock()
+        if sc.link_lost is not None:
+            _close(conn, writer, sc)
+            return EXIT_HL1_LOST
+        if now >= next_parent_poll:
+            next_parent_poll = now + PARENT_POLL_S
+            if not parent_alive(sc.parent_pid):
+                sc.note_parent_dead()
+        if sc.parent_dead or stdin_eof.is_set():
+            sc.note_parent_dead()
+            _close(conn, writer, sc)
+            return EXIT_PARENT_GONE
+        reason = sc.orphan_reason(now)
+        if reason is not None:
+            log.warning("orphan: exiting (%s)", "no HELLO" if reason == EXIT_NO_HELLO else "no lease while not armed")
+            _close(conn, writer, sc)
+            return reason
+        if sc.bye:
+            _flush_and_close(conn, writer, sc)
+            return EXIT_BYE
+
+
+def _close(conn, writer, sc):
+    if sc.outbox is not None:
+        sc.outbox.close()
+    if conn is not None:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def _flush_and_close(conn, writer, sc):
+    if sc.outbox is not None:
+        sc.outbox.close()
+    if writer is not None:
+        writer.join(BYE_FLUSH_S)
+    if conn is not None:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def _stdin_lines(fd):
+    """The lines of file descriptor `fd`, read with os.read. The buffered sys.stdin is not used: a daemon thread blocked in
+    its readline holds that object's lock, and the interpreter then aborts at shutdown ("could not acquire lock ... at
+    interpreter shutdown"). os.read holds no such lock.
+    """
+    buf = b""
+    while True:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            chunk = b""
+        if not chunk:
+            if buf:
+                yield buf
+            return
+        buf += chunk
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            yield line
+
+
+def _stdin_reader(sc, fd, stdin_eof):
+    """Reads the token, the first line on stdin. Then it waits: EOF on stdin means the parent is gone (section 2.2)."""
+    lines = _stdin_lines(fd)
+    first = next(lines, b"")
+    text = first.decode("ascii", "replace").strip()
+    if not sc.set_token(text):
+        log.warning("stdin did not carry a 128-bit token")
+    for _ in lines:
+        pass
+    stdin_eof.set()
+
+
+def main(argv=None):
+    started = time.monotonic()
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    try:
+        log_path = setup_log(args.log_dir)
+    except OSError as exc:
+        sys.stderr.write("head_link_service: cannot open the log: %s\n" % exc)
+        return EXIT_BIND
+    log.info("start: mode %s, parent pid %d, root %s", args.mode, args.parent_pid, ROOT)
+    try:
+        load_plc_link()
+        log.info("plc_link loaded from %s", PLC_LINK_PATH)
+    except Exception as exc:  # the server treats any failure here as a failed start
+        log.error("plc_link did not load: %s", exc)
+        sys.stderr.write("head_link_service: plc_link did not load: %s\n" % exc)
+        return EXIT_NO_PLC_LINK
+    sc = Sidecar(args.mode, args.parent_pid, clock=time.monotonic)
+    sc.started_at = started
+    try:
+        tcp_listen = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp_listen.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+        tcp_listen.bind(("127.0.0.1", 0))
+        tcp_listen.listen(1)
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.bind(("127.0.0.1", 0))
+        if hasattr(udp, "ioctl") and hasattr(socket, "SIO_UDP_CONNRESET"):
+            try:
+                udp.ioctl(socket.SIO_UDP_CONNRESET, False)
+            except OSError:
+                pass
+    except OSError as exc:
+        log.error("cannot bind 127.0.0.1: %s", exc)
+        sys.stderr.write("head_link_service: cannot bind 127.0.0.1: %s\n" % exc)
+        return EXIT_BIND
+    tcp_port = tcp_listen.getsockname()[1]
+    udp_port = udp.getsockname()[1]
+    ready = "HL1 READY port=%d nudge=%d\n" % (tcp_port, udp_port)
+    os.write(1, ready.encode("ascii"))
+    # After READY, fd 1 is pointed at the null device. That closes the pipe the server reads, so no later write can fill it.
+    # stdout and stderr then go to the log (section 2.2).
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, 1)
+    os.close(devnull)
+    stream = _LogStream()
+    sys.stdout = stream
+    sys.stderr = stream
+    sys.__stdout__ = stream
+    sys.__stderr__ = stream
+    log.info("HL1 READY port=%d nudge=%d (log %s)", tcp_port, udp_port, log_path)
+
+    stdin_eof = threading.Event()
+    try:
+        stdin_fd = sys.__stdin__.fileno()
+    except (AttributeError, ValueError, OSError):
+        stdin_fd = None
+    if stdin_fd is None:
+        stdin_eof.set()
+    else:
+        threading.Thread(target=_stdin_reader, args=(sc, stdin_fd, stdin_eof),
+                         name="stdin-token", daemon=True).start()
+    code = serve(sc, tcp_listen, udp, stdin_eof)
+    log.info("exit %d: %s", code, sc.summary())
+    for sock in (tcp_listen, udp):
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

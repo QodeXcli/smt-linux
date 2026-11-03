@@ -2883,6 +2883,10 @@ Step S9c of `docs/HEAD-BACKEND.md` writes the DONE, REFUSED and EXPIRED rows of 
 
 Step S9d of `docs/HEAD-BACKEND.md` closes three items that the S9c addendum records. A `RES ... st=DONE` line from the sidecar now queues a `head.plc_ticket` DONE row on its state change, and its outcome says the host did not check the DONE rule (`done: the sidecar reported DONE ...`). A `RES ... st=LOST` line now queues a LOST row, with the sidecar's `why` and the outcome `lost: <the sidecar's outcome>`; the sidecar sends it for a command that may have been written, so the row says the outcome is unknown. A REFUSED or EXPIRED that follows a DONE moves the ticket to that state and queues one further row, with outcome `refused_after_done: <why>` or `expired_after_done: ...`. That further row is the one exception to one row per ticket, and the design did not state it until this step. The kind's rule is unchanged: DONE, REFUSED, EXPIRED and LOST. DROPPED is not written. A LOST or a DROPPED that follows a DONE writes no row, and which end wins for a REFUSED or EXPIRED after a DONE is for the owner to decide. The titles stay English until step S13. `CLASSIFIER_VERSION` stays 21, because no refusal text and no cause is added. Entry: `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S9d).
 
+### Where the head-backend design was silent (step S10)
+
+Step S10 of `docs/HEAD-BACKEND.md` adds the gantry token (section 5.1) and the sidecar's arbiter (section 5.3). It writes no `head.plc_ticket` row and no new journal kind. A GRANT, a DENY and a REL are answered on the link and write nothing, and a Z move refused at receipt is reported as a `token` refusal on the route or the cycle, with the existing `gantry_token` text. The design gives no journal row for a token refusal, so this step adds none. The departures of the step are in `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S10).
+
 ## Not yet run on the machine PC
 
 Everything above is tested on Linux. These Windows behaviours are not, and need a run on the

@@ -176,7 +176,11 @@ SEARCH_DATA_CHARS = 4000             # how much of an event's data its search te
 # safe_state causes (stop); head_backend_refused is a refusal (warning), for the text Get-HeadArmRefusal makes. The 19 is the one
 # docs/HEAD-BACKEND.md sections 8.1 and 8.4 reserve for the head backend's refusal rules; step S12 of its section 10 is then 20. A row
 # stored under 18 is re-classified at its next start (safe_state and refusal are in RECLASSIFIED_KINDS).
-CLASSIFIER_VERSION = 19              # bump when a rule below changes: old rows are re-classified
+# Head-backend step S8b (CLASSIFIER_VERSION 20): three causes that the head PLC link raises (head_plc_link_lost, head_plc_watchdog and
+# head_plc_fault, all safe_state at stop), their rules for a row written without data.cause, and the texts of the two generic S8 safe-state
+# lines. The 20 is not the 19 of step S3b, which took it; step S12's bump becomes 21 (docs/HEAD-BACKEND.md section 10). The kinds
+# head.plc_link and head.plc_fault are registered with no writer yet. Their titles are English until step S13, as the causes' are.
+CLASSIFIER_VERSION = 20              # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -332,6 +336,9 @@ EVENT_KINDS = [
     # Production-cycle plan step 13: a measurement of how the head board answers a Z move (GET /api/head/z-timing). It
     # changes no model value: the timing model stays as it was.
     ("head.z_timing", "homing", "info", "اندازه‌گیری زمان Z روی برد هد (مدل زمان تغییری نکرد)"),
+    # Head-backend step S8b: registered with no writer yet (docs/HEAD-BACKEND.md section 8.4). English titles until step S13.
+    ("head.plc_link", "homing", "warning", "Head PLC link changed (English until step S13)"),
+    ("head.plc_fault", "homing", "warning", "Head PLC reported a fault or a watchdog trip while armed (English until step S13)"),
     # the ZMC and its link
     ("zmc.connected", "zmc", "info", "به کنترلر ZMC وصل شد"),
     ("zmc.connect_failed", "zmc", "warning", "اتصال به کنترلر ZMC برقرار نشد"),
@@ -455,6 +462,11 @@ CAUSES = [
     # server latched refused. Both enter the safe state (docs/HEAD-BACKEND.md sections 1.4 and 1.5). Named in data.cause by headplc.ps1.
     ("head_backend_evidence", "safe_state", "stop", "ماشین دیده شد، در حالتی که نباید دیده شود؛ پشتیبان هد رد شد"),
     ("head_backend_t13_expired", "safe_state", "stop", "پنجرهٔ آزمون T13 تمام شد؛ پشتیبان هد رد شد"),
+    # Head-backend step S8b (CLASSIFIER_VERSION 20): the three head-PLC causes, named in data.cause by Enter-HeadPlcSafeState (webui-server.ps1).
+    # English titles until step S13. They are safe_state at stop: the head PLC's link, watchdog or fault ends a run while the machine is armed.
+    ("head_plc_link_lost", "safe_state", "stop", "Head PLC link lost while armed (English until step S13)"),
+    ("head_plc_watchdog", "safe_state", "stop", "Head PLC watchdog tripped, or the PLC latched a stop, while armed (English until step S13)"),
+    ("head_plc_fault", "safe_state", "stop", "Head PLC reported a fault or a boot change while armed (English until step S13)"),
     ("other", "safe_state", "stop", "حالت امن با علت دسته‌بندی‌نشده"),
     # refused commands, in the groups of the server map
     ("arm_gate", "refusal", "notice", "دستگاه ARM نیست"),
@@ -613,6 +625,11 @@ SAFE_STATE_RULES = [
     # Head-backend step S3b (CLASSIFIER_VERSION 19): the reason texts headplc.ps1 gives the two latches, for a row written without data.cause.
     ("head_backend_evidence", r"^machine evidence under plc-(sim|bench):"),
     ("head_backend_t13_expired", r"^the T13 window has ended"),
+    # Head-backend step S8b (CLASSIFIER_VERSION 20): the texts Get-HeadPlcSafeStateText gives, for a row written without data.cause. The
+    # generic text is the one a cause the link does not name would get; the link names only the three causes (Get-HeadPlcStepCause).
+    ("head_plc_link_lost", r"^Stopped: the head PLC link was lost while the machine was armed"),
+    ("head_plc_watchdog", r"^Stopped: the head PLC watchdog tripped while the machine was armed"),
+    ("head_plc_fault", r"^Stopped: the head PLC reported a (fault|problem) while the machine was armed"),
 ]
 SAFE_STATE_FALLBACK = "other"
 # The safe-state causes a server may name itself in data.cause (production-cycle plan step 5:

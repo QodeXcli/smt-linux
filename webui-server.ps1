@@ -2929,10 +2929,7 @@ function Wait-AxesIdle([int]$timeoutMs) {
             $hpCause = ''
             if ($null -ne ${function:Step-HeadPlcLink}) { try { $hpCause = [string](Step-HeadPlcLink ([bool]$machineState.armed)) } catch { $hpCause = '' } }
             if ($hpCause -ne '') {
-                $script:stopServedCause = $hpCause
-                $hpText = ''
-                if ($null -ne ${function:Get-HeadPlcSafeStateText}) { try { $hpText = [string](Get-HeadPlcSafeStateText $hpCause) } catch { $hpText = '' } }
-                Enter-SafeState $hpText $hpCause
+                Enter-HeadPlcSafeState $hpCause
                 return $false
             }
         }
@@ -8198,10 +8195,7 @@ function Test-StopRequested {
         $hpCause = ''
         if ($null -ne ${function:Step-HeadPlcLink}) { try { $hpCause = [string](Step-HeadPlcLink ([bool]$machineState.armed)) } catch { $hpCause = '' } }
         if ($hpCause -ne '') {
-            $script:stopServedCause = $hpCause
-            $hpText = ''
-            if ($null -ne ${function:Get-HeadPlcSafeStateText}) { try { $hpText = [string](Get-HeadPlcSafeStateText $hpCause) } catch { $hpText = '' } }
-            Enter-SafeState $hpText $hpCause
+            Enter-HeadPlcSafeState $hpCause
             return $true
         }
     }
@@ -9145,12 +9139,7 @@ function Update-HeadPlcLink {
         try { $cause = [string](Step-HeadPlcLink ([bool]$machineState.armed)) } catch { $cause = '' }
     }
     if (($cause -ne '') -and [bool]$machineState.armed) {
-        $script:stopServedCause = $cause
-        $reason = ''
-        if ($null -ne ${function:Get-HeadPlcSafeStateText}) {
-            try { $reason = [string](Get-HeadPlcSafeStateText $cause) } catch { $reason = '' }
-        }
-        Enter-SafeState $reason $cause
+        Enter-HeadPlcSafeState $cause
     }
 }
 
@@ -9313,6 +9302,23 @@ function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '
 # stated above. Its console lines are Invoke-Stop's, and go where they went.
 function Enter-SafeState([string]$reason, [string]$cause = 'other') {
     Invoke-Stop $reason $cause
+}
+
+# The safe state for a head-PLC cause (docs/HEAD-BACKEND.md sections 2.4 and 2.8; step S8b). It records the cause in data.cause and the text
+# Get-HeadPlcSafeStateText gives. The cause names are written out here, each as a quoted constant, so that every Enter-SafeState names its
+# cause as a constant (production-cycle plan step 5). Get-HeadPlcStepCause returns only the three names; a cause it did not name would be
+# recorded as head_plc_fault. Not a safety function: the link is a host-side judgement on the PLC's reports, the PLC does not see the lease,
+# and the standing residuals hold (the E-stop is single-channel and needs a person; there is no external device monitoring and no guard
+# interlock; racking, Y1 against Y2, is undetected).
+function Enter-HeadPlcSafeState([string]$cause) {
+    $script:stopServedCause = $cause
+    $text = ''
+    if ($null -ne ${function:Get-HeadPlcSafeStateText}) {
+        try { $text = [string](Get-HeadPlcSafeStateText $cause) } catch { $text = '' }
+    }
+    if ($cause -ceq 'head_plc_link_lost') { Enter-SafeState $text "head_plc_link_lost"; return }
+    if ($cause -ceq 'head_plc_watchdog') { Enter-SafeState $text "head_plc_watchdog"; return }
+    Enter-SafeState $text "head_plc_fault"
 }
 
 # ---- The second stop door: the listener's runspace and the main thread's side (production-cycle plan step 10) ----
@@ -10280,7 +10286,9 @@ function Invoke-MachineTick {
         try { Set-StopDoorStatus } catch { Write-TickFault $_ "stop_door_status" }
         # Step S6 (docs/HEAD-BACKEND.md section 6.2): the head PLC's verdict of the latest stop, once it is final, moves that stop's head leg, and
         # the tick writes one more stop.legs row with the legs as they now stand. Under plc-sim and plc-bench only. It sends nothing and waits for
-        # nothing. Not a safety function: ACKNOWLEDGED shows that the PLC latched the stop, not that an axis stopped.
+        # nothing. Not a safety function: ACKNOWLEDGED shows that the PLC latched the stop, not that an axis stopped. Step S8b: an ACKNOWLEDGED
+        # verdict is answered once with STOPACK (Send-HeadPlcStopAck, in headplc.ps1). The sidecar's parent-death STOP_REQ is pending decision 16,
+        # not decided here, and is not sent from this tick.
         if (($null -ne ${function:Update-HeadPlcStopVerdict}) -and (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench'))) {
             try {
                 $changedLegs = Update-HeadPlcStopVerdict

@@ -1497,6 +1497,8 @@ function Update-HeadPlcStopVerdict {
     if ($verdict -ceq 'NOT SENT') { $st = 'NOT SENT' }
     $legs.head.st = $st
     $legs.head.why = [string]$last.Detail
+    # Step S8b: an ACKNOWLEDGED verdict is answered once, with STOPACK (docs/HEAD-BACKEND.md section 2.3). The verdict is taken once, above.
+    if ($st -ceq 'ACKNOWLEDGED') { try { [void](Send-HeadPlcStopAck $seq) } catch { } }
     $acked = 0
     if ([string]$legs.zmc.st -ceq 'ACKNOWLEDGED') { $acked = $acked + 1 }
     if ($st -ceq 'ACKNOWLEDGED') { $acked = $acked + 1 }
@@ -1653,6 +1655,23 @@ function Send-HeadLinkStopped {
     if ($null -eq $hl) { return 'no_link' }
     $hl.stopGen = [long]$hl.stopGen + 1
     $r = Send-HeadLinkLine $hl.sock (Get-HeadLinkStoppedLine ([long]$hl.stopGen) 0)
+    if (($r -ne 'sent') -and ($r -ne 'no_link')) { $hl.lost = $true }
+    return $r
+}
+
+# The STOPACK line for one fire that the head PLC acknowledged (docs/HEAD-BACKEND.md section 2.3; step S8b). It carries the STOP_EPOCH of the newest
+# fresh ST, because the C# outcome carries no epoch (departure 1 of docs/SAFETY-RESIDUALS.md, step S8b). With no fresh ST, or no epoch, nothing is
+# sent, and the sidecar's resolve refuses, which is the safe direction. One non-blocking HL1 line; a failed send is HL1 loss. Sending it stops
+# nothing and moves no generation. This line is not the sidecar's parent-death STOP_REQ, which is pending decision 16 and is not decided here.
+# An ACKNOWLEDGED verdict does not show that an axis stopped (residual 11 of docs/HEAD-BACKEND.md). Not a safety function.
+function Send-HeadPlcStopAck([int]$fire) {
+    $hl = $script:headLink
+    if (($null -eq $hl) -or ($null -eq $hl.sock)) { return 'no_link' }
+    if (($null -eq $hl.st) -or (Test-HeadPlcStStale $hl ([double](Get-MonoMs)))) { return 'no_fresh_status' }
+    $epoch = Get-HeadPlcNumField $hl.st.fields 'epoch'
+    if ($epoch -lt 0) { return 'no_epoch' }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $r = Send-HeadLinkLine $hl.sock ('STOPACK fire=' + $fire.ToString($inv) + ' epoch=' + $epoch.ToString($inv))
     if (($r -ne 'sent') -and ($r -ne 'no_link')) { $hl.lost = $true }
     return $r
 }

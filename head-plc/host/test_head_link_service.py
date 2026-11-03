@@ -10,7 +10,9 @@ sockets and the stdlib only. They say nothing about a PLC, a board, or the machi
 Run from the repository root:  python3 -I -m unittest discover -s head-plc/host -p 'test_head_*.py' -v
 scripts/test_head_plc_python.ps1 runs that command and fails on a skipped test and on zero tests. No test here is skipped.
 """
+import copy
 import hmac
+import importlib
 import importlib.util
 import logging
 import os
@@ -20,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -238,10 +241,11 @@ class BeatConditionTests(unittest.TestCase):
                 self.assertIn("no_link", sc.beat_conditions())
 
     def test_the_beat_would_be_permitted_once_a_link_is_up(self):
-        # Step S8 sets link_up. This pins the rule for that step: every condition holds, so nothing is left failing.
+        # Step S8b: the link worker sets link_up, and it notes each pass (loop_stale). Every condition holds, so nothing is left failing.
         sc, clock = make_sidecar(mode="plc-bench")
         sc.link_up = True
         sc.armed = True
+        sc.note_loop(clock.now)
         sc.handle_line(lease(stopgen=3, armgen=3))
         self.assertEqual(sc.beat_conditions(), [])
 
@@ -258,6 +262,7 @@ class BeatConditionTests(unittest.TestCase):
         sc.armed = True
         sc.handle_line(lease(stopgen=8, armgen=7))
         self.assertIn("stop_since_arm", sc.beat_conditions())
+        sc.note_loop(clock.now)
         sc.handle_line(lease(stopgen=8, armgen=7, resetwin=1))
         self.assertEqual(sc.beat_conditions(), [])
 
@@ -614,18 +619,47 @@ class SidecarProcessTests(unittest.TestCase):
         good.close()
 
     def test_the_not_wired_replies_and_a_bye_that_exits_zero(self):
+        # Step S8b: TOK is still not wired. CFG is handled now; with no PLC behind the sidecar, a good CFG is refused as write_failed.
         proc = self.start()
         port, _ = self.ready(proc)
         sock = self.connect(port)
         sock.sendall(("HELLO token=%s pid=%d main_tid=7\n" % (TOKEN, os.getpid())).encode("ascii"))
         sock.sendall(b"TOK id=3 want=G\nCFG id=4 wdog=500 vpol=0 zlo=-4200 zspd=1000 zacc=20000 rspd=1000 racc=20000\n")
         self.assertEqual(self.read_lines(sock, 2), ["DENY id=3 why=not_wired",
-                                                     "RES id=4 st=REFUSED why=not_wired"])
+                                                     "RES id=4 st=REFUSED why=write_failed"])
         sock.sendall(b"BYE\n")
         self.assertEqual(self.wait_exit(proc, 5.0), hl.EXIT_BYE)
         sock.close()
         self.assertIn("exit 0:", self.log_text())
-        self.assertIn("refused_not_wired=2", self.log_text())
+        self.assertIn("refused_not_wired=1", self.log_text())
+
+    def test_with_a_plc_behind_it_the_sidecar_says_link_up_sends_st_and_byes_cleanly(self):
+        # Step S8b, end to end: the sidecar's main() builds the HeadLink, the link worker connects #1 and #2 to a mock PLC on loopback,
+        # and BYE sends DISARM through the queued writer before the exit.
+        M = importlib.import_module("mock_plc")
+        plc = M.MockPlc(clock=M.RealClock(), scan_ms=2)
+        self.addCleanup(plc.close)
+        port_plc = plc.serve()
+        proc = self.start(port=port_plc)
+        port, _ = self.ready(proc)
+        sock = self.connect(port)
+        sock.sendall(("HELLO token=%s pid=%d main_tid=7\n" % (TOKEN, os.getpid())).encode("ascii"))
+        lines = []
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and not any(x.startswith("ST ") for x in lines):
+            lines += self.read_lines(sock, 1)
+        self.assertIn("LINK st=up", lines)
+        st = [x for x in lines if x.startswith("ST ")]
+        self.assertTrue(st, lines)
+        verb, fields = hl.parse_hl1(st[0])
+        self.assertEqual(verb, "ST")
+        self.assertEqual(fields["link"], "up")
+        self.assertIn(fields["state"], ("IDLE", "ARMED", "STOP_LATCHED", "WDOG_TRIPPED", "FAULT"))
+        sock.sendall(b"BYE\n")
+        self.assertEqual(self.wait_exit(proc, 8.0), hl.EXIT_BYE)
+        sock.close()
+        self.assertIn("BYE: DISARM", self.log_text())
+        self.assertIn("exit 0:", self.log_text())
 
     def test_leases_the_nudge_and_the_hl1_stopped_line_move_the_generation(self):
         proc = self.start()
@@ -695,6 +729,370 @@ class SidecarProcessTests(unittest.TestCase):
         self.ready(proc)
         proc.stdin.close()
         self.assertEqual(self.wait_exit(proc, 5.0), hl.EXIT_PARENT_GONE)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Step S8b: the sidecar's two PLC connections. The PLC is the mock on loopback, with the real clock; the sidecar's clock is
+# the real one too, so the leases here are real. Nothing leaves loopback, and nothing is written to a PLC but the mock.
+# ---------------------------------------------------------------------------------------------------------------------
+PLC_HOST = "127.0.0.1"
+
+
+class _RefusedChannel:
+    """What a dead PLC gives: every connection is refused."""
+    def connect(self, timeout_s):
+        raise ConnectionRefusedError("test: the PLC refuses the connection")
+
+    def close(self):
+        pass
+
+
+class _Switch:
+    """A channel factory that can be made to refuse connections, so that the link can be taken down and brought back."""
+    def __init__(self, real):
+        self.real = real
+        self.down = False
+
+    def __call__(self):
+        return _RefusedChannel() if self.down else self.real()
+
+
+def make_link(plc_mod, port, sc):
+    """A HeadLink to 127.0.0.1:port, built as build_head_link builds it, but with switchable channels. Nothing is connected yet."""
+    HeadLink = hl.head_link_class(plc_mod)
+    sw_main = _Switch(lambda: plc_mod.SocketChannel(PLC_HOST, port))
+    sw_hb = _Switch(lambda: plc_mod.SocketChannel(PLC_HOST, port))
+    main = plc_mod.ModbusTcpTransport(PLC_HOST, port, unit=1, offset=0, connect_timeout=0.5, request_timeout=0.5,
+                                      channel_factory=sw_main, label="main")
+    hb = plc_mod.ModbusTcpTransport(PLC_HOST, port, unit=1, offset=0, connect_timeout=0.5, request_timeout=0.5,
+                                    channel_factory=sw_hb, label="hb")
+    link = HeadLink(main, hb, sc)
+    link.switches = (sw_main, sw_hb)
+    return link
+
+
+def drain(outbox):
+    out = []
+    while True:
+        line = outbox.get(0.0)
+        if line is None:
+            return out
+        out.append(line)
+
+
+class HeadLinkCase(unittest.TestCase):
+    """A sidecar with its token and HELLO done, an outbox in place of a server, and a mock PLC served on loopback when a test asks."""
+
+    def setUp(self):
+        self.M = importlib.import_module("mock_plc")
+        self.plc_mod = hl.load_plc_link()
+        self.sc = hl.Sidecar("plc-sim", PARENT, clock=time.monotonic)
+        self.assertTrue(self.sc.set_token(TOKEN))
+        status, _ = self.sc.handle_line("HELLO token=%s pid=%d main_tid=7" % (TOKEN, PARENT))
+        self.assertEqual(status, "hello")
+        self.sc.outbox = hl.Outbox()
+        self.plc = None
+        self.port = None
+
+    def serve_plc(self, regmap=None):
+        kw = {"clock": self.M.RealClock(), "scan_ms": 2}
+        if regmap is not None:
+            kw["regmap"] = regmap
+        self.plc = self.M.MockPlc(**kw)
+        self.addCleanup(self.plc.close)
+        self.port = self.plc.serve()
+
+    def link(self, port=None):
+        link = make_link(self.plc_mod, self.port if port is None else port, self.sc)
+        self.addCleanup(link.close)
+        return link
+
+    def lease_now(self, **kw):
+        return self.sc.handle_line(lease(**kw))
+
+
+class LinkConnectionTests(HeadLinkCase):
+    def test_open_connects_main_then_the_contract_check_then_hb(self):
+        self.serve_plc()
+        link = self.link()
+        self.assertEqual(link.open(), "")
+        self.assertTrue(link._main.is_open)
+        self.assertTrue(link._hb_tr.is_open)
+
+    def test_a_contract_mismatch_is_refused_and_hb_is_never_connected(self):
+        # The mock reports the LAYOUT_ID register's default, so the mock's copy of the map carries a different one.
+        rm = copy.deepcopy(self.plc_mod.load_regmap())
+        rm["contract"]["layout_id"] = rm["contract"]["layout_id"] ^ 0x1
+        for reg in rm["registers"]:
+            if reg["name"] == "LAYOUT_ID":
+                reg["default"] = reg["default"] ^ 0x1
+        self.serve_plc(regmap=rm)
+        link = self.link()
+        reason = link.open()
+        self.assertTrue(reason.startswith("contract:"), reason)
+        self.assertFalse(link._hb_tr.is_open)
+        self.sc.note_loop(time.monotonic())
+        self.lease_now(stopgen=0, armgen=0, resetwin=1)
+        self.assertFalse(link.beat_pass())
+        self.assertEqual(link.heartbeat.beats_ok, 0)
+
+    def test_the_first_pass_says_link_up_and_the_next_sends_st(self):
+        self.serve_plc()
+        link = self.link()
+        self.assertEqual(link.link_step(), "up")
+        self.assertEqual(drain(self.sc.outbox), ["LINK st=up"])
+        self.assertEqual(link.link_step(), "up")
+        lines = drain(self.sc.outbox)
+        self.assertEqual(len(lines), 1, lines)
+        verb, fields = hl.parse_hl1(lines[0])
+        self.assertEqual(verb, "ST")
+        for key in ("age_ms", "epoch", "boot", "fault", "fcode", "state", "cause", "link", "contract", "ack_seq", "hb_age",
+                    "wdog", "busy", "valve_cmd", "valve_state", "valve_policy"):
+            self.assertIn(key, fields)
+        self.assertEqual(fields["age_ms"], "0")
+        self.assertEqual(fields["link"], "up")
+        self.assertEqual(fields["contract"], "ok")
+        self.assertIn(fields["state"], ("IDLE", "ARMED", "STOP_LATCHED", "WDOG_TRIPPED", "FAULT"))
+        self.assertTrue(self.sc.link_up)
+
+    def test_three_missed_polls_take_the_link_down_and_say_so_then_it_comes_back(self):
+        self.serve_plc()
+        link = self.link()
+        link.link_step()
+        drain(self.sc.outbox)
+        link._main.close()
+        for sw in link.switches:
+            sw.down = True
+        misses = link.T.link_lost_after_missed_polls          # 3 in the regmap
+        for _ in range(misses - 1):
+            link.link_step()
+        self.assertEqual(link.hl_state, "up")                 # one miss short of the limit is not yet down
+        link.link_step()
+        self.assertEqual(link.hl_state, "down")
+        self.assertIn("LINK st=down", drain(self.sc.outbox))
+        self.assertFalse(self.sc.link_up)
+        self.assertIn("no_link", self.sc.beat_conditions())
+        for sw in link.switches:
+            sw.down = False
+        link._next_try = None                                 # the backoff is not what this test is about
+        self.assertEqual(link.link_step(), "up")
+        self.assertIn("LINK st=up", drain(self.sc.outbox))
+
+
+class BeatTests(HeadLinkCase):
+    def test_no_beat_before_the_link_is_up(self):
+        self.serve_plc()
+        link = self.link()
+        self.sc.note_loop(time.monotonic())
+        self.lease_now(stopgen=0, armgen=0, resetwin=1)
+        self.assertFalse(link.beat_pass())
+        self.assertEqual(link.heartbeat.beats_ok, 0)
+
+    def test_the_beat_is_written_while_the_window_is_open_and_stops_when_it_closes(self):
+        self.serve_plc()
+        link = self.link()
+        self.assertEqual(link.open(), "")
+        self.sc.set_link(True, armed=False)
+        self.sc.note_loop(time.monotonic())
+        self.lease_now(n=1, stopgen=0, armgen=0, resetwin=1)
+        self.assertTrue(link.beat_pass())
+        self.assertEqual(link.heartbeat.beats_ok, 1)
+        self.lease_now(n=2, stopgen=0, armgen=0, resetwin=0)
+        self.assertIn("disarmed", self.sc.beat_conditions())
+        self.assertFalse(link.beat_pass())
+        self.assertEqual(link.heartbeat.beats_ok, 1)
+
+    def test_a_stale_link_loop_stops_the_beat(self):
+        self.serve_plc()
+        link = self.link()
+        self.assertEqual(link.open(), "")
+        self.sc.set_link(True, armed=True)
+        self.sc.note_loop(time.monotonic() - 1.0)
+        self.lease_now(n=1, stopgen=0, armgen=0)
+        self.assertIn("loop_stale", self.sc.beat_conditions())
+        self.assertFalse(link.beat_pass())
+
+
+class StopAckTests(HeadLinkCase):
+    def test_stopack_is_kept_newest_first_and_malformed_is_dropped(self):
+        link = self.link(port=1)
+        self.assertEqual(self.sc.handle_line("STOPACK fire=5 epoch=2"), ("ok", []))
+        self.assertEqual((self.sc.stopack["fire"], self.sc.stopack["epoch"], self.sc.stopack["order"]), (5, 2, 1))
+        self.sc.handle_line("STOPACK fire=6 epoch=3")
+        self.assertEqual((self.sc.stopack["fire"], self.sc.stopack["order"]), (6, 2))
+        self.assertEqual(self.sc.handle_line("STOPACK fire=x epoch=1"), ("malformed", []))
+        self.assertEqual(self.sc.stopack["fire"], 6)
+        self.assertIsNotNone(link)
+
+    def test_send_stop_acknowledges_once_for_a_latched_status_with_the_same_epoch(self):
+        link = self.link(port=1)
+        self.sc.note_status(2, True, self.sc._clock())
+        self.sc.handle_line("STOPACK fire=5 epoch=2")
+        before = self.sc.generation.value
+        first = link.send_stop()
+        self.assertEqual(first.verdict, self.plc_mod.ACKNOWLEDGED, first.detail)
+        self.assertEqual(self.sc.generation.value, before + 1)
+        self.assertEqual(link._stop_gen, self.sc.generation.value)
+        second = link.send_stop()
+        self.assertEqual(second.verdict, self.plc_mod.NOT_SENT)
+        self.assertEqual(self.sc.generation.value, before + 2)
+
+    def test_send_stop_refuses_a_stale_epoch_an_unlatched_status_a_stale_status_and_no_stopack(self):
+        link = self.link(port=1)
+        self.assertEqual(link.send_stop().verdict, self.plc_mod.NOT_SENT)               # no STOPACK at all
+        self.sc.handle_line("STOPACK fire=5 epoch=2")
+        self.sc.note_status(3, True, self.sc._clock())
+        self.assertEqual(link.send_stop().verdict, self.plc_mod.NOT_SENT)               # epoch differs
+        self.sc.handle_line("STOPACK fire=6 epoch=3")
+        self.sc.note_status(3, False, self.sc._clock())
+        self.assertEqual(link.send_stop().verdict, self.plc_mod.NOT_SENT)               # not STOP_LATCHED
+        self.sc.note_status(3, True, self.sc._clock() - 5.0)
+        self.assertEqual(link.send_stop().verdict, self.plc_mod.NOT_SENT)               # the status is not fresh
+
+    def test_send_stop_refuses_a_stopack_that_came_before_the_unresolved_command(self):
+        link = self.link(port=1)
+        self.sc.handle_line("STOPACK fire=5 epoch=2")
+        self.sc.note_status(2, True, self.sc._clock())
+        link._unresolved_mark = self.sc.stopack_count                                  # the STOPACK was received before this
+        report = link.send_stop()
+        self.assertEqual(report.verdict, self.plc_mod.NOT_SENT)
+        self.assertIn("before the unresolved command", report.detail)
+
+
+class GenerationMirrorTests(HeadLinkCase):
+    def test_a_generation_bump_sets_the_link_stop_generation_and_drops_its_queued_jobs(self):
+        link = self.link(port=1)
+        ticket = link.queue.submit("NOP", label="queued before the stop")
+        self.assertEqual(self.sc.generation.bump("nudge"), 1)
+        self.assertEqual(link._stop_gen, 1)
+        self.assertEqual(ticket.future.result(timeout=2.0).outcome, "DROPPED")
+
+    def test_the_nudge_the_hl1_stopped_line_and_an_epoch_advance_each_move_the_mirror(self):
+        link = self.link(port=1)
+        self.assertTrue(self.sc.on_nudge(b"STOPPED src=main fire=1"))
+        self.assertEqual(self.sc.handle_line("STOPPED gen=1 epoch_seen=0"), ("ok", []))
+        self.assertFalse(self.sc.observe_stop_epoch(0))                                 # the first reading is the baseline
+        self.assertTrue(self.sc.observe_stop_epoch(1))
+        self.assertEqual(self.sc.generation.value, 3)
+        self.assertEqual(link._stop_gen, 3)
+
+
+class CfgTests(HeadLinkCase):
+    GOOD = "CFG id=7 wdog=500 vpol=0 zlo=-4200 zspd=1000 zacc=20000 rspd=1000 racc=20000"
+
+    def test_parse_cfg_takes_the_seven_words_and_refuses_the_rest(self):
+        cfg = hl.parse_cfg(hl.parse_hl1(self.GOOD)[1])
+        self.assertEqual(cfg, {"wdog_ms": 500, "valve_policy": 0, "z_limit_lo": -4200, "z_max_speed": 1000,
+                               "z_max_accel": 20000, "r_max_speed": 1000, "r_max_accel": 20000})
+        for bad in ("CFG id=7 wdog=500 vpol=0", "CFG id=7 wdog=500 vpol=2 zlo=-1 zspd=1 zacc=1 rspd=1 racc=1",
+                    "CFG id=7 wdog=0 vpol=0 zlo=-1 zspd=1 zacc=1 rspd=1 racc=1", "CFG id=7 wdog=5 vpol=0 zlo=5 zspd=1 zacc=1 rspd=1 racc=1",
+                    "CFG id=7 wdog=5 vpol=0 zlo=-1 zspd=-1 zacc=1 rspd=1 racc=1", "CFG id=7 wdog=x vpol=0 zlo=-1 zspd=1 zacc=1 rspd=1 racc=1"):
+            with self.subTest(line=bad):
+                self.assertIsNone(hl.parse_cfg(hl.parse_hl1(bad)[1]))
+
+    def test_a_cfg_missing_a_word_is_refused_as_bad_cfg(self):
+        self.assertEqual(self.sc.handle_line("CFG id=7 wdog=500 vpol=0"), ("ok", ["RES id=7 st=REFUSED why=bad_cfg"]))
+        self.assertEqual(self.sc.counts["cfg_bad"], 1)
+
+    def test_a_good_cfg_with_no_link_is_refused_as_write_failed(self):
+        self.assertEqual(self.sc.handle_line(self.GOOD), ("ok", ["RES id=7 st=REFUSED why=write_failed"]))
+
+    def test_a_good_cfg_with_the_link_down_is_refused_at_once(self):
+        self.link(port=1)
+        self.assertEqual(self.sc.handle_line(self.GOOD), ("ok", []))
+        self.assertEqual(drain(self.sc.outbox), ["RES id=7 st=REFUSED why=write_failed"])
+
+    def test_a_queued_cfg_is_dropped_by_a_stop_before_the_link_writes_it(self):
+        link = self.link(port=1)
+        link.hl_state = "up"
+        self.assertEqual(self.sc.handle_line(self.GOOD), ("ok", []))
+        self.sc.generation.bump("nudge")
+        link._run_cfg_jobs()
+        self.assertEqual(drain(self.sc.outbox), ["RES id=7 st=DROPPED why=stop"])
+
+    def test_a_cfg_written_through_the_link_is_answered_done(self):
+        self.serve_plc()
+        link = self.link()
+        self.assertEqual(link.link_step(), "up")
+        drain(self.sc.outbox)
+        self.assertEqual(self.sc.handle_line(self.GOOD), ("ok", []))
+        link.link_step()
+        self.assertIn("RES id=7 st=DONE", drain(self.sc.outbox))
+        self.assertEqual(self.sc.counts["cfg_done"], 1)
+
+
+class ParentDeathAndByeTests(HeadLinkCase):
+    def test_parent_death_writes_stop_req_once_and_only_while_the_plc_is_armed(self):
+        self.serve_plc()
+        link = self.link()
+        self.assertEqual(link.open(), "")
+        self.sc.set_link(True, armed=False)
+        self.assertEqual(link.parent_death_stop(), "not armed: nothing written")
+        self.sc.set_link(True, armed=True)
+        self.assertEqual(link.parent_death_stop(), "STOP_REQ written")
+        deadline = time.monotonic() + 3.0
+        count = 0
+        while time.monotonic() < deadline and count < 1:
+            poll = link.poll()
+            if poll.status is not None:
+                count = poll.status.stop_req_count
+            time.sleep(0.02)
+        self.assertEqual(count, 1)
+        self.assertEqual(self.sc.counts["parent_stop_req"], 1)
+
+    def test_a_failed_parent_death_write_is_reported_and_not_retried(self):
+        link = self.link(port=1)
+        self.sc.set_link(True, armed=True)
+        result = link.parent_death_stop()
+        self.assertTrue(result.startswith("failed:"), result)
+        self.assertEqual(self.sc.counts["parent_stop_req"], 0)
+
+    def test_bye_disarm_is_waited_for_at_most_the_bye_bound(self):
+        self.serve_plc()
+        link = self.link()
+        self.assertEqual(link.open(), "")
+        link.queue.start()
+        self.addCleanup(link.queue.stop)
+        started = time.monotonic()
+        result = link.bye_disarm()
+        self.assertTrue(result.startswith("DISARM"), result)
+        self.assertLess(time.monotonic() - started, hl.BYE_FLUSH_S + 1.5)
+
+    def test_bye_disarm_with_no_writer_running_is_not_confirmed_within_the_bound(self):
+        link = self.link(port=1)
+        started = time.monotonic()
+        result = link.bye_disarm()
+        self.assertEqual(result, "DISARM not confirmed: TimeoutError")
+        self.assertLess(time.monotonic() - started, hl.BYE_FLUSH_S + 1.5)
+
+
+class UnresolvedAndRestartTests(HeadLinkCase):
+    def test_unresolved_and_restart_lines_are_written_when_they_change(self):
+        self.serve_plc()
+        link = self.link()
+        link.link_step()
+        drain(self.sc.outbox)
+        link._unresolved = types.SimpleNamespace(seq=5, name="MOVE_ABS")
+        link.link_step()
+        self.assertIn("UNRESOLVED seq=5 op=MOVE_ABS id=none", drain(self.sc.outbox))
+        link._unresolved = None
+        link.link_step()
+        self.assertIn("UNRESOLVED seq=none", drain(self.sc.outbox))
+        link.restart_count += 1
+        link.link_step()
+        self.assertTrue(any(x.startswith("RESTART boot=") for x in drain(self.sc.outbox)))
+
+
+class BuildTests(HeadLinkCase):
+    def test_build_head_link_makes_two_connections_and_no_stop_door(self):
+        link = hl.build_head_link(self.plc_mod, self.sc, PLC_HOST, 1)
+        self.addCleanup(link.close)
+        self.assertIsNone(link._stop_tr)
+        self.assertIsNotNone(link._main)
+        self.assertIsNotNone(link._hb_tr)
+        self.assertIs(self.sc.link, link)
+        self.assertFalse(link.autostart_threads)
+        self.assertTrue(link.external_heartbeat)
 
 
 if __name__ == "__main__":

@@ -247,7 +247,7 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `head_backend_evidence` | `safe_state` | stop | ماشین دیده شد، در حالتی که نباید دیده شود؛ پشتیبان هد رد شد |
 | `head_backend_t13_expired` | `safe_state` | stop | پنجرهٔ آزمون T13 تمام شد؛ پشتیبان هد رد شد |
 | `head_plc_link_lost` | `safe_state` | stop | Head PLC link lost while armed (English until step S13) |
-| `head_plc_watchdog` | `safe_state` | stop | Head PLC watchdog tripped or the PLC stopped itself while armed (English until step S13) |
+| `head_plc_watchdog` | `safe_state` | stop | Head PLC watchdog tripped, or the PLC latched a stop, while armed (English until step S13) |
 | `head_plc_fault` | `safe_state` | stop | Head PLC reported a fault or a boot change while armed (English until step S13) |
 | `other` | `safe_state` | stop | حالت امن با علت دسته‌بندی‌نشده |
 | `arm_gate` | `refusal` | notice | دستگاه ARM نیست |

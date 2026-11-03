@@ -3,7 +3,8 @@
 
 WHAT IT IS. A process the server starts under plc-sim and plc-bench only, as
     python3 -I "<root>/head_link_service.py" --parent-pid <pid> --host <ip> --port <p> --mode <mode>
-It has no PLC connection in this step. Connections #1 `main` and #2 `hb` are step S8, and #3 `stop` belongs to the server.
+Step S8b gives it its two PLC connections: #1 `main` (the STATUS poll, ST and LINK, the contract check, CFG) and #2 `hb` (the beat,
+and the parent-death STOP_REQ). #3 `stop` belongs to the server and is not here.
 What this step gives it: the HL1 line protocol with the server (one loopback TCP connection), the HELLO token from stdin,
 the lease and its Reset window cap, the beat conditions (computed, never acted on: nothing beats in this step), the parent
 watch and the stdin EOF, the orphan exit, BYE, a non-blocking writer whose ST slot coalesces, and the stop generation that
@@ -23,10 +24,11 @@ safety function.
 - The head PLC is an uncertified device with opaque firmware. Its Ethernet writes are unauthenticated.
 
 PENDING DECISION 16. The parent-death STOP_REQ (section 7.3) and the nudge's place in the stop arrangement belong to
-decision 16, which is not decided. In this step the parent-death write is not made, because there is no connection to write
-it on; step S8 adds it, labelled pending decision 16.
+decision 16, which is not decided. Step S8b writes the parent-death STOP_REQ on #2 while the PLC is armed, as the recommended
+option of decision 16, and it is labelled "pending decision 16" where it is written (`HeadLink.parent_death_stop`).
 
-Standard library only. It binds 127.0.0.1 only and sends nothing to any machine address.
+Standard library only. It binds 127.0.0.1 only. Its PLC address is the one the server passes on its command line, which the server takes
+from the backend configuration: under plc-sim that is a loopback address, and the sidecar refuses any other under plc-sim.
 """
 from __future__ import annotations
 
@@ -60,6 +62,12 @@ PARENT_POLL_S = 0.5             # the parent is polled this often
 ORDERED_MAX = 256               # the ordered outbound queue's bound
 MAX_LINE = 1024                 # the longest HL1 line accepted
 SEND_TIMEOUT_S = 5.0            # the writer thread gives up a send after this long, and that is HL1 loss
+POLL_S = 0.1                    # the link worker reads STATUS this often (section 2.1, step S8b)
+LINK_BACKOFF_S = (0.5, 1.0, 2.0, 4.0)   # the reconnect backoff of section 2.6; the last value repeats
+LOOP_STALE_S = 0.5              # beat condition loop_stale: the link worker's last pass is older than this (section 7.1)
+MISSED_POLLS_DOWN = 3           # link_lost_after_missed_polls, when the regmap timing does not give it (section 2.3)
+BEAT_FAIL_DOWN = 3              # consecutive failed HOST_HB writes that take the link down and reconnect it (step S8b)
+STATUS_FRESH_S = 0.3            # a STATUS read is fresh for this long; the server's stale rule is 300 ms (headplc.ps1)
 
 EXIT_BYE = 0
 EXIT_PARENT_GONE = 10
@@ -76,6 +84,11 @@ _KEY = re.compile(r"^[a-z_]{1,32}$")
 _VALUE = re.compile(r"^[A-Za-z0-9_.:+\-]{1,256}$")
 _DIGITS = re.compile(r"^[0-9]{1,18}$")
 _TOKEN = re.compile(r"^[0-9a-fA-F]{32}$")
+_INT = re.compile(r"^-?[0-9]{1,12}$")
+_SAFE = re.compile(r"[^A-Za-z0-9_.:+\-]")
+# The CFG line's required words (section 2.3) and the ArmConfig field each one sets.
+CFG_KEYS = (("wdog", "wdog_ms"), ("vpol", "valve_policy"), ("zlo", "z_limit_lo"), ("zspd", "z_max_speed"),
+            ("zacc", "z_max_accel"), ("rspd", "r_max_speed"), ("racc", "r_max_accel"))
 
 log = logging.getLogger("head_link_service")
 
@@ -158,8 +171,9 @@ def _parent_alive_windows(pid):
 
 
 class StopGeneration:
-    """The sidecar's stop generation (section 6.3). Each bump adds one, under a lock, and then calls the listeners. Step S8
-    attaches the link's queue as a listener, so that queued jobs are dropped. Nothing listens in this step.
+    """The sidecar's stop generation (section 6.3). Each bump adds one, under a lock, and then calls the listeners. Step S8b
+    attaches HeadLink's mirror as a listener: it sets the link's stop generation first, and then the link's stop listeners
+    (the queued writer among them) drop their queued jobs.
     """
 
     def __init__(self):
@@ -301,8 +315,8 @@ class Sidecar:
         self.lease_n = None
         self.stopgen_lease = None
         self.armgen_lease = None
-        self.armed = False          # step S8 reads ST. Until then the sidecar counts itself as not armed.
-        self.link_up = False        # step S8 opens #1 and sets this. Until then there is no PLC link.
+        self.armed = False          # set by the link worker from a fresh STATUS, and false while the link is down.
+        self.link_up = False        # set by the link worker once #1 and #2 are up (the contract check passed first).
         self.parent_dead = False
         self.bye = False
         self.link_lost = None
@@ -314,6 +328,11 @@ class Sidecar:
         self.outbox = None
         self.counts = collections.Counter()
         self.malformed_logged = 0
+        self.link = None            # the HeadLink, set when the sidecar is built under main(); None in the S7 tests
+        self.loop_at = None         # when the link worker last completed a pass (beat condition loop_stale)
+        self.last_status = None     # the newest STATUS the link worker read: epoch, stop_latched and the time
+        self.stopack = None         # the newest STOPACK: fire, epoch, its receipt order and whether it was used
+        self.stopack_count = 0
 
     # --- the token and HELLO -----------------------------------------------------------------------------------------------
 
@@ -374,7 +393,11 @@ class Sidecar:
                 self.bye = True
                 log.info("BYE received")
                 return "ok", []
-            if verb in ("REQ", "CFG", "TOK"):
+            if verb == "CFG":
+                return self._on_cfg(fields)
+            if verb == "STOPACK":
+                return self._on_stopack(fields)
+            if verb in ("REQ", "TOK"):
                 return self._refuse_not_wired(verb, fields)
             if verb == "HELLO":
                 self.counts["extra_hello"] += 1
@@ -456,9 +479,75 @@ class Sidecar:
         self.counts["refused_not_wired"] += 1
         if verb == "REQ":
             return "ok", ["SUBMITTED id=%d" % ident, "RES id=%d st=REFUSED why=not_wired" % ident]
-        if verb == "CFG":
-            return "ok", ["RES id=%d st=REFUSED why=not_wired" % ident]
         return "ok", ["DENY id=%d why=not_wired" % ident]
+
+    def _on_stopack(self, fields):
+        """STOPACK fire=<n> epoch=<n> (section 2.3, step S8b): the server's acknowledgement of one fire. The newest one is kept, and
+        HeadLink.send_stop() reads it. Nothing is answered."""
+        fire = _digits(fields.get("fire"))
+        epoch = _digits(fields.get("epoch"))
+        if fire is None or epoch is None:
+            self._malformed("STOPACK")
+            return "malformed", []
+        self.stopack_count += 1
+        self.stopack = {"fire": fire, "epoch": epoch, "order": self.stopack_count, "used": False}
+        self.counts["stopack"] += 1
+        return "ok", []
+
+    def _on_cfg(self, fields):
+        """CFG id=<n> <the seven words> (section 2.3, step S8b). A line without a required word is refused as bad_cfg here. A good one is
+        queued on the link, which writes it, or refuses it, on its own thread. With no link the write cannot happen, so it is refused."""
+        ident = _digits(fields.get("id"))
+        if ident is None:
+            self._malformed("CFG")
+            return "malformed", []
+        cfg = parse_cfg(fields)
+        if cfg is None:
+            self.counts["cfg_bad"] += 1
+            return "ok", ["RES id=%d st=REFUSED why=bad_cfg" % ident]
+        self.counts["cfg"] += 1
+        if self.link is None:
+            return "ok", ["RES id=%d st=REFUSED why=write_failed" % ident]
+        self.link.queue_cfg(ident, cfg)
+        return "ok", []
+
+    # --- the link's state, as the link worker reports it -------------------------------------------------------------
+    def set_link(self, up, armed=None):
+        """The link worker's view: up when #1 and #2 are connected and the contract check has passed. Down means not armed as well."""
+        with self._lock:
+            self.link_up = bool(up)
+            if not up:
+                self.armed = False
+            elif armed is not None:
+                self.armed = bool(armed)
+
+    def note_loop(self, now):
+        with self._lock:
+            self.loop_at = now
+
+    def note_status(self, epoch, stop_latched, now):
+        with self._lock:
+            self.last_status = {"epoch": int(epoch), "stop_latched": bool(stop_latched), "at": now}
+
+    def emit_ordered(self, line):
+        """A reply or an event for the server, in order. With no server connected it is dropped and counted: the next ST carries the
+        state. A full queue is HL1 loss, as it is for a reply."""
+        with self._lock:
+            ob = self.outbox
+        if ob is None or ob.closed():
+            self.counts["emit_no_client"] += 1
+            return False
+        if not ob.put_ordered(line):
+            self.note_link_lost("the reply queue is full")
+            return False
+        return True
+
+    def emit_st(self, line):
+        with self._lock:
+            ob = self.outbox
+        if ob is None or ob.closed():
+            return False
+        return ob.put_st(line)
 
     # --- the nudge, the STOP_EPOCH and the beat conditions ----------------------------------------------------------
 
@@ -502,7 +591,7 @@ class Sidecar:
 
     def beat_conditions(self, now=None):
         """The conditions of section 7.1 that hold the heartbeat. Returns the names of those that fail; an empty list means
-        the beat would be permitted. This step computes them and never beats: there is no link to beat on.
+        the beat would be permitted. The beat worker of HeadLink writes HOST_HB only when the list is empty (step S8b).
         """
         with self._lock:
             now = self._clock() if now is None else now
@@ -515,6 +604,8 @@ class Sidecar:
                 failing.append("parent_gone")
             if not self.link_up:
                 failing.append("no_link")
+            if (self.loop_at is None) or ((now - self.loop_at) >= LOOP_STALE_S):
+                failing.append("loop_stale")
             window = self.reset_window_open(now)
             if not (self.armed or window):
                 failing.append("disarmed")
@@ -556,6 +647,365 @@ class Sidecar:
             bumps = ["%s=%d" % (k, v) for k, v in sorted(self.generation.bumps.items())]
             return "counts %s stop_gen=%d bumps %s" % (" ".join(parts) or "none", self.generation.value,
                                                      " ".join(bumps) or "none")
+
+
+def parse_cfg(fields):
+    """The seven required words of a CFG line (section 2.3) as ArmConfig keyword arguments, or None when one is missing, is not an
+    integer, or is out of its range. The PLC checks the values again at the write. This only keeps a line that cannot be a configuration
+    out of the write."""
+    out = {}
+    for key, name in CFG_KEYS:
+        value = fields.get(key)
+        if value is None or not _INT.match(value):
+            return None
+        out[name] = int(value)
+    if out["valve_policy"] not in (0, 1):
+        return None
+    if not (1 <= out["wdog_ms"] <= 600000):
+        return None
+    if out["z_limit_lo"] > 0:
+        return None
+    for name in ("z_max_speed", "z_max_accel", "r_max_speed", "r_max_accel"):
+        if not (0 <= out[name] <= 0xFFFFFFFF):
+            return None
+    return out
+
+
+def _value(text):
+    """A text made safe for an HL1 value: characters outside the HL1 set become '_', and it is never empty."""
+    return _SAFE.sub("_", str(text))[:256] or "_"
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The sidecar's two PLC connections (docs/HEAD-BACKEND.md sections 2.1, 2.3, 2.6, 2.7, 7.1 and 7.3; step S8b).
+# ---------------------------------------------------------------------------------------------------------------------
+def build_head_link(plc_module, sidecar, host, port):
+    """The HeadLink for the PLC at host:port: connection #1 `main` and connection #2 `hb`, both Modbus TCP with the PlcLink defaults
+    (unit 1, offset 0). Connection #3 `stop` is the server's and is not made here. Nothing connects until open() is called."""
+    HeadLink = head_link_class(plc_module)
+    main = plc_module.ModbusTcpTransport(host, port, unit=1, offset=0, connect_timeout=0.5, request_timeout=0.25, label="main")
+    hb = plc_module.ModbusTcpTransport(host, port, unit=1, offset=0, connect_timeout=0.5, request_timeout=0.25, label="hb")
+    return HeadLink(main, hb, sidecar)
+
+
+def head_link_class(plc_module):
+    """HeadLink, a PlcLink whose open() makes the order of section 2.7: connection #1, the contract check, and only then connection #2.
+    It is built from the module main() loaded, so it is the PlcLink of the file the server runs. Its queued writer is attached to its own
+    stop listeners, and its generation is mirrored from the sidecar's (section 6.3)."""
+    PlcLink = plc_module.PlcLink
+    ACK, NOT_SENT = plc_module.ACKNOWLEDGED, plc_module.NOT_SENT
+
+    class HeadLink(PlcLink):
+        def __init__(self, main, hb, sidecar, regmap=None, clock=None):
+            super().__init__(main, stop=None, hb=hb, regmap=regmap, clock=clock, autostart_threads=False,
+                             external_heartbeat=True)
+            self.sidecar = sidecar
+            self.hl_state = "down"          # up, down or contract_mismatch
+            self.hl_emitted = "down"        # the state last written as LINK; the first 'down' is implied and never written
+            self.hl_missed = 0
+            self._next_try = None
+            self._backoff_i = 0
+            self._force_down = ""
+            self._beat_fails = 0
+            self._restart_seen = 0
+            self._unresolved_key = None
+            self._unresolved_mark = None
+            self._cfg_jobs = collections.deque()
+            self._cfg_lock = threading.Lock()
+            self._halt = threading.Event()
+            self._threads = []
+            # The queued writer for mailbox commands (step S8b: only BYE's DISARM goes through it; REQ is not wired until step S9).
+            # Its constructor attaches it to this link's stop listeners, so a stop drops what it holds.
+            self.queue = plc_module.QueuedWriter(self, max_queue=32, max_age_s=5.0)
+            sidecar.generation.add_listener(self._mirror_generation)
+            sidecar.link = self
+
+        # ---- the generation mirror (section 6.3)
+        def _mirror_generation(self, value):
+            """The sidecar's generation has moved to `value`. The link's stop generation takes it FIRST, so no command issued before
+            the bump can write after it, and only then do the link's stop listeners run, which drop the queued jobs."""
+            with self._gen_lock:
+                self._stop_gen = int(value)
+            self._run_stop_listeners()
+
+        # ---- connection #1 and #2, in the order of section 2.7
+        def open(self):
+            """Connection #1 first, then the contract check (IF_MAGIC, IF_VERSION, LAYOUT_ID, and the CAPS read), then connection #2.
+            Nothing is written to #2 before the check passes, so no heartbeat is written before it (section 2.1). Returns '' when both
+            connections are up, and otherwise the reason."""
+            self._closed = False
+            try:
+                with self._lock:
+                    self._connect_main_locked()
+                    bad = self._contract_bad
+            except plc_module.TransportError as exc:
+                return "main: %s" % exc
+            if bad:
+                return "contract: %s" % bad
+            try:
+                self._hb_tr.connect()
+            except plc_module.TransportError as exc:
+                return "hb: %s" % exc
+            return ""
+
+        # ---- the worker threads
+        def start(self):
+            """Starts the link worker, the beat worker and the queued writer's worker. They are daemon threads."""
+            self.queue.start()
+            for name, target in (("hl-link", self._run_link), ("hl-beat", self._run_beat)):
+                t = threading.Thread(target=target, name=name, daemon=True)
+                t.start()
+                self._threads.append(t)
+
+        def stop_threads(self):
+            """Ends the workers. Called when the sidecar exits; the threads are daemons, so the join is short."""
+            self._halt.set()
+            for t in self._threads:
+                t.join(timeout=0.5)
+            self.queue.stop()
+
+        def _run_link(self):
+            while not self._halt.is_set():
+                try:
+                    self.link_step()
+                except Exception as exc:           # a failed pass takes the link down and is counted, and the worker goes on
+                    self.sidecar.counts["link_pass_error"] += 1
+                    log.exception("link pass failed")
+                    self._force_down = "a link pass failed: %s" % exc
+                self.sidecar.note_loop(self.sidecar._clock())
+                self._halt.wait(POLL_S)
+
+        def _run_beat(self):
+            period = max(0.01, float(self.T.host_hb_period_ms) / 1000.0)
+            nxt = time.monotonic()
+            while not self._halt.is_set() and not self.sidecar.bye:
+                self.beat_pass()
+                nxt += period
+                now = time.monotonic()
+                if nxt < now:
+                    nxt = now
+                self._halt.wait(nxt - now)
+
+        # ---- one pass of the link worker (section 2.3)
+        def link_step(self):
+            """One pass of the link worker: the connection, or else one STATUS poll and the lines it implies. Returns the link's state
+            after the pass. The tests drive it directly; the link worker calls it every POLL_S."""
+            sc = self.sidecar
+            now = sc._clock()
+            if self.hl_state != "up":
+                self._try_connect(now)
+                return self.hl_state
+            if self._force_down:
+                why, self._force_down = self._force_down, ""
+                self._go_down(now, "down", why)
+                return self.hl_state
+            poll = self.poll()
+            if poll.status is None:
+                self.hl_missed += 1
+                if self.hl_missed >= int(getattr(self.T, "link_lost_after_missed_polls", MISSED_POLLS_DOWN)):
+                    self._go_down(now, "down", "%d polls in a row failed (%s)" % (self.hl_missed, poll.error))
+                return self.hl_state
+            self.hl_missed = 0
+            if self._contract_bad:
+                self._go_down(now, "contract_mismatch", self._contract_bad)
+                return self.hl_state
+            self._on_status(poll.status, now)
+            return self.hl_state
+
+        def _try_connect(self, now):
+            if (self._next_try is not None) and (now < self._next_try):
+                return
+            reason = self.open()
+            if reason == "":
+                self._backoff_i = 0
+                self._next_try = None
+                self.hl_missed = 0
+                self.hl_state = "up"
+                self.sidecar.set_link(True)
+                self._announce("up")
+                return
+            self.hl_state = "contract_mismatch" if reason.startswith("contract:") else "down"
+            self.sidecar.set_link(False)
+            self._announce(self.hl_state)
+            delay = LINK_BACKOFF_S[min(self._backoff_i, len(LINK_BACKOFF_S) - 1)]
+            self._backoff_i += 1
+            self._next_try = now + delay
+            self.sidecar.counts["link_retry"] += 1
+
+        def _go_down(self, now, state, why):
+            """The link is down (or its contract is refused): the sockets are closed, the sidecar's state says so, the queued CFG jobs are
+            refused, and the next connection is tried after the first backoff."""
+            self.hl_state = state
+            self.hl_missed = 0
+            self.sidecar.set_link(False)
+            for tr in (self._main, self._hb_tr):
+                try:
+                    tr.close()
+                except Exception:
+                    pass
+            self._refuse_cfg_jobs("write_failed")
+            self._announce(state)
+            self.sidecar.counts["link_down"] += 1
+            log.warning("head PLC link %s: %s", state, why)
+            self._backoff_i = 0
+            self._next_try = now + LINK_BACKOFF_S[0]
+
+        def _announce(self, state):
+            """LINK st=<state>, written when the state differs from the one last written."""
+            if state == self.hl_emitted:
+                return
+            self.hl_emitted = state
+            self.sidecar.emit_ordered("LINK st=%s" % state)
+
+        def _on_status(self, st, now):
+            sc = self.sidecar
+            self._announce("up")
+            sc.set_link(True, armed=st.armed)
+            sc.note_status(st.stop_epoch, st.stop_latched, now)
+            sc.observe_stop_epoch(st.stop_epoch)
+            if self.restart_count != self._restart_seen:
+                self._restart_seen = self.restart_count
+                sc.emit_ordered("RESTART boot=%d" % st.boot_count)
+            inf = self._unresolved
+            key = None if inf is None else (inf.seq, inf.name)
+            if key != self._unresolved_key:
+                self._unresolved_key = key
+                if key is None:
+                    self._unresolved_mark = None
+                    sc.emit_ordered("UNRESOLVED seq=none")
+                else:
+                    self._unresolved_mark = sc.stopack_count
+                    sc.emit_ordered("UNRESOLVED seq=%d op=%s id=none" % (key[0], _value(key[1])))
+            sc.emit_st(self._st_line(st))
+            self._run_cfg_jobs()
+
+        def _st_line(self, st):
+            """The ST line the server reads (headplc.ps1, Set-HeadPlcLinkLine). age_ms is 0: the read is this pass's."""
+            if st.fault:
+                state = "FAULT"
+            elif st.stop_latched:
+                state = "STOP_LATCHED"
+            elif st.wdog_tripped:
+                state = "WDOG_TRIPPED"
+            elif st.armed:
+                state = "ARMED"
+            else:
+                state = "IDLE"
+            return ("ST age_ms=0 epoch=%d boot=%d fault=%d fcode=%d state=%s cause=%s link=up contract=ok ack_seq=%d "
+                    "hb_age=%d wdog=%d busy=%d valve_cmd=%d valve_state=%d valve_policy=%d" % (
+                        st.stop_epoch, st.boot_count, 1 if st.fault else 0, st.fault_code, state,
+                        _value(st.stop_cause_name), st.ack_seq, st.host_hb_age_ms, 1 if st.wdog_tripped else 0,
+                        st.busy_mask, st.valve_cmd, st.valve_state, st.active_valve_policy))
+
+        # ---- CFG (section 2.3, step S8b)
+        def queue_cfg(self, ident, cfg):
+            """A good CFG line. With the link down it is refused now. Otherwise it waits for the link worker, which writes it or refuses it."""
+            if self.hl_state != "up":
+                self.sidecar.emit_ordered("RES id=%d st=REFUSED why=write_failed" % ident)
+                return False
+            with self._cfg_lock:
+                self._cfg_jobs.append((ident, cfg, self.sidecar.generation.value))
+            return True
+
+        def _refuse_cfg_jobs(self, why):
+            with self._cfg_lock:
+                jobs = list(self._cfg_jobs)
+                self._cfg_jobs.clear()
+            for ident, _cfg, _gen in jobs:
+                self.sidecar.emit_ordered("RES id=%d st=REFUSED why=%s" % (ident, why))
+
+        def _run_cfg_jobs(self):
+            with self._cfg_lock:
+                jobs = list(self._cfg_jobs)
+                self._cfg_jobs.clear()
+            for ident, cfg, gen in jobs:
+                if gen != self.sidecar.generation.value:
+                    self.sidecar.emit_ordered("RES id=%d st=DROPPED why=stop" % ident)
+                    continue
+                try:
+                    ok = bool(self.write_config(plc_module.ArmConfig(**cfg)))
+                except Exception:
+                    ok = False
+                if ok:
+                    self.sidecar.counts["cfg_done"] += 1
+                    self.sidecar.emit_ordered("RES id=%d st=DONE" % ident)
+                else:
+                    self.sidecar.emit_ordered("RES id=%d st=REFUSED why=write_failed" % ident)
+
+        # ---- the beat (section 7.1)
+        def beat_pass(self):
+            """One HOST_HB write, when section 7.1 permits it: the conditions of Sidecar.beat_conditions must all be met. Returns True when
+            the beat was written. BEAT_FAIL_DOWN failures in a row take the link down, so that it reconnects."""
+            if self.sidecar.beat_conditions():
+                return False
+            if self.heartbeat is None:
+                return False
+            if self.heartbeat.beat():
+                self._beat_fails = 0
+                self.sidecar.counts["beat"] += 1
+                return True
+            self._beat_fails += 1
+            if self._beat_fails >= BEAT_FAIL_DOWN:
+                self._force_down = "%d heartbeat writes failed in a row" % self._beat_fails
+                self._beat_fails = 0
+            return False
+
+        # ---- STOPACK and send_stop (section 2.3, step S8b)
+        def send_stop(self):
+            """Writes nothing, and moves the generation: the queued jobs are dropped by the mirror. Returns ACKNOWLEDGED once, for the newest
+            STOPACK, when its epoch is the STOP_EPOCH of a fresh STATUS, the PLC reads STOP_LATCHED, and the STOPACK arrived after any
+            unresolved command was first seen. Otherwise NOT SENT, with the reason. Only resolve_stale() calls this, and RESOLVE is step S11,
+            so nothing calls it in step S8b. An ACKNOWLEDGED here says the latch was read; it does not say that an axis stopped (residual 11
+            of docs/HEAD-BACKEND.md). Not a safety function."""
+            sc = self.sidecar
+            sc.generation.bump("stop")
+            with sc._lock:
+                ack, fresh, now = sc.stopack, sc.last_status, sc._clock()
+                reason = ""
+                if (ack is None) or ack["used"]:
+                    reason = "no STOPACK is waiting"
+                elif (fresh is None) or ((now - fresh["at"]) >= STATUS_FRESH_S):
+                    reason = "no fresh STATUS"
+                elif ack["epoch"] != fresh["epoch"]:
+                    reason = "STOPACK epoch %d is not the PLC's STOP_EPOCH %d" % (ack["epoch"], fresh["epoch"])
+                elif not fresh["stop_latched"]:
+                    reason = "the PLC does not read STOP_LATCHED"
+                elif (self._unresolved_mark is not None) and (ack["order"] <= self._unresolved_mark):
+                    reason = "the STOPACK came before the unresolved command was seen"
+                if reason:
+                    return plc_module.StopReport(NOT_SENT, detail="not confirmed: " + reason)
+                ack["used"] = True
+            return plc_module.StopReport(ACK, detail="STOPACK fire %d epoch %d; STOP_LATCHED read in a fresh STATUS"
+                                         % (ack["fire"], ack["epoch"]))
+
+        # ---- the two exits (section 7.3)
+        def bye_disarm(self):
+            """BYE (section 7.3, step 1): DISARM goes through the queued writer, and the sidecar waits for it at most BYE_FLUSH_S. The
+            beat has already stopped, because the beat worker checks the BYE flag. Returns what happened, for the log."""
+            try:
+                ticket = self.queue.submit("DISARM", label="bye")
+                res = ticket.future.result(timeout=BYE_FLUSH_S)
+                return "DISARM %s" % (getattr(res, "outcome", res),)
+            except Exception as exc:
+                return "DISARM not confirmed: %s" % (type(exc).__name__,)
+
+        def parent_death_stop(self):
+            """pending decision 16 (docs/HEAD-BACKEND.md section 12, decision 16; section 7.3). The parent process is gone while the PLC is
+            armed (a fresh STATUS). The sidecar writes STOP_REQ = 1 once, on connection #2, outside the queue, and then the caller closes its
+            sockets and exits. This is the recommended option of decision 16, which is not decided. Nothing is written unless the last fresh
+            STATUS read the PLC as armed. A failed write is reported and not retried. The write reaches only this PLC, through a network and
+            a scan, and nothing else (residual 11 of docs/HEAD-BACKEND.md). Not a safety function."""
+            if not self.sidecar.armed:
+                return "not armed: nothing written"
+            try:
+                self._hb_tr.write_single(self.C.A.STOP_REQ, 1)
+            except Exception as exc:
+                return "failed: %s" % (type(exc).__name__,)
+            self.sidecar.counts["parent_stop_req"] += 1
+            return "STOP_REQ written"
+
+    HeadLink.__name__ = "HeadLink"
+    return HeadLink
 
 
 def load_plc_link(path=PLC_LINK_PATH):
@@ -696,7 +1146,9 @@ def serve(sc, tcp_listen, udp, stdin_eof):
                 sc.note_parent_dead()
         if sc.parent_dead or stdin_eof.is_set():
             sc.note_parent_dead()
+            _parent_gone_stop(sc)
             _close(conn, writer, sc)
+            _stop_link(sc)
             return EXIT_PARENT_GONE
         reason = sc.orphan_reason(now)
         if reason is not None:
@@ -704,8 +1156,28 @@ def serve(sc, tcp_listen, udp, stdin_eof):
             _close(conn, writer, sc)
             return reason
         if sc.bye:
+            if sc.link is not None:
+                log.info("BYE: %s", sc.link.bye_disarm())
             _flush_and_close(conn, writer, sc)
+            _stop_link(sc)
             return EXIT_BYE
+
+
+def _parent_gone_stop(sc):
+    """pending decision 16 (section 7.3): the parent is gone. While the PLC is armed the link writes STOP_REQ once, on #2. Nothing else is
+    written. Without a link, or while not armed, nothing is written."""
+    if sc.link is None:
+        return
+    try:
+        result = sc.link.parent_death_stop()
+    except Exception as exc:
+        result = "failed: %s" % (type(exc).__name__,)
+    log.warning("parent gone (pending decision 16): %s", result)
+
+
+def _stop_link(sc):
+    if sc.link is not None:
+        sc.link.stop_threads()
 
 
 def _close(conn, writer, sc):
@@ -773,7 +1245,7 @@ def main(argv=None):
         return EXIT_BIND
     log.info("start: mode %s, parent pid %d, root %s", args.mode, args.parent_pid, ROOT)
     try:
-        load_plc_link()
+        plc_module = load_plc_link()
         log.info("plc_link loaded from %s", PLC_LINK_PATH)
     except Exception as exc:  # the server treats any failure here as a failed start
         log.error("plc_link did not load: %s", exc)
@@ -781,6 +1253,12 @@ def main(argv=None):
         return EXIT_NO_PLC_LINK
     sc = Sidecar(args.mode, args.parent_pid, clock=time.monotonic)
     sc.started_at = started
+    try:
+        build_head_link(plc_module, sc, args.host, args.port)
+    except Exception as exc:
+        log.error("the head PLC link could not be built: %s", exc)
+        sys.stderr.write("head_link_service: the head PLC link could not be built: %s\n" % exc)
+        return EXIT_NO_PLC_LINK
     try:
         tcp_listen = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         tcp_listen.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
@@ -823,6 +1301,8 @@ def main(argv=None):
     else:
         threading.Thread(target=_stdin_reader, args=(sc, stdin_fd, stdin_eof),
                          name="stdin-token", daemon=True).start()
+    if sc.link is not None:
+        sc.link.start()
     code = serve(sc, tcp_listen, udp, stdin_eof)
     log.info("exit %d: %s", code, sc.summary())
     for sock in (tcp_listen, udp):

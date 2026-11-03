@@ -42,7 +42,9 @@
 #   (13) step S8, Step-HeadPlcLink against a stub that reads and sends: the causes (link lost, watchdog, fault, the baseline of each
 #       arm), the LEASE, malformed lines, RES lines, and each HL1 loss.
 #   (14) step S8, the server's functions loaded from webui-server.ps1 and run against stubs: Test-StopRequested, Wait-AxesIdle,
-#       Update-HeadPlcLink, Get-HeadBoardProblem, Wait-HeadPlcTicket and Get-ServedStopText.
+#       Update-HeadPlcLink, Get-HeadBoardProblem, Wait-HeadPlcTicket, Get-ServedStopText and, step S8b, Enter-HeadPlcSafeState.
+#   (15) step S8b: Send-HeadPlcStopAck (the STOPACK line, its epoch from the newest fresh ST, its refusals and its HL1 loss), and the
+#       static wiring of Update-HeadPlcStopVerdict, which sends it once, under the ACKNOWLEDGED verdict only.
 #
 # What it does NOT prove: that the sidecar starts and answers on this machine (the live process is not run here; the Python sidecar's
 # own suite covers its side of the protocol), that the Windows PowerShell 5.1 parse and run of this file have been done (they have
@@ -970,12 +972,12 @@ Check (($l1 -ceq 'head_plc_link_lost') -and [bool]$hL.lost -and ($hL.sock.sends 
 # ============ (14) step S8: the server's functions, loaded from webui-server.ps1 and run against stubs ============
 $s14Src = @()
 $s14Ok = $true
-foreach ($nm in @('Test-StopRequested', 'Wait-AxesIdle', 'Update-HeadPlcLink', 'Get-HeadBoardProblem', 'Wait-HeadPlcTicket', 'Get-ServedStopText')) {
+foreach ($nm in @('Test-StopRequested', 'Wait-AxesIdle', 'Update-HeadPlcLink', 'Get-HeadBoardProblem', 'Wait-HeadPlcTicket', 'Get-ServedStopText', 'Enter-HeadPlcSafeState')) {
     $fnHits = @(Get-TopFn $srv $nm)
     if ($fnHits.Count -ne 1) { $s14Ok = $false }
     $s14Src += $fnHits
 }
-Check $s14Ok '(14) the six server functions are top-level and each is defined once'
+Check $s14Ok '(14) the seven server functions are top-level and each is defined once'
 . ([scriptblock]::Create((@($s14Src | ForEach-Object { $_.Extent.Text })) -join "`n`n"))
 
 # The stubs these call: the second stop door (no stop), the listener (nothing queued), the safe state (recorded), the vendor ping and the
@@ -1109,6 +1111,61 @@ $script:stopServedCause = 'other'
 Check-Eq (Get-ServedStopText 'vendor text' 'homing') 'vendor text' '(14) Get-ServedStopText: with a cause that is not a head-PLC cause the vendor text comes back'
 $script:stopServedCause = ''
 $script:headBackend = 'vendor-udp'
+
+# ============ (15) step S8b: the STOPACK line, and the verdict that sends it ============
+# Enter-HeadPlcSafeState: the three head-PLC causes reach Enter-SafeState as quoted constants, and any other cause is recorded as
+# head_plc_fault, since the link names only the three (Get-HeadPlcStepCause).
+$script:stopServedCause = ''
+$script:s14EnterCount = 0
+$script:fakeNowMs = 0.0
+Enter-HeadPlcSafeState 'head_plc_watchdog'
+Check (($script:s14EnterCount -eq 1) -and ($script:s14EnterCause -ceq 'head_plc_watchdog') -and ($script:stopServedCause -ceq 'head_plc_watchdog') -and ($script:s14EnterReason -ceq 'Stopped: the head PLC watchdog tripped while the machine was armed.')) '(15) Enter-HeadPlcSafeState: a watchdog cause enters the safe state once, with its cause and its text, and records the cause'
+Enter-HeadPlcSafeState 'something_else'
+Check (($script:s14EnterCause -ceq 'head_plc_fault') -and ($script:s14EnterReason -ceq 'Stopped: the head PLC reported a problem while the machine was armed.')) '(15) Enter-HeadPlcSafeState: a cause the link does not name is recorded as head_plc_fault'
+$script:stopServedCause = ''
+
+# Send-HeadPlcStopAck, against a stub socket with a fresh or stale ST.
+function New-StopAckLink([string]$epoch, [double]$recvMs, [string]$mode) {
+    $fields = @{ state = 'STOP_LATCHED'; boot = '1' }
+    if ($epoch -cne '') { $fields['epoch'] = $epoch }
+    return @{ sock = (New-StubSock $true $mode); st = @{ fields = $fields; ageMs = 0.0; recvMs = $recvMs }; linkUp = $true; lost = $false }
+}
+$script:fakeNowMs = 1000.0
+$script:headLink = $null
+Check-Eq (Send-HeadPlcStopAck 5) 'no_link' '(15) Send-HeadPlcStopAck with no link sends nothing and says no_link'
+$script:headLink = New-StopAckLink '3' 1000.0 'ok'
+$r15a = Send-HeadPlcStopAck 5
+Check-Eq $r15a 'sent' '(15) Send-HeadPlcStopAck with a fresh ST sends'
+Check-Eq ([string]$script:headLink.sock.log[0]) ("STOPACK fire=5 epoch=3`n") '(15) the line is STOPACK fire=<seq> epoch=<the newest fresh ST epoch>, one line'
+Check (([int]$script:headLink.sock.sends -eq 1) -and (-not [bool]$script:headLink.lost)) '(15) one send, and a sent line is not HL1 loss'
+$script:headLink = New-StopAckLink '3' 500.0 'ok'
+Check-Eq (Send-HeadPlcStopAck 5) 'no_fresh_status' '(15) a status more than 300 ms old sends nothing'
+Check (([int]$script:headLink.sock.sends -eq 0)) '(15) and the socket is not written'
+$script:headLink = New-StopAckLink '' 1000.0 'ok'
+Check-Eq (Send-HeadPlcStopAck 5) 'no_epoch' '(15) a fresh ST without an epoch sends nothing'
+$script:headLink = New-StopAckLink '3' 1000.0 'throw'
+Check-Eq (Send-HeadPlcStopAck 5) 'error' '(15) a send that throws is an error, not a success'
+Check ([bool]$script:headLink.lost) '(15) a failed STOPACK send is HL1 loss: the lost flag is set'
+
+# Update-HeadPlcStopVerdict sends STOPACK only under ACKNOWLEDGED, and once: the call sits in an if whose condition names ACKNOWLEDGED.
+$uvNode = Get-FnNode $hp 'Update-HeadPlcStopVerdict'
+$ackCalls = @(Get-CommandsNamed $uvNode 'Send-HeadPlcStopAck')
+Check ($ackCalls.Count -eq 1) '(15) Update-HeadPlcStopVerdict calls Send-HeadPlcStopAck exactly once'
+$ackUnderIf = $false
+if ($ackCalls.Count -eq 1) {
+    $p = $ackCalls[0].Parent
+    while ($null -ne $p) {
+        if ($p -is [System.Management.Automation.Language.IfStatementAst]) {
+            if (([string]$p.Clauses[0].Item1.Extent.Text).Contains('ACKNOWLEDGED')) { $ackUnderIf = $true }
+            break
+        }
+        $p = $p.Parent
+    }
+}
+Check $ackUnderIf '(15) the STOPACK call is under the ACKNOWLEDGED test, not under any other verdict'
+$hpRaw = [System.IO.File]::ReadAllText($Headplc)
+$ackAt = $hpRaw.IndexOf('function Send-HeadPlcStopAck')
+Check (($ackAt -gt 0) -and ($hpRaw.Substring([Math]::Max(0, $ackAt - 1000), [Math]::Min(1000, $ackAt)).Contains('pending decision 16'))) '(15) the STOPACK sender'"'"'s comment names pending decision 16, and says the parent-death write is not this line'
 
 "checks: $($script:total), failures: $($script:fails)"
 if ($script:fails -gt 0) { exit 1 }

@@ -674,6 +674,12 @@ def arg_text(text):
         return subst(m.group(1)) if m else None
     if not s.startswith("("):
         return None
+    # A parenthesised command call with literal arguments, such as (Get-ServedStopText "text" "homing"), builds the text of its FIRST
+    # argument: PowerShell passes the second as a separate argument, not as a continuation of the first. Read so, the homing messages
+    # of webui-server.ps1 are the text the operator sees, and not the two literals run together. Other calls are read as before.
+    cmd = re.match(r'\(\s*[A-Za-z][\w-]*\s+(?=")', s)
+    if cmd:
+        return arg_text(s[cmd.end():])
     depth, i, instr = 0, 0, False
     while i < len(s):
         ch = s[i]
@@ -1089,7 +1095,9 @@ check("... and a reclassification from version 4 applies data.cause to rows alre
       # bumped with the registry, as at step 18, so a database stored under 17 is re-classified at its next start).
       # 19, not 18: head-backend step S3b added the head_backend_refused rule and the causes head_backend_evidence and
       # head_backend_t13_expired (docs/HEAD-BACKEND.md section 8.4 reserves 19 for them; a changed rule is a bump).
-      and js.CLASSIFIER_VERSION == 19)
+      # 20, not 19: head-backend step S8b added the three head-PLC causes and their rules (a changed rule is a bump). Step S3b took 19, so
+      # the S12 bump that docs/HEAD-BACKEND.md section 10 once gave 19 is 21 now.
+      and js.CLASSIFIER_VERSION == 20)
 conn.close()
 
 # Production-cycle plan step 8 (CLASSIFIER_VERSION 6): what the vendor boards said on UDP 6666.
@@ -1176,7 +1184,8 @@ check("... and a reclassification from version 5 applies the new rule to rows st
       # "17", not "16": production-cycle plan step 19 added the run_busy and run_refused rules and made it 17 (see above)
       # "18", not "17": production-cycle plan step 21 registered cycle.reject and made it 18 (see above)
       # "19", not "18": head-backend step S3b added the head_backend_refused rule and two causes (see the pin above)
-      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "19", changed8)
+      # "20", not "19": head-backend step S8b added the three head-PLC causes and their rules (see the pin above)
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "20", changed8)
 conn.close()
 
 # ==========================================================================================

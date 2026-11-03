@@ -19,6 +19,9 @@ step S2)
   delay_ms=N            every request is served N ms after it arrives.
   no_stop_latch         a STOP_REQ is consumed and counted, and latches nothing: no step of STOP_EPOCH, no axis abort.
                         The other stop causes (watchdog, fault, STOP_CMD) are unchanged.
+  cleared_at_boot       the boot latch is cleared as CLEAR_FAULT clears it: no STOP_LATCHED, no STOP_CAUSE. A served mock
+                        otherwise boots latched, as mock_plc.py does, and then a STOP that latches nothing reads back as
+                        latched. Use it wherever a verdict claims that the latch was set by this stop.
   wrong_layout          LAYOUT_ID reads 406, not the 405 of regmap.json. The change is made to a copy in memory; the
                         file is not changed.
   run_on_ms=N           body guess_ms with guess_decel_on_abort. After an abort the hardware busy window of each axis
@@ -49,8 +52,8 @@ if HERE not in sys.path:                  # python3 -I puts neither the script f
 import mock_plc as M  # noqa: E402
 
 LOOPBACK = "127.0.0.1"
-NAMES = ("drop_after", "delay_ms", "no_stop_latch", "wrong_layout", "run_on_ms", "max_connections", "cfg_fault")
-FLAGS = ("no_stop_latch", "wrong_layout")
+NAMES = ("drop_after", "delay_ms", "no_stop_latch", "cleared_at_boot", "wrong_layout", "run_on_ms", "max_connections", "cfg_fault")
+FLAGS = ("no_stop_latch", "cleared_at_boot", "wrong_layout")
 MINIMUM = {"drop_after": 0, "delay_ms": 0, "run_on_ms": 1, "max_connections": 1}
 CFG_ACTIONS = ("drop_before_apply", "drop_after_apply")
 CFG_WORDS = 14                            # D144 to D157: the configuration block that CFG_CHECK covers
@@ -124,6 +127,9 @@ class ServeMock(M.MockPlc):
             kw["body"] = "guess_ms"           # guess_decel_on_abort is refused unless the body is guess_ms
             kw["guess_decel_on_abort"] = True
         super().__init__(clock=clock, caps=M.ILLUSTRATIVE_CAPS, regmap=_regmap(injections), **kw)
+        if "cleared_at_boot" in injections:
+            self.stop_latched = False         # what CLEAR_FAULT leaves: no latch and no cause. _publish reflects it on the next scan
+            self.stop_cause = 0
         self._add_rules(injections)
 
     def _add_rules(self, injections):

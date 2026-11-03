@@ -85,7 +85,7 @@ function Get-StopLegSourceProblems([string]$src) {
     $iNudge = $src.IndexOf('SendNudge(who, rec.Seq);')
     $iWrite = $src.IndexOf('if (SendLocked(rec.Frame))')
     if (($iNudge -lt 0) -or ($iWrite -lt 0) -or ($iNudge -gt $iWrite)) { [void]$problems.Add('the nudge must be sent before the write in Fire') }
-    return ,$problems.ToArray()
+    return $problems.ToArray()
 }
 
 # ------------------------------------------------------------ helpers for the loopback cases
@@ -107,7 +107,7 @@ function Find-HeadPython {
 function Start-StubPlc([string]$python, [string]$inject) {
     $mock = Join-Path (Join-Path (Join-Path $Root 'head-plc') 'host') 'mock_plc_serve.py'
     $argText = '-I "' + $mock + '"'
-    if ($inject -ne '') { $argText = $argText + ' --inject ' + $inject }
+    foreach ($name in @($inject -split ' ' | Where-Object { $_ -ne '' })) { $argText = $argText + ' --inject ' + $name }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $python
     $psi.Arguments = $argText
@@ -306,7 +306,7 @@ if ($python -ne '') {
     $stub = $null
     try {
         $stopLeg::Reset()
-        $stub = Start-StubPlc $python ''
+        $stub = Start-StubPlc $python 'cleared_at_boot'
         $stopLeg::SetEndpoint('127.0.0.1', $stub.Port)
         $stopLeg::Step(0)
         Check ($stopLeg::LinkUp) 'the stop door connects to the mock PLC on 127.0.0.1'
@@ -324,7 +324,7 @@ if ($python -ne '') {
     }
 
     try {
-        $stub = Start-StubPlc $python ''
+        $stub = Start-StubPlc $python 'cleared_at_boot'
         $stopLeg::Reset()
         $stopLeg::SetEndpoint('127.0.0.1', $stub.Port)
         $stopLeg::StartKeeper()
@@ -347,7 +347,7 @@ if ($python -ne '') {
     }
 
     try {
-        $stub = Start-StubPlc $python ''
+        $stub = Start-StubPlc $python 'cleared_at_boot'
         $stopLeg::Reset()
         $stopLeg::SetEndpoint('127.0.0.1', $stub.Port)
         $stopLeg::StartKeeper()
@@ -372,7 +372,7 @@ if ($python -ne '') {
     }
 
     try {
-        $stub = Start-StubPlc $python 'no_stop_latch'
+        $stub = Start-StubPlc $python 'cleared_at_boot no_stop_latch'
         $stopLeg::Reset()
         $stopLeg::SetEndpoint('127.0.0.1', $stub.Port)
         $stopLeg::StartKeeper()

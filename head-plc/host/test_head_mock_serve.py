@@ -228,6 +228,7 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(S.parse_injections(["drop_after=0"]), {"drop_after": 0})
         self.assertEqual(S.parse_injections(["delay_ms=250"]), {"delay_ms": 250})
         self.assertEqual(S.parse_injections(["no_stop_latch"]), {"no_stop_latch": True})
+        self.assertEqual(S.parse_injections(["cleared_at_boot"]), {"cleared_at_boot": True})
         self.assertEqual(S.parse_injections(["wrong_layout"]), {"wrong_layout": True})
         self.assertEqual(S.parse_injections(["run_on_ms=2000"]), {"run_on_ms": 2000})
         self.assertEqual(S.parse_injections(["max_connections=3"]), {"max_connections": 3})
@@ -241,7 +242,7 @@ class TestParsing(unittest.TestCase):
 
     def test_refused_specs_raise(self):
         bad = ["bogus", "drop_after", "drop_after=", "drop_after=-1", "drop_after=1.5", "drop_after=x",
-               "drop_after=1\n", "delay_ms=-5", "run_on_ms=0", "max_connections=0", "no_stop_latch=1",
+               "drop_after=1\n", "delay_ms=-5", "run_on_ms=0", "max_connections=0", "no_stop_latch=1", "cleared_at_boot=1",
                "wrong_layout=yes", "cfg_fault", "cfg_fault=", "cfg_fault=tear", "cfg_fault=tear:0",
                "cfg_fault=tear:14", "cfg_fault=tear:x", "cfg_fault=bogus", "cfg_fault=drop_before_apply:1"]
         for spec in bad:
@@ -330,6 +331,45 @@ class TestNoStopLatch(unittest.TestCase):
         plc.clock.advance(1.5)                                         # past the 500 ms watchdog
         self.assertTrue(plc.snapshot()["stop_latched"])
         self.assertEqual(plc.get("STOP_CAUSE"), CAUSE["WATCHDOG"])
+
+
+# ----------------------------------------------------------------------------------------- cleared_at_boot
+class TestClearedAtBoot(unittest.TestCase):
+    def _served_stop_req(self, injections):
+        plc = S.make_mock(M.FakeClock(), injections)
+        host = Host(plc)
+        host.start_hb()
+        plc.step(2)
+        count = plc.get("STOP_REQ_COUNT")
+        plc.put(REG["STOP_REQ"], 1)
+        plc.step(3)
+        return plc, count
+
+    def test_a_plain_mock_boots_latched(self):
+        plc = S.make_mock(M.FakeClock(), {})
+        plc.step(2)
+        self.assertTrue(plc.snapshot()["stop_latched"])
+        self.assertEqual(plc.get("STOP_CAUSE"), CAUSE["BOOT"])
+
+    def test_cleared_at_boot_starts_with_no_latch_and_no_cause(self):
+        plc = S.make_mock(M.FakeClock(), {"cleared_at_boot": True})
+        plc.step(2)
+        self.assertFalse(plc.snapshot()["stop_latched"])
+        self.assertEqual(plc.get("STOP_CAUSE"), 0)
+
+    def test_a_stop_req_latches_from_cleared_boot(self):
+        plc, count = self._served_stop_req({"cleared_at_boot": True})
+        self.assertEqual(plc.get("STOP_REQ"), 0)
+        self.assertEqual(plc.get("STOP_REQ_COUNT"), count + 1)
+        self.assertTrue(plc.snapshot()["stop_latched"])
+        self.assertEqual(plc.get("STOP_CAUSE"), CAUSE["STOP_REQ"])
+
+    def test_no_stop_latch_after_cleared_boot_latches_nothing(self):
+        plc, count = self._served_stop_req({"cleared_at_boot": True, "no_stop_latch": True})
+        self.assertEqual(plc.get("STOP_REQ"), 0)                       # consumed
+        self.assertEqual(plc.get("STOP_REQ_COUNT"), count + 1)         # counted
+        self.assertFalse(plc.snapshot()["stop_latched"])               # and not latched by this stop
+        self.assertEqual(plc.get("STOP_CAUSE"), 0)
 
 
 # ------------------------------------------------------------------------------------------- run_on_ms

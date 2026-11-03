@@ -2057,6 +2057,13 @@ The `safe_state` row gains `data.legs`. Journal depth 6 is sufficient. `CLASSIFI
   - `drop_after=N`;
   - `delay_ms=N`;
   - `no_stop_latch` (STOP_REQ is accepted but never latches, for SENT NOT CONFIRMED);
+  - `cleared_at_boot` (the boot latch is cleared, as CLEAR_FAULT clears it). A served mock boots latched, as
+    `mock_plc.py` does, and the readback rule accepts a latch that was already set (`Satisfied`, `plc_link._stop_readback`:
+    STOP_LATCHED, STOP_REQ 0, and the stop evidenced as consumed). The stop-leg tests start with this injection, so a
+    `no_stop_latch` case cannot pass on a latch from boot (S5 fix, 2026-11-03). **Open for the combined review:** the rule
+    still does not require a STOP_EPOCH advance. With the boot latch cleared, the no-latch case is the only check that
+    separates the two; a firmware that latches nothing while already latched at boot would still read ACKNOWLEDGED.
+    Whether to add the epoch condition to H12 and to both readbacks is a decision for the combined review, not made in S5.
   - `wrong_layout`;
   - `run_on_ms=N` (busy after an abort, for reason 4 and the assisted-raise bound; it sets
     `MockPlc(guess_decel_on_abort=True)`);

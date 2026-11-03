@@ -27,7 +27,7 @@
 #       FAIL.
 #
 # In step S0 the resolver (headplc.ps1) does not exist yet, so this test pins only the gate file
-# and the markers. Step S3 extends it with everything docs/HEAD-BACKEND.md section 9.3 lists for
+# and the markers (step S3 has since added sections (5) to (9), below). Step S3 extends it with everything docs/HEAD-BACKEND.md section 9.3 lists for
 # this file: the modes; backend resolution at webui-server.ps1:27 before the first Try-ConnectZmc
 # call (:718); Try-ConnectZmc refusing itself in plc-sim and plc-bench from all four callers, with
 # a static count that fails on a fifth; the refused subnets derived from $ZmcIp, $GantryIp and
@@ -461,6 +461,309 @@ try {
     Check ($bad51.Count -eq 0) ('(4) this file contains none of the listed PowerShell 7 tokens and words that Windows PowerShell 5.1 lacks' + $(if ($bad51.Count -gt 0) { ': ' + ($bad51 -join '; ') } else { '' }))
     Check ($hasBom -or $nonAscii -eq 0) ('(4) this file is plain ASCII or starts with a UTF-8 BOM (' + $nonAscii + ' byte(s) above 127, BOM ' + $hasBom + '), so 5.1 reads it as written')
 } catch { "FAIL (4) the self-scan threw: " + $_.Exception.Message; $fails++ }
+
+# ============ (5) headplc.ps1 (step S3): the file, then the resolver, the gate, the window and the evidence ============
+# headplc.ps1 is dot-sourced here, so its functions run in this file's script scope. Every check runs on synthetic input:
+# the only files read are the ones this test already named, and no socket is opened.
+$hpPath = Join-Path $Root 'headplc.ps1'
+try {
+    $hpBytes = [System.IO.File]::ReadAllBytes($hpPath)
+    $hpBom = (($hpBytes.Length -ge 3) -and ($hpBytes[0] -eq 0xEF) -and ($hpBytes[1] -eq 0xBB) -and ($hpBytes[2] -eq 0xBF))
+    $hpCr = 0
+    $hpHigh = 0
+    for ($i = 0; $i -lt $hpBytes.Length; $i++) {
+        if ($hpBytes[$i] -eq 13) { $hpCr++ }
+        if (($hpBytes[$i] -gt 127) -and (-not ($hpBom -and ($i -lt 3)))) { $hpHigh++ }
+    }
+    Check $hpBom '(5) headplc.ps1 starts with a UTF-8 BOM, as the other server scripts do'
+    Check ($hpCr -eq 0) '(5) headplc.ps1 has LF line endings only (no CR byte)'
+    Check ($hpHigh -eq 0) '(5) headplc.ps1 is plain ASCII after its BOM, so 5.1 reads its text as written'
+} catch { "FAIL (5) headplc.ps1 could not be read: " + $_.Exception.Message; $fails++ }
+
+try {
+    . $hpPath
+    Check ($null -ne ${function:Resolve-HeadBackendText}) '(5) headplc.ps1 loads alone and defines Resolve-HeadBackendText'
+} catch { "FAIL (5) headplc.ps1 did not load: " + $_.Exception.Message; $fails++ }
+
+# Synthetic inputs for the resolver. The clock is fixed at 10:00 UTC on 2026-11-05; the refused /24s are the three of this file.
+$hpNow = New-Object DateTime 2026, 11, 5, 10, 0, 0, ([DateTimeKind]::Utc)
+$hpPfx = @('192.168.0', '192.168.1', '192.168.2')
+$hpGateNoGo = New-GateJson
+$hpGateBench = New-GateJson -Bench '[{"id": "b1"}]'
+$hpGateT13 = New-GateJson -T13 '{"from": "2026-11-05T09:00:00Z", "to": "2026-11-05T11:00:00Z", "operator": "hamed", "max_minutes": 120}'
+$hpGateT13Ended = New-GateJson -T13 '{"from": "2026-11-05T08:00:00Z", "to": "2026-11-05T09:30:00Z", "operator": "hamed", "max_minutes": 120}'
+$hpGateT13Later = New-GateJson -T13 '{"from": "2026-11-05T10:30:00Z", "to": "2026-11-05T11:30:00Z", "operator": "hamed", "max_minutes": 120}'
+$hpGateT13Long = New-GateJson -T13 '{"from": "2026-11-05T09:00:00Z", "to": "2026-11-05T13:00:00Z", "operator": "hamed", "max_minutes": 120}'
+$hpResGo = "# Synthetic residuals`n`n" + $script:BeginMarker + "`nGO given`n" + $script:EndMarker + "`n"
+$hpShaGo = Get-Sha256Hex "GO given`n"
+$hpGateGoOk = New-GateJson -Verdict '"GO"' -Sha ('"' + $hpShaGo + '"')
+$hpGateGoNull = New-GateJson -Verdict '"GO"'
+$hpGateGoBad = New-GateJson -Verdict '"GO"' -Sha ('"' + ('0' * 64) + '"')
+$hpGateNoG3 = New-GateJson -Gates ($script:GatesOk.Replace('"G3": "open", ', ''))
+
+# A head-backend.json for a PLC backend: the backend, the host, and the bench session (JSON text, or null).
+function New-HpHb([string]$backend, [string]$plcHost, [string]$session = 'null') {
+    return '{"schema": 1, "head": {"backend": "' + $backend + '"}, "plc": {"host": "' + $plcHost + '", "port": 502, "bench_session": ' + $session + '}}'
+}
+function Invoke-HpResolve([string]$hb, [string]$gate, [string]$resText = '', [bool]$nic = $false) {
+    return (Resolve-HeadBackendText $hb $gate $resText $hpNow $hpPfx $nic)
+}
+
+try {
+    # Each case: the name, the head-backend text, the gate text, the residuals text, the NIC flag, and the backend it must resolve to.
+    $hpCases = @(
+        @{ name = 'vendor-udp needs no gate'; hb = '{"schema": 1, "head": {"backend": "vendor-udp"}}'; gate = ''; res = ''; nic = $false; want = 'vendor-udp' },
+        @{ name = 'no head object'; hb = '{"schema": 1}'; gate = $hpGateNoGo; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'head.backend misspelt'; hb = '{"schema": 1, "head": {"backnd": "plc-sim"}}'; gate = $hpGateNoGo; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'unknown head.backend'; hb = (New-HpHb 'plc-other' '127.0.0.1'); gate = $hpGateNoGo; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'schema 2'; hb = '{"schema": 2, "head": {"backend": "plc-sim"}, "plc": {"host": "127.0.0.1", "bench_session": null}}'; gate = $hpGateNoGo; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'schema the string 1'; hb = '{"schema": "1", "head": {"backend": "plc-sim"}, "plc": {"host": "127.0.0.1", "bench_session": null}}'; gate = $hpGateNoGo; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'an unknown top-level key, even under vendor-udp'; hb = '{"schema": 1, "note": "x", "head": {"backend": "vendor-udp"}}'; gate = ''; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'an unknown plc key'; hb = '{"schema": 1, "head": {"backend": "plc-sim"}, "plc": {"host": "127.0.0.1", "hots": "x", "bench_session": null}}'; gate = $hpGateNoGo; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'head-backend.json is not JSON'; hb = '{'; gate = $hpGateNoGo; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'plc-sim on 127.0.0.1'; hb = (New-HpHb 'plc-sim' '127.0.0.1'); gate = $hpGateNoGo; res = ''; nic = $false; want = 'plc-sim' },
+        @{ name = 'plc-sim on ::1'; hb = (New-HpHb 'plc-sim' '::1'); gate = $hpGateNoGo; res = ''; nic = $false; want = 'plc-sim' },
+        @{ name = 'plc-sim on the head board address'; hb = (New-HpHb 'plc-sim' '192.168.2.116'); gate = $hpGateNoGo; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'plc-sim on a host name'; hb = (New-HpHb 'plc-sim' 'localhost'); gate = $hpGateNoGo; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'plc-sim with a machine NIC found at startup'; hb = (New-HpHb 'plc-sim' '127.0.0.1'); gate = $hpGateNoGo; res = ''; nic = $true; want = 'refused' },
+        @{ name = 'plc-bench with no bench session in the gate'; hb = (New-HpHb 'plc-bench' '10.20.30.40' '"b1"'); gate = $hpGateNoGo; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'plc-bench with a bench session in the gate'; hb = (New-HpHb 'plc-bench' '10.20.30.40' '"b1"'); gate = $hpGateBench; res = ''; nic = $false; want = 'plc-bench' },
+        @{ name = 'plc-bench on the gantry /24'; hb = (New-HpHb 'plc-bench' '192.168.1.116' '"b1"'); gate = $hpGateBench; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'plc-bench on the ZMC /24'; hb = (New-HpHb 'plc-bench' '192.168.0.11' '"b1"'); gate = $hpGateBench; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'plc-bench on the head /24'; hb = (New-HpHb 'plc-bench' '192.168.2.50' '"b1"'); gate = $hpGateBench; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'plc-bench on a host name'; hb = (New-HpHb 'plc-bench' 'plc.example' '"b1"'); gate = $hpGateBench; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'plc-bench on a short address 10.20'; hb = (New-HpHb 'plc-bench' '10.20' '"b1"'); gate = $hpGateBench; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'plc-bench with no session named'; hb = (New-HpHb 'plc-bench' '10.20.30.40' 'null'); gate = $hpGateBench; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'plc-bench with a session the gate does not hold'; hb = (New-HpHb 'plc-bench' '10.20.30.40' '"b2"'); gate = $hpGateBench; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'plc-t13 with no window in the gate'; hb = (New-HpHb 'plc-t13' '10.20.30.40'); gate = $hpGateNoGo; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'plc-t13 inside its window'; hb = (New-HpHb 'plc-t13' '10.20.30.40'); gate = $hpGateT13; res = ''; nic = $false; want = 'plc-t13' },
+        @{ name = 'plc-t13 with a machine NIC (allowed under t13)'; hb = (New-HpHb 'plc-t13' '10.20.30.40'); gate = $hpGateT13; res = ''; nic = $true; want = 'plc-t13' },
+        @{ name = 'plc-t13 after its window has ended'; hb = (New-HpHb 'plc-t13' '10.20.30.40'); gate = $hpGateT13Ended; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'plc-t13 before its window opens'; hb = (New-HpHb 'plc-t13' '10.20.30.40'); gate = $hpGateT13Later; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'plc-t13 with a window longer than 120 minutes'; hb = (New-HpHb 'plc-t13' '10.20.30.40'); gate = $hpGateT13Long; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'plc-t13 on the head board address'; hb = (New-HpHb 'plc-t13' '192.168.2.116'); gate = $hpGateT13; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'plc-machine is not built, under NO-GO'; hb = (New-HpHb 'plc-machine' '10.20.30.40'); gate = $hpGateNoGo; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'plc-machine is not built, even under a GO whose hash checks out'; hb = (New-HpHb 'plc-machine' '10.20.30.40'); gate = $hpGateGoOk; res = $hpResGo; nic = $false; want = 'refused' },
+        @{ name = 'a GO with no hash'; hb = (New-HpHb 'plc-sim' '127.0.0.1'); gate = $hpGateGoNull; res = $hpResGo; nic = $false; want = 'refused' },
+        @{ name = 'a GO with a wrong hash'; hb = (New-HpHb 'plc-sim' '127.0.0.1'); gate = $hpGateGoBad; res = $hpResGo; nic = $false; want = 'refused' },
+        @{ name = 'a GO with the right hash'; hb = (New-HpHb 'plc-sim' '127.0.0.1'); gate = $hpGateGoOk; res = $hpResGo; nic = $false; want = 'plc-sim' },
+        @{ name = 'a gate file that is not JSON'; hb = (New-HpHb 'plc-sim' '127.0.0.1'); gate = 'not json'; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'a gate file with no G3'; hb = (New-HpHb 'plc-sim' '127.0.0.1'); gate = $hpGateNoG3; res = ''; nic = $false; want = 'refused' },
+        @{ name = 'a gate verdict in lower case'; hb = (New-HpHb 'plc-sim' '127.0.0.1'); gate = (New-GateJson -Verdict '"no-go"'); res = ''; nic = $false; want = 'refused' }
+    )
+    foreach ($c in $hpCases) {
+        $r = Invoke-HpResolve $c.hb $c.gate $c.res $c.nic
+        $ok = ($r.backend -ceq $c.want) -and ((($r.backend -ceq 'refused') -and ([string]$r.why).Length -gt 0) -or ($r.backend -cne 'refused'))
+        Check $ok ('(5) resolve: ' + $c.name + ' gives ' + $c.want + $(if ($r.backend -ceq 'refused') { ' (' + [string]$r.why + ')' } else { '' }))
+    }
+    # The resolver never falls back: a refusal is never vendor-udp.
+    $fb = Invoke-HpResolve (New-HpHb 'plc-bench' '192.168.1.116' '"b1"') $hpGateBench
+    Check ($fb.backend -cne 'vendor-udp') '(5) a refused PLC backend never falls back to vendor-udp'
+    $hpT13Win = ConvertFrom-Json -InputObject '{"from": "2026-11-05T09:00:00Z", "to": "2026-11-05T11:00:00Z", "operator": "hamed", "max_minutes": 120}'
+    $hpT13Res = Invoke-HpResolve (New-HpHb 'plc-t13' '10.20.30.40') $hpGateT13
+    Check ($hpT13Res.backend -ceq 'plc-t13' -and ($null -ne $hpT13Res.t13)) '(5) plc-t13 returns the window it was resolved with, for the tick to watch'
+} catch { "FAIL (5) the resolver cases threw: " + $_.Exception.Message; $fails++ }
+
+try {
+    # The T13 window (section 1.4) on its own, and the end-of-window test the tick uses.
+    $hpWinOk = ConvertFrom-Json -InputObject '{"from": "2026-11-05T09:00:00Z", "to": "2026-11-05T11:00:00Z", "operator": "hamed", "max_minutes": 120}'
+    $hpWinEnded = ConvertFrom-Json -InputObject '{"from": "2026-11-05T08:00:00Z", "to": "2026-11-05T09:30:00Z", "operator": "hamed", "max_minutes": 120}'
+    $hpWinLong = ConvertFrom-Json -InputObject '{"from": "2026-11-05T09:00:00Z", "to": "2026-11-05T13:00:00Z", "operator": "hamed", "max_minutes": 120}'
+    $hpWinBadMax = ConvertFrom-Json -InputObject '{"from": "2026-11-05T09:00:00Z", "to": "2026-11-05T11:00:00Z", "operator": "hamed", "max_minutes": 121}'
+    $hpWinNoZ = ConvertFrom-Json -InputObject '{"from": "2026-11-05 09:00:00", "to": "2026-11-05T11:00:00Z", "operator": "hamed", "max_minutes": 120}'
+    $hpWinNoOp = ConvertFrom-Json -InputObject '{"from": "2026-11-05T09:00:00Z", "to": "2026-11-05T11:00:00Z", "operator": "", "max_minutes": 120}'
+    $hpWinBackwards = ConvertFrom-Json -InputObject '{"from": "2026-11-05T11:00:00Z", "to": "2026-11-05T09:00:00Z", "operator": "hamed", "max_minutes": 120}'
+    Check (@(Get-HeadT13Problems $hpWinOk $hpNow).Count -eq 0) '(5) a T13 window that holds the current time has no problem'
+    Check ((@(Get-HeadT13Problems $hpWinEnded $hpNow) -join ' ') -match 'has ended') '(5) a T13 window that has ended is caught'
+    Check ((@(Get-HeadT13Problems $hpWinLong $hpNow) -join ' ') -match 'longer than max_minutes') '(5) a T13 window longer than max_minutes is caught'
+    Check ((@(Get-HeadT13Problems $hpWinBadMax $hpNow) -join ' ') -match 'max_minutes must be') '(5) max_minutes above 120 is caught'
+    Check ((@(Get-HeadT13Problems $hpWinNoZ $hpNow) -join ' ') -match 't13_window.from must be') '(5) a window time without the Z is caught'
+    Check ((@(Get-HeadT13Problems $hpWinNoOp $hpNow) -join ' ') -match 'operator must name') '(5) a window with no operator is caught'
+    Check ((@(Get-HeadT13Problems $hpWinBackwards $hpNow) -join ' ') -match 'after t13_window.from') '(5) a window that ends before it starts is caught'
+    Check ((@(Get-HeadT13Problems $null $hpNow) -join ' ') -match 'no t13_window') '(5) no window at all is caught'
+    Check (Test-HeadT13Expired $hpWinEnded $hpNow) '(5) the end-of-window test reports an ended window'
+    Check (-not (Test-HeadT13Expired $hpWinOk $hpNow)) '(5) the end-of-window test does not report a window that is still open'
+    Check (Test-HeadT13Expired $null $hpNow) '(5) the end-of-window test counts a missing window as ended (fails closed)'
+    $hpWinUtc = Read-HeadUtcText '2026-11-05T09:00:00Z'
+    Check (($null -ne $hpWinUtc) -and ($hpWinUtc.Hour -eq 9) -and ($hpWinUtc.Kind -eq [DateTimeKind]::Utc)) '(5) a window time is read as UTC, whatever the local zone'
+    Check ($null -eq (Read-HeadUtcText '2026-11-05 09:00:00')) '(5) a window time without the Z is not read'
+} catch { "FAIL (5) the T13 window checks threw: " + $_.Exception.Message; $fails++ }
+
+try {
+    # The committed gate file (docs/HEAD-PLC-GATE.json) and the committed NO-GO verdict.
+    $hpRealGate = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText((Join-Path $Root 'docs/HEAD-PLC-GATE.json')))
+    $hpSrText = [System.IO.File]::ReadAllText((Join-Path $Root 'docs/SAFETY-RESIDUALS.md'), (New-Object System.Text.UTF8Encoding($false, $true)))
+    Check (@(Get-HeadGateProblems $hpRealGate).Count -eq 0) '(5) the committed gate file passes Get-HeadGateProblems'
+    Check (@(Test-HeadGateGo $hpRealGate $hpSrText).Count -eq 0) '(5) the committed NO-GO verdict needs no hash check'
+    Check ((@(Get-HeadGateProblems (ConvertFrom-Json -InputObject (New-GateJson -Verdict '"maybe"'))) -join ' ') -match 'verdict') '(5) a gate verdict other than NO-GO or GO is caught'
+    Check ((Get-HeadSha256Hex 'abc') -ceq 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad') '(5) Get-HeadSha256Hex gives the known SHA-256 of abc'
+    $hpBody = Get-HeadGateBody $hpResGo
+    Check ($hpBody -ceq "GO given`n") '(5) the gate body is the lines strictly between the markers, LF-terminated'
+    Check ($null -eq (Get-HeadGateBody ($hpResGo + $hpResGo))) '(5) two marker pairs give no body'
+} catch { "FAIL (5) the gate checks threw: " + $_.Exception.Message; $fails++ }
+
+try {
+    # Machine evidence (section 1.5), the pure rule.
+    $ev1 = @(Test-HeadMachineEvidence $true $false $false $false)
+    Check (($ev1.Count -eq 1) -and ($ev1[0] -match 'ZMC')) '(5) a ZMC answering is evidence when zmcSimulated is not set'
+    Check (@(Test-HeadMachineEvidence $true $true $false $false).Count -eq 0) '(5) a ZMC is not evidence while zmcSimulated is set'
+    Check (@(Test-HeadMachineEvidence $false $false $false $true).Count -eq 1) '(5) a gantry board report is evidence when zmcSimulated is not set'
+    Check (@(Test-HeadMachineEvidence $false $true $false $true).Count -eq 0) '(5) a gantry board report is not evidence while zmcSimulated is set'
+    Check (@(Test-HeadMachineEvidence $false $false $true $false).Count -eq 1) '(5) a NIC on a machine /24 is evidence, whatever zmcSimulated says'
+    Check (@(Test-HeadMachineEvidence $false $true $true $true).Count -eq 1) '(5) with zmcSimulated set, only the NIC is evidence'
+    Check (@(Test-HeadMachineEvidence $false $false $false $false).Count -eq 0) '(5) with no item, there is no evidence'
+} catch { "FAIL (5) the evidence rule threw: " + $_.Exception.Message; $fails++ }
+
+try {
+    # Addresses (section 1.4): literals only, digits 0 to 9, no leading zeros, and the /24s.
+    Check (Test-HeadIpv4Literal '192.168.0.11') '(5) 192.168.0.11 is an IPv4 literal'
+    Check (-not (Test-HeadIpv4Literal '1')) '(5) the short form 1 is not an IPv4 literal'
+    Check (-not (Test-HeadIpv4Literal '256.1.1.1')) '(5) 256.1.1.1 is not an IPv4 literal'
+    Check (-not (Test-HeadIpv4Literal '01.2.3.4')) '(5) a leading zero is not accepted in an IPv4 literal'
+    Check (-not (Test-HeadIpv4Literal ([string][char]0x0661 + '.1.1.1'))) '(5) an Arabic-Indic digit is not a digit of an IPv4 literal'
+    Check ((Get-HeadPrefix '192.168.2.116') -ceq '192.168.2') '(5) the /24 of 192.168.2.116 is 192.168.2'
+    Check ($null -eq (Get-HeadPrefix 'plc.example')) '(5) a host name has no /24'
+    Check (Test-HeadLoopbackLiteral '::1') '(5) ::1 is a loopback literal'
+    Check (-not (Test-HeadLoopbackLiteral '127.0.0.2')) '(5) 127.0.0.2 is not one of the two loopback literals plc-sim accepts'
+    $hpDerived = @(Get-HeadRefusedPrefixes '127.0.0.1' '192.168.1.116' '192.168.2.116')
+    Check (($hpDerived -join ',') -ceq '127.0.0,192.168.1,192.168.2') '(5) the refused /24s are derived from the three addresses'
+    Check ($null -eq (Get-HeadRefusedPrefixes '192.168.0.11' 'gantry' '192.168.2.116')) '(5) a board address that is not a literal leaves no /24 list (fails closed)'
+    Check (Test-HeadHostIsMachine '192.168.2.9' $hpPfx) '(5) an address in a refused /24 is a machine address'
+    Check (-not (Test-HeadHostIsMachine '10.1.2.3' $hpPfx)) '(5) an address outside the refused /24s is not a machine address'
+} catch { "FAIL (5) the address rules threw: " + $_.Exception.Message; $fails++ }
+
+try {
+    # The NIC watcher (section 1.5): C# 5 source, a volatile flag set by the handler, and it compiles and subscribes.
+    $hpSrc = [string]$script:HeadNetWatchSource
+    Check (($hpSrc.Contains('NetworkAddressChanged')) -and ($hpSrc.Contains('volatile bool'))) '(5) the NIC watcher sets a volatile flag from NetworkChange.NetworkAddressChanged'
+    $hpNotC5 = @(@('=>', 'nameof', 'out var', '$"', '?.') | Where-Object { $hpSrc.Contains($_) })
+    Check ($hpNotC5.Count -eq 0) ('(5) the NIC watcher source uses no C# 6 feature' + $(if ($hpNotC5.Count -gt 0) { ': ' + ($hpNotC5 -join ' ') } else { '' }))
+    $hpWatch = Start-HeadNetWatch
+    Check ($hpWatch -eq $true) '(5) the NIC watcher compiles as C# 5 and subscribes (Add-Type)'
+} catch { "FAIL (5) the NIC watcher did not compile or subscribe: " + $_.Exception.Message; $fails++ }
+
+try {
+    # The evidence check and the latch (sections 1.4 and 1.5), with a stand-in Enter-SafeState that only counts calls.
+    function Enter-SafeState([string]$reason, [string]$cause = 'other') { $script:hpEsCalls++; $script:hpEsCause = $cause }
+    $script:hpEsCalls = 0
+    $script:hpEsCause = ''
+    $script:headRefusedPrefixes = $hpPfx
+    $script:headNicOnMachine = $false
+    $script:boardRx = $null
+    $script:headBackend = 'plc-sim'
+    $script:controllerConnected = $true
+    $script:zmcSimulated = $false
+    Invoke-HeadEvidenceCheck
+    Check (($script:headBackend -ceq 'refused') -and ($script:hpEsCalls -eq 1) -and ($script:hpEsCause -ceq 'head_backend_evidence')) '(5) evidence under plc-sim latches refused, with one safe state and the cause head_backend_evidence'
+    Invoke-HeadEvidenceCheck
+    Check ($script:hpEsCalls -eq 1) '(5) a latched refused is not latched again, and no second safe state is entered'
+    $script:headBackend = 'plc-bench'
+    $script:controllerConnected = $true
+    $script:zmcSimulated = $true
+    Invoke-HeadEvidenceCheck
+    Check ($script:headBackend -ceq 'plc-bench') '(5) with zmcSimulated set, a ZMC is not evidence under plc-bench'
+    $script:controllerConnected = $false
+    $script:zmcSimulated = $false
+    $script:boardRx = @{ stats = @{ gantry = @{ n = [long]3 } } }
+    Invoke-HeadEvidenceCheck
+    Check (($script:headBackend -ceq 'refused') -and ($script:hpEsCalls -eq 2)) '(5) a gantry board report under plc-bench latches refused when zmcSimulated is not set'
+    $script:headBackend = 'plc-sim'
+    $script:boardRx = $null
+    $script:headNicOnMachine = $true
+    Invoke-HeadEvidenceCheck
+    Check (($script:headBackend -ceq 'refused') -and ($script:hpEsCalls -eq 3)) '(5) a machine NIC flag latches refused under plc-sim'
+    $script:headBackend = 'plc-t13'
+    $script:headNicOnMachine = $true
+    $script:headT13Window = ConvertFrom-Json -InputObject '{"from": "2099-01-01T00:00:00Z", "to": "2099-01-01T01:00:00Z", "operator": "hamed", "max_minutes": 60}'
+    Invoke-HeadEvidenceCheck
+    Check (($script:headBackend -ceq 'plc-t13') -and ($script:hpEsCalls -eq 3)) '(5) under plc-t13 a machine NIC is allowed, and a window still in the future is not ended'
+    $script:headT13Window = ConvertFrom-Json -InputObject '{"from": "2020-01-01T00:00:00Z", "to": "2020-01-01T01:00:00Z", "operator": "hamed", "max_minutes": 60}'
+    Invoke-HeadEvidenceCheck
+    Check (($script:headBackend -ceq 'refused') -and ($script:hpEsCause -ceq 'head_backend_t13_expired')) '(5) a T13 window whose end has passed latches refused, with the cause head_backend_t13_expired'
+    $script:headBackend = 'vendor-udp'
+    $script:hpEsCalls = 0
+    Invoke-HeadEvidenceCheck
+    Check (($script:headBackend -ceq 'vendor-udp') -and ($script:hpEsCalls -eq 0)) '(5) under vendor-udp the evidence check does nothing'
+    $script:headBackend = 'plc-sim'
+    Invoke-HpResolve (New-HpHb 'plc-sim' '127.0.0.1') $hpGateNoGo | Out-Null
+    Invoke-HeadBackendLatch 'head_backend_evidence' 'probe'
+    Check (($script:headBackend -ceq 'refused') -and ($script:headBackendWhy -ceq 'probe')) '(5) the latch records its reason'
+    $script:headBackend = 'vendor-udp'
+    Check ((Submit-HeadPlcOp).code -ceq 'head_backend_refused') '(5) every PLC operation answers head_backend_refused until S9'
+    Check (([string](Get-HeadArmRefusal)).Contains('head PLC not wired')) '(5) the arm refusal says the head PLC is not wired'
+} catch { "FAIL (5) the evidence and latch checks threw: " + $_.Exception.Message; $fails++ }
+
+# ============ (6) the PowerShell 7 and 5.1 guards over the three files, read by their syntax tree (step S3) ============
+foreach ($pf in @('headplc.ps1', 'webui-server.ps1', 'cycle.ps1')) {
+    try {
+        $gp = Join-Path $Root $pf
+        $gTk = $null
+        $gEr = $null
+        $gAst = [System.Management.Automation.Language.Parser]::ParseFile($gp, [ref]$gTk, [ref]$gEr)
+        $gBad = @()
+        foreach ($t in $gTk) {
+            if (@('QuestionQuestion', 'QuestionQuestionEquals', 'QuestionDot', 'QuestionLBracket', 'AndAnd', 'OrOr') -contains [string]$t.Kind) { $gBad += ('line ' + $t.Extent.StartLineNumber + ' ' + $t.Text) }
+        }
+        foreach ($nd in @($gAst.FindAll({ param($a) @('TernaryExpressionAst', 'PipelineChainAst') -contains $a.GetType().Name }, $true))) {
+            $gBad += ('line ' + $nd.Extent.StartLineNumber + ' ' + $nd.GetType().Name)
+        }
+        $gText = [System.IO.File]::ReadAllText($gp)
+        foreach ($w in @(('-As' + 'Hashtable'), ('-Par' + 'allel'), ('Join' + '-String'), ('System.Text' + '.Json'))) {
+            if ($gText.Contains($w)) { $gBad += $w }
+        }
+        $gBytes = [System.IO.File]::ReadAllBytes($gp)
+        $gBom = (($gBytes.Length -ge 3) -and ($gBytes[0] -eq 0xEF) -and ($gBytes[1] -eq 0xBB) -and ($gBytes[2] -eq 0xBF))
+        $gCr = @($gBytes | Where-Object { $_ -eq 13 }).Count
+        Check (($null -eq $gEr) -or (@($gEr).Count -eq 0)) ('(6) ' + $pf + ' parses with no error')
+        Check ($gBad.Count -eq 0) ('(6) ' + $pf + ' has none of the PowerShell 7 tokens or words that Windows PowerShell 5.1 lacks' + $(if ($gBad.Count -gt 0) { ': ' + ($gBad -join '; ') } else { '' }))
+        Check ($gBom -and ($gCr -eq 0)) ('(6) ' + $pf + ' starts with a UTF-8 BOM and has LF line endings only')
+    } catch { "FAIL (6) " + $pf + " could not be scanned: " + $_.Exception.Message; $fails++ }
+}
+
+# ============ (7) Try-ConnectZmc: four callers, and its own refusal first (section 1.2) ============
+try {
+    $wTk = $null
+    $wEr = $null
+    $wAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'webui-server.ps1'), [ref]$wTk, [ref]$wEr)
+    $tcCalls = @($wAst.FindAll({ param($a) ($a -is [System.Management.Automation.Language.CommandAst]) -and ($a.GetCommandName() -ceq 'Try-ConnectZmc') }, $true))
+    $tcOwners = @()
+    foreach ($tc in $tcCalls) {
+        $owner = '<top>'
+        $up = $tc.Parent
+        while ($null -ne $up) {
+            if ($up -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $owner = $up.Name; break }
+            $up = $up.Parent
+        }
+        $tcOwners += $owner
+    }
+    $tcWant = @('<top>', '<top>', 'Invoke-Supervision', 'Sync-Hardware-State') | Sort-Object
+    $tcGot = @($tcOwners | Sort-Object)
+    Check ((@($tcGot) -join ',') -ceq (@($tcWant) -join ',')) ('(7) Try-ConnectZmc has exactly the four callers of section 1.2 (found: ' + ($tcGot -join ', ') + ')')
+    $tcFn = @($wAst.FindAll({ param($a) ($a -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($a.Name -ceq 'Try-ConnectZmc') }, $true))[0]
+    $tcFirst = $tcFn.Body.Statements[0]
+    Check (($tcFirst -is [System.Management.Automation.Language.IfStatementAst]) -and $tcFirst.Extent.Text.Contains('forbids a machine') -and $tcFirst.Extent.Text.Contains("'plc-sim'")) '(7) the refusal is the first statement of Try-ConnectZmc, before any ping or ZMC call'
+} catch { "FAIL (7) the Try-ConnectZmc checks threw: " + $_.Exception.Message; $fails++ }
+
+# ============ (8) machine_sim is the only file that sets the simulated marker (section 1.5) ============
+try {
+    $zsPat = 'zmc' + 'Simulated\s*='
+    $zsHits = @()
+    foreach ($zf in @(Get-ChildItem -LiteralPath $Root -Recurse -File -Filter '*.ps1')) {
+        if (($zf.FullName -match '[\\/]\.git[\\/]') -or ($zf.FullName -ceq $PSCommandPath)) { continue }
+        if ([System.IO.File]::ReadAllText($zf.FullName) -cmatch $zsPat) { $zsHits += $zf.FullName }
+    }
+    Check (($zsHits.Count -eq 1) -and ($zsHits[0] -like '*machine_sim.ps1')) ('(8) only scripts/sim/machine_sim.ps1 sets the simulated marker (found: ' + (@($zsHits | ForEach-Object { Split-Path -Leaf $_ }) -join ', ') + ')')
+    Check ([System.IO.File]::ReadAllText((Join-Path $Root 'scripts/sim/machine_sim.ps1')).Contains('$script:zmcSimulated = $true')) '(8) machine_sim sets $script:zmcSimulated to $true'
+} catch { "FAIL (8) the simulated-marker scan threw: " + $_.Exception.Message; $fails++ }
+
+# ============ (9) the committed example and the ignore rule (section 1.1) ============
+try {
+    $giLines = @([System.IO.File]::ReadAllText((Join-Path $Root '.gitignore')) -split "`n" | ForEach-Object { $_.TrimEnd("`r") })
+    Check ($giLines -ccontains '/head-backend.json') '(9) .gitignore ignores /head-backend.json, the per-machine file'
+    $exText = [System.IO.File]::ReadAllText((Join-Path $Root 'head-backend.example.json'), (New-Object System.Text.UTF8Encoding($false, $true)))
+    $exRes = Invoke-HpResolve $exText ''
+    Check ($exRes.backend -ceq 'vendor-udp') '(9) head-backend.example.json resolves to vendor-udp, the default'
+} catch { "FAIL (9) the example or the ignore rule could not be checked: " + $_.Exception.Message; $fails++ }
 
 "failures: $fails"
 if ($fails -gt 0) { exit 1 }

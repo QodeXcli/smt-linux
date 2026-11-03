@@ -1,0 +1,300 @@
+# Step S3 (docs/HEAD-BACKEND.md sections 1.2, 1.3, 1.5, 3.1 and 4.2): the head PLC code stays behind its guards. It reads
+# headplc.ps1, webui-server.ps1 and the other root scripts by their syntax trees, and nothing else: it opens no socket, starts no
+# process and moves nothing.
+#
+# What it checks:
+#   (1) webui-server.ps1 dot-sources headplc.ps1 behind Test-Path. The backend default (vendor-udp) comes before the resolution,
+#       and the resolution (Resolve-HeadBackend) comes before the first top-level Try-ConnectZmc call.
+#   (2) Of the root-level scripts, only webui-server.ps1 calls a function that headplc.ps1 defines, and it calls exactly four:
+#       Resolve-HeadBackend, Invoke-HeadEvidenceCheck, Invoke-HeadBackendLatch and Get-HeadArmRefusal. Each call sits inside a
+#       try block, inside an if that tests $script:headBackend or ${function:<the callee>}. The other root scripts do not name any
+#       headplc function at all, in code or in comments, so a parse error in one of them cannot hide a call.
+#   (3) headplc.ps1 calls none of the functions that send to a board or move a machine (the frame senders, Try-ConnectZmc,
+#       Invoke-Arm, the stop and supervision functions), and none of the process, web or ping commands. It calls Enter-SafeState
+#       from one place only, Invoke-HeadBackendLatch, behind ${function:Enter-SafeState}.
+#   (4) Invoke-Arm's first statement is the head-backend refusal, so no halt is released under any other backend.
+#   (5) Invoke-SentinelDoor sends its head frames (the 106r and the blow-close frames, exactly two calls) only in the else branch
+#       of a head-backend test, and that branch records one not_applicable entry for the head frames.
+#   (6) The stop table carries the backend to the door's runspace (section 3.1), and no headplc function name is defined in any
+#       other root script.
+#
+# What it does NOT prove: that the guards are correct in every path, that the resolver is right, or anything about the PLC, the
+# machine or any gate. Its checks are static: a green run says the calls are where section 9.3 says they are. The PowerShell 5.1
+# run of this file is the one that matters for the machine PC, and it has not been done for this step.
+#
+#   pwsh -NoProfile -File scripts/test_head_backend_isolation.ps1                          (CI)
+#   %WINDIR%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\test_head_backend_isolation.ps1
+#                                                                                (the machine PC)
+
+$Root = Split-Path -Parent $PSScriptRoot
+$fails = 0
+function Check([bool]$ok, [string]$what) {
+    if ($ok) { '  ok    ' + $what } else { 'FAIL  ' + $what; $script:fails = $script:fails + 1 }
+}
+
+# Parses one file. Returns the tree and the number of parse errors.
+function Read-Tree([string]$path) {
+    $tk = $null
+    $er = $null
+    $tree = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tk, [ref]$er)
+    $n = 0
+    if ($null -ne $er) { $n = @($er).Count }
+    return [pscustomobject]@{ Tree = $tree; Errors = $n }
+}
+
+# The nearest ancestor of a node whose type name is the given one, or $null.
+function Get-Ancestor($node, [string]$typeName) {
+    $p = $node.Parent
+    while ($null -ne $p) {
+        if ($p.GetType().Name -ceq $typeName) { return $p }
+        $p = $p.Parent
+    }
+    return $null
+}
+
+# Whether a call sits in the try (its body or its catch) and in an if whose first condition tests the head backend or the
+# callee's ${function:} guard. The try must lie between the call and that if.
+function Test-GuardedCall($call, [string]$callee) {
+    $seenTry = $false
+    $node = $call.Parent
+    while ($null -ne $node) {
+        if ($node.GetType().Name -ceq 'TryStatementAst') { $seenTry = $true }
+        if ($node.GetType().Name -ceq 'IfStatementAst') {
+            $cond = $node.Clauses[0].Item1.Extent.Text
+            if ($seenTry -and ($cond.Contains('headBackend') -or $cond.Contains('function:' + $callee))) { return $true }
+        }
+        if ($node.GetType().Name -ceq 'FunctionDefinitionAst') { break }
+        $node = $node.Parent
+    }
+    return $false
+}
+
+# Whether a node lies inside the else branch of an if that tests the head backend, below the given function.
+function Test-InBackendElse($node, $fnAst) {
+    $p = $node.Parent
+    while ($null -ne $p) {
+        if ([object]::ReferenceEquals($p, $fnAst)) { break }
+        if ($p.GetType().Name -ceq 'IfStatementAst' -and $null -ne $p.ElseCase) {
+            $cond = $p.Clauses[0].Item1.Extent.Text
+            $e = $p.ElseCase.Extent
+            if ($cond.Contains('headBackend') -and ($node.Extent.StartOffset -ge $e.StartOffset) -and ($node.Extent.EndOffset -le $e.EndOffset)) { return $true }
+        }
+        $p = $p.Parent
+    }
+    return $false
+}
+
+# All command calls in a tree, as a flat array.
+function Get-Commands($tree) {
+    return @($tree.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] }, $true))
+}
+
+# ============ the names headplc.ps1 defines, read from its syntax tree ============
+$hpPath = Join-Path $Root 'headplc.ps1'
+$hpRead = Read-Tree $hpPath
+$hpNames = @()
+$hpCmds = @()
+try {
+    Check ($hpRead.Errors -eq 0) '(2) headplc.ps1 parses with no error'
+    $hpDefs = @($hpRead.Tree.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))
+    foreach ($d in $hpDefs) { $hpNames += [string]$d.Name }
+    Check ($hpNames.Count -ge 20) ('(2) headplc.ps1 defines its functions (found ' + $hpNames.Count + ')')
+    $hpCmds = Get-Commands $hpRead.Tree
+} catch {
+    'FAIL  (2) the headplc.ps1 names could not be read: ' + $_.Exception.Message
+    $fails = $fails + 1
+}
+
+# ============ (1) the dot-source, the default, the resolution, and the first top-level Try-ConnectZmc ============
+try {
+    $wPath = Join-Path $Root 'webui-server.ps1'
+    $wRead = Read-Tree $wPath
+    Check ($wRead.Errors -eq 0) '(1) webui-server.ps1 parses with no error'
+    $wCmds = Get-Commands $wRead.Tree
+    $dots = @()
+    foreach ($c in $wCmds) {
+        if (($c.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot) -and $c.Extent.Text.Contains('headplc.ps1')) { $dots += $c }
+    }
+    Check ($dots.Count -eq 1) ('(1) webui-server.ps1 dot-sources headplc.ps1 once (found ' + $dots.Count + ')')
+    $dotIf = $null
+    if ($dots.Count -eq 1) { $dotIf = Get-Ancestor $dots[0] 'IfStatementAst' }
+    Check (($null -ne $dotIf) -and $dotIf.Clauses[0].Item1.Extent.Text.Contains('Test-Path')) '(1) the dot-source sits behind Test-Path, so a missing headplc.ps1 is handled, not thrown'
+    $dotLine = 0
+    if ($dots.Count -ge 1) { $dotLine = $dots[0].Extent.StartLineNumber }
+    $resLine = 0
+    $resCalls = @()
+    foreach ($c in $wCmds) { if ($c.GetCommandName() -ceq 'Resolve-HeadBackend') { $resCalls += $c } }
+    if ($resCalls.Count -ge 1) { $resLine = $resCalls[0].Extent.StartLineNumber }
+    $defLine = 0
+    $defs = @($wRead.Tree.FindAll({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true))
+    foreach ($a in $defs) {
+        if ($a.Extent.Text -ceq ('$script:headBackend = ' + "'vendor-udp'")) { $defLine = $a.Extent.StartLineNumber; break }
+    }
+    Check (($defLine -gt 0) -and ($defLine -lt $resLine)) ('(1) the default backend (vendor-udp, line ' + $defLine + ') is set before the resolution (line ' + $resLine + ')')
+    Check (($dotLine -gt 0) -and ($dotLine -lt $resLine)) ('(1) headplc.ps1 is loaded (line ' + $dotLine + ') before the resolution (line ' + $resLine + ')')
+    $firstTop = 0
+    foreach ($c in $wCmds) {
+        if ($c.GetCommandName() -ceq 'Try-ConnectZmc') {
+            $inFn = Get-Ancestor $c 'FunctionDefinitionAst'
+            if ($null -eq $inFn) {
+                if (($firstTop -eq 0) -or ($c.Extent.StartLineNumber -lt $firstTop)) { $firstTop = $c.Extent.StartLineNumber }
+            }
+        }
+    }
+    Check (($resLine -gt 0) -and ($resLine -lt $firstTop)) ('(1) the resolution (line ' + $resLine + ') comes before the first top-level Try-ConnectZmc call (line ' + $firstTop + ')')
+} catch {
+    'FAIL  (1) the dot-source and resolution checks threw: ' + $_.Exception.Message
+    $fails = $fails + 1
+}
+
+# ============ (2) the callers of headplc.ps1 functions, over the root-level scripts ============
+try {
+    $rootFiles = @(Get-ChildItem -LiteralPath $Root -File -Filter '*.ps1' | Where-Object { $_.Name -cne 'headplc.ps1' })
+    $hitsInServer = @()
+    $serverGuarded = @()
+    $otherHits = @()
+    foreach ($f in $rootFiles) {
+        if ($f.Name -ceq 'webui-server.ps1') {
+            foreach ($c in $wCmds) {
+                $nm = [string]$c.GetCommandName()
+                if (($nm -ne '') -and ($hpNames -contains $nm)) {
+                    $hitsInServer += $nm
+                    $serverGuarded += ($nm + '@' + $c.Extent.StartLineNumber + '=' + [string](Test-GuardedCall $c $nm))
+                }
+            }
+        } else {
+            $text = [System.IO.File]::ReadAllText($f.FullName)
+            foreach ($n in $hpNames) {
+                if ([regex]::IsMatch($text, '(?i)\b' + [regex]::Escape($n) + '\b')) { $otherHits += ($f.Name + ' names ' + $n) }
+            }
+        }
+    }
+    $wantHits = @('Get-HeadArmRefusal', 'Invoke-HeadBackendLatch', 'Invoke-HeadEvidenceCheck', 'Resolve-HeadBackend')
+    $gotHits = @($hitsInServer | Sort-Object)
+    Check (((@($gotHits)) -join ',') -ceq ((@($wantHits)) -join ',')) ('(2) webui-server.ps1 calls exactly the four headplc functions (found: ' + ($gotHits -join ', ') + ')')
+    $unguarded = @($serverGuarded | Where-Object { $_.EndsWith('=False') })
+    Check ($unguarded.Count -eq 0) ('(2) every headplc call in webui-server.ps1 is inside a try and an if on the backend or its ${function:} guard' + $(if ($unguarded.Count -gt 0) { ' (unguarded: ' + ($unguarded -join '; ') + ')' } else { '' }))
+    Check ($otherHits.Count -eq 0) ('(2) no other root-level script names a headplc function' + $(if ($otherHits.Count -gt 0) { ' (' + ($otherHits -join '; ') + ')' } else { '' }))
+} catch {
+    'FAIL  (2) the caller scan threw: ' + $_.Exception.Message
+    $fails = $fails + 1
+}
+
+# ============ (3) headplc.ps1 calls nothing that sends to a board or moves a machine ============
+try {
+    $forbidden = @('Send-Head-Udp', 'Send-Gantry-Udp', 'Send-SentinelFrame', 'Try-ConnectZmc', 'Invoke-Arm', 'Invoke-SoftwareStop',
+        'Invoke-Supervision', 'Sync-Hardware-State', 'Invoke-SentinelDoor', 'Invoke-WebRequest', 'Invoke-RestMethod', 'Start-Process',
+        'Start-Job', 'Start-ThreadJob', 'Register-ObjectEvent', 'Test-Connection', 'Test-NetConnection')
+    $badCalls = @()
+    $enterCalls = @()
+    foreach ($c in $hpCmds) {
+        $nm = [string]$c.GetCommandName()
+        if (($nm -ne '') -and ($forbidden -contains $nm)) { $badCalls += ($nm + '@' + $c.Extent.StartLineNumber) }
+        if ($nm -ceq 'Enter-SafeState') { $enterCalls += $c }
+    }
+    Check ($badCalls.Count -eq 0) ('(3) headplc.ps1 calls none of the board, arm, stop, process or network commands' + $(if ($badCalls.Count -gt 0) { ' (' + ($badCalls -join '; ') + ')' } else { '' }))
+    $hpText = [System.IO.File]::ReadAllText($hpPath)
+    Check ((-not $hpText.Contains('UdpClient')) -and (-not $hpText.Contains('TcpClient')) -and (-not $hpText.Contains('Sockets.Socket'))) '(3) headplc.ps1 names no socket class'
+    Check ($enterCalls.Count -eq 1) ('(3) headplc.ps1 calls Enter-SafeState once (found ' + $enterCalls.Count + ')')
+    if ($enterCalls.Count -eq 1) {
+        $encl = Get-Ancestor $enterCalls[0] 'FunctionDefinitionAst'
+        $encName = ''
+        if ($null -ne $encl) { $encName = [string]$encl.Name }
+        Check ($encName -ceq 'Invoke-HeadBackendLatch') '(3) that call is in Invoke-HeadBackendLatch, the only latch'
+        $guardIf = Get-Ancestor $enterCalls[0] 'IfStatementAst'
+        $gOk = ($null -ne $guardIf) -and $guardIf.Clauses[0].Item1.Extent.Text.Contains('function:Enter-SafeState')
+        Check $gOk '(3) that call sits behind ${function:Enter-SafeState}, so a missing server function is not thrown'
+    }
+} catch {
+    'FAIL  (3) the headplc.ps1 call scan threw: ' + $_.Exception.Message
+    $fails = $fails + 1
+}
+
+# ============ (4) Invoke-Arm refuses first, before any halt is released ============
+try {
+    $armFns = @($wRead.Tree.FindAll({ param($a) ($a -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($a.Name -ceq 'Invoke-Arm') }, $true))
+    Check ($armFns.Count -eq 1) ('(4) Invoke-Arm is defined once (found ' + $armFns.Count + ')')
+    if ($armFns.Count -eq 1) {
+        $armBody = @($armFns[0].Body.Statements)
+        $first = $armBody[0]
+        $firstOk = $false
+        if ($first -is [System.Management.Automation.Language.IfStatementAst]) {
+            $aCond = $first.Clauses[0].Item1.Extent.Text
+            $aBody = $first.Clauses[0].Item2.Extent.Text
+            $firstOk = $aCond.Contains('headBackend') -and $aCond.Contains("-cne 'vendor-udp'") -and $aBody.Contains('return') -and $aBody.Contains('Get-HeadArmRefusal')
+        }
+        Check $firstOk '(4) the first statement of Invoke-Arm is the head-backend refusal, which returns before any halt is released'
+    }
+} catch {
+    'FAIL  (4) the Invoke-Arm check threw: ' + $_.Exception.Message
+    $fails = $fails + 1
+}
+
+# ============ (5) Invoke-SentinelDoor: the head frames only under vendor-udp, and one not_applicable entry otherwise ============
+try {
+    $doorFns = @($wRead.Tree.FindAll({ param($a) ($a -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($a.Name -ceq 'Invoke-SentinelDoor') }, $true))
+    Check ($doorFns.Count -eq 1) ('(5) Invoke-SentinelDoor is defined once (found ' + $doorFns.Count + ')')
+    if ($doorFns.Count -eq 1) {
+        $door = $doorFns[0]
+        $doorCmds = Get-Commands $door
+        $headSends = @()
+        $directSends = 0
+        foreach ($c in $doorCmds) {
+            $nm = [string]$c.GetCommandName()
+            if ($nm -ceq 'Send-Head-Udp') { $directSends++ }
+            if (($nm -ceq 'Send-SentinelFrame') -and ($c.CommandElements.Count -ge 2)) {
+                $a1 = $c.CommandElements[1]
+                if (($a1 -is [System.Management.Automation.Language.StringConstantExpressionAst]) -and ($a1.Value -ceq 'head')) { $headSends += $c }
+            }
+        }
+        Check ($headSends.Count -eq 2) ('(5) Invoke-SentinelDoor has exactly two head frames, the 106r and the blow-close loop (found ' + $headSends.Count + ')')
+        Check ($directSends -eq 0) '(5) Invoke-SentinelDoor never calls Send-Head-Udp directly; it goes through Send-SentinelFrame'
+        $allInElse = $headSends.Count -gt 0
+        foreach ($h in $headSends) { if (-not (Test-InBackendElse $h $door)) { $allInElse = $false } }
+        Check $allInElse '(5) every head frame of the door is in the else branch of a test on the head backend'
+        $backendIf = $null
+        $ifs = @($door.FindAll({ param($a) $a -is [System.Management.Automation.Language.IfStatementAst] }, $true))
+        foreach ($i in $ifs) {
+            if (($null -ne $i.ElseCase) -and $i.Clauses[0].Item1.Extent.Text.Contains('headBackend')) { $backendIf = $i; break }
+        }
+        Check ($null -ne $backendIf) '(5) the door has an if on the head backend with an else branch'
+        if ($null -ne $backendIf) {
+            $naCount = 0
+            $naInIf = $false
+            foreach ($c in $doorCmds) {
+                if ([string]$c.GetCommandName() -ceq 'Add-SentinelNotApplicable') {
+                    $naCount++
+                    if (($c.Extent.StartOffset -ge $backendIf.Clauses[0].Item2.Extent.StartOffset) -and ($c.Extent.EndOffset -le $backendIf.Clauses[0].Item2.Extent.EndOffset)) { $naInIf = $true }
+                }
+            }
+            Check ($naCount -eq 1 -and $naInIf) '(5) the if branch of that test records one not_applicable entry for the head frames'
+        }
+    }
+} catch {
+    'FAIL  (5) the door check threw: ' + $_.Exception.Message
+    $fails = $fails + 1
+}
+
+# ============ (6) the stop table and the door's runspace carry the backend; no name clash with other root scripts ============
+try {
+    $wText = [System.IO.File]::ReadAllText((Join-Path $Root 'webui-server.ps1'))
+    $stopCopies = [regex]::Matches($wText, [regex]::Escape('headBackend = $script:headBackend')).Count
+    $doorCopies = [regex]::Matches($wText, [regex]::Escape('$script:headBackend = $s.headBackend')).Count
+    Check ($stopCopies -eq 1) ('(6) the stop table carries the backend to the door (found ' + $stopCopies + ')')
+    Check ($doorCopies -eq 1) ('(6) the door runspace copies the backend from the stop table once (found ' + $doorCopies + ')')
+    $clashes = @()
+    foreach ($f in @(Get-ChildItem -LiteralPath $Root -File -Filter '*.ps1' | Where-Object { $_.Name -cne 'headplc.ps1' })) {
+        $tr = Read-Tree $f.FullName
+        foreach ($d in @($tr.Tree.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))) {
+            if ($hpNames -contains [string]$d.Name) { $clashes += ($f.Name + ' defines ' + $d.Name) }
+        }
+    }
+    Check ($clashes.Count -eq 0) ('(6) no other root-level script defines a headplc function name' + $(if ($clashes.Count -gt 0) { ' (' + ($clashes -join '; ') + ')' } else { '' }))
+} catch {
+    'FAIL  (6) the stop-table or name-clash check threw: ' + $_.Exception.Message
+    $fails = $fails + 1
+}
+
+"failures: $fails"
+if ($fails -gt 0) { exit 1 }
+exit 0

@@ -40,3 +40,6 @@ __pycache__/
 
 # The air-run ledger (docs/SETUP-STATUS.md): one line per completed air run, written by the cycle executor on the machine PC. Machine data.
 /air-runs.jsonl
+
+# The per-machine head backend selection (docs/HEAD-BACKEND.md section 1.1, step S3). A missing file means vendor-udp.
+/head-backend.json

@@ -1370,6 +1370,9 @@ function Reset-SimWorld([hashtable]$o = @{}) {
     $script:HeadIp = "192.0.2.2"; $script:GantryIp = "192.0.2.1"; $script:ZmcIp = "127.0.0.1"; $script:Port = 8080; $script:headPort = 2000
     $script:monoClock = New-Object SimWatch $true
     $script:controllerConnected = $true
+    # Machine evidence (docs/HEAD-BACKEND.md section 1.5): this stand-in is not a machine, so its ZMC and its gantry report are marked
+    # simulated. No other file sets this, and webui-server.ps1 never does.
+    $script:zmcSimulated = $true
     $script:zmcHandle = [IntPtr]1
     $v = Get-SimServerValues @('cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'zTimingCfg')
     $script:cal = $v.cal; $script:gantryCfg = $v.gantryCfg; $script:homingCfg = $v.homingCfg; $script:headCfg = $v.headCfg

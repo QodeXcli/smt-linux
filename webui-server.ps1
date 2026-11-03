@@ -19,12 +19,31 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 # no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2)
 # undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
 if (Test-Path -LiteralPath (Join-Path $scriptDir 'cycle.ps1')) { . (Join-Path $scriptDir 'cycle.ps1') }
+# The head backend (docs/HEAD-BACKEND.md sections 1 and 3.1, step S3): headplc.ps1 holds the resolver, the gate and mode checks, the
+# machine-evidence latch and the refusals. It is loaded behind Test-Path, as cycle.ps1 is. ⚠ Nothing in it is a safety function, and
+# the standing residuals hold: under plc the head leg of a software stop reaches no device in this step (pending decision 16).
+if (Test-Path -LiteralPath (Join-Path $scriptDir 'headplc.ps1')) { . (Join-Path $scriptDir 'headplc.ps1') }
 $webuiDir = Join-Path $scriptDir "smt-linux-claude-pick-and-place-software-yl6sia\webui"
 if (-not (Test-Path $webuiDir)) {
     $webuiDir = Join-Path $scriptDir "webui"
 }
 
 $stateFile = Join-Path $scriptDir "machine-state.json"
+# The head backend (docs/HEAD-BACKEND.md section 1.2): resolved once, here, before the first Try-ConnectZmc call, and never again while
+# the process runs. No head-backend.json means vendor-udp, as before. A file that cannot be read or checked, or a headplc.ps1 that did
+# not load, latches refused, and nothing falls back to vendor-udp (section 1.3). ⚠ Not a safety function: the standing residuals hold.
+$script:headBackend = 'vendor-udp'
+$script:headBackendWhy = 'no head-backend.json'
+$hbFile = Join-Path (Split-Path $stateFile) 'head-backend.json'
+if (Test-Path -LiteralPath $hbFile) {
+    if ($null -ne ${function:Resolve-HeadBackend}) {
+        try {
+            $hbRes = Resolve-HeadBackend $hbFile (Join-Path (Join-Path $scriptDir 'docs') 'HEAD-PLC-GATE.json') (Join-Path (Join-Path $scriptDir 'docs') 'SAFETY-RESIDUALS.md') $ZmcIp $GantryIp $HeadIp
+            $script:headBackend = [string]$hbRes.backend
+            $script:headBackendWhy = [string]$hbRes.why
+        } catch { $script:headBackend = 'refused'; $script:headBackendWhy = 'resolver threw: ' + $_.Exception.Message }
+    } else { $script:headBackend = 'refused'; $script:headBackendWhy = 'head-backend.json present but headplc.ps1 not loaded' }
+}
 $jobFile = Join-Path $scriptDir "job.json"
 # One line per finished run, and the counters the operator page shows. Kept apart so the
 # counters can be zeroed for a new job or shift without losing the history.
@@ -689,6 +708,13 @@ $script:lastConnectTry = [DateTime]::MinValue
 # Invoke-StartRestState's extra attempt is made this way, because its RAPIDSTOP(2) and WDOG=0 must come
 # before any relink; Sync-Hardware-State relinks Y2 after them, as it does at any sync.
 function Try-ConnectZmc([switch]$NoRelink) {
+    # The head backend (docs/HEAD-BACKEND.md section 1.2): under plc-sim and plc-bench no machine may be connected, so this refuses
+    # before any ping or ZMC call, for all four of its callers. The refusal is journaled once, not on every try.
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        $zmcRefusal = 'ZMC connection refused: head backend ' + [string]$script:headBackend + ' forbids a machine'
+        if ([string]$script:zmcRefusalText -cne $zmcRefusal) { $script:zmcRefusalText = $zmcRefusal; Write-JournalZmcConnect $false $null $zmcRefusal }
+        return $false
+    }
     if (([DateTime]::Now - $script:lastConnectTry).TotalSeconds -lt 10) { return $false }
     $script:lastConnectTry = [DateTime]::Now
     try {
@@ -918,6 +944,9 @@ $script:gantryUdpError = ""
 $headPort = 2000
 
 function Send-Head-Udp([string]$cmd) {
+    # The head backend guard (docs/HEAD-BACKEND.md section 3.1): under any backend other than vendor-udp no UDP head frame leaves this
+    # PC. It fails closed and never translates. Pending decision 16: no head stop leg exists until steps S5 and S6.
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { $script:headUdpError = 'head backend is ' + [string]$script:headBackend + ': no UDP head frame'; return $false }
     try {
         $port = 2000
         if ($script:headPort) { $port = [int]$script:headPort }
@@ -1592,6 +1621,12 @@ function Read-HeadReport([long]$sinceSeq = -1) {
 # gaining or losing the port and any foreign sender, measure each board's rate over at least 1 s, and
 # put the listener's state in $machineState.boards for /api/status. Emits nothing.
 function Update-BoardReports {
+    # The head backend (docs/HEAD-BACKEND.md section 1.5, headplc.ps1): under plc-sim, plc-bench and plc-t13 the machine-evidence latch
+    # and the end of the T13 window are checked on every tick. A throw latches refused, which fails closed. This is a proxy, not a
+    # safety function, and an E-stop press is still recorded nowhere.
+    if ((([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench') -or ([string]$script:headBackend -ceq 'plc-t13')) -and ($null -ne ${function:Invoke-HeadEvidenceCheck})) {
+        try { Invoke-HeadEvidenceCheck } catch { Invoke-HeadBackendLatch 'head_backend_evidence' ('the evidence check threw: ' + $_.Exception.Message) }
+    }
     $s = $script:boardRx
     if ($null -eq $s) { return }
     try {
@@ -2802,6 +2837,15 @@ function Invoke-StartRestState {
 # arms first when it has to (owner, 2026-10-18: one button). What happened to the gantry is
 # left in $script:armGantryMsg; $machineState.gantry_enabled says whether it is live.
 function Invoke-Arm {
+    # The head backend (docs/HEAD-BACKEND.md section 4.2, step S3): under any backend other than vendor-udp the arm is refused before any
+    # halt is released, and armed stays false. Step S11 adds the head PLC's arm sequence and the Reset route's check on $script:armRefusal,
+    # so until then this refusal is the whole of the plc arm (pending decision 16 is not involved in it).
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+        if ($null -ne ${function:Get-HeadArmRefusal}) {
+            try { $script:armRefusal = Get-HeadArmRefusal } catch { $script:armRefusal = 'head_backend_refused: head PLC not wired' }
+        } else { $script:armRefusal = 'head_backend_refused: head PLC not wired' }
+        return
+    }
     # Arming is what releases the feeders a stop halted (Clear-FeederQueue): the operator's
     # authorisation, never something a stop or a timer undoes on its own.
     if ($null -ne $feederSync) { $feederSync.halt = $false }
@@ -7798,6 +7842,8 @@ $stopSync = [hashtable]::Synchronized(@{
     # Refusals that were not kept, because 64 were already waiting for the tick. Reported as sentinel_refused_dropped.
     refusedDropped = [long]0
     refusals = (New-Object System.Collections.ArrayList)
+    # The head backend, for the door's runspace (docs/HEAD-BACKEND.md section 3.1). The guard there reads it.
+    headBackend = $script:headBackend
     # The text of Send-Head-Udp and Send-Gantry-Udp, which the door's runspace defines for itself (below).
     senderText = ""
 })
@@ -7831,9 +7877,11 @@ function Invoke-SoftwareStop([string]$via = "", [string]$path = "", [string]$cau
     $script:lastStop = $null
     Invoke-Stop "Software STOP" $cause $stopVia
     $machineState.homing_active = $false
-    $frames = @(); $notSent = @(); $zmcSent = $false
+    $frames = @(); $notSent = @(); $notApplicable = @(); $zmcSent = $false
     if ($null -ne $script:lastStop) {
         foreach ($fr in @($script:lastStop.frames)) {
+            # An entry marked not applicable (docs/HEAD-BACKEND.md section 3.1) is in neither list: it was never a frame this PC could send.
+            if ($fr.na -eq $true) { $notApplicable += [string]$fr.f; continue }
             if ($fr.ok -eq $false) { $notSent += [string]$fr.f } else { $frames += [string]$fr.f }
             if ($fr.f -eq "RAPIDSTOP(2)") { $zmcSent = $true }
         }
@@ -7864,6 +7912,7 @@ function Invoke-SoftwareStop([string]$via = "", [string]$path = "", [string]$cau
         shown = [string]$machineState.last
     }
     if ($notSent.Count) { $journalData.frames_not_sent = $notSent }
+    if ($notApplicable.Count) { $journalData.frames_not_applicable = $notApplicable }
     Write-Journal "stop.software" "Software STOP: stop frames sent, none acknowledged." $journalData "machine"
 }
 
@@ -8845,6 +8894,8 @@ $stopSentinelWorker = {
     $script:gantryUdp = $null
     $script:headUdpError = ""
     $script:gantryUdpError = ""
+    # The head backend, copied from the stop table (docs/HEAD-BACKEND.md section 3.1). Read by the guard and by Invoke-SentinelDoor.
+    $script:headBackend = $s.headBackend
     # The frames the current request's STOP sent, and how many of them did not leave this PC (Invoke-SentinelRequest's answer).
     $script:doorFrameCount = 0
     $script:doorNotSentCount = 0
@@ -8878,6 +8929,12 @@ $stopSentinelWorker = {
         [void]$rec.frames.Add([ordered]@{ f = $f; ms = $ms; ok = $ok })
         $script:doorFrameCount = [int]$script:doorFrameCount + 1
         if (-not $ok) { $script:doorNotSentCount = [int]$script:doorNotSentCount + 1 }
+    }
+    # One entry for a head frame that the backend does not send (docs/HEAD-BACKEND.md section 3.1). It is not a frame that left, it is
+    # counted in neither doorFrameCount nor doorNotSentCount, and so the 202 answer counts no head frame.
+    function Add-SentinelNotApplicable($rec, [string]$f) {
+        $ms = [Math]::Round([double]$s.clock.Elapsed.TotalMilliseconds - [double]$rec.t0, 2)
+        [void]$rec.frames.Add([ordered]@{ f = $f; ms = $ms; ok = $null; na = $true })
     }
     function Limit-SentinelText([string]$t) {
         if ($t.Length -gt 200) { return $t.Substring(0, 200) }
@@ -8913,20 +8970,27 @@ $stopSentinelWorker = {
                 $ok = Send-SentinelFrame "gantry" $f
                 Add-SentinelFrame $rec ($f + " gantry") $ok
             }
-            $ok = Send-SentinelFrame "head" "106r"
-            Add-SentinelFrame $rec "106r head" $ok
-            $open = $s.blowOpen
-            $nozzles = @()
-            if ($null -ne $open) {
-                [System.Threading.Monitor]::Enter($open.SyncRoot)
-                try { $nozzles = @($open.Keys) } finally { [System.Threading.Monitor]::Exit($open.SyncRoot) }
-            }
-            foreach ($n in $nozzles) {
-                $k = 0
-                if (-not [int]::TryParse([string]$n, [ref]$k) -or $k -lt 1 -or $k -gt 12) { continue }
-                $f = "00" + ($k + 12) + "q"
-                $ok = Send-SentinelFrame "head" $f
-                Add-SentinelFrame $rec ($f + " head") $ok
+            if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+                # Under a PLC backend this door sends neither the 106r nor the blow-close frames. One not_applicable entry stands for
+                # the head frames (docs/HEAD-BACKEND.md section 3.1; pending decision 16, since the head stop leg is steps S5 and S6).
+                # The entry records that the frame was not applicable. It never records that the frame was sent.
+                Add-SentinelNotApplicable $rec 'head: not_applicable (head PLC)'
+            } else {
+                $ok = Send-SentinelFrame "head" "106r"
+                Add-SentinelFrame $rec "106r head" $ok
+                $open = $s.blowOpen
+                $nozzles = @()
+                if ($null -ne $open) {
+                    [System.Threading.Monitor]::Enter($open.SyncRoot)
+                    try { $nozzles = @($open.Keys) } finally { [System.Threading.Monitor]::Exit($open.SyncRoot) }
+                }
+                foreach ($n in $nozzles) {
+                    $k = 0
+                    if (-not [int]::TryParse([string]$n, [ref]$k) -or $k -lt 1 -or $k -gt 12) { continue }
+                    $f = "00" + ($k + 12) + "q"
+                    $ok = Send-SentinelFrame "head" $f
+                    Add-SentinelFrame $rec ($f + " head") $ok
+                }
             }
             foreach ($f in "101n", "102n", "106r") {
                 $ok = Send-SentinelFrame "gantry" $f

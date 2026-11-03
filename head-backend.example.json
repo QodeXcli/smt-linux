@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "head": { "backend": "vendor-udp" },
+  "plc": {
+    "host": "127.0.0.1",
+    "port": 502,
+    "bench_session": null,
+    "z_pulses_per_mm": null,
+    "r_pulses_per_deg": null,
+    "z_max_down_mm": null,
+    "z_unknown_raise_max_mm": 2,
+    "abort_run_on_max_mm": null,
+    "abort_hold_ms": 5000,
+    "gantry_settle_ms": 150,
+    "lease_timeout_ms": 1500,
+    "valve_policy_on_stop": "hold",
+    "bench_session_cap_min": 30,
+    "motion": { "z_speed": 1000, "z_accel": 20000, "r_speed": 5900, "r_accel": 118000 }
+  },
+  "link": { "python": "C:\\Python314\\python.exe" }
+}

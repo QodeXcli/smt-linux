@@ -74,7 +74,7 @@ $journalAsts = @($top | Where-Object { $_ -is $A -and $journalNames -contains $_
 $journalState = ($journalAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $startIf = $top | Where-Object { $_ -is $I -and $_.Clauses[0].Item1.Extent.Text -eq '$null -ne $journalSync' } | Select-Object -First 1
 $want = 'Write-Journal', 'Add-JournalCount', 'Get-JournalStatus', 'Write-JournalZmcConnect', 'Write-JournalServerStart',
-    'Write-JournalException', 'Write-JournalHeadReset', 'Enter-SafeState', 'Test-EncoderLimits', 'Invoke-SoftwareStop', 'Test-StopRequested',
+    'Write-JournalException', 'Write-JournalHeadReset', 'Enter-SafeState', 'Test-EncoderLimits', 'Invoke-SoftwareStop', 'Invoke-StopHeadPlcFire', 'Test-StopRequested',
     'Sync-Hardware-State', 'Try-ConnectZmc', 'Invoke-Arm', 'Set-Datum',
     # production-cycle plan step 6: what Test-StopRequested calls to tell a STOP from other requests
     'Test-IsStopRequest',

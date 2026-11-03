@@ -7903,7 +7903,10 @@ function Invoke-SoftwareStop([string]$via = "", [string]$path = "", [string]$cau
         }
     }
     # Step S6: under a PLC backend the text is built from the legs (docs/HEAD-BACKEND.md section 8.3). Under vendor-udp it is the vendor statement, unchanged.
-    $vendorStop = ([string]$script:headBackend -ceq 'vendor-udp')
+    # The backend as New-StopLegs reads it: an empty value is vendor-udp there, so the text and the legs agree.
+    $backendNow = 'vendor-udp'
+    try { if ([string]$script:headBackend -ne '') { $backendNow = [string]$script:headBackend } } catch { }
+    $vendorStop = ($backendNow -ceq 'vendor-udp')
     $headStateNow = 'NOT SENT'
     if ($vendorStop) {
     $machineState.last = "SOFTWARE STOP: stop frames to the vendor boards (106r head; 101n, 102n, 106r gantry), " +

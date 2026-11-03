@@ -448,6 +448,9 @@ catch {
 # webui-server.ps1. The builders, the queue, the writers and the tick are checked here. The tick is Update-HeadPlcLink and
 # Apply-HeadPlcTicketRows, taken from webui-server.ps1 by their syntax trees. Send-HeadLinkLine is the stub of section (3), and
 # $script:sendAnswer makes a write fail. No socket is opened and nothing is sent.
+# Step S9d (docs/SAFETY-RESIDUALS.md, step S9d) adds three things to this section, checked in its last block: a RES st=DONE queues its DONE
+# row once, a RES st=LOST queues its LOST row, and a REFUSED or EXPIRED that moves a ticket from DONE queues one labelled row more. The
+# expectations of the S9c checks that describe those three are changed where the S9d entry says so (departure 4).
 try {
     $script:headBackend = 'plc-sim'
     $script:s9cEnter = @()
@@ -476,7 +479,14 @@ try {
     Check ([string](New-HeadPlcTicketRow 7 $tkX 'REFUSED' '').outcome -ceq 'refused: no reason given') '(5) a REFUSED row with no reason says so'
     Check ([string](New-HeadPlcTicketRow 7 $tkX 'REFUSED' 'busy').why -ceq 'busy') '(5) a REFUSED row carries its reason'
     Check ([string](New-HeadPlcTicketRow 7 $tkX 'EXPIRED' '').outcome -ceq 'expired: queued past the sidecar bound, reported by the sidecar as never sent') '(5) an EXPIRED row says what the sidecar reported'
-    Check (($null -eq (New-HeadPlcTicketRow 7 $tkX 'DROPPED' 'stop')) -and ($null -eq (New-HeadPlcTicketRow 7 $tkX 'LOST' 'unconfirmed')) -and ($null -eq (New-HeadPlcTicketRow 7 $tkX 'ACKED' ''))) '(5) no row for DROPPED, LOST or ACKED (the S9b restart rows keep their own writer)'
+    Check (($null -eq (New-HeadPlcTicketRow 7 $tkX 'DROPPED' 'stop')) -and ($null -eq (New-HeadPlcTicketRow 7 $tkX 'ACKED' ''))) '(5) no row for DROPPED or ACKED'
+    # Step S9d: a LOST row takes the outcome the caller puts on the ticket, and reads lost: unknown when the ticket has none. The S9b restart
+    # rows keep their own writer, so they do not pass through here.
+    Check (([string](New-HeadPlcTicketRow 7 @{ seq = [long]-1; op = 'MOVE_REL'; outcome = 'lost: unknown' } 'LOST' 'unconfirmed').outcome -ceq 'lost: unknown') -and ([string](New-HeadPlcTicketRow 7 $tkX 'LOST' 'unconfirmed').outcome -ceq 'lost: unknown') -and ([string](New-HeadPlcTicketRow 7 @{ seq = [long]-1; op = 'MOVE_REL'; outcome = 'lost: consumed' } 'LOST' 'x').outcome -ceq 'lost: consumed')) '(5) S9d: a LOST row takes the outcome the caller gives, and reads lost: unknown when it gives none'
+    Check ([string](New-HeadPlcTicketRow 7 $tkX 'LOST' 'unconfirmed').why -ceq 'unconfirmed') '(5) S9d: a LOST row carries the reason the sidecar gave'
+    Check ([string](New-HeadPlcTicketRow 7 $tkX 'REFUSED' 'late' $true).outcome -ceq 'refused_after_done: late') '(5) S9d: a REFUSED row after a DONE is labelled refused_after_done'
+    Check ([string](New-HeadPlcTicketRow 7 $tkX 'EXPIRED' '' $true).outcome -ceq 'expired_after_done: queued past the sidecar bound, reported by the sidecar as never sent') '(5) S9d: an EXPIRED row after a DONE is labelled expired_after_done'
+    Check ([string](New-HeadPlcTicketRow 9 @{ seq = [long]30; op = 'MOVE_ABS' } 'DONE' 'sidecar').outcome -ceq 'done: the sidecar reported DONE, and the host did not check the DONE rule of section 2.4 for it') '(5) S9d: a DONE row from a RES st=DONE names the sidecar as its source'
 
     # ---- the DONE sweep queues one row per ticket, and a valve ticket none
     $script:headLink = New-LinkS9c 0
@@ -540,7 +550,10 @@ try {
     [void](Update-HeadPlcDone $hlRes.tickets $okFields9c $hlRes)
     Check (($hlRes.journal.Count -eq 3) -and ([string]$hlRes.journal[2].state -ceq 'DONE')) '(5) the sweep queues the DONE row of ticket 4 after the REFUSED and EXPIRED rows'
     [void](Set-HeadPlcLinkLine $hlRes 'RES id=4 st=REFUSED why=late' 0.0)
-    Check ($hlRes.journal.Count -eq 3) '(5) a REFUSED end that follows a DONE row queues no second row for that ticket'
+    # Step S9d (departure 4, changed from "queues no second row"): a REFUSED that moves a ticket from its DONE row queues one labelled row.
+    Check (($hlRes.journal.Count -eq 4) -and ([string]$hlRes.journal[3].outcome -ceq 'refused_after_done: late') -and ([string]$hlRes.tickets['4'].state -ceq 'REFUSED')) '(5) S9d: a REFUSED that follows the DONE row of ticket 4 queues one labelled row, and the state is REFUSED'
+    [void](Set-HeadPlcLinkLine $hlRes 'RES id=4 st=REFUSED why=again' 0.0)
+    Check (($hlRes.journal.Count -eq 4) -and ([string]$hlRes.tickets['4'].why -ceq 'late')) '(5) S9d: a repeated end after the labelled row queues nothing, and keeps the first reason'
 
     # ---- the tick: the queue is written in the order it was queued, and a later tick writes nothing more
     $script:journalRows = @()
@@ -565,6 +578,89 @@ try {
     Check ($hlT.journal.Count -eq 0) '(5) the queue is empty after the tick'
     Update-HeadPlcLink
     Check ((Get-S9cRows).Count -eq 2) '(5) a later tick writes no second row'
+
+    # ---- step S9d: a RES st=DONE queues its DONE row once, and the sweep does not queue it again
+    $script:headLink = New-LinkS9c 0
+    $hlD = $script:headLink
+    $hlD.tickets['30'] = @{ id = 30; kind = 'move'; op = 'MOVE_ABS'; state = 'ACKED'; seq = [long]50; axes = @(2); journaled = $false; why = ''; outcome = '' }
+    $rD1 = Set-HeadPlcLinkLine $hlD 'RES id=30 st=DONE' 0.0
+    Check ((($rD1 -ceq 'RES')) -and ($hlD.journal.Count -eq 1) -and ([string]$hlD.journal[0].state -ceq 'DONE') -and ([string]$hlD.journal[0].op -ceq 'MOVE_ABS') -and ([long]$hlD.journal[0].seq -eq 50) -and ([long]$hlD.journal[0].ticket -eq 30) -and ([string]$hlD.journal[0].outcome -ceq 'done: the sidecar reported DONE, and the host did not check the DONE rule of section 2.4 for it') -and ([string]$hlD.tickets['30'].state -ceq 'DONE')) '(5) S9d: RES st=DONE moves the ticket to DONE and queues one DONE row, which names the sidecar as its source'
+    [void](Set-HeadPlcLinkLine $hlD 'RES id=30 st=DONE' 0.0)
+    Check ($hlD.journal.Count -eq 1) '(5) S9d: a second RES st=DONE for the same ticket queues no row'
+    $movedD = Update-HeadPlcDone $hlD.tickets $okFields9c $hlD
+    Check (($movedD -eq 0) -and ($hlD.journal.Count -eq 1)) '(5) S9d: the DONE sweep then moves nothing and queues nothing for that ticket'
+
+    # ---- step S9d: a RES st=LOST queues one LOST row with the reason the sidecar gave; a second end queues nothing
+    $hlD.tickets['31'] = @{ id = 31; kind = 'move'; op = 'MOVE_REL'; state = 'QUEUED'; seq = [long]-1; axes = @(2); journaled = $false; why = ''; outcome = '' }
+    $hlD.tickets['32'] = @{ id = 32; kind = 'move'; op = 'MOVE_REL'; state = 'ACKED'; seq = [long]60; axes = @(2); journaled = $false; why = ''; outcome = '' }
+    $rL1 = Set-HeadPlcLinkLine $hlD 'RES id=31 st=LOST why=unconfirmed outcome=unknown' 0.0
+    Check ((($rL1 -ceq 'RES')) -and ($hlD.journal.Count -eq 2) -and ([string]$hlD.journal[1].state -ceq 'LOST') -and ([string]$hlD.journal[1].why -ceq 'unconfirmed') -and ([string]$hlD.journal[1].outcome -ceq 'lost: unknown') -and ([long]$hlD.journal[1].ticket -eq 31) -and ([string]$hlD.journal[1].op -ceq 'MOVE_REL') -and ([long]$hlD.journal[1].seq -eq -1) -and ([string]$hlD.tickets['31'].state -ceq 'LOST')) '(5) S9d: RES st=LOST queues one LOST row, carrying the sidecar why and the outcome lost: unknown'
+    [void](Set-HeadPlcLinkLine $hlD 'RES id=32 st=LOST why=exception outcome=unknown' 0.0)
+    Check (($hlD.journal.Count -eq 3) -and ([string]$hlD.journal[2].why -ceq 'exception') -and ([string]$hlD.journal[2].outcome -ceq 'lost: unknown') -and ([long]$hlD.journal[2].seq -eq 60)) '(5) S9d: a LOST from a settle that raised carries its why exception and its seq'
+    [void](Set-HeadPlcLinkLine $hlD 'RES id=31 st=LOST why=exception outcome=unknown' 0.0)
+    Check (($hlD.journal.Count -eq 3) -and ([string]$hlD.tickets['31'].why -ceq 'unconfirmed')) '(5) S9d: a second end of a LOST ticket queues nothing, and keeps the first reason'
+    $hlD.tickets['33'] = @{ id = 33; kind = 'move'; op = 'MOVE_REL'; state = 'ACKED'; seq = [long]61; axes = @(2); journaled = $false; why = ''; outcome = '' }
+    [void](Set-HeadPlcLinkLine $hlD 'RES id=33 st=DROPPED why=stop' 0.0)
+    Check ((([string]$hlD.tickets['33'].state) -ceq 'DROPPED') -and ($hlD.journal.Count -eq 3)) '(5) S9d: RES st=DROPPED from ACKED ends the ticket and queues no row'
+
+    # ---- step S9d: a ticket has one row, whichever path ends it first (the restart's rows are written by the tick, not queued)
+    $hlR2 = New-LinkS9c 0
+    $hlR2.tickets['40'] = @{ id = 40; kind = 'move'; op = 'MOVE_REL'; state = 'WRITING'; seq = [long]-1; axes = @(2); journaled = $false; why = ''; outcome = ''; result = '' }
+    $hlR2.restart = @{ fields = @{ boot = '3'; lost = '7'; lost_outcome = 'written_not_consumed' }; atMs = 0.0; handled = $false }
+    $rowsR2 = @(Set-HeadPlcRestartLoss $hlR2.restart $hlR2.tickets)
+    Check (($rowsR2.Count -eq 1) -and ([bool]$hlR2.tickets['40'].journaled) -and ([string]$hlR2.tickets['40'].state -ceq 'LOST')) '(5) S9d: the restart takes its one WRITING ticket once, and marks it journaled'
+    [void](Set-HeadPlcLinkLine $hlR2 'RES id=40 st=LOST why=unconfirmed outcome=unknown' 0.0)
+    Check (($hlR2.journal.Count -eq 0) -and (-not (Add-HeadPlcTicketRow $hlR2 40 $hlR2.tickets['40'] 'LOST' 'x'))) '(5) S9d: a RES st=LOST for a ticket the restart took queues no row, and no second writer adds one'
+    $hlR3 = New-LinkS9c 0
+    $hlR3.tickets['41'] = @{ id = 41; kind = 'move'; op = 'MOVE_REL'; state = 'ACKED'; seq = [long]9; axes = @(2); journaled = $false; why = ''; outcome = ''; result = '' }
+    [void](Set-HeadPlcLinkLine $hlR3 'RES id=41 st=LOST why=unconfirmed outcome=unknown' 0.0)
+    $hlR3.restart = @{ fields = @{ boot = '3'; lost = '9'; lost_outcome = 'consumed'; ack = 'ACCEPTED' }; atMs = 0.0; handled = $false }
+    $rowsR3 = @(Set-HeadPlcRestartLoss $hlR3.restart $hlR3.tickets)
+    Check (($rowsR3.Count -eq 0) -and ($hlR3.journal.Count -eq 1)) '(5) S9d: a ticket that a RES st=LOST already ended is not taken again by the restart, and keeps its one row'
+
+    # ---- step S9d: a REFUSED or EXPIRED that follows a DONE queues one labelled row after the DONE row; no other end does
+    $hlA = New-LinkS9c 0
+    $hlA.tickets['50'] = @{ id = 50; kind = 'move'; op = 'MOVE_ABS'; state = 'ACKED'; seq = [long]100; axes = @(2); journaled = $false; why = ''; outcome = '' }
+    [void](Update-HeadPlcDone $hlA.tickets $okFields9c $hlA)
+    Check (($hlA.journal.Count -eq 1) -and ([string]$hlA.tickets['50'].state -ceq 'DONE')) '(5) S9d: the sweep queues the DONE row of ticket 50, as before'
+    [void](Set-HeadPlcLinkLine $hlA 'RES id=50 st=REFUSED why=late' 0.0)
+    Check ((([string]$hlA.tickets['50'].state) -ceq 'REFUSED') -and ($hlA.journal.Count -eq 2) -and ([string]$hlA.journal[0].state -ceq 'DONE') -and ([string]$hlA.journal[1].state -ceq 'REFUSED') -and ([string]$hlA.journal[1].outcome -ceq 'refused_after_done: late') -and ([string]$hlA.journal[1].why -ceq 'late') -and ([long]$hlA.journal[1].ticket -eq 50)) '(5) S9d: a DONE followed by RES st=REFUSED leaves the state REFUSED and queues exactly two rows, the second labelled refused_after_done'
+    [void](Set-HeadPlcLinkLine $hlA 'RES id=50 st=REFUSED why=again' 0.0)
+    [void](Set-HeadPlcLinkLine $hlA 'RES id=50 st=EXPIRED' 0.0)
+    Check (($hlA.journal.Count -eq 2) -and ([string]$hlA.tickets['50'].why -ceq 'late') -and ([string]$hlA.tickets['50'].state -ceq 'REFUSED')) '(5) S9d: later ends of a REFUSED ticket queue nothing, and keep the state and the first reason'
+
+    $hlB = New-LinkS9c 0
+    $hlB.tickets['51'] = @{ id = 51; kind = 'move'; op = 'MOVE_ABS'; state = 'ACKED'; seq = [long]100; axes = @(2); journaled = $false; why = ''; outcome = '' }
+    [void](Update-HeadPlcDone $hlB.tickets $okFields9c $hlB)
+    [void](Set-HeadPlcLinkLine $hlB 'RES id=51 st=EXPIRED' 0.0)
+    Check ((([string]$hlB.tickets['51'].state) -ceq 'EXPIRED') -and ($hlB.journal.Count -eq 2) -and ([string]$hlB.journal[1].outcome -ceq 'expired_after_done: queued past the sidecar bound, reported by the sidecar as never sent')) '(5) S9d: a DONE followed by RES st=EXPIRED queues one labelled EXPIRED row'
+
+    $hlC = New-LinkS9c 0
+    $hlC.tickets['52'] = @{ id = 52; kind = 'move'; op = 'MOVE_ABS'; state = 'ACKED'; seq = [long]100; axes = @(2); journaled = $false; why = ''; outcome = '' }
+    [void](Set-HeadPlcLinkLine $hlC 'RES id=52 st=REFUSED why=busy' 0.0)
+    Check (($hlC.journal.Count -eq 1) -and ([string]$hlC.journal[0].outcome -ceq 'refused: busy')) '(5) S9d: a REFUSED that does not follow a DONE queues one unlabelled row'
+
+    # ---- step S9d, OPEN (departure 7), pinned as found: a LOST or a DROPPED that follows a DONE moves the state and queues no row
+    $hlO = New-LinkS9c 0
+    $hlO.tickets['53'] = @{ id = 53; kind = 'move'; op = 'MOVE_ABS'; state = 'ACKED'; seq = [long]100; axes = @(2); journaled = $false; why = ''; outcome = '' }
+    $hlO.tickets['54'] = @{ id = 54; kind = 'move'; op = 'MOVE_ABS'; state = 'ACKED'; seq = [long]100; axes = @(2); journaled = $false; why = ''; outcome = '' }
+    [void](Update-HeadPlcDone $hlO.tickets $okFields9c $hlO)
+    [void](Set-HeadPlcLinkLine $hlO 'RES id=53 st=LOST why=unconfirmed outcome=unknown' 0.0)
+    [void](Set-HeadPlcLinkLine $hlO 'RES id=54 st=DROPPED why=stop' 0.0)
+    Check ((([string]$hlO.tickets['53'].state) -ceq 'LOST') -and (([string]$hlO.tickets['54'].state) -ceq 'DROPPED') -and ($hlO.journal.Count -eq 2)) '(5) S9d, OPEN: a LOST or a DROPPED that follows a DONE moves the state and queues no row (the DONE rows of the sweep stay the only record)'
+
+    # ---- step S9d: the tick writes the LOST row and the sidecar DONE row, in the order they were queued
+    $script:journalRows = @()
+    $script:headLink = New-LinkS9c 0
+    $hlW9 = $script:headLink
+    $hlW9.tickets['60'] = @{ id = 60; kind = 'move'; op = 'MOVE_REL'; state = 'QUEUED'; seq = [long]-1; axes = @(2); journaled = $false; why = ''; outcome = '' }
+    $hlW9.tickets['61'] = @{ id = 61; kind = 'move'; op = 'MOVE_ABS'; state = 'ACKED'; seq = [long]70; axes = @(2); journaled = $false; why = ''; outcome = '' }
+    [void](Set-HeadPlcLinkLine $hlW9 'RES id=60 st=LOST why=unconfirmed outcome=unknown' 0.0)
+    [void](Set-HeadPlcLinkLine $hlW9 'RES id=61 st=DONE' 0.0)
+    Apply-HeadPlcTicketRows
+    $w9 = Get-S9cRows
+    Check (($w9.Count -eq 2) -and ([string]$w9[0][1] -ceq 'head PLC ticket 60: lost: unknown (op MOVE_REL, seq none)') -and ([string]$w9[1][1] -ceq 'head PLC ticket 61: done: the sidecar reported DONE, and the host did not check the DONE rule of section 2.4 for it (op MOVE_ABS, seq 70)')) '(5) S9d: the tick writes the LOST row and the sidecar DONE row, in the order they were queued'
+    Check ($hlW9.journal.Count -eq 0) '(5) S9d: the queue is empty after the write'
 
     # ---- under vendor-udp the tick writes nothing and drains nothing
     $script:headBackend = 'vendor-udp'

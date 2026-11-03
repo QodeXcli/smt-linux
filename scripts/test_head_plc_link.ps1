@@ -46,7 +46,8 @@
 #   (15) step S8b: Send-HeadPlcStopAck (the STOPACK line, its epoch from the newest fresh ST, its refusals and its HL1 loss), and the
 #       static wiring of Update-HeadPlcStopVerdict, which sends it once, under the ACKNOWLEDGED verdict only.
 #   (16) step S9c: the drain queues the head.plc_ticket rows of its RES lines and writes none, and the tick's wiring (the DONE sweep,
-#       then the queue, written once, under its guard).
+#       then the queue, written once, under its guard). Step S9d: the drain also queues the LOST row of a RES st=LOST line and the DONE row
+#       of a RES st=DONE line.
 #
 # What it does NOT prove: that the sidecar starts and answers on this machine (the live process is not run here; the Python sidecar's
 # own suite covers its side of the protocol), that the Windows PowerShell 5.1 parse and run of this file have been done (they have
@@ -1220,6 +1221,18 @@ Check ((@($h16.journal).Count -eq 2) -and ([string]$h16.journal[0].outcome -ceq 
 Check ((([string]$h16.journal[1].outcome).StartsWith('expired:')) -and ([long]$h16.journal[1].ticket -eq 2)) '(16) the drain queues the EXPIRED row of ticket 2'
 Check ((([string]$h16.tickets['3'].state) -ceq 'DROPPED') -and (-not [bool]$h16.tickets['3'].journaled)) '(16) a DROPPED ticket is not queued'
 Check (@($script:s16Kinds).Count -eq 0) '(16) the drain writes no journal row: Write-Journal is never called'
+
+# Step S9d (docs/HEAD-BACKEND.md section 8.4): the drain queues the LOST row of a RES st=LOST line and the DONE row of a RES st=DONE line, and
+# writes no journal row for either. Step-HeadPlcLink is called unarmed, so no head-PLC cause is raised by the drain itself.
+$script:s16Kinds = @()
+$h16b = New-S13Link ("RES id=5 st=LOST why=unconfirmed outcome=unknown`nRES id=6 st=DONE`n")
+$h16b.nextId = [long]6
+$h16b.tickets['5'] = @{ id = 5; kind = 'move'; op = 'MOVE_REL'; state = 'QUEUED'; seq = [long]-1; why = ''; journaled = $false; axes = @(2); outcome = '' }
+$h16b.tickets['6'] = @{ id = 6; kind = 'move'; op = 'MOVE_REL'; state = 'ACKED'; seq = [long]8; why = ''; journaled = $false; axes = @(2); outcome = '' }
+$script:headLink = $h16b
+[void](Step-HeadPlcLink $false)
+Check ((@($h16b.journal).Count -eq 2) -and ([string]$h16b.journal[0].state -ceq 'LOST') -and ([string]$h16b.journal[0].why -ceq 'unconfirmed') -and ([string]$h16b.journal[0].outcome -ceq 'lost: unknown') -and ([long]$h16b.journal[0].ticket -eq 5) -and ([string]$h16b.journal[1].state -ceq 'DONE') -and ([long]$h16b.journal[1].ticket -eq 6)) '(16) S9d: the drain queues the LOST row of ticket 5 and the DONE row of ticket 6, in that order'
+Check (@($script:s16Kinds).Count -eq 0) '(16) S9d: the drain writes no journal row for either: Write-Journal is never called'
 
 # The tick's wiring. The queue is written by one call in Update-HeadPlcLink, behind its own ${function:} guard, and after the DONE sweep,
 # which is called with the link so that the rows it queues are on it.

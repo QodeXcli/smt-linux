@@ -9361,6 +9361,7 @@ function Update-HeadPlcLink {
     if ($null -ne ${function:Apply-HeadPlcRestartLoss}) { Apply-HeadPlcRestartLoss }
     # Step S9c: the head.plc_ticket rows queued on the link (the DONE rows of the sweep above, and the REFUSED and EXPIRED rows of the
     # drain and of a failed REQ write), one journal row each, in the order they were queued. Behind the backend test in its own function.
+    # Step S9d adds the LOST rows of the drain, the DONE rows of a RES st=DONE line, and the labelled row of a REFUSED or EXPIRED after a DONE.
     if ($null -ne ${function:Apply-HeadPlcTicketRows}) { Apply-HeadPlcTicketRows }
     if ($null -ne ${function:Sync-HeadPlcZHeights}) { Sync-HeadPlcZHeights }
 }

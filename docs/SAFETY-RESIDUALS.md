@@ -6700,3 +6700,32 @@ The changes, all in `headplc.ps1` (the RES branch of `Set-HeadPlcLinkLine`) and 
 - The vendor golden file: not this step's. `scripts/test_vendor_udp_golden.ps1` stays red until it is committed.
 - Windows PowerShell 5.1: none of this step's tests have been run on it.
 - `scripts/test_journal_store.py` has the one FAIL that predates this step ("A STOP arrived during the raise of nozzle N", named in the S9b addendum). It is not changed here.
+
+## 2026-11-03 (software, nothing fitted) - step S9d addendum: the checks, the mutation runs, the full suite, and the corrections to the entry above
+
+**Checks run.** Under pwsh 7.4.14, on Linux. Windows PowerShell 5.1 has not been run.
+- `scripts/test_head_plc_translate.ps1`: 218 ok, 0 failures (194 at S9c). Section (5) holds 25 checks whose text names S9d. Two S9c expectations are changed, as departure 4 of the entry says: the check that a REFUSED after a DONE queues no second row, and the check that a LOST gives no row.
+- `scripts/test_head_plc_link.ps1`: 257 checks, 0 failures (255 at S9c). Section (16) holds two new S9d checks.
+- `scripts/test_head_backend_isolation.ps1`: 36 ok, 0 failures. Its list in section (2) is unchanged, because `webui-server.ps1` calls no new headplc function.
+- `scripts/test_supervision.ps1`: 112 ok. `scripts/test_head_backend_resolve.ps1`: 185 ok. `scripts/test_head_plc_waits.ps1`: 22 ok. All 0 failures.
+- Python: `python3 -I -m unittest discover -s head-plc/host -p "test_head_*.py"`: 171 tests, OK.
+- `python3 -I scripts/test_journal_store.py`: 382 PASS and 1 FAIL, "every refusal message classifies to a cause other than refusal_other". That is the failure the S9b addendum names. It is the same result as the S9c addendum, and nothing is new.
+- Full suite, `scripts/run_ps_tests.ps1 -Node /opt/node22/bin/node -TimeoutSec 280`, run in the background: 64 passed, 1 failed, 0 not run. The one failure is `scripts/test_vendor_udp_golden.ps1`, which reports that `scripts/golden/vendor-udp-frames.txt is missing`, as at S9c. This step does not commit that file, and it stays red until it is committed.
+
+**The checks catch the defects they exist for.** Five mutants of `headplc.ps1` were run, one at a time, against section (5) of the translate test. They ran in a copy of the tree outside the repository, and the repository was not changed by them.
+- The sidecar's DONE row removed: 8 FAIL lines, including the RES st=DONE checks.
+- The labelled row never applied (`$afterDone` forced false): 5 FAIL lines, the after-DONE checks.
+- The LOST row never queued: 6 FAIL lines, the LOST checks.
+- The restart's journaled mark removed: 2 FAIL lines, the restart checks.
+- The journaled mark allowed to block the labelled row: 5 FAIL lines, the after-DONE checks.
+
+**Corrections to the entry above.** The docs commit cannot be amended, so the corrections are stated here.
+- The entry says the code changes are in the RES branch of `Set-HeadPlcLinkLine` and in comments of `webui-server.ps1`. The code also changes `New-HeadPlcTicketRow` and `Add-HeadPlcTicketRow` in `headplc.ps1` (the optional `$afterDone` argument, and the LOST and labelled outcomes), and `Set-HeadPlcRestartLoss` (the journaled mark of departure 3).
+- Departure 5 says the comments of `Apply-HeadPlcTicketRows` and of the tick were extended. Only the comment of the tick, in `Update-HeadPlcLink`, was extended. `Apply-HeadPlcTicketRows` is unchanged.
+- The comment of `Set-HeadPlcLinkLine` names no path. The S9c addendum is the only place that cited the sidecar's path, and it is corrected in place above.
+
+**Windows PowerShell 5.1: reading check.** The lines this step adds have no ternary, no `??`, no `?.`, no `&&`, no `||` and no `ForEach-Object -Parallel`. The optional parameter with a default (`[bool]$afterDone = $false`) is valid in 5.1. `headplc.ps1` is ASCII after its byte-order mark, and its one non-ASCII line is that mark, as before. The three test files are ASCII. `webui-server.ps1` has the same 363 non-ASCII lines as before, and keeps its byte-order mark. No PowerShell test has been run on 5.1; that is checked by reading only.
+
+**Open, in addition to the list in the entry above.** Nothing new. The golden file is the one red test of the full suite, and it is the open item the entry names.
+
+**Commit.** This addendum is part of the code commit, "step S9d: head.plc_ticket rows for RES DONE, RES LOST, and a REFUSED or EXPIRED after DONE", as the S9c addendum was part of its code commit.

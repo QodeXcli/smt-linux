@@ -1852,6 +1852,8 @@ function Set-HeadPlcRestartLoss($restart, $tickets) {
         if (-not (Set-HeadPlcTicketState $t 'LOST' 'sidecar_restart')) { continue }
         $t.outcome = [string]$take.outcome
         $t.result = [string]$take.result
+        # Step S9d: this is the ticket's one row, so a RES line that arrives later cannot queue a second row for it (section 8.4).
+        $t.journaled = $true
         $rows += @{ ticket = [long]$take.id; kind = [string]$t.kind; seq = [long]$t.seq; state = 'LOST'; why = 'sidecar_restart'; outcome = [string]$take.outcome; result = [string]$take.result; lost = [long]$plan.lost; restart = [string]$plan.kind }
     }
     return $rows
@@ -2541,37 +2543,58 @@ function Set-HeadPlcTicketState($ticket, [string]$state, [string]$why) {
 
 # ---- Step S9c (docs/HEAD-BACKEND.md section 8.4; docs/SAFETY-RESIDUALS.md, step S9c): the ordinary head.plc_ticket rows ----
 # A ticket that the DONE sweep moves to DONE, or that the sidecar ends REFUSED or EXPIRED, is queued once, on its link, as one row.
+# Step S9d adds the row of a RES st=DONE, the row of a RES st=LOST, and one labelled row for a REFUSED or EXPIRED that follows a DONE
+# (section 8.4 of docs/HEAD-BACKEND.md). That labelled row is the one exception to one row per ticket.
 # Nothing here writes to the journal or sends
 # anything: the tick writes the queue (Apply-HeadPlcTicketRows, webui-server.ps1), so a row queued by a drain inside a wait is written
 # at the next tick. WARNING: not a safety function. A row is the host's reading of what the sidecar reported and of the ST it read. The
 # standing residuals of docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs a person; there is no external device
 # monitoring and no guard interlock; racking (Y1 against Y2) is undetected; residual 8 of docs/HEAD-BACKEND.md is open.
 
-# The row for one ticket that reached DONE, REFUSED or EXPIRED (section 8.4). Returns $null for any other state. The outcome is
+# The row for one ticket that reached DONE, REFUSED, EXPIRED or LOST (section 8.4). Returns $null for any other state. The outcome is
 # '<state>: <detail>', in the pattern of the LOST rows (section 2.3). seq is -1 when the ticket has none. Pure.
-function New-HeadPlcTicketRow([long]$id, $ticket, [string]$state, [string]$why) {
+# Step S9d: for DONE, $why names the source of the DONE. '' is the DONE sweep, which checked the rule of section 2.4; 'sidecar' is a RES st=DONE
+# line, which the host did not check. For REFUSED and EXPIRED, $afterDone labels the row of a ticket that was DONE: 'refused_after_done' or
+# 'expired_after_done' (the one exception to one row per ticket). For LOST the caller puts the row's outcome on ticket.outcome, as
+# 'lost: <the sidecar's outcome>', as Set-HeadPlcRestartLoss does for the restart's rows; a ticket with none reads 'lost: unknown'.
+function New-HeadPlcTicketRow([long]$id, $ticket, [string]$state, [string]$why, [bool]$afterDone = $false) {
     $seq = [long]$ticket.seq
     $op = [string]$ticket.op
     if ($state -ceq 'DONE') {
-        return @{ ticket = $id; op = $op; seq = $seq; state = 'DONE'; why = ''; outcome = 'done: DONE_SEQ reached the SEQ, the axis DONE bit is set and ABORTED is clear'; result = '' }
+        $detail = 'DONE_SEQ reached the SEQ, the axis DONE bit is set and ABORTED is clear'
+        if ($why -ceq 'sidecar') { $detail = 'the sidecar reported DONE, and the host did not check the DONE rule of section 2.4 for it' }
+        return @{ ticket = $id; op = $op; seq = $seq; state = 'DONE'; why = ''; outcome = ('done: ' + $detail); result = '' }
     }
     if ($state -ceq 'REFUSED') {
         $reason = $why
         if ($reason -ceq '') { $reason = 'no reason given' }
-        return @{ ticket = $id; op = $op; seq = $seq; state = 'REFUSED'; why = $reason; outcome = ('refused: ' + $reason); result = '' }
+        $label = 'refused'
+        if ($afterDone) { $label = 'refused_after_done' }
+        return @{ ticket = $id; op = $op; seq = $seq; state = 'REFUSED'; why = $reason; outcome = ($label + ': ' + $reason); result = '' }
     }
     if ($state -ceq 'EXPIRED') {
-        return @{ ticket = $id; op = $op; seq = $seq; state = 'EXPIRED'; why = ''; outcome = 'expired: queued past the sidecar bound, reported by the sidecar as never sent'; result = '' }
+        $label = 'expired'
+        if ($afterDone) { $label = 'expired_after_done' }
+        return @{ ticket = $id; op = $op; seq = $seq; state = 'EXPIRED'; why = ''; outcome = ($label + ': queued past the sidecar bound, reported by the sidecar as never sent'); result = '' }
+    }
+    if ($state -ceq 'LOST') {
+        $reason = $why
+        if ($reason -ceq '') { $reason = 'no reason given' }
+        $text = [string]$ticket.outcome
+        if ($text -ceq '') { $text = 'lost: unknown' }
+        return @{ ticket = $id; op = $op; seq = $seq; state = 'LOST'; why = $reason; outcome = $text; result = '' }
     }
     return $null
 }
 
-# Queues the row of a ticket that has just reached DONE, REFUSED or EXPIRED, on the link's journal list. Returns $true when a row was
-# queued. A ticket is queued at most once (its journaled mark). $hl is the link; $null queues nothing. Nothing is written to the journal here.
-function Add-HeadPlcTicketRow($hl, [long]$id, $ticket, [string]$state, [string]$why) {
+# Queues the row of a ticket that has just reached DONE, REFUSED, EXPIRED or LOST, on the link's journal list. Returns $true when a row was
+# queued. A ticket is queued at most once (its journaled mark), except that $afterDone = $true queues the labelled row of a REFUSED or
+# EXPIRED that follows a DONE (step S9d); the caller passes it only for that move. $hl is the link; $null queues nothing. Nothing is written
+# to the journal here.
+function Add-HeadPlcTicketRow($hl, [long]$id, $ticket, [string]$state, [string]$why, [bool]$afterDone = $false) {
     if (($null -eq $hl) -or ($null -eq $ticket)) { return $false }
-    if ([bool]$ticket.journaled) { return $false }
-    $row = New-HeadPlcTicketRow $id $ticket $state $why
+    if ((-not $afterDone) -and [bool]$ticket.journaled) { return $false }
+    $row = New-HeadPlcTicketRow $id $ticket $state $why $afterDone
     if ($null -eq $row) { return $false }
     if ($null -eq $hl.journal) { $hl.journal = New-Object System.Collections.ArrayList }
     [void]$hl.journal.Add($row)
@@ -2705,13 +2728,32 @@ function Set-HeadPlcLinkLine($hl, [string]$line, [double]$nowMs) {
             if (Set-HeadPlcTicketState $t 'ACKED' '') { $t.seq = $seq }
             return 'RES'
         }
-        # A RES st=DONE moves the ticket to DONE here and queues no row: the sidecar sends it only for a CFG job, which the host never
-        # submits. A move's DONE row is written by the sweep (Update-HeadPlcDone), see the S9c block.
+        # ~~A RES st=DONE moves the ticket to DONE here and queues no row: the sidecar sends it only for a CFG job, which the host never~~
+        # ~~submits. A move's DONE row is written by the sweep (Update-HeadPlcDone), see the S9c block.~~ [Edit: step S9d queues the row here, as below.]
+        # Step S9d (section 8.4): a RES st=DONE moves the ticket to DONE and queues its DONE row once, on the state change. The sidecar sends DONE
+        # only for a CFG job (head_link_service.py, _run_cfg_jobs), which the host does not submit yet. The row's outcome says that the host did
+        # not check the DONE rule of section 2.4. The DONE row of a move from the sweep (Update-HeadPlcDone) is unchanged, see the S9c block.
+        if ($st -ceq 'DONE') {
+            if (Set-HeadPlcTicketState $t 'DONE' '') { [void](Add-HeadPlcTicketRow $hl $id $t 'DONE' 'sidecar') }
+            return 'RES'
+        }
         if ((Get-HeadPlcTicketRank $st) -gt 0) { [void](Set-HeadPlcTicketState $t $st ''); return 'RES' }
         if (Test-HeadPlcTicketEnded $st) {
-            # Step S9c: a REFUSED or EXPIRED end is queued for its head.plc_ticket row (section 8.4). DROPPED and LOST are not written here.
+            # Step S9c: a REFUSED or EXPIRED end is queued for its head.plc_ticket row (section 8.4). Step S9d: a LOST end is queued too, with the
+            # sidecar's why and outcome, and a REFUSED or EXPIRED that moves a ticket from DONE is queued once more, labelled (the one exception to
+            # one row per ticket). A LOST or DROPPED that follows a DONE moves the state and queues no row; that stays open (docs/SAFETY-RESIDUALS.md,
+            # step S9d). DROPPED is not written. WARNING: not a safety function. The standing residuals of docs/SAFETY-RESIDUALS.md hold.
+            $wasDone = ([string]$t.state -ceq 'DONE')
             if (Set-HeadPlcTicketState $t $st ([string]$f['why'])) {
-                if (($st -ceq 'REFUSED') -or ($st -ceq 'EXPIRED')) { [void](Add-HeadPlcTicketRow $hl $id $t $st ([string]$t.why)) }
+                if ($st -ceq 'LOST') {
+                    $lostOutcome = [string]$f['outcome']
+                    if ($lostOutcome -ceq '') { $lostOutcome = 'unknown' }
+                    $t.outcome = 'lost: ' + $lostOutcome
+                }
+                if (($st -ceq 'REFUSED') -or ($st -ceq 'EXPIRED') -or ($st -ceq 'LOST')) {
+                    $afterDone = $wasDone -and (($st -ceq 'REFUSED') -or ($st -ceq 'EXPIRED'))
+                    [void](Add-HeadPlcTicketRow $hl $id $t $st ([string]$t.why) $afterDone)
+                }
             }
             return 'RES'
         }

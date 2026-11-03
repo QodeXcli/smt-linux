@@ -2090,7 +2090,7 @@ The `safe_state` row gains `data.legs`. Journal depth 6 is sufficient. `CLASSIFI
 
 **Status, 2026-11-03 (step S3).** The third replay mode (with `headplc.ps1` loaded) is not added yet. `scripts/test_vendor_udp_golden.ps1` keeps its two modes, and the golden file is still not committed.
 
-**Status, 2026-11-03 (step S3b).** The third replay is written as the step brief states it: `headplc.ps1` is loaded at script scope, and `$script:headBackend` is set to `plc-sim` and then to `refused`. Under each, the server's own `Send-Head-Udp` guard runs, and no head frame may be recorded. The replay with `headplc.ps1` loaded and the backend `vendor-udp` is not added in S3b. The golden file is still not committed.
+**Status, 2026-11-03 (step S3b).** The third replay is written as the step brief states it: `headplc.ps1` is loaded at script scope, and `$script:headBackend` is set to `plc-sim` and then to `refused`. Under each, the server's own `Send-Head-Udp` guard runs (its text, taken from `webui-server.ps1` and renamed `Invoke-RealHeadSend`), no head frame may be recorded, and every head send must be refused. The replay with `headplc.ps1` loaded and the backend `vendor-udp` is not added in S3b. The golden file is still not committed.
 
 ### 9.3 New PS tests (all `scripts/test_*.ps1`, discovered by run_ps_tests.ps1:82-83)
 

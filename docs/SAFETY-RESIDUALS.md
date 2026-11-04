@@ -6968,7 +6968,7 @@ The residuals of the S10b entry stand, unchanged. A passing run shows that the c
 **What this step does not change.**
 - `vendor-udp` stays the default. Its frames and their order are unchanged. No `.ps1` file is changed by this step.
 - No line reaches any machine address. No motion is commanded. No PLC is written except the mock, and nothing is powered.
-- No server refusal changes its code, its English text or its order. The gantry-board init route in `webui-server.ps1` still refuses while the ZMC is connected, and it sends nothing. The page shows the Persian sentence and then the server's English in brackets, as it does for every refusal code.
+- No server refusal changes its code, its English text or its order. The gantry-board init route in `webui-server.ps1` still refuses while the ZMC is connected, and it sends nothing. The page shows the Persian sentence and then the server's English in brackets, as it does for every refusal code. [Edit: on the calibration page the English follows only when the answer carries its error text; see the S10d addendum.]
 - `docs/HEAD-PLC-GATE.json` is not touched, no line between the `head-plc-gate` markers is written, and the verdict stays NO-GO.
 - Decision 15 stays option A. Decisions 16 and 17 are not decided. Decision 5 stays implemented as its recommended option, labelled "pending decision 5".
 - Items 2 to 8 of the S10c open list stand unchanged, as recorded there, and so do the departures of the S10 and S10b entries. Item 9 is restated below, and item 10 is what this step carries out.
@@ -7004,3 +7004,20 @@ The residuals of the S10b entry stand, unchanged. A passing run shows that the c
 7. The commit trailer (item 9 of the S10c entry).
 8. `z_down_r_busy` and `z_down_unhomed` are English-only, for step S13.
 9. Windows PowerShell 5.1: no PowerShell test has been run on it.
+
+## 2026-11-03 (software, nothing fitted) - step S10d addendum: the code, the checks and their results
+
+**What the code commit changes.** `webui/index.html` only: six added lines and no removed line. One entry is in `REFUSAL_CODE_FA`, after `gantry_board_restarted`, and one is in `VCAL_CODE_FA`, after `gantry_not_delivered` and before the production-cycle comment block. Each has a two-line comment that says it was pulled forward from S13 under S10c's blocker and is pending the owner's native review. A check that reads both entries from the file and compares them with the wording of the brief, code point by code point, finds both equal, with three zero-width non-joiners (U+200C) at the places the wording has them. No other line of the page changes. No server file, no `.ps1` file, no frame and no gate file changes.
+
+**Correction to the entry above.** The entry says the page shows the server's English in brackets "as it does for every refusal code". On the refusal card that holds for each code with a Persian entry: the card shows the Persian, a line break, and the English in brackets. On the calibration page (`VCAL_CODE_FA`) the English follows only when the answer carries its error text. The residual line in the entry is a warning-sign line, and it is not changed. It is read with this limit.
+
+**Checks, with their results.**
+- Python, `python3 -I -m unittest discover -s head-plc/host -p "test_head_*.py"`: 195 tests, OK, in 35.3 s. The model checker reports 162,595 states to depth 10 and no counterexample.
+- `scripts/test_page_board_reports.mjs` under Node 22.22.0: 57 PASS lines and `failures: 0`, exit 0.
+- `scripts/test_vcal_page.mjs` under Node 22.22.0: 955 PASS lines and `failures: 0`, exit 0.
+- The full suite, `scripts/run_ps_tests.ps1 -Node /opt/node22/bin/node -TimeoutSec 280`, under pwsh 7.4.14 on the tree with the code change: the summary reads "66 passed, 1 failed, 0 not run". The one failure is `scripts/test_vendor_udp_golden.ps1`, which reports that `scripts/golden/vendor-udp-frames.txt` is missing. That was true before this step. `scripts/test_page_board_reports.mjs` and `scripts/test_vcal_page.mjs` both pass in the full run. The S10c results were 64 of 67, with those two failing on the missing key. This step changes only that difference.
+- The suite ran before this addendum was written. The tests that read this file are run again after it, and their results are in the commit message.
+
+**Not run.** Windows PowerShell 5.1 is not available here, and no `.ps1` file changed in this step, so the 5.1 check has nothing new to read. The golden file is still missing. No PowerShell test in this step reached a machine address, sent a frame or commanded motion.
+
+**Residuals.** The residuals listed in the S10d entry stand, unchanged. Items 2 to 8 of the S10c open list stand unchanged. Item 1 is pending the owner's native review, as the entry records.

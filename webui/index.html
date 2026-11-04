@@ -3123,6 +3123,9 @@ const REFUSAL_CODE_FA = {
   // in brackets below the Persian).
   head_rebooted: 'حرکت هد رد شد: برد هد دوباره راه افتاده است و تا ریست هد انجام نشود، بالابرهای Z نازل‌ها به فرمان پاسخ نمی‌دهند. هیچ فرمانی فرستاده نشد. «⌂ ریست هد» یا «⟲ ریست» را بزنید.',
   gantry_board_restarted: 'فرمان گانتری رد شد: برد گانتری دوباره راه افتاده و پارامترهایش از دست رفته است. اول «🔌 راه‌اندازی برد گانتری (ارسال پارامترها)» را بزنید. هیچ فرمانی فرستاده نشد.',
+  // Pulled forward from step S13 under step S10c's blocker (docs/SAFETY-RESIDUALS.md, step S10c, open item 1). Pending the owner's
+  // native review. The server's English text is the gantry-board init refusal in webui-server.ps1; the page shows it in brackets.
+  gantry_board_zmc_owns_axes: 'راه‌اندازی برد گانتری رد شد: ZMC وصل است و محورهای X و Y را در اختیار دارد، و یک فریم پارامتر به برد گانتری می‌تواند محوری را فرمان دهد که ZMC هم فرمان می‌دهد. هیچ چیزی فرستاده نشد.',
   gantry_not_delivered: 'فرمان به برد گانتری (192.168.1.116) نرسید و انجام‌شده هم حساب نشد: پورت شبکهٔ این کامپیوتر که به برد گانتری می‌رود وصل نیست، یا کامپیوتر نتوانست فرمان را بفرستد. برق برد گانتری و کابل شبکه‌اش روی پورت کامپیوتر را چک کنید و بعد دوباره بزنید. اگر بخشی از فرمان رفته باشد، در پیغام انگلیسی پایین آمده است. تا وصل نشود، فیدرها، پمپ وکیوم، نوار نقاله، گیرهٔ برد و عرض ریل فرمان نمی‌گیرند.',
   // Production-cycle plan step 12: a STOP the second door accepted and the main thread has not carried out yet, and a
   // machine a STOP has halted until ARM. Each actuator (a valve, a lamp's ON, a rotation, the purge, a gantry move) is
@@ -4730,6 +4733,9 @@ const VCAL_FOCUS_GENERIC_WHY_FA = {
 const VCAL_CODE_FA = {
   run_busy: '⛔ چرخه‌ی تولید روی سرور در حال اجراست و سرور این فرمان را نپذیرفت. برنامه‌ی کالیبراسیون همین‌جا ایستاد و فرمان دیگری نفرستاد. رفع: صبر کنید چرخه تمام شود یا آن را متوقف کنید، بعد از اول بزنید.',
   gantry_not_delivered: '⛔ فرمان به برد گانتری نرسید و چیزی فرستاده نشد. برنامه همین‌جا ایستاد. رفع: کابل شبکه و برق برد گانتری را ببینید.',
+  // Pulled forward from step S13 under step S10c's blocker (docs/SAFETY-RESIDUALS.md, step S10c, open item 1), with the same text as
+  // REFUSAL_CODE_FA. Pending the owner's native review. scripts/test_vcal_page.mjs requires a key here for every code webui-server.ps1 refuses with.
+  gantry_board_zmc_owns_axes: 'راه‌اندازی برد گانتری رد شد: ZMC وصل است و محورهای X و Y را در اختیار دارد، و یک فریم پارامتر به برد گانتری می‌تواند محوری را فرمان دهد که ZMC هم فرمان می‌دهد. هیچ چیزی فرستاده نشد.',
   // The codes the production-cycle track's server refuses with (merge): each is a refusal, so nothing was sent for it, and this
   // block's reply is the same for all: the plan stops where it is and sends nothing more. The longer wording of each is in
   // REFUSAL_CODE_FA, which the rest of the page shows; the server's English text follows this one in brackets.

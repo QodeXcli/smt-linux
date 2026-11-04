@@ -2264,6 +2264,7 @@ function Get-HeadLinkHelloLine([string]$token, [int]$serverPid, [int]$mainTid) {
 }
 
 # A LEASE line (section 2.3). The server's main thread sends it; resetwin is 0 in step S7b, because no route opens the Reset window before step S11.
+# [Step S11c: Step-HeadPlcLink now sends the link's resetWin and armGen, which only the arm sequence sets.]
 # Step S10b (section 5.1): fit= is the Z axes of the fitted nozzles (bit a for axis a), and r8ok= the parked nozzles' declaration (decision 17,
 # pending). The sidecar reads an absent fit as all eight axes and an absent r8ok as no declaration.
 function Get-HeadLinkLeaseLine([long]$n, [int]$tid, [bool]$resetWin, [long]$stopGen, [long]$armGen, [int]$fit, [bool]$r8ok) {
@@ -2583,7 +2584,8 @@ function New-HeadLinkState {
     return @{ proc = $null; sock = $null; token = ''; tcp = 0; nudge = 0; mainTid = 0; leaseN = 0; lastLeaseMs = -1.0; lost = $false; stopGen = 0; sup = (New-HeadLinkSupervisor)
         nextId = 0; tickets = @{}; tokenAnswers = @{}; inbuf = ''; st = $null; linkUp = $false; linkWhy = ''; contractBad = $false
         unresolved = $null; restart = $null; malformed = 0; unhandled = 0; stepBusy = $false; wasArmed = $false; epochBase = [long]0; bootBase = [long]0
-        lastDrainMs = -1.0; journal = (New-Object System.Collections.ArrayList) }
+        lastDrainMs = -1.0; journal = (New-Object System.Collections.ArrayList)
+        resetWin = $false; armGen = [long]0; unresolvedRefused = $false }
 }
 
 $script:headLink = New-HeadLinkState
@@ -3044,6 +3046,9 @@ function Set-HeadPlcLinkLine($hl, [string]$line, [double]$nowMs) {
             # one row per ticket). A LOST or DROPPED that follows a DONE moves the state and queues no row; that stays open (docs/SAFETY-RESIDUALS.md,
             # step S9d). DROPPED is not written. WARNING: not a safety function. The standing residuals of docs/SAFETY-RESIDUALS.md hold.
             $wasDone = ([string]$t.state -ceq 'DONE')
+            # Step S11c (section 4.2, step 5): the sidecar refused a command as unresolved. If no UNRESOLVED line follows, the Reset route cannot
+            # match its stale_ack against a SEQ and refuses as if it did not match (fail closed).
+            if (($st -ceq 'REFUSED') -and ([string]$f['why'] -ceq 'unresolved')) { $hl.unresolvedRefused = $true }
             if (Set-HeadPlcTicketState $t $st ([string]$f['why'])) {
                 if ($st -ceq 'LOST') {
                     $lostOutcome = [string]$f['outcome']
@@ -3074,6 +3079,8 @@ function Set-HeadPlcLinkLine($hl, [string]$line, [double]$nowMs) {
     }
     if ($verb -ceq 'UNRESOLVED') {
         $hl.unresolved = @{ fields = $f; atMs = $nowMs }
+        # Step S11c (section 4.2, step 5): a line, of any content, is the sidecar's own word again, so the flag below is cleared.
+        $hl.unresolvedRefused = $false
         return 'UNRESOLVED'
     }
     if ($verb -ceq 'RESTART') {
@@ -3229,7 +3236,8 @@ function Step-HeadPlcLink([bool]$armed) {
                 $hl.leaseN = [long]$hl.leaseN + 1
                 $cnt = 0
                 if ($null -ne $headCfg) { $cnt = $headCfg.nozzle_count }
-                $line = Get-HeadLinkLeaseLine ([long]$hl.leaseN) ([int]$hl.mainTid) $false ([long]$hl.stopGen) ([long]0) (Get-HeadPlcLeaseFit $cnt) ([bool]$script:headPlcR8Declared)
+                # Step S11c (section 7.1): the Reset window flag and the arm generation are the link's, set by the arm sequence and by nothing else.
+                $line = Get-HeadLinkLeaseLine ([long]$hl.leaseN) ([int]$hl.mainTid) ([bool]$hl.resetWin) ([long]$hl.stopGen) ([long]$hl.armGen) (Get-HeadPlcLeaseFit $cnt) ([bool]$script:headPlcR8Declared)
                 $r = Send-HeadLinkLine $hl.sock $line
                 if ($r -ceq 'sent') { $hl.lastLeaseMs = $now } else { $hl.lost = $true }
             } else {
@@ -3264,6 +3272,8 @@ $script:headPlcR8Declared = $false
 # the BOOT_COUNT of the first status read, until the acknowledge path (the Reset dialog and ACKRESTART, step S11 item 6) is written. The cause is one of
 # '', boot_count, contract, latched or fault, and the text is its words. headPlcZTicket maps a nozzle number (text) to the id of its newest Z ticket.
 $script:headPlcBootAck = $null
+# Step S11c: the Reset route's answers for the one Invoke-Arm call that follows (section 4.3), or $null: the ARM button, and every call after the first read.
+$script:headPlcArmCall = $null
 $script:headPlcResetCause = ''
 $script:headPlcResetText = ''
 $script:headPlcZTicket = @{}
@@ -3485,4 +3495,579 @@ function Test-HeadPlcValvePolicyReadback($hl, [string]$policyName, [double]$nowM
         return @{ ok = $false; code = $code; why = 'ACTIVE_VALVE_POLICY reads ' + [string]$read + ' but plc.valve_policy_on_stop is ' + $policyName + ' (' + [string]$want + ')'; read = [int]$read }
     }
     return @{ ok = $true; code = ''; why = ''; read = [int]$read }
+}
+
+# ------------------------------------------------------------ the arm sequence (step S11c, docs/HEAD-BACKEND.md section 4.2)
+#
+# Invoke-HeadPlcArm is steps 1 to 10 of section 4.2, in that order, for the ARM button and for the Reset route, under plc-sim and plc-bench only.
+# It sends to the sidecar's loopback HL1 socket only (LEASE, REQ, CFG, RESOLVE, ACKRESTART, STOPACK) and, in the two places named in its body, fires
+# the stop leg. It refuses with a code and a text that names the check and its remedy, and every refusal leaves nothing armed.
+#
+# WARNING: not a safety function. Every refusal here is host software, and that software may itself have failed; a refusal stops one sequence and
+# stops no device. An ARMED status is the PLC's own word: it does not say that a lift is where the host believes, that a valve is in the state the
+# policy names, or that a stop would reach a device. The readback checks that the PLC holds the two numbers the host sent, and nothing about the
+# world; the speed ceilings and the Z lower limit are not read back (section 4.2, step 7). The standing residuals of docs/SAFETY-RESIDUALS.md hold:
+# the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; there is no external device
+# monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit (the Z lower limit sent here is a duplicate of the host's
+# own number); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven; residual 8
+# (a stop accepted by two of three controllers) is open. Arming does not let a gantry move or a Z go down: no grant is made until the Reset
+# declaration (decision 17, option A) exists, and it is not written. Under plc the Z and R counts are commanded counts (residual 9).
+#
+# The bounds below are GUESSES, like the regmap's timing values, and are recorded as such in docs/SAFETY-RESIDUALS.md (step S11c): none was measured.
+$script:HeadPlcCfgWdogMs = 500           # the CFG watchdog window: the regmap default, 200 to 5000 (departure 2 of step S11c: a constant, no config key)
+$script:HeadPlcArmHbWaitMs = 2000        # step 3 (the design's bound)
+$script:HeadPlcArmTicketMs = 3000        # one ticket, from submit to DONE or its end
+$script:HeadPlcArmStatusMs = 1000        # a fresh status that is newer than a given moment
+$script:HeadPlcArmVerdictMs = 2000       # the stop leg's verdict for the sequence's own fire, and a status after it
+$script:HeadPlcArmStepMs = 20            # the wait loop's sleep
+
+# The result of the sequence or of one of its parts: ok, the refusal's code and text, and whether a stop ended it.
+function New-HeadPlcArmResult([bool]$ok, [string]$code, [string]$why, [bool]$stopped = $false) {
+    return @{ ok = $ok; code = $code; why = $why; stopped = $stopped }
+}
+
+# The refusal for a stop served inside the sequence (section 4.2, "A STOP served inside the sequence"). It names the stop and the step. The code is the
+# existing head_plc_not_armed (departure 4 of step S11c: a new code needs a Persian text and the owner's review).
+function New-HeadPlcArmStopped([string]$where) {
+    return (New-HeadPlcArmResult $false 'head_plc_not_armed' ('a stop was served during the arm sequence (' + $where + '), so the sequence ended with nothing armed and no further write queued') $true)
+}
+
+# The Reset request's answers, as the arm sequence reads them (section 4.3): source ('reset' or, for anything else, 'arm'), and restart_ack, stale_ack and
+# fault_seen each as a whole number's digits or ''. A value that is not a whole number of at most six digits is '', which never equals what ST shows.
+# The call is a hashtable (the Reset route builds it) or $null (the ARM button).
+function Get-HeadPlcArmAnswers($call) {
+    $out = @{ source = 'arm'; restart_ack = ''; stale_ack = ''; fault_seen = '' }
+    if ($call -isnot [hashtable]) { return $out }
+    if ($call.ContainsKey('source') -and ([string]$call['source'] -ceq 'reset')) { $out.source = 'reset' }
+    foreach ($k in @('restart_ack', 'stale_ack', 'fault_seen')) {
+        if (-not $call.ContainsKey($k)) { continue }
+        $v = ([string]$call[$k]).Trim()
+        if ([regex]::IsMatch($v, '^[0-9]{1,6}$')) { $out[$k] = [string][long]$v }
+    }
+    return $out
+}
+
+# What the link and the newest status say, for step 5 (section 4.2). Pure: it reads the link table and the acknowledged BOOT_COUNT and sends nothing.
+#   unresolved: the sidecar's UNRESOLVED line names a SEQ (seq, op and, once the PLC has consumed it, consumed), or the sidecar refused a command as unresolved and
+#               has said nothing since (unknown, which the Reset route treats as a SEQ it cannot match: fail closed);
+#   restart:    BOOT_COUNT is not the acknowledged one;
+#   fault:      FAULT is set, or STOP_CAUSE is FAULT (fcode; faxes is AXIS_FAULT_MASK when the status carries it).
+function Get-HeadPlcArmFindings($hl, $bootAck) {
+    $out = @{ unresolved = $false; seq = ''; op = ''; consumed = $false; unknown = $false; restart = $false; boot = [long]-1; ack = [long]-1
+        fault = $false; fcode = [long]0; faxes = [long]0; state = ''; epoch = [long]-1 }
+    if ($null -eq $hl) { return $out }
+    $u = $hl.unresolved
+    if ($null -ne $u) {
+        $seq = [string]$u.fields['seq']
+        if ([regex]::IsMatch($seq, '^[0-9]{1,5}$')) {
+            $out.unresolved = $true
+            $out.seq = [string][long]$seq
+            $out.op = [string]$u.fields['op']
+            $out.consumed = ([string]$u.fields['state'] -ceq 'consumed')
+        }
+    }
+    if ((-not $out.unresolved) -and [bool]$hl.unresolvedRefused) { $out.unresolved = $true; $out.unknown = $true }
+    if ($null -ne $bootAck) { try { $out.ack = [long]$bootAck } catch { $out.ack = [long]-1 } }
+    if ($null -ne $hl.st) {
+        $f = $hl.st.fields
+        $out.state = [string]$f['state']
+        $out.epoch = Get-HeadPlcNumField $f 'epoch'
+        $out.boot = Get-HeadPlcNumField $f 'boot'
+        $out.fcode = Get-HeadPlcNumField $f 'fcode'
+        if ($out.fcode -lt 0) { $out.fcode = [long]0 }
+        $out.faxes = Get-HeadPlcNumField $f 'afm'
+        if ($out.faxes -lt 0) { $out.faxes = [long]0 }
+        if (((Get-HeadPlcNumField $f 'fault') -gt 0) -or ([string]$f['cause'] -ceq 'FAULT')) { $out.fault = $true }
+        if (($out.boot -ge 0) -and ($out.ack -ge 0) -and ($out.boot -ne $out.ack)) { $out.restart = $true }
+    }
+    return $out
+}
+
+# The words for a latched fault: the code (FAULT_CODE, D106) and the axis or axes of AXIS_FAULT_MASK (D120), or that the status does not name one.
+function Get-HeadPlcFaultWords($fi) {
+    $axes = @()
+    for ($a = 0; $a -le 15; $a++) {
+        if ((([long]$fi.faxes -shr $a) -band 1) -eq 1) { $axes += [string]$a }
+    }
+    $axisText = 'no axis is named in the status'
+    if ($axes.Count -eq 1) { $axisText = 'axis ' + $axes[0] }
+    if ($axes.Count -gt 1) { $axisText = 'axes ' + ($axes -join ', ') }
+    return ('fault code ' + [string]$fi.fcode + ', ' + $axisText)
+}
+
+# The code and text of a refusal that a sidecar or a PLC gave to one command of the sequence (the ticket's why): what = the command's name. The sidecar's
+# own words map to the codes the page already has; any other word is the PLC's rejection (CONFIG_INVALID, FAULT_ACTIVE, ...) and is named as it came.
+function Get-HeadPlcArmWhyRefusal([string]$what, [string]$why) {
+    if ($why -ceq 'host_silent') { return (New-HeadPlcArmResult $false 'head_plc_hb_not_reaching' ($what + ' was refused HOST_SILENT: the PLC does not hear the heartbeat inside its watchdog window')) }
+    if ($why -ceq 'rehome_required') { return (New-HeadPlcArmResult $false 'head_plc_restart_unacknowledged' ($what + ' was refused: the head PLC restarted and the restart has not been acknowledged. Press Reset and confirm the restart in its dialog')) }
+    if ($why -ceq 'unresolved') { return (New-HeadPlcArmResult $false 'head_plc_unresolved_command' ($what + ' was refused: a command was never confirmed and it may already have run. Press Reset and confirm the command')) }
+    if (($why -ceq 'link_down') -or ($why -ceq 'no_link')) { return (New-HeadPlcArmResult $false 'head_plc_link_down' ($what + ' was refused: the head PLC link is down')) }
+    $hint = ''
+    if ($why -ceq 'config_invalid') { $hint = ' (the config words were refused: a value out of range, above its CAP, or a CAP word still 0 until the bench has measured it)' }
+    if ($why -ceq 'already_armed') { $hint = ' (the PLC already reports ARMED: press Disarm, then arm again)' }
+    $w = $why
+    if ($w -ceq '') { $w = 'no reason given' }
+    return (New-HeadPlcArmResult $false 'head_plc_not_armed' ($what + ' was refused: ' + $w + $hint))
+}
+
+# One pass-and-wait of the sequence (section 4.2: every wait serves the stop and renews the lease). Each pass: the stop is served (the server's own
+# stop poll, when it is loaded) and the link is stepped, which renews the lease and drains the sidecar's lines; then the stop generation is read, and a
+# generation that is not the one the caller took ends the wait as 'stopped' (this is the check after every wait: the generation is judged before the
+# condition, so a stop that is served in the pass in which the condition becomes true still wins); then the condition; then the bound. Returns 'ok',
+# 'timeout', 'stopped' or 'link' (the lost flag of HL1). The clock is the server's monotonic clock, which a test's model clock replaces.
+function Wait-HeadPlcArm([scriptblock]$cond, [int]$maxMs, [long]$gen) {
+    $hl = $script:headLink
+    $t0 = [double](Get-MonoMs)
+    while ($true) {
+        $served = $false
+        if ($null -ne ${function:Test-StopRequested}) {
+            $taken = @()
+            try { $taken = @(Test-StopRequested) } catch { $taken = @() }
+            if ($taken.Count -gt 0) {
+                $lastTaken = $taken[$taken.Count - 1]
+                if (($lastTaken -is [bool]) -and $lastTaken) { $served = $true }
+            }
+        }
+        try { [void](Step-HeadPlcLink ([bool]$machineState.armed)) } catch { }
+        if ($served -or ([long]$hl.stopGen -ne $gen)) { return 'stopped' }
+        if ([bool]$hl.lost) { return 'link' }
+        $held = $false
+        try { $held = [bool](& $cond) } catch { $held = $false }
+        if ($held) { return 'ok' }
+        if (([double](Get-MonoMs) - $t0) -ge [double]$maxMs) { return 'timeout' }
+        Start-Sleep -Milliseconds $script:HeadPlcArmStepMs
+    }
+}
+
+# The fields of the newest ST when it is fresh (section 2.5), else $null.
+function Get-HeadPlcFreshFields {
+    $hl = $script:headLink
+    if (($null -eq $hl) -or ($null -eq $hl.st)) { return $null }
+    if (Test-HeadPlcStStale $hl ([double](Get-MonoMs))) { return $null }
+    return $hl.st.fields
+}
+
+# Whether the newest fresh ST shows the PLC armed. The server prints "ARMED - head, feeders and conveyor live" under plc only when this holds.
+function Test-HeadPlcStateArmed {
+    $f = Get-HeadPlcFreshFields
+    if ($null -eq $f) { return $false }
+    return ([string]$f['state'] -ceq 'ARMED')
+}
+
+# The Reset window (section 7.1): the flag is the link's, and the lease that carries it is sent at once and not at the next lease time, so the sidecar
+# beats from this call on. Closing it sends the lease the same way.
+function Set-HeadPlcResetWindow([bool]$open) {
+    $hl = $script:headLink
+    $hl.resetWin = $open
+    $hl.lastLeaseMs = -1.0
+    try { [void](Step-HeadPlcLink ([bool]$machineState.armed)) } catch { }
+}
+
+# #3, the stop connection, up: the C# leg's LinkUp. A seam for the tests' fake, which has no C# type. False when the type is not loaded.
+function Get-HeadPlcStopLegUp {
+    $leg = $null
+    if ([string]$script:headPlcStopType -ne '') { $leg = ([string]$script:headPlcStopType) -as [type] }
+    if ($null -eq $leg) { return $false }
+    try { return [bool]$leg::LinkUp } catch { return $false }
+}
+
+# The leg's verdict for the fire with this seq, as Update-HeadPlcStopVerdict reads it, without touching the stop record: @{ done; verdict; detail }.
+function Get-HeadPlcFireVerdict([int]$seq) {
+    $none = @{ done = $false; verdict = ''; detail = '' }
+    $leg = $null
+    if ([string]$script:headPlcStopType -ne '') { $leg = ([string]$script:headPlcStopType) -as [type] }
+    if ($null -eq $leg) { return $none }
+    $last = $leg::LastOutcome
+    if (($null -eq $last) -or ([int]$last.Seq -ne $seq)) { return $none }
+    return @{ done = $true; verdict = [string]$last.Verdict; detail = [string]$last.Detail }
+}
+
+# The CFG words (section 2.3, step 7) from the plc block of head-backend.json, the host's z_max_down_mm and the policy word. Pure. ok = false with a code and a
+# text when the scale, the depth or a motion word is missing or out of range: no CFG line is built without a scale. The words:
+#   wdog = the constant window; vpol = Get-HeadPlcResolvedValvePolicy's code; zlo = the deepest allowed commanded count (down negative), the host's own
+#   z_max_down_mm times plc.z_pulses_per_mm (a duplicate of the host's limit, enforced by nothing outside this host); zspd, zacc, rspd and racc = the configured
+#   plc.motion ceilings (pulses/s and pulses/s^2), which the PLC checks against its CAP words at ARM.
+function Get-HeadPlcArmConfig($plcCfg, $zMaxDownMm, [int]$policyCode, [long]$wdogMs) {
+    $ppm = Get-HeadPropertyValue $plcCfg 'z_pulses_per_mm'
+    if (($null -eq $ppm) -or (-not [regex]::IsMatch([string]$ppm, '^[0-9]+(\.[0-9]+)?$')) -or ([double]$ppm -le 0)) {
+        return @{ ok = $false; code = 'head_scale_unset'; why = 'Head PLC scale not set (plc.z_pulses_per_mm); no CFG line is built. Set it in head-backend.json and restart.'; cfg = $null }
+    }
+    $depth = $null
+    if ($null -ne $zMaxDownMm) { try { $depth = [double]$zMaxDownMm } catch { $depth = $null } }
+    if (($null -eq $depth) -or [double]::IsNaN($depth) -or ($depth -le 0)) {
+        return @{ ok = $false; code = 'head_scale_unset'; why = 'The host Z depth limit (z_max_down_mm) is not set; no CFG line is built.'; cfg = $null }
+    }
+    $zlo = ConvertTo-HeadPlcCount $depth $ppm
+    if (($null -eq $zlo) -or ([long]$zlo -lt -2147483648) -or ([long]$zlo -gt 0)) {
+        return @{ ok = $false; code = 'head_scale_unset'; why = 'The Z lower limit (z_max_down_mm times plc.z_pulses_per_mm) is outside the PLC counter; no CFG line is built.'; cfg = $null }
+    }
+    $mot = Get-HeadPropertyValue $plcCfg 'motion'
+    $words = @{}
+    foreach ($k in @('z_speed', 'z_accel', 'r_speed', 'r_accel')) {
+        $v = Get-HeadPropertyValue $mot $k
+        if (($null -eq $v) -or (-not [regex]::IsMatch([string]$v, '^[0-9]{1,10}$')) -or ([long][string]$v -lt 1) -or ([long][string]$v -gt 4294967295)) {
+            return @{ ok = $false; code = 'head_plc_window'; why = ('plc.motion.' + $k + ' is missing or is not a whole number from 1 to 4294967295; no CFG line is built.'); cfg = $null }
+        }
+        $words[$k] = [long][string]$v
+    }
+    if (($wdogMs -lt 200) -or ($wdogMs -gt 5000)) {
+        return @{ ok = $false; code = 'head_plc_window'; why = 'the watchdog window is outside 200 to 5000 ms; no CFG line is built.'; cfg = $null }
+    }
+    if (($policyCode -ne 0) -and ($policyCode -ne 1)) {
+        return @{ ok = $false; code = 'head_backend_refused'; why = 'the vacuum-on-stop policy word is not 0 or 1; no CFG line is built.'; cfg = $null }
+    }
+    $cfg = @{ wdog = [long]$wdogMs; vpol = [long]$policyCode; zlo = [long]$zlo; zspd = $words['z_speed']; zacc = $words['z_accel']; rspd = $words['r_speed']; racc = $words['r_accel'] }
+    return @{ ok = $true; code = ''; why = ''; cfg = $cfg }
+}
+
+# The CFG line of one id (section 2.3): CFG id=N wdog= vpol= zlo= zspd= zacc= rspd= racc=, all seven words, in that order. $null for an id below 1 or a config
+# that lacks a word or holds a word that is not a whole number, so no builder turns a bad value into a looser line (the sidecar fills no missing word).
+function Get-HeadPlcCfgLine([long]$id, $cfg) {
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    if ($id -lt 1) { return $null }
+    if ($null -eq $cfg) { return $null }
+    $line = 'CFG id=' + $id.ToString($inv)
+    foreach ($k in @('wdog', 'vpol', 'zlo', 'zspd', 'zacc', 'rspd', 'racc')) {
+        $v = [string]$cfg[$k]
+        if (-not [regex]::IsMatch($v, '^-?[0-9]{1,12}$')) { return $null }
+        $line = $line + ' ' + $k + '=' + $v
+    }
+    return $line
+}
+
+# Sends one CFG line on the HL1 socket and returns at once, with the ticket in state SUBMITTED and of kind cfg (non-blocking, as Submit-HeadPlcVerb). The sidecar
+# answers a CFG line with no SUBMITTED line: its only answers are RES st=DONE (the block write returned), RES st=REFUSED why=write_failed or bad_cfg, and
+# RES st=DROPPED why=stop, and none of them passes QUEUED, WRITING or ACKED (section 2.3). Under plc-sim and plc-bench only. Returns @{ ok; code; why; ticket; state }.
+function Submit-HeadPlcCfg($cfg = $null) {
+    $b = [string]$script:headBackend
+    if (($b -cne 'plc-sim') -and ($b -cne 'plc-bench')) {
+        return @{ ok = $false; code = 'head_backend_refused'; why = ('head PLC is not wired under ' + $b + ' (plc-sim and plc-bench only)'); ticket = [long]0; state = '' }
+    }
+    $hl = $script:headLink
+    if ($null -eq $hl) { return @{ ok = $false; code = 'head_plc_link_down'; why = 'no_link'; ticket = [long]0; state = 'REFUSED' } }
+    if ($null -eq (Get-HeadPlcCfgLine ([long]1) $cfg)) {
+        return @{ ok = $false; code = 'head_plc_bad_op'; why = 'the CFG words are not seven whole numbers'; ticket = [long]0; state = 'REFUSED' }
+    }
+    $hl.nextId = [long]$hl.nextId + 1
+    $id = [long]$hl.nextId
+    $line = Get-HeadPlcCfgLine $id $cfg
+    if ($null -eq $hl.sock) {
+        $hl.tickets[[string]$id] = (New-HeadPlcTicket $id 'REFUSED' 'no_link' 'CFG')
+        $hl.tickets[[string]$id].kind = 'cfg'
+        return @{ ok = $false; code = 'head_plc_link_down'; why = 'no_link'; ticket = $id; state = 'REFUSED' }
+    }
+    $r = Send-HeadLinkLine $hl.sock $line
+    if ($r -ceq 'sent') {
+        $tk = (New-HeadPlcTicket $id 'SUBMITTED' '' 'CFG')
+        $tk.kind = 'cfg'
+        $hl.tickets[[string]$id] = $tk
+        return @{ ok = $true; code = 'submitted'; why = ''; ticket = $id; state = 'SUBMITTED' }
+    }
+    $tkW = (New-HeadPlcTicket $id 'REFUSED' $r 'CFG')
+    $tkW.kind = 'cfg'
+    $hl.tickets[[string]$id] = $tkW
+    [void](Add-HeadPlcTicketRow $hl $id $tkW 'REFUSED' $r)
+    $hl.lost = $true
+    return @{ ok = $false; code = 'head_plc_refused'; why = [string]$r; ticket = $id; state = 'REFUSED' }
+}
+
+# Step 1 of the sequence (section 4.2): the link up and its status fresh, the contract accepted, #3 up, the sidecar running, and the scale, the depth and
+# the motion words present, so that no CFG line is built without them. Returns a refusal (ok = false) or @{ ok = true; cfg; policy }. Sends nothing.
+function Get-HeadPlcArmPreconditions {
+    $hl = $script:headLink
+    if (($null -eq $hl) -or ($null -eq $hl.sock)) { return (New-HeadPlcArmResult $false 'head_plc_link_down' 'no head PLC link is started') }
+    $problem = [string](Get-HeadPlcProblem ([double](Get-MonoMs)))
+    if ($problem -ne '') {
+        $i = $problem.IndexOf(':')
+        if ($i -gt 0) { return (New-HeadPlcArmResult $false $problem.Substring(0, $i) $problem.Substring($i + 1).Trim()) }
+        return (New-HeadPlcArmResult $false 'head_plc_link_down' $problem)
+    }
+    if ([string]$hl.sup.status -cne 'up') { return (New-HeadPlcArmResult $false 'head_plc_link_down' ('the head PLC sidecar is not running (supervisor: ' + [string]$hl.sup.status + ')')) }
+    if (-not (Get-HeadPlcStopLegUp)) {
+        return (New-HeadPlcArmResult $false 'head_plc_stop_leg_down' 'the head PLC stop connection (#3) is down, so a stop could not reach the head and the machine was not armed')
+    }
+    $vp = Get-HeadPlcResolvedValvePolicy
+    if (-not $vp.ok) { return (New-HeadPlcArmResult $false 'head_backend_refused' ([string]$vp.why)) }
+    $depth = $null
+    if ($null -ne $headCfg) { $depth = $headCfg.z_max_down_mm }
+    $conf = Get-HeadPlcArmConfig $script:headPlcCfg $depth ([int]$vp.code) ([long]$script:HeadPlcCfgWdogMs)
+    if (-not $conf.ok) { return (New-HeadPlcArmResult $false ([string]$conf.code) ([string]$conf.why)) }
+    return @{ ok = $true; code = ''; why = ''; stopped = $false; cfg = $conf.cfg; policy = [string]$vp.name }
+}
+
+# Submits one op of the sequence, unless a stop has moved the generation since the caller took it: then nothing is written and $null comes back (the caller
+# ends the sequence as stopped). Otherwise the answer of Submit-HeadPlcOp.
+function Submit-HeadPlcArmOp($op, [long]$gen) {
+    if ([long]$script:headLink.stopGen -ne $gen) { return $null }
+    return (Submit-HeadPlcOp $op)
+}
+
+# Waits for one ticket of the sequence to reach DONE or to end, serving the stop. Returns @{ how; state; why; ticket }: how is the wait's ('ok', 'timeout',
+# 'stopped' or 'link'), state and why are the ticket's, and ticket is the table's record or $null.
+function Wait-HeadPlcArmTicket([long]$id, [long]$gen) {
+    $how = Wait-HeadPlcArm { Test-HeadPlcTicketReached $id 'DONE' } $script:HeadPlcArmTicketMs $gen
+    $t = $null
+    if ($null -ne $script:headLink) { $t = $script:headLink.tickets[[string]$id] }
+    $state = ''
+    $why = ''
+    if ($null -ne $t) { $state = [string]$t.state; $why = [string]$t.why }
+    return @{ how = $how; state = $state; why = $why; ticket = $t }
+}
+
+# The refusal for a finished wait on one ticket, or $null when the ticket is DONE. what = the command's name for the text.
+function Get-HeadPlcArmTicketRefusal([string]$what, $w) {
+    if ([string]$w.how -ceq 'stopped') { return (New-HeadPlcArmStopped ('waiting for ' + $what)) }
+    if ([string]$w.how -ceq 'link') { return (New-HeadPlcArmResult $false 'head_plc_link_down' ('the head PLC link was lost while waiting for ' + $what)) }
+    if ([string]$w.state -ceq 'DONE') { return $null }
+    if ([string]$w.how -ceq 'timeout') {
+        return (New-HeadPlcArmResult $false 'head_plc_not_armed' ($what + ' did not finish within ' + [string]$script:HeadPlcArmTicketMs + ' ms (last state ' + [string]$w.state + ')'))
+    }
+    if ([string]$w.state -ceq 'DROPPED') { return (New-HeadPlcArmResult $false 'head_plc_not_armed' ($what + ' was dropped by the sidecar: a stop moved its generation')) }
+    if ([string]$w.state -ceq 'EXPIRED') { return (New-HeadPlcArmResult $false 'head_plc_not_armed' ($what + ' expired in the sidecar queue before it was written')) }
+    if ([string]$w.state -ceq 'LOST') { return (New-HeadPlcArmResult $false 'head_plc_not_armed' ($what + ' was lost: its outcome is unknown. Press Reset')) }
+    return (Get-HeadPlcArmWhyRefusal $what ([string]$w.why))
+}
+
+# A refusal made by Submit-HeadPlcOp, Submit-HeadPlcVerb or Submit-HeadPlcCfg (nothing was written, or the socket refused it), as a result of the sequence.
+function Get-HeadPlcArmSubmitRefusal([string]$what, $sub) {
+    if ([string]$sub.code -ceq 'head_plc_link_down') { return (New-HeadPlcArmResult $false 'head_plc_link_down' ($what + ' was not sent: the head PLC link is down')) }
+    return (New-HeadPlcArmResult $false 'head_plc_not_armed' ($what + ' was not sent: ' + [string]$sub.code + ' (' + [string]$sub.why + ')'))
+}
+
+# Waits until a status that arrived after the given time is fresh, and returns its fields; $null with the wait's outcome in $how. Serves the stop.
+function Wait-HeadPlcArmStatusAfter([double]$afterMs, [long]$gen) {
+    $hl = $script:headLink
+    $how = Wait-HeadPlcArm { ($null -ne $hl.st) -and ([double]$hl.st.recvMs -gt $afterMs) -and ($null -ne (Get-HeadPlcFreshFields)) } $script:HeadPlcArmStatusMs $gen
+    return @{ how = $how; fields = $(if ($how -ceq 'ok') { Get-HeadPlcFreshFields } else { $null }) }
+}
+
+# Records the BOOT_COUNT the operator confirmed as the acknowledged one (section 4.1): head_needs_reset for the boot_count cause clears only when this equals
+# the BOOT_COUNT of the newest status. Called after the sidecar has answered ACKRESTART, and nowhere else.
+function Set-HeadPlcBootAck([long]$boot) {
+    $script:headPlcBootAck = [long]$boot
+}
+
+# The sequence (section 4.2). $call is the Reset route's answers (Get-HeadPlcArmAnswers) or $null for the ARM button. Returns @{ ok; code; why; stopped }.
+# Under plc-sim and plc-bench only. The Reset window is closed in the finally on every path (departure 3 of step S11c).
+function Invoke-HeadPlcArm($call = $null) {
+    $b = [string]$script:headBackend
+    if (($b -cne 'plc-sim') -and ($b -cne 'plc-bench')) {
+        return (New-HeadPlcArmResult $false 'head_backend_refused' ('head backend is ' + $b + ': the head PLC arm sequence runs under plc-sim and plc-bench only'))
+    }
+    $hl = $script:headLink
+    $ans = Get-HeadPlcArmAnswers $call
+    $fromReset = ([string]$ans.source -ceq 'reset')
+    $windowOpened = $false
+    try {
+        # Step 1: the preconditions.
+        $pre = Get-HeadPlcArmPreconditions
+        if (-not $pre.ok) { return $pre }
+        $cfg = $pre.cfg
+        $gen = [long]$hl.stopGen
+        # Step 2: the Reset window, before any CLEAR_FAULT: from here HOST_HB beats while the PLC is still latched.
+        Set-HeadPlcResetWindow $true
+        $windowOpened = $true
+        # Step 3: the beat reaches the PLC and no accepted move is in flight, bounded and serving the stop. Only a status that arrived after the window opened
+        # counts (departure 8 of step S11c): one taken before it would say what the PLC heard before the beat started.
+        $winAt = [double](Get-MonoMs)
+        $obs = @{ hb = [long]-1; aw = [long]-1; busy = [long]-1; seen = $false }
+        $w3 = Wait-HeadPlcArm {
+            $fresh = Get-HeadPlcFreshFields
+            if ($null -eq $fresh) { return $false }
+            if (([double]$hl.st.recvMs) -le $winAt) { return $false }
+            $obs.seen = $true
+            $obs.hb = Get-HeadPlcNumField $fresh 'hb_age'
+            $obs.aw = Get-HeadPlcNumField $fresh 'awdog'
+            $obs.busy = Get-HeadPlcNumField $fresh 'busy'
+            return (($obs.hb -ge 0) -and ($obs.aw -gt 0) -and ($obs.hb -lt $obs.aw) -and ($obs.busy -eq 0))
+        } $script:HeadPlcArmHbWaitMs $gen
+        if ($w3 -ceq 'stopped') { return (New-HeadPlcArmStopped 'waiting for the heartbeat to reach the PLC') }
+        if ($w3 -ceq 'link') { return (New-HeadPlcArmResult $false 'head_plc_link_down' 'the head PLC link was lost while waiting for the heartbeat') }
+        if ($w3 -ceq 'timeout') {
+            if (-not $obs.seen) { return (New-HeadPlcArmResult $false 'head_plc_link_down' 'the head PLC sent no fresh status within 2 s') }
+            if ($obs.aw -lt 0) { return (New-HeadPlcArmResult $false 'head_plc_not_armed' 'the status line carries no awdog word (ACTIVE_WDOG_MS), so the beat cannot be checked; the sidecar is older than this software') }
+            if (($obs.hb -lt 0) -or ($obs.hb -ge $obs.aw)) {
+                return (New-HeadPlcArmResult $false 'head_plc_hb_not_reaching' ('HOST_HB_AGE reads ' + [string]$obs.hb + ' ms against a watchdog window of ' + [string]$obs.aw + ' ms after 2 s with the Reset window open'))
+            }
+            return (New-HeadPlcArmResult $false 'head_plc_busy_after_abort' ('the busy mask still reads ' + [string]$obs.busy + ' after 2 s: an accepted move is still in flight'))
+        }
+        # Step 4: STOP_EPOCH from that fresh status.
+        $f4 = Get-HeadPlcFreshFields
+        if ($null -eq $f4) { return (New-HeadPlcArmResult $false 'head_plc_link_down' 'the head PLC status went stale before STOP_EPOCH was read') }
+        $e = Get-HeadPlcNumField $f4 'epoch'
+        if ($e -lt 0) { return (New-HeadPlcArmResult $false 'head_plc_not_armed' 'the status carries no readable STOP_EPOCH') }
+        if ([string]$f4['state'] -ceq 'ARMED') {
+            return (New-HeadPlcArmResult $false 'head_plc_not_armed' 'the head PLC already reports ARMED, so ARM would be refused ALREADY_ARMED: press Disarm, then arm again')
+        }
+        # Step 5: resolve and acknowledge, before any CLEAR_FAULT. A lost SEQ or an unconfirmed command comes first, then a PLC restart, then a latched FAULT.
+        $fi = Get-HeadPlcArmFindings $hl $script:headPlcBootAck
+        if ($fi.unresolved) {
+            $what5 = 'Head PLC command seq ' + [string]$fi.seq + ' (' + [string]$fi.op + ') was never confirmed, and it may already have run'
+            if ($fi.unknown) { $what5 = 'The sidecar refused a command as unresolved and has reported no command since, so no SEQ can be named' }
+            if (-not $fromReset) {
+                return (New-HeadPlcArmResult $false 'head_plc_unresolved_command' ($what5 + '. Press Reset (press Disarm first if the machine is armed) and confirm the command'))
+            }
+            if ($fi.unknown) {
+                return (New-HeadPlcArmResult $false 'head_plc_unresolved_command' ($what5 + '. Reset cannot clear it until the sidecar reports it. Press Reset again in a moment'))
+            }
+            if ([string]$ans.stale_ack -cne [string]$fi.seq) {
+                return (New-HeadPlcArmResult $false 'head_plc_unresolved_command' ($what5 + '. The confirmation names seq ' + $(if ([string]$ans.stale_ack -ceq '') { 'none' } else { [string]$ans.stale_ack }) + ', not seq ' + [string]$fi.seq + '. Press Reset and confirm the command shown'))
+            }
+            # The Reset route, confirmed: stop first (reason resolve_stale), then STOPACK, then RESOLVE (pending decision 22, option A).
+            $fire = Invoke-HeadPlcStopFire 'resolve_stale'
+            $gen = [long]$hl.stopGen
+            $fireAt = [double](Get-MonoMs)
+            if ([string]$fire.outcome -ceq 'NOT_SENT') {
+                return (New-HeadPlcArmResult $false 'head_plc_unresolved_command' ($what5 + '. The stop that the resolve needs first could not be sent: ' + [string]$fire.why))
+            }
+            $fireSeq = [int]$fire.seq
+            $vObs = @{ at = [double]-1 }
+            $wv = Wait-HeadPlcArm {
+                if (-not (Get-HeadPlcFireVerdict $fireSeq).done) { return $false }
+                if ($vObs.at -lt 0) { $vObs.at = [double](Get-MonoMs) }
+                return (($null -ne $hl.st) -and ([double]$hl.st.recvMs -gt [double]$vObs.at) -and ($null -ne (Get-HeadPlcFreshFields)))
+            } $script:HeadPlcArmVerdictMs $gen
+            if ($wv -ceq 'stopped') { return (New-HeadPlcArmStopped 'waiting for the stop leg''s verdict') }
+            if ($wv -ceq 'link') { return (New-HeadPlcArmResult $false 'head_plc_link_down' 'the head PLC link was lost while waiting for the stop leg''s verdict') }
+            $verdict = Get-HeadPlcFireVerdict $fireSeq
+            if (($wv -ceq 'timeout') -or ([string]$verdict.verdict -cne 'ACKNOWLEDGED')) {
+                return (New-HeadPlcArmResult $false 'head_plc_unresolved_command' ($what5 + '. The stop sent for the resolve was not acknowledged by the PLC (verdict ' + $(if ([string]$verdict.verdict -ceq '') { 'not received' } else { [string]$verdict.verdict }) + '), so the command cannot be resolved'))
+            }
+            $sa = [string](Send-HeadPlcStopAck $fireSeq)
+            if ($sa -cne 'sent') {
+                return (New-HeadPlcArmResult $false 'head_plc_unresolved_command' ($what5 + '. The stop acknowledgement could not be sent to the sidecar (' + $sa + ')'))
+            }
+            if ([long]$hl.stopGen -ne $gen) { return (New-HeadPlcArmStopped 'before RESOLVE') }
+            $rsub = Submit-HeadPlcVerb @{ verb = 'RESOLVE'; seq = [long]$fi.seq }
+            if (-not $rsub.ok) { return (Get-HeadPlcArmSubmitRefusal 'RESOLVE' $rsub) }
+            $rw = Wait-HeadPlcArmTicket ([long]$rsub.ticket) $gen
+            $rr = Get-HeadPlcArmTicketRefusal 'RESOLVE' $rw
+            if ($null -ne $rr) {
+                if ($rr.stopped -or ($rr.code -ceq 'head_plc_link_down')) { return $rr }
+                $rwhy = [string]$rw.why
+                if ($rwhy -ceq '') { $rwhy = [string]$rw.state }
+                return (New-HeadPlcArmResult $false 'head_plc_unresolved_command' ($what5 + '. RESOLVE was refused (' + $rwhy + ')' + $(if ($rwhy -ceq 'not_consumed') { ': the PLC has not consumed that SEQ yet. Press Reset again in a moment' } else { '' })))
+            }
+            $sw = Wait-HeadPlcArmStatusAfter ([double](Get-MonoMs)) $gen
+            if ([string]$sw.how -ceq 'stopped') { return (New-HeadPlcArmStopped 'reading STOP_EPOCH after the resolve') }
+            if ($null -eq $sw.fields) { return (New-HeadPlcArmResult $false 'head_plc_link_down' 'the head PLC sent no fresh status after the resolve') }
+            $e = Get-HeadPlcNumField $sw.fields 'epoch'
+            $fi = Get-HeadPlcArmFindings $hl $script:headPlcBootAck
+        }
+        if ($fi.restart) {
+            $what5r = 'Head PLC restarted (BOOT_COUNT ' + [string]$fi.ack + ' to ' + [string]$fi.boot + '): every Z count is unknown and held parts are presumed dropped'
+            if (-not $fromReset) {
+                return (New-HeadPlcArmResult $false 'head_plc_restart_unacknowledged' ($what5r + '. Press Reset and confirm the restart in its dialog'))
+            }
+            if ([string]$ans.restart_ack -cne [string]$fi.boot) {
+                return (New-HeadPlcArmResult $false 'head_plc_restart_unacknowledged' ($what5r + '. The confirmation names BOOT_COUNT ' + $(if ([string]$ans.restart_ack -ceq '') { 'none' } else { [string]$ans.restart_ack }) + ', not ' + [string]$fi.boot + '. Press Reset and confirm the restart shown'))
+            }
+            if ([long]$hl.stopGen -ne $gen) { return (New-HeadPlcArmStopped 'before ACKRESTART') }
+            $asub = Submit-HeadPlcVerb @{ verb = 'ACKRESTART'; boot = [long]$fi.boot }
+            if (-not $asub.ok) { return (Get-HeadPlcArmSubmitRefusal 'ACKRESTART' $asub) }
+            $aw = Wait-HeadPlcArmTicket ([long]$asub.ticket) $gen
+            $ar = Get-HeadPlcArmTicketRefusal 'ACKRESTART' $aw
+            if ($null -ne $ar) {
+                if ($ar.stopped -or ($ar.code -ceq 'head_plc_link_down')) { return $ar }
+                return (New-HeadPlcArmResult $false 'head_plc_restart_unacknowledged' ($what5r + '. ACKRESTART was refused (' + [string]$aw.why + '). Press Reset and confirm the restart shown'))
+            }
+            Set-HeadPlcBootAck ([long]$fi.boot)
+        }
+        if ($fi.fault) {
+            $faultText = 'Head PLC reports a latched fault (' + (Get-HeadPlcFaultWords $fi) + ')'
+            # The ARM button never clears a FAULT (reset is not fault-clear). Only the Reset route's fault_seen, naming the fault ST shows now, goes on.
+            if (-not $fromReset) { return (New-HeadPlcArmResult $false 'head_plc_not_armed' ($faultText + '. Press Reset to clear it: the ARM button never clears a fault')) }
+            if ([string]$ans.fault_seen -cne [string][long]$fi.fcode) {
+                return (New-HeadPlcArmResult $false 'head_plc_not_armed' ($faultText + '. The confirmation names fault code ' + $(if ([string]$ans.fault_seen -ceq '') { 'none' } else { [string]$ans.fault_seen }) + ', not ' + [string]$fi.fcode + '. Press Reset and read the fault shown'))
+            }
+        }
+        # Step 6: CLEAR_FAULT(e), accepted; one retry when the epoch moved (NOT_RESET).
+        $cleared = $false
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+            $csub = Submit-HeadPlcArmOp @{ op = 'CLEAR_FAULT'; epoch = $e } $gen
+            if ($null -eq $csub) { return (New-HeadPlcArmStopped 'before CLEAR_FAULT') }
+            if (-not $csub.ok) { return (Get-HeadPlcArmSubmitRefusal 'CLEAR_FAULT' $csub) }
+            $cw = Wait-HeadPlcArmTicket ([long]$csub.ticket) $gen
+            $cr = Get-HeadPlcArmTicketRefusal 'CLEAR_FAULT' $cw
+            if ($null -eq $cr) { $cleared = $true; break }
+            if (([string]$cw.state -ceq 'REFUSED') -and ([string]$cw.why -ceq 'not_reset')) {
+                if ($attempt -ge 2) { return (New-HeadPlcArmResult $false 'head_plc_not_armed' 'CLEAR_FAULT was refused NOT_RESET twice: a stop event keeps moving STOP_EPOCH') }
+                $rs = Wait-HeadPlcArmStatusAfter ([double](Get-MonoMs)) $gen
+                if ([string]$rs.how -ceq 'stopped') { return (New-HeadPlcArmStopped 're-reading STOP_EPOCH') }
+                if ($null -eq $rs.fields) { return (New-HeadPlcArmResult $false 'head_plc_link_down' 'the head PLC sent no fresh status to re-read STOP_EPOCH') }
+                $e = Get-HeadPlcNumField $rs.fields 'epoch'
+                continue
+            }
+            return $cr
+        }
+        if (-not $cleared) { return (New-HeadPlcArmResult $false 'head_plc_not_armed' 'CLEAR_FAULT was not accepted') }
+        $csq = [long]$cw.ticket.seq
+        $w6 = Wait-HeadPlcArm {
+            $fr = Get-HeadPlcFreshFields
+            if ($null -eq $fr) { return $false }
+            return (([string]$fr['state'] -ceq 'IDLE') -and ((Get-HeadPlcNumField $fr 'ack_seq') -eq $csq))
+        } $script:HeadPlcArmStatusMs $gen
+        if ($w6 -ceq 'stopped') { return (New-HeadPlcArmStopped 'waiting for the latch to clear') }
+        if ($w6 -ceq 'link') { return (New-HeadPlcArmResult $false 'head_plc_link_down' 'the head PLC link was lost while waiting for the latch to clear') }
+        if ($w6 -ceq 'timeout') {
+            $f6 = Get-HeadPlcFreshFields
+            $s6 = 'no fresh status'
+            if ($null -ne $f6) { $s6 = 'state ' + [string]$f6['state'] }
+            return (New-HeadPlcArmResult $false 'head_plc_not_armed' ('CLEAR_FAULT was accepted but the status does not show the latch cleared (' + $s6 + ')'))
+        }
+        # Step 7: the config block write. No ARM unless the link worker reports that the block write returned.
+        if ([long]$hl.stopGen -ne $gen) { return (New-HeadPlcArmStopped 'before the config write') }
+        $gsub = Submit-HeadPlcCfg $cfg
+        if (-not $gsub.ok) { return (Get-HeadPlcArmSubmitRefusal 'the config write' $gsub) }
+        $gw = Wait-HeadPlcArmTicket ([long]$gsub.ticket) $gen
+        $gr = Get-HeadPlcArmTicketRefusal 'the config write' $gw
+        if ($null -ne $gr) {
+            if ($gr.stopped -or ($gr.code -ceq 'head_plc_link_down')) { return $gr }
+            return (New-HeadPlcArmResult $false 'head_plc_not_armed' ('the config write did not return (' + $(if ([string]$gw.why -ceq '') { [string]$gw.state } else { [string]$gw.why }) + '), so ARM was not sent: the words may have landed in full, in part or not at all'))
+        }
+        # Step 8: ARM, accepted and shown ARMED by the status. armgen = stopgen is recorded only then.
+        $rsub8 = Submit-HeadPlcArmOp @{ op = 'ARM' } $gen
+        if ($null -eq $rsub8) { return (New-HeadPlcArmStopped 'before ARM') }
+        if (-not $rsub8.ok) { return (Get-HeadPlcArmSubmitRefusal 'ARM' $rsub8) }
+        $mw = Wait-HeadPlcArmTicket ([long]$rsub8.ticket) $gen
+        $mr = Get-HeadPlcArmTicketRefusal 'ARM' $mw
+        if ($null -ne $mr) { return $mr }
+        $asq = [long]$mw.ticket.seq
+        $w8 = Wait-HeadPlcArm {
+            $fr = Get-HeadPlcFreshFields
+            if ($null -eq $fr) { return $false }
+            return (([string]$fr['state'] -ceq 'ARMED') -and ((Get-HeadPlcNumField $fr 'ack_seq') -eq $asq))
+        } $script:HeadPlcArmStatusMs $gen
+        if ($w8 -ceq 'stopped') { return (New-HeadPlcArmStopped 'waiting for ARMED') }
+        if ($w8 -ceq 'link') { return (New-HeadPlcArmResult $false 'head_plc_link_down' 'the head PLC link was lost while waiting for ARMED') }
+        if ($w8 -ceq 'timeout') {
+            $f8 = Get-HeadPlcFreshFields
+            $s8 = 'no fresh status'
+            if ($null -ne $f8) { $s8 = 'state ' + [string]$f8['state'] }
+            return (New-HeadPlcArmResult $false 'head_plc_not_armed' ('ARM was accepted but the status does not show ARMED (' + $s8 + ')'))
+        }
+        $hl.armGen = $gen
+        # Step 9: read back the two words ARM latched. A mismatch fires the stop leg (STOP_REQ on #3) and refuses.
+        $f9 = Get-HeadPlcFreshFields
+        if ($null -eq $f9) {
+            [void](Invoke-HeadPlcStopFire 'arm_readback')
+            return (New-HeadPlcArmResult $false 'head_plc_config_mismatch' 'no fresh status was left to read ACTIVE_WDOG_MS back after ARM. The PLC was sent a stop')
+        }
+        $awRead = Get-HeadPlcNumField $f9 'awdog'
+        if ($awRead -ne [long]$cfg.wdog) {
+            [void](Invoke-HeadPlcStopFire 'arm_readback')
+            return (New-HeadPlcArmResult $false 'head_plc_config_mismatch' ('ACTIVE_WDOG_MS reads ' + [string]$awRead + ' after ARM but ' + [string]$cfg.wdog + ' was sent. The PLC was sent a stop'))
+        }
+        $rb = Test-HeadPlcValvePolicyReadback $hl ([string]$pre.policy) ([double](Get-MonoMs))
+        if (-not $rb.ok) {
+            [void](Invoke-HeadPlcStopFire 'arm_readback')
+            return (New-HeadPlcArmResult $false 'valve_policy_mismatch' ([string]$rb.why + '. The PLC was sent a stop'))
+        }
+        # Step 10: the Reset window closes in the finally below.
+        return @{ ok = $true; code = ''; why = ''; stopped = $false; epoch = $e; armgen = $gen }
+    } catch {
+        return (New-HeadPlcArmResult $false 'head_plc_not_armed' ('the arm sequence stopped on an error: ' + $_.Exception.Message))
+    } finally {
+        if ($windowOpened) { try { Set-HeadPlcResetWindow $false } catch { } }
+    }
 }

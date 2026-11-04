@@ -3182,11 +3182,28 @@ function Invoke-Arm {
     # The head backend (docs/HEAD-BACKEND.md section 4.2, step S3): under any backend other than vendor-udp the arm is refused before any
     # halt is released, and armed stays false. Step S11 adds the head PLC's arm sequence and the Reset route's check on $script:armRefusal,
     # so until then this refusal is the whole of the plc arm (pending decision 16 is not involved in it).
+    # [Step S11c, docs/HEAD-BACKEND.md section 4.2: under plc-sim and plc-bench the refusal is now the head PLC arm sequence's. Invoke-HeadPlcArm runs here, first,
+    # behind this test and in a try that fails closed, so a refused arm releases no halt, sets nothing armed and leaves $script:armRefusal as <code>: <text>.
+    # Any other non-vendor backend (refused, plc-t13) keeps the refusal above. The Reset route hands its answers over in $script:headPlcArmCall, read once.
+    # Not a safety function: the standing residuals of docs/SAFETY-RESIDUALS.md hold, and an armed PLC is the PLC's own word.]
     if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
-        if ($null -ne ${function:Get-HeadArmRefusal}) {
-            try { $script:armRefusal = Get-HeadArmRefusal } catch { $script:armRefusal = 'head_backend_refused: head PLC not wired' }
-        } else { $script:armRefusal = 'head_backend_refused: head PLC not wired' }
-        return
+        $hpCall = $script:headPlcArmCall
+        $script:headPlcArmCall = $null
+        $hpRefusal = ''
+        if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+            if ($null -ne ${function:Invoke-HeadPlcArm}) {
+                try {
+                    $hpRes = Invoke-HeadPlcArm $hpCall
+                    if (-not [bool]$hpRes.ok) { $hpRefusal = [string]$hpRes.code + ': ' + [string]$hpRes.why }
+                } catch { $hpRefusal = 'head_plc_not_armed: the head PLC arm sequence threw: ' + $_.Exception.Message }
+            } else { $hpRefusal = 'head_backend_refused: head PLC not wired' }
+        } elseif ($null -ne ${function:Get-HeadArmRefusal}) {
+            try { $hpRefusal = Get-HeadArmRefusal } catch { $hpRefusal = 'head_backend_refused: head PLC not wired' }
+        } else { $hpRefusal = 'head_backend_refused: head PLC not wired' }
+        if ($hpRefusal -ne '') {
+            $script:armRefusal = $hpRefusal
+            return
+        }
     }
     # Arming is what releases the feeders a stop halted (Clear-FeederQueue): the operator's
     # authorisation, never something a stop or a timer undoes on its own.
@@ -3221,7 +3238,21 @@ function Invoke-Arm {
             $script:armGantryMsg = "Gantry drives enabled."
         }
     }
-    $machineState.last = "ARMED - head, feeders and conveyor live. $script:armGantryMsg Hand on the E-stop: it is the only stop that reaches all three controllers."
+    # Step S11c: under plc "head live" is printed only when the newest fresh status shows the PLC armed (an armed PLC is the PLC's own word, and the gantry half
+    # above takes time in which it can have stopped). Under vendor-udp $headLive stays true and the line is the one it always was.
+    $headLive = $true
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        $headLive = $false
+        # One pass of the link first: the gantry half above takes time, and the newest status would otherwise be stale and read as "not armed" when it is.
+        if ($null -ne ${function:Step-HeadPlcLink}) { try { [void](Step-HeadPlcLink $true) } catch { } }
+        if ($null -ne ${function:Test-HeadPlcStateArmed}) { try { $headLive = [bool](Test-HeadPlcStateArmed) } catch { $headLive = $false } }
+        try { Update-HeadPlcNeedsReset } catch { }
+    }
+    if ($headLive) {
+        $machineState.last = "ARMED - head, feeders and conveyor live. $script:armGantryMsg Hand on the E-stop: it is the only stop that reaches all three controllers."
+    } else {
+        $machineState.last = "Armed, but the head PLC status does not show ARMED. The head is not live. $script:armGantryMsg Hand on the E-stop: it is the only stop that reaches all three controllers."
+    }
     Write-Journal "arm" $script:armGantryMsg @{ gantry_enabled = [bool]$machineState.gantry_enabled; zmc_connected = [bool]$controllerConnected } "machine"
 }
 
@@ -11410,9 +11441,13 @@ while ($listener.IsListening) {
                 # Step S11 (docs/HEAD-BACKEND.md section 4.2): the head PLC's refusal, if Invoke-Arm left one, is answered with its check, and
                 # nothing is enabled. It is cleared first, as the Reset route clears it. Under vendor-udp it is never set, and nothing changes.
                 $script:armRefusal = ''
+                $script:headPlcArmCall = $null
                 Invoke-Arm
                 if ([string]$script:armRefusal -cne '') {
-                    Send-Refusal ("Nothing was armed. The head PLC was not armed: " + [string]$script:armRefusal + ". Nothing was enabled.") "head_plc_not_armed"
+                    # Step S11c: the refusal's own code (head_plc_unresolved_command, head_plc_restart_unacknowledged, ...), and head_plc_not_armed when it carries none.
+                    $armRefCode = ([string]$script:armRefusal).Split(':')[0]
+                    if (-not [regex]::IsMatch($armRefCode, '^[a-z][a-z0-9_]*$')) { $armRefCode = "head_plc_not_armed" }
+                    Send-Refusal ("Nothing was armed. The head PLC was not armed: " + [string]$script:armRefusal + ". Nothing was enabled.") $armRefCode
                     continue
                 }
                 Sync-Hardware-State
@@ -11929,6 +11964,12 @@ while ($listener.IsListening) {
                     # enabled. The refusal is cleared first, so an earlier press's refusal is not reported again. The check comes before the
                     # drive-state sync, so a refused arm does not reach the ZMC. Under vendor-udp the refusal is never set, and nothing changes.
                     $script:armRefusal = ''
+                    # Step S11c (section 4.3): the dialog's answers travel on this request and are handed to the arm sequence for this one call, which checks each
+                    # against ST at the moment of use. Under vendor-udp they are ignored.
+                    $script:headPlcArmCall = $null
+                    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+                        $script:headPlcArmCall = @{ source = 'reset'; restart_ack = [string]$request.QueryString["restart_ack"]; stale_ack = [string]$request.QueryString["stale_ack"]; fault_seen = [string]$request.QueryString["fault_seen"] }
+                    }
                     Invoke-Arm
                     if ([string]$script:armRefusal -cne '') {
                         $armRefCode = ([string]$script:armRefusal).Split(':')[0]

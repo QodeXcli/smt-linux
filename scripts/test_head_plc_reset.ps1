@@ -6,8 +6,9 @@
 #
 # What it checks:
 #   (A) static, on the text of webui-server.ps1 and on the parse tree of headplc.ps1: the Reset route clears $script:armRefusal, calls Invoke-Arm,
-#       answers a refusal before the drive-state sync, and keeps the rx check before the arm; the ARM route does the same and answers
-#       head_plc_not_armed; z-zero-here and z-timing call Get-HeadPlcDatumRouteRefusal before anything else in their block, and z-zero-here keeps
+#       answers a refusal before the drive-state sync, and keeps the rx check before the arm; the ARM route does the same and answers the refusal's
+#       own code (step S11c: head_plc_not_armed when it carries none); the Reset route hands its dialog answers over in $script:headPlcArmCall and the ARM
+#       route clears it; z-zero-here and z-timing call Get-HeadPlcDatumRouteRefusal before anything else in their block, and z-zero-here keeps
 #       its pending-decision-20 label; Get-NozzleWorkGate runs its plc block after the head_needs_reset check and before the vendor z_state read.
 #   (B) by value, with the head link, the machine state and the clock stubbed: Test-HeadPlcBackendActive is false with no backend and under
 #       vendor-udp, and true under plc-sim and plc-bench; Get-HeadPlcDatumRouteRefusal answers the two codes under plc and nothing under vendor-udp
@@ -20,11 +21,12 @@
 #       (the name and the CFG word under plc-sim and plc-bench; nothing under vendor-udp, no backend, a latched refused, plc-t13, or an unresolved or
 #       invalid name) and Test-HeadPlcValvePolicyReadback (ok only on a fresh ST that is ARMED with valve_policy equal to the configured code; every other
 #       case, a missing, stale, not ARMED or unreadable status included, answers valve_policy_mismatch); a static check that the three policy functions
-#       send nothing and read no clock; a mutant for each check, each of which must fail the by-value checks; and a pin on the arm sequence: if
-#       Invoke-HeadPlcArm is ever written, its text must read the policy, then send ARM, then call the readback. Today it is not written, so the pin is
-#       dormant, and it is run on synthetic texts to show that it can fail.
+#       send nothing and read no clock; a mutant for each check, each of which must fail the by-value checks; and a pin on the arm sequence, live since
+#       step S11c: the text of step 1 (Get-HeadPlcArmPreconditions, which reads the policy) and of Invoke-HeadPlcArm must read the policy, then send ARM,
+#       then call the readback, and the parse tree must show the call to step 1 first, the ARM submit as a command, then the readback with a stop and
+#       valve_policy_mismatch after it. The pin is run on synthetic texts to show that it can fail.
 #
-# What it does NOT prove: that the arm sequence (Invoke-HeadPlcArm) is right, which is not written; the Reset dialog; that a refusal is shown on the
+# What it does NOT prove: that the arm sequence (Invoke-HeadPlcArm) is right (test_head_plc_arm.ps1 runs it on the fake sidecar); the Reset dialog; that a refusal is shown on the
 # page; the Persian texts of the new codes (step S13); that the suspect state of residual 10 is refused (not in the code); or anything on a live
 # machine. A green run says that the server refuses what it should refuse, with the stubs. It moves nothing, opens no socket and sends nothing.
 #
@@ -86,13 +88,25 @@ try {
     Check ($rbRx -gt 0 -and $rbRx -lt $rbClear -and $rbClear -gt 0 -and $rbClear -lt $rbCall -and $rbCall -gt 0 -and $rbCall -lt $rbRefuse -and $rbRefuse -lt $rbSync -and $rbSync -gt 0) '(A) Reset: the rx check, then the refusal clear, then Invoke-Arm, then the refusal answer, then the drive-state sync'
     Check ($rb.IndexOf('the head PLC was not armed: ', [System.StringComparison]::Ordinal) -gt $rbRefuse -and $rb.IndexOf('Nothing was enabled.', [System.StringComparison]::Ordinal) -gt $rbRefuse) '(A) Reset: the refusal names the head PLC and says nothing was enabled'
     Check (([regex]::Matches($rb, [regex]::Escape($clearLine))).Count -eq 1) '(A) Reset: the refusal is cleared exactly once in the route'
+    # Step S11c (section 4.3): the dialog's answers go to the sequence in $script:headPlcArmCall, cleared first, built only under plc-sim and plc-bench, and handed
+    # over between the refusal clear and Invoke-Arm.
+    $rbCallClear = $rb.IndexOf('$script:headPlcArmCall = $null', [System.StringComparison]::Ordinal)
+    $rbCallSet = $rb.IndexOf('$script:headPlcArmCall = @{ source = ''reset''', [System.StringComparison]::Ordinal)
+    $rbPlc = $rb.IndexOf('([string]$script:headBackend -ceq ''plc-sim'') -or ([string]$script:headBackend -ceq ''plc-bench'')', [System.StringComparison]::Ordinal)
+    Check ($rbClear -gt 0 -and $rbClear -lt $rbCallClear -and $rbCallClear -lt $rbPlc -and $rbPlc -lt $rbCallSet -and $rbCallSet -lt $rbCall) '(A) Reset: headPlcArmCall is cleared, then built under plc-sim and plc-bench only, between the refusal clear and Invoke-Arm'
+    Check ($rb.IndexOf('fault_seen = [string]$request.QueryString["fault_seen"]', [System.StringComparison]::Ordinal) -gt $rbCallSet -and $rb.IndexOf('restart_ack = [string]$request.QueryString["restart_ack"]', [System.StringComparison]::Ordinal) -gt $rbCallSet -and $rb.IndexOf('stale_ack = [string]$request.QueryString["stale_ack"]', [System.StringComparison]::Ordinal) -gt $rbCallSet) '(A) Reset: the call carries the three dialog answers from the query string'
 
     $ab = Get-Between $webText 'if ($urlPath -eq "/api/arm") {' '# 4. API: Jog'
     $abClear = $ab.IndexOf($clearLine, [System.StringComparison]::Ordinal)
     $abCall = Find-LineIndex $ab '^\s*Invoke-Arm\s*$' 0
-    $abRefuse = $ab.IndexOf('"head_plc_not_armed"', [System.StringComparison]::Ordinal)
+    # Step S11c: the answer carries the refusal's own code ($armRefCode, the part of the refusal before the colon) and head_plc_not_armed only as the fallback.
+    $abCode = $ab.IndexOf('$armRefCode = ([string]$script:armRefusal).Split('':'')[0]', [System.StringComparison]::Ordinal)
+    $abFallback = $ab.IndexOf('$armRefCode = "head_plc_not_armed"', [System.StringComparison]::Ordinal)
+    $abRefuse = $ab.IndexOf(') $armRefCode', [System.StringComparison]::Ordinal)
     $abSync = Find-LineIndex $ab '^\s*Sync-Hardware-State\s*$' $abCall
-    Check ($abClear -gt 0 -and $abClear -lt $abCall -and $abCall -gt 0 -and $abCall -lt $abRefuse -and $abRefuse -lt $abSync -and $abSync -gt 0) '(A) ARM: the refusal clear, then Invoke-Arm, then the head_plc_not_armed answer, then the sync'
+    Check ($abClear -gt 0 -and $abClear -lt $abCall -and $abCall -gt 0 -and $abCall -lt $abCode -and $abCode -lt $abFallback -and $abFallback -lt $abRefuse -and $abRefuse -lt $abSync -and $abSync -gt 0) '(A) ARM: the refusal clear, then Invoke-Arm, then the refusal answered with its own code (head_plc_not_armed as the fallback), then the sync'
+    $abCallClear = $ab.IndexOf('$script:headPlcArmCall = $null', [System.StringComparison]::Ordinal)
+    Check ($abClear -gt 0 -and $abClear -lt $abCallClear -and $abCallClear -lt $abCall -and $ab.IndexOf('source = ''reset''', [System.StringComparison]::Ordinal) -lt 0) '(A) ARM: the Reset call is cleared before Invoke-Arm, and the ARM route builds no call of its own'
 
     $zz = Get-Between $webText 'if ($urlPath -eq "/api/head/z-zero-here") {' 'for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {'
     $zzCall = $zz.IndexOf('$dzRefusal = Get-HeadPlcDatumRouteRefusal $urlPath', [System.StringComparison]::Ordinal)
@@ -453,9 +467,9 @@ else { '  ok    (D) the originals are restored after the policy mutants' }
 $script:headBackend = ''
 $script:headPlcValvePolicy = ''
 
-# The pin on the arm sequence (docs/HEAD-BACKEND.md section 4.2, steps 7 and 9; docs/SAFETY-RESIDUALS.md step S14): if Invoke-HeadPlcArm is written, its
-# text must read the resolved policy, then send ARM, then call the readback. The function returns the problems it finds in a text. The caller decides
-# what a missing Invoke-HeadPlcArm means: today it is not written, so the pin is dormant.
+# The pin on the arm sequence (docs/HEAD-BACKEND.md section 4.2, steps 7 and 9; docs/SAFETY-RESIDUALS.md steps S14 and S11c): the text of the sequence must
+# read the resolved policy, then send ARM, then call the readback. The function returns the problems it finds in a text. Since step S11c Invoke-HeadPlcArm is
+# written, so the pin is live: the policy is read in step 1 (Get-HeadPlcArmPreconditions), so the text it is run on is that function's, then the sequence's.
 function Get-ArmValvePinProblems([string]$armText) {
     $problems = @()
     $iPol = $armText.IndexOf('Get-HeadPlcResolvedValvePolicy', [System.StringComparison]::Ordinal)
@@ -467,6 +481,36 @@ function Get-ArmValvePinProblems([string]$armText) {
         if ($iRead -gt $iPol) { $mid = $armText.Substring($iPol, $iRead - $iPol) }
         if (($iRead -lt $iPol) -or (-not [regex]::IsMatch($mid, '\bARM\b'))) { $problems += 'the policy must be read, then ARM sent, then the readback called, in that order' }
     }
+    return $problems
+}
+# The stronger half of the live pin, on the parse tree of Invoke-HeadPlcArm itself: the plain-text pin above is satisfied by the word ARM in a comment, and
+# by a name in a comment, so this one looks at commands only. Step 1 is called first; ARM is submitted as a command (op = 'ARM'); the readback is called
+# after it; and after the readback a failure fires the stop leg and refuses with valve_policy_mismatch.
+function Get-ArmLivePinProblems([string]$armText) {
+    $problems = @()
+    $tk = $null
+    $er = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($armText, [ref]$tk, [ref]$er)
+    $cmds = @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] }, $true))
+    $iPre = -1
+    $iArm = -1
+    $iRead = -1
+    $iFire = -1
+    $iMis = -1
+    foreach ($c in $cmds) {
+        $n = [string]$c.GetCommandName()
+        $o = [int]$c.Extent.StartOffset
+        if (($n -ceq 'Get-HeadPlcArmPreconditions') -and ($iPre -lt 0)) { $iPre = $o }
+        if (($n -ceq 'Submit-HeadPlcArmOp') -and ($c.Extent.Text -match "op = 'ARM'") -and ($iArm -lt 0)) { $iArm = $o }
+        if (($n -ceq 'Test-HeadPlcValvePolicyReadback') -and ($iRead -lt 0)) { $iRead = $o }
+        if (($n -ceq 'Invoke-HeadPlcStopFire') -and ($c.Extent.Text -match 'arm_readback')) { $iFire = $o }
+        if (($n -ceq 'New-HeadPlcArmResult') -and ($c.Extent.Text -match 'valve_policy_mismatch')) { $iMis = $o }
+    }
+    if ($iPre -lt 0) { $problems += 'Invoke-HeadPlcArm never calls Get-HeadPlcArmPreconditions, which reads the resolved valve policy' }
+    if ($iArm -lt 0) { $problems += 'Invoke-HeadPlcArm never submits ARM as a command' }
+    if ($iRead -lt 0) { $problems += 'Invoke-HeadPlcArm never calls Test-HeadPlcValvePolicyReadback as a command' }
+    if (($iPre -ge 0) -and ($iArm -ge 0) -and ($iRead -ge 0) -and (($iPre -gt $iArm) -or ($iArm -gt $iRead))) { $problems += 'the order must be step 1, then the ARM submit, then the readback' }
+    if (($iRead -ge 0) -and (($iFire -lt $iRead) -or ($iMis -lt $iRead))) { $problems += 'a readback that fails must fire the stop leg and refuse valve_policy_mismatch, after the readback call' }
     return $problems
 }
 try {
@@ -483,12 +527,31 @@ try {
     Check (@(Get-ArmValvePinProblems $polAfter).Count -ge 1) '(D) pin: a policy read after the readback is caught'
     Check (@(Get-ArmValvePinProblems $noArm).Count -ge 1) '(D) pin: a sequence with no ARM between the policy and the readback is caught'
     $armText = ''
+    $preText = ''
     try { $armText = Get-FnTextAny 'Invoke-HeadPlcArm' } catch { $armText = '' }
-    if ($armText.Length -eq 0) {
-        '  note  (D) Invoke-HeadPlcArm is not written (step S11, open): the pin on the arm sequence is dormant, and hold is wired to nothing yet'
-    } else {
-        $armProblems = @(Get-ArmValvePinProblems $armText)
-        Check ($armProblems.Count -eq 0) ('(D) Invoke-HeadPlcArm reads the policy, sends ARM and calls the readback, in that order' + $(if ($armProblems.Count -gt 0) { ': ' + ($armProblems -join '; ') } else { '' }))
+    try { $preText = Get-FnTextAny 'Get-HeadPlcArmPreconditions' } catch { $preText = '' }
+    # Step S11c: the pin is live. A missing Invoke-HeadPlcArm or step 1 is a failure, not a note.
+    Check (($armText.Length -gt 0) -and ($preText.Length -gt 0)) '(D) Invoke-HeadPlcArm and Get-HeadPlcArmPreconditions are written, so the pin on the arm sequence is live'
+    if (($armText.Length -gt 0) -and ($preText.Length -gt 0)) {
+        $armProblems = @(Get-ArmValvePinProblems ($preText + "`n" + $armText))
+        Check ($armProblems.Count -eq 0) ('(D) the arm sequence reads the policy (step 1), sends ARM and calls the readback, in that order' + $(if ($armProblems.Count -gt 0) { ': ' + ($armProblems -join '; ') } else { '' }))
+        $liveProblems = @(Get-ArmLivePinProblems $armText)
+        Check ($liveProblems.Count -eq 0) ('(D) Invoke-HeadPlcArm, by its commands: step 1, the ARM submit, the readback, then a stop and valve_policy_mismatch on a failure' + $(if ($liveProblems.Count -gt 0) { ': ' + ($liveProblems -join '; ') } else { '' }))
+        # The pin can fail on the real text: each of these is the real text with one piece taken out.
+        $mutPin = @(
+            @('step 1 is not called', "`$pre = Get-HeadPlcArmPreconditions", "`$pre = `$null"),
+            @('ARM is not submitted', "Submit-HeadPlcArmOp @{ op = 'ARM' } `$gen", "`$null"),
+            @('the readback is not called', "`$rb = Test-HeadPlcValvePolicyReadback `$hl", "`$rb = Test-HeadPlcValvePolicyReadbackNot `$hl"),
+            @('the mismatch does not fire the stop', "[void](Invoke-HeadPlcStopFire 'arm_readback')`n            return (New-HeadPlcArmResult `$false 'valve_policy_mismatch'", "`$null`n            return (New-HeadPlcArmResult `$false 'valve_policy_mismatch'"),
+            @('the mismatch does not refuse', "return (New-HeadPlcArmResult `$false 'valve_policy_mismatch'", "return (New-HeadPlcArmResult `$false 'head_plc_not_armed'")
+        )
+        foreach ($mp in $mutPin) {
+            $occ = ([regex]::Matches($armText, [regex]::Escape([string]$mp[1]))).Count
+            if ($occ -ne 1) { 'FAIL  (D) live pin mutant "' + $mp[0] + '": the anchor occurs ' + $occ + ' times'; $fails = $fails + 1; continue }
+            $mt = $armText.Replace([string]$mp[1], [string]$mp[2])
+            $mpProblems = @(Get-ArmLivePinProblems $mt)
+            Check ($mpProblems.Count -ge 1) ('(D) live pin: the real text with "' + $mp[0] + '" is caught')
+        }
     }
 } catch { 'FAIL  (D) the pin checks threw: ' + $_.Exception.Message; $fails = $fails + 1 }
 

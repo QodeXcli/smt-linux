@@ -30,8 +30,21 @@
 # unproven; residual 8 (a stop accepted by two of three controllers) is open. Not verified: Windows PowerShell 5.1.
 #
 # Nothing here opens a socket, pings an address or touches the network.
+#
+# STEP S11c (docs/SAFETY-RESIDUALS.md, 2026-11-04, step S11c): the ARM MODEL. With the option armModel the fake also plays the part of the PLC and the sidecar that the
+# arm sequence of docs/HEAD-BACKEND.md section 4.2 needs, in the sidecar's own words and through the server's real parser: it starts latched (WDOG_TRIPPED unless
+# startState says otherwise); it models HOST_HB_AGE from the LEASE lines under the beat conditions of section 7.1 (a fresh lease, ARMED or the Reset window, and
+# stopgen equal to armgen outside the window) and trips the watchdog when the age passes the window in force; REQ ARM, CLEAR_FAULT and SET_COUNT walk the states with the
+# sidecar's dispatch refusals (lease, rehome_required, host_silent, already_armed, not_reset, unresolved) and the PLC's own (wdog_tripped, stop_latched, fault_active,
+# config_invalid); CFG is answered DONE, REFUSED write_failed or bad_cfg, or DROPPED when a STOPPED line arrived after it; RESOLVE, ACKRESTART and SUSPECT are answered by
+# one terminal RES; the stop leg is a seam (Invoke-HeadPlcStopFire, Get-HeadPlcStopLegUp and Get-HeadPlcFireVerdict are replaced, and delegate to the real ones unless
+# armModel is set). Without armModel nothing above is on: the PLC is always ARMED, as the S12b tests need it. The ST line gains awdog and afm in both modes.
+# The fake's delays (60 ms for a verb or CFG answer) are the author's, not a measurement of the sidecar.
 
 $script:hpsim = $null
+# The server's real stop fire, taken ONCE (before this file defines its own Invoke-HeadPlcStopFire below): the override delegates to it unless armModel is
+# set. The guard keeps a second dot-source from capturing the override and recursing.
+if ($null -eq $script:hpsimOrigStopFire) { $script:hpsimOrigStopFire = ${function:Invoke-HeadPlcStopFire} }
 
 function ConvertFrom-HpLine([string]$line) {
     $parts = @($line.Trim() -split ' ' | Where-Object { $_ -ne '' })
@@ -87,6 +100,8 @@ function Install-HeadPlcSim([hashtable]$o = @{}) {
     if ($o.ContainsKey('rAccel')) { $rAccel = $o.rAccel }
     $boot = 1
     if ($o.ContainsKey('boot')) { $boot = [long]$o.boot }
+    $armModel = $false
+    if ($o.ContainsKey('armModel')) { $armModel = [bool]$o.armModel }
     $script:headBackend = 'plc-sim'
     $script:headPlcCfg = ConvertFrom-Json -InputObject ('{"host":"127.0.0.1","port":1502,"z_pulses_per_mm":' + [string]$zPpm + ',"r_pulses_per_deg":100,"z_unknown_raise_max_mm":2,"gantry_settle_ms":150,"motion":{"z_speed":' + [string]$zSpeed + ',"z_accel":' + [string]$zAccel + ',"r_speed":' + [string]$rSpeed + ',"r_accel":' + [string]$rAccel + '}}')
     $script:headPlcR8Declared = $true
@@ -137,6 +152,36 @@ function Install-HeadPlcSim([hashtable]$o = @{}) {
         state = 'ARMED'
         cause = 'NONE'
         fault = [long]0
+        armModel = $armModel
+        activeWdog = [long]500
+        activePolicy = [long]1
+        faultMask = [long]0
+        cfg = $null
+        cfgMode = 'ok'
+        beatAt = $now
+        hbBlocked = $false
+        leaseResetWin = $false
+        leaseStopGen = [long]0
+        leaseArmGen = [long]0
+        stopCount = [long]0
+        legUp = $true
+        verdictMode = 'ACKNOWLEDGED'
+        fires = (New-Object System.Collections.ArrayList)
+        stopack = $null
+        rehomePending = $false
+        lostSeq = $null
+        verbs = (New-Object System.Collections.ArrayList)
+        cfgJobs = (New-Object System.Collections.ArrayList)
+        armLatch = $null
+        capZero = $false
+        faultActive = $false
+        sessionLog = (New-Object System.Collections.ArrayList)
+        armCount = [long]0
+        stopFlag = $false
+        epochDrift = [int]0
+        refuseNextOp = ''
+        ignoreOp = ''
+        inflight = $null
         fcode = [long]0
         boot = [long]$boot
         epoch = [long]1
@@ -154,6 +199,23 @@ function Install-HeadPlcSim([hashtable]$o = @{}) {
         headFramesAtInstall = [long][MachineSim]::HeadFrames
         unhandled = (New-Object System.Collections.ArrayList)
         prevOnStep = [MachineSim]::OnStep
+    }
+    if ($armModel) {
+        $hp0 = $script:hpsim
+        $hp0.state = 'WDOG_TRIPPED'; $hp0.cause = 'WATCHDOG'
+        if ($o.ContainsKey('startState')) { $hp0.state = [string]$o.startState }
+        if ($o.ContainsKey('startCause')) { $hp0.cause = [string]$o.startCause }
+        if ($o.ContainsKey('wdog')) { $hp0.activeWdog = [long]$o.wdog }
+        if ($o.ContainsKey('policy')) { $hp0.activePolicy = [long]$o.policy } else { $hp0.activePolicy = [long]0 }
+        if ($o.ContainsKey('legUp')) { $hp0.legUp = [bool]$o.legUp }
+        if ($o.ContainsKey('epoch')) { $hp0.epoch = [long]$o.epoch }
+        if ($o.ContainsKey('fault')) { $hp0.fault = [long]$o.fault }
+        if ($o.ContainsKey('fcode')) { $hp0.fcode = [long]$o.fcode }
+        if ($o.ContainsKey('faultMask')) { $hp0.faultMask = [long]$o.faultMask }
+        if ($hp0.state -ceq 'ARMED') { $hp0.cause = 'NONE' }
+        if ($hp0.state -ceq 'STOP_LATCHED') { $hp0.stopFlag = $true }
+        if ($hp0.state -ceq 'FAULT') { if ([long]$hp0.fault -eq 0) { $hp0.fault = [long]1 }; $hp0.cause = 'FAULT' }
+        $script:headPlcBootAck = [long]$boot
     }
     [void]$script:hpsim.out.Add('LINK st=up ack_seq=0 mb_seq=0')
     [MachineSim]::OnStep = [Action]{ if ($null -ne $script:hpsim.prevOnStep) { $script:hpsim.prevOnStep.Invoke() }; Step-HeadPlcSim }
@@ -197,7 +259,8 @@ function Get-HeadPlcSimMoveEnd([long]$id) {
 }
 
 # ---- the injections ----
-function Set-HeadPlcSimRefuseNext([string]$why) { $script:hpsim.refuseNext = $why }
+# op (optional, Step S11c): refuse the next REQ of that op only (ARM, CLEAR_FAULT, ...), at receipt, with the sidecar's or the PLC's word for why.
+function Set-HeadPlcSimRefuseNext([string]$why, [string]$op = '') { $script:hpsim.refuseNext = $why; $script:hpsim.refuseNextOp = $op }
 function Set-HeadPlcSimExpireNext([bool]$on = $true) { $script:hpsim.expireNext = $on }
 function Set-HeadPlcSimLostNext([bool]$on = $true) { $script:hpsim.lostNext = $on }
 function Set-HeadPlcSimSilent([bool]$on = $true) { $script:hpsim.silent = $on }
@@ -205,10 +268,57 @@ function Set-HeadPlcSimBrokenArbiter([bool]$on = $true) { $script:hpsim.brokenAr
 function Set-HeadPlcSimMirror([bool]$on = $true) { $script:hpsim.mirror = $on }
 function Set-HeadPlcSimState([string]$state, [string]$cause = 'NONE') { $script:hpsim.state = $state; $script:hpsim.cause = $cause }
 function Set-HeadPlcSimFault([long]$fault, [long]$fcode = 0) { $script:hpsim.fault = $fault; $script:hpsim.fcode = $fcode }
-function Set-HeadPlcSimBoot([long]$boot) { $script:hpsim.boot = $boot }
+# A PLC restart: BOOT_COUNT changes. With the arm model the restart is also one the sidecar has not been told was acknowledged (REHOME_REQUIRED until
+# an ACKRESTART that names this BOOT_COUNT is answered).
+function Set-HeadPlcSimBoot([long]$boot) {
+    $script:hpsim.boot = $boot
+    if ([bool]$script:hpsim.armModel) { $script:hpsim.rehomePending = $true }
+}
 function Set-HeadPlcSimCountValid([int]$axis, [bool]$valid) { $script:hpsim.cv[$axis] = $valid }
 # The sidecar's word that the PLC program is not the one this software was written for (LINK st=contract_mismatch). The server's real parser reads it.
 function Set-HeadPlcSimContractMismatch { Add-HpOut 'LINK st=contract_mismatch' }
+
+# ---- Step S11c: the arm model's injections and reads (armModel only; each changes the fake's PLC or sidecar, and nothing else) ----
+# The beat does not reach the PLC (a Reset window that opens and no HOST_HB lands): HOST_HB_AGE keeps growing.
+function Set-HeadPlcSimHbBlocked([bool]$on = $true) { $script:hpsim.hbBlocked = $on }
+# How the next CFG jobs are answered: ok (DONE), write_failed (REFUSED), drop (DROPPED why=stop) or silent (no answer at all).
+function Set-HeadPlcSimCfgMode([string]$mode) { $script:hpsim.cfgMode = $mode }
+# The words an ARM latches in place of the ones sent (a PLC that holds other numbers): $null clears it.
+function Set-HeadPlcSimArmLatch($wdog = $null, $policy = $null) {
+    if ($null -eq $wdog) { $script:hpsim.armLatch = $null; return }
+    $script:hpsim.armLatch = @{ wdog = [long]$wdog; policy = [long]$policy }
+}
+# A CAP word that still reads 0 (nothing measured on the bench): ARM is refused CONFIG_INVALID.
+function Set-HeadPlcSimCapZero([bool]$on = $true) { $script:hpsim.capZero = $on }
+# The fault condition persists: ARM and CLEAR_FAULT are refused FAULT_ACTIVE.
+function Set-HeadPlcSimFaultActive([bool]$on = $true) { $script:hpsim.faultActive = $on }
+# A stop event moves STOP_EPOCH between the host's read and the next CLEAR_FAULT, for the next N CLEAR_FAULT dispatches (NOT_RESET).
+function Set-HeadPlcSimEpochDrift([int]$times = 1) { $script:hpsim.epochDrift = $times }
+# A SEQ that an earlier sidecar left written (decision 22, option A): UNRESOLVED seq=S op=OP id=none, and state=consumed once the PLC consumed it.
+function Set-HeadPlcSimLostSeq([long]$seq, [string]$op = 'MOVE_ABS', [bool]$consumed = $false) {
+    $script:hpsim.lostSeq = @{ seq = $seq; op = $op; consumed = $consumed }
+    $line = 'UNRESOLVED seq=' + [string]$seq + ' op=' + $op + ' id=none'
+    if ($consumed) { $line = $line + ' state=consumed outcome=unknown ack=ACCEPTED axes=0' }
+    Add-HpOut $line
+}
+# A command the sidecar itself wrote and never saw confirmed (plc_link's unresolved command): RESOLVE stops first, and needs the STOPACK.
+function Set-HeadPlcSimInflight([long]$seq, [string]$op = 'MOVE_ABS') {
+    $script:hpsim.inflight = @{ seq = $seq; op = $op }
+    Add-HpOut ('UNRESOLVED seq=' + [string]$seq + ' op=' + $op + ' id=none')
+}
+# The sidecar refuses a command unresolved and says nothing about which (no UNRESOLVED line): only the refusal reaches the host.
+function Set-HeadPlcSimUnresolvedSilently([long]$seq = 1) { $script:hpsim.inflight = @{ seq = $seq; op = 'MOVE_ABS' } }
+function Set-HeadPlcSimRehomePending([bool]$on = $true) { $script:hpsim.rehomePending = $on }
+# ARM or CLEAR_FAULT is accepted (ACKED) and has no effect on the status; '' clears it.
+function Set-HeadPlcSimEffectIgnored([string]$op = '') { $script:hpsim.ignoreOp = $op }
+# The stop leg's verdict for a fire: ACKNOWLEDGED, 'SENT NOT CONFIRMED', 'NOT SENT', or 'none' (the verdict never comes).
+function Set-HeadPlcSimVerdictMode([string]$mode) { $script:hpsim.verdictMode = $mode }
+# #3, the stop connection: up or down (the seam Get-HeadPlcStopLegUp is replaced under the arm model).
+function Set-HeadPlcSimLegUp([bool]$on = $true) { $script:hpsim.legUp = $on }
+# What the PLC and the sidecar did, in order (arm, clear_fault, cfg, ackrestart, resolve_*, watchdog_trip, stop) and the stop fires the server made.
+function Get-HeadPlcSimSession { return @($script:hpsim.sessionLog.ToArray()) }
+function Get-HeadPlcSimFires { return @($script:hpsim.fires.ToArray()) }
+function Get-HeadPlcSimArmCount { return [long]$script:hpsim.armCount }
 
 function Add-HpOut([string]$text) {
     if ([bool]$script:hpsim.silent) { return }
@@ -320,7 +430,42 @@ function Get-HpStLine {
     for ($a = 0; $a -lt 8; $a++) { $z += [string]$snap[$a].count; $r += [string]$snap[8 + $a].count }
     $wdog = 0
     if ([string]$hp.state -ceq 'WDOG_TRIPPED') { $wdog = 1 }
-    return ('ST age_ms=0 epoch=' + [string]$hp.epoch + ' boot=' + [string]$hp.boot + ' fault=' + [string]$hp.fault + ' fcode=' + [string]$hp.fcode + ' state=' + [string]$hp.state + ' cause=' + [string]$hp.cause + ' link=up contract=ok ack_seq=' + [string]$hp.seq + ' hb_age=0 wdog=' + [string]$wdog + ' busy=' + [string]$busy + ' valve_cmd=' + [string]$hp.valveCmd + ' valve_state=' + [string]$hp.valveState + ' valve_policy=1 done_seq=' + [string]$snap['done_seq'] + ' done=' + [string]$done + ' aborted=0 cv=' + [string]$cvm + ' z=' + ($z -join ':') + ' r=' + ($r -join ':'))
+    # Without the arm model the host-heartbeat age is 0 and the policy word reads 1, as the S12b tests need them; with it both are the model's.
+    $hbAge = 0
+    $vpol = 1
+    if ([bool]$hp.armModel) {
+        $hbAge = Get-HpHbAge ([double][MachineSim]::Now)
+        $vpol = [long]$hp.activePolicy
+    }
+    return ('ST age_ms=0 epoch=' + [string]$hp.epoch + ' boot=' + [string]$hp.boot + ' fault=' + [string]$hp.fault + ' fcode=' + [string]$hp.fcode + ' state=' + [string]$hp.state + ' cause=' + [string]$hp.cause + ' link=up contract=ok ack_seq=' + [string]$hp.seq + ' hb_age=' + [string]$hbAge + ' wdog=' + [string]$wdog + ' busy=' + [string]$busy + ' valve_cmd=' + [string]$hp.valveCmd + ' valve_state=' + [string]$hp.valveState + ' valve_policy=' + [string]$vpol + ' done_seq=' + [string]$snap['done_seq'] + ' done=' + [string]$done + ' aborted=0 cv=' + [string]$cvm + ' z=' + ($z -join ':') + ' r=' + ($r -join ':') + ' awdog=' + [string]$hp.activeWdog + ' afm=' + [string]$hp.faultMask)
+}
+
+# The host-heartbeat age the model reports: ms since the last beat, 0 at the start. A model of the PLC's HOST_HB_AGE, not a measurement.
+function Get-HpHbAge([double]$now) {
+    $age = [long][Math]::Round($now - [double]$script:hpsim.beatAt)
+    if ($age -lt 0) { $age = 0 }
+    return $age
+}
+
+# Section 7.1, as the fake models it: the beat reaches the PLC while the last LEASE is fresh (1.5 s), the PLC is ARMED or the Reset window is open, and,
+# outside the window, the stop generation equals the arm generation; and the PLC's watchdog (in IDLE and ARMED) trips when the age passes the window in
+# force. A trip latches WDOG_TRIPPED, cause WATCHDOG, and moves STOP_EPOCH. Only with armModel.
+function Update-HpBeat([double]$now) {
+    $hp = $script:hpsim
+    if (-not [bool]$hp.armModel) { return }
+    $fresh = (($null -ne $hp.leaseAt) -and (($now - [double]$hp.leaseAt) -lt 1500.0))
+    $armed = ([string]$hp.state -ceq 'ARMED')
+    $window = [bool]$hp.leaseResetWin
+    $beat = ($fresh -and ($armed -or $window) -and ($window -or ([long]$hp.leaseStopGen -eq [long]$hp.leaseArmGen)) -and (-not [bool]$hp.hbBlocked) -and [bool]$hp.linkUp)
+    if ($beat) { $hp.beatAt = $now }
+    $age = Get-HpHbAge $now
+    $running = ((([string]$hp.state -ceq 'IDLE') -or $armed))
+    if ($running -and ($age -gt [long]$hp.activeWdog)) {
+        $hp.state = 'WDOG_TRIPPED'
+        $hp.cause = 'WATCHDOG'
+        $hp.epoch = [long]$hp.epoch + 1
+        [void]$hp.sessionLog.Add(@{ at = $now; what = 'watchdog_trip'; age = $age })
+    }
 }
 
 # The PLC accepts a ticket (ACKED): its SEQ, and the move or the valve write takes effect. A Z move starts the physical lift (the count mirror).
@@ -358,17 +503,187 @@ function Start-HpTicket($t, [double]$now) {
     }
 }
 
+# Step S11c (armModel only): the session command ARM or CLEAR_FAULT as the PLC and the sidecar take it. The sidecar's dispatch refusals come first, in the
+# order of head_link_service.py (_s9_refusal, then _session_refusal): an unconfirmed command (unresolved), a stale lease, a PLC restart not acknowledged
+# (rehome_required), a heartbeat older than the window in force (host_silent), then ARM while ARMED (already_armed) and CLEAR_FAULT for an epoch that is not
+# the PLC's (not_reset). Returns the why word, or ''. The author's model of the order; the sidecar's own test is test_head_link_service.py.
+function Get-HpDispatchRefusal($t, [double]$now) {
+    $hp = $script:hpsim
+    $op = [string]$t.op
+    if (($op -cne 'ARM') -and ($op -cne 'CLEAR_FAULT')) { return '' }
+    if (($null -ne $hp.lostSeq) -or ($null -ne $hp.inflight)) { return 'unresolved' }
+    if (($null -eq $hp.leaseAt) -or (($now - [double]$hp.leaseAt) -ge 1500.0)) { return 'lease' }
+    if ([bool]$hp.rehomePending) { return 'rehome_required' }
+    if ((Get-HpHbAge $now) -gt [long]$hp.activeWdog) { return 'host_silent' }
+    if (($op -ceq 'ARM') -and ([string]$hp.state -ceq 'ARMED')) { return 'already_armed' }
+    if ($op -ceq 'CLEAR_FAULT') {
+        if ([int]$hp.epochDrift -gt 0) { $hp.epochDrift = [int]$hp.epochDrift - 1; $hp.epoch = [long]$hp.epoch + 1 }
+        if ([long]$t.epoch -ne [long]$hp.epoch) { return 'not_reset' }
+    }
+    return ''
+}
+
+# The PLC's own answer to ARM or CLEAR_FAULT at the moment it consumes the SEQ: '' for accepted, else the slug the sidecar reports as REFUSED why=. ARM is
+# refused WDOG_TRIPPED or STOP_LATCHED by the latch, FAULT_ACTIVE by a fault, and CONFIG_INVALID by a CAP word that reads 0 or by a config word out of its range
+# (the watchdog window outside 200 to 5000, a policy word that is not 0 or 1). CLEAR_FAULT is refused NOT_RESET for an epoch that is not the PLC's and
+# FAULT_ACTIVE while the fault condition persists (faultActive). The author's model.
+function Get-HpPlcRejection($t, [double]$now) {
+    $hp = $script:hpsim
+    $op = [string]$t.op
+    if ($op -ceq 'ARM') {
+        $st = [string]$hp.state
+        if ($st -ceq 'WDOG_TRIPPED') { return 'wdog_tripped' }
+        if ($st -ceq 'STOP_LATCHED') { return 'stop_latched' }
+        if (($st -ceq 'FAULT') -or [bool]$hp.faultActive) { return 'fault_active' }
+        if ([bool]$hp.capZero) { return 'config_invalid' }
+        if ($null -ne $hp.cfg) {
+            if (([long]$hp.cfg.wdog -lt 200) -or ([long]$hp.cfg.wdog -gt 5000)) { return 'config_invalid' }
+            if (([long]$hp.cfg.vpol -ne 0) -and ([long]$hp.cfg.vpol -ne 1)) { return 'config_invalid' }
+        }
+        return ''
+    }
+    if ($op -ceq 'CLEAR_FAULT') {
+        if ([long]$t.epoch -ne [long]$hp.epoch) { return 'not_reset' }
+        if ([bool]$hp.faultActive) { return 'fault_active' }
+        return ''
+    }
+    return ''
+}
+
+# An accepted ARM or CLEAR_FAULT takes effect. ARM latches the config words (ACTIVE_WDOG_MS and ACTIVE_VALVE_POLICY) and sets ARMED; with no CFG written the
+# PLC's defaults (500 ms, policy 0) are latched. The armLatch injection replaces what is latched (a PLC that holds other words than the ones sent).
+# CLEAR_FAULT clears the latch, the fault and the axis fault mask and leaves IDLE. The beat's age restarts at the ARM, as a PLC that has just been written to.
+function Invoke-HpSessionEffect($t, [double]$now) {
+    $hp = $script:hpsim
+    if (-not [bool]$hp.armModel) { return }
+    $op = [string]$t.op
+    # An op the PLC accepts and does nothing about (ACKED, and the status does not change): the host reads the effect from ST, not from the ticket.
+    if (([string]$hp.ignoreOp -ceq $op) -and ($op -cne '')) { return }
+    if ($op -ceq 'ARM') {
+        $w = [long]500
+        $p = [long]0
+        if ($null -ne $hp.cfg) { $w = [long]$hp.cfg.wdog; $p = [long]$hp.cfg.vpol }
+        if ($null -ne $hp.armLatch) { $w = [long]$hp.armLatch.wdog; $p = [long]$hp.armLatch.policy }
+        $hp.activeWdog = $w
+        $hp.activePolicy = $p
+        $hp.state = 'ARMED'
+        $hp.cause = 'NONE'
+        $hp.armCount = [long]$hp.armCount + 1
+        [void]$hp.sessionLog.Add(@{ at = $now; what = 'arm'; wdog = $w; policy = $p })
+    }
+    if ($op -ceq 'CLEAR_FAULT') {
+        $hp.state = 'IDLE'
+        $hp.cause = 'NONE'
+        $hp.fault = [long]0
+        $hp.fcode = [long]0
+        $hp.faultMask = [long]0
+        $hp.stopFlag = $false
+        [void]$hp.sessionLog.Add(@{ at = $now; what = 'clear_fault'; epoch = [long]$t.epoch })
+    }
+}
+
+# The CFG jobs and the verb jobs of the sidecar's link worker, run when their (author's) 60 ms are up: a job queued under an older stop generation is
+# DROPPED (why=stop); a CFG is answered by cfgMode (ok, write_failed, drop, silent); RESOLVE and ACKRESTART by the rules of head_link_service.py
+# (_do_resolve, _do_ackrestart). One terminal RES each. armModel only.
+function Step-HpJobs([double]$now) {
+    $hp = $script:hpsim
+    if (-not [bool]$hp.armModel) { return }
+    $due = @()
+    $rest = New-Object System.Collections.ArrayList
+    foreach ($j in $hp.cfgJobs) { if ($now -ge [double]$j.readyAt) { $due += $j } else { [void]$rest.Add($j) } }
+    $hp.cfgJobs = $rest
+    foreach ($j in $due) {
+        $mode = [string]$hp.cfgMode
+        if ($mode -ceq 'silent') { continue }
+        if (([long]$j.gen -ne [long]$hp.stopCount) -or ($mode -ceq 'drop')) { Add-HpOut ('RES id=' + [string]$j.id + ' st=DROPPED why=stop'); continue }
+        if ($mode -ceq 'write_failed') { Add-HpOut ('RES id=' + [string]$j.id + ' st=REFUSED why=write_failed'); continue }
+        $hp.cfg = $j.words
+        [void]$hp.sessionLog.Add(@{ at = $now; what = 'cfg'; words = $j.words })
+        Add-HpOut ('RES id=' + [string]$j.id + ' st=DONE')
+    }
+    $dueV = @()
+    $restV = New-Object System.Collections.ArrayList
+    foreach ($j in $hp.verbs) { if ($now -ge [double]$j.readyAt) { $dueV += $j } else { [void]$restV.Add($j) } }
+    $hp.verbs = $restV
+    foreach ($j in $dueV) {
+        if ([long]$j.gen -ne [long]$hp.stopCount) { Add-HpOut ('RES id=' + [string]$j.id + ' st=DROPPED why=stop'); continue }
+        Invoke-HpVerbJob $j $now
+    }
+}
+
+function Test-HpLeaseFresh([double]$now) {
+    $hp = $script:hpsim
+    return (($null -ne $hp.leaseAt) -and (($now - [double]$hp.leaseAt) -lt 1500.0))
+}
+
+function Invoke-HpVerbJob($j, [double]$now) {
+    $hp = $script:hpsim
+    $id = [string]$j.id
+    $f = $j.f
+    if ([string]$j.kind -ceq 'SUSPECT') {
+        $mask = 0
+        $axes = [string]$f['axes']
+        if ($axes -cne 'none') { foreach ($a in (ConvertTo-HpLongList $axes)) { $mask = $mask -bor (1 -shl [int]$a) } }
+        Add-HpOut ('RES id=' + $id + ' st=DONE suspect=' + [string]$mask)
+        return
+    }
+    if (-not (Test-HpLeaseFresh $now)) { Add-HpOut ('RES id=' + $id + ' st=REFUSED why=lease'); return }
+    if ([string]$j.kind -ceq 'ACKRESTART') {
+        $boot = ConvertTo-HpLong ([string]$f['boot']) -1
+        if ($boot -ne [long]$hp.boot) { Add-HpOut ('RES id=' + $id + ' st=REFUSED why=boot_mismatch'); return }
+        if (-not [bool]$hp.rehomePending) { Add-HpOut ('RES id=' + $id + ' st=DONE outcome=nothing boot=' + [string]$boot); return }
+        $hp.rehomePending = $false
+        [void]$hp.sessionLog.Add(@{ at = $now; what = 'ackrestart'; boot = $boot })
+        Add-HpOut ('RES id=' + $id + ' st=DONE outcome=acknowledged boot=' + [string]$boot)
+        return
+    }
+    # RESOLVE id=N [seq=S]
+    $seqArg = $null
+    if ($f.ContainsKey('seq')) { $seqArg = ConvertTo-HpLong ([string]$f['seq']) -1 }
+    $lost = $hp.lostSeq
+    if ($null -ne $lost) {
+        if (($null -ne $seqArg) -and ([long]$seqArg -ne [long]$lost.seq)) { Add-HpOut ('RES id=' + $id + ' st=REFUSED why=seq_mismatch'); return }
+        if (-not [bool]$lost.consumed) { Add-HpOut ('RES id=' + $id + ' st=REFUSED why=not_consumed'); return }
+        $hp.lostSeq = $null
+        [void]$hp.sessionLog.Add(@{ at = $now; what = 'resolve_lost'; seq = [long]$lost.seq })
+        Add-HpOut 'UNRESOLVED seq=none'
+        Add-HpOut ('RES id=' + $id + ' st=DONE outcome=lost_consumed ack=ACCEPTED err=none')
+        return
+    }
+    $inf = $hp.inflight
+    if ($null -eq $inf) { Add-HpOut ('RES id=' + $id + ' st=DONE outcome=nothing'); return }
+    if (($null -ne $seqArg) -and ([long]$seqArg -ne [long]$inf.seq)) { Add-HpOut ('RES id=' + $id + ' st=REFUSED why=seq_mismatch'); return }
+    # resolve_stale() stops first, and that stop is confirmed only by a STOPACK that names the PLC's epoch while the latch is up.
+    $ack = $hp.stopack
+    $confirmed = (($null -ne $ack) -and (-not [bool]$ack.used) -and ([long]$ack.epoch -eq [long]$hp.epoch) -and [bool]$hp.stopFlag)
+    if (-not $confirmed) { Add-HpOut ('RES id=' + $id + ' st=REFUSED why=stop_not_confirmed'); return }
+    $ack.used = $true
+    $hp.inflight = $null
+    [void]$hp.sessionLog.Add(@{ at = $now; what = 'resolve_inflight'; seq = [long]$inf.seq })
+    Add-HpOut 'UNRESOLVED seq=none'
+    Add-HpOut ('RES id=' + $id + ' st=DONE outcome=consumed ack=ACCEPTED err=none')
+}
+
 # The fake's own step, every 5 ms of the model and on every read: tickets walk their states, and the PLC is polled.
 function Step-HeadPlcSim {
     $hp = $script:hpsim
     if ($null -eq $hp) { return }
     $now = [double][MachineSim]::Now
+    Update-HpBeat $now
     foreach ($t in $hp.tickets) {
         $st = [string]$t.state
         if ($st -ceq 'queued') {
             if ([bool]$t.expire) {
                 if ($now -ge [double]$t.expireAt) { $t.state = 'expired'; Add-HpOut ('RES id=' + [string]$t.id + ' st=EXPIRED'); [void]$hp.ledger.Remove([string]$t.id) }
             } elseif ($now -ge [double]$t.writeAt) {
+                # Step S11c: the sidecar's dispatch checks run just before the first byte, so a refusal replaces WRITING.
+                $why = ''
+                if ([bool]$hp.armModel) { $why = Get-HpDispatchRefusal $t $now }
+                if ($why -ne '') {
+                    $t.state = 'refused'
+                    Add-HpOut ('RES id=' + [string]$t.id + ' st=REFUSED why=' + $why)
+                    continue
+                }
                 $t.state = 'writing'
                 Add-HpOut ('RES id=' + [string]$t.id + ' st=WRITING')
                 if ($hp.ledger.ContainsKey([string]$t.id)) { $hp.ledger[[string]$t.id].state = 'written' }
@@ -380,14 +695,23 @@ function Step-HeadPlcSim {
                     Add-HpOut ('RES id=' + [string]$t.id + ' st=LOST why=unconfirmed outcome=unknown')
                     if ($hp.ledger.ContainsKey([string]$t.id)) { $hp.ledger[[string]$t.id].state = 'lost' }
                 } else {
+                    $rej = ''
+                    if ([bool]$hp.armModel) { $rej = Get-HpPlcRejection $t $now }
+                    if ($rej -ne '') {
+                        $t.state = 'refused'
+                        Add-HpOut ('RES id=' + [string]$t.id + ' st=REFUSED why=' + $rej)
+                        continue
+                    }
                     $t.state = 'acked'
                     Start-HpTicket $t $now
+                    Invoke-HpSessionEffect $t $now
                     Add-HpOut ('RES id=' + [string]$t.id + ' st=ACKED seq=' + [string]$t.seq)
                     if ($hp.ledger.ContainsKey([string]$t.id)) { $hp.ledger[[string]$t.id].state = 'acked'; $hp.ledger[[string]$t.id].seq = [long]$t.seq }
                 }
             }
         }
     }
+    Step-HpJobs $now
     Complete-HpMoves $now
     if ((-not [bool]$hp.silent) -and ($now -ge [double]$hp.nextPollAt)) { Invoke-HpPoll $now }
 }
@@ -400,9 +724,10 @@ function Receive-HpReq($f, [double]$now) {
     $rec = @{ id = $id; op = $op; ax = [string]$f['ax']; tgt = [string]$f['tgt']; want = [string]$f['want']; at = $now; mask = [string]$f['mask']; value = [string]$f['value'] }
     [void]$hp.reqLog.Add($rec)
     Add-HpOut ('SUBMITTED id=' + [string]$id)
-    if ($null -ne $hp.refuseNext) {
+    if (($null -ne $hp.refuseNext) -and (([string]$hp.refuseNextOp -ceq '') -or ([string]$hp.refuseNextOp -ceq $op))) {
         $why = [string]$hp.refuseNext
         $hp.refuseNext = $null
+        $hp.refuseNextOp = ''
         Add-HpOut ('RES id=' + [string]$id + ' st=REFUSED why=' + $why)
         return
     }
@@ -418,12 +743,38 @@ function Receive-HpReq($f, [double]$now) {
     $ackAt = $writeAt + [double]$hp.ackMs
     $hp.writerFreeAt = $ackAt
     $t = @{ id = $id; state = 'queued'; op = $op; axes = @($axes); tgt = @(ConvertTo-HpLongList ([string]$f['tgt'])); spd = @(ConvertTo-HpLongList ([string]$f['spd'])); acc = @(ConvertTo-HpLongList ([string]$f['acc']))
-        mask = (ConvertTo-HpLong ([string]$f['mask'])); value = (ConvertTo-HpLong ([string]$f['value'])); writeAt = $writeAt; ackAt = $ackAt; seq = [long]-1
+        mask = (ConvertTo-HpLong ([string]$f['mask'])); value = (ConvertTo-HpLong ([string]$f['value'])); epoch = (ConvertTo-HpLong ([string]$f['epoch']) -1); writeAt = $writeAt; ackAt = $ackAt; seq = [long]-1
         expire = [bool]$hp.expireNext; expireAt = $now + [double]$hp.expireAfterMs; lost = [bool]$hp.lostNext }
     $hp.expireNext = $false
     $hp.lostNext = $false
     [void]$hp.tickets.Add($t)
     Add-HpOut ('RES id=' + [string]$id + ' st=QUEUED')
+}
+
+# CFG id=N wdog= vpol= zlo= zspd= zacc= rspd= racc= (section 2.3): the sidecar's answer is one terminal RES and nothing before it (no SUBMITTED, QUEUED or ACKED).
+# A line with a word missing or not a whole number is refused bad_cfg at once; otherwise the job waits 60 ms (the author's figure) and is answered by cfgMode.
+# Without armModel nothing answers a CFG line (the S12b world has no CFG), and the line is recorded in the receive log only.
+function Receive-HpCfg($f, [double]$now) {
+    $hp = $script:hpsim
+    if (-not [bool]$hp.armModel) { [void]$hp.unhandled.Add('CFG'); return }
+    $id = ConvertTo-HpLong ([string]$f['id']) -1
+    $words = @{}
+    $good = ($id -ge 1)
+    foreach ($k in @('wdog', 'vpol', 'zlo', 'zspd', 'zacc', 'rspd', 'racc')) {
+        if ((-not $f.ContainsKey($k)) -or (-not [regex]::IsMatch([string]$f[$k], '^-?[0-9]{1,12}$'))) { $good = $false } else { $words[$k] = ConvertTo-HpLong ([string]$f[$k]) }
+    }
+    if (-not $good) { Add-HpOut ('RES id=' + [string]$id + ' st=REFUSED why=bad_cfg'); return }
+    [void]$hp.cfgJobs.Add(@{ id = $id; words = $words; gen = [long]$hp.stopCount; readyAt = $now + 60.0 })
+}
+
+# RESOLVE, ACKRESTART and SUSPECT (section 2.3): SUBMITTED at once (a SUSPECT without an id is not answered at all), then one terminal RES after 60 ms.
+function Receive-HpVerb([string]$verb, $f, [double]$now) {
+    $hp = $script:hpsim
+    if (-not [bool]$hp.armModel) { [void]$hp.unhandled.Add($verb); return }
+    $id = ConvertTo-HpLong ([string]$f['id']) -1
+    if ($id -lt 1) { return }
+    Add-HpOut ('SUBMITTED id=' + [string]$id)
+    [void]$hp.verbs.Add(@{ id = $id; kind = $verb; f = $f; gen = [long]$hp.stopCount; readyAt = $now + 60.0 })
 }
 
 # The server's HL1 send path, replaced (headplc.ps1 defines the real one). Every line is recorded, then answered the way the sidecar answers it. A silent
@@ -463,6 +814,10 @@ function Send-HeadLinkLine($sock, [string]$line) {
         $hp.leaseAt = $now
         $hp.fit = [int](ConvertTo-HpLong ([string]$f['fit']) 255)
         $hp.r8ok = ([string]$f['r8ok'] -ceq '1')
+        # Step S11c: the fields the beat conditions of section 7.1 read.
+        $hp.leaseResetWin = ([string]$f['resetwin'] -ceq '1')
+        $hp.leaseStopGen = ConvertTo-HpLong ([string]$f['stopgen']) 0
+        $hp.leaseArmGen = ConvertTo-HpLong ([string]$f['armgen']) 0
         return 'sent'
     }
     if ($verb -ceq 'STOPPED') {
@@ -470,8 +825,15 @@ function Send-HeadLinkLine($sock, [string]$line) {
         $hp.gepoch = [long]$hp.gepoch + 1
         $hp.ledger = @{}
         $hp.snapAt = $null
+        $hp.stopCount = [long]$hp.stopCount + 1
         return 'sent'
     }
+    if ($verb -ceq 'STOPACK') {
+        $hp.stopack = @{ fire = (ConvertTo-HpLong ([string]$f['fire']) -1); epoch = (ConvertTo-HpLong ([string]$f['epoch']) -1); at = $now; used = $false }
+        return 'sent'
+    }
+    if ($verb -ceq 'CFG') { Receive-HpCfg $f $now; return 'sent' }
+    if (($verb -ceq 'RESOLVE') -or ($verb -ceq 'ACKRESTART') -or ($verb -ceq 'SUSPECT')) { Receive-HpVerb $verb $f $now; return 'sent' }
     [void]$hp.unhandled.Add($line)
     return 'sent'
 }
@@ -490,3 +852,55 @@ function Read-HeadLinkLines($hl) {
     }
     return $lines
 }
+
+# ---- Step S11c: the stop leg's seams, replaced under the arm model (they delegate to the server's own functions when armModel is not set) ----
+# The server's Invoke-HeadPlcStopFire, Get-HeadPlcStopLegUp and Get-HeadPlcFireVerdict reach the C# stop leg, which a test has no socket for. Under the arm model
+# a fire is recorded here, the PLC latches (STOP_LATCHED, cause STOP_REQ, STOP_EPOCH + 1: the author's model), and the server's REAL Send-HeadLinkStopped
+# follows, so the server's stop generation moves exactly as a served stop moves it. The verdict comes 100 ms after the fire (the author's figure), in the mode
+# verdictMode names.
+if ($null -eq $script:hpsimOrigStopLegUp) { $script:hpsimOrigStopLegUp = ${function:Get-HeadPlcStopLegUp} }
+if ($null -eq $script:hpsimOrigFireVerdict) { $script:hpsimOrigFireVerdict = ${function:Get-HeadPlcFireVerdict} }
+
+function Invoke-HeadPlcStopFire([string]$src) {
+    $hp = $script:hpsim
+    if (($null -eq $hp) -or (-not [bool]$hp.armModel)) { return (& $script:hpsimOrigStopFire $src) }
+    $now = [double][MachineSim]::Now
+    $seq = [int]($hp.fires.Count + 1)
+    $out = 'SENT'
+    $why = 'the STOP_REQ write left this PC (the fake)'
+    if (-not [bool]$hp.legUp) {
+        $out = 'NOT_SENT'
+        $seq = -1
+        $why = 'the stop connection is down (the fake)'
+    } else {
+        $hp.stopFlag = $true
+        if ([string]$hp.state -cne 'FAULT') { $hp.state = 'STOP_LATCHED' }
+        $hp.cause = 'STOP_REQ'
+        $hp.epoch = [long]$hp.epoch + 1
+    }
+    [void]$hp.fires.Add(@{ src = $src; seq = $seq; at = $now; outcome = $out; epochAfter = [long]$hp.epoch })
+    [void]$hp.sessionLog.Add(@{ at = $now; what = 'stop'; src = $src; outcome = $out })
+    try { [void](Send-HeadLinkStopped) } catch { }
+    return @{ outcome = $out; seq = $seq; why = $why }
+}
+
+function Get-HeadPlcStopLegUp {
+    $hp = $script:hpsim
+    if (($null -eq $hp) -or (-not [bool]$hp.armModel)) { return (& $script:hpsimOrigStopLegUp) }
+    return [bool]$hp.legUp
+}
+
+function Get-HeadPlcFireVerdict([int]$seq) {
+    $hp = $script:hpsim
+    if (($null -eq $hp) -or (-not [bool]$hp.armModel)) { return (& $script:hpsimOrigFireVerdict $seq) }
+    $none = @{ done = $false; verdict = ''; detail = '' }
+    $mode = [string]$hp.verdictMode
+    if ($mode -ceq 'none') { return $none }
+    foreach ($fr in $hp.fires) {
+        if ([int]$fr.seq -ne $seq) { continue }
+        if (([double][MachineSim]::Now - [double]$fr.at) -lt 100.0) { return $none }
+        return @{ done = $true; verdict = $mode; detail = ('the fake''s verdict ' + $mode) }
+    }
+    return $none
+}
+

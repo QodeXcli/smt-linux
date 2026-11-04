@@ -17,9 +17,12 @@
 # Invoke-GantryHome; the raise request; the executor's request and the gantry_token mapping; Invoke-Stop's revoke; Test-StopRequested's
 # Step-HeadPlcLink call; the bottom camera's release; the gantry-board init's request; the eight Z-down gate facts; the strict belief (unknown,
 # no status, parked, pending) and the pending valve belief.
+# Step S11c adds section (8): four guard lines of Invoke-HeadPlcArm, as static mutants on the parse tree. The Reset window opens before the first CLEAR_FAULT (and
+# closes in the finally); the call sits in Invoke-Arm before the first halt is released, in a try that fails closed; the stop-generation check follows each of the
+# eleven waits; the ARM button never clears a latched FAULT (only the Reset route's call carries fault_seen, and only the Reset route builds one). The behavioural
+# mutants of the same sequence are in test_head_plc_arm.ps1.
 # Not covered here, and named in the S10b entry of docs/SAFETY-RESIDUALS.md as open: the Send-Head-Udp guard and the door's backend branch (test_head_plc_translate.ps1
-# and test_head_plc_door.ps1 pin them); the Invoke-HeadPlcArm order and the ARM button (step S11); the na filing of Invoke-SoftwareStop (test_head_plc_door.ps1);
-# the unknown-raise cap (test_head_plc_reset.ps1 when it exists).
+# and test_head_plc_door.ps1 pin them); the na filing of Invoke-SoftwareStop (test_head_plc_door.ps1); the unknown-raise cap (test_head_plc_reset.ps1 when it exists).
 #
 #   pwsh -NoProfile -File scripts/test_head_plc_mutation.ps1                              (CI)
 #   %WINDIR%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\test_head_plc_mutation.ps1
@@ -366,6 +369,255 @@ $initPat = '\$tkInit = Request-GantryToken'
 Check ((Get-LineCount $webText $initPat) -eq 1) '(7) the gantry-board init request is one line'
 try { $mtInit = Remove-Lines $webText $initPat 0 } catch { $mtInit = $null; Report 'error' 'I01' ('the line of the init request: ' + $_.Exception.Message) }
 if ($null -ne $mtInit) { Invoke-StaticMutant 'I01' 'gantry-board init: the token request is removed' $mtInit '(Test-InitRequest $t)' }
+
+# ---------------------------------------------------------------- (8) step S11c: the guard lines of Invoke-HeadPlcArm and the call's place in Invoke-Arm (static, parse tree)
+# Not a safety function. The four lines this section pins: the Reset window is open before the first CLEAR_FAULT is submitted; Invoke-HeadPlcArm is called in
+# Invoke-Arm before the first halt is released, and a refusal returns there; every wait of the sequence is followed by the stop-generation check (the helper's
+# own, then the line after it); the ARM button never clears a latched FAULT (only the Reset route's fault_seen goes on, and only the Reset route hands one over).
+# The behavioural mutants of the same sequence are in test_head_plc_arm.ps1. The standing residuals hold: a single-channel E-stop that needs a person, no EDM,
+# no guard interlock, no controller- or drive-enforced travel limit, racking undetected.
+function Get-TextAst([string]$text) {
+    $tk = $null
+    $er = $null
+    return [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tk, [ref]$er)
+}
+function Get-ArmFnAst([string]$text, [string]$name) {
+    $ast = Get-TextAst $text
+    $f = @($ast.FindAll({ param($a) ($a -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($a.Name -ceq $name) }, $true))
+    if ($f.Count -ne 1) { return $null }
+    return $f[0]
+}
+function Get-CmdHits($node, [string]$name, [string]$argPat) {
+    return @($node.FindAll({ param($a) ($a -is [System.Management.Automation.Language.CommandAst]) -and ([string]$a.GetCommandName() -ceq $name) -and ([regex]::IsMatch($a.Extent.Text, $argPat)) }, $true))
+}
+# Guard line 1: the Reset window opens before the first CLEAR_FAULT is submitted.
+function Test-ArmWindowFirst([string]$t) {
+    $fn = Get-ArmFnAst $t 'Invoke-HeadPlcArm'
+    if ($null -eq $fn) { return $false }
+    $w = @(Get-CmdHits $fn 'Set-HeadPlcResetWindow' '\$true')
+    $c = @(Get-CmdHits $fn 'Submit-HeadPlcArmOp' 'CLEAR_FAULT')
+    if (($w.Count -ne 1) -or ($c.Count -ne 1)) { return $false }
+    return ([int]$w[0].Extent.StartOffset -lt [int]$c[0].Extent.StartOffset)
+}
+# And it is closed in the finally, on every path.
+function Test-ArmWindowClosed([string]$t) {
+    $fn = Get-ArmFnAst $t 'Invoke-HeadPlcArm'
+    if ($null -eq $fn) { return $false }
+    $tries = @($fn.FindAll({ param($a) $a -is [System.Management.Automation.Language.TryStatementAst] }, $true))
+    foreach ($tr in $tries) {
+        if ($null -ne $tr.Finally) {
+            $h = @(Get-CmdHits $tr.Finally 'Set-HeadPlcResetWindow' '\$false')
+            if ($h.Count -ge 1) { return $true }
+        }
+    }
+    return $false
+}
+# Guard line 2: in Invoke-Arm the call comes first, a refusal returns, and the first halt release comes after both.
+function Test-ArmCallPlace([string]$t) {
+    $fn = Get-ArmFnAst $t 'Invoke-Arm'
+    if ($null -eq $fn) { return $false }
+    $calls = @(Get-CmdHits $fn 'Invoke-HeadPlcArm' '.')
+    if ($calls.Count -ne 1) { return $false }
+    $halts = @($fn.FindAll({ param($a) ($a -is [System.Management.Automation.Language.AssignmentStatementAst]) -and ($a.Left.Extent.Text -match '\.halt$') -and ($a.Right.Extent.Text -match 'false') }, $true))
+    if ($halts.Count -lt 2) { return $false }
+    $refs = @($fn.FindAll({ param($a) ($a -is [System.Management.Automation.Language.IfStatementAst]) -and ($a.Clauses[0].Item1.Extent.Text -match '^\$hpRefusal -ne') }, $true))
+    if ($refs.Count -ne 1) { return $false }
+    $rets = @($refs[0].FindAll({ param($a) $a -is [System.Management.Automation.Language.ReturnStatementAst] }, $true))
+    if ($rets.Count -lt 1) { return $false }
+    $firstHalt = [int]::MaxValue
+    foreach ($h in $halts) { if ([int]$h.Extent.StartOffset -lt $firstHalt) { $firstHalt = [int]$h.Extent.StartOffset } }
+    return (([int]$calls[0].Extent.StartOffset -lt [int]$refs[0].Extent.StartOffset) -and ([int]$refs[0].Extent.StartOffset -lt $firstHalt))
+}
+# The call is in a try whose catch records a refusal, and a result that is not ok records one: the call fails closed.
+function Test-ArmCallFailsClosed([string]$t) {
+    $fn = Get-ArmFnAst $t 'Invoke-Arm'
+    if ($null -eq $fn) { return $false }
+    $calls = @(Get-CmdHits $fn 'Invoke-HeadPlcArm' '.')
+    if ($calls.Count -ne 1) { return $false }
+    $p = $calls[0].Parent
+    while (($null -ne $p) -and ($p -isnot [System.Management.Automation.Language.TryStatementAst])) { $p = $p.Parent }
+    if ($null -eq $p) { return $false }
+    $catchOk = $false
+    foreach ($cc in $p.CatchClauses) {
+        $as = @($cc.Body.FindAll({ param($a) ($a -is [System.Management.Automation.Language.AssignmentStatementAst]) -and ($a.Left.Extent.Text -ceq '$hpRefusal') }, $true))
+        if ($as.Count -ge 1) { $catchOk = $true }
+    }
+    $okIfs = @($p.Body.FindAll({ param($a) ($a -is [System.Management.Automation.Language.IfStatementAst]) -and ($a.Clauses[0].Item1.Extent.Text -match 'hpRes\.ok') }, $true))
+    $okOk = $false
+    foreach ($oi in $okIfs) {
+        $as2 = @($oi.Clauses[0].Item2.FindAll({ param($a) ($a -is [System.Management.Automation.Language.AssignmentStatementAst]) -and ($a.Left.Extent.Text -ceq '$hpRefusal') }, $true))
+        if ($as2.Count -ge 1) { $okOk = $true }
+    }
+    return ($catchOk -and $okOk)
+}
+# Invoke-Arm reads the Reset route's call once and clears it before the sequence runs.
+function Test-ArmClearsCall([string]$t) {
+    $fn = Get-ArmFnAst $t 'Invoke-Arm'
+    if ($null -eq $fn) { return $false }
+    $asg = @($fn.FindAll({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true))
+    $read = -1
+    $clear = -1
+    foreach ($s in $asg) {
+        if ($s.Left.Extent.Text -ceq '$hpCall') { $read = [int]$s.Extent.StartOffset }
+        if (($s.Left.Extent.Text -ceq '$script:headPlcArmCall') -and ($s.Right.Extent.Text -ceq '$null')) { $clear = [int]$s.Extent.StartOffset }
+    }
+    $calls = @(Get-CmdHits $fn 'Invoke-HeadPlcArm' '.')
+    return (($read -ge 0) -and ($clear -gt $read) -and ($calls.Count -eq 1) -and ($clear -lt [int]$calls[0].Extent.StartOffset))
+}
+# Guard line 3: every wait of the sequence is followed, within two lines, by the check that ends the sequence as stopped when a stop was served. Returns the
+# number of waits found and the number with no such check after them.
+function Get-ArmStopFacts([string]$t) {
+    $fn = Get-ArmFnAst $t 'Invoke-HeadPlcArm'
+    if ($null -eq $fn) { return @{ sites = 0; missing = 99 } }
+    $lines = $t -split "`n"
+    $sites = 0
+    $missing = 0
+    foreach ($name in @('Wait-HeadPlcArm', 'Wait-HeadPlcArmTicket', 'Wait-HeadPlcArmStatusAfter')) {
+        $hits = @(Get-CmdHits $fn $name '.')
+        foreach ($h in $hits) {
+            $p = $h.Parent
+            while (($null -ne $p) -and ($p -isnot [System.Management.Automation.Language.AssignmentStatementAst])) { $p = $p.Parent }
+            if ($null -eq $p) { $sites = $sites + 1; $missing = $missing + 1; continue }
+            $sites = $sites + 1
+            $var = [regex]::Escape([string]$p.Left.Extent.Text)
+            $pat = $var + " -ceq 'stopped'"
+            if ($name -ceq 'Wait-HeadPlcArmStatusAfter') { $pat = $var + "\.how -ceq 'stopped'" }
+            if ($name -ceq 'Wait-HeadPlcArmTicket') { $pat = 'Get-HeadPlcArmTicketRefusal .* ' + $var + '\s*$' }
+            $found = $false
+            $from = [int]$p.Extent.EndLineNumber + 1
+            $upto = [Math]::Min($lines.Count, [int]$p.Extent.EndLineNumber + 2)
+            for ($k = $from; $k -le $upto; $k++) { if ($lines[$k - 1] -match $pat) { $found = $true } }
+            if (-not $found) { $missing = $missing + 1 }
+        }
+    }
+    return @{ sites = $sites; missing = $missing }
+}
+# The helper's own check (the generation is judged before the condition), the ticket refusal's first test, and the submit's refusal to write after a stop.
+function Test-ArmWaitHelper([string]$t) {
+    $i = $t.IndexOf('([long]$hl.stopGen -ne $gen)')
+    $c = $t.IndexOf('& $cond')
+    return (($i -gt 0) -and ($c -gt $i))
+}
+function Test-ArmTicketStops([string]$t) {
+    $i = $t.IndexOf("if ([string]`$w.how -ceq 'stopped') { return (New-HeadPlcArmStopped")
+    $d = $t.IndexOf("[string]`$w.state -ceq 'DONE'")
+    return (($i -gt 0) -and ($d -gt $i))
+}
+function Test-ArmSubmitStops([string]$t) {
+    $i = $t.IndexOf('if ([long]$script:headLink.stopGen -ne $gen) { return $null }')
+    $o = $t.IndexOf('Submit-HeadPlcOp $op')
+    return (($i -gt 0) -and ($o -gt $i))
+}
+# The five places where the sequence is about to write and compares the generation first.
+function Test-ArmBeforeWrites([string]$t) {
+    $fn = Get-ArmFnAst $t 'Invoke-HeadPlcArm'
+    if ($null -eq $fn) { return $false }
+    return ((Get-LineCount $t "New-HeadPlcArmStopped 'before (RESOLVE|ACKRESTART|the config write|CLEAR_FAULT|ARM)'") -eq 5)
+}
+# Guard line 4: the ARM button never clears a latched FAULT. Reset is told by the call's source; the fault guard returns for anything else, before the first
+# CLEAR_FAULT; the Reset route's fault_seen must name the fault the status shows.
+function Test-ArmFaultGuard([string]$t) {
+    $fn = Get-ArmFnAst $t 'Invoke-HeadPlcArm'
+    if ($null -eq $fn) { return $false }
+    $fr = @($fn.FindAll({ param($a) ($a -is [System.Management.Automation.Language.AssignmentStatementAst]) -and ($a.Left.Extent.Text -ceq '$fromReset') }, $true))
+    if (($fr.Count -ne 1) -or ($fr[0].Right.Extent.Text -cne "([string]`$ans.source -ceq 'reset')")) { return $false }
+    $c = @(Get-CmdHits $fn 'Submit-HeadPlcArmOp' 'CLEAR_FAULT')
+    if ($c.Count -ne 1) { return $false }
+    $g = @($fn.FindAll({ param($a) ($a -is [System.Management.Automation.Language.IfStatementAst]) -and ($a.Clauses[0].Item1.Extent.Text -ceq '-not $fromReset') -and ($a.Extent.Text -match 'never clears a fault') }, $true))
+    if (($g.Count -ne 1) -or ($g[0].Extent.Text -notmatch 'return')) { return $false }
+    $s = @($fn.FindAll({ param($a) ($a -is [System.Management.Automation.Language.IfStatementAst]) -and ($a.Clauses[0].Item1.Extent.Text -ceq '[string]$ans.fault_seen -cne [string][long]$fi.fcode') }, $true))
+    if ($s.Count -ne 1) { return $false }
+    return (([int]$g[0].Extent.StartOffset -lt [int]$c[0].Extent.StartOffset) -and ([int]$s[0].Extent.StartOffset -lt [int]$c[0].Extent.StartOffset))
+}
+# Only the Reset route hands a call over, and the ARM route clears any call before it asks Invoke-Arm.
+function Test-ArmRouteClears([string]$t) {
+    $i = $t.IndexOf('if ($urlPath -eq "/api/arm") {')
+    if ($i -lt 0) { return $false }
+    $c = $t.IndexOf("                Invoke-Arm`n", $i)
+    if ($c -lt 0) { return $false }
+    return ($t.Substring($i, $c - $i).Contains('$script:headPlcArmCall = $null'))
+}
+function Test-ResetSourceOnce([string]$t) {
+    return (([regex]::Matches($t, "source = 'reset'")).Count -eq 1)
+}
+
+$armOrig = Get-FnFromFile $headPath 'Invoke-HeadPlcArm'
+$iaOrig = Get-Fn 'Invoke-Arm'
+$wHelperOrig = Get-FnFromFile $headPath 'Wait-HeadPlcArm'
+$tkRefOrig = Get-FnFromFile $headPath 'Get-HeadPlcArmTicketRefusal'
+$subOrig = Get-FnFromFile $headPath 'Submit-HeadPlcArmOp'
+$stopBase = Get-ArmStopFacts $armOrig
+Check (Test-ArmWindowFirst $armOrig) '(8) baseline: the Reset window opens before the first CLEAR_FAULT of Invoke-HeadPlcArm'
+Check (Test-ArmWindowClosed $armOrig) '(8) baseline: the Reset window is closed in the finally'
+Check (Test-ArmCallPlace $iaOrig) '(8) baseline: Invoke-Arm calls Invoke-HeadPlcArm and returns on a refusal before the first halt is released'
+Check (Test-ArmCallFailsClosed $iaOrig) '(8) baseline: the call in Invoke-Arm is in a try whose catch and whose not-ok result record a refusal'
+Check (Test-ArmClearsCall $iaOrig) '(8) baseline: Invoke-Arm reads the Reset route call once and clears it before the sequence'
+Check (($stopBase.sites -eq 11) -and ($stopBase.missing -eq 0)) ('(8) baseline: 11 waits in Invoke-HeadPlcArm, each followed by its stop check (sites ' + $stopBase.sites + ', missing ' + $stopBase.missing + ')')
+Check (Test-ArmWaitHelper $wHelperOrig) '(8) baseline: Wait-HeadPlcArm compares the stop generation before it tests the condition'
+Check (Test-ArmTicketStops $tkRefOrig) '(8) baseline: Get-HeadPlcArmTicketRefusal tests for a stopped wait before it tests DONE'
+Check (Test-ArmSubmitStops $subOrig) '(8) baseline: Submit-HeadPlcArmOp writes nothing when the generation moved'
+Check (Test-ArmBeforeWrites $armOrig) '(8) baseline: five places compare the generation before a write (RESOLVE, ACKRESTART, the config write, CLEAR_FAULT, ARM)'
+Check (Test-ArmFaultGuard $armOrig) '(8) baseline: the fault guard, the source test and the fault_seen test precede CLEAR_FAULT'
+Check (Test-ArmRouteClears $webText) '(8) baseline: the ARM route clears the Reset call before Invoke-Arm'
+Check (Test-ResetSourceOnce $webText) '(8) baseline: only the Reset route builds a call with source reset'
+
+# Guard line 1: the window before CLEAR_FAULT.
+$winOpen = "        Set-HeadPlcResetWindow `$true`n        `$windowOpened = `$true`n"
+Invoke-StaticMutant 'W01' 'Invoke-HeadPlcArm: the Reset window is never opened' (Set-Anchor $armOrig $winOpen '' 'W01') '(Test-ArmWindowFirst $t)'
+$mvW = Set-Anchor $armOrig $winOpen '' 'W02'
+if ($null -ne $mvW) { $mvW = Set-Anchor $mvW "        # Step 7: the config block write. No ARM unless the link worker reports that the block write returned.`n" ("        # Step 7: the config block write. No ARM unless the link worker reports that the block write returned.`n" + $winOpen) 'W02' }
+Invoke-StaticMutant 'W02' 'Invoke-HeadPlcArm: the Reset window opens after CLEAR_FAULT, so the latched PLC has no beat to clear against' $mvW '(Test-ArmWindowFirst $t)'
+Invoke-StaticMutant 'W03' 'Invoke-HeadPlcArm: the finally no longer closes the Reset window' (Set-Anchor $armOrig "        if (`$windowOpened) { try { Set-HeadPlcResetWindow `$false } catch { } }`n" '' 'W03') '(Test-ArmWindowClosed $t)'
+
+# Guard line 2: the call's place in Invoke-Arm.
+Invoke-StaticMutant 'P01' 'Invoke-Arm: the call to Invoke-HeadPlcArm is removed' (Set-Anchor $iaOrig "                    `$hpRes = Invoke-HeadPlcArm `$hpCall`n" '' 'P01') '(Test-ArmCallPlace $t)'
+$mvP = Set-Anchor $iaOrig "    if (`$null -ne `$feederSync) { `$feederSync.halt = `$false }`n" '' 'P02'
+if ($null -ne $mvP) { $mvP = Set-Anchor $mvP "        `$hpCall = `$script:headPlcArmCall`n" ("        if (`$null -ne `$feederSync) { `$feederSync.halt = `$false }`n" + "        `$hpCall = `$script:headPlcArmCall`n") 'P02' }
+Invoke-StaticMutant 'P02' 'Invoke-Arm: the feeders'' halt is released before Invoke-HeadPlcArm runs' $mvP '(Test-ArmCallPlace $t)'
+Invoke-StaticMutant 'P03' 'Invoke-Arm: a refusal no longer returns before the halts are released' (Set-Anchor $iaOrig "            `$script:armRefusal = `$hpRefusal`n            return`n" "            `$script:armRefusal = `$hpRefusal`n" 'P03') '(Test-ArmCallPlace $t)'
+Invoke-StaticMutant 'P04' 'Invoke-Arm: an error in the sequence no longer records a refusal (the catch is empty)' (Set-Anchor $iaOrig "} catch { `$hpRefusal = 'head_plc_not_armed: the head PLC arm sequence threw: ' + `$_.Exception.Message }" '} catch { }' 'P04') '(Test-ArmCallFailsClosed $t)'
+Invoke-StaticMutant 'P05' 'Invoke-Arm: a result that is not ok no longer records a refusal' (Set-Anchor $iaOrig "{ `$hpRefusal = [string]`$hpRes.code + ': ' + [string]`$hpRes.why }" '{ }' 'P05') '(Test-ArmCallFailsClosed $t)'
+
+# Guard line 3: the stop-generation check after each wait.
+$waitChecks = @(
+    @('w3', "^\s*if \(\`$w3 -ceq 'stopped'\)"), @('wv', "^\s*if \(\`$wv -ceq 'stopped'\)"), @('w6', "^\s*if \(\`$w6 -ceq 'stopped'\)"), @('w8', "^\s*if \(\`$w8 -ceq 'stopped'\)"),
+    @('sw', "^\s*if \(\[string\]\`$sw\.how -ceq 'stopped'\)"), @('rs', "^\s*if \(\[string\]\`$rs\.how -ceq 'stopped'\)"),
+    @('RESOLVE', "Get-HeadPlcArmTicketRefusal 'RESOLVE'"), @('ACKRESTART', "Get-HeadPlcArmTicketRefusal 'ACKRESTART'"), @('CLEAR_FAULT', "Get-HeadPlcArmTicketRefusal 'CLEAR_FAULT'"),
+    @('the config write', "Get-HeadPlcArmTicketRefusal 'the config write'"), @('ARM', "Get-HeadPlcArmTicketRefusal 'ARM'")
+)
+$kN = 0
+foreach ($wc in $waitChecks) {
+    $kN = $kN + 1
+    $kid = 'K' + $kN.ToString('00')
+    try {
+        $mk = Remove-Lines $armOrig ([string]$wc[1]) 0
+        if ((Get-LineCount $armOrig ([string]$wc[1])) -ne 1) { throw ('the pattern matches ' + (Get-LineCount $armOrig ([string]$wc[1])) + ' lines') }
+        Invoke-StaticMutant $kid ('Invoke-HeadPlcArm: the stop check after the wait ' + [string]$wc[0] + ' is removed') $mk '$f = Get-ArmStopFacts $t; return (($f.sites -eq 11) -and ($f.missing -eq 0))'
+    } catch { Report 'error' $kid ('the line of the stop check: ' + $_.Exception.Message) }
+}
+Invoke-StaticMutant 'K12' 'Wait-HeadPlcArm: the stop generation is no longer compared (only the served stop ends the wait)' (Set-Anchor $wHelperOrig ' -or ([long]$hl.stopGen -ne $gen)' '' 'K12') '(Test-ArmWaitHelper $t)'
+Invoke-StaticMutant 'K13' 'Get-HeadPlcArmTicketRefusal: a stopped wait is no longer refused first' (Set-Anchor $tkRefOrig "    if ([string]`$w.how -ceq 'stopped') { return (New-HeadPlcArmStopped ('waiting for ' + `$what)) }`n" '' 'K13') '(Test-ArmTicketStops $t)'
+Invoke-StaticMutant 'K14' 'Submit-HeadPlcArmOp: an op is written although a stop moved the generation' (Set-Anchor $subOrig "    if ([long]`$script:headLink.stopGen -ne `$gen) { return `$null }`n" '' 'K14') '(Test-ArmSubmitStops $t)'
+$bwN = 0
+foreach ($bw in @('RESOLVE', 'ACKRESTART', 'the config write', 'CLEAR_FAULT', 'ARM')) {
+    $bwN = $bwN + 1
+    $bid = 'K' + (14 + $bwN).ToString('00')
+    try {
+        $bp = "New-HeadPlcArmStopped 'before " + $bw + "'"
+        if ((Get-LineCount $armOrig ([regex]::Escape($bp))) -ne 1) { throw ('the line before ' + $bw + ' is not one line') }
+        $mb = Remove-Lines $armOrig ([regex]::Escape($bp)) 0
+        Invoke-StaticMutant $bid ('Invoke-HeadPlcArm: the generation is no longer compared before ' + $bw) $mb '(Test-ArmBeforeWrites $t)'
+    } catch { Report 'error' $bid ('the line before the write: ' + $_.Exception.Message) }
+}
+
+# Guard line 4: the ARM button never clears a FAULT.
+Invoke-StaticMutant 'A01' 'Invoke-HeadPlcArm: the ARM button no longer refuses a latched fault (the guard line is removed)' (Set-Anchor $armOrig "            if (-not `$fromReset) { return (New-HeadPlcArmResult `$false 'head_plc_not_armed' (`$faultText + '. Press Reset to clear it: the ARM button never clears a fault')) }`n" '' 'A01') '(Test-ArmFaultGuard $t)'
+Invoke-StaticMutant 'A02' 'Invoke-HeadPlcArm: the fault guard tests false, so the ARM button goes on to CLEAR_FAULT' (Set-Anchor $armOrig "            if (-not `$fromReset) { return (New-HeadPlcArmResult `$false 'head_plc_not_armed' (`$faultText" "            if (`$false) { return (New-HeadPlcArmResult `$false 'head_plc_not_armed' (`$faultText" 'A02') '(Test-ArmFaultGuard $t)'
+Invoke-StaticMutant 'A03' 'Invoke-HeadPlcArm: every call counts as the Reset route' (Set-Anchor $armOrig "    `$fromReset = ([string]`$ans.source -ceq 'reset')" '    $fromReset = $true' 'A03') '(Test-ArmFaultGuard $t)'
+Invoke-StaticMutant 'A04' 'Invoke-HeadPlcArm: the Reset route''s fault_seen is no longer compared with the fault code the status shows' (Set-Anchor $armOrig "            if ([string]`$ans.fault_seen -cne [string][long]`$fi.fcode) {" '            if ($false) {' 'A04') '(Test-ArmFaultGuard $t)'
+Invoke-StaticMutant 'A05' 'ARM route: the call left by an earlier request is no longer cleared before Invoke-Arm' (Set-Anchor $webText "                `$script:armRefusal = ''`n                `$script:headPlcArmCall = `$null`n                Invoke-Arm`n" "                `$script:armRefusal = ''`n                Invoke-Arm`n" 'A05') '(Test-ArmRouteClears $t)'
+Invoke-StaticMutant 'A06' 'ARM route: the ARM button hands a Reset-sourced call to Invoke-Arm' (Set-Anchor $webText "                `$script:armRefusal = ''`n                `$script:headPlcArmCall = `$null`n                Invoke-Arm`n" "                `$script:armRefusal = ''`n                `$script:headPlcArmCall = @{ source = 'reset'; restart_ack = ''; stale_ack = ''; fault_seen = '' }`n                Invoke-Arm`n" 'A06') '((Test-ArmRouteClears $t) -and (Test-ResetSourceOnce $t))'
+Invoke-StaticMutant 'A07' 'Invoke-Arm: the Reset route call is not cleared after it is read, so a later press could reuse it' (Set-Anchor $iaOrig "        `$hpCall = `$script:headPlcArmCall`n        `$script:headPlcArmCall = `$null`n" "        `$hpCall = `$script:headPlcArmCall`n" 'A07') '(Test-ArmClearsCall $t)'
 
 ''
 "mutants: $mutN, killed: $killN"

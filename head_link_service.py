@@ -1576,11 +1576,11 @@ def head_link_class(plc_module):
             with self.sidecar._lock:
                 suspect = self.sidecar.arbiter.suspect_mask()
             return ("ST age_ms=0 epoch=%d boot=%d fault=%d fcode=%d state=%s cause=%s link=up contract=ok ack_seq=%d "
-                    "hb_age=%d wdog=%d busy=%d valve_cmd=%d valve_state=%d valve_policy=%d done_seq=%d done=%d aborted=%d cv=%d z=%s r=%s suspect=%d" % (
+                    "hb_age=%d wdog=%d busy=%d valve_cmd=%d valve_state=%d valve_policy=%d done_seq=%d done=%d aborted=%d cv=%d z=%s r=%s suspect=%d awdog=%d afm=%d" % (
                         st.stop_epoch, st.boot_count, 1 if st.fault else 0, st.fault_code, state,
                         _value(st.stop_cause_name), st.ack_seq, st.host_hb_age_ms, 1 if st.wdog_tripped else 0,
                         st.busy_mask, st.valve_cmd, st.valve_state, st.active_valve_policy,
-                        st.done_seq, done, aborted, cv, z, r, suspect))
+                        st.done_seq, done, aborted, cv, z, r, suspect, st.active_wdog_ms, st.fault_mask))
 
         # ---- CFG (section 2.3, step S8b)
         def queue_cfg(self, ident, cfg):

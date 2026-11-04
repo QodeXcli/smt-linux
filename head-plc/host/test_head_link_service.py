@@ -2024,6 +2024,23 @@ class SuspectLostTests(SessionCase):
         st = [x for x in drain(self.sc.outbox) if x.startswith("ST ")][-1]
         self.assertEqual(dict(part.split("=", 1) for part in st.split(" ")[1:])["suspect"], str((1 << 2) | (1 << 6)))
 
+    def test_the_st_line_ends_with_the_window_in_force_and_keeps_the_tripped_flag_apart(self):
+        """Step S11c: `awdog` is ACTIVE_WDOG_MS (D117), the window the arm sequence compares with the one it sent, and `afm` is AXIS_FAULT_MASK
+        (D120), which names the axis of a latched fault in the arm refusal. `wdog` stays the WDOG_TRIPPED flag (0 or 1), and `afm` is the last word."""
+        self.armed_plc()
+        link = self.up_link()                                                                   # the mock's window is 60000 here
+        link.link_step()
+        st = [x for x in drain(self.sc.outbox) if x.startswith("ST ")][-1]
+        fields = dict(part.split("=", 1) for part in st.split(" ")[1:])
+        self.assertEqual(fields["awdog"], "60000")
+        self.assertEqual(fields["wdog"], "0")
+        self.assertEqual(fields["afm"], "0")                                                    # AXIS_FAULT_MASK, for the fault words of the arm refusal
+        self.assertTrue(st.split(" ")[-1].startswith("afm="), st)
+        self.plc.active_wdog = 1234
+        link.link_step()
+        st = [x for x in drain(self.sc.outbox) if x.startswith("ST ")][-1]
+        self.assertEqual(dict(part.split("=", 1) for part in st.split(" ")[1:])["awdog"], "1234")
+
     def test_an_accepted_set_count_ends_the_sidecars_suspicion_of_its_axes_and_a_refused_one_does_not(self):
         self.armed_plc()
         link = self.up_link()

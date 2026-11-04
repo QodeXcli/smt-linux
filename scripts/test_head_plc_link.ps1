@@ -1391,7 +1391,7 @@ Check-Eq (Set-HeadPlcLinkLine $hU $st17 20.0) 'ST' '(17) an ST line that ends wi
 Check (([string]$hU.st.fields['suspect'] -ceq '5') -and ([long]$hU.malformed -eq 0) -and (-not (Test-HeadPlcStStale $hU 20.0))) '(17) its suspect word is kept, the line is not counted malformed and the status is fresh'
 Check-Eq (Set-HeadPlcLinkLine $hU ($st17.Replace(' suspect=5', '')) 21.0) 'ST' '(17) an ST line without suspect= is read as before'
 
-# Nothing calls the verb sender or the builders outside headplc.ps1's own functions: the arm sequence is step S11c.
+# Nothing in webui-server.ps1 calls the verb sender or the builders; in headplc.ps1 only Invoke-HeadPlcArm (step S11c) calls the sender.
 $callNames17 = @('Submit-HeadPlcVerb', 'Get-HeadPlcResolveLine', 'Get-HeadPlcAckRestartLine', 'Get-HeadPlcSuspectLine', 'Get-HeadPlcVerbLine')
 $outsideCalls17 = @()
 foreach ($cn in $callNames17) {
@@ -1400,7 +1400,9 @@ foreach ($cn in $callNames17) {
 Check ($outsideCalls17.Count -eq 0) ('(17) webui-server.ps1 calls none of the verb sender and builders: no route, tick or dialog sends a verb yet' + $(if ($outsideCalls17.Count -gt 0) { ' (' + ($outsideCalls17 -join ', ') + ')' } else { '' }))
 $hpCallers17 = @()
 foreach ($c in @(Get-CommandsNamed $hp 'Submit-HeadPlcVerb')) { $hpCallers17 += (Get-EnclosingFnName $c) }
-Check ($hpCallers17.Count -eq 0) '(17) no function of headplc.ps1 calls Submit-HeadPlcVerb either'
+# Step S11c: the arm sequence is the one caller, twice (RESOLVE and ACKRESTART, on the Reset route only; test_head_plc_arm.ps1 runs both).
+$hpCallersOther17 = @($hpCallers17 | Where-Object { $_ -cne 'Invoke-HeadPlcArm' })
+Check (($hpCallers17.Count -eq 2) -and ($hpCallersOther17.Count -eq 0)) ('(17) the only callers of Submit-HeadPlcVerb in headplc.ps1 are the two calls in Invoke-HeadPlcArm (found: ' + ($hpCallers17 -join ', ') + ')')
 $sendCallers17 = @()
 foreach ($c in @(Get-CommandsNamed $hp 'Send-HeadLinkLine')) { $sendCallers17 += (Get-EnclosingFnName $c) }
 Check ((@($sendCallers17 | Where-Object { $_ -ceq 'Submit-HeadPlcVerb' }).Count -eq 1)) '(17) Submit-HeadPlcVerb writes through Send-HeadLinkLine once, the same non-blocking send as every other HL1 line'

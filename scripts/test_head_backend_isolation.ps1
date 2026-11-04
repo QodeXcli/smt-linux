@@ -220,7 +220,12 @@ try {
         # reads under a head-PLC backend (Get-HeadPlcMachineInfo: kind, host, port, the effective nozzle count and the parked ones), and the link table's
         # head row (Get-HeadPlcLinkRow), built once after the table and again when the status is answered. Each sits behind the backend test and its
         # ${function:} guard in a try. Under vendor-udp neither is called. Both are read-only: they read head-backend.json (the plc host and port) once per path, and the link state the tick keeps.
-        'Get-HeadPlcLinkRow', 'Get-HeadPlcMachineInfo'
+        'Get-HeadPlcLinkRow', 'Get-HeadPlcMachineInfo',
+        # Step S11c adds two calls (docs/HEAD-BACKEND.md section 4.2; docs/SAFETY-RESIDUALS.md, step S11c): Invoke-HeadPlcArm, which Invoke-Arm calls first under
+        # plc-sim and plc-bench (inside the backend test, behind its ${function:} guard, in a try that fails closed), and Test-HeadPlcStateArmed, which Invoke-Arm
+        # reads after its gantry half to decide whether the line says the head is live (same guards). Step-HeadPlcLink, already listed, is called there once
+        # more, guarded the same way. Under vendor-udp none of them is called, and the line Invoke-Arm printed is the one it always printed.
+        'Invoke-HeadPlcArm', 'Test-HeadPlcStateArmed'
         # Step S9c adds no headplc call from webui-server.ps1: Update-HeadPlcDone takes the link as a third argument (the same function), and
         # Apply-HeadPlcTicketRows is defined in webui-server.ps1, not in headplc.ps1, so it is not listed here (section (7) checks it).
     )

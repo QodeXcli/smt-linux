@@ -29,6 +29,12 @@
 #       nozzle is declared by SET_COUNT once the hold has passed, refused by the sidecar inside it (the ACKED ticket of an aborted move does not hold its axis pending).
 #   (H) the valves, the status block of the Reset dialog, the CFG_Z_LIMIT_LO source, the wait bound, the journal row and its writer, and the real Invoke-HeadInit.
 #   (I) mutants, each in a child scope: a mutant that survives its probes fails the test.
+#   (J) step S14b (docs/HEAD-BACKEND.md section 6.6; docs/SAFETY-RESIDUALS.md, 2026-11-04, step S14b), the vacuum-on-stop policy once the arm sequence exists, pending decision 1
+#       (hold or drop) and decision 12 (drop waits for G3 to be the string pass, so it cannot be resolved on this machine; here the policy is set inside the test process, against the
+#       fake sidecar, and the committed gate is neither read nor written): under drop the valve step keeps no nozzle open whatever cycle.json head_reset_keeps_held says, so its one
+#       VALVE_SET covers all eight and the run's held part is resolved for every nozzle; under hold, with the same run and the same file, the kept nozzles stay open, as before; a write
+#       that is refused leaves every belief as it was under both; Get-HeadResetKeptNozzles answers no nozzle under drop and what it answered before under hold, vendor-udp, plc-t13 and
+#       refused; the valve_policy object of the status block (readback, mismatch, unread) and the policy name in the result and the journal row. Mutants of each check are in (I).
 #
 # Run it as the other PowerShell tests run:
 #   pwsh -NoProfile -File scripts/test_head_plc_init.ps1
@@ -863,6 +869,191 @@ try {
     $fails = $fails + 1
 }
 
+# ============ (J) the vacuum-on-stop policy (step S14b) ============
+# Resolve-RunAfterHeadReset and Get-CycleFileState are stubbed from here on: the first records the nozzles it is called for (the real one needs a whole run, and its own
+# behaviour is checked by scripts/test_cycle_place.ps1, section 8), the second answers the file cycle.json would give with head_reset_keeps_held set by the case. The run that
+# Get-HeadResetKeptNozzles reads is a stopped run that holds a part on nozzles 1 and 3, with those two vacuum valves believed open and the fake's valves 1 and 3 open.
+$script:keepsHeld = $false
+$script:resolvedNozzles = @()
+function Get-CycleFileState {
+    $kv = 'false'
+    if ($script:keepsHeld) { $kv = 'true' }
+    return @{ problem = ''; data = (ConvertFrom-Json -InputObject ('{"head_reset_keeps_held":' + $kv + '}')) }
+}
+function Resolve-RunAfterHeadReset([int]$n) { $script:resolvedNozzles += $n; return $true }
+function Set-JWorld([bool]$keeps) {
+    $script:keepsHeld = $keeps
+    $script:resolvedNozzles = @()
+    $script:run = @{ state = 'stopped'; held = @{ 1 = @{ ref = 'P1' }; 3 = @{ ref = 'P3' } } }
+    $script:machineState.valves['v_1'] = $true
+    $script:machineState.valves['v_3'] = $true
+    $script:hpsim.valveCmd = [long]5
+    $script:hpsim.valveState = [long]5
+    Invoke-SimTicks 4
+}
+function Complete-JCase($c) {
+    $c.valveState = [long]$script:hpsim.valveState
+    $c.resolved = @($script:resolvedNozzles)
+    $c.v1 = [bool]$script:machineState.valves['v_1']
+    $c.v3 = [bool]$script:machineState.valves['v_3']
+    $c.activePolicy = [long]$script:hpsim.activePolicy
+    $script:keepsHeld = $false
+    $script:run = $null
+    return $c
+}
+$script:caseDefs['j_drop_held'] = {
+    New-InitWorld @{} $null { $script:headPlcValvePolicy = 'drop' }
+    Set-JWorld $true
+    return (Complete-JCase (Invoke-InitOnce (New-Call)))
+}
+$script:caseDefs['j_hold_held'] = {
+    New-InitWorld
+    Set-JWorld $true
+    return (Complete-JCase (Invoke-InitOnce (New-Call)))
+}
+$script:caseDefs['j_hold_default'] = {
+    New-InitWorld
+    Set-JWorld $false
+    return (Complete-JCase (Invoke-InitOnce (New-Call)))
+}
+# The sequence's own rule, apart from the function's: Get-HeadResetKeptNozzles is replaced, inside this case only, by one that always names nozzles 1 and 3.
+$script:caseDefs['j_drop_stubkept'] = {
+    function Get-HeadResetKeptNozzles { return @(1, 3) }
+    New-InitWorld @{} $null { $script:headPlcValvePolicy = 'drop' }
+    Set-JWorld $true
+    return (Complete-JCase (Invoke-InitOnce (New-Call)))
+}
+$script:caseDefs['j_hold_stubkept'] = {
+    function Get-HeadResetKeptNozzles { return @(1, 3) }
+    New-InitWorld
+    Set-JWorld $true
+    return (Complete-JCase (Invoke-InitOnce (New-Call)))
+}
+$script:caseDefs['j_drop_refused'] = {
+    New-InitWorld @{} $null { $script:headPlcValvePolicy = 'drop' }
+    Set-JWorld $true
+    Set-HeadPlcSimRefuseNext 'wdog_tripped' 'VALVE_SET'
+    return (Complete-JCase (Invoke-InitOnce (New-Call)))
+}
+$script:caseDefs['j_hold_refused'] = {
+    New-InitWorld
+    Set-JWorld $true
+    Set-HeadPlcSimRefuseNext 'wdog_tripped' 'VALVE_SET'
+    return (Complete-JCase (Invoke-InitOnce (New-Call)))
+}
+$script:caseDefs['j_kept_fn'] = {
+    New-InitWorld
+    Set-JWorld $true
+    $out = @{}
+    foreach ($combo in @(@('plc-sim', 'hold'), @('plc-sim', 'drop'), @('plc-bench', 'hold'), @('plc-bench', 'drop'), @('vendor-udp', 'hold'), @('vendor-udp', 'drop'), @('plc-t13', 'drop'), @('refused', 'drop'))) {
+        $script:headBackend = [string]$combo[0]
+        $script:headPlcValvePolicy = [string]$combo[1]
+        $out[[string]$combo[0] + '/' + [string]$combo[1]] = (@(Get-HeadResetKeptNozzles) -join ',')
+    }
+    $script:headBackend = 'plc-sim'
+    $script:headPlcValvePolicy = 'hold'
+    $script:keepsHeld = $false
+    $out['plc-sim/hold/file-false'] = (@(Get-HeadResetKeptNozzles) -join ',')
+    $script:headPlcValvePolicy = 'drop'
+    $out['plc-sim/drop/file-false'] = (@(Get-HeadResetKeptNozzles) -join ',')
+    $script:headPlcValvePolicy = 'hold'
+    $script:run = $null
+    return $out
+}
+$script:caseDefs['j_status'] = {
+    $o = @{}
+    New-InitWorld
+    Invoke-SimTicks 6
+    $o.hold = (Get-HeadPlcStatusBlock).valve_policy
+    New-InitWorld @{} $null { $script:headPlcValvePolicy = 'drop' }
+    Invoke-SimTicks 6
+    $o.drop = (Get-HeadPlcStatusBlock).valve_policy
+    $script:headPlcValvePolicy = 'hold'
+    $o.mismatch_hold = (Get-HeadPlcStatusBlock).valve_policy
+    New-InitWorld
+    Invoke-SimTicks 6
+    $script:headPlcValvePolicy = 'drop'
+    $o.mismatch_drop = (Get-HeadPlcStatusBlock).valve_policy
+    $script:headPlcValvePolicy = 'hold'
+    [void](Invoke-HeadPlcStopFire 'test_status')
+    Invoke-SimTicks 6
+    $o.stopped = (Get-HeadPlcStatusBlock).valve_policy
+    $o.stopped_state = [string](Get-HeadPlcStatusBlock).state
+    return $o
+}
+try {
+    $fnJ = Get-FunctionTextAny 'Invoke-HeadInitPlc'
+    $iPol = $fnJ.IndexOf('Get-HeadPlcResolvedValvePolicy')
+    $iDrop = $fnJ.IndexOf('$dropPolicy = ')
+    $iKeptFn = $fnJ.IndexOf('Get-HeadResetKeptNozzles')
+    $iValveJ = $fnJ.IndexOf("op = 'VALVE_SET'")
+    Check (($iPol -gt 0) -and ($iDrop -gt $iPol) -and ($iKeptFn -gt $iDrop) -and ($iValveJ -gt $iKeptFn)) '(J) Invoke-HeadInitPlc: the policy is read, then the drop test, then the kept list, then the one VALVE_SET'
+    Check ([regex]::Matches($fnJ, "op = 'VALVE_SET'").Count -eq 1) '(J) ... there is still exactly one VALVE_SET in the sequence (the policy does not add a second write)'
+    $fnK = Get-FunctionTextAny 'Get-HeadResetKeptNozzles'
+    $iT = $fnK.IndexOf('Test-HeadPlcValveDrop')
+    $iCf = $fnK.IndexOf('Get-CycleFileState')
+    Check (($iT -gt 0) -and ($iCf -gt $iT) -and ($fnK -match 'function:Test-HeadPlcValveDrop') -and ($fnK -match 'try \{ \$dropNow = ')) '(J) Get-HeadResetKeptNozzles: the drop test comes first, behind its function guard, in a try'
+    Check ($fnK -notmatch 'Send-|Submit-|Invoke-HeadPlc|Write-Journal|Start-Sleep') '(J) ... and it still sends nothing, submits nothing and writes no journal row'
+
+    $dd = Get-Case 'j_drop_held'
+    $dv = @(Get-ReqLines $dd 'VALVE_SET')
+    Check ($dd.ok -and ($dd.activePolicy -eq 1)) '(J) the world is armed under drop (the fake latched policy 1)'
+    Check (($dv.Count -eq 1) -and ($dv[0] -match 'mask=255 value=0$')) ('(J) drop: with cycle.json head_reset_keeps_held true and a run holding nozzles 1 and 3, the one VALVE_SET still covers all eight (' + (@($dv) -join ' | ') + ')')
+    Check ((Test-SameSet $dd.r.cleared @(1, 2, 3, 4, 5, 6, 7, 8)) -and ($dd.valveState -eq 0) -and [bool]$dd.r.valves_cleared) '(J) drop: the readback reads 0, so every nozzle is cleared'
+    Check ((Test-SameSet $dd.resolved @(1, 2, 3, 4, 5, 6, 7, 8)) -and (-not $dd.v1) -and (-not $dd.v3)) '(J) drop: the run is told for every nozzle (the held list is emptied) and the beliefs of valves 1 and 3 are false'
+    Check (([string]$dd.r.valve_policy -ceq 'drop') -and ($dd.msg -match 'closed the vacuum of nozzles 1, 2, 3, 4, 5, 6, 7, 8 \(drop policy: no nozzle is kept open\)')) '(J) drop: the result names the policy and the step text says that no nozzle was kept'
+    Check (-not ($dd.msg -match 'left OPEN')) '(J) drop: nothing is reported as left open'
+
+    $hh = Get-Case 'j_hold_held'
+    $hv = @(Get-ReqLines $hh 'VALVE_SET')
+    Check (($hv.Count -eq 1) -and ($hv[0] -match 'mask=250 value=0$')) ('(J) hold: with the same file and the same run, nozzles 1 and 3 are kept and the one VALVE_SET covers the other six (' + (@($hv) -join ' | ') + ')')
+    Check ((Test-SameSet $hh.r.cleared @(2, 4, 5, 6, 7, 8)) -and ($hh.valveState -eq 5) -and [bool]$hh.r.valves_cleared) '(J) hold: the other six are cleared and the fake''s valves 1 and 3 are still open'
+    Check ((Test-SameSet $hh.resolved @(2, 4, 5, 6, 7, 8)) -and $hh.v1 -and $hh.v3) '(J) hold: the run is told only for the cleared nozzles, and the beliefs of valves 1 and 3 stay true (the held list is kept)'
+    Check (([string]$hh.r.valve_policy -ceq 'hold') -and ($hh.msg -match 'closed the vacuum of nozzles 2, 4, 5, 6, 7, 8') -and ($hh.msg -notmatch 'drop policy')) '(J) hold: the result names hold and the step text is the one it always was'
+
+    $hd2 = Get-Case 'j_hold_default'
+    $hdv = @(Get-ReqLines $hd2 'VALVE_SET')
+    Check (($hdv.Count -eq 1) -and ($hdv[0] -match 'mask=255 value=0$') -and (Test-SameSet $hd2.r.cleared @(1, 2, 3, 4, 5, 6, 7, 8)) -and (Test-SameSet $hd2.resolved @(1, 2, 3, 4, 5, 6, 7, 8)) -and ($hd2.msg -notmatch 'drop policy')) '(J) hold, head_reset_keeps_held false (the default): every nozzle is cleared, as before'
+
+    $sd = Get-Case 'j_drop_stubkept'
+    $sdv = @(Get-ReqLines $sd 'VALVE_SET')
+    Check (($sdv.Count -eq 1) -and ($sdv[0] -match 'mask=255 value=0$') -and (Test-SameSet $sd.r.cleared @(1, 2, 3, 4, 5, 6, 7, 8))) '(J) drop: the sequence keeps no nozzle by its own rule, even when the kept function (replaced) names 1 and 3'
+    $sh = Get-Case 'j_hold_stubkept'
+    $shv = @(Get-ReqLines $sh 'VALVE_SET')
+    Check (($shv.Count -eq 1) -and ($shv[0] -match 'mask=250 value=0$') -and (Test-SameSet $sh.r.cleared @(2, 4, 5, 6, 7, 8))) '(J) hold: the same replaced function is honoured (the control for the case above)'
+
+    $dr = Get-Case 'j_drop_refused'
+    $hr = Get-Case 'j_hold_refused'
+    Check ($dr.ok -and (-not [bool]$dr.r.valves_cleared) -and (@($dr.r.cleared).Count -eq 0) -and (@($dr.resolved).Count -eq 0) -and $dr.v1 -and $dr.v3 -and ($dr.valveState -eq 5) -and ($dr.msg -match 'the valve write was not confirmed')) '(J) drop: a refused valve write clears no belief and tells the run nothing (the all-or-nothing rule, not loosened by the policy)'
+    Check ($hr.ok -and (-not [bool]$hr.r.valves_cleared) -and (@($hr.r.cleared).Count -eq 0) -and (@($hr.resolved).Count -eq 0) -and $hr.v1 -and $hr.v3 -and ($hr.valveState -eq 5)) '(J) hold: the same refusal gives the same result'
+
+    $kf = Get-Case 'j_kept_fn'
+    Check (($kf['plc-sim/hold'] -ceq '1,3') -and ($kf['plc-bench/hold'] -ceq '1,3')) '(J) Get-HeadResetKeptNozzles under hold names the nozzles a stopped run holds with their vacuum believed open (1 and 3), as it always did'
+    Check (($kf['plc-sim/drop'] -ceq '') -and ($kf['plc-bench/drop'] -ceq '')) '(J) ... and names none under drop, with head_reset_keeps_held true and the same run'
+    Check (($kf['vendor-udp/hold'] -ceq '1,3') -and ($kf['vendor-udp/drop'] -ceq '1,3')) '(J) ... and under vendor-udp it names them whatever policy name a script variable holds (the vendor head reset reads it unchanged)'
+    Check (($kf['plc-t13/drop'] -ceq '1,3') -and ($kf['refused/drop'] -ceq '1,3')) '(J) ... and under plc-t13 and a refused backend, which build no link, it is unchanged too'
+    Check (($kf['plc-sim/hold/file-false'] -ceq '') -and ($kf['plc-sim/drop/file-false'] -ceq '')) '(J) ... and with head_reset_keeps_held false it names none under either policy'
+
+    $so = Get-Case 'j_status'
+    Check (($so.hold.configured -ceq 'hold') -and ($so.hold.state -ceq 'readback') -and ($so.hold.read -eq 0) -and ($so.hold.read_name -ceq 'hold') -and ($so.hold.weak -eq $true)) '(J) Get-HeadPlcStatusBlock.valve_policy: hold armed and read back as 0 is a readback of hold, marked weak'
+    Check (($so.drop.configured -ceq 'drop') -and ($so.drop.state -ceq 'readback') -and ($so.drop.read -eq 1) -and ($so.drop.read_name -ceq 'drop') -and ($so.drop.weak -eq $false)) '(J) ... drop armed and read back as 1 is a readback of drop, not weak'
+    Check (($so.mismatch_hold.configured -ceq 'hold') -and ($so.mismatch_hold.state -ceq 'mismatch') -and ($so.mismatch_hold.read_name -ceq 'drop')) '(J) ... a PLC that reads drop under a configured hold is a mismatch'
+    Check (($so.mismatch_drop.configured -ceq 'drop') -and ($so.mismatch_drop.state -ceq 'mismatch') -and ($so.mismatch_drop.read_name -ceq 'hold')) '(J) ... a PLC that reads 0 under a configured drop is a mismatch'
+    Check (($so.stopped_state -cne 'ARMED') -and ($so.stopped.state -ceq 'unread') -and ($so.stopped.read -eq -1) -and ($so.stopped.weak -eq $false) -and ($so.stopped.configured -ceq 'hold')) ('(J) ... a PLC that is no longer ARMED (state ' + $so.stopped_state + ') is unread, whatever D118 holds')
+
+    $jr0 = New-HeadPlcInitBase
+    $jr0.declared = @(2)
+    foreach ($pn in @('hold', 'drop', '')) {
+        $jr0.valve_policy = $pn
+        $jrow = New-HeadPlcInitJournalRow $jr0
+        Check (($null -ne $jrow) -and ([string]$jrow.data.valve_policy -ceq $pn)) ('(J) New-HeadPlcInitJournalRow: data.valve_policy is ''' + $pn + ''' when the sequence ran under it')
+    }
+    Check ([string](New-HeadPlcInitBase).valve_policy -ceq '') '(J) a sequence that refused before the valve step names no policy (the base result is empty)'
+} catch {
+    'FAIL  (J) threw: ' + $_.Exception.Message + ' at line ' + [string]$_.InvocationInfo.ScriptLineNumber
+    $fails = $fails + 1
+}
+
 # ============ (I) mutants ============
 Test-MutantW 'window-not-closed' 'Invoke-HeadInitPlc' 'if (($null -ne $hl) -and [bool]$hl.resetWin) { try { Set-HeadPlcResetWindow $false } catch { } }' '$null = 0' @(
     @{ name = 'the-window-is-closed-after-a-success'; run = { $o = Get-Case 'all_homed'; -not $o.resetWin } }
@@ -930,6 +1121,36 @@ Test-MutantW 'tick-overrides-a-valid-count' 'Invoke-HeadInitPlc' 'if ([bool]$row
 )
 Test-MutantW 'raise-not-waited-for' 'Invoke-HeadInitPlc' '$w2 = Wait-HeadPlcInitMove ([long]$sub2.ticket) $gen ([long]$plan2.boundMs)' '$w2 = @{ how = ''ok''; state = ''DONE''; why = ''''; ticket = $null }' @(
     @{ name = 'the-valve-write-waits-for-the-raise'; run = { $o = Get-Case 'raise'; ($null -ne $o.moveEnd) -and ($null -ne $o.valveAt) -and ($o.valveAt -ge [double]$o.moveEnd) } }
+)
+
+# Step S14b: the checks of (J), each taken out in turn.
+Test-MutantW 'drop-keeps-by-the-sequence' 'Invoke-HeadInitPlc' '(-not $dropPolicy) -and ($null -ne (Get-Command Get-HeadResetKeptNozzles' '($true) -and ($null -ne (Get-Command Get-HeadResetKeptNozzles' @(
+    @{ name = 'drop-keeps-no-nozzle-by-the-sequences-own-rule'; run = { $o = Get-Case 'j_drop_stubkept'; $v = @(Get-ReqLines $o 'VALVE_SET'); ($v.Count -eq 1) -and ($v[0] -match 'mask=255 value=0$') } }
+)
+Test-MutantW 'drop-test-false' 'Invoke-HeadInitPlc' '$dropPolicy = ($res.valve_policy -ceq ''drop'')' '$dropPolicy = $false' @(
+    @{ name = 'drop-keeps-no-nozzle-by-the-sequences-own-rule'; run = { $o = Get-Case 'j_drop_stubkept'; $v = @(Get-ReqLines $o 'VALVE_SET'); ($v.Count -eq 1) -and ($v[0] -match 'mask=255 value=0$') } }
+    @{ name = 'the-step-text-says-drop-policy'; run = { $o = Get-Case 'j_drop_held'; $o.msg -match 'drop policy: no nozzle is kept open' } }
+)
+Test-MutantW 'policy-name-not-recorded' 'Invoke-HeadInitPlc' 'if ([bool]$vpol.ok) { $res.valve_policy = [string]$vpol.name }' '$null = 0' @(
+    @{ name = 'the-result-names-the-policy'; run = { $o = Get-Case 'j_drop_held'; ([string]$o.r.valve_policy -ceq 'drop') } }
+)
+Test-MutantW 'drop-text-always' 'Invoke-HeadInitPlc' '$(if ($dropPolicy) { '' (drop policy: no nozzle is kept open)'' } else { '''' })' '('' (drop policy: no nozzle is kept open)'')' @(
+    @{ name = 'hold-does-not-say-drop-policy'; run = { $o = Get-Case 'j_hold_held'; $o.msg -notmatch 'drop policy' } }
+)
+Test-MutantW 'kept-function-ignores-drop' 'Get-HeadResetKeptNozzles' 'if ($dropNow) { return @() }' '$null = 0' @(
+    @{ name = 'drop-names-no-nozzle'; run = { $o = Get-Case 'j_kept_fn'; ($o['plc-sim/drop'] -ceq '') -and ($o['plc-bench/drop'] -ceq '') } }
+)
+Test-MutantW 'kept-function-always-drop' 'Get-HeadResetKeptNozzles' '$dropNow = [bool](Test-HeadPlcValveDrop)' '$dropNow = $true' @(
+    @{ name = 'hold-and-vendor-name-the-held-nozzles'; run = { $o = Get-Case 'j_kept_fn'; ($o['plc-sim/hold'] -ceq '1,3') -and ($o['vendor-udp/drop'] -ceq '1,3') } }
+)
+Test-MutantW 'kept-function-guard-off' 'Get-HeadResetKeptNozzles' 'if ($null -ne ${function:Test-HeadPlcValveDrop}) {' 'if ($false) {' @(
+    @{ name = 'drop-names-no-nozzle'; run = { $o = Get-Case 'j_kept_fn'; ($o['plc-sim/drop'] -ceq '') } }
+)
+Test-MutantW 'journal-row-drops-the-policy' 'New-HeadPlcInitJournalRow' 'valve_policy = [string]$res.valve_policy }' 'valve_policy = '''' }' @(
+    @{ name = 'the-row-names-the-policy'; run = { $r = New-HeadPlcInitBase; $r.declared = @(2); $r.valve_policy = 'drop'; $w = New-HeadPlcInitJournalRow $r; ($null -ne $w) -and ([string]$w.data.valve_policy -ceq 'drop') } }
+)
+Test-MutantW 'status-block-without-the-policy' 'Get-HeadPlcStatusBlock' '$blk.valve_policy = Get-HeadPlcValvePolicyStatus $hl ([double](Get-MonoMs))' '$null = 0' @(
+    @{ name = 'the-block-reads-the-policy-back'; run = { $o = Get-Case 'j_status'; ($o.hold.state -ceq 'readback') -and ($o.drop.state -ceq 'readback') -and ($o.mismatch_hold.state -ceq 'mismatch') } }
 )
 
 # The temporary directory of the model world and the end of the run.

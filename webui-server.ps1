@@ -2409,6 +2409,14 @@ function Update-BoardLiveness($now = $null) {
 function Get-HeadResetKeptNozzles {
     $kept = @()
     try {
+        # Step S14b (docs/HEAD-BACKEND.md section 6.6, pending decision 1): under the head PLC's drop policy a Reset keeps no nozzle open, whatever head_reset_keeps_held says.
+        # Test-HeadPlcValveDrop is false under vendor-udp and under every other backend, so the vendor head reset reads this function exactly as before. Not a safety function;
+        # the residuals restated above hold (the E-stop is single-channel and needs a person, no EDM, no guard interlock, racking undetected, the vendor boards acknowledge nothing).
+        if ($null -ne ${function:Test-HeadPlcValveDrop}) {
+            $dropNow = $false
+            try { $dropNow = [bool](Test-HeadPlcValveDrop) } catch { $dropNow = $false }
+            if ($dropNow) { return @() }
+        }
         if ($null -eq (Get-Command Get-CycleFileState -ErrorAction SilentlyContinue)) { return @() }
         $cs = Get-CycleFileState
         if ($null -eq $cs -or [string]$cs.problem -ne "" -or $null -eq $cs.data) { return @() }

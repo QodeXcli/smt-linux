@@ -26,6 +26,10 @@
 #       step S11c: the text of step 1 (Get-HeadPlcArmPreconditions, which reads the policy) and of Invoke-HeadPlcArm must read the policy, then send ARM,
 #       then call the readback, and the parse tree must show the call to step 1 first, the ARM submit as a command, then the readback with a stop and
 #       valve_policy_mismatch after it. The pin is run on synthetic texts to show that it can fail.
+#       Step S14b (docs/SAFETY-RESIDUALS.md, 2026-11-04, step S14b) adds two pure functions to the same by-value checks and mutants: Test-HeadPlcValveDrop (true only under
+#       plc-sim and plc-bench with the resolved policy drop) and Get-HeadPlcValvePolicyStatus (the valve_policy object of /api/status.head_plc: readback, mismatch or unread,
+#       from the same check as step 9, with the weak flag for hold and a throw answered as unread). The weakness of the readback for hold (a 0 reads the same after a hold ARM,
+#       at the ladder default and when the config write never landed) is recorded and the check is not strengthened: the weak flag is the proof that the status says so.
 #
 # What it does NOT prove: that the arm sequence (Invoke-HeadPlcArm) is right (test_head_plc_arm.ps1 runs it on the fake sidecar); the Reset dialog; that a refusal is shown on the
 # page; the Persian texts of the new codes (step S13); that the suspect state of residual 10 is marked and cleared (test_head_plc_suspect.ps1 does that; step S11e
@@ -413,6 +417,62 @@ function Test-ValveBehaviour {
         $r = Test-HeadPlcValvePolicyReadback (New-VpLink 'ARMED' 0 0.0 1000.0) $pn 1000.0
         ExpectV ((-not $r.ok) -and $r.code -ceq 'valve_policy_mismatch' -and ([string]$r.why).Contains('no valid configured policy')) ('readback: the configured name ''' + $pn + ''' is not a policy, so even a valve_policy of 0 is not accepted')
     }
+
+    # Step S14b: Test-HeadPlcValveDrop. True only when a link-building PLC backend is selected and the resolved policy is the string drop.
+    foreach ($dc in @(@('plc-sim', 'drop', $true), @('plc-bench', 'drop', $true), @('plc-sim', 'hold', $false), @('plc-bench', 'hold', $false), @('plc-sim', '', $false), @('plc-sim', 'DROP', $false),
+            @('vendor-udp', 'drop', $false), @('', 'drop', $false), @('refused', 'drop', $false), @('plc-t13', 'drop', $false), @('plc-machine', 'drop', $false))) {
+        Set-VpCase ([string]$dc[0]) ([string]$dc[1])
+        ExpectV (([bool](Test-HeadPlcValveDrop)) -eq [bool]$dc[2]) ('drop test: backend ''' + [string]$dc[0] + ''' with the kept name ''' + [string]$dc[1] + ''' is ' + [string]$dc[2])
+    }
+
+    # Step S14b: Get-HeadPlcValvePolicyStatus, the valve_policy object of the status block. It uses the same check as step 9, so the cases mirror the readback's.
+    Set-VpCase 'plc-sim' 'hold'
+    $s = Get-HeadPlcValvePolicyStatus (New-VpLink 'ARMED' 0 0.0 1000.0) 1000.0
+    ExpectV (($s.configured -ceq 'hold') -and ($s.state -ceq 'readback') -and ($s.read -eq 0) -and ($s.read_name -ceq 'hold') -and ($s.weak -eq $true) -and ([string]$s.why -ceq '')) 'status: hold configured, ARMED, fresh, a 0 read: readback of hold, marked weak, no reason'
+    Set-VpCase 'plc-bench' 'drop'
+    $s = Get-HeadPlcValvePolicyStatus (New-VpLink 'ARMED' 1 0.0 1000.0) 1000.0
+    ExpectV (($s.configured -ceq 'drop') -and ($s.state -ceq 'readback') -and ($s.read -eq 1) -and ($s.read_name -ceq 'drop') -and ($s.weak -eq $false)) 'status: drop configured, ARMED, fresh, a 1 read: readback of drop, not marked weak'
+    Set-VpCase 'plc-sim' 'hold'
+    $s = Get-HeadPlcValvePolicyStatus (New-VpLink 'ARMED' 1 0.0 1000.0) 1000.0
+    ExpectV (($s.configured -ceq 'hold') -and ($s.state -ceq 'mismatch') -and ($s.read -eq 1) -and ($s.read_name -ceq 'drop') -and ($s.weak -eq $false) -and ([string]$s.why).Contains('reads 1')) 'status: hold configured and the PLC reads drop: mismatch, naming drop and the value'
+    Set-VpCase 'plc-sim' 'drop'
+    $s = Get-HeadPlcValvePolicyStatus (New-VpLink 'ARMED' 0 0.0 1000.0) 1000.0
+    ExpectV (($s.configured -ceq 'drop') -and ($s.state -ceq 'mismatch') -and ($s.read -eq 0) -and ($s.read_name -ceq 'hold') -and ([string]$s.why).Contains('reads 0')) 'status: drop configured and the PLC reads 0: mismatch, naming hold'
+    $s = Get-HeadPlcValvePolicyStatus (New-VpLink 'ARMED' 7 0.0 1000.0) 1000.0
+    ExpectV (($s.state -ceq 'mismatch') -and ($s.read -eq 7) -and ($s.read_name -ceq '')) 'status: a value that is no policy (7) is a mismatch with no name'
+    Set-VpCase 'plc-sim' 'hold'
+    foreach ($sn in @('IDLE', 'STOP_LATCHED', 'WDOG_TRIPPED', '')) {
+        $s = Get-HeadPlcValvePolicyStatus (New-VpLink $sn 0 0.0 1000.0) 1000.0
+        ExpectV (($s.configured -ceq 'hold') -and ($s.state -ceq 'unread') -and ($s.read -eq -1) -and ($s.read_name -ceq '') -and ($s.weak -eq $false) -and ([string]$s.why).Contains('not ARMED')) ('status: state ''' + $sn + ''' is not ARMED, so a 0 is unread (it is the ladder''s default), with no value and no weak flag')
+    }
+    $s = Get-HeadPlcValvePolicyStatus (New-VpLink 'ARMED' 0 0.0 1000.0) 1400.0
+    ExpectV (($s.state -ceq 'unread') -and ($s.read -eq -1) -and ([string]$s.why).Contains('stale')) 'status: a stale ST line is unread'
+    $s = Get-HeadPlcValvePolicyStatus (New-VpLink 'ARMED' $null 0.0 1000.0) 1000.0
+    ExpectV (($s.state -ceq 'unread') -and ($s.read -eq -1) -and ([string]$s.why).Contains('no readable valve_policy field')) 'status: an ARMED status with no valve_policy field is unread'
+    $s = Get-HeadPlcValvePolicyStatus $null 0.0
+    ExpectV (($s.configured -ceq 'hold') -and ($s.state -ceq 'unread') -and ($s.read -eq -1) -and ([string]$s.why).Contains('no status line has been read')) 'status: no link at all is unread, with the configured policy still named'
+    $s = Get-HeadPlcValvePolicyStatus (New-HeadLinkState) 1000.0
+    ExpectV (($s.state -ceq 'unread') -and ([string]$s.why).Contains('no status line has been read')) 'status: a link that has read no ST is unread'
+    $s = Get-HeadPlcValvePolicyStatus (New-VpLink 'ARMED' 99999999999 0.0 1000.0) 1000.0
+    ExpectV (($s.state -ceq 'mismatch') -and ($s.read -eq 99999999999) -and ($s.read_name -ceq '') -and ($s.weak -eq $false)) 'status: a valve_policy larger than a 32-bit integer is a mismatch with that value, and nothing throws'
+    $bigOk = $false
+    try {
+        $r = Test-HeadPlcValvePolicyReadback (New-VpLink 'ARMED' 99999999999 0.0 1000.0) 'hold' 1000.0
+        $bigOk = ((-not $r.ok) -and $r.code -ceq 'valve_policy_mismatch' -and $r.read -eq 99999999999)
+    } catch { $bigOk = $false }
+    ExpectV $bigOk 'readback: a valve_policy larger than a 32-bit integer is a mismatch and does not throw (it threw out of step 9 of the arm before step S14b)'
+    $brokenLink = New-HeadLinkState
+    $brokenLink.st = @{ fields = @{ state = 'ARMED'; valve_policy = '0' }; ageMs = 'not a number'; recvMs = 0.0 }
+    $s = Get-HeadPlcValvePolicyStatus $brokenLink 1000.0
+    ExpectV (($s.state -ceq 'unread') -and ($s.read -eq -1) -and ($s.read_name -ceq '') -and ($s.weak -eq $false) -and ([string]$s.why).Contains('could not be built')) 'status: a link whose status age is not a number makes the check throw, and the status says unread'
+    foreach ($nb in @('vendor-udp', '', 'refused', 'plc-t13')) {
+        Set-VpCase $nb 'hold'
+        $s = Get-HeadPlcValvePolicyStatus (New-VpLink 'ARMED' 0 0.0 1000.0) 1000.0
+        ExpectV (($s.configured -ceq '') -and ($s.state -ceq 'unread') -and ($s.read -eq -1) -and ($s.weak -eq $false) -and ([string]$s.why).Contains('no vacuum-on-stop policy is in force')) ('status: backend ''' + $nb + ''' has no configured policy, so the status is unread however the ST reads')
+    }
+    Set-VpCase 'plc-sim' ''
+    $s = Get-HeadPlcValvePolicyStatus (New-VpLink 'ARMED' 0 0.0 1000.0) 1000.0
+    ExpectV (($s.configured -ceq '') -and ($s.state -ceq 'unread') -and ([string]$s.why).Contains('no vacuum-on-stop policy was resolved')) 'status: no policy resolved is unread'
 }
 try {
     $script:vverbose = $true
@@ -440,6 +500,20 @@ try {
     else { 'FAIL  (D) ' + ($vpBad -join '; '); $fails = $fails + 1 }
 } catch { 'FAIL  (D) the static check of the policy functions threw: ' + $_.Exception.Message; $fails = $fails + 1 }
 
+# Step S14b: the two functions it adds send nothing, write nothing and read no clock either (Get-HeadPlcValvePolicyStatus is handed the time).
+try {
+    $vpBad2 = @()
+    foreach ($vn in @('Test-HeadPlcValveDrop', 'Get-HeadPlcValvePolicyStatus')) {
+        $vt = Get-FnTextAny $vn
+        if ($vt.Length -lt 50) { $vpBad2 += ($vn + ' text not found') }
+        foreach ($forbidden in @('Send-Head', 'Submit-Head', 'Start-Sleep', 'Get-MonoMs', 'Get-Date', '[DateTime]', 'Socket', 'WriteAllText', 'Set-Content', 'Out-File', 'Invoke-HeadPlcStopFire', 'Write-Journal')) {
+            if ($vt.Contains($forbidden)) { $vpBad2 += ($vn + ' contains ' + $forbidden) }
+        }
+    }
+    if ($vpBad2.Count -eq 0) { '  ok    (D) Test-HeadPlcValveDrop and Get-HeadPlcValvePolicyStatus send nothing, write nothing and read no clock' }
+    else { 'FAIL  (D) ' + ($vpBad2 -join '; '); $fails = $fails + 1 }
+} catch { 'FAIL  (D) the static check of the S14b functions threw: ' + $_.Exception.Message; $fails = $fails + 1 }
+
 # The mutants: each check taken out of the function text in turn must fail the by-value checks.
 $vMutants = @(
     @{ id = 'V1'; fn = 'Test-HeadPlcValvePolicyReadback'; from = 'if ($state -cne ''ARMED'') {'; to = 'if ($false) {'; what = 'the ARMED test of the readback (D118 is the default before an ARM)' },
@@ -452,7 +526,20 @@ $vMutants = @(
     @{ id = 'V8'; fn = 'Test-HeadPlcValvePolicyReadback'; from = 'if (($policyName -cne ''hold'') -and ($policyName -cne ''drop'')) {'; to = 'if ($false) {'; what = 'the check that the configured name is a policy' },
     @{ id = 'V9'; fn = 'Get-HeadPlcResolvedValvePolicy'; from = 'if (($kind -cne ''plc-sim'') -and ($kind -cne ''plc-bench'')) {'; to = 'if ($false) {'; what = 'the backend test of the accessor (a latched refused still gives a word)' },
     @{ id = 'V10'; fn = 'Get-HeadPlcResolvedValvePolicy'; from = 'if (($name -cne ''hold'') -and ($name -cne ''drop'')) {'; to = 'if ($false) {'; what = 'the name test of the accessor' },
-    @{ id = 'V11'; fn = 'Get-HeadPlcResolvedValvePolicy'; from = 'code = [int]$script:HeadPlcValvePolicyCodes[$name]; why = '''' }'; to = 'code = 1 - [int]$script:HeadPlcValvePolicyCodes[$name]; why = '''' }'; what = 'the CFG word of the accessor (hold and drop swapped)' }
+    @{ id = 'V11'; fn = 'Get-HeadPlcResolvedValvePolicy'; from = 'code = [int]$script:HeadPlcValvePolicyCodes[$name]; why = '''' }'; to = 'code = 1 - [int]$script:HeadPlcValvePolicyCodes[$name]; why = '''' }'; what = 'the CFG word of the accessor (hold and drop swapped)' },
+    @{ id = 'V12'; fn = 'Test-HeadPlcValveDrop'; from = 'return ([string]$vp.name -ceq ''drop'')'; to = 'return $true'; what = 'the name test of the drop check (hold would count as drop)' },
+    @{ id = 'V13'; fn = 'Get-HeadPlcValvePolicyStatus'; from = 'if ([bool]$rb.ok) {'; to = 'if ($true) {'; what = 'the ok test of the status (every answer would be a readback)' },
+    @{ id = 'V14'; fn = 'Get-HeadPlcValvePolicyStatus'; from = '$out.weak = ([string]$vp.name -ceq ''hold'')'; to = '$out.weak = $false'; what = 'the weak flag of a hold readback (the recorded weakness)' },
+    @{ id = 'V15'; fn = 'Get-HeadPlcValvePolicyStatus'; from = 'if ($rd -ge 0) { $out.state = ''mismatch'' }'; to = '$null = 0'; what = 'the mismatch state (a disagreement would read as unread)' },
+    @{ id = 'V16'; fn = 'Get-HeadPlcValvePolicyStatus'; from = 'if ($rd -eq 1) { $out.read_name = ''drop'' }'; to = '$null = 0'; what = 'the name of a 1 read' },
+    @{ id = 'V17'; fn = 'Get-HeadPlcValvePolicyStatus'; from = 'if ($rd -eq 0) { $out.read_name = ''hold'' }'; to = '$null = 0'; what = 'the name of a 0 read' },
+    @{ id = 'V18'; fn = 'Get-HeadPlcValvePolicyStatus'; from = 'if (-not [bool]$vp.ok) { $out.why = [string]$vp.why; return $out }'; to = '$null = 0'; what = 'the answer for no configured policy (its reason)' },
+    @{ id = 'V20'; fn = 'Test-HeadPlcValvePolicyReadback'; from = 'read = [long]$read }
+    }
+    return @{ ok = $true'; to = 'read = [int]$read }
+    }
+    return @{ ok = $true'; what = 'the 32-bit cast of the value read (a value above 2^31 throws out of step 9)' },
+    @{ id = 'V19'; fn = 'Get-HeadPlcValvePolicyStatus'; from = '$out.configured = [string]$vp.name'; to = '$out.configured = ''hold'''; what = 'the configured name of the status (drop would read as hold)' }
 )
 $vKilled = 0
 $vTotal = 0

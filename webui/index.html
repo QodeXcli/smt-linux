@@ -918,6 +918,10 @@
       <!-- The head backend chip (docs/HEAD-BACKEND.md section 1.6, step S3b): the backend name the server's resolver chose at its start, from
            /api/status.head_backend.backend. Plain labels: the name and nothing more. It is a label, not a safety indication. -->
       <div class="badge" id="badgeHeadBackend"><b>Head:</b> <span id="headBackendText">unknown</span></div>
+      <!-- The vacuum-on-stop line (docs/HEAD-BACKEND.md section 6.6, step S14b), shown under a head PLC backend only: the policy this host configured and whether the PLC's
+           ACTIVE_VALVE_POLICY read back as it, from /api/status.head_plc.valve_policy. It is the PLC's word about a configuration word, not the state of a valve, a held part,
+           the air or the vacuum, and it is a label, not a safety indication. The sentences that say so are in the badge's title (hover text) and in the Reset dialog. -->
+      <div class="badge" id="badgeHeadValvePolicy" style="display:none"><span id="headValvePolicyText"></span></div>
       <div class="badge"><span class="dot" id="dotGantry"></span><b>فیدر:</b> :1000</div>
       <!-- The journal (journal plan step 9): today's stops as the record has them, and a chip
            that shows only when the record itself has a problem. Both are a RECORD, not a safety
@@ -2969,9 +2973,11 @@ function headPlcResetModel(s) {
   const plc = backend === 'plc-sim' || backend === 'plc-bench';
   const blk = (s && s.head_plc && typeof s.head_plc === 'object') ? s.head_plc : null;
   const m = { plc, backend, shown: !!(plc && blk), armedNow: !!(s && s.armed && s.gantry_enabled), state: '', boot: -1, bootAck: -1, restart: null, unresolved: null, fault: null,
-    homed: [], raise: [], ask: [], suspect: [], other: [], parked: [], r8Declared: false, assisted: { offered: false, margin: null } };
+    homed: [], raise: [], ask: [], suspect: [], other: [], parked: [], r8Declared: false, assisted: { offered: false, margin: null }, valvePolicy: null };
   if (!m.shown) return m;
   m.state = typeof blk.state === 'string' ? blk.state : '';
+  // Step S14b: the server's valve_policy object, handed to headPlcValvePolicyLine; a value that is not an object is no line.
+  m.valvePolicy = (blk.valve_policy && typeof blk.valve_policy === 'object') ? blk.valve_policy : null;
   m.boot = Number.isInteger(blk.boot) ? blk.boot : -1;
   m.bootAck = Number.isInteger(blk.boot_ack) ? blk.boot_ack : -1;
   if (blk.restart === true && m.boot >= 0) m.restart = { boot: m.boot, ack: m.bootAck };
@@ -3042,6 +3048,12 @@ function headPlcResetBuild(m, doc, armLine) {
     line(D.notShown, 'margin:6px 0;color:#ff7b72');
   } else {
     line(headPlcResetFill(D.state, { state: m.state || '؟', boot: m.boot >= 0 ? faNum(m.boot) : '؟' }));
+    // Step S14b: the vacuum-on-stop line and its sentences, from the same function as the header badge. Absent where that function is not defined (the dialog's page test).
+    const vpl = (typeof headPlcValvePolicyLine === 'function') ? headPlcValvePolicyLine(m.valvePolicy) : null;
+    if (vpl) {
+      line(vpl.text, vpl.level === 'warn' ? 'margin:6px 0;color:#ff7b72' : 'margin:6px 0');
+      for (const n of vpl.notes) line(n, 'margin:2px 0;color:#f0c674');
+    }
     if (m.restart) { line(headPlcResetFill(D.restart, { boot: faNum(m.restart.boot), ack: m.restart.ack >= 0 ? faNum(m.restart.ack) : '؟' }), 'margin:6px 0;color:#ff7b72'); tick('restart', D.restartTick); }
     if (m.unresolved) {
       if (m.unresolved.unknown) line(D.unresolvedUnknown, 'margin:6px 0;color:#ff7b72');
@@ -11423,6 +11435,80 @@ async function zTimingMeasureRun() {
   if (st) st.textContent = (data && !data.error) ? 'اندازه‌گیری تمام شد.' : '';
 }
 
+// ---- Step S14b (docs/HEAD-BACKEND.md section 6.6; docs/SAFETY-RESIDUALS.md, 2026-11-04, step S14b): the vacuum-on-stop line under a head PLC -------------
+//
+// Under plc-sim and plc-bench the server's /api/status.head_plc.valve_policy says which policy this host configured for a stop (hold or drop), and whether the PLC's
+// ACTIVE_VALVE_POLICY (D118) read back as it after the ARM that latched it. This is the page's line for that, one pure function over that object, shown as a header
+// badge and as a line of the Reset dialog. Four variants: HOLD (PLC readback), DROP (PLC readback), the configured policy "configured, not read back", and a mismatch
+// that names both. The page does not recompute the check: it trusts only a `readback` state whose own words agree (read_name equal to configured), and any other
+// object is an unread line, so the page never says HOLD or DROP (PLC readback) on a status that does not support it.
+//
+// WARNING: this is the PLC's word about a configuration word. It is not the state of a valve, of a held part, of the air or of the vacuum (VALVE_STATE is a readback
+// of an output image, not of coil voltage), and for HOLD a readback of 0 is also the ladder's default and what an unwritten config leaves, so the line cannot prove
+// HOLD. It is a label, not a safety indication: it stops nothing and prevents nothing. The standing residuals are unchanged: the E-stop is single-channel and needs a
+// person; there is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected;
+// the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven. drop is refused unless gate G3 is recorded, so it cannot appear on this machine.
+//
+// PENDING THE OWNER'S NATIVE REVIEW: no native speaker has read any Persian text below. Built with textContent only.
+const HEAD_PLC_VALVE_POLICY_FA = {
+  label: 'وکیوم هنگام توقف',
+  hold: 'نگه‌داشتن (HOLD)',
+  drop: 'رها کردن (DROP)',
+  fromPlc: 'بازخوانی PLC',
+  notRead: 'تنظیم‌شده، بازخوانی نشده',
+  unknown: '؟',
+  mismatch: 'ناهمخوان: تنظیم‌شده {cfg}، ولی PLC {read} را گزارش می‌دهد',
+  readNumber: 'عدد {n}',
+  caveat: 'این فقط گفتهٔ PLC دربارهٔ یک کلمهٔ پیکربندی است؛ وضعیت شیر، هوا، وکیوم یا قطعهٔ روی نازل را نشان نمی‌دهد.',
+  weakHold: 'عدد ۰ همان مقدار پیش‌فرض برنامهٔ PLC هم هست و وقتی نوشتن پیکربندی انجام نشده باشد هم همین خوانده می‌شود؛ پس HOLD را ثابت نمی‌کند.',
+  dropNote: 'با DROP پس از توقف شیرها خاموش می‌شوند و قطعه‌ها همان‌جا که هد ایستاده می‌افتند؛ ریست فقط وقتی باور «قطعه نگه داشته شده» را پاک می‌کند که خوانش VALVE_STATE صفر باشد.',
+  unreadNote: 'سیاست تنظیم‌شده وقتی اثر می‌کند که ARM آن را در PLC قفل کند؛ تا آن وقت PLC پیش‌فرض خودش را به کار می‌برد (در برنامهٔ فعلی HOLD).',
+  mismatchNote: 'PLC با تنظیم جور نیست و مسلح‌سازی باید رد شود. به این خط و به نگه‌داشته‌شدن قطعه‌ها اعتماد نکنید.',
+};
+// The line for one valve_policy object: { key, text, notes, level } or null when vp is not an object. key is readback_hold, readback_drop, mismatch or unread. Pure.
+function headPlcValvePolicyLine(vp) {
+  const D = HEAD_PLC_VALVE_POLICY_FA;
+  if (!vp || typeof vp !== 'object') return null;
+  const cfg = (vp.configured === 'hold' || vp.configured === 'drop') ? vp.configured : '';
+  const readName = (vp.read_name === 'hold' || vp.read_name === 'drop') ? vp.read_name : '';
+  const read = Number.isInteger(vp.read) ? vp.read : -1;
+  // The number 0 is hold and 1 is drop (D118). An object whose number and name disagree contradicts itself, and is shown as not read, never as a readback.
+  const impliedName = read === 0 ? 'hold' : (read === 1 ? 'drop' : '');
+  const consistent = read < 0 || readName === impliedName;
+  const head = D.label + ': ';
+  if (vp.state === 'readback' && cfg && readName === cfg && consistent) {
+    const notes = [D.caveat];
+    // A hold readback is the weak check whatever the server's weak flag says: a 0 is also the ladder's default and what an unwritten config leaves.
+    if (cfg === 'hold') notes.push(D.weakHold); else notes.push(D.dropNote);
+    return { key: 'readback_' + cfg, text: head + D[cfg] + ' (' + D.fromPlc + ')', notes, level: 'info' };
+  }
+  if ((vp.state === 'mismatch' || vp.state === 'readback') && cfg && read >= 0 && consistent) {
+    const what = readName ? D[readName] : D.readNumber.split('{n}').join(faNum(read));
+    const text = head + D.mismatch.split('{cfg}').join(D[cfg]).split('{read}').join(what);
+    return { key: 'mismatch', text, notes: [D.mismatchNote, D.caveat], level: 'warn' };
+  }
+  return { key: 'unread', text: head + (cfg ? D[cfg] : D.unknown) + ' (' + D.notRead + ')', notes: [D.unreadNote, D.caveat], level: 'info' };
+}
+// The header badge: shown under a head PLC backend (plc-sim or plc-bench), hidden otherwise. Its text is the line; its title holds the sentences. A status with a PLC
+// backend and no head_plc block is an unread line. Writes with textContent only; never throws into updateUI.
+function renderHeadValvePolicyBadge(s) {
+  const box = document.getElementById('badgeHeadValvePolicy');
+  const el = document.getElementById('headValvePolicyText');
+  if (!box || !el) return;
+  const hb = s && s.head_backend;
+  const backend = (hb && typeof hb.backend === 'string') ? hb.backend : '';
+  const plc = backend === 'plc-sim' || backend === 'plc-bench';
+  if (!plc) { box.style.display = 'none'; el.textContent = ''; box.title = ''; return; }
+  const blk = (s && s.head_plc && typeof s.head_plc === 'object') ? s.head_plc : null;
+  const line = headPlcValvePolicyLine((blk && blk.valve_policy && typeof blk.valve_policy === 'object') ? blk.valve_policy : { state: 'unread' });
+  if (!line) { box.style.display = 'none'; el.textContent = ''; box.title = ''; return; }
+  el.textContent = line.text;
+  box.title = line.notes.join('\n');
+  box.style.color = line.level === 'warn' ? 'var(--warn)' : '';
+  box.style.display = '';
+}
+// ---- end of Step S14b ----------------------------------------------------------------------------------------------------------------------------------
+
 // The head backend chip (docs/HEAD-BACKEND.md section 1.6, step S3b). It shows the backend name from /api/status.head_backend and nothing
 // more: no reason, window or colour. It is a label. A 'refused' chip does not stop, prevent or enable anything on this page.
 function renderHeadBackendChip(s) {
@@ -11436,6 +11522,7 @@ function renderHeadBackendChip(s) {
 function updateUI(s) {
   try {
     renderHeadBackendChip(s);
+    try { renderHeadValvePolicyBadge(s); } catch (e) {}
     const hb = document.getElementById('homeBlockers');
     if (hb) {
       const why = (s && s.homing_blockers) || [];

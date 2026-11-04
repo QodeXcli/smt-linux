@@ -236,7 +236,11 @@ try {
         # stop-path functions Test-GantryHealth and Sync-Hardware-State call in six places, each before the call that enters the safe state, behind the backend test and
         # its ${function:} guard in a try, with no I/O; Take-HeadPlcSuspectRows, which Apply-HeadPlcSuspectRows (the writer of the head.z_suspect rows) calls; and
         # Get-HeadPlcSuspectText, which Get-NozzleWorkGate calls to name the cause in its refusal of a suspect nozzle. Under vendor-udp none of them is called.
-        'Get-HeadPlcSuspectText', 'Note-HeadPlcEStopEvent', 'Take-HeadPlcSuspectRows'
+        'Get-HeadPlcSuspectText', 'Note-HeadPlcEStopEvent', 'Take-HeadPlcSuspectRows',
+        # Step S14b adds one call (docs/HEAD-BACKEND.md section 6.6; docs/SAFETY-RESIDUALS.md, step S14b): Test-HeadPlcValveDrop, which Get-HeadResetKeptNozzles calls
+        # as its first statement so that a Reset under the drop policy keeps no nozzle open. It sits behind its ${function:} guard in a try, reads script variables only
+        # and is false under vendor-udp, so the vendor head reset reads Get-HeadResetKeptNozzles exactly as before.
+        'Test-HeadPlcValveDrop'
         # Step S9c adds no headplc call from webui-server.ps1: Update-HeadPlcDone takes the link as a third argument (the same function), and
         # Apply-HeadPlcTicketRows is defined in webui-server.ps1, not in headplc.ps1, so it is not listed here (section (7) checks it).
     )

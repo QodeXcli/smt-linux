@@ -3528,9 +3528,58 @@ function Test-HeadPlcValvePolicyReadback($hl, [string]$policyName, [double]$nowM
         return @{ ok = $false; code = $code; why = 'the status line carries no readable valve_policy field'; read = -1 }
     }
     if ($read -ne [long]$want) {
-        return @{ ok = $false; code = $code; why = 'ACTIVE_VALVE_POLICY reads ' + [string]$read + ' but plc.valve_policy_on_stop is ' + $policyName + ' (' + [string]$want + ')'; read = [int]$read }
+        return @{ ok = $false; code = $code; why = 'ACTIVE_VALVE_POLICY reads ' + [string]$read + ' but plc.valve_policy_on_stop is ' + $policyName + ' (' + [string]$want + ')'; read = [long]$read }
     }
-    return @{ ok = $true; code = ''; why = ''; read = [int]$read }
+    return @{ ok = $true; code = ''; why = ''; read = [long]$read }
+}
+
+# Step S14b (docs/HEAD-BACKEND.md section 6.6, docs/SAFETY-RESIDUALS.md 2026-11-04 step S14b), pending decision 1 of section 12 (hold or drop) and decision 12
+# (drop waits for gates.G3 to be the string pass, so drop cannot be resolved on this machine while the committed gate says open): whether the vacuum-on-stop
+# policy this host configured is drop. True only under plc-sim and plc-bench with a resolved policy named drop. It reads script variables only, sends nothing and
+# reads no clock. It answers the CONFIGURED policy, the one step 9 of Invoke-HeadPlcArm read back after the ARM that latched it; it is not a reading of the PLC.
+# WARNING: not a safety function. A readback of ACTIVE_VALVE_POLICY is the PLC's word about a configuration word, a 0 reads the same after a hold ARM, at the ladder
+# default and when the config write never landed, and VALVE_STATE is an output image, not coil voltage, air or vacuum. The standing residuals of
+# docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; there is no
+# external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards
+# acknowledge nothing; residual 8 (a stop accepted by two of three controllers) is open.
+function Test-HeadPlcValveDrop {
+    $vp = Get-HeadPlcResolvedValvePolicy
+    if (-not [bool]$vp.ok) { return $false }
+    return ([string]$vp.name -ceq 'drop')
+}
+
+# /api/status.head_plc.valve_policy (section 8.1, step S14b): { configured; state; read; read_name; weak; why }. configured is hold, drop or empty (no resolved policy).
+# state is readback when the SAME check as step 9 (Test-HeadPlcValvePolicyReadback) is ok, mismatch when it is not ok because a fresh ARMED status carries a number
+# other than the configured code, and unread otherwise (no status, a stale one, one that is not ARMED, no readable field, or no configured policy). read is the
+# number read, or -1; read_name is hold for 0, drop for 1, else empty. weak is true for hold with state readback, because a 0 is also the ladder's default and what
+# an unwritten config leaves: that weakness is recorded, not removed. Sends nothing; a throw yields unread. WARNING: a report of the PLC's word about a configuration
+# word, not the state of a valve, a held part, the air or the vacuum, and not a safety indication. The residuals listed above Test-HeadPlcValveDrop hold.
+function Get-HeadPlcValvePolicyStatus($hl, [double]$nowMs) {
+    $out = @{ configured = ''; state = 'unread'; read = -1; read_name = ''; weak = $false; why = '' }
+    try {
+        $vp = Get-HeadPlcResolvedValvePolicy
+        if (-not [bool]$vp.ok) { $out.why = [string]$vp.why; return $out }
+        $out.configured = [string]$vp.name
+        $rb = Test-HeadPlcValvePolicyReadback $hl ([string]$vp.name) $nowMs
+        $rd = [long]$rb.read
+        $out.read = $rd
+        if ($rd -eq 0) { $out.read_name = 'hold' }
+        if ($rd -eq 1) { $out.read_name = 'drop' }
+        if ([bool]$rb.ok) {
+            $out.state = 'readback'
+            $out.weak = ([string]$vp.name -ceq 'hold')
+        } else {
+            $out.why = [string]$rb.why
+            if ($rd -ge 0) { $out.state = 'mismatch' }
+        }
+    } catch {
+        $out.state = 'unread'
+        $out.read = -1
+        $out.read_name = ''
+        $out.weak = $false
+        $out.why = 'the valve policy readback could not be built: ' + $_.Exception.Message
+    }
+    return $out
 }
 
 # ------------------------------------------------------------ the arm sequence (step S11c, docs/HEAD-BACKEND.md section 4.2)
@@ -4921,7 +4970,7 @@ function Get-HeadPlcAssistedRaisePlan($state, $tickets, $plcCfg, $declared, [dou
 function New-HeadPlcInitBase {
     return @{ ok = $false; code = ''; msg = ''; stopped = $false; plc = $true; source = 'z-home'
         homed = @(); missing = @(); undeclared = @(); raised = @(); assisted = @(); declared = @(); asked = @(); by_count = @(); suspect_cleared = @(); set_count_refused = ''; journal = $null; boot = [long]-1; eff = 8
-        r8_look = $false; r8_declared = $false; timed_out = $false; valves_cleared = $true; cleared = @(); steps = @(); reasons = @{}
+        r8_look = $false; r8_declared = $false; timed_out = $false; valves_cleared = $true; cleared = @(); valve_policy = ''; steps = @(); reasons = @{}
         reset_done = $false; reset_token = ''; heard = @(); heard_extra = 0; since_seq = [long]0 }
 }
 
@@ -5212,8 +5261,15 @@ function Invoke-HeadInitPlc($call = $null) {
         $res.boot = Get-HeadPlcNumField $f4 'boot'
 
         # Step 5: the valves. One masked VALVE_SET that clears every effective nozzle's bit except the kept nozzles; the belief follows the VALVE_STATE readback.
+        # Step S14b (section 6.6, pending decision 1): under the drop policy no nozzle is kept, whatever cycle.json head_reset_keeps_held says, and the belief and the
+        # run's held list clear only on the readback, exactly as below. Under hold nothing differs. The policy is the configured one (step 9 of the arm read it back).
+        # WARNING: not a safety function; the readback is an output image, and a part counted let go is a belief of this host, not an observation of the part.
+        $vpol = Get-HeadPlcResolvedValvePolicy
+        $res.valve_policy = ''
+        if ([bool]$vpol.ok) { $res.valve_policy = [string]$vpol.name }
+        $dropPolicy = ($res.valve_policy -ceq 'drop')
         $kept = @()
-        if ($null -ne (Get-Command Get-HeadResetKeptNozzles -ErrorAction SilentlyContinue)) { try { $kept = @(Get-HeadResetKeptNozzles) } catch { $kept = @() } }
+        if ((-not $dropPolicy) -and ($null -ne (Get-Command Get-HeadResetKeptNozzles -ErrorAction SilentlyContinue))) { try { $kept = @(Get-HeadResetKeptNozzles) } catch { $kept = @() } }
         $clearMask = [long]0
         $clearNozzles = @()
         for ($n = 1; $n -le [Math]::Min($eff, 8); $n++) {
@@ -5249,7 +5305,7 @@ function Invoke-HeadInitPlc($call = $null) {
                     if ($h5b -ceq 'link') { return (Complete-HeadPlcInitRefusal $res 'head_plc_link_down' 'the head PLC link was lost while reading the valve state' $null $eff) }
                     if ($h5b -ceq 'ok') {
                         $res.cleared = @($clearNozzles)
-                        $res.steps += ('closed the vacuum of ' + (Get-HeadPlcNozzleListText $clearNozzles))
+                        $res.steps += ('closed the vacuum of ' + (Get-HeadPlcNozzleListText $clearNozzles) + $(if ($dropPolicy) { ' (drop policy: no nozzle is kept open)' } else { '' }))
                         foreach ($n in $clearNozzles) {
                             if (($null -ne $machineState) -and ($null -ne $machineState.valves)) { $machineState.valves["v_$n"] = $false }
                             if ($null -ne (Get-Command Resolve-RunAfterHeadReset -ErrorAction SilentlyContinue)) { try { [void](Resolve-RunAfterHeadReset $n) } catch { } }
@@ -5350,7 +5406,7 @@ function New-HeadPlcInitJournalRow($res) {
     $text = 'Head PLC reset: ' + ($clauses -join ', ') + '.'
     $data = @{ via = [string]$res.source; declared = @($res.declared); asked = @($res.asked); raised = @($res.raised); assisted = @($res.assisted); by_count = @($res.by_count)
         r8_parked = [bool]$res.r8_look; boot = $res.boot; by = $by; undeclared = @($res.undeclared); timed_out = [bool]$res.timed_out; valves_cleared = [bool]$res.valves_cleared
-        stopped = [bool]$res.stopped; ok = [bool]$res.ok; suspect_cleared = $suspCleared }
+        stopped = [bool]$res.stopped; ok = [bool]$res.ok; suspect_cleared = $suspCleared; valve_policy = [string]$res.valve_policy }
     return @{ text = $text; data = $data }
 }
 
@@ -5392,7 +5448,8 @@ function Get-HeadPlcStatusBlock {
     if ($eff -lt 1) { $eff = 8 }
     $blk = @{ active = $true; backend = $b; st_fresh = $false; link_up = $false; state = ''; boot = [long]-1; boot_ack = [long]-1; restart = $false; epoch = [long]-1
         fault = $null; unresolved = $null; nozzles = @(); raise = @(); unknown = @(); undeclared = @(); parked = @(); r8_declared = [bool]$script:headPlcR8Declared
-        assisted = @{ offered = $false; margin_mm = $null }; window_open = $false; effective_nozzles = $eff; suspect = (Get-HeadPlcSuspectSummary $null) }
+        assisted = @{ offered = $false; margin_mm = $null }; window_open = $false; effective_nozzles = $eff; suspect = (Get-HeadPlcSuspectSummary $null)
+        valve_policy = (Get-HeadPlcValvePolicyStatus $null 0.0) }
     if ($null -eq $hl) { return $blk }
     $blk.link_up = [bool]$hl.linkUp
     $blk.window_open = [bool]$hl.resetWin
@@ -5409,6 +5466,8 @@ function Get-HeadPlcStatusBlock {
         if ($fi.fault) { $blk.fault = @{ code = [long]$fi.fcode; text = (Get-HeadPlcFaultWords $fi) } }
     }
     $blk.suspect = Get-HeadPlcSuspectSummary $f
+    # Step S14b (section 8.1): the vacuum-on-stop policy as configured, and whether the PLC's ACTIVE_VALVE_POLICY reads back as it (the check of step 9 of the arm). A report, not a measurement.
+    $blk.valve_policy = Get-HeadPlcValvePolicyStatus $hl ([double](Get-MonoMs))
     $st = Get-HeadPlcInitState $f $hl.tickets $eff ([bool]$script:headPlcR8Declared)
     $rows = @()
     foreach ($r in @($st.rows)) {

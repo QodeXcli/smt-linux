@@ -609,6 +609,7 @@ nothing in `webui-server.ps1` or `cycle.ps1` is touched by the design yet.
   server as the sidecar's HL1 `RESTART` line (§2.3 there). The reason (§4.2 there): a synthesised z1 to zN report
   would claim a home-sensor event that no sensor made (residual 13 of `docs/HEAD-BACKEND.md`), and the PLC's own
   status and tickets carry what the server needs.
+  *(Written in place by step S11d: `Invoke-HeadInitPlc` is in `headplc.ps1`, and `Invoke-HeadInit` calls it behind the backend test. It raises the nozzles by count, takes the operator's declarations with `SET_COUNT 0` (never on nozzles 5 and 7, which are declared by a look and host-side), clears the valves with one masked `VALVE_SET`, and returns the nozzles still unknown as `undeclared`. It synthesises no head report. The homing route and `/api/head/z-home` stop before any gantry move when `undeclared` is not empty. See `docs/SAFETY-RESIDUALS.md`, 2026-11-04 (software, nothing fitted) - step S11d. Nothing here passes a gate: the verdict stays NO-GO.)*
 - **The upper lamp and the Rust console.** `camera_service.py`'s lamp frames are handled in step S13
   (§3.6 there). In step S15 (§10 there) the Rust console refuses the head half of its soft stop, the
   `106r` sender named above, when the backend file says PLC, and says so.

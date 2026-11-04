@@ -128,6 +128,7 @@ step 9 the page posts `note` («✍ یادداشت»); it starts posting the oth
 | `datum.set` | homing | info | مرجع گانتری ثبت شد | server: `Set-Datum` *(step 5)* |
 | `homing.done` | homing | info | Home گانتری کامل شد | server: the Reset homing cycle *(step 5)* |
 | `head.reset` | homing | info | ریست هد | server: the Reset homing cycle and `/api/head/z-home` (`data.via`) *(step 5)* |
+| `head.reset_declared` | homing | notice | نازل‌های اعلام‌شده یا بالا برده‌شده در ریست هد | server: `Invoke-HeadInitPlc`, once per Reset or `/api/head/z-home` that raised or declared a nozzle (`data.via`; `declared`, `raised`, `by_count`, `r8_parked`, `boot`) *(step S11d)* |
 | `head.z_zero_asserted` | homing | notice | اپراتور اعلام کرد همهٔ نازل‌ها بالا هستند | server: `/api/head/z-zero-here` *(step 5)* |
 | `head.z_timing` | homing | info | اندازه‌گیری زمان Z روی برد هد (مدل زمان تغییری نکرد) | server: `/api/head/z-timing`, after both strokes *(step 13)* |
 | `zmc.connected` | zmc | info | به کنترلر ZMC وصل شد | server: `Try-ConnectZmc` *(step 5)* |
@@ -263,6 +264,7 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `gantry_not_delivered` | `refusal` | warning | فرمان به برد گانتری نرسید |
 | `gantry_state` | `refusal` | notice | وضعیت گانتری اجازه نمی‌دهد |
 | `soft_limit` | `refusal` | notice | بیرون از محدودهٔ مجاز حرکت |
+| `nozzle_not_declared` | `refusal` | notice | نازلی هنوز بالا اعلام نشده است |
 | `nozzle_down` | `refusal` | notice | نازلی پایین است |
 | `z_timing` | `refusal` | notice | اندازه‌گیری زمان Z رد شد یا نیمه‌کاره ماند |
 | `z_down_wait` | `refusal` | notice | پایین رفتن Z منتظر حرکت فیدر است |
@@ -2917,6 +2919,10 @@ Step S13 of `docs/HEAD-BACKEND.md` gives the six head-PLC titles that say "(Engl
 ### Where the head-backend design was silent (step S11c)
 
 Step S11c of `docs/HEAD-BACKEND.md` is S11 part 2: `Invoke-HeadPlcArm`, the CFG line and the acknowledge path. Section 4.2 is silent on five things, and each is in the S11c entry of `docs/SAFETY-RESIDUALS.md`. The `ST` line did not carry ACTIVE_WDOG_MS, which steps 3 and 9 compare against, so it gains `awdog=`. The CFG line's watchdog window has no config key, so it is a constant of 500 ms and the readback compares against what was sent. The Reset window closes in a `finally` on every path, because the call that would keep it open for the Reset route, `Invoke-HeadInitPlc`, is step S11d's. A stop served inside the sequence is refused with the existing `head_plc_not_armed`, since a new code needs a Persian text and the owner's review. And the ARM route answers with the refusal's own code, because a fixed `head_plc_not_armed` would hide `head_plc_unresolved_command` and `head_plc_restart_unacknowledged`, which the design gives the ARM button. No journal kind or cause is added.
+
+### Where the head-backend design was silent (step S11d)
+
+Step S11d of `docs/HEAD-BACKEND.md` is S11 part 3: `Invoke-HeadInitPlc`, the Reset dialog and the declarations. It adds one kind, `head.reset_declared` (written once per Reset or `/api/head/z-home` that raised or declared a nozzle; its data names the nozzles declared with `SET_COUNT 0`, the nozzles raised by count, the nozzles a tick named that were raised by count instead, whether the parked pair's look was given, the route and the BOOT_COUNT), and one cause, `nozzle_not_declared`, whose rule takes the refusal text "Reset stopped before the gantry moved: nozzle ..." (the homing route and `/api/head/z-home` under a PLC backend). The rule is placed before `nozzle_down`'s, whose texts are about a nozzle left down. `CLASSIFIER_VERSION` is 24. The Persian titles of both are pending the owner's native review. Section 8.4 names the journal row for the declaration ("which nozzles, and who") and does not say who: the server has no operator identity, so the row records the route (`data.via`) and says that the declaration is the operator's tick on the Reset dialog. It does not record a person. None of this is a safety function, and a row proves only that the server wrote it.
 
 ## Not yet run on the machine PC
 

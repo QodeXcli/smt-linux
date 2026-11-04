@@ -808,6 +808,272 @@ try {
     Check ([regex]::IsMatch($cpHtml, 'function updateUI\(s\) \{\s*try \{\s*renderHeadBackendChip\(s\);')) '(10) updateUI draws the chip first, on every status it is given'
 } catch { "FAIL (10) the chip and status checks threw: " + $_.Exception.Message; $fails++ }
 
+# ============ (11) the vacuum-on-stop policy (step S14, docs/HEAD-BACKEND.md section 6.6): the key, the gate, the resolver, the kept name, the regmap pin ============
+# The policy is read from the plc block for every PLC backend. An absent key means hold. Only the strings hold and drop are valid. drop is refused unless
+# gates.G3 is the exact string pass (pending decision 12), whatever the verdict says, so the committed gate file, which says open, refuses it. vendor-udp
+# never reads the key. Every case runs on synthetic text, and the gate file and docs/SAFETY-RESIDUALS.md are read here and never written. WARNING: host
+# software, not a safety function: a refusal here stops a config from being used and stops no device, and G3 stays open (the target state is the owner's
+# decision and the outputs are unmeasured). The residuals of docs/SAFETY-RESIDUALS.md hold.
+$vpG3Pass = $script:GatesOk.Replace('"G3": "open"', '"G3": "pass"')
+$vpT13Json = '{"from": "2026-11-05T09:00:00Z", "to": "2026-11-05T11:00:00Z", "operator": "hamed", "max_minutes": 120}'
+$vpGateOpen = New-GateJson
+$vpGatePass = New-GateJson -Gates $vpG3Pass
+$vpGateOpenBench = New-GateJson -Bench '[{"id": "b1"}]'
+$vpGatePassBench = New-GateJson -Gates $vpG3Pass -Bench '[{"id": "b1"}]'
+$vpGateOpenT13 = New-GateJson -T13 $vpT13Json
+$vpGatePassT13 = New-GateJson -Gates $vpG3Pass -T13 $vpT13Json
+$vpGateGoOpen = New-GateJson -Verdict '"GO"' -Sha ('"' + $hpShaGo + '"')
+$vpGateGoPass = New-GateJson -Verdict '"GO"' -Sha ('"' + $hpShaGo + '"') -Gates $vpG3Pass
+$vpGateOthersPass = New-GateJson -Gates '{"G0": "pass", "G1": "pass", "G2": "pass", "G3": "open", "G4": "pass", "G5": "pass", "G6": "pass", "G7": "pass", "G8": "pass"}'
+$vpGateUpper = New-GateJson -Gates ($script:GatesOk.Replace('"G3": "open"', '"G3": "PASS"'))
+$vpGatePassed = New-GateJson -Gates ($script:GatesOk.Replace('"G3": "open"', '"G3": "passed"'))
+$vpGateEmpty = New-GateJson -Gates ($script:GatesOk.Replace('"G3": "open"', '"G3": ""'))
+$vpGateTitle = New-GateJson -Gates ($script:GatesOk.Replace('"G3": "open"', '"G3": "Pass"'))
+
+# A head-backend.json whose plc block carries the policy as the JSON text given, or no policy key at all when the text is '<absent>'.
+function New-VpHb([string]$backend, [string]$plcHost, [string]$policyJson, [string]$session = 'null') {
+    $extra = ''
+    if ($policyJson -cne '<absent>') { $extra = ', "valve_policy_on_stop": ' + $policyJson }
+    return '{"schema": 1, "head": {"backend": "' + $backend + '"}, "plc": {"host": "' + $plcHost + '", "port": 502, "bench_session": ' + $session + $extra + '}}'
+}
+function Read-VpJson([string]$t) { return (ConvertFrom-Json -InputObject $t) }
+
+# Each case: the name, the head-backend text, the gate text, the residuals text, the backend it must resolve to, the policy name it must carry ('' for
+# none) and, for a refusal, a pattern its reason must match.
+$vpCases = @(
+    @{ name = 'plc-sim, no policy key: hold'; hb = (New-VpHb 'plc-sim' '127.0.0.1' '<absent>'); gate = $vpGateOpen; res = ''; want = 'plc-sim'; policy = 'hold'; why = '' },
+    @{ name = 'plc-sim, hold'; hb = (New-VpHb 'plc-sim' '127.0.0.1' '"hold"'); gate = $vpGateOpen; res = ''; want = 'plc-sim'; policy = 'hold'; why = '' },
+    @{ name = 'plc-sim, drop with G3 open'; hb = (New-VpHb 'plc-sim' '127.0.0.1' '"drop"'); gate = $vpGateOpen; res = ''; want = 'refused'; policy = ''; why = 'G3' },
+    @{ name = 'plc-sim, drop with G3 pass'; hb = (New-VpHb 'plc-sim' '127.0.0.1' '"drop"'); gate = $vpGatePass; res = ''; want = 'plc-sim'; policy = 'drop'; why = '' },
+    @{ name = 'plc-sim, hold with G3 pass'; hb = (New-VpHb 'plc-sim' '127.0.0.1' '"hold"'); gate = $vpGatePass; res = ''; want = 'plc-sim'; policy = 'hold'; why = '' },
+    @{ name = 'plc-bench, no policy key: hold'; hb = (New-VpHb 'plc-bench' '10.20.30.40' '<absent>' '"b1"'); gate = $vpGateOpenBench; res = ''; want = 'plc-bench'; policy = 'hold'; why = '' },
+    @{ name = 'plc-bench, drop with G3 open'; hb = (New-VpHb 'plc-bench' '10.20.30.40' '"drop"' '"b1"'); gate = $vpGateOpenBench; res = ''; want = 'refused'; policy = ''; why = 'G3' },
+    @{ name = 'plc-bench, drop with G3 pass'; hb = (New-VpHb 'plc-bench' '10.20.30.40' '"drop"' '"b1"'); gate = $vpGatePassBench; res = ''; want = 'plc-bench'; policy = 'drop'; why = '' },
+    @{ name = 'plc-t13, hold'; hb = (New-VpHb 'plc-t13' '10.20.30.40' '"hold"'); gate = $vpGateOpenT13; res = ''; want = 'plc-t13'; policy = 'hold'; why = '' },
+    @{ name = 'plc-t13, drop with G3 open'; hb = (New-VpHb 'plc-t13' '10.20.30.40' '"drop"'); gate = $vpGateOpenT13; res = ''; want = 'refused'; policy = ''; why = 'G3' },
+    @{ name = 'plc-t13, drop with G3 pass'; hb = (New-VpHb 'plc-t13' '10.20.30.40' '"drop"'); gate = $vpGatePassT13; res = ''; want = 'plc-t13'; policy = 'drop'; why = '' },
+    @{ name = 'drop under a GO whose hash checks out, G3 open: still refused'; hb = (New-VpHb 'plc-sim' '127.0.0.1' '"drop"'); gate = $vpGateGoOpen; res = $hpResGo; want = 'refused'; policy = ''; why = 'G3' },
+    @{ name = 'drop under a GO whose hash checks out, G3 pass'; hb = (New-VpHb 'plc-sim' '127.0.0.1' '"drop"'); gate = $vpGateGoPass; res = $hpResGo; want = 'plc-sim'; policy = 'drop'; why = '' },
+    @{ name = 'drop with every gate but G3 pass: only G3 counts'; hb = (New-VpHb 'plc-sim' '127.0.0.1' '"drop"'); gate = $vpGateOthersPass; res = ''; want = 'refused'; policy = ''; why = 'G3' },
+    @{ name = 'drop with G3 PASS (upper case)'; hb = (New-VpHb 'plc-sim' '127.0.0.1' '"drop"'); gate = $vpGateUpper; res = ''; want = 'refused'; policy = ''; why = 'G3' },
+    @{ name = 'drop with G3 Pass (title case)'; hb = (New-VpHb 'plc-sim' '127.0.0.1' '"drop"'); gate = $vpGateTitle; res = ''; want = 'refused'; policy = ''; why = 'G3' },
+    @{ name = 'drop with G3 passed'; hb = (New-VpHb 'plc-sim' '127.0.0.1' '"drop"'); gate = $vpGatePassed; res = ''; want = 'refused'; policy = ''; why = 'G3' },
+    @{ name = 'drop with G3 the empty string'; hb = (New-VpHb 'plc-sim' '127.0.0.1' '"drop"'); gate = $vpGateEmpty; res = ''; want = 'refused'; policy = ''; why = 'G3' },
+    @{ name = 'vendor-udp does not read the key: drop, no gate'; hb = '{"schema": 1, "head": {"backend": "vendor-udp"}, "plc": {"valve_policy_on_stop": "drop"}}'; gate = ''; res = ''; want = 'vendor-udp'; policy = ''; why = '' },
+    @{ name = 'vendor-udp does not read the key: a bogus value'; hb = '{"schema": 1, "head": {"backend": "vendor-udp"}, "plc": {"valve_policy_on_stop": 7}}'; gate = ''; res = ''; want = 'vendor-udp'; policy = ''; why = '' }
+)
+# Values that are not the string hold or the string drop. Each is refused under plc-sim, with G3 recorded (so the G3 rule cannot hide the value rule) and
+# with it open.
+foreach ($vpBad in @('"Drop"', '"HOLD"', '"Hold"', '"DROP"', '""', '" hold"', '"hold "', '"keep"', '"holds"', 'null', '1', '0', 'true', 'false', '["hold"]', '{}')) {
+    $vpCases += @{ name = 'plc-sim, policy ' + $vpBad + ', G3 pass'; hb = (New-VpHb 'plc-sim' '127.0.0.1' $vpBad); gate = $vpGatePass; res = ''; want = 'refused'; policy = ''; why = 'must be the string' }
+    $vpCases += @{ name = 'plc-sim, policy ' + $vpBad + ', G3 open'; hb = (New-VpHb 'plc-sim' '127.0.0.1' $vpBad); gate = $vpGateOpen; res = ''; want = 'refused'; policy = ''; why = 'must be the string' }
+}
+$vpCases += @{ name = 'plc-bench, policy keep'; hb = (New-VpHb 'plc-bench' '10.20.30.40' '"keep"' '"b1"'); gate = $vpGatePassBench; res = ''; want = 'refused'; policy = ''; why = 'must be the string' }
+$vpCases += @{ name = 'plc-t13, policy keep'; hb = (New-VpHb 'plc-t13' '10.20.30.40' '"keep"'); gate = $vpGatePassT13; res = ''; want = 'refused'; policy = ''; why = 'must be the string' }
+
+# Resolve-HeadBackend, on files: it keeps the resolved name for plc-sim and plc-bench only, and clears it for any other result. The addresses are made
+# up, so that a NIC of the machine running the test cannot be taken for machine evidence. Files are written to a temporary folder, which is removed at the
+# end. plc-t13 is checked against the real clock by Resolve-HeadBackend, so its case builds a window that surrounds the moment the test starts (it
+# keeps no name: only plc-sim and plc-bench build a link, and the result for plc-t13 still carries one, which is what the P16 mutant lets through).
+$vpTmp = Join-Path ([System.IO.Path]::GetTempPath()) ('vp-s14-' + [guid]::NewGuid().ToString('N'))
+$vpUtf8 = New-Object System.Text.UTF8Encoding($false)
+$vpHbPath = Join-Path $vpTmp 'head-backend.json'
+$vpGatePath = Join-Path $vpTmp 'gate.json'
+$vpResPath = Join-Path $vpTmp 'residuals.md'
+$vpNowUtc = [DateTime]::UtcNow
+$vpT13Now = '{"from": "' + $vpNowUtc.AddMinutes(-5).ToString('yyyy-MM-dd\THH:mm:ss\Z', [System.Globalization.CultureInfo]::InvariantCulture) + '", "to": "' + $vpNowUtc.AddMinutes(25).ToString('yyyy-MM-dd\THH:mm:ss\Z', [System.Globalization.CultureInfo]::InvariantCulture) + '", "operator": "hamed", "max_minutes": 120}'
+$vpGateT13Now = New-GateJson -T13 $vpT13Now
+$vpFileCases = @(
+    @{ name = 'plc-sim with hold'; hb = (New-VpHb 'plc-sim' '127.0.0.1' '"hold"'); gate = $vpGateOpen; want = 'plc-sim'; kept = 'hold' },
+    @{ name = 'plc-sim with no key'; hb = (New-VpHb 'plc-sim' '127.0.0.1' '<absent>'); gate = $vpGateOpen; want = 'plc-sim'; kept = 'hold' },
+    @{ name = 'plc-sim with drop and G3 pass'; hb = (New-VpHb 'plc-sim' '127.0.0.1' '"drop"'); gate = $vpGatePass; want = 'plc-sim'; kept = 'drop' },
+    @{ name = 'plc-sim with drop and G3 open'; hb = (New-VpHb 'plc-sim' '127.0.0.1' '"drop"'); gate = $vpGateOpen; want = 'refused'; kept = '' },
+    @{ name = 'plc-bench with drop and G3 pass'; hb = (New-VpHb 'plc-bench' '10.20.30.40' '"drop"' '"b1"'); gate = $vpGatePassBench; want = 'plc-bench'; kept = 'drop' },
+    @{ name = 'plc-t13 with hold, inside a window around now, keeps no name'; hb = (New-VpHb 'plc-t13' '10.20.30.40' '"hold"'); gate = $vpGateT13Now; want = 'plc-t13'; kept = '' },
+    @{ name = 'plc-t13 with drop and G3 open, inside a window around now'; hb = (New-VpHb 'plc-t13' '10.20.30.40' '"drop"'); gate = $vpGateT13Now; want = 'refused'; kept = '' },
+    @{ name = 'vendor-udp keeps no name'; hb = '{"schema": 1, "head": {"backend": "vendor-udp"}, "plc": {"valve_policy_on_stop": "drop"}}'; gate = $vpGateOpen; want = 'vendor-udp'; kept = '' },
+    @{ name = 'a bogus policy keeps no name'; hb = (New-VpHb 'plc-sim' '127.0.0.1' '"keep"'); gate = $vpGateOpen; want = 'refused'; kept = '' }
+)
+
+$script:vpFails = 0
+$script:vpVerbose = $true
+function VpExpect([bool]$ok, [string]$what) {
+    if ($ok) {
+        if ($script:vpVerbose) { 'PASS ' + $what }
+    } else {
+        $script:vpFails = $script:vpFails + 1
+        if ($script:vpVerbose) { 'FAIL ' + $what }
+    }
+}
+function Test-VpFileCases {
+    foreach ($fc in $vpFileCases) {
+        $fileOk = $false
+        $fileDetail = ''
+        try {
+            [System.IO.File]::WriteAllText($vpHbPath, $fc.hb, $vpUtf8)
+            [System.IO.File]::WriteAllText($vpGatePath, $fc.gate, $vpUtf8)
+            $script:headPlcValvePolicy = 'stale-from-an-earlier-case'
+            $fr = Resolve-HeadBackend $vpHbPath $vpGatePath $vpResPath '10.254.0.11' '10.254.1.116' '10.254.2.116'
+            $fileOk = (($script:headPlcValvePolicy -ceq $fc.kept) -and ($fr.backend -ceq $fc.want))
+            $fileDetail = ' gives ' + [string]$fr.backend + ' and keeps "' + [string]$script:headPlcValvePolicy + '"'
+        } catch { $fileDetail = ' threw: ' + $_.Exception.Message }
+        VpExpect $fileOk ('(11) Resolve-HeadBackend on files: ' + $fc.name + $fileDetail)
+    }
+    $script:headPlcValvePolicy = ''
+}
+# The by-value checks of the policy functions and the resolver. Each case that throws counts as a failure of that case.
+function Test-VpBehaviour {
+    $script:vpFails = 0
+    foreach ($c in $vpCases) {
+        $okc = $false
+        $detail = ''
+        try {
+            $r = Invoke-HpResolve $c.hb $c.gate $c.res $false
+            $okc = ($r.backend -ceq $c.want)
+            if ($okc -and ($c.want -cne 'refused') -and ($c.want -cne 'vendor-udp')) { $okc = (([string]$r.valve_policy) -ceq $c.policy) }
+            if ($okc -and ($c.want -ceq 'vendor-udp')) { $okc = ($null -eq $r.valve_policy) }
+            if ($okc -and ($c.want -ceq 'refused')) { $okc = ((([string]$r.why) -match $c.why) -and (([string]$r.why).Length -gt 0)) }
+            $detail = ' -> ' + [string]$r.backend + $(if ($r.backend -ceq 'refused') { ' (' + [string]$r.why + ')' } else { ' policy ' + [string]$r.valve_policy })
+        } catch { $detail = ' threw: ' + $_.Exception.Message }
+        VpExpect $okc ('(11) resolve: ' + $c.name + $detail)
+    }
+    # The policy function on parsed input.
+    try {
+        $o = Read-VpJson '{"valve_policy_on_stop": "drop"}'
+        $e = Read-VpJson '{}'
+        $h = Read-VpJson '{"valve_policy_on_stop": "hold"}'
+        $gp = Read-VpJson '{"gates": {"G3": "pass"}}'
+        $go = Read-VpJson '{"gates": {"G3": "open"}}'
+        $r = Get-HeadPlcValvePolicy $h $null
+        VpExpect ($r.ok -and $r.name -ceq 'hold' -and $r.code -eq 0) '(11) Get-HeadPlcValvePolicy: hold needs no gate, and its register code is 0'
+        $r = Get-HeadPlcValvePolicy $e $null
+        VpExpect ($r.ok -and $r.name -ceq 'hold' -and $r.code -eq 0) '(11) Get-HeadPlcValvePolicy: an absent key is hold with no gate'
+        $r = Get-HeadPlcValvePolicy $o $gp
+        VpExpect ($r.ok -and $r.name -ceq 'drop' -and $r.code -eq 1) '(11) Get-HeadPlcValvePolicy: drop with G3 pass is ok, and its register code is 1'
+        $r = Get-HeadPlcValvePolicy $o $go
+        VpExpect ((-not $r.ok) -and $r.code -eq -1 -and $r.name -ceq '') '(11) Get-HeadPlcValvePolicy: drop with G3 open is refused'
+        $r = Get-HeadPlcValvePolicy $o $null
+        VpExpect (-not $r.ok) '(11) Get-HeadPlcValvePolicy: drop with no gate at all is refused (fails closed)'
+        $r = Get-HeadPlcValvePolicy $o (Read-VpJson '{}')
+        VpExpect (-not $r.ok) '(11) Get-HeadPlcValvePolicy: drop with a gate that has no gates object is refused'
+        $r = Get-HeadPlcValvePolicy $o (Read-VpJson '{"gates": "pass"}')
+        VpExpect (-not $r.ok) '(11) Get-HeadPlcValvePolicy: drop with gates that is a string is refused'
+        $r = Get-HeadPlcValvePolicy $o (Read-VpJson '{"gates": {"G0": "pass"}}')
+        VpExpect (-not $r.ok) '(11) Get-HeadPlcValvePolicy: drop with no G3 entry is refused'
+        $r = Get-HeadPlcValvePolicy $o (Read-VpJson '{"gates": {"G3": true}}')
+        VpExpect (-not $r.ok) '(11) Get-HeadPlcValvePolicy: drop with G3 the boolean true is refused (only the string pass records it)'
+        $r = Get-HeadPlcValvePolicy $null $gp
+        VpExpect ((-not $r.ok) -and ([string]$r.why).Contains('not an object')) '(11) Get-HeadPlcValvePolicy: no plc block is refused, with its reason'
+        $r = Get-HeadPlcValvePolicy 'hold' $gp
+        VpExpect (-not $r.ok) '(11) Get-HeadPlcValvePolicy: a plc block that is a string is refused'
+        # The committed gate file refuses drop, and takes hold.
+        $r = Get-HeadPlcValvePolicy $o $hpRealGate
+        VpExpect ((-not $r.ok) -and ([string]$r.why).Contains('G3')) '(11) the committed docs/HEAD-PLC-GATE.json refuses drop: G3 is open'
+        $r = Get-HeadPlcValvePolicy $h $hpRealGate
+        VpExpect ($r.ok -and $r.name -ceq 'hold') '(11) the committed docs/HEAD-PLC-GATE.json takes hold'
+    } catch { VpExpect $false ('(11) the policy function checks threw: ' + $_.Exception.Message) }
+    Test-VpFileCases
+}
+try {
+    [void][System.IO.Directory]::CreateDirectory($vpTmp)
+    [System.IO.File]::WriteAllText($vpResPath, '', $vpUtf8)
+} catch { "FAIL (11) the temporary folder could not be made: " + $_.Exception.Message; $fails++ }
+try {
+    $script:vpVerbose = $true
+    $vpOut = @(Test-VpBehaviour)
+    foreach ($vpLine in $vpOut) { if ([string]$vpLine -clike 'FAIL*') { [string]$vpLine } }
+    $fails = $fails + $script:vpFails
+    if ($script:vpFails -eq 0) { 'PASS (11) every by-value check of the policy holds on the unmutated code (' + @($vpCases).Count + ' resolver cases, ' + @($vpFileCases).Count + ' file cases)' }
+    else { 'FAIL (11) ' + $script:vpFails + ' by-value check(s) of the policy fail on the unmutated code, so the mutants prove nothing' }
+} catch { "FAIL (11) the by-value policy checks threw: " + $_.Exception.Message; $fails++ }
+
+# The codes of the CFG word against enums.valve_policy of head-plc/regmap.json, and the committed example.
+try {
+    $vpRm = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText((Join-Path $Root 'head-plc/regmap.json'), (New-Object System.Text.UTF8Encoding($false, $true))))
+    $vpEnum = @($vpRm.enums.valve_policy)
+    $vpMatch = ($vpEnum.Count -eq 2) -and ($script:HeadPlcValvePolicyCodes.Count -eq 2)
+    foreach ($ve in $vpEnum) {
+        $vk = ([string]$ve.name).ToLowerInvariant()
+        if ((-not $script:HeadPlcValvePolicyCodes.ContainsKey($vk)) -or ([int]$script:HeadPlcValvePolicyCodes[$vk] -ne [int]$ve.code)) { $vpMatch = $false }
+    }
+    Check $vpMatch '(11) the policy codes (hold 0, drop 1) are those of enums.valve_policy in head-plc/regmap.json, and it holds no other policy'
+    Check (([string]$script:HeadPlcValveDropGate -ceq 'G3') -and ([string]$script:HeadPlcGateRecorded -ceq 'pass')) '(11) drop waits for gate G3 recorded as the string pass'
+    $vpEx = [System.IO.File]::ReadAllText((Join-Path $Root 'head-backend.example.json'), (New-Object System.Text.UTF8Encoding($false, $true)))
+    $vpExPlc = $vpEx.Replace('"backend": "vendor-udp"', '"backend": "plc-sim"')
+    $vpExRes = Invoke-HpResolve $vpExPlc $vpGateOpen
+    Check (($vpExPlc -cne $vpEx) -and $vpExRes.backend -ceq 'plc-sim' -and ([string]$vpExRes.valve_policy) -ceq 'hold') '(11) the committed head-backend.example.json, with its backend set to plc-sim, resolves with the policy hold it carries'
+} catch { "FAIL (11) the regmap pin or the example check threw: " + $_.Exception.Message; $fails++ }
+
+# The mutants: each check taken out of the function text in turn must fail the by-value checks.
+$vpHpTk = $null
+$vpHpEr = $null
+$vpHpAst = [System.Management.Automation.Language.Parser]::ParseFile($hpPath, [ref]$vpHpTk, [ref]$vpHpEr)
+function Get-VpFnText([string]$name) {
+    $hits = @($vpHpAst.FindAll({ param($a) ($a -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($a.Name -ceq $name) }, $true))
+    if ($hits.Count -eq 1) { return $hits[0].Extent.Text }
+    return ''
+}
+$vpMutants = @(
+    @{ id = 'P1'; fn = 'Resolve-HeadBackendText'; from = '$vp = Get-HeadPlcValvePolicy $plc $gate'; to = '$vp = @{ ok = $true; name = ''hold'' }'; what = 'the resolver''s call of the policy check' },
+    @{ id = 'P2'; fn = 'Resolve-HeadBackendText'; from = 'if (-not $vp.ok) { return (New-HeadRefusal ([string]$vp.why)) }'; to = ''; what = 'the resolver''s refusal on a policy that is not ok' },
+    @{ id = 'P3'; fn = 'Resolve-HeadBackendText'; from = '(mock PLC, no machine)''; t13 = $null; plc = $plc; valve_policy = [string]$vp.name }'; to = '(mock PLC, no machine)''; t13 = $null; plc = $plc }'; what = 'the policy name in the plc-sim result' },
+    @{ id = 'P3b'; fn = 'Resolve-HeadBackendText'; from = '(bench session, no machine)''; t13 = $null; plc = $plc; valve_policy = [string]$vp.name }'; to = '(bench session, no machine)''; t13 = $null; plc = $plc }'; what = 'the policy name in the plc-bench result' },
+    @{ id = 'P4'; fn = 'Get-HeadPlcValvePolicy'; from = 'if ($name -ceq ''drop'') {'; to = 'if ($false) {'; what = 'the gate rule for drop' },
+    @{ id = 'P5'; fn = 'Get-HeadPlcValvePolicy'; from = '($recorded -cne $script:HeadPlcGateRecorded)'; to = '$false'; what = 'the comparison of G3 with the string pass' },
+    @{ id = 'P6'; fn = 'Get-HeadPlcValvePolicy'; from = '($raw -cne ''hold'')'; to = '($raw -ne ''hold'')'; what = 'the case-sensitive test for hold' },
+    @{ id = 'P7'; fn = 'Get-HeadPlcValvePolicy'; from = '($raw -cne ''drop'')'; to = '($raw -ne ''drop'')'; what = 'the case-sensitive test for drop' },
+    @{ id = 'P8'; fn = 'Get-HeadPlcValvePolicy'; from = '(-not ($raw -is [string])) -or '; to = ''; what = 'the test that the value is a string' },
+    @{ id = 'P9'; fn = 'Get-HeadPlcValvePolicy'; from = '(-not ($recorded -is [string])) -or '; to = ''; what = 'the test that the G3 record is a string' },
+    @{ id = 'P10'; fn = 'Get-HeadPlcValvePolicy'; from = 'if (-not ($plc -is [System.Management.Automation.PSCustomObject])) {'; to = 'if ($false) {'; what = 'the test that the plc block is an object' },
+    @{ id = 'P11'; fn = 'Get-HeadPlcValvePolicy'; from = '$name = ''hold'''; to = '$name = ''drop'''; what = 'the default (an absent key means hold)' },
+    @{ id = 'P12'; fn = 'Get-HeadPlcValvePolicy'; from = 'return @{ ok = $true; name = $name; code = [int]$script:HeadPlcValvePolicyCodes[$name]; why = '''' }'; to = 'return @{ ok = $true; name = $name; code = 1 - [int]$script:HeadPlcValvePolicyCodes[$name]; why = '''' }'; what = 'the register code of the policy (hold and drop swapped)' },
+    @{ id = 'P13'; fn = 'Resolve-HeadBackendText'; from = 'if ($backend -ceq ''vendor-udp'') {'; to = 'if ($false) {'; what = 'the early return for vendor-udp (vendor-udp would reach the gate and the key)' },
+    @{ id = 'P14'; fn = 'Resolve-HeadBackend'; from = '$script:headPlcValvePolicy = [string]$res.valve_policy'; to = '$script:headPlcValvePolicy = ''hold'''; what = 'the name Resolve-HeadBackend keeps (always hold)' },
+    @{ id = 'P15'; fn = 'Resolve-HeadBackend'; from = '$script:headPlcValvePolicy = '''''; to = ''; what = 'the clearing of the kept name for a refused or vendor result' },
+    @{ id = 'P16'; fn = 'Resolve-HeadBackend'; from = 'if (($res.backend -ceq ''plc-sim'') -or ($res.backend -ceq ''plc-bench'')) { $script:headPlcValvePolicy ='; to = 'if ($true) { $script:headPlcValvePolicy ='; what = 'the backend test on the kept name (a refused result would keep one)' }
+)
+$vpKilled = 0
+$vpTotal = 0
+foreach ($m in $vpMutants) {
+    $orig = Get-VpFnText $m.fn
+    $cnt = ([regex]::Matches($orig, [regex]::Escape($m.from))).Count
+    if ($cnt -ne 1) {
+        'FAIL invalid ' + $m.id + ': its text occurs ' + $cnt + ' times in ' + $m.fn
+        $fails++
+        continue
+    }
+    $vpTotal++
+    $mut = $orig.Replace($m.from, $m.to)
+    $status = 'survived'
+    try {
+        . ([scriptblock]::Create($mut))
+        $script:vpVerbose = $false
+        [void](Test-VpBehaviour)
+        $script:vpVerbose = $true
+        if ($script:vpFails -gt 0) { $status = 'killed' }
+    }
+    catch {
+        $script:vpVerbose = $true
+        $status = 'error'
+    }
+    . ([scriptblock]::Create($orig))
+    if ($status -ceq 'killed') {
+        $vpKilled++
+        'PASS killed ' + $m.id + ': ' + $m.what
+    } else {
+        'FAIL ' + $status + ' ' + $m.id + ': ' + $m.what
+        $fails++
+    }
+}
+$script:vpVerbose = $false
+[void](Test-VpBehaviour)
+$vpRestore = $script:vpFails
+$script:vpVerbose = $true
+Check ($vpRestore -eq 0) ('(11) after the policy mutants the originals hold again (' + $vpRestore + ' failing check(s))')
+'policy mutants: ' + $vpKilled + ' killed of ' + $vpTotal
+try { if (Test-Path -LiteralPath $vpTmp) { Remove-Item -LiteralPath $vpTmp -Recurse -Force } } catch { }
+$script:headPlcValvePolicy = ''
+
 "failures: $fails"
 if ($fails -gt 0) { exit 1 }
 exit 0

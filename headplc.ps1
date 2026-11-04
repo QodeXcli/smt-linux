@@ -1233,10 +1233,15 @@ function Resolve-HeadBackendText([string]$hbText, [string]$gateText, [string]$re
     }
     $plcHost = [string](Get-HeadPropertyValue $plc 'host')
 
+    # Step S14 (docs/HEAD-BACKEND.md section 6.6): the vacuum-on-stop policy is read for every PLC backend, before the mode rules. A value that
+    # is not the string hold or drop refuses, and drop refuses until the gate records G3 (pending decision 1 and pending decision 12).
+    $vp = Get-HeadPlcValvePolicy $plc $gate
+    if (-not $vp.ok) { return (New-HeadRefusal ([string]$vp.why)) }
+
     if ($backend -ceq 'plc-sim') {
         if (-not (Test-HeadLoopbackLiteral $plcHost)) { return (New-HeadRefusal 'plc-sim needs plc.host 127.0.0.1 or ::1') }
         if ($nicOnMachine) { return (New-HeadRefusal 'machine evidence at startup under plc-sim: a local NIC on a machine /24') }
-        return @{ backend = 'plc-sim'; why = 'head-backend.json selects plc-sim (mock PLC, no machine)'; t13 = $null; plc = $plc }
+        return @{ backend = 'plc-sim'; why = 'head-backend.json selects plc-sim (mock PLC, no machine)'; t13 = $null; plc = $plc; valve_policy = [string]$vp.name }
     }
 
     if ($backend -ceq 'plc-bench') {
@@ -1254,7 +1259,7 @@ function Resolve-HeadBackendText([string]$hbText, [string]$gateText, [string]$re
         }
         if (-not $found) { return (New-HeadRefusal 'plc.bench_session names no entry in the gate file bench_sessions') }
         if ($nicOnMachine) { return (New-HeadRefusal 'machine evidence at startup under plc-bench: a local NIC on a machine /24') }
-        return @{ backend = 'plc-bench'; why = 'head-backend.json selects plc-bench (bench session, no machine)'; t13 = $null; plc = $plc }
+        return @{ backend = 'plc-bench'; why = 'head-backend.json selects plc-bench (bench session, no machine)'; t13 = $null; plc = $plc; valve_policy = [string]$vp.name }
     }
 
     if ($backend -ceq 'plc-t13') {
@@ -1263,7 +1268,7 @@ function Resolve-HeadBackendText([string]$hbText, [string]$gateText, [string]$re
         $win = Get-HeadPropertyValue $gate 't13_window'
         $winProblems = @(Get-HeadT13Problems $win $nowUtc)
         if ($winProblems.Count -gt 0) { return (New-HeadRefusal ('t13_window: ' + ($winProblems -join '; '))) }
-        return @{ backend = 'plc-t13'; why = 'head-backend.json selects plc-t13 inside the committed T13 window'; t13 = $win }
+        return @{ backend = 'plc-t13'; why = 'head-backend.json selects plc-t13 inside the committed T13 window'; t13 = $win; valve_policy = [string]$vp.name }
     }
 
     return (New-HeadRefusal 'unknown head backend')
@@ -1291,6 +1296,10 @@ function Resolve-HeadBackend([string]$hbPath, [string]$gatePath, [string]$residu
     # The plc block, kept for the translator's scale and motion values (step S9). Only the two PLC backends that build a link keep it.
     $script:headPlcCfg = $null
     if (($res.backend -ceq 'plc-sim') -or ($res.backend -ceq 'plc-bench')) { $script:headPlcCfg = $res.plc }
+    # Step S14: the resolved vacuum-on-stop policy name, kept for the two backends that build a link (as headPlcCfg is). Get-HeadPlcResolvedValvePolicy
+    # reads it. It is empty for every other backend, and for a refused one.
+    $script:headPlcValvePolicy = ''
+    if (($res.backend -ceq 'plc-sim') -or ($res.backend -ceq 'plc-bench')) { $script:headPlcValvePolicy = [string]$res.valve_policy }
     return $res
 }
 
@@ -3184,4 +3193,104 @@ function Get-HeadPlcZDownGate($facts) {
         if (-not $v) { return @{ ok = $false; code = [string]$c[1]; why = [string]$c[2]; fact = $name } }
     }
     return @{ ok = $true; code = ''; why = ''; fact = '' }
+}
+
+# ------------------------------------------------------------ the vacuum-on-stop policy (step S14, docs/HEAD-BACKEND.md section 6.6)
+#
+# Three pure functions and a few script variables. Nothing here sends to a PLC or a board, waits, or reads a clock: the caller hands each function
+# what it reads. Step S14 is partial (docs/SAFETY-RESIDUALS.md, step S14): the arm sequence of section 4.2 (Invoke-HeadPlcArm) is not written, so
+# no CFG line is built and nothing calls Test-HeadPlcValvePolicyReadback yet. These functions are what steps 7 and 9 of that sequence will call.
+# The policy is pending decision 1 of section 12 (hold or drop; hold, its recommended option, is the default), and the rule that a gate is
+# recorded when its entry in the gate file is the string pass is pending decision 12 (the per-gate record). Neither is decided here.
+# WARNING: not a safety function. A configured policy is in force only after an ARM latches it. HOLD holds only while the ladder scans: in CPU STOP,
+# after a fault or a watchdog reset, at power-up and on an Ethernet loss the output pins do whatever the clone's hardware does, which is unknown
+# until gate G3 is measured, and DROP (all valves off) is not automatically the safe state either. A readback of ACTIVE_VALVE_POLICY is the PLC's
+# word about a configuration word: it is not the state of a valve, of a held part, of the air or of the vacuum. The standing residuals of
+# docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers;
+# there is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is
+# undetected; the vendor boards acknowledge nothing; residual 8 (a stop accepted by two of three controllers) is open.
+
+# The codes of enums.valve_policy in head-plc/regmap.json (HOLD 0, DROP 1). scripts/test_head_backend_resolve.ps1 pins this table against that file.
+$script:HeadPlcValvePolicyCodes = @{ hold = 0; drop = 1 }
+# The gate whose record drop waits for, and the string that records it (pending decision 12). The committed gate file says open for every gate.
+$script:HeadPlcValveDropGate = 'G3'
+$script:HeadPlcGateRecorded = 'pass'
+# The policy name Resolve-HeadBackend resolved at startup: hold or drop under plc-sim and plc-bench, empty under every other backend.
+$script:headPlcValvePolicy = ''
+
+# The policy of the plc block of head-backend.json, checked against the parsed gate file. Returns @{ ok; name; code; why }. name is hold or drop
+# and code is its register value, when ok. An absent plc.valve_policy_on_stop means hold. A present value must be exactly the string hold or the
+# string drop in lower case: null, a number, a boolean, another case, an empty string and any other word are refused. drop is refused unless
+# gates.G3 of the gate is the exact string pass; a gate that is missing, is not an object, or has no G3 refuses it too (fails closed). The caller
+# (Resolve-HeadBackendText) has already parsed both. Nothing is read from a file here, and the gate file is never written.
+function Get-HeadPlcValvePolicy($plc, $gate) {
+    if (-not ($plc -is [System.Management.Automation.PSCustomObject])) {
+        return @{ ok = $false; name = ''; code = -1; why = 'plc.valve_policy_on_stop cannot be read: the plc block is not an object' }
+    }
+    $present = $false
+    foreach ($pp in $plc.PSObject.Properties) { if ($pp.Name -ceq 'valve_policy_on_stop') { $present = $true } }
+    $name = 'hold'
+    if ($present) {
+        $raw = Get-HeadPropertyValue $plc 'valve_policy_on_stop'
+        if ((-not ($raw -is [string])) -or (($raw -cne 'hold') -and ($raw -cne 'drop'))) {
+            return @{ ok = $false; name = ''; code = -1; why = "plc.valve_policy_on_stop must be the string 'hold' or the string 'drop', in lower case, and it is not (docs/HEAD-BACKEND.md section 6.6)" }
+        }
+        $name = [string]$raw
+    }
+    if ($name -ceq 'drop') {
+        $recorded = $null
+        $gates = Get-HeadPropertyValue $gate 'gates'
+        if ($gates -is [System.Management.Automation.PSCustomObject]) { $recorded = Get-HeadPropertyValue $gates $script:HeadPlcValveDropGate }
+        if ((-not ($recorded -is [string])) -or ($recorded -cne $script:HeadPlcGateRecorded)) {
+            return @{ ok = $false; name = ''; code = -1; why = "plc.valve_policy_on_stop is 'drop' and gate G3 is not recorded as 'pass' in docs/HEAD-PLC-GATE.json: drop is refused until the gate records G3 (docs/HEAD-BACKEND.md section 6.6, step S14)" }
+        }
+    }
+    return @{ ok = $true; name = $name; code = [int]$script:HeadPlcValvePolicyCodes[$name]; why = '' }
+}
+
+# The policy the arm sequence puts in the CFG line (the vpol word), from what Resolve-HeadBackend kept. Returns @{ ok; name; code; why }. Not ok
+# while the backend is not plc-sim or plc-bench at this moment (a backend latched to refused yields no policy word), and when nothing was resolved.
+function Get-HeadPlcResolvedValvePolicy {
+    $kind = [string]$script:headBackend
+    if (($kind -cne 'plc-sim') -and ($kind -cne 'plc-bench')) {
+        return @{ ok = $false; name = ''; code = -1; why = 'the head backend is ' + $kind + ', so no vacuum-on-stop policy is in force to send' }
+    }
+    $name = [string]$script:headPlcValvePolicy
+    if (($name -cne 'hold') -and ($name -cne 'drop')) {
+        return @{ ok = $false; name = ''; code = -1; why = 'no vacuum-on-stop policy was resolved at startup' }
+    }
+    return @{ ok = $true; name = $name; code = [int]$script:HeadPlcValvePolicyCodes[$name]; why = '' }
+}
+
+# The check after ARM (section 4.2, step 9): ACTIVE_VALVE_POLICY (D118, the ST field valve_policy) against the configured policy name. Returns
+# @{ ok; code; why; read }. It is ok only when the newest ST line is fresh, its state is ARMED (ARM latches the config and sets ARMED together, and D118
+# is the ladder's default before the first ARM), its valve_policy field is a number, and the number is the configured policy's code. Every other
+# case answers not ok with the code valve_policy_mismatch, a missing, stale, not ARMED or unreadable status included, because a PLC that has just
+# been armed with a policy nobody could read back is not one to leave armed. read is the number read, or -1. The caller fires the stop leg and refuses
+# the arm on a not-ok answer (section 4.2). For hold the check is the weaker one: D118 reads 0 after a hold ARM and also when no config was written.
+function Test-HeadPlcValvePolicyReadback($hl, [string]$policyName, [double]$nowMs) {
+    $code = 'valve_policy_mismatch'
+    if (($policyName -cne 'hold') -and ($policyName -cne 'drop')) {
+        return @{ ok = $false; code = $code; why = 'no valid configured policy to compare the readback with'; read = -1 }
+    }
+    $want = [int]$script:HeadPlcValvePolicyCodes[$policyName]
+    if (($null -eq $hl) -or ($null -eq $hl.st)) {
+        return @{ ok = $false; code = $code; why = 'no status line has been read, so ACTIVE_VALVE_POLICY was not read back'; read = -1 }
+    }
+    if (Test-HeadPlcStStale $hl $nowMs) {
+        return @{ ok = $false; code = $code; why = 'the newest status line is stale, so ACTIVE_VALVE_POLICY was not read back'; read = -1 }
+    }
+    $f = $hl.st.fields
+    $state = [string]$f['state']
+    if ($state -cne 'ARMED') {
+        return @{ ok = $false; code = $code; why = 'the PLC reports state ' + $state + ', not ARMED, so ACTIVE_VALVE_POLICY is not the value an ARM latched'; read = -1 }
+    }
+    $read = Get-HeadPlcNumField $f 'valve_policy'
+    if ($read -lt 0) {
+        return @{ ok = $false; code = $code; why = 'the status line carries no readable valve_policy field'; read = -1 }
+    }
+    if ($read -ne [long]$want) {
+        return @{ ok = $false; code = $code; why = 'ACTIVE_VALVE_POLICY reads ' + [string]$read + ' but plc.valve_policy_on_stop is ' + $policyName + ' (' + [string]$want + ')'; read = [int]$read }
+    }
+    return @{ ok = $true; code = ''; why = ''; read = [int]$read }
 }

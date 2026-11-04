@@ -16,6 +16,13 @@
 #       another axis and a valve ticket; under vendor-udp the same nozzles pass, as before.
 #   (C) mutants: the plc block of Get-NozzleWorkGate, its COUNT_VALID test, its pending-move test, the z-timing refusal and the backend test are each
 #       taken out of the function text in turn. Each mutant must fail (B). The unmutated code must pass (B) first, or the mutants prove nothing.
+#   (D) step S14 (docs/HEAD-BACKEND.md section 6.6, docs/SAFETY-RESIDUALS.md step S14), the vacuum-on-stop policy: by value, Get-HeadPlcResolvedValvePolicy
+#       (the name and the CFG word under plc-sim and plc-bench; nothing under vendor-udp, no backend, a latched refused, plc-t13, or an unresolved or
+#       invalid name) and Test-HeadPlcValvePolicyReadback (ok only on a fresh ST that is ARMED with valve_policy equal to the configured code; every other
+#       case, a missing, stale, not ARMED or unreadable status included, answers valve_policy_mismatch); a static check that the three policy functions
+#       send nothing and read no clock; a mutant for each check, each of which must fail the by-value checks; and a pin on the arm sequence: if
+#       Invoke-HeadPlcArm is ever written, its text must read the policy, then send ARM, then call the readback. Today it is not written, so the pin is
+#       dormant, and it is run on synthetic texts to show that it can fail.
 #
 # What it does NOT prove: that the arm sequence (Invoke-HeadPlcArm) is right, which is not written; the Reset dialog; that a refusal is shown on the
 # page; the Persian texts of the new codes (step S13); that the suspect state of residual 10 is refused (not in the code); or anything on a live
@@ -280,6 +287,210 @@ $script:verbose = $true
 if ($restoreFails -ne 0) { 'FAIL  (C) after the mutants the originals do not hold (' + $restoreFails + ' fail)'; $fails = $fails + 1 }
 else { '  ok    (C) the originals are restored after the mutants' }
 'mutants: ' + $mutKilled + ' killed of ' + $mutTotal
+
+# ============ (D) step S14: the vacuum-on-stop policy, the readback after ARM and the pin on the arm sequence ============
+# WARNING: host software, not a safety function. A readback of ACTIVE_VALVE_POLICY is the PLC's word about a configuration word, not the state of a
+# valve, a held part or the air, and HOLD holds only while the ladder scans (gate G3 is open). The residuals of docs/SAFETY-RESIDUALS.md hold.
+$script:vfails = 0
+$script:vverbose = $true
+function ExpectV([bool]$ok, [string]$what) {
+    if ($ok) {
+        if ($script:vverbose) { Write-Host ('  ok    ' + $what) }
+    } else {
+        $script:vfails = $script:vfails + 1
+        if ($script:vverbose) { Write-Host ('FAIL  ' + $what) }
+    }
+}
+# A link whose newest ST line carries a state and, unless $null, a valve_policy field. ageMs is the line's own age, recvMs when it arrived.
+function New-VpLink([string]$state, $valvePolicy, [double]$ageMs, [double]$recvMs) {
+    $vf = @{ state = $state }
+    if ($null -ne $valvePolicy) { $vf['valve_policy'] = [string]$valvePolicy }
+    $vl = New-HeadLinkState
+    $vl.st = @{ fields = $vf; ageMs = $ageMs; recvMs = $recvMs }
+    return $vl
+}
+function Set-VpCase([string]$backend, [string]$policy) {
+    $script:headBackend = $backend
+    $script:headPlcValvePolicy = $policy
+}
+function Test-ValveBehaviour {
+    $script:vfails = 0
+    # The accessor: the name and the CFG word, only while a link-building PLC backend is selected.
+    Set-VpCase 'plc-sim' 'hold'
+    $a = Get-HeadPlcResolvedValvePolicy
+    ExpectV ($a.ok -and $a.name -ceq 'hold' -and $a.code -eq 0) 'accessor: plc-sim with hold gives hold and CFG word 0'
+    Set-VpCase 'plc-bench' 'drop'
+    $a = Get-HeadPlcResolvedValvePolicy
+    ExpectV ($a.ok -and $a.name -ceq 'drop' -and $a.code -eq 1) 'accessor: plc-bench with drop gives drop and CFG word 1'
+    foreach ($nb in @('vendor-udp', '', 'refused', 'plc-t13', 'plc-machine')) {
+        Set-VpCase $nb 'hold'
+        $a = Get-HeadPlcResolvedValvePolicy
+        ExpectV ((-not $a.ok) -and $a.code -eq -1 -and ([string]$a.why).Length -gt 0) ('accessor: backend ' + $(if ($nb -eq '') { '(none)' } else { $nb }) + ' yields no policy word, even with hold kept')
+    }
+    foreach ($bn in @('', 'Hold', 'DROP', 'keep', 'hold ')) {
+        Set-VpCase 'plc-sim' $bn
+        $a = Get-HeadPlcResolvedValvePolicy
+        ExpectV ((-not $a.ok) -and $a.code -eq -1) ('accessor: plc-sim with the kept name ''' + $bn + ''' is not a policy')
+    }
+
+    # The readback: fresh, ARMED, a number, and the configured code.
+    $r = Test-HeadPlcValvePolicyReadback (New-VpLink 'ARMED' 0 0.0 1000.0) 'hold' 1000.0
+    ExpectV ($r.ok -and $r.read -eq 0 -and ([string]$r.code) -ceq '') 'readback: ARMED, fresh, valve_policy 0 against hold is ok'
+    $r = Test-HeadPlcValvePolicyReadback (New-VpLink 'ARMED' 1 0.0 1000.0) 'drop' 1000.0
+    ExpectV ($r.ok -and $r.read -eq 1) 'readback: ARMED, fresh, valve_policy 1 against drop is ok'
+    $r = Test-HeadPlcValvePolicyReadback (New-VpLink 'ARMED' 1 0.0 1000.0) 'hold' 1000.0
+    ExpectV ((-not $r.ok) -and $r.code -ceq 'valve_policy_mismatch' -and $r.read -eq 1 -and ([string]$r.why).Contains('reads 1')) 'readback: the PLC reads drop but hold is configured: valve_policy_mismatch, naming the value read'
+    $r = Test-HeadPlcValvePolicyReadback (New-VpLink 'ARMED' 0 0.0 1000.0) 'drop' 1000.0
+    ExpectV ((-not $r.ok) -and $r.code -ceq 'valve_policy_mismatch' -and $r.read -eq 0 -and ([string]$r.why).Contains('reads 0')) 'readback: the PLC reads hold but drop is configured: valve_policy_mismatch'
+    $r = Test-HeadPlcValvePolicyReadback (New-VpLink 'ARMED' 7 0.0 1000.0) 'hold' 1000.0
+    ExpectV ((-not $r.ok) -and $r.code -ceq 'valve_policy_mismatch') 'readback: a value that is no policy (7) is a mismatch against hold'
+    $r = Test-HeadPlcValvePolicyReadback (New-VpLink 'ARMED' 7 0.0 1000.0) 'drop' 1000.0
+    ExpectV ((-not $r.ok) -and $r.code -ceq 'valve_policy_mismatch') 'readback: a value that is no policy (7) is a mismatch against drop'
+    $r = Test-HeadPlcValvePolicyReadback (New-VpLink 'ARMED' $null 0.0 1000.0) 'hold' 1000.0
+    ExpectV ((-not $r.ok) -and $r.code -ceq 'valve_policy_mismatch' -and $r.read -eq -1 -and ([string]$r.why).Contains('no readable valve_policy field')) 'readback: no valve_policy field is a mismatch that says so'
+    $r = Test-HeadPlcValvePolicyReadback (New-VpLink 'ARMED' 'x' 0.0 1000.0) 'hold' 1000.0
+    ExpectV ((-not $r.ok) -and $r.code -ceq 'valve_policy_mismatch' -and ([string]$r.why).Contains('no readable valve_policy field')) 'readback: a valve_policy field that is not digits is a mismatch that says so'
+    foreach ($sn in @('IDLE', 'STOP_LATCHED', 'WDOG_TRIPPED', 'FAULT', 'armed', '')) {
+        $r = Test-HeadPlcValvePolicyReadback (New-VpLink $sn 0 0.0 1000.0) 'hold' 1000.0
+        ExpectV ((-not $r.ok) -and $r.code -ceq 'valve_policy_mismatch' -and ([string]$r.why).Contains('not ARMED')) ('readback: state ''' + $sn + ''' is not ARMED, so a matching value is not accepted')
+    }
+    $r = Test-HeadPlcValvePolicyReadback (New-VpLink 'ARMED' 0 0.0 1000.0) 'hold' 1400.0
+    ExpectV ((-not $r.ok) -and $r.code -ceq 'valve_policy_mismatch' -and ([string]$r.why).Contains('stale')) 'readback: an ST line that arrived 400 ms ago is stale, so a matching value is not accepted'
+    $r = Test-HeadPlcValvePolicyReadback (New-VpLink 'ARMED' 0 400.0 1000.0) 'hold' 1000.0
+    ExpectV ((-not $r.ok) -and $r.code -ceq 'valve_policy_mismatch' -and ([string]$r.why).Contains('stale')) 'readback: an ST line that was 400 ms old when written is stale'
+    $r = Test-HeadPlcValvePolicyReadback (New-VpLink 'ARMED' 0 0.0 1000.0) 'hold' 1250.0
+    ExpectV ($r.ok) 'readback: an ST line 250 ms old is fresh'
+    $noSt = New-HeadLinkState
+    $r = Test-HeadPlcValvePolicyReadback $noSt 'hold' 1000.0
+    ExpectV ((-not $r.ok) -and $r.code -ceq 'valve_policy_mismatch' -and ([string]$r.why).Contains('no status line has been read')) 'readback: a link that has read no ST is a mismatch that says so'
+    $r = Test-HeadPlcValvePolicyReadback $null 'hold' 1000.0
+    ExpectV ((-not $r.ok) -and $r.code -ceq 'valve_policy_mismatch' -and ([string]$r.why).Contains('no status line has been read')) 'readback: no link at all is a mismatch that says so'
+    foreach ($pn in @('', 'Hold', 'DROP', 'keep')) {
+        $r = Test-HeadPlcValvePolicyReadback (New-VpLink 'ARMED' 0 0.0 1000.0) $pn 1000.0
+        ExpectV ((-not $r.ok) -and $r.code -ceq 'valve_policy_mismatch' -and ([string]$r.why).Contains('no valid configured policy')) ('readback: the configured name ''' + $pn + ''' is not a policy, so even a valve_policy of 0 is not accepted')
+    }
+}
+try {
+    $script:vverbose = $true
+    [void](Test-ValveBehaviour)
+    $fails = $fails + $script:vfails
+    if ($script:vfails -eq 0) { '  ok    (D) every by-value check of the policy holds on the unmutated code' }
+    else { 'FAIL  (D) ' + $script:vfails + ' by-value check(s) of the policy fail on the unmutated code, so the mutants prove nothing' }
+}
+catch {
+    'FAIL  (D) the by-value policy checks threw: ' + $_.Exception.Message + ' at ' + [string]$_.InvocationInfo.ScriptLineNumber
+    $fails = $fails + 1
+}
+
+# The three policy functions send nothing and read no clock: no call that sends, submits, sleeps or reads a time appears in their text.
+try {
+    $vpBad = @()
+    foreach ($vn in @('Get-HeadPlcValvePolicy', 'Get-HeadPlcResolvedValvePolicy', 'Test-HeadPlcValvePolicyReadback')) {
+        $vt = Get-FnTextAny $vn
+        if ($vt.Length -lt 50) { $vpBad += ($vn + ' text not found') }
+        foreach ($forbidden in @('Send-Head', 'Submit-Head', 'Start-Sleep', 'Get-MonoMs', 'Get-Date', '[DateTime]', 'Socket', 'WriteAllText', 'Set-Content', 'Out-File')) {
+            if ($vt.Contains($forbidden)) { $vpBad += ($vn + ' contains ' + $forbidden) }
+        }
+    }
+    if ($vpBad.Count -eq 0) { '  ok    (D) the three policy functions send nothing, write nothing and read no clock' }
+    else { 'FAIL  (D) ' + ($vpBad -join '; '); $fails = $fails + 1 }
+} catch { 'FAIL  (D) the static check of the policy functions threw: ' + $_.Exception.Message; $fails = $fails + 1 }
+
+# The mutants: each check taken out of the function text in turn must fail the by-value checks.
+$vMutants = @(
+    @{ id = 'V1'; fn = 'Test-HeadPlcValvePolicyReadback'; from = 'if ($state -cne ''ARMED'') {'; to = 'if ($false) {'; what = 'the ARMED test of the readback (D118 is the default before an ARM)' },
+    @{ id = 'V2'; fn = 'Test-HeadPlcValvePolicyReadback'; from = 'if (Test-HeadPlcStStale $hl $nowMs) {'; to = 'if ($false) {'; what = 'the staleness test of the readback' },
+    @{ id = 'V3'; fn = 'Test-HeadPlcValvePolicyReadback'; from = 'if ($read -ne [long]$want) {'; to = 'if ($false) {'; what = 'the comparison of the value read with the configured code' },
+    @{ id = 'V4'; fn = 'Test-HeadPlcValvePolicyReadback'; from = '$want = [int]$script:HeadPlcValvePolicyCodes[$policyName]'; to = '$want = 1 - [int]$script:HeadPlcValvePolicyCodes[$policyName]'; what = 'the configured code (hold and drop swapped)' },
+    @{ id = 'V5'; fn = 'Test-HeadPlcValvePolicyReadback'; from = 'if ($read -lt 0) {'; to = 'if ($false) {'; what = 'the unreadable-field answer (its reason)' },
+    @{ id = 'V6'; fn = 'Test-HeadPlcValvePolicyReadback'; from = 'if (($null -eq $hl) -or ($null -eq $hl.st)) {'; to = 'if ($false) {'; what = 'the missing-status answer (its reason)' },
+    @{ id = 'V7'; fn = 'Test-HeadPlcValvePolicyReadback'; from = '$code = ''valve_policy_mismatch'''; to = '$code = ''head_plc_config_mismatch'''; what = 'the code of a mismatch' },
+    @{ id = 'V8'; fn = 'Test-HeadPlcValvePolicyReadback'; from = 'if (($policyName -cne ''hold'') -and ($policyName -cne ''drop'')) {'; to = 'if ($false) {'; what = 'the check that the configured name is a policy' },
+    @{ id = 'V9'; fn = 'Get-HeadPlcResolvedValvePolicy'; from = 'if (($kind -cne ''plc-sim'') -and ($kind -cne ''plc-bench'')) {'; to = 'if ($false) {'; what = 'the backend test of the accessor (a latched refused still gives a word)' },
+    @{ id = 'V10'; fn = 'Get-HeadPlcResolvedValvePolicy'; from = 'if (($name -cne ''hold'') -and ($name -cne ''drop'')) {'; to = 'if ($false) {'; what = 'the name test of the accessor' },
+    @{ id = 'V11'; fn = 'Get-HeadPlcResolvedValvePolicy'; from = 'code = [int]$script:HeadPlcValvePolicyCodes[$name]; why = '''' }'; to = 'code = 1 - [int]$script:HeadPlcValvePolicyCodes[$name]; why = '''' }'; what = 'the CFG word of the accessor (hold and drop swapped)' }
+)
+$vKilled = 0
+$vTotal = 0
+foreach ($m in $vMutants) {
+    $orig = Get-FnTextAny $m.fn
+    $cnt = ([regex]::Matches($orig, [regex]::Escape($m.from))).Count
+    if ($cnt -ne 1) {
+        'FAIL      invalid ' + $m.id + ': its text occurs ' + $cnt + ' times in ' + $m.fn
+        $fails = $fails + 1
+        continue
+    }
+    $vTotal = $vTotal + 1
+    $mut = $orig.Replace($m.from, $m.to)
+    $status = 'survived'
+    try {
+        . ([scriptblock]::Create($mut))
+        $script:vverbose = $false
+        [void](Test-ValveBehaviour)
+        $script:vverbose = $true
+        if ($script:vfails -gt 0) { $status = 'killed' }
+    }
+    catch {
+        $script:vverbose = $true
+        $status = 'error'
+    }
+    . ([scriptblock]::Create($orig))
+    if ($status -ceq 'killed') {
+        $vKilled = $vKilled + 1
+        '  killed    ' + $m.id + '  ' + $m.what
+    } else {
+        'FAIL      ' + $status + ' ' + $m.id + '  ' + $m.what
+        $fails = $fails + 1
+    }
+}
+$script:vverbose = $false
+[void](Test-ValveBehaviour)
+$vRestore = $script:vfails
+$script:vverbose = $true
+if ($vRestore -ne 0) { 'FAIL  (D) after the policy mutants the originals do not hold (' + $vRestore + ' fail)'; $fails = $fails + 1 }
+else { '  ok    (D) the originals are restored after the policy mutants' }
+'policy mutants: ' + $vKilled + ' killed of ' + $vTotal
+$script:headBackend = ''
+$script:headPlcValvePolicy = ''
+
+# The pin on the arm sequence (docs/HEAD-BACKEND.md section 4.2, steps 7 and 9; docs/SAFETY-RESIDUALS.md step S14): if Invoke-HeadPlcArm is written, its
+# text must read the resolved policy, then send ARM, then call the readback. The function returns the problems it finds in a text. The caller decides
+# what a missing Invoke-HeadPlcArm means: today it is not written, so the pin is dormant.
+function Get-ArmValvePinProblems([string]$armText) {
+    $problems = @()
+    $iPol = $armText.IndexOf('Get-HeadPlcResolvedValvePolicy', [System.StringComparison]::Ordinal)
+    $iRead = $armText.IndexOf('Test-HeadPlcValvePolicyReadback', [System.StringComparison]::Ordinal)
+    if ($iPol -lt 0) { $problems += 'Invoke-HeadPlcArm never reads the resolved policy (Get-HeadPlcResolvedValvePolicy), so no CFG word comes from the config' }
+    if ($iRead -lt 0) { $problems += 'Invoke-HeadPlcArm never calls Test-HeadPlcValvePolicyReadback, so no policy is read back after ARM' }
+    if (($iPol -ge 0) -and ($iRead -ge 0)) {
+        $mid = ''
+        if ($iRead -gt $iPol) { $mid = $armText.Substring($iPol, $iRead - $iPol) }
+        if (($iRead -lt $iPol) -or (-not [regex]::IsMatch($mid, '\bARM\b'))) { $problems += 'the policy must be read, then ARM sent, then the readback called, in that order' }
+    }
+    return $problems
+}
+try {
+    $goodArm = "function Invoke-HeadPlcArm {`n  `$vp = Get-HeadPlcResolvedValvePolicy`n  # send the config, then ARM`n  Submit-HeadPlcLine 'REQ op=ARM'`n  `$rb = Test-HeadPlcValvePolicyReadback `$hl 'hold' 0`n}"
+    $noRead = "function Invoke-HeadPlcArm {`n  `$vp = Get-HeadPlcResolvedValvePolicy`n  Submit-HeadPlcLine 'REQ op=ARM'`n}"
+    $noPol = "function Invoke-HeadPlcArm {`n  Submit-HeadPlcLine 'REQ op=ARM'`n  `$rb = Test-HeadPlcValvePolicyReadback `$hl 'hold' 0`n}"
+    $readFirst = "function Invoke-HeadPlcArm {`n  `$vp = Get-HeadPlcResolvedValvePolicy`n  `$rb = Test-HeadPlcValvePolicyReadback `$hl 'hold' 0`n  Submit-HeadPlcLine 'REQ op=ARM'`n}"
+    $polAfter = "function Invoke-HeadPlcArm {`n  Submit-HeadPlcLine 'REQ op=ARM'`n  `$rb = Test-HeadPlcValvePolicyReadback `$hl 'hold' 0`n  `$vp = Get-HeadPlcResolvedValvePolicy`n}"
+    $noArm = "function Invoke-HeadPlcArm {`n  `$vp = Get-HeadPlcResolvedValvePolicy`n  `$rb = Test-HeadPlcValvePolicyReadback `$hl 'hold' 0`n}"
+    Check (@(Get-ArmValvePinProblems $goodArm).Count -eq 0) '(D) pin: a sequence that reads the policy, sends ARM, then calls the readback passes the pin'
+    Check (@(Get-ArmValvePinProblems $noRead).Count -ge 1) '(D) pin: a sequence with no readback call is caught'
+    Check (@(Get-ArmValvePinProblems $noPol).Count -ge 1) '(D) pin: a sequence that never reads the resolved policy is caught'
+    Check (@(Get-ArmValvePinProblems $readFirst).Count -ge 1) '(D) pin: a readback before ARM is caught'
+    Check (@(Get-ArmValvePinProblems $polAfter).Count -ge 1) '(D) pin: a policy read after the readback is caught'
+    Check (@(Get-ArmValvePinProblems $noArm).Count -ge 1) '(D) pin: a sequence with no ARM between the policy and the readback is caught'
+    $armText = ''
+    try { $armText = Get-FnTextAny 'Invoke-HeadPlcArm' } catch { $armText = '' }
+    if ($armText.Length -eq 0) {
+        '  note  (D) Invoke-HeadPlcArm is not written (step S11, open): the pin on the arm sequence is dormant, and hold is wired to nothing yet'
+    } else {
+        $armProblems = @(Get-ArmValvePinProblems $armText)
+        Check ($armProblems.Count -eq 0) ('(D) Invoke-HeadPlcArm reads the policy, sends ARM and calls the readback, in that order' + $(if ($armProblems.Count -gt 0) { ': ' + ($armProblems -join '; ') } else { '' }))
+    }
+} catch { 'FAIL  (D) the pin checks threw: ' + $_.Exception.Message; $fails = $fails + 1 }
 
 "failures: $fails"
 if ($fails -gt 0) { exit 1 }

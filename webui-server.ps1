@@ -1369,6 +1369,15 @@ function Get-HeadPingProblemText([string]$status) {
 # travel limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected; the vendor boards
 # acknowledge nothing; and the effect of 106r on a Z lift is unproven.
 function Get-HeadRebootedText {
+    # Step S12b (docs/HEAD-BACKEND.md section 4.1): under plc-sim and plc-bench the flag is derived from the head PLC's own status
+    # (Update-HeadPlcNeedsReset), and the text names that cause: a restart (BOOT_COUNT), a failed contract check, a latched stop or a fault.
+    # It never mentions the vendor's UDP port, which carries nothing under a head PLC. Under vendor-udp the text below is unchanged. The text
+    # is a statement of what the host read; it is not a safety function, and the residuals above hold.
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        $plcWhy = [string]$script:headPlcResetText
+        if ($plcWhy -eq '') { $plcWhy = 'the head PLC needs a reset' }
+        return ("The head PLC is not ready for head motion: " + $plcWhy + ". Nothing was sent.")
+    }
     return ("The head board restarted (it announced itself on UDP 6666 at " + [string]$machineState.head_restarted_at + ", after this session's head reset), and its lifts ignore motion until the head reset has run again. Press Reset first. Nothing was sent.")
 }
 
@@ -2353,7 +2362,12 @@ function Update-BoardLiveness($now = $null) {
     try { $portCode = [string](Get-BoardRxProblemCode) } catch { $portCode = "state_unreadable" }
     if ($portCode) { [void]$alerts.Add(@{ code = 'port_unbound'; detail = $portCode }) }
     if ($machineState.gantry_stream_silent) { [void]$alerts.Add(@{ code = 'gantry_silent'; detail = [string]$machineState.gantry_stream_age_ms }) }
-    if ($machineState.head_needs_reset) { [void]$alerts.Add(@{ code = 'head_restarted'; detail = [string]$machineState.head_restarted_at }) }
+    if ($machineState.head_needs_reset) {
+        # Step S12b (section 4.1): under a head PLC backend the head_restarted chip shows for a BOOT_COUNT change only. A latched or faulted PLC is
+        # not a restart, and a disarmed PLC is normally watchdog-tripped. Under vendor-udp the chip is as it was.
+        $plcQuiet = ((([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) -and ([string]$script:headPlcResetCause -cne 'boot_count'))
+        if (-not $plcQuiet) { [void]$alerts.Add(@{ code = 'head_restarted'; detail = [string]$machineState.head_restarted_at }) }
+    }
     if ($machineState.gantry_board_restarted) { [void]$alerts.Add(@{ code = 'gantry_restarted'; detail = [string]$machineState.gantry_restarted_at }) }
     $machineState.board_alerts = @($alerts.ToArray())
 }
@@ -7240,6 +7254,9 @@ function Move-NozzleZPlc([int]$noz, [int]$steps) {
                 $script:headPlcLastCode = [string]$r.code
                 return ('Head PLC refused the Z move (' + [string]$r.code + '): ' + [string]$r.why + '.')
             }
+            # Step S12b (section 2.4): the nozzle's newest Z ticket, which the executor's wait_z reads (Get-NozzleZWaitState).
+            if ($null -eq $script:headPlcZTicket) { $script:headPlcZTicket = @{} }
+            $script:headPlcZTicket[[string]$noz] = [long]$r.ticket
             return ""
         } catch {
             $script:headPlcLastCode = 'head_plc_threw'
@@ -7344,6 +7361,67 @@ function Apply-HeadPlcTicketRows {
                 $msg = 'head PLC ticket ' + [string]$row.ticket + ': ' + [string]$row.outcome + ' (op ' + [string]$row.op + ', seq ' + $seqText + ')'
                 Write-Journal "head.plc_ticket" $msg $row ""
             }
+        } catch { }
+    }
+}
+
+# Step S12b (docs/HEAD-BACKEND.md sections 2.4 and 4.1; docs/SAFETY-RESIDUALS.md, step S12b): what the executor's wait_z reads under a PLC backend.
+# The dispatcher is here and not in cycle.ps1, so that cycle.ps1 names no function of headplc.ps1 (section 9.4). The answer is @{ state; code; text }:
+# state 'wait' while the nozzle's newest Z ticket (recorded by Move-NozzleZPlc) is SUBMITTED, QUEUED, WRITING or ACKED, 'done' when it is DONE or none
+# was recorded, and 'refused' (with a head_plc_ticket_* code and a text) when it ended REFUSED, EXPIRED, LOST or DROPPED, or when the check itself could not
+# run (fail closed). Under vendor-udp it answers 'done' and reads nothing, and the executor does not call it there. Sends nothing and moves nothing.
+# WARNING: not a safety function. A ticket state is what the sidecar reported, and DONE is the host's reading of ST. The standing residuals of
+# docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard
+# interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing.
+function Get-NozzleZWaitState([int]$noz) {
+    $ans = @{ state = 'done'; code = ''; text = '' }
+    if ([string]$script:headBackend -clike 'plc-*') {
+        $ans.state = 'refused'
+        $ans.code = 'head_plc_ticket_unreadable'
+        $ans.text = ('The head PLC Z ticket of nozzle ' + [string]$noz + ' could not be read, so the move is not known to have finished. Nothing was sent.')
+        if ($null -ne ${function:Get-HeadPlcZWaitState}) {
+            try {
+                $zid = [long]0
+                if (($null -ne $script:headPlcZTicket) -and $script:headPlcZTicket.ContainsKey([string]$noz)) { $zid = [long]$script:headPlcZTicket[[string]$noz] }
+                $zt = $null
+                if ($null -ne $script:headLink) { $zt = $script:headLink.tickets }
+                $w = Get-HeadPlcZWaitState $zt $zid
+                $ans.state = [string]$w.state
+                $ans.code = ''
+                $ans.text = ''
+                if ($ans.state -ceq 'refused') {
+                    $ans.code = [string]$w.code
+                    $ans.text = ('The head PLC Z move of nozzle ' + [string]$noz + ' did not complete (' + [string]$w.why + '), so the lift may or may not have moved. Nothing more was sent.')
+                }
+            } catch { }
+        }
+    }
+    return $ans
+}
+
+# Step S12b (section 4.1, the narrowing): the tick's derivation of head_needs_reset under plc-sim and plc-bench, from the newest ST and the link state
+# and never from the vendor 6666 link_up word. The first status read is the baseline of BOOT_COUNT (the acknowledge path, the Reset dialog and ACKRESTART,
+# is not written, so nothing moves the baseline afterwards and a later change stays set until the server restarts). It writes the flag, the time it was
+# first set, the cause ($script:headPlcResetCause: boot_count, contract, latched or fault) and its text. Under vendor-udp it does nothing. Sends nothing.
+# WARNING: not a safety function. It reads what the sidecar reported and refuses head motion for it; it stops no device. The standing residuals of
+# docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard
+# interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; residual 8 is open.
+function Update-HeadPlcNeedsReset {
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        try {
+            $hl = $script:headLink
+            if (($null -eq $hl) -or ($null -eq ${function:Get-HeadPlcResetNeed})) { return }
+            $need = Get-HeadPlcResetNeed $hl $script:headPlcBootAck
+            if (($null -eq $script:headPlcBootAck) -and ([long]$need.boot -ge 0)) { $script:headPlcBootAck = [long]$need.boot }
+            $was = [bool]$machineState.head_needs_reset
+            $machineState.head_needs_reset = [bool]$need.need
+            if ([bool]$need.need) {
+                if ((-not $was) -or ($null -eq $machineState.head_restarted_at)) { $machineState.head_restarted_at = [DateTime]::UtcNow.ToString('o') }
+            } else {
+                $machineState.head_restarted_at = $null
+            }
+            $script:headPlcResetCause = [string]$need.cause
+            $script:headPlcResetText = [string]$need.text
         } catch { }
     }
 }
@@ -9746,6 +9824,8 @@ function Update-HeadPlcLink {
     }
     if ($null -ne ${function:Update-GantryTokenRelease}) { try { [void](Update-GantryTokenRelease) } catch { } }
     if ($null -ne ${function:Sync-HeadPlcZHeights}) { Sync-HeadPlcZHeights }
+    # Step S12b (section 4.1): head_needs_reset, derived from the newest ST and the link state. It sits behind the backend test in its own function.
+    if ($null -ne ${function:Update-HeadPlcNeedsReset}) { Update-HeadPlcNeedsReset }
 }
 
 # One pass of the head PLC link on the main thread (section 7.1, step S7b). It runs once per pass of the main loop, after the tick, and never

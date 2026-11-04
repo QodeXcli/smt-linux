@@ -502,6 +502,9 @@ function Get-RunPlanFacts {
     if ($null -eq $g) { $g = Get-GantryOffTargetRefusal }
     $f.gantry_problem = $g
     $f.head_rebooted = [bool]$machineState.head_needs_reset
+    # Step S12b (section 4.1): under a head PLC backend the plan check's head_rebooted is the BOOT_COUNT case only. A disarmed PLC is normally
+    # watchdog-tripped, which is not a restart, and the preflight and the watch below still see every cause.
+    if ($f.head_rebooted -and (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) -and ([string]$script:headPlcResetCause -cne 'boot_count')) { $f.head_rebooted = $false }
     $f.head_problem = [string](Get-RunPlanHeadProblem)
     $f.gantry_board_restarted = [bool]$machineState.gantry_board_restarted
     $f.gantry_restarted_at = [string]$machineState.gantry_restarted_at
@@ -1646,6 +1649,11 @@ function Get-RunPreflightProblem($nozzles, [bool]$pickMode) {
     if (-not [bool]$machineState.datum_set) { return @{ code = 'datum_lost'; text = "No datum is set, so no gantry position can be trusted" } }
     $sr = Get-StopRefusal
     if ($null -ne $sr) { return @{ code = [string]$sr.code; text = [string]$sr.text } }
+    # Step S12b (section 4.1): under a head PLC backend the flag is derived from the PLC's status, and its fault code follows its cause
+    # (Get-RunFaultForResetCause), with the text that names it. The vendor line below is unchanged and is not reached by this branch.
+    if ([bool]$machineState.head_needs_reset -and (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench'))) {
+        return @{ code = (Get-RunFaultForResetCause ([string]$script:headPlcResetCause)); text = [string](Get-HeadRebootedText) }
+    }
     if ([bool]$machineState.head_needs_reset) { return @{ code = 'head_rebooted'; text = "The head board announced itself again after the last head reset, so its lifts are not where they were believed to be" } }
     $hp = [string](Get-RunPlanHeadProblem)
     if ($hp -ne "") { return @{ code = 'head_unreachable'; text = $hp } }
@@ -1699,6 +1707,10 @@ function Get-RunWatchProblem($r) {
     if (-not [bool]$machineState.datum_set) { return @{ code = 'datum_lost'; text = "The datum was forgotten during the run" } }
     if (Test-RunOtherDatum ([string]$r.datum_id) ([string]$r.datum_source) ([string]$machineState.datum_id) ([string]$machineState.datum_source)) {
         return @{ code = 'datum_changed'; text = "A different datum was set during the run, so its positions are in another frame" }
+    }
+    # Step S12b (section 4.1): as in the preflight, the cause decides the fault under a head PLC backend. The vendor line below is unchanged.
+    if ([bool]$machineState.head_needs_reset -and (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench'))) {
+        return @{ code = (Get-RunFaultForResetCause ([string]$script:headPlcResetCause)); text = [string](Get-HeadRebootedText) }
     }
     if ([bool]$machineState.head_needs_reset) { return @{ code = 'head_rebooted'; text = "The head board announced itself again during the run" } }
     if ([bool]$machineState.gantry_stream_silent) { return @{ code = 'gantry_board_silent'; text = "The gantry board's position stream went silent during the run" } }
@@ -2148,6 +2160,7 @@ function Resolve-RunRefusal($r, $refusal) {
     elseif ($text -like 'ZMC refused*' -or $text -like 'The * profile was not written*' -or $text -like 'The Y MOVE was not sent*') { $fc = 'zmc_move_refused' }
     elseif ($text -like 'ZMC not answering*' -or $text -like 'ZMC not connected*') { $fc = 'zmc_not_answering' }
     elseif ($zmcSilent -and ($text -like 'Gantry moving*' -or $text -like 'Axes still moving*')) { $fc = 'zmc_not_answering' }
+    elseif ([bool]$machineState.head_needs_reset -and (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench'))) { $fc = Get-RunFaultForResetCause ([string]$script:headPlcResetCause) }
     elseif ([bool]$machineState.head_needs_reset) { $fc = 'head_rebooted' }
     elseif ($text -like 'Head board command not delivered: the * datagram * could not be sent*') { $fc = 'frame_not_sent' }
     elseif ($text -like 'Head board command not delivered*') { $fc = 'head_unreachable' }
@@ -2169,6 +2182,19 @@ function Get-RunFaultForRefusalCode([string]$code) {
     if ($code -cmatch '^head_plc_(link_down|link_lost|contract|stop_leg_down|reconnect_busy)$') { return 'head_plc_link' }
     if ($code -cmatch '^head_plc_(fault|pulse_engine|watchdog)$') { return 'head_plc_fault' }
     return 'head_plc_refused'
+}
+
+# Step S12b (section 4.1): the run fault that a set head_needs_reset names under a head PLC backend, by its cause. Pure. boot_count is head_rebooted
+# (the PLC restarted, so its lifts are where nobody knows), contract is head_plc_link (the contract check failed, as Get-RunFaultForRefusalCode maps
+# head_plc_contract), and latched, fault or no recorded cause is head_plc_fault (section 4.1: a latched state maps to head_plc_fault; with no cause
+# recorded the answer leans to the fault, never to a restart that did not happen). The run fault codes are on Get-RunFaultCodes' list.
+# ⚠ Residuals, restated: a refusal stops a run from going on; it does not stop a device, and nothing on the head PLC, the ZMC or a drive enforces it.
+# The E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock; no controller or drive
+# enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing.
+function Get-RunFaultForResetCause([string]$cause) {
+    if ($cause -ceq 'boot_count') { return 'head_rebooted' }
+    if ($cause -ceq 'contract') { return 'head_plc_link' }
+    return 'head_plc_fault'
 }
 
 # --- the feeder stroke -----------------------------------------------------------------------------------------------------------
@@ -2673,6 +2699,24 @@ function Invoke-RunOp($r, $op) {
     }
 
     if ($k -ceq 'wait_z') {
+        # Step S12b (section 2.4): under a head PLC backend the wait is on the nozzle's Z ticket, read through Get-NozzleZWaitState (the server's
+        # dispatcher: this file names no function of the head PLC's own file). The wait applies only when this run's last Z op issued a move
+        # (tmark_z is set by it and cleared here), so a Z op that had nothing to do is not made to wait on a ticket that is not its own.
+        # 'wait' keeps the op current; 'refused' (a ticket that ended REFUSED, EXPIRED, LOST or DROPPED, or that could not be read) goes to
+        # Resolve-RunRefusal, whose code-first mapping reports it; anything else is done. The vendor lines below are unchanged and are not
+        # reached under a head PLC backend. ⚠ DONE is the host's reading of ST, not a measurement of a lift. Residuals, restated: the E-stop is
+        # single-channel and needs a person; no EDM; no guard interlock; no controller- or drive-enforced travel limit; racking undetected; the
+        # vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+        if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+            if ($null -ne $r.tmark_z) {
+                $zw = Get-NozzleZWaitState $n
+                if ([string]$zw.state -ceq 'wait') { return 'wait' }
+                if ([string]$zw.state -ceq 'refused') { return (Resolve-RunRefusal $r (New-ActuatorRefusal ([string]$zw.text) ([string]$zw.code))) }
+                $r.timers.z_ms = [double]$r.timers.z_ms + ($now - [double]$r.tmark_z)
+                $r.tmark_z = $null
+            }
+            return 'done'
+        }
         $zs = $null
         if ($null -ne $machineState.z_state) { $zs = $machineState.z_state["z_$n"] }
         if ($null -ne $zs -and $null -ne $zs.busy_until_ms -and $now -lt [double]$zs.busy_until_ms) { return 'wait' }

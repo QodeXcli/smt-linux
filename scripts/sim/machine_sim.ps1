@@ -13,6 +13,10 @@
 #     rotations counted in steps, 24 valves, the parameter frames, 101w answered by z1..zN and P, and 106r that is ignored by the
 #     lifts or freezes them (a switch, because its effect is unproven);
 #   - the gantry board (192.168.1.116:1000): the 80 feeders, the pump, the stop frames. It acknowledges nothing;
+#   - (step S12b) a lift SETTER, MachineSim.SetLift: the count mirror of scripts/sim/head_plc_sim.ps1, the fake head PLC sidecar, which moves the
+#     PHYSICAL lifts when ITS PLC starts a Z move, so that the monitors below judge a head PLC backend as they judge the vendor one. It counts no
+#     head frame and logs none (HeadFrames and the timeline are untouched: under a head PLC backend this model's head board receives nothing).
+#     The world is still brought up under vendor-udp (Reset-SimWorld) and then switched, because the PLC arm sequence is not written;
 #   - the world: the feeders' pockets, the board's surface (a plane), and the real nozzle offsets and tip deltas;
 #   - the parts (plan step 20, opt-in: Reset-SimWorld @{ pick = $true }): a feeder's stroke presents a part at its pocket, a nozzle whose vacuum
 #     is open (with the pump running, which the operator started: the cycle never switches it) and whose tip reaches the part's depth picks it,
@@ -302,7 +306,7 @@ public static class MachineSim {
         for (int n = 0; n < 13; n++) { ZFrom[n] = 0.0; ZTo[n] = 0.0; ZT0[n] = 0.0; ZDur[n] = 0.0; ZMaxSeen[n] = 0.0; MissingZ[n] = false; RSteps[n] = 0; below[n] = false; }
         for (int v = 0; v < 25; v++) Valve[v] = false;
         VacuumOpens = 0; BlowOpens = 0; ValveFrames = 0; Stop106Effect = 0; Stop106Count = 0; UpFactor = 1.0; HeadRebooted = false; RebootAcceptMoves = 0; rebootLeft = 0; IgnoredMoves = 0;
-        HeadSeq = 0; HeadLossAt = 0; HeadFrames = 0; HeadSendFails = 0; HeadLinkDown = false; ZReports = false; ZDownCmds = 0; ZUpCmds = 0; RCmds = 0; MinAirMm = 1e9;
+        HeadSeq = 0; HeadLossAt = 0; HeadFrames = 0; HeadSendFails = 0; HeadLinkDown = false; ZReports = false; ZDownCmds = 0; ZUpCmds = 0; RCmds = 0; LiftSets = 0; MinAirMm = 1e9;
         for (int f = 0; f < 81; f++) { FeederState[f] = 0; Strokes[f] = 0; FeederQs[f] = 0; }
         Pump = false; PumpFrames = 0; GantryFrames = 0; GantryLinkDown = false; GantrySendFails = 0;
         PartModel = false; Bins.Clear(); OnStep = null; Picked = 0; InBin = 0; Lost = 0; Skipped = 0; QFrames = 0; QFramesMoving = 0; KFramesMoving = 0;
@@ -317,7 +321,7 @@ public static class MachineSim {
     // The counters and the records the bring-up (head reset, ARM, datum) made are not the scenario's: they start from zero here. The
     // physical state (positions, lifts, R steps, valves, feeders, the stop and the violations) is NOT touched.
     public static void ClearCounters() {
-        ZmcCalls = 0; ZmcQueries = 0; ValveFrames = 0; VacuumOpens = 0; BlowOpens = 0; ZDownCmds = 0; ZUpCmds = 0; RCmds = 0;
+        ZmcCalls = 0; ZmcQueries = 0; ValveFrames = 0; VacuumOpens = 0; BlowOpens = 0; ZDownCmds = 0; ZUpCmds = 0; RCmds = 0; LiftSets = 0;
         HeadFrames = 0; PumpFrames = 0; GantryFrames = 0; Stop106Count = 0; IgnoredMoves = 0;
         Forbidden.Clear(); StopMismatches.Clear(); MaxRackMm = 0.0;
         for (int f = 0; f < 81; f++) { FeederQs[f] = 0; Strokes[f] = 0; }
@@ -850,15 +854,39 @@ public static class MachineSim {
         if (tgt > MaxZMm) tgt = MaxZMm;
         if (downMm > 0.0) {
             ZDownCmds++;
-            if (GantryMoving()) Violate("z_down_moving", "n" + n + "|m" + MoveSerial, "a Z-down frame for nozzle " + n + " reached the head board while the gantry was moving");
-            if (PartModel) {
-                int fz = FeederAt(TipX(n), TipY(n));
-                if (fz > 0 && (FeederState[fz] == 1 || StrokeBusy[fz] || Now - FeederRestAt[fz] < FeederSettle[fz])) Violate("descent_before_settle", "n" + n + "|f" + fz + "|m" + MoveSerial, "a Z-down frame for nozzle " + n + " reached the head board over feeder " + fz + " " + (Now - FeederRestAt[fz]).ToString("0", CultureInfo.InvariantCulture) + " ms after its stroke ended (settle " + FeederSettle[fz].ToString("0", CultureInfo.InvariantCulture) + " ms), or while it is energised or has frames queued");
-            }
+            ZDownChecks(n);
         } else ZUpCmds++;
         ZFrom[n] = cur; ZTo[n] = tgt; ZT0[n] = Now;
         ZDur[n] = (TrueBaseMs[n] + TrueMsPerMm[n] * Math.Abs(tgt - cur)) * (downMm > 0.0 ? 1.0 : UpFactor);
         if (ZReports) { SimReport r = new SimReport(); r.Board = "head"; r.Text = "z," + Math.Abs(wire).ToString(CultureInfo.InvariantCulture) + ",s"; r.At = Now + ZDur[n]; zPending.Add(r); }
+    }
+
+    // The monitors a Z move DOWN is judged by, at the moment it starts (the vendor frame's, and the head PLC mirror's below): a Z down while the gantry
+    // moves, and with the parts model a nozzle going down over a feeder whose stroke has not settled.
+    private static void ZDownChecks(int n) {
+        if (GantryMoving()) Violate("z_down_moving", "n" + n + "|m" + MoveSerial, "a Z-down frame for nozzle " + n + " reached the head board while the gantry was moving");
+        if (PartModel) {
+            int fz = FeederAt(TipX(n), TipY(n));
+            if (fz > 0 && (FeederState[fz] == 1 || StrokeBusy[fz] || Now - FeederRestAt[fz] < FeederSettle[fz])) Violate("descent_before_settle", "n" + n + "|f" + fz + "|m" + MoveSerial, "a Z-down frame for nozzle " + n + " reached the head board over feeder " + fz + " " + (Now - FeederRestAt[fz]).ToString("0", CultureInfo.InvariantCulture) + " ms after its stroke ended (settle " + FeederSettle[fz].ToString("0", CultureInfo.InvariantCulture) + " ms), or while it is energised or has frames queued");
+        }
+    }
+
+    // Step S12b: the count mirror of the head PLC fake (scripts/sim/head_plc_sim.ps1). The fake's PLC starts a Z move to a target (mm down, positive
+    // down) that takes durMs, and the PHYSICAL lift follows it from where it is now, so the monitors (drag, z_down_moving, crash and the rest) see a
+    // lift in motion and, once the time has passed, at its count's target. A move deeper than the last target is judged as a Z-down frame is.
+    // NO head frame is counted, logged or checked (HeadFrames, ZDownCmds and the timeline are untouched: the PLC is not the head board's UDP link),
+    // and the vendor board's reboot and missing-lift switches are not consulted. This is the author's model of a lift, not a measurement of one.
+    public static int LiftSets = 0;
+    public static void SetLift(int n, double downMm, double durMs) {
+        if (n < 1 || n > 12) return;
+        double cur = TrueZ(n);
+        double tgt = downMm;
+        if (tgt < 0.0) tgt = 0.0;
+        if (tgt > MaxZMm) tgt = MaxZMm;
+        LiftSets++;
+        if (tgt > ZTo[n] + 1e-9) ZDownChecks(n);
+        ZFrom[n] = cur; ZTo[n] = tgt; ZT0[n] = Now;
+        ZDur[n] = durMs;
     }
 
     // The head board restarts: it announces itself, and its lifts take rebootLeft more moves, then ignore motion until 101w.

@@ -2867,6 +2867,79 @@ function Get-HeadPlcProblem([double]$nowMs) {
     return ''
 }
 
+# ---- Step S12b (docs/HEAD-BACKEND.md sections 2.4 and 4.1; docs/SAFETY-RESIDUALS.md, step S12b) ------------------------------------------
+# Two pure functions. Neither sends, writes or waits, and neither reads a clock: the caller hands them the link and the ticket table.
+# WARNING: not a safety function. Both read what the sidecar reported, and the host software that reads it may itself have failed. A refusal that
+# they cause stops a run from going on; it stops no device. The standing residuals of docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel
+# and needs a person; there is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit; racking
+# (Y1 against Y2) is undetected; residual 8 is open.
+
+# What a run's wait_z reads for one Z ticket (section 2.4). state is 'wait' while the ticket is SUBMITTED, QUEUED, WRITING or ACKED (WRITING is not
+# "sent", and ACKED is not "moved": a move is DONE only by the sweep over ST), 'done' when it is DONE, and 'refused' for any other state, with a
+# code that cycle.ps1's code-first mapping turns into the run fault head_plc_refused. REFUSED, EXPIRED and LOST are the three the section names. DROPPED
+# is refused as well: a dropped move did not run, and going on as if it had would record a height the lift never reached. A ticket id of zero or
+# less means no ticket was recorded for the nozzle: nothing is waited for. An id that the table does not hold, and a state this function does not
+# know, are refused (fail closed). Returns @{ state; code; why }.
+function Get-HeadPlcZWaitState($tickets, [long]$ticketId) {
+    if ($ticketId -le 0) { return @{ state = 'done'; code = ''; why = '' } }
+    $t = $null
+    if ($null -ne $tickets) { $t = $tickets[[string]$ticketId] }
+    if ($null -eq $t) { return @{ state = 'refused'; code = 'head_plc_ticket_lost'; why = 'LOST: the link holds no ticket ' + [string]$ticketId } }
+    $s = [string]$t.state
+    if (@('SUBMITTED', 'QUEUED', 'WRITING', 'ACKED') -ccontains $s) { return @{ state = 'wait'; code = ''; why = '' } }
+    if ($s -ceq 'DONE') { return @{ state = 'done'; code = ''; why = '' } }
+    $detail = [string]$t.why
+    $suffix = ''
+    if ($detail -ne '') { $suffix = ': ' + $detail }
+    if ($s -ceq 'REFUSED') { return @{ state = 'refused'; code = 'head_plc_ticket_refused'; why = 'REFUSED' + $suffix } }
+    if ($s -ceq 'EXPIRED') { return @{ state = 'refused'; code = 'head_plc_ticket_expired'; why = 'EXPIRED' + $suffix } }
+    if ($s -ceq 'LOST') { return @{ state = 'refused'; code = 'head_plc_ticket_lost'; why = 'LOST' + $suffix } }
+    if ($s -ceq 'DROPPED') { return @{ state = 'refused'; code = 'head_plc_ticket_dropped'; why = 'DROPPED' + $suffix } }
+    return @{ state = 'refused'; code = 'head_plc_ticket_refused'; why = ('a ticket state this software does not know (' + $s + ')') }
+}
+
+# Whether the head PLC needs a reset before head motion is accepted (section 4.1, narrowed), and why. Under a PLC backend head_needs_reset is
+# derived from the newest ST and the link state, never from the vendor 6666 link_up word. It is set only when:
+#   boot_count  BOOT_COUNT is not the baseline the caller holds (the last acknowledged restart; no baseline is no cause);
+#   contract    the contract check failed, which is how a changed LAYOUT_ID reaches the server (LINK st=contract_mismatch);
+#   latched     STATE is STOP_LATCHED or WDOG_TRIPPED;
+#   fault       FAULT is not zero.
+# It is NOT set because a nozzle is z_unhomed: that nozzle is gated per nozzle, and only the capped up move is allowed (New-HeadPlcZMoveOp). The
+# order is the order above, so a PLC that rebooted and is also latched reads boot_count (its lifts are where nobody knows). A link with no status
+# yet reads no cause: the link-down refusal covers it. Returns @{ need; cause; text; boot }, where boot is the BOOT_COUNT read (-1 when none), so that
+# the caller can take it as the baseline of the first status. The text is plain ASCII and never mentions the vendor's UDP port.
+function Get-HeadPlcResetNeed($hl, $bootAck) {
+    $none = @{ need = $false; cause = ''; text = ''; boot = [long]-1 }
+    if ($null -eq $hl) { return $none }
+    $f = $null
+    $boot = [long]-1
+    if ($null -ne $hl.st) {
+        $f = $hl.st.fields
+        $boot = Get-HeadPlcNumField $f 'boot'
+    }
+    $ack = [long]-1
+    if ($null -ne $bootAck) { try { $ack = [long]$bootAck } catch { $ack = [long]-1 } }
+    if (($null -ne $f) -and ($boot -ge 0) -and ($ack -ge 0) -and ($boot -ne $ack)) {
+        return @{ need = $true; cause = 'boot_count'; text = ('the head PLC restarted (BOOT_COUNT ' + [string]$ack + ' to ' + [string]$boot + ')'); boot = $boot }
+    }
+    if ([bool]$hl.contractBad) {
+        return @{ need = $true; cause = 'contract'; text = 'the head PLC program does not match this software (the contract check failed)'; boot = $boot }
+    }
+    if ($null -eq $f) { return $none }
+    $state = [string]$f['state']
+    if (($state -ceq 'STOP_LATCHED') -or ($state -ceq 'WDOG_TRIPPED')) {
+        $cause = [string]$f['cause']
+        if ($cause -ceq '') { $cause = 'unknown' }
+        return @{ need = $true; cause = 'latched'; text = ('the head PLC has a latched stop (state ' + $state + ', cause ' + $cause + ')'); boot = $boot }
+    }
+    $fault = Get-HeadPlcNumField $f 'fault'
+    if ($fault -ne 0) {
+        $fcode = Get-HeadPlcNumField $f 'fcode'
+        return @{ need = $true; cause = 'fault'; text = ('the head PLC reports a fault (fault code ' + [string]$fcode + ')'); boot = $boot }
+    }
+    return @{ need = $false; cause = ''; text = ''; boot = $boot }
+}
+
 # One pass of the head PLC link on the main thread (sections 2.4, 2.8 and 7.1; step S8). It sends the LEASE when one is due, drains what the
 # sidecar has sent without waiting, and returns the head-PLC cause that the drain or the lease found while the machine is armed, or ''. It never
 # enters the safe state: its caller does. It calls none of the tick's functions, because the stop-serving waits call it. A re-entrant call returns
@@ -2917,6 +2990,13 @@ function Step-HeadPlcLink([bool]$armed) {
 # Decision 17 (option A, decided 2026-11-04): the parked nozzles' declaration, sent as r8ok on every LEASE. Nothing sets it until step S11 writes the Reset
 # declaration, so r8ok is 0, and every grant under plc is refused r8_undeclared until then. This is a state, not a decision.
 $script:headPlcR8Declared = $false
+# Step S12b (section 4.1 and 2.4): the head_needs_reset derivation's baseline and cause, and the nozzle's newest Z ticket for wait_z. The baseline is
+# the BOOT_COUNT of the first status read, until the acknowledge path (the Reset dialog and ACKRESTART, step S11 item 6) is written. The cause is one of
+# '', boot_count, contract, latched or fault, and the text is its words. headPlcZTicket maps a nozzle number (text) to the id of its newest Z ticket.
+$script:headPlcBootAck = $null
+$script:headPlcResetCause = ''
+$script:headPlcResetText = ''
+$script:headPlcZTicket = @{}
 # Section 5.1: a denied TOK is retried until this long has passed since the first denial, and then the executor refuses (gantry_token).
 $script:headPlcTokenWaitMs = 1000
 # Section 5.1: a route waits this long for its answer to a TOK, serving a STOP (Request-GantryToken).

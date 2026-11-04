@@ -211,7 +211,11 @@ try {
         'Test-HeadPlcNozzleBelievedDown', 'Test-HeadPlcNozzleReady', 'Test-HeadPlcRBusy',
         # Step S11 adds three calls (docs/HEAD-BACKEND.md section 4.7): the nozzle gate's pending-move and count tests, inside the backend test's try,
         # and the datum-route refusal, which the two datum routes call inside the backend test's try. Under vendor-udp none of them is called.
-        'Get-HeadPlcDatumRouteRefusal', 'Test-HeadPlcAxisPending', 'Test-HeadPlcCountValid'
+        'Get-HeadPlcDatumRouteRefusal', 'Test-HeadPlcAxisPending', 'Test-HeadPlcCountValid',
+        # Step S12b adds two calls (docs/HEAD-BACKEND.md sections 2.4 and 4.1; docs/SAFETY-RESIDUALS.md, step S12b), both for the owner's review: the Z ticket's
+        # wait state, which Get-NozzleZWaitState (the executor's dispatcher for wait_z) reads, and the head_needs_reset derivation, which Update-HeadPlcNeedsReset
+        # (the tick) reads. Each sits behind the backend test and its ${function:} guard in a try. cycle.ps1 names neither, and under vendor-udp neither is called.
+        'Get-HeadPlcResetNeed', 'Get-HeadPlcZWaitState'
         # Step S9c adds no headplc call from webui-server.ps1: Update-HeadPlcDone takes the link as a third argument (the same function), and
         # Apply-HeadPlcTicketRows is defined in webui-server.ps1, not in headplc.ps1, so it is not listed here (section (7) checks it).
     )

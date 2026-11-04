@@ -16,7 +16,27 @@
 // docs/HEAD-BACKEND.md). The standing residuals are unchanged: the E-stop is single-channel and needs a person, and it is the only stop known
 // to reach all three controllers; there is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a
 // travel limit; Y1/Y2 racking is undetected; the vendor boards acknowledge nothing; under plc-t13 and plc-machine no head stop is fired.
+//
+// STEP S13 (docs/HEAD-BACKEND.md sections 3.5, 3.6 and 8.3; docs/SAFETY-RESIDUALS.md, step S13; pending decisions 14 and 16): the second part of this
+// file boots the whole page script in a node vm (a proxy DOM, a fetch that answers from a table, no socket) and checks, by value:
+//   - every Persian text of the S13 list exists, is Persian, and no two share a text; every head_plc_ code the sources name has a text or is on the
+//     reviewed list of names that are not refusal answers (stop causes, run-fault classes, a tick fault site);
+//   - translateRefusal reads the code first, with the server's English in brackets, and the codeless English of the new refusals reaches the same text;
+//   - the plc form of head_rebooted is chosen from the English text, and the vendor form is untouched;
+//   - the three ZMC-loss stop texts: under a vendor backend the vendor entry's own text, word for word, whatever the stop legs; under any other backend
+//     (the house test: refused counts, and so does a different case of vendor-udp) the head PLC variant, which keeps the vendor entry's opening, its
+//     E-Stop clause and its closing instruction word for word, names the head PLC where the vendor text names the head board, says that the gantry
+//     board returns no acknowledgement, and carries the head leg's own sentence (an ACKNOWLEDGED leg is a latch read back, not a stopped axis);
+//     the poll that showed the disarm is the context of the text, not the previous poll;
+//   - the codeless head PLC texts come before the vendor "Head board command not delivered" entry, which names 192.168.2.116;
+//   - the automatic lamp-on: api() with a quiet code shows no toast for that code and for no other, lampAutoOn shows its one notice once per page
+//     session and only for lamp_no_driver, calls api() with that quiet code, and calls nothing when the upper lamp is already on; the notice is built
+//     with textContent and can be closed;
+//   - a mutant for each of these: the page text is edited once and the checks must fail.
+// PENDING THE OWNER'S NATIVE REVIEW: no native speaker has read any of the S13 Persian. A green run says that the page shows the words its code intends
+// for the text it is given. It is a text, not a safety function: the standing residuals above hold, and no stop text is a stopped axis.
 import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -101,6 +121,371 @@ for (const head of heads) {
   }
 }
 check(headWords.size >= 3, 'the three head outcomes read differently', `distinct leading sentences: ${headWords.size}`);
+
+// =====================================================================================================================================
+// STEP S13: the whole page in a vm.
+// =====================================================================================================================================
+const otherSources = ['headplc.ps1', 'webui-server.ps1', 'cycle.ps1'].map(f => readFileSync(join(dirname(serverPath), f), 'utf8'));
+const scriptTags = [...html.matchAll(/<script(\s[^>]*)?>([\s\S]*?)<\/script>/g)].filter(m => !/\ssrc\s*=/.test(m[1] || ''));
+check(scriptTags.length === 1, 'S13: the page has exactly one inline script', `found ${scriptTags.length}`);
+if (scriptTags.length !== 1) { console.log(`${failures} check(s) failed`); process.exit(1); }
+const pageCode = scriptTags[0][2];
+const unhandled = [];
+process.on('unhandledRejection', e => { unhandled.push(e); });
+
+const FA_RE = /[؀-ۿ]/;
+
+// The Persian texts S13 adds to REFUSAL_CODE_FA (37 codes). 33 are refusal codes that the head-PLC backend emits or that a step before S13 left without
+// a text; the four stop_leg_head_plc_* are the head leg's sentences of a stop.
+const S13_CODES = [
+  'head_backend_refused', 'head_plc_link_down', 'head_plc_contract', 'head_plc_stop_leg_down', 'head_plc_reconnect_busy', 'head_plc_hb_not_reaching',
+  'head_plc_restart_unacknowledged', 'head_plc_unresolved_command', 'head_scale_unset', 'head_plc_window', 'head_plc_busy_after_abort',
+  'z_unknown_raise_cap', 'gantry_token', 'nozzle_not_declared', 'nozzle_not_on_plc', 'nozzle_r8_parked', 'head_plc_no_blow', 'lamp_no_driver',
+  'valve_policy_mismatch', 'head_plc_config_mismatch', 'head_plc_stop_no_blow_close', 'head_plc_threw', 'head_plc_bad_op', 'head_plc_bad_axis',
+  'head_plc_valve_mask', 'head_plc_ticket_refused', 'head_plc_ticket_expired', 'head_plc_ticket_lost', 'head_plc_ticket_dropped',
+  'head_plc_ticket_unreadable', 'head_plc_reconnect_failed', 'z_down_r_busy', 'z_down_unhomed',
+  'stop_leg_head_plc_acknowledged', 'stop_leg_head_plc_sent_not_confirmed', 'stop_leg_head_plc_not_sent', 'stop_leg_head_plc_unknown',
+];
+// head_plc_ names that the sources contain and that are not refusal answers: the stop causes the tick and the safe state pass on
+// (head_plc_link_lost, head_plc_watchdog, head_plc_fault), the run-fault classes the run page words in its own table (head_plc_link, head_plc_refused),
+// and the name of a tick fault site (head_plc_verdict). A new head_plc_ name must have a text in REFUSAL_CODE_FA or be added here with its reason.
+const HEAD_PLC_NOT_REFUSAL = ['head_plc_fault', 'head_plc_link', 'head_plc_link_lost', 'head_plc_refused', 'head_plc_verdict', 'head_plc_watchdog'];
+
+const ZMC_LOSS = [
+  { name: 'connection lost', msg: 'ZMC connection lost - machine disarmed (x)', vendorFragment: 'فرمان توقف به برد هد و برد گانتری فرستاده شد، ولی هیچ‌کدام رسیدن آن را تأیید نمی‌کنند' },
+  { name: 'stopped answering', msg: 'ZMC stopped answering - machine disarmed (x)', vendorFragment: 'فرمان توقف به برد هد و برد گانتری و بعد به خود ZMC فرستاده شد، ولی هیچ‌کدام رسیدن آن را تأیید نمی‌کنند و شاید به ZMC نرسیده باشد' },
+  { name: 'program restarted', msg: 'ZMC program restarted (controller reboot?) - machine disarmed (x)', vendorFragment: 'فرمان توقف را به برد هد، برد گانتری و ZMC فرستاد؛ هیچ‌کدام رسیدن آن را تأیید نمی‌کنند' },
+];
+const LEG_KEYS = [
+  ['ACKNOWLEDGED', 'stop_leg_head_plc_acknowledged'], ['SENT NOT CONFIRMED', 'stop_leg_head_plc_sent_not_confirmed'],
+  ['NOT SENT', 'stop_leg_head_plc_not_sent'], [null, 'stop_leg_head_plc_unknown'],
+];
+const NOT_VENDOR_BACKENDS = ['plc-sim', 'plc-bench', 'plc-t13', 'plc-machine', 'refused', 'serial', 'Vendor-UDP'];
+
+// A page boot: a proxy DOM, a fetch that answers from a table, timers that never fire, and no socket.
+function bootPage(codeText) {
+  function element(name, preset) {
+    const store = new Map(Object.entries(preset || {}));
+    const kids = new Map();
+    return new Proxy(function () {}, {
+      get(t, p) {
+        if (p === Symbol.toPrimitive) return () => '';
+        if (p === Symbol.iterator) return function* () {};
+        if (typeof p === 'symbol' || p === 'then') return undefined;
+        if (store.has(p)) return store.get(p);
+        if (p === 'value' || p === 'textContent' || p === 'innerHTML' || p === 'innerText') return '';
+        if (p === 'checked' || p === 'disabled' || p === 'hidden') return false;
+        if (p === 'length') return 0;
+        if (!kids.has(p)) kids.set(p, element(`${name}.${String(p)}`));
+        return kids.get(p);
+      },
+      set(t, p, v) { store.set(p, v); return true; },
+      apply() { return element(`${name}()`); },
+    });
+  }
+  const byId = new Map();
+  const el = id => { if (!byId.has(id)) byId.set(id, element(`#${id}`)); return byId.get(id); };
+  const document = element('document', { hidden: false, visibilityState: 'visible', getElementById: el });
+  const answers = new Map();
+  const requests = [];
+  const statusBase = { armed: false, gantry_enabled: false, datum_set: true, server_started: 'boot-1', last: '' };
+  function fakeFetch(url, opts) {
+    const path = String(url).replace(/^https?:\/\/[^/]+/, '');
+    requests.push({ method: ((opts && opts.method) || 'GET').toUpperCase(), path });
+    const body = answers.has(path) ? answers.get(path) : statusBase;
+    if (String(url).startsWith('http://localhost:8082')) return Promise.reject(new TypeError('Failed to fetch'));
+    return Promise.resolve({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(body)), text: async () => JSON.stringify(body) });
+  }
+  const noop = () => 0;
+  const sandbox = {
+    document, fetch: fakeFetch, setTimeout: noop, setInterval: noop, clearTimeout: noop, clearInterval: noop,
+    performance: { now: () => 0 }, localStorage: { getItem: () => null, setItem() {}, removeItem() {} }, location: { reload() {} },
+    confirm: () => true, alert: () => {}, prompt: () => null, addEventListener() {}, removeEventListener() {},
+    console: { log() {}, info() {}, warn() {}, error() {} }, AbortController, AbortSignal, DOMException, URLSearchParams, queueMicrotask,
+  };
+  sandbox.window = sandbox;
+  const ctx = vm.createContext(sandbox);
+  let err = null;
+  try { new vm.Script(codeText, { filename: pagePath }).runInContext(ctx); } catch (e) { err = e; }
+  return { page: expr => vm.runInContext(expr, ctx), el, answers, requests, err };
+}
+async function settle() { for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r)); }
+
+// The lamp block alone, in a small vm with a DOM that records what is built, so the notice's construction is run and not guessed.
+function runLampBlock(codeText) {
+  const a = codeText.indexOf('const LAMP_NO_DRIVER_NOTICE_FA');
+  const z = codeText.indexOf('async function lampAutoOn()');
+  if (a < 0 || z < a) return { ok: false, why: 'the lamp block is not found' };
+  const registry = [];
+  const mk = (tag) => ({
+    tag, id: '', style: { cssText: '', display: '' }, children: [], attrs: {}, textContent: '', onclick: null, type: '',
+    setAttribute(k, v) { this.attrs[k] = v; }, appendChild(c) { this.children.push(c); registry.push(c); return c; },
+  });
+  const body = mk('body');
+  const documentStub = {
+    createElement: mk, body,
+    getElementById: id => registry.find(e => e.id === id) || null,
+  };
+  const ctx = vm.createContext({ document: documentStub });
+  try { vm.runInContext(codeText.slice(a, z), ctx, { filename: 'lamp-block.js' }); } catch (e) { return { ok: false, why: String(e && e.message) }; }
+  return { ok: true, run: expr => vm.runInContext(expr, ctx), registry, body };
+}
+
+// All the S13 checks against one text of the page. Returns [{ name, ok, detail }]. The mutants below run it on an edited text.
+async function s13Checks(codeText) {
+  const out = [];
+  const rep = (name, ok, detail = '') => out.push({ name, ok: !!ok, detail });
+  const b = bootPage(codeText);
+  await settle();
+  rep('the page script runs in a vm', b.err === null, b.err ? String(b.err.message) : '');
+  if (b.err) return out;
+  const P = e => b.page(e);
+  const J = e => JSON.parse(P('JSON.stringify(' + e + ')'));
+  P('globalThis.__toasts = []; globalThis.__logs = []; showToast = (t) => { __toasts.push(String(t)); }; logAction = (t) => { __logs.push(String(t)); };');
+  const arg = v => (v === undefined ? 'undefined' : JSON.stringify(v));
+  const TR = (msg, code, ctx) => P(`translateRefusal(${arg(msg)}, ${arg(code)}, ${arg(ctx)})`);
+  const strip = t => t.slice(0, t.indexOf('\n('));
+  const fa = J('REFUSAL_CODE_FA');
+
+  // ---- the texts ----
+  const missing = S13_CODES.filter(c => typeof fa[c] !== 'string' || !FA_RE.test(fa[c]));
+  rep('every S13 code has a Persian text in REFUSAL_CODE_FA', missing.length === 0, missing.join(', '));
+  const texts = S13_CODES.map(c => fa[c]);
+  rep('no two S13 codes share a text', new Set(texts).size === texts.length);
+  const seen = new Set();
+  for (const t of otherSources) for (const m of t.matchAll(/["'](head_plc_[a-z0-9_]+)["']/g)) seen.add(m[1]);
+  const unexplained = [...seen].filter(c => typeof fa[c] !== 'string' && !HEAD_PLC_NOT_REFUSAL.includes(c));
+  rep('every head_plc_ name in the sources has a text or is on the reviewed list of names that are not refusal answers', unexplained.length === 0, unexplained.join(', '));
+  const stale = HEAD_PLC_NOT_REFUSAL.filter(c => !seen.has(c));
+  rep('the reviewed list names only names that the sources contain', stale.length === 0, stale.join(', '));
+  rep('the run page words the two run-fault classes the reviewed list leaves out',
+    /\n  head_plc_link: '/.test(codeText) && /\n  head_plc_refused: '/.test(codeText));
+  const badByCode = S13_CODES.filter(c => TR('x', c) !== fa[c] + '\n(x)');
+  rep('translateRefusal reads each S13 code first, with the English in brackets', badByCode.length === 0, badByCode.join(', '));
+  rep('no S13 text names the vendor head board by its address',
+    S13_CODES.every(c => !fa[c].includes('192.168.2.116')) && !HEAD_REBOOTED_PLC_FA_OF(P).includes('192.168.2.116'));
+
+  // ---- codeless English of the new refusals ----
+  const lampMsg = 'Upper lamp has no driver: the vendor head board is out and the head PLC has no lamp output. The lamp was not switched.';
+  const blowMsg = 'Head PLC: no blow-off valve is fitted; the blow was not sent. Turn off "blow" for this run.';
+  const linkMsg = 'Head board command not delivered: head_plc_link_down: the head PLC link is down (no fresh status). Nothing was sent.';
+  const byText = [
+    [lampMsg, 'lamp_no_driver'], [lampMsg + " The lower lamp's command was sent.", 'lamp_no_driver'],
+    [blowMsg, 'head_plc_no_blow'], [linkMsg, 'head_plc_link_down'],
+  ];
+  const badText = byText.filter(([m, c]) => TR(m) !== fa[c] + '\n(' + m + ')').map(([m]) => m.slice(0, 40));
+  rep('the codeless English of the lamp, blow and link-down refusals reaches the same text as its code', badText.length === 0, badText.join(' | '));
+  rep('the link-down text wins over the vendor head entry whatever code the caller passed', TR(linkMsg, 'head_plc_link_down') === TR(linkMsg) && TR(linkMsg, 'other_code') === TR(linkMsg));
+  const vendorHeadMsg = 'Head board command not delivered: x. Nothing was sent.';
+  const vendorHead = TR(vendorHeadMsg);
+  rep('the vendor head entry is still chosen for the vendor text, and names the vendor board', vendorHead.includes('192.168.2.116') && !vendorHead.includes('PLC هد'), vendorHead.slice(0, 80));
+  const plcCodeless = [
+    ['Head PLC command not queued: the link is down', 'فرمان به PLC هد داده نشد'], ['Head PLC command not sent: x', 'فرمان به PLC هد داده نشد'],
+    ['Head PLC refused the Z move (head_plc_window, x)', 'PLC هد حرکت را نپذیرفت'], ['Head PLC refused the R move (x)', 'PLC هد حرکت را نپذیرفت'],
+  ];
+  const badPlcCodeless = plcCodeless.filter(([m, w]) => !TR(m).startsWith(w) || !TR(m).endsWith('\n(' + m + ')')).map(([m]) => m);
+  rep('the codeless head PLC texts (not queued, not sent, refused the move) are worded and carry the English', badPlcCodeless.length === 0, badPlcCodeless.join(' | '));
+
+  // ---- the plc form of head_rebooted ----
+  const plcRebootMsg = 'The head PLC is not ready for head motion: the link is down. Nothing was sent.';
+  const vendorRebootMsg = 'The head board restarted after this session\'s init of it, so head motion is refused until its init succeeds. Nothing was sent.';
+  const plcReboot = HEAD_REBOOTED_PLC_FA_OF(P);
+  rep('the plc head_rebooted text is chosen from the English text, with and without the code',
+    TR(plcRebootMsg, 'head_rebooted') === plcReboot + '\n(' + plcRebootMsg + ')' && TR(plcRebootMsg) === plcReboot + '\n(' + plcRebootMsg + ')');
+  rep('the plc head_rebooted text does not name the vendor head board, its address or its reset button',
+    plcReboot.includes('PLC هد') && !plcReboot.includes('برد هد') && !plcReboot.includes('192.168.2.116') && !plcReboot.includes('ریست هد'));
+  rep('the vendor head_rebooted is untouched: its code and its own English still give the vendor sentence',
+    TR(vendorRebootMsg, 'head_rebooted') === fa.head_rebooted + '\n(' + vendorRebootMsg + ')' && fa.head_rebooted.includes('برد هد') && fa.head_rebooted.includes('«⌂ ریست هد»'));
+  rep('the server writes the plc head_rebooted English the page matches',
+    otherSources.some(t => t.includes('The head PLC is not ready for head motion: ')));
+
+  // ---- the three ZMC-loss stop texts ----
+  const eStopWord = 'E-Stop';
+  const gantryNoAck = 'برد گانتری هیچ تأییدی برنمی‌گرداند';
+  P('machineState = {}');
+  for (const z of ZMC_LOSS) {
+    const base = strip(TR(z.msg, undefined, { stop_legs: { backend: 'vendor-udp', head: { st: 'ACKNOWLEDGED' } } }));
+    const vendorOk = [
+      strip(TR(z.msg)), strip(TR(z.msg, undefined, { head_backend: { backend: 'vendor-udp' } })), strip(TR(z.msg, undefined, { stop_legs: null })),
+      strip(TR(z.msg, undefined, { stop_legs: { backend: 'vendor-udp', head: { st: 'NOT SENT' } } })),
+    ].every(t => t === base);
+    rep(`${z.name}: under vendor-udp, or when nothing says otherwise, the vendor entry's text, whatever the stop legs`, vendorOk);
+    rep(`${z.name}: the vendor entry is not edited (its head-board sentence is word for word)`, base.includes(z.vendorFragment) && base.includes('برد هد') && !base.includes('PLC هد'), base.slice(0, 120));
+    const head = base.slice(0, base.indexOf('فرمان توقف'));
+    const tail = base.slice(base.lastIndexOf('اگر '));
+    rep(`${z.name}: the vendor entry has an opening and an E-Stop closing to keep`, head.includes('ZMC') && tail.includes(eStopWord) && tail.includes('ARM'), tail.slice(0, 60));
+    const bad = [];
+    const leads = new Set();
+    for (const be of NOT_VENDOR_BACKENDS) {
+      for (const [leg, key] of LEG_KEYS) {
+        const ctx = { stop_legs: leg ? { backend: be, head: { st: leg } } : { backend: be } };
+        const t = strip(TR(z.msg, undefined, ctx));
+        const why = [];
+        if (!t.includes(head)) why.push('opening');
+        if (!t.includes(tail)) why.push('E-Stop closing');
+        if (!t.includes(fa[key])) why.push('head leg sentence');
+        if (!t.includes(gantryNoAck)) why.push('gantry no-ack');
+        if (!t.includes('PLC هد') || t.includes('برد هد') || t.includes('هیچ‌کدام') || t.includes('192.168.2.116')) why.push('vendor wording');
+        if (leg === 'ACKNOWLEDGED' && !t.includes('نه اینکه حرکت ایستاد')) why.push('latch is not a stopped axis');
+        if (why.length) bad.push(`${be}/${leg}: ${why.join(', ')}`);
+        if (be === 'plc-sim') leads.add(t);
+      }
+      const viaHeadBackend = strip(TR(z.msg, undefined, { stop_legs: null, head_backend: { backend: be } }));
+      if (!viaHeadBackend.includes(fa.stop_leg_head_plc_unknown) || viaHeadBackend.includes('برد هد')) bad.push(`${be}: backend from head_backend, legs not held`);
+    }
+    rep(`${z.name}: under every other backend the head PLC variant, with its opening, E-Stop closing, leg sentence and the gantry no-acknowledgement`, bad.length === 0, bad.slice(0, 3).join(' | '));
+    rep(`${z.name}: the four head legs read differently`, leads.size === 4, `distinct: ${leads.size}`);
+    // The context: the poll's status, not the previous poll's.
+    P(`machineState = { stop_legs: { backend: 'plc-sim', head: { st: 'NOT SENT' } } }`);
+    const ctxWins = strip(TR(z.msg, undefined, { stop_legs: { backend: 'vendor-udp' } })) === base;
+    const fallback = strip(TR(z.msg)).includes(fa.stop_leg_head_plc_not_sent);
+    P(`machineState = { stop_legs: { backend: 'vendor-udp' } }`);
+    const ctxWinsOther = strip(TR(z.msg, undefined, { stop_legs: { backend: 'plc-bench', head: { st: 'NOT SENT' } } })).includes(fa.stop_leg_head_plc_not_sent);
+    P('machineState = {}');
+    rep(`${z.name}: a given status is the context, and without one the last status the page read`, ctxWins && fallback && ctxWinsOther);
+  }
+  rep('the four head leg sentences differ, and the ACKNOWLEDGED one says a latch, not a stopped axis',
+    new Set(LEG_KEYS.map(([, k]) => fa[k])).size === 4 && fa.stop_leg_head_plc_acknowledged.includes('نه اینکه حرکت ایستاد'));
+  const rfA = codeText.indexOf('const REFUSAL_FA = [');
+  const rfZ = codeText.indexOf('function translateRefusal(');
+  const rfBlock = rfA >= 0 && rfZ > rfA ? codeText.slice(rfA, rfZ) : '';
+  rep('exactly the three head PLC stop variants decline (return null) in REFUSAL_FA', (rfBlock.match(/return null;/g) || []).length === 3);
+  const before = (x, y) => { const i = rfBlock.indexOf(x); const j = rfBlock.indexOf(y); return i >= 0 && j > i; };
+  rep('each variant comes before its vendor entry, and the plc texts come before the vendor head entry',
+    before("[/ZMC connection lost - machine disarmed/, (msg, ctx) => {", "[/ZMC connection lost - machine disarmed/, 'ارتباط")
+    && before("[/ZMC stopped answering - machine disarmed/, (msg, ctx) => {", "[/ZMC stopped answering - machine disarmed/, 'کنترلر")
+    && before("[/ZMC program restarted \\(controller reboot\\?\\) - machine disarmed/, (msg, ctx) => {", "[/ZMC program restarted \\(controller reboot\\?\\) - machine disarmed/, 'برنام")
+    && before('[/Head board command not delivered: head_plc_/', '[/Head board command not delivered/,')
+    && before('[/^Head PLC command not (?:queued|sent)/', '[/Head board command not delivered/,')
+    && before('[/^Upper lamp has no driver/', '[/Head board command not delivered/,'));
+
+  // ---- updateUI hands the poll to the text ----
+  P(`machineState = { armed: true, stop_legs: { backend: 'plc-bench', head: { st: 'NOT SENT' } }, lights: {} }`);
+  P('__toasts.length = 0');
+  let threw = '';
+  try { P(`updateUI({ armed: false, last: ${arg(ZMC_LOSS[0].msg)}, stop_legs: { backend: 'vendor-udp', head: { st: 'NOT SENT' } }, lights: {} })`); } catch (e) { threw = String(e && e.message); }
+  const t1 = J('__toasts')[0] || '';
+  P(`machineState = { armed: true, stop_legs: null, lights: {} }`);
+  P('__toasts.length = 0');
+  try { P(`updateUI({ armed: false, last: ${arg(ZMC_LOSS[0].msg)}, stop_legs: { backend: 'plc-bench', head: { st: 'NOT SENT' } }, lights: {} })`); } catch (e) { threw += String(e && e.message); }
+  const t2 = J('__toasts')[0] || '';
+  rep('updateUI shows the disarm with the poll that showed it: a vendor poll after a plc one reads vendor, a plc poll after a vendor one reads plc',
+    threw === '' && t1.includes('برد هد') && !t1.includes('PLC هد') && t2.includes('PLC هد') && t2.includes(fa.stop_leg_head_plc_not_sent), threw || (t1 + ' | ' + t2).slice(0, 160));
+
+  // ---- the lamp ----
+  const upperPath = '/api/camera/light?cam=upper&state=1';
+  const lampAnswer = { success: false, ok: false, code: 'lamp_no_driver', error: lampMsg, target: 'upper', state: true };
+  b.answers.set(upperPath, lampAnswer);
+  P('globalThis.__realApi = api');
+  P('__toasts.length = 0; __logs.length = 0; machineState = { lights: { upper: false } }');
+  await P(`api(${arg(upperPath)}, false, 'lamp_no_driver')`);
+  const quietToasts = J('__toasts').length;
+  const quietLogs = J('__logs').length;
+  await P(`api(${arg(upperPath)})`);
+  const loudToasts = J('__toasts');
+  P('__toasts.length = 0');
+  await P(`api(${arg(upperPath)}, false, 'some_other_code')`);
+  const otherToasts = J('__toasts').length;
+  rep('api() with a quiet code logs that refusal and shows no toast for it, and shows its toast without the quiet code or for another code',
+    quietToasts === 0 && quietLogs === 1 && loudToasts.length === 1 && loudToasts[0].startsWith(fa.lamp_no_driver) && otherToasts === 1,
+    `quiet toasts ${quietToasts}, logs ${quietLogs}, loud ${loudToasts.length}, other ${otherToasts}`);
+  P('globalThis.__calls = []; globalThis.__reply = null; api = async (...a) => { __calls.push(a); return __reply; }');
+  const lampRun = async (upperOn, reply) => {
+    P(`machineState = { lights: { upper: ${upperOn ? 'true' : 'false'} } }; __calls.length = 0; __reply = ${arg(reply)}`);
+    const r = await P('lampAutoOn()');
+    return { r, calls: J('__calls') };
+  };
+  const on = await lampRun(true, lampAnswer);
+  rep('lampAutoOn calls nothing when the upper lamp is already on', on.r === undefined && on.calls.length === 0 && P('lampNoDriverNoticeShown') === false);
+  const ok = await lampRun(false, { success: true, target: 'upper', state: true });
+  const oth = await lampRun(false, { error: 'x', code: 'some_other_code' });
+  rep('lampAutoOn shows no notice for a success or for another code, and returns the answer',
+    P('lampNoDriverNoticeShown') === false && ok.calls.length === 1 && oth.calls.length === 1 && ok.r && ok.r.success === true && oth.r && oth.r.code === 'some_other_code');
+  const nd = await lampRun(false, lampAnswer);
+  rep('lampAutoOn calls api() with the upper lamp path and the quiet code lamp_no_driver, and shows the notice for that code',
+    nd.calls.length === 1 && JSON.stringify(nd.calls[0]) === JSON.stringify([upperPath, false, 'lamp_no_driver'])
+    && P('lampNoDriverNoticeShown') === true && String(b.el('lampNoDriverNotice').style.display) === 'flex' && nd.r && nd.r.code === 'lamp_no_driver');
+  b.el('lampNoDriverNotice').style.display = 'none';
+  await lampRun(false, lampAnswer);
+  rep('the notice is shown once per page session: a second automatic lamp-on does not show it again after it was closed', String(b.el('lampNoDriverNotice').style.display) === 'none');
+  P('api = __realApi');
+
+  const lampBlock = runLampBlock(codeText);
+  rep('the lamp block runs alone in a vm', lampBlock.ok, lampBlock.why || '');
+  if (lampBlock.ok) {
+    lampBlock.run('showLampNoDriverNotice()');
+    const note = lampBlock.registry.find(e => e.id === 'lampNoDriverNotice');
+    const textEl = lampBlock.registry.find(e => e.id === 'lampNoDriverNoticeText');
+    const closeEl = lampBlock.registry.find(e => e.id === 'lampNoDriverNoticeClose');
+    rep('the notice is one status bar in the body with the Persian text set by textContent and a close button that has a label',
+      !!note && !!textEl && !!closeEl && note.attrs.role === 'status' && textEl.textContent === lampBlock.run('LAMP_NO_DRIVER_NOTICE_FA') && FA_RE.test(textEl.textContent)
+      && textEl.textContent.includes('چراغ بالا') && closeEl.attrs['aria-label'] === 'بستن' && lampBlock.body.children.includes(note) && note.style.display === 'flex');
+    if (closeEl && note) {
+      closeEl.onclick();
+      const closed = note.style.display === 'none';
+      lampBlock.run('showLampNoDriverNotice()');
+      rep('the close button hides the notice and it does not come back in the same page session', closed && note.style.display === 'none' && lampBlock.registry.filter(e => e.id === 'lampNoDriverNotice').length === 1);
+    }
+  }
+  const blockText = codeText.slice(codeText.indexOf('const LAMP_NO_DRIVER_NOTICE_FA'), codeText.indexOf('async function lampAutoOn()'));
+  rep('the notice is built with textContent and never innerHTML', blockText.includes('.textContent = ') && !blockText.includes('innerHTML'));
+  const autoSites = (codeText.match(/await lampAutoOn\(\);/g) || []).length;
+  const rawSites = (codeText.match(/api\('\/api\/camera\/light\?cam=upper&state=1'/g) || []).length;
+  rep('the four automatic lamp-ons call lampAutoOn and nothing else in the page switches the upper lamp that way', autoSites === 4 && rawSites === 1, `lampAutoOn sites ${autoSites}, raw api calls ${rawSites}`);
+  const tg = codeText.indexOf('async function toggleCameraLight(');
+  const tgText = tg >= 0 ? codeText.slice(tg, codeText.indexOf('\n}\n', tg)) : '';
+  rep('the manual lamp toggle is not given the quiet code, so it shows the refusal', tgText !== '' && !tgText.includes('lampAutoOn') && !tgText.includes("'lamp_no_driver'"));
+  return out;
+}
+function HEAD_REBOOTED_PLC_FA_OF(P) { return String(P('HEAD_REBOOTED_PLC_FA')); }
+
+const base = await s13Checks(pageCode);
+for (const r of base) check(r.ok, 'S13: ' + r.name, r.detail);
+check(unhandled.length === 0, 'S13: the page raised no unhandled rejection', unhandled.map(e => (e && e.message) || String(e)).join(' | '));
+const baseFailed = base.filter(r => !r.ok).length;
+
+// ---- mutants: the page text is edited once, and the checks must fail ----
+const lostIdx = pageCode.indexOf("[/ZMC connection lost - machine disarmed/, (msg, ctx) => {");
+const eStopFrom = "h.sentence + '، و به خود ZMC هیچ فرمانی نرسید: اگر گانتری هنوز حرکت می‌کند، E-Stop را بزنید.";
+const variantGuard = (re) => ({ from: `[/${re}/, (msg, ctx) => {\n    const h = headStopFa(ctx);\n    if (!h.plc) return null;`, to: `[/${re}/, (msg, ctx) => {\n    const h = headStopFa(ctx);` });
+const MUTANTS = [
+  { n: 'the house test only names plc-sim', from: "const plc = backend !== '' && backend !== 'vendor-udp';", to: "const plc = backend === 'plc-sim';" },
+  { n: 'the stop legs are not read for the backend', from: 'backend = legs.backend;', to: "backend = '';" },
+  { n: 'an entry that declines is not skipped', from: '    if (t === null) continue;\n', to: '' },
+  { n: 'the connection-lost variant never declines', ...variantGuard('ZMC connection lost - machine disarmed') },
+  { n: 'the stopped-answering variant never declines', ...variantGuard('ZMC stopped answering - machine disarmed') },
+  { n: 'the program-restarted variant never declines', ...variantGuard('ZMC program restarted \\(controller reboot\\?\\) - machine disarmed') },
+  { n: 'the connection-lost variant loses its gantry sentence', from: 'فرمان توقف به برد گانتری فرستاده شد و برد گانتری هیچ تأییدی برنمی‌گرداند. ', to: 'فرمان توقف به برد گانتری فرستاده شد. ' },
+  { n: 'the connection-lost variant loses the E-Stop word', from: eStopFrom, to: eStopFrom.replace('، E-Stop را بزنید.', '، را بزنید.') },
+  { n: 'the acknowledged sentence loses its clarification', from: ' (این یعنی قفل گرفته شد، نه اینکه حرکت ایستاد)', to: '' },
+  { n: 'updateUI does not hand over the poll', from: 'showToast(translateRefusal(s.last, undefined, s));', to: 'showToast(translateRefusal(s.last));' },
+  { n: 'the plc head_rebooted is not chosen from the text', from: "  if (typeof msg === 'string' && msg.indexOf('The head PLC is not ready for head motion: ') >= 0) return HEAD_REBOOTED_PLC_FA + '\\n(' + msg + ')';\n", to: '' },
+  { n: 'the link-down entry is dropped', from: '  [/Head board command not delivered: head_plc_/, () => REFUSAL_CODE_FA.head_plc_link_down],\n', to: '' },
+  { n: 'the lamp entry is dropped', from: '  [/^Upper lamp has no driver/, () => REFUSAL_CODE_FA.lamp_no_driver],\n', to: '' },
+  { n: 'the blow entry is dropped', from: '  [/^Head PLC: no blow-off valve is fitted/, () => REFUSAL_CODE_FA.head_plc_no_blow],\n', to: '' },
+  { n: 'the lamp code has no text', from: "\n  lamp_no_driver: '", to: "\n  lamp_no_driver_x: '" },
+  { n: 'api() always shows the toast', from: 'if (!(quietCode && data.code === quietCode)) showToast(', to: 'if (true) showToast(' },
+  { n: 'lampAutoOn is not given the quiet code', from: "await api('/api/camera/light?cam=upper&state=1', false, 'lamp_no_driver');", to: "await api('/api/camera/light?cam=upper&state=1');" },
+  { n: 'lampAutoOn never shows the notice', from: "if (d && d.code === 'lamp_no_driver') showLampNoDriverNotice();", to: '' },
+  { n: 'lampAutoOn shows the notice for any answer', from: "if (d && d.code === 'lamp_no_driver') showLampNoDriverNotice();", to: 'if (d) showLampNoDriverNotice();' },
+  { n: 'lampAutoOn does not look at the lamp state', from: "  if ((machineState.lights || {}).upper) return undefined;\n  const d = await api('/api/camera/light?cam=upper&state=1', false, 'lamp_no_driver');", to: "  const d = await api('/api/camera/light?cam=upper&state=1', false, 'lamp_no_driver');" },
+  { n: 'the notice is shown every time', from: '  if (lampNoDriverNoticeShown) return;\n  lampNoDriverNoticeShown = true;\n', to: '' },
+  { n: 'the notice is written with innerHTML', from: 't.textContent = LAMP_NO_DRIVER_NOTICE_FA;', to: 't.innerHTML = LAMP_NO_DRIVER_NOTICE_FA;' },
+  { n: 'the notice has no close button label', from: "x.setAttribute('aria-label', 'بستن');", to: '' },
+  { n: 'a lamp-on site switches the lamp by itself', from: 'async function goToMarkerRun() {\n  if (!machineState.datum_set) { vInfo(\'اول «⟲ ریست» را بزنید تا گانتری Home شود.\'); return; }\n  const stops = stopCount;\n  await lampAutoOn();', to: 'async function goToMarkerRun() {\n  if (!machineState.datum_set) { vInfo(\'اول «⟲ ریست» را بزنید تا گانتری Home شود.\'); return; }\n  const stops = stopCount;\n  await api(\'/api/camera/light?cam=upper&state=1\');' },
+];
+check(baseFailed === 0, 'S13: the unmutated page passes every S13 check before the mutants run', `${baseFailed} failed`);
+if (baseFailed === 0) {
+  for (const m of MUTANTS) {
+    const hits = pageCode.split(m.from).length - 1;
+    check(hits === 1, `S13 mutant "${m.n}" applies to exactly one place`, `found ${hits}`);
+    if (hits !== 1) continue;
+    let res;
+    try { res = await s13Checks(pageCode.replace(m.from, () => m.to)); } catch (e) { res = [{ name: 'threw', ok: false, detail: String(e && e.message) }]; }
+    const failed = res.filter(r => !r.ok);
+    check(failed.length > 0, `S13 mutant "${m.n}" is caught`, 'every S13 check still passed');
+  }
+}
 
 console.log(failures === 0 ? 'all checks passed' : `${failures} check(s) failed`);
 process.exit(failures === 0 ? 0 : 1);

@@ -6050,6 +6050,17 @@ $machineState = [hashtable]::Synchronized(@{
     board_alerts = @()
 })
 
+# Step S13 (docs/HEAD-BACKEND.md section 8.2, row 8; docs/SAFETY-RESIDUALS.md, step S13). Under a head-PLC backend the head row of link_up names the
+# head PLC and its address, set here after the table is built, so the vendor board's row above is not edited and the vendor text never stands for the
+# PLC. The status answer refreshes the status. A row that cannot be read is Unknown, never the vendor's text. A label only: it is not a safety
+# indication, and the standing residuals of docs/SAFETY-RESIDUALS.md hold (the E-stop is single-channel and needs a person; no EDM; no guard interlock).
+if ([string]$script:headBackend -and ([string]$script:headBackend -cne 'vendor-udp')) {
+    $machineState.link_up[1] = @{ board = 'Head PLC (8-Z + 8-R + 8-Valves)'; ip = ''; port = 0; status = 'Unknown (head PLC row not read)' }
+    if ($null -ne ${function:Get-HeadPlcLinkRow}) {
+        try { $machineState.link_up[1] = Get-HeadPlcLinkRow $hbFile ([double](Get-MonoMs)) } catch { }
+    }
+}
+
 # Initialize nozzle states
 for ($i = 1; $i -le $headCfg.nozzle_count; $i++) {
     $machineState.valves["v_$i"] = $false       # Vacuum (Bank A)
@@ -7614,6 +7625,14 @@ function Get-ZTimingSummary([int]$noz, [double]$mm, $down, $up) {
 # undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
 function New-ActuatorRefusal([string]$text, [string]$code = "") { return @{ text = $text; code = $code } }
 
+# Step S13 (docs/HEAD-BACKEND.md section 3.3, site 7, and section 3.5): the answer the two blow routes (/api/head/valve with type=blow and
+# /api/head/all-valves with action=blow_off) give under a head-PLC backend. The head PLC has no blow-off valve, so "use Purge" would point at a feature
+# that is refused too (head_plc_no_purge). The vendor routes' own answer is not edited: it stays in front of vendor-udp. Sends nothing.
+# A refusal is a host check, not a safety function: the standing residuals hold (single-channel E-stop that needs a person, no EDM, no guard interlock).
+function New-HeadPlcBlowRouteRefusal {
+    return (New-ActuatorRefusal 'Head PLC: no blow-off valve is fitted; the blow was not sent. Turn off "blow" for this run.' "head_plc_no_blow")
+}
+
 # The ARM gate, first of every output and every motion (Test-Armed's check).
 # ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
 # drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on
@@ -8178,6 +8197,16 @@ function Set-Lamp([string]$cam, [bool]$on) {
         $r = Get-StopRefusal
         if ($null -ne $r) { return $r }
     }
+    # Step S13 (docs/HEAD-BACKEND.md section 3.6, site 10; pending decision 14): under any backend but vendor-udp (the house test, so refused counts) the
+    # upper lamp has no driver, because the vendor head board is out and the head PLC has no lamp output. Its part of the target is refused before the
+    # port check, for an OFF as well as an ON, and nothing goes to the head. The lower lamp is not touched: for 'both' the gantry half runs below, with
+    # its own port check, and the refusal is returned after it, saying so. Under vendor-udp none of this runs. A lamp is not a safety device, but a dark
+    # upper lamp degrades vision. Standing residuals hold: single-channel E-stop that needs a person, no EDM, no guard interlock.
+    $headNoDriver = ($wantHead -and [string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp')
+    if ($headNoDriver) {
+        if (-not $wantGantry) { return (New-ActuatorRefusal "Upper lamp has no driver: the vendor head board is out and the head PLC has no lamp output. The lamp was not switched." "lamp_no_driver") }
+        $wantHead = $false
+    }
     $portProblem = ""
     if ($wantHead) { $portProblem = Get-BoardPortProblem $HeadIp }
     if (-not $portProblem -and $wantGantry) { $portProblem = Get-BoardPortProblem $GantryIp }
@@ -8192,6 +8221,7 @@ function Set-Lamp([string]$cam, [bool]$on) {
         if (-not (Send-Gantry-Udp $cmd)) { return (New-ActuatorRefusal "Camera lamp command not delivered: the lower lamp's datagram did not leave this PC.") }
         $machineState.lights.lower = $on
     }
+    if ($headNoDriver) { return (New-ActuatorRefusal "Upper lamp has no driver: the vendor head board is out and the head PLC has no lamp output. The lamp was not switched. The lower lamp's command was sent." "lamp_no_driver") }
     return $null
 }
 
@@ -11292,6 +11322,13 @@ while ($listener.IsListening) {
                 if ($null -ne ${function:Get-HeadBackendStatus}) {
                     try { $machineState.head_backend = Get-HeadBackendStatus } catch { $machineState.head_backend = @{ backend = 'refused' } }
                 }
+                # Step S13 (section 8.2, row 8): under a head-PLC backend the link_up head row's status is refreshed from the link the tick keeps. A
+                # failure leaves the row as it was set. Reads memory only and sends nothing; a label, not a safety indication.
+                if ([string]$script:headBackend -and ([string]$script:headBackend -cne 'vendor-udp')) {
+                    if ($null -ne ${function:Get-HeadPlcLinkRow}) {
+                        try { $machineState.link_up[1] = Get-HeadPlcLinkRow $hbFile ([double](Get-MonoMs)) } catch { }
+                    }
+                }
                 # The last stop's legs (docs/HEAD-BACKEND.md section 6.4, step S4): null until a stop has been taken since the server started.
                 # Read from the record of the last stop only; nothing is sent to any controller here.
                 $machineState.stop_legs = $null
@@ -11310,6 +11347,27 @@ while ($listener.IsListening) {
                     limits = $cal
                     nozzles = 12
                     feeders = 80
+                }
+                # Step S13 (docs/HEAD-BACKEND.md section 8.2, row 7; docs/SAFETY-RESIDUALS.md, step S13): head_backend tells the operator console which head
+                # it is talking to. nozzles keeps its vendor value 12. Under vendor-udp the field names the vendor board, no nozzle is parked, and
+                # nozzles_effective is min(nozzle_count, 12). Under any other backend (the house test: refused counts) it is the PLC's, capped at eight, with
+                # nozzles 5 and 7 parked (decision 17, option A), and head_controller names the PLC. If headplc.ps1 is absent or throws, the PLC cap and no
+                # address are given, never the vendor's. A convenience of the page: the server enforces what it enforced before, and a page that is wrong,
+                # stale or bypassed enforces nothing. Reads memory and one file; sends nothing. The standing residuals hold (single-channel E-stop that needs
+                # a person, no EDM, no guard interlock, no controller enforces a limit, racking undetected).
+                $hbKind = [string]$script:headBackend
+                if ($hbKind -eq '') { $hbKind = 'vendor-udp' }
+                $info.head_backend = @{ kind = $hbKind; host = [string]$HeadIp; port = 2000; nozzles_effective = [Math]::Max(0, [Math]::Min(12, [int]$headCfg.nozzle_count)); parked = @() }
+                if ($hbKind -cne 'vendor-udp') {
+                    $info.head_backend = @{ kind = $hbKind; host = ''; port = 0; nozzles_effective = [Math]::Max(0, [Math]::Min(8, [int]$headCfg.nozzle_count)); parked = @(5, 7) }
+                    $info.head_controller = 'head PLC (no address: head backend ' + $hbKind + ')'
+                    if ($null -ne ${function:Get-HeadPlcMachineInfo}) {
+                        try {
+                            $plcInfo = Get-HeadPlcMachineInfo $hbFile ([int]$headCfg.nozzle_count)
+                            $info.head_backend = @{ kind = $hbKind; host = [string]$plcInfo.host; port = [int]$plcInfo.port; nozzles_effective = [int]$plcInfo.nozzles_effective; parked = @($plcInfo.parked) }
+                            $info.head_controller = [string]$plcInfo.controller
+                        } catch { }
+                    }
                 }
                 Send-Json $info
                 continue
@@ -12584,6 +12642,7 @@ while ($listener.IsListening) {
 
                 # Blow-off polarity is unproven (CLAUDE.md: the vendor pair is k then q), so no on/off is offered for a
                 # blow valve - use the purge pulse, which sends the vendor's pair. Refused before any other check.
+                if ($type -eq "blow" -and [string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { $noBlow = New-HeadPlcBlowRouteRefusal; Send-Refusal $noBlow.text $noBlow.code; continue }
                 if ($type -eq "blow") { Send-Refusal "Blow valve on/off is not offered (polarity unproven) - use Purge"; continue }
                 # Closing a vacuum valve is always allowed. Opening one needs ARM, a head board that answers and no STOP,
                 # and Set-NozzleVacuum makes those checks (Get-HeadOutputGate); the frame's own return is checked too.
@@ -12600,6 +12659,7 @@ while ($listener.IsListening) {
                 $act = "$($request.QueryString["action"])".ToLower()
                 # The blow valves are refused (polarity unproven). The blow_off branch that used to follow this refusal
                 # could never run, and is gone (production-cycle plan step 12).
+                if ($act -eq "blow_off" -and [string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { $noBlow = New-HeadPlcBlowRouteRefusal; Send-Refusal $noBlow.text $noBlow.code; continue }
                 if ($act -eq "blow_off") { Send-Refusal "Blow valve on/off is not offered (polarity unproven) - use Purge"; continue }
                 if ($act -eq "vacuum_on") {
                     $r = Get-HeadOutputGate

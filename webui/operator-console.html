@@ -175,10 +175,10 @@ the ruler is what proves the scale.</div>
   </div>
 
   <div class="card span">
-    <h2>Head Board · 12-Nozzle Subsystem (Z & R)</h2>
+    <h2 id="headTitle">Head Board · 12-Nozzle Subsystem (Z & R)</h2>
     <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:14px">
       <div class="f">
-        <label for="selNoz">Select Nozzle (1..12)</label>
+        <label for="selNoz" id="nozLabel">Select Nozzle (1..12)</label>
         <select id="selNoz" onchange="updateNozzleDisplay()" style="font:inherit;background:var(--panel-2);border:1px solid var(--line);color:var(--ink);border-radius:8px;padding:8px 12px;min-height:42px">
           <option value="1">Nozzle 1 (A / a)</option>
           <option value="2">Nozzle 2 (B / b)</option>
@@ -210,7 +210,7 @@ the ruler is what proves the scale.</div>
         <button onclick="jogR(+1)" style="min-height:42px">Rotate R+ (CW)</button>
         <button onclick="jogR(-1)" style="min-height:42px">Rotate R- (CCW)</button>
       </div>
-      <button onclick="allZUp()" style="margin-left:auto;min-height:42px;background:#b62324;border-color:#d73a49;font-weight:700">▲ ALL Z UP (-2000)</button>
+      <button onclick="allZUp()" id="btnAllZUp" style="margin-left:auto;min-height:42px;background:#b62324;border-color:#d73a49;font-weight:700">▲ ALL Z UP (-2000)</button>
     </div>
     
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-top:10px" id="nozzlesGrid">
@@ -218,11 +218,11 @@ the ruler is what proves the scale.</div>
   </div>
 
   <div class="card span">
-    <h2>Pneumatics & Solenoid Valves (Bank A = Vacuum, Bank B = Blow-off)</h2>
+    <h2 id="valvesTitle">Pneumatics & Solenoid Valves (Bank A = Vacuum, Bank B = Blow-off)</h2>
     <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
-      <button onclick="toggleAllValves('vacuum_on')" style="background:#238636;border-color:#2ea043;font-weight:600">All Vacuum ON (1..12)</button>
+      <button onclick="toggleAllValves('vacuum_on')" id="btnAllVacOn" style="background:#238636;border-color:#2ea043;font-weight:600">All Vacuum ON (1..12)</button>
       <button onclick="toggleAllValves('vacuum_off')" style="background:#30363d;border-color:#484f58">All Vacuum OFF</button>
-      <button onclick="toggleAllValves('blow_off')" style="background:#30363d;border-color:#484f58">All Blow OFF</button>
+      <button onclick="toggleAllValves('blow_off')" id="btnAllBlowOff" style="background:#30363d;border-color:#484f58">All Blow OFF</button>
       <button onclick="togglePump()" id="pumpBtn" style="font-weight:700;margin-left:auto;background:#8957e5;border-color:#a371f7">Vacuum Pump: OFF</button>
     </div>
     <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px" id="valvesGrid">
@@ -522,6 +522,64 @@ function setHigh(axis){
   api(`/api/high-speed?axis=${axis}&value=${v}`);
 }
 
+// --- Head caps (docs/HEAD-BACKEND.md section 8.2, row 9; docs/SAFETY-RESIDUALS.md, step S13) ---
+// /api/machine.head_backend says which head the server is using. Under a head-PLC backend (any kind but vendor-udp, so "refused" counts) the head has eight
+// nozzles, nozzles 5 and 7 are parked (decision 17, option A: no motion), and the PLC has no blow-off valve, so the nozzle select, the Z and R grids, the
+// valve grid, the Z chips and ALL Z UP use the effective count, ALL Z UP skips the parked nozzles, and the purge buttons and ALL BLOW OFF are disabled with
+// their Persian tooltips (the texts of head_plc_no_purge and head_plc_no_blow on the main page; pending the owner's native review). Without the field, or under
+// vendor-udp, the console draws twelve nozzles exactly as before. These caps are a CONVENIENCE of this page: the server enforces what it enforced before, and a
+// page that is wrong, stale or bypassed enforces nothing. Nothing on the head PLC, the ZMC or a drive enforces them. A refusal is a host check, not a safety
+// function. The standing residuals are unchanged: a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no
+// controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+const HEAD_NO_PURGE_FA = 'پرج این نازل از PLC هد ممکن نیست: پرج به شیر دمیدن نیاز دارد و آن شیر روی PLC هد نیست، پس هیچ چیزی فرستاده نشد.';
+const HEAD_NO_BLOW_FA = 'PLC هد شیر دمیدن هوا ندارد؛ فرمان دمیدن فرستاده نشد. گزینهٔ «دمیدن» را برای این اجرا خاموش کنید.';
+let headCaps = { plc: false, kind: 'vendor-udp', count: 12, parked: [], host: '', port: 0 };
+function setHeadCaps(hb) {
+  const kind = (hb && typeof hb.kind === 'string') ? hb.kind : '';
+  const plc = kind !== '' && kind !== 'vendor-udp';
+  if (!plc) { headCaps = { plc: false, kind: 'vendor-udp', count: 12, parked: [], host: '', port: 0 }; return; }
+  const n = Number.isInteger(hb.nozzles_effective) ? Math.max(0, Math.min(8, hb.nozzles_effective)) : 8;
+  const parked = Array.isArray(hb.parked) ? hb.parked.filter(x => Number.isInteger(x)) : [5, 7];
+  headCaps = { plc: true, kind: kind, count: n, parked: parked,
+    host: typeof hb.host === 'string' ? hb.host : '', port: Number.isInteger(hb.port) ? hb.port : 0 };
+}
+function headNozzles() { return Array.from({length: headCaps.count}, (_, i) => i + 1); }
+function headAddr() { return (headCaps.host && headCaps.port > 0) ? headCaps.host + ':' + headCaps.port : 'no address (head backend ' + headCaps.kind + ')'; }
+// Draws the parts of the page that name the head. Under vendor-udp it changes nothing: the static page is the vendor's.
+function applyHeadCaps() {
+  if (!headCaps.plc) return;
+  const c = headCaps.count;
+  const set = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+  set('headTitle', 'Head PLC · ' + c + '-Nozzle Subsystem (Z & R)');
+  set('nozLabel', 'Select Nozzle (1..' + c + ')');
+  set('valvesTitle', 'Pneumatics & Solenoid Valves (head PLC: Vacuum 1..' + c + '; no blow-off valve)');
+  set('btnAllVacOn', 'All Vacuum ON (1..' + c + ')');
+  const sel = document.getElementById('selNoz');
+  if (sel) {
+    const keep = sel.value;
+    sel.innerHTML = headNozzles().map(n => {
+      const l = NOZZLE_LETTERS[n];
+      return `<option value="${n}">Nozzle ${n} (${l} / ${l.toLowerCase()})${headCaps.parked.includes(n) ? ' - parked' : ''}</option>`;
+    }).join('');
+    if (headNozzles().map(String).includes(String(keep))) sel.value = keep;
+  }
+  const blow = document.getElementById('btnAllBlowOff');
+  if (blow) { blow.disabled = true; blow.title = HEAD_NO_BLOW_FA; }
+}
+// The boards named at the top: the server's list when it sends one, and under a head PLC the vendor head board's entry is the head PLC and its address.
+function boardList(m) {
+  let list = Array.isArray(m.boards) ? m.boards.slice() : [];
+  if (!headCaps.plc) return list;
+  const row = {vendor: 'Head PLC', bus: 'HL1', addr: headAddr()};
+  let swapped = false;
+  list = list.map(b => {
+    if (/head/i.test(String(b.vendor)) || /:2000$/.test(String(b.addr))) { swapped = true; return row; }
+    return b;
+  });
+  if (!swapped) list.push(row);
+  return list;
+}
+
 // --- Head (12-Z, 12-R, 24 Valves) & Peripherals Helpers ---
 const NOZZLE_LETTERS = {1:'A',2:'B',3:'C',4:'D',5:'E',6:'F',7:'G',8:'H',9:'I',10:'J',11:'M',12:'N'};
 
@@ -537,13 +595,28 @@ async function jogR(sign) {
   await api(`/api/head/r?nozzle=${noz}&steps=${steps}`);
 }
 
+// ALL Z UP: every nozzle of the head in use, except the parked ones (decision 17, option A) under a head PLC. The answers are read and the refusals
+// reported in the status line (the cap z_unknown_raise_cap among them), where they used to be discarded. Under vendor-udp this sends the same twelve
+// requests in the same order as before.
 async function allZUp() {
-  if (!confirm("Confirm ALL 12 Z axes UP (-2000 steps)?")) return;
-  for (let n = 1; n <= 12; n++) {
-    await fetch(`/api/head/z?nozzle=${n}&steps=-2000`, {method:'POST'});
+  const all = headNozzles();
+  const targets = all.filter(n => !headCaps.parked.includes(n));
+  const skipped = all.filter(n => headCaps.parked.includes(n));
+  const note = skipped.length ? ' Nozzles ' + skipped.join(' and ') + ' are parked and are not moved (decision 17, option A).' : '';
+  if (!confirm("Confirm ALL " + targets.length + " Z axes UP (-2000 steps)?" + note)) return;
+  const refused = [];
+  let taken = 0;
+  for (const n of targets) {
+    let j = null;
+    try { j = await (await fetch(`/api/head/z?nozzle=${n}&steps=-2000`, {method:'POST'})).json(); } catch (e) { j = null; }
+    if (j && j.error) refused.push('Z' + n + ': ' + (j.code ? j.code + ' - ' : '') + j.error);
+    else if (j === null) refused.push('Z' + n + ': no answer');
+    else taken++;
   }
   const r = await (await fetch('/api/status')).json();
   paint(r);
+  const line = document.getElementById('last');
+  if (line) line.textContent = 'ALL Z UP: ' + taken + ' of ' + targets.length + ' commands accepted' + (refused.length ? '; refused: ' + refused.join(' | ') : '.') + note;
 }
 
 async function toggleValve(noz, type) {
@@ -603,13 +676,14 @@ function renderNozzlesGrid(s) {
   const ro = (s && s.rotations) || {};
   const v = (s && s.valves) || {};
   let html = '';
-  for (let i = 1; i <= 12; i++) {
+  const noPurge = headCaps.plc ? ` disabled title="${HEAD_NO_PURGE_FA}"` : '';
+  for (const i of headNozzles()) {
     const l = NOZZLE_LETTERS[i];
     const isVac = !!v[`v_${i}`];
     html += `
       <div style="background:var(--panel-2);border:1px solid ${isVac ? 'var(--ok)' : 'var(--line)'};border-radius:8px;padding:8px 10px;font-size:12px">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-          <b>Nozzle ${i} (${l})</b>
+          <b>Nozzle ${i} (${l})${headCaps.parked.includes(i) ? ' - parked' : ''}</b>
           <span class="b ${isVac ? 'ok' : 'dim'}">${isVac ? 'VAC ON' : 'VAC OFF'}</span>
         </div>
         <div style="color:var(--dim);margin-bottom:6px;display:flex;justify-content:space-between">
@@ -620,7 +694,7 @@ function renderNozzlesGrid(s) {
           <button onclick="toggleValve(${i},'vacuum')" style="padding:4px 6px;min-height:28px;font-size:11px;flex:1;background:${isVac ? 'var(--bad)' : 'var(--panel)'}">
             ${isVac ? 'Release' : 'Pick'}
           </button>
-          <button onclick="purge(${i})" style="padding:4px 6px;min-height:28px;font-size:11px;background:#8957e5" title="Purge puff">
+          <button onclick="purge(${i})" style="padding:4px 6px;min-height:28px;font-size:11px;background:#8957e5" title="Purge puff"${noPurge}>
             Purge
           </button>
         </div>
@@ -634,7 +708,7 @@ function renderValvesGrid(s) {
   if (!el) return;
   const v = (s && s.valves) || {};
   let html = '';
-  for (let i = 1; i <= 12; i++) {
+  for (const i of headNozzles()) {
     const isVac = !!v[`v_${i}`];
     html += `
       <button onclick="toggleValve(${i},'vacuum')" style="padding:6px 8px;min-height:36px;font-size:12px;background:${isVac ? 'rgba(63,185,80,0.2)' : 'var(--panel-2)'};border-color:${isVac ? 'var(--ok)' : 'var(--line)'}">
@@ -692,7 +766,7 @@ function paint(s){
     ? 'Z <span>not reported</span>'
     : `Z ${s.z_pulses} <span>pulses</span>`;
   const zs = s.z_zeroed || [];
-  document.getElementById('zgrid').innerHTML = Array.from({length:12}, (_, i) => {
+  document.getElementById('zgrid').innerHTML = Array.from({length:headCaps.count}, (_, i) => {
     const n = i + 1, hit = zs.includes(n);
     return `<span class="b ${hit ? 'ok' : 'warn'}" style="min-width:52px;text-align:center">`
          + `Z${n} ${hit ? '\u2713' : '\u2014'}</span>`;
@@ -787,8 +861,12 @@ async function boot(){
       ]
     };
   }
-  if (m.boards) {
-    document.getElementById('boards').innerHTML = m.boards.map(b =>
+  // Step S13: the head caps come from a real answer only. The fallback above is for a failed fetch, where the console cannot know which head the server has.
+  setHeadCaps(m.head_backend);
+  applyHeadCaps();
+  const boards = boardList(m);
+  if (boards.length) {
+    document.getElementById('boards').innerHTML = boards.map(b =>
       `<span class="pill"><b>${b.vendor}</b> · ${b.addr}</span>`).join('');
   }
   if (m.nozzles) document.getElementById('nz').textContent = m.nozzles;

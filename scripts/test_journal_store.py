@@ -1101,7 +1101,9 @@ check("... and a reclassification from version 4 applies data.cause to rows alre
       # S12 bump that section 10 reserved for 21 is therefore 22.
       # 22, not 21: head-backend step S12 added four refusal causes and their rules (nozzle_not_on_plc, nozzle_r8_parked, gantry_token and
       # gantry_board_zmc_owns_axes), and gave two existing rules the texts they lacked (arm_not_taken, stop_pending).
-      and js.CLASSIFIER_VERSION == 22)
+      # 23, not 22: head-backend step S13 added the lamp_no_driver cause and its rule (the upper lamp's refusal under a PLC backend) and gave
+      # blow_policy the text of the blow routes' PLC refusal. The scan below found both as refusal_other.
+      and js.CLASSIFIER_VERSION == 23)
 conn.close()
 
 # Head-backend step S9b (docs/HEAD-BACKEND.md section 8.4): head.plc_ticket is registered as a homing kind at severity notice, with a title,
@@ -1222,7 +1224,8 @@ check("... and a reclassification from version 5 applies the new rule to rows st
       # "20", not "19": head-backend step S8b added the three head-PLC causes and their rules (see the pin above)
       # "21", not "20": head-backend step S9b added the two PLC refusal rules (see the pin above)
       # "22", not "21": head-backend step S12 bumps the classifier (four causes and their rules, and two extended rules).
-      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "22", changed8)
+      # "23", not "22": head-backend step S13 adds the lamp_no_driver cause and its rule, and extends blow_policy (see the pin above).
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "23", changed8)
 conn.close()
 
 # ==========================================================================================

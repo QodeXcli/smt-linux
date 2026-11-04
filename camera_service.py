@@ -519,15 +519,74 @@ def send_udp(ip, port, cmd):
         print(f"UDP Error {ip}:{port} {cmd} - {ex}")
         return False
 
+# Head-backend step S13 (docs/HEAD-BACKEND.md section 3.6; docs/SAFETY-RESIDUALS.md, step S13; pending decision 14). The upper lamp's frames
+# (1025q on, 1025k off) go to the vendor head board, and under a head-PLC backend that board is out and the PLC has no lamp output, so they must not be
+# sent: a datagram to 192.168.2.116 would be a frame to a board this machine no longer has on that path. head_backend_file() is the file the server
+# resolves its backend from (the launcher sets SMT_HEAD_BACKEND_FILE to it; without it, head-backend.json beside this script, which is where the
+# server reads it too). head_backend_is_vendor() is True only when the head is the vendor board: no such file, or a file that passes the resolver's own
+# first checks (a JSON object, no key but schema, head, plc and link, schema the integer 1, head.backend a string) and says vendor-udp. A file that is
+# present and unreadable, not JSON, not an object, or says anything else (a PLC backend, an unknown name, or a shape the server would refuse) is NOT
+# vendor: the head part then fails toward not sending. Nothing here sends anything, and none of it is a safety function.
+# WARNING A lamp is not a safety device, and this is a host check that may itself have failed. The standing residuals are unchanged: a
+# single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel
+# limit; Y1/Y2 racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven. A dark upper lamp degrades vision.
+HEAD_BACKEND_TOP_KEYS = ("schema", "head", "plc", "link")
+LAMP_NO_DRIVER_TEXT = ("Upper lamp has no driver: the vendor head board is out and the head PLC has no lamp output. "
+                       "The lamp was not switched.")
+
+
+def head_backend_file():
+    """The head-backend.json path: the environment variable SMT_HEAD_BACKEND_FILE when it is set and not empty, else head-backend.json beside this script."""
+    env = os.environ.get("SMT_HEAD_BACKEND_FILE")
+    if env:
+        return env
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "head-backend.json")
+
+
+def head_backend_is_vendor():
+    """True only when the head is the vendor board (see the comment above). Reads the file on every call, so an edit is seen and nothing is cached."""
+    path = head_backend_file()
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return True
+    except Exception:
+        return False
+    try:
+        doc = json.loads(raw.decode("utf-8-sig"))
+    except Exception:
+        return False
+    if not isinstance(doc, dict):
+        return False
+    if any(k not in HEAD_BACKEND_TOP_KEYS for k in doc):
+        return False
+    schema = doc.get("schema")
+    if isinstance(schema, bool) or not isinstance(schema, int) or schema != 1:
+        return False
+    head = doc.get("head")
+    if not isinstance(head, dict):
+        return False
+    return head.get("backend") == "vendor-udp"
+
+
 def set_camera_light(target, state_on):
+    """Switches the lamps for target. Returns None when every part of the request was taken, else the refusal {"ok": False, "code": "lamp_no_driver",
+    "error": text}: the head part (upper, top, or the head half of both) is refused, with nothing sent to HEAD_IP, when the head is not the vendor board.
+    The lower part is unchanged and is handled in both cases."""
+    refusal = None
     if target in ("upper", "top", "both"):
-        cmd = "1025q" if state_on else "1025k"
-        send_udp(HEAD_IP, HEAD_PORT, cmd)
-        camera_state["top"]["light"] = state_on
+        if head_backend_is_vendor():
+            cmd = "1025q" if state_on else "1025k"
+            send_udp(HEAD_IP, HEAD_PORT, cmd)
+            camera_state["top"]["light"] = state_on
+        else:
+            refusal = {"ok": False, "code": "lamp_no_driver", "error": LAMP_NO_DRIVER_TEXT}
     if target in ("lower", "bottom", "both"):
         cmd = "10190q" if state_on else "10190k"
         send_udp(GANTRY_IP, GANTRY_PORT, cmd)
         camera_state["bottom"]["light"] = state_on
+    return refusal
 
 # =======================================================================================
 # Raw frames for measurement (plan0201: the /api/v2 endpoints)
@@ -2135,10 +2194,15 @@ class StreamHandler(BaseHTTPRequestHandler):
         if path == "/api/camera/light":
             target = qs.get("cam", ["both"])[0].lower()
             state = int(qs.get("state", [1])[0]) == 1
-            set_camera_light(target, state)
+            refusal = set_camera_light(target, state)
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.end_headers()
+            if refusal is not None:
+                # Step S13: success and ok are both false, so a caller that reads either one sees the refusal; the lower part, if any, was switched.
+                answer = {"success": False, "ok": False, "code": refusal["code"], "error": refusal["error"], "target": target, "state": state}
+                self.wfile.write(json.dumps(answer).encode('utf-8'))
+                return
             self.wfile.write(json.dumps({"success": True, "target": target, "state": state}).encode('utf-8'))
             return
 

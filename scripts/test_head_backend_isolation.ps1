@@ -215,7 +215,12 @@ try {
         # Step S12b adds two calls (docs/HEAD-BACKEND.md sections 2.4 and 4.1; docs/SAFETY-RESIDUALS.md, step S12b), both for the owner's review: the Z ticket's
         # wait state, which Get-NozzleZWaitState (the executor's dispatcher for wait_z) reads, and the head_needs_reset derivation, which Update-HeadPlcNeedsReset
         # (the tick) reads. Each sits behind the backend test and its ${function:} guard in a try. cycle.ps1 names neither, and under vendor-udp neither is called.
-        'Get-HeadPlcResetNeed', 'Get-HeadPlcZWaitState'
+        'Get-HeadPlcResetNeed', 'Get-HeadPlcZWaitState',
+        # Step S13 adds two calls (docs/HEAD-BACKEND.md sections 3.6 and 8; docs/SAFETY-RESIDUALS.md, step S13): the machine facts the /api/machine route
+        # reads under a head-PLC backend (Get-HeadPlcMachineInfo: kind, host, port, the effective nozzle count and the parked ones), and the link table's
+        # head row (Get-HeadPlcLinkRow), built once after the table and again when the status is answered. Each sits behind the backend test and its
+        # ${function:} guard in a try. Under vendor-udp neither is called. Both are read-only: they read head-backend.json (the plc host and port) once per path, and the link state the tick keeps.
+        'Get-HeadPlcLinkRow', 'Get-HeadPlcMachineInfo'
         # Step S9c adds no headplc call from webui-server.ps1: Update-HeadPlcDone takes the link as a third argument (the same function), and
         # Apply-HeadPlcTicketRows is defined in webui-server.ps1, not in headplc.ps1, so it is not listed here (section (7) checks it).
     )

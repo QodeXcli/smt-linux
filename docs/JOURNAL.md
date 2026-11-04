@@ -173,9 +173,9 @@ step 9 the page posts `note` («✍ یادداشت»); it starts posting the oth
 | `log.gap` | system | warning | شکاف ثبت: صف حافظه پر شد و رویدادهایی ثبت نشد | server's journal worker, after its queue dropped events *(step 5)* |
 | `state.write_failed` | system | warning | فایل وضعیت ماشین نوشته نشد؛ فایل قبلی نگه داشته شد و همگام‌سازی بعدی دوباره تلاش می‌کند | server: `Save-MachineState`, when `Write-JsonAtomic` throws; at most one every 60 s, with `data.suppressed` *(step 9)* |
 | `server.main_gap` | system | info | فاصلهٔ زمانی رشتهٔ اصلی سرور در دقیقهٔ گذشته (فقط اندازه‌گیری؛ رفتاری عوض نمی‌شود) | server: `Write-MainGapRow`, at the end of the tick, once a minute, from the gaps `Note-MainAlive` records at the lease points (the tick, `Test-StopRequested`, `Wait-AxesIdle`) *(head-backend step S1)* |
-| `head.plc_link` | homing | warning | Head PLC link changed (English until step S13) | the head PLC sidecar's link state, step S8b; no row is written in S8b |
-| `head.plc_fault` | homing | warning | Head PLC reported a fault or a watchdog trip while armed (English until step S13) | the head PLC sidecar and the server, step S8b; no row is written in S8b |
-| `head.plc_ticket` | homing | notice | Head PLC command ticket ended (English until step S13) | the server, `Set-HeadPlcRestartLoss` through the tick, step S9b: LOST rows only, at a sidecar restart; DONE, REFUSED and EXPIRED rows are not written yet (`docs/HEAD-BACKEND.md` section 8.4) [Superseded in place by step S9c: those rows are written; see the paragraph for step S9c below the table.] [Superseded in place by step S9d: a `RES ... st=LOST` line also gives a LOST row, and a REFUSED or EXPIRED that follows a DONE gives one further labelled row; see the paragraph for step S9d below the table.] |
+| `head.plc_link` | homing | warning | وضعیت ارتباط با PLC هد عوض شد | the head PLC sidecar's link state, step S8b; no row is written in S8b |
+| `head.plc_fault` | homing | warning | PLC هد در حالت ARM خطا یا تریپ نگهبان گزارش داد | the head PLC sidecar and the server, step S8b; no row is written in S8b |
+| `head.plc_ticket` | homing | notice | یک فرمان PLC هد به پایان رسید | the server, `Set-HeadPlcRestartLoss` through the tick, step S9b: LOST rows only, at a sidecar restart; DONE, REFUSED and EXPIRED rows are not written yet (`docs/HEAD-BACKEND.md` section 8.4) [Superseded in place by step S9c: those rows are written; see the paragraph for step S9c below the table.] [Superseded in place by step S9d: a `RES ... st=LOST` line also gives a LOST row, and a REFUSED or EXPIRED that follows a DONE gives one further labelled row; see the paragraph for step S9d below the table.] |
 | `journal.gap` | system | warning | شکاف ثبت: شمارهٔ رویدادها پیوسته نیست | the store (derived) |
 | `journal.bad_line` | system | warning | خط خوانده‌نشده در فایل صف | the store (derived) |
 | `clock.jump` | system | warning | ساعت ویندوز جابه‌جا شد | the store (derived) |
@@ -247,9 +247,9 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `server_error` | `safe_state` | stop | خطای داخلی سرور در میانهٔ کار |
 | `head_backend_evidence` | `safe_state` | stop | ماشین دیده شد، در حالتی که نباید دیده شود؛ پشتیبان هد رد شد |
 | `head_backend_t13_expired` | `safe_state` | stop | پنجرهٔ آزمون T13 تمام شد؛ پشتیبان هد رد شد |
-| `head_plc_link_lost` | `safe_state` | stop | Head PLC link lost while armed (English until step S13) |
-| `head_plc_watchdog` | `safe_state` | stop | Head PLC watchdog tripped, or the PLC latched a stop, while armed (English until step S13) |
-| `head_plc_fault` | `safe_state` | stop | Head PLC reported a fault or a boot change while armed (English until step S13) |
+| `head_plc_link_lost` | `safe_state` | stop | ارتباط با PLC هد در حالت ARM از دست رفت |
+| `head_plc_watchdog` | `safe_state` | stop | نگهبان PLC هد تریپ کرد یا PLC قفل توقف گرفت، در حالت ARM |
+| `head_plc_fault` | `safe_state` | stop | PLC هد در حالت ARM خطا یا تغییر BOOT_COUNT گزارش داد |
 | `other` | `safe_state` | stop | حالت امن با علت دسته‌بندی‌نشده |
 | `arm_gate` | `refusal` | notice | دستگاه ARM نیست |
 | `arm_not_taken` | `refusal` | warning | ARM یا ریست نگرفت |
@@ -259,6 +259,7 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `stop_halted` | `refusal` | notice | STOP ماشین را متوقف کرده؛ تا ARM دوباره، فرمان روشن‌کردن یا حرکت فرستاده نمی‌شود |
 | `head_link` | `refusal` | warning | فرمان به برد هد نرسید |
 | `lamp_link` | `refusal` | warning | فرمان چراغ دوربین نرسید |
+| `lamp_no_driver` | `refusal` | notice | چراغ بالا راه‌انداز ندارد (PLC هد) |
 | `gantry_not_delivered` | `refusal` | warning | فرمان به برد گانتری نرسید |
 | `gantry_state` | `refusal` | notice | وضعیت گانتری اجازه نمی‌دهد |
 | `soft_limit` | `refusal` | notice | بیرون از محدودهٔ مجاز حرکت |
@@ -2907,7 +2908,7 @@ Step S11 of `docs/HEAD-BACKEND.md` is partial. It writes the datum and arm refus
 
 ### Where the head-backend design was silent (step S13)
 
-Step S13 of `docs/HEAD-BACKEND.md` gives the six head-PLC titles that say "(English until step S13)" a Persian title: the kinds `head.plc_link`, `head.plc_fault` and `head.plc_ticket` and the causes `head_plc_link_lost`, `head_plc_watchdog` and `head_plc_fault`. The titles are upserted at every start, so no classifier rule, no row, no severity and no category changes, and `CLASSIFIER_VERSION` stays 22. Because `scripts/test_journal_store.py` requires each row of the cause table to state its cause exactly as `CAUSES` does, the three cause rows and the three kind rows above are changed in the code commit together with `journal_store.py`, not marked in place, and the kind rows keep the prefix that the test checks. The design names no Persian title; the six are the step's own, pending the owner's native review. The check results are in the addendum to the S13 entry of `docs/SAFETY-RESIDUALS.md`.
+Step S13 of `docs/HEAD-BACKEND.md` gives the six head-PLC titles that say "(English until step S13)" a Persian title: the kinds `head.plc_link`, `head.plc_fault` and `head.plc_ticket` and the causes `head_plc_link_lost`, `head_plc_watchdog` and `head_plc_fault`. The titles are upserted at every start, so no classifier rule, no row, no severity and no category changes for them, and ~~`CLASSIFIER_VERSION` stays 22~~ [Edit: this was wrong for the step as a whole. S13 also adds the refusal cause `lamp_no_driver` (a row in the cause table above, with the rule "Upper lamp has no driver") and widens the `blow_policy` rule to take "Head PLC: no blow-off valve is fitted", so `CLASSIFIER_VERSION` is 23. See the addendum to the S13 entry of `docs/SAFETY-RESIDUALS.md`.]. Because `scripts/test_journal_store.py` requires each row of the cause table to state its cause exactly as `CAUSES` does, the three cause rows and the three kind rows above are changed in the code commit together with `journal_store.py`, not marked in place, and the kind rows keep the prefix that the test checks. The design names no Persian title; the six are the step's own, pending the owner's native review. The check results are in the addendum to the S13 entry of `docs/SAFETY-RESIDUALS.md`.
 
 ## Not yet run on the machine PC
 

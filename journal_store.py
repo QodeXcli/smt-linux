@@ -179,7 +179,7 @@ SEARCH_DATA_CHARS = 4000             # how much of an event's data its search te
 # Head-backend step S8b (CLASSIFIER_VERSION 20): three causes that the head PLC link raises (head_plc_link_lost, head_plc_watchdog and
 # head_plc_fault, all safe_state at stop), their rules for a row written without data.cause, and the texts of the two generic S8 safe-state
 # lines. The 20 is not the 19 of step S3b, which took it; step S12's bump becomes 21 (docs/HEAD-BACKEND.md section 10). The kinds
-# head.plc_link and head.plc_fault are registered with no writer yet. Their titles are English until step S13, as the causes' are.
+# head.plc_link and head.plc_fault are registered with no writer yet. Their titles were English until step S13, as the causes' were.
 # Head-backend step S9b (CLASSIFIER_VERSION 21): two refusal texts that step S9 gives under a PLC backend had no rule, so the journal's
 # refusal_other count went up by two. "Head PLC command not sent for the vacuum valves" now reads as head_link (the head board command
 # did not reach the board), and "Head PLC: purge needs a blow-off valve" as blow_policy (the blow valve is not offered). The 21 takes the
@@ -189,7 +189,12 @@ SEARCH_DATA_CHARS = 4000             # how much of an event's data its search te
 # classified here: S11's "Nothing was armed. The head PLC was not armed" reads as arm_not_taken, S10b's init refusal as the new cause, and
 # the STOP that arrived during a nozzle raise (commit 04ad433) as stop_pending. They take the number that section 10 reserved for S12,
 # after S9b's 21; a row stored under 21 is re-classified at the next start.
-CLASSIFIER_VERSION = 22              # bump when a rule below changes: old rows are re-classified
+# Head-backend step S13 (CLASSIFIER_VERSION 23): two refusal texts that step S13 gives under a PLC backend had no rule, and the scan of this
+# store's own test found them (refusal_other). "Upper lamp has no driver" is the new cause lamp_no_driver (a refusal, a notice: nothing was
+# sent to a board that is out), and "Head PLC: no blow-off valve is fitted" joins blow_policy with the purge refusal of S9b. The entry of step S13
+# had said the classifier stayed at 22 for the six titles that become Persian; that was true of the titles and not of these two rules, and the
+# addendum to the S13 entry corrects it. A row stored under 22 is re-classified at the next start.
+CLASSIFIER_VERSION = 23              # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -345,12 +350,14 @@ EVENT_KINDS = [
     # Production-cycle plan step 13: a measurement of how the head board answers a Z move (GET /api/head/z-timing). It
     # changes no model value: the timing model stays as it was.
     ("head.z_timing", "homing", "info", "اندازه‌گیری زمان Z روی برد هد (مدل زمان تغییری نکرد)"),
-    # Head-backend step S8b: registered with no writer yet (docs/HEAD-BACKEND.md section 8.4). English titles until step S13.
-    ("head.plc_link", "homing", "warning", "Head PLC link changed (English until step S13)"),
-    ("head.plc_fault", "homing", "warning", "Head PLC reported a fault or a watchdog trip while armed (English until step S13)"),
+    # Head-backend step S8b: registered with no writer yet (docs/HEAD-BACKEND.md section 8.4). Persian titles from step S13 (they were English
+    # in S8b), pending the owner's native review. A title says what the server saw, never what an axis did.
+    ("head.plc_link", "homing", "warning", "وضعیت ارتباط با PLC هد عوض شد"),
+    ("head.plc_fault", "homing", "warning", "PLC هد در حالت ARM خطا یا تریپ نگهبان گزارش داد"),
     # Head-backend step S9b (docs/HEAD-BACKEND.md section 8.4): a ticket that ended. The rule is DONE, REFUSED, EXPIRED and LOST only.
     # S9b writes the LOST rows of the restart classification. This kind adds no cause; the refusal rules S9b does add are at CLASSIFIER_VERSION 21.
-    ("head.plc_ticket", "homing", "notice", "Head PLC command ticket ended (English until step S13)"),
+    # Its title was English until step S13 and is Persian from it, pending the owner's native review.
+    ("head.plc_ticket", "homing", "notice", "یک فرمان PLC هد به پایان رسید"),
     # the ZMC and its link
     ("zmc.connected", "zmc", "info", "به کنترلر ZMC وصل شد"),
     ("zmc.connect_failed", "zmc", "warning", "اتصال به کنترلر ZMC برقرار نشد"),
@@ -475,10 +482,11 @@ CAUSES = [
     ("head_backend_evidence", "safe_state", "stop", "ماشین دیده شد، در حالتی که نباید دیده شود؛ پشتیبان هد رد شد"),
     ("head_backend_t13_expired", "safe_state", "stop", "پنجرهٔ آزمون T13 تمام شد؛ پشتیبان هد رد شد"),
     # Head-backend step S8b (CLASSIFIER_VERSION 20): the three head-PLC causes, named in data.cause by Enter-HeadPlcSafeState (webui-server.ps1).
-    # English titles until step S13. They are safe_state at stop: the head PLC's link, watchdog or fault ends a run while the machine is armed.
-    ("head_plc_link_lost", "safe_state", "stop", "Head PLC link lost while armed (English until step S13)"),
-    ("head_plc_watchdog", "safe_state", "stop", "Head PLC watchdog tripped, or the PLC latched a stop, while armed (English until step S13)"),
-    ("head_plc_fault", "safe_state", "stop", "Head PLC reported a fault or a boot change while armed (English until step S13)"),
+    # English titles until step S13, Persian from it (pending the owner's native review). They are safe_state at stop: the head PLC's link, watchdog
+    # or fault ends a run while the machine is armed. No title claims what an axis did: each says what the server saw.
+    ("head_plc_link_lost", "safe_state", "stop", "ارتباط با PLC هد در حالت ARM از دست رفت"),
+    ("head_plc_watchdog", "safe_state", "stop", "نگهبان PLC هد تریپ کرد یا PLC قفل توقف گرفت، در حالت ARM"),
+    ("head_plc_fault", "safe_state", "stop", "PLC هد در حالت ARM خطا یا تغییر BOOT_COUNT گزارش داد"),
     ("other", "safe_state", "stop", "حالت امن با علت دسته‌بندی‌نشده"),
     # refused commands, in the groups of the server map
     ("arm_gate", "refusal", "notice", "دستگاه ARM نیست"),
@@ -491,6 +499,7 @@ CAUSES = [
     ("stop_halted", "refusal", "notice", "STOP ماشین را متوقف کرده؛ تا ARM دوباره، فرمان روشن‌کردن یا حرکت فرستاده نمی‌شود"),
     ("head_link", "refusal", "warning", "فرمان به برد هد نرسید"),
     ("lamp_link", "refusal", "warning", "فرمان چراغ دوربین نرسید"),
+    ("lamp_no_driver", "refusal", "notice", "چراغ بالا راه‌انداز ندارد (PLC هد)"),
     ("gantry_not_delivered", "refusal", "warning", "فرمان به برد گانتری نرسید"),
     ("gantry_state", "refusal", "notice", "وضعیت گانتری اجازه نمی‌دهد"),
     ("soft_limit", "refusal", "notice", "بیرون از محدودهٔ مجاز حرکت"),
@@ -589,10 +598,13 @@ REFUSAL_RULES = [
     ("head_link", r"^Head board command not delivered|^Head reset NOT done\.|The reset command 101w did not leave this PC"
                   r"|^Head PLC command not sent for the vacuum valves"),
     ("lamp_link", r"^Camera lamp command not delivered"),
+    # Head-backend step S13 (CLASSIFIER_VERSION 23): the upper lamp under a PLC backend has no driver. Nothing was sent to the head.
+    ("lamp_no_driver", r"^Upper lamp has no driver"),
     ("gantry_not_delivered", r"^Gantry board command not delivered"),
     ("removed_endpoint", r"^Plain datum removed"),
     # Head-backend step S9b (CLASSIFIER_VERSION 21): the purge under a PLC backend needs the blow-off valve, which the head PLC does not carry.
-    ("blow_policy", r"^Blow valve on/off is not offered|^Head PLC: purge needs a blow-off valve"),
+    # Head-backend step S13 (CLASSIFIER_VERSION 23): the two blow routes under a PLC backend say no blow-off valve is fitted.
+    ("blow_policy", r"^Blow valve on/off is not offered|^Head PLC: purge needs a blow-off valve|^Head PLC: no blow-off valve is fitted"),
     ("homing_unavailable", r"^(Homing is not available|Reset cannot home this machine yet)"),
     # Production-cycle plan step 8: UDP 6666 not bound, so the head reset could not hear the boards.
     # Before nozzle_down, whose "Reset stopped before" texts are about a nozzle left down. "Reset armed

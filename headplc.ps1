@@ -1900,6 +1900,75 @@ function Get-HeadBackendStatus {
     return @{ backend = [string]$script:headBackend }
 }
 
+# ------------------------------------------------------------ step S13 (docs/HEAD-BACKEND.md section 8.2, rows 7 and 8; docs/SAFETY-RESIDUALS.md, step S13)
+# Two functions for what an operator reads: the head_backend field of /api/machine and the link_up head row of /api/status. Neither sends, writes,
+# waits or starts anything. They read head-backend.json (plc.host and plc.port) once per path and keep it, and the head link state the tick keeps.
+# WARNING: a label, not a safety indication. A row that says Up means the head PLC link carried a fresh status; it does not mean that a stop reaches
+# a device, that a nozzle is where it is believed to be, or that anything is enforced. The standing residuals of docs/SAFETY-RESIDUALS.md hold: the
+# E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; there is no external device monitoring
+# and no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; a Z height under the head PLC is a
+# belief, not a measurement; residual 8 (a stop accepted by two of three controllers) is open. (Plain ASCII on purpose, as at Get-HeadBackendStatus.)
+$script:headPlcInfoCache = $null
+
+# The head PLC's address from head-backend.json, as @{ path; host; port }. host is '' unless plc.host is a literal IPv4 address, and port is 0
+# unless plc.port is a whole number from 1 to 65535. A file that cannot be read gives '' and 0, and that is kept too, so a poll does not read it again.
+function Get-HeadPlcAddress([string]$hbPath) {
+    $c = $script:headPlcInfoCache
+    if (($null -ne $c) -and ([string]$c.path -ceq $hbPath)) { return $c }
+    $h = ''
+    $port = 0
+    try {
+        $utf8 = New-Object System.Text.UTF8Encoding($false, $true)
+        $hb = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($hbPath, $utf8))
+        $plc = Get-HeadPropertyValue $hb 'plc'
+        $hv = [string](Get-HeadPropertyValue $plc 'host')
+        if (Test-HeadIpv4Literal $hv) { $h = $hv }
+        $pn = 0
+        $ok = [int]::TryParse([string](Get-HeadPropertyValue $plc 'port'), [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$pn)
+        if ($ok -and ($pn -ge 1) -and ($pn -le 65535)) { $port = $pn }
+    } catch {
+        $h = ''
+        $port = 0
+    }
+    $script:headPlcInfoCache = @{ path = $hbPath; host = $h; port = $port }
+    return $script:headPlcInfoCache
+}
+
+# What /api/machine says about the head under a head-PLC backend (row 7): @{ kind; host; port; nozzles_effective; parked; controller }. kind is the
+# backend the resolver gave. host and port are the PLC's address under plc-sim, plc-bench, plc-t13 and plc-machine, and '' and 0 under refused (the
+# resolver did not accept that file, so its address is not shown as the head's). nozzles_effective is the configured count capped at eight.
+# parked is the nozzles 5 and 7 (decision 17, option A). controller is the text head_controller carries.
+function Get-HeadPlcMachineInfo([string]$hbPath, $nozzleCount) {
+    $kind = [string]$script:headBackend
+    $h = ''
+    $port = 0
+    if (@('plc-sim', 'plc-bench', 'plc-t13', 'plc-machine') -ccontains $kind) {
+        $a = Get-HeadPlcAddress $hbPath
+        $h = [string]$a.host
+        $port = [int]$a.port
+    }
+    $ctrl = 'head PLC (no address: head backend ' + $kind + ')'
+    if (($h -ne '') -and ($port -gt 0)) { $ctrl = 'head PLC ' + $h + ':' + [string]$port }
+    return @{ kind = $kind; host = $h; port = $port; nozzles_effective = (Get-HeadPlcEffectiveNozzleCount $nozzleCount)
+        parked = @($script:HeadPlcParkedNozzles); controller = $ctrl }
+}
+
+# The link_up head row under a head-PLC backend (row 8): @{ board; ip; port; status }. The status is read from the link the tick keeps, as of its last
+# drain (Get-HeadPlcProblem): Up (fresh status), Link down (no fresh status), Contract refused, or Not started when no sidecar is run under this backend
+# (plc-t13, plc-machine and refused start none). It never says the vendor's "Unknown (UDP, unacknowledged)", which is the vendor boards' own statement.
+function Get-HeadPlcLinkRow([string]$hbPath, [double]$nowMs) {
+    $kind = [string]$script:headBackend
+    $info = Get-HeadPlcMachineInfo $hbPath 0
+    $status = 'Not started (head backend ' + $kind + ')'
+    if (($kind -ceq 'plc-sim') -or ($kind -ceq 'plc-bench')) {
+        $why = Get-HeadPlcProblem $nowMs
+        if ($why -ceq '') { $status = 'Up (fresh status)' }
+        elseif ($why -clike 'head_plc_contract*') { $status = 'Contract refused (the PLC program does not match this software)' }
+        else { $status = 'Link down (no fresh status)' }
+    }
+    return @{ board = 'Head PLC (8-Z + 8-R + 8-Valves)'; ip = [string]$info.host; port = [int]$info.port; status = $status }
+}
+
 # ------------------------------------------------------------ the head PLC stop leg (step S6, docs/HEAD-BACKEND.md section 6.2)
 
 # The type the stop leg's source defines. webui-server.ps1 hands its name to the second stop door's runspace as stopSync.headPlcStopType,

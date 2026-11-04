@@ -146,9 +146,12 @@ try {
     Check (($iStep -gt 0) -and ($iMoveStart -gt $iStep)) '(A) executor: Step-GantryTokenRequest comes before the gantry move is started'
     Check ($opText.Contains("if (`$tkState -ceq 'refused') { return (Resolve-RunRefusal")) '(A) executor: a refused request faults through Resolve-RunRefusal'
     $rrText = Get-FnText 'Resolve-RunRefusal'
-    $iGt = $rrText.IndexOf("if (`$code -ceq 'gantry_token')")
+    # Step S12: the mapping is code first, through Get-RunFaultForRefusalCode, which names gantry_token as the run fault gantry_token
+    # (it was op_refused until S12). The call still comes before the text patterns, so a stop or a vendor text is not changed by it.
+    $iGt = $rrText.IndexOf('$codeFc = Get-RunFaultForRefusalCode $code')
     $iZmc = $rrText.IndexOf("`$text -like 'ZMC refused*'")
-    Check (($iGt -gt 0) -and ($iZmc -gt $iGt)) '(A) Resolve-RunRefusal maps gantry_token to op_refused before the zmc_move_refused text'
+    $gtFnText = Get-FnText 'Get-RunFaultForRefusalCode'
+    Check (($iGt -gt 0) -and ($iZmc -gt $iGt) -and $gtFnText.Contains("if (`$code -ceq 'gantry_token') { return 'gantry_token' }")) '(A) Resolve-RunRefusal maps gantry_token to the run fault gantry_token (code first) before the zmc_move_refused text'
 }
 catch {
     'FAIL  (A) the static checks threw: ' + $_.Exception.Message + ' at ' + [string]$_.InvocationInfo.ScriptLineNumber

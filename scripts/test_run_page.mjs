@@ -93,7 +93,8 @@ const listOf = name => {
 };
 const problemCodes = listOf('problems');
 const warningCodes = listOf('warnings');
-report('cycle.ps1 lists its problem codes and warning codes (31 and 13)', problemCodes.length === 31 && warningCodes.length === 13, `${problemCodes.length} ${warningCodes.length}`);
+// 34, not 31: head-backend step S12 adds nozzle_not_on_plc, nozzle_r8_parked and head_plc_no_blow (the warnings are unchanged).
+report('cycle.ps1 lists its problem codes and warning codes (34 and 13)', problemCodes.length === 34 && warningCodes.length === 13, `${problemCodes.length} ${warningCodes.length}`);
 const allCodes = problemCodes.concat(warningCodes);
 // The literals passed to a finding, with the argument names of each call.
 const argKeys = {};
@@ -270,7 +271,8 @@ async function fresh() {
   const h = await fresh();
   const keys = h.page('Object.keys(RUN_FA)');
   const missing = allCodes.filter(c => !keys.includes(c));
-  report(`every one of the ${allCodes.length} codes of cycle.ps1 has an entry in RUN_FA (without one: ${missing.join(', ')})`, missing.length === 0 && allCodes.length === 44);
+  // 47, not 44: head-backend step S12 adds nozzle_not_on_plc, nozzle_r8_parked and head_plc_no_blow to Get-RunPlanCodes.
+  report(`every one of the ${allCodes.length} codes of cycle.ps1 has an entry in RUN_FA (without one: ${missing.join(', ')})`, missing.length === 0 && allCodes.length === 47);
   const extra = keys.filter(c => !allCodes.includes(c));
   report('RUN_FA keeps no entry for a code the server does not have', extra.length === 0, extra.join(', '));
   const bad = [];

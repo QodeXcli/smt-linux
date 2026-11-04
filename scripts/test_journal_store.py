@@ -1099,7 +1099,9 @@ check("... and a reclassification from version 4 applies data.cause to rows alre
       # the S12 bump that docs/HEAD-BACKEND.md section 10 once gave 19 is 21 now.
       # 21, not 20: head-backend step S9b added two refusal rules (the vacuum valves' and the purge's PLC texts, which had none). The
       # S12 bump that section 10 reserved for 21 is therefore 22.
-      and js.CLASSIFIER_VERSION == 21)
+      # 22, not 21: head-backend step S12 added four refusal causes and their rules (nozzle_not_on_plc, nozzle_r8_parked, gantry_token and
+      # gantry_board_zmc_owns_axes), and gave two existing rules the texts they lacked (arm_not_taken, stop_pending).
+      and js.CLASSIFIER_VERSION == 22)
 conn.close()
 
 # Head-backend step S9b (docs/HEAD-BACKEND.md section 8.4): head.plc_ticket is registered as a homing kind at severity notice, with a title,
@@ -1107,6 +1109,22 @@ conn.close()
 # Each of the two texts that step S9 gives under a PLC backend classifies to the cause its rule names, not to refusal_other.
 check("the vacuum valves' PLC refusal reads as head_link (step S9b)",
       js.classify_refusal("Head PLC command not sent for the vacuum valves: 1.") == "head_link")
+# Step S12: the refusals of a PLC backend that had no cause, and two texts of earlier steps that had none. Each text is the one its server code gives (headplc.ps1 and
+# webui-server.ps1), and each check names the cause the rule must pick, so a rule that matched the wrong text fails here.
+check("a nozzle the head PLC does not have reads as nozzle_not_on_plc (step S12)",
+      js.classify_refusal("nozzle 9 is not on the head PLC. Nothing was sent.") == "nozzle_not_on_plc")
+check("a parked nozzle reads as nozzle_r8_parked (step S12)",
+      js.classify_refusal("Nozzle 5 is parked (decision 17, option A, pending): its Z does not move under the head PLC. Nothing was sent.") == "nozzle_r8_parked")
+check("a gantry token that was not granted reads as gantry_token (step S12)",
+      js.classify_refusal("The gantry token was not granted (z_not_up). A gantry move waits until every Z is up and no Z is moving. Nothing was sent.") == "gantry_token")
+check("the four step S12 causes are in the cause table, each a refusal at warning (step S12)",
+      all(any(c[0] == n and c[1] == "refusal" and c[2] == "warning" for c in js.CAUSES)
+          for n in ("nozzle_not_on_plc", "nozzle_r8_parked", "gantry_token", "gantry_board_zmc_owns_axes")))
+check("S11's arm text reads as arm_not_taken, and the gantry board init refusal of step S10b as gantry_board_zmc_owns_axes (step S12)",
+      js.classify_refusal("Nothing was armed. The head PLC was not armed: 1. Nothing was enabled.") == "arm_not_taken"
+      and js.classify_refusal("Gantry board init refused: the ZMC is connected and owns X and Y, so a parameter frame to the gantry board could command an axis it also commands. Nothing was sent.") == "gantry_board_zmc_owns_axes")
+check("a STOP that arrived during a nozzle raise reads as stop_pending (its text is from commit 04ad433, classified in step S12)",
+      js.classify_refusal("A STOP arrived during the raise of nozzle 1, 1. The gantry did not move. 1") == "stop_pending")
 check("the purge refusal under a PLC backend reads as blow_policy (step S9b)",
       js.classify_refusal("Head PLC: purge needs a blow-off valve, which is not on the head PLC; nothing was sent.") == "blow_policy")
 _ticket_kinds = {k: (c, s, t) for k, c, s, t in js.EVENT_KINDS}
@@ -1203,7 +1221,8 @@ check("... and a reclassification from version 5 applies the new rule to rows st
       # "19", not "18": head-backend step S3b added the head_backend_refused rule and two causes (see the pin above)
       # "20", not "19": head-backend step S8b added the three head-PLC causes and their rules (see the pin above)
       # "21", not "20": head-backend step S9b added the two PLC refusal rules (see the pin above)
-      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "21", changed8)
+      # "22", not "21": head-backend step S12 bumps the classifier (four causes and their rules, and two extended rules).
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "22", changed8)
 conn.close()
 
 # ==========================================================================================

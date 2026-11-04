@@ -7127,3 +7127,38 @@ The residuals of the S10b entry stand, unchanged. A passing run shows that the c
 - ⚠ Residual 8 (a stop accepted by two of three controllers) is not closed by this step.
 - ⚠ The plan check is host software, and that software may itself have failed. A check that passes is not a measurement. Under `plc` the head's state it reads is the last status, which can be up to the staleness bound old. A refusal stops a run from starting; it does not stop a device, and nothing on the head PLC, the ZMC or a drive enforces it. It is not a safety function.
 - ⚠ Under `plc` the Z and R counts are commanded counts, not measurements (residual 9). The nozzles 5 and 7 are parked (residual 12), and no home sensor confirms a nozzle's top (residual 13, decision 15 option A).
+
+## 2026-11-03 (software, nothing fitted) - step S12 addendum: the code commit, what the full suite showed, and the departures the entry above does not state
+
+**The code commit** carries the plan check (`cycle.ps1`), the code-first refusal mapping (`cycle.ps1`, `Get-RunFaultForRefusalCode`), the run fault codes and their lists, the page words (`webui/index.html`), the journal (`journal_store.py`, `CLASSIFIER_VERSION` 22, and `docs/JOURNAL.md`), the new `scripts/test_head_plc_cycle.ps1` with its static, table and mutant checks, the fixtures in `scripts/test_run_plan.ps1` and `scripts/test_run_page.mjs`, and the `[Edit]` correction in `docs/HEAD-BACKEND.md` section 8.4. The model-clock half of the row is not in it.
+
+**Departures.** The entry above does not state these, and they are stated here so that no reader has to find them in the diff.
+1. **The head board's problem is read through the dispatcher.** Under `plc-*`, `Get-RunPlanHeadProblem` calls `Get-HeadBoardProblem` in `webui-server.ps1`, which reads the link's last status without a ping. It does not name a function of `headplc.ps1`, not even in a comment, because `scripts/test_head_backend_isolation.ps1` forbids every root `.ps1` other than the `headplc.ps1` file itself from naming one, and `cycle.ps1` is such a file.
+2. **The blow rule is tested on the facts, not through a file.** `head_plc_no_blow` is checked by `Get-RunPlanFacts` and `Test-RunPlanAgainst` with `head_blow` set. The server refuses a `cycle.json` with `blow.enabled` true (`cycle_unreadable`), so through the file the rule cannot be reached at all until the server allows that setting.
+3. **Four causes, not three.** The entry above says three. The classifier test at 22 found that the step S10b gantry-board init refusal ("Gantry board init refused: the ZMC is connected ...") had no rule, so `gantry_board_zmc_owns_axes` is a fourth cause, with its rule and its row in `docs/JOURNAL.md`. `docs/HEAD-BACKEND.md` section 8.4 carries the `[Edit]` that says so.
+4. **Two existing texts given a rule.** The step S11 arm refusal ("Nothing was armed. The head PLC was not armed") joins `arm_not_taken`, and the STOP that arrived during a raise (commit 04ad433) joins `stop_pending`. Neither text had a rule, and the classifier test at 22 checks both. They are classification of existing texts, not new behaviour.
+5. **The journal rows are in the code commit, not the docs commit bb609d8.** The docs-check of `docs/JOURNAL.md` against `CAUSES` would fail in the docs commit alone, because the causes exist only in the code.
+6. **Pins that moved, which the row did not name.** `scripts/test_cycle_data.ps1` pins the classifier version (21 to 22, with a comment, as every bump has done). `scripts/test_head_plc_interlock.ps1` and `scripts/test_head_plc_mutation.ps1` pinned the step S10b line `if ($code -ceq 'gantry_token') { $fc = 'op_refused' }`, which S12 removes; they now pin the code-first call, and mutant E02 empties that call.
+7. **A precedence change under `plc`.** A `head_plc_*` refusal code now maps to its run fault before the `head_needs_reset` branch. Before S12 such a refusal, with the head needing a reset, reported `head_rebooted`; it now reports `head_plc_link`, `head_plc_fault` or `head_plc_refused`. The narrowing of `head_needs_reset` itself (section 4.1, S11 open item 8) is not written.
+
+**What the full suite showed.** `scripts/run_ps_tests.ps1` under pwsh 7 (`-Node /opt/node22/bin/node`, `-TimeoutSec 280`), before the three test fixes below: 65 passed and 4 failed of 69 files.
+- `test_cycle_data.ps1`: the classifier pin at 21 (fixed by item 6). Re-run: 208 checks, 0 failures.
+- `test_head_plc_interlock.ps1`: the S10b `gantry_token` pin (fixed by item 6). Re-run: 0 failures.
+- `test_head_plc_mutation.ps1`: the same pin, and the E02 anchor (fixed by item 6). Re-run: 52 of 52 mutants killed, 0 failures.
+- `test_vendor_udp_golden.ps1`: **not fixed, and not caused by this step.** It reports that `scripts/golden/vendor-udp-frames.txt` is missing, which is how it failed in earlier steps too. Its vendor-udp identity check passed (135 frames identical in board, payload and order). The golden file is not created here: it must be read against the scenarios in the test's header and committed by whoever captured the vendor traffic, not generated from the server under test.
+
+Passed in the full run: `test_head_backend_isolation.ps1`, `test_head_plc_cycle.ps1`, `test_run_plan.ps1` (599 checks, 0 failures), `test_run_page.mjs` (plan codes 47, problem codes 34), and the rest of the list.
+
+**Re-runs after the fixes.** `python3 -I scripts/test_journal_store.py`: 389 PASS, "all passed", exit 0, run after the suite because the suite began before the last edit. `test_head_plc_cycle.ps1`: 4 of 4 mutants killed, 0 failures.
+
+**Not run.** Windows PowerShell 5.1 was not run; every test here ran under pwsh 7. The new code was checked by reading, not by a 5.1 run.
+
+**Open items.**
+- The model-clock half of the S12 row: the fake sidecar, the count mirror, `wait_z` reading tickets under `plc`, and the cycle cases of `scripts/test_head_plc_cycle.ps1`.
+- The `head_needs_reset` narrowing under `plc` (section 4.1, S11 open item 8), with the precedence change in departure 7 still in force.
+- Decisions 16 and 17 are not decided. The parked pair 5 and 7 is option A of decision 17, labelled "pending decision 17" in the code.
+- The Persian texts of the new page words and the four journal causes are pending the owner's native review.
+- The vendor golden file `scripts/golden/vendor-udp-frames.txt` is missing, so `test_vendor_udp_golden.ps1` fails. It did before this step.
+- Windows PowerShell 5.1 has not run the new tests.
+
+**Residuals.** Restated, not softened. This step adds none and closes none. The plan check is host software that may itself have failed; a refusal stops a run from starting and does not stop a device; nothing on the head PLC, the ZMC or a drive enforces it; the E-stop is single-channel and needs a person; there is no external device monitoring and no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; residual 8 (a stop accepted by two of three controllers) is not closed.

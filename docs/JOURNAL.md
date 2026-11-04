@@ -286,7 +286,13 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `run_busy` | `refusal` | notice | درخواست رد شد: یک اجرا ماشین را در دست دارد (اول مکث یا STOP) |
 | `run_refused` | `refusal` | notice | اجرا شروع یا ادامه نیافت، یا مکث و پایان آن پذیرفته نشد (برنامه، آمادگی دستگاه یا وضعیت اجرا) |
 | `head_backend_refused` | `refusal` | warning | پشتیبان هد فرمان را رد کرد: چیزی به هد فرستاده نشد |
+| `nozzle_not_on_plc` | `refusal` | warning | نازل روی PLC هد نیست (PLC هد نازل ۱ تا ۸ را دارد): چیزی فرستاده نشد |
+| `nozzle_r8_parked` | `refusal` | warning | نازل ۵ یا ۷ روی PLC هد پارک است و حرکت نمی‌کند (در انتظار تصمیم ۱۷): چیزی فرستاده نشد |
+| `gantry_token` | `refusal` | warning | توکن گانتری داده نشد: حرکت گانتری تا وقتی همهٔ Z بالا و بی‌حرکت نیستند انجام نمی‌شود: چیزی فرستاده نشد |
+| `gantry_board_zmc_owns_axes` | `refusal` | warning | مقداردهی برد گانتری رد شد: ZMC وصل است و X و Y را در دست دارد؛ چیزی فرستاده نشد |
 | `refusal_other` | `refusal` | notice | علت دسته‌بندی‌نشده |
+
+The four causes above `refusal_other` are head-backend step S12's (`CLASSIFIER_VERSION` 22, `docs/SAFETY-RESIDUALS.md`, step S12). Their Persian texts are pending the owner's native review. `nozzle_not_on_plc` and `nozzle_r8_parked` match the head PLC's refusals for a nozzle that is not on the PLC or is parked (decision 17, option A, pending); `gantry_token` matches the gantry token refusal of section 5.1; `gantry_board_zmc_owns_axes` matches the gantry board's init refusal while the ZMC owns X and Y (section 5.1, step S10b). None of them is a safety function, and each reports a refusal that sent nothing. Step S12 also gives the S11 arm text and the STOP-during-raise text their rules, which had none (the rows of `arm_not_taken` and `stop_pending` are unchanged in meaning).
 
 The cycle data (production-cycle plan step 15, `CLASSIFIER_VERSION` 12). Every refusal of a cycle route begins
 `Cycle data refused: ` and ends `. Nothing was written.`, and `REFUSAL_RULES` takes that prefix first, so no other rule can

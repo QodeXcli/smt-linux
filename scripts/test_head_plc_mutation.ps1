@@ -267,8 +267,9 @@ Check (Test-InitRequest $webText) '(0) baseline: the gantry-board init asks for 
 Check (Test-BottomRelease $webText) '(0) baseline: the bottom camera releases G after its arrival wait, before the light'
 $stopOk = (Get-Fn 'Invoke-Stop').Contains('Revoke-GantryTokenOnStop') -and (-not (Get-Fn 'Invoke-Stop').Contains('Request-GantryToken'))
 Check $stopOk '(0) baseline: Invoke-Stop revokes the token and asks for nothing'
-$rrOk = (Get-Fn 'Resolve-RunRefusal').IndexOf("if (`$code -ceq 'gantry_token')") -gt 0
-Check $rrOk '(0) baseline: Resolve-RunRefusal maps gantry_token'
+# Step S12: the mapping is code first, through Get-RunFaultForRefusalCode, which names gantry_token as the run fault gantry_token.
+$rrOk = ((Get-Fn 'Resolve-RunRefusal').IndexOf('$codeFc = Get-RunFaultForRefusalCode $code') -gt 0) -and ((Get-Fn 'Get-RunFaultForRefusalCode').Contains("if (`$code -ceq 'gantry_token') { return 'gantry_token' }"))
+Check $rrOk '(0) baseline: Resolve-RunRefusal maps gantry_token through Get-RunFaultForRefusalCode (code first)'
 $stopReqOk = (Get-Fn 'Test-StopRequested').Contains('Step-HeadPlcLink')
 Check $stopReqOk '(0) baseline: Test-StopRequested calls Step-HeadPlcLink'
 
@@ -351,7 +352,8 @@ Invoke-StaticMutant 'H03' 'Invoke-GantryHome, creep: a denial no longer returns 
 $runOpOrig = Get-Fn 'Invoke-RunOp'
 Invoke-StaticMutant 'E01' 'executor: the move no longer asks for the token before it starts' (Set-Anchor $runOpOrig "        `$tkState = [string](Step-GantryTokenRequest `$op)`n" '' 'E01') '$q = $t.IndexOf(''Step-GantryTokenRequest $op''); $s = $t.IndexOf(''Start-GantryMoveTo ([double]$op.x)''); return (($q -gt 0) -and ($s -gt $q))'
 $resOrig = Get-Fn 'Resolve-RunRefusal'
-Invoke-StaticMutant 'E02' 'Resolve-RunRefusal: gantry_token is no longer mapped to op_refused first' (Set-Anchor $resOrig "    if (`$code -ceq 'gantry_token') { `$fc = 'op_refused' }" "    if (`$false) { `$fc = 'op_refused' }" 'E02') '$i1 = $t.IndexOf("if (`$code -ceq ''gantry_token'')"); $i2 = $t.IndexOf("`$text -like ''ZMC refused*''"); return (($i1 -gt 0) -and ($i2 -gt $i1))'
+# Step S12: the code-first mapping is the call to Get-RunFaultForRefusalCode; the mutant empties the result, so no code names a run fault.
+Invoke-StaticMutant 'E02' 'Resolve-RunRefusal: the refusal code is no longer mapped to a run fault first' (Set-Anchor $resOrig '    $codeFc = Get-RunFaultForRefusalCode $code' '    $codeFc = ''''' 'E02') '$i1 = $t.IndexOf(''$codeFc = Get-RunFaultForRefusalCode $code''); $i2 = $t.IndexOf("`$text -like ''ZMC refused*''"); return (($i1 -gt 0) -and ($i2 -gt $i1))'
 $stopOrig = Get-Fn 'Invoke-Stop'
 Invoke-StaticMutant 'S01' 'Invoke-Stop: the revoke of the token on a stop is removed' (Set-Anchor $stopOrig 'try { Revoke-GantryTokenOnStop } catch { }' 'try { } catch { }' 'S01') 'return ($t.Contains(''try { Revoke-GantryTokenOnStop }''))'
 $stopReqOrig = Get-Fn 'Test-StopRequested'

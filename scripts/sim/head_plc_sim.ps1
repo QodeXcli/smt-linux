@@ -40,6 +40,13 @@
 # one terminal RES; the stop leg is a seam (Invoke-HeadPlcStopFire, Get-HeadPlcStopLegUp and Get-HeadPlcFireVerdict are replaced, and delegate to the real ones unless
 # armModel is set). Without armModel nothing above is on: the PLC is always ARMED, as the S12b tests need it. The ST line gains awdog and afm in both modes.
 # The fake's delays (60 ms for a verb or CFG answer) are the author's, not a measurement of the sidecar.
+#
+# STEP S11d (docs/SAFETY-RESIDUALS.md, 2026-11-04, step S11d): the INIT MODEL, under armModel only, for the Reset's second half (Invoke-HeadInitPlc). SET_COUNT sets
+# COUNT_VALID, the count (the REQ's val) and clears ABORTED, and is refused for a BUSY axis; a stop that fires while a move is in flight ABORTS it (the count is
+# frozen where it was, COUNT_VALID clears, ABORTED and the DONE bit set, DONE_SEQ advances without a DONE: INTERFACE.md section 4.4); MOVE_ABS is refused
+# count_invalid on an axis whose count is not valid, MOVE_REL on an invalid Z only for delta > 0 (no limit check then), and a Z target outside [zlo, 0] is refused
+# limit; the sidecar refuses a move or a SET_COUNT for an ABORTED axis inside the abort hold, counted from the ST in which it saw STOP_EPOCH change (abort_hold),
+# and for a BUSY axis (busy). The ST line carries the aborted mask. All of this is the AUTHOR'S MODEL of INTERFACE.md section 4, and measures nothing.
 
 $script:hpsim = $null
 # The server's real stop fire, taken ONCE (before this file defines its own Invoke-HeadPlcStopFire below): the override delegates to it unless armModel is
@@ -135,6 +142,10 @@ function Install-HeadPlcSim([hashtable]$o = @{}) {
         counts = $counts
         cv = $cv
         doneBit = (New-Object 'bool[]' 16)
+        aborted = (New-Object 'bool[]' 16)
+        epochSeen = [long]-1
+        epochMovedAt = $null
+        abortHoldMs = [double]5000.0
         seq = [long]0
         writerFreeAt = $now
         nextPollAt = $now
@@ -200,6 +211,11 @@ function Install-HeadPlcSim([hashtable]$o = @{}) {
         unhandled = (New-Object System.Collections.ArrayList)
         prevOnStep = [MachineSim]::OnStep
     }
+    if ($o.ContainsKey('abortHoldMs')) { $script:hpsim.abortHoldMs = [double]$o.abortHoldMs }
+    if ($o.ContainsKey('cvClear') -and [bool]$o.cvClear) { for ($a = 0; $a -lt 16; $a++) { $script:hpsim.cv[$a] = $false } }
+    # Step S11d: the Reset's state is the server's, and a world that is made afresh forgets what the last one declared.
+    $script:headPlcR8DeclBoot = [long]-1
+    $script:headPlcInitCall = $null
     if ($armModel) {
         $hp0 = $script:hpsim
         $hp0.state = 'WDOG_TRIPPED'; $hp0.cause = 'WATCHDOG'
@@ -275,6 +291,13 @@ function Set-HeadPlcSimBoot([long]$boot) {
     if ([bool]$script:hpsim.armModel) { $script:hpsim.rehomePending = $true }
 }
 function Set-HeadPlcSimCountValid([int]$axis, [bool]$valid) { $script:hpsim.cv[$axis] = $valid }
+# Step S11d: a count at rest (an axis that is down, or above its top), the ABORTED bit, and the time the sidecar saw STOP_EPOCH change (to end an abort hold).
+function Set-HeadPlcSimCount([int]$axis, [long]$count) { $script:hpsim.counts[$axis] = $count }
+function Set-HeadPlcSimAborted([int]$axis, [bool]$on = $true) { $script:hpsim.aborted[$axis] = $on }
+function Set-HeadPlcSimEpochMovedAt($ms) { $script:hpsim.epochMovedAt = $ms }
+function Get-HeadPlcSimCount([int]$axis) { return [long](Get-HpCount $axis ([double][MachineSim]::Now)) }
+function Get-HeadPlcSimCountValid([int]$axis) { return [bool]$script:hpsim.cv[$axis] }
+function Get-HeadPlcSimAborted([int]$axis) { return [bool]$script:hpsim.aborted[$axis] }
 # The sidecar's word that the PLC program is not the one this software was written for (LINK st=contract_mismatch). The server's real parser reads it.
 function Set-HeadPlcSimContractMismatch { Add-HpOut 'LINK st=contract_mismatch' }
 
@@ -359,6 +382,28 @@ function Complete-HpMoves([double]$now) {
     $hp.moves = $keep
 }
 
+# Step S11d: aborts every move in flight at `now` (armModel's stop fire; also callable by a test through Stop-HeadPlcSimMoves). Returns the axes aborted.
+function Stop-HpMoves([double]$now) {
+    $hp = $script:hpsim
+    $hit = @()
+    Complete-HpMoves $now
+    foreach ($m in @($hp.moves)) {
+        if ($now -ge ($m.start + $m.dur)) { continue }
+        $a = [int]$m.axis
+        $c = Get-HpCount $a $now
+        $hp.counts[$a] = [long]$c
+        $hp.cv[$a] = $false
+        $hp.aborted[$a] = $true
+        $hp.doneBit[$a] = $true
+        $m.cmd.doneAt = $now
+        $hit += $a
+        if (($a -le 7) -and [bool]$hp.mirror) { [MachineSim]::SetLift([int]($a + 1), (-[double]$c / [double]$hp.zPpm), 0.0) }
+    }
+    $hp.moves = New-Object System.Collections.ArrayList
+    return $hit
+}
+function Stop-HeadPlcSimMoves { return @(Stop-HpMoves ([double][MachineSim]::Now)) }
+
 # The arbiter's refusal for G, in the real arbiter's order (head_link_service.py, GantryArbiter._refusal): the first reason and the axis it names, or ''.
 function Get-HpArbiterRefusal([double]$now) {
     $hp = $script:hpsim
@@ -389,7 +434,7 @@ function Invoke-HpPoll([double]$now) {
     Complete-HpMoves $now
     $snap = @{}
     for ($a = 0; $a -lt 16; $a++) {
-        $snap[$a] = @{ cv = [bool]$hp.cv[$a]; count = (Get-HpCount $a $now); busy = (Test-HpAxisBusy $a $now); done = [bool]$hp.doneBit[$a]; aborted = $false }
+        $snap[$a] = @{ cv = [bool]$hp.cv[$a]; count = (Get-HpCount $a $now); busy = (Test-HpAxisBusy $a $now); done = [bool]$hp.doneBit[$a]; aborted = [bool]$hp.aborted[$a] }
     }
     $ds = [long]0
     foreach ($c in $hp.cmds) {
@@ -398,6 +443,9 @@ function Invoke-HpPoll([double]$now) {
     $snap['done_seq'] = $ds
     $hp.snap = $snap
     $hp.snapAt = $now
+    # Step S11d: the sidecar's abort hold counts from the first status in which it saw STOP_EPOCH change (the first status only records it).
+    if (([long]$hp.epochSeen -ge 0) -and ([long]$hp.epoch -ne [long]$hp.epochSeen)) { $hp.epochMovedAt = $now }
+    $hp.epochSeen = [long]$hp.epoch
     $hp.snapFault = ([long]$hp.fault -ne 0)
     foreach ($k in @($hp.ledger.Keys)) {
         $it = $hp.ledger[$k]
@@ -419,9 +467,10 @@ function Invoke-HpPoll([double]$now) {
 function Get-HpStLine {
     $hp = $script:hpsim
     $snap = $hp.snap
-    $busy = 0; $done = 0; $cvm = 0
+    $busy = 0; $done = 0; $cvm = 0; $abm = 0
     for ($a = 0; $a -lt 16; $a++) {
         $s = $snap[$a]
+        if ([bool]$s.aborted) { $abm = $abm -bor (1 -shl $a) }
         if ([bool]$s.busy) { $busy = $busy -bor (1 -shl $a) }
         if ([bool]$s.done) { $done = $done -bor (1 -shl $a) }
         if ([bool]$s.cv) { $cvm = $cvm -bor (1 -shl $a) }
@@ -437,7 +486,7 @@ function Get-HpStLine {
         $hbAge = Get-HpHbAge ([double][MachineSim]::Now)
         $vpol = [long]$hp.activePolicy
     }
-    return ('ST age_ms=0 epoch=' + [string]$hp.epoch + ' boot=' + [string]$hp.boot + ' fault=' + [string]$hp.fault + ' fcode=' + [string]$hp.fcode + ' state=' + [string]$hp.state + ' cause=' + [string]$hp.cause + ' link=up contract=ok ack_seq=' + [string]$hp.seq + ' hb_age=' + [string]$hbAge + ' wdog=' + [string]$wdog + ' busy=' + [string]$busy + ' valve_cmd=' + [string]$hp.valveCmd + ' valve_state=' + [string]$hp.valveState + ' valve_policy=' + [string]$vpol + ' done_seq=' + [string]$snap['done_seq'] + ' done=' + [string]$done + ' aborted=0 cv=' + [string]$cvm + ' z=' + ($z -join ':') + ' r=' + ($r -join ':') + ' awdog=' + [string]$hp.activeWdog + ' afm=' + [string]$hp.faultMask)
+    return ('ST age_ms=0 epoch=' + [string]$hp.epoch + ' boot=' + [string]$hp.boot + ' fault=' + [string]$hp.fault + ' fcode=' + [string]$hp.fcode + ' state=' + [string]$hp.state + ' cause=' + [string]$hp.cause + ' link=up contract=ok ack_seq=' + [string]$hp.seq + ' hb_age=' + [string]$hbAge + ' wdog=' + [string]$wdog + ' busy=' + [string]$busy + ' valve_cmd=' + [string]$hp.valveCmd + ' valve_state=' + [string]$hp.valveState + ' valve_policy=' + [string]$vpol + ' done_seq=' + [string]$snap['done_seq'] + ' done=' + [string]$done + ' aborted=' + [string]$abm + ' cv=' + [string]$cvm + ' z=' + ($z -join ':') + ' r=' + ($r -join ':') + ' awdog=' + [string]$hp.activeWdog + ' afm=' + [string]$hp.faultMask)
 }
 
 # The host-heartbeat age the model reports: ms since the last beat, 0 at the start. A model of the PLC's HOST_HB_AGE, not a measurement.
@@ -479,6 +528,9 @@ function Start-HpTicket($t, [double]$now) {
         $hp.valveCmd = ([long]$hp.valveCmd -band (-bnot [long]$t.mask)) -bor [long]$t.value
         $hp.valveState = [long]$hp.valveCmd
         $cmd.doneAt = $now
+    } elseif (@('MOVE_ABS', 'MOVE_REL') -cnotcontains [string]$t.op) {
+        # ARM, CLEAR_FAULT and SET_COUNT (Step S11d: it names axes, and moves none): done at the ACK, with the effect in Invoke-HpSessionEffect.
+        $cmd.doneAt = $now
     } else {
         $maxDur = 0.0
         for ($i = 0; $i -lt @($t.axes).Count; $i++) {
@@ -488,6 +540,7 @@ function Start-HpTicket($t, [double]$now) {
             if ([string]$t.op -ceq 'MOVE_REL') { $to = $from + [long]$t.tgt[$i] }
             $dur = Get-HpMoveMs ([double]($to - $from)) ([double]$t.spd[$i]) ([double]$t.acc[$i])
             $hp.doneBit[$a] = $false
+            $hp.aborted[$a] = $false
             # An older move on the same axis ends where this one begins.
             $rest = New-Object System.Collections.ArrayList
             foreach ($m in $hp.moves) { if ($m.axis -ne $a) { [void]$rest.Add($m) } }
@@ -510,6 +563,15 @@ function Start-HpTicket($t, [double]$now) {
 function Get-HpDispatchRefusal($t, [double]$now) {
     $hp = $script:hpsim
     $op = [string]$t.op
+    # Step S11d: a move or a SET_COUNT meets the sidecar's unresolved, abort_hold and busy refusals (section 3.4), in that order, on its axes.
+    if (@('MOVE_ABS', 'MOVE_REL', 'SET_COUNT') -ccontains $op) {
+        if (($null -ne $hp.lostSeq) -or ($null -ne $hp.inflight)) { return 'unresolved' }
+        foreach ($a in @($t.axes)) {
+            if ([bool]$hp.aborted[[int]$a] -and ($null -ne $hp.epochMovedAt) -and (($now - [double]$hp.epochMovedAt) -lt [double]$hp.abortHoldMs)) { return 'abort_hold' }
+        }
+        foreach ($a in @($t.axes)) { if (Test-HpAxisBusy ([int]$a) $now) { return 'busy' } }
+        return ''
+    }
     if (($op -cne 'ARM') -and ($op -cne 'CLEAR_FAULT')) { return '' }
     if (($null -ne $hp.lostSeq) -or ($null -ne $hp.inflight)) { return 'unresolved' }
     if (($null -eq $hp.leaseAt) -or (($now - [double]$hp.leaseAt) -ge 1500.0)) { return 'lease' }
@@ -530,6 +592,38 @@ function Get-HpDispatchRefusal($t, [double]$now) {
 function Get-HpPlcRejection($t, [double]$now) {
     $hp = $script:hpsim
     $op = [string]$t.op
+    # Step S11d: MOVE_ABS, MOVE_REL and SET_COUNT, as INTERFACE.md section 4 has them: the state gate (wdog_tripped, stop_latched, not_armed), then per axis in ascending
+    # order axis_fault, busy, count_invalid and limit. A MOVE_REL on a Z whose count is not valid is accepted only for a delta above 0, with no limit check.
+    if (@('MOVE_ABS', 'MOVE_REL', 'SET_COUNT') -ccontains $op) {
+        $st0 = [string]$hp.state
+        if ($st0 -ceq 'WDOG_TRIPPED') { return 'wdog_tripped' }
+        if ($st0 -ceq 'STOP_LATCHED') { return 'stop_latched' }
+        if ($st0 -cne 'ARMED') { return 'not_armed' }
+        $zlo = [long]-4200
+        if (($null -ne $hp.cfg) -and $hp.cfg.ContainsKey('zlo')) { $zlo = [long]$hp.cfg.zlo }
+        $ax0 = @($t.axes | Sort-Object)
+        for ($i0 = 0; $i0 -lt $ax0.Count; $i0++) {
+            $a0 = [int]$ax0[$i0]
+            if ((([long]$hp.faultMask -shr $a0) -band 1) -eq 1) { return 'axis_fault' }
+            if (Test-HpAxisBusy $a0 $now) { return 'busy' }
+            if ($op -ceq 'SET_COUNT') { continue }
+            $idx = [array]::IndexOf(@($t.axes), $ax0[$i0])
+            $tg = [long]$t.tgt[$idx]
+            $valid = [bool]$hp.cv[$a0]
+            if ($op -ceq 'MOVE_ABS') {
+                if (-not $valid) { return 'count_invalid' }
+                if (($a0 -le 7) -and (($tg -lt $zlo) -or ($tg -gt 0))) { return 'limit' }
+            } else {
+                if (($a0 -le 7) -and (-not $valid)) {
+                    if ($tg -le 0) { return 'count_invalid' }
+                } elseif ($a0 -le 7) {
+                    $c0 = [long](Get-HpCount $a0 $now) + $tg
+                    if (($c0 -lt $zlo) -or ($c0 -gt 0)) { return 'limit' }
+                }
+            }
+        }
+        return ''
+    }
     if ($op -ceq 'ARM') {
         $st = [string]$hp.state
         if ($st -ceq 'WDOG_TRIPPED') { return 'wdog_tripped' }
@@ -570,6 +664,16 @@ function Invoke-HpSessionEffect($t, [double]$now) {
         $hp.cause = 'NONE'
         $hp.armCount = [long]$hp.armCount + 1
         [void]$hp.sessionLog.Add(@{ at = $now; what = 'arm'; wdog = $w; policy = $p })
+    }
+    if ($op -ceq 'SET_COUNT') {
+        # The operator's zero (INTERFACE.md section 4.5): the count becomes the REQ's val, COUNT_VALID is set, ABORTED is cleared. The PLC checks nothing about where
+        # the nozzle is: it takes the word (residual 13).
+        foreach ($a in @($t.axes)) {
+            $hp.counts[[int]$a] = [long]$t.val
+            $hp.cv[[int]$a] = $true
+            $hp.aborted[[int]$a] = $false
+        }
+        [void]$hp.sessionLog.Add(@{ at = $now; what = 'set_count'; axes = @($t.axes); val = [long]$t.val })
     }
     if ($op -ceq 'CLEAR_FAULT') {
         $hp.state = 'IDLE'
@@ -734,6 +838,9 @@ function Receive-HpReq($f, [double]$now) {
     $isMove = (($op -ceq 'MOVE_ABS') -or ($op -ceq 'MOVE_REL'))
     $axes = @()
     if ($isMove) { $axes = @(ConvertTo-HpLongList ([string]$f['ax'])) }
+    # Step S11d: a SET_COUNT names its axes too, but it is not a move: no token, no ledger.
+    $scAxes = @()
+    if ($op -ceq 'SET_COUNT') { $scAxes = @(ConvertTo-HpLongList ([string]$f['ax'])) }
     $isZ = $false
     foreach ($a in $axes) { if ([long]$a -le 7) { $isZ = $true } }
     if ($isZ -and ([string]$f['want'] -cne 'Z')) { Add-HpOut ('RES id=' + [string]$id + ' st=REFUSED why=token'); return }
@@ -742,7 +849,9 @@ function Receive-HpReq($f, [double]$now) {
     $writeAt = [Math]::Max($now, [double]$hp.writerFreeAt) + [double]$hp.writeMs
     $ackAt = $writeAt + [double]$hp.ackMs
     $hp.writerFreeAt = $ackAt
-    $t = @{ id = $id; state = 'queued'; op = $op; axes = @($axes); tgt = @(ConvertTo-HpLongList ([string]$f['tgt'])); spd = @(ConvertTo-HpLongList ([string]$f['spd'])); acc = @(ConvertTo-HpLongList ([string]$f['acc']))
+    $tAxes = @($axes)
+    if ($op -ceq 'SET_COUNT') { $tAxes = @($scAxes) }
+    $t = @{ id = $id; state = 'queued'; op = $op; axes = @($tAxes); val = (ConvertTo-HpLong ([string]$f['val'])); tgt = @(ConvertTo-HpLongList ([string]$f['tgt'])); spd = @(ConvertTo-HpLongList ([string]$f['spd'])); acc = @(ConvertTo-HpLongList ([string]$f['acc']))
         mask = (ConvertTo-HpLong ([string]$f['mask'])); value = (ConvertTo-HpLong ([string]$f['value'])); epoch = (ConvertTo-HpLong ([string]$f['epoch']) -1); writeAt = $writeAt; ackAt = $ackAt; seq = [long]-1
         expire = [bool]$hp.expireNext; expireAt = $now + [double]$hp.expireAfterMs; lost = [bool]$hp.lostNext }
     $hp.expireNext = $false
@@ -873,6 +982,9 @@ function Invoke-HeadPlcStopFire([string]$src) {
         $seq = -1
         $why = 'the stop connection is down (the fake)'
     } else {
+        # Step S11d: a stop that fires while a move is in flight ABORTS it (INTERFACE.md section 4.4): the count stays where it had got to, COUNT_VALID clears,
+        # ABORTED and the DONE bit are set, and DONE_SEQ moves on without a DONE for that ticket. The mirrored physical lift stops where the count is.
+        Stop-HpMoves $now
         $hp.stopFlag = $true
         if ([string]$hp.state -cne 'FAULT') { $hp.state = 'STOP_LATCHED' }
         $hp.cause = 'STOP_REQ'

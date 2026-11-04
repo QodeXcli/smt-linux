@@ -128,7 +128,7 @@ step 9 the page posts `note` («✍ یادداشت»); it starts posting the oth
 | `datum.set` | homing | info | مرجع گانتری ثبت شد | server: `Set-Datum` *(step 5)* |
 | `homing.done` | homing | info | Home گانتری کامل شد | server: the Reset homing cycle *(step 5)* |
 | `head.reset` | homing | info | ریست هد | server: the Reset homing cycle and `/api/head/z-home` (`data.via`) *(step 5)* |
-| `head.reset_declared` | homing | notice | نازل‌های اعلام‌شده یا بالا برده‌شده در ریست هد | server: `Invoke-HeadInitPlc`, once per Reset or `/api/head/z-home` that raised or declared a nozzle (`data.via`; `declared`, `raised`, `by_count`, `r8_parked`, `boot`) *(step S11d)* |
+| `head.reset_declared` | homing | notice | نازل‌های اعلام‌شده یا بالا برده‌شده در ریست هد | server: `Write-JournalHeadResetDeclared`, from `Invoke-HeadInit`'s PLC branch, once per Reset or `/api/head/z-home` that raised, asked for or declared a nozzle (`data.via`; `declared`, `asked`, `raised`, `assisted`, `by_count`, `r8_parked`, `boot`, `by`, `undeclared`, `timed_out`, `valves_cleared`, `stopped`, `ok`) *(step S11d)* |
 | `head.z_zero_asserted` | homing | notice | اپراتور اعلام کرد همهٔ نازل‌ها بالا هستند | server: `/api/head/z-zero-here` *(step 5)* |
 | `head.z_timing` | homing | info | اندازه‌گیری زمان Z روی برد هد (مدل زمان تغییری نکرد) | server: `/api/head/z-timing`, after both strokes *(step 13)* |
 | `zmc.connected` | zmc | info | به کنترلر ZMC وصل شد | server: `Try-ConnectZmc` *(step 5)* |

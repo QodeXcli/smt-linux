@@ -312,6 +312,21 @@ function Write-JournalHeadReset($hi, [string]$via) {
     } catch { }
 }
 
+# head.reset_declared (docs/HEAD-BACKEND.md section 8.4, step S11d): the row that Invoke-HeadInitPlc built for a sequence that raised, asked for or declared a
+# nozzle, written here because headplc.ps1 writes no journal row. The server has no operator identity, so the row records the route and says that the
+# declaration is the operator's tick on the Reset dialog; it records no person. Under plc-sim and plc-bench only. A row proves only that the server wrote it,
+# not that any lift is at its top, and it is not a safety function.
+function Write-JournalHeadResetDeclared($hi) {
+    if ($null -eq $journalSync) { return }
+    if (([string]$script:headBackend -cne 'plc-sim') -and ([string]$script:headBackend -cne 'plc-bench')) { return }
+    try {
+        if ($null -eq $hi) { return }
+        $row = $hi.journal
+        if ($null -eq $row) { return }
+        Write-Journal "head.reset_declared" ([string]$row.text) $row.data "head"
+    } catch { }
+}
+
 # Whether an event under $key may be recorded now: at most one every $sec seconds per key, for
 # the two hooks that can repeat as fast as something else calls them. $true when it may. One
 # that may not is counted, and $suppressed (when given) receives the count held back since the
@@ -2423,6 +2438,25 @@ function Invoke-HeadInit([double]$timeoutSec = 30) {
     if ($null -ne $rx) { return @{ ok = $false; code = "board_reports_unbound"; homed = @(); missing = @(); reset_done = $false; reset_token = ""; heard = @(); heard_extra = 0; since_seq = (Get-BoardRxSeq); msg = ("The head reset cannot hear the boards' reports: " + $rx.state + ". Nothing was sent to the head board. " + $rx.advice + " Then try again.") } }
     $why = Get-HeadBoardProblem
     if ($why) { return @{ ok = $false; homed = @(); missing = @(); reset_done = $false; reset_token = ""; heard = @(); heard_extra = 0; since_seq = (Get-BoardRxSeq); msg = "Head board command not delivered: $why" } }
+    # Step S11d (docs/HEAD-BACKEND.md section 4.2, second half): under plc-sim and plc-bench the head reset is the head PLC's. Invoke-HeadInitPlc raises the nozzles whose
+    # count is valid, takes the operator's declarations, clears the valves, and answers with the nozzles still undeclared; no vendor frame is built below this point,
+    # and no board init window is opened (the head board is not the vendor's). The Reset route's answers were stamped with this request's number (section 4.3) and are
+    # used once. headplc.ps1 writes no journal row, so head.reset_declared is written here. Under vendor-udp this block is not entered and nothing above or below changes.
+    # Not a safety function; the standing residuals of docs/SAFETY-RESIDUALS.md hold.
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        $hiPlc = $null
+        try {
+            if ($null -ne ${function:Invoke-HeadInitPlc}) { $hiPlc = Invoke-HeadInitPlc $script:headPlcInitCall }
+        } catch {
+            $hiPlc = $null
+        }
+        $script:headPlcInitCall = $null
+        if ($null -eq $hiPlc) {
+            $hiPlc = @{ ok = $false; code = "head_plc_not_armed"; homed = @(); missing = @(); undeclared = @(); reset_done = $false; reset_token = ""; heard = @(); heard_extra = 0; since_seq = (Get-BoardRxSeq); msg = "Head PLC reset NOT done: the head PLC reset did not run (it threw, or is not loaded). No nozzle may be taken for raised." }
+        }
+        Write-JournalHeadResetDeclared $hiPlc
+        return $hiPlc
+    }
     # Only what arrives from here on counts: the newest datagram's number now, before any frame, where
     # this used to throw away up to 200 waiting reports. P or p counts only from the head's address
     # (Read-HeadReport reads nothing else), so a p from the gantry board cannot complete it.
@@ -11360,6 +11394,16 @@ while ($listener.IsListening) {
                         try { $machineState.link_up[1] = Get-HeadPlcLinkRow $hbFile ([double](Get-MonoMs)) } catch { }
                     }
                 }
+                # Step S11d (section 4.3, a subset of section 8.1's head_plc block): what the Reset dialog reads under a head-PLC backend: the PLC's state and
+                # BOOT_COUNT, the unconfirmed command, the latched fault, each nozzle's count and what the Reset will do with it, the parked pair, and whether the
+                # assisted raise is offered. Memory only; nothing is sent. A failure leaves it null, which the dialog reads as "the PLC's state cannot be shown".
+                # A report of what the PLC said, not a measurement of any lift, valve or nozzle, and not a safety indication. Absent under vendor-udp.
+                if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+                    $machineState.head_plc = $null
+                    try {
+                        if ($null -ne ${function:Get-HeadPlcStatusBlock}) { $machineState.head_plc = Get-HeadPlcStatusBlock }
+                    } catch { $machineState.head_plc = $null }
+                }
                 # The last stop's legs (docs/HEAD-BACKEND.md section 6.4, step S4): null until a stop has been taken since the server started.
                 # Read from the record of the last stop only; nothing is sent to any controller here.
                 $machineState.stop_legs = $null
@@ -11984,6 +12028,14 @@ while ($listener.IsListening) {
                         continue
                     }
                 }
+                # Step S11d (section 4.3): the dialog's declarations travel on this request, stamped with its number, and are handed to Invoke-HeadInitPlc for the one
+                # head reset that follows in this request. `declared` is the nozzles the operator looked at and ticked (digits joined by : or ,), r8_look is the
+                # parked nozzles 5 and 7 ticked at their top stop. An answer is used only at the moment of use, and only if the PLC count does not already decide
+                # (a nozzle with a valid count is raised or left by the PLC count, and its tick is ignored). Under vendor-udp they are ignored.
+                $script:headPlcInitCall = $null
+                if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+                    $script:headPlcInitCall = @{ req = $script:journalReq; source = 'reset'; declared = [string]$request.QueryString["declared"]; r8_look = [string]$request.QueryString["r8_look"] }
+                }
                 $urlPath = "/api/datum/home"
             }
 
@@ -12067,6 +12119,21 @@ while ($listener.IsListening) {
                         Send-Refusal ("Reset stopped before anything moved, and the nozzles were not raised. The gantry's datum was cleared; a completed Reset sets it again. " + $hi.msg) "board_reports_unbound"
                     }
                     continue
+                }
+                # Step S11d (section 4.2, step 7): under the head PLC the sweep does not begin while the reset failed or a nozzle is still undeclared. A failed head reset
+                # does not stop the sweep under vendor-udp (below), but a PLC reset that was refused raised nothing, and a nozzle nobody has declared at the top could
+                # be anywhere. The answer names each nozzle and what clears it (look, tick, press Reset). Nothing has moved on the gantry. The datum stays cleared.
+                # Not a safety function: a person's tick is the declaration (decision 15, option A), and the standing residuals of docs/SAFETY-RESIDUALS.md hold.
+                if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+                    $hiStop = @{ code = "head_plc_check_failed"; text = "Reset stopped before the gantry moved: the head PLC reset's result could not be read. Nothing moved on the gantry." }
+                    try {
+                        if ($null -ne ${function:Get-HeadPlcInitStop}) { $hiStop = Get-HeadPlcInitStop $hi "Reset stopped before the gantry moved: " }
+                    } catch { }
+                    if ($null -ne $hiStop) {
+                        $machineState.homing_active = $false
+                        Send-Refusal ([string]$hiStop.text) ([string]$hiStop.code)
+                        continue
+                    }
                 }
                 $machineState.home_head_problem = $(if (-not $hi.ok) { $hi.msg + " Check by eye that every nozzle is up." } elseif ($hi.missing.Count) { $hi.msg } else { "" })
                 # ...except a nozzle this server itself sent down and nobody has seen come up: the
@@ -12454,12 +12521,24 @@ while ($listener.IsListening) {
             # 102w, the vendor's Z-axis-zero button: it hangs this head board until a power cycle.
             if ($urlPath -eq "/api/head/z-home") {
                 if (-not (Test-Armed)) { continue }
+                # Step S11d (section 4.3): this route carries no tick. Any answers stamped for another request are not used (the stamp is the request number), and
+                # none is stamped here, so under the head PLC this is "nothing ticked, nothing confirmed": the nozzles with a valid count are raised, and the rest are
+                # undeclared. Under vendor-udp the line changes nothing.
+                $script:headPlcInitCall = $null
                 $hi = Invoke-HeadInit 30
                 Write-JournalHeadReset $hi "api/head/z-home"
                 # UDP 6666 not heard: the head reset refused before any frame. The page's code for this button is
                 # head_reset_unbound, whose Persian names the head reset's own button, not Reset's (review of step 8).
                 if ($hi.code -eq "board_reports_unbound") { Send-Refusal ([string]$hi.msg) "head_reset_unbound"; continue }
                 if (-not $hi.ok) { Send-Refusal $hi.msg ([string]$hi.code); continue }
+                # Step S11d: a head PLC reset that left a nozzle undeclared answers with nozzle_not_declared, as the homing route does (the nozzles it did raise stay raised).
+                if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+                    $hiStopZ = @{ code = "head_plc_check_failed"; text = "Head reset stopped: the head PLC reset's result could not be read. Nothing moved on the gantry." }
+                    try {
+                        if ($null -ne ${function:Get-HeadPlcInitStop}) { $hiStopZ = Get-HeadPlcInitStop $hi "Head reset stopped: " }
+                    } catch { }
+                    if ($null -ne $hiStopZ) { Send-Refusal ([string]$hiStopZ.text) ([string]$hiStopZ.code); continue }
+                }
                 $machineState.last = $hi.msg
                 Send-Json $machineState
                 continue
@@ -13588,6 +13667,16 @@ while ($listener.IsListening) {
         }
     }
 
+    # Step S11d (docs/HEAD-BACKEND.md section 4.2, step 10): the Reset window that a Reset route's arm leaves open for the init sequence is closed by that
+    # sequence. This is the backstop for a request that left before the sequence ran (a refusal between the arm and the head reset): the window is closed after the
+    # batch if it is still open, and the Reset route's answers are dropped. The sidecar's 60 s cap is behind it. Under plc-sim and plc-bench only; nothing is
+    # sent but the lease line. Not a safety function; the standing residuals of docs/SAFETY-RESIDUALS.md hold.
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        $script:headPlcInitCall = $null
+        try {
+            if ($null -ne ${function:Close-HeadPlcResetWindowIfOpen}) { [void](Close-HeadPlcResetWindowIfOpen) }
+        } catch { }
+    }
     # The tick: after every request taken in this pass. A failure in it is recorded, and the loop goes on.
     # Its records carry route 'tick' and request number 0 (Invoke-MachineTick sets them).
     try {

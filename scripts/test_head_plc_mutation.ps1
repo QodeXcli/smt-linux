@@ -538,7 +538,10 @@ function Test-ArmRouteClears([string]$t) {
     return ($t.Substring($i, $c - $i).Contains('$script:headPlcArmCall = $null'))
 }
 function Test-ResetSourceOnce([string]$t) {
-    return (([regex]::Matches($t, "source = 'reset'")).Count -eq 1)
+    # Step S11d: the Reset route builds two calls, the arm call and the init call (the answers of the dialog), and nothing else builds a call with source reset.
+    $armCall = [regex]::Matches($t, '\$script:headPlcArmCall = @\{ source = ''reset'';')
+    $initCall = [regex]::Matches($t, '\$script:headPlcInitCall = @\{ req = \$script:journalReq; source = ''reset'';')
+    return ((([regex]::Matches($t, "source = 'reset'")).Count -eq 2) -and ($armCall.Count -eq 1) -and ($initCall.Count -eq 1))
 }
 
 $armOrig = Get-FnFromFile $headPath 'Invoke-HeadPlcArm'
@@ -559,7 +562,7 @@ Check (Test-ArmSubmitStops $subOrig) '(8) baseline: Submit-HeadPlcArmOp writes n
 Check (Test-ArmBeforeWrites $armOrig) '(8) baseline: five places compare the generation before a write (RESOLVE, ACKRESTART, the config write, CLEAR_FAULT, ARM)'
 Check (Test-ArmFaultGuard $armOrig) '(8) baseline: the fault guard, the source test and the fault_seen test precede CLEAR_FAULT'
 Check (Test-ArmRouteClears $webText) '(8) baseline: the ARM route clears the Reset call before Invoke-Arm'
-Check (Test-ResetSourceOnce $webText) '(8) baseline: only the Reset route builds a call with source reset'
+Check (Test-ResetSourceOnce $webText) '(8) baseline: only the Reset route builds a call with source reset (the arm call and the init call, once each)'
 
 # Guard line 1: the window before CLEAR_FAULT.
 $winOpen = "        Set-HeadPlcResetWindow `$true`n        `$windowOpened = `$true`n"

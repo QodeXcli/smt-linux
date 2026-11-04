@@ -1103,7 +1103,9 @@ check("... and a reclassification from version 4 applies data.cause to rows alre
       # gantry_board_zmc_owns_axes), and gave two existing rules the texts they lacked (arm_not_taken, stop_pending).
       # 23, not 22: head-backend step S13 added the lamp_no_driver cause and its rule (the upper lamp's refusal under a PLC backend) and gave
       # blow_policy the text of the blow routes' PLC refusal. The scan below found both as refusal_other.
-      and js.CLASSIFIER_VERSION == 23)
+      # 24, not 23: head-backend step S11d added the nozzle_not_declared cause and its rule (before nozzle_down's), and gave head_link the head PLC reset's
+      # own refusal text ("Head PLC reset NOT done:"). The kind head.reset_declared is registered with it.
+      and js.CLASSIFIER_VERSION == 24)
 conn.close()
 
 # Head-backend step S9b (docs/HEAD-BACKEND.md section 8.4): head.plc_ticket is registered as a homing kind at severity notice, with a title,
@@ -1136,6 +1138,36 @@ check("head.plc_ticket is registered: homing, notice, with a title (docs/HEAD-BA
 with open(os.path.join(ROOT, "docs", "JOURNAL.md"), encoding="utf-8") as _doc:
     check("docs/JOURNAL.md has the head.plc_ticket row (step S9b)",
           "| `head.plc_ticket` | homing | notice |" in _doc.read())
+
+# Head-backend step S11d (CLASSIFIER_VERSION 24, docs/HEAD-BACKEND.md sections 4.2 and 8.4): the stop that the homing route and /api/head/z-home give under a PLC
+# backend when a nozzle's top is not declared reads as nozzle_not_declared (before nozzle_down's rule, which takes every "Reset stopped before the gantry moved"),
+# the head PLC reset's own refusal reads as head_link, and head.reset_declared is a registered homing kind at notice with a title and a row in docs/JOURNAL.md.
+check("a nozzle not declared at the top reads as nozzle_not_declared, from the homing route and from z-home (step S11d)",
+      js.classify_refusal("Reset stopped before the gantry moved: nozzle 2 not declared at the top: nozzle 2 (its height is unknown). Nothing moved on the gantry.") == "nozzle_not_declared"
+      and js.classify_refusal("Reset stopped before the gantry moved: nozzles 2, 3, 5 not declared at the top: x. Nothing moved on the gantry.") == "nozzle_not_declared"
+      and js.classify_refusal("Head reset stopped: nozzle 5 not declared at the top: parked. Nothing moved on the gantry.") == "nozzle_not_declared")
+check("... and a nozzle left down is still nozzle_down (the rule that stands after it)",
+      js.classify_refusal("Reset stopped before the gantry moved. Nozzle 3 is not up: the head reset did not see it come up.") == "nozzle_down")
+check("the head PLC reset's own refusal reads as head_link, alone or under the homing route's lead (step S11d)",
+      js.classify_refusal("Head PLC reset NOT done: the head PLC is not ARMED (state IDLE). Nothing was sent.") == "head_link"
+      and js.classify_refusal("Reset stopped before the gantry moved: Head PLC reset NOT done: x. Nothing was sent.") == "head_link")
+_nd = {c[0]: c[1:] for c in js.CAUSES}
+check("nozzle_not_declared is a refusal at notice with a Persian title (step S11d)",
+      _nd.get("nozzle_not_declared", ("", "", ""))[:2] == ("refusal", "notice") and _nd["nozzle_not_declared"][2] != "", _nd.get("nozzle_not_declared"))
+_rd = {k: (c, s, t) for k, c, s, t in js.EVENT_KINDS}
+check("head.reset_declared is registered: homing, notice, with a title (step S11d)",
+      _rd.get("head.reset_declared", ("", "", ""))[:2] == ("homing", "notice") and _rd["head.reset_declared"][2] != "", _rd.get("head.reset_declared"))
+with open(os.path.join(ROOT, "docs", "JOURNAL.md"), encoding="utf-8") as _doc2:
+    _doc2_text = _doc2.read()
+check("docs/JOURNAL.md has the head.reset_declared row (step S11d)", "| `head.reset_declared` | homing | notice |" in _doc2_text)
+with open(os.path.join(ROOT, "headplc.ps1"), encoding="utf-8-sig") as _hp:
+    _hp_text = _hp.read()
+check("headplc.ps1 writes the texts the two S11d rules read, and writes no journal row (step S11d)",
+      "not declared at the top" in _hp_text and "Head PLC reset NOT done: " in _hp_text and "Write-Journal" not in _hp_text)
+with open(os.path.join(ROOT, "webui-server.ps1"), encoding="utf-8-sig") as _ws:
+    _ws_text = _ws.read()
+check("webui-server.ps1 writes head.reset_declared once, behind the head backend test (step S11d)",
+      _ws_text.count('Write-Journal "head.reset_declared"') == 1)
 
 # Production-cycle plan step 8 (CLASSIFIER_VERSION 6): what the vendor boards said on UDP 6666.
 # board.report and board.motion_token are registered kinds in the zmc category, info and warning,
@@ -1225,7 +1257,8 @@ check("... and a reclassification from version 5 applies the new rule to rows st
       # "21", not "20": head-backend step S9b added the two PLC refusal rules (see the pin above)
       # "22", not "21": head-backend step S12 bumps the classifier (four causes and their rules, and two extended rules).
       # "23", not "22": head-backend step S13 adds the lamp_no_driver cause and its rule, and extends blow_policy (see the pin above).
-      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "23", changed8)
+      # "24", not "23": head-backend step S11d adds the nozzle_not_declared cause and its rule, and extends head_link (see the pin above).
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "24", changed8)
 conn.close()
 
 # ==========================================================================================

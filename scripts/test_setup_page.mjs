@@ -133,7 +133,7 @@ function bodyOf(name) {
 report('3 the Production tab opens with a read (setTab runner branch calls setupRefresh)',
   /if \(name === 'runner'\)[^\n]*setupRefresh\(\)/.test(html));
 report('3 pressResetRun reads the checklist again, whatever the Reset answers (in a finally)',
-  /try \{ r = await api\('\/api\/datum\/reset'\); \} finally \{ setupRefresh\(\); \}/.test(bodyOf('pressResetRun')));
+  /try \{ r = await api\('\/api\/datum\/reset' \+ resetQuery\); \} finally \{ setupRefresh\(\); \}/.test(bodyOf('pressResetRun')));
 report('3 sensorCheckAll reads the checklist again in its finally', /finally \{[^}]*setupRefresh\(\);[^}]*\}/.test(bodyOf('sensorCheckAll')));
 report('3 zZeroHere reads the checklist again, whatever the call answers',
   /try \{ await api\('\/api\/head\/z-zero-here'\); \} finally \{ setupRefresh\(\); \}/.test(bodyOf('zZeroHere')));

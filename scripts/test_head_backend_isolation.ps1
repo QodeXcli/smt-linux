@@ -225,7 +225,13 @@ try {
         # plc-sim and plc-bench (inside the backend test, behind its ${function:} guard, in a try that fails closed), and Test-HeadPlcStateArmed, which Invoke-Arm
         # reads after its gantry half to decide whether the line says the head is live (same guards). Step-HeadPlcLink, already listed, is called there once
         # more, guarded the same way. Under vendor-udp none of them is called, and the line Invoke-Arm printed is the one it always printed.
-        'Invoke-HeadPlcArm', 'Test-HeadPlcStateArmed'
+        'Invoke-HeadPlcArm', 'Test-HeadPlcStateArmed',
+        # Step S11d adds four calls (docs/HEAD-BACKEND.md sections 4.2 to 4.4; docs/SAFETY-RESIDUALS.md, step S11d): Invoke-HeadInitPlc, which Invoke-HeadInit calls in
+        # its PLC branch; Get-HeadPlcInitStop, which the homing route and /api/head/z-home call on the result (the stop before any gantry MOVE); Get-HeadPlcStatusBlock,
+        # the part of /api/status that the Reset dialog reads; and Close-HeadPlcResetWindowIfOpen, the request loop's backstop for the window a Reset leaves open. Each
+        # sits behind the backend test and its ${function:} guard in a try. Under vendor-udp none of them is called. headplc.ps1 writes no journal row: the server writes
+        # head.reset_declared from the row that Invoke-HeadInitPlc builds.
+        'Close-HeadPlcResetWindowIfOpen', 'Get-HeadPlcInitStop', 'Get-HeadPlcStatusBlock', 'Invoke-HeadInitPlc'
         # Step S9c adds no headplc call from webui-server.ps1: Update-HeadPlcDone takes the link as a third argument (the same function), and
         # Apply-HeadPlcTicketRows is defined in webui-server.ps1, not in headplc.ps1, so it is not listed here (section (7) checks it).
     )

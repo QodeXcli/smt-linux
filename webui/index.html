@@ -2878,10 +2878,19 @@ async function pressReset() { return pageMotion('pressReset', () => pressResetRu
 async function pressResetRun() {
   // A held part: the reset's 00<n>q lets it go where the head stands (plan step 21). Asked before anything is sent; the press then goes on or is dropped.
   if (!(await prdResetHeldConfirm('reset'))) { logAction('ریست فرستاده نشد: روی نازل‌ها قطعه فرض می‌شد و تأیید نکردید.'); return; }
-  if ((!machineState.armed || !machineState.gantry_enabled)
+  // Step S11d (docs/HEAD-BACKEND.md section 4.3): under a head PLC the Reset opens its dialog instead of the arm question; the dialog carries the arm warning, the
+  // restart / unconfirmed-command / fault confirmations, a tick per nozzle whose height is unknown and one look at the parked pair, and its answers go on the request.
+  // Under vendor-udp nothing changed. A closed dialog sends nothing.
+  let resetQuery = '';
+  if (headPlcResetModel(machineState).plc) {
+    const dlg = await headPlcResetDialog(machineState);
+    if (!dlg) { logAction('ریست فرستاده نشد: پنجرهٔ ریست را بستید.'); return; }
+    resetQuery = dlg.query;
+  }
+  else if ((!machineState.armed || !machineState.gantry_enabled)
       && !confirm(stopLegsResetLineFa() + "ریست: درایوهای X و Y روشن می‌شوند، هد ریست می‌شود و همهٔ نازل‌ها روی سنسور خود بالا می‌روند، گانتری به سنسورهای گوشهٔ راست-عقب می‌رود و بعد روی نقطهٔ Home می‌ایستد.\nدست روی E-Stop باشد. ادامه؟")) return;
   let r;
-  try { r = await api('/api/datum/reset'); } finally { setupRefresh(); }   // the checklist is read again after a Reset, whatever its answer
+  try { r = await api('/api/datum/reset' + resetQuery); } finally { setupRefresh(); }   // the checklist is read again after a Reset, whatever its answer
   // How far each axis slid past its sensor before stopping: the margin the search speed uses.
   if (r && !r.error && r.home_past_mm) {
     logAction(`ریست شد در ${r.home_seconds} ثانیه. لغزش بعد از سنسور تا ایستادن: X ${r.home_past_mm.x} و Y ${r.home_past_mm.y} میلی‌متر (هر خواندن سنسور ${r.home_ms_per_read} میلی‌ثانیه).`);
@@ -2897,6 +2906,199 @@ function headResetFa(msg) {
   const m = /NOT homed: nozzle ([\d, ]+)/.exec(msg || '');
   if (m) return `نازل ${m[1].trim()} در ریست هد به سنسور بالای خود نرسید. سنسور، کابل یا مکانیک آن را ببینید؛ این نازل تا Home نشود فقط بالا می‌رود.\n(${msg})`;
   return translateRefusal(msg) + '\nبا چشم ببینید همهٔ نازل‌ها بالا هستند.';
+}
+
+// ---- Step S11d (docs/HEAD-BACKEND.md section 4.3; docs/SAFETY-RESIDUALS.md, 2026-11-04, step S11d): the Reset dialog under a head PLC ----------------
+//
+// Under plc-sim and plc-bench the Reset button opens this dialog before it sends anything. It shows what the server's /api/status.head_plc block says
+// (the PLC's state and BOOT_COUNT, a restart not yet acknowledged, an unconfirmed command, a latched fault, each nozzle's count and what the Reset will do
+// with it, the parked nozzles 5 and 7, whether the assisted raise is on, and the last stop's legs), and takes the operator's answers: a confirmation
+// for the restart, for the unconfirmed command and for the fault; a tick for each nozzle whose height is unknown ("I looked, it is at its top");
+// and one look at the parked pair. The answers go on the Reset request as restart_ack, stale_ack, fault_seen, declared (digits joined by :) and r8_look=1.
+//
+// WARNING: a tick is the operator's word and nothing more. The PLC takes it as the zero (SET_COUNT 0) and nothing measures that the nozzle is at its top
+// (residual 13); a tick that is wrong makes every later Z move start from a wrong count. An unticked nozzle is not declared, and the server stops the Reset
+// before the gantry moves. The dialog is a form: it stops nothing, and it is not a safety function. The standing residuals are unchanged: the E-stop is
+// single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit;
+// racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+//
+// PENDING THE OWNER'S NATIVE REVIEW: no native speaker has read any Persian label below. Built with textContent only; the server's English reasons are
+// shown as data. Under vendor-udp the dialog is not opened and the Reset asks what it asked before.
+const HEAD_PLC_RESET_DLG_FA = {
+  title: 'ریست با PLC هد',
+  intro: 'تیک‌ها «گفتهٔ» شما هستند: PLC هد نمی‌سنجد که نازلی واقعاً بالاست و شمارش صفر را همان‌طور که اعلام می‌کنید می‌پذیرد. به نازل نگاه کنید و فقط اگر بالای بالاست تیک بزنید؛ تیک نادرست باعث می‌شود حرکت‌های بعدی Z از شمارش غلط شروع شوند.',
+  notShown: 'وضعیت PLC هد در دسترس نیست (وضعیتِ تازه‌ای نرسیده). ریست فرستاده می‌شود، ولی هیچ نازلی اعلام نمی‌شود و ریست پیش از حرکت گانتری می‌ایستد.',
+  state: 'PLC هد: {state}، شمارندهٔ راه‌اندازی (BOOT_COUNT) {boot}.',
+  restart: 'PLC هد از نو راه‌اندازی شده است (شمارندهٔ فعلی {boot}، تأییدشده {ack}). شمارش همهٔ Zها نامعلوم است و قطعه‌های روی نازل‌ها افتاده فرض می‌شوند.',
+  restartTick: 'راه‌اندازی دوباره را دیدم و تأیید می‌کنم (بدون این تیک ریست رد می‌شود).',
+  unresolved: 'یک فرمان به PLC هد ({op}، شمارهٔ {seq}) هرگز تأیید نشد و ممکن است پیش‌تر اجرا شده باشد.',
+  unresolvedUnknown: 'یک فرمان به PLC هد هرگز تأیید نشد و ممکن است پیش‌تر اجرا شده باشد، ولی شمارهٔ آن معلوم نیست؛ پس تأییدش از اینجا ممکن نیست. دستگاه را Disarm کنید و دوباره ریست بزنید.',
+  unresolvedTick: 'این فرمان را دیدم و تأیید می‌کنم (بدون این تیک ریست رد می‌شود).',
+  fault: 'خطای ثبت‌شدهٔ PLC هد: کد {code}، {text}.',
+  faultTick: 'این خطا را دیدم و پاک‌شدنش را می‌پذیرم (بدون این تیک ریست رد می‌شود).',
+  homed: 'نازل‌های {list}: شمارش معتبر دارند و روی صفر (بالا) هستند.',
+  raise: 'نازل‌های {list}: شمارش معتبر دارند و پایین‌تر از صفرند؛ ریست آن‌ها را با شمارش PLC بالا می‌برد (فرمان به PLC است، نه اندازه‌گیری).',
+  askHead: 'نازل‌هایی که ارتفاعشان معلوم نیست. به هر نازل نگاه کنید و فقط اگر بالای بالاست (روی سنسور یا ته‌بند بالا) تیکش را بزنید:',
+  askAll: 'به همهٔ این نازل‌ها نگاه کردم و همه بالا هستند.',
+  askOne: 'نازل {n}: نگاه کردم، بالای بالاست.',
+  other: 'نازل {n}: {reason}',
+  parkedTick: 'نازل‌های ۵ و ۷ پارک‌اند و با PLC حرکت نمی‌کنند. نگاه کردم و هر دو روی ته‌بند بالا هستند.',
+  parkedDone: 'نازل‌های ۵ و ۷ پارک‌اند و با PLC حرکت نمی‌کنند. در همین راه‌اندازی اعلام شده‌اند.',
+  assisted: 'بالا بردن کمکی روشن است (حاشیه {mm} میلی‌متر): نازلی که حرکتش با توقف نیمه‌کاره ماند کمی بالا می‌رود؛ این Home نیست و نازل تا تیک شما نامعلوم می‌ماند.',
+  unticked: 'نازل اعلام‌نشده یعنی ریست پیش از حرکت گانتری می‌ایستد؛ گانتری حرکت نمی‌کند.',
+  armWarn: 'ریست: درایوهای X و Y روشن می‌شوند و نازل‌ها بالا می‌روند. دست روی E-Stop باشد.',
+  go: 'ریست',
+  cancel: 'انصراف',
+};
+function headPlcResetFill(tpl, vals) {
+  let t = String(tpl);
+  for (const k of Object.keys(vals)) t = t.split('{' + k + '}').join(String(vals[k]));
+  return t;
+}
+// What the dialog shows, from one /api/status answer. Pure. plc: the backend is a head PLC one; shown: the status block is there to show.
+// A number that is not a whole number is treated as missing, and a nozzle row that is not an object is skipped.
+function headPlcResetModel(s) {
+  const hb = s && s.head_backend;
+  const backend = (hb && typeof hb.backend === 'string') ? hb.backend : '';
+  const plc = backend === 'plc-sim' || backend === 'plc-bench';
+  const blk = (s && s.head_plc && typeof s.head_plc === 'object') ? s.head_plc : null;
+  const m = { plc, backend, shown: !!(plc && blk), armedNow: !!(s && s.armed && s.gantry_enabled), state: '', boot: -1, bootAck: -1, restart: null, unresolved: null, fault: null,
+    homed: [], raise: [], ask: [], other: [], parked: [], r8Declared: false, assisted: { offered: false, margin: null } };
+  if (!m.shown) return m;
+  m.state = typeof blk.state === 'string' ? blk.state : '';
+  m.boot = Number.isInteger(blk.boot) ? blk.boot : -1;
+  m.bootAck = Number.isInteger(blk.boot_ack) ? blk.boot_ack : -1;
+  if (blk.restart === true && m.boot >= 0) m.restart = { boot: m.boot, ack: m.bootAck };
+  const u = blk.unresolved;
+  if (u && typeof u === 'object') m.unresolved = { seq: String(u.seq === undefined ? '' : u.seq), op: String(u.op === undefined ? '' : u.op), unknown: u.unknown === true || !/^[0-9]{1,6}$/.test(String(u.seq === undefined ? '' : u.seq)) };
+  const f = blk.fault;
+  if (f && typeof f === 'object') m.fault = { code: Number.isInteger(f.code) ? f.code : -1, text: String(f.text === undefined ? '' : f.text) };
+  for (const r of (Array.isArray(blk.nozzles) ? blk.nozzles : [])) {
+    if (!r || typeof r !== 'object' || !Number.isInteger(r.n)) continue;
+    const row = { n: r.n, count: Number.isInteger(r.count) ? r.count : 0, cv: r.cv === true, reason: String(r.reason === undefined ? '' : r.reason) };
+    if (r.parked === true) continue;
+    if (r.homed === true) m.homed.push(row);
+    else if (r.raise === true) m.raise.push(row);
+    else if (!row.cv) m.ask.push(row);
+    else m.other.push(row);
+  }
+  m.parked = (Array.isArray(blk.parked) ? blk.parked : []).filter(n => Number.isInteger(n));
+  m.r8Declared = blk.r8_declared === true;
+  const a = blk.assisted;
+  if (a && typeof a === 'object' && a.offered === true) m.assisted = { offered: true, margin: a.margin_mm };
+  return m;
+}
+// The query of the Reset request for the dialog's ticks. t: { restart, unresolved, fault, r8, nozzles: { <n>: true } }. A tick that the model has no line for sends nothing,
+// and a nozzle is declared only if the model lists it as one whose height is unknown (the same nozzle can be ticked once). Pure.
+function headPlcResetQuery(m, t) {
+  const p = [];
+  const tk = t || {};
+  if (tk.restart && m.restart && m.restart.boot >= 0) p.push('restart_ack=' + m.restart.boot);
+  if (tk.unresolved && m.unresolved && !m.unresolved.unknown) p.push('stale_ack=' + m.unresolved.seq);
+  if (tk.fault && m.fault && m.fault.code >= 0) p.push('fault_seen=' + m.fault.code);
+  const dec = [];
+  for (const r of m.ask) if (tk.nozzles && tk.nozzles[r.n] === true && !dec.includes(r.n)) dec.push(r.n);
+  dec.sort((a, b) => a - b);
+  if (dec.length) p.push('declared=' + dec.join(':'));
+  if (tk.r8 && m.parked.length && !m.r8Declared) p.push('r8_look=1');
+  return p.length ? '?' + p.join('&') : '';
+}
+// The dialog's DOM, built with textContent only. Returns { root, ticks(), onGo, onCancel } where ticks() reads the boxes. doc is the document (a stub in the page test).
+function headPlcResetBuild(m, doc, armLine) {
+  const D = HEAD_PLC_RESET_DLG_FA;
+  const mk = (tag, text, css) => { const e = doc.createElement(tag); if (text !== undefined && text !== null) e.textContent = text; if (css) e.style.cssText = css; return e; };
+  const root = mk('div', null, 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:9500;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;direction:rtl');
+  root.id = 'headPlcResetDlg';
+  root.setAttribute('role', 'dialog');
+  root.setAttribute('aria-modal', 'true');
+  const box = mk('div', null, 'background:#161b22;border:1px solid #d29922;border-radius:10px;color:#fff;padding:16px 20px;max-width:min(720px,94vw);max-height:90vh;overflow:auto;font-size:14px;line-height:1.8');
+  root.appendChild(box);
+  const boxes = {};
+  const line = (text, css) => { const e = mk('div', text, css || 'margin:6px 0'); box.appendChild(e); return e; };
+  const tick = (key, label) => {
+    const wrap = mk('label', null, 'display:block;margin:6px 0');
+    const cb = mk('input');
+    cb.type = 'checkbox';
+    cb.id = 'hprd_' + key;
+    wrap.appendChild(cb);
+    wrap.appendChild(mk('span', ' ' + label));
+    box.appendChild(wrap);
+    boxes[key] = cb;
+    return cb;
+  };
+  const nums = list => list.map(r => faNum(r.n)).join('، ');
+  box.appendChild(mk('h3', D.title, 'margin:0 0 8px'));
+  line(D.intro, 'margin:6px 0;color:#f0c674');
+  const legs = (typeof stopLegsResetLineFa === 'function') ? String(stopLegsResetLineFa() || '').trim() : '';
+  if (legs) line(legs, 'margin:6px 0;color:#f0c674');
+  if (!m.shown) {
+    line(D.notShown, 'margin:6px 0;color:#ff7b72');
+  } else {
+    line(headPlcResetFill(D.state, { state: m.state || '؟', boot: m.boot >= 0 ? faNum(m.boot) : '؟' }));
+    if (m.restart) { line(headPlcResetFill(D.restart, { boot: faNum(m.restart.boot), ack: m.restart.ack >= 0 ? faNum(m.restart.ack) : '؟' }), 'margin:6px 0;color:#ff7b72'); tick('restart', D.restartTick); }
+    if (m.unresolved) {
+      if (m.unresolved.unknown) line(D.unresolvedUnknown, 'margin:6px 0;color:#ff7b72');
+      else { line(headPlcResetFill(D.unresolved, { op: m.unresolved.op, seq: faNum(m.unresolved.seq) }), 'margin:6px 0;color:#ff7b72'); tick('unresolved', D.unresolvedTick); }
+    }
+    if (m.fault) { line(headPlcResetFill(D.fault, { code: m.fault.code >= 0 ? faNum(m.fault.code) : '؟', text: m.fault.text }), 'margin:6px 0;color:#ff7b72'); if (m.fault.code >= 0) tick('fault', D.faultTick); }
+    if (m.homed.length) line(headPlcResetFill(D.homed, { list: nums(m.homed) }));
+    if (m.raise.length) line(headPlcResetFill(D.raise, { list: nums(m.raise) }));
+    if (m.ask.length) {
+      line(D.askHead, 'margin:10px 0 4px;color:#f0c674');
+      const all = tick('all', D.askAll);
+      for (const r of m.ask) tick('n' + r.n, headPlcResetFill(D.askOne, { n: faNum(r.n) }));
+      all.onchange = () => { for (const r of m.ask) boxes['n' + r.n].checked = all.checked === true; };
+    }
+    for (const r of m.other) { const e = line(headPlcResetFill(D.other, { n: faNum(r.n), reason: r.reason }), 'margin:6px 0;color:#f0c674'); e.dir = 'ltr'; }
+    if (m.parked.length) {
+      if (m.r8Declared) line(D.parkedDone);
+      else tick('r8', D.parkedTick);
+    }
+    if (m.assisted.offered) line(headPlcResetFill(D.assisted, { mm: faNum(m.assisted.margin) }));
+    line(D.unticked, 'margin:10px 0;color:#f0c674');
+  }
+  if (armLine) line(armLine, 'margin:6px 0;color:#ff7b72');
+  const row = mk('div', null, 'display:flex;gap:12px;margin-top:12px');
+  const go = mk('button', D.go);
+  go.type = 'button';
+  go.id = 'hprd_go';
+  const cancel = mk('button', D.cancel);
+  cancel.type = 'button';
+  cancel.id = 'hprd_cancel';
+  row.appendChild(go);
+  row.appendChild(cancel);
+  box.appendChild(row);
+  const ticks = () => {
+    const t = { restart: false, unresolved: false, fault: false, r8: false, nozzles: {} };
+    if (boxes.restart) t.restart = boxes.restart.checked === true;
+    if (boxes.unresolved) t.unresolved = boxes.unresolved.checked === true;
+    if (boxes.fault) t.fault = boxes.fault.checked === true;
+    if (boxes.r8) t.r8 = boxes.r8.checked === true;
+    for (const r of m.ask) if (boxes['n' + r.n] && boxes['n' + r.n].checked === true) t.nozzles[r.n] = true;
+    return t;
+  };
+  return { root, go, cancel, ticks, boxes };
+}
+// Opens the dialog and answers when it is closed: { query } for Reset, null for Cancel. Never rejects. One dialog at a time (a second call answers null).
+let headPlcResetDlgOpen = false;
+function headPlcResetDialog(s) {
+  return new Promise(resolve => {
+    if (headPlcResetDlgOpen) { resolve(null); return; }
+    let dlg = null;
+    try {
+      const m = headPlcResetModel(s);
+      const armLine = m.armedNow ? '' : HEAD_PLC_RESET_DLG_FA.armWarn;
+      dlg = headPlcResetBuild(m, document, armLine);
+      const close = ans => { headPlcResetDlgOpen = false; try { if (dlg.root.parentNode) dlg.root.parentNode.removeChild(dlg.root); } catch (e) {} resolve(ans); };
+      dlg.go.onclick = () => close({ query: headPlcResetQuery(m, dlg.ticks()) });
+      dlg.cancel.onclick = () => close(null);
+      headPlcResetDlgOpen = true;
+      document.body.appendChild(dlg.root);
+    } catch (e) {
+      headPlcResetDlgOpen = false;
+      resolve(null);
+    }
+  });
 }
 
 // The sensor check, as one press. The controller still has to SEE each input change - a

@@ -194,7 +194,13 @@ SEARCH_DATA_CHARS = 4000             # how much of an event's data its search te
 # sent to a board that is out), and "Head PLC: no blow-off valve is fitted" joins blow_policy with the purge refusal of S9b. The entry of step S13
 # had said the classifier stayed at 22 for the six titles that become Persian; that was true of the titles and not of these two rules, and the
 # addendum to the S13 entry corrects it. A row stored under 22 is re-classified at the next start.
-CLASSIFIER_VERSION = 23              # bump when a rule below changes: old rows are re-classified
+# Head-backend step S11d (CLASSIFIER_VERSION 24): one refusal cause, nozzle_not_declared, for the stop that the homing route and /api/head/z-home give under a
+# PLC backend when the Reset left a nozzle with no declared top (its text names each nozzle and what clears it), placed before nozzle_down, whose rule takes
+# every text that begins "Reset stopped before the gantry moved". The head PLC reset's own refusal text ("Head PLC reset NOT done: ...") joins head_link. That
+# cause's Persian title says the command did not reach the head board, which is approximate for a refusal such as an unconfirmed command; no second cause was added.
+# One event kind, head.reset_declared, is registered with its writer (no bump of its own: seed_catalogue registers a kind at every start). A row stored under 23
+# is re-classified at the next start.
+CLASSIFIER_VERSION = 24              # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -346,6 +352,9 @@ EVENT_KINDS = [
     ("datum.set", "homing", "info", "مرجع گانتری ثبت شد"),
     ("homing.done", "homing", "info", "Home گانتری کامل شد"),
     ("head.reset", "homing", "info", "ریست هد"),
+    # Head-backend step S11d (docs/HEAD-BACKEND.md section 8.4): the nozzles a PLC Reset declared at the top (SET_COUNT 0, the operator's tick), raised by count, or
+    # looked at (the parked pair). The title is pending the owner's native review. A row says what the operator declared and what the PLC reported, not that a lift is up.
+    ("head.reset_declared", "homing", "notice", "نازل‌های اعلام‌شده یا بالا برده‌شده در ریست هد"),
     ("head.z_zero_asserted", "homing", "notice", "اپراتور اعلام کرد همهٔ نازل‌ها بالا هستند"),
     # Production-cycle plan step 13: a measurement of how the head board answers a Z move (GET /api/head/z-timing). It
     # changes no model value: the timing model stays as it was.
@@ -504,6 +513,9 @@ CAUSES = [
     ("gantry_state", "refusal", "notice", "وضعیت گانتری اجازه نمی‌دهد"),
     ("soft_limit", "refusal", "notice", "بیرون از محدودهٔ مجاز حرکت"),
     ("nozzle_down", "refusal", "notice", "نازلی پایین است"),
+    # Head-backend step S11d (CLASSIFIER_VERSION 24): the Reset (or the head reset) under a PLC backend stopped before the gantry moved because a nozzle's top
+    # is not declared. Its Persian title is pending the owner's native review.
+    ("nozzle_not_declared", "refusal", "notice", "نازلی هنوز بالا اعلام نشده است"),
     # Production-cycle plan step 13: the measurement of a Z move's timing was refused, or stopped part-way (its own texts
     # begin "Z timing refused" or "Z timing stopped").
     ("z_timing", "refusal", "notice", "اندازه‌گیری زمان Z رد شد یا نیمه‌کاره ماند"),
@@ -596,7 +608,9 @@ REFUSAL_RULES = [
     # says, and whether or not the head board said anything in the reset's wait.
     # Head-backend step S9b (CLASSIFIER_VERSION 21): the vacuum valves' refusal under a PLC backend says the head PLC command was not sent.
     ("head_link", r"^Head board command not delivered|^Head reset NOT done\.|The reset command 101w did not leave this PC"
-                  r"|^Head PLC command not sent for the vacuum valves"),
+                  r"|^Head PLC command not sent for the vacuum valves"
+                  # Head-backend step S11d (CLASSIFIER_VERSION 24): the head PLC reset's own refusal, unanchored so the homing route's lead does not hide it.
+                  r"|Head PLC reset NOT done:"),
     ("lamp_link", r"^Camera lamp command not delivered"),
     # Head-backend step S13 (CLASSIFIER_VERSION 23): the upper lamp under a PLC backend has no driver. Nothing was sent to the head.
     ("lamp_no_driver", r"^Upper lamp has no driver"),
@@ -610,6 +624,8 @@ REFUSAL_RULES = [
     # Before nozzle_down, whose "Reset stopped before" texts are about a nozzle left down. "Reset armed
     # the machine, then stopped" is Reset that armed the machine before it found the port lost (the
     # review of step 8); arm_not_taken's "Reset armed the machine but" is a different text.
+    # Head-backend step S11d (CLASSIFIER_VERSION 24): unanchored, and before nozzle_down, whose "Reset stopped before the gantry moved" would take it.
+    ("nozzle_not_declared", r"nozzles? \d+(, \d+)* not declared at the top"),
     ("board_reports_unbound", r"cannot hear the boards' reports|^Reset stopped before anything moved"
                               r"|^Reset armed the machine, then stopped before anything moved"),
     ("nozzle_down", r"Nozzle down:|^Reset stopped before the gantry moved"),

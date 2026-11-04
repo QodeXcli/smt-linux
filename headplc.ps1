@@ -1685,6 +1685,10 @@ function Submit-HeadPlcOp($op = $null) {
     }
     $conv = ConvertTo-HeadPlcRequest $op
     if (-not $conv.ok) { return @{ ok = $false; code = [string]$conv.code; why = [string]$conv.why; ticket = [long]0; state = '' } }
+    # Step S11d (section 4.4): the span of a move, read before its ticket exists (the ticket would itself be a move pending on the axis).
+    $hlPre = $script:headLink
+    $spans = @()
+    if ((([string]$op.op -ceq 'MOVE_ABS') -or ([string]$op.op -ceq 'MOVE_REL')) -and ($null -ne $hlPre)) { $spans = @(Get-HeadPlcOpSpans ([string]$op.op) $conv $hlPre) }
     $r = Submit-HeadPlcLine ([string]$conv.body) ([string]$op.op)
     $hl = $script:headLink
     if (($r.ticket -gt 0) -and ($null -ne $hl)) {
@@ -1708,6 +1712,7 @@ function Submit-HeadPlcOp($op = $null) {
                 $t.kind = 'move'
                 $t.axes = @($conv.axes)
                 $t.targets = @($conv.targets)
+                $t.spans = @($spans)
                 # Step S9b: the op's name, and for an absolute Z move the host height it goes to (the next move on that axis starts from it).
                 $t.op = [string]$op.op
                 if (($op -is [hashtable]) -and ($null -ne $op['hostTarget'])) { $t.hostTarget = [long]$op['hostTarget'] }
@@ -2585,7 +2590,8 @@ function New-HeadLinkState {
         nextId = 0; tickets = @{}; tokenAnswers = @{}; inbuf = ''; st = $null; linkUp = $false; linkWhy = ''; contractBad = $false
         unresolved = $null; restart = $null; malformed = 0; unhandled = 0; stepBusy = $false; wasArmed = $false; epochBase = [long]0; bootBase = [long]0
         lastDrainMs = -1.0; journal = (New-Object System.Collections.ArrayList)
-        resetWin = $false; armGen = [long]0; unresolvedRefused = $false }
+        resetWin = $false; armGen = [long]0; unresolvedRefused = $false
+        epochSeen = [long]-1; epochAtMs = -1.0 }
 }
 
 $script:headLink = New-HeadLinkState
@@ -2990,6 +2996,15 @@ function Set-HeadPlcLinkLine($hl, [string]$line, [double]$nowMs) {
             return 'malformed'
         }
         $hl.st = @{ fields = $f; ageMs = [double]$age; recvMs = $nowMs }
+        # Step S11d (section 3.4): the time this server first saw the STOP_EPOCH change, for the assisted raise's abort hold. The first status only sets the
+        # baseline, as the sidecar's observe_stop_epoch does, so a hold is counted only from an advance this server saw. The hold is judged on this clock,
+        # which reads later than the sidecar's, so it can only be longer. A record of a host reading, not a measurement of a lift.
+        if ([long]$hl.epochSeen -lt 0) {
+            $hl.epochSeen = [long]$epoch
+        } elseif ([long]$hl.epochSeen -ne [long]$epoch) {
+            $hl.epochSeen = [long]$epoch
+            $hl.epochAtMs = $nowMs
+        }
         return 'ST'
     }
     if ($verb -ceq 'LINK') {
@@ -3246,6 +3261,9 @@ function Step-HeadPlcLink([bool]$armed) {
         }
         foreach ($line in @(Read-HeadLinkLines $hl)) { [void](Set-HeadPlcLinkLine $hl ([string]$line) $now) }
         $hl.lastDrainMs = $now
+        # Step S11d (section 3.4): the parked pair's declaration made by the Reset is cleared when BOOT_COUNT is not the one it was made under, or the link
+        # is lost. The E-stop proxy event is the third trigger and is step S11e. A host belief, not a measurement of a lift (residual 12).
+        [void](Update-HeadPlcR8Declared $hl)
         return (Get-HeadPlcStepCause $armed $hl $now)
     } catch {
         $hl.lost = $true
@@ -3790,6 +3808,10 @@ function Get-HeadPlcArmPreconditions {
     if (-not $vp.ok) { return (New-HeadPlcArmResult $false 'head_backend_refused' ([string]$vp.why)) }
     $depth = $null
     if ($null -ne $headCfg) { $depth = $headCfg.z_max_down_mm }
+    # Step S11d (section 1.1): CFG_Z_LIMIT_LO is built from the host's in-memory z_max_down_mm, narrowed by plc.z_max_down_mm when that key is a positive number.
+    # A key that is set to anything else is a refusal. A host depth that is not set falls through to Get-HeadPlcArmConfig's own refusal, as before.
+    $zl = Get-HeadPlcZLimitDepth $script:headPlcCfg $depth
+    if ($zl.ok) { $depth = $zl.depth } elseif ([bool]$zl.bad_key) { return (New-HeadPlcArmResult $false 'head_scale_unset' ([string]$zl.why)) }
     $conf = Get-HeadPlcArmConfig $script:headPlcCfg $depth ([int]$vp.code) ([long]$script:HeadPlcCfgWdogMs)
     if (-not $conf.ok) { return (New-HeadPlcArmResult $false ([string]$conf.code) ([string]$conf.why)) }
     return @{ ok = $true; code = ''; why = ''; stopped = $false; cfg = $conf.cfg; policy = [string]$vp.name }
@@ -3848,7 +3870,8 @@ function Set-HeadPlcBootAck([long]$boot) {
 }
 
 # The sequence (section 4.2). $call is the Reset route's answers (Get-HeadPlcArmAnswers) or $null for the ARM button. Returns @{ ok; code; why; stopped }.
-# Under plc-sim and plc-bench only. The Reset window is closed in the finally on every path (departure 3 of step S11c).
+# Under plc-sim and plc-bench only. The Reset window is closed in the finally on every path (departure 3 of step S11c), except after a success of the Reset
+# route, which leaves it open for Invoke-HeadInitPlc (step S11d; that function and the request loop close it).
 function Invoke-HeadPlcArm($call = $null) {
     $b = [string]$script:headBackend
     if (($b -cne 'plc-sim') -and ($b -cne 'plc-bench')) {
@@ -3858,6 +3881,7 @@ function Invoke-HeadPlcArm($call = $null) {
     $ans = Get-HeadPlcArmAnswers $call
     $fromReset = ([string]$ans.source -ceq 'reset')
     $windowOpened = $false
+    $keepOpen = $false
     try {
         # Step 1: the preconditions.
         $pre = Get-HeadPlcArmPreconditions
@@ -4063,11 +4087,864 @@ function Invoke-HeadPlcArm($call = $null) {
             [void](Invoke-HeadPlcStopFire 'arm_readback')
             return (New-HeadPlcArmResult $false 'valve_policy_mismatch' ([string]$rb.why + '. The PLC was sent a stop'))
         }
-        # Step 10: the Reset window closes in the finally below.
+        # Step 10: the Reset window closes in the finally below, except after a success of the Reset route: that call leaves it open for the init sequence
+        # (step S11d, section 4.2 step 10), and Invoke-HeadInitPlc closes it in its own finally. The request loop closes it after its batch if it is still
+        # open, and the sidecar caps it at 60 s. Every refusal and every stop above this line closes it here, as before.
+        if ($fromReset) { $keepOpen = $true }
         return @{ ok = $true; code = ''; why = ''; stopped = $false; epoch = $e; armgen = $gen }
     } catch {
         return (New-HeadPlcArmResult $false 'head_plc_not_armed' ('the arm sequence stopped on an error: ' + $_.Exception.Message))
     } finally {
-        if ($windowOpened) { try { Set-HeadPlcResetWindow $false } catch { } }
+        if ($windowOpened -and (-not $keepOpen)) { try { Set-HeadPlcResetWindow $false } catch { } }
     }
+}
+
+# ------------------------------------------------------------ the head PLC reset (step S11d, docs/HEAD-BACKEND.md sections 4.2 second half, 4.3, 4.4)
+#
+# Invoke-HeadInitPlc is the second half of the Reset under a head PLC: after Invoke-HeadPlcArm has armed the PLC, it raises the nozzles whose count is
+# valid by one MOVE_ABS to 0, takes the operator's declarations (SET_COUNT 0 for a ticked nozzle whose count is not valid, a host-side look for the parked
+# nozzles 5 and 7), clears the valves with one masked VALVE_SET, closes the Reset window, and returns the nozzles still unknown as `undeclared`. The routes
+# stop before any gantry MOVE when `undeclared` is not empty. It synthesises no head report. It sends to the sidecar's loopback HL1 socket only (REQ, LEASE).
+# Under plc-sim and plc-bench only. Decision 15 and decision 17 are option A, decided.
+#
+# WARNING: not a safety function. Every refusal here is host software, and that software may itself have failed; a refusal stops one sequence and stops no
+# device. A SET_COUNT 0 is a person's word: the PLC takes it as the zero, and nothing measures that the nozzle is at its top (residual 13). The auto-raise is a
+# commanded count and not a measurement (residual 9; the Z axes are open loop): a lift that is lower than its count says is believed at 0 when it is not. A
+# suspect nozzle (residual 10) is treated as known until the E-stop proxy exists (step S11e). The parked nozzles 5 and 7 are declared by a person's look
+# (residual 12). The standing residuals of docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs a person, and it is the only stop known to
+# reach all three controllers; there is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit; racking
+# (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven; residual 8 (a stop accepted by two of
+# three controllers) is open. The bounds below are GUESSES, as the arm sequence's are, and none was measured.
+
+# The margin of the auto-raise DONE bound (section 2.5), in ms. Chosen by step S11d, pending the T-tests that measure run-on (T8, T15). The path from a write
+# to a DONE the host can read is about 1150 ms in the worst case (ack wait 250 ms with two resends = 750, one status poll 100, the 300 ms staleness bound),
+# and the other 850 ms are for a ramp end and run-on, which are not measured.
+$script:HeadPlcInitMarginMs = 2000
+$script:HeadPlcInitCmdMs = 3000          # SET_COUNT and VALVE_SET: one ticket, from submit to DONE or ACKED
+$script:HeadPlcInitReadMs = 1000         # a status that shows the effect of an accepted command
+$script:HeadPlcInitMaxMs = 120000        # no wait of this sequence is longer
+# The Reset route's answers for the one Invoke-HeadInit call that follows, stamped with the request number, or $null (section 4.3).
+$script:headPlcInitCall = $null
+# BOOT_COUNT of the status read when the Reset declared the parked pair; -1 when nothing declared it. Only a declaration made here is tracked and cleared.
+$script:headPlcR8DeclBoot = [long]-1
+
+# The depth CFG_Z_LIMIT_LO is built from (section 1.1): the host's in-memory z_max_down_mm, or, when plc.z_max_down_mm is a positive number, the smaller of
+# the two (the key can only narrow the bound). A set value that is not a positive number is a refusal, never a fall-back to the host's number.
+# Returns @{ ok; depth; why; source; bad_key } where source is 'host' or 'plc' and bad_key is true when the plc key was set to something else. Pure.
+function Get-HeadPlcZLimitDepth($plcCfg, $hostDepthMm) {
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $hd = $null
+    if ($null -ne $hostDepthMm) { try { $hd = [double]$hostDepthMm } catch { $hd = $null } }
+    if (($null -eq $hd) -or [double]::IsNaN($hd) -or ($hd -le 0)) {
+        return @{ ok = $false; depth = $null; why = 'The host Z depth limit (z_max_down_mm) is not set; no CFG line is built.'; source = ''; bad_key = $false }
+    }
+    $pv = Get-HeadPropertyValue $plcCfg 'z_max_down_mm'
+    if ($null -eq $pv) { return @{ ok = $true; depth = $hd; why = ''; source = 'host'; bad_key = $false } }
+    $txt = [string]$pv
+    if (($pv -is [bool]) -or (-not [regex]::IsMatch($txt, '^[0-9]+(\.[0-9]+)?$'))) {
+        return @{ ok = $false; depth = $null; why = 'plc.z_max_down_mm is set but is not a positive number; no CFG line is built. Set a positive number of mm, or null, in head-backend.json and restart.'; source = ''; bad_key = $true }
+    }
+    $pd = [double]::Parse($txt, $inv)
+    if ($pd -le 0) {
+        return @{ ok = $false; depth = $null; why = 'plc.z_max_down_mm is set but is not a positive number; no CFG line is built. Set a positive number of mm, or null, in head-backend.json and restart.'; source = ''; bad_key = $true }
+    }
+    if ($pd -lt $hd) { return @{ ok = $true; depth = $pd; why = ''; source = 'plc'; bad_key = $false } }
+    return @{ ok = $true; depth = $hd; why = ''; source = 'host'; bad_key = $false }
+}
+
+# The parked nozzles' declaration (decision 17, option A) is cleared when the PLC's BOOT_COUNT is not the one it was given under, and when the link is lost.
+# Only a declaration made by the Reset (headPlcR8DeclBoot set) is tracked here. The E-stop proxy event is the third trigger of section 3.4 and is step S11e.
+# Called by the lease path. Returns true when it cleared the flag. Pure apart from the flag.
+function Update-HeadPlcR8Declared($hl) {
+    if (-not [bool]$script:headPlcR8Declared) { return $false }
+    if ([long]$script:headPlcR8DeclBoot -lt 0) { return $false }
+    $clear = $false
+    if ($null -eq $hl) { $clear = $true }
+    elseif ([bool]$hl.lost -or (-not [bool]$hl.linkUp)) { $clear = $true }
+    elseif ($null -ne $hl.st) {
+        $boot = Get-HeadPlcNumField $hl.st.fields 'boot'
+        if (($boot -ge 0) -and ($boot -ne [long]$script:headPlcR8DeclBoot)) { $clear = $true }
+    }
+    if ($clear) {
+        $script:headPlcR8Declared = $false
+        $script:headPlcR8DeclBoot = [long]-1
+    }
+    return $clear
+}
+
+# Closes the Reset window if it is open: the pass-level backstop of the keep-open (departure 7 of step S11d). Returns true when it closed one.
+function Close-HeadPlcResetWindowIfOpen {
+    $hl = $script:headLink
+    if (($null -eq $hl) -or (-not [bool]$hl.resetWin)) { return $false }
+    Set-HeadPlcResetWindow $false
+    return $true
+}
+
+# The Reset request's answers for the init sequence (section 4.3): source ('reset', or 'z-home' for any other call), declared (nozzles 1 to 8, not the parked
+# ones, in order, once each) and r8_look (the parked pair's look: r8_look=1, or both 5 and 7 ticked). A call whose stamp is not the current request's is not
+# used: the answers of an earlier request cannot reach a later one. Pure.
+function Get-HeadPlcInitAnswers($call, $req) {
+    $out = @{ source = 'z-home'; declared = @(); r8_look = $false; ignored = @(); stamped = $false }
+    if ($call -isnot [hashtable]) { return $out }
+    if (-not $call.ContainsKey('req')) { return $out }
+    if ([string]$call['req'] -cne [string]$req) { return $out }
+    $out.stamped = $true
+    if ($call.ContainsKey('source') -and ([string]$call['source'] -ceq 'reset')) { $out.source = 'reset' }
+    $raw = @()
+    if ($call.ContainsKey('declared') -and ($null -ne $call['declared'])) {
+        if ($call['declared'] -is [string]) { $raw = @(([string]$call['declared']) -split '[:,]') } else { $raw = @($call['declared']) }
+    }
+    $seen = @{}
+    $ignored = @()
+    foreach ($tok in $raw) {
+        $s = ([string]$tok).Trim()
+        if ($s -eq '') { continue }
+        if (-not [regex]::IsMatch($s, '^[0-9]{1,2}$')) { $ignored += $s; continue }
+        $n = [int]$s
+        if (($n -lt 1) -or ($n -gt 8)) { $ignored += $s; continue }
+        $seen[[string]$n] = $true
+    }
+    $decl = @()
+    for ($n = 1; $n -le 8; $n++) {
+        if ((-not $seen.ContainsKey([string]$n)) -or (Test-HeadPlcNozzleParked $n)) { continue }
+        $decl += $n
+    }
+    $look = $false
+    if ($call.ContainsKey('r8_look')) {
+        $lv = $call['r8_look']
+        if ((($lv -is [bool]) -and [bool]$lv) -or ([string]$lv -ceq '1')) { $look = $true }
+    }
+    if ($seen.ContainsKey('5') -and $seen.ContainsKey('7')) { $look = $true }
+    $out.declared = $decl
+    $out.r8_look = $look
+    $out.ignored = $ignored
+    return $out
+}
+
+# The text of a list of nozzle numbers: "nozzle 2", "nozzles 2, 6".
+function Get-HeadPlcNozzleListText($list) {
+    $l = @($list)
+    if ($l.Count -eq 0) { return 'no nozzle' }
+    $words = @()
+    foreach ($n in $l) { $words += [string]$n }
+    if ($l.Count -eq 1) { return ('nozzle ' + $words[0]) }
+    return ('nozzles ' + ($words -join ', '))
+}
+
+# Whether a move is still in flight on an axis, for the Reset (section 4.2). A ticket that is SUBMITTED, QUEUED or WRITING is in flight. An ACKED one is in flight
+# while the axis is BUSY or DONE_SEQ has not reached its SEQ; DONE_SEQ also advances after an abort (section 2.4), so a move that an abort ended is not in flight
+# although its ticket stays ACKED for good (no DONE: the DONE rule needs ABORTED clear). Without a status an ACKED ticket is in flight (fail closed). This is
+# not Test-HeadPlcAxisPending, which counts every ACKED ticket and so would hold an aborted axis as busy for ever. Pure.
+function Test-HeadPlcInitPending($tickets, $fields, [int]$axis) {
+    if ($null -eq $tickets) { return $false }
+    $busy = [long]-1
+    $doneSeq = [long]-1
+    if ($null -ne $fields) {
+        $busy = Get-HeadPlcNumField $fields 'busy'
+        $doneSeq = Get-HeadPlcNumField $fields 'done_seq'
+    }
+    foreach ($key in @($tickets.Keys)) {
+        $t = $tickets[$key]
+        if ([string]$t.kind -cne 'move') { continue }
+        if (-not (@($t.axes) -contains $axis)) { continue }
+        $st = [string]$t.state
+        if (@('SUBMITTED', 'QUEUED', 'WRITING') -ccontains $st) { return $true }
+        if ($st -cne 'ACKED') { continue }
+        if (($busy -lt 0) -or ($doneSeq -lt 0) -or ([long]$t.seq -lt 0)) { return $true }
+        if ((($busy -shr $axis) -band 1) -eq 1) { return $true }
+        if (-not (Test-HeadPlcSeqReached ([long]$t.seq) $doneSeq)) { return $true }
+    }
+    return $false
+}
+
+# Each nozzle 1 to eff as the status shows it (sections 4.1 and 4.2). Pure: it reads the newest ST fields and the ticket table and sends nothing.
+#   homed:  COUNT_VALID set, count 0, not BUSY, no move pending on the axis;
+#   raise:  COUNT_VALID set, count below 0, not BUSY, no move pending (the auto-raise set; a count above 0 is never raised: a move to 0 would go down);
+#   above:  COUNT_VALID set, count above 0;
+#   unknown: every non-parked nozzle that is not homed;
+#   undeclared: unknown, plus the parked nozzles 5 and 7 (when fitted) while the parked declaration is not current.
+# `z_known` is COUNT_VALID until the E-stop proxy and the suspect state exist (step S11e): a suspect nozzle keeps COUNT_VALID (residual 10).
+function Get-HeadPlcInitState($fields, $tickets, [int]$eff, [bool]$r8Declared) {
+    $out = @{ rows = @(); homed = @(); unknown = @(); raise = @(); above = @(); undeclared = @(); reasons = @{}; haveCounts = $false; r8Declared = $r8Declared }
+    $counts = $null
+    $busyMask = [long]-1
+    if ($null -ne $fields) {
+        $counts = Get-HeadPlcZCounts $fields
+        $busyMask = Get-HeadPlcNumField $fields 'busy'
+    }
+    $out.haveCounts = (($null -ne $counts) -and ($busyMask -ge 0))
+    for ($n = 1; $n -le $eff; $n++) {
+        $axis = $n - 1
+        $row = @{ n = $n; parked = (Test-HeadPlcNozzleParked $n); cv = $false; count = [long]0; busy = $false; pending = $false; homed = $false; raise = $false; above = $false }
+        if ($out.haveCounts) {
+            $row.cv = (Test-HeadPlcCountValid $fields $axis)
+            $row.count = [long]$counts[$axis]
+            $row.busy = ((($busyMask -shr $axis) -band 1) -eq 1)
+        }
+        $row.pending = (Test-HeadPlcInitPending $tickets $fields $axis)
+        if ($row.parked) {
+            if (-not $r8Declared) {
+                $out.undeclared += $n
+                $out.reasons[[string]$n] = 'parked: its Z does not move under the head PLC, so a person must look and tick "nozzles 5 and 7 are at their top stop" in the Reset dialog'
+            }
+            $out.rows += $row
+            continue
+        }
+        if (-not $out.haveCounts) {
+            $out.unknown += $n
+            $out.undeclared += $n
+            $out.reasons[[string]$n] = 'the head PLC status carries no readable Z counts'
+            $out.rows += $row
+            continue
+        }
+        $row.homed = ($row.cv -and ($row.count -eq 0) -and (-not $row.busy) -and (-not $row.pending))
+        if ($row.homed) {
+            $out.homed += $n
+        } else {
+            $out.unknown += $n
+            $out.undeclared += $n
+            if ($row.busy -or $row.pending) {
+                $out.reasons[[string]$n] = 'a move is still in flight on its axis'
+            } elseif (-not $row.cv) {
+                $out.reasons[[string]$n] = 'its height is unknown (COUNT_VALID clear): look at it, tick it in the Reset dialog and press Reset'
+            } elseif ($row.count -gt 0) {
+                $row.above = $true
+                $out.above += $n
+                $out.reasons[[string]$n] = ('its count is above the top (+' + [string]$row.count + '): look at it, and declare it at its top in the Reset dialog after a power cycle of the count, or fix the count')
+            } else {
+                $out.reasons[[string]$n] = ('it was not raised to its top (count ' + [string]$row.count + '): look at it, tick it in the Reset dialog and press Reset')
+            }
+        }
+        if ($row.cv -and ($row.count -lt 0) -and (-not $row.busy) -and (-not $row.pending)) {
+            $row.raise = $true
+            $out.raise += $n
+        }
+        $out.rows += $row
+    }
+    return $out
+}
+
+# The upper bound of a raise wait (section 2.5): ceil(1000 x (D / v + v / a)) + margin, in ms, never more than HeadPlcInitMaxMs. D is the longest travel
+# in counts, v the configured speed and a the configured acceleration (the CFG ceilings are those numbers). D / v + v / a is never below the time of the PLC's
+# own trapezoid or triangle profile. A speed or acceleration below 1 gives the cap. Pure.
+function Get-HeadPlcInitBoundMs([double]$distance, [double]$speed, [double]$accel, [long]$marginMs) {
+    $cap = [long]$script:HeadPlcInitMaxMs
+    if (($speed -lt 1.0) -or ($accel -lt 1.0) -or ($distance -lt 0.0)) { return $cap }
+    $t = [long][Math]::Ceiling(1000.0 * (($distance / $speed) + ($speed / $accel)))
+    $t = $t + $marginMs
+    if ($t -gt $cap) { return $cap }
+    return $t
+}
+
+# The auto-raise (section 4.2, step 2): one MOVE_ABS 0 over the raise set, speeds and accelerations from plc.motion, and the DONE bound. Returns
+# @{ ok; code; why; nozzles; op; boundMs }; op is $null when there is nothing to raise. Every axis passes the 7.2 window. Pure.
+function Get-HeadPlcAutoRaisePlan($state, [long]$speed, [long]$accel, [long]$marginMs) {
+    $out = @{ ok = $true; code = ''; why = ''; nozzles = @(); op = $null; boundMs = [long]0 }
+    $axes = @(); $targets = @(); $speeds = @(); $accels = @(); $deltas = @(); $nozzles = @()
+    $maxD = [long]0
+    foreach ($r in @($state.rows)) {
+        if (-not [bool]$r.raise) { continue }
+        $d = [long](0 - [long]$r.count)
+        $win = Test-HeadPlcWindow $speed $accel $d
+        if ($win -cne '') {
+            $out.ok = $false; $out.code = 'head_plc_window'; $out.why = ('nozzle ' + [string]$r.n + ': ' + $win)
+            return $out
+        }
+        $axes += [long]([int]$r.n - 1); $targets += [long]0; $speeds += $speed; $accels += $accel; $deltas += $d; $nozzles += [int]$r.n
+        if ($d -gt $maxD) { $maxD = $d }
+    }
+    if ($nozzles.Count -eq 0) { return $out }
+    $out.nozzles = $nozzles
+    $out.op = @{ op = 'MOVE_ABS'; axes = $axes; targets = $targets; speeds = $speeds; accels = $accels; deltas = $deltas }
+    $out.boundMs = Get-HeadPlcInitBoundMs ([double]$maxD) ([double]$speed) ([double]$accel) $marginMs
+    return $out
+}
+
+# The (S, T) of an aborted move on an axis (section 4.4): the newest ACKED move ticket on the axis whose start count was recorded at submit, as
+# @{ from; to } (both counts, 0 at the top), or $null when none is known. An ACKED ticket on an axis that is no longer valid is a move the PLC accepted and
+# did not finish. A ticket whose start was not known (COUNT_VALID clear, a move already pending, or a stale status at submit) has no span. Pure.
+function Get-HeadPlcAbortSpan($tickets, [int]$axis) {
+    if ($null -eq $tickets) { return $null }
+    $bestId = [long]-1
+    $best = $null
+    foreach ($key in @($tickets.Keys)) {
+        $t = $tickets[$key]
+        if ([string]$t.kind -cne 'move') { continue }
+        if ([string]$t.state -cne 'ACKED') { continue }
+        if (-not (@($t.axes) -contains $axis)) { continue }
+        $spans = @($t.spans)
+        foreach ($sp in $spans) {
+            if ($null -eq $sp) { continue }
+            if ([int]$sp.axis -ne $axis) { continue }
+            if (($null -eq $sp.from) -or ($null -eq $sp.to)) { continue }
+            if ([long]$t.id -gt $bestId) { $bestId = [long]$t.id; $best = @{ from = [long]$sp.from; to = [long]$sp.to } }
+        }
+    }
+    return $best
+}
+
+# The spans a move records at submit (step S11d; section 4.5's abort_span): for each Z axis of the op, the count it started from when that count was valid and
+# no move was pending on the axis and the newest status was fresh, and the count it goes to (MOVE_ABS: the target; MOVE_REL: the start plus the delta, when the
+# start is known). R axes have none. Read before the ticket exists. Pure.
+function Get-HeadPlcOpSpans([string]$opName, $conv, $hl) {
+    $out = @()
+    if ($null -eq $conv) { return $out }
+    $fresh = (($null -ne $hl) -and ($null -ne $hl.st) -and (-not (Test-HeadPlcStStale $hl ([double](Get-MonoMs)))))
+    $counts = $null
+    if ($fresh) { $counts = Get-HeadPlcZCounts $hl.st.fields }
+    $axes = @($conv.axes)
+    $targets = @($conv.targets)
+    for ($i = 0; $i -lt $axes.Count; $i++) {
+        $a = [int]$axes[$i]
+        if ($a -gt 7) { continue }
+        $from = $null
+        $to = $null
+        if (($null -ne $counts) -and (Test-HeadPlcCountValid $hl.st.fields $a) -and (-not (Test-HeadPlcAxisPending $hl.tickets $a))) { $from = [long]$counts[$a] }
+        if ($opName -ceq 'MOVE_ABS') { $to = [long]$targets[$i] }
+        elseif (($opName -ceq 'MOVE_REL') -and ($null -ne $from)) { $to = [long]$from + [long]$targets[$i] }
+        $out += @{ axis = $a; from = $from; to = $to }
+    }
+    return $out
+}
+
+# Milliseconds left of the sidecar's abort hold (section 3.4): plc.abort_hold_ms from the time the server first saw the current STOP_EPOCH. 0 when no advance
+# was seen by this server (the sidecar holds only after it observes one). The hold is judged on the server's own clock, which can only read later than the
+# sidecar's. Pure.
+function Get-HeadPlcAbortHoldLeftMs($hl, [double]$nowMs, [long]$holdMs) {
+    if ($null -eq $hl) { return [long]0 }
+    if ([double]$hl.epochAtMs -lt 0.0) { return [long]0 }
+    $left = [double]$holdMs - ($nowMs - [double]$hl.epochAtMs)
+    if ($left -le 0.0) { return [long]0 }
+    return [long][Math]::Ceiling($left)
+}
+
+# The abort hold of the plc block: plc.abort_hold_ms, or 5000 when absent. Pure.
+function Get-HeadPlcAbortHoldMs($plcCfg) {
+    $v = Get-HeadPropertyValue $plcCfg 'abort_hold_ms'
+    if (($null -ne $v) -and [regex]::IsMatch([string]$v, '^[0-9]{1,5}$') -and ([long][string]$v -ge 1)) { return [long][string]$v }
+    return [long]5000
+}
+
+# The assisted raise (section 4.4). Offered only when plc.abort_run_on_max_mm is a positive number (it is null until T8 measures the run-on). For an axis whose
+# COUNT_VALID is clear and that has a known span (S, T), the raise is abs(max(S, T)) - margin counts, sent upward as MOVE_REL; a raise of 0 or less is not
+# offered; a nozzle the operator has ticked is never raised (the tick says it is at its top, and a raise from the top has no limit check on an invalid count);
+# an axis inside the abort hold is refused (held). It is not homing: the nozzle stays unknown. Returns @{ offered; why; nozzles; op; boundMs; held; no_span; raise }.
+function Get-HeadPlcAssistedRaisePlan($state, $tickets, $plcCfg, $declared, [double]$holdLeftMs, [long]$speed, [long]$accel, [long]$marginMs) {
+    $out = @{ offered = $false; why = ''; nozzles = @(); op = $null; boundMs = [long]0; held = @(); no_span = @(); raise = @{}; margin_mm = $null }
+    $mm = Get-HeadPropertyValue $plcCfg 'abort_run_on_max_mm'
+    $ppm = Get-HeadPropertyValue $plcCfg 'z_pulses_per_mm'
+    $okMm = (($null -ne $mm) -and (-not ($mm -is [bool])) -and [regex]::IsMatch([string]$mm, '^[0-9]+(\.[0-9]+)?$') -and ([double][string]$mm -gt 0))
+    $okPpm = (($null -ne $ppm) -and [regex]::IsMatch([string]$ppm, '^[0-9]+(\.[0-9]+)?$') -and ([double][string]$ppm -gt 0))
+    if (-not $okMm) { $out.why = 'plc.abort_run_on_max_mm is not set, so the assisted raise is not offered'; return $out }
+    if (-not $okPpm) { $out.why = 'plc.z_pulses_per_mm is not set, so the assisted raise is not offered'; return $out }
+    $out.margin_mm = [double][string]$mm
+    $marginCounts = [long][Math]::Round([double][string]$mm * [double][string]$ppm, [MidpointRounding]::AwayFromZero)
+    $axes = @(); $targets = @(); $speeds = @(); $accels = @(); $deltas = @(); $nozzles = @()
+    $maxD = [long]0
+    foreach ($r in @($state.rows)) {
+        if ([bool]$r.parked -or [bool]$r.cv -or [bool]$r.homed) { continue }
+        if (@($declared) -contains [int]$r.n) { continue }
+        if ([bool]$r.busy -or [bool]$r.pending) { continue }
+        $span = Get-HeadPlcAbortSpan $tickets ([int]$r.n - 1)
+        if ($null -eq $span) { $out.no_span += [int]$r.n; continue }
+        $top = [Math]::Max([long]$span.from, [long]$span.to)
+        $raise = [long]([Math]::Abs([double]$top) - [double]$marginCounts)
+        if ($raise -le 0) { continue }
+        if ($holdLeftMs -gt 0.0) { $out.held += [int]$r.n; continue }
+        $win = Test-HeadPlcWindow $speed $accel $raise
+        if ($win -cne '') { continue }
+        $axes += [long]([int]$r.n - 1); $targets += $raise; $speeds += $speed; $accels += $accel; $deltas += $raise; $nozzles += [int]$r.n
+        $out.raise[[string]$r.n] = $raise
+        if ($raise -gt $maxD) { $maxD = $raise }
+    }
+    $out.offered = $true
+    if ($nozzles.Count -eq 0) { return $out }
+    $out.nozzles = $nozzles
+    $out.op = @{ op = 'MOVE_REL'; axes = $axes; targets = $targets; speeds = $speeds; accels = $accels; deltas = $deltas }
+    $out.boundMs = Get-HeadPlcInitBoundMs ([double]$maxD) ([double]$speed) ([double]$accel) $marginMs
+    return $out
+}
+
+# The result of the init sequence, with every field the homing route, the z-home route and the journal writer of the server read: ok, code, msg, homed (the nozzles
+# at 0 with a valid count), missing (the undeclared ones, as the vendor result names them), and the vendor result's report fields, empty here.
+function New-HeadPlcInitBase {
+    return @{ ok = $false; code = ''; msg = ''; stopped = $false; plc = $true; source = 'z-home'
+        homed = @(); missing = @(); undeclared = @(); raised = @(); assisted = @(); declared = @(); asked = @(); by_count = @(); set_count_refused = ''; journal = $null; boot = [long]-1; eff = 8
+        r8_look = $false; r8_declared = $false; timed_out = $false; valves_cleared = $true; cleared = @(); steps = @(); reasons = @{}
+        reset_done = $false; reset_token = ''; heard = @(); heard_extra = 0; since_seq = [long]0 }
+}
+
+# Every fitted non-parked nozzle, plus the parked pair while it is not declared: the undeclared set of a sequence that refused before it read the counts.
+function Get-HeadPlcAllUndeclared([int]$eff, [bool]$r8Declared) {
+    $out = @()
+    for ($n = 1; $n -le $eff; $n++) {
+        if (Test-HeadPlcNozzleParked $n) { if (-not $r8Declared) { $out += $n }; continue }
+        $out += $n
+    }
+    return $out
+}
+
+# A refusal of the sequence: ok false, the code and the text, the undeclared set (from the status when the caller has one), and what the sequence had done.
+function Complete-HeadPlcInitRefusal($res, [string]$code, [string]$why, $state, [int]$eff) {
+    $res.ok = $false
+    $res.code = $code
+    $und = @()
+    if ($null -ne $state) { $und = @($state.undeclared) } else { $und = @(Get-HeadPlcAllUndeclared $eff ([bool]$script:headPlcR8Declared)) }
+    $res.undeclared = $und
+    $res.missing = $und
+    $text = 'Head PLC reset NOT done: ' + $why + '.'
+    $did = @($res.steps)
+    if ($did.Count -gt 0) { $text = $text + ' Done before the refusal: ' + ($did -join '; ') + '.' } else { $text = $text + ' Nothing was sent.' }
+    $res.msg = $text
+    return $res
+}
+
+# A stop served inside a wait of the sequence: the vendor reset's own words, so the homing route's stop branch reads it as it reads the vendor's.
+function Complete-HeadPlcInitStopped($res, [string]$where) {
+    $res.ok = $false
+    $res.stopped = $true
+    $res.code = ''
+    $res.msg = 'Stopped by the operator during the head reset.'
+    $res.stop_where = $where
+    return $res
+}
+
+# The refusal that a ticket's end gives, as a short text for a step that goes on (a refused SET_COUNT or VALVE_SET is reported, not thrown).
+function Get-HeadPlcInitTicketText([string]$what, $w) {
+    $r = Get-HeadPlcArmTicketRefusal $what $w
+    if ($null -eq $r) { return '' }
+    return [string]$r.why
+}
+
+# One wait for a move ticket to reach DONE: the DONE rule runs over the newest status on every pass (the tick that does it elsewhere does not run inside a
+# request), the stop is served, and the wait ends at the bound. Returns the wait helper's @{ how; state; why; ticket }.
+function Wait-HeadPlcInitMove([long]$id, [long]$gen, [long]$boundMs) {
+    $hl = $script:headLink
+    $ms = [int][Math]::Min([long]$boundMs, [long]$script:HeadPlcInitMaxMs)
+    $how = Wait-HeadPlcArm {
+        if ($null -ne $hl.st) { try { [void](Update-HeadPlcDone $hl.tickets $hl.st.fields $hl) } catch { } }
+        Test-HeadPlcTicketReached $id 'DONE'
+    } $ms $gen
+    $t = $hl.tickets[[string]$id]
+    $state = ''
+    $why = ''
+    if ($null -ne $t) { $state = [string]$t.state; $why = [string]$t.why }
+    return @{ how = $how; state = $state; why = $why; ticket = $t }
+}
+
+# The sequence (section 4.2, second half). $call is the Reset route's init call (Get-HeadPlcInitAnswers) or $null. Returns the result of New-HeadPlcInitBase.
+# Under plc-sim and plc-bench only. The Reset window is closed in the finally on every path.
+function Invoke-HeadInitPlc($call = $null) {
+    $res = New-HeadPlcInitBase
+    $b = [string]$script:headBackend
+    if (($b -cne 'plc-sim') -and ($b -cne 'plc-bench')) {
+        $res.code = 'head_backend_refused'
+        $res.msg = 'Head PLC reset NOT done: head backend is ' + $b + ': the head PLC reset runs under plc-sim and plc-bench only. Nothing was sent.'
+        return $res
+    }
+    $hl = $script:headLink
+    $req = $null
+    try { $req = $script:journalReq } catch { $req = $null }
+    $ans = Get-HeadPlcInitAnswers $call $req
+    $res.source = [string]$ans.source
+    $cnt = 0
+    if ($null -ne $headCfg) { try { $cnt = [int]$headCfg.nozzle_count } catch { $cnt = 0 } }
+    $eff = Get-HeadPlcEffectiveNozzleCount $cnt
+    if ($eff -lt 1) { $eff = 8 }
+    $res.eff = $eff
+    try {
+        # Step 1: the PLC is armed, no command is unconfirmed, and the scale and the Z motion words are set. Nothing is written before these hold.
+        if (($null -eq $hl) -or ($null -eq $hl.sock)) { return (Complete-HeadPlcInitRefusal $res 'head_plc_link_down' 'no head PLC link is started' $null $eff) }
+        $problem = [string](Get-HeadPlcProblem ([double](Get-MonoMs)))
+        if ($problem -ne '') {
+            $i = $problem.IndexOf(':')
+            if ($i -gt 0) { return (Complete-HeadPlcInitRefusal $res $problem.Substring(0, $i) ($problem.Substring($i + 1).Trim()) $null $eff) }
+            return (Complete-HeadPlcInitRefusal $res 'head_plc_link_down' $problem $null $eff)
+        }
+        $f1 = Get-HeadPlcFreshFields
+        if ($null -eq $f1) { return (Complete-HeadPlcInitRefusal $res 'head_plc_link_down' 'the head PLC status is not fresh' $null $eff) }
+        $st1 = Get-HeadPlcInitState $f1 $hl.tickets $eff ([bool]$script:headPlcR8Declared)
+        if ([string]$f1['state'] -cne 'ARMED') {
+            return (Complete-HeadPlcInitRefusal $res 'head_plc_not_armed' ('the head PLC is not ARMED (state ' + [string]$f1['state'] + '); press Disarm, then Reset') $st1 $eff)
+        }
+        $fi = Get-HeadPlcArmFindings $hl $script:headPlcBootAck
+        if ($fi.unresolved) {
+            $w1 = 'a head PLC command was never confirmed and it may already have run'
+            if (-not $fi.unknown) { $w1 = 'head PLC command seq ' + [string]$fi.seq + ' (' + [string]$fi.op + ') was never confirmed and it may already have run' }
+            return (Complete-HeadPlcInitRefusal $res 'head_plc_unresolved_command' ($w1 + '; press Disarm, then Reset and confirm the command') $st1 $eff)
+        }
+        $ppm = Get-HeadPropertyValue $script:headPlcCfg 'z_pulses_per_mm'
+        if (($null -eq $ppm) -or (-not [regex]::IsMatch([string]$ppm, '^[0-9]+(\.[0-9]+)?$')) -or ([double][string]$ppm -le 0)) {
+            return (Complete-HeadPlcInitRefusal $res 'head_scale_unset' 'Head PLC scale not set (plc.z_pulses_per_mm)' $st1 $eff)
+        }
+        $mot = Get-HeadPropertyValue $script:headPlcCfg 'motion'
+        $zs = Get-HeadPropertyValue $mot 'z_speed'
+        $za = Get-HeadPropertyValue $mot 'z_accel'
+        foreach ($mv in @($zs, $za)) {
+            if (($null -eq $mv) -or (-not [regex]::IsMatch([string]$mv, '^[0-9]{1,10}$')) -or ([long][string]$mv -lt 1)) {
+                return (Complete-HeadPlcInitRefusal $res 'head_plc_window' 'plc.motion has no usable z_speed or z_accel' $st1 $eff)
+            }
+        }
+        $speed = [long][string]$zs
+        $accel = [long][string]$za
+        $holdMs = Get-HeadPlcAbortHoldMs $script:headPlcCfg
+        $gen = [long]$hl.stopGen
+
+        # Step 2: the auto-raise. One MOVE_ABS 0 over every nozzle with a valid count below 0, the parked axes left out, waited for with the stop served.
+        $plan2 = Get-HeadPlcAutoRaisePlan $st1 $speed $accel ([long]$script:HeadPlcInitMarginMs)
+        if (-not $plan2.ok) { return (Complete-HeadPlcInitRefusal $res ([string]$plan2.code) ([string]$plan2.why) $st1 $eff) }
+        if ($plan2.nozzles.Count -gt 0) {
+            $sub2 = Submit-HeadPlcArmOp $plan2.op $gen
+            if ($null -eq $sub2) { return (Complete-HeadPlcInitStopped $res 'before the auto-raise') }
+            if (-not $sub2.ok) {
+                $r2 = Get-HeadPlcArmSubmitRefusal 'the auto-raise' $sub2
+                return (Complete-HeadPlcInitRefusal $res ([string]$r2.code) ([string]$r2.why) $st1 $eff)
+            }
+            $w2 = Wait-HeadPlcInitMove ([long]$sub2.ticket) $gen ([long]$plan2.boundMs)
+            if ([string]$w2.how -ceq 'stopped') { return (Complete-HeadPlcInitStopped $res 'waiting for the auto-raise') }
+            if ([string]$w2.how -ceq 'link') { return (Complete-HeadPlcInitRefusal $res 'head_plc_link_down' 'the head PLC link was lost while waiting for the auto-raise' $null $eff) }
+            if ([string]$w2.state -ceq 'DONE') {
+                $res.raised = @($plan2.nozzles)
+                $res.steps += ('raised ' + (Get-HeadPlcNozzleListText $plan2.nozzles) + ' to 0 by PLC count')
+            } else {
+                $res.timed_out = ([string]$w2.how -ceq 'timeout')
+                $why2 = [string]$w2.why
+                if ($why2 -ceq '') { $why2 = [string]$w2.state }
+                if ($res.timed_out) {
+                    $res.steps += ('the auto-raise of ' + (Get-HeadPlcNozzleListText $plan2.nozzles) + ' did not finish within ' + [string]$plan2.boundMs + ' ms (last state ' + [string]$w2.state + ')')
+                } else {
+                    $res.steps += ('the auto-raise of ' + (Get-HeadPlcNozzleListText $plan2.nozzles) + ' was ' + $why2)
+                }
+            }
+        }
+
+        # Step 3: the assisted raise, only when plc.abort_run_on_max_mm is set, and refused inside the abort hold. It is not homing.
+        $f3 = Get-HeadPlcFreshFields
+        if ($null -eq $f3) { return (Complete-HeadPlcInitRefusal $res 'head_plc_link_down' 'the head PLC status went stale during the reset' $null $eff) }
+        $st3 = Get-HeadPlcInitState $f3 $hl.tickets $eff ([bool]$script:headPlcR8Declared)
+        $holdLeft = [double](Get-HeadPlcAbortHoldLeftMs $hl ([double](Get-MonoMs)) $holdMs)
+        $plan3 = Get-HeadPlcAssistedRaisePlan $st3 $hl.tickets $script:headPlcCfg @($ans.declared) $holdLeft $speed $accel ([long]$script:HeadPlcInitMarginMs)
+        if ($plan3.offered -and ($plan3.held.Count -gt 0)) {
+            $res.steps += ('the assisted raise of ' + (Get-HeadPlcNozzleListText $plan3.held) + ' was refused: the abort hold has ' + [string][long]$holdLeft + ' ms left')
+        }
+        if ($plan3.offered -and ($plan3.nozzles.Count -gt 0)) {
+            $sub3 = Submit-HeadPlcArmOp $plan3.op $gen
+            if ($null -eq $sub3) { return (Complete-HeadPlcInitStopped $res 'before the assisted raise') }
+            if (-not $sub3.ok) {
+                $r3 = Get-HeadPlcArmSubmitRefusal 'the assisted raise' $sub3
+                $res.steps += ('the assisted raise was not sent: ' + [string]$r3.why)
+            } else {
+                $w3 = Wait-HeadPlcInitMove ([long]$sub3.ticket) $gen ([long]$plan3.boundMs)
+                if ([string]$w3.how -ceq 'stopped') { return (Complete-HeadPlcInitStopped $res 'waiting for the assisted raise') }
+                if ([string]$w3.how -ceq 'link') { return (Complete-HeadPlcInitRefusal $res 'head_plc_link_down' 'the head PLC link was lost while waiting for the assisted raise' $null $eff) }
+                if ([string]$w3.state -ceq 'DONE') {
+                    $res.assisted = @($plan3.nozzles)
+                    $res.steps += ('raised ' + (Get-HeadPlcNozzleListText $plan3.nozzles) + ' by up to ' + [string]$plan3.margin_mm + ' mm short of its span (assisted, not homed)')
+                } else {
+                    $res.steps += ('the assisted raise of ' + (Get-HeadPlcNozzleListText $plan3.nozzles) + ' did not finish (last state ' + [string]$w3.state + ')')
+                }
+            }
+        }
+
+        # Step 4: the declarations. One SET_COUNT 0 over the ticked nozzles whose count is not valid (never axis 4 or 6), then the parked pair's host-side look.
+        $f4 = Get-HeadPlcFreshFields
+        if ($null -eq $f4) { return (Complete-HeadPlcInitRefusal $res 'head_plc_link_down' 'the head PLC status went stale during the reset' $null $eff) }
+        $st4 = Get-HeadPlcInitState $f4 $hl.tickets $eff ([bool]$script:headPlcR8Declared)
+        $toSet = @()
+        $byCount = @()
+        $skipped = @()
+        foreach ($n in @($ans.declared)) {
+            if ($n -gt $eff) { continue }
+            $row = $null
+            foreach ($rr in @($st4.rows)) { if ([int]$rr.n -eq $n) { $row = $rr } }
+            if ($null -eq $row) { continue }
+            if ([bool]$row.cv) { $byCount += $n; continue }
+            if ([bool]$row.busy -or [bool]$row.pending) { $skipped += $n; continue }
+            $toSet += $n
+        }
+        $res.by_count = $byCount
+        $notApplied = @()
+        $notAppliedWhy = ''
+        if ($skipped.Count -gt 0) { $res.steps += ('a tick on ' + (Get-HeadPlcNozzleListText $skipped) + ' was not sent: a move is still in flight on its axis') }
+        if ($toSet.Count -gt 0) {
+            $axes4 = @()
+            foreach ($n in $toSet) { $axes4 += [long]($n - 1) }
+            $sub4 = Submit-HeadPlcArmOp @{ op = 'SET_COUNT'; axes = $axes4 } $gen
+            if ($null -eq $sub4) { return (Complete-HeadPlcInitStopped $res 'before SET_COUNT') }
+            if (-not $sub4.ok) {
+                $r4 = Get-HeadPlcArmSubmitRefusal 'SET_COUNT' $sub4
+                $res.set_count_refused = [string]$r4.why
+                $res.steps += ('SET_COUNT for ' + (Get-HeadPlcNozzleListText $toSet) + ' was not sent: ' + [string]$r4.why)
+                $notApplied = @($toSet)
+                $notAppliedWhy = 'its SET_COUNT was not sent: ' + [string]$r4.why
+            } else {
+                $res.asked = @($toSet)
+                $w4 = Wait-HeadPlcArmTicket ([long]$sub4.ticket) $gen
+                $r4w = Get-HeadPlcArmTicketRefusal 'SET_COUNT' $w4
+                if ($null -ne $r4w) {
+                    if ($r4w.stopped) { return (Complete-HeadPlcInitStopped $res 'waiting for SET_COUNT') }
+                    if ([string]$r4w.code -ceq 'head_plc_link_down') { return (Complete-HeadPlcInitRefusal $res 'head_plc_link_down' ([string]$r4w.why) $null $eff) }
+                    $res.set_count_refused = [string]$r4w.why
+                    $swhy = [string]$w4.why
+                    $shint = ''
+                    if ($swhy -ceq 'abort_hold') { $shint = ': a nozzle whose move a stop aborted is held for plc.abort_hold_ms; press Reset again when it has passed' }
+                    elseif ($swhy -ceq 'busy') { $shint = ': a move is still running on that axis' }
+                    if (([string]$w4.state -ceq 'REFUSED') -and ($swhy -cne '')) {
+                        $res.steps += ('SET_COUNT for ' + (Get-HeadPlcNozzleListText $toSet) + ' was refused (' + $swhy + $shint + ')')
+                        $notAppliedWhy = 'its SET_COUNT was refused (' + $swhy + $shint + ')'
+                    } else {
+                        $res.steps += ('SET_COUNT for ' + (Get-HeadPlcNozzleListText $toSet) + ' was refused: ' + [string]$r4w.why)
+                        $notAppliedWhy = 'its SET_COUNT was refused: ' + [string]$r4w.why
+                    }
+                    $notApplied = @($toSet)
+                    # A ticket that ended REFUSED, DROPPED or EXPIRED never reached the PLC's mailbox, so no word of the operator's is held there; one that is LOST, or that
+                    # timed out, may have run, and `asked` stays so that the journal row says the PLC may hold the declaration.
+                    if (@('REFUSED', 'DROPPED', 'EXPIRED') -ccontains [string]$w4.state) { $res.asked = @() }
+                } else {
+                    $w4b = Wait-HeadPlcArm {
+                        $fr = Get-HeadPlcFreshFields
+                        if ($null -eq $fr) { return $false }
+                        $c4 = Get-HeadPlcZCounts $fr
+                        if ($null -eq $c4) { return $false }
+                        foreach ($n in $toSet) {
+                            if ((-not (Test-HeadPlcCountValid $fr ($n - 1))) -or ([long]$c4[$n - 1] -ne 0)) { return $false }
+                        }
+                        return $true
+                    } $script:HeadPlcInitReadMs $gen
+                    if ($w4b -ceq 'stopped') { return (Complete-HeadPlcInitStopped $res 'reading the declared counts') }
+                    if ($w4b -ceq 'link') { return (Complete-HeadPlcInitRefusal $res 'head_plc_link_down' 'the head PLC link was lost while reading the declared counts' $null $eff) }
+                    if ($w4b -ceq 'ok') {
+                        $res.declared = @($toSet)
+                        $res.steps += ('declared ' + (Get-HeadPlcNozzleListText $toSet) + ' at the top by the operator (SET_COUNT 0)')
+                    } else {
+                        $res.steps += ('SET_COUNT for ' + (Get-HeadPlcNozzleListText $toSet) + ' was accepted but the status does not show a valid count of 0')
+                        $notApplied = @($toSet)
+                        $notAppliedWhy = 'its SET_COUNT was accepted but the status does not show a valid count of 0'
+                    }
+                }
+            }
+        }
+        if ($byCount.Count -gt 0) {
+            $res.steps += ('a tick on ' + (Get-HeadPlcNozzleListText $byCount) + ' was not used: its count is valid, so the PLC count decides')
+        }
+        $res.r8_look = [bool]$ans.r8_look
+        if ($ans.r8_look) {
+            $script:headPlcR8Declared = $true
+            $bootNow = Get-HeadPlcNumField $f4 'boot'
+            $script:headPlcR8DeclBoot = $bootNow
+            $res.steps += 'declared the parked nozzles 5 and 7 at their top stop (a person''s look, host-side)'
+        }
+        $res.r8_declared = [bool]$script:headPlcR8Declared
+        $res.boot = Get-HeadPlcNumField $f4 'boot'
+
+        # Step 5: the valves. One masked VALVE_SET that clears every effective nozzle's bit except the kept nozzles; the belief follows the VALVE_STATE readback.
+        $kept = @()
+        if ($null -ne (Get-Command Get-HeadResetKeptNozzles -ErrorAction SilentlyContinue)) { try { $kept = @(Get-HeadResetKeptNozzles) } catch { $kept = @() } }
+        $clearMask = [long]0
+        $clearNozzles = @()
+        for ($n = 1; $n -le [Math]::Min($eff, 8); $n++) {
+            if ($kept -contains $n) { continue }
+            $clearMask = $clearMask -bor [long](Get-HeadPlcValveMask $n)
+            $clearNozzles += $n
+        }
+        if ($clearMask -gt 0) {
+            $sub5 = Submit-HeadPlcArmOp @{ op = 'VALVE_SET'; mask = $clearMask; value = [long]0; nozzles = $clearNozzles.Count } $gen
+            if ($null -eq $sub5) { return (Complete-HeadPlcInitStopped $res 'before the valve write') }
+            if (-not $sub5.ok) {
+                $res.valves_cleared = $false
+                $res.steps += ('the valve write was not sent: ' + [string]$sub5.code + ' (' + [string]$sub5.why + ')')
+            } else {
+                $h5 = Wait-HeadPlcArm { Test-HeadPlcTicketReached ([long]$sub5.ticket) 'ACKED' } $script:HeadPlcInitCmdMs $gen
+                if ($h5 -ceq 'stopped') { return (Complete-HeadPlcInitStopped $res 'waiting for the valve write') }
+                if ($h5 -ceq 'link') { return (Complete-HeadPlcInitRefusal $res 'head_plc_link_down' 'the head PLC link was lost while waiting for the valve write' $null $eff) }
+                $t5 = $hl.tickets[[string]$sub5.ticket]
+                $s5 = ''
+                if ($null -ne $t5) { $s5 = [string]$t5.state }
+                if ((Get-HeadPlcTicketRank $s5) -lt 4) {
+                    $res.valves_cleared = $false
+                    $res.steps += ('the valve write was not confirmed (last state ' + $s5 + ')')
+                } else {
+                    $h5b = Wait-HeadPlcArm {
+                        $fr = Get-HeadPlcFreshFields
+                        if ($null -eq $fr) { return $false }
+                        $vs = Get-HeadPlcNumField $fr 'valve_state'
+                        if ($vs -lt 0) { return $false }
+                        return (($vs -band $clearMask) -eq 0)
+                    } $script:HeadPlcInitReadMs $gen
+                    if ($h5b -ceq 'stopped') { return (Complete-HeadPlcInitStopped $res 'reading the valve state') }
+                    if ($h5b -ceq 'link') { return (Complete-HeadPlcInitRefusal $res 'head_plc_link_down' 'the head PLC link was lost while reading the valve state' $null $eff) }
+                    if ($h5b -ceq 'ok') {
+                        $res.cleared = @($clearNozzles)
+                        $res.steps += ('closed the vacuum of ' + (Get-HeadPlcNozzleListText $clearNozzles))
+                        foreach ($n in $clearNozzles) {
+                            if (($null -ne $machineState) -and ($null -ne $machineState.valves)) { $machineState.valves["v_$n"] = $false }
+                            if ($null -ne (Get-Command Resolve-RunAfterHeadReset -ErrorAction SilentlyContinue)) { try { [void](Resolve-RunAfterHeadReset $n) } catch { } }
+                        }
+                    } else {
+                        $res.valves_cleared = $false
+                        $res.steps += 'the valve state does not read back as clear, so no vacuum is believed closed'
+                    }
+                }
+            }
+        }
+
+        # Step 7: the result, from a last fresh status. The window is closed in the finally (step 6).
+        $f7 = Get-HeadPlcFreshFields
+        if ($null -eq $f7) { return (Complete-HeadPlcInitRefusal $res 'head_plc_link_down' 'the head PLC status went stale at the end of the reset' $null $eff) }
+        $st7 = Get-HeadPlcInitState $f7 $hl.tickets $eff ([bool]$script:headPlcR8Declared)
+        $res.homed = @($st7.homed)
+        $res.undeclared = @($st7.undeclared)
+        $res.missing = @($st7.undeclared)
+        $res.reasons = $st7.reasons
+        # A nozzle the operator ticked whose SET_COUNT did not take effect is told so, not that its height is unknown for want of a tick.
+        foreach ($na in @($notApplied)) {
+            if (@($res.undeclared) -contains [int]$na) { $res.reasons[[string]$na] = ('ticked, but ' + $notAppliedWhy) }
+        }
+        $res.ok = $true
+        $parts = @($res.steps)
+        $text = 'Head PLC reset done: '
+        if ($parts.Count -gt 0) { $text = $text + ($parts -join '; ') + '.' } else { $text = $text + 'nothing needed raising or declaring.' }
+        $text = $text + ' ' + [string]$res.homed.Count + ' of ' + [string]$eff + ' nozzles are at 0 with a valid count.'
+        if ($res.undeclared.Count -gt 0) {
+            $why7 = @()
+            foreach ($n in $res.undeclared) { $why7 += ('nozzle ' + [string]$n + ': ' + [string]$st7.reasons[[string]$n]) }
+            $list7 = @(); foreach ($n in $res.undeclared) { $list7 += [string]$n }
+            $text = $text + ' NOT homed: nozzle ' + ($list7 -join ', ') + ' - not declared at the top (' + ($why7 -join '; ') + ').'
+        }
+        $res.msg = $text
+        $res.homed_state = $st7
+        Update-HeadPlcInitBeliefs $res
+        return $res
+    } catch {
+        $res.ok = $false
+        $res.code = 'head_plc_not_armed'
+        $res.undeclared = @(Get-HeadPlcAllUndeclared $eff ([bool]$script:headPlcR8Declared))
+        $res.missing = $res.undeclared
+        $res.msg = 'Head PLC reset NOT done: the sequence stopped on an error: ' + $_.Exception.Message
+        return $res
+    } finally {
+        if (($null -ne $hl) -and [bool]$hl.resetWin) { try { Set-HeadPlcResetWindow $false } catch { } }
+        # The row of head.reset_declared on every path: a stop or a refusal after a SET_COUNT was accepted still left the PLC holding a person's word. The server writes it.
+        try { $res.journal = New-HeadPlcInitJournalRow $res } catch { $res.journal = $null }
+    }
+}
+
+# The server's own beliefs after the sequence: the nozzles at 0 with a valid count are believed at the top (z_heights 0, the hold of an unsent move
+# superseded), and the others are the unhomed ones. Touches $machineState only when the server has defined it. A throw changes nothing further.
+function Update-HeadPlcInitBeliefs($res) {
+    if ($null -eq $machineState) { return }
+    try {
+        foreach ($n in @($res.homed)) {
+            if ($null -ne $machineState.z_heights) { $machineState.z_heights["z_$n"] = 0 }
+            if ($null -ne (Get-Command Set-NozzleZBeliefSuperseded -ErrorAction SilentlyContinue)) { Set-NozzleZBeliefSuperseded ([int]$n) }
+        }
+        # The parked pair, once a person has looked (decision 17, option A), is believed at its top; it never moves under the head PLC. A host belief only.
+        if ([bool]$res.r8_declared) {
+            foreach ($pn in @($script:HeadPlcParkedNozzles)) {
+                if ([int]$pn -gt [int]$res.eff) { continue }
+                if ($null -ne $machineState.z_heights) { $machineState.z_heights["z_$pn"] = 0 }
+                if ($null -ne (Get-Command Set-NozzleZBeliefSuperseded -ErrorAction SilentlyContinue)) { Set-NozzleZBeliefSuperseded ([int]$pn) }
+            }
+        }
+        $machineState.z_unhomed = @($res.undeclared)
+        if ((@($res.homed).Count -gt 0) -or [bool]$res.r8_declared) { $machineState.z_homed = $true }
+    } catch { }
+}
+
+# head.reset_declared (section 8.4, step S11d): the row of a sequence that raised or declared a nozzle, built here and written by the server (headplc.ps1 writes
+# no journal row: scripts/test_head_backend_isolation.ps1, check 7). Returns $null when the sequence declared, asked for, raised or looked at nothing, else
+# @{ text; data }. The row records the route, the nozzles declared with SET_COUNT 0 (declared, confirmed by the status; asked, the SET_COUNT was accepted for
+# submit whether or not the status confirmed it), the nozzles raised by count, the nozzles a tick named that the PLC count decided instead, the parked look and
+# the BOOT_COUNT. The server has no operator identity, so the row says the declaration was the operator's tick on the Reset dialog and records no person.
+# Pure. WARNING: a row records what the operator said and what the PLC reported, not a measurement of any lift.
+function New-HeadPlcInitJournalRow($res) {
+    $any = ((@($res.declared).Count + @($res.asked).Count + @($res.raised).Count + @($res.assisted).Count + @($res.by_count).Count) -gt 0) -or [bool]$res.r8_look
+    if (-not $any) { return $null }
+    $by = 'operator tick in the Reset dialog'
+    if ([string]$res.source -cne 'reset') { $by = 'no dialog: this route carries no tick' }
+    $clauses = @()
+    if (@($res.declared).Count -gt 0) { $clauses += ('declared ' + (Get-HeadPlcNozzleListText $res.declared) + ' at the top (SET_COUNT 0)') }
+    if ((@($res.asked).Count -gt 0) -and (@($res.declared).Count -eq 0)) { $clauses += ('SET_COUNT 0 was sent for ' + (Get-HeadPlcNozzleListText $res.asked) + ' and the status did not confirm it') }
+    if (@($res.raised).Count -gt 0) { $clauses += ('raised ' + (Get-HeadPlcNozzleListText $res.raised) + ' by count') }
+    if (@($res.assisted).Count -gt 0) { $clauses += ('raised ' + (Get-HeadPlcNozzleListText $res.assisted) + ' by the assisted raise (not homed)') }
+    if (@($res.by_count).Count -gt 0) { $clauses += ('a tick on ' + (Get-HeadPlcNozzleListText $res.by_count) + ' was not used, its count was valid') }
+    if ([bool]$res.r8_look) { $clauses += 'the parked nozzles 5 and 7 declared by a look' }
+    $text = 'Head PLC reset: ' + ($clauses -join ', ') + '.'
+    $data = @{ via = [string]$res.source; declared = @($res.declared); asked = @($res.asked); raised = @($res.raised); assisted = @($res.assisted); by_count = @($res.by_count)
+        r8_parked = [bool]$res.r8_look; boot = $res.boot; by = $by; undeclared = @($res.undeclared); timed_out = [bool]$res.timed_out; valves_cleared = [bool]$res.valves_cleared
+        stopped = [bool]$res.stopped; ok = [bool]$res.ok }
+    return @{ text = $text; data = $data }
+}
+
+# What a route does with the sequence's result (sections 4.2 and 4.3): $null when the route may go on, else @{ code; text }. A refusal of the sequence is
+# answered with its own code. A non-empty `undeclared` is answered with nozzle_not_declared, which names each nozzle and what clears it. $lead begins the text.
+# A stop is not handled here: the homing route's stop branch reads the result's message before it calls this. Pure.
+function Get-HeadPlcInitStop($hi, [string]$lead) {
+    if ($null -eq $hi) { return @{ code = 'head_plc_not_armed'; text = ($lead + 'the head PLC reset gave no result') } }
+    if (-not [bool]$hi.ok) {
+        $code = [string]$hi.code
+        if ($code -ceq '') { $code = 'head_plc_not_armed' }
+        return @{ code = $code; text = ($lead + [string]$hi.msg) }
+    }
+    $und = @()
+    if ($null -ne $hi.undeclared) { $und = @($hi.undeclared) }
+    if ($und.Count -eq 0) { return $null }
+    $parts = @()
+    foreach ($n in $und) {
+        $why = ''
+        if (($null -ne $hi.reasons) -and $hi.reasons.ContainsKey([string]$n)) { $why = [string]$hi.reasons[[string]$n] }
+        if ($why -eq '') { $why = 'its height is not declared' }
+        $parts += ('nozzle ' + [string]$n + ' (' + $why + ')')
+    }
+    $text = $lead + (Get-HeadPlcNozzleListText $und) + ' not declared at the top: ' + ($parts -join '; ') + '. What clears it: look at the nozzle, tick "I have looked" for it in the Reset dialog, and press Reset again. Nothing moved on the gantry.'
+    return @{ code = 'nozzle_not_declared'; text = $text }
+}
+
+# The part of /api/status the Reset dialog reads (section 4.3, a subset of section 8.1's head_plc block): the PLC's state, BOOT_COUNT and the acknowledged value,
+# the unconfirmed command, the latched fault, each nozzle's count and what the Reset will do with it, the parked pair and whether its look is current, and
+# whether the assisted raise is offered. $null when the backend is not a head PLC. Reads the link and sends nothing. WARNING: a report of what the PLC said, not
+# a measurement of any lift, valve or nozzle, and not a safety indication.
+function Get-HeadPlcStatusBlock {
+    $b = [string]$script:headBackend
+    if (($b -cne 'plc-sim') -and ($b -cne 'plc-bench')) { return $null }
+    $hl = $script:headLink
+    $cnt = 0
+    if ($null -ne $headCfg) { try { $cnt = [int]$headCfg.nozzle_count } catch { $cnt = 0 } }
+    $eff = Get-HeadPlcEffectiveNozzleCount $cnt
+    if ($eff -lt 1) { $eff = 8 }
+    $blk = @{ active = $true; backend = $b; st_fresh = $false; link_up = $false; state = ''; boot = [long]-1; boot_ack = [long]-1; restart = $false; epoch = [long]-1
+        fault = $null; unresolved = $null; nozzles = @(); raise = @(); unknown = @(); undeclared = @(); parked = @(); r8_declared = [bool]$script:headPlcR8Declared
+        assisted = @{ offered = $false; margin_mm = $null }; window_open = $false; effective_nozzles = $eff }
+    if ($null -eq $hl) { return $blk }
+    $blk.link_up = [bool]$hl.linkUp
+    $blk.window_open = [bool]$hl.resetWin
+    $fi = Get-HeadPlcArmFindings $hl $script:headPlcBootAck
+    $blk.boot_ack = [long]$fi.ack
+    if ($fi.unresolved) { $blk.unresolved = @{ seq = [string]$fi.seq; op = [string]$fi.op; consumed = [bool]$fi.consumed; unknown = [bool]$fi.unknown } }
+    $f = $null
+    if (($null -ne $hl.st) -and (-not (Test-HeadPlcStStale $hl ([double](Get-MonoMs))))) { $f = $hl.st.fields; $blk.st_fresh = $true }
+    if ($null -ne $f) {
+        $blk.state = [string]$f['state']
+        $blk.boot = Get-HeadPlcNumField $f 'boot'
+        $blk.epoch = Get-HeadPlcNumField $f 'epoch'
+        $blk.restart = [bool]$fi.restart
+        if ($fi.fault) { $blk.fault = @{ code = [long]$fi.fcode; text = (Get-HeadPlcFaultWords $fi) } }
+    }
+    $st = Get-HeadPlcInitState $f $hl.tickets $eff ([bool]$script:headPlcR8Declared)
+    $rows = @()
+    foreach ($r in @($st.rows)) {
+        $why = ''
+        if ($st.reasons.ContainsKey([string]$r.n)) { $why = [string]$st.reasons[[string]$r.n] }
+        $rows += @{ n = [int]$r.n; parked = [bool]$r.parked; cv = [bool]$r.cv; count = [long]$r.count; homed = [bool]$r.homed; raise = [bool]$r.raise; reason = $why }
+    }
+    $blk.nozzles = $rows
+    $blk.raise = @($st.raise)
+    $blk.unknown = @($st.unknown)
+    $blk.undeclared = @($st.undeclared)
+    foreach ($n in @($script:HeadPlcParkedNozzles)) { if ([int]$n -le $eff) { $blk.parked += [int]$n } }
+    $mm = Get-HeadPropertyValue $script:headPlcCfg 'abort_run_on_max_mm'
+    if (($null -ne $mm) -and (-not ($mm -is [bool])) -and [regex]::IsMatch([string]$mm, '^[0-9]+(\.[0-9]+)?$') -and ([double][string]$mm -gt 0)) {
+        $blk.assisted = @{ offered = $true; margin_mm = [double][string]$mm }
+    }
+    return $blk
 }

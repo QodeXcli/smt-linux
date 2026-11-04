@@ -296,6 +296,35 @@ try {
     $fails = $fails + 1
 }
 
+# Step S11d (docs/SAFETY-RESIDUALS.md, departure 7): the Reset route's successful arm leaves the Reset window open for the init sequence, which closes it in its own
+# finally; the ARM button's arm, and every refusal of the Reset route's arm, close it here as before. A window left open is what the sidecar's 60 s cap backs up.
+$script:caseDefs['ok_reset_window'] = {
+    New-ArmWorld
+    $script:headLink.stopGen = [long]3
+    return (Invoke-ArmOnce @{ source = 'reset' })
+}
+$script:caseDefs['reset_refused_window'] = {
+    New-ArmWorld
+    $script:headLink.stopGen = [long]3
+    $script:hpsim.beatAt = [double][MachineSim]::Now - 10000.0
+    Set-HeadPlcSimHbBlocked $true
+    return (Invoke-ArmOnce @{ source = 'reset' })
+}
+try {
+    $o = Get-Case 'ok_reset_window'
+    Check ($o.ok -and ($o.state -ceq 'ARMED')) '(B2) the Reset route''s arm arms'
+    $lastLease = -1
+    for ($i = 0; $i -lt $o.rx.Count; $i++) { if ([string]$o.rx[$i] -match '^LEASE ') { $lastLease = $i } }
+    $firstOpen = Get-RxPos $o.rx '^LEASE .* resetwin=1 '
+    Check ($o.resetWin -and ($lastLease -ge 0) -and ([string]$o.rx[$lastLease] -match ' resetwin=1 ')) '(B2) ... and leaves the Reset window open for the init sequence: the last LEASE it sent still says resetwin=1'
+    Check (($firstOpen -ge 0) -and ((Get-RxPos $o.rx '^LEASE .* resetwin=0 ' $firstOpen) -lt 0)) '(B2) ... and it sent no LEASE that closes the window after the one that opened it'
+    $rf = Get-Case 'reset_refused_window'
+    Check ((-not $rf.ok) -and ($rf.code -ceq 'head_plc_hb_not_reaching') -and (-not $rf.resetWin)) '(B2) a refusal of the Reset route''s arm closes the window as before'
+} catch {
+    'FAIL  (B2) threw: ' + $_.Exception.Message
+    $fails = $fails + 1
+}
+
 # ============ (C1) the preconditions: step 1 refuses before anything is sent ============
 # One world, a refusal after another (each breaks one precondition and restores it), then a control that arms: nothing a refusal did is left behind. The refusal
 # of step 1 sends nothing at all: no LEASE with the window open, no REQ, no CFG.
@@ -976,9 +1005,15 @@ $arm16 = '                '
 Test-MutantW 'window-never-opened' 'Invoke-HeadPlcArm' 'Set-HeadPlcResetWindow $true' 'Set-HeadPlcResetWindow $false' @(
     @{ name = 'the-arm-sequence-arms'; run = { $c = Get-Case 'ok_button'; $c.ok -and ($c.state -ceq 'ARMED') } }
 )
-Test-MutantW 'window-left-open' 'Invoke-HeadPlcArm' 'if ($windowOpened) { try { Set-HeadPlcResetWindow $false } catch { } }' 'if ($false) { }' @(
+Test-MutantW 'window-left-open' 'Invoke-HeadPlcArm' 'if ($windowOpened -and (-not $keepOpen)) { try { Set-HeadPlcResetWindow $false } catch { } }' 'if ($false) { }' @(
     @{ name = 'closed-after-an-arm'; run = { $c = Get-Case 'ok_button'; -not $c.resetWin } },
     @{ name = 'closed-after-a-refusal'; run = { $c = Get-Case 'hb_blocked'; -not $c.resetWin } }
+)
+Test-MutantW 'window-kept-open-for-the-button' 'Invoke-HeadPlcArm' 'if ($fromReset) { $keepOpen = $true }' '$keepOpen = $true' @(
+    @{ name = 'the-button-arm-closes-the-window'; run = { $c = Get-Case 'ok_button'; -not $c.resetWin } }
+)
+Test-MutantW 'window-closed-after-the-reset-arm' 'Invoke-HeadPlcArm' 'if ($fromReset) { $keepOpen = $true }' '$null = 0' @(
+    @{ name = 'the-reset-arm-leaves-the-window-open'; run = { $c = Get-Case 'ok_reset_window'; [bool]$c.resetWin } }
 )
 Test-MutantW 'step3-takes-a-status-from-before-the-window' 'Invoke-HeadPlcArm' 'if (([double]$hl.st.recvMs) -le $winAt) { return $false }' '$null = 0' @(
     @{ name = 'hb-wait-runs-its-bound'; run = { $c = Get-Case 'hb_blocked'; ($c.code -ceq 'head_plc_hb_not_reaching') -and ($c.ms -ge 2000.0) } }

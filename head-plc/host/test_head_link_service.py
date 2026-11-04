@@ -12,6 +12,7 @@ scripts/test_head_plc_python.ps1 runs that command and fails on a skipped test a
 """
 import contextlib
 import copy
+import dataclasses
 import hmac
 import importlib
 import importlib.util
@@ -1253,7 +1254,8 @@ class ReqParseTests(unittest.TestCase):
         self.assertEqual(self.parse("REQ id=3 op=VALVE_SET mask=128 value=0")[2], (128, 0, 0, 0))
 
     def test_an_unknown_or_missing_op_is_bad_op(self):
-        for line in ("REQ id=4 op=SET_COUNT ax=2 tgt=0 spd=1 acc=1", "REQ id=4 ax=2 tgt=0 spd=1 acc=1", "REQ id=4 op=HOME"):
+        # Step S11b: SET_COUNT is a known operation now, so STOP_ALL stands for one the sidecar does not know (a stop is never queued).
+        for line in ("REQ id=4 op=STOP_ALL ax=2 tgt=0 spd=1 acc=1", "REQ id=4 ax=2 tgt=0 spd=1 acc=1", "REQ id=4 op=HOME"):
             with self.assertRaises(hl.ReqError) as cm:
                 self.parse(line)
             self.assertEqual(cm.exception.why, "bad_op")
@@ -1487,7 +1489,7 @@ class ReqDispatchTests(ReqCase):
 
     def test_a_malformed_request_is_counted_and_a_bad_one_is_refused_with_its_token(self):
         self.assertEqual(self.sc.handle_line("REQ op=VALVE_SET mask=2 value=0"), ("malformed", []))
-        self.assertEqual(self.sc.handle_line("REQ id=62 op=SET_COUNT ax=2 tgt=0 spd=1 acc=1"),
+        self.assertEqual(self.sc.handle_line("REQ id=62 op=STOP_ALL ax=2 tgt=0 spd=1 acc=1"),      # step S11b: SET_COUNT is known now
                          ("ok", ["SUBMITTED id=62", "RES id=62 st=REFUSED why=bad_op"]))
         self.assertEqual(self.sc.counts["req_refused"], 1)
 
@@ -1748,6 +1750,604 @@ class GantryTokenDispatchTests(ReqCase):
         self.assertTrue(self.sc.arbiter.link_up)
         self.assertIsNotNone(self.sc.arbiter.snap_at)
         self.assertTrue(self.sc.arbiter.snap)
+
+
+# =============================================================================================================================
+# Step S11b (docs/HEAD-BACKEND.md section 2.3, 4.2, 11.1 and 12.22): the REQ operations ARM, CLEAR_FAULT and SET_COUNT, the verbs RESOLVE,
+# ACKRESTART and SUSPECT, and the clearing of a SEQ a previous sidecar left written and not consumed (decision 22, option A, pending).
+# The tests talk to the mock PLC only. They say nothing about a PLC, a board or the machine.
+# =============================================================================================================================
+class SessionReqParseTests(unittest.TestCase):
+    """The grammar of the three session operations (step S11b). Pure: no PLC, no link. Strict keys: a key outside an operation's own
+    set, or a missing one, is bad_req."""
+
+    def parse(self, line):
+        verb, fields = hl.parse_hl1(line)
+        self.assertEqual(verb, "REQ")
+        return hl.parse_req(fields)
+
+    def bad(self, line, why="bad_req"):
+        with self.assertRaises(hl.ReqError, msg=line) as cm:
+            self.parse(line)
+        self.assertEqual(cm.exception.why, why, line)
+
+    def test_arm_carries_nothing(self):
+        self.assertEqual(self.parse("REQ id=1 op=ARM"), ("ARM", None, (0, 0, 0, 0)))
+        self.assertEqual(self.parse("REQ id=1 op=ARM want=none"), ("ARM", None, (0, 0, 0, 0)))
+
+    def test_clear_fault_carries_the_epoch_the_host_read(self):
+        self.assertEqual(self.parse("REQ id=2 op=CLEAR_FAULT epoch=12"), ("CLEAR_FAULT", None, (12, 0, 0, 0)))
+        self.assertEqual(self.parse("REQ id=2 op=CLEAR_FAULT epoch=0")[2], (0, 0, 0, 0))
+        self.assertEqual(self.parse("REQ id=2 op=CLEAR_FAULT epoch=65535")[2], (65535, 0, 0, 0))
+
+    def test_set_count_carries_its_axes_and_a_declared_zero(self):
+        op, axes, args = self.parse("REQ id=3 op=SET_COUNT ax=0:1:9 val=0")
+        self.assertEqual(op, "SET_COUNT")
+        self.assertEqual(axes, {0: (0, 0, 0), 1: (0, 0, 0), 9: (0, 0, 0)})
+        self.assertEqual(args, (0, 0, 0, 0))
+
+    def test_a_key_outside_the_operations_own_set_is_bad_req(self):
+        for line in ("REQ id=1 op=ARM ax=0", "REQ id=1 op=ARM epoch=1", "REQ id=1 op=ARM want=Z", "REQ id=1 op=ARM mask=1",
+                     "REQ id=2 op=CLEAR_FAULT epoch=1 ax=0", "REQ id=2 op=CLEAR_FAULT epoch=1 want=Z",
+                     "REQ id=3 op=SET_COUNT ax=0 val=0 tgt=0", "REQ id=3 op=SET_COUNT ax=0 val=0 want=Z",
+                     "REQ id=3 op=SET_COUNT ax=0 val=0 spd=1"):
+            self.bad(line)
+
+    def test_a_missing_or_malformed_value_is_bad_req(self):
+        for line in ("REQ id=2 op=CLEAR_FAULT", "REQ id=2 op=CLEAR_FAULT epoch=65536", "REQ id=2 op=CLEAR_FAULT epoch=-1",
+                     "REQ id=2 op=CLEAR_FAULT epoch=1:2", "REQ id=2 op=CLEAR_FAULT epoch=x",
+                     "REQ id=3 op=SET_COUNT val=0", "REQ id=3 op=SET_COUNT ax=0", "REQ id=3 op=SET_COUNT ax=16 val=0",
+                     "REQ id=3 op=SET_COUNT ax=0:0 val=0", "REQ id=3 op=SET_COUNT ax=x val=0"):
+            self.bad(line)
+
+    def test_a_count_other_than_the_declared_zero_is_bad_req(self):
+        # The host declares a top, never another count (departure 4 of the S11b entry). "-0" and "00" are not the string 0.
+        for val in ("1", "-1", "100", "-0", "00", "0:0", "x"):
+            self.bad("REQ id=3 op=SET_COUNT ax=0 val=%s" % val)
+
+    def test_an_operation_the_sidecar_still_does_not_know_is_bad_op(self):
+        for op in ("STOP_ALL", "DISARM", "NOP", "HOME", "arm"):
+            self.bad("REQ id=4 op=%s" % op, why="bad_op")
+
+
+class SessionCase(ReqCase):
+    """A sidecar with a link to a mock PLC. `rig_plc` serves one with illustrative caps, so that an ARM can be accepted."""
+
+    def rig_plc(self):
+        self.plc = self.M.make_rig_plc(clock=self.M.RealClock(), scan_ms=2)
+        self.addCleanup(self.plc.close)
+        self.port = self.plc.serve()
+
+    def lines(self, link, line):
+        """Submits one REQ, runs the queue on this thread, and returns the lines written for it."""
+        drain(self.sc.outbox)
+        return self.req(link, line)
+
+    def acked(self, lines):
+        self.assertRegex(lines[-1], r"^RES id=[0-9]+ st=ACKED seq=[0-9]+$", lines)
+
+
+class SessionReqDispatchTests(SessionCase):
+    def test_the_reset_sequence_through_the_sidecar_clears_the_latch_and_arms(self):
+        self.rig_plc()
+        link = self.link()
+        self.assertEqual(link.link_step(), "up")
+        self.plc.active_wdog = 60000                          # no heartbeat runs in this test
+        drain(self.sc.outbox)
+        self.lease_now(n=1)
+        self.assertEqual(self.sc.handle_line("CFG id=3 wdog=5000 vpol=0 zlo=-4200 zspd=1000 zacc=20000 rspd=1000 racc=20000"), ("ok", []))
+        link.link_step()
+        self.assertIn("RES id=3 st=DONE", drain(self.sc.outbox))
+        self.assertTrue(link.status.stop_latched)             # the mock boots latched (cause BOOT)
+        lines = self.lines(link, "REQ id=4 op=CLEAR_FAULT epoch=%d" % link.status.stop_epoch)
+        self.assertEqual(lines[:2], ["SUBMITTED id=4", "RES id=4 st=QUEUED"])
+        self.acked(lines)
+        lines = self.lines(link, "REQ id=5 op=ARM")
+        self.acked(lines)
+        link.link_step()
+        st = [x for x in drain(self.sc.outbox) if x.startswith("ST ")][-1]
+        self.assertIn(" state=ARMED ", st)
+        self.assertNotIn("DONE", "".join(lines))              # the sidecar never says DONE for these: the effect is read from ST
+
+    def test_arm_clear_fault_and_set_count_are_dropped_by_a_stop_before_the_write(self):
+        self.rig_plc()
+        link = self.link()
+        self.assertEqual(link.link_step(), "up")
+        self.plc.active_wdog = 60000
+        self.lease_now(n=1)
+        link.queue._resolver = lambda fn: fn()
+        for ident, line in ((1, "REQ id=1 op=ARM"), (2, "REQ id=2 op=CLEAR_FAULT epoch=1"), (3, "REQ id=3 op=SET_COUNT ax=0 val=0")):
+            drain(self.sc.outbox)
+            self.assertEqual(self.sc.handle_line(line), ("ok", []))
+            self.sc.generation.bump("nudge")
+            self.assertEqual(drain(self.sc.outbox), ["SUBMITTED id=%d" % ident, "RES id=%d st=QUEUED" % ident,
+                                                     "RES id=%d st=DROPPED why=stop" % ident])
+        self.assertEqual(self.plc.ack_seq, 0)
+
+    def test_arm_and_clear_fault_are_refused_on_a_stale_lease_and_nothing_is_written(self):
+        self.armed_plc()
+        link = self.up_link()
+        for line, ident in (("REQ id=1 op=ARM", 1), ("REQ id=2 op=CLEAR_FAULT epoch=1", 2)):
+            lines = self.lines(link, line)
+            self.assertEqual(lines[-1], "RES id=%d st=REFUSED why=lease" % ident)
+        self.assertEqual(self.plc.ack_seq, 0)
+
+    def test_arm_and_clear_fault_are_refused_while_a_restart_is_not_acknowledged(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        link._restart_pending = True
+        for line, ident in (("REQ id=1 op=ARM", 1), ("REQ id=2 op=CLEAR_FAULT epoch=1", 2)):
+            lines = self.lines(link, line)
+            self.assertEqual(lines[-1], "RES id=%d st=REFUSED why=rehome_required" % ident)
+        self.assertEqual(self.plc.ack_seq, 0)
+        link._restart_pending = False
+        self.assertNotIn("rehome_required", self.lines(link, "REQ id=3 op=CLEAR_FAULT epoch=1")[-1])
+
+    def test_arm_is_refused_when_the_plc_already_reads_armed(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        lines = self.lines(link, "REQ id=1 op=ARM")
+        self.assertEqual(lines[-1], "RES id=1 st=REFUSED why=already_armed")
+        self.assertEqual(self.plc.ack_seq, 0)
+
+    def test_arm_and_clear_fault_are_refused_when_the_heartbeat_age_is_over_the_window(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        link._fresh_status_refusal = lambda: ""               # the status the test holds stands in for the fresh read
+        link._last = dataclasses.replace(link._last, host_hb_age_ms=900, active_wdog_ms=500, armed=False)
+        for line, ident in (("REQ id=1 op=ARM", 1), ("REQ id=2 op=CLEAR_FAULT epoch=%d" % link._last.stop_epoch, 2)):
+            lines = self.lines(link, line)
+            self.assertEqual(lines[-1], "RES id=%d st=REFUSED why=host_silent" % ident)
+        self.assertEqual(self.plc.ack_seq, 0)
+        link._last = dataclasses.replace(link._last, host_hb_age_ms=500)         # the PLC's own rule: over the window, not at it
+        self.assertNotIn("host_silent", self.lines(link, "REQ id=3 op=CLEAR_FAULT epoch=%d" % link._last.stop_epoch)[-1])
+
+    def test_clear_fault_is_refused_when_the_epoch_is_not_the_one_the_plc_reads(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        epoch = link.status.stop_epoch
+        lines = self.lines(link, "REQ id=1 op=CLEAR_FAULT epoch=%d" % ((epoch + 5) & 0xFFFF))
+        self.assertEqual(lines[-1], "RES id=1 st=REFUSED why=not_reset")
+        self.assertEqual(self.plc.ack_seq, 0)
+        self.acked(self.lines(link, "REQ id=2 op=CLEAR_FAULT epoch=%d" % epoch))
+
+    def test_a_sequence_left_by_a_previous_sidecar_refuses_the_three_operations(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        link._lost_seq = (5, "MOVE_ABS")
+        for line, ident in (("REQ id=1 op=ARM", 1), ("REQ id=2 op=CLEAR_FAULT epoch=1", 2), ("REQ id=3 op=SET_COUNT ax=0 val=0", 3)):
+            self.assertEqual(self.lines(link, line)[-1], "RES id=%d st=REFUSED why=unresolved" % ident)
+        self.assertEqual(self.plc.ack_seq, 0)
+
+
+class SetCountDispatchTests(SessionCase):
+    def test_set_count_declares_the_named_axes_and_the_st_line_shows_their_counts_valid(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        lines = self.lines(link, "REQ id=1 op=SET_COUNT ax=0:1 val=0")
+        self.assertEqual(lines[:2], ["SUBMITTED id=1", "RES id=1 st=QUEUED"])
+        self.acked(lines)
+        link.link_step()
+        st = [x for x in drain(self.sc.outbox) if x.startswith("ST ")][-1]
+        fields = dict(part.split("=", 1) for part in st.split(" ")[1:])
+        self.assertEqual(int(fields["cv"]) & 3, 3)
+        self.assertEqual(fields["z"].split(":")[:2], ["0", "0"])
+
+    def test_the_parked_nozzles_are_refused_on_their_z_and_r_axes_and_in_a_mask(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        for ax in ("4", "6", "12", "14", "1:4", "9:14"):
+            lines = self.lines(link, "REQ id=1 op=SET_COUNT ax=%s val=0" % ax)
+            self.assertEqual(lines[-1], "RES id=1 st=REFUSED why=r8", ax)
+        self.assertEqual(self.plc.ack_seq, 0)
+
+    def test_a_stale_lease_refuses_it(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.assertEqual(self.lines(link, "REQ id=1 op=SET_COUNT ax=0 val=0")[-1], "RES id=1 st=REFUSED why=lease")
+        self.assertEqual(self.plc.ack_seq, 0)
+
+    def test_a_busy_axis_refuses_it(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        self.acked(self.lines(link, "REQ id=1 op=MOVE_REL ax=8 tgt=500 spd=10 acc=20 want=none"))
+        self.assertTrue(link.status.busy_mask & 0x0100)
+        self.assertEqual(self.lines(link, "REQ id=2 op=SET_COUNT ax=8 val=0")[-1], "RES id=2 st=REFUSED why=busy")
+        self.acked(self.lines(link, "REQ id=3 op=SET_COUNT ax=9 val=0"))         # a different axis is not in the way
+
+    def test_an_aborted_axis_is_held_for_the_hold_after_an_epoch_advance(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        self.sc.observe_stop_epoch(1)
+        self.sc.observe_stop_epoch(2)
+        link._axis_cache = {2: self.plc_mod.AxisStatus(axis=2, state=0, err=0, count=0, busy=False, done=False,
+                                                       aborted=True, count_valid=False, fault=False)}
+        self.assertEqual(self.lines(link, "REQ id=1 op=SET_COUNT ax=2 val=0")[-1], "RES id=1 st=REFUSED why=abort_hold")
+        self.sc.epoch_moved_at -= self.sc.abort_hold_s + 1.0
+        self.assertNotIn("abort_hold", self.lines(link, "REQ id=2 op=SET_COUNT ax=2 val=0")[-1])
+
+    def test_a_z_count_is_refused_while_the_gantry_token_is_held_and_an_r_count_is_not(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        self.sc.arbiter.held = True
+        self.assertEqual(self.lines(link, "REQ id=1 op=SET_COUNT ax=1 val=0")[-1], "RES id=1 st=REFUSED why=token")
+        self.assertEqual(self.lines(link, "REQ id=2 op=SET_COUNT ax=1:9 val=0")[-1], "RES id=2 st=REFUSED why=token")
+        self.acked(self.lines(link, "REQ id=3 op=SET_COUNT ax=9 val=0"))
+        self.assertNotIn(1, self.sc.arbiter.items)                 # a SET_COUNT is not a Z move: it never enters the ledger
+        self.sc.arbiter.held = False
+        self.acked(self.lines(link, "REQ id=4 op=SET_COUNT ax=1 val=0"))
+
+
+class SuspectLostTests(SessionCase):
+    """The sidecar's own suspect mask (decision 22, option A, pending): OR-ed into the server's, never replaced by SUSPECT, and ended only by an
+    accepted SET_COUNT that names the axis."""
+
+    def test_the_effective_mask_is_the_servers_or_the_sidecars_and_a_suspect_line_never_clears_the_sidecars(self):
+        sc, _ = GantryTokenWireTests().homed()
+        sc.arbiter.note_suspect_lost(1 << 5)
+        self.assertEqual(sc.handle_line("TOK id=7 want=G"), ("ok", ["DENY id=7 why=z_not_up ax=5"]))
+        self.assertEqual(sc.handle_line("SUSPECT axes=2"), ("ok", []))
+        self.assertEqual(sc.arbiter.suspect_mask(), (1 << 2) | (1 << 5))
+        sc.handle_line("SUSPECT axes=none")
+        self.assertEqual(sc.arbiter.suspect, 0)
+        self.assertEqual(sc.arbiter.suspect_mask(), 1 << 5)
+        self.assertEqual(sc.handle_line("TOK id=8 want=G"), ("ok", ["DENY id=8 why=z_not_up ax=5"]))
+        sc.arbiter.clear_suspect_lost(1 << 5)
+        self.assertEqual(sc.handle_line("TOK id=9 want=G"), ("ok", ["GRANT id=9 tok=G gepoch=1"]))
+
+    def test_suspect_with_an_id_is_answered_with_the_effective_mask(self):
+        sc, _ = make_sidecar()
+        sc.arbiter.note_suspect_lost(1 << 3)
+        self.assertEqual(sc.handle_line("SUSPECT axes=1:2 id=44"), ("ok", ["SUBMITTED id=44", "RES id=44 st=DONE suspect=14"]))
+        self.assertEqual(sc.handle_line("SUSPECT axes=none id=45"), ("ok", ["SUBMITTED id=45", "RES id=45 st=DONE suspect=8"]))
+        self.assertEqual(sc.handle_line("SUSPECT axes=1"), ("ok", []))                        # no id: no answer, as before S11b
+        self.assertEqual(sc.handle_line("SUSPECT axes=1 id=x"), ("malformed", []))
+        self.assertEqual(sc.handle_line("SUSPECT axes=9 id=46"), ("malformed", []))
+        self.assertEqual(sc.arbiter.suspect, 1 << 1)
+
+    def test_the_st_line_carries_the_effective_mask(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.sc.arbiter.note_suspect_lost(1 << 6)
+        self.sc.handle_line("SUSPECT axes=2")
+        link.link_step()
+        st = [x for x in drain(self.sc.outbox) if x.startswith("ST ")][-1]
+        self.assertEqual(dict(part.split("=", 1) for part in st.split(" ")[1:])["suspect"], str((1 << 2) | (1 << 6)))
+
+    def test_an_accepted_set_count_ends_the_sidecars_suspicion_of_its_axes_and_a_refused_one_does_not(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        self.sc.arbiter.note_suspect_lost((1 << 0) | (1 << 1) | (1 << 3))
+        self.acked(self.lines(link, "REQ id=1 op=SET_COUNT ax=0 val=0"))
+        self.assertEqual(self.sc.arbiter.suspect_lost, (1 << 1) | (1 << 3))
+        self.sc.arbiter.held = True                                                             # refused `token`: nothing declared
+        self.assertEqual(self.lines(link, "REQ id=2 op=SET_COUNT ax=1 val=0")[-1], "RES id=2 st=REFUSED why=token")
+        self.assertEqual(self.sc.arbiter.suspect_lost, (1 << 1) | (1 << 3))
+        self.sc.arbiter.held = False
+        self.plc.armed = False                                                                  # the PLC rejects it: NOT_ARMED
+        self.assertEqual(self.lines(link, "REQ id=3 op=SET_COUNT ax=1 val=0")[-1], "RES id=3 st=REFUSED why=not_armed")
+        self.assertEqual(self.sc.arbiter.suspect_lost, (1 << 1) | (1 << 3))
+        self.plc.armed = True
+        self.acked(self.lines(link, "REQ id=4 op=SET_COUNT ax=1:3:9 val=0"))
+        self.assertEqual(self.sc.arbiter.suspect_lost, 0)                                       # axis 9 is R: only the Z bits are tracked
+
+
+class LostSeqClearingTests(HeadLinkCase):
+    """Decision 22, option A (pending), docs/HEAD-BACKEND.md section 12.22: a SEQ a previous sidecar left written and not consumed is waited
+    for, reported consumed with an unknown outcome, and cleared only by a RESOLVE that names it."""
+
+    def serve_lost(self, mask=0b101, opcode="MOVE_REL"):
+        """A frozen mock whose mailbox holds SEQ 1 (ACK_SEQ is 0): written, not consumed. The mock's first scan clears every host-owned word,
+        so that scan runs here, once, before the seed."""
+        self.plc = self.M.make_rig_plc(clock=self.M.RealClock(), scan_ms=2)
+        self.addCleanup(self.plc.close)
+        self.plc.fire(self.plc._next_end_us)
+        A = self.plc.C.A
+        self.plc.put(A.MB_OPCODE, self.plc.C.OP[opcode])
+        self.plc.put(A.MB_AXIS_MASK, mask)
+        self.plc.put(A.MB_SEQ, 1)
+        self.plc.freeze()
+        self.port = self.plc.serve()
+
+    def up(self):
+        link = self.link()
+        self.assertEqual(link.link_step(), "up")
+        drain(self.sc.outbox)
+        return link
+
+    def verb(self, link, line):
+        """Submits one verb, runs one link pass (the worker runs the job) and returns the lines written."""
+        self.lease_now(n=1)
+        drain(self.sc.outbox)
+        self.assertEqual(self.sc.handle_line(line), ("ok", []))
+        link.link_step()
+        return drain(self.sc.outbox)
+
+    def consume(self, link):
+        """Lets the mock scan, and polls until the sidecar has seen ACK_SEQ reach the lost SEQ. No sleep: the polls are the wait."""
+        self.plc.resume()
+        deadline = time.monotonic() + 5.0
+        lines = []
+        while link._lost_state is None and time.monotonic() < deadline:
+            link.link_step()
+            lines += drain(self.sc.outbox)
+        self.assertIsNotNone(link._lost_state, "the PLC did not consume the lost SEQ in 5 s")
+        return lines
+
+    def test_the_axis_mask_of_the_lost_command_is_kept(self):
+        self.serve_lost(mask=0b101)
+        link = self.up()
+        self.assertEqual(link._lost_seq, (1, "MOVE_REL"))
+        self.assertEqual(link._lost_axes, 0b101)
+
+    def test_a_lost_command_that_takes_no_axes_marks_no_axis(self):
+        self.serve_lost(mask=0b111, opcode="VALVE_SET")
+        self.assertEqual(self.up()._lost_axes, 0)
+
+    def test_resolve_waits_while_the_plc_has_not_consumed_the_sequence(self):
+        self.serve_lost()
+        link = self.up()
+        lines = self.verb(link, "RESOLVE id=1 seq=1")
+        self.assertEqual(lines[:2], ["SUBMITTED id=1", "RES id=1 st=REFUSED why=not_consumed"])
+        self.assertEqual(link._lost_seq, (1, "MOVE_REL"))
+        self.assertEqual(self.plc.ack_seq, 0)                                 # nothing was written
+
+    def test_the_sequence_is_reported_consumed_with_an_unknown_outcome_and_still_refuses(self):
+        self.serve_lost()
+        link = self.up()
+        lines = self.consume(link)
+        want = "UNRESOLVED seq=1 op=MOVE_REL id=none state=consumed outcome=unknown ack=REJECTED axes=5"
+        self.assertIn(want, lines)
+        self.assertEqual(lines.count(want), 1)                                 # written once, not on every poll
+        self.assertEqual(link._lost_seq, (1, "MOVE_REL"))                      # consumed is not cleared
+        self.assertEqual(link._next_seq, 2)                                    # re-adopted: no later command can carry the lost SEQ
+        res = link.send_command("DISARM")
+        self.assertEqual(res.outcome, "REFUSED")
+        self.assertIn("unresolved", res.reason)
+        self.assertEqual(self.sc.arbiter.suspect_lost, 0)                      # nothing is marked until the operator's RESOLVE
+
+    def test_resolve_names_the_sequence_clears_it_marks_the_axes_suspect_and_the_next_command_runs(self):
+        self.serve_lost(mask=0b101)
+        link = self.up()
+        self.consume(link)
+        lines = self.verb(link, "RESOLVE id=2 seq=7")
+        self.assertEqual(lines[:2], ["SUBMITTED id=2", "RES id=2 st=REFUSED why=seq_mismatch"])
+        self.assertEqual(link._lost_seq, (1, "MOVE_REL"))
+        link._next_seq = 1        # a stale value, as if something had put it back: RESOLVE adopts next(ACK_SEQ) again, under the link lock
+        lines = self.verb(link, "RESOLVE id=3 seq=1")
+        i = lines.index("UNRESOLVED seq=none")
+        self.assertEqual(lines[i + 1], "RES id=3 st=DONE outcome=lost_consumed ack=REJECTED err=CHECK")
+        self.assertIsNone(link._lost_seq)
+        self.assertEqual(self.sc.arbiter.suspect_lost, 0b101)
+        st = [x for x in lines if x.startswith("ST ")][-1]
+        self.assertEqual(dict(part.split("=", 1) for part in st.split(" ")[1:]).get("suspect"), "0")   # this pass's ST was written first
+        link.link_step()
+        st = [x for x in drain(self.sc.outbox) if x.startswith("ST ")][-1]
+        self.assertEqual(dict(part.split("=", 1) for part in st.split(" ")[1:])["suspect"], "5")
+        res = link.send_command("DISARM")                                      # the SEQ was re-adopted, so the PLC runs this one
+        self.assertEqual((res.outcome, res.seq), ("ACCEPTED", 2), res)
+        self.assertEqual(self.plc.ack_seq, 2)
+
+    def test_resolve_without_a_seq_clears_the_lost_sequence_too(self):
+        self.serve_lost()
+        link = self.up()
+        self.consume(link)
+        lines = self.verb(link, "RESOLVE id=4")
+        self.assertIn("RES id=4 st=DONE outcome=lost_consumed ack=REJECTED err=CHECK", lines)
+        self.assertIsNone(link._lost_seq)
+
+    def test_resolve_needs_a_fresh_lease(self):
+        self.serve_lost()
+        link = self.up()
+        self.consume(link)
+        drain(self.sc.outbox)
+        self.sc.lease_at = self.sc._clock() - 10.0
+        self.assertEqual(self.sc.handle_line("RESOLVE id=5 seq=1"), ("ok", []))
+        link.link_step()
+        self.assertIn("RES id=5 st=REFUSED why=lease", drain(self.sc.outbox))
+        self.assertEqual(link._lost_seq, (1, "MOVE_REL"))
+
+    def test_a_plc_restart_voids_the_lost_sequence(self):
+        self.serve_lost()
+        link = self.up()
+        link.restart_count += 1
+        link._restart_pending = True
+        link.link_step()
+        lines = drain(self.sc.outbox)
+        self.assertTrue(any(x.startswith("RESTART boot=") for x in lines), lines)
+        self.assertIn("UNRESOLVED seq=none", lines)
+        self.assertIsNone(link._lost_seq)
+        self.assertEqual(self.sc.arbiter.suspect_lost, 0)
+
+    def test_a_link_that_goes_down_refuses_the_queued_verbs_by_name(self):
+        self.serve_lost()
+        link = self.up()
+        self.lease_now(n=1)
+        self.assertEqual(self.sc.handle_line("RESOLVE id=6"), ("ok", []))
+        self.assertEqual(self.sc.handle_line("ACKRESTART id=7 boot=1 by=operator"), ("ok", []))
+        drain(self.sc.outbox)
+        link._go_down(time.monotonic(), "down", "test")
+        lines = drain(self.sc.outbox)
+        self.assertIn("RES id=6 st=REFUSED why=link_down", lines)
+        self.assertIn("RES id=7 st=REFUSED why=link_down", lines)
+        self.assertEqual(self.sc.handle_line("RESOLVE id=8"), ("ok", []))
+        self.assertEqual(drain(self.sc.outbox), ["SUBMITTED id=8", "RES id=8 st=REFUSED why=link_down"])
+
+    def test_a_stop_before_the_worker_runs_a_verb_drops_it(self):
+        self.serve_lost()
+        link = self.up()
+        self.lease_now(n=1)
+        self.assertEqual(self.sc.handle_line("RESOLVE id=9"), ("ok", []))
+        self.sc.generation.bump("nudge")
+        drain(self.sc.outbox)
+        link.link_step()
+        self.assertIn("RES id=9 st=DROPPED why=stop", drain(self.sc.outbox))
+
+
+class VerbGrammarTests(HeadLinkCase):
+    """RESOLVE and ACKRESTART lines (step S11b). A bad line is refused by name after SUBMITTED, and no line is queued for the worker."""
+
+    def test_a_bad_resolve_is_refused_bad_req_and_a_missing_id_is_malformed(self):
+        self.assertEqual(self.sc.handle_line("RESOLVE seq=1"), ("malformed", []))
+        for line in ("RESOLVE id=1 seq=65536", "RESOLVE id=1 seq=x", "RESOLVE id=1 seq=-1", "RESOLVE id=1 by=operator"):
+            self.assertEqual(self.sc.handle_line(line), ("ok", ["SUBMITTED id=1", "RES id=1 st=REFUSED why=bad_req"]), line)
+
+    def test_a_bad_ackrestart_is_refused_bad_req_and_a_missing_id_is_malformed(self):
+        self.assertEqual(self.sc.handle_line("ACKRESTART boot=1 by=operator"), ("malformed", []))
+        for line in ("ACKRESTART id=1 by=operator", "ACKRESTART id=1 boot=1", "ACKRESTART id=1 boot=1 by=arm",
+                     "ACKRESTART id=1 boot=1 by=Operator", "ACKRESTART id=1 boot=65536 by=operator",
+                     "ACKRESTART id=1 boot=x by=operator", "ACKRESTART id=1 boot=1 by=operator seq=1"):
+            self.assertEqual(self.sc.handle_line(line), ("ok", ["SUBMITTED id=1", "RES id=1 st=REFUSED why=bad_req"]), line)
+
+    def test_a_good_verb_with_no_link_is_refused_no_link(self):
+        self.assertEqual(self.sc.handle_line("RESOLVE id=2"), ("ok", ["SUBMITTED id=2", "RES id=2 st=REFUSED why=no_link"]))
+        self.assertEqual(self.sc.handle_line("ACKRESTART id=3 boot=1 by=operator"),
+                         ("ok", ["SUBMITTED id=3", "RES id=3 st=REFUSED why=no_link"]))
+
+
+class AckRestartTests(SessionCase):
+    def setUp(self):
+        super().setUp()
+        self.armed_plc()
+        self.link_ = self.up_link()
+
+    def verb(self, line):
+        self.lease_now(n=1)
+        drain(self.sc.outbox)
+        self.assertEqual(self.sc.handle_line(line), ("ok", []))
+        self.link_.link_step()
+        return [x for x in drain(self.sc.outbox) if x.startswith(("RES ", "SUBMITTED "))]
+
+    def test_it_acknowledges_a_pending_restart_only_for_the_boot_count_just_read(self):
+        link = self.link_
+        boot = link.status.boot_count
+        link._restart_pending = True
+        self.assertEqual(self.verb("ACKRESTART id=1 boot=%d by=operator" % ((boot + 1) & 0xFFFF)),
+                         ["SUBMITTED id=1", "RES id=1 st=REFUSED why=boot_mismatch"])
+        self.assertTrue(link.rehome_required)
+        self.assertEqual(self.verb("ACKRESTART id=2 boot=%d by=operator" % boot),
+                         ["SUBMITTED id=2", "RES id=2 st=DONE outcome=acknowledged boot=%d" % boot])
+        self.assertFalse(link.rehome_required)
+        self.assertEqual(self.sc.counts["restart_acknowledged"], 1)
+
+    def test_it_changes_nothing_when_no_restart_is_pending_and_says_so(self):
+        link = self.link_
+        boot = link.status.boot_count
+        self.assertEqual(self.verb("ACKRESTART id=3 boot=%d by=operator" % boot),
+                         ["SUBMITTED id=3", "RES id=3 st=DONE outcome=nothing boot=%d" % boot])
+        self.assertEqual(self.sc.counts["restart_acknowledged"], 0)
+
+    def test_it_needs_a_fresh_lease(self):
+        link = self.link_
+        link._restart_pending = True
+        drain(self.sc.outbox)
+        self.assertEqual(self.sc.handle_line("ACKRESTART id=4 boot=%d by=operator" % link.status.boot_count), ("ok", []))
+        link.link_step()
+        self.assertIn("RES id=4 st=REFUSED why=lease", drain(self.sc.outbox))
+        self.assertTrue(link.rehome_required)
+
+    def test_acknowledging_lets_arm_and_clear_fault_through_the_restart_rule(self):
+        link = self.link_
+        boot = link.status.boot_count
+        link._restart_pending = True
+        self.plc.armed = False
+        self.assertEqual(self.lines(link, "REQ id=5 op=CLEAR_FAULT epoch=%d" % link.status.stop_epoch)[-1],
+                         "RES id=5 st=REFUSED why=rehome_required")
+        self.verb("ACKRESTART id=6 boot=%d by=operator" % boot)
+        self.assertNotIn("rehome_required", self.lines(link, "REQ id=7 op=CLEAR_FAULT epoch=%d" % link.status.stop_epoch)[-1])
+
+    def lines(self, link, line):
+        self.lease_now(n=1)
+        drain(self.sc.outbox)
+        return self.req(link, line)
+
+
+class ResolveInProcessTests(SessionCase):
+    """RESOLVE for a command plc_link itself holds unconfirmed (H14): the stop goes first, then plc_link re-drives it into the latched PLC."""
+
+    def unconfirmed(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        self.plc.add_fault("drop_before_apply", kind="write", addr=self.plc.C.A.MB_SEQ, count=3)
+        res = link.send_command("MOVE_REL", {8: (10, 1000, 20000)})
+        self.assertEqual(res.outcome, "UNCONFIRMED", res)
+        link.link_step()
+        self.assertIn("UNRESOLVED seq=%d op=MOVE_REL id=none" % res.seq, drain(self.sc.outbox))
+        return link, res
+
+    def verb(self, link, line):
+        self.lease_now(n=1)
+        drain(self.sc.outbox)
+        self.assertEqual(self.sc.handle_line(line), ("ok", []))
+        link.link_step()
+        return drain(self.sc.outbox)
+
+    def test_resolve_without_a_confirmed_stop_is_refused_stop_not_confirmed_and_the_command_stays_unresolved(self):
+        link, res = self.unconfirmed()
+        before = self.sc.generation.value
+        lines = self.verb(link, "RESOLVE id=1 seq=%d" % res.seq)
+        self.assertIn("RES id=1 st=REFUSED why=stop_not_confirmed", lines)
+        self.assertIsNotNone(link._unresolved)
+        self.assertGreater(self.sc.generation.value, before)               # resolve_stale() stops first: it moved the generation
+        self.assertEqual(self.plc.ack_seq, res.seq - 1)                    # and re-drove nothing
+
+    def test_resolve_with_a_confirmed_stop_consumes_the_old_command_under_the_latch(self):
+        link, res = self.unconfirmed()
+        self.plc.stop_latched = True                                       # a stop of ours, as the server's Fire() would make
+        self.plc.stop_epoch = (self.plc.stop_epoch + 1) & 0xFFFF
+        self.plc.stop_cause = self.plc.C.CAUSE["STOP_REQ"]
+        self.plc.armed = False
+        link.link_step()                                                   # reads the latched status; the epoch advance moves the generation
+        drain(self.sc.outbox)
+        self.assertEqual(self.sc.handle_line("STOPACK fire=1 epoch=%d" % self.plc.stop_epoch), ("ok", []))
+        lines = self.verb(link, "RESOLVE id=2 seq=%d" % res.seq)
+        i = lines.index("UNRESOLVED seq=none")
+        self.assertEqual(lines[i + 1], "RES id=2 st=DONE outcome=consumed ack=REJECTED err=stop_latched")
+        self.assertIsNone(link._unresolved)
+        self.assertEqual(self.plc.ack_seq, res.seq)
+        self.assertEqual(self.plc.axes[8].emitted, 0)                      # the old move moved nothing
+
+    def test_a_seq_that_is_not_the_one_held_is_refused_seq_mismatch_and_nothing_is_stopped(self):
+        link, res = self.unconfirmed()
+        before = self.sc.generation.value
+        lines = self.verb(link, "RESOLVE id=3 seq=%d" % ((res.seq + 9) & 0xFFFF))
+        self.assertIn("RES id=3 st=REFUSED why=seq_mismatch", lines)
+        self.assertEqual(self.sc.generation.value, before)
+
+    def test_the_results_of_plc_links_resolve_stale_map_to_their_words(self):
+        link, res = self.unconfirmed()
+        R = self.plc_mod.CommandResult
+        cases = (
+            (None, "RES id=4 st=DONE outcome=nothing"),
+            (R(outcome="ACCEPTED", opcode=17, opcode_name="MOVE_REL", seq=5, error_name="OK"), "RES id=4 st=DONE outcome=consumed ack=ACCEPTED err=ok"),
+            (R(outcome="REJECTED", opcode=17, opcode_name="MOVE_REL", seq=5, error_name="STOP_LATCHED"),
+             "RES id=4 st=DONE outcome=consumed ack=REJECTED err=stop_latched"),
+            (R(outcome="REFUSED", opcode=17, opcode_name="MOVE_REL", seq=5, reason="the stop was not confirmed"), "RES id=4 st=REFUSED why=stop_not_confirmed"),
+            (R(outcome="UNCONFIRMED", opcode=17, opcode_name="MOVE_REL", seq=5), "RES id=4 st=REFUSED why=still_unresolved"),
+            (R(outcome="RESTARTED", opcode=17, opcode_name="MOVE_REL", seq=5), "RES id=4 st=REFUSED why=still_unresolved"),
+        )
+        for result, want in cases:
+            with self.subTest(want=want):
+                link.resolve_stale = lambda r=result: r
+                self.assertEqual(link._do_resolve(4, None, link._last), want)
+
+    def test_nothing_unresolved_is_nothing(self):
+        self.armed_plc()
+        link = self.up_link()
+        self.assertEqual(self.verb(link, "RESOLVE id=5")[:2], ["SUBMITTED id=5", "RES id=5 st=DONE outcome=nothing"])
+        self.assertEqual(self.verb(link, "RESOLVE id=6 seq=9")[:2], ["SUBMITTED id=6", "RES id=6 st=DONE outcome=nothing"])
 
 
 if __name__ == "__main__":

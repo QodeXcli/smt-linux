@@ -416,6 +416,10 @@ class Sidecar:
                 return self._on_rel(fields)
             if verb == "SUSPECT":
                 return self._on_suspect(fields)
+            if verb == "RESOLVE":
+                return self._on_resolve(fields)
+            if verb == "ACKRESTART":
+                return self._on_ackrestart(fields)
             if verb == "HELLO":
                 self.counts["extra_hello"] += 1
                 return "unhandled", []
@@ -562,9 +566,67 @@ class Sidecar:
                     self._malformed("SUSPECT")
                     return "malformed", []
                 mask |= 1 << int(part)
+        ident = None
+        if "id" in fields:
+            ident = _digits(fields.get("id"))
+            if ident is None:
+                self._malformed("SUSPECT")
+                return "malformed", []
         with self._lock:
             self.arbiter.note_suspect(mask)
+            effective = self.arbiter.suspect_mask()
+        if ident is None:
+            return "ok", []
+        # Step S11b: an id asks for an answer, and the answer carries the effective mask (the server's, OR-ed with the sidecar's own).
+        return "ok", ["SUBMITTED id=%d" % ident, "RES id=%d st=DONE suspect=%d" % (ident, effective)]
+
+    # ---- RESOLVE and ACKRESTART (section 2.3, step S11b): link-worker jobs, so the reader thread never waits for the PLC ---------------
+    def _on_resolve(self, fields):
+        """RESOLVE id=N [seq=S]. Queued on the link worker, which answers with exactly one terminal RES after SUBMITTED. A seq that is not
+        0..65535, or a key outside id and seq, is bad_req."""
+        ident = _digits(fields.get("id"))
+        if ident is None:
+            self._malformed("RESOLVE")
+            return "malformed", []
+        seq = None
+        if "seq" in fields:
+            seq = _digits(fields.get("seq"))
+            if seq is None or seq > 0xFFFF:
+                return self._refuse_verb(ident, "bad_req")
+        if any(key not in ("id", "seq") for key in fields):
+            return self._refuse_verb(ident, "bad_req")
+        return self._queue_verb(ident, "RESOLVE", {"seq": seq})
+
+    def _on_ackrestart(self, fields):
+        """ACKRESTART id=N boot=B by=operator. by=operator is literal: the ARM button never sends this verb (section 2.3), and a line that does
+        not say who confirmed is not one. The link worker compares B with the BOOT_COUNT of the status it has just read."""
+        ident = _digits(fields.get("id"))
+        if ident is None:
+            self._malformed("ACKRESTART")
+            return "malformed", []
+        boot = _digits(fields.get("boot"))
+        if (boot is None or boot > 0xFFFF or fields.get("by") != "operator"
+                or any(key not in ("id", "boot", "by") for key in fields)):
+            return self._refuse_verb(ident, "bad_req")
+        return self._queue_verb(ident, "ACKRESTART", {"boot": boot})
+
+    def _refuse_verb(self, ident, why):
+        self.counts["verb_refused"] += 1
+        return "ok", ["SUBMITTED id=%d" % ident, "RES id=%d st=REFUSED why=%s" % (ident, why)]
+
+    def _queue_verb(self, ident, kind, args):
+        self.counts["verb_" + kind.lower()] += 1
+        link = self.link
+        if link is None:
+            return self._refuse_verb(ident, "no_link")
+        self.emit_ordered("SUBMITTED id=%d" % ident)
+        link.queue_verb(ident, kind, args)
         return "ok", []
+
+    def token_held(self):
+        """True while the gantry token G is held (SET_COUNT on a Z axis is refused then, step S11b)."""
+        with self._lock:
+            return bool(self.arbiter.held)
 
     def _on_generation(self, value):
         """A generation bump (the nudge, HL1 STOPPED, an observed STOP_EPOCH, or a stop's own send_stop) revokes G and empties the ledger
@@ -774,8 +836,16 @@ Z_AXES = tuple(range(8))        # axis a = n-1: the Z lift of nozzle n
 R_AXES = tuple(range(8, 16))    # axis 8+(n-1): the R rotation of nozzle n
 R8_AXES = (4, 6, 12, 14)        # nozzles 5 and 7: their Z axes (R8) and, by decision 17 option A (pending), their R axes
 R8_MASK = sum(1 << a for a in R8_AXES)
-REQ_OPS = ("MOVE_ABS", "MOVE_REL", "VALVE_SET")
-S9_REFUSALS = ("r8", "busy", "abort_hold", "lease", "unresolved", "token", "link_down")   # link_down: a status read failed before the write
+# Step S11b (docs/HEAD-BACKEND.md section 2.3): ARM, CLEAR_FAULT and SET_COUNT join the REQ operations, with strict keys.
+REQ_OPS = ("MOVE_ABS", "MOVE_REL", "VALVE_SET", "ARM", "CLEAR_FAULT", "SET_COUNT")
+# The keys each of the three session operations may carry. A key outside the set, or a missing one, is bad_req.
+SESSION_REQ_KEYS = {
+    "ARM": ("id", "op", "want"),
+    "CLEAR_FAULT": ("id", "op", "want", "epoch"),
+    "SET_COUNT": ("id", "op", "want", "ax", "val"),
+}
+S9_REFUSALS = ("r8", "busy", "abort_hold", "lease", "unresolved", "token", "link_down",   # link_down: a status read failed before the write
+               "rehome_required", "already_armed", "host_silent", "not_reset")             # step S11b: the arm-sequence refusals
 INT32_MIN, INT32_MAX = -(1 << 31), (1 << 31) - 1
 UINT32_MAX = (1 << 32) - 1
 _REFUSAL_PREFIXES = (
@@ -854,6 +924,10 @@ class GantryArbiter:
         self.fit = 0xFF             # bit a: Z axis a is a fitted nozzle on this PLC (LEASE fit=); absent means all eight
         self.r8ok = False           # LEASE r8ok=; absent means no declaration, which refuses the grant for a parked axis
         self.suspect = 0            # bit a: the server has marked Z axis a suspect (SUSPECT)
+        # bit a: this sidecar has marked Z axis a suspect because a command it did not issue (a SEQ a previous sidecar left, decision 22,
+        # option A, pending) was consumed and may have moved it. SUSPECT replaces `suspect` and never touches this mask. Only an
+        # accepted SET_COUNT that names the axis clears it. A host belief, not a measurement (residual 10).
+        self.suspect_lost = 0
         self.items = {}             # ident -> ZItem
         self.counts = collections.Counter()
 
@@ -868,6 +942,20 @@ class GantryArbiter:
     def note_suspect(self, mask):
         self.suspect = int(mask) & 0xFF
         self.counts["suspect"] += 1
+
+    def note_suspect_lost(self, mask):
+        """Adds the Z axes of a lost command to the sidecar's own suspect mask (decision 22, option A, pending)."""
+        self.suspect_lost |= int(mask) & 0xFF
+        self.counts["suspect_lost"] += 1
+
+    def clear_suspect_lost(self, mask):
+        """An accepted SET_COUNT names these axes: the operator's declared zero ends the sidecar's own suspicion of them."""
+        self.suspect_lost &= ~int(mask) & 0xFF
+        self.counts["suspect_lost_cleared"] += 1
+
+    def suspect_mask(self):
+        """The effective mask the grant reads and the ST line reports: the server's, and the sidecar's own."""
+        return (self.suspect | self.suspect_lost) & 0xFF
 
     def note_status(self, now, snap, fault, done_seq):
         """The axis snapshot of a fresh status read. An ACKED Z item leaves the ledger here when every axis it moves reads DONE: the DONE
@@ -894,7 +982,7 @@ class GantryArbiter:
 
     def _homed(self, axis):
         """section 5.1: COUNT_VALID, COUNT = 0, not BUSY, no FAULT (checked by the caller), and not suspect."""
-        if (self.suspect >> axis) & 1:
+        if (self.suspect_mask() >> axis) & 1:
             return False
         s = self.snap.get(axis)
         if s is None:
@@ -1018,6 +1106,10 @@ class GantryArbiter:
         self.counts["stop_revoke"] += 1
 
 
+# The opcodes whose MB_AXIS_MASK names axes (INTERFACE.md 4.5). Another opcode ignores the mask, so a lost one marks nothing suspect on its account.
+_SESSION_AXIS_OPS = ("MOVE_ABS", "MOVE_REL", "SET_COUNT")
+
+
 def _is_z_move(op, axes):
     """True for a MOVE that carries a Z axis. A VALVE_SET never does."""
     if op not in ("MOVE_ABS", "MOVE_REL") or not axes:
@@ -1056,6 +1148,8 @@ def parse_req(fields):
         raise ReqError("bad_op")
     if fields.get("want", "none") not in ("Z", "none"):
         raise ReqError("bad_req")
+    if op in SESSION_REQ_KEYS:
+        return _parse_session_req(op, fields)
     if op == "VALVE_SET":
         mask = _split_ints(fields.get("mask"), 0, 0xFFFF)
         value = _split_ints(fields.get("value"), 0, 0xFFFF)
@@ -1071,6 +1165,26 @@ def parse_req(fields):
     if not len(axes) == len(targets) == len(speeds) == len(accels) or len(set(axes)) != len(axes):
         raise ReqError("bad_req")
     return op, {a: (t, s, c) for a, t, s, c in zip(axes, targets, speeds, accels)}, (0, 0, 0, 0)
+
+
+def _parse_session_req(op, fields):
+    """ARM, CLEAR_FAULT and SET_COUNT (step S11b). ARM carries nothing. CLEAR_FAULT carries the STOP_EPOCH the host read, 0..65535.
+    SET_COUNT carries distinct axes 0..15 and val=0: the host declares only a top, so the count is always zero and the mailbox is never
+    asked for another. A key outside the operation's own set is bad_req, as is want=Z (none of the three is a Z move).
+    Returns (op, axes, args) as parse_req does: axes is {axis: (0, 0, 0)} for SET_COUNT and None otherwise."""
+    if any(key not in SESSION_REQ_KEYS[op] for key in fields) or fields.get("want", "none") != "none":
+        raise ReqError("bad_req")
+    if op == "ARM":
+        return op, None, (0, 0, 0, 0)
+    if op == "CLEAR_FAULT":
+        epoch = _split_ints(fields.get("epoch"), 0, 0xFFFF)
+        if len(epoch) != 1:
+            raise ReqError("bad_req")
+        return op, None, (epoch[0], 0, 0, 0)
+    axes = _split_ints(fields.get("ax"), 0, 15)
+    if fields.get("val") != "0" or len(set(axes)) != len(axes):
+        raise ReqError("bad_req")
+    return op, {a: (0, 0, 0) for a in axes}, (0, 0, 0, 0)
 
 
 def _slug(text):
@@ -1173,7 +1287,13 @@ def head_link_class(plc_module):
             self._unresolved_key = None
             self._unresolved_mark = None
             self._restart_classified = False  # the first link-up of this process has been classified (section 2.3, step S9b)
-            self._lost_seq = None           # (seq, op name) of a SEQ this process found written and not consumed: refused for the life of the process
+            self._lost_seq = None           # (seq, op name) of a SEQ this process found written and not consumed: refused until a RESOLVE clears it
+            # Decision 22, option A (pending, docs/HEAD-BACKEND.md section 12.22): the lost SEQ's axis mask (MB_AXIS_MASK, read with its opcode),
+            # and, once the PLC has consumed it, what the PLC said about it. None until then.
+            self._lost_axes = 0
+            self._lost_state = None         # None, or {"ack": ACK_STATUS name, "err": LAST_ERROR name} once ACK_SEQ has reached the lost SEQ
+            self._verb_jobs = collections.deque()      # RESOLVE and ACKRESTART, run by the link worker (step S11b)
+            self._verb_lock = threading.Lock()
             self._axis_cache = {}           # AXSTAT per axis from the last pass (section 2.3 ST masks, step S9)
             self._cfg_jobs = collections.deque()
             self._cfg_lock = threading.Lock()
@@ -1326,6 +1446,12 @@ def head_link_class(plc_module):
             elif seq == plc_module.seq_next(st.ack_seq):
                 op_name = C.OP_name.get(op_code, str(op_code))
                 self._lost_seq = (seq, op_name)
+                if op_name in _SESSION_AXIS_OPS:
+                    self._lost_axes = int(words[1]) & 0xFFFF
+                elif op_code in C.OP_name:
+                    self._lost_axes = 0                 # a known opcode that takes no axes: nothing is suspect on its account
+                else:
+                    self._lost_axes = 0xFFFF            # an opcode this contract does not name: it may have moved anything
                 sc.emit_ordered("UNRESOLVED seq=%d op=%s id=none" % (seq, _value(op_name)))
                 sc.emit_ordered("RESTART boot=%d lost=%d lost_outcome=written_not_consumed" % (st.boot_count, seq))
             self._restart_classified = True
@@ -1342,6 +1468,7 @@ def head_link_class(plc_module):
                 except Exception:
                     pass
             self._refuse_cfg_jobs("write_failed")
+            self._refuse_verb_jobs("link_down")
             self._announce(state)
             self.sidecar.counts["link_down"] += 1
             log.warning("head PLC link %s: %s", state, why)
@@ -1369,6 +1496,17 @@ def head_link_class(plc_module):
             if self.restart_count != self._restart_seen:
                 self._restart_seen = self.restart_count
                 sc.emit_ordered("RESTART boot=%d" % st.boot_count)
+                self._void_lost_seq("the PLC restarted")
+            self._emit_unresolved_change()
+            self._note_lost_consumed(st)
+            sc.emit_st(self._st_line(st))
+            self._run_cfg_jobs()
+            self._run_verb_jobs(st)
+
+        def _emit_unresolved_change(self):
+            """UNRESOLVED, written when plc_link's unresolved command appears or clears (section 2.3). Called after each status and after
+            a RESOLVE, so that the line a RESOLVE caused comes before the RES that answers it."""
+            sc = self.sidecar
             inf = self._unresolved
             key = None if inf is None else (inf.seq, inf.name)
             if key != self._unresolved_key:
@@ -1379,8 +1517,43 @@ def head_link_class(plc_module):
                 else:
                     self._unresolved_mark = sc.stopack_count
                     sc.emit_ordered("UNRESOLVED seq=%d op=%s id=none" % (key[0], _value(key[1])))
-            sc.emit_st(self._st_line(st))
-            self._run_cfg_jobs()
+
+        # ---- the SEQ a previous sidecar left written and not consumed (decision 22, option A, pending; section 11.1, step S11b)
+        def _void_lost_seq(self, why):
+            """A PLC restart re-initialises the mailbox, so the SEQ the previous sidecar left is gone, as plc_link already says of its own
+            unresolved command. The sidecar says so and stops refusing on its account. The restart itself is refused separately: REHOME_REQUIRED."""
+            if self._lost_seq is None:
+                return
+            log.warning("lost SEQ %d (%s) voided: %s", self._lost_seq[0], self._lost_seq[1], why)
+            self._lost_seq = None
+            self._lost_state = None
+            self._lost_axes = 0
+            self.sidecar.counts["lost_seq_voided"] += 1
+            self.sidecar.emit_ordered("UNRESOLVED seq=none")
+
+        def _note_lost_consumed(self, st):
+            """The PLC's own ACK_SEQ has reached the lost SEQ: it was consumed, outside any stop of ours, and it may have run. The sidecar reads
+            ACK_STATUS and LAST_ERROR from a second read (H6: a block read may be torn), reports the SEQ consumed with an unknown outcome, and
+            re-adopts next_seq = next(ACK_SEQ) under the link lock, so that no later command can carry the lost SEQ (the PLC ignores a SEQ that
+            equals ACK_SEQ as a retransmission, without running it). It does NOT clear the SEQ: that waits for a RESOLVE that names it."""
+            lost = self._lost_seq
+            if lost is None or self._lost_state is not None or st.ack_seq != lost[0]:
+                return
+            try:
+                with self._lock:
+                    st2 = self._read_status_locked()
+            except plc_module.TransportError as exc:
+                log.warning("the confirm read of the lost SEQ failed: %s", exc)     # the next pass reads again
+                return
+            if st2.ack_seq != lost[0]:
+                return
+            names = {code: name for name, code in self.C.ACKST.items()}
+            self._lost_state = {"ack": _value(names.get(st2.ack_status, "?")), "err": _value(st2.last_error_name)}
+            with self._lock:
+                self._next_seq = plc_module.seq_next(st2.ack_seq)
+            self.sidecar.counts["lost_seq_consumed"] += 1
+            self.sidecar.emit_ordered("UNRESOLVED seq=%d op=%s id=none state=consumed outcome=unknown ack=%s axes=%d" % (
+                lost[0], _value(lost[1]), self._lost_state["ack"], self._lost_axes))
 
         def _st_line(self, st):
             """The ST line the server reads (headplc.ps1, Set-HeadPlcLinkLine). age_ms is 0: the read is this pass's."""
@@ -1400,12 +1573,14 @@ def head_link_class(plc_module):
             cv = sum(1 << a for a, s in cache.items() if s.count_valid)
             z = ":".join(str(cache[a].count) if a in cache else "0" for a in Z_AXES)
             r = ":".join(str(cache[a].count) if a in cache else "0" for a in R_AXES)
+            with self.sidecar._lock:
+                suspect = self.sidecar.arbiter.suspect_mask()
             return ("ST age_ms=0 epoch=%d boot=%d fault=%d fcode=%d state=%s cause=%s link=up contract=ok ack_seq=%d "
-                    "hb_age=%d wdog=%d busy=%d valve_cmd=%d valve_state=%d valve_policy=%d done_seq=%d done=%d aborted=%d cv=%d z=%s r=%s" % (
+                    "hb_age=%d wdog=%d busy=%d valve_cmd=%d valve_state=%d valve_policy=%d done_seq=%d done=%d aborted=%d cv=%d z=%s r=%s suspect=%d" % (
                         st.stop_epoch, st.boot_count, 1 if st.fault else 0, st.fault_code, state,
                         _value(st.stop_cause_name), st.ack_seq, st.host_hb_age_ms, 1 if st.wdog_tripped else 0,
                         st.busy_mask, st.valve_cmd, st.valve_state, st.active_valve_policy,
-                        st.done_seq, done, aborted, cv, z, r))
+                        st.done_seq, done, aborted, cv, z, r, suspect))
 
         # ---- CFG (section 2.3, step S8b)
         def queue_cfg(self, ident, cfg):
@@ -1442,6 +1617,97 @@ def head_link_class(plc_module):
                 else:
                     self.sidecar.emit_ordered("RES id=%d st=REFUSED why=write_failed" % ident)
 
+        # ---- RESOLVE and ACKRESTART (section 2.3, step S11b): jobs of the link worker, each answered by one terminal RES
+        def queue_verb(self, ident, kind, args):
+            """A parsed RESOLVE or ACKRESTART. With the link down it is refused now. Otherwise it waits for the link worker, which runs it with the
+            status it has just read. The job remembers the stop generation it was queued under: a stop that moves it drops the job."""
+            if self.hl_state != "up":
+                self.sidecar.emit_ordered("RES id=%d st=REFUSED why=link_down" % ident)
+                return False
+            with self._verb_lock:
+                self._verb_jobs.append((ident, kind, args, self.sidecar.generation.value))
+            return True
+
+        def _refuse_verb_jobs(self, why):
+            with self._verb_lock:
+                jobs = list(self._verb_jobs)
+                self._verb_jobs.clear()
+            for ident, _kind, _args, _gen in jobs:
+                self.sidecar.emit_ordered("RES id=%d st=REFUSED why=%s" % (ident, why))
+
+        def _run_verb_jobs(self, st):
+            with self._verb_lock:
+                jobs = list(self._verb_jobs)
+                self._verb_jobs.clear()
+            for ident, kind, args, gen in jobs:
+                sc = self.sidecar
+                if gen != sc.generation.value:
+                    sc.emit_ordered("RES id=%d st=DROPPED why=stop" % ident)
+                    continue
+                try:
+                    if kind == "RESOLVE":
+                        line = self._do_resolve(ident, args["seq"], st)
+                    else:
+                        line = self._do_ackrestart(ident, args["boot"], st)
+                except Exception:                      # a failed job is refused by name and the worker goes on
+                    log.exception("%s %d failed", kind, ident)
+                    line = "RES id=%d st=REFUSED why=verb_failed" % ident
+                sc.emit_ordered(line)
+
+        def _do_resolve(self, ident, seq, st):
+            """RESOLVE (section 2.3, 4.2 step 5; decision 22, option A, pending). A fresh lease first: RESOLVE can write the mailbox. Then:
+            a SEQ a previous sidecar left is waited for (`not_consumed`) and, once the PLC has consumed it, cleared by a RESOLVE that names it,
+            with next_seq = next(ACK_SEQ) and the Z axes of its mask marked suspect; an in-process unconfirmed command goes through plc_link's
+            resolve_stale(), which stops first; nothing unresolved is `nothing`. Returns the terminal RES line. Not a safety function: it tells
+            nobody what the command did."""
+            sc = self.sidecar
+            if not sc.lease_is_fresh():
+                return "RES id=%d st=REFUSED why=lease" % ident
+            lost = self._lost_seq
+            if lost is not None:
+                if seq is not None and seq != lost[0]:
+                    return "RES id=%d st=REFUSED why=seq_mismatch" % ident
+                state = self._lost_state
+                if state is None:
+                    return "RES id=%d st=REFUSED why=not_consumed" % ident
+                with self._lock:
+                    self._next_seq = plc_module.seq_next(st.ack_seq)
+                with sc._lock:
+                    sc.arbiter.note_suspect_lost(self._lost_axes & 0xFF)
+                self._lost_seq = None
+                self._lost_state = None
+                self._lost_axes = 0
+                sc.counts["lost_seq_resolved"] += 1
+                sc.emit_ordered("UNRESOLVED seq=none")
+                return "RES id=%d st=DONE outcome=lost_consumed ack=%s err=%s" % (ident, state["ack"], state["err"])
+            inf = self._unresolved
+            if inf is None:
+                return "RES id=%d st=DONE outcome=nothing" % ident
+            if seq is not None and seq != inf.seq:
+                return "RES id=%d st=REFUSED why=seq_mismatch" % ident
+            res = self.resolve_stale()               # stops first (send_stop), then re-drives the old SEQ into the latched PLC
+            self._emit_unresolved_change()
+            if res is None:
+                return "RES id=%d st=DONE outcome=nothing" % ident
+            if res.outcome == "REFUSED":
+                return "RES id=%d st=REFUSED why=stop_not_confirmed" % ident
+            if res.outcome in ("ACCEPTED", "REJECTED"):
+                return "RES id=%d st=DONE outcome=consumed ack=%s err=%s" % (ident, res.outcome, _value(_slug(res.error_name)))
+            return "RES id=%d st=REFUSED why=still_unresolved" % ident
+
+        def _do_ackrestart(self, ident, boot, st):
+            """ACKRESTART (section 2.3): plc_link's acknowledge_restart(), only with a fresh lease and only when `boot` is the BOOT_COUNT of the
+            status the worker has just read. With no restart pending it changes nothing and says so."""
+            if not self.sidecar.lease_is_fresh():
+                return "RES id=%d st=REFUSED why=lease" % ident
+            if boot != st.boot_count:
+                return "RES id=%d st=REFUSED why=boot_mismatch" % ident
+            if not self.rehome_required:
+                return "RES id=%d st=DONE outcome=nothing boot=%d" % (ident, boot)
+            self.acknowledge_restart()
+            self.sidecar.counts["restart_acknowledged"] += 1
+            return "RES id=%d st=DONE outcome=acknowledged boot=%d" % (ident, boot)
+
         # ---- REQ (section 2.3, section 3.4, step S9)
         def submit_req(self, ident, op, axes, args):
             """Queues one parsed REQ. The caller has written SUBMITTED. QUEUED is written before the settle callback is attached,
@@ -1461,14 +1727,22 @@ def head_link_class(plc_module):
             ticket = self.queue.submit(op, axes, args, label="REQ %d" % ident)
             if ticket.state == "NOT_QUEUED":                  # the queue settled it at once, so the future already holds the result
                 res = ticket.future.result()
-                with sc._lock:
-                    sc.arbiter.settle(ident, res.outcome, getattr(res, "seq", None))
+                self._settle_req(ident, op, axes, res)
                 sc.emit_ordered(res_line(ident, res))
                 return
             sc.emit_ordered("RES id=%d st=QUEUED" % ident)
-            ticket.future.add_done_callback(lambda fut: self._on_req_settled(ident, fut))
+            ticket.future.add_done_callback(lambda fut: self._on_req_settled(ident, fut, op, axes))
 
-        def _on_req_settled(self, ident, fut):
+        def _settle_req(self, ident, op, axes, res):
+            """The arbiter's view of a settled request, and the one rule that a request can end: an ACCEPTED SET_COUNT is the operator's declared
+            zero on those axes, so the sidecar's own suspicion of them ends (decision 22, option A, pending)."""
+            sc = self.sidecar
+            with sc._lock:
+                sc.arbiter.settle(ident, res.outcome, getattr(res, "seq", None))
+                if op == "SET_COUNT" and res.outcome == "ACCEPTED":
+                    sc.arbiter.clear_suspect_lost(_axis_bits(axes) & 0xFF)
+
+        def _on_req_settled(self, ident, fut, op=None, axes=None):
             sc = self.sidecar
             try:
                 res = fut.result()
@@ -1478,8 +1752,7 @@ def head_link_class(plc_module):
                     sc.arbiter.settle(ident, "EXCEPTION")     # may have run: it stays in flight until a stop (section 5.3)
                 sc.emit_ordered("RES id=%d st=LOST why=exception outcome=unknown" % ident)
                 return
-            with sc._lock:
-                sc.arbiter.settle(ident, res.outcome, getattr(res, "seq", None))
+            self._settle_req(ident, op, axes, res)
             sc.emit_ordered(res_line(ident, res))
 
         def _norm_axes(self, axes):
@@ -1530,6 +1803,57 @@ def head_link_class(plc_module):
                     if not isinstance(axes, ZAxes):
                         return "token: a Z move without a ledger entry is not sent"
                     return sc.dispatch_z(axes)
+            if name in ("ARM", "CLEAR_FAULT"):
+                return self._session_refusal(name, args, now)
+            if name == "SET_COUNT":
+                return self._set_count_refusal(bits, now)
+            return ""
+
+        def _fresh_status_refusal(self):
+            """A fresh STATUS read before the write (under the link's lock). '' when it was read, else the link_down refusal."""
+            try:
+                self._read_status_locked()
+            except plc_module.TransportError as exc:
+                return "link_down: the status read failed before the write (%s)" % exc
+            return ""
+
+        def _session_refusal(self, name, args, now):
+            """ARM and CLEAR_FAULT (step S11b), judged under the link's lock, before the first byte. Each check refuses more than the PLC does,
+            and the PLC's own refusals still pass through. Host software, not a safety function."""
+            sc = self.sidecar
+            if not sc.lease_is_fresh(now):
+                return "lease: the lease is stale, so no %s is written" % name
+            if self._restart_pending:
+                return "rehome_required: a PLC restart has not been acknowledged, so no %s is written (ACKRESTART first, section 4.2)" % name
+            why = self._fresh_status_refusal()
+            if why:
+                return why
+            st = self._last
+            if st.host_hb_age_ms > st.active_wdog_ms:
+                return "host_silent: HOST_HB_AGE_MS %d is over the window of %d ms, which the PLC refuses %s for" % (
+                    st.host_hb_age_ms, st.active_wdog_ms, name)
+            if name == "ARM" and st.armed:
+                return "already_armed: the PLC reads ARMED"
+            if name == "CLEAR_FAULT" and args[0] != st.stop_epoch:
+                return "not_reset: epoch %d is not the STOP_EPOCH %d the PLC reads now" % (args[0], st.stop_epoch)
+            return ""
+
+        def _set_count_refusal(self, bits, now):
+            """SET_COUNT (step S11b). R8 is refused above. Here: a fresh lease, no overlap with a busy axis, no axis ABORTED inside the abort hold
+            (its run-on may still be moving it, so a declared count would not be true), and no Z axis while the gantry token is held."""
+            sc = self.sidecar
+            if not sc.lease_is_fresh(now):
+                return "lease: the lease is stale, so no count is declared"
+            why = self._fresh_status_refusal()
+            if why:
+                return why
+            st = self._last
+            if st is not None and bits & st.busy_mask:
+                return "busy: AXIS_BUSY_MASK 0x%04x overlaps the axes 0x%04x" % (st.busy_mask, bits)
+            if sc.abort_hold_active(now) and bits & _aborted_mask(self._axis_cache):
+                return "abort_hold: an axis is ABORTED inside the hold after a STOP_EPOCH advance"
+            if bits & 0xFF and sc.token_held():
+                return "token: the gantry token is held, so no Z count is declared"
             return ""
 
         # ---- the beat (section 7.1)

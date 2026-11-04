@@ -1484,6 +1484,9 @@ function New-HeadPlcValveOp([int]$nozzle, [bool]$on) {
 # the same things again at dispatch, so this check is the first line, not the only one.
 #   move:  @{ op = 'MOVE_ABS' | 'MOVE_REL'; axes = @(); targets = @(); speeds = @(); accels = @(); deltas = @() }
 #   valve: @{ op = 'VALVE_SET'; mask; value }
+# Step S11b adds the three session operations (docs/HEAD-BACKEND.md section 4.2): @{ op = 'ARM' }, @{ op = 'CLEAR_FAULT'; epoch } (0 to 65535, the
+# STOP_EPOCH the host read) and @{ op = 'SET_COUNT'; axes = @() } (distinct axes 0 to 15; the line always carries val=0, because the host declares
+# a top and never another count). None is a move, so none carries want, and the sidecar refuses a body that does. No route calls them yet.
 # Returns @{ ok; code; why; body; axes; targets; masked }.
 function ConvertTo-HeadPlcRequest($op) {
     if ($null -eq $op) { return (New-HeadPlcRefusal 'head_plc_bad_op' 'no operation') }
@@ -1496,6 +1499,41 @@ function ConvertTo-HeadPlcRequest($op) {
         if (($value -band $mask) -ne $value) { return (New-HeadPlcRefusal 'head_plc_valve_mask' 'a value bit lies outside its mask') }
         $body = 'op=VALVE_SET mask=' + (ConvertTo-HeadPlcText $mask) + ' value=' + (ConvertTo-HeadPlcText $value)
         return @{ ok = $true; code = ''; why = ''; body = $body; axes = @(); targets = @(); masked = @() }
+    }
+    # Step S11b: ARM, CLEAR_FAULT and SET_COUNT (docs/SAFETY-RESIDUALS.md, step S11b). WARNING: a host check, not a safety function. The sidecar
+    # checks the same things again at dispatch. The standing residuals hold: the E-stop is single-channel and needs a person; there is no external
+    # device monitoring and no guard interlock; a Z height under the head PLC is a belief, not a measurement (residual 9).
+    if ($name -ceq 'ARM') {
+        return @{ ok = $true; code = ''; why = ''; body = 'op=ARM'; axes = @(); targets = @(); masked = @() }
+    }
+    if ($name -ceq 'CLEAR_FAULT') {
+        $epochText = [string]$op.epoch
+        if (-not [regex]::IsMatch($epochText, '^[0-9]{1,5}$')) { return (New-HeadPlcRefusal 'head_plc_bad_op' 'CLEAR_FAULT needs the STOP_EPOCH, a whole number from 0 to 65535') }
+        if ([long]$epochText -gt 65535) { return (New-HeadPlcRefusal 'head_plc_bad_op' 'CLEAR_FAULT needs the STOP_EPOCH, a whole number from 0 to 65535') }
+        return @{ ok = $true; code = ''; why = ''; body = ('op=CLEAR_FAULT epoch=' + (ConvertTo-HeadPlcText ([long]$epochText))); axes = @(); targets = @(); masked = @() }
+    }
+    if ($name -ceq 'SET_COUNT') {
+        $scAxes = @()
+        if ($null -ne $op.axes) { $scAxes = @($op.axes) }
+        if ($scAxes.Count -lt 1) { return (New-HeadPlcRefusal 'head_plc_bad_op' 'SET_COUNT names no axis') }
+        $scParked = [long](Get-HeadPlcParkedAxisMask)
+        $scKept = @()
+        $scMasked = @()
+        $scSeen = @{}
+        foreach ($scRaw in $scAxes) {
+            $scText = [string]$scRaw
+            if (-not [regex]::IsMatch($scText, '^[0-9]{1,2}$')) { return (New-HeadPlcRefusal 'head_plc_bad_axis' 'a SET_COUNT axis is not a whole number from 0 to 15') }
+            $sa = [long]$scText
+            if ($sa -gt 15) { return (New-HeadPlcRefusal 'head_plc_bad_axis' ('axis ' + (ConvertTo-HeadPlcText $sa) + ' is outside 0..15')) }
+            if ($scSeen.ContainsKey([string]$sa)) { return (New-HeadPlcRefusal 'head_plc_bad_op' ('SET_COUNT names axis ' + (ConvertTo-HeadPlcText $sa) + ' twice')) }
+            $scSeen[[string]$sa] = $true
+            if ((($scParked -shr [int]$sa) -band 1) -eq 1) { $scMasked += $sa; continue }
+            $scKept += $sa
+        }
+        if ($scKept.Count -eq 0) { return (New-HeadPlcRefusal 'nozzle_r8_parked' 'every axis asked for is parked (nozzles 5 and 7)') }
+        $scList = @()
+        foreach ($sa in $scKept) { $scList += (ConvertTo-HeadPlcText $sa) }
+        return @{ ok = $true; code = ''; why = ''; body = ('op=SET_COUNT ax=' + ($scList -join ':') + ' val=0'); axes = $scKept; targets = @(); masked = $scMasked }
     }
     if (($name -cne 'MOVE_ABS') -and ($name -cne 'MOVE_REL')) { return (New-HeadPlcRefusal 'head_plc_bad_op' ('no PLC op named ' + $name)) }
     $axes = @($op.axes)
@@ -1657,6 +1695,15 @@ function Submit-HeadPlcOp($op = $null) {
                 $t.op = 'VALVE_SET'
                 $t.value = [long]$op.value
                 $t.mask = [long]$op.mask
+            } elseif (@('ARM', 'CLEAR_FAULT', 'SET_COUNT') -ccontains [string]$op.op) {
+                # Step S11b: a session command is a ticket of kind cmd. It has no DONE rule of its own: the sidecar writes ACKED when the PLC consumed
+                # the SEQ and accepted it, and Set-HeadPlcLinkLine moves the ticket to DONE then. The effect (ARMED, the latch cleared, COUNT_VALID)
+                # is read from ST by the caller, and this ticket does not say it happened. Its axes are kept for a SET_COUNT, and no move or belief
+                # scan reads them (each scan filters on kind move).
+                $t.kind = 'cmd'
+                $t.op = [string]$op.op
+                $t.axes = @($conv.axes)
+                if ([string]$op.op -ceq 'CLEAR_FAULT') { $t.epoch = [long][string]$op.epoch }
             } else {
                 $t.kind = 'move'
                 $t.axes = @($conv.axes)
@@ -2671,6 +2718,22 @@ function New-HeadPlcTicketRow([long]$id, $ticket, [string]$state, [string]$why, 
     if ($state -ceq 'DONE') {
         $detail = 'DONE_SEQ reached the SEQ, the axis DONE bit is set and ABORTED is clear'
         if ($why -ceq 'sidecar') { $detail = 'the sidecar reported DONE, and the host did not check the DONE rule of section 2.4 for it' }
+        # Step S11b: 'acked' is a session command (ARM, CLEAR_FAULT, SET_COUNT) that the sidecar reported ACKED. 'verb' is the terminal answer of
+        # RESOLVE, ACKRESTART or SUSPECT, and its row names the words the answer carried. Neither row says what the machine did.
+        if ($why -ceq 'acked') { $detail = 'the sidecar reported ACKED (the PLC consumed the SEQ and accepted the command), and the host did not read its effect from ST for this row' }
+        if ($why -ceq 'verb') {
+            $words = @()
+            $vd = $ticket.detail
+            if ($null -ne $vd) {
+                foreach ($vk in @('outcome', 'ack', 'err', 'boot', 'suspect')) {
+                    $vv = [string]$vd[$vk]
+                    if ($vv -cne '') { $words += ($vk + '=' + $vv) }
+                }
+            }
+            $detail = 'the sidecar answered the verb'
+            if ($words.Count -gt 0) { $detail = $detail + ' (' + ($words -join ' ') + ')' }
+            $detail = $detail + ', and the host did not check what the PLC did'
+        }
         return @{ ticket = $id; op = $op; seq = $seq; state = 'DONE'; why = ''; outcome = ('done: ' + $detail); result = '' }
     }
     if ($state -ceq 'REFUSED') {
@@ -2759,6 +2822,117 @@ function Submit-HeadPlcLine([string]$body, [string]$op = '') {
     return @{ ok = $false; ticket = $id; state = 'REFUSED'; why = $r }
 }
 
+# ---- Step S11b (docs/HEAD-BACKEND.md sections 2.3 and 4.2; docs/SAFETY-RESIDUALS.md, step S11b): the verbs of the arm sequence ----
+# RESOLVE, ACKRESTART and SUSPECT, as pure line builders and one non-blocking sender. Nothing calls Submit-HeadPlcVerb yet: the arm sequence
+# (Invoke-HeadPlcArm) and the Reset dialog are steps S11c to S11e, and no route sends any of these lines. The sidecar answers each verb with
+# SUBMITTED and then exactly one terminal RES, whose words (outcome, ack, err, boot, suspect) Set-HeadPlcLinkLine keeps on the ticket as detail.
+# WARNING: not a safety function. A verb line is a request to the sidecar, and its answer is what the sidecar says it did. The standing residuals
+# of docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers;
+# there is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2)
+# is undetected; residual 8 (a stop accepted by two of three controllers) is open. A RESOLVE of a command the PLC consumed does not say what that
+# command did. Decision 22 (the written-not-consumed SEQ) is pending: the sidecar's answer is the conservative option A.
+# The builders return $null for an argument the sidecar would refuse (an id below 1, a number out of range), so no builder turns a bad value
+# into a looser line. Windows PowerShell 5.1 and pwsh 7 both run this.
+
+# RESOLVE id=N [seq=S] (section 2.3). seq is the SEQ the caller means to clear, 0 to 65535, or -1 for none. The sidecar refuses a seq that is not the one
+# it holds (seq_mismatch), so naming it is the safe form when the caller knows it.
+function Get-HeadPlcResolveLine([long]$id, [long]$seq = -1) {
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    if ($id -lt 1) { return $null }
+    if (($seq -lt -1) -or ($seq -gt 65535)) { return $null }
+    $line = 'RESOLVE id=' + $id.ToString($inv)
+    if ($seq -ge 0) { $line = $line + ' seq=' + $seq.ToString($inv) }
+    return $line
+}
+
+# ACKRESTART id=N boot=B by=operator (section 2.3). B is the BOOT_COUNT the operator was shown, 0 to 65535. by=operator is literal: the sidecar
+# refuses a line that does not say it, and the ARM button never sends this verb.
+function Get-HeadPlcAckRestartLine([long]$id, [long]$boot) {
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    if ($id -lt 1) { return $null }
+    if (($boot -lt 0) -or ($boot -gt 65535)) { return $null }
+    return ('ACKRESTART id=' + $id.ToString($inv) + ' boot=' + $boot.ToString($inv) + ' by=operator')
+}
+
+# SUSPECT axes=a:b:... [id=N] (section 4.5). mask is the Z axes the server does not believe in, bit a for axis a, 0 to 255; 0 is axes=none, which
+# clears the server's mask. id is -1 for a line the sidecar does not answer, or 1 and above for one it answers with RES id=N st=DONE suspect=<mask>.
+function Get-HeadPlcSuspectLine([long]$mask, [long]$id = -1) {
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    if (($mask -lt 0) -or ($mask -gt 255)) { return $null }
+    if (($id -ne -1) -and ($id -lt 1)) { return $null }
+    $list = @()
+    for ($a = 0; $a -le 7; $a++) {
+        if ((($mask -shr $a) -band 1) -eq 1) { $list += [string]$a }
+    }
+    $axes = 'none'
+    if ($list.Count -gt 0) { $axes = ($list -join ':') }
+    $line = 'SUSPECT axes=' + $axes
+    if ($id -ge 1) { $line = $line + ' id=' + $id.ToString($inv) }
+    return $line
+}
+
+# The line of one verb for a ticket id: @{ verb = 'RESOLVE'; seq = <-1 or 0..65535> } | @{ verb = 'ACKRESTART'; boot } | @{ verb = 'SUSPECT'; mask }.
+# $null for any other verb or a bad argument.
+function Get-HeadPlcVerbLine($verb, [long]$id) {
+    if ($null -eq $verb) { return $null }
+    $name = [string]$verb.verb
+    if ($name -ceq 'RESOLVE') {
+        $seq = [long]-1
+        if ($null -ne $verb.seq) {
+            if (-not [regex]::IsMatch([string]$verb.seq, '^-?[0-9]{1,6}$')) { return $null }
+            $seq = [long][string]$verb.seq
+        }
+        return (Get-HeadPlcResolveLine $id $seq)
+    }
+    if ($name -ceq 'ACKRESTART') {
+        if (-not [regex]::IsMatch([string]$verb.boot, '^[0-9]{1,6}$')) { return $null }
+        return (Get-HeadPlcAckRestartLine $id ([long][string]$verb.boot))
+    }
+    if ($name -ceq 'SUSPECT') {
+        if (-not [regex]::IsMatch([string]$verb.mask, '^[0-9]{1,6}$')) { return $null }
+        return (Get-HeadPlcSuspectLine ([long][string]$verb.mask) $id)
+    }
+    return $null
+}
+
+# Sends one verb on the HL1 socket and returns at once, with the ticket in state SUBMITTED and of kind verb (non-blocking, as Submit-HeadPlcLine).
+# Under plc-sim and plc-bench only: under any other backend nothing is written. A refusal before the write (the backend, no link, a bad argument)
+# writes nothing and takes no id, except no socket, which records a REFUSED ticket as Submit-HeadPlcLine does. A send that is not 'sent' is HL1 loss: the
+# ticket is REFUSED with that result, the link is marked lost, and its REFUSED row is queued. Returns @{ ok; code; why; ticket; state }.
+function Submit-HeadPlcVerb($verb = $null) {
+    $b = [string]$script:headBackend
+    if (($b -cne 'plc-sim') -and ($b -cne 'plc-bench')) {
+        return @{ ok = $false; code = 'head_backend_refused'; why = ('head PLC is not wired under ' + $b + ' (plc-sim and plc-bench only)'); ticket = [long]0; state = '' }
+    }
+    $hl = $script:headLink
+    if ($null -eq $hl) { return @{ ok = $false; code = 'head_plc_link_down'; why = 'no_link'; ticket = [long]0; state = 'REFUSED' } }
+    if ($null -eq (Get-HeadPlcVerbLine $verb ([long]1))) {
+        return @{ ok = $false; code = 'head_plc_bad_op'; why = 'the verb or one of its arguments is not one the sidecar takes'; ticket = [long]0; state = 'REFUSED' }
+    }
+    $name = [string]$verb.verb
+    $hl.nextId = [long]$hl.nextId + 1
+    $id = [long]$hl.nextId
+    $line = Get-HeadPlcVerbLine $verb $id
+    if ($null -eq $hl.sock) {
+        $hl.tickets[[string]$id] = (New-HeadPlcTicket $id 'REFUSED' 'no_link' $name)
+        $hl.tickets[[string]$id].kind = 'verb'
+        return @{ ok = $false; code = 'head_plc_link_down'; why = 'no_link'; ticket = $id; state = 'REFUSED' }
+    }
+    $r = Send-HeadLinkLine $hl.sock $line
+    if ($r -ceq 'sent') {
+        $tk = (New-HeadPlcTicket $id 'SUBMITTED' '' $name)
+        $tk.kind = 'verb'
+        $hl.tickets[[string]$id] = $tk
+        return @{ ok = $true; code = 'submitted'; why = ''; ticket = $id; state = 'SUBMITTED' }
+    }
+    $tkW = (New-HeadPlcTicket $id 'REFUSED' $r $name)
+    $tkW.kind = 'verb'
+    $hl.tickets[[string]$id] = $tkW
+    [void](Add-HeadPlcTicketRow $hl $id $tkW 'REFUSED' $r)
+    $hl.lost = $true
+    return @{ ok = $false; code = 'head_plc_refused'; why = [string]$r; ticket = $id; state = 'REFUSED' }
+}
+
 # Reads what the sidecar has sent, without waiting (section 2.4). While the socket has bytes waiting, one Receive, and never a read when none
 # are waiting. The bytes join the link's buffer, and each whole line comes back in order, empty lines skipped. A read that gives no bytes is the
 # sidecar's close, and any other error is HL1 loss: both set the lost flag. The socket is an object, so this file names no socket class.
@@ -2834,6 +3008,13 @@ function Set-HeadPlcLinkLine($hl, [string]$line, [double]$nowMs) {
             $seq = Get-HeadPlcNumField $f 'seq'
             if ($seq -lt 0) { $hl.malformed = [long]$hl.malformed + 1; return 'malformed' }
             if (Set-HeadPlcTicketState $t 'ACKED' '') { $t.seq = $seq }
+            # Step S11b (docs/SAFETY-RESIDUALS.md, step S11b): a session command (kind cmd: ARM, CLEAR_FAULT, SET_COUNT) has no DONE rule of
+            # section 2.4. The sidecar's ACKED is the whole of what it says (the PLC consumed the SEQ and accepted it), so the ticket moves to DONE
+            # here and queues its one row. The ticket does not say that the machine armed, that the latch cleared or that a count became valid:
+            # the caller reads that from ST. WARNING: not a safety function. The standing residuals of docs/SAFETY-RESIDUALS.md hold.
+            if (([string]$t.kind -ceq 'cmd') -and ([string]$t.state -ceq 'ACKED')) {
+                if (Set-HeadPlcTicketState $t 'DONE' '') { [void](Add-HeadPlcTicketRow $hl $id $t 'DONE' 'acked') }
+            }
             return 'RES'
         }
         # ~~A RES st=DONE moves the ticket to DONE here and queues no row: the sidecar sends it only for a CFG job, which the host never~~
@@ -2842,7 +3023,18 @@ function Set-HeadPlcLinkLine($hl, [string]$line, [double]$nowMs) {
         # only for a CFG job (head_link_service.py, _run_cfg_jobs), which the host does not submit yet. The row's outcome says that the host did
         # not check the DONE rule of section 2.4. The DONE row of a move from the sweep (Update-HeadPlcDone) is unchanged, see the S9c block.
         if ($st -ceq 'DONE') {
-            if (Set-HeadPlcTicketState $t 'DONE' '') { [void](Add-HeadPlcTicketRow $hl $id $t 'DONE' 'sidecar') }
+            # Step S11b: the terminal answer of a verb (RESOLVE, ACKRESTART, SUSPECT with an id) is a RES st=DONE that carries words. They are kept on
+            # the ticket as detail, so the caller reads outcome, ack, err, boot and suspect from it, and the row names them. A word the line lacks
+            # is ''. A DONE of any other ticket is read as before.
+            $isVerb = ([string]$t.kind -ceq 'verb')
+            $doneWhy = 'sidecar'
+            if ($isVerb) { $doneWhy = 'verb' }
+            if (Set-HeadPlcTicketState $t 'DONE' '') {
+                if ($isVerb) {
+                    $t.detail = @{ outcome = [string]$f['outcome']; ack = [string]$f['ack']; err = [string]$f['err']; boot = [string]$f['boot']; suspect = [string]$f['suspect'] }
+                }
+                [void](Add-HeadPlcTicketRow $hl $id $t 'DONE' $doneWhy)
+            }
             return 'RES'
         }
         if ((Get-HeadPlcTicketRank $st) -gt 0) { [void](Set-HeadPlcTicketState $t $st ''); return 'RES' }

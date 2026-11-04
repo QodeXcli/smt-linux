@@ -1254,6 +1254,157 @@ Check (($doneCalls16.Count -eq 1) -and ([string]$doneCalls16[0].CommandElements[
 Check (($doneCalls16.Count -eq 1) -and ($applyCalls16.Count -eq 1) -and ($doneCalls16[0].Extent.StartOffset -lt $applyCalls16[0].Extent.StartOffset)) '(16) the DONE sweep comes before the queue is written, so a row the sweep queues goes out in the same tick'
 Check (@(Get-CommandsNamed $hp 'Write-Journal').Count -eq 0) '(16) headplc.ps1 calls Write-Journal nowhere: the rows reach the journal only through the tick'
 
+# ============ (17) step S11b: the verb builders, the verb sender, and the ticket machine for session commands and verbs ============
+# docs/HEAD-BACKEND.md sections 2.3 and 4.2; docs/SAFETY-RESIDUALS.md, step S11b. The builders are checked by value and by the line grammar the
+# sidecar reads (Read-HeadPlcLine). The sender runs against stub sockets under plc-sim. The ticket machine is Set-HeadPlcLinkLine, fed RES lines.
+# Nothing here reaches a machine. Nothing in the server calls the verb sender yet: the arm sequence is step S11c. A green run shows that the host
+# does what it is written to do against these stubs. It measures nothing about the PLC, a board, a valve or a lift, and it is not a safety function.
+Check-Eq (Get-HeadPlcResolveLine 3) 'RESOLVE id=3' '(17) RESOLVE: with no seq the line carries only its id'
+Check-Eq (Get-HeadPlcResolveLine 3 7) 'RESOLVE id=3 seq=7' '(17) RESOLVE: a named seq is on the line'
+Check-Eq (Get-HeadPlcResolveLine 3 0) 'RESOLVE id=3 seq=0' '(17) RESOLVE: seq 0 is a SEQ and is named, not read as none'
+Check-Eq (Get-HeadPlcResolveLine 3 65535) 'RESOLVE id=3 seq=65535' '(17) RESOLVE: seq 65535, the upper edge, is named'
+Check ($null -eq (Get-HeadPlcResolveLine 3 65536)) '(17) RESOLVE: seq 65536 builds no line (a bad value is never turned into a looser line)'
+Check ($null -eq (Get-HeadPlcResolveLine 3 -2)) '(17) RESOLVE: seq -2 builds no line'
+Check ($null -eq (Get-HeadPlcResolveLine 0 5)) '(17) RESOLVE: id 0 builds no line'
+Check-Eq (Get-HeadPlcAckRestartLine 4 2) 'ACKRESTART id=4 boot=2 by=operator' '(17) ACKRESTART: id, boot and the literal by=operator'
+Check-Eq (Get-HeadPlcAckRestartLine 4 0) 'ACKRESTART id=4 boot=0 by=operator' '(17) ACKRESTART: boot 0 is a boot count and is named'
+Check-Eq (Get-HeadPlcAckRestartLine 4 65535) 'ACKRESTART id=4 boot=65535 by=operator' '(17) ACKRESTART: boot 65535, the upper edge, is named'
+Check ($null -eq (Get-HeadPlcAckRestartLine 4 65536)) '(17) ACKRESTART: boot 65536 builds no line'
+Check ($null -eq (Get-HeadPlcAckRestartLine 4 -1)) '(17) ACKRESTART: a negative boot builds no line'
+Check ($null -eq (Get-HeadPlcAckRestartLine 0 2)) '(17) ACKRESTART: id 0 builds no line'
+Check-Eq (Get-HeadPlcSuspectLine 0) 'SUSPECT axes=none' '(17) SUSPECT: mask 0 is axes=none, which clears the server mask'
+Check-Eq (Get-HeadPlcSuspectLine 5) 'SUSPECT axes=0:2' '(17) SUSPECT: mask 5 names axes 0 and 2'
+Check-Eq (Get-HeadPlcSuspectLine 5 9) 'SUSPECT axes=0:2 id=9' '(17) SUSPECT: an id asks for the answer'
+Check-Eq (Get-HeadPlcSuspectLine 255) 'SUSPECT axes=0:1:2:3:4:5:6:7' '(17) SUSPECT: mask 255 names the eight Z axes'
+Check ($null -eq (Get-HeadPlcSuspectLine 256)) '(17) SUSPECT: mask 256 (an R axis) builds no line, the sidecar names Z axes only'
+Check ($null -eq (Get-HeadPlcSuspectLine -1)) '(17) SUSPECT: a negative mask builds no line'
+Check ($null -eq (Get-HeadPlcSuspectLine 5 0)) '(17) SUSPECT: id 0 builds no line'
+$vLines17 = @((Get-HeadPlcResolveLine 3 7), (Get-HeadPlcResolveLine 3), (Get-HeadPlcAckRestartLine 4 2), (Get-HeadPlcSuspectLine 5 9), (Get-HeadPlcSuspectLine 0))
+$vParsed17 = @()
+foreach ($vl in $vLines17) { $vParsed17 += (Read-HeadPlcLine $vl) }
+Check ((@($vParsed17 | Where-Object { $_.ok }).Count -eq 5) -and ([string]$vParsed17[0].verb -ceq 'RESOLVE') -and ([string]$vParsed17[0].fields['seq'] -ceq '7') -and ([string]$vParsed17[2].fields['by'] -ceq 'operator') -and ([string]$vParsed17[3].fields['axes'] -ceq '0:2')) '(17) every built verb line is a line of the HL1 grammar, with the verb and keys the sidecar reads'
+
+# The sender, under plc-sim, against stub sockets.
+$script:headBackend = 'vendor-udp'
+$sock17v = New-StubSock $true 'ok'
+$script:headLink = (New-HeadLinkState)
+$script:headLink.sock = $sock17v
+$rV0 = Submit-HeadPlcVerb @{ verb = 'RESOLVE'; seq = 5 }
+Check (($rV0.code -ceq 'head_backend_refused') -and (-not $rV0.ok) -and ($sock17v.sends -eq 0) -and ([long]$script:headLink.nextId -eq 0)) '(17) Submit-HeadPlcVerb under vendor-udp is refused, writes nothing and takes no id'
+$script:headBackend = 'plc-t13'
+Check (((Submit-HeadPlcVerb @{ verb = 'RESOLVE' }).code -ceq 'head_backend_refused') -and ($sock17v.sends -eq 0)) '(17) Submit-HeadPlcVerb under plc-t13 is refused and writes nothing'
+$script:headBackend = 'plc-sim'
+$rV1 = Submit-HeadPlcVerb @{ verb = 'RESOLVE'; seq = 5 }
+Check ($rV1.ok -and ($rV1.state -ceq 'SUBMITTED') -and ($sock17v.sends -eq 1) -and ([string]$sock17v.log[0] -ceq ("RESOLVE id=1 seq=5`n"))) '(17) Submit-HeadPlcVerb under plc-sim writes one RESOLVE line with the new id and returns a SUBMITTED ticket'
+$tkV1 = $script:headLink.tickets['1']
+Check (([string]$tkV1.kind -ceq 'verb') -and ([string]$tkV1.op -ceq 'RESOLVE') -and ([string]$tkV1.state -ceq 'SUBMITTED')) '(17) the verb ticket is of kind verb and names its op'
+$rV2 = Submit-HeadPlcVerb @{ verb = 'RESOLVE' }
+Check ($rV2.ok -and ([string]$sock17v.log[1] -ceq ("RESOLVE id=2`n"))) '(17) Submit-HeadPlcVerb: RESOLVE with no seq writes the bare form'
+$rV3 = Submit-HeadPlcVerb @{ verb = 'ACKRESTART'; boot = 3 }
+Check ($rV3.ok -and ([string]$sock17v.log[2] -ceq ("ACKRESTART id=3 boot=3 by=operator`n")) -and ([string]$script:headLink.tickets['3'].op -ceq 'ACKRESTART')) '(17) Submit-HeadPlcVerb: ACKRESTART writes by=operator'
+$rV4 = Submit-HeadPlcVerb @{ verb = 'SUSPECT'; mask = 5 }
+Check ($rV4.ok -and ([string]$sock17v.log[3] -ceq ("SUSPECT axes=0:2 id=4`n")) -and ([string]$script:headLink.tickets['4'].kind -ceq 'verb')) '(17) Submit-HeadPlcVerb: SUSPECT always asks for its answer (it carries an id)'
+$nextBefore17 = [long]$script:headLink.nextId
+$sends17 = [int]$sock17v.sends
+foreach ($badVerb in @(@{ verb = 'RESOLVE'; seq = 70000 }, @{ verb = 'RESOLVE'; seq = 'x' }, @{ verb = 'ACKRESTART' }, @{ verb = 'ACKRESTART'; boot = -1 }, @{ verb = 'SUSPECT'; mask = 300 }, @{ verb = 'SUSPECT' }, @{ verb = 'STOP' }, @{ verb = 'resolve' })) {
+    $rBad = Submit-HeadPlcVerb $badVerb
+    Check (($rBad.code -ceq 'head_plc_bad_op') -and (-not $rBad.ok) -and ([long]$script:headLink.nextId -eq $nextBefore17) -and ($sock17v.sends -eq $sends17)) ('(17) Submit-HeadPlcVerb refuses [' + (($badVerb.Keys | Sort-Object | ForEach-Object { $_ + '=' + [string]$badVerb[$_] }) -join ' ') + '] before any write, and takes no id')
+}
+Check (((Submit-HeadPlcVerb $null).code -ceq 'head_plc_bad_op') -and ($sock17v.sends -eq $sends17)) '(17) Submit-HeadPlcVerb with no verb is refused'
+$script:headLink = $null
+Check ((Submit-HeadPlcVerb @{ verb = 'RESOLVE' }).code -ceq 'head_plc_link_down') '(17) Submit-HeadPlcVerb with no link is refused head_plc_link_down'
+$script:headLink = (New-HeadLinkState)
+$rVn = Submit-HeadPlcVerb @{ verb = 'RESOLVE' }
+Check (($rVn.code -ceq 'head_plc_link_down') -and ([string]$script:headLink.tickets[[string]$rVn.ticket].state -ceq 'REFUSED') -and ([string]$script:headLink.tickets[[string]$rVn.ticket].why -ceq 'no_link') -and ([string]$script:headLink.tickets[[string]$rVn.ticket].kind -ceq 'verb')) '(17) Submit-HeadPlcVerb with no socket records a REFUSED verb ticket, as Submit-HeadPlcLine does'
+$script:headLink = (New-HeadLinkState)
+$script:headLink.sock = (New-StubSock $false 'ok')
+$rVw = Submit-HeadPlcVerb @{ verb = 'ACKRESTART'; boot = 1 }
+$tkVw = $script:headLink.tickets[[string]$rVw.ticket]
+Check ((-not $rVw.ok) -and ($rVw.code -ceq 'head_plc_refused') -and ($rVw.why -ceq 'would_block') -and ([string]$tkVw.state -ceq 'REFUSED') -and [bool]$script:headLink.lost -and (@($script:headLink.journal).Count -eq 1) -and ([string]$script:headLink.journal[0].op -ceq 'ACKRESTART')) '(17) a verb write the socket refuses is HL1 loss: the ticket is REFUSED, the link is marked lost and its REFUSED row is queued'
+
+# The ticket machine. Each case builds a link state with no socket and feeds Set-HeadPlcLinkLine one line.
+function New-Link17($tickets) {
+    $hx = New-HeadLinkState
+    foreach ($k in @($tickets.Keys)) { $hx.tickets[[string]$k] = $tickets[$k] }
+    return $hx
+}
+function New-Tk17([long]$id, [string]$kind, [string]$op, [string]$state) {
+    $t = New-HeadPlcTicket $id $state '' $op
+    $t.kind = $kind
+    return $t
+}
+# A session command: ACKED is its end. The row is queued once, on the state change, and says it did not read the effect from ST.
+$hC = New-Link17 @{ 1 = (New-Tk17 1 'cmd' 'ARM' 'SUBMITTED'); 2 = (New-Tk17 2 'move' 'MOVE_REL' 'SUBMITTED'); 3 = (New-Tk17 3 'valve' 'VALVE_SET' 'SUBMITTED'); 4 = (New-Tk17 4 'cmd' 'SET_COUNT' 'SUBMITTED') }
+Check-Eq (Set-HeadPlcLinkLine $hC 'RES id=1 st=QUEUED' 0.0) 'RES' '(17) a cmd ticket reads QUEUED as any ticket does'
+Check (([string]$hC.tickets['1'].state -ceq 'QUEUED') -and (@($hC.journal).Count -eq 0)) '(17) a cmd ticket at QUEUED is not DONE and has no row'
+Check-Eq (Set-HeadPlcLinkLine $hC 'RES id=1 st=ACKED seq=9' 0.0) 'RES' '(17) a cmd ticket takes RES ACKED'
+$tkC = $hC.tickets['1']
+Check (([string]$tkC.state -ceq 'DONE') -and ([long]$tkC.seq -eq 9)) '(17) a cmd ticket is DONE when the sidecar says ACKED, and keeps its SEQ'
+Check ((@($hC.journal).Count -eq 1) -and ([string]$hC.journal[0].state -ceq 'DONE') -and ([string]$hC.journal[0].op -ceq 'ARM') -and ([long]$hC.journal[0].seq -eq 9) -and ([string]$hC.journal[0].outcome).StartsWith('done: the sidecar reported ACKED') -and ([string]$hC.journal[0].outcome).Contains('did not read its effect from ST')) '(17) that DONE queues one row, which says ACKED and that the effect was not read from ST'
+[void](Set-HeadPlcLinkLine $hC 'RES id=1 st=ACKED seq=9' 0.0)
+Check ((@($hC.journal).Count -eq 1) -and ([string]$hC.tickets['1'].state -ceq 'DONE')) '(17) a repeated ACKED queues no second row'
+[void](Set-HeadPlcLinkLine $hC 'RES id=2 st=ACKED seq=10' 0.0)
+[void](Set-HeadPlcLinkLine $hC 'RES id=3 st=ACKED seq=11' 0.0)
+Check (([string]$hC.tickets['2'].state -ceq 'ACKED') -and ([string]$hC.tickets['3'].state -ceq 'ACKED') -and (@($hC.journal).Count -eq 1)) '(17) a move ticket and a valve ticket stay ACKED: only a cmd ticket is DONE at ACKED, and a move waits for the DONE rule of section 2.4'
+[void](Set-HeadPlcLinkLine $hC 'RES id=4 st=ACKED seq=12' 0.0)
+Check (([string]$hC.tickets['4'].state -ceq 'DONE') -and ([string]$hC.journal[1].op -ceq 'SET_COUNT')) '(17) a SET_COUNT ticket is DONE at ACKED as well'
+Check ((Update-HeadPlcDone $hC.tickets @{ done_seq = '12'; done = '65535'; aborted = '0' } $hC) -eq 1) '(17) the DONE sweep still moves the move ticket and leaves the cmd tickets to Set-HeadPlcLinkLine'
+# A cmd ticket the sidecar refuses ends REFUSED with its reason, as every ticket does.
+$hCr = New-Link17 @{ 1 = (New-Tk17 1 'cmd' 'CLEAR_FAULT' 'SUBMITTED') }
+[void](Set-HeadPlcLinkLine $hCr 'RES id=1 st=REFUSED why=rehome_required' 0.0)
+Check (([string]$hCr.tickets['1'].state -ceq 'REFUSED') -and ([string]$hCr.tickets['1'].why -ceq 'rehome_required') -and (@($hCr.journal).Count -eq 1) -and ([string]$hCr.journal[0].outcome -ceq 'refused: rehome_required')) '(17) a cmd ticket refused by the sidecar ends REFUSED with its why, and queues its REFUSED row'
+# A PLC restart after the ACKED does not take a cmd ticket that is already DONE (the restart plan takes ACKED tickets only).
+$hCs = New-Link17 @{ 1 = (New-Tk17 1 'cmd' 'ARM' 'SUBMITTED') }
+[void](Set-HeadPlcLinkLine $hCs 'RES id=1 st=ACKED seq=5' 0.0)
+$planS = Get-HeadPlcRestartPlan @{ lost = '5'; lost_outcome = 'consumed'; ack = 'ACCEPTED' } $hCs.tickets
+Check (($planS.kind -ceq 'consumed') -and (@($planS.takes).Count -eq 0)) '(17) a DONE cmd ticket is not taken by a consumed restart plan'
+
+# A verb: it ends on its terminal RES, whose words are kept on the ticket.
+$hV = New-Link17 @{ 1 = (New-Tk17 1 'verb' 'RESOLVE' 'SUBMITTED'); 2 = (New-Tk17 2 'verb' 'ACKRESTART' 'SUBMITTED'); 3 = (New-Tk17 3 'verb' 'SUSPECT' 'SUBMITTED'); 4 = (New-Tk17 4 'verb' 'RESOLVE' 'SUBMITTED'); 5 = (New-Tk17 5 'move' 'MOVE_REL' 'ACKED') }
+Check-Eq (Set-HeadPlcLinkLine $hV 'SUBMITTED id=1' 0.0) 'SUBMITTED' '(17) a verb ticket reads the SUBMITTED line'
+Check-Eq (Set-HeadPlcLinkLine $hV 'RES id=1 st=DONE outcome=lost_consumed ack=ACCEPTED err=none' 0.0) 'RES' '(17) a verb ticket takes its terminal RES'
+$d1 = $hV.tickets['1'].detail
+Check (([string]$hV.tickets['1'].state -ceq 'DONE') -and ([string]$d1.outcome -ceq 'lost_consumed') -and ([string]$d1.ack -ceq 'ACCEPTED') -and ([string]$d1.err -ceq 'none') -and ([string]$d1.boot -ceq '') -and ([string]$d1.suspect -ceq '')) '(17) RESOLVE DONE: the outcome, ack and err words are kept on the ticket, and the words the line lacks are empty'
+Check ((@($hV.journal).Count -eq 1) -and ([string]$hV.journal[0].op -ceq 'RESOLVE') -and ([string]$hV.journal[0].outcome -ceq 'done: the sidecar answered the verb (outcome=lost_consumed ack=ACCEPTED err=none), and the host did not check what the PLC did')) '(17) RESOLVE DONE: one row, which names the words and says the host did not check what the PLC did'
+[void](Set-HeadPlcLinkLine $hV 'RES id=2 st=DONE outcome=acknowledged boot=3' 0.0)
+Check (([string]$hV.tickets['2'].state -ceq 'DONE') -and ([string]$hV.tickets['2'].detail.outcome -ceq 'acknowledged') -and ([string]$hV.tickets['2'].detail.boot -ceq '3')) '(17) ACKRESTART DONE: the outcome and the boot count are kept'
+[void](Set-HeadPlcLinkLine $hV 'RES id=3 st=DONE suspect=5' 0.0)
+Check (([string]$hV.tickets['3'].state -ceq 'DONE') -and ([string]$hV.tickets['3'].detail.suspect -ceq '5') -and ([string]$hV.tickets['3'].detail.outcome -ceq '') -and ([string]$hV.journal[2].outcome).Contains('suspect=5')) '(17) SUSPECT DONE: the effective mask is kept, and the row names it'
+[void](Set-HeadPlcLinkLine $hV 'RES id=4 st=REFUSED why=not_consumed' 0.0)
+Check (([string]$hV.tickets['4'].state -ceq 'REFUSED') -and ([string]$hV.tickets['4'].why -ceq 'not_consumed') -and ($null -eq $hV.tickets['4'].detail) -and ([string]$hV.journal[3].outcome -ceq 'refused: not_consumed')) '(17) a verb the sidecar refuses ends REFUSED with its why and has no detail'
+[void](Set-HeadPlcLinkLine $hV 'RES id=5 st=DONE outcome=lost_consumed' 0.0)
+Check (([string]$hV.tickets['5'].state -ceq 'DONE') -and ($null -eq $hV.tickets['5'].detail) -and ([string]$hV.journal[4].outcome).Contains('did not check the DONE rule of section 2.4')) '(17) a DONE of a ticket that is not a verb keeps no detail and reads as before (the sidecar text of S9d)'
+Check-Eq (Set-HeadPlcLinkLine $hV 'RES id=1 st=DONE outcome=nothing' 0.0) 'RES' '(17) a second terminal RES for a verb is read'
+Check (([string]$hV.tickets['1'].detail.outcome -ceq 'lost_consumed') -and (@($hV.journal).Count -eq 5)) '(17) and it changes neither the detail nor the rows of a ticket that is already DONE'
+$hVd = New-Link17 @{ 1 = (New-Tk17 1 'verb' 'RESOLVE' 'SUBMITTED') }
+[void](Set-HeadPlcLinkLine $hVd 'RES id=1 st=DROPPED why=stop' 0.0)
+Check (([string]$hVd.tickets['1'].state -ceq 'DROPPED') -and (@($hVd.journal).Count -eq 0)) '(17) a verb the sidecar dropped for a stop ends DROPPED and queues no row (DROPPED is not written)'
+
+# The new words of the UNRESOLVED line and of the ST line are kept whole, and an ST line with suspect= is still an ST line.
+$hU = New-HeadLinkState
+Check-Eq (Set-HeadPlcLinkLine $hU 'UNRESOLVED seq=7 op=MOVE_ABS id=none state=consumed outcome=unknown ack=ACCEPTED axes=3' 12.0) 'UNRESOLVED' '(17) the UNRESOLVED line of a lost SEQ is read'
+Check (([string]$hU.unresolved.fields['seq'] -ceq '7') -and ([string]$hU.unresolved.fields['id'] -ceq 'none') -and ([string]$hU.unresolved.fields['state'] -ceq 'consumed') -and ([string]$hU.unresolved.fields['ack'] -ceq 'ACCEPTED') -and ([string]$hU.unresolved.fields['axes'] -ceq '3')) '(17) its words (seq, id=none, state=consumed, ack, axes) are kept on the link state'
+Check-Eq (Set-HeadPlcLinkLine $hU 'UNRESOLVED seq=none' 13.0) 'UNRESOLVED' '(17) UNRESOLVED seq=none is read'
+Check (([string]$hU.unresolved.fields['seq'] -ceq 'none') -and ($hU.unresolved.atMs -eq 13.0)) '(17) and it replaces the last: seq=none says that nothing is held'
+$st17 = 'ST age_ms=0 epoch=1 boot=1 fault=0 fcode=0 state=IDLE cause=NONE link=up contract=ok ack_seq=0 hb_age=0 wdog=0 busy=0 valve_cmd=0 valve_state=0 valve_policy=0 done_seq=0 done=0 aborted=0 cv=0 z=0:0:0:0:0:0:0:0 r=0:0:0:0:0:0:0:0 suspect=5'
+Check-Eq (Set-HeadPlcLinkLine $hU $st17 20.0) 'ST' '(17) an ST line that ends with suspect=<mask> is an ST line'
+Check (([string]$hU.st.fields['suspect'] -ceq '5') -and ([long]$hU.malformed -eq 0) -and (-not (Test-HeadPlcStStale $hU 20.0))) '(17) its suspect word is kept, the line is not counted malformed and the status is fresh'
+Check-Eq (Set-HeadPlcLinkLine $hU ($st17.Replace(' suspect=5', '')) 21.0) 'ST' '(17) an ST line without suspect= is read as before'
+
+# Nothing calls the verb sender or the builders outside headplc.ps1's own functions: the arm sequence is step S11c.
+$callNames17 = @('Submit-HeadPlcVerb', 'Get-HeadPlcResolveLine', 'Get-HeadPlcAckRestartLine', 'Get-HeadPlcSuspectLine', 'Get-HeadPlcVerbLine')
+$outsideCalls17 = @()
+foreach ($cn in $callNames17) {
+    foreach ($c in @(Get-CommandsNamed $srv $cn)) { $outsideCalls17 += ($cn + ' in webui-server.ps1') }
+}
+Check ($outsideCalls17.Count -eq 0) ('(17) webui-server.ps1 calls none of the verb sender and builders: no route, tick or dialog sends a verb yet' + $(if ($outsideCalls17.Count -gt 0) { ' (' + ($outsideCalls17 -join ', ') + ')' } else { '' }))
+$hpCallers17 = @()
+foreach ($c in @(Get-CommandsNamed $hp 'Submit-HeadPlcVerb')) { $hpCallers17 += (Get-EnclosingFnName $c) }
+Check ($hpCallers17.Count -eq 0) '(17) no function of headplc.ps1 calls Submit-HeadPlcVerb either'
+$sendCallers17 = @()
+foreach ($c in @(Get-CommandsNamed $hp 'Send-HeadLinkLine')) { $sendCallers17 += (Get-EnclosingFnName $c) }
+Check ((@($sendCallers17 | Where-Object { $_ -ceq 'Submit-HeadPlcVerb' }).Count -eq 1)) '(17) Submit-HeadPlcVerb writes through Send-HeadLinkLine once, the same non-blocking send as every other HL1 line'
+
 "checks: $($script:total), failures: $($script:fails)"
 if ($script:fails -gt 0) { exit 1 }
 exit 0

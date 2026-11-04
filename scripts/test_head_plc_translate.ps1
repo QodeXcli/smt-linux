@@ -179,7 +179,36 @@ try {
     Check ((ConvertTo-HeadPlcRequest @{ op = 'MOVE_REL'; axes = @(14); targets = @(10); speeds = @(1000); accels = @(20000); deltas = @(10) }).code -ceq 'nozzle_r8_parked') '(3) R8: a single parked R axis 14 is refused'
     Check ((ConvertTo-HeadPlcRequest @{ op = 'MOVE_REL'; axes = @(2); targets = @(10); speeds = @(1000); accels = @(1); deltas = @(10) }).code -ceq 'head_plc_window') '(3) window: a move outside the 7.2 window is refused before submit'
     Check ((ConvertTo-HeadPlcRequest @{ op = 'MOVE_REL'; axes = @(16); targets = @(10); speeds = @(1000); accels = @(20000); deltas = @(10) }).code -ceq 'head_plc_bad_axis') '(3) REQ body: an axis above 15 is refused'
-    Check ((ConvertTo-HeadPlcRequest @{ op = 'SET_COUNT' }).code -ceq 'head_plc_bad_op') '(3) REQ body: an op the translator does not send is refused'
+    # Step S11b: SET_COUNT is an op the translator sends now, so the unknown-op example is STOP_ALL (listed for owner review in docs/SAFETY-RESIDUALS.md, step S11b).
+    Check ((ConvertTo-HeadPlcRequest @{ op = 'STOP_ALL' }).code -ceq 'head_plc_bad_op') '(3) REQ body: an op the translator does not send is refused'
+    Check ((ConvertTo-HeadPlcRequest @{ op = 'arm' }).code -ceq 'head_plc_bad_op') '(3) S11b REQ body: an op name is matched case-sensitively (arm is not ARM)'
+
+    # Step S11b: ARM, CLEAR_FAULT and SET_COUNT. The bodies are the ones the sidecar's parser takes (head-plc/host/test_head_link_service.py).
+    $arm = ConvertTo-HeadPlcRequest @{ op = 'ARM' }
+    Check ($arm.ok -and ($arm.body -ceq 'op=ARM') -and (@($arm.axes).Count -eq 0)) '(3) S11b REQ body: ARM carries nothing, no want and no axis'
+    $cf = ConvertTo-HeadPlcRequest @{ op = 'CLEAR_FAULT'; epoch = 7 }
+    Check ($cf.ok -and ($cf.body -ceq 'op=CLEAR_FAULT epoch=7')) '(3) S11b REQ body: CLEAR_FAULT carries the STOP_EPOCH the host read'
+    Check ((ConvertTo-HeadPlcRequest @{ op = 'CLEAR_FAULT'; epoch = 0 }).body -ceq 'op=CLEAR_FAULT epoch=0') '(3) S11b REQ body: CLEAR_FAULT epoch 0 is the lower edge and is sent'
+    Check ((ConvertTo-HeadPlcRequest @{ op = 'CLEAR_FAULT'; epoch = 65535 }).body -ceq 'op=CLEAR_FAULT epoch=65535') '(3) S11b REQ body: CLEAR_FAULT epoch 65535 is the upper edge and is sent'
+    Check ((ConvertTo-HeadPlcRequest @{ op = 'CLEAR_FAULT'; epoch = 65536 }).code -ceq 'head_plc_bad_op') '(3) S11b REQ body: CLEAR_FAULT epoch 65536 is refused'
+    Check ((ConvertTo-HeadPlcRequest @{ op = 'CLEAR_FAULT'; epoch = -1 }).code -ceq 'head_plc_bad_op') '(3) S11b REQ body: CLEAR_FAULT with a negative epoch is refused'
+    Check ((ConvertTo-HeadPlcRequest @{ op = 'CLEAR_FAULT'; epoch = 'x1' }).code -ceq 'head_plc_bad_op') '(3) S11b REQ body: CLEAR_FAULT with an epoch that is not digits is refused'
+    Check ((ConvertTo-HeadPlcRequest @{ op = 'CLEAR_FAULT' }).code -ceq 'head_plc_bad_op') '(3) S11b REQ body: CLEAR_FAULT with no epoch is refused, never sent as 0'
+    $sc1 = ConvertTo-HeadPlcRequest @{ op = 'SET_COUNT'; axes = @(0, 2, 3) }
+    Check ($sc1.ok -and ($sc1.body -ceq 'op=SET_COUNT ax=0:2:3 val=0') -and (@($sc1.axes).Count -eq 3)) '(3) S11b REQ body: SET_COUNT names its axes and always carries val=0'
+    Check ((ConvertTo-HeadPlcRequest @{ op = 'SET_COUNT'; axes = @(0); val = 5 }).body -ceq 'op=SET_COUNT ax=0 val=0') '(3) S11b REQ body: a caller cannot declare another count, the line says val=0 whatever the op carries'
+    $sc2 = ConvertTo-HeadPlcRequest @{ op = 'SET_COUNT'; axes = @(2, 4, 12) }
+    Check ($sc2.ok -and ($sc2.body -ceq 'op=SET_COUNT ax=2 val=0') -and (@($sc2.masked) -contains 4) -and (@($sc2.masked) -contains 12)) '(3) S11b R8 mask: a multi-axis SET_COUNT drops the parked axes 4 and 12 and sends the rest'
+    foreach ($pk in @(4, 6, 12, 14)) {
+        Check ((ConvertTo-HeadPlcRequest @{ op = 'SET_COUNT'; axes = @($pk) }).code -ceq 'nozzle_r8_parked') ('(3) S11b R8: a SET_COUNT on the parked axis ' + $pk + ' alone is refused')
+    }
+    Check ((ConvertTo-HeadPlcRequest @{ op = 'SET_COUNT'; axes = @(4, 6, 12, 14) }).code -ceq 'nozzle_r8_parked') '(3) S11b R8: a SET_COUNT of the four parked axes is refused'
+    Check ((ConvertTo-HeadPlcRequest @{ op = 'SET_COUNT' }).code -ceq 'head_plc_bad_op') '(3) S11b REQ body: SET_COUNT with no axes is refused head_plc_bad_op'
+    Check ((ConvertTo-HeadPlcRequest @{ op = 'SET_COUNT'; axes = @() }).code -ceq 'head_plc_bad_op') '(3) S11b REQ body: SET_COUNT with an empty axis list is refused head_plc_bad_op'
+    Check ((ConvertTo-HeadPlcRequest @{ op = 'SET_COUNT'; axes = @(16) }).code -ceq 'head_plc_bad_axis') '(3) S11b REQ body: SET_COUNT on axis 16 is refused head_plc_bad_axis'
+    Check ((ConvertTo-HeadPlcRequest @{ op = 'SET_COUNT'; axes = @(-1) }).code -ceq 'head_plc_bad_axis') '(3) S11b REQ body: SET_COUNT on axis -1 is refused head_plc_bad_axis'
+    Check ((ConvertTo-HeadPlcRequest @{ op = 'SET_COUNT'; axes = @(2, 2) }).code -ceq 'head_plc_bad_op') '(3) S11b REQ body: SET_COUNT naming an axis twice is refused'
+    Check (-not ($sc1.body -clike '*want*')) '(3) S11b REQ body: none of the three session ops carries want (the sidecar refuses want=Z on them)'
 
     $fr1 = ConvertFrom-HeadFrame '00-3300A'
     Check ($fr1.ok -and ($fr1.kind -ceq 'z') -and ($fr1.nozzle -eq 1) -and ($fr1.steps -eq -3300) -and ($fr1.plc -ceq 'MOVE_ABS')) '(3) frames: 00-3300A is a Z lift of nozzle 1, down, MOVE_ABS'
@@ -213,6 +242,27 @@ try {
     Check (($r4.code -ceq 'head_plc_window') -and ($script:sentLines.Count -eq 2)) '(3) Submit-HeadPlcOp refuses a window failure before any line is written'
     $r5 = Submit-HeadPlcOp (New-HeadPlcValveOp 9 $true)
     Check (($r5.code -ceq 'nozzle_not_on_plc') -and (-not $r5.ok) -and ($script:sentLines.Count -eq 2)) '(3) Submit-HeadPlcOp passes a builder refusal (nozzle 9) on with its own code and writes nothing'
+
+    # Step S11b: the three session ops are submitted as tickets of kind cmd. Nothing in the server calls this yet (step S11c).
+    $s1 = Submit-HeadPlcOp @{ op = 'ARM' }
+    Check ($s1.ok -and ($s1.state -ceq 'SUBMITTED') -and ($script:sentLines.Count -eq 3) -and ($script:sentLines[2] -ceq ('REQ id=' + $s1.ticket + ' op=ARM'))) '(3) S11b Submit-HeadPlcOp: ARM writes one REQ line with no other key'
+    $tk1 = $script:headLink.tickets[[string]$s1.ticket]
+    Check (([string]$tk1.kind -ceq 'cmd') -and ([string]$tk1.op -ceq 'ARM')) '(3) S11b the ARM ticket is of kind cmd and names its op'
+    $s2 = Submit-HeadPlcOp @{ op = 'CLEAR_FAULT'; epoch = 12 }
+    Check ($s2.ok -and ($script:sentLines[3] -ceq ('REQ id=' + $s2.ticket + ' op=CLEAR_FAULT epoch=12')) -and ([long]$script:headLink.tickets[[string]$s2.ticket].epoch -eq 12) -and ([string]$script:headLink.tickets[[string]$s2.ticket].kind -ceq 'cmd')) '(3) S11b Submit-HeadPlcOp: CLEAR_FAULT writes its epoch and the ticket keeps it'
+    $s3 = Submit-HeadPlcOp @{ op = 'SET_COUNT'; axes = @(0, 1) }
+    $tk3 = $script:headLink.tickets[[string]$s3.ticket]
+    Check ($s3.ok -and ($script:sentLines[4] -ceq ('REQ id=' + $s3.ticket + ' op=SET_COUNT ax=0:1 val=0')) -and ([string]$tk3.kind -ceq 'cmd') -and (@($tk3.axes) -contains 0) -and (@($tk3.axes) -contains 1)) '(3) S11b Submit-HeadPlcOp: SET_COUNT writes its axes with val=0 and the ticket keeps them'
+    Check ((-not (Test-HeadPlcAxisPending $script:headLink.tickets 0)) -and ($null -eq (Get-HeadPlcPendingZHostTarget $script:headLink.tickets 0))) '(3) S11b a cmd ticket on an axis is not a pending move: the move scans read kind move only'
+    Check ((Get-HeadPlcBelievedZCount $script:headLink.tickets 1 $true -100) -eq -100) '(3) S11b a pending SET_COUNT does not move the believed Z count (no target is read from a cmd ticket)'
+    $s4 = Submit-HeadPlcOp @{ op = 'SET_COUNT'; axes = @(4) }
+    Check (($s4.code -ceq 'nozzle_r8_parked') -and (-not $s4.ok) -and ($script:sentLines.Count -eq 5)) '(3) S11b Submit-HeadPlcOp: a SET_COUNT on a parked axis alone is refused and writes nothing'
+    $s5 = Submit-HeadPlcOp @{ op = 'CLEAR_FAULT'; epoch = 70000 }
+    Check (($s5.code -ceq 'head_plc_bad_op') -and (-not $s5.ok) -and ($script:sentLines.Count -eq 5)) '(3) S11b Submit-HeadPlcOp: a CLEAR_FAULT with a bad epoch is refused and writes nothing'
+    $script:headBackend = 'vendor-udp'
+    $s6 = Submit-HeadPlcOp @{ op = 'ARM' }
+    Check (($s6.code -ceq 'head_backend_refused') -and (-not $s6.ok) -and ($script:sentLines.Count -eq 5)) '(3) S11b Submit-HeadPlcOp under vendor-udp: ARM answers head_backend_refused and writes nothing'
+    $script:headBackend = 'plc-sim'
 
     $belZ = @{ 1 = @{ kind = 'move'; state = 'QUEUED'; axes = @(1); targets = @(-500) } }
     Check ((Get-HeadPlcBelievedZCount $belZ 2 $true -100) -eq -500) '(3) beliefs: a pending Z is believed at the deeper of its old count and its target'

@@ -312,6 +312,7 @@ R6 to R8 are in 6.1.
   one chat line, "same as Mitsubishi" (CHAT), which names no state, group or duration. It is a
   claim in a chat, not a measurement and not an answer to the question asked; the target state
   is still not defined by it. A later UNATTRIBUTED text (§8.3; HARDWARE-FINDINGS §25.14) gives per-event claims that conflict with the lead's OFF reading and may conflict with each other; none is a measurement.
+- *Host side, 2026-11-03 (design, docs/HEAD-BACKEND.md §6.6; step S14, partial):* the host reads the policy from `plc.valve_policy_on_stop` in `head-backend.json` (absent means hold; only the strings `hold` and `drop` are valid) and refuses `drop`, in every PLC mode, unless `gates.G3` of `docs/HEAD-PLC-GATE.json` is the string `pass`. The committed gate says `open`, so nothing on this machine can run drop. That `pass` convention is the recommended option of decision 12 of `docs/HEAD-BACKEND.md` §12 and is not decided. The host's check after ARM (D118 read back against the configured policy) is written as a function; the arm sequence that would call it is not written. None of this defines the target state or measures an output: G3 stays open, and a policy that is configured is in force only after an ARM latches it.
 
 ### 3.7 E-stop arrangement: one option for the owner, not the stop design
 

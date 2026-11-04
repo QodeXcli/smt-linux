@@ -423,6 +423,7 @@ A PLC that boots with no host connected shows WDOG_TRIPPED within one window (th
 - "All off" is not automatically the safe target. On a sink output with energise-to-disable drivers it means enabled and holding; the per-line target state is defined first from this decision and the drivers' enable polarity (gate G3).
 - The policy at the first scan is the regmap.json default (nobody has written a config yet). If the owner decides drop, change that default and regenerate the ladder; writing 1 from the host only covers sessions after an ARM.
 - `VALVE_STATE` (D122) is a read-back of the output image: not coil voltage, not current, not vacuum, not air state.
+- *Note, 2026-11-03 (host design, docs/HEAD-BACKEND.md §6.6; step S14, partial): nothing in this section changes. The host reads the policy it writes into CFG_VALVE_POLICY from `plc.valve_policy_on_stop` (absent means hold, only `hold` and `drop` are valid) and refuses drop unless `gates.G3` of `docs/HEAD-PLC-GATE.json` is the string `pass`; the committed gate says `open`. After an ARM the host is to compare ACTIVE_VALVE_POLICY (D118) with the configured policy and treat any difference, or an unreadable D118, as a mismatch. That check is written as a function and the arm sequence that would call it is not written. A readback of 0 after a hold ARM is also what an unwritten config leaves, because 0 is the default. The decision above stays PENDING OWNER DECISION.*
 
 ## 6. Timing (all GUESS: design values to tune at bench T9, not measurements)
 

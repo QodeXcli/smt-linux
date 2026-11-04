@@ -6942,7 +6942,7 @@ Windows PowerShell 5.1 was not run. The lines this step adds were scanned for co
 The residuals of the S10b entry stand, unchanged. A passing run shows that the code does what its tests check. It is not a safety function, and nothing here makes the ZMC, the head PLC or the drives enforce the gantry token.
 
 **Open, from this step's results (owner review).**
-1. **The Persian text for `gantry_board_zmc_owns_axes` (blocks the step).** Either the owner supplies it now (step S13 pulled forward), or the owner changes the expectation. Recommendation: supply the text. It is one entry in each of two tables.
+1. **The Persian text for `gantry_board_zmc_owns_axes` (blocks the step).** Either the owner supplies it now (step S13 pulled forward), or the owner changes the expectation. Recommendation: supply the text. It is one entry in each of two tables. [Edit: written in step S10d, pulled forward from S13 and pending the owner's native review, with the wording the step's brief gives. See the S10d entry.]
 2. The `test_cycle_sim` expectation change above (the `Send-GantryTokRequest` exemption). Owner review.
 3. An unanswered `TOK` on a live link is never timed out. `tokId` stays set until a `GRANT` or `DENY`, or `Reset-GantryTokenState`, and `Step-GantryTokenRequest` returns `pending` with no bound. The routes refuse after 300 ms. This fails closed, and it does not recover on a live link. The design sets no `TOK` timeout; the owner should decide one.
 4. `Update-GantryTokenRelease` discards the result of an orphan `REL`. `Send-HeadPlcRel` marks the link lost when the send fails, which covers a failed send. It does not cover a `REL` that was sent and never answered.
@@ -6952,3 +6952,55 @@ The residuals of the S10b entry stand, unchanged. A passing run shows that the c
 8. There is still no S10c row in `docs/HEAD-BACKEND.md` section 10. The owner may accept this scope or add one.
 9. The harness asked for a `Co-Authored-By` line that names the model. The brief forbids a model name in a commit, so the commits carry `Co-Authored-By: Claude <noreply@anthropic.com>`. The owner may change this rule.
 10. Nothing is pushed. When item 1 is decided, the push is the two docs commits, then the code commits, then the status commit.
+
+## 2026-11-03 (software, nothing fitted) - step S10d: the Persian text of gantry_board_zmc_owns_axes, pulled forward from S13, and the push of S10b and S10c
+
+**Scope.** `docs/HEAD-BACKEND.md` section 10 has no row named S10d. Its table names S10 and S11 in this area, and the S10b and S10c status paragraphs say the same of their own steps, so the scope here is the workflow's brief for this step. The brief names the blocker that item 1 of the S10c entry records: the Persian text of `gantry_board_zmc_owns_axes`, which `scripts/test_page_board_reports.mjs` and `scripts/test_vcal_page.mjs` now require. This step writes that text, runs the checks it unblocks, and pushes the five local S10 commits with its own two. It adds no server behaviour.
+
+**Where the decision comes from.** The brief records that the owner has decided to pull the two strings forward from step S13, with the wording the brief gives, labelled as pending the owner's native review. The brief reached this session through the workflow, not as a message from the owner. This entry records the decision as the brief states it, and the owner's confirmation is the first open item below. The wording is copied into both tables without change.
+
+**What this step changes.**
+- The first commit, "SAFETY-RESIDUALS and design docs: step S10d", holds this entry, the in-place marks below, and the S10d status paragraph of section 10 of `docs/HEAD-BACKEND.md`.
+- In place, marked superseded and not reworded: the S10b status paragraph of `docs/HEAD-BACKEND.md` section 10, for its sentence that the step is not complete until the text is decided; the S13 row of that section, for this one code; the S10c results sentence in the S10b status line of `head-plc/INTERFACE.md` section 4.8; the S10b paragraph of `docs/JOURNAL.md`, for the same sentence; and item 1 of the S10c entry here, which now says where the text is written.
+- `head-plc/INTERFACE.md` section 4.8 and `docs/JOURNAL.md` each gain one status line or paragraph for step S10d.
+- The second commit, "step S10d: Persian text for gantry_board_zmc_owns_axes (pulled forward from S13, pending review)", holds `webui/index.html` only: one entry in `REFUSAL_CODE_FA` and one in `VCAL_CODE_FA`, each with a comment that says it was pulled forward from S13 under S10c's blocker and is pending the owner's native review. Nothing else in either table changes. The second commit also holds the check results, as an addendum to this entry and in the S10d status paragraph.
+
+**What this step does not change.**
+- `vendor-udp` stays the default. Its frames and their order are unchanged. No `.ps1` file is changed by this step.
+- No line reaches any machine address. No motion is commanded. No PLC is written except the mock, and nothing is powered.
+- No server refusal changes its code, its English text or its order. The gantry-board init route in `webui-server.ps1` still refuses while the ZMC is connected, and it sends nothing. The page shows the Persian sentence and then the server's English in brackets, as it does for every refusal code.
+- `docs/HEAD-PLC-GATE.json` is not touched, no line between the `head-plc-gate` markers is written, and the verdict stays NO-GO.
+- Decision 15 stays option A. Decisions 16 and 17 are not decided. Decision 5 stays implemented as its recommended option, labelled "pending decision 5".
+- Items 2 to 8 of the S10c open list stand unchanged, as recorded there, and so do the departures of the S10 and S10b entries. Item 9 is restated below, and item 10 is what this step carries out.
+- The golden file stays missing. `scripts/test_vendor_udp_golden.ps1` is not changed.
+- `z_down_r_busy` and `z_down_unhomed` stay English-only. Their Persian text is still step S13's.
+- The commit trailer. The harness attribution asked for a `Co-Authored-By` line that names the model. Rule 9 of the brief forbids a model name in a commit or in a file, so the commits carry `Co-Authored-By: Claude <noreply@anthropic.com>`, as the S10c commits do. This is item 9 of the S10c entry, and it stays open for the owner.
+
+**Residuals, restated and not softened.** The residuals of the S10, S10b and S10c entries stand. The lines below restate them, and each is a limit of what the code and its tests show.
+- ⚠ **The Persian text is a translation of a server refusal, pending the owner's native review.** A wrong sentence in a refusal misleads an operator. The server's English text stays in the refusal and on the page, in brackets. The text is not a safety function, and it changes nothing about what the refusal does.
+- ⚠ **The gantry token is a host rule, enforced in two places that are both software.** The ZMC backstop is in this process, and the sidecar's grant is in the sidecar. Nothing on the ZMC, the head PLC or the drives enforces it. A second process, or a call to the ZMC that does not pass the backstop, bypasses it.
+- ⚠ **G is granted without a check that the gantry is idle.** The sidecar grants G on the Z state and the lease. It does not read the ZMC. The gantry moves only while the server holds G, and the server releases G only after its own idle and settle reads, which are flags and a timer (section 5.4). Racking (Y1 against Y2) stays undetected.
+- ⚠ **G is held on the server's word, with idle and settle read from the ZMC's flags and a timer.** The release reads `?IDLE(0)`, `?IDLE(1)`, `?LINK_AXIS(2)`, `?VP_SPEED(2)` and the settle time. An unreadable flag refuses the release. Racking (Y1 against Y2) stays undetected.
+- ⚠ **Under `plc` no gantry motion is granted until S11 writes the Reset declaration** (pending decision 17). This is a fail-closed state. It is not a safety function, and it is not a reason to weaken the rule.
+- ⚠ **The H15 window stands.** Until a stop is read (the nudge, `STOPPED` or an observed STOP_EPOCH), a command issued before it can still reach the PLC after it, as section 6.3 states. The ledger and G are cleared only at that read.
+- ⚠ **A stale grant restricts Z until its `REL` is sent**, which needs the gantry to be attested idle. A stop does not release it on the sidecar. It is released by the tick's `REL`, not by the stop.
+- ⚠ **The model proves nothing beyond its bound.** It explores two axes (one normal, one parked) to depth 10 under its abstraction. The queue and its worker are modelled by letters, not run. A bug outside that bound, or in the queue, is not found by the model.
+- ⚠ **Decision 5 is pending.** The recommended no-allowance option is in the code, and it is not a decision. Its weakening, a 2 mm centring move with a nozzle down, is not allowed.
+- ⚠ **Parked nozzles 5 and 7 are excluded from the token only while the declaration is current** (decision 17, pending). A PLC boot, an E-stop proxy event or a link loss clears it, as section 3.4 states.
+- ⚠ The E-stop is single-channel and needs a person. There is no external device monitoring and no guard interlock. No controller or drive enforces a travel limit.
+- Residual 8 (a stop that two of three controllers accept) stays open, and nothing here models it.
+
+**Checks, planned.** Before the code commit: the Python suite, `python3 -I -m unittest discover -s head-plc/host -p "test_head_*.py"`. After the code: `scripts/test_page_board_reports.mjs` and `scripts/test_vcal_page.mjs` under Node 22 (`/opt/node22/bin/node`), and the full suite `scripts/run_ps_tests.ps1` under pwsh 7.4.14 with `-Node /opt/node22/bin/node -TimeoutSec 280`, run in the background. The results are in the addendum. Windows PowerShell 5.1 is not available here. No `.ps1` file changes in this step, so the 5.1 check has nothing new to read, and no PowerShell test is recorded as passed unless its output in this run showed the pass.
+
+**Commit order.** This entry, the in-place marks and the S10d status paragraph form the first commit, "SAFETY-RESIDUALS and design docs: step S10d". The text in `webui/index.html`, the check results and the addendum form the second, "step S10d: Persian text for gantry_board_zmc_owns_axes (pulled forward from S13, pending review)". The push then sends, in order and once, c238222, 04b2dad, 2969501, 263b6c8, 87abd01 and the two S10d commits, with no force and no history rewrite.
+
+**Open, with the review that owns each.**
+1. The Persian text of `gantry_board_zmc_owns_axes` in both tables. It is pending the owner's native review. The owner should confirm the decision the brief records, to pull the text forward from S13 with this wording. Until then the text stays labelled pending, and the server's English is unchanged.
+2. The provenance of that decision. It came through the workflow's brief, not as a message from the owner. The owner's confirmation is what makes it a decision.
+3. Items 2 to 8 of the S10c open list, unchanged, as recorded there.
+4. Departures 5, 9, 11, 12, 16 and 17, as the brief lists them. Departures 9, 11 and 12 are the S10 entry's: M4, the axis snapshot dropped at a stop, and M5. The S10 entry numbers its departures 1 to 12, and the S10b entry does not number its departures. Neither has a departure 16 or 17. This entry renumbers nothing, and the owner should say which items the brief means by 5, 16 and 17.
+5. Decisions 5, 16 and 17 are not decided. Decision 15 stays as decided.
+6. No S10c or S10d row in section 10 of `docs/HEAD-BACKEND.md`. The owner may add one or accept this scope.
+7. The commit trailer (item 9 of the S10c entry).
+8. `z_down_r_busy` and `z_down_unhomed` are English-only, for step S13.
+9. Windows PowerShell 5.1: no PowerShell test has been run on it.

@@ -7162,3 +7162,18 @@ Passed in the full run: `test_head_backend_isolation.ps1`, `test_head_plc_cycle.
 - Windows PowerShell 5.1 has not run the new tests.
 
 **Residuals.** Restated, not softened. This step adds none and closes none. The plan check is host software that may itself have failed; a refusal stops a run from starting and does not stop a device; nothing on the head PLC, the ZMC or a drive enforces it; the E-stop is single-channel and needs a person; there is no external device monitoring and no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; residual 8 (a stop accepted by two of three controllers) is not closed.
+
+## 2026-11-04 (software, nothing fitted) - decision 17 recorded: nozzles 5 and 7 are parked (option A)
+
+**Decision.** On the decision card of 2026-11-04 03:20:37 UTC the owner chose option A of decision 17 (`docs/HEAD-BACKEND.md` section 12.17). Under a head-PLC backend, nozzles 5 and 7 (axes 4 and 6, bench rule R8) are parked: no motion, no `SET_COUNT`, and no place in a plan. They are excluded from the gantry token's `z_homed` set only while a host-side "at top" declaration from the current Reset is in force. Option B (`SET_COUNT` on axes 4 and 6) is not chosen.
+
+**What changes in the repo.** No behaviour changes. Option A is what the code has done since steps S9b and S10b (`nozzle_r8_parked`, `r8ok=0`, `r8_undeclared`). This entry and a status line in section 12.17 record the decision. Two code comments that said decision 17 was undecided now say that it is decided (the `headplc.ps1` header and the `Get-HeadNozzleMax` comment in `cycle.ps1`). Older dated entries that say "pending decision 17" were true when written and are left as they are. This entry supersedes them.
+
+**What it does not change.** The Reset declaration that sets `$script:headPlcR8Declared` is still not written (an open item of step S11). So `r8ok=0` is still sent, and every grant under a head PLC is still refused `r8_undeclared`. The parking is a host rule, and until a PLC can be armed it holds nothing. Nothing is fitted or powered. `docs/HEAD-PLC-GATE.json` is not touched and says NO-GO.
+
+**Residuals, restated and not softened.**
+- ⚠ The parking is host software, and that software may itself have failed. It is not a safety function, and it stops no device.
+- ⚠ Where a parked nozzle really is, this software does not know. The operator's declaration at Reset is a person's look, not a measurement (residual 12 of section 12.17's table).
+- The E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers. There is no external device monitoring (EDM) and no guard interlock. No controller or drive enforces a travel limit. Racking (Y1 against Y2) is undetected.
+
+**Not decided.** Decisions 16, 5 and 20 stay open (decision 20 is implemented as its recommended option, labelled pending). The Persian texts of the new refusal codes still wait for the owner's native review.

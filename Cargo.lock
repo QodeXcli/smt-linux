@@ -264,6 +264,7 @@ dependencies = [
 name = "smt-link"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "smt-contract",
  "smt-protocol",
 ]

@@ -1,0 +1,583 @@
+//! The console's soft stop, run against the head backend the file names (head-backend
+//! step S15).
+//!
+//! [`crate::udp::encode_soft_stop_all`] lists what the console sends when its STOP is
+//! pressed: `101n`, `102n` and `106r` to the gantry board, then `106r` to the head board.
+//! That list is the vendor's, and it is not edited. This module is what *runs* it, and it
+//! differs from a bare loop in exactly one way: when `head-backend.json` says a PLC
+//! backend, the head step is **not sent** (the vendor head board is not the head any
+//! more, and a datagram to its old address would be a stop to a board that is not there)
+//! and the line the operator reads says so, instead of saying that both boards were
+//! stopped.
+//!
+//! # What does not change
+//!
+//! With no file, or a file that says `vendor-udp`, the steps go out in the order they are
+//! listed and the two lines are word for word the lines the console showed before this
+//! step. Every step is attempted even when an earlier one fails, as the console's rule is.
+//! The backend file is read only when the first head step is reached, so the three gantry
+//! frames never wait on a file.
+//!
+//! # ⚠ What this does not do
+//!
+//! * It does **not** stop the head PLC. This console has no PLC stop leg; that is the
+//!   server's (`SmtHeadPlc.V1.HeadPlcStopLeg`), and whether the console should have one is
+//!   decision 16, which is not decided. Under a PLC backend a click on the console's STOP
+//!   stops nothing on the head, and the line says so.
+//! * A file that is present and that the console cannot understand leaves the head step
+//!   **sent**. That is the opposite fail direction from the lamp's
+//!   (`camera_service.py`), on purpose: an extra `106r` to an address that is not the head
+//!   is harmless, and a stop dropped on a machine that still has the vendor head board is
+//!   not. The line says that the file could not be understood.
+//! * Every frame is "sent", never "acknowledged": the vendor boards acknowledge nothing.
+//!   The effect of `106r` on a Z lift is unproven, and `106r` is inferred from the vendor's
+//!   limit handler, not captured.
+//! * The E-stop is single-channel, has no external device monitoring and no guard
+//!   interlock, and needs a person. It is still the only stop known to reach all three
+//!   controllers. Nothing here is a safety function.
+
+use crate::head_backend::HeadBackendReading;
+use crate::udp::ControllerId;
+use crate::udp::SequenceStep;
+use smt_contract::stop_legs::{LegOutcome, StopLeg, StopLegId, StopLegs};
+use std::fmt::Display;
+
+/// What a soft stop did, and the line to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoftStopReport {
+    /// The payloads that left this host, in the order they were sent.
+    pub sent: Vec<String>,
+    /// The steps that were attempted and failed, each as `"<payload> to <board>: <error>"`.
+    pub failed: Vec<String>,
+    /// The payloads that were not sent because the backend file says a PLC backend.
+    pub refused: Vec<String>,
+    /// The three legs of the stop (the motion controller is always `NotSent`: the console
+    /// has no link to it).
+    pub legs: StopLegs,
+    /// The line for the operator.
+    pub text: String,
+}
+
+impl SoftStopReport {
+    /// Did every step of the stop leave this host? ⚠ This says nothing about whether any
+    /// controller acted on it, and it is `false` for a refused head step.
+    #[must_use]
+    pub fn every_step_sent(&self) -> bool {
+        self.failed.is_empty() && self.refused.is_empty()
+    }
+}
+
+/// Count of frames for one board in a stop.
+#[derive(Default)]
+struct Tally {
+    attempted: usize,
+    left: usize,
+    refused: usize,
+}
+
+/// Run the steps of a soft stop.
+///
+/// `read_backend` is called at most once, when the first head step is reached. `send`
+/// sends one datagram and is given the board and the bytes.
+///
+/// A step to the head is skipped only when the reading says the head is not the vendor
+/// board ([`HeadBackendReading::head_is_not_the_vendor_board`]); every other step is
+/// attempted whatever happened before it.
+pub fn run_soft_stop<E: Display>(
+    steps: &[SequenceStep],
+    read_backend: impl FnOnce() -> HeadBackendReading,
+    mut send: impl FnMut(ControllerId, &[u8]) -> Result<(), E>,
+) -> SoftStopReport {
+    let mut read_backend = Some(read_backend);
+    let mut backend: Option<HeadBackendReading> = None;
+    let mut sent: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
+    let mut gantry = Tally::default();
+    let mut head = Tally::default();
+
+    for step in steps {
+        let tally = match step.controller {
+            ControllerId::Gantry => &mut gantry,
+            ControllerId::Head => &mut head,
+        };
+        tally.attempted += 1;
+        if step.controller == ControllerId::Head {
+            if backend.is_none() {
+                backend = read_backend.take().map(|read| read());
+            }
+            if backend.as_ref().is_some_and(HeadBackendReading::head_is_not_the_vendor_board) {
+                tally.refused += 1;
+                refused.push(step.payload.clone());
+                continue;
+            }
+        }
+        match send(step.controller, step.payload.as_bytes()) {
+            Ok(()) => {
+                tally.left += 1;
+                sent.push(step.payload.clone());
+            }
+            Err(e) => failed.push(format!("{} to {:?}: {e}", step.payload, step.controller)),
+        }
+    }
+
+    let backend = backend.unwrap_or(HeadBackendReading::NoFile);
+    let legs = build_legs(&gantry, &head, &backend);
+    let text = build_text(&sent, &failed, &refused, &backend, &legs);
+    SoftStopReport { sent, failed, refused, legs, text }
+}
+
+fn build_legs(gantry: &Tally, head: &Tally, backend: &HeadBackendReading) -> StopLegs {
+    let motion = StopLeg::new(
+        LegOutcome::NotSent,
+        "this console has no link to the motion controller (the ZMC); nothing was sent to it",
+    );
+    let gantry_leg = sent_leg("gantry board", gantry);
+    let head_leg = if head.refused > 0 {
+        StopLeg::new(
+            LegOutcome::NotSent,
+            match backend {
+                HeadBackendReading::Plc { file, backend } => format!(
+                    "{} says {backend}: the vendor head board's frame was not sent, and this \
+                     console has no stop for the head PLC (pending decision 16); nothing was \
+                     sent to the head",
+                    file.display()
+                ),
+                _ => "the head frame was not sent".to_owned(),
+            },
+        )
+    } else {
+        sent_leg("head board", head)
+    };
+    StopLegs::new(motion, gantry_leg, head_leg)
+        .unwrap_or_else(|_| StopLegs::none_sent("the legs of this stop could not be built"))
+}
+
+/// The leg of a board that really is the board: its frames either all left this PC or
+/// the leg is `NotSent`. The boards acknowledge nothing, so the best outcome is
+/// `SentNotConfirmed`.
+fn sent_leg(board: &str, t: &Tally) -> StopLeg {
+    if t.attempted == 0 {
+        StopLeg::new(LegOutcome::NotSent, format!("no {board} frame was part of this stop"))
+    } else if t.left == t.attempted {
+        let which =
+            if t.attempted == 1 { "the".to_owned() } else { format!("all {}", t.attempted) };
+        let frames = if t.attempted == 1 { "frame" } else { "frames" };
+        StopLeg::new(
+            LegOutcome::SentNotConfirmed,
+            format!("{which} {board} {frames} left this PC; the {board} acknowledges nothing"),
+        )
+    } else if t.attempted == 1 {
+        StopLeg::new(LegOutcome::NotSent, format!("the {board} frame did not leave this PC"))
+    } else {
+        StopLeg::new(
+            LegOutcome::NotSent,
+            format!(
+                "{} of {} {board} frames did not leave this PC",
+                t.attempted - t.left,
+                t.attempted
+            ),
+        )
+    }
+}
+
+fn build_text(
+    sent: &[String],
+    failed: &[String],
+    refused: &[String],
+    backend: &HeadBackendReading,
+    legs: &StopLegs,
+) -> String {
+    // The vendor lines: word for word what the console showed before step S15.
+    let vendor = if failed.is_empty() {
+        format!(
+            "STOP sent ({}). 106r goes to BOTH boards \u{2014} but it is inferred \
+             from the vendor's limit handler, not captured. The E-stop is still the \
+             only thing that cuts motor power whether or not a controller listens.",
+            sent.join(" ")
+        )
+    } else {
+        format!(
+            "STOP PARTIAL \u{2014} sent ({}); FAILED ({}). USE THE E-STOP.",
+            sent.join(" "),
+            failed.join("; ")
+        )
+    };
+    match backend {
+        HeadBackendReading::Plc { file, backend } if !refused.is_empty() => {
+            let sent_list = if sent.is_empty() { "none".to_owned() } else { sent.join(" ") };
+            let failed_part = if failed.is_empty() {
+                String::new()
+            } else {
+                format!("FAILED ({}). ", failed.join("; "))
+            };
+            format!(
+                "STOP PARTIAL \u{2014} THE HEAD WAS NOT STOPPED. Sent to the gantry board: \
+                 ({sent_list}). NOT SENT to the head: {} says {backend}, so the vendor head \
+                 board's {} was refused, and this console has no stop for the head PLC \
+                 (pending decision 16). {failed_part}Stop legs: {}. USE THE E-STOP: it is \
+                 single-channel, has no external device monitoring and no guard interlock, \
+                 needs a person, and is the only stop known to reach all three controllers. \
+                 106r on the gantry board is inferred from the vendor's limit handler, not \
+                 captured, and its effect on a Z lift is unproven.",
+                file.display(),
+                refused.join(" "),
+                legs.summary()
+            )
+        }
+        HeadBackendReading::Unreadable { file, why } => format!(
+            "{vendor} NOTE: {} is present but this console cannot tell what it says ({why}), \
+             so the head half was sent as under vendor-udp.",
+            file.display()
+        ),
+        _ => vendor,
+    }
+}
+
+/// The legs as a JSON object, in the shape of the server's `stop_legs`:
+/// `{"zmc":{"st":..,"why":..},"gantry":{..},"head":{..},"acknowledged":n,"sent":n,"total":3}`.
+#[must_use]
+pub fn stop_legs_json(legs: &StopLegs) -> String {
+    let leg = |id: StopLegId| {
+        let l = legs.leg(id);
+        format!(
+            r#""{}":{{"st":{},"why":{}}}"#,
+            id.key(),
+            json_string(l.outcome().st()),
+            json_string(l.why())
+        )
+    };
+    format!(
+        r#"{{{},{},{},"acknowledged":{},"sent":{},"total":{}}}"#,
+        leg(StopLegId::MotionController),
+        leg(StopLegId::GantryBoard),
+        leg(StopLegId::Head),
+        legs.acknowledged(),
+        legs.sent(),
+        StopLegs::TOTAL
+    )
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::udp::encode_soft_stop_all;
+    use std::cell::{Cell, RefCell};
+    use std::path::PathBuf;
+
+    const OLD_OK: &str = "STOP sent (101n 102n 106r 106r). 106r goes to BOTH boards \u{2014} but \
+        it is inferred from the vendor's limit handler, not captured. The E-stop is still the \
+        only thing that cuts motor power whether or not a controller listens.";
+
+    fn plc(name: &str) -> HeadBackendReading {
+        HeadBackendReading::Plc {
+            file: PathBuf::from("head-backend.json"),
+            backend: name.to_owned(),
+        }
+    }
+
+    fn unreadable() -> HeadBackendReading {
+        HeadBackendReading::Unreadable {
+            file: PathBuf::from("head-backend.json"),
+            why: "it is not valid JSON (test)".to_owned(),
+        }
+    }
+
+    /// Run the real step list against a recording sender. `fail` names payloads whose
+    /// send fails.
+    fn run(
+        backend: HeadBackendReading,
+        fail: &[&str],
+    ) -> (SoftStopReport, Vec<(ControllerId, String)>) {
+        let log: RefCell<Vec<(ControllerId, String)>> = RefCell::new(Vec::new());
+        let report = run_soft_stop(
+            &encode_soft_stop_all(),
+            || backend,
+            |c, bytes| {
+                let p = String::from_utf8(bytes.to_vec()).unwrap();
+                log.borrow_mut().push((c, p.clone()));
+                if fail.contains(&p.as_str()) {
+                    Err("boom")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        (report, log.into_inner())
+    }
+
+    fn all_four() -> Vec<(ControllerId, String)> {
+        vec![
+            (ControllerId::Gantry, "101n".to_owned()),
+            (ControllerId::Gantry, "102n".to_owned()),
+            (ControllerId::Gantry, "106r".to_owned()),
+            (ControllerId::Head, "106r".to_owned()),
+        ]
+    }
+
+    #[test]
+    fn with_no_file_the_four_frames_go_out_in_order_and_the_line_is_the_old_line() {
+        let (r, log) = run(HeadBackendReading::NoFile, &[]);
+        assert_eq!(log, all_four());
+        assert_eq!(r.text, OLD_OK);
+        assert!(r.every_step_sent());
+        assert!(r.refused.is_empty() && r.failed.is_empty());
+        assert_eq!(r.sent, ["101n", "102n", "106r", "106r"]);
+    }
+
+    #[test]
+    fn a_vendor_udp_file_is_the_same_as_no_file() {
+        let (r, log) = run(HeadBackendReading::VendorUdp { file: PathBuf::from("hb.json") }, &[]);
+        assert_eq!(log, all_four());
+        assert_eq!(r.text, OLD_OK);
+    }
+
+    #[test]
+    fn the_steps_are_the_ones_encode_soft_stop_all_lists() {
+        // The runner adds no frame and drops none under vendor-udp.
+        let want: Vec<(ControllerId, String)> =
+            encode_soft_stop_all().into_iter().map(|s| (s.controller, s.payload)).collect();
+        let (_, log) = run(HeadBackendReading::NoFile, &[]);
+        assert_eq!(log, want);
+    }
+
+    #[test]
+    fn a_plc_backend_sends_no_head_frame_and_keeps_the_gantry_frames_in_order() {
+        for name in ["plc-sim", "plc-bench", "plc-t13", "plc-machine"] {
+            let (r, log) = run(plc(name), &[]);
+            assert_eq!(
+                log,
+                vec![
+                    (ControllerId::Gantry, "101n".to_owned()),
+                    (ControllerId::Gantry, "102n".to_owned()),
+                    (ControllerId::Gantry, "106r".to_owned()),
+                ],
+                "{name}"
+            );
+            assert!(log.iter().all(|(c, _)| *c == ControllerId::Gantry), "{name}");
+            assert_eq!(r.refused, ["106r"], "{name}");
+            assert_eq!(r.sent, ["101n", "102n", "106r"], "{name}");
+            assert!(!r.every_step_sent(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_plc_backend_says_that_the_head_was_not_stopped_and_keeps_the_residuals() {
+        let (r, _) = run(plc("plc-sim"), &[]);
+        for must in [
+            "THE HEAD WAS NOT STOPPED",
+            "plc-sim",
+            "head-backend.json",
+            "this console has no stop for the head PLC",
+            "pending decision 16",
+            "USE THE E-STOP",
+            "single-channel",
+            "no external device monitoring",
+            "no guard interlock",
+            "needs a person",
+            "inferred from the vendor's limit handler, not captured",
+            "unproven",
+            "0 of 3 acknowledged, 1 of 3 sent",
+        ] {
+            assert!(r.text.contains(must), "missing {must:?} in {:?}", r.text);
+        }
+        // The vendor line's claim is false here and must not appear.
+        assert!(!r.text.contains("BOTH boards"), "{}", r.text);
+        assert!(!r.text.contains("STOP sent"), "{}", r.text);
+    }
+
+    #[test]
+    fn under_a_plc_backend_the_head_leg_is_not_sent_and_the_gantry_leg_is_sent() {
+        let (r, _) = run(plc("plc-bench"), &[]);
+        assert_eq!(r.legs.leg(StopLegId::Head).outcome(), LegOutcome::NotSent);
+        assert!(r.legs.leg(StopLegId::Head).why().contains("pending decision 16"));
+        assert_eq!(r.legs.leg(StopLegId::GantryBoard).outcome(), LegOutcome::SentNotConfirmed);
+        assert_eq!(r.legs.leg(StopLegId::MotionController).outcome(), LegOutcome::NotSent);
+        assert_eq!(r.legs.acknowledged(), 0);
+        assert_eq!(r.legs.sent(), 1);
+    }
+
+    #[test]
+    fn under_vendor_udp_both_boards_are_sent_and_nothing_is_acknowledged() {
+        let (r, _) = run(HeadBackendReading::NoFile, &[]);
+        assert_eq!(r.legs.leg(StopLegId::GantryBoard).outcome(), LegOutcome::SentNotConfirmed);
+        assert_eq!(r.legs.leg(StopLegId::Head).outcome(), LegOutcome::SentNotConfirmed);
+        assert_eq!(r.legs.leg(StopLegId::MotionController).outcome(), LegOutcome::NotSent);
+        assert_eq!(r.legs.acknowledged(), 0);
+        assert_eq!(r.legs.sent(), 2);
+    }
+
+    #[test]
+    fn a_file_the_console_cannot_understand_leaves_the_head_frame_sent_and_says_so() {
+        let (r, log) = run(unreadable(), &[]);
+        assert_eq!(log, all_four(), "a stop is not dropped on a file that cannot be read");
+        assert!(r.refused.is_empty());
+        assert!(r.text.starts_with(OLD_OK), "{}", r.text);
+        assert!(r.text.contains("cannot tell what it says"), "{}", r.text);
+        assert!(r.text.contains("not valid JSON (test)"), "{}", r.text);
+        assert!(r.text.contains("sent as under vendor-udp"), "{}", r.text);
+        assert_eq!(r.legs.leg(StopLegId::Head).outcome(), LegOutcome::SentNotConfirmed);
+    }
+
+    #[test]
+    fn the_file_is_read_after_the_gantry_frames_and_once() {
+        // A two-head-step list proves "once"; the first three sends prove "not before".
+        let steps = vec![
+            SequenceStep {
+                controller: ControllerId::Gantry,
+                payload: "101n".to_owned(),
+                what: "t",
+                pause: std::time::Duration::ZERO,
+            },
+            SequenceStep {
+                controller: ControllerId::Gantry,
+                payload: "106r".to_owned(),
+                what: "t",
+                pause: std::time::Duration::ZERO,
+            },
+            SequenceStep {
+                controller: ControllerId::Head,
+                payload: "106r".to_owned(),
+                what: "t",
+                pause: std::time::Duration::ZERO,
+            },
+            SequenceStep {
+                controller: ControllerId::Head,
+                payload: "106r".to_owned(),
+                what: "t",
+                pause: std::time::Duration::ZERO,
+            },
+        ];
+        let reads = Cell::new(0usize);
+        let seen: RefCell<Vec<(ControllerId, usize)>> = RefCell::new(Vec::new());
+        let r = run_soft_stop(
+            &steps,
+            || {
+                reads.set(reads.get() + 1);
+                HeadBackendReading::NoFile
+            },
+            |c, _| {
+                seen.borrow_mut().push((c, reads.get()));
+                Ok::<(), String>(())
+            },
+        );
+        assert_eq!(reads.get(), 1, "read once");
+        let seen = seen.into_inner();
+        assert_eq!(seen.len(), 4);
+        for (c, reads_so_far) in &seen[..2] {
+            assert_eq!(*c, ControllerId::Gantry);
+            assert_eq!(*reads_so_far, 0, "the file is not read before a gantry frame");
+        }
+        assert_eq!(seen[2].1, 1);
+        assert_eq!(r.sent.len(), 4);
+    }
+
+    #[test]
+    fn a_stop_with_no_head_step_never_reads_the_file() {
+        let steps: Vec<SequenceStep> = encode_soft_stop_all()
+            .into_iter()
+            .filter(|s| s.controller == ControllerId::Gantry)
+            .collect();
+        let reads = Cell::new(0usize);
+        let r = run_soft_stop(
+            &steps,
+            || {
+                reads.set(reads.get() + 1);
+                plc("plc-sim")
+            },
+            |_, _| Ok::<(), String>(()),
+        );
+        assert_eq!(reads.get(), 0);
+        assert!(r.refused.is_empty());
+        assert_eq!(r.legs.leg(StopLegId::Head).outcome(), LegOutcome::NotSent);
+    }
+
+    #[test]
+    fn a_failed_gantry_frame_does_not_stop_the_rest_and_the_old_partial_line_is_used() {
+        let (r, log) = run(HeadBackendReading::NoFile, &["101n"]);
+        assert_eq!(log, all_four(), "every step is attempted");
+        assert_eq!(r.sent, ["102n", "106r", "106r"]);
+        assert_eq!(r.failed, ["101n to Gantry: boom"]);
+        assert_eq!(
+            r.text,
+            "STOP PARTIAL \u{2014} sent (102n 106r 106r); FAILED (101n to Gantry: boom). \
+             USE THE E-STOP."
+        );
+        assert!(!r.every_step_sent());
+        assert_eq!(r.legs.leg(StopLegId::GantryBoard).outcome(), LegOutcome::NotSent);
+        assert!(r.legs.leg(StopLegId::GantryBoard).why().contains("1 of 3"));
+        assert_eq!(r.legs.leg(StopLegId::Head).outcome(), LegOutcome::SentNotConfirmed);
+        assert_eq!(
+            r.legs.leg(StopLegId::Head).why(),
+            "the head board frame left this PC; the head board acknowledges nothing"
+        );
+        assert_eq!(
+            r.legs.leg(StopLegId::GantryBoard).why(),
+            "1 of 3 gantry board frames did not leave this PC"
+        );
+    }
+
+    #[test]
+    fn a_failed_head_frame_under_vendor_udp_is_a_not_sent_head_leg() {
+        let (r, _) = run(HeadBackendReading::NoFile, &["106r"]);
+        // Both 106r sends fail here (the fake keys on the payload), so the gantry leg also
+        // misses one frame.
+        assert_eq!(r.failed.len(), 2);
+        assert_eq!(r.legs.leg(StopLegId::Head).outcome(), LegOutcome::NotSent);
+        assert_eq!(r.legs.leg(StopLegId::Head).why(), "the head board frame did not leave this PC");
+    }
+
+    #[test]
+    fn under_a_plc_backend_a_gantry_failure_is_reported_too() {
+        let (r, log) = run(plc("plc-sim"), &["102n"]);
+        assert_eq!(log.len(), 3);
+        assert_eq!(r.failed, ["102n to Gantry: boom"]);
+        assert!(r.text.contains("FAILED (102n to Gantry: boom)"), "{}", r.text);
+        assert!(r.text.contains("THE HEAD WAS NOT STOPPED"), "{}", r.text);
+        assert_eq!(r.legs.sent(), 0);
+        assert!(r.text.contains("0 of 3 sent"), "{}", r.text);
+    }
+
+    #[test]
+    fn under_a_plc_backend_with_nothing_sent_the_line_says_none() {
+        let (r, _) = run(plc("plc-sim"), &["101n", "102n", "106r"]);
+        assert!(r.sent.is_empty());
+        assert!(r.text.contains("Sent to the gantry board: (none)"), "{}", r.text);
+    }
+
+    #[test]
+    fn the_legs_json_has_the_servers_shape() {
+        let (r, _) = run(plc("plc-sim"), &[]);
+        let j = stop_legs_json(&r.legs);
+        assert!(j.starts_with(r#"{"zmc":{"st":"NOT SENT","why":""#), "{j}");
+        assert!(
+            j.contains(r#""gantry":{"st":"SENT NOT CONFIRMED","why":"all 3 gantry board frames"#),
+            "{j}"
+        );
+        assert!(j.contains(r#""head":{"st":"NOT SENT","why":""#), "{j}");
+        assert!(j.ends_with(r#""acknowledged":0,"sent":1,"total":3}"#), "{j}");
+    }
+
+    #[test]
+    fn json_strings_are_escaped() {
+        assert_eq!(json_string("a\"b\\c\nd\te\u{1}"), r#""a\"b\\c\nd\te\u0001""#);
+    }
+}

@@ -9,6 +9,8 @@ description = "Host side of the wire to the STM32F407: the live UDP/ASCII link t
 [dependencies]
 smt-contract = { path = "../smt-contract" }
 smt-protocol = { path = "../smt-protocol" }
+# JSON for head-backend.json (src/head_backend.rs). Parsing only; no I/O of its own.
+serde_json = "1"
 # No serial-port dependency. The byte transport is a trait (see transport.rs); the real
 # RS-232 port is a thin adapter added on the target host, so this crate stays fully
 # host-testable with a mock and pulls nothing that needs libudev/hardware to build.

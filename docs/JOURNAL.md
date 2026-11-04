@@ -2895,6 +2895,10 @@ Step S10b of `docs/HEAD-BACKEND.md` writes the server side of the gantry token. 
 
 Step S10d of `docs/HEAD-BACKEND.md` writes the Persian text of `gantry_board_zmc_owns_axes` in the two page tables, `REFUSAL_CODE_FA` and `VCAL_CODE_FA`, pulled forward from step S13 under the S10c blocker and labelled pending the owner's native review. The design has no row for S10d, so the step's scope is the workflow's brief, as its entry in `docs/SAFETY-RESIDUALS.md` (step S10d) states. No journal row, kind, cause or classifier version changes, and the server's refusal and its English text are not touched. The check results are in that entry's addendum.
 
+### Where the head-backend design was silent (step S11)
+
+Step S11 of `docs/HEAD-BACKEND.md` is partial. It writes the datum and arm refusals that need no sidecar verb and no open decision, and leaves the arm sequence, the Reset dialog and the sidecar verbs for later steps. Four things are not in the design as written, and each is in the S11 entry of `docs/SAFETY-RESIDUALS.md`. The Reset route's check on `$script:armRefusal` goes straight after Invoke-Arm and before the drive-state sync, so a refused arm does not touch the ZMC. The ARM route answers `head_plc_not_armed` with the check's text, which the design names but does not word. The two routes clear `$script:armRefusal` before they call Invoke-Arm, not inside it, because the isolation test pins Invoke-Arm's first statement. And the nozzle gate's `nozzle_unconfirmed` is a COUNT_VALID test only until the suspect state of the E-stop proxy exists, which the design gives as the second half of z_unhomed. No journal kind or cause is added.
+
 ## Not yet run on the machine PC
 
 Everything above is tested on Linux. These Windows behaviours are not, and need a run on the

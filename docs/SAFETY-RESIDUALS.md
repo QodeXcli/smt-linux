@@ -7021,3 +7021,50 @@ The residuals of the S10b entry stand, unchanged. A passing run shows that the c
 **Not run.** Windows PowerShell 5.1 is not available here, and no `.ps1` file changed in this step, so the 5.1 check has nothing new to read. The golden file is still missing. No PowerShell test in this step reached a machine address, sent a frame or commanded motion.
 
 **Residuals.** The residuals listed in the S10d entry stand, unchanged. Items 2 to 8 of the S10c open list stand unchanged. Item 1 is pending the owner's native review, as the entry records.
+
+## 2026-11-03 (software, nothing fitted) - step S11: the datum and arm refusals under the head PLC (partial)
+
+**Scope.** The S11 row of `docs/HEAD-BACKEND.md` section 10 is the head PLC's arm, reset and datum layer. It is far larger than one committed step: the arm sequence (`Invoke-HeadPlcArm`, section 4.2), the sidecar verbs it needs, `Invoke-HeadInitPlc`, the Reset dialog and its answers, the parked declaration, the E-stop proxy keyed on events, the margin of section 2.5 and the unticked stop. This step writes the part of the row that refuses and sends nothing, and that needs neither a sidecar verb nor an open decision. The row is not complete. Its status is partial, and what is open is listed at the end of this entry.
+
+**What the step changes (the code commit carries it).**
+1. **The Reset route** (`/api/datum/reset`). When Invoke-Arm leaves `$script:armRefusal` set, the route answers "Reset stopped before anything moved: the head PLC was not armed: <check>. Nothing was enabled." with the check's code, and goes no further. The check comes straight after Invoke-Arm and before the drive-state sync that followed it, so a refused arm does not touch the ZMC. The design (section 4.2) puts the check before the gantry-not-live line, and that line stays where it was, after the sync, for an arm that does not refuse.
+2. **The ARM route** (`/api/arm`). When the arm did not take because the head PLC refused it, the route answers `head_plc_not_armed` with the check's text, not with the previous message.
+3. **`$script:armRefusal` is cleared** before each of the two routes calls Invoke-Arm, so a refusal from an earlier press is not reported again. Invoke-Arm itself is not edited: its first statement stays the backend refusal, which `scripts/test_head_backend_isolation.ps1` pins.
+4. **`/api/head/z-zero-here` is refused under plc** with `head_plc_z_zero_use_reset` (section 4.7). This is decision 20's recommended option, labelled "pending decision 20" in the code. Decision 20 is not decided.
+5. **`/api/head/z-timing` is refused under plc** with `head_plc_no_z_timing` (section 4.7). The route waits for the vendor head board's z reports on UDP 6666, which a head PLC does not send.
+6. **`Get-NozzleWorkGate` under plc** refuses `nozzle_moving` while a Z move ticket on the nozzle's axis is SUBMITTED, QUEUED, WRITING or ACKED, and `nozzle_unconfirmed` while the nozzle's COUNT_VALID bit is clear or no PLC status is held (fail closed). The plc checks run before the vendor checks. Under vendor-udp they do not run.
+7. **`scripts/test_head_plc_reset.ps1`** is created. It has static checks of the order of the three routes and of the gate's text, and by-value checks of the refusal helper and of the gate, each with the backend and the link stubbed.
+
+**What the step does not change.**
+- `vendor-udp` stays the default. Its frames, their order and its texts are unchanged: every new check is behind the backend test.
+- No frame is sent to any machine address. No motion is commanded. No PLC is written. Nothing is powered. The new code sends nothing and adds no sidecar line.
+- ARM under plc is still refused with "head PLC not wired", because the arm sequence does not exist. The machine still cannot be armed under plc.
+- Not written in this step: `Invoke-HeadPlcArm` and the four guard lines of `scripts/test_head_plc_mutation.ps1` that the row names; the sidecar verbs RESOLVE, ACKRESTART, ARM, CLEAR_FAULT and SET_COUNT (the sidecar's REQ takes MOVE_ABS, MOVE_REL and VALVE_SET only); `Invoke-HeadInitPlc`; the Reset dialog and its answers; the unticked stop with `nozzle_not_declared`; `head.reset_declared`; the parked declaration of decision 17; `head_needs_reset` narrowed under plc; the plc text of `Get-HeadRebootedText`; the E-stop proxy keyed on events; the suspect state; the margin of section 2.5; the assisted raise; the Persian texts of the new codes (step S13); and the CFG_Z_LIMIT_LO source change.
+- Decision 15 stays option A. Decision 16 is not decided, and this step does not cite it. Decision 17 is not decided: `r8ok=` is still 0, so every grant under plc is still refused `r8_undeclared`. Decision 20 is labelled pending.
+- No journal kind, cause or classifier version changes. `docs/HEAD-PLC-GATE.json` is not touched, no line between the gate markers is written, and the verdict stays NO-GO.
+
+**Residuals, restated and not softened.**
+- ⚠ The new refusals are host software, and that software may itself have failed. They are not a safety function. A refusal stops a host route from writing a belief or from running a check. It does not stop a device, and nothing on the head PLC, the ZMC or a drive enforces it.
+- ⚠ Under plc, the nozzle gate's `nozzle_unconfirmed` is a COUNT_VALID test only. A suspect nozzle keeps COUNT_VALID on the PLC (residual 10), and the suspect state that would catch it belongs to the E-stop proxy, which is not in the code. This gate is therefore a partial answer to the design's z_unhomed, not the whole of it.
+- ⚠ A Z height under plc is still a belief. The Z axes are open loop, and nothing measures where a carriage is. The refusals do not turn a belief into a measurement.
+- ⚠ This software cannot arm the head PLC yet, so none of these refusals is reached on a machine that is moving. Their presence in the code is not a claim that the machine has been commissioned with them.
+- The E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers. There is no external device monitoring (EDM) and no guard interlock. No controller or drive enforces a travel limit. Racking (Y1 against Y2) is undetected. The vendor boards acknowledge nothing. The effect of 106r on a Z lift is unproven. Residual 8 (a stop that two of three controllers accept) stays open. Residual 13 (under plc no home sensor confirms a nozzle's top) stays as the owner's recorded decision, decision 15, option A.
+
+**Checks, planned.** Before the code commit: the Python suite, `python3 -I -m unittest discover -s head-plc/host -p "test_head_*.py"`. After the code: `scripts/test_head_plc_reset.ps1`, then the PowerShell tests that read the three routes, Invoke-Arm, the ARM route or Get-NozzleWorkGate (`test_board_reports.ps1`, `test_head_backend_isolation.ps1`, `test_head_plc_interlock.ps1`, `test_head_plc_mutation.ps1`, `test_interlocks.ps1`, `test_event_log.ps1`, `test_cycle_http.ps1`, `test_supervision.ps1`), and the full suite `scripts/run_ps_tests.ps1 -Node /opt/node22/bin/node -TimeoutSec 280` under pwsh 7.4.14, run in the background. The results go in an addendum to this entry, in the code commit. Windows PowerShell 5.1 is not available here, so the new code is checked against the 5.1 rules by reading. No PowerShell test is recorded as passed unless its own output in this run shows the pass.
+
+**Commit order.** This entry, the in-place marks in `docs/HEAD-BACKEND.md` (sections 10, 12.17 and 12.20), the line in `head-plc/INTERFACE.md` section 4.8 and the paragraph in `docs/JOURNAL.md` form the first commit, "SAFETY-RESIDUALS and design docs: step S11". The code, the tests and the addendum form the second, "step S11: the datum and arm refusals under the head PLC (partial)". The push sends the two once, with no force and no history rewrite.
+
+**Open, with the review that owns each.**
+1. `Invoke-HeadPlcArm` (section 4.2), its STOP-served exit, and the four guard lines of `test_head_plc_mutation.ps1`. It needs item 2 first.
+2. The sidecar verbs. Section 2.3 fixes RESOLVE and ACKRESTART. It does not fix ARM, CLEAR_FAULT, SET_COUNT or DISARM as REQ operations, nor the field that would carry CLEAR_FAULT's epoch. A design entry should record those before any code.
+3. Section 11.1: how the sidecar clears a SEQ that a previous sidecar left written and not consumed. Until it is recorded, the arm sequence refuses with `head_plc_unresolved_command`.
+4. The margin of the auto-raise DONE bound (section 4.2 step 2, section 2.5). The design names it as a proposal to be set in S11. It is not set here.
+5. Decision 17 (nozzles 5 and 7). Option A is in the code from S9b and S10b. Its Reset declaration is not written, and the decision is not recorded. Section 12.17 says it must be recorded before S11 merges. The owner.
+6. The Reset dialog (`webui/index.html`, section 4.3), its answers on the Reset request checked against ST at use, and the Persian texts of every new code (step S13), which the owner's native review must confirm.
+7. The unticked stop (`nozzle_not_declared`), `head.reset_declared` and the parked declaration.
+8. `head_needs_reset` narrowed under plc (section 4.1), and the plc text of `Get-HeadRebootedText`.
+9. The E-stop proxy keyed on events (section 4.5). Item 9 and the suspect state of residual 10 are what make the gate's z_unhomed complete.
+10. The assisted raise, which stays off until T8 sets the margin (section 4.4).
+11. The CFG_Z_LIMIT_LO source from `$headCfg.z_max_down_mm` (no loader change), which the arm config needs.
+12. Windows PowerShell 5.1 has not run any test. The new code is checked by reading only.
+13. The commit trailer. The harness asked for a `Co-Authored-By` line that names the model. Rule 9 of the brief forbids a model name in a commit or a file, so the commits carry `Co-Authored-By: Claude <noreply@anthropic.com>`, as the S10c and S10d commits do. This is item 9 of the S10c entry, and it stays open for the owner.

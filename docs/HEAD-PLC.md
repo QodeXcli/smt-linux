@@ -560,6 +560,7 @@ The register contract is `head-plc/INTERFACE.md`. Its properties:
   head and **bypasses the stop gate**. Re-point it or remove it. The Rust console's `106r` UDP
   sender (`smt-link/src/udp.rs:1035`) and the UI strings that name the head also change. The
   lower lamp (`10190q`/`10190k`) is on the gantry board and does not change.
+  *(Written in place by step S13, `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S13): `camera_service.py` no longer sends `1025q`/`1025k` when `head-backend.json` names a PLC backend, and `/api/camera/light` answers `lamp_no_driver`. The Rust console's `106r` sender is step S15's and is not touched.)*
 - **Tests and simulator that must change.** 31 scripts reference `Send-Head-Udp` or
   `machine_sim.ps1`. 16 test scripts define their own stand-in `Send-Head-Udp`
   (`test_event_log`, `test_server_start`, `test_board_reports`, `test_stop_during_homing`,
@@ -610,6 +611,7 @@ nothing in `webui-server.ps1` or `cycle.ps1` is touched by the design yet.
 - **The upper lamp and the Rust console.** `camera_service.py`'s lamp frames are handled in step S13
   (§3.6 there). In step S15 (§10 there) the Rust console refuses the head half of its soft stop, the
   `106r` sender named above, when the backend file says PLC, and says so.
+  *(Written in place by step S13: the lamp half of that sentence. The upper lamp is dark under a PLC backend until G3, and the page says so once per session.)*
 
 The call-site table above stays as it is; the design's own per-site table is `docs/HEAD-BACKEND.md` §3.3.
 

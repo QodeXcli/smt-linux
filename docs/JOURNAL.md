@@ -2905,6 +2905,10 @@ Step S10d of `docs/HEAD-BACKEND.md` writes the Persian text of `gantry_board_zmc
 
 Step S11 of `docs/HEAD-BACKEND.md` is partial. It writes the datum and arm refusals that need no sidecar verb and no open decision, and leaves the arm sequence, the Reset dialog and the sidecar verbs for later steps. Four things are not in the design as written, and each is in the S11 entry of `docs/SAFETY-RESIDUALS.md`. The Reset route's check on `$script:armRefusal` goes straight after Invoke-Arm and before the drive-state sync, so a refused arm does not touch the ZMC. The ARM route answers `head_plc_not_armed` with the check's text, which the design names but does not word. The two routes clear `$script:armRefusal` before they call Invoke-Arm, not inside it, because the isolation test pins Invoke-Arm's first statement. And the nozzle gate's `nozzle_unconfirmed` is a COUNT_VALID test only until the suspect state of the E-stop proxy exists, which the design gives as the second half of z_unhomed. No journal kind or cause is added.
 
+### Where the head-backend design was silent (step S13)
+
+Step S13 of `docs/HEAD-BACKEND.md` gives the six head-PLC titles that say "(English until step S13)" a Persian title: the kinds `head.plc_link`, `head.plc_fault` and `head.plc_ticket` and the causes `head_plc_link_lost`, `head_plc_watchdog` and `head_plc_fault`. The titles are upserted at every start, so no classifier rule, no row, no severity and no category changes, and `CLASSIFIER_VERSION` stays 22. Because `scripts/test_journal_store.py` requires each row of the cause table to state its cause exactly as `CAUSES` does, the three cause rows and the three kind rows above are changed in the code commit together with `journal_store.py`, not marked in place, and the kind rows keep the prefix that the test checks. The design names no Persian title; the six are the step's own, pending the owner's native review. The check results are in the addendum to the S13 entry of `docs/SAFETY-RESIDUALS.md`.
+
 ## Not yet run on the machine PC
 
 Everything above is tested on Linux. These Windows behaviours are not, and need a run on the

@@ -2922,6 +2922,11 @@ function headResetFa(msg) {
 // single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit;
 // racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
 //
+// Step S11e (docs/HEAD-BACKEND.md section 4.1; docs/SAFETY-RESIDUALS.md, 2026-11-04, step S11e): a nozzle the server reports suspect (a PLC restart, a link loss, an
+// abort, a command that was written and never confirmed, or an event the E-stop proxy guesses at, since it was last declared) keeps COUNT_VALID on the PLC and is still
+// asked here, like one whose count is invalid, with the server's reason shown as data. Residual 10 is narrowed, not closed: an idle axis that fell with no event seen is
+// not suspect, and the E-stop proxy is a guess about an event, not a measurement of the E-stop.
+//
 // PENDING THE OWNER'S NATIVE REVIEW: no native speaker has read any Persian label below. Built with textContent only; the server's English reasons are
 // shown as data. Under vendor-udp the dialog is not opened and the Reset asks what it asked before.
 const HEAD_PLC_RESET_DLG_FA = {
@@ -2938,6 +2943,7 @@ const HEAD_PLC_RESET_DLG_FA = {
   faultTick: 'این خطا را دیدم و پاک‌شدنش را می‌پذیرم (بدون این تیک ریست رد می‌شود).',
   homed: 'نازل‌های {list}: شمارش معتبر دارند و روی صفر (بالا) هستند.',
   raise: 'نازل‌های {list}: شمارش معتبر دارند و پایین‌تر از صفرند؛ ریست آن‌ها را با شمارش PLC بالا می‌برد (فرمان به PLC است، نه اندازه‌گیری).',
+  suspect: 'نازل‌های {list}: PLC هد برایشان شمارش معتبر نگه داشته، ولی پس از آن رویدادی دیده شده که ممکن است آن‌ها را جابه‌جا کرده باشد (راه‌اندازی دوبارهٔ PLC، قطع ارتباط، توقف نیمه‌کاره، فرمان تأییدنشده یا رویدادی که قطع اضطراری را حدس می‌زند). این شمارش «معلوم» به حساب نمی‌آید.',
   askHead: 'نازل‌هایی که ارتفاعشان معلوم نیست. به هر نازل نگاه کنید و فقط اگر بالای بالاست (روی سنسور یا ته‌بند بالا) تیکش را بزنید:',
   askAll: 'به همهٔ این نازل‌ها نگاه کردم و همه بالا هستند.',
   askOne: 'نازل {n}: نگاه کردم، بالای بالاست.',
@@ -2963,7 +2969,7 @@ function headPlcResetModel(s) {
   const plc = backend === 'plc-sim' || backend === 'plc-bench';
   const blk = (s && s.head_plc && typeof s.head_plc === 'object') ? s.head_plc : null;
   const m = { plc, backend, shown: !!(plc && blk), armedNow: !!(s && s.armed && s.gantry_enabled), state: '', boot: -1, bootAck: -1, restart: null, unresolved: null, fault: null,
-    homed: [], raise: [], ask: [], other: [], parked: [], r8Declared: false, assisted: { offered: false, margin: null } };
+    homed: [], raise: [], ask: [], suspect: [], other: [], parked: [], r8Declared: false, assisted: { offered: false, margin: null } };
   if (!m.shown) return m;
   m.state = typeof blk.state === 'string' ? blk.state : '';
   m.boot = Number.isInteger(blk.boot) ? blk.boot : -1;
@@ -2975,9 +2981,10 @@ function headPlcResetModel(s) {
   if (f && typeof f === 'object') m.fault = { code: Number.isInteger(f.code) ? f.code : -1, text: String(f.text === undefined ? '' : f.text) };
   for (const r of (Array.isArray(blk.nozzles) ? blk.nozzles : [])) {
     if (!r || typeof r !== 'object' || !Number.isInteger(r.n)) continue;
-    const row = { n: r.n, count: Number.isInteger(r.count) ? r.count : 0, cv: r.cv === true, reason: String(r.reason === undefined ? '' : r.reason) };
+    const row = { n: r.n, count: Number.isInteger(r.count) ? r.count : 0, cv: r.cv === true, suspect: r.suspect === true, reason: String(r.reason === undefined ? '' : r.reason) };
     if (r.parked === true) continue;
-    if (r.homed === true) m.homed.push(row);
+    if (row.suspect) { m.ask.push(row); m.suspect.push(row); }
+    else if (r.homed === true) m.homed.push(row);
     else if (r.raise === true) m.raise.push(row);
     else if (!row.cv) m.ask.push(row);
     else m.other.push(row);
@@ -3043,6 +3050,10 @@ function headPlcResetBuild(m, doc, armLine) {
     if (m.fault) { line(headPlcResetFill(D.fault, { code: m.fault.code >= 0 ? faNum(m.fault.code) : '؟', text: m.fault.text }), 'margin:6px 0;color:#ff7b72'); if (m.fault.code >= 0) tick('fault', D.faultTick); }
     if (m.homed.length) line(headPlcResetFill(D.homed, { list: nums(m.homed) }));
     if (m.raise.length) line(headPlcResetFill(D.raise, { list: nums(m.raise) }));
+    if (m.suspect.length) {
+      line(headPlcResetFill(D.suspect, { list: nums(m.suspect) }), 'margin:6px 0;color:#ff7b72');
+      for (const r of m.suspect) { const e = line(headPlcResetFill(D.other, { n: faNum(r.n), reason: r.reason }), 'margin:2px 0;color:#f0c674'); e.dir = 'ltr'; }
+    }
     if (m.ask.length) {
       line(D.askHead, 'margin:10px 0 4px;color:#f0c674');
       const all = tick('all', D.askAll);

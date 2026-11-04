@@ -14,6 +14,9 @@
 // question it asked before and sends the bare route. Every check that a one-line edit of the page can defeat has a mutant: the page is edited and the checks
 // must fail.
 //
+// Step S11e (docs/HEAD-BACKEND.md section 4.1): a nozzle row the server marks suspect is asked (it gets a box and a line with the server's reason as data) whatever
+// else the row says (a valid count, homed, raised by count), and a parked nozzle is not asked even when its row says suspect.
+//
 // WARNING A green run says the page's dialog turns the answers it is given into the request its code intends. It says nothing about the machine, and a tick
 // is the operator's word: nothing measures that a nozzle is at its top (residual 13), and the PLC takes SET_COUNT 0 as the zero. The dialog is a form: it stops
 // nothing and is not a safety function, and the server enforces what it enforced before. The Persian labels are pending the owner's native review. The
@@ -162,6 +165,14 @@ async function checks(block, press) {
     check(m3.unresolved && m3.unresolved.unknown === true, '(1) an unresolved command without a sequence is unknown');
     const m4 = mod(status({ boot: 'x', nozzles: [null, 5, { n: 'a' }, row(2, { cv: false })] }));
     check(m4.boot === -1 && JSON.stringify(m4.ask.map(r => r.n)) === '[2]', '(1) a value that is not a whole number reads as missing and a nozzle row that is not an object is skipped');
+    // Step S11e: suspect rows.
+    const ms = mod(status({ nozzles: [row(1, { homed: true }), row(2, { suspect: true, suspect_cause: 'abort', reason: 'it is suspect (an abort)' }), row(3, { suspect: true, homed: true }),
+      row(4, { suspect: true, raise: true, count: -5 }), row(5, { parked: true, cv: false, suspect: true }), row(6, { count: -40, reason: 'count below zero and no raise offered' }), row(8, { homed: true })] }));
+    check(JSON.stringify(ms.suspect.map(r => r.n)) === '[2,3,4]' && JSON.stringify(ms.ask.map(r => r.n)) === '[2,3,4]', '(1) a suspect nozzle with a valid count is asked, even when its row says homed or raise', JSON.stringify(ms.ask.map(r => r.n)));
+    check(JSON.stringify(ms.homed.map(r => r.n)) === '[1,8]' && ms.raise.length === 0 && JSON.stringify(ms.other.map(r => r.n)) === '[6]', '(1) ... and the others stay where they were (homed 1 and 8, no raise, nozzle 6 other)');
+    check(!ms.ask.some(r => r.n === 5) && !ms.suspect.some(r => r.n === 5), '(1) a parked nozzle is not asked even when its row says suspect');
+    check(ms.suspect[0].reason === 'it is suspect (an abort)', '(1) the suspect row carries the server reason');
+    check(m.suspect.length === 0, '(1) a quiet status has no suspect nozzle');
   }
 
   // 2. the query
@@ -193,6 +204,12 @@ async function checks(block, press) {
     check(q(decl, { r8: true }) === '', '(2) the parked look is not sent once the pair is declared in this boot');
     const nopark = status({ parked: [] });
     check(q(nopark, { r8: true }) === '', '(2) the parked look is not sent when no nozzle is parked');
+    // Step S11e: a suspect nozzle is declared by its tick, like an invalid one, and by nothing else.
+    const susp = status({ nozzles: [row(1, { homed: true }), row(2, { suspect: true }), row(3, { suspect: true, homed: true }), row(6, { count: -40 })] });
+    check(q(susp, { nozzles: { 2: true } }) === '?declared=2', '(2) the tick of a suspect nozzle goes as declared');
+    check(q(susp, { nozzles: { 3: true, 2: true } }) === '?declared=2:3', '(2) ticks of two suspect nozzles go ascending');
+    check(q(susp, { nozzles: { 1: true, 6: true } }) === '', '(2) a tick for a nozzle that is neither suspect nor unknown sends nothing');
+    check(q(susp, {}) === '', '(2) a suspect nozzle that is not ticked is not declared');
   }
 
   // 3. the dialog's DOM
@@ -239,6 +256,18 @@ async function checks(block, press) {
     const unk = build(status({ unresolved: { seq: '', op: 'MOVE_REL', unknown: true } }), '');
     const uids = allBoxes(unk.root).map(b => b.id);
     check(!uids.includes('hprd_unresolved') && textOf(unk.root).includes('Disarm'), '(3) an unresolved command with no sequence has no box and says to Disarm');
+    // Step S11e: a suspect nozzle gets its line, the server's reason as data and a box.
+    const sd = build(status({ nozzles: [row(1, { homed: true }), row(2, { suspect: true, suspect_cause: 'abort', reason: 'it is suspect (an abort)' }), row(3, { cv: false })] }), '');
+    const sdTxt = textOf(sd.root);
+    const sids = allBoxes(sd.root).map(b => b.id).sort();
+    check(sdTxt.includes('رویدادی دیده شده') && sdTxt.includes('نازل‌های ۲:'), '(3) a suspect nozzle is named in the suspect line', sdTxt.slice(0, 80));
+    check(sdTxt.includes('it is suspect (an abort)'), '(3) ... with the server reason shown as data');
+    let rsn = null; walk(sd.root, x => { if (x._text === 'نازل ۲: it is suspect (an abort)') rsn = x; });
+    check(rsn !== null && rsn.dir === 'ltr', '(3) ... in a left-to-right line');
+    check(JSON.stringify(sids) === JSON.stringify(['hprd_all', 'hprd_n2', 'hprd_n3', 'hprd_r8'].sort()), '(3) ... and it gets a box, with the invalid-count nozzle, the all box and the parked look', sids.join(','));
+    check(!txt.includes('رویدادی دیده شده'), '(3) a quiet status shows no suspect line');
+    byId(sd.root, 'hprd_n2').checked = true;
+    check(sd.ticks().nozzles[2] === true, '(3) ticks() reads the box of a suspect nozzle');
   }
 
   // 4. the dialog's flow
@@ -350,6 +379,11 @@ const mutants = [
   ['parked-asked', 'b', "    if (r.parked === true) continue;\n", ''],
   ['parked-always-boxed', 'b', "      if (m.r8Declared) line(D.parkedDone);\n      else tick('r8', D.parkedTick);", "      tick('r8', D.parkedTick);"],
   ['other-nozzle-ticked', 'b', "    else if (!row.cv) m.ask.push(row);\n    else m.other.push(row);", "    else m.ask.push(row);"],
+  ['suspect-not-asked', 'b', "if (row.suspect) { m.ask.push(row); m.suspect.push(row); }", "if (false) { m.suspect.push(row); }"],
+  ['suspect-after-homed', 'b', "    if (row.suspect) { m.ask.push(row); m.suspect.push(row); }\n    else if (r.homed === true) m.homed.push(row);", "    if (r.homed === true) m.homed.push(row);\n    else if (row.suspect) { m.ask.push(row); m.suspect.push(row); }"],
+  ['suspect-from-count-valid', 'b', "suspect: r.suspect === true, reason", "suspect: r.suspect === true && r.cv !== true, reason"],
+  ['suspect-line-dropped', 'b', "    if (m.suspect.length) {\n", "    if (false) {\n"],
+  ['suspect-reason-dropped', 'b', "for (const r of m.suspect) { const e = line(", "for (const r of []) { const e = line("],
   ['one-dialog-only-dropped', 'b', "    if (headPlcResetDlgOpen) { resolve(null); return; }\n", ''],
   ['build-failure-rejects', 'b', "      headPlcResetDlgOpen = false;\n      resolve(null);\n    }\n  });", "      headPlcResetDlgOpen = false;\n      throw e;\n    }\n  });"],
   ['press-bare-route', 'p', "api('/api/datum/reset' + resetQuery)", "api('/api/datum/reset')"],

@@ -1745,10 +1745,15 @@ function Get-HeadPlcZCounts($fields) {
 }
 
 # Whether the ST line says that the count of an axis is valid: bit a of the cv mask.
-function Test-HeadPlcCountValid($fields, [int]$axis) {
+# [Written in place by step S11e (docs/HEAD-BACKEND.md section 4.1): the plain call is still the PLC's bit and nothing else, because the Reset's confirmation of a
+# SET_COUNT reads the same bit. With $unlessSuspect true the answer is z_known: the bit is set and the axis is not suspect (the host's mask, or the suspect= word of
+# the status that is passed). A suspect axis keeps its bit on the PLC (residual 10), so the gate and the builders ask with $unlessSuspect. WARNING: not a safety function.]
+function Test-HeadPlcCountValid($fields, [int]$axis, [bool]$unlessSuspect = $false) {
     $cv = Get-HeadPlcNumField $fields 'cv'
     if ($cv -lt 0) { return $false }
-    return ((($cv -shr $axis) -band 1) -eq 1)
+    if ((($cv -shr $axis) -band 1) -ne 1) { return $false }
+    if ($unlessSuspect -and (Test-HeadPlcAxisSuspect $axis $fields)) { return $false }
+    return $true
 }
 
 # Whether a move ticket that is not yet DONE sits on an axis: SUBMITTED, QUEUED, WRITING or ACKED, the states the beliefs read.
@@ -1796,7 +1801,8 @@ function New-HeadPlcZMoveOp([int]$noz, [long]$steps, [long]$curHost, $hostPpm, $
     if (($null -eq $zSpeed) -or ($null -eq $zAccel)) { return (New-HeadPlcRefusal 'head_plc_window' 'plc.motion has no z_speed or z_accel. Nothing was sent.') }
     $axis = $noz - 1
     $counts = Get-HeadPlcZCounts $fields
-    $known = (($null -ne $counts) -and (Test-HeadPlcCountValid $fields $axis))
+    # Step S11e (section 4.1): z_known is COUNT_VALID and not suspect. A suspect nozzle takes only the capped MOVE_REL up, below, and never a MOVE_ABS.
+    $known = (($null -ne $counts) -and (Test-HeadPlcCountValid $fields $axis $true))
     $mm = [double]$steps / [double]$hostPpm
     if (-not $known) {
         $cap = 2.0
@@ -1846,7 +1852,8 @@ function Get-HeadPlcZSyncPlan($tickets, $fields, $hostPpm, $plcPpm) {
     for ($n = 1; $n -le 8; $n++) {
         $axis = $n - 1
         $row = @{ nozzle = $n; set = $false; steps = [long]0 }
-        if (($null -ne $counts) -and (Test-HeadPlcCountValid $fields $axis) -and (-not (Test-HeadPlcAxisPending $tickets $axis))) {
+        # Step S11e: a suspect count is not copied into the vendor record (z_known, not the bit alone).
+        if (($null -ne $counts) -and (Test-HeadPlcCountValid $fields $axis $true) -and (-not (Test-HeadPlcAxisPending $tickets $axis))) {
             $h = ConvertFrom-HeadPlcCount ([long]$counts[$axis]) $hostPpm $plcPpm
             if ($null -ne $h) { $row.set = $true; $row.steps = [long]$h }
         }
@@ -3264,6 +3271,11 @@ function Step-HeadPlcLink([bool]$armed) {
         # Step S11d (section 3.4): the parked pair's declaration made by the Reset is cleared when BOOT_COUNT is not the one it was made under, or the link
         # is lost. The E-stop proxy event is the third trigger and is step S11e. A host belief, not a measurement of a lift (residual 12).
         [void](Update-HeadPlcR8Declared $hl)
+        # Step S11e (section 4.5): the suspect state's edges and the SUSPECT line. A throw here is not allowed to leave a nozzle taken as known: every fitted Z is marked and
+        # the pass goes on. The E-stop proxy event is marked by Note-HeadPlcEStopEvent, called from the two stop-path functions of webui-server.ps1 before the safe state.
+        try { Update-HeadPlcSuspect $hl $now } catch {
+            try { [void](Add-HeadPlcSuspect (Get-HeadPlcSuspectFitAxes) 'update_failed' '') } catch { }
+        }
         return (Get-HeadPlcStepCause $armed $hl $now)
     } catch {
         $hl.lost = $true
@@ -3315,7 +3327,8 @@ function Test-HeadPlcNozzleReady([int]$nozzle, $fields) {
     if (Test-HeadPlcNozzleParked $nozzle) { return $false }
     $counts = Get-HeadPlcZCounts $fields
     if ($null -eq $counts) { return $false }
-    return (Test-HeadPlcCountValid $fields ($nozzle - 1))
+    # Step S11e: a suspect nozzle is not ready for a Z down (z_known, section 4.1).
+    return (Test-HeadPlcCountValid $fields ($nozzle - 1) $true)
 }
 
 # Sends TOK want=G (section 5.1) and returns at once. The answer is read on a later pass (Get-HeadPlcTokAnswer). Returns @{ ok; id; why }: the id of
@@ -3323,6 +3336,10 @@ function Test-HeadPlcNozzleReady([int]$nozzle, $fields) {
 function Submit-HeadPlcTok {
     $hl = $script:headLink
     if (($null -eq $hl) -or ($null -eq $hl.sock)) { return @{ ok = $false; id = [long]0; why = 'no_link' } }
+    # Step S11e (section 4.5): the SUSPECT line goes first, so the sidecar has read the host's mask before it reads the request. A TOK is not sent when that line could
+    # not be, because the arbiter would then judge the axes without it. The same stream and the same reader read the two lines in order. Not a safety function.
+    $fl = Sync-HeadPlcSuspectLine $hl ([double](Get-MonoMs)) $true
+    if (-not [bool]$fl.ok) { return @{ ok = $false; id = [long]0; why = ('suspect_not_sent: ' + [string]$fl.why) } }
     $hl.nextId = [long]$hl.nextId + 1
     $id = [long]$hl.nextId
     $inv = [System.Globalization.CultureInfo]::InvariantCulture
@@ -3380,7 +3397,8 @@ function Test-HeadPlcNozzleBelievedDown([int]$nozzle, $fields, $tickets, [double
     if (Test-HeadPlcNozzleParked $nozzle) { return (-not $declared) }
     if ($null -eq $fields) { return $true }
     $counts = Get-HeadPlcZCounts $fields
-    $countValid = (($null -ne $counts) -and (Test-HeadPlcCountValid $fields ($nozzle - 1)))
+    # Step S11e (section 5.4): a suspect nozzle is believed down, as an unknown one is.
+    $countValid = (($null -ne $counts) -and (Test-HeadPlcCountValid $fields ($nozzle - 1) $true))
     $read = [long]0
     if ($countValid) { $read = [long]$counts[$nozzle - 1] }
     $believed = Get-HeadPlcBelievedZCount $tickets $nozzle $countValid $read
@@ -4115,6 +4133,10 @@ function Invoke-HeadPlcArm($call = $null) {
 # reach all three controllers; there is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit; racking
 # (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven; residual 8 (a stop accepted by two of
 # three controllers) is open. The bounds below are GUESSES, as the arm sequence's are, and none was measured.
+# [Superseded in place by step S11e, for the sentence "A suspect nozzle (residual 10) is treated as known until the E-stop proxy exists (step S11e)": the suspect
+# state exists. A suspect nozzle is not raised by count and is not taken as known; the Reset lists it undeclared, and a tick on it sends SET_COUNT 0 although its
+# COUNT_VALID is set, then clears the mark once the status shows a valid count of 0 and the sidecar no longer reports the nozzle suspect. A tick that is refused or
+# not confirmed clears nothing. Residual 10 is narrowed by this and not closed. WARNING: not a safety function; the standing residuals above hold.]
 
 # The margin of the auto-raise DONE bound (section 2.5), in ms. Chosen by step S11d, pending the T-tests that measure run-on (T8, T15). The path from a write
 # to a DONE the host can read is about 1150 ms in the worst case (ack wait 250 ms with two resends = 750, one status poll 100, the 300 ms staleness bound),
@@ -4155,6 +4177,7 @@ function Get-HeadPlcZLimitDepth($plcCfg, $hostDepthMm) {
 # The parked nozzles' declaration (decision 17, option A) is cleared when the PLC's BOOT_COUNT is not the one it was given under, and when the link is lost.
 # Only a declaration made by the Reset (headPlcR8DeclBoot set) is tracked here. The E-stop proxy event is the third trigger of section 3.4 and is step S11e.
 # Called by the lease path. Returns true when it cleared the flag. Pure apart from the flag.
+# [Written in place by step S11e: the E-stop proxy event is the third trigger. Note-HeadPlcEStopEvent clears the declaration at the event, not here.]
 function Update-HeadPlcR8Declared($hl) {
     if (-not [bool]$script:headPlcR8Declared) { return $false }
     if ([long]$script:headPlcR8DeclBoot -lt 0) { return $false }
@@ -4170,6 +4193,424 @@ function Update-HeadPlcR8Declared($hl) {
         $script:headPlcR8DeclBoot = [long]-1
     }
     return $clear
+}
+
+# ------------------------------------------------------------ the suspect state and the E-stop proxy (step S11e, docs/HEAD-BACKEND.md section 4.5; residual 10)
+#
+# One host-memory mask over the fitted Z axes that are not parked (bit a is nozzle a+1), with one cause per marked axis. A marked axis is z_unhomed (section 4.1):
+# the host does not take its count as known, although the PLC keeps COUNT_VALID on an idle axis through a stop (residual 10). It is marked by a BOOT_COUNT change
+# seen after the first status of this process, a link loss after the link had been up, a STOP_EPOCH advance seen with a Z move in flight, a Z move ticket that ended
+# LOST, and an E-stop proxy event. It is cleared only by Clear-HeadPlcSuspect with the path 'reset_declaration' (the Reset's tick, followed by an accepted SET_COUNT 0
+# that the status confirms). It is sent to the sidecar as SUSPECT axes=..., with no id, and read back from the suspect= word of ST.
+#
+# The E-stop proxy (Note-HeadPlcEStopEvent) is a GUESS ABOUT AN EVENT. It is not a measurement of the E-stop: the hardware E-stop is single-channel, it cuts motor
+# power, and its state is read by nothing in this software. The five events are the ones the server happens to see (an axis alarm, Y2 unlinked, the ZMC lost, the ZMC
+# not answering, the ZMC program restarted); each can follow a loss of motor power and each can follow something else. A press that none of them accompanies marks
+# nothing, and the same events fire for causes that are not a press. The proxy has no off switch: it is to run until G0(a) and G0(b) have both been answered by
+# measurement, and no answer can be recorded in the gate file today (decision 12 is pending).
+#
+# WARNING: not a safety function. The suspect state only makes the host stricter: it refuses a work route, a MOVE_ABS, a Z down and a gantry token. It stops no device
+# and holds no nozzle, and the host software that refuses may itself have failed. The mark lives in host memory: a restart of the server forgets it, and an E-stop
+# pressed while the server was not running is not seen. A clearing tick is a person's word (residual 13). The standing residuals of docs/SAFETY-RESIDUALS.md hold:
+# the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; there is no external device monitoring (EDM) and no
+# guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; the effect of 106r on
+# a Z lift is unproven; residual 8 (a stop accepted by two of three controllers) is open; residual 10 is narrowed by this and not closed: if G0(a) or G0(b) is yes, an
+# idle Z can fall with no event seen, keep COUNT_VALID and a count of 0, and be taken as homed. No function here sends to a PLC or a board; the only bytes it writes
+# go to the sidecar's loopback socket, in a line that makes its arbiter stricter.
+
+# axis (text '0' to '7') -> @{ cause; detail; n }. cause is boot_count, link_lost, abort, lost_command, estop_proxy:<event>, clear_not_confirmed or update_failed.
+$script:headPlcSuspect = @{}
+# The rows head.z_suspect waits to have written (the server writes them: this file writes no journal row).
+$script:headPlcSuspectRows = New-Object System.Collections.ArrayList
+# What this sidecar was last told (the mask, the time and the socket it was told on). A socket that is not the one last told is a new sidecar, which holds no mask.
+$script:headPlcSuspectSentMask = [long]0
+$script:headPlcSuspectSentAtMs = -1.0
+$script:headPlcSuspectSentSock = $null
+# The baselines of the edges: the BOOT_COUNT and STOP_EPOCH of the first status, whether the link had been up, the socket seen last, and the axes with a Z move in flight at the last pass.
+$script:headPlcSuspectBoot = [long]-1
+$script:headPlcSuspectEpoch = [long]-1
+$script:headPlcSuspectWasUp = $false
+$script:headPlcSuspectSock = $null
+$script:headPlcSuspectPrevZ = @()
+$script:HeadPlcSuspectResendMs = 1000     # a SUSPECT line the status does not show is sent again after this long
+$script:HeadPlcSuspectSettleMs = 500      # a status must arrive this long after a send before it is held against the send
+$script:HeadPlcSuspectClearMs = 2000      # the wait for a status in which the sidecar no longer reports the cleared axes
+$script:HeadPlcSuspectRowsMax = 512
+# The five events of the proxy (section 4.5). Any other name is still a mark (fail closed), and is written as given after it is cleaned.
+$script:HeadPlcSuspectEvents = @('axis_alarm', 'y2_unlinked', 'zmc_lost', 'zmc_not_answering', 'zmc_restarted')
+
+# Forgets the whole state: the mask, the queue, what was sent and every baseline. Called by the tests between cases and by nothing in the server.
+function Reset-HeadPlcSuspectState {
+    $script:headPlcSuspect = @{}
+    $script:headPlcSuspectRows = New-Object System.Collections.ArrayList
+    $script:headPlcSuspectSentMask = [long]0
+    $script:headPlcSuspectSentAtMs = -1.0
+    $script:headPlcSuspectSentSock = $null
+    $script:headPlcSuspectBoot = [long]-1
+    $script:headPlcSuspectEpoch = [long]-1
+    $script:headPlcSuspectWasUp = $false
+    $script:headPlcSuspectSock = $null
+    $script:headPlcSuspectPrevZ = @()
+}
+
+# The Z axes (0 to 7) the suspect mask can hold: the fitted nozzles, less the parked pair. Pure.
+function Get-HeadPlcSuspectFitAxes {
+    $cnt = 0
+    if ($null -ne $headCfg) { try { $cnt = [int]$headCfg.nozzle_count } catch { $cnt = 0 } }
+    $eff = Get-HeadPlcEffectiveNozzleCount $cnt
+    if ($eff -lt 1) { $eff = 8 }
+    $out = @()
+    for ($n = 1; $n -le [Math]::Min($eff, 8); $n++) {
+        if (-not (Test-HeadPlcNozzleParked $n)) { $out += ($n - 1) }
+    }
+    return $out
+}
+
+# Whether the ST suspect= word carries the bit of an axis: the server's mask as the sidecar holds it, OR-ed with the sidecar's own suspect_lost. A word that is missing
+# or is not a number carries nothing. Pure.
+function Test-HeadPlcStSuspectBit($fields, [int]$axis) {
+    if ($null -eq $fields) { return $false }
+    $m = Get-HeadPlcNumField $fields 'suspect'
+    if ($m -lt 0) { return $false }
+    return ((($m -shr $axis) -band 1) -eq 1)
+}
+
+# Whether a Z axis is suspect: marked in the host's mask, or (for an axis that is not parked) reported suspect by the status that is passed. A parked axis is judged by
+# the arbiter's r8ok alone, so its bit in the word is not read. Pure.
+function Test-HeadPlcAxisSuspect([int]$axis, $fields = $null) {
+    if ($script:headPlcSuspect.ContainsKey([string]$axis)) { return $true }
+    if (($null -ne $fields) -and (-not (Test-HeadPlcNozzleParked ($axis + 1))) -and (Test-HeadPlcStSuspectBit $fields $axis)) { return $true }
+    return $false
+}
+
+# The host's mask as a number, bit a for axis a. Pure.
+function Get-HeadPlcSuspectMask {
+    $m = [long]0
+    foreach ($k in @($script:headPlcSuspect.Keys)) { $m = $m -bor ([long]1 -shl [int]$k) }
+    return [long]$m
+}
+
+# The words of one proxy event, for a text. Pure.
+function Get-HeadPlcSuspectEventWords([string]$name) {
+    if ($name -ceq 'axis_alarm') { return 'a gantry axis alarm' }
+    if ($name -ceq 'y2_unlinked') { return 'the Y2 follower unlinked' }
+    if ($name -ceq 'zmc_lost') { return 'the ZMC was lost' }
+    if ($name -ceq 'zmc_not_answering') { return 'the ZMC stopped answering' }
+    if ($name -ceq 'zmc_restarted') { return 'the ZMC program restarted' }
+    return ('an event named ' + $name)
+}
+
+# The words of one cause, for a text. The proxy's words say that it is a guess and that the server does not read the E-stop. Pure.
+function Get-HeadPlcSuspectCauseWords([string]$cause, [string]$detail = '') {
+    if ($cause -ceq 'boot_count') {
+        $d = ''
+        if ($detail -ne '') { $d = ' (BOOT_COUNT ' + $detail + ')' }
+        return ('the head PLC restarted' + $d)
+    }
+    if ($cause -ceq 'link_lost') { return 'the head PLC link was lost' }
+    if ($cause -ceq 'abort') { return 'a stop aborted a Z move that was in flight' }
+    if ($cause -ceq 'lost_command') {
+        $d = ''
+        if ($detail -ne '') { $d = ' (' + $detail + ')' }
+        return ('a Z command was lost and may have run' + $d)
+    }
+    if ($cause -ceq 'clear_not_confirmed') { return 'a declaration was made but the sidecar still reported the nozzle suspect, or could not be told' }
+    if ($cause -ceq 'update_failed') { return 'the suspect check itself failed, so no nozzle is taken as known' }
+    if ($cause.StartsWith('estop_proxy:')) {
+        return ('a possible E-stop, guessed from ' + (Get-HeadPlcSuspectEventWords $cause.Substring(12)) + '; the server does not read the E-stop')
+    }
+    return ('a cause named ' + $cause)
+}
+
+# Queues one head.z_suspect row ('mark' or 'clear') for the server to write. Bounded; the oldest row goes first when the queue is full. The row says what the host
+# did, not what happened to any lift. Pure apart from the queue.
+function Add-HeadPlcSuspectRow([string]$kind, $axes, [string]$cause, [string]$detail, [string]$via) {
+    $nozzles = @()
+    foreach ($a in @($axes)) { $nozzles += ([int]$a + 1) }
+    $words = Get-HeadPlcSuspectCauseWords $cause $detail
+    $list = Get-HeadPlcNozzleListText $nozzles
+    $text = ''
+    if ($kind -ceq 'mark') {
+        $text = 'Head PLC Z of ' + $list + ' marked suspect: ' + $words + '. The host does not take its count as known until a person declares it at its top in the Reset dialog.'
+    } else {
+        $text = 'Head PLC Z of ' + $list + ' suspect mark cleared by the operator declaration in the Reset dialog (it was marked for: ' + $words + ').'
+    }
+    $data = @{ event = $kind; cause = $cause; axes = @($axes); nozzles = $nozzles; via = $via }
+    $rows = $script:headPlcSuspectRows
+    if ($null -eq $rows) { $rows = New-Object System.Collections.ArrayList; $script:headPlcSuspectRows = $rows }
+    while ($rows.Count -ge [int]$script:HeadPlcSuspectRowsMax) { $rows.RemoveAt(0) }
+    [void]$rows.Add(@{ text = $text; data = $data })
+}
+
+# The rows queued so far, in order; the queue is emptied. The server calls this and writes the rows (headplc.ps1 writes no journal row). Returns an array.
+function Take-HeadPlcSuspectRows {
+    $rows = $script:headPlcSuspectRows
+    if (($null -eq $rows) -or ($rows.Count -eq 0)) { return @() }
+    $out = @($rows.ToArray())
+    $rows.Clear()
+    return $out
+}
+
+# Marks axes suspect. Only fitted axes that are not parked can be marked; an axis already marked keeps its first cause and counts the event. Queues one row for the
+# axes that are newly marked. Returns the axes newly marked. No I/O: it sends nothing and waits for nothing.
+function Add-HeadPlcSuspect($axes, [string]$cause, [string]$detail = '') {
+    $fit = @(Get-HeadPlcSuspectFitAxes)
+    $new = @()
+    foreach ($a in @($axes)) {
+        $ai = [int]$a
+        if ($fit -notcontains $ai) { continue }
+        $key = [string]$ai
+        if ($script:headPlcSuspect.ContainsKey($key)) {
+            $script:headPlcSuspect[$key].n = [long]$script:headPlcSuspect[$key].n + 1
+            continue
+        }
+        $script:headPlcSuspect[$key] = @{ cause = $cause; detail = $detail; n = [long]1 }
+        $new += $ai
+    }
+    if ($new.Count -gt 0) { Add-HeadPlcSuspectRow 'mark' $new $cause $detail 'event' }
+    return $new
+}
+
+# The E-stop proxy (section 4.5): an event that suggests the motor power may have gone marks every fitted Z that is not parked, and the parked pair loses its
+# declaration (section 3.4). The name is one of the five events, and any other name is still a mark. KEYED ON THE EVENT ITSELF, whatever gantry.zmc_lost_stops says and
+# whether or not the machine is armed. NO I/O: the callers in webui-server.ps1 stand before the call that enters the safe state, so this sends nothing, waits for
+# nothing and stops nothing; the SUSPECT line goes out on the next pass of the link or before the next TOK. Under plc-sim and plc-bench only. It is a guess about an
+# event and not a reading of the E-stop. Returns @{ marked = the axes newly marked; declaration_cleared = $true when the parked pair's declaration was current }.
+function Note-HeadPlcEStopEvent([string]$name) {
+    $out = @{ marked = @(); declaration_cleared = $false }
+    $b = [string]$script:headBackend
+    if (($b -cne 'plc-sim') -and ($b -cne 'plc-bench')) { return $out }
+    $clean = [regex]::Replace([string]$name, '[^a-z0-9_]', '_')
+    if ($clean -eq '') { $clean = 'unknown' }
+    $out.marked = @(Add-HeadPlcSuspect (Get-HeadPlcSuspectFitAxes) ('estop_proxy:' + $clean) '')
+    if ([bool]$script:headPlcR8Declared) { $out.declaration_cleared = $true }
+    $script:headPlcR8Declared = $false
+    $script:headPlcR8DeclBoot = [long]-1
+    return $out
+}
+
+# Clears the suspect mark of axes. The ONLY path that clears is 'reset_declaration': the Reset's tick, followed by an accepted SET_COUNT 0 that the status confirms. Any
+# other path name is refused and clears nothing. Queues one row for the axes cleared. No I/O. Returns @{ ok; cleared; why }.
+function Clear-HeadPlcSuspect($axes, [string]$path) {
+    $out = @{ ok = $false; cleared = @(); why = '' }
+    if ($path -cne 'reset_declaration') {
+        $out.why = 'the suspect mark is cleared by a Reset declaration only, not by ' + $path
+        return $out
+    }
+    $gone = @()
+    $causes = @()
+    foreach ($a in @($axes)) {
+        $key = [string][int]$a
+        if (-not $script:headPlcSuspect.ContainsKey($key)) { continue }
+        $c = [string]$script:headPlcSuspect[$key].cause
+        if ($causes -notcontains $c) { $causes += $c }
+        [void]$script:headPlcSuspect.Remove($key)
+        $gone += [int]$a
+    }
+    $out.ok = $true
+    $out.cleared = $gone
+    if ($gone.Count -gt 0) { Add-HeadPlcSuspectRow 'clear' $gone ($causes -join ',') '' 'reset_declaration' }
+    return $out
+}
+
+# The text that says why a nozzle is suspect, or '' when it is not: the host's cause, or the sidecar's own word when only the status reports it. The gate's refusal
+# carries it. Pure.
+function Get-HeadPlcSuspectText([int]$nozzle, $fields = $null) {
+    $axis = $nozzle - 1
+    $key = [string]$axis
+    if ($script:headPlcSuspect.ContainsKey($key)) {
+        $m = $script:headPlcSuspect[$key]
+        return (Get-HeadPlcSuspectCauseWords ([string]$m.cause) ([string]$m.detail))
+    }
+    if (($null -ne $fields) -and (-not (Test-HeadPlcNozzleParked $nozzle)) -and (Test-HeadPlcStSuspectBit $fields $axis)) {
+        return 'the head PLC sidecar reports it suspect (a command it did not issue may have moved it)'
+    }
+    return ''
+}
+
+# Sends the SUSPECT line when the sidecar needs it, without an id (the effect is read from the suspect= word of the next ST). It is needed when the mask differs from
+# what this sidecar was last told (a new socket is a new sidecar, which holds none), before a TOK when the mask is not empty, and again when a status that arrived after
+# the settle time still lacks a bit the host holds. A send that is not 'sent' is HL1 loss, as for the other lines; a link already marked lost is not written to. No wait.
+# Returns @{ ok; sent; why }: ok is false only when a needed send failed or the link is lost.
+function Sync-HeadPlcSuspectLine($hl, [double]$nowMs, [bool]$beforeTok = $false) {
+    $out = @{ ok = $true; sent = $false; why = '' }
+    if (($null -eq $hl) -or ($null -eq $hl.sock)) { return $out }
+    if (-not [object]::ReferenceEquals($hl.sock, $script:headPlcSuspectSentSock)) {
+        $script:headPlcSuspectSentSock = $hl.sock
+        $script:headPlcSuspectSentMask = [long]0
+        $script:headPlcSuspectSentAtMs = -1.0
+    }
+    $mask = Get-HeadPlcSuspectMask
+    $need = ($mask -ne [long]$script:headPlcSuspectSentMask)
+    if ((-not $need) -and $beforeTok -and ($mask -ne 0)) { $need = $true }
+    if ((-not $need) -and ($mask -ne 0) -and ([double]$script:headPlcSuspectSentAtMs -ge 0.0) -and ($null -ne $hl.st)) {
+        $sentAt = [double]$script:headPlcSuspectSentAtMs
+        $heldAgainst = (([double]$hl.st.recvMs - $sentAt) -ge [double]$script:HeadPlcSuspectSettleMs) -and (($nowMs - $sentAt) -ge [double]$script:HeadPlcSuspectResendMs)
+        if ($heldAgainst) {
+            $word = Get-HeadPlcNumField $hl.st.fields 'suspect'
+            if (($word -ge 0) -and (($word -band $mask) -ne $mask)) { $need = $true }
+        }
+    }
+    if (-not $need) { return $out }
+    # A link already marked lost is not written to (the lease of the same pass is not, either): the supervisor replaces the socket, and the new socket is told the
+    # whole mask, because it holds none. The send is refused here, so a TOK is not sent after it and the Reset's wait reads it as unsent.
+    if ([bool]$hl.lost) {
+        $out.ok = $false
+        $out.why = 'link_lost'
+        return $out
+    }
+    $line = Get-HeadPlcSuspectLine $mask
+    $r = Send-HeadLinkLine $hl.sock $line
+    if ($r -ceq 'sent') {
+        $script:headPlcSuspectSentMask = $mask
+        $script:headPlcSuspectSentAtMs = $nowMs
+        $out.sent = $true
+        return $out
+    }
+    $hl.lost = $true
+    $out.ok = $false
+    $out.why = [string]$r
+    return $out
+}
+
+# The Z axes with a move in flight, for the abort edge: a Z move ticket that is WRITING, or ACKED and still running (the axis is BUSY, or DONE_SEQ has not reached the
+# ticket's SEQ; with no status it is running). A QUEUED move has not reached the PLC and is dropped by a stop, so it does not count. Pure.
+function Get-HeadPlcZInFlightAxes($tickets, $fields) {
+    $out = @()
+    if ($null -eq $tickets) { return $out }
+    $busy = [long]-1
+    $doneSeq = [long]-1
+    if ($null -ne $fields) {
+        $busy = Get-HeadPlcNumField $fields 'busy'
+        $doneSeq = Get-HeadPlcNumField $fields 'done_seq'
+    }
+    foreach ($key in @($tickets.Keys)) {
+        $t = $tickets[$key]
+        if ([string]$t.kind -cne 'move') { continue }
+        $st = [string]$t.state
+        if (($st -cne 'WRITING') -and ($st -cne 'ACKED')) { continue }
+        foreach ($a in @($t.axes)) {
+            $ai = [int]$a
+            if (($ai -lt 0) -or ($ai -gt 7)) { continue }
+            $live = $true
+            if ($st -ceq 'ACKED') {
+                $live = $false
+                if (($busy -lt 0) -or ($doneSeq -lt 0) -or ([long]$t.seq -lt 0)) { $live = $true }
+                elseif ((($busy -shr $ai) -band 1) -eq 1) { $live = $true }
+                elseif (-not (Test-HeadPlcSeqReached ([long]$t.seq) $doneSeq)) { $live = $true }
+            }
+            if ($live -and ($out -notcontains $ai)) { $out += $ai }
+        }
+    }
+    return $out
+}
+
+# One pass of the suspect state, run by Step-HeadPlcLink after the drain: the four edges that mark (a BOOT_COUNT change, a link loss, an abort, a lost Z command) and the
+# SUSPECT line. Each edge is a rising edge, not a level. The first status of the process only sets the baselines, and the first link-up of the process is not a loss: a
+# server that starts while the PLC holds valid counts takes them as known (the residual stated in docs/SAFETY-RESIDUALS.md, step S11e). Sends at most one SUSPECT line.
+function Update-HeadPlcSuspect($hl, [double]$nowMs) {
+    if ($null -eq $hl) { return }
+    $f = $null
+    if ($null -ne $hl.st) { $f = $hl.st.fields }
+    $fit = @(Get-HeadPlcSuspectFitAxes)
+    # A PLC restart: BOOT_COUNT is not the one of the first status. Its COUNT_VALID bits are all clear, so this also puts the cause on record.
+    if ($null -ne $f) {
+        $boot = Get-HeadPlcNumField $f 'boot'
+        if ($boot -ge 0) {
+            if ([long]$script:headPlcSuspectBoot -lt 0) {
+                $script:headPlcSuspectBoot = $boot
+            } elseif ($boot -ne [long]$script:headPlcSuspectBoot) {
+                $was = [long]$script:headPlcSuspectBoot
+                $script:headPlcSuspectBoot = $boot
+                [void](Add-HeadPlcSuspect $fit 'boot_count' ([string]$was + ' to ' + [string]$boot))
+            }
+        }
+    }
+    # A link loss: the link going from up to down after it had been up in this process (the lost flag, or LINK down), or a new socket where the old one was up.
+    $sock = $hl.sock
+    $down = ([bool]$hl.lost) -or (-not [bool]$hl.linkUp)
+    $newSock = (($null -ne $sock) -and ($null -ne $script:headPlcSuspectSock) -and (-not [object]::ReferenceEquals($sock, $script:headPlcSuspectSock)))
+    if ($null -ne $sock) { $script:headPlcSuspectSock = $sock }
+    if ($down) {
+        if ($script:headPlcSuspectWasUp) {
+            $script:headPlcSuspectWasUp = $false
+            [void](Add-HeadPlcSuspect $fit 'link_lost' '')
+        }
+    } else {
+        if ($newSock -and $script:headPlcSuspectWasUp) { [void](Add-HeadPlcSuspect $fit 'link_lost' '') }
+        $script:headPlcSuspectWasUp = $true
+    }
+    # An abort: STOP_EPOCH moved while a Z move was in flight, at this pass or the one before (an abort clears BUSY and moves DONE_SEQ in the same status).
+    if ($null -ne $f) {
+        $epoch = Get-HeadPlcNumField $f 'epoch'
+        $nowZ = @(Get-HeadPlcZInFlightAxes $hl.tickets $f)
+        if ($epoch -ge 0) {
+            if ([long]$script:headPlcSuspectEpoch -lt 0) {
+                $script:headPlcSuspectEpoch = $epoch
+            } elseif ($epoch -ne [long]$script:headPlcSuspectEpoch) {
+                $script:headPlcSuspectEpoch = $epoch
+                $hit = @()
+                foreach ($a in (@($script:headPlcSuspectPrevZ) + $nowZ)) { if ($hit -notcontains [int]$a) { $hit += [int]$a } }
+                if ($hit.Count -gt 0) { [void](Add-HeadPlcSuspect $hit 'abort' '') }
+            }
+        }
+        $script:headPlcSuspectPrevZ = $nowZ
+    }
+    # A lost Z command: a move ticket that ended LOST (the written-not-consumed and consumed outcomes of a restart's classification end this way). Once per ticket.
+    if ($null -ne $hl.tickets) {
+        foreach ($key in @($hl.tickets.Keys)) {
+            $t = $hl.tickets[$key]
+            if ([string]$t.kind -cne 'move') { continue }
+            if ([string]$t.state -cne 'LOST') { continue }
+            if ([bool]$t.suspectNoted) { continue }
+            $t.suspectNoted = $true
+            $zax = @()
+            foreach ($a in @($t.axes)) { if ((([int]$a) -ge 0) -and (([int]$a) -le 7)) { $zax += [int]$a } }
+            if ($zax.Count -gt 0) { [void](Add-HeadPlcSuspect $zax 'lost_command' ('ticket ' + [string]$key)) }
+        }
+    }
+    [void](Sync-HeadPlcSuspectLine $hl $nowMs $false)
+}
+
+# The Reset's wait after it has cleared the marks of nozzles: the SUSPECT line is sent now, and the wait ends when a status that arrived after it shows none of those
+# axes suspect (neither the host's mask nor the suspect= word). Serves the stop. Returns @{ how; why }: how is the wait's ('ok', 'timeout', 'stopped', 'link') or 'unsent'
+# when the line could not be sent.
+function Wait-HeadPlcSuspectCleared($nozzles, [long]$gen) {
+    $hl = $script:headLink
+    $axes = @()
+    foreach ($n in @($nozzles)) { $axes += ([int]$n - 1) }
+    $t0 = [double](Get-MonoMs)
+    $fl = Sync-HeadPlcSuspectLine $hl $t0 $false
+    if (-not [bool]$fl.ok) { return @{ how = 'unsent'; why = [string]$fl.why } }
+    $after = [Math]::Max([double]$script:headPlcSuspectSentAtMs, $t0)
+    $how = Wait-HeadPlcArm {
+        if (($null -eq $hl.st) -or ([double]$hl.st.recvMs -le $after)) { return $false }
+        if ($null -eq (Get-HeadPlcFreshFields)) { return $false }
+        foreach ($a in $axes) { if (Test-HeadPlcAxisSuspect $a $hl.st.fields) { return $false } }
+        return $true
+    } $script:HeadPlcSuspectClearMs $gen
+    return @{ how = [string]$how; why = '' }
+}
+
+# The suspect part of the status block (section 8.1): the nozzles that are suspect and why, the host's mask, the word the sidecar reports (-1 when there is none) and
+# what it was last told, and whether the sidecar's word shows every bit the host holds. Pure.
+function Get-HeadPlcSuspectSummary($fields) {
+    $nozzles = @()
+    $causes = @{}
+    $fit = @(Get-HeadPlcSuspectFitAxes)
+    foreach ($a in $fit) {
+        if (-not (Test-HeadPlcAxisSuspect $a $fields)) { continue }
+        $n = $a + 1
+        $nozzles += $n
+        $key = [string]$a
+        if ($script:headPlcSuspect.ContainsKey($key)) { $causes[[string]$n] = [string]$script:headPlcSuspect[$key].cause } else { $causes[[string]$n] = 'sidecar' }
+    }
+    $mask = Get-HeadPlcSuspectMask
+    $word = [long]-1
+    if ($null -ne $fields) { $word = Get-HeadPlcNumField $fields 'suspect' }
+    $confirmed = $true
+    if ($mask -ne 0) { $confirmed = (($word -ge 0) -and (($word -band $mask) -eq $mask)) }
+    return @{ any = ($nozzles.Count -gt 0); nozzles = $nozzles; causes = $causes; mask = $mask; st_word = $word; sent_mask = [long]$script:headPlcSuspectSentMask; confirmed = $confirmed }
 }
 
 # Closes the Reset window if it is open: the pass-level backstop of the keep-open (departure 7 of step S11d). Returns true when it closed one.
@@ -4264,8 +4705,10 @@ function Test-HeadPlcInitPending($tickets, $fields, [int]$axis) {
 #   unknown: every non-parked nozzle that is not homed;
 #   undeclared: unknown, plus the parked nozzles 5 and 7 (when fitted) while the parked declaration is not current.
 # `z_known` is COUNT_VALID until the E-stop proxy and the suspect state exist (step S11e): a suspect nozzle keeps COUNT_VALID (residual 10).
+# [Superseded in place by step S11e, for the line above: the suspect state exists. `z_known` is COUNT_VALID and not suspect (section 4.1), so a suspect nozzle is
+# never homed and never raised by count, and it is listed unknown and undeclared with its reason. `cv` is still the PLC's bit, and `known` is the host's reading.]
 function Get-HeadPlcInitState($fields, $tickets, [int]$eff, [bool]$r8Declared) {
-    $out = @{ rows = @(); homed = @(); unknown = @(); raise = @(); above = @(); undeclared = @(); reasons = @{}; haveCounts = $false; r8Declared = $r8Declared }
+    $out = @{ rows = @(); homed = @(); unknown = @(); raise = @(); above = @(); undeclared = @(); reasons = @{}; haveCounts = $false; r8Declared = $r8Declared; suspect = @() }
     $counts = $null
     $busyMask = [long]-1
     if ($null -ne $fields) {
@@ -4275,9 +4718,13 @@ function Get-HeadPlcInitState($fields, $tickets, [int]$eff, [bool]$r8Declared) {
     $out.haveCounts = (($null -ne $counts) -and ($busyMask -ge 0))
     for ($n = 1; $n -le $eff; $n++) {
         $axis = $n - 1
-        $row = @{ n = $n; parked = (Test-HeadPlcNozzleParked $n); cv = $false; count = [long]0; busy = $false; pending = $false; homed = $false; raise = $false; above = $false }
+        $row = @{ n = $n; parked = (Test-HeadPlcNozzleParked $n); cv = $false; count = [long]0; busy = $false; pending = $false; homed = $false; raise = $false; above = $false; suspect = $false; known = $false }
         if ($out.haveCounts) {
             $row.cv = (Test-HeadPlcCountValid $fields $axis)
+            # Step S11e (section 4.1): z_known is COUNT_VALID and not suspect. A suspect nozzle keeps its bit on the PLC (residual 10).
+            $row.suspect = ((-not $row.parked) -and (Test-HeadPlcAxisSuspect $axis $fields))
+            $row.known = ($row.cv -and (-not $row.suspect))
+            if ($row.suspect) { $out.suspect += $n }
             $row.count = [long]$counts[$axis]
             $row.busy = ((($busyMask -shr $axis) -band 1) -eq 1)
         }
@@ -4297,7 +4744,7 @@ function Get-HeadPlcInitState($fields, $tickets, [int]$eff, [bool]$r8Declared) {
             $out.rows += $row
             continue
         }
-        $row.homed = ($row.cv -and ($row.count -eq 0) -and (-not $row.busy) -and (-not $row.pending))
+        $row.homed = ($row.known -and ($row.count -eq 0) -and (-not $row.busy) -and (-not $row.pending))
         if ($row.homed) {
             $out.homed += $n
         } else {
@@ -4307,6 +4754,9 @@ function Get-HeadPlcInitState($fields, $tickets, [int]$eff, [bool]$r8Declared) {
                 $out.reasons[[string]$n] = 'a move is still in flight on its axis'
             } elseif (-not $row.cv) {
                 $out.reasons[[string]$n] = 'its height is unknown (COUNT_VALID clear): look at it, tick it in the Reset dialog and press Reset'
+            } elseif ($row.suspect) {
+                $sw = Get-HeadPlcSuspectText $n $fields
+                $out.reasons[[string]$n] = ('it is suspect (' + $sw + '), so its count of ' + [string]$row.count + ' is not taken as known: look at it, tick it in the Reset dialog and press Reset')
             } elseif ($row.count -gt 0) {
                 $row.above = $true
                 $out.above += $n
@@ -4315,7 +4765,7 @@ function Get-HeadPlcInitState($fields, $tickets, [int]$eff, [bool]$r8Declared) {
                 $out.reasons[[string]$n] = ('it was not raised to its top (count ' + [string]$row.count + '): look at it, tick it in the Reset dialog and press Reset')
             }
         }
-        if ($row.cv -and ($row.count -lt 0) -and (-not $row.busy) -and (-not $row.pending)) {
+        if ($row.known -and ($row.count -lt 0) -and (-not $row.busy) -and (-not $row.pending)) {
             $row.raise = $true
             $out.raise += $n
         }
@@ -4399,7 +4849,8 @@ function Get-HeadPlcOpSpans([string]$opName, $conv, $hl) {
         if ($a -gt 7) { continue }
         $from = $null
         $to = $null
-        if (($null -ne $counts) -and (Test-HeadPlcCountValid $hl.st.fields $a) -and (-not (Test-HeadPlcAxisPending $hl.tickets $a))) { $from = [long]$counts[$a] }
+        # Step S11e: a start count that is suspect is not a known start, so the move has no span from it.
+        if (($null -ne $counts) -and (Test-HeadPlcCountValid $hl.st.fields $a $true) -and (-not (Test-HeadPlcAxisPending $hl.tickets $a))) { $from = [long]$counts[$a] }
         if ($opName -ceq 'MOVE_ABS') { $to = [long]$targets[$i] }
         elseif (($opName -ceq 'MOVE_REL') -and ($null -ne $from)) { $to = [long]$from + [long]$targets[$i] }
         $out += @{ axis = $a; from = $from; to = $to }
@@ -4469,7 +4920,7 @@ function Get-HeadPlcAssistedRaisePlan($state, $tickets, $plcCfg, $declared, [dou
 # at 0 with a valid count), missing (the undeclared ones, as the vendor result names them), and the vendor result's report fields, empty here.
 function New-HeadPlcInitBase {
     return @{ ok = $false; code = ''; msg = ''; stopped = $false; plc = $true; source = 'z-home'
-        homed = @(); missing = @(); undeclared = @(); raised = @(); assisted = @(); declared = @(); asked = @(); by_count = @(); set_count_refused = ''; journal = $null; boot = [long]-1; eff = 8
+        homed = @(); missing = @(); undeclared = @(); raised = @(); assisted = @(); declared = @(); asked = @(); by_count = @(); suspect_cleared = @(); set_count_refused = ''; journal = $null; boot = [long]-1; eff = 8
         r8_look = $false; r8_declared = $false; timed_out = $false; valves_cleared = $true; cleared = @(); steps = @(); reasons = @{}
         reset_done = $false; reset_token = ''; heard = @(); heard_extra = 0; since_seq = [long]0 }
 }
@@ -4653,14 +5104,18 @@ function Invoke-HeadInitPlc($call = $null) {
         $toSet = @()
         $byCount = @()
         $skipped = @()
+        $suspSet = @()
         foreach ($n in @($ans.declared)) {
             if ($n -gt $eff) { continue }
             $row = $null
             foreach ($rr in @($st4.rows)) { if ([int]$rr.n -eq $n) { $row = $rr } }
             if ($null -eq $row) { continue }
-            if ([bool]$row.cv) { $byCount += $n; continue }
+            # Step S11e: a tick on a nozzle whose count is valid is used only when the nozzle is known. A suspect nozzle takes the SET_COUNT 0 although its bit is set,
+            # because the person's look is the only thing that says where it is; its mark is cleared below, once the status confirms the count.
+            if ([bool]$row.known) { $byCount += $n; continue }
             if ([bool]$row.busy -or [bool]$row.pending) { $skipped += $n; continue }
             $toSet += $n
+            if ([bool]$row.suspect) { $suspSet += $n }
         }
         $res.by_count = $byCount
         $notApplied = @()
@@ -4716,6 +5171,25 @@ function Invoke-HeadInitPlc($call = $null) {
                     if ($w4b -ceq 'ok') {
                         $res.declared = @($toSet)
                         $res.steps += ('declared ' + (Get-HeadPlcNozzleListText $toSet) + ' at the top by the operator (SET_COUNT 0)')
+                        # Step S11e: the only path that clears a suspect mark. The mark is cleared, the SUSPECT line is sent, and the sequence waits for a status in which the
+                        # sidecar no longer reports the nozzle. A nozzle whose clearing is not confirmed is marked again and stays undeclared: fail closed.
+                        if ($suspSet.Count -gt 0) {
+                            $axesS = @(); foreach ($n in $suspSet) { $axesS += ($n - 1) }
+                            [void](Clear-HeadPlcSuspect $axesS 'reset_declaration')
+                            $w4c = Wait-HeadPlcSuspectCleared $suspSet $gen
+                            if ([string]$w4c.how -ceq 'ok') {
+                                $res.suspect_cleared = @($suspSet)
+                                $res.steps += ('cleared the suspect mark of ' + (Get-HeadPlcNozzleListText $suspSet))
+                            } else {
+                                [void](Add-HeadPlcSuspect $axesS 'clear_not_confirmed' '')
+                                if ([string]$w4c.how -ceq 'stopped') { return (Complete-HeadPlcInitStopped $res 'waiting for the sidecar to drop the suspect mark') }
+                                if ([string]$w4c.how -ceq 'link') { return (Complete-HeadPlcInitRefusal $res 'head_plc_link_down' 'the head PLC link was lost while waiting for the sidecar to drop the suspect mark' $null $eff) }
+                                $res.steps += ('the suspect mark of ' + (Get-HeadPlcNozzleListText $suspSet) + ' was not confirmed cleared by the sidecar (' + [string]$w4c.how + '), so it stays suspect')
+                                $res.declared = @($toSet | Where-Object { $suspSet -notcontains $_ })
+                                $notApplied = @($suspSet)
+                                $notAppliedWhy = 'its SET_COUNT was accepted but the sidecar still reported it suspect, or could not be told'
+                            }
+                        }
                     } else {
                         $res.steps += ('SET_COUNT for ' + (Get-HeadPlcNozzleListText $toSet) + ' was accepted but the status does not show a valid count of 0')
                         $notApplied = @($toSet)
@@ -4725,7 +5199,7 @@ function Invoke-HeadInitPlc($call = $null) {
             }
         }
         if ($byCount.Count -gt 0) {
-            $res.steps += ('a tick on ' + (Get-HeadPlcNozzleListText $byCount) + ' was not used: its count is valid, so the PLC count decides')
+            $res.steps += ('a tick on ' + (Get-HeadPlcNozzleListText $byCount) + ' was not used: its count is valid and it is not suspect, so the PLC count decides')
         }
         $res.r8_look = [bool]$ans.r8_look
         if ($ans.r8_look) {
@@ -4858,7 +5332,10 @@ function Update-HeadPlcInitBeliefs($res) {
 # the BOOT_COUNT. The server has no operator identity, so the row says the declaration was the operator's tick on the Reset dialog and records no person.
 # Pure. WARNING: a row records what the operator said and what the PLC reported, not a measurement of any lift.
 function New-HeadPlcInitJournalRow($res) {
-    $any = ((@($res.declared).Count + @($res.asked).Count + @($res.raised).Count + @($res.assisted).Count + @($res.by_count).Count) -gt 0) -or [bool]$res.r8_look
+    # Step S11e: a result built without the field has none (@($null) would count as one element).
+    $suspCleared = @()
+    if ($null -ne $res.suspect_cleared) { $suspCleared = @($res.suspect_cleared) }
+    $any = ((@($res.declared).Count + @($res.asked).Count + @($res.raised).Count + @($res.assisted).Count + @($res.by_count).Count + $suspCleared.Count) -gt 0) -or [bool]$res.r8_look
     if (-not $any) { return $null }
     $by = 'operator tick in the Reset dialog'
     if ([string]$res.source -cne 'reset') { $by = 'no dialog: this route carries no tick' }
@@ -4868,11 +5345,12 @@ function New-HeadPlcInitJournalRow($res) {
     if (@($res.raised).Count -gt 0) { $clauses += ('raised ' + (Get-HeadPlcNozzleListText $res.raised) + ' by count') }
     if (@($res.assisted).Count -gt 0) { $clauses += ('raised ' + (Get-HeadPlcNozzleListText $res.assisted) + ' by the assisted raise (not homed)') }
     if (@($res.by_count).Count -gt 0) { $clauses += ('a tick on ' + (Get-HeadPlcNozzleListText $res.by_count) + ' was not used, its count was valid') }
+    if ($suspCleared.Count -gt 0) { $clauses += ('the suspect mark of ' + (Get-HeadPlcNozzleListText $suspCleared) + ' cleared') }
     if ([bool]$res.r8_look) { $clauses += 'the parked nozzles 5 and 7 declared by a look' }
     $text = 'Head PLC reset: ' + ($clauses -join ', ') + '.'
     $data = @{ via = [string]$res.source; declared = @($res.declared); asked = @($res.asked); raised = @($res.raised); assisted = @($res.assisted); by_count = @($res.by_count)
         r8_parked = [bool]$res.r8_look; boot = $res.boot; by = $by; undeclared = @($res.undeclared); timed_out = [bool]$res.timed_out; valves_cleared = [bool]$res.valves_cleared
-        stopped = [bool]$res.stopped; ok = [bool]$res.ok }
+        stopped = [bool]$res.stopped; ok = [bool]$res.ok; suspect_cleared = $suspCleared }
     return @{ text = $text; data = $data }
 }
 
@@ -4914,7 +5392,7 @@ function Get-HeadPlcStatusBlock {
     if ($eff -lt 1) { $eff = 8 }
     $blk = @{ active = $true; backend = $b; st_fresh = $false; link_up = $false; state = ''; boot = [long]-1; boot_ack = [long]-1; restart = $false; epoch = [long]-1
         fault = $null; unresolved = $null; nozzles = @(); raise = @(); unknown = @(); undeclared = @(); parked = @(); r8_declared = [bool]$script:headPlcR8Declared
-        assisted = @{ offered = $false; margin_mm = $null }; window_open = $false; effective_nozzles = $eff }
+        assisted = @{ offered = $false; margin_mm = $null }; window_open = $false; effective_nozzles = $eff; suspect = (Get-HeadPlcSuspectSummary $null) }
     if ($null -eq $hl) { return $blk }
     $blk.link_up = [bool]$hl.linkUp
     $blk.window_open = [bool]$hl.resetWin
@@ -4930,12 +5408,19 @@ function Get-HeadPlcStatusBlock {
         $blk.restart = [bool]$fi.restart
         if ($fi.fault) { $blk.fault = @{ code = [long]$fi.fcode; text = (Get-HeadPlcFaultWords $fi) } }
     }
+    $blk.suspect = Get-HeadPlcSuspectSummary $f
     $st = Get-HeadPlcInitState $f $hl.tickets $eff ([bool]$script:headPlcR8Declared)
     $rows = @()
     foreach ($r in @($st.rows)) {
         $why = ''
         if ($st.reasons.ContainsKey([string]$r.n)) { $why = [string]$st.reasons[[string]$r.n] }
-        $rows += @{ n = [int]$r.n; parked = [bool]$r.parked; cv = [bool]$r.cv; count = [long]$r.count; homed = [bool]$r.homed; raise = [bool]$r.raise; reason = $why }
+        # Step S11e (sections 4.1 and 8.1): suspect and its cause, known (COUNT_VALID and not suspect) and unhomed. A parked nozzle is neither known nor unhomed here: its
+        # declaration is r8_declared. cv is still the PLC's bit.
+        $sc = ''
+        if ([bool]$r.suspect) { $sc = [string]$blk.suspect.causes[[string]$r.n] }
+        $unh = ((-not [bool]$r.parked) -and (-not [bool]$r.known))
+        $rows += @{ n = [int]$r.n; parked = [bool]$r.parked; cv = [bool]$r.cv; count = [long]$r.count; homed = [bool]$r.homed; raise = [bool]$r.raise; reason = $why
+            suspect = [bool]$r.suspect; suspect_cause = $sc; known = [bool]$r.known; unhomed = $unh }
     }
     $blk.nozzles = $rows
     $blk.raise = @($st.raise)

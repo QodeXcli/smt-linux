@@ -873,7 +873,7 @@ Test-MutantW 'look-always-taken' 'Invoke-HeadInitPlc' 'if ($ans.r8_look) {' 'if 
 Test-MutantW 'parked-always-declared' 'Get-HeadPlcInitState' 'if (-not $r8Declared) {' 'if ($false) {' @(
     @{ name = 'parked-nozzles-undeclared-without-a-look'; run = { $o = Get-Case 'r8_none'; Test-SameSet $o.undeclared @(5, 7) } }
 )
-Test-MutantW 'cold-count-zero-is-homed' 'Get-HeadPlcInitState' '$row.homed = ($row.cv -and ($row.count -eq 0)' '$row.homed = (($row.count -eq 0)' @(
+Test-MutantW 'cold-count-zero-is-homed' 'Get-HeadPlcInitState' '$row.homed = ($row.known -and ($row.count -eq 0)' '$row.homed = (($row.count -eq 0)' @(
     @{ name = 'a-cold-nozzle-is-undeclared'; run = { $o = Get-Case 'cold_unticked'; Test-SameSet $o.undeclared @(1, 2, 3, 4, 6, 8) } }
 )
 Test-MutantW 'parked-ticks-declared' 'Get-HeadPlcInitAnswers' '-or (Test-HeadPlcNozzleParked $n)) { continue }' '-or $false) { continue }' @(
@@ -925,7 +925,7 @@ Test-MutantW 'raise-set-ignored' 'Get-HeadPlcAutoRaisePlan' 'if (-not [bool]$r.r
             $p = Get-HeadPlcAutoRaisePlan @{ rows = @(@{ n = 1; raise = $true; count = -500 }, @{ n = 2; raise = $false; count = 0 }) } 1000 20000 2000
             (Test-SameSet $p.nozzles @(1)) } }
 )
-Test-MutantW 'tick-overrides-a-valid-count' 'Invoke-HeadInitPlc' 'if ([bool]$row.cv) { $byCount += $n; continue }' '$null = 0' @(
+Test-MutantW 'tick-overrides-a-valid-count' 'Invoke-HeadInitPlc' 'if ([bool]$row.known) { $byCount += $n; continue }' '$null = 0' @(
     @{ name = 'a-tick-on-a-valid-count-sends-no-SET_COUNT'; run = { $o = Get-Case 'tick_valid'; (Get-ReqCount $o 'SET_COUNT') -eq 0 } }
 )
 Test-MutantW 'raise-not-waited-for' 'Invoke-HeadInitPlc' '$w2 = Wait-HeadPlcInitMove ([long]$sub2.ticket) $gen ([long]$plan2.boundMs)' '$w2 = @{ how = ''ok''; state = ''DONE''; why = ''''; ticket = $null }' @(

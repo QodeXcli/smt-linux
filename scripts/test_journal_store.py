@@ -1169,6 +1169,22 @@ with open(os.path.join(ROOT, "webui-server.ps1"), encoding="utf-8-sig") as _ws:
 check("webui-server.ps1 writes head.reset_declared once, behind the head backend test (step S11d)",
       _ws_text.count('Write-Journal "head.reset_declared"') == 1)
 
+# Head-backend step S11e (docs/HEAD-BACKEND.md sections 4.5 and 8.4; CLASSIFIER_VERSION stays 24): head.z_suspect is a registered homing kind at notice with a title and a
+# row in docs/JOURNAL.md, the server writes it once and from one place, headplc.ps1 still writes no journal row, and the work gate's refusal of a suspect nozzle reads as
+# refusal_other, as the text it sits beside does (no cause was added, so no classifier rule changed).
+check("head.z_suspect is registered: homing, notice, with a Persian title (step S11e)",
+      _rd.get("head.z_suspect", ("", "", ""))[:2] == ("homing", "notice") and bool(re.search(r"[\u0600-\u06FF]", _rd.get("head.z_suspect", ("", "", ""))[2])), _rd.get("head.z_suspect"))
+check("docs/JOURNAL.md has the head.z_suspect row and the title matches the registered one (step S11e)",
+      "| `head.z_suspect` | homing | notice |" in _doc2_text and ("| " + _rd.get("head.z_suspect", ("", "", "x"))[2] + " |") in _doc2_text)
+check("webui-server.ps1 writes head.z_suspect once, in Write-JournalHeadZSuspect (step S11e)",
+      _ws_text.count('Write-Journal "head.z_suspect"') == 1 and "function Write-JournalHeadZSuspect" in _ws_text)
+check("headplc.ps1 still writes no journal row after step S11e",
+      "Write-Journal" not in _hp_text)
+check("the gate's text for a suspect nozzle reads as refusal_other, like the text it sits beside (step S11e, no new cause)",
+      js.classify_refusal("nozzle 3 is suspect (a possible E-stop, guessed from a gantry axis alarm; the server does not read the E-stop), so its height is not known - declare it at its top in the Reset dialog before it is worked") == "refusal_other"
+      and js.classify_refusal("nozzle 3 has no valid height on the head PLC, so it is not known - press Reset before it is worked") == "refusal_other")
+check("CLASSIFIER_VERSION is still 24 after step S11e (a kind is registered at every start, so it is no bump)", js.CLASSIFIER_VERSION == 24, js.CLASSIFIER_VERSION)
+
 # Production-cycle plan step 8 (CLASSIFIER_VERSION 6): what the vendor boards said on UDP 6666.
 # board.report and board.motion_token are registered kinds in the zmc category, info and warning,
 # never a stop. The refusals for UDP 6666 not bound classify as board_reports_unbound, ahead of

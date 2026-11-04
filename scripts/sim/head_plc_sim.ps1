@@ -47,6 +47,11 @@
 # count_invalid on an axis whose count is not valid, MOVE_REL on an invalid Z only for delta > 0 (no limit check then), and a Z target outside [zlo, 0] is refused
 # limit; the sidecar refuses a move or a SET_COUNT for an ABORTED axis inside the abort hold, counted from the ST in which it saw STOP_EPOCH change (abort_hold),
 # and for a BUSY axis (busy). The ST line carries the aborted mask. All of this is the AUTHOR'S MODEL of INTERFACE.md section 4, and measures nothing.
+#
+# STEP S11e (docs/SAFETY-RESIDUALS.md, 2026-11-04, step S11e): the SUSPECT MODEL, in both modes. A SUSPECT line (with or without an id) replaces the server's mask at
+# receipt, as head_link_service.py does in its reader thread; the sidecar's own suspect_lost mask is set by a test (Set-HeadPlcSimSuspectLost) and cleared by an accepted
+# SET_COUNT that names the axis; the ST line carries suspect=<server mask OR suspect_lost>; and the arbiter's z_not_up judges a suspect axis not up, as GantryArbiter._homed
+# does. Every SUSPECT line received is logged (Get-HeadPlcSimSuspectLines). This is the AUTHOR'S MODEL of head_link_service.py, and measures nothing.
 
 $script:hpsim = $null
 # The server's real stop fire, taken ONCE (before this file defines its own Invoke-HeadPlcStopFire below): the override delegates to it unless armModel is
@@ -192,6 +197,10 @@ function Install-HeadPlcSim([hashtable]$o = @{}) {
         epochDrift = [int]0
         refuseNextOp = ''
         ignoreOp = ''
+        suspect = [int]0
+        suspectLost = [int]0
+        suspectIgnore = $false
+        suspectLog = (New-Object System.Collections.ArrayList)
         inflight = $null
         fcode = [long]0
         boot = [long]$boot
@@ -216,6 +225,8 @@ function Install-HeadPlcSim([hashtable]$o = @{}) {
     # Step S11d: the Reset's state is the server's, and a world that is made afresh forgets what the last one declared.
     $script:headPlcR8DeclBoot = [long]-1
     $script:headPlcInitCall = $null
+    # Step S11e: the suspect state is the server's, and a world that is made afresh forgets what the last one marked.
+    Reset-HeadPlcSuspectState
     if ($armModel) {
         $hp0 = $script:hpsim
         $hp0.state = 'WDOG_TRIPPED'; $hp0.cause = 'WATCHDOG'
@@ -330,6 +341,13 @@ function Set-HeadPlcSimInflight([long]$seq, [string]$op = 'MOVE_ABS') {
     Add-HpOut ('UNRESOLVED seq=' + [string]$seq + ' op=' + $op + ' id=none')
 }
 # The sidecar refuses a command unresolved and says nothing about which (no UNRESOLVED line): only the refusal reaches the host.
+# Step S11e: the sidecar's own suspect_lost mask (bit a, Z axis a), as a lost SEQ that the PLC consumed would set it. Cleared by an accepted SET_COUNT that names the axis.
+function Set-HeadPlcSimSuspectLost([int]$mask) { $script:hpsim.suspectLost = [int]$mask -band 255 }
+# A sidecar that logs a SUSPECT line and does not apply it (a line the reader dropped): the mask it holds stays what it was. For the tests of the not-confirmed paths.
+function Set-HeadPlcSimSuspectIgnore([bool]$on = $true) { $script:hpsim.suspectIgnore = $on }
+function Get-HeadPlcSimSuspectMask { return [int]$script:hpsim.suspect }
+function Get-HeadPlcSimSuspectLostMask { return [int]$script:hpsim.suspectLost }
+function Get-HeadPlcSimSuspectLines { return @($script:hpsim.suspectLog.ToArray()) }
 function Set-HeadPlcSimUnresolvedSilently([long]$seq = 1) { $script:hpsim.inflight = @{ seq = $seq; op = 'MOVE_ABS' } }
 function Set-HeadPlcSimRehomePending([bool]$on = $true) { $script:hpsim.rehomePending = $on }
 # ARM or CLEAR_FAULT is accepted (ACKED) and has no effect on the status; '' clears it.
@@ -422,6 +440,8 @@ function Get-HpArbiterRefusal([double]$now) {
         }
         $s = $hp.snap[$a]
         $homed = (($null -ne $s) -and [bool]$s.cv -and ([long]$s.count -eq 0) -and (-not [bool]$s.busy))
+        # Step S11e: a suspect axis (the server's mask OR the sidecar's own) is not up, as GantryArbiter._homed has it.
+        if ((([int]$hp.suspect -bor [int]$hp.suspectLost) -shr $a) -band 1) { $homed = $false }
         if (-not $homed) { return @{ why = 'z_not_up'; ax = $a } }
     }
     return @{ why = ''; ax = -1 }
@@ -486,7 +506,7 @@ function Get-HpStLine {
         $hbAge = Get-HpHbAge ([double][MachineSim]::Now)
         $vpol = [long]$hp.activePolicy
     }
-    return ('ST age_ms=0 epoch=' + [string]$hp.epoch + ' boot=' + [string]$hp.boot + ' fault=' + [string]$hp.fault + ' fcode=' + [string]$hp.fcode + ' state=' + [string]$hp.state + ' cause=' + [string]$hp.cause + ' link=up contract=ok ack_seq=' + [string]$hp.seq + ' hb_age=' + [string]$hbAge + ' wdog=' + [string]$wdog + ' busy=' + [string]$busy + ' valve_cmd=' + [string]$hp.valveCmd + ' valve_state=' + [string]$hp.valveState + ' valve_policy=' + [string]$vpol + ' done_seq=' + [string]$snap['done_seq'] + ' done=' + [string]$done + ' aborted=' + [string]$abm + ' cv=' + [string]$cvm + ' z=' + ($z -join ':') + ' r=' + ($r -join ':') + ' awdog=' + [string]$hp.activeWdog + ' afm=' + [string]$hp.faultMask)
+    return ('ST age_ms=0 epoch=' + [string]$hp.epoch + ' boot=' + [string]$hp.boot + ' fault=' + [string]$hp.fault + ' fcode=' + [string]$hp.fcode + ' state=' + [string]$hp.state + ' cause=' + [string]$hp.cause + ' link=up contract=ok ack_seq=' + [string]$hp.seq + ' hb_age=' + [string]$hbAge + ' wdog=' + [string]$wdog + ' busy=' + [string]$busy + ' valve_cmd=' + [string]$hp.valveCmd + ' valve_state=' + [string]$hp.valveState + ' valve_policy=' + [string]$vpol + ' done_seq=' + [string]$snap['done_seq'] + ' done=' + [string]$done + ' aborted=' + [string]$abm + ' cv=' + [string]$cvm + ' z=' + ($z -join ':') + ' r=' + ($r -join ':') + ' suspect=' + [string]([int]$hp.suspect -bor [int]$hp.suspectLost) + ' awdog=' + [string]$hp.activeWdog + ' afm=' + [string]$hp.faultMask)
 }
 
 # The host-heartbeat age the model reports: ms since the last beat, 0 at the start. A model of the PLC's HOST_HB_AGE, not a measurement.
@@ -672,6 +692,8 @@ function Invoke-HpSessionEffect($t, [double]$now) {
             $hp.counts[[int]$a] = [long]$t.val
             $hp.cv[[int]$a] = $true
             $hp.aborted[[int]$a] = $false
+            # Step S11e: an accepted SET_COUNT is the operator's declared zero on the axis, so the sidecar's own suspicion of it ends (_settle_req). The server's mask is not touched.
+            if ([int]$a -le 7) { $hp.suspectLost = [int]$hp.suspectLost -band (-bnot (1 -shl [int]$a)) -band 255 }
         }
         [void]$hp.sessionLog.Add(@{ at = $now; what = 'set_count'; axes = @($t.axes); val = [long]$t.val })
     }
@@ -728,7 +750,8 @@ function Invoke-HpVerbJob($j, [double]$now) {
         $mask = 0
         $axes = [string]$f['axes']
         if ($axes -cne 'none') { foreach ($a in (ConvertTo-HpLongList $axes)) { $mask = $mask -bor (1 -shl [int]$a) } }
-        Add-HpOut ('RES id=' + $id + ' st=DONE suspect=' + [string]$mask)
+        # Step S11e: the answer carries the effective mask, the server's OR-ed with the sidecar's own (the mask itself was taken at receipt).
+        Add-HpOut ('RES id=' + $id + ' st=DONE suspect=' + [string]([int]$hp.suspect -bor [int]$hp.suspectLost))
         return
     }
     if (-not (Test-HpLeaseFresh $now)) { Add-HpOut ('RES id=' + $id + ' st=REFUSED why=lease'); return }
@@ -942,7 +965,17 @@ function Send-HeadLinkLine($sock, [string]$line) {
         return 'sent'
     }
     if ($verb -ceq 'CFG') { Receive-HpCfg $f $now; return 'sent' }
-    if (($verb -ceq 'RESOLVE') -or ($verb -ceq 'ACKRESTART') -or ($verb -ceq 'SUSPECT')) { Receive-HpVerb $verb $f $now; return 'sent' }
+    if ($verb -ceq 'SUSPECT') {
+        # Step S11e: the mask replaces the last one at receipt (the reader thread does it); an id asks for an answer, which the verb job gives.
+        $sm = 0
+        $sax = [string]$f['axes']
+        if (($sax -cne 'none') -and ($sax -cne '')) { foreach ($a in (ConvertTo-HpLongList $sax)) { $sm = $sm -bor (1 -shl [int]$a) } }
+        if (-not [bool]$hp.suspectIgnore) { $hp.suspect = [int]$sm -band 255 }
+        [void]$hp.suspectLog.Add(@{ at = $now; mask = [int]$sm; line = $line; applied = (-not [bool]$hp.suspectIgnore) })
+        if ($f.ContainsKey('id')) { Receive-HpVerb $verb $f $now }
+        return 'sent'
+    }
+    if (($verb -ceq 'RESOLVE') -or ($verb -ceq 'ACKRESTART')) { Receive-HpVerb $verb $f $now; return 'sent' }
     [void]$hp.unhandled.Add($line)
     return 'sent'
 }

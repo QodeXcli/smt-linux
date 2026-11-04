@@ -846,6 +846,9 @@ function New-StubIn([string]$inbound) {
 }
 # A link for the causes: LINK st=up and one ST line, the machine's state fixed by the test, the lease due at once.
 function New-S13Link([string]$first) {
+    # Step S11e: each case here is a process of its own. The suspect state is host memory that outlives a link, so a socket opened after an earlier case's socket
+    # had been up is a reconnect, which marks the Z axes and sends a SUSPECT line; these cases count sends and read the causes of the lease, so they start clean.
+    Reset-HeadPlcSuspectState
     $hx = New-HeadLinkState
     $hx.sock = (New-StubIn ("LINK st=up`n" + $first))
     $hx.mainTid = [int][System.Threading.Thread]::CurrentThread.ManagedThreadId

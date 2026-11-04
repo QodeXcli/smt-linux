@@ -14,7 +14,8 @@
 #       vendor-udp, and true under plc-sim and plc-bench; Get-HeadPlcDatumRouteRefusal answers the two codes under plc and nothing under vendor-udp
 #       or for another route; Get-NozzleWorkGate under plc refuses nozzle_unconfirmed with no PLC status, with no link, and with COUNT_VALID clear,
 #       refuses nozzle_moving with a pending move on the nozzle's axis in SUBMITTED, QUEUED, WRITING or ACKED, and passes a DONE move, a move on
-#       another axis and a valve ticket; under vendor-udp the same nozzles pass, as before.
+#       another axis and a valve ticket; under vendor-udp the same nozzles pass, as before. Step S11e: a nozzle marked suspect (by the host's mark or by the
+#       sidecar's suspect= word) with a valid count is refused nozzle_unconfirmed, its text says suspect and the Reset dialog, and the next nozzle is unaffected.
 #   (C) mutants: the plc block of Get-NozzleWorkGate, its COUNT_VALID test, its pending-move test, the z-timing refusal and the backend test are each
 #       taken out of the function text in turn. Each mutant must fail (B). The unmutated code must pass (B) first, or the mutants prove nothing.
 #   (D) step S14 (docs/HEAD-BACKEND.md section 6.6, docs/SAFETY-RESIDUALS.md step S14), the vacuum-on-stop policy: by value, Get-HeadPlcResolvedValvePolicy
@@ -27,8 +28,8 @@
 #       valve_policy_mismatch after it. The pin is run on synthetic texts to show that it can fail.
 #
 # What it does NOT prove: that the arm sequence (Invoke-HeadPlcArm) is right (test_head_plc_arm.ps1 runs it on the fake sidecar); the Reset dialog; that a refusal is shown on the
-# page; the Persian texts of the new codes (step S13); that the suspect state of residual 10 is refused (not in the code); or anything on a live
-# machine. A green run says that the server refuses what it should refuse, with the stubs. It moves nothing, opens no socket and sends nothing.
+# page; the Persian texts of the new codes (step S13); that the suspect state of residual 10 is marked and cleared (test_head_plc_suspect.ps1 does that; step S11e
+# adds only the gate's refusal of a suspect nozzle here, by value, with M3 and M3b); or anything on a live machine. A green run says that the server refuses what it should refuse, with the stubs. It moves nothing, opens no socket and sends nothing.
 #
 #   pwsh -NoProfile -File scripts/test_head_plc_reset.ps1                                  (CI)
 #   %WINDIR%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\test_head_plc_reset.ps1
@@ -235,6 +236,34 @@ function Test-DatumBehaviour {
     Set-DatumCase 'plc-sim' (New-PlcLink '1' $tkValve)
     Expect ((Get-GateCode 1) -ceq '') 'gate, plc-sim: a pending valve ticket is not a Z move and does not block nozzle 1'
 
+    # Step S11e (docs/HEAD-BACKEND.md section 4.1): a suspect nozzle keeps COUNT_VALID on the PLC and is still not known. The gate counts it as unconfirmed, by the
+    # host's mark and by the sidecar's suspect= word, and a nozzle that is not suspect is unaffected.
+    Reset-HeadPlcSuspectState
+    $script:headPlcSuspect = @{ '0' = @{ cause = 'abort'; detail = ''; n = [long]1 } }
+    Set-DatumCase 'plc-sim' (New-PlcLink '3' $null)
+    Expect ((Get-GateCode 1) -ceq 'nozzle_unconfirmed') 'gate, plc-sim: a nozzle marked suspect, with a valid count, is nozzle_unconfirmed'
+    Expect ((Get-GateCode 2) -ceq '') 'gate, plc-sim: the mark on axis 0 does not touch nozzle 2'
+    Reset-HeadPlcSuspectState
+    $script:headPlcSuspect = @{ '1' = @{ cause = 'lost_command'; detail = 'x'; n = [long]1 } }
+    Expect ((Get-GateCode 1) -ceq '') 'gate, plc-sim: the mark on axis 1 does not touch nozzle 1'
+    Expect ((Get-GateCode 2) -ceq 'nozzle_unconfirmed') 'gate, plc-sim: a nozzle marked suspect is nozzle_unconfirmed whichever axis it is'
+    Reset-HeadPlcSuspectState
+    $stLink = New-PlcLink '3' $null
+    $stLink.st.fields.suspect = '1'
+    Set-DatumCase 'plc-sim' $stLink
+    Expect ((Get-GateCode 1) -ceq 'nozzle_unconfirmed') 'gate, plc-sim: the sidecar''s suspect= bit alone makes nozzle 1 nozzle_unconfirmed'
+    Expect ((Get-GateCode 2) -ceq '') 'gate, plc-sim: the sidecar''s suspect= bit on axis 0 does not touch nozzle 2'
+    Reset-HeadPlcSuspectState
+    $script:headPlcSuspect = @{ '0' = @{ cause = 'abort'; detail = ''; n = [long]1 } }
+    Set-DatumCase 'plc-sim' (New-PlcLink '3' $null)
+    $sg = Get-NozzleWorkGate 1
+    Expect (($null -ne $sg) -and ([string]$sg.text).Contains('suspect') -and ([string]$sg.text).Contains('Reset dialog')) 'gate, plc-sim: the refusal of a suspect nozzle says it is suspect and points at the Reset dialog'
+    Reset-HeadPlcSuspectState
+    Set-DatumCase 'vendor-udp' (New-PlcLink '3' $null)
+    $script:headPlcSuspect = @{ '0' = @{ cause = 'abort'; detail = ''; n = [long]1 } }
+    Expect ((Get-GateCode 1) -ceq '') 'gate, vendor-udp: a suspect mark does not refuse a nozzle (the plc block does nothing under vendor-udp)'
+    Reset-HeadPlcSuspectState
+
     Set-DatumCase 'vendor-udp' $null
 }
 
@@ -255,7 +284,8 @@ catch {
 $mutants = @(
     @{ id = 'M1'; fn = 'Get-NozzleWorkGate'; from = 'if ([string]$script:headBackend -and [string]$script:headBackend -cne ''vendor-udp'') {'; to = 'if ($false) {'; what = 'the plc block of Get-NozzleWorkGate' },
     @{ id = 'M2'; fn = 'Get-NozzleWorkGate'; from = 'if (Test-HeadPlcAxisPending $plcTickets ($n - 1)) {'; to = 'if ($false) {'; what = 'the pending-move test of the gate' },
-    @{ id = 'M3'; fn = 'Get-NozzleWorkGate'; from = '(-not (Test-HeadPlcCountValid $plcFields ($n - 1)))'; to = '$false'; what = 'the COUNT_VALID test of the gate' },
+    @{ id = 'M3'; fn = 'Get-NozzleWorkGate'; from = '(-not (Test-HeadPlcCountValid $plcFields ($n - 1) $true))'; to = '$false'; what = 'the COUNT_VALID test of the gate' },
+    @{ id = 'M3b'; fn = 'Get-NozzleWorkGate'; from = 'Test-HeadPlcCountValid $plcFields ($n - 1) $true'; to = 'Test-HeadPlcCountValid $plcFields ($n - 1)'; what = 'the suspect half of the gate (step S11e: a suspect nozzle is unconfirmed)' },
     @{ id = 'M4'; fn = 'Get-HeadPlcDatumRouteRefusal'; from = "'/api/head/z-timing') {"; to = "'/api/head/z-timing-off') {"; what = 'the z-timing refusal' },
     @{ id = 'M5'; fn = 'Test-HeadPlcBackendActive'; from = '$b -cne ''vendor-udp'''; to = '$true'; what = 'the vendor-udp exclusion of the backend test' }
 )

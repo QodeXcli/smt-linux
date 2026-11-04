@@ -200,6 +200,9 @@ SEARCH_DATA_CHARS = 4000             # how much of an event's data its search te
 # cause's Persian title says the command did not reach the head board, which is approximate for a refusal such as an unconfirmed command; no second cause was added.
 # One event kind, head.reset_declared, is registered with its writer (no bump of its own: seed_catalogue registers a kind at every start). A row stored under 23
 # is re-classified at the next start.
+# Head-backend step S11e (CLASSIFIER_VERSION stays 24): one event kind, head.z_suspect, is registered with its writer (a kind is registered at every start, so it is no
+# bump) and no cause is added. The work gate's refusal of a suspect nozzle keeps the code nozzle_unconfirmed, which is a code of the page and not a cause here, and its
+# text reads as refusal_other, as the gate's other texts do. The Persian title of the kind is pending the owner's native review.
 CLASSIFIER_VERSION = 24              # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
@@ -355,6 +358,10 @@ EVENT_KINDS = [
     # Head-backend step S11d (docs/HEAD-BACKEND.md section 8.4): the nozzles a PLC Reset declared at the top (SET_COUNT 0, the operator's tick), raised by count, or
     # looked at (the parked pair). The title is pending the owner's native review. A row says what the operator declared and what the PLC reported, not that a lift is up.
     ("head.reset_declared", "homing", "notice", "نازل‌های اعلام‌شده یا بالا برده‌شده در ریست هد"),
+    # Head-backend step S11e (docs/HEAD-BACKEND.md sections 4.5 and 8.4): a nozzle marked suspect after an event that suggests the motor power may have gone (data.event is
+    # mark, and data.cause names the cause; an estop_proxy cause is a GUESS about an event the server saw, not a reading of the E-stop), or the mark cleared by a Reset
+    # declaration (data.event is clear). The title is pending the owner's native review. A row says what the host did, not that any lift is where its count says.
+    ("head.z_suspect", "homing", "notice", "نازل‌های مشکوک پس از رویداد توقف"),
     ("head.z_zero_asserted", "homing", "notice", "اپراتور اعلام کرد همهٔ نازل‌ها بالا هستند"),
     # Production-cycle plan step 13: a measurement of how the head board answers a Z move (GET /api/head/z-timing). It
     # changes no model value: the timing model stays as it was.

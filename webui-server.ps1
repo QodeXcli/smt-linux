@@ -327,6 +327,19 @@ function Write-JournalHeadResetDeclared($hi) {
     } catch { }
 }
 
+# head.z_suspect (docs/HEAD-BACKEND.md section 8.4, step S11e): one row for each event that marked a nozzle suspect and one for each Reset declaration that cleared a mark,
+# built by headplc.ps1 (Add-HeadPlcSuspectRow queues it; headplc.ps1 writes no journal row) and written here. data.event is mark or clear and data.cause names the cause;
+# an estop_proxy cause is a GUESS about an event the server saw, not a reading of the E-stop. Under plc-sim and plc-bench only. A row proves only that the server wrote
+# it. It is not a safety function, and it does not say that any lift is where its count says.
+function Write-JournalHeadZSuspect($row) {
+    if ($null -eq $journalSync) { return }
+    if (([string]$script:headBackend -cne 'plc-sim') -and ([string]$script:headBackend -cne 'plc-bench')) { return }
+    try {
+        if ($null -eq $row) { return }
+        Write-Journal "head.z_suspect" ([string]$row.text) $row.data "head"
+    } catch { }
+}
+
 # Whether an event under $key may be recorded now: at most one every $sec seconds per key, for
 # the two hooks that can repeat as fast as something else calls them. $true when it may. One
 # that may not is counted, and $suppressed (when given) receives the count held back since the
@@ -2455,6 +2468,8 @@ function Invoke-HeadInit([double]$timeoutSec = 30) {
             $hiPlc = @{ ok = $false; code = "head_plc_not_armed"; homed = @(); missing = @(); undeclared = @(); reset_done = $false; reset_token = ""; heard = @(); heard_extra = 0; since_seq = (Get-BoardRxSeq); msg = "Head PLC reset NOT done: the head PLC reset did not run (it threw, or is not loaded). No nozzle may be taken for raised." }
         }
         Write-JournalHeadResetDeclared $hiPlc
+        # Step S11e: the head.z_suspect rows of this sequence (a mark cleared by the declaration) are written now, after the reset row, so the two sit in order.
+        if ($null -ne ${function:Apply-HeadPlcSuspectRows}) { Apply-HeadPlcSuspectRows }
         return $hiPlc
     }
     # Only what arrives from here on counts: the newest datagram's number now, before any frame, where
@@ -4708,6 +4723,10 @@ function Get-NozzleWorkGate([int]$n) {
     # the PLC, and while the PLC holds no valid count for it, so its height is not known. With no PLC status held the count is not valid, so
     # this fails closed. Under vendor-udp the block does nothing and the vendor checks below run as before. It does not yet read the suspect
     # state of residual 10 (the E-stop proxy, not in the code), so a suspect nozzle whose count is still valid passes this block.
+    # [Superseded in place by step S11e, for the two sentences above that say this block does not read the suspect state: it does. Test-HeadPlcCountValid is asked with
+    # its third argument, so a nozzle that is suspect (marked by the host after a PLC restart, a link loss, an abort, a lost Z command or an E-stop proxy event, or reported
+    # suspect by the sidecar) is refused here as unconfirmed, with a text that names the cause. The proxy is a guess about an event and not a reading of the E-stop; residual
+    # 10 is narrowed by this and not closed. A host check and not a safety function; the standing residuals above hold.]
     # WARNING: a host check, not a safety function. The standing residuals hold: the E-stop is single-channel and needs a person; there is no
     # external device monitoring and no guard interlock; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; a Z
     # height under the head PLC is a belief, not a measurement.
@@ -4724,7 +4743,12 @@ function Get-NozzleWorkGate([int]$n) {
             if (Test-HeadPlcAxisPending $plcTickets ($n - 1)) {
                 return (New-CycleProblem ("nozzle " + $n + " has a Z move the head PLC has not finished - wait for it to arrive, then record") "nozzle_moving")
             }
-            if (($null -eq $plcFields) -or (-not (Test-HeadPlcCountValid $plcFields ($n - 1)))) {
+            if (($null -eq $plcFields) -or (-not (Test-HeadPlcCountValid $plcFields ($n - 1) $true))) {
+                $suspWhy = ''
+                if (($null -ne $plcFields) -and (Test-HeadPlcCountValid $plcFields ($n - 1)) -and ($null -ne ${function:Get-HeadPlcSuspectText})) { $suspWhy = [string](Get-HeadPlcSuspectText $n $plcFields) }
+                if ($suspWhy -ne '') {
+                    return (New-CycleProblem ("nozzle " + $n + " is suspect (" + $suspWhy + "), so its height is not known - declare it at its top in the Reset dialog before it is worked") "nozzle_unconfirmed")
+                }
                 return (New-CycleProblem ("nozzle " + $n + " has no valid height on the head PLC, so it is not known - press Reset before it is worked") "nozzle_unconfirmed")
             }
         } catch {
@@ -7441,6 +7465,21 @@ function Apply-HeadPlcTicketRows {
     }
 }
 
+# Step S11e (docs/HEAD-BACKEND.md section 4.5; docs/SAFETY-RESIDUALS.md, step S11e): writes the head.z_suspect rows that headplc.ps1 queued (a nozzle marked suspect, a mark
+# cleared by a Reset declaration), in the order they were queued. Under plc-sim and plc-bench only. Sends nothing and moves nothing. WARNING: not a safety function.
+# The standing residuals of docs/SAFETY-RESIDUALS.md hold: no external device monitoring, no guard interlock, a single-channel E-stop that needs a person, and racking
+# undetected; residual 10 is narrowed by the suspect state and not closed.
+function Apply-HeadPlcSuspectRows {
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        try {
+            if ($null -eq $journalSync) { return }
+            if ($null -eq ${function:Take-HeadPlcSuspectRows}) { return }
+            $rows = @(Take-HeadPlcSuspectRows)
+            foreach ($row in $rows) { Write-JournalHeadZSuspect $row }
+        } catch { }
+    }
+}
+
 # Step S12b (docs/HEAD-BACKEND.md sections 2.4 and 4.1; docs/SAFETY-RESIDUALS.md, step S12b): what the executor's wait_z reads under a PLC backend.
 # The dispatcher is here and not in cycle.ps1, so that cycle.ps1 names no function of headplc.ps1 (section 9.4). The answer is @{ state; code; text }:
 # state 'wait' while the nozzle's newest Z ticket (recorded by Move-NozzleZPlc) is SUBMITTED, QUEUED, WRITING or ACKED, 'done' when it is DONE or none
@@ -9912,6 +9951,8 @@ function Update-HeadPlcLink {
     # drain and of a failed REQ write), one journal row each, in the order they were queued. Behind the backend test in its own function.
     # Step S9d adds the LOST rows of the drain, the DONE rows of a RES st=DONE line, and the labelled row of a REFUSED or EXPIRED after a DONE.
     if ($null -ne ${function:Apply-HeadPlcTicketRows}) { Apply-HeadPlcTicketRows }
+    # Step S11e (section 4.5): the head.z_suspect rows queued by the suspect state and the E-stop proxy. Behind the backend test in its own function.
+    if ($null -ne ${function:Apply-HeadPlcSuspectRows}) { Apply-HeadPlcSuspectRows }
     # Step S10b (section 5.1): the token's answers are read and a held G is released once the gantry is attested idle and settled. A lost link clears
     # the token state, since the sidecar that held G is gone or is being restarted. Both functions test the backend.
     if (($null -ne $script:headLink) -and (([bool]$script:headLink.lost) -or (-not [bool]$script:headLink.linkUp))) {
@@ -10710,6 +10751,8 @@ function Test-GantryHealth($link2 = $null) {
     if ($null -eq $link2) { $link2 = Zmc-Exec "?LINK_AXIS(2)" }
     # The Y2 link must still be in place while the gantry is enabled; if it is not, Y1 could move alone.
     if ($link2 -ne "1") {
+        # Step S11e (docs/HEAD-BACKEND.md section 4.5): the E-stop proxy, keyed on this event and before the safe state. No I/O; a guess about an event, not a reading of the E-stop.
+        if (([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') -and ($null -ne ${function:Note-HeadPlcEStopEvent})) { try { Note-HeadPlcEStopEvent 'y2_unlinked' } catch { } }
         Enter-SafeState "Y2 is no longer linked to Y1 (LINK_AXIS(2)=$link2)" "y2_unlinked"
     } elseif (-not (Test-EncoderLimits)) {
         # Test-EncoderLimits has already put the machine in the safe state.
@@ -10718,6 +10761,8 @@ function Test-GantryHealth($link2 = $null) {
             $st = Zmc-Exec "?AXISSTATUS($ax)"
             if ($st -match '^\d+') {
                 if (([int]$st -band $axisAlarmMask) -ne 0) {
+                    # Step S11e: the E-stop proxy, as above.
+                    if (([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') -and ($null -ne ${function:Note-HeadPlcEStopEvent})) { try { Note-HeadPlcEStopEvent 'axis_alarm' } catch { } }
                     Enter-SafeState ("Axis $ax alarm (AXISSTATUS=${st}: " + (Get-AxisStatusText $st) + ")") "axis_alarm"
                     break
                 }
@@ -10764,9 +10809,13 @@ function Sync-Hardware-State {
             # undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no
             # software stop is proven to reach the head board's Z lifts (the effect of 106r is
             # unproven).
+            # Step S11e (docs/HEAD-BACKEND.md section 4.5): the E-stop proxy, keyed on this event and before the safe state. No I/O; a guess about an event, not a reading of the E-stop.
+            if (([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') -and ($null -ne ${function:Note-HeadPlcEStopEvent})) { try { Note-HeadPlcEStopEvent 'zmc_lost' } catch { } }
             Enter-SafeState "ZMC connection lost - machine disarmed, datum cleared. No stop reached the ZMC: use the E-stop if the gantry is still moving." "zmc_lost"
             Write-Journal "zmc.connection_lost" "ZMC connection lost: the server entered the safe state (stop frames to both vendor boards, machine disarmed); nothing reached the ZMC or its drives." @{ armed_left = [bool]$machineState.armed; gantry_was_enabled = $journalWasEnabled; shown = [string]$machineState.last; safe_state = $true } "zmc"
         } elseif ($machineState.gantry_enabled) {
+            # Step S11e: the same event with gantry.zmc_lost_stops false; the proxy fires whatever the flag says. No I/O.
+            if (([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') -and ($null -ne ${function:Note-HeadPlcEStopEvent})) { try { Note-HeadPlcEStopEvent 'zmc_lost' } catch { } }
             $machineState.gantry_enabled = $false
             $machineState.datum_set = $false
             $machineState.last = "SAFE STATE: ZMC connection lost - gantry disabled, datum cleared"
@@ -10798,6 +10847,8 @@ function Sync-Hardware-State {
             # undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no
             # software stop is proven to reach the head board's Z lifts (the effect of 106r is
             # unproven).
+            # Step S11e: the E-stop proxy, keyed on the event (the ZMC stopped answering), whatever the flag says and before the safe state. No I/O.
+            if (([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') -and ($null -ne ${function:Note-HeadPlcEStopEvent})) { try { Note-HeadPlcEStopEvent 'zmc_not_answering' } catch { } }
             $zmcLostStop = ($gantryCfg.zmc_lost_stops -ne $false) -and ($machineState.gantry_enabled -or $machineState.armed)
             if ($zmcLostStop) {
                 Enter-SafeState "ZMC stopped answering - machine disarmed, datum cleared. The stop was sent to the ZMC as well, but it may not have reached it: use the E-stop if the gantry is still moving." "zmc_not_answering"
@@ -10845,6 +10896,8 @@ function Sync-Hardware-State {
             # undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no
             # software stop is proven to reach the head board's Z lifts (the effect of 106r is
             # unproven).
+            # Step S11e: the E-stop proxy, keyed on the event (the ZMC program restarted), whatever the flag says and before the safe state. No I/O.
+            if (([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') -and ($null -ne ${function:Note-HeadPlcEStopEvent})) { try { Note-HeadPlcEStopEvent 'zmc_restarted' } catch { } }
             $zmcLostStop = ($gantryCfg.zmc_lost_stops -ne $false) -and ($machineState.gantry_enabled -or $machineState.armed)
             if ($zmcLostStop) {
                 Enter-SafeState "ZMC program restarted (controller reboot?) - machine disarmed, datum cleared. Arm again." "zmc_restarted"

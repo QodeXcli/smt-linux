@@ -231,7 +231,12 @@ try {
         # the part of /api/status that the Reset dialog reads; and Close-HeadPlcResetWindowIfOpen, the request loop's backstop for the window a Reset leaves open. Each
         # sits behind the backend test and its ${function:} guard in a try. Under vendor-udp none of them is called. headplc.ps1 writes no journal row: the server writes
         # head.reset_declared from the row that Invoke-HeadInitPlc builds.
-        'Close-HeadPlcResetWindowIfOpen', 'Get-HeadPlcInitStop', 'Get-HeadPlcStatusBlock', 'Invoke-HeadInitPlc'
+        'Close-HeadPlcResetWindowIfOpen', 'Get-HeadPlcInitStop', 'Get-HeadPlcStatusBlock', 'Invoke-HeadInitPlc',
+        # Step S11e adds three calls (docs/HEAD-BACKEND.md sections 4.5 and 4.7; docs/SAFETY-RESIDUALS.md, step S11e): Note-HeadPlcEStopEvent, the E-stop proxy, which the two
+        # stop-path functions Test-GantryHealth and Sync-Hardware-State call in six places, each before the call that enters the safe state, behind the backend test and
+        # its ${function:} guard in a try, with no I/O; Take-HeadPlcSuspectRows, which Apply-HeadPlcSuspectRows (the writer of the head.z_suspect rows) calls; and
+        # Get-HeadPlcSuspectText, which Get-NozzleWorkGate calls to name the cause in its refusal of a suspect nozzle. Under vendor-udp none of them is called.
+        'Get-HeadPlcSuspectText', 'Note-HeadPlcEStopEvent', 'Take-HeadPlcSuspectRows'
         # Step S9c adds no headplc call from webui-server.ps1: Update-HeadPlcDone takes the link as a third argument (the same function), and
         # Apply-HeadPlcTicketRows is defined in webui-server.ps1, not in headplc.ps1, so it is not listed here (section (7) checks it).
     )

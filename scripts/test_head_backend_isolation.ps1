@@ -208,7 +208,10 @@ try {
         # Step S10b adds the gantry token's calls (docs/HEAD-BACKEND.md sections 5.1, 5.2 and 5.4): the TOK and REL lines, the answer read, the pending-Z
         # and R-busy tests, the Z-down gate and the strict belief, and the readiness part of the gate. Each sits behind the backend test or its guard.
         'Get-HeadPlcTokAnswer', 'Get-HeadPlcZDownGate', 'Send-HeadPlcRel', 'Submit-HeadPlcTok', 'Test-HeadPlcAnyZPending',
-        'Test-HeadPlcNozzleBelievedDown', 'Test-HeadPlcNozzleReady', 'Test-HeadPlcRBusy'
+        'Test-HeadPlcNozzleBelievedDown', 'Test-HeadPlcNozzleReady', 'Test-HeadPlcRBusy',
+        # Step S11 adds three calls (docs/HEAD-BACKEND.md section 4.7): the nozzle gate's pending-move and count tests, inside the backend test's try,
+        # and the datum-route refusal, which the two datum routes call inside the backend test's try. Under vendor-udp none of them is called.
+        'Get-HeadPlcDatumRouteRefusal', 'Test-HeadPlcAxisPending', 'Test-HeadPlcCountValid'
         # Step S9c adds no headplc call from webui-server.ps1: Update-HeadPlcDone takes the link as a third argument (the same function), and
         # Apply-HeadPlcTicketRows is defined in webui-server.ps1, not in headplc.ps1, so it is not listed here (section (7) checks it).
     )

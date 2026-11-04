@@ -1864,6 +1864,32 @@ function Get-HeadArmRefusal {
     return ('head_backend_refused: head backend is ' + [string]$script:headBackend + ': head PLC not wired')
 }
 
+# Step S11 (docs/HEAD-BACKEND.md sections 4.2 and 4.7). True when a head-PLC backend is selected: a backend name that is set and is not
+# vendor-udp. With no backend set it is false, so every check built on it does nothing, and the vendor path is unchanged.
+# WARNING: a host check, not a safety function. The standing residuals of docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs
+# a person, and it is the only stop known to reach all three controllers; there is no external device monitoring and no guard interlock; no
+# controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; a Z height under the head PLC is a belief, not a measurement.
+function Test-HeadPlcBackendActive {
+    $b = [string]$script:headBackend
+    return (($b -ne '') -and ($b -cne 'vendor-udp'))
+}
+
+# The refusal a Z-belief route gets under the head PLC (docs/HEAD-BACKEND.md section 4.7), or $null. It reads nothing and sends nothing.
+# /api/head/z-zero-here is refused (pending decision 20: the recommended option, not decided), because the Reset dialog is the one place that
+# sets the PLC count. /api/head/z-timing is refused, because it waits for the vendor head board's z reports on UDP 6666, which a head PLC does
+# not send. Any other route, and every route under vendor-udp, gets $null.
+# WARNING: a host check, not a safety function. The residuals named at Test-HeadPlcBackendActive hold.
+function Get-HeadPlcDatumRouteRefusal([string]$route) {
+    if (-not (Test-HeadPlcBackendActive)) { return $null }
+    if ($route -ceq '/api/head/z-zero-here') {
+        return (New-HeadPlcRefusal 'head_plc_z_zero_use_reset' 'With the head PLC, "nozzles are at the top" is declared in the Reset dialog, which sets the PLC count. Nothing was changed.')
+    }
+    if ($route -ceq '/api/head/z-timing') {
+        return (New-HeadPlcRefusal 'head_plc_no_z_timing' "Z timing uses the vendor head board's reports and is not available with the head PLC. Nothing was moved.")
+    }
+    return $null
+}
+
 # The head backend block of /api/status (docs/HEAD-BACKEND.md section 1.6, step S3b): one field, the backend name the resolver gave.
 # The header chip shows that name and nothing more, so the block carries no reason, window or colour. It reports the backend and changes
 # none. It is a label, not a safety indication: a refused or a PLC backend shown here does not mean that anything is connected, that a

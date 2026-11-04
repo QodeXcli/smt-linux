@@ -4625,6 +4625,33 @@ function Get-NozzleDepthMm([int]$n) {
 # height is a belief; the effect of 106r on a Z lift is unproven.
 function Get-NozzleWorkGate([int]$n) {
     if ($machineState.head_needs_reset) { return (New-CycleFailure (Get-HeadRebootedText) "head_rebooted") }
+    # Step S11 (docs/HEAD-BACKEND.md section 4.7): under the head PLC a nozzle's work is refused while a Z move of its own is still pending on
+    # the PLC, and while the PLC holds no valid count for it, so its height is not known. With no PLC status held the count is not valid, so
+    # this fails closed. Under vendor-udp the block does nothing and the vendor checks below run as before. It does not yet read the suspect
+    # state of residual 10 (the E-stop proxy, not in the code), so a suspect nozzle whose count is still valid passes this block.
+    # WARNING: a host check, not a safety function. The standing residuals hold: the E-stop is single-channel and needs a person; there is no
+    # external device monitoring and no guard interlock; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; a Z
+    # height under the head PLC is a belief, not a measurement.
+    # The backend test is the same one the server uses everywhere (Test-HeadPlcBackendActive in headplc.ps1 says the same thing). A helper
+    # that is missing or throws fails closed here, as an unknown height, and never as a pass.
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+        try {
+            $plcTickets = $null
+            $plcFields = $null
+            if ($null -ne $script:headLink) {
+                $plcTickets = $script:headLink.tickets
+                if ($null -ne $script:headLink.st) { $plcFields = $script:headLink.st.fields }
+            }
+            if (Test-HeadPlcAxisPending $plcTickets ($n - 1)) {
+                return (New-CycleProblem ("nozzle " + $n + " has a Z move the head PLC has not finished - wait for it to arrive, then record") "nozzle_moving")
+            }
+            if (($null -eq $plcFields) -or (-not (Test-HeadPlcCountValid $plcFields ($n - 1)))) {
+                return (New-CycleProblem ("nozzle " + $n + " has no valid height on the head PLC, so it is not known - press Reset before it is worked") "nozzle_unconfirmed")
+            }
+        } catch {
+            return (New-CycleProblem ("nozzle " + $n + " has no height the head PLC could be asked for, so it is not known - press Reset before it is worked") "nozzle_unconfirmed")
+        }
+    }
     $zs = $null
     if ($null -ne $machineState.z_state) { $zs = $machineState.z_state["z_$n"] }
     if ($null -eq $zs) { return $null }
@@ -11242,7 +11269,14 @@ while ($listener.IsListening) {
                 # and disarms the machine, and the arm does not take (the ARM-stop decision, card of
                 # 2026-10-19 13:51, time zone not recorded). With the flag false the machine stays
                 # armed and the reply says the gantry is not live.
+                # Step S11 (docs/HEAD-BACKEND.md section 4.2): the head PLC's refusal, if Invoke-Arm left one, is answered with its check, and
+                # nothing is enabled. It is cleared first, as the Reset route clears it. Under vendor-udp it is never set, and nothing changes.
+                $script:armRefusal = ''
                 Invoke-Arm
+                if ([string]$script:armRefusal -cne '') {
+                    Send-Refusal ("Nothing was armed. The head PLC was not armed: " + [string]$script:armRefusal + ". Nothing was enabled.") "head_plc_not_armed"
+                    continue
+                }
                 Sync-Hardware-State
                 # An arm that did not take says why, as a refusal the page shows - until 2026-10-18
                 # the reason went only into a field the page never displayed, and the operator saw
@@ -11753,7 +11787,16 @@ while ($listener.IsListening) {
                 # not live, exactly as the ARM button would. The page asks once before it does.
                 if (-not $machineState.armed -or -not $machineState.gantry_enabled) {
                     $resetArmedHere = $true
+                    # Step S11 (docs/HEAD-BACKEND.md section 4.2): under the head PLC the arm can be refused, and then nothing was armed or
+                    # enabled. The refusal is cleared first, so an earlier press's refusal is not reported again. The check comes before the
+                    # drive-state sync, so a refused arm does not reach the ZMC. Under vendor-udp the refusal is never set, and nothing changes.
+                    $script:armRefusal = ''
                     Invoke-Arm
+                    if ([string]$script:armRefusal -cne '') {
+                        $armRefCode = ([string]$script:armRefusal).Split(':')[0]
+                        Send-Refusal ("Reset stopped before anything moved: the head PLC was not armed: " + [string]$script:armRefusal + ". Nothing was enabled.") $armRefCode
+                        continue
+                    }
                     Sync-Hardware-State
                     if (-not $machineState.gantry_enabled) {
                         # Either the arm could not enable it, or the first check after it took it down.
@@ -12042,6 +12085,15 @@ while ($listener.IsListening) {
             # The operator has raised every nozzle to its top stop and says so: Z = 0 from here,
             # for every nozzle, including one the last head reset did not see reach its sensor.
             if ($urlPath -eq "/api/head/z-zero-here") {
+                # Step S11 (docs/HEAD-BACKEND.md section 4.7; pending decision 20: the recommended option, not decided): under the head PLC the
+                # route is refused before it sets any belief, because the Reset dialog is the one place that sets the PLC count.
+                # Under vendor-udp the helper is not called at all. Under the head PLC a helper that is missing or throws refuses the route
+                # (head_plc_check_failed), so nothing is set when the check could not run.
+                $dzRefusal = $null
+                if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+                    try { $dzRefusal = Get-HeadPlcDatumRouteRefusal $urlPath } catch { $dzRefusal = @{ code = 'head_plc_check_failed'; why = 'The head PLC check for this route could not run, so nothing was changed.' } }
+                }
+                if ($null -ne $dzRefusal) { Send-Refusal $dzRefusal.why $dzRefusal.code; continue }
                 for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
                     $machineState.z_heights["z_$n"] = 0
                     # Plan step 13: the operator's word supersedes the hold an unsent move put on each nozzle (its busy window is kept).
@@ -12066,6 +12118,13 @@ while ($listener.IsListening) {
             # racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and the
             # effect of 106r on a Z lift is unproven. Z stays open loop: this measures what the head board SAYS, not where the lift is.
             if ($urlPath -eq "/api/head/z-timing") {
+                # Step S11 (docs/HEAD-BACKEND.md section 4.7): under the head PLC the route is refused, because it waits for the vendor head
+                # board's z reports on UDP 6666, which a head PLC does not send. Nothing is moved.
+                $dtRefusal = $null
+                if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+                    try { $dtRefusal = Get-HeadPlcDatumRouteRefusal $urlPath } catch { $dtRefusal = @{ code = 'head_plc_check_failed'; why = 'The head PLC check for this route could not run, so nothing was moved.' } }
+                }
+                if ($null -ne $dtRefusal) { Send-Refusal $dtRefusal.why $dtRefusal.code; continue }
                 if (-not (Test-Armed)) { continue }
                 if (-not (Test-HeadReachable)) { continue }
                 $noz = [int]($request.QueryString["nozzle"])

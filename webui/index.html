@@ -3206,6 +3206,13 @@ const REFUSAL_CODE_FA = {
   readback_refused: 'این تغییر ذخیره نشد، چون شکل فایل پس از تغییر درست نبود و خوانده نمی‌شد؛ فایل قبلی سر جایش است و چیزی تغییر نکرد.',
   nozzle_busy: 'نازل هنوز در حرکت است (بر پایهٔ برآورد زمان Z هنوز نرسیده)؛ صبر کنید تا برسد و بعد ثبت کنید. هیچ فرمانی فرستاده نشد و چیزی نوشته نشد.',
   nozzle_unconfirmed: 'ارتفاع این نازل معلوم نیست، چون فرمان حرکت Z آن از این کامپیوتر فرستاده نشد و ارتفاعش نگه داشته شده است. اول ریست را بزنید. چیزی نوشته نشد.',
+  // Step S11 (docs/SAFETY-RESIDUALS.md, step S11): pulled forward from step S13 so the scan of the step-15 codes passes. Pending the owner's native review.
+  nozzle_moving: 'این نازل یک حرکت Z دارد که برد هد PLC هنوز تمام نکرده است؛ صبر کنید تا برسد و بعد ثبت کنید. هیچ فرمانی فرستاده نشد و چیزی نوشته نشد.',
+  // Step S11: the three codes the head-PLC datum and arm refusals answer with. Pending the owner's native review.
+  head_plc_not_armed: 'ماشین آرم نشد، چون PLC هد آرم نشد (دلیل در همین پیام آمده است). هیچ چیزی فعال نشد.',
+  head_plc_z_zero_use_reset: 'با PLC هد، «همه نازل‌ها در بالا هستند» در گفت‌وگوی ریست اعلام می‌شود، چون آن گفت‌وگو شمارش PLC را تنظیم می‌کند. چیزی تغییر نکرد.',
+  head_plc_no_z_timing: 'زمان‌بندی Z از گزارش‌های برد هد قدیمی می‌آید و با PLC هد در دسترس نیست. چیزی حرکت نکرد.',
+  head_plc_check_failed: 'بررسی PLC هد برای این کار اجرا نشد، پس چیزی تغییر نکرد یا حرکت نکرد. ریست را بزنید و دوباره امتحان کنید.',
   nozzle_not_at_pocket: 'نازل روی جیب فیدر نیست (بیش از حد مجاز ۱ میلی‌متر دور است)؛ اول آن را روی جیب ببرید و بعد ثبت کنید. چیزی نوشته نشد.',
   gantry_moving: 'گانتری هنوز در حرکت است یا یک حرکت آن هنوز بررسی می‌شود؛ صبر کنید تا متوقف شود و بعد ثبت کنید. هیچ فرمانی فرستاده نشد و چیزی نوشته نشد.',
   // Production-cycle plan step 17: the run-plan check (POST /api/run/check). Each of these checked nothing and moved nothing.
@@ -4736,6 +4743,9 @@ const VCAL_CODE_FA = {
   // Pulled forward from step S13 under step S10c's blocker (docs/SAFETY-RESIDUALS.md, step S10c, open item 1), with the same text as
   // REFUSAL_CODE_FA. Pending the owner's native review. scripts/test_vcal_page.mjs requires a key here for every code webui-server.ps1 refuses with.
   gantry_board_zmc_owns_axes: 'راه‌اندازی برد گانتری رد شد: ZMC وصل است و محورهای X و Y را در اختیار دارد، و یک فریم پارامتر به برد گانتری می‌تواند محوری را فرمان دهد که ZMC هم فرمان می‌دهد. هیچ چیزی فرستاده نشد.',
+  // Step S11: the arm refusal of the Reset route and the ARM route (same text as REFUSAL_CODE_FA). Pending the owner's native review.
+  head_plc_not_armed: 'ماشین آرم نشد، چون PLC هد آرم نشد (دلیل در همین پیام آمده است). هیچ چیزی فعال نشد.',
+  head_plc_check_failed: 'بررسی PLC هد برای این کار اجرا نشد، پس چیزی تغییر نکرد یا حرکت نکرد. ریست را بزنید و دوباره امتحان کنید.',
   // The codes the production-cycle track's server refuses with (merge): each is a refusal, so nothing was sent for it, and this
   // block's reply is the same for all: the plan stops where it is and sends nothing more. The longer wording of each is in
   // REFUSAL_CODE_FA, which the rest of the page shows; the server's English text follows this one in brackets.

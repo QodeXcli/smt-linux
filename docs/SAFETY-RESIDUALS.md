@@ -7068,3 +7068,35 @@ The residuals of the S10b entry stand, unchanged. A passing run shows that the c
 11. The CFG_Z_LIMIT_LO source from `$headCfg.z_max_down_mm` (no loader change), which the arm config needs.
 12. Windows PowerShell 5.1 has not run any test. The new code is checked by reading only.
 13. The commit trailer. The harness asked for a `Co-Authored-By` line that names the model. Rule 9 of the brief forbids a model name in a commit or a file, so the commits carry `Co-Authored-By: Claude <noreply@anthropic.com>`, as the S10c and S10d commits do. This is item 9 of the S10c entry, and it stays open for the owner.
+
+## 2026-11-04 (software, nothing fitted) - step S11: addendum to the code commit and its checks
+
+**What the code commit changes beyond the docs commit (bbaa4d4).**
+1. `Get-NozzleWorkGate` (webui-server.ps1). Its head-PLC block now runs under the house backend test, `[string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp'`, the same condition the rest of the server uses. Its calls to `Test-HeadPlcAxisPending` and `Test-HeadPlcCountValid` sit in a `try`. A throw returns `nozzle_unconfirmed`, so a failure fails closed and never passes. Under `vendor-udp` the block is not entered, and no head-PLC function is called.
+2. The datum routes `/api/head/z-zero-here` and `/api/head/z-timing` call `Get-HeadPlcDatumRouteRefusal` only under the backend test, inside a `try`. A throw refuses the route with the new code `head_plc_check_failed` and changes nothing. Under `vendor-udp` the helper is not called. Before this change the calls were bare, which the isolation test does not accept.
+3. Persian texts (pending the owner's native review, as the S10d entry does for its code): `nozzle_moving`, `head_plc_not_armed`, `head_plc_z_zero_use_reset` and `head_plc_no_z_timing` in `REFUSAL_CODE_FA`, and `head_plc_not_armed` and `head_plc_check_failed` in `VCAL_CODE_FA`. `head_plc_check_failed` is also in `REFUSAL_CODE_FA`. These were pulled forward from S13 so that the page scans of the codes the server answers with pass. The S13 texts still stand for the rest.
+4. Test expectations changed, listed for owner review. These extend a list; they do not loosen a rule.
+   - `scripts/test_head_backend_isolation.ps1`: `Get-HeadPlcDatumRouteRefusal`, `Test-HeadPlcAxisPending` and `Test-HeadPlcCountValid` added to `$wantHits`. Each is called only under the backend test, inside a `try`, as the rule requires.
+   - `scripts/test_run_busy_allowlist.ps1`: `Get-HeadPlcDatumRouteRefusal` added to the accepted uses of the request path. It takes the path whole, inside a route that has already matched it. It can only refuse, it admits nothing, and it runs after the busy gate, which is unchanged.
+   - `scripts/test_cycle_data.ps1` and `scripts/test_event_log.ps1` are not changed. Under `vendor-udp` the new calls are not reached, so their loaders need no new function.
+5. `scripts/test_head_plc_reset.ps1` (new). It checks the house pattern and the `try`/`catch` in both places (static, section A); the refusals and the gate by value with the backend and the link stubbed (section B); and five mutants, of which each must be killed (section C). Five of five are killed.
+
+**Checks run on the committed tree (pwsh 7.4.14, node 22; Windows PowerShell 5.1 not available).**
+- `python3 -I -m unittest discover -s head-plc/host -p "test_head_*.py"`: 195 tests, OK. The Python code is unchanged in this step.
+- `scripts/test_head_plc_reset.ps1`: 41 checks ok, 0 failures, 5 of 5 mutants killed.
+- Individually after the fixes above: `test_head_backend_isolation.ps1` (0 failures), `test_event_log.ps1`, `test_cycle_data.ps1` (209 checks, 0 failures), `test_run_busy_allowlist.ps1` (96 checks, 0 failures), `test_vcal_page.mjs` and `test_page_board_reports.mjs` (0 failures).
+- Full run, `scripts/run_ps_tests.ps1 -Node /opt/node22/bin/node -TimeoutSec 280`: 67 passed, 1 failed. The one failure is `scripts/test_vendor_udp_golden.ps1`, because `scripts/golden/vendor-udp-frames.txt` is not committed yet. That is the known bootstrap failure, and the golden file is committed only from a reviewed capture on the final head.
+- Earlier runs in this step found three real defects, all fixed before this commit: a loader that did not know the new backend test (`test_cycle_data.ps1`, reverted once the call was made inline); a catch marker that matched a comment (`test_head_plc_reset.ps1`); and an undeclared use of the request path (`test_run_busy_allowlist.ps1`).
+
+**Still not done in S11 (unchanged from bbaa4d4, open items 1 to 12).** `Invoke-HeadPlcArm` and its four guard lines, the sidecar verbs RESOLVE, ACKRESTART, ARM, CLEAR_FAULT and SET_COUNT, `Invoke-HeadInitPlc`, the Reset dialog, the unticked stop, the parked declaration, the suspect state of residual 10, the auto-raise margin, the assisted raise, and the `CFG_Z_LIMIT_LO` source. The arm sequence is therefore absent, and a head PLC still cannot be armed.
+
+**Decisions.** Decision 17 is still undecided, and it must be recorded before S11 merges (HEAD-BACKEND section 12.17): `r8ok=` stays 0, so every grant under the head PLC is refused `r8_undeclared`. Decision 20 stays labelled pending. Decision 15 stays option A. Decision 16 is not cited.
+
+**Residuals, restated and not softened.**
+- ⚠ The refusals in this step are host software, and that software may itself have failed. They are not a safety function. They stop a host route from writing a belief or running a check. They do not stop a device.
+- ⚠ Under the head PLC `nozzle_unconfirmed` is a COUNT_VALID test. A suspect nozzle keeps COUNT_VALID (residual 10), and the gate passes it until the suspect state exists.
+- ⚠ A Z height under the head PLC is a belief. The Z axes are open loop.
+- ⚠ The machine cannot be armed under the head PLC yet, so none of these refusals is reached while anything moves.
+- The E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers. There is no external device monitoring (EDM) and no guard interlock. No controller or drive enforces a travel limit. Racking (Y1 against Y2) is undetected.
+
+**Commit trailer.** The commits carry `Co-Authored-By: Claude <noreply@anthropic.com>`, not a model name, under the rule that a commit carries no model identifier.

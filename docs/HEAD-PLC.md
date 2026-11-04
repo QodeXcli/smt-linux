@@ -563,6 +563,7 @@ The register contract is `head-plc/INTERFACE.md`. Its properties:
   sender (`smt-link/src/udp.rs:1035`) and the UI strings that name the head also change. The
   lower lamp (`10190q`/`10190k`) is on the gantry board and does not change.
   *(Written in place by step S13, `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S13): `camera_service.py` no longer sends `1025q`/`1025k` when `head-backend.json` names a PLC backend, and `/api/camera/light` answers `lamp_no_driver`. The Rust console's `106r` sender is step S15's and is not touched.)*
+  *(Written in place by step S15, `docs/SAFETY-RESIDUALS.md` (2026-11-03 (software, nothing fitted) - step S15): the Rust console's `106r` sender is handled, in the console and not in `udp.rs`. `POST /api/stop` reads `head-backend.json` after it has sent the gantry frames, and when the file says a PLC backend it does not send the head `106r` and says that the head was not stopped. It does not stop the head PLC: the console has no PLC stop leg, which waits on decision 16. The console's other routes to the head (`reset`, `parameters`, `z_zero`, raw to the head) are not changed.)*
 - **Tests and simulator that must change.** 31 scripts reference `Send-Head-Udp` or
   `machine_sim.ps1`. 16 test scripts define their own stand-in `Send-Head-Udp`
   (`test_event_log`, `test_server_start`, `test_board_reports`, `test_stop_during_homing`,
@@ -616,6 +617,7 @@ nothing in `webui-server.ps1` or `cycle.ps1` is touched by the design yet.
   (§3.6 there). In step S15 (§10 there) the Rust console refuses the head half of its soft stop, the
   `106r` sender named above, when the backend file says PLC, and says so.
   *(Written in place by step S13: the lamp half of that sentence. The upper lamp is dark under a PLC backend until G3, and the page says so once per session.)*
+  *(Written in place by step S15: the Rust console half of that sentence. The console's soft stop sends no head `106r` when the backend file says a PLC backend, says so, and reports the stop as a `StopLegs` with the head leg `NotSent`. A click on the console's STOP under a PLC backend therefore stops nothing on the head; the E-stop and the server's own stop are the stops that do.)*
 
 The call-site table above stays as it is; the design's own per-site table is `docs/HEAD-BACKEND.md` §3.3.
 

@@ -559,7 +559,7 @@ REFUSAL_RULES = [
     # Head-backend step S3b (CLASSIFIER_VERSION 19): the head backend's refusal text. It stands before arm_not_taken, whose "Arm did not
     # take." may begin the same message.
     ("head_backend_refused", r"head_backend_refused: "),
-    # Head-backend step S12 (CLASSIFIER_VERSION 22): the nozzle the head PLC does not have or parks (decision 17, option A, pending), and the
+    # Head-backend step S12 (CLASSIFIER_VERSION 22): the nozzle the head PLC does not have or parks (decision 17, option A), and the
     # gantry token that was not granted. Unanchored, so a message that wraps the text still classifies.
     ("nozzle_not_on_plc", r"nozzle \d+ is not on the head PLC"),
     ("nozzle_r8_parked", r"Nozzle \d+ is parked \(decision 17"),

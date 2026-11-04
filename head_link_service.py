@@ -799,7 +799,7 @@ class ReqError(Exception):
 # are flags and a timer, and racking (Y1 against Y2) is undetected. A stop that the sidecar has not read leaves the H15 window open
 # (section 6.3). Residual 8 (a stop that two of three controllers accept) is not modelled here. Decisions 16 and 17 are not decided, and
 # decision 5 is implemented as its recommended option, labelled pending. docs/SAFETY-RESIDUALS.md, step S10, states the departures.
-PARKED_Z_AXES = (4, 6)              # R8 under plc: nozzles 5 and 7 (decision 17, option A, pending)
+PARKED_Z_AXES = (4, 6)              # R8 under plc: nozzles 5 and 7 (decision 17, option A)
 ZW_QUEUED = "queued"                # admitted at receipt, not yet dispatched
 ZW_WRITTEN = "written"              # dispatch allowed; the PLC write is in progress
 ZW_ACKED = "acked"                  # the PLC accepted it; not DONE yet

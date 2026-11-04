@@ -122,7 +122,7 @@ $script:headBackend = 'vendor-udp'
 Check (@(Get-RunPlanHeadParked).Count -eq 0) '(C) no parked nozzles under vendor-udp'
 $script:headBackend = 'plc-sim'
 $parkedNow = @(Get-RunPlanHeadParked)
-Check (($parkedNow.Count -eq 2) -and ($parkedNow[0] -eq 5) -and ($parkedNow[1] -eq 7)) '(C) the parked pair under plc-sim is 5 and 7 (decision 17, option A, pending)'
+Check (($parkedNow.Count -eq 2) -and ($parkedNow[0] -eq 5) -and ($parkedNow[1] -eq 7)) '(C) the parked pair under plc-sim is 5 and 7 (decision 17, option A)'
 Check (-not (Test-RunPlanUnderPlc $null)) '(C) Test-RunPlanUnderPlc is false for no facts'
 Check (-not (Test-RunPlanUnderPlc @{})) '(C) ... and false for facts with no head_backend (every older fixture)'
 Check (-not (Test-RunPlanUnderPlc @{ head_backend = 'vendor-udp' })) '(C) ... and false under vendor-udp'

@@ -18,8 +18,9 @@
 # - The machine-evidence latch is a proxy. It notices a ZMC, a NIC on a machine /24 or a gantry board report, and nothing else.
 #
 # Nothing here is a safety function. docs/HEAD-PLC-GATE.json is a record, and it says NO-GO with every gate open, so
-# plc-machine is refused. Decision 15 is decided (option A). Decisions 16 and 17 are not decided, and this step needs
-# neither: where the code depends on them it says "pending decision 16" or "pending decision 17".
+# plc-machine is refused. Decision 15 is decided (option A) and so is decision 17 (option A, 2026-11-04: nozzles 5 and 7
+# are parked). Decision 16 is not decided, and this step does not need it: where the code depends on it, it says
+# "pending decision 16".
 #
 # Windows PowerShell 5.1 and pwsh 7 both run this file. No ternary, no null-conditional or null-coalescing operator, no
 # pipeline chain operators, and nothing else that 5.1 lacks. Functions return arrays with a plain
@@ -1567,7 +1568,7 @@ function ConvertFrom-HeadFrame([string]$frame) {
     return @{ ok = $false; kind = ''; nozzle = 0; steps = 0; on = $false; plc = ''; why = 'unmapped' }
 }
 
-# Whether a nozzle is parked under plc (decision 17, option A, pending).
+# Whether a nozzle is parked under plc (decision 17, option A).
 function Test-HeadPlcNozzleParked([int]$nozzle) {
     return (@($script:HeadPlcParkedNozzles) -contains $nozzle)
 }
@@ -1722,11 +1723,11 @@ function Get-HeadPlcPendingZHostTarget($tickets, [int]$axis) {
 # The Z move op (site 4, section 3.2 and 3.3). steps is in the host scale, positive down; curHost is the vendor record's height (host steps).
 # A known Z (COUNT_VALID set) gets MOVE_ABS to the PLC count of the target height, with DELTA = target less the believed count. An unknown Z
 # (COUNT_VALID clear) gets a bounded MOVE_REL up, at most unknownRaiseMaxMm; a down move on it is refused. A down move on a known Z is gated
-# by the Z-down gate of section 5.2 (step S10b), which Move-NozzleZPlc applies before this builder is called. Nozzles 5 and 7 are refused (decision 17, option A, pending). Nothing is sent here.
+# by the Z-down gate of section 5.2 (step S10b), which Move-NozzleZPlc applies before this builder is called. Nozzles 5 and 7 are refused (decision 17, option A). Nothing is sent here.
 # Returns the op (ok = true, with op, axes, targets, speeds, accels, deltas, hostTarget, known) or a refusal.
 function New-HeadPlcZMoveOp([int]$noz, [long]$steps, [long]$curHost, $hostPpm, $plcPpm, $fields, $tickets, $zSpeed, $zAccel, $unknownRaiseMaxMm) {
     if (($noz -lt 1) -or ($noz -gt 8)) { return (New-HeadPlcRefusal 'nozzle_not_on_plc' ('nozzle ' + [string]$noz + ' is not on the head PLC. Nothing was sent.')) }
-    if (Test-HeadPlcNozzleParked $noz) { return (New-HeadPlcRefusal 'nozzle_r8_parked' ('Nozzle ' + [string]$noz + ' is parked (decision 17, option A, pending): its Z does not move under the head PLC. Nothing was sent.')) }
+    if (Test-HeadPlcNozzleParked $noz) { return (New-HeadPlcRefusal 'nozzle_r8_parked' ('Nozzle ' + [string]$noz + ' is parked (decision 17, option A): its Z does not move under the head PLC. Nothing was sent.')) }
     if ($steps -eq 0) { return (New-HeadPlcRefusal 'head_plc_bad_op' 'a zero Z move is not sent') }
     if (($null -eq $hostPpm) -or ($null -eq $plcPpm) -or ([double]$hostPpm -le 0) -or ([double]$plcPpm -le 0)) {
         return (New-HeadPlcRefusal 'head_scale_unset' 'Head PLC scale not set (plc.z_pulses_per_mm); no motion is sent. Set it in head-backend.json and restart.')
@@ -1758,10 +1759,10 @@ function New-HeadPlcZMoveOp([int]$noz, [long]$steps, [long]$curHost, $hostPpm, $
 }
 
 # The R move op (site 6, section 3.3): MOVE_REL on axis 8+(n-1), with pulses = round(steps / 17.778 x plc.r_pulses_per_deg), AwayFromZero.
-# The 17.778 is an assumption (see above). Nozzles 5 and 7 are refused (decision 17, option A, pending). Nothing is sent here.
+# The 17.778 is an assumption (see above). Nozzles 5 and 7 are refused (decision 17, option A). Nothing is sent here.
 function New-HeadPlcRMoveOp([int]$noz, [long]$steps, $plcRppd, $rSpeed, $rAccel) {
     if (($noz -lt 1) -or ($noz -gt 8)) { return (New-HeadPlcRefusal 'nozzle_not_on_plc' ('nozzle ' + [string]$noz + ' is not on the head PLC. Nothing was sent.')) }
-    if (Test-HeadPlcNozzleParked $noz) { return (New-HeadPlcRefusal 'nozzle_r8_parked' ('Nozzle ' + [string]$noz + ' is parked (decision 17, option A, pending): its R does not turn under the head PLC. Nothing was sent.')) }
+    if (Test-HeadPlcNozzleParked $noz) { return (New-HeadPlcRefusal 'nozzle_r8_parked' ('Nozzle ' + [string]$noz + ' is parked (decision 17, option A): its R does not turn under the head PLC. Nothing was sent.')) }
     if ($steps -eq 0) { return (New-HeadPlcRefusal 'head_plc_bad_op' 'a zero R move is not sent') }
     if (($null -eq $plcRppd) -or ([double]$plcRppd -le 0)) {
         return (New-HeadPlcRefusal 'head_scale_unset' 'Head PLC scale not set (plc.r_pulses_per_deg); no motion is sent. Set it in head-backend.json and restart.')
@@ -2913,7 +2914,7 @@ function Step-HeadPlcLink([bool]$armed) {
 # docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs a person; there is no external device monitoring and no guard interlock;
 # no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected.
 
-# Decision 17 (option A, pending): the parked nozzles' declaration, sent as r8ok on every LEASE. Nothing sets it until step S11 writes the Reset
+# Decision 17 (option A, decided 2026-11-04): the parked nozzles' declaration, sent as r8ok on every LEASE. Nothing sets it until step S11 writes the Reset
 # declaration, so r8ok is 0, and every grant under plc is refused r8_undeclared until then. This is a state, not a decision.
 $script:headPlcR8Declared = $false
 # Section 5.1: a denied TOK is retried until this long has passed since the first denial, and then the executor refuses (gantry_token).

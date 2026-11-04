@@ -604,7 +604,7 @@ $w.plan.placements[5].nozzle = 9
 $res = Invoke-World $w
 Expect-Alone $res 'nozzle_not_fitted' "(5) a nozzle beyond the 8 fitted: nozzle_not_fitted"
 Check (@(Get-Finding $res.problems 'nozzle_not_fitted')[0].args.nozzle -eq 9) "(5) ... naming nozzle 9"
-# (5b) step S12: under a PLC backend the head has 8 nozzles, 5 and 7 are parked (decision 17, option A, pending), and blow is refused. The
+# (5b) step S12: under a PLC backend the head has 8 nozzles, 5 and 7 are parked (decision 17, option A), and blow is refused. The
 # head PLC's link answer is stubbed here as clean (Get-HeadPlcProblem is not loaded by this test); the vendor cases run after it.
 $script:plcStubProblem = ''
 function Get-HeadPlcProblem([double]$nowMs) { return [string]$script:plcStubProblem }

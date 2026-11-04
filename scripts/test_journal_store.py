@@ -1114,7 +1114,7 @@ check("the vacuum valves' PLC refusal reads as head_link (step S9b)",
 check("a nozzle the head PLC does not have reads as nozzle_not_on_plc (step S12)",
       js.classify_refusal("nozzle 9 is not on the head PLC. Nothing was sent.") == "nozzle_not_on_plc")
 check("a parked nozzle reads as nozzle_r8_parked (step S12)",
-      js.classify_refusal("Nozzle 5 is parked (decision 17, option A, pending): its Z does not move under the head PLC. Nothing was sent.") == "nozzle_r8_parked")
+      js.classify_refusal("Nozzle 5 is parked (decision 17, option A): its Z does not move under the head PLC. Nothing was sent.") == "nozzle_r8_parked")
 check("a gantry token that was not granted reads as gantry_token (step S12)",
       js.classify_refusal("The gantry token was not granted (z_not_up). A gantry move waits until every Z is up and no Z is moving. Nothing was sent.") == "gantry_token")
 check("the four step S12 causes are in the cause table, each a refusal at warning (step S12)",

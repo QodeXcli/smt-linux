@@ -412,13 +412,13 @@ function Test-RunPlanBatches($placements, $batches, [int]$size) {
 # Step S12 (section 8.2, the 8-versus-12 rule): how many nozzles this backend's head has. 12 under vendor-udp, 8 under a PLC backend. It
 # reads $script:headBackend and nothing else, and the house test for "a PLC backend" is used: any backend that is not vendor-udp (and is
 # not empty) counts as a PLC. Get-RunPlanFacts caps the configured count with it only under a PLC backend, so vendor-udp is unchanged.
-# pending decision 17 for the parked pair (Get-RunPlanHeadParked); the count of 8 is the head PLC's, and section 3.3 gives it.
+# decision 17, option A (decided 2026-11-04), for the parked pair (Get-RunPlanHeadParked); the count of 8 is the head PLC's, and section 3.3 gives it.
 function Get-HeadNozzleMax {
     if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { return 8 }
     return 12
 }
 
-# Step S12: the nozzles the head PLC parks (decision 17, option A, pending): 5 and 7 under a PLC backend, none under vendor-udp. It is a copy of
+# Step S12: the nozzles the head PLC parks (decision 17, option A): 5 and 7 under a PLC backend, none under vendor-udp. It is a copy of
 # $script:HeadPlcParkedNozzles in headplc.ps1, and scripts/test_head_plc_cycle.ps1 pins the two values to each other. Reads only.
 function Get-RunPlanHeadParked {
     if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { return @(5, 7) }
@@ -610,7 +610,7 @@ function Test-RunPlanAgainst($plan, $facts) {
     # --- the nozzles ---
     foreach ($n in $nozzles) {
         # Step S12 (section 8.2, row 3): under a PLC backend a nozzle above the PLC's count is not on the head PLC, and a parked nozzle is
-        # refused (decision 17, option A, pending), both before the fitted check. Vendor-udp never reaches these two lines.
+        # refused (decision 17, option A), both before the fitted check. Vendor-udp never reaches these two lines.
         if (Test-RunPlanUnderPlc $facts) {
             $plcMax = 8
             if ($null -ne $facts.head_max) { $plcMax = [int]$facts.head_max }

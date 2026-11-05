@@ -8,13 +8,19 @@
 #   pwsh -NoProfile -File scripts/test_stop_sentinel.ps1
 #
 # Cases: a POST from this server's origin, with two queued feeders, one open blow pair and the head board's Z lifts,
-# is answered 202 and sends its frames in the stop core's order, the first board frame within 50 ms of the POST; a
+# is answered 202 and sends its frames in the stop core's order, the first board frame within the timing bound of the POST; a
 # foreign Origin and a cross-site request are each answered 403 with no frame; the refusals are written to the journal
 # (request.forbidden, path /stop); the status fields the page reads; the main thread carries out the door's pending STOP,
 # with the door's frames in stop.software, cause sentinel_stop on safe_state, and RAPIDSTOP(2) after the board frames;
 # a queued state-changing request is refused as superseded while a status poll and a STOP stay queued; a STOP posted to
 # the door while the main thread waits in Wait-AxesIdle ends that wait within one 50 ms poll, and RAPIDSTOP(2) follows
-# within 200 ms of the POST; and the listener is closed on shutdown, so nothing listens on its port.
+# within the timing bound of the POST; and the listener is closed on shutdown, so nothing listens on its port.
+#
+# The timing bound (combined review fix, report item r1-68, docs/SAFETY-RESIDUALS.md, 2026-11-05): the figures that were here (50 ms, 200 ms, 1 s) were absolute wall-clock
+# bounds across several threads, and 14 of 30 runs failed under CPU load although the order of the frames was right. The ORDER checks are unchanged. Each figure is now
+# the bound of scripts/lib/timing_bound.ps1: 30 times the median of a baseline of loopback datagrams taken at the start of this run, between 250 and 1000 ms, and every
+# measured time is printed as an info: line. The waits for a thread to end are event waits of up to 5 s, not 1.5 s. The bound is a CI bound for this model on this
+# computer; it is not a figure for the machine PC talking to three controllers.
 #
 # Also (review of 2026-10-20): the origin and site edge cases (each refused, nothing sent, a GET is 405, another path 404),
 # a same-site request from this server's origin (accepted, as the plan specifies), the cap of 64 refusals kept for the tick,
@@ -41,6 +47,7 @@ function Check([bool]$ok, [string]$name, [string]$detail = "") {
     $script:total++
     if ($ok) { "PASS $name" } else { $script:fails++; "FAIL $name" + $(if ($detail) { " ($detail)" } else { "" }) }
 }
+. (Join-Path $PSScriptRoot 'lib/timing_bound.ps1')
 function Get-AssignRoot($a) {
     $l = $a.Left
     if ($l -is [System.Management.Automation.Language.MemberExpressionAst]) { $l = $l.Expression }
@@ -64,6 +71,8 @@ if ($null -eq $workerStmt -or $doorStmts.Count -lt 4 -or $defs.Length -eq 0) { "
 $HeadIp = '127.0.0.1'; $GantryIp = '127.0.0.1'; $ZmcIp = '127.0.0.1'
 $headBoard = [System.Net.Sockets.UdpClient]::new([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, 0))
 $gantryBoard = [System.Net.Sockets.UdpClient]::new([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, 0))
+# A sender of its own, only to time a datagram on this machine now (the timing baseline below); nothing in the server is pointed at it.
+$baseSender = [System.Net.Sockets.UdpClient]::new()
 $headBoardPort = [int]$headBoard.Client.LocalEndPoint.Port
 $gantryBoardPort = [int]$gantryBoard.Client.LocalEndPoint.Port
 # The server's own $headPort (its top level sets it to 2000, and Send-Head-Udp reads it). The door's table copies it when
@@ -143,6 +152,29 @@ foreach ($pair in @(@($headBoard, $headRx), @($gantryBoard, $gantryRx))) {
 }
 function Get-Texts($list) { return @($list.ToArray() | ForEach-Object { [string]$_.text }) }
 
+# ---- the timing baseline (r1-68): how long a datagram takes from this thread to the head board's reader, which stamps it, on this machine, now ----
+# It is the head reader that is used, and no reader of its own: a reader is a runspace on a thread, and one more of them changes what is being timed (with a third
+# runspace the STOP of section 6 took 200 ms to reach RAPIDSTOP(2) where it took 12 ms without). The datagrams are cleared from the reader's list afterwards, so
+# nothing below sees them. Three samples are thrown away (the first send of a socket and the first wake of a reader carry the runtime's first-call costs), then 15 are
+# taken. The bound the latency checks use is 30 times their median, between 250 and 1000 ms (scripts/lib/timing_bound.ps1); with no sample at all it is 1000 ms.
+$baseBytes = [System.Text.Encoding]::ASCII.GetBytes('base')
+$baseEp = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, $headBoardPort)
+$baseSamples = @()
+for ($bi = 0; $bi -lt 18; $bi++) {
+    $bn0 = $headRx.Count
+    $bt0 = [double]$monoClock.Elapsed.TotalMilliseconds
+    [void]$baseSender.Send($baseBytes, $baseBytes.Length, $baseEp)
+    $bw = 0
+    while ($headRx.Count -le $bn0 -and $bw -lt 1000) { Start-Sleep -Milliseconds 1; $bw++ }
+    if ($headRx.Count -gt $bn0 -and $bi -ge 3) { $baseSamples += ([double]$headRx[$bn0].t - $bt0) }
+    Start-Sleep -Milliseconds 10
+}
+Start-Sleep -Milliseconds 50
+$headRx.Clear()
+$timingBoundMs = Get-TimingBoundMs $baseSamples
+$waitBoundMs = [Math]::Max(1000.0, 300.0 + 3.0 * $timingBoundMs)
+"info: timing baseline: a loopback datagram took a median of {0:N2} ms over {1} samples; the latency bound is {2:N0} ms (30 x the median, between 250 and 1000 ms) and the bound of the wait that includes a 300 ms WDOG wait is {3:N0} ms" -f (Get-TimingMedianMs $baseSamples), $baseSamples.Count, $timingBoundMs, $waitBoundMs
+
 # ---- the door: started the way the server starts it, on a free port, with the main port's origin allowed ----
 $probeL = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
 $probeL.Start(); $doorPort = [int]$probeL.LocalEndpoint.Port; $probeL.Stop()
@@ -175,7 +207,7 @@ function Wait-Task($task, [int]$ms) {
 # ================================ 1. a STOP from this server's origin ================================
 # A warm-up STOP with nothing queued goes first, and the main thread carries it out, so that the measured STOP below
 # does not carry the first-call costs of the door's send path (the runtime's JIT and the runspace's first UDP socket).
-# The 50 ms bound is for a door that has sent before, as one does once the server has run.
+# The timing bound is for a door that has sent before, as one does once the server has run.
 $task0 = Send-Door "http://localhost:$mainPort" 'same-origin'
 $done0 = Wait-Task $task0 3000
 Start-Sleep -Milliseconds 300
@@ -201,7 +233,7 @@ Check (($head1 -join ' ') -eq '106r 0013q') "head board: 106r, then the closing 
 Check (($gantry1 -join ' ') -eq '017k 0112k 101n 102n 106r') "gantry board: the two feeders' rest frames, then 101n, 102n and 106r" ($gantry1 -join ' ')
 $arrivals = @(@($headRx.ToArray()) + @($gantryRx.ToArray()) | Where-Object { $_.t -ge $tPost } | ForEach-Object { $_.t })
 $firstMs = if ($arrivals.Count) { ([double]($arrivals | Measure-Object -Minimum).Minimum) - $tPost } else { -1 }
-Check ($firstMs -ge 0 -and $firstMs -lt 50) "the first board frame arrives within 50 ms of the POST (CI bound; the prototype's median was 1.7 ms)" ("{0:N1} ms" -f $firstMs)
+Check ($firstMs -ge 0 -and $firstMs -lt $timingBoundMs) "the first board frame arrives within the timing bound of the POST (30 x the loopback baseline, 250 to 1000 ms; the prototype's median was 1.7 ms)" ("{0:N1} ms against a bound of {1:N0} ms" -f $firstMs, $timingBoundMs)
 "info: the first board frame of the measured STOP arrived {0:N1} ms after the POST was sent" -f $firstMs
 Check ($stopSync.requested -eq 2 -and $stopSync.halt -eq $true -and $stopSync.handled -eq 1) "the door counts the STOP as requested, halts, and leaves it unhandled for the main thread (the warm-up was handled)" ("requested $($stopSync.requested), handled $($stopSync.handled)")
 Check ($feederSync.halt -eq $true -and $feederSync.queue.Count -eq 0) "the feeder queue is halted and cleared: nothing queued is sent after the rest frame"
@@ -336,11 +368,11 @@ $null = $pHandle.AsyncWaitHandle.WaitOne(3000)
 $postedAt = [double]$probe.postedAt
 Check ($waited6 -eq $false -and $stopSync.handled -eq 4) "Wait-AxesIdle ends with false when the door's STOP is carried out in it" ("returned $waited6, handled $($stopSync.handled)")
 Check ([int]$probe.code -eq 202) "the STOP posted during the wait is answered 202" "status $($probe.code)"
-Check ($null -ne $script:rapidAt -and ($script:rapidAt - $postedAt) -ge 0 -and ($script:rapidAt - $postedAt) -lt 200) "RAPIDSTOP(2) follows the POST within 200 ms (one 50 ms poll and the board frames)" ("{0:N1} ms" -f ($script:rapidAt - $postedAt))
-Check (($w1 - $postedAt) -lt 1000) "the wait ends within 1 s of the POST, its 300 ms WDOG wait included" ("{0:N1} ms" -f ($w1 - $postedAt))
+Check ($null -ne $script:rapidAt -and ($script:rapidAt - $postedAt) -ge 0 -and ($script:rapidAt - $postedAt) -lt $timingBoundMs) "RAPIDSTOP(2) follows the POST within the timing bound (one 50 ms poll and the board frames)" ("{0:N1} ms against a bound of {1:N0} ms" -f ($script:rapidAt - $postedAt), $timingBoundMs)
+Check (($w1 - $postedAt) -lt $waitBoundMs) "the wait ends within the wait bound of the POST (1 s at least), its 300 ms WDOG wait included" ("{0:N1} ms against a bound of {1:N0} ms" -f ($w1 - $postedAt), $waitBoundMs)
 $lateArr = @(@($headRx.ToArray()) + @($gantryRx.ToArray()) | Where-Object { $_.t -ge $postedAt } | ForEach-Object { $_.t })
 $firstLate = if ($lateArr.Count) { ([double]($lateArr | Measure-Object -Minimum).Minimum) - $postedAt } else { -1 }
-Check ($firstLate -ge 0 -and $firstLate -lt 50) "the first board frame of that STOP arrives within 50 ms of the POST" ("{0:N1} ms" -f $firstLate)
+Check ($firstLate -ge 0 -and $firstLate -lt $timingBoundMs) "the first board frame of that STOP arrives within the timing bound of the POST" ("{0:N1} ms against a bound of {1:N0} ms" -f $firstLate, $timingBoundMs)
 "info: during Wait-AxesIdle, RAPIDSTOP(2) followed the POST by {0:N1} ms, and the wait ended {1:N1} ms after it" -f ($script:rapidAt - $postedAt), ($w1 - $postedAt)
 Check (@($script:zmcLog.ToArray()) -contains 'RAPIDSTOP(2)' -and @($script:journal | Where-Object { $_.kind -eq 'safe_state' -and $_.data.cause -eq 'sentinel_stop' }).Count -eq 1) "that STOP is recorded as sentinel_stop, once" ""
 
@@ -378,8 +410,8 @@ if ($bound8) {
     Check ($code8 -eq 202 -and [long]$s2.requested -eq ($before8 + 1)) "the door that bound answers a STOP 202 and counts it" "status $code8"
 }
 $s2.run = $false
-$s2exit = $s2handle.AsyncWaitHandle.WaitOne(1500)
-Check $s2exit "the second door's runspace ends within 1.5 s of its shutdown"
+$s2exit = $s2handle.AsyncWaitHandle.WaitOne(5000)
+Check $s2exit "the second door's runspace ends after its shutdown (an event wait of up to 5 s)"
 try { $s2sh.Dispose() } catch { }
 try { $s2rs.Close() } catch { }
 
@@ -452,13 +484,14 @@ $script:journal.Clear(); $script:zmcLog.Clear(); $script:rapidAt = $null; $scrip
 $script:readyRest.Clear()
 $p9b = Start-DoorPoster 50
 $t9b0 = [double]$monoClock.Elapsed.TotalMilliseconds
-$served9b = Wait-SlicesServingStop 1000
+$served9b = Wait-SlicesServingStop 5000
 $t9b1 = [double]$monoClock.Elapsed.TotalMilliseconds
 Stop-DoorPoster $p9b
 $post9b = [double]$p9b.probe.postedAt
-Check ($served9b -eq $true -and ($t9b1 - $t9b0) -lt 1000) 'Wait-SlicesServingStop (the purge''s waits) serves a door STOP that arrives during its 1 s wait, and returns true' ("returned $served9b after {0:N0} ms" -f ($t9b1 - $t9b0))
+Check ($served9b -eq $true -and ($t9b1 - $t9b0) -lt 4000) 'Wait-SlicesServingStop (the purge''s waits) serves a door STOP that arrives during its wait (5 s), returns true, and does so well before the wait runs out' ("returned $served9b after {0:N0} ms" -f ($t9b1 - $t9b0))
+"info: the purge's wait served the door STOP {0:N0} ms after it began, a STOP posted {1:N0} ms after it began" -f ($t9b1 - $t9b0), ($post9b - $t9b0)
 Check ([int]$p9b.probe.code -eq 202) 'the STOP posted during the purge''s wait is answered 202' "status $($p9b.probe.code)"
-Check ($null -ne $script:rapidAt -and ($script:rapidAt - $post9b) -ge 0 -and ($script:rapidAt - $post9b) -lt 200) 'RAPIDSTOP(2) follows that POST within 200 ms' ("{0:N1} ms" -f ($script:rapidAt - $post9b))
+Check ($null -ne $script:rapidAt -and ($script:rapidAt - $post9b) -ge 0 -and ($script:rapidAt - $post9b) -lt $timingBoundMs) 'RAPIDSTOP(2) follows that POST within the timing bound' ("{0:N1} ms against a bound of {1:N0} ms" -f ($script:rapidAt - $post9b), $timingBoundMs)
 Check ($script:superseded.Count -eq 0 -and $script:readyRest.Count -eq 0) 'the wait leaves nothing queued and refuses nothing it did not have to'
 
 # ---- 9c. Wait-GantryServingStop (the park's wait, which Wait-IdleServingStop serves) ends on a door STOP with outcome 'stopped'
@@ -515,8 +548,8 @@ if ($body9e -match '(\d+) of its (\d+) frames did not leave this PC') { $notLeft
 Check ($code9e -eq 202 -and $notLeft9e -ge 1 -and $total9e -gt $notLeft9e) 'a door whose head board address does not parse answers 202 and says how many of its frames did not leave this PC' ("status $code9e, body '$body9e'")
 Check ([long]$s9.requested -eq ($s9req0 + 1) -and [long]$stopSync.requested -eq $mainReq9e) 'that door counts its own STOP, and the main door''s count is left alone'
 $s9.run = $false
-$s9exit = $s9handle.AsyncWaitHandle.WaitOne(1500)
-Check $s9exit 'the door whose head address does not parse ends within 1.5 s of its shutdown'
+$s9exit = $s9handle.AsyncWaitHandle.WaitOne(5000)
+Check $s9exit 'the door whose head address does not parse ends after its shutdown (an event wait of up to 5 s)'
 try { $s9sh.Dispose() } catch { }
 try { $s9rs.Close() } catch { }
 
@@ -668,8 +701,8 @@ $rapid9m = @($script:zmcLog | Where-Object { $_ -eq 'RAPIDSTOP(2)' }).Count
 
 # ================================ 7. the listener closes on shutdown ================================
 $stopSync.run = $false
-$exited = $doorHandle.AsyncWaitHandle.WaitOne(1500)
-Check $exited "the door's runspace ends within 1.5 s of shutdown"
+$exited = $doorHandle.AsyncWaitHandle.WaitOne(5000)
+Check $exited "the door's runspace ends after shutdown (an event wait of up to 5 s)"
 Check ($stopSync.bound -eq $false) "the door reports itself not bound after shutdown"
 $listening = $true
 try { $c = [System.Net.Sockets.TcpClient]::new('127.0.0.1', $doorPort); $c.Close() } catch { $listening = $false }
@@ -683,6 +716,7 @@ Start-Sleep -Milliseconds 100
 foreach ($r in $rxShells) { try { $r.runspace.Close() } catch { } }
 try { $headBoard.Close() } catch { }
 try { $gantryBoard.Close() } catch { }
+try { $baseSender.Close() } catch { }
 
 "$($script:total - $script:fails) of $($script:total) checks passed, $($script:fails) failed"
 "failures: $($script:fails)"

@@ -1,0 +1,9 @@
+# The Python packages the script-style tests of scripts/ import (combined review fix r1-69, docs/SAFETY-RESIDUALS.md, 2026-11-05).
+#   pip install -r scripts/requirements-tests.txt
+# scripts/test_python_vision.ps1 needs numpy and cv2 (test_camera_v2.py, test_focus_metric.py, test_tip_select.py, test_vision_core.py);
+# scripts/test_python_scripts.ps1 needs openpyxl (test_journal_store.py reads every workbook back with it as an independent check, and prints SKIP without it).
+# The three head-plc test folders need the standard library only. The versions are the ones the tests were measured with (Python 3.13); a newer version is not known to pass.
+# The machine PC has OpenCV 4.x, and test_camera_v2.py and test_vision_core.py say to run them both ways: CI runs the 5.x one only.
+numpy==2.5.4
+opencv-python-headless==5.0.0.93
+openpyxl==3.1.5

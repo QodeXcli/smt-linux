@@ -564,7 +564,9 @@ CAUSES = [
     # Head-backend step S12 (CLASSIFIER_VERSION 22): three refusals that a PLC backend gives and that had no cause. Their Persian texts
     # are pending the owner's native review (docs/SAFETY-RESIDUALS.md, step S12).
     ("nozzle_not_on_plc", "refusal", "warning", "نازل روی PLC هد نیست (PLC هد نازل ۱ تا ۸ را دارد): چیزی فرستاده نشد"),
-    ("nozzle_r8_parked", "refusal", "warning", "نازل ۵ یا ۷ روی PLC هد پارک است و حرکت نمی‌کند (در انتظار تصمیم ۱۷): چیزی فرستاده نشد"),
+    # Combined review fixes, group page (report item r1-58): decision 17 (option A, parked) is decided, so the title no longer says it is awaited; it follows the words of the page's
+    # REFUSAL_CODE_FA.nozzle_r8_parked. The Persian title is pending the owner's native review. A cause title is upserted at every start, so CLASSIFIER_VERSION is not bumped for it.
+    ("nozzle_r8_parked", "refusal", "warning", "نازل ۵ یا ۷ تا روشن شدن آزمون T15-14 (قاعدهٔ R8) روی PLC هد پارک است و حرکت نمی‌کند: چیزی فرستاده نشد"),
     ("gantry_token", "refusal", "warning", "توکن گانتری داده نشد: حرکت گانتری تا وقتی همهٔ Z بالا و بی‌حرکت نیستند انجام نمی‌شود: چیزی فرستاده نشد"),
     ("gantry_board_zmc_owns_axes", "refusal", "warning", "مقداردهی برد گانتری رد شد: ZMC وصل است و X و Y را در دست دارد؛ چیزی فرستاده نشد"),
     # Combined review fixes, group server (CLASSIFIER_VERSION 25): a refusal by the head PLC backend. The Persian title is pending the owner's native review.

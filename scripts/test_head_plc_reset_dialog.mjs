@@ -17,6 +17,12 @@
 // Step S11e (docs/HEAD-BACKEND.md section 4.1): a nozzle row the server marks suspect is asked (it gets a box and a line with the server's reason as data) whatever
 // else the row says (a valid count, homed, raised by count), and a parked nozzle is not asked even when its row says suspect.
 //
+// Combined review fixes, group page (docs/SAFETY-RESIDUALS.md, 2026-11-05, items r1-60, r1-61 and r1-64; section 6 below): the dialog always carries the vendor Reset confirm's own
+// sentences about the gantry's travel to the corner sensors and the hand on the E-Stop (word for word, read out of pressResetRun), whether the machine is armed or not and whether a status
+// is shown or not, and says a nozzle goes up only by the PLC's count; a status block that is not fresh (st_fresh or link_up not true) is shown as no status, with no box to tick and no query
+// to send; the unconfirmed-command line says what Reset does with the command (the sentence of REFUSAL_CODE_FA.head_plc_unresolved_command, word for word), says to Disarm first when the
+// machine is armed with the gantry live (that entry's other sentence, word for word), and its tick is the design's sentence of section 4.3. Each has a mutant.
+//
 // WARNING A green run says the page's dialog turns the answers it is given into the request its code intends. It says nothing about the machine, and a tick
 // is the operator's word: nothing measures that a nozzle is at its top (residual 13), and the PLC takes SET_COUNT 0 as the zero. The dialog is a form: it stops
 // nothing and is not a safety function, and the server enforces what it enforced before. The Persian labels are pending the owner's native review. The
@@ -37,6 +43,18 @@ function check(ok, name, detail = '') {
   if (collecting) { if (!ok) collecting.push(name); return; }
   if (ok) console.log(`PASS ${name}`);
   else { console.log(`FAIL ${name}` + (detail ? ` (${detail})` : '')); failures++; }
+}
+
+const FA_LETTER = '\\u0621-\\u063A\\u0641-\\u064A\\u067E\\u0686\\u0698\\u06A9\\u06AF\\u06CC\\u200c';
+const gluedRe = new RegExp(`[${FA_LETTER}][A-Za-z]|[A-Za-z][${FA_LETTER}]`);
+function typoProblems(text) {
+  const p = [];
+  if (/[يك]/.test(text)) p.push('Arabic yeh or kaf');
+  if (/[٠-٩]/.test(text)) p.push('Arabic-Indic digit');
+  if (gluedRe.test(text)) p.push('a Latin letter glued to a Persian letter');
+  if (/  /.test(text)) p.push('double space');
+  if (/ [،.؟؛]/.test(text)) p.push('space before a Persian comma, full stop, question mark or semicolon');
+  return p;
 }
 
 const html = readFileSync(pagePath, 'utf8');
@@ -302,6 +320,78 @@ async function checks(block, press) {
     check(p3 && typeof p3.then === 'function', '(4) after a failed build the dialog can open again');
   }
 
+  // 6. combined review fixes, group page: r1-60 (the gantry sentences), r1-61 (a status that is not fresh), r1-64 (the unconfirmed command)
+  {
+    const t = load(block, press);
+    const build = (s, arm) => { t.ctx.__m = JSON.parse(t.ev(`JSON.stringify(headPlcResetModel(${JSON.stringify(s)}))`)); t.ctx.__arm = arm; return t.ev('headPlcResetBuild(__m, document, __arm)'); };
+    const model = s => JSON.parse(t.ev(`JSON.stringify(headPlcResetModel(${JSON.stringify(s)}))`));
+    const armed = s => { s.armed = true; s.gantry_enabled = true; return s; };
+    // r1-60: the vendor sentences are read out of pressResetRun, so the dialog cannot drift from them
+    const vTravel = (/گانتری به سنسورهای گوشهٔ راست-عقب می‌رود و بعد روی نقطهٔ Home می‌ایستد\./.exec(press) || [''])[0];
+    const vEStop = (/دست روی E-Stop باشد\./.exec(press) || [''])[0];
+    check(vTravel !== '' && vEStop !== '', '(6) the vendor Reset confirm\'s gantry sentence and E-Stop sentence are found in pressResetRun');
+    const cases = [
+      ['disarmed, a status shown', status(), 'ARM-WARN'],
+      ['armed with the gantry live (no arm line), a status shown', armed(status()), ''],
+      ['disarmed, no status block', { head_backend: { backend: 'plc-sim' } }, 'ARM-WARN'],
+      ['armed, no status block', armed({ head_backend: { backend: 'plc-bench' } }), ''],
+      ['armed, a stale status', armed(status({ st_fresh: false })), ''],
+    ];
+    for (const [label, s, arm] of cases) {
+      const txt = textOf(build(s, arm).root);
+      check(vTravel !== '' && txt.includes(vTravel), `(6) r1-60 the dialog says, in the vendor's own words, that the gantry goes to the corner sensors and stops on Home (${label})`);
+      check(vEStop !== '' && txt.includes(vEStop), `(6) r1-60 ... and has the hand on the E-Stop sentence (${label})`);
+      check(txt.includes('نازل‌ها فقط با شمارش PLC بالا می‌روند') && txt.includes('نه اندازه‌گیری'), `(6) r1-60 ... and says a nozzle goes up only by the PLC's count, a command and not a measurement (${label})`);
+      check(!txt.includes('روی سنسور خود بالا می‌روند'), `(6) r1-60 ... and does not carry the vendor's clause that every nozzle goes up on its own sensor (there is none under a PLC) (${label})`);
+    }
+    const dD = JSON.parse(t.ev('JSON.stringify(HEAD_PLC_RESET_DLG_FA)'));
+    check(textOf(build(status(), 'ARM-WARN').root).includes('ARM-WARN') && dD.armWarn.includes('دست روی E-Stop باشد'), '(6) r1-60 the disarmed-only arm line is kept as it was');
+
+    // r1-61: a status that is not fresh is no status
+    const stales = [['st_fresh false', { st_fresh: false }], ['link_up false', { link_up: false }], ['both false', { st_fresh: false, link_up: false }], ['st_fresh a string', { st_fresh: 'yes' }], ['link_up a number', { link_up: 1 }]];
+    for (const [label, over] of stales) {
+      const m = model(status(over));
+      check(m.plc === true && m.shown === false && m.stale === true && m.ask.length === 0 && m.homed.length === 0, `(6) r1-61 ${label}: a PLC dialog with nothing to show, and no nozzle asked`, JSON.stringify([m.shown, m.stale, m.ask.length]));
+      const d = build(status(over), '');
+      check(allBoxes(d.root).length === 0 && textOf(d.root).includes('در دسترس نیست') && !!byId(d.root, 'hprd_go') && !!byId(d.root, 'hprd_cancel'), `(6) r1-61 ${label}: the dialog says the state is unavailable, has no box to tick, and still offers Reset and Cancel`);
+      t.ctx.__m = m;
+      check(t.ev('headPlcResetQuery(__m, { restart: true, unresolved: true, fault: true, r8: true, nozzles: { 2: true, 3: true } })') === '', `(6) r1-61 ${label}: no tick sends anything`);
+    }
+    const stUnres = status({ st_fresh: false, unresolved: { seq: '1234', op: 'MOVE_REL', unknown: false } });
+    check(!byId(build(stUnres, '').root, 'hprd_unresolved'), '(6) r1-61 a stale status offers no confirmation of an unconfirmed command either');
+    const fresh = model(status());
+    check(fresh.shown === true && fresh.stale === false && fresh.ask.length === 2, '(6) r1-61 a fresh status (st_fresh and link_up true) is shown as before');
+    check(model(status({ st_fresh: false }, 'vendor-udp')).plc === false, '(6) r1-61 under vendor-udp the freshness is not read at all');
+
+    // r1-64: the unconfirmed command
+    const unres = { unresolved: { seq: '1234', op: 'MOVE_REL', consumed: false, unknown: false } };
+    const refUnres = (/head_plc_unresolved_command: '([^']*)'/.exec(code) || ['', ''])[1];
+    const sentA = 'ریست ابتدا PLC را متوقف می‌کند و سپس، اگر PLC آن فرمان را هنوز مصرف نکرده باشد، می‌گذارد زیر قفل توقف مصرف شود، که هر حرکتی را رد می‌کند.';
+    const sentB = 'اگر دستگاه مسلح است، ابتدا آن را از حالت مسلح خارج کنید؛ سپس ریست را بزنید و فرمان را در پنجرهٔ آن تأیید کنید.';
+    check(refUnres.includes(sentA) && refUnres.includes(sentB), '(6) r1-64 the two sentences are the ones REFUSAL_CODE_FA.head_plc_unresolved_command already has');
+    const dis = build(status(unres), '');
+    const disTxt = textOf(dis.root);
+    check(disTxt.includes(sentA), '(6) r1-64 the line says Reset stops the PLC first and then lets it take the command under the stop latch (REFUSAL_CODE_FA\'s own sentence)');
+    check(!disTxt.includes(sentB), '(6) r1-64 ... and, with the machine not armed, does not say to Disarm first');
+    const arm = build(armed(status(unres)), '');
+    check(textOf(arm.root).includes(sentB) && textOf(arm.root).includes(sentA), '(6) r1-64 armed with the gantry live, the line also says to Disarm first (REFUSAL_CODE_FA\'s own sentence)');
+    const armedOnly = status(unres); armedOnly.armed = true;
+    check(!textOf(build(armedOnly, '').root).includes(sentB), '(6) r1-64 armed but with the gantry not enabled is not the armed-and-live case: no Disarm-first line');
+    const label = (d, id) => { let r = null; walk(d.root, x => { if (x.tag === 'label' && x.children.some(c => c.id === id)) r = x.children.map(c => c._text).join(''); }); return r; };
+    const tickText = label(dis, 'hprd_unresolved');
+    check(typeof tickText === 'string' && tickText.includes('فرمان شمارهٔ ۱۲۳۴ (MOVE_REL) را خواندم؛ ممکن است پیش‌تر اجرا شده باشد؛ اگر نشده، ریست می‌گذارد PLC آن را زیر قفل توقف مصرف کند، و DISARM، خاموش کردن یک شیر یا SET_COUNT همچنان اثر می‌کند'),
+      '(6) r1-64 the tick is the design\'s section 4.3 sentence with the command\'s number and operation', String(tickText).slice(0, 120));
+    check(typeof tickText === 'string' && tickText.includes('(بدون این تیک ریست رد می‌شود)'), '(6) r1-64 ... and still says that without it Reset is refused');
+    const unk = build(armed(status({ unresolved: { seq: '', op: 'MOVE_REL', unknown: true } })), '');
+    check(!byId(unk.root, 'hprd_unresolved') && textOf(unk.root).includes('Disarm') && !textOf(unk.root).includes(sentB), '(6) r1-64 an unresolved command with no sequence is as before: no box, and the existing Disarm line');
+    t.ctx.__m = model(status(unres));
+    check(t.ev('headPlcResetQuery(__m, { unresolved: true })') === '?stale_ack=1234', '(6) r1-64 the tick still sends stale_ack with the sequence');
+    // the typo check of every sentence of the group
+    for (const k of ['gantryTravel', 'gantryEStop', 'raiseByCount', 'unresolved', 'unresolvedDisarm', 'unresolvedTick']) {
+      check(typeof dD[k] === 'string' && typoProblems(dD[k]).length === 0, `(6) typo check of the dialog sentence ${k}`, typeof dD[k] === 'string' ? typoProblems(dD[k]).join('; ') : 'missing');
+    }
+  }
+
   // 5. pressResetRun
   {
     const t = load(block, press);
@@ -386,6 +476,19 @@ const mutants = [
   ['suspect-reason-dropped', 'b', "for (const r of m.suspect) { const e = line(", "for (const r of []) { const e = line("],
   ['one-dialog-only-dropped', 'b', "    if (headPlcResetDlgOpen) { resolve(null); return; }\n", ''],
   ['build-failure-rejects', 'b', "      headPlcResetDlgOpen = false;\n      resolve(null);\n    }\n  });", "      headPlcResetDlgOpen = false;\n      throw e;\n    }\n  });"],
+  ['gantry-line-only-when-disarmed', 'b', "  line(D.gantryTravel, 'margin:6px 0;color:#ff7b72');\n", "  if (armLine) line(D.gantryTravel, 'margin:6px 0;color:#ff7b72');\n"],
+  ['gantry-line-dropped', 'b', "  line(D.gantryTravel, 'margin:6px 0;color:#ff7b72');\n", ''],
+  ['estop-line-dropped', 'b', "  line(D.gantryEStop, 'margin:6px 0;color:#ff7b72');\n", ''],
+  ['estop-line-only-when-disarmed', 'b', "  line(D.gantryEStop, 'margin:6px 0;color:#ff7b72');\n", "  if (armLine) line(D.gantryEStop, 'margin:6px 0;color:#ff7b72');\n"],
+  ['raise-by-count-dropped', 'b', "  line(D.raiseByCount, 'margin:6px 0;color:#f0c674');\n", ''],
+  ['stale-status-offered-ticks', 'b', 'shown: !!(plc && blk && fresh)', 'shown: !!(plc && blk)'],
+  ['only-st-fresh-read', 'b', 'blk.st_fresh === true && blk.link_up === true);', 'blk.st_fresh === true);'],
+  ['only-link-up-read', 'b', 'blk.st_fresh === true && blk.link_up === true);', 'blk.link_up === true);'],
+  ['fresh-read-loosely', 'b', 'blk.st_fresh === true && blk.link_up === true);', 'blk.st_fresh !== false && blk.link_up !== false);'],
+  ['unresolved-sentence-dropped', 'b', " ریست ابتدا PLC را متوقف می‌کند و سپس، اگر PLC آن فرمان را هنوز مصرف نکرده باشد، می‌گذارد زیر قفل توقف مصرف شود، که هر حرکتی را رد می‌کند.',", "',"],
+  ['disarm-hint-always', 'b', 'if (m.armedNow) line(D.unresolvedDisarm,', 'if (true) line(D.unresolvedDisarm,'],
+  ['disarm-hint-never', 'b', 'if (m.armedNow) line(D.unresolvedDisarm,', 'if (false) line(D.unresolvedDisarm,'],
+  ['unresolved-tick-old', 'b', "tick('unresolved', headPlcResetFill(D.unresolvedTick, { op: m.unresolved.op, seq: faNum(m.unresolved.seq) }));", "tick('unresolved', 'این فرمان را دیدم و تأیید می‌کنم (بدون این تیک ریست رد می‌شود).');"],
   ['press-bare-route', 'p', "api('/api/datum/reset' + resetQuery)", "api('/api/datum/reset')"],
   ['press-ignores-cancel', 'p', "if (!dlg) { logAction('ریست فرستاده نشد: پنجرهٔ ریست را بستید.'); return; }", "if (!dlg) { logAction('x'); }"],
   ['press-always-dialog', 'p', "if (headPlcResetModel(machineState).plc) {", "if (true) {"],

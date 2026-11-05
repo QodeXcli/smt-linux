@@ -220,15 +220,20 @@ function runLampBlock(codeText) {
   const mk = (tag) => ({
     tag, id: '', style: { cssText: '', display: '' }, children: [], attrs: {}, textContent: '', onclick: null, type: '',
     setAttribute(k, v) { this.attrs[k] = v; }, appendChild(c) { this.children.push(c); registry.push(c); return c; },
+    insertBefore(c, ref) { const i = ref ? this.children.indexOf(ref) : -1; if (i < 0) this.children.push(c); else this.children.splice(i, 0, c); registry.push(c); return c; },
   });
   const body = mk('body');
+  // Combined review fixes, group page (item r1-19): the notice is placed inside the sticky header, found by the id pageHeader.
+  const header = mk('header');
+  header.id = 'pageHeader';
+  registry.push(header);
   const documentStub = {
     createElement: mk, body,
     getElementById: id => registry.find(e => e.id === id) || null,
   };
   const ctx = vm.createContext({ document: documentStub });
   try { vm.runInContext(codeText.slice(a, z), ctx, { filename: 'lamp-block.js' }); } catch (e) { return { ok: false, why: String(e && e.message) }; }
-  return { ok: true, run: expr => vm.runInContext(expr, ctx), registry, body };
+  return { ok: true, run: expr => vm.runInContext(expr, ctx), registry, body, header };
 }
 
 // All the S13 checks against one text of the page. Returns [{ name, ok, detail }]. The mutants below run it on an edited text.
@@ -417,9 +422,10 @@ async function s13Checks(codeText) {
     const note = lampBlock.registry.find(e => e.id === 'lampNoDriverNotice');
     const textEl = lampBlock.registry.find(e => e.id === 'lampNoDriverNoticeText');
     const closeEl = lampBlock.registry.find(e => e.id === 'lampNoDriverNoticeClose');
-    rep('the notice is one status bar in the body with the Persian text set by textContent and a close button that has a label',
+    rep('the notice is one status bar inside the sticky header (not in the body, and not a fixed element) with the Persian text set by textContent and a close button that has a label',
       !!note && !!textEl && !!closeEl && note.attrs.role === 'status' && textEl.textContent === lampBlock.run('LAMP_NO_DRIVER_NOTICE_FA') && FA_RE.test(textEl.textContent)
-      && textEl.textContent.includes('چراغ بالا') && closeEl.attrs['aria-label'] === 'بستن' && lampBlock.body.children.includes(note) && note.style.display === 'flex');
+      && textEl.textContent.includes('چراغ بالا') && closeEl.attrs['aria-label'] === 'بستن' && lampBlock.header.children.includes(note) && !lampBlock.body.children.includes(note)
+      && !/position\s*:\s*fixed/.test(note.style.cssText) && /position\s*:\s*static/.test(note.style.cssText) && note.style.display === 'flex');
     if (closeEl && note) {
       closeEl.onclick();
       const closed = note.style.display === 'none';
@@ -470,6 +476,8 @@ const MUTANTS = [
   { n: 'lampAutoOn shows the notice for any answer', from: "if (d && d.code === 'lamp_no_driver') showLampNoDriverNotice();", to: 'if (d) showLampNoDriverNotice();' },
   { n: 'lampAutoOn does not look at the lamp state', from: "  if ((machineState.lights || {}).upper) return undefined;\n  const d = await api('/api/camera/light?cam=upper&state=1', false, 'lamp_no_driver');", to: "  const d = await api('/api/camera/light?cam=upper&state=1', false, 'lamp_no_driver');" },
   { n: 'the notice is shown every time', from: '  if (lampNoDriverNoticeShown) return;\n  lampNoDriverNoticeShown = true;\n', to: '' },
+  { n: 'the notice is fixed at the top again, over the header', from: "n.style.cssText = 'position:static;", to: "n.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:9000;" },
+  { n: 'the notice is not placed in the header', from: 'if (hdr) hdr.appendChild(n);', to: 'if (false) hdr.appendChild(n);' },
   { n: 'the notice is written with innerHTML', from: 't.textContent = LAMP_NO_DRIVER_NOTICE_FA;', to: 't.innerHTML = LAMP_NO_DRIVER_NOTICE_FA;' },
   { n: 'the notice has no close button label', from: "x.setAttribute('aria-label', 'بستن');", to: '' },
   { n: 'a lamp-on site switches the lamp by itself', from: 'async function goToMarkerRun() {\n  if (!machineState.datum_set) { vInfo(\'اول «⟲ ریست» را بزنید تا گانتری Home شود.\'); return; }\n  const stops = stopCount;\n  await lampAutoOn();', to: 'async function goToMarkerRun() {\n  if (!machineState.datum_set) { vInfo(\'اول «⟲ ریست» را بزنید تا گانتری Home شود.\'); return; }\n  const stops = stopCount;\n  await api(\'/api/camera/light?cam=upper&state=1\');' },

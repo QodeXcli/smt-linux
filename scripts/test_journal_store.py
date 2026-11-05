@@ -1121,6 +1121,11 @@ check("a nozzle the head PLC does not have reads as nozzle_not_on_plc (step S12)
       js.classify_refusal("nozzle 9 is not on the head PLC. Nothing was sent.") == "nozzle_not_on_plc")
 check("a parked nozzle reads as nozzle_r8_parked (step S12)",
       js.classify_refusal("Nozzle 5 is parked (decision 17, option A): its Z does not move under the head PLC. Nothing was sent.") == "nozzle_r8_parked")
+# Combined review fixes, group page (docs/SAFETY-RESIDUALS.md, 2026-11-05, report item r1-58): decision 17 (option A, parked) is decided, so the Persian title of the cause no longer says it is
+# awaited; it says parked until test T15-14 (rule R8), in the words of the page's REFUSAL_CODE_FA.nozzle_r8_parked. The title is pending the owner's native review.
+check("the title of nozzle_r8_parked says parked until test T15-14 (rule R8) and not 'awaiting decision 17' (report item r1-58)",
+      "T15-14" in js.CAUSE_INFO["nozzle_r8_parked"][2] and "R8" in js.CAUSE_INFO["nozzle_r8_parked"][2]
+      and "انتظار" not in js.CAUSE_INFO["nozzle_r8_parked"][2] and "تصمیم" not in js.CAUSE_INFO["nozzle_r8_parked"][2], js.CAUSE_INFO["nozzle_r8_parked"][2])
 check("a gantry token that was not granted reads as gantry_token (step S12)",
       js.classify_refusal("The gantry token was not granted (z_not_up). A gantry move waits until every Z is up and no Z is moving. Nothing was sent.") == "gantry_token")
 check("the four step S12 causes are in the cause table, each a refusal at warning (step S12)",

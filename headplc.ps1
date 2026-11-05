@@ -1721,7 +1721,8 @@ function New-HeadPlcValveOp([int]$nozzle, [bool]$on) {
 #   valve: @{ op = 'VALVE_SET'; mask; value }
 # Step S11b adds the three session operations (docs/HEAD-BACKEND.md section 4.2): @{ op = 'ARM' }, @{ op = 'CLEAR_FAULT'; epoch } (0 to 65535, the
 # STOP_EPOCH the host read) and @{ op = 'SET_COUNT'; axes = @() } (distinct axes 0 to 15; the line always carries val=0, because the host declares
-# a top and never another count). None is a move, so none carries want, and the sidecar refuses a body that does. No route calls them yet.
+# a top and never another count). None is a move, so none carries want, and the sidecar refuses a body that does. Invoke-HeadPlcArm sends ARM and
+# CLEAR_FAULT, and the Reset dialog (Invoke-HeadInitPlc) sends SET_COUNT, each through Submit-HeadPlcArmOp.
 # Returns @{ ok; code; why; body; axes; targets; masked }.
 function ConvertTo-HeadPlcRequest($op) {
     if ($null -eq $op) { return (New-HeadPlcRefusal 'head_plc_bad_op' 'no operation') }
@@ -2043,7 +2044,7 @@ function Get-HeadPlcPendingZHostTarget($tickets, [int]$axis) {
 # (COUNT_VALID clear) gets a bounded MOVE_REL up, at most unknownRaiseMaxMm; a down move on it is refused. A down move on a known Z is gated
 # by the Z-down gate of section 5.2 (step S10b), which Move-NozzleZPlc applies before this builder is called. Nozzles 5 and 7 are refused (decision 17, option A). Nothing is sent here.
 # Returns the op (ok = true, with op, axes, targets, speeds, accels, deltas, hostTarget, known) or a refusal.
-function New-HeadPlcZMoveOp([int]$noz, [long]$steps, [long]$curHost, $hostPpm, $plcPpm, $fields, $tickets, $zSpeed, $zAccel, $unknownRaiseMaxMm) {
+function New-HeadPlcZMoveOp([int]$noz, [long]$steps, [long]$curHost, $hostPpm, $plcPpm, $fields, $tickets, $zSpeed, $zAccel, $unknownRaiseMaxMm, $maxDownMm = $null) {
     if (($noz -lt 1) -or ($noz -gt 8)) { return (New-HeadPlcRefusal 'nozzle_not_on_plc' ('nozzle ' + [string]$noz + ' is not on the head PLC. Nothing was sent.')) }
     if (Test-HeadPlcNozzleParked $noz) { return (New-HeadPlcRefusal 'nozzle_r8_parked' ('Nozzle ' + [string]$noz + ' is parked (decision 17, option A): its Z does not move under the head PLC. Nothing was sent.')) }
     if ($steps -eq 0) { return (New-HeadPlcRefusal 'head_plc_bad_op' 'a zero Z move is not sent') }
@@ -2069,6 +2070,18 @@ function New-HeadPlcZMoveOp([int]$noz, [long]$steps, [long]$curHost, $hostPpm, $
     $base = Get-HeadPlcPendingZHostTarget $tickets $axis
     if ($null -eq $base) { $base = $curHost }
     $targetHost = [long]$base + $steps
+    # Combined review fix (r1 item 52): the vendor path's two host bounds, which the PLC branch skipped. A known height has a top (0) and a depth limit ($maxDownMm, mm, positive down; null where the
+    # caller gives none, and then there is no depth check, as before). A target past either is refused with z_travel_limit before anything is recorded or submitted. The PLC's own LIMIT reason
+    # (CFG_Z_LIMIT_LO) stays a second, duplicate check and not an independent one: it arrives after the route has answered. This only adds a refusal.
+    if ($null -ne $maxDownMm) {
+        $maxSteps = [long][Math]::Round([double]$maxDownMm * [double]$hostPpm)
+        if ($targetHost -gt $maxSteps) {
+            return (New-HeadPlcRefusal 'z_travel_limit' ('Nozzle ' + [string]$noz + ' Z limit: ' + [string][Math]::Round([double]$targetHost / [double]$hostPpm, 2) + ' mm requested, max ' + [string][double]$maxDownMm + ' mm down. Nothing was sent.'))
+        }
+    }
+    if ($targetHost -lt 0) {
+        return (New-HeadPlcRefusal 'z_travel_limit' ('Nozzle ' + [string]$noz + ' would go above Z home (top): it is ' + [string][Math]::Round([double]$base / [double]$hostPpm, 2) + ' mm down, move up at most that much. Nothing was sent.'))
+    }
     $targetCount = [long](ConvertTo-HeadPlcCount ([double]$targetHost / [double]$hostPpm) $plcPpm)
     $believed = Get-HeadPlcBelievedZCount $tickets $noz $true ([long]$counts[$axis])
     $delta = [long]$targetCount - [long]$believed
@@ -2174,7 +2187,10 @@ function Set-HeadPlcRestartLoss($restart, $tickets) {
         $t.result = [string]$take.result
         # Step S9d: this is the ticket's one row, so a RES line that arrives later cannot queue a second row for it (section 8.4).
         $t.journaled = $true
-        $rows += @{ ticket = [long]$take.id; kind = [string]$t.kind; seq = [long]$t.seq; state = 'LOST'; why = 'sidecar_restart'; outcome = [string]$take.outcome; result = [string]$take.result; lost = [long]$plan.lost; restart = [string]$plan.kind }
+        # Combined review fix (g1 item 35): the row carries op, as every other head.plc_ticket row does (kind, lost and restart are extra keys of this row), and the time it was queued (g1 item 34).
+        $rrow = @{ ticket = [long]$take.id; op = [string]$t.op; kind = [string]$t.kind; seq = [long]$t.seq; state = 'LOST'; why = 'sidecar_restart'; outcome = [string]$take.outcome; result = [string]$take.result; lost = [long]$plan.lost; restart = [string]$plan.kind }
+        [void](Set-HeadPlcRowStamp $rrow)
+        $rows += $rrow
     }
     return $rows
 }
@@ -2856,6 +2872,8 @@ function Stop-HeadLinkSidecar([int]$waitMs) {
     # the torn-down link kept linkUp true and its last ST, and the cause check read a fresh link for as long as that ST was young.
     $hl.linkUp = $false
     $hl.st = $null
+    # Combined review fix (r1 item 10): the tickets of the session that has just ended can no longer be answered, so they end LOST (sidecar_gone) and stop holding the gates.
+    try { [void](Close-HeadPlcSessionTickets $hl) } catch { }
     return $how
 }
 
@@ -2958,8 +2976,16 @@ function Get-HeadPlcNumField($fields, [string]$key) {
 # A new ticket (section 2.4). The state is the one the server last received, and why is the reason it gave when it ended. op is the
 # op the ticket was submitted with (step S9c names it in the ticket's row; '' when the caller gives none). journaled is set once the
 # ticket's head.plc_ticket row is queued (section 8.4, step S9c).
+# Combined review fix (r1 items 10 and 23): born is the server's monotonic clock (Get-MonoMs, ms) when the ticket was made, or -1 where no clock is loaded. The wait_z bound and the
+# pruning of old tickets read it; a ticket without one is never judged old.
+$script:HeadPlcZWaitMaxMs = 120000.0        # a Z ticket still SUBMITTED, QUEUED, WRITING or ACKED this long after it was made ends wait_z as lost; chosen, not measured
+$script:HeadPlcTicketPruneAbove = 600       # the table is pruned only above this many tickets
+$script:HeadPlcTicketKeepNewest = 200       # the newest this many ids are never pruned
+$script:HeadPlcTicketKeepMs = 60000.0       # a terminal ticket younger than this is never pruned
 function New-HeadPlcTicket([long]$id, [string]$state, [string]$why, [string]$op = '') {
-    return @{ id = $id; state = $state; why = $why; seq = [long]-1; op = $op; journaled = $false }
+    $born = -1.0
+    if ($null -ne ${function:Get-MonoMs}) { try { $born = [double](Get-MonoMs) } catch { $born = -1.0 } }
+    return @{ id = $id; state = $state; why = $why; seq = [long]-1; op = $op; journaled = $false; born = $born }
 }
 
 # Moves a ticket to the state the sidecar reported (section 2.4). It never moves backward, and an ended ticket stays ended, so a ticket never
@@ -3052,10 +3078,100 @@ function Add-HeadPlcTicketRow($hl, [long]$id, $ticket, [string]$state, [string]$
     if ((-not $afterDone) -and [bool]$ticket.journaled) { return $false }
     $row = New-HeadPlcTicketRow $id $ticket $state $why $afterDone
     if ($null -eq $row) { return $false }
+    [void](Set-HeadPlcRowStamp $row)
     if ($null -eq $hl.journal) { $hl.journal = New-Object System.Collections.ArrayList }
     [void]$hl.journal.Add($row)
     $ticket.journaled = $true
     return $true
+}
+
+# Combined review fix (g1 item 34): the time a head.plc_ticket row was queued, in its data (queued_at, UTC, and queued_mono_ms, the server's monotonic clock; -1 where none is loaded).
+# The tick writes the row later, and the journal stamps the row at that write, so a consumer that wants the event's own time reads these. Returns the row.
+function Set-HeadPlcRowStamp($row) {
+    if ($null -eq $row) { return $row }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $mono = -1.0
+    if ($null -ne ${function:Get-MonoMs}) { try { $mono = [double](Get-MonoMs) } catch { $mono = -1.0 } }
+    $row.queued_at = [DateTime]::UtcNow.ToString('yyyy-MM-dd\THH:mm:ss.fff\Z', $inv)
+    $row.queued_mono_ms = [Math]::Round($mono, 1)
+    return $row
+}
+
+# Combined review fix (r1 item 10): closes out the tickets of a sidecar session that has ended. A ticket leaves SUBMITTED, QUEUED, WRITING or ACKED only on a terminal RES, the DONE sweep or a
+# RESTART plan, and a sidecar that is gone sends none of them, so the old tickets held the gantry token ("a Z move is pending"), the nozzle work gate and every wait_z for good. Each
+# open ticket now ends LOST why=sidecar_gone with the outcome unknown, queues its head.plc_ticket row, and (a move) marks its Z axes suspect, as a lost command does. It cannot tell a
+# command that was never written from one that was, which is why it ends LOST and not DROPPED. A ticket that is already ended is left as it is. Called when the sidecar is stopped and
+# before a new one is started. Sends nothing. WARNING: not a safety function; it is the host's reading, and a ticket that ends LOST says only that nobody can say what the PLC did. The
+# standing residuals of docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs a person; there is no external device monitoring and no guard interlock; racking is undetected.
+# Returns the number of tickets closed.
+function Close-HeadPlcSessionTickets($hl) {
+    $closed = 0
+    if (($null -eq $hl) -or ($null -eq $hl.tickets)) { return 0 }
+    foreach ($key in @($hl.tickets.Keys)) {
+        $t = $hl.tickets[$key]
+        if ($null -eq $t) { continue }
+        if (@('SUBMITTED', 'QUEUED', 'WRITING', 'ACKED') -cnotcontains [string]$t.state) { continue }
+        if (-not (Set-HeadPlcTicketState $t 'LOST' 'sidecar_gone')) { continue }
+        $t.outcome = 'lost: unknown'
+        $t.result = 'unknown'
+        $closed = $closed + 1
+        [void](Add-HeadPlcTicketRow $hl ([long]$key) $t 'LOST' 'sidecar_gone')
+        if ([string]$t.kind -ceq 'move') {
+            try {
+                $zax = @()
+                foreach ($a in @($t.axes)) { if ((([int]$a) -ge 0) -and (([int]$a) -le 7)) { $zax += [int]$a } }
+                if ($zax.Count -gt 0) { [void](Add-HeadPlcSuspect $zax 'lost_command' ('ticket ' + [string]$key + ', the sidecar was gone')) }
+                $t.suspectNoted = $true
+            } catch { }
+        }
+    }
+    return $closed
+}
+
+# Combined review fix (r1 item 23): removes the old ended tickets from the table. Nothing removed one, every op added about eight a part, and about nineteen whole-table scans run per tick
+# (the DONE sweep, the valve belief of each nozzle, the pending-Z tests), so the tick grew with the tickets ever made. The table is pruned only above HeadPlcTicketPruneAbove entries.
+# A ticket is removed only when it has ended (DONE, REFUSED, EXPIRED, LOST or DROPPED; its row, if it has one, is queued on the link by then), is older than HeadPlcTicketKeepMs, and
+# is not among the newest HeadPlcTicketKeepNewest ids. Never removed: a ticket with no born time; the newest move ticket per axis in a state that Get-HeadPlcAbortSpan reads (so
+# the span it gives is the same); a LOST move ticket whose suspect mark is not noted yet; and every id in $keepIds (the Z tickets that wait_z names). An id that is not in the table
+# resolves as it does for an unknown one: REFUSED (Get-HeadPlcTicketState) and, for a wait_z, lost. Sends nothing. $nowMs is the server's monotonic clock. Returns the number removed.
+function Remove-HeadPlcOldTickets($hl, [double]$nowMs, $keepIds = $null) {
+    if (($null -eq $hl) -or ($null -eq $hl.tickets)) { return 0 }
+    $tickets = $hl.tickets
+    if ([int]$tickets.Count -le [int]$script:HeadPlcTicketPruneAbove) { return 0 }
+    $maxId = [long]0
+    $newestOnAxis = @{}
+    foreach ($key in @($tickets.Keys)) {
+        $id = [long]$key
+        if ($id -gt $maxId) { $maxId = $id }
+        $t = $tickets[$key]
+        if ([string]$t.kind -cne 'move') { continue }
+        $st = [string]$t.state
+        if (($st -cne 'ACKED') -and ($st -cne 'DONE') -and ($st -cne 'WRITING') -and ($st -cne 'LOST')) { continue }
+        foreach ($a in @($t.axes)) {
+            $ak = [string][int]$a
+            if ((-not $newestOnAxis.ContainsKey($ak)) -or ([long]$newestOnAxis[$ak] -lt $id)) { $newestOnAxis[$ak] = $id }
+        }
+    }
+    $protect = @{}
+    foreach ($v in @($newestOnAxis.Values)) { $protect[[string][long]$v] = $true }
+    if ($null -ne $keepIds) { foreach ($k in @($keepIds)) { $protect[[string][long]$k] = $true } }
+    $removed = 0
+    foreach ($key in @($tickets.Keys)) {
+        $id = [long]$key
+        if ($protect.ContainsKey([string]$id)) { continue }
+        if ($id -gt ($maxId - [long]$script:HeadPlcTicketKeepNewest)) { continue }
+        $t = $tickets[$key]
+        if (@('DONE', 'REFUSED', 'EXPIRED', 'LOST', 'DROPPED') -cnotcontains [string]$t.state) { continue }
+        if (([string]$t.kind -ceq 'move') -and ([string]$t.state -ceq 'LOST') -and (-not [bool]$t.suspectNoted)) { continue }
+        $bornRaw = $t.born
+        if ($null -eq $bornRaw) { continue }
+        $born = [double]$bornRaw
+        if (($born -lt 0) -or ($nowMs -lt 0)) { continue }
+        if (($nowMs - $born) -lt [double]$script:HeadPlcTicketKeepMs) { continue }
+        $tickets.Remove($key)
+        $removed = $removed + 1
+    }
+    return $removed
 }
 
 # The state of a ticket of the head PLC link, by id. A ticket that is not in the table answers REFUSED with no_ticket, so that a wait does not
@@ -3108,8 +3224,8 @@ function Submit-HeadPlcLine([string]$body, [string]$op = '') {
 }
 
 # ---- Step S11b (docs/HEAD-BACKEND.md sections 2.3 and 4.2; docs/SAFETY-RESIDUALS.md, step S11b): the verbs of the arm sequence ----
-# RESOLVE, ACKRESTART and SUSPECT, as pure line builders and one non-blocking sender. Nothing calls Submit-HeadPlcVerb yet: the arm sequence
-# (Invoke-HeadPlcArm) and the Reset dialog are steps S11c to S11e, and no route sends any of these lines. The sidecar answers each verb with
+# RESOLVE, ACKRESTART and SUSPECT, as pure line builders and one non-blocking sender. Invoke-HeadPlcArm (steps S11c and S11e) calls Submit-HeadPlcVerb
+# for RESOLVE and ACKRESTART, and the Reset route runs that same arm sequence (Get-HeadArmRefusal) before Invoke-HeadInitPlc (step S11d). The sidecar answers each verb with
 # SUBMITTED and then exactly one terminal RES, whose words (outcome, ack, err, boot, suspect) Set-HeadPlcLinkLine keeps on the ticket as detail.
 # WARNING: not a safety function. A verb line is a request to the sidecar, and its answer is what the sidecar says it did. The standing residuals
 # of docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers;
@@ -3449,13 +3565,24 @@ function Get-HeadPlcProblem([double]$nowMs) {
 # is refused as well: a dropped move did not run, and going on as if it had would record a height the lift never reached. A ticket id of zero or
 # less means no ticket was recorded for the nozzle: nothing is waited for. An id that the table does not hold, and a state this function does not
 # know, are refused (fail closed). Returns @{ state; code; why }.
-function Get-HeadPlcZWaitState($tickets, [long]$ticketId) {
+function Get-HeadPlcZWaitState($tickets, [long]$ticketId, [double]$nowMs = -1.0) {
     if ($ticketId -le 0) { return @{ state = 'done'; code = ''; why = '' } }
     $t = $null
     if ($null -ne $tickets) { $t = $tickets[[string]$ticketId] }
     if ($null -eq $t) { return @{ state = 'refused'; code = 'head_plc_ticket_lost'; why = 'LOST: the link holds no ticket ' + [string]$ticketId } }
     $s = [string]$t.state
-    if (@('SUBMITTED', 'QUEUED', 'WRITING', 'ACKED') -ccontains $s) { return @{ state = 'wait'; code = ''; why = '' } }
+    if (@('SUBMITTED', 'QUEUED', 'WRITING', 'ACKED') -ccontains $s) {
+        # Combined review fix (r1 item 10): the wait had no time bound, so a ticket that nothing would ever move held a run for good. With the server's clock ($nowMs, 0 or more) and the
+        # ticket's born time, a ticket still open after HeadPlcZWaitMaxMs ends the wait as lost. The ticket itself is not changed (this function is pure): it stays open, and its gates stay shut.
+        $bornRaw = $t.born
+        if (($nowMs -ge 0) -and ($null -ne $bornRaw)) {
+            $born = [double]$bornRaw
+            if (($born -ge 0) -and (($nowMs - $born) -gt [double]$script:HeadPlcZWaitMaxMs)) {
+                return @{ state = 'refused'; code = 'head_plc_ticket_lost'; why = ('LOST: no end for ticket ' + [string]$ticketId + ' in ' + [string][long]([double]$script:HeadPlcZWaitMaxMs / 1000.0) + ' s (it is still ' + $s + ')') }
+            }
+        }
+        return @{ state = 'wait'; code = ''; why = '' }
+    }
     if ($s -ceq 'DONE') { return @{ state = 'done'; code = ''; why = '' } }
     $detail = [string]$t.why
     $suffix = ''
@@ -3570,8 +3697,9 @@ function Step-HeadPlcLink([bool]$armed) {
 # docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs a person; there is no external device monitoring and no guard interlock;
 # no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected.
 
-# Decision 17 (option A, decided 2026-11-04): the parked nozzles' declaration, sent as r8ok on every LEASE. Nothing sets it until step S11 writes the Reset
-# declaration, so r8ok is 0, and every grant under plc is refused r8_undeclared until then. This is a state, not a decision.
+# Decision 17 (option A, decided 2026-11-04): the parked nozzles' declaration, sent as r8ok on every LEASE. The Reset dialog (Invoke-HeadInitPlc, step S11d)
+# sets it when the person confirms the look at the parked nozzles 5 and 7 (r8_look=1, or both ticked); a BOOT_COUNT change, a link loss or an E-stop proxy event clears it.
+# It starts at 0 and stays 0 until a Reset has declared, and every grant under plc is refused r8_undeclared while it is 0. This is a state, not a decision.
 $script:headPlcR8Declared = $false
 # Step S12b (section 4.1 and 2.4): the head_needs_reset derivation's baseline and cause, and the nozzle's newest Z ticket for wait_z. The baseline is
 # the BOOT_COUNT of the first status read, until the acknowledge path (the Reset dialog and ACKRESTART, step S11 item 6) is written. The cause is one of
@@ -3712,8 +3840,8 @@ function Get-HeadPlcZDownGate($facts) {
 # ------------------------------------------------------------ the vacuum-on-stop policy (step S14, docs/HEAD-BACKEND.md section 6.6)
 #
 # Three pure functions and a few script variables. Nothing here sends to a PLC or a board, waits, or reads a clock: the caller hands each function
-# what it reads. Step S14 is partial (docs/SAFETY-RESIDUALS.md, step S14): the arm sequence of section 4.2 (Invoke-HeadPlcArm) is not written, so
-# no CFG line is built and nothing calls Test-HeadPlcValvePolicyReadback yet. These functions are what steps 7 and 9 of that sequence will call.
+# what it reads. Step S14 (docs/SAFETY-RESIDUALS.md, step S14): the arm sequence of section 4.2 (Invoke-HeadPlcArm) calls Test-HeadPlcValvePolicyReadback
+# at its step 9, and Get-HeadPlcValvePolicyStatus is what the page and the status read. What stays open is in that entry, not here.
 # The policy is pending decision 1 of section 12 (hold or drop; hold, its recommended option, is the default), and the rule that a gate is
 # recorded when its entry in the gate file is the string pass is pending decision 12 (the per-gate record). Neither is decided here.
 # WARNING: not a safety function. A configured policy is in force only after an ARM latches it. HOLD holds only while the ladder scans: in CPU STOP,
@@ -3738,6 +3866,9 @@ $script:HeadPlcValveDropGate = 'G3'
 $script:HeadPlcGateRecorded = 'pass'
 # The policy name Resolve-HeadBackend resolved at startup: hold or drop under plc-sim and plc-bench, empty under every other backend.
 $script:headPlcValvePolicy = ''
+# g1-28: the policy code (0 hold, 1 drop) that the host last READ BACK after an ARM of its own (step 9 of Invoke-HeadPlcArm), or -1 when this host has read none
+# back since it started. It is a record of what this host saw, not of what the PLC holds now: a PLC that restarted since is not covered by it.
+$script:headPlcLastArmedPolicy = [long]-1
 
 # The policy of the plc block of head-backend.json, checked against the parsed gate file. Returns @{ ok; name; code; why }. name is hold or drop
 # and code is its register value, when ok. An absent plc.valve_policy_on_stop means hold. A present value must be exactly the string hold or the
@@ -3849,7 +3980,9 @@ function Test-HeadPlcValveDrop {
 # an unwritten config leaves: that weakness is recorded, not removed. Sends nothing; a throw yields unread. WARNING: a report of the PLC's word about a configuration
 # word, not the state of a valve, a held part, the air or the vacuum, and not a safety indication. The residuals listed above Test-HeadPlcValveDrop hold.
 function Get-HeadPlcValvePolicyStatus($hl, [double]$nowMs) {
-    $out = @{ configured = ''; state = 'unread'; read = -1; read_name = ''; weak = $false; why = '' }
+    $out = @{ configured = ''; state = 'unread'; read = -1; read_name = ''; weak = $false; why = ''; last_armed = [long]$script:headPlcLastArmedPolicy; last_armed_name = '' }
+    if ([long]$out.last_armed -eq 0) { $out.last_armed_name = 'hold' }
+    if ([long]$out.last_armed -eq 1) { $out.last_armed_name = 'drop' }
     try {
         $vp = Get-HeadPlcResolvedValvePolicy
         if (-not [bool]$vp.ok) { $out.why = [string]$vp.why; return $out }
@@ -3865,6 +3998,13 @@ function Get-HeadPlcValvePolicyStatus($hl, [double]$nowMs) {
         } else {
             $out.why = [string]$rb.why
             if ($rd -ge 0) { $out.state = 'mismatch' }
+            # g1-28: outside ARMED the status has no D118 to show, and that is not the PLC defaulting to HOLD. By the design a stop applies the value latched at the
+            # last ARM, and HOLD only if the PLC was never armed; the design is not measured. The code this host last read back is named when it has one.
+            if ([string]$out.state -ceq 'unread') {
+                $out.why = $out.why + '. After a stop the PLC applies the value latched at the last ARM (HOLD only if it was never armed); that is the design and has not been measured. '
+                if ([long]$out.last_armed -ge 0) { $out.why = $out.why + 'This host last read back ' + $(if ([string]$out.last_armed_name -ceq '') { 'the code ' + [string]$out.last_armed } else { [string]$out.last_armed_name + ' (code ' + [string]$out.last_armed + ')' }) + ' after an ARM of its own.' }
+                else { $out.why = $out.why + 'This host has read back no ARM since it started.' }
+            }
         }
     } catch {
         $out.state = 'unread'
@@ -3889,8 +4029,9 @@ function Get-HeadPlcValvePolicyStatus($hl, [double]$nowMs) {
 # the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; there is no external device
 # monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit (the Z lower limit sent here is a duplicate of the host's
 # own number); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven; residual 8
-# (a stop accepted by two of three controllers) is open. Arming does not let a gantry move or a Z go down: no grant is made until the Reset
-# declaration (decision 17, option A) exists, and it is not written. Under plc the Z and R counts are commanded counts (residual 9).
+# (a stop accepted by two of three controllers) is open. Arming does not let a gantry move or a Z go down by itself: a grant needs the Reset
+# declaration (decision 17, option A), which the Reset dialog sets (Invoke-HeadInitPlc) and which a BOOT_COUNT change, a link loss or an E-stop proxy
+# event clears; once it is declared, a grant is possible after an Arm. Under plc the Z and R counts are commanded counts (residual 9).
 #
 # The bounds below are GUESSES, like the regmap's timing values, and are recorded as such in docs/SAFETY-RESIDUALS.md (step S11c): none was measured.
 $script:HeadPlcCfgWdogMs = 500           # the CFG watchdog window: the regmap default, 200 to 5000 (departure 2 of step S11c: a constant, no config key)
@@ -4493,6 +4634,7 @@ function Invoke-HeadPlcArm($call = $null) {
         if (-not $rb.ok) {
             return (Complete-HeadPlcArmFailure (New-HeadPlcArmResult $false 'valve_policy_mismatch' ([string]$rb.why)) 'arm_readback')
         }
+        $script:headPlcLastArmedPolicy = [long]$rb.read
         # Step 10: the Reset window closes in the finally below, except after a success of the Reset route: that call leaves it open for the init sequence
         # (step S11d, section 4.2 step 10), and Invoke-HeadInitPlc closes it in its own finally. The request loop closes it after its batch if it is still
         # open, and the sidecar caps it at 60 s. Every refusal and every stop above this line closes it here, as before.
@@ -5623,8 +5765,9 @@ function Invoke-HeadInitPlc($call = $null) {
         if ((-not $dropPolicy) -and ($null -ne (Get-Command Get-HeadResetKeptNozzles -ErrorAction SilentlyContinue))) { try { $kept = @(Get-HeadResetKeptNozzles) } catch { $kept = @() } }
         $clearMask = [long]0
         $clearNozzles = @()
+        $keptShown = @()
         for ($n = 1; $n -le [Math]::Min($eff, 8); $n++) {
-            if ($kept -contains $n) { continue }
+            if ($kept -contains $n) { $keptShown += $n; continue }
             $clearMask = $clearMask -bor [long](Get-HeadPlcValveMask $n)
             $clearNozzles += $n
         }
@@ -5656,7 +5799,10 @@ function Invoke-HeadInitPlc($call = $null) {
                     if ($h5b -ceq 'link') { return (Complete-HeadPlcInitRefusal $res 'head_plc_link_down' 'the head PLC link was lost while reading the valve state' $null $eff) }
                     if ($h5b -ceq 'ok') {
                         $res.cleared = @($clearNozzles)
-                        $res.steps += ('closed the vacuum of ' + (Get-HeadPlcNozzleListText $clearNozzles) + $(if ($dropPolicy) { ' (drop policy: no nozzle is kept open)' } else { '' }))
+                        # g1-29: VALVE_STATE is the PLC's output image, not a pressure reading, so the step says what was commanded and what was read back, and it names the nozzles it left open.
+                        $keptText = ''
+                        if (@($keptShown).Count -gt 0) { $keptText = '; kept open: ' + (Get-HeadPlcNozzleListText $keptShown) }
+                        $res.steps += ('commanded closed and read back as off in the output image: the vacuum valves of ' + (Get-HeadPlcNozzleListText $clearNozzles) + $(if ($dropPolicy) { ' (drop policy: no nozzle is kept open)' } else { '' }) + $keptText)
                         foreach ($n in $clearNozzles) {
                             if (($null -ne $machineState) -and ($null -ne $machineState.valves)) { $machineState.valves["v_$n"] = $false }
                             if ($null -ne (Get-Command Resolve-RunAfterHeadReset -ErrorAction SilentlyContinue)) { try { [void](Resolve-RunAfterHeadReset $n) } catch { } }
@@ -5667,6 +5813,8 @@ function Invoke-HeadInitPlc($call = $null) {
                     }
                 }
             }
+        } elseif (@($keptShown).Count -gt 0) {
+            $res.steps += ('no vacuum valve was commanded closed; kept open: ' + (Get-HeadPlcNozzleListText $keptShown))
         }
 
         # Step 7: the result, from a last fresh status. The window is closed in the finally (step 6).

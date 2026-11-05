@@ -3242,6 +3242,14 @@ function Invoke-StartRestState {
     }
 }
 
+# Combined review r1-29 (docs/SAFETY-RESIDUALS.md): whether the head PLC arm sequence refused because the PLC already reads ARMED (an earlier press armed it and its gantry
+# half failed). The two routes then answer with a text that says so, and not that the PLC was not armed; every other refusal keeps the text it always had, so the journal's
+# arm_not_taken rule and the pins on those texts hold. It decides a message and nothing else: no refusal, code or step of the flow changes, and letting the second press run
+# only the gantry half is the owner's decision. Not a safety function; the standing residuals of docs/SAFETY-RESIDUALS.md hold.
+function Test-HeadArmRefusalAlready([string]$refusal) {
+    return ([string]$refusal).StartsWith('head_plc_not_armed: the head PLC already reports ARMED', [System.StringComparison]::Ordinal)
+}
+
 # Arm: head, feeders and conveyor are authorised, and the gantry drives are enabled when
 # the ZMC and the verified Y2 ratio allow it. Shared by the ARM button and by Reset, which
 # arms first when it has to (owner, 2026-10-18: one button). What happened to the gantry is
@@ -7363,7 +7371,13 @@ function Move-NozzleZPlc([int]$noz, [int]$steps) {
             $zAccel = Get-HeadPropertyValue $mot 'z_accel'
             $unk = Get-HeadPropertyValue $script:headPlcCfg 'z_unknown_raise_max_mm'
             $curHost = [long]$machineState.z_heights["z_$noz"]
-            $op = New-HeadPlcZMoveOp $noz ([long]$steps) $curHost $headCfg.z_pulses_per_mm $plcPpm $hl.st.fields $hl.tickets $zSpeed $zAccel $unk
+            # Combined review fix (r1 item 52): the depth bound is the one the CFG line is built from (Get-HeadPlcZLimitDepth: the host's z_max_down_mm, narrowed by plc.z_max_down_mm), or the
+            # host's own number where that key is bad; nothing where the host has none. The builder refuses a target past it or above the top (z_travel_limit) before anything is recorded.
+            $maxDown = $null
+            $zl = Get-HeadPlcZLimitDepth $script:headPlcCfg $headCfg.z_max_down_mm
+            if ([bool]$zl.ok) { $maxDown = [double]$zl.depth }
+            elseif (($null -ne $headCfg.z_max_down_mm) -and ([double]$headCfg.z_max_down_mm -gt 0)) { $maxDown = [double]$headCfg.z_max_down_mm }
+            $op = New-HeadPlcZMoveOp $noz ([long]$steps) $curHost $headCfg.z_pulses_per_mm $plcPpm $hl.st.fields $hl.tickets $zSpeed $zAccel $unk $maxDown
             if (-not [bool]$op.ok) { $script:headPlcLastCode = [string]$op.code; return [string]$op.why }
             # The vendor record before the submit: the deeper of the old and the target height (section 3.3, row 4), with the busy window.
             $newHost = $curHost
@@ -7522,7 +7536,7 @@ function Get-NozzleZWaitState([int]$noz) {
                 if (($null -ne $script:headPlcZTicket) -and $script:headPlcZTicket.ContainsKey([string]$noz)) { $zid = [long]$script:headPlcZTicket[[string]$noz] }
                 $zt = $null
                 if ($null -ne $script:headLink) { $zt = $script:headLink.tickets }
-                $w = Get-HeadPlcZWaitState $zt $zid
+                $w = Get-HeadPlcZWaitState $zt $zid ([double](Get-MonoMs))
                 $ans.state = [string]$w.state
                 $ans.code = ''
                 $ans.text = ''
@@ -9917,6 +9931,9 @@ function Start-HeadLinkSidecar([bool]$restart) {
             $hl = $script:headLink
             $now = Get-MonoMs
             if ($restart) { Register-HeadLinkRestart $hl.sup $now }
+            # Combined review fix (r1 item 10): whatever the previous session left open ends LOST before a new sidecar (which knows none of it) is started. Stop-HeadLinkSidecar does the same; this
+            # covers a start that follows no stop of this process's own.
+            if ($null -ne ${function:Close-HeadPlcSessionTickets}) { try { [void](Close-HeadPlcSessionTickets $hl) } catch { } }
             $cfg = Read-HeadLinkConfig $hbFile
             $st = Start-HeadLinkProcess $scriptDir $cfg
             if (-not $st.ok) { [void](Register-HeadLinkLoss $hl.sup $now ([string]$st.why)); return }
@@ -9981,6 +9998,14 @@ function Update-HeadPlcLink {
     # drain and of a failed REQ write), one journal row each, in the order they were queued. Behind the backend test in its own function.
     # Step S9d adds the LOST rows of the drain, the DONE rows of a RES st=DONE line, and the labelled row of a REFUSED or EXPIRED after a DONE.
     if ($null -ne ${function:Apply-HeadPlcTicketRows}) { Apply-HeadPlcTicketRows }
+    # Combined review fix (r1 item 23): the old ended tickets are removed (above a size, and never the ones something still names: the newest per axis, the Z tickets that wait_z reads).
+    if (($null -ne $script:headLink) -and ($null -ne ${function:Remove-HeadPlcOldTickets})) {
+        try {
+            $keepZ = @()
+            if ($null -ne $script:headPlcZTicket) { $keepZ = @($script:headPlcZTicket.Values) }
+            [void](Remove-HeadPlcOldTickets $script:headLink ([double](Get-MonoMs)) $keepZ)
+        } catch { }
+    }
     # Step S11e (section 4.5): the head.z_suspect rows queued by the suspect state and the E-stop proxy. Behind the backend test in its own function.
     if ($null -ne ${function:Apply-HeadPlcSuspectRows}) { Apply-HeadPlcSuspectRows }
     # Step S10b (section 5.1): the token's answers are read and a held G is released once the gantry is attested idle and settled. A lost link clears
@@ -10122,6 +10147,9 @@ function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '
     # is the homing route ending on it ("Stopped by the operator ..."), the same press entering
     # the safe state a second time. The store counts it once. cause is the caller's, which the
     # store prefers to its own reading of the reason; frames is the stop's record.
+    # Combined review fix (g1 item 34): the head.plc_ticket rows queued before this stop (a DONE seen inside the wait that served it) are written first, so the journal does not show a completion
+    # that happened before the stop after the stop's own row. Behind the function guard and a try, and a no-op under vendor-udp.
+    try { if ($null -ne ${function:Apply-HeadPlcTicketRows}) { Apply-HeadPlcTicketRows } } catch { }
     Write-Journal "safe_state" $reason @{ feeders_cancelled = @($cancelled); zmc_connected = [bool]$controllerConnected; follows_stop = ($script:journalStopReq -eq $script:journalReq); cause = $cause; frames = @($rec.frames); relink_skipped = [bool]$rec.relink_skipped; legs = $legs } "machine"
     # The stop's legs as their own row, after its safe_state (step S4). Severity info, not stop: the v_stop view counts every stop-severity
     # row as a stop, and this row describes the stop that safe_state already records.
@@ -11589,6 +11617,11 @@ while ($listener.IsListening) {
                     # Step S11c: the refusal's own code (head_plc_unresolved_command, head_plc_restart_unacknowledged, ...), and head_plc_not_armed when it carries none.
                     $armRefCode = ([string]$script:armRefusal).Split(':')[0]
                     if (-not [regex]::IsMatch($armRefCode, '^[a-z][a-z0-9_]*$')) { $armRefCode = "head_plc_not_armed" }
+                    # r1-29: the PLC already reads ARMED (an earlier press armed it and its gantry half failed): the text says that, not that nothing was armed.
+                    if (Test-HeadArmRefusalAlready ([string]$script:armRefusal)) {
+                        Send-Refusal ("Arm did not take. The head PLC already reports ARMED, so this press did not arm it again: " + [string]$script:armRefusal + ". Nothing was enabled.") $armRefCode
+                        continue
+                    }
                     Send-Refusal ("Nothing was armed. The head PLC was not armed: " + [string]$script:armRefusal + ". Nothing was enabled.") $armRefCode
                     continue
                 }
@@ -12115,6 +12148,11 @@ while ($listener.IsListening) {
                     Invoke-Arm
                     if ([string]$script:armRefusal -cne '') {
                         $armRefCode = ([string]$script:armRefusal).Split(':')[0]
+                        # r1-29: the PLC already reads ARMED (an earlier press armed it and its gantry half failed): the text says that, not that it was not armed.
+                        if (Test-HeadArmRefusalAlready ([string]$script:armRefusal)) {
+                            Send-Refusal ("Reset stopped before anything moved: the head PLC already reports ARMED, so this press did not arm it again: " + [string]$script:armRefusal + ". Nothing was enabled.") $armRefCode
+                            continue
+                        }
                         Send-Refusal ("Reset stopped before anything moved: the head PLC was not armed: " + [string]$script:armRefusal + ". Nothing was enabled.") $armRefCode
                         continue
                     }

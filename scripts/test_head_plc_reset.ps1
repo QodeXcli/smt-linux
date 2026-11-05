@@ -62,7 +62,7 @@ function Get-FnTextAny([string]$name) {
 }
 
 # The server's gate and the two it calls, taken from webui-server.ps1 by the loader; the head-PLC functions come from headplc.ps1 itself.
-. ([scriptblock]::Create((Get-ServerFunctionText $srv @('Get-NozzleWorkGate', 'New-CycleProblem', 'New-CycleFailure', 'Format-CycleNum'))))
+. ([scriptblock]::Create((Get-ServerFunctionText $srv @('Get-NozzleWorkGate', 'New-CycleProblem', 'New-CycleFailure', 'Format-CycleNum', 'Get-MonoMs', 'Test-HeadArmRefusalAlready'))))
 . $headPath
 
 # The stubs: the machine state the gate reads, and the text the gate's head-restart branch would use (never reached here).
@@ -92,6 +92,13 @@ try {
     $rbSync = Find-LineIndex $rb '^\s*Sync-Hardware-State\s*$' $rbCall
     Check ($rbRx -gt 0 -and $rbRx -lt $rbClear -and $rbClear -gt 0 -and $rbClear -lt $rbCall -and $rbCall -gt 0 -and $rbCall -lt $rbRefuse -and $rbRefuse -lt $rbSync -and $rbSync -gt 0) '(A) Reset: the rx check, then the refusal clear, then Invoke-Arm, then the refusal answer, then the drive-state sync'
     Check ($rb.IndexOf('the head PLC was not armed: ', [System.StringComparison]::Ordinal) -gt $rbRefuse -and $rb.IndexOf('Nothing was enabled.', [System.StringComparison]::Ordinal) -gt $rbRefuse) '(A) Reset: the refusal names the head PLC and says nothing was enabled'
+    $rbAlready = $rb.IndexOf('if (Test-HeadArmRefusalAlready ([string]$script:armRefusal)) {', [System.StringComparison]::Ordinal)
+    $rbAlreadyText = $rb.IndexOf('the head PLC already reports ARMED, so this press did not arm it again: ', [System.StringComparison]::Ordinal)
+    $rbWasNot = $rb.IndexOf('the head PLC was not armed: ', [System.StringComparison]::Ordinal)
+    Check (($rbAlready -gt $rbRefuse) -and ($rbAlreadyText -gt $rbAlready) -and ($rbWasNot -gt $rbAlreadyText)) '(A) Reset: the already-ARMED refusal has its own text, ahead of the general one (r1-29)'
+    $armAl = $webText.IndexOf('Send-Refusal ("Arm did not take. The head PLC already reports ARMED, so this press did not arm it again: "', [System.StringComparison]::Ordinal)
+    $armWas = $webText.IndexOf('Send-Refusal ("Nothing was armed. The head PLC was not armed: "', [System.StringComparison]::Ordinal)
+    Check (($armAl -gt 400) -and ($armWas -gt $armAl) -and $webText.Substring($armAl - 300, 300).Contains('Test-HeadArmRefusalAlready')) '(A) ARM: the already-ARMED refusal has its own text, behind its test and ahead of the general one (r1-29)'
     Check (([regex]::Matches($rb, [regex]::Escape($clearLine))).Count -eq 1) '(A) Reset: the refusal is cleared exactly once in the route'
     # Step S11c (section 4.3): the dialog's answers go to the sequence in $script:headPlcArmCall, cleared first, built only under plc-sim and plc-bench, and handed
     # over between the refusal clear and Invoke-Arm.
@@ -268,6 +275,14 @@ function Test-DatumBehaviour {
     Expect ((Get-GateCode 1) -ceq '') 'gate, vendor-udp: a suspect mark does not refuse a nozzle (the plc block does nothing under vendor-udp)'
     Reset-HeadPlcSuspectState
 
+    # Combined review r1-29: only the PLC's own already-ARMED refusal is told apart from the others; the routes keep their old text for every other refusal.
+    Expect (Test-HeadArmRefusalAlready 'head_plc_not_armed: the head PLC already reports ARMED, so ARM would be refused ALREADY_ARMED: press Disarm, then arm again') 'already-ARMED test: the PLC''s already-ARMED refusal is told apart'
+    Expect (-not (Test-HeadArmRefusalAlready 'valve_policy_mismatch: ACTIVE_VALVE_POLICY reads 1 but plc.valve_policy_on_stop is hold (0)')) 'already-ARMED test: another refusal is not'
+    Expect (-not (Test-HeadArmRefusalAlready 'head_plc_not_armed: the head PLC arm sequence threw: x')) 'already-ARMED test: another head_plc_not_armed refusal (a throw) is not'
+    Expect (-not (Test-HeadArmRefusalAlready 'head_plc_not_armed: THE HEAD PLC ALREADY REPORTS ARMED')) 'already-ARMED test: the comparison is ordinal and case-sensitive'
+    Expect (-not (Test-HeadArmRefusalAlready '')) 'already-ARMED test: an empty refusal is not'
+    Expect (-not (Test-HeadArmRefusalAlready 'a note: head_plc_not_armed: the head PLC already reports ARMED')) 'already-ARMED test: the text is matched at its start, not anywhere in the refusal'
+
     Set-DatumCase 'vendor-udp' $null
 }
 
@@ -287,11 +302,14 @@ catch {
 # ============ (C) mutants: each is taken out of the function text and must fail (B) ============
 $mutants = @(
     @{ id = 'M1'; fn = 'Get-NozzleWorkGate'; from = 'if ([string]$script:headBackend -and [string]$script:headBackend -cne ''vendor-udp'') {'; to = 'if ($false) {'; what = 'the plc block of Get-NozzleWorkGate' },
-    @{ id = 'M2'; fn = 'Get-NozzleWorkGate'; from = 'if (Test-HeadPlcAxisPending $plcTickets ($n - 1)) {'; to = 'if ($false) {'; what = 'the pending-move test of the gate' },
+    @{ id = 'M2'; fn = 'Get-NozzleWorkGate'; from = 'if (Test-HeadPlcAxisPending $plcTickets ($n - 1) $plcFresh) {'; to = 'if ($false) {'; what = 'the pending-move test of the gate' },
     @{ id = 'M3'; fn = 'Get-NozzleWorkGate'; from = '(-not (Test-HeadPlcCountValid $plcFields ($n - 1) $true))'; to = '$false'; what = 'the COUNT_VALID test of the gate' },
     @{ id = 'M3b'; fn = 'Get-NozzleWorkGate'; from = 'Test-HeadPlcCountValid $plcFields ($n - 1) $true'; to = 'Test-HeadPlcCountValid $plcFields ($n - 1)'; what = 'the suspect half of the gate (step S11e: a suspect nozzle is unconfirmed)' },
     @{ id = 'M4'; fn = 'Get-HeadPlcDatumRouteRefusal'; from = "'/api/head/z-timing') {"; to = "'/api/head/z-timing-off') {"; what = 'the z-timing refusal' },
-    @{ id = 'M5'; fn = 'Test-HeadPlcBackendActive'; from = '$b -cne ''vendor-udp'''; to = '$true'; what = 'the vendor-udp exclusion of the backend test' }
+    @{ id = 'M5'; fn = 'Test-HeadPlcBackendActive'; from = '$b -cne ''vendor-udp'''; to = '$true'; what = 'the vendor-udp exclusion of the backend test' },
+    @{ id = 'M6'; fn = 'Test-HeadArmRefusalAlready'; from = 'return ([string]$refusal).StartsWith(''head_plc_not_armed: the head PLC already reports ARMED'', [System.StringComparison]::Ordinal)'; to = 'return $false'; what = 'the already-ARMED test (the false clause comes back)' },
+    @{ id = 'M7'; fn = 'Test-HeadArmRefusalAlready'; from = 'return ([string]$refusal).StartsWith(''head_plc_not_armed: the head PLC already reports ARMED'', [System.StringComparison]::Ordinal)'; to = 'return $true'; what = 'the already-ARMED test (every refusal would get the new text)' },
+    @{ id = 'M8'; fn = 'Test-HeadArmRefusalAlready'; from = '[System.StringComparison]::Ordinal)'; to = '[System.StringComparison]::OrdinalIgnoreCase)'; what = 'the ordinal compare of the already-ARMED test' }
 )
 $mutKilled = 0
 $mutTotal = 0
@@ -447,6 +465,26 @@ function Test-ValveBehaviour {
     }
     $s = Get-HeadPlcValvePolicyStatus (New-VpLink 'ARMED' 0 0.0 1000.0) 1400.0
     ExpectV (($s.state -ceq 'unread') -and ($s.read -eq -1) -and ([string]$s.why).Contains('stale')) 'status: a stale ST line is unread'
+    # Combined review g1-28: outside ARMED the status says what a stop applies (the value latched at the last ARM, HOLD only if never armed), not that HOLD is the default,
+    # and it names the code this host last read back after an ARM of its own when it has one.
+    $lastArmedSaved = $script:headPlcLastArmedPolicy
+    $script:headPlcLastArmedPolicy = [long]-1
+    $s = Get-HeadPlcValvePolicyStatus (New-VpLink 'IDLE' 0 0.0 1000.0) 1000.0
+    ExpectV (($s.state -ceq 'unread') -and ([string]$s.why).Contains('After a stop the PLC applies the value latched at the last ARM (HOLD only if it was never armed)') -and ([string]$s.why).Contains('has not been measured') -and ([string]$s.why).Contains('no ARM since it started') -and ($s.last_armed -eq -1) -and ($s.last_armed_name -ceq '')) 'status: unread outside ARMED says that a stop applies the value latched at the last ARM, by the design and unmeasured, and that this host has read back none (g1-28)'
+    $script:headPlcLastArmedPolicy = [long]1
+    $s = Get-HeadPlcValvePolicyStatus (New-VpLink 'STOP_LATCHED' 0 0.0 1000.0) 1000.0
+    ExpectV (($s.state -ceq 'unread') -and ($s.configured -ceq 'hold') -and ($s.last_armed -eq 1) -and ($s.last_armed_name -ceq 'drop') -and ([string]$s.why).Contains('last read back drop (code 1) after an ARM of its own') -and ([string]$s.why).Contains('latched at the last ARM')) 'status: after a drop ARM the host read back, a DISARM or stop-latched status names drop (code 1), not HOLD, as what a stop applies (g1-28)'
+    $s = Get-HeadPlcValvePolicyStatus (New-VpLink 'ARMED' 0 0.0 1000.0) 1400.0
+    ExpectV (($s.state -ceq 'unread') -and ([string]$s.why).Contains('stale') -and ([string]$s.why).Contains('last read back drop (code 1)')) 'status: a stale ARMED status carries the same note (g1-28)'
+    $script:headPlcLastArmedPolicy = [long]7
+    $s = Get-HeadPlcValvePolicyStatus (New-VpLink 'IDLE' 0 0.0 1000.0) 1000.0
+    ExpectV (([string]$s.why).Contains('last read back the code 7 after') -and ($s.last_armed_name -ceq '')) 'status: a code that is no policy is named as a code, with no policy name (g1-28)'
+    $script:headPlcLastArmedPolicy = [long]1
+    $s = Get-HeadPlcValvePolicyStatus (New-VpLink 'ARMED' 0 0.0 1000.0) 1000.0
+    ExpectV (($s.state -ceq 'readback') -and ([string]$s.why -ceq '') -and ($s.last_armed -eq 1)) 'status: a readback carries no note, and still shows the last-armed code (g1-28)'
+    $s = Get-HeadPlcValvePolicyStatus (New-VpLink 'ARMED' 1 0.0 1000.0) 1000.0
+    ExpectV (($s.state -ceq 'mismatch') -and (-not ([string]$s.why).Contains('After a stop'))) 'status: a mismatch keeps its own reason and adds no note (g1-28)'
+    $script:headPlcLastArmedPolicy = $lastArmedSaved
     $s = Get-HeadPlcValvePolicyStatus (New-VpLink 'ARMED' $null 0.0 1000.0) 1000.0
     ExpectV (($s.state -ceq 'unread') -and ($s.read -eq -1) -and ([string]$s.why).Contains('no readable valve_policy field')) 'status: an ARMED status with no valve_policy field is unread'
     $s = Get-HeadPlcValvePolicyStatus $null 0.0
@@ -519,14 +557,14 @@ $vMutants = @(
     @{ id = 'V1'; fn = 'Test-HeadPlcValvePolicyReadback'; from = 'if ($state -cne ''ARMED'') {'; to = 'if ($false) {'; what = 'the ARMED test of the readback (D118 is the default before an ARM)' },
     @{ id = 'V2'; fn = 'Test-HeadPlcValvePolicyReadback'; from = 'if (Test-HeadPlcStStale $hl $nowMs) {'; to = 'if ($false) {'; what = 'the staleness test of the readback' },
     @{ id = 'V3'; fn = 'Test-HeadPlcValvePolicyReadback'; from = 'if ($read -ne [long]$want) {'; to = 'if ($false) {'; what = 'the comparison of the value read with the configured code' },
-    @{ id = 'V4'; fn = 'Test-HeadPlcValvePolicyReadback'; from = '$want = [int]$script:HeadPlcValvePolicyCodes[$policyName]'; to = '$want = 1 - [int]$script:HeadPlcValvePolicyCodes[$policyName]'; what = 'the configured code (hold and drop swapped)' },
+    @{ id = 'V4'; fn = 'Test-HeadPlcValvePolicyReadback'; from = '$want = Get-HeadPlcValvePolicyCode (Get-HeadOrdinalMember $policyName @(''hold'', ''drop''))'; to = '$want = 1 - (Get-HeadPlcValvePolicyCode (Get-HeadOrdinalMember $policyName @(''hold'', ''drop'')))'; what = 'the configured code (hold and drop swapped)' },
     @{ id = 'V5'; fn = 'Test-HeadPlcValvePolicyReadback'; from = 'if ($read -lt 0) {'; to = 'if ($false) {'; what = 'the unreadable-field answer (its reason)' },
     @{ id = 'V6'; fn = 'Test-HeadPlcValvePolicyReadback'; from = 'if (($null -eq $hl) -or ($null -eq $hl.st)) {'; to = 'if ($false) {'; what = 'the missing-status answer (its reason)' },
     @{ id = 'V7'; fn = 'Test-HeadPlcValvePolicyReadback'; from = '$code = ''valve_policy_mismatch'''; to = '$code = ''head_plc_config_mismatch'''; what = 'the code of a mismatch' },
-    @{ id = 'V8'; fn = 'Test-HeadPlcValvePolicyReadback'; from = 'if (($policyName -cne ''hold'') -and ($policyName -cne ''drop'')) {'; to = 'if ($false) {'; what = 'the check that the configured name is a policy' },
+    @{ id = 'V8'; fn = 'Test-HeadPlcValvePolicyReadback'; from = 'if ($want -lt 0) {'; to = 'if ($false) {'; what = 'the check that the configured name is a policy' },
     @{ id = 'V9'; fn = 'Get-HeadPlcResolvedValvePolicy'; from = 'if (($kind -cne ''plc-sim'') -and ($kind -cne ''plc-bench'')) {'; to = 'if ($false) {'; what = 'the backend test of the accessor (a latched refused still gives a word)' },
-    @{ id = 'V10'; fn = 'Get-HeadPlcResolvedValvePolicy'; from = 'if (($name -cne ''hold'') -and ($name -cne ''drop'')) {'; to = 'if ($false) {'; what = 'the name test of the accessor' },
-    @{ id = 'V11'; fn = 'Get-HeadPlcResolvedValvePolicy'; from = 'code = [int]$script:HeadPlcValvePolicyCodes[$name]; why = '''' }'; to = 'code = 1 - [int]$script:HeadPlcValvePolicyCodes[$name]; why = '''' }'; what = 'the CFG word of the accessor (hold and drop swapped)' },
+    @{ id = 'V10'; fn = 'Get-HeadPlcResolvedValvePolicy'; from = 'if ($null -eq $name) {'; to = 'if ($false) {'; what = 'the name test of the accessor' },
+    @{ id = 'V11'; fn = 'Get-HeadPlcResolvedValvePolicy'; from = 'return @{ ok = $true; name = $name; code = $code; why = '''' }'; to = 'return @{ ok = $true; name = $name; code = 1 - $code; why = '''' }'; what = 'the CFG word of the accessor (hold and drop swapped)' },
     @{ id = 'V12'; fn = 'Test-HeadPlcValveDrop'; from = 'return ([string]$vp.name -ceq ''drop'')'; to = 'return $true'; what = 'the name test of the drop check (hold would count as drop)' },
     @{ id = 'V13'; fn = 'Get-HeadPlcValvePolicyStatus'; from = 'if ([bool]$rb.ok) {'; to = 'if ($true) {'; what = 'the ok test of the status (every answer would be a readback)' },
     @{ id = 'V14'; fn = 'Get-HeadPlcValvePolicyStatus'; from = '$out.weak = ([string]$vp.name -ceq ''hold'')'; to = '$out.weak = $false'; what = 'the weak flag of a hold readback (the recorded weakness)' },
@@ -539,7 +577,10 @@ $vMutants = @(
     return @{ ok = $true'; to = 'read = [int]$read }
     }
     return @{ ok = $true'; what = 'the 32-bit cast of the value read (a value above 2^31 throws out of step 9)' },
-    @{ id = 'V19'; fn = 'Get-HeadPlcValvePolicyStatus'; from = '$out.configured = [string]$vp.name'; to = '$out.configured = ''hold'''; what = 'the configured name of the status (drop would read as hold)' }
+    @{ id = 'V19'; fn = 'Get-HeadPlcValvePolicyStatus'; from = '$out.configured = [string]$vp.name'; to = '$out.configured = ''hold'''; what = 'the configured name of the status (drop would read as hold)' },
+    @{ id = 'V21'; fn = 'Get-HeadPlcValvePolicyStatus'; from = 'if ([string]$out.state -ceq ''unread'') {'; to = 'if ($false) {'; what = 'the unread note (what a stop applies outside ARMED, g1-28)' },
+    @{ id = 'V22'; fn = 'Get-HeadPlcValvePolicyStatus'; from = 'if ([long]$out.last_armed -eq 1) { $out.last_armed_name = ''drop'' }'; to = '$null = 0'; what = 'the name of a drop last-armed code (g1-28)' },
+    @{ id = 'V23'; fn = 'Get-HeadPlcValvePolicyStatus'; from = 'last_armed = [long]$script:headPlcLastArmedPolicy;'; to = 'last_armed = [long]-1;'; what = 'the last-armed code of the status (the host record, g1-28)' }
 )
 $vKilled = 0
 $vTotal = 0

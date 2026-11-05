@@ -699,7 +699,7 @@ $script:caseDefs['valve_refused'] = {
 try {
     $v = Get-Case 'valve_clear'
     Check ($v.ok -and ($v.valveState -eq 0) -and (Test-SameSet $v.r.cleared @(1, 2, 3, 4, 5, 6, 7, 8)) -and [bool]$v.r.valves_cleared) '(H) the valve write closes the vacuum and the belief follows the VALVE_STATE readback (nozzles 1 to 8)'
-    Check ($v.msg -match 'closed the vacuum of nozzles 1, 2, 3, 4, 5, 6, 7, 8') '(H) ... and the message says so'
+    Check (($v.msg -match 'commanded closed and read back as off in the output image: the vacuum valves of nozzles 1, 2, 3, 4, 5, 6, 7, 8') -and ($v.msg -notmatch 'kept open:')) '(H) ... and the message says what was commanded and read back (the output image), and names no kept nozzle'
     $r = Get-Case 'valve_refused'
     Check ($r.ok -and (-not [bool]$r.r.valves_cleared) -and (@($r.r.cleared).Count -eq 0) -and ($r.valveState -eq 15)) '(H) a refused valve write: no vacuum is believed closed (valves_cleared false, cleared empty, the fake''s valves still open)'
     Check ($r.msg -match 'the valve write was not confirmed') ('(H) ... and the message says the write was not confirmed (' + $r.msg + ')')
@@ -923,6 +923,12 @@ $script:caseDefs['j_drop_stubkept'] = {
     Set-JWorld $true
     return (Complete-JCase (Invoke-InitOnce (New-Call)))
 }
+$script:caseDefs['j_hold_allkept'] = {
+    function Get-HeadResetKeptNozzles { return @(1, 2, 3, 4, 5, 6, 7, 8) }
+    New-InitWorld
+    Set-JWorld $true
+    return (Complete-JCase (Invoke-InitOnce (New-Call)))
+}
 $script:caseDefs['j_hold_stubkept'] = {
     function Get-HeadResetKeptNozzles { return @(1, 3) }
     New-InitWorld
@@ -1001,7 +1007,7 @@ try {
     Check (($dv.Count -eq 1) -and ($dv[0] -match 'mask=255 value=0$')) ('(J) drop: with cycle.json head_reset_keeps_held true and a run holding nozzles 1 and 3, the one VALVE_SET still covers all eight (' + (@($dv) -join ' | ') + ')')
     Check ((Test-SameSet $dd.r.cleared @(1, 2, 3, 4, 5, 6, 7, 8)) -and ($dd.valveState -eq 0) -and [bool]$dd.r.valves_cleared) '(J) drop: the readback reads 0, so every nozzle is cleared'
     Check ((Test-SameSet $dd.resolved @(1, 2, 3, 4, 5, 6, 7, 8)) -and (-not $dd.v1) -and (-not $dd.v3)) '(J) drop: the run is told for every nozzle (the held list is emptied) and the beliefs of valves 1 and 3 are false'
-    Check (([string]$dd.r.valve_policy -ceq 'drop') -and ($dd.msg -match 'closed the vacuum of nozzles 1, 2, 3, 4, 5, 6, 7, 8 \(drop policy: no nozzle is kept open\)')) '(J) drop: the result names the policy and the step text says that no nozzle was kept'
+    Check (([string]$dd.r.valve_policy -ceq 'drop') -and ($dd.msg -match 'the vacuum valves of nozzles 1, 2, 3, 4, 5, 6, 7, 8 \(drop policy: no nozzle is kept open\)') -and ($dd.msg -notmatch '; kept open:')) '(J) drop: the result names the policy and the step text says that no nozzle was kept'
     Check (-not ($dd.msg -match 'left OPEN')) '(J) drop: nothing is reported as left open'
 
     $hh = Get-Case 'j_hold_held'
@@ -1009,7 +1015,9 @@ try {
     Check (($hv.Count -eq 1) -and ($hv[0] -match 'mask=250 value=0$')) ('(J) hold: with the same file and the same run, nozzles 1 and 3 are kept and the one VALVE_SET covers the other six (' + (@($hv) -join ' | ') + ')')
     Check ((Test-SameSet $hh.r.cleared @(2, 4, 5, 6, 7, 8)) -and ($hh.valveState -eq 5) -and [bool]$hh.r.valves_cleared) '(J) hold: the other six are cleared and the fake''s valves 1 and 3 are still open'
     Check ((Test-SameSet $hh.resolved @(2, 4, 5, 6, 7, 8)) -and $hh.v1 -and $hh.v3) '(J) hold: the run is told only for the cleared nozzles, and the beliefs of valves 1 and 3 stay true (the held list is kept)'
-    Check (([string]$hh.r.valve_policy -ceq 'hold') -and ($hh.msg -match 'closed the vacuum of nozzles 2, 4, 5, 6, 7, 8') -and ($hh.msg -notmatch 'drop policy')) '(J) hold: the result names hold and the step text is the one it always was'
+    Check (([string]$hh.r.valve_policy -ceq 'hold') -and ($hh.msg -match 'commanded closed and read back as off in the output image: the vacuum valves of nozzles 2, 4, 5, 6, 7, 8; kept open: nozzles 1, 3') -and ($hh.msg -notmatch 'drop policy')) '(J) hold: the result names hold, and the step text says what was commanded closed and read back (the output image) and names the nozzles it kept open (g1-29)'
+    $ak = Get-Case 'j_hold_allkept'
+    Check ((@(Get-ReqLines $ak 'VALVE_SET').Count -eq 0) -and ($ak.msg -match 'no vacuum valve was commanded closed; kept open: nozzles 1, 2, 3, 4, 5, 6, 7, 8') -and ($ak.msg -notmatch 'commanded closed and read back')) '(J) hold, every nozzle kept: no valve write, and the step text names the nozzles it left open instead of saying nothing (g1-29)'
 
     $hd2 = Get-Case 'j_hold_default'
     $hdv = @(Get-ReqLines $hd2 'VALVE_SET')
@@ -1136,6 +1144,15 @@ Test-MutantW 'policy-name-not-recorded' 'Invoke-HeadInitPlc' 'if ([bool]$vpol.ok
 )
 Test-MutantW 'drop-text-always' 'Invoke-HeadInitPlc' '$(if ($dropPolicy) { '' (drop policy: no nozzle is kept open)'' } else { '''' })' '('' (drop policy: no nozzle is kept open)'')' @(
     @{ name = 'hold-does-not-say-drop-policy'; run = { $o = Get-Case 'j_hold_held'; $o.msg -notmatch 'drop policy' } }
+)
+Test-MutantW 'step-names-no-kept-nozzle' 'Invoke-HeadInitPlc' '$keptText = ''; kept open: '' + (Get-HeadPlcNozzleListText $keptShown)' '$keptText = ''''' @(
+    @{ name = 'the-step-text-names-the-nozzles-it-kept-open'; run = { $o = Get-Case 'j_hold_held'; $o.msg -match 'kept open: nozzles 1, 3' } }
+)
+Test-MutantW 'step-says-closed-the-vacuum' 'Invoke-HeadInitPlc' '''commanded closed and read back as off in the output image: the vacuum valves of ''' '''closed the vacuum of ''' @(
+    @{ name = 'the-step-text-says-what-was-read-back'; run = { $o = Get-Case 'j_hold_held'; $o.msg -match 'read back as off in the output image' } }
+)
+Test-MutantW 'all-kept-says-nothing' 'Invoke-HeadInitPlc' '} elseif (@($keptShown).Count -gt 0) {' '} elseif ($false) {' @(
+    @{ name = 'all-kept-names-the-nozzles'; run = { $o = Get-Case 'j_hold_allkept'; $o.msg -match 'no vacuum valve was commanded closed; kept open: nozzles 1, 2, 3, 4, 5, 6, 7, 8' } }
 )
 Test-MutantW 'kept-function-ignores-drop' 'Get-HeadResetKeptNozzles' 'if ($dropNow) { return @() }' '$null = 0' @(
     @{ name = 'drop-names-no-nozzle'; run = { $o = Get-Case 'j_kept_fn'; ($o['plc-sim/drop'] -ceq '') -and ($o['plc-bench/drop'] -ceq '') } }

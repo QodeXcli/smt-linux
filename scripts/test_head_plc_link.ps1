@@ -1245,8 +1245,23 @@ Check (@($script:s16Kinds).Count -eq 0) '(16) S9d: the drain writes no journal r
 # which is called with the link so that the rows it queues are on it.
 $applyDefs16 = @(Get-TopFn $srv 'Apply-HeadPlcTicketRows')
 Check ($applyDefs16.Count -eq 1) ('(16) Apply-HeadPlcTicketRows is defined once, at the top level of webui-server.ps1 (found ' + $applyDefs16.Count + ')')
-$applyCalls16 = @(Get-CommandsNamed $srv 'Apply-HeadPlcTicketRows')
+# Combined review fix (g1 item 34, 2026-11-05): Invoke-Stop makes a second call, ahead of its safe_state row, behind the same guard in a try. The tick keeps exactly one call.
+$applyAll16 = @(Get-CommandsNamed $srv 'Apply-HeadPlcTicketRows')
+$applyCalls16 = @()
+$applyStop16 = @()
+foreach ($ac in $applyAll16) {
+    if ((Get-EnclosingFnName $ac) -ceq 'Update-HeadPlcLink') { $applyCalls16 += $ac }
+    if ((Get-EnclosingFnName $ac) -ceq 'Invoke-Stop') { $applyStop16 += $ac }
+}
+Check (($applyAll16.Count -eq 2) -and ($applyStop16.Count -eq 1)) ('(16) the queue is written by two calls, one in Update-HeadPlcLink and one in Invoke-Stop (found ' + $applyAll16.Count + ')')
 Check (($applyCalls16.Count -eq 1) -and ((Get-EnclosingFnName $applyCalls16[0]) -ceq 'Update-HeadPlcLink')) ('(16) the queue is written by one call, in Update-HeadPlcLink (found ' + $applyCalls16.Count + ')')
+$stopGuard16 = $false
+if ($applyStop16.Count -eq 1) {
+    $ifs = $applyStop16[0].Parent
+    while (($null -ne $ifs) -and (-not ($ifs -is [System.Management.Automation.Language.IfStatementAst]))) { $ifs = $ifs.Parent }
+    if (($null -ne $ifs) -and ([string]$ifs.Clauses[0].Item1.Extent.Text).Contains('function:Apply-HeadPlcTicketRows')) { $stopGuard16 = $true }
+}
+Check $stopGuard16 '(16) the stop''s call sits behind ${function:Apply-HeadPlcTicketRows} too'
 $applyGuard16 = $false
 if ($applyCalls16.Count -eq 1) {
     $ifp = $applyCalls16[0].Parent

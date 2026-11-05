@@ -202,6 +202,10 @@ try {
         'Set-HeadSocketNoInherit',
         # Combined review fix (g1 item 4, 2026-11-05): the newest fresh status is read by the pending-Z, R-busy and nozzle gates, each behind the ${function:} guard (in a try or its if).
         'Get-HeadPlcFreshFields',
+        # Combined review fix (r1 items 10 and 23, 2026-11-05): a new sidecar session starts from closed tickets, and the tick prunes the old ended ones, each behind the ${function:} guard in a try.
+        'Close-HeadPlcSessionTickets', 'Remove-HeadPlcOldTickets',
+        # Combined review fix (r1 item 52, 2026-11-05): the Z route reads the depth bound the CFG line is built from, inside Move-NozzleZPlc's backend test and try.
+        'Get-HeadPlcZLimitDepth',
         # Step S9 adds the site branches' calls (docs/HEAD-BACKEND.md section 3.3): the valve op builders and the submit, the all-valves
         # builder, the valve mask and the belief, and the DONE sweep in the tick. Each sits behind the backend test in a try.
         'Get-HeadPlcBelievedValveOn', 'Get-HeadPlcValveMask', 'New-HeadPlcAllValvesOp', 'New-HeadPlcValveOp', 'Submit-HeadPlcOp', 'Update-HeadPlcDone',
@@ -401,16 +405,22 @@ try {
             Check $inBackend '(7) that Write-Journal call is inside the backend test, so vendor-udp writes no row'
         }
     }
+    # Combined review fix (g1 item 34, 2026-11-05): a second caller, Invoke-Stop, writes the rows queued before the stop ahead of the stop's own safe_state row. It sits behind the
+    # same ${function:} guard in a try. The tick stays the first caller.
     $apCalls = @(Get-Commands $wRead.Tree | Where-Object { [string]$_.GetCommandName() -ceq 'Apply-HeadPlcTicketRows' })
-    Check ($apCalls.Count -eq 1) ('(7) webui-server.ps1 calls Apply-HeadPlcTicketRows once (found ' + $apCalls.Count + ')')
-    if ($apCalls.Count -eq 1) {
-        $apCaller = Get-Ancestor $apCalls[0] 'FunctionDefinitionAst'
-        $apCallerName = ''
-        if ($null -ne $apCaller) { $apCallerName = [string]$apCaller.Name }
-        Check ($apCallerName -ceq 'Update-HeadPlcLink') '(7) that call is in Update-HeadPlcLink, the tick'
-        $apGuard = Get-Ancestor $apCalls[0] 'IfStatementAst'
-        $apGuardOk = ($null -ne $apGuard) -and $apGuard.Clauses[0].Item1.Extent.Text.Contains('function:Apply-HeadPlcTicketRows')
-        Check $apGuardOk '(7) that call sits behind ${function:Apply-HeadPlcTicketRows}, so a missing function is not thrown'
+    Check ($apCalls.Count -eq 2) ('(7) webui-server.ps1 calls Apply-HeadPlcTicketRows twice, in the tick and in the stop (found ' + $apCalls.Count + ')')
+    if ($apCalls.Count -eq 2) {
+        $apNames = @()
+        $apGuardsOk = $true
+        foreach ($apc in $apCalls) {
+            $apCaller = Get-Ancestor $apc 'FunctionDefinitionAst'
+            if ($null -ne $apCaller) { $apNames += [string]$apCaller.Name } else { $apNames += '' }
+            $apGuard = Get-Ancestor $apc 'IfStatementAst'
+            if (-not (($null -ne $apGuard) -and $apGuard.Clauses[0].Item1.Extent.Text.Contains('function:Apply-HeadPlcTicketRows'))) { $apGuardsOk = $false }
+        }
+        $apSorted = @($apNames | Sort-Object)
+        Check (($apSorted.Count -eq 2) -and ($apSorted[0] -ceq 'Invoke-Stop') -and ($apSorted[1] -ceq 'Update-HeadPlcLink')) ('(7) those calls are in Update-HeadPlcLink, the tick, and Invoke-Stop (found ' + ($apNames -join ', ') + ')')
+        Check $apGuardsOk '(7) each call sits behind ${function:Apply-HeadPlcTicketRows}, so a missing function is not thrown'
     }
     $rowFnNames = @('New-HeadPlcTicketRow', 'Add-HeadPlcTicketRow')
     $rowCallCount = 0

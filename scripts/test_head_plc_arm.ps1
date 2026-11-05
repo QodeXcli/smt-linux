@@ -113,6 +113,7 @@ function New-ArmWorld([hashtable]$plcOpts = @{}, [string]$policy = 'hold') {
     foreach ($k in $plcOpts.Keys) { $o[$k] = $plcOpts[$k] }
     Install-HeadPlcSim $o
     $script:headPlcValvePolicy = $policy
+    $script:headPlcLastArmedPolicy = [long]-1
     $script:HeadPlcCfgWdogMs = 500
     $script:headPlcArmCall = $null
     $script:armRefusal = ''
@@ -147,7 +148,7 @@ function Invoke-ArmOnce($call = $null) {
         r = $r; ok = [bool]$r.ok; code = [string]$r.code; why = [string]$r.why; stopped = [bool]$r.stopped; ms = ([double][MachineSim]::Now - $t0)
         rx = @(Get-HeadPlcSimRx); session = @(Get-HeadPlcSimSession); fires = @(Get-HeadPlcSimFires)
         state = [string]$hp.state; epoch = [long]$hp.epoch; armGen = [long]$hl.armGen; stopGen = [long]$hl.stopGen; resetWin = [bool]$hl.resetWin
-        armCount = [long]$hp.armCount; bootAck = $script:headPlcBootAck; activeWdog = [long]$hp.activeWdog
+        armCount = [long]$hp.armCount; bootAck = $script:headPlcBootAck; activeWdog = [long]$hp.activeWdog; lastArmed = [long]$script:headPlcLastArmedPolicy
         headFrames = [long](Get-HeadPlcSimHeadFrames)
     }
 }
@@ -759,7 +760,10 @@ try {
     Check (($w.fires.Count -eq 1) -and ([string]$w.fires[0].src -ceq 'arm_readback') -and ($w.state -ceq 'STOP_LATCHED') -and ($w.stopGen -eq 1)) '(C5) ... the stop leg was fired once with the reason arm_readback, the PLC reads STOP_LATCHED and the server''s stop generation moved'
     $q = Get-Case 'rb_policy'
     Check ((-not $q.ok) -and ($q.code -ceq 'valve_policy_mismatch') -and (Test-WhyHas $q 'ACTIVE_VALVE_POLICY reads 1') -and ($q.fires.Count -eq 1) -and ([string]$q.fires[0].src -ceq 'arm_readback')) ('(C5) the PLC latched another valve policy than the one sent: valve_policy_mismatch, stop fired (' + $q.why + ')')
+    Check (($q.lastArmed -eq -1) -and ($w.lastArmed -eq -1)) '(C5) ... a refused readback records no last-armed policy (g1-28)'
     $d = Get-Case 'rb_drop'
+    Check ($d.lastArmed -eq 1) '(C5) policy drop: the host records the code it read back after the ARM (1), which the valve-policy status names after a DISARM (g1-28)'
+    Check ((Get-Case 'ok_button').lastArmed -eq 0) '(C5) policy hold: the host records the code 0 it read back after a good ARM (g1-28)'
     Check ($d.ok -and ((Get-Sent $d 'CFG') -eq 1) -and (@($d.rx | Where-Object { $_ -match '^CFG .* vpol=1 ' }).Count -eq 1) -and ($d.fires.Count -eq 0)) ('(C5) policy drop: the CFG line carries vpol=1, the readback agrees, no stop (' + $d.code + ')')
     $ws = Get-Case 'rb_windows'
     foreach ($k in @('1200', '200', '5000')) {
@@ -1068,6 +1072,9 @@ Test-MutantW 'cfg-failure-ignored' 'Invoke-HeadPlcArm' 'if ($null -ne $gr) {' 'i
 )
 Test-MutantW 'armed-wait-skipped' 'Invoke-HeadPlcArm' 'return (([string]$fr[''state''] -ceq ''ARMED'') -and ((Get-HeadPlcNumField $fr ''ack_seq'') -eq $asq))' 'return $true' @(
     @{ name = 'an-accepted-arm-that-arms-nothing-is-refused-as-such'; run = { $g = Get-Case 'ignored'; (-not $g.arm.ok) -and (Test-WhyHas $g.arm 'does not show ARMED') } }
+)
+Test-MutantW 'last-armed-policy-not-recorded' 'Invoke-HeadPlcArm' '$script:headPlcLastArmedPolicy = [long]$rb.read' '$null = 0' @(
+    @{ name = 'the-code-read-back-after-a-drop-arm-is-recorded'; run = { (Get-Case 'rb_drop').lastArmed -eq 1 } }
 )
 Test-MutantW 'armgen-not-recorded' 'Invoke-HeadPlcArm' '$hl.armGen = $gen' '$null = $gen' @(
     @{ name = 'the-plc-stays-armed-after-the-window'; run = { $c = Get-Case 'ok_button'; ($c.armGen -eq 3) -and ($c.after -ceq 'ARMED') } }

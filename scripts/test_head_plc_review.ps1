@@ -8,7 +8,12 @@
 # Not verified: Windows PowerShell 5.1 (the code is written to its rules). Nothing here sends to a machine address, writes to a PLC or commands motion: every socket
 # of this file is a loopback socket or none at all, and the ZMC and the boards are the stand-ins of scripts/sim/machine_sim.ps1.
 #
-# Every case below fails on the code of commit 8b3e813 (the report's) and passes on the fix. The mutants (section M) each put one fix back, in a child scope, and a
+# What was run against old code, as observed (a run on old code stops at the first call of a function that only the fix has, so it cannot show every case):
+#   - against commit 8b3e813 (the report's): 29 checks of sections (1) to (3) and the start of (4) fail, and the run then stops at section (4) on the missing
+#     Get-HeadPlcArmStopSentence; sections (4) to (7) were therefore not run as a whole against that code;
+#   - section (8) against commit 9dc8631 (the code before it), each block run alone so that a missing function ends that block only: 22 checks fail. The blocks that
+#     call Close-HeadPlcSessionTickets and Remove-HeadPlcOldTickets fail by the function being absent, and the mutants of section (8) cannot run there at all.
+# The checks that are guards (they must hold on the old code and on the fix) say so in their text. The mutants (section M) each put one fix back, in a child scope, and a
 # mutant that survives its probes fails the run.
 #
 #   (1) r1 item 1: a sidecar that dies or is lost while armed raises head_plc_link_lost at once (the REAL Invoke-HeadLinkPass and the REAL stop core).
@@ -18,6 +23,8 @@
 #   (5) r1 items 31, 40 and 41: the NOT SENT verdict, the HL1 socket's inheritance, the token hand-off.
 #   (6) g1 items 4 and 6: the pending-move gates with an aborted ticket, and the valve belief against a stale status.
 #   (7) g1 items 3, 11, 12, 23, 24 and 27: the resolver (the validated endpoint, the documents, ordinal comparisons, the strict text, the reason).
+#   (8) r1 items 10, 23 and 52, g1 items 34 and 35: the ticket table closed out when the sidecar goes, pruned, and a wait_z that ends; the host's Z bounds under the
+#       PLC; the head.plc_ticket rows (one shape, stamped when queued, written before the safe state of a stop).
 #
 # Run it as the other PowerShell tests run:
 #   pwsh -NoProfile -File scripts/test_head_plc_review.ps1
@@ -640,6 +647,285 @@ $vtOld = @{ '5' = @{ kind = 'valve'; state = 'ACKED'; mask = [long]1; value = [l
 Check (-not [bool](Get-HeadPlcBelievedValveOn $vtOld 1 @{ valve_state = '0'; ack_seq = '30' })) '(6) g1-6 guard: only the newest ACKED ticket of the nozzle is read (an older ON under a newer OFF does not come back)'
 Check (-not [bool](Get-HeadPlcBelievedValveOn $vt 2 @{ valve_state = '0'; ack_seq = '39' })) '(6) g1-6 guard: another nozzle is not affected'
 
+# ============ (8) r1 items 10, 23 and 52, g1 items 34 and 35: the ticket table, the Z bounds and the rows ============
+'(8) the ticket table is closed out when the sidecar goes, pruned, and wait_z is bounded; the host Z bounds; the head.plc_ticket rows'
+
+# A ticket as the link makes it, with the fields the consumers read. $born is the monotonic time it was made (-1: no clock).
+# The model clock starts at 100000, so a ticket 300 s old needs a later clock. The clock is moved by one assignment: Advance-Sim would run the physics for every 5 ms of it.
+function Jump-SimClock([double]$ms) { [MachineSim]::Now = [MachineSim]::Now + $ms }
+function New-SyntheticTicket([long]$id, [string]$state, [string]$kind, [int]$axis, [double]$born) {
+    $op = 'MOVE_ABS'
+    if ($kind -ceq 'valve') { $op = 'VALVE_SET' }
+    if ($kind -ceq 'cmd') { $op = 'ARM' }
+    $t = New-HeadPlcTicket $id $state '' $op
+    $t.kind = $kind
+    $t.born = $born
+    $t.seq = [long]30000
+    $t.axes = @()
+    $t.targets = @()
+    $t.spans = @()
+    if ($kind -ceq 'move') { $t.axes = @($axis); $t.targets = @([long]-1000) }
+    $t.suspectNoted = $true
+    return $t
+}
+
+# ---- r1 item 10, part 1: a ticket's birth time, and the wait_z bound (Get-HeadPlcZWaitState is pure; the server hands it the clock)
+# The model clock starts at 100000 ms and a birth time below 0 means "no clock", so it is moved well past the ages used below.
+New-World @{}
+Jump-SimClock 400000.0
+$bornNow = [double](Get-MonoMs)
+$tkNew = New-HeadPlcTicket 5 'SUBMITTED' '' 'MOVE_ABS'
+Check (($null -ne $tkNew.born) -and ([double]$tkNew.born -eq $bornNow)) '(8) r1-10: a new ticket carries the monotonic time it was made'
+$zbT = @{ '5' = (New-SyntheticTicket 5 'ACKED' 'move' 1 1000.0) }
+Check ((Get-HeadPlcZWaitState $zbT 5 120999.0).state -ceq 'wait') '(8) r1-10: an ACKED Z ticket 119999 ms old is still waited for'
+$zbOld = Get-HeadPlcZWaitState $zbT 5 121001.0
+Check (($zbOld.state -ceq 'refused') -and ($zbOld.code -ceq 'head_plc_ticket_lost') -and ([string]$zbOld.why -like 'LOST*')) ('(8) r1-10: ... and 120001 ms old ends the wait as lost (' + [string]$zbOld.state + ' ' + [string]$zbOld.code + ')')
+Check ((Get-HeadPlcZWaitState $zbT 5).state -ceq 'wait') '(8) r1-10: with no clock handed in the bound is not applied (the old call is unchanged)'
+$zbNoBorn = @{ '5' = @{ id = 5; kind = 'move'; state = 'ACKED'; axes = @(1) } }
+Check ((Get-HeadPlcZWaitState $zbNoBorn 5 900000.0).state -ceq 'wait') '(8) r1-10: a ticket with no birth time is never judged old'
+$zbDone = @{ '5' = (New-SyntheticTicket 5 'DONE' 'move' 1 1000.0) }
+Check ((Get-HeadPlcZWaitState $zbDone 5 900000.0).state -ceq 'done') '(8) r1-10: a DONE ticket is done however old it is'
+# The server's dispatcher reads the clock itself.
+$script:headLink.tickets['777'] = (New-SyntheticTicket 777 'ACKED' 'move' 2 ([double](Get-MonoMs) - 130000.0))
+$script:headPlcZTicket['3'] = [long]777
+$zwOld = Get-NozzleZWaitState 3
+Check (($zwOld.state -ceq 'refused') -and ($zwOld.code -ceq 'head_plc_ticket_lost')) ('(8) r1-10: Get-NozzleZWaitState hands the clock over: a Z ticket open for 130 s ends the run wait as lost (' + [string]$zwOld.state + ' ' + [string]$zwOld.code + ')')
+$script:headLink.tickets['777'].born = [double](Get-MonoMs) - 1000.0
+Check ((Get-NozzleZWaitState 3).state -ceq 'wait') '(8) r1-10: ... and one that is 1 s old is waited for'
+$script:headLink.tickets.Remove('777')
+$script:headPlcZTicket = @{}
+
+# ---- r1 item 10, part 2: the sidecar is gone with tickets open. The REAL Invoke-HeadLinkPass tears the sidecar down; the machine is disarmed, so no safe state is entered.
+function New-OpenTicketsWorld {
+    New-World @{}
+    Set-HeadPlcSimCount 1 -1000; Set-HeadPlcSimCount 2 -1000; Set-HeadPlcSimCount 3 -1000
+    Invoke-SimTicks 4
+    $mv = { param($ax) @{ op = 'MOVE_ABS'; axes = @($ax); targets = @(-3000); speeds = @(1000); accels = @(20000); deltas = @(2000) } }
+    $a = Submit-HeadPlcOp (& $mv 1)
+    Invoke-SimTicks 6
+    Set-HeadPlcSimSilent $true
+    $b = Submit-HeadPlcOp (& $mv 2)
+    $c = Submit-HeadPlcOp (& $mv 3)
+    [void](Set-HeadPlcTicketState ($script:headLink.tickets[[string]$c.ticket]) 'QUEUED' '')
+    $v = Submit-HeadPlcOp (New-HeadPlcValveOp 1 $true)
+    $ctl = (New-SyntheticTicket 900 'DONE' 'move' 4 ([double](Get-MonoMs)))
+    $script:headLink.tickets['900'] = $ctl
+    $script:headPlcZTicket = @{ '3' = [long]$b.ticket }
+    return @{ a = [long]$a.ticket; b = [long]$b.ticket; c = [long]$c.ticket; v = [long]$v.ticket }
+}
+function Get-TkState([long]$id) { $t = $script:headLink.tickets[[string]$id]; if ($null -eq $t) { return 'absent' }; return [string]$t.state }
+function Invoke-SidecarKill {
+    $proc = New-StubProc
+    $proc.HasExited = $true
+    $script:headLink.proc = $proc
+    Invoke-HeadLinkPass
+}
+
+$ow = New-OpenTicketsWorld
+$pre = @{ a = (Get-TkState $ow.a); b = (Get-TkState $ow.b); c = (Get-TkState $ow.c); v = (Get-TkState $ow.v) }
+Check (($pre.a -ceq 'ACKED') -and ($pre.b -ceq 'SUBMITTED') -and ($pre.c -ceq 'QUEUED') -and ($pre.v -ceq 'SUBMITTED')) ('(8) r1-10 premise: tickets in ACKED, SUBMITTED, QUEUED and SUBMITTED (a valve) are open (' + ($pre.a, $pre.b, $pre.c, $pre.v -join ' ') + ')')
+Check ((Test-GantryPendingZ) -and ((Get-NozzleZWaitState 3).state -ceq 'wait')) '(8) r1-10 premise: the token gate sees a Z move pending, and the run wait for nozzle 3 waits'
+Invoke-SimTicks 2
+$script:headLink.journal.Clear()
+$simJ0 = $script:simJournal.Count
+Invoke-SidecarKill
+$post = @{ a = (Get-TkState $ow.a); b = (Get-TkState $ow.b); c = (Get-TkState $ow.c); v = (Get-TkState $ow.v); ctl = (Get-TkState 900) }
+Check (($post.a -ceq 'LOST') -and ($post.b -ceq 'LOST') -and ($post.c -ceq 'LOST') -and ($post.v -ceq 'LOST')) ('(8) r1-10: the sidecar is gone: the ACKED, the SUBMITTED, the QUEUED and the valve ticket all end LOST (' + ($post.a, $post.b, $post.c, $post.v -join ' ') + ')')
+$wBy = ($script:headLink.tickets[[string]$ow.b]).why
+Check (([string]$wBy -ceq 'sidecar_gone') -and ([string]($script:headLink.tickets[[string]$ow.a]).outcome -ceq 'lost: unknown')) '(8) r1-10: ... why sidecar_gone, outcome unknown'
+Check ($post.ctl -ceq 'DONE') '(8) r1-10: a ticket that had already ended is left as it was'
+Check ((-not (Test-GantryPendingZ)) -and ($null -eq (Get-NozzleWorkGate 2) -or ([string](Get-NozzleWorkGate 2).code -cne 'nozzle_moving'))) '(8) r1-10: the gantry-token gate and the nozzle work gate are open again (the dead tickets no longer hold them)'
+$zwGone = Get-NozzleZWaitState 3
+Check (($zwGone.state -ceq 'refused') -and ($zwGone.code -ceq 'head_plc_ticket_lost')) ('(8) r1-10: the run wait for nozzle 3 ends refused as lost, not waiting for ever (' + [string]$zwGone.state + ' ' + [string]$zwGone.code + ')')
+Check ($script:headLink.journal.Count -eq 4) ('(8) r1-10: four head.plc_ticket rows are queued, one per closed ticket (' + $script:headLink.journal.Count + ')')
+Check ((Test-HeadPlcAxisSuspect 1) -and (Test-HeadPlcAxisSuspect 2) -and (Test-HeadPlcAxisSuspect 3) -and (-not (Test-HeadPlcAxisSuspect 4))) '(8) r1-10: the Z axes of the lost moves (axes 1, 2, 3) are marked suspect, and the axis of the finished ticket (4) is not'
+Apply-HeadPlcTicketRows
+$lostRows = @($script:simJournal | Where-Object { ($_.kind -ceq 'head.plc_ticket') -and ([string]$_.data.state -ceq 'LOST') -and ([string]$_.data.why -ceq 'sidecar_gone') })
+Check ($lostRows.Count -eq 4) ('(8) r1-10: the tick writes the four LOST rows with why sidecar_gone (' + $lostRows.Count + ')')
+Check ((Close-HeadPlcSessionTickets $script:headLink) -eq 0) '(8) r1-10: closing the session twice closes nothing the second time'
+
+# ... a start that follows no stop of its own: the REAL Start-HeadLinkSidecar closes what is open before it tries a new sidecar. Its process start and its config read are stubs.
+function Invoke-StartOverOpenTickets {
+    $ow2 = New-OpenTicketsWorld
+    $script:headLink.sock = $null
+    & {
+        function Stop-HeadLinkSidecar([int]$waitMs) { return 'stub' }
+        function Read-HeadLinkConfig($f) { return @{ ok = $true } }
+        function Start-HeadLinkProcess($d, $c) { return @{ ok = $false; why = 'stub: no process is started in this test' } }
+        Start-HeadLinkSidecar $false
+    }
+    return @{ b = (Get-TkState $ow2.b); a = (Get-TkState $ow2.a) }
+}
+$so = Invoke-StartOverOpenTickets
+Check (($so.b -ceq 'LOST') -and ($so.a -ceq 'LOST')) ('(8) r1-10: Start-HeadLinkSidecar closes the previous session''s open tickets before it starts a new sidecar (' + $so.a + ' ' + $so.b + ')')
+
+# ---- r1 item 23: the table is pruned
+function New-PruneWorld([int]$n, [bool]$withOpen = $true) {
+    New-World @{}
+    Jump-SimClock 400000.0
+    $hl = $script:headLink
+    $now = [double](Get-MonoMs)
+    $old = $now - 300000.0
+    $states = @('DONE', 'REFUSED', 'EXPIRED', 'DROPPED', 'LOST')
+    for ($i = 1; $i -le $n; $i++) {
+        $ax = $i % 8
+        if ($ax -eq 6) { $ax = 7 }
+        $hl.tickets[[string]$i] = (New-SyntheticTicket ([long]$i) ([string]$states[$i % 5]) 'move' $ax $old)
+    }
+    $mid = [int]($n / 2)
+    if ($withOpen) {
+        $hl.tickets['7'] = (New-SyntheticTicket 7 'ACKED' 'move' 2 $old)
+        $hl.tickets['50'] = (New-SyntheticTicket 50 'ACKED' 'move' 6 $old)
+        $hl.tickets['50'].spans = @(@{ axis = 6; from = [long]-1000; to = [long]-3000 })
+        $hl.tickets['100'] = (New-SyntheticTicket 100 'DONE' 'move' 6 $old)
+        $hl.tickets['11'] = (New-SyntheticTicket 11 'LOST' 'move' 0 $old)
+        $hl.tickets['11'].suspectNoted = $false
+        $hl.tickets['13'] = (New-SyntheticTicket 13 'DONE' 'move' 5 $old)
+        $hl.tickets['15'] = (New-SyntheticTicket 15 'DONE' 'valve' 0 $old)
+        $hl.tickets['17'] = (New-SyntheticTicket 17 'DONE' 'cmd' 0 $old)
+        $hl.tickets[[string]$mid] = (New-SyntheticTicket ([long]$mid) 'DONE' 'move' 1 ($now - 1000.0))
+        $hl.tickets[[string]($mid + 1)] = (New-SyntheticTicket ([long]($mid + 1)) 'DONE' 'move' 1 -1.0)
+    }
+    $hl.nextId = [long]$n
+    $script:headPlcZTicket = @{ '6' = [long]13 }
+    return @{ now = $now; mid = $mid; n = $n }
+}
+function Get-PruneFacts([int]$n) {
+    $pw = New-PruneWorld $n
+    $hl = $script:headLink
+    $before = @{ count = [int]$hl.tickets.Count; s15 = (Get-HeadPlcTicketState 15); span6 = (Get-HeadPlcAbortSpan $hl.tickets 6) }
+    $removed = Remove-HeadPlcOldTickets $hl $pw.now @($script:headPlcZTicket.Values)
+    $after = @{ count = [int]$hl.tickets.Count; s15 = (Get-HeadPlcTicketState 15); span6 = (Get-HeadPlcAbortSpan $hl.tickets 6) }
+    return @{ pw = $pw; before = $before; after = $after; removed = $removed; has = { param($i) $script:headLink.tickets.ContainsKey([string]$i) } }
+}
+$pf = Get-PruneFacts 5000
+$hasP = $pf.has
+Check (($pf.before.count -eq 5000) -and ($pf.removed -gt 4000) -and ($pf.after.count -lt 300) -and (($pf.before.count - $pf.after.count) -eq $pf.removed)) ('(8) r1-23: 5000 tickets are pruned to ' + $pf.after.count + ' (' + $pf.removed + ' removed)')
+Check ((& $hasP 7) -and (& $hasP 50) -and (& $hasP 11)) '(8) r1-23: an open ticket (ACKED), and a LOST move whose suspect mark is not noted yet, are never pruned'
+Check ((& $hasP 13) -and (& $hasP $pf.pw.mid)) '(8) r1-23: the Z ticket that wait_z names, and a ticket younger than the window, are kept'
+Check (& $hasP ($pf.pw.mid + 1)) '(8) r1-23: a ticket with no birth time is kept'
+Check ((& $hasP 100) -and (& $hasP 5000) -and (& $hasP 4801) -and (-not (& $hasP 4800))) '(8) r1-23: the newest move ticket of an axis, and the newest 200 ids, are kept; older ones are not'
+Check ((-not (& $hasP 1)) -and (-not (& $hasP 2)) -and (-not (& $hasP 15)) -and (-not (& $hasP 17)) -and (-not (& $hasP 3000))) '(8) r1-23: old ended tickets (including a valve and a command ticket) are removed'
+Check (($pf.before.s15 -ceq 'DONE') -and ($pf.after.s15 -ceq 'REFUSED') -and (Test-HeadPlcTicketReached 15 'DONE')) '(8) r1-23: a pruned id resolves as an unknown one does: REFUSED, and a wait on it ends'
+Check (($null -eq $pf.before.span6) -and ($null -eq $pf.after.span6)) '(8) r1-23: the abort span of an axis is the same after the prune (the newer DONE move still hides the older ACKED span)'
+$script:headPlcZTicket = @{ '6' = [long]13 }
+Check ((Get-NozzleZWaitState 6).state -ceq 'done') '(8) r1-23: the run wait for the nozzle whose ticket was kept still reads it (done)'
+$pfSmall = New-PruneWorld 500 $false
+Check (((Remove-HeadPlcOldTickets $script:headLink $pfSmall.now @()) -eq 0) -and ($script:headLink.tickets.Count -eq 500)) '(8) r1-23: a table under the size is not touched'
+$pfYoung = New-PruneWorld 700 $false
+Check (((Remove-HeadPlcOldTickets $script:headLink ($pfYoung.now - 299000.0) @()) -eq 0) -and ($script:headLink.tickets.Count -eq 700)) '(8) r1-23: tickets younger than the window are not touched, however many there are'
+# The tick prunes (the REAL Update-HeadPlcLink), after it has flushed the rows.
+$pfTick = New-PruneWorld 700 $false
+$tickBefore = $script:headLink.tickets.Count
+Update-HeadPlcLink
+Check (($tickBefore -eq 700) -and ($script:headLink.tickets.Count -lt 300)) ('(8) r1-23: the tick prunes the table (' + $tickBefore + ' to ' + $script:headLink.tickets.Count + ')')
+Check ($script:headLink.tickets.ContainsKey('13')) '(8) r1-23: ... and the tick keeps the Z ticket that wait_z names (ticket 13 here, an old ended ticket)'
+$script:headPlcZTicket = @{}
+
+# ---- r1 item 52: the host's two Z bounds under the PLC
+New-World @{}
+$zfk = @{ cv = '3'; z = '-4000:-300:0:0:0:0:0:0' }
+$zOver = New-HeadPlcZMoveOp 1 500 4000 100 100 $zfk @{} 1000 20000 2.0 42
+Check ((-not $zOver.ok) -and ($zOver.code -ceq 'z_travel_limit') -and ([string]$zOver.why -like '*Z limit*max 42 mm*')) ('(8) r1-52: a known Z that would go to 45 mm with a 42 mm limit is refused, z_travel_limit (' + [string]$zOver.code + ')')
+Check ((New-HeadPlcZMoveOp 1 200 4000 100 100 $zfk @{} 1000 20000 2.0 42).ok) '(8) r1-52: ... exactly the limit (4200 steps) is accepted'
+Check ((New-HeadPlcZMoveOp 1 500 4000 100 100 $zfk @{} 1000 20000 2.0 50).ok) '(8) r1-52: ... a looser limit accepts the same move'
+Check ((New-HeadPlcZMoveOp 1 500 4000 100 100 $zfk @{} 1000 20000 2.0).ok) '(8) r1-52: ... with no limit handed in (the old call) nothing is checked, as before'
+$zTop = New-HeadPlcZMoveOp 2 -500 300 100 100 @{ cv = '3'; z = '0:-300:0:0:0:0:0:0' } @{} 1000 20000 2.0 42
+Check ((-not $zTop.ok) -and ($zTop.code -ceq 'z_travel_limit') -and ([string]$zTop.why -like '*above Z home*')) ('(8) r1-52: a known Z moved up past the top is refused, z_travel_limit (' + [string]$zTop.code + ')')
+Check ((New-HeadPlcZMoveOp 2 -300 300 100 100 @{ cv = '3'; z = '0:-300:0:0:0:0:0:0' } @{} 1000 20000 2.0 42).ok) '(8) r1-52: ... exactly to the top is accepted'
+$zUnk = New-HeadPlcZMoveOp 3 -100 0 100 100 @{ cv = '0'; z = '0:0:0:0:0:0:0:0' } @{} 1000 20000 2.0 42
+Check ($zUnk.ok -and ($zUnk.op -ceq 'MOVE_REL') -and (-not $zUnk.known)) '(8) r1-52: an unknown Z is untouched by the bounds (only the capped raise, as before)'
+
+# The route: nothing is recorded or submitted on a refusal. The Z-down token gate (S10b) is not what is tested here, so the test stands in for it.
+function Invoke-ZRouteCase([int]$steps, [long]$startSteps) {
+    New-InitWorld @{}
+    # The Reset route releases the stop halt when its sequence ends; the init world leaves it set, and the route would refuse stop_halted.
+    $script:stopSync.halt = $false
+    $script:feederSync.halt = $false
+    Invoke-SimTicks 6
+    Update-HeadPlcLink
+    $script:machineState.z_heights['z_2'] = [long]$startSteps
+    $reqs0 = @(Get-HeadPlcSimReqs).Count
+    $tk0 = [int]$script:headLink.tickets.Count
+    $zl0 = [long]$script:machineState.z_heights['z_2']
+    $res = ''
+    & {
+        function Get-NozzleZDownTokenRefusal([int]$noz) { return $null }
+        $script:zRouteRes = [string](Move-NozzleZPlc 2 $steps)
+    }
+    $res = [string]$script:zRouteRes
+    return @{ res = $res; code = [string]$script:headPlcLastCode; reqs = (@(Get-HeadPlcSimReqs).Count - $reqs0); tickets = ([int]$script:headLink.tickets.Count - $tk0); zl = [long]$script:machineState.z_heights['z_2']; zl0 = $zl0 }
+}
+$zrDeep = Invoke-ZRouteCase 500 4000
+Check (($zrDeep.res -like '*Z limit*') -and ($zrDeep.code -ceq 'z_travel_limit') -and ($zrDeep.reqs -eq 0) -and ($zrDeep.tickets -eq 0) -and ($zrDeep.zl -eq $zrDeep.zl0)) ('(8) r1-52: the route refuses a move to 45 mm (limit 42 mm): z_travel_limit, nothing submitted, no ticket, the height unchanged (' + $zrDeep.code + ', reqs ' + $zrDeep.reqs + ', tickets ' + $zrDeep.tickets + ')')
+$zrTop = Invoke-ZRouteCase -500 0
+Check (($zrTop.res -like '*above Z home*') -and ($zrTop.code -ceq 'z_travel_limit') -and ($zrTop.reqs -eq 0) -and ($zrTop.tickets -eq 0) -and ($zrTop.zl -eq $zrTop.zl0)) ('(8) r1-52: the route refuses an up move from the top: z_travel_limit, nothing submitted, no ticket (' + $zrTop.code + ', reqs ' + $zrTop.reqs + ', tickets ' + $zrTop.tickets + ')')
+$zrOk = Invoke-ZRouteCase 400 0
+Check (($zrOk.res -ceq '') -and ($zrOk.tickets -eq 1) -and ($zrOk.reqs -ge 1)) ('(8) r1-52: a move inside the bounds is submitted as before (res "' + $zrOk.res + '", tickets ' + $zrOk.tickets + ')')
+
+# ---- g1 items 34 and 35: the rows
+New-World @{}
+$script:headLink.journal.Clear()
+$script:simJournal.Clear()
+$rowT = New-SyntheticTicket 31 'DONE' 'move' 1 ([double](Get-MonoMs))
+[void](Add-HeadPlcTicketRow $script:headLink 31 $rowT 'DONE' '')
+$rowR = New-SyntheticTicket 32 'REFUSED' 'move' 1 ([double](Get-MonoMs))
+[void](Set-HeadPlcTicketState $rowR 'REFUSED' 'limit')
+[void](Add-HeadPlcTicketRow $script:headLink 32 $rowR 'REFUSED' 'limit')
+$rowE = New-SyntheticTicket 33 'EXPIRED' 'move' 1 ([double](Get-MonoMs))
+[void](Add-HeadPlcTicketRow $script:headLink 33 $rowE 'EXPIRED' '')
+$rowL = New-SyntheticTicket 34 'LOST' 'move' 1 ([double](Get-MonoMs))
+$rowL.outcome = 'lost: consumed'
+[void](Add-HeadPlcTicketRow $script:headLink 34 $rowL 'LOST' 'restart')
+$rowA = New-SyntheticTicket 35 'DONE' 'cmd' 0 ([double](Get-MonoMs))
+[void](Add-HeadPlcTicketRow $script:headLink 35 $rowA 'DONE' 'acked')
+$rowV = New-SyntheticTicket 36 'DONE' 'verb' 0 ([double](Get-MonoMs))
+$rowV.detail = @{ outcome = 'cleared'; ack = 'OK' }
+[void](Add-HeadPlcTicketRow $script:headLink 36 $rowV 'DONE' 'verb')
+Apply-HeadPlcTicketRows
+# A restart LOST row (the restart plan's), written by the REAL Apply-HeadPlcRestartLoss.
+$rsT = New-SyntheticTicket 40 'ACKED' 'move' 2 ([double](Get-MonoMs))
+$rsT.seq = [long]9
+$script:headLink.tickets['40'] = $rsT
+$script:headLink.restart = @{ fields = @{ lost = '9'; lost_outcome = 'consumed'; ack = 'ACCEPTED' }; atMs = 0.0; handled = $false }
+Apply-HeadPlcRestartLoss
+$tkRows = @($script:simJournal | Where-Object { [string]$_.kind -ceq 'head.plc_ticket' })
+Check ($tkRows.Count -eq 7) ('(8) g1-35: seven rows were written, one per ticket above and the restart LOST row (' + $tkRows.Count + ')')
+$shapeBad = @()
+foreach ($r in $tkRows) {
+    foreach ($k in @('ticket', 'op', 'seq', 'state', 'why', 'outcome')) { if (-not $r.data.ContainsKey($k)) { $shapeBad += ('ticket ' + [string]$r.data.ticket + ' lacks ' + $k) } }
+}
+Check ($shapeBad.Count -eq 0) ('(8) g1-35: every head.plc_ticket row carries ticket, op, seq, state, why and outcome' + $(if ($shapeBad.Count -gt 0) { ' (' + ($shapeBad -join '; ') + ')' } else { '' }))
+$rsRow = @($tkRows | Where-Object { [string]$_.data.why -ceq 'sidecar_restart' })
+Check (($rsRow.Count -eq 1) -and ([string]$rsRow[0].data.op -ceq 'MOVE_ABS') -and ([string]$rsRow[0].data.kind -ceq 'move') -and ([long]$rsRow[0].data.lost -eq 9)) '(8) g1-35: the restart LOST row carries op (and still kind, lost and restart)'
+$stampBad = @()
+foreach ($r in $tkRows) {
+    $qa = [string]$r.data.queued_at
+    if (-not [regex]::IsMatch($qa, '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$')) { $stampBad += ('ticket ' + [string]$r.data.ticket + ' queued_at "' + $qa + '"') }
+    if (-not ($r.data.ContainsKey('queued_mono_ms') -and ([double]$r.data.queued_mono_ms -ge 0))) { $stampBad += ('ticket ' + [string]$r.data.ticket + ' has no queued_mono_ms') }
+}
+Check ($stampBad.Count -eq 0) ('(8) g1-34: every row is stamped with the time it was queued (queued_at, queued_mono_ms)' + $(if ($stampBad.Count -gt 0) { ' (' + ($stampBad -join '; ') + ')' } else { '' }))
+
+# A DONE seen inside the wait that serves a stop is written before the stop's safe_state row (the REAL Invoke-Stop).
+function Invoke-StopOrderCase {
+    New-World @{}
+    $script:machineState.armed = $true
+    $script:machineState.gantry_enabled = $true
+    Invoke-SimTicks 3
+    Update-HeadPlcLink
+    $script:headLink.journal.Clear()
+    $script:simJournal.Clear()
+    $rowS = New-SyntheticTicket 61 'DONE' 'move' 1 ([double](Get-MonoMs))
+    [void](Add-HeadPlcTicketRow $script:headLink 61 $rowS 'DONE' '')
+    Invoke-Stop 'a stop with a ticket row queued' 'other'
+    $order = @($script:simJournal | ForEach-Object { [string]$_.kind })
+    return @{ iTk = [array]::IndexOf($order, 'head.plc_ticket'); iSs = [array]::IndexOf($order, 'safe_state'); left = [int]$script:headLink.journal.Count }
+}
+$so2 = Invoke-StopOrderCase
+Check (($so2.iTk -ge 0) -and ($so2.iSs -ge 0) -and ($so2.iTk -lt $so2.iSs)) ('(8) g1-34: the stop writes the queued head.plc_ticket row before its safe_state row (positions ' + $so2.iTk + ' and ' + $so2.iSs + ')')
+Check ($so2.left -eq 0) '(8) g1-34: ... and the tick finds nothing left to write for it'
+$script:headPlcZTicket = @{}
+
 # ============ (7) g1 items 3, 11, 12, 23, 24 and 27: the resolver ============
 '(7) the resolver: the validated endpoint, the documents, ordinal comparisons, the strict text, the reason'
 $sh = [string][char]0xAD      # a soft hyphen: invisible, and equal to nothing under an ordinal comparison, but "equal" under a culture one
@@ -911,6 +1197,85 @@ Test-MutantW 'work-gate-passes-no-status' 'Get-NozzleWorkGate' 'Test-HeadPlcAxis
 )
 Test-MutantW 'acked-on-valve-overruled-by-a-stale-status' 'Get-HeadPlcBelievedValveOn' 'if (-not (Test-HeadPlcSeqReached ([long]$acked.seq) $ackSeq)) { return $true }' '$null = 0' @(
     @{ name = 'an-acked-on-valve-is-on-until-its-seq-is-consumed'; run = { $vt = @{ '5' = @{ kind = 'valve'; state = 'ACKED'; mask = [long]1; value = [long]1; seq = [long]40; axes = @() } }; [bool](Get-HeadPlcBelievedValveOn $vt 1 @{ valve_state = '0'; ack_seq = '39' }) } }
+)
+# ---- (8) the ticket table, the Z bounds and the rows
+Test-MutantW 'sidecar-stop-closes-nothing' 'Stop-HeadLinkSidecar' 'try { [void](Close-HeadPlcSessionTickets $hl) } catch { }' '$null = 0' @(
+    @{ name = 'a-dead-sidecar-ends-its-open-tickets'; run = { $o = New-OpenTicketsWorld; Invoke-SidecarKill; ((Get-TkState $o.a) -ceq 'LOST') -and ((Get-TkState $o.b) -ceq 'LOST') -and ((Get-TkState $o.c) -ceq 'LOST') } },
+    @{ name = 'the-gates-open-again'; run = { $o = New-OpenTicketsWorld; Invoke-SidecarKill; (-not (Test-GantryPendingZ)) } }
+)
+Test-MutantW 'close-ends-nothing' 'Close-HeadPlcSessionTickets' 'if (-not (Set-HeadPlcTicketState $t ''LOST'' ''sidecar_gone'')) { continue }' 'continue' @(
+    @{ name = 'every-open-ticket-ends-lost'; run = { $o = New-OpenTicketsWorld; Invoke-SidecarKill; ((Get-TkState $o.a) -ceq 'LOST') -and ((Get-TkState $o.b) -ceq 'LOST') -and ((Get-TkState $o.c) -ceq 'LOST') -and ((Get-TkState $o.v) -ceq 'LOST') } }
+)
+Test-MutantW 'close-skips-the-unsent-states' 'Close-HeadPlcSessionTickets' '@(''SUBMITTED'', ''QUEUED'', ''WRITING'', ''ACKED'') -cnotcontains' '@(''ACKED'') -cnotcontains' @(
+    @{ name = 'a-submitted-and-a-queued-ticket-end-lost'; run = { $o = New-OpenTicketsWorld; Invoke-SidecarKill; ((Get-TkState $o.b) -ceq 'LOST') -and ((Get-TkState $o.c) -ceq 'LOST') } }
+)
+Test-MutantW 'close-queues-no-row' 'Close-HeadPlcSessionTickets' '[void](Add-HeadPlcTicketRow $hl ([long]$key) $t ''LOST'' ''sidecar_gone'')' '$null = 0' @(
+    @{ name = 'each-closed-ticket-has-a-row'; run = { $o = New-OpenTicketsWorld; Invoke-SimTicks 2; $script:headLink.journal.Clear(); Invoke-SidecarKill; ($script:headLink.journal.Count -eq 4) } }
+)
+Test-MutantW 'close-marks-no-axis-suspect' 'Close-HeadPlcSessionTickets' '[void](Add-HeadPlcSuspect $zax ''lost_command'' (''ticket '' + [string]$key + '', the sidecar was gone''))' '$null = 0' @(
+    @{ name = 'the-axes-of-the-lost-moves-are-suspect'; run = { $o = New-OpenTicketsWorld; Invoke-SidecarKill; (Test-HeadPlcAxisSuspect 1) -and (Test-HeadPlcAxisSuspect 2) -and (Test-HeadPlcAxisSuspect 3) } }
+)
+Test-MutantW 'start-closes-nothing' 'Start-HeadLinkSidecar' 'if ($null -ne ${function:Close-HeadPlcSessionTickets}) { try { [void](Close-HeadPlcSessionTickets $hl) } catch { } }' '$null = 0' @(
+    @{ name = 'a-start-closes-the-previous-session'; run = { $so = Invoke-StartOverOpenTickets; ($so.a -ceq 'LOST') -and ($so.b -ceq 'LOST') } }
+)
+Test-MutantW 'new-ticket-has-no-birth-time' 'New-HeadPlcTicket' 'journaled = $false; born = $born }' 'journaled = $false }' @(
+    @{ name = 'a-new-ticket-carries-its-birth-time'; run = { $t = New-HeadPlcTicket 5 'SUBMITTED' ''; ($null -ne $t.born) -and ([double]$t.born -eq [double](Get-MonoMs)) } }
+)
+Test-MutantW 'wait-z-is-unbounded' 'Get-HeadPlcZWaitState' 'if (($born -ge 0) -and (($nowMs - $born) -gt [double]$script:HeadPlcZWaitMaxMs)) {' 'if ($false) {' @(
+    @{ name = 'an-old-open-z-ticket-ends-the-wait'; run = { $z = @{ '5' = (New-SyntheticTicket 5 'ACKED' 'move' 1 1000.0) }; (Get-HeadPlcZWaitState $z 5 121001.0).state -ceq 'refused' } }
+)
+Test-MutantW 'wait-z-gets-no-clock' 'Get-NozzleZWaitState' 'Get-HeadPlcZWaitState $zt $zid ([double](Get-MonoMs))' 'Get-HeadPlcZWaitState $zt $zid' @(
+    @{ name = 'the-run-wait-ends-for-a-130-s-old-ticket'; run = { New-World @{}; Jump-SimClock 400000.0; $script:headLink.tickets['777'] = (New-SyntheticTicket 777 'ACKED' 'move' 2 ([double](Get-MonoMs) - 130000.0)); $script:headPlcZTicket = @{ '3' = [long]777 }; $w = Get-NozzleZWaitState 3; $script:headPlcZTicket = @{}; ($w.state -ceq 'refused') -and ($w.code -ceq 'head_plc_ticket_lost') } }
+)
+Test-MutantW 'prune-forgets-the-newest-per-axis' 'Remove-HeadPlcOldTickets' 'foreach ($v in @($newestOnAxis.Values)) { $protect[[string][long]$v] = $true }' '$null = 0' @(
+    @{ name = 'the-newest-move-of-an-axis-and-its-abort-span-stay'; run = { $f = Get-PruneFacts 1200; $script:headLink.tickets.ContainsKey('100') -and ($null -eq $f.after.span6) } }
+)
+Test-MutantW 'prune-forgets-the-named-z-tickets' 'Remove-HeadPlcOldTickets' 'if ($null -ne $keepIds) { foreach ($k in @($keepIds)) { $protect[[string][long]$k] = $true } }' '$null = 0' @(
+    @{ name = 'the-ticket-wait_z-names-stays'; run = { $f = Get-PruneFacts 1200; $script:headLink.tickets.ContainsKey('13') } }
+)
+Test-MutantW 'prune-ignores-the-age' 'Remove-HeadPlcOldTickets' 'if (($nowMs - $born) -lt [double]$script:HeadPlcTicketKeepMs) { continue }' '$null = 0' @(
+    @{ name = 'a-young-ended-ticket-stays'; run = { $f = Get-PruneFacts 1200; $script:headLink.tickets.ContainsKey([string]$f.pw.mid) } }
+)
+Test-MutantW 'prune-removes-open-tickets' 'Remove-HeadPlcOldTickets' 'if (@(''DONE'', ''REFUSED'', ''EXPIRED'', ''LOST'', ''DROPPED'') -cnotcontains [string]$t.state) { continue }' '$null = 0' @(
+    @{ name = 'an-open-ticket-stays'; run = { $f = Get-PruneFacts 1200; $script:headLink.tickets.ContainsKey('7') -and $script:headLink.tickets.ContainsKey('50') } }
+)
+Test-MutantW 'prune-removes-unnoted-lost-moves' 'Remove-HeadPlcOldTickets' 'if (([string]$t.kind -ceq ''move'') -and ([string]$t.state -ceq ''LOST'') -and (-not [bool]$t.suspectNoted)) { continue }' '$null = 0' @(
+    @{ name = 'a-lost-move-not-yet-marked-suspect-stays'; run = { $f = Get-PruneFacts 1200; $script:headLink.tickets.ContainsKey('11') } }
+)
+Test-MutantW 'prune-ignores-the-newest-ids' 'Remove-HeadPlcOldTickets' 'if ($id -gt ($maxId - [long]$script:HeadPlcTicketKeepNewest)) { continue }' '$null = 0' @(
+    @{ name = 'the-newest-ids-stay'; run = { $f = Get-PruneFacts 1200; $script:headLink.tickets.ContainsKey('1200') -and $script:headLink.tickets.ContainsKey('1001') } }
+)
+Test-MutantW 'prune-reads-a-missing-birth-time-as-zero' 'Remove-HeadPlcOldTickets' 'if ($null -eq $bornRaw) { continue }' 'if ($null -eq $bornRaw) { $bornRaw = 0.0 }' @(
+    @{ name = 'a-ticket-with-no-birth-time-stays'; run = { $pw = New-PruneWorld 1200; $script:headLink.tickets['20'].Remove('born'); [void](Remove-HeadPlcOldTickets $script:headLink $pw.now @()); $script:headLink.tickets.ContainsKey('20') } }
+)
+Test-MutantW 'prune-runs-on-small-tables' 'Remove-HeadPlcOldTickets' 'if ([int]$tickets.Count -le [int]$script:HeadPlcTicketPruneAbove) { return 0 }' '$null = 0' @(
+    @{ name = 'a-small-table-is-not-touched'; run = { $pw = New-PruneWorld 500 $false; [void](Remove-HeadPlcOldTickets $script:headLink $pw.now @()); ($script:headLink.tickets.Count -eq 500) } }
+)
+Test-MutantW 'the-tick-never-prunes' 'Update-HeadPlcLink' '[void](Remove-HeadPlcOldTickets $script:headLink ([double](Get-MonoMs)) $keepZ)' '$null = 0' @(
+    @{ name = 'the-tick-prunes-a-big-table'; run = { [void](New-PruneWorld 700 $false); Update-HeadPlcLink; ($script:headLink.tickets.Count -lt 300) } }
+)
+Test-MutantW 'the-tick-names-no-z-ticket' 'Update-HeadPlcLink' 'if ($null -ne $script:headPlcZTicket) { $keepZ = @($script:headPlcZTicket.Values) }' '$null = 0' @(
+    @{ name = 'the-tick-keeps-the-z-ticket'; run = { [void](New-PruneWorld 700 $false); Update-HeadPlcLink; $script:headLink.tickets.ContainsKey('13') } }
+)
+Test-MutantW 'z-depth-is-not-checked' 'New-HeadPlcZMoveOp' 'if ($targetHost -gt $maxSteps) {' 'if ($false) {' @(
+    @{ name = 'a-move-past-the-depth-limit-is-refused'; run = { $r = New-HeadPlcZMoveOp 1 500 4000 100 100 $zfk @{} 1000 20000 2.0 42; (-not $r.ok) -and ($r.code -ceq 'z_travel_limit') } },
+    @{ name = 'the-route-refuses-it-and-records-nothing'; run = { $z = Invoke-ZRouteCase 500 4000; ($z.code -ceq 'z_travel_limit') -and ($z.tickets -eq 0) -and ($z.reqs -eq 0) } }
+)
+Test-MutantW 'z-top-is-not-checked' 'New-HeadPlcZMoveOp' 'if ($targetHost -lt 0) {' 'if ($false) {' @(
+    @{ name = 'a-move-above-the-top-is-refused'; run = { $r = New-HeadPlcZMoveOp 2 -500 300 100 100 @{ cv = '3'; z = '0:-300:0:0:0:0:0:0' } @{} 1000 20000 2.0 42; (-not $r.ok) -and ($r.code -ceq 'z_travel_limit') } },
+    @{ name = 'the-route-refuses-it-and-records-nothing'; run = { $z = Invoke-ZRouteCase -500 0; ($z.code -ceq 'z_travel_limit') -and ($z.tickets -eq 0) -and ($z.reqs -eq 0) } }
+)
+Test-MutantW 'z-route-hands-over-no-bound' 'Move-NozzleZPlc' '$zSpeed $zAccel $unk $maxDown' '$zSpeed $zAccel $unk' @(
+    @{ name = 'the-route-refuses-a-move-past-the-limit'; run = { $z = Invoke-ZRouteCase 500 4000; ($z.code -ceq 'z_travel_limit') -and ($z.tickets -eq 0) } }
+)
+Test-MutantW 'ticket-rows-are-not-stamped' 'Add-HeadPlcTicketRow' '[void](Set-HeadPlcRowStamp $row)' '$null = 0' @(
+    @{ name = 'a-queued-row-carries-the-time'; run = { New-World @{}; $script:headLink.journal.Clear(); $t = New-SyntheticTicket 31 'DONE' 'move' 1 ([double](Get-MonoMs)); [void](Add-HeadPlcTicketRow $script:headLink 31 $t 'DONE' ''); $r = $script:headLink.journal[0]; $r.ContainsKey('queued_at') -and $r.ContainsKey('queued_mono_ms') } }
+)
+Test-MutantW 'restart-row-has-no-op' 'Set-HeadPlcRestartLoss' 'op = [string]$t.op; kind = [string]$t.kind;' 'kind = [string]$t.kind;' @(
+    @{ name = 'the-restart-lost-row-carries-op'; run = { $tk = @{ '40' = (New-SyntheticTicket 40 'ACKED' 'move' 2 0.0) }; $tk['40'].seq = [long]9; $rs = @{ fields = @{ lost = '9'; lost_outcome = 'consumed'; ack = 'ACCEPTED' }; handled = $false }; $rows = @(Set-HeadPlcRestartLoss $rs $tk); ($rows.Count -eq 1) -and ([string]$rows[0].op -ceq 'MOVE_ABS') -and ([string]$rows[0].kind -ceq 'move') } }
+)
+Test-MutantW 'stop-writes-the-ticket-rows-late' 'Invoke-Stop' 'try { if ($null -ne ${function:Apply-HeadPlcTicketRows}) { Apply-HeadPlcTicketRows } } catch { }' '$null = 0' @(
+    @{ name = 'the-ticket-row-comes-before-the-safe-state-row'; run = { $c = Invoke-StopOrderCase; ($c.iTk -ge 0) -and ($c.iSs -ge 0) -and ($c.iTk -lt $c.iSs) } }
 )
 # ---- (7) the resolver
 Test-MutantW 'resolver-skips-the-sim-endpoint-check' 'Resolve-HeadBackendText' ("`$ep = Get-HeadPlcEndpointFromConfig `$hb 'plc-sim'`n        if (-not `$ep.ok) { return (New-HeadRefusal ([string]`$ep.why)) }") '$ep = @{ ok = $true; host = ''127.0.0.1''; port = 1; abort_hold_ms = 5000; python = ''x'' }' @(

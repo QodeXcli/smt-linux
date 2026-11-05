@@ -561,6 +561,8 @@ the peak is not the tip or the lift has backlash, and either way it is a finding
 
 ### Tests (the Python tests are run by hand, not by CI; `run_ps_tests.ps1` does not list them)
 
+[Edit 2026-11-05 (combined review fix r1-69): CI runs them now. `scripts/test_python_vision.ps1` runs `test_focus_metric.py` (with `--mutants`), `test_tip_select.py` and `test_vision_core.py`, and `scripts/test_python_camera.ps1` runs `test_camera_v2.py`, with numpy and OpenCV 5.x installed from `scripts/requirements-tests.txt`; each fails, and says how to install them, when either cannot be imported. The run with OpenCV 4.x on the machine PC stays by hand.]
+
 | test | covers |
 |---|---|
 | `python3 -I scripts/test_focus_metric.py --mutants` | the metric, the peak estimator, the scan rule, the settle rule, the verify rule, `focus_depth` and the exposure trend and jitter: 22 tests, with their 39 mutants (all caught, and **every test named for a mutant fails on it**: the runner used to pass when any one of them did) |

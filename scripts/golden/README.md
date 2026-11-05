@@ -19,9 +19,18 @@ checks it, `scripts/test_vendor_udp_golden.ps1`.
 - The file is plain ASCII, LF line ends, and records no times. Each line is a frame, not an acknowledgement: the vendor
   boards acknowledge nothing, so a line says the frame left this server, not that a board received it.
 
-The test replays the scenarios twice, once with `$script:headBackend` undefined and once with it set to `vendor-udp`,
-and asserts that both replays are identical to each other and to the golden. Step S3 adds a third replay, with the
-head PLC script loaded and the backend still `vendor-udp`. No hash of the golden is pinned by S1.
+The test replays the scenarios three times: with `$script:headBackend` undefined, with it set to `vendor-udp`, and with
+`headplc.ps1` loaded at script scope and the backend variables as `webui-server.ps1` holds them when there is no
+`head-backend.json` (`vendor-udp`). It asserts that all three replays are identical to each other and to the golden, and
+that no function of `headplc.ps1` has the name of a function of the server or of one of the test's own stand-ins (in the
+shipped process `headplc.ps1` is loaded first and the server's definitions win; in the test the load order is the other
+way round, so the replay is faithful only while no name is defined in both).
+[Corrected by the combined review fix, report item r1-39 (2026-11-05): this paragraph used to say "Step S3 adds a third
+replay, with the head PLC script loaded and the backend still `vendor-udp`". S3 did not add it, and S3b added only
+replays under `plc-sim` and `refused`, which compare nothing against the golden: they assert that no vendor head frame is
+recorded and that the server's own `Send-Head-Udp` guard refuses every head send. The shipped server loads `headplc.ps1`
+whenever it exists, so until this fix no replay ran in the process shape the default backend really has.] No hash of the
+golden is pinned by S1.
 
 ## Where it comes from
 
@@ -33,6 +42,25 @@ failure, because a capture from a failing run is not what the server sends. The 
 
 Read the captured lines against the scenarios listed in the header of `scripts/test_vendor_udp_golden.ps1` before
 committing them. The first run is the first time anyone sees them.
+
+### Capture it from 9a657ae, not from the tip
+
+[Added by the combined review fix, report item r1-39 (2026-11-05).] The golden is captured from the tree of commit
+`9a657ae`, the last commit before step S1, and not from the tip. A capture that the tip's own test takes of the tip
+checks the tip against itself; the claim this file exists for, that the vendor frames did not change while the head
+backend work went in, is the comparison of the tip with a tree from before that work. The test's `-Reference` switch says
+that the tree given by `-Root` is such a checkout (no `headplc.ps1`, no guard): the replays that need those are skipped
+(an `info:` line says so) and `-WriteGolden` is allowed. The test and its libraries come from the tip's `scripts/`; only
+the server files are read from `-Root`:
+
+    mkdir /tmp/ref-9a657ae && git archive 9a657ae | tar -x -C /tmp/ref-9a657ae
+    pwsh -NoProfile -File scripts/test_vendor_udp_golden.ps1 -Root /tmp/ref-9a657ae -Reference -WriteGolden
+
+Then run the test with no switch: it compares the tip's three replays with that file. On 2026-11-05 this was done in a
+scratch directory for the review fix, and the file was left out of the commit: the capture is 135 lines (SHA-256
+`9bda66363916088de0d720bdd58d92c53480a1c25117ef30e7d3df06c45f260a`), and the tip's replays with the backend undefined,
+with `vendor-udp` and with `headplc.ps1` loaded were each identical to it (0 failures). Nobody has read the 135 lines
+against the scenarios yet; that reading, and the commit of the file, are still to do.
 
 **Status:** the file is not in the repository yet. It was not captured when step S1 was written, because no PowerShell
 was available there. Until it is committed, `scripts/test_vendor_udp_golden.ps1` prints one FAIL line on every run, and

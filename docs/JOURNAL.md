@@ -3151,7 +3151,7 @@ itself has not yet been run on the machine PC, so each step below is still to be
 
 Run from the repository root. CI runs the workspace-wide `cargo fmt --all --check`,
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`, which
-include items 1 to 3. CI runs no Python. Its `ps-tests` job runs every `scripts/test_*.ps1`
+include items 1 to 3. CI runs no Python. [Edit 2026-11-05, no longer true (combined review fix r1-69): the `ps-tests` job now runs every Python test of the repository, through `scripts/test_head_plc_python.ps1`, `scripts/test_python_scripts.ps1` (which runs `scripts/test_journal_store.py` and `scripts/test_journal_service.py`), `scripts/test_python_vision.ps1` and `scripts/test_python_camera.ps1`, with numpy, OpenCV and openpyxl installed from `scripts/requirements-tests.txt`. See `docs/SAFETY-RESIDUALS.md`, 2026-11-05, combined review fixes: tests.] Its `ps-tests` job runs every `scripts/test_*.ps1`
 under PowerShell 7 and every `scripts/test_*.mjs` with node, through `scripts/run_ps_tests.ps1`,
 so the PowerShell items below run in CI as well. The Python items are run by hand (Python 3.8
 or newer, standard library only, where the machine PC has `C:\Python314`), and Windows

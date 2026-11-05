@@ -533,18 +533,20 @@ function setHigh(axis){
 // controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
 const HEAD_NO_PURGE_FA = 'پرج این نازل از PLC هد ممکن نیست: پرج به شیر دمیدن نیاز دارد و آن شیر روی PLC هد نیست، پس هیچ چیزی فرستاده نشد.';
 const HEAD_NO_BLOW_FA = 'PLC هد شیر دمیدن هوا ندارد؛ فرمان دمیدن فرستاده نشد. گزینهٔ «دمیدن» را برای این اجرا خاموش کنید.';
-let headCaps = { plc: false, kind: 'vendor-udp', count: 12, parked: [], host: '', port: 0 };
+let headCaps = { plc: false, kind: 'vendor-udp', count: 12, parked: [], host: '', port: 0, why: '' };
 function setHeadCaps(hb) {
   const kind = (hb && typeof hb.kind === 'string') ? hb.kind : '';
   const plc = kind !== '' && kind !== 'vendor-udp';
-  if (!plc) { headCaps = { plc: false, kind: 'vendor-udp', count: 12, parked: [], host: '', port: 0 }; return; }
+  if (!plc) { headCaps = { plc: false, kind: 'vendor-udp', count: 12, parked: [], host: '', port: 0, why: '' }; return; }
   const n = Number.isInteger(hb.nozzles_effective) ? Math.max(0, Math.min(8, hb.nozzles_effective)) : 8;
   const parked = Array.isArray(hb.parked) ? hb.parked.filter(x => Number.isInteger(x)) : [5, 7];
+  // Combined review fix (g1 item 27): why is the server's recorded reason for a refused backend (English). Markup characters are blanked, because the board list below is drawn as HTML.
+  const why = (kind === 'refused' && typeof hb.why === 'string') ? hb.why.replace(/[<>&"']/g, ' ').slice(0, 300) : '';
   headCaps = { plc: true, kind: kind, count: n, parked: parked,
-    host: typeof hb.host === 'string' ? hb.host : '', port: Number.isInteger(hb.port) ? hb.port : 0 };
+    host: typeof hb.host === 'string' ? hb.host : '', port: Number.isInteger(hb.port) ? hb.port : 0, why: why };
 }
 function headNozzles() { return Array.from({length: headCaps.count}, (_, i) => i + 1); }
-function headAddr() { return (headCaps.host && headCaps.port > 0) ? headCaps.host + ':' + headCaps.port : 'no address (head backend ' + headCaps.kind + ')'; }
+function headAddr() { return (headCaps.host && headCaps.port > 0) ? headCaps.host + ':' + headCaps.port : 'no address (head backend ' + headCaps.kind + (headCaps.why ? ': ' + headCaps.why : '') + ')'; }
 // Draws the parts of the page that name the head. Under vendor-udp it changes nothing: the static page is the vendor's.
 function applyHeadCaps() {
   if (!headCaps.plc) return;

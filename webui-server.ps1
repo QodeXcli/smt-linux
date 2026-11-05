@@ -11539,6 +11539,8 @@ while ($listener.IsListening) {
                             $info.head_controller = [string]$plcInfo.controller
                         } catch { }
                     }
+                    # Combined review fix (g1 item 27): the recorded reason for a refused backend, so the console can say why. English text from the resolver; empty otherwise.
+                    if (($hbKind -ceq 'refused') -and ($info.head_backend -is [hashtable])) { $info.head_backend.why = [string]$script:headBackendWhy }
                 }
                 Send-Json $info
                 continue

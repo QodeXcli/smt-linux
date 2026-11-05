@@ -17,6 +17,7 @@
 #   (4) r1 items 4, 8 and 30: the arm sequence after ARM was sent.
 #   (5) r1 items 31, 40 and 41: the NOT SENT verdict, the HL1 socket's inheritance, the token hand-off.
 #   (6) g1 items 4 and 6: the pending-move gates with an aborted ticket, and the valve belief against a stale status.
+#   (7) g1 items 3, 11, 12, 23, 24 and 27: the resolver (the validated endpoint, the documents, ordinal comparisons, the strict text, the reason).
 #
 # Run it as the other PowerShell tests run:
 #   pwsh -NoProfile -File scripts/test_head_plc_review.ps1
@@ -639,6 +640,208 @@ $vtOld = @{ '5' = @{ kind = 'valve'; state = 'ACKED'; mask = [long]1; value = [l
 Check (-not [bool](Get-HeadPlcBelievedValveOn $vtOld 1 @{ valve_state = '0'; ack_seq = '30' })) '(6) g1-6 guard: only the newest ACKED ticket of the nozzle is read (an older ON under a newer OFF does not come back)'
 Check (-not [bool](Get-HeadPlcBelievedValveOn $vt 2 @{ valve_state = '0'; ack_seq = '39' })) '(6) g1-6 guard: another nozzle is not affected'
 
+# ============ (7) g1 items 3, 11, 12, 23, 24 and 27: the resolver ============
+'(7) the resolver: the validated endpoint, the documents, ordinal comparisons, the strict text, the reason'
+$sh = [string][char]0xAD      # a soft hyphen: invisible, and equal to nothing under an ordinal comparison, but "equal" under a culture one
+$zw = [string][char]0x200B    # a zero-width space
+$script:s7Saved = @{
+    cfg = $script:headPlcCfg; ep = $script:headPlcEndpoint; vp = $script:headPlcValvePolicy; t13 = $script:headT13Window; pfx = $script:headRefusedPrefixes
+    nic = $script:headNicOnMachine; nw = $script:headNetWatchOn; be = $script:headBackend; why = $script:headBackendWhy; cache = $script:headPlcInfoCache
+}
+$script:s7Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('hpreview7-' + [guid]::NewGuid().ToString('N'))
+[void][System.IO.Directory]::CreateDirectory($script:s7Tmp)
+$script:s7Utf8 = New-Object System.Text.UTF8Encoding($false)
+$script:s7Pfx = @('10.254.0', '10.254.1', '10.254.2')
+$script:s7Now = [DateTime]::UtcNow
+$script:s7GateOpen = [System.IO.File]::ReadAllText((Join-Path $Root 'docs/HEAD-PLC-GATE.json'), (New-Object System.Text.UTF8Encoding($false, $true)))
+$script:s7GatePass = $script:s7GateOpen.Replace('"G3": "open"', '"G3": "pass"')
+$script:s7GateBench = $script:s7GateOpen.Replace('"bench_sessions": []', '"bench_sessions": [{"id": "b1"}]')
+$script:s7GatePath = Join-Path $script:s7Tmp 'gate.json'
+$script:s7ResPath = Join-Path $script:s7Tmp 'residuals.md'
+[System.IO.File]::WriteAllText($script:s7GatePath, $script:s7GateOpen, $script:s7Utf8)
+[System.IO.File]::WriteAllText($script:s7ResPath, '', $script:s7Utf8)
+$s7SimBody = '"host": "127.0.0.1", "port": 5020, "bench_session": null'
+function New-S7Hb([string]$backend, [string]$plcBody, [string]$linkJson = '"link": {"python": "/usr/bin/python3"}') {
+    $t = '{"schema": 1, "head": {"backend": "' + $backend + '"}, "plc": {' + $plcBody + '}'
+    if ($linkJson -ne '') { $t = $t + ', ' + $linkJson }
+    return ($t + '}')
+}
+function Resolve-S7([string]$hb, [string]$gate = $script:s7GateOpen, [string]$res = '', [bool]$nic = $false) {
+    return (Resolve-HeadBackendText $hb $gate $res $script:s7Now $script:s7Pfx $nic)
+}
+# Resolves a plc-sim file on disk, edits the file, and answers what the stop leg's reader, the sidecar's reader and the address row give afterwards.
+function Invoke-S7Scenario {
+    $hbp = Join-Path $script:s7Tmp 'sc-head-backend.json'
+    [System.IO.File]::WriteAllText($hbp, (New-S7Hb 'plc-sim' '"host": "127.0.0.1", "port": 5020, "bench_session": null'), $script:s7Utf8)
+    $script:headBackend = 'plc-sim'
+    $script:headPlcEndpoint = $null
+    $r = Resolve-HeadBackend $hbp $script:s7GatePath $script:s7ResPath '10.254.0.11' '10.254.1.116' '10.254.2.116'
+    [System.IO.File]::WriteAllText($hbp, (New-S7Hb 'plc-sim' '"host": "127.0.0.1", "port": 5099, "abort_hold_ms": 7000, "bench_session": null' '"link": {"python": "/usr/bin/other"}'), $script:s7Utf8)
+    $script:headPlcInfoCache = $null
+    return @{ r = $r; ep = (Read-HeadPlcStopEndpoint $hbp); cfg = (Read-HeadLinkConfig $hbp); addr = (Get-HeadPlcAddress $hbp) }
+}
+# Resolves a file of the given backend text against a gate file that cannot be read (bytes that are not UTF-8); answers the result, or the text of what it threw.
+function Invoke-S7BadDocs([string]$hbText, [bool]$gateBad = $true, [bool]$resBad = $true) {
+    $hbp = Join-Path $script:s7Tmp 'bd-head-backend.json'
+    $badGate = Join-Path $script:s7Tmp 'bad-gate.json'
+    $badRes = Join-Path $script:s7Tmp 'bad-residuals.md'
+    [System.IO.File]::WriteAllText($hbp, $hbText, $script:s7Utf8)
+    # Bytes that are not UTF-8 and do not look like a byte order mark (FF FE would be read as UTF-16, not refused).
+    [System.IO.File]::WriteAllBytes($badGate, [byte[]](0x41, 0xC3, 0x28, 0x42))
+    [System.IO.File]::WriteAllBytes($badRes, [byte[]](0x41, 0xC3, 0x28, 0x42))
+    $gp = $script:s7GatePath
+    if ($gateBad) { $gp = $badGate }
+    $rp = $script:s7ResPath
+    if ($resBad) { $rp = $badRes }
+    try { return @{ r = (Resolve-HeadBackend $hbp $gp $rp '10.254.0.11' '10.254.1.116' '10.254.2.116'); threw = '' } } catch { return @{ r = $null; threw = $_.Exception.Message } }
+}
+
+try {
+    # ---- the committed files are strict objects (the new check must not refuse them)
+    Check ((Test-HeadStrictObjectText $script:s7GateOpen) -ceq '') '(7) the committed docs/HEAD-PLC-GATE.json is a strict JSON object'
+    $exText = [System.IO.File]::ReadAllText((Join-Path $Root 'head-backend.example.json'), (New-Object System.Text.UTF8Encoding($false, $true)))
+    Check ((Test-HeadStrictObjectText $exText) -ceq '') '(7) the committed head-backend.example.json is a strict JSON object'
+    Check ((Test-HeadStrictObjectText '{"a": [1, 2, {"b": [true, false, null, -1.5e+3, "x//y''z,]"]}], "c": "\" // not a comment"}') -ceq '') '(7) nested arrays, numbers, and slashes, quotes and commas inside strings are accepted'
+
+    # ---- g1 item 23: the resolver checks what the readers check
+    $good = Resolve-S7 (New-S7Hb 'plc-sim' $s7SimBody)
+    Check (($good.backend -ceq 'plc-sim') -and ($good.endpoint.host -ceq '127.0.0.1') -and ($good.endpoint.port -eq 5020) -and ($good.endpoint.abort_hold_ms -eq 5000) -and ($good.endpoint.python -ceq '/usr/bin/python3')) '(7) a good plc-sim file resolves and carries the endpoint it validated'
+    $bad23 = @(
+        @{ n = 'plc-sim on ::1'; hb = (New-S7Hb 'plc-sim' '"host": "::1", "port": 5020, "bench_session": null'); w = 'plc.host' },
+        @{ n = 'plc-sim with no port'; hb = (New-S7Hb 'plc-sim' '"host": "127.0.0.1", "bench_session": null'); w = 'plc.port' },
+        @{ n = 'plc-sim with port 0'; hb = (New-S7Hb 'plc-sim' '"host": "127.0.0.1", "port": 0, "bench_session": null'); w = 'plc.port' },
+        @{ n = 'plc-sim with port 65536'; hb = (New-S7Hb 'plc-sim' '"host": "127.0.0.1", "port": 65536, "bench_session": null'); w = 'plc.port' },
+        @{ n = 'plc-sim with a port that is a word'; hb = (New-S7Hb 'plc-sim' '"host": "127.0.0.1", "port": "abc", "bench_session": null'); w = 'plc.port' },
+        @{ n = 'plc-sim with abort_hold_ms 0'; hb = (New-S7Hb 'plc-sim' '"host": "127.0.0.1", "port": 5020, "abort_hold_ms": 0, "bench_session": null'); w = 'abort_hold_ms' },
+        @{ n = 'plc-sim with abort_hold_ms 60001'; hb = (New-S7Hb 'plc-sim' '"host": "127.0.0.1", "port": 5020, "abort_hold_ms": 60001, "bench_session": null'); w = 'abort_hold_ms' },
+        @{ n = 'plc-sim with abort_hold_ms a string'; hb = (New-S7Hb 'plc-sim' '"host": "127.0.0.1", "port": 5020, "abort_hold_ms": "5000", "bench_session": null'); w = 'abort_hold_ms' },
+        @{ n = 'plc-sim with abort_hold_ms a fraction'; hb = (New-S7Hb 'plc-sim' '"host": "127.0.0.1", "port": 5020, "abort_hold_ms": 1.5, "bench_session": null'); w = 'abort_hold_ms' },
+        @{ n = 'plc-sim with no link object'; hb = (New-S7Hb 'plc-sim' $s7SimBody ''); w = 'link.python' },
+        @{ n = 'plc-sim with a relative link.python'; hb = (New-S7Hb 'plc-sim' $s7SimBody '"link": {"python": "python3"}'); w = 'link.python' }
+    )
+    foreach ($c in $bad23) {
+        $r = Resolve-S7 $c.hb
+        Check (($r.backend -ceq 'refused') -and ([string]$r.why).Contains($c.w)) ('(7) ' + $c.n + ' resolves refused, with the reason (' + $r.backend + ': ' + [string]$r.why + ')')
+    }
+    $benchBody = '"host": "10.20.30.40", "port": 502, "bench_session": "b1"'
+    $b1 = Resolve-S7 (New-S7Hb 'plc-bench' $benchBody) $script:s7GateBench
+    Check (($b1.backend -ceq 'plc-bench') -and ($b1.endpoint.port -eq 502) -and ($b1.endpoint.host -ceq '10.20.30.40')) '(7) a good plc-bench file resolves and carries its endpoint'
+    $b2 = Resolve-S7 (New-S7Hb 'plc-bench' '"host": "10.20.30.40", "port": 0, "bench_session": "b1"') $script:s7GateBench
+    Check (($b2.backend -ceq 'refused') -and ([string]$b2.why).Contains('plc.port')) '(7) a plc-bench file with port 0 resolves refused'
+    $b3 = Resolve-S7 (New-S7Hb 'plc-bench' $benchBody '') $script:s7GateBench
+    Check (($b3.backend -ceq 'refused') -and ([string]$b3.why).Contains('link.python')) '(7) a plc-bench file with no link.python resolves refused'
+
+    # ---- g1 item 3: the stop leg and the sidecar are started from the values validated at boot, whatever the file says later
+    $sc = Invoke-S7Scenario
+    Check (($sc.r.backend -ceq 'plc-sim') -and $sc.ep.ok -and ($sc.ep.port -eq 5020)) ('(7) the stop leg is given port 5020, validated at boot, after the file was edited to 5099 (got ' + $sc.ep.port + ')')
+    Check ($sc.cfg.ok -and ($sc.cfg.port -eq 5020) -and ($sc.cfg.abort_hold_ms -eq 5000) -and ($sc.cfg.python -ceq '/usr/bin/python3')) ('(7) the sidecar is given port 5020, hold 5000 and the first python, not the edited file (got ' + $sc.cfg.port + ', ' + $sc.cfg.abort_hold_ms + ', ' + $sc.cfg.python + ')')
+    Check ([int]$sc.addr.port -eq 5020) '(7) the address row shows the endpoint in use'
+    $script:headPlcEndpoint = $null
+    $fb = Read-HeadLinkConfig (Join-Path $script:s7Tmp 'sc-head-backend.json')
+    Check ($fb.ok -and ($fb.port -eq 5099) -and ($fb.abort_hold_ms -eq 7000)) '(7) with no resolver having run, the reader still reads and checks the file (the tests of the readers rely on it)'
+
+    # ---- g1 item 11: an explicit vendor-udp touches neither document; a PLC mode fails closed on an unreadable one
+    $vd = Invoke-S7BadDocs '{"schema": 1, "head": {"backend": "vendor-udp"}}'
+    Check (($vd.threw -eq '') -and ($null -ne $vd.r) -and ($vd.r.backend -ceq 'vendor-udp')) ('(7) vendor-udp resolves with unreadable gate and residuals documents (threw: ' + $vd.threw + ')')
+    $pd = Invoke-S7BadDocs (New-S7Hb 'plc-sim' $s7SimBody)
+    Check (($pd.threw -eq '') -and ($null -ne $pd.r) -and ($pd.r.backend -ceq 'refused') -and ([string]$pd.r.why).Contains('HEAD-PLC-GATE.json could not be read')) ('(7) plc-sim with an unreadable gate document is refused, with the reason (threw: ' + $pd.threw + '; ' + $(if ($null -ne $pd.r) { [string]$pd.r.why } else { '' }) + ')')
+
+    $pr = Invoke-S7BadDocs (New-S7Hb 'plc-sim' $s7SimBody) $false $true
+    Check (($pr.threw -eq '') -and ($null -ne $pr.r) -and ($pr.r.backend -ceq 'refused') -and ([string]$pr.r.why).Contains('SAFETY-RESIDUALS.md could not be read')) ('(7) plc-sim with an unreadable residuals document is refused, with the reason (threw: ' + $pr.threw + '; ' + $(if ($null -ne $pr.r) { [string]$pr.r.why } else { '' }) + ')')
+
+    # ---- g1 item 12: ordinal comparisons
+    $dropSh = $s7SimBody.Replace('"bench_session": null', '"valve_policy_on_stop": "dr' + $sh + 'op", "bench_session": null')
+    $dropZw = $s7SimBody.Replace('"bench_session": null', '"valve_policy_on_stop": "dr' + $zw + 'op", "bench_session": null')
+    $dropOk = $s7SimBody.Replace('"bench_session": null', '"valve_policy_on_stop": "drop", "bench_session": null')
+    $r = Resolve-S7 (New-S7Hb 'plc-sim' $dropOk) $script:s7GatePass
+    Check (($r.backend -ceq 'plc-sim') -and ([string]$r.valve_policy -ceq 'drop')) '(7) control: drop with G3 recorded as pass resolves, with the policy drop'
+    $r = Resolve-S7 (New-S7Hb 'plc-sim' $dropSh) $script:s7GatePass
+    Check (($r.backend -ceq 'refused') -and ([string]$r.why).Contains('must be the string')) ('(7) a policy spelt with a soft hyphen inside drop is refused (' + $r.backend + ')')
+    $r = Resolve-S7 (New-S7Hb 'plc-sim' $dropZw) $script:s7GatePass
+    Check (($r.backend -ceq 'refused') -and ([string]$r.why).Contains('must be the string')) ('(7) a policy spelt with a zero-width space inside drop is refused (' + $r.backend + ')')
+    $r = Resolve-S7 (New-S7Hb 'plc-sim' $dropOk) ($script:s7GatePass.Replace('"G3": "pass"', '"G3": "pa' + $sh + 'ss"'))
+    Check (($r.backend -ceq 'refused') -and ([string]$r.why).Contains('G3')) ('(7) drop with G3 spelt pa<soft hyphen>ss is refused (' + $r.backend + ')')
+    $r = Resolve-S7 (New-S7Hb ('plc-s' + $sh + 'im') $s7SimBody)
+    Check ($r.backend -ceq 'refused') ('(7) a head.backend spelt plc-s<soft hyphen>im is refused (' + $r.backend + ')')
+    $r = Resolve-S7 ('{"schema": 1, "head": {"backend": "vendor' + $sh + '-udp"}}')
+    Check ($r.backend -ceq 'refused') ('(7) a head.backend spelt vendor<soft hyphen>-udp is refused, not taken for vendor-udp (' + $r.backend + ')')
+    $r = Resolve-S7 (New-S7Hb 'plc-sim' ('"ho' + $sh + 'st": "127.0.0.1", "port": 5020, "bench_session": null'))
+    Check (($r.backend -ceq 'refused') -and ([string]$r.why).Contains('unknown key')) ('(7) a plc key spelt ho<soft hyphen>st is an unknown key (' + $r.backend + ')')
+    $r = Resolve-S7 ('{"schema": 1, "sch' + $sh + 'ema": 2, "head": {"backend": "vendor-udp"}}')
+    Check (($r.backend -ceq 'refused') -and ([string]$r.why).Contains('unknown key')) ('(7) a top-level key spelt sch<soft hyphen>ema is an unknown key (' + $r.backend + ')')
+    $script:s7Res = "# Synthetic residuals`n`n" + $script:HeadGateBegin + "`nGO given`n" + $script:HeadGateEnd + "`n"
+    $sha = Get-HeadSha256Hex "GO given`n"
+    $gateGo = $script:s7GateOpen.Replace('"verdict": "NO-GO"', '"verdict": "GO"').Replace('"residuals_sha256": null', '"residuals_sha256": "' + $sha + '"')
+    $r = Resolve-S7 (New-S7Hb 'plc-sim' $s7SimBody) $gateGo $script:s7Res
+    Check ($r.backend -ceq 'plc-sim') '(7) control: a GO whose hash checks out resolves plc-sim'
+    $r = Resolve-S7 (New-S7Hb 'plc-sim' $s7SimBody) ($gateGo.Replace('"verdict": "GO"', '"verdict": "G' + $sh + 'O"')) $script:s7Res
+    Check (($r.backend -ceq 'refused') -and ([string]$r.why).Contains('verdict')) ('(7) a verdict spelt G<soft hyphen>O is refused, not read as a GO or a NO-GO (' + $r.backend + ')')
+    $pn = ConvertFrom-Json -InputObject ('{"ho' + $sh + 'st": "x"}')
+    Check ($null -eq (Get-HeadPropertyValue $pn 'host')) '(7) a property named ho<soft hyphen>st is not found as host'
+    Check ((Get-HeadPlcValvePolicyCode ('dr' + $sh + 'op')) -eq -1) '(7) the code lookup answers -1 for a name that is not a key of the table, not 0 (hold)'
+    Check (((Get-HeadPlcValvePolicyCode 'hold') -eq 0) -and ((Get-HeadPlcValvePolicyCode 'drop') -eq 1)) '(7) the code lookup still answers 0 for hold and 1 for drop'
+    New-World @{}
+    $rb = Test-HeadPlcValvePolicyReadback $script:headLink 'hold' ([double](Get-MonoMs))
+    $rbSh = Test-HeadPlcValvePolicyReadback $script:headLink ('ho' + $sh + 'ld') ([double](Get-MonoMs))
+    Check ([bool]$rb.ok -and (-not [bool]$rbSh.ok)) ('(7) the step 9 readback accepts hold and refuses a name spelt with a soft hyphen (' + [bool]$rb.ok + ', ' + [bool]$rbSh.ok + ': ' + [string]$rbSh.why + ')')
+
+    # ---- g1 item 24: a head-backend.json that is not one strict JSON object is refused on every edition
+    $vend = '{"schema": 1, "head": {"backend": "vendor-udp"}}'
+    $corpus = @(
+        @{ n = 'a top-level array holding the object'; t = '[' + $vend + ']' },
+        @{ n = 'a top-level array holding a plc-sim object'; t = '[' + (New-S7Hb 'plc-sim' $s7SimBody) + ']' },
+        @{ n = 'a line comment before the object'; t = "// note`n" + $vend },
+        @{ n = 'a line comment inside the object'; t = '{"schema": 1, // c' + "`n" + '"head": {"backend": "vendor-udp"}}' },
+        @{ n = 'a block comment'; t = '{"schema": 1, /* c */ "head": {"backend": "vendor-udp"}}' },
+        @{ n = 'a trailing comma in the object'; t = '{"schema": 1, "head": {"backend": "vendor-udp"},}' },
+        @{ n = 'a trailing comma in an inner object'; t = '{"schema": 1, "head": {"backend": "vendor-udp",}}' },
+        @{ n = 'single quotes'; t = "{'schema': 1, 'head': {'backend': 'vendor-udp'}}" },
+        @{ n = 'an unquoted key'; t = '{schema: 1, "head": {"backend": "vendor-udp"}}' },
+        @{ n = 'text after the object'; t = $vend + ' x' },
+        @{ n = 'two objects'; t = $vend + $vend },
+        @{ n = 'text before the object'; t = 'x ' + $vend },
+        @{ n = 'the empty text'; t = '' }
+    )
+    foreach ($c in $corpus) {
+        $r = Resolve-S7 $c.t
+        Check ($r.backend -ceq 'refused') ('(7) ' + $c.n + ' resolves refused (' + $r.backend + ')')
+    }
+    $r = Resolve-S7 ("{`r`n`t`"schema`": 1,`r`n`t`"head`": { `"backend`": `"vendor-udp`" }`r`n}`r`n")
+    Check ($r.backend -ceq 'vendor-udp') '(7) a valid file with tabs and CRLF line ends still resolves vendor-udp'
+    $r = Resolve-S7 (New-S7Hb 'plc-sim' '"host": "127.0.0.1", "port": 5020, "bench_session": "x//y''z,]"')
+    Check ($r.backend -ceq 'plc-sim') '(7) a valid file with slashes, a quote and a bracket inside a string still resolves'
+    # the checker on its own, one defect at a time (so that a lenient parser cannot hide a hole in it)
+    $strictBad = @(
+        @{ n = 'a block comment'; t = '{"a": 1, /* c */ "b": 2}' },
+        @{ n = 'a line comment'; t = '{"a": 1 // c' + "`n" + '}' },
+        @{ n = 'a comma before the closing brace'; t = '{"a": 1,}' },
+        @{ n = 'a comma before the closing bracket'; t = '{"a": [1,]}' },
+        @{ n = 'a single quote'; t = "{'a': 1}" },
+        @{ n = 'a bare word'; t = '{"a": yes}' },
+        @{ n = 'text after the object'; t = '{"a": 1} x' },
+        @{ n = 'a top-level array'; t = '[{"a": 1}]' },
+        @{ n = 'two commas in a row'; t = '{"a": 1,, "b": 2}' }
+    )
+    foreach ($c in $strictBad) { Check ((Test-HeadStrictObjectText $c.t) -cne '') ('(7) the strict check refuses ' + $c.n) }
+
+    # ---- g1 item 27: the arm refusal carries the recorded cause
+    $script:headBackend = 'refused'
+    $script:headBackendWhy = 'resolver test reason 123'
+    $a1 = [string](Get-HeadArmRefusal)
+    Check ($a1.StartsWith('head_backend_refused: ') -and $a1.Contains('resolver test reason 123') -and (-not $a1.Contains('not wired'))) ('(7) a refused backend: the arm refusal carries the recorded cause and no longer says not wired (' + $a1 + ')')
+    $script:headBackendWhy = ''
+    $a2 = [string](Get-HeadArmRefusal)
+    Check ($a2.StartsWith('head_backend_refused: ') -and $a2.Contains('no reason was recorded')) '(7) a refused backend with no recorded cause says so'
+    $script:headBackend = 'plc-t13'
+    $a3 = [string](Get-HeadArmRefusal)
+    Check ($a3.StartsWith('head_backend_refused: ') -and $a3.Contains('plc-t13') -and $a3.Contains('head PLC not wired')) '(7) a backend that is not refused keeps its text (the PLC is not wired there)'
+    $webText = [System.IO.File]::ReadAllText($webPath, (New-Object System.Text.UTF8Encoding($false, $true)))
+    Check ($webText.Contains('$info.head_backend.why = [string]$script:headBackendWhy')) '(7) the /api/machine head_backend object carries the cause when the backend is refused'
+} catch {
+    'FAIL  (7) the resolver section threw: ' + $_.Exception.Message
+    $fails = $fails + 1
+}
+
 # ============ (M) mutants ============
 Test-MutantW 'link-pass-enters-no-safe-state' 'Invoke-HeadLinkPass' "Enter-HeadPlcSafeState 'head_plc_link_lost'" '$null = 0' @(
     @{ name = 'a-dead-sidecar-fires-the-stop-leg'; run = { $c = Invoke-LinkDeadCase 'exited'; (($c.after.fires - $c.before.fires) -eq 1) -and ($c.after.cause -ceq 'head_plc_link_lost') } },
@@ -709,6 +912,85 @@ Test-MutantW 'work-gate-passes-no-status' 'Get-NozzleWorkGate' 'Test-HeadPlcAxis
 Test-MutantW 'acked-on-valve-overruled-by-a-stale-status' 'Get-HeadPlcBelievedValveOn' 'if (-not (Test-HeadPlcSeqReached ([long]$acked.seq) $ackSeq)) { return $true }' '$null = 0' @(
     @{ name = 'an-acked-on-valve-is-on-until-its-seq-is-consumed'; run = { $vt = @{ '5' = @{ kind = 'valve'; state = 'ACKED'; mask = [long]1; value = [long]1; seq = [long]40; axes = @() } }; [bool](Get-HeadPlcBelievedValveOn $vt 1 @{ valve_state = '0'; ack_seq = '39' }) } }
 )
+# ---- (7) the resolver
+Test-MutantW 'resolver-skips-the-sim-endpoint-check' 'Resolve-HeadBackendText' ("`$ep = Get-HeadPlcEndpointFromConfig `$hb 'plc-sim'`n        if (-not `$ep.ok) { return (New-HeadRefusal ([string]`$ep.why)) }") '$ep = @{ ok = $true; host = ''127.0.0.1''; port = 1; abort_hold_ms = 5000; python = ''x'' }' @(
+    @{ name = 'plc-sim-on-ipv6-loopback-is-refused'; run = { (Resolve-S7 (New-S7Hb 'plc-sim' '"host": "::1", "port": 5020, "bench_session": null')).backend -ceq 'refused' } },
+    @{ name = 'plc-sim-with-no-port-is-refused'; run = { (Resolve-S7 (New-S7Hb 'plc-sim' '"host": "127.0.0.1", "bench_session": null')).backend -ceq 'refused' } }
+)
+Test-MutantW 'resolver-skips-the-bench-endpoint-check' 'Resolve-HeadBackendText' ("`$ep = Get-HeadPlcEndpointFromConfig `$hb 'plc-bench'`n        if (-not `$ep.ok) { return (New-HeadRefusal ([string]`$ep.why)) }") '$ep = @{ ok = $true; host = ''10.20.30.40''; port = 1; abort_hold_ms = 5000; python = ''x'' }' @(
+    @{ name = 'plc-bench-with-port-0-is-refused'; run = { (Resolve-S7 (New-S7Hb 'plc-bench' '"host": "10.20.30.40", "port": 0, "bench_session": "b1"') $script:s7GateBench).backend -ceq 'refused' } }
+)
+Test-MutantW 'the-text-is-not-checked-before-it-is-parsed' 'Read-HeadBackendRequest' 'if ($strict -ne '''') {' 'if ($false) {' @(
+    @{ name = 'an-array-wrapped-vendor-file-is-refused'; run = { (Resolve-S7 '[{"schema": 1, "head": {"backend": "vendor-udp"}}]').backend -ceq 'refused' } },
+    @{ name = 'a-file-with-a-comment-is-refused'; run = { (Resolve-S7 '{"schema": 1, /* c */ "head": {"backend": "vendor-udp"}}').backend -ceq 'refused' } },
+    @{ name = 'a-file-with-a-trailing-comma-is-refused'; run = { (Resolve-S7 '{"schema": 1, "head": {"backend": "vendor-udp"},}').backend -ceq 'refused' } }
+)
+Test-MutantW 'the-backend-name-is-matched-by-culture' 'Read-HeadBackendRequest' '$mode = Get-HeadOrdinalMember $backend $script:HeadBackendModes' '$mode = $null; if (($backend -is [string]) -and ($script:HeadBackendModes -ccontains $backend)) { $mode = [string]$backend }' @(
+    @{ name = 'plc-sim-with-a-soft-hyphen-is-refused'; run = { (Resolve-S7 (New-S7Hb ('plc-s' + [string][char]0xAD + 'im') '"host": "127.0.0.1", "port": 5020, "bench_session": null')).backend -ceq 'refused' } }
+)
+Test-MutantW 'top-level-keys-are-matched-by-culture' 'Read-HeadBackendRequest' 'if (-not (Test-HeadOrdinalIn $k $script:HeadBackendTopKeys)) {' 'if ($script:HeadBackendTopKeys -cnotcontains $k) {' @(
+    @{ name = 'a-soft-hyphen-key-is-unknown'; run = { (Resolve-S7 ('{"schema": 1, "sch' + [string][char]0xAD + 'ema": 2, "head": {"backend": "vendor-udp"}}')).backend -ceq 'refused' } }
+)
+Test-MutantW 'the-policy-is-matched-by-culture' 'Get-HeadPlcValvePolicy' '$canon = Get-HeadOrdinalMember $raw @(''hold'', ''drop'')' '$canon = $null; if (($raw -is [string]) -and ($raw -ceq ''hold'')) { $canon = ''hold'' } elseif (($raw -is [string]) -and ($raw -ceq ''drop'')) { $canon = ''drop'' }' @(
+    @{ name = 'drop-with-a-soft-hyphen-is-refused'; run = { (Resolve-S7 (New-S7Hb 'plc-sim' ('"host": "127.0.0.1", "port": 5020, "valve_policy_on_stop": "dr' + [string][char]0xAD + 'op", "bench_session": null')) $script:s7GatePass).backend -ceq 'refused' } }
+)
+Test-MutantW 'g3-is-matched-by-culture' 'Get-HeadPlcValvePolicy' 'if (-not (Test-HeadOrdinalEq $recorded $script:HeadPlcGateRecorded)) {' 'if (-not ($recorded -ceq $script:HeadPlcGateRecorded)) {' @(
+    @{ name = 'g3-with-a-soft-hyphen-does-not-record-pass'; run = { (Resolve-S7 (New-S7Hb 'plc-sim' '"host": "127.0.0.1", "port": 5020, "valve_policy_on_stop": "drop", "bench_session": null') ($script:s7GatePass.Replace('"G3": "pass"', '"G3": "pa' + [string][char]0xAD + 'ss"'))).backend -ceq 'refused' } }
+)
+Test-MutantW 'the-verdict-is-matched-by-culture' 'Get-HeadGateProblems' '(Test-HeadOrdinalEq $verdict ''NO-GO'') -or (Test-HeadOrdinalEq $verdict ''GO'')' '($verdict -ceq ''NO-GO'') -or ($verdict -ceq ''GO'')' @(
+    @{ name = 'a-verdict-with-a-soft-hyphen-is-refused'; run = { (Resolve-S7 (New-S7Hb 'plc-sim' '"host": "127.0.0.1", "port": 5020, "bench_session": null') ($script:s7GateOpen.Replace('"verdict": "NO-GO"', '"verdict": "NO-' + [string][char]0xAD + 'GO"'))).backend -ceq 'refused' } }
+)
+Test-MutantW 'property-names-are-matched-by-culture' 'Get-HeadPropertyValue' 'if ([string]::Equals([string]$p.Name, $name, [System.StringComparison]::Ordinal)) { return ,$p.Value }' 'if ($p.Name -ceq $name) { return ,$p.Value }' @(
+    @{ name = 'a-soft-hyphen-property-is-not-host'; run = { $o = ConvertFrom-Json -InputObject ('{"ho' + [string][char]0xAD + 'st": "x"}'); ($null -eq (Get-HeadPropertyValue $o 'host')) } }
+)
+Test-MutantW 'the-code-lookup-defaults-to-hold' 'Get-HeadPlcValvePolicyCode' 'if (-not $script:HeadPlcValvePolicyCodes.ContainsKey([string]$name)) { return -1 }' '' @(
+    @{ name = 'an-unknown-name-has-no-code'; run = { (Get-HeadPlcValvePolicyCode ('dr' + [string][char]0xAD + 'op')) -eq -1 } }
+)
+Test-MutantW 'the-readback-looks-the-name-up-as-before' 'Test-HeadPlcValvePolicyReadback' '$want = Get-HeadPlcValvePolicyCode (Get-HeadOrdinalMember $policyName @(''hold'', ''drop''))' '$want = [int]$script:HeadPlcValvePolicyCodes[$policyName]' @(
+    @{ name = 'a-soft-hyphen-name-is-not-read-back-as-hold'; run = { New-World @{}; $r = Test-HeadPlcValvePolicyReadback $script:headLink ('ho' + [string][char]0xAD + 'ld') ([double](Get-MonoMs)); (-not [bool]$r.ok) } }
+)
+Test-MutantW 'vendor-udp-reads-the-documents' 'Resolve-HeadBackend' 'if ($req.ok -and ([string]$req.mode -cne ''vendor-udp'')) {' 'if ($true) {' @(
+    @{ name = 'vendor-udp-resolves-with-unreadable-documents'; run = { $v = Invoke-S7BadDocs '{"schema": 1, "head": {"backend": "vendor-udp"}}'; ($v.threw -eq '') -and ($null -ne $v.r) -and ($v.r.backend -ceq 'vendor-udp') } }
+)
+Test-MutantW 'an-unreadable-gate-is-ignored' 'Resolve-HeadBackend' 'catch { return (New-HeadRefusal (''docs/HEAD-PLC-GATE.json could not be read: '' + $_.Exception.Message)) }' 'catch { }' @(
+    @{ name = 'plc-sim-names-the-unreadable-gate'; run = { $v = Invoke-S7BadDocs (New-S7Hb 'plc-sim' '"host": "127.0.0.1", "port": 5020, "bench_session": null'); ($v.threw -eq '') -and ($null -ne $v.r) -and ($v.r.backend -ceq 'refused') -and ([string]$v.r.why).Contains('HEAD-PLC-GATE.json could not be read') } }
+)
+Test-MutantW 'an-unreadable-residuals-document-is-ignored' 'Resolve-HeadBackend' 'catch { return (New-HeadRefusal (''docs/SAFETY-RESIDUALS.md could not be read: '' + $_.Exception.Message)) }' 'catch { }' @(
+    @{ name = 'plc-sim-names-the-unreadable-residuals'; run = { $v = Invoke-S7BadDocs (New-S7Hb 'plc-sim' '"host": "127.0.0.1", "port": 5020, "bench_session": null') $false $true; ($v.threw -eq '') -and ($null -ne $v.r) -and ($v.r.backend -ceq 'refused') -and ([string]$v.r.why).Contains('SAFETY-RESIDUALS.md could not be read') } }
+)
+Test-MutantW 'the-resolver-keeps-no-endpoint' 'Resolve-HeadBackend' 'if (($res.backend -ceq ''plc-sim'') -or ($res.backend -ceq ''plc-bench'')) { $script:headPlcEndpoint = $res.endpoint }' '$null = 0' @(
+    @{ name = 'the-stop-leg-keeps-the-boot-port'; run = { $s = Invoke-S7Scenario; $s.ep.ok -and ($s.ep.port -eq 5020) } },
+    @{ name = 'the-sidecar-keeps-the-boot-port'; run = { $s = Invoke-S7Scenario; $s.cfg.ok -and ($s.cfg.port -eq 5020) -and ($s.cfg.abort_hold_ms -eq 5000) } }
+)
+Test-MutantW 'the-sidecar-reader-rereads-the-file' 'Read-HeadLinkConfig' '$kept = $script:headPlcEndpoint' '$kept = $null' @(
+    @{ name = 'the-sidecar-gets-the-boot-endpoint'; run = { $s = Invoke-S7Scenario; $s.cfg.ok -and ($s.cfg.port -eq 5020) } }
+)
+Test-MutantW 'the-stop-leg-reader-rereads-the-file' 'Read-HeadPlcStopEndpoint' '$kept = $script:headPlcEndpoint' '$kept = $null' @(
+    @{ name = 'the-stop-leg-gets-the-boot-endpoint'; run = { $s = Invoke-S7Scenario; $s.ep.ok -and ($s.ep.port -eq 5020) } }
+)
+Test-MutantW 'the-address-row-rereads-the-file' 'Get-HeadPlcAddress' '$kept = $script:headPlcEndpoint' '$kept = $null' @(
+    @{ name = 'the-address-row-shows-the-boot-port'; run = { $s = Invoke-S7Scenario; ([int]$s.addr.port -eq 5020) } }
+)
+Test-MutantW 'the-arm-refusal-hides-the-cause' 'Get-HeadArmRefusal' 'if ([string]$script:headBackend -ceq ''refused'') {' 'if ($false) {' @(
+    @{ name = 'a-refused-backend-gives-its-cause'; run = { $b = $script:headBackend; $w = $script:headBackendWhy; $script:headBackend = 'refused'; $script:headBackendWhy = 'probe cause 77'; $t = [string](Get-HeadArmRefusal); $script:headBackend = $b; $script:headBackendWhy = $w; $t.Contains('probe cause 77') } }
+)
+$s7Strict = @(
+    @{ id = 'strict-ignores-trailing-commas'; from = 'if ($last -ceq '','') { return ''a comma stands before a closing bracket'' }'; t = '{"a": [1,]}' },
+    @{ id = 'strict-ignores-text-after-the-object'; from = 'if ($ended) { return ''text follows the end of the object'' }'; t = '{"a": 1} 5' },
+    @{ id = 'strict-ignores-a-leading-array'; from = 'if ($code -ne 123) { return ''it does not begin with an opening brace (a top-level array, or text before the object)'' }'; t = '[{"a": 1}]' },
+    @{ id = 'strict-ignores-bare-words'; from = 'return ''it holds a bare word that is not true, false or null'''; t = '{"a": yes}' },
+    @{ id = 'strict-ignores-doubled-commas'; from = 'return ''a comma stands where a value is needed'''; t = '{"a": 1,, "b": 2}' }
+)
+foreach ($sm in $s7Strict) {
+    $script:s7ProbeText = $sm.t
+    Test-MutantW $sm.id 'Test-HeadStrictObjectText' $sm.from '$null = 0' @(
+        @{ name = 'the-text-is-refused'; run = { (Test-HeadStrictObjectText $script:s7ProbeText) -cne '' } }
+    )
+}
+$script:headPlcCfg = $script:s7Saved.cfg; $script:headPlcEndpoint = $script:s7Saved.ep; $script:headPlcValvePolicy = $script:s7Saved.vp; $script:headT13Window = $script:s7Saved.t13
+$script:headRefusedPrefixes = $script:s7Saved.pfx; $script:headNicOnMachine = $script:s7Saved.nic; $script:headNetWatchOn = $script:s7Saved.nw; $script:headBackend = $script:s7Saved.be
+$script:headBackendWhy = $script:s7Saved.why; $script:headPlcInfoCache = $script:s7Saved.cache
+try { Remove-Item -LiteralPath $script:s7Tmp -Recurse -Force -ErrorAction Stop } catch { }
 try { Remove-HeadPlcSim } catch { }
 try { Remove-Item -LiteralPath $simDir -Recurse -Force -ErrorAction Stop } catch { }
 $script:headBackend = ''

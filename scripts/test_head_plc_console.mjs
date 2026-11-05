@@ -180,6 +180,14 @@ async function checks(source) {
     check(count(n.getEl('nozzlesGrid').innerHTML, '<b>Nozzle ') === 8 && n.ev('headCaps.parked.join()') === '5,7', 'plc-sim: a field without a count or a parked list gives eight nozzles with 5 and 7 parked');
     check(n.getEl('boards').innerHTML.includes('no address'), 'plc-sim: a field without an address says so and shows no vendor address');
   }
+  // 4b. combined review fix (g1 item 27): a refused backend carries the server's recorded cause, shown with the missing address; markup in it is blanked.
+  {
+    const r = await run(source, scenario({ kind: 'refused', host: '', port: 0, nozzles_effective: 8, parked: [5, 7], why: 'plc.port is not a port number from 1 to 65535 <b>x</b>' }));
+    const html = r.getEl('boards').innerHTML;
+    check(html.includes('no address (head backend refused: plc.port is not a port number from 1 to 65535') && !html.includes('<b>x</b>'), 'refused: the board list shows the recorded cause, with its markup blanked', html);
+    const q = await run(source, scenario({ kind: 'plc-sim', host: '', port: 0, nozzles_effective: 8, parked: [5, 7], why: 'not for a backend that is not refused' }));
+    check(!q.getEl('boards').innerHTML.includes('not for a backend'), 'plc-sim: a cause is shown for a refused backend only', q.getEl('boards').innerHTML);
+  }
   // 5. the board list: a server list has its vendor head entry replaced under a PLC, and is untouched under vendor-udp.
   {
     const list = [{ vendor: 'ZMotion ZMC303X', addr: '192.168.0.11:502' }, { vendor: 'Vendor Gantry Board', addr: '192.168.1.116:1000' }, { vendor: 'Vendor Head Controller', addr: '192.168.2.116:2000' }];
@@ -208,6 +216,8 @@ const mutants = [
   ['the Z chips ignore the count', 'Array.from({length:headCaps.count}, (_, i) => {', 'Array.from({length:12}, (_, i) => {'],
   ['the valve grid ignores the count', "for (const i of headNozzles()) {\n    const isVac = !!v[`v_${i}`];\n    html += `\n      <button", "for (let i = 1; i <= 12; i++) {\n    const isVac = !!v[`v_${i}`];\n    html += `\n      <button"],
   ['the board list keeps the vendor head board', 'if (/head/i.test(String(b.vendor)) || /:2000$/.test(String(b.addr))) { swapped = true; return row; }', 'if (false) { swapped = true; return row; }'],
+  ['the cause of a refused backend is not shown', "(headCaps.why ? ': ' + headCaps.why : '')", "''"],
+  ['the cause is not blanked of markup', ".replace(/[<>&\"']/g, ' ')", ""],
   ['the caps are applied from the answer after the heading is drawn from nothing', 'setHeadCaps(m.head_backend);\n  applyHeadCaps();', 'applyHeadCaps();'],
 ];
 const scriptText = scriptMatch[1];

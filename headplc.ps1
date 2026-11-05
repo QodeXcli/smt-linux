@@ -991,9 +991,33 @@ function Get-HeadPropertyNames($obj) {
 function Get-HeadPropertyValue($obj, [string]$name) {
     if ($null -eq $obj -or -not ($obj -is [System.Management.Automation.PSCustomObject])) { return $null }
     foreach ($p in $obj.PSObject.Properties) {
-        if ($p.Name -ceq $name) { return ,$p.Value }
+        # Combined review fix (g1 item 12): the name is compared ordinally. -ceq is case-sensitive but still culture-sensitive, so a key spelt with a soft hyphen or a
+        # zero-width character matched its plain name here and was then looked up by other readers as a different key.
+        if ([string]::Equals([string]$p.Name, $name, [System.StringComparison]::Ordinal)) { return ,$p.Value }
     }
     return $null
+}
+
+# Combined review fix (g1 item 12): ordinal string equality for text that comes from a file. -ceq and -cne are case-sensitive but culture-sensitive: under pwsh 7.4
+# (ICU) a soft hyphen or a zero-width character inside a word compares equal to the plain word, so 'dr<U+00AD>op' passed as 'drop' and then missed the ordinal
+# hashtable that maps a policy name to its code, where $null cast to 0 meant hold. True only for a string equal to $b code point for code point.
+function Test-HeadOrdinalEq($a, [string]$b) {
+    if (-not ($a -is [string])) { return $false }
+    return [bool][string]::Equals([string]$a, $b, [System.StringComparison]::Ordinal)
+}
+
+# The member of $list that equals the text ordinally (the member itself, so the caller holds the canonical literal), or $null.
+function Get-HeadOrdinalMember($text, $list) {
+    if (-not ($text -is [string])) { return $null }
+    foreach ($m in @($list)) {
+        if ([string]::Equals([string]$text, [string]$m, [System.StringComparison]::Ordinal)) { return [string]$m }
+    }
+    return $null
+}
+
+# Whether $list holds the text, compared ordinally.
+function Test-HeadOrdinalIn($text, $list) {
+    return [bool]($null -ne (Get-HeadOrdinalMember $text $list))
 }
 
 # A refusal in the shape Resolve-HeadBackendText returns.
@@ -1076,7 +1100,7 @@ function Get-HeadT13Problems($win, [DateTime]$nowUtc) {
     }
     $names = Get-HeadPropertyNames $win
     foreach ($k in @('from', 'to', 'operator', 'max_minutes')) {
-        if ($names -cnotcontains $k) { [void]$problems.Add('the t13_window has no ' + $k) }
+        if (-not (Test-HeadOrdinalIn $k $names)) { [void]$problems.Add('the t13_window has no ' + $k) }
     }
     $from = Read-HeadUtcText (Get-HeadPropertyValue $win 'from')
     $to = Read-HeadUtcText (Get-HeadPropertyValue $win 'to')
@@ -1143,22 +1167,22 @@ function Get-HeadGateProblems($gate) {
     }
     $names = Get-HeadPropertyNames $gate
     foreach ($k in $script:HeadGateKeys) {
-        if ($names -cnotcontains $k) { [void]$problems.Add("gate file key '" + $k + "' is missing") }
+        if (-not (Test-HeadOrdinalIn $k $names)) { [void]$problems.Add("gate file key '" + $k + "' is missing") }
     }
     foreach ($n in $names) {
-        if ($script:HeadGateKeys -cnotcontains $n) { [void]$problems.Add("gate file has an unknown key '" + $n + "'") }
+        if (-not (Test-HeadOrdinalIn $n $script:HeadGateKeys)) { [void]$problems.Add("gate file has an unknown key '" + $n + "'") }
     }
     $schema = Get-HeadPropertyValue $gate 'schema'
     if ((-not (($schema -is [int]) -or ($schema -is [long]))) -or ($schema -ne 1)) { [void]$problems.Add('gate file schema must be the integer 1') }
     $verdict = Get-HeadPropertyValue $gate 'verdict'
-    if ((-not ($verdict -is [string])) -or (-not ((($verdict -ceq 'NO-GO')) -or ($verdict -ceq 'GO')))) { [void]$problems.Add("gate file verdict must be 'NO-GO' or 'GO'") }
+    if ((-not ($verdict -is [string])) -or (-not ((Test-HeadOrdinalEq $verdict 'NO-GO') -or (Test-HeadOrdinalEq $verdict 'GO')))) { [void]$problems.Add("gate file verdict must be 'NO-GO' or 'GO'") }
     $gates = Get-HeadPropertyValue $gate 'gates'
     if (-not ($gates -is [System.Management.Automation.PSCustomObject])) {
         [void]$problems.Add('gate file gates must be an object')
     } else {
         $gn = Get-HeadPropertyNames $gates
         foreach ($g in $script:HeadGateNames) {
-            if ($gn -cnotcontains $g) { [void]$problems.Add('gate ' + $g + ' is missing') }
+            if (-not (Test-HeadOrdinalIn $g $gn)) { [void]$problems.Add('gate ' + $g + ' is missing') }
             elseif (-not ((Get-HeadPropertyValue $gates $g) -is [string])) { [void]$problems.Add('gate ' + $g + ' must be a string') }
         }
     }
@@ -1178,7 +1202,7 @@ function Get-HeadGateProblems($gate) {
 function Test-HeadGateGo($gate, [string]$residualsText) {
     $problems = New-Object System.Collections.ArrayList
     $verdict = Get-HeadPropertyValue $gate 'verdict'
-    if ($verdict -cne 'GO') { return $problems.ToArray() }
+    if (-not (Test-HeadOrdinalEq $verdict 'GO')) { return $problems.ToArray() }
     $body = Get-HeadGateBody $residualsText
     if ($null -eq $body) {
         [void]$problems.Add('a GO needs exactly one begin marker and one end marker in docs/SAFETY-RESIDUALS.md, the end after the begin')
@@ -1234,29 +1258,175 @@ function Start-HeadNetWatch {
 
 # ------------------------------------------------------------ resolution
 
+# Combined review fix (g1 item 24): whether a JSON text is exactly one strict JSON object, as the text itself, before it is parsed. Returns '' when it is, else the
+# reason. ConvertFrom-Json is lenient under pwsh 7 (it unrolls a one-element top-level array into its element, and takes comments, trailing commas and single
+# quotes) and strict under Windows PowerShell 5.1 and in the Rust and Python readers of the same file, so the same file could select plc-sim on one machine and be
+# refused on another, and the Rust console would read it as not vendor-udp. The checks: the text begins with an opening brace, nothing but white space follows the
+# object that brace opens, no comment, no single-quoted string, no comma before a closing bracket or where a value is needed, and no bare word but true, false and
+# null. It decides nothing else: ConvertFrom-Json still has to parse what this lets through. Reads nothing, sends nothing.
+function Test-HeadStrictObjectText([string]$text) {
+    if ([string]::IsNullOrEmpty($text)) { return 'the text is empty' }
+    $n = $text.Length
+    $depth = 0
+    $started = $false
+    $ended = $false
+    $inStr = $false
+    $last = ' '
+    $i = 0
+    while ($i -lt $n) {
+        $code = [int]$text[$i]
+        if ($inStr) {
+            if ($code -eq 92) { $i = $i + 2; continue }
+            if ($code -eq 34) { $inStr = $false; $last = 'v' }
+            $i++
+            continue
+        }
+        if (($code -eq 32) -or ($code -eq 9) -or ($code -eq 10) -or ($code -eq 13)) { $i++; continue }
+        if ($ended) { return 'text follows the end of the object' }
+        if (-not $started) {
+            if ($code -ne 123) { return 'it does not begin with an opening brace (a top-level array, or text before the object)' }
+            $started = $true
+            $depth = 1
+            $last = '{'
+            $i++
+            continue
+        }
+        if ($code -eq 34) { $inStr = $true; $i++; continue }
+        if (($code -eq 123) -or ($code -eq 91)) { $depth++; $last = [string][char]$code; $i++; continue }
+        if (($code -eq 125) -or ($code -eq 93)) {
+            if ($last -ceq ',') { return 'a comma stands before a closing bracket' }
+            $depth--
+            $last = 'v'
+            if ($depth -eq 0) { $ended = $true }
+            $i++
+            continue
+        }
+        if ($code -eq 44) {
+            if (($last -ceq ',') -or ($last -ceq '{') -or ($last -ceq '[') -or ($last -ceq ':')) { return 'a comma stands where a value is needed' }
+            $last = ','
+            $i++
+            continue
+        }
+        if ($code -eq 58) { $last = ':'; $i++; continue }
+        if ($code -eq 47) { return 'it holds a comment' }
+        if ($code -eq 39) { return 'it holds a single-quoted string' }
+        $isTok = ((($code -ge 48) -and ($code -le 57)) -or (($code -ge 65) -and ($code -le 90)) -or (($code -ge 97) -and ($code -le 122)) -or ($code -eq 43) -or ($code -eq 45) -or ($code -eq 46))
+        if ($isTok) {
+            $j = $i
+            while ($j -lt $n) {
+                $cj = [int]$text[$j]
+                if ((($cj -ge 48) -and ($cj -le 57)) -or (($cj -ge 65) -and ($cj -le 90)) -or (($cj -ge 97) -and ($cj -le 122)) -or ($cj -eq 43) -or ($cj -eq 45) -or ($cj -eq 46)) { $j++ } else { break }
+            }
+            $tok = $text.Substring($i, $j - $i)
+            $first = [int]$tok[0]
+            if ((($first -ge 65) -and ($first -le 90)) -or (($first -ge 97) -and ($first -le 122))) {
+                if (($tok -cne 'true') -and ($tok -cne 'false') -and ($tok -cne 'null')) { return 'it holds a bare word that is not true, false or null' }
+            }
+            $last = 'v'
+            $i = $j
+            continue
+        }
+        return 'it holds a character that JSON does not allow outside a string'
+    }
+    if ($inStr) { return 'a string is not closed' }
+    if (-not $ended) { return 'the object is not closed' }
+    return ''
+}
+
+# The PLC endpoint a sidecar and the stop leg are started with, from a parsed head-backend.json, validated once (combined review fix, g1 items 3 and 23). $mode is
+# plc-sim or plc-bench. Returns @{ ok; host; port; abort_hold_ms; python; mode; why }. The checks are the ones that Read-HeadPlcStopEndpoint and Read-HeadLinkConfig made
+# at every start and the resolver did not make: plc.port a whole number from 1 to 65535, plc.host a literal IPv4 address (and, under plc-sim, the loopback 127.0.0.1;
+# ::1 is not an IPv4 literal and was never usable), link.python an absolute path, and plc.abort_hold_ms (absent gives 5000) a whole number from 1 to 60000. The reasons
+# are the readers' own. $forSidecar false checks the host and the port only (the stop leg's reader, which has never needed link.python or the hold). Reads nothing and
+# sends nothing.
+function Get-HeadPlcEndpointFromConfig($hb, [string]$mode, [bool]$forSidecar = $true) {
+    $bad = @{ ok = $false; host = ''; port = 0; abort_hold_ms = 0; python = ''; mode = $mode; why = '' }
+    $plc = Get-HeadPropertyValue $hb 'plc'
+    $h = [string](Get-HeadPropertyValue $plc 'host')
+    $p = Get-HeadPropertyValue $plc 'port'
+    $port = 0
+    $parsed = [int]::TryParse([string]$p, [System.Globalization.NumberStyles]::Integer, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$port)
+    if ((-not $parsed) -or ($port -lt 1) -or ($port -gt 65535)) {
+        $bad.why = 'plc.port is not a port number from 1 to 65535'
+        return $bad
+    }
+    if (-not (Test-HeadIpv4Literal $h)) {
+        $bad.why = 'plc.host is not a literal IPv4 address'
+        return $bad
+    }
+    if (($mode -ceq 'plc-sim') -and (-not (Test-HeadLoopbackLiteral $h))) {
+        $bad.why = 'plc-sim needs plc.host 127.0.0.1 (a loopback IPv4 literal; ::1 is not one)'
+        return $bad
+    }
+    if (-not $forSidecar) {
+        return @{ ok = $true; host = $h; port = $port; abort_hold_ms = 0; python = ''; mode = $mode; why = 'plc.host and plc.port are read' }
+    }
+    $python = [string](Get-HeadPropertyValue (Get-HeadPropertyValue $hb 'link') 'python')
+    if (-not (Test-HeadLinkPython $python)) {
+        $bad.why = 'link.python is not an absolute path'
+        return $bad
+    }
+    # Step S9b (docs/HEAD-BACKEND.md section 3.5): plc.abort_hold_ms. Absent gives the default, 5000 ms. Present must be a JSON whole number from 1 to 60000; a null, a
+    # string, a fraction or a boolean is refused (fail closed).
+    $abortHoldMs = 5000
+    $hasAbortHold = $false
+    if ($plc -is [System.Management.Automation.PSCustomObject]) {
+        foreach ($pp in $plc.PSObject.Properties) { if ([string]::Equals([string]$pp.Name, 'abort_hold_ms', [System.StringComparison]::Ordinal)) { $hasAbortHold = $true } }
+    }
+    if ($hasAbortHold) {
+        $raw = Get-HeadPropertyValue $plc 'abort_hold_ms'
+        $isWhole = (($raw -is [int]) -or ($raw -is [long]))
+        if ((-not $isWhole) -or ($raw -lt 1) -or ($raw -gt 60000)) {
+            $bad.why = 'plc.abort_hold_ms must be a whole number of milliseconds from 1 to 60000 in head-backend.json, so no sidecar is started'
+            return $bad
+        }
+        $abortHoldMs = [int]$raw
+    }
+    return @{ ok = $true; host = $h; port = $port; abort_hold_ms = $abortHoldMs; python = $python; mode = $mode; why = 'plc.host, plc.port, link.python and plc.abort_hold_ms are read' }
+}
+
+# The first half of the resolver, on the head-backend.json text alone (docs/HEAD-BACKEND.md sections 1.1 and 1.2): the text is one strict JSON object, the keys are
+# known, the schema is 1 and head.backend names a mode. Returns @{ ok; why; hb; mode }; ok is false, with the reason, for anything not understood. mode is the canonical
+# literal of the list, matched ordinally (combined review fix, g1 item 12). It reads no document: vendor-udp needs none (combined review fix, g1 item 11).
+function Read-HeadBackendRequest([string]$hbText) {
+    $no = @{ ok = $false; why = ''; hb = $null; mode = '' }
+    $strict = Test-HeadStrictObjectText $hbText
+    if ($strict -ne '') { $no.why = 'head-backend.json is not one strict JSON object: ' + $strict; return $no }
+    $hb = $null
+    try { $hb = ConvertFrom-Json -InputObject $hbText } catch { $no.why = 'head-backend.json is not valid JSON'; return $no }
+    if (-not ($hb -is [System.Management.Automation.PSCustomObject])) { $no.why = 'head-backend.json is not one JSON object'; return $no }
+    foreach ($k in (Get-HeadPropertyNames $hb)) {
+        if (-not (Test-HeadOrdinalIn $k $script:HeadBackendTopKeys)) { $no.why = "head-backend.json has an unknown key '" + $k + "'"; return $no }
+    }
+    $schema = Get-HeadPropertyValue $hb 'schema'
+    if ((-not (($schema -is [int]) -or ($schema -is [long]))) -or ($schema -ne 1)) { $no.why = 'head-backend.json schema must be the integer 1'; return $no }
+    $head = Get-HeadPropertyValue $hb 'head'
+    $backend = Get-HeadPropertyValue $head 'backend'
+    $mode = Get-HeadOrdinalMember $backend $script:HeadBackendModes
+    if ($null -eq $mode) {
+        $no.why = 'head.backend must be one of vendor-udp, plc-sim, plc-bench, plc-t13, plc-machine'
+        return $no
+    }
+    return @{ ok = $true; why = ''; hb = $hb; mode = $mode }
+}
+
 # The resolver on texts (docs/HEAD-BACKEND.md sections 1.1 to 1.4). It returns a hashtable: backend (one of vendor-udp,
-# plc-sim, plc-bench, plc-t13, refused), why (text for the operator and the journal), and t13 (the window, for plc-t13).
+# plc-sim, plc-bench, plc-t13, refused), why (text for the operator and the journal), and t13 (the window, for plc-t13). For plc-sim and plc-bench it
+# also returns plc (the block) and endpoint (Get-HeadPlcEndpointFromConfig's answer, validated once; combined review fix, g1 items 3 and 23).
 # $prefixes are the refused /24s. $nicOnMachine is the NIC check at startup. Anything not understood is refused, and nothing
 # falls back to vendor-udp.
 function Resolve-HeadBackendText([string]$hbText, [string]$gateText, [string]$residualsText, [DateTime]$nowUtc, $prefixes, [bool]$nicOnMachine) {
-    $hb = $null
-    try { $hb = ConvertFrom-Json -InputObject $hbText } catch { return (New-HeadRefusal 'head-backend.json is not valid JSON') }
-    if (-not ($hb -is [System.Management.Automation.PSCustomObject])) { return (New-HeadRefusal 'head-backend.json is not one JSON object') }
-    foreach ($k in (Get-HeadPropertyNames $hb)) {
-        if ($script:HeadBackendTopKeys -cnotcontains $k) { return (New-HeadRefusal ("head-backend.json has an unknown key '" + $k + "'")) }
-    }
-    $schema = Get-HeadPropertyValue $hb 'schema'
-    if ((-not (($schema -is [int]) -or ($schema -is [long]))) -or ($schema -ne 1)) { return (New-HeadRefusal 'head-backend.json schema must be the integer 1') }
-    $head = Get-HeadPropertyValue $hb 'head'
-    $backend = Get-HeadPropertyValue $head 'backend'
-    if ((-not ($backend -is [string])) -or ($script:HeadBackendModes -cnotcontains $backend)) {
-        return (New-HeadRefusal 'head.backend must be one of vendor-udp, plc-sim, plc-bench, plc-t13, plc-machine')
-    }
+    $req = Read-HeadBackendRequest $hbText
+    if (-not $req.ok) { return (New-HeadRefusal ([string]$req.why)) }
+    $hb = $req.hb
+    $backend = [string]$req.mode
     if ($backend -ceq 'vendor-udp') {
         return @{ backend = 'vendor-udp'; why = 'head-backend.json says vendor-udp'; t13 = $null }
     }
 
     # From here a PLC backend was asked for, so the gate must be read and must check out.
+    $gateStrict = Test-HeadStrictObjectText $gateText
+    if ($gateStrict -ne '') { return (New-HeadRefusal ('docs/HEAD-PLC-GATE.json is not one strict JSON object: ' + $gateStrict)) }
     $gate = $null
     try { $gate = ConvertFrom-Json -InputObject $gateText } catch { return (New-HeadRefusal 'docs/HEAD-PLC-GATE.json is not valid JSON') }
     $gateProblems = @(Get-HeadGateProblems $gate)
@@ -1269,7 +1439,7 @@ function Resolve-HeadBackendText([string]$hbText, [string]$gateText, [string]$re
     $plc = Get-HeadPropertyValue $hb 'plc'
     if (-not ($plc -is [System.Management.Automation.PSCustomObject])) { return (New-HeadRefusal 'a PLC backend needs a plc object in head-backend.json') }
     foreach ($k in (Get-HeadPropertyNames $plc)) {
-        if ($script:HeadPlcKeys -cnotcontains $k) { return (New-HeadRefusal ("plc has an unknown key '" + $k + "'")) }
+        if (-not (Test-HeadOrdinalIn $k $script:HeadPlcKeys)) { return (New-HeadRefusal ("plc has an unknown key '" + $k + "'")) }
     }
     $plcHost = [string](Get-HeadPropertyValue $plc 'host')
 
@@ -1279,9 +1449,12 @@ function Resolve-HeadBackendText([string]$hbText, [string]$gateText, [string]$re
     if (-not $vp.ok) { return (New-HeadRefusal ([string]$vp.why)) }
 
     if ($backend -ceq 'plc-sim') {
-        if (-not (Test-HeadLoopbackLiteral $plcHost)) { return (New-HeadRefusal 'plc-sim needs plc.host 127.0.0.1 or ::1') }
+        # Combined review fix (g1 items 3 and 23): the endpoint is validated here, with the checks the readers made at every start, so a file that no reader can use
+        # resolves refused with the reason, and the sidecar and the stop leg are later given the values checked now.
+        $ep = Get-HeadPlcEndpointFromConfig $hb 'plc-sim'
+        if (-not $ep.ok) { return (New-HeadRefusal ([string]$ep.why)) }
         if ($nicOnMachine) { return (New-HeadRefusal 'machine evidence at startup under plc-sim: a local NIC on a machine /24') }
-        return @{ backend = 'plc-sim'; why = 'head-backend.json selects plc-sim (mock PLC, no machine)'; t13 = $null; plc = $plc; valve_policy = [string]$vp.name }
+        return @{ backend = 'plc-sim'; why = 'head-backend.json selects plc-sim (mock PLC, no machine)'; t13 = $null; plc = $plc; valve_policy = [string]$vp.name; endpoint = $ep }
     }
 
     if ($backend -ceq 'plc-bench') {
@@ -1295,11 +1468,13 @@ function Resolve-HeadBackendText([string]$hbText, [string]$gateText, [string]$re
         $benchList = Get-HeadPropertyValue $gate 'bench_sessions'
         $found = $false
         foreach ($b in @($benchList)) {
-            if ((Get-HeadPropertyValue $b 'id') -ceq $session) { $found = $true }
+            if (Test-HeadOrdinalEq (Get-HeadPropertyValue $b 'id') $session) { $found = $true }
         }
         if (-not $found) { return (New-HeadRefusal 'plc.bench_session names no entry in the gate file bench_sessions') }
+        $ep = Get-HeadPlcEndpointFromConfig $hb 'plc-bench'
+        if (-not $ep.ok) { return (New-HeadRefusal ([string]$ep.why)) }
         if ($nicOnMachine) { return (New-HeadRefusal 'machine evidence at startup under plc-bench: a local NIC on a machine /24') }
-        return @{ backend = 'plc-bench'; why = 'head-backend.json selects plc-bench (bench session, no machine)'; t13 = $null; plc = $plc; valve_policy = [string]$vp.name }
+        return @{ backend = 'plc-bench'; why = 'head-backend.json selects plc-bench (bench session, no machine)'; t13 = $null; plc = $plc; valve_policy = [string]$vp.name; endpoint = $ep }
     }
 
     if ($backend -ceq 'plc-t13') {
@@ -1321,11 +1496,22 @@ function Resolve-HeadBackend([string]$hbPath, [string]$gatePath, [string]$residu
     $utf8 = New-Object System.Text.UTF8Encoding($false, $true)
     $hbText = [System.IO.File]::ReadAllText($hbPath, $utf8)
     $gateText = ''
-    if (Test-Path -LiteralPath $gatePath) { $gateText = [System.IO.File]::ReadAllText($gatePath, $utf8) }
     $residualsText = ''
-    if (Test-Path -LiteralPath $residualsPath) { $residualsText = [System.IO.File]::ReadAllText($residualsPath, $utf8) }
+    # Combined review fix (g1 item 11): the mode is read first, and the gate and residuals documents are read only for a PLC mode, each read failing closed for that
+    # mode only (a refusal that names the document). An explicit vendor-udp, and a head-backend.json that is refused on its own text, touch neither document, so an
+    # unreadable document can no longer turn a machine that never opted into a PLC into a refused one.
+    $req = Read-HeadBackendRequest $hbText
+    if ($req.ok -and ([string]$req.mode -cne 'vendor-udp')) {
+        try {
+            if (Test-Path -LiteralPath $gatePath) { $gateText = [System.IO.File]::ReadAllText($gatePath, $utf8) }
+        } catch { return (New-HeadRefusal ('docs/HEAD-PLC-GATE.json could not be read: ' + $_.Exception.Message)) }
+        try {
+            if (Test-Path -LiteralPath $residualsPath) { $residualsText = [System.IO.File]::ReadAllText($residualsPath, $utf8) }
+        } catch { return (New-HeadRefusal ('docs/SAFETY-RESIDUALS.md could not be read: ' + $_.Exception.Message)) }
+    }
     $prefixes = Get-HeadRefusedPrefixes $zmcIp $gantryIp $headIp
     $script:headRefusedPrefixes = $prefixes
+    $script:headPlcEndpoint = $null
     $res = Resolve-HeadBackendText $hbText $gateText $residualsText ([DateTime]::UtcNow) $prefixes $false
     if (($res.backend -cne 'vendor-udp') -and ($res.backend -cne 'refused')) {
         try { [void](Start-HeadNetWatch) } catch { return (New-HeadRefusal ('the NIC watcher did not start: ' + $_.Exception.Message)) }
@@ -1336,6 +1522,10 @@ function Resolve-HeadBackend([string]$hbPath, [string]$gatePath, [string]$residu
     # The plc block, kept for the translator's scale and motion values (step S9). Only the two PLC backends that build a link keep it.
     $script:headPlcCfg = $null
     if (($res.backend -ceq 'plc-sim') -or ($res.backend -ceq 'plc-bench')) { $script:headPlcCfg = $res.plc }
+    # Combined review fix (g1 items 3 and 23): the endpoint the resolver validated, kept for the stop leg and the sidecar, which are started from this copy and not from a
+    # second read of the file. Editing head-backend.json while the server runs therefore changes neither (a restart is needed), as docs/HEAD-BACKEND.md section 1.2 says.
+    $script:headPlcEndpoint = $null
+    if (($res.backend -ceq 'plc-sim') -or ($res.backend -ceq 'plc-bench')) { $script:headPlcEndpoint = $res.endpoint }
     # Step S14: the resolved vacuum-on-stop policy name, kept for the two backends that build a link (as headPlcCfg is). Get-HeadPlcResolvedValvePolicy
     # reads it. It is empty for every other backend, and for a refused one.
     $script:headPlcValvePolicy = ''
@@ -1992,6 +2182,14 @@ function Set-HeadPlcRestartLoss($restart, $tickets) {
 # The text Invoke-Arm sets when the backend is not vendor-udp. It refuses before any halt is released, so the feeders and the
 # door stay halted (step S11 completes the arm sequence and the Reset route's check).
 function Get-HeadArmRefusal {
+    # Combined review fix (g1 item 27): the cause that was recorded when the backend became refused (headBackendWhy) is part of the text, so an operator can tell a
+    # harmless misconfiguration from machine evidence appearing on a bench PLC. "head PLC not wired" stays for the backends that are not refused (plc-t13 and the like),
+    # where nothing was refused and the PLC really is not wired. The text still begins "head_backend_refused: ", which the journal rule reads.
+    if ([string]$script:headBackend -ceq 'refused') {
+        $w = [string]$script:headBackendWhy
+        if ($w -eq '') { $w = 'no reason was recorded' }
+        return ('head_backend_refused: head backend is refused: ' + $w)
+    }
     return ('head_backend_refused: head backend is ' + [string]$script:headBackend + ': head PLC not wired')
 }
 
@@ -2043,6 +2241,9 @@ $script:headPlcInfoCache = $null
 # The head PLC's address from head-backend.json, as @{ path; host; port }. host is '' unless plc.host is a literal IPv4 address, and port is 0
 # unless plc.port is a whole number from 1 to 65535. A file that cannot be read gives '' and 0, and that is kept too, so a poll does not read it again.
 function Get-HeadPlcAddress([string]$hbPath) {
+    # Combined review fix (g1 item 3): under plc-sim and plc-bench the address shown is the one the resolver validated and the stop leg and the sidecar use.
+    $kept = $script:headPlcEndpoint
+    if ($null -ne $kept) { return @{ path = $hbPath; host = [string]$kept.host; port = [int]$kept.port } }
     $c = $script:headPlcInfoCache
     if (($null -ne $c) -and ([string]$c.path -ceq $hbPath)) { return $c }
     $h = ''
@@ -2106,6 +2307,10 @@ function Get-HeadPlcLinkRow([string]$hbPath, [double]$nowMs) {
 $script:HeadPlcStopLegType = 'SmtHeadPlc.V1.HeadPlcStopLeg'
 $script:headPlcStopType = ''
 $script:headPlcStopWhy = 'the head PLC stop leg is not started'
+# Combined review fix (g1 items 3 and 23): the endpoint Resolve-HeadBackend validated (@{ ok; host; port; abort_hold_ms; python; mode; why }), or $null when no resolver
+# ran or the backend is not plc-sim or plc-bench. Read-HeadPlcStopEndpoint and Read-HeadLinkConfig answer from it, so the sidecar and the stop leg are started with the
+# values that were checked at boot and cannot name two different PLCs after head-backend.json is edited. With $null they read and check the file, as before.
+$script:headPlcEndpoint = $null
 
 # The head PLC's address for the stop leg, read from head-backend.json (plc.host and plc.port). The resolver has checked that file already,
 # but it returns only the backend, the window and the reason, so the leg reads the two values again. Returns @{ ok; host; port; why }.
@@ -2113,16 +2318,17 @@ $script:headPlcStopWhy = 'the head PLC stop leg is not started'
 # address, for a port outside 1 to 65535, and under plc-sim for a host that is not a loopback literal.
 function Read-HeadPlcStopEndpoint([string]$hbPath) {
     $bad = @{ ok = $false; host = ''; port = 0; why = '' }
+    # Combined review fix (g1 items 3 and 23): the endpoint the resolver validated at boot is used when there is one; the file is read again only when none was kept.
+    $kept = $script:headPlcEndpoint
+    if ($null -ne $kept) {
+        return @{ ok = $true; host = [string]$kept.host; port = [int]$kept.port; why = 'plc.host and plc.port as the resolver validated them at startup' }
+    }
     $mode = ''
-    $h = ''
-    $p = $null
+    $hb = $null
     try {
         $utf8 = New-Object System.Text.UTF8Encoding($false, $true)
         $hb = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($hbPath, $utf8))
         $mode = [string](Get-HeadPropertyValue (Get-HeadPropertyValue $hb 'head') 'backend')
-        $plc = Get-HeadPropertyValue $hb 'plc'
-        $h = [string](Get-HeadPropertyValue $plc 'host')
-        $p = Get-HeadPropertyValue $plc 'port'
     } catch {
         $bad.why = 'head-backend.json could not be read for the stop leg: ' + $_.Exception.Message
         return $bad
@@ -2131,20 +2337,9 @@ function Read-HeadPlcStopEndpoint([string]$hbPath) {
         $bad.why = 'head.backend is ' + $mode + ', so the stop leg is not started'
         return $bad
     }
-    $port = 0
-    if ((-not [int]::TryParse([string]$p, [ref]$port)) -or ($port -lt 1) -or ($port -gt 65535)) {
-        $bad.why = 'plc.port is not a port number from 1 to 65535'
-        return $bad
-    }
-    if (-not (Test-HeadIpv4Literal $h)) {
-        $bad.why = 'plc.host is not a literal IPv4 address'
-        return $bad
-    }
-    if (($mode -ceq 'plc-sim') -and (-not (Test-HeadLoopbackLiteral $h))) {
-        $bad.why = 'plc-sim needs plc.host 127.0.0.1 or ::1'
-        return $bad
-    }
-    return @{ ok = $true; host = $h; port = $port; why = 'plc.host and plc.port read from head-backend.json' }
+    $ep = Get-HeadPlcEndpointFromConfig $hb $mode $false
+    if (-not $ep.ok) { $bad.why = [string]$ep.why; return $bad }
+    return @{ ok = $true; host = [string]$ep.host; port = [int]$ep.port; why = 'plc.host and plc.port read from head-backend.json' }
 }
 
 # Starts the head PLC stop leg for this run (step S6): under plc-sim and plc-bench only. It compiles the leg's source with Add-Type when the
@@ -2544,37 +2739,23 @@ function Read-HeadLinkConfig([string]$hbPath) {
         $bad.why = 'the head backend is ' + [string]$script:headBackend + ', so no sidecar is started'
         return $bad
     }
-    $ep = Read-HeadPlcStopEndpoint $hbPath
-    if (-not $ep.ok) { $bad.why = [string]$ep.why; return $bad }
-    $python = ''
-    $plcBlock = $null
+    # Combined review fix (g1 items 3 and 23): the values the resolver validated at boot are used when there are any, so a sidecar start, a supervisor restart and an
+    # operator Reconnect cannot name a different PLC than the stop leg. Without them (no resolver ran) the file is read and checked by the same function.
+    $kept = $script:headPlcEndpoint
+    if ($null -ne $kept) {
+        return @{ ok = $true; python = [string]$kept.python; host = [string]$kept.host; port = [int]$kept.port; mode = [string]$script:headBackend; abort_hold_ms = [int]$kept.abort_hold_ms; why = 'link.python, the PLC endpoint and plc.abort_hold_ms as the resolver validated them at startup' }
+    }
+    $hb = $null
     try {
         $utf8 = New-Object System.Text.UTF8Encoding($false, $true)
         $hb = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($hbPath, $utf8))
-        $python = [string](Get-HeadPropertyValue (Get-HeadPropertyValue $hb 'link') 'python')
-        $plcBlock = Get-HeadPropertyValue $hb 'plc'
     } catch {
         $bad.why = 'head-backend.json could not be read for the sidecar: ' + $_.Exception.Message
         return $bad
     }
-    if (-not (Test-HeadLinkPython $python)) { $bad.why = 'link.python is not an absolute path'; return $bad }
-    # Step S9b (docs/HEAD-BACKEND.md section 3.5): plc.abort_hold_ms. Absent gives the default, 5000 ms. Present must be a JSON whole number
-    # from 1 to 60000; a null, a string, a fraction or a boolean is refused, and the sidecar is not started (fail closed).
-    $abortHoldMs = 5000
-    $hasAbortHold = $false
-    if ($plcBlock -is [System.Management.Automation.PSCustomObject]) {
-        foreach ($pp in $plcBlock.PSObject.Properties) { if ($pp.Name -ceq 'abort_hold_ms') { $hasAbortHold = $true } }
-    }
-    if ($hasAbortHold) {
-        $raw = Get-HeadPropertyValue $plcBlock 'abort_hold_ms'
-        $isWhole = (($raw -is [int]) -or ($raw -is [long]))
-        if ((-not $isWhole) -or ($raw -lt 1) -or ($raw -gt 60000)) {
-            $bad.why = 'plc.abort_hold_ms must be a whole number of milliseconds from 1 to 60000 in head-backend.json, so no sidecar is started'
-            return $bad
-        }
-        $abortHoldMs = [int]$raw
-    }
-    return @{ ok = $true; python = $python; host = [string]$ep.host; port = [int]$ep.port; mode = [string]$script:headBackend; abort_hold_ms = $abortHoldMs; why = 'link.python, the PLC endpoint and plc.abort_hold_ms are read' }
+    $ep = Get-HeadPlcEndpointFromConfig $hb ([string]$script:headBackend)
+    if (-not $ep.ok) { $bad.why = [string]$ep.why; return $bad }
+    return @{ ok = $true; python = [string]$ep.python; host = [string]$ep.host; port = [int]$ep.port; mode = [string]$script:headBackend; abort_hold_ms = [int]$ep.abort_hold_ms; why = 'link.python, the PLC endpoint and plc.abort_hold_ms are read' }
 }
 
 # Ends a process that is still running, and disposes it. Never throws.
@@ -3545,6 +3726,13 @@ function Get-HeadPlcZDownGate($facts) {
 
 # The codes of enums.valve_policy in head-plc/regmap.json (HOLD 0, DROP 1). scripts/test_head_backend_resolve.ps1 pins this table against that file.
 $script:HeadPlcValvePolicyCodes = @{ hold = 0; drop = 1 }
+# Combined review fix (g1 item 12): the register code of a policy name, or -1 for a name that is not a key of the table. A missing key used to read as $null, and $null
+# cast to [int] is 0, which is hold: a name that slipped past the checks above was then armed, and read back, as hold. -1 is refused by every caller.
+function Get-HeadPlcValvePolicyCode($name) {
+    if (-not ($name -is [string])) { return -1 }
+    if (-not $script:HeadPlcValvePolicyCodes.ContainsKey([string]$name)) { return -1 }
+    return [int]$script:HeadPlcValvePolicyCodes[[string]$name]
+}
 # The gate whose record drop waits for, and the string that records it (pending decision 12). The committed gate file says open for every gate.
 $script:HeadPlcValveDropGate = 'G3'
 $script:HeadPlcGateRecorded = 'pass'
@@ -3561,24 +3749,31 @@ function Get-HeadPlcValvePolicy($plc, $gate) {
         return @{ ok = $false; name = ''; code = -1; why = 'plc.valve_policy_on_stop cannot be read: the plc block is not an object' }
     }
     $present = $false
-    foreach ($pp in $plc.PSObject.Properties) { if ($pp.Name -ceq 'valve_policy_on_stop') { $present = $true } }
+    foreach ($pp in $plc.PSObject.Properties) { if ([string]::Equals([string]$pp.Name, 'valve_policy_on_stop', [System.StringComparison]::Ordinal)) { $present = $true } }
     $name = 'hold'
     if ($present) {
         $raw = Get-HeadPropertyValue $plc 'valve_policy_on_stop'
-        if ((-not ($raw -is [string])) -or (($raw -cne 'hold') -and ($raw -cne 'drop'))) {
+        # Combined review fix (g1 item 12): the value is matched ordinally against the two literals, and the literal that matched replaces it. -ceq/-cne are
+        # culture-sensitive, so a value with a soft hyphen or a zero-width character inside 'drop' used to pass, miss the code table and read as hold.
+        $canon = Get-HeadOrdinalMember $raw @('hold', 'drop')
+        if ($null -eq $canon) {
             return @{ ok = $false; name = ''; code = -1; why = "plc.valve_policy_on_stop must be the string 'hold' or the string 'drop', in lower case, and it is not (docs/HEAD-BACKEND.md section 6.6)" }
         }
-        $name = [string]$raw
+        $name = $canon
     }
     if ($name -ceq 'drop') {
         $recorded = $null
         $gates = Get-HeadPropertyValue $gate 'gates'
         if ($gates -is [System.Management.Automation.PSCustomObject]) { $recorded = Get-HeadPropertyValue $gates $script:HeadPlcValveDropGate }
-        if ((-not ($recorded -is [string])) -or ($recorded -cne $script:HeadPlcGateRecorded)) {
+        if (-not (Test-HeadOrdinalEq $recorded $script:HeadPlcGateRecorded)) {
             return @{ ok = $false; name = ''; code = -1; why = "plc.valve_policy_on_stop is 'drop' and gate G3 is not recorded as 'pass' in docs/HEAD-PLC-GATE.json: drop is refused until the gate records G3 (docs/HEAD-BACKEND.md section 6.6, step S14)" }
         }
     }
-    return @{ ok = $true; name = $name; code = [int]$script:HeadPlcValvePolicyCodes[$name]; why = '' }
+    $code = Get-HeadPlcValvePolicyCode $name
+    if ($code -lt 0) {
+        return @{ ok = $false; name = ''; code = -1; why = 'plc.valve_policy_on_stop has no register code in the policy table' }
+    }
+    return @{ ok = $true; name = $name; code = $code; why = '' }
 }
 
 # The policy the arm sequence puts in the CFG line (the vpol word), from what Resolve-HeadBackend kept. Returns @{ ok; name; code; why }. Not ok
@@ -3588,11 +3783,15 @@ function Get-HeadPlcResolvedValvePolicy {
     if (($kind -cne 'plc-sim') -and ($kind -cne 'plc-bench')) {
         return @{ ok = $false; name = ''; code = -1; why = 'the head backend is ' + $kind + ', so no vacuum-on-stop policy is in force to send' }
     }
-    $name = [string]$script:headPlcValvePolicy
-    if (($name -cne 'hold') -and ($name -cne 'drop')) {
+    $name = Get-HeadOrdinalMember ([string]$script:headPlcValvePolicy) @('hold', 'drop')
+    if ($null -eq $name) {
         return @{ ok = $false; name = ''; code = -1; why = 'no vacuum-on-stop policy was resolved at startup' }
     }
-    return @{ ok = $true; name = $name; code = [int]$script:HeadPlcValvePolicyCodes[$name]; why = '' }
+    $code = Get-HeadPlcValvePolicyCode $name
+    if ($code -lt 0) {
+        return @{ ok = $false; name = ''; code = -1; why = 'the resolved vacuum-on-stop policy has no register code in the policy table' }
+    }
+    return @{ ok = $true; name = $name; code = $code; why = '' }
 }
 
 # The check after ARM (section 4.2, step 9): ACTIVE_VALVE_POLICY (D118, the ST field valve_policy) against the configured policy name. Returns
@@ -3603,10 +3802,10 @@ function Get-HeadPlcResolvedValvePolicy {
 # the arm on a not-ok answer (section 4.2). For hold the check is the weaker one: D118 reads 0 after a hold ARM and also when no config was written.
 function Test-HeadPlcValvePolicyReadback($hl, [string]$policyName, [double]$nowMs) {
     $code = 'valve_policy_mismatch'
-    if (($policyName -cne 'hold') -and ($policyName -cne 'drop')) {
+    $want = Get-HeadPlcValvePolicyCode (Get-HeadOrdinalMember $policyName @('hold', 'drop'))
+    if ($want -lt 0) {
         return @{ ok = $false; code = $code; why = 'no valid configured policy to compare the readback with'; read = -1 }
     }
-    $want = [int]$script:HeadPlcValvePolicyCodes[$policyName]
     if (($null -eq $hl) -or ($null -eq $hl.st)) {
         return @{ ok = $false; code = $code; why = 'no status line has been read, so ACTIVE_VALVE_POLICY was not read back'; read = -1 }
     }

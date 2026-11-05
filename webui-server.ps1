@@ -35,6 +35,8 @@ $stateFile = Join-Path $scriptDir "machine-state.json"
 # not load, latches refused, and nothing falls back to vendor-udp (section 1.3). ⚠ Not a safety function: the standing residuals hold.
 $script:headBackend = 'vendor-udp'
 $script:headBackendWhy = 'no head-backend.json'
+# Combined review fix (g1 item 1): the PLC mode the evidence latch replaces with refused (headplc.ps1), '' otherwise.
+$script:headBackendPre = ''
 $hbFile = Join-Path (Split-Path $stateFile) 'head-backend.json'
 if (Test-Path -LiteralPath $hbFile) {
     if ($null -ne ${function:Resolve-HeadBackend}) {
@@ -1005,7 +1007,10 @@ function Update-GantryTokenRelease {
 # A stop revokes the token here, as the sidecar's stop revokes its own (section 5.1). Under plc only. No frame is sent and no request is made. A TOK
 # out is still read, and a grant for it is then an orphan.
 function Revoke-GantryTokenOnStop {
-    if (-not (Test-GantryTokenMode)) { return }
+    # Combined review fix (g1 item 1): a backend that the evidence latch refused still revokes the token its stop belongs to (headplc.ps1, $script:headBackendPre).
+    $hbRev = [string]$script:headBackend
+    if ($hbRev -ceq 'refused') { $hbRev = [string]$script:headBackendPre }
+    if (($hbRev -cne 'plc-sim') -and ($hbRev -cne 'plc-bench')) { return }
     $gt = $script:gantryToken
     $gt.held = $false
     $gt.stops = [long]$gt.stops + 1
@@ -9684,8 +9689,11 @@ function New-StopLegs($rec) {
     $headFire = $null
     try { if ($null -ne $rec) { $headFire = $rec['head_plc'] } } catch { $headFire = $null }
     $hcoalesced = $false
+    # Combined review fix (g1 item 1): a fire that a latched (refused) backend made is read as the PLC mode it replaced made it.
+    $fireBackend = $backend
+    if ($backend -ceq 'refused') { $fireBackend = [string]$script:headBackendPre }
     if ($backend -cne 'vendor-udp') {
-        if (($null -ne $headFire) -and (($backend -ceq 'plc-sim') -or ($backend -ceq 'plc-bench'))) {
+        if (($null -ne $headFire) -and (($fireBackend -ceq 'plc-sim') -or ($fireBackend -ceq 'plc-bench'))) {
             $fo = [string]$headFire.outcome
             if ($fo -ceq 'NOT_SENT') {
                 $hwhy = 'the STOP_REQ write to the head PLC did not leave this PC: ' + [string]$headFire.why
@@ -9850,7 +9858,10 @@ $script:preStop = $null
 # to reach all three controllers. There is no external device monitoring (EDM) and no guard interlock.
 function Invoke-StopHeadPlcFire($rec, [string]$src) {
     if ($null -eq $rec) { return }
-    if (([string]$script:headBackend -cne 'plc-sim') -and ([string]$script:headBackend -cne 'plc-bench')) { return }
+    # Combined review fix (g1 item 1): a backend that the evidence latch refused still fires the leg it had open (headplc.ps1, $script:headBackendPre).
+    $hbFire = [string]$script:headBackend
+    if ($hbFire -ceq 'refused') { $hbFire = [string]$script:headBackendPre }
+    if (($hbFire -cne 'plc-sim') -and ($hbFire -cne 'plc-bench')) { return }
     $fire = @{ outcome = 'NOT_SENT'; seq = -1; why = 'the head PLC stop leg is not loaded (headplc.ps1 did not load)' }
     if ($null -ne ${function:Invoke-HeadPlcStopFire}) {
         try { $fire = Invoke-HeadPlcStopFire $src } catch { $fire = @{ outcome = 'NOT_SENT'; seq = -1; why = 'the head PLC stop leg threw: ' + $_.Exception.Message } }
@@ -9992,6 +10003,14 @@ function Invoke-HeadLinkPass {
                 # The lease is not sent here any more (step S8): Update-HeadPlcLink in the tick and Step-HeadPlcLink in each stop-serving
                 # wait send it, and a lease that cannot be sent sets the lost flag that the check above reads.
                 if ($why -ne '') {
+                    # Combined review fix (r1 item 1): a sidecar that is gone while the machine is armed is a lost link, and the machine stops for it here, before the
+                    # teardown, with the stop leg and the token revoke (HEAD-BACKEND.md section 2.8). The stop leg is connection #3 and does not need the sidecar.
+                    # Without this the teardown cleared the evidence and the machine stayed armed with the heartbeat stopped. Disarmed, nothing is entered.
+                    $linkArmed = $false
+                    try { $linkArmed = [bool]$machineState.armed } catch { $linkArmed = $false }
+                    if ($linkArmed -and ($null -ne ${function:Enter-HeadPlcSafeState})) {
+                        try { Enter-HeadPlcSafeState 'head_plc_link_lost' } catch { Write-TickFault $_ "head_link_safe_state" }
+                    }
                     [void](Stop-HeadLinkSidecar 0)
                     [void](Register-HeadLinkLoss $hl.sup $now $why)
                 }
@@ -11132,7 +11151,9 @@ function Invoke-MachineTick {
         # nothing. Not a safety function: ACKNOWLEDGED shows that the PLC latched the stop, not that an axis stopped. Step S8b: an ACKNOWLEDGED
         # verdict is answered once with STOPACK (Send-HeadPlcStopAck, in headplc.ps1). The sidecar's parent-death STOP_REQ is pending decision 16,
         # not decided here, and is not sent from this tick.
-        if (($null -ne ${function:Update-HeadPlcStopVerdict}) -and (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench'))) {
+        $hbVerdict = [string]$script:headBackend
+        if ($hbVerdict -ceq 'refused') { $hbVerdict = [string]$script:headBackendPre }
+        if (($null -ne ${function:Update-HeadPlcStopVerdict}) -and (($hbVerdict -ceq 'plc-sim') -or ($hbVerdict -ceq 'plc-bench'))) {
             try {
                 $changedLegs = Update-HeadPlcStopVerdict
                 if ($null -ne $changedLegs) {

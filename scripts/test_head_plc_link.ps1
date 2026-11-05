@@ -873,7 +873,10 @@ $script:headBackend = 'plc-sim'
 $h1 = New-HeadLinkState
 $h1.mainTid = $tid13
 $script:headLink = $h1
-Check (([string](Step-HeadPlcLink $true)) -ceq '') '(13) with no socket Step-HeadPlcLink returns nothing'
+Check (([string](Step-HeadPlcLink $false)) -ceq '') '(13) with no socket and the machine disarmed Step-HeadPlcLink returns nothing'
+# Combined review fix (r1 item 1): the old answer for an ARMED machine with no socket was '' as well, which let a torn-down sidecar leave the machine armed with the
+# heartbeat stopped. An armed machine with no HL1 socket has no beat, and that is a lost link.
+Check (([string](Step-HeadPlcLink $true)) -ceq 'head_plc_link_lost') '(13) with no socket and the machine ARMED Step-HeadPlcLink returns head_plc_link_lost (combined review, r1 item 1)'
 
 # A re-entrant call returns at once and leaves the busy flag as it found it.
 $h2 = New-HeadLinkState

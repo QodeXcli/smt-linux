@@ -930,6 +930,10 @@ namespace SmtHeadPlc.V1 {
 
 $script:headBackend = 'vendor-udp'
 $script:headBackendWhy = ''
+# Combined review fix (g1 item 1): the PLC mode (plc-sim or plc-bench) that the evidence latch replaced with refused, or '' when the backend never was one. The stop
+# leg and the gantry-token revoke honour it, so that the stop the latch triggers, and every stop after it, still reach the PLC's stop leg while that leg is open
+# (docs/HEAD-BACKEND.md section 1.4: refused sends no head datagram or PLC write except the stop leg). Set by the latch only.
+$script:headBackendPre = ''
 $script:headNetWatchOn = $false
 $script:headNicOnMachine = $false
 $script:headRefusedPrefixes = $null
@@ -1312,6 +1316,11 @@ function Resolve-HeadBackend([string]$hbPath, [string]$gatePath, [string]$residu
 # registered in journal_store.py CAUSES.
 function Invoke-HeadBackendLatch([string]$cause, [string]$why) {
     if ([string]$script:headBackend -ceq 'refused') { return }
+    # Combined review fix (g1 item 1): the mode that is replaced is remembered, because the stop that Enter-SafeState takes below runs after the flip, and every
+    # gate of the PLC stop leg and of the token revoke read the backend. Before this they read refused, and the stop that the latch itself triggered fired no PLC
+    # STOP_REQ and revoked no gantry token (the second stop door, with its own copy of the backend, was the only head stop that left).
+    $latchedFrom = [string]$script:headBackend
+    if (($latchedFrom -ceq 'plc-sim') -or ($latchedFrom -ceq 'plc-bench')) { $script:headBackendPre = $latchedFrom }
     $script:headBackend = 'refused'
     $script:headBackendWhy = $why
     if ($null -ne ${function:Enter-SafeState}) { Enter-SafeState $why $cause }
@@ -2135,7 +2144,10 @@ function Start-HeadPlcStopLeg([string]$hbPath) {
 # HL1 STOPPED line, on the main thread, whatever the outcome (Send-HeadLinkStopped). Pending decision 16 still governs the double write and
 # the nudge's place, which this step does not change.]
 function Invoke-HeadPlcStopFire([string]$src) {
-    if (($script:headBackend -cne 'plc-sim') -and ($script:headBackend -cne 'plc-bench')) {
+    # Combined review fix (g1 item 1): a backend that the evidence latch refused still fires the leg it had open (see $script:headBackendPre).
+    $hbStop = [string]$script:headBackend
+    if ($hbStop -ceq 'refused') { $hbStop = [string]$script:headBackendPre }
+    if (($hbStop -cne 'plc-sim') -and ($hbStop -cne 'plc-bench')) {
         return @{ outcome = 'NOT_SENT'; seq = -1; why = 'the head PLC stop leg is not fired under ' + [string]$script:headBackend }
     }
     $fire = @{ outcome = 'NOT_SENT'; seq = -1; why = [string]$script:headPlcStopWhy }
@@ -2168,7 +2180,10 @@ function Invoke-HeadPlcStopFire([string]$src) {
 function Update-HeadPlcStopVerdict {
     $ls = $script:lastStop
     if ($null -eq $ls) { return $null }
-    if (($script:headBackend -cne 'plc-sim') -and ($script:headBackend -cne 'plc-bench')) { return $null }
+    # Combined review fix (g1 item 1): the verdict of a stop that the latch took is read too (see $script:headBackendPre).
+    $hbStop = [string]$script:headBackend
+    if ($hbStop -ceq 'refused') { $hbStop = [string]$script:headBackendPre }
+    if (($hbStop -cne 'plc-sim') -and ($hbStop -cne 'plc-bench')) { return $null }
     $seq = -1
     try { $seq = [int]$ls.head_seq } catch { return $null }
     if ($seq -lt 1) { return $null }
@@ -2586,6 +2601,10 @@ function Stop-HeadLinkSidecar([int]$waitMs) {
     $hl.sock = $null
     $hl.lost = $false
     $hl.lastLeaseMs = -1.0
+    # Combined review fix (r1 item 1): with no sidecar the link is not up and the newest ST is nobody's reading, so every belief reader reads unknown. Before this
+    # the torn-down link kept linkUp true and its last ST, and the cause check read a fresh link for as long as that ST was young.
+    $hl.linkUp = $false
+    $hl.st = $null
     return $how
 }
 
@@ -3248,7 +3267,12 @@ function Get-HeadPlcResetNeed($hl, $bootAck) {
 function Step-HeadPlcLink([bool]$armed) {
     if (($script:headBackend -cne 'plc-sim') -and ($script:headBackend -cne 'plc-bench')) { return '' }
     $hl = $script:headLink
-    if (($null -eq $hl) -or ($null -eq $hl.sock)) { return '' }
+    if (($null -eq $hl) -or ($null -eq $hl.sock)) {
+        # Combined review fix (r1 item 1): an armed machine with no HL1 socket has no beat to the PLC, and that is a lost link. The old answer, '', let a torn-down
+        # sidecar leave the machine armed with the heartbeat stopped. Disarmed, or with no link state at all, there is nothing to report.
+        if ($armed -and ($null -ne $hl)) { return 'head_plc_link_lost' }
+        return ''
+    }
     if ([bool]$hl.stepBusy) { return '' }
     $hl.stepBusy = $true
     try {
@@ -3936,6 +3960,32 @@ function Set-HeadPlcBootAck([long]$boot) {
     $script:headPlcBootAck = [long]$boot
 }
 
+# The sentence that tells the operator what became of the stop the sequence fired once ARM had been sent, chosen from the fire's own outcome (combined review fix,
+# r1 item 8). The three read-back refusals used to end with a fixed "The PLC was sent a stop" whether or not the write left this PC. SENT: it left this PC (its verdict
+# is pending, and an acknowledgement would show only that the PLC latched it); COALESCED: it is queued on the stop connection; anything else, a fire that gave no
+# answer included: it did NOT leave this PC, the PLC may still be armed, and the E-stop is the stop that is known to work. A text only: it sends nothing.
+# WARNING: not a safety function. The E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; there is no external device
+# monitoring (EDM) and no guard interlock; the head leg of a software stop reaches no device today.
+function Get-HeadPlcArmStopSentence($fire) {
+    $o = ''
+    if ($null -ne $fire) { try { $o = [string]$fire.outcome } catch { $o = '' } }
+    if ($o -ceq 'SENT') { return 'The PLC was sent a stop (its verdict is pending, and an acknowledgement would show only that the PLC latched it)' }
+    if ($o -ceq 'COALESCED') { return 'A stop for the PLC is queued on the stop connection (its verdict is pending)' }
+    return 'The stop did NOT leave this PC: the PLC may still be armed, and the E-stop is the stop that is known to work'
+}
+
+# A refusal of the sequence after ARM has been sent and its outcome is not known to be "nothing armed" (combined review fix, r1 items 4 and 8): the stop leg is
+# fired (Invoke-HeadPlcStopFire also moves the server's stop generation past the arm generation, so the beat stops even on a process that has never armed), and the
+# text says what became of that stop. A result that already records a served stop is returned as it is: that stop fired. Before this the three exits that were not the
+# read-back (the ticket not DONE, the wait for ARMED, the catch-all) returned a bare refusal, and the server's heartbeat went on to a PLC that might be ARMED.
+function Complete-HeadPlcArmFailure($res, [string]$src) {
+    if ([bool]$res.stopped) { return $res }
+    $fire = $null
+    try { $fire = Invoke-HeadPlcStopFire $src } catch { $fire = $null }
+    $res.why = [string]$res.why + '. ' + (Get-HeadPlcArmStopSentence $fire)
+    return $res
+}
+
 # The sequence (section 4.2). $call is the Reset route's answers (Get-HeadPlcArmAnswers) or $null for the ARM button. Returns @{ ok; code; why; stopped }.
 # Under plc-sim and plc-bench only. The Reset window is closed in the finally on every path (departure 3 of step S11c), except after a success of the Reset
 # route, which leaves it open for Invoke-HeadInitPlc (step S11d; that function and the request loop close it).
@@ -3949,6 +3999,8 @@ function Invoke-HeadPlcArm($call = $null) {
     $fromReset = ([string]$ans.source -ceq 'reset')
     $windowOpened = $false
     $keepOpen = $false
+    # Whether ARM has been written to the sidecar: from then on a refusal that is not a served stop or a definite "the PLC refused it" fires the stop (r1 item 4).
+    $armSubmitted = $false
     try {
         # Step 1: the preconditions.
         $pre = Get-HeadPlcArmPreconditions
@@ -4117,12 +4169,24 @@ function Invoke-HeadPlcArm($call = $null) {
             return (New-HeadPlcArmResult $false 'head_plc_not_armed' ('the config write did not return (' + $(if ([string]$gw.why -ceq '') { [string]$gw.state } else { [string]$gw.why }) + '), so ARM was not sent: the words may have landed in full, in part or not at all'))
         }
         # Step 8: ARM, accepted and shown ARMED by the status. armgen = stopgen is recorded only then.
+        # Combined review fix (r1 item 30): the stop connection is asked about once more immediately before ARM is sent (the same Get-HeadPlcStopLegUp as step 1, run
+        # again: the config write and the waits above can take seconds), and a #3 that has gone down since refuses the sequence with ARM unsent.
+        $legBeforeArm = [bool](Get-HeadPlcStopLegUp)
+        if (-not $legBeforeArm) {
+            return (New-HeadPlcArmResult $false 'head_plc_stop_leg_down' 'the head PLC stop connection (#3) went down before ARM was sent, so ARM was not sent and nothing was armed')
+        }
         $rsub8 = Submit-HeadPlcArmOp @{ op = 'ARM' } $gen
         if ($null -eq $rsub8) { return (New-HeadPlcArmStopped 'before ARM') }
         if (-not $rsub8.ok) { return (Get-HeadPlcArmSubmitRefusal 'ARM' $rsub8) }
+        $armSubmitted = $true
         $mw = Wait-HeadPlcArmTicket ([long]$rsub8.ticket) $gen
         $mr = Get-HeadPlcArmTicketRefusal 'ARM' $mw
-        if ($null -ne $mr) { return $mr }
+        if ($null -ne $mr) {
+            # Combined review fix (r1 item 4): an ARM that was never answered, was lost, or whose link went down may have been written and may have taken effect, so the
+            # stop is fired. A ticket the PLC or the sidecar REFUSED, EXPIRED or DROPPED was not executed: nothing is armed and the refusal stands as it was.
+            if (([string]$mw.how -ceq 'timeout') -or ([string]$mw.how -ceq 'link') -or ([string]$mw.state -ceq 'LOST')) { return (Complete-HeadPlcArmFailure $mr 'arm_unconfirmed') }
+            return $mr
+        }
         $asq = [long]$mw.ticket.seq
         $w8 = Wait-HeadPlcArm {
             $fr = Get-HeadPlcFreshFields
@@ -4130,29 +4194,34 @@ function Invoke-HeadPlcArm($call = $null) {
             return (([string]$fr['state'] -ceq 'ARMED') -and ((Get-HeadPlcNumField $fr 'ack_seq') -eq $asq))
         } $script:HeadPlcArmStatusMs $gen
         if ($w8 -ceq 'stopped') { return (New-HeadPlcArmStopped 'waiting for ARMED') }
-        if ($w8 -ceq 'link') { return (New-HeadPlcArmResult $false 'head_plc_link_down' 'the head PLC link was lost while waiting for ARMED') }
+        if ($w8 -ceq 'link') { return (Complete-HeadPlcArmFailure (New-HeadPlcArmResult $false 'head_plc_link_down' 'the head PLC link was lost while waiting for ARMED') 'arm_unconfirmed') }
         if ($w8 -ceq 'timeout') {
             $f8 = Get-HeadPlcFreshFields
             $s8 = 'no fresh status'
             if ($null -ne $f8) { $s8 = 'state ' + [string]$f8['state'] }
-            return (New-HeadPlcArmResult $false 'head_plc_not_armed' ('ARM was accepted but the status does not show ARMED (' + $s8 + ')'))
+            return (Complete-HeadPlcArmFailure (New-HeadPlcArmResult $false 'head_plc_not_armed' ('ARM was accepted but the status does not show ARMED (' + $s8 + ')')) 'arm_unconfirmed')
+        }
+        # Combined review fix (r1 item 30): and once more now that ARMED is seen. A #3 that is down here means a stop could not reach the head, so the PLC that was just
+        # armed is stopped the one way left (the stop is fired, and moves the stop generation, so the beat stops) and the sequence is refused.
+        $legAfterArm = [bool](Get-HeadPlcStopLegUp)
+        if (-not $legAfterArm) {
+            return (Complete-HeadPlcArmFailure (New-HeadPlcArmResult $false 'head_plc_stop_leg_down' 'the head PLC stop connection (#3) went down while ARM was being confirmed, so a stop could not reach the head') 'arm_leg_down')
         }
         $hl.armGen = $gen
         # Step 9: read back the two words ARM latched. A mismatch fires the stop leg (STOP_REQ on #3) and refuses.
         $f9 = Get-HeadPlcFreshFields
+        # Combined review fix (r1 item 8): the three refusals below keep the fire's result and say what became of it (Get-HeadPlcArmStopSentence), instead of the fixed
+        # sentence "The PLC was sent a stop" whether or not the write left this PC.
         if ($null -eq $f9) {
-            [void](Invoke-HeadPlcStopFire 'arm_readback')
-            return (New-HeadPlcArmResult $false 'head_plc_config_mismatch' 'no fresh status was left to read ACTIVE_WDOG_MS back after ARM. The PLC was sent a stop')
+            return (Complete-HeadPlcArmFailure (New-HeadPlcArmResult $false 'head_plc_config_mismatch' 'no fresh status was left to read ACTIVE_WDOG_MS back after ARM') 'arm_readback')
         }
         $awRead = Get-HeadPlcNumField $f9 'awdog'
         if ($awRead -ne [long]$cfg.wdog) {
-            [void](Invoke-HeadPlcStopFire 'arm_readback')
-            return (New-HeadPlcArmResult $false 'head_plc_config_mismatch' ('ACTIVE_WDOG_MS reads ' + [string]$awRead + ' after ARM but ' + [string]$cfg.wdog + ' was sent. The PLC was sent a stop'))
+            return (Complete-HeadPlcArmFailure (New-HeadPlcArmResult $false 'head_plc_config_mismatch' ('ACTIVE_WDOG_MS reads ' + [string]$awRead + ' after ARM but ' + [string]$cfg.wdog + ' was sent')) 'arm_readback')
         }
         $rb = Test-HeadPlcValvePolicyReadback $hl ([string]$pre.policy) ([double](Get-MonoMs))
         if (-not $rb.ok) {
-            [void](Invoke-HeadPlcStopFire 'arm_readback')
-            return (New-HeadPlcArmResult $false 'valve_policy_mismatch' ([string]$rb.why + '. The PLC was sent a stop'))
+            return (Complete-HeadPlcArmFailure (New-HeadPlcArmResult $false 'valve_policy_mismatch' ([string]$rb.why)) 'arm_readback')
         }
         # Step 10: the Reset window closes in the finally below, except after a success of the Reset route: that call leaves it open for the init sequence
         # (step S11d, section 4.2 step 10), and Invoke-HeadInitPlc closes it in its own finally. The request loop closes it after its batch if it is still
@@ -4160,7 +4229,10 @@ function Invoke-HeadPlcArm($call = $null) {
         if ($fromReset) { $keepOpen = $true }
         return @{ ok = $true; code = ''; why = ''; stopped = $false; epoch = $e; armgen = $gen }
     } catch {
-        return (New-HeadPlcArmResult $false 'head_plc_not_armed' ('the arm sequence stopped on an error: ' + $_.Exception.Message))
+        $errRes = New-HeadPlcArmResult $false 'head_plc_not_armed' ('the arm sequence stopped on an error: ' + $_.Exception.Message)
+        # Combined review fix (r1 item 4): an error after ARM was sent leaves a PLC that may be ARMED, so the stop is fired (a throw before ARM was sent fires nothing).
+        if ($armSubmitted) { try { $errRes = Complete-HeadPlcArmFailure $errRes 'arm_error' } catch { } }
+        return $errRes
     } finally {
         if ($windowOpened -and (-not $keepOpen)) { try { Set-HeadPlcResetWindow $false } catch { } }
     }
@@ -4859,27 +4931,36 @@ function Get-HeadPlcAutoRaisePlan($state, [long]$speed, [long]$accel, [long]$mar
     return $out
 }
 
-# The (S, T) of an aborted move on an axis (section 4.4): the newest ACKED move ticket on the axis whose start count was recorded at submit, as
-# @{ from; to } (both counts, 0 at the top), or $null when none is known. An ACKED ticket on an axis that is no longer valid is a move the PLC accepted and
-# did not finish. A ticket whose start was not known (COUNT_VALID clear, a move already pending, or a stale status at submit) has no span. Pure.
+# The (S, T) of an aborted move on an axis (section 4.4): the span of the newest move ticket on the axis that may have moved it, as @{ from; to } (both counts,
+# 0 at the top), or $null when none is known. Only an ACKED ticket gives a span: an ACKED ticket on an axis that is no longer valid is a move the PLC accepted and
+# did not finish. A ticket whose start was not known (COUNT_VALID clear, a move already pending, or a stale status at submit) has no span.
+# Combined review fix (g1 item 2): the NEWEST move on the axis decides. An assisted raise is submitted while COUNT_VALID is clear, so its ticket has no span, and the
+# old rule (skip every ticket with no span, take the newest that has one) sized the next raise from the older move's span again, from wherever the nozzle had got
+# to: three raises in a row could carry a nozzle above its top. Now a newer ticket without a span (or a newer move that finished, or whose outcome is unknown)
+# hides the older span, the nozzle lands in no_span, and the operator ticks. A ticket that never moved the axis (SUBMITTED, QUEUED, REFUSED, DROPPED, EXPIRED)
+# does not count. This only makes the planner offer less. Pure.
 function Get-HeadPlcAbortSpan($tickets, [int]$axis) {
     if ($null -eq $tickets) { return $null }
-    $bestId = [long]-1
-    $best = $null
+    $newestId = [long]-1
+    $newest = $null
     foreach ($key in @($tickets.Keys)) {
         $t = $tickets[$key]
         if ([string]$t.kind -cne 'move') { continue }
-        if ([string]$t.state -cne 'ACKED') { continue }
+        $st = [string]$t.state
+        # WRITING, ACKED, DONE and LOST are the states in which the PLC may have been told to move the axis.
+        if (($st -cne 'ACKED') -and ($st -cne 'DONE') -and ($st -cne 'WRITING') -and ($st -cne 'LOST')) { continue }
         if (-not (@($t.axes) -contains $axis)) { continue }
-        $spans = @($t.spans)
-        foreach ($sp in $spans) {
-            if ($null -eq $sp) { continue }
-            if ([int]$sp.axis -ne $axis) { continue }
-            if (($null -eq $sp.from) -or ($null -eq $sp.to)) { continue }
-            if ([long]$t.id -gt $bestId) { $bestId = [long]$t.id; $best = @{ from = [long]$sp.from; to = [long]$sp.to } }
-        }
+        if ([long]$t.id -gt $newestId) { $newestId = [long]$t.id; $newest = $t }
     }
-    return $best
+    if ($null -eq $newest) { return $null }
+    if ([string]$newest.state -cne 'ACKED') { return $null }
+    foreach ($sp in @($newest.spans)) {
+        if ($null -eq $sp) { continue }
+        if ([int]$sp.axis -ne $axis) { continue }
+        if (($null -eq $sp.from) -or ($null -eq $sp.to)) { return $null }
+        return @{ from = [long]$sp.from; to = [long]$sp.to }
+    }
+    return $null
 }
 
 # The spans a move records at submit (step S11d; section 4.5's abort_span): for each Z axis of the op, the count it started from when that count was valid and

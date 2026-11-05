@@ -620,7 +620,8 @@ function Get-ArmLivePinProblems([string]$armText) {
         if (($n -ceq 'Get-HeadPlcArmPreconditions') -and ($iPre -lt 0)) { $iPre = $o }
         if (($n -ceq 'Submit-HeadPlcArmOp') -and ($c.Extent.Text -match "op = 'ARM'") -and ($iArm -lt 0)) { $iArm = $o }
         if (($n -ceq 'Test-HeadPlcValvePolicyReadback') -and ($iRead -lt 0)) { $iRead = $o }
-        if (($n -ceq 'Invoke-HeadPlcStopFire') -and ($c.Extent.Text -match 'arm_readback')) { $iFire = $o }
+        # Combined review fix (r1 item 8): the stop for a failed read-back is fired by Complete-HeadPlcArmFailure, which keeps the fire's result for the sentence.
+        if (($n -ceq 'Complete-HeadPlcArmFailure') -and ($c.Extent.Text -match 'arm_readback') -and ($c.Extent.Text -match 'valve_policy_mismatch')) { $iFire = $o }
         if (($n -ceq 'New-HeadPlcArmResult') -and ($c.Extent.Text -match 'valve_policy_mismatch')) { $iMis = $o }
     }
     if ($iPre -lt 0) { $problems += 'Invoke-HeadPlcArm never calls Get-HeadPlcArmPreconditions, which reads the resolved valve policy' }
@@ -659,8 +660,8 @@ try {
             @('step 1 is not called', "`$pre = Get-HeadPlcArmPreconditions", "`$pre = `$null"),
             @('ARM is not submitted', "Submit-HeadPlcArmOp @{ op = 'ARM' } `$gen", "`$null"),
             @('the readback is not called', "`$rb = Test-HeadPlcValvePolicyReadback `$hl", "`$rb = Test-HeadPlcValvePolicyReadbackNot `$hl"),
-            @('the mismatch does not fire the stop', "[void](Invoke-HeadPlcStopFire 'arm_readback')`n            return (New-HeadPlcArmResult `$false 'valve_policy_mismatch'", "`$null`n            return (New-HeadPlcArmResult `$false 'valve_policy_mismatch'"),
-            @('the mismatch does not refuse', "return (New-HeadPlcArmResult `$false 'valve_policy_mismatch'", "return (New-HeadPlcArmResult `$false 'head_plc_not_armed'")
+            @('the mismatch does not fire the stop', "return (Complete-HeadPlcArmFailure (New-HeadPlcArmResult `$false 'valve_policy_mismatch' ([string]`$rb.why)) 'arm_readback')", "return (New-HeadPlcArmResult `$false 'valve_policy_mismatch' ([string]`$rb.why))"),
+            @('the mismatch does not refuse', "(New-HeadPlcArmResult `$false 'valve_policy_mismatch'", "(New-HeadPlcArmResult `$false 'head_plc_not_armed'")
         )
         foreach ($mp in $mutPin) {
             $occ = ([regex]::Matches($armText, [regex]::Escape([string]$mp[1]))).Count

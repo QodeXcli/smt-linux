@@ -1078,10 +1078,12 @@ Test-MutantW 'wdog-readback-skipped' 'Invoke-HeadPlcArm' 'if ($awRead -ne [long]
 Test-MutantW 'policy-readback-skipped' 'Invoke-HeadPlcArm' 'if (-not $rb.ok) {' 'if ($false) {' @(
     @{ name = 'another-policy-latched-is-caught'; run = { $q = Get-Case 'rb_policy'; (-not $q.ok) -and ($q.code -ceq 'valve_policy_mismatch') } }
 )
-Test-MutantW 'no-stop-on-a-wdog-mismatch' 'Invoke-HeadPlcArm' ('[void](Invoke-HeadPlcStopFire ''arm_readback'')' + $nl + $arm12 + 'return (New-HeadPlcArmResult $false ''head_plc_config_mismatch'' (''ACTIVE_WDOG_MS') ('return (New-HeadPlcArmResult $false ''head_plc_config_mismatch'' (''ACTIVE_WDOG_MS') @(
+# Combined review fix (r1 item 8): the stop for a failed read-back is fired by Complete-HeadPlcArmFailure, which keeps the fire's result for the sentence, so the mutants
+# take that call out of the refusal (the review test's mutants cover the helper itself).
+Test-MutantW 'no-stop-on-a-wdog-mismatch' 'Invoke-HeadPlcArm' ('return (Complete-HeadPlcArmFailure (New-HeadPlcArmResult $false ''head_plc_config_mismatch'' (''ACTIVE_WDOG_MS reads '' + [string]$awRead + '' after ARM but '' + [string]$cfg.wdog + '' was sent'')) ''arm_readback'')') ('return (New-HeadPlcArmResult $false ''head_plc_config_mismatch'' (''ACTIVE_WDOG_MS reads '' + [string]$awRead + '' after ARM but '' + [string]$cfg.wdog + '' was sent''))') @(
     @{ name = 'the-stop-leg-is-fired'; run = { $w = Get-Case 'rb_wdog'; ($w.fires.Count -eq 1) -and ([string]$w.fires[0].src -ceq 'arm_readback') } }
 )
-Test-MutantW 'no-stop-on-a-policy-mismatch' 'Invoke-HeadPlcArm' ('[void](Invoke-HeadPlcStopFire ''arm_readback'')' + $nl + $arm12 + 'return (New-HeadPlcArmResult $false ''valve_policy_mismatch''') ('return (New-HeadPlcArmResult $false ''valve_policy_mismatch''') @(
+Test-MutantW 'no-stop-on-a-policy-mismatch' 'Invoke-HeadPlcArm' 'return (Complete-HeadPlcArmFailure (New-HeadPlcArmResult $false ''valve_policy_mismatch'' ([string]$rb.why)) ''arm_readback'')' 'return (New-HeadPlcArmResult $false ''valve_policy_mismatch'' ([string]$rb.why))' @(
     @{ name = 'the-stop-leg-is-fired'; run = { $q = Get-Case 'rb_policy'; ($q.fires.Count -eq 1) -and ([string]$q.fires[0].src -ceq 'arm_readback') } }
 )
 
@@ -1098,7 +1100,9 @@ Test-MutantW 'link-loss-ignored' 'Wait-HeadPlcArm' 'if ([bool]$hl.lost) { return
 
 # ---- the preconditions, the config and the refusal mapping ----
 Test-MutantW 'stop-leg-unchecked' 'Get-HeadPlcArmPreconditions' 'if (-not (Get-HeadPlcStopLegUp)) {' 'if ($false) {' @(
-    @{ name = 'no-arm-with-the-stop-connection-down'; run = { $p = Get-Case 'pre'; $p.leg.code -ceq 'head_plc_stop_leg_down' } }
+    # Combined review fix (r1 item 30): the check is made again just before ARM is sent, so a mutant of step 1 alone is only caught by what step 1 keeps from being sent:
+    # with the check taken out, the refusal still comes (from the second check) but the window, the CLEAR_FAULT and the CFG have already gone out.
+    @{ name = 'no-arm-with-the-stop-connection-down'; run = { $p = Get-Case 'pre'; ($p.leg.code -ceq 'head_plc_stop_leg_down') -and ($p.sentBefore.window -eq 0) -and ($p.sentBefore.req -eq 0) -and ($p.sentBefore.cfg -eq 0) } }
 )
 Test-MutantW 'link-problem-unchecked' 'Get-HeadPlcArmPreconditions' 'if ($problem -ne '''') {' 'if ($false) {' @(
     @{ name = 'no-window-on-a-contract-mismatch'; run = { $k = Get-Case 'contract'; ($k.code -ceq 'head_plc_contract') -and ($k.windowSent -eq 0) } }

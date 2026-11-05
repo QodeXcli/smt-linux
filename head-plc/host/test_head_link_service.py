@@ -29,7 +29,13 @@ import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+
+import net_guard                                                    # noqa: E402 (needs HERE on sys.path)
+
+net_guard.install()      # combined review item 17: from here on, any test that reaches for a non-loopback address fails loudly
 SCRIPT = os.path.join(ROOT, "head_link_service.py")
 PLC_LINK = os.path.join(ROOT, "head-plc", "host", "plc_link.py")
 
@@ -48,6 +54,19 @@ logging.getLogger("head_link_service").addHandler(logging.NullHandler())
 TOKEN = "00112233445566778899aabbccddeeff"
 OTHER_TOKEN = "ffeeddccbbaa99887766554433221100"
 PARENT = 4242
+
+
+def tcp_pair():
+    """A connected pair of TCP sockets on 127.0.0.1, as socketpair() is on Windows (it is AF_UNIX on Linux, which behaves differently)."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        a = socket.create_connection(("127.0.0.1", listener.getsockname()[1]), timeout=5.0)
+        b, _ = listener.accept()
+    finally:
+        listener.close()
+    return a, b
 
 
 class FakeClock:
@@ -424,7 +443,11 @@ class OutboxTests(unittest.TestCase):
             a.close()
 
     def test_a_send_to_a_closed_peer_reports_hl1_loss(self):
-        a, b = socket.socketpair()
+        # Combined review item 73. The old test used socketpair(), which is an AF_UNIX pair on Linux, where the first send to a closed peer
+        # fails at once with EPIPE. On Windows socketpair() is a TCP loopback pair, where the first send after a graceful close succeeds and
+        # only a later one fails, so the single line of the old test was written, nothing was reported, and the test waited five seconds and
+        # failed. This one uses a real TCP pair on 127.0.0.1 and sends until the error arrives, within a bound.
+        a, b = tcp_pair()
         lost = []
         done = threading.Event()
 
@@ -436,8 +459,11 @@ class OutboxTests(unittest.TestCase):
         writer = hl.Writer(a, box, on_lost)
         writer.start()
         b.close()
-        box.put_ordered("RES id=1 st=DONE")
-        self.assertTrue(done.wait(5.0))
+        for i in range(400):                       # the first sends may be accepted by the stack; the error follows within a few
+            box.put_ordered("RES id=%d st=DONE" % i)
+            if done.wait(0.05):
+                break
+        self.assertTrue(done.is_set(), "no loss was reported after 400 sends to a closed peer")
         self.assertEqual(len(lost), 1)
         box.close()
         writer.join(2.0)
@@ -485,6 +511,129 @@ class CheckEndpointTests(unittest.TestCase):
         self.assertIn("port", hl.check_endpoint("192.168.2.116", 65536, "plc-bench"))
 
 
+class EndpointArgumentTests(unittest.TestCase):
+    """What the command line does with the head board's address, in-process: no sidecar is started and no socket is created
+    (combined review item 17)."""
+    ARGS = ["--parent-pid", "1", "--port", "1502"]
+
+    def parse(self, host, mode):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                return hl.parse_args(self.ARGS + ["--host", host, "--mode", mode]), err.getvalue()
+            except SystemExit as exc:
+                return exc.code, err.getvalue()
+
+    def test_plc_sim_refuses_a_machine_address_with_exit_2(self):
+        code, err = self.parse("192.168.2.116", "plc-sim")
+        self.assertEqual(code, 2)
+        self.assertIn("loopback", err)
+
+    def test_plc_bench_takes_a_machine_address_as_an_argument_and_connects_to_nothing(self):
+        args, err = self.parse("192.168.2.116", "plc-bench")
+        self.assertEqual(args.host, "192.168.2.116")
+        self.assertEqual(args.mode, "plc-bench")
+        self.assertEqual(err, "")
+
+    def test_the_arguments_are_checked_before_any_socket_exists(self):
+        # parse_args and check_endpoint are plain functions: a socket created while they run would be a defect. Guard the real class with a
+        # recorder for the length of the call.
+        created = []
+        real = socket.socket
+
+        class Recorder(real):
+            def __init__(self, *a, **k):
+                created.append(a)
+                super().__init__(*a, **k)
+
+        socket.socket = Recorder
+        try:
+            self.parse("192.168.2.116", "plc-sim")
+            self.parse("192.168.2.116", "plc-bench")
+        finally:
+            socket.socket = real
+        self.assertEqual(created, [])
+
+
+class NetGuardTests(unittest.TestCase):
+    """The guard itself. These tests never call the real connect: the guard is put on a stand-in class that records what reaches it, so a
+    defect in the guard cannot send anything to the address it is meant to protect."""
+
+    class Stand:
+        family = socket.AF_INET
+
+        def __init__(self):
+            self.reached = []
+
+        def connect(self, address):
+            self.reached.append(("connect", address))
+
+        def connect_ex(self, address):
+            self.reached.append(("connect_ex", address))
+            return 0
+
+        def sendto(self, data, *rest):
+            self.reached.append(("sendto", rest[-1]))
+            return len(data)
+
+    def setUp(self):
+        class Guarded(self.Stand):
+            pass
+        net_guard.guard_class(Guarded)
+        self.cls = Guarded
+
+    def test_a_machine_address_is_refused_on_connect_connect_ex_and_sendto_before_it_reaches_the_socket(self):
+        sock = self.cls()
+        for address in ("192.168.2.116", "192.168.1.116", "10.0.0.5", "0.0.0.0", "localhost", "plc.local"):
+            with self.assertRaises(net_guard.NonLoopbackAddress, msg=address):
+                sock.connect((address, 1502))
+            with self.assertRaises(net_guard.NonLoopbackAddress, msg=address):
+                sock.connect_ex((address, 1502))
+            with self.assertRaises(net_guard.NonLoopbackAddress, msg=address):
+                sock.sendto(b"x", (address, 1000))
+            with self.assertRaises(net_guard.NonLoopbackAddress, msg=address):
+                sock.sendto(b"x", 0, (address, 1000))
+        self.assertEqual(sock.reached, [])
+
+    def test_loopback_passes_through(self):
+        sock = self.cls()
+        sock.connect(("127.0.0.1", 1502))
+        sock.connect(("127.5.6.7", 1502))
+        self.assertEqual(sock.connect_ex(("127.0.0.1", 1502)), 0)
+        sock.sendto(b"x", ("127.0.0.1", 9))
+        self.assertEqual([r[0] for r in sock.reached], ["connect", "connect", "connect_ex", "sendto"])
+
+    def test_a_unix_socket_is_not_an_ip_destination(self):
+        sock = self.cls()
+        sock.family = socket.AF_UNIX if hasattr(socket, "AF_UNIX") else socket.AF_INET
+        if sock.family == socket.AF_UNIX:
+            sock.connect("/tmp/x.sock")
+            self.assertEqual(sock.reached, [("connect", "/tmp/x.sock")])
+
+    def test_the_real_socket_class_is_guarded_in_this_test_process(self):
+        self.assertTrue(net_guard.installed())
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.settimeout(0.01)
+            # TEST-NET-1 (RFC 5737) is never routed, so even if the guard were absent this could not reach a machine. The guard refuses first.
+            with self.assertRaises(net_guard.NonLoopbackAddress):
+                s.connect(("192.0.2.1", 1502))
+        finally:
+            s.close()
+        self.assertIn(("socket.connect", "192.0.2.1"), net_guard.refused())
+
+    def test_the_process_starter_refuses_a_non_loopback_host_before_it_starts_anything(self):
+        base = SidecarProcessBase("run")
+        base.setUp()
+        try:
+            for host in ("192.168.2.116", "192.168.1.116", "plc.local", ""):
+                with self.assertRaises(net_guard.NonLoopbackAddress, msg=host):
+                    base.start(host=host, mode="plc-bench")
+            self.assertEqual(base.procs, [])
+        finally:
+            base.tearDown()
+
+
 # --- the process: the real script, started as the server starts it -----------------------------------------------------
 
 def _read_line(stream, timeout):
@@ -512,7 +661,10 @@ def _read_rest(stream, timeout):
     return box.get("data")
 
 
-class SidecarProcessTests(unittest.TestCase):
+class SidecarProcessBase(unittest.TestCase):
+    """The real sidecar script, started as the server starts it. This class holds the helpers only; its subclasses hold the tests, so that
+    a second test module can reuse the helpers without running these tests again."""
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = self._tmp.name
@@ -532,6 +684,10 @@ class SidecarProcessTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def start(self, parent_pid=None, mode="plc-sim", host="127.0.0.1", cwd=None, token=TOKEN, port=1502, abort_hold_ms=None):
+        # Combined review item 17: no test starts the sidecar against a non-loopback address. Its link worker connects to --host as soon as it
+        # is ready, and on the machine PC that would be a SYN to the live vendor head board. A subprocess cannot be guarded from here, so
+        # the refusal comes before it starts. The argument checks that refuse such an address are tested in-process (parse_args).
+        net_guard.require_loopback(host, "SidecarProcessBase.start --host")
         argv = [sys.executable, "-I", SCRIPT, "--parent-pid", str(os.getpid() if parent_pid is None else parent_pid),
                 "--host", host, "--port", str(port), "--mode", mode, "--log-dir", self.logdir]
         if abort_hold_ms is not None:
@@ -593,6 +749,8 @@ class SidecarProcessTests(unittest.TestCase):
             out.append(raw.decode("ascii"))
         return out
 
+
+class SidecarProcessTests(SidecarProcessBase):
     def test_ready_is_printed_then_stdout_is_closed_and_output_goes_to_the_log(self):
         proc = self.start()
         port, nudge = self.ready(proc)
@@ -742,14 +900,9 @@ class SidecarProcessTests(unittest.TestCase):
         self.assertEqual(self.wait_exit(proc, 5.0), 2)
         self.assertEqual(proc.stdout.read(), b"")
 
-    def test_plc_sim_refuses_a_machine_address_and_bench_takes_it(self):
-        proc = self.start(host="192.168.2.116", mode="plc-sim")
-        self.assertEqual(self.wait_exit(proc, 5.0), 2)
-        self.assertIn(b"loopback", proc.stderr.read())
-        proc = self.start(host="192.168.2.116", mode="plc-bench")
-        self.ready(proc)
-        proc.stdin.close()
-        self.assertEqual(self.wait_exit(proc, 5.0), hl.EXIT_PARENT_GONE)
+    # Combined review item 17: the old test_plc_sim_refuses_a_machine_address_and_bench_takes_it started the real script in plc-bench mode
+    # with --host 192.168.2.116. The link worker connected to that address once the sidecar was ready, which on the machine PC is the live
+    # vendor head board. It is gone. The same two facts are pinned in-process by EndpointArgumentTests, where no socket is ever created.
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -872,7 +1025,8 @@ class LinkConnectionTests(HeadLinkCase):
         for key in ("age_ms", "epoch", "boot", "fault", "fcode", "state", "cause", "link", "contract", "ack_seq", "hb_age",
                     "wdog", "busy", "valve_cmd", "valve_state", "valve_policy"):
             self.assertIn(key, fields)
-        self.assertEqual(fields["age_ms"], "0")
+        self.assertRegex(fields["age_ms"], r"^[0-9]+$")       # the real age of the STATUS (combined review item 11), not a constant 0
+        self.assertLess(int(fields["age_ms"]), 300)
         self.assertEqual(fields["link"], "up")
         self.assertEqual(fields["contract"], "ok")
         self.assertIn(fields["state"], ("IDLE", "ARMED", "STOP_LATCHED", "WDOG_TRIPPED", "FAULT"))
@@ -1324,8 +1478,9 @@ class ReplyTextTests(unittest.TestCase):
         for reason, want in cases:
             self.assertEqual(self.res("REFUSED", reason=reason), want, reason)
 
-    def test_a_restart_refusal_is_refused_not_acked(self):
-        self.assertEqual(self.res("RESTARTED", reason="restart"), "RES id=4 st=REFUSED why=restart")
+    def test_a_restart_refusal_is_lost_with_an_unknown_outcome_not_refused(self):
+        # Combined review item 36: a command outstanding across a PLC restart was written, so it is LOST (outcome unknown), never REFUSED.
+        self.assertEqual(self.res("RESTARTED", reason="restart"), "RES id=4 st=LOST why=restart outcome=unknown")
 
 
 class ReqCase(HeadLinkCase):
@@ -1363,9 +1518,9 @@ class ReqDispatchTests(ReqCase):
         link = self.up_link()
         self.lease_now(n=1)
         lines = self.req(link, "REQ id=9 op=MOVE_REL ax=2 tgt=50 spd=1000 acc=20000 want=Z")
-        self.assertEqual(lines[:2], ["SUBMITTED id=9", "RES id=9 st=QUEUED"])
-        self.assertRegex(lines[2], r"^RES id=9 st=ACKED seq=[0-9]+$")
-        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[:3], ["SUBMITTED id=9", "RES id=9 st=QUEUED", "RES id=9 st=WRITING"])
+        self.assertRegex(lines[3], r"^RES id=9 st=ACKED seq=[0-9]+$")
+        self.assertEqual(len(lines), 4)
         self.assertEqual(self.sc.counts["req"], 1)
 
     def test_a_z_lowering_is_admitted_while_the_token_is_not_held_and_the_plc_count_rule_answers_it(self):
@@ -1376,8 +1531,8 @@ class ReqDispatchTests(ReqCase):
         link = self.up_link()
         self.lease_now(n=1)
         lines = self.req(link, "REQ id=10 op=MOVE_REL ax=2 tgt=-50 spd=1000 acc=20000 want=Z")
-        self.assertEqual(lines[:2], ["SUBMITTED id=10", "RES id=10 st=QUEUED"])
-        self.assertEqual(lines[2], "RES id=10 st=REFUSED why=count_invalid")
+        self.assertEqual(lines[:3], ["SUBMITTED id=10", "RES id=10 st=QUEUED", "RES id=10 st=WRITING"])
+        self.assertEqual(lines[3], "RES id=10 st=REFUSED why=count_invalid")
         self.assertNotIn(10, self.sc.arbiter.items)
         self.assertEqual(self.sc.arbiter.counts["z_not_written"], 1)
 

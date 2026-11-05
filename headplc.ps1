@@ -1352,7 +1352,7 @@ $script:HeadPlcNozzleLettersUpper = @('A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I
 $script:HeadPlcNozzleLettersLower = @('a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'm', 'n')
 $script:HeadPlcParkedNozzles = @(5, 7)
 
-# Axis a = n-1 is the Z lift of nozzle n (0..7); axis 8+(n-1) is its R rotation (8..15). Decision 17, option A (recommended, pending):
+# Axis a = n-1 is the Z lift of nozzle n (0..7); axis 8+(n-1) is its R rotation (8..15). Decision 17, option A (decided, 2026-11-04):
 # nozzles 5 and 7 are parked, so their Z axes (4 and 6, R8) and their R axes (12 and 14) take no move.
 function Get-HeadPlcParkedAxisMask {
     return [long]((1 -shl 4) -bor (1 -shl 6) -bor (1 -shl 12) -bor (1 -shl 14))

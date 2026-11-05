@@ -43,6 +43,8 @@ $want = 'Enter-SafeState', 'Test-EncoderLimits', 'Invoke-SoftwareStop', 'Test-St
     'New-StopRecord', 'Set-StopHalts', 'Send-StopRapid', 'Send-StopBoardFrames', 'Stop-HomingSearch',
     # step S4 (docs/HEAD-BACKEND.md section 6): the legs of a stop, and the ZMC answers the stop core keeps
     'New-StopLegs', 'Invoke-StopHeadPlcFire', 'Get-StopLegsSummary', 'Get-StopLegWord', 'Get-StopZmcCallText', 'Set-StopZmcAnswer',
+    # combined review fixes, group server (report item g1-9): the copies of the stop's legs that Invoke-Stop puts into its rows
+    'Copy-JournalData', 'Copy-JournalValue',
     # production-cycle plan step 6: Test-StopRequested asks it whether a request is a STOP
     'Test-IsStopRequest',
     # production-cycle plan step 7 (review): Test-StopRequested takes its requests through these

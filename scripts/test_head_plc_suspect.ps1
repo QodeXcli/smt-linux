@@ -101,10 +101,12 @@ function Get-HookProblems([string]$text) {
     $problems = New-Object System.Collections.ArrayList
     $tk = $null; $er = $null
     $tree = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tk, [ref]$er)
-    $expect = @{ 'Test-GantryHealth' = 'axis_alarm,y2_unlinked'; 'Sync-Hardware-State' = 'zmc_lost,zmc_lost,zmc_not_answering,zmc_restarted' }
+    # Combined review fixes, group server (report item g1-5): the three homing failure sites join the six, so the server calls the proxy in nine places. Report item g1-30: every call is voided.
+    $expect = @{ 'Test-GantryHealth' = 'axis_alarm,y2_unlinked'; 'Sync-Hardware-State' = 'zmc_lost,zmc_lost,zmc_not_answering,zmc_restarted'
+        'Stop-HomingSearch' = 'homing_search_failed'; 'Wait-HomeEdge' = 'homing_creep_ended'; 'Invoke-GantryHome' = 'homing_axis_alarm' }
     $total = @(Get-CommandsNamed $tree 'Note-HeadPlcEStopEvent').Count
-    if ($total -ne 6) { [void]$problems.Add('the server calls the proxy in ' + $total + ' places, not six') }
-    foreach ($fnName in @('Test-GantryHealth', 'Sync-Hardware-State')) {
+    if ($total -ne 9) { [void]$problems.Add('the server calls the proxy in ' + $total + ' places, not nine') }
+    foreach ($fnName in @('Test-GantryHealth', 'Sync-Hardware-State', 'Stop-HomingSearch', 'Wait-HomeEdge', 'Invoke-GantryHome')) {
         $fa = @($tree.FindAll({ param($a) ($a -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($a.Name -ceq $fnName) }, $true))
         if ($fa.Count -ne 1) { [void]$problems.Add($fnName + ' is not found once'); continue }
         $fn = $fa[0]
@@ -115,6 +117,13 @@ function Get-HookProblems([string]$text) {
             $nm = [string]$h.CommandElements[1].Value
             $tag = $fnName + ' / ' + $nm
             if ($null -eq (Get-ParentOfType $h ([System.Management.Automation.Language.TryStatementAst]))) { [void]$problems.Add($tag + ': not in a try') }
+            # Report item g1-30: the call is [void](...), so the hashtable it returns never reaches a pipeline (a truthiness test or a capture added later would change behaviour only on the stop path).
+            $hp1 = $h.Parent
+            $hp2 = $null; $hp3 = $null
+            if ($null -ne $hp1) { $hp2 = $hp1.Parent }
+            if ($null -ne $hp2) { $hp3 = $hp2.Parent }
+            $voided = (($hp1 -is [System.Management.Automation.Language.PipelineAst]) -and ($hp2 -is [System.Management.Automation.Language.ParenExpressionAst]) -and ($hp3 -is [System.Management.Automation.Language.ConvertExpressionAst]) -and ([string]$hp3.Type.TypeName.Name -ceq 'void'))
+            if (-not $voided) { [void]$problems.Add($tag + ': the call is not voided ([void](...))') }
             $outerIf = $null
             $p = $h.Parent
             while ($null -ne $p) {
@@ -125,7 +134,7 @@ function Get-HookProblems([string]$text) {
             $cond = [string]$outerIf.Clauses[0].Item1.Extent.Text
             if ((-not $cond.Contains('vendor-udp')) -or (-not $cond.Contains('function:Note-HeadPlcEStopEvent'))) { [void]$problems.Add($tag + ': the guard does not test vendor-udp and the function') }
             $blk = $outerIf.Parent
-            if ($blk -isnot [System.Management.Automation.Language.StatementBlockAst]) { [void]$problems.Add($tag + ': the guard is not in a statement block'); continue }
+            if (($blk -isnot [System.Management.Automation.Language.StatementBlockAst]) -and ($blk -isnot [System.Management.Automation.Language.NamedBlockAst])) { [void]$problems.Add($tag + ': the guard is not in a statement block'); continue }
             $stmts = @($blk.Statements)
             $idx = [array]::IndexOf($stmts, $outerIf)
             for ($i = 0; $i -lt $idx; $i++) { if (@(Get-CommandsNamed $stmts[$i] 'Enter-SafeState').Count -gt 0) { [void]$problems.Add($tag + ': the safe state is entered before the call') } }
@@ -252,6 +261,9 @@ function Get-MarkCause([int]$nozzle) {
     return ''
 }
 function Get-SuspectLinesSent { return @(Get-HeadPlcSimSuspectLines) }
+# Combined review fixes, group server (report item r1-28): the server's tick reads the link's token answers (Read-GantryTokAnswer) and, for an answer to a TOK that this state does not hold, drops a DENY
+# and releases a GRANT. A test that submits a TOK by itself (Submit-HeadPlcTok) and then reads its answer therefore pumps the link alone (the fake answers at the link's read), not the server's tick.
+function Step-LinkOnly([int]$n) { for ($i = 0; $i -lt $n; $i++) { Advance-Sim 50.0; [void](Step-HeadPlcLink $false) } }
 function Step-Suspect {
     $hl = $script:headLink
     Update-HeadPlcSuspect $hl ([double](Get-MonoMs))
@@ -273,16 +285,20 @@ function Invoke-InitOnce($call) {
 try {
     # The six hook sites, by the syntax tree of the server's text. The analysis is a function of the text, so that the same analysis can be run on edited texts below.
     $hp0 = @(Get-HookProblems $webText)
-    Check ($hp0.Count -eq 0) ('(A) the six calls of Note-HeadPlcEStopEvent (two in Test-GantryHealth, four in Sync-Hardware-State) are each in a try, behind the backend test, before the safe state and before the $zmcLostStop computation' + $(if ($hp0.Count -gt 0) { ': ' + ($hp0 -join '; ') } else { '' }))
+    Check ($hp0.Count -eq 0) ('(A) the nine calls of Note-HeadPlcEStopEvent (two in Test-GantryHealth, four in Sync-Hardware-State, three in the homing search: Stop-HomingSearch, Wait-HomeEdge, Invoke-GantryHome) are each voided, in a try, behind the backend test, before the safe state and before the $zmcLostStop computation' + $(if ($hp0.Count -gt 0) { ': ' + ($hp0 -join '; ') } else { '' }))
     $hookMut = @(
-        @{ id = 'hook-removed'; from = 'try { Note-HeadPlcEStopEvent ''y2_unlinked'' } catch { }'; to = '$null = 0' },
-        @{ id = 'hook-bare-call'; from = 'try { Note-HeadPlcEStopEvent ''zmc_not_answering'' } catch { }'; to = 'Note-HeadPlcEStopEvent ''zmc_not_answering''' },
-        @{ id = 'hook-without-backend-test'; from = '(([string]$script:headBackend -and [string]$script:headBackend -cne ''vendor-udp'') -and ($null -ne ${function:Note-HeadPlcEStopEvent})) { try { Note-HeadPlcEStopEvent ''axis_alarm'' }'; to = '($true) { try { Note-HeadPlcEStopEvent ''axis_alarm'' }' },
+        @{ id = 'hook-removed'; from = 'try { [void](Note-HeadPlcEStopEvent ''y2_unlinked'') } catch { }'; to = '$null = 0' },
+        @{ id = 'hook-bare-call'; from = 'try { [void](Note-HeadPlcEStopEvent ''zmc_not_answering'') } catch { }'; to = 'Note-HeadPlcEStopEvent ''zmc_not_answering''' },
+        @{ id = 'hook-not-voided'; from = 'try { [void](Note-HeadPlcEStopEvent ''axis_alarm'') } catch { }'; to = 'try { Note-HeadPlcEStopEvent ''axis_alarm'' } catch { }' },
+        @{ id = 'hook-without-backend-test'; from = '(([string]$script:headBackend -and [string]$script:headBackend -cne ''vendor-udp'') -and ($null -ne ${function:Note-HeadPlcEStopEvent})) { try { [void](Note-HeadPlcEStopEvent ''axis_alarm'') }'; to = '($true) { try { [void](Note-HeadPlcEStopEvent ''axis_alarm'') }' },
+        @{ id = 'homing-search-hook-removed'; from = 'try { [void](Note-HeadPlcEStopEvent ''homing_search_failed'') } catch { }'; to = '$null = 0' },
+        @{ id = 'homing-creep-hook-removed'; from = 'try { [void](Note-HeadPlcEStopEvent ''homing_creep_ended'') } catch { }'; to = '$null = 0' },
+        @{ id = 'homing-alarm-hook-removed'; from = 'try { [void](Note-HeadPlcEStopEvent ''homing_axis_alarm'') } catch { }'; to = '$null = 0' },
         @{ id = 'hook-after-safe-state'; rx = '(?<hook>[ ]*if \(\(\[string\]\$script:headBackend[^\n]*Note-HeadPlcEStopEvent ''y2_unlinked''[^\n]*\n)(?<safe>[ ]*Enter-SafeState "Y2 is no longer[^\n]*\n)'; to = '${safe}${hook}' },
         @{ id = 'hook-after-zmc-lost-stops'; rx = '(?<hook>[ ]*if \(\(\[string\]\$script:headBackend[^\n]*Note-HeadPlcEStopEvent ''zmc_restarted''[^\n]*\n)(?<next>[ ]*\$zmcLostStop = [^\n]*\n)'; to = '${next}${hook}' },
         @{ id = 'seventh-call'; from = '$machineState.homing_active = $false
     $machineState.homing_blockers'; to = '$machineState.homing_active = $false
-    try { Note-HeadPlcEStopEvent ''extra'' } catch { }
+    try { [void](Note-HeadPlcEStopEvent ''extra'') } catch { }
     $machineState.homing_blockers' }
     )
     foreach ($hm in $hookMut) {
@@ -306,9 +322,9 @@ try {
     $webTree = [System.Management.Automation.Language.Parser]::ParseInput($webText, [ref]$webTk, [ref]$webEr)
     $webCalls = @(Get-CommandsNamed $webTree 'Note-HeadPlcEStopEvent')
     Check ($allCalls.Count -eq 0) '(A) headplc.ps1 itself never calls Note-HeadPlcEStopEvent (the events are the server''s)'
-    Check ($webCalls.Count -eq 6) ('(A) webui-server.ps1 calls Note-HeadPlcEStopEvent in six places and nowhere else (found ' + $webCalls.Count + ')')
+    Check ($webCalls.Count -eq 9) ('(A) webui-server.ps1 calls Note-HeadPlcEStopEvent in nine places and nowhere else (found ' + $webCalls.Count + ')')
     $inFns = @($webCalls | ForEach-Object { (Get-ParentOfType $_ ([System.Management.Automation.Language.FunctionDefinitionAst])).Name } | Sort-Object -Unique)
-    Check ((@($inFns) -join ',') -ceq 'Sync-Hardware-State,Test-GantryHealth') ('(A) ... and only in Test-GantryHealth and Sync-Hardware-State (' + (@($inFns) -join ',') + ')')
+    Check ((@($inFns) -join ',') -ceq 'Invoke-GantryHome,Stop-HomingSearch,Sync-Hardware-State,Test-GantryHealth,Wait-HomeEdge') ('(A) ... and only in Test-GantryHealth, Sync-Hardware-State and the three homing failure sites (' + (@($inFns) -join ',') + ')')
 
     # The proxy and the marking functions do no I/O.
     $ioPattern = '^(Send-|Zmc-|Start-Sleep|Wait-|Write-Journal|Enter-SafeState|Invoke-WebRequest|Invoke-RestMethod|Start-Process|Test-Connection|ping|Submit-|Invoke-HeadPlcStopFire|Set-Content|Out-File|Add-Content)'
@@ -525,7 +541,7 @@ try {
     Invoke-SimTicks 20
     Check ($hl.linkUp -and ((Get-Mask) -eq $FitMask)) '(C) a link that was lost and came back clears nothing'
     $tk = Submit-HeadPlcTok
-    Invoke-SimTicks 6
+    Step-LinkOnly 6
     $ans = Get-HeadPlcTokAnswer ([long]$tk.id)
     Check (([string]$ans.verb -ceq 'DENY') -and ((Get-Mask) -eq $FitMask)) '(C) a TOK that is denied clears nothing'
     $c = Clear-HeadPlcSuspect @(1, 3) 'reset_declaration'
@@ -759,20 +775,20 @@ try {
     # The fake's arbiter (the model of GantryArbiter._homed): a suspect axis is not up.
     New-World
     $tk = Submit-HeadPlcTok
-    Invoke-SimTicks 6
+    Step-LinkOnly 6
     $ans = Get-HeadPlcTokAnswer ([long]$tk.id)
     Check ([string]$ans.verb -ceq 'GRANT') ('(E) control: with nothing marked the fake grants the gantry token (' + [string]$ans.verb + ' ' + [string]$ans.why + ')')
     New-World
     [void](Add-HeadPlcSuspect @(1) 'abort' '')
     $tk = Submit-HeadPlcTok
-    Invoke-SimTicks 6
+    Step-LinkOnly 6
     $ans = Get-HeadPlcTokAnswer ([long]$tk.id)
     Check (([string]$ans.verb -ceq 'DENY') -and ([string]$ans.why -ceq 'z_not_up') -and ([int]$ans.ax -eq 1)) ('(E) with axis 1 marked the fake denies the token, z_not_up on axis 1 (' + [string]$ans.verb + ' ' + [string]$ans.why + ')')
     New-World
     Set-HeadPlcSimSuspectLost 4
     Invoke-SimTicks 4
     $tk = Submit-HeadPlcTok
-    Invoke-SimTicks 6
+    Step-LinkOnly 6
     $ans = Get-HeadPlcTokAnswer ([long]$tk.id)
     Check (([string]$ans.verb -ceq 'DENY') -and ([string]$ans.why -ceq 'z_not_up') -and ([int]$ans.ax -eq 2)) '(E) the sidecar''s own suspect_lost bit alone also denies it'
     Check ((Get-Mask) -eq 0) '(E) ... without the host marking anything (the host reads that bit as suspect in the gate, not in its mask)'

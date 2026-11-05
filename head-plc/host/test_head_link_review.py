@@ -1035,6 +1035,60 @@ class VectorFileTests(unittest.TestCase):
         raw.decode("ascii")
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Combined review fixes, group "server", report item r1-42 (docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: server"): TCP_NODELAY on the
+# sidecar's end of HL1. The server's end has it (Connect-HeadLinkSocket). A stand-in for the sidecar's process records every setsockopt call that its sockets
+# receive; the sidecar itself is the real script. Nothing leaves this PC: the sidecar listens on loopback and its PLC side connects to an unused loopback port.
+# ---------------------------------------------------------------------------------------------------------------------
+class Hl1NoDelayTests(ProcessCase):
+    WRAPPER = (
+        "import sys, socket\n"
+        "sys.path.insert(0, %r)\n"
+        "rec = open(%r, 'a', buffering=1)\n"
+        "orig = socket.socket.setsockopt\n"
+        "def setsockopt(self, *a):\n"
+        "    try:\n"
+        "        local = self.getsockname()[1]\n"
+        "    except OSError:\n"
+        "        local = -1\n"
+        "    rec.write('%%d %%s\\n' %% (local, ' '.join(str(x) for x in a)))\n"
+        "    return orig(self, *a)\n"
+        "socket.socket.setsockopt = setsockopt\n"
+        "import head_link_service as hl\n"
+        "sys.exit(hl.main(sys.argv[1:]))\n"
+    )
+
+    def test_the_accepted_hl1_connection_has_tcp_nodelay_set(self):
+        record = os.path.join(self.tmp, "setsockopt.txt")
+        net_guard = importlib.import_module("net_guard")
+        net_guard.require_loopback("127.0.0.1", "Hl1NoDelayTests")
+        argv = [sys.executable, "-I", "-c", self.WRAPPER % (T.ROOT, record), "--parent-pid", str(os.getpid()), "--host", "127.0.0.1", "--port", "1",
+                "--mode", "plc-sim", "--log-dir", self.logdir]
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.tmp)
+        self.procs.append(proc)
+        proc.stdin.write((T.TOKEN + "\n").encode("ascii"))
+        proc.stdin.flush()
+        port, _ = self.ready(proc)
+        sock = self.hello(port, os.getpid())
+        nodelay = "%d %d %d 1" % (port, socket.IPPROTO_TCP, socket.TCP_NODELAY)
+
+        def seen():
+            try:
+                with open(record, encoding="ascii") as handle:
+                    return nodelay in handle.read().splitlines()
+            except OSError:
+                return False
+        got = wait_until(seen, 5.0)
+        try:
+            with open(record, encoding="ascii") as handle:
+                calls = handle.read()
+        except OSError:
+            calls = "(no record)"
+        self.assertTrue(got, "no TCP_NODELAY on the accepted HL1 connection (local port %d); setsockopt calls:\n%s" % (port, calls))
+        sock.sendall(b"BYE\n")
+        self.assertEqual(self.wait_exit(proc, 8.0), hl.EXIT_BYE)
+
+
 if __name__ == "__main__":
     if "--write" in sys.argv:
         with open(VECTOR_FILE, "w", encoding="ascii", newline="\n") as handle:

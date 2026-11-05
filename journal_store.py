@@ -179,7 +179,7 @@ SEARCH_DATA_CHARS = 4000             # how much of an event's data its search te
 # Head-backend step S8b (CLASSIFIER_VERSION 20): three causes that the head PLC link raises (head_plc_link_lost, head_plc_watchdog and
 # head_plc_fault, all safe_state at stop), their rules for a row written without data.cause, and the texts of the two generic S8 safe-state
 # lines. The 20 is not the 19 of step S3b, which took it; step S12's bump becomes 21 (docs/HEAD-BACKEND.md section 10). The kinds
-# head.plc_link and head.plc_fault are registered with no writer yet. Their titles were English until step S13, as the causes' were.
+# head.plc_link and head.plc_fault are registered with no writer yet [Edit, combined review fixes, group server, 2026-11-05 (item g1-33): the server's Write-JournalHeadPlcLinkRows writes them from the tick now]. Their titles were English until step S13, as the causes' were.
 # Head-backend step S9b (CLASSIFIER_VERSION 21): two refusal texts that step S9 gives under a PLC backend had no rule, so the journal's
 # refusal_other count went up by two. "Head PLC command not sent for the vacuum valves" now reads as head_link (the head board command
 # did not reach the board), and "Head PLC: purge needs a blow-off valve" as blow_policy (the blow valve is not offered). The 21 takes the
@@ -198,12 +198,18 @@ SEARCH_DATA_CHARS = 4000             # how much of an event's data its search te
 # PLC backend when the Reset left a nozzle with no declared top (its text names each nozzle and what clears it), placed before nozzle_down, whose rule takes
 # every text that begins "Reset stopped before the gantry moved". The head PLC reset's own refusal text ("Head PLC reset NOT done: ...") joins head_link. That
 # cause's Persian title says the command did not reach the head board, which is approximate for a refusal such as an unconfirmed command; no second cause was added.
+# Combined review fixes, group server (CLASSIFIER_VERSION 25, docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: server"): one new refusal cause, head_plc_refused,
+# at warning, for the refusals a PLC backend gives that the vendor equivalents have as warnings and that read refusal_other until now (report item r1-56): the
+# head-not-ready text, the Z-down gate's text, "Head PLC refused the Z move" (and the R move), "Head PLC scale not set", the motion-window texts and the
+# unknown-height text. Its Persian title is NEW and is pending the owner's native review; it is built from the words of the head_backend_refused title. The single-valve
+# text of the vacuum route joins head_link, and the Reset route's two "head PLC was not armed / already reports ARMED" refusals read as arm_not_taken and no longer as
+# board_reports_unbound (report item g1-41). A row stored under 24 is re-classified at the next start.
 # One event kind, head.reset_declared, is registered with its writer (no bump of its own: seed_catalogue registers a kind at every start). A row stored under 23
 # is re-classified at the next start.
 # Head-backend step S11e (CLASSIFIER_VERSION stays 24): one event kind, head.z_suspect, is registered with its writer (a kind is registered at every start, so it is no
 # bump) and no cause is added. The work gate's refusal of a suspect nozzle keeps the code nozzle_unconfirmed, which is a code of the page and not a cause here, and its
 # text reads as refusal_other, as the gate's other texts do. The Persian title of the kind is pending the owner's native review.
-CLASSIFIER_VERSION = 24              # bump when a rule below changes: old rows are re-classified
+CLASSIFIER_VERSION = 25              # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -561,6 +567,8 @@ CAUSES = [
     ("nozzle_r8_parked", "refusal", "warning", "نازل ۵ یا ۷ روی PLC هد پارک است و حرکت نمی‌کند (در انتظار تصمیم ۱۷): چیزی فرستاده نشد"),
     ("gantry_token", "refusal", "warning", "توکن گانتری داده نشد: حرکت گانتری تا وقتی همهٔ Z بالا و بی‌حرکت نیستند انجام نمی‌شود: چیزی فرستاده نشد"),
     ("gantry_board_zmc_owns_axes", "refusal", "warning", "مقداردهی برد گانتری رد شد: ZMC وصل است و X و Y را در دست دارد؛ چیزی فرستاده نشد"),
+    # Combined review fixes, group server (CLASSIFIER_VERSION 25): a refusal by the head PLC backend. The Persian title is pending the owner's native review.
+    ("head_plc_refused", "refusal", "warning", "PLC هد فرمان هد را رد کرد: چیزی فرستاده نشد"),
     ("refusal_other", "refusal", "notice", "علت دسته‌بندی‌نشده"),
 ]
 CAUSE_INFO = {c: (k, s, t) for c, k, s, t in CAUSES}
@@ -593,7 +601,16 @@ REFUSAL_RULES = [
     ("nozzle_r8_parked", r"Nozzle \d+ is parked \(decision 17"),
     ("gantry_token", r"The gantry token was not granted \("),
     ("gantry_board_zmc_owns_axes", r"^Gantry board init refused: the ZMC is connected"),
-    ("arm_not_taken", r"^(Arm did not take|Armed, but the gantry is not live|Reset armed the machine but the gantry is not live|Nothing was armed\. The head PLC was not armed)"),
+    # Combined review fixes, group server (CLASSIFIER_VERSION 25, report item r1-56): the head PLC backend's own refusals. The head-not-ready text, the Z-down gate's text
+    # ("Z down refused (nozzle N): ..."), the refused Z or R move, the unset scale, the motion-window texts of a Z move ("nozzle N: SPEED outside ...") and the unknown-height
+    # text. They stand before arm_not_taken and the rules that read a word anywhere in a text.
+    ("head_plc_refused", r"^The head PLC is not ready for head motion|^Z down refused[: (]|^Head PLC refused the [ZR] move|^Head PLC scale not set"
+                         r"|^plc\.motion has no z_speed or z_accel|nozzle \d+: (SPEED outside|ACCEL outside|\|DELTA\| over|t \S+ ms outside)"
+                         r"|^Nozzle \d+ height is unknown: only up moves are allowed"),
+    # Combined review fixes, group server (report item g1-41): the Reset route's refusal when the arm check refused ("the head PLC was not armed", or r1-29's "already reports ARMED")
+    # is an arm that did not take, and stands here, before board_reports_unbound's "^Reset stopped before anything moved".
+    ("arm_not_taken", r"^(Arm did not take|Armed, but the gantry is not live|Reset armed the machine but the gantry is not live|Nothing was armed\. The head PLC was not armed"
+                      r"|Reset stopped before anything moved: the head PLC (was not armed|already reports ARMED))"),
     ("zmc_down", r"^ZMC not connected|^ZMC not answering|^The \S+ (profile was not written|MOVE was not sent): ZMC not answering"),
     # Production-cycle plan step 12 (CLASSIFIER_VERSION 10): the actuators' STOP gates, and a MOVE or a profile write the
     # ZMC refused, or that was not sent because it was. Each text starts with its own words, so no earlier rule takes it.
@@ -615,7 +632,7 @@ REFUSAL_RULES = [
     # says, and whether or not the head board said anything in the reset's wait.
     # Head-backend step S9b (CLASSIFIER_VERSION 21): the vacuum valves' refusal under a PLC backend says the head PLC command was not sent.
     ("head_link", r"^Head board command not delivered|^Head reset NOT done\.|The reset command 101w did not leave this PC"
-                  r"|^Head PLC command not sent for the vacuum valves"
+                  r"|^Head PLC command not sent for the vacuum valve"
                   # Head-backend step S11d (CLASSIFIER_VERSION 24): the head PLC reset's own refusal, unanchored so the homing route's lead does not hide it.
                   r"|Head PLC reset NOT done:"),
     ("lamp_link", r"^Camera lamp command not delivered"),

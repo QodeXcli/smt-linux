@@ -108,7 +108,9 @@ $want = 'Write-Journal', 'Add-JournalCount', 'Get-JournalStatus', 'Write-Journal
     # step S4 (docs/HEAD-BACKEND.md section 6): the legs of a software stop, which Invoke-Stop calls
     'New-StopLegs', 'Get-StopLegsSummary', 'Get-StopLegWord', 'Get-StopZmcCallText', 'Set-StopZmcAnswer',
     # step S10b (section 5.1): the routes and the stop core reach Test-GantryTokenMode (webui-server.ps1), which reads the backend (vendor-udp here)
-    'Test-GantryTokenMode'
+    'Test-GantryTokenMode',
+    # combined review fixes, group server (report item g1-9): the copies of the stop's legs that Invoke-Stop puts into its rows
+    'Copy-JournalData', 'Copy-JournalValue'
 $fnAsts = @($top | Where-Object { $_ -is $F -and $want -contains $_.Name })
 $defs = ($fnAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'axisAlarmMask', 'machineState', 'nozzleLetters'

@@ -2874,6 +2874,10 @@ function Stop-HeadLinkSidecar([int]$waitMs) {
     $hl.st = $null
     # Combined review fix (r1 item 10): the tickets of the session that has just ended can no longer be answered, so they end LOST (sidecar_gone) and stop holding the gates.
     try { [void](Close-HeadPlcSessionTickets $hl) } catch { }
+    # Combined review fix (r1 item 28): the same for the token. The answers the link never read are dropped, and the server's token state (which lives in webui-server.ps1, so it is reached through the function guard)
+    # is reset: a TOK out when the sidecar ended would otherwise keep tokId above 0 for good, and a held G would be kept for a sidecar that no longer exists. No frame is sent: the sidecar that held G is gone.
+    $hl.tokenAnswers = @{}
+    if ($null -ne ${function:Reset-GantryTokenState}) { try { Reset-GantryTokenState } catch { } }
     return $how
 }
 
@@ -3798,6 +3802,9 @@ function Test-HeadPlcRBusy($tickets, [int]$nozzle, $fields = $null) {
 # deeper of its old count and its target (Get-HeadPlcBelievedZCount). $clearSteps is the clear height in host steps, positive down. A count that
 # cannot be converted is believed down. Pure.
 function Test-HeadPlcNozzleBelievedDown([int]$nozzle, $fields, $tickets, [double]$clearSteps, $hostPpm, $plcPpm, [bool]$declared) {
+    # Combined review fix (report item r1-51, docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: server"): a nozzle outside 1 to 8 is not on the head PLC, and its index would read the
+    # R axes' bits of the status (axes 8 to 11) or the end of the eight-element count array. Nothing is known about its height, so it is believed down (the strict belief).
+    if (($nozzle -lt 1) -or ($nozzle -gt 8)) { return $true }
     if (Test-HeadPlcNozzleParked $nozzle) { return (-not $declared) }
     if ($null -eq $fields) { return $true }
     $counts = Get-HeadPlcZCounts $fields

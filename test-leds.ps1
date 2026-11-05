@@ -39,18 +39,26 @@ function Get-LedHeadSkipReason([string]$hbPath) {
         return $bad
     }
     if (-not ($doc -is [System.Management.Automation.PSCustomObject])) { return $bad }
+    # Combined review fix (g1 item 25): a name is looked up with its exact case, as the server does (its exact-case property lookup); PSObject.Properties['name'] folds case, so
+    # {"head":{"Backend":"vendor-udp"}} answered vendor here and was refused by the server. A document with two names that differ only in case never gets this far:
+    # ConvertFrom-Json throws on it, in PowerShell 7 and in Windows PowerShell 5.1, and the catch above answers $bad. This function stays self-contained: a test extracts it by name.
+    $schemaProp = $null
+    $headProp = $null
     foreach ($p in $doc.PSObject.Properties) {
         if (@('schema', 'head', 'plc', 'link') -cnotcontains [string]$p.Name) { return $bad }
+        if ([string]::Equals([string]$p.Name, 'schema', [System.StringComparison]::Ordinal)) { $schemaProp = $p }
+        if ([string]::Equals([string]$p.Name, 'head', [System.StringComparison]::Ordinal)) { $headProp = $p }
     }
-    $schemaProp = $doc.PSObject.Properties['schema']
     if ($null -eq $schemaProp) { return $bad }
     $schema = $schemaProp.Value
     if ((-not (($schema -is [int]) -or ($schema -is [long]))) -or ($schema -ne 1)) { return $bad }
-    $headProp = $doc.PSObject.Properties['head']
     if ($null -eq $headProp) { return $bad }
     $headObj = $headProp.Value
     if (-not ($headObj -is [System.Management.Automation.PSCustomObject])) { return $bad }
-    $backendProp = $headObj.PSObject.Properties['backend']
+    $backendProp = $null
+    foreach ($hp in $headObj.PSObject.Properties) {
+        if ([string]::Equals([string]$hp.Name, 'backend', [System.StringComparison]::Ordinal)) { $backendProp = $hp }
+    }
     if ($null -eq $backendProp) { return $bad }
     $backend = $backendProp.Value
     if (-not ($backend -is [string])) { return $bad }

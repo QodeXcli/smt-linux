@@ -206,6 +206,8 @@ try {
         'Close-HeadPlcSessionTickets', 'Remove-HeadPlcOldTickets',
         # Combined review fix (r1 item 52, 2026-11-05): the Z route reads the depth bound the CFG line is built from, inside Move-NozzleZPlc's backend test and try.
         'Get-HeadPlcZLimitDepth',
+        # Combined review fix (g1 item 26, 2026-11-05): the work gate names a parked nozzle (5 or 7) as parked, inside its backend test's try, behind its ${function:} guard.
+        'Test-HeadPlcNozzleParked',
         # Step S9 adds the site branches' calls (docs/HEAD-BACKEND.md section 3.3): the valve op builders and the submit, the all-valves
         # builder, the valve mask and the belief, and the DONE sweep in the tick. Each sits behind the backend test in a try.
         'Get-HeadPlcBelievedValveOn', 'Get-HeadPlcValveMask', 'New-HeadPlcAllValvesOp', 'New-HeadPlcValveOp', 'Submit-HeadPlcOp', 'Update-HeadPlcDone',

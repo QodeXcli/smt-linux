@@ -2669,9 +2669,11 @@ function Invoke-RunOp($r, $op) {
         # (the tick releases G after the settle time), and then faults with gantry_token. Nothing is sent while it waits.
         if (($k -ceq 'z_down') -and (Test-GantryTokenMode) -and ((Test-GantryTokenHeld) -or (Test-GantryTokenBusy))) {
             if ($null -eq $op.token_since_ms) { $op.token_since_ms = $now }
-            if (($now - [double]$op.token_since_ms) -le (Get-GantryTokenWaitMs)) { return 'wait' }
-            Stop-RunFault $r 'op_refused' ('gantry_token: the gantry token was still held or requested ' + [string][int](Get-GantryTokenWaitMs) + ' ms after nozzle ' + [string]$n + ' was to go down, so it stays up')
-            return 'fault'
+            # Combined review fixes (report items g1-15 and r1-57, docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: server"): the wait is the token wait plus the settle time (Get-GantryZDownWaitMs: the tick
+            # releases G only after the settle time), and a wait that runs out is a gantry token refusal like every other, through Resolve-RunRefusal (fault code gantry_token, words the journal's rule reads).
+            # The nozzle stays up and nothing is sent.
+            if (($now - [double]$op.token_since_ms) -le (Get-GantryZDownWaitMs)) { return 'wait' }
+            return (Resolve-RunRefusal $r (New-GantryTokenRefusal ('the token was still held or requested ' + [string][int](Get-GantryZDownWaitMs) + ' ms after nozzle ' + [string]$n + ' was to go down, so it stays up')))
         }
         # A production place (step 21): the nozzle's held entry says it is AT THE PLACE POINT before the frame that takes it down leaves, and the
         # checkpoint says so too. A head reset that lets go of a part there (00<n>q, vacuum off, wherever the nozzle is) can leave it on the board,
@@ -2687,7 +2689,14 @@ function Invoke-RunOp($r, $op) {
         }
         $why = [string](Move-NozzleZ $n $steps)
         if (-not (Test-RunStateActive ([string]$r.state))) { return 'stopped' }
-        if ($why -ne "") { return (Resolve-RunRefusal $r $why) }
+        if ($why -ne "") {
+            # Combined review fix (report item r1-24, docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: server"): under a PLC backend the refusal carries the code the head PLC branch gave it
+            # (read as Get-NozzleZRefusalCode does), so that a link-down refusal is a head_plc_link fault and not, by its text, head_unreachable. Under vendor-udp the string is passed as it was.
+            $zrc = ''
+            if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { $zrc = [string]$script:headPlcLastCode }
+            if ($zrc -ne '') { return (Resolve-RunRefusal $r (New-ActuatorRefusal $why $zrc)) }
+            return (Resolve-RunRefusal $r $why)
+        }
         $zs = $null
         if ($null -ne $machineState.z_state) { $zs = $machineState.z_state["z_$n"] }
         if ($null -eq $zs -or -not [bool]$zs.left) {

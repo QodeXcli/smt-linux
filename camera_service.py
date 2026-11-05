@@ -521,12 +521,22 @@ def send_udp(ip, port, cmd):
 
 # Head-backend step S13 (docs/HEAD-BACKEND.md section 3.6; docs/SAFETY-RESIDUALS.md, step S13; pending decision 14). The upper lamp's frames
 # (1025q on, 1025k off) go to the vendor head board, and under a head-PLC backend that board is out and the PLC has no lamp output, so they must not be
-# sent: a datagram to 192.168.2.116 would be a frame to a board this machine no longer has on that path. head_backend_file() is the file the server
-# resolves its backend from (the launcher sets SMT_HEAD_BACKEND_FILE to it; without it, head-backend.json beside this script, which is where the
-# server reads it too). head_backend_is_vendor() is True only when the head is the vendor board: no such file, or a file that passes the resolver's own
-# first checks (a JSON object, no key but schema, head, plc and link, schema the integer 1, head.backend a string) and says vendor-udp. A file that is
-# present and unreadable, not JSON, not an object, or says anything else (a PLC backend, an unknown name, or a shape the server would refuse) is NOT
-# vendor: the head part then fails toward not sending. Nothing here sends anything, and none of it is a safety function.
+# sent: a datagram to 192.168.2.116 would be a frame to a board this machine no longer has on that path. head_backend_file() is the file this script
+# reads: the environment variable SMT_HEAD_BACKEND_FILE when it is set, else head-backend.json beside this script. Combined review fix (docs/SAFETY-RESIDUALS.md,
+# 2026-11-05, "combined review fixes: server", report item r1-37): the earlier comment here said that the launcher sets that variable to the file the server uses. That
+# was FALSE. The server ignores the variable and reads only the head-backend.json beside machine-state.json, and Launch-SMT-Studio.ps1 sets nothing. The readers that
+# honour the variable are this script, test-leds.ps1 and the Rust console; with the variable unset all of them read the file beside their own program, which is the
+# server's file only while they sit in one folder. Which reader should win is the owner's call (not decided), and nothing here changes where any reader looks.
+# head_backend_is_vendor() is True only when the head is the vendor board: no such file, or a file that passes the resolver's own
+# first checks (a JSON object, no key but schema, head, plc and link, schema the integer 1, head.backend a string, no two names that differ only in case) and says
+# vendor-udp. A file that is present and unreadable, not JSON, not an object, or says anything else (a PLC backend, an unknown name, or a shape the server would
+# refuse) is NOT vendor: the head part then fails toward not sending. Nothing here sends anything, and none of it is a safety function.
+# Report items r1-38, g1-10 and g1-25 (combined review fixes, group server). (1) The first answer is kept for the life of the process (a restart reads the file again),
+# as the server keeps its own: HEAD-BACKEND section 1.3 has no auto-switch. The file is still read on later calls, but a later reading can only turn "vendor" into "not
+# vendor" and never the reverse, so this script cannot start sending head frames that it was not sending at its start (a deleted file on a PLC machine), and a file
+# edited to a PLC backend stops them at once, which is the direction that sends nothing. (2) The bytes are decoded as the server decodes them (File.ReadAllText:
+# a UTF-32, UTF-16 or UTF-8 byte order mark is honoured), so a vendor-udp file written by Windows PowerShell 5.1 as UTF-16 is vendor here too. (3) A document with two
+# names that differ only in case is refused, as the server's ConvertFrom-Json refuses it.
 # WARNING A lamp is not a safety device, and this is a host check that may itself have failed. The standing residuals are unchanged: a
 # single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel
 # limit; Y1/Y2 racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven. A dark upper lamp degrades vision.
@@ -543,8 +553,29 @@ def head_backend_file():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "head-backend.json")
 
 
-def head_backend_is_vendor():
-    """True only when the head is the vendor board (see the comment above). Reads the file on every call, so an edit is seen and nothing is cached."""
+def decode_head_backend_bytes(raw):
+    """The text of the bytes of head-backend.json, decoded as the server decodes them (System.IO.File.ReadAllText): a UTF-32 byte order mark, a UTF-16 one or the UTF-8 one is
+    honoured and stripped, and without one the bytes are UTF-8. Bytes that do not decode raise, and the caller reads that as 'not vendor'."""
+    if raw[:4] == b"\xff\xfe\x00\x00" or raw[:4] == b"\x00\x00\xfe\xff":
+        return raw.decode("utf-32")
+    if raw[:2] == b"\xff\xfe" or raw[:2] == b"\xfe\xff":
+        return raw.decode("utf-16")
+    return raw.decode("utf-8-sig")
+
+
+def no_case_variant_names(pairs):
+    """object_pairs_hook: an object with two names that differ only in case is refused (the server's ConvertFrom-Json refuses it); the same name twice is the last one, as before."""
+    spelt = {}
+    for name, _value in pairs:
+        folded = name.casefold()
+        if folded in spelt and spelt[folded] != name:
+            raise ValueError("two names that differ only in case: %r and %r" % (spelt[folded], name))
+        spelt[folded] = name
+    return dict(pairs)
+
+
+def read_head_backend_is_vendor():
+    """One reading of the file (see the comment above): True only when it says the head is the vendor board."""
     path = head_backend_file()
     try:
         with open(path, "rb") as f:
@@ -554,7 +585,7 @@ def head_backend_is_vendor():
     except Exception:
         return False
     try:
-        doc = json.loads(raw.decode("utf-8-sig"))
+        doc = json.loads(decode_head_backend_bytes(raw), object_pairs_hook=no_case_variant_names)
     except Exception:
         return False
     if not isinstance(doc, dict):
@@ -568,6 +599,18 @@ def head_backend_is_vendor():
     if not isinstance(head, dict):
         return False
     return head.get("backend") == "vendor-udp"
+
+
+# The first reading, kept (report item r1-38): empty until the first call, then one bool. main() makes that first call at start.
+HEAD_BACKEND_AT_START = []
+
+
+def head_backend_is_vendor():
+    """True only when the head is the vendor board: the reading at this process's start AND the reading now. A later reading can only refuse (see the comment above)."""
+    now = read_head_backend_is_vendor()
+    if not HEAD_BACKEND_AT_START:
+        HEAD_BACKEND_AT_START.append(now)
+    return HEAD_BACKEND_AT_START[0] and now
 
 
 def set_camera_light(target, state_on):
@@ -2422,6 +2465,8 @@ class StreamHandler(BaseHTTPRequestHandler):
 
 def main():
     print(f"Starting SMT Dual-Camera & Micron Calibration Service on port {PORT}...")
+    # Report item r1-38: the head-backend reading that the upper lamp keeps for the life of this process is taken here, at the start.
+    print("Upper lamp: " + ("vendor head board" if head_backend_is_vendor() else "no driver (head-backend.json does not say vendor-udp)"))
     
     worker_top = CameraWorker(MV_GIGE_DEVICE, "top", 0)
     worker_top.start()

@@ -1105,7 +1105,9 @@ check("... and a reclassification from version 4 applies data.cause to rows alre
       # blow_policy the text of the blow routes' PLC refusal. The scan below found both as refusal_other.
       # 24, not 23: head-backend step S11d added the nozzle_not_declared cause and its rule (before nozzle_down's), and gave head_link the head PLC reset's
       # own refusal text ("Head PLC reset NOT done:"). The kind head.reset_declared is registered with it.
-      and js.CLASSIFIER_VERSION == 24)
+      # 25, not 24: combined review fixes, group server, added the head_plc_refused cause and its rule (report item r1-56) and moved the Reset route's "head PLC was not
+      # armed / already reports ARMED" refusals from board_reports_unbound to arm_not_taken (report item g1-41).
+      and js.CLASSIFIER_VERSION == 25)
 conn.close()
 
 # Head-backend step S9b (docs/HEAD-BACKEND.md section 8.4): head.plc_ticket is registered as a homing kind at severity notice, with a title,
@@ -1183,7 +1185,7 @@ check("headplc.ps1 still writes no journal row after step S11e",
 check("the gate's text for a suspect nozzle reads as refusal_other, like the text it sits beside (step S11e, no new cause)",
       js.classify_refusal("nozzle 3 is suspect (a possible E-stop, guessed from a gantry axis alarm; the server does not read the E-stop), so its height is not known - declare it at its top in the Reset dialog before it is worked") == "refusal_other"
       and js.classify_refusal("nozzle 3 has no valid height on the head PLC, so it is not known - press Reset before it is worked") == "refusal_other")
-check("CLASSIFIER_VERSION is still 24 after step S11e (a kind is registered at every start, so it is no bump)", js.CLASSIFIER_VERSION == 24, js.CLASSIFIER_VERSION)
+check("CLASSIFIER_VERSION was still 24 after step S11e (a kind is registered at every start, so it is no bump); the combined review fixes of group server took it to 25", js.CLASSIFIER_VERSION == 25, js.CLASSIFIER_VERSION)
 
 # Production-cycle plan step 8 (CLASSIFIER_VERSION 6): what the vendor boards said on UDP 6666.
 # board.report and board.motion_token are registered kinds in the zmc category, info and warning,
@@ -1273,8 +1275,8 @@ check("... and a reclassification from version 5 applies the new rule to rows st
       # "21", not "20": head-backend step S9b added the two PLC refusal rules (see the pin above)
       # "22", not "21": head-backend step S12 bumps the classifier (four causes and their rules, and two extended rules).
       # "23", not "22": head-backend step S13 adds the lamp_no_driver cause and its rule, and extends blow_policy (see the pin above).
-      # "24", not "23": head-backend step S11d adds the nozzle_not_declared cause and its rule, and extends head_link (see the pin above).
-      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "24", changed8)
+      # "25", not "24": combined review fixes, group server (see the pin above); "24" was head-backend step S11d's.
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "25", changed8)
 conn.close()
 
 # ==========================================================================================
@@ -3463,6 +3465,115 @@ check("headplc.ps1 writes the refusal text the rule reads",
       "'head_backend_refused: head backend is ' + [string]$script:headBackend + ': head PLC not wired'" in HEADPLC)
 check("an ordinary arm refusal still classifies to arm_not_taken (the new rule does not take it)",
       js.classify_refusal("Arm did not take. Machine is DISARMED - arm first") == "arm_not_taken")
+
+# Combined review fixes, group server (docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: server"; CLASSIFIER_VERSION 25), report items r1-56 and g1-41.
+# r1-56: the refusals of the head PLC backend that read refusal_other (a notice) while the vendor's equivalents are warnings. Each row is a text the server (or headplc.ps1)
+# writes, as the operator's route gives it, and the cause its rule must pick; a row that lands on refusal_other fails. The fixed fragment of each text is looked for in the
+# source, so a text that is reworded there cannot leave this table behind (the table would still pass on a text nobody writes).
+HEADPLC_SRC = open(os.path.join(ROOT, "headplc.ps1"), encoding="utf-8-sig").read()
+PLC_REFUSALS = [
+    # (text, cause, file holding the fragment, fragment)
+    ("The head PLC is not ready for head motion: the head PLC needs a reset. Nothing was sent.", "head_plc_refused", SERVER, "The head PLC is not ready for head motion: "),
+    ("Z down refused (nozzle 3): the gantry is moving. Nothing was sent.", "head_plc_refused", SERVER, "Z down refused (nozzle "),
+    ("Z down refused: the gate could not run. Nothing was sent.", "head_plc_refused", SERVER, "Z down refused: the gate could not run."),
+    ("Head PLC refused the Z move (head_plc_window): nozzle 3: SPEED outside 10..200000. Nothing was sent.", "head_plc_refused", SERVER, "Head PLC refused the Z move ("),
+    ("Head PLC refused the Z move (head_scale_unset): Head PLC scale not set (plc.z_pulses_per_mm); no motion is sent. Set it in head-backend.json and restart.", "head_plc_refused", SERVER, "Head PLC refused the Z move ("),
+    ("Head PLC refused the R move (head_plc_window): nozzle 3 R: t 6000 ms outside 50..5000. Nothing was sent.", "head_plc_refused", SERVER, "Head PLC refused the R move ("),
+    ("Head PLC scale not set (plc.z_pulses_per_mm); no motion is sent. Set it in head-backend.json and restart.", "head_plc_refused", HEADPLC_SRC, "Head PLC scale not set (plc.z_pulses_per_mm)"),
+    ("plc.motion has no z_speed or z_accel. Nothing was sent.", "head_plc_refused", HEADPLC_SRC, "plc.motion has no z_speed or z_accel."),
+    ("nozzle 3: ACCEL outside 1..4000000. Nothing was sent.", "head_plc_refused", HEADPLC_SRC, "ACCEL outside 1..4000000"),
+    ("nozzle 3: |DELTA| over 999999. Nothing was sent.", "head_plc_refused", HEADPLC_SRC, "|DELTA| over 999999"),
+    ("Nozzle 3 height is unknown: only up moves are allowed, at most 5 mm each. Nothing was sent.", "head_plc_refused", HEADPLC_SRC, " height is unknown: only up moves are allowed, at most "),
+    # A refusal that has a cause of its own keeps it: the specific rule stands before head_plc_refused's.
+    ("Head PLC refused the Z move (nozzle_r8_parked): Nozzle 5 is parked (decision 17, option A): its Z does not move under the head PLC. Nothing was sent.", "nozzle_r8_parked", HEADPLC_SRC, "is parked (decision 17, option A): its Z does not move"),
+    ("Head PLC refused the Z move (nozzle_not_on_plc): nozzle 9 is not on the head PLC. Nothing was sent.", "nozzle_not_on_plc", HEADPLC_SRC, " is not on the head PLC. Nothing was sent."),
+    # The vacuum route's refusals (r1-53 words the single-valve one with the reason Send-HeadPlcValve recorded; the all-valves one is the S9b text).
+    ("Head PLC command not sent for the vacuum valves: 1.", "head_link", SERVER, "Head PLC command not sent for the vacuum valves: "),
+    ("Head PLC command not sent for the vacuum valve of nozzle 2: the head PLC is not ready.", "head_link", SERVER, "Head PLC command not sent for the vacuum valve of nozzle "),
+    # g1-26: the work gate's refusals for a nozzle beyond the PLC's eight and for a parked one; r1-57: the executor's token timeout, worded as the route's token refusal.
+    ("nozzle 9 is not on the head PLC (it counts nozzles 1 to 8), so no Z height is known for it and it is not worked. Nothing was sent.", "nozzle_not_on_plc", SERVER, "is not on the head PLC (it counts nozzles 1 to 8)"),
+    ("Nozzle 5 is parked (decision 17, option A): the head PLC does not count its Z height or move it, so it is not worked. Nothing was sent.", "nozzle_r8_parked", SERVER, "the head PLC does not count its Z height or move it, so it is not worked"),
+    ("The gantry token was not granted (the token was still held or requested 4000 ms after nozzle 1 was to go down, so it stays up). A gantry move waits until every Z is up and no Z is moving. Nothing was sent.", "gantry_token", SERVER, "The gantry token was not granted ("),
+    # r1-53: a valve refusal for a nozzle the PLC does not drive names that cause, not a datagram failure.
+    ("Head PLC command not sent for the vacuum valve of nozzle 9: nozzle_not_on_plc: nozzle 9 is not on the head PLC.", "nozzle_not_on_plc", SERVER, "Head PLC command not sent for the vacuum valve of nozzle "),
+    # g1-41: the Reset route's arm refusals are an arm that did not take, not the PC's UDP port 6666.
+    ("Reset stopped before anything moved: the head PLC was not armed: head_plc_not_armed: the STOP epoch is not acknowledged. Nothing was enabled.", "arm_not_taken", SERVER, "Reset stopped before anything moved: the head PLC was not armed: "),
+    ("Reset stopped before anything moved: the head PLC already reports ARMED, so this press did not arm it again: x. Nothing was enabled.", "arm_not_taken", SERVER, "Reset stopped before anything moved: the head PLC already reports ARMED"),
+]
+for _text, _cause, _src, _frag in PLC_REFUSALS:
+    check("r1-56 / g1-41: %r classifies to %s" % (_text[:70], _cause), js.classify_refusal(_text) == _cause, js.classify_refusal(_text))
+    check("... and its fixed fragment %r is still in the source that writes it" % _frag[:50], _frag in _src)
+check("r1-56: no row of the table lands on refusal_other", all(js.classify_refusal(t) != js.REFUSAL_FALLBACK for t, _, _, _ in PLC_REFUSALS))
+check("r1-56: head_plc_refused is a refusal at warning, as the vendor head-rebooted cause is, with a Persian title and exactly one row in the cause table and in the rules",
+      js.CAUSE_INFO["head_plc_refused"][:2] == ("refusal", "warning") and js.CAUSE_INFO["head_plc_refused"][2] != ""
+      and sum(1 for c, _, _, _ in js.CAUSES if c == "head_plc_refused") == 1 and sum(1 for c, _ in js.REFUSAL_RULES if c == "head_plc_refused") == 1)
+check("r1-56: the vendor head-rebooted text keeps its own cause (the new rule does not take it)",
+      js.classify_refusal("The head board restarted (it announced itself on UDP 6666 at 1, after this session's head reset), and its lifts ignore motion until the head reset has run again. Press Reset first. Nothing was sent.")
+      == js.classify_refusal("The head board restarted (it announced itself on UDP 6666 at 2, after this session's head reset), and its lifts ignore motion until the head reset has run again. Press Reset first. Nothing was sent.")
+      != "head_plc_refused")
+check("g1-41: the vendor head reset's own refusal still reads as board_reports_unbound (the arm rule takes only the head PLC's two texts)",
+      js.classify_refusal(HEAD_UNHEARD) == "board_reports_unbound", js.classify_refusal(HEAD_UNHEARD))
+# The scan of report item r1-56: every refusal that New-HeadPlcZMoveOp and New-HeadPlcRMoveOp give, worded as Move-NozzleZPlc and Move-NozzleRPlc word it to the route, reads as a
+# cause other than refusal_other. The first scan above reads only the texts the server hands to Send-Refusal in double quotes, which is why these were missed.
+_SQ = re.compile(r"'((?:[^']|'')*)'")
+
+
+def plc_pieces(expr):
+    out, pos = [], 0
+    for m in _SQ.finditer(expr):
+        if expr[pos:m.start()].strip(" +("):
+            out.append("1")
+        out.append(m.group(1).replace("''", "'"))
+        pos = m.end()
+    if expr[pos:].strip(" +)"):
+        out.append("1")
+    return "".join(out)
+
+
+def plc_refusal_texts(fname):
+    lines_ = HEADPLC_SRC.split("\n")
+    i = next(k for k, t in enumerate(lines_) if t.startswith("function " + fname))
+    j = next(k for k in range(i + 1, len(lines_)) if lines_[k].startswith("}"))
+    got = []
+    for t in lines_[i:j + 1]:
+        for m in re.finditer(r"New-HeadPlcRefusal\s+'([a-z0-9_]+)'\s+(.*)$", t):
+            rest, expr = m.group(2).strip(), None
+            if rest.startswith("("):
+                depth, k, ins = 0, 0, False
+                while k < len(rest):
+                    ch = rest[k]
+                    if ins:
+                        if ch == "'":
+                            if k + 1 < len(rest) and rest[k + 1] == "'":
+                                k += 1
+                            else:
+                                ins = False
+                    elif ch == "'":
+                        ins = True
+                    elif ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    k += 1
+                expr = rest[1:k]
+            else:
+                mm = _SQ.match(rest)
+                expr = rest[:mm.end()] if mm else rest
+            got.append((m.group(1), plc_pieces(expr)))
+    return got
+
+
+_zr = [("Z", c, t) for c, t in plc_refusal_texts("New-HeadPlcZMoveOp")] + [("R", c, t) for c, t in plc_refusal_texts("New-HeadPlcRMoveOp")]
+check("r1-56: the scan found the Z and R move ops' refusals (%d)" % len(_zr), len(_zr) >= 12, len(_zr))
+for _axis, _code, _t in _zr:
+    _wrapped = "Head PLC refused the %s move (%s): %s." % (_axis, _code, _t)
+    check("r1-56: %s move refusal %s, as the route words it, is not refusal_other (%r)" % (_axis, _code, _t[:50]),
+          js.classify_refusal(_wrapped) != js.REFUSAL_FALLBACK, js.classify_refusal(_wrapped))
+check("r1-56: Move-NozzleZPlc and Move-NozzleRPlc word a refusal 'Head PLC refused the Z / R move (code): why.', the form the scan above assumes",
+      "'Head PLC refused the Z move (' + [string]$r.code + '): ' + [string]$r.why + '.'" in SERVER
+      and "'Head PLC refused the R move (' + [string]$r.code + '): ' + [string]$r.why + '.'" in SERVER)
 
 shutil.rmtree(TMP, ignore_errors=True)
 print()

@@ -2266,6 +2266,13 @@ def serve(sc, tcp_listen, udp, stdin_eof):
                     continue
                 conn = new_conn
                 conn.settimeout(SEND_TIMEOUT_S)
+                # Combined review fix (report item r1-42): TCP_NODELAY, as the server's end of HL1 has it. With Nagle's algorithm on, a small line written behind a segment that
+                # is not yet acknowledged can wait for the other end's delayed ACK (about 200 ms on Windows), and the 300 ms ST rule has no room for that. A failure to set it
+                # is not a reason to end the link: the option is a latency matter, not a rule.
+                try:
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    sc.counts["nodelay_failed"] += 1
                 buf = b""
                 # The queue is made now and goes live when the HELLO is accepted (attach_outbox): nothing is written to a connection before.
                 outbox = Outbox()

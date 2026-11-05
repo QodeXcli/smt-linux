@@ -240,7 +240,12 @@ function Invoke-LedCases([string]$fnText) {
         @{ n = 'backend not a string'; path = (Write-Hb 'bad10.json' '{"schema":1,"head":{"backend":1}}'); want = $badLine },
         @{ n = 'an unknown backend name'; path = (Write-Hb 'bad11.json' '{"schema":1,"head":{"backend":"serial"}}'); want = $badLine },
         @{ n = 'a different case of vendor-udp'; path = (Write-Hb 'bad12.json' '{"schema":1,"head":{"backend":"Vendor-UDP"}}'); want = $badLine },
-        @{ n = 'a directory where a file is expected'; path = $tmp; want = $badLine }
+        @{ n = 'a directory where a file is expected'; path = $tmp; want = $badLine },
+        # Combined review fix, group server (report item g1-25): the name is looked up with its exact case, as the server does. The two rows with two names that differ only in
+        # case are GUARDS: ConvertFrom-Json throws on such a document (PowerShell 7 and 5.1), so they were refused before the fix and stay refused.
+        @{ n = 'the backend key in another case'; path = (Write-Hb 'bad13.json' '{"schema":1,"head":{"Backend":"vendor-udp"}}'); want = $badLine },
+        @{ n = 'two backend keys that differ in case'; path = (Write-Hb 'bad14.json' '{"schema":1,"head":{"backend":"vendor-udp","Backend":"plc-sim"}}'); want = $badLine },
+        @{ n = 'two backend keys that differ in case, the plc one first'; path = (Write-Hb 'bad15.json' '{"schema":1,"head":{"Backend":"plc-sim","backend":"vendor-udp"}}'); want = $badLine }
     )
     foreach ($c in $cases) {
         $got = ''
@@ -296,7 +301,8 @@ try {
         @{ n = 'test-leds: an unreadable file fails open'; kind = 'led'; from = '    } catch {' + "`n" + '        return $bad'; to = '    } catch {' + "`n" + '        return '''''  },
         @{ n = 'test-leds: an unknown backend name fails open'; kind = 'led'; from = '    return $bad' + "`n" + '}'; to = '    return ''''' + "`n" + '}' },
         @{ n = 'test-leds: the key check is dropped'; kind = 'led'; from = "if (@('schema', 'head', 'plc', 'link') -cnotcontains [string]`$p.Name) { return `$bad }"; to = '' },
-        @{ n = 'test-leds: the vendor-udp comparison is case-insensitive'; kind = 'led'; from = "if (`$backend -ceq 'vendor-udp') { return '' }"; to = "if (`$backend -eq 'vendor-udp') { return '' }" }
+        @{ n = 'test-leds: the vendor-udp comparison is case-insensitive'; kind = 'led'; from = "if (`$backend -ceq 'vendor-udp') { return '' }"; to = "if (`$backend -eq 'vendor-udp') { return '' }" },
+        @{ n = 'test-leds: the backend key is found whatever its case'; kind = 'led'; from = "[string]::Equals([string]`$hp.Name, 'backend', [System.StringComparison]::Ordinal)"; to = "[string]::Equals([string]`$hp.Name, 'backend', [System.StringComparison]::OrdinalIgnoreCase)" }
     )
     foreach ($m in $mutants) {
         $src = ''

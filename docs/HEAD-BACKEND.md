@@ -1017,8 +1017,13 @@ Each text names the check that blocked and what clears it, as the owner prefers.
   `lamp_no_driver` before the Get-BoardPortProblem check (:7347), and nothing goes to the head. The lower part
   (`lower`, `bottom`, the gantry half of `both`) is unchanged (gantry `10190q/k`).
 - **camera_service.py.** `set_camera_light` (:522) sends `1025q/k` to `HEAD_IP:HEAD_PORT` (:60-61) itself.
-  - It gains `head_backend_file()`, which returns the path from env `SMT_HEAD_BACKEND_FILE`. The launcher sets that to
-    the file the server uses; without it, the path is beside the repo-root `machine-state.json`.
+  - It gains `head_backend_file()`, which returns the path from env `SMT_HEAD_BACKEND_FILE`. ~~The launcher sets that to
+    the file the server uses;~~ [Corrected in place by the combined review fixes, group server, 2026-11-05 (item r1-37): that is false. No launcher sets
+    the variable (`Launch-SMT-Studio.ps1` sets nothing), and the server ignores it: `webui-server.ps1` reads only the `head-backend.json` beside
+    `machine-state.json`. The readers that honour the variable are `camera_service.py`, `test-leds.ps1` and the Rust console. With the variable unset,
+    each reads the file beside its own program, which is the server's file only while they sit in one folder. A variable that names a plc-sim file
+    for those readers while the server runs without one would make the server send head frames while the lamp is refused. Which reader should win, and
+    whether the server should read the variable too, is awaiting the owner; nothing changes where any reader looks.] Without it, the path is beside the repo-root `machine-state.json`.
   - If the file says `plc`, the head part of the target (`upper`, `top`, or the head half of `both`) returns
     `{"ok": false, "code": "lamp_no_driver"}` and sends nothing to HEAD_IP. The lower or bottom part to GANTRY_IP is
     unchanged.
@@ -1384,7 +1389,7 @@ confirmed". Under `vendor-udp` the parameters are ignored, so the vendor route i
   - The gantry cannot move without a ZMC.
   - The recommendation (§12.19) is to keep `zmc_lost_stops = true` under `plc`.
 - This is a proxy, and it is labelled as one. Mapping the E-stop to an input is hamed's decision (§12.8).
-  - [Written in place by step S11e (`docs/SAFETY-RESIDUALS.md`, 2026-11-04 (software, nothing fitted) - step S11e): the proxy is `Note-HeadPlcEStopEvent`, called by ~~seven~~ six [corrected in the code commit of step S11e: six, two in `Test-GantryHealth` and four in `Sync-Hardware-State`; the count of seven was this entry's own miscount, and the code and its test say six] one-line guarded calls in `webui-server.ps1`: `Test-GantryHealth` (`y2_unlinked`, `axis_alarm`) and `Sync-Hardware-State` (`zmc_lost` in both of its branches, `zmc_not_answering`, `zmc_restarted`). Each call stands before the safe state is entered, is keyed on the event and not on `gantry.zmc_lost_stops`, does no I/O, and is caught at the call. Nothing switches the proxy off: G0(a) and G0(b) cannot be recorded in the gate file until decision 12 is decided. The suspect state is sent to the sidecar as `SUSPECT axes=...` and read back from `ST`. Departures, stated in the SAFETY-RESIDUALS entry: the parked pair is cleared of its declaration rather than marked; the first link-up of a process is not a link loss; the mark lives in host memory only.]
+  - [Written in place by step S11e (`docs/SAFETY-RESIDUALS.md`, 2026-11-04 (software, nothing fitted) - step S11e): the proxy is `Note-HeadPlcEStopEvent`, called by ~~seven~~ six [corrected in the code commit of step S11e: six, two in `Test-GantryHealth` and four in `Sync-Hardware-State`; the count of seven was this entry's own miscount, and the code and its test say six] one-line guarded calls in `webui-server.ps1`: `Test-GantryHealth` (`y2_unlinked`, `axis_alarm`) and `Sync-Hardware-State` (`zmc_lost` in both of its branches, `zmc_not_answering`, `zmc_restarted`). Each call stands before the safe state is entered, is keyed on the event and not on `gantry.zmc_lost_stops`, does no I/O, and is caught at the call. Nothing switches the proxy off: G0(a) and G0(b) cannot be recorded in the gate file until decision 12 is decided. The suspect state is sent to the sidecar as `SUSPECT axes=...` and read back from `ST`. Departures, stated in the SAFETY-RESIDUALS entry: the parked pair is cleared of its declaration rather than marked; the first link-up of a process is not a link loss; the mark lives in host memory only.] [Written in place by the combined review fixes, group server, 2026-11-05 (item g1-5): **the coverage of the proxy, stated.** The six calls above do not cover homing. The homing search's own failure paths now call it too, three more calls in `webui-server.ps1` (nine in all, each voided and each before the safe state): `Stop-HomingSearch` (event `homing_search_failed`: the ZMC stopped answering, a fast approach ran out or timed out, a settle timed out), `Wait-HomeEdge` (event `homing_creep_ended`: the creep ended off its sensor) and `Invoke-GantryHome` (event `homing_axis_alarm`: the AXISSTATUS alarm that ends a search). They are called under the same rule as the six: behind the plc-sim / plc-bench test, no I/O, caught at the call. What is **not** covered: an operator STOP during homing (it is not an E-stop event and marks nothing); an E-stop pressed while the machine is not armed and not live, and any later event that leaves the ZMC answering and raises no alarm inside a function that is running (item g1-18, residual 10's known gap, recorded and not closed: "an event that is not seen marks nothing"). **Over-marking:** a search that ends because a sensor is stuck looks the same as one that ends because the motors lost power, so such a failure also marks the Z axes suspect and clears the parked pair's declaration, and the next Reset asks for the declaration again (awaiting the owner; it adds no gate to a Reset that succeeds). The mark is a guess about an event and not a reading of the E-stop. Not a safety function; the standing residuals hold.]
 
 ### 4.6 Recovery paths
 
@@ -1565,7 +1570,15 @@ negative delta. It needs **all** of these, checked by the server immediately bef
    submit.
 
 The existing Get-NozzleZDownRefusal (:6493, code `z_down_gantry_moving`) becomes the vendor half. Under `plc`, items 3
-to 9 are added, and its `steps ≤ 0` early return is replaced by the direction test above.
+to 9 are added, and ~~its `steps ≤ 0` early return is replaced by the direction test above~~ [Corrected in place by the
+combined review fixes, group server, 2026-11-05 (item r1-50): that is not what the code does. `Move-NozzleZPlc` runs the
+gate (`Get-NozzleZDownTokenRefusal`, items 3 to 9) when the host's `steps` is greater than zero, the sign the vendor path
+also reads as a move down, and not on the direction of the `MOVE_ABS` or `MOVE_REL` that `New-HeadPlcZMoveOp` builds. The
+op is built from the same `steps` (target = the host's height + `steps`), so its direction is that sign, except while the
+host's height and the PLC's count differ, which the count readback corrects at every tick; in that window a move could be
+gated on the step count and not on the op's own direction. The `steps ≤ 0` early return of the vendor's `Get-NozzleZDownRefusal` is still there, for the vendor
+half. The header comment of the S9b block, which said a Z down is refused with `gantry_token` until step S10, is rewritten:
+that refusal was replaced by the gate in S10b. Not a safety function; the standing residuals hold.]
 
 **Other decisions:**
 

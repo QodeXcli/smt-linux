@@ -11,7 +11,7 @@ no external device monitoring (EDM); no guard interlock; no controller- or drive
 vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
 
 How it loads the code. camera_service.py imports OpenCV and numpy and the vendor camera SDK, and none of them is needed here. The test reads
-camera_service.py by its syntax tree, takes the two constants and the three functions of the lamp rule, and the body of the
+camera_service.py by its syntax tree, takes the constants and the functions of the lamp rule, and the body of the
 "/api/camera/light" route, and runs that text in a namespace of its own: send_udp is a stub that records the frame and sends nothing, and no socket
 is opened. The code under test is the file's text, not a copy: a mutant edits that text and the checks must fail.
 
@@ -55,11 +55,11 @@ def _top(name, kinds):
 
 def _lamp_text():
     parts = []
-    for name in ("HEAD_BACKEND_TOP_KEYS", "LAMP_NO_DRIVER_TEXT"):
+    for name in ("HEAD_BACKEND_TOP_KEYS", "LAMP_NO_DRIVER_TEXT", "HEAD_BACKEND_AT_START"):
         hits = _top(name, (ast.Assign,))
         assert len(hits) == 1, name
         parts.append(_segment(hits[0]))
-    for name in ("head_backend_file", "head_backend_is_vendor", "set_camera_light"):
+    for name in ("head_backend_file", "decode_head_backend_bytes", "no_case_variant_names", "read_head_backend_is_vendor", "head_backend_is_vendor", "set_camera_light"):
         hits = _top(name, (ast.FunctionDef,))
         assert len(hits) == 1, name
         parts.append(_segment(hits[0]))
@@ -132,10 +132,18 @@ class Rig:
     def beside(self):
         return os.path.join(self.dir.name, "head-backend.json")
 
-    def write(self, text, raw=None):
+    def restart(self):
+        """A new process: the reading that head_backend_is_vendor() keeps from its first call is forgotten (report item r1-38)."""
+        self.ns["HEAD_BACKEND_AT_START"].clear()
+
+    def write(self, text, raw=None, restart=True):
+        """Writes the file. By default it also forgets the kept first reading, as a restart would, so that a test which writes several files in turn reads each one;
+        restart=False is an edit of the file under a running process."""
         path = self.beside()
         with open(path, "wb") as f:
             f.write(raw if raw is not None else text.encode("utf-8"))
+        if restart:
+            self.restart()
         return path
 
     def is_vendor(self):
@@ -172,6 +180,17 @@ VENDOR_FILES = {
     "vendor-udp": '{"schema":1,"head":{"backend":"vendor-udp"}}',
     "vendor-udp with plc and link keys": '{"schema":1,"head":{"backend":"vendor-udp"},"plc":{},"link":{}}',
 }
+# Report item g1-10: vendor-udp files the server accepts (File.ReadAllText honours a byte order mark), as the bytes a Windows PowerShell 5.1 redirection or a Notepad
+# "Unicode" save writes. camera_service.py decoded them as UTF-8, raised, and read them as "not vendor".
+_VENDOR_TEXT = VENDOR_FILES["vendor-udp"]
+VENDOR_BYTES = {
+    "UTF-16 LE with a byte order mark": b"\xff\xfe" + _VENDOR_TEXT.encode("utf-16-le"),
+    "UTF-16 BE with a byte order mark": b"\xfe\xff" + _VENDOR_TEXT.encode("utf-16-be"),
+    "UTF-32 LE with a byte order mark": b"\xff\xfe\x00\x00" + _VENDOR_TEXT.encode("utf-32-le"),
+    "UTF-32 BE with a byte order mark": b"\x00\x00\xfe\xff" + _VENDOR_TEXT.encode("utf-32-be"),
+    "UTF-8 with a byte order mark": b"\xef\xbb\xbf" + _VENDOR_TEXT.encode("utf-8"),
+    "UTF-16 LE with a byte order mark, CRLF and a trailing newline": b"\xff\xfe" + (_VENDOR_TEXT + "\r\n").encode("utf-16-le"),
+}
 NOT_VENDOR_FILES = {
     "plc-sim": '{"schema":1,"head":{"backend":"plc-sim"},"plc":{"host":"127.0.0.1","port":5465}}',
     "plc-bench": '{"schema":1,"head":{"backend":"plc-bench"}}',
@@ -196,6 +215,25 @@ NOT_VENDOR_FILES = {
     "no backend": '{"schema":1,"head":{}}',
     "backend not a string": '{"schema":1,"head":{"backend":1}}',
     "backend null": '{"schema":1,"head":{"backend":null}}',
+    # Report item g1-25: the server looks a name up with its exact case and its ConvertFrom-Json refuses two names that differ only in case; camera_service.py
+    # looked "backend" up in a dict (exact) but let the first of two spellings stand.
+    "Backend in another case": '{"schema":1,"head":{"Backend":"vendor-udp"}}',
+    "two spellings of backend, vendor first": '{"schema":1,"head":{"backend":"vendor-udp","Backend":"plc-sim"}}',
+    "two spellings of backend, plc first": '{"schema":1,"head":{"Backend":"plc-sim","backend":"vendor-udp"}}',
+    "two spellings of head": '{"schema":1,"head":{"backend":"vendor-udp"},"Head":{"backend":"plc-sim"}}',
+    "two spellings of schema": '{"schema":1,"Schema":2,"head":{"backend":"vendor-udp"}}',
+    "Schema in another case": '{"Schema":1,"head":{"backend":"vendor-udp"}}',
+    "two spellings of an unrelated name inside plc": '{"schema":1,"head":{"backend":"vendor-udp"},"plc":{"host":"127.0.0.1","Host":"127.0.0.2"}}',
+}
+NOT_VENDOR_BYTES = {
+    "UTF-16 LE plc-sim": b"\xff\xfe" + NOT_VENDOR_FILES["plc-sim"].encode("utf-16-le"),
+    "UTF-32 BE plc-bench": b"\x00\x00\xfe\xff" + NOT_VENDOR_FILES["plc-bench"].encode("utf-32-be"),
+    "UTF-16 LE with a byte order mark and no JSON": b"\xff\xfe" + "{not json".encode("utf-16-le"),
+    "UTF-16 LE without a byte order mark (read as UTF-8 it is not JSON)": _VENDOR_TEXT.encode("utf-16-le"),
+    "a UTF-16 byte order mark and an odd byte": b"\xff\xfe" + _VENDOR_TEXT.encode("utf-16-le") + b"\x00",
+    "bytes that are not UTF-8": b"\xc3\x28",
+    "a UTF-8 byte order mark and nothing else": b"\xef\xbb\xbf",
+    "a UTF-32 byte order mark and nothing else": b"\xff\xfe\x00\x00",
 }
 
 
@@ -218,15 +256,39 @@ class TestHeadBackendIsVendor(unittest.TestCase):
                 self.rig.write("", raw=b"\xef\xbb\xbf" + VENDOR_FILES["vendor-udp"].encode("utf-8"))
                 self.assertTrue(self.rig.is_vendor())
 
+    def test_a_vendor_file_in_a_byte_order_mark_encoding_is_the_vendor_board(self):
+        # Report item g1-10. The server decodes with File.ReadAllText, which honours a UTF-32, UTF-16 or UTF-8 byte order mark, so these files are vendor-udp there.
+        with _with_env(None):
+            for name, raw in VENDOR_BYTES.items():
+                with self.subTest(name):
+                    self.rig.write("", raw=raw)
+                    self.assertTrue(self.rig.is_vendor())
+
+    def test_a_vendor_file_in_a_byte_order_mark_encoding_still_lights_the_upper_lamp(self):
+        with _with_env(None):
+            self.rig.write("", raw=VENDOR_BYTES["UTF-16 LE with a byte order mark"])
+            self.assertIsNone(self.rig.lamp("upper", True))
+            self.assertEqual(self.rig.sent, [(HEAD_IP, HEAD_PORT, "1025q")])
+
     def test_everything_else_is_not_the_vendor_board(self):
         with _with_env(None):
             for name, text in NOT_VENDOR_FILES.items():
                 with self.subTest(name):
                     self.rig.write(text)
                     self.assertFalse(self.rig.is_vendor())
-            with self.subTest("bytes that are not UTF-8"):
-                self.rig.write("", raw=b"\xff\xfe\x00{")
-                self.assertFalse(self.rig.is_vendor())
+            for name, raw in NOT_VENDOR_BYTES.items():
+                with self.subTest(name):
+                    self.rig.write("", raw=raw)
+                    self.assertFalse(self.rig.is_vendor())
+
+    def test_the_names_that_differ_only_in_case_hook_refuses_them_and_lets_the_same_name_twice_stand(self):
+        hook = self.rig.ns["no_case_variant_names"]
+        with self.assertRaises(ValueError):
+            hook([("backend", 1), ("Backend", 2)])
+        with self.assertRaises(ValueError):
+            hook([("a", 1), ("b", 2), ("A", 3)])
+        self.assertEqual(hook([("backend", 1), ("backend", 2)]), {"backend": 2})
+        self.assertEqual(hook([("a", 1), ("b", 2)]), {"a": 1, "b": 2})
 
     def test_a_directory_where_the_file_is_expected_is_not_the_vendor_board(self):
         with _with_env(None):
@@ -241,20 +303,48 @@ class TestHeadBackendIsVendor(unittest.TestCase):
         with _with_env(other):
             self.assertFalse(self.rig.is_vendor())
             self.assertEqual(self.rig.ns["head_backend_file"](), other)
+        self.rig.restart()  # each environment below is a process of its own: the first reading is kept per process (report item r1-38)
         with _with_env(os.path.join(self.rig.dir.name, "absent.json")):
             self.assertTrue(self.rig.is_vendor())
+        self.rig.restart()
         with _with_env(""):
             self.assertEqual(self.rig.ns["head_backend_file"](), self.rig.beside())
             self.assertTrue(self.rig.is_vendor())
 
-    def test_the_file_is_read_on_every_call(self):
+    def test_the_first_reading_is_kept_and_a_later_one_can_only_refuse(self):
+        # Report item r1-38 (HEAD-BACKEND section 1.3: no auto-switch). The file is read when the process starts and the answer is kept; a restart reads it again.
         with _with_env(None):
+            # Vendor at the start. An edit under the running process to a PLC backend refuses (the direction that sends nothing); putting it back is the start state again.
             self.rig.write(VENDOR_FILES["vendor-udp"])
             self.assertTrue(self.rig.is_vendor())
+            self.rig.write(NOT_VENDOR_FILES["plc-sim"], restart=False)
+            self.assertFalse(self.rig.is_vendor())
+            self.rig.write(VENDOR_FILES["vendor-udp"], restart=False)
+            self.assertTrue(self.rig.is_vendor())
+            # A restart reads the file again.
             self.rig.write(NOT_VENDOR_FILES["plc-sim"])
             self.assertFalse(self.rig.is_vendor())
-            self.rig.write(VENDOR_FILES["vendor-udp"])
+            # Not vendor at the start: neither a deleted file nor a vendor file turns it vendor without a restart (the deleted-file case is the one the report names).
+            os.remove(self.rig.beside())
+            self.assertFalse(self.rig.is_vendor())
+            self.rig.write(VENDOR_FILES["vendor-udp"], restart=False)
+            self.assertFalse(self.rig.is_vendor())
+            self.rig.restart()
             self.assertTrue(self.rig.is_vendor())
+
+    def test_a_file_that_is_deleted_under_a_plc_process_does_not_make_it_vendor(self):
+        with _with_env(None):
+            self.rig.write(NOT_VENDOR_FILES["plc-bench"])
+            self.assertFalse(self.rig.is_vendor())
+            os.remove(self.rig.beside())
+            self.assertFalse(self.rig.is_vendor())
+            self.assertFalse(self.rig.is_vendor())
+
+    def test_no_file_at_the_start_is_vendor_until_a_file_says_otherwise(self):
+        with _with_env(None):
+            self.assertTrue(self.rig.is_vendor())
+            self.rig.write(NOT_VENDOR_FILES["plc-sim"], restart=False)
+            self.assertFalse(self.rig.is_vendor())
 
     def test_nothing_is_sent_by_the_decision(self):
         with _with_env(None):
@@ -338,13 +428,26 @@ class TestSetCameraLight(unittest.TestCase):
                 self.assertEqual(self.rig.sent, [(GANTRY_IP, GANTRY_PORT, "10190q")])
                 self.assertEqual(self.rig.ns["camera_state"], {"top": {"light": False}, "bottom": {"light": True}})
 
-    def test_the_decision_is_taken_again_on_every_call(self):
+    def test_the_decision_taken_at_the_start_is_not_reversed_by_a_later_file(self):
+        # Report item r1-38: a PLC process does not start sending head frames because the file changed; a restart reads it again.
         with _with_env(None):
             self.rig.write(NOT_VENDOR_FILES["plc-sim"])
             self.assertIsNotNone(self.rig.lamp("upper", True))
-            self.rig.write(VENDOR_FILES["vendor-udp"])
+            self.rig.write(VENDOR_FILES["vendor-udp"], restart=False)
+            self.assertIsNotNone(self.rig.lamp("upper", True))
+            self.assertEqual(self.rig.sent, [])
+            self.rig.restart()
             self.assertIsNone(self.rig.lamp("upper", True))
             self.assertEqual(self.rig.sent, [(HEAD_IP, HEAD_PORT, "1025q")])
+
+    def test_a_vendor_process_stops_sending_head_frames_when_the_file_names_a_plc_backend(self):
+        with _with_env(None):
+            self.rig.write(VENDOR_FILES["vendor-udp"])
+            self.assertIsNone(self.rig.lamp("upper", True))
+            self.rig.sent.clear()
+            self.rig.write(NOT_VENDOR_FILES["plc-sim"], restart=False)
+            self.assertEqual(self.rig.lamp("upper", False)["code"], "lamp_no_driver")
+            self.assertEqual(self.rig.sent, [])
 
 
 class TestLightRoute(unittest.TestCase):
@@ -409,7 +512,7 @@ class TestStatic(unittest.TestCase):
         self.assertEqual(LAMP_TEXT.count("send_udp(GANTRY_IP, GANTRY_PORT, cmd)"), 1)
 
     def test_the_decision_names_no_socket_and_sends_nothing(self):
-        for name in ("head_backend_file", "head_backend_is_vendor"):
+        for name in ("head_backend_file", "decode_head_backend_bytes", "no_case_variant_names", "read_head_backend_is_vendor", "head_backend_is_vendor"):
             fn = _top(name, (ast.FunctionDef,))[0]
             names = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)} | {n.attr for n in ast.walk(fn) if isinstance(n, ast.Attribute)}
             self.assertFalse({"send_udp", "socket", "sendto", "connect"} & names, name)
@@ -422,6 +525,14 @@ class TestStatic(unittest.TestCase):
         self.assertEqual(len(sends), 1)
         self.assertEqual(ast.get_source_segment(SOURCE, sends[0]), "send_udp(HEAD_IP, HEAD_PORT, cmd)")
         self.assertEqual(len([n for n in ast.walk(fn) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "send_udp"]), 2)
+
+    def test_main_takes_the_first_reading_at_the_start(self):
+        # Report item r1-38: "at its start" is main(), before the cameras and the server are started.
+        fn = _top("main", (ast.FunctionDef,))[0]
+        calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "head_backend_is_vendor"]
+        self.assertEqual(len(calls), 1)
+        started = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "CameraWorker"]
+        self.assertTrue(started and calls[0].lineno < min(c.lineno for c in started))
 
     def test_the_text_is_the_section_3_6_english(self):
         self.assertIn('"Upper lamp has no driver: the vendor head board is out and the head PLC has no lamp output. "', LAMP_TEXT)
@@ -449,6 +560,13 @@ MUTANTS = [
     ("the refusal is not returned", "lamp", "    return refusal", "    return None"),
     ("the lamp state is set although nothing was sent", "lamp", '        else:\n            refusal = {', '        else:\n            camera_state["top"]["light"] = state_on\n            refusal = {'),
     ("the environment variable is ignored", "lamp", "    if env:\n        return env\n", "    if False:\n        return env\n"),
+    ("the first reading is not kept (the file is read on every call)", "lamp", "    return HEAD_BACKEND_AT_START[0] and now", "    return now"),
+    ("only the first reading counts (a file edited to a PLC backend is ignored)", "lamp", "    return HEAD_BACKEND_AT_START[0] and now", "    return HEAD_BACKEND_AT_START[0]"),
+    ("the first reading is replaced by every later one", "lamp", "    if not HEAD_BACKEND_AT_START:\n        HEAD_BACKEND_AT_START.append(now)", "    HEAD_BACKEND_AT_START[:] = [now]"),
+    ("a UTF-16 file is decoded as UTF-8", "lamp", '    if raw[:2] == b"\\xff\\xfe" or raw[:2] == b"\\xfe\\xff":\n        return raw.decode("utf-16")\n', ""),
+    ("a UTF-32 file is decoded as UTF-16", "lamp", '    if raw[:4] == b"\\xff\\xfe\\x00\\x00" or raw[:4] == b"\\x00\\x00\\xfe\\xff":\n        return raw.decode("utf-32")\n', ""),
+    ("names that differ only in case are accepted", "lamp", "json.loads(decode_head_backend_bytes(raw), object_pairs_hook=no_case_variant_names)", "json.loads(decode_head_backend_bytes(raw))"),
+    ("the case hook compares exact names", "lamp", "        if folded in spelt and spelt[folded] != name:", "        if False:"),
     ("the answer has no ok", "route", '"success": False, "ok": False, ', '"success": False, '),
     ("the refusal answers success", "route", '"success": False, "ok": False, ', '"success": True, "ok": False, '),
     ("the refusal answer has no code", "route", '"code": refusal["code"], ', ""),
@@ -486,9 +604,30 @@ def _exercise(rig):
             h = rig.route("upper", False)
             if json.loads(h.wfile.data.decode("utf-8")) != {"success": True, "target": "upper", "state": False}:
                 bad.append("the route's vendor answer")
-        rig.write("", raw=b"\xff\xfe\x00{")
+        rig.write("", raw=b"\xc3\x28")
         if rig.is_vendor():
             bad.append("bytes that are not UTF-8")
+        for name, raw in VENDOR_BYTES.items():
+            rig.write("", raw=raw)
+            if not rig.is_vendor():
+                bad.append("a vendor file in " + name)
+        for name, raw in NOT_VENDOR_BYTES.items():
+            rig.write("", raw=raw)
+            if rig.is_vendor():
+                bad.append("a not-vendor file in " + name)
+        rig.write(VENDOR_FILES["vendor-udp"])
+        if not rig.is_vendor():
+            bad.append("the first reading, vendor")
+        rig.write(NOT_VENDOR_FILES["plc-sim"], restart=False)
+        if rig.is_vendor():
+            bad.append("a later reading that names a PLC backend")
+        rig.write(NOT_VENDOR_FILES["plc-sim"])
+        if rig.is_vendor():
+            bad.append("the first reading, a PLC backend")
+        rig.write(VENDOR_FILES["vendor-udp"], restart=False)
+        if rig.is_vendor():
+            bad.append("a later vendor file after a PLC first reading")
+        rig.restart()
         os.remove(rig.beside())
         os.mkdir(rig.beside())
         if rig.is_vendor():
@@ -498,6 +637,7 @@ def _exercise(rig):
         with open(other, "w", encoding="utf-8") as f:
             f.write(NOT_VENDOR_FILES["plc-sim"])
         rig.write(VENDOR_FILES["vendor-udp"])
+    rig.restart()
     with _with_env(other):
         if rig.is_vendor():
             bad.append("the environment variable's file")

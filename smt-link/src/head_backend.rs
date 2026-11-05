@@ -12,6 +12,22 @@
 //! them (a file that names a PLC backend and that the server refuses sends the server no
 //! head frame either, so refusing the vendor head frame agrees with it).
 //!
+//! # Reading the file in a stop path (combined review, items r1-14 and r1-27)
+//!
+//! * The bytes are decoded as the server decodes them (`File.ReadAllText`): a UTF-32, a
+//!   UTF-16 or the UTF-8 byte order mark is honoured and stripped, and without one the
+//!   bytes are UTF-8. A file written with `>` in Windows PowerShell 5.1 is UTF-16LE with a
+//!   mark, and the server accepts it. Bytes that do not decode are `Unreadable`.
+//! * A file larger than [`crate::head_backend::MAX_BACKEND_FILE_BYTES`] is `Unreadable`, and is not read past
+//!   that size.
+//! * The console's STOP does not read the file on its own thread of control: it starts
+//!   [`crate::head_backend::start_head_backend_read_here`] before it takes its state lock,
+//!   and the head step waits for the answer for at most
+//!   [`crate::head_backend::READ_DEADLINE`]. A path that does not answer in
+//!   time (an unreachable share, a locked file, a FIFO) is `Unreadable`, which sends the
+//!   head frame. The reading thread is never joined; a stalled read leaks one blocked
+//!   thread and nothing else.
+//!
 //! # ⚠ A host check on a file, not a safety function
 //!
 //! A file edited after the console started is seen only by the next stop, a file in a
@@ -19,8 +35,10 @@
 //! means is not seen. The E-stop is single-channel, has no external device monitoring
 //! and no guard interlock, and needs a person; nothing here changes that.
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 /// The environment variable that names the file, as for `camera_service.py` and
 /// `test-leds.ps1`.
@@ -28,6 +46,15 @@ pub const BACKEND_FILE_ENV: &str = "SMT_HEAD_BACKEND_FILE";
 
 /// The file's name when the variable is not set.
 pub const BACKEND_FILE_NAME: &str = "head-backend.json";
+
+/// The most bytes of the file that are read. A real `head-backend.json` is a few hundred
+/// bytes; a larger file is `Unreadable` rather than read to its end.
+pub const MAX_BACKEND_FILE_BYTES: u64 = 64 * 1024;
+
+/// How long the head step of a stop waits for the file to be read, counted from the start
+/// of the reading. A local file answers in microseconds; a path that takes longer than this
+/// is read as "cannot tell", which sends the head frame.
+pub const READ_DEADLINE: Duration = Duration::from_millis(250);
 
 /// The name a file gives its head, when it gives one this module understands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,26 +166,94 @@ pub fn head_backend_candidates(
     out
 }
 
+/// The text of the bytes of a `head-backend.json`, decoded as the server decodes them
+/// (`System.IO.File.ReadAllText`). Pure.
+///
+/// A UTF-32 byte order mark (`FF FE 00 00`, `00 00 FE FF`), a UTF-16 one (`FF FE`,
+/// `FE FF`) or the UTF-8 one (`EF BB BF`) is honoured and stripped; without one the bytes
+/// are UTF-8. (`camera_service.py` decodes the same way.)
+///
+/// # Errors
+/// The reason, in words, when the bytes do not decode: invalid UTF-8, an odd number of
+/// bytes in UTF-16, a length that is not a multiple of four in UTF-32, an unpaired
+/// surrogate, or a code point that is not a character. The server would carry a
+/// replacement character into its JSON parse and refuse the file there; here it is
+/// `Unreadable` at once, which is the same outcome for a stop.
+pub fn decode_head_backend_bytes(bytes: &[u8]) -> Result<String, String> {
+    if let Some(body) = bytes.strip_prefix(&[0xFF, 0xFE, 0x00, 0x00]) {
+        return decode_utf32(body, false);
+    }
+    if let Some(body) = bytes.strip_prefix(&[0x00, 0x00, 0xFE, 0xFF]) {
+        return decode_utf32(body, true);
+    }
+    if let Some(body) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(body, false);
+    }
+    if let Some(body) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(body, true);
+    }
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    std::str::from_utf8(body).map(str::to_owned).map_err(|_| "it is not valid UTF-8".to_owned())
+}
+
+fn decode_utf16(body: &[u8], big_endian: bool) -> Result<String, String> {
+    if body.len() % 2 != 0 {
+        return Err("it is UTF-16 with an odd number of bytes".to_owned());
+    }
+    let convert: fn([u8; 2]) -> u16 =
+        if big_endian { u16::from_be_bytes } else { u16::from_le_bytes };
+    let units: Vec<u16> =
+        body.chunks_exact(2).filter_map(|c| <[u8; 2]>::try_from(c).ok()).map(convert).collect();
+    String::from_utf16(&units).map_err(|_| "it is not valid UTF-16".to_owned())
+}
+
+fn decode_utf32(body: &[u8], big_endian: bool) -> Result<String, String> {
+    if body.len() % 4 != 0 {
+        return Err("it is UTF-32 with a length that is not a multiple of four".to_owned());
+    }
+    let convert: fn([u8; 4]) -> u32 =
+        if big_endian { u32::from_be_bytes } else { u32::from_le_bytes };
+    let mut out = String::with_capacity(body.len() / 4);
+    for quad in body.chunks_exact(4).filter_map(|c| <[u8; 4]>::try_from(c).ok()) {
+        out.push(char::from_u32(convert(quad)).ok_or_else(|| "it is not valid UTF-32".to_owned())?);
+    }
+    Ok(out)
+}
+
+/// Read at most [`MAX_BACKEND_FILE_BYTES`] of a file, and say when there was more.
+fn read_capped(file: &Path) -> std::io::Result<Result<Vec<u8>, ()>> {
+    let mut f = std::fs::File::open(file)?;
+    let mut bytes = Vec::new();
+    f.by_ref().take(MAX_BACKEND_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BACKEND_FILE_BYTES {
+        return Ok(Err(()));
+    }
+    Ok(Ok(bytes))
+}
+
 /// Read the files at `candidates` and say what the head is. Reads files; sends nothing.
 ///
-/// A path with no file is skipped. A path that cannot be read, or whose text is not
-/// understood, is `Unreadable`. If several files are found the firmest answer wins: a
-/// PLC file over an unreadable one over a vendor one.
+/// A path with no file is skipped. A path that cannot be read, that is larger than
+/// [`MAX_BACKEND_FILE_BYTES`], or whose bytes or text are not understood, is
+/// `Unreadable`. If several files are found the firmest answer wins: a PLC file over an
+/// unreadable one over a vendor one. ⚠ This call can block as long as the file system
+/// does; a stop path must not call it directly, see [`start_head_backend_read_here`].
 #[must_use]
 pub fn read_head_backend(candidates: &[PathBuf]) -> HeadBackendReading {
     let mut best = HeadBackendReading::NoFile;
     for file in candidates {
-        let found = match std::fs::read(file) {
+        let found = match read_capped(file) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => HeadBackendReading::Unreadable {
                 file: file.clone(),
                 why: format!("it could not be read ({e})"),
             },
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Err(_) => HeadBackendReading::Unreadable {
-                    file: file.clone(),
-                    why: "it is not valid UTF-8".to_owned(),
-                },
+            Ok(Err(())) => HeadBackendReading::Unreadable {
+                file: file.clone(),
+                why: format!("it is larger than {MAX_BACKEND_FILE_BYTES} bytes"),
+            },
+            Ok(Ok(bytes)) => match decode_head_backend_bytes(&bytes) {
+                Err(why) => HeadBackendReading::Unreadable { file: file.clone(), why },
                 Ok(text) => match classify_head_backend_text(&text) {
                     Ok(NamedBackend::VendorUdp) => {
                         HeadBackendReading::VendorUdp { file: file.clone() }
@@ -177,16 +272,101 @@ pub fn read_head_backend(candidates: &[PathBuf]) -> HeadBackendReading {
     best
 }
 
+/// The workspace root this crate was built in (the parent of `smt-link`), which is where
+/// the server reads the file, beside `webui-server.ps1`.
+fn workspace_root() -> Option<&'static Path> {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent()
+}
+
+/// The reading for this process given the environment variable's value: the variable, the
+/// directory it was started from, and the workspace root it was built in.
+fn read_head_backend_with_env(env_value: Option<&str>) -> HeadBackendReading {
+    let start_dir = std::env::current_dir().ok();
+    let candidates = head_backend_candidates(env_value, start_dir.as_deref(), workspace_root());
+    read_head_backend(&candidates)
+}
+
 /// The reading for this process: the environment variable, the directory it was started
 /// from, and the workspace root it was built in. Reads files; sends nothing.
+///
+/// ⚠ This blocks as long as the file system does and is **not** for a stop path; the
+/// console's STOP uses [`start_head_backend_read_here`].
 #[must_use]
 pub fn read_head_backend_here() -> HeadBackendReading {
+    read_head_backend_with_env(std::env::var(BACKEND_FILE_ENV).ok().as_deref())
+}
+
+/// A read of the head backend file that is running on a thread of its own, and the means
+/// to wait for it for a bounded time (combined review, item r1-27).
+///
+/// Start it before taking any lock the stop needs, hand [`PendingHeadBackendRead::wait`] to
+/// the soft stop as its backend reader, and the head step waits at most the deadline, counted
+/// from the start. The thread is never joined.
+#[derive(Debug)]
+pub struct PendingHeadBackendRead {
+    rx: mpsc::Receiver<HeadBackendReading>,
+    started: Instant,
+    deadline: Duration,
+    named: PathBuf,
+    spawn_error: Option<String>,
+}
+
+impl PendingHeadBackendRead {
+    /// Run `job` on a thread of its own. `named` is the path the reading is reported
+    /// against when `job` does not answer; `deadline` is how long [`Self::wait`] may take,
+    /// counted from now. Does not wait for `job`.
+    #[must_use]
+    pub fn start<F>(named: PathBuf, deadline: Duration, job: F) -> Self
+    where
+        F: FnOnce() -> HeadBackendReading + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+        let spawned =
+            std::thread::Builder::new().name("head-backend-read".to_owned()).spawn(move || {
+                let _ = tx.send(job());
+            });
+        let spawn_error = spawned.err().map(|e| e.to_string());
+        Self { rx, started, deadline, named, spawn_error }
+    }
+
+    /// The reading, or `Unreadable` if there is none in time. An answer that has already
+    /// arrived is used whatever the time. A timeout, a thread that could not be started and
+    /// a thread that stopped without answering are all `Unreadable`, and `Unreadable` sends
+    /// the head frame.
+    #[must_use]
+    pub fn wait(self) -> HeadBackendReading {
+        let unreadable =
+            |why: String| HeadBackendReading::Unreadable { file: self.named.clone(), why };
+        if let Some(e) = &self.spawn_error {
+            return unreadable(format!("the thread that reads it could not be started ({e})"));
+        }
+        let left = self.deadline.saturating_sub(self.started.elapsed());
+        match self.rx.recv_timeout(left) {
+            Ok(reading) => reading,
+            Err(RecvTimeoutError::Timeout) => unreadable(format!(
+                "reading it did not finish within {} ms",
+                self.deadline.as_millis()
+            )),
+            Err(RecvTimeoutError::Disconnected) => {
+                unreadable("the thread that reads it stopped without an answer".to_owned())
+            }
+        }
+    }
+}
+
+/// Start the read of the head backend file for this process (the environment variable, the
+/// directory the console was started from, the workspace root it was built in) on a thread
+/// of its own, with the deadline [`READ_DEADLINE`]. Returns at once. Reads files on that
+/// thread; sends nothing.
+#[must_use]
+pub fn start_head_backend_read_here() -> PendingHeadBackendRead {
     let env_value = std::env::var(BACKEND_FILE_ENV).ok();
-    let start_dir = std::env::current_dir().ok();
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent();
-    let candidates =
-        head_backend_candidates(env_value.as_deref(), start_dir.as_deref(), workspace_root);
-    read_head_backend(&candidates)
+    let named =
+        PathBuf::from(env_value.as_deref().filter(|v| !v.is_empty()).unwrap_or(BACKEND_FILE_NAME));
+    PendingHeadBackendRead::start(named, READ_DEADLINE, move || {
+        read_head_backend_with_env(env_value.as_deref())
+    })
 }
 
 #[cfg(test)]
@@ -384,5 +564,294 @@ mod tests {
             HeadBackendReading::Plc { .. }
         ));
         assert!(matches!(read_head_backend(&[p, j, v]), HeadBackendReading::Plc { .. }));
+    }
+
+    // ---- combined review fixes (rust group): items r1-14, r1-27 and r1-48 ----
+
+    /// The bytes of `t` as Windows PowerShell 5.1's `>` writes them: UTF-16LE with a mark.
+    fn utf16le_with_mark(t: &str) -> Vec<u8> {
+        let mut v = vec![0xFF, 0xFE];
+        for u in t.encode_utf16() {
+            v.extend_from_slice(&u.to_le_bytes());
+        }
+        v
+    }
+
+    fn utf16be_with_mark(t: &str) -> Vec<u8> {
+        let mut v = vec![0xFE, 0xFF];
+        for u in t.encode_utf16() {
+            v.extend_from_slice(&u.to_be_bytes());
+        }
+        v
+    }
+
+    fn utf32le_with_mark(t: &str) -> Vec<u8> {
+        let mut v = vec![0xFF, 0xFE, 0x00, 0x00];
+        for c in t.chars() {
+            v.extend_from_slice(&u32::from(c).to_le_bytes());
+        }
+        v
+    }
+
+    fn utf32be_with_mark(t: &str) -> Vec<u8> {
+        let mut v = vec![0x00, 0x00, 0xFE, 0xFF];
+        for c in t.chars() {
+            v.extend_from_slice(&u32::from(c).to_be_bytes());
+        }
+        v
+    }
+
+    fn utf8_with_mark(t: &str) -> Vec<u8> {
+        let mut v = vec![0xEF, 0xBB, 0xBF];
+        v.extend_from_slice(t.as_bytes());
+        v
+    }
+
+    #[test]
+    fn every_byte_order_mark_the_server_honours_decodes_to_the_same_text() {
+        // Combined review, item r1-14: the server's File.ReadAllText honours all five; the
+        // console used String::from_utf8 and called a UTF-16 file Unreadable.
+        let t = text("plc-sim");
+        let same = [
+            ("plain UTF-8", t.clone().into_bytes()),
+            ("UTF-8 with a mark", utf8_with_mark(&t)),
+            ("UTF-16LE with a mark", utf16le_with_mark(&t)),
+            ("UTF-16BE with a mark", utf16be_with_mark(&t)),
+            ("UTF-32LE with a mark", utf32le_with_mark(&t)),
+            ("UTF-32BE with a mark", utf32be_with_mark(&t)),
+        ];
+        for (what, bytes) in same {
+            assert_eq!(decode_head_backend_bytes(&bytes).as_deref(), Ok(t.as_str()), "{what}");
+        }
+    }
+
+    #[test]
+    fn bytes_that_do_not_decode_are_an_error_with_a_reason() {
+        let cases: [(&str, Vec<u8>, &str); 5] = [
+            ("lone 0xFF", vec![0x7B, 0xFF, 0x7D], "not valid UTF-8"),
+            ("odd UTF-16", vec![0xFF, 0xFE, 0x7B], "odd number of bytes"),
+            ("unpaired surrogate", vec![0xFF, 0xFE, 0x00, 0xD8, 0x41, 0x00], "not valid UTF-16"),
+            ("short UTF-32", vec![0xFF, 0xFE, 0x00, 0x00, 0x7B], "multiple of four"),
+            (
+                "UTF-32 past the last code point",
+                vec![0xFF, 0xFE, 0x00, 0x00, 0x00, 0x00, 0x11, 0x00],
+                "not valid UTF-32",
+            ),
+        ];
+        for (what, bytes, want) in cases {
+            let e = decode_head_backend_bytes(&bytes).unwrap_err();
+            assert!(e.contains(want), "{what}: {e:?} lacks {want:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_in_each_encoding_reads_as_the_backend_it_names() {
+        let d = Scratch::new("enc");
+        for (enc, make) in [
+            ("utf16le", utf16le_with_mark as fn(&str) -> Vec<u8>),
+            ("utf16be", utf16be_with_mark),
+            ("utf32le", utf32le_with_mark),
+            ("utf32be", utf32be_with_mark),
+            ("utf8bom", utf8_with_mark),
+        ] {
+            let p = d.file(&format!("p-{enc}.json"), &make(&text("plc-sim")));
+            let v = d.file(&format!("v-{enc}.json"), &make(&text("vendor-udp")));
+            let rp = read_head_backend(std::slice::from_ref(&p));
+            assert_eq!(
+                rp,
+                HeadBackendReading::Plc { file: p, backend: "plc-sim".to_owned() },
+                "{enc}"
+            );
+            assert!(rp.head_is_not_the_vendor_board(), "{enc}");
+            let rv = read_head_backend(std::slice::from_ref(&v));
+            assert_eq!(rv, HeadBackendReading::VendorUdp { file: v }, "{enc}");
+        }
+    }
+
+    #[test]
+    fn a_truncated_utf16_file_is_unreadable_and_not_a_backend() {
+        let d = Scratch::new("trunc");
+        let mut bytes = utf16le_with_mark(&text("plc-sim"));
+        bytes.pop();
+        let f = d.file("t.json", &bytes);
+        match read_head_backend(std::slice::from_ref(&f)) {
+            HeadBackendReading::Unreadable { why, .. } => {
+                assert!(why.contains("odd number of bytes"), "{why}");
+            }
+            other => panic!("expected Unreadable, got {other:?}"),
+        }
+    }
+
+    /// A file of exactly `len` bytes that is one valid `plc-sim` document.
+    fn padded_document(len: usize) -> Vec<u8> {
+        let head = br#"{"head":{"backend":"plc-sim"},"pad":""#;
+        let tail = br#""}"#;
+        assert!(len > head.len() + tail.len());
+        let mut v = head.to_vec();
+        v.resize(len - tail.len(), b'x');
+        v.extend_from_slice(tail);
+        assert_eq!(v.len(), len);
+        v
+    }
+
+    #[test]
+    fn a_file_over_the_size_cap_is_unreadable_and_one_at_the_cap_is_read() {
+        // Combined review, item r1-27: std::fs::read had no cap. A file over 64 KiB is not
+        // read to its end and is not a backend, valid JSON or not.
+        let d = Scratch::new("cap");
+        let cap = usize::try_from(MAX_BACKEND_FILE_BYTES).unwrap();
+        let at = d.file("at.json", &padded_document(cap));
+        assert!(matches!(
+            read_head_backend(std::slice::from_ref(&at)),
+            HeadBackendReading::Plc { .. }
+        ));
+        let over = d.file("over.json", &padded_document(cap + 1));
+        match read_head_backend(std::slice::from_ref(&over)) {
+            HeadBackendReading::Unreadable { why, .. } => {
+                assert!(why.contains("larger than 65536 bytes"), "{why}");
+            }
+            other => panic!("expected Unreadable, got {other:?}"),
+        }
+    }
+
+    fn pending(
+        deadline: Duration,
+        job: impl FnOnce() -> HeadBackendReading + Send + 'static,
+    ) -> PendingHeadBackendRead {
+        PendingHeadBackendRead::start(PathBuf::from("head-backend.json"), deadline, job)
+    }
+
+    #[test]
+    fn a_reader_that_blocks_is_unreadable_at_the_deadline_and_the_caller_is_not_held() {
+        // Combined review, item r1-27: the head step must not wait for ever on a file read.
+        let (release, hold) = mpsc::channel::<()>();
+        let p = pending(Duration::from_millis(120), move || {
+            let _ = hold.recv(); // blocks until the test lets go
+            HeadBackendReading::NoFile
+        });
+        let t0 = Instant::now();
+        let r = p.wait();
+        let took = t0.elapsed();
+        match &r {
+            HeadBackendReading::Unreadable { file, why } => {
+                assert_eq!(file, Path::new("head-backend.json"));
+                assert!(why.contains("did not finish within 120 ms"), "{why}");
+            }
+            other => panic!("expected Unreadable, got {other:?}"),
+        }
+        // Not read as a PLC, so the head frame is sent (the direction is unchanged).
+        assert!(!r.head_is_not_the_vendor_board());
+        assert!(took >= Duration::from_millis(100), "returned early: {took:?}");
+        assert!(took < Duration::from_secs(5), "was held by the reader: {took:?}");
+        drop(release);
+    }
+
+    #[test]
+    fn the_deadline_counts_from_the_start_not_from_the_wait() {
+        let (release, hold) = mpsc::channel::<()>();
+        let p = pending(Duration::from_millis(150), move || {
+            let _ = hold.recv();
+            HeadBackendReading::NoFile
+        });
+        std::thread::sleep(Duration::from_millis(250)); // e.g. the state lock was contended
+        let t0 = Instant::now();
+        let r = p.wait();
+        assert!(matches!(r, HeadBackendReading::Unreadable { .. }), "{r:?}");
+        assert!(t0.elapsed() < Duration::from_millis(100), "waited again: {:?}", t0.elapsed());
+        drop(release);
+    }
+
+    #[test]
+    fn an_answer_that_has_arrived_is_used_even_when_the_deadline_has_passed() {
+        let p = pending(Duration::ZERO, || plc_reading("plc-bench"));
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            matches!(p.wait(), HeadBackendReading::Plc { backend, .. } if backend == "plc-bench")
+        );
+    }
+
+    fn plc_reading(name: &str) -> HeadBackendReading {
+        HeadBackendReading::Plc { file: PathBuf::from("hb.json"), backend: name.to_owned() }
+    }
+
+    #[test]
+    fn a_reader_that_panics_is_unreadable() {
+        let p = pending(Duration::from_secs(5), || -> HeadBackendReading { panic!("test panic") });
+        let t0 = Instant::now();
+        match p.wait() {
+            HeadBackendReading::Unreadable { why, .. } => {
+                assert!(why.contains("stopped without an answer"), "{why}");
+            }
+            other => panic!("expected Unreadable, got {other:?}"),
+        }
+        assert!(t0.elapsed() < Duration::from_secs(4), "waited out the deadline");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_with_no_writer_does_not_hold_the_head_step() {
+        // The reproduction of item r1-27: opening a FIFO for reading blocks until a writer
+        // appears, so std::fs::read on it never returns.
+        let d = Scratch::new("fifo");
+        let fifo = d.0.join("hb.fifo");
+        match std::process::Command::new("mkfifo").arg(&fifo).status() {
+            Ok(st) if st.success() => {}
+            other => {
+                eprintln!("skipped: mkfifo is not available here ({other:?})");
+                return;
+            }
+        }
+        let job_path = fifo.clone();
+        let p =
+            PendingHeadBackendRead::start(fifo.clone(), Duration::from_millis(150), move || {
+                read_head_backend(&[job_path])
+            });
+        let t0 = Instant::now();
+        let r = p.wait();
+        assert!(t0.elapsed() < Duration::from_secs(5), "was held by the FIFO");
+        match r {
+            HeadBackendReading::Unreadable { file, why } => {
+                assert_eq!(file, fifo);
+                assert!(why.contains("did not finish"), "{why}");
+            }
+            other => panic!("expected Unreadable, got {other:?}"),
+        }
+        // Let the blocked reader go, so that no thread is left waiting on the FIFO: a
+        // writer that opens and closes gives it an empty file.
+        drop(fs::OpenOptions::new().write(true).open(&fifo));
+    }
+
+    #[test]
+    fn the_workspace_root_is_the_folder_that_holds_webui_server() {
+        // Combined review, item r1-48: the root candidate is where the server reads the
+        // file, beside webui-server.ps1. Replacing the lookup with None kept the suite green.
+        let root = workspace_root().expect("smt-link sits inside a workspace");
+        assert!(
+            root.join("webui-server.ps1").is_file(),
+            "{} has no webui-server.ps1",
+            root.display()
+        );
+        let c = head_backend_candidates(None, None, workspace_root());
+        assert_eq!(c, vec![root.join(BACKEND_FILE_NAME)]);
+    }
+
+    #[test]
+    fn a_timeout_names_the_path_it_was_started_with() {
+        // Not the process-wide variable (the environment variable is tested in tests/head_backend_here.rs, a
+        // process of its own); the job and the named path are given directly.
+        let p = PendingHeadBackendRead::start(
+            PathBuf::from("/x/hb.json"),
+            Duration::from_millis(50),
+            || {
+                std::thread::sleep(Duration::from_millis(400));
+                HeadBackendReading::NoFile
+            },
+        );
+        match p.wait() {
+            HeadBackendReading::Unreadable { file, .. } => {
+                assert_eq!(file, Path::new("/x/hb.json"));
+            }
+            other => panic!("expected Unreadable, got {other:?}"),
+        }
     }
 }

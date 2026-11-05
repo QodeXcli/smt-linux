@@ -34,7 +34,7 @@ use smt_contract::migration::{
 };
 use smt_contract::safety_state::SafetyResidual;
 use smt_contract::stop_legs::StopLegs;
-use smt_link::head_backend::read_head_backend_here;
+use smt_link::head_backend::start_head_backend_read_here;
 use smt_link::soft_stop::{run_soft_stop, stop_legs_json};
 use smt_link::udp::{
     encode_gantry_high_speed, encode_gantry_speed_percent, encode_soft_stop_all, parse_inbound,
@@ -385,6 +385,14 @@ fn route(
             // A stop is never refused, armed or not. Disarmed there is nothing in flight
             // to stop, and sending it anyway costs one datagram and keeps one rule
             // simple: this button always does the same thing.
+            //
+            // Combined review, item r1-27: the head-backend file is read on a thread of
+            // its own that is started HERE, before the state lock is taken, and the head
+            // step waits for the answer for at most 250 ms counted from this line. The
+            // read is not made under the lock, no file read stands in front of the first
+            // stop frame, and a path that does not answer (an unreachable share, a locked
+            // file, a FIFO) reads as "cannot tell", which sends the head frame.
+            let pending_backend = start_head_backend_read_here();
             let mut s = state.lock().unwrap();
             // ⚠ Every step is attempted even if an earlier one fails. A stop that gives up
             // halfway because one link is down is the worst possible behaviour for this
@@ -392,7 +400,8 @@ fn route(
             //
             // Head-backend step S15 (docs/SAFETY-RESIDUALS.md, 2026-11-03 entry for step
             // S15): `run_soft_stop` sends the steps of `encode_soft_stop_all` in their
-            // order, and reads head-backend.json only when it reaches the head step. If
+            // order, and takes the head-backend.json reading only when it reaches the head
+            // step (the read itself was started above, on its own thread). If
             // the file says a PLC backend the head `106r` is NOT sent (the vendor head
             // board is not the head) and the line says that the head was not stopped. This
             // console has no stop for the head PLC (pending decision 16). Under
@@ -401,9 +410,11 @@ fn route(
             // ⚠ The E-stop is single-channel, has no external device monitoring and no
             // guard interlock, and needs a person; it is the only stop known to reach all
             // three controllers. This is a host check on a file, not a safety function.
-            let report = run_soft_stop(&encode_soft_stop_all(), read_head_backend_here, |c, p| {
-                s.link.send_raw(c, p)
-            });
+            let report = run_soft_stop(
+                &encode_soft_stop_all(),
+                || pending_backend.wait(),
+                |c, p| s.link.send_raw(c, p),
+            );
             s.last = report.text.clone();
             let code = if report.every_step_sent() { "200 OK" } else { "502 Bad Gateway" };
             s.stop_legs = Some(report.legs);
@@ -1124,8 +1135,13 @@ the ruler is what proves the scale.</div>
     <div class="note"><strong>The board reports hardware limits.</strong>
       <code>x+</code> / <code>x-</code> / <code>y+</code> / <code>y-</code> name which end of
       which axis tripped, and <code>jt</code> is the feeder bounce protection. The vendor
-      answers all five by sending <code>106r</code> to both boards, and so does the STOP
-      button here.
+      answers all five by sending <code>106r</code> to both boards. The STOP button here
+      does the same only while the head is the vendor head board (no
+      <code>head-backend.json</code>, or one that says <code>vendor-udp</code>). When that
+      file names a <code>plc-*</code> backend the button sends <code>106r</code> to the
+      gantry board alone, <strong>does not stop the head</strong>, and its Last action line
+      says so; a file it cannot understand leaves the head <code>106r</code> sent, and the
+      line says that too.
       <br>⚠ <strong>This does not mean a board enforces a limit.</strong> The board
       <em>reports</em>; the host is what stops. Whether either board also stops itself is
       unknown, so the chain runs board → network → host alive → host parses → host sends

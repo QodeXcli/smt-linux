@@ -28,7 +28,18 @@
 //!   **sent**. That is the opposite fail direction from the lamp's
 //!   (`camera_service.py`), on purpose: an extra `106r` to an address that is not the head
 //!   is harmless, and a stop dropped on a machine that still has the vendor head board is
-//!   not. The line says that the file could not be understood.
+//!   not. The line says that the file could not be understood. A file that cannot be read
+//!   within [`crate::head_backend::READ_DEADLINE`] is read the same way (combined review,
+//!   item r1-27). Whether that direction is the right one is the owner's (open item 3 of
+//!   the S15 entry).
+//! * **The lines and the legs follow what happened, not what the file was.** (Combined
+//!   review, item r1-45.) The direction above is one line of
+//!   `HeadBackendReading::head_is_not_the_vendor_board` in `head_backend.rs`, not a line
+//!   of this module: the "sent" in the Unreadable note, the vendor lines and the legs are
+//!   all chosen from the head step's outcome (left this PC, failed, refused). If the
+//!   direction is ever flipped the head step is refused and the line says so; it does not
+//!   go on saying that the head half was sent. The private `run_soft_stop_with` takes the
+//!   refusal rule as a parameter so a test can run that direction.
 //! * Every frame is "sent", never "acknowledged": the vendor boards acknowledge nothing.
 //!   The effect of `106r` on a Z lift is unproven, and `106r` is inferred from the vendor's
 //!   limit handler, not captured.
@@ -39,7 +50,7 @@
 use crate::head_backend::HeadBackendReading;
 use crate::udp::ControllerId;
 use crate::udp::SequenceStep;
-use smt_contract::stop_legs::{LegOutcome, StopLeg, StopLegId, StopLegs};
+use smt_contract::stop_legs::{HeadKind, LegOutcome, StopLeg, StopLegId, StopLegs};
 use std::fmt::Display;
 
 /// What a soft stop did, and the line to show.
@@ -86,7 +97,19 @@ struct Tally {
 pub fn run_soft_stop<E: Display>(
     steps: &[SequenceStep],
     read_backend: impl FnOnce() -> HeadBackendReading,
+    send: impl FnMut(ControllerId, &[u8]) -> Result<(), E>,
+) -> SoftStopReport {
+    run_soft_stop_with(steps, read_backend, send, HeadBackendReading::head_is_not_the_vendor_board)
+}
+
+/// [`run_soft_stop`] with the rule that refuses the head step as a parameter. The public
+/// function fills it with the rule that is in force; only the tests give another, to run
+/// the direction that no public call can reach.
+fn run_soft_stop_with<E: Display>(
+    steps: &[SequenceStep],
+    read_backend: impl FnOnce() -> HeadBackendReading,
     mut send: impl FnMut(ControllerId, &[u8]) -> Result<(), E>,
+    refuses_head: impl Fn(&HeadBackendReading) -> bool,
 ) -> SoftStopReport {
     let mut read_backend = Some(read_backend);
     let mut backend: Option<HeadBackendReading> = None;
@@ -106,7 +129,7 @@ pub fn run_soft_stop<E: Display>(
             if backend.is_none() {
                 backend = read_backend.take().map(|read| read());
             }
-            if backend.as_ref().is_some_and(HeadBackendReading::head_is_not_the_vendor_board) {
+            if backend.as_ref().is_some_and(&refuses_head) {
                 tally.refused += 1;
                 refused.push(step.payload.clone());
                 continue;
@@ -123,7 +146,7 @@ pub fn run_soft_stop<E: Display>(
 
     let backend = backend.unwrap_or(HeadBackendReading::NoFile);
     let legs = build_legs(&gantry, &head, &backend);
-    let text = build_text(&sent, &failed, &refused, &backend, &legs);
+    let text = build_text(&sent, &failed, &refused, &backend, &legs, &head);
     SoftStopReport { sent, failed, refused, legs, text }
 }
 
@@ -133,6 +156,8 @@ fn build_legs(gantry: &Tally, head: &Tally, backend: &HeadBackendReading) -> Sto
         "this console has no link to the motion controller (the ZMC); nothing was sent to it",
     );
     let gantry_leg = sent_leg("gantry board", gantry);
+    // The head leg follows the head step's outcome (refused, or sent/failed), not the
+    // reading's variant (combined review, item r1-45).
     let head_leg = if head.refused > 0 {
         StopLeg::new(
             LegOutcome::NotSent,
@@ -143,19 +168,31 @@ fn build_legs(gantry: &Tally, head: &Tally, backend: &HeadBackendReading) -> Sto
                      sent to the head",
                     file.display()
                 ),
+                HeadBackendReading::Unreadable { file, why } => format!(
+                    "{} is present but this console cannot tell what it says ({why}): the \
+                     vendor head board's frame was not sent; nothing was sent to the head",
+                    file.display()
+                ),
                 _ => "the head frame was not sent".to_owned(),
             },
         )
     } else {
         sent_leg("head board", head)
     };
-    StopLegs::new(motion, gantry_leg, head_leg)
-        .unwrap_or_else(|_| StopLegs::none_sent("the legs of this stop could not be built"))
+    // What the head leg talks to: the PLC only on a positive PLC reading. The vendor head
+    // board acknowledges nothing, and every other reading is built as the vendor board.
+    let kind = match backend {
+        HeadBackendReading::Plc { .. } => HeadKind::Plc,
+        _ => HeadKind::VendorBoard,
+    };
+    StopLegs::new(motion, gantry_leg, head_leg, kind)
+        .unwrap_or_else(|_| StopLegs::none_sent("the legs of this stop could not be built", kind))
 }
 
 /// The leg of a board that really is the board: its frames either all left this PC or
-/// the leg is `NotSent`. The boards acknowledge nothing, so the best outcome is
-/// `SentNotConfirmed`.
+/// the leg is `NotSent` (a partly sent leg is `NotSent` too, with the count in its reason;
+/// the contract documents that the count of sent legs then understates). The boards
+/// acknowledge nothing, so the best outcome is `SentNotConfirmed`.
 fn sent_leg(board: &str, t: &Tally) -> StopLeg {
     if t.attempted == 0 {
         StopLeg::new(LegOutcome::NotSent, format!("no {board} frame was part of this stop"))
@@ -181,12 +218,15 @@ fn sent_leg(board: &str, t: &Tally) -> StopLeg {
     }
 }
 
+/// The line for the operator. It is chosen from what happened to the head step (refused,
+/// sent, failed), not from the variant of the reading (combined review, item r1-45).
 fn build_text(
     sent: &[String],
     failed: &[String],
     refused: &[String],
     backend: &HeadBackendReading,
     legs: &StopLegs,
+    head: &Tally,
 ) -> String {
     // The vendor lines: word for word what the console showed before step S15.
     let vendor = if failed.is_empty() {
@@ -203,33 +243,61 @@ fn build_text(
             failed.join("; ")
         )
     };
+    if !refused.is_empty() {
+        // The head frame was not sent, whatever the reading was: the vendor line's claim
+        // ("BOTH boards", or "the head half was sent") is false and must not appear.
+        let sent_list = if sent.is_empty() { "none".to_owned() } else { sent.join(" ") };
+        let failed_part = if failed.is_empty() {
+            String::new()
+        } else {
+            format!("FAILED ({}). ", failed.join("; "))
+        };
+        let reason = match backend {
+            HeadBackendReading::Plc { file, backend } => format!(
+                "{} says {backend}, so the vendor head board's {} was refused, and this \
+                 console has no stop for the head PLC (pending decision 16)",
+                file.display(),
+                refused.join(" ")
+            ),
+            HeadBackendReading::Unreadable { file, why } => format!(
+                "{} is present but this console cannot tell what it says ({why}), and this \
+                 console does not send the vendor head board's {} when it cannot tell",
+                file.display(),
+                refused.join(" ")
+            ),
+            _ => format!("the vendor head board's {} was refused", refused.join(" ")),
+        };
+        return format!(
+            "STOP PARTIAL \u{2014} THE HEAD WAS NOT STOPPED. Sent to the gantry board: \
+             ({sent_list}). NOT SENT to the head: {reason}. {failed_part}Stop legs: {}. USE \
+             THE E-STOP: it is single-channel, has no external device monitoring and no \
+             guard interlock, needs a person, and is the only stop known to reach all three \
+             controllers. 106r on the gantry board is inferred from the vendor's limit \
+             handler, not captured, and its effect on a Z lift is unproven.",
+            legs.summary()
+        );
+    }
     match backend {
-        HeadBackendReading::Plc { file, backend } if !refused.is_empty() => {
-            let sent_list = if sent.is_empty() { "none".to_owned() } else { sent.join(" ") };
-            let failed_part = if failed.is_empty() {
-                String::new()
+        HeadBackendReading::Unreadable { file, why } => {
+            // Say what the head step did, not what the reading would have it do.
+            let head_clause = if head.attempted == 0 {
+                "no head frame was part of this stop.".to_owned()
+            } else if head.left == head.attempted {
+                "the head half was sent as under vendor-udp.".to_owned()
             } else {
-                format!("FAILED ({}). ", failed.join("; "))
+                format!(
+                    "the head half was attempted as under vendor-udp, and {} of {} head \
+                     frames did not leave this PC (see FAILED above).",
+                    head.attempted - head.left,
+                    head.attempted
+                )
             };
             format!(
-                "STOP PARTIAL \u{2014} THE HEAD WAS NOT STOPPED. Sent to the gantry board: \
-                 ({sent_list}). NOT SENT to the head: {} says {backend}, so the vendor head \
-                 board's {} was refused, and this console has no stop for the head PLC \
-                 (pending decision 16). {failed_part}Stop legs: {}. USE THE E-STOP: it is \
-                 single-channel, has no external device monitoring and no guard interlock, \
-                 needs a person, and is the only stop known to reach all three controllers. \
-                 106r on the gantry board is inferred from the vendor's limit handler, not \
-                 captured, and its effect on a Z lift is unproven.",
-                file.display(),
-                refused.join(" "),
-                legs.summary()
+                "{vendor} NOTE: {} is present but this console cannot tell what it says \
+                 ({why}), so {head_clause}",
+                file.display()
             )
         }
-        HeadBackendReading::Unreadable { file, why } => format!(
-            "{vendor} NOTE: {} is present but this console cannot tell what it says ({why}), \
-             so the head half was sent as under vendor-udp.",
-            file.display()
-        ),
         _ => vendor,
     }
 }
@@ -320,6 +388,31 @@ mod tests {
                     Ok(())
                 }
             },
+        );
+        (report, log.into_inner())
+    }
+
+    /// As `run`, with the refusal rule flipped the way the owner might choose in open item 3
+    /// of the S15 entry: an unreadable file refuses the head step as well as a PLC reading.
+    /// No public call can reach this; it is the private runner with another rule.
+    fn run_flipped(
+        backend: HeadBackendReading,
+        fail: &[&str],
+    ) -> (SoftStopReport, Vec<(ControllerId, String)>) {
+        let log: RefCell<Vec<(ControllerId, String)>> = RefCell::new(Vec::new());
+        let report = run_soft_stop_with(
+            &encode_soft_stop_all(),
+            || backend,
+            |c, bytes| {
+                let p = String::from_utf8(bytes.to_vec()).unwrap();
+                log.borrow_mut().push((c, p.clone()));
+                if fail.contains(&p.as_str()) {
+                    Err("boom")
+                } else {
+                    Ok(())
+                }
+            },
+            |r| matches!(r, HeadBackendReading::Plc { .. } | HeadBackendReading::Unreadable { .. }),
         );
         (report, log.into_inner())
     }
@@ -438,6 +531,120 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_file_with_a_failed_head_send_does_not_say_the_head_half_was_sent() {
+        // Combined review, item r1-45: "so the head half was sent" used to be appended
+        // whatever the head send did. 106r fails for both boards here (the fake keys on the
+        // payload), so the head leg is NotSent and the line must not say "was sent".
+        let (r, log) = run(unreadable(), &["106r"]);
+        assert_eq!(log, all_four(), "every step is attempted");
+        assert_eq!(r.failed.len(), 2);
+        assert!(!r.text.contains("was sent as under vendor-udp"), "{}", r.text);
+        assert!(r.text.contains("cannot tell what it says"), "{}", r.text);
+        assert!(r.text.contains("attempted as under vendor-udp"), "{}", r.text);
+        assert!(r.text.contains("1 of 1 head frames did not leave this PC"), "{}", r.text);
+        assert!(r.text.starts_with("STOP PARTIAL"), "{}", r.text);
+        assert!(r.text.contains("USE THE E-STOP"), "{}", r.text);
+        assert_eq!(r.legs.leg(StopLegId::Head).outcome(), LegOutcome::NotSent);
+    }
+
+    #[test]
+    fn an_unreadable_file_with_a_good_head_send_still_says_it_was_sent() {
+        // The line a person reads today in this case is kept word for word.
+        let (r, _) = run(unreadable(), &[]);
+        assert_eq!(
+            r.text,
+            format!(
+                "{OLD_OK} NOTE: head-backend.json is present but this console cannot tell what \
+                 it says (it is not valid JSON (test)), so the head half was sent as under \
+                 vendor-udp."
+            )
+        );
+    }
+
+    #[test]
+    fn if_the_direction_were_flipped_an_unreadable_file_refuses_the_head_frame_and_says_so() {
+        // Combined review, item r1-45: the S15 entry said the direction was "a one-line
+        // change in soft_stop.rs"; it is one line of head_backend.rs, and when it is
+        // flipped the line and the legs must follow the refusal, not the reading.
+        let (r, log) = run_flipped(unreadable(), &[]);
+        assert_eq!(
+            log,
+            vec![
+                (ControllerId::Gantry, "101n".to_owned()),
+                (ControllerId::Gantry, "102n".to_owned()),
+                (ControllerId::Gantry, "106r".to_owned()),
+            ],
+            "no head frame leaves"
+        );
+        assert_eq!(r.refused, ["106r"]);
+        assert!(!r.every_step_sent());
+        for must in [
+            "THE HEAD WAS NOT STOPPED",
+            "head-backend.json is present but this console cannot tell what it says",
+            "not valid JSON (test)",
+            "USE THE E-STOP",
+            "single-channel",
+            "no external device monitoring",
+            "no guard interlock",
+            "needs a person",
+            "0 of 3 acknowledged, 1 of 3 sent",
+        ] {
+            assert!(r.text.contains(must), "missing {must:?} in {:?}", r.text);
+        }
+        for must_not in ["STOP sent", "BOTH boards", "was sent as under vendor-udp"] {
+            assert!(!r.text.contains(must_not), "{must_not:?} in {:?}", r.text);
+        }
+        let head = r.legs.leg(StopLegId::Head);
+        assert_eq!(head.outcome(), LegOutcome::NotSent);
+        assert!(head.why().contains("cannot tell what it says"), "{}", head.why());
+        assert!(head.why().contains("nothing was sent to the head"), "{}", head.why());
+        assert_eq!(r.legs.sent(), 1);
+    }
+
+    #[test]
+    fn the_flipped_rule_changes_nothing_for_the_readings_that_were_never_refused() {
+        // The same private runner with the same rule that is in force gives the public
+        // runner's answers, so the flipped tests above exercise real code paths.
+        for backend in [HeadBackendReading::NoFile, plc("plc-sim"), unreadable()] {
+            let public = run(backend.clone(), &[]);
+            let private = {
+                let log: RefCell<Vec<(ControllerId, String)>> = RefCell::new(Vec::new());
+                let report = run_soft_stop_with(
+                    &encode_soft_stop_all(),
+                    || backend.clone(),
+                    |c, bytes| {
+                        log.borrow_mut().push((c, String::from_utf8(bytes.to_vec()).unwrap()));
+                        Ok::<(), String>(())
+                    },
+                    HeadBackendReading::head_is_not_the_vendor_board,
+                );
+                (report, log.into_inner())
+            };
+            assert_eq!(public, private, "{backend:?}");
+        }
+    }
+
+    #[test]
+    fn the_plc_line_is_the_one_the_console_showed_except_for_the_spelling_of_the_leg_word() {
+        // The whole line, as a literal, so that rebuilding build_text from the outcome
+        // cannot change a word of it. The one difference from before the combined review
+        // is "SENT NOT CONFIRMED" for "SENT, NOT CONFIRMED" (item g1-32).
+        let (r, _) = run(plc("plc-sim"), &[]);
+        assert_eq!(
+            r.text,
+            "STOP PARTIAL \u{2014} THE HEAD WAS NOT STOPPED. Sent to the gantry board: \
+             (101n 102n 106r). NOT SENT to the head: head-backend.json says plc-sim, so the \
+             vendor head board's 106r was refused, and this console has no stop for the head \
+             PLC (pending decision 16). Stop legs: 0 of 3 acknowledged, 1 of 3 sent; motion \
+             controller: NOT SENT; gantry board: SENT NOT CONFIRMED; head: NOT SENT. USE THE \
+             E-STOP: it is single-channel, has no external device monitoring and no guard \
+             interlock, needs a person, and is the only stop known to reach all three \
+             controllers. 106r on the gantry board is inferred from the vendor's limit \
+             handler, not captured, and its effect on a Z lift is unproven."
+        );
+    }
+
+    #[test]
     fn the_file_is_read_after_the_gantry_frames_and_once() {
         // A two-head-step list proves "once"; the first three sends prove "not before".
         let steps = vec![
@@ -524,6 +731,9 @@ mod tests {
         assert!(!r.every_step_sent());
         assert_eq!(r.legs.leg(StopLegId::GantryBoard).outcome(), LegOutcome::NotSent);
         assert!(r.legs.leg(StopLegId::GantryBoard).why().contains("1 of 3"));
+        // Two of the three gantry frames did leave, and the leg is still NOT SENT and is
+        // not counted: the contract counts whole legs (combined review, item r1-49).
+        assert_eq!(r.legs.sent(), 1);
         assert_eq!(r.legs.leg(StopLegId::Head).outcome(), LegOutcome::SentNotConfirmed);
         assert_eq!(
             r.legs.leg(StopLegId::Head).why(),
@@ -574,6 +784,57 @@ mod tests {
         );
         assert!(j.contains(r#""head":{"st":"NOT SENT","why":""#), "{j}");
         assert!(j.ends_with(r#""acknowledged":0,"sent":1,"total":3}"#), "{j}");
+    }
+
+    #[test]
+    fn the_legs_json_parses_and_its_fields_are_the_legs() {
+        // Combined review, item r1-48: the shape test above uses starts_with / contains /
+        // ends_with only, so a missing comma (invalid JSON) kept the suite green, and the
+        // page's `r.json().catch(() => ({}))` would have swallowed it.
+        let (r, _) = run(plc("plc-sim"), &[]);
+        let j = stop_legs_json(&r.legs);
+        let v: serde_json::Value = serde_json::from_str(&j).unwrap_or_else(|e| panic!("{e}: {j}"));
+        let obj = v.as_object().expect("one object");
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["acknowledged", "gantry", "head", "sent", "total", "zmc"], "{j}");
+        for (key, id) in [
+            ("zmc", StopLegId::MotionController),
+            ("gantry", StopLegId::GantryBoard),
+            ("head", StopLegId::Head),
+        ] {
+            let leg = obj[key].as_object().unwrap_or_else(|| panic!("{key} is an object: {j}"));
+            assert_eq!(leg.len(), 2, "{key}: st and why only: {j}");
+            assert_eq!(leg["st"], r.legs.leg(id).outcome().st(), "{key}");
+            assert_eq!(leg["why"], r.legs.leg(id).why(), "{key}");
+        }
+        assert_eq!(obj["zmc"]["st"], "NOT SENT");
+        assert_eq!(obj["gantry"]["st"], "SENT NOT CONFIRMED");
+        assert_eq!(obj["head"]["st"], "NOT SENT");
+        assert_eq!(obj["acknowledged"], 0);
+        assert_eq!(obj["sent"], 1);
+        assert_eq!(obj["total"], 3);
+        assert!(obj["head"]["why"].as_str().unwrap().contains("pending decision 16"));
+    }
+
+    #[test]
+    fn a_reason_with_quotes_backslashes_newlines_and_non_ascii_survives_the_json() {
+        // A Windows path in a head leg's reason (file.display()) has backslashes, and a
+        // reason may carry anything the file's name or an OS error carries.
+        let nasty = "a \"quoted\" C:\\smt\\head-backend.json\nline two\ttab \u{1} \u{e9} \u{590d}";
+        let leg = |o: LegOutcome| StopLeg::new(o, nasty);
+        let legs = StopLegs::new(
+            leg(LegOutcome::NotSent),
+            leg(LegOutcome::SentNotConfirmed),
+            leg(LegOutcome::NotSent),
+            HeadKind::VendorBoard,
+        )
+        .unwrap();
+        let j = stop_legs_json(&legs);
+        let v: serde_json::Value = serde_json::from_str(&j).unwrap_or_else(|e| panic!("{e}: {j}"));
+        for key in ["zmc", "gantry", "head"] {
+            assert_eq!(v[key]["why"], nasty, "{key}: {j}");
+        }
     }
 
     #[test]

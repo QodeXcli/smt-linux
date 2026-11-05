@@ -198,6 +198,10 @@ try {
         'Reset-HeadLinkSupervisor', 'Resolve-HeadBackend', 'Send-HeadLinkLine', 'Start-HeadLinkProcess', 'Start-HeadPlcStopLeg',
         'Step-HeadPlcLink', 'Stop-HeadLinkSidecar', 'Test-HeadLinkMainThread', 'Test-HeadLinkProcessAlive', 'Test-HeadPlcTicketReached',
         'Update-HeadPlcStopVerdict',
+        # Combined review fix (r1 item 40, 2026-11-05): the HL1 socket's handle is made not inheritable by the stop leg's helper, behind its ${function:} guard in a try.
+        'Set-HeadSocketNoInherit',
+        # Combined review fix (g1 item 4, 2026-11-05): the newest fresh status is read by the pending-Z, R-busy and nozzle gates, each behind the ${function:} guard (in a try or its if).
+        'Get-HeadPlcFreshFields',
         # Step S9 adds the site branches' calls (docs/HEAD-BACKEND.md section 3.3): the valve op builders and the submit, the all-valves
         # builder, the valve mask and the belief, and the DONE sweep in the tick. Each sits behind the backend test in a try.
         'Get-HeadPlcBelievedValveOn', 'Get-HeadPlcValveMask', 'New-HeadPlcAllValvesOp', 'New-HeadPlcValveOp', 'Submit-HeadPlcOp', 'Update-HeadPlcDone',

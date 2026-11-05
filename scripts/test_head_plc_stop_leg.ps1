@@ -52,7 +52,7 @@ $Root = Split-Path -Parent $PSScriptRoot
 
 # The SHA-256 of the C# source as headplc.ps1 holds it (the LF form, no final newline). Computed by
 #   python3 -I head-plc/host/gen_stop_leg_vectors.py --source-pin
-$sourcePin = 'c2b4f88999e555f3831ca42eb402fed2380a03fc17b016d84faf274d2d38d051'
+$sourcePin = '8a8dc56424f8eb8deb849686adeeb7aa7d32f12a17de4a9183fdc76cd84e14a6'
 
 $script:total = 0
 $script:fails = 0
@@ -84,6 +84,12 @@ function Get-StopLegSourceProblems([string]$src) {
     }
     if (-not [regex]::IsMatch($src, 'pending decision 16', 'IgnoreCase')) { [void]$problems.Add('the pending decision 16 label is missing') }
     if (-not [regex]::IsMatch($src, 'not a safety function', 'IgnoreCase')) { [void]$problems.Add('the statement that this is not a safety function is missing') }
+    # Combined review fix (r1 items 7 and 40): "connect now" is a flag and not the number 0; the sockets are made not inheritable; a close shuts down before it closes.
+    if ($src -cmatch 'nextConnectMs\s*=\s*0\s*;') { [void]$problems.Add('nextConnectMs is set to 0 as "due now", which a negative TickCount never reaches') }
+    if (-not [regex]::IsMatch($src, 'if \(!connectNow && unchecked\(now - nextConnectMs\) < 0\) return;')) { [void]$problems.Add('TryConnect does not test the connect-now flag before the clock') }
+    if (-not [regex]::IsMatch($src, 'ProtocolType\.Tcp\);\s*NoInherit\(s\);')) { [void]$problems.Add('the stop door socket is not made not inheritable right after it is created') }
+    if (-not [regex]::IsMatch($src, 'ProtocolType\.Udp\);\s*NoInherit\(u\);')) { [void]$problems.Add('the nudge socket is not made not inheritable right after it is created') }
+    if (-not [regex]::IsMatch($src, 'private static void CloseQuiet\(Socket s\) \{\s*if \(s == null\) return;\s*try \{\s*s\.Shutdown\(SocketShutdown\.Both\);')) { [void]$problems.Add('CloseQuiet does not shut the socket down before it closes it') }
     $iNudge = $src.IndexOf('SendNudge(who, rec.Seq);')
     $iWrite = $src.IndexOf('if (SendLocked(rec.Frame))')
     if (($iNudge -lt 0) -or ($iWrite -lt 0) -or ($iNudge -gt $iWrite)) { [void]$problems.Add('the nudge must be sent before the write in Fire') }
@@ -187,6 +193,10 @@ Check ((@(Get-StopLegSourceProblems ($real.Replace('SendNudge(who, rec.Seq);', '
 Check ((@(Get-StopLegSourceProblems ($real.Replace('Thread.Sleep(Ms);', 'Thread.Sleep(Ms); Thread.Sleep(1);'))).Count) -gt 0) 'the guard catches a second Thread.Sleep'
 Check ((@(Get-StopLegSourceProblems ($real.Replace('Monitor.TryEnter(sendLock, KeeperLockMs)', 'Monitor.TryEnter(sendLock)'))).Count) -gt 0) 'the guard catches a TryEnter with no timeout'
 Check ((@(Get-StopLegSourceProblems ($real.Replace('public const int GapMs = 20;', 'public const int GapMs = 25;'))).Count) -gt 0) 'the guard catches a changed gap'
+Check ((@(Get-StopLegSourceProblems ($real.Replace('connectNow = true;', 'nextConnectMs = 0;'))).Count) -gt 0) 'the guard catches a connect-now that is the number 0 (r1 item 7)'
+Check ((@(Get-StopLegSourceProblems ($real.Replace('NoInherit(s);', 'Thread.MemoryBarrier();'))).Count) -gt 0) 'the guard catches a stop door socket that is left inheritable (r1 item 40)'
+Check ((@(Get-StopLegSourceProblems ($real.Replace('NoInherit(u);', 'Thread.MemoryBarrier();'))).Count) -gt 0) 'the guard catches a nudge socket that is left inheritable (r1 item 40)'
+Check ((@(Get-StopLegSourceProblems ($real.Replace('s.Shutdown(SocketShutdown.Both);', 's.Blocking = false;'))).Count) -gt 0) 'the guard catches a close with no shutdown (r1 item 40)'
 
 $srcHash = Get-HeadSha256Hex $src
 Check ($srcHash -ceq $sourcePin) 'the C# source matches its pin' ('it hashes to ' + $srcHash + '; change the pin in the same commit')
@@ -471,6 +481,140 @@ try {
 } finally {
     $stopLeg::Reset()
     if ($null -ne $lst) { $lst.Stop() }
+}
+
+# ------------------------------------------------------------ (10) combined review fixes: a negative clock, the nudge sources, inheritance
+# Items r1-7, r1-32 and r1-40 of docs/SAFETY-RESIDUALS.md (2026-11-05, headplc). Each check that depends on the C# text is also run on a variant of the source that has the old
+# behaviour, compiled under a namespace of its own, and must fail there. Loopback only.
+function ConvertTo-WrappedTick([long]$v) {
+    return [int]((((($v + 2147483648) % 4294967296) + 4294967296) % 4294967296) - 2147483648)
+}
+
+function New-LegVariant([string]$from, [string]$to, [string]$tag) {
+    $cnt = ([regex]::Matches($src, [regex]::Escape($from))).Count
+    if ($cnt -ne 1) { throw ('the variant anchor occurs ' + $cnt + ' times: ' + $from) }
+    $ns = 'SmtHeadPlc.' + $tag
+    $text = $src.Replace($from, $to).Replace('namespace SmtHeadPlc.V1 {', 'namespace ' + $ns + ' {')
+    Add-Type -TypeDefinition $text -Language CSharp -IgnoreWarnings
+    return (($ns + '.HeadPlcStopLeg') -as [type])
+}
+
+# True when the stop door connects at a millisecond clock of int.MinValue / 2 (the second half of the 49.7-day cycle of Environment.TickCount).
+function Test-NegativeClockConnect($leg) {
+    $lst = $null
+    $up = $false
+    try {
+        $leg::Reset()
+        $lst = New-Object System.Net.Sockets.TcpListener -ArgumentList @([System.Net.IPAddress]::Loopback, 0)
+        $lst.Start()
+        $lport = ([System.Net.IPEndPoint]$lst.LocalEndpoint).Port
+        $leg::SetEndpoint('127.0.0.1', $lport)
+        $leg::Step([int]([int]::MinValue / 2))
+        $up = [bool]$leg::LinkUp
+    } finally {
+        $leg::Reset()
+        if ($null -ne $lst) { $lst.Stop() }
+    }
+    return $up
+}
+
+# True when the nudge for each of the given sources reads STOPPED src=<want>.
+function Get-NudgeSources($leg, [string[]]$names) {
+    $got = @{}
+    $udp = New-Object System.Net.Sockets.UdpClient -ArgumentList 0
+    try {
+        $udp.Client.ReceiveTimeout = 2000
+        $leg::Reset()
+        $leg::SetNudgePort(([System.Net.IPEndPoint]$udp.Client.LocalEndPoint).Port)
+        $ep = New-Object System.Net.IPEndPoint -ArgumentList @([System.Net.IPAddress]::Any, 0)
+        foreach ($n in $names) {
+            [void]$leg::Fire($n)
+            $b = $udp.Receive([ref]$ep)
+            $t = [System.Text.Encoding]::ASCII.GetString($b)
+            $m = [regex]::Match($t, '^STOPPED src=([a-z_]+) fire=[0-9]+$')
+            $got[$n] = $(if ($m.Success) { $m.Groups[1].Value } else { '?' + $t })
+        }
+    } finally {
+        $leg::Reset()
+        $udp.Close()
+    }
+    return $got
+}
+
+try {
+    # r1-7: the stop door connects at a negative clock, and the backoff compare survives the wrap at int.MaxValue.
+    Check (Test-NegativeClockConnect $stopLeg) 'r1-7: the stop door connects when the millisecond clock is int.MinValue / 2 (a PC up 25 to 49.7 days)'
+    $oldClock = New-LegVariant 'if (!connectNow && unchecked(now - nextConnectMs) < 0) return;' 'if (unchecked(now - nextConnectMs) < 0) return;' 'Mut71'
+    Check (($null -ne $oldClock) -and (-not (Test-NegativeClockConnect $oldClock))) 'r1-7: (mutant) with the old test of the clock alone the stop door does not connect at that clock, and the check above kills it'
+
+    $lst = $null
+    try {
+        $stopLeg::Reset()
+        $lst = New-Object System.Net.Sockets.TcpListener -ArgumentList @([System.Net.IPAddress]::Loopback, 0)
+        $lst.Start()
+        $lport = ([System.Net.IPEndPoint]$lst.LocalEndpoint).Port
+        $stopLeg::SetEndpoint('127.0.0.1', $lport)
+        $b0 = [int]::MaxValue - 1000
+        $stopLeg::Step($b0)
+        Check ($stopLeg::LinkUp) 'r1-7: the stop door connects at int.MaxValue - 1000'
+        $acc = $lst.AcceptSocket()
+        foreach ($d in @(250, 1000, 1250, 2000, 2250)) { $stopLeg::Step((ConvertTo-WrappedTick ([long]$b0 + $d))) }
+        Check (-not $stopLeg::LinkUp) 'r1-7: three unanswered liveness reads mark the link down across the wrap of the clock'
+        $stopLeg::Step((ConvertTo-WrappedTick ([long]$b0 + 2300)))
+        $stopLeg::Step((ConvertTo-WrappedTick ([long]$b0 + 2400)))
+        Check (-not $stopLeg::LinkUp) 'r1-7: ... and the backoff holds the reconnect for its 500 ms'
+        $stopLeg::Step((ConvertTo-WrappedTick ([long]$b0 + 2900)))
+        Check ($stopLeg::LinkUp) 'r1-7: ... and the stop door reconnects once the backoff has passed, across the wrap'
+        $acc.Close()
+    } finally {
+        $stopLeg::Reset()
+        if ($null -ne $lst) { $lst.Stop() }
+    }
+
+    # r1-32: the nudge of every fire site is one the sidecar accepts.
+    $want = @{ door = 'door'; main = 'main'; resolve_stale = 'main'; arm_readback = 'main'; arm_unconfirmed = 'main'; arm_leg_down = 'main'; arm_error = 'main'; bogus = 'unknown' }
+    $got = Get-NudgeSources $stopLeg @($want.Keys)
+    $badNames = @()
+    foreach ($k in $want.Keys) { if ([string]$got[$k] -cne [string]$want[$k]) { $badNames += ($k + ' -> ' + [string]$got[$k]) } }
+    Check ($badNames.Count -eq 0) 'r1-32: the nudge for door, main and each internal fire source reads src=door or src=main, and an unlisted name stays unknown' (($badNames) -join '; ')
+    $noMap = New-LegVariant 'if (src == "resolve_stale" || src == "arm_readback" || src == "arm_unconfirmed" || src == "arm_leg_down" || src == "arm_error") return "main";' '' 'Mut32'
+    $gotOld = Get-NudgeSources $noMap @('resolve_stale', 'arm_readback')
+    Check (($null -ne $noMap) -and ([string]$gotOld['resolve_stale'] -ceq 'unknown') -and ([string]$gotOld['arm_readback'] -ceq 'unknown')) 'r1-32: (mutant) with no mapping both internal sources are sent as unknown, which the sidecar drops, and the check above kills it'
+
+    # ... and every source name a fire site in the code passes is in that list (a new site that is not listed fails here, not on a machine).
+    $siteNames = @{}
+    foreach ($fn in @('headplc.ps1', 'webui-server.ps1')) {
+        $tk = $null
+        $er = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root $fn), [ref]$tk, [ref]$er)
+        $cmds = @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] }, $true))
+        foreach ($c in $cmds) {
+            $cn = [string]$c.GetCommandName()
+            if (($cn -ceq 'Invoke-HeadPlcStopFire') -or ($cn -ceq 'Complete-HeadPlcArmFailure') -or ($cn -ceq 'Invoke-StopHeadPlcFire')) {
+                $last = $c.CommandElements[$c.CommandElements.Count - 1]
+                if ($last -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $siteNames[[string]$last.Value] = $true }
+            }
+        }
+    }
+    $unlisted = @($siteNames.Keys | Where-Object { -not $want.ContainsKey([string]$_) })
+    Check (($siteNames.Count -ge 4) -and ($unlisted.Count -eq 0)) ('r1-32: every literal source a fire site passes is one the nudge test above covers (' + (($siteNames.Keys | Sort-Object) -join ', ') + ')') (($unlisted) -join ', ')
+
+    # r1-40: the helper answers a bool on every platform and never throws; it can change the flag only on Windows.
+    $sk = New-Object System.Net.Sockets.Socket -ArgumentList ([System.Net.Sockets.AddressFamily]::InterNetwork), ([System.Net.Sockets.SocketType]::Stream), ([System.Net.Sockets.ProtocolType]::Tcp)
+    try {
+        $ni = $stopLeg::NoInherit($sk)
+        $onWindows = ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
+        Check (($ni -is [bool]) -and ($ni -eq $onWindows)) ('r1-40: NoInherit answers ' + $onWindows + ' here and does not throw (it can clear the inherit flag only on Windows, where this was not run)')
+        Check (-not $stopLeg::NoInherit($null)) 'r1-40: NoInherit of no socket is false'
+    } finally {
+        $sk.Close()
+    }
+} catch {
+    'FAIL (10) the combined review cases threw: ' + $_.Exception.Message
+    $script:fails++
+    $script:total++
+} finally {
+    $stopLeg::Reset()
 }
 
 # ------------------------------------------------------------ (9) step S6: only headplc.ps1 names the stop leg's type

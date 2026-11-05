@@ -923,8 +923,12 @@ function Send-GantryTokRequest {
 function Test-GantryPendingZ {
     $tickets = $null
     if ($null -ne $script:headLink) { $tickets = $script:headLink.tickets }
+    # Combined review fix (g1 item 4): the newest fresh status lets a move that a stop aborted (ACKED for good) stop counting as pending once the axis shows idle. With no
+    # fresh status, or an error reading it, every ACKED move counts, as before.
+    $pendFields = $null
+    if ($null -ne ${function:Get-HeadPlcFreshFields}) { try { $pendFields = Get-HeadPlcFreshFields } catch { $pendFields = $null } }
     if ((Test-GantryTokenMode) -and ($null -ne ${function:Test-HeadPlcAnyZPending})) {
-        try { return [bool](Test-HeadPlcAnyZPending $tickets) } catch { return $true }
+        try { return [bool](Test-HeadPlcAnyZPending $tickets $pendFields) } catch { return $true }
     }
     return $false
 }
@@ -1052,8 +1056,10 @@ function Get-NozzleZDownTokenRefusal([int]$noz) {
         $tickets = $script:headLink.tickets
         if ($null -ne $script:headLink.st) { $fields = $script:headLink.st.fields }
     }
+    $rbFields = $null
+    if ($null -ne ${function:Get-HeadPlcFreshFields}) { try { $rbFields = Get-HeadPlcFreshFields } catch { $rbFields = $null } }
     if ((Test-GantryTokenMode) -and ($null -ne ${function:Test-HeadPlcRBusy})) {
-        try { $facts.rNotBusy = (-not [bool](Test-HeadPlcRBusy $tickets $noz)) } catch { $facts.rNotBusy = $false }
+        try { $facts.rNotBusy = (-not [bool](Test-HeadPlcRBusy $tickets $noz $rbFields)) } catch { $facts.rNotBusy = $false }
     }
     if ((Test-GantryTokenMode) -and ($null -ne ${function:Test-HeadPlcNozzleReady})) {
         try { $facts.nozzleReady = [bool](Test-HeadPlcNozzleReady $noz $fields) } catch { $facts.nozzleReady = $false }
@@ -4753,7 +4759,10 @@ function Get-NozzleWorkGate([int]$n) {
                 $plcTickets = $script:headLink.tickets
                 if ($null -ne $script:headLink.st) { $plcFields = $script:headLink.st.fields }
             }
-            if (Test-HeadPlcAxisPending $plcTickets ($n - 1)) {
+            # Combined review fix (g1 item 4): with a fresh status an aborted move that stayed ACKED no longer holds the nozzle as moving.
+            $plcFresh = $null
+            if ($null -ne ${function:Get-HeadPlcFreshFields}) { $plcFresh = Get-HeadPlcFreshFields }
+            if (Test-HeadPlcAxisPending $plcTickets ($n - 1) $plcFresh) {
                 return (New-CycleProblem ("nozzle " + $n + " has a Z move the head PLC has not finished - wait for it to arrive, then record") "nozzle_moving")
             }
             if (($null -eq $plcFields) -or (-not (Test-HeadPlcCountValid $plcFields ($n - 1) $true))) {
@@ -9885,6 +9894,8 @@ function Connect-HeadLinkSocket([int]$port, [int]$timeoutMs) {
     $sock = $null
     try {
         $sock = New-Object -TypeName System.Net.Sockets.Socket -ArgumentList ([System.Net.Sockets.AddressFamily]::InterNetwork), ([System.Net.Sockets.SocketType]::Stream), ([System.Net.Sockets.ProtocolType]::Tcp)
+        # Combined review fix (r1 item 40): not inheritable by a process started later (the sidecar is restarted by this process).
+        if ($null -ne ${function:Set-HeadSocketNoInherit}) { try { [void](Set-HeadSocketNoInherit $sock) } catch { } }
         $ar = $sock.BeginConnect([System.Net.IPAddress]::Loopback, $port, $null, $null)
         if (-not $ar.AsyncWaitHandle.WaitOne($timeoutMs)) { $sock.Close(); return $null }
         $sock.EndConnect($ar)
@@ -11160,7 +11171,10 @@ function Invoke-MachineTick {
                     $verdictText = '(summary not made)'
                     try { $verdictText = Get-StopLegsSummary $changedLegs } catch { }
                     try { [Console]::Out.WriteLine("STOP legs: " + $verdictText) } catch { }
-                    Write-Journal "stop.legs" ("STOP legs: " + $verdictText) @{ cause = [string]$script:lastStop.cause; legs = $changedLegs; head_verdict = 'final' } "machine"
+                    $legsData = @{ cause = [string]$script:lastStop.cause; legs = $changedLegs; head_verdict = 'final' }
+                    # Combined review fix (r1 item 31): a frame that did not leave this PC is listed in this row too, as the stop's own row lists it.
+                    try { if (@($changedLegs.head.unsent).Count -gt 0) { $legsData.frames_not_sent = @($changedLegs.head.unsent) } } catch { }
+                    Write-Journal "stop.legs" ("STOP legs: " + $verdictText) $legsData "machine"
                 }
             } catch { Write-TickFault $_ "head_plc_verdict" }
         }

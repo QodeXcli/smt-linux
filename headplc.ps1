@@ -75,6 +75,7 @@ using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
@@ -190,6 +191,10 @@ namespace SmtHeadPlc.V1 {
         private static bool keeperUp;
         private static int backoffMs = BackoffMinMs;
         private static int nextConnectMs;
+        // Combined review fix (r1 item 7): "connect now" is this flag and not the number 0. Environment.TickCount is negative in the second half of each
+        // 49.7-day uptime cycle, and unchecked(now - 0) < 0 then held on every pass, so the stop door was never connected. nextConnectMs is read only
+        // while the flag is clear, and then only as a difference of two clock values.
+        private static bool connectNow = true;
         private static int nextLivenessMs;
         private static int livenessTid = -1;
         private static int livenessSentMs;
@@ -238,13 +243,14 @@ namespace SmtHeadPlc.V1 {
             if (port < 1 || port > 65535) throw new ArgumentOutOfRangeException("port");
             endpoint = new IPEndPoint(ip, port);
             backoffMs = BackoffMinMs;
-            nextConnectMs = 0;
+            connectNow = true;
         }
 
         // The nudge goes to the loopback address only: it is the sidecar's port on this PC.
         public static void SetNudgePort(int port) {
             if (port < 1 || port > 65535) throw new ArgumentOutOfRangeException("port");
             Socket u = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            NoInherit(u);
             try {
                 u.IOControl(unchecked((int)0x9800000C), new byte[] { 0 }, null);
             } catch (Exception) {
@@ -322,7 +328,7 @@ namespace SmtHeadPlc.V1 {
             polls = new List<Poll>();
             rxLen = 0;
             backoffMs = BackoffMinMs;
-            nextConnectMs = 0;
+            connectNow = true;
             nextLivenessMs = 0;
             countKnown = false;
             countSeen = 0;
@@ -415,9 +421,30 @@ namespace SmtHeadPlc.V1 {
 
         // ------------------------------------------------------------------ fires and sends (any thread)
 
+        // Combined review fix (r1 item 32): the sidecar's nudge allow-list is "door" and "main", and a nudge from any other source is counted as bad and dropped.
+        // The fire sites the main thread makes for its own reasons (a stale resolve, the arm sequence's failure exits) are the main thread's stop, so they are
+        // "main" on the wire; the reason is the caller's (Invoke-HeadPlcStopFire is given it) and is not carried here. A name that is in none of these lists
+        // is still "unknown", which the sidecar still refuses, so a new fire site that is not listed shows up as a dropped nudge in a test and not on a machine.
         private static string NormalSource(string src) {
             if (src == "door" || src == "main") return src;
+            if (src == "resolve_stale" || src == "arm_readback" || src == "arm_unconfirmed" || src == "arm_leg_down" || src == "arm_error") return "main";
             return "unknown";
+        }
+
+        // Combined review fix (r1 item 40): clears the inherit flag of a socket's handle (SetHandleInformation, HANDLE_FLAG_INHERIT = 1, set to 0). The sidecar is started
+        // with handle inheritance on, and a Winsock handle is inheritable unless it is made not to be, so the sidecar held a duplicate of whatever sockets this process
+        // owned at its start: closing #3 here dropped only this process's handle, and the PLC went on seeing a connection that the duplicate kept open. Windows only;
+        // anywhere else, and on any error, it returns false and changes nothing. Not run on Windows in this step.
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+
+        public static bool NoInherit(Socket s) {
+            if (s == null) return false;
+            try {
+                return SetHandleInformation(s.Handle, 1u, 0u);
+            } catch (Exception) {
+                return false;
+            }
         }
 
         private static void SendNudge(string who, int seq) {
@@ -495,8 +522,14 @@ namespace SmtHeadPlc.V1 {
             CloseQuiet(s);
         }
 
+        // Combined review fix (r1 item 40): Shutdown(Both) first, so that the connection is closed on the wire even when another process holds a duplicate of the
+        // handle; Close() alone releases only this process's handle. Both calls are in a try: a socket that is not connected, or a datagram socket, refuses Shutdown.
         private static void CloseQuiet(Socket s) {
             if (s == null) return;
+            try {
+                s.Shutdown(SocketShutdown.Both);
+            } catch (Exception) {
+            }
             try {
                 s.Close();
             } catch (Exception) {
@@ -551,10 +584,12 @@ namespace SmtHeadPlc.V1 {
         private static void TryConnect(int now) {
             IPEndPoint ep = endpoint;
             if (ep == null) return;
-            if (unchecked(now - nextConnectMs) < 0) return;
+            if (!connectNow && unchecked(now - nextConnectMs) < 0) return;
+            connectNow = false;
             Socket s = null;
             try {
                 s = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                NoInherit(s);
                 IAsyncResult ar = s.BeginConnect(ep, null, null);
                 if (!ar.AsyncWaitHandle.WaitOne(ConnectTimeoutMs)) throw new TimeoutException("no connection within the timeout");
                 s.EndConnect(ar);
@@ -569,6 +604,7 @@ namespace SmtHeadPlc.V1 {
             }
             if (!Monitor.TryEnter(sendLock, CloseLockMs)) {
                 CloseQuiet(s);
+                connectNow = true;
                 return;
             }
             try {
@@ -1658,20 +1694,32 @@ function Get-HeadPlcBelievedZCount($tickets, [int]$nozzle, [bool]$countValid, [l
 
 # The believed ON state of a valve (section 3.3, site 5). A pending VALVE-ON (SUBMITTED, QUEUED or WRITING) counts as ON from submit. After
 # that the VALVE_STATE readback decides, so a valve-OFF stays ON until the readback reads 0.
+# Combined review fix (g1 item 6): the newest ACKED valve ticket that names the nozzle, when it is an ON, also counts as ON until a status that has consumed its SEQ
+# (ack_seq at or beyond it, by the serial compare) arrives: a status sampled before the ACK can show the bit clear, and that stale reading used to overrule the ACK
+# and give a false "closed". Without a status, or without a SEQ on the ticket, it counts (fail closed). Only the newest ACKED ticket of the nozzle is read, so an
+# old one cannot come back round the 16-bit SEQ. The OFF direction is as it was: an OFF stays ON until the readback reads 0.
 function Get-HeadPlcBelievedValveOn($tickets, [int]$nozzle, $fields) {
     $bit = Get-HeadPlcValveMask $nozzle
     if ($bit -lt 0) { return $false }
     $readback = Get-HeadPlcNumField $fields 'valve_state'
     $readOn = $false
     if ($readback -ge 0) { $readOn = ((($readback -band $bit) -ne 0)) }
+    $ackedId = [long]-1
+    $acked = $null
     if ($null -ne $tickets) {
         foreach ($key in @($tickets.Keys)) {
             $t = $tickets[$key]
             if ([string]$t.kind -cne 'valve') { continue }
             $st = [string]$t.state
+            if (($st -ceq 'ACKED') -and ((([long]$t.mask) -band $bit) -ne 0) -and ([long]$key -gt $ackedId)) { $ackedId = [long]$key; $acked = $t }
             if (@('SUBMITTED', 'QUEUED', 'WRITING') -cnotcontains $st) { continue }
             if ((([long]$t.value) -band $bit) -ne 0) { return $true }
         }
+    }
+    if (($null -ne $acked) -and ((([long]$acked.value) -band $bit) -ne 0)) {
+        $ackSeq = Get-HeadPlcNumField $fields 'ack_seq'
+        if (($ackSeq -lt 0) -or ([long]$acked.seq -lt 0)) { return $true }
+        if (-not (Test-HeadPlcSeqReached ([long]$acked.seq) $ackSeq)) { return $true }
     }
     return $readOn
 }
@@ -1766,8 +1814,13 @@ function Test-HeadPlcCountValid($fields, [int]$axis, [bool]$unlessSuspect = $fal
 }
 
 # Whether a move ticket that is not yet DONE sits on an axis: SUBMITTED, QUEUED, WRITING or ACKED, the states the beliefs read.
-function Test-HeadPlcAxisPending($tickets, [int]$axis) {
+# Combined review fix (g1 item 4): with the newest status given in $fields, an ACKED move counts only while it is in flight (the axis BUSY, DONE_SEQ short of its SEQ, or
+# the status or the SEQ unknown), which is Test-HeadPlcInitPending's definition: a move that a stop aborted stays ACKED for good (the DONE rule needs ABORTED clear), and
+# DONE_SEQ advances after an abort, so counting it kept the gantry token and the nozzle work gate shut until another Z command cured it. Without a status ($fields $null)
+# every ACKED ticket counts, as before (fail closed). The gate opens only where the status shows the axis idle; the PLC's own refusals are unchanged.
+function Test-HeadPlcAxisPending($tickets, [int]$axis, $fields = $null) {
     if ($null -eq $tickets) { return $false }
+    if ($null -ne $fields) { return (Test-HeadPlcInitPending $tickets $fields $axis) }
     foreach ($key in @($tickets.Keys)) {
         $t = $tickets[$key]
         if ([string]$t.kind -cne 'move') { continue }
@@ -2143,6 +2196,16 @@ function Start-HeadPlcStopLeg([string]$hbPath) {
 # [Superseded in place by step S7b: the nudge port is set after READY, by Start-HeadLinkSidecar. After the Fire, this function also sends the
 # HL1 STOPPED line, on the main thread, whatever the outcome (Send-HeadLinkStopped). Pending decision 16 still governs the double write and
 # the nudge's place, which this step does not change.]
+# Combined review fix (r1 item 40): the HL1 socket's handle is made not inheritable, by the stop leg's own helper. Under a backend without the leg loaded, and anywhere
+# but Windows, it does nothing and returns $false. It sends nothing and opens nothing.
+function Set-HeadSocketNoInherit($sock) {
+    if ($null -eq $sock) { return $false }
+    $leg = $null
+    if ([string]$script:headPlcStopType -ne '') { $leg = ([string]$script:headPlcStopType) -as [type] }
+    if ($null -eq $leg) { return $false }
+    try { return [bool]$leg::NoInherit($sock) } catch { return $false }
+}
+
 function Invoke-HeadPlcStopFire([string]$src) {
     # Combined review fix (g1 item 1): a backend that the evidence latch refused still fires the leg it had open (see $script:headBackendPre).
     $hbStop = [string]$script:headBackend
@@ -2200,6 +2263,9 @@ function Update-HeadPlcStopVerdict {
     if ($verdict -ceq 'NOT SENT') { $st = 'NOT SENT' }
     $legs.head.st = $st
     $legs.head.why = [string]$last.Detail
+    # Combined review fix (r1 item 31): a write that was queued and then did not leave this PC is listed as not sent, as a NOT_SENT fire is at the stop, so that the
+    # evidence of the stop does not understate it. The tick writes the follow-up stop.legs row with the legs as they now stand.
+    if ($st -ceq 'NOT SENT') { $legs.head.unsent = @('STOP_REQ head PLC') }
     # Step S8b: an ACKNOWLEDGED verdict is answered once, with STOPACK (docs/HEAD-BACKEND.md section 2.3). The verdict is taken once, above.
     if ($st -ceq 'ACKNOWLEDGED') { try { [void](Send-HeadPlcStopAck $seq) } catch { } }
     $acked = 0
@@ -2557,8 +2623,12 @@ function Start-HeadLinkProcess([string]$root, $cfg) {
         return $bad
     }
     try {
-        $p.StandardInput.Write($token + "`n")
-        $p.StandardInput.Flush()
+        # Combined review fix (r1 item 41): the token goes out as raw ASCII bytes on the base stream. StandardInput.Write goes through the console's input encoding,
+        # and a UTF-8 code page (65001) puts a byte order mark in front of the first write, which the sidecar then reads as a token that is not 32 hex digits.
+        $tokenBytes = [System.Text.Encoding]::ASCII.GetBytes($token + "`n")
+        $inStream = $p.StandardInput.BaseStream
+        $inStream.Write($tokenBytes, 0, $tokenBytes.Length)
+        $inStream.Flush()
     } catch {
         Stop-HeadLinkProcessNow $p
         $bad.why = 'the token could not be written to the sidecar: ' + $_.Exception.Message
@@ -3401,16 +3471,17 @@ function Send-HeadPlcRel([long]$gepoch, [bool]$idle, [long]$attMs) {
 }
 
 # Whether a move that has not reached DONE sits on any Z axis (0 to 7): the server's pending-Z rule of section 5.1. Pure.
-function Test-HeadPlcAnyZPending($tickets) {
+# Combined review fix (g1 item 4): $fields is the newest fresh status, or $null (every ACKED move then counts, as before).
+function Test-HeadPlcAnyZPending($tickets, $fields = $null) {
     for ($a = 0; $a -le 7; $a++) {
-        if (Test-HeadPlcAxisPending $tickets $a) { return $true }
+        if (Test-HeadPlcAxisPending $tickets $a $fields) { return $true }
     }
     return $false
 }
 
 # Whether the R of a nozzle is BUSY (section 5.2, item 7): a move on its R axis (8 + nozzle - 1) that has not reached DONE. Pure.
-function Test-HeadPlcRBusy($tickets, [int]$nozzle) {
-    return (Test-HeadPlcAxisPending $tickets (8 + $nozzle - 1))
+function Test-HeadPlcRBusy($tickets, [int]$nozzle, $fields = $null) {
+    return (Test-HeadPlcAxisPending $tickets (8 + $nozzle - 1) $fields)
 }
 
 # The strict belief of a nozzle under plc (section 5.4): $true when it is believed DOWN, at or below the clear height. A parked nozzle is believed down

@@ -14,6 +14,9 @@
 #   (1) r1 item 1: a sidecar that dies or is lost while armed raises head_plc_link_lost at once (the REAL Invoke-HeadLinkPass and the REAL stop core).
 #   (2) g1 item 1: the evidence latch's own stop fires the PLC stop leg and revokes the gantry token (the REAL Invoke-HeadBackendLatch and the REAL Invoke-Stop).
 #   (3) g1 item 2: an assisted raise does not reuse the span of an older aborted move.
+#   (4) r1 items 4, 8 and 30: the arm sequence after ARM was sent.
+#   (5) r1 items 31, 40 and 41: the NOT SENT verdict, the HL1 socket's inheritance, the token hand-off.
+#   (6) g1 items 4 and 6: the pending-move gates with an aborted ticket, and the valve belief against a stale status.
 #
 # Run it as the other PowerShell tests run:
 #   pwsh -NoProfile -File scripts/test_head_plc_review.ps1
@@ -73,9 +76,10 @@ function Test-MutantW([string]$label, [string]$fnName, [string]$from, [string]$t
     foreach ($pr in $probes) {
         $script:mutTotal = $script:mutTotal + 1
         $origHeld = $false
-        try { $origHeld = [bool](& $pr.run) } catch { $origHeld = $false }
+        $origThrew = ''
+        try { $origHeld = [bool](& $pr.run) } catch { $origHeld = $false; $origThrew = ' (it threw: ' + ($_.Exception.Message -replace '\s+', ' ') + ')' }
         if (-not $origHeld) {
-            'FAIL  (mutant) ' + $label + ' / ' + $pr.name + ': the probe fails on the unchanged ' + $fnName
+            'FAIL  (mutant) ' + $label + ' / ' + $pr.name + ': the probe fails on the unchanged ' + $fnName + $origThrew
             $script:fails = $script:fails + 1
             continue
         }
@@ -113,6 +117,8 @@ function New-World([hashtable]$plcOpts = @{}) {
     $o = @{ armModel = $true; startState = 'ARMED' }
     foreach ($k in $plcOpts.Keys) { $o[$k] = $plcOpts[$k] }
     Install-HeadPlcSim $o
+    # The stop connection wrapper of section (4) must not carry a "down from the Nth call" over into a world of another section.
+    $script:legCalls = 0; $script:legDownFrom = $null; $script:legForceUp = $false
     $script:headBackendPre = ''
     $script:headPlcValvePolicy = 'hold'
     $script:HeadPlcCfgWdogMs = 500
@@ -161,6 +167,7 @@ function New-InitWorld([hashtable]$plcOpts = @{}, $marginMm = $null) {
     $o = @{ armModel = $true }
     foreach ($k in $plcOpts.Keys) { $o[$k] = $plcOpts[$k] }
     Install-HeadPlcSim $o
+    $script:legCalls = 0; $script:legDownFrom = $null; $script:legForceUp = $false
     $script:headBackendPre = ''
     $script:headPlcValvePolicy = 'hold'
     $script:HeadPlcCfgWdogMs = 500
@@ -488,6 +495,150 @@ $sNot = Get-HeadPlcArmStopSentence @{ outcome = 'NOT_SENT'; seq = -1; why = 'x' 
 $sNull = Get-HeadPlcArmStopSentence $null
 Check (($sSent -match 'was sent a stop') -and ($sCoal -match 'queued') -and ($sCoal -notmatch 'was sent a stop') -and ($sNot -match 'did NOT leave this PC') -and ($sNull -match 'did NOT leave this PC')) ('(4) the sentence of the three outcomes (and of a fire that gave no answer): "' + $sSent + '" / "' + $sCoal + '" / "' + $sNot + '"')
 
+# ============ (5) r1 items 31, 40 and 41: the NOT SENT verdict, the HL1 socket, the token ============
+# r1 item 31: a fire that was queued (COALESCED) and whose write then did not leave this PC is NOT SENT; the verdict update must list the write as not sent. The REAL C#
+# leg is used (the fake replaces only the PowerShell seams), against a port that nothing listens on, with no keeper: Fire gives NOT_SENT and publishes the verdict at once.
+function Get-NotSentVerdictLegs {
+    $saveType = $script:headPlcStopType
+    $saveLast = $script:lastStop
+    $saveBackend = $script:headBackend
+    $leg = $null
+    try {
+        if ($null -eq ($script:HeadPlcStopLegType -as [type])) { Add-Type -TypeDefinition ([string]$script:HeadPlcStopLegSource) -Language CSharp }
+        $leg = $script:HeadPlcStopLegType -as [type]
+        $leg::Reset()
+        $tmp = New-Object System.Net.Sockets.TcpListener -ArgumentList @([System.Net.IPAddress]::Loopback, 0)
+        $tmp.Start()
+        $deadPort = ([System.Net.IPEndPoint]$tmp.LocalEndpoint).Port
+        $tmp.Stop()
+        $leg::SetEndpoint('127.0.0.1', $deadPort)
+        $script:headPlcStopType = $script:HeadPlcStopLegType
+        $script:headBackend = 'plc-sim'
+        $out = [string]$leg::Fire('main')
+        $seq = [int]$leg::LatestSeq
+        # The record the stop wrote when the fire answered COALESCED: SENT NOT CONFIRMED, nothing listed as not sent.
+        $legs = @{ zmc = @{ st = 'ACKNOWLEDGED'; why = '' }; gantry = @{ st = 'SENT NOT CONFIRMED'; why = ''; unsent = @() }
+            head = @{ st = 'SENT NOT CONFIRMED'; why = 'queued'; unsent = @(); verdict_ms = $null; coalesced = $true }; acknowledged = 1; total = 3; backend = 'plc-sim' }
+        $script:lastStop = @{ cause = 'software_stop'; head_seq = $seq; legs = $legs }
+        $changed = Update-HeadPlcStopVerdict
+        return @{ fire = $out; changed = $changed }
+    } finally {
+        if ($null -ne $leg) { try { [void]$leg::Reset() } catch { } }
+        $script:headPlcStopType = $saveType
+        $script:lastStop = $saveLast
+        $script:headBackend = $saveBackend
+    }
+}
+$nsv = Get-NotSentVerdictLegs
+Check (([string]$nsv.fire -ceq 'NOT_SENT') -and ($null -ne $nsv.changed) -and ([string]$nsv.changed.head.st -ceq 'NOT SENT')) '(5) r1-31 premise: a fire that did not leave this PC gives the NOT SENT verdict to the head leg'
+Check (($null -ne $nsv.changed) -and (@($nsv.changed.head.unsent).Count -eq 1) -and ([string]@($nsv.changed.head.unsent)[0] -ceq 'STOP_REQ head PLC')) '(5) r1-31: ... and the head leg lists STOP_REQ head PLC as not sent'
+
+# The tick writes the follow-up row with the frame listed (the server's text).
+$tickText = [System.IO.File]::ReadAllText($webPath)
+Check ($tickText.Contains('$legsData.frames_not_sent = @($changedLegs.head.unsent)')) '(5) r1-31: the tick that applies the verdict lists the frame in the follow-up stop.legs row'
+
+# r1 item 40: the HL1 socket is made not inheritable (the helper is the stop leg's), and the helper is harmless where it can do nothing.
+$connText = Get-FunctionTextAny 'Connect-HeadLinkSocket'
+Check ($connText -match '\[void\]\(Set-HeadSocketNoInherit \$sock\)') '(5) r1-40: Connect-HeadLinkSocket makes the HL1 socket not inheritable'
+$sk40 = New-Object System.Net.Sockets.Socket -ArgumentList ([System.Net.Sockets.AddressFamily]::InterNetwork), ([System.Net.Sockets.SocketType]::Stream), ([System.Net.Sockets.ProtocolType]::Tcp)
+try {
+    $saveType40 = $script:headPlcStopType
+    $script:headPlcStopType = ''
+    Check ((-not (Set-HeadSocketNoInherit $null)) -and (-not (Set-HeadSocketNoInherit $sk40))) '(5) r1-40: with no socket, or no stop leg loaded, the helper does nothing and answers false'
+    $script:headPlcStopType = 'No.Such.Type'
+    Check (-not (Set-HeadSocketNoInherit $sk40)) '(5) r1-40: with a type that does not exist it answers false and does not throw'
+    $script:headPlcStopType = $saveType40
+} finally {
+    $sk40.Close()
+}
+
+# r1 item 41: the token goes to the sidecar as raw ASCII bytes. A stand-in sidecar (a Python file that prints READY and writes the first stdin line, in hex, to a file) is
+# started by the REAL Start-HeadLinkProcess; Get-HeadLinkArguments is replaced for the call, because its path is written with a backslash for Windows.
+function Find-ReviewPython {
+    foreach ($candidate in @('python3', 'python')) {
+        $cmd = Get-Command $candidate -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $cmd) { return [string]$cmd.Source }
+    }
+    return ''
+}
+function Invoke-TokenHandoff {
+    $py = Find-ReviewPython
+    if ($py -eq '') { return $null }
+    $dir = Join-Path $simDir ('tok-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    $stub = Join-Path $dir 'stub_sidecar.py'
+    $outFile = Join-Path $dir 'token.hex'
+    $code = "import sys`nsys.stdout.write('HL1 READY port=1 nudge=2\n')`nsys.stdout.flush()`ndata = sys.stdin.buffer.readline()`nopen(sys.argv[1], 'w').write(data.hex())`n"
+    [System.IO.File]::WriteAllText($stub, $code)
+    $saveArgs = ${function:Get-HeadLinkArguments}
+    $res = $null
+    try {
+        Set-Item -Path function:Get-HeadLinkArguments -Value ([scriptblock]::Create('param($root, $parentPid, $plcHost, $plcPort, $mode, $abortHoldMs) return (''-I "' + $stub + '" "' + $outFile + '"'')'))
+        $res = Start-HeadLinkProcess $dir @{ ok = $true; python = $py; host = '127.0.0.1'; port = 502; mode = 'plc-sim'; abort_hold_ms = 1000 }
+        $hex = ''
+        for ($i = 0; $i -lt 100; $i++) {
+            if (Test-Path -LiteralPath $outFile) { $hex = [System.IO.File]::ReadAllText($outFile); if ($hex.Length -ge 66) { break } }
+            [System.Threading.Thread]::Sleep(50)
+        }
+        $tokenHex = ''
+        if ($null -ne $res.token) { $tokenHex = (([System.Text.Encoding]::ASCII.GetBytes([string]$res.token + "`n") | ForEach-Object { $_.ToString('x2') }) -join '') }
+        return @{ ok = [bool]$res.ok; hex = $hex; want = $tokenHex; proc = $res.proc }
+    } finally {
+        Set-Item -Path function:Get-HeadLinkArguments -Value $saveArgs
+        if (($null -ne $res) -and ($null -ne $res.proc)) { try { $res.proc.Kill() } catch { } }
+    }
+}
+$th = Invoke-TokenHandoff
+if ($null -eq $th) { '  note  (5) r1-41: no python on the path, the hand-off case is not run' }
+else {
+    Check ($th.ok -and ($th.want.Length -eq 66) -and ($th.hex -ceq $th.want)) ('(5) r1-41: the sidecar reads exactly the 32 hex digits and a line feed from its stdin (' + $th.hex.Length + ' hex digits, no byte order mark)')
+}
+function Test-TokenWrittenAsBytes([string]$text) {
+    return ((-not $text.Contains('StandardInput.Write(')) -and $text.Contains('StandardInput.BaseStream') -and $text.Contains('[System.Text.Encoding]::ASCII.GetBytes($token'))
+}
+$startText = Get-FunctionTextAny 'Start-HeadLinkProcess'
+Check (Test-TokenWrittenAsBytes $startText) '(5) r1-41: the token is written as ASCII bytes to the base stream, not through the console input encoding (a pin: the byte order mark needs a UTF-8 console page, which this host does not have)'
+$oldTokenBlock = [regex]::Match($startText, '(?s)\$tokenBytes = .*?\$inStream\.Flush\(\)').Value
+Check (($oldTokenBlock.Length -gt 0) -and (-not (Test-TokenWrittenAsBytes ($startText.Replace($oldTokenBlock, '$p.StandardInput.Write($token + "`n")' + "`n" + '        $p.StandardInput.Flush()'))))) '(5) r1-41: (mutant) the old write through the console input encoding is caught by that pin'
+
+# ============ (6) g1 items 4 and 6: the pending-move gates and the valve belief ============
+# g1 item 4: a move that a stop aborted stays ACKED for good. With the newest fresh status the gantry-token gate, the R-busy test and the nozzle work gate must not count
+# it as pending once the axis shows idle; a move that is truly in flight still counts. The REAL gates (Test-GantryPendingZ, Get-NozzleWorkGate) run on the aborted world.
+New-AbortedWorld $null
+$hl6 = $script:headLink
+$ab = $null
+foreach ($k in @($hl6.tickets.Keys)) { $t = $hl6.tickets[$k]; if (([string]$t.kind -ceq 'move') -and ([string]$t.state -ceq 'ACKED') -and (@($t.axes) -contains 1)) { $ab = $t } }
+Check (($null -ne $ab) -and (Test-HeadPlcAxisPending $hl6.tickets 1)) '(6) g1-4 premise: the aborted move is an ACKED ticket, and counted pending when no status is given (as before)'
+$fresh6 = Get-HeadPlcFreshFields
+Check (($null -ne $fresh6) -and (-not (Test-HeadPlcAxisPending $hl6.tickets 1 $fresh6))) '(6) g1-4: with the fresh status (axis idle, DONE_SEQ past its SEQ) the aborted move no longer counts as pending'
+Check ((-not (Test-HeadPlcAnyZPending $hl6.tickets $fresh6)) -and (Test-HeadPlcAnyZPending $hl6.tickets)) '(6) g1-4: ... for any Z axis, and still pending without a status'
+Check (-not (Test-GantryPendingZ)) '(6) g1-4: the gantry-token gate (the real Test-GantryPendingZ) is not held shut by the aborted move'
+$gate6 = Get-NozzleWorkGate 2
+$gateCode = ''
+if ($null -ne $gate6) { $gateCode = [string]$gate6.code }
+Check ($gateCode -cne 'nozzle_moving') ('(6) g1-4: the nozzle work gate does not answer nozzle_moving for it (it answers: ' + $(if ($gateCode -ne '') { $gateCode } else { 'no problem' }) + ')')
+
+# ... and a move that is truly in flight still counts: busy bit set, SEQ not reached, no status, and a ticket that is only QUEUED.
+$fl = @{ busy = '2'; done_seq = [string]$ab.seq; done = '0'; aborted = '0' }
+Check (Test-HeadPlcAxisPending $hl6.tickets 1 $fl) '(6) g1-4 guard: the axis BUSY keeps an ACKED move pending'
+$fl2 = @{ busy = '0'; done_seq = [string]([long]$ab.seq - 1); done = '0'; aborted = '0' }
+Check (Test-HeadPlcAxisPending $hl6.tickets 1 $fl2) '(6) g1-4 guard: DONE_SEQ short of the SEQ keeps an ACKED move pending'
+Check (Test-HeadPlcAxisPending $hl6.tickets 1 @{ busy = '0' }) '(6) g1-4 guard: a status without DONE_SEQ keeps an ACKED move pending (fail closed)'
+$qTickets = @{ '9' = @{ kind = 'move'; state = 'QUEUED'; axes = @(1); seq = [long]-1 } }
+Check (Test-HeadPlcAxisPending $qTickets 1 $fresh6) '(6) g1-4 guard: a QUEUED move is pending whatever the status says'
+
+# g1 item 6: an ACKED ON valve ticket is believed ON until a status that consumed its SEQ arrives.
+$vt = @{ '5' = @{ kind = 'valve'; state = 'ACKED'; mask = [long]1; value = [long]1; seq = [long]40; axes = @() } }
+Check ([bool](Get-HeadPlcBelievedValveOn $vt 1 @{ valve_state = '0'; ack_seq = '39' })) '(6) g1-6: an ACKED ON ticket and a status from before the ACK (ack_seq 39 of 40, bit clear) is believed ON'
+Check (-not [bool](Get-HeadPlcBelievedValveOn $vt 1 @{ valve_state = '0'; ack_seq = '40' })) '(6) g1-6: ... and once a status has consumed the SEQ and shows the bit clear it is believed OFF'
+Check ([bool](Get-HeadPlcBelievedValveOn $vt 1 @{ valve_state = '1'; ack_seq = '39' })) '(6) g1-6: a stale status that shows the bit set is ON, as before'
+Check ([bool](Get-HeadPlcBelievedValveOn $vt 1 @{ valve_state = '0' })) '(6) g1-6: a status without ack_seq cannot show that the ACK was consumed, so it is ON (fail closed)'
+$vt0 = @{ '5' = @{ kind = 'valve'; state = 'ACKED'; mask = [long]1; value = [long]0; seq = [long]40; axes = @() } }
+Check ([bool](Get-HeadPlcBelievedValveOn $vt0 1 @{ valve_state = '1'; ack_seq = '39' }) -and (-not [bool](Get-HeadPlcBelievedValveOn $vt0 1 @{ valve_state = '0'; ack_seq = '39' }))) '(6) g1-6 guard: the OFF direction is as it was (an ACKED OFF reads the readback)'
+$vtOld = @{ '5' = @{ kind = 'valve'; state = 'ACKED'; mask = [long]1; value = [long]1; seq = [long]40; axes = @() }; '8' = @{ kind = 'valve'; state = 'ACKED'; mask = [long]1; value = [long]0; seq = [long]41; axes = @() } }
+Check (-not [bool](Get-HeadPlcBelievedValveOn $vtOld 1 @{ valve_state = '0'; ack_seq = '30' })) '(6) g1-6 guard: only the newest ACKED ticket of the nozzle is read (an older ON under a newer OFF does not come back)'
+Check (-not [bool](Get-HeadPlcBelievedValveOn $vt 2 @{ valve_state = '0'; ack_seq = '39' })) '(6) g1-6 guard: another nozzle is not affected'
+
 # ============ (M) mutants ============
 Test-MutantW 'link-pass-enters-no-safe-state' 'Invoke-HeadLinkPass' "Enter-HeadPlcSafeState 'head_plc_link_lost'" '$null = 0' @(
     @{ name = 'a-dead-sidecar-fires-the-stop-leg'; run = { $c = Invoke-LinkDeadCase 'exited'; (($c.after.fires - $c.before.fires) -eq 1) -and ($c.after.cause -ceq 'head_plc_link_lost') } },
@@ -532,6 +683,32 @@ Test-MutantW 'no-leg-check-after-armed' 'Invoke-HeadPlcArm' '$legAfterArm = [boo
 )
 
 # The temporary directory of the model world and the end of the run.
+Test-MutantW 'verdict-lists-nothing-unsent' 'Update-HeadPlcStopVerdict' "if (`$st -ceq 'NOT SENT') { `$legs.head.unsent = @('STOP_REQ head PLC') }" '$null = 0' @(
+    @{ name = 'a-queued-write-that-did-not-leave-is-listed'; run = { $v = Get-NotSentVerdictLegs; ($null -ne $v.changed) -and (@($v.changed.head.unsent).Count -eq 1) } }
+)
+Test-MutantW 'hl1-socket-stays-inheritable' 'Connect-HeadLinkSocket' '[void](Set-HeadSocketNoInherit $sock)' '$null = 0' @(
+    @{ name = 'the-hl1-socket-is-made-not-inheritable'; run = {
+        $script:niCalls = 0
+        function Set-HeadSocketNoInherit($s) { $script:niCalls = $script:niCalls + 1; return $true }
+        $l = New-Object System.Net.Sockets.TcpListener -ArgumentList @([System.Net.IPAddress]::Loopback, 0)
+        $l.Start()
+        $sk = $null
+        try { $sk = Connect-HeadLinkSocket ([int]([System.Net.IPEndPoint]$l.LocalEndpoint).Port) 1000 } finally { if ($null -ne $sk) { $sk.Close() }; $l.Stop() }
+        ($script:niCalls -eq 1)
+    } }
+)
+Test-MutantW 'pending-ignores-the-status' 'Test-HeadPlcAxisPending' 'if ($null -ne $fields) { return (Test-HeadPlcInitPending $tickets $fields $axis) }' '$null = 0' @(
+    @{ name = 'an-aborted-acked-move-does-not-hold-an-idle-axis'; run = { New-AbortedWorld $null; $f = Get-HeadPlcFreshFields; ($null -ne $f) -and (-not (Test-HeadPlcAxisPending $script:headLink.tickets 1 $f)) } }
+)
+Test-MutantW 'token-gate-passes-no-status' 'Test-GantryPendingZ' 'Test-HeadPlcAnyZPending $tickets $pendFields' 'Test-HeadPlcAnyZPending $tickets' @(
+    @{ name = 'the-token-gate-is-open-for-an-aborted-move'; run = { New-AbortedWorld $null; (-not (Test-GantryPendingZ)) } }
+)
+Test-MutantW 'work-gate-passes-no-status' 'Get-NozzleWorkGate' 'Test-HeadPlcAxisPending $plcTickets ($n - 1) $plcFresh' 'Test-HeadPlcAxisPending $plcTickets ($n - 1)' @(
+    @{ name = 'the-work-gate-is-open-for-an-aborted-move'; run = { New-AbortedWorld $null; $g = Get-NozzleWorkGate 2; ($null -eq $g) -or ([string]$g.code -cne 'nozzle_moving') } }
+)
+Test-MutantW 'acked-on-valve-overruled-by-a-stale-status' 'Get-HeadPlcBelievedValveOn' 'if (-not (Test-HeadPlcSeqReached ([long]$acked.seq) $ackSeq)) { return $true }' '$null = 0' @(
+    @{ name = 'an-acked-on-valve-is-on-until-its-seq-is-consumed'; run = { $vt = @{ '5' = @{ kind = 'valve'; state = 'ACKED'; mask = [long]1; value = [long]1; seq = [long]40; axes = @() } }; [bool](Get-HeadPlcBelievedValveOn $vt 1 @{ valve_state = '0'; ack_seq = '39' }) } }
+)
 try { Remove-HeadPlcSim } catch { }
 try { Remove-Item -LiteralPath $simDir -Recurse -Force -ErrorAction Stop } catch { }
 $script:headBackend = ''

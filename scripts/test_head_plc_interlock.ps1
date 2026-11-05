@@ -15,7 +15,11 @@
 #       no token, lets a non-motion command through, and lets a MOVE through while the token is held; the route's request (a pending Z, a GRANT,
 #       a DENY, no answer, a STOP, vendor); the release after an arrival; the Z-down gate's eight facts in order; the strict belief (unknown,
 #       pending, parked, no status); the pending valve; the executor's wait for G.
-#   This file does not break the code: test_head_plc_mutation.ps1 does that, and expects each break to fail one of the checks above.
+#   (C) by value, the stop's revoke (report item r1-18): the server's own Invoke-Stop, Revoke-GantryTokenOnStop and Read-GantryTokAnswer are run with the
+#       rest of the stop stubbed, under plc-sim, plc-bench, vendor-udp and the refused latch, and the token's held, stops, lastDenyWhy and orphan are read;
+#       a GRANT for a TOK sent before the stop is an orphan and a GRANT with no stop between is held; twelve mutants of those three functions are each refused.
+#       Item g1-43 adds to (B) one case per alternative of the backstop pattern, and mutants of the pattern itself.
+#   Apart from the mutants of (B) and (C), this file does not break the code: test_head_plc_mutation.ps1 does that, and expects each break to fail one of the checks above.
 #
 # What it does NOT prove: that the sidecar's grant and REL are right (head-plc/host/test_head_arb_model.py and test_head_link_service.py), that the
 # order holds on a live machine, or the Persian texts of the new codes (step S13). A green run says that the server refuses what it should refuse,
@@ -55,6 +59,34 @@ function Get-FnAstOne([string]$name) {
     return $hits[0]
 }
 function Get-FnText([string]$name) { return (Get-FnAstOne $name).Extent.Text }
+
+# Whether the function (a FunctionDefinitionAst) calls Revoke-GantryTokenOnStop where a stop always reaches it. '' when it does, else the reason it does not. Pure: it
+# reads a parse tree. The one condition allowed above the call is the function-exists guard the server writes, with no else; the call must sit in the guarded body.
+$script:revokeGuardText = '$null -ne ${function:Revoke-GantryTokenOnStop}'
+function Test-RevokeCallReached($fnAst) {
+    $calls = @($fnAst.FindAll({ param($a) ($a -is [System.Management.Automation.Language.CommandAst]) -and ([string]$a.GetCommandName() -ceq 'Revoke-GantryTokenOnStop') }, $true))
+    if ($calls.Count -ne 1) { return ('the function calls Revoke-GantryTokenOnStop ' + $calls.Count + ' times, not once') }
+    $call = $calls[0]
+    $child = $call
+    $p = $call.Parent
+    while (($null -ne $p) -and (-not [object]::ReferenceEquals($p, $fnAst))) {
+        if ($p -is [System.Management.Automation.Language.IfStatementAst]) {
+            $guardOk = ($p.Clauses.Count -eq 1) -and ($null -eq $p.ElseClause) -and ($p.Clauses[0].Item1.Extent.Text -ceq $script:revokeGuardText) -and [object]::ReferenceEquals($p.Clauses[0].Item2, $child)
+            if (-not $guardOk) { return ('the call sits under a condition other than the function-exists guard: ' + $p.Clauses[0].Item1.Extent.Text) }
+        }
+        elseif ($p -is [System.Management.Automation.Language.CatchClauseAst]) { return 'the call sits in a catch clause' }
+        elseif ($p -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { return 'the call sits in a script block that is not run here' }
+        elseif (($p -is [System.Management.Automation.Language.WhileStatementAst]) -or ($p -is [System.Management.Automation.Language.DoWhileStatementAst]) -or ($p -is [System.Management.Automation.Language.DoUntilStatementAst]) -or ($p -is [System.Management.Automation.Language.ForStatementAst]) -or ($p -is [System.Management.Automation.Language.ForEachStatementAst]) -or ($p -is [System.Management.Automation.Language.SwitchStatementAst])) { return 'the call sits in a loop or a switch' }
+        elseif (($p -is [System.Management.Automation.Language.TryStatementAst]) -and (-not [object]::ReferenceEquals($p.Body, $child))) { return 'the call sits in a finally clause' }
+        $child = $p
+        $p = $p.Parent
+    }
+    if ($null -eq $p) { return 'the call is not inside the function' }
+    $fire = @($fnAst.FindAll({ param($a) ($a -is [System.Management.Automation.Language.CommandAst]) -and ([string]$a.GetCommandName() -ceq 'Invoke-StopHeadPlcFire') }, $true))
+    if ($fire.Count -lt 1) { return 'the function does not fire the stop leg' }
+    if ($call.Extent.StartOffset -gt $fire[0].Extent.StartOffset) { return 'the call comes after the stop leg fires' }
+    return ''
+}
 
 # ============ (A) static: the backstop, the sites, the routes, the executor ============
 try {
@@ -138,6 +170,11 @@ try {
     # Invoke-Stop revokes G and asks for nothing.
     $stopText = Get-FnText 'Invoke-Stop'
     Check ($stopText.Contains('Revoke-GantryTokenOnStop') -and (-not $stopText.Contains('Request-GantryToken'))) '(A) Invoke-Stop revokes the token and makes no token request'
+    # Combined review fix (report item r1-18, docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: tests"): a substring is not a call. The call must be a command in
+    # the parse tree of Invoke-Stop, reached unconditionally (the only condition allowed is the function-exists guard, and the call is in the guarded body, not in a catch, a
+    # script block that is never run, or a loop), and it must come before the stop leg fires. The by-value cases in (C) run the revoke and Invoke-Stop themselves.
+    $stopCallOk = Test-RevokeCallReached (Get-FnAstOne 'Invoke-Stop')
+    Check ($stopCallOk -ceq '') ('(A) Invoke-Stop calls Revoke-GantryTokenOnStop unconditionally, before the stop leg fires' + $(if ($stopCallOk -cne '') { ' [' + $stopCallOk + ']' } else { '' }))
 
     # The executor and the run's refusal mapping (cycle.ps1).
     $opText = Get-FnText 'Invoke-RunOp'
@@ -231,11 +268,41 @@ try {
     $patCases = @(
         @('MOVE(100)', $true), @('MOVE(-5)', $true), @('move(5)', $true), @('MOVE_ABS(3)', $true), @('VMOVE(1,2)', $true),
         @('FORWARD(1)', $true), @('MOVELINK(1)', $true), @('CONNPATH(1)', $true), @('CONNECT(2, 1)', $false), @('DATUM_IN=-1', $false),
-        @('?IDLE(0)', $false), @('BASE(0)', $false), @('?DPOS(0)', $false), @('SPEED=100', $false), @('MOVE', $false)
+        @('?IDLE(0)', $false), @('BASE(0)', $false), @('?DPOS(0)', $false), @('SPEED=100', $false), @('MOVE', $false),
+        # Combined review fix (report item g1-43): one positive case for each of the other alternatives of the pattern (REVERSE, DATUM, CAMBOX, CAM, MOVESLINK, MHELICAL,
+        # MSPHERICAL, ADDAX), a space before the parenthesis, and negatives that pin the word boundary and the open-parenthesis anchor.
+        @('REVERSE(1)', $true), @('DATUM(0)', $true), @('CAMBOX(1)', $true), @('CAM(1)', $true), @('MOVESLINK(1)', $true), @('MHELICAL(1)', $true),
+        @('MSPHERICAL(1)', $true), @('ADDAX(1)', $true), @('datum (0)', $true), @('CAM  (1)', $true),
+        @('CAMERA(1)', $false), @('REMOVE(1)', $false), @('XDATUM(0)', $false), @('REVERSED(1)', $false), @('ADDAXIS(1)', $false), @('CAM = 1', $false)
     )
     foreach ($pc in $patCases) {
         $got = [bool](Test-ZmcMotionVerb ([string]$pc[0]))
         Check ($got -eq [bool]$pc[1]) ("(B) backstop pattern: '" + [string]$pc[0] + "' matches " + [string]$pc[1])
+    }
+    # The cases above must pin the pattern: each alternative removed in turn, and each anchor removed, makes at least one case fail. MOVELINK and MOVESLINK are also matched by
+    # MOVE\w*, so removing either one alone changes nothing the pattern accepts (an equivalent mutant), and the other eleven must each be pinned by a case.
+    $altMatch = [regex]::Match($motionPat, '^\(\?i\)\\b\((?<alts>.*)\)\\s\*\\\($')
+    Check ($altMatch.Success) '(B) backstop pattern mutants: the pattern has the shape (?i)\b(alternatives)\s*\('
+    if ($altMatch.Success) {
+        $alts = @($altMatch.Groups['alts'].Value.Split('|'))
+        Check ($alts.Count -eq 13) ('(B) backstop pattern mutants: the pattern names 13 alternatives (found ' + $alts.Count + ')')
+        $badCases = { param([string]$pat) $n = 0; foreach ($pc2 in $patCases) { if ([regex]::IsMatch([string]$pc2[0], $pat) -ne [bool]$pc2[1]) { $n = $n + 1 } }; return $n }
+        Check ((& $badCases $motionPat) -eq 0) '(B) backstop pattern mutants: the unmutated pattern fails no case'
+        foreach ($alt in $alts) {
+            $others = @($alts | Where-Object { $_ -cne $alt })
+            $mut = '(?i)\b(' + ($others -join '|') + ')\s*\('
+            $nBad = [int](& $badCases $mut)
+            if (($alt -ceq 'MOVELINK') -or ($alt -ceq 'MOVESLINK')) {
+                Check ($nBad -eq 0) ('(B) backstop pattern mutants: removing ' + $alt + ' alone changes nothing (MOVE\w* matches it too), so it is an equivalent mutant')
+            }
+            else {
+                Check ($nBad -ge 1) ('(B) backstop pattern mutants: removing the alternative ' + $alt + ' fails ' + $nBad + ' case(s)')
+            }
+        }
+        Check ((& $badCases ($motionPat.Replace('\b(', '('))) -ge 1) '(B) backstop pattern mutants: removing the word boundary fails a case'
+        Check ((& $badCases ($motionPat.Replace('\s*\(', ''))) -ge 1) '(B) backstop pattern mutants: removing the open-parenthesis anchor fails a case'
+        Check ((& $badCases ($motionPat.Replace('\s*\(', '\('))) -ge 1) '(B) backstop pattern mutants: requiring the parenthesis with no space before it fails a case'
+        Check ((& $badCases ($motionPat.Replace('(?i)', ''))) -ge 1) '(B) backstop pattern mutants: making the pattern case sensitive fails a case'
     }
 
     # Zmc-Exec under plc-sim with nothing held: a bare MOVE is not sent, and says so.
@@ -472,6 +539,166 @@ try {
 }
 catch {
     'FAIL  (B) the by-value checks threw: ' + $_.Exception.Message + ' at ' + [string]$_.InvocationInfo.ScriptLineNumber
+    $fails = $fails + 1
+}
+
+# ============ (C) by value: the stop's revoke of the gantry token, run for real (report item r1-18) ============
+# Combined review fix (docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: tests"). A substring in the text of Invoke-Stop is not a call, and no other test ran the revoke
+# and read the token's state afterwards. Here the server's own Invoke-Stop, Revoke-GantryTokenOnStop and Read-GantryTokAnswer are run in a child scope, with every other function
+# Invoke-Stop calls replaced by a recorder (so nothing is sent and nothing is written), and the token's state is read. The probe returns the names of the checks that failed, so
+# the same probe runs on the server's text (it must fail nothing) and on mutants of that text (each must fail something). Nothing is sent: the sidecar's line is the recorder above.
+function Invoke-RevokeProbe([string]$stopFnText, [string]$revokeFnText, [string]$readFnText) {
+    $failed = New-Object System.Collections.ArrayList
+    $oldOut = [Console]::Out
+    [Console]::SetOut([System.IO.TextWriter]::Null)
+    try {
+        & {
+            function New-StopRecord { return @{ frames = @(); cancelled = @(); relink_skipped = $false } }
+            function Set-StopHalts { }
+            function Invoke-StopHeadPlcFire { }
+            function Send-StopRapid { }
+            function Send-StopBoardFrames { }
+            function Disable-Drives { }
+            function New-StopLegs { return $null }
+            function Get-StopLegsSummary { return '' }
+            function Update-RunBlock { }
+            function Apply-HeadPlcTicketRows { }
+            function Copy-JournalData { return $null }
+            function Write-Journal { }
+            . ([scriptblock]::Create($stopFnText))
+            . ([scriptblock]::Create($revokeFnText))
+            . ([scriptblock]::Create($readFnText))
+            $machineState = @{ armed = $true; armed_by = 'probe'; gantry_enabled = $true; datum_set = $true; last = '' }
+            $pc = { param([bool]$ok, [string]$what) if (-not $ok) { [void]$failed.Add($what) } }
+            $stopIt = { try { Invoke-Stop 'probe' 'other' '' } catch { [void]$failed.Add('Invoke-Stop threw: ' + $_.Exception.Message) } }
+
+            foreach ($mode in @('plc-sim', 'plc-bench')) {
+                Set-TestTokState
+                $script:headBackend = $mode
+                $script:gantryToken.held = $true
+                $script:gantryToken.gepoch = [long]7
+                & $stopIt
+                & $pc (-not [bool]$script:gantryToken.held) ($mode + ': a stop clears held')
+                & $pc ([long]$script:gantryToken.stops -eq 1) ($mode + ': a stop counts once in stops')
+                & $pc ([string]$script:gantryToken.lastDenyWhy -ceq 'a stop was carried out') ($mode + ': a stop sets lastDenyWhy')
+                & $pc (@($script:sentLines).Count -eq 0) ($mode + ': the revoke sends no frame')
+                & $stopIt
+                & $pc ([long]$script:gantryToken.stops -eq 2) ($mode + ': a second stop counts again')
+            }
+
+            # The vendor path is unchanged by a stop: the token state is not touched.
+            Set-TestTokState
+            $script:headBackend = 'vendor-udp'
+            $script:gantryToken.held = $true
+            & $stopIt
+            & $pc ([bool]$script:gantryToken.held) 'vendor-udp: a stop leaves held alone'
+            & $pc (([long]$script:gantryToken.stops -eq 0) -and ([string]$script:gantryToken.lastDenyWhy -ceq '')) 'vendor-udp: a stop leaves stops and lastDenyWhy alone'
+
+            # A backend the evidence latch refused revokes the token its stop belongs to, as the PLC mode it replaced.
+            Set-TestTokState
+            $script:headBackend = 'refused'
+            $script:headBackendPre = 'plc-sim'
+            $script:gantryToken.held = $true
+            & $stopIt
+            & $pc ((-not [bool]$script:gantryToken.held) -and ([long]$script:gantryToken.stops -eq 1)) 'refused (was plc-sim): a stop revokes the token'
+            Set-TestTokState
+            $script:headBackend = 'refused'
+            $script:headBackendPre = 'vendor-udp'
+            $script:gantryToken.held = $true
+            & $stopIt
+            & $pc (([bool]$script:gantryToken.held) -and ([long]$script:gantryToken.stops -eq 0)) 'refused (was vendor-udp): a stop leaves the token alone'
+            $script:headBackendPre = $null
+
+            # A GRANT for a TOK sent before a stop is an orphan: not held, released later. The same GRANT with no stop is held (the control).
+            Set-TestTokState
+            $script:headBackend = 'plc-sim'
+            $script:headLink.sock = 'stub'
+            $script:tokVerb = ''
+            $sent = Send-GantryTokRequest
+            & $pc (($sent -ceq 'sent') -and ([long]$script:gantryToken.tokId -gt 0)) 'orphan control: a TOK is out'
+            $tokKey = [string][long]$script:gantryToken.tokId
+            $script:headLink.tokenAnswers[$tokKey] = @{ verb = 'GRANT'; fields = @{ gepoch = '9'; why = ''; ax = '-1' } }
+            $vCtl = Read-GantryTokAnswer
+            & $pc (($vCtl -ceq 'GRANT') -and [bool]$script:gantryToken.held -and ([long]$script:gantryToken.gepoch -eq 9)) 'orphan control: with no stop between, the GRANT is held'
+            Set-TestTokState
+            $script:tokVerb = ''
+            $sent2 = Send-GantryTokRequest
+            $tokKey2 = [string][long]$script:gantryToken.tokId
+            & $stopIt
+            $script:headLink.tokenAnswers[$tokKey2] = @{ verb = 'GRANT'; fields = @{ gepoch = '9'; why = ''; ax = '-1' } }
+            $vOrph = Read-GantryTokAnswer
+            & $pc ($vOrph -ceq 'DENY') 'orphan: a GRANT for a TOK sent before the stop is not granted here'
+            & $pc (-not [bool]$script:gantryToken.held) 'orphan: it is not held'
+            & $pc ([long]$script:gantryToken.orphan -eq 9) 'orphan: its epoch is recorded for the release'
+            & $pc ([string]$script:gantryToken.lastDenyWhy -like '*a stop was carried out after the request*') 'orphan: lastDenyWhy says why'
+
+            # A GRANT that arrives when no TOK is out (the state was reset, the link was lost) is an orphan too, and is not held.
+            Set-TestTokState
+            $script:tokVerb = ''
+            $script:headLink.tokenAnswers['4'] = @{ verb = 'GRANT'; fields = @{ gepoch = '11'; why = ''; ax = '-1' } }
+            $vLate = Read-GantryTokAnswer
+            & $pc (($vLate -ceq '') -and (-not [bool]$script:gantryToken.held) -and ([long]$script:gantryToken.orphan -eq 11)) 'late grant: a GRANT with no TOK out is an orphan and is not held'
+        }
+    }
+    finally { [Console]::SetOut($oldOut) }
+    return @($failed)
+}
+
+function Edit-Mutant([string]$text, [string]$from, [string]$to) {
+    if ($text.IndexOf($from) -lt 0) { throw ('the mutant does not apply, the text is not there: ' + $from) }
+    return $text.Replace($from, $to)
+}
+
+try {
+    $stopTxt = Get-FnText 'Invoke-Stop'
+    $revTxt = Get-FnText 'Revoke-GantryTokenOnStop'
+    $readTxt = Get-FnText 'Read-GantryTokAnswer'
+    $base = @(Invoke-RevokeProbe $stopTxt $revTxt $readTxt)
+    Check ($base.Count -eq 0) ('(C) the server''s Invoke-Stop, Revoke-GantryTokenOnStop and Read-GantryTokAnswer pass every revoke case' + $(if ($base.Count -gt 0) { ' [failed: ' + ($base -join '; ') + ']' } else { '' }))
+
+    $callLine = 'if ($null -ne ${function:Revoke-GantryTokenOnStop}) { try { Revoke-GantryTokenOnStop } catch { } }'
+    $stopParse = {
+        param([string]$t)
+        $tk2 = $null
+        $er2 = $null
+        $a2 = [System.Management.Automation.Language.Parser]::ParseInput($t, [ref]$tk2, [ref]$er2)
+        return @($a2.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))[0]
+    }
+    $mutants = @(
+        @{ name = 'the call in Invoke-Stop made dead (if ($false))'; stop = (Edit-Mutant $stopTxt $callLine 'if ($false) { try { Revoke-GantryTokenOnStop } catch { } }'); static = $true },
+        @{ name = 'the call in Invoke-Stop removed'; stop = (Edit-Mutant $stopTxt $callLine ''); static = $true },
+        @{ name = 'the call in Invoke-Stop moved into the catch clause'; stop = (Edit-Mutant $stopTxt $callLine 'try { } catch { Revoke-GantryTokenOnStop }'); static = $true },
+        @{ name = 'the call in Invoke-Stop moved after the stop leg fires'; stop = (Edit-Mutant (Edit-Mutant $stopTxt $callLine '') "Invoke-StopHeadPlcFire `$rec 'main'" ("Invoke-StopHeadPlcFire `$rec 'main'`n    " + $callLine)); static = $true; staticOnly = $true },
+        @{ name = 'held = $false removed from the revoke'; rev = (Edit-Mutant $revTxt '$gt.held = $false' ''); static = $false },
+        @{ name = 'stops++ removed from the revoke'; rev = (Edit-Mutant $revTxt '$gt.stops = [long]$gt.stops + 1' ''); static = $false },
+        @{ name = 'lastDenyWhy not set by the revoke'; rev = (Edit-Mutant $revTxt "`$gt.lastDenyWhy = 'a stop was carried out'" ''); static = $false },
+        @{ name = 'the revoke applied under every backend'; rev = (Edit-Mutant $revTxt "if ((`$hbRev -cne 'plc-sim') -and (`$hbRev -cne 'plc-bench')) { return }" ''); static = $false },
+        @{ name = 'plc-bench dropped from the revoke'; rev = (Edit-Mutant $revTxt "(`$hbRev -cne 'plc-bench')" '$true'); static = $false },
+        @{ name = 'the refused backend no longer read as the mode it replaced'; rev = (Edit-Mutant $revTxt "if (`$hbRev -ceq 'refused') { `$hbRev = [string]`$script:headBackendPre }" ''); static = $false },
+        @{ name = 'the orphan comparison removed from Read-GantryTokAnswer'; read = (Edit-Mutant $readTxt 'if ([long]$gt.tokSentStops -ne [long]$gt.stops) {' 'if ($false) {'); static = $false },
+        @{ name = 'the late-grant orphan not recorded'; read = (Edit-Mutant $readTxt '$gt.orphan = [long]$ugs; ' ''); static = $false }
+    )
+    foreach ($m in $mutants) {
+        $st = $stopTxt
+        $rv = $revTxt
+        $rd = $readTxt
+        if ($m.ContainsKey('stop')) { $st = [string]$m.stop }
+        if ($m.ContainsKey('rev')) { $rv = [string]$m.rev }
+        if ($m.ContainsKey('read')) { $rd = [string]$m.read }
+        $mf = @(Invoke-RevokeProbe $st $rv $rd)
+        # The order of the call against the stop leg is visible to the parse tree only: with the stop leg stubbed, the run reads the same either way.
+        if ($m.ContainsKey('staticOnly')) { Check ($mf.Count -eq 0) ('(C) mutant: ' + [string]$m.name + ' changes nothing a run can see, so only the static check can refuse it') }
+        else { Check ($mf.Count -ge 1) ('(C) mutant: ' + [string]$m.name + ' fails ' + $mf.Count + ' revoke case(s)') }
+        if ([bool]$m.static) {
+            $why = Test-RevokeCallReached (& $stopParse $st)
+            Check ($why -cne '') ('(C) mutant: ' + [string]$m.name + ' is also refused by the static check (' + $why + ')')
+        }
+    }
+    # The unmutated text passes the static check the same function makes.
+    Check ((Test-RevokeCallReached (& $stopParse $stopTxt)) -ceq '') '(C) the static check passes the server''s own Invoke-Stop when parsed from its text'
+}
+catch {
+    'FAIL  (C) the revoke checks threw: ' + $_.Exception.Message + ' at ' + [string]$_.InvocationInfo.ScriptLineNumber
     $fails = $fails + 1
 }
 

@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """gen_stop_leg_vectors.py: writes head-plc/host/stop_leg_vectors.txt, the parity vectors of the head PLC stop leg (step S5).
 
-WHAT IT RECORDS. The verdict rule of plc_link._stop_readback, run over fixed readback scripts on a fake clock and a scripted
+WHAT IT RECORDS. (1) The three request frames the stop leg sends, as plc_link's own Modbus TCP transport builds them (combined
+review fix, report item r1-74): the write of STOP_REQ, the read of the STATUS group and the read of STOP_REQ, each twelve bytes,
+unit 1, D-to-register offset 0 (the transport's defaults). They are header comment lines, "# frame_<name>: <24 hex digits>", and
+the C# test compares every byte but the two transaction-id bytes with the frames the C# builds and writes to a socket. (2) The
+verdict rule of plc_link._stop_readback, run over fixed readback scripts on a fake clock and a scripted
 transport. A vector is one readback: the number of writes acknowledged, the STOP_REQ_COUNT the door last saw (or none), the
 polls the readback actually took, the verdict the rule gives (ACK or NC) and the count it leaves (or none). The C# class
 HeadPlcStopLeg.Verdict replays these lines in scripts/test_head_plc_stop_leg.ps1. The file's header carries the SHA-256 of
@@ -163,6 +167,54 @@ def base_text(base):
     return "none" if base is None else str(base)
 
 
+class RecordingChannel:
+    """A channel that keeps the frame the transport sends and answers nothing: recv_exact times out, which the transport maps
+    to its own timeout error. It opens no socket."""
+
+    def __init__(self, sink):
+        self.sink = sink
+
+    def connect(self, timeout):
+        pass
+
+    def close(self):
+        pass
+
+    def send(self, data):
+        self.sink.append(bytes(data))
+
+    def now(self):
+        return 0.0
+
+    def recv_exact(self, n, deadline):
+        raise TimeoutError("recording channel: nothing answers")
+
+
+def transport_frames():
+    """The request frames ModbusTcpTransport builds (unit and offset are its defaults) for the stop leg's three requests, in
+    the order [(name, hex)]. The transaction ids are the transport's own counter: 1, 2, 3."""
+    C = contract()
+    sink = []
+    tr = L.ModbusTcpTransport("127.0.0.1", 502, channel_factory=lambda: RecordingChannel(sink))
+    a0, n = C.groups["STATUS"]
+    calls = [
+        ("stop_write", lambda: tr.write_single(C.A.STOP_REQ, 1)),
+        ("status_read", lambda: tr.read_words(a0, n)),
+        ("stop_req_read", lambda: tr.read_words(C.A.STOP_REQ, 1)),
+    ]
+    out = []
+    for name, call in calls:
+        before = len(sink)
+        try:
+            call()
+        except L.TransportError:
+            pass
+        if len(sink) != before + 1 or len(sink[-1]) != 12:
+            raise AssertionError("%s: the transport did not send exactly one twelve-byte frame" % name)
+        out.append((name, sink[-1].hex()))
+    return out, tr.unit, tr.offset
+
+
 def link_timing():
     link = make_link(FakeClock(), ScriptedTransport([], contract()))
     return link.stop_confirm_window_s, link.stop_confirm_gap_s, link.C.ST["STOP_LATCHED"]
@@ -195,6 +247,7 @@ def source_pin():
 def render():
     window_s, gap_s, latched_bit = link_timing()
     vectors = [run_vector(*v) for v in VECTORS]
+    frames, frame_unit, frame_offset = transport_frames()
     lines = [
         "# stop_leg_vectors.txt: parity vectors of the head PLC stop leg (docs/HEAD-BACKEND.md section 6.3; step S5).",
         "# They record plc_link._stop_readback over scripted polls. HeadPlcStopLeg.Verdict replays them in",
@@ -204,6 +257,9 @@ def render():
         "# stop_latched_bit: %d" % latched_bit,
         "# window_ms: %d" % int(round(window_s * 1000)),
         "# gap_ms: %d" % int(round(gap_s * 1000)),
+        "# frames: the twelve-byte requests plc_link's ModbusTcpTransport builds (unit %d, D-to-register offset %d, its defaults), transaction ids 1 to 3;" % (frame_unit, frame_offset),
+        "# the C# stop leg's frames must equal them in every byte but the two transaction-id bytes (scripts/test_head_plc_stop_leg.ps1).",
+    ] + ["# frame_%s: %s" % (nm, hx) for nm, hx in frames] + [
         "# polls: x = both reads failed; p<state>.<count> = STATUS read ok, STOP_REQ read failed; s<state>.<req>.<count> = both ok",
         "# want: ACK = ACKNOWLEDGED; NC = SENT NOT CONFIRMED. after = STOP_REQ_COUNT the readback reports, or none.",
         "# name | acked | base | polls | want | after",

@@ -6,6 +6,11 @@
 # stop_latched_bit: 1
 # window_ms: 150
 # gap_ms: 20
+# frames: the twelve-byte requests plc_link's ModbusTcpTransport builds (unit 1, D-to-register offset 0, its defaults), transaction ids 1 to 3;
+# the C# stop leg's frames must equal them in every byte but the two transaction-id bytes (scripts/test_head_plc_stop_leg.ps1).
+# frame_stop_write: 0001000000060106008d0001
+# frame_status_read: 000200000006010300640018
+# frame_stop_req_read: 0003000000060103008d0001
 # polls: x = both reads failed; p<state>.<count> = STATUS read ok, STOP_REQ read failed; s<state>.<req>.<count> = both ok
 # want: ACK = ACKNOWLEDGED; NC = SENT NOT CONFIRMED. after = STOP_REQ_COUNT the readback reports, or none.
 # name | acked | base | polls | want | after

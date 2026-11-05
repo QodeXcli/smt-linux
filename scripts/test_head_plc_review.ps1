@@ -25,6 +25,9 @@
 #   (7) g1 items 3, 11, 12, 23, 24 and 27: the resolver (the validated endpoint, the documents, ordinal comparisons, the strict text, the reason).
 #   (8) r1 items 10, 23 and 52, g1 items 34 and 35: the ticket table closed out when the sidecar goes, pruned, and a wait_z that ends; the host's Z bounds under the
 #       PLC; the head.plc_ticket rows (one shape, stamped when queued, written before the safe state of a stop).
+#   (7b) group "tests", report item r1-70 (docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: tests"): two fail-closed address guards. The stop leg's reader
+#       refuses a plc-sim host that is not 127.0.0.1 (and a bad port) and the stop leg then does not start; Test-HeadHostIsMachine reads "no prefix list" and "a host with
+#       no /24" as a machine address, so plc-bench and plc-t13 resolve refused with no list; three mutants (the guard flipped, each null branch flipped).
 #
 # Run it as the other PowerShell tests run:
 #   pwsh -NoProfile -File scripts/test_head_plc_review.ps1
@@ -1352,6 +1355,79 @@ foreach ($sm in $s7Strict) {
         @{ name = 'the-text-is-refused'; run = { (Test-HeadStrictObjectText $script:s7ProbeText) -cne '' } }
     )
 }
+# ============ (7b) report item r1-70 (docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: tests"): two fail-closed address guards had no test ============
+# (a) Get-HeadPlcEndpointFromConfig's plc-sim rule (the host must be 127.0.0.1), as the stop leg's reader meets it when no endpoint was kept at boot: the file is read again and a host
+# that is not loopback is refused, the stop leg is not started, and no keeper runs. (b) Test-HeadHostIsMachine's two fail-closed branches: no prefix list, and a host that has no /24.
+# Flipping either leaves the rest of the suite green (found by mutation); here each is pinned by value and by a mutant.
+$script:r70Path = Join-Path $script:s7Tmp 'r70-head-backend.json'
+function Read-R70Endpoint([string]$mode, [string]$plcBody, [bool]$tryStart = $false) {
+    [System.IO.File]::WriteAllText($script:r70Path, (New-S7Hb $mode $plcBody), $script:s7Utf8)
+    $script:headPlcEndpoint = $null
+    $script:headBackend = $mode
+    $script:headPlcStopType = ''
+    $script:headPlcStopWhy = ''
+    $ep = Read-HeadPlcStopEndpoint $script:r70Path
+    $st = $null
+    if ($tryStart) { $st = Start-HeadPlcStopLeg $script:r70Path }
+    return @{ ep = $ep; start = $st }
+}
+$r70Hosts = @(
+    @{ n = 'a documentation address (192.0.2.7)'; h = '192.0.2.7' },
+    @{ n = 'a private address (10.0.0.5)'; h = '10.0.0.5' },
+    @{ n = 'a second loopback address (127.0.0.2)'; h = '127.0.0.2' },
+    @{ n = 'a host name (plc.example)'; h = 'plc.example' },
+    @{ n = 'an empty host'; h = '' }
+)
+foreach ($rh in $r70Hosts) {
+    $rr = Read-R70Endpoint 'plc-sim' ('"host": "' + [string]$rh.h + '", "port": 5020, "bench_session": null') $true
+    Check ((-not [bool]$rr.ep.ok) -and ([string]$rr.ep.why).Contains('plc.host')) ('(7b) plc-sim with ' + [string]$rh.n + ': the stop leg''s reader refuses it, with the reason (' + [string]$rr.ep.why + ')')
+    Check ((-not [bool]$rr.start.ok) -and ([string]$script:headPlcStopType -ceq '') -and ([string]$rr.start.why).StartsWith('the head PLC stop leg did not start: ')) ('(7b) plc-sim with ' + [string]$rh.n + ': the stop leg does not start, and no keeper is recorded')
+}
+foreach ($rp in @(@('port 0', '0'), @('port 65536', '65536'), @('a port that is a word', '"abc"'))) {
+    $rr = Read-R70Endpoint 'plc-sim' ('"host": "127.0.0.1", "port": ' + [string]$rp[1] + ', "bench_session": null') $true
+    Check ((-not [bool]$rr.ep.ok) -and ([string]$rr.ep.why).Contains('plc.port') -and (-not [bool]$rr.start.ok) -and ([string]$script:headPlcStopType -ceq '')) ('(7b) plc-sim with ' + [string]$rp[0] + ': the reader refuses it and the stop leg does not start')
+}
+$rrGood = Read-R70Endpoint 'plc-sim' '"host": "127.0.0.1", "port": 5020, "bench_session": null'
+Check (([bool]$rrGood.ep.ok) -and ([string]$rrGood.ep.host -ceq '127.0.0.1') -and ([int]$rrGood.ep.port -eq 5020)) '(7b) control: plc-sim with 127.0.0.1 and port 5020 is read'
+$rrBench = Read-R70Endpoint 'plc-bench' '"host": "10.20.30.40", "port": 502, "bench_session": "b1"'
+Check (([bool]$rrBench.ep.ok) -and ([string]$rrBench.ep.host -ceq '10.20.30.40')) '(7b) control: the loopback rule belongs to plc-sim alone, a plc-bench host outside this PC is read (the resolver keeps it off the machine /24s)'
+$rrOther = Read-R70Endpoint 'vendor-udp' '"host": "127.0.0.1", "port": 5020, "bench_session": null'
+Check ((-not [bool]$rrOther.ep.ok) -and ([string]$rrOther.ep.why).Contains('so the stop leg is not started')) '(7b) control: under vendor-udp the stop leg''s reader reads no endpoint'
+# (b) the prefix list
+$r70Pfx = @('10.254.0', '10.254.1', '10.254.2')
+Check (Test-HeadHostIsMachine '10.1.2.3' $null) '(7b) with no prefix list a host counts as a machine address (the check cannot be made, so it fails closed)'
+Check (Test-HeadHostIsMachine '10.254.1.9' $r70Pfx) '(7b) a host inside a refused /24 counts as a machine address'
+Check (-not (Test-HeadHostIsMachine '10.20.30.40' $r70Pfx)) '(7b) a host outside the refused /24s does not'
+Check (Test-HeadHostIsMachine 'not-an-address' $r70Pfx) '(7b) a host that has no /24 counts as a machine address (it fails closed)'
+$r70Bench = '"host": "10.20.30.40", "port": 502, "bench_session": "b1"'
+$rb0 = Resolve-HeadBackendText (New-S7Hb 'plc-bench' $r70Bench) $script:s7GateBench '' $script:s7Now $null $false
+Check (($rb0.backend -ceq 'refused') -and ([string]$rb0.why).Contains('refused /24')) ('(7b) plc-bench with no prefix list resolves refused (' + [string]$rb0.backend + ': ' + [string]$rb0.why + ')')
+$rb1 = Resolve-HeadBackendText (New-S7Hb 'plc-bench' $r70Bench) $script:s7GateBench '' $script:s7Now $r70Pfx $false
+Check ($rb1.backend -ceq 'plc-bench') '(7b) control: the same plc-bench file with the prefix list resolves plc-bench'
+# A gate file with a T13 window that is open now, so that the host rule is the only thing between the file and plc-t13.
+$r70From = $script:s7Now.AddMinutes(-10).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
+$r70To = $script:s7Now.AddMinutes(60).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
+$script:r70GateT13 = $script:s7GateOpen.Replace('"t13_window": null', '"t13_window": {"from": "' + $r70From + '", "to": "' + $r70To + '", "operator": "hamed", "max_minutes": 120}')
+$r70T13Body = '"host": "10.20.30.40", "port": 502, "bench_session": null'
+$rt1 = Resolve-HeadBackendText (New-S7Hb 'plc-t13' $r70T13Body) $script:r70GateT13 '' $script:s7Now $r70Pfx $false
+Check ($rt1.backend -ceq 'plc-t13') ('(7b) control: plc-t13 inside an open window and outside the refused /24s resolves plc-t13 (' + [string]$rt1.backend + ': ' + [string]$rt1.why + ')')
+$rt0 = Resolve-HeadBackendText (New-S7Hb 'plc-t13' $r70T13Body) $script:r70GateT13 '' $script:s7Now $null $false
+Check (($rt0.backend -ceq 'refused') -and ([string]$rt0.why).Contains('refused /24')) ('(7b) plc-t13 with no prefix list resolves refused (' + [string]$rt0.backend + ': ' + [string]$rt0.why + ')')
+Test-MutantW 'the-sim-endpoint-needs-no-loopback' 'Get-HeadPlcEndpointFromConfig' 'if (($mode -ceq ''plc-sim'') -and (-not (Test-HeadLoopbackLiteral $h))) {' 'if ($false) {' @(
+    @{ name = 'a-sim-host-outside-this-pc-is-refused'; run = { (-not [bool](Read-R70Endpoint 'plc-sim' '"host": "192.0.2.7", "port": 5020, "bench_session": null').ep.ok) } },
+    @{ name = 'the-stop-leg-does-not-start-on-it'; run = { $q = Read-R70Endpoint 'plc-sim' '"host": "10.0.0.5", "port": 5020, "bench_session": null' $true; (-not [bool]$q.start.ok) -and ([string]$script:headPlcStopType -ceq '') } }
+)
+Test-MutantW 'no-prefix-list-reads-as-not-a-machine' 'Test-HeadHostIsMachine' 'if ($null -eq $prefixes) { return $true }' 'if ($null -eq $prefixes) { return $false }' @(
+    @{ name = 'a-host-with-no-prefix-list-is-a-machine-address'; run = { [bool](Test-HeadHostIsMachine '10.1.2.3' $null) } },
+    @{ name = 'plc-bench-with-no-prefix-list-is-refused'; run = { (Resolve-HeadBackendText (New-S7Hb 'plc-bench' $r70Bench) $script:s7GateBench '' $script:s7Now $null $false).backend -ceq 'refused' } },
+    @{ name = 'plc-t13-with-no-prefix-list-is-refused'; run = { (Resolve-HeadBackendText (New-S7Hb 'plc-t13' $r70T13Body) $script:r70GateT13 '' $script:s7Now $null $false).backend -ceq 'refused' } }
+)
+Test-MutantW 'a-host-with-no-prefix-reads-as-not-a-machine' 'Test-HeadHostIsMachine' 'if ($null -eq $p) { return $true }' 'if ($null -eq $p) { return $false }' @(
+    @{ name = 'a-host-with-no-24-is-a-machine-address'; run = { [bool](Test-HeadHostIsMachine 'not-an-address' $r70Pfx) } }
+)
+$script:headPlcEndpoint = $null
+$script:headPlcStopType = ''
+$script:headPlcStopWhy = ''
 $script:headPlcCfg = $script:s7Saved.cfg; $script:headPlcEndpoint = $script:s7Saved.ep; $script:headPlcValvePolicy = $script:s7Saved.vp; $script:headT13Window = $script:s7Saved.t13
 $script:headRefusedPrefixes = $script:s7Saved.pfx; $script:headNicOnMachine = $script:s7Saved.nic; $script:headNetWatchOn = $script:s7Saved.nw; $script:headBackend = $script:s7Saved.be
 $script:headBackendWhy = $script:s7Saved.why; $script:headPlcInfoCache = $script:s7Saved.cache

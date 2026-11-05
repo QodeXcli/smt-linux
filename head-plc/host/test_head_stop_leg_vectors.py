@@ -161,6 +161,51 @@ class TestVectorsAreCurrent(unittest.TestCase):
         self.assertEqual(150 // 20 + 1, 8)
 
 
+# The three twelve-byte requests of the stop leg, worked out by hand from the Modbus TCP layout (combined review fix, report item
+# r1-74): transaction id (2 bytes), protocol 0 (2), length 6 (2), unit 1, function, address (2), value or quantity (2).
+# STOP_REQ is D141 (0x008D); the STATUS group is D100 for 24 words (0x0064, 0x0018).
+FRAMES_BY_HAND = {
+    "stop_write": "0001" "0000" "0006" "01" "06" "008d" "0001",
+    "status_read": "0002" "0000" "0006" "01" "03" "0064" "0018",
+    "stop_req_read": "0003" "0000" "0006" "01" "03" "008d" "0001",
+}
+
+
+def read_frames(text):
+    return {m.group(1): m.group(2) for m in re.finditer(r"(?m)^# frame_(\w+): ([0-9a-f]{24})$", text)}
+
+
+class TestFrames(unittest.TestCase):
+    def test_the_committed_frames_are_the_ones_worked_out_by_hand(self):
+        self.assertEqual(read_frames(read_text(G.OUT)), FRAMES_BY_HAND)
+
+    def test_the_generator_builds_them_from_the_transport(self):
+        frames, unit, offset = G.transport_frames()
+        self.assertEqual(dict(frames), FRAMES_BY_HAND)
+        self.assertEqual((unit, offset), (1, 0), "the transport's defaults are the C# stop leg's unit 1 and offset 0")
+
+    def test_the_header_names_the_unit_and_offset(self):
+        self.assertIn("unit 1, D-to-register offset 0", read_text(G.OUT))
+
+    def test_a_transport_with_another_unit_or_offset_builds_other_frames(self):
+        # Shows the vectors can see a change of unit id or register offset in the Python transport (the C# is compared with them).
+        sink = []
+        tr = L.ModbusTcpTransport("127.0.0.1", 502, unit=2, offset=1, channel_factory=lambda: G.RecordingChannel(sink))
+        try:
+            tr.write_single(141, 1)
+        except L.TransportError:
+            pass
+        self.assertEqual(len(sink), 1)
+        self.assertNotEqual(sink[0].hex(), FRAMES_BY_HAND["stop_write"])
+        self.assertEqual(sink[0][6], 2)
+        self.assertEqual(int.from_bytes(sink[0][8:10], "big"), 142)
+
+    def test_the_csharp_test_compares_the_whole_frame(self):
+        text = read_text(PS_TEST)
+        for name in FRAMES_BY_HAND:
+            self.assertIn("frame_" + name, text, "the PowerShell test must read the vector " + name)
+
+
 class TestSourcePin(unittest.TestCase):
     def test_the_csharp_source_pin_is_the_hash_of_the_source_in_headplc(self):
         m = re.search(r"\$sourcePin = '([0-9a-f]{64})'", read_text(PS_TEST))

@@ -638,9 +638,9 @@ try {
     $hpSrc = [string]$script:HeadNetWatchSource
     Check (($hpSrc.Contains('NetworkAddressChanged')) -and ($hpSrc.Contains('volatile bool'))) '(5) the NIC watcher sets a volatile flag from NetworkChange.NetworkAddressChanged'
     $hpNotC5 = @(@('=>', 'nameof', 'out var', '$"', '?.') | Where-Object { $hpSrc.Contains($_) })
-    Check ($hpNotC5.Count -eq 0) ('(5) the NIC watcher source uses no C# 6 feature' + $(if ($hpNotC5.Count -gt 0) { ': ' + ($hpNotC5 -join ' ') } else { '' }))
+    Check ($hpNotC5.Count -eq 0) ('(5) the NIC watcher source names none of five C# 6 substrings (the language level itself is checked with Roslyn at C# 5 in test_head_plc_stop_leg.ps1, report item r1-72)' + $(if ($hpNotC5.Count -gt 0) { ': ' + ($hpNotC5 -join ' ') } else { '' }))
     $hpWatch = Start-HeadNetWatch
-    Check ($hpWatch -eq $true) '(5) the NIC watcher compiles as C# 5 and subscribes (Add-Type)'
+    Check ($hpWatch -eq $true) '(5) the NIC watcher compiles and subscribes (Add-Type is this PowerShell''s own compiler, not a C# 5 proof under pwsh 7)'
 } catch { "FAIL (5) the NIC watcher did not compile or subscribe: " + $_.Exception.Message; $fails++ }
 
 try {

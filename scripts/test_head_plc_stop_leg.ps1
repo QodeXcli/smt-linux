@@ -160,7 +160,9 @@ function Get-NewRequests($sock) {
     $reqs = New-Object System.Collections.ArrayList
     $all = $script:requestBytes.ToArray()
     for ($i = 0; ($i + 12) -le $all.Length; $i += 12) {
-        [void]$reqs.Add(@{ Fc = [int]$all[$i + 7]; Addr = ([int]$all[$i + 8] * 256) + [int]$all[$i + 9]; Value = ([int]$all[$i + 10] * 256) + [int]$all[$i + 11] })
+        $rawHex = ''
+        for ($k = 0; $k -lt 12; $k++) { $rawHex = $rawHex + ([int]$all[$i + $k]).ToString('x2') }
+        [void]$reqs.Add(@{ Fc = [int]$all[$i + 7]; Addr = ([int]$all[$i + 8] * 256) + [int]$all[$i + 9]; Value = ([int]$all[$i + 10] * 256) + [int]$all[$i + 11]; Hex = $rawHex })
     }
     return ,$reqs.ToArray()
 }
@@ -211,7 +213,55 @@ try {
 } catch {
     'compile error: ' + $_.Exception.Message
 }
-Check $compiled 'the stop leg compiles with Add-Type (C# 5)'
+# Combined review fix (report item r1-72, docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: tests"): this Add-Type is this PowerShell's own compiler. Under pwsh 7 it is
+# Roslyn at the latest language version, so it does NOT show that the source is C# 5; only Windows PowerShell 5.1's csc is C# 5, and that has not been run. The language level
+# is checked below with Roslyn at C# 5 (scripts/lib/csharp5.ps1).
+Check $compiled 'the stop leg compiles with Add-Type (this PowerShell''s own compiler, not a C# 5 proof under pwsh 7)'
+
+# ------------------------------------------------------------ (3b): the three C# here-strings are C# 5 (Roslyn at C# 5, warnings count), report item r1-72
+. (Join-Path $PSScriptRoot 'lib/csharp5.ps1')
+$zmcSrc = Get-ScriptHereStringSource (Join-Path $Root 'webui-server.ps1') '$csharp'
+Check (($null -ne $zmcSrc) -and $zmcSrc.Contains('class ZmcHardware')) 'the ZmcHardware here-string of webui-server.ps1 is found as a constant string'
+$c5Sources = @(
+    @{ n = 'the stop leg (headplc.ps1, HeadPlcStopLegSource)'; t = [string]$src },
+    @{ n = 'the NIC watcher (headplc.ps1, HeadNetWatchSource)'; t = [string]$script:HeadNetWatchSource },
+    @{ n = 'ZmcHardware (webui-server.ps1, $csharp)'; t = [string]$zmcSrc }
+)
+foreach ($cs in $c5Sources) {
+    $c5 = Get-CSharp5Check ([string]$cs.t)
+    if ($c5.skipped) { Check $true ('C# 5 language level of ' + [string]$cs.n + ': skipped, ' + [string]$c5.why) }
+    else { Check (@($c5.problems).Count -eq 0) ('C# 5 language level of ' + [string]$cs.n + ': parses and compiles at C# 5 with no error or warning') ((@($c5.problems) | Select-Object -First 3) -join ' | ') }
+}
+# The check is shown to catch what the substring list cannot: features of C# 6 and later that none of the eight substrings names. Roslyn is not on Windows PowerShell.
+if (-not (Get-CSharp5Check 'class A { }').skipped) {
+    $c6Cases = @(
+        @{ n = 'an auto-property initialiser'; t = 'class A { public int X { get; } = 0; }' },
+        @{ n = 'a read-only auto-property'; t = 'class A { public int X { get; } }' },
+        @{ n = 'an exception filter'; t = 'class A { void F() { try { } catch (System.Exception e) when (e != null) { } } }' },
+        @{ n = 'an expression-bodied member'; t = 'class A { int F() => 1; }' },
+        @{ n = 'a string interpolation'; t = 'class A { string F(int x) { return $"{x}"; } }' },
+        @{ n = 'nameof'; t = 'class A { string F() { return nameof(A); } }' },
+        @{ n = 'an out variable'; t = 'class A { void F() { int.TryParse("1", out var v); } }' },
+        @{ n = 'a null-conditional'; t = 'class A { int? F(string s) { return s?.Length; } }' },
+        @{ n = 'a using static'; t = 'using static System.Math; class A { }' },
+        @{ n = 'a tuple'; t = 'class A { (int, int) F() { return (1, 2); } }' },
+        @{ n = 'a local function'; t = 'class A { void F() { int G() { return 1; } } }' }
+    )
+    foreach ($cc in $c6Cases) {
+        $cr = Get-CSharp5Check ([string]$cc.t)
+        Check (@($cr.problems).Count -ge 1) ('the C# 5 check catches ' + [string]$cc.n)
+    }
+    # Of those, the ones the old substring guard could not see (it names only =>, nameof, out var, $", ?., ??, async and await):
+    $viaSubstrings = @(Get-StopLegSourceProblems 'class A { public int X { get; } = 0; }')
+    Check (@($viaSubstrings | Where-Object { $_ -like 'a C# 6 or later feature*' }).Count -eq 0) 'the substring guard does not see an auto-property initialiser (the Roslyn check does)'
+    $viaSubstrings2 = @(Get-StopLegSourceProblems 'class A { void F() { try { } catch (System.Exception e) when (e != null) { } } }')
+    Check (@($viaSubstrings2 | Where-Object { $_ -like 'a C# 6 or later feature*' }).Count -eq 0) 'the substring guard does not see an exception filter (the Roslyn check does)'
+    # The same feature put into the real source, so that the whole-source check is shown to catch it.
+    $realMut1 = $src.Replace('namespace SmtHeadPlc.V1 {', 'namespace SmtHeadPlc.V1 { public sealed class Z5A { public int X { get; } = 0; }')
+    Check (($realMut1 -cne $src) -and (@((Get-CSharp5Check $realMut1).problems).Count -ge 1)) 'mutant: an auto-property initialiser added to the stop leg source is caught by the C# 5 check'
+    $realMut2 = $src.Replace('namespace SmtHeadPlc.V1 {', 'namespace SmtHeadPlc.V1 { public sealed class Z5B { void F() { try { } catch (System.Exception e) when (e != null) { } } }')
+    Check (($realMut2 -cne $src) -and (@((Get-CSharp5Check $realMut2).problems).Count -ge 1)) 'mutant: an exception filter added to the stop leg source is caught by the C# 5 check'
+}
 
 if (-not $compiled) {
     "$($script:total - $script:fails) of $($script:total) checks passed, $($script:fails) failed"
@@ -246,6 +296,47 @@ $hdrBit = [regex]::Match($vecText, '(?m)^# stop_latched_bit: ([0-9]+)\r?$')
 Check ($hdrWindow.Success -and ([int]$hdrWindow.Groups[1].Value -eq $stopLeg::WindowMs)) 'the vectors name the same window as the C#'
 Check ($hdrGap.Success -and ([int]$hdrGap.Groups[1].Value -eq $stopLeg::GapMs)) 'the vectors name the same gap as the C#'
 Check ($hdrBit.Success -and ([int]$hdrBit.Groups[1].Value -eq $stopLeg::StopLatchedBit)) 'the vectors name the same STOP_LATCHED bit as the C#'
+
+# ------------------------------------------------------------ (4b) the frames: the whole twelve bytes of each request, against plc_link's transport (report item r1-74)
+# Combined review fix (docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: tests"). Only the function code, the address and the value of the C# frames were compared
+# before, so a changed unit id, protocol word or length in the C#, or in the Python transport and sidecar, was not seen. The vector file now carries the three requests as
+# plc_link.ModbusTcpTransport builds them (head-plc/host/gen_stop_leg_vectors.py), and the C# builders and the bytes the C# writes to a socket are compared with them in every
+# byte but the two transaction-id bytes.
+$frameVec = @{}
+foreach ($fm in [regex]::Matches($vecText, '(?m)^# frame_([a-z_]+): ([0-9a-f]{24})\r?$')) { $frameVec[$fm.Groups[1].Value] = $fm.Groups[2].Value }
+Check (($frameVec.Count -eq 3) -and $frameVec.ContainsKey('stop_write') -and $frameVec.ContainsKey('status_read') -and $frameVec.ContainsKey('stop_req_read')) 'the vector file carries the three request frames (frame_stop_write, frame_status_read, frame_stop_req_read)'
+# The bytes after the transaction id: ten bytes, twenty hex digits.
+function Get-FrameTail([string]$hex) { if ($hex.Length -ne 24) { return '' }; return $hex.Substring(4) }
+function Get-LegFrameHex($leg, [string]$kind, [int]$tid, [int]$addr, [int]$value) {
+    $flags = [System.Reflection.BindingFlags]'NonPublic,Public,Static'
+    $name = $(if ($kind -ceq 'write') { 'WriteFrame' } else { 'ReadFrame' })
+    $mi = $leg.GetMethod($name, $flags)
+    if ($null -eq $mi) { return '' }
+    $bytes = [byte[]]$mi.Invoke($null, @([int]$tid, [int]$addr, [int]$value))
+    $h = ''
+    foreach ($b in $bytes) { $h = $h + ([int]$b).ToString('x2') }
+    return $h
+}
+# The problems found in the frames a stop leg type builds: an empty list when each equals the vector in every byte but the transaction id.
+function Get-FrameProblems($leg) {
+    $probs = New-Object System.Collections.ArrayList
+    $regStop = [int]($leg.GetField('RegStopReq').GetValue($null))
+    $regStatus = [int]($leg.GetField('RegStatusStart').GetValue($null))
+    $nStatus = [int]($leg.GetField('RegStatusCount').GetValue($null))
+    $built = @{
+        stop_write = (Get-LegFrameHex $leg 'write' 1 $regStop 1)
+        status_read = (Get-LegFrameHex $leg 'read' 2 $regStatus $nStatus)
+        stop_req_read = (Get-LegFrameHex $leg 'read' 3 $regStop 1)
+    }
+    foreach ($k in @('stop_write', 'status_read', 'stop_req_read')) {
+        $want = [string]$frameVec[$k]
+        $got = [string]$built[$k]
+        if ((Get-FrameTail $got) -cne (Get-FrameTail $want)) { [void]$probs.Add($k + ': the C# builds ' + $got + ', plc_link builds ' + $want + ' (all but the transaction id must match)') }
+    }
+    return @($probs)
+}
+$frameProblems = @(Get-FrameProblems $stopLeg)
+Check ($frameProblems.Count -eq 0) 'the C# WriteFrame and ReadFrame build the same twelve bytes as plc_link (unit, protocol, length, function, address, value; all but the transaction id)' ($frameProblems -join '; ')
 
 # ------------------------------------------------------------ (5) the parity vectors, replayed through Verdict
 $rows = 0
@@ -441,6 +532,15 @@ try {
     $reqsSilent = Get-NewRequests $acc
     Check ((Count-StopWrites $reqsSilent) -eq 2) 'exactly two STOP_REQ writes reached the door: the fire and its one resend' ('writes: ' + (Count-StopWrites $reqsSilent))
     Check ((Count-StatusReads $reqsSilent) -ge 8) 'the readback took its eight polls' ('STATUS reads: ' + (Count-StatusReads $reqsSilent))
+    # Report item r1-74: the bytes the C# put on the socket, whole, against the frames plc_link builds (all but the transaction id, which must not be zero).
+    $wireWrites = @($reqsSilent | Where-Object { $_.Fc -eq 6 })
+    $wireStatus = @($reqsSilent | Where-Object { ($_.Fc -eq 3) -and ($_.Addr -eq 100) })
+    $wireBad = New-Object System.Collections.ArrayList
+    foreach ($wr in $wireWrites) { if ((Get-FrameTail ([string]$wr.Hex)) -cne (Get-FrameTail ([string]$frameVec['stop_write']))) { [void]$wireBad.Add('write ' + [string]$wr.Hex) } }
+    foreach ($wr in $wireStatus) { if ((Get-FrameTail ([string]$wr.Hex)) -cne (Get-FrameTail ([string]$frameVec['status_read']))) { [void]$wireBad.Add('status read ' + [string]$wr.Hex) } }
+    Check (($wireWrites.Count -ge 2) -and ($wireStatus.Count -ge 8) -and ($wireBad.Count -eq 0)) 'every STOP_REQ write and STATUS read the C# put on the socket equals the frame plc_link builds, in all but the transaction id' (($wireBad) -join '; ')
+    $zeroTid = @(@($wireWrites) + @($wireStatus) | Where-Object { ([string]$_.Hex).Substring(0, 4) -ceq '0000' })
+    Check ($zeroTid.Count -eq 0) 'no request on the wire has transaction id 0'
     $acc.Close()
 } catch {
     'FAIL (8) the silent-listener case threw: ' + $_.Exception.Message
@@ -615,6 +715,26 @@ try {
     $script:total++
 } finally {
     $stopLeg::Reset()
+}
+
+# ------------------------------------------------------------ (10b) report item r1-74: the frame builders, one byte changed at a time (compiled under a namespace of their own)
+$frameMutants = @(
+    @{ n = 'a unit id of 2'; from = 'f[6] = 1;'; to = 'f[6] = 2;'; tag = 'Mut74a' },
+    @{ n = 'a protocol word of 1'; from = 'f[3] = 0;'; to = 'f[3] = 1;'; tag = 'Mut74b' },
+    @{ n = 'a length of 7'; from = 'f[5] = 6;'; to = 'f[5] = 7;'; tag = 'Mut74c' },
+    @{ n = 'function code 4 for a read'; from = 'f[7] = 3;'; to = 'f[7] = 4;'; tag = 'Mut74d' },
+    @{ n = 'function code 5 for a write'; from = 'f[7] = 6;'; to = 'f[7] = 5;'; tag = 'Mut74e' },
+    @{ n = 'a register offset of 1 on the address'; from = 'f[9] = (byte)addr;'; to = 'f[9] = (byte)(addr + 1);'; tag = 'Mut74f' },
+    @{ n = 'a status read of 23 words'; from = 'public const int RegStatusCount = 24;'; to = 'public const int RegStatusCount = 23;'; tag = 'Mut74g' },
+    @{ n = 'a stop register of D140'; from = 'public const int RegStopReq = 141;'; to = 'public const int RegStopReq = 140;'; tag = 'Mut74h' }
+)
+foreach ($fv in $frameMutants) {
+    $leg74 = $null
+    $built74 = $true
+    try { $leg74 = New-LegVariant ([string]$fv.from) ([string]$fv.to) ([string]$fv.tag) } catch { $built74 = $false }
+    $found74 = @()
+    if ($null -ne $leg74) { $found74 = @(Get-FrameProblems $leg74) }
+    Check ($built74 -and ($null -ne $leg74) -and ($found74.Count -ge 1)) ('r1-74: (mutant) ' + [string]$fv.n + ' in the C# frames is caught by the whole-frame comparison') ((@($found74) | Select-Object -First 1) -join '')
 }
 
 # ------------------------------------------------------------ (9) step S6: only headplc.ps1 names the stop leg's type

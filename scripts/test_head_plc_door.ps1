@@ -12,7 +12,8 @@
 #   pwsh -NoProfile -File scripts/test_head_plc_door.ps1                                  (CI)
 #   %WINDIR%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\test_head_plc_door.ps1
 #
-# Cases. Under plc-sim, and under refused (any backend other than vendor-udp): the head board receives no datagram; the gantry board
+# Cases. Under plc-sim, under plc-bench (combined review fix, report item g1-7: the door is gated on both, and only plc-sim was run), and under refused
+# (any backend other than vendor-udp): the head board receives no datagram; the gantry board
 # receives the feeder cancels, then 101n, 102n and 106r, in that order; the door's frame count (the one the 202 answer reports) counts
 # the gantry frames and not the head frames; and the head is recorded once, as a not_applicable entry with no ok value, never as a
 # frame that was sent or not sent. The control under vendor-udp, with the same queue and one open blow pair, receives 106r and then the
@@ -24,6 +25,9 @@
 # $s.headPlcStopType and -as [type], and the runspace compiles nothing. Here no leg is compiled, so under plc-sim the fire is NOT_SENT with
 # its reason, the head is still not a frame of the record, and the 202 legs line says the head PLC leg did not send. The fire is kept in
 # the record as head_plc, never in its frames. Under vendor-udp the door makes no fire at all.
+#
+# Mutant (report item g1-7): Invoke-SentinelDoor's text with plc-bench dropped from its gate is run under plc-bench, and the plc-bench fire cases must fail (the door
+# would make no head PLC fire; its frames cases are not what the gate decides); the unmutated text is restored and passes again.
 #
 # NOT covered here, by design: a compiled stop leg reached through the door (test_head_plc_stop_core.ps1 and the step S5 test cover it),
 # the nudge datagram that precedes the STOP_REQ bytes (the nudge port is set by step S7), and the console text. Under a PLC backend that
@@ -154,30 +158,44 @@ function Invoke-DoorCase([string]$backend, [string[]]$feeders, [int[]]$nozzles) 
     return @{ rec = $script:s.pending; head = @($heads); gantry = @($gantries); frames = [int]$script:doorFrameCount; notSent = [int]$script:doorNotSentCount }
 }
 
-# The PLC case: the head board hears nothing, the gantry frames arrive in order, and the count and the record hold the head to one entry.
-function Test-PlcDoorCase([string]$label, [string]$backend) {
+# The PLC case: the head board hears nothing, the gantry frames arrive in order, and the count and the record hold the head to one entry. The results are returned,
+# so that the mutant below can run the same case and count the failures.
+function Get-PlcDoorResults([string]$label, [string]$backend) {
+    $res = New-Object System.Collections.ArrayList
     $c = Invoke-DoorCase $backend @('3', '7') @(2)
     $recFrames = @($c.rec.frames)
     $naEntries = @($recFrames | Where-Object { $_.na -eq $true })
     $headFrameEntries = @($recFrames | Where-Object { (([string]$_.f).Contains(' head')) -and ($_.na -ne $true) })
-    Check ($c.head.Count -eq 0) ($label + ': the head board receives no datagram (found ' + $c.head.Count + ')')
-    Check (($c.gantry -join ',') -ceq '013k,017k,101n,102n,106r') ($label + ': the gantry board receives the feeder cancels, 101n, 102n and 106r, in that order (found ' + ($c.gantry -join ',') + ')')
-    Check (($c.frames -eq 5) -and ($c.notSent -eq 0)) ($label + ': the frame count the 202 answer reports is the five gantry frames, none not sent (counted ' + $c.frames + ', not sent ' + $c.notSent + ')')
-    Check (($naEntries.Count -eq 1) -and ($null -eq $naEntries[0].ok)) ($label + ': the head is one not_applicable entry with no ok value, so it is never recorded as sent or not sent (found ' + $naEntries.Count + ')')
-    Check ($headFrameEntries.Count -eq 0) ($label + ': no head frame is recorded as an ordinary entry (found ' + $headFrameEntries.Count + ')')
+    [void]$res.Add(@{ ok = ($c.head.Count -eq 0); name = ($label + ': the head board receives no datagram (found ' + $c.head.Count + ')') })
+    [void]$res.Add(@{ ok = (($c.gantry -join ',') -ceq '013k,017k,101n,102n,106r'); name = ($label + ': the gantry board receives the feeder cancels, 101n, 102n and 106r, in that order (found ' + ($c.gantry -join ',') + ')') })
+    [void]$res.Add(@{ ok = (($c.frames -eq 5) -and ($c.notSent -eq 0)); name = ($label + ': the frame count the 202 answer reports is the five gantry frames, none not sent (counted ' + $c.frames + ', not sent ' + $c.notSent + ')') })
+    [void]$res.Add(@{ ok = (($naEntries.Count -eq 1) -and ($null -eq $naEntries[0].ok)); name = ($label + ': the head is one not_applicable entry with no ok value, so it is never recorded as sent or not sent (found ' + $naEntries.Count + ')') })
+    [void]$res.Add(@{ ok = ($headFrameEntries.Count -eq 0); name = ($label + ': no head frame is recorded as an ordinary entry (found ' + $headFrameEntries.Count + ')') })
+    return $res
+}
+function Test-PlcDoorCase([string]$label, [string]$backend) {
+    foreach ($x in @(Get-PlcDoorResults $label $backend)) { Check ([bool]$x.ok) ([string]$x.name) }
 }
 
 Test-PlcDoorCase 'plc-sim' 'plc-sim'
+Test-PlcDoorCase 'plc-bench' 'plc-bench'
 Test-PlcDoorCase 'refused' 'refused'
 
-# Step S6: the head fire under plc-sim. This runspace has no compiled leg, so the fire is NOT_SENT with its reason; the record holds it as
+# Step S6: the head fire under plc-sim and plc-bench. This runspace has no compiled leg, so the fire is NOT_SENT with its reason; the record holds it as
 # head_plc, and the 202 legs line reads it.
-$simFire = Invoke-DoorCase 'plc-sim' @('3', '7') @(2)
-$fireRec = $null
-try { $fireRec = $simFire.rec['head_plc'] } catch { }
-Check (($null -ne $fireRec) -and ($fireRec['outcome'] -ceq 'NOT_SENT') -and ([string]$fireRec['why']).Contains('not loaded in this process')) 'plc-sim with no compiled leg: the door records a NOT_SENT head fire, with its reason, under head_plc'
-Check (@(@($simFire.rec.frames) | Where-Object { ([string]$_.f).Contains(' head') -and ($_.na -ne $true) }).Count -eq 0) 'plc-sim: the head fire is not one of the record''s frames'
-Check ((Get-SentinelLegsText).StartsWith('legs: head PLC NOT SENT (the head PLC stop leg is not loaded in this process)')) 'plc-sim: the 202 legs line names the head PLC leg as not sent, with its reason'
+function Get-DoorFireResults([string]$fm) {
+    $res = New-Object System.Collections.ArrayList
+    $simFire = Invoke-DoorCase $fm @('3', '7') @(2)
+    $fireRec = $null
+    try { $fireRec = $simFire.rec['head_plc'] } catch { }
+    [void]$res.Add(@{ ok = (($null -ne $fireRec) -and ($fireRec['outcome'] -ceq 'NOT_SENT') -and ([string]$fireRec['why']).Contains('not loaded in this process')); name = ($fm + ' with no compiled leg: the door records a NOT_SENT head fire, with its reason, under head_plc') })
+    [void]$res.Add(@{ ok = (@(@($simFire.rec.frames) | Where-Object { ([string]$_.f).Contains(' head') -and ($_.na -ne $true) }).Count -eq 0); name = ($fm + ': the head fire is not one of the record''s frames') })
+    [void]$res.Add(@{ ok = ((Get-SentinelLegsText).StartsWith('legs: head PLC NOT SENT (the head PLC stop leg is not loaded in this process)')); name = ($fm + ': the 202 legs line names the head PLC leg as not sent, with its reason') })
+    return $res
+}
+foreach ($fm in @('plc-sim', 'plc-bench')) {
+    foreach ($x in @(Get-DoorFireResults $fm)) { Check ([bool]$x.ok) ([string]$x.name) }
+}
 $vendorFire = Invoke-DoorCase 'vendor-udp' @('3') @()
 Check ($null -eq $script:doorHeadFire) 'vendor-udp: the door makes no head PLC fire (doorHeadFire is null)'
 Check ($null -eq $vendorFire.rec['head_plc']) 'vendor-udp: the record holds no head_plc entry'
@@ -188,6 +206,31 @@ Check (($v.head -join ',') -ceq '106r,0014q') ('control, vendor-udp: the head bo
 Check (($v.gantry -join ',') -ceq '013k,017k,101n,102n,106r') 'control, vendor-udp: the gantry board receives the same five frames in the same order'
 Check ($v.frames -eq 7) ('control, vendor-udp: the door counts all seven frames, the two head frames among them (counted ' + $v.frames + ')')
 Check (@(@($v.rec.frames) | Where-Object { $_.na -eq $true }).Count -eq 0) 'control, vendor-udp: no not_applicable entry is recorded'
+
+# ---- mutant (report item g1-7): plc-bench dropped from the door's gate ----
+# The door's text with the plc-bench term removed treats plc-bench as a vendor head: the head board is sent 106r, no fire is made, and the plc-bench cases fail.
+$doorOnly = @($doorFns | Where-Object { $_.Name -ceq 'Invoke-SentinelDoor' })
+if ($doorOnly.Count -eq 1) {
+    $doorOrig = [string]$doorOnly[0].Extent.Text
+    $gateFrom = " -or ([string]`$script:headBackend -ceq 'plc-bench')"
+    Check ($doorOrig.IndexOf($gateFrom) -ge 0) 'mutant: the door''s gate has the plc-bench term the mutant drops'
+    if ($doorOrig.IndexOf($gateFrom) -ge 0) {
+        $badBench = -1
+        try {
+            . ([scriptblock]::Create($doorOrig.Replace($gateFrom, '')))
+            $badBench = @(Get-PlcDoorResults 'plc-bench (mutant)' 'plc-bench' | Where-Object { -not [bool]$_.ok }).Count
+            $badFire = @(Get-DoorFireResults 'plc-bench' | Where-Object { -not [bool]$_.ok }).Count
+        } finally {
+            . ([scriptblock]::Create($doorOrig))
+        }
+        # Without the term, the door still files the head as not applicable (that branch tests for vendor-udp), so the frame cases hold; what is lost is the fire.
+        Check (($badBench + $badFire) -ge 1) ('mutant: plc-bench dropped from the door''s gate fails ' + ($badBench + $badFire) + ' of the plc-bench door cases (' + $badBench + ' of the frame cases, ' + $badFire + ' of the fire cases)')
+        Check ($badFire -ge 1) 'mutant: it is the head PLC fire that the plc-bench cases miss'
+        $badAfter = @(Get-PlcDoorResults 'plc-bench (restored)' 'plc-bench' | Where-Object { -not [bool]$_.ok }).Count + @(Get-DoorFireResults 'plc-bench' | Where-Object { -not [bool]$_.ok }).Count
+        Check ($badAfter -eq 0) 'the restored door passes the plc-bench cases again'
+    }
+}
+else { Check $false 'the door function is found once, for the mutant' }
 
 # ---- static, step S6: the fire comes before the lock; the worker resolves the type by name and compiles nothing ----
 $doorFnText = ''

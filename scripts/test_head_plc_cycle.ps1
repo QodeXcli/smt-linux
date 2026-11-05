@@ -412,7 +412,7 @@ $script:caseDefs['walk'] = {
     }
 }
 $script:caseDefs['air_ok'] = { New-PlcWorld; $ended = Start-PlcAirRun 1; $s = Get-PlcRunSummary; $s.ended = $ended; return $s }
-$script:caseDefs['refuse'] = { New-PlcWorld; Set-HeadPlcSimRefuseNext 'z_limit'; $ended = Start-PlcAirRun 1; $s = Get-PlcRunSummary; $s.ended = $ended; return $s }
+$script:caseDefs['refuse'] = { New-PlcWorld; Set-HeadPlcSimRefuseNext 'limit'; $ended = Start-PlcAirRun 1; $s = Get-PlcRunSummary; $s.ended = $ended; return $s }
 $script:caseDefs['expire'] = { New-PlcWorld; Set-HeadPlcSimExpireNext $true; $ended = Start-PlcAirRun 1; $s = Get-PlcRunSummary; $s.ended = $ended; return $s }
 $script:caseDefs['lost'] = { New-PlcWorld; Set-HeadPlcSimLostNext $true; $ended = Start-PlcAirRun 1; $s = Get-PlcRunSummary; $s.ended = $ended; return $s }
 $script:caseDefs['pick'] = {
@@ -706,7 +706,7 @@ function Get-ZWaitTableProblems {
     $p = New-Object System.Collections.ArrayList
     $tk = @{
         '11' = @{ state = 'SUBMITTED'; why = '' }; '12' = @{ state = 'QUEUED'; why = '' }; '13' = @{ state = 'WRITING'; why = '' }; '14' = @{ state = 'ACKED'; why = '' }
-        '15' = @{ state = 'DONE'; why = '' }; '16' = @{ state = 'REFUSED'; why = 'z_limit' }; '17' = @{ state = 'EXPIRED'; why = '' }; '18' = @{ state = 'LOST'; why = 'unconfirmed' }
+        '15' = @{ state = 'DONE'; why = '' }; '16' = @{ state = 'REFUSED'; why = 'limit' }; '17' = @{ state = 'EXPIRED'; why = '' }; '18' = @{ state = 'LOST'; why = 'unconfirmed' }
         '19' = @{ state = 'DROPPED'; why = '' }; '20' = @{ state = 'BOGUS'; why = '' }
     }
     $rows = @(
@@ -723,7 +723,7 @@ function Get-ZWaitTableProblems {
     $gotNull = Get-HeadPlcZWaitState $null ([long]5)
     if (([string]$gotNull.state -cne 'refused') -or ([string]$gotNull.code -cne 'head_plc_ticket_lost')) { [void]$p.Add('no ticket table at all answered ' + [string]$gotNull.state) }
     $g16 = Get-HeadPlcZWaitState $tk ([long]16)
-    if (([string]$g16.why).IndexOf('z_limit') -lt 0) { [void]$p.Add('a REFUSED ticket''s why is not carried into the answer') }
+    if (([string]$g16.why).IndexOf('limit') -lt 0) { [void]$p.Add('a REFUSED ticket''s why is not carried into the answer') }
     return @($p.ToArray())
 }
 

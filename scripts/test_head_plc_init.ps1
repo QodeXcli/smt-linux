@@ -678,6 +678,61 @@ try {
     $fails = $fails + 1
 }
 
+# ============ (G3) the raise bounds: an axis that stays BUSY past the bound (combined review fix, report item g1-50) ============
+# docs/HEAD-BACKEND.md named a test of the auto-raise's timeout and of the assisted raise's bound that did not exist. The fake's run-on injection (Set-HeadPlcSimRunOn, after
+# mock_plc_serve.py's run_on_ms) keeps a moving axis BUSY longer than its profile says. Nozzle 1 from -500 at plc.motion 1000 / 20000 has a 550 ms profile and a bound of
+# 550 ms plus HeadPlcInitMarginMs; nozzle 2's assisted raise of 800 counts has an 850 ms profile and a bound of 850 ms plus the margin. The margin and the run-on are set
+# inside the case and the margin is put back after it. The model clock makes these exact; nothing here is a measurement of a lift.
+function Invoke-RaiseBoundCase([long]$marginMs, [double]$runOn, [string]$kind) {
+    $saved = $script:HeadPlcInitMarginMs
+    try {
+        $script:HeadPlcInitMarginMs = $marginMs
+        if ($kind -ceq 'auto') {
+            New-InitWorld
+            Set-HeadPlcSimRunOn $runOn
+            Set-Ax 1 -500
+            # Nozzle 3 (axis 2) has no valid count and is ticked: the sequence must go on past a timed-out raise and declare it, so the row of the journal exists.
+            Set-Ax 3 0 $false
+            $c = Invoke-InitOnce (New-Call '3')
+            $c.count0 = [long](Get-HeadPlcSimCount 0)
+            return $c
+        }
+        New-AbortedWorld 2
+        Invoke-SimTicks 100
+        Set-HeadPlcSimRunOn $runOn
+        $c = Invoke-InitOnce (New-Call '' '1')
+        return $c
+    } finally {
+        $script:HeadPlcInitMarginMs = $saved
+    }
+}
+$script:caseDefs['raise_within'] = { Invoke-RaiseBoundCase 600 300.0 'auto' }
+$script:caseDefs['raise_timeout'] = { Invoke-RaiseBoundCase 100 600.0 'auto' }
+$script:caseDefs['assist_within'] = { Invoke-RaiseBoundCase 2000 1000.0 'assist' }
+$script:caseDefs['assist_timeout'] = { Invoke-RaiseBoundCase 100 5000.0 'assist' }
+try {
+    $rw = Get-Case 'raise_within'
+    Check ($rw.ok -and (Test-SameSet $rw.raised @(1)) -and (-not [bool]$rw.r.timed_out)) ('(G3) an auto-raise that stays BUSY 300 ms past its 550 ms profile finishes inside its bound (550 + 600 = 1150 ms; the wait also covers the 100 ms of the write and the acknowledgement): raised, not timed out (' + $rw.msg + ')')
+    $rt = Get-Case 'raise_timeout'
+    Check ($rt.ok -and [bool]$rt.r.timed_out -and (@($rt.raised).Count -eq 0)) '(G3) an auto-raise that stays BUSY 600 ms past its profile misses its bound (550 + 100 = 650 ms): timed_out is set and nothing is believed raised'
+    Check (@($rt.r.steps | Where-Object { [string]$_ -match 'the auto-raise of nozzle 1 did not finish within 650 ms \(last state ACKED\)' }).Count -eq 1) ('(G3) ... the steps say the raise did not finish within 650 ms, in the bound the plan computed (' + (@($rt.r.steps) -join ' | ') + ')')
+    Check (($rt.ms -ge 650.0) -and ($rt.ms -lt 4000.0)) ('(G3) ... the wait ended at the bound and not at the end of the move (' + $rt.ms + ' model ms for the whole sequence)')
+    Check ((@($rt.undeclared) -contains 1) -and (@($rt.homed) -notcontains 1)) ('(G3) ... nozzle 1 is not homed and stays undeclared (' + (@($rt.undeclared) -join ',') + ')')
+    Check ((-not $rt.resetWin) -and ([string]$rt.rx[$rt.rx.Count - 1] -match '^LEASE .* resetwin=0 ')) '(G3) ... the Reset window is closed, and the last line is the LEASE that says so'
+    Check (($null -ne $rt.r.journal) -and [bool]$rt.r.journal.data.timed_out -and (Test-SameSet $rt.r.journal.data.declared @(3))) '(G3) ... the sequence went on and declared nozzle 3, and the row of head.reset_declared carries timed_out'
+    Check ([bool]$rt.r.timed_out -and ($rt.msg -match 'did not finish')) ('(G3) ... the message the operator reads says the raise did not finish (' + $rt.msg + ')')
+    Check ($rt.count0 -lt 0) ('(G3) ... the fake''s axis 0 is still below 0 when the sequence ends: the bound, not the move, ended the wait (count ' + $rt.count0 + ')')
+    $aw = Get-Case 'assist_within'
+    Check ($aw.ok -and (Test-SameSet $aw.assisted @(2)) -and ((Get-ReqCount $aw 'MOVE_REL') -eq 1)) '(G3) an assisted raise that stays BUSY 1 s past its profile finishes inside its bound (850 + 2000 ms): assisted names nozzle 2'
+    $at = Get-Case 'assist_timeout'
+    Check ($at.ok -and ((Get-ReqCount $at 'MOVE_REL') -eq 1) -and (@($at.assisted).Count -eq 0)) '(G3) an assisted raise that stays BUSY 5 s past its profile misses its bound (850 + 100 ms): it was sent, and nothing is believed assisted'
+    Check (@($at.r.steps | Where-Object { [string]$_ -match 'the assisted raise of nozzle 2 did not finish \(last state ACKED\)' }).Count -eq 1) ('(G3) ... the steps say the assisted raise did not finish (' + (@($at.r.steps) -join ' | ') + ')')
+    Check ((Test-SameSet $at.undeclared @(2)) -and (-not $at.resetWin)) '(G3) ... nozzle 2 stays undeclared and the Reset window is closed'
+} catch {
+    'FAIL  (G3) threw: ' + $_.Exception.Message
+    $fails = $fails + 1
+}
+
 # ============ (H) the valves, the status block, the CFG source, the bound, the journal, and the real Invoke-HeadInit ============
 $script:caseDefs['valve_clear'] = {
     New-InitWorld
@@ -1168,6 +1223,24 @@ Test-MutantW 'journal-row-drops-the-policy' 'New-HeadPlcInitJournalRow' 'valve_p
 )
 Test-MutantW 'status-block-without-the-policy' 'Get-HeadPlcStatusBlock' '$blk.valve_policy = Get-HeadPlcValvePolicyStatus $hl ([double](Get-MonoMs))' '$null = 0' @(
     @{ name = 'the-block-reads-the-policy-back'; run = { $o = Get-Case 'j_status'; ($o.hold.state -ceq 'readback') -and ($o.drop.state -ceq 'readback') -and ($o.mismatch_hold.state -ceq 'mismatch') } }
+)
+
+# ---- g1-50: the bounds of the raises ----
+Test-MutantW 'margin-sign-flipped' 'Get-HeadPlcInitBoundMs' '$t = $t + $marginMs' '$t = $t - $marginMs' @(
+    @{ name = 'a-raise-inside-its-bound-is-not-timed-out'; run = { $o = Get-Case 'raise_within'; $o.ok -and (Test-SameSet $o.raised @(1)) -and (-not [bool]$o.r.timed_out) } }
+)
+Test-MutantW 'bound-ignored-by-the-wait' 'Wait-HeadPlcInitMove' '$ms = [int][Math]::Min([long]$boundMs, [long]$script:HeadPlcInitMaxMs)' '$ms = [int][long]$script:HeadPlcInitMaxMs' @(
+    @{ name = 'the-auto-raise-wait-ends-at-its-bound'; run = { $o = Get-Case 'raise_timeout'; [bool]$o.r.timed_out -and ($o.ms -lt 4000.0) } },
+    @{ name = 'the-assisted-raise-wait-ends-at-its-bound'; run = { $o = Get-Case 'assist_timeout'; (@($o.assisted).Count -eq 0) } }
+)
+Test-MutantW 'timed-out-not-recorded' 'Invoke-HeadInitPlc' '$res.timed_out = ([string]$w2.how -ceq ''timeout'')' '$res.timed_out = $false' @(
+    @{ name = 'the-result-and-the-row-carry-timed-out'; run = { $o = Get-Case 'raise_timeout'; [bool]$o.r.timed_out -and [bool]$o.r.journal.data.timed_out } }
+)
+Test-MutantW 'timed-out-raise-believed-done' 'Invoke-HeadInitPlc' 'if ([string]$w2.state -ceq ''DONE'') {' 'if ($true) {' @(
+    @{ name = 'nothing-is-raised-when-the-bound-is-missed'; run = { $o = Get-Case 'raise_timeout'; (@($o.raised).Count -eq 0) -and [bool]$o.r.timed_out } }
+)
+Test-MutantW 'timed-out-assisted-raise-believed-done' 'Invoke-HeadInitPlc' 'if ([string]$w3.state -ceq ''DONE'') {' 'if ($true) {' @(
+    @{ name = 'nothing-is-assisted-when-the-bound-is-missed'; run = { $o = Get-Case 'assist_timeout'; (@($o.assisted).Count -eq 0) } }
 )
 
 # The temporary directory of the model world and the end of the run.

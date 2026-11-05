@@ -18,6 +18,15 @@
 # backend set to 'plc-sim', then to 'refused'. Under each, the server's own Send-Head-Udp guard runs (through the stand-in below), and
 # no vendor head frame may be recorded. The vendor-udp replay with headplc.ps1 loaded is not added in S3b. The two replays above are unchanged. The 16 test scripts that define a Send-Head-Udp
 # stand-in of their own are not edited, and this one is the 17th definer.
+# [Combined review fix, report item r1-39 (2026-11-05): the sentence "is not added in S3b" stays true of S3b and was never made good. webui-server.ps1 dot-sources headplc.ps1 whenever it exists,
+# so the default vendor-udp server always has its functions and its load-time $script: state, and no replay ran that way. It is now the THIRD vendor replay, label 'vendor-udp+headplc':
+# headplc.ps1 is loaded at script scope, the backend variables are the server's own top-level defaults (read from webui-server.ps1 by its syntax tree, which is what the server holds
+# when there is no head-backend.json), the scenarios run with every assertion on, the cycle runs in phase 2 under it too, and the capture must equal the other two and the SAME golden. A
+# static check also fails if a function that headplc.ps1 defines has the name of a server function or of one of this file's own stand-ins (a later definition would silently win).]
+#
+# -Reference (r1-39): the golden is bootstrapped from the tree of commit 9a657ae, the last commit before step S1, and not from the tip, because a capture of the tip taken by the tip's
+# own test checks the tip against itself. -Reference says the tree given by -Root is such a checkout: it has no headplc.ps1 and no guard, so the replays that need them are skipped
+# (an "info:" line says so) and -WriteGolden is allowed. Without -Reference a missing headplc.ps1 is a FAIL. scripts/golden/README.md has the commands.
 #
 # HOW IT RUNS. Nothing is sent and no socket, listener, runspace or controller exists: the server's own functions are loaded by AST
 # extraction of webui-server.ps1 as it is when the test runs (scripts/lib/load_server.ps1, as the other tests do), the real route
@@ -57,7 +66,7 @@
 # enforces a travel limit (the soft limits live only in the server); racking (Y1 against Y2) is undetected; the vendor boards
 # acknowledge nothing, so a Z height is a belief; the head leg of a software stop reaches no device today (the vendor head board
 # burned on 2026-10-29, and the head PLC is not fitted); and the effect of 106r on a Z lift is unproven.
-param([string]$Root = (Join-Path $PSScriptRoot '..'), [switch]$WriteGolden, [string]$Culture = 'fa-IR')
+param([string]$Root = (Join-Path $PSScriptRoot '..'), [switch]$WriteGolden, [string]$Culture = 'fa-IR', [switch]$Reference)
 $ErrorActionPreference = 'Stop'
 if ($Culture -ne '') {
     [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo($Culture)
@@ -415,10 +424,62 @@ foreach ($m in $modes) {
 # is the capture: no vendor head frame may be recorded under either PLC backend, and the gantry frames are still there, so the replay ran.
 # The golden file is neither read nor written by this block. Phase 2 below applies its own modes again.
 $headplcFile = Join-Path $Root 'headplc.ps1'
-if (Test-Path -LiteralPath $headplcFile) { . $headplcFile }
+$headplcLabel = 'vendor-udp+headplc'
+$headplcPresent = (Test-Path -LiteralPath $headplcFile)
+if ($Reference) {
+    'info: -Reference: this tree is read as a checkout from before step S3 (no headplc.ps1, no guard), so the replays that need headplc.ps1 are skipped; such a tree is only used to bootstrap the golden (scripts/golden/README.md)'
+} else {
+    Check $headplcPresent 'headplc.ps1 is in the tree: webui-server.ps1 dot-sources it whenever it exists, so the shipped server always has it and the replays below load it'
+    if ($headplcPresent) { . $headplcFile }
+}
+
+# Combined review fix (r1-39): a function name is defined by headplc.ps1 and also by the server or by this file's stand-ins. In the shipped process headplc.ps1 is loaded first
+# and the server's definitions win; here the load order is the other way round, so the replay below is faithful only while no name is defined in both.
+function Get-NameCollisions($a, $b) {
+    $seen = @{}
+    foreach ($n in @($a)) { $seen[([string]$n).ToLowerInvariant()] = $true }
+    $out = @()
+    foreach ($n in @($b)) { if ($seen.ContainsKey(([string]$n).ToLowerInvariant())) { $out += [string]$n } }
+    return @($out)
+}
+function Get-FileFunctionNames([string]$path) {
+    $tk = $null
+    $er = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tk, [ref]$er)
+    return @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false) | ForEach-Object { $_.Name })
+}
+Check ((@(Get-NameCollisions @('Send-Head-Udp', 'X-Only') @('send-head-udp', 'Y')).Count -eq 1) -and (@(Get-NameCollisions @('A') @('B')).Count -eq 0)) 'the name-collision test is case-insensitive, as PowerShell is, and finds nothing between disjoint lists'
+if ($headplcPresent -and (-not $Reference)) {
+    $plcNames = @(Get-FileFunctionNames $headplcFile)
+    $srvNames = @(Get-ServerFunctionNames $srv 'server') + @(Get-ServerFunctionNames $srv 'cycle')
+    $ownNames = @(Get-FileFunctionNames $PSCommandPath)
+    $c1 = @(Get-NameCollisions $plcNames $srvNames)
+    $c2 = @(Get-NameCollisions $plcNames $ownNames)
+    Check (($plcNames.Count -gt 100) -and ($c1.Count -eq 0)) ('headplc.ps1 defines ' + $plcNames.Count + ' functions and none has the name of a function of webui-server.ps1 or cycle.ps1' + $(if ($c1.Count -gt 0) { ' (collisions: ' + ($c1 -join ', ') + ')' } else { '' }))
+    Check ($c2.Count -eq 0) ('... and none has the name of one of this file''s own functions or stand-ins' + $(if ($c2.Count -gt 0) { ' (collisions: ' + ($c2 -join ', ') + ')' } else { '' }))
+}
+
+# The third vendor replay (r1-39): the backend variables as the server holds them when there is no head-backend.json (webui-server.ps1, the first top-level assignments of
+# $script:headBackend, headBackendWhy and headBackendPre), read from the server's syntax tree; headplc.ps1 is already loaded above, at script scope.
+function Set-ServerDefaultBackend {
+    $v = Get-GoldenValues @('script:headBackend', 'script:headBackendWhy', 'script:headBackendPre')
+    $script:headBackend = $v['script:headBackend']
+    $script:headBackendWhy = $v['script:headBackendWhy']
+    $script:headBackendPre = $v['script:headBackendPre']
+}
+$headplcMode = @{ label = $headplcLabel; apply = { Set-ServerDefaultBackend } }
+if ($headplcPresent -and (-not $Reference)) {
+    & $headplcMode.apply
+    Check (([string]$script:headBackend -ceq 'vendor-udp') -and ([string]$script:headBackendWhy -ceq 'no head-backend.json') -and ([string]$script:headBackendPre -ceq '')) ('the server''s own defaults, with no head-backend.json, are headBackend vendor-udp (' + $script:headBackendWhy + ')')
+    $script:guardReplay = $false
+    $script:rec = New-Object System.Collections.ArrayList
+    foreach ($sc in $scenarios) { Invoke-Scenario $sc $headplcLabel }
+    $capture[$headplcLabel] = $script:rec
+}
 $plcCapture = @{}
 $plcReturns = @{}
 foreach ($plcMode in @('plc-sim', 'refused')) {
+    if ($Reference) { break }
     $script:headBackend = $plcMode
     $script:guardReplay = $true
     $script:rec = New-Object System.Collections.ArrayList
@@ -430,6 +491,7 @@ foreach ($plcMode in @('plc-sim', 'refused')) {
     $plcReturns[$plcMode] = @($script:guardReturns)
 }
 foreach ($plcMode in @('plc-sim', 'refused')) {
+    if ($Reference) { break }
     $headFrames = @($plcCapture[$plcMode] | Where-Object { $_.Contains(' head ') })
     $gantryFrames = @($plcCapture[$plcMode] | Where-Object { $_.Contains(' gantry ') })
     # The recorder above is the stand-in's vendor branch, which the guard replay never reaches, so "no head frame" alone cannot fail
@@ -450,7 +512,9 @@ try {
     . ([scriptblock]::Create((Get-ServerFunctionText $srv)))
     New-Item -ItemType Directory -Path $simDir | Out-Null
     . (Join-Path $PSScriptRoot 'sim/machine_sim.ps1')
-    foreach ($m in $modes) {
+    $phase2Modes = @($modes)
+    if ($capture.ContainsKey($headplcLabel)) { $phase2Modes += $headplcMode }
+    foreach ($m in $phase2Modes) {
         & $m.apply
         $script:scn = 'cycle'
         try {
@@ -576,6 +640,10 @@ Test-CaptureShape $capture['unset'] 'the replay with headBackend undefined'
 Test-CaptureShape $capture['vendor-udp'] 'the replay with headBackend = vendor-udp'
 # The two replays against each other first: a difference there is the backend setting changing a frame, and says so plainly.
 Compare-Lines $capture['unset'] $capture['vendor-udp'] 'headBackend vendor-udp against headBackend undefined'
+if ($capture.ContainsKey($headplcLabel)) {
+    Test-CaptureShape $capture[$headplcLabel] 'the replay with headplc.ps1 loaded and headBackend as the server holds it by default (vendor-udp)'
+    Compare-Lines $capture['unset'] $capture[$headplcLabel] 'headplc.ps1 loaded with the server''s default backend against headBackend undefined'
+}
 $modesAgree = ($script:fails -eq 0)
 
 if ($WriteGolden) {
@@ -603,6 +671,7 @@ if ($WriteGolden) {
     Check ($golden.high -eq 0) ($GoldenRel + ' is plain ASCII (' + $golden.high + ' byte(s) above 127)')
     Compare-Lines $golden.lines $capture['unset'] 'the golden file against the replay with headBackend undefined'
     Compare-Lines $golden.lines $capture['vendor-udp'] 'the golden file against the replay with headBackend = vendor-udp'
+    if ($capture.ContainsKey($headplcLabel)) { Compare-Lines $golden.lines $capture[$headplcLabel] 'the golden file against the replay with headplc.ps1 loaded and the server''s default backend' }
     if ($script:fails -gt 0) {
         'The capture of this run, for a deliberate change (scripts/golden/README.md says when that is allowed):'
         Write-Capture $capture['unset']

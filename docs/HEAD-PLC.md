@@ -155,27 +155,41 @@ supply is already in its set of untrusted old-chain parts. What is added is a ch
 Recording a value passes no gate. `docs/SAFETY-RESIDUALS.md` (2026-11-06, head board burn) has the entry, and bench
 card A2 (`head-plc/bench/BENCH-FA.md`) carries the steps.
 
-**Note to G1, 2026-11-06 (evidence, second): the old board's 24 V main current path burned, was bridged and burned again (rule R10, 6.1).**
+**Note to G1, 2026-11-06 (evidence, second): the old board's 24 V main current path burned, was connected again and burned again (rule R10, 6.1).**
 hamed reported on 2026-11-06 that he found the cause: the newly installed stepper motors apparently needed more
 current; the driver board has no problem; a wire on the controller board, seen from the back, was burned; he
-bridged it and after the reset it burned again. Asked what it is, he said the "24 V main current". That is REPORTED:
-no photo of the burned place has been seen and nothing is measured. It is a **lead** for the burn, now the main one,
-and not a finding. It does not close the supply-display lead above, which stays open and unmeasured, and it does not
-refute the earlier lead (a failing driver on the PUL/DIR lines, 3.2): an overvoltage could have shorted a part, and
-a shorted part would burn the same path again after a repair. A burn that repeats right after a repair points to a
-fault on the load side of that path that is still there (INFERRED). G1's wording is unchanged and the old chain
-stays untrusted, including everything downstream of that path (the drivers fed through the header, the valves, the
-motor leads). What is added:
-- The old board is not powered again. It has no input fuse (photo), and a bridged feed is the fault path with its
-  last protection removed.
+connected it again (his word is "wasl-esh kardam", I connected it; "bridged" is this project's reading, and how, and
+with what, is unknown) and after the reset it burned again. Asked which pin or connector the burned path reaches
+(24 V, 5 V or a motor wire), he answered "24 V main current". That is REPORTED. No photo of the burned place has been
+seen (no evidence), nothing is measured, whether it is a printed trace or a loose wire is unknown, and so are what
+"the reset" was and whether the second burn is at the same place. It qualifies the earlier "no burn marks" report,
+which rested on a view of the front of the board: the burn he now reports is visible only from the back. It is a
+**lead** for the burn and not a finding. It is the newest report and better evidenced than the display figure above
+(an observation on the board, not a display); that ranks the kind of evidence only. It does not close the
+supply-display lead, which stays open and unmeasured, it does not replace the hypothesis of 3.2 (a failing driver on
+the PUL/DIR lines), which names a mechanism, and it does not refute it: an overvoltage could have shorted a part, and
+a shorted part would burn the same path again after a repair. A burn that repeats after a repair points to a fault on
+the load side that is still there, or to a path or a repair that cannot carry the load (INFERRED). G1's wording is
+unchanged and the old chain stays untrusted, including everything that may lie downstream of that path (the Z drivers
+fed through the header, INFERRED from labels and a photo; whether the R drivers and the valves were fed the same way
+is not known). What is added:
+- The old board is not powered again, and the burned place is not connected or bridged again. No fuse has been seen on
+  its 24 V input (photo of the front only; the back was never seen), so no fuse is known to protect that path. If a
+  repair is stronger than the part that burned, it removes the weakest point of the path (INFERRED).
 - The 24 V main current does not pass through the PLC board or any board that only carries signals. Each branch (Z
   drivers, R drivers, valves) is fed from the supply directly, with its own fuse (R10).
-- Before a branch is powered for the first time, the resistance between its 24 V and GND at its input is measured
-  with the power off and recorded. A reading that stays near zero ohms is a short: that branch is not powered.
-  No threshold is set, because no board's expected resistance is known.
+- Before a branch is powered for the first time: with the branch disconnected from the supply and from the other
+  branches, the supply unplugged from the mains and the capacitors discharged, the resistance between its 24 V and GND
+  at its input is read at time zero and after 5 s, and recorded (bench card A2 step 8, row A-02f). Suggested criteria
+  (engineering judgement, as in 6.2 and cards A4 and A7): steady below 10 ohm after 5 s is a short, and the branch is
+  not powered; between 10 and 100 ohm is unclear, the number is recorded and the branch is not powered until the project
+  answers. Only the short criterion is set; the expected resistance of these boards is not known. A normal reading is
+  not permission to power a branch and does not make an old-chain part trusted (G1). The old head board's own reading
+  is row A-11 (card A4), not A-02f.
 
 Recording a value passes no gate. `docs/SAFETY-RESIDUALS.md` (2026-11-06, head board burn: the burned 24 V main
-trace) has the entry, and bench card A2 (step 8, row A-02f) carries the measurement.
+trace; "trace" is the project's word, his is "wire") has the entry and its corrections, and bench card A2 (step 8, row
+A-02f) carries the measurement.
 
 ### 1.3 Gates and rules re-read against the 2026-11-02 evidence (added 2026-11-02): no gate passes
 
@@ -190,7 +204,7 @@ heading at line 5141).
 | **G0** E-stop reach, Z fall, isolator | Nothing. No page and no chat line touches the E-stop, the head supply, a carriage falling or a held part. | All three parts are still the owner's measurements. | NOT PASSED |
 | **G1** burn cause, or old chain untrusted | Nothing. No page touches the burn. | The old drivers, wiring, supply, motors, cables and connectors stay untrusted unless a measured fault is fixed. | NOT PASSED |
 | *Note to G1, 2026-11-06 (evidence)* | One REPORTED, UNMEASURED lead: the supply's display shows 36 V for a 24 V setting and 18 V for 12 V (exactly 1.5 times); the old board's LED went off after about an hour of correct rotation with the new motors; no burn marks. The converter on the old board is INFERRED to be a TPS54331 from the silk "54331" (30 V absolute maximum as supplied, not re-read here), and all its electrolytics are 25 V. | Nobody has measured the supply, and the display or the supply may be what is faulty. The burn cause is not found, the earlier lead (a failing driver on the PUL/DIR lines) is not refuted, and the old chain stays untrusted. The pre-power check (1.2, R9) is a measurement the owner makes; a recorded value passes nothing. | NOT PASSED |
-| *Note to G1, 2026-11-06 (evidence, second)* | One REPORTED lead, now the main one: hamed says the old board's "24 V main current" path (a wire seen from the back of the controller board) burned, was bridged and burned again after the reset, and that the new motors apparently needed more current. No photo, no measurement. | A repeat burn after a repair points to a fault downstream that is still there (INFERRED), not to a transient. The cause is not found, the supply-display lead and the failing-driver lead are not refuted, and the old chain stays untrusted. R10 (24 V main current not through the PLC board, fused branches) and the power-off resistance of each branch are requirements and measurements for the owner; a recorded value passes nothing. | NOT PASSED |
+| *Note to G1, 2026-11-06 (evidence, second)* | One REPORTED lead, the newest: hamed says the old board's "24 V main current" path (a wire seen from the back of the controller board) burned, was connected again and burned again after the reset, and that the new motors apparently needed more current. No photo, no measurement. It qualifies "no burn marks", which rested on a view of the front. | A repeat burn after a repair points to a fault on the load side that is still there, or to a path or a repair that cannot carry the load (INFERRED). The cause is not found, the supply-display lead and the failing-driver lead are not refuted, none is ranked above another, and the old chain stays untrusted. R10 (24 V main current not through the PLC board, fused branches) and the power-off resistance of each branch are requirements and measurements for the owner; a recorded value passes nothing. | NOT PASSED |
 | **G2** header voltage and pinout measured and compatible | A claim to confirm: each plug is labelled `DIR+ DIR- PUL- PUL+`, the output is "differential", and the factory says "do not connect 24 V" (§25.9). The 16 pulse and direction pairs are named (§25.2). | No physical pin order, orientation, level, drive current or minimum pulse width is given, and nothing is measured. The old drivers' input stage is still unidentified (§9.3 item 1). A documented "differential" is not a compatibility result, and the rule against 24 V on a header pin stands. | NOT PASSED |
 | **G3** target state defined by the owner, then outputs measured at transitions | One chat line, "same as Mitsubishi" (CHAT, about 05:32 UTC), which names no state and no group. The manual is silent (a text search found no power-up statement, no "all outputs off" flag and no cable-loss text). A RUN/STOP slide switch is on the board and is now a thing to test. | The target state is still the owner's hold-or-drop decision. The chat line is not a number and is not a pass for any line. The parts of the question about an all-outputs-disabled flag and the time to the first scan got no answer. **Added later on 2026-11-02:** an UNATTRIBUTED text (about 10:18 UTC, §8.3) says the general outputs "hold" at STOP and after a pulled cable, which is the opposite of the lead's OFF reading of the chat line for `Y40` and up; if a communication stop leaves the PLC in STOP it conflicts with itself (the question asked it as a separate event), and it is not a number either. T3 carries both claims. | NOT PASSED |
 | **G4** concurrent axes, exact counts, independent ramps, at the needed and the target rates | Per-channel speed and ramp registers (DOC for Y0 to Y7; the Y10 to Y17 layout is INFERRED), CHAT per-axis rates (300 kHz for the first 8, 200 kHz for the last 8), instruction operand limits. Planning ceiling: 200 kHz per axis. | No concurrency, exact count, stop behaviour or independence is shown. Any total or CPU-load limit is unanswered. Whether the instructions accept Y10 to Y17 is not documented (footnotes name Y0 to Y7). PLSY and PLSR operands are not described. | NOT PASSED |
@@ -282,12 +296,14 @@ R6 to R8 are in 6.1.
   from it, and nothing here assumes the rail is 24 V. A real 36 V would be above the 25 V capacitors of the old
   board and above the silk limit of the 4-channel R driver board (VM 6 to 28 V, REPORTED), which it would destroy.
   The new board's own input range is not stated (above).
-- ⚠ **The 24 V main current does not go through this board (added 2026-11-06).** The old board carried the drivers'
-  and valves' 24 V through its own copper with no fuse, and hamed reports that this path burned, was bridged and burned
-  again (1.2). This board's input range, current rating and fuse are not stated (above), so it is not known to carry
-  that current and nothing here assumes it does. The drivers and the valves are fed from the supply on their own
-  fused branches, and this board takes a small branch of its own for logic (R10). Fuse sizes are not chosen: they
-  need each driver's set current and the number and current of the valves, none of which has been given.
+- ⚠ **The 24 V main current does not go through this board (added 2026-11-06).** The old board is INFERRED (from
+  labels and a photo, 1.2) to have carried the Z drivers' 24 V through its own header and copper; whether the R drivers
+  and the valves were fed the same way is not known. No fuse has been seen on its 24 V input (photo of the front only),
+  and hamed reports that the main 24 V path burned, was connected again and burned again (1.2). This board's input
+  range, current rating and fuse are not stated (above), so it is not known to carry that current and nothing here
+  assumes it does. The drivers and the valves are fed from the supply on their own fused branches, and this board takes
+  a small branch of its own for logic (R10). Fuse sizes are not chosen: they need each driver's set current and the
+  number and current of the valves, none of which has been given.
 
 ### 3.2 Pulse headers to the old drivers
 
@@ -303,7 +319,8 @@ R6 to R8 are in 6.1.
   differential pulse and direction inputs are still needed.
 - The old board's flat cable (FC-30P) carried Z1-Z12 signals next to 5V/GND/24V. A drive-path
   fault pushing 24 V back into the logic is the burn report's leading hypothesis (hypothesis
-  only; photo of the front only).
+  only; photo of the front only). [Added 2026-11-06: "leading" names a mechanism. The burned-path lead in 1.2 is the newest report and is better
+  evidenced than the display figure, but nothing is measured and none of these leads is ranked above another.]
 - ⚠⚠ **Never put 24 V on a header pin.** No series resistor value is given until the old driver
   model and its input stage are identified. Reference values differ by maker: the Leadshine
   DM542E wants 1 kohm at 12 V and 2 kohm at 24 V, while the DM556 ships set for 24 V with
@@ -318,11 +335,12 @@ R6 to R8 are in 6.1.
   isolation is not something the board is known to provide. How it is met (opto-isolated drivers, or an isolation
   stage between the headers and the drivers) is the owner's decision; nothing here chooses a part.
 - **Burned 24 V main path (added 2026-11-06).** The old board's flat cable carried Z1-Z12 signals beside 5V/GND/24V,
-  and the Z driver board took its 24 V from the board's 2x15 header, so the 24 V of all the Z drivers passed through
-  the old board's copper. hamed reports that the main 24 V path burned twice (1.2). In the new wiring the cable
-  between the PLC and a driver board carries signals, and a driver's 24 V comes to the driver from the supply
-  branch (R10). A fault in a power branch should then reach the PLC neither through its supply nor through its
-  signal lines (isolation, above). This is a design requirement and not a measurement; the burn cause is not found.
+  and the Z driver board is INFERRED (labels and a photo, not traced) to have taken its 24 V from the old board's
+  header, so the 24 V of the Z drivers would have passed through the old board's copper. hamed reports that the main
+  24 V path burned twice (1.2). In the new wiring the cable between the PLC and a driver board carries signals, and a
+  driver's 24 V comes to the driver from the supply branch (R10). A fault in a power branch should then reach the PLC
+  neither through its supply nor through its signal lines (isolation, above). This is a design requirement and not a
+  measurement; the burn cause is not found.
 
 ### 3.3 Enable (only if an enable line is wanted)
 
@@ -819,18 +837,24 @@ Thresholds below are engineering judgement, not from a source.
   the PLC board or through any board that only carries signals. Each branch (Z drivers, R drivers, valves) is fed from
   the supply directly and has its own fuse; the PLC takes a small branch of its own for logic and gives signals only,
   isolated (opto) from the driver side (3.2). Fuse sizes and wire gauge are not set here: they need each driver's set
-  current, the number of valves and each valve's current, none of which has been given. Before a branch is powered for
-  the first time, the resistance between its 24 V and GND at its input is measured with the power off and the
-  capacitors discharged, and recorded (bench card A2 step 8, row A-02f). A reading that stays near zero ohms is a
-  short and the branch is not powered; no threshold is set. A recorded value passes no gate. Reason: hamed reports
-  that the old board's 24 V main current path burned, was bridged and burned again (1.2), and that board had no fuse.
+  current, the number of valves and each valve's current, none of which has been given, and the project's advice on a
+  module's reference voltage does not size a fuse or a wire. Before a branch is powered for the first time, with the
+  branch disconnected from the supply and from the other branches, the supply unplugged from the mains and the
+  capacitors discharged, the resistance between its 24 V and GND at its input is read at time zero and after 5 s and
+  recorded (bench card A2 step 8, row A-02f). Suggested criteria, engineering judgement as in 6.2 and cards A4 and A7:
+  steady below 10 ohm after 5 s is a short and the branch is not powered; between 10 and 100 ohm is unclear, the number
+  is recorded and the branch is not powered until the project answers. Only the short criterion is set. A normal
+  reading is not permission to power a branch, powering waits for the project's answer, and a reading does not make an
+  old-chain part trusted (G1). The old head board's own reading is row A-11 (card A4). A recorded value passes no gate.
+  Reason: hamed reports that the old board's 24 V main current path burned, was connected again and burned again
+  (1.2), and no fuse has been seen on that board's 24 V input (photo of the front only).
 
 ### 6.2 Part A: find the burn cause (the new board stays in its box)
 
 1. Measure 0 V DC at the old driver power terminals first. Bus capacitors may still hold charge.
 2. Old head 24 V supply unloaded. FAIL above 25.0 V, investigate above 24.5 V (the old capacitors were 25 V and the report says never above 24 V). Add a scope capture of the 24 V at the board connector during E-stop press, driver power-up and any connector action, because a meter cannot see spikes. [Added 2026-11-06: the reading is made with a multimeter and recorded with the supply's label and the date, because the supply's own display is reported to show 1.5 times its setting and is not a measurement (R9). The same measurement is required before any new board is powered from this supply, not only in Part A.]
 3. Supply under a 0.5 A load (about 48 ohm, at least 25 W). Voltage should drop 1 V or less with no hiccup. Then press the E-stop and record what happens to the head and driver supply. (A 47 ohm resistor on 24 V dissipates about 12 W, so a 10 W part is over its rating.)
-4. Ohms from the dead board's 24 V input to GND, 5 V and 3.3 V, power off. A few ohms is a shorted part. [Added 2026-11-06: hamed reports that this board's 24 V main current path burned, was bridged and burned again, so a reading near zero ohms from the 24 V input to GND would point to the persistent fault the report suggests, and a reading that is open would mean the path burned open again; record either, with the side of the burned place the probe was on, in A-02f. This board is not powered again.]
+4. Ohms from the dead board's 24 V input to GND, 5 V and 3.3 V, power off. A few ohms is a shorted part. [Added 2026-11-06: hamed reports that this board's 24 V main current path burned, was connected again and burned again. A reading near zero ohms from the 24 V input to GND would be consistent with a persistent short (INFERRED). An open or high reading says nothing about the burned place by itself, because a healthy unpowered board also reads high; the burned place is tested by continuity across it. Record the reading in row A-11 (card A4, which has the method), with the side of the burned place the probe was on. Do not connect or bridge the burned place again. This board is not powered again.]
 5. Flex the drag-chain motor cables with both ends disconnected and watch the meter.
 6. Each motor alone, including the new SAMSR parts: coil A, coil B, coil to body. Two seller sources disagree (0.4 A, 6 ohm, 0.95 mH versus 0.5 A, 11 ohm, 3.3 mH). Read the motor label.
 7. Diode-test the old drivers unpowered. Photograph their current settings.

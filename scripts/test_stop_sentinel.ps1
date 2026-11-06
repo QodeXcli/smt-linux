@@ -93,6 +93,7 @@ $script:zmcLog = New-Object System.Collections.ArrayList
 $script:axisIdle = $false
 $script:rapidAt = $null
 $script:injectRapidMs = 0
+$script:idleQueryAt = New-Object System.Collections.ArrayList
 function Zmc-Exec([string]$c) {
     [void]$script:zmcLog.Add($c)
     if ($c -eq 'RAPIDSTOP(2)') {
@@ -102,7 +103,11 @@ function Zmc-Exec([string]$c) {
         $script:axisIdle = $true
         return ""
     }
-    if ($c -match '^\?IDLE\((\d)\)$') { return $(if ($script:axisIdle) { "-1" } else { "0" }) }
+    if ($c -match '^\?IDLE\((\d)\)$') {
+        # Re-review item 9: the first IDLE query of each pass of Wait-AxesIdle is stamped, so that the period of its poll can be read off the gaps (Measure-PollPeriodMs).
+        if ($Matches[1] -eq '0') { [void]$script:idleQueryAt.Add([double]$monoClock.Elapsed.TotalMilliseconds) }
+        return $(if ($script:axisIdle) { "-1" } else { "0" })
+    }
     return ""
 }
 $script:journal = New-Object System.Collections.ArrayList
@@ -744,17 +749,33 @@ function Measure-DoorFirstFrameMs([int]$port) {
     return $first
 }
 # Section 6's chain once: a STOP posted $delayMs ms into Wait-AxesIdle, and the ms from the POST to RAPIDSTOP(2); -1 when the wait did not end on the STOP or the POST was not answered 202. Wait-AxesIdle
-# looks for the STOP once every 50 ms, so a POST at a fixed delay always meets the same point of that cycle (50 ms into the wait the five samples were all 48 to 52 ms); the five delays below are
-# 20, 37, 54, 71 and 88 ms, which meet five different points of it, and the best of them is the one the poll was nearly due for.
-$idleDelays = @(20, 37, 54, 71, 88)
-function Measure-IdleStopMs([int]$delayMs) {
+# looks for the STOP once every 50 ms, so a POST at a fixed delay always meets the same point of that cycle (50 ms into the wait the five samples were all 48 to 52 ms). The delays below meet many different points of it.
+# Re-review of fix chain 2, item 9 (tests-04; docs/SAFETY-RESIDUALS.md, 2026-11-06, "re-review of fix chain 2: fixes, tests"): the five delays of rank 20 (20, 37, 54, 71 and 88 ms) met only three points of a 50 ms cycle and
+# the check took the best of them, which is the sample the poll was nearly due for, so it bounded the CHAIN (about 14 ms) and not the wait for the poll: a poll of 100 ms stayed green. The eight delays below are spaced 14 ms
+# (13 ms from the first to the second) over 100 ms, so that a poll of 50 ms meets all of its phases within 9 ms and a poll of up to 100 ms meets all of its phases within 14 ms, whatever the offset between the poster's
+# start and the wait's start. The WORST of the eight is held to one sleep of 50 ms (as this machine times it) plus an allowance for the chain, and the period of the poll itself is read off the gaps between its IDLE queries.
+$idleDelays = @(8, 22, 36, 49, 63, 77, 91, 105)
+function Measure-IdleStopMs([int]$delayMs, [string]$waiter = 'Wait-AxesIdle') {
     Wait-BoardsQuiet
     $script:axisIdle = $false; $script:rapidAt = $null; $script:zmcLog.Clear(); $script:journal.Clear()
     $pI = Start-DoorPoster $delayMs
-    $waitedI = Wait-AxesIdle 5000
+    $waitedI = & $waiter 5000
     Stop-DoorPoster $pI
     if (($null -eq $script:rapidAt) -or ($waitedI -ne $false) -or ([int]$pI.probe.code -ne 202)) { return -1.0 }
     return [double]($script:rapidAt - [double]$pI.probe.postedAt)
+}
+# The period of the poll of a wait ($waiter is Wait-AxesIdle or a copy of it): it runs for $runMs against axes that stay busy with nobody posting a STOP, and the median gap between the first IDLE queries of its passes
+# is returned in ms (-1 when fewer than 6 passes were seen).
+function Measure-PollPeriodMs([string]$waiter, [int]$runMs = 800) {
+    Wait-BoardsQuiet
+    $script:axisIdle = $false; $script:rapidAt = $null; $script:zmcLog.Clear(); $script:journal.Clear()
+    $script:idleQueryAt.Clear()
+    $null = & $waiter $runMs
+    $at = @($script:idleQueryAt.ToArray())
+    if ($at.Count -lt 6) { return -1.0 }
+    $gaps = @()
+    for ($q = 1; $q -lt $at.Count; $q++) { $gaps += [double]($at[$q] - $at[$q - 1]) }
+    return [double](Get-TimingMedianMs $gaps)
 }
 function Format-Samples($v) { return ((@($v) | ForEach-Object { '{0:N1}' -f [double]$_ }) -join ', ') }
 
@@ -768,11 +789,24 @@ $firstVerdict = Get-BestOfVerdict $firstSamples $tightBoundMs 1000.0 3
 Check ($firstVerdict.ok -eq $true) ('rank 20: the best of ' + $bestOfN + ' STOPs reaches a board within the tight bound of the POST, the worst within 1000 ms, no measurement missing') ("{0}; best {1:N1} ms, worst {2:N1} ms, tight bound {3:N0} ms, samples {4}" -f $firstVerdict.why, $firstVerdict.best, $firstVerdict.worst, $tightBoundMs, (Format-Samples $firstSamples))
 "info: first board frame after the POST, {0} STOPs (ms): {1}; best {2:N1}, worst {3:N1}; the tight bound is {4:N0} ms (10 x the baseline median of {5:N2} ms, not below {6:N0} ms)" -f $bestOfN, (Format-Samples $firstSamples), $firstVerdict.best, $firstVerdict.worst, $tightBoundMs, (Get-TimingMedianMs $baseSamples), $tightFloorMs
 
+# Re-review item 9: what a sleep of 50 ms costs on THIS machine (the median of nine), which is what the poll can be expected to take here; Linux gives about 51 ms, a Windows timer tick of 15.6 ms rounds it up to about 62 ms.
+$sleepSamples = @()
+for ($ks = 0; $ks -lt 9; $ks++) { $swK = [System.Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Milliseconds 50; $sleepSamples += [double]$swK.Elapsed.TotalMilliseconds }
+$sleep50Ms = Get-TimingMedianMs $sleepSamples
+# The allowance for the chain and for scheduler noise. 30 ms is the tightest value that is still well clear of both sides in the runs recorded in docs/SAFETY-RESIDUALS.md (2026-11-06, "re-review of fix chain 2: fixes, tests, addendum"):
+# the worst of the eight STOPs of the real poll was 46.8 to 54.4 ms (a sleep of 50 ms here takes 50.3 ms), and the worst of the eight of a poll of 100 ms can never be below about 100 - 14 + the chain, which is 94.6 ms or more there.
+# The report's own suggestion, a cap of 3 x the poll (150 ms), would pass a poll of 100 ms, so it is not used.
+$idleAllowanceMs = 30.0
+$idleWorstBoundMs = $sleep50Ms + $idleAllowanceMs
+$pollBoundMs = 1.5 * $sleep50Ms
 $idleSamples = @()
-for ($bi2 = 0; $bi2 -lt $bestOfN; $bi2++) { $idleSamples += (Measure-IdleStopMs ([int]$idleDelays[$bi2])) }
-$idleVerdict = Get-BestOfVerdict $idleSamples $tightBoundMs 1000.0 3
-Check ($idleVerdict.ok -eq $true) ('rank 20: the best of ' + $bestOfN + ' STOPs posted during Wait-AxesIdle reaches RAPIDSTOP(2) within the tight bound of the POST, the worst within 1000 ms') ("{0}; best {1:N1} ms, worst {2:N1} ms, tight bound {3:N0} ms, samples {4}" -f $idleVerdict.why, $idleVerdict.best, $idleVerdict.worst, $tightBoundMs, (Format-Samples $idleSamples))
-"info: RAPIDSTOP(2) after the POST during Wait-AxesIdle, {0} STOPs (ms): {1}; best {2:N1}, worst {3:N1}" -f $bestOfN, (Format-Samples $idleSamples), $idleVerdict.best, $idleVerdict.worst
+foreach ($dl in $idleDelays) { $idleSamples += (Measure-IdleStopMs ([int]$dl)) }
+$idleVerdict = Get-BestOfVerdict $idleSamples $tightBoundMs $idleWorstBoundMs 3
+Check ($idleVerdict.ok -eq $true) ('rank 20 and re-review item 9: the best of ' + $idleDelays.Count + ' STOPs posted during Wait-AxesIdle, over a full poll, reaches RAPIDSTOP(2) within the tight bound of the POST (the chain), and the worst within one sleep of 50 ms plus the allowance (the wait for the poll)') ("{0}; best {1:N1} ms, worst {2:N1} ms, tight bound {3:N0} ms, samples {4}" -f $idleVerdict.why, $idleVerdict.best, $idleVerdict.worst, $tightBoundMs, (Format-Samples $idleSamples))
+("info: RAPIDSTOP(2) after the POST during Wait-AxesIdle, {0} STOPs (ms): {1}; best {2:N1}, worst {3:N1}; the worst bound is {4:N1} ms (a sleep of 50 ms takes a median of {5:N1} ms here, plus {6:N0} ms for the chain)" -f $idleDelays.Count, (Format-Samples $idleSamples), $idleVerdict.best, $idleVerdict.worst, $idleWorstBoundMs, $sleep50Ms, $idleAllowanceMs)
+$pollReal = Measure-PollPeriodMs 'Wait-AxesIdle'
+Check (($pollReal -gt 0) -and ($pollReal -le $pollBoundMs)) 're-review item 9: the poll of Wait-AxesIdle takes a median of no more than 1.5 sleeps of 50 ms between passes (the wait for the poll is bounded at its source)' ("median {0:N1} ms between passes, bound {1:N1} ms" -f $pollReal, $pollBoundMs)
+"info: the poll of Wait-AxesIdle: a median of {0:N1} ms between the first IDLE queries of its passes (the bound is {1:N1} ms, 1.5 x {2:N1} ms)" -f $pollReal, $pollBoundMs, $sleep50Ms
 
 # The mutants. (1) A door that waits 200 ms before it starts the STOP: the text of the worker with a Start-Sleep put at the top of Invoke-SentinelDoor, started on a port of its own beside the real one.
 $workerText = $stopSentinelWorker.ToString()
@@ -807,10 +841,30 @@ if ($sleepHits -eq 1) {
 # (2) RAPIDSTOP(2) 200 ms late: the ZMC stand-in waits before it stamps the command.
 $script:injectRapidMs = 200
 $lateSamples = @()
-for ($bi3 = 0; $bi3 -lt $bestOfN; $bi3++) { $lateSamples += (Measure-IdleStopMs ([int]$idleDelays[$bi3])) }
+foreach ($dl3 in $idleDelays) { $lateSamples += (Measure-IdleStopMs ([int]$dl3)) }
 $script:injectRapidMs = 0
-$lateVerdict = Get-BestOfVerdict $lateSamples $tightBoundMs 1000.0 3
+$lateVerdict = Get-BestOfVerdict $lateSamples $tightBoundMs $idleWorstBoundMs 3
 Check (($lateVerdict.ok -eq $false) -and ($lateVerdict.best -ge 150.0)) 'rank 20 mutant: with RAPIDSTOP(2) 200 ms late the best-of check FAILS (the 250 ms single-sample bound would have passed it)' ("{0}; best {1:N1} ms, samples {2}" -f $lateVerdict.why, $lateVerdict.best, (Format-Samples $lateSamples))
+
+# (3) Re-review item 9: a poll of 100 ms instead of 50. The text of the server's own Wait-AxesIdle, with its name changed and its one Start-Sleep of 50 ms made 100, is defined beside the real one and run through the same two measurements:
+# the period of its poll, and the eight STOPs over a full poll. The old five delays and the 1000 ms cap passed it (worst 81 ms against 50 ms in the report); both new checks must fail it.
+$waitFn = @($top | Where-Object { ($_ -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($_.Name -eq 'Wait-AxesIdle') })
+$waitFnText = $(if ($waitFn.Count -eq 1) { [string]$waitFn[0].Extent.Text } else { '' })
+$pollFrom = 'Start-Sleep -Milliseconds 50'
+$pollNameFrom = 'function Wait-AxesIdle('
+$pollHits = ([regex]::Matches($waitFnText, [regex]::Escape($pollFrom))).Count
+$pollNameHits = ([regex]::Matches($waitFnText, [regex]::Escape($pollNameFrom))).Count
+Check (($pollHits -eq 1) -and ($pollNameHits -eq 1)) 're-review item 9 mutant: the text to make the poll 100 ms (the one Start-Sleep of 50 ms of Wait-AxesIdle, and its name) is in the function exactly once' "$pollHits sleeps, $pollNameHits names"
+if (($pollHits -eq 1) -and ($pollNameHits -eq 1)) {
+    . ([scriptblock]::Create($waitFnText.Replace($pollNameFrom, 'function Wait-AxesIdleSlowPoll(').Replace($pollFrom, 'Start-Sleep -Milliseconds 100')))
+    $pollSlow = Measure-PollPeriodMs 'Wait-AxesIdleSlowPoll'
+    Check ($pollSlow -gt $pollBoundMs) 're-review item 9 mutant: with the poll at 100 ms the poll-period check FAILS' ("median {0:N1} ms between passes, bound {1:N1} ms" -f $pollSlow, $pollBoundMs)
+    $pollSamples = @()
+    foreach ($dl4 in $idleDelays) { $pollSamples += (Measure-IdleStopMs ([int]$dl4) 'Wait-AxesIdleSlowPoll') }
+    $pollVerdict = Get-BestOfVerdict $pollSamples $tightBoundMs $idleWorstBoundMs 3
+    Check (($pollVerdict.ok -eq $false) -and ($pollVerdict.worst -ge $idleWorstBoundMs)) 're-review item 9 mutant: with the poll at 100 ms the eight STOPs over a full poll FAIL the worst bound (the old five delays and the 1000 ms cap passed it)' ("{0}; best {1:N1} ms, worst {2:N1} ms, worst bound {3:N1} ms, samples {4}" -f $pollVerdict.why, $pollVerdict.best, $pollVerdict.worst, $idleWorstBoundMs, (Format-Samples $pollSamples))
+    "info: with the poll at 100 ms: a median of {0:N1} ms between passes, STOPs (ms): {1}" -f $pollSlow, (Format-Samples $pollSamples)
+}
 
 # ================================ 7. the listener closes on shutdown ================================
 $stopSync.run = $false

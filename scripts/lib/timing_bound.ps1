@@ -22,6 +22,10 @@
 # samples as asked for. A scheduler stall delays some samples; it does not delay all five by 200 ms, and a chain that is 200 ms slower does. The single-sample checks stay as they were (the
 # 250 to 1000 ms bound is what a stall of a whole run is held to).
 
+# [Re-review of fix chain 2, item 9 (tests-04): the best-of check bounds the CHAIN and not the wait for a poll. A STOP posted just before a poll tick is the best sample whatever the length of the poll, and a longer poll moved
+# only the later samples. scripts/test_stop_sentinel.ps1 now posts its STOPs over a full poll, calls Get-BestOfVerdict with one sleep of 50 ms plus an allowance as the worst cap (not 1000 ms), and reads the period of the poll
+# off the gaps between its IDLE queries. The rank 20 sentence "a chain that is 200 ms slower does" is about the chain; the poll has its own two checks there.]
+
 # The median of the values that are not negative (a negative sample is a failed measurement, as -1 is in the tests); 0 when there are none.
 function Get-TimingMedianMs([double[]]$values) {
     $v = @($values | Where-Object { $_ -ge 0 })

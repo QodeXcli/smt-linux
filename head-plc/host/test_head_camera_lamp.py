@@ -15,6 +15,11 @@ camera_service.py by its syntax tree, takes the constants and the functions of t
 "/api/camera/light" route, and runs that text in a namespace of its own: send_udp is a stub that records the frame and sends nothing, and no socket
 is opened. The code under test is the file's text, not a copy: a mutant edits that text and the checks must fail.
 
+Regression review rank 23 (docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: server"). The sample files of this test are no longer a list of its own: they are the
+rows of scripts/fixtures/head_backend_samples.json, which scripts/test_head_backend_resolve.ps1 reads too and resolves with the server's own Resolve-HeadBackend. A row says whether
+the server resolves the file to vendor-udp, and read_head_backend_is_vendor() must say the same on every row: a file that the server refuses must never read as vendor here.
+The table is verified under pwsh 7.4 only (Windows PowerShell 5.1 was not run). The depth rows are not in the table (the limits of the two readers differ by version) and are checked here.
+
 Run from the repository root:  python3 -I -m unittest discover -s head-plc/host -p 'test_head_*.py' -v
 scripts/test_head_plc_python.ps1 runs that command and fails on a skipped test and on zero tests. No test here is skipped.
 """
@@ -59,11 +64,12 @@ def _top(name, kinds):
 
 def _lamp_text():
     parts = []
-    for name in ("HEAD_BACKEND_TOP_KEYS", "LAMP_NO_DRIVER_TEXT", "HEAD_BACKEND_AT_START"):
+    for name in ("HEAD_BACKEND_TOP_KEYS", "HEAD_BACKEND_MAX_DEPTH", "LAMP_NO_DRIVER_TEXT", "HEAD_BACKEND_AT_START"):
         hits = _top(name, (ast.Assign,))
         assert len(hits) == 1, name
         parts.append(_segment(hits[0]))
-    for name in ("head_backend_file", "decode_head_backend_bytes", "no_case_variant_names", "read_head_backend_is_vendor", "head_backend_is_vendor", "set_camera_light"):
+    for name in ("head_backend_file", "decode_head_backend_bytes", "refuse_json_constant", "head_backend_nests_too_deep", "no_case_variant_names",
+                 "read_head_backend_is_vendor", "head_backend_is_vendor", "set_camera_light"):
         hits = _top(name, (ast.FunctionDef,))
         assert len(hits) == 1, name
         parts.append(_segment(hits[0]))
@@ -180,65 +186,40 @@ def _with_env(value):
     return _Env()
 
 
-VENDOR_FILES = {
-    "vendor-udp": '{"schema":1,"head":{"backend":"vendor-udp"}}',
-    "vendor-udp with plc and link keys": '{"schema":1,"head":{"backend":"vendor-udp"},"plc":{},"link":{}}',
-}
-# Report item g1-10: vendor-udp files the server accepts (File.ReadAllText honours a byte order mark), as the bytes a Windows PowerShell 5.1 redirection or a Notepad
-# "Unicode" save writes. camera_service.py decoded them as UTF-8, raised, and read them as "not vendor".
+# The samples: the rows of the table that the server's test reads too (see the docstring). A row is the bytes of a file, as UTF-8 text without a byte order mark or as hex, and
+# whether the server resolves it to vendor-udp. The four dictionaries are views of the table with the names this file has always used.
+SAMPLES_PATH = os.path.join(ROOT, "scripts", "fixtures", "head_backend_samples.json")
+RESOLVE_TEST_PATH = os.path.join(ROOT, "scripts", "test_head_backend_resolve.ps1")
+
+
+def _load_samples():
+    with open(SAMPLES_PATH, "rb") as f:
+        raw = f.read()
+    doc = json.loads(raw.decode("ascii"))
+    assert doc["schema"] == 1
+    return doc["samples"]
+
+
+SAMPLES = _load_samples()
+
+
+def sample_bytes(row):
+    """The bytes of the file a row stands for."""
+    if "hex" in row:
+        return bytes.fromhex(row["hex"])
+    return row["text"].encode("utf-8")
+
+
+VENDOR_FILES = {r["name"]: r["text"] for r in SAMPLES if r["vendor"] and "text" in r}
+VENDOR_BYTES = {r["name"]: bytes.fromhex(r["hex"]) for r in SAMPLES if r["vendor"] and "hex" in r}
+NOT_VENDOR_FILES = {r["name"]: r["text"] for r in SAMPLES if (not r["vendor"]) and "text" in r}
+NOT_VENDOR_BYTES = {r["name"]: bytes.fromhex(r["hex"]) for r in SAMPLES if (not r["vendor"]) and "hex" in r}
 _VENDOR_TEXT = VENDOR_FILES["vendor-udp"]
-VENDOR_BYTES = {
-    "UTF-16 LE with a byte order mark": b"\xff\xfe" + _VENDOR_TEXT.encode("utf-16-le"),
-    "UTF-16 BE with a byte order mark": b"\xfe\xff" + _VENDOR_TEXT.encode("utf-16-be"),
-    "UTF-32 LE with a byte order mark": b"\xff\xfe\x00\x00" + _VENDOR_TEXT.encode("utf-32-le"),
-    "UTF-32 BE with a byte order mark": b"\x00\x00\xfe\xff" + _VENDOR_TEXT.encode("utf-32-be"),
-    "UTF-8 with a byte order mark": b"\xef\xbb\xbf" + _VENDOR_TEXT.encode("utf-8"),
-    "UTF-16 LE with a byte order mark, CRLF and a trailing newline": b"\xff\xfe" + (_VENDOR_TEXT + "\r\n").encode("utf-16-le"),
-}
-NOT_VENDOR_FILES = {
-    "plc-sim": '{"schema":1,"head":{"backend":"plc-sim"},"plc":{"host":"127.0.0.1","port":5465}}',
-    "plc-bench": '{"schema":1,"head":{"backend":"plc-bench"}}',
-    "plc-t13": '{"schema":1,"head":{"backend":"plc-t13"}}',
-    "plc-machine": '{"schema":1,"head":{"backend":"plc-machine"}}',
-    "refused (the name)": '{"schema":1,"head":{"backend":"refused"}}',
-    "an unknown backend name": '{"schema":1,"head":{"backend":"serial"}}',
-    "a different case of vendor-udp": '{"schema":1,"head":{"backend":"Vendor-UDP"}}',
-    "not JSON": "{not json",
-    "an empty file": "",
-    "a JSON array": "[1, 2]",
-    "a JSON string": '"vendor-udp"',
-    "a JSON null": "null",
-    "an unknown key": '{"schema":1,"head":{"backend":"vendor-udp"},"extra":1}',
-    "schema 2": '{"schema":2,"head":{"backend":"vendor-udp"}}',
-    "schema true": '{"schema":true,"head":{"backend":"vendor-udp"}}',
-    "schema a string": '{"schema":"1","head":{"backend":"vendor-udp"}}',
-    "schema 1.0": '{"schema":1.0,"head":{"backend":"vendor-udp"}}',
-    "no schema": '{"head":{"backend":"vendor-udp"}}',
-    "no head": '{"schema":1}',
-    "head not an object": '{"schema":1,"head":"vendor-udp"}',
-    "no backend": '{"schema":1,"head":{}}',
-    "backend not a string": '{"schema":1,"head":{"backend":1}}',
-    "backend null": '{"schema":1,"head":{"backend":null}}',
-    # Report item g1-25: the server looks a name up with its exact case and its ConvertFrom-Json refuses two names that differ only in case; camera_service.py
-    # looked "backend" up in a dict (exact) but let the first of two spellings stand.
-    "Backend in another case": '{"schema":1,"head":{"Backend":"vendor-udp"}}',
-    "two spellings of backend, vendor first": '{"schema":1,"head":{"backend":"vendor-udp","Backend":"plc-sim"}}',
-    "two spellings of backend, plc first": '{"schema":1,"head":{"Backend":"plc-sim","backend":"vendor-udp"}}',
-    "two spellings of head": '{"schema":1,"head":{"backend":"vendor-udp"},"Head":{"backend":"plc-sim"}}',
-    "two spellings of schema": '{"schema":1,"Schema":2,"head":{"backend":"vendor-udp"}}',
-    "Schema in another case": '{"Schema":1,"head":{"backend":"vendor-udp"}}',
-    "two spellings of an unrelated name inside plc": '{"schema":1,"head":{"backend":"vendor-udp"},"plc":{"host":"127.0.0.1","Host":"127.0.0.2"}}',
-}
-NOT_VENDOR_BYTES = {
-    "UTF-16 LE plc-sim": b"\xff\xfe" + NOT_VENDOR_FILES["plc-sim"].encode("utf-16-le"),
-    "UTF-32 BE plc-bench": b"\x00\x00\xfe\xff" + NOT_VENDOR_FILES["plc-bench"].encode("utf-32-be"),
-    "UTF-16 LE with a byte order mark and no JSON": b"\xff\xfe" + "{not json".encode("utf-16-le"),
-    "UTF-16 LE without a byte order mark (read as UTF-8 it is not JSON)": _VENDOR_TEXT.encode("utf-16-le"),
-    "a UTF-16 byte order mark and an odd byte": b"\xff\xfe" + _VENDOR_TEXT.encode("utf-16-le") + b"\x00",
-    "bytes that are not UTF-8": b"\xc3\x28",
-    "a UTF-8 byte order mark and nothing else": b"\xef\xbb\xbf",
-    "a UTF-32 byte order mark and nothing else": b"\xff\xfe\x00\x00",
-}
+
+
+def nested(levels):
+    """A vendor-udp document whose link nests the given number of levels deep, counting the top-level object as one."""
+    return '{"schema":1,"head":{"backend":"vendor-udp"},"link":' + "[" * (levels - 1) + "]" * (levels - 1) + "}"
 
 
 class TestHeadBackendIsVendor(unittest.TestCase):
@@ -355,6 +336,100 @@ class TestHeadBackendIsVendor(unittest.TestCase):
             self.rig.write(NOT_VENDOR_FILES["plc-sim"])
             self.rig.is_vendor()
             self.assertEqual(self.rig.sent, [])
+
+
+class TestSharedSamples(unittest.TestCase):
+    """Report rank 23 (vendor-04): the table that scripts/test_head_backend_resolve.ps1 resolves with the server's own code, read the other way. A file the server refuses must never
+    read as vendor here (the head lamp frame would go to a board the server has latched refused), and a file it resolves to vendor-udp must."""
+
+    def setUp(self):
+        self.rig = Rig()
+        self.addCleanup(self.rig.close)
+
+    def test_every_sample_reads_as_the_table_says(self):
+        with _with_env(None):
+            for row in SAMPLES:
+                with self.subTest(row["name"]):
+                    self.rig.write("", raw=sample_bytes(row))
+                    self.assertEqual(self.rig.is_vendor(), row["vendor"])
+
+    def test_no_sample_the_server_refuses_gets_a_head_frame(self):
+        with _with_env(None):
+            for row in SAMPLES:
+                if row["vendor"]:
+                    continue
+                with self.subTest(row["name"]):
+                    self.rig.write("", raw=sample_bytes(row))
+                    self.rig.sent.clear()
+                    r = self.rig.lamp("upper", True)
+                    self.assertEqual(r["code"], "lamp_no_driver")
+                    self.assertEqual(self.rig.sent, [])
+
+    def test_the_rank_23_rows_are_in_the_table(self):
+        for name in ("NaN as a value in link", "Infinity as a value in link", "-Infinity as a value in link", "a raw tab in a string", "a raw line feed in a string",
+                     "an empty name in head", "an empty name in link", "an empty name in an object inside an array"):
+            self.assertIn(name, NOT_VENDOR_FILES)
+        for name in ("a DEL character in a string", "an escaped control character in a string", "a no-break space in a string"):
+            self.assertIn(name, VENDOR_FILES)
+
+    def test_the_constants_are_refused_by_parse_constant(self):
+        fn = self.rig.ns["refuse_json_constant"]
+        for name in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    fn(name)
+                with self.assertRaises(ValueError):
+                    json.loads(name, parse_constant=fn)
+
+    def test_an_empty_name_is_refused_by_the_hook_and_a_space_is_not(self):
+        hook = self.rig.ns["no_case_variant_names"]
+        for pairs in ([("", 1)], [("a", 1), ("", 2)]):
+            with self.assertRaises(ValueError):
+                hook(pairs)
+        self.assertEqual(hook([(" ", 1)]), {" ": 1})
+
+    def test_the_nesting_limit_is_the_servers_and_counts_outside_strings(self):
+        f = self.rig.ns["head_backend_nests_too_deep"]
+        self.assertEqual(self.rig.ns["HEAD_BACKEND_MAX_DEPTH"], 1024)
+        self.assertFalse(f(nested(2)))
+        self.assertFalse(f(nested(1024)))
+        self.assertTrue(f(nested(1025)))
+        self.assertTrue(f(nested(2000)))
+        self.assertFalse(f('{"a":"' + "[" * 3000 + '"}'))                 # brackets inside a string are not nesting
+        self.assertFalse(f('{"a":"x\\"' + "[" * 2000 + '"}'))              # an escaped quote does not end the string
+        self.assertTrue(f('{"a":"x\\\\"' + "[" * 1100 + "}"))              # an escaped backslash does not escape the quote after it
+
+    def test_a_file_nested_beyond_the_servers_limit_is_not_vendor_and_a_modest_one_is(self):
+        # Python's own limit differs by version (3.8 refuses from about 1000 levels, 3.13 takes thousands), so the rows that tell the two apart are checked with the
+        # limit raised: what refuses 1025 levels is the scan before the parse, not the parser.
+        old_limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(max(old_limit, 20000))
+        try:
+            with _with_env(None):
+                for levels, want in ((20, True), (900, True), (1025, False), (2000, False)):
+                    with self.subTest(levels=levels):
+                        self.rig.write(nested(levels))
+                        self.assertEqual(self.rig.is_vendor(), want)
+        finally:
+            sys.setrecursionlimit(old_limit)
+
+    def test_the_table_is_the_one_the_server_test_reads_and_is_not_thin(self):
+        with open(RESOLVE_TEST_PATH, "r", encoding="ascii") as f:
+            self.assertIn("head_backend_samples.json", f.read())
+        names = [r["name"] for r in SAMPLES]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(len(names), len(set(n.lower() for n in names)))
+        self.assertGreaterEqual(len(SAMPLES), 100)
+        self.assertGreaterEqual(sum(1 for r in SAMPLES if r["vendor"]), 20)
+        self.assertGreaterEqual(sum(1 for r in SAMPLES if not r["vendor"]), 60)
+        for row in SAMPLES:
+            self.assertIsInstance(row["vendor"], bool, row["name"])
+            self.assertEqual(("text" in row) + ("hex" in row), 1, row["name"])
+        with open(SAMPLES_PATH, "rb") as f:
+            raw = f.read()
+        raw.decode("ascii")
+        self.assertNotIn(b"\r", raw)
+        self.assertEqual(len(VENDOR_FILES) + len(VENDOR_BYTES) + len(NOT_VENDOR_FILES) + len(NOT_VENDOR_BYTES), len(SAMPLES))
 
 
 class TestSetCameraLight(unittest.TestCase):
@@ -516,10 +591,24 @@ class TestStatic(unittest.TestCase):
         self.assertEqual(LAMP_TEXT.count("send_udp(GANTRY_IP, GANTRY_PORT, cmd)"), 1)
 
     def test_the_decision_names_no_socket_and_sends_nothing(self):
-        for name in ("head_backend_file", "decode_head_backend_bytes", "no_case_variant_names", "read_head_backend_is_vendor", "head_backend_is_vendor"):
+        for name in ("head_backend_file", "decode_head_backend_bytes", "refuse_json_constant", "head_backend_nests_too_deep", "no_case_variant_names",
+                     "read_head_backend_is_vendor", "head_backend_is_vendor"):
             fn = _top(name, (ast.FunctionDef,))[0]
             names = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)} | {n.attr for n in ast.walk(fn) if isinstance(n, ast.Attribute)}
             self.assertFalse({"send_udp", "socket", "sendto", "connect"} & names, name)
+
+    def test_the_parse_refuses_the_constants_and_states_strict(self):
+        # Report rank 23: the one json.loads call of the reading passes parse_constant (a function that raises) and strict=True, and the nesting scan runs before it.
+        fn = _top("read_head_backend_is_vendor", (ast.FunctionDef,))[0]
+        calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and ast.get_source_segment(SOURCE, n.func) == "json.loads"]
+        self.assertEqual(len(calls), 1)
+        kw = {k.arg: ast.get_source_segment(SOURCE, k.value) for k in calls[0].keywords}
+        self.assertEqual(kw.get("parse_constant"), "refuse_json_constant")
+        self.assertEqual(kw.get("strict"), "True")
+        self.assertEqual(kw.get("object_pairs_hook"), "no_case_variant_names")
+        scans = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "head_backend_nests_too_deep"]
+        self.assertEqual(len(scans), 1)
+        self.assertLess(scans[0].lineno, calls[0].lineno)
 
     def test_the_head_send_is_behind_the_decision(self):
         fn = _top("set_camera_light", (ast.FunctionDef,))[0]
@@ -549,8 +638,8 @@ class TestStatic(unittest.TestCase):
 
 MUTANTS = [
     ("the vendor test accepts any backend name", "lamp", 'return head.get("backend") == "vendor-udp"', "return True"),
-    ("an unreadable file is the vendor board", "lamp", "    except Exception:\n        return False\n    try:\n        doc",
-     "    except Exception:\n        return True\n    try:\n        doc"),
+    ("an unreadable file is the vendor board", "lamp", "    except Exception:\n        return False\n    try:\n        text = decode_head_backend_bytes(raw)",
+     "    except Exception:\n        return True\n    try:\n        text = decode_head_backend_bytes(raw)"),
     ("a file that is not JSON is the vendor board", "lamp", "    except Exception:\n        return False\n    if not isinstance(doc, dict):",
      "    except Exception:\n        return True\n    if not isinstance(doc, dict):"),
     ("the key check is dropped", "lamp", "if any(k not in HEAD_BACKEND_TOP_KEYS for k in doc):", "if False:"),
@@ -569,7 +658,16 @@ MUTANTS = [
     ("the first reading is replaced by every later one", "lamp", "    if not HEAD_BACKEND_AT_START:\n        HEAD_BACKEND_AT_START.append(now)", "    HEAD_BACKEND_AT_START[:] = [now]"),
     ("a UTF-16 file is decoded as UTF-8", "lamp", '    if raw[:2] == b"\\xff\\xfe" or raw[:2] == b"\\xfe\\xff":\n        return raw.decode("utf-16")\n', ""),
     ("a UTF-32 file is decoded as UTF-16", "lamp", '    if raw[:4] == b"\\xff\\xfe\\x00\\x00" or raw[:4] == b"\\x00\\x00\\xfe\\xff":\n        return raw.decode("utf-32")\n', ""),
-    ("names that differ only in case are accepted", "lamp", "json.loads(decode_head_backend_bytes(raw), object_pairs_hook=no_case_variant_names)", "json.loads(decode_head_backend_bytes(raw))"),
+    ("names that differ only in case are accepted", "lamp", "object_pairs_hook=no_case_variant_names, ", ""),
+    # Regression review rank 23 (vendor-04): the constants, the raw control characters, the empty names and the nesting.
+    ("NaN, Infinity and -Infinity are accepted", "lamp", ", parse_constant=refuse_json_constant", ""),
+    ("a raw control character in a string is accepted", "lamp", ", strict=True", ", strict=False"),
+    ("an empty property name is accepted", "lamp", '        if name == "":\n            raise ValueError("an empty property name")\n', ""),
+    ("the nesting scan is not applied", "lamp", "        if head_backend_nests_too_deep(text):\n            return False\n", ""),
+    ("the nesting limit is off by one", "lamp", "            if depth > HEAD_BACKEND_MAX_DEPTH:", "            if depth >= HEAD_BACKEND_MAX_DEPTH:"),
+    ("the nesting limit is raised", "lamp", "HEAD_BACKEND_MAX_DEPTH = 1024", "HEAD_BACKEND_MAX_DEPTH = 100000"),
+    ("the nesting scan ignores an escape in a string", "lamp", '            elif ch == "\\\\":\n                escaped = True\n', ""),
+    ("the nesting scan counts brackets inside a string", "lamp", "        elif ch == '\"':\n            in_string = True\n", ""),
     ("the case hook compares exact names", "lamp", "        if folded in spelt and spelt[folded] != name:", "        if False:"),
     ("the answer has no ok", "route", '"success": False, "ok": False, ', '"success": False, '),
     ("the refusal answers success", "route", '"success": False, "ok": False, ', '"success": True, "ok": False, '),
@@ -640,6 +738,24 @@ def _exercise(rig):
         other = os.path.join(rig.dir.name, "elsewhere.json")
         with open(other, "w", encoding="utf-8") as f:
             f.write(NOT_VENDOR_FILES["plc-sim"])
+        rig.write(VENDOR_FILES["vendor-udp"])
+        for row in SAMPLES:
+            rig.write("", raw=sample_bytes(row))
+            if rig.is_vendor() != row["vendor"]:
+                bad.append("the sample " + row["name"])
+        old_limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(max(old_limit, 20000))  # what refuses a deep file must be the scan, not the parser (3.8 refuses from about 1000 levels, 3.13 does not)
+        try:
+            for levels, want in ((20, True), (900, True), (1025, False), (2000, False)):
+                rig.write(nested(levels))
+                if rig.is_vendor() != want:
+                    bad.append("a file nested %d levels" % levels)
+        finally:
+            sys.setrecursionlimit(old_limit)
+        scan = rig.ns["head_backend_nests_too_deep"]
+        if (scan(nested(1024)) or not scan(nested(1025)) or scan('{"a":"' + "[" * 3000 + '"}') or scan('{"a":"x\\"' + "[" * 2000 + '"}')
+                or not scan('{"a":"x\\\\"' + "[" * 1100 + "}")):
+            bad.append("the nesting scan")
         rig.write(VENDOR_FILES["vendor-udp"])
     rig.restart()
     with _with_env(other):

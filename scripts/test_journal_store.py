@@ -3499,6 +3499,9 @@ PLC_REFUSALS = [
     ("nozzle 9 is not on the head PLC (it counts nozzles 1 to 8), so no Z height is known for it and it is not worked. Nothing was sent.", "nozzle_not_on_plc", SERVER, "is not on the head PLC (it counts nozzles 1 to 8)"),
     ("Nozzle 5 is parked (decision 17, option A): the head PLC does not count its Z height or move it, so it is not worked. Nothing was sent.", "nozzle_r8_parked", SERVER, "the head PLC does not count its Z height or move it, so it is not worked"),
     ("The gantry token was not granted (the token was still held or requested 4000 ms after nozzle 1 was to go down, so it stays up). A gantry move waits until every Z is up and no Z is moving. Nothing was sent.", "gantry_token", SERVER, "The gantry token was not granted ("),
+    # Regression review rank 14 (server-02): the executor's Z down timeout now ends with the Z down's sentence ("A Z down waits until the gantry is idle and G is released."), and
+    # the rule, which reads only the opening words, still reads it as gantry_token. The fragment is the sentence the server writes for the side z_down.
+    ("The gantry token was not granted (the token was still held or requested 4000 ms after nozzle 1 was to go down, so it stays up). A Z down waits until the gantry is idle and G is released. Nothing was sent.", "gantry_token", SERVER, "A Z down waits until the gantry is idle and G is released."),
     # r1-53: a valve refusal for a nozzle the PLC does not drive names that cause, not a datagram failure.
     ("Head PLC command not sent for the vacuum valve of nozzle 9: nozzle_not_on_plc: nozzle 9 is not on the head PLC.", "nozzle_not_on_plc", SERVER, "Head PLC command not sent for the vacuum valve of nozzle "),
     # g1-41: the Reset route's arm refusals are an arm that did not take, not the PC's UDP port 6666.

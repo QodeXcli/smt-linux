@@ -970,8 +970,14 @@ function Get-GantryTokenRouteMs {
 }
 
 # The refusal a gantry move answers with when the token is not granted (code gantry_token). English only: its Persian text is step S13's.
-function New-GantryTokenRefusal([string]$why) {
-    return (New-ActuatorRefusal ('The gantry token was not granted (' + $why + '). A gantry move waits until every Z is up and no Z is moving. Nothing was sent.') 'gantry_token')
+# Regression review fix (rank 14, docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: server"): the sentence after the reason names the party that waits. The
+# gantry's callers (every MOVE route, the executor's move op) pass no side and get the gantry move's sentence, byte for byte as before. The executor's Z down, which faults after
+# it waited for G to be released and for no TOK to be out, passes 'z_down' and gets the Z down's. A side other than 'z_down' reads as none. The code, the opening words (which
+# journal_store.py's gantry_token rule reads) and the reason are the same for both. Wording only: nothing here decides a refusal.
+function New-GantryTokenRefusal([string]$why, [string]$side = '') {
+    $waits = 'A gantry move waits until every Z is up and no Z is moving.'
+    if ($side -ceq 'z_down') { $waits = 'A Z down waits until the gantry is idle and G is released.' }
+    return (New-ActuatorRefusal ('The gantry token was not granted (' + $why + '). ' + $waits + ' Nothing was sent.') 'gantry_token')
 }
 
 # Whether the last Zmc-Exec call was refused by the backstop for want of the token.

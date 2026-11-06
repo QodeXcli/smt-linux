@@ -2671,9 +2671,10 @@ function Invoke-RunOp($r, $op) {
             if ($null -eq $op.token_since_ms) { $op.token_since_ms = $now }
             # Combined review fixes (report items g1-15 and r1-57, docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: server"): the wait is the token wait plus the settle time (Get-GantryZDownWaitMs: the tick
             # releases G only after the settle time), and a wait that runs out is a gantry token refusal like every other, through Resolve-RunRefusal (fault code gantry_token, words the journal's rule reads).
-            # The nozzle stays up and nothing is sent.
+            # The nozzle stays up and nothing is sent. Regression review fix (rank 14, docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: server"): here it is the Z down that waits, so
+            # the refusal is built with the side 'z_down' and its sentence names the gantry as the party the Z down waited for (the move op above keeps the gantry move's sentence).
             if (($now - [double]$op.token_since_ms) -le (Get-GantryZDownWaitMs)) { return 'wait' }
-            return (Resolve-RunRefusal $r (New-GantryTokenRefusal ('the token was still held or requested ' + [string][int](Get-GantryZDownWaitMs) + ' ms after nozzle ' + [string]$n + ' was to go down, so it stays up')))
+            return (Resolve-RunRefusal $r (New-GantryTokenRefusal ('the token was still held or requested ' + [string][int](Get-GantryZDownWaitMs) + ' ms after nozzle ' + [string]$n + ' was to go down, so it stays up') 'z_down'))
         }
         # A production place (step 21): the nozzle's held entry says it is AT THE PLACE POINT before the frame that takes it down leaves, and the
         # checkpoint says so too. A head reset that lets go of a part there (00<n>q, vacuum off, wherever the nozzle is) can leave it on the board,

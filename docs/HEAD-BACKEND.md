@@ -1043,6 +1043,13 @@ Each text names the check that blocked and what clears it, as the owner prefers.
     unchanged.
   - An unreadable file fails toward **not sending** the head part, with that code.
   - Vendor behaviour is unchanged when the file is absent.
+  - [Written in place by the regression review fixes, group server, 2026-11-06 (report rank 23; `docs/SAFETY-RESIDUALS.md`, 2026-11-06 "regression review fixes: server").]
+    `read_head_backend_is_vendor` now also refuses what the server refuses and Python's `json` accepts: the constants `NaN`, `Infinity` and `-Infinity`
+    (`parse_constant` raises), an empty property name (`no_case_variant_names`), and nesting deeper than 1024 levels (`head_backend_nests_too_deep`, counted before
+    the parse, because Python's own limit depends on its version). `strict=True` is stated. Each is a refusal, so the reading can only turn "vendor" into
+    "not vendor", and a file the server resolves to `vendor-udp` reads vendor as before. The sample files that the server's `Resolve-HeadBackend` and this reading are
+    both tested against are one table, `scripts/fixtures/head_backend_samples.json`, read by `scripts/test_head_backend_resolve.ps1` (section 12) and by
+    `head-plc/host/test_head_camera_lamp.py`, so the two cannot drift. The table is verified under pwsh 7 only; Windows PowerShell 5.1's parser is not verified.
 - **The page.** The automatic lamp-on calls at `index.html` 7352, 7515, 11825 and 11863, the light op at 5426 and the
   toggle at 8155 receive the coded refusal.
   - An automatic lamp-on shows a sticky, non-modal notice **once per session**: "upper lamp: no driver (head PLC)". It

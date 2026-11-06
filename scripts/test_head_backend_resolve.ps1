@@ -1079,6 +1079,135 @@ Check ($vpRestore -eq 0) ('(11) after the policy mutants the originals hold agai
 try { if (Test-Path -LiteralPath $vpTmp) { Remove-Item -LiteralPath $vpTmp -Recurse -Force } } catch { }
 $script:headPlcValvePolicy = ''
 
+# ============ (12) the shared samples of head-backend.json (regression review rank 23, vendor-04) ============
+# docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: server". scripts/fixtures/head_backend_samples.json is a table of sample files that this section and
+# head-plc/host/test_head_camera_lamp.py both read, so that the server's reading of head-backend.json and camera_service.py's cannot drift apart unseen. A row is the bytes of a file
+# and whether the server resolves it to vendor-udp. This section writes each row to a temporary file and resolves it with the server's own Resolve-HeadBackend, with no gate
+# and no residuals file (so a PLC mode resolves to refused, and no network watcher starts); a file that cannot be read throws, and the caller of Resolve-HeadBackend latches that
+# as refused, so a throw counts as not vendor-udp here. The lamp helper must read vendor on exactly the rows that say so; a row the server refuses must never read vendor there.
+# The table is verified under pwsh 7.4 only; Windows PowerShell 5.1 has a different JSON parser (an empty name, a duplicate name, a depth limit) and was not run. The rows decided by
+# the text-level strict check (Test-HeadStrictObjectText: constants, control characters, number grammar, comments, white space) are the same on every PowerShell.
+# Nothing here sends or opens a socket; the temporary folder is removed at the end.
+$smPath = Join-Path $Root 'scripts/fixtures/head_backend_samples.json'
+$smTmp = Join-Path ([System.IO.Path]::GetTempPath()) ('hb-samples-' + [guid]::NewGuid().ToString('N'))
+$smRows = @()
+$smLoaded = $false
+try {
+    $smBytes = [System.IO.File]::ReadAllBytes($smPath)
+    $smHigh = 0
+    $smCr = 0
+    foreach ($smB in $smBytes) { if ($smB -gt 127) { $smHigh++ }; if ($smB -eq 13) { $smCr++ } }
+    Check (($smHigh -eq 0) -and ($smCr -eq 0)) ('(12) the table is plain ASCII with LF line ends (' + $smHigh + ' byte(s) above 127, ' + $smCr + ' CR), so every reader gets the same bytes')
+    $smDoc = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($smPath, (New-Object System.Text.UTF8Encoding($false, $true))))
+    $smRows = @($smDoc.samples)
+    $smLoaded = (($smDoc.schema -eq 1) -and ($smRows.Count -gt 0))
+} catch { 'FAIL (12) the table could not be read: ' + $_.Exception.Message; $fails++ }
+Check $smLoaded '(12) scripts/fixtures/head_backend_samples.json is read: schema 1 and a list of samples'
+
+function Get-SampleBytes($row) {
+    $hexProp = Get-ExactProperty $row 'hex'
+    if ($null -ne $hexProp) {
+        $h = [string]$hexProp.Value
+        $b = New-Object byte[] ([int]($h.Length / 2))
+        for ($i = 0; $i -lt $b.Length; $i++) { $b[$i] = [Convert]::ToByte($h.Substring(2 * $i, 2), 16) }
+        return ,$b
+    }
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    $bytes = $enc.GetBytes([string](Get-ExactProperty $row 'text').Value)
+    return ,$bytes
+}
+# Whether the server resolves the row's file to vendor-udp.
+function Get-SampleVerdict($row) {
+    $hb = Join-Path $smTmp 'head-backend.json'
+    [System.IO.File]::WriteAllBytes($hb, [byte[]](Get-SampleBytes $row))
+    try {
+        $res = Resolve-HeadBackend $hb (Join-Path $smTmp 'no-gate.json') (Join-Path $smTmp 'no-residuals.md') '10.254.0.11' '10.254.1.116' '10.254.2.116'
+        return ([string]$res.backend -ceq 'vendor-udp')
+    } catch { return $false }
+}
+function Get-SampleMismatches {
+    $bad = New-Object System.Collections.ArrayList
+    foreach ($row in $smRows) {
+        $want = [bool](Get-ExactProperty $row 'vendor').Value
+        if ((Get-SampleVerdict $row) -ne $want) { [void]$bad.Add([string](Get-ExactProperty $row 'name').Value) }
+    }
+    return $bad.ToArray()
+}
+
+if ($smLoaded) {
+    [void][System.IO.Directory]::CreateDirectory($smTmp)
+    $smNames = @($smRows | ForEach-Object { [string](Get-ExactProperty $_ 'name').Value })
+    $smShape = $true
+    foreach ($row in $smRows) {
+        $hasText = ($null -ne (Get-ExactProperty $row 'text'))
+        $hasHex = ($null -ne (Get-ExactProperty $row 'hex'))
+        $vendorProp = Get-ExactProperty $row 'vendor'
+        if (($hasText -eq $hasHex) -or ($null -eq $vendorProp) -or (-not ($vendorProp.Value -is [bool])) -or ($null -eq (Get-ExactProperty $row 'name'))) { $smShape = $false }
+    }
+    Check $smShape '(12) every sample has a name, a boolean vendor and exactly one of text and hex'
+    Check ((@($smNames | Sort-Object -Unique).Count -eq $smNames.Count) -and (@($smNames | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object -Unique).Count -eq $smNames.Count)) '(12) the names are unique, also without case'
+    $smVendorCount = @($smRows | Where-Object { [bool](Get-ExactProperty $_ 'vendor').Value }).Count
+    Check (($smRows.Count -ge 100) -and ($smVendorCount -ge 20) -and (($smRows.Count - $smVendorCount) -ge 60)) ('(12) the table is not thin: ' + $smRows.Count + ' samples, ' + $smVendorCount + ' of them vendor-udp')
+
+    $smBad = @(Get-SampleMismatches)
+    Check ($smBad.Count -eq 0) ('(12) the server resolves every sample as the table says (vendor-udp or not)' + $(if ($smBad.Count -gt 0) { ': ' + ($smBad -join '; ') } else { '' }))
+    foreach ($smName in @('NaN as a value in link', 'Infinity as a value in link', '-Infinity as a value in link', 'a raw tab in a string', 'an empty name in link')) {
+        $smRow = @($smRows | Where-Object { [string](Get-ExactProperty $_ 'name').Value -ceq $smName })
+        Check (($smRow.Count -eq 1) -and ((Get-SampleVerdict $smRow[0]) -eq $false) -and ([bool](Get-ExactProperty $smRow[0] 'vendor').Value -eq $false)) ('(12) rank 23: the server refuses "' + $smName + '", and the table says so')
+    }
+
+    # Nesting: the server's ConvertFrom-Json has a default depth of 1024 (pwsh 7: 1024 levels resolve, 1025 are refused). Windows PowerShell 5.1 has another limit that was not verified,
+    # so this runs under pwsh 7 and later only, and it is not in the table. camera_service.py refuses a text nested deeper than 1024 (the lamp test checks its side).
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        foreach ($smDepth in @(@(20, $true), @(1024, $true), @(1025, $false), @(2000, $false))) {
+            $smText = '{"schema":1,"head":{"backend":"vendor-udp"},"link":' + ('[' * ($smDepth[0] - 1)) + (']' * ($smDepth[0] - 1)) + '}'
+            $smDeep = [pscustomobject]@{ name = ('depth ' + $smDepth[0]); vendor = $smDepth[1]; text = $smText }
+            Check ((Get-SampleVerdict $smDeep) -eq $smDepth[1]) ('(12) rank 23: a file nested ' + $smDepth[0] + ' levels deep resolves to vendor-udp: ' + $smDepth[1] + ' (the server''s depth limit is 1024)')
+        }
+    } else { '  (12) the nesting rows are not run under Windows PowerShell 5.1: its depth limit is not verified' }
+
+    # The two suites read one file: each names it, so that neither can go back to a list of its own.
+    $smPy = [System.IO.File]::ReadAllText((Join-Path $Root 'head-plc/host/test_head_camera_lamp.py'), (New-Object System.Text.UTF8Encoding($false, $true)))
+    Check ($smPy.Contains('head_backend_samples.json')) '(12) rank 23: head-plc/host/test_head_camera_lamp.py reads the same table'
+    $smSelf = [System.IO.File]::ReadAllText($PSCommandPath)
+    Check ($smSelf.Contains('head_backend_samples.json')) '(12) rank 23: this test reads the table'
+
+    # Mutants of the server's reading: each puts one check of it back to the lenient reading, and the table must catch it.
+    $smMutants = @(
+        @{ id = 'T1'; fn = 'Test-HeadStrictObjectText'; from = "{ return 'it holds a bare word that is not true, false or null' }"; to = '{ }'; what = 'the strict check lets a bare word through (NaN, Infinity)' },
+        @{ id = 'T2'; fn = 'Test-HeadStrictObjectText'; from = "            if (`$code -lt 32) { return 'a string holds a raw control character (JSON requires it escaped)' }"; to = '            $null = 0'; what = 'a raw control character inside a string' },
+        @{ id = 'T3'; fn = 'Test-HeadStrictObjectText'; from = "                return 'it holds a number that is not in the JSON number grammar'"; to = '                $null = 0'; what = 'the number grammar' },
+        @{ id = 'T4'; fn = 'Read-HeadBackendRequest'; from = 'if (-not (Test-HeadOrdinalIn $k $script:HeadBackendTopKeys)) {'; to = 'if ($false) {'; what = 'the unknown top-level key check' },
+        @{ id = 'T5'; fn = 'Read-HeadBackendRequest'; from = '-or ($schema -ne 1)) {'; to = '-or $false) {'; what = 'the schema must be 1' },
+        @{ id = 'T6'; fn = 'Read-HeadBackendRequest'; from = '$mode = Get-HeadOrdinalMember $backend $script:HeadBackendModes'; to = '$mode = Get-HeadOrdinalMember ([string]$backend).ToLowerInvariant() $script:HeadBackendModes'; what = 'the case-sensitive comparison of the backend name' },
+        @{ id = 'T7'; fn = 'Read-HeadBackendRequest'; from = "if (`$strict -ne '') {"; to = 'if ($false) {'; what = 'the strict check is not applied to the text' }
+    )
+    $smKilled = 0
+    $smTotal = 0
+    foreach ($m in $smMutants) {
+        $orig = Get-VpFnText $m.fn
+        $cnt = ([regex]::Matches($orig, [regex]::Escape($m.from))).Count
+        if ($cnt -ne 1) {
+            'FAIL invalid ' + $m.id + ': its text occurs ' + $cnt + ' times in ' + $m.fn
+            $fails++
+            continue
+        }
+        $smTotal++
+        $mut = $orig.Replace($m.from, $m.to)
+        $status = 'survived'
+        try {
+            . ([scriptblock]::Create($mut))
+            if (@(Get-SampleMismatches).Count -gt 0) { $status = 'killed' }
+        } catch { $status = 'error' }
+        . ([scriptblock]::Create($orig))
+        if ($status -ceq 'killed') { $smKilled++; 'PASS killed ' + $m.id + ': ' + $m.what }
+        else { 'FAIL ' + $status + ' ' + $m.id + ': ' + $m.what; $fails++ }
+    }
+    'sample mutants: ' + $smKilled + ' killed of ' + $smTotal
+    Check (@(Get-SampleMismatches).Count -eq 0) '(12) after the sample mutants the originals hold again (the table still matches the server)'
+}
+try { if (Test-Path -LiteralPath $smTmp) { Remove-Item -LiteralPath $smTmp -Recurse -Force } } catch { }
+
 "failures: $fails"
 if ($fails -gt 0) { exit 1 }
 exit 0

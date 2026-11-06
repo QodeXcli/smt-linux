@@ -1195,6 +1195,75 @@ Test-MutantW 'hl1-socket-has-nagle' 'Connect-HeadLinkSocket' 'try { $sock.NoDela
     @{ name = 'the-socket-has-no-delay'; run = { (Invoke-NoDelayCase) -eq $true } }
 )
 
+# ============ (11) regression review rank 14 (server-02): the gantry token refusal names the party that waits ============
+# docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: server". New-GantryTokenRefusal ended every refusal with "A gantry move waits until every Z is up and no
+# Z is moving", also when it was the executor's Z down that timed out waiting for G, where the sentence names the opposite party. It takes a second argument now, the side: 'z_down'
+# gives the Z down's sentence, anything else (or nothing) the gantry move's, byte for byte. The code gantry_token and the opening words (which journal_store.py's rule reads)
+# are the same for both. GUARDS (they hold on the old code and on the fix): the move side's exact text, its code, the opening words. Every other check is meant to fail on the old code.
+$script:rk14Move = 'A gantry move waits until every Z is up and no Z is moving. Nothing was sent.'
+$script:rk14Down = 'A Z down waits until the gantry is idle and G is released. Nothing was sent.'
+function Get-TokenRefusalFor([string]$why, [string]$side) {
+    try {
+        if ($side -ceq '') { return (New-GantryTokenRefusal $why) }
+        return (New-GantryTokenRefusal $why $side)
+    } catch { return $null }
+}
+$tr0 = Get-TokenRefusalFor 'x' ''
+Check (($null -ne $tr0) -and ([string]$tr0.code -ceq 'gantry_token') -and ([string]$tr0.text -ceq ('The gantry token was not granted (x). ' + $script:rk14Move))) ('(11) rank 14 guard: with no side the refusal is the gantry move''s text, byte for byte, with the code gantry_token (' + [string]$tr0.text + ')')
+$tr1 = Get-TokenRefusalFor 'x' 'z_down'
+Check (($null -ne $tr1) -and ([string]$tr1.code -ceq 'gantry_token') -and ([string]$tr1.text -ceq ('The gantry token was not granted (x). ' + $script:rk14Down))) ('(11) rank 14: with the side z_down the sentence after the reason is the Z down''s, and the code is still gantry_token (' + [string]$tr1.text + ')')
+Check (($null -ne $tr1) -and (-not ([string]$tr1.text).Contains('A gantry move waits')) -and (-not ([string]$tr1.text).Contains('every Z is up'))) '(11) rank 14: the z_down text does not contain "A gantry move waits"'
+Check (($null -ne $tr0) -and (-not ([string]$tr0.text).Contains('A Z down waits'))) '(11) rank 14 guard: the gantry move text does not contain "A Z down waits"'
+$tr2 = Get-TokenRefusalFor 'x' 'gantry'
+Check (($null -ne $tr2) -and ([string]$tr2.text -ceq [string]$tr0.text)) '(11) rank 14: any side other than z_down is the gantry move text (a side named gantry reads as none)'
+Check (($null -ne $tr1) -and ([string]$tr1.text).StartsWith('The gantry token was not granted (') -and ([string]$tr0.text).StartsWith('The gantry token was not granted (')) '(11) rank 14 guard: both begin with the words that journal_store.py''s gantry_token rule reads'
+
+# The executor: a Z down that timed out waiting for G (the refusal comes from Invoke-RunOp's z_down branch) and a move op whose token request was refused (its move branch).
+$tz = Invoke-TokenWaitCase 3000 4100
+Check (($tz.answer -ceq 'fault') -and ($tz.fault -ceq 'gantry_token') -and ([string]$tz.text).Contains($script:rk14Down) -and (-not ([string]$tz.text).Contains('A gantry move waits'))) ('(11) rank 14: the executor''s Z down timeout is a gantry_token fault whose text names the Z down as the one that waits (' + [string]$tz.text + ')')
+Check (([string]$tz.text).StartsWith('The gantry token was not granted (') -and ([string]$tz.text).Contains('4000 ms') -and ([string]$tz.text).Contains('stays up')) '(11) rank 14 guard: ... and still carries the reason with the bound it ran out at'
+function Invoke-MoveTokenRefusedCase {
+    New-World @{}
+    $script:faultCode = ''; $script:faultText = ''
+    $script:gantryToken.lastDenyWhy = 'z_not_up'
+    $rr = @{ pick_mode = $false; mode = 'air'; state = 'running'; timers = @{ z_ms = 0.0; move_ms = 0.0; r_ms = 0.0 }; current = $null; r_busy = @{}; hold_since_ms = $null; z_ppm = 100.0 }
+    $op = @{ k = 'move'; n = 1; ref = 'R1-1'; label = 'move'; feeder = 3; row = @{ board_k = 0 }; first = $false; place = $false }
+    $out = @(& {
+        function Stop-RunFault($rx, [string]$c, [string]$t) { $script:faultCode = $c; $script:faultText = $t }
+        function Step-GantryTokenRequest($o) { return 'refused' }
+        Invoke-RunOp $rr $op
+    })
+    return @{ answer = [string]$out[$out.Count - 1]; fault = $script:faultCode; text = $script:faultText }
+}
+$tm = Invoke-MoveTokenRefusedCase
+Check (($tm.answer -ceq 'fault') -and ($tm.fault -ceq 'gantry_token') -and ([string]$tm.text -ceq ('The gantry token was not granted (z_not_up). ' + $script:rk14Move))) ('(11) rank 14 guard: the executor''s move op, whose token request was refused, keeps the gantry move''s sentence (' + [string]$tm.text + ')')
+$rk14Run = Get-FunctionTextAny 'Invoke-RunOp'
+Check ([regex]::Matches($rk14Run, [regex]::Escape("so it stays up') 'z_down'))")).Count -eq 1) '(11) rank 14: Invoke-RunOp names the side z_down once, at the Z down timeout'
+Check (([regex]::Matches($rk14Run, "New-GantryTokenRefusal")).Count -eq 2) '(11) rank 14 guard: Invoke-RunOp builds the token refusal at two places only (the move op and the Z down timeout)'
+$rk14Others = 0
+$rk14Map = Get-ServerFunctionAsts $srv
+foreach ($rk14Name in @($rk14Map.Keys)) {
+    if ($rk14Name -ceq 'Invoke-RunOp') { continue }
+    if ([regex]::IsMatch([string]$rk14Map[$rk14Name].ast.Extent.Text, "New-GantryTokenRefusal[^\r\n]*'z_down'")) { $rk14Others++ }
+}
+Check ($rk14Others -eq 0) '(11) rank 14: no other function of the server names the side z_down (every other caller is on the gantry side)'
+
+# --- mutants of section (11)
+Test-MutantW 'z-down-timeout-says-gantry-move' 'Invoke-RunOp' " 'z_down'))" '))' @(
+    @{ name = 'the-timeout-names-the-z-down'; run = { $t = Invoke-TokenWaitCase 3000 4100; ([string]$t.text).Contains($script:rk14Down) -and (-not ([string]$t.text).Contains('A gantry move waits')) } }
+)
+Test-MutantW 'builder-ignores-the-side' 'New-GantryTokenRefusal' "if (`$side -ceq 'z_down')" 'if ($false)' @(
+    @{ name = 'z-down-side-has-its-sentence'; run = { $q = Get-TokenRefusalFor 'x' 'z_down'; ($null -ne $q) -and ([string]$q.text).Contains($script:rk14Down) -and (-not ([string]$q.text).Contains('A gantry move waits')) } },
+    @{ name = 'the-timeout-has-its-sentence'; run = { $t = Invoke-TokenWaitCase 3000 4100; ([string]$t.text).Contains($script:rk14Down) } }
+)
+Test-MutantW 'builder-gives-every-side-the-z-down-sentence' 'New-GantryTokenRefusal' "if (`$side -ceq 'z_down')" 'if ($true)' @(
+    @{ name = 'the-gantry-move-keeps-its-sentence'; run = { $q = Get-TokenRefusalFor 'x' ''; ($null -ne $q) -and ([string]$q.text).Contains($script:rk14Move) -and (-not ([string]$q.text).Contains('A Z down waits')) } },
+    @{ name = 'the-move-op-keeps-its-sentence'; run = { $m = Invoke-MoveTokenRefusedCase; [string]$m.text -ceq ('The gantry token was not granted (z_not_up). ' + $script:rk14Move) } }
+)
+Test-MutantW 'move-op-names-the-z-down-side' 'Invoke-RunOp' 'New-GantryTokenRefusal (Get-GantryTokenLastDenyWhy)' "New-GantryTokenRefusal (Get-GantryTokenLastDenyWhy) 'z_down'" @(
+    @{ name = 'the-move-op-keeps-its-sentence'; run = { $m = Invoke-MoveTokenRefusedCase; ([string]$m.text).Contains($script:rk14Move) -and (-not ([string]$m.text).Contains('A Z down waits')) } }
+)
+
 #@@SECTIONS@@
 
 # ============ the end ============

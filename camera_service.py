@@ -537,10 +537,19 @@ def send_udp(ip, port, cmd):
 # edited to a PLC backend stops them at once, which is the direction that sends nothing. (2) The bytes are decoded as the server decodes them (File.ReadAllText:
 # a UTF-32, UTF-16 or UTF-8 byte order mark is honoured), so a vendor-udp file written by Windows PowerShell 5.1 as UTF-16 is vendor here too. (3) A document with two
 # names that differ only in case is refused, as the server's ConvertFrom-Json refuses it.
+# Regression review fix (docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: server", report rank 23): a file that the server refuses must never read as vendor
+# here. Python's json reads three things the server refuses: the constants NaN, Infinity and -Infinity (parse_constant now raises; the server's strict pre-filter,
+# Test-HeadStrictObjectText, refuses a bare word and a number outside the JSON grammar), a property with an EMPTY name (no_case_variant_names refuses it; the server's
+# ConvertFrom-Json does, at any depth), and nesting deeper than 1024 levels (head_backend_nests_too_deep; the server's ConvertFrom-Json has a default depth of 1024, while
+# Python's own limit depends on its version). strict=True is stated: a raw character below 0x20 inside a string is refused, as the server does. Every one of these is a refusal, so
+# the reading can only turn "vendor" into "not vendor". scripts/fixtures/head_backend_samples.json is the table of sample files that this reading and the server's are both
+# tested against (head-plc/host/test_head_camera_lamp.py here, scripts/test_head_backend_resolve.ps1 there). Not verified: Windows PowerShell 5.1's parser, which differs.
 # WARNING A lamp is not a safety device, and this is a host check that may itself have failed. The standing residuals are unchanged: a
 # single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel
 # limit; Y1/Y2 racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven. A dark upper lamp degrades vision.
 HEAD_BACKEND_TOP_KEYS = ("schema", "head", "plc", "link")
+# The deepest nesting that the server's ConvertFrom-Json takes (its default depth, pwsh 7: 1024 levels resolve, 1025 are refused). The top-level object is level one.
+HEAD_BACKEND_MAX_DEPTH = 1024
 LAMP_NO_DRIVER_TEXT = ("Upper lamp has no driver: the vendor head board is out and the head PLC has no lamp output. "
                        "The lamp was not switched.")
 
@@ -563,10 +572,43 @@ def decode_head_backend_bytes(raw):
     return raw.decode("utf-8-sig")
 
 
+def refuse_json_constant(name):
+    """parse_constant: json.loads reads NaN, Infinity and -Infinity unless told otherwise; the server's strict pre-filter refuses all three (rank 23), so this raises."""
+    raise ValueError("JSON has no constant %s" % name)
+
+
+def head_backend_nests_too_deep(text):
+    """Whether the JSON text nests deeper than HEAD_BACKEND_MAX_DEPTH levels (brackets and braces outside strings; the top-level object is level one). Python's json has
+    a limit of its own that depends on the version (3.8 refuses from about 1000 levels, 3.13 takes thousands), the server's is 1024, so the limit is counted here, before the parse."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch == "[" or ch == "{":
+            depth += 1
+            if depth > HEAD_BACKEND_MAX_DEPTH:
+                return True
+        elif ch == "]" or ch == "}":
+            depth -= 1
+    return False
+
+
 def no_case_variant_names(pairs):
-    """object_pairs_hook: an object with two names that differ only in case is refused (the server's ConvertFrom-Json refuses it); the same name twice is the last one, as before."""
+    """object_pairs_hook: an object with two names that differ only in case is refused (the server's ConvertFrom-Json refuses it), and so is an empty name (it refuses that too, at
+    any depth); the same name twice is the last one, as before."""
     spelt = {}
     for name, _value in pairs:
+        if name == "":
+            raise ValueError("an empty property name")
         folded = name.casefold()
         if folded in spelt and spelt[folded] != name:
             raise ValueError("two names that differ only in case: %r and %r" % (spelt[folded], name))
@@ -585,7 +627,10 @@ def read_head_backend_is_vendor():
     except Exception:
         return False
     try:
-        doc = json.loads(decode_head_backend_bytes(raw), object_pairs_hook=no_case_variant_names)
+        text = decode_head_backend_bytes(raw)
+        if head_backend_nests_too_deep(text):
+            return False
+        doc = json.loads(text, object_pairs_hook=no_case_variant_names, parse_constant=refuse_json_constant, strict=True)
     except Exception:
         return False
     if not isinstance(doc, dict):

@@ -1,5 +1,5 @@
 {"schema":1,
- "about":"Samples of head-backend.json for scripts/test_head_backend_resolve.ps1 and head-plc/host/test_head_camera_lamp.py (docs/SAFETY-RESIDUALS.md, 2026-11-06, regression review fixes: server, rank 23). Each sample is the bytes of a file: text is UTF-8 without a byte order mark, hex is the bytes themselves. vendor says whether the server (Resolve-HeadBackend, pwsh 7.4) resolves the file to vendor-udp; camera_service.read_head_backend_is_vendor must agree on every row. A control character in a text is written as a JSON escape in this file, so it is raw in the sample. Not verified under Windows PowerShell 5.1.",
+ "about":"Samples of head-backend.json for scripts/test_head_backend_resolve.ps1, scripts/test_head_plc_lamp.ps1 and head-plc/host/test_head_camera_lamp.py (docs/SAFETY-RESIDUALS.md, 2026-11-06, regression review fixes: server, rank 23; re-review of fix chain 2: fixes, server, item 5). Each sample is the bytes of a file: text is UTF-8 without a byte order mark, hex is the bytes themselves. vendor says whether the server (Resolve-HeadBackend, pwsh 7.4) resolves the file to vendor-udp; camera_service.read_head_backend_is_vendor and test-leds.ps1's Get-LedHeadSkipReason must agree on every row (it reads vendor when it answers an empty string). A control character in a text is written as a JSON escape in this file, so it is raw in the sample. Not verified under Windows PowerShell 5.1.",
  "samples":[
   {"name": "vendor-udp", "vendor": true, "text": "{\"schema\":1,\"head\":{\"backend\":\"vendor-udp\"}}"},
   {"name": "vendor-udp with plc and link keys", "vendor": true, "text": "{\"schema\":1,\"head\":{\"backend\":\"vendor-udp\"},\"plc\":{},\"link\":{}}"},
@@ -37,6 +37,11 @@
   {"name": "an unknown backend name", "vendor": false, "text": "{\"schema\":1,\"head\":{\"backend\":\"serial\"}}"},
   {"name": "a different case of vendor-udp", "vendor": false, "text": "{\"schema\":1,\"head\":{\"backend\":\"Vendor-UDP\"}}"},
   {"name": "the backend with a trailing space", "vendor": false, "text": "{\"schema\":1,\"head\":{\"backend\":\"vendor-udp \"}}"},
+  {"name": "a soft hyphen inside the backend value", "vendor": false, "text": "{\"schema\":1,\"head\":{\"backend\":\"vendor-ud\u00adp\"}}", "why": "the server compares ordinally; a culture-sensitive -ceq reads the soft hyphen as nothing (re-review of fix chain 2, item 5)"},
+  {"name": "a zero-width space inside the backend value", "vendor": false, "text": "{\"schema\":1,\"head\":{\"backend\":\"vendor-ud\u200bp\"}}"},
+  {"name": "a soft hyphen inside an unknown top-level key", "vendor": false, "text": "{\"schema\":1,\"head\":{\"backend\":\"vendor-udp\"},\"pl\u00adc\":{}}"},
+  {"name": "a soft hyphen inside the key head", "vendor": false, "text": "{\"schema\":1,\"he\u00adad\":{\"backend\":\"vendor-udp\"}}"},
+  {"name": "a soft hyphen inside the key backend", "vendor": false, "text": "{\"schema\":1,\"head\":{\"back\u00adend\":\"vendor-udp\"}}"},
   {"name": "the backend in an array", "vendor": false, "text": "{\"schema\":1,\"head\":{\"backend\":[\"vendor-udp\"]}}"},
   {"name": "head in an array", "vendor": false, "text": "{\"schema\":1,\"head\":[{\"backend\":\"vendor-udp\"}]}"},
   {"name": "not JSON", "vendor": false, "text": "{not json"},

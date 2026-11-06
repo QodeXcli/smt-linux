@@ -15,6 +15,12 @@
 #       fail-closed line for a file that is unreadable, not JSON, not an object, or any other shape; the script's statements run only behind the
 #       dot-source guard; the head send sits behind the skip test.
 #   (4) A mutant for each check that a one-line edit of the code can defeat: the text is edited and the checks must fail.
+#   (5) Re-review of fix chain 2, group server (docs/SAFETY-RESIDUALS.md, 2026-11-06, "re-review of fix chain 2: fixes, server", report item 5): Get-LedHeadSkipReason is the THIRD
+#       reader of the shared table of sample files, scripts/fixtures/head_backend_samples.json, next to the server's Resolve-HeadBackend (scripts/test_head_backend_resolve.ps1, section
+#       12) and camera_service.py (head-plc/host/test_head_camera_lamp.py). The function must answer an empty string (the vendor board) on exactly the rows that say vendor: true, so a file
+#       that the server refuses never reads as vendor in the script. The script's text-level filter is a copy of the server's Test-HeadStrictObjectText, and the body of the copy is compared
+#       with the body in headplc.ps1. There is no deliberate exception among the rows; the one case that is not a row (an absent file) is pinned against webui-server.ps1. The mutants of
+#       this part are checked against the table alone (or, for a change of message text, against the comparison of the two bodies alone), so each shows that the new check is what kills it.
 #
 # WARNING A green run says that the host code does what it intends against these stubs. A lamp is not a safety device, a refusal is a host check,
 # and nothing here proves a lamp, a board or a datagram. Under a head PLC the upper lamp is dark (pending decision 14, G3), and a vision
@@ -254,6 +260,81 @@ function Invoke-LedCases([string]$fnText) {
     }
     return @($bad.ToArray())
 }
+# ---- (5) the shared table: functions ----
+$SamplesFile = Join-Path $Root 'scripts/fixtures/head_backend_samples.json'
+$HeadplcFile = Join-Path $Root 'headplc.ps1'
+$smRows = @()
+$smLoaded = $false
+try {
+    $smDoc = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($SamplesFile, (New-Object System.Text.UTF8Encoding($false, $true))))
+    $smRows = @($smDoc.samples)
+    $smLoaded = (($smDoc.schema -eq 1) -and ($smRows.Count -gt 0))
+} catch { $smLoaded = $false }
+$script:smFiles = @()
+function Get-SampleBytes($row) {
+    $hexProp = $row.PSObject.Properties['hex']
+    if ($null -ne $hexProp) {
+        $h = [string]$hexProp.Value
+        $b = New-Object byte[] ([int]($h.Length / 2))
+        for ($i = 0; $i -lt $b.Length; $i++) { $b[$i] = [Convert]::ToByte($h.Substring(2 * $i, 2), 16) }
+        return ,$b
+    }
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    return ,$enc.GetBytes([string]$row.PSObject.Properties['text'].Value)
+}
+# The names of the rows the third reader must keep: the rows that read as vendor in the function before the fix although the server refuses them (23), the five rows of the
+# soft-hyphen and zero-width class that the fix added, and a few rows that are vendor. Each must be in the table once, with the flag below, so that the table cannot lose the
+# rows that matter to this reader and leave the check green.
+$smMustBeRefused = @('NaN as a value in link', 'Infinity as a value in link', '-Infinity as a value in link', 'NaN in an array', '-Infinity in an array', 'a raw tab in a string',
+    'a raw line feed in a string', 'a raw carriage return in a string', 'a raw 0x1f in a string', 'a raw tab in a key', 'a null character after the object', 'a leading zero',
+    'a hexadecimal number', 'a bare fraction', 'a trailing dot', 'a block comment', 'a line comment', 'a trailing comma in an object', 'a trailing comma in an array',
+    'a single-quoted string', 'a form feed after the object', 'a vertical tab after the object', 'a no-break space after the object',
+    'a soft hyphen inside the backend value', 'a zero-width space inside the backend value', 'a soft hyphen inside an unknown top-level key', 'a soft hyphen inside the key head',
+    'a soft hyphen inside the key backend')
+$smMustBeVendor = @('vendor-udp', 'vendor-udp with plc and link keys', 'UTF-16 LE with a byte order mark', 'a no-break space in a string', 'a tab, line feeds and a carriage return between tokens')
+# The rows, decided by the function (given as text, so a mutant can be run). Returns the rows on which it and the table disagree. It reads vendor when it answers ''.
+function Invoke-LedTableCases([string]$fnText) {
+    $bad = New-Object System.Collections.ArrayList
+    . ([scriptblock]::Create($fnText))
+    for ($i = 0; $i -lt $smRows.Count; $i++) {
+        $got = ''
+        try { $got = [string](Get-LedHeadSkipReason $script:smFiles[$i]) } catch { $got = 'threw: ' + $_.Exception.Message }
+        $readsVendor = ($got -ceq '')
+        if ($readsVendor -ne [bool]$smRows[$i].vendor) { [void]$bad.Add([string]$smRows[$i].name + ' [table vendor=' + [string]$smRows[$i].vendor + ', the script reads vendor=' + [string]$readsVendor + ']') }
+    }
+    return @($bad.ToArray())
+}
+# The answer of a function text for one file.
+function Get-LedAnswer([string]$fnText, [string]$path) {
+    . ([scriptblock]::Create($fnText))
+    return [string](Get-LedHeadSkipReason $path)
+}
+# The body of a function by its name in a syntax tree, as text, or $null when the tree holds it not exactly once.
+function Get-FnBodyByName($tree, [string]$name) {
+    $hits = @($tree.FindAll({ param($x) ($x -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($x.Name -ceq $name) }, $true))
+    if ($hits.Count -ne 1) { return $null }
+    return [string]$hits[0].Body.Extent.Text
+}
+# A body with each line trimmed, so that the indentation of a nested copy does not count.
+function Get-NormalBody([string]$bodyText) {
+    $lines = @(@($bodyText -split "`r?`n") | ForEach-Object { $_.Trim() })
+    return ($lines -join "`n")
+}
+$headplcParsed = Read-Tree $HeadplcFile
+$serverFilterBody = Get-FnBodyByName $headplcParsed.Tree 'Test-HeadStrictObjectText'
+# Whether the nested copy of the filter in the function text is the same text as the server's filter. Returns the problems.
+function Invoke-LedIdentityCases([string]$fnText) {
+    $bad = New-Object System.Collections.ArrayList
+    $tk = $null
+    $er = $null
+    $tree = [System.Management.Automation.Language.Parser]::ParseInput($fnText, [ref]$tk, [ref]$er)
+    $mine = Get-FnBodyByName $tree 'Test-LedStrictObjectText'
+    if ($null -eq $mine) { [void]$bad.Add('the function holds no single nested Test-LedStrictObjectText'); return @($bad.ToArray()) }
+    if ($null -eq $serverFilterBody) { [void]$bad.Add('headplc.ps1 holds no single Test-HeadStrictObjectText'); return @($bad.ToArray()) }
+    if (-not [string]::Equals((Get-NormalBody $mine), (Get-NormalBody $serverFilterBody), [System.StringComparison]::Ordinal)) { [void]$bad.Add('the nested filter is not the text of the server''s Test-HeadStrictObjectText') }
+    return @($bad.ToArray())
+}
+
 try {
     $bad = @(Invoke-LedCases $ledFnText)
     Check ($bad.Count -eq 0) '(3) Get-LedHeadSkipReason answers each head-backend.json as the lamp rule says' ($bad -join '; ')
@@ -284,6 +365,73 @@ try {
     # The real function, from the dot-source, answers the plc file as the extracted one does.
     Check ($dot.Defined -and ($dot.Answer -ceq 'head backend is plc: upper lamp skipped')) '(3) the dot-sourced function answers the plc line'
 
+    # ---- (5) the shared table of sample files: the function is its third reader ----
+    Check $smLoaded '(5) scripts/fixtures/head_backend_samples.json is read: schema 1 and a list of samples'
+    Check ($null -ne $serverFilterBody) '(5) headplc.ps1 holds Test-HeadStrictObjectText once, so its body can be compared'
+    if ($smLoaded) {
+        $smDir = Join-Path $tmp 'samples'
+        New-Item -ItemType Directory -Path $smDir | Out-Null
+        $smFileList = New-Object System.Collections.ArrayList
+        for ($i = 0; $i -lt $smRows.Count; $i++) {
+            $f = Join-Path $smDir ('s' + $i + '.json')
+            [System.IO.File]::WriteAllBytes($f, [byte[]](Get-SampleBytes $smRows[$i]))
+            [void]$smFileList.Add($f)
+        }
+        $script:smFiles = @($smFileList.ToArray())
+        $smShape = $true
+        foreach ($row in $smRows) {
+            $hasText = ($null -ne $row.PSObject.Properties['text'])
+            $hasHex = ($null -ne $row.PSObject.Properties['hex'])
+            $vp = $row.PSObject.Properties['vendor']
+            if (($hasText -eq $hasHex) -or ($null -eq $vp) -or (-not ($vp.Value -is [bool])) -or ($null -eq $row.PSObject.Properties['name'])) { $smShape = $false }
+        }
+        Check $smShape '(5) every sample has a name, a boolean vendor and exactly one of text and hex'
+        $smNames = @($smRows | ForEach-Object { [string]$_.name })
+        Check (@($smNames | Sort-Object -Unique).Count -eq $smNames.Count) '(5) the names of the samples are unique'
+        $smFloorBad = @()
+        foreach ($n in $smMustBeRefused) {
+            $hit = @($smRows | Where-Object { [string]$_.name -ceq $n })
+            if (($hit.Count -ne 1) -or ([bool]$hit[0].vendor)) { $smFloorBad += $n }
+        }
+        foreach ($n in $smMustBeVendor) {
+            $hit = @($smRows | Where-Object { [string]$_.name -ceq $n })
+            if (($hit.Count -ne 1) -or (-not [bool]$hit[0].vendor)) { $smFloorBad += $n }
+        }
+        Check ($smFloorBad.Count -eq 0) ('(5) the rows this reader depends on are in the table once, with their flag (' + $smMustBeRefused.Count + ' refused, ' + $smMustBeVendor.Count + ' vendor)') ($smFloorBad -join '; ')
+
+        $bad = @(Invoke-LedTableCases $ledFnText)
+        Check ($bad.Count -eq 0) ('(5) the function reads vendor on exactly the rows of the table that say vendor, with no exception (' + $smRows.Count + ' rows)') ($bad -join '; ')
+
+        # The report's file (rank 23 of the second chain and item 5 of the re-review), and the nesting rows, which are not in the table: the server's ConvertFrom-Json depth is 1024
+        # under pwsh 7 (1024 levels resolve, 1025 are refused); the function calls the same cmdlet with the same default, and Windows PowerShell 5.1's limit is not verified.
+        $rf = Join-Path $tmp 'report-file.json'
+        [System.IO.File]::WriteAllText($rf, '{"schema":1,"head":{"backend":"vendor-udp"},"plc":{"x":NaN}}', (New-Object System.Text.UTF8Encoding($false)))
+        Check ((Get-LedAnswer $ledFnText $rf) -cne '') '(5) the report''s file {"schema":1,"head":{"backend":"vendor-udp"},"plc":{"x":NaN}} does not read as vendor'
+        if ($PSVersionTable.PSVersion.Major -ge 7) {
+            foreach ($lv in @(@(20, $true), @(1024, $true), @(1025, $false), @(2000, $false))) {
+                $df = Join-Path $tmp ('depth' + $lv[0] + '.json')
+                [System.IO.File]::WriteAllText($df, ('{"schema":1,"head":{"backend":"vendor-udp"},"link":' + ('[' * ($lv[0] - 1)) + (']' * ($lv[0] - 1)) + '}'), (New-Object System.Text.UTF8Encoding($false)))
+                Check (((Get-LedAnswer $ledFnText $df) -ceq '') -eq $lv[1]) ('(5) a file nested ' + $lv[0] + ' levels deep reads vendor: ' + $lv[1] + ' (the server''s depth limit is 1024)')
+            }
+        } else { '  (5) the nesting rows are not run under Windows PowerShell 5.1: its depth limit is not verified' }
+
+        # The one case that is not a row: no file at all. The server resolves only a file that exists (an absent head-backend.json is vendor-udp, as before), and the function
+        # answers an empty string for an absent file, so the two agree. Pinned against the text of webui-server.ps1.
+        $srvSrc = [System.IO.File]::ReadAllText($Server)
+        $absentIf = @($srvParsed.Tree.FindAll({ param($x) ($x -is [System.Management.Automation.Language.IfStatementAst]) -and ($x.Clauses[0].Item1.Extent.Text -ceq 'Test-Path -LiteralPath $hbFile') }, $true))
+        $absentOk = (($absentIf.Count -eq 1) -and ((Get-Once ([string]$absentIf[0].Clauses[0].Item2.Extent.Text) 'Resolve-HeadBackend $hbFile ') -eq 1) -and ((Get-Once $srvSrc 'Resolve-HeadBackend $hbFile ') -eq 1))
+        Check ($absentOk -and ((Get-LedAnswer $ledFnText (Join-Path $tmp 'no-such-file.json')) -ceq '')) '(5) an absent head-backend.json is vendor-udp in the server (it resolves only an existing file) and reads vendor in the function'
+    }
+
+    # The two filters are the same text, and a change of the server's filter fails this test until the script's copy is brought along.
+    $bad = @(Invoke-LedIdentityCases $ledFnText)
+    Check ($bad.Count -eq 0) '(5) the nested filter of Get-LedHeadSkipReason is the text of the server''s Test-HeadStrictObjectText (lines trimmed)' ($bad -join '; ')
+
+    # The three readers name the one table.
+    $smResolveSrc = [System.IO.File]::ReadAllText((Join-Path $Root 'scripts/test_head_backend_resolve.ps1'))
+    $smPySrc = [System.IO.File]::ReadAllText((Join-Path $Root 'head-plc/host/test_head_camera_lamp.py'))
+    Check ($smResolveSrc.Contains('head_backend_samples.json') -and $smPySrc.Contains('head_backend_samples.json')) '(5) the server''s test and the camera_service test read the same table'
+
     # ---- (4) mutants ----
     $mutants = @(
         @{ n = 'Set-Lamp: the house test only names plc-sim'; kind = 'lamp'; from = "[string]`$script:headBackend -cne 'vendor-udp')"; to = "[string]`$script:headBackend -ceq 'plc-sim')" },
@@ -300,9 +448,24 @@ try {
         @{ n = 'test-leds: a plc file is treated as vendor'; kind = 'led'; from = "if (`$backend.StartsWith('plc-', [System.StringComparison]::Ordinal)) { return 'head backend is plc: upper lamp skipped' }"; to = "if (`$backend.StartsWith('plc-', [System.StringComparison]::Ordinal)) { return '' }" },
         @{ n = 'test-leds: an unreadable file fails open'; kind = 'led'; from = '    } catch {' + "`n" + '        return $bad'; to = '    } catch {' + "`n" + '        return '''''  },
         @{ n = 'test-leds: an unknown backend name fails open'; kind = 'led'; from = '    return $bad' + "`n" + '}'; to = '    return ''''' + "`n" + '}' },
-        @{ n = 'test-leds: the key check is dropped'; kind = 'led'; from = "if (@('schema', 'head', 'plc', 'link') -cnotcontains [string]`$p.Name) { return `$bad }"; to = '' },
-        @{ n = 'test-leds: the vendor-udp comparison is case-insensitive'; kind = 'led'; from = "if (`$backend -ceq 'vendor-udp') { return '' }"; to = "if (`$backend -eq 'vendor-udp') { return '' }" },
-        @{ n = 'test-leds: the backend key is found whatever its case'; kind = 'led'; from = "[string]::Equals([string]`$hp.Name, 'backend', [System.StringComparison]::Ordinal)"; to = "[string]::Equals([string]`$hp.Name, 'backend', [System.StringComparison]::OrdinalIgnoreCase)" }
+        @{ n = 'test-leds: the key check is dropped'; kind = 'led'; from = 'if (-not $isKnownKey) { return $bad }'; to = '' },
+        @{ n = 'test-leds: the vendor-udp comparison is case-insensitive'; kind = 'led'; from = "[string]::Equals(`$backend, 'vendor-udp', [System.StringComparison]::Ordinal)"; to = "[string]::Equals(`$backend, 'vendor-udp', [System.StringComparison]::OrdinalIgnoreCase)" },
+        @{ n = 'test-leds: the backend key is found whatever its case'; kind = 'led'; from = "[string]::Equals([string]`$hp.Name, 'backend', [System.StringComparison]::Ordinal)"; to = "[string]::Equals([string]`$hp.Name, 'backend', [System.StringComparison]::OrdinalIgnoreCase)" },
+        # Re-review of fix chain 2, item 5: each of these is run against the table alone (ledtable) and must be killed by a row of it.
+        @{ n = 'test-leds (table): the strict filter is not called'; kind = 'ledtable'; from = "if ((Test-LedStrictObjectText `$hbText) -ne '') { return `$bad }"; to = '$null = 0' },
+        @{ n = 'test-leds (table): the filter lets a bare word through'; kind = 'ledtable'; from = "{ return 'it holds a bare word that is not true, false or null' }"; to = '{ }' },
+        @{ n = 'test-leds (table): the filter lets a raw control character through'; kind = 'ledtable'; from = "if (`$code -lt 32) { return 'a string holds a raw control character (JSON requires it escaped)' }"; to = '$null = 0' },
+        @{ n = 'test-leds (table): the filter drops the number grammar'; kind = 'ledtable'; from = "return 'it holds a number that is not in the JSON number grammar'"; to = '$null = 0' },
+        @{ n = 'test-leds (table): the filter allows a leading zero'; kind = 'ledtable'; from = "'\A-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?\z'"; to = "'\A-?(0|[0-9]+)(\.[0-9]+)?([eE][+-]?[0-9]+)?\z'" },
+        @{ n = 'test-leds (table): the filter allows a trailing comma'; kind = 'ledtable'; from = "if (`$last -ceq ',') { return 'a comma stands before a closing bracket' }"; to = '$null = 0' },
+        @{ n = 'test-leds (table): a form feed counts as white space'; kind = 'ledtable'; from = '-or ($code -eq 10) -or ($code -eq 13)) { $i++; continue }'; to = '-or ($code -eq 10) -or ($code -eq 13) -or ($code -eq 12)) { $i++; continue }' },
+        @{ n = 'test-leds (table): a no-break space counts as white space'; kind = 'ledtable'; from = '-or ($code -eq 10) -or ($code -eq 13)) { $i++; continue }'; to = '-or ($code -eq 10) -or ($code -eq 13) -or ($code -eq 160)) { $i++; continue }' },
+        @{ n = 'test-leds (table): the key names are compared culture-sensitively'; kind = 'ledtable'; from = "if ([string]::Equals([string]`$p.Name, `$knownKey, [System.StringComparison]::Ordinal)) { `$isKnownKey = `$true }"; to = 'if ([string]$p.Name -ceq $knownKey) { $isKnownKey = $true }' },
+        @{ n = 'test-leds (table): vendor-udp is compared culture-sensitively'; kind = 'ledtable'; from = "if ([string]::Equals(`$backend, 'vendor-udp', [System.StringComparison]::Ordinal)) { return '' }"; to = "if (`$backend -ceq 'vendor-udp') { return '' }" },
+        @{ n = 'test-leds (table): a plc name is read as vendor'; kind = 'ledtable'; from = "return 'head backend is plc: upper lamp skipped'"; to = "return ''" },
+        # A change that only rewords a refusal cannot change an answer, so no row sees it; the comparison of the two bodies must.
+        @{ n = 'test-leds (identity): a refusal of the nested filter is reworded'; kind = 'ledident'; from = "return 'it holds a comment'"; to = "return 'it holds a remark'" },
+        @{ n = 'test-leds (identity): a rule of the nested filter is dropped that no row can see'; kind = 'ledident'; from = "if (`$code -eq 39) { return 'it holds a single-quoted string' }"; to = '' }
     )
     foreach ($m in $mutants) {
         $src = ''
@@ -317,6 +480,8 @@ try {
             elseif ($m.kind -eq 'valve') { $caught = @(Invoke-BlowCases $mut $allBody $blowRefText) }
             elseif ($m.kind -eq 'all') { $caught = @(Invoke-BlowCases $valveBody $mut $blowRefText) }
             elseif ($m.kind -eq 'blowfn') { $caught = @(Invoke-BlowCases $valveBody $allBody $mut) }
+            elseif ($m.kind -eq 'ledtable') { $caught = @(Invoke-LedTableCases $mut) }
+            elseif ($m.kind -eq 'ledident') { $caught = @(Invoke-LedIdentityCases $mut) }
             else { $caught = @(Invoke-LedCases $mut) }
         } catch { $caught = @('threw: ' + $_.Exception.Message) }
         Check ($caught.Count -gt 0) ('(4) mutant "' + $m.n + '" is caught') 'every case still passed'

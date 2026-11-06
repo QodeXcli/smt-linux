@@ -1166,11 +1166,14 @@ if ($smLoaded) {
         }
     } else { '  (12) the nesting rows are not run under Windows PowerShell 5.1: its depth limit is not verified' }
 
-    # The two suites read one file: each names it, so that neither can go back to a list of its own.
+    # The suites read one file: each names it, so that none of them can go back to a list of its own (the third is scripts/test_head_plc_lamp.ps1).
     $smPy = [System.IO.File]::ReadAllText((Join-Path $Root 'head-plc/host/test_head_camera_lamp.py'), (New-Object System.Text.UTF8Encoding($false, $true)))
     Check ($smPy.Contains('head_backend_samples.json')) '(12) rank 23: head-plc/host/test_head_camera_lamp.py reads the same table'
     $smSelf = [System.IO.File]::ReadAllText($PSCommandPath)
     Check ($smSelf.Contains('head_backend_samples.json')) '(12) rank 23: this test reads the table'
+    # Re-review of fix chain 2, group server (report item 5): test-leds.ps1's Get-LedHeadSkipReason is a third reader of the table, tested by scripts/test_head_plc_lamp.ps1.
+    $smLamp = [System.IO.File]::ReadAllText((Join-Path $Root 'scripts/test_head_plc_lamp.ps1'), (New-Object System.Text.UTF8Encoding($false, $true)))
+    Check ($smLamp.Contains('head_backend_samples.json')) '(12) re-review item 5: scripts/test_head_plc_lamp.ps1 (test-leds.ps1''s Get-LedHeadSkipReason, the third reader) reads the same table'
 
     # Mutants of the server's reading: each puts one check of it back to the lenient reading, and the table must catch it.
     $smMutants = @(

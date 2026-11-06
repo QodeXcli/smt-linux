@@ -190,6 +190,7 @@ def _with_env(value):
 # whether the server resolves it to vendor-udp. The four dictionaries are views of the table with the names this file has always used.
 SAMPLES_PATH = os.path.join(ROOT, "scripts", "fixtures", "head_backend_samples.json")
 RESOLVE_TEST_PATH = os.path.join(ROOT, "scripts", "test_head_backend_resolve.ps1")
+LAMP_TEST_PATH = os.path.join(ROOT, "scripts", "test_head_plc_lamp.ps1")  # the third reader: test-leds.ps1 Get-LedHeadSkipReason (re-review of fix chain 2, item 5)
 
 
 def _load_samples():
@@ -415,6 +416,8 @@ class TestSharedSamples(unittest.TestCase):
 
     def test_the_table_is_the_one_the_server_test_reads_and_is_not_thin(self):
         with open(RESOLVE_TEST_PATH, "r", encoding="ascii") as f:
+            self.assertIn("head_backend_samples.json", f.read())
+        with open(LAMP_TEST_PATH, "r", encoding="ascii") as f:
             self.assertIn("head_backend_samples.json", f.read())
         names = [r["name"] for r in SAMPLES]
         self.assertEqual(len(names), len(set(names)))

@@ -15,6 +15,7 @@ drive enforces a travel limit; racking is undetected; the vendor boards acknowle
 software stop yet, so under a PLC backend it still reports NOT SENT.
 """
 import fnmatch
+import glob
 import hashlib
 import os
 import re
@@ -313,7 +314,8 @@ class TestCrLfCheckout(unittest.TestCase):
         self.assertNotEqual(read_text_unnormalised(path), G.render())
 
 
-# The files that tests compare byte for byte, by hash or by a line pattern, and the rule that keeps a Windows checkout from rewriting their line ends.
+# The files that tests compare byte for byte, by hash, by a line pattern or by a \n search, or assert have no CR, and the rule that keeps a Windows checkout from rewriting their line ends.
+# Re-review of fix chain 2, item 12: the second half of the list was found by running the suites on a real core.autocrlf=true clone (docs/SAFETY-RESIDUALS.md, 2026-11-06, "re-review of fix chain 2: fixes, tests").
 PINNED_LF = [
     "head-plc/host/stop_leg_vectors.txt",
     "head-plc/host/sidecar_wire_vectors.txt",
@@ -321,7 +323,29 @@ PINNED_LF = [
     "head-plc/host/gen_stop_leg_vectors.py",
     "smt-contract/testdata/stop_leg_words.txt",
     "scripts/golden/vendor-udp-frames.txt",
+    "scripts/fixtures/head_backend_samples.json",
+    "scripts/fixtures/run_plan_page.json",
+    "head-plc/regmap.json",
+    "head-plc/ladder/axis_pins.json",
+    "head-plc/ladder/axis_pins.guess.json",
+    "head-plc/ladder/head_v0.il.txt",
+    "head-plc/ladder/head_v0.guess.il.txt",
+    "head-plc/ladder/head_v0.ladder.txt",
+    "head-plc/ladder/head_v0.guess.ladder.txt",
+    "webui/index.html",
+    "webui/operator-console.html",
+    "webui-server.ps1",
+    "cycle.ps1",
+    "headplc.ps1",
+    "test-leds.ps1",
+    "scripts/sim/head_plc_sim.ps1",
+    "scripts/sim/machine_sim.ps1",
+    "scripts/lib/timing_bound.ps1",
+    "scripts/test_head_plc_cycle.ps1",
+    "scripts/test_head_plc_simfidelity.ps1",
 ]
+# Listed before the file exists: the golden is captured from commit 9a657ae by the maintainer (scripts/golden/README.md) and is not committed yet. Every other path must exist.
+NOT_COMMITTED_YET = ["scripts/golden/vendor-udp-frames.txt"]
 
 
 def pinned_to_lf(attributes_text, rel):
@@ -358,6 +382,42 @@ class TestGitAttributes(unittest.TestCase):
             self.assertFalse(pinned_to_lf("\n".join(kept), rel), rel + ": the check does not see its rule removed")
         crlf = self.text.replace("eol=lf", "eol=crlf")
         self.assertFalse(any(pinned_to_lf(crlf, rel) for rel in PINNED_LF))
+
+    def test_every_listed_path_exists(self):
+        # Re-review of fix chain 2, item 12: a pin for a file that has been renamed or deleted is a dead pin, and the file that replaced it would silently be unpinned. The check fails on the path it cannot find.
+        for rel in PINNED_LF:
+            if rel in NOT_COMMITTED_YET:
+                continue
+            self.assertTrue(os.path.isfile(os.path.join(ROOT, *rel.split("/"))), rel + " is listed in PINNED_LF and is not a file")
+
+    def test_every_powershell_file_the_suite_runs_is_pinned(self):
+        # Re-review of fix chain 2, item 12. A PowerShell test holds multi-line single-quoted literals (a mutant's source text) that are matched against the text of a source, and a source is LF in the
+        # repository: on a core.autocrlf=true checkout the literal has CR LF and the source has LF (the first clone run of this group showed two such tests fail the moment the sources were pinned and the
+        # tests were not). So every .ps1 in scripts/, scripts/lib and scripts/sim is pinned, and a new one that falls outside the rules is named here.
+        for sub in ("scripts", os.path.join("scripts", "lib"), os.path.join("scripts", "sim")):
+            for name in sorted(os.listdir(os.path.join(ROOT, sub))):
+                if name.endswith(".ps1"):
+                    rel = sub.replace(os.sep, "/") + "/" + name
+                    self.assertTrue(pinned_to_lf(self.text, rel), rel + " is not pinned to eol=lf in .gitattributes")
+
+    def test_a_powershell_file_outside_the_rules_is_seen(self):
+        # The boundary of the rules: a new folder under scripts/, and the .ps1 utilities at the top that no test reads, are not pinned (the completeness check above would name a new test file placed there).
+        self.assertFalse(pinned_to_lf(self.text, "scripts/newdir/test_new.ps1"))
+        self.assertFalse(pinned_to_lf(self.text, "Install-Shortcut.ps1"))
+        self.assertTrue(pinned_to_lf(self.text, "scripts/test_new.ps1"))
+
+    def test_every_rule_matches_a_file(self):
+        # A rule of .gitattributes that matches nothing is dead too (the golden rule matches scripts/golden/README.md, which is why it is not dead before the golden file is committed).
+        for ln in self.text.splitlines():
+            if not ln.strip() or ln.startswith("#"):
+                continue
+            pattern = ln.split()[0]
+            self.assertTrue(glob.glob(os.path.join(ROOT, *pattern.split("/"))), "the rule " + pattern + " matches no file")
+
+    def test_a_dead_pin_is_seen(self):
+        # The mutant of the two checks above: a list with one path renamed. The path does not exist, and a rule for it matches nothing.
+        self.assertFalse(os.path.isfile(os.path.join(ROOT, "head-plc", "ladder", "axis_pins.renamed.json")))
+        self.assertEqual(glob.glob(os.path.join(ROOT, "head-plc", "ladder", "axis_pins.renamed.json")), [])
 
     def test_nothing_is_normalised_wholesale(self):
         # `* text=auto` would rewrite the BOM-carrying .ps1 files and the .bat; the file lists paths only.

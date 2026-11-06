@@ -55,7 +55,8 @@ New-Item -ItemType Directory -Path $simDir | Out-Null
 $script:fakePath = Join-Path $PSScriptRoot 'sim/head_plc_sim.ps1'
 . $script:fakePath
 $fakeText = [System.IO.File]::ReadAllText($script:fakePath)
-$fileText = [System.IO.File]::ReadAllText($PSCommandPath)
+# Re-review of fix chain 2, item 13 (tests-05): a checkout with core.autocrlf=true holds the fake with CRLF line ends, and a regex that wants "\n\n" then finds no blank line. The text the line-based checks read is taken as LF.
+$fakeTextLf = $fakeText.Replace("`r`n", "`n")
 
 # ---- the harness ----
 $script:inMutant = $false
@@ -76,7 +77,8 @@ function Get-FakeFunctionText([string]$name) {
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:fakePath, [ref]$tk, [ref]$er)
     $hit = @($ast.FindAll({ param($a) ($a -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($a.Name -ceq $name) }, $true))
     if ($hit.Count -ne 1) { throw ('function ' + $name + ' is not in the fake exactly once (' + $hit.Count + ')') }
-    return [string]$hit[0].Extent.Text
+    # Re-review of fix chain 2, item 13: the mutants below name their multi-line source text with an explicit "`n", so the function text is taken as LF too (a checkout of the fake with CRLF line ends gives the same text).
+    return ([string]$hit[0].Extent.Text).Replace("`r`n", "`n")
 }
 
 # A mutant of one function of the fake, with each of its probes (a probe is @{ name; run }; its run answers $true when the check it stands for holds). The unchanged
@@ -886,7 +888,7 @@ Check (($null -ne $bage) -and ([long]$bage -ge 20)) ('(I) rank 41 (2): the busy 
 Check ($bz.snapKept) '(I) rank 41 (2): a busy pass does not refresh the snapshot the arbiter judges a grant on'
 $fl = [string]$bz.fullLine
 Check (($null -ne (Get-StField $fl 'done')) -and ($null -ne (Get-StField $fl 'aborted')) -and ($null -ne (Get-StField $fl 'cv')) -and ($null -ne (Get-StField $fl 'z')) -and ($null -ne (Get-StField $fl 'r')) -and ((Get-StField $fl 'age_ms') -ceq '0')) '(I) rank 41 (2): once the REQ is no longer being written the next poll gives the full form again, with age_ms=0'
-$kdBlock = [regex]::Match($fakeText, '(?s)# KNOWN DIFFERENCES FROM head_link_service\.py\..*?\n\n').Value
+$kdBlock = [regex]::Match($fakeTextLf, '(?s)# KNOWN DIFFERENCES FROM head_link_service\.py\..*?\r?\n\r?\n').Value
 $kdEntries = @([regex]::Matches($kdBlock, '(?m)^#   ([0-9]+)\. '))
 Check (($kdBlock -ne '') -and ($kdEntries.Count -eq 2) -and ($kdBlock -match 'Set-HeadPlcSimStAge') -and ($kdBlock -match 'Set-HeadPlcSimBusyPasses') -and ($null -ne (Get-Command Set-HeadPlcSimStAge -ErrorAction SilentlyContinue)) -and ($null -ne (Get-Command Set-HeadPlcSimBusyPasses -ErrorAction SilentlyContinue))) '(I) rank 41: the fake''s header lists the two known differences, and each names the setter that turns its model on (both exist)'
 Test-MutantW 'age-never-written' 'Get-HpStLine' 'if ([bool]$hp.busyPass -or [bool]$hp.stAgeReal) {' 'if ($false) {' @(
@@ -973,11 +975,12 @@ Remove-HeadPlcSim
 
 # Regression review rank 51 (tests-06): the temporary folder made at the top of this file is removed before the summary, as test_head_plc_arm.ps1 and test_server_review.ps1 remove theirs
 # (Remove-HeadPlcSim resets the fake's state and removes no folder). A folder that cannot be removed is not a failure of the checks above; the next check says whether it is gone.
+# [Re-review of fix chain 2, item 15 (tests-06): the second check that stood here, a Contains() of the removal's text on this file's own text (and the variable that held it), tested that this file contains a string that sat on its own line, so deleting the
+# removal left it green; it is deleted. "Gone" is the real check: $simDir is made at the top of the file, so a removal that is deleted or commented out leaves the folder and fails it.]
 $simDirGone = $false
 try { Remove-Item -LiteralPath $simDir -Recurse -Force -ErrorAction Stop } catch { }
 $simDirGone = -not (Test-Path -LiteralPath $simDir)
 Check $simDirGone '(cleanup) the temporary folder this run made (hpfid-...) is gone'
-Check ($fileText.Contains('Remove-Item -LiteralPath $simDir -Recurse -Force -ErrorAction Stop')) '(cleanup) the file removes $simDir itself, before the summary'
 'mutants: ' + $mutKilled + ' killed of ' + $mutTotal
 'failures: ' + $fails
 if ($fails -gt 0) { exit 1 }

@@ -6,10 +6,34 @@
 # checkout from rewriting them. head-plc/host/test_head_stop_leg_vectors.py also reads them LF-normalised, so a working copy checked out before this file existed still passes until it
 # is refreshed (git add --renormalize .  or a fresh checkout). Do NOT regenerate a vector file to clear a failure that this explains.
 #
-# Only these paths are listed. No `* text=auto`: the .ps1 files that carry a UTF-8 BOM, the .bat and the launcher keep the line ends they have.
+# Only the paths below are listed. There is no `* text=auto`, so a file that is NOT listed is checked out with the line ends that the checking-out machine's core.autocrlf asks for: CRLF on a Windows PC with
+# core.autocrlf=true, and that includes the .bat, the launcher and the other .ps1 files that carry a UTF-8 BOM. [The sentence that stood here said that the .ps1 files that carry a BOM, the .bat and the launcher "keep
+# the line ends they have"; on a core.autocrlf=true checkout they do not: the re-review of fix chain 2 (item 12, 2026-11-06) saw 395 files of a fresh core.autocrlf=true clone of dfc0a05 come out `i/lf w/crlf`
+# in `git ls-files --eol`.] `text eol=lf` leaves a byte order mark alone, which the tests that check for the BOM need. The legacy fixtures under smt-migration/tests/fixtures are CRLF in the repository and are not listed.
+#
+# Re-review of fix chain 2, item 12 (tests-02 + ps51-py38-01; docs/SAFETY-RESIDUALS.md, 2026-11-06, "re-review of fix chain 2: fixes, tests"). The rules below the vector files were found by running the suites on
+# real core.autocrlf=true clones, not by guessing, and each stands for a test that failed there or that fails when its neighbour is pinned: scripts/fixtures/*.json, head-plc/regmap.json, head-plc/ladder/*.json and
+# head-plc/ladder/head_v0*.txt are compared byte for byte, hashed, or asserted to hold no CR; webui/index.html and webui/operator-console.html are searched by the page tests with patterns that need LF;
+# webui-server.ps1, cycle.ps1, headplc.ps1 and test-leds.ps1 are asserted to be LF (calibration, run-plan, resolve and server-start tests) and are cut with \n patterns by the mutation tests; scripts/sim/*.ps1 is read
+# the same way. scripts/*.ps1 and scripts/lib/*.ps1 are pinned as well because a PowerShell test holds multi-line single-quoted literals (a mutant's source text) that are matched against the text of a source: with
+# the sources pinned and the tests not, the literal has CR LF and the source has LF, and two tests failed on exactly that. head-plc/host/test_head_stop_leg_vectors.py lists a file for every rule (PINNED_LF), checks that
+# every listed file and every rule exists, that every .ps1 in scripts/, scripts/lib and scripts/sim is pinned, and drops each rule in turn to see that the check notices.
 head-plc/host/stop_leg_vectors.txt text eol=lf
 head-plc/host/sidecar_wire_vectors.txt text eol=lf
 head-plc/host/plc_link.py text eol=lf
 head-plc/host/gen_stop_leg_vectors.py text eol=lf
 smt-contract/testdata/*.txt text eol=lf
 scripts/golden/* text eol=lf
+scripts/fixtures/*.json text eol=lf
+head-plc/regmap.json text eol=lf
+head-plc/ladder/*.json text eol=lf
+head-plc/ladder/head_v0*.txt text eol=lf
+webui/index.html text eol=lf
+webui/operator-console.html text eol=lf
+webui-server.ps1 text eol=lf
+cycle.ps1 text eol=lf
+headplc.ps1 text eol=lf
+test-leds.ps1 text eol=lf
+scripts/*.ps1 text eol=lf
+scripts/lib/*.ps1 text eol=lf
+scripts/sim/*.ps1 text eol=lf

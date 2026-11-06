@@ -19,6 +19,18 @@ WHAT IT DOES. Two things, both in the test process only:
 NonLoopbackAddress is an AssertionError, so a test that reaches for a machine address fails, and a broad `except Exception` that swallows
 it is the one way it can be hidden (it is not an OSError, so the usual socket error handlers do not catch it).
 
+THE EXIT CHECK (re-review of fix chain 2, item 14). That one way is real: the sidecar's own workers catch Exception (HeadLink._run_link
+counts it as "link pass failed" and retries; QueuedWriter._settle catches too), so a test that starts them aimed at a machine address sees a
+link that never comes up, and passes if it only checks that nothing was written. The guard did refuse, and refused() recorded it, but nothing
+read the record. install_exit_check() (called by loopback_only, so by every test process that installs the guard) registers an atexit
+function: when the process ends with a refusal that was not made on purpose, it prints each one (what, host, thread, file:line) to stderr
+and ends the process with exit code NET_GUARD_EXIT (70), whatever the code was. "On purpose" is only what a test's own thread did inside
+`with net_guard.expected_refusals():` (the guard's own tests do this); a refusal made by another thread is never excused by that block,
+because a worker that swallows a refusal is exactly what the check exists to find. The check ends the process with os._exit because a
+SystemExit raised in an atexit function is ignored. It runs after the non-daemon threads have been joined, so a worker that was still running
+when the last test ended is counted. It is standard library only and test-only like the rest of this module; a production module never
+imports it.
+
 WHO INSTALLS IT. Test and generator modules only, and only by importing loopback_only (head-plc/host/loopback_only.py), which is the one
 place that calls install(). A production module (plc_link.py, mock_plc.py, plc_bench.py, plc_probe.py, head_link_service.py) never imports
 net_guard or loopback_only: plc_link is the transport the sidecar and the bench tools run against the real PLC address, and a guard
@@ -28,17 +40,23 @@ WHAT IT IS NOT. It is not a safety function, it does not touch the machine, and 
 only keeps the Python tests on loopback. The standing residuals are unchanged: the E-stop is single-channel and needs a person, and
 nothing stops this machine automatically except software that may itself have failed; no external device monitoring, no guard interlock.
 """
+import atexit
+import contextlib
 import ipaddress
+import os
 import socket
+import sys
 import threading
+
+NET_GUARD_EXIT = 70             # EX_SOFTWARE: the exit code of a process that ended with a refusal that nobody expected
 
 NON_LOOPBACK = "a test tried to reach %s (%s), which is not a loopback address; the tests send nothing to a machine address"
 
 GUARDED = ("connect", "connect_ex", "sendto", "sendmsg")        # sendmsg: regression review rank 40; absent from socket.socket on Windows
 
 _lock = threading.Lock()
-_refused = []
 _installed = {}
+_exit_check = []                # holds one entry once install_exit_check() has registered the atexit function
 
 
 class NonLoopbackAddress(AssertionError):
@@ -57,18 +75,128 @@ def is_loopback_host(host):
         return False
 
 
+class RefusalLog:
+    """Every refusal, with the thread and the place that made it, and whether it was made on purpose. An entry is the list
+    [what, host, thread ident, thread name, where, expected]. Entries are only appended, so an index taken at the start of a block still
+    points at the same place when the block ends."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._entries = []
+
+    def add(self, what, host, where=""):
+        thread = threading.current_thread()
+        with self._lock:
+            self._entries.append([what, host, threading.get_ident(), thread.name, where, False])
+
+    def all(self):
+        """The (what, host) pairs refused so far, oldest first, expected or not."""
+        with self._lock:
+            return [(e[0], e[1]) for e in self._entries]
+
+    def _unexpected_entries(self):
+        with self._lock:
+            return [e for e in self._entries if not e[5]]
+
+    def unexpected(self):
+        """The (what, host) pairs that were not made on purpose, oldest first."""
+        return [(e[0], e[1]) for e in self._unexpected_entries()]
+
+    @contextlib.contextmanager
+    def expecting(self):
+        """Inside this block, a refusal made by THIS thread is on purpose. A refusal made by another thread is not, however long the block
+        lasts: the exit check exists to find a worker that swallowed one. Blocks nest, and the marking survives an exception."""
+        me = threading.get_ident()
+        with self._lock:
+            start = len(self._entries)
+        try:
+            yield
+        finally:
+            with self._lock:
+                for entry in self._entries[start:]:
+                    if entry[2] == me:
+                        entry[5] = True
+
+    def report(self):
+        """Empty when every refusal was on purpose; otherwise the text the exit check prints."""
+        entries = self._unexpected_entries()
+        if not entries:
+            return ""
+        lines = ["NET GUARD: %d refusal(s) that no test expected. A test, or a worker it started, reached for an address that is not loopback."
+                 % len(entries),
+                 "The guard refused each before any byte left; something may have swallowed the exception (a broad `except Exception`):"]
+        for entry in entries:
+            lines.append("  %s -> %s  (thread %s, %s)" % (entry[0], entry[1], entry[3], entry[4] or "place unknown"))
+        lines.append("A test that refuses on purpose does so inside `with net_guard.expected_refusals():`. Exit code %d." % NET_GUARD_EXIT)
+        return "\n".join(lines) + "\n"
+
+
+_log = RefusalLog()
+
+
+def _where():
+    """file:line (function) of the first frame outside this module: the code that reached for the address."""
+    here = os.path.normcase(os.path.abspath(__file__))
+    frame = sys._getframe(1)
+    while frame is not None:
+        if os.path.normcase(os.path.abspath(frame.f_code.co_filename)) != here:
+            return "%s:%d (%s)" % (os.path.basename(frame.f_code.co_filename), frame.f_lineno, frame.f_code.co_name)
+        frame = frame.f_back
+    return ""
+
+
 def require_loopback(host, what="a test"):
-    """Raises NonLoopbackAddress unless `host` is a loopback IP literal."""
+    """Raises NonLoopbackAddress unless `host` is a loopback IP literal. The refusal is recorded first (refused(), and the exit check)."""
     if not is_loopback_host(host):
-        with _lock:
-            _refused.append((what, host))
+        _log.add(what, host, _where())
         raise NonLoopbackAddress(NON_LOOPBACK % (repr(host), what))
 
 
 def refused():
-    """The (what, host) pairs refused so far, oldest first."""
+    """The (what, host) pairs refused so far, oldest first, expected or not."""
+    return _log.all()
+
+
+def unexpected_refusals():
+    """The (what, host) pairs refused so far that were not made on purpose: what the exit check looks at."""
+    return _log.unexpected()
+
+
+def expected_refusals():
+    """`with net_guard.expected_refusals():` marks the refusals that the CALLING THREAD makes inside the block as on purpose. Use it only in a
+    test of the guard itself; a refusal by any other thread is never excused."""
+    return _log.expecting()
+
+
+def _at_exit():
+    text = _log.report()
+    if not text:
+        return
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+    try:
+        sys.stderr.write(text)
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(NET_GUARD_EXIT)
+
+
+def install_exit_check():
+    """Registers the atexit function that ends the process with NET_GUARD_EXIT when a refusal was not on purpose. Safe to call again."""
     with _lock:
-        return list(_refused)
+        if _exit_check:
+            return
+        _exit_check.append(_at_exit)
+    atexit.register(_at_exit)
+
+
+def exit_check_installed():
+    with _lock:
+        return bool(_exit_check)
 
 
 def _ip_destination(sock, address):

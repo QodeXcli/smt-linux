@@ -582,6 +582,12 @@ class NetGuardTests(unittest.TestCase):
             return sum(len(b) for b in buffers)
 
     def setUp(self):
+        # Every test here refuses on purpose. The exit check (net_guard.install_exit_check, re-review of fix chain 2 item 14) ends a test
+        # process with exit 70 on a refusal that nobody expected, so this class says these ones were: they are made by the test's own
+        # thread between setUp and the cleanup.
+        expecting = net_guard.expected_refusals()
+        expecting.__enter__()
+        self.addCleanup(expecting.__exit__, None, None, None)
         class Guarded(self.Stand):
             pass
         net_guard.guard_class(Guarded)

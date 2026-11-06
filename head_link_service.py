@@ -24,7 +24,7 @@ safety function.
 - The head PLC is an uncertified device with opaque firmware. Its Ethernet writes are unauthenticated.
 
 PENDING DECISION 16. The parent-death STOP_REQ (section 7.3) and the nudge's place in the stop arrangement belong to
-decision 16, which is not decided. Step S8b writes the parent-death STOP_REQ on #2 while the PLC is armed, as the recommended
+decision 16, which is not decided. Step S8b writes the parent-death STOP_REQ on #2 while the sidecar's cached armed flag is set, as the recommended
 option of decision 16, and it is labelled "pending decision 16" where it is written (`HeadLink.parent_death_stop`).
 
 Standard library only. It binds 127.0.0.1 only. Its PLC address is the one the server passes on its command line, which the server takes
@@ -328,7 +328,7 @@ class Sidecar:
         self.lease_n = None
         self.stopgen_lease = None
         self.armgen_lease = None
-        self.armed = False          # set by the link worker from a fresh STATUS, and false while the link is down.
+        self.armed = False          # set only by the link worker's passes (set_link), from the STATUS each has read, and false while the link is down.
         self.link_up = False        # set by the link worker once #1 and #2 are up (the contract check passed first).
         self.parent_dead = False
         self.bye = False
@@ -820,6 +820,10 @@ class Sidecar:
                 failing.append("lease_stale")
             if self.parent_dead:
                 failing.append("parent_gone")
+            if self.link_lost is not None:
+                # Regression review rank 2: HL1 to the server is lost. The process exits within PARENT_GRACE_S, but the beat does not wait for
+                # that: a server that cannot be reached cannot renew a lease, and the sidecar does not feed the PLC's watchdog meanwhile.
+                failing.append("hl1_lost")
             if not self.link_up:
                 failing.append("no_link")
             if (self.loop_at is None) or ((now - self.loop_at) >= LOOP_STALE_S):
@@ -1391,7 +1395,6 @@ def head_link_class(plc_module):
             self._status_pub = None         # the newest STATUS any thread read: the command thread reads it too, while it waits for an ack
             self._loop_ok = True            # whether the pass just made counts as a pass of the link worker for loop_stale
             self._writing = threading.local()   # .ident: the REQ the queue worker is running (review item 6)
-            self._req_lock = threading.Lock()   # held from the queue's submit to the QUEUED line, so WRITING cannot come before it
             # The queued writer for mailbox commands (step S8b: only BYE's DISARM goes through it; REQ is not wired until step S9).
             # Its constructor attaches it to this link's stop listeners, so a stop drops what it holds.
             self.queue = HeadQueue(self, max_queue=32, max_age_s=5.0)
@@ -1865,7 +1868,11 @@ def head_link_class(plc_module):
         # ---- REQ (section 2.3, section 3.4, step S9)
         def submit_req(self, ident, op, axes, args):
             """Queues one parsed REQ. The caller has written SUBMITTED. QUEUED is written before the settle callback is attached,
-            so the worker cannot write ACKED ahead of it."""
+            so the worker cannot write ACKED ahead of it. The only caller is Sidecar._on_req, which Sidecar.handle_line calls inside
+            `with self._lock`; the worker's WRITING line goes through Sidecar.emit_ordered, which takes that same lock first, so it cannot
+            be written until this method has returned and QUEUED is out. (The first fix chain also held a lock of this link's own here; it
+            was never what ordered the lines, and it is gone: regression review rank 39. QueuedBeforeWritingTests and
+            QueuedBeforeWritingPinTests in test_head_link_review.py pin the order and the three facts above.)"""
             sc = self.sidecar
             if self.hl_state != "up":
                 sc.emit_ordered("RES id=%d st=REFUSED why=link_down" % ident)
@@ -1878,13 +1885,11 @@ def head_link_class(plc_module):
                 if why:
                     sc.emit_ordered("RES id=%d st=REFUSED why=%s" % (ident, why))
                     return
-            with self._req_lock:
-                # The worker may take the job the moment it is in the queue, and its WRITING line waits for this lock (_announce_writing), so
-                # QUEUED is always written first.
-                ticket = self.queue.submit(op, axes, args, label="REQ %d" % ident)
-                queued = ticket.state != "NOT_QUEUED"
-                if queued:
-                    sc.emit_ordered("RES id=%d st=QUEUED" % ident)
+            # The worker may take the job the moment it is in the queue; its WRITING line waits for the sidecar's lock, which the caller holds.
+            ticket = self.queue.submit(op, axes, args, label="REQ %d" % ident)
+            queued = ticket.state != "NOT_QUEUED"
+            if queued:
+                sc.emit_ordered("RES id=%d st=QUEUED" % ident)
             if not queued:                                    # the queue settled it at once, so the future already holds the result
                 res = ticket.future.result()
                 self._settle_req(ident, op, axes, res)
@@ -1905,9 +1910,7 @@ def head_link_class(plc_module):
                 return
             self._writing.ident = None
             try:
-                with self._req_lock:
-                    pass                                      # QUEUED has been written by now
-                self.sidecar.emit_ordered("RES id=%d st=WRITING" % ident)
+                self.sidecar.emit_ordered("RES id=%d st=WRITING" % ident)      # waits for the sidecar's lock, so QUEUED has been written by now
             except Exception:                                 # a failed line must not stop the write it announces
                 log.exception("WRITING line for REQ %d failed", ident)
 
@@ -1952,11 +1955,17 @@ def head_link_class(plc_module):
 
         def _down_refusal(self, code):
             """Review item 9: while the sidecar reports the link down (or its contract refused) no request is written, although plc_link would
-            reconnect its transport on the next request. DISARM, NOP and STOP_ALL are exempt: BYE's DISARM is the one command that makes the
-            PLC safer, and it never comes from a REQ."""
-            if self.hl_state == "up" or self.C.OP_name.get(code, "") in ("DISARM", "NOP", "STOP_ALL"):
+            reconnect its transport on the next request. Regression review rank 2: the same while HL1 to the server is lost, because a request
+            the server sent before the loss can still be in the writer's hand, waiting for this lock, when the loss is noticed; it is refused
+            here, under the lock, whatever thread noticed the loss. DISARM, NOP and STOP_ALL are exempt: BYE's DISARM is the one command that
+            makes the PLC safer, and it never comes from a REQ."""
+            if self.C.OP_name.get(code, "") in ("DISARM", "NOP", "STOP_ALL"):
                 return ""
-            return "link_down: the link is %s, so nothing is written" % self.hl_state
+            if self.hl_state != "up":
+                return "link_down: the link is %s, so nothing is written" % self.hl_state
+            if self.sidecar.link_lost is not None:
+                return "link_down: HL1 to the server is lost, so nothing is written"
+            return ""
 
         def _s9_refusal(self, code, axes, args):
             C, sc = self.C, self.sidecar
@@ -2101,11 +2110,16 @@ def head_link_class(plc_module):
                 return "DISARM not confirmed: %s" % (type(exc).__name__,)
 
         def parent_death_stop(self):
-            """pending decision 16 (docs/HEAD-BACKEND.md section 12, decision 16; section 7.3). The parent process is gone while the PLC is
-            armed (a fresh STATUS). The sidecar writes STOP_REQ = 1 once, on connection #2, outside the queue, and then the caller closes its
-            sockets and exits. This is the recommended option of decision 16, which is not decided. Nothing is written unless the last fresh
-            STATUS read the PLC as armed. A failed write is reported and not retried. The write reaches only this PLC, through a network and
-            a scan, and nothing else (residual 11 of docs/HEAD-BACKEND.md). Not a safety function."""
+            """pending decision 16 (docs/HEAD-BACKEND.md section 12, decision 16; section 7.3). The parent process is gone while the cached armed
+            flag is set. That flag is Sidecar.armed: only the link worker's passes set it (set_link, from the armed bit of the STATUS a pass
+            has just read, a busy pass only when that STATUS is under STATUS_FRESH_S old), and a link going down clears it. This method reads no
+            STATUS and puts no age on the flag. So an ARM accepted on the command thread is not in it until the next pass, and an exit in
+            that gap writes nothing although the PLC is armed (its own watchdog is then the only stop); a flag set by an old pass stays set
+            until the next pass, which can write one STOP_REQ more than was needed. The sidecar writes STOP_REQ = 1 once, on connection #2,
+            outside the queue, and then the caller closes its sockets and exits. This is the recommended option of decision 16, which is not
+            decided, and this wording (regression review rank 12) changes none of its behaviour. Nothing is written when the flag is clear. A
+            failed write is reported and not retried. The write reaches only this PLC, through a network and a scan, and nothing else
+            (residual 11 of docs/HEAD-BACKEND.md). Not a safety function."""
             if not self.sidecar.armed:
                 return "not armed: nothing written"
             try:
@@ -2313,6 +2327,9 @@ def serve(sc, tcp_listen, udp, stdin_eof):
         if sc.link_lost is not None:
             # HL1 is lost. If the server died, its pipe and its socket closed together, and this is also the parent-gone exit of section 7.3:
             # the STOP_REQ must not be skipped because the socket was noticed first (review item 2). A live parent is a plain HL1 loss.
+            # The look for the parent takes up to PARENT_GRACE_S, and nothing waits for it: the queue and the generation are dealt with
+            # first (regression review rank 2), and beat_conditions() already holds the beat.
+            _hl1_lost_hold(sc)
             if _parent_gone_soon(sc, stdin_eof):
                 _parent_gone_stop(sc)
                 _close(conn, writer, sc, outbox)
@@ -2337,6 +2354,28 @@ def serve(sc, tcp_listen, udp, stdin_eof):
             return reason
         if sc.bye:
             return _bye_exit(sc, conn, writer, outbox)
+
+
+def _hl1_lost_hold(sc):
+    """Regression review rank 2. HL1 to the server is lost, and the process will exit within PARENT_GRACE_S. For that time it must not act
+    for a server it cannot reach: every request still queued is refused with the link_down word (the server may no longer be reading, and
+    its own stop is running), the stop generation moves (G is revoked, the Z ledger is emptied, the arbiter's snapshot is dropped, the link's
+    stop generation takes the new value so that a command issued before it fails its last look, and the CFG and verb jobs held for the old
+    generation are dropped), and the heartbeat is held by the hl1_lost condition of beat_conditions(). A request the writer has already taken
+    is refused by the link's dispatch check under the link lock (_down_refusal) and, if that check were absent, dropped by the last look
+    with the word stop. Neither call here is made under the sidecar's lock: the generation's listeners take it. Each is guarded, so that
+    neither can keep parent_death_stop from running after it. Nothing is written to the PLC here."""
+    refused = 0
+    if sc.link is not None:
+        try:
+            refused = sc.link.queue.refuse_all("link_down: HL1 to the server was lost while this request was queued, so nothing was written")
+        except Exception as exc:
+            log.warning("HL1 lost: the queue could not be refused (%s)", type(exc).__name__)
+    try:
+        sc.generation.bump("hl1_lost")
+    except Exception as exc:
+        log.warning("HL1 lost: the stop generation could not be moved (%s)", type(exc).__name__)
+    log.warning("HL1 lost with the parent alive: %d queued request(s) refused, stop generation moved, heartbeat held", refused)
 
 
 def _parent_gone_soon(sc, stdin_eof, grace=PARENT_GRACE_S):
@@ -2365,8 +2404,8 @@ def _bye_exit(sc, conn, writer, outbox):
 
 
 def _parent_gone_stop(sc):
-    """pending decision 16 (section 7.3): the parent is gone. While the PLC is armed the link writes STOP_REQ once, on #2. Nothing else is
-    written. Without a link, or while not armed, nothing is written."""
+    """pending decision 16 (section 7.3): the parent is gone. While the cached armed flag is set the link writes STOP_REQ once, on #2 (see
+    HeadLink.parent_death_stop for what that flag is). Nothing else is written. Without a link, or while the flag is clear, nothing is written."""
     if sc.link is None:
         return
     try:

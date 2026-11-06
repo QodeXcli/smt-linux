@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """test_head_link_review.py: tests for the combined review fixes of group "sidecar" (head_link_service.py), items 2, 5, 6, 9, 11, 12, 13,
-22 (completion pass), 25, 36, 43, 44, 73 and 75.
+22 (completion pass), 25, 36, 43, 44, 73 and 75; and, at the end of the file, for the regression review fixes of the same group
+(docs/SAFETY-RESIDUALS.md, 2026-11-06 "regression review fixes: sidecar"): rank 2 (HL1 lost with a live parent), rank 12 (the cached armed
+flag), rank 38 (the STATUS_FRESH_S gate, in CommandLockTests) and rank 39 (QUEUED before WRITING).
 
 STATUS: each test here was written to FAIL on the code of commit 8b3e813 (the sidecar as the review found it) and to pass on the fixed
 code. docs/SAFETY-RESIDUALS.md, 2026-11-05 "combined review fixes: sidecar", lists every item and what was done about it. These tests run
@@ -526,26 +528,31 @@ class StAgeTests(T.HeadLinkCase):
 # ---------------------------------------------------------------------------------------------------------------------
 # Item 12: liveness does not wait for the command's lock
 # ---------------------------------------------------------------------------------------------------------------------
+def hold_link_lock(case, link, seconds, refresh=False):
+    """A thread that holds the link lock for `seconds`, as send_command does through its writes and acknowledgement waits. With refresh it
+    reads STATUS every 20 ms while it holds the lock, as _wait_ack does. Returns the Event that lets go of the lock early; the test case
+    lets go and joins the thread at its cleanup."""
+    started, release = threading.Event(), threading.Event()
+
+    def work():
+        with link._lock:
+            started.set()
+            end = time.monotonic() + seconds
+            while time.monotonic() < end and not release.is_set():
+                if refresh:
+                    link._read_status_locked()
+                time.sleep(0.02)
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    case.assertTrue(started.wait(2.0))
+    case.addCleanup(lambda: (release.set(), thread.join(3.0)))
+    return release
+
+
 class CommandLockTests(T.HeadLinkCase):
     def holder(self, link, seconds, refresh=False):
-        """A thread that holds the link lock for `seconds`, as send_command does through its writes and acknowledgement waits. With
-        refresh it reads STATUS every 20 ms while it holds the lock, as _wait_ack does."""
-        started, release = threading.Event(), threading.Event()
-
-        def work():
-            with link._lock:
-                started.set()
-                end = time.monotonic() + seconds
-                while time.monotonic() < end and not release.is_set():
-                    if refresh:
-                        link._read_status_locked()
-                    time.sleep(0.02)
-
-        thread = threading.Thread(target=work, daemon=True)
-        thread.start()
-        self.assertTrue(started.wait(2.0))
-        self.addCleanup(lambda: (release.set(), thread.join(3.0)))
-        return release
+        return hold_link_lock(self, link, seconds, refresh)
 
     def spy_st(self):
         seen = []
@@ -622,6 +629,45 @@ class CommandLockTests(T.HeadLinkCase):
         self.holder(link, 1.0)
         self.assertEqual(link.link_step(), "up")
         self.assertEqual(self.sc.generation.value, before + 1)
+
+    # Regression review rank 38 (sidecar-03): the STATUS_FRESH_S gate of the busy pass. A STATUS read by the command thread that is older
+    # than 0.3 s is still written as an ST, with its real age, because the 0.5 s loop bound lets the loop count; but it must not set the
+    # sidecar's armed flag or the time of last_status, which send_stop() and the arbiter read as "fresh". `if True` in place of the gate
+    # survived every test before these two.
+    def busy_pass_with_a_status_of_age(self, age, armed, stop_latched):
+        """The link up, a busy pass over a newest STATUS that is `age` seconds old and differs from the sidecar's own view in `armed` and
+        `stop_latched`. Returns (armed before, last_status before, the ST fields the pass wrote)."""
+        self.serve_plc()
+        link = self.link()
+        self.assertEqual(link.link_step(), "up")          # the connection pass
+        self.assertEqual(link.link_step(), "up")          # the first STATUS pass sets the baseline
+        self.assertFalse(self.sc.armed, "the mock boots disarmed, so armed=True below is a difference")
+        armed_before, last_before = self.sc.armed, dict(self.sc.last_status)
+        status = link._status_pub
+        link._status_pub = dataclasses.replace(status, armed=armed, stop_latched=stop_latched, t=link.clock.monotonic() - age)
+        drain(self.sc.outbox)
+        seen = self.spy_st()
+        self.holder(link, 1.0)
+        self.assertEqual(link.link_step(), "up")
+        self.assertEqual(self.sc.counts["poll_busy"], 1)
+        self.assertEqual(len(seen), 1, seen)
+        return armed_before, last_before, parse(seen[0])[1]
+
+    def test_a_busy_status_between_the_fresh_bound_and_the_loop_bound_is_shown_with_its_age_and_not_taken_as_fresh(self):
+        armed_before, last_before, fields = self.busy_pass_with_a_status_of_age(0.35, armed=True, stop_latched=True)
+        self.assertGreaterEqual(int(fields["age_ms"]), 340)
+        self.assertLess(int(fields["age_ms"]), 480)
+        self.assertEqual(self.sc.armed, armed_before, "a 0.35 s old STATUS does not set the armed flag")
+        self.assertEqual(self.sc.last_status, last_before, "and does not stamp last_status, so send_stop() cannot read it as fresh")
+
+    def test_a_busy_status_inside_the_fresh_bound_is_taken_with_its_own_time(self):
+        armed_before, last_before, fields = self.busy_pass_with_a_status_of_age(0.15, armed=True, stop_latched=True)
+        self.assertLess(int(fields["age_ms"]), 280)
+        self.assertTrue(self.sc.armed, "a 0.15 s old STATUS sets the armed flag")
+        self.assertTrue(self.sc.last_status["stop_latched"])
+        stamped = self.sc.last_status["at"]
+        self.assertNotEqual(stamped, last_before["at"])
+        self.assertLess(abs(stamped - (time.monotonic() - 0.15)), 0.1, "stamped with the STATUS's own time, not the time of the pass")
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1087,6 +1133,326 @@ class Hl1NoDelayTests(ProcessCase):
         self.assertTrue(got, "no TCP_NODELAY on the accepted HL1 connection (local port %d); setsockopt calls:\n%s" % (port, calls))
         sock.sendall(b"BYE\n")
         self.assertEqual(self.wait_exit(proc, 8.0), hl.EXIT_BYE)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Regression review rank 2 (sidecar-01): HL1 lost with a live parent. The first chain's 0.5 s look for the parent's death left the queue,
+# the heartbeat and the nudge live for that long. Each test below was written to FAIL on the sidecar of commit 22b22f4.
+# ---------------------------------------------------------------------------------------------------------------------
+class Hl1LostBeatTests(unittest.TestCase):
+    def test_hl1_lost_holds_the_beat_and_nothing_else_does(self):
+        sc, clock = T.make_sidecar(mode="plc-bench")
+        sc.link_up = True
+        sc.armed = True
+        sc.note_loop(clock.now)
+        sc.handle_line(T.lease(stopgen=3, armgen=3))
+        self.assertEqual(sc.beat_conditions(), [], "every other condition holds, so what follows is about HL1 alone")
+        sc.note_link_lost("test: the server closed the connection")
+        self.assertEqual(sc.beat_conditions(), ["hl1_lost"])
+
+
+class Hl1LostDispatchTests(T.ReqCase):
+    REQ_R = "REQ id=%d op=MOVE_REL ax=%d tgt=50 spd=1000 acc=20000"
+
+    def beat_ready_link(self):
+        """The link up and the PLC armed, a fresh lease and a fresh loop: the beat is permitted, so a later refusal is about HL1 alone."""
+        self.armed_plc()
+        link = self.up_link()
+        self.sc.set_link(True, armed=True)
+        self.sc.note_loop(time.monotonic())
+        self.lease_now(n=1, stopgen=0, armgen=0)
+        self.assertEqual(self.sc.beat_conditions(), [])
+        return link
+
+    def collect(self, lines, ident, timeout=3.0):
+        """Appends to `lines` what the outbox holds until a terminal RES line of request `ident` is in it. Returns that line or None."""
+        def terminal():
+            lines.extend(drain(self.sc.outbox))
+            for line in lines:
+                if line.startswith("RES id=%d st=" % ident) and not line.endswith(("st=QUEUED", "st=WRITING")):
+                    return line
+            return None
+        wait_until(lambda: terminal() is not None, timeout)
+        return terminal()
+
+    def test_the_dispatch_check_refuses_every_operation_but_the_three_while_hl1_is_lost(self):
+        self.armed_plc()
+        link = self.up_link()
+        C = self.plc.C
+        self.assertEqual(link._down_refusal(C.OP["MOVE_REL"]), "")
+        self.sc.note_link_lost("test: recv failed")
+        for name in ("MOVE_ABS", "MOVE_REL", "VALVE_SET", "SET_COUNT", "ARM", "CLEAR_FAULT"):
+            self.assertIn("link_down", link._down_refusal(C.OP[name]), name)
+        for name in ("DISARM", "NOP", "STOP_ALL"):
+            self.assertEqual(link._down_refusal(C.OP[name]), "", name)
+
+    def test_a_request_queued_behind_a_held_link_lock_is_not_written_when_hl1_closes_and_the_beat_stops(self):
+        # The test the report names. The writer has taken the request and waits for the link lock that a command holds; HL1 is lost; the
+        # lock is let go. On the sidecar of 22b22f4 the request is then written to the mailbox and the beat is still written.
+        link = self.beat_ready_link()
+        link.queue.start()
+        self.addCleanup(link.queue.stop)
+        A = self.plc.C.A
+        self.assertTrue(link.beat_pass(), "control: the beat is written before the loss")
+        beats = link.heartbeat.beats_ok
+        seq_before = self.plc.d[A.MB_SEQ]
+        release = hold_link_lock(self, link, 8.0)
+        self.assertEqual(self.sc.handle_line(self.REQ_R % (9, 8)), ("ok", []))
+        self.assertTrue(wait_until(lambda: link.queue.depth == 0, 2.0), "the writer took the request and waits for the link lock")
+        self.sc.note_link_lost("test: the server closed the connection")
+        self.sc.note_loop(time.monotonic())                    # so that no other condition can be what holds the beat below
+        self.lease_now(n=2, stopgen=0, armgen=0)
+        self.assertEqual(self.sc.beat_conditions(), ["hl1_lost"])
+        self.assertFalse(link.beat_pass(), "no beat once HL1 is lost")
+        self.assertEqual(link.heartbeat.beats_ok, beats)
+        release.set()
+        lines = []
+        last = self.collect(lines, 9)
+        self.assertEqual(last, "RES id=9 st=REFUSED why=link_down", lines)
+        self.assertEqual(self.plc.d[A.MB_SEQ], seq_before, "no mailbox write")
+        self.assertFalse(any("WRITING" in x or "ACKED" in x for x in lines), lines)
+
+
+class Hl1LostHoldGuardTests(unittest.TestCase):
+    """_hl1_lost_hold is guarded step by step: a failure in either step is logged and the other step still runs, so nothing in it can keep
+    serve from reaching parent_death_stop afterwards (the entry for this group says so)."""
+
+    class Queue:
+        def __init__(self, fail):
+            self.fail, self.reasons = fail, []
+
+        def refuse_all(self, reason):
+            self.reasons.append(reason)
+            if self.fail:
+                raise RuntimeError("test: refuse_all failed")
+            return 3
+
+    class Generation:
+        def __init__(self, fail):
+            self.fail, self.sources = fail, []
+
+        def bump(self, source):
+            self.sources.append(source)
+            if self.fail:
+                raise RuntimeError("test: bump failed")
+
+    def run_hold(self, fail_queue, fail_bump, with_link=True):
+        queue, generation = self.Queue(fail_queue), self.Generation(fail_bump)
+        sc = types.SimpleNamespace(link=types.SimpleNamespace(queue=queue) if with_link else None, generation=generation)
+        with self.assertLogs(hl.log, level="WARNING"):
+            hl._hl1_lost_hold(sc)
+        return queue, generation
+
+    def test_both_steps_run_and_the_reason_is_the_link_down_word(self):
+        queue, generation = self.run_hold(False, False)
+        self.assertEqual(generation.sources, ["hl1_lost"])
+        self.assertEqual(len(queue.reasons), 1)
+        self.assertTrue(queue.reasons[0].startswith("link_down:"), queue.reasons)
+
+    def test_a_failing_queue_does_not_stop_the_generation_and_the_reverse(self):
+        _, generation = self.run_hold(True, False)
+        self.assertEqual(generation.sources, ["hl1_lost"])
+        queue, _ = self.run_hold(False, True)
+        self.assertEqual(len(queue.reasons), 1)
+        self.run_hold(True, True)                              # neither raises out of the hold
+
+    def test_without_a_link_only_the_generation_moves(self):
+        _, generation = self.run_hold(False, False, with_link=False)
+        self.assertEqual(generation.sources, ["hl1_lost"])
+
+
+class Hl1LostServeTests(T.ReqCase):
+    """The real `serve` on a thread, a live parent (this process), the mock PLC, and the link's own workers running. HL1 is lost while a
+    request is held behind the link lock and a second is queued behind it."""
+    REQ_R = "REQ id=%d op=MOVE_REL ax=%d tgt=50 spd=1000 acc=20000\n"
+    maxDiff = None
+
+    def setUp(self):
+        super().setUp()
+        self.sc = hl.Sidecar("plc-sim", os.getpid(), clock=time.monotonic)      # the parent is alive: it is this process
+        self.assertTrue(self.sc.set_token(T.TOKEN))
+        self.sc.outbox = hl.Outbox()                                           # stands in until the HELLO attaches the connection's own
+
+    def start_serve(self):
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp.bind(("127.0.0.1", 0))
+        tcp.listen(1)
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.bind(("127.0.0.1", 0))
+        self.addCleanup(tcp.close)
+        self.addCleanup(udp.close)
+        result = {}
+        thread = threading.Thread(target=lambda: result.__setitem__("code", hl.serve(self.sc, tcp, udp, threading.Event())), daemon=True)
+        thread.start()
+        client = socket.create_connection(("127.0.0.1", tcp.getsockname()[1]), timeout=5.0)
+        self.addCleanup(client.close)
+        client.sendall(("HELLO token=%s pid=%d main_tid=7\n" % (T.TOKEN, os.getpid())).encode("ascii"))
+        self.assertTrue(wait_until(lambda: self.sc.hello_ok, 3.0))
+        return client, thread, result
+
+    def test_the_moment_hl1_is_lost_the_queue_is_refused_the_generation_moves_and_the_beat_stops_while_the_parent_is_alive(self):
+        self.armed_plc()
+        link = self.up_link()
+        A = self.plc.C.A
+        lines = []
+        real = self.sc.emit_ordered
+
+        def spy(line):
+            lines.append(line)
+            return real(line)
+
+        self.sc.emit_ordered = spy
+        link.start()                                           # the queue worker, the link worker and the beat worker
+        self.addCleanup(link.stop_threads)
+        client, thread, result = self.start_serve()
+        client.sendall(b"LEASE n=1 tid=7 resetwin=0 stopgen=0 armgen=0\n")
+        self.assertTrue(wait_until(lambda: self.sc.counts["beat"] >= 2, 3.0), "control: the beat is live before the loss, or this shows nothing")
+        release = hold_link_lock(self, link, 8.0, refresh=True)     # a command in flight; it reads STATUS, so the loop stays fresh
+        client.sendall((self.REQ_R % (9, 8)).encode("ascii"))
+        self.assertTrue(wait_until(lambda: "RES id=9 st=QUEUED" in lines and link.queue.depth == 0, 3.0), lines)
+        client.sendall((self.REQ_R % (10, 9)).encode("ascii"))
+        self.assertTrue(wait_until(lambda: "RES id=10 st=QUEUED" in lines and link.queue.depth == 1, 3.0), lines)
+        self.assertTrue(self.sc.lease_fresh(), "control: the lease is still fresh, so only the loss can stop the beat")
+        seq_before = self.plc.d[A.MB_SEQ]
+        client.close()                                         # HL1 is lost; the parent is alive; serve is now in its 0.5 s grace
+        self.assertTrue(wait_until(lambda: self.sc.link_lost is not None, 3.0))
+        time.sleep(0.15)                                       # inside the grace; a beat that had already passed its check may still land
+        beats_after_the_loss = self.sc.counts["beat"]
+        self.assertTrue(self.sc.lease_fresh(), "control: the lease is fresh, so only the loss can explain a request that is not written")
+        self.assertIsNone(result.get("code"), "control: serve is still inside its grace")
+        # Inside the grace, with the writer still held up: the queue and the generation are dealt with at once, not at the grace's end.
+        self.assertTrue(wait_until(lambda: "RES id=10 st=REFUSED why=link_down" in lines, 1.0), lines)
+        self.assertEqual(self.sc.generation.bumps["hl1_lost"], 1, "the generation moves before the grace, not after it")
+        self.assertIsNone(result.get("code"), "control: serve is still inside its grace after both")
+        release.set()                                          # the writer now takes the link lock and judges the held request
+        wait_until(lambda: any(x.startswith("RES id=9 st=") and not x.endswith(("st=QUEUED", "st=WRITING")) for x in lines), 3.0)
+        thread.join(5.0)
+        facts = {
+            "serve returned": not thread.is_alive(),
+            "exit code": result.get("code"),
+            "generation bumps by hl1_lost": self.sc.generation.bumps["hl1_lost"],
+            "queued request refused link_down": "RES id=10 st=REFUSED why=link_down" in lines,
+            "held request refused link_down": "RES id=9 st=REFUSED why=link_down" in lines,
+            "a WRITING or ACKED line": any("WRITING" in x or "ACKED" in x for x in lines),
+            "mailbox written": self.plc.d[A.MB_SEQ] != seq_before,
+            "beats written after the loss": self.sc.counts["beat"] - beats_after_the_loss,
+        }
+        self.assertEqual(facts, {
+            "serve returned": True, "exit code": hl.EXIT_HL1_LOST, "generation bumps by hl1_lost": 1,
+            "queued request refused link_down": True, "held request refused link_down": True, "a WRITING or ACKED line": False,
+            "mailbox written": False, "beats written after the loss": 0}, lines)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Regression review rank 39 (sidecar-02): QUEUED comes before WRITING because the sidecar's own lock orders them, not because of a second
+# lock. The first chain's `_req_lock` was a second mechanism that no test could tell from its absence; it is gone, and the real one is pinned.
+# ---------------------------------------------------------------------------------------------------------------------
+class QueuedBeforeWritingTests(T.ReqCase):
+    def test_queued_comes_before_writing_for_every_request_while_the_writer_thread_runs(self):
+        # The pause inside queue.submit is the widening: the writer can take the job and reach its WRITING line while handle_line is still
+        # inside the critical section. The sidecar's lock holds that line back until QUEUED has been written. A mutant whose emit_ordered
+        # does not take the lock (or a REQ path that is not under it) writes WRITING first and this test fails.
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        link.queue.start()
+        self.addCleanup(link.queue.stop)
+        real_submit = link.queue.submit
+
+        def slow_submit(*args, **kwargs):
+            ticket = real_submit(*args, **kwargs)
+            time.sleep(0.03)
+            return ticket
+
+        link.queue.submit = slow_submit
+        lines = []
+        for ident in range(1, 13):
+            self.assertEqual(self.sc.handle_line("REQ id=%d op=VALVE_SET mask=2 value=0" % ident), ("ok", []))
+
+            def acked():
+                lines.extend(drain(self.sc.outbox))
+                return any(re.match(r"^RES id=%d st=ACKED seq=[0-9]+$" % ident, x) for x in lines)
+            self.assertTrue(wait_until(acked, 3.0), "request %d never reached ACKED: %r" % (ident, lines))
+            mine = [x for x in lines if re.search(r"\bid=%d\b" % ident, x)]
+            self.assertEqual(mine[:3], ["SUBMITTED id=%d" % ident, "RES id=%d st=QUEUED" % ident, "RES id=%d st=WRITING" % ident], mine)
+            self.assertRegex(mine[3], r"^RES id=%d st=ACKED seq=[0-9]+$" % ident)
+            self.assertEqual(len(mine), 4, mine)
+
+
+def _calls_with_context(tree, attr):
+    """Every call of `<x>.<attr>(...)` in `tree`, as the list of the function definitions and `with` statements that enclose it, outermost first."""
+    found = []
+
+    def visit(node, stack):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute) and child.func.attr == attr:
+                found.append(list(stack))
+            visit(child, stack + [child] if isinstance(child, (ast.FunctionDef, ast.With)) else stack)
+    visit(tree, [])
+    return found
+
+
+def _is_self_lock(with_node):
+    expr = with_node.items[0].context_expr
+    return (isinstance(expr, ast.Attribute) and expr.attr == "_lock" and isinstance(expr.value, ast.Name) and expr.value.id == "self")
+
+
+class QueuedBeforeWritingPinTests(unittest.TestCase):
+    """The mechanism by its syntax: submit_req is called only from Sidecar._on_req, _on_req only from Sidecar.handle_line inside
+    `with self._lock`, and Sidecar.emit_ordered (through which the WRITING line is written) takes the same lock first. A second caller of
+    submit_req fails here and must hold the sidecar's lock too (or bring a guard of its own, with a test)."""
+
+    def tree(self):
+        with open(T.SCRIPT, encoding="utf-8") as handle:
+            return ast.parse(handle.read())
+
+    def test_submit_req_has_one_caller_and_it_is_on_req(self):
+        calls = _calls_with_context(self.tree(), "submit_req")
+        self.assertEqual([[n.name for n in stack if isinstance(n, ast.FunctionDef)][-1] for stack in calls], ["_on_req"])
+
+    def test_on_req_has_one_caller_handle_line_and_it_holds_the_sidecar_lock(self):
+        calls = _calls_with_context(self.tree(), "_on_req")
+        self.assertEqual(len(calls), 1)
+        stack = calls[0]
+        self.assertEqual([n.name for n in stack if isinstance(n, ast.FunctionDef)][-1], "handle_line")
+        self.assertTrue(any(isinstance(n, ast.With) and _is_self_lock(n) for n in stack), "handle_line dispatches a REQ outside `with self._lock`")
+
+    def test_emit_ordered_takes_the_sidecar_lock_first(self):
+        for node in ast.walk(self.tree()):
+            if isinstance(node, ast.ClassDef) and node.name == "Sidecar":
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "emit_ordered":
+                        body = [s for s in item.body if not (isinstance(s, ast.Expr) and isinstance(getattr(s, "value", None), ast.Constant))]
+                        self.assertTrue(isinstance(body[0], ast.With) and _is_self_lock(body[0]), "emit_ordered no longer takes the sidecar lock first")
+                        return
+        self.fail("Sidecar.emit_ordered was not found")
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Regression review rank 12 (sidecar-04, decision 16 open): the words. The parent-death STOP_REQ follows the cached armed flag, which only the
+# link worker's passes set; it is not a read of STATUS. These tests record today's behaviour so that the words stay true. Decision 16 may
+# change the behaviour (a fresh read on #2, or a write whenever #2 is up), and then these tests change with it, on the owner's word.
+# ---------------------------------------------------------------------------------------------------------------------
+class ParentDeathCachedFlagTests(T.HeadLinkCase):
+    def test_the_docstring_says_the_cached_flag_and_not_a_fresh_status(self):
+        self.serve_plc()
+        doc = " ".join(self.link().parent_death_stop.__doc__.split())
+        self.assertIn("cached armed flag", doc)
+        self.assertNotIn("fresh STATUS", doc)
+
+    def test_the_write_follows_the_cached_flag_and_not_the_plc(self):
+        self.serve_plc()
+        link = self.link()
+        self.assertEqual(link.open(), "")
+        self.assertFalse(self.plc.armed)
+        self.sc.set_link(True, armed=True)                       # the flag set, the PLC not armed: written (a stale true is one extra STOP_REQ)
+        self.assertEqual(link.parent_death_stop(), "STOP_REQ written")
+        self.assertTrue(wait_until(lambda: self.plc.stop_req_count == 1, 2.0))
+        self.plc.armed = True
+        self.sc.set_link(True, armed=False)                      # the PLC armed, the flag clear: not written (an ARM not yet seen by a pass)
+        self.assertEqual(link.parent_death_stop(), "not armed: nothing written")
+        time.sleep(0.1)
+        self.assertEqual(self.plc.stop_req_count, 1)
 
 
 if __name__ == "__main__":

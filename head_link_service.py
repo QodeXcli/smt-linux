@@ -1739,8 +1739,10 @@ def head_link_class(plc_module):
 
         # ---- CFG (section 2.3, step S8b)
         def queue_cfg(self, ident, cfg):
-            """A good CFG line. With the link down it is refused now. Otherwise it waits for the link worker, which writes it or refuses it."""
-            if self.hl_state != "up":
+            """A good CFG line. With the PLC link down, or with HL1 to the server lost (re-review of fix chain 2, item 2: from the moment
+            the sidecar notes the loss, not from the main thread's generation bump), it is refused now. Otherwise it waits for the link worker,
+            which writes it or refuses it."""
+            if self.hl_state != "up" or self.sidecar.link_lost is not None:
                 self.sidecar.emit_ordered("RES id=%d st=REFUSED why=write_failed" % ident)
                 return False
             with self._cfg_lock:
@@ -1759,6 +1761,9 @@ def head_link_class(plc_module):
                 jobs = list(self._cfg_jobs)
                 self._cfg_jobs.clear()
             for ident, cfg, gen in jobs:
+                if self.sidecar.link_lost is not None:     # re-review of fix chain 2, item 2: per job, because the loss can be noticed between two
+                    self.sidecar.emit_ordered("RES id=%d st=REFUSED why=write_failed" % ident)
+                    continue
                 if gen != self.sidecar.generation.value:
                     self.sidecar.emit_ordered("RES id=%d st=DROPPED why=stop" % ident)
                     continue
@@ -1772,11 +1777,22 @@ def head_link_class(plc_module):
                 else:
                     self.sidecar.emit_ordered("RES id=%d st=REFUSED why=write_failed" % ident)
 
+        def write_config(self, cfg):
+            """plc_link's config write, refused while HL1 to the server is lost (re-review of fix chain 2, item 2). The test is made under the
+            link lock (it is re-entrant), as _down_refusal's is for a command: this call can wait for a lock that a command holds, and a loss
+            noticed in that wait must write nothing. False is what _run_cfg_jobs answers REFUSED write_failed."""
+            with self._lock:
+                if self.sidecar.link_lost is not None:
+                    self._event("REFUSED", "CFG write: HL1 to the server is lost, so nothing is written")
+                    return False
+                return super().write_config(cfg)
+
         # ---- RESOLVE and ACKRESTART (section 2.3, step S11b): jobs of the link worker, each answered by one terminal RES
         def queue_verb(self, ident, kind, args):
             """A parsed RESOLVE or ACKRESTART. With the link down it is refused now. Otherwise it waits for the link worker, which runs it with the
-            status it has just read. The job remembers the stop generation it was queued under: a stop that moves it drops the job."""
-            if self.hl_state != "up":
+            status it has just read. The job remembers the stop generation it was queued under: a stop that moves it drops the job. With HL1
+            to the server lost it is refused now too (re-review of fix chain 2, item 2)."""
+            if self.hl_state != "up" or self.sidecar.link_lost is not None:
                 self.sidecar.emit_ordered("RES id=%d st=REFUSED why=link_down" % ident)
                 return False
             with self._verb_lock:
@@ -1796,6 +1812,9 @@ def head_link_class(plc_module):
                 self._verb_jobs.clear()
             for ident, kind, args, gen in jobs:
                 sc = self.sidecar
+                if sc.link_lost is not None:               # re-review of fix chain 2, item 2: per job, before the generation check
+                    sc.emit_ordered("RES id=%d st=REFUSED why=link_down" % ident)
+                    continue
                 if gen != sc.generation.value:
                     sc.emit_ordered("RES id=%d st=DROPPED why=stop" % ident)
                     continue
@@ -1847,6 +1866,8 @@ def head_link_class(plc_module):
             if res is None:
                 return "RES id=%d st=DONE outcome=nothing" % ident
             if res.outcome == "REFUSED":
+                if res.reason.startswith("link_down"):         # _resolve_refusal: HL1 to the server was lost after the job began
+                    return "RES id=%d st=REFUSED why=link_down" % ident
                 return "RES id=%d st=REFUSED why=stop_not_confirmed" % ident
             if res.outcome in ("ACCEPTED", "REJECTED"):
                 return "RES id=%d st=DONE outcome=consumed ack=%s err=%s" % (ident, res.outcome, _value(_slug(res.error_name)))
@@ -1966,6 +1987,12 @@ def head_link_class(plc_module):
             if self.sidecar.link_lost is not None:
                 return "link_down: HL1 to the server is lost, so nothing is written"
             return ""
+
+        def _resolve_refusal(self, inf):
+            """plc_link's resolve_stale() re-drives a stale command without passing _refusal (re-review of fix chain 2, item 2). The check that
+            a new command passes while the link is down or HL1 is lost is applied to the stale command's own opcode, so a stale DISARM, NOP or
+            STOP_ALL is still re-driven, as the dispatch check exempts them for a new command."""
+            return self._down_refusal(inf.code)
 
         def _s9_refusal(self, code, axes, args):
             C, sc = self.C, self.sidecar
@@ -2328,13 +2355,16 @@ def serve(sc, tcp_listen, udp, stdin_eof):
             # HL1 is lost. If the server died, its pipe and its socket closed together, and this is also the parent-gone exit of section 7.3:
             # the STOP_REQ must not be skipped because the socket was noticed first (review item 2). A live parent is a plain HL1 loss.
             # The look for the parent takes up to PARENT_GRACE_S, and nothing waits for it: the queue and the generation are dealt with
-            # first (regression review rank 2), and beat_conditions() already holds the beat.
+            # first (regression review rank 2), and beat_conditions() already holds the beat. The hold therefore runs for EVERY HL1 loss,
+            # before anything is known about the parent, and in the parent-gone path the parent-death STOP_REQ follows it (re-review of
+            # fix chain 2, item 3: the hold's log line says nothing about the parent, and the line that does is written after the look).
             _hl1_lost_hold(sc)
             if _parent_gone_soon(sc, stdin_eof):
                 _parent_gone_stop(sc)
                 _close(conn, writer, sc, outbox)
                 _stop_link(sc)
                 return EXIT_PARENT_GONE
+            log.warning("HL1 lost and the parent is still alive after the grace: exiting %d", EXIT_HL1_LOST)
             _close(conn, writer, sc, outbox)
             return EXIT_HL1_LOST
         if now >= next_parent_poll:
@@ -2364,7 +2394,12 @@ def _hl1_lost_hold(sc):
     generation are dropped), and the heartbeat is held by the hl1_lost condition of beat_conditions(). A request the writer has already taken
     is refused by the link's dispatch check under the link lock (_down_refusal) and, if that check were absent, dropped by the last look
     with the word stop. Neither call here is made under the sidecar's lock: the generation's listeners take it. Each is guarded, so that
-    neither can keep parent_death_stop from running after it. Nothing is written to the PLC here."""
+    neither can keep parent_death_stop from running after it. Nothing is written to the PLC here.
+    It runs for every HL1 loss, whatever the parent is doing: serve calls it before _parent_gone_soon has looked, so its log line makes no
+    claim about the parent, and in the parent-gone path the parent-death STOP_REQ follows it (re-review of fix chain 2, item 3). The generation
+    bump is not the first thing that refuses the CFG, RESOLVE and ACKRESTART jobs: from the moment the sidecar notes the loss, which can be up to
+    one select period before the main thread gets here, queue_cfg, queue_verb, the two job runners, write_config and resolve_stale refuse by
+    themselves (item 2 of that review)."""
     refused = 0
     if sc.link is not None:
         try:
@@ -2375,7 +2410,7 @@ def _hl1_lost_hold(sc):
         sc.generation.bump("hl1_lost")
     except Exception as exc:
         log.warning("HL1 lost: the stop generation could not be moved (%s)", type(exc).__name__)
-    log.warning("HL1 lost with the parent alive: %d queued request(s) refused, stop generation moved, heartbeat held", refused)
+    log.warning("HL1 lost: %d queued request(s) refused, stop generation moved, heartbeat held", refused)
 
 
 def _parent_gone_soon(sc, stdin_eof, grace=PARENT_GRACE_S):

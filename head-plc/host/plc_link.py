@@ -1487,7 +1487,11 @@ class PlcLink:
         CLEAR_FAULT and ARM. Returns None when nothing is unresolved, else a CommandResult: REFUSED when the
         stop could not be confirmed (nothing was written), otherwise whatever the PLC said about the old SEQ.
         Commands that are not gated by the latch (NOP, DISARM, valve-off, SET_COUNT) DO execute when consumed:
-        read the command named in the unresolved event before calling this."""
+        read the command named in the unresolved event before calling this.
+        The re-drive does not pass _refusal, so a subclass that has a rule for new commands applies it to the stale
+        one through _resolve_refusal(), which is asked under the link lock, after the stop and immediately before the
+        first byte; a non-empty answer returns REFUSED with that reason, leaves the command unresolved and writes
+        nothing (the stop has already gone). The base link has no such rule."""
         inf = self._unresolved
         if inf is None:
             return None
@@ -1499,6 +1503,10 @@ class PlcLink:
             inf = self._unresolved
             if inf is None:
                 return None
+            why = self._resolve_refusal(inf)
+            if why:
+                self._event("RESOLVE_REFUSED", "seq %d %s: %s; the stale command is not re-driven" % (inf.seq, inf.name, why))
+                return self._result(inf.code, "REFUSED", seq=inf.seq, axes=tuple(sorted(inf.axes)), reason=why)
             self._inflight = inf
             try:
                 res = self._drive_locked(inf)
@@ -1509,6 +1517,11 @@ class PlcLink:
                 self._event("RESOLVED", "stale seq %d %s consumed under the stop latch: %s %s" % (
                     inf.seq, inf.name, res.outcome, res.error_name))
             return res
+
+    def _resolve_refusal(self, inf):
+        """Why the stale command `inf` must not be re-driven now, or '' (the base link has no reason). resolve_stale() asks it under
+        the link lock, after the stop and immediately before the re-drive, which reaches _drive_locked without passing _refusal."""
+        return ""
 
     # ---- convenience commands (each is one send_command)
     def nop(self):

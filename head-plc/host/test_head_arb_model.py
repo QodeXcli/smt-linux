@@ -234,9 +234,11 @@ def _sidecar_stop(arb, s):
     """The sidecar observes a stop: the arbiter's generation bump (revoke G, empty the ledger, drop the snapshot), the queue and the
     pending writes go with it, the stop generation moves, and the abort hold starts.
     The model takes a stop by its effect and not by its source. The sources of StopGeneration.bump in head_link_service.py are the STOPPED
-    line ("hl1"), the UDP nudge, the advance of the STOP_EPOCH, send_stop() and, since the regression review rank 2, the loss of HL1 with
-    the parent alive ("hl1_lost", in _hl1_lost_hold). All of them end in arbiter.on_stop() and the drop of the queue, so one more source is
-    not a new letter. The beat condition hl1_lost is not modelled: the model has no heartbeat."""
+    line ("hl1"), the UDP nudge, the advance of the STOP_EPOCH, send_stop() and, since the regression review rank 2, every loss of HL1,
+    whatever the parent is doing ("hl1_lost", in _hl1_lost_hold; it was worded "with the parent alive" until the re-review of fix chain 2,
+    item 3). All of them end in arbiter.on_stop() and the drop of the queue, so one more source is not a new letter. Neither the beat
+    condition hl1_lost nor the CFG, RESOLVE and ACKRESTART jobs that the sidecar refuses from the moment it notes the loss (re-review item 2)
+    is modelled: the model has no heartbeat, no job queue of the link worker and no link_lost."""
     arb.on_stop()
     return dict(queue=(), pending=(), stop_gen=s.stop_gen + 1, hold=HOLD_TICKS)
 

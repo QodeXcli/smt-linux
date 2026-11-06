@@ -1534,6 +1534,375 @@ class ParentDeathCachedFlagTests(T.HeadLinkCase):
         self.assertEqual(self.plc.stop_req_count, 1)
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Re-review of fix chain 2, item 2 (sidecar-01): the HL1-lost hold must refuse the CFG, RESOLVE and ACKRESTART jobs from the moment
+# `link_lost` is set, not only after the main thread's generation bump. The Writer's failed send sets `link_lost`; the main thread sits in
+# select(..., 0.1) and is not woken, so the bump (and exit 17) comes up to 0.1 s later. Every test below sets `link_lost` and does NOT run
+# the hold (no `serve` is running, so no bump can happen), which is the state of that window. Each was written to fail on the sidecar of
+# commit 125247d (the tree before the fix) and to pass on the fixed code; each has a control that does the same without the loss.
+# ---------------------------------------------------------------------------------------------------------------------
+class LinkLostJobsTests(T.SessionCase):
+    GOOD_CFG = "CFG id=7 wdog=777 vpol=0 zlo=-4200 zspd=1000 zacc=20000 rspd=1000 racc=20000"
+
+    def setUp(self):
+        super().setUp()
+        self.armed_plc()
+        self.link_ = self.up_link()
+        self.A = self.plc.C.A
+
+    def lose_hl1(self):
+        """What the Writer's failed send does: `link_lost` is set, on this thread, and nothing else runs (the main thread's hold has not)."""
+        self.sc.note_link_lost("test: the Writer's send failed")
+        self.assertIsNotNone(self.sc.link_lost)
+        self.assertEqual(self.sc.generation.bumps["hl1_lost"], 0, "the hold has not run: this is the window before the main thread's bump")
+
+    def verb_lines(self):
+        return [x for x in drain(self.sc.outbox) if x.startswith(("RES ", "SUBMITTED "))]
+
+    def res_lines(self):
+        """The RES lines in the outbox (a link pass also writes an ST line)."""
+        return [x for x in drain(self.sc.outbox) if x.startswith("RES ")]
+
+    def stale_with_a_confirmed_stop(self, opcode="MOVE_REL"):
+        """An unconfirmed command that plc_link holds, a latched PLC and a STOPACK the sidecar can confirm: a RESOLVE can now re-drive it."""
+        link = self.link_
+        self.lease_now(n=1)
+        self.plc.add_fault("drop_before_apply", kind="write", addr=self.A.MB_SEQ, count=3)
+        res = link.send_command(opcode, {8: (10, 1000, 20000)} if opcode == "MOVE_REL" else None)
+        self.assertEqual(res.outcome, "UNCONFIRMED", res)
+        self.plc.stop_latched = True
+        self.plc.stop_epoch = (self.plc.stop_epoch + 1) & 0xFFFF
+        self.plc.stop_cause = self.plc.C.CAUSE["STOP_REQ"]
+        self.plc.armed = False
+        link.link_step()
+        drain(self.sc.outbox)
+        self.assertEqual(self.sc.handle_line("STOPACK fire=1 epoch=%d" % self.plc.stop_epoch), ("ok", []))
+        self.assertEqual(self.plc.ack_seq, res.seq - 1, "control: the stale SEQ was not consumed")
+        return res
+
+    # ---- CFG
+    def test_a_queued_cfg_is_written_when_the_link_is_not_lost(self):
+        before = self.plc.d[self.A.CFG_WDOG_MS]
+        self.assertNotEqual(before, 777)
+        self.assertEqual(self.sc.handle_line(self.GOOD_CFG), ("ok", []))
+        self.link_.link_step()
+        self.assertEqual(self.res_lines(), ["RES id=7 st=DONE"])
+        self.assertEqual(self.plc.d[self.A.CFG_WDOG_MS], 777)
+
+    def test_a_queued_cfg_is_refused_and_not_written_once_link_lost_is_set_and_before_the_bump(self):
+        before = self.plc.d[self.A.CFG_WDOG_MS]
+        self.assertEqual(self.sc.handle_line(self.GOOD_CFG), ("ok", []))
+        self.lose_hl1()
+        self.link_.link_step()
+        self.assertEqual(self.res_lines(), ["RES id=7 st=REFUSED why=write_failed"])
+        self.assertEqual(self.plc.d[self.A.CFG_WDOG_MS], before, "no PLC register was written")
+        self.assertEqual(self.sc.counts["cfg_done"], 0)
+
+    def test_a_cfg_arriving_after_link_lost_is_refused_at_once_and_queues_no_job(self):
+        self.lose_hl1()
+        self.assertEqual(self.sc.handle_line(self.GOOD_CFG), ("ok", []))
+        self.assertEqual(self.res_lines(), ["RES id=7 st=REFUSED why=write_failed"])
+        self.assertEqual(len(self.link_._cfg_jobs), 0)
+
+    def test_write_config_called_after_link_lost_returns_false_and_writes_nothing(self):
+        # The link worker can pass the per-job check and then wait for a link lock that a command holds; the loss noticed in that wait must
+        # still write nothing. The check is under the link lock, as _down_refusal's is for a command.
+        cfg = self.plc_mod.ArmConfig(wdog_ms=600)
+        self.assertTrue(self.link_.write_config(cfg), "control: written before the loss")
+        self.assertEqual(self.plc.d[self.A.CFG_WDOG_MS], 600)
+        self.lose_hl1()
+        self.assertFalse(self.link_.write_config(self.plc_mod.ArmConfig(wdog_ms=777)))
+        self.assertEqual(self.plc.d[self.A.CFG_WDOG_MS], 600)
+
+    def test_a_loss_noticed_while_write_config_waits_for_the_link_lock_writes_nothing(self):
+        # The case the check under the link lock is for: a command holds the lock, the link worker's CFG write waits for it, HL1 is lost in
+        # that wait, the lock is let go. A check made before the wait would let the write through.
+        before = self.plc.d[self.A.CFG_WDOG_MS]
+        release = hold_link_lock(self, self.link_, 8.0)
+        result = {}
+        thread = threading.Thread(target=lambda: result.__setitem__("ok", self.link_.write_config(self.plc_mod.ArmConfig(wdog_ms=777))), daemon=True)
+        thread.start()
+        time.sleep(0.15)
+        self.assertNotIn("ok", result, "control: the write is waiting for the link lock")
+        self.lose_hl1()
+        release.set()
+        thread.join(3.0)
+        self.assertFalse(thread.is_alive())
+        self.assertIs(result.get("ok"), False)
+        self.assertEqual(self.plc.d[self.A.CFG_WDOG_MS], before)
+
+    def test_a_loss_between_two_cfg_jobs_of_one_pass_refuses_the_second(self):
+        # The check is per job, not only at the top of the function: the first job's write is where the loss is noticed.
+        link = self.link_
+        for ident in (7, 8):
+            self.assertEqual(self.sc.handle_line(self.GOOD_CFG.replace("id=7", "id=%d" % ident)), ("ok", []))
+        real = link.write_config
+
+        def write_then_lose(cfg):
+            ok = real(cfg)
+            self.sc.note_link_lost("test: lost after the first write")
+            return ok
+        link.write_config = write_then_lose
+        link._run_cfg_jobs()
+        self.assertEqual(self.res_lines(), ["RES id=7 st=DONE", "RES id=8 st=REFUSED why=write_failed"])
+
+    # ---- ACKRESTART
+    def ack_line(self, ident):
+        self.lease_now(n=1)
+        drain(self.sc.outbox)
+        return "ACKRESTART id=%d boot=%d by=operator" % (ident, self.link_.status.boot_count)
+
+    def test_a_queued_ackrestart_is_acknowledged_when_the_link_is_not_lost(self):
+        self.link_._restart_pending = True
+        self.assertEqual(self.sc.handle_line(self.ack_line(4)), ("ok", []))
+        self.link_.link_step()
+        self.assertIn("RES id=4 st=DONE outcome=acknowledged boot=%d" % self.link_.status.boot_count, self.verb_lines())
+        self.assertFalse(self.link_.rehome_required)
+
+    def test_a_queued_ackrestart_is_refused_and_the_rehome_hold_stays_once_link_lost_is_set_and_before_the_bump(self):
+        self.link_._restart_pending = True
+        self.assertEqual(self.sc.handle_line(self.ack_line(4)), ("ok", []))
+        self.lose_hl1()
+        self.link_.link_step()
+        self.assertEqual(self.verb_lines(), ["SUBMITTED id=4", "RES id=4 st=REFUSED why=link_down"])
+        self.assertTrue(self.link_.rehome_required, "the host's REHOME_REQUIRED hold was not lifted")
+        self.assertEqual(self.sc.counts["restart_acknowledged"], 0)
+
+    # ---- RESOLVE
+    def test_a_queued_resolve_re_drives_the_stale_command_when_the_link_is_not_lost(self):
+        res = self.stale_with_a_confirmed_stop()
+        self.lease_now(n=1)
+        drain(self.sc.outbox)
+        self.assertEqual(self.sc.handle_line("RESOLVE id=2 seq=%d" % res.seq), ("ok", []))
+        self.link_.link_step()
+        self.assertIn("RES id=2 st=DONE outcome=consumed ack=REJECTED err=stop_latched", self.verb_lines())
+        self.assertEqual(self.plc.ack_seq, res.seq)
+
+    def test_a_queued_resolve_is_refused_and_the_stale_command_is_not_re_driven_once_link_lost_is_set_and_before_the_bump(self):
+        res = self.stale_with_a_confirmed_stop()
+        self.lease_now(n=1)
+        drain(self.sc.outbox)
+        self.assertEqual(self.sc.handle_line("RESOLVE id=2 seq=%d" % res.seq), ("ok", []))
+        self.lose_hl1()
+        self.link_.link_step()
+        self.assertEqual(self.verb_lines(), ["SUBMITTED id=2", "RES id=2 st=REFUSED why=link_down"])
+        self.assertEqual(self.plc.ack_seq, res.seq - 1, "the stale SEQ was not re-driven into the PLC")
+        self.assertIsNotNone(self.link_._unresolved, "the command is still unresolved")
+
+    def test_a_verb_arriving_after_link_lost_is_refused_at_once_and_queues_no_job(self):
+        self.lose_hl1()
+        for ident, line in ((2, "RESOLVE id=2"), (3, "ACKRESTART id=3 boot=1 by=operator")):
+            self.assertEqual(self.sc.handle_line(line), ("ok", []))
+            self.assertEqual(self.verb_lines(), ["SUBMITTED id=%d" % ident, "RES id=%d st=REFUSED why=link_down" % ident])
+        self.assertEqual(len(self.link_._verb_jobs), 0)
+
+    def test_a_loss_between_two_verb_jobs_of_one_pass_refuses_the_second(self):
+        link = self.link_
+        self.lease_now(n=1)
+        drain(self.sc.outbox)
+        for ident in (4, 5):
+            self.assertEqual(self.sc.handle_line("ACKRESTART id=%d boot=%d by=operator" % (ident, link.status.boot_count)), ("ok", []))
+        real = link._do_ackrestart
+
+        def ack_then_lose(ident, boot, st):
+            line = real(ident, boot, st)
+            self.sc.note_link_lost("test: lost after the first job")
+            return line
+        link._do_ackrestart = ack_then_lose
+        link._run_verb_jobs(link.status)
+        self.assertEqual([x for x in self.verb_lines() if x.startswith("RES")],
+                         ["RES id=4 st=DONE outcome=nothing boot=%d" % link.status.boot_count, "RES id=5 st=REFUSED why=link_down"])
+
+    # ---- once the main thread's hold has run as well (the state that the second chain tested), the word is the loss and not a stop
+    def test_with_the_hold_run_as_well_a_cfg_and_a_verb_are_refused_for_the_loss_and_not_dropped_for_a_stop(self):
+        self.assertEqual(self.sc.handle_line(self.GOOD_CFG), ("ok", []))
+        self.lease_now(n=1)
+        drain(self.sc.outbox)
+        self.assertEqual(self.sc.handle_line("ACKRESTART id=4 boot=%d by=operator" % self.link_.status.boot_count), ("ok", []))
+        self.sc.note_link_lost("test: the server closed the connection")
+        hl._hl1_lost_hold(self.sc)                               # what serve does next: refuse_all and the bump
+        self.assertEqual(self.sc.generation.bumps["hl1_lost"], 1)
+        self.link_.link_step()
+        self.assertEqual([x for x in drain(self.sc.outbox) if x.startswith("RES ")],
+                         ["RES id=7 st=REFUSED why=write_failed", "RES id=4 st=REFUSED why=link_down"])
+
+    # ---- plc_link.resolve_stale called directly (the report's related overflow)
+    def test_resolve_stale_called_after_link_lost_stops_first_and_does_not_re_drive(self):
+        res = self.stale_with_a_confirmed_stop()
+        self.lose_hl1()
+        out = self.link_.resolve_stale()
+        self.assertEqual(out.outcome, "REFUSED", out)
+        self.assertTrue(out.reason.startswith("link_down"), out.reason)
+        self.assertEqual(self.plc.ack_seq, res.seq - 1, "nothing was re-driven")
+        self.assertIsNotNone(self.link_._unresolved)
+        self.assertIn("RESOLVE_REFUSED", [e[1] for e in self.link_.events])
+
+    def test_resolve_stale_called_without_a_loss_re_drives_the_stale_command(self):
+        res = self.stale_with_a_confirmed_stop()
+        out = self.link_.resolve_stale()
+        self.assertEqual((out.outcome, out.error_name), ("REJECTED", "STOP_LATCHED"), out)
+        self.assertEqual(self.plc.ack_seq, res.seq)
+        self.assertIsNone(self.link_._unresolved)
+
+    def test_a_stale_nop_is_still_re_driven_after_link_lost_as_the_dispatch_check_exempts_it(self):
+        # _down_refusal exempts DISARM, NOP and STOP_ALL: they make the PLC safer or do nothing. The stale command's own opcode decides.
+        res = self.stale_with_a_confirmed_stop("NOP")
+        self.lose_hl1()
+        out = self.link_.resolve_stale()
+        self.assertIn(out.outcome, ("ACCEPTED", "REJECTED"), out)
+        self.assertEqual(self.plc.ack_seq, res.seq)
+
+    def test_a_resolve_refused_for_the_loss_is_answered_link_down_and_any_other_refusal_stop_not_confirmed(self):
+        res = self.stale_with_a_confirmed_stop()
+        self.lease_now(n=1)
+        R = self.plc_mod.CommandResult
+        for reason, want in (("link_down: HL1 to the server is lost, so nothing is written", "RES id=4 st=REFUSED why=link_down"),
+                             ("the stop was not confirmed (x): the stale command is not driven", "RES id=4 st=REFUSED why=stop_not_confirmed")):
+            with self.subTest(reason=reason):
+                self.link_.resolve_stale = lambda r=reason: R(outcome="REFUSED", opcode=17, opcode_name="MOVE_REL", seq=res.seq, reason=r)
+                self.assertEqual(self.link_._do_resolve(4, None, self.link_.status), want)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Re-review of fix chain 2, item 3 (sidecar-02): the hold of the second chain's rank 2 (the beat term, refuse_all, the generation bump)
+# runs for EVERY HL1 loss, whatever the parent is doing, and before `_parent_gone_soon` has looked at the parent. Its log line used to say
+# "with the parent alive" unconditionally, and the second chain's entry said the hold applied to a live parent "and in no other case".
+# These tests run the real `serve` on a thread, the link up and the PLC armed, in both cases, and read the log and the order of events.
+# ---------------------------------------------------------------------------------------------------------------------
+class HoldAppliesToEveryLossTests(T.ReqCase):
+    def setUp(self):
+        super().setUp()
+        self.events = []
+        self.lock = threading.Lock()
+
+    def rig(self, parent_pid):
+        """A sidecar whose parent is `parent_pid` and whose HELLO has NOT been done (the connection that serve accepts does it, so that
+        waiting for hello_ok means serve has taken that connection), a link to the mock PLC, and the PLC armed."""
+        self.sc = hl.Sidecar("plc-sim", parent_pid, clock=time.monotonic)
+        self.assertTrue(self.sc.set_token(T.TOKEN))
+        self.sc.outbox = hl.Outbox()
+        self.armed_plc()
+        self.link_ = self.up_link()
+        self.link_.link_step()                                   # the pass sets Sidecar.armed from the STATUS it reads
+        self.assertTrue(self.sc.armed, "control: the cached armed flag is set, so a parent-death STOP_REQ is written")
+
+    def note(self, name):
+        with self.lock:
+            self.events.append((name, time.monotonic()))
+
+    def instrument(self):
+        """Records, in order and with the time, the loss, refuse_all, the hl1_lost bump and the STOP_REQ write."""
+        sc, link = self.sc, self.link_
+        real_lost, real_refuse, real_bump, real_write = sc.note_link_lost, link.queue.refuse_all, sc.generation.bump, link._hb_tr.write_single
+        stop_req = self.plc.C.A.STOP_REQ
+
+        def lost(why):
+            first = sc.link_lost is None
+            real_lost(why)
+            if first:
+                self.note("lost")
+
+        def refuse_all(reason):
+            self.note("refuse_all")
+            return real_refuse(reason)
+
+        def bump(source):
+            if source == "hl1_lost":
+                self.note("bump")
+            return real_bump(source)
+
+        def write_single(addr, value):
+            if addr == stop_req:
+                self.note("stop_req")
+            return real_write(addr, value)
+        sc.note_link_lost, link.queue.refuse_all, sc.generation.bump, link._hb_tr.write_single = lost, refuse_all, bump, write_single
+
+    def start_serve(self, stdin_eof):
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp.bind(("127.0.0.1", 0))
+        tcp.listen(1)
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.bind(("127.0.0.1", 0))
+        self.addCleanup(tcp.close)
+        self.addCleanup(udp.close)
+        result = {}
+        thread = threading.Thread(target=lambda: result.__setitem__("code", hl.serve(self.sc, tcp, udp, stdin_eof)), daemon=True)
+        thread.start()
+        client = socket.create_connection(("127.0.0.1", tcp.getsockname()[1]), timeout=5.0)
+        self.addCleanup(client.close)
+        client.sendall(("HELLO token=%s pid=%d main_tid=7\n" % (T.TOKEN, self.sc.parent_pid)).encode("ascii"))
+        self.assertTrue(wait_until(lambda: self.sc.hello_ok, 3.0))
+        return client, thread, result
+
+    def stand_in_parent(self):
+        proc = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(120)"])
+
+        def reap():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        self.addCleanup(reap)
+        return proc
+
+    def messages(self, cm):
+        return [r.getMessage() for r in cm.records]
+
+    def test_a_live_parent_logs_no_parent_claim_in_the_hold_and_one_checked_claim_after_the_grace(self):
+        self.rig(os.getpid())                                    # alive: this process
+        client, thread, result = self.start_serve(threading.Event())
+        with self.assertLogs(hl.log, level="WARNING") as cm:
+            client.close()
+            thread.join(5.0)
+        self.assertEqual(result.get("code"), hl.EXIT_HL1_LOST)
+        msgs = self.messages(cm)
+        hold = [m for m in msgs if "queued request(s) refused" in m]
+        self.assertEqual(hold, ["HL1 lost: 0 queued request(s) refused, stop generation moved, heartbeat held"], msgs)
+        after = [m for m in msgs if "still alive" in m]
+        self.assertEqual(after, ["HL1 lost and the parent is still alive after the grace: exiting %d" % hl.EXIT_HL1_LOST], msgs)
+        self.assertLess(msgs.index(hold[0]), msgs.index(after[0]), "the claim about the parent comes after the look at the parent")
+        self.assertFalse([m for m in msgs if "with the parent alive" in m], msgs)
+
+    def test_a_dead_parent_logs_no_claim_that_it_is_alive_and_still_writes_the_one_stop_req_after_the_hold(self):
+        parent = self.stand_in_parent()
+        self.rig(parent.pid)
+        self.instrument()
+        client, thread, result = self.start_serve(threading.Event())
+        with self.assertLogs(hl.log, level="WARNING") as cm:
+            client.close()                                       # HL1 first, as the server's socket closes before its process is reaped
+            parent.kill()
+            parent.wait()                                        # reaped: the pid is gone
+            thread.join(5.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result.get("code"), hl.EXIT_PARENT_GONE)
+        msgs = self.messages(cm)
+        self.assertFalse([m for m in msgs if "alive" in m], "a dead parent is never called alive: %r" % (msgs,))
+        self.assertIn("HL1 lost: 0 queued request(s) refused, stop generation moved, heartbeat held", msgs)
+        gone = [m for m in msgs if m.startswith("parent gone (pending decision 16)")]
+        self.assertEqual(gone, ["parent gone (pending decision 16): STOP_REQ written"], msgs)
+        self.assertLess(msgs.index("HL1 lost: 0 queued request(s) refused, stop generation moved, heartbeat held"), msgs.index(gone[0]))
+        self.assertTrue(wait_until(lambda: self.plc.stop_req_count == 1, 2.0), "STOP_REQ count %r" % (self.plc.stop_req_count,))
+        time.sleep(0.1)
+        self.assertEqual(self.plc.stop_req_count, 1, "exactly one STOP_REQ")
+
+    def test_the_stop_req_of_a_dead_parent_follows_the_hold_and_comes_well_inside_the_grace(self):
+        # The order the correction records: the hold, then the STOP_REQ. The hold is two guarded calls; the bound is the 0.5 s grace, which a
+        # live parent waits out and a dead one does not, so the STOP_REQ is not the late one.
+        parent = self.stand_in_parent()
+        self.rig(parent.pid)
+        self.instrument()
+        client, thread, result = self.start_serve(threading.Event())
+        client.close()
+        parent.kill()
+        parent.wait()
+        thread.join(5.0)
+        self.assertEqual(result.get("code"), hl.EXIT_PARENT_GONE)
+        names = [name for name, _t in self.events]
+        self.assertEqual(names, ["lost", "refuse_all", "bump", "stop_req"], self.events)
+        times = dict(self.events)
+        self.assertLess(times["stop_req"] - times["lost"], hl.PARENT_GRACE_S, "the STOP_REQ is inside the grace")
+        self.assertLess(times["stop_req"] - times["bump"], 0.25)
+
+
 if __name__ == "__main__":
     if "--write" in sys.argv:
         with open(VECTOR_FILE, "w", encoding="ascii", newline="\n") as handle:

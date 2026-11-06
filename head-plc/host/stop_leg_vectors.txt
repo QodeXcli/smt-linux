@@ -2,7 +2,7 @@
 # They record plc_link._stop_readback over scripted polls. HeadPlcStopLeg.Verdict replays them in
 # scripts/test_head_plc_stop_leg.ps1. Written by head-plc/host/gen_stop_leg_vectors.py. Do not edit by hand.
 # Regenerate with: python3 -I head-plc/host/gen_stop_leg_vectors.py --write
-# plc_link.py sha256: 51282b432b1557321f2398f923e40c046b1fe133da2d5973e9fb9d0e74b279de
+# plc_link.py sha256: 7b5e9582f5877f96c404fad4af00a8178a99785d3738cdc7cea9b0777811507c
 # stop_latched_bit: 1
 # window_ms: 150
 # gap_ms: 20

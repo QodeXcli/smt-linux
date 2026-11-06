@@ -2008,6 +2008,53 @@ class TestStaleUnresolved(Guarded):
         self.assertEqual(len(r.plc.write_log), n)
         self.assertEqual(len(r.moves_executed()), 0)
 
+    # ---- re-review of fix chain 2, item 2 (sidecar-01): resolve_stale reaches _drive_locked without passing _refusal, so a subclass that has a
+    # rule for new commands applies it to the stale one through _resolve_refusal(). The base link has no rule.
+    def test_the_base_link_has_no_reason_to_refuse_a_re_drive(self):
+        r = armed_rig()
+        self.unconfirmed(r)
+        self.assertEqual(r.link._resolve_refusal(r.link._unresolved), "")
+
+    def test_a_refusing_hook_stops_the_re_drive_after_the_stop_and_leaves_the_command_unresolved(self):
+        r = armed_rig()
+        res = self.unconfirmed(r)
+        asked = []
+
+        def refuse(inf):
+            asked.append((inf.seq, inf.name, r.link._lock.locked()))
+            return "link_down: test hook"
+        r.link._resolve_refusal = refuse
+        out = r.link.resolve_stale()
+        self.assertEqual(out.outcome, "REFUSED", out)
+        self.assertEqual(out.reason, "link_down: test hook")
+        self.assertEqual(out.seq, res.seq)
+        self.assertEqual(asked, [(res.seq, "MOVE_REL", True)], "asked once, for the stale command, under the link lock")
+        self.assertEqual(r.plc.ack_seq, res.seq - 1, "the stale SEQ was not re-driven")
+        self.assertEqual(len(r.moves_executed()), 0)
+        self.assertIsNotNone(r.link._unresolved, "still unresolved: the command can be resolved later")
+        self.assertTrue(r.plc.snapshot()["stop_latched"], "the stop half is unchanged: it went first")
+        self.assertIn("RESOLVE_REFUSED", [e[1] for e in r.link.events])
+
+    def test_a_hook_that_does_not_refuse_changes_nothing(self):
+        r = armed_rig()
+        res = self.unconfirmed(r)
+        r.link._resolve_refusal = lambda inf: ""
+        out = r.link.resolve_stale()
+        self.assertEqual((out.outcome, out.error_name), ("REJECTED", "STOP_LATCHED"), out)
+        self.assertEqual(r.plc.ack_seq, res.seq)
+        self.assertIsNone(r.link._unresolved)
+        self.assertNotIn("RESOLVE_REFUSED", [e[1] for e in r.link.events])
+
+    def test_the_hook_is_not_asked_when_the_stop_is_not_confirmed(self):
+        r = armed_rig()
+        self.unconfirmed(r)
+        r.plc.set_answering(False)
+        asked = []
+        r.link._resolve_refusal = lambda inf: asked.append(inf) or ""
+        out = r.link.resolve_stale()
+        self.assertIn("stop was not confirmed", out.reason)
+        self.assertEqual(asked, [], "the stop half returns first, as before")
+
     def test_resolve_stale_with_nothing_unresolved_does_nothing(self):
         r = armed_rig()
         self.assertIsNone(r.link.resolve_stale())

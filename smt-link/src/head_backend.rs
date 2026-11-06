@@ -24,6 +24,20 @@
 //!   `Unreadable`, which sends the head frame (regression review, rank 10).
 //! * A file larger than [`crate::head_backend::MAX_BACKEND_FILE_BYTES`] is `Unreadable`, and is not read past
 //!   that size.
+//! * **`Unreadable` means a file was opened.** A path that cannot be opened for a reason
+//!   other than "not found" (a name below a regular file, a symbolic link loop, a share that
+//!   is down, a file the console may not open) is
+//!   [`crate::head_backend::HeadBackendReading::NotOpened`]: nothing was seen at the path,
+//!   so no line may say that a file is there (re-review of the second fix chain, item 6; the
+//!   second chain's rank 9 had taken that claim away from the stalled read only). A path
+//!   that is "not found" is no file. Either way the head frame is sent, as before.
+//! * **The JSON parse is `serde_json`'s with its defaults, which is stricter than the server
+//!   in two places:** a lone surrogate `\u` escape in a string, and nesting of 128 levels or
+//!   more. Both read as `Unreadable` (which sends the head frame), with a reason that says
+//!   what they are and not "not valid JSON". `tests/head_backend_samples.rs` reads the
+//!   shared table of sample files and pins both. The recursion limit is not lifted: stack
+//!   safety in a stop path matters more than accepting a document 128 levels deep
+//!   (re-review of the second fix chain, item 7).
 //! * The console's STOP does not read the file on its own thread of control: it starts
 //!   [`crate::head_backend::start_head_backend_read_here`] before it takes its state lock,
 //!   and the head step waits for the answer for at most
@@ -60,6 +74,14 @@ pub const MAX_BACKEND_FILE_BYTES: u64 = 64 * 1024;
 /// How long the head step of a stop waits for the file to be read, counted from the start
 /// of the reading. A local file answers in microseconds; a path that takes longer than this
 /// is read as "cannot tell", which sends the head frame.
+///
+/// ⚠ **There is a floor as well as a ceiling** (re-review of the second fix chain, item 10).
+/// A deadline that is too short turns a cold first read (a virus scan on the first open, a
+/// thread start on a busy PC) into [`HeadBackendReading::NoAnswer`] on a machine whose
+/// `head-backend.json` names a PLC, and then the console sends `106r` to the address that
+/// is no longer the head and says "BOTH boards". The tests hold the value between 100 ms and
+/// 500 ms (`the_read_deadline_is_long_enough_for_a_cold_local_read` and
+/// `the_read_deadline_is_short_enough_to_stand_in_front_of_a_stop`).
 pub const READ_DEADLINE: Duration = Duration::from_millis(250);
 
 /// The name a file gives its head, when it gives one this module understands.
@@ -88,11 +110,28 @@ pub enum HeadBackendReading {
         /// The name it gives (`plc-sim`, `plc-bench`, ...).
         backend: String,
     },
-    /// A file is present and the console cannot tell what it says.
+    /// A file was **opened** and the console cannot tell what it says (it is larger than
+    /// [`MAX_BACKEND_FILE_BYTES`], reading it failed after the open, its bytes do not decode,
+    /// or its text is not understood), so something is there at the path.
+    /// ⚠ A path that could not be opened is [`HeadBackendReading::NotOpened`], not this: its
+    /// line must not say that a file is present (re-review of the second fix chain, item 6).
     Unreadable {
         /// The file.
         file: PathBuf,
         /// Why not, in words.
+        why: String,
+    },
+    /// The console tried to open this path and could not, for a reason other than "not
+    /// found" (a name below a regular file, a symbolic link loop, a share that is down, a file
+    /// it may not open). Nothing was seen at the path, so the console does not know that a
+    /// file is there, and a line that says one is present would be false. It is a "cannot
+    /// tell" like [`HeadBackendReading::Unreadable`] and [`HeadBackendReading::NoAnswer`]: it
+    /// does not read as a PLC, so the head frame is sent.
+    NotOpened {
+        /// The path that could not be opened.
+        file: PathBuf,
+        /// The operating system's error, in words (for example "Not a directory (os error
+        /// 20)").
         why: String,
     },
     /// The read did not come back in time (a path that stalls, a thread that could not be
@@ -110,8 +149,9 @@ pub enum HeadBackendReading {
 impl HeadBackendReading {
     /// Does this reading say the head is not the vendor head board? Only a positive
     /// reading of a PLC backend does. ⚠ An unreadable file does not, and neither does a
-    /// read that did not come back: a stop is not dropped on a file the console cannot
-    /// understand or has not been able to read (see `soft_stop`).
+    /// path that could not be opened or a read that did not come back: a stop is not
+    /// dropped on a file the console cannot understand or has not been able to read (see
+    /// `soft_stop`).
     #[must_use]
     pub const fn head_is_not_the_vendor_board(&self) -> bool {
         matches!(self, HeadBackendReading::Plc { .. })
@@ -119,15 +159,52 @@ impl HeadBackendReading {
 
     /// How firmly a reading says the head is not the vendor board, for choosing between
     /// the files found in several places: a PLC file beats an unreadable one, which beats
-    /// a vendor one, which beats none. (`NoAnswer` ranks with `Unreadable`: it is also a
-    /// "cannot tell". `read_head_backend` never produces it; the bounded reader does.)
+    /// a vendor one, which beats none. (`NotOpened` and `NoAnswer` rank with `Unreadable`:
+    /// they are also a "cannot tell". `read_head_backend` never produces `NoAnswer`; the
+    /// bounded reader does.)
     const fn rank(&self) -> u8 {
         match self {
             HeadBackendReading::Plc { .. } => 3,
-            HeadBackendReading::Unreadable { .. } | HeadBackendReading::NoAnswer { .. } => 2,
+            HeadBackendReading::Unreadable { .. }
+            | HeadBackendReading::NotOpened { .. }
+            | HeadBackendReading::NoAnswer { .. } => 2,
             HeadBackendReading::VendorUdp { .. } => 1,
             HeadBackendReading::NoFile => 0,
         }
+    }
+}
+
+/// The nesting depth from which this console does not read a document, counting the
+/// top-level object as level 1: `serde_json` refuses the 128th level (its recursion limit,
+/// which is left at its default on purpose: see [`classify_head_backend_text`]). The
+/// server (pwsh 7.4.14: observed to 1001 levels) and `camera_service.py` (which refuses
+/// only beyond 1024 levels, `docs/HEAD-BACKEND.md` section 3.6) read deeper, so this is a
+/// place where the console is stricter than they are (re-review of the second fix chain,
+/// item 7).
+const NESTING_REFUSED_FROM: usize = 128;
+
+/// The reason for a parse failure, in words. Two failures are valid JSON to the server
+/// (pwsh 7.4.14 resolves both documents) and are refused only by this console's parser: the
+/// recursion limit and a lone surrogate `\u` escape. They are said as what they are and not
+/// as "not valid JSON" (re-review of the second fix chain, item 7). The match is on the
+/// parser's own wording; a parser that words either differently falls back to the generic
+/// reason, which is the same reading (`Unreadable`) and the same frames, only less exact.
+fn parse_failure_reason(e: &serde_json::Error) -> String {
+    let said = e.to_string();
+    if said.starts_with("recursion limit exceeded") {
+        format!(
+            "it nests {NESTING_REFUSED_FROM} levels deep or more, which this console does \
+             not read, so that reading it cannot overflow the stack ({said})"
+        )
+    } else if said.starts_with("lone leading surrogate in hex escape")
+        || said.starts_with("unexpected end of hex escape")
+    {
+        format!(
+            "it holds a \\u escape for half of a surrogate pair, which this console does \
+             not read ({said})"
+        )
+    } else {
+        format!("it is not valid JSON ({said})")
     }
 }
 
@@ -137,14 +214,22 @@ impl HeadBackendReading {
 /// [`decode_head_backend_bytes`], once, and not here, so a U+FEFF that reaches this function
 /// is part of the text and the JSON parse refuses it (regression review, rank 10).
 ///
+/// The parse is `serde_json`'s with its defaults, and that is **stricter than the server in
+/// two places** (re-review of the second fix chain, item 7): a lone surrogate `\u` escape
+/// in a string, and nesting of 128 levels or more. Both read as an error, which is
+/// `Unreadable` to a caller and sends the head frame. The recursion limit is **not** lifted:
+/// the file may be 64 KiB, and stack safety in a stop path matters more than accepting a
+/// document 128 levels deep.
+///
 /// # Errors
 /// The reason, in words, when the text does not name a backend this module understands:
 /// not JSON, not an object, no `head` object, no `head.backend` string, or a name that is
-/// neither `vendor-udp` nor begins `plc-`. The name test is exact and case-sensitive, as
-/// the resolver's and `test-leds.ps1`'s are.
+/// neither `vendor-udp` nor begins `plc-`; or JSON this console does not read (the two
+/// cases above). The name test is exact and case-sensitive, as the resolver's and
+/// `test-leds.ps1`'s are.
 pub fn classify_head_backend_text(text: &str) -> Result<NamedBackend, String> {
     let doc: serde_json::Value =
-        serde_json::from_str(text).map_err(|e| format!("it is not valid JSON ({e})"))?;
+        serde_json::from_str(text).map_err(|e| parse_failure_reason(&e))?;
     let obj = doc.as_object().ok_or_else(|| "it is not one JSON object".to_owned())?;
     let head = obj
         .get("head")
@@ -244,39 +329,67 @@ fn decode_utf32(body: &[u8], big_endian: bool) -> Result<String, String> {
     Ok(out)
 }
 
+/// What `read_capped` found in a file it opened.
+enum Capped {
+    /// The whole file, at most [`MAX_BACKEND_FILE_BYTES`] bytes.
+    Bytes(Vec<u8>),
+    /// More than [`MAX_BACKEND_FILE_BYTES`] bytes.
+    TooLarge,
+}
+
+/// Which step of reading a file failed. The two are kept apart because only a successful
+/// open says that something is at the path (re-review of the second fix chain, item 6).
+enum ReadFailure {
+    /// The open failed: nothing was seen at the path.
+    Open(std::io::Error),
+    /// The file was opened and reading it failed.
+    Read(std::io::Error),
+}
+
 /// Read at most [`MAX_BACKEND_FILE_BYTES`] of a file, and say when there was more.
-fn read_capped(file: &Path) -> std::io::Result<Result<Vec<u8>, ()>> {
-    let mut f = std::fs::File::open(file)?;
+fn read_capped(file: &Path) -> Result<Capped, ReadFailure> {
+    let mut f = std::fs::File::open(file).map_err(ReadFailure::Open)?;
     let mut bytes = Vec::new();
-    f.by_ref().take(MAX_BACKEND_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    f.by_ref()
+        .take(MAX_BACKEND_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(ReadFailure::Read)?;
     if bytes.len() as u64 > MAX_BACKEND_FILE_BYTES {
-        return Ok(Err(()));
+        return Ok(Capped::TooLarge);
     }
-    Ok(Ok(bytes))
+    Ok(Capped::Bytes(bytes))
 }
 
 /// Read the files at `candidates` and say what the head is. Reads files; sends nothing.
 ///
-/// A path with no file is skipped. A path that cannot be read, that is larger than
-/// [`MAX_BACKEND_FILE_BYTES`], or whose bytes or text are not understood, is
-/// `Unreadable`. If several files are found the firmest answer wins: a PLC file over an
-/// unreadable one over a vendor one. ⚠ This call can block as long as the file system
-/// does; a stop path must not call it directly, see [`start_head_backend_read_here`].
+/// A path with no file is skipped. A path that cannot be **opened**, for a reason other
+/// than "not found", is `NotOpened`: nothing was seen there, and no line may say a file is
+/// present (re-review of the second fix chain, item 6). A file that was opened and cannot
+/// be read, that is larger than [`MAX_BACKEND_FILE_BYTES`], or whose bytes or text are not
+/// understood, is `Unreadable`. If several files are found the firmest answer wins: a PLC
+/// file over an unreadable or unopenable one over a vendor one. ⚠ This call can block as
+/// long as the file system does; a stop path must not call it directly, see
+/// [`start_head_backend_read_here`].
 #[must_use]
 pub fn read_head_backend(candidates: &[PathBuf]) -> HeadBackendReading {
     let mut best = HeadBackendReading::NoFile;
     for file in candidates {
         let found = match read_capped(file) {
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => HeadBackendReading::Unreadable {
+            Err(ReadFailure::Open(e) | ReadFailure::Read(e)) if e.kind() == ErrorKind::NotFound => {
+                continue
+            }
+            Err(ReadFailure::Open(e)) => {
+                HeadBackendReading::NotOpened { file: file.clone(), why: e.to_string() }
+            }
+            Err(ReadFailure::Read(e)) => HeadBackendReading::Unreadable {
                 file: file.clone(),
                 why: format!("it could not be read ({e})"),
             },
-            Ok(Err(())) => HeadBackendReading::Unreadable {
+            Ok(Capped::TooLarge) => HeadBackendReading::Unreadable {
                 file: file.clone(),
                 why: format!("it is larger than {MAX_BACKEND_FILE_BYTES} bytes"),
             },
-            Ok(Ok(bytes)) => match decode_head_backend_bytes(&bytes) {
+            Ok(Capped::Bytes(bytes)) => match decode_head_backend_bytes(&bytes) {
                 Err(why) => HeadBackendReading::Unreadable { file: file.clone(), why },
                 Ok(text) => match classify_head_backend_text(&text) {
                     Ok(NamedBackend::VendorUdp) => {
@@ -577,10 +690,27 @@ mod tests {
 
     #[test]
     fn a_path_that_is_a_directory_is_unreadable_not_absent() {
-        // A read error other than "not found" must not be mistaken for "no file".
+        // A read error other than "not found" must not be mistaken for "no file". Which
+        // reading it is depends on the platform (re-review of the second fix chain, item 6):
+        // on unix the open of a directory succeeds and the read fails, so something is there
+        // and the reading is Unreadable; on Windows the open fails, so it is NotOpened.
         let d = Scratch::new("dir");
         let r = read_head_backend(std::slice::from_ref(&d.0));
-        assert!(matches!(r, HeadBackendReading::Unreadable { .. }), "{r:?}");
+        assert!(
+            matches!(
+                r,
+                HeadBackendReading::Unreadable { .. } | HeadBackendReading::NotOpened { .. }
+            ),
+            "{r:?}"
+        );
+        #[cfg(unix)]
+        match &r {
+            HeadBackendReading::Unreadable { file, why } => {
+                assert_eq!(file, &d.0);
+                assert!(why.contains("it could not be read (Is a directory"), "{why}");
+            }
+            other => panic!("expected Unreadable on unix, got {other:?}"),
+        }
     }
 
     #[test]
@@ -997,5 +1127,209 @@ mod tests {
         // classifier is part of the text, and a JSON parse refuses it.
         let e = classify_head_backend_text(&format!("\u{feff}{}", text("plc-sim"))).unwrap_err();
         assert!(e.contains("not valid JSON"), "{e}");
+    }
+
+    // ---- re-review of the second fix chain (rust group): items 6, 7 and 10 ----
+
+    /// A `plc-sim` document whose `link` holds `levels - 1` nested arrays, so that the whole
+    /// document is `levels` deep counting the top-level object as level 1.
+    fn plc_document_nested_to(levels: usize) -> String {
+        let arrays = levels - 1;
+        format!(
+            r#"{{"schema":1,"head":{{"backend":"plc-sim"}},"link":{}{}}}"#,
+            "[".repeat(arrays),
+            "]".repeat(arrays)
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_open_error_other_than_not_found_is_not_opened_and_names_the_path_and_the_error() {
+        // Item 6: a name below a regular file (ENOTDIR) and a symbolic link loop (ELOOP) are
+        // paths where nothing was seen. They used to read Unreadable, whose line says a
+        // file is present.
+        let d = Scratch::new("notopened");
+        let plain = d.file("plain-file", b"x");
+        let below = plain.join(BACKEND_FILE_NAME);
+        let (a, b) = (d.0.join("a"), d.0.join("b"));
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        for (what, path, os_error) in
+            [("ENOTDIR", below, "os error 20"), ("ELOOP", a, "os error 40")]
+        {
+            let r = read_head_backend(std::slice::from_ref(&path));
+            match &r {
+                HeadBackendReading::NotOpened { file, why } => {
+                    assert_eq!(file, &path, "{what}");
+                    assert!(why.contains(os_error), "{what}: {why}");
+                    assert!(!why.contains("could not be read"), "{what}: {why}");
+                }
+                other => panic!("{what}: expected NotOpened, got {other:?}"),
+            }
+            // ⚠ A "cannot tell": it is not a PLC reading, so the head frame is sent.
+            assert!(!r.head_is_not_the_vendor_board(), "{what}");
+            assert_eq!(r.rank(), 2, "{what}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unopenable_path_ranks_with_the_other_cannot_tells_and_below_a_plc_file() {
+        let d = Scratch::new("notopenedrank");
+        let plain = d.file("plain-file", b"x");
+        let below = plain.join(BACKEND_FILE_NAME);
+        let v = d.file("v.json", text("vendor-udp").as_bytes());
+        let p = d.file("p.json", text("plc-sim").as_bytes());
+        // It is firmer than a vendor file and than no file, in either order.
+        for order in [[below.clone(), v.clone()], [v.clone(), below.clone()]] {
+            let r = read_head_backend(&order);
+            assert!(matches!(r, HeadBackendReading::NotOpened { .. }), "{order:?} gave {r:?}");
+        }
+        // A PLC file beats it, in either order: the head frame is dropped only on a positive
+        // reading of a PLC name.
+        for order in [[below.clone(), p.clone()], [p.clone(), below.clone()]] {
+            let r = read_head_backend(&order);
+            assert!(r.head_is_not_the_vendor_board(), "{order:?} gave {r:?}");
+        }
+        // A path that is not found is still no file at all.
+        let absent = d.0.join("absent.json");
+        assert_eq!(read_head_backend(&[absent]), HeadBackendReading::NoFile);
+    }
+
+    #[test]
+    fn not_opened_is_a_cannot_tell_that_is_neither_unreadable_nor_no_answer() {
+        let n = HeadBackendReading::NotOpened {
+            file: PathBuf::from("/x/hb.json"),
+            why: "Not a directory (os error 20)".to_owned(),
+        };
+        assert!(!n.head_is_not_the_vendor_board());
+        assert_eq!(n.rank(), 2);
+        let u = HeadBackendReading::Unreadable {
+            file: PathBuf::from("/x/hb.json"),
+            why: "Not a directory (os error 20)".to_owned(),
+        };
+        let none = HeadBackendReading::NoAnswer {
+            places: vec![PathBuf::from("/x/hb.json")],
+            why: "reading it did not finish within 250 ms".to_owned(),
+        };
+        assert_ne!(n, u);
+        assert_ne!(n, none);
+        assert_eq!(n.rank(), u.rank());
+        assert_eq!(n.rank(), none.rank());
+    }
+
+    #[test]
+    fn a_lone_surrogate_escape_is_not_called_invalid_json() {
+        // Item 7: the server reads these documents (pwsh 7.4.14: a plc-sim document with
+        // "\ud800" in link resolves to plc-sim), so "not valid JSON" would be false. The
+        // console still does not read them, and says so.
+        for escape in [r"\ud800", r"\udc00", r"\ud800x", r"\ud800\u0041"] {
+            let t = format!(
+                r#"{{"schema":1,"head":{{"backend":"plc-sim"}},"link":{{"x":"{escape}"}}}}"#
+            );
+            let e = classify_head_backend_text(&t).unwrap_err();
+            assert!(e.contains("half of a surrogate pair"), "{escape}: {e}");
+            assert!(e.contains("this console does not read"), "{escape}: {e}");
+            assert!(!e.contains("not valid JSON"), "{escape}: {e}");
+            // The parser's own words stay in the reason, for whoever reads the log.
+            assert!(e.contains("hex escape at line 1 column"), "{escape}: {e}");
+        }
+        // A proper pair is a character and reads as before.
+        let pair = r#"{"schema":1,"head":{"backend":"plc-sim"},"link":{"x":"\ud83d\ude00"}}"#;
+        assert_eq!(classify_head_backend_text(pair), Ok(NamedBackend::Plc("plc-sim".to_owned())));
+        // The parser texts that this match relies on are pinned by the cases above; an
+        // escape that is merely broken is still "not valid JSON".
+        for broken in [r#"\u12"#, r#"\uZZZZ"#] {
+            let t = format!(r#"{{"head":{{"backend":"plc-sim"}},"x":"{broken}"}}"#);
+            let e = classify_head_backend_text(&t).unwrap_err();
+            assert!(e.contains("not valid JSON"), "{broken}: {e}");
+            assert!(!e.contains("surrogate"), "{broken}: {e}");
+        }
+    }
+
+    #[test]
+    fn nesting_is_read_to_127_levels_and_refused_from_128_and_the_reason_says_so() {
+        // Item 7: serde_json's recursion limit, left at its default. 127 levels (the
+        // top-level object counted as 1) read; 128 do not, while the server and
+        // camera_service.py read much deeper. A change of the parser's limit, either way,
+        // fails here and is a decision, not a drift.
+        assert_eq!(
+            classify_head_backend_text(&plc_document_nested_to(NESTING_REFUSED_FROM - 1)),
+            Ok(NamedBackend::Plc("plc-sim".to_owned()))
+        );
+        for levels in [NESTING_REFUSED_FROM, NESTING_REFUSED_FROM + 1, 1000] {
+            let e = classify_head_backend_text(&plc_document_nested_to(levels)).unwrap_err();
+            assert!(e.contains("nests 128 levels deep or more"), "{levels}: {e}");
+            assert!(e.contains("this console does not read"), "{levels}: {e}");
+            assert!(e.contains("recursion limit exceeded"), "{levels}: {e}");
+            assert!(!e.contains("not valid JSON"), "{levels}: {e}");
+        }
+        assert_eq!(NESTING_REFUSED_FROM, 128, "the reason's number is the parser's limit");
+    }
+
+    #[test]
+    fn a_file_of_tens_of_thousands_of_opening_brackets_is_refused_without_overflowing_the_stack() {
+        // Why the recursion limit is not lifted: the file may be 64 KiB, which is room for
+        // 65,536 levels. The read runs on a thread of its own in the console, and a parser
+        // that recursed that deep would take the stack with it; this one stops at 128.
+        let d = Scratch::new("deep");
+        let cap = usize::try_from(MAX_BACKEND_FILE_BYTES).unwrap();
+        let mut body = br#"{"head":{"backend":"plc-sim"},"link":"#.to_vec();
+        body.resize(cap, b'[');
+        let f = d.file("deep.json", &body);
+        let job = f.clone();
+        let r =
+            PendingHeadBackendRead::start(vec![f.clone()], Duration::from_secs(20), move || {
+                read_head_backend(&[job])
+            })
+            .wait();
+        match r {
+            HeadBackendReading::Unreadable { file, why } => {
+                assert_eq!(file, f);
+                assert!(why.contains("nests 128 levels deep or more"), "{why}");
+            }
+            other => panic!("expected Unreadable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_read_deadline_is_long_enough_for_a_cold_local_read() {
+        // Re-review of the second fix chain, item 10: the other half of the bound. A deadline
+        // of a few milliseconds keeps every test that only checks the ceiling green, and then
+        // a cold first read (a virus scan on the first open, a thread start on a busy PC)
+        // misses it. With a `plc-*` head-backend.json that read is NoAnswer, and the console
+        // sends the head 106r to the address that is no longer the head and says "BOTH
+        // boards". 100 ms is a floor of a few hundred times a warm local read, not a
+        // measurement of a cold one.
+        assert!(
+            READ_DEADLINE >= Duration::from_millis(100),
+            "{READ_DEADLINE:?} is too short for a cold first read"
+        );
+    }
+
+    #[test]
+    fn a_local_file_read_finishes_well_inside_the_deadline() {
+        // Item 10, the optional half: the floor above is only a floor if a local read is far
+        // inside it. Twenty rounds, each starting its own thread as the console's STOP does;
+        // the best round must be a real reading, in under a quarter of the deadline. The
+        // best of twenty is used so that a busy test machine, which slows some rounds,
+        // cannot fail it; a deadline that even the best round misses is too short.
+        let d = Scratch::new("coldlocal");
+        let f = d.file("hb.json", text("plc-sim").as_bytes());
+        let mut best: Option<Duration> = None;
+        for _ in 0..20 {
+            let job = f.clone();
+            let t0 = Instant::now();
+            let r = PendingHeadBackendRead::start(vec![f.clone()], READ_DEADLINE, move || {
+                read_head_backend(&[job])
+            })
+            .wait();
+            let took = t0.elapsed();
+            if r.head_is_not_the_vendor_board() {
+                best = Some(best.map_or(took, |b| b.min(took)));
+            }
+        }
+        let best = best.expect("not one of twenty rounds read the file inside the deadline");
+        assert!(best < READ_DEADLINE / 4, "best of twenty took {best:?} against {READ_DEADLINE:?}");
     }
 }

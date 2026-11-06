@@ -24,7 +24,7 @@
 //!   server's (`SmtHeadPlc.V1.HeadPlcStopLeg`), and whether the console should have one is
 //!   decision 16, which is not decided. Under a PLC backend a click on the console's STOP
 //!   stops nothing on the head, and the line says so.
-//! * A file that is present and that the console cannot understand leaves the head step
+//! * A file that was opened and that the console cannot understand leaves the head step
 //!   **sent**. That is the opposite fail direction from the lamp's
 //!   (`camera_service.py`), on purpose: an extra `106r` to an address that is not the head
 //!   is harmless, and a stop dropped on a machine that still has the vendor head board is
@@ -32,8 +32,12 @@
 //!   back within [`crate::head_backend::READ_DEADLINE`] is `NoAnswer` and sends the head
 //!   frame in the same way (combined review, item r1-27), but its line does not say that a
 //!   file is present: no file was seen, so it says that the head backend file could not be
-//!   read in time and names the places looked in (regression review, rank 9). Whether that
-//!   direction is the right one is the owner's (open item 3 of the S15 entry).
+//!   read in time and names the places looked in (regression review, rank 9). A path that
+//!   could not be opened (`NotOpened`: a name below a regular file, a symbolic link loop, a
+//!   share that is down) sends the head frame in the same way and its line, too, does not
+//!   say that a file is present: it names the path and says that it could not be opened,
+//!   with the operating system's error (re-review of the second fix chain, item 6). Whether
+//!   that direction is the right one is the owner's (open item 3 of the S15 entry).
 //! * **The lines and the legs follow what happened, not what the file was.** (Combined
 //!   review, item r1-45.) The direction above is one line of
 //!   `HeadBackendReading::head_is_not_the_vendor_board` in `head_backend.rs`, not a line
@@ -176,6 +180,11 @@ fn build_legs(gantry: &Tally, head: &Tally, backend: &HeadBackendReading) -> Sto
                      vendor head board's frame was not sent; nothing was sent to the head",
                     file.display()
                 ),
+                HeadBackendReading::NotOpened { file, why } => format!(
+                    "{}: the vendor head board's frame was not sent; nothing was sent to the \
+                     head",
+                    not_opened_text(file, why)
+                ),
                 HeadBackendReading::NoAnswer { places, why } => format!(
                     "{}: the vendor head board's frame was not sent; nothing was sent to the \
                      head",
@@ -196,6 +205,7 @@ fn build_legs(gantry: &Tally, head: &Tally, backend: &HeadBackendReading) -> Sto
         HeadBackendReading::NoFile
         | HeadBackendReading::VendorUdp { .. }
         | HeadBackendReading::Unreadable { .. }
+        | HeadBackendReading::NotOpened { .. }
         | HeadBackendReading::NoAnswer { .. } => HeadKind::VendorBoard,
     };
     StopLegs::new(motion, gantry_leg, head_leg, kind)
@@ -244,6 +254,13 @@ fn places_text(places: &[PathBuf]) -> String {
 /// present: nothing was seen (regression review, rank 9).
 fn no_answer_text(places: &[PathBuf], why: &str) -> String {
     format!("the head backend file could not be read in time ({why}; {})", places_text(places))
+}
+
+/// What a path that could not be opened says about itself: it names the path and the
+/// operating system's error, and it never says that a file is present, because nothing was
+/// seen there (re-review of the second fix chain, item 6).
+fn not_opened_text(file: &std::path::Path, why: &str) -> String {
+    format!("the head backend file {} could not be opened ({why})", file.display())
 }
 
 /// What the head step did, for the NOTE of a reading the console could not use: said from
@@ -310,6 +327,12 @@ fn build_text(
                 file.display(),
                 refused.join(" ")
             ),
+            HeadBackendReading::NotOpened { file, why } => format!(
+                "{}, and this console does not send the vendor head board's {} when it \
+                 cannot tell",
+                not_opened_text(file, why),
+                refused.join(" ")
+            ),
             HeadBackendReading::NoAnswer { places, why } => format!(
                 "{}, and this console does not send the vendor head board's {} when it \
                  cannot tell",
@@ -339,6 +362,11 @@ fn build_text(
                 file.display(),
                 head_clause(head)
             )
+        }
+        HeadBackendReading::NotOpened { file, why } => {
+            // Nothing was seen at the path, so no file is said to be present (re-review of
+            // the second fix chain, item 6).
+            format!("{vendor} NOTE: {}, so {}", not_opened_text(file, why), head_clause(head))
         }
         HeadBackendReading::NoAnswer { places, why } => {
             // No file was seen, so no file is said to be present (regression review, rank 9).
@@ -417,6 +445,14 @@ mod tests {
         }
     }
 
+    /// A path that could not be opened (re-review of the second fix chain, item 6).
+    fn not_opened() -> HeadBackendReading {
+        HeadBackendReading::NotOpened {
+            file: PathBuf::from("/x/head-backend.json"),
+            why: "Not a directory (os error 20)".to_owned(),
+        }
+    }
+
     /// A read that did not come back, with the two places the console looks in.
     fn no_answer() -> HeadBackendReading {
         HeadBackendReading::NoAnswer {
@@ -452,9 +488,10 @@ mod tests {
     }
 
     /// As `run`, with the refusal rule flipped the way the owner might choose in open item 3
-    /// of the S15 entry: a reading the console cannot use (an unreadable file, or a read that
-    /// did not come back) refuses the head step as well as a PLC reading. No public call can
-    /// reach this; it is the private runner with another rule.
+    /// of the S15 entry: a reading the console cannot use (an unreadable file, a path that
+    /// could not be opened, or a read that did not come back) refuses the head step as well
+    /// as a PLC reading. No public call can reach this; it is the private runner with
+    /// another rule.
     fn run_flipped(
         backend: HeadBackendReading,
         fail: &[&str],
@@ -477,6 +514,7 @@ mod tests {
                     r,
                     HeadBackendReading::Plc { .. }
                         | HeadBackendReading::Unreadable { .. }
+                        | HeadBackendReading::NotOpened { .. }
                         | HeadBackendReading::NoAnswer { .. }
                 )
             },
@@ -678,7 +716,9 @@ mod tests {
     fn the_flipped_rule_changes_nothing_for_the_readings_that_were_never_refused() {
         // The same private runner with the same rule that is in force gives the public
         // runner's answers, so the flipped tests above exercise real code paths.
-        for backend in [HeadBackendReading::NoFile, plc("plc-sim"), unreadable(), no_answer()] {
+        for backend in
+            [HeadBackendReading::NoFile, plc("plc-sim"), unreadable(), not_opened(), no_answer()]
+        {
             let public = run(backend.clone(), &[]);
             let private = {
                 let log: RefCell<Vec<(ControllerId, String)>> = RefCell::new(Vec::new());
@@ -923,7 +963,7 @@ mod tests {
         // acknowledgement of the head leg is believed. Only a positive PLC reading is the
         // PLC's. A refactor that mapped `Plc` to the vendor board, or the other readings to
         // the PLC, changed no output before this test.
-        let readings: [(&str, HeadBackendReading, HeadKind); 8] = [
+        let readings: [(&str, HeadBackendReading, HeadKind); 9] = [
             ("no file", HeadBackendReading::NoFile, HeadKind::VendorBoard),
             (
                 "vendor-udp",
@@ -935,6 +975,7 @@ mod tests {
             ("plc-t13", plc("plc-t13"), HeadKind::Plc),
             ("plc-machine", plc("plc-machine"), HeadKind::Plc),
             ("unreadable", unreadable(), HeadKind::VendorBoard),
+            ("not opened", not_opened(), HeadKind::VendorBoard),
             ("no answer", no_answer(), HeadKind::VendorBoard),
         ];
         let fails: [&[&str]; 3] = [&[], &["106r"], &["101n", "102n", "106r"]];
@@ -1090,5 +1131,190 @@ mod tests {
         assert!(r.text.starts_with(OLD_OK), "{}", r.text);
         assert!(r.text.contains("cannot tell what it says"), "{}", r.text);
         assert_eq!(r.legs.head_kind(), HeadKind::VendorBoard);
+    }
+
+    // ---- re-review of fix chain 2 (rust group): item 6 ----
+
+    // The helpers below are used by the unix-only tests that follow (a name below a regular
+    // file and a symbolic link loop are not reproducible the same way on Windows, where the
+    // first reads "not found"), so they are unix-only too and cannot be dead code on a
+    // Windows build.
+
+    /// A scratch directory under the system temp dir, removed on drop.
+    #[cfg(unix)]
+    struct Scratch(PathBuf);
+    #[cfg(unix)]
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("smt-link-soft-stop-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+    }
+    #[cfg(unix)]
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Read `path` with the real reader, then run the real step list against a sender that
+    /// records the frames: the console's STOP with the file named by `path`.
+    #[cfg(unix)]
+    fn stop_with_file_at(path: &std::path::Path) -> (SoftStopReport, Vec<(ControllerId, String)>) {
+        let reading =
+            crate::head_backend::read_head_backend(std::slice::from_ref(&path.to_owned()));
+        run(reading, &[])
+    }
+
+    /// What the line must be for a head backend path that was never opened (item 6): every
+    /// frame still goes, the old vendor line leads, and the NOTE names the path and says it
+    /// could not be opened. It must not say that a file is present: none is.
+    #[cfg(unix)]
+    fn assert_the_path_could_not_be_opened(path: &std::path::Path, os_error: &str) {
+        let (r, log) = stop_with_file_at(path);
+        assert_eq!(log, all_four(), "a stop is not dropped on a path that cannot be opened");
+        assert!(r.refused.is_empty() && r.failed.is_empty());
+        assert!(r.every_step_sent());
+        assert!(r.text.starts_with(OLD_OK), "{}", r.text);
+        assert!(r.text.contains("NOTE:"), "{}", r.text);
+        assert!(r.text.contains(&path.display().to_string()), "{}", r.text);
+        assert!(r.text.contains("could not be opened"), "{}", r.text);
+        assert!(r.text.contains(os_error), "{} lacks {os_error:?}", r.text);
+        assert!(r.text.contains("so the head half was sent as under vendor-udp"), "{}", r.text);
+        for must_not in ["present", "cannot tell what it says"] {
+            assert!(!r.text.contains(must_not), "{must_not:?} in {:?}", r.text);
+        }
+        assert_eq!(r.legs.leg(StopLegId::Head).outcome(), LegOutcome::SentNotConfirmed);
+        assert_eq!(r.legs.head_kind(), HeadKind::VendorBoard);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_below_a_regular_file_is_not_a_present_file_end_to_end() {
+        // Re-review item 6, the report's ENOTDIR case built in a scratch directory (the
+        // report used SMT_HEAD_BACKEND_FILE=/etc/hostname/head-backend.json): a default
+        // vendor-udp machine, the path names no file, and the operator was told one is
+        // present.
+        let d = Scratch::new("enotdir");
+        let plain = d.0.join("plain-file");
+        std::fs::write(&plain, b"x").unwrap();
+        assert_the_path_could_not_be_opened(&plain.join("head-backend.json"), "os error 20");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_loop_is_not_a_present_file_end_to_end() {
+        // Re-review item 6, the ELOOP case: two links that point at each other.
+        let d = Scratch::new("eloop");
+        let (a, b) = (d.0.join("a"), d.0.join("b"));
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        assert_the_path_could_not_be_opened(&a, "os error 40");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_in_place_of_the_file_is_still_a_present_file_that_cannot_be_read() {
+        // The other side of item 6: "present" is said after a successful open. On unix the
+        // open of a directory succeeds and the read fails, so something is there, and the
+        // line that said so keeps saying so.
+        let d = Scratch::new("isdir");
+        let (r, log) = stop_with_file_at(&d.0);
+        assert_eq!(log, all_four());
+        assert!(r.text.starts_with(OLD_OK), "{}", r.text);
+        let want =
+            format!("{} is present but this console cannot tell what it says", d.0.display());
+        assert!(r.text.contains(&want), "{}", r.text);
+        assert!(
+            r.text.contains("it could not be read (Is a directory (os error 21))"),
+            "{}",
+            r.text
+        );
+        assert!(!r.text.contains("could not be opened"), "{}", r.text);
+    }
+
+    #[test]
+    fn a_path_that_could_not_be_opened_sends_every_frame_and_says_so_without_saying_present() {
+        // Item 6 on the sent path, as a whole line: the old vendor line, then a NOTE that names
+        // the path and the operating system's error. It parallels the line of a read that did
+        // not come back, and it does not say that a file is there.
+        let (r, log) = run(not_opened(), &[]);
+        assert_eq!(log, all_four(), "a stop is not dropped on a path that cannot be opened");
+        assert!(r.refused.is_empty() && r.failed.is_empty());
+        assert!(r.every_step_sent());
+        assert_eq!(
+            r.text,
+            format!(
+                "{OLD_OK} NOTE: the head backend file /x/head-backend.json could not be opened \
+                 (Not a directory (os error 20)), so the head half was sent as under vendor-udp."
+            )
+        );
+        for must_not in ["present", "cannot tell what it says"] {
+            assert!(!r.text.contains(must_not), "{must_not:?} in {:?}", r.text);
+        }
+        assert_eq!(r.legs.leg(StopLegId::Head).outcome(), LegOutcome::SentNotConfirmed);
+        assert_eq!(r.legs.sent(), 2);
+        assert_eq!(r.legs.head_kind(), HeadKind::VendorBoard);
+    }
+
+    #[test]
+    fn a_path_that_could_not_be_opened_and_a_failed_head_send_do_not_say_it_was_sent() {
+        let (r, log) = run(not_opened(), &["106r"]);
+        assert_eq!(log, all_four(), "every step is attempted");
+        assert!(r.text.starts_with("STOP PARTIAL"), "{}", r.text);
+        assert!(
+            r.text.contains("could not be opened (Not a directory (os error 20))"),
+            "{}",
+            r.text
+        );
+        assert!(r.text.contains("attempted as under vendor-udp"), "{}", r.text);
+        assert!(r.text.contains("1 of 1 head frames did not leave this PC"), "{}", r.text);
+        assert!(!r.text.contains("was sent as under vendor-udp"), "{}", r.text);
+        assert!(!r.text.contains("present"), "{}", r.text);
+        assert_eq!(r.legs.leg(StopLegId::Head).outcome(), LegOutcome::NotSent);
+    }
+
+    #[test]
+    fn if_the_direction_were_flipped_a_path_that_could_not_be_opened_refuses_and_says_so() {
+        // The same path as the Unreadable and NoAnswer ones above, for the third "cannot
+        // tell". No public call reaches it; the English is for the owner's review with the
+        // direction.
+        let (r, log) = run_flipped(not_opened(), &[]);
+        assert_eq!(
+            log,
+            vec![
+                (ControllerId::Gantry, "101n".to_owned()),
+                (ControllerId::Gantry, "102n".to_owned()),
+                (ControllerId::Gantry, "106r".to_owned()),
+            ],
+            "no head frame leaves"
+        );
+        assert_eq!(r.refused, ["106r"]);
+        assert!(!r.every_step_sent());
+        for must in [
+            "THE HEAD WAS NOT STOPPED",
+            "the head backend file /x/head-backend.json could not be opened",
+            "(Not a directory (os error 20))",
+            "USE THE E-STOP",
+            "single-channel",
+            "no external device monitoring",
+            "no guard interlock",
+            "needs a person",
+            "0 of 3 acknowledged, 1 of 3 sent",
+        ] {
+            assert!(r.text.contains(must), "missing {must:?} in {:?}", r.text);
+        }
+        for must_not in ["STOP sent", "BOTH boards", "was sent as under vendor-udp", "present"] {
+            assert!(!r.text.contains(must_not), "{must_not:?} in {:?}", r.text);
+        }
+        let head = r.legs.leg(StopLegId::Head);
+        assert_eq!(head.outcome(), LegOutcome::NotSent);
+        assert!(head.why().contains("could not be opened"), "{}", head.why());
+        assert!(head.why().contains("/x/head-backend.json"), "{}", head.why());
+        assert!(head.why().contains("nothing was sent to the head"), "{}", head.why());
+        assert!(!head.why().contains("present"), "{}", head.why());
     }
 }

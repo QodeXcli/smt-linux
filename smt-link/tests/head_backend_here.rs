@@ -87,6 +87,9 @@ fn the_reading_for_this_process_follows_the_environment_variable_and_the_start_d
         use std::path::Path;
         use std::time::{Duration, Instant};
 
+        // The shortest wait for a stalled path that the console may have (item 10).
+        const STALL_FLOOR: Duration = Duration::from_millis(100);
+
         let mkfifo = |path: &Path| std::process::Command::new("mkfifo").arg(path).status();
         let fifo = d.0.join("hb.fifo");
         match mkfifo(&fifo) {
@@ -97,6 +100,11 @@ fn the_reading_for_this_process_follows_the_environment_variable_and_the_start_d
                 let r = start_head_backend_read_here().wait();
                 let took = t0.elapsed();
                 assert!(took < Duration::from_secs(1), "held for {took:?}");
+                // The floor, on the deadline that `start_head_backend_read_here` really
+                // passes and not only on the constant (re-review of the second fix chain,
+                // item 10): a stalled path is waited for at least 100 ms. A deadline of a few
+                // milliseconds would make a cold first read of a real file NoAnswer.
+                assert!(took >= STALL_FLOOR, "gave up on a stalled path after {took:?}");
                 match r {
                     HeadBackendReading::NoAnswer { places, why } => {
                         assert_eq!(places, std::slice::from_ref(&fifo));
@@ -120,6 +128,7 @@ fn the_reading_for_this_process_follows_the_environment_variable_and_the_start_d
                 let r = start_head_backend_read_here().wait();
                 let took = t0.elapsed();
                 assert!(took < Duration::from_secs(1), "held for {took:?}");
+                assert!(took >= STALL_FLOOR, "gave up on a stalled path after {took:?}");
                 match r {
                     HeadBackendReading::NoAnswer { places, why } => {
                         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();

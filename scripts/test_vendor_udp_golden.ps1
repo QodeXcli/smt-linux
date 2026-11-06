@@ -46,6 +46,11 @@
 #   [Regression review rank 32 (vendor-06, docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: tests"): -WriteGolden while the golden is MISSING now needs -Reference
 #   (Get-WriteGoldenRefusal): the first golden is a capture of the tree of commit 9a657ae, not of the tip. The file's first line names that commit, and the test fails a golden that lacks it.]
 #
+#   [Re-review of fix chain 2, items 8 and 11 (tests-01 + vendor-02, tests-03; docs/SAFETY-RESIDUALS.md, 2026-11-06, "re-review of fix chain 2: fixes, tests"): -Reference is no longer taken on the flag. With it the tree under -Root must BE the
+#   baseline (Get-ReferenceRootRefusal: no headplc.ps1; a .git of its own must have HEAD at 9a657ae; its webui-server.ps1 and cycle.ps1 must be the files 9a657ae holds, by git blob id), else the run FAILs and -WriteGolden writes nothing. A golden that
+#   has no frame line counts as missing. A golden that says "regenerated from the tip" makes every run print a NOTE. And the -WriteGolden branch is no longer checked by counting a literal in this file's text: the branch itself is run
+#   as a child process (against an empty golden, a missing one, a later tree, a baseline tree and a golden that has frames), with mutants of the branch.]
+#
 # BOOTSTRAP RULE. No PowerShell was available where this was written, so the golden file could not be captured then. While
 # scripts/golden/vendor-udp-frames.txt is MISSING this prints the capture between the two lines GOLDEN-BEGIN and GOLDEN-END, each
 # capture line prefixed "G| " (the runner indents every line of a test by four spaces, so the prefix is what marks them), and prints
@@ -80,6 +85,12 @@ $GoldenPath = Join-Path $PSScriptRoot 'golden/vendor-udp-frames.txt'
 # Regression review rank 32 (vendor-06): where the golden comes from. The first line of the file says it, and a golden without that line is a failure.
 $BaselineCommit = '9a657ae'
 $BaselineLine = '# baseline: commit ' + $BaselineCommit + ', the last commit before step S1 of docs/HEAD-BACKEND.md: this file is a capture of that tree, not of the tip (scripts/golden/README.md)'
+# Re-review of fix chain 2, item 8 (tests-01 + vendor-02): what -Root must hold for -Reference to be true. These are the git blob ids (what `git hash-object` prints) of the two server files at commit 9a657ae,
+# from `git ls-tree 9a657ae`; they are all the golden depends on under -Root (Open-ServerSource reads only these two). $RegeneratedMark starts the comment line that Format-GoldenFile adds when a golden is NOT a
+# capture of the baseline but a deliberate regeneration from the tip.
+$BaselineServerBlob = '4f02a6a9dd3bbf94eda7ada923a53b76faf952cc'
+$BaselineCycleBlob = 'c7d057f4bcd58f5a5de19d9604bbeb5f80787bfe'
+$RegeneratedMark = '# regenerated from the tip'
 $script:fails = 0
 function Check([bool]$ok, [string]$what) {
     if ($ok) { 'PASS ' + $what } else { 'FAIL ' + $what; $script:fails++ }
@@ -636,22 +647,123 @@ function Read-GoldenFile([string]$path) {
     return @{ high = $high; lines = $lines; comments = $comments; first = $first }
 }
 
-# Regression review rank 32 (vendor-06). Why -WriteGolden is refused when it has no baseline: the first golden is a capture of the tree of commit 9a657ae, and a capture of the tip made by the
-# tip's own test is the tip checked against itself. So with the golden MISSING, -WriteGolden needs -Reference (the tree given by -Root is a checkout of the baseline). With a golden present it is
-# the deliberate change of the README ("When it may change") and is allowed. Returns the refusal text, or '' when the write may go on. Pure.
-function Get-WriteGoldenRefusal([bool]$write, [bool]$reference, [bool]$goldenExists) {
+# Regression review rank 32 (vendor-06) and re-review of fix chain 2, item 8 (tests-01 + vendor-02). Why -WriteGolden is refused when it has no baseline: the first golden is a capture of the tree of commit
+# 9a657ae, and a capture of the tip made by the tip's own test is the tip checked against itself. So (1) with -Reference, -WriteGolden needs the tree under -Root to BE the baseline (Get-ReferenceRootRefusal
+# says whether it is): the flag alone is only a claim, and a flag that nothing checks writes the tip's capture under the baseline's name. (2) Without -Reference it needs a golden that already holds frames, which is the
+# README's deliberate change ("When it may change"): a golden that is missing, or is a file with no frame line (an empty or comment-only placeholder), is refused as a missing one is. Returns the refusal text, or ''
+# when the write may go on. Pure.
+function Get-WriteGoldenRefusal([bool]$write, [bool]$reference, [string]$goldenState, [string]$rootRefusal) {
     if (-not $write) { return '' }
-    if ($reference) { return '' }
-    if ($goldenExists) { return '' }
-    return ('FAIL -WriteGolden: nothing was written. The golden is missing, and the first one must be a capture of the tree of commit ' + $BaselineCommit + ' (the last commit before step S1), not of this tree: the tip''s own capture is checked against itself and stays green after a changed vendor frame. Check ' + $BaselineCommit + ' out into a folder and run: pwsh -NoProfile -File scripts/test_vendor_udp_golden.ps1 -Root <that folder> -Reference -WriteGolden (scripts/golden/README.md, "Capture it from ' + $BaselineCommit + ', not from the tip")')
+    if ($reference) {
+        if ($rootRefusal -ne '') {
+            return ('FAIL -WriteGolden: nothing was written. -Reference says that the tree under -Root is a checkout of commit ' + $BaselineCommit + ' (the last commit before step S1), and it is not: ' + $rootRefusal + '. A golden written from any other tree is not a capture of that commit. Extract the baseline with git archive (it has no .git) and give that folder as -Root (scripts/golden/README.md, "Capture it from ' + $BaselineCommit + ', not from the tip")')
+        }
+        return ''
+    }
+    if ($goldenState -ceq 'present') { return '' }
+    return ('FAIL -WriteGolden: nothing was written. The golden is ' + $(if ($goldenState -ceq 'empty') { 'a file with no frame line (a placeholder)' } else { 'missing' }) + ', and the first one must be a capture of the tree of commit ' + $BaselineCommit + ' (the last commit before step S1), not of this tree: the tip''s own capture is checked against itself and stays green after a changed vendor frame. Check ' + $BaselineCommit + ' out into a folder and run: pwsh -NoProfile -File scripts/test_vendor_udp_golden.ps1 -Root <that folder> -Reference -WriteGolden (scripts/golden/README.md, "Capture it from ' + $BaselineCommit + ', not from the tip")')
 }
 
 # The text of the golden file for a capture: the baseline line first, then (when it was not made from the baseline tree) a line saying so, then the frames. LF line ends. Pure.
+# The baseline line is in every file this makes, so the check for it finds a file written by hand or without it; what keeps a tip capture from being written as the baseline's is Get-WriteGoldenRefusal.
 function Format-GoldenFile($lines, [bool]$reference) {
     $out = @($BaselineLine)
-    if (-not $reference) { $out += '# regenerated from the tip by -WriteGolden, a deliberate change of the vendor frames (scripts/golden/README.md, "When it may change")' }
+    if (-not $reference) { $out += ($RegeneratedMark + ' by -WriteGolden, a deliberate change of the vendor frames (scripts/golden/README.md, "When it may change")') }
     $out += @($lines | ForEach-Object { [string]$_ })
     return (($out -join "`n") + "`n")
+}
+
+# The golden file's state: 'missing' (no file), 'empty' (a file with no frame line: an empty placeholder, or comments only) or 'present' (at least one frame line). An empty golden compares nothing, so it is treated as missing.
+function Get-GoldenFileState([string]$path) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return 'missing' }
+    $g = Read-GoldenFile $path
+    if ($g.lines.Count -eq 0) { return 'empty' }
+    return 'present'
+}
+
+# A line to print when the golden says it was regenerated from the tip, '' when it does not: such a file is no longer a capture of commit 9a657ae, and the comparison against it is the tip against a file the tip made. Pure.
+function Get-GoldenProvenanceNote($golden) {
+    foreach ($c in @($golden.comments)) {
+        if (([string]$c).StartsWith($RegeneratedMark, [System.StringComparison]::Ordinal)) {
+            return ('NOTE ' + $GoldenRel + ' says it was regenerated from the tip (a deliberate change of the vendor frames, scripts/golden/README.md, "When it may change"): it is no longer a capture of commit ' + $BaselineCommit + ', so the comparison below is this tree against a file this tree made, and it proves only that nothing changed since that regeneration. The change itself must be recorded in docs/SAFETY-RESIDUALS.md')
+        }
+    }
+    return ''
+}
+
+# The git blob id of some bytes, as `git hash-object` prints it, with CRLF read as LF (a Windows checkout of the baseline has CRLF; the repository stores LF). Latin-1 maps bytes to chars one to one, so a byte order mark and any other byte survive.
+function Get-GitBlobId([byte[]]$bytes) {
+    $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+    $lf = $latin1.GetBytes($latin1.GetString($bytes).Replace("`r`n", "`n"))
+    $head = [System.Text.Encoding]::ASCII.GetBytes('blob ' + [string]$lf.Length + [string][char]0)
+    $all = New-Object byte[] ($head.Length + $lf.Length)
+    [System.Array]::Copy($head, 0, $all, 0, $head.Length)
+    [System.Array]::Copy($lf, 0, $all, $head.Length, $lf.Length)
+    $sha = [System.Security.Cryptography.SHA1]::Create()
+    try { $hash = $sha.ComputeHash($all) } finally { $sha.Dispose() }
+    return (($hash | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+
+# Runs one program with its output read (stdout and stderr both), at most $timeoutMs. started is false when it could not be started (not installed). code is -2 after a timeout (the process is killed). The arguments are one string, because
+# ProcessStartInfo.ArgumentList is not in Windows PowerShell 5.1.
+function Invoke-ChildProcess([string]$file, [string]$arguments, [int]$timeoutMs = 120000) {
+    $res = @{ started = $false; code = -1; out = ''; err = '' }
+    $proc = $null
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $file
+        $psi.Arguments = $arguments
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+    } catch { return $res }
+    $res.started = $true
+    try {
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        if ($proc.WaitForExit($timeoutMs)) { $res.code = $proc.ExitCode } else { $res.code = -2; try { $proc.Kill() } catch { } ; [void]$proc.WaitForExit(5000) }
+        if ($outTask.Wait(5000)) { $res.out = [string]$outTask.Result }
+        if ($errTask.Wait(5000)) { $res.err = [string]$errTask.Result }
+    } finally { $proc.Dispose() }
+    return $res
+}
+
+# One argument as both Windows and .NET split a command line: quoted when it holds a space or a quote, backslashes before a quote doubled (as scripts/run_ps_tests.ps1 does).
+function ConvertTo-GoldenArg([string]$a) {
+    if ($a -ne '' -and $a -notmatch '[\s"]') { return $a }
+    $q = $a -replace '(\\*)"', '$1$1\"'
+    $q = $q -replace '(\\+)$', '$1$1'
+    return '"' + $q + '"'
+}
+
+# What the baseline rule is decided on, for the tree under $root: headplc is whether headplc.ps1 exists there; gitHead is '' when $root has no .git of its own (a git archive has none), '?' when it has one and git could not be asked
+# for its HEAD (--git-dir, so that git does not look in a parent folder), else the HEAD commit; serverBlob and cycleBlob are the git blob ids of its webui-server.ps1 and cycle.ps1 ('' when a file is not there).
+function Get-ReferenceRootFacts([string]$root) {
+    $facts = @{ headplc = (Test-Path -LiteralPath (Join-Path $root 'headplc.ps1')); gitHead = ''; serverBlob = ''; cycleBlob = '' }
+    $dotGit = Join-Path $root '.git'
+    if (Test-Path -LiteralPath $dotGit) {
+        $facts.gitHead = '?'
+        $r = Invoke-ChildProcess 'git' ('--git-dir ' + (ConvertTo-GoldenArg $dotGit) + ' rev-parse HEAD') 30000
+        if ($r.started -and ($r.code -eq 0) -and ($r.out.Trim() -cmatch '^[0-9a-f]{40}$')) { $facts.gitHead = $r.out.Trim() }
+    }
+    foreach ($pair in @(@('serverBlob', 'webui-server.ps1'), @('cycleBlob', 'cycle.ps1'))) {
+        $f = Join-Path $root $pair[1]
+        if (Test-Path -LiteralPath $f -PathType Leaf) { $facts[$pair[0]] = Get-GitBlobId ([System.IO.File]::ReadAllBytes($f)) }
+    }
+    return $facts
+}
+
+# The reason the tree under -Root is NOT the baseline (commit 9a657ae), or '' when it is. The baseline has no headplc.ps1; a folder with its own .git must have HEAD at 9a657ae; and whatever the folder is, its two server files
+# must be the ones commit 9a657ae holds (the normal source of the baseline, a git archive, has no .git, so a tree from step S1 or S2, which has no headplc.ps1 either, is told apart only by those). Pure.
+function Get-ReferenceRootRefusal($facts) {
+    if ($facts.headplc) { return 'headplc.ps1 exists under -Root, and the baseline has none, so this is a later tree' }
+    if ($facts.gitHead -ceq '?') { return '-Root has a .git of its own and git could not be asked for its HEAD (extract the baseline with git archive instead, which leaves no .git)' }
+    if (($facts.gitHead -cne '') -and (-not ([string]$facts.gitHead).StartsWith($BaselineCommit, [System.StringComparison]::Ordinal))) { return ('the HEAD of -Root is ' + [string]$facts.gitHead + ', not commit ' + $BaselineCommit) }
+    if ($facts.serverBlob -cne $BaselineServerBlob) { return ('webui-server.ps1 under -Root is not the file commit ' + $BaselineCommit + ' holds (its git blob id is "' + [string]$facts.serverBlob + '", the baseline''s is ' + $BaselineServerBlob + ')') }
+    if ($facts.cycleBlob -cne $BaselineCycleBlob) { return ('cycle.ps1 under -Root is not the file commit ' + $BaselineCommit + ' holds (its git blob id is "' + [string]$facts.cycleBlob + '", the baseline''s is ' + $BaselineCycleBlob + ')') }
+    return ''
 }
 
 # The two captures must be plain ASCII lines of three parts or more: "<scenario> <board> <payload>".
@@ -691,24 +803,120 @@ function Test-GoldenMutant([string]$label, [string]$fnName, [string]$from, [stri
     $n = 0
     if ($orig -ne '') { $n = ([regex]::Matches($orig, [regex]::Escape($from))).Count }
     if ($n -lt 1) { Check $false ('(mutant) ' + $label + ': its source text is not in ' + $fnName); return }
+    # Re-review of fix chain 2 (item 11's lesson): a mutant that does not parse is "caught" by the exception of Create(), which proves nothing, so the mutated text is parsed first and a parse error is a failure.
+    $mutText = $orig.Replace($from, $to)
+    $mutTk = $null; $mutEr = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($mutText, [ref]$mutTk, [ref]$mutEr)
+    if (@($mutEr).Count -gt 0) { Check $false ('(mutant) ' + $label + ': the mutated text of ' + $fnName + ' does not parse (' + [string]@($mutEr)[0].Message + '), so it proves nothing'); return }
     $held = $true
-    try { $held = [bool](& { . ([scriptblock]::Create($orig.Replace($from, $to))); & $probe }) } catch { $held = $false }
+    try { $held = [bool](& { . ([scriptblock]::Create($mutText)); & $probe }) } catch { $held = $false }
     Check (-not $held) ('(mutant) ' + $label + ' is caught')
 }
 $guardProbe = {
-    $refBootstrap = [string](Get-WriteGoldenRefusal $true $false $false)
-    return (($refBootstrap -clike '*FAIL -WriteGolden*') -and ($refBootstrap -clike '*9a657ae*') -and ($refBootstrap -clike '*-Reference*') -and
-        ([string](Get-WriteGoldenRefusal $true $true $false) -eq '') -and ([string](Get-WriteGoldenRefusal $false $false $false) -eq '') -and
-        ([string](Get-WriteGoldenRefusal $true $false $true) -eq '') -and ([string](Get-WriteGoldenRefusal $true $true $true) -eq ''))
+    $why = 'headplc.ps1 exists under -Root, and the baseline has none, so this is a later tree'
+    $refMissing = [string](Get-WriteGoldenRefusal $true $false 'missing' '')
+    $refEmpty = [string](Get-WriteGoldenRefusal $true $false 'empty' '')
+    $refTree = [string](Get-WriteGoldenRefusal $true $true 'missing' $why)
+    $refTreeHeld = [string](Get-WriteGoldenRefusal $true $true 'present' $why)
+    return (($refMissing -clike '*FAIL -WriteGolden*') -and ($refMissing -clike '*9a657ae*') -and ($refMissing -clike '*-Reference*') -and ($refMissing -clike '*missing*') -and
+        ($refEmpty -clike '*FAIL -WriteGolden*') -and ($refEmpty -clike '*9a657ae*') -and ($refEmpty -clike '*-Reference*') -and ($refEmpty -clike '*no frame line*') -and
+        ($refTree -clike '*FAIL -WriteGolden*') -and ($refTree -clike '*9a657ae*') -and ($refTree -clike ('*' + $why + '*')) -and ($refTreeHeld -clike ('*' + $why + '*')) -and
+        ([string](Get-WriteGoldenRefusal $true $true 'missing' '') -eq '') -and ([string](Get-WriteGoldenRefusal $true $true 'present' '') -eq '') -and ([string](Get-WriteGoldenRefusal $true $true 'empty' '') -eq '') -and
+        ([string](Get-WriteGoldenRefusal $false $false 'missing' '') -eq '') -and ([string](Get-WriteGoldenRefusal $false $true 'missing' $why) -eq '') -and
+        ([string](Get-WriteGoldenRefusal $true $false 'present' '') -eq ''))
 }
-Check ([bool](& $guardProbe)) '-WriteGolden with the golden missing is refused unless -Reference is given, the refusal names commit 9a657ae and -Reference, and nothing else is refused'
-# The call is written once where the branch runs and once, as this literal, here: two occurrences mean the call is still there (a literal alone would match itself).
-$wgCallText = 'Get-WriteGoldenRefusal ([bool]$WriteGolden) ([bool]$Reference) (Test-Path -LiteralPath $GoldenPath)'
-Check (([regex]::Matches($selfText, [regex]::Escape($wgCallText))).Count -ge 2) 'the -WriteGolden branch asks Get-WriteGoldenRefusal before it writes anything (the call is in this file as well as in this check)'
-Test-GoldenMutant 'guard-open-without-reference' 'Get-WriteGoldenRefusal' 'if ($reference) { return '''' }' 'if ($true) { return '''' }' $guardProbe
-Test-GoldenMutant 'guard-never-refuses-a-missing-golden' 'Get-WriteGoldenRefusal' 'if ($goldenExists) { return '''' }' 'if ($true) { return '''' }' $guardProbe
-Test-GoldenMutant 'guard-refuses-the-deliberate-change-too' 'Get-WriteGoldenRefusal' 'if ($goldenExists) { return '''' }' '' $guardProbe
+Check ([bool](& $guardProbe)) '-WriteGolden is refused (nothing written, the text names 9a657ae) when the golden is missing or has no frame line and -Reference is not given, and when -Reference is given for a tree that is not the baseline; a golden that has frames may be regenerated on purpose, and a baseline tree may write; nothing else is refused'
+Test-GoldenMutant 'guard-trusts-the-reference-flag-alone' 'Get-WriteGoldenRefusal' 'if ($rootRefusal -ne '''') {' 'if ($false) {' $guardProbe
+Test-GoldenMutant 'guard-never-refuses-a-missing-or-empty-golden' 'Get-WriteGoldenRefusal' 'if ($goldenState -ceq ''present'') { return '''' }' 'if ($true) { return '''' }' $guardProbe
+Test-GoldenMutant 'guard-reads-an-empty-golden-as-present' 'Get-WriteGoldenRefusal' 'if ($goldenState -ceq ''present'') { return '''' }' 'if ($goldenState -cne ''missing'') { return '''' }' $guardProbe
+Test-GoldenMutant 'guard-refuses-the-deliberate-change-too' 'Get-WriteGoldenRefusal' 'if ($goldenState -ceq ''present'') { return '''' }' '' $guardProbe
 Test-GoldenMutant 'guard-text-without-the-baseline' 'Get-WriteGoldenRefusal' '$BaselineCommit' '''the baseline''' $guardProbe
+Test-GoldenMutant 'guard-refuses-a-baseline-tree-too' 'Get-WriteGoldenRefusal' 'if ($rootRefusal -ne '''') {' 'if ($true) {' $guardProbe
+
+# Item 8: the rule on the facts of a tree (probed on synthetic facts), the facts (probed on folders made here; a git blob id is checked against the ids git itself prints for the same bytes), the golden's state and the NOTE.
+$rootProbe = {
+    $ok = @{ headplc = $false; gitHead = ''; serverBlob = '4f02a6a9dd3bbf94eda7ada923a53b76faf952cc'; cycleBlob = 'c7d057f4bcd58f5a5de19d9604bbeb5f80787bfe' }
+    $with = {
+        param($changes)
+        $f = @{}
+        foreach ($k in $ok.Keys) { $f[$k] = $ok[$k] }
+        foreach ($k in $changes.Keys) { $f[$k] = $changes[$k] }
+        return [string](Get-ReferenceRootRefusal $f)
+    }
+    $archive = [string](Get-ReferenceRootRefusal $ok)
+    $headOk = [string](& $with @{ gitHead = '9a657ae0123456789012345678901234567890ab' })
+    $later = [string](& $with @{ headplc = $true })
+    $unaskable = [string](& $with @{ gitHead = '?' })
+    $otherHead = [string](& $with @{ gitHead = 'dfc0a05d1c6c7e388021816fbed96df093217ded' })
+    $otherServer = [string](& $with @{ serverBlob = 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391' })
+    $noServer = [string](& $with @{ serverBlob = '' })
+    $otherCycle = [string](& $with @{ cycleBlob = 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391' })
+    return (($archive -eq '') -and ($headOk -eq '') -and ($later -clike '*headplc.ps1*') -and ($unaskable -clike '*git could not be asked*') -and
+        ($otherHead -clike '*dfc0a05d1c6c7e388021816fbed96df093217ded*') -and ($otherHead -clike '*9a657ae*') -and
+        ($otherServer -clike '*webui-server.ps1*') -and ($noServer -clike '*webui-server.ps1*') -and ($otherCycle -clike '*cycle.ps1*'))
+}
+Check ([bool](& $rootProbe)) 'the baseline rule accepts a git archive of 9a657ae (no .git, its two server files) and a folder whose HEAD is 9a657ae, and refuses a tree with headplc.ps1, a .git that cannot be asked, another HEAD, and another webui-server.ps1 or cycle.ps1'
+Test-GoldenMutant 'root-rule-ignores-headplc' 'Get-ReferenceRootRefusal' 'if ($facts.headplc) {' 'if ($false) {' $rootProbe
+Test-GoldenMutant 'root-rule-accepts-an-unaskable-git' 'Get-ReferenceRootRefusal' 'if ($facts.gitHead -ceq ''?'') {' 'if ($false) {' $rootProbe
+Test-GoldenMutant 'root-rule-accepts-any-head' 'Get-ReferenceRootRefusal' '($facts.gitHead -cne '''')' '$false' $rootProbe
+Test-GoldenMutant 'root-rule-accepts-any-webui-server' 'Get-ReferenceRootRefusal' 'if ($facts.serverBlob -cne $BaselineServerBlob) {' 'if ($false) {' $rootProbe
+Test-GoldenMutant 'root-rule-accepts-any-cycle' 'Get-ReferenceRootRefusal' 'if ($facts.cycleBlob -cne $BaselineCycleBlob) {' 'if ($false) {' $rootProbe
+Test-GoldenMutant 'root-rule-refuses-the-baseline-too' 'Get-ReferenceRootRefusal' 'return ''''' 'return ''never''' $rootProbe
+$factsProbe = {
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('golden-root-' + [guid]::NewGuid().ToString('N'))
+    try {
+        $enc = New-Object System.Text.ASCIIEncoding
+        $dA = Join-Path $tmp 'a'; $dB = Join-Path $tmp 'b'; $dC = Join-Path $tmp 'c'
+        foreach ($d in @($dA, $dB, $dC)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+        [System.IO.File]::WriteAllText((Join-Path $dA 'headplc.ps1'), "# x`n", $enc)
+        [System.IO.File]::WriteAllText((Join-Path $dB 'webui-server.ps1'), "hello`n", $enc)
+        [System.IO.File]::WriteAllText((Join-Path $dB 'cycle.ps1'), "hello`r`n", $enc)
+        New-Item -ItemType Directory -Path (Join-Path $dC '.git') -Force | Out-Null
+        $fa = Get-ReferenceRootFacts $dA
+        $fb = Get-ReferenceRootFacts $dB
+        $fc = Get-ReferenceRootFacts $dC
+        # ce013625... is `git hash-object` of "hello" plus a line feed, e69de29b... of nothing; the CRLF file must give the same id as the LF one (it is read as LF); an empty .git folder is a .git that git cannot be asked about.
+        return (($fa.headplc -eq $true) -and ($fa.serverBlob -ceq '') -and ($fa.gitHead -ceq '') -and
+            ($fb.headplc -eq $false) -and ($fb.gitHead -ceq '') -and ($fb.serverBlob -ceq 'ce013625030ba8dba906f756967f9e9ca394464a') -and ($fb.cycleBlob -ceq 'ce013625030ba8dba906f756967f9e9ca394464a') -and
+            ($fc.gitHead -ceq '?') -and ((Get-GitBlobId ([byte[]]@())) -ceq 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391'))
+    } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+Check ([bool](& $factsProbe)) 'the facts of a tree: headplc.ps1 seen, the git blob ids of the two server files equal git''s own for the same bytes (a CRLF file is read as LF), a .git that git cannot be asked about is told apart from no .git'
+Test-GoldenMutant 'facts-never-see-headplc' 'Get-ReferenceRootFacts' 'headplc = (Test-Path -LiteralPath (Join-Path $root ''headplc.ps1''))' 'headplc = $false' $factsProbe
+Test-GoldenMutant 'facts-take-an-unaskable-git-for-no-git' 'Get-ReferenceRootFacts' '$facts.gitHead = ''?''' '$facts.gitHead = ''''' $factsProbe
+Test-GoldenMutant 'blob-id-keeps-the-carriage-returns' 'Get-GitBlobId' '.Replace("`r`n", "`n")' '' $factsProbe
+Test-GoldenMutant 'blob-id-without-the-length' 'Get-GitBlobId' '[string]$lf.Length' '''0''' $factsProbe
+$stateProbe = {
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('golden-state-' + [guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+        $enc = New-Object System.Text.ASCIIEncoding
+        $fEmpty = Join-Path $tmp 'empty.txt'; $fComments = Join-Path $tmp 'comments.txt'; $fFrames = Join-Path $tmp 'frames.txt'; $fNone = Join-Path $tmp 'none.txt'
+        [System.IO.File]::WriteAllText($fEmpty, '', $enc)
+        [System.IO.File]::WriteAllText($fComments, (Format-GoldenFile @() $true), $enc)
+        [System.IO.File]::WriteAllText($fFrames, (Format-GoldenFile @('reset head 00a') $true), $enc)
+        return (((Get-GoldenFileState $fNone) -ceq 'missing') -and ((Get-GoldenFileState $fEmpty) -ceq 'empty') -and ((Get-GoldenFileState $fComments) -ceq 'empty') -and ((Get-GoldenFileState $fFrames) -ceq 'present') -and
+            ((Get-GoldenFileState $tmp) -ceq 'missing'))
+    } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+Check ([bool](& $stateProbe)) 'a golden file is missing, empty (no frame line: an empty file, or comments only) or present (at least one frame line)'
+Test-GoldenMutant 'state-takes-an-empty-file-for-present' 'Get-GoldenFileState' 'if ($g.lines.Count -eq 0) { return ''empty'' }' '' $stateProbe
+Test-GoldenMutant 'state-takes-a-missing-file-for-empty' 'Get-GoldenFileState' 'return ''missing''' 'return ''empty''' $stateProbe
+Test-GoldenMutant 'reader-counts-comments-as-frames-for-the-state' 'Read-GoldenFile' 'if ($p.StartsWith(''#'')) {' 'if ($false) {' $stateProbe
+$noteProbe = {
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('golden-note-' + [guid]::NewGuid().ToString('N') + '.txt')
+    try {
+        $enc = New-Object System.Text.ASCIIEncoding
+        [System.IO.File]::WriteAllText($tmp, (Format-GoldenFile @('reset head 00a') $false), $enc)
+        $regen = [string](Get-GoldenProvenanceNote (Read-GoldenFile $tmp))
+        [System.IO.File]::WriteAllText($tmp, (Format-GoldenFile @('reset head 00a') $true), $enc)
+        $base = [string](Get-GoldenProvenanceNote (Read-GoldenFile $tmp))
+        return (($regen -clike 'NOTE *') -and ($regen -clike '*regenerated from the tip*') -and ($regen -clike '*9a657ae*') -and ($base -eq ''))
+    } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }
+}
+Check ([bool](& $noteProbe)) 'a golden regenerated from the tip makes the run print a NOTE that says it is no longer a capture of 9a657ae; a golden made from the baseline makes none'
+Test-GoldenMutant 'note-never-printed' 'Get-GoldenProvenanceNote' 'StartsWith($RegeneratedMark, [System.StringComparison]::Ordinal)' 'StartsWith(''no such mark'', [System.StringComparison]::Ordinal)' $noteProbe
+Test-GoldenMutant 'note-for-any-comment' 'Get-GoldenProvenanceNote' 'if (([string]$c).StartsWith(' 'if ($true -or ([string]$c).StartsWith(' $noteProbe
 $fmtProbe = {
     $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('golden-fmt-' + [guid]::NewGuid().ToString('N') + '.txt')
     try {
@@ -726,10 +934,148 @@ $fmtProbe = {
 }
 Check ([bool](& $fmtProbe)) 'the golden file the writer makes starts with the baseline line naming 9a657ae, and the reader keeps that comment apart from the frames'
 Test-GoldenMutant 'writer-without-the-baseline-line' 'Format-GoldenFile' '$out = @($BaselineLine)' '$out = @()' $fmtProbe
+Test-GoldenMutant 'writer-without-the-regenerated-line' 'Format-GoldenFile' 'if (-not $reference) { $out += (' 'if ($false) { $out += (' $fmtProbe
 Test-GoldenMutant 'reader-counts-comments-as-frames' 'Read-GoldenFile' 'if ($p.StartsWith(''#'')) {' 'if ($false) {' $fmtProbe
 Check ($BaselineLine -clike '*9a657ae*') 'the baseline line names commit 9a657ae'
 
-$wgRefusal = Get-WriteGoldenRefusal ([bool]$WriteGolden) ([bool]$Reference) (Test-Path -LiteralPath $GoldenPath)
+# ---- re-review of fix chain 2, item 11 (tests-03): the -WriteGolden branch, RUN. The check this replaces counted the literal of the call in this file's own text (the literal on its own line was one of the two it
+# wanted), so it passed while the branch ignored the answer. Here the branch itself is run: the text of this file from the statement that starts the end of the run ($refRootRefusal = '') to the end of the file,
+# taken by the syntax tree, together with this file's own constants and function definitions, is written to a scratch folder and run as a CHILD PROCESS with -WriteGolden. The child is given an empty golden, a missing
+# one, a tree that is not the baseline, a tree that is (its constants are pinned to the scratch tree for that case) and a golden that has frames; what it exits with, what it prints and whether it wrote the file is
+# what is checked. Mutants of the branch text (the answer ignored, the answer dropped, the root's refusal not passed, every golden read as present) must each make a case fail. The child has -WriteGolden, so it never
+# runs this check again (no recursion). It runs the branch and the functions it uses, not the whole file with its replays: a whole-file child would triple the run time of this test and the property is in the branch.
+$goldenBranchHead = @'
+param([string]$Root, [string]$GoldenPath, [switch]$WriteGolden, [switch]$Reference)
+$ErrorActionPreference = 'Stop'
+$script:fails = 0
+$headplcLabel = 'vendor-udp+headplc'
+$modesAgree = $true
+$capture = @{ 'unset' = @('reset head 00a', 'reset gantry 10b'); 'vendor-udp' = @('reset head 00a', 'reset gantry 10b') }
+'@
+# The program a child shell is run with: this host's own, by the path run_ps_tests.ps1 finds it by.
+function Get-GoldenChildShell {
+    $name = 'powershell.exe'
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $name = 'pwsh'
+        if ($env:OS -eq 'Windows_NT') { $name = 'pwsh.exe' }
+    }
+    $p = Join-Path $PSHOME $name
+    if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+    try { return [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName } catch { return $name }
+}
+# Writes the harness (this file's constants and functions, then the branch) to $dir and returns its path, '' when a part is not found or a replacement does not match exactly once. $replacements is a list of @{ from; to }.
+function New-GoldenBranchHarness([string]$dir, $replacements) {
+    $tk = $null; $er = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($selfText, [ref]$tk, [ref]$er)
+    $top = @($ast.EndBlock.Statements)
+    $parts = New-Object System.Collections.ArrayList
+    foreach ($n in @('BaselineCommit', 'BaselineLine', 'BaselineServerBlob', 'BaselineCycleBlob', 'RegeneratedMark', 'GoldenRel')) {
+        $hit = @($top | Where-Object { ($_ -is $AsAst) -and ($_.Left.Extent.Text -ceq ('$' + $n)) })
+        if ($hit.Count -ne 1) { return '' }
+        [void]$parts.Add($hit[0].Extent.Text)
+    }
+    foreach ($f in @($top | Where-Object { $_ -is $FnAst })) { [void]$parts.Add($f.Extent.Text) }
+    $start = @($top | Where-Object { ($_ -is $AsAst) -and ($_.Left.Extent.Text -ceq '$refRootRefusal') })
+    if ($start.Count -lt 1) { return '' }
+    $text = $goldenBranchHead + "`n" + (($parts.ToArray()) -join "`n") + "`n" + $selfText.Substring($start[0].Extent.StartOffset)
+    foreach ($r in @($replacements)) {
+        if (([regex]::Matches($text, [regex]::Escape([string]$r.from))).Count -ne 1) { return '' }
+        $text = $text.Replace([string]$r.from, [string]$r.to)
+    }
+    $path = Join-Path $dir ('branch-' + [guid]::NewGuid().ToString('N') + '.ps1')
+    [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.ASCIIEncoding))
+    return $path
+}
+# One case: the harness run as a child with -WriteGolden (and -Reference for the reference cases) against a golden in $dir; returns @{ holds; detail }. kind: empty (an empty golden file), missing (no golden file),
+# reference-later (-Reference with a tree that has headplc.ps1), reference-baseline (-Reference with a tree the harness's constants say is the baseline), allowed (a golden that has frames: the deliberate change).
+function Test-GoldenBranchCase([string]$harness, [string]$kind, [string]$dir, [string]$laterRoot, [string]$otherRoot) {
+    $enc = New-Object System.Text.ASCIIEncoding
+    $g = Join-Path $dir ('golden-' + [guid]::NewGuid().ToString('N') + '.txt')
+    $ref = $false
+    $root = $otherRoot
+    if ($kind -ceq 'empty') { [System.IO.File]::WriteAllText($g, '', $enc) }
+    if ($kind -ceq 'allowed') { [System.IO.File]::WriteAllText($g, (Format-GoldenFile @('old head 1') $true), $enc) }
+    if ($kind -ceq 'reference-later') { $ref = $true; $root = $laterRoot }
+    if ($kind -ceq 'reference-baseline') { $ref = $true }
+    $argv = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $harness, '-Root', $root, '-GoldenPath', $g, '-WriteGolden')
+    if ($ref) { $argv += '-Reference' }
+    $r = Invoke-ChildProcess (Get-GoldenChildShell) (($argv | ForEach-Object { ConvertTo-GoldenArg ([string]$_) }) -join ' ') 120000
+    $exists = Test-Path -LiteralPath $g -PathType Leaf
+    $len = -1
+    $text = ''
+    if ($exists) { $len = (Get-Item -LiteralPath $g).Length; $text = [System.IO.File]::ReadAllText($g) }
+    $out = [string]$r.out
+    $refused = ($r.code -eq 1) -and ($out -clike '*FAIL -WriteGolden: nothing was written*') -and ($out -clike '*9a657ae*') -and ($out -cnotlike '*wrote *')
+    $holds = $false
+    if ($r.started) {
+        if ($kind -ceq 'empty') { $holds = $refused -and $exists -and ($len -eq 0) }
+        if ($kind -ceq 'missing') { $holds = $refused -and (-not $exists) }
+        if ($kind -ceq 'reference-later') { $holds = $refused -and (-not $exists) -and ($out -clike '*headplc.ps1*') }
+        if ($kind -ceq 'reference-baseline') { $holds = ($r.code -eq 0) -and ($out -clike '*wrote 2 lines*') -and $exists -and $text.StartsWith($BaselineLine + "`n") -and (-not $text.Contains($RegeneratedMark)) -and $text.Contains("reset head 00a`n") }
+        if ($kind -ceq 'allowed') { $holds = ($r.code -eq 0) -and ($out -clike '*wrote 2 lines*') -and $exists -and $text.StartsWith($BaselineLine + "`n") -and $text.Contains($RegeneratedMark) -and $text.Contains("reset head 00a`n") -and (-not $text.Contains('old head 1')) }
+    }
+    $detail = 'started ' + [string]$r.started + ', exit ' + [string]$r.code + ', golden ' + $(if ($exists) { [string]$len + ' bytes' } else { 'not there' }) + ', output: ' + ((($out + ' ' + [string]$r.err) -replace '\s+', ' ').Trim())
+    if ($detail.Length -gt 400) { $detail = $detail.Substring(0, 400) + '...' }
+    # wrote: the child reached the write and said so, which is what a mutant that lets the branch through does (a harness that failed to run says nothing, and must not count as a mutant caught).
+    return @{ holds = $holds; wrote = (($r.code -eq 0) -and ($out -clike '*wrote *') -and $exists); detail = $detail }
+}
+$gbDir = Join-Path ([System.IO.Path]::GetTempPath()) ('golden-branch-' + [guid]::NewGuid().ToString('N'))
+try {
+    New-Item -ItemType Directory -Path $gbDir -Force | Out-Null
+    $gbLater = Join-Path $gbDir 'later-tree'
+    $gbOther = Join-Path $gbDir 'other-tree'
+    foreach ($d in @($gbLater, $gbOther)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+    $gbEnc = New-Object System.Text.ASCIIEncoding
+    [System.IO.File]::WriteAllText((Join-Path $gbLater 'headplc.ps1'), "# a later tree`n", $gbEnc)
+    [System.IO.File]::WriteAllText((Join-Path $gbOther 'webui-server.ps1'), "hello`n", $gbEnc)
+    [System.IO.File]::WriteAllText((Join-Path $gbOther 'cycle.ps1'), "hello`n", $gbEnc)
+    $hVerbatim = New-GoldenBranchHarness $gbDir @()
+    # For the reference-baseline case only: the constants name the blob id of "hello" plus LF, which the scratch tree's two files have, as the baseline's.
+    $hPinned = New-GoldenBranchHarness $gbDir @(
+        @{ from = '$BaselineServerBlob = ''4f02a6a9dd3bbf94eda7ada923a53b76faf952cc'''; to = '$BaselineServerBlob = ''ce013625030ba8dba906f756967f9e9ca394464a''' },
+        @{ from = '$BaselineCycleBlob = ''c7d057f4bcd58f5a5de19d9604bbeb5f80787bfe'''; to = '$BaselineCycleBlob = ''ce013625030ba8dba906f756967f9e9ca394464a''' })
+    Check (($hVerbatim -ne '') -and ($hPinned -ne '')) 'the -WriteGolden branch, this file''s constants and its functions are taken from this file by its syntax tree into a harness that a child process can run'
+    if (($hVerbatim -ne '') -and ($hPinned -ne '')) {
+        $cases = @(
+            @{ kind = 'empty'; harness = $hVerbatim; what = 'against an empty golden file and without -Reference exits 1, leaves the file empty and prints the refusal that names 9a657ae' }
+            @{ kind = 'missing'; harness = $hVerbatim; what = 'against a missing golden and without -Reference exits 1, writes nothing and prints the refusal that names 9a657ae' }
+            @{ kind = 'reference-later'; harness = $hVerbatim; what = 'with -Reference for a tree that has headplc.ps1 exits 1, writes nothing and prints the refusal that names 9a657ae and headplc.ps1' }
+            @{ kind = 'reference-baseline'; harness = $hPinned; what = 'with -Reference for the tree its constants call the baseline exits 0 and writes the golden with the baseline line and no regenerated line (a branch that always refuses would fail this)' }
+            @{ kind = 'allowed'; harness = $hVerbatim; what = 'against a golden that has frames and without -Reference (the deliberate change) exits 0 and rewrites it with the baseline line and the regenerated line (a branch that always refuses would fail this)' }
+        )
+        foreach ($c in $cases) {
+            $v = Test-GoldenBranchCase $c.harness $c.kind $gbDir $gbLater $gbOther
+            Check ([bool]$v.holds) ('(item 11) the file''s own -WriteGolden branch, run as a child process, ' + $c.what + $(if (-not $v.holds) { ' [' + $v.detail + ']' } else { '' }))
+        }
+        $mutants = @(
+            @{ label = 'branch-ignores-the-refusal'; kind = 'empty'; from = 'if ($wgRefusal -ne '''') {'; to = 'if ($false) {' }
+            @{ label = 'branch-asks-the-guard-and-drops-the-answer'; kind = 'empty'; from = '$wgRefusal = Get-WriteGoldenRefusal ([bool]$WriteGolden) ([bool]$Reference) $goldenState $refRootRefusal'; to = '$null = Get-WriteGoldenRefusal ([bool]$WriteGolden) ([bool]$Reference) $goldenState $refRootRefusal; $wgRefusal = ''''' }
+            @{ label = 'branch-passes-no-root-refusal'; kind = 'reference-later'; from = '([bool]$Reference) $goldenState $refRootRefusal'; to = '([bool]$Reference) $goldenState ''''' }
+            @{ label = 'branch-takes-every-golden-for-present'; kind = 'empty'; from = '$goldenState = Get-GoldenFileState $GoldenPath'; to = '$goldenState = ''present''' }
+        )
+        foreach ($m in $mutants) {
+            $hm = New-GoldenBranchHarness $gbDir @(@{ from = $m.from; to = $m.to })
+            Check ($hm -ne '') ('(item 11 mutant) ' + $m.label + ': its source text is in the branch exactly once')
+            if ($hm -ne '') {
+                $v = Test-GoldenBranchCase $hm $m.kind $gbDir $gbLater $gbOther
+                Check ((-not $v.holds) -and $v.wrote) ('(item 11 mutant) ' + $m.label + ' is caught: the ' + $m.kind + ' case no longer holds, because the branch wrote the golden' + $(if ($v.holds -or (-not $v.wrote)) { ' [' + $v.detail + ']' } else { '' }))
+            }
+        }
+    }
+} finally { if (Test-Path -LiteralPath $gbDir) { Remove-Item -LiteralPath $gbDir -Recurse -Force -ErrorAction SilentlyContinue } }
+
+# ---- the end of the run: the baseline rule for -Reference, the golden's state, the -WriteGolden branch, the comparison. Everything from the next statement to the end of this file is what the check
+# "(item 11) the file's own -WriteGolden branch, run as a child process" runs (New-GoldenBranchHarness takes it by the syntax tree), so it may use only the functions and constants of this file and the variables
+# that harness gives it: $Root, $GoldenPath, $WriteGolden, $Reference, $capture, $modesAgree, $headplcLabel and $script:fails. Do not put another top-level assignment to $refRootRefusal above it.
+$refRootRefusal = ''
+if ($Reference) {
+    $refRootRefusal = Get-ReferenceRootRefusal (Get-ReferenceRootFacts $Root)
+    if (-not $WriteGolden) {
+        Check ($refRootRefusal -eq '') ('-Reference: the tree under -Root is the baseline, commit ' + $BaselineCommit + ' (no headplc.ps1, HEAD and the two server files as that commit has them)' + $(if ($refRootRefusal -ne '') { ': ' + $refRootRefusal } else { '' }))
+    }
+}
+$goldenState = Get-GoldenFileState $GoldenPath
+$wgRefusal = Get-WriteGoldenRefusal ([bool]$WriteGolden) ([bool]$Reference) $goldenState $refRootRefusal
 if ($wgRefusal -ne '') {
     $wgRefusal
     $script:fails++
@@ -745,18 +1091,20 @@ if ($wgRefusal -ne '') {
         'failures: ' + $script:fails
         exit 0
     }
-} elseif (-not (Test-Path -LiteralPath $GoldenPath)) {
+} elseif ($goldenState -cne 'present') {
     if ($script:fails -eq 0) {
         Write-Capture $capture['unset']
     } else {
         'NOT printing the golden block: this run already has failures (above), and a capture taken from a run with failures is not what this server sends. Fix them first.'
     }
-    'FAIL vendor golden: ' + $GoldenRel + ' is missing. Do NOT commit this tree''s own capture: the golden is a capture of commit ' + $BaselineCommit + ' (the last commit before step S1), made with -Root <a checkout of ' + $BaselineCommit + '> -Reference -WriteGolden (scripts/golden/README.md), and the tip is then compared with it. The lines between GOLDEN-BEGIN and GOLDEN-END, each without its "G| ", are what THIS tree sends: read them against the scenarios in this file''s header and compare them with that capture'
+    'FAIL vendor golden: ' + $GoldenRel + ' is ' + $(if ($goldenState -ceq 'empty') { 'a file with no frame line (an empty placeholder is not a golden)' } else { 'missing' }) + '. Do NOT commit this tree''s own capture: the golden is a capture of commit ' + $BaselineCommit + ' (the last commit before step S1), made with -Root <a checkout of ' + $BaselineCommit + '> -Reference -WriteGolden (scripts/golden/README.md), and the tip is then compared with it. The lines between GOLDEN-BEGIN and GOLDEN-END, each without its "G| ", are what THIS tree sends: read them against the scenarios in this file''s header and compare them with that capture'
     $script:fails++
 } else {
     $golden = Read-GoldenFile $GoldenPath
+    $goldenNote = Get-GoldenProvenanceNote $golden
+    if ($goldenNote -ne '') { $goldenNote }
     Check ($golden.high -eq 0) ($GoldenRel + ' is plain ASCII (' + $golden.high + ' byte(s) above 127)')
-    Check ($golden.first -ceq $BaselineLine) ($GoldenRel + ' starts with the baseline line naming commit ' + $BaselineCommit + ' (a golden made from the tip''s own capture does not; scripts/golden/README.md)')
+    Check ($golden.first -ceq $BaselineLine) ($GoldenRel + ' starts with the baseline line naming commit ' + $BaselineCommit + ' (every golden this file writes does, a regenerated one included and then it says so on a later line, see the NOTE; a file written by hand or without that line fails)')
     Compare-Lines $golden.lines $capture['unset'] 'the golden file against the replay with headBackend undefined'
     Compare-Lines $golden.lines $capture['vendor-udp'] 'the golden file against the replay with headBackend = vendor-udp'
     if ($capture.ContainsKey($headplcLabel)) { Compare-Lines $golden.lines $capture[$headplcLabel] 'the golden file against the replay with headplc.ps1 loaded and the server''s default backend' }

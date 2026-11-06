@@ -73,6 +73,16 @@ against the scenarios yet; that reading, and the commit of the file, are still t
 baseline comment line and the 135 frames; those 135 lines have the SHA-256 given above, the tip's three replays are identical to them (0 failures), `-WriteGolden` without `-Reference` writes
 nothing and fails with the refusal, and the same file with its first line removed fails the baseline check. The file is still not committed.]
 
+[Added by the re-review of fix chain 2, item 8 (tests-01 + vendor-02, 2026-11-06).] `-Reference` is no longer taken on the flag. The test checks what `-Root` holds, and with `-Reference` it fails
+(and `-WriteGolden` refuses, writing nothing) unless the tree is the baseline: there is no `headplc.ps1` under `-Root`; if `-Root` has a `.git` of its own, its HEAD starts with `9a657ae`; and, whatever the
+folder, its `webui-server.ps1` and `cycle.ps1` are the files commit `9a657ae` holds (git blob ids `4f02a6a9dd3bbf94eda7ada923a53b76faf952cc` and `c7d057f4bcd58f5a5de19d9604bbeb5f80787bfe`, CRLF read as LF).
+The last condition is what tells a `git archive` of the baseline (no `.git`) from a `git archive` of a later commit that has no `headplc.ps1` either (step S1 is such a tree: it has neither). A golden that
+is a file with no frame line (an empty placeholder, or comments only) counts as missing: `-WriteGolden` without `-Reference` refuses it, and a plain run prints the capture block and the missing-golden FAIL.
+A golden that carries the line `# regenerated from the tip ...` (written by a deliberate `-WriteGolden`, see "When it may change") makes every plain run print a `NOTE`: it is no longer a capture of
+`9a657ae`, and the comparison against it is the tip against a file the tip made. The check that the first line is the baseline line finds a golden written by hand or without it; every golden the test
+writes carries that line (a regenerated one says so on its second line), so it is not what keeps a tip capture from being written as the baseline's: the refusals are. The refusals are run by the test
+itself as a child process, with mutants (`Get-WriteGoldenRefusal`, `Get-ReferenceRootRefusal`, and the `-WriteGolden` branch of the file).
+
 **Status:** the file is not in the repository yet. It was not captured when step S1 was written, because no PowerShell
 was available there. Until it is committed, `scripts/test_vendor_udp_golden.ps1` prints one FAIL line on every run, and
 the CI run that includes it is expected to fail on that line.

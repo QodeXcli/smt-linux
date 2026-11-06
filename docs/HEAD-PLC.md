@@ -137,6 +137,24 @@ it. **No gate is passed.**
 - **G7.** Docs-first entries are written BEFORE any hardware change, including a replacement in Part A, and the stop and E-stop arrangement is decided.
 - **G8.** First-motion conditions: axis uncoupled or nozzle clear of board and feeders, low current, slow speed, homing direction and sensor polarity proven on that axis. No controller-enforced travel limit exists; the 42 mm Z limit is host-only.
 
+**Note to G1, 2026-11-06 (evidence): the supply is measured before any new board is powered from it (rule R9, 6.1).**
+hamed reported on 2026-11-05 that the supply's input displays 36 V for a 24 V setting and 18 V for a 12 V setting,
+both exactly 1.5 times the setting. That is REPORTED and UNMEASURED: the display or the supply may be what is
+faulty. It is a **lead** for the burn and not a finding, and the earlier lead (a failing driver putting 24 V on the
+PUL/DIR lines that the old board's buffers drive directly, 3.2) is not refuted. G1's wording is unchanged and the
+supply is already in its set of untrusted old-chain parts. What is added is a check that comes before ANY new board
+(the PLC, a driver board) is powered from the machine's supply:
+- Measure the supply's output with a multimeter, under no load, and record the value, the supply's label (model and
+  rated output) and the date. The supply's display is not a measurement.
+- Check every other board on that supply against the measured value, from the board's own label and silk: the Z
+  driver board (reported to have 25 V capacitors), the valves (24 VDC), and the 4-channel R driver board whose silk
+  reads VM 6 to 28 V (REPORTED; hamed's message calls it "Y74", which is not the PLC output Y74 of the Y70-Y75 plug). Connect
+  no board whose limit is below the measured value. A real 36 V supply would destroy the 4-channel R driver board.
+- The PLC's pulse and direction interface should be galvanically isolated (opto) from the driver side (3.2).
+
+Recording a value passes no gate. `docs/SAFETY-RESIDUALS.md` (2026-11-06, head board burn) has the entry, and bench
+card A2 (`head-plc/bench/BENCH-FA.md`) carries the steps.
+
 ### 1.3 Gates and rules re-read against the 2026-11-02 evidence (added 2026-11-02): no gate passes
 
 Every gate asks for a measurement, a decision or a proof on this board. The new evidence is DOC
@@ -149,6 +167,7 @@ heading at line 5141).
 |---|---|---|---|
 | **G0** E-stop reach, Z fall, isolator | Nothing. No page and no chat line touches the E-stop, the head supply, a carriage falling or a held part. | All three parts are still the owner's measurements. | NOT PASSED |
 | **G1** burn cause, or old chain untrusted | Nothing. No page touches the burn. | The old drivers, wiring, supply, motors, cables and connectors stay untrusted unless a measured fault is fixed. | NOT PASSED |
+| *Note to G1, 2026-11-06 (evidence)* | One REPORTED, UNMEASURED lead: the supply's display shows 36 V for a 24 V setting and 18 V for 12 V (exactly 1.5 times); the old board's LED went off after about an hour of correct rotation with the new motors; no burn marks. The converter on the old board is INFERRED to be a TPS54331 from the silk "54331" (30 V absolute maximum as supplied, not re-read here), and all its electrolytics are 25 V. | Nobody has measured the supply, and the display or the supply may be what is faulty. The burn cause is not found, the earlier lead (a failing driver on the PUL/DIR lines) is not refuted, and the old chain stays untrusted. The pre-power check (1.2, R9) is a measurement the owner makes; a recorded value passes nothing. | NOT PASSED |
 | **G2** header voltage and pinout measured and compatible | A claim to confirm: each plug is labelled `DIR+ DIR- PUL- PUL+`, the output is "differential", and the factory says "do not connect 24 V" (§25.9). The 16 pulse and direction pairs are named (§25.2). | No physical pin order, orientation, level, drive current or minimum pulse width is given, and nothing is measured. The old drivers' input stage is still unidentified (§9.3 item 1). A documented "differential" is not a compatibility result, and the rule against 24 V on a header pin stands. | NOT PASSED |
 | **G3** target state defined by the owner, then outputs measured at transitions | One chat line, "same as Mitsubishi" (CHAT, about 05:32 UTC), which names no state and no group. The manual is silent (a text search found no power-up statement, no "all outputs off" flag and no cable-loss text). A RUN/STOP slide switch is on the board and is now a thing to test. | The target state is still the owner's hold-or-drop decision. The chat line is not a number and is not a pass for any line. The parts of the question about an all-outputs-disabled flag and the time to the first scan got no answer. **Added later on 2026-11-02:** an UNATTRIBUTED text (about 10:18 UTC, §8.3) says the general outputs "hold" at STOP and after a pulled cable, which is the opposite of the lead's OFF reading of the chat line for `Y40` and up; if a communication stop leaves the PLC in STOP it conflicts with itself (the question asked it as a separate event), and it is not a number either. T3 carries both claims. | NOT PASSED |
 | **G4** concurrent axes, exact counts, independent ramps, at the needed and the target rates | Per-channel speed and ramp registers (DOC for Y0 to Y7; the Y10 to Y17 layout is INFERRED), CHAT per-axis rates (300 kHz for the first 8, 200 kHz for the last 8), instruction operand limits. Planning ceiling: 200 kHz per axis. | No concurrency, exact count, stop behaviour or independence is shown. Any total or CPU-load limit is unanswered. Whether the instructions accept Y10 to Y17 is not documented (footnotes name Y0 to Y7). PLSY and PLSR operands are not described. | NOT PASSED |
@@ -234,6 +253,12 @@ R6 to R8 are in 6.1.
   capacitor on the new board's 24 V path must read 35 V or more before first power.**
 - Put the drivers on a separate fused branch, and the valves on another. Measure the head supply
   first (Part A).
+- ⚠ **The voltage of the machine's supply is unknown until a multimeter has read it (added 2026-11-06).** hamed
+  reports (REPORTED, UNMEASURED) that the supply displays 1.5 times its setting: 36 V for 24 V and 18 V for 12 V.
+  Until a reading is recorded with the supply's label and the date (rule R9, bench card A2), no new board is powered
+  from it, and nothing here assumes the rail is 24 V. A real 36 V would be above the 25 V capacitors of the old
+  board and above the silk limit of the 4-channel R driver board (VM 6 to 28 V, REPORTED), which it would destroy.
+  The new board's own input range is not stated (above).
 
 ### 3.2 Pulse headers to the old drivers
 
@@ -257,6 +282,12 @@ R6 to R8 are in 6.1.
   another.
 - 5 V budget: if a header 5 V pin feeds driver optos, 32 inputs at 7-16 mA is 224-512 mA from a
   rail of unknown rating. Ask the seller (question 3).
+- **Isolation (added 2026-11-06).** The PLC's pulse and direction interface should be galvanically isolated (opto)
+  from the driver side, so that a fault or an overvoltage on a driver cannot reach the PLC's pulse headers by the
+  path of the burn report's leading hypothesis. This is a design requirement and not a measurement. The headers are
+  documented as differential outputs (DOC) and the logic is probably not isolated from 24 V (INFERRED, 3.1), so
+  isolation is not something the board is known to provide. How it is met (opto-isolated drivers, or an isolation
+  stage between the headers and the drivers) is the owner's decision; nothing here chooses a part.
 
 ### 3.3 Enable (only if an enable line is wanted)
 
@@ -741,11 +772,19 @@ Thresholds below are engineering judgement, not from a source.
   default-open sockets (TCP 5556 and 5551, UDP 5558 and 5559) until what they permit is known
   (question 37), and no RS or RS2 instruction and no COM2 setting is used until the bench shows what
   `D8410` to `D8419`, `M8438` and `D8438` hold (HARDWARE-FINDINGS §25.4).
+- **R9 (added 2026-11-06).** Before ANY new board (the PLC, a driver board) is powered from the machine's supply,
+  measure the supply's output with a multimeter under no load and record the value, the supply's label (model and
+  rated output) and the date. The supply's display is not a measurement: it is reported to show 1.5 times its
+  setting. Then check every other board on that supply against the measured value, from its own label and silk (the
+  Z driver board, reported to have 25 V capacitors, the valves, the 4-channel R driver board, reported to have VM 6 to
+  28 V on its silk), and connect none whose limit is below it. The thresholds of 6.2 step 2 for a 24 V supply stand (FAIL above 25.0 V,
+  investigate above 24.5 V). The PLC's pulse and direction interface should be isolated from the driver side (3.2).
+  Bench card A2 carries the steps. A recorded value passes no gate.
 
 ### 6.2 Part A: find the burn cause (the new board stays in its box)
 
 1. Measure 0 V DC at the old driver power terminals first. Bus capacitors may still hold charge.
-2. Old head 24 V supply unloaded. FAIL above 25.0 V, investigate above 24.5 V (the old capacitors were 25 V and the report says never above 24 V). Add a scope capture of the 24 V at the board connector during E-stop press, driver power-up and any connector action, because a meter cannot see spikes.
+2. Old head 24 V supply unloaded. FAIL above 25.0 V, investigate above 24.5 V (the old capacitors were 25 V and the report says never above 24 V). Add a scope capture of the 24 V at the board connector during E-stop press, driver power-up and any connector action, because a meter cannot see spikes. [Added 2026-11-06: the reading is made with a multimeter and recorded with the supply's label and the date, because the supply's own display is reported to show 1.5 times its setting and is not a measurement (R9). The same measurement is required before any new board is powered from this supply, not only in Part A.]
 3. Supply under a 0.5 A load (about 48 ohm, at least 25 W). Voltage should drop 1 V or less with no hiccup. Then press the E-stop and record what happens to the head and driver supply. (A 47 ohm resistor on 24 V dissipates about 12 W, so a 10 W part is over its rating.)
 4. Ohms from the dead board's 24 V input to GND, 5 V and 3.3 V, power off. A few ohms is a shorted part.
 5. Flex the drag-chain motor cables with both ends disconnected and watch the meter.

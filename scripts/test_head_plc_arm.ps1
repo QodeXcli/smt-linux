@@ -841,8 +841,8 @@ foreach ($k in $script:exitKinds) {
     if (($k -ceq 'readback_throws') -or ($k -ceq 'lost_runs')) { continue }
     $script:caseDefs['exit_' + $k + '_g3'] = [scriptblock]::Create("Invoke-ExitCase '" + $k + "' 3")
 }
-# The ARM refusals that fire no stop, at stop generation 3 with an earlier ARM's generation 0 held (the six ARM rows of the C4 list, then an ARM whose ticket EXPIRED in the sidecar
-# queue, and a control that arms). The generation must stay 0 and the stop generation 3 through every refusal, and move to 3 only when ARMED is seen.
+# The ARM refusals that fire no stop, at stop generation 3 with an earlier ARM's generation 0 held (every ARM row of the C4 list, seven of them, and a control that arms; the ARM whose
+# ticket EXPIRED in the sidecar queue has its own case below). The generation must stay 0 and the stop generation 3 through every refusal, and move to 3 only when ARMED is seen.
 $script:caseDefs['arm_refusals_g3'] = {
     New-ArmWorld
     $script:headLink.stopGen = [long]3

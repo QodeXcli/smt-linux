@@ -9657,3 +9657,58 @@ The check is a measurement the owner makes with a multimeter. A recorded value p
 - ⚠ Under a PLC backend the Z and R counts are commanded counts (residual 9); nozzles 5 and 7 are parked (residual 12); there is no home sensor (residual 13).
 - ⚠ **The voltage on the machine's head supply is unknown** until a multimeter has read it; the burn cause is not found (G1 NOT PASSED); a recorded value is a snapshot under no load and says nothing about spikes.
 - No gate passes. Fitting stays NO-GO. `SafetyResidual::AS_BUILT` and `docs/HEAD-PLC-GATE.json` are not touched.
+
+## 2026-11-06 (software, nothing fitted) - head board burn: the burned 24 V main trace (new evidence, now the main lead)
+
+**Scope.** hamed's messages of 2026-11-06, 06:24 to 06:27 UTC, about the lost head board, recorded as a **lead** and not as a finding, with a design rule and a second pre-power measurement that follow from it. Nothing was measured by this project, nothing was fitted, powered or sent to any machine, and no gate passes. The changes are documents only: this entry, `docs/HEAD-PLC.md` (a second note on G1 in section 1.2 and a row in the table of section 1.3, a bullet in 3.1 and one in 3.2, a new rule R10 in 6.1 and a bracket on step 4 of 6.2), and the Persian bench kit (`head-plc/bench/BENCH-FA.md` card A2 step 8 and `head-plc/bench/RESULTS-FA.md` row A-02f). G0 to G8 are not renumbered and their wording is not changed. This entry is written before those changes, on the tree of 5da4a52, and is committed on its own, after the entry of the same day on the overvoltage lead and its addendum.
+
+**What was reported, with a status word for each (the words are this project's: DOC, CHAT, INFERRED, REPORTED, UNMEASURED).**
+- REPORTED (CHAT, 06:24 and 06:25): hamed says he **found the cause**. The newly installed stepper motors "apparently" (his word) needed more current; the **driver board has no problem**; a **wire on the controller board, seen from the back, was burned**; he **connected it again (bridged it), and after the reset it burned again**. This is his reading of what he saw. It is not a measurement, and "the driver board has no problem" is not a test result known to this project.
+- REPORTED (CHAT, 06:26): asked what that burned path is, he answered **"24 V main current"**. So the burned path is the old head board's main 24 V feed.
+- UNSEEN: no photo of the burned place has been passed to this work. Whether it is a printed trace or a loose wire, how wide it is, where it starts and ends, what it was bridged with, and how, are all UNKNOWN.
+- INFERRED: a burn that **repeats right after a repair** points to a fault on the load side of that path that is still there (a short, or a load far above what the path carries), and away from a one-time transient. The same observation cannot say where the current goes.
+- From the earlier notes (photo and chat, not a measurement): the old head board has **no input fuse**; the Z driver board plugs into the board's 2x15 header that carries 24 V and GND, so the 24 V of all the Z drivers passes through the head board's own copper; the head load is 8 valve coils, 8 Z steppers and 8 rotation steppers.
+- REPORTED earlier and **still unanswered**: which drivers, and at which current setting, drove the rotation motors during the hour of correct work (asked 2026-11-05). Without it, "the motors needed more current" cannot be told apart from a setting that was raised, a driver that failed, or a short.
+- UNMEASURED: there is no resistance, current or voltage in any of this.
+
+**What it is and is not.**
+- **A lead, and now the main one.** It comes from an observation on the board itself (a path that burned, was bridged and burned again) and not from a display, so it ranks above the overvoltage lead of the entry before. **That does not close the overvoltage lead:** the supply's display figure (36 V for 24 V, 18 V for 12 V) is still unmeasured and stays open. The two do not exclude each other: an overvoltage could have shorted a part, and a shorted part would burn the same path again after a repair. Hypothesis 1 (a failing driver putting 24 V on the PUL/DIR lines that the board's buffers drive directly) is not refuted either. This entry ranks none of them beyond what hamed saw, because nothing has been measured. The cause is **not found**, and G1 is not helped.
+- **It does not show that the motors were the cause.** A path that burns shows only that the current through it was above what it carries for long enough; it does not show where the current went.
+- **A bridged feed with no fuse is the fault path with its last protection removed.** The repeat burn is the reason the old board is not powered again. This project asked him not to power it again (2026-11-06, 06:25); that request is restated here.
+- **For any replacement:** if the fault is persistent downstream (a driver board, the valve wiring, a shorted motor lead), a new board fed from the same rail and the same loads can be lost the same way. The new PLC has no stated fuse either (`docs/HEAD-PLC.md` 3.1). This is a risk stated from the pattern; it is not a finding about the new board.
+
+**The design rule (a requirement for the wiring, G2 and Part C; not a measurement; how it is met is the owner's decision).** Recorded in `docs/HEAD-PLC.md` as rule R10 and as a second note on G1:
+1. The **24 V main current** (the drivers' motor supply and the valves) **does not pass through the PLC board**, or through any board that only carries signals. Each branch (the Z drivers, the R drivers, the valves) is fed from the supply directly and has its own fuse. The PLC takes a small branch of its own for logic and gives signals only.
+2. The signals between the PLC and a driver board are isolated (opto), as the entry before already asks, so a fault in a power branch cannot reach the PLC through the signal lines.
+3. **Fuse sizes and wire gauge are not chosen here.** They need each driver's set current, the number of valves and each valve's current; none has been given. The document says "should" and does not choose a part.
+
+**The second pre-power measurement (an extension of G1 and of the check of the entry before; no gate is renumbered and none passes).** With the supply disconnected from the branch, the machine's power off and its capacitors discharged, the resistance between 24 V and GND is measured at the input of each branch (the Z drivers, the R drivers, the valves, and any old board that is to be reused) and recorded. A reading that **stays near zero ohms is a short**: that branch is not powered and the project is told. A reading that starts low and climbs while the capacitors charge is not by itself a fault. Any other reading is recorded and sent to the project. This entry sets **no threshold**, because the expected resistance of none of these boards is known. The check is a measurement the owner makes with a multimeter; a recorded value passes nothing. It is the measurement hamed was asked for on 2026-11-06 at 06:25 (the power-off resistance of the burned path to ground), generalised to every branch.
+
+**Where it is recorded, and the Persian bench kit.** Step 8 is added to the existing card A2 and one row, A-02f, to `head-plc/bench/RESULTS-FA.md`. No new card is written. The added Persian is marked in both files as **pending the owner's native review**. It does not use the name "Y74" for the R driver board, it states no voltage limit as a fact, and it sets no resistance threshold.
+
+**Questions the report leaves open (asked of nobody by this work beyond what the chat already asked; listed so that nothing is assumed).** Where the burned place is and how wide; what it was bridged with; which pins it feeds; its power-off resistance to ground; which drivers and which current settings drove the rotation motors that hour, and each driver's set current now; the number of valves and each valve's current; whether the head board is the only board that burned; which supply the head board was on; the multimeter reading of that supply (open from the entry before).
+
+**Awaiting the owner.**
+- A close photo of the burned place, and what it feeds (06:25 question).
+- The power-off resistance of that path to ground (row A-02f).
+- Each driver's set current, the number of valves and each valve's current (needed to size a fuse and a wire; none is chosen here).
+- The multimeter reading of the supply with its label and the date (A-02, A-02c, A-02d), still open.
+- How the signal side is isolated and whether each branch is fused (rule R10).
+- The native review of the Persian of step 8 and of A-02f.
+- Decisions 5, 14, 16 and 22 stay open; decision 20's recommended option is as implemented and labelled; decisions 15 and 17 are not reopened.
+
+**Not changed.** `SafetyResidual::AS_BUILT`; `docs/HEAD-PLC-GATE.json` and the two marker lines in this file, none of whose text appears in this entry; G0 to G8 (not renumbered, not reworded; the new text is a note, a rule and a bracket); rules R1 to R9; Part A's thresholds; every code file and test. No Persian is written except step 8 of card A2 and row A-02f, which are marked pending.
+
+**Residuals, restated and not softened.**
+- ⚠ The E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers. Nothing stops this machine automatically except software that may itself have failed.
+- ⚠ There is no external device monitoring (EDM) and no guard interlock.
+- ⚠ No controller or drive enforces a travel limit. Racking (Y1 against Y2) is undetected.
+- ⚠ The head leg of a software stop reaches no device today under a PLC backend (pending decision 16), and the console's line says so.
+- ⚠ The vendor boards acknowledge nothing: "sent" means "left this PC". Whether `106r` stops a Z lift is unproven. Residual 8 (a stop accepted by two of three controllers) is not closed.
+- ⚠ Under a PLC backend the Z and R counts are commanded counts (residual 9); nozzles 5 and 7 are parked (residual 12); there is no home sensor (residual 13).
+- ⚠ **The old head board's main 24 V feed has no fuse, its burned path was bridged, and it burned again.** Whatever lies downstream of that path may still be faulty. The cause is not found (G1 NOT PASSED). The same rail and the same loads can burn the next board the same way until each branch is fused and measured (rule R10).
+- ⚠ **The voltage on the machine's head supply is still unknown** until a multimeter has read it.
+- ⚠ A resistance reading with the power off says nothing about a fault that appears only under load, at an E-stop press or at a driver's power-up (cards A3, A-03 and A-04).
+- No gate passes. Fitting stays NO-GO. `SafetyResidual::AS_BUILT` and `docs/HEAD-PLC-GATE.json` are not touched.
+
+**Results.** In the addendum to this entry, after the document commit. Docs are written first, so this entry holds no result of a change that does not exist yet.

@@ -7,7 +7,7 @@ flag), rank 38 (the STATUS_FRESH_S gate, in CommandLockTests) and rank 39 (QUEUE
 STATUS: each test here was written to FAIL on the code of commit 8b3e813 (the sidecar as the review found it) and to pass on the fixed
 code. docs/SAFETY-RESIDUALS.md, 2026-11-05 "combined review fixes: sidecar", lists every item and what was done about it. These tests run
 against loopback sockets, the mock PLC and the stdlib only. They say nothing about a PLC, a board or the machine, and nothing here is
-sent to a machine address (net_guard.py, imported through test_head_link_service, refuses it).
+sent to a machine address (net_guard.py, installed by loopback_only.py, refuses it).
 
 Run from the repository root:  python3 -I -m unittest discover -s head-plc/host -p 'test_head_*.py' -v
 Regenerate the wire vectors (sidecar_wire_vectors.txt):  python3 -I head-plc/host/test_head_link_review.py --write
@@ -34,6 +34,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import loopback_only  # noqa: E402,F401  (keeps this process on loopback: net_guard, regression review rank 40)
 import test_head_link_service as T  # noqa: E402  (the helpers; importing the module does not re-run its tests)
 
 hl = T.hl

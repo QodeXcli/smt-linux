@@ -33,9 +33,10 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 
+import loopback_only                                                 # noqa: E402,F401 (installs net_guard: combined review item 17, regression review rank 40)
 import net_guard                                                    # noqa: E402 (needs HERE on sys.path)
 
-net_guard.install()      # combined review item 17: from here on, any test that reaches for a non-loopback address fails loudly
+# From the import of loopback_only above, any test that reaches for a non-loopback address fails loudly.
 SCRIPT = os.path.join(ROOT, "head_link_service.py")
 PLC_LINK = os.path.join(ROOT, "head-plc", "host", "plc_link.py")
 
@@ -576,13 +577,17 @@ class NetGuardTests(unittest.TestCase):
             self.reached.append(("sendto", rest[-1]))
             return len(data)
 
+        def sendmsg(self, buffers, ancdata=(), flags=0, address=None):
+            self.reached.append(("sendmsg", address))
+            return sum(len(b) for b in buffers)
+
     def setUp(self):
         class Guarded(self.Stand):
             pass
         net_guard.guard_class(Guarded)
         self.cls = Guarded
 
-    def test_a_machine_address_is_refused_on_connect_connect_ex_and_sendto_before_it_reaches_the_socket(self):
+    def test_a_machine_address_is_refused_on_connect_connect_ex_sendto_and_sendmsg_before_it_reaches_the_socket(self):
         sock = self.cls()
         for address in ("192.168.2.116", "192.168.1.116", "10.0.0.5", "0.0.0.0", "localhost", "plc.local"):
             with self.assertRaises(net_guard.NonLoopbackAddress, msg=address):
@@ -593,6 +598,10 @@ class NetGuardTests(unittest.TestCase):
                 sock.sendto(b"x", (address, 1000))
             with self.assertRaises(net_guard.NonLoopbackAddress, msg=address):
                 sock.sendto(b"x", 0, (address, 1000))
+            with self.assertRaises(net_guard.NonLoopbackAddress, msg=address):
+                sock.sendmsg([b"x"], [], 0, (address, 1000))            # regression review rank 40: sendmsg carries an address too
+            with self.assertRaises(net_guard.NonLoopbackAddress, msg=address):
+                sock.sendmsg([b"x"], address=(address, 1000))
         self.assertEqual(sock.reached, [])
 
     def test_loopback_passes_through(self):
@@ -601,7 +610,29 @@ class NetGuardTests(unittest.TestCase):
         sock.connect(("127.5.6.7", 1502))
         self.assertEqual(sock.connect_ex(("127.0.0.1", 1502)), 0)
         sock.sendto(b"x", ("127.0.0.1", 9))
-        self.assertEqual([r[0] for r in sock.reached], ["connect", "connect", "connect_ex", "sendto"])
+        self.assertEqual(sock.sendmsg([b"x", b"yz"], [], 0, ("127.0.0.1", 9)), 3)
+        self.assertEqual(sock.sendmsg([b"x"]), 1, "no address: a send on a connected socket, judged when it connected")
+        self.assertEqual([r[0] for r in sock.reached], ["connect", "connect", "connect_ex", "sendto", "sendmsg", "sendmsg"])
+
+    def test_the_guard_wraps_exactly_the_four_methods_and_skips_one_a_class_lacks(self):
+        self.assertEqual(net_guard.GUARDED, ("connect", "connect_ex", "sendto", "sendmsg"))
+
+        class NoSendmsg:                                          # as socket.socket is on Windows
+            family = socket.AF_INET
+
+            def connect(self, address):
+                pass
+
+            def connect_ex(self, address):
+                return 0
+
+            def sendto(self, data, *rest):
+                return 0
+        originals = net_guard.guard_class(NoSendmsg)
+        self.assertEqual(sorted(originals), ["connect", "connect_ex", "sendto"])
+        self.assertFalse(hasattr(NoSendmsg, "sendmsg"))
+        with self.assertRaises(net_guard.NonLoopbackAddress):
+            NoSendmsg().connect(("192.168.2.116", 1502))
 
     def test_a_unix_socket_is_not_an_ip_destination(self):
         sock = self.cls()
@@ -612,6 +643,19 @@ class NetGuardTests(unittest.TestCase):
 
     def test_the_real_socket_class_is_guarded_in_this_test_process(self):
         self.assertTrue(net_guard.installed())
+        wanted = [name for name in net_guard.GUARDED if hasattr(socket.socket, name)]
+        self.assertEqual(net_guard.installed_names(), sorted(wanted))
+        for name in wanted:
+            self.assertEqual(getattr(socket.socket, name).__qualname__, "net_guard." + name, name)
+        if hasattr(socket.socket, "sendmsg"):                     # not on Windows; the stand-in tests above run everywhere
+            self.assertIn("sendmsg", net_guard.installed_names())
+            u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                with self.assertRaises(net_guard.NonLoopbackAddress):        # TEST-NET-1 again: never routed, and refused before it could be
+                    u.sendmsg([b"x"], [], 0, ("192.0.2.1", 9))
+            finally:
+                u.close()
+            self.assertIn(("socket.sendmsg", "192.0.2.1"), net_guard.refused())
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             s.settimeout(0.01)

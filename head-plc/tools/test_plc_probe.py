@@ -26,7 +26,11 @@ import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+HOST = os.path.normpath(os.path.join(HERE, os.pardir, "host"))
 sys.path.insert(0, HERE)
+if HOST not in sys.path:
+    sys.path.insert(0, HOST)
+import loopback_only  # noqa: E402,F401 (the import keeps this process on loopback: net_guard, regression review rank 40)
 import plc_probe  # noqa: E402
 
 PROBE_PATH = os.path.join(HERE, "plc_probe.py")

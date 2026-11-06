@@ -26,6 +26,7 @@ for _d in (HERE, HOST, LADDER):
     if _d not in sys.path:
         sys.path.insert(0, _d)
 
+import loopback_only  # noqa: E402,F401 (the import keeps this process on loopback: net_guard, regression review rank 40)
 import mock_plc as M      # noqa: E402
 import plc_bench as B     # noqa: E402
 import plc_link as L      # noqa: E402

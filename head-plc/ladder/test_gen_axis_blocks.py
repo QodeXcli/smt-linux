@@ -32,6 +32,12 @@ import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+HOST = os.path.normpath(os.path.join(HERE, os.pardir, "host"))
+if HOST not in sys.path:
+    sys.path.insert(0, HOST)
+# check_il_parity.py (loaded below) loads mock_plc.py by path, and that module can open sockets: keep this process on loopback
+# (regression review rank 40, head-plc/host/loopback_only.py).
+import loopback_only  # noqa: E402,F401
 PINS = os.path.join(HERE, "axis_pins.json")
 REGMAP = os.path.normpath(os.path.join(HERE, os.pardir, "regmap.json"))
 IL = os.path.join(HERE, "head_v0.il.txt")

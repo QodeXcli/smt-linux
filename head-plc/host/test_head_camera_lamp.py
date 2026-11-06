@@ -22,11 +22,15 @@ import ast
 import json
 import os
 import socket
+import sys
 import tempfile
 import textwrap
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import loopback_only  # noqa: E402,F401 (the import keeps this process on loopback: net_guard, regression review rank 40)
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 CAMERA = os.path.join(ROOT, "camera_service.py")
 

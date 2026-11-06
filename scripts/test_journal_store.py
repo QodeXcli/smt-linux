@@ -3504,6 +3504,10 @@ PLC_REFUSALS = [
     # g1-41: the Reset route's arm refusals are an arm that did not take, not the PC's UDP port 6666.
     ("Reset stopped before anything moved: the head PLC was not armed: head_plc_not_armed: the STOP epoch is not acknowledged. Nothing was enabled.", "arm_not_taken", SERVER, "Reset stopped before anything moved: the head PLC was not armed: "),
     ("Reset stopped before anything moved: the head PLC already reports ARMED, so this press did not arm it again: x. Nothing was enabled.", "arm_not_taken", SERVER, "Reset stopped before anything moved: the head PLC already reports ARMED"),
+    # Regression review (new-gates-02): the two routes' answers when the arm sequence failed after ARM was written. Both begin "Arm did not take", the literal of arm_not_taken, so the Reset
+    # one is not read as board_reports_unbound by its "Reset stopped before anything moved" opening (webui-server.ps1, Get-HeadArmSentRefusalText).
+    ("Arm did not take. ARM was sent to the head PLC and the PLC may be ARMED: head_plc_arm_unconfirmed: the head PLC link was lost while waiting for ARMED. Nothing was enabled on the host side. Keep a hand on the E-stop: it is the only stop known to reach all three controllers.", "arm_not_taken", SERVER, "ARM was sent to the head PLC and the PLC may be ARMED: "),
+    ("Arm did not take. Reset stopped before anything moved: ARM was sent to the head PLC and the PLC may be ARMED: head_plc_arm_unconfirmed: x. Nothing was enabled on the host side. Keep a hand on the E-stop: it is the only stop known to reach all three controllers.", "arm_not_taken", SERVER, "Arm did not take. Reset stopped before anything moved: "),
 ]
 for _text, _cause, _src, _frag in PLC_REFUSALS:
     check("r1-56 / g1-41: %r classifies to %s" % (_text[:70], _cause), js.classify_refusal(_text) == _cause, js.classify_refusal(_text))

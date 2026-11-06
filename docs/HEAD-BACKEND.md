@@ -1593,7 +1593,7 @@ op is built from the same `steps` (target = the host's height + `steps`), so its
 host's height and the PLC's count differ, which the count readback corrects at every tick; in that window a move could be
 gated on the step count and not on the op's own direction. The `steps ≤ 0` early return of the vendor's `Get-NozzleZDownRefusal` is still there, for the vendor
 half. The header comment of the S9b block, which said a Z down is refused with `gantry_token` until step S10, is rewritten:
-that refusal was replaced by the gate in S10b. Not a safety function; the standing residuals hold.]
+that refusal was replaced by the gate in S10b. Not a safety function; the standing residuals hold.] [Corrected again in place by the regression review fixes, group headplc, 2026-11-06 (rank 1): the sentence above, that the gate runs on the sign of the host's `steps` and not on the op's own direction, was the code until that fix and is no longer: `Move-NozzleZPlc` still runs the gate first when `steps` is greater than zero, and now also runs it, once the op is built and before anything is recorded or submitted, when the request is up by sign but the op descends (a `MOVE_ABS` whose first delta is below zero, or whose host target is deeper than the host's recorded height for that nozzle). So the gate keys on the union of the request's sign and the built op's descent. Not a safety function; the standing residuals hold.]
 
 **Other decisions:**
 

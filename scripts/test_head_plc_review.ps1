@@ -25,6 +25,13 @@
 #   (7) g1 items 3, 11, 12, 23, 24 and 27: the resolver (the validated endpoint, the documents, ordinal comparisons, the strict text, the reason).
 #   (8) r1 items 10, 23 and 52, g1 items 34 and 35: the ticket table closed out when the sidecar goes, pruned, and a wait_z that ends; the host's Z bounds under the
 #       PLC; the head.plc_ticket rows (one shape, stamped when queued, written before the safe state of a stop).
+#   (9) regression review fixes, group "headplc" (docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: headplc"): rank 1 (one in-flight rule for the five readers of the pending
+#       moves, and the Z-down gate for an op that descends), rank 4 (the prune takes the superseded ACKED valve tickets), rank 5 (armGen -1 and the lease line), rank 6 (a SET_COUNT
+#       cuts off the older moves of the abort span), rank 7 (a LOST valve-ON holds until a status sampled after the loss), rank 13 (the arm-failure sentence), rank 21 (the interpreter
+#       path) and rank 22 (number grammar and raw control characters in the strict text); their mutants follow their checks at the end of section (9). Rank 3 (the arm refusals after ARM
+#       was sent) is tested in test_head_plc_arm.ps1 (E, C4, C6) and test_head_plc_reset.ps1, and what the page shows for its code in test_head_plc_ui_strings.mjs.
+#       Run against the code before the fixes (the tree of commit 460b97e, each rank's block of (9) alone, with the helpers it needs, so that a missing function ends that block only), as
+#       observed: rank 1 14 checks fail, rank 4 1, rank 5 4, rank 6 5, rank 7 8, rank 13 2, rank 21 8, rank 22 14. The mutants of (9) cannot run there (their source text is absent).
 #   (7b) group "tests", report item r1-70 (docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: tests"): two fail-closed address guards. The stop leg's reader
 #       refuses a plc-sim host that is not 127.0.0.1 (and a bad port) and the stop leg then does not start; Test-HeadHostIsMachine reads "no prefix list" and "a host with
 #       no /24" as a machine address, so plc-bench and plc-t13 resolve refused with no list; three mutants (the guard flipped, each null branch flipped).
@@ -425,7 +432,7 @@ function Invoke-ArmOnce {
     $hp = $script:hpsim
     $hl = $script:headLink
     return @{
-        ok = [bool]$r.ok; code = [string]$r.code; why = [string]$r.why; stopped = [bool]$r.stopped
+        ok = [bool]$r.ok; code = [string]$r.code; why = [string]$r.why; stopped = [bool]$r.stopped; armSent = [bool]$r.armSent
         fires = @(Get-HeadPlcSimFires); state = [string]$hp.state; armGen = [long]$hl.armGen; stopGen = [long]$hl.stopGen; resetWin = [bool]$hl.resetWin
         armCount = [long]$hp.armCount; rx = @(Get-HeadPlcSimRx)
     }
@@ -491,7 +498,7 @@ Check ((-not $cRef.ok) -and ($cRef.code -ceq 'head_plc_not_armed') -and ($cRef.f
 $cLeg1 = Get-ArmCase 'leg_before_arm'
 Check ((-not $cLeg1.ok) -and ($cLeg1.code -ceq 'head_plc_stop_leg_down') -and ((Get-RxArmCount $cLeg1) -eq 0) -and ($cLeg1.armCount -eq 0) -and ($cLeg1.fires.Count -eq 0)) ('(4) #3 drops after the preconditions: the sequence is refused just before ARM is sent, ARM is never sent and nothing is armed (' + $cLeg1.code + ')')
 $cLeg2 = Get-ArmCase 'leg_after_armed'
-Check ((-not $cLeg2.ok) -and ($cLeg2.code -ceq 'head_plc_stop_leg_down') -and ($cLeg2.armCount -eq 1) -and ($cLeg2.fires.Count -eq 1) -and ($cLeg2.stopGen -gt $cLeg2.armGen)) ('(4) #3 drops during ARM: once ARMED is seen the sequence is refused and the stop is fired (fires ' + $cLeg2.fires.Count + ', stopGen ' + $cLeg2.stopGen + ', armGen ' + $cLeg2.armGen + ')')
+Check ((-not $cLeg2.ok) -and ($cLeg2.code -ceq 'head_plc_arm_unconfirmed') -and $cLeg2.armSent -and ($cLeg2.armCount -eq 1) -and ($cLeg2.fires.Count -eq 1) -and ($cLeg2.stopGen -gt $cLeg2.armGen)) ('(4) #3 drops during ARM: once ARMED is seen the sequence is refused and the stop is fired (fires ' + $cLeg2.fires.Count + ', stopGen ' + $cLeg2.stopGen + ', armGen ' + $cLeg2.armGen + ')')
 
 $rbs = Get-ArmCase 'rb_sent'
 Check ((-not $rbs.ok) -and ($rbs.code -ceq 'head_plc_config_mismatch') -and ($rbs.fires.Count -eq 1) -and ($rbs.why -match 'The PLC was sent a stop') -and ($rbs.why -notmatch 'NOT leave')) '(4) a watchdog read-back mismatch with a stop that leaves: the text says the PLC was sent a stop'
@@ -784,7 +791,27 @@ function New-PruneWorld([int]$n, [bool]$withOpen = $true) {
         $hl.tickets['11'] = (New-SyntheticTicket 11 'LOST' 'move' 0 $old)
         $hl.tickets['11'].suspectNoted = $false
         $hl.tickets['13'] = (New-SyntheticTicket 13 'DONE' 'move' 5 $old)
-        $hl.tickets['15'] = (New-SyntheticTicket 15 'DONE' 'valve' 0 $old)
+        # Regression review fix (rank 4): the sidecar ends a valve ticket ACKED and never DONE, so the fixture's valve ticket is ACKED (it was DONE, a state the sidecar cannot produce). 15
+        # is old and ACKED with a newer ACKED ticket on its bit (19), so it goes; 19 is the newest ACKED on bit 0 and 21 the only one on bit 1, so both stay. Rank 7: 23 is a LOST valve-ON
+        # that nothing stamped (it holds, so it stays), 24 a LOST valve-ON lost long before the newest status (released, so it goes), 25 a LOST valve-OFF (goes). Rank 6: 26 and 27 are
+        # SET_COUNT tickets on axis 3 (DONE): 27, the newest, stays for Get-HeadPlcAbortSpan, 26 goes.
+        $hl.tickets['15'] = (New-SyntheticTicket 15 'ACKED' 'valve' 0 $old)
+        $hl.tickets['15'].mask = [long]1; $hl.tickets['15'].value = [long]1
+        $hl.tickets['19'] = (New-SyntheticTicket 19 'ACKED' 'valve' 0 $old)
+        $hl.tickets['19'].mask = [long]1; $hl.tickets['19'].value = [long]0
+        $hl.tickets['21'] = (New-SyntheticTicket 21 'ACKED' 'valve' 0 $old)
+        $hl.tickets['21'].mask = [long]2; $hl.tickets['21'].value = [long]2
+        $hl.tickets['23'] = (New-SyntheticTicket 23 'LOST' 'valve' 0 $old)
+        $hl.tickets['23'].mask = [long]4; $hl.tickets['23'].value = [long]4
+        $hl.tickets['24'] = (New-SyntheticTicket 24 'LOST' 'valve' 0 $old)
+        $hl.tickets['24'].mask = [long]8; $hl.tickets['24'].value = [long]8; $hl.tickets['24'].lostAt = [double]($old + 1.0)
+        $hl.tickets['25'] = (New-SyntheticTicket 25 'LOST' 'valve' 0 $old)
+        $hl.tickets['25'].mask = [long]16; $hl.tickets['25'].value = [long]0; $hl.tickets['25'].lostAt = [double]($old + 1.0)
+        $hl.tickets['26'] = (New-SyntheticTicket 26 'DONE' 'cmd' 0 $old)
+        $hl.tickets['26'].op = 'SET_COUNT'; $hl.tickets['26'].axes = @(3)
+        $hl.tickets['27'] = (New-SyntheticTicket 27 'DONE' 'cmd' 0 $old)
+        $hl.tickets['27'].op = 'SET_COUNT'; $hl.tickets['27'].axes = @(3)
+        $hl.st = @{ fields = @{ state = 'ARMED'; valve_state = '0' }; ageMs = [double]0; recvMs = $now }
         $hl.tickets['17'] = (New-SyntheticTicket 17 'DONE' 'cmd' 0 $old)
         $hl.tickets[[string]$mid] = (New-SyntheticTicket ([long]$mid) 'DONE' 'move' 1 ($now - 1000.0))
         $hl.tickets[[string]($mid + 1)] = (New-SyntheticTicket ([long]($mid + 1)) 'DONE' 'move' 1 -1.0)
@@ -808,8 +835,11 @@ Check ((& $hasP 7) -and (& $hasP 50) -and (& $hasP 11)) '(8) r1-23: an open tick
 Check ((& $hasP 13) -and (& $hasP $pf.pw.mid)) '(8) r1-23: the Z ticket that wait_z names, and a ticket younger than the window, are kept'
 Check (& $hasP ($pf.pw.mid + 1)) '(8) r1-23: a ticket with no birth time is kept'
 Check ((& $hasP 100) -and (& $hasP 5000) -and (& $hasP 4801) -and (-not (& $hasP 4800))) '(8) r1-23: the newest move ticket of an axis, and the newest 200 ids, are kept; older ones are not'
-Check ((-not (& $hasP 1)) -and (-not (& $hasP 2)) -and (-not (& $hasP 15)) -and (-not (& $hasP 17)) -and (-not (& $hasP 3000))) '(8) r1-23: old ended tickets (including a valve and a command ticket) are removed'
-Check (($pf.before.s15 -ceq 'DONE') -and ($pf.after.s15 -ceq 'REFUSED') -and (Test-HeadPlcTicketReached 15 'DONE')) '(8) r1-23: a pruned id resolves as an unknown one does: REFUSED, and a wait on it ends'
+Check ((-not (& $hasP 1)) -and (-not (& $hasP 2)) -and (-not (& $hasP 15)) -and (-not (& $hasP 17)) -and (-not (& $hasP 3000))) '(8) r1-23: old ended tickets (including a superseded ACKED valve ticket, which is how a valve ticket ends, and a command ticket) are removed'
+Check ((-not (& $hasP 15)) -and (& $hasP 19) -and (& $hasP 21)) '(9) rank 4: an old ACKED valve ticket with a newer ACKED ticket on the same bit is pruned (15); the newest ACKED ticket on a bit stays (19, and 21 on its own bit)'
+Check ((& $hasP 23) -and (-not (& $hasP 24)) -and (-not (& $hasP 25))) '(9) rank 7: a LOST valve-ON that the belief still reads stays (23, no loss time), one lost before the newest status goes (24), and a LOST valve-OFF goes (25)'
+Check ((& $hasP 27) -and (-not (& $hasP 26))) '(9) rank 6: the newest SET_COUNT ticket of an axis stays (27), an older one goes (26)'
+Check (($pf.before.s15 -ceq 'ACKED') -and ($pf.after.s15 -ceq 'REFUSED') -and (Test-HeadPlcTicketReached 15 'DONE')) '(8) r1-23: a pruned id (15, an ACKED valve ticket under a newer one: regression review rank 4) resolves as an unknown one does: REFUSED, and a wait on it ends'
 Check (($null -eq $pf.before.span6) -and ($null -eq $pf.after.span6)) '(8) r1-23: the abort span of an axis is the same after the prune (the newer DONE move still hides the older ACKED span)'
 $script:headPlcZTicket = @{ '6' = [long]13 }
 Check ((Get-NozzleZWaitState 6).state -ceq 'done') '(8) r1-23: the run wait for the nozzle whose ticket was kept still reads it (done)'
@@ -928,6 +958,443 @@ $so2 = Invoke-StopOrderCase
 Check (($so2.iTk -ge 0) -and ($so2.iSs -ge 0) -and ($so2.iTk -lt $so2.iSs)) ('(8) g1-34: the stop writes the queued head.plc_ticket row before its safe_state row (positions ' + $so2.iTk + ' and ' + $so2.iSs + ')')
 Check ($so2.left -eq 0) '(8) g1-34: ... and the tick finds nothing left to write for it'
 $script:headPlcZTicket = @{}
+
+# ============ (9) regression review fixes, group headplc (docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: headplc") ============
+'(9) the in-flight rule for every reader of the pending moves; the prune; armGen; the abort span; the valve belief; the arm-failure texts; the resolver'
+
+# ---- rank 1 (headplc-flow-01, HIGH): a move that a stop aborted stays ACKED for good; only the status says it is no longer in flight.
+# Pure level first: one aborted ACKED ticket on axis 0 (host 4000, count -4000, SEQ 5), and three statuses: the axis idle with DONE_SEQ at its SEQ, the axis BUSY, and none.
+$r1Ab = @{ '7' = @{ id = [long]7; kind = 'move'; op = 'MOVE_ABS'; state = 'ACKED'; axes = @(0); targets = @([long]-4000); hostTarget = [long]4000; seq = [long]5 } }
+$r1Idle = @{ cv = '1'; z = '0:0:0:0:0:0:0:0'; busy = '0'; done_seq = '5'; done = '0'; aborted = '1' }
+$r1Busy = @{ cv = '1'; z = '0:0:0:0:0:0:0:0'; busy = '1'; done_seq = '4'; done = '0'; aborted = '0' }
+$r1Short = @{ cv = '1'; z = '0:0:0:0:0:0:0:0'; busy = '0'; done_seq = '4'; done = '0'; aborted = '0' }
+$r1BusyOnly = @{ cv = '1'; z = '0:0:0:0:0:0:0:0'; busy = '1'; done_seq = '5'; done = '0'; aborted = '0' }
+$r1NoSeq = @{ '9' = @{ id = [long]9; kind = 'move'; op = 'MOVE_ABS'; state = 'ACKED'; axes = @(0); targets = @([long]-900); hostTarget = [long]900; seq = [long]-1 } }
+Check ($null -eq (Get-HeadPlcPendingZHostTarget $r1Ab 0 $r1Idle)) '(9) rank 1: the base of the next move is not the target of an aborted ACKED move once the status shows the axis idle (DONE_SEQ at its SEQ)'
+Check ((Get-HeadPlcPendingZHostTarget $r1Ab 0 $r1Busy) -eq 4000) '(9) rank 1 guard: ... but a move whose axis is BUSY still sets the base (4000)'
+Check ((Get-HeadPlcPendingZHostTarget $r1Ab 0 $r1Short) -eq 4000) '(9) rank 1 guard: ... and so does one whose DONE_SEQ is short of its SEQ'
+Check ((Get-HeadPlcPendingZHostTarget $r1Ab 0 $r1BusyOnly) -eq 4000) '(9) rank 1 guard: ... and so does one whose axis is BUSY with DONE_SEQ at its SEQ'
+Check ((Get-HeadPlcPendingZHostTarget $r1Ab 0) -eq 4000) '(9) rank 1 guard: with no status every ACKED move counts, as before (fail closed)'
+Check ((Get-HeadPlcPendingZHostTarget $r1NoSeq 0 $r1Idle) -eq 900) '(9) rank 1 guard: an ACKED move with no SEQ is in flight whatever the status says (fail closed)'
+Check ((Get-HeadPlcPendingZHostTarget @{ '8' = @{ id = [long]8; kind = 'move'; op = 'MOVE_ABS'; state = 'QUEUED'; axes = @(0); targets = @([long]-900); hostTarget = [long]900; seq = [long]-1 } } 0 $r1Idle) -eq 900) '(9) rank 1 guard: a QUEUED move sets the base whatever the status says'
+Check ((Get-HeadPlcBelievedZCount $r1Ab 1 $true 0 $r1Idle) -eq 0) '(9) rank 1: the believed count of a nozzle is the count the PLC reads (0) once the aborted move is not in flight'
+Check ((Get-HeadPlcBelievedZCount $r1Ab 1 $true 0 $r1Busy) -eq -4000) '(9) rank 1 guard: ... and the deeper target (-4000) while the move is in flight'
+Check ((Get-HeadPlcBelievedZCount $r1Ab 1 $true 0) -eq -4000) '(9) rank 1 guard: ... and without a status (as before)'
+Check ($null -eq (Get-HeadPlcBelievedZCount $r1Ab 1 $false 0 $r1Idle)) '(9) rank 1 guard: an invalid count is unknown whatever the status says'
+Check (-not (Test-HeadPlcNozzleBelievedDown 1 $r1Idle $r1Ab 100.0 100 100 $false)) '(9) rank 1: Test-HeadPlcNozzleBelievedDown reads a valid count of 0 as up when the aborted move is not in flight'
+Check (Test-HeadPlcNozzleBelievedDown 1 $r1Busy $r1Ab 100.0 100 100 $false) '(9) rank 1 guard: ... and as down while the move is in flight'
+$r1Sync = @(Get-HeadPlcZSyncPlan $r1Ab $r1Idle 100 100)
+Check ([bool]$r1Sync[0].set -and ([long]$r1Sync[0].steps -eq 0)) '(9) rank 1: the Z readback copies the PLC count into the vendor record once the aborted move is not in flight'
+Check (-not [bool](Get-HeadPlcZSyncPlan $r1Ab $r1Busy 100 100)[0].set) '(9) rank 1 guard: ... and not while it is'
+$r1Hl = @{ st = @{ fields = $r1Idle; ageMs = 0.0; recvMs = [double](Get-MonoMs) }; tickets = $r1Ab }
+$r1Sp = @(Get-HeadPlcOpSpans 'MOVE_ABS' @{ axes = @(0); targets = @(-100) } $r1Hl)
+Check (($r1Sp.Count -eq 1) -and ($r1Sp[0].from -eq 0) -and ($r1Sp[0].to -eq -100)) '(9) rank 1: a move submitted after the aborted one records its span from the count the PLC reads'
+$r1HlB = @{ st = @{ fields = $r1Busy; ageMs = 0.0; recvMs = [double](Get-MonoMs) }; tickets = $r1Ab }
+$r1SpB = @(Get-HeadPlcOpSpans 'MOVE_ABS' @{ axes = @(0); targets = @(-100) } $r1HlB)
+Check (($r1SpB.Count -eq 1) -and ($null -eq $r1SpB[0].from)) '(9) rank 1 guard: ... and records no start while the older move is in flight'
+$r1Mv = New-HeadPlcZMoveOp 1 3000 0 100 100 $r1Idle $r1Ab 1000 20000 2.0 42
+Check ($r1Mv.ok -and ([long]$r1Mv.targets[0] -eq -3000) -and ([long]$r1Mv.hostTarget -eq 3000)) ('(9) rank 1: New-HeadPlcZMoveOp builds a 30 mm Z down from the top after an aborted 40 mm descent (target -3000; code ' + [string]$r1Mv.code + ')')
+$r1Mv2 = New-HeadPlcZMoveOp 1 -3000 0 100 100 $r1Idle $r1Ab 1000 20000 2.0 42
+Check ((-not $r1Mv2.ok) -and ($r1Mv2.code -ceq 'z_travel_limit')) ('(9) rank 1: ... and refuses a 30 mm Z up from the top as above Z home, and does not build a MOVE_ABS that descends (' + [string]$r1Mv2.code + ')')
+$r1Mv3 = New-HeadPlcZMoveOp 1 100 0 100 100 $r1Idle $r1Ab 1000 20000 2.0 42
+Check ($r1Mv3.ok -and ([long]$r1Mv3.targets[0] -eq -100)) ('(9) rank 1: ... and a 1 mm Z down builds the target -100, not -4100 (' + [string]$r1Mv3.targets[0] + ')')
+
+# The route, on the report's scenario with the REAL functions: nozzle 2 is sent 40 mm down (host 4000), a stop aborts it, Reset arms again and the operator's tick declares the top.
+function New-AbortedZWorld {
+    New-InitWorld @{ abortHoldMs = 100.0 }
+    $script:stopSync.halt = $false
+    $script:feederSync.halt = $false
+    Invoke-SimTicks 6
+    Update-HeadPlcLink
+    $script:machineState.z_heights['z_2'] = [long]0
+    $script:z9GateAnswer = $null
+    & {
+        function Get-NozzleZDownTokenRefusal([int]$noz) { return $null }
+        $script:z9Res0 = [string](Move-NozzleZPlc 2 4000)
+    }
+    if ([string]$script:z9Res0 -ne '') { throw ('the 40 mm descent to be aborted was refused: ' + [string]$script:z9Res0) }
+    Invoke-SimTicks 8
+    [void](Invoke-HeadPlcStopFire 'test_abort')
+    Invoke-SimTicks 6
+    $a = Invoke-HeadPlcArm @{ source = 'reset' }
+    if (-not [bool]$a.ok) { throw ('the re-arm of the aborted Z world failed: ' + [string]$a.code + ' ' + [string]$a.why) }
+    $script:machineState.armed = $true
+    Invoke-SimTicks 12
+    Update-HeadPlcLink
+    $c = Invoke-InitOnce '2'
+    if (-not [bool]$c.ok) { throw ('the declaration of the top failed: undeclared ' + (@($c.undeclared) -join ',') + ' ' + ($c.reasons | ConvertTo-Json -Compress)) }
+    Invoke-SimTicks 6
+    $script:stopSync.halt = $false
+    $script:feederSync.halt = $false
+}
+# One Z request on nozzle 2 through the real route; the Z-down gate is a stand-in that counts its calls and answers $script:z9GateAnswer.
+function Invoke-Z9([int]$steps) {
+    $script:z9GateCalls = 0
+    $n0 = @($script:headLink.tickets.Keys).Count
+    & {
+        function Get-NozzleZDownTokenRefusal([int]$noz) { $script:z9GateCalls = $script:z9GateCalls + 1; return $script:z9GateAnswer }
+        $script:z9Res = [string](Move-NozzleZPlc 2 $steps)
+    }
+    $newest = $null
+    $maxId = [long]0
+    foreach ($k in @($script:headLink.tickets.Keys)) { if ([long]$k -gt $maxId) { $maxId = [long]$k; $newest = $script:headLink.tickets[$k] } }
+    return @{ res = [string]$script:z9Res; code = [string]$script:headPlcLastCode; gate = [int]$script:z9GateCalls; tickets = (@($script:headLink.tickets.Keys).Count - $n0); newest = $newest; z = [long]$script:machineState.z_heights['z_2'] }
+}
+New-AbortedZWorld
+$r1Hl2 = $script:headLink
+$r1F = Get-HeadPlcFreshFields
+$r1Aborted = $null
+foreach ($k in @($r1Hl2.tickets.Keys)) { $t = $r1Hl2.tickets[$k]; if (([string]$t.kind -ceq 'move') -and ([string]$t.state -ceq 'ACKED') -and (@($t.axes) -contains 1)) { $r1Aborted = $t } }
+Check (($null -ne $r1Aborted) -and ([long]$r1Aborted.hostTarget -eq 4000) -and ($null -ne $r1F) -and (-not (Test-HeadPlcAxisPending $r1Hl2.tickets 1 $r1F)) -and (Test-HeadPlcAxisPending $r1Hl2.tickets 1)) '(9) rank 1 premise: the aborted 40 mm descent is an ACKED ticket (host 4000), the status shows its axis idle, and the declared count is 0'
+Check (($null -ne $r1F) -and ([long](Get-HeadPlcZCounts $r1F)[1] -eq 0) -and [bool](Test-HeadPlcCountValid $r1F 1 $true) -and ([long]$script:machineState.z_heights['z_2'] -eq 0)) '(9) rank 1 premise: ... the PLC count of nozzle 2 is 0 and valid, and the vendor record says 0'
+$z9Up = Invoke-Z9 -3000
+Check (($z9Up.code -ceq 'z_travel_limit') -and ($z9Up.res -like '*above Z home*') -and ($z9Up.tickets -eq 0) -and ($z9Up.z -eq 0)) ('(9) rank 1 (b): a 30 mm Z up from the top is refused above Z home; nothing is submitted, no ticket, the height stays (' + $z9Up.code + ', tickets ' + $z9Up.tickets + ', z ' + $z9Up.z + ')')
+$z9One = Invoke-Z9 100
+Check (($z9One.res -ceq '') -and ($z9One.tickets -eq 1) -and ($z9One.gate -eq 1) -and ([long]$z9One.newest.targets[0] -eq -100) -and ($z9One.z -eq 100)) ('(9) rank 1 (c): a 1 mm Z down is submitted with the target -100 (not -4100), through the gate (res "' + $z9One.res + '", target ' + $(if ($null -ne $z9One.newest) { [string]$z9One.newest.targets[0] } else { 'none' }) + ', gate calls ' + $z9One.gate + ')')
+New-AbortedZWorld
+$z9Dn = Invoke-Z9 3000
+Check (($z9Dn.res -ceq '') -and ($z9Dn.code -ceq '') -and ($z9Dn.tickets -eq 1) -and ($z9Dn.gate -eq 1) -and ([long]$z9Dn.newest.targets[0] -eq -3000) -and ($z9Dn.z -eq 3000)) ('(9) rank 1 (a): a 30 mm Z down after the declaration is submitted with the target -3000 and not refused z_travel_limit (res "' + $z9Dn.res + '", code ' + $z9Dn.code + ')')
+
+# The gate of the Z-down: a request that is up by sign but builds an op that descends meets it too (the vendor record says 4000, the PLC counts 0).
+function New-StaleRecordWorld([long]$recordSteps, [long]$plcCount) {
+    New-InitWorld @{}
+    $script:stopSync.halt = $false
+    $script:feederSync.halt = $false
+    Set-HeadPlcSimCount 1 $plcCount
+    Invoke-SimTicks 6
+    Update-HeadPlcLink
+    $script:machineState.z_heights['z_2'] = [long]$recordSteps
+    $script:z9GateAnswer = $null
+}
+New-StaleRecordWorld 4000 0
+$script:z9GateAnswer = New-ActuatorRefusal 'Z down refused (nozzle 2): the gantry axes 0 and 1 are not idle. Nothing was sent.' 'z_down_gantry_moving'
+$d1 = Invoke-Z9 -3000
+Check (($d1.gate -eq 1) -and ($d1.code -ceq 'z_down_gantry_moving') -and ($d1.res -like 'Z down refused*') -and ($d1.tickets -eq 0) -and ($d1.z -eq 4000)) ('(9) rank 1: an up request that builds a MOVE_ABS below the believed count is refused by the Z-down gate; nothing is submitted or recorded (gate calls ' + $d1.gate + ', code ' + $d1.code + ', tickets ' + $d1.tickets + ')')
+New-StaleRecordWorld 4000 0
+$d2 = Invoke-Z9 -3000
+Check (($d2.gate -eq 1) -and ($d2.res -ceq '') -and ($d2.tickets -eq 1) -and ([long]$d2.newest.targets[0] -eq -1000)) ('(9) rank 1: ... and when the gate lets it through it is submitted, as before (gate calls ' + $d2.gate + ', res "' + $d2.res + '")')
+New-StaleRecordWorld 4000 -4000
+$script:z9GateAnswer = New-ActuatorRefusal 'Z down refused (nozzle 2): test. Nothing was sent.' 'z_down_gantry_moving'
+$d3 = Invoke-Z9 -3000
+Check (($d3.gate -eq 0) -and ($d3.res -ceq '') -and ($d3.tickets -eq 1) -and ([long]$d3.newest.targets[0] -eq -1000)) ('(9) rank 1 guard: an ordinary Z up (the PLC at -4000, the record 4000) does not meet the Z-down gate (gate calls ' + $d3.gate + ', res "' + $d3.res + '")')
+# The host-depth reading: a descent in flight sets the base, and the vendor record is lower than the base.
+New-StaleRecordWorld 0 0
+$script:z9GateAnswer = $null
+$e1 = Invoke-Z9 4000
+Check (($e1.res -ceq '') -and ($e1.gate -eq 1)) '(9) rank 1 premise: a 40 mm descent is submitted and is in flight'
+$script:machineState.z_heights['z_2'] = [long]1000
+$script:z9GateAnswer = New-ActuatorRefusal 'Z down refused (nozzle 2): test. Nothing was sent.' 'z_down_gantry_moving'
+$e2 = Invoke-Z9 -500
+Check (($e2.gate -eq 1) -and ($e2.code -ceq 'z_down_gantry_moving') -and ($e2.tickets -eq 0)) ('(9) rank 1: an up request whose host target (3500, from the descent in flight) is deeper than the vendor record (1000) meets the gate too (gate calls ' + $e2.gate + ', code ' + $e2.code + ')')
+$script:z9GateAnswer = $null
+
+# Mutants of rank 1: each puts one reader or the route back to the old reading, in a child scope.
+Test-MutantW 'pending-host-target-counts-every-acked' 'Get-HeadPlcPendingZHostTarget' '        if (-not (Test-HeadPlcTicketInFlight $t $fields $axis)) { continue }' '        $null = 0' @(
+    @{ name = 'an-aborted-move-sets-no-base'; run = { $null -eq (Get-HeadPlcPendingZHostTarget $r1Ab 0 $r1Idle) } },
+    @{ name = 'the-z-down-after-the-declaration-is-built'; run = { $m = New-HeadPlcZMoveOp 1 3000 0 100 100 $r1Idle $r1Ab 1000 20000 2.0 42; $m.ok -and ([long]$m.targets[0] -eq -3000) } }
+)
+Test-MutantW 'believed-count-counts-every-acked' 'Get-HeadPlcBelievedZCount' '            if ((@($t.axes) -contains $axis) -and (-not (Test-HeadPlcTicketInFlight $t $fields $axis))) { continue }' '            $null = 0' @(
+    @{ name = 'the-count-the-plc-reads-decides'; run = { (Get-HeadPlcBelievedZCount $r1Ab 1 $true 0 $r1Idle) -eq 0 } },
+    @{ name = 'the-nozzle-is-believed-up'; run = { -not (Test-HeadPlcNozzleBelievedDown 1 $r1Idle $r1Ab 100.0 100 100 $false) } }
+)
+Test-MutantW 'zmove-op-reads-no-status-for-the-base' 'New-HeadPlcZMoveOp' '$base = Get-HeadPlcPendingZHostTarget $tickets $axis $fields' '$base = Get-HeadPlcPendingZHostTarget $tickets $axis' @(
+    @{ name = 'a-30-mm-z-down-is-built'; run = { $m = New-HeadPlcZMoveOp 1 3000 0 100 100 $r1Idle $r1Ab 1000 20000 2.0 42; $m.ok -and ([long]$m.targets[0] -eq -3000) } },
+    @{ name = 'a-30-mm-z-up-is-refused'; run = { $m = New-HeadPlcZMoveOp 1 -3000 0 100 100 $r1Idle $r1Ab 1000 20000 2.0 42; (-not $m.ok) -and ($m.code -ceq 'z_travel_limit') } }
+)
+Test-MutantW 'zmove-op-reads-no-status-for-the-belief' 'New-HeadPlcZMoveOp' '$believed = Get-HeadPlcBelievedZCount $tickets $noz $true ([long]$counts[$axis]) $fields' '$believed = Get-HeadPlcBelievedZCount $tickets $noz $true ([long]$counts[$axis])' @(
+    @{ name = 'the-delta-is-from-the-count-the-plc-reads'; run = { $m = New-HeadPlcZMoveOp 1 3000 0 100 100 $r1Idle $r1Ab 1000 20000 2.0 42; $m.ok -and ([long]$m.deltas[0] -eq -3000) } }
+)
+Test-MutantW 'belief-reads-no-status-for-the-tickets' 'Test-HeadPlcNozzleBelievedDown' '$believed = Get-HeadPlcBelievedZCount $tickets $nozzle $countValid $read $fields' '$believed = Get-HeadPlcBelievedZCount $tickets $nozzle $countValid $read' @(
+    @{ name = 'an-aborted-move-does-not-hold-the-belief-down'; run = { -not (Test-HeadPlcNozzleBelievedDown 1 $r1Idle $r1Ab 100.0 100 100 $false) } }
+)
+Test-MutantW 'zsync-counts-every-acked' 'Get-HeadPlcZSyncPlan' '(-not (Test-HeadPlcAxisPending $tickets $axis $fields))' '(-not (Test-HeadPlcAxisPending $tickets $axis))' @(
+    @{ name = 'the-readback-is-copied-once-the-move-is-over'; run = { [bool](Get-HeadPlcZSyncPlan $r1Ab $r1Idle 100 100)[0].set } }
+)
+Test-MutantW 'op-spans-count-every-acked' 'Get-HeadPlcOpSpans' '(-not (Test-HeadPlcAxisPending $hl.tickets $a $hl.st.fields))' '(-not (Test-HeadPlcAxisPending $hl.tickets $a))' @(
+    @{ name = 'the-span-starts-from-the-count-the-plc-reads'; run = { $hlp = @{ st = @{ fields = $r1Idle; ageMs = 0.0; recvMs = [double](Get-MonoMs) }; tickets = $r1Ab }; $sp = @(Get-HeadPlcOpSpans 'MOVE_ABS' @{ axes = @(0); targets = @(-100) } $hlp); ($sp.Count -eq 1) -and ($sp[0].from -eq 0) } }
+)
+Test-MutantW 'in-flight-ignores-a-busy-axis' 'Test-HeadPlcTicketInFlight' '    if ((($busy -shr $axis) -band 1) -eq 1) { return $true }' '    $null = 0' @(
+    @{ name = 'a-busy-axis-is-in-flight'; run = { (Get-HeadPlcPendingZHostTarget $r1Ab 0 $r1BusyOnly) -eq 4000 } }
+)
+Test-MutantW 'in-flight-ignores-done-seq' 'Test-HeadPlcTicketInFlight' '    if (-not (Test-HeadPlcSeqReached ([long]$t.seq) $doneSeq)) { return $true }' '    $null = 0' @(
+    @{ name = 'a-short-done-seq-is-in-flight'; run = { (Get-HeadPlcPendingZHostTarget $r1Ab 0 $r1Short) -eq 4000 } }
+)
+Test-MutantW 'in-flight-passes-a-move-with-no-seq' 'Test-HeadPlcTicketInFlight' '    if (($busy -lt 0) -or ($doneSeq -lt 0) -or ([long]$t.seq -lt 0)) { return $true }' '    $null = 0' @(
+    @{ name = 'a-move-with-no-seq-is-in-flight'; run = { (Get-HeadPlcPendingZHostTarget $r1NoSeq 0 $r1Idle) -eq 900 } }
+)
+Test-MutantW 'in-flight-ends-a-queued-move' 'Test-HeadPlcTicketInFlight' "    if (@('SUBMITTED', 'QUEUED', 'WRITING') -ccontains `$st) { return `$true }" '    $null = 0' @(
+    @{ name = 'a-queued-move-is-in-flight'; run = { (Get-HeadPlcPendingZHostTarget @{ '8' = @{ id = [long]8; kind = 'move'; op = 'MOVE_ABS'; state = 'QUEUED'; axes = @(0); targets = @([long]-900); hostTarget = [long]900; seq = [long]-1 } } 0 $r1Idle) -eq 900 } }
+)
+Test-MutantW 'z-route-has-no-gate-for-a-built-descent' 'Move-NozzleZPlc' '                if ($opDescends) {' '                if ($false) {' @(
+    @{ name = 'an-up-request-that-descends-meets-the-gate'; run = { New-StaleRecordWorld 4000 0; $script:z9GateAnswer = New-ActuatorRefusal 'Z down refused (nozzle 2): test. Nothing was sent.' 'z_down_gantry_moving'; $q = Invoke-Z9 -3000; ($q.gate -eq 1) -and ($q.code -ceq 'z_down_gantry_moving') -and ($q.tickets -eq 0) } }
+)
+Test-MutantW 'z-route-ignores-the-count-in-the-descent-test' 'Move-NozzleZPlc' '                    if ([long]@($op.deltas)[0] -lt 0) { $opDescends = $true }' '                    $null = 0' @(
+    @{ name = 'a-target-below-the-believed-count-is-a-descent'; run = { New-StaleRecordWorld 4000 0; $script:z9GateAnswer = New-ActuatorRefusal 'Z down refused (nozzle 2): test. Nothing was sent.' 'z_down_gantry_moving'; $q = Invoke-Z9 -3000; ($q.gate -eq 1) -and ($q.tickets -eq 0) } }
+)
+Test-MutantW 'z-route-ignores-the-host-depth-in-the-descent-test' 'Move-NozzleZPlc' '                    if (($null -ne $op.hostTarget) -and ([long]$op.hostTarget -gt $curHost)) { $opDescends = $true }' '                    $null = 0' @(
+    @{ name = 'a-host-target-deeper-than-the-record-is-a-descent'; run = { New-StaleRecordWorld 0 0; $script:z9GateAnswer = $null; [void](Invoke-Z9 4000); $script:machineState.z_heights['z_2'] = [long]1000; $script:z9GateAnswer = New-ActuatorRefusal 'Z down refused (nozzle 2): test. Nothing was sent.' 'z_down_gantry_moving'; $q = Invoke-Z9 -500; $script:z9GateAnswer = $null; ($q.gate -eq 1) -and ($q.tickets -eq 0) } }
+)
+$script:z9GateAnswer = $null
+
+# ---- rank 4 (headplc-flow-02): the prune also takes the ACKED valve tickets that a newer one supersedes, and the belief it leaves is the belief it found.
+# The fixture checks are in section (8) (ids 15, 19 and 21 of New-PruneWorld). Here: the valve belief of each nozzle is the same before and after a prune.
+function Get-ValvePruneFacts {
+    $pw = New-PruneWorld 700 $false
+    $hl = $script:headLink
+    $old = $pw.now - 300000.0
+    $m1 = [long](Get-HeadPlcValveMask 1)
+    $m2 = [long](Get-HeadPlcValveMask 2)
+    $m3 = [long](Get-HeadPlcValveMask 3)
+    $defs = @(
+        @{ id = 3; st = 'ACKED'; m = $m1; v = $m1 }, @{ id = 4; st = 'ACKED'; m = $m2; v = $m2 }, @{ id = 5; st = 'ACKED'; m = $m1; v = [long]0 },
+        @{ id = 6; st = 'ACKED'; m = $m2; v = $m2 }, @{ id = 8; st = 'ACKED'; m = $m3; v = $m3 }
+    )
+    foreach ($d in $defs) {
+        $t = New-SyntheticTicket ([long]$d.id) ([string]$d.st) 'valve' 0 $old
+        $t.mask = [long]$d.m; $t.value = [long]$d.v
+        $hl.tickets[[string]$d.id] = $t
+    }
+    $fieldSets = @(@{ valve_state = '0'; ack_seq = '29999' }, @{ valve_state = '0'; ack_seq = '30000' }, @{ valve_state = '2'; ack_seq = '30000' }, @{ valve_state = '1'; ack_seq = '30000' })
+    $read = {
+        $o = @()
+        foreach ($f in $fieldSets) { foreach ($n in 1, 2, 3) { $o += [string][bool](Get-HeadPlcBelievedValveOn $hl.tickets $n $f) } }
+        return ($o -join ',')
+    }
+    $before = & $read
+    $removed = Remove-HeadPlcOldTickets $hl $pw.now @()
+    $after = & $read
+    return @{ before = $before; after = $after; removed = $removed; has = { param($i) $script:headLink.tickets.ContainsKey([string]$i) } }
+}
+$vpf = Get-ValvePruneFacts
+$hasV = $vpf.has
+Check ($vpf.before -ceq $vpf.after) ('(9) rank 4: the valve belief of nozzles 1 to 3, for four statuses, is the same before and after the prune (' + $vpf.before + ')')
+Check ((-not (& $hasV 3)) -and (-not (& $hasV 4)) -and (& $hasV 5) -and (& $hasV 6) -and (& $hasV 8)) '(9) rank 4: ... and what went is exactly the ACKED valve tickets with a newer ACKED ticket on every bit of their mask (3 under 5, 4 under 6); 5, 6 and 8 are the newest on their bits and stay'
+
+# ---- rank 5 (headplc-stop-01): a process that has neither armed nor stopped does not keep a PLC that reads ARMED beating.
+function Get-BeatCase([long]$armGen) {
+    New-World @{ armGen = $armGen }
+    Invoke-SimTicks 60
+    $lease = ''
+    foreach ($l in @(Get-HeadPlcSimRx)) { if ([string]$l -match '^LEASE ') { $lease = [string]$l } }
+    return @{ state = [string]$script:hpsim.state; lease = $lease; armed = [bool]$script:machineState.armed; armGen = [long]$script:headLink.armGen; stopGen = [long]$script:headLink.stopGen }
+}
+Check ([long](New-HeadLinkState).armGen -eq -1) '(9) rank 5: a fresh link state has armGen -1 (no ARM of this process completed)'
+$bn = Get-BeatCase -1
+Check (($bn.armGen -eq -1) -and ($bn.lease -match ' stopgen=0 armgen=1 ') -and ($bn.state -ceq 'WDOG_TRIPPED') -and (-not $bn.armed)) ('(9) rank 5: a PLC that reads ARMED with a process that never armed it (armGen -1, the machine not armed): the lease carries stopgen=0 armgen=1, the beat is withheld and the PLC''s watchdog trips within 3 s (' + $bn.state + ', ' + $bn.lease + ')')
+$bc = Get-BeatCase 0
+Check (($bc.lease -match ' stopgen=0 armgen=0 ') -and ($bc.state -ceq 'ARMED')) ('(9) rank 5 control: the same world with the arm generation equal to the stop generation (what a completed ARM leaves) keeps beating (' + $bc.state + ', ' + $bc.lease + ')')
+$leaseOk = $true
+foreach ($sg in @([long]0, [long]1, [long]7, [long]1099511627776)) {
+    $ln = Get-HeadLinkLeaseLine 1 1 $false $sg ([long]-1) 255 $false
+    $mm = [regex]::Match($ln, ' stopgen=(\d+) armgen=(\d+) ')
+    if ((-not $mm.Success) -or ($mm.Groups[1].Value -ceq $mm.Groups[2].Value) -or ($ln -match '=-')) { $leaseOk = $false }
+}
+Check $leaseOk '(9) rank 5: with armGen -1 the lease line carries digits only (the sidecar refuses a sign) and the two generations differ at every stop generation'
+$stopFresh = $null
+New-World @{ armGen = -1 }
+[void](Send-HeadLinkStopped)
+$stopFresh = Get-HeadLinkLeaseLine 1 1 $false ([long]$script:headLink.stopGen) ([long]$script:headLink.armGen) 255 $false
+Check ($stopFresh -match ' stopgen=1 armgen=2 ') ('(9) rank 5: a stop in a process that never armed moves the stop generation and the arm generation still differs (' + $stopFresh + ')')
+
+# ---- rank 6 (headplc-stop-02): a move older than the newest accepted SET_COUNT on the axis is ignored by the abort span.
+function New-SetCountTicket([long]$id, [string]$state, [int]$axis) {
+    return @{ id = $id; kind = 'cmd'; op = 'SET_COUNT'; state = $state; axes = @($axis) }
+}
+$scT = @{}
+$scT['1'] = New-MoveTicket 1 'ACKED' 3 -1000 -3000
+$spBase = Get-HeadPlcAbortSpan $scT 3
+Check (($null -ne $spBase) -and ($spBase.from -eq -1000) -and ($spBase.to -eq -3000)) '(9) rank 6 premise: an aborted ACKED move on axis 3 gives its span'
+foreach ($stc in @('ACKED', 'DONE', 'WRITING', 'LOST')) {
+    $scT['2'] = New-SetCountTicket 2 $stc 3
+    Check ($null -eq (Get-HeadPlcAbortSpan $scT 3)) ('(9) rank 6: a SET_COUNT (' + $stc + ') newer than the aborted move hides its span: the nozzle lands in no_span')
+}
+foreach ($stc in @('SUBMITTED', 'QUEUED', 'REFUSED', 'DROPPED', 'EXPIRED')) {
+    $scT['2'] = New-SetCountTicket 2 $stc 3
+    $spx = Get-HeadPlcAbortSpan $scT 3
+    Check (($null -ne $spx) -and ($spx.from -eq -1000)) ('(9) rank 6 guard: a SET_COUNT (' + $stc + ') that did not reach the PLC does not hide the span')
+}
+$scT['2'] = New-SetCountTicket 2 'DONE' 4
+Check ($null -ne (Get-HeadPlcAbortSpan $scT 3)) '(9) rank 6 guard: a SET_COUNT on another axis does not hide the span'
+$scT['2'] = New-SetCountTicket 0 'DONE' 3
+$scT['2'].id = [long]0
+Check ($null -ne (Get-HeadPlcAbortSpan $scT 3)) '(9) rank 6 guard: a SET_COUNT older than the move does not hide it'
+$scT['2'] = New-SetCountTicket 2 'DONE' 3
+$scT['3'] = New-MoveTicket 3 'ACKED' 3 -200 -500
+$spy = Get-HeadPlcAbortSpan $scT 3
+Check (($null -ne $spy) -and ($spy.from -eq -200) -and ($spy.to -eq -500)) '(9) rank 6: a move submitted after the SET_COUNT decides, as before (the newest move)'
+# The real ticket shape: Submit-HeadPlcOp makes a SET_COUNT ticket that the span reader recognises.
+New-World @{}
+Invoke-SimTicks 4
+$hlSc = $script:headLink
+$hlSc.nextId = [long]10
+$hlSc.tickets['5'] = (New-MoveTicket 5 'ACKED' 2 -1000 -3000)
+$subSc = Submit-HeadPlcOp @{ op = 'SET_COUNT'; axes = @(2) }
+Invoke-SimTicks 6
+$tSc = $hlSc.tickets[[string]$subSc.ticket]
+Check ($subSc.ok -and ([string]$tSc.kind -ceq 'cmd') -and ([string]$tSc.op -ceq 'SET_COUNT') -and (@($tSc.axes) -contains 2) -and (@('ACKED', 'DONE') -contains [string]$tSc.state)) ('(9) rank 6: the SET_COUNT that Submit-HeadPlcOp submits is a cmd ticket named SET_COUNT with its axes, and the fake accepts it (' + [string]$tSc.state + ')')
+Check ($null -eq (Get-HeadPlcAbortSpan $hlSc.tickets 2)) '(9) rank 6: ... and it hides the span of the older aborted move on axis 2'
+
+# ---- rank 7 (headplc-flow-03): a LOST valve-ON is believed ON until a status sampled after the loss exists.
+$vm2 = [long](Get-HeadPlcValveMask 2)
+function New-ValveTicket([long]$id, [string]$state, [long]$mask, [long]$value, $lostAt = $null) {
+    $t = @{ id = $id; kind = 'valve'; op = 'VALVE_SET'; state = $state; mask = $mask; value = $value; seq = [long]40; axes = @() }
+    if ($null -ne $lostAt) { $t.lostAt = [double]$lostAt }
+    return $t
+}
+$lvT = @{ '9' = (New-ValveTicket 9 'LOST' $vm2 $vm2 1000.0) }
+$clear = @{ valve_state = '0'; ack_seq = '39' }
+Check ([bool](Get-HeadPlcBelievedValveOn $lvT 2 $clear 900.0)) '(9) rank 7: a LOST valve-ON and a status sampled before the loss (readback clear) is believed ON'
+Check (-not [bool](Get-HeadPlcBelievedValveOn $lvT 2 $clear 1100.0)) '(9) rank 7: ... and once a status sampled after the loss reads the bit clear it is believed OFF'
+Check ([bool](Get-HeadPlcBelievedValveOn $lvT 2 @{ valve_state = '2' } 1100.0)) '(9) rank 7: ... and a status sampled after the loss that shows the bit set is ON, by the readback'
+Check ([bool](Get-HeadPlcBelievedValveOn $lvT 2 $clear)) '(9) rank 7: ... with no status time handed in it holds ON (fail closed)'
+Check ([bool](Get-HeadPlcBelievedValveOn $lvT 2 $clear -1.0)) '(9) rank 7: ... and with a status time of -1 (no status) it holds ON'
+$lvNoStamp = @{ '9' = (New-ValveTicket 9 'LOST' $vm2 $vm2) }
+Check ([bool](Get-HeadPlcBelievedValveOn $lvNoStamp 2 $clear 99999.0)) '(9) rank 7: a LOST valve-ON that carries no loss time holds ON whatever the status time (fail closed)'
+Check (-not [bool](Get-HeadPlcBelievedValveOn $lvT 1 $clear 900.0)) '(9) rank 7 guard: another nozzle is not affected'
+$lvOff = @{ '9' = (New-ValveTicket 9 'LOST' $vm2 ([long]0) 1000.0) }
+Check ((-not [bool](Get-HeadPlcBelievedValveOn $lvOff 2 $clear 900.0)) -and [bool](Get-HeadPlcBelievedValveOn $lvOff 2 @{ valve_state = '2' } 900.0)) '(9) rank 7 guard: a LOST valve-OFF is as it was: the readback decides (ON while it reads the bit, OFF when it does not)'
+$lvAckOff = @{ '9' = (New-ValveTicket 9 'LOST' $vm2 $vm2 1000.0); '10' = (New-ValveTicket 10 'ACKED' $vm2 ([long]0)) }
+Check (-not [bool](Get-HeadPlcBelievedValveOn $lvAckOff 2 $clear 900.0)) '(9) rank 7: a later ACKED ticket on the nozzle decides instead (an ACKED OFF after the LOST ON reads the readback)'
+$lvAckOn = @{ '9' = (New-ValveTicket 9 'LOST' $vm2 $vm2 1000.0); '10' = (New-ValveTicket 10 'ACKED' $vm2 $vm2) }
+Check ([bool](Get-HeadPlcBelievedValveOn $lvAckOn 2 @{ valve_state = '0'; ack_seq = '39' } 1100.0)) '(9) rank 7 guard: ... and an ACKED ON after it is the older rule (ON until its SEQ is consumed)'
+$lvOld = @{ '8' = (New-ValveTicket 8 'ACKED' $vm2 ([long]0)); '9' = (New-ValveTicket 9 'LOST' $vm2 $vm2 1000.0) }
+Check ([bool](Get-HeadPlcBelievedValveOn $lvOld 2 $clear 900.0)) '(9) rank 7: a LOST ON newer than the newest ACKED ticket of the nozzle holds'
+$lvTwo = @{ '9' = (New-ValveTicket 9 'LOST' $vm2 $vm2 1000.0); '10' = (New-ValveTicket 10 'LOST' $vm2 ([long]0) 1000.0) }
+Check ([bool](Get-HeadPlcBelievedValveOn $lvTwo 2 $clear 900.0)) '(9) rank 7: a LOST ON followed by a LOST OFF still holds ON (nobody can say which of the two the PLC took)'
+# The stamp: Set-HeadPlcTicketState puts the loss time on a ticket it moves to LOST, on the clock of the ticket's born.
+$tkS = New-HeadPlcTicket 3 'WRITING' '' 'VALVE_SET'
+$tkS.kind = 'valve'; $tkS.mask = $vm2; $tkS.value = $vm2
+$monoBefore = [double](Get-MonoMs)
+[void](Set-HeadPlcTicketState $tkS 'LOST' 'link')
+$monoAfter = [double](Get-MonoMs)
+Check (($null -ne $tkS.lostAt) -and ([double]$tkS.lostAt -ge $monoBefore) -and ([double]$tkS.lostAt -le $monoAfter)) ('(9) rank 7: Set-HeadPlcTicketState stamps lostAt when it moves a ticket to LOST (' + [string]$tkS.lostAt + ')')
+$tkR = New-HeadPlcTicket 4 'REFUSED' 'x' 'VALVE_SET'
+[void](Set-HeadPlcTicketState $tkR 'LOST' 'link')
+Check ((-not $tkR.ContainsKey('lostAt')) -and ([string]$tkR.state -ceq 'REFUSED')) '(9) rank 7 guard: an ended ticket stays as it is and gets no loss time'
+# The real route: a valve-ON that the fake never answered, the session ends (LOST), and the server's valve record follows the belief.
+function Get-LostOnCase {
+    New-World @{}
+    Invoke-SimTicks 6
+    Set-HeadPlcSimSilent $true
+    $v = Submit-HeadPlcOp (New-HeadPlcValveOp 2 $true)
+    Invoke-SimTicks 2
+    $hl = $script:headLink
+    [void](Close-HeadPlcSessionTickets $hl)
+    $out = @{ state = [string]$hl.tickets[[string]$v.ticket].state }
+    Sync-HeadPlcValveBelief
+    $out.afterLoss = [bool]$script:machineState.valves['v_2']
+    $out.readbackAtLoss = [string]$hl.st.fields['valve_state']
+    Set-HeadPlcSimSilent $false
+    Invoke-SimTicks 6
+    $out.later = [bool]$script:machineState.valves['v_2']
+    $out.readbackLater = [string]$hl.st.fields['valve_state']
+    return $out
+}
+$lo = Get-LostOnCase
+Check (($lo.state -ceq 'LOST') -and ($lo.readbackAtLoss -ceq '0') -and $lo.afterLoss) ('(9) rank 7: a valve-ON lost with the link (the readback still reads 0) leaves the nozzle''s valve record true (' + $lo.state + ', readback ' + $lo.readbackAtLoss + ')')
+Check ((-not $lo.later) -and ($lo.readbackLater -ceq '0')) '(9) rank 7: ... and it follows the readback again once a status sampled after the loss reads the bit clear'
+
+# ---- rank 13 (headplc-stop-04): the arm-failure text does not promise a verdict that nothing reads.
+$s13a = Get-HeadPlcArmStopSentence @{ outcome = 'SENT'; seq = 1; why = '' }
+$s13b = Get-HeadPlcArmStopSentence @{ outcome = 'COALESCED'; seq = 1; why = '' }
+Check (($s13a -match 'verdict will not be reported here') -and ($s13b -match 'verdict will not be reported here') -and ($s13a -notmatch 'verdict is pending') -and ($s13b -notmatch 'verdict is pending')) ('(9) rank 13: the sentences for a stop that left, and one that is queued, say that its verdict will not be reported here and no longer that it is pending (' + $s13a + ' / ' + $s13b + ')')
+Check (($s13a -match 'was sent a stop') -and ($s13b -match 'queued')) '(9) rank 13 guard: ... and still say that the stop was sent, or is queued'
+$script:lastStop = $null
+$c13 = Get-ArmCase 'lost'
+Invoke-SimTicks 12
+$v13 = Update-HeadPlcStopVerdict
+Check ((-not $c13.ok) -and ($c13.fires.Count -eq 1) -and ($c13.why -match 'verdict will not be reported here') -and ($c13.why -notmatch 'verdict is pending') -and ($null -eq $script:lastStop) -and ($null -eq $v13)) ('(9) rank 13: after a lost ARM ticket the stop is fired once and records no stop (lastStop stays empty), so Update-HeadPlcStopVerdict has no verdict to report, and the text says so (' + $c13.why + ')')
+
+# ---- rank 21 (ps51-01): the interpreter path is refused by its text for the characters Windows PowerShell 5.1's IsPathRooted throws on.
+$py = [System.IO.Path]::GetFullPath('python3')
+Check (Test-HeadLinkPython $py) '(9) rank 21 guard: an absolute path is accepted'
+foreach ($bad in @(@('a quote', ($py + '"x')), @('a pipe', ($py + '|x')), @('a less-than sign', ($py + '<x')), @('a greater-than sign', ($py + '>x')), @('a tab', ($py + [string][char]9 + 'x')), @('a line break', ($py + [string][char]10 + 'x')), @('a NUL', ($py + [string][char]0 + 'x')))) {
+    Check (-not (Test-HeadLinkPython ([string]$bad[1]))) ('(9) rank 21: a path with ' + $bad[0] + ' is refused (it returns, it does not throw)')
+}
+$hbBadPy = ConvertFrom-Json -InputObject ('{"plc": {"host": "127.0.0.1", "port": 5020}, "link": {"python": "' + ($py.Replace('\', '\\')) + '|x\"y"}}')
+$epBad = Get-HeadPlcEndpointFromConfig $hbBadPy 'plc-sim' $true
+Check ((-not $epBad.ok) -and ([string]$epBad.why -ceq 'link.python is not an absolute path')) ('(9) rank 21: the resolver''s endpoint check answers a refusal for such a path, not an exception (' + [string]$epBad.why + ')')
+
+# ---- rank 22 (ps51-02): the strict pre-filter checks number grammar and raw control characters in strings.
+$nl = [string][char]10
+$tab = [string][char]9
+$bad22 = @(
+    @('a hexadecimal number', '{"port": 0x10}'), @('a leading zero', '{"port": 01}'), @('a bare fraction', '{"a": .5}'), @('a trailing dot', '{"a": 1.}'),
+    @('-Infinity', '{"a": -Infinity}'), @('a plus sign', '{"a": +1}'), @('an exponent with no digits', '{"a": 1e}'), @('two dots', '{"a": 1.5.2}'),
+    @('a lone minus', '{"a": -}'), @('a leading zero in an array', '{"a": [0, 00]}'), @('a minus inside a number', '{"a": 1-2}'),
+    @('a raw TAB in a string', ('{"host": "a' + $tab + 'b"}')), @('a raw line break in a string', ('{"host": "a' + $nl + 'b"}')), @('a raw TAB after a backslash', ('{"host": "a\' + $tab + 'b"}'))
+)
+foreach ($b22 in $bad22) { Check ((Test-HeadStrictObjectText ([string]$b22[1])) -cne '') ('(9) rank 22: the strict check refuses ' + $b22[0]) }
+$good22 = '{"a": [0, -0, 1, -1.5, 0.5, 1e5, 1E+5, 2.5e-3, 10, 100.25], "b": "tab\there \"q\" \\ \u00e9", "c": {"d": null, "e": true}, "f": 0}'
+Check ((Test-HeadStrictObjectText $good22) -ceq '') '(9) rank 22 guard: numbers in the JSON grammar and escaped control characters are accepted'
+Check ((Test-HeadStrictObjectText ('{' + $nl + $tab + '"a": 1' + $nl + '}')) -ceq '') '(9) rank 22 guard: a tab and line breaks between tokens (outside any string) are white space and are accepted'
+
+# Mutants of ranks 4 to 22: each puts one fix back to the old reading, in a child scope.
+Test-MutantW 'prune-keeps-every-acked-valve' 'Remove-HeadPlcOldTickets' '            if (-not (Test-HeadPlcValveSuperseded $newestAckedValve $id ([long]$t.mask))) { continue }' '            continue' @(
+    @{ name = 'a-superseded-acked-valve-ticket-goes'; run = { [void](Get-PruneFacts 1200); -not $script:headLink.tickets.ContainsKey('15') } }
+)
+Test-MutantW 'prune-removes-the-newest-acked-valve' 'Remove-HeadPlcOldTickets' '            if (-not (Test-HeadPlcValveSuperseded $newestAckedValve $id ([long]$t.mask))) { continue }' '            $null = 0' @(
+    @{ name = 'the-newest-acked-valve-ticket-of-a-bit-stays'; run = { [void](Get-PruneFacts 1200); $script:headLink.tickets.ContainsKey('19') -and $script:headLink.tickets.ContainsKey('21') } },
+    @{ name = 'the-belief-is-the-same-after-the-prune'; run = { $q = Get-ValvePruneFacts; $q.before -ceq $q.after } }
+)
+Test-MutantW 'superseded-test-passes-an-unsuperseded-bit' 'Test-HeadPlcValveSuperseded' '        if ([long]$newestAckedValve[$bk] -le $id) { return $false }' '        $null = 0' @(
+    @{ name = 'the-newest-acked-ticket-is-not-superseded-by-itself'; run = { $m = @{ '0' = [long]19 }; -not (Test-HeadPlcValveSuperseded $m 19 ([long]1)) } },
+    @{ name = 'an-older-ticket-is-superseded-by-a-newer-one'; run = { $m = @{ '0' = [long]19 }; (Test-HeadPlcValveSuperseded $m 15 ([long]1)) -and (-not (Test-HeadPlcValveSuperseded $m 21 ([long]1))) } }
+)
+Test-MutantW 'prune-removes-the-newest-set-count' 'Remove-HeadPlcOldTickets' '    foreach ($v in @($newestSetCount.Values)) { $protect[[string][long]$v] = $true }' '    $null = 0' @(
+    @{ name = 'the-newest-set-count-of-an-axis-stays'; run = { [void](Get-PruneFacts 1200); $script:headLink.tickets.ContainsKey('27') -and (-not $script:headLink.tickets.ContainsKey('26')) } }
+)
+Test-MutantW 'prune-removes-a-lost-valve-on-the-belief-still-reads' 'Remove-HeadPlcOldTickets' ' -and (Test-HeadPlcLostValveHolds $t $statusAt)) { continue }' ' -and $false) { continue }' @(
+    @{ name = 'a-holding-lost-valve-on-stays'; run = { [void](Get-PruneFacts 1200); $script:headLink.tickets.ContainsKey('23') -and (-not $script:headLink.tickets.ContainsKey('24')) } }
+)
+Test-MutantW 'arm-generation-starts-at-zero' 'New-HeadLinkState' 'armGen = [long]-1;' 'armGen = [long]0;' @(
+    @{ name = 'a-fresh-link-state-has-not-armed'; run = { [long](New-HeadLinkState).armGen -eq -1 } }
+)
+Test-MutantW 'lease-writes-the-negative-generation-as-is' 'Get-HeadLinkLeaseLine' '    if ($armGen -lt 0) { $armGen = $stopGen + 1 }' '    $null = 0' @(
+    @{ name = 'a-lease-with-no-arm-has-digits-that-differ'; run = { (Get-HeadLinkLeaseLine 8 1 $false 3 -1 255 $false) -ceq 'LEASE n=8 tid=1 resetwin=0 stopgen=3 armgen=4 fit=255 r8ok=0' } }
+)
+Test-MutantW 'abort-span-ignores-a-set-count' 'Get-HeadPlcAbortSpan' '        if ([long]$t.id -lt $cutId) { continue }' '        $null = 0' @(
+    @{ name = 'a-set-count-newer-than-the-move-hides-its-span'; run = { $q = @{}; $q['1'] = New-MoveTicket 1 'ACKED' 3 -1000 -3000; $q['2'] = New-SetCountTicket 2 'DONE' 3; $null -eq (Get-HeadPlcAbortSpan $q 3) } }
+)
+Test-MutantW 'abort-span-counts-a-set-count-that-never-reached-the-plc' 'Get-HeadPlcAbortSpan' '        if (@(''WRITING'', ''ACKED'', ''DONE'', ''LOST'') -cnotcontains [string]$t.state) { continue }' '        $null = 0' @(
+    @{ name = 'a-refused-set-count-does-not-hide-the-span'; run = { $q = @{}; $q['1'] = New-MoveTicket 1 'ACKED' 3 -1000 -3000; $q['2'] = New-SetCountTicket 2 'REFUSED' 3; $null -ne (Get-HeadPlcAbortSpan $q 3) } }
+)
+Test-MutantW 'lost-valve-on-is-not-read' 'Get-HeadPlcBelievedValveOn' '            if (Test-HeadPlcLostValveHolds $lo.t $statusAtMs) { return $true }' '            $null = 0' @(
+    @{ name = 'a-lost-valve-on-holds-before-a-newer-status'; run = { $q = @{ '9' = (New-ValveTicket 9 'LOST' $vm2 $vm2 1000.0) }; [bool](Get-HeadPlcBelievedValveOn $q 2 @{ valve_state = '0' } 900.0) } }
+)
+Test-MutantW 'lost-valve-on-ignores-a-newer-acked-ticket' 'Get-HeadPlcBelievedValveOn' '        if (([long]$lo.id) -gt $ackedId) {' '        if ($true) {' @(
+    @{ name = 'a-later-acked-off-decides'; run = { $q = @{ '9' = (New-ValveTicket 9 'LOST' $vm2 $vm2 1000.0); '10' = (New-ValveTicket 10 'ACKED' $vm2 ([long]0)) }; -not [bool](Get-HeadPlcBelievedValveOn $q 2 @{ valve_state = '0'; ack_seq = '39' } 900.0) } }
+)
+Test-MutantW 'lost-valve-on-never-released' 'Test-HeadPlcLostValveHolds' '    return ($statusAtMs -le $lostAt)' '    return $true' @(
+    @{ name = 'a-status-after-the-loss-releases-it'; run = { $q = @{ '9' = (New-ValveTicket 9 'LOST' $vm2 $vm2 1000.0) }; -not [bool](Get-HeadPlcBelievedValveOn $q 2 @{ valve_state = '0' } 1100.0) } },
+    @{ name = 'the-server-valve-record-follows-the-readback-again'; run = { $q = Get-LostOnCase; $q.afterLoss -and (-not $q.later) } }
+)
+Test-MutantW 'lost-valve-on-without-a-stamp-is-released' 'Test-HeadPlcLostValveHolds' '    if ($lostAt -lt 0.0) { return $true }' '    $null = 0' @(
+    @{ name = 'an-unstamped-loss-holds'; run = { $q = @{ '9' = (New-ValveTicket 9 'LOST' $vm2 $vm2) }; [bool](Get-HeadPlcBelievedValveOn $q 2 @{ valve_state = '0' } 99999.0) } }
+)
+Test-MutantW 'loss-is-not-stamped' 'Set-HeadPlcTicketState' '            $ticket.lostAt = $lostAt' '            $null = 0' @(
+    @{ name = 'the-loss-time-is-on-the-ticket'; run = { $q = New-HeadPlcTicket 3 'WRITING' '' 'VALVE_SET'; [void](Set-HeadPlcTicketState $q 'LOST' 'x'); $q.ContainsKey('lostAt') } },
+    @{ name = 'a-lost-on-is-released-by-a-later-status-through-the-real-route'; run = { $q = Get-LostOnCase; $q.afterLoss -and (-not $q.later) } }
+)
+Test-MutantW 'arm-stop-sentence-promises-a-verdict' 'Get-HeadPlcArmStopSentence' '(its verdict will not be reported here)' '(its verdict is pending)' @(
+    @{ name = 'a-queued-stop-does-not-promise-a-verdict'; run = { (Get-HeadPlcArmStopSentence @{ outcome = 'COALESCED'; seq = 1; why = '' }) -notmatch 'verdict is pending' } }
+)
+Test-MutantW 'link-python-accepts-the-characters-5-1-throws-on' 'Test-HeadLinkPython' '        if (($c -lt 32) -or ($c -eq 34) -or ($c -eq 60) -or ($c -eq 62) -or ($c -eq 124)) { return $false }' '        $null = 0' @(
+    @{ name = 'a-quote-is-refused'; run = { -not (Test-HeadLinkPython ([System.IO.Path]::GetFullPath('python3') + '"x')) } },
+    @{ name = 'a-pipe-is-refused'; run = { -not (Test-HeadLinkPython ([System.IO.Path]::GetFullPath('python3') + '|x')) } }
+)
+Test-MutantW 'strict-text-accepts-any-number' 'Test-HeadStrictObjectText' "                return 'it holds a number that is not in the JSON number grammar'" '                $null = 0' @(
+    @{ name = 'a-hexadecimal-number-is-refused'; run = { (Test-HeadStrictObjectText '{"port": 0x10}') -cne '' } },
+    @{ name = 'a-leading-zero-is-refused'; run = { (Test-HeadStrictObjectText '{"port": 01}') -cne '' } },
+    @{ name = 'a-bare-fraction-is-refused'; run = { (Test-HeadStrictObjectText '{"a": .5}') -cne '' } }
+)
+Test-MutantW 'strict-text-accepts-a-raw-control-character' 'Test-HeadStrictObjectText' "            if (`$code -lt 32) { return 'a string holds a raw control character (JSON requires it escaped)' }" '            $null = 0' @(
+    @{ name = 'a-raw-tab-in-a-string-is-refused'; run = { (Test-HeadStrictObjectText ('{"host": "a' + [string][char]9 + 'b"}')) -cne '' } }
+)
+Test-MutantW 'strict-text-accepts-a-raw-control-character-after-a-backslash' 'Test-HeadStrictObjectText' "                if ((`$i + 1 -lt `$n) -and ([int]`$text[`$i + 1] -lt 32)) { return 'a string holds a raw control character (JSON requires it escaped)' }" '                $null = 0' @(
+    @{ name = 'a-raw-tab-after-a-backslash-is-refused'; run = { (Test-HeadStrictObjectText ('{"host": "a\' + [string][char]9 + 'b"}')) -cne '' } }
+)
+
 
 # ============ (7) g1 items 3, 11, 12, 23, 24 and 27: the resolver ============
 '(7) the resolver: the validated endpoint, the documents, ordinal comparisons, the strict text, the reason'
@@ -1152,7 +1619,7 @@ Test-MutantW 'fire-gate-reads-only-the-live-mode' 'Invoke-StopHeadPlcFire' "if (
 Test-MutantW 'legs-read-only-the-live-mode' 'New-StopLegs' "if (`$backend -ceq 'refused') { `$fireBackend = [string]`$script:headBackendPre }" '$null = 0' @(
     @{ name = 'the-latch-stop-record-carries-the-fire'; run = { $c = Invoke-LatchCase; $c.after.headLeg -ceq 'SENT NOT CONFIRMED' } }
 )
-Test-MutantW 'abort-span-takes-the-newest-that-has-a-span' 'Get-HeadPlcAbortSpan' '        if (-not (@($t.axes) -contains $axis)) { continue }' ('        if (-not (@($t.axes) -contains $axis)) { continue }' + "`n" + '        if (($st -cne ''ACKED'') -or ($null -eq @($t.spans)[0].from)) { continue }') @(
+Test-MutantW 'abort-span-takes-the-newest-that-has-a-span' 'Get-HeadPlcAbortSpan' '        if ([long]$t.id -lt $cutId) { continue }' ('        if ([long]$t.id -lt $cutId) { continue }' + "`n" + '        if (($st -cne ''ACKED'') -or ($null -eq @($t.spans)[0].from)) { continue }') @(
     @{ name = 'a-newer-ticket-without-a-span-hides-the-old-span'; run = { $tk = @{}; $tk['1'] = New-MoveTicket 1 'ACKED' 2 -1000 -3000; $tk['2'] = New-MoveTicket 2 'ACKED' 2 $null $null; $null -eq (Get-HeadPlcAbortSpan $tk 2) } },
     @{ name = 'a-newer-done-move-hides-the-old-span'; run = { $tk = @{}; $tk['1'] = New-MoveTicket 1 'ACKED' 2 -1000 -3000; $tk['2'] = New-MoveTicket 2 'DONE' 2 $null $null; $null -eq (Get-HeadPlcAbortSpan $tk 2) } },
     @{ name = 'three-resets-raise-once'; run = { $r = Invoke-RepeatedRaise; $q = @($r.rounds); ((Get-RelCount $q[0]) -eq 1) -and ((Get-RelCount $q[1]) -eq 0) -and ((Get-RelCount $q[2]) -eq 0) } }
@@ -1239,7 +1706,7 @@ Test-MutantW 'prune-forgets-the-named-z-tickets' 'Remove-HeadPlcOldTickets' 'if 
 Test-MutantW 'prune-ignores-the-age' 'Remove-HeadPlcOldTickets' 'if (($nowMs - $born) -lt [double]$script:HeadPlcTicketKeepMs) { continue }' '$null = 0' @(
     @{ name = 'a-young-ended-ticket-stays'; run = { $f = Get-PruneFacts 1200; $script:headLink.tickets.ContainsKey([string]$f.pw.mid) } }
 )
-Test-MutantW 'prune-removes-open-tickets' 'Remove-HeadPlcOldTickets' 'if (@(''DONE'', ''REFUSED'', ''EXPIRED'', ''LOST'', ''DROPPED'') -cnotcontains [string]$t.state) { continue }' '$null = 0' @(
+Test-MutantW 'prune-removes-open-tickets' 'Remove-HeadPlcOldTickets' '} elseif (@(''DONE'', ''REFUSED'', ''EXPIRED'', ''LOST'', ''DROPPED'') -cnotcontains [string]$t.state) {' '} elseif ($false) {' @(
     @{ name = 'an-open-ticket-stays'; run = { $f = Get-PruneFacts 1200; $script:headLink.tickets.ContainsKey('7') -and $script:headLink.tickets.ContainsKey('50') } }
 )
 Test-MutantW 'prune-removes-unnoted-lost-moves' 'Remove-HeadPlcOldTickets' 'if (([string]$t.kind -ceq ''move'') -and ([string]$t.state -ceq ''LOST'') -and (-not [bool]$t.suspectNoted)) { continue }' '$null = 0' @(

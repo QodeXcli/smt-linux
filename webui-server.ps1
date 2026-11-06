@@ -3418,6 +3418,19 @@ function Test-HeadArmRefusalAlready([string]$refusal) {
     return ([string]$refusal).StartsWith('head_plc_not_armed: the head PLC already reports ARMED', [System.StringComparison]::Ordinal)
 }
 
+# Regression review fix (new-gates-02, English half): the answer of the ARM route and of the Reset route when the head PLC arm sequence failed AFTER ARM was written
+# ($script:armRefusalSent, set by Invoke-Arm from the sequence's armSent). The wrapper of a refusal before ARM says "nothing was armed", which was true only before the write; after it the
+# PLC may be ARMED, and the stop the sequence fired may not have left this PC (the refusal text says which). Both texts begin "Arm did not take", the journal's arm_not_taken
+# literal, so a Reset refusal is classified as an arm that did not take and not as board_reports_unbound. The host side is as the refusal says: nothing was enabled and armed
+# stays false. The code is the refusal's own (head_plc_arm_unconfirmed for the exits that were head_plc_not_armed, head_plc_link_down or head_plc_stop_leg_down). A text only: nothing
+# is sent and no flow changes. Not a safety function; the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; there is no
+# external device monitoring (EDM) and no guard interlock.
+function Get-HeadArmSentRefusalText([string]$refusal, [bool]$fromReset) {
+    $lead = 'Arm did not take. '
+    if ($fromReset) { $lead = 'Arm did not take. Reset stopped before anything moved: ' }
+    return ($lead + 'ARM was sent to the head PLC and the PLC may be ARMED: ' + $refusal + '. Nothing was enabled on the host side. Keep a hand on the E-stop: it is the only stop known to reach all three controllers.')
+}
+
 # Arm: head, feeders and conveyor are authorised, and the gantry drives are enabled when
 # the ZMC and the verified Y2 ratio allow it. Shared by the ARM button and by Reset, which
 # arms first when it has to (owner, 2026-10-18: one button). What happened to the gantry is
@@ -3434,11 +3447,16 @@ function Invoke-Arm {
         $hpCall = $script:headPlcArmCall
         $script:headPlcArmCall = $null
         $hpRefusal = ''
+        $script:armRefusalSent = $false
         if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
             if ($null -ne ${function:Invoke-HeadPlcArm}) {
                 try {
                     $hpRes = Invoke-HeadPlcArm $hpCall
-                    if (-not [bool]$hpRes.ok) { $hpRefusal = [string]$hpRes.code + ': ' + [string]$hpRes.why }
+                    if (-not [bool]$hpRes.ok) {
+                        $hpRefusal = [string]$hpRes.code + ': ' + [string]$hpRes.why
+                        # Regression review fix (new-gates-02): ARM was written before the sequence failed, so the routes must not say that nothing was armed.
+                        $script:armRefusalSent = [bool]$hpRes.armSent
+                    }
                 } catch { $hpRefusal = 'head_plc_not_armed: the head PLC arm sequence threw: ' + $_.Exception.Message }
             } else { $hpRefusal = 'head_backend_refused: head PLC not wired' }
         } elseif ($null -ne ${function:Get-HeadArmRefusal}) {
@@ -7509,7 +7527,7 @@ function Move-NozzleZ([int]$noz, [int]$steps) {
 # for Submit-HeadPlcOp: MOVE_ABS to the PLC count of a known Z, a bounded MOVE_REL up on an unknown one. A Z down (the host's steps greater
 # than zero, which is the sign the vendor path also reads as down) goes through the Z-down gate of step S10b (Get-NozzleZDownTokenRefusal) before
 # anything is recorded or submitted; the gate keys on that host step sign and not on the MOVE_ABS or MOVE_REL direction in the built op (HEAD-BACKEND
-# section 5.2 says so). The vendor record's height is written before the submit, at the deeper of the old and the target height
+# section 5.2 says so). [Regression review fix, rank 1, docs/SAFETY-RESIDUALS.md, 2026-11-06: a request that is up by sign but builds a MOVE_ABS that descends meets the gate too, once the op is built.] The vendor record's height is written before the submit, at the deeper of the old and the target height
 # (section 3.3, row 4). A refused submit leaves that belief until the next readback. Nothing is sent to any machine address.
 # ⚠ Residuals, S9b: R by step count is unmeasured (17.778 steps per degree is the vendor's assumption, and the rig records -17.81, signed);
 # the Z and R beliefs on the PLC are beliefs, corrected only at a count readback; suspect nozzles (section 4.5) and the CAPS speed clamp
@@ -7561,6 +7579,20 @@ function Move-NozzleZPlc([int]$noz, [int]$steps) {
             elseif (($null -ne $headCfg.z_max_down_mm) -and ([double]$headCfg.z_max_down_mm -gt 0)) { $maxDown = [double]$headCfg.z_max_down_mm }
             $op = New-HeadPlcZMoveOp $noz ([long]$steps) $curHost $headCfg.z_pulses_per_mm $plcPpm $hl.st.fields $hl.tickets $zSpeed $zAccel $unk $maxDown
             if (-not [bool]$op.ok) { $script:headPlcLastCode = [string]$op.code; return [string]$op.why }
+            # Regression review fix (rank 1, docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: headplc"): the gate above keys on the sign of the request. A request to go up can still build an op that
+            # descends (a MOVE_ABS whose target count is below the believed count, or whose host target is deeper than the vendor record's depth), and that descent skipped the gate. It runs now, before anything
+            # is recorded or submitted; a request that is down by sign has met it already.
+            if (-not ($steps -gt 0)) {
+                $opDescends = $false
+                if (([string]$op.op -ceq 'MOVE_ABS') -and [bool]$op.known) {
+                    if ([long]@($op.deltas)[0] -lt 0) { $opDescends = $true }
+                    if (($null -ne $op.hostTarget) -and ([long]$op.hostTarget -gt $curHost)) { $opDescends = $true }
+                }
+                if ($opDescends) {
+                    $zg2 = Get-NozzleZDownTokenRefusal $noz
+                    if ($null -ne $zg2) { $script:headPlcLastCode = [string]$zg2.code; return [string]$zg2.text }
+                }
+            }
             # The vendor record before the submit: the deeper of the old and the target height (section 3.3, row 4), with the busy window.
             $newHost = $curHost
             if ($null -ne $op.hostTarget) { $newHost = [Math]::Max($curHost, [long]$op.hostTarget) }
@@ -8443,9 +8475,15 @@ function Sync-HeadPlcValveBelief {
         try {
             if ($null -eq $script:headLink) { return }
             $fields = $null
-            if ($null -ne $script:headLink.st) { $fields = $script:headLink.st.fields }
+            # Regression review fix (rank 7): the time the newest status was sampled (the server clock minus its age when written), for the rule that holds a LOST valve-ON
+            # until a status newer than the loss exists. -1 where there is no status, which holds.
+            $statusAt = -1.0
+            if ($null -ne $script:headLink.st) {
+                $fields = $script:headLink.st.fields
+                $statusAt = [double]$script:headLink.st.recvMs - [double]$script:headLink.st.ageMs
+            }
             for ($n = 1; $n -le 8; $n++) {
-                $machineState.valves["v_$n"] = [bool](Get-HeadPlcBelievedValveOn $script:headLink.tickets $n $fields)
+                $machineState.valves["v_$n"] = [bool](Get-HeadPlcBelievedValveOn $script:headLink.tickets $n $fields $statusAt)
             }
         } catch { }
     }
@@ -11895,12 +11933,18 @@ while ($listener.IsListening) {
                 # Step S11 (docs/HEAD-BACKEND.md section 4.2): the head PLC's refusal, if Invoke-Arm left one, is answered with its check, and
                 # nothing is enabled. It is cleared first, as the Reset route clears it. Under vendor-udp it is never set, and nothing changes.
                 $script:armRefusal = ''
+                $script:armRefusalSent = $false
                 $script:headPlcArmCall = $null
                 Invoke-Arm
                 if ([string]$script:armRefusal -cne '') {
                     # Step S11c: the refusal's own code (head_plc_unresolved_command, head_plc_restart_unacknowledged, ...), and head_plc_not_armed when it carries none.
                     $armRefCode = ([string]$script:armRefusal).Split(':')[0]
                     if (-not [regex]::IsMatch($armRefCode, '^[a-z][a-z0-9_]*$')) { $armRefCode = "head_plc_not_armed" }
+                    # new-gates-02: the sequence failed after ARM was written. The PLC may be ARMED; the answer says so, not that nothing was armed.
+                    if ([bool]$script:armRefusalSent) {
+                        Send-Refusal (Get-HeadArmSentRefusalText ([string]$script:armRefusal) $false) $armRefCode
+                        continue
+                    }
                     # r1-29: the PLC already reads ARMED (an earlier press armed it and its gantry half failed): the text says that, not that nothing was armed.
                     if (Test-HeadArmRefusalAlready ([string]$script:armRefusal)) {
                         Send-Refusal ("Arm did not take. The head PLC already reports ARMED, so this press did not arm it again: " + [string]$script:armRefusal + ". Nothing was enabled.") $armRefCode
@@ -12423,6 +12467,7 @@ while ($listener.IsListening) {
                     # enabled. The refusal is cleared first, so an earlier press's refusal is not reported again. The check comes before the
                     # drive-state sync, so a refused arm does not reach the ZMC. Under vendor-udp the refusal is never set, and nothing changes.
                     $script:armRefusal = ''
+                    $script:armRefusalSent = $false
                     # Step S11c (section 4.3): the dialog's answers travel on this request and are handed to the arm sequence for this one call, which checks each
                     # against ST at the moment of use. Under vendor-udp they are ignored.
                     $script:headPlcArmCall = $null
@@ -12432,6 +12477,11 @@ while ($listener.IsListening) {
                     Invoke-Arm
                     if ([string]$script:armRefusal -cne '') {
                         $armRefCode = ([string]$script:armRefusal).Split(':')[0]
+                        # new-gates-02: the sequence failed after ARM was written. The PLC may be ARMED; the answer says so, not that nothing was armed.
+                        if ([bool]$script:armRefusalSent) {
+                            Send-Refusal (Get-HeadArmSentRefusalText ([string]$script:armRefusal) $true) $armRefCode
+                            continue
+                        }
                         # r1-29: the PLC already reads ARMED (an earlier press armed it and its gantry half failed): the text says that, not that it was not armed.
                         if (Test-HeadArmRefusalAlready ([string]$script:armRefusal)) {
                             Send-Refusal ("Reset stopped before anything moved: the head PLC already reports ARMED, so this press did not arm it again: " + [string]$script:armRefusal + ". Nothing was enabled.") $armRefCode

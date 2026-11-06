@@ -1134,7 +1134,7 @@ Test-MutantW 'parked-ticks-declared' 'Get-HeadPlcInitAnswers' '-or (Test-HeadPlc
     @{ name = 'ticks-on-5-and-7-are-not-in-declared'; run = { $a = Get-HeadPlcInitAnswers @{ req = 'q'; source = 'reset'; declared = '5:7:2' } 'q'; (Test-SameSet $a.declared @(2)) -and $a.r8_look } }
     @{ name = 'the-six-ticked-nozzles-are-declared-and-5-and-7-are-not-asked'; run = { $o = Get-Case 'cold_all'; (Test-SameSet $o.declared @(1, 2, 3, 4, 6, 8)) -and (-not (Test-AnyAxisIn (Get-ReqLines $o 'SET_COUNT') @(4, 6))) } }
 )
-Test-MutantW 'aborted-ticket-holds-the-axis' 'Test-HeadPlcInitPending' 'if (-not (Test-HeadPlcSeqReached ([long]$t.seq) $doneSeq)) { return $true }' 'return $true' @(
+Test-MutantW 'aborted-ticket-holds-the-axis' 'Test-HeadPlcTicketInFlight' 'if (-not (Test-HeadPlcSeqReached ([long]$t.seq) $doneSeq)) { return $true }' 'return $true' @(
     @{ name = 'acked-and-reached-is-not-pending'; run = { -not (Test-HeadPlcInitPending @{ '1' = @{ kind = 'move'; axes = @(1); state = 'ACKED'; seq = 5 } } @{ busy = '0'; done_seq = '5' } 1) } }
     @{ name = 'the-aborted-nozzle-reason-is-not-a-move-in-flight'; run = { $o = Get-Case 'ab_nomargin'; ($o.r.reasons['2'] -match 'COUNT_VALID clear') -and ($o.r.reasons['2'] -notmatch 'in flight') } }
 )

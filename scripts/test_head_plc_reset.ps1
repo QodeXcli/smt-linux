@@ -62,7 +62,7 @@ function Get-FnTextAny([string]$name) {
 }
 
 # The server's gate and the two it calls, taken from webui-server.ps1 by the loader; the head-PLC functions come from headplc.ps1 itself.
-. ([scriptblock]::Create((Get-ServerFunctionText $srv @('Get-NozzleWorkGate', 'New-CycleProblem', 'New-CycleFailure', 'Format-CycleNum', 'Get-MonoMs', 'Test-HeadArmRefusalAlready'))))
+. ([scriptblock]::Create((Get-ServerFunctionText $srv @('Get-NozzleWorkGate', 'New-CycleProblem', 'New-CycleFailure', 'Format-CycleNum', 'Get-MonoMs', 'Test-HeadArmRefusalAlready', 'Get-HeadArmSentRefusalText'))))
 . $headPath
 
 # The stubs: the machine state the gate reads, and the text the gate's head-restart branch would use (never reached here).
@@ -83,6 +83,34 @@ function Find-LineIndex([string]$text, [string]$pattern, [int]$after) {
     foreach ($m in $ms) { if ($m.Index -ge $after) { return $m.Index } }
     return -1
 }
+# Regression review fix (new-gates-02, English half): a sequence that failed AFTER ARM was written is answered by its own text, ahead of the already-ARMED text and the general one
+# (which both say nothing was armed), and the flag it reads is cleared before Invoke-Arm in both routes, so one press's flag is never read for the next. Over a text, so that the
+# server's text can be mutated and the check shown to fail (section C2 below).
+function Test-SentRoutes([string]$wt) {
+    $res = @{ arm = $false; reset = $false }
+    $clr = '$script:armRefusalSent = $false'
+    $rb = Get-Between $wt 'if ($urlPath -eq "/api/datum/reset") {' 'if ($urlPath -eq "/api/datum/home") {'
+    $rbClear = $rb.IndexOf($clearLine, [System.StringComparison]::Ordinal)
+    $rbCall = Find-LineIndex $rb '^\s*Invoke-Arm\s*$' 0
+    $rbRefuse = $rb.IndexOf('if ([string]$script:armRefusal -cne', [System.StringComparison]::Ordinal)
+    $rbSentClear = $rb.IndexOf($clr, [System.StringComparison]::Ordinal)
+    $rbSent = $rb.IndexOf('if ([bool]$script:armRefusalSent) {', [System.StringComparison]::Ordinal)
+    $rbSentText = $rb.IndexOf('Get-HeadArmSentRefusalText ([string]$script:armRefusal) $true', [System.StringComparison]::Ordinal)
+    $rbAlready = $rb.IndexOf('if (Test-HeadArmRefusalAlready ([string]$script:armRefusal)) {', [System.StringComparison]::Ordinal)
+    $rbCont = $rb.IndexOf('continue', [Math]::Max($rbSentText, 0), [System.StringComparison]::Ordinal)
+    $res.reset = (($rbSentClear -gt $rbClear) -and ($rbClear -gt 0) -and ($rbSentClear -lt $rbCall) -and ($rbSent -gt $rbRefuse) -and ($rbSentText -gt $rbSent) -and ($rbSent -lt $rbAlready) -and ($rbCont -gt $rbSentText) -and ($rbCont -lt $rbAlready) -and (([regex]::Matches($rb, [regex]::Escape($clr))).Count -eq 1))
+    $ab = Get-Between $wt 'if ($urlPath -eq "/api/arm") {' '# 4. API: Jog'
+    $abClear = $ab.IndexOf($clearLine, [System.StringComparison]::Ordinal)
+    $abCall = Find-LineIndex $ab '^\s*Invoke-Arm\s*$' 0
+    $abFallback = $ab.IndexOf('$armRefCode = "head_plc_not_armed"', [System.StringComparison]::Ordinal)
+    $abSentClear = $ab.IndexOf($clr, [System.StringComparison]::Ordinal)
+    $abSent = $ab.IndexOf('if ([bool]$script:armRefusalSent) {', [System.StringComparison]::Ordinal)
+    $abSentText = $ab.IndexOf('Get-HeadArmSentRefusalText ([string]$script:armRefusal) $false) $armRefCode', [System.StringComparison]::Ordinal)
+    $abAlready = $ab.IndexOf('if (Test-HeadArmRefusalAlready ([string]$script:armRefusal)) {', [System.StringComparison]::Ordinal)
+    $abCont = $ab.IndexOf('continue', [Math]::Max($abSentText, 0), [System.StringComparison]::Ordinal)
+    $res.arm = (($abSentClear -gt $abClear) -and ($abClear -gt 0) -and ($abSentClear -lt $abCall) -and ($abSent -gt $abFallback) -and ($abFallback -gt 0) -and ($abSentText -gt $abSent) -and ($abSent -lt $abAlready) -and ($abCont -gt $abSentText) -and ($abCont -lt $abAlready) -and (([regex]::Matches($ab, [regex]::Escape($clr))).Count -eq 1))
+    return $res
+}
 try {
     $rb = Get-Between $webText 'if ($urlPath -eq "/api/datum/reset") {' 'if ($urlPath -eq "/api/datum/home") {'
     $rbRx = $rb.IndexOf('Get-BoardRxRefusalParts', [System.StringComparison]::Ordinal)
@@ -100,6 +128,9 @@ try {
     $armWas = $webText.IndexOf('Send-Refusal ("Nothing was armed. The head PLC was not armed: "', [System.StringComparison]::Ordinal)
     Check (($armAl -gt 400) -and ($armWas -gt $armAl) -and $webText.Substring($armAl - 300, 300).Contains('Test-HeadArmRefusalAlready')) '(A) ARM: the already-ARMED refusal has its own text, behind its test and ahead of the general one (r1-29)'
     Check (([regex]::Matches($rb, [regex]::Escape($clearLine))).Count -eq 1) '(A) Reset: the refusal is cleared exactly once in the route'
+    # Regression review fix (new-gates-02, English half): see Test-SentRoutes above. The same checks run again below on mutated copies of the server text.
+    $sentRoutes = Test-SentRoutes $webText
+    Check $sentRoutes.reset '(A) Reset: the flag that ARM was sent is cleared with the refusal before Invoke-Arm, and the sent text is chosen ahead of the already-ARMED and the not-armed texts, and the route stops there (continue)'
     # Step S11c (section 4.3): the dialog's answers go to the sequence in $script:headPlcArmCall, cleared first, built only under plc-sim and plc-bench, and handed
     # over between the refusal clear and Invoke-Arm.
     $rbCallClear = $rb.IndexOf('$script:headPlcArmCall = $null', [System.StringComparison]::Ordinal)
@@ -116,7 +147,7 @@ try {
     $abFallback = $ab.IndexOf('$armRefCode = "head_plc_not_armed"', [System.StringComparison]::Ordinal)
     $abRefuse = $ab.IndexOf(') $armRefCode', [System.StringComparison]::Ordinal)
     $abSync = Find-LineIndex $ab '^\s*Sync-Hardware-State\s*$' $abCall
-    Check ($abClear -gt 0 -and $abClear -lt $abCall -and $abCall -gt 0 -and $abCall -lt $abCode -and $abCode -lt $abFallback -and $abFallback -lt $abRefuse -and $abRefuse -lt $abSync -and $abSync -gt 0) '(A) ARM: the refusal clear, then Invoke-Arm, then the refusal answered with its own code (head_plc_not_armed as the fallback), then the sync'
+    Check $sentRoutes.arm '(A) ARM: the flag that ARM was sent is cleared with the refusal before Invoke-Arm, and the sent text answers with the refusal''s own code, ahead of the already-ARMED and the not-armed texts, and the route stops there (continue)'
     $abCallClear = $ab.IndexOf('$script:headPlcArmCall = $null', [System.StringComparison]::Ordinal)
     Check ($abClear -gt 0 -and $abClear -lt $abCallClear -and $abCallClear -lt $abCall -and $ab.IndexOf('source = ''reset''', [System.StringComparison]::Ordinal) -lt 0) '(A) ARM: the Reset call is cleared before Invoke-Arm, and the ARM route builds no call of its own'
 
@@ -283,6 +314,19 @@ function Test-DatumBehaviour {
     Expect (-not (Test-HeadArmRefusalAlready '')) 'already-ARMED test: an empty refusal is not'
     Expect (-not (Test-HeadArmRefusalAlready 'a note: head_plc_not_armed: the head PLC already reports ARMED')) 'already-ARMED test: the text is matched at its start, not anywhere in the refusal'
 
+    # Regression review fix (new-gates-02, English half): the answer for a sequence that failed after ARM was written. It begins "Arm did not take" (the journal's arm_not_taken literal,
+    # test_journal_store.py), says ARM was sent and the PLC may be ARMED, carries the refusal, says the host enabled nothing, and tells the operator to keep a hand on the E-stop, the
+    # only stop known to reach all three controllers. It never says that nothing was armed or that the PLC was not armed.
+    $sentRef = 'head_plc_arm_unconfirmed: ARM was written but the status does not show ARMED. The PLC was sent a stop'
+    $sentA = Get-HeadArmSentRefusalText $sentRef $false
+    $sentR = Get-HeadArmSentRefusalText $sentRef $true
+    Expect ($sentA.StartsWith('Arm did not take. ARM was sent to the head PLC and the PLC may be ARMED: ' + $sentRef + '. ', [System.StringComparison]::Ordinal)) 'sent text, ARM route: begins "Arm did not take", says ARM was sent and the PLC may be ARMED, then the refusal'
+    Expect ($sentR.StartsWith('Arm did not take. Reset stopped before anything moved: ARM was sent to the head PLC and the PLC may be ARMED: ' + $sentRef + '. ', [System.StringComparison]::Ordinal)) 'sent text, Reset route: begins "Arm did not take. Reset stopped before anything moved", says ARM was sent and the PLC may be ARMED, then the refusal'
+    Expect ($sentA.Contains('Nothing was enabled on the host side.') -and $sentR.Contains('Nothing was enabled on the host side.')) 'sent text: says that the host enabled nothing'
+    Expect ($sentA.EndsWith('Keep a hand on the E-stop: it is the only stop known to reach all three controllers.', [System.StringComparison]::Ordinal) -and $sentR.EndsWith('Keep a hand on the E-stop: it is the only stop known to reach all three controllers.', [System.StringComparison]::Ordinal)) 'sent text: ends with the E-stop line (the only stop known to reach all three controllers)'
+    Expect ((-not $sentA.Contains('Nothing was armed')) -and (-not $sentR.Contains('Nothing was armed')) -and (-not $sentA.Contains('was not armed')) -and (-not $sentR.Contains('was not armed')) -and (-not $sentA.Contains('already reports ARMED'))) 'sent text: never says that nothing was armed, that the PLC was not armed, or that it already reports ARMED'
+    Expect (($sentA -cne $sentR) -and ($sentA.Length -lt $sentR.Length)) 'sent text: the Reset route''s answer is the ARM route''s with its own lead'
+
     Set-DatumCase 'vendor-udp' $null
 }
 
@@ -309,7 +353,12 @@ $mutants = @(
     @{ id = 'M5'; fn = 'Test-HeadPlcBackendActive'; from = '$b -cne ''vendor-udp'''; to = '$true'; what = 'the vendor-udp exclusion of the backend test' },
     @{ id = 'M6'; fn = 'Test-HeadArmRefusalAlready'; from = 'return ([string]$refusal).StartsWith(''head_plc_not_armed: the head PLC already reports ARMED'', [System.StringComparison]::Ordinal)'; to = 'return $false'; what = 'the already-ARMED test (the false clause comes back)' },
     @{ id = 'M7'; fn = 'Test-HeadArmRefusalAlready'; from = 'return ([string]$refusal).StartsWith(''head_plc_not_armed: the head PLC already reports ARMED'', [System.StringComparison]::Ordinal)'; to = 'return $true'; what = 'the already-ARMED test (every refusal would get the new text)' },
-    @{ id = 'M8'; fn = 'Test-HeadArmRefusalAlready'; from = '[System.StringComparison]::Ordinal)'; to = '[System.StringComparison]::OrdinalIgnoreCase)'; what = 'the ordinal compare of the already-ARMED test' }
+    @{ id = 'M8'; fn = 'Test-HeadArmRefusalAlready'; from = '[System.StringComparison]::Ordinal)'; to = '[System.StringComparison]::OrdinalIgnoreCase)'; what = 'the ordinal compare of the already-ARMED test' },
+    @{ id = 'M9'; fn = 'Get-HeadArmSentRefusalText'; from = 'ARM was sent to the head PLC and the PLC may be ARMED: '; to = 'ARM was not sent to the head PLC and the PLC is not ARMED: '; what = 'the sent text saying that ARM was not sent (the false "nothing armed" claim)' },
+    @{ id = 'M10'; fn = 'Get-HeadArmSentRefusalText'; from = '$lead = ''Arm did not take. Reset stopped before anything moved: '''; to = '$lead = $lead'; what = 'the Reset lead of the sent text' },
+    @{ id = 'M11'; fn = 'Get-HeadArmSentRefusalText'; from = '$lead = ''Arm did not take. '''; to = '$lead = '''''; what = 'the journal literal "Arm did not take" at the start of the sent text' },
+    @{ id = 'M12'; fn = 'Get-HeadArmSentRefusalText'; from = ' Keep a hand on the E-stop: it is the only stop known to reach all three controllers.'; to = ''; what = 'the E-stop line of the sent text' },
+    @{ id = 'M13'; fn = 'Get-HeadArmSentRefusalText'; from = ' Nothing was enabled on the host side.'; to = ''; what = 'the host-side line of the sent text' }
 )
 $mutKilled = 0
 $mutTotal = 0
@@ -353,6 +402,46 @@ $script:verbose = $true
 if ($restoreFails -ne 0) { 'FAIL  (C) after the mutants the originals do not hold (' + $restoreFails + ' fail)'; $fails = $fails + 1 }
 else { '  ok    (C) the originals are restored after the mutants' }
 'mutants: ' + $mutKilled + ' killed of ' + $mutTotal
+
+# ============ (C2) mutants of the server's text: each is taken out of the routes' text and must fail Test-SentRoutes ============
+# The routes are not functions, so the mutants are text replacements of the first (the ARM route's) or the last (the Reset route's) occurrence in the server file.
+function Replace-Occurrence([string]$text, [string]$from, [string]$to, [bool]$last) {
+    $i = $text.IndexOf($from, [System.StringComparison]::Ordinal)
+    if ($last) { $i = $text.LastIndexOf($from, [System.StringComparison]::Ordinal) }
+    if ($i -lt 0) { return $null }
+    return ($text.Substring(0, $i) + $to + $text.Substring($i + $from.Length))
+}
+$sentBase = Test-SentRoutes $webText
+if ($sentBase.arm -and $sentBase.reset) { '  ok    (C2) the sent-route checks hold on the unmutated server text' } else { 'FAIL  (C2) the sent-route checks fail on the unmutated server text, so their mutants prove nothing'; $fails = $fails + 1 }
+# count: how often the text occurs in the server file (the indent of the Reset route's lines contains the ARM route's, so a shorter indent occurs in both).
+$sp16 = ' ' * 16
+$sp20 = ' ' * 20
+$sp24 = ' ' * 24
+$sp28 = ' ' * 28
+$routeMutants = @(
+    @{ id = 'R1'; route = 'arm'; last = $false; count = 2; from = 'if ([bool]$script:armRefusalSent) {'; to = 'if ($false) {'; what = 'the ARM route never answers with the sent text' },
+    @{ id = 'R2'; route = 'reset'; last = $true; count = 2; from = 'if ([bool]$script:armRefusalSent) {'; to = 'if ($false) {'; what = 'the Reset route never answers with the sent text' },
+    @{ id = 'R3'; route = 'arm'; last = $false; count = 2; from = $sp16 + '$script:armRefusalSent = $false' + "`n"; to = ''; what = 'the ARM route does not clear the flag before Invoke-Arm' },
+    @{ id = 'R4'; route = 'reset'; last = $true; count = 1; from = $sp20 + '$script:armRefusalSent = $false' + "`n"; to = ''; what = 'the Reset route does not clear the flag before Invoke-Arm' },
+    @{ id = 'R5'; route = 'arm'; last = $false; count = 1; from = '$false) $armRefCode' + "`n" + $sp24 + 'continue'; to = '$false) $armRefCode'; what = 'the ARM route falls through from the sent text to the other texts' },
+    @{ id = 'R6'; route = 'reset'; last = $true; count = 1; from = '$true) $armRefCode' + "`n" + $sp28 + 'continue'; to = '$true) $armRefCode'; what = 'the Reset route falls through from the sent text to the other texts' }
+)
+$routeKilled = 0
+foreach ($m in $routeMutants) {
+    $n = ([regex]::Matches($webText, [regex]::Escape($m.from))).Count
+    if ($n -ne [int]$m.count) {
+        'FAIL      invalid ' + $m.id + ': its text occurs ' + $n + ' times in the server file (' + $m.count + ' expected)'
+        $fails = $fails + 1
+        continue
+    }
+    $mt = Replace-Occurrence $webText $m.from $m.to ([bool]$m.last)
+    $r = Test-SentRoutes $mt
+    $other = 'arm'
+    if ([string]$m.route -ceq 'arm') { $other = 'reset' }
+    if ((-not [bool]$r[[string]$m.route]) -and [bool]$r[$other]) { '  killed    ' + $m.id + '  ' + $m.what; $routeKilled = $routeKilled + 1 }
+    else { 'FAIL      survived ' + $m.id + '  ' + $m.what; $fails = $fails + 1 }
+}
+'route mutants: ' + $routeKilled + ' killed of ' + $routeMutants.Count
 
 # ============ (D) step S14: the vacuum-on-stop policy, the readback after ARM and the pin on the arm sequence ============
 # WARNING: host software, not a safety function. A readback of ACTIVE_VALVE_POLICY is the PLC's word about a configuration word, not the state of a

@@ -649,7 +649,7 @@ try {
         if ([string]$d.op -ceq 'CLEAR_FAULT') {
             Check (($c.cfg -eq 0) -and ($c.arm -eq 0)) ('(C4) ... after a refused CLEAR_FAULT no CFG and no ARM was sent (' + $d.name + ')')
         } else {
-            Check (($c.cf -eq 1) -and ($c.cfg -eq 1) -and ($c.arm -eq 1) -and ($c.armGen -eq 0)) ('(C4) ... a refused ARM came after one CLEAR_FAULT and one CFG, and armgen was not recorded (' + $d.name + ')')
+            Check (($c.cf -eq 1) -and ($c.cfg -eq 1) -and ($c.arm -eq 1) -and ($c.armGen -eq -1) -and (-not $c.r.armSent)) ('(C4) ... a refused ARM came after one CLEAR_FAULT and one CFG, armgen was not recorded (it is still -1, the fresh link state; regression review rank 5), and armSent is false: the PLC said no, so it is not ARMED and the wrapper''s "nothing was armed" stands (' + $d.name + ')')
         }
     }
     $z = $r['cap_zero']
@@ -668,7 +668,7 @@ try {
 
     $g = Get-Case 'ignored'
     Check ((-not $g.clear.ok) -and ($g.clear.code -ceq 'head_plc_not_armed') -and (Test-WhyHas $g.clear 'does not show the latch cleared') -and (Test-WhyHas $g.clear 'WDOG_TRIPPED') -and ((Get-Sent $g.clear 'CFG') -eq 0)) ('(C4) CLEAR_FAULT accepted but the status still shows the latch: refused (the ticket is not the effect), no CFG (' + $g.clear.why + ')')
-    Check ((-not $g.arm.ok) -and (Test-WhyHas $g.arm 'does not show ARMED') -and ($g.arm.armGen -eq 0)) '(C4) ARM accepted but the status does not show ARMED: refused, and armgen was not recorded'
+    Check ((-not $g.arm.ok) -and (Test-WhyHas $g.arm 'does not show ARMED') -and ($g.arm.armGen -eq -1)) '(C4) ARM accepted but the status does not show ARMED: refused, and armgen was not recorded (still -1)'
 } catch {
     'FAIL  (C4) threw: ' + $_.Exception.Message
     $fails = $fails + 1
@@ -785,9 +785,13 @@ try {
 # above (C5) fire the stop at generation 0 for the two read-back refusals; these are the other exits of Complete-HeadPlcArmFailure. Every case reads the fake PLC itself
 # (its state four seconds after the refusal, its ARM count, the ARM that landed late) and not only the stop log, and the machine is left unarmed (the refused arm armed nothing).
 $script:c6Hook = $null
-function Invoke-ExitCase([string]$kind, [long]$gen0) {
+function Invoke-ExitCase([string]$kind, [long]$gen0, [long]$armGen0 = 0) {
     New-ArmWorld
     $script:headLink.stopGen = [long]$gen0
+    # Regression review fix (rank 5): the fresh link state has armGen -1, which withdraws the beat of a process that has never armed whatever the stop does. These cases are about the
+    # stop, so their world is one in which an earlier ARM of this process had completed at generation 0 (what the fresh state used to hold): the beat runs while stopGen equals armGen,
+    # and a PLC that is left ARMED is then kept armed only by a stop that did not move the generation. $armGen0 -1 is the fresh state (the case 'exit_lost_runs_fresh' below).
+    $script:headLink.armGen = [long]$armGen0
     $script:stopHook = $null
     $throwReadback = $false
     if ($kind -ceq 'late') { Set-HeadPlcSimArmLate 1200.0 }
@@ -828,6 +832,7 @@ foreach ($k in $script:exitKinds) {
     $script:caseDefs['exit_' + $k] = [scriptblock]::Create("Invoke-ExitCase '" + $k + "' 0")
 }
 $script:caseDefs['exit_readback_throws_g3'] = [scriptblock]::Create("Invoke-ExitCase 'readback_throws' 3")
+$script:caseDefs['exit_lost_runs_fresh'] = [scriptblock]::Create("Invoke-ExitCase 'lost_runs' 0 -1")
 $script:caseDefs['exit_lost_runs_g3'] = [scriptblock]::Create("Invoke-ExitCase 'lost_runs' 3")
 # The fake PLC's own state is the check: a stop that was fired leaves it STOP_LATCHED (it was latched by the stop leg), and an ARM that landed late after the stop is dropped.
 function Test-ExitStopped($c, [string]$src) {
@@ -836,30 +841,32 @@ function Test-ExitStopped($c, [string]$src) {
 }
 try {
     $e = Get-Case 'exit_late'
-    Check ((-not $e.ok) -and ($e.code -ceq 'head_plc_not_armed') -and (Test-WhyHas $e 'does not show ARMED') -and (Test-WhyHas $e 'stop')) ('(C6) a PLC that shows ARMED only after the 1 s wait: the sequence is refused, naming the status and the stop (' + $e.why + ')')
+    Check ((-not $e.ok) -and ($e.code -ceq 'head_plc_arm_unconfirmed') -and $e.r.armSent -and (Test-WhyHas $e 'does not show ARMED') -and (Test-WhyHas $e 'stop')) ('(C6) a PLC that shows ARMED only after the 1 s wait: the sequence is refused, naming the status and the stop (' + $e.why + ')')
     Check ((Test-ExitStopped $e 'arm_unconfirmed') -and ($e.armGen -eq 0)) '(C6) ... at stop generation 0 the stop leg was fired once with the reason arm_unconfirmed, the server''s generation moved, and armgen was not recorded'
     Check (($e.stateLater -ceq 'STOP_LATCHED') -and ($e.armCountLater -eq 0) -and ($e.lateArmed -eq 0) -and ($e.lateDropped -eq 1)) ('(C6) ... and the late ARM found a latched PLC and was dropped: the fake reads STOP_LATCHED four seconds on, with no ARM ever taken (' + $e.stateLater + ', ' + $e.armCountLater + ')')
     $l = Get-Case 'exit_lost_runs'
-    Check ((-not $l.ok) -and ($l.code -ceq 'head_plc_not_armed') -and (Test-WhyHas $l 'was lost') -and (Test-WhyHas $l 'stop') -and ($l.armCountNow -eq 1)) ('(C6) an ARM whose ticket is LOST after the PLC took it (the PLC IS armed): refused as unconfirmed (' + $l.why + ')')
+    Check ((-not $l.ok) -and ($l.code -ceq 'head_plc_arm_unconfirmed') -and $l.r.armSent -and (Test-WhyHas $l 'was lost') -and (Test-WhyHas $l 'stop') -and ($l.armCountNow -eq 1)) ('(C6) an ARM whose ticket is LOST after the PLC took it (the PLC IS armed): refused as unconfirmed (' + $l.why + ')')
     Check ((Test-ExitStopped $l 'arm_unconfirmed') -and ($l.armGen -eq 0)) '(C6) ... at stop generation 0 the stop was fired (arm_unconfirmed), and the PLC the host called unarmed is STOP_LATCHED four seconds later, not ARMED under a running beat'
+    $lf = Get-Case 'exit_lost_runs_fresh'
+    Check ((-not $lf.ok) -and (Test-ExitStopped $lf 'arm_unconfirmed') -and ($lf.armGen -eq -1) -and ($lf.armCountNow -eq 1)) '(C6) ... and in a process that never armed (armGen -1, the fresh state) the stop is fired all the same, the arm generation stays -1, and the PLC that took the ARM is not left ARMED (the generation test already withdrew the beat; regression review rank 5)'
     $ln = Get-Case 'exit_lost_noruns'
     Check ((-not $ln.ok) -and (Test-ExitStopped $ln 'arm_unconfirmed') -and ($ln.armCountNow -eq 0)) '(C6) an ARM whose ticket is LOST and which the PLC never took: the outcome is unknown to the host, so the stop is fired all the same'
     $tl = Get-Case 'exit_ticket_link'
-    Check ((-not $tl.ok) -and ($tl.code -ceq 'head_plc_link_down') -and (Test-WhyHas $tl 'lost while waiting for ARM') -and (Test-ExitStopped $tl 'arm_unconfirmed')) ('(C6) HL1 lost while the ARM ticket is awaited: refused as link down, and the stop was fired (' + $tl.why + ')')
+    Check ((-not $tl.ok) -and ($tl.code -ceq 'head_plc_arm_unconfirmed') -and $tl.r.armSent -and (Test-WhyHas $tl 'lost while waiting for ARM') -and (Test-ExitStopped $tl 'arm_unconfirmed')) ('(C6) HL1 lost while the ARM ticket is awaited: refused as link down, and the stop was fired (' + $tl.why + ')')
     $al = Get-Case 'exit_armed_link'
-    Check ((-not $al.ok) -and ($al.code -ceq 'head_plc_link_down') -and (Test-WhyHas $al 'lost while waiting for ARMED') -and (Test-ExitStopped $al 'arm_unconfirmed')) ('(C6) HL1 lost while ARMED is awaited: refused as link down, and the stop was fired (' + $al.why + ')')
+    Check ((-not $al.ok) -and ($al.code -ceq 'head_plc_arm_unconfirmed') -and $al.r.armSent -and (Test-WhyHas $al 'lost while waiting for ARMED') -and (Test-ExitStopped $al 'arm_unconfirmed')) ('(C6) HL1 lost while ARMED is awaited: refused as link down, and the stop was fired (' + $al.why + ')')
     $tt = Get-Case 'exit_ticket_timeout'
-    Check ((-not $tt.ok) -and ($tt.code -ceq 'head_plc_not_armed') -and (Test-WhyHas $tt 'did not finish within') -and (Test-ExitStopped $tt 'arm_unconfirmed')) ('(C6) an ARM ticket never answered within 3 s: refused as unconfirmed, and the stop was fired (' + $tt.why + ')')
+    Check ((-not $tt.ok) -and ($tt.code -ceq 'head_plc_arm_unconfirmed') -and $tt.r.armSent -and (Test-WhyHas $tt 'did not finish within') -and (Test-ExitStopped $tt 'arm_unconfirmed')) ('(C6) an ARM ticket never answered within 3 s: refused as unconfirmed, and the stop was fired (' + $tt.why + ')')
     $lg = Get-Case 'exit_leg_after_arm'
-    Check ((-not $lg.ok) -and ($lg.code -ceq 'head_plc_stop_leg_down') -and ($lg.stopGen -gt $lg.stopGenBefore) -and ($lg.stopGenLater -gt $lg.stopGenBefore) -and ($lg.armGen -eq 0)) ('(C6) the stop connection (#3) down once ARMED is seen: refused, and the server''s stop generation moved past the arm generation, so the beat stops (' + $lg.why + ')')
+    Check ((-not $lg.ok) -and ($lg.code -ceq 'head_plc_arm_unconfirmed') -and $lg.r.armSent -and ($lg.stopGen -gt $lg.stopGenBefore) -and ($lg.stopGenLater -gt $lg.stopGenBefore) -and ($lg.armGen -eq 0)) ('(C6) the stop connection (#3) down once ARMED is seen: refused, and the server''s stop generation moved past the arm generation, so the beat stops (' + $lg.why + ')')
     Check (($lg.stateLater -cne 'ARMED') -and (Test-WhyHas $lg 'stop')) '(C6) ... the PLC that was armed is not still ARMED four seconds on: with no beat its own watchdog tripped it (the stop could not leave, the beat is what was withdrawn)'
     $rt = Get-Case 'exit_readback_throws'
-    Check ((-not $rt.ok) -and ($rt.code -ceq 'head_plc_not_armed') -and (Test-WhyHas $rt 'stopped on an error: boom') -and ($rt.armCountNow -eq 1)) ('(C6) the readback throws after the PLC was armed: refused, the text names the error (' + $rt.why + ')')
+    Check ((-not $rt.ok) -and ($rt.code -ceq 'head_plc_arm_unconfirmed') -and $rt.r.armSent -and (Test-WhyHas $rt 'stopped on an error: boom') -and ($rt.armCountNow -eq 1)) ('(C6) the readback throws after the PLC was armed: refused, the text names the error (' + $rt.why + ')')
     Check ((Test-ExitStopped $rt 'arm_error') -and ($rt.stateLater -cne 'ARMED')) '(C6) ... at stop generation 0 the stop was fired (arm_error) and the PLC is not ARMED four seconds later'
     $r3 = Get-Case 'exit_readback_throws_g3'
     Check ((-not $r3.ok) -and ($r3.stopGenBefore -eq 3) -and (Test-ExitStopped $r3 'arm_error') -and ($r3.armGen -eq 3)) '(C6) ... the same at stop generation 3, where armgen = 3 had been recorded before the throw: the stop moves the generation past it'
     $tb = Get-Case 'exit_throw_before_arm'
-    Check ((-not $tb.ok) -and ($tb.code -ceq 'head_plc_not_armed') -and (Test-WhyHas $tb 'stopped on an error: pre-boom') -and ($tb.fires.Count -eq 0) -and ($tb.stopGen -eq $tb.stopGenBefore) -and ($tb.armCountNow -eq 0) -and ($tb.stateLater -cne 'STOP_LATCHED')) ('(C6) a throw BEFORE ARM was sent fires no stop and moves no generation (nothing was armed, so there is nothing to stop; the PLC is not latched by it) (' + $tb.why + ')')
+    Check ((-not $tb.ok) -and ($tb.code -ceq 'head_plc_not_armed') -and (-not $tb.r.armSent) -and (Test-WhyHas $tb 'stopped on an error: pre-boom') -and ($tb.fires.Count -eq 0) -and ($tb.stopGen -eq $tb.stopGenBefore) -and ($tb.armCountNow -eq 0) -and ($tb.stateLater -cne 'STOP_LATCHED')) ('(C6) a throw BEFORE ARM was sent fires no stop and moves no generation (nothing was armed, so there is nothing to stop; the PLC is not latched by it) (' + $tb.why + ')')
     $l3 = Get-Case 'exit_lost_runs_g3'
     Check ((-not $l3.ok) -and ($l3.stopGenBefore -eq 3) -and (Test-ExitStopped $l3 'arm_unconfirmed') -and ($l3.stateLater -cne 'ARMED')) '(C6) a lost ARM ticket at stop generation 3 fires the stop as well (the beat was already withdrawn there, armgen 0 against 3; the stop is the honest answer, not the beat)'
 } catch {
@@ -928,16 +935,16 @@ function Invoke-StopCase([string]$name) {
 foreach ($sc in $script:stopCases) { $script:caseDefs['stop_' + $sc.name] = [scriptblock]::Create("Invoke-StopCase '" + [string]$sc.name + "'") }
 try {
     $sf = Get-Case 'stop_served_flag'
-    Check ((-not $sf.ok) -and $sf.stopped -and (Test-WhyHas $sf 'a stop was served') -and ($sf.stopGen -eq $sf.stopGenBefore) -and ((Get-Sent $sf 'ARM') -eq 0) -and ($sf.armGen -eq 0)) ('(D) a stop that the poll reports served with the stop generation unmoved still ends the sequence, and no ARM follows (' + $sf.why + ')')
+    Check ((-not $sf.ok) -and $sf.stopped -and (Test-WhyHas $sf 'a stop was served') -and ($sf.stopGen -eq $sf.stopGenBefore) -and ((Get-Sent $sf 'ARM') -eq 0) -and ($sf.armGen -eq -1)) ('(D) a stop that the poll reports served with the stop generation unmoved still ends the sequence, and no ARM follows (' + $sf.why + ')')
     $sg = Get-Case 'stop_gen_only'
-    Check ((-not $sg.ok) -and $sg.stopped -and (Test-WhyHas $sg 'a stop was served') -and ($sg.stopGen -gt $sg.stopGenBefore) -and ((Get-Sent $sg 'ARM') -eq 0) -and ($sg.armGen -eq 0)) ('(D) a stop that moved the stop generation and was not reported by the poll still ends the sequence (the check after each wait), and no ARM follows (' + $sg.why + ')')
+    Check ((-not $sg.ok) -and $sg.stopped -and (Test-WhyHas $sg 'a stop was served') -and ($sg.stopGen -gt $sg.stopGenBefore) -and ((Get-Sent $sg 'ARM') -eq 0) -and ($sg.armGen -eq -1)) ('(D) a stop that moved the stop generation and was not reported by the poll still ends the sequence (the check after each wait), and no ARM follows (' + $sg.why + ')')
     foreach ($sc in $script:stopCases) {
         $c = Get-Case ('stop_' + $sc.name)
         Check ($c.hookFired -and (-not $c.ok) -and $c.stopped -and ($c.code -ceq 'head_plc_not_armed') -and (Test-WhyHas $c 'a stop was served') -and (Test-WhyHas $c ([string]$sc.wait))) ('(D) a stop served while waiting (' + $sc.name + '): the sequence ends as stopped, naming the stop and the wait (' + $c.why + ')')
         $none = $true
         foreach ($k in @($sc.none)) { if ((Get-Sent $c $k) -ne 0) { $none = $false } }
         if ($sc.ContainsKey('clr')) { if ((Get-Sent $c 'CLEAR_FAULT') -ne [int]$sc.clr) { $none = $false } }
-        Check ($none -and ($c.armGen -eq 0) -and (-not $c.resetWin) -and ($c.stopGen -gt $c.stopGenBefore) -and ($c.state -cne 'ARMED')) ('(D) ... nothing later was sent (' + (@($sc.none) -join ', ') + '), armgen was not recorded, the window is closed, the stop generation moved and the PLC does not read ARMED (' + $sc.name + ')')
+        Check ($none -and ($c.armGen -eq -1) -and (-not $c.resetWin) -and ($c.stopGen -gt $c.stopGenBefore) -and ($c.state -cne 'ARMED')) ('(D) ... nothing later was sent (' + (@($sc.none) -join ', ') + '), armgen was not recorded, the window is closed, the stop generation moved and the PLC does not read ARMED (' + $sc.name + ')')
     }
 } catch {
     'FAIL  (D) threw: ' + $_.Exception.Message
@@ -950,6 +957,7 @@ function Get-ArmState {
         armed = [bool]$script:machineState.armed; gantry = [bool]$script:machineState.gantry_enabled; feederHalt = [bool]$script:feederSync.halt; stopHalt = [bool]$script:stopSync.halt
         refusal = [string]$script:armRefusal; last = [string]$script:machineState.last; gmsg = [string]$script:armGantryMsg; call = $script:headPlcArmCall
         journal = @(Get-SimJournal 'arm').Count; plc = [string]$script:hpsim.state; needReset = [bool]$script:machineState.head_needs_reset
+        sent = [bool]$script:armRefusalSent
     }
 }
 $script:caseDefs['arm_refused'] = {
@@ -997,6 +1005,49 @@ $script:caseDefs['arm_call_once'] = {
     $s.firstRefusal = $script:firstRefusal
     return $s
 }
+# Regression review fix (new-gates-02, English half): $script:armRefusalSent says that the sequence failed AFTER ARM was written, so the routes may not say that nothing was armed.
+# The real sequence in a world where the ARM ticket is lost after the PLC took it (the PLC IS armed); a stub that reports armSent and one that does not, called one after the other
+# (the flag is set per call, never carried over); and the refusals before the write (the config write refused, a throw) leave it false.
+$script:caseDefs['arm_sent_real'] = {
+    New-ArmWorld
+    $script:headLink.armGen = [long]0
+    Set-HeadPlcSimLostNext $true 'ARM'
+    Set-HeadPlcSimLostRuns $true
+    $script:armRefusalSent = $false
+    Invoke-Arm
+    $s = Get-ArmState
+    $s.armCountNow = [long]$script:hpsim.armCount
+    return $s
+}
+$script:caseDefs['arm_sent_stub'] = {
+    New-ArmWorld
+    $out = @{}
+    & {
+        function Invoke-HeadPlcArm($call = $null) { return @{ ok = $false; code = 'head_plc_arm_unconfirmed'; why = 'stub sent'; stopped = $false; armSent = $true } }
+        Invoke-Arm
+        $out.first = Get-ArmState
+        $script:armRefusal = ''
+    }
+    # A throw sets no flag of its own, so a flag left by the call before would be read for it.
+    & {
+        function Invoke-HeadPlcArm($call = $null) { throw 'boom' }
+        Invoke-Arm
+        $out.thrown = Get-ArmState
+        $script:armRefusal = ''
+    }
+    & {
+        function Invoke-HeadPlcArm($call = $null) { return @{ ok = $false; code = 'head_plc_not_armed'; why = 'stub unsent'; stopped = $false; armSent = $false } }
+        Invoke-Arm
+        $out.second = Get-ArmState
+        $script:armRefusal = ''
+    }
+    & {
+        function Invoke-HeadPlcArm($call = $null) { return @{ ok = $false; code = 'head_plc_arm_unconfirmed'; why = 'stub sent again'; stopped = $false; armSent = $true } }
+        Invoke-Arm
+        $out.third = Get-ArmState
+    }
+    return $out
+}
 $script:caseDefs['arm_vendor'] = {
     New-ArmWorld
     $script:headBackend = 'vendor-udp'
@@ -1038,6 +1089,11 @@ try {
     $o = Get-Case 'arm_call_once'
     Check (($o.calls.Count -eq 2) -and ($o.calls[0] -is [hashtable]) -and ([string]$o.calls[0].source -ceq 'reset') -and ([string]$o.calls[0].restart_ack -ceq '2') -and ([string]$o.calls[0].stale_ack -ceq '17') -and ([string]$o.calls[0].fault_seen -ceq '7')) '(E) the Reset route''s answers reach the arm sequence in the first call'
     Check (($null -eq $o.afterFirst) -and ($null -eq $o.calls[1]) -and ($o.firstRefusal -ceq 'head_plc_unresolved_command: stub')) '(E) ... they are read once: the next Invoke-Arm sees none, and the refusal keeps the sequence''s own code'
+    Check ((-not $x.sent) -and (-not $k.sent) -and (-not $t.sent) -and (-not $n.sent)) '(E) a refusal before ARM was written (the config write refused, a throw), an accepted arm and an arm that did not show ARMED leave armRefusalSent false'
+    $sr = Get-Case 'arm_sent_real'
+    Check ($sr.sent -and ($sr.armCountNow -eq 1) -and $sr.refusal.StartsWith('head_plc_arm_unconfirmed: ') -and (-not $sr.armed) -and $sr.feederHalt -and $sr.stopHalt) ('(E) the real sequence with an ARM ticket lost after the PLC took it (the PLC IS armed): armRefusalSent is true, the refusal carries head_plc_arm_unconfirmed, and nothing was released or armed on the host (' + $sr.refusal + ')')
+    $ss = Get-Case 'arm_sent_stub'
+    Check ($ss.first.sent -and $ss.first.refusal.StartsWith('head_plc_arm_unconfirmed: stub sent') -and (-not $ss.thrown.sent) -and $ss.thrown.refusal.StartsWith('head_plc_not_armed: the head PLC arm sequence threw: boom') -and (-not $ss.second.sent) -and $ss.second.refusal.StartsWith('head_plc_not_armed: stub unsent') -and $ss.third.sent) '(E) armRefusalSent follows the sequence''s armSent per call: it is set after a sequence that sent ARM, cleared by the call that threw and by the one that did not send, and set again by the one after'
     $v = Get-Case 'arm_vendor'
     Check (($v.calledPlc -eq 0) -and $v.armed -and $v.last.StartsWith('ARMED - head, feeders and conveyor live.') -and ($v.refusal -ceq '')) '(E) vendor-udp: the head PLC arm sequence is not called and the line is the one it always was'
     $ob = Get-Case 'arm_other_backends'
@@ -1217,6 +1273,27 @@ Test-MutantW 'arm-submitted-never-recorded' 'Invoke-HeadPlcArm' '$armSubmitted =
 )
 Test-MutantW 'stop-fired-for-a-throw-before-arm' 'Invoke-HeadPlcArm' 'if ($armSubmitted) { try { $errRes = Complete-HeadPlcArmFailure $errRes ''arm_error'' } catch { } }' 'try { $errRes = Complete-HeadPlcArmFailure $errRes ''arm_error'' } catch { }' @(
     @{ name = 'a-throw-before-arm-fires-nothing'; run = { $t = Get-Case 'exit_throw_before_arm'; ($t.fires.Count -eq 0) -and ($t.stopGen -eq $t.stopGenBefore) } }
+)
+
+# ---- new-gates-02 (English half): the refusal records that ARM was sent, and carries its own code ----
+Test-MutantW 'arm-sent-not-recorded' 'Complete-HeadPlcArmFailure' '$res.armSent = $true' '$null = 0' @(
+    @{ name = 'an-exit-after-arm-says-arm-was-sent'; run = { $e = Get-Case 'exit_late'; [bool]$e.r.armSent } },
+    @{ name = 'the-invoke-arm-flag-follows'; run = { $s = Get-Case 'arm_sent_real'; [bool]$s.sent } }
+)
+Test-MutantW 'unconfirmed-code-not-used' 'Complete-HeadPlcArmFailure' '$res.code = ''head_plc_arm_unconfirmed''' '$null = 0' @(
+    @{ name = 'an-exit-after-arm-is-not-head-plc-not-armed'; run = { $e = Get-Case 'exit_late'; $e.code -ceq 'head_plc_arm_unconfirmed' } },
+    @{ name = 'a-lost-link-after-arm-is-not-head-plc-link-down'; run = { $e = Get-Case 'exit_armed_link'; $e.code -ceq 'head_plc_arm_unconfirmed' } },
+    @{ name = 'a-leg-down-after-arm-is-not-head-plc-stop-leg-down'; run = { $e = Get-Case 'exit_leg_after_arm'; $e.code -ceq 'head_plc_arm_unconfirmed' } }
+)
+Test-MutantW 'config-mismatch-code-remapped' 'Complete-HeadPlcArmFailure' '@(''head_plc_not_armed'', ''head_plc_link_down'', ''head_plc_stop_leg_down'') -ccontains' '@(''head_plc_not_armed'', ''head_plc_link_down'', ''head_plc_stop_leg_down'', ''head_plc_config_mismatch'', ''valve_policy_mismatch'') -ccontains' @(
+    @{ name = 'the-readback-refusals-keep-their-own-codes'; run = { $w = Get-Case 'rb_wdog'; $q = Get-Case 'rb_policy'; ($w.code -ceq 'head_plc_config_mismatch') -and ($q.code -ceq 'valve_policy_mismatch') -and $w.r.armSent -and $q.r.armSent } }
+)
+Test-MutantW 'arm-sent-not-passed-to-the-routes' 'Invoke-Arm' '$script:armRefusalSent = [bool]$hpRes.armSent' '$null = 0' @(
+    @{ name = 'the-flag-follows-the-sequence'; run = { $s = Get-Case 'arm_sent_real'; $s.sent } },
+    @{ name = 'the-flag-follows-the-stub'; run = { $ss = Get-Case 'arm_sent_stub'; $ss.first.sent -and $ss.third.sent } }
+)
+Test-MutantW 'arm-sent-flag-not-cleared-per-call' 'Invoke-Arm' '        $script:armRefusalSent = $false' '        $null = 0' @(
+    @{ name = 'a-call-that-threw-is-not-read-with-the-last-flag'; run = { $ss = Get-Case 'arm_sent_stub'; (-not $ss.thrown.sent) } }
 )
 
 # ---- the waits ----

@@ -123,6 +123,7 @@ function Get-HpMoveMs([double]$delta, [double]$spd, [double]$acc) {
 # sequence and the Reset declaration would leave (all counts valid at 0, ARMED, r8 declared) is taken as the start, and the model's head frame count is
 # noted. The caller has brought the world up under vendor-udp before this (Reset-SimWorld); frames after this call go to the PLC and not to the head model.
 # Options: zPpm (the PLC's counts per mm, default 100), zSpeed, zAccel, rSpeed, rAccel, r8Declared (default true), boot (BOOT_COUNT, default 1).
+# armGen (the link's arm generation; default: the stop generation when the PLC starts ARMED, else -1, see below).
 function Install-HeadPlcSim([hashtable]$o = @{}) {
     if ($null -eq $o) { $o = @{} }
     # The backstop in Zmc-Exec tests every command against the server's motion-verb pattern, and an unset pattern matches EVERY command: the caller
@@ -277,6 +278,11 @@ function Install-HeadPlcSim([hashtable]$o = @{}) {
         if ($hp0.state -ceq 'FAULT') { if ([long]$hp0.fault -eq 0) { $hp0.fault = [long]1 }; $hp0.cause = 'FAULT' }
         $script:headPlcBootAck = [long]$boot
     }
+    # Regression review fix (rank 5): the link state now starts with armGen -1, "this process has not completed an ARM", and the lease line then carries an arm generation that never equals
+    # the stop generation, so the real sidecar would hold the beat. This fake models that beat condition, so a world that starts ARMED stands for the state the arm sequence leaves: the
+    # arm generation is the stop generation it began under (0 here). The option armGen overrides it; armGen = -1 is a PLC that reads ARMED which this process never armed.
+    if ($o.ContainsKey('armGen')) { $hl.armGen = [long]$o.armGen }
+    elseif ([string]$script:hpsim.state -ceq 'ARMED') { $hl.armGen = [long]$hl.stopGen }
     [void]$script:hpsim.out.Add('LINK st=up ack_seq=0 mb_seq=0')
     [MachineSim]::OnStep = [Action]{ if ($null -ne $script:hpsim.prevOnStep) { $script:hpsim.prevOnStep.Invoke() }; Step-HeadPlcSim }
 }

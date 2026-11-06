@@ -1260,10 +1260,13 @@ function Start-HeadNetWatch {
 
 # Combined review fix (g1 item 24): whether a JSON text is exactly one strict JSON object, as the text itself, before it is parsed. Returns '' when it is, else the
 # reason. ConvertFrom-Json is lenient under pwsh 7 (it unrolls a one-element top-level array into its element, and takes comments, trailing commas and single
-# quotes) and strict under Windows PowerShell 5.1 and in the Rust and Python readers of the same file, so the same file could select plc-sim on one machine and be
-# refused on another, and the Rust console would read it as not vendor-udp. The checks: the text begins with an opening brace, nothing but white space follows the
-# object that brace opens, no comment, no single-quoted string, no comma before a closing bracket or where a value is needed, and no bare word but true, false and
-# null. It decides nothing else: ConvertFrom-Json still has to parse what this lets through. Reads nothing, sends nothing.
+# quotes), and the Rust and Python readers of the same file are strict, so the same file could select plc-sim here and be refused there, and the Rust console would
+# read it as not vendor-udp. How strict ConvertFrom-Json is under Windows PowerShell 5.1 is not verified here (it is a different parser, and no 5.1 run is part of these
+# checks), so this filter does not rely on it: it applies the strict rules to the text itself, the same on every PowerShell. The checks: the text begins with an opening
+# brace, nothing but white space follows the object that brace opens, no comment, no single-quoted string, no comma before a closing bracket or where a value is needed, and no
+# bare word but true, false and null. Regression review fix (rank 22): and every number is in the JSON number grammar (no leading zero or plus sign, no hexadecimal, no bare
+# fraction, no trailing dot, no -Infinity), and no string holds a raw character below 0x20 (a tab or a line break must be escaped). It decides nothing else: ConvertFrom-Json still
+# has to parse what this lets through. Reads nothing, sends nothing.
 function Test-HeadStrictObjectText([string]$text) {
     if ([string]::IsNullOrEmpty($text)) { return 'the text is empty' }
     $n = $text.Length
@@ -1276,7 +1279,12 @@ function Test-HeadStrictObjectText([string]$text) {
     while ($i -lt $n) {
         $code = [int]$text[$i]
         if ($inStr) {
-            if ($code -eq 92) { $i = $i + 2; continue }
+            if ($code -lt 32) { return 'a string holds a raw control character (JSON requires it escaped)' }
+            if ($code -eq 92) {
+                if (($i + 1 -lt $n) -and ([int]$text[$i + 1] -lt 32)) { return 'a string holds a raw control character (JSON requires it escaped)' }
+                $i = $i + 2
+                continue
+            }
             if ($code -eq 34) { $inStr = $false; $last = 'v' }
             $i++
             continue
@@ -1321,6 +1329,8 @@ function Test-HeadStrictObjectText([string]$text) {
             $first = [int]$tok[0]
             if ((($first -ge 65) -and ($first -le 90)) -or (($first -ge 97) -and ($first -le 122))) {
                 if (($tok -cne 'true') -and ($tok -cne 'false') -and ($tok -cne 'null')) { return 'it holds a bare word that is not true, false or null' }
+            } elseif (-not [regex]::IsMatch($tok, '\A-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?\z')) {
+                return 'it holds a number that is not in the JSON number grammar'
             }
             $last = 'v'
             $i = $j
@@ -1859,7 +1869,10 @@ function Test-HeadPlcNozzleParked([int]$nozzle) {
 # The believed Z count of a nozzle (section 3.3, site 4). A pending Z (a move ticket on its axis that is SUBMITTED, QUEUED or WRITING, or
 # ACKED and not yet DONE) is believed at the deeper of its old count and its target: the more negative count. A count that is not valid
 # is unknown whatever is pending, and returns $null: the caller treats an unknown nozzle as down (strict under plc).
-function Get-HeadPlcBelievedZCount($tickets, [int]$nozzle, [bool]$countValid, [long]$readCount) {
+# Regression review fix (rank 1, docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: headplc"): with the newest status in $fields an ACKED move counts only while it is in
+# flight (Test-HeadPlcTicketInFlight), so a move that a stop aborted, which stays ACKED for good, no longer holds the belief at its deeper target; the count the PLC reports decides.
+# Without $fields every ACKED ticket counts, as before (fail closed). A nozzle whose move was aborted is also marked suspect by Update-HeadPlcSuspect, and a suspect count is not valid.
+function Get-HeadPlcBelievedZCount($tickets, [int]$nozzle, [bool]$countValid, [long]$readCount, $fields = $null) {
     $axis = $nozzle - 1
     $deepest = $null
     if ($null -ne $tickets) {
@@ -1868,6 +1881,7 @@ function Get-HeadPlcBelievedZCount($tickets, [int]$nozzle, [bool]$countValid, [l
             if ([string]$t.kind -cne 'move') { continue }
             $st = [string]$t.state
             if (@('SUBMITTED', 'QUEUED', 'WRITING', 'ACKED') -cnotcontains $st) { continue }
+            if ((@($t.axes) -contains $axis) -and (-not (Test-HeadPlcTicketInFlight $t $fields $axis))) { continue }
             $axes = @($t.axes)
             for ($i = 0; $i -lt $axes.Count; $i++) {
                 if ([int]$axes[$i] -ne $axis) { continue }
@@ -1883,13 +1897,29 @@ function Get-HeadPlcBelievedZCount($tickets, [int]$nozzle, [bool]$countValid, [l
     return [long]$deepest
 }
 
+# Regression review fix (rank 7): whether a LOST valve-ON ticket still holds its valve believed ON. It holds until a status SAMPLED after the loss was learned exists
+# ($statusAtMs, the clock of Get-MonoMs, is the sample time recvMs - ageMs of the newest ST; the ticket's lostAt is stamped by Set-HeadPlcTicketState on the same clock). From such a
+# status the VALVE_STATE readback decides, as it does for every valve. A ticket with no lostAt, and a call with no status time, hold (fail closed). A status sampled before the
+# loss was learned does not release it: the write may have landed after that sample. The loss says only that nobody can say whether the write reached the PLC. Pure.
+function Test-HeadPlcLostValveHolds($t, [double]$statusAtMs) {
+    if ($null -eq $t) { return $false }
+    $lostAt = -1.0
+    if ($null -ne $t.lostAt) { try { $lostAt = [double]$t.lostAt } catch { $lostAt = -1.0 } }
+    if ($lostAt -lt 0.0) { return $true }
+    if ($statusAtMs -lt 0.0) { return $true }
+    return ($statusAtMs -le $lostAt)
+}
+
 # The believed ON state of a valve (section 3.3, site 5). A pending VALVE-ON (SUBMITTED, QUEUED or WRITING) counts as ON from submit. After
 # that the VALVE_STATE readback decides, so a valve-OFF stays ON until the readback reads 0.
 # Combined review fix (g1 item 6): the newest ACKED valve ticket that names the nozzle, when it is an ON, also counts as ON until a status that has consumed its SEQ
 # (ack_seq at or beyond it, by the serial compare) arrives: a status sampled before the ACK can show the bit clear, and that stale reading used to overrule the ACK
 # and give a false "closed". Without a status, or without a SEQ on the ticket, it counts (fail closed). Only the newest ACKED ticket of the nozzle is read, so an
 # old one cannot come back round the 16-bit SEQ. The OFF direction is as it was: an OFF stays ON until the readback reads 0.
-function Get-HeadPlcBelievedValveOn($tickets, [int]$nozzle, $fields) {
+# Regression review fix (rank 7): a LOST valve-ON ticket newer than the newest ACKED ticket that names the nozzle also counts as ON (Test-HeadPlcLostValveHolds) until a status
+# sampled after the loss ($statusAtMs) exists; a later ACKED ticket on the nozzle decides instead, as for any other. Every such ticket counts, not only the newest one, because a LOST
+# ON followed by a LOST OFF cannot say which of the two the PLC took. A LOST OFF needs no rule: it stays ON by the readback. Fail closed: this can only keep a valve believed ON.
+function Get-HeadPlcBelievedValveOn($tickets, [int]$nozzle, $fields, [double]$statusAtMs = -1.0) {
     $bit = Get-HeadPlcValveMask $nozzle
     if ($bit -lt 0) { return $false }
     $readback = Get-HeadPlcNumField $fields 'valve_state'
@@ -1897,14 +1927,22 @@ function Get-HeadPlcBelievedValveOn($tickets, [int]$nozzle, $fields) {
     if ($readback -ge 0) { $readOn = ((($readback -band $bit) -ne 0)) }
     $ackedId = [long]-1
     $acked = $null
+    $lostOn = @()
     if ($null -ne $tickets) {
         foreach ($key in @($tickets.Keys)) {
             $t = $tickets[$key]
             if ([string]$t.kind -cne 'valve') { continue }
             $st = [string]$t.state
             if (($st -ceq 'ACKED') -and ((([long]$t.mask) -band $bit) -ne 0) -and ([long]$key -gt $ackedId)) { $ackedId = [long]$key; $acked = $t }
+            # Regression review fix (rank 7): a valve-ON that ended LOST (the link dropped while it was WRITING, or the session ended) may or may not have reached the PLC.
+            if (($st -ceq 'LOST') -and ((([long]$t.value) -band $bit) -ne 0)) { $lostOn += @{ id = [long]$key; t = $t } }
             if (@('SUBMITTED', 'QUEUED', 'WRITING') -cnotcontains $st) { continue }
             if ((([long]$t.value) -band $bit) -ne 0) { return $true }
+        }
+    }
+    foreach ($lo in $lostOn) {
+        if (([long]$lo.id) -gt $ackedId) {
+            if (Test-HeadPlcLostValveHolds $lo.t $statusAtMs) { return $true }
         }
     }
     if (($null -ne $acked) -and ((([long]$acked.value) -band $bit) -ne 0)) {
@@ -2023,7 +2061,10 @@ function Test-HeadPlcAxisPending($tickets, [int]$axis, $fields = $null) {
 
 # The host height (steps, positive down) that the newest pending absolute Z move on an axis goes to, or $null when none is pending. The next
 # move starts from it, so two up moves in flight do not both start from the same height (the vendor record holds the deeper height meanwhile).
-function Get-HeadPlcPendingZHostTarget($tickets, [int]$axis) {
+# Regression review fix (rank 1): with the newest status in $fields only a move that is in flight (Test-HeadPlcTicketInFlight) gives a base, so the move that a stop aborted, which stays
+# ACKED for good, no longer sets the base of every later move on the axis (a 30 mm Z down was refused z_travel_limit, and a 30 mm Z up built a MOVE_ABS that descends). Without $fields
+# every ACKED ticket counts, as before (fail closed).
+function Get-HeadPlcPendingZHostTarget($tickets, [int]$axis, $fields = $null) {
     if ($null -eq $tickets) { return $null }
     $bestId = [long]-1
     $best = $null
@@ -2034,6 +2075,7 @@ function Get-HeadPlcPendingZHostTarget($tickets, [int]$axis) {
         if (@('SUBMITTED', 'QUEUED', 'WRITING', 'ACKED') -cnotcontains [string]$t.state) { continue }
         if ($null -eq $t.hostTarget) { continue }
         if (-not (@($t.axes) -contains $axis)) { continue }
+        if (-not (Test-HeadPlcTicketInFlight $t $fields $axis)) { continue }
         if ([long]$t.id -gt $bestId) { $bestId = [long]$t.id; $best = [long]$t.hostTarget }
     }
     return $best
@@ -2067,7 +2109,7 @@ function New-HeadPlcZMoveOp([int]$noz, [long]$steps, [long]$curHost, $hostPpm, $
         if ($win -cne '') { return (New-HeadPlcRefusal 'head_plc_window' ('nozzle ' + [string]$noz + ': ' + $win + '. Nothing was sent.')) }
         return @{ ok = $true; code = ''; why = ''; body = ''; op = 'MOVE_REL'; axes = @($axis); targets = @($delta); speeds = @([long]$zSpeed); accels = @([long]$zAccel); deltas = @($delta); hostTarget = $null; known = $false }
     }
-    $base = Get-HeadPlcPendingZHostTarget $tickets $axis
+    $base = Get-HeadPlcPendingZHostTarget $tickets $axis $fields
     if ($null -eq $base) { $base = $curHost }
     $targetHost = [long]$base + $steps
     # Combined review fix (r1 item 52): the vendor path's two host bounds, which the PLC branch skipped. A known height has a top (0) and a depth limit ($maxDownMm, mm, positive down; null where the
@@ -2083,7 +2125,7 @@ function New-HeadPlcZMoveOp([int]$noz, [long]$steps, [long]$curHost, $hostPpm, $
         return (New-HeadPlcRefusal 'z_travel_limit' ('Nozzle ' + [string]$noz + ' would go above Z home (top): it is ' + [string][Math]::Round([double]$base / [double]$hostPpm, 2) + ' mm down, move up at most that much. Nothing was sent.'))
     }
     $targetCount = [long](ConvertTo-HeadPlcCount ([double]$targetHost / [double]$hostPpm) $plcPpm)
-    $believed = Get-HeadPlcBelievedZCount $tickets $noz $true ([long]$counts[$axis])
+    $believed = Get-HeadPlcBelievedZCount $tickets $noz $true ([long]$counts[$axis]) $fields
     $delta = [long]$targetCount - [long]$believed
     $win = Test-HeadPlcWindow ([long]$zSpeed) ([long]$zAccel) $delta
     if ($win -cne '') { return (New-HeadPlcRefusal 'head_plc_window' ('nozzle ' + [string]$noz + ': ' + $win + '. Nothing was sent.')) }
@@ -2118,7 +2160,7 @@ function Get-HeadPlcZSyncPlan($tickets, $fields, $hostPpm, $plcPpm) {
         $axis = $n - 1
         $row = @{ nozzle = $n; set = $false; steps = [long]0 }
         # Step S11e: a suspect count is not copied into the vendor record (z_known, not the bit alone).
-        if (($null -ne $counts) -and (Test-HeadPlcCountValid $fields $axis $true) -and (-not (Test-HeadPlcAxisPending $tickets $axis))) {
+        if (($null -ne $counts) -and (Test-HeadPlcCountValid $fields $axis $true) -and (-not (Test-HeadPlcAxisPending $tickets $axis $fields))) {
             $h = ConvertFrom-HeadPlcCount ([long]$counts[$axis]) $hostPpm $plcPpm
             if ($null -ne $h) { $row.set = $true; $row.steps = [long]$h }
         }
@@ -2571,8 +2613,12 @@ function Get-HeadLinkHelloLine([string]$token, [int]$serverPid, [int]$mainTid) {
 # [Step S11c: Step-HeadPlcLink now sends the link's resetWin and armGen, which only the arm sequence sets.]
 # Step S10b (section 5.1): fit= is the Z axes of the fitted nozzles (bit a for axis a), and r8ok= the parked nozzles' declaration (decision 17,
 # pending). The sidecar reads an absent fit as all eight axes and an absent r8ok as no declaration.
+# Regression review fix (rank 5): the link state now starts with armGen -1, "this process has not completed an ARM". The sidecar reads the two generations as digits only (head_link_service.py,
+# _digits refuses a sign), and it holds the beat while they differ outside the Reset window (stop_since_arm). A negative armGen is therefore written as stopGen + 1, which never equals the
+# stop generation, so a process that has neither armed nor stopped does not keep a PLC that reads ARMED beating. Once an ARM completes armGen is the stop generation it began under, as before.
 function Get-HeadLinkLeaseLine([long]$n, [int]$tid, [bool]$resetWin, [long]$stopGen, [long]$armGen, [int]$fit, [bool]$r8ok) {
     $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    if ($armGen -lt 0) { $armGen = $stopGen + 1 }
     $rw = '0'
     if ($resetWin) { $rw = '1' }
     $r8 = '0'
@@ -2742,9 +2788,17 @@ function Get-HeadPlcReconnectRefusal([bool]$runActive, [bool]$armed) {
 }
 
 # The interpreter path must be absolute (section 2.2). Whether the file exists is checked when the sidecar is started.
+# Regression review fix (rank 21): [System.IO.Path]::IsPathRooted throws ArgumentException on .NET Framework (Windows PowerShell 5.1) for a quote, a less-than or greater-than sign, a
+# pipe or a control character, and does not throw under pwsh 7, so the resolver (which calls this unguarded) threw under 5.1 and the server reported 'resolver threw' where it should
+# refuse. Those characters cannot be in a Windows path, so they are refused here, by the text, the same on both; and the call itself is guarded, so no other exception can escape either.
+# Either way the answer is $false (the plc path is refused, fail closed). Pure.
 function Test-HeadLinkPython([string]$python) {
     if ([string]::IsNullOrEmpty($python)) { return $false }
-    return [System.IO.Path]::IsPathRooted($python)
+    foreach ($ch in $python.ToCharArray()) {
+        $c = [int]$ch
+        if (($c -lt 32) -or ($c -eq 34) -or ($c -eq 60) -or ($c -eq 62) -or ($c -eq 124)) { return $false }
+    }
+    try { return [bool][System.IO.Path]::IsPathRooted($python) } catch { return $false }
 }
 
 # The settings of the start, from head-backend.json: the PLC's address and port (checked by Read-HeadPlcStopEndpoint), the mode (the backend
@@ -2889,7 +2943,7 @@ function New-HeadLinkState {
         nextId = 0; tickets = @{}; tokenAnswers = @{}; inbuf = ''; st = $null; linkUp = $false; linkWhy = ''; contractBad = $false
         unresolved = $null; restart = $null; malformed = 0; unhandled = 0; stepBusy = $false; wasArmed = $false; epochBase = [long]0; bootBase = [long]0
         lastDrainMs = -1.0; journal = (New-Object System.Collections.ArrayList)
-        resetWin = $false; armGen = [long]0; unresolvedRefused = $false
+        resetWin = $false; armGen = [long]-1; unresolvedRefused = $false
         epochSeen = [long]-1; epochAtMs = -1.0 }
 }
 
@@ -3002,6 +3056,13 @@ function Set-HeadPlcTicketState($ticket, [string]$state, [string]$why) {
     if (Test-HeadPlcTicketEnded $state) {
         $ticket.state = $state
         $ticket.why = $why
+        # Regression review fix (rank 7): the time this server learned that the ticket was LOST, on the clock of New-HeadPlcTicket's born. A LOST valve-ON is believed ON until a
+        # status sampled after this time exists (Get-HeadPlcBelievedValveOn). Left unstamped where no clock is loaded, and an unstamped loss holds (fail closed).
+        if ($state -ceq 'LOST') {
+            $lostAt = -1.0
+            if ($null -ne ${function:Get-MonoMs}) { try { $lostAt = [double](Get-MonoMs) } catch { $lostAt = -1.0 } }
+            $ticket.lostAt = $lostAt
+        }
         return $true
     }
     $newRank = Get-HeadPlcTicketRank $state
@@ -3138,18 +3199,43 @@ function Close-HeadPlcSessionTickets($hl) {
 # is not among the newest HeadPlcTicketKeepNewest ids. Never removed: a ticket with no born time; the newest move ticket per axis in a state that Get-HeadPlcAbortSpan reads (so
 # the span it gives is the same); a LOST move ticket whose suspect mark is not noted yet; and every id in $keepIds (the Z tickets that wait_z names). An id that is not in the table
 # resolves as it does for an unknown one: REFUSED (Get-HeadPlcTicketState) and, for a wait_z, lost. Sends nothing. $nowMs is the server's monotonic clock. Returns the number removed.
+# Regression review fixes (ranks 4, 6 and 7): (rank 4) a valve ticket ends ACKED and never DONE (the sidecar writes 'DONE is never written here' for a VALVE_SET), so none was ever removed.
+# An ACKED valve ticket now goes as the others do (older than HeadPlcTicketKeepMs, outside the newest HeadPlcTicketKeepNewest ids) once every valve bit its mask names has a newer ACKED
+# valve ticket, because Get-HeadPlcBelievedValveOn reads only the newest ACKED ticket of a nozzle. (rank 6) The newest SET_COUNT ticket per axis is never removed (Get-HeadPlcAbortSpan
+# ignores the moves older than it). (rank 7) A LOST valve-ON ticket is kept while Get-HeadPlcBelievedValveOn still reads it: no newer ACKED ticket on its bits, and no status sampled
+# after the loss yet.
 function Remove-HeadPlcOldTickets($hl, [double]$nowMs, $keepIds = $null) {
     if (($null -eq $hl) -or ($null -eq $hl.tickets)) { return 0 }
     $tickets = $hl.tickets
     if ([int]$tickets.Count -le [int]$script:HeadPlcTicketPruneAbove) { return 0 }
     $maxId = [long]0
     $newestOnAxis = @{}
+    $newestSetCount = @{}
+    $newestAckedValve = @{}
     foreach ($key in @($tickets.Keys)) {
         $id = [long]$key
         if ($id -gt $maxId) { $maxId = $id }
         $t = $tickets[$key]
-        if ([string]$t.kind -cne 'move') { continue }
+        $kind = [string]$t.kind
         $st = [string]$t.state
+        if (($kind -ceq 'valve') -and ($st -ceq 'ACKED')) {
+            for ($b = 0; $b -lt 31; $b++) {
+                if ((([long]$t.mask) -band ([long]1 -shl $b)) -eq 0) { continue }
+                $bk = [string]$b
+                if ((-not $newestAckedValve.ContainsKey($bk)) -or ([long]$newestAckedValve[$bk] -lt $id)) { $newestAckedValve[$bk] = $id }
+            }
+            continue
+        }
+        if (($kind -ceq 'cmd') -and ([string]$t.op -ceq 'SET_COUNT')) {
+            if (@('WRITING', 'ACKED', 'DONE', 'LOST') -ccontains $st) {
+                foreach ($a in @($t.axes)) {
+                    $ak = [string][int]$a
+                    if ((-not $newestSetCount.ContainsKey($ak)) -or ([long]$newestSetCount[$ak] -lt $id)) { $newestSetCount[$ak] = $id }
+                }
+            }
+            continue
+        }
+        if ($kind -cne 'move') { continue }
         if (($st -cne 'ACKED') -and ($st -cne 'DONE') -and ($st -cne 'WRITING') -and ($st -cne 'LOST')) { continue }
         foreach ($a in @($t.axes)) {
             $ak = [string][int]$a
@@ -3158,6 +3244,9 @@ function Remove-HeadPlcOldTickets($hl, [double]$nowMs, $keepIds = $null) {
     }
     $protect = @{}
     foreach ($v in @($newestOnAxis.Values)) { $protect[[string][long]$v] = $true }
+    foreach ($v in @($newestSetCount.Values)) { $protect[[string][long]$v] = $true }
+    $statusAt = -1.0
+    if ($null -ne $hl.st) { $statusAt = [double]$hl.st.recvMs - [double]$hl.st.ageMs }
     if ($null -ne $keepIds) { foreach ($k in @($keepIds)) { $protect[[string][long]$k] = $true } }
     $removed = 0
     foreach ($key in @($tickets.Keys)) {
@@ -3165,8 +3254,18 @@ function Remove-HeadPlcOldTickets($hl, [double]$nowMs, $keepIds = $null) {
         if ($protect.ContainsKey([string]$id)) { continue }
         if ($id -gt ($maxId - [long]$script:HeadPlcTicketKeepNewest)) { continue }
         $t = $tickets[$key]
-        if (@('DONE', 'REFUSED', 'EXPIRED', 'LOST', 'DROPPED') -cnotcontains [string]$t.state) { continue }
+        $isValve = ([string]$t.kind -ceq 'valve')
+        if ($isValve -and ([string]$t.state -ceq 'ACKED')) {
+            # Rank 4: an ACKED valve ticket is read only while it is the newest ACKED one on a bit of its mask.
+            if (-not (Test-HeadPlcValveSuperseded $newestAckedValve $id ([long]$t.mask))) { continue }
+        } elseif (@('DONE', 'REFUSED', 'EXPIRED', 'LOST', 'DROPPED') -cnotcontains [string]$t.state) {
+            continue
+        }
         if (([string]$t.kind -ceq 'move') -and ([string]$t.state -ceq 'LOST') -and (-not [bool]$t.suspectNoted)) { continue }
+        if ($isValve -and ([string]$t.state -ceq 'LOST') -and (([long]$t.value) -ne 0)) {
+            # Rank 7: a LOST valve-ON that the belief still reads stays.
+            if ((-not (Test-HeadPlcValveSuperseded $newestAckedValve $id (([long]$t.value) -bor ([long]$t.mask)))) -and (Test-HeadPlcLostValveHolds $t $statusAt)) { continue }
+        }
         $bornRaw = $t.born
         if ($null -eq $bornRaw) { continue }
         $born = [double]$bornRaw
@@ -3176,6 +3275,19 @@ function Remove-HeadPlcOldTickets($hl, [double]$nowMs, $keepIds = $null) {
         $removed = $removed + 1
     }
     return $removed
+}
+
+# Regression review fix (rank 4): whether every valve bit in $mask has an ACKED valve ticket newer than $id ($newestAckedValve maps a bit number, as a string, to the newest ACKED valve
+# ticket id that names it). Get-HeadPlcBelievedValveOn reads only the newest ACKED ticket of a nozzle and a LOST ticket only when it is newer than that one, so a superseded valve ticket
+# is never read again. A mask with no bit names no nozzle and counts as superseded. Pure.
+function Test-HeadPlcValveSuperseded($newestAckedValve, [long]$id, [long]$mask) {
+    for ($b = 0; $b -lt 31; $b++) {
+        if (($mask -band ([long]1 -shl $b)) -eq 0) { continue }
+        $bk = [string]$b
+        if (-not $newestAckedValve.ContainsKey($bk)) { return $false }
+        if ([long]$newestAckedValve[$bk] -le $id) { return $false }
+    }
+    return $true
 }
 
 # The state of a ticket of the head PLC link, by id. A ticket that is not in the table answers REFUSED with no_ticket, so that a wait does not
@@ -3812,7 +3924,7 @@ function Test-HeadPlcNozzleBelievedDown([int]$nozzle, $fields, $tickets, [double
     $countValid = (($null -ne $counts) -and (Test-HeadPlcCountValid $fields ($nozzle - 1) $true))
     $read = [long]0
     if ($countValid) { $read = [long]$counts[$nozzle - 1] }
-    $believed = Get-HeadPlcBelievedZCount $tickets $nozzle $countValid $read
+    $believed = Get-HeadPlcBelievedZCount $tickets $nozzle $countValid $read $fields
     if ($null -eq $believed) { return $true }
     # Not named $host: that is a read-only automatic variable in PowerShell, and the assignment threw (caught by the caller, so every belief read down).
     $hostSteps = ConvertFrom-HeadPlcCount ([long]$believed) $hostPpm $plcPpm
@@ -4049,8 +4161,11 @@ $script:HeadPlcArmVerdictMs = 2000       # the stop leg's verdict for the sequen
 $script:HeadPlcArmStepMs = 20            # the wait loop's sleep
 
 # The result of the sequence or of one of its parts: ok, the refusal's code and text, and whether a stop ended it.
+# Regression review fix (new-gates-02, English half): armSent says that the ARM request was written before the sequence failed, so the PLC may be ARMED whatever the
+# refusal says. It is $false here and is set only by Complete-HeadPlcArmFailure, the one function every exit after ARM was submitted passes through; the routes read it to choose
+# their wording (the pre-ARM wrapper says nothing was armed, and that was true only before ARM was written).
 function New-HeadPlcArmResult([bool]$ok, [string]$code, [string]$why, [bool]$stopped = $false) {
-    return @{ ok = $ok; code = $code; why = $why; stopped = $stopped }
+    return @{ ok = $ok; code = $code; why = $why; stopped = $stopped; armSent = $false }
 }
 
 # The refusal for a stop served inside the sequence (section 4.2, "A STOP served inside the sequence"). It names the stop and the step. The code is the
@@ -4380,15 +4495,18 @@ function Set-HeadPlcBootAck([long]$boot) {
 
 # The sentence that tells the operator what became of the stop the sequence fired once ARM had been sent, chosen from the fire's own outcome (combined review fix,
 # r1 item 8). The three read-back refusals used to end with a fixed "The PLC was sent a stop" whether or not the write left this PC. SENT: it left this PC (its verdict
-# is pending, and an acknowledgement would show only that the PLC latched it); COALESCED: it is queued on the stop connection; anything else, a fire that gave no
+# will not be reported here, and an acknowledgement would show only that the PLC latched it); COALESCED: it is queued on the stop connection; anything else, a fire that gave no
 # answer included: it did NOT leave this PC, the PLC may still be armed, and the E-stop is the stop that is known to work. A text only: it sends nothing.
+# Regression review fix (rank 13): these two sentences used to say "its verdict is pending". The fire of Complete-HeadPlcArmFailure (Invoke-HeadPlcStopFire) sets neither $script:lastStop
+# nor a stop.legs row, so Update-HeadPlcStopVerdict has no head_seq to match and no verdict is ever read for it: nothing would arrive. The sentence now says so (the repair the review
+# allowed; the fire is not recorded as a stop here). The operator is told the stop's fate only by this sentence, and by the PLC itself, and the E-stop remains the stop that is known to work.
 # WARNING: not a safety function. The E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; there is no external device
 # monitoring (EDM) and no guard interlock; the head leg of a software stop reaches no device today.
 function Get-HeadPlcArmStopSentence($fire) {
     $o = ''
     if ($null -ne $fire) { try { $o = [string]$fire.outcome } catch { $o = '' } }
-    if ($o -ceq 'SENT') { return 'The PLC was sent a stop (its verdict is pending, and an acknowledgement would show only that the PLC latched it)' }
-    if ($o -ceq 'COALESCED') { return 'A stop for the PLC is queued on the stop connection (its verdict is pending)' }
+    if ($o -ceq 'SENT') { return 'The PLC was sent a stop (its verdict will not be reported here, and an acknowledgement would show only that the PLC latched it)' }
+    if ($o -ceq 'COALESCED') { return 'A stop for the PLC is queued on the stop connection (its verdict will not be reported here)' }
     return 'The stop did NOT leave this PC: the PLC may still be armed, and the E-stop is the stop that is known to work'
 }
 
@@ -4396,8 +4514,14 @@ function Get-HeadPlcArmStopSentence($fire) {
 # fired (Invoke-HeadPlcStopFire also moves the server's stop generation past the arm generation, so the beat stops even on a process that has never armed), and the
 # text says what became of that stop. A result that already records a served stop is returned as it is: that stop fired. Before this the three exits that were not the
 # read-back (the ticket not DONE, the wait for ARMED, the catch-all) returned a bare refusal, and the server's heartbeat went on to a PLC that might be ARMED.
+# Regression review fix (new-gates-02, English half): the refusal also records that ARM was sent (armSent) and, where its code was one of the three that mean "nothing was armed
+# / nothing was sent" (head_plc_not_armed, head_plc_link_down, head_plc_stop_leg_down), carries head_plc_arm_unconfirmed instead, so the page does not show those codes' Persian
+# (not armed / nothing sent) for a PLC that may be ARMED. head_plc_config_mismatch and valve_policy_mismatch keep their codes. The page has no Persian text for the new code yet
+# (it waits for the owner's native review); until it has, the page shows its generic arm text and the English. A text and a code only: no write, no stop and no step changes.
 function Complete-HeadPlcArmFailure($res, [string]$src) {
     if ([bool]$res.stopped) { return $res }
+    $res.armSent = $true
+    if (@('head_plc_not_armed', 'head_plc_link_down', 'head_plc_stop_leg_down') -ccontains [string]$res.code) { $res.code = 'head_plc_arm_unconfirmed' }
     $fire = $null
     try { $fire = Invoke-HeadPlcStopFire $src } catch { $fire = $null }
     $res.why = [string]$res.why + '. ' + (Get-HeadPlcArmStopSentence $fire)
@@ -5212,28 +5336,37 @@ function Get-HeadPlcNozzleListText($list) {
     return ('nozzles ' + ($words -join ', '))
 }
 
-# Whether a move is still in flight on an axis, for the Reset (section 4.2). A ticket that is SUBMITTED, QUEUED or WRITING is in flight. An ACKED one is in flight
-# while the axis is BUSY or DONE_SEQ has not reached its SEQ; DONE_SEQ also advances after an abort (section 2.4), so a move that an abort ended is not in flight
-# although its ticket stays ACKED for good (no DONE: the DONE rule needs ABORTED clear). Without a status an ACKED ticket is in flight (fail closed). This is
-# not Test-HeadPlcAxisPending, which counts every ACKED ticket and so would hold an aborted axis as busy for ever. Pure.
-function Test-HeadPlcInitPending($tickets, $fields, [int]$axis) {
-    if ($null -eq $tickets) { return $false }
+# Whether one move ticket is still in flight on an axis, for the Reset (section 4.2) and, since the regression review fix of rank 1 (docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes:
+# headplc"), for every reader of the pending moves. A ticket that is SUBMITTED, QUEUED or WRITING is in flight. An ACKED one is in flight while the axis is BUSY or DONE_SEQ has not reached
+# its SEQ; DONE_SEQ also advances after an abort (section 2.4), so a move that an abort ended is not in flight although its ticket stays ACKED for good (no DONE: the DONE rule needs ABORTED
+# clear). Without a status ($fields $null), or with a status that has no BUSY or DONE_SEQ, or a ticket with no SEQ, an ACKED ticket is in flight (fail closed). A ticket of any other state is
+# not in flight. The kind and the axes of the ticket are the caller's to check. Pure.
+function Test-HeadPlcTicketInFlight($t, $fields, [int]$axis) {
+    if ($null -eq $t) { return $false }
+    $st = [string]$t.state
+    if (@('SUBMITTED', 'QUEUED', 'WRITING') -ccontains $st) { return $true }
+    if ($st -cne 'ACKED') { return $false }
     $busy = [long]-1
     $doneSeq = [long]-1
     if ($null -ne $fields) {
         $busy = Get-HeadPlcNumField $fields 'busy'
         $doneSeq = Get-HeadPlcNumField $fields 'done_seq'
     }
+    if (($busy -lt 0) -or ($doneSeq -lt 0) -or ([long]$t.seq -lt 0)) { return $true }
+    if ((($busy -shr $axis) -band 1) -eq 1) { return $true }
+    if (-not (Test-HeadPlcSeqReached ([long]$t.seq) $doneSeq)) { return $true }
+    return $false
+}
+
+# Whether a move is still in flight on an axis, for the Reset (section 4.2): any move ticket on the axis for which Test-HeadPlcTicketInFlight holds. This is not Test-HeadPlcAxisPending
+# without a status, which counts every ACKED ticket and so would hold an aborted axis as busy for ever; Test-HeadPlcAxisPending given a status is this function. Pure.
+function Test-HeadPlcInitPending($tickets, $fields, [int]$axis) {
+    if ($null -eq $tickets) { return $false }
     foreach ($key in @($tickets.Keys)) {
         $t = $tickets[$key]
         if ([string]$t.kind -cne 'move') { continue }
         if (-not (@($t.axes) -contains $axis)) { continue }
-        $st = [string]$t.state
-        if (@('SUBMITTED', 'QUEUED', 'WRITING') -ccontains $st) { return $true }
-        if ($st -cne 'ACKED') { continue }
-        if (($busy -lt 0) -or ($doneSeq -lt 0) -or ([long]$t.seq -lt 0)) { return $true }
-        if ((($busy -shr $axis) -band 1) -eq 1) { return $true }
-        if (-not (Test-HeadPlcSeqReached ([long]$t.seq) $doneSeq)) { return $true }
+        if (Test-HeadPlcTicketInFlight $t $fields $axis) { return $true }
     }
     return $false
 }
@@ -5360,6 +5493,18 @@ function Get-HeadPlcAutoRaisePlan($state, [long]$speed, [long]$accel, [long]$mar
 # does not count. This only makes the planner offer less. Pure.
 function Get-HeadPlcAbortSpan($tickets, [int]$axis) {
     if ($null -eq $tickets) { return $null }
+    # Regression review fix (rank 6): a move older than the newest SET_COUNT on the axis is ignored. That SET_COUNT redeclares the count (the zero the operator ticked), so the move's span is in a
+    # frame that no longer holds. A SET_COUNT counts once the PLC may have been told it (WRITING, ACKED, DONE or LOST), the states that count for a move; one that is only SUBMITTED, QUEUED,
+    # REFUSED, DROPPED or EXPIRED did not reach the PLC. This only makes the planner offer less: the nozzle lands in no_span and the operator ticks.
+    $cutId = [long]-1
+    foreach ($key in @($tickets.Keys)) {
+        $t = $tickets[$key]
+        if ([string]$t.kind -cne 'cmd') { continue }
+        if ([string]$t.op -cne 'SET_COUNT') { continue }
+        if (@('WRITING', 'ACKED', 'DONE', 'LOST') -cnotcontains [string]$t.state) { continue }
+        if (-not (@($t.axes) -contains $axis)) { continue }
+        if ([long]$t.id -gt $cutId) { $cutId = [long]$t.id }
+    }
     $newestId = [long]-1
     $newest = $null
     foreach ($key in @($tickets.Keys)) {
@@ -5369,6 +5514,7 @@ function Get-HeadPlcAbortSpan($tickets, [int]$axis) {
         # WRITING, ACKED, DONE and LOST are the states in which the PLC may have been told to move the axis.
         if (($st -cne 'ACKED') -and ($st -cne 'DONE') -and ($st -cne 'WRITING') -and ($st -cne 'LOST')) { continue }
         if (-not (@($t.axes) -contains $axis)) { continue }
+        if ([long]$t.id -lt $cutId) { continue }
         if ([long]$t.id -gt $newestId) { $newestId = [long]$t.id; $newest = $t }
     }
     if ($null -eq $newest) { return $null }
@@ -5399,7 +5545,7 @@ function Get-HeadPlcOpSpans([string]$opName, $conv, $hl) {
         $from = $null
         $to = $null
         # Step S11e: a start count that is suspect is not a known start, so the move has no span from it.
-        if (($null -ne $counts) -and (Test-HeadPlcCountValid $hl.st.fields $a $true) -and (-not (Test-HeadPlcAxisPending $hl.tickets $a))) { $from = [long]$counts[$a] }
+        if (($null -ne $counts) -and (Test-HeadPlcCountValid $hl.st.fields $a $true) -and (-not (Test-HeadPlcAxisPending $hl.tickets $a $hl.st.fields))) { $from = [long]$counts[$a] }
         if ($opName -ceq 'MOVE_ABS') { $to = [long]$targets[$i] }
         elseif (($opName -ceq 'MOVE_REL') -and ($null -ne $from)) { $to = [long]$from + [long]$targets[$i] }
         $out += @{ axis = $a; from = $from; to = $to }

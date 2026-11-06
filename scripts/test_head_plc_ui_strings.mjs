@@ -150,6 +150,10 @@ const S13_CODES = [
 // (head_plc_link_lost, head_plc_watchdog, head_plc_fault), the run-fault classes the run page words in its own table (head_plc_link, head_plc_refused),
 // and the name of a tick fault site (head_plc_verdict). A new head_plc_ name must have a text in REFUSAL_CODE_FA or be added here with its reason.
 const HEAD_PLC_NOT_REFUSAL = ['head_plc_fault', 'head_plc_link', 'head_plc_link_lost', 'head_plc_refused', 'head_plc_verdict', 'head_plc_watchdog'];
+// Regression review fix (new-gates-02, English half): refusal codes the server emits that have NO Persian text yet, because the text is a safety wording that waits for the owner's native
+// review (recommended content: ARM was sent, the PLC may be ARMED, use the E-stop). Until it is written the page shows its generic arm text and the English; the test below checks exactly
+// that, and that none of the three codes whose Persian says "not armed / nothing sent" is borrowed. A name leaves this list when REFUSAL_CODE_FA gets its text (the stale check fails then).
+const HEAD_PLC_AWAITING_OWNER_TEXT = ['head_plc_arm_unconfirmed'];
 
 const ZMC_LOSS = [
   { name: 'connection lost', msg: 'ZMC connection lost - machine disarmed (x)', vendorFragment: 'فرمان توقف به برد هد و برد گانتری فرستاده شد، ولی هیچ‌کدام رسیدن آن را تأیید نمی‌کنند' },
@@ -259,10 +263,27 @@ async function s13Checks(codeText) {
   rep('no two S13 codes share a text', new Set(texts).size === texts.length);
   const seen = new Set();
   for (const t of otherSources) for (const m of t.matchAll(/["'](head_plc_[a-z0-9_]+)["']/g)) seen.add(m[1]);
-  const unexplained = [...seen].filter(c => typeof fa[c] !== 'string' && !HEAD_PLC_NOT_REFUSAL.includes(c));
-  rep('every head_plc_ name in the sources has a text or is on the reviewed list of names that are not refusal answers', unexplained.length === 0, unexplained.join(', '));
+  const unexplained = [...seen].filter(c => typeof fa[c] !== 'string' && !HEAD_PLC_NOT_REFUSAL.includes(c) && !HEAD_PLC_AWAITING_OWNER_TEXT.includes(c));
+  rep('every head_plc_ name in the sources has a text or is on the reviewed list of names that are not refusal answers (or the list of texts that await the owner)', unexplained.length === 0, unexplained.join(', '));
   const stale = HEAD_PLC_NOT_REFUSAL.filter(c => !seen.has(c));
   rep('the reviewed list names only names that the sources contain', stale.length === 0, stale.join(', '));
+  const staleAwait = HEAD_PLC_AWAITING_OWNER_TEXT.filter(c => !seen.has(c) || typeof fa[c] === 'string');
+  rep('the list of texts that await the owner names only codes that the sources emit and that have no text yet (a code leaves the list when its text is added)', staleAwait.length === 0, staleAwait.join(', '));
+  // What the page shows for a code with no Persian entry: the generic arm text of REFUSAL_FA, then the server's English in brackets. The three codes that this one replaced have Persian
+  // that says "not armed / nothing sent"; none of it may appear, because ARM was sent and the PLC may be ARMED.
+  const armSentArm = 'Arm did not take. ARM was sent to the head PLC and the PLC may be ARMED: head_plc_arm_unconfirmed: the head PLC link was lost while waiting for ARMED. The stop did NOT leave this PC: the PLC may still be armed, and the E-stop is the stop that is known to work. Nothing was enabled on the host side. Keep a hand on the E-stop: it is the only stop known to reach all three controllers.';
+  const armSentReset = 'Arm did not take. Reset stopped before anything moved: ARM was sent to the head PLC and the PLC may be ARMED: head_plc_arm_unconfirmed: x. Nothing was enabled on the host side. Keep a hand on the E-stop: it is the only stop known to reach all three controllers.';
+  const reused = ['head_plc_not_armed', 'head_plc_link_down', 'head_plc_stop_leg_down'];
+  const armSentBad = [];
+  for (const m of [armSentArm, armSentReset]) {
+    const t = TR(m, 'head_plc_arm_unconfirmed');
+    if (!t.endsWith('\n(' + m + ')')) armSentBad.push('English not kept: ' + t.slice(0, 80));
+    if (!FA_RE.test(t.slice(0, t.indexOf('\n(')))) armSentBad.push('no Persian line: ' + t.slice(0, 80));
+    for (const r of reused) if (typeof fa[r] === 'string' && t.includes(fa[r])) armSentBad.push('shows the Persian of ' + r);
+  }
+  rep('head_plc_arm_unconfirmed (no Persian text yet): the page shows its generic arm line and the English, and none of the Persian of head_plc_not_armed, head_plc_link_down or head_plc_stop_leg_down', armSentBad.length === 0, armSentBad.join(' | '));
+  rep('... and that generic line is the one for "Arm did not take", which says the reason is in the English text',
+    TR(armSentArm, 'head_plc_arm_unconfirmed').startsWith(TR('Arm did not take.').slice(0, TR('Arm did not take.').indexOf('\n('))));
   rep('the run page words the two run-fault classes the reviewed list leaves out',
     /\n  head_plc_link: '/.test(codeText) && /\n  head_plc_refused: '/.test(codeText));
   const badByCode = S13_CODES.filter(c => TR('x', c) !== fa[c] + '\n(x)');

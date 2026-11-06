@@ -21,8 +21,15 @@
 //   rank 11 (regression review 2026-11-06, docs/SAFETY-RESIDUALS.md, "regression review fixes: page"): every PLC-derived run-stop code carries the E-Stop sentence on the run card, not only the
 //          keys of PRD_WHY_FA that start with head_plc_. The codes are read from the sources (cycle.ps1: Get-RunFaultForRefusalCode, Get-RunFaultForResetCause, Get-RunFaultCodes; headplc.ps1:
 //          Get-HeadPlcStepCause, Step-HeadPlcLink) and from PRD_WHY_FA; for each, under plc-sim and under plc-bench, prdWhyFa must give a Persian text with the sentence. head_rebooted under a
-//          PLC backend is PRD_WHY_PLC_FA.head_rebooted, made only of sentences the page already had, and the vendor text still shows under every other backend. gantry_token is the one named
-//          exemption (its Persian line awaits the owner). Mutants of the page AND of the two server sources kill the walk.
+//          PLC backend is PRD_WHY_PLC_FA.head_rebooted, made only of sentences the page already had, and the vendor text still shows under every other backend. gantry_token was the one named
+//          exemption of that item (its Persian line awaits the owner); after the re-review of fix chain 2 (item 4, below) the codes that await the owner are the list HEAD_PLC_AWAITING_OWNER_TEXT, and the
+//          claim "every PLC-derived code carries the sentence except gantry_token" is false (two latch causes lack it too). Mutants of the page AND of the server sources kill the walk.
+//   re-review of fix chain 2, item 4 (server-page-01; docs/SAFETY-RESIDUALS.md, 2026-11-06, "re-review of fix chain 2: fixes, page"): the walk also reads the causes of Invoke-HeadBackendLatch (headplc.ps1,
+//          webui-server.ps1, cycle.ps1) and of the Enter-SafeState / Invoke-Stop calls that stand in headplc.ps1 or in Enter-HeadPlcSafeState (or carry a head_plc_, head_backend_ or plc_ name), which put a cause on
+//          a run as why.code. It fails on a call whose cause it cannot read, and on a code that has neither a Persian text with the E-Stop sentence nor an entry in HEAD_PLC_AWAITING_OWNER_TEXT. That list (gantry_token,
+//          head_backend_t13_expired, head_backend_evidence) is the codes that await the owner's Persian: every run prints one AWAITING-OWNER line per code and a summary, an entry whose text has been written
+//          fails (stale list), and a text that shows under plc-sim and plc-bench but not under refused (where the latch codes occur) fails (wrong table). The test writes no Persian and the page is unchanged.
+//          Mutants of the sources and of the page kill each of these; two controls (a call written only in a comment) must leave every check passing.
 //   and a typo check of every Persian text the group wrote (no Arabic yeh or kaf, no Arabic-Indic digit, no Latin letter glued to a Persian letter, no double
 //   space, no space before a Persian comma or a full stop).
 // Every check that a one-line edit of the page can defeat has a mutant: the page is edited once and the checks must fail.
@@ -64,7 +71,8 @@ const codeOf = h => { const s = scriptsOf(h); return s.length === 1 ? s[0][2] : 
   if (syntax.status !== 0) { console.log(`${failures} check(s) failed`); process.exit(1); }
 }
 const journalStoreText = readFileSync(join(ROOT, 'journal_store.py'), 'utf8');
-const SRC0 = { cycle: readFileSync(join(ROOT, 'cycle.ps1'), 'utf8'), headplc: readFileSync(join(ROOT, 'headplc.ps1'), 'utf8') };
+const SRC0 = { cycle: readFileSync(join(ROOT, 'cycle.ps1'), 'utf8'), headplc: readFileSync(join(ROOT, 'headplc.ps1'), 'utf8'), server: readFileSync(join(ROOT, 'webui-server.ps1'), 'utf8') };
+const SRC_FILE = { cycle: 'cycle.ps1', headplc: 'headplc.ps1', server: 'webui-server.ps1' };
 
 // ------------------------------------ a tokenizer for the top-level keys of an object literal ------------------------------------
 // Reads src from the "{" at openAt to its matching "}". Strings ('', "", ``) and comments (// and /* */) are skipped as units, nesting of { [ ( is tracked, and a
@@ -239,9 +247,21 @@ function dropChecks(html) {
 
 // ------------------------------------ rank 11: every PLC-derived run-stop code on the run card ------------------------------------
 const PERSIAN = /[؀-ۿ]/;
-// The one PLC-derived run-stop code that is exempt from the E-Stop sentence, and why: PRD_WHY_FA.gantry_token is the line the server group of the regression review chain recorded as
-// awaiting the owner (it states the gantry-move side only and is shown for a Z-down timeout too), so this group does not edit it. When the owner rewrites it with the sentence, remove it here.
-const E_STOP_EXEMPT = { gantry_token: 'its Persian line awaits the owner (server group, rank 14); the text states that nothing was sent' };
+// The PLC-derived run-stop codes whose Persian run-card text WITH the E-Stop sentence is awaited from the owner (docs/SAFETY-RESIDUALS.md, 2026-11-06, "re-review of fix chain 2: fixes, page"). Every
+// other PLC-derived code must show such a text on the card; these three do not, today, and the test says so on every run (AWAITING-OWNER lines) instead of passing silently. The list is checked from both
+// sides below: an entry must be a code the sources produce, and an entry whose text has since been written fails ("remove it from the list"), so a fixed code cannot hide here. This test writes no Persian
+// and changes nothing the page shows: until the owner decides, the card shows what it shows.
+//   gantry_token: PRD_WHY_FA.gantry_token is the line the server group of the regression review chain recorded as awaiting the owner (it states the gantry-move side only and is shown for a Z-down timeout too).
+//   head_backend_t13_expired, head_backend_evidence: the causes Invoke-HeadBackendLatch puts on a run through Enter-SafeState -> Invoke-Stop -> Stop-ActiveRun. Neither is in PRD_WHY_FA, PRD_WHY_PLC_FA or
+//     REFUSAL_CODE_FA, so the card shows the unknown-code line. They occur only after the latch, which sets the backend to "refused" first, and prdWhyFa reads PRD_WHY_PLC_FA only for plc-sim and plc-bench:
+//     the owner's text must be readable under "refused" too (a key of PRD_WHY_FA, or a change of prdWhyFa), and the checks below look at it under plc-sim, plc-bench and refused for these two.
+// Recommended to the owner: the PLC sentence of the head_plc_* codes with the E-Stop sentence (not the restart sentence of head_rebooted, which would be false for a latch).
+const HEAD_PLC_AWAITING_OWNER_TEXT = {
+  gantry_token: 'its Persian line awaits the owner (server group, rank 14); the text states that nothing was sent',
+  head_backend_t13_expired: 'the Persian run-card text with the E-Stop sentence awaits the owner (re-review of fix chain 2, item 4); the card shows the unknown-code line',
+  head_backend_evidence: 'the Persian run-card text with the E-Stop sentence awaits the owner (re-review of fix chain 2, item 4); the card shows the unknown-code line',
+};
+const AWAITING_PINNED = 'gantry_token,head_backend_evidence,head_backend_t13_expired';
 // The authored token "Zها" (the Latin letter and the Persian plural, joined) is in three authored sentences of the page; the glued-letter check flags it. The check below allows it only in a
 // string that is built from the authored sentence which has it (see rebootedExact), replacing it by a Persian letter first, and nowhere else.
 const AUTHORED_JOIN = 'Zها';
@@ -254,27 +274,115 @@ function psBody(text, name) {
   return end < 0 ? null : text.slice(at, end + 2);
 }
 const returnedCodes = body => [...body.matchAll(/return\s+'([a-z][a-z0-9_]*)'/g)].map(m => m[1]);
-// The codes that a run can be stopped with because of the head PLC, read from the sources. { codes: Set, found: [function names found], missing: [names not found] }.
+// ---- a small reader for the calls of the PowerShell sources (re-review of fix chain 2, item 4) ----
+// The line without its comment: the text before the first "#" that stands outside quotes at the start of the line or after a space. Quotes are tracked per line ('' and "" stay inside the string; a backtick escapes
+// in a double-quoted string); a here-string or a block comment is not understood, and no call that the walk looks for stands in one today.
+function psStripComment(line) {
+  let q = '';
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q) { if (q === '"' && c === '`') { i++; continue; } if (c === q) q = ''; continue; }
+    if (c === "'" || c === '"') { q = c; continue; }
+    if (c === '#' && (i === 0 || /\s/.test(line[i - 1]))) return line.slice(0, i);
+  }
+  return line;
+}
+const psClean = text => String(text).split('\n').map(psStripComment).join('\n');
+// The range [start, end) of the function NAME in clean text: from "function NAME" to the next "}" at the start of a line (the house style), or null.
+function psRange(clean, name) {
+  const at = clean.search(new RegExp(`function ${name}\\b`));
+  if (at < 0) return null;
+  const end = clean.indexOf('\n}', at);
+  return end < 0 ? null : [at, end + 2];
+}
+// Every call of the command NAME in clean text: { at, tokens }. A call starts where NAME stands as a word followed by a space or a tab (not "function NAME(", not "${function:NAME}", not "Other-NAME") and runs to the
+// first ";", "|", line end, or unmatched closing bracket outside quotes and brackets; tokens are its words, with a quoted string or a bracketed group kept whole.
+function psCalls(clean, name) {
+  const out = [];
+  const re = new RegExp(`(?<![\\w:.$-])${name.replace(/-/g, '\\-')}(?=[ \\t])`, 'g');
+  let m;
+  while ((m = re.exec(clean)) !== null) {
+    const tokens = [];
+    let cur = '';
+    let q = '';
+    let depth = 0;
+    for (let i = m.index + name.length; i < clean.length; i++) {
+      const c = clean[i];
+      if (q) { cur += c; if (q === '"' && c === '`') { cur += clean[i + 1] || ''; i++; continue; } if (c === q) q = ''; continue; }
+      if (c === "'" || c === '"') { q = c; cur += c; continue; }
+      if (c === '(' || c === '{' || c === '[') { depth++; cur += c; continue; }
+      if (c === ')' || c === '}' || c === ']') { if (depth === 0) break; depth--; cur += c; continue; }
+      if (depth === 0 && (c === ';' || c === '|' || c === '\n' || c === '\r')) break;
+      if (depth === 0 && (c === ' ' || c === '\t')) { if (cur) tokens.push(cur); cur = ''; continue; }
+      cur += c;
+    }
+    if (cur) tokens.push(cur);
+    out.push({ at: m.index, tokens });
+  }
+  return out;
+}
+// The cause a token names when it is a quoted literal ('x' or "x", a plain identifier); null for anything else (a variable, a bracketed expression, a named parameter, a missing argument).
+const psLiteralCause = tok => { const m = typeof tok === 'string' ? /^(['"])([A-Za-z][A-Za-z0-9_]*)\1$/.exec(tok) : null; return m ? m[2] : null; };
+// Where the cause stands in a call: Invoke-HeadBackendLatch <cause> <why>; Enter-SafeState <reason> <cause>; Invoke-Stop <reason> <cause> [<via>].
+const PS_CAUSE_ARG = { 'Invoke-HeadBackendLatch': 0, 'Enter-SafeState': 1, 'Invoke-Stop': 1 };
+// A name that is a head-PLC cause wherever it is passed from.
+const PLC_CAUSE_NAME = /^(head_plc_|head_backend_|plc_)/;
+// The codes that a run can be stopped with because of the head PLC, read from the sources. { codes: Set, found: [function names found], missing: [names not found], origin: Map(code -> [where]),
+// latch: Set (the causes of Invoke-HeadBackendLatch), unreadable: [calls whose cause the walk cannot read], latchCalls, otherLiterals: Set, otherNonLiteral: number }.
 function plcDerivedStopCodes(srcs, whyKeys) {
-  const out = { codes: new Set(), found: [], missing: [] };
+  const out = { codes: new Set(), found: [], missing: [], origin: new Map(), latch: new Set(), unreadable: [], latchCalls: 0, otherLiterals: new Set(), otherNonLiteral: 0 };
+  const add = (code, where) => { out.codes.add(code); if (!out.origin.has(code)) out.origin.set(code, []); if (!out.origin.get(code).includes(where)) out.origin.get(code).push(where); };
   const fns = [['cycle', 'Get-RunFaultForRefusalCode'], ['cycle', 'Get-RunFaultForResetCause'], ['headplc', 'Get-HeadPlcStepCause'], ['headplc', 'Step-HeadPlcLink']];
   for (const [file, name] of fns) {
     const b = psBody(srcs[file], name);
     if (b === null) { out.missing.push(name); continue; }
     out.found.push(name);
-    for (const c of returnedCodes(b)) out.codes.add(c);
+    for (const c of returnedCodes(b)) add(c, `${name} (${SRC_FILE[file]})`);
   }
   const gfc = psBody(srcs.cycle, 'Get-RunFaultCodes');
   if (gfc === null) out.missing.push('Get-RunFaultCodes');
   else {
     out.found.push('Get-RunFaultCodes');
     const m = gfc.match(/\bfaults\s*=\s*@\(([^)]*)\)/);
-    for (const x of m ? [...m[1].matchAll(/'([a-z0-9_]+)'/g)].map(y => y[1]) : []) if (x.startsWith('head_plc_')) out.codes.add(x);
+    for (const x of m ? [...m[1].matchAll(/'([a-z0-9_]+)'/g)].map(y => y[1]) : []) if (x.startsWith('head_plc_')) add(x, 'Get-RunFaultCodes (cycle.ps1)');
   }
-  for (const k of whyKeys) if (k.startsWith('head_plc_')) out.codes.add(k);
+  for (const k of whyKeys) if (/^(head_plc_|head_backend_)/.test(k)) add(k, 'PRD_WHY_FA');
+  // The causes of the head-backend latch and of the head-PLC safe states.
+  const clean = {};
+  for (const k of ['cycle', 'headplc', 'server']) clean[k] = typeof srcs[k] === 'string' ? psClean(srcs[k]) : '';
+  const latchBody = psRange(clean.headplc, 'Invoke-HeadBackendLatch');
+  if (latchBody === null) out.missing.push('Invoke-HeadBackendLatch'); else out.found.push('Invoke-HeadBackendLatch');
+  const safeBody = psRange(clean.server, 'Enter-HeadPlcSafeState');
+  if (safeBody === null) out.missing.push('Enter-HeadPlcSafeState'); else out.found.push('Enter-HeadPlcSafeState');
+  const within = (r, at) => r !== null && at >= r[0] && at < r[1];
+  for (const file of ['cycle', 'headplc', 'server']) {
+    const text = clean[file];
+    for (const call of psCalls(text, 'Invoke-HeadBackendLatch')) {
+      out.latchCalls++;
+      const lit = psLiteralCause(call.tokens[PS_CAUSE_ARG['Invoke-HeadBackendLatch']]);
+      if (lit === null) { out.unreadable.push(`Invoke-HeadBackendLatch in ${SRC_FILE[file]}: the cause is not a quoted literal (${String(call.tokens[0])})`); continue; }
+      out.latch.add(lit);
+      add(lit, `Invoke-HeadBackendLatch (${SRC_FILE[file]})`);
+    }
+    for (const fn of ['Enter-SafeState', 'Invoke-Stop']) {
+      for (const call of psCalls(text, fn)) {
+        // The latch's own call of Enter-SafeState passes the latch's parameter; its causes are the ones read at the latch's callers.
+        if (file === 'headplc' && within(latchBody, call.at)) continue;
+        const lit = psLiteralCause(call.tokens[PS_CAUSE_ARG[fn]]);
+        const byPlace = file === 'headplc' || (file === 'server' && within(safeBody, call.at));
+        const where = file === 'headplc' ? `${fn} in headplc.ps1` : `${fn} in Enter-HeadPlcSafeState (webui-server.ps1)`;
+        if (byPlace) {
+          if (lit === null) out.unreadable.push(`${where}: the cause is not a quoted literal (${String(call.tokens[PS_CAUSE_ARG[fn]])})`);
+          else add(lit, where);
+        } else if (lit !== null && PLC_CAUSE_NAME.test(lit)) add(lit, `${fn} (${SRC_FILE[file]})`);
+        else if (lit !== null) out.otherLiterals.add(lit);
+        else out.otherNonLiteral++;
+      }
+    }
+  }
   return out;
 }
-const PLC_STOP_FLOOR = ['head_rebooted', 'head_plc_link', 'head_plc_fault', 'head_plc_refused', 'head_plc_link_lost', 'head_plc_watchdog', 'gantry_token'];
+const PLC_STOP_FLOOR = ['head_rebooted', 'head_plc_link', 'head_plc_fault', 'head_plc_refused', 'head_plc_link_lost', 'head_plc_watchdog', 'gantry_token', 'head_backend_t13_expired', 'head_backend_evidence'];
 // prdWhyFa and the tables it reads, run alone in a vm. Returns (statusObjectOrNull, code, state, pausedFor) => text, or null when the page lacks a part of it.
 function runCardOf(html) {
   const code = codeOf(html);
@@ -298,19 +406,47 @@ function runCardChecks(html, srcs) {
   const plcLit = literal(code, 'PRD_WHY_PLC_FA');
   const plcWhy = plcLit && plcLit.obj ? plcLit.obj : {};
   const derived = plcDerivedStopCodes(srcs, Object.keys(why));
-  check(derived.missing.length === 0, '(rank 11) the sources of the PLC-derived stop codes are found (Get-RunFaultForRefusalCode, Get-RunFaultForResetCause, Get-HeadPlcStepCause, Step-HeadPlcLink, Get-RunFaultCodes)', derived.missing.join(', '));
+  check(derived.missing.length === 0, '(rank 11) the sources of the PLC-derived stop codes are found (Get-RunFaultForRefusalCode, Get-RunFaultForResetCause, Get-HeadPlcStepCause, Step-HeadPlcLink, Get-RunFaultCodes, Invoke-HeadBackendLatch, Enter-HeadPlcSafeState)', derived.missing.join(', '));
   info(`the walk reads ${derived.codes.size} PLC-derived run-stop codes from the sources: ${[...derived.codes].sort().join(', ')}`);
+  for (const c of [...derived.codes].sort()) info(`  ${c} <- ${derived.origin.get(c).join('; ')}`);
+  info(`the walk read ${derived.latchCalls} call(s) of Invoke-HeadBackendLatch (causes: ${[...derived.latch].sort().join(', ')}); other stop causes seen, not head-PLC by name or place: ${[...derived.otherLiterals].sort().join(', ')}; ${derived.otherNonLiteral} Enter-SafeState / Invoke-Stop call(s) elsewhere have a cause that is a variable and are NOT walked (Invoke-SoftwareStop, the body of Enter-SafeState)`);
   const lacking = PLC_STOP_FLOOR.filter(c => !derived.codes.has(c));
-  check(lacking.length === 0, '(rank 11) the walk reads at least the seven PLC-derived run-stop codes known today from the sources (a refactor cannot empty it)', `missing: ${lacking.join(', ')}; read: ${[...derived.codes].join(', ')}`);
-  check(Object.keys(E_STOP_EXEMPT).length === 1 && 'gantry_token' in E_STOP_EXEMPT && derived.codes.has('gantry_token'), '(rank 11) the only exemption from the E-Stop sentence is gantry_token, and it is a PLC-derived code');
+  check(lacking.length === 0, `(rank 11) the walk reads at least the ${PLC_STOP_FLOOR.length} PLC-derived run-stop codes known today from the sources (a refactor cannot empty it)`, `missing: ${lacking.join(', ')}; read: ${[...derived.codes].join(', ')}`);
+  // Re-review of fix chain 2, item 4: the causes of the head-backend latch and of the head-PLC safe states are PLC-derived run-stop codes too, and a call the walk cannot read is a failure, not a gap.
+  check(derived.unreadable.length === 0, '(re-review 4) every Invoke-HeadBackendLatch call, and every Enter-SafeState / Invoke-Stop call in headplc.ps1 or in Enter-HeadPlcSafeState, names its cause as a quoted literal the walk can read', derived.unreadable.join(' | '));
+  check(derived.latchCalls >= 3 && derived.latch.has('head_backend_t13_expired') && derived.latch.has('head_backend_evidence'), '(re-review 4) the walk found the calls of Invoke-HeadBackendLatch in headplc.ps1 and webui-server.ps1 and read both latch causes', `calls: ${derived.latchCalls}; causes: ${[...derived.latch].join(', ')}`);
+  // The list of codes that await the owner's Persian: checked against the sources, against the card, and pinned.
+  const awaiting = Object.keys(HEAD_PLC_AWAITING_OWNER_TEXT).sort();
+  check(awaiting.join(',') === AWAITING_PINNED, '(re-review 4) the codes that await the owner are exactly gantry_token, head_backend_evidence and head_backend_t13_expired (adding one is a deliberate edit of this test)', awaiting.join(','));
+  const notDerived = awaiting.filter(c => !derived.codes.has(c));
+  check(notDerived.length === 0, '(re-review 4) every code on the awaiting-owner list is a PLC-derived run-stop code the sources produce', notDerived.join(', '));
   if (card === null) return;
+  // The backends the page can read while the code is on a run: the PLC ones, and, for a cause that only the latch puts there, refused (the latch sets it before the safe state is entered).
   const sentences = ['plc-sim', 'plc-bench'];
+  const backendsOf = c => (derived.latch.has(c) ? [...sentences, 'refused'] : sentences);
+  const hasText = t => typeof t === 'string' && PERSIAN.test(t) && !/کد ناشناخته/.test(t) && t.includes(E_STOP);
+  const showsOf = (c, backend) => { const t = card({ head_backend: { backend } }, c); return hasText(t) ? 'a Persian text with the E-Stop sentence' : (typeof t === 'string' && /کد ناشناخته/.test(t)) ? 'the unknown-code line' : 'a Persian line without the E-Stop sentence'; };
+  const stillAwaiting = [];
   for (const code1 of [...derived.codes].sort()) {
-    for (const backend of sentences) {
-      const t = card({ head_backend: { backend } }, code1);
-      if (code1 in E_STOP_EXEMPT) { info(`exempt from the E-Stop sentence: ${code1} under ${backend} (${E_STOP_EXEMPT[code1]})`); continue; }
-      check(typeof t === 'string' && PERSIAN.test(t) && !/کد ناشناخته/.test(t) && t.includes(E_STOP), `(rank 11) the run card under ${backend} shows a Persian text with the E-Stop sentence for the PLC-derived stop code ${code1}`, typeof t === 'string' ? t.slice(0, 90) : String(t));
+    const bs = backendsOf(code1);
+    if (code1 in HEAD_PLC_AWAITING_OWNER_TEXT) {
+      const ok = bs.filter(b => hasText(card({ head_backend: { backend: b } }, code1)));
+      // A text that shows under some of the backends and not under all is a text in the wrong table (PRD_WHY_PLC_FA only, for a code that occurs under refused).
+      check(ok.length === 0 || ok.length === bs.length, `(re-review 4) ${code1}: a text with the E-Stop sentence shows under every backend the page can read for it or under none (shows under ${ok.join(', ') || 'none'}; needed: ${bs.join(', ')})`);
+      // A text that shows under all of them means the owner's text was written: the entry must come off the list.
+      check(ok.length < bs.length, `(re-review 4) ${code1} is on the awaiting-owner list and its text with the E-Stop sentence does not yet show under ${bs.join(', ')} (once it does, remove the code from HEAD_PLC_AWAITING_OWNER_TEXT; a stale entry fails here)`, `the text shows under ${ok.join(', ')}`);
+      if (ok.length === 0) stillAwaiting.push(code1);
+      continue;
     }
+    for (const backend of bs) {
+      const t = card({ head_backend: { backend } }, code1);
+      check(hasText(t), `(rank 11) the run card under ${backend} shows a Persian text with the E-Stop sentence for the PLC-derived stop code ${code1}`, typeof t === 'string' ? t.slice(0, 90) : String(t));
+    }
+  }
+  // Said plainly on every run, and not counted as a pass: which codes still have no Persian text with the E-Stop sentence, and what the card shows for each.
+  if (!collecting) {
+    for (const c of stillAwaiting) console.log(`AWAITING-OWNER ${c}: no Persian run-card text with the E-Stop sentence; under ${backendsOf(c).join(', ')} the card shows ${[...new Set(backendsOf(c).map(b => showsOf(c, b)))].join(' / ')} [${derived.origin.get(c) ? derived.origin.get(c).join('; ') : 'not read from the sources'}] (${HEAD_PLC_AWAITING_OWNER_TEXT[c]})`);
+    console.log(`AWAITING-OWNER ${stillAwaiting.length} of ${derived.codes.size} PLC-derived run-stop codes have no Persian run-card text with the E-Stop sentence: ${stillAwaiting.join(', ')}. The page is unchanged for them until the owner decides (docs/SAFETY-RESIDUALS.md, 2026-11-06, "re-review of fix chain 2: fixes, page").`);
   }
   // ---- head_rebooted under a PLC backend: the PLC sentence, made of authored sentences only ----
   const rs = ref.head_plc_restart_unacknowledged || '';
@@ -525,6 +661,10 @@ const mutants = [
   ['plc-rebooted-restart-sentence-dropped', "PLC هد از نو راه‌اندازی شد (شمارندهٔ BOOT_COUNT عوض شده است): شمارش همهٔ Zها نامعلوم است و قطعه‌های روی نازل افتاده فرض می‌شوند. اجرا متوقف شد.", "اجرا متوقف شد.", false],
   ['plc-rebooted-extra-clause', "قطعه‌های روی نازل افتاده فرض می‌شوند. اجرا متوقف شد.", "قطعه‌های روی نازل افتاده فرض می‌شوند. همهٔ نازل‌ها را با چشم ببینید. اجرا متوقف شد.", false],
   ['plc-rebooted-glued-latin-letter', "PLC هد از نو راه‌اندازی شد (شمارندهٔ BOOT_COUNT عوض شده است): شمارش همهٔ Zها نامعلوم است و قطعه‌های روی نازل افتاده فرض می‌شوند. اجرا", "PLCهد از نو راه‌اندازی شد (شمارندهٔ BOOT_COUNT عوض شده است): شمارش همهٔ Zها نامعلوم است و قطعه‌های روی نازل افتاده فرض می‌شوند. اجرا", false],
+  // re-review of fix chain 2, item 4: the awaiting-owner list is checked against the card from both sides. A text for an awaiting code appears in the page (built from an authored entry that carries the E-Stop
+  // sentence, so no Persian is written here): in PRD_WHY_FA, where it shows under every backend (the list is then stale and must fail), and in PRD_WHY_PLC_FA only, where it shows under plc-sim and plc-bench and not under refused.
+  ['awaiting-code-text-in-prd-why-fa', null, null, false],
+  ['awaiting-code-text-in-plc-table-only', null, null, false],
   ['notice-fixed-again', null, null, true],
   ['notice-in-body-not-header', null, null, true],
 ];
@@ -535,6 +675,22 @@ const sourceMutants = [
   ['source-reset-cause-gains-an-unworded-unprefixed-code', 'cycle', "if ($cause -ceq 'contract') { return 'head_plc_link' }", "if ($cause -ceq 'x') { return 'plc_unworded' }; if ($cause -ceq 'contract') { return 'head_plc_link' }"],
   ['source-step-cause-gains-an-unworded-code', 'headplc', "if ($fault -ne 0) { return 'head_plc_fault' }", "if ($fault -ne 0) { return 'head_plc_fault' }; if ($fault -eq 99) { return 'plc_unworded_too' }"],
   ['source-reset-cause-function-renamed', 'cycle', 'function Get-RunFaultForResetCause(', 'function Get-RunFaultForResetCauseRenamed('],
+  // re-review of fix chain 2, item 4: the causes of the head-backend latch and of the head-PLC safe states. The first one is "a new cause string that is added to the server and to no table".
+  ['source-latch-gains-a-call-with-a-cause-no-table-has', 'headplc', "Invoke-HeadBackendLatch 'head_backend_t13_expired'", "Invoke-HeadBackendLatch 'head_backend_unworded' 'x'; Invoke-HeadBackendLatch 'head_backend_t13_expired'"],
+  ['source-server-latch-call-gets-a-new-cause', 'server', "Invoke-HeadBackendLatch 'head_backend_evidence' ('the evidence check threw: '", "Invoke-HeadBackendLatch 'head_backend_check_threw' ('the evidence check threw: '"],
+  ['source-latch-cause-is-a-variable', 'headplc', "Invoke-HeadBackendLatch 'head_backend_evidence' ('machine evidence under '", 'Invoke-HeadBackendLatch $evCause (\'machine evidence under \''],
+  ['source-server-latch-call-commented-out', 'server', "catch { Invoke-HeadBackendLatch 'head_backend_evidence' ('the evidence check threw: '", "catch { # Invoke-HeadBackendLatch 'head_backend_evidence' ('the evidence check threw: '"],
+  ['source-latch-definition-renamed', 'headplc', 'function Invoke-HeadBackendLatch(', 'function Invoke-HeadBackendLatchRenamed('],
+  ['source-safe-state-body-gains-a-cause-no-table-has', 'server', 'Enter-SafeState $text "head_plc_fault"', 'Enter-SafeState $text "unworded_safe_cause"'],
+  ['source-headplc-gains-a-stop-call-with-a-literal-cause', 'headplc', 'function Invoke-HeadBackendLatch(', "function Invoke-HeadPlcNewStop() { Enter-SafeState 'x' 'unworded_in_headplc' }\nfunction Invoke-HeadBackendLatch("],
+  ['source-headplc-gains-a-stop-call-with-a-variable-cause', 'headplc', 'function Invoke-HeadBackendLatch(', "function Invoke-HeadPlcNewStop($c) { Invoke-Stop 'x' $c }\nfunction Invoke-HeadBackendLatch("],
+  ['source-server-stop-call-with-a-head-backend-name', 'server', 'Enter-SafeState "Operator disarmed" "operator_disarm"', 'Enter-SafeState "Operator disarmed" "head_backend_zzz"'],
+];
+// Controls: source edits that must leave every check passing (a call written only in a comment is not a call). They show that the reader skips comments, so that its failures on the mutants above are not
+// failures on any mention of a name.
+const sourceControls = [
+  ['control-full-line-comment-with-a-latch-call', 'headplc', 'function Invoke-HeadBackendLatch(', "# Invoke-HeadBackendLatch 'head_backend_commented' 'x'\nfunction Invoke-HeadBackendLatch("],
+  ['control-trailing-comment-with-a-stop-call', 'headplc', "\n$script:headBackendPre = ''\n", "\n$script:headBackendPre = '' # Enter-SafeState 'x' 'commented_cause'; Invoke-Stop 'x' $c\n"],
 ];
 const E = E_STOP;
 // The edits that need the page's own text are built here from the page.
@@ -573,6 +729,13 @@ function mutate(html, name, from, to) {
       const m = /(  z_unknown_raise_cap: ')[^']*(',)/.exec(html);
       return m ? html.replace(m[0], () => m[1] + 'ارتفاع این نازل معلوم نیست: فقط حرکت رو به بالا و هر بار حداکثر ۲ میلی‌متر مجاز است. کم‌کم بالا ببرید، نگاه کنید، و سپس در پنجرهٔ ریست اعلام کنید که در بالاترین نقطه است.' + m[2]) : null;
     }
+    case 'awaiting-code-text-in-prd-why-fa':
+    case 'awaiting-code-text-in-plc-table-only': {
+      const authored = why && why.obj ? why.obj.head_plc_refused : null;
+      const anchor = name === 'awaiting-code-text-in-prd-why-fa' ? 'const PRD_WHY_FA = {\n' : 'const PRD_WHY_PLC_FA = {\n';
+      if (typeof authored !== 'string' || html.split(anchor).length !== 2) return null;
+      return html.replace(anchor, () => anchor + `  head_backend_evidence: ${JSON.stringify(authored)},\n`);
+    }
     case 'notice-fixed-again': {
       const m = /n\.style\.cssText = 'position:static;/.exec(html);
       return m ? html.replace(m[0], () => "n.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:9000;") : null;
@@ -598,22 +761,36 @@ for (const [name, from, to, needsBrowser] of mutants) {
     // Without a browser the static and stub checks still have to kill the two notice mutants.
     skippedLayout++;
   }
-  if (failed.length > 0 || threw) { killed++; console.log(`PASS mutant ${name} is killed by ${failed.length ? failed.length + ' check(s), first: ' + failed[0] : 'an error: ' + String(threw && threw.message).slice(0, 80)}`); }
+  if (failed.length > 0 || threw) { killed++; console.log(`PASS mutant ${name} is killed by ${failed.length ? failed.length + ' check(s), first: ' + failed[0] : 'an error: ' + String(threw && threw.message).slice(0, 80)}`); if (process.env.MUTANT_DETAIL) for (const f of failed) console.log(`     killed-by: ${f}`); }
   else { console.log(`FAIL mutant ${name} survived: every check passed on the edited page`); failures++; }
 }
 for (const [name, file, from, to] of sourceMutants) {
   const n = SRC0[file].split(from).length - 1;
-  if (n !== 1) { console.log(`FAIL source mutant ${name}: its from-text is found ${n} times in ${file === 'cycle' ? 'cycle.ps1' : 'headplc.ps1'}, not once (the mutant itself is wrong)`); failures++; continue; }
+  if (n !== 1) { console.log(`FAIL source mutant ${name}: its from-text is found ${n} times in ${SRC_FILE[file]}, not once (the mutant itself is wrong)`); failures++; continue; }
   const srcs = { ...SRC0, [file]: SRC0[file].replace(from, () => to) };
   collecting = [];
   let threw = null;
   try { await allChecks(html0, false, srcs); } catch (e) { threw = e; }
   const failed = collecting;
   collecting = null;
-  if (failed.length > 0 || threw) { killed++; console.log(`PASS mutant ${name} is killed by ${failed.length ? failed.length + ' check(s), first: ' + failed[0] : 'an error: ' + String(threw && threw.message).slice(0, 80)}`); }
+  if (failed.length > 0 || threw) { killed++; console.log(`PASS mutant ${name} is killed by ${failed.length ? failed.length + ' check(s), first: ' + failed[0] : 'an error: ' + String(threw && threw.message).slice(0, 80)}`); if (process.env.MUTANT_DETAIL) for (const f of failed) console.log(`     killed-by: ${f}`); }
   else { console.log(`FAIL mutant ${name} survived: every check passed with the edited source`); failures++; }
 }
 console.log(`mutants killed: ${killed} of ${mutants.length + sourceMutants.length}`);
+let controlsHeld = 0;
+for (const [name, file, from, to] of sourceControls) {
+  const n = SRC0[file].split(from).length - 1;
+  if (n !== 1) { console.log(`FAIL control ${name}: its from-text is found ${n} times in ${SRC_FILE[file]}, not once (the control itself is wrong)`); failures++; continue; }
+  const srcs = { ...SRC0, [file]: SRC0[file].replace(from, () => to) };
+  collecting = [];
+  let threw = null;
+  try { await allChecks(html0, false, srcs); } catch (e) { threw = e; }
+  const failed = collecting;
+  collecting = null;
+  if (failed.length === 0 && !threw) { controlsHeld++; console.log(`PASS control ${name}: every check still passes (a name that stands only in a comment is not read)`); }
+  else { console.log(`FAIL control ${name}: ${failed.length} check(s) failed, first: ${failed[0]}${threw ? '; threw ' + String(threw.message).slice(0, 80) : ''}`); failures++; }
+}
+console.log(`controls held: ${controlsHeld} of ${sourceControls.length}`);
 if (skippedLayout) skip(`the layout half of ${skippedLayout} mutant(s) did not run (no browser); the static and stub-DOM checks killed them above`);
 if (browserHandle && browserHandle.browser) await browserHandle.browser.close();
 console.log(failures ? `${failures} check(s) failed` : 'all checks passed');

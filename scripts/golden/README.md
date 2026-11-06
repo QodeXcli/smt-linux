@@ -34,14 +34,19 @@ golden is pinned by S1.
 
 ## Where it comes from
 
-The golden is a capture, not a hand-written list. The test prints it between two marker lines, `GOLDEN-BEGIN` and
-`GOLDEN-END`, each captured line behind `G| `, when the file is missing. It does this only when the run has no other
-failure, because a capture from a failing run is not what the server sends. The file is then made from a CI log:
+The golden is a capture, not a hand-written list. The test prints this tree's capture between two marker lines,
+`GOLDEN-BEGIN` and `GOLDEN-END`, each captured line behind `G| `, when the file is missing. It does this only when the
+run has no other failure, because a capture from a failing run is not what the server sends.
 
-    sed -n '/GOLDEN-BEGIN/,/GOLDEN-END/p' log.txt | grep -E '^ *G\| ' | sed -E 's/^ *G\| //' > scripts/golden/vendor-udp-frames.txt
+[Corrected by regression review rank 32 (vendor-06, 2026-11-06).] That block is for **reading**, and for comparing with a
+capture of commit `9a657ae`; it is **not** what is committed. This paragraph used to give a `sed` line that turned a CI
+log into `scripts/golden/vendor-udp-frames.txt`, and the test's FAIL text for the missing file said to commit the block
+as it stands. Followed on the tip, that makes the golden out of the code under test, and the test then stays green after
+a changed vendor frame. The committed file is the one `-Reference -WriteGolden` writes from a checkout of `9a657ae`
+(next section), and its first line says so (`# baseline: commit 9a657ae, ...`); the test fails a golden without that line.
 
 Read the captured lines against the scenarios listed in the header of `scripts/test_vendor_udp_golden.ps1` before
-committing them. The first run is the first time anyone sees them.
+committing the file. The first run is the first time anyone sees them.
 
 ### Capture it from 9a657ae, not from the tip
 
@@ -50,8 +55,10 @@ committing them. The first run is the first time anyone sees them.
 checks the tip against itself; the claim this file exists for, that the vendor frames did not change while the head
 backend work went in, is the comparison of the tip with a tree from before that work. The test's `-Reference` switch says
 that the tree given by `-Root` is such a checkout (no `headplc.ps1`, no guard): the replays that need those are skipped
-(an `info:` line says so) and `-WriteGolden` is allowed. The test and its libraries come from the tip's `scripts/`; only
-the server files are read from `-Root`:
+(an `info:` line says so) and `-WriteGolden` is allowed. Without `-Reference`, `-WriteGolden` is **refused while the
+golden is missing** (`Get-WriteGoldenRefusal`; the refusal names `9a657ae`): nothing is written and the run fails. With a
+golden present it is the deliberate change described under "When it may change", and it is allowed. The test and its
+libraries come from the tip's `scripts/`; only the server files are read from `-Root`:
 
     mkdir /tmp/ref-9a657ae && git archive 9a657ae | tar -x -C /tmp/ref-9a657ae
     pwsh -NoProfile -File scripts/test_vendor_udp_golden.ps1 -Root /tmp/ref-9a657ae -Reference -WriteGolden
@@ -61,6 +68,10 @@ scratch directory for the review fix, and the file was left out of the commit: t
 `9bda66363916088de0d720bdd58d92c53480a1c25117ef30e7d3df06c45f260a`), and the tip's replays with the backend undefined,
 with `vendor-udp` and with `headplc.ps1` loaded were each identical to it (0 failures). Nobody has read the 135 lines
 against the scenarios yet; that reading, and the commit of the file, are still to do.
+
+[Observed again for regression review rank 32 (2026-11-06), in a scratch copy of the tip with a `git archive 9a657ae` checkout as `-Root`: `-Reference -WriteGolden` writes 136 lines, the
+baseline comment line and the 135 frames; those 135 lines have the SHA-256 given above, the tip's three replays are identical to them (0 failures), `-WriteGolden` without `-Reference` writes
+nothing and fails with the refusal, and the same file with its first line removed fails the baseline check. The file is still not committed.]
 
 **Status:** the file is not in the repository yet. It was not captured when step S1 was written, because no PowerShell
 was available there. Until it is committed, `scripts/test_vendor_udp_golden.ps1` prints one FAIL line on every run, and

@@ -32,6 +32,9 @@ scenario restart_written_not_consumed
 > LINK st=up
 end
 scenario command_lost_at_a_plc_restart
+> SUBMITTED id=4
+> RES id=4 st=QUEUED
+> RES id=4 st=WRITING
 > RES id=4 st=LOST why=restart outcome=unknown
 end
 scenario queued_request_refused_at_link_down
@@ -39,6 +42,26 @@ scenario queued_request_refused_at_link_down
 > RES id=40 st=QUEUED
 > RES id=40 st=REFUSED why=link_down
 > LINK st=down
+end
+scenario stop_after_writing
+> SUBMITTED id=9
+> RES id=9 st=QUEUED
+> SUBMITTED id=10
+> RES id=10 st=QUEUED
+> RES id=9 st=WRITING
+> RES id=10 st=DROPPED why=stop
+> RES id=9 st=ACKED seq=1
+end
+scenario tok_grant_and_regrant
+> GRANT id=7 tok=G gepoch=1
+> GRANT id=8 tok=G gepoch=1
+end
+scenario tok_deny
+> DENY id=7 why=r8_undeclared ax=4
+end
+scenario tok_held_deny
+> GRANT id=7 tok=G gepoch=1
+> DENY id=8 why=r8_undeclared ax=4
 end
 keys st_full age_ms epoch boot fault fcode state cause link contract ack_seq hb_age wdog busy valve_cmd valve_state valve_policy done_seq done aborted cv z r suspect awdog afm
 keys st_busy age_ms epoch boot fault fcode state cause link contract ack_seq hb_age wdog busy valve_cmd valve_state valve_policy done_seq suspect awdog afm

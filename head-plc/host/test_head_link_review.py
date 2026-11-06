@@ -1000,7 +1000,76 @@ class VectorCase(T.ReqCase):
         return drain(self.sc.outbox)
 
     def scn_command_lost_at_a_plc_restart(self):
-        return [hl.res_line(4, types.SimpleNamespace(outcome="RESTARTED", seq=None, reason="restart", code=0))]
+        """Regression review rank 43 (sim-contract-07): the lines are the sidecar's own, from a real restart of the mock PLC while the command is being written
+        (the first version of this scenario built the LOST line by calling hl.res_line, so the vector pinned the formatter and not the sidecar's behaviour)."""
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        real = self.sc.emit_ordered
+        fired = []
+
+        def spy(line):
+            ok = real(line)
+            if line == "RES id=4 st=WRITING" and not fired:
+                fired.append(True)
+                self.plc.freeze()
+                self.plc.restart()
+            return ok
+
+        self.sc.emit_ordered = spy
+        lines = self.req(link, "REQ id=4 op=MOVE_REL ax=2 tgt=50 spd=1000 acc=20000 want=Z")
+        self.assertEqual(fired, [True], "the restart was not played: the scenario is not what it says")
+        return lines
+
+    def scn_stop_after_writing(self):
+        """Regression review rank 17 (sim-contract-02): two Z moves are queued and the server's STOPPED line arrives the moment the first one's WRITING has been
+        written. WRITING is announced inside the write, after the writer's last look at the stop generation, so the first command goes to the PLC and ends ACKED;
+        the second was still queued and ends DROPPED why=stop. The fake sidecar used to drop the WRITING one too."""
+        self.armed_plc()
+        link = self.up_link()
+        self.lease_now(n=1)
+        real = self.sc.emit_ordered
+        stopped = []
+
+        def spy(line):
+            ok = real(line)
+            if line == "RES id=9 st=WRITING" and not stopped:
+                stopped.append(self.sc.handle_line("STOPPED gen=1 epoch_seen=0"))
+            return ok
+
+        self.sc.emit_ordered = spy
+        for ident, axis in ((9, 2), (10, 3)):
+            self.assertEqual(self.sc.handle_line("REQ id=%d op=MOVE_REL ax=%d tgt=50 spd=1000 acc=20000 want=Z" % (ident, axis)), ("ok", []))
+        link.queue.pump()
+        self.assertEqual(stopped, [("ok", [])], "the stop was not played: the scenario is not what it says")
+        return drain(self.sc.outbox)
+
+    # Regression review rank 43: the answers to TOK, which no vector held. The sidecar is the unit under test, with no PLC behind it (the TOK is judged on the
+    # axis snapshot, the lease and the ledger). The first grant, a second TOK while G is held with no refusal live (a GRANT with the same gepoch), a first TOK
+    # that a refusal denies, and the case of review item 5: G held, the server asks again, a refusal is live now (DENY, and G stays held).
+    ALL_HOMED = T.GantryTokenWireTests.ALL_HOMED
+    homed = T.GantryTokenWireTests.homed
+    tok = T.GantryTokenWireTests.tok
+
+    def scn_tok_grant_and_regrant(self):
+        sc, _ = self.homed()
+        lines = self.tok(sc, 7)[1] + self.tok(sc, 8)[1]
+        self.assertTrue(sc.arbiter.held)
+        return lines
+
+    def scn_tok_deny(self):
+        sc, _ = self.homed(r8ok=0)
+        lines = self.tok(sc, 7)[1]
+        self.assertFalse(sc.arbiter.held)
+        return lines
+
+    def scn_tok_held_deny(self):
+        sc, _ = self.homed()
+        lines = self.tok(sc, 7)[1]
+        sc.handle_line(T.lease(n=2, r8ok=0))
+        lines += self.tok(sc, 8)[1]
+        self.assertTrue(sc.arbiter.held, "a DENY while G is held revokes nothing")
+        return lines
 
     def scn_queued_request_refused_at_link_down(self):
         self.armed_plc()
@@ -1033,7 +1102,8 @@ class VectorCase(T.ReqCase):
 
 
 SCENARIOS = ("z_move_acked", "z_move_lost_unconfirmed", "restart_consumed", "restart_written_not_consumed",
-             "command_lost_at_a_plc_restart", "queued_request_refused_at_link_down")
+             "command_lost_at_a_plc_restart", "queued_request_refused_at_link_down",
+             "stop_after_writing", "tok_grant_and_regrant", "tok_deny", "tok_held_deny")
 
 
 def _fresh(method):
@@ -1075,6 +1145,14 @@ class VectorFileTests(unittest.TestCase):
         self.assertIn("link down LINK st=down\n", text)
         self.assertIn("link contract_mismatch LINK st=contract_mismatch\n", text)
         self.assertNotIn(" mb_seq", text)
+        # Regression review ranks 17 and 43. The restart is a real one (WRITING comes before LOST); a stop after WRITING leaves the written command ACKED and drops
+        # only the one still queued; and the answers to TOK are pinned, held-G denial included.
+        self.assertIn("> RES id=4 st=QUEUED\n> RES id=4 st=WRITING\n> RES id=4 st=LOST why=restart outcome=unknown\nend\n", text)
+        self.assertIn("> RES id=9 st=WRITING\n> RES id=10 st=DROPPED why=stop\n> RES id=9 st=ACKED seq=", text)
+        self.assertNotIn("> RES id=9 st=DROPPED", text)
+        self.assertIn("scenario tok_grant_and_regrant\n> GRANT id=7 tok=G gepoch=1\n> GRANT id=8 tok=G gepoch=1\nend\n", text)
+        self.assertIn("scenario tok_deny\n> DENY id=7 why=r8_undeclared ax=4\nend\n", text)
+        self.assertIn("scenario tok_held_deny\n> GRANT id=7 tok=G gepoch=1\n> DENY id=8 why=r8_undeclared ax=4\nend\n", text)
 
     def test_the_file_is_ascii_and_has_no_model_text(self):
         with open(VECTOR_FILE, "rb") as handle:

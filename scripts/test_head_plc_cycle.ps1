@@ -483,6 +483,36 @@ $script:caseDefs['drag'] = { return (Invoke-DragCase $true $false) }
 $script:caseDefs['drag_up'] = { return (Invoke-DragCase $true $true) }
 $script:caseDefs['drag_nomirror'] = { return (Invoke-DragCase $false $false) }
 
+# Regression review rank 18 (sim-contract-03, docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: tests"): the case review item 5 was written for. The server asks for G and is granted
+# it; then it forgets the grant (the state is reset, as a lost link resets it: Reset-GantryTokenState) while the sidecar keeps G; and a refusal is live in the sidecar (here the
+# sidecar's own suspect mask names axis 0, which GantryArbiter._homed reads as not up). The executor's next TOK is answered by the real arbiter with DENY and G stays held there; the server
+# must hold no token, so the Zmc-Exec backstop holds a raw MOVE back. The fake used to answer GRANT whenever G was held, so the server believed it held G and the MOVE went out.
+$script:caseDefs['tok_forgot'] = {
+    New-PlcWorld
+    $r = @{}
+    $r.first = Step-PlcToken 60
+    $r.serverHeldFirst = [bool](Test-GantryTokenHeld)
+    $r.fakeHeldFirst = [bool]$script:hpsim.held
+    $r.gepochFirst = [long]$script:hpsim.gepoch
+    Reset-GantryTokenState
+    $r.serverHeldAfterReset = [bool](Test-GantryTokenHeld)
+    $r.fakeHeldAfterReset = [bool]$script:hpsim.held
+    Set-HeadPlcSimSuspectLost 1
+    $r.second = Step-PlcToken 40
+    $r.why = [string](Get-GantryTokenLastDenyWhy)
+    $r.serverHeld = [bool](Test-GantryTokenHeld)
+    $r.fakeHeld = [bool]$script:hpsim.held
+    $r.gepochNow = [long]$script:hpsim.gepoch
+    $r.denies = @((Get-HeadPlcSimOutLog) | Where-Object { ([string]$_.text) -clike 'DENY *' }).Count
+    [void](Zmc-Exec 'BASE(0)')
+    $r.raw = Zmc-Exec 'MOVE(5000)'
+    $r.refused = [string]$script:zmcLast.refused
+    $r.moveSeen = ([MachineSim]::Find('zmc', '^MOVE\(5000\)', 0) -ge 0)
+    Invoke-SimTicks 6
+    $r.drag = @(Get-SimViolations 'drag').Count
+    return $r
+}
+
 # ============ (F) the fake, the link and the ticket walk ============
 try {
     $ftext = [System.IO.File]::ReadAllText($script:fakePath)
@@ -697,6 +727,27 @@ Test-MutantW 'mirror-cut-out' 'Start-HpTicket' '[MachineSim]::SetLift([int]($a +
 )
 Test-MutantW 'backstop-open' 'Zmc-Exec' 'if (-not [bool]$script:gantryToken.held) {' 'if ($false) {' @(
     @{ name = 'raw-MOVE-held-back-without-G'; run = { $d = Get-Case 'drag'; ($null -eq $d.rawA) -and ($d.refusedA -ceq 'gantry_token') -and (-not $d.moveSeenA) -and ($d.dragHonest -eq 0) } }
+)
+
+# ---- regression review rank 18: a TOK the server sends after it forgot its grant, with a refusal live and G still held in the sidecar ----
+try {
+    $tf = Get-Case 'tok_forgot'
+    Check (($tf.first -ceq 'held') -and $tf.serverHeldFirst -and $tf.fakeHeldFirst) '(H) rank 18 control: the first TOK is granted, the server holds G and so does the fake'
+    Check ((-not $tf.serverHeldAfterReset) -and $tf.fakeHeldAfterReset) '(H) rank 18: after the server resets its token state it holds nothing and the fake still holds G (the case the arbiter''s first-grant refusals were written for)'
+    Check ($tf.why -like '*z_not_up*' -and $tf.why -like '*axis 0*') ('(H) rank 18: with the refusal live the TOK sent while the sidecar holds G is answered DENY, and the server records its reason (' + $tf.why + ')')
+    Check ((-not $tf.serverHeld) -and ($tf.second -cne 'held')) ('(H) rank 18: the server holds no token after that DENY (fail closed; the executor''s answer was ''' + $tf.second + ''')')
+    Check ($tf.fakeHeld -and ($tf.gepochNow -eq $tf.gepochFirst) -and ($tf.denies -ge 1)) ('(H) rank 18: the DENY revoked nothing in the fake (G held, gepoch ' + $tf.gepochNow + ' as granted, ' + $tf.denies + ' DENY line(s) written)')
+    Check (($null -eq $tf.raw) -and ($tf.refused -ceq 'gantry_token') -and (-not $tf.moveSeen) -and ($tf.drag -eq 0)) '(H) rank 18: so the Zmc-Exec backstop holds a raw MOVE back (gantry_token) and nothing reaches the ZMC model'
+} catch {
+    'FAIL  (H) the rank 18 case threw: ' + $_.Exception.Message
+    $fails = $fails + 1
+}
+Test-MutantW 'fake-grants-while-held' 'Send-HeadLinkLine' '        $rf = Get-HpArbiterRefusal $now
+' "        if ([bool]`$hp.held) { Add-HpOut ('GRANT id=' + `$id + ' tok=G gepoch=' + [string]`$hp.gepoch); return 'sent' }
+        `$rf = Get-HpArbiterRefusal `$now
+" @(
+    @{ name = 'server-holds-no-token-after-DENY'; run = { $c = Get-Case 'tok_forgot'; (-not $c.serverHeld) -and ($c.second -cne 'held') } }
+    @{ name = 'raw-MOVE-held-back-after-a-forgotten-grant'; run = { $c = Get-Case 'tok_forgot'; ($null -eq $c.raw) -and ($c.refused -ceq 'gantry_token') -and (-not $c.moveSeen) } }
 )
 
 # ============ (I) the ticket table and the dispatcher, by value ============

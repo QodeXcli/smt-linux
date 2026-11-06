@@ -12,7 +12,8 @@
 # What it checks, each with a mutant (a copy of one function of the fake with one change, run in a child scope: a mutant that survives its probe fails the test):
 #   (A) g1-49  the REFUSED vocabulary is read from head_link_service.py and regmap.json, holds the words the real sidecar writes and not z_limit, and an injection
 #              outside it throws; every REFUSED word the fake writes anywhere in this file is in it.
-#   (B) g1-44  a REQ queued or being written when a STOPPED line arrives ends DROPPED why=stop, never moves an axis, and leaves no ledger entry.
+#   (B) g1-44  a REQ queued when a STOPPED line arrives ends DROPPED why=stop, never moves an axis, and leaves no ledger entry; a REQ already being written is past the
+#              sidecar's last look and ends ACKED (regression review rank 17, which corrected the first version of this section).
 #   (C) g1-45  VALVE_SET: the state gate for an ON bit, the 0xFF mask rule, the sidecar's parse-time valve_mask, and DROP zeroing VALVE_CMD at a stop (HOLD not).
 #   (D) g1-46  a REQ refused at dispatch, rejected by the PLC or expired leaves the Z ledger, so the next TOK is granted.
 #   (E) g1-47  link down and up (forms equal to the real wire vectors, ST stopped, no_link, link_down), a PLC restart (RESTART boot=, rehome_required until ACKRESTART),
@@ -20,6 +21,8 @@
 #   (F) g1-48  a PLC that latches nothing (the stop verdict is read from what the PLC did), and CLEAR_FAULT on a PLC with no latch.
 #   (G) g1-49  SUSPECT with an id is answered at once; LEASE and REL are parsed like _on_lease and _on_rel; TOK needs a numeric id.
 #   (H) g1-50  an aborted axis reads DONE = 0, ABORTED = 1, COUNT_VALID = 0, and the section citations of the fake are 5.1.
+#   (I) regression review ranks 18 and 41: a TOK while G is held runs the first-grant refusals (DENY with G kept), and the two known differences of the fake's header, the age of the
+#              ST line and the busy form, each with a check and a mutant.
 #   g1-51 is record only (the R axes are not mirrored into machine_sim; recorded in the fake's header and in docs/SAFETY-RESIDUALS.md): nothing here, nothing changes.
 #
 # Run it as the other PowerShell tests run:
@@ -52,6 +55,7 @@ New-Item -ItemType Directory -Path $simDir | Out-Null
 $script:fakePath = Join-Path $PSScriptRoot 'sim/head_plc_sim.ps1'
 . $script:fakePath
 $fakeText = [System.IO.File]::ReadAllText($script:fakePath)
+$fileText = [System.IO.File]::ReadAllText($PSCommandPath)
 
 # ---- the harness ----
 $script:inMutant = $false
@@ -220,8 +224,12 @@ Test-MutantW 'vocab-without-regmap' 'Get-HeadPlcRefusedVocabulary' '-ge 10)' '-g
     @{ name = 'limit-is-in-it'; run = { $script:hpsimVocab = $null; $ok = $false; try { $ok = [bool](Test-HeadPlcRefusedWord 'limit') } catch { $ok = $false }; $script:hpsimVocab = $null; $ok } }
 )
 
-# ============ (B) g1-44: a stop drops what is queued behind it ============
+# ============ (B) g1-44: a stop drops what is queued behind it (and, since regression review rank 17, only that) ============
 # Three Z-down REQs at once (ids 1 to 3, axes 0 to 2): the writer takes one at a time, so after 60 ms the first is WRITING and the other two are QUEUED.
+# Regression review rank 17 (sim-contract-02): the first version of this section dropped the WRITING REQ too ("the safe side"). The sidecar emits WRITING inside the write, after
+# the generation check of QueuedWriter._run_one, so a REQ that is WRITING when the stop arrives is past the last look: its command goes to the PLC and the ticket ends ACKED.
+# Only the queued REQs end DROPPED why=stop. (This scenario sends the STOPPED line alone, without a PLC stop, so the written command's move runs: that is the model, and the
+# sidecar would do the same; a stop that also latches the PLC aborts the move through Stop-HpMoves, which is section (F)'s ground.)
 $script:caseDefs['stopped'] = {
     New-FakeWorld
     Step-Fake 200
@@ -232,17 +240,22 @@ $script:caseDefs['stopped'] = {
     $pre = @(Get-OutTexts)
     $hp0 = $script:hpsim
     $r = @{ preWriting = ($pre -contains 'RES id=1 st=WRITING'); preQueued2 = ($pre -contains 'RES id=2 st=QUEUED'); preAcked = (@($pre | Where-Object { $_ -match 'st=ACKED' }).Count) }
+    $r.preLedger = [int]$script:hpsim.ledger.Count
     Send-Hp 'STOPPED epoch=1'
+    $r.ledgerAtStop = [int]$script:hpsim.ledger.Count
     Step-Fake 2500
     $post = @(Get-OutTexts)
     $r.dropped1 = ($post -contains 'RES id=1 st=DROPPED why=stop')
     $r.dropped2 = ($post -contains 'RES id=2 st=DROPPED why=stop')
     $r.dropped3 = ($post -contains 'RES id=3 st=DROPPED why=stop')
+    $r.acked1 = (@($post | Where-Object { $_ -match '^RES id=1 st=ACKED seq=[0-9]+$' }).Count)
     $r.acked = (@($post | Where-Object { $_ -match 'st=ACKED' }).Count)
     $r.counts = @((Get-HeadPlcSimCount 0), (Get-HeadPlcSimCount 1), (Get-HeadPlcSimCount 2))
     $r.moves = [int]$script:hpsim.moves.Count
     $r.ledger = [int]$script:hpsim.ledger.Count
-    $r.moveEnd = (Get-HeadPlcSimMoveEnd 1)
+    $r.moveEnd1 = (Get-HeadPlcSimMoveEnd 1)
+    $r.moveEnd2 = (Get-HeadPlcSimMoveEnd 2)
+    $r.moveEnd3 = (Get-HeadPlcSimMoveEnd 3)
     $r.cmds = [int]$script:hpsim.cmds.Count
     Save-RefusedWords
     return $r
@@ -259,17 +272,19 @@ $script:caseDefs['nostop'] = {
 $stp = Get-Case 'stopped'
 $nos = Get-Case 'nostop'
 Check ($nos.acked -eq 3 -and $nos.counts[0] -eq -1000 -and $nos.counts[1] -eq -1000 -and $nos.counts[2] -eq -1000) '(B) control: with no stop the same three REQs are ACKED and the three lifts reach -1000 counts'
-Check ($stp.preWriting -and $stp.preQueued2 -and ($stp.preAcked -eq 0)) '(B) before the stop: the first REQ is WRITING, the second QUEUED, none ACKED (the scenario is the one the finding names)'
-Check ($stp.dropped1 -and $stp.dropped2 -and $stp.dropped3) '(B) the STOPPED line ends the writing REQ and both queued REQs DROPPED why=stop'
-Check (($stp.acked -eq 0) -and ($stp.cmds -eq 0)) '(B) none of them is ACKED afterwards (no SEQ was ever issued)'
-Check (($stp.counts[0] -eq 0) -and ($stp.counts[1] -eq 0) -and ($stp.counts[2] -eq 0) -and ($stp.moves -eq 0) -and ($null -eq $stp.moveEnd)) '(B) no axis moved: counts 0, 0, 0, no move in flight, no move end'
-Check ($stp.ledger -eq 0) '(B) the Z ledger is empty'
-Test-MutantW 'stopped-drops-nothing' 'Send-HeadLinkLine' "if (@('queued', 'writing') -ccontains [string]`$qt.state) {" 'if ($false) {' @(
-    @{ name = 'queued-reqs-end-dropped'; run = { $c = Get-Case 'stopped'; $c.dropped1 -and $c.dropped2 -and $c.dropped3 } }
-    @{ name = 'no-axis-moves'; run = { $c = Get-Case 'stopped'; ($c.counts[0] -eq 0) -and ($c.counts[1] -eq 0) -and ($c.counts[2] -eq 0) -and ($c.acked -eq 0) } }
+Check ($stp.preWriting -and $stp.preQueued2 -and ($stp.preAcked -eq 0) -and ($stp.preLedger -eq 3)) '(B) before the stop: the first REQ is WRITING, the second QUEUED, none ACKED, three Z items in the ledger (the scenario is the one the finding names)'
+Check ($stp.dropped2 -and $stp.dropped3) '(B) the STOPPED line ends both queued REQs DROPPED why=stop'
+Check ((-not $stp.dropped1) -and ($stp.acked1 -eq 1)) '(B) the REQ that was WRITING is NOT dropped: it is past the writer''s last look, so it ends ACKED with its SEQ (regression review rank 17)'
+Check (($stp.acked -eq 1) -and ($stp.cmds -eq 1)) '(B) exactly one REQ is ACKED afterwards, and one SEQ was issued'
+Check (($stp.counts[0] -eq -1000) -and ($stp.counts[1] -eq 0) -and ($stp.counts[2] -eq 0) -and ($stp.moves -eq 0) -and ($null -ne $stp.moveEnd1) -and ($null -eq $stp.moveEnd2) -and ($null -eq $stp.moveEnd3)) '(B) only the written command moved its axis: counts -1000, 0, 0, no move in flight, a move end for the ACKED REQ and none for the two dropped ones'
+Check (($stp.ledgerAtStop -eq 0) -and ($stp.ledger -eq 0)) '(B) the Z ledger is emptied by the stop and the late ACKED does not put the item back'
+Test-MutantW 'stopped-drops-nothing' 'Send-HeadLinkLine' "if (@('queued') -ccontains [string]`$qt.state) {" 'if ($false) {' @(
+    @{ name = 'queued-reqs-end-dropped'; run = { $c = Get-Case 'stopped'; $c.dropped2 -and $c.dropped3 } }
+    @{ name = 'only-the-written-axis-moves'; run = { $c = Get-Case 'stopped'; ($c.counts[1] -eq 0) -and ($c.counts[2] -eq 0) -and ($c.acked -eq 1) } }
 )
-Test-MutantW 'stopped-drops-only-queued-not-writing' 'Send-HeadLinkLine' "@('queued', 'writing') -ccontains" "@('queued') -ccontains" @(
-    @{ name = 'the-writing-req-is-dropped-too'; run = { $c = Get-Case 'stopped'; $c.dropped1 -and ($c.acked -eq 0) } }
+Test-MutantW 'stopped-drops-the-writing-req-too' 'Send-HeadLinkLine' "@('queued') -ccontains" "@('queued', 'writing') -ccontains" @(
+    @{ name = 'the-writing-req-ends-acked'; run = { $c = Get-Case 'stopped'; (-not $c.dropped1) -and ($c.acked1 -eq 1) } }
+    @{ name = 'the-written-command-moved-its-axis'; run = { $c = Get-Case 'stopped'; $c.counts[0] -eq -1000 } }
 )
 
 # ============ (C) g1-45: VALVE_SET ============
@@ -752,6 +767,186 @@ Check (([regex]::Matches($fakeText, 'INTERFACE\.md section 5\.1')).Count -ge 3) 
 $iface = [System.IO.File]::ReadAllText((Join-Path $Root 'head-plc/INTERFACE.md'))
 Check ($iface -match 'BUSY = 0, DONE = 0, ABORTED = 1, COUNT_VALID = 0') '(H) head-plc/INTERFACE.md section 5.1 still says BUSY = 0, DONE = 0, ABORTED = 1, COUNT_VALID = 0 (the contract the fake follows)'
 
+# ============ (I) regression review ranks 18 and 41 ============
+# Rank 18 (sim-contract-03): a TOK while G is held. GantryArbiter.grant runs the refusals of a first grant before it looks at `held` (review item 5): the server forgets its
+# grant when it resets and the sidecar does not, so the state under the held G may have changed. A refusal live gives DENY and G stays held (nothing is revoked, so no Z move
+# is admitted that was refused before); none gives a GRANT with the gepoch G already has. The fake used to answer GRANT whenever G was held. The refusal made live here is an
+# undeclared R8 (a LEASE with r8ok = 0), the first refusal after the axes that are up.
+$script:caseDefs['tokheld'] = {
+    New-FakeWorld
+    Step-Fake 200
+    $r = @{}
+    $r.first = Send-Tok 1
+    $r.heldFirst = [bool]$script:hpsim.held
+    $r.gepochFirst = [long]$script:hpsim.gepoch
+    $r.again = Send-Tok 2
+    $r.gepochAgain = [long]$script:hpsim.gepoch
+    Send-Lease ' resetwin=0 stopgen=0 armgen=0 fit=255 r8ok=0'
+    $r.denied = Send-Tok 3
+    $r.heldDenied = [bool]$script:hpsim.held
+    $r.gepochDenied = [long]$script:hpsim.gepoch
+    Send-Hp ('REQ id=9 op=MOVE_ABS ax=0' + $zReq)
+    $r.zRefused = (@(Get-OutTexts) -contains 'RES id=9 st=REFUSED why=token')
+    Send-Lease ' resetwin=0 stopgen=0 armgen=0 fit=255 r8ok=1'
+    $r.regrant = Send-Tok 4
+    $r.gepochRegrant = [long]$script:hpsim.gepoch
+    return $r
+}
+$th = Get-Case 'tokheld'
+Check (($th.first -match '^GRANT id=1 tok=G gepoch=[0-9]+$') -and $th.heldFirst) '(I) rank 18 control: the first TOK is a GRANT and G is held'
+Check (($th.again -ceq ('GRANT id=2 tok=G gepoch=' + $th.gepochFirst)) -and ($th.gepochAgain -eq $th.gepochFirst)) '(I) rank 18: a TOK while G is held and no refusal is live is a GRANT with the same gepoch'
+Check ($th.denied -ceq 'DENY id=3 why=r8_undeclared ax=4') ('(I) rank 18: a TOK while G is held with a refusal live is DENY (r8_undeclared, ax=4), not GRANT (' + $th.denied + ')')
+Check ($th.heldDenied -and ($th.gepochDenied -eq $th.gepochFirst)) '(I) rank 18: the DENY keeps G held and the gepoch where it was (nothing is revoked)'
+Check ($th.zRefused) '(I) rank 18: a Z move is still refused why=token while G is held after the DENY'
+Check (($th.regrant -ceq ('GRANT id=4 tok=G gepoch=' + $th.gepochFirst)) -and ($th.gepochRegrant -eq $th.gepochFirst)) '(I) rank 18: with the refusal gone the same TOK is a GRANT with the same gepoch again'
+Test-MutantW 'tok-held-grants-unconditionally' 'Send-HeadLinkLine' '        $rf = Get-HpArbiterRefusal $now
+' "        if ([bool]`$hp.held) { Add-HpOut ('GRANT id=' + `$id + ' tok=G gepoch=' + [string]`$hp.gepoch); return 'sent' }
+        `$rf = Get-HpArbiterRefusal `$now
+" @(
+    @{ name = 'held-and-refused-is-denied'; run = { $c = Get-Case 'tokheld'; $c.denied -ceq 'DENY id=3 why=r8_undeclared ax=4' } }
+    @{ name = 'held-and-refused-keeps-g'; run = { $c = Get-Case 'tokheld'; ($c.denied -match '^DENY ') -and $c.heldDenied } }
+)
+Test-MutantW 'tok-held-denial-revokes-g' 'Send-HeadLinkLine' '            Add-HpOut $dl
+            return ''sent''
+        }
+        if ([bool]$hp.held) {' '            $hp.held = $false
+            Add-HpOut $dl
+            return ''sent''
+        }
+        if ([bool]$hp.held) {' @(
+    @{ name = 'a-denial-keeps-g-held'; run = { $c = Get-Case 'tokheld'; $c.heldDenied -and ($c.gepochDenied -eq $c.gepochFirst) } }
+)
+
+# Rank 41 (sim-contract-05): the two known differences of the fake's header. Entry 1, age_ms: the sidecar writes the age of the STATUS read when it writes the line; the fake writes
+# 0 unless the age model is on. Entry 2, the busy form: while a command holds the link lock the sidecar writes an ST from the newest STATUS with its real age and no done, aborted,
+# cv, z or r, and no grant sees that STATUS as an axis snapshot.
+$script:caseDefs['stage'] = {
+    New-FakeWorld
+    Step-Fake 200
+    $r = @{}
+    Invoke-HpPoll ([double][MachineSim]::Now)
+    Advance-Sim 80.0
+    $r.defaultAge = Get-StField (Get-HpStLine) 'age_ms'
+    Set-HeadPlcSimStAge $true 0.0
+    $r.modelAge = Get-StField (Get-HpStLine) 'age_ms'
+    Set-HeadPlcSimStAge $true 400.0
+    $r.modelExtra = Get-StField (Get-HpStLine) 'age_ms'
+    Set-HeadPlcSimStAge $false 0.0
+    $r.backToZero = Get-StField (Get-HpStLine) 'age_ms'
+    return $r
+}
+$script:caseDefs['staleserver'] = {
+    New-FakeWorld
+    Invoke-SimTicks 4
+    $r = @{}
+    $r.before = Get-HeadPlcProblem ([double](Get-MonoMs))
+    $r.staleBefore = Test-HeadPlcStStale $script:headLink ([double](Get-MonoMs))
+    Set-HeadPlcSimStAge $true 400.0
+    Invoke-SimTicks 6
+    $r.after = Get-HeadPlcProblem ([double](Get-MonoMs))
+    $r.staleAfter = Test-HeadPlcStStale $script:headLink ([double](Get-MonoMs))
+    $r.ageSeen = [double]$script:headLink.st.ageMs
+    Set-HeadPlcSimStAge $false 0.0
+    Invoke-SimTicks 6
+    $r.back = Get-HeadPlcProblem ([double](Get-MonoMs))
+    return $r
+}
+$script:caseDefs['busy'] = {
+    New-FakeWorld
+    Set-HeadPlcSimBusyPasses $true
+    Step-Fake 200
+    $r = @{}
+    Send-Hp ('REQ id=1 op=MOVE_ABS ax=0' + $zReq)
+    Step-Fake 60
+    $tx = @(Get-OutTexts)
+    $r.writing = ($tx -contains 'RES id=1 st=WRITING') -and (@($tx | Where-Object { $_ -match '^RES id=1 st=ACKED' }).Count -eq 0)
+    $snapAt0 = $script:hpsim.snapAt
+    Advance-Sim 20.0
+    Invoke-HpPoll ([double][MachineSim]::Now)
+    $r.busyLine = Get-HpStLine
+    $r.snapKept = ($script:hpsim.snapAt -eq $snapAt0)
+    Step-Fake 400
+    Invoke-HpPoll ([double][MachineSim]::Now)
+    $r.fullLine = Get-HpStLine
+    return $r
+}
+$sa = Get-Case 'stage'
+Check (($sa.defaultAge -ceq '0') -and ($sa.backToZero -ceq '0')) '(I) rank 41 (1): by default the fake writes age_ms=0 even when the snapshot is 80 ms old (the known difference)'
+Check (($sa.modelAge -ceq '80') -and ($sa.modelExtra -ceq '480')) ('(I) rank 41 (1): with the age model on, age_ms is the whole ms since the poll (80) plus the extra for a slow axis read (400): ' + $sa.modelAge + ', ' + $sa.modelExtra)
+$ss = Get-Case 'staleserver'
+Check (([string]$ss.before -ceq '') -and (-not $ss.staleBefore)) '(I) rank 41 (1): control: with the default fake the server reads its newest ST as fresh and the head problem is empty'
+Check ($ss.staleAfter -and ([string]$ss.after -like 'head_plc_link_down*no fresh status*') -and ($ss.ageSeen -ge 400.0)) ('(I) rank 41 (1): with lines that arrive 400 ms old the server reads them as stale and its head problem is head_plc_link_down (no fresh status): the stale-ST refusal is produced by the fake (' + $ss.after + ')')
+Check ([string]$ss.back -ceq '') '(I) rank 41 (1): with the age model off again the next lines are fresh and the problem is gone'
+$bz = Get-Case 'busy'
+$bl = [string]$bz.busyLine
+$bage = Get-StField $bl 'age_ms'
+Check ($bz.writing) '(I) rank 41 (2): before the busy pass the REQ is WRITING and not yet ACKED (the command holds the link lock)'
+Check (($bl -match '^ST age_ms=') -and ($null -eq (Get-StField $bl 'done')) -and ($null -eq (Get-StField $bl 'aborted')) -and ($null -eq (Get-StField $bl 'cv')) -and ($null -eq (Get-StField $bl 'z')) -and ($null -eq (Get-StField $bl 'r')) -and ($null -ne (Get-StField $bl 'done_seq')) -and ($null -ne (Get-StField $bl 'suspect')) -and ($null -ne (Get-StField $bl 'afm'))) ('(I) rank 41 (2): a poll that falls while a REQ is WRITING gives the busy form: the status fields and done_seq, suspect, awdog and afm, and no done, aborted, cv, z or r (' + $bl + ')')
+Check (($null -ne $bage) -and ([long]$bage -ge 20)) ('(I) rank 41 (2): the busy form carries the real age of the snapshot it repeats, even with the age model off (age_ms=' + $bage + ', at least the 20 ms that passed)')
+Check ($bz.snapKept) '(I) rank 41 (2): a busy pass does not refresh the snapshot the arbiter judges a grant on'
+$fl = [string]$bz.fullLine
+Check (($null -ne (Get-StField $fl 'done')) -and ($null -ne (Get-StField $fl 'aborted')) -and ($null -ne (Get-StField $fl 'cv')) -and ($null -ne (Get-StField $fl 'z')) -and ($null -ne (Get-StField $fl 'r')) -and ((Get-StField $fl 'age_ms') -ceq '0')) '(I) rank 41 (2): once the REQ is no longer being written the next poll gives the full form again, with age_ms=0'
+$kdBlock = [regex]::Match($fakeText, '(?s)# KNOWN DIFFERENCES FROM head_link_service\.py\..*?\n\n').Value
+$kdEntries = @([regex]::Matches($kdBlock, '(?m)^#   ([0-9]+)\. '))
+Check (($kdBlock -ne '') -and ($kdEntries.Count -eq 2) -and ($kdBlock -match 'Set-HeadPlcSimStAge') -and ($kdBlock -match 'Set-HeadPlcSimBusyPasses') -and ($null -ne (Get-Command Set-HeadPlcSimStAge -ErrorAction SilentlyContinue)) -and ($null -ne (Get-Command Set-HeadPlcSimBusyPasses -ErrorAction SilentlyContinue))) '(I) rank 41: the fake''s header lists the two known differences, and each names the setter that turns its model on (both exist)'
+Test-MutantW 'age-never-written' 'Get-HpStLine' 'if ([bool]$hp.busyPass -or [bool]$hp.stAgeReal) {' 'if ($false) {' @(
+    @{ name = 'age-model-gives-the-snapshot-age'; run = { $c = Get-Case 'stage'; ($c.modelAge -ceq '80') -and ($c.modelExtra -ceq '480') } }
+    @{ name = 'the-server-sees-a-stale-line'; run = { $c = Get-Case 'staleserver'; $c.staleAfter } }
+    @{ name = 'busy-form-carries-a-real-age'; run = { $c = Get-Case 'busy'; [long](Get-StField ([string]$c.busyLine) 'age_ms') -ge 20 } }
+)
+Test-MutantW 'busy-age-needs-the-model' 'Get-HpStLine' 'if ([bool]$hp.busyPass -or [bool]$hp.stAgeReal) {' 'if ([bool]$hp.stAgeReal) {' @(
+    @{ name = 'busy-form-carries-a-real-age'; run = { $c = Get-Case 'busy'; [long](Get-StField ([string]$c.busyLine) 'age_ms') -ge 20 } }
+)
+Test-MutantW 'age-extra-ignored' 'Get-HpStLine' '$ageMs = $ageMs + [long][Math]::Floor([double]$hp.stAgeExtraMs)' '$ageMs = $ageMs' @(
+    @{ name = 'a-slow-axis-read-adds-its-ms'; run = { $c = Get-Case 'stage'; $c.modelExtra -ceq '480' } }
+    @{ name = 'the-server-sees-a-stale-line'; run = { $c = Get-Case 'staleserver'; $c.staleAfter } }
+)
+Test-MutantW 'busy-form-keeps-axis-fields' 'Get-HpStLine' 'if (-not [bool]$hp.busyPass) {' 'if ($true) {' @(
+    @{ name = 'busy-form-has-no-axis-fields'; run = { $c = Get-Case 'busy'; $null -eq (Get-StField ([string]$c.busyLine) 'done') } }
+)
+Test-MutantW 'busy-pass-never' 'Invoke-HpPoll' 'if ($wr) {' 'if ($false) {' @(
+    @{ name = 'busy-form-has-no-axis-fields'; run = { $c = Get-Case 'busy'; $null -eq (Get-StField ([string]$c.busyLine) 'done') } }
+    @{ name = 'busy-pass-keeps-the-snapshot'; run = { $c = Get-Case 'busy'; $c.snapKept } }
+)
+Test-MutantW 'busy-pass-refreshes-the-snapshot' 'Invoke-HpPoll' '            $hp.nextPollAt = $now + 50.0
+            return
+' '            $hp.nextPollAt = $now + 50.0
+' @(
+    @{ name = 'busy-pass-keeps-the-snapshot'; run = { $c = Get-Case 'busy'; $c.snapKept } }
+)
+
+# Regression review rank 19 support: Set-HeadPlcSimExpireNext takes an op (as Set-HeadPlcSimRefuseNext and Set-HeadPlcSimLostNext do), so that the ARM of the arm sequence can expire
+# without the CLEAR_FAULT before it using the injection up. With no op it is what it was: the next REQ, whatever it is.
+$script:caseDefs['expireop'] = {
+    New-FakeWorld @{ armModel = $true; startState = 'ARMED' }
+    Step-Fake 200
+    $script:hpsim.expireAfterMs = 200.0
+    $r = @{}
+    Set-HeadPlcSimExpireNext $true 'ARM'
+    Send-Hp 'REQ id=5 op=VALVE_SET mask=1 value=0'
+    Step-Fake 600
+    $r.mismatchExpired = (@(Get-OutTexts) -contains 'RES id=5 st=EXPIRED')
+    $r.mismatchWritten = (Test-OutHas '^RES id=5 st=(ACKED|DONE)')
+    $r.flagKept = [bool]$script:hpsim.expireNext
+    Set-HeadPlcSimExpireNext $true 'VALVE_SET'
+    Send-Hp 'REQ id=6 op=VALVE_SET mask=1 value=0'
+    Step-Fake 600
+    $r.matchExpired = (@(Get-OutTexts) -contains 'RES id=6 st=EXPIRED')
+    $r.flagUsed = -not [bool]$script:hpsim.expireNext
+    Set-HeadPlcSimExpireNext $true
+    Send-Hp 'REQ id=7 op=VALVE_SET mask=1 value=0'
+    Step-Fake 600
+    $r.anyExpired = (@(Get-OutTexts) -contains 'RES id=7 st=EXPIRED')
+    return $r
+}
+$xo = Get-Case 'expireop'
+Check ((-not $xo.mismatchExpired) -and $xo.mismatchWritten -and $xo.flagKept) '(I) rank 19 support: an expire-next naming ARM leaves a VALVE_SET REQ alone (it is written, not expired) and stays set for the ARM'
+Check ($xo.matchExpired -and $xo.flagUsed) '(I) rank 19 support: an expire-next naming VALVE_SET expires the next VALVE_SET REQ (EXPIRED after the 200 ms the case sets) and is used up'
+Check ($xo.anyExpired) '(I) rank 19 support: an expire-next with no op expires the next REQ, whatever its op, as it always did'
+Test-MutantW 'expire-op-filter-ignored' 'Receive-HpReq' "(([string]`$hp.expireNextOp -ceq '') -or ([string]`$hp.expireNextOp -ceq `$op))" '$true' @(
+    @{ name = 'a-mismatched-op-is-not-expired'; run = { $c = Get-Case 'expireop'; (-not $c.mismatchExpired) -and $c.flagKept } }
+)
+
 # ============ (A, last) every REFUSED word the fake wrote in this file is in the real vocabulary ============
 $seen = @($script:allRefused.Keys)
 $outside = @($seen | Where-Object { -not $vocab.ContainsKey($_) })
@@ -775,6 +970,14 @@ Check ($fakeText -notmatch '(?i)Net\.Sockets|TcpClient|UdpClient|Invoke-WebReque
 Check ($fakeText -notmatch '\?\.|\?\?') '(isolation) the fake uses no null-conditional or null-coalescing operator (not in Windows PowerShell 5.1)'
 
 Remove-HeadPlcSim
+
+# Regression review rank 51 (tests-06): the temporary folder made at the top of this file is removed before the summary, as test_head_plc_arm.ps1 and test_server_review.ps1 remove theirs
+# (Remove-HeadPlcSim resets the fake's state and removes no folder). A folder that cannot be removed is not a failure of the checks above; the next check says whether it is gone.
+$simDirGone = $false
+try { Remove-Item -LiteralPath $simDir -Recurse -Force -ErrorAction Stop } catch { }
+$simDirGone = -not (Test-Path -LiteralPath $simDir)
+Check $simDirGone '(cleanup) the temporary folder this run made (hpfid-...) is gone'
+Check ($fileText.Contains('Remove-Item -LiteralPath $simDir -Recurse -Force -ErrorAction Stop')) '(cleanup) the file removes $simDir itself, before the summary'
 'mutants: ' + $mutKilled + ' killed of ' + $mutTotal
 'failures: ' + $fails
 if ($fails -gt 0) { exit 1 }

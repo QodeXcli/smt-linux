@@ -57,7 +57,8 @@
 
 # COMBINED REVIEW FIXES, TESTS (docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: tests"; items g1-44 to g1-50): the fake is closer to the sidecar and the
 # PLC it plays, in seven places, each pinned by scripts/test_head_plc_simfidelity.ps1 with a mutant. Still the AUTHOR'S MODEL, and still not a safety function.
-#   g1-44  a STOPPED line ends every queued and every writing ticket DROPPED why=stop (the sidecar drops what is queued behind a stop) and empties the ledger.
+#   g1-44  a STOPPED line ends every QUEUED ticket DROPPED why=stop (the sidecar drops what is queued behind a stop) and empties the ledger. [Corrected by regression review
+#          rank 17: the first version dropped WRITING tickets too. A ticket in WRITING is past the writer's last look, so the command went to the PLC and the ticket ends ACKED.]
 #   g1-45  VALVE_SET meets the PLC's state gate for an ON bit (wdog_tripped, stop_latched, not_armed) and the 0xFF mask rule (valve_mask), as mock_plc._valve_set does,
 #          and a stop that fires under ACTIVE_VALVE_POLICY = DROP zeroes VALVE_CMD (INTERFACE.md section 5.1).
 #   g1-46  a ticket that ends REFUSED, EXPIRED or DROPPED leaves the Z ledger, as GantryArbiter.settle has it, so the next TOK is judged on what is still in flight.
@@ -71,6 +72,18 @@
 #          another token are dropped and counted).
 #   g1-50  an aborted axis reads DONE = 0, ABORTED = 1 (above), not DONE.
 # The sidecar's REFUSED words are not invented here: the fake emits only words that vocabulary holds, and the fidelity test checks every REFUSED it ever wrote.
+
+# REGRESSION REVIEW FIXES, TESTS (docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: tests"; ranks 17, 18, 41): three more places where the fake had parted from the sidecar.
+#   rank 17  a STOPPED line drops QUEUED tickets only (g1-44 above); a WRITING ticket ends ACKED, as the sidecar's does.
+#   rank 18  a TOK while G is held runs the first-grant refusals: DENY with G kept when one is live, else GRANT with the same gepoch (GantryArbiter.grant).
+#   rank 41  the two known differences below.
+# KNOWN DIFFERENCES FROM head_link_service.py. This list is what reviews have found, not a proof that it is complete; each entry has a check with a mutant in
+# scripts/test_head_plc_simfidelity.ps1, section (I), and both are OFF by default, so a test that does not turn them on sees timing and a form the real link cannot give
+# (and the server's stale-ST refusals are produced only by a test that does turn them on).
+#   1. age_ms. The sidecar writes the age of the STATUS read at the moment it writes the line (_st_line). The fake writes 0, unless Set-HeadPlcSimStAge turns the age model on.
+#   2. The busy form. While a command holds the link lock the sidecar writes an ST from the newest STATUS with its real age and without done, aborted, cv, z and r (_busy_pass),
+#      and no grant sees that STATUS as an axis snapshot. The fake writes the full form on every poll, unless Set-HeadPlcSimBusyPasses is on, and then only for a poll that falls
+#      while a REQ is WRITING.
 
 $script:hpsim = $null
 # The repository root, from this file's own path (a dot-sourced script's path is $MyInvocation.MyCommand.Path), for the files the vocabulary is read from.
@@ -242,8 +255,13 @@ function Install-HeadPlcSim([hashtable]$o = @{}) {
         valveCmd = [long]0
         valveState = [long]0
         silent = $false
+        stAgeReal = $false
+        stAgeExtraMs = 0.0
+        busyPasses = $false
+        busyPass = $false
         refuseNext = $null
         expireNext = $false
+        expireNextOp = ''
         lostNext = $false
         brokenArbiter = $false
         mirror = $true
@@ -331,7 +349,8 @@ function Set-HeadPlcSimRefuseNext([string]$why, [string]$op = '') {
     if (-not (Test-HeadPlcRefusedWord $why)) { throw ("the REFUSED word '" + $why + "' is not in the real vocabulary (head_link_service.py, head-plc/regmap.json)") }
     $script:hpsim.refuseNext = $why; $script:hpsim.refuseNextOp = $op
 }
-function Set-HeadPlcSimExpireNext([bool]$on = $true) { $script:hpsim.expireNext = $on }
+# op (optional, regression review rank 19): the next REQ of that op only expires in the sidecar queue (an ARM that is never written), as Set-HeadPlcSimRefuseNext and Set-HeadPlcSimLostNext take one.
+function Set-HeadPlcSimExpireNext([bool]$on = $true, [string]$op = '') { $script:hpsim.expireNext = $on; $script:hpsim.expireNextOp = $op }
 # op (optional, combined review fix r1-67): the next REQ of that op only goes LOST (an ARM that was written and whose answer never came).
 function Set-HeadPlcSimLostNext([bool]$on = $true, [string]$op = '') { $script:hpsim.lostNext = $on; $script:hpsim.lostNextOp = $op }
 # A LOST ticket whose command the PLC DID take (the answer was lost, not the command): the effect is applied at the ack time and the sidecar still says LOST.
@@ -342,6 +361,13 @@ function Set-HeadPlcSimArmLate([double]$ms) { $script:hpsim.armLateMs = $ms }
 # Step g1-50: every move started from now on stays BUSY (and DONE stays clear) for $ms longer than its profile, as the mock's run_on_ms holds an axis; 0 turns it off.
 function Set-HeadPlcSimRunOn([double]$ms) { $script:hpsim.runOnMs = $ms }
 function Set-HeadPlcSimSilent([bool]$on = $true) { $script:hpsim.silent = $on }
+# Regression review rank 41 (sim-contract-05): the age and the form of the ST line. Both are off by default, and the lines are then what they were: age_ms=0 and always the full form.
+# Set-HeadPlcSimStAge $true [$extraMs]: age_ms is the whole ms between the poll that took the snapshot and the moment the line is written (the fake writes the line when the server reads
+# it, the sidecar when it polls and the server adds the wait, so the sum the server judges is the same), plus $extraMs for an axis read that was slow. A line can then reach the server
+# older than the 300 ms of the stale-ST rule, which age_ms=0 never allowed.
+function Set-HeadPlcSimStAge([bool]$real = $true, [double]$extraMs = 0.0) { $script:hpsim.stAgeReal = $real; $script:hpsim.stAgeExtraMs = $extraMs }
+# Set-HeadPlcSimBusyPasses: a poll that falls while a REQ is being written is a busy pass (see Invoke-HpPoll): the ST has no done, aborted, cv, z or r and carries the real age.
+function Set-HeadPlcSimBusyPasses([bool]$on = $true) { $script:hpsim.busyPasses = $on }
 function Set-HeadPlcSimBrokenArbiter([bool]$on = $true) { $script:hpsim.brokenArbiter = $on }
 function Set-HeadPlcSimMirror([bool]$on = $true) { $script:hpsim.mirror = $on }
 function Set-HeadPlcSimState([string]$state, [string]$cause = 'NONE') { $script:hpsim.state = $state; $script:hpsim.cause = $cause }
@@ -590,6 +616,20 @@ function Get-HpArbiterRefusal([double]$now) {
 # the sequence number the next ST line carries.
 function Invoke-HpPoll([double]$now) {
     $hp = $script:hpsim
+    # Regression review rank 41 (sim-contract-05), off unless Set-HeadPlcSimBusyPasses: a poll that falls while a REQ is being written (the command holds the link lock) is a busy
+    # pass, head_link_service.py _busy_pass. It reads nothing: it writes an ST from the newest snapshot, with that snapshot's real age and no axis fields, it does not refresh the
+    # snapshot the arbiter judges a grant on ("no grant sees this STATUS as an axis snapshot") and it does not sweep the ledger.
+    $hp.busyPass = $false
+    if ([bool]$hp.busyPasses -and ($null -ne $hp.snap)) {
+        $wr = $false
+        foreach ($bt in $hp.tickets) { if ([string]$bt.state -ceq 'writing') { $wr = $true } }
+        if ($wr) {
+            $hp.busyPass = $true
+            $hp.pollSeq = [long]$hp.pollSeq + 1
+            $hp.nextPollAt = $now + 50.0
+            return
+        }
+    }
     Complete-HpMoves $now
     $snap = @{}
     for ($a = 0; $a -lt 16; $a++) {
@@ -622,7 +662,7 @@ function Invoke-HpPoll([double]$now) {
     if ($inflight) { $hp.nextPollAt = $now + 50.0 } else { $hp.nextPollAt = $now + 100.0 }
 }
 
-# The ST line for the last snapshot (head_link_service.py, _st_line). age_ms is 0: the read is the poll's.
+# The ST line for the last snapshot (head_link_service.py, _st_line). age_ms is 0 unless the age model is on, and the line has the full form unless the last poll was a busy pass.
 function Get-HpStLine {
     $hp = $script:hpsim
     $snap = $hp.snap
@@ -645,7 +685,20 @@ function Get-HpStLine {
         $hbAge = Get-HpHbAge ([double][MachineSim]::Now)
         $vpol = [long]$hp.activePolicy
     }
-    return ('ST age_ms=0 epoch=' + [string]$hp.epoch + ' boot=' + [string]$hp.boot + ' fault=' + [string]$hp.fault + ' fcode=' + [string]$hp.fcode + ' state=' + [string]$hp.state + ' cause=' + [string]$hp.cause + ' link=up contract=ok ack_seq=' + [string]$hp.seq + ' hb_age=' + [string]$hbAge + ' wdog=' + [string]$wdog + ' busy=' + [string]$busy + ' valve_cmd=' + [string]$hp.valveCmd + ' valve_state=' + [string]$hp.valveState + ' valve_policy=' + [string]$vpol + ' done_seq=' + [string]$snap['done_seq'] + ' done=' + [string]$done + ' aborted=' + [string]$abm + ' cv=' + [string]$cvm + ' z=' + ($z -join ':') + ' r=' + ($r -join ':') + ' suspect=' + [string]([int]$hp.suspect -bor [int]$hp.suspectLost) + ' awdog=' + [string]$hp.activeWdog + ' afm=' + [string]$hp.faultMask)
+    # Regression review rank 41 (sim-contract-05): age_ms is 0 unless the age model is on (Set-HeadPlcSimStAge), and the busy form (a pass that had no axis read: see
+    # Invoke-HpPoll) carries no done, aborted, cv, z or r and always the real age of the snapshot it repeats, as head_link_service.py _busy_pass and _st_line do.
+    $ageMs = [long]0
+    if ([bool]$hp.busyPass -or [bool]$hp.stAgeReal) {
+        if ($null -ne $hp.snapAt) { $ageMs = [long][Math]::Max(0.0, [Math]::Floor([double][MachineSim]::Now - [double]$hp.snapAt)) }
+        if ([bool]$hp.stAgeReal) { $ageMs = $ageMs + [long][Math]::Floor([double]$hp.stAgeExtraMs) }
+    }
+    $stHead = 'ST age_ms=' + [string]$ageMs + ' epoch=' + [string]$hp.epoch + ' boot=' + [string]$hp.boot + ' fault=' + [string]$hp.fault + ' fcode=' + [string]$hp.fcode + ' state=' + [string]$hp.state + ' cause=' + [string]$hp.cause + ' link=up contract=ok ack_seq=' + [string]$hp.seq + ' hb_age=' + [string]$hbAge + ' wdog=' + [string]$wdog + ' busy=' + [string]$busy + ' valve_cmd=' + [string]$hp.valveCmd + ' valve_state=' + [string]$hp.valveState + ' valve_policy=' + [string]$vpol + ' done_seq=' + [string]$snap['done_seq']
+    $axisPart = ''
+    if (-not [bool]$hp.busyPass) {
+        $axisPart = ' done=' + [string]$done + ' aborted=' + [string]$abm + ' cv=' + [string]$cvm + ' z=' + ($z -join ':') + ' r=' + ($r -join ':')
+    }
+    $stTail = ' suspect=' + [string]([int]$hp.suspect -bor [int]$hp.suspectLost) + ' awdog=' + [string]$hp.activeWdog + ' afm=' + [string]$hp.faultMask
+    return ($stHead + $axisPart + $stTail)
 }
 
 # The host-heartbeat age the model reports: ms since the last beat, 0 at the start. A model of the PLC's HOST_HB_AGE, not a measurement.
@@ -1083,6 +1136,8 @@ function Receive-HpReq($f, [double]$now) {
     # Combined review fix r1-67: a lost-next injection that names an op waits for that op.
     $lostNow = ([bool]$hp.lostNext -and (([string]$hp.lostNextOp -ceq '') -or ([string]$hp.lostNextOp -ceq $op)))
     if ($lostNow) { $hp.lostNext = $false; $hp.lostNextOp = '' }
+    $expireNow = ([bool]$hp.expireNext -and (([string]$hp.expireNextOp -ceq '') -or ([string]$hp.expireNextOp -ceq $op)))
+    if ($expireNow) { $hp.expireNext = $false; $hp.expireNextOp = '' }
     $writeAt = [Math]::Max($now, [double]$hp.writerFreeAt) + [double]$hp.writeMs
     $ackAt = $writeAt + [double]$hp.ackMs
     $hp.writerFreeAt = $ackAt
@@ -1090,8 +1145,7 @@ function Receive-HpReq($f, [double]$now) {
     if ($op -ceq 'SET_COUNT') { $tAxes = @($scAxes) }
     $t = @{ id = $id; state = 'queued'; op = $op; axes = @($tAxes); val = (ConvertTo-HpLong ([string]$f['val'])); tgt = @(ConvertTo-HpLongList ([string]$f['tgt'])); spd = @(ConvertTo-HpLongList ([string]$f['spd'])); acc = @(ConvertTo-HpLongList ([string]$f['acc']))
         mask = (ConvertTo-HpLong ([string]$f['mask'])); value = (ConvertTo-HpLong ([string]$f['value'])); epoch = (ConvertTo-HpLong ([string]$f['epoch']) -1); writeAt = $writeAt; ackAt = $ackAt; seq = [long]-1
-        expire = [bool]$hp.expireNext; expireAt = $now + [double]$hp.expireAfterMs; lost = $lostNow }
-    $hp.expireNext = $false
+        expire = $expireNow; expireAt = $now + [double]$hp.expireAfterMs; lost = $lostNow }
     [void]$hp.tickets.Add($t)
     Add-HpOut ('RES id=' + [string]$id + ' st=QUEUED')
 }
@@ -1140,7 +1194,9 @@ function Send-HeadLinkLine($sock, [string]$line) {
         # Step g1-49 (_on_tok): an id that is not decimal digits is malformed and unanswered.
         if (-not [regex]::IsMatch($id, '^[0-9]{1,18}$')) { $hp.wire.bad_tok = [int]$hp.wire.bad_tok + 1; return 'sent' }
         if ([string]$f['want'] -cne 'G') { Add-HpOut ('DENY id=' + $id + ' why=bad_req'); return 'sent' }
-        if ([bool]$hp.held) { Add-HpOut ('GRANT id=' + $id + ' tok=G gepoch=' + [string]$hp.gepoch); return 'sent' }
+        # Regression review rank 18 (sim-contract-03), GantryArbiter.grant: a TOK while G is held runs the refusals of a first grant too. With one live the answer is DENY and G stays
+        # held (nothing is revoked, so no Z move is admitted that was refused before); with none it is a GRANT with the gepoch G already has. The server forgets its grant when it
+        # resets and the sidecar does not, so this is the answer a server that lost its token is given.
         $rf = Get-HpArbiterRefusal $now
         if ([string]$rf.why -ne '') {
             $dl = 'DENY id=' + $id + ' why=' + [string]$rf.why
@@ -1148,6 +1204,7 @@ function Send-HeadLinkLine($sock, [string]$line) {
             Add-HpOut $dl
             return 'sent'
         }
+        if ([bool]$hp.held) { Add-HpOut ('GRANT id=' + $id + ' tok=G gepoch=' + [string]$hp.gepoch); return 'sent' }
         $hp.held = $true
         $hp.gepoch = [long]$hp.gepoch + 1
         Add-HpOut ('GRANT id=' + $id + ' tok=G gepoch=' + [string]$hp.gepoch)
@@ -1187,10 +1244,13 @@ function Send-HeadLinkLine($sock, [string]$line) {
     if ($verb -ceq 'STOPPED') {
         $hp.held = $false
         $hp.gepoch = [long]$hp.gepoch + 1
-        # Step g1-44: a REQ still queued behind the stop, or being written (the fake has no first-byte instant, so WRITING is read as not yet written, which is the safe
-        # side), ends DROPPED why=stop and never moves an axis; the sidecar's writer drops what a stop generation has overtaken. The ledger is emptied with them.
+        # Step g1-44, corrected by regression review rank 17 (sim-contract-02): a REQ still QUEUED behind the stop ends DROPPED why=stop and never moves an axis; the sidecar's writer
+        # drops what a stop generation has overtaken at its last look, before the first byte (QueuedWriter._run_one). A REQ that is already WRITING is past that look: WRITING is
+        # announced inside the write, after the generation check (HeadLink._write_command_locked), so the command is on its way to the PLC and the ticket goes on to its own
+        # answer (ACKED, or a refusal or LOST as the model says); the sidecar cannot recall it. The ledger is emptied (GantryArbiter.on_stop) and a late ACKED does not put the
+        # item back (GantryArbiter.settle ignores an item it does not hold). The first version of this step dropped WRITING tickets too, "the safe side": it was not the sidecar's.
         foreach ($qt in $hp.tickets) {
-            if (@('queued', 'writing') -ccontains [string]$qt.state) {
+            if (@('queued') -ccontains [string]$qt.state) {
                 $qt.state = 'dropped'
                 Add-HpOut ('RES id=' + [string]$qt.id + ' st=DROPPED why=stop')
             }

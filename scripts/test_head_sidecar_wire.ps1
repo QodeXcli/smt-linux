@@ -109,7 +109,7 @@ foreach ($ln in @($raw -split "`n")) {
         continue
     }
 }
-$wantScn = @('z_move_acked', 'z_move_lost_unconfirmed', 'restart_consumed', 'restart_written_not_consumed', 'command_lost_at_a_plc_restart', 'queued_request_refused_at_link_down')
+$wantScn = @('z_move_acked', 'z_move_lost_unconfirmed', 'restart_consumed', 'restart_written_not_consumed', 'command_lost_at_a_plc_restart', 'queued_request_refused_at_link_down', 'stop_after_writing', 'tok_grant_and_regrant', 'tok_deny', 'tok_held_deny')
 foreach ($nm in $wantScn) {
     Check (($scn.ContainsKey($nm)) -and (@($scn[$nm]).Count -ge 1)) ('(2) the vector file holds scenario ' + $nm)
 }
@@ -187,17 +187,53 @@ $plan4 = Get-HeadPlcRestartPlan $h4.restart.fields $h4.tickets
 Check-Eq $plan4.kind 'consumed' '(3) restart_consumed: the server classifies the RESTART as consumed'
 Check (((@($plan4.takes).Count) -eq 1) -and ([long]$plan4.takes[0].id -eq 9) -and ([string]$plan4.takes[0].outcome -ceq 'lost: consumed') -and ([string]$plan4.takes[0].result -ceq 'unknown')) '(3) restart_consumed: the ACKED ticket with SEQ 1 is at or below the lost SEQ 7, so it is taken as lost: consumed with its result unknown' ('takes ' + @($plan4.takes).Count)
 
-# A Z command lost at a PLC restart while the link stays up: RES st=LOST why=restart (item 36).
+# A Z command lost at a PLC restart while the link stays up: RES st=LOST why=restart (item 36). Since regression review rank 43 the vector is the sidecar's own
+# stream from a real restart of the mock PLC under the command, so it starts at SUBMITTED, goes through QUEUED and WRITING, and only then is the command lost.
 $cl = @($scn['command_lost_at_a_plc_restart'])
-$h5 = New-HeadLinkState
-$t5 = New-HeadPlcTicket 4 'WRITING' '' 'MOVE_REL'
-$t5.kind = 'move'
-$t5.axes = @(1)
-$h5.tickets['4'] = $t5
+$clPrefix = @($cl | Where-Object { -not ([string]$_).Contains('st=LOST') })
+Check ((@($cl).Count -eq 4) -and (@($clPrefix).Count -eq 3) -and ([string]$cl[2] -ceq 'RES id=4 st=WRITING')) '(3) command_lost_at_a_plc_restart: the stream is SUBMITTED, QUEUED, WRITING and then LOST (a real restart, not a hand-built line)'
+$h5a = New-MoveLink 4 2
+[void](Send-Lines $h5a $clPrefix 0.0)
+Check-Eq $h5a.tickets['4'].state 'WRITING' '(3) command_lost_at_a_plc_restart: before the restart the ticket is WRITING and its Z axis is in flight'
+$h5 = New-MoveLink 4 2
 $v5 = Send-Lines $h5 $cl 0.0
-Check-Eq ($v5 -join ',') 'RES' '(3) command_lost_at_a_plc_restart: the server reads the line as a RES'
+Check-Eq ($v5 -join ',') 'SUBMITTED,RES,RES,RES' '(3) command_lost_at_a_plc_restart: the server reads the stream as SUBMITTED and three RES lines'
 Check (([string]$h5.tickets['4'].state -ceq 'LOST') -and ([string]$h5.tickets['4'].why -ceq 'restart') -and ([string]$h5.tickets['4'].outcome -ceq 'lost: unknown')) '(3) command_lost_at_a_plc_restart: the ticket ends LOST why restart, outcome lost: unknown (before item 36 the sidecar wrote REFUSED why=restart)'
 Check ((@($h5.journal).Count -eq 1) -and ([string]$h5.journal[0].state -ceq 'LOST') -and ([string]$h5.journal[0].outcome -ceq 'lost: unknown')) '(3) command_lost_at_a_plc_restart: one LOST row says the outcome is unknown'
+Check ((@(Get-HeadPlcZInFlightAxes $h5.tickets $null).Count -eq 0)) '(3) command_lost_at_a_plc_restart: a LOST ticket is not in flight (the suspect state carries it on)'
+
+# A stop that arrives after WRITING (regression review ranks 17 and 43): the written command ends ACKED, the one still queued ends DROPPED why stop. The server's ticket machine reads
+# both, and the ACKED move keeps its axis in flight; the DROPPED one does not.
+$sw = @($scn['stop_after_writing'])
+$h10 = New-MoveLink 9 2
+$t10 = New-HeadPlcTicket 10 'SUBMITTED' '' 'MOVE_REL'
+$t10.kind = 'move'
+$t10.axes = @(3)
+$h10.tickets['10'] = $t10
+[void](Send-Lines $h10 $sw 0.0)
+Check (([string]$h10.tickets['9'].state -ceq 'ACKED') -and ([long]$h10.tickets['9'].seq -eq 1)) '(3) stop_after_writing: the command that was WRITING when the stop arrived ends ACKED with its SEQ'
+Check (([string]$h10.tickets['10'].state -ceq 'DROPPED') -and ([string]$h10.tickets['10'].why -ceq 'stop')) '(3) stop_after_writing: the command still queued ends DROPPED why stop'
+Check-Eq (@(Get-HeadPlcZInFlightAxes $h10.tickets $null) -join ',') '2' '(3) stop_after_writing: only the ACKED move keeps its axis in flight (a dropped command was never written)'
+$swIdx9 = [array]::IndexOf($sw, 'RES id=9 st=WRITING')
+$swIdx10 = [array]::IndexOf($sw, 'RES id=10 st=DROPPED why=stop')
+Check (($swIdx9 -ge 0) -and ($swIdx10 -gt $swIdx9) -and (@($sw | Where-Object { ([string]$_).Contains('id=9 st=DROPPED') }).Count -eq 0)) '(3) stop_after_writing: the DROPPED line comes after the WRITING line, and no line drops the written command'
+
+# The answers to TOK (regression review rank 43): the server keeps the last answer to each id, and reads the verb, the gepoch and the reason from it.
+$tg = @($scn['tok_grant_and_regrant'])
+$h11 = New-HeadLinkState
+$v11 = Send-Lines $h11 $tg 0.0
+Check-Eq ($v11 -join ',') 'GRANT,GRANT' '(3) tok_grant_and_regrant: the server reads both answers as GRANT'
+Check (([string]$h11.tokenAnswers['7'].verb -ceq 'GRANT') -and ([string]$h11.tokenAnswers['8'].verb -ceq 'GRANT') -and ([string]$h11.tokenAnswers['7'].fields['gepoch'] -ceq '1') -and ([string]$h11.tokenAnswers['8'].fields['gepoch'] -ceq '1')) '(3) tok_grant_and_regrant: the answer to a TOK while G is held (no refusal live) is a GRANT with the gepoch G already has'
+$td = @($scn['tok_deny'])
+$h12 = New-HeadLinkState
+$v12 = Send-Lines $h12 $td 0.0
+Check (($v12 -join ',') -ceq 'DENY') '(3) tok_deny: the server reads the answer as DENY'
+Check (([string]$h12.tokenAnswers['7'].verb -ceq 'DENY') -and ([string]$h12.tokenAnswers['7'].fields['why'] -ceq 'r8_undeclared') -and ([string]$h12.tokenAnswers['7'].fields['ax'] -ceq '4')) '(3) tok_deny: a refused first TOK is DENY with its reason and its axis'
+$th = @($scn['tok_held_deny'])
+$h13 = New-HeadLinkState
+$v13 = Send-Lines $h13 $th 0.0
+Check (($v13 -join ',') -ceq 'GRANT,DENY') '(3) tok_held_deny: the server reads a GRANT and then a DENY'
+Check (([string]$h13.tokenAnswers['7'].verb -ceq 'GRANT') -and ([string]$h13.tokenAnswers['8'].verb -ceq 'DENY') -and ([string]$h13.tokenAnswers['8'].fields['why'] -ceq 'r8_undeclared') -and (-not $h13.tokenAnswers['8'].fields.ContainsKey('gepoch'))) '(3) tok_held_deny: a TOK while G is held and a refusal live is DENY with the reason, and carries no gepoch (the sidecar kept G; this answer gives the server no token)'
 
 # A queued REQ refused at link down.
 $qr = @($scn['queued_request_refused_at_link_down'])
@@ -276,6 +312,29 @@ Check-Eq $h8.tickets['9'].state 'ACKED' '(4) the move stays ACKED under the busy
 $f8 = @{}
 if ($null -ne $h8.st) { $f8 = $h8.st.fields }
 Check ((Update-HeadPlcDone $h8.tickets $f8 $h8) -eq 1) '(4) the full form with the done bit set moves the same ticket to DONE (the busy form withholds, it does not break the rule)'
+
+# What the other consumers do with the busy form (regression review rank 43): the Z counts, the COUNT_VALID mask and the DONE report are read from fields the busy form leaves out, and
+# each reads an absent field as unknown, never as a value. The same checks on the full form give the opposite answer, which shows the checks can fail.
+$hBz = New-HeadLinkState
+[void](Set-HeadPlcLinkLine $hBz $busyLine 100.0)
+$fBz = @{}
+if ($null -ne $hBz.st) { $fBz = $hBz.st.fields }
+Check ($null -eq (Get-HeadPlcZCounts $fBz)) '(4) the busy form gives no Z counts (Get-HeadPlcZCounts: unknown, not eight zeros)'
+Check ((-not (Test-HeadPlcCountValid $fBz 2)) -and (-not (Test-HeadPlcCountValid $fBz 2 $true))) '(4) the busy form shows no COUNT_VALID bit, so no axis reads as known'
+$tAck = New-HeadPlcTicket 9 'ACKED' '' 'MOVE_REL'
+$tAck.kind = 'move'
+$tAck.axes = @(2)
+$tAck.seq = 1
+$rep = Get-HeadPlcDoneReport $tAck $fBz 2
+Check ((-not [bool]$rep.done) -and ([string]$rep.why -ceq 'no_mask')) '(4) the busy form gives no DONE report for an ACKED move whose SEQ has been reached (no_mask: not done)'
+$hFz = New-HeadLinkState
+[void](Set-HeadPlcLinkLine $hFz $fullLine 100.0)
+$fFz = @{}
+if ($null -ne $hFz.st) { $fFz = $hFz.st.fields }
+$fFzCv = @{}
+foreach ($k in @($fFz.Keys)) { $fFzCv[$k] = $fFz[$k] }
+$fFzCv['cv'] = '255'
+Check (($null -ne (Get-HeadPlcZCounts $fFz)) -and (Test-HeadPlcCountValid $fFzCv 2) -and ([bool](Get-HeadPlcDoneReport $tAck $fFz 2).done)) '(4) control: the same three readers on the full form (its cv mask set) give counts, a valid axis and a DONE report, so the busy-form checks above can fail'
 
 # ---- (5) the LINK forms ----
 $h9 = New-HeadLinkState

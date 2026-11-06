@@ -30,7 +30,8 @@
 #                      missing module each give a verdict that is not a pass, and a good one passes.
 #   (K) the plan       mutants of scripts/lib/test_shards.ps1 on a synthetic table worked by hand.
 #   (L) the timing     scripts/lib/timing_bound.ps1 (r1-68): 30 x the median of a baseline, 250 to 1000 ms, 1000 with no baseline; the two timing tests use it and compare
-#                      no measured time with an absolute 50, 100 or 200 ms.
+#                      no measured time with an absolute 50, 100 or 200 ms. Rank 20 (2026-11-06): Get-BestOfVerdict, the best of several measured STOPs against a tight bound
+#                      (10 x the baseline median, a floor of at most 80 ms), with mutants; test_stop_sentinel.ps1 uses it and shows it fails on 200 ms of added latency.
 #
 # Run it as the other PowerShell tests run:
 #   pwsh -NoProfile -File scripts/test_run_shards.ps1
@@ -333,6 +334,55 @@ $ciText = [System.IO.File]::ReadAllText($ciPath)
 $reqText = ''
 if (Test-Path -LiteralPath $reqPath) { $reqText = [System.IO.File]::ReadAllText($reqPath) }
 
+# Regression review rank 30 (tests-02 and py38-02): scripts/requirements-tests.txt carries environment markers, because numpy 2.5.4 needs Python 3.12 or later and the wrappers run on 3.8 and later.
+# A line is `name==version` with an optional `; marker`; the only marker this test reads is a chain of `python_version <op> "M.m"` joined by `and` (the only kind the file uses), and a marker it
+# cannot read is a problem, not a pass. Pure.
+function Get-ReqPins([string]$req) {
+    $pins = @()
+    foreach ($line in ($req -split "`r?`n")) {
+        $t = $line.Trim()
+        if (($t -eq '') -or $t.StartsWith('#')) { continue }
+        $m = [regex]::Match($t, '^([A-Za-z0-9_.-]+)==([0-9][0-9.]*)\s*(?:;\s*(.+?))?\s*$')
+        if ($m.Success) { $pins += @{ pkg = $m.Groups[1].Value; ver = $m.Groups[2].Value; marker = $m.Groups[3].Value; line = $t } }
+        else { $pins += @{ pkg = ''; ver = ''; marker = ''; line = $t } }
+    }
+    return @($pins)
+}
+# Whether a marker holds for an interpreter version ('3.8'); $null when the marker cannot be read.
+function Test-ReqMarker([string]$marker, [string]$pyVersion) {
+    if ([string]::IsNullOrWhiteSpace($marker)) { return $true }
+    $cur = [version]$pyVersion
+    foreach ($term in @($marker -split '\s+and\s+')) {
+        $m = [regex]::Match($term.Trim(), '^python_version\s*(>=|<=|==|>|<)\s*"([0-9]+\.[0-9]+)"$')
+        if (-not $m.Success) { return $null }
+        $c = $cur.CompareTo([version]$m.Groups[2].Value)
+        $ok = $false
+        switch ($m.Groups[1].Value) { '>=' { $ok = ($c -ge 0) } '<=' { $ok = ($c -le 0) } '==' { $ok = ($c -eq 0) } '>' { $ok = ($c -gt 0) } '<' { $ok = ($c -lt 0) } }
+        if (-not $ok) { return $false }
+    }
+    return $true
+}
+# Every interpreter the wrappers accept (their floor is 3.8; the newest the repository names is 3.14) gets exactly one pin of each package, and no line is unpinned or unreadable.
+$script:reqPythons = @('3.8', '3.9', '3.10', '3.11', '3.12', '3.13', '3.14')
+function Get-ReqProblems([string]$req) {
+    $p = @()
+    $pins = @(Get-ReqPins $req)
+    foreach ($pin in $pins) { if ($pin.pkg -eq '') { $p += ('scripts/requirements-tests.txt has a line that is not name==version[; marker]: ' + $pin.line) } }
+    foreach ($pkg in @('numpy', 'opencv-python-headless', 'openpyxl')) {
+        foreach ($pyv in $script:reqPythons) {
+            $n = 0
+            foreach ($pin in $pins) {
+                if ($pin.pkg -cne $pkg) { continue }
+                $h = Test-ReqMarker ([string]$pin.marker) $pyv
+                if ($null -eq $h) { $p += ('the marker of ' + $pin.line + ' cannot be read'); continue }
+                if ($h) { $n = $n + 1 }
+            }
+            if ($n -ne 1) { $p += ('scripts/requirements-tests.txt has ' + $n + ' pin(s) of ' + $pkg + ' for Python ' + $pyv + ', not one') }
+        }
+    }
+    return @($p | Select-Object -Unique)
+}
+
 function Get-CiProblems([string]$yml, [string]$req, [string[]]$labs) {
     $p = @()
     $m = [regex]::Match($yml, '(?ms)^  ps-tests:[ \t]*\r?\n(.*?)(?=^  \S|\z)')
@@ -367,9 +417,7 @@ function Get-CiProblems([string]$yml, [string]$req, [string[]]$labs) {
     else {
         if ($job.IndexOf('pip install -r scripts/requirements-tests.txt') -gt $run.Index) { $p += 'the packages are installed after the tests are run' }
     }
-    foreach ($pkg in @('numpy', 'opencv-python-headless', 'openpyxl')) {
-        if ($req -cnotmatch ('(?m)^' + [regex]::Escape($pkg) + '==[0-9][0-9.]*\s*$')) { $p += ('scripts/requirements-tests.txt does not pin ' + $pkg + ' with ==') }
-    }
+    $p += @(Get-ReqProblems $req)
     return @($p)
 }
 
@@ -395,6 +443,13 @@ Test-TextMutant 'packages-not-installed-from-the-file' $ciText 'pip install -r s
 Test-TextMutant 'python-not-set-up' $ciText 'uses: actions/setup-python@v5' 'uses: actions/cache@v4' $ciProbe
 $reqProbe = { param($t) Get-CiProblems $ciText $t $labels }
 Test-TextMutant 'package-not-pinned' $reqText 'openpyxl==' 'openpyxl>=' $reqProbe
+# Regression review rank 30: the markers. The file as it is gives every interpreter from 3.8 to 3.14 exactly one numpy; a tier dropped, two tiers overlapping, a marker removed (one unmarked numpy line
+# next to the others) and a marker the test cannot read are each caught.
+Test-TextMutant 'numpy-3.8-tier-dropped' $reqText "numpy==1.24.4; python_version < `"3.9`"" '' $reqProbe
+Test-TextMutant 'numpy-tiers-overlap' $reqText "python_version < `"3.9`"" "python_version < `"3.10`"" $reqProbe
+Test-TextMutant 'numpy-marker-removed' $reqText "numpy==2.5.4; python_version >= `"3.12`"" 'numpy==2.5.4' $reqProbe
+Test-TextMutant 'numpy-marker-unreadable' $reqText "numpy==2.5.4; python_version >= `"3.12`"" "numpy==2.5.4; platform_system == `"Linux`"" $reqProbe
+Check ((Test-ReqMarker 'python_version >= "3.9" and python_version < "3.12"' '3.10') -and (-not (Test-ReqMarker 'python_version >= "3.9" and python_version < "3.12"' '3.12')) -and (Test-ReqMarker 'python_version < "3.9"' '3.8') -and (-not (Test-ReqMarker 'python_version < "3.9"' '3.10'))) 'the marker reader compares versions as versions (3.10 is later than 3.9)'
 
 # ============================================================ (I) Python coverage ============================================================
 '-- (I) Python'
@@ -452,6 +507,10 @@ foreach ($w in $wrapperNames) {
     if (Test-Path -LiteralPath $wp) { $wrapperTexts[$w] = [System.IO.File]::ReadAllText($wp) } else { $wrapperTexts[$w] = '' }
 }
 $headWrapper = [System.IO.File]::ReadAllText((Join-Path $scriptsDir 'test_head_plc_python.ps1'))
+# Regression review rank 30: the remedy a wrapper prints for a missing module is the lib's Get-PyInstallHint (the one requirements file, and the version of the python asked), not a line of its own.
+$hintProbe = { param($t) @(if ($t -cnotlike '*(Get-PyInstallHint $python $found.version)*') { 'a wrapper does not print Get-PyInstallHint' }) }
+foreach ($w in $wrapperNames) { Check (@(& $hintProbe $wrapperTexts[$w]).Count -eq 0) ($w + ' prints the lib''s Get-PyInstallHint for a missing module') }
+Test-TextMutant 'wrapper-prints-its-own-remedy' $wrapperTexts['test_python_vision.ps1'] '(Get-PyInstallHint $python $found.version)' "`$python + ' -m pip install -r scripts/requirements-tests.txt'" $hintProbe
 $covProblems = @(Get-PyCoverageProblems $headWrapper $wrapperTexts $pyOnDisk)
 Check ($covProblems.Count -eq 0) ('every test_*.py of the repository is run by exactly one wrapper' + $(if ($covProblems.Count -gt 0) { ' [' + ($covProblems -join '; ') + ']' } else { '' }))
 $covProbeHead = { param($t) Get-PyCoverageProblems $t $wrapperTexts $pyOnDisk }
@@ -483,6 +542,11 @@ function Invoke-PyProbes([string]$libText, [string]$tmpDir) {
         $failDir = & $write 'ut_fail' 'test_a.py' "import unittest`nclass T(unittest.TestCase):`n    def test_a(self):`n        self.assertTrue(False)`n"
         $skipDir = & $write 'ut_skip' 'test_a.py' "import unittest`nclass T(unittest.TestCase):`n    @unittest.skip('why')`n    def test_a(self):`n        pass`n    def test_b(self):`n        pass`n"
         $noneDir = & $write 'ut_none' 'helper.py' "x = 1`n"
+        # Regression review rank 29: a test that prints a name with an arrow and a Persian digit, run the way a Windows machine with a cp1252 (or cp1256) ANSI code page runs it. Without `-X utf8` such an interpreter
+        # encodes a piped stdout with the code page; this machine is UTF-8, so the case says so itself: unless `-X utf8` is in sys._xoptions (the command line gave it; -I does not clear it, and PYTHONUTF8 is ignored under -I)
+        # it puts a cp1252 writer over stdout, as that interpreter would have. Its print then raises UnicodeEncodeError, the file exits 1, and the wrapper reports a failure.
+        $emulate = "import io, sys`nif 'utf8' not in sys._xoptions:`n    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='cp1252', errors='strict', line_buffering=True)`n"
+        $arrowDir = & $write 'ut_arrow' 'test_a.py' ($emulate + "import unittest`nclass T(unittest.TestCase):`n    def test_a(self):`n        print('arrow \u2194 persian \u06f3')`n        self.assertTrue(True)`n")
         $ok = Invoke-PyUnittest $pyexe $okDir 'test_*.py'
         $r['unittest-good-is-counted'] = (($ok.code -eq 0) -and ($ok.ran -eq 1) -and ($ok.skipped -eq 0) -and ((Get-PyUnittestProblem $ok 'x') -eq ''))
         $fl = Invoke-PyUnittest $pyexe $failDir 'test_*.py'
@@ -491,6 +555,10 @@ function Invoke-PyProbes([string]$libText, [string]$tmpDir) {
         $r['unittest-skipped-is-counted'] = (($sk.skipped -ge 1) -and ((Get-PyUnittestProblem $sk 'x') -ne ''))
         $nn = Invoke-PyUnittest $pyexe $noneDir 'test_*.py'
         $r['unittest-no-test-is-a-problem'] = ((Get-PyUnittestProblem $nn 'x') -ne '')
+        $ar = Invoke-PyUnittest $pyexe $arrowDir 'test_*.py'
+        $r['unittest-prints-a-name-a-cp1252-console-cannot-hold'] = (($ar.code -eq 0) -and ($ar.ran -eq 1) -and ((Get-PyUnittestProblem $ar 'x') -eq ''))
+        $hint = Get-PyInstallHint 'py' '3.8.20'
+        $r['install-hint-names-the-file-and-the-python'] = (($hint -clike '*scripts/requirements-tests.txt*') -and ($hint -clike '*Python 3.8.20*') -and ($hint -clike 'py -m pip install -r *'))
         $r['verdict-zero-tests-with-exit-0'] = ((Get-PyUnittestProblem @{ code = 0; ran = 0; skipped = 0; lines = @() } 'x') -ne '')
         $r['verdict-skipped-with-exit-0'] = ((Get-PyUnittestProblem @{ code = 0; ran = 3; skipped = 1; lines = @() } 'x') -ne '')
         $r['verdict-exit-1-with-tests'] = ((Get-PyUnittestProblem @{ code = 1; ran = 3; skipped = 0; lines = @() } 'x') -ne '')
@@ -502,6 +570,7 @@ function Invoke-PyProbes([string]$libText, [string]$tmpDir) {
             exit1 = "import sys`nprint('PASS  a')`nsys.exit(1)`n"
             nothing = "x = 1`n"
             skipline = "print('PASS  a')`nprint('SKIP  something is not installed')`n"
+            arrow = ($emulate + "print('PASS  arrow \u2194 persian \u06f3')`n")
         }
         $res = @{}
         foreach ($k in $scripts.Keys) {
@@ -515,6 +584,7 @@ function Invoke-PyProbes([string]$libText, [string]$tmpDir) {
         $r['script-exit-1-is-a-problem'] = ((Get-PyScriptProblem $res['exit1'] 's') -ne '')
         $r['script-no-PASS-line-is-a-problem'] = ((Get-PyScriptProblem $res['nothing'] 's') -ne '')
         $r['script-SKIP-line-is-a-problem'] = ($res['skipline'].skips -eq 1) -and ((Get-PyScriptProblem $res['skipline'] 's') -ne '')
+        $r['script-prints-a-name-a-cp1252-console-cannot-hold'] = ($res['arrow'].code -eq 0) -and ($res['arrow'].passes -eq 1) -and ((Get-PyScriptProblem $res['arrow'] 's') -eq '')
         $r['verdict-script-zero-passes'] = ((Get-PyScriptProblem @{ code = 0; passes = 0; fails = 0; skips = 0; lines = @() } 's') -ne '')
         $r['verdict-script-fail-with-exit-0'] = ((Get-PyScriptProblem @{ code = 0; passes = 5; fails = 1; skips = 0; lines = @() } 's') -ne '')
         $r['verdict-script-skip-with-exit-0'] = ((Get-PyScriptProblem @{ code = 0; passes = 5; fails = 0; skips = 1; lines = @() } 's') -ne '')
@@ -559,6 +629,8 @@ try {
     Test-PyMutant 'script-SKIP-not-counted' "'^\s*SKIP'" "'^\s*SKIPX'"
     Test-PyMutant 'missing-module-not-reported' 'if ($LASTEXITCODE -ne 0) { $missing += $m }' 'if ($LASTEXITCODE -eq 99) { $missing += $m }'
     Test-PyMutant 'old-python-accepted' '-ge 3008' '-ge 99008'
+    # Regression review rank 29: the options of every python of the wrapper, without -X utf8. The two arrow probes (a unittest folder and a script) must fail on it.
+    Test-PyMutant 'utf8-mode-dropped' "return @('-I', '-X', 'utf8')" "return @('-I')"
 }
 finally {
     if (Test-Path -LiteralPath $pyTmp) { Remove-Item -LiteralPath $pyTmp -Recurse -Force -ErrorAction SilentlyContinue }
@@ -588,16 +660,32 @@ function Invoke-TimingProbes([string]$text) {
             $r['a-failed-sample-does-not-lower-the-bound'] = ((Get-TimingBoundMs @(-1.0, 10.0, 10.0, 10.0)) -eq 300.0)
             $r['the-median-not-the-mean-sets-the-bound'] = ((Get-TimingBoundMs @(10.0, 10.0, 10.0, 500.0, 500.0)) -eq 300.0)
             $r['the-bound-is-never-below-the-floor-or-above-the-cap'] = (((Get-TimingBoundMs @(0.0)) -ge 250.0) -and ((Get-TimingBoundMs @(1.0e6)) -le 1000.0))
+            # Rank 20: the tight bound is the same function with the tight factor, floor and cap, and the best-of verdict judges a set of measured STOPs against it.
+            $r['the-tight-bound-is-10-times-the-median-not-below-60'] = (((Get-TimingBoundMs @(0.3, 0.3, 0.4) 10.0 60.0 1000.0) -eq 60.0) -and ((Get-TimingBoundMs @(8.0, 8.0, 8.0) 10.0 60.0 1000.0) -eq 80.0) -and ((Get-TimingBoundMs @(50.0, 50.0, 50.0) 10.0 60.0 1000.0) -eq 500.0))
+            $r['the-tight-bound-with-no-baseline-is-the-cap'] = ((Get-TimingBoundMs @() 10.0 60.0 1000.0) -eq 1000.0)
+            $r['best-of-five-quiet-samples-passes'] = ((Get-BestOfVerdict @(5.0, 4.0, 6.0, 3.0, 7.0) 60.0).ok -eq $true)
+            $r['best-of-five-samples-all-200-ms-fails'] = ((Get-BestOfVerdict @(200.0, 210.0, 205.0, 220.0, 201.0) 60.0).ok -eq $false)
+            $r['best-of-lets-a-stall-through-when-one-sample-is-quick'] = ((Get-BestOfVerdict @(4.0, 300.0, 280.0, 400.0, 350.0) 60.0).ok -eq $true)
+            $r['best-of-fails-a-worst-sample-over-the-cap'] = ((Get-BestOfVerdict @(5.0, 4.0, 1500.0, 3.0, 7.0) 60.0).ok -eq $false)
+            $r['best-of-fails-a-measurement-with-no-frame'] = ((Get-BestOfVerdict @(5.0, -1.0, 6.0, 3.0, 7.0) 60.0).ok -eq $false)
+            $r['best-of-fails-too-few-samples'] = ((Get-BestOfVerdict @(5.0, 4.0) 60.0).ok -eq $false)
+            $r['best-of-bound-is-exclusive-for-the-best'] = (((Get-BestOfVerdict @(60.0, 70.0, 80.0) 60.0).ok -eq $false) -and ((Get-BestOfVerdict @(59.9, 70.0, 80.0) 60.0).ok -eq $true))
+            $r['best-of-reports-the-best-and-the-worst'] = ((Get-BestOfVerdict @(5.0, 4.0, 6.0, 3.0, 7.0) 60.0).best -eq 3.0) -and ((Get-BestOfVerdict @(5.0, 4.0, 6.0, 3.0, 7.0) 60.0).worst -eq 7.0)
+            $r['best-of-says-why-it-failed'] = (([string](Get-BestOfVerdict @(200.0, 210.0, 205.0) 60.0).why) -like '*tight bound*')
         } catch { $r['probes-did-not-throw'] = $false }
         return $r
     } $text)
 }
 $tp = Invoke-TimingProbes $timingText
 $tpBad = @($tp.Keys | Where-Object { -not $tp[$_] })
-Check (($tp.Count -ge 12) -and ($tpBad.Count -eq 0)) ('the timing bound is 30 x the median of the baseline, between 250 and 1000 ms, 1000 with no baseline (' + $tp.Count + ' probes)' + $(if ($tpBad.Count -gt 0) { ' [failed: ' + ($tpBad -join ', ') + ']' } else { '' }))
+Check (($tp.Count -ge 22) -and ($tpBad.Count -eq 0)) ('the timing bound is 30 x the median of the baseline, between 250 and 1000 ms, 1000 with no baseline; the tight best-of verdict (' + $tp.Count + ' probes)' + $(if ($tpBad.Count -gt 0) { ' [failed: ' + ($tpBad -join ', ') + ']' } else { '' }))
 $sentinelText = [System.IO.File]::ReadAllText((Join-Path $scriptsDir 'test_stop_sentinel.ps1'))
 $httpText = [System.IO.File]::ReadAllText((Join-Path $scriptsDir 'test_cycle_http.ps1'))
 Check (($sentinelText -clike '*lib/timing_bound.ps1*') -and ($httpText -clike '*lib/timing_bound.ps1*')) 'the two timing tests use the bound'
+# Rank 20: the sentinel test holds the best of its STOPs to the tight bound, with a floor of at most 80 ms (the report names 60 to 80), and asks the verdict function.
+$floorHit = [regex]::Match($sentinelText, '(?m)^\$tightFloorMs = (\d+(\.\d+)?)\s*$')
+Check ($floorHit.Success -and ([double]$floorHit.Groups[1].Value -le 80.0) -and ([double]$floorHit.Groups[1].Value -ge 20.0)) 'rank 20: test_stop_sentinel.ps1 holds the best of its STOPs to a tight floor of 20 to 80 ms' $(if ($floorHit.Success) { 'floor ' + $floorHit.Groups[1].Value } else { 'no $tightFloorMs line' })
+Check (([regex]::Matches($sentinelText, 'Get-BestOfVerdict')).Count -ge 3) 'rank 20: test_stop_sentinel.ps1 judges its measured STOPs with Get-BestOfVerdict (the real door twice, and the two latency mutants)'
 $absolute = @()
 foreach ($pair in @(@('test_stop_sentinel.ps1', $sentinelText), @('test_cycle_http.ps1', $httpText))) {
     foreach ($m in [regex]::Matches([string]$pair[1], '(?m)^(?!\s*#).*-lt\s+(50|100|200)\b.*$')) { $absolute += ($pair[0] + ': ' + $m.Value.Trim().Substring(0, [Math]::Min(100, $m.Value.Trim().Length))) }
@@ -624,6 +712,13 @@ Test-TimingMutant 'factor-3' '[double]$factor = 30.0' '[double]$factor = 3.0'
 Test-TimingMutant 'floor-not-applied' 'if ($b -lt $floorMs) { $b = $floorMs }' ''
 Test-TimingMutant 'cap-not-applied' 'if ($b -gt $capMs) { $b = $capMs }' ''
 Test-TimingMutant 'floor-above-cap-order' '[double]$floorMs = 250.0' '[double]$floorMs = 2500.0'
+Test-TimingMutant 'best-of-judges-the-worst-against-the-tight-bound' 'elseif ($best -ge $tightBoundMs)' 'elseif ($worst -ge $tightBoundMs)'
+Test-TimingMutant 'best-of-has-no-tight-bound' 'elseif ($best -ge $tightBoundMs)' 'elseif ($false)'
+Test-TimingMutant 'best-of-bound-inclusive' 'elseif ($best -ge $tightBoundMs)' 'elseif ($best -gt $tightBoundMs)'
+Test-TimingMutant 'best-of-has-no-cap-on-the-worst' 'elseif ($worst -ge $worstCapMs)' 'elseif ($false)'
+Test-TimingMutant 'best-of-ignores-a-measurement-with-no-frame' 'elseif ($failed -gt 0)' 'elseif ($false)'
+Test-TimingMutant 'best-of-ignores-the-sample-count' 'if ($n -lt $minSamples)' 'if ($false)'
+Test-TimingMutant 'best-of-worst-is-the-minimum' '$worst = [double]($usable | Measure-Object -Maximum).Maximum' '$worst = [double]($usable | Measure-Object -Minimum).Minimum'
 Test-TimingMutant 'mean-instead-of-median' '$b = $factor * (Get-TimingMedianMs $usable)' '$b = $factor * (($usable | Measure-Object -Average).Average)'
 
 # ============================================================ (K) mutants of the plan ============================================================

@@ -4,6 +4,12 @@
 # scripts/test_python_scripts.ps1 needs openpyxl (test_journal_store.py reads every workbook back with it as an independent check, and prints SKIP without it).
 # The three head-plc test folders need the standard library only. The versions are the ones the tests were measured with (Python 3.13); a newer version is not known to pass.
 # The machine PC has OpenCV 4.x, and test_camera_v2.py and test_vision_core.py say to run them both ways: CI runs the 5.x one only.
-numpy==2.5.4
+# Regression review rank 30 (tests-02 and py38-02, docs/SAFETY-RESIDUALS.md, 2026-11-06): the wrappers run on Python 3.8 and later (the machine PC has 3.8), and numpy 2.5.4 needs 3.12 or later,
+# so one unmarked list made pip abort as a whole on 3.8 (openpyxl was not installed either) while the wrappers printed this file as the remedy. The markers pick numpy by interpreter and
+# nothing else changes: opencv-python-headless 5.0.0.93 and openpyxl 3.1.5 install on 3.8 (opencv asks for numpy < 2 below 3.9 and numpy >= 2 from 3.9, which is what the three numpy lines give).
+# 3.12 and later is the CI line and the one the tests were measured with; the other two lines are the newest numpy that has a wheel for that range, not measured here beyond pip's resolution.
+numpy==2.5.4; python_version >= "3.12"
+numpy==2.0.2; python_version >= "3.9" and python_version < "3.12"
+numpy==1.24.4; python_version < "3.9"
 opencv-python-headless==5.0.0.93
 openpyxl==3.1.5

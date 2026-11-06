@@ -42,7 +42,7 @@ $python = $found.path
 
 $missing = @(Get-MissingPyModules $python @('numpy', 'cv2'))
 if ($missing.Count -gt 0) {
-    "FAIL this python cannot import: " + ($missing -join ', ') + ". Install what the tests read with:  " + $python + " -m pip install -r scripts/requirements-tests.txt"
+    "FAIL this python cannot import: " + ($missing -join ', ') + ". Install what the tests read with:  " + (Get-PyInstallHint $python $found.version)
     exit 1
 }
 

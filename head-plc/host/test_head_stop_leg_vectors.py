@@ -14,10 +14,13 @@ E-stop is single-channel and needs a person; there is no external device monitor
 drive enforces a travel limit; racking is undetected; the vendor boards acknowledge nothing; and nothing calls the head leg of a
 software stop yet, so under a PLC backend it still reports NOT SENT.
 """
+import fnmatch
 import hashlib
 import os
 import re
+import shutil
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -69,8 +72,10 @@ MUTANTS = [
 
 
 def read_text(path):
+    # Regression review rank 31 (py38-03, docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: tests"): LF-normalised. On a Windows checkout with core.autocrlf=true the vector file holds CRLF line ends,
+    # `(?m)...$` does not stop before a "\r", and the header and frame readers below then returned nothing, which read as "the vectors drifted". /.gitattributes pins the file to LF as well (TestGitAttributes).
     with open(path, "rb") as f:
-        return f.read().decode("utf-8")
+        return f.read().decode("utf-8").replace("\r\n", "\n")
 
 
 def parse_file(text):
@@ -267,6 +272,98 @@ class TestMutantsAreKilled(unittest.TestCase):
 
     def test_the_mutant_names_are_distinct(self):
         self.assertEqual(len(MUTANTS), len(set(MUTANTS)))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Regression review rank 31 (py38-03): a CRLF checkout, and the .gitattributes that keeps one from happening.
+# ---------------------------------------------------------------------------------------------------------------------
+def read_text_unnormalised(path):
+    """The reader as it was: the mutant of read_text. It must fail the CRLF test below, which shows the test can see the defect."""
+    with open(path, "rb") as f:
+        return f.read().decode("utf-8")
+
+
+class TestCrLfCheckout(unittest.TestCase):
+    def _crlf_copy(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with open(G.OUT, "rb") as f:
+            lf = f.read()
+        self.assertNotIn(b"\r", lf, "the repository stores the vector file with LF line ends")
+        path = os.path.join(tmp, "stop_leg_vectors.txt")
+        with open(path, "wb") as f:
+            f.write(lf.replace(b"\n", b"\r\n"))
+        return path
+
+    def test_a_crlf_checkout_reads_as_the_lf_file_does(self):
+        path = self._crlf_copy()
+        self.assertEqual(read_text(path), read_text(G.OUT))
+        self.assertEqual(parse_file(read_text(path)), parse_file(read_text(G.OUT)))
+        header, rows = parse_file(read_text(path))
+        self.assertEqual(sorted(header), ["gap_ms", "plc_link.py sha256", "stop_latched_bit", "window_ms"])
+        self.assertTrue(rows)
+        self.assertEqual(read_frames(read_text(path)), FRAMES_BY_HAND)
+        self.assertEqual(read_text(path), G.render(), "a CRLF checkout is still what the generator writes: nothing to regenerate")
+
+    def test_the_reader_without_the_normalisation_cannot_(self):
+        # The mutant: it returns no frames and no header fields from the CRLF file, which is the failure the Windows machine showed.
+        path = self._crlf_copy()
+        self.assertEqual(read_frames(read_text_unnormalised(path)), {})
+        self.assertEqual(parse_file(read_text_unnormalised(path))[0], {})
+        self.assertNotEqual(read_text_unnormalised(path), G.render())
+
+
+# The files that tests compare byte for byte, by hash or by a line pattern, and the rule that keeps a Windows checkout from rewriting their line ends.
+PINNED_LF = [
+    "head-plc/host/stop_leg_vectors.txt",
+    "head-plc/host/sidecar_wire_vectors.txt",
+    "head-plc/host/plc_link.py",
+    "head-plc/host/gen_stop_leg_vectors.py",
+    "smt-contract/testdata/stop_leg_words.txt",
+    "scripts/golden/vendor-udp-frames.txt",
+]
+
+
+def pinned_to_lf(attributes_text, rel):
+    """Whether the last matching rule of a .gitattributes text gives `rel` eol=lf. Patterns are the ones the file uses: a path, or a path with * in its last part."""
+    result = False
+    for raw in attributes_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        pattern, attrs = parts[0], parts[1:]
+        if "/" in pattern.rstrip("/"):
+            ok = fnmatch.fnmatchcase(rel, pattern.lstrip("/")) and rel.count("/") == pattern.lstrip("/").count("/")
+        else:
+            ok = fnmatch.fnmatchcase(rel.split("/")[-1], pattern)
+        if ok:
+            result = "eol=lf" in attrs and "text" in attrs
+    return result
+
+
+class TestGitAttributes(unittest.TestCase):
+    def setUp(self):
+        with open(os.path.join(ROOT, ".gitattributes"), encoding="ascii") as f:
+            self.text = f.read()
+
+    def test_the_vector_and_golden_files_are_pinned_to_lf(self):
+        for rel in PINNED_LF:
+            self.assertTrue(pinned_to_lf(self.text, rel), rel + " is not pinned to eol=lf in .gitattributes")
+
+    def test_a_rule_removed_is_seen(self):
+        # Mutants of the file: each drops one rule (or turns it to a different eol); the reader must say that the path is no longer pinned.
+        for rel in PINNED_LF:
+            kept = [ln for ln in self.text.splitlines() if not pinned_to_lf(ln, rel)]
+            self.assertFalse(pinned_to_lf("\n".join(kept), rel), rel + ": the check does not see its rule removed")
+        crlf = self.text.replace("eol=lf", "eol=crlf")
+        self.assertFalse(any(pinned_to_lf(crlf, rel) for rel in PINNED_LF))
+
+    def test_nothing_is_normalised_wholesale(self):
+        # `* text=auto` would rewrite the BOM-carrying .ps1 files and the .bat; the file lists paths only.
+        for ln in self.text.splitlines():
+            if ln.strip() and not ln.startswith("#"):
+                self.assertNotEqual(ln.split()[0], "*", "a catch-all rule: " + ln)
 
 
 if __name__ == "__main__":

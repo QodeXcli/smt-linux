@@ -1,0 +1,15 @@
+# Regression review rank 31 (py38-03, docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: tests").
+#
+# These files are compared byte for byte, by hash or by a line pattern ending in `$`, by tests that run on a Windows machine with core.autocrlf=true as well as on CI. Without
+# this file such a checkout holds them with CRLF line ends: the stop-leg vector header regexes (`(?m)...$`) then match nothing, read_frames returns nothing, and the failures read as
+# "the vectors drifted" and invite regenerating wire vectors that did not drift. Nothing here changes what Git stores (these files are LF in the repository already); it only keeps a
+# checkout from rewriting them. head-plc/host/test_head_stop_leg_vectors.py also reads them LF-normalised, so a working copy checked out before this file existed still passes until it
+# is refreshed (git add --renormalize .  or a fresh checkout). Do NOT regenerate a vector file to clear a failure that this explains.
+#
+# Only these paths are listed. No `* text=auto`: the .ps1 files that carry a UTF-8 BOM, the .bat and the launcher keep the line ends they have.
+head-plc/host/stop_leg_vectors.txt text eol=lf
+head-plc/host/sidecar_wire_vectors.txt text eol=lf
+head-plc/host/plc_link.py text eol=lf
+head-plc/host/gen_stop_leg_vectors.py text eol=lf
+smt-contract/testdata/*.txt text eol=lf
+scripts/golden/* text eol=lf

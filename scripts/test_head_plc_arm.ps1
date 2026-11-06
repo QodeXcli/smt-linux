@@ -834,6 +834,38 @@ foreach ($k in $script:exitKinds) {
 $script:caseDefs['exit_readback_throws_g3'] = [scriptblock]::Create("Invoke-ExitCase 'readback_throws' 3")
 $script:caseDefs['exit_lost_runs_fresh'] = [scriptblock]::Create("Invoke-ExitCase 'lost_runs' 0 -1")
 $script:caseDefs['exit_lost_runs_g3'] = [scriptblock]::Create("Invoke-ExitCase 'lost_runs' 3")
+# Regression review rank 19 (tests-03, docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: tests"): every exit above is also run at stop generation 3, where an arm generation
+# that was recorded too early (3) is told apart from the 0 of the earlier ARM the world holds. At generation 0 both read 0, so a recording moved up to the ARM submit point or to the
+# accepted ticket passed every `armGen -eq 0` check of (C6). 'readback_throws' has its own case above (armgen 3 is recorded there, before the throw) and 'lost_runs' is the case above.
+foreach ($k in $script:exitKinds) {
+    if (($k -ceq 'readback_throws') -or ($k -ceq 'lost_runs')) { continue }
+    $script:caseDefs['exit_' + $k + '_g3'] = [scriptblock]::Create("Invoke-ExitCase '" + $k + "' 3")
+}
+# The ARM refusals that fire no stop, at stop generation 3 with an earlier ARM's generation 0 held (the six ARM rows of the C4 list, then an ARM whose ticket EXPIRED in the sidecar
+# queue, and a control that arms). The generation must stay 0 and the stop generation 3 through every refusal, and move to 3 only when ARMED is seen.
+$script:caseDefs['arm_refusals_g3'] = {
+    New-ArmWorld
+    $script:headLink.stopGen = [long]3
+    $script:headLink.armGen = [long]0
+    $out = @{}
+    foreach ($d in @($script:refusalList | Where-Object { [string]$_.op -ceq 'ARM' })) {
+        Set-HeadPlcSimRefuseNext ([string]$d.why) 'ARM'
+        $out[[string]$d.name] = Invoke-ArmOnce
+    }
+    $out['control'] = Invoke-ArmOnce
+    return $out
+}
+$script:caseDefs['arm_expired_g3'] = {
+    New-ArmWorld
+    $script:headLink.stopGen = [long]3
+    $script:headLink.armGen = [long]0
+    $script:hpsim.expireAfterMs = 150.0
+    # The ARM REQ is held in the sidecar queue and expires there, never written (the CLEAR_FAULT before it is answered as usual).
+    Set-HeadPlcSimExpireNext $true 'ARM'
+    $c = Invoke-ArmOnce
+    $c.armCountNow = [long]$script:hpsim.armCount
+    return $c
+}
 # The fake PLC's own state is the check: a stop that was fired leaves it STOP_LATCHED (it was latched by the stop leg), and an ARM that landed late after the stop is dropped.
 function Test-ExitStopped($c, [string]$src) {
     $one = (($c.fires.Count -eq 1) -and ([string]$c.fires[0].src -ceq $src))
@@ -871,6 +903,31 @@ try {
     Check ((-not $l3.ok) -and ($l3.stopGenBefore -eq 3) -and (Test-ExitStopped $l3 'arm_unconfirmed') -and ($l3.stateLater -cne 'ARMED')) '(C6) a lost ARM ticket at stop generation 3 fires the stop as well (the beat was already withdrawn there, armgen 0 against 3; the stop is the honest answer, not the beat)'
 } catch {
     'FAIL  (C6) threw: ' + $_.Exception.Message
+    $fails = $fails + 1
+}
+
+# ============ (C7) the arm generation is recorded only once ARMED is seen, told apart from the stop generation (regression review rank 19, tests-03) ============
+try {
+    foreach ($k in $script:exitKinds) {
+        if ($k -ceq 'readback_throws') { continue }
+        $x = $null
+        if ($k -ceq 'lost_runs') { $x = Get-Case 'exit_lost_runs_g3' } else { $x = Get-Case ('exit_' + $k + '_g3') }
+        Check (($x.stopGenBefore -eq 3) -and ($x.armGen -eq 0)) ('(C7) rank 19: exit ''' + $k + ''' at stop generation 3: the arm generation is still 0 (not 3), so no LEASE reads "armed at this generation" (armGen ' + $x.armGen + ', stop generation before ' + $x.stopGenBefore + ', after ' + $x.stopGen + ')')
+        if ($k -cne 'throw_before_arm') {
+            Check ((Test-ExitStopped $x 'arm_unconfirmed') -or (Test-ExitStopped $x 'arm_leg_down')) ('(C7) ... and it fired its stop, which moved the generation past 3 (' + $k + ')')
+        }
+    }
+    $rg = Get-Case 'arm_refusals_g3'
+    foreach ($d in @($script:refusalList | Where-Object { [string]$_.op -ceq 'ARM' })) {
+        $c = $rg[[string]$d.name]
+        Check ((-not $c.ok) -and ($c.code -ceq [string]$d.code) -and ($c.armGen -eq 0) -and ($c.stopGen -eq 3) -and ($c.fires.Count -eq 0) -and (-not $c.resetWin)) ('(C7) rank 19: ARM refused ' + $d.why + ' at stop generation 3: no stop was fired, the stop generation is still 3 and the arm generation still 0, not 3 (armGen ' + $c.armGen + ', stopGen ' + $c.stopGen + ')')
+    }
+    $ctl = $rg['control']
+    Check ($ctl.ok -and ($ctl.state -ceq 'ARMED') -and ($ctl.armGen -eq 3) -and ($ctl.stopGen -eq 3)) ('(C7) rank 19 control: the ARM that is seen ARMED at stop generation 3 records armgen = stopgen = 3 (armGen ' + $ctl.armGen + ', stopGen ' + $ctl.stopGen + ', ' + $ctl.code + ')')
+    $eg = Get-Case 'arm_expired_g3'
+    Check ((-not $eg.ok) -and (Test-WhyHas $eg 'expired') -and ($eg.armGen -eq 0) -and ($eg.stopGen -eq 3) -and ($eg.fires.Count -eq 0) -and ($eg.armCountNow -eq 0)) ('(C7) rank 19: an ARM that EXPIRED in the sidecar queue at stop generation 3 fires no stop, was never taken by the PLC, and leaves the arm generation 0 (' + $eg.why + '; armGen ' + $eg.armGen + ')')
+} catch {
+    'FAIL  (C7) threw: ' + $_.Exception.Message
     $fails = $fails + 1
 }
 
@@ -1223,6 +1280,22 @@ Test-MutantW 'last-armed-policy-not-recorded' 'Invoke-HeadPlcArm' '$script:headP
 )
 Test-MutantW 'armgen-not-recorded' 'Invoke-HeadPlcArm' '$hl.armGen = $gen' '$null = $gen' @(
     @{ name = 'the-plc-stays-armed-after-the-window'; run = { $c = Get-Case 'ok_button'; ($c.armGen -eq 3) -and ($c.after -ceq 'ARMED') } }
+)
+# Regression review rank 19: the recording moved up, to where ARM is submitted and to where its ticket is accepted. The (C6) checks at stop generation 0 passed both; the checks at 3 do not.
+$armGenRefusals = { $rg = Get-Case 'arm_refusals_g3'; $all = $true; foreach ($d in @($script:refusalList | Where-Object { [string]$_.op -ceq 'ARM' })) { $c = $rg[[string]$d.name]; if (($c.armGen -ne 0) -or ($c.stopGen -ne 3)) { $all = $false } }; $all }
+Test-MutantW 'armgen-recorded-at-submit' 'Invoke-HeadPlcArm' '$armSubmitted = $true' '$armSubmitted = $true; $hl.armGen = $gen' @(
+    @{ name = 'a-refused-arm-leaves-armgen-at-3-apart'; run = $armGenRefusals }
+    @{ name = 'an-expired-arm-leaves-armgen-at-3-apart'; run = { $e = Get-Case 'arm_expired_g3'; ($e.armGen -eq 0) -and ($e.stopGen -eq 3) } }
+    @{ name = 'an-unconfirmed-arm-leaves-armgen-at-3-apart'; run = { $e = Get-Case 'exit_lost_noruns_g3'; ($e.armGen -eq 0) -and ($e.stopGenBefore -eq 3) } }
+)
+Test-MutantW 'armgen-recorded-at-ticket-done' 'Invoke-HeadPlcArm' '$asq = [long]$mw.ticket.seq' '$asq = [long]$mw.ticket.seq; $hl.armGen = $gen' @(
+    @{ name = 'an-arm-the-status-never-shows-leaves-armgen-at-3-apart'; run = { $e = Get-Case 'exit_late_g3'; ($e.armGen -eq 0) -and ($e.stopGenBefore -eq 3) } }
+    @{ name = 'an-arm-whose-readback-needs-a-link-leaves-armgen'; run = { $e = Get-Case 'exit_armed_link_g3'; ($e.armGen -eq 0) -and ($e.stopGenBefore -eq 3) } }
+)
+# The recording moved up to where ARMED is first seen, before the stop connection is looked at once more. The C4 and D checks of the first chain's rank 5 (the fresh value -1) already kill the two
+# mutants above on this tree; this one they do not, because the exit 'leg_after_arm' at stop generation 0 reads 0 whether or not 0 was recorded. At 3 it reads 3.
+Test-MutantW 'armgen-recorded-before-the-leg-check' 'Invoke-HeadPlcArm' '$legAfterArm = [bool](Get-HeadPlcStopLegUp)' '$hl.armGen = $gen; $legAfterArm = [bool](Get-HeadPlcStopLegUp)' @(
+    @{ name = 'the-stop-connection-down-after-armed-leaves-armgen-at-3-apart'; run = { $e = Get-Case 'exit_leg_after_arm_g3'; ($e.armGen -eq 0) -and ($e.stopGenBefore -eq 3) } }
 )
 Test-MutantW 'wdog-readback-skipped' 'Invoke-HeadPlcArm' 'if ($awRead -ne [long]$cfg.wdog) {' 'if ($false) {' @(
     @{ name = 'another-window-latched-is-caught'; run = { $w = Get-Case 'rb_wdog'; (-not $w.ok) -and ($w.code -ceq 'head_plc_config_mismatch') } }

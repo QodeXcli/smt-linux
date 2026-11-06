@@ -261,6 +261,115 @@ if (-not (Get-CSharp5Check 'class A { }').skipped) {
     Check (($realMut1 -cne $src) -and (@((Get-CSharp5Check $realMut1).problems).Count -ge 1)) 'mutant: an auto-property initialiser added to the stop leg source is caught by the C# 5 check'
     $realMut2 = $src.Replace('namespace SmtHeadPlc.V1 {', 'namespace SmtHeadPlc.V1 { public sealed class Z5B { void F() { try { } catch (System.Exception e) when (e != null) { } } }')
     Check (($realMut2 -cne $src) -and (@((Get-CSharp5Check $realMut2).problems).Count -ge 1)) 'mutant: an exception filter added to the stop leg source is caught by the C# 5 check'
+    # ---- (3c) rank 34 (regression review, docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: tests"): the compile is against THIS PowerShell's reference assemblies (.NET 8 under pwsh 7), so an
+    # API the .NET Framework 4.x lacks compiles here and fails in Windows PowerShell 5.1's Add-Type on the machine PC, where the stop leg then does not start. scripts/lib/csharp5.ps1 reports the members
+    # on its denylist and says in its header that nothing else is checked. Below: a case for every denylisted member (each reported, and nothing else wrong with the source), a control for each
+    # near miss the Framework HAS (none reported), and mutants of the denylist and of the real source.
+    $apiSrc = @'
+using System;
+using System.Collections.Generic;
+public sealed class ApiCases {
+    public bool C01(string s) { return s.Contains('x'); }
+    public bool C02(string s) { return s.StartsWith('x'); }
+    public bool C03(string s) { return s.EndsWith('x'); }
+    public bool C04(string s) { return s.Contains("a", StringComparison.Ordinal); }
+    public string[] C05(string s) { return s.Split("a", StringSplitOptions.None); }
+    public string[] C06(string s) { return s.Split(',', StringSplitOptions.None); }
+    public string C07() { return string.Join(',', new string[0]); }
+    public string C08(string s) { return s.Replace("a", "b", StringComparison.Ordinal); }
+    public int C09(string s) { return s.IndexOf('a', StringComparison.Ordinal); }
+    public bool C10(Dictionary<int, int> d) { return d.TryAdd(1, 2); }
+    public bool C11(Dictionary<int, int> d) { int v; return d.Remove(1, out v); }
+    public int C12(Dictionary<int, int> d) { return d.GetValueOrDefault(1); }
+    public bool C13(Queue<int> q) { int v; return q.TryDequeue(out v); }
+    public bool C14(Queue<int> q) { int v; return q.TryPeek(out v); }
+    public bool C15(Stack<int> st) { int v; return st.TryPop(out v); }
+    public int C16() { return Math.Clamp(5, 1, 3); }
+    public float C17() { return MathF.Abs(1f); }
+    public int C18(byte[] b) { Span<byte> sp = b; return sp.Length; }
+    public object C19() { return new Range(); }
+    public int C20() { return new HashCode().ToHashCode(); }
+    public int C21() { return Environment.ProcessId; }
+    public int C22() { return Random.Shared.Next(); }
+    public TimeSpan C23() { return System.Diagnostics.Stopwatch.GetElapsedTime(0L); }
+    public string C24() { return Convert.ToHexString(new byte[0]); }
+    public string C25() { return System.IO.Path.Join("a", "b"); }
+    public object C26() { return System.Buffers.ArrayPool<byte>.Shared; }
+    public int C27() { return System.Numerics.BitOperations.PopCount(1u); }
+}
+'@
+    $apiExpect = @(
+        @('C01', 'string.Contains(char)'), @('C02', 'string.StartsWith(char)'), @('C03', 'string.EndsWith(char)'),
+        @('C04', 'string.Contains(string, System.StringComparison)'), @('C05', 'string.Split(string, System.StringSplitOptions)'),
+        @('C06', 'string.Split(char, System.StringSplitOptions)'), @('C07', 'string.Join(char, '), @('C08', 'string.Replace(string, string, System.StringComparison)'),
+        @('C09', 'string.IndexOf(char, System.StringComparison)'), @('C10', '.TryAdd('), @('C11', '.Remove(int, out int)'),
+        @('C12', 'CollectionExtensions.GetValueOrDefault'), @('C13', '.TryDequeue('), @('C14', '.TryPeek('), @('C15', '.TryPop('),
+        @('C16', 'System.Math.Clamp('), @('C17', 'System.MathF.'), @('C18', 'System.Span<byte>'), @('C19', 'System.Range'), @('C20', 'System.HashCode'),
+        @('C21', 'System.Environment.ProcessId'), @('C22', 'System.Random.Shared'), @('C23', 'Stopwatch.GetElapsedTime('), @('C24', 'System.Convert.ToHexString('),
+        @('C25', 'System.IO.Path.Join('), @('C26', 'System.Buffers.'), @('C27', 'System.Numerics.BitOperations')
+    )
+    $apiMarker = 'API not in the .NET Framework 4.x'
+    $apiJoined = { param($c) ((@($c.problems) | ForEach-Object { [string]$_ }) -join "`n") }
+    # The ids of the cases whose member the problems do not name.
+    $apiMissed = { param($c) $j = & $apiJoined $c; @($apiExpect | Where-Object { -not $j.Contains([string]$_[1]) } | ForEach-Object { [string]$_[0] }) }
+
+    $apiRes = Get-CSharp5Check $apiSrc
+    $apiOther = @(@($apiRes.problems) | Where-Object { ([string]$_) -notlike ($apiMarker + '*') })
+    Check ($apiOther.Count -eq 0) 'rank 34: the denylist cases compile at C# 5 with no diagnostic of their own, so each problem below is the denylist and nothing else' ((@($apiOther) | Select-Object -First 3) -join ' | ')
+    $apiMissNow = @(& $apiMissed $apiRes)
+    foreach ($ae in $apiExpect) {
+        Check (-not ($apiMissNow -contains [string]$ae[0])) ('rank 34: the denylist reports ' + [string]$ae[0] + ' (' + [string]$ae[1] + ')')
+    }
+    # Every rule of the list is reached by at least one case: a pattern that no longer matches anything is a dead rule, and this names it.
+    $apiJ = & $apiJoined $apiRes
+    $deadRules = @($script:CSharp5ApiDenylist | Where-Object { -not $apiJ.Contains([string]$_.why) } | ForEach-Object { [string]$_.pat })
+    Check ($deadRules.Count -eq 0) ('rank 34: every rule of the denylist (' + @($script:CSharp5ApiDenylist).Count + ') is reached by a case') ((@($deadRules) | Select-Object -First 3) -join ' | ')
+
+    $apiCtl = @'
+using System;
+using System.Collections.Generic;
+public sealed class ApiControls {
+    public bool K01(string s) { return s.Contains("x"); }
+    public bool K02(HashSet<char> h) { return h.Contains('x'); }
+    public bool K03(Dictionary<int, int> d) { return d.ContainsKey(1); }
+    public string[] K04(string s) { return s.Split(','); }
+    public string[] K05(string s) { return s.Split(new char[] { ',' }); }
+    public string[] K06(string s) { return s.Split(new string[] { "," }, StringSplitOptions.None); }
+    public string K07(string s) { return s.Trim('x'); }
+    public string K08() { return string.Join(",", new string[0]); }
+    public int K09(string s) { return s.IndexOf("a", StringComparison.Ordinal); }
+    public bool K10(Dictionary<int, int> d) { int v; return d.TryGetValue(1, out v); }
+    public int K11(Queue<int> q) { return q.Dequeue(); }
+    public int K12() { return Math.Max(1, 2); }
+    public bool K13(string s) { return s.StartsWith("x", StringComparison.Ordinal); }
+}
+'@
+    $ctlRes = Get-CSharp5Check $apiCtl
+    Check (@($ctlRes.problems).Count -eq 0) 'rank 34 controls: string.Contains(string), HashSet<char>.Contains(char), ContainsKey, Split(char) and Split(char[]), Trim(char), TryGetValue and the like are what the Framework has, and none is reported' ((@($ctlRes.problems) | Select-Object -First 3) -join ' | ')
+
+    # Mutants of the denylist, each put back after use. An emptied list reports no case; a rule whose pattern matches nothing leaves its cases unreported; a Split rule without its argument-count
+    # condition reports Split(',') which the Framework does bind.
+    $savedDeny = @($script:CSharp5ApiDenylist)
+    try {
+        $script:CSharp5ApiDenylist = @()
+        $mutEmpty = Get-CSharp5Check $apiSrc
+        Check ((@(& $apiMissed $mutEmpty)).Count -eq $apiExpect.Count) 'mutant: an emptied denylist reports none of the cases (so the case checks above fail on it)'
+        $script:CSharp5ApiDenylist = @($savedDeny | ForEach-Object { if ([string]$_.pat -like '^string\.(Contains|StartsWith|EndsWith)*') { @{ pat = '^$'; why = [string]$_.why } } else { $_ } })
+        $mutDead = Get-CSharp5Check $apiSrc
+        $mutDeadMissed = @(& $apiMissed $mutDead)
+        Check (($mutDeadMissed -contains 'C01') -and ($mutDeadMissed -contains 'C02') -and ($mutDeadMissed -contains 'C03') -and ($mutDeadMissed.Count -eq 3)) 'mutant: the string.Contains/StartsWith/EndsWith(char) rule matching nothing leaves exactly its three cases unreported' ($mutDeadMissed -join ',')
+        $script:CSharp5ApiDenylist = @($savedDeny | ForEach-Object { if ($_.ContainsKey('minArgs')) { @{ pat = [string]$_.pat; why = [string]$_.why } } else { $_ } })
+        $mutNoArgs = Get-CSharp5Check $apiCtl
+        Check (@($mutNoArgs.problems).Count -ge 1) 'mutant: the Split(char) rule without its argument-count condition reports Split('','') which the Framework binds to Split(params char[]) (the control above fails on it)'
+    } finally {
+        $script:CSharp5ApiDenylist = $savedDeny
+    }
+    # The same member put into the real source, so that the whole-source check is shown to catch it.
+    $realMut3 = $src.Replace('namespace SmtHeadPlc.V1 {', 'namespace SmtHeadPlc.V1 { public sealed class Z5C { bool F(string s) { return s.Contains(''x''); } }')
+    $realMut3Res = Get-CSharp5Check $realMut3
+    Check (($realMut3 -cne $src) -and (@(@($realMut3Res.problems) | Where-Object { ([string]$_) -like ($apiMarker + ': string.Contains(char)*') }).Count -eq 1)) 'mutant: string.Contains(char) added to the stop leg source is reported by the C# 5 check'
+    $realMut4 = $src.Replace('namespace SmtHeadPlc.V1 {', 'namespace SmtHeadPlc.V1 { public sealed class Z5D { bool F(System.Collections.Generic.Dictionary<int, int> d) { return d.TryAdd(1, 2); } }')
+    Check (($realMut4 -cne $src) -and (@(@((Get-CSharp5Check $realMut4).problems) | Where-Object { ([string]$_) -like ($apiMarker + '*TryAdd*') }).Count -eq 1)) 'mutant: Dictionary.TryAdd added to the stop leg source is reported by the C# 5 check'
 }
 
 if (-not $compiled) {

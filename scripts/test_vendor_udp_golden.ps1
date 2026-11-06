@@ -43,14 +43,17 @@
 #   under it: a frame must not depend on the language; -Culture '' leaves the host's own), -WriteGolden (writes
 #   scripts/golden/vendor-udp-frames.txt from the capture, only when the two modes agree and nothing failed; for a deliberate
 #   change, after reading the difference).
+#   [Regression review rank 32 (vendor-06, docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: tests"): -WriteGolden while the golden is MISSING now needs -Reference
+#   (Get-WriteGoldenRefusal): the first golden is a capture of the tree of commit 9a657ae, not of the tip. The file's first line names that commit, and the test fails a golden that lacks it.]
 #
 # BOOTSTRAP RULE. No PowerShell was available where this was written, so the golden file could not be captured then. While
 # scripts/golden/vendor-udp-frames.txt is MISSING this prints the capture between the two lines GOLDEN-BEGIN and GOLDEN-END, each
 # capture line prefixed "G| " (the runner indents every line of a test by four spaces, so the prefix is what marks them), and prints
-# ONE FAIL line saying the golden is missing and must be committed from that output (the block is withheld, with a line saying so, when
-# the run already has other failures: a capture from such a run is not what the server sends). To pull the file out of a runner log:
-#     sed -n '/GOLDEN-BEGIN/,/GOLDEN-END/p' log.txt | grep -E '^ *G\| ' | sed -E 's/^ *G\| //' > scripts/golden/vendor-udp-frames.txt
-# Read the lines against the scenarios above before committing them: the first run is the first time anyone sees them. When the file
+# ONE FAIL line saying the golden is missing (the block is withheld, with a line saying so, when the run already has other failures: a capture
+# from such a run is not what the server sends). [Regression review rank 32: the block is for READING and for comparing with a capture of
+# commit 9a657ae, not for committing: the committed file is the one -Reference -WriteGolden writes from a checkout of 9a657ae (scripts/golden/README.md). A capture of the tip made by
+# the tip's own test checks the tip against itself and stays green after a changed vendor frame.]
+# Read the lines against the scenarios above: the first run is the first time anyone sees them. When the file
 # is present, a mismatch prints the first difference, the scenarios whose frame counts differ, and the lines around it. A golden is
 # regenerated only on purpose (scripts/golden/README.md), never to make this test green without understanding the difference.
 #
@@ -74,6 +77,9 @@ if ($Culture -ne '') {
 }
 $GoldenRel = 'scripts/golden/vendor-udp-frames.txt'
 $GoldenPath = Join-Path $PSScriptRoot 'golden/vendor-udp-frames.txt'
+# Regression review rank 32 (vendor-06): where the golden comes from. The first line of the file says it, and a golden without that line is a failure.
+$BaselineCommit = '9a657ae'
+$BaselineLine = '# baseline: commit ' + $BaselineCommit + ', the last commit before step S1 of docs/HEAD-BACKEND.md: this file is a capture of that tree, not of the tip (scripts/golden/README.md)'
 $script:fails = 0
 function Check([bool]$ok, [string]$what) {
     if ($ok) { 'PASS ' + $what } else { 'FAIL ' + $what; $script:fails++ }
@@ -611,7 +617,8 @@ function Write-Capture($lines) {
     'GOLDEN-END'
 }
 
-# The golden file: how many bytes are above 127, and its lines (CRLF taken as LF, empty lines dropped).
+# The golden file: how many bytes are above 127, its lines (CRLF taken as LF, empty lines dropped) and its comment lines (those that start with #, kept apart: they are not frames).
+# first is the first line of the file, comment or not ('' for an empty file).
 function Read-GoldenFile([string]$path) {
     $bytes = [System.IO.File]::ReadAllBytes($path)
     $high = 0
@@ -619,8 +626,32 @@ function Read-GoldenFile([string]$path) {
     $text = [System.Text.Encoding]::ASCII.GetString($bytes)
     $text = $text.Replace("`r`n", "`n").Replace("`r", "`n")
     $lines = New-Object System.Collections.ArrayList
-    foreach ($p in ($text -split "`n")) { if ($p -ne '') { [void]$lines.Add($p) } }
-    return @{ high = $high; lines = $lines }
+    $comments = New-Object System.Collections.ArrayList
+    $first = ''
+    foreach ($p in ($text -split "`n")) {
+        if ($p -eq '') { continue }
+        if ($first -eq '') { $first = $p }
+        if ($p.StartsWith('#')) { [void]$comments.Add($p) } else { [void]$lines.Add($p) }
+    }
+    return @{ high = $high; lines = $lines; comments = $comments; first = $first }
+}
+
+# Regression review rank 32 (vendor-06). Why -WriteGolden is refused when it has no baseline: the first golden is a capture of the tree of commit 9a657ae, and a capture of the tip made by the
+# tip's own test is the tip checked against itself. So with the golden MISSING, -WriteGolden needs -Reference (the tree given by -Root is a checkout of the baseline). With a golden present it is
+# the deliberate change of the README ("When it may change") and is allowed. Returns the refusal text, or '' when the write may go on. Pure.
+function Get-WriteGoldenRefusal([bool]$write, [bool]$reference, [bool]$goldenExists) {
+    if (-not $write) { return '' }
+    if ($reference) { return '' }
+    if ($goldenExists) { return '' }
+    return ('FAIL -WriteGolden: nothing was written. The golden is missing, and the first one must be a capture of the tree of commit ' + $BaselineCommit + ' (the last commit before step S1), not of this tree: the tip''s own capture is checked against itself and stays green after a changed vendor frame. Check ' + $BaselineCommit + ' out into a folder and run: pwsh -NoProfile -File scripts/test_vendor_udp_golden.ps1 -Root <that folder> -Reference -WriteGolden (scripts/golden/README.md, "Capture it from ' + $BaselineCommit + ', not from the tip")')
+}
+
+# The text of the golden file for a capture: the baseline line first, then (when it was not made from the baseline tree) a line saying so, then the frames. LF line ends. Pure.
+function Format-GoldenFile($lines, [bool]$reference) {
+    $out = @($BaselineLine)
+    if (-not $reference) { $out += '# regenerated from the tip by -WriteGolden, a deliberate change of the vendor frames (scripts/golden/README.md, "When it may change")' }
+    $out += @($lines | ForEach-Object { [string]$_ })
+    return (($out -join "`n") + "`n")
 }
 
 # The two captures must be plain ASCII lines of three parts or more: "<scenario> <board> <payload>".
@@ -646,14 +677,70 @@ if ($capture.ContainsKey($headplcLabel)) {
 }
 $modesAgree = ($script:fails -eq 0)
 
-if ($WriteGolden) {
+# ---- regression review rank 32 (vendor-06): the golden's provenance. Static: these checks run no replay, and each mutant is a copy of one function of this file.
+$selfText = [System.IO.File]::ReadAllText($PSCommandPath)
+function Get-SelfFunction([string]$name) {
+    $tk = $null; $er = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($selfText, [ref]$tk, [ref]$er)
+    $hit = @($ast.FindAll({ param($a) ($a -is $FnAst) -and ($a.Name -ceq $name) }, $true))
+    if ($hit.Count -ne 1) { return '' }
+    return [string]$hit[0].Extent.Text
+}
+function Test-GoldenMutant([string]$label, [string]$fnName, [string]$from, [string]$to, [scriptblock]$probe) {
+    $orig = Get-SelfFunction $fnName
+    $n = 0
+    if ($orig -ne '') { $n = ([regex]::Matches($orig, [regex]::Escape($from))).Count }
+    if ($n -lt 1) { Check $false ('(mutant) ' + $label + ': its source text is not in ' + $fnName); return }
+    $held = $true
+    try { $held = [bool](& { . ([scriptblock]::Create($orig.Replace($from, $to))); & $probe }) } catch { $held = $false }
+    Check (-not $held) ('(mutant) ' + $label + ' is caught')
+}
+$guardProbe = {
+    $refBootstrap = [string](Get-WriteGoldenRefusal $true $false $false)
+    return (($refBootstrap -clike '*FAIL -WriteGolden*') -and ($refBootstrap -clike '*9a657ae*') -and ($refBootstrap -clike '*-Reference*') -and
+        ([string](Get-WriteGoldenRefusal $true $true $false) -eq '') -and ([string](Get-WriteGoldenRefusal $false $false $false) -eq '') -and
+        ([string](Get-WriteGoldenRefusal $true $false $true) -eq '') -and ([string](Get-WriteGoldenRefusal $true $true $true) -eq ''))
+}
+Check ([bool](& $guardProbe)) '-WriteGolden with the golden missing is refused unless -Reference is given, the refusal names commit 9a657ae and -Reference, and nothing else is refused'
+# The call is written once where the branch runs and once, as this literal, here: two occurrences mean the call is still there (a literal alone would match itself).
+$wgCallText = 'Get-WriteGoldenRefusal ([bool]$WriteGolden) ([bool]$Reference) (Test-Path -LiteralPath $GoldenPath)'
+Check (([regex]::Matches($selfText, [regex]::Escape($wgCallText))).Count -ge 2) 'the -WriteGolden branch asks Get-WriteGoldenRefusal before it writes anything (the call is in this file as well as in this check)'
+Test-GoldenMutant 'guard-open-without-reference' 'Get-WriteGoldenRefusal' 'if ($reference) { return '''' }' 'if ($true) { return '''' }' $guardProbe
+Test-GoldenMutant 'guard-never-refuses-a-missing-golden' 'Get-WriteGoldenRefusal' 'if ($goldenExists) { return '''' }' 'if ($true) { return '''' }' $guardProbe
+Test-GoldenMutant 'guard-refuses-the-deliberate-change-too' 'Get-WriteGoldenRefusal' 'if ($goldenExists) { return '''' }' '' $guardProbe
+Test-GoldenMutant 'guard-text-without-the-baseline' 'Get-WriteGoldenRefusal' '$BaselineCommit' '''the baseline''' $guardProbe
+$fmtProbe = {
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('golden-fmt-' + [guid]::NewGuid().ToString('N') + '.txt')
+    try {
+        $ok = $true
+        foreach ($ref in @($true, $false)) {
+            [System.IO.File]::WriteAllText($tmp, (Format-GoldenFile @('reset head 00a', 'reset gantry 10b') $ref), (New-Object System.Text.ASCIIEncoding))
+            $g = Read-GoldenFile $tmp
+            if (($g.first -cne $BaselineLine) -or ($g.lines.Count -ne 2) -or ([string]$g.lines[0] -cne 'reset head 00a') -or ([string]$g.lines[1] -cne 'reset gantry 10b')) { $ok = $false }
+            if ($ref -and ($g.comments.Count -ne 1)) { $ok = $false }
+            if ((-not $ref) -and ($g.comments.Count -ne 2)) { $ok = $false }
+            if ($g.high -ne 0) { $ok = $false }
+        }
+        return $ok
+    } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }
+}
+Check ([bool](& $fmtProbe)) 'the golden file the writer makes starts with the baseline line naming 9a657ae, and the reader keeps that comment apart from the frames'
+Test-GoldenMutant 'writer-without-the-baseline-line' 'Format-GoldenFile' '$out = @($BaselineLine)' '$out = @()' $fmtProbe
+Test-GoldenMutant 'reader-counts-comments-as-frames' 'Read-GoldenFile' 'if ($p.StartsWith(''#'')) {' 'if ($false) {' $fmtProbe
+Check ($BaselineLine -clike '*9a657ae*') 'the baseline line names commit 9a657ae'
+
+$wgRefusal = Get-WriteGoldenRefusal ([bool]$WriteGolden) ([bool]$Reference) (Test-Path -LiteralPath $GoldenPath)
+if ($wgRefusal -ne '') {
+    $wgRefusal
+    $script:fails++
+} elseif ($WriteGolden) {
     if (-not $modesAgree) {
         'FAIL -WriteGolden: nothing was written, because the capture is not clean (see above)'
         $script:fails++
     } else {
         $dir = Split-Path -Parent $GoldenPath
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-        [System.IO.File]::WriteAllText($GoldenPath, ((@($capture['unset']) -join "`n") + "`n"), (New-Object System.Text.ASCIIEncoding))
+        [System.IO.File]::WriteAllText($GoldenPath, (Format-GoldenFile $capture['unset'] ([bool]$Reference)), (New-Object System.Text.ASCIIEncoding))
         'wrote ' + @($capture['unset']).Count + ' lines to ' + $GoldenRel
         'failures: ' + $script:fails
         exit 0
@@ -664,11 +751,12 @@ if ($WriteGolden) {
     } else {
         'NOT printing the golden block: this run already has failures (above), and a capture taken from a run with failures is not what this server sends. Fix them first.'
     }
-    'FAIL vendor golden: ' + $GoldenRel + ' is missing; the lines between GOLDEN-BEGIN and GOLDEN-END, each without its "G| ", are what this server sends; read them against the scenarios in this file''s header and commit them as that file (ASCII, LF)'
+    'FAIL vendor golden: ' + $GoldenRel + ' is missing. Do NOT commit this tree''s own capture: the golden is a capture of commit ' + $BaselineCommit + ' (the last commit before step S1), made with -Root <a checkout of ' + $BaselineCommit + '> -Reference -WriteGolden (scripts/golden/README.md), and the tip is then compared with it. The lines between GOLDEN-BEGIN and GOLDEN-END, each without its "G| ", are what THIS tree sends: read them against the scenarios in this file''s header and compare them with that capture'
     $script:fails++
 } else {
     $golden = Read-GoldenFile $GoldenPath
     Check ($golden.high -eq 0) ($GoldenRel + ' is plain ASCII (' + $golden.high + ' byte(s) above 127)')
+    Check ($golden.first -ceq $BaselineLine) ($GoldenRel + ' starts with the baseline line naming commit ' + $BaselineCommit + ' (a golden made from the tip''s own capture does not; scripts/golden/README.md)')
     Compare-Lines $golden.lines $capture['unset'] 'the golden file against the replay with headBackend undefined'
     Compare-Lines $golden.lines $capture['vendor-udp'] 'the golden file against the replay with headBackend = vendor-udp'
     if ($capture.ContainsKey($headplcLabel)) { Compare-Lines $golden.lines $capture[$headplcLabel] 'the golden file against the replay with headplc.ps1 loaded and the server''s default backend' }

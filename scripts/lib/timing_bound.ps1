@@ -14,6 +14,13 @@
 # The rule: bound = min(cap, max(floor, factor * median(baseline samples))), with factor 30, floor 250 ms and cap 1000 ms. The baseline samples are the time of a trivial
 # operation of the same kind (a loopback datagram, an HTTP status poll) taken just before the measurement, on the same machine, so a machine that is ten times slower than
 # the one the tests were written on has a bound ten times wider, up to the cap. A baseline that could not be measured gives the cap, never a bound tighter than the cap.
+#
+# Regression review rank 20 (tests-04, docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: tests"): on a quiet runner the 250 ms floor is the bound, so the scaling above is inert there, and a
+# chain that takes 200 ms where it took 7 ms passed (the first-frame check went from 50 to 250 ms, the RAPIDSTOP(2) checks from 200 to 250 ms). One sample cannot be bound tightly, because one
+# sample on a loaded runner is slow for reasons that say nothing about the chain. So the tight check is on the BEST of several measured STOPs: Get-TimingBoundMs is called with the factor, floor and cap
+# of the tight check (10, a floor of ~60 ms, cap 1000) and Get-BestOfVerdict judges the set: the best sample under the tight bound, the worst under the cap, no measurement missing, and at least as many
+# samples as asked for. A scheduler stall delays some samples; it does not delay all five by 200 ms, and a chain that is 200 ms slower does. The single-sample checks stay as they were (the
+# 250 to 1000 ms bound is what a stall of a whole run is held to).
 
 # The median of the values that are not negative (a negative sample is a failed measurement, as -1 is in the tests); 0 when there are none.
 function Get-TimingMedianMs([double[]]$values) {
@@ -34,4 +41,25 @@ function Get-TimingBoundMs([double[]]$samplesMs, [double]$factor = 30.0, [double
     if ($b -lt $floorMs) { $b = $floorMs }
     if ($b -gt $capMs) { $b = $capMs }
     return [double]$b
+}
+
+# The verdict on the measured times (ms) of several STOPs through the same chain: ok when there are at least $minSamples of them, none is a failed measurement (a negative value is a frame that never
+# arrived, which is a failure and not a slow frame), the best is under $tightBoundMs and the worst under $worstCapMs. Returns best, worst, n and a sentence in why (empty when ok). Pure: it measures nothing.
+function Get-BestOfVerdict([double[]]$measuredMs, [double]$tightBoundMs, [double]$worstCapMs = 1000.0, [int]$minSamples = 3) {
+    $v = @($measuredMs)
+    $n = $v.Count
+    $failed = @($v | Where-Object { $_ -lt 0 }).Count
+    $usable = @($v | Where-Object { $_ -ge 0 })
+    $best = -1.0
+    $worst = -1.0
+    if ($usable.Count -gt 0) {
+        $best = [double]($usable | Measure-Object -Minimum).Minimum
+        $worst = [double]($usable | Measure-Object -Maximum).Maximum
+    }
+    $why = ''
+    if ($n -lt $minSamples) { $why = 'only ' + $n + ' measured STOP(s), ' + $minSamples + ' are needed' }
+    elseif ($failed -gt 0) { $why = [string]$failed + ' of ' + $n + ' measurements got no frame at all' }
+    elseif ($best -ge $tightBoundMs) { $why = 'even the best of ' + $n + ' took ' + [Math]::Round($best, 1) + ' ms, the tight bound is ' + [Math]::Round($tightBoundMs, 1) + ' ms' }
+    elseif ($worst -ge $worstCapMs) { $why = 'the worst of ' + $n + ' took ' + [Math]::Round($worst, 1) + ' ms, the cap is ' + [Math]::Round($worstCapMs, 1) + ' ms' }
+    return [pscustomobject]@{ ok = ($why -eq ''); best = $best; worst = $worst; n = $n; why = $why }
 }

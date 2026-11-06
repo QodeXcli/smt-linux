@@ -17,16 +17,22 @@
 //! * The bytes are decoded as the server decodes them (`File.ReadAllText`): a UTF-32, a
 //!   UTF-16 or the UTF-8 byte order mark is honoured and stripped, and without one the
 //!   bytes are UTF-8. A file written with `>` in Windows PowerShell 5.1 is UTF-16LE with a
-//!   mark, and the server accepts it. Bytes that do not decode are `Unreadable`.
+//!   mark, and the server accepts it. Bytes that do not decode are `Unreadable`. **Exactly
+//!   one mark is stripped, in one place**
+//!   ([`crate::head_backend::decode_head_backend_bytes`]); a second mark stays in the text
+//!   and the JSON parse refuses it, as the server's does, so a file with two marks is
+//!   `Unreadable`, which sends the head frame (regression review, rank 10).
 //! * A file larger than [`crate::head_backend::MAX_BACKEND_FILE_BYTES`] is `Unreadable`, and is not read past
 //!   that size.
 //! * The console's STOP does not read the file on its own thread of control: it starts
 //!   [`crate::head_backend::start_head_backend_read_here`] before it takes its state lock,
 //!   and the head step waits for the answer for at most
-//!   [`crate::head_backend::READ_DEADLINE`]. A path that does not answer in
-//!   time (an unreachable share, a locked file, a FIFO) is `Unreadable`, which sends the
-//!   head frame. The reading thread is never joined; a stalled read leaks one blocked
-//!   thread and nothing else.
+//!   [`crate::head_backend::READ_DEADLINE`]. A path that does not answer in time (an
+//!   unreachable share, a locked file, a FIFO) is
+//!   [`crate::head_backend::HeadBackendReading::NoAnswer`], which sends the head frame and
+//!   says that the console does not know whether a file is there (regression review, rank
+//!   9: it used to be `Unreadable`, whose line says a file is present). The reading thread
+//!   is never joined; a stalled read leaks one blocked thread and nothing else.
 //!
 //! # ⚠ A host check on a file, not a safety function
 //!
@@ -89,12 +95,23 @@ pub enum HeadBackendReading {
         /// Why not, in words.
         why: String,
     },
+    /// The read did not come back in time (a path that stalls, a thread that could not be
+    /// started or that stopped without an answer), so the console does not know whether a
+    /// file is there at all. ⚠ This is not [`HeadBackendReading::Unreadable`]: no file has
+    /// been seen, and a line that says one is present would be false.
+    NoAnswer {
+        /// The places the console looks in, in order (the paths the read was given).
+        places: Vec<PathBuf>,
+        /// Why there is no answer, in words.
+        why: String,
+    },
 }
 
 impl HeadBackendReading {
     /// Does this reading say the head is not the vendor head board? Only a positive
-    /// reading of a PLC backend does. ⚠ An unreadable file does not: a stop is not
-    /// dropped on a file the console cannot understand (see `soft_stop`).
+    /// reading of a PLC backend does. ⚠ An unreadable file does not, and neither does a
+    /// read that did not come back: a stop is not dropped on a file the console cannot
+    /// understand or has not been able to read (see `soft_stop`).
     #[must_use]
     pub const fn head_is_not_the_vendor_board(&self) -> bool {
         matches!(self, HeadBackendReading::Plc { .. })
@@ -102,11 +119,12 @@ impl HeadBackendReading {
 
     /// How firmly a reading says the head is not the vendor board, for choosing between
     /// the files found in several places: a PLC file beats an unreadable one, which beats
-    /// a vendor one, which beats none.
+    /// a vendor one, which beats none. (`NoAnswer` ranks with `Unreadable`: it is also a
+    /// "cannot tell". `read_head_backend` never produces it; the bounded reader does.)
     const fn rank(&self) -> u8 {
         match self {
             HeadBackendReading::Plc { .. } => 3,
-            HeadBackendReading::Unreadable { .. } => 2,
+            HeadBackendReading::Unreadable { .. } | HeadBackendReading::NoAnswer { .. } => 2,
             HeadBackendReading::VendorUdp { .. } => 1,
             HeadBackendReading::NoFile => 0,
         }
@@ -115,13 +133,16 @@ impl HeadBackendReading {
 
 /// Read what a file's text says about the head. Pure.
 ///
+/// The text is taken as it is: a byte order mark is stripped by
+/// [`decode_head_backend_bytes`], once, and not here, so a U+FEFF that reaches this function
+/// is part of the text and the JSON parse refuses it (regression review, rank 10).
+///
 /// # Errors
 /// The reason, in words, when the text does not name a backend this module understands:
 /// not JSON, not an object, no `head` object, no `head.backend` string, or a name that is
 /// neither `vendor-udp` nor begins `plc-`. The name test is exact and case-sensitive, as
 /// the resolver's and `test-leds.ps1`'s are.
 pub fn classify_head_backend_text(text: &str) -> Result<NamedBackend, String> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let doc: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("it is not valid JSON ({e})"))?;
     let obj = doc.as_object().ok_or_else(|| "it is not one JSON object".to_owned())?;
@@ -171,7 +192,10 @@ pub fn head_backend_candidates(
 ///
 /// A UTF-32 byte order mark (`FF FE 00 00`, `00 00 FE FF`), a UTF-16 one (`FF FE`,
 /// `FE FF`) or the UTF-8 one (`EF BB BF`) is honoured and stripped; without one the bytes
-/// are UTF-8. (`camera_service.py` decodes the same way.)
+/// are UTF-8. (`camera_service.py` decodes the same way.) **Exactly one mark is stripped,
+/// and this is the only place that strips one:** a second mark is a U+FEFF at the start of
+/// the returned text, which [`classify_head_backend_text`] does not skip, as the server's
+/// JSON parse does not.
 ///
 /// # Errors
 /// The reason, in words, when the bytes do not decode: invalid UTF-8, an odd number of
@@ -278,12 +302,17 @@ fn workspace_root() -> Option<&'static Path> {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent()
 }
 
-/// The reading for this process given the environment variable's value: the variable, the
-/// directory it was started from, and the workspace root it was built in.
-fn read_head_backend_with_env(env_value: Option<&str>) -> HeadBackendReading {
+/// The places to look for this process given the environment variable's value: the
+/// variable, the directory it was started from, and the workspace root it was built in.
+/// Opens no file (the working directory is the process's own state).
+fn places_here(env_value: Option<&str>) -> Vec<PathBuf> {
     let start_dir = std::env::current_dir().ok();
-    let candidates = head_backend_candidates(env_value, start_dir.as_deref(), workspace_root());
-    read_head_backend(&candidates)
+    head_backend_candidates(env_value, start_dir.as_deref(), workspace_root())
+}
+
+/// The reading for this process given the environment variable's value.
+fn read_head_backend_with_env(env_value: Option<&str>) -> HeadBackendReading {
+    read_head_backend(&places_here(env_value))
 }
 
 /// The reading for this process: the environment variable, the directory it was started
@@ -307,16 +336,17 @@ pub struct PendingHeadBackendRead {
     rx: mpsc::Receiver<HeadBackendReading>,
     started: Instant,
     deadline: Duration,
-    named: PathBuf,
+    places: Vec<PathBuf>,
     spawn_error: Option<String>,
 }
 
 impl PendingHeadBackendRead {
-    /// Run `job` on a thread of its own. `named` is the path the reading is reported
-    /// against when `job` does not answer; `deadline` is how long [`Self::wait`] may take,
-    /// counted from now. Does not wait for `job`.
+    /// Run `job` on a thread of its own. `places` are the paths the reading is reported
+    /// against when `job` does not answer (they should be the paths `job` reads);
+    /// `deadline` is how long [`Self::wait`] may take, counted from now. Does not wait for
+    /// `job`.
     #[must_use]
-    pub fn start<F>(named: PathBuf, deadline: Duration, job: F) -> Self
+    pub fn start<F>(places: Vec<PathBuf>, deadline: Duration, job: F) -> Self
     where
         F: FnOnce() -> HeadBackendReading + Send + 'static,
     {
@@ -327,29 +357,31 @@ impl PendingHeadBackendRead {
                 let _ = tx.send(job());
             });
         let spawn_error = spawned.err().map(|e| e.to_string());
-        Self { rx, started, deadline, named, spawn_error }
+        Self { rx, started, deadline, places, spawn_error }
     }
 
-    /// The reading, or `Unreadable` if there is none in time. An answer that has already
-    /// arrived is used whatever the time. A timeout, a thread that could not be started and
-    /// a thread that stopped without answering are all `Unreadable`, and `Unreadable` sends
-    /// the head frame.
+    /// The reading, or [`HeadBackendReading::NoAnswer`] if there is none in time. An answer
+    /// that has already arrived is used whatever the time. A timeout, a thread that could
+    /// not be started and a thread that stopped without answering are all `NoAnswer`, which
+    /// names the places and the cause, says no file was seen, and sends the head frame
+    /// (regression review, rank 9: they used to be `Unreadable`, whose line says a file is
+    /// present).
     #[must_use]
     pub fn wait(self) -> HeadBackendReading {
-        let unreadable =
-            |why: String| HeadBackendReading::Unreadable { file: self.named.clone(), why };
+        let no_answer =
+            |why: String| HeadBackendReading::NoAnswer { places: self.places.clone(), why };
         if let Some(e) = &self.spawn_error {
-            return unreadable(format!("the thread that reads it could not be started ({e})"));
+            return no_answer(format!("the thread that reads it could not be started ({e})"));
         }
         let left = self.deadline.saturating_sub(self.started.elapsed());
         match self.rx.recv_timeout(left) {
             Ok(reading) => reading,
-            Err(RecvTimeoutError::Timeout) => unreadable(format!(
+            Err(RecvTimeoutError::Timeout) => no_answer(format!(
                 "reading it did not finish within {} ms",
                 self.deadline.as_millis()
             )),
             Err(RecvTimeoutError::Disconnected) => {
-                unreadable("the thread that reads it stopped without an answer".to_owned())
+                no_answer("the thread that reads it stopped without an answer".to_owned())
             }
         }
     }
@@ -358,15 +390,15 @@ impl PendingHeadBackendRead {
 /// Start the read of the head backend file for this process (the environment variable, the
 /// directory the console was started from, the workspace root it was built in) on a thread
 /// of its own, with the deadline [`READ_DEADLINE`]. Returns at once. Reads files on that
-/// thread; sends nothing.
+/// thread; sends nothing. The places are worked out here, once, without opening a file, and
+/// the thread reads exactly those places, so a read that does not come back is reported
+/// against the places it was given (regression review, rank 9).
 #[must_use]
 pub fn start_head_backend_read_here() -> PendingHeadBackendRead {
     let env_value = std::env::var(BACKEND_FILE_ENV).ok();
-    let named =
-        PathBuf::from(env_value.as_deref().filter(|v| !v.is_empty()).unwrap_or(BACKEND_FILE_NAME));
-    PendingHeadBackendRead::start(named, READ_DEADLINE, move || {
-        read_head_backend_with_env(env_value.as_deref())
-    })
+    let places = places_here(env_value.as_deref());
+    let to_read = places.clone();
+    PendingHeadBackendRead::start(places, READ_DEADLINE, move || read_head_backend(&to_read))
 }
 
 #[cfg(test)]
@@ -414,9 +446,11 @@ mod tests {
 
     #[test]
     fn a_byte_order_mark_is_skipped() {
-        let with_bom = format!("\u{feff}{}", text("plc-sim"));
+        // One mark, as a file carries it: the bytes are decoded (the one place a mark is
+        // stripped, regression review, rank 10) and the text is then classified.
+        let decoded = decode_head_backend_bytes(&utf8_with_mark(&text("plc-sim"))).unwrap();
         assert_eq!(
-            classify_head_backend_text(&with_bom),
+            classify_head_backend_text(&decoded),
             Ok(NamedBackend::Plc("plc-sim".to_owned()))
         );
     }
@@ -718,11 +752,11 @@ mod tests {
         deadline: Duration,
         job: impl FnOnce() -> HeadBackendReading + Send + 'static,
     ) -> PendingHeadBackendRead {
-        PendingHeadBackendRead::start(PathBuf::from("head-backend.json"), deadline, job)
+        PendingHeadBackendRead::start(vec![PathBuf::from("head-backend.json")], deadline, job)
     }
 
     #[test]
-    fn a_reader_that_blocks_is_unreadable_at_the_deadline_and_the_caller_is_not_held() {
+    fn a_reader_that_blocks_is_no_answer_at_the_deadline_and_the_caller_is_not_held() {
         // Combined review, item r1-27: the head step must not wait for ever on a file read.
         let (release, hold) = mpsc::channel::<()>();
         let p = pending(Duration::from_millis(120), move || {
@@ -733,11 +767,11 @@ mod tests {
         let r = p.wait();
         let took = t0.elapsed();
         match &r {
-            HeadBackendReading::Unreadable { file, why } => {
-                assert_eq!(file, Path::new("head-backend.json"));
+            HeadBackendReading::NoAnswer { places, why } => {
+                assert_eq!(places, &[PathBuf::from("head-backend.json")]);
                 assert!(why.contains("did not finish within 120 ms"), "{why}");
             }
-            other => panic!("expected Unreadable, got {other:?}"),
+            other => panic!("expected NoAnswer, got {other:?}"),
         }
         // Not read as a PLC, so the head frame is sent (the direction is unchanged).
         assert!(!r.head_is_not_the_vendor_board());
@@ -756,7 +790,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(250)); // e.g. the state lock was contended
         let t0 = Instant::now();
         let r = p.wait();
-        assert!(matches!(r, HeadBackendReading::Unreadable { .. }), "{r:?}");
+        assert!(matches!(r, HeadBackendReading::NoAnswer { .. }), "{r:?}");
         assert!(t0.elapsed() < Duration::from_millis(100), "waited again: {:?}", t0.elapsed());
         drop(release);
     }
@@ -775,14 +809,14 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_that_panics_is_unreadable() {
+    fn a_reader_that_panics_is_no_answer() {
         let p = pending(Duration::from_secs(5), || -> HeadBackendReading { panic!("test panic") });
         let t0 = Instant::now();
         match p.wait() {
-            HeadBackendReading::Unreadable { why, .. } => {
+            HeadBackendReading::NoAnswer { why, .. } => {
                 assert!(why.contains("stopped without an answer"), "{why}");
             }
-            other => panic!("expected Unreadable, got {other:?}"),
+            other => panic!("expected NoAnswer, got {other:?}"),
         }
         assert!(t0.elapsed() < Duration::from_secs(4), "waited out the deadline");
     }
@@ -802,19 +836,20 @@ mod tests {
             }
         }
         let job_path = fifo.clone();
-        let p =
-            PendingHeadBackendRead::start(fifo.clone(), Duration::from_millis(150), move || {
-                read_head_backend(&[job_path])
-            });
+        let p = PendingHeadBackendRead::start(
+            vec![fifo.clone()],
+            Duration::from_millis(150),
+            move || read_head_backend(&[job_path]),
+        );
         let t0 = Instant::now();
         let r = p.wait();
         assert!(t0.elapsed() < Duration::from_secs(5), "was held by the FIFO");
         match r {
-            HeadBackendReading::Unreadable { file, why } => {
-                assert_eq!(file, fifo);
+            HeadBackendReading::NoAnswer { places, why } => {
+                assert_eq!(places, std::slice::from_ref(&fifo));
                 assert!(why.contains("did not finish"), "{why}");
             }
-            other => panic!("expected Unreadable, got {other:?}"),
+            other => panic!("expected NoAnswer, got {other:?}"),
         }
         // Let the blocked reader go, so that no thread is left waiting on the FIFO: a
         // writer that opens and closes gives it an empty file.
@@ -836,22 +871,131 @@ mod tests {
     }
 
     #[test]
-    fn a_timeout_names_the_path_it_was_started_with() {
+    fn a_timeout_names_the_places_it_was_started_with() {
         // Not the process-wide variable (the environment variable is tested in tests/head_backend_here.rs, a
-        // process of its own); the job and the named path are given directly.
-        let p = PendingHeadBackendRead::start(
-            PathBuf::from("/x/hb.json"),
-            Duration::from_millis(50),
-            || {
-                std::thread::sleep(Duration::from_millis(400));
-                HeadBackendReading::NoFile
-            },
-        );
+        // process of its own); the job and the places are given directly.
+        let places = vec![PathBuf::from("/x/hb.json"), PathBuf::from("/y/hb.json")];
+        let p = PendingHeadBackendRead::start(places.clone(), Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_millis(400));
+            HeadBackendReading::NoFile
+        });
         match p.wait() {
-            HeadBackendReading::Unreadable { file, .. } => {
-                assert_eq!(file, Path::new("/x/hb.json"));
-            }
-            other => panic!("expected Unreadable, got {other:?}"),
+            HeadBackendReading::NoAnswer { places: got, .. } => assert_eq!(got, places),
+            other => panic!("expected NoAnswer, got {other:?}"),
         }
+    }
+
+    // ---- regression review fixes (rust group): ranks 9, 10 and 37 ----
+
+    /// Writes a text as the bytes of one encoding, behind that encoding's mark.
+    type EncodeWithMark = fn(&str) -> Vec<u8>;
+
+    /// The five encodings whose mark the server honours, each as the bytes of a document
+    /// behind its own mark.
+    fn marked_encodings() -> [(&'static str, EncodeWithMark); 5] {
+        [
+            ("UTF-8", utf8_with_mark),
+            ("UTF-16LE", utf16le_with_mark),
+            ("UTF-16BE", utf16be_with_mark),
+            ("UTF-32LE", utf32le_with_mark),
+            ("UTF-32BE", utf32be_with_mark),
+        ]
+    }
+
+    #[test]
+    fn two_byte_order_marks_are_unreadable_in_every_encoding() {
+        // Regression review, rank 10: the decoder stripped the mark and the classifier
+        // stripped a leading U+FEFF again, so a second mark was skipped. The server strips
+        // one mark (File.ReadAllText) and refuses the second, so a `plc-*` file with two
+        // marks was read by its name here and the head 106r was dropped for a file the
+        // server refuses. It is Unreadable again, which sends.
+        let d = Scratch::new("twomarks");
+        for (enc, make) in marked_encodings() {
+            let doubled = format!("\u{feff}{}", text("plc-sim"));
+            let bytes = make(&doubled);
+            // The decoder strips exactly one mark and leaves the second in the text.
+            let decoded = decode_head_backend_bytes(&bytes).unwrap();
+            assert_eq!(decoded, doubled, "{enc}: exactly one mark is stripped");
+            let p = d.file(&format!("two-{enc}.json"), &bytes);
+            let r = read_head_backend(std::slice::from_ref(&p));
+            match &r {
+                HeadBackendReading::Unreadable { file, why } => {
+                    assert_eq!(file, &p, "{enc}");
+                    assert!(why.contains("not valid JSON"), "{enc}: {why}");
+                }
+                other => panic!("{enc}: expected Unreadable, got {other:?}"),
+            }
+            // ⚠ Unreadable is not "the head is not the vendor board": the head frame is sent.
+            assert!(!r.head_is_not_the_vendor_board(), "{enc}");
+        }
+    }
+
+    #[test]
+    fn one_byte_order_mark_still_reads_in_every_encoding() {
+        // The other side of rank 10: one mark is a mark, in each encoding.
+        let d = Scratch::new("onemark");
+        for (enc, make) in marked_encodings() {
+            let p = d.file(&format!("one-{enc}.json"), &make(&text("plc-sim")));
+            let r = read_head_backend(std::slice::from_ref(&p));
+            assert!(r.head_is_not_the_vendor_board(), "{enc}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn a_thread_that_could_not_be_started_is_no_answer_with_its_cause() {
+        // Regression review, rank 9: the third cause, which had no test. The struct is built
+        // directly, as the thread cannot be made to fail to start from here.
+        let (_tx, rx) = mpsc::channel::<HeadBackendReading>();
+        let p = PendingHeadBackendRead {
+            rx,
+            started: Instant::now(),
+            deadline: Duration::from_secs(5),
+            places: vec![PathBuf::from("/x/hb.json")],
+            spawn_error: Some("out of threads".to_owned()),
+        };
+        let t0 = Instant::now();
+        match p.wait() {
+            HeadBackendReading::NoAnswer { places, why } => {
+                assert_eq!(places, [PathBuf::from("/x/hb.json")]);
+                assert!(why.contains("could not be started (out of threads)"), "{why}");
+            }
+            other => panic!("expected NoAnswer, got {other:?}"),
+        }
+        assert!(t0.elapsed() < Duration::from_secs(1), "waited although no thread ran");
+    }
+
+    #[test]
+    fn a_read_that_did_not_come_back_sends_and_is_not_an_unreadable_file() {
+        // `NoAnswer` is "cannot tell" like `Unreadable`: it does not read as a PLC, so the
+        // head frame is sent. It is a different reading, because no file was seen.
+        let r = HeadBackendReading::NoAnswer {
+            places: vec![PathBuf::from("/x/hb.json")],
+            why: "reading it did not finish within 250 ms".to_owned(),
+        };
+        assert!(!r.head_is_not_the_vendor_board());
+        assert_eq!(r.rank(), 2);
+        let u = HeadBackendReading::Unreadable {
+            file: PathBuf::from("/x/hb.json"),
+            why: String::new(),
+        };
+        assert_ne!(r, u);
+        assert_eq!(r.rank(), u.rank());
+    }
+
+    #[test]
+    fn the_read_deadline_is_short_enough_to_stand_in_front_of_a_stop() {
+        // Regression review, rank 37: nothing asserted the value. The head step of a stop
+        // waits this long behind the console's state lock when a path stalls, so a later
+        // edit that raises it must fail a test and not slip through.
+        assert!(!READ_DEADLINE.is_zero(), "a zero deadline reads nothing");
+        assert!(READ_DEADLINE <= Duration::from_millis(500), "{READ_DEADLINE:?}");
+    }
+
+    #[test]
+    fn the_text_classifier_does_not_skip_a_mark() {
+        // The mark is stripped in one place, the byte decoder. A U+FEFF that reaches the
+        // classifier is part of the text, and a JSON parse refuses it.
+        let e = classify_head_backend_text(&format!("\u{feff}{}", text("plc-sim"))).unwrap_err();
+        assert!(e.contains("not valid JSON"), "{e}");
     }
 }

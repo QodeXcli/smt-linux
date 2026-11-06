@@ -254,7 +254,8 @@ impl StopLegs {
         StopLegId::ALL.iter().filter(|id| self.leg(**id).outcome().left_this_host()).count()
     }
 
-    /// The legs nothing reached, in report order.
+    /// The legs whose stop did not complete from this host (no frame left, or not all did),
+    /// in report order. A partly sent leg is in this list too; see the leg's reason.
     #[must_use]
     pub fn not_sent(&self) -> Vec<StopLegId> {
         StopLegId::ALL.into_iter().filter(|id| !self.leg(*id).outcome().left_this_host()).collect()

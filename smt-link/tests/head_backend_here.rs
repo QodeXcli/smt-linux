@@ -11,11 +11,10 @@
 
 use smt_link::head_backend::{
     read_head_backend_here, start_head_backend_read_here, HeadBackendReading, BACKEND_FILE_ENV,
-    BACKEND_FILE_NAME, READ_DEADLINE,
+    BACKEND_FILE_NAME,
 };
 use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
 fn doc(backend: &str) -> String {
     format!(r#"{{"schema":1,"head":{{"backend":"{backend}"}},"plc":{{}},"link":{{}}}}"#)
@@ -77,26 +76,59 @@ fn the_reading_for_this_process_follows_the_environment_variable_and_the_start_d
     assert!(want(start_head_backend_read_here().wait()));
 
     // 4. A path that never answers (a FIFO with no writer) does not hold the bounded
-    //    reader longer than its deadline, and reads as Unreadable (which sends).
+    //    reader longer than a fixed second (regression review, rank 37: the old bound was
+    //    READ_DEADLINE + 4 s, which let a deadline of up to about 4.25 s through), and reads
+    //    as NoAnswer (which sends) and not as an unreadable file: no file was seen, and the
+    //    reading names the places that were looked in (rank 9). The imports are in this
+    //    block because only it uses them (rank 50: unused imports on a Windows build).
     #[cfg(unix)]
     {
+        use smt_link::head_backend::READ_DEADLINE;
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+
+        let mkfifo = |path: &Path| std::process::Command::new("mkfifo").arg(path).status();
         let fifo = d.0.join("hb.fifo");
-        match std::process::Command::new("mkfifo").arg(&fifo).status() {
+        match mkfifo(&fifo) {
             Ok(st) if st.success() => {
+                // 4a. The variable names the stalled path alone.
                 std::env::set_var(BACKEND_FILE_ENV, &fifo);
                 let t0 = Instant::now();
                 let r = start_head_backend_read_here().wait();
                 let took = t0.elapsed();
-                assert!(took < READ_DEADLINE + Duration::from_secs(4), "held for {took:?}");
+                assert!(took < Duration::from_secs(1), "held for {took:?}");
                 match r {
-                    HeadBackendReading::Unreadable { file, why } => {
-                        assert_eq!(file, fifo);
+                    HeadBackendReading::NoAnswer { places, why } => {
+                        assert_eq!(places, std::slice::from_ref(&fifo));
                         assert!(why.contains("did not finish"), "{why}");
+                        // The reason names the deadline in force.
+                        let ms = format!("within {} ms", READ_DEADLINE.as_millis());
+                        assert!(why.contains(&ms), "{why} lacks {ms}");
                     }
-                    other => panic!("expected Unreadable, got {other:?}"),
+                    other => panic!("expected NoAnswer, got {other:?}"),
                 }
                 // Release the blocked reader so that no thread is left on the FIFO.
                 drop(fs::OpenOptions::new().write(true).open(&fifo));
+
+                // 4b. No variable: the places are the start directory's file and the
+                //     workspace root's, in that order, and the first one stalls.
+                std::env::remove_var(BACKEND_FILE_ENV);
+                let here = std::env::current_dir().unwrap().join(BACKEND_FILE_NAME);
+                fs::remove_file(&here).unwrap();
+                assert!(mkfifo(&here).unwrap().success());
+                let t0 = Instant::now();
+                let r = start_head_backend_read_here().wait();
+                let took = t0.elapsed();
+                assert!(took < Duration::from_secs(1), "held for {took:?}");
+                match r {
+                    HeadBackendReading::NoAnswer { places, why } => {
+                        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+                        assert_eq!(places, [here.clone(), root.join(BACKEND_FILE_NAME)]);
+                        assert!(why.contains("did not finish"), "{why}");
+                    }
+                    other => panic!("expected NoAnswer, got {other:?}"),
+                }
+                drop(fs::OpenOptions::new().write(true).open(&here));
             }
             other => eprintln!("skipped the FIFO case: mkfifo is not available ({other:?})"),
         }

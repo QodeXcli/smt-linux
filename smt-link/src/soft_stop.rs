@@ -28,10 +28,12 @@
 //!   **sent**. That is the opposite fail direction from the lamp's
 //!   (`camera_service.py`), on purpose: an extra `106r` to an address that is not the head
 //!   is harmless, and a stop dropped on a machine that still has the vendor head board is
-//!   not. The line says that the file could not be understood. A file that cannot be read
-//!   within [`crate::head_backend::READ_DEADLINE`] is read the same way (combined review,
-//!   item r1-27). Whether that direction is the right one is the owner's (open item 3 of
-//!   the S15 entry).
+//!   not. The line says that the file could not be understood. A read that does not come
+//!   back within [`crate::head_backend::READ_DEADLINE`] is `NoAnswer` and sends the head
+//!   frame in the same way (combined review, item r1-27), but its line does not say that a
+//!   file is present: no file was seen, so it says that the head backend file could not be
+//!   read in time and names the places looked in (regression review, rank 9). Whether that
+//!   direction is the right one is the owner's (open item 3 of the S15 entry).
 //! * **The lines and the legs follow what happened, not what the file was.** (Combined
 //!   review, item r1-45.) The direction above is one line of
 //!   `HeadBackendReading::head_is_not_the_vendor_board` in `head_backend.rs`, not a line
@@ -52,6 +54,7 @@ use crate::udp::ControllerId;
 use crate::udp::SequenceStep;
 use smt_contract::stop_legs::{HeadKind, LegOutcome, StopLeg, StopLegId, StopLegs};
 use std::fmt::Display;
+use std::path::PathBuf;
 
 /// What a soft stop did, and the line to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,7 +176,14 @@ fn build_legs(gantry: &Tally, head: &Tally, backend: &HeadBackendReading) -> Sto
                      vendor head board's frame was not sent; nothing was sent to the head",
                     file.display()
                 ),
-                _ => "the head frame was not sent".to_owned(),
+                HeadBackendReading::NoAnswer { places, why } => format!(
+                    "{}: the vendor head board's frame was not sent; nothing was sent to the \
+                     head",
+                    no_answer_text(places, why)
+                ),
+                HeadBackendReading::NoFile | HeadBackendReading::VendorUdp { .. } => {
+                    "the head frame was not sent".to_owned()
+                }
             },
         )
     } else {
@@ -183,7 +193,10 @@ fn build_legs(gantry: &Tally, head: &Tally, backend: &HeadBackendReading) -> Sto
     // board acknowledges nothing, and every other reading is built as the vendor board.
     let kind = match backend {
         HeadBackendReading::Plc { .. } => HeadKind::Plc,
-        _ => HeadKind::VendorBoard,
+        HeadBackendReading::NoFile
+        | HeadBackendReading::VendorUdp { .. }
+        | HeadBackendReading::Unreadable { .. }
+        | HeadBackendReading::NoAnswer { .. } => HeadKind::VendorBoard,
     };
     StopLegs::new(motion, gantry_leg, head_leg, kind)
         .unwrap_or_else(|_| StopLegs::none_sent("the legs of this stop could not be built", kind))
@@ -214,6 +227,38 @@ fn sent_leg(board: &str, t: &Tally) -> StopLeg {
                 t.attempted - t.left,
                 t.attempted
             ),
+        )
+    }
+}
+
+/// The places a read looked in, as a list a person can read. Empty is said, not hidden.
+fn places_text(places: &[PathBuf]) -> String {
+    if places.is_empty() {
+        return "no place to look in was known".to_owned();
+    }
+    let paths: Vec<String> = places.iter().map(|p| p.display().to_string()).collect();
+    format!("the places looked in: {}", paths.join(", "))
+}
+
+/// What a read that did not come back says about itself. It never says that a file is
+/// present: nothing was seen (regression review, rank 9).
+fn no_answer_text(places: &[PathBuf], why: &str) -> String {
+    format!("the head backend file could not be read in time ({why}; {})", places_text(places))
+}
+
+/// What the head step did, for the NOTE of a reading the console could not use: said from
+/// the tally, not from the reading (combined review, item r1-45).
+fn head_clause(head: &Tally) -> String {
+    if head.attempted == 0 {
+        "no head frame was part of this stop.".to_owned()
+    } else if head.left == head.attempted {
+        "the head half was sent as under vendor-udp.".to_owned()
+    } else {
+        format!(
+            "the head half was attempted as under vendor-udp, and {} of {} head \
+             frames did not leave this PC (see FAILED above).",
+            head.attempted - head.left,
+            head.attempted
         )
     }
 }
@@ -265,7 +310,15 @@ fn build_text(
                 file.display(),
                 refused.join(" ")
             ),
-            _ => format!("the vendor head board's {} was refused", refused.join(" ")),
+            HeadBackendReading::NoAnswer { places, why } => format!(
+                "{}, and this console does not send the vendor head board's {} when it \
+                 cannot tell",
+                no_answer_text(places, why),
+                refused.join(" ")
+            ),
+            HeadBackendReading::NoFile | HeadBackendReading::VendorUdp { .. } => {
+                format!("the vendor head board's {} was refused", refused.join(" "))
+            }
         };
         return format!(
             "STOP PARTIAL \u{2014} THE HEAD WAS NOT STOPPED. Sent to the gantry board: \
@@ -280,25 +333,20 @@ fn build_text(
     match backend {
         HeadBackendReading::Unreadable { file, why } => {
             // Say what the head step did, not what the reading would have it do.
-            let head_clause = if head.attempted == 0 {
-                "no head frame was part of this stop.".to_owned()
-            } else if head.left == head.attempted {
-                "the head half was sent as under vendor-udp.".to_owned()
-            } else {
-                format!(
-                    "the head half was attempted as under vendor-udp, and {} of {} head \
-                     frames did not leave this PC (see FAILED above).",
-                    head.attempted - head.left,
-                    head.attempted
-                )
-            };
             format!(
                 "{vendor} NOTE: {} is present but this console cannot tell what it says \
-                 ({why}), so {head_clause}",
-                file.display()
+                 ({why}), so {}",
+                file.display(),
+                head_clause(head)
             )
         }
-        _ => vendor,
+        HeadBackendReading::NoAnswer { places, why } => {
+            // No file was seen, so no file is said to be present (regression review, rank 9).
+            format!("{vendor} NOTE: {}, so {}", no_answer_text(places, why), head_clause(head))
+        }
+        HeadBackendReading::NoFile
+        | HeadBackendReading::VendorUdp { .. }
+        | HeadBackendReading::Plc { .. } => vendor,
     }
 }
 
@@ -369,6 +417,17 @@ mod tests {
         }
     }
 
+    /// A read that did not come back, with the two places the console looks in.
+    fn no_answer() -> HeadBackendReading {
+        HeadBackendReading::NoAnswer {
+            places: vec![
+                PathBuf::from("/start/head-backend.json"),
+                PathBuf::from("/root/head-backend.json"),
+            ],
+            why: "reading it did not finish within 250 ms".to_owned(),
+        }
+    }
+
     /// Run the real step list against a recording sender. `fail` names payloads whose
     /// send fails.
     fn run(
@@ -393,8 +452,9 @@ mod tests {
     }
 
     /// As `run`, with the refusal rule flipped the way the owner might choose in open item 3
-    /// of the S15 entry: an unreadable file refuses the head step as well as a PLC reading.
-    /// No public call can reach this; it is the private runner with another rule.
+    /// of the S15 entry: a reading the console cannot use (an unreadable file, or a read that
+    /// did not come back) refuses the head step as well as a PLC reading. No public call can
+    /// reach this; it is the private runner with another rule.
     fn run_flipped(
         backend: HeadBackendReading,
         fail: &[&str],
@@ -412,7 +472,14 @@ mod tests {
                     Ok(())
                 }
             },
-            |r| matches!(r, HeadBackendReading::Plc { .. } | HeadBackendReading::Unreadable { .. }),
+            |r| {
+                matches!(
+                    r,
+                    HeadBackendReading::Plc { .. }
+                        | HeadBackendReading::Unreadable { .. }
+                        | HeadBackendReading::NoAnswer { .. }
+                )
+            },
         );
         (report, log.into_inner())
     }
@@ -434,6 +501,8 @@ mod tests {
         assert!(r.every_step_sent());
         assert!(r.refused.is_empty() && r.failed.is_empty());
         assert_eq!(r.sent, ["101n", "102n", "106r", "106r"]);
+        // Regression review, rank 36: what the head leg talks to is the vendor board.
+        assert_eq!(r.legs.head_kind(), HeadKind::VendorBoard);
     }
 
     #[test]
@@ -441,6 +510,7 @@ mod tests {
         let (r, log) = run(HeadBackendReading::VendorUdp { file: PathBuf::from("hb.json") }, &[]);
         assert_eq!(log, all_four());
         assert_eq!(r.text, OLD_OK);
+        assert_eq!(r.legs.head_kind(), HeadKind::VendorBoard);
     }
 
     #[test]
@@ -506,6 +576,8 @@ mod tests {
         assert_eq!(r.legs.leg(StopLegId::MotionController).outcome(), LegOutcome::NotSent);
         assert_eq!(r.legs.acknowledged(), 0);
         assert_eq!(r.legs.sent(), 1);
+        // Regression review, rank 36: only a positive PLC reading makes the head leg a PLC's.
+        assert_eq!(r.legs.head_kind(), HeadKind::Plc);
     }
 
     #[test]
@@ -528,6 +600,7 @@ mod tests {
         assert!(r.text.contains("not valid JSON (test)"), "{}", r.text);
         assert!(r.text.contains("sent as under vendor-udp"), "{}", r.text);
         assert_eq!(r.legs.leg(StopLegId::Head).outcome(), LegOutcome::SentNotConfirmed);
+        assert_eq!(r.legs.head_kind(), HeadKind::VendorBoard);
     }
 
     #[test]
@@ -605,7 +678,7 @@ mod tests {
     fn the_flipped_rule_changes_nothing_for_the_readings_that_were_never_refused() {
         // The same private runner with the same rule that is in force gives the public
         // runner's answers, so the flipped tests above exercise real code paths.
-        for backend in [HeadBackendReading::NoFile, plc("plc-sim"), unreadable()] {
+        for backend in [HeadBackendReading::NoFile, plc("plc-sim"), unreadable(), no_answer()] {
             let public = run(backend.clone(), &[]);
             let private = {
                 let log: RefCell<Vec<(ControllerId, String)>> = RefCell::new(Vec::new());
@@ -840,5 +913,182 @@ mod tests {
     #[test]
     fn json_strings_are_escaped() {
         assert_eq!(json_string("a\"b\\c\nd\te\u{1}"), r#""a\"b\\c\nd\te\u0001""#);
+    }
+
+    // ---- regression review fixes (rust group): ranks 9, 10 and 36 ----
+
+    #[test]
+    fn the_head_leg_kind_follows_the_reading_whatever_the_sends_and_the_rule() {
+        // Rank 36: the kind `build_legs` gives the head leg decides whether an
+        // acknowledgement of the head leg is believed. Only a positive PLC reading is the
+        // PLC's. A refactor that mapped `Plc` to the vendor board, or the other readings to
+        // the PLC, changed no output before this test.
+        let readings: [(&str, HeadBackendReading, HeadKind); 8] = [
+            ("no file", HeadBackendReading::NoFile, HeadKind::VendorBoard),
+            (
+                "vendor-udp",
+                HeadBackendReading::VendorUdp { file: PathBuf::from("hb.json") },
+                HeadKind::VendorBoard,
+            ),
+            ("plc-sim", plc("plc-sim"), HeadKind::Plc),
+            ("plc-bench", plc("plc-bench"), HeadKind::Plc),
+            ("plc-t13", plc("plc-t13"), HeadKind::Plc),
+            ("plc-machine", plc("plc-machine"), HeadKind::Plc),
+            ("unreadable", unreadable(), HeadKind::VendorBoard),
+            ("no answer", no_answer(), HeadKind::VendorBoard),
+        ];
+        let fails: [&[&str]; 3] = [&[], &["106r"], &["101n", "102n", "106r"]];
+        for (what, reading, want) in readings {
+            for fail in fails {
+                let (r, _) = run(reading.clone(), fail);
+                assert_eq!(r.legs.head_kind(), want, "{what}, failing {fail:?}");
+                let (r, _) = run_flipped(reading.clone(), fail);
+                assert_eq!(r.legs.head_kind(), want, "{what}, failing {fail:?}, flipped rule");
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_that_did_not_come_back_sends_every_frame_and_does_not_say_a_file_is_present() {
+        // Rank 9: a stalled path used to print "<file> is present but this console cannot
+        // tell what it says", naming the bare default, on a machine with no such file.
+        let (r, log) = run(no_answer(), &[]);
+        assert_eq!(log, all_four(), "a stop is not dropped on a read that did not come back");
+        assert!(r.refused.is_empty() && r.failed.is_empty());
+        assert!(r.every_step_sent());
+        assert_eq!(
+            r.text,
+            format!(
+                "{OLD_OK} NOTE: the head backend file could not be read in time (reading it \
+                 did not finish within 250 ms; the places looked in: \
+                 /start/head-backend.json, /root/head-backend.json), so the head half was \
+                 sent as under vendor-udp."
+            )
+        );
+        for must_not in ["present", "cannot tell what it says"] {
+            assert!(!r.text.contains(must_not), "{must_not:?} in {:?}", r.text);
+        }
+        assert_eq!(r.legs.leg(StopLegId::Head).outcome(), LegOutcome::SentNotConfirmed);
+        assert_eq!(r.legs.sent(), 2);
+    }
+
+    #[test]
+    fn a_read_that_did_not_come_back_and_a_failed_head_send_do_not_say_it_was_sent() {
+        let (r, log) = run(no_answer(), &["106r"]);
+        assert_eq!(log, all_four(), "every step is attempted");
+        assert!(r.text.starts_with("STOP PARTIAL"), "{}", r.text);
+        assert!(r.text.contains("could not be read in time"), "{}", r.text);
+        assert!(r.text.contains("attempted as under vendor-udp"), "{}", r.text);
+        assert!(r.text.contains("1 of 1 head frames did not leave this PC"), "{}", r.text);
+        assert!(!r.text.contains("was sent as under vendor-udp"), "{}", r.text);
+        assert!(!r.text.contains("present"), "{}", r.text);
+        assert_eq!(r.legs.leg(StopLegId::Head).outcome(), LegOutcome::NotSent);
+    }
+
+    #[test]
+    fn a_read_with_no_places_says_so() {
+        let none = HeadBackendReading::NoAnswer {
+            places: Vec::new(),
+            why: "the thread that reads it could not be started (test)".to_owned(),
+        };
+        let (r, log) = run(none, &[]);
+        assert_eq!(log, all_four());
+        assert!(r.text.contains("no place to look in was known"), "{}", r.text);
+        assert!(r.text.contains("could not be started (test)"), "{}", r.text);
+    }
+
+    #[test]
+    fn if_the_direction_were_flipped_a_read_that_did_not_come_back_refuses_and_says_so() {
+        // The same path as the Unreadable one above, for the other "cannot tell". No public
+        // call reaches it; the English is for the owner's review with the direction.
+        let (r, log) = run_flipped(no_answer(), &[]);
+        assert_eq!(
+            log,
+            vec![
+                (ControllerId::Gantry, "101n".to_owned()),
+                (ControllerId::Gantry, "102n".to_owned()),
+                (ControllerId::Gantry, "106r".to_owned()),
+            ],
+            "no head frame leaves"
+        );
+        assert_eq!(r.refused, ["106r"]);
+        for must in [
+            "THE HEAD WAS NOT STOPPED",
+            "the head backend file could not be read in time",
+            "/start/head-backend.json, /root/head-backend.json",
+            "USE THE E-STOP",
+            "single-channel",
+            "no external device monitoring",
+            "no guard interlock",
+            "needs a person",
+            "0 of 3 acknowledged, 1 of 3 sent",
+        ] {
+            assert!(r.text.contains(must), "missing {must:?} in {:?}", r.text);
+        }
+        for must_not in ["STOP sent", "BOTH boards", "was sent as under vendor-udp", "present"] {
+            assert!(!r.text.contains(must_not), "{must_not:?} in {:?}", r.text);
+        }
+        let head = r.legs.leg(StopLegId::Head);
+        assert_eq!(head.outcome(), LegOutcome::NotSent);
+        assert!(head.why().contains("could not be read in time"), "{}", head.why());
+        assert!(head.why().contains("nothing was sent to the head"), "{}", head.why());
+        assert!(!head.why().contains("present"), "{}", head.why());
+    }
+
+    #[test]
+    fn a_stalled_path_with_no_file_anywhere_is_reported_as_such_end_to_end() {
+        // The report's scenario with the real bounded reader: a default vendor-udp machine,
+        // no head-backend.json, a path that does not answer. The four frames go out, and
+        // the line names the places and does not claim that a file is there.
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let places = vec![PathBuf::from("/slow/head-backend.json")];
+        let pending = crate::head_backend::PendingHeadBackendRead::start(
+            places,
+            std::time::Duration::from_millis(40),
+            move || {
+                let _ = hold.recv();
+                HeadBackendReading::NoFile
+            },
+        );
+        let log: RefCell<Vec<(ControllerId, String)>> = RefCell::new(Vec::new());
+        let r = run_soft_stop(
+            &encode_soft_stop_all(),
+            || pending.wait(),
+            |c, bytes| {
+                log.borrow_mut().push((c, String::from_utf8(bytes.to_vec()).unwrap()));
+                Ok::<(), String>(())
+            },
+        );
+        drop(release);
+        assert_eq!(log.into_inner(), all_four());
+        assert!(r.text.starts_with(OLD_OK), "{}", r.text);
+        assert!(r.text.contains("/slow/head-backend.json"), "{}", r.text);
+        assert!(r.text.contains("could not be read in time"), "{}", r.text);
+        assert!(!r.text.contains("present"), "{}", r.text);
+        assert_eq!(r.legs.head_kind(), HeadKind::VendorBoard);
+    }
+
+    #[test]
+    fn a_plc_file_with_two_byte_order_marks_still_sends_the_head_frame() {
+        // Rank 10, end to end: the server refuses a file with two marks, so it drives no
+        // head frame; the console must not drop the vendor head frame on the strength of
+        // the name inside it.
+        let dir = std::env::temp_dir()
+            .join(format!("smt-link-soft-stop-{}-twomarks", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("head-backend.json");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(br#"{"schema":1,"head":{"backend":"plc-sim"},"plc":{},"link":{}}"#);
+        std::fs::write(&file, &bytes).unwrap();
+        let reading = crate::head_backend::read_head_backend(std::slice::from_ref(&file));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(reading, HeadBackendReading::Unreadable { .. }), "{reading:?}");
+        let (r, log) = run(reading, &[]);
+        assert_eq!(log, all_four(), "the head frame goes");
+        assert!(r.refused.is_empty());
+        assert!(r.text.starts_with(OLD_OK), "{}", r.text);
+        assert!(r.text.contains("cannot tell what it says"), "{}", r.text);
+        assert_eq!(r.legs.head_kind(), HeadKind::VendorBoard);
     }
 }

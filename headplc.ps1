@@ -3504,7 +3504,13 @@ function Set-HeadPlcLinkLine($hl, [string]$line, [double]$nowMs) {
             $hl.malformed = [long]$hl.malformed + 1
             return 'malformed'
         }
+        # Re-review of fix chain 2 (item 1, new-gates-01; docs/SAFETY-RESIDUALS.md, 2026-11-06, "re-review of fix chain 2: fixes, headplc"): the BOOT_COUNT of the status before this one, read
+        # before it is replaced. When this status carries another BOOT_COUNT the PLC has booted in between, and an ACKED ticket of the earlier boot is marked (Set-HeadPlcBootEnded).
+        # The first status of a link has none before it and marks nothing.
+        $prevBoot = [long]-1
+        if (($null -ne $hl.st) -and ($null -ne $hl.st.fields)) { $prevBoot = Get-HeadPlcNumField $hl.st.fields 'boot' }
         $hl.st = @{ fields = $f; ageMs = [double]$age; recvMs = $nowMs }
+        if (($prevBoot -ge 0) -and ($prevBoot -ne [long]$boot)) { [void](Set-HeadPlcBootEnded $hl.tickets ([long]$boot)) }
         # Step S11d (section 3.4): the time this server first saw the STOP_EPOCH change, for the assisted raise's abort hold. The first status only sets the
         # baseline, as the sidecar's observe_stop_epoch does, so a hold is counted only from an advance this server saw. The hold is judged on this clock,
         # which reads later than the sidecar's, so it can only be longer. A record of a host reading, not a measurement of a lift.
@@ -3533,7 +3539,13 @@ function Set-HeadPlcLinkLine($hl, [string]$line, [double]$nowMs) {
         if ($st -ceq 'ACKED') {
             $seq = Get-HeadPlcNumField $f 'seq'
             if ($seq -lt 0) { $hl.malformed = [long]$hl.malformed + 1; return 'malformed' }
-            if (Set-HeadPlcTicketState $t 'ACKED' '') { $t.seq = $seq }
+            if (Set-HeadPlcTicketState $t 'ACKED' '') {
+                $t.seq = $seq
+                # Re-review of fix chain 2 (item 1, new-gates-01): the BOOT_COUNT of the newest status this link holds when the PLC's acceptance is read, -1 when it holds none. A later status
+                # with another BOOT_COUNT ends the ticket's hold (Set-HeadPlcBootEnded, Test-HeadPlcTicketInFlight). A ticket with -1 is never ended by a boot (fail closed).
+                $t.ackBoot = [long]-1
+                if (($null -ne $hl.st) -and ($null -ne $hl.st.fields)) { $t.ackBoot = Get-HeadPlcNumField $hl.st.fields 'boot' }
+            }
             # Step S11b (docs/SAFETY-RESIDUALS.md, step S11b): a session command (kind cmd: ARM, CLEAR_FAULT, SET_COUNT) has no DONE rule of
             # section 2.4. The sidecar's ACKED is the whole of what it says (the PLC consumed the SEQ and accepted it), so the ticket moves to DONE
             # here and queues its one row. The ticket does not say that the machine armed, that the latch cleared or that a count became valid:
@@ -4162,8 +4174,12 @@ $script:HeadPlcArmStepMs = 20            # the wait loop's sleep
 
 # The result of the sequence or of one of its parts: ok, the refusal's code and text, and whether a stop ended it.
 # Regression review fix (new-gates-02, English half): armSent says that the ARM request was written before the sequence failed, so the PLC may be ARMED whatever the
-# refusal says. It is $false here and is set only by Complete-HeadPlcArmFailure, the one function every exit after ARM was submitted passes through; the routes read it to choose
-# their wording (the pre-ARM wrapper says nothing was armed, and that was true only before ARM was written).
+# refusal says. It is $false here and is set only by Complete-HeadPlcArmFailure, which the exits after ARM was submitted pass through, EXCEPT the two that end by a served stop: the wait on
+# the ARM ticket (Get-HeadPlcArmTicketRefusal returns New-HeadPlcArmStopped for how = stopped, and Invoke-HeadPlcArm returns it as it is) and the wait for ARMED (Wait-HeadPlcArm answers
+# stopped, and the sequence returns New-HeadPlcArmStopped). A result that records a served stop is returned by Complete-HeadPlcArmFailure unchanged, so those two keep armSent $false and the
+# "nothing armed" wrapper although ARM was written (re-review of fix chain 2, item 18, headplc-inflight-01; recorded as open item 2 of the second chain's addendum; awaiting the owner:
+# should the two served-stop exits after ARM was written say ARM was sent?). The routes read armSent to choose their wording (the pre-ARM wrapper says nothing was armed, and that was true
+# only before ARM was written).
 function New-HeadPlcArmResult([bool]$ok, [string]$code, [string]$why, [bool]$stopped = $false) {
     return @{ ok = $ok; code = $code; why = $why; stopped = $stopped; armSent = $false }
 }
@@ -4724,6 +4740,8 @@ function Invoke-HeadPlcArm($call = $null) {
         $mw = Wait-HeadPlcArmTicket ([long]$rsub8.ticket) $gen
         $mr = Get-HeadPlcArmTicketRefusal 'ARM' $mw
         if ($null -ne $mr) {
+            # Item 18 (headplc-inflight-01): a stop served while this wait ran gives New-HeadPlcArmStopped (how = stopped), which is returned below as it is: armSent stays $false and the route
+            # says "nothing armed", although ARM was written. Not changed here; the question is the owner's (see New-HeadPlcArmResult).
             # Combined review fix (r1 item 4): an ARM that was never answered, was lost, or whose link went down may have been written and may have taken effect, so the
             # stop is fired. A ticket the PLC or the sidecar REFUSED, EXPIRED or DROPPED was not executed: nothing is armed and the refusal stands as it was.
             if (([string]$mw.how -ceq 'timeout') -or ([string]$mw.how -ceq 'link') -or ([string]$mw.state -ceq 'LOST')) { return (Complete-HeadPlcArmFailure $mr 'arm_unconfirmed') }
@@ -4735,6 +4753,7 @@ function Invoke-HeadPlcArm($call = $null) {
             if ($null -eq $fr) { return $false }
             return (([string]$fr['state'] -ceq 'ARMED') -and ((Get-HeadPlcNumField $fr 'ack_seq') -eq $asq))
         } $script:HeadPlcArmStatusMs $gen
+        # Item 18 (headplc-inflight-01): this served-stop exit is after ARM was written too, and it too keeps armSent $false and the "nothing armed" wrapper (see New-HeadPlcArmResult).
         if ($w8 -ceq 'stopped') { return (New-HeadPlcArmStopped 'waiting for ARMED') }
         if ($w8 -ceq 'link') { return (Complete-HeadPlcArmFailure (New-HeadPlcArmResult $false 'head_plc_link_down' 'the head PLC link was lost while waiting for ARMED') 'arm_unconfirmed') }
         if ($w8 -ceq 'timeout') {
@@ -5137,17 +5156,13 @@ function Sync-HeadPlcSuspectLine($hl, [double]$nowMs, [bool]$beforeTok = $false)
     return $out
 }
 
-# The Z axes with a move in flight, for the abort edge: a Z move ticket that is WRITING, or ACKED and still running (the axis is BUSY, or DONE_SEQ has not reached the
-# ticket's SEQ; with no status it is running). A QUEUED move has not reached the PLC and is dropped by a stop, so it does not count. Pure.
+# The Z axes with a move in flight, for the abort edge: a Z move ticket that is WRITING, or ACKED and still running. Whether it is running is Test-HeadPlcTicketInFlight's answer, the one rule
+# of the Reset, the Z sync, the beliefs and the pending Z base (the axis is BUSY, or DONE_SEQ has not reached the ticket's SEQ, or there is no status; an ACKED ticket of an earlier PLC boot is
+# not running). Re-review of fix chain 2 (item 1, new-gates-01): this function used to carry its own copy of that rule, and the copy could not know about a boot. A SUBMITTED or QUEUED move has
+# not reached the PLC and is dropped by a stop, so it does not count here (the predicate counts it, the abort edge must not). Pure.
 function Get-HeadPlcZInFlightAxes($tickets, $fields) {
     $out = @()
     if ($null -eq $tickets) { return $out }
-    $busy = [long]-1
-    $doneSeq = [long]-1
-    if ($null -ne $fields) {
-        $busy = Get-HeadPlcNumField $fields 'busy'
-        $doneSeq = Get-HeadPlcNumField $fields 'done_seq'
-    }
     foreach ($key in @($tickets.Keys)) {
         $t = $tickets[$key]
         if ([string]$t.kind -cne 'move') { continue }
@@ -5156,14 +5171,8 @@ function Get-HeadPlcZInFlightAxes($tickets, $fields) {
         foreach ($a in @($t.axes)) {
             $ai = [int]$a
             if (($ai -lt 0) -or ($ai -gt 7)) { continue }
-            $live = $true
-            if ($st -ceq 'ACKED') {
-                $live = $false
-                if (($busy -lt 0) -or ($doneSeq -lt 0) -or ([long]$t.seq -lt 0)) { $live = $true }
-                elseif ((($busy -shr $ai) -band 1) -eq 1) { $live = $true }
-                elseif (-not (Test-HeadPlcSeqReached ([long]$t.seq) $doneSeq)) { $live = $true }
-            }
-            if ($live -and ($out -notcontains $ai)) { $out += $ai }
+            if (-not (Test-HeadPlcTicketInFlight $t $fields $ai)) { continue }
+            if ($out -notcontains $ai) { $out += $ai }
         }
     }
     return $out
@@ -5341,11 +5350,16 @@ function Get-HeadPlcNozzleListText($list) {
 # its SEQ; DONE_SEQ also advances after an abort (section 2.4), so a move that an abort ended is not in flight although its ticket stays ACKED for good (no DONE: the DONE rule needs ABORTED
 # clear). Without a status ($fields $null), or with a status that has no BUSY or DONE_SEQ, or a ticket with no SEQ, an ACKED ticket is in flight (fail closed). A ticket of any other state is
 # not in flight. The kind and the axes of the ticket are the caller's to check. Pure.
+# Re-review of fix chain 2 (item 1, new-gates-01; docs/SAFETY-RESIDUALS.md, 2026-11-06, "re-review of fix chain 2: fixes, headplc"): "DONE_SEQ also advances after an abort" holds inside one PLC boot and
+# not across one (the first scan zeroes DONE_SEQ and the pulse outputs, head-plc/INTERFACE.md section 5.3), so an ACKED ticket that Set-HeadPlcBootEnded has marked (a status with another
+# BOOT_COUNT than the one it was ACKED under has arrived since) is not in flight, whatever BUSY and DONE_SEQ say: a move accepted by an earlier boot is not producing pulses in a later one. The mark
+# is set only for a ticket with a recorded boot, so a ticket with none keeps the rule above (fail closed). This releases a hold and nothing else: it makes no count valid and no nozzle homed.
 function Test-HeadPlcTicketInFlight($t, $fields, [int]$axis) {
     if ($null -eq $t) { return $false }
     $st = [string]$t.state
     if (@('SUBMITTED', 'QUEUED', 'WRITING') -ccontains $st) { return $true }
     if ($st -cne 'ACKED') { return $false }
+    if ([bool]$t.bootEnded) { return $false }
     $busy = [long]-1
     $doneSeq = [long]-1
     if ($null -ne $fields) {
@@ -5356,6 +5370,27 @@ function Test-HeadPlcTicketInFlight($t, $fields, [int]$axis) {
     if ((($busy -shr $axis) -band 1) -eq 1) { return $true }
     if (-not (Test-HeadPlcSeqReached ([long]$t.seq) $doneSeq)) { return $true }
     return $false
+}
+
+# Marks the ACKED tickets of an earlier PLC boot (re-review of fix chain 2, item 1, new-gates-01). $boot is the BOOT_COUNT of the status that has just arrived and that differs from the one before
+# it; Set-HeadPlcLinkLine calls this and nothing else does. An ACKED ticket whose recorded boot (ackBoot, stamped when the ACKED line was read) is 0 or more and is not $boot gets bootEnded, which
+# Test-HeadPlcTicketInFlight reads. The mark is never cleared. A ticket with no recorded boot (the field absent, or -1), a ticket in any other state, and a call with no table or no boot (-1) are left
+# as they are. It changes no state, ends no ticket and queues no row: the ticket stays ACKED, as an aborted one does. Returns the number of tickets marked.
+function Set-HeadPlcBootEnded($tickets, [long]$boot) {
+    $n = 0
+    if (($null -eq $tickets) -or ($boot -lt 0)) { return 0 }
+    foreach ($key in @($tickets.Keys)) {
+        $t = $tickets[$key]
+        if ([string]$t.state -cne 'ACKED') { continue }
+        $was = [long]-1
+        if ($null -ne $t.ackBoot) { $was = [long]$t.ackBoot }
+        if ($was -lt 0) { continue }
+        if ($was -eq $boot) { continue }
+        if ([bool]$t.bootEnded) { continue }
+        $t.bootEnded = $true
+        $n = $n + 1
+    }
+    return $n
 }
 
 # Whether a move is still in flight on an axis, for the Reset (section 4.2): any move ticket on the axis for which Test-HeadPlcTicketInFlight holds. This is not Test-HeadPlcAxisPending

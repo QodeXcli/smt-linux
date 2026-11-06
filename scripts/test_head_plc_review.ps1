@@ -32,6 +32,10 @@
 #       was sent) is tested in test_head_plc_arm.ps1 (E, C4, C6) and test_head_plc_reset.ps1, and what the page shows for its code in test_head_plc_ui_strings.mjs.
 #       Run against the code before the fixes (the tree of commit 460b97e, each rank's block of (9) alone, with the helpers it needs, so that a missing function ends that block only), as
 #       observed: rank 1 14 checks fail, rank 4 1, rank 5 4, rank 6 5, rank 7 8, rank 13 2, rank 21 8, rank 22 14. The mutants of (9) cannot run there (their source text is absent).
+#  (10) re-review of fix chain 2, group "headplc" (docs/SAFETY-RESIDUALS.md, 2026-11-06, "re-review of fix chain 2: fixes, headplc"), item 1 (new-gates-01): an ACKED move of an earlier PLC boot is not in
+#       flight (the boot is recorded when the move is ACKED and marked when a status with another BOOT_COUNT arrives), with the real Set-HeadPlcLinkLine: the report's run (SEQ 500, abort, power cycle,
+#       tick, SET_COUNT 0 with DONE_SEQ 2) and its control, the same run without the tick, a ticket with no recorded boot, a move of the current boot, the lost= path, the next Z move, and a grid
+#       that fails if Get-HeadPlcZInFlightAxes and Test-HeadPlcTicketInFlight ever disagree; its mutants follow its checks. Item 18 is a comment and has no test.
 #   (7b) group "tests", report item r1-70 (docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: tests"): two fail-closed address guards. The stop leg's reader
 #       refuses a plc-sim host that is not 127.0.0.1 (and a bad port) and the stop leg then does not start; Test-HeadHostIsMachine reads "no prefix list" and "a host with
 #       no /24" as a machine address, so plc-bench and plc-t13 resolve refused with no list; three mutants (the guard flipped, each null branch flipped).
@@ -1394,6 +1398,242 @@ Test-MutantW 'strict-text-accepts-a-raw-control-character' 'Test-HeadStrictObjec
 Test-MutantW 'strict-text-accepts-a-raw-control-character-after-a-backslash' 'Test-HeadStrictObjectText' "                if ((`$i + 1 -lt `$n) -and ([int]`$text[`$i + 1] -lt 32)) { return 'a string holds a raw control character (JSON requires it escaped)' }" '                $null = 0' @(
     @{ name = 'a-raw-tab-after-a-backslash-is-refused'; run = { (Test-HeadStrictObjectText ('{"host": "a\' + [string][char]9 + 'b"}')) -cne '' } }
 )
+
+
+# ============ (10) re-review of fix chain 2, group headplc (docs/SAFETY-RESIDUALS.md, 2026-11-06, "re-review of fix chain 2: fixes, headplc") ============
+'(10) item 1 (new-gates-01): an ACKED move of an earlier PLC boot is not in flight; Get-HeadPlcZInFlightAxes is the shared predicate; the lost= path and the current boot are unchanged'
+
+# The world is built with the REAL Set-HeadPlcLinkLine from lines of the shape the sidecar writes (no sidecar, no socket): a nozzle-1 Z move is ACKED with a SEQ, a stop aborts it (BUSY clear,
+# DONE_SEQ at its SEQ, same boot), the PLC is power cycled (BOOT_COUNT 1 to 2, DONE_SEQ 0, COUNT_VALID clear), the operator ticks the nozzle and SET_COUNT 0 is accepted (cv 1, count 0,
+# DONE_SEQ 2). With $suspect true the suspect pass of the tick (Update-HeadPlcSuspect) runs after every line, as Step-HeadPlcLink runs it.
+function New-R3St([long]$boot, [long]$doneSeq, [long]$ackSeq, [int]$busy, [int]$cv, [long]$epoch, [string]$z = '0:0:0:0:0:0:0:0') {
+    return ('ST age_ms=0 epoch=' + $epoch + ' boot=' + $boot + ' fault=0 fcode=0 state=ARMED cause=NONE link=up contract=ok ack_seq=' + $ackSeq + ' hb_age=0 wdog=0 busy=' + $busy + ' valve_cmd=0 valve_state=0 valve_policy=0 done_seq=' + $doneSeq + ' done=0 aborted=1 cv=' + $cv + ' z=' + $z + ' r=0:0:0:0:0:0:0:0 suspect=0 awdog=500 afm=0')
+}
+function Send-R3($hl, [string]$line, [bool]$suspect) {
+    $script:r3Now = [double]$script:r3Now + 100.0
+    [void](Set-HeadPlcLinkLine $hl $line $script:r3Now)
+    if ($suspect) { $null = Update-HeadPlcSuspect $hl $script:r3Now }
+}
+function Add-R3Move($hl, [long]$id, [long]$seq, [bool]$suspect = $false) {
+    $t = New-HeadPlcTicket $id 'WRITING' '' 'MOVE_ABS'
+    $t.kind = 'move'; $t.axes = @(0); $t.targets = @([long]-4000); $t.hostTarget = [long]4000; $t.spans = @()
+    $hl.tickets[[string]$id] = $t
+    Send-R3 $hl ('RES id=' + $id + ' st=ACKED seq=' + $seq) $suspect
+    return $t
+}
+function New-R3World([long]$seq, [string]$stage, [bool]$suspect = $false) {
+    Reset-HeadPlcSuspectState
+    $script:r3Now = 1000.0
+    $hl = New-HeadLinkState
+    Send-R3 $hl (New-R3St 1 ($seq - 1) ($seq - 1) 0 1 1) $suspect
+    $null = Add-R3Move $hl 7 $seq $suspect
+    Send-R3 $hl (New-R3St 1 $seq $seq 0 1 2 '-1500:0:0:0:0:0:0:0') $suspect
+    if ($stage -ceq 'abort') { return $hl }
+    Send-R3 $hl (New-R3St 2 0 0 0 0 1) $suspect
+    if ($stage -ceq 'reboot') { return $hl }
+    Send-R3 $hl (New-R3St 2 2 2 0 1 1) $suspect
+    return $hl
+}
+function Get-R3State($hl) { return (Get-HeadPlcInitState $hl.st.fields $hl.tickets 8 $true) }
+function Test-R3Pending($hl) { return [bool](Test-HeadPlcInitPending $hl.tickets $hl.st.fields 0) }
+
+# (a) the report's run, with the REAL functions: SEQ 500 (the move) against DONE_SEQ 2 (the new boot's count). The control, SEQ 1, is the same run with a SEQ the new count has reached.
+$r3a0 = New-R3World 500 'abort'
+Check ((-not (Test-R3Pending $r3a0)) -and ([string]$r3a0.tickets['7'].state -ceq 'ACKED')) '(10) item 1 guard: after the abort, in the same boot, the aborted ticket stays ACKED and is not in flight (the second chain''s rank 1)'
+Check (([long]$r3a0.tickets['7'].ackBoot -eq 1) -and (-not [bool]$r3a0.tickets['7'].bootEnded)) '(10) item 1: the ticket carries the BOOT_COUNT it was ACKED under (1) and is not marked while the boot is the same'
+$r3a1 = New-R3World 500 'reboot'
+Check ((-not (Test-R3Pending $r3a1)) -and [bool]$r3a1.tickets['7'].bootEnded -and ([string]$r3a1.tickets['7'].state -ceq 'ACKED')) '(10) item 1: after the PLC is power cycled (BOOT_COUNT 1 to 2) the ACKED ticket of boot 1 is not in flight, and stays ACKED (no state moves, no row is queued)'
+Check (@($r3a1.journal).Count -eq 0) '(10) item 1: ... the boot change queued no head.plc_ticket row (option (a) ends nothing, option (b) would have)'
+$r3a2 = New-R3World 500 'tick'
+$r3s2 = Get-R3State $r3a2
+Check ((-not (Test-R3Pending $r3a2)) -and (@($r3s2.homed) -contains 1) -and (-not [bool]$r3s2.rows[0].pending) -and (-not $r3s2.reasons.ContainsKey('1'))) '(10) item 1 (a): the report''s run (SEQ 500, abort, power cycle, tick, SET_COUNT 0 with DONE_SEQ 2): axis 0 is not pending and nozzle 1 is homed'
+$r3c2 = New-R3World 1 'tick'
+$r3sc = Get-R3State $r3c2
+Check ((-not (Test-R3Pending $r3c2)) -and (@($r3sc.homed) -contains 1)) '(10) item 1 guard: the control, the same run with SEQ 1, is homed on the old code and on the fix'
+# The release is not a belief: with the host's suspect pass running, the boot_count mark holds the nozzle un-homed until the Reset's declaration clears it (decision 15).
+$r3a3 = New-R3World 500 'tick' $true
+$r3s3 = Get-R3State $r3a3
+Check ((-not [bool]$r3s3.rows[0].pending) -and [bool]$r3s3.rows[0].suspect -and (-not [bool]$r3s3.rows[0].homed) -and (@($r3s3.undeclared) -contains 1) -and ([string]$r3s3.reasons['1'] -match 'suspect')) '(10) item 1: with the suspect pass running the nozzle is not homed after the boot change (the boot_count mark holds it; the reason is the mark, not a move in flight)'
+$null = Clear-HeadPlcSuspect @(0) 'reset_declaration'
+$r3s3b = Get-R3State $r3a3
+Check (@($r3s3b.homed) -contains 1) '(10) item 1: ... and once the Reset''s declaration has cleared the mark it is homed (the tick and the accepted SET_COUNT 0 are what make the belief)'
+Reset-HeadPlcSuspectState
+
+# (b) the same run without the tick: COUNT_VALID is clear, so nothing is believed
+$r3b = New-R3World 500 'reboot'
+$r3sb = Get-R3State $r3b
+Check ((-not [bool]$r3sb.rows[0].homed) -and (@($r3sb.unknown) -contains 1) -and (@($r3sb.undeclared) -contains 1) -and (@($r3sb.raise).Count -eq 0) -and ([string]$r3sb.reasons['1'] -match 'COUNT_VALID clear')) '(10) item 1 (b): without the tick the rebooted nozzle is not homed, is listed unknown and undeclared for its COUNT_VALID, and is not raised'
+Check (Test-HeadPlcNozzleBelievedDown 1 $r3b.st.fields $r3b.tickets 100.0 100 100 $true) '(10) item 1 (b): ... and is still believed down (an invalid count is down whatever is pending)'
+Check ($null -eq (Get-HeadPlcBelievedZCount $r3b.tickets 1 $false 0 $r3b.st.fields)) '(10) item 1 (b): ... its believed count is unknown (null)'
+$r3bp = Get-HeadPlcAutoRaisePlan $r3sb 1000 20000 2000
+Check ($null -eq $r3bp.op) '(10) item 1 (b): ... and the auto-raise plan has no op for it'
+
+# (c) no recorded boot: fail closed
+$r3c = New-HeadLinkState
+$script:r3Now = 1000.0
+$null = Add-R3Move $r3c 7 500
+Check (([long]$r3c.tickets['7'].ackBoot -eq -1) -or ($null -eq $r3c.tickets['7'].ackBoot)) '(10) item 1 (c): a ticket ACKED while the link holds no status records no boot'
+Send-R3 $r3c (New-R3St 1 0 0 0 1 1) $false
+Send-R3 $r3c (New-R3St 2 2 2 0 1 1) $false
+Check ((Test-R3Pending $r3c) -and (-not [bool]$r3c.tickets['7'].bootEnded)) '(10) item 1 (c): ... and a boot change does not end it: it stays in flight (fail closed)'
+$r3c2h = New-HeadLinkState
+$r3c2h.tickets['7'] = @{ id = [long]7; kind = 'move'; op = 'MOVE_ABS'; state = 'ACKED'; axes = @(0); targets = @([long]-4000); hostTarget = [long]4000; seq = [long]500; journaled = $false }
+$script:r3Now = 1000.0
+Send-R3 $r3c2h (New-R3St 1 0 0 0 1 1) $false
+Send-R3 $r3c2h (New-R3St 2 2 2 0 1 1) $false
+Check ((Test-R3Pending $r3c2h) -and (-not [bool]$r3c2h.tickets['7'].bootEnded)) '(10) item 1 (c): a ticket with no ackBoot field at all (made by hand, or of an older table) is not ended by a boot change either'
+$r3c3 = New-HeadLinkState
+$script:r3Now = 1000.0
+Send-R3 $r3c3 (New-R3St 1 499 499 0 1 1) $false
+$null = Add-R3Move $r3c3 7 500
+Send-R3 $r3c3 (New-R3St 1 499 500 0 1 1) $false
+Send-R3 $r3c3 (New-R3St 1 499 500 0 1 1) $false
+Check ((Test-R3Pending $r3c3) -and (-not [bool]$r3c3.tickets['7'].bootEnded)) '(10) item 1 (c): a status of the same boot, repeated, ends nothing; the first status of a link has no status before it and marks nothing'
+
+# (d) a move that is in flight in the CURRENT boot is still in flight
+$r3d = New-R3World 500 'reboot'
+$null = Add-R3Move $r3d 9 3
+Send-R3 $r3d (New-R3St 2 2 3 0 0 1) $false
+Check (Test-R3Pending $r3d) '(10) item 1 (d): an ACKED move of the current boot (SEQ 3) whose DONE_SEQ is 2 is in flight, with an older ticket of boot 1 beside it'
+Check ((-not [bool]$r3d.tickets['9'].bootEnded) -and ([long]$r3d.tickets['9'].ackBoot -eq 2) -and [bool]$r3d.tickets['7'].bootEnded) '(10) item 1 (d): ... only the ticket of boot 1 is marked; the ticket of boot 2 carries boot 2 and is not'
+Check ((@(Get-HeadPlcZInFlightAxes $r3d.tickets $r3d.st.fields) -join ',') -ceq '0') '(10) item 1 (d): ... and Get-HeadPlcZInFlightAxes lists axis 0 for it'
+Send-R3 $r3d (New-R3St 2 3 3 1 0 1) $false
+Check (Test-R3Pending $r3d) '(10) item 1 (d): with DONE_SEQ at its SEQ and the axis BUSY it is still in flight'
+Send-R3 $r3d (New-R3St 2 3 3 0 0 1) $false
+Check (-not (Test-R3Pending $r3d)) '(10) item 1 (d): with DONE_SEQ at its SEQ and the axis idle it is not (the rule of the same boot is unchanged)'
+Send-R3 $r3d (New-R3St 3 0 0 0 0 1) $false
+Check ((-not (Test-R3Pending $r3d)) -and [bool]$r3d.tickets['9'].bootEnded) '(10) item 1 (d): a second boot change (2 to 3) marks the ticket of boot 2 as well'
+$r3d2 = New-R3World 500 'reboot'
+$null = Add-R3Move $r3d2 9 3
+Send-R3 $r3d2 (New-R3St 2 1 3 0 0 1) $false
+Check ((Test-R3Pending $r3d2) -and ((@(Get-HeadPlcZInFlightAxes $r3d2.tickets $r3d2.st.fields) -join ',') -ceq '0') -and ((Get-HeadPlcPendingZHostTarget $r3d2.tickets 0 $r3d2.st.fields) -eq 4000)) '(10) item 1 (d): ... an ACKED move of the current boot is also the base of the next Z move while it is in flight (host 4000)'
+
+# (e) the lost= path of the restart plan is unchanged, with or without a boot change before it
+function Get-R3RestartTake($hl) {
+    [void](Set-HeadPlcLinkLine $hl 'RESTART boot=2 lost=500 lost_outcome=consumed ack=OK' 5000.0)
+    $rows = @(Set-HeadPlcRestartLoss $hl.restart $hl.tickets)
+    $t = $hl.tickets['7']
+    return @{ rows = $rows.Count; state = [string]$t.state; why = [string]$t.why; outcome = [string]$t.outcome; result = [string]$t.result; row = $(if ($rows.Count -gt 0) { [string]$rows[0].outcome } else { '' }) }
+}
+$r3e1 = New-R3World 500 'reboot'
+$r3e = Get-R3RestartTake $r3e1
+$r3e0 = New-HeadLinkState
+$script:r3Now = 1000.0
+Send-R3 $r3e0 (New-R3St 2 499 499 0 1 1) $false
+$null = Add-R3Move $r3e0 7 500
+Send-R3 $r3e0 (New-R3St 2 500 500 0 1 1) $false
+$r3ec = Get-R3RestartTake $r3e0
+Check (($r3e.rows -eq 1) -and ($r3e.state -ceq 'LOST') -and ($r3e.why -ceq 'sidecar_restart') -and ($r3e.outcome -ceq 'lost: consumed') -and ($r3e.result -ceq 'OK')) ('(10) item 1 (e): a RESTART with lost= after a boot change takes the ACKED ticket to LOST sidecar_restart, outcome "lost: consumed", result OK (' + $r3e.state + ' ' + $r3e.why + ' ' + $r3e.outcome + ' ' + $r3e.result + ')')
+Check (($r3ec.rows -eq $r3e.rows) -and ($r3ec.state -ceq $r3e.state) -and ($r3ec.why -ceq $r3e.why) -and ($r3ec.outcome -ceq $r3e.outcome) -and ($r3ec.result -ceq $r3e.result) -and ($r3ec.row -ceq $r3e.row)) '(10) item 1 (e): ... exactly what the same RESTART does when no boot change came before it (the control run)'
+$r3e2 = New-R3World 500 'reboot'
+[void](Set-HeadPlcLinkLine $r3e2 'RESTART boot=2' 5000.0)
+$r3e2rows = @(Set-HeadPlcRestartLoss $r3e2.restart $r3e2.tickets)
+Check (($r3e2rows.Count -eq 0) -and ([string]$r3e2.tickets['7'].state -ceq 'ACKED') -and [bool]$r3e2.tickets['7'].bootEnded) '(10) item 1 (e): a RESTART with no lost= (a reboot seen while running) still takes nothing: the ticket stays ACKED, and it is the boot mark, not a state change, that releases it'
+
+# (f) the next Z move after the reboot is built from the vendor record and the count the PLC reads, not from the stale ticket
+$r3f = New-R3World 500 'tick'
+$r3ff = $r3f.st.fields
+$r3fdn = New-HeadPlcZMoveOp 1 300 0 100 100 $r3ff $r3f.tickets 1000 20000 2.0 42
+$r3fup = New-HeadPlcZMoveOp 1 -300 0 100 100 $r3ff $r3f.tickets 1000 20000 2.0 42
+Check ($r3fdn.ok -and ([long]$r3fdn.targets[0] -eq -300) -and ([long]$r3fdn.hostTarget -eq 300)) ('(10) item 1 (f): a 3 mm Z down after the reboot is built from the top (target -300, host 300; code ' + [string]$r3fdn.code + ')')
+Check ((-not $r3fup.ok) -and ([string]$r3fup.code -ceq 'z_travel_limit')) ('(10) item 1 (f): ... and a 3 mm Z up from the top is refused above Z home, not built as a MOVE_ABS that descends (' + [string]$r3fup.code + ')')
+Check (($null -eq (Get-HeadPlcPendingZHostTarget $r3f.tickets 0 $r3ff)) -and ((Get-HeadPlcBelievedZCount $r3f.tickets 1 $true 0 $r3ff) -eq 0)) '(10) item 1 (f): ... the stale ticket gives no base and the believed count is the count the PLC reads (0)'
+Check ([bool](Get-HeadPlcZSyncPlan $r3f.tickets $r3ff 100 100)[0].set) '(10) item 1 (f): ... and the Z readback copies the PLC count into the vendor record'
+Check (@(Get-HeadPlcZInFlightAxes $r3f.tickets $r3ff).Count -eq 0) '(10) item 1 (f): ... and Get-HeadPlcZInFlightAxes lists no axis (it listed axis 0 on the old rule)'
+
+# (g) Get-HeadPlcZInFlightAxes and Test-HeadPlcTicketInFlight cannot disagree. The expected answer is built from the shared predicate over its own grid: a move ticket counts for ZInFlight when
+# it is WRITING or ACKED (a SUBMITTED or QUEUED move has not reached the PLC) and the predicate says in flight, on each of its axes 0 to 7.
+function Get-R3Grid {
+    $states = @('SUBMITTED', 'QUEUED', 'WRITING', 'ACKED', 'DONE', 'LOST')
+    $statuses = @($null, @{ busy = '0'; done_seq = '5' }, @{ busy = '0'; done_seq = '4' }, @{ busy = '1'; done_seq = '5' }, @{ busy = '4'; done_seq = '5' }, @{ busy = '0' }, @{ cv = '1' })
+    $axesSets = @(@(0), @(2, 9), @(0, 3), @(8))
+    $seen = 0
+    $inFlight = 0
+    $bad = @()
+    foreach ($gs in $states) {
+        foreach ($gq in @([long]-1, [long]5)) {
+            foreach ($gb in @($false, $true)) {
+                foreach ($ga in $axesSets) {
+                    foreach ($gf in $statuses) {
+                        $gt = @{ id = [long]1; kind = 'move'; op = 'MOVE_ABS'; state = $gs; axes = @($ga); seq = $gq }
+                        if ($gb) { $gt.bootEnded = $true }
+                        $want = @()
+                        if (($gs -ceq 'WRITING') -or ($gs -ceq 'ACKED')) {
+                            foreach ($ax in @($ga)) { if (($ax -ge 0) -and ($ax -le 7) -and (Test-HeadPlcTicketInFlight $gt $gf $ax)) { $want += $ax } }
+                        }
+                        $got = @(Get-HeadPlcZInFlightAxes @{ '1' = $gt } $gf)
+                        $seen = $seen + 1
+                        if ($want.Count -gt 0) { $inFlight = $inFlight + 1 }
+                        if (($want -join ',') -cne ($got -join ',')) {
+                            $gl = 'none'
+                            if ($null -ne $gf) { $gl = (@($gf.Keys | Sort-Object) -join '.') + '=' + (@($gf.Keys | Sort-Object | ForEach-Object { $gf[$_] }) -join '.') }
+                            $bad += ($gs + '/seq' + $gq + '/ended' + $gb + '/axes' + ($ga -join '.') + '/status ' + $gl + ' want [' + ($want -join ',') + '] got [' + ($got -join ',') + ']')
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return @{ seen = $seen; inFlight = $inFlight; bad = $bad; cases = ($states.Count * 2 * 2 * $axesSets.Count * $statuses.Count) }
+}
+$r3g = Get-R3Grid
+Check (($r3g.bad.Count -eq 0) -and ($r3g.seen -eq $r3g.cases) -and ($r3g.inFlight -gt 100)) ('(10) item 1 (g): Get-HeadPlcZInFlightAxes agrees with Test-HeadPlcTicketInFlight over the whole grid (' + $r3g.seen + ' cases, ' + $r3g.inFlight + ' with an axis in flight, ' + $r3g.bad.Count + ' disagree' + $(if ($r3g.bad.Count -gt 0) { ': ' + ($r3g.bad[0..([Math]::Min(2, $r3g.bad.Count - 1))] -join '; ') } else { '' }) + ')')
+Check ((@(Get-HeadPlcZInFlightAxes @{ '1' = @{ id = [long]1; kind = 'valve'; state = 'ACKED'; axes = @(0); seq = [long]5 } } $null).Count -eq 0) -and (@(Get-HeadPlcZInFlightAxes $null $null).Count -eq 0)) '(10) item 1 (g) guard: a valve ticket and a missing table count for nothing'
+
+# (h) the helper on its own (a pure function over a ticket table): which tickets it marks and which it leaves
+try {
+    $r3h = @{
+        '1' = @{ kind = 'move'; state = 'ACKED'; ackBoot = [long]1 }
+        '2' = @{ kind = 'move'; state = 'ACKED'; ackBoot = [long]2 }
+        '3' = @{ kind = 'move'; state = 'ACKED'; ackBoot = [long]-1 }
+        '4' = @{ kind = 'move'; state = 'ACKED' }
+        '5' = @{ kind = 'move'; state = 'DONE'; ackBoot = [long]1 }
+        '6' = @{ kind = 'move'; state = 'WRITING'; ackBoot = [long]1 }
+        '7' = @{ kind = 'valve'; state = 'ACKED'; ackBoot = [long]1 }
+    }
+    $r3hn = Set-HeadPlcBootEnded $r3h ([long]2)
+    $r3hMarked = @($r3h.Keys | Where-Object { [bool]$r3h[$_].bootEnded } | Sort-Object)
+    Check ((($r3hMarked -join ',') -ceq '1,7') -and ($r3hn -eq 2)) ('(10) item 1 (h): Set-HeadPlcBootEnded marks the ACKED tickets whose recorded boot (0 or more) differs from the new one, and no other (marked ' + ($r3hMarked -join ',') + '; returned ' + $r3hn + ')')
+    Check ((Set-HeadPlcBootEnded $null ([long]2)) -eq 0) '(10) item 1 (h): ... a missing table marks nothing'
+    Check ((Set-HeadPlcBootEnded @{ '1' = @{ kind = 'move'; state = 'ACKED'; ackBoot = [long]1 } } ([long]-1)) -eq 0) '(10) item 1 (h): ... and a boot of -1 (none read) marks nothing'
+} catch {
+    'FAIL  (10) item 1 (h) threw: ' + $_.Exception.Message
+    $fails = $fails + 1
+}
+
+# Mutants of item 1: each puts one part of the fix back, in a child scope. A probe builds its own world, so a mutated Set-HeadPlcLinkLine is the one it runs.
+Test-MutantW 'boot-change-ends-nothing' 'Set-HeadPlcLinkLine' '        if (($prevBoot -ge 0) -and ($prevBoot -ne [long]$boot)) { [void](Set-HeadPlcBootEnded $hl.tickets ([long]$boot)) }' '$null = 0' @(
+    @{ name = 'the-report-run-is-not-pending-after-the-boot-change'; run = { $w = New-R3World 500 'tick'; (-not (Test-R3Pending $w)) -and (@((Get-R3State $w).homed) -contains 1) } }
+)
+Test-MutantW 'ack-boot-not-recorded' 'Set-HeadPlcLinkLine' '                if (($null -ne $hl.st) -and ($null -ne $hl.st.fields)) { $t.ackBoot = Get-HeadPlcNumField $hl.st.fields ''boot'' }' '$null = 0' @(
+    @{ name = 'the-ticket-carries-its-boot'; run = { $w = New-R3World 500 'abort'; [long]$w.tickets['7'].ackBoot -eq 1 } },
+    @{ name = 'the-report-run-is-not-pending-after-the-boot-change'; run = { $w = New-R3World 500 'tick'; -not (Test-R3Pending $w) } }
+)
+Test-MutantW 'predicate-ignores-the-boot-mark' 'Test-HeadPlcTicketInFlight' '    if ([bool]$t.bootEnded) { return $false }' '    $null = 0' @(
+    @{ name = 'a-ticket-of-an-earlier-boot-is-not-in-flight'; run = { $w = New-R3World 500 'tick'; (-not (Test-R3Pending $w)) -and (@((Get-R3State $w).homed) -contains 1) } },
+    @{ name = 'the-next-z-down-is-built-from-the-top'; run = { $w = New-R3World 500 'tick'; $m = New-HeadPlcZMoveOp 1 300 0 100 100 $w.st.fields $w.tickets 1000 20000 2.0 42; $m.ok -and ([long]$m.targets[0] -eq -300) } }
+)
+Test-MutantW 'boot-end-marks-a-ticket-with-no-recorded-boot' 'Set-HeadPlcBootEnded' '        if ($was -lt 0) { continue }' '        $null = 0' @(
+    @{ name = 'a-ticket-acked-with-no-status-stays-in-flight'; run = { $c = New-HeadLinkState; $script:r3Now = 1000.0; $null = Add-R3Move $c 7 500; Send-R3 $c (New-R3St 1 0 0 0 1 1) $false; Send-R3 $c (New-R3St 2 2 2 0 1 1) $false; (Test-R3Pending $c) -and (-not [bool]$c.tickets['7'].bootEnded) } },
+    @{ name = 'a-hand-made-ticket-with-no-boot-stays-in-flight'; run = { $t = @{ '1' = @{ kind = 'move'; state = 'ACKED' } }; $n = Set-HeadPlcBootEnded $t ([long]2); ($n -eq 0) -and (-not [bool]$t['1'].bootEnded) } }
+)
+Test-MutantW 'boot-end-marks-a-ticket-of-the-current-boot' 'Set-HeadPlcBootEnded' '        if ($was -eq $boot) { continue }' '        $null = 0' @(
+    @{ name = 'a-ticket-of-the-boot-just-read-is-not-marked'; run = { $t = @{ '1' = @{ kind = 'move'; state = 'ACKED'; ackBoot = [long]2 } }; $n = Set-HeadPlcBootEnded $t ([long]2); ($n -eq 0) -and (-not [bool]$t['1'].bootEnded) } }
+)
+Test-MutantW 'boot-end-marks-a-ticket-that-is-not-acked' 'Set-HeadPlcBootEnded' '        if ([string]$t.state -cne ''ACKED'') { continue }' '$null = 0' @(
+    @{ name = 'only-an-acked-ticket-is-marked'; run = { $t = @{ '1' = @{ kind = 'move'; state = 'WRITING'; ackBoot = [long]1 } }; $n = Set-HeadPlcBootEnded $t ([long]2); ($n -eq 0) -and (-not [bool]$t['1'].bootEnded) } }
+)
+# The old copy of the rule, on one line, as Get-HeadPlcZInFlightAxes carried it before the fix.
+$r3ZinTo = @'
+            $bz = [long]-1; $dz = [long]-1; if ($null -ne $fields) { $bz = Get-HeadPlcNumField $fields 'busy'; $dz = Get-HeadPlcNumField $fields 'done_seq' }; if (($st -ceq 'ACKED') -and ($bz -ge 0) -and ($dz -ge 0) -and ([long]$t.seq -ge 0) -and ((($bz -shr $ai) -band 1) -eq 0) -and (Test-HeadPlcSeqReached ([long]$t.seq) $dz)) { continue }
+'@
+Test-MutantW 'z-in-flight-axes-has-its-own-copy' 'Get-HeadPlcZInFlightAxes' '            if (-not (Test-HeadPlcTicketInFlight $t $fields $ai)) { continue }' $r3ZinTo @(
+    @{ name = 'the-two-agree-over-a-boot-ended-ticket'; run = { $t = @{ '1' = @{ id = [long]1; kind = 'move'; state = 'ACKED'; axes = @(0); seq = [long]500; bootEnded = $true } }; (@(Get-HeadPlcZInFlightAxes $t @{ busy = '0'; done_seq = '2' }).Count -eq 0) -and (-not (Test-HeadPlcTicketInFlight $t['1'] @{ busy = '0'; done_seq = '2' } 0)) } },
+    @{ name = 'the-report-run-lists-no-axis-in-flight'; run = { $w = New-R3World 500 'tick'; @(Get-HeadPlcZInFlightAxes $w.tickets $w.st.fields).Count -eq 0 } },
+    @{ name = 'the-grid-has-no-disagreement'; run = { (Get-R3Grid).bad.Count -eq 0 } }
+)
+$script:r3Now = 0.0
+Reset-HeadPlcSuspectState
 
 
 # ============ (7) g1 items 3, 11, 12, 23, 24 and 27: the resolver ============

@@ -10774,6 +10774,23 @@ const PRD_WHY_FA = {
   server_error: 'سرور خطای داخلی داد.',
   other: 'اجرا متوقف شد (علت دسته‌بندی‌نشده).',
 };
+const PRD_WHY_PLC_FA = {
+  // Regression review fixes, group page (docs/SAFETY-RESIDUALS.md, 2026-11-06, rank 11): under a head PLC backend the stop cause head_rebooted is a restart of the PLC (its BOOT_COUNT changed),
+  // and the vendor sentence in REFUSAL_CODE_FA.head_rebooted, which is what the run card showed, says the head BOARD restarted, offers the vendor's head-reset button and has no E-Stop
+  // sentence. This one is made only of sentences the page already had, in this order: the restart refusal's first sentence (head_plc_restart_unacknowledged), "the run stopped" and
+  // "this is a software stop; the state of the head PLC is not known from this page, so check it before going on" (head_plc_fault), the restart refusal's second sentence (press Reset and
+  // confirm the restart in its window), and the E-Stop sentence of the vendor stop text, word for word, as on the five head-PLC causes above. The head leg of a software stop reaches no
+  // device today. The "Zها" join is the page's own spelling in the restart refusal. PENDING THE OWNER'S NATIVE REVIEW; scripts/test_page_review.mjs checks every word of it against the originals.
+  head_rebooted: 'PLC هد از نو راه‌اندازی شد (شمارندهٔ BOOT_COUNT عوض شده است): شمارش همهٔ Zها نامعلوم است و قطعه‌های روی نازل افتاده فرض می‌شوند. اجرا متوقف شد. این یک توقف نرم‌افزاری است؛ وضعیت PLC هد از این صفحه معلوم نیست، پس پیش از ادامه آن را بررسی کنید. ریست را بزنید و راه‌اندازی دوباره را در پنجرهٔ آن تأیید کنید. اگر چیزی هنوز حرکت می‌کند، E-Stop را بزنید.',
+};
+// True when the last status read names a head PLC backend (plc-sim or plc-bench: the two names the Reset dialog, prdResetDropsAll and cycle.ps1 test). Reads machineState only; no backend, no status
+// or any other backend name (vendor-udp, refused) is false, and the vendor texts show.
+function prdHeadBackendIsPlc() {
+  const s = (typeof machineState === 'object' && machineState) ? machineState : null;
+  const hb = s && s.head_backend;
+  const backend = (hb && typeof hb.backend === 'string') ? hb.backend : '';
+  return backend === 'plc-sim' || backend === 'plc-bench';
+}
 // The executor's own warnings (cycle.ps1: Get-RunExecWarningCodes), in words; the plan check's are RUN_FA's.
 const PRD_WARN_FA = {
   air_no_clearance: { what: 'در {pick} برداشتن و {place} گذاشتن، پس از کم کردن ارتفاع مکث ({hover_mm} میلی‌متر) جایی برای پایین آمدن نمانده؛ نازل آن‌جا پایین نمی‌آید و فقط به آن نقطه می‌رود.', fix: 'ارتفاع مکث (hover_mm) را در تنظیمات چرخه کمتر کنید، یا عمق برداشتن و گذاشتن را درست کنید.' },
@@ -10960,6 +10977,8 @@ function prdWhyFa(code, state, pausedFor) {
     return pausedFor === 'each' ? 'مکث بعد از قطعه، طبق گزینهٔ «بعد از هر قطعه مکث». برای قطعهٔ بعد «ادامه» را بزنید.'
       : pausedFor === 'operator' ? 'مکث به درخواست شما.' : '';
   }
+  // Rank 11 of the regression review (docs/SAFETY-RESIDUALS.md, 2026-11-06): under a head PLC backend the PLC's own sentence for the codes of PRD_WHY_PLC_FA, before the vendor ones below.
+  if (prdHeadBackendIsPlc() && Object.prototype.hasOwnProperty.call(PRD_WHY_PLC_FA, c)) return PRD_WHY_PLC_FA[c];
   if (Object.prototype.hasOwnProperty.call(PRD_WHY_FA, c)) return PRD_WHY_FA[c];
   if (Object.prototype.hasOwnProperty.call(REFUSAL_CODE_FA, c)) return REFUSAL_CODE_FA[c];
   return c ? `کد ناشناخته از سرور: ${c}. جملهٔ فارسی این صفحه آن را نمی‌شناسد؛ متن انگلیسی سرور را بخوانید.` : '';

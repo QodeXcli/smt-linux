@@ -18,6 +18,11 @@
 //   g1-38  journalIsStop is false for the kind stop.legs and true for the stop kinds.
 //   g1-13  prdResetDropsAll (the head PLC's configured valve policy is drop, from the status block, only under a PLC backend) and prdResetHeldConfirm's use of it: under drop the
 //          Reset's held-parts confirm does not read head_reset_keeps_held (the behaviour is run in scripts/test_run_page.mjs, which has no mutation harness; the mutants are here).
+//   rank 11 (regression review 2026-11-06, docs/SAFETY-RESIDUALS.md, "regression review fixes: page"): every PLC-derived run-stop code carries the E-Stop sentence on the run card, not only the
+//          keys of PRD_WHY_FA that start with head_plc_. The codes are read from the sources (cycle.ps1: Get-RunFaultForRefusalCode, Get-RunFaultForResetCause, Get-RunFaultCodes; headplc.ps1:
+//          Get-HeadPlcStepCause, Step-HeadPlcLink) and from PRD_WHY_FA; for each, under plc-sim and under plc-bench, prdWhyFa must give a Persian text with the sentence. head_rebooted under a
+//          PLC backend is PRD_WHY_PLC_FA.head_rebooted, made only of sentences the page already had, and the vendor text still shows under every other backend. gantry_token is the one named
+//          exemption (its Persian line awaits the owner). Mutants of the page AND of the two server sources kill the walk.
 //   and a typo check of every Persian text the group wrote (no Arabic yeh or kaf, no Arabic-Indic digit, no Latin letter glued to a Persian letter, no double
 //   space, no space before a Persian comma or a full stop).
 // Every check that a one-line edit of the page can defeat has a mutant: the page is edited once and the checks must fail.
@@ -59,6 +64,7 @@ const codeOf = h => { const s = scriptsOf(h); return s.length === 1 ? s[0][2] : 
   if (syntax.status !== 0) { console.log(`${failures} check(s) failed`); process.exit(1); }
 }
 const journalStoreText = readFileSync(join(ROOT, 'journal_store.py'), 'utf8');
+const SRC0 = { cycle: readFileSync(join(ROOT, 'cycle.ps1'), 'utf8'), headplc: readFileSync(join(ROOT, 'headplc.ps1'), 'utf8') };
 
 // ------------------------------------ a tokenizer for the top-level keys of an object literal ------------------------------------
 // Reads src from the "{" at openAt to its matching "}". Strings ('', "", ``) and comments (// and /* */) are skipped as units, nesting of { [ ( is tracked, and a
@@ -231,6 +237,132 @@ function dropChecks(html) {
   check(run({ head_plc: blk({ configured: 'drop' }) }) === false && run({}) === false && run(null) === false, '(g1-13) no backend, an empty status and no status are not drop');
 }
 
+// ------------------------------------ rank 11: every PLC-derived run-stop code on the run card ------------------------------------
+const PERSIAN = /[؀-ۿ]/;
+// The one PLC-derived run-stop code that is exempt from the E-Stop sentence, and why: PRD_WHY_FA.gantry_token is the line the server group of the regression review chain recorded as
+// awaiting the owner (it states the gantry-move side only and is shown for a Z-down timeout too), so this group does not edit it. When the owner rewrites it with the sentence, remove it here.
+const E_STOP_EXEMPT = { gantry_token: 'its Persian line awaits the owner (server group, rank 14); the text states that nothing was sent' };
+// The authored token "Zها" (the Latin letter and the Persian plural, joined) is in three authored sentences of the page; the glued-letter check flags it. The check below allows it only in a
+// string that is built from the authored sentence which has it (see rebootedExact), replacing it by a Persian letter first, and nowhere else.
+const AUTHORED_JOIN = 'Zها';
+function typoProblemsAllowing(text, token) { return typoProblems(String(text).split(token).join('ز')); }
+// The body of a PowerShell function: from "function NAME" to the next "}" at the start of a line (the house style closes a function that way).
+function psBody(text, name) {
+  const at = text.search(new RegExp(`function ${name}\\b`));
+  if (at < 0) return null;
+  const end = text.indexOf('\n}', at);
+  return end < 0 ? null : text.slice(at, end + 2);
+}
+const returnedCodes = body => [...body.matchAll(/return\s+'([a-z][a-z0-9_]*)'/g)].map(m => m[1]);
+// The codes that a run can be stopped with because of the head PLC, read from the sources. { codes: Set, found: [function names found], missing: [names not found] }.
+function plcDerivedStopCodes(srcs, whyKeys) {
+  const out = { codes: new Set(), found: [], missing: [] };
+  const fns = [['cycle', 'Get-RunFaultForRefusalCode'], ['cycle', 'Get-RunFaultForResetCause'], ['headplc', 'Get-HeadPlcStepCause'], ['headplc', 'Step-HeadPlcLink']];
+  for (const [file, name] of fns) {
+    const b = psBody(srcs[file], name);
+    if (b === null) { out.missing.push(name); continue; }
+    out.found.push(name);
+    for (const c of returnedCodes(b)) out.codes.add(c);
+  }
+  const gfc = psBody(srcs.cycle, 'Get-RunFaultCodes');
+  if (gfc === null) out.missing.push('Get-RunFaultCodes');
+  else {
+    out.found.push('Get-RunFaultCodes');
+    const m = gfc.match(/\bfaults\s*=\s*@\(([^)]*)\)/);
+    for (const x of m ? [...m[1].matchAll(/'([a-z0-9_]+)'/g)].map(y => y[1]) : []) if (x.startsWith('head_plc_')) out.codes.add(x);
+  }
+  for (const k of whyKeys) if (k.startsWith('head_plc_')) out.codes.add(k);
+  return out;
+}
+const PLC_STOP_FLOOR = ['head_rebooted', 'head_plc_link', 'head_plc_fault', 'head_plc_refused', 'head_plc_link_lost', 'head_plc_watchdog', 'gantry_token'];
+// prdWhyFa and the tables it reads, run alone in a vm. Returns (statusObjectOrNull, code, state, pausedFor) => text, or null when the page lacks a part of it.
+function runCardOf(html) {
+  const code = codeOf(html);
+  const lit = n => { const L = literal(code, n); return L && L.obj ? `const ${n} = ${L.src};\n` : ''; };
+  const fnSrc = n => { const at = code.indexOf(`function ${n}(`); if (at < 0) return ''; const end = code.indexOf('\n}\n', at); return end < 0 ? '' : code.slice(at, end + 3) + '\n'; };
+  const lineSrc = n => { const at = code.indexOf(`const ${n} = `); if (at < 0) return ''; const end = code.indexOf('\n', at); return code.slice(at, end) + '\n'; };
+  const src = lit('REFUSAL_CODE_FA') + lit('PRD_WHY_FA') + lit('PRD_WHY_PLC_FA') + lineSrc('PRD_CONSOLE_LOST_PAUSING_FA') + lineSrc('PRD_CONSOLE_LOST_FA') + fnSrc('prdHeadBackendIsPlc') + fnSrc('prdWhyFa');
+  if (!/function prdWhyFa\(/.test(src) || !/const REFUSAL_CODE_FA = /.test(src) || !/const PRD_WHY_FA = /.test(src)) return null;
+  const ctx = vm.createContext({});
+  try { vm.runInContext(src, ctx, { filename: 'run-card.js' }); } catch (e) { return null; }
+  return (status, c, state = 'stopped', pausedFor = '') => {
+    try { return vm.runInContext(`var machineState = ${status === undefined ? 'undefined' : JSON.stringify(status)}; prdWhyFa(${JSON.stringify(c)}, ${JSON.stringify(state)}, ${JSON.stringify(pausedFor)})`, ctx); } catch (e) { return null; }
+  };
+}
+function runCardChecks(html, srcs) {
+  const code = codeOf(html);
+  const card = runCardOf(html);
+  check(card !== null, '(rank 11) prdWhyFa and the tables it reads run alone in a vm');
+  const why = (literal(code, 'PRD_WHY_FA') || {}).obj || {};
+  const ref = (literal(code, 'REFUSAL_CODE_FA') || {}).obj || {};
+  const plcLit = literal(code, 'PRD_WHY_PLC_FA');
+  const plcWhy = plcLit && plcLit.obj ? plcLit.obj : {};
+  const derived = plcDerivedStopCodes(srcs, Object.keys(why));
+  check(derived.missing.length === 0, '(rank 11) the sources of the PLC-derived stop codes are found (Get-RunFaultForRefusalCode, Get-RunFaultForResetCause, Get-HeadPlcStepCause, Step-HeadPlcLink, Get-RunFaultCodes)', derived.missing.join(', '));
+  info(`the walk reads ${derived.codes.size} PLC-derived run-stop codes from the sources: ${[...derived.codes].sort().join(', ')}`);
+  const lacking = PLC_STOP_FLOOR.filter(c => !derived.codes.has(c));
+  check(lacking.length === 0, '(rank 11) the walk reads at least the seven PLC-derived run-stop codes known today from the sources (a refactor cannot empty it)', `missing: ${lacking.join(', ')}; read: ${[...derived.codes].join(', ')}`);
+  check(Object.keys(E_STOP_EXEMPT).length === 1 && 'gantry_token' in E_STOP_EXEMPT && derived.codes.has('gantry_token'), '(rank 11) the only exemption from the E-Stop sentence is gantry_token, and it is a PLC-derived code');
+  if (card === null) return;
+  const sentences = ['plc-sim', 'plc-bench'];
+  for (const code1 of [...derived.codes].sort()) {
+    for (const backend of sentences) {
+      const t = card({ head_backend: { backend } }, code1);
+      if (code1 in E_STOP_EXEMPT) { info(`exempt from the E-Stop sentence: ${code1} under ${backend} (${E_STOP_EXEMPT[code1]})`); continue; }
+      check(typeof t === 'string' && PERSIAN.test(t) && !/کد ناشناخته/.test(t) && t.includes(E_STOP), `(rank 11) the run card under ${backend} shows a Persian text with the E-Stop sentence for the PLC-derived stop code ${code1}`, typeof t === 'string' ? t.slice(0, 90) : String(t));
+    }
+  }
+  // ---- head_rebooted under a PLC backend: the PLC sentence, made of authored sentences only ----
+  const rs = ref.head_plc_restart_unacknowledged || '';
+  const cut = 'فرض می‌شوند.';
+  const ci = rs.indexOf(cut);
+  const first = ci < 0 ? '' : rs.slice(0, ci + cut.length);
+  const second = ci < 0 ? '' : rs.slice(ci + cut.length).trim();
+  const f = why.head_plc_fault || '';
+  const a = f.indexOf('اجرا متوقف شد.');
+  const b = f.indexOf(E_STOP);
+  const mid = a < 0 || b < 0 ? '' : f.slice(a, b).trim();
+  check(first !== '' && second !== '' && mid.startsWith('اجرا متوقف شد.') && mid.includes('توقف نرم‌افزاری') && mid.endsWith('بررسی کنید.'), '(rank 11) the authored pieces are found: the two sentences of the restart refusal and the stopped / software-stop sentences of head_plc_fault');
+  const exact = [first, mid, second, E_STOP].join(' ');
+  for (const backend of sentences) {
+    const t = card({ head_backend: { backend } }, 'head_rebooted');
+    check(t === exact, `(rank 11) under ${backend} the run card's head_rebooted is the authored restart sentence, "run stopped / software stop", the Reset-window sentence and the E-Stop sentence, in that order and nothing else`, String(t).slice(0, 120));
+    check(typeof t === 'string' && t !== ref.head_rebooted && !t.includes('برد هد') && !t.includes('⌂ ریست هد'), `(rank 11) under ${backend} it does not name the head board or the vendor's head-reset button`);
+    check(typeof t === 'string' && t.includes('PLC هد') && t.includes('پنجرهٔ آن') && t.endsWith(E_STOP), `(rank 11) under ${backend} it names the PLC, points at the Reset dialog's window and ends with the E-Stop sentence`);
+  }
+  check(plcWhy.head_rebooted === exact, '(rank 11) PRD_WHY_PLC_FA.head_rebooted is that sentence', String(plcWhy.head_rebooted).slice(0, 80));
+  check(Object.keys(plcWhy).join(',') === 'head_rebooted', '(rank 11) PRD_WHY_PLC_FA holds head_rebooted and nothing else', Object.keys(plcWhy).join(', '));
+  // ---- the vendor text is untouched everywhere else ----
+  const noPlc = [['vendor-udp', { head_backend: { backend: 'vendor-udp' } }], ['refused', { head_backend: { backend: 'refused' } }], ['no backend', {}], ['no status', null], ['status undefined', undefined],
+    ['backend not an object', { head_backend: 'plc-sim' }], ['backend name not a string', { head_backend: { backend: 7 } }], ['upper case', { head_backend: { backend: 'PLC-SIM' } }]];
+  for (const [label, st] of noPlc) {
+    const t = card(st, 'head_rebooted');
+    check(t === ref.head_rebooted && typeof t === 'string' && t.includes('⌂ ریست هد'), `(rank 11) with ${label} the run card still shows the vendor head_rebooted text`, String(t).slice(0, 80));
+  }
+  const keys = [...new Set([...Object.keys(why), ...Object.keys(plcWhy)])];
+  const changed = keys.filter(k => card({ head_backend: { backend: 'vendor-udp' } }, k) !== (k in why ? why[k] : ref[k]));
+  check(changed.length === 0, '(rank 11) under vendor-udp every text of PRD_WHY_FA (and the vendor head_rebooted) is what it was', changed.join(', '));
+  const changedPlc = Object.keys(why).filter(k => card({ head_backend: { backend: 'plc-sim' } }, k) !== why[k]);
+  check(changedPlc.length === 0, '(rank 11) under plc-sim no entry of PRD_WHY_FA is replaced (only head_rebooted, which PRD_WHY_FA does not hold)', changedPlc.join(', '));
+  check(card({ head_backend: { backend: 'plc-sim' } }, 'console_lost', 'paused') === card({ head_backend: { backend: 'vendor-udp' } }, 'console_lost', 'paused')
+    && card({ head_backend: { backend: 'plc-sim' } }, '', 'paused', 'each') === card({ head_backend: { backend: 'vendor-udp' } }, '', 'paused', 'each'), '(rank 11) the console_lost and paused texts do not depend on the backend');
+  // ---- typo check ----
+  check(rs.includes(AUTHORED_JOIN) && exact.split(AUTHORED_JOIN).length === 2, '(rank 11) the one "Zها" join of the new text is the one of the authored restart refusal (allowed only there)');
+  const tp = typoProblemsAllowing(exact, AUTHORED_JOIN);
+  check(tp.length === 0, '(typo) PRD_WHY_PLC_FA.head_rebooted', tp.join('; '));
+  check(typeof plcWhy.head_rebooted === 'string' && typoProblemsAllowing(plcWhy.head_rebooted, AUTHORED_JOIN).length === 0, '(typo) the text as the page holds it');
+  check(typoProblems(exact).join('; ') === 'a Latin letter glued to a Persian letter', '(typo) without the allowance the check flags exactly the authored join and nothing else');
+  // ---- the code of the page: the reader is the one the Reset dialog uses, and the table is read after console_lost and the paused case ----
+  const rd = code.indexOf('function prdHeadBackendIsPlc() {');
+  const rdEnd = rd < 0 ? -1 : code.indexOf('\n}\n', rd);
+  check(rd >= 0 && rdEnd > rd && /backend === 'plc-sim' \|\| backend === 'plc-bench'/.test(code.slice(rd, rdEnd)), '(rank 11) prdHeadBackendIsPlc is true for plc-sim and plc-bench only (the two names of the Reset dialog and of cycle.ps1)');
+  const wf = code.indexOf('function prdWhyFa(');
+  const wfEnd = wf < 0 ? -1 : code.indexOf('\n}\n', wf);
+  const wb = wf < 0 ? '' : code.slice(wf, wfEnd);
+  const iPlc = wb.indexOf('PRD_WHY_PLC_FA');
+  check(iPlc > wb.indexOf("c === 'console_lost'") && iPlc > wb.indexOf("c === '' && state === 'paused'") && iPlc < wb.indexOf('PRD_WHY_FA, c') && /prdHeadBackendIsPlc\(\) && /.test(wb), '(rank 11) prdWhyFa reads PRD_WHY_PLC_FA only when the backend is a PLC one, after console_lost and the paused case, before PRD_WHY_FA');
+}
+
 // ------------------------------------ r1-19: the lamp notice, static and in a stub DOM ------------------------------------
 function noticeChecks(html) {
   const code = codeOf(html);
@@ -349,8 +481,9 @@ async function layoutChecks(html) {
 }
 
 // ------------------------------------ run ------------------------------------
-async function allChecks(html, withBrowser) {
+async function allChecks(html, withBrowser, srcs = SRC0) {
   codeChecks(html);
+  runCardChecks(html, srcs);
   dropChecks(html);
   noticeChecks(html);
   if (withBrowser) {
@@ -379,8 +512,29 @@ const mutants = [
   ['drop-ignores-backend', "  if (backend !== 'plc-sim' && backend !== 'plc-bench') return false;\n", '', false],
   ['drop-reads-any-name', "  return !!vp && vp.configured === 'drop';", "  return !!vp && (vp.configured === 'drop' || vp.read_name === 'drop');", false],
   ['held-confirm-ignores-drop', "kind === 'reset' && !prdResetDropsAll() && (", "kind === 'reset' && (", false],
+  // rank 11: the run card's PLC sentence for head_rebooted, the reader that chooses it, and the walk over every PLC-derived stop code
+  ['plc-table-not-consulted', "  if (prdHeadBackendIsPlc() && Object.prototype.hasOwnProperty.call(PRD_WHY_PLC_FA, c)) return", "  if (false && Object.prototype.hasOwnProperty.call(PRD_WHY_PLC_FA, c)) return", false],
+  ['plc-table-for-every-backend', "  if (prdHeadBackendIsPlc() && Object.prototype.hasOwnProperty.call(PRD_WHY_PLC_FA, c)) return", "  if (Object.prototype.hasOwnProperty.call(PRD_WHY_PLC_FA, c)) return", false],
+  ['plc-reader-accepts-refused', "  return backend === 'plc-sim' || backend === 'plc-bench';", "  return backend !== '' && backend !== 'vendor-udp';", false],
+  ['plc-reader-only-sim', "  return backend === 'plc-sim' || backend === 'plc-bench';", "  return backend === 'plc-sim';", false],
+  ['plc-reader-ignores-status', "  return backend === 'plc-sim' || backend === 'plc-bench';", "  return true;", false],
+  ['plc-rebooted-e-stop-dropped', null, null, false],
+  ['plc-rebooted-vendor-text-back', null, null, false],
+  ['plc-rebooted-vendor-button-added', "در پنجرهٔ آن تأیید کنید. اگر چیزی هنوز", "در پنجرهٔ آن تأیید کنید. «⌂ ریست هد» را بزنید. اگر چیزی هنوز", false],
+  ['plc-rebooted-software-stop-sentence-dropped', "اجرا متوقف شد. این یک توقف نرم‌افزاری است؛ وضعیت PLC هد از این صفحه معلوم نیست، پس پیش از ادامه آن را بررسی کنید. ریست را بزنید", "اجرا متوقف شد. ریست را بزنید", false],
+  ['plc-rebooted-restart-sentence-dropped', "PLC هد از نو راه‌اندازی شد (شمارندهٔ BOOT_COUNT عوض شده است): شمارش همهٔ Zها نامعلوم است و قطعه‌های روی نازل افتاده فرض می‌شوند. اجرا متوقف شد.", "اجرا متوقف شد.", false],
+  ['plc-rebooted-extra-clause', "قطعه‌های روی نازل افتاده فرض می‌شوند. اجرا متوقف شد.", "قطعه‌های روی نازل افتاده فرض می‌شوند. همهٔ نازل‌ها را با چشم ببینید. اجرا متوقف شد.", false],
+  ['plc-rebooted-glued-latin-letter', "PLC هد از نو راه‌اندازی شد (شمارندهٔ BOOT_COUNT عوض شده است): شمارش همهٔ Zها نامعلوم است و قطعه‌های روی نازل افتاده فرض می‌شوند. اجرا", "PLCهد از نو راه‌اندازی شد (شمارندهٔ BOOT_COUNT عوض شده است): شمارش همهٔ Zها نامعلوم است و قطعه‌های روی نازل افتاده فرض می‌شوند. اجرا", false],
   ['notice-fixed-again', null, null, true],
   ['notice-in-body-not-header', null, null, true],
+];
+// Mutants of the two server sources the walk reads (cycle.ps1, headplc.ps1): the page is the original, and the sources gain a PLC-derived stop code that the page has no words for, or lose the function
+// that names one. The old test (the head_plc_ keys of PRD_WHY_FA) could not see any of the first three, because it never read the sources.
+const sourceMutants = [
+  ['source-reset-cause-gains-an-unworded-head-plc-code', 'cycle', "if ($cause -ceq 'contract') { return 'head_plc_link' }", "if ($cause -ceq 'x') { return 'head_plc_unworded' }; if ($cause -ceq 'contract') { return 'head_plc_link' }"],
+  ['source-reset-cause-gains-an-unworded-unprefixed-code', 'cycle', "if ($cause -ceq 'contract') { return 'head_plc_link' }", "if ($cause -ceq 'x') { return 'plc_unworded' }; if ($cause -ceq 'contract') { return 'head_plc_link' }"],
+  ['source-step-cause-gains-an-unworded-code', 'headplc', "if ($fault -ne 0) { return 'head_plc_fault' }", "if ($fault -ne 0) { return 'head_plc_fault' }; if ($fault -eq 99) { return 'plc_unworded_too' }"],
+  ['source-reset-cause-function-renamed', 'cycle', 'function Get-RunFaultForResetCause(', 'function Get-RunFaultForResetCauseRenamed('],
 ];
 const E = E_STOP;
 // The edits that need the page's own text are built here from the page.
@@ -402,6 +556,15 @@ function mutate(html, name, from, to) {
     case 'e-stop-dropped-from-watchdog': return dropE('head_plc_watchdog');
     case 'e-stop-dropped-from-link': return dropE('head_plc_link');
     case 'e-stop-dropped-from-refused': return dropE('head_plc_refused');
+    case 'plc-rebooted-e-stop-dropped': {
+      const m = new RegExp(`(  head_rebooted: 'PLC هد[^']*?)\\s*${E.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'`).exec(html);
+      return m ? html.replace(m[0], () => m[1] + "'") : null;
+    }
+    case 'plc-rebooted-vendor-text-back': {
+      const ref = literal(code, 'REFUSAL_CODE_FA');
+      const m = /(  head_rebooted: )'PLC هد[^']*'(,\n\};)/.exec(html);
+      return m && ref && ref.obj ? html.replace(m[0], () => m[1] + "'" + ref.obj.head_rebooted + "'" + m[2]) : null;
+    }
     case 'run-fa-awaiting-decision-17': {
       const m = /(  nozzle_r8_parked: \{ what: ')[^']*(', fix: ')[^']*('\s*\},)/.exec(html);
       return m ? html.replace(m[0], () => m[1] + 'نازل {nozzle} روی PLC هد پارک است و حرکت نمی‌کند (تصمیم ۱۷، گزینهٔ الف، هنوز تأیید نشده است).' + m[2] + 'نازل‌های ۵ و ۷ تا تصمیم ۱۷ در برنامه نمی‌آیند؛ قطعه‌ها را به نازل‌های دیگر بدهید.' + m[3]) : null;
@@ -438,7 +601,19 @@ for (const [name, from, to, needsBrowser] of mutants) {
   if (failed.length > 0 || threw) { killed++; console.log(`PASS mutant ${name} is killed by ${failed.length ? failed.length + ' check(s), first: ' + failed[0] : 'an error: ' + String(threw && threw.message).slice(0, 80)}`); }
   else { console.log(`FAIL mutant ${name} survived: every check passed on the edited page`); failures++; }
 }
-console.log(`mutants killed: ${killed} of ${mutants.length}`);
+for (const [name, file, from, to] of sourceMutants) {
+  const n = SRC0[file].split(from).length - 1;
+  if (n !== 1) { console.log(`FAIL source mutant ${name}: its from-text is found ${n} times in ${file === 'cycle' ? 'cycle.ps1' : 'headplc.ps1'}, not once (the mutant itself is wrong)`); failures++; continue; }
+  const srcs = { ...SRC0, [file]: SRC0[file].replace(from, () => to) };
+  collecting = [];
+  let threw = null;
+  try { await allChecks(html0, false, srcs); } catch (e) { threw = e; }
+  const failed = collecting;
+  collecting = null;
+  if (failed.length > 0 || threw) { killed++; console.log(`PASS mutant ${name} is killed by ${failed.length ? failed.length + ' check(s), first: ' + failed[0] : 'an error: ' + String(threw && threw.message).slice(0, 80)}`); }
+  else { console.log(`FAIL mutant ${name} survived: every check passed with the edited source`); failures++; }
+}
+console.log(`mutants killed: ${killed} of ${mutants.length + sourceMutants.length}`);
 if (skippedLayout) skip(`the layout half of ${skippedLayout} mutant(s) did not run (no browser); the static and stub-DOM checks killed them above`);
 if (browserHandle && browserHandle.browser) await browserHandle.browser.close();
 console.log(failures ? `${failures} check(s) failed` : 'all checks passed');

@@ -266,7 +266,16 @@ class Outbox:
             return self._closed
 
     def get(self, timeout):
-        """The next line, ordered lines first, or None after `timeout` seconds with nothing to send."""
+        """The next line, ordered lines first, or None after `timeout` seconds with nothing to send.
+
+        Ordered lines first is the order on the wire, and it is not the order in which the sidecar emitted them (narrow check of fix
+        chain 3, hold_relaxat-N1; docs/SAFETY-RESIDUALS.md, 2026-11-07, "narrow check of fix chain 3: fixes, headplc"). `_on_status`
+        calls `emit_st` before `_run_verb_jobs`, but the ST takes the single coalesced slot and a verb's RES goes to `put_ordered`, so the
+        RES that answers an ACKRESTART can precede the same pass's ST on the wire (when the writer has not yet taken the ST slot, the
+        ordered line goes first). A RES that is queued later (a request that settled on another thread) can follow an ST that was sent
+        while the ordered queue was empty. Neither order is guaranteed: a reader must not rely on the ST of a new boot arriving before an
+        older RES, or the other way round.
+        """
         with self._cv:
             if not self._ordered and self._st is None and not self._closed:
                 self._cv.wait(timeout)

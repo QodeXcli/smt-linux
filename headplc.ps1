@@ -1650,10 +1650,15 @@ function ConvertFrom-HeadPlcCount([long]$count, $hostPpm, $plcPpm) {
 }
 
 # The DONE rule (section 2.4 and 3.4). A move ticket is DONE only when it was ACKED with a SEQ, DONE_SEQ has reached that SEQ by the serial
-# compare, the axis DONE bit is set in the ST mask, and the ABORTED bit is clear. Returns @{ done; why }. A valve ticket has no DONE: its
+# compare, the axis DONE bit is set in the ST mask, and the ABORTED bit is clear, and it was not ACKED by an earlier PLC boot (narrow check of fix chain 3, hold_relaxat-F2: a ticket that Set-HeadPlcBootEnded
+# has marked is never DONE, why boot_ended). Returns @{ done; why }. A valve ticket has no DONE: its
 # belief follows the VALVE_STATE readback instead (Get-HeadPlcBelievedValveOn).
 function Get-HeadPlcDoneReport($ticket, $fields, [int]$axis) {
     if ([string]$ticket.state -cne 'ACKED') { return @{ done = $false; why = 'not_acked' } }
+    # Narrow check of fix chain 3 (hold_relaxat-F2; docs/SAFETY-RESIDUALS.md, 2026-11-07, "narrow check of fix chain 3: fixes, headplc"): a ticket that Set-HeadPlcBootEnded has marked was ACKED by an earlier
+    # PLC boot, and the boot killed its move. DONE_SEQ restarts at 0 after a boot and counts through the same numbers, so it can reach the old SEQ, and a move of the new boot can set the axis DONE
+    # bit; neither says anything about the dead move. It is never DONE: it stays ACKED, and nothing is queued for it.
+    if ([bool]$ticket.bootEnded) { return @{ done = $false; why = 'boot_ended' } }
     $seq = [long]$ticket.seq
     if ($seq -lt 0) { return @{ done = $false; why = 'no_seq' } }
     $doneSeq = Get-HeadPlcNumField $fields 'done_seq'
@@ -1945,6 +1950,8 @@ function Get-HeadPlcBelievedValveOn($tickets, [int]$nozzle, $fields, [double]$st
             if (Test-HeadPlcLostValveHolds $lo.t $statusAtMs) { return $true }
         }
     }
+    # RECORDED OPEN ITEM (narrow check of fix chain 3, hold_relaxat-F3; docs/SAFETY-RESIDUALS.md, 2026-11-07, "narrow check of fix chain 3: fixes, headplc", item 3): this hold does not read the boot mark. After a
+    # PLC boot ACK_SEQ restarts at 0, so an ACKED ON ticket of the earlier boot stays believed ON here. Not changed: what a valve believed ON should be believed after a boot is the owner's question.
     if (($null -ne $acked) -and ((([long]$acked.value) -band $bit) -ne 0)) {
         $ackSeq = Get-HeadPlcNumField $fields 'ack_seq'
         if (($ackSeq -lt 0) -or ([long]$acked.seq -lt 0)) { return $true }
@@ -3692,13 +3699,19 @@ function Get-HeadPlcProblem([double]$nowMs) {
 # code that cycle.ps1's code-first mapping turns into the run fault head_plc_refused. REFUSED, EXPIRED and LOST are the three the section names. DROPPED
 # is refused as well: a dropped move did not run, and going on as if it had would record a height the lift never reached. A ticket id of zero or
 # less means no ticket was recorded for the nozzle: nothing is waited for. An id that the table does not hold, and a state this function does not
-# know, are refused (fail closed). Returns @{ state; code; why }.
+# know, are refused (fail closed). Narrow check of fix chain 3 (hold_relaxat-F2): an ACKED ticket that Set-HeadPlcBootEnded has marked (the PLC booted after it accepted the move) is refused as lost at once, with
+# head_plc_ticket_lost; it is not DONE and is not waited for. Returns @{ state; code; why }.
 function Get-HeadPlcZWaitState($tickets, [long]$ticketId, [double]$nowMs = -1.0) {
     if ($ticketId -le 0) { return @{ state = 'done'; code = ''; why = '' } }
     $t = $null
     if ($null -ne $tickets) { $t = $tickets[[string]$ticketId] }
     if ($null -eq $t) { return @{ state = 'refused'; code = 'head_plc_ticket_lost'; why = 'LOST: the link holds no ticket ' + [string]$ticketId } }
     $s = [string]$t.state
+    # Narrow check of fix chain 3 (hold_relaxat-F2; docs/SAFETY-RESIDUALS.md, 2026-11-07, "narrow check of fix chain 3: fixes, headplc"): an ACKED ticket that Set-HeadPlcBootEnded has marked was accepted by an
+    # earlier PLC boot, and the boot killed its move. The DONE sweep never ends it (Get-HeadPlcDoneReport), so it would read as a wait until the bound below; it reads as a lost move at once.
+    if (($s -ceq 'ACKED') -and [bool]$t.bootEnded) {
+        return @{ state = 'refused'; code = 'head_plc_ticket_lost'; why = ('LOST: the head PLC restarted after it accepted ticket ' + [string]$ticketId + ', so the move did not finish') }
+    }
     if (@('SUBMITTED', 'QUEUED', 'WRITING', 'ACKED') -ccontains $s) {
         # Combined review fix (r1 item 10): the wait had no time bound, so a ticket that nothing would ever move held a run for good. With the server's clock ($nowMs, 0 or more) and the
         # ticket's born time, a ticket still open after HeadPlcZWaitMaxMs ends the wait as lost. The ticket itself is not changed (this function is pure): it stays open, and its gates stay shut.
@@ -5160,6 +5173,8 @@ function Sync-HeadPlcSuspectLine($hl, [double]$nowMs, [bool]$beforeTok = $false)
 # of the Reset, the Z sync, the beliefs and the pending Z base (the axis is BUSY, or DONE_SEQ has not reached the ticket's SEQ, or there is no status; an ACKED ticket of an earlier PLC boot is
 # not running). Re-review of fix chain 2 (item 1, new-gates-01): this function used to carry its own copy of that rule, and the copy could not know about a boot. A SUBMITTED or QUEUED move has
 # not reached the PLC and is dropped by a stop, so it does not count here (the predicate counts it, the abort edge must not). Pure.
+# [Corrected 2026-11-07 (hold_relaxat-N3; docs/SAFETY-RESIDUALS.md, "narrow check of fix chain 3: fixes, headplc"): "an ACKED ticket of an earlier PLC boot is not running" holds against a status that
+# holds BUSY and DONE_SEQ; with no status, or a status without them, it is in flight like any ACKED ticket (Test-HeadPlcTicketInFlight reads the status first).]
 function Get-HeadPlcZInFlightAxes($tickets, $fields) {
     $out = @()
     if ($null -eq $tickets) { return $out }
@@ -5354,12 +5369,14 @@ function Get-HeadPlcNozzleListText($list) {
 # not across one (the first scan zeroes DONE_SEQ and the pulse outputs, head-plc/INTERFACE.md section 5.3), so an ACKED ticket that Set-HeadPlcBootEnded has marked (a status with another
 # BOOT_COUNT than the one it was ACKED under has arrived since) is not in flight, whatever BUSY and DONE_SEQ say: a move accepted by an earlier boot is not producing pulses in a later one. The mark
 # is set only for a ticket with a recorded boot, so a ticket with none keeps the rule above (fail closed). This releases a hold and nothing else: it makes no count valid and no nozzle homed.
+# [Corrected 2026-11-07 (hold_relaxat-N3; docs/SAFETY-RESIDUALS.md, "narrow check of fix chain 3: fixes, headplc"): "whatever BUSY and DONE_SEQ say" held for a status that carries them. The status comes
+# first: with no status ($fields $null), or a status without BUSY or DONE_SEQ, or a ticket with no SEQ, an ACKED ticket is in flight whether or not it is marked, as the first paragraph says and as
+# Test-HeadPlcAxisPending is without a status. The mark releases only against a status that holds BUSY and DONE_SEQ, and then whatever those say. This holds in more cases and releases in none.]
 function Test-HeadPlcTicketInFlight($t, $fields, [int]$axis) {
     if ($null -eq $t) { return $false }
     $st = [string]$t.state
     if (@('SUBMITTED', 'QUEUED', 'WRITING') -ccontains $st) { return $true }
     if ($st -cne 'ACKED') { return $false }
-    if ([bool]$t.bootEnded) { return $false }
     $busy = [long]-1
     $doneSeq = [long]-1
     if ($null -ne $fields) {
@@ -5367,6 +5384,7 @@ function Test-HeadPlcTicketInFlight($t, $fields, [int]$axis) {
         $doneSeq = Get-HeadPlcNumField $fields 'done_seq'
     }
     if (($busy -lt 0) -or ($doneSeq -lt 0) -or ([long]$t.seq -lt 0)) { return $true }
+    if ([bool]$t.bootEnded) { return $false }
     if ((($busy -shr $axis) -band 1) -eq 1) { return $true }
     if (-not (Test-HeadPlcSeqReached ([long]$t.seq) $doneSeq)) { return $true }
     return $false
@@ -5374,7 +5392,8 @@ function Test-HeadPlcTicketInFlight($t, $fields, [int]$axis) {
 
 # Marks the ACKED tickets of an earlier PLC boot (re-review of fix chain 2, item 1, new-gates-01). $boot is the BOOT_COUNT of the status that has just arrived and that differs from the one before
 # it; Set-HeadPlcLinkLine calls this and nothing else does. An ACKED ticket whose recorded boot (ackBoot, stamped when the ACKED line was read) is 0 or more and is not $boot gets bootEnded, which
-# Test-HeadPlcTicketInFlight reads. The mark is never cleared. A ticket with no recorded boot (the field absent, or -1), a ticket in any other state, and a call with no table or no boot (-1) are left
+# Test-HeadPlcTicketInFlight reads. [Corrected 2026-11-07 (narrow check of fix chain 3, docs/SAFETY-RESIDUALS.md): three more functions read the mark: Get-HeadPlcAbortSpan (a marked newest ticket gives no span),
+# Get-HeadPlcDoneReport (a marked ticket is never DONE) and Get-HeadPlcZWaitState (a marked ticket reads as a lost move). No reader of valve belief reads it: that is a recorded open item.] The mark is never cleared. A ticket with no recorded boot (the field absent, or -1), a ticket in any other state, and a call with no table or no boot (-1) are left
 # as they are. It changes no state, ends no ticket and queues no row: the ticket stays ACKED, as an aborted one does. Returns the number of tickets marked.
 function Set-HeadPlcBootEnded($tickets, [long]$boot) {
     $n = 0
@@ -5554,6 +5573,10 @@ function Get-HeadPlcAbortSpan($tickets, [int]$axis) {
     }
     if ($null -eq $newest) { return $null }
     if ([string]$newest.state -cne 'ACKED') { return $null }
+    # Narrow check of fix chain 3 (hold_relaxat-F1; docs/SAFETY-RESIDUALS.md, 2026-11-07, "narrow check of fix chain 3: fixes, headplc"): a newest ticket that Set-HeadPlcBootEnded has marked (a PLC boot
+    # has happened since it was ACKED) gives no span. A boot clears COUNT_VALID and the count, so the span is in the frame of a count the boot voided, and the move it describes no longer exists. The
+    # newest move decides, so an older span stays hidden; the nozzle lands in no_span and the operator ticks. This only makes the planner offer less.
+    if ([bool]$newest.bootEnded) { return $null }
     foreach ($sp in @($newest.spans)) {
         if ($null -eq $sp) { continue }
         if ([int]$sp.axis -ne $axis) { continue }

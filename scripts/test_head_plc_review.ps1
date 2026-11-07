@@ -36,6 +36,12 @@
 #       flight (the boot is recorded when the move is ACKED and marked when a status with another BOOT_COUNT arrives), with the real Set-HeadPlcLinkLine: the report's run (SEQ 500, abort, power cycle,
 #       tick, SET_COUNT 0 with DONE_SEQ 2) and its control, the same run without the tick, a ticket with no recorded boot, a move of the current boot, the lost= path, the next Z move, and a grid
 #       that fails if Get-HeadPlcZInFlightAxes and Test-HeadPlcTicketInFlight ever disagree; its mutants follow its checks. Item 18 is a comment and has no test.
+#       What (g) of that section does and does not pin (narrow check of fix chain 3, hold_relaxat-N5): its expected answer is built from the same shared predicate, Test-HeadPlcTicketInFlight, so it pins
+#       only that Get-HeadPlcZInFlightAxes has no second copy of the rule (the mutant z-in-flight-axes-has-its-own-copy); it cannot see a wrong predicate. The predicate itself is pinned by (a) to (f) and (h),
+#       by the section (9) mutants and by (6) g1-4, and since the narrow check by section (11).
+#  (11) narrow check of fix chain 3, group "headplc" (docs/SAFETY-RESIDUALS.md, 2026-11-07, "narrow check of fix chain 3: fixes, headplc"): F1 (a ticket that a PLC boot ended gives no abort span, so the assisted
+#       raise is not sized from it), F2 (it is never DONE, and its wait reads a lost move), F3 (the valve belief after a boot: a RECORDED OPEN ITEM, pinned and not fixed), N3 (the first status of a link marks
+#       nothing; the status fields are read before the mark); each with its control and its mutants. N1 and N5 are text and have no test.
 #   (7b) group "tests", report item r1-70 (docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: tests"): two fail-closed address guards. The stop leg's reader
 #       refuses a plc-sim host that is not 127.0.0.1 (and a bad port) and the stop leg then does not start; Test-HeadHostIsMachine reads "no prefix list" and "a host with
 #       no /24" as a machine address, so plc-bench and plc-t13 resolve refused with no list; three mutants (the guard flipped, each null branch flipped).
@@ -1541,7 +1547,9 @@ Check (($null -eq (Get-HeadPlcPendingZHostTarget $r3f.tickets 0 $r3ff)) -and ((G
 Check ([bool](Get-HeadPlcZSyncPlan $r3f.tickets $r3ff 100 100)[0].set) '(10) item 1 (f): ... and the Z readback copies the PLC count into the vendor record'
 Check (@(Get-HeadPlcZInFlightAxes $r3f.tickets $r3ff).Count -eq 0) '(10) item 1 (f): ... and Get-HeadPlcZInFlightAxes lists no axis (it listed axis 0 on the old rule)'
 
-# (g) Get-HeadPlcZInFlightAxes and Test-HeadPlcTicketInFlight cannot disagree. The expected answer is built from the shared predicate over its own grid: a move ticket counts for ZInFlight when
+# (g) Get-HeadPlcZInFlightAxes and Test-HeadPlcTicketInFlight cannot disagree. NOTE (narrow check of fix chain 3, hold_relaxat-N5): this check is STRUCTURAL. It builds its expectation from the same
+# predicate it compares, so it pins only that there is no second copy of the rule; a wrong predicate would pass it. The predicate is pinned by (a) to (f) and (h), the section (9) mutants, (6) g1-4 and section (11).
+# The expected answer is built from the shared predicate over its own grid: a move ticket counts for ZInFlight when
 # it is WRITING or ACKED (a SUBMITTED or QUEUED move has not reached the PLC) and the predicate says in flight, on each of its axes 0 to 7.
 function Get-R3Grid {
     $states = @('SUBMITTED', 'QUEUED', 'WRITING', 'ACKED', 'DONE', 'LOST')
@@ -1631,6 +1639,199 @@ Test-MutantW 'z-in-flight-axes-has-its-own-copy' 'Get-HeadPlcZInFlightAxes' '   
     @{ name = 'the-two-agree-over-a-boot-ended-ticket'; run = { $t = @{ '1' = @{ id = [long]1; kind = 'move'; state = 'ACKED'; axes = @(0); seq = [long]500; bootEnded = $true } }; (@(Get-HeadPlcZInFlightAxes $t @{ busy = '0'; done_seq = '2' }).Count -eq 0) -and (-not (Test-HeadPlcTicketInFlight $t['1'] @{ busy = '0'; done_seq = '2' } 0)) } },
     @{ name = 'the-report-run-lists-no-axis-in-flight'; run = { $w = New-R3World 500 'tick'; @(Get-HeadPlcZInFlightAxes $w.tickets $w.st.fields).Count -eq 0 } },
     @{ name = 'the-grid-has-no-disagreement'; run = { (Get-R3Grid).bad.Count -eq 0 } }
+)
+$script:r3Now = 0.0
+Reset-HeadPlcSuspectState
+
+
+# ============ (11) narrow check of fix chain 3, group headplc (docs/SAFETY-RESIDUALS.md, 2026-11-07, "narrow check of fix chain 3: fixes, headplc") ============
+'(11) F1 a boot-ended ticket gives no span; F2 a boot-ended ticket is not DONE and its wait is lost; F3 the valve belief (a recorded open item); N3 the first-status guard and the order of the predicate'
+
+# Worlds are built, as in section (10), with the REAL Set-HeadPlcLinkLine from lines of the shape the sidecar writes. New-R4St differs from New-R3St in the two masks (DONE and ABORTED) and in
+# VALVE_STATE, which section (10) holds at done=0 aborted=1 valve_state=0.
+function New-R4St([long]$boot, [long]$doneSeq, [long]$ackSeq, [int]$busy, [int]$cv, [long]$epoch, [int]$doneMask = 0, [int]$abortedMask = 1, [int]$valveState = 0, [string]$z = '0:0:0:0:0:0:0:0') {
+    return ('ST age_ms=0 epoch=' + $epoch + ' boot=' + $boot + ' fault=0 fcode=0 state=ARMED cause=NONE link=up contract=ok ack_seq=' + $ackSeq + ' hb_age=0 wdog=0 busy=' + $busy + ' valve_cmd=0 valve_state=' + $valveState + ' valve_policy=0 done_seq=' + $doneSeq + ' done=' + $doneMask + ' aborted=' + $abortedMask + ' cv=' + $cv + ' z=' + $z + ' r=0:0:0:0:0:0:0:0 suspect=0 awdog=500 afm=0')
+}
+# A nozzle-1 Z move with a recorded span (S, T), ACKED with a SEQ through the real RES handling.
+function Add-R4Move($hl, [long]$id, [long]$seq, [long]$from, [long]$to) {
+    $t = New-HeadPlcTicket $id 'WRITING' '' 'MOVE_ABS'
+    $t.kind = 'move'; $t.axes = @(0); $t.targets = @($to); $t.hostTarget = [long]4000; $t.spans = @(@{ axis = 0; from = $from; to = $to })
+    $hl.tickets[[string]$id] = $t
+    Send-R3 $hl ('RES id=' + $id + ' st=ACKED seq=' + $seq) $false
+    return $t
+}
+# F1: ticket 7 (span -1000 to -4000) is ACKED under boot 1 with $seq, runs, and then either a stop aborts it in the same boot ('abort': BUSY clear, DONE_SEQ at its SEQ, COUNT_VALID clear) or
+# the PLC is power cycled ('reboot': boot 2, DONE_SEQ 2, ACK_SEQ 0, COUNT_VALID clear).
+function New-R4SpanWorld([long]$seq, [string]$stage) {
+    Reset-HeadPlcSuspectState
+    $script:r3Now = 1000.0
+    $hl = New-HeadLinkState
+    Send-R3 $hl (New-R4St 1 ($seq - 1) ($seq - 1) 0 1 1) $false
+    $null = Add-R4Move $hl 7 $seq -1000 -4000
+    Send-R3 $hl (New-R4St 1 ($seq - 1) $seq 1 1 1 0 1 0 '-1500:0:0:0:0:0:0:0') $false
+    if ($stage -ceq 'abort') { Send-R3 $hl (New-R4St 1 $seq $seq 0 0 2 0 1 0 '-1500:0:0:0:0:0:0:0') $false; return $hl }
+    Send-R3 $hl (New-R4St 2 2 0 0 0 1) $false
+    return $hl
+}
+function Get-R4Plan($hl) {
+    $state = Get-HeadPlcInitState $hl.st.fields $hl.tickets 8 $true
+    $cfg = [pscustomobject]@{ abort_run_on_max_mm = 2; z_pulses_per_mm = 100 }
+    return (Get-HeadPlcAssistedRaisePlan $state $hl.tickets $cfg @() 0.0 1000 20000 2000)
+}
+function Get-R4RaiseText($plan) { return (@($plan.raise.Keys | Sort-Object | ForEach-Object { [string]$_ + ':' + [string]$plan.raise[$_] }) -join ',') }
+
+# (a) F1. The old code answered the span of the dead move for every SEQ.
+foreach ($r4seq in @(500, 3, 2, 1)) {
+    $r4w = New-R4SpanWorld $r4seq 'reboot'
+    $r4p = Get-R4Plan $r4w
+    $r4span = Get-HeadPlcAbortSpan $r4w.tickets 0
+    Check ([bool]$r4w.tickets['7'].bootEnded -and ([string]$r4w.tickets['7'].state -ceq 'ACKED') -and ($null -eq $r4span) -and $r4p.offered -and (@($r4p.nozzles).Count -eq 0) -and ((Get-R4RaiseText $r4p) -ceq '') -and (@($r4p.no_span) -contains 1)) ('(11) F1: SEQ ' + $r4seq + ', abort, power cycle (DONE_SEQ 2): the ticket of boot 1 is marked and gives no span, the plan offers no raise for nozzle 1 and lists it in no_span (span ' + $(if ($null -eq $r4span) { 'none' } else { [string]$r4span.from + ' to ' + [string]$r4span.to }) + '; raise [' + (Get-R4RaiseText $r4p) + ']; no_span ' + (@($r4p.no_span) -join ',') + ')')
+}
+# the control: the same move aborted inside one boot gives its span and the raise of the shallower end less the margin (|-1000| - 2 mm x 100 = 800)
+$r4c = New-R4SpanWorld 500 'abort'
+$r4cp = Get-R4Plan $r4c
+$r4cs = Get-HeadPlcAbortSpan $r4c.tickets 0
+Check ((-not [bool]$r4c.tickets['7'].bootEnded) -and ($null -ne $r4cs) -and ([long]$r4cs.from -eq -1000) -and ([long]$r4cs.to -eq -4000) -and ((Get-R4RaiseText $r4cp) -ceq '1:800')) ('(11) F1 guard: the same move aborted inside one boot (no boot change) still gives its span and the raise of 800 (raise [' + (Get-R4RaiseText $r4cp) + '])')
+# a move ACKED under the current boot, after the boot, decides: it gives its own span, never the span of the ticket of boot 1
+$r4n = New-R4SpanWorld 500 'reboot'
+$null = Add-R4Move $r4n 9 3 -500 -2000
+Send-R3 $r4n (New-R4St 2 3 3 0 0 2 0 1 0 '-700:0:0:0:0:0:0:0') $false
+$r4ns = Get-HeadPlcAbortSpan $r4n.tickets 0
+$r4np = Get-R4Plan $r4n
+Check ((-not [bool]$r4n.tickets['9'].bootEnded) -and [bool]$r4n.tickets['7'].bootEnded -and ($null -ne $r4ns) -and ([long]$r4ns.from -eq -500) -and ([long]$r4ns.to -eq -2000) -and ((Get-R4RaiseText $r4np) -ceq '1:300')) ('(11) F1 guard: a move ACKED under the current boot (span -500 to -2000) still gives its own span and a raise of 300 (|-500| - 200), not the span of boot 1 (raise [' + (Get-R4RaiseText $r4np) + '])')
+# the tick plus SET_COUNT 0 stays the way to a believed position: after it the nozzle is homed and no raise is planned either way
+$r4t = New-R4SpanWorld 500 'reboot'
+Send-R3 $r4t (New-R4St 2 4 4 0 1 1) $false
+Check ((@((Get-HeadPlcInitState $r4t.st.fields $r4t.tickets 8 $true).homed) -contains 1) -and ($null -eq (Get-HeadPlcAbortSpan $r4t.tickets 0))) '(11) F1: once the PLC reports COUNT_VALID set again for the rebooted nozzle (the tick and an accepted SET_COUNT 0 are what do that) it is homed from its count, and the dead ticket still gives no span'
+
+# (b) F2: the DONE sweep and the wait. The sequence of the check: ticket 7 ACKED (SEQ 7) under boot 1, an ST of boot 2 with DONE_SEQ 0, then an ST of boot 2 with DONE_SEQ 7, the axis DONE bit set and ABORTED clear.
+function New-R4DoneWorld([bool]$boot) {
+    Reset-HeadPlcSuspectState
+    $script:r3Now = 1000.0
+    $hl = New-HeadLinkState
+    Send-R3 $hl (New-R4St 1 6 6 0 1 1) $false
+    $null = Add-R3Move $hl 7 7
+    Send-R3 $hl (New-R4St 1 6 7 1 1 1 0 0 0 '-1500:0:0:0:0:0:0:0') $false
+    if ($boot) { Send-R3 $hl (New-R4St 2 0 0 0 0 1 0 0) $false }
+    return $hl
+}
+function Invoke-R4DonePass($hl) {
+    $before = Update-HeadPlcDone $hl.tickets $hl.st.fields $hl
+    Send-R3 $hl (New-R4St $(if ([bool]$hl.tickets['7'].bootEnded) { 2 } else { 1 }) 7 7 0 1 1 1 0) $false
+    $after = Update-HeadPlcDone $hl.tickets $hl.st.fields $hl
+    return @{ before = [int]$before; after = [int]$after }
+}
+$r4d = New-R4DoneWorld $true
+$r4dEnded = ([bool]$r4d.tickets['7'].bootEnded -and ([string]$r4d.tickets['7'].state -ceq 'ACKED'))
+$r4dPass = Invoke-R4DonePass $r4d
+$r4dRep = Get-HeadPlcDoneReport $r4d.tickets['7'] $r4d.st.fields 0
+$r4dWait = Get-HeadPlcZWaitState $r4d.tickets 7
+Check ($r4dEnded -and ($r4dPass.before -eq 0) -and ($r4dPass.after -eq 0) -and ([string]$r4d.tickets['7'].state -ceq 'ACKED') -and (@($r4d.journal).Count -eq 0)) ('(11) F2: a ticket of boot 1 is not moved to DONE by an ST of boot 2 that reaches its SEQ with the DONE bit set and ABORTED clear: it stays ACKED and no head.plc_ticket row is queued (sweep moved ' + $r4dPass.before + ' then ' + $r4dPass.after + '; state ' + [string]$r4d.tickets['7'].state + '; rows ' + @($r4d.journal).Count + ')')
+Check ((-not [bool]$r4dRep.done) -and ([string]$r4dRep.why -ceq 'boot_ended')) ('(11) F2: the DONE rule answers not done, boot_ended, for it (' + [string]$r4dRep.why + ')')
+Check (([string]$r4dWait.state -ceq 'refused') -and ([string]$r4dWait.code -ceq 'head_plc_ticket_lost') -and ([string]$r4dWait.why -match 'restart')) ('(11) F2: the wait on it reads a lost move (refused / head_plc_ticket_lost, and the reason says the head PLC restarted), not done and not a wait: ' + [string]$r4dWait.state + ' / ' + [string]$r4dWait.code + ' / ' + [string]$r4dWait.why)
+# the control: the same ticket with no boot change goes DONE with its row, and the wait reads done
+$r4k = New-R4DoneWorld $false
+$r4kPass = Invoke-R4DonePass $r4k
+$r4kWait = Get-HeadPlcZWaitState $r4k.tickets 7
+Check ((-not [bool]$r4k.tickets['7'].bootEnded) -and ($r4kPass.after -eq 1) -and ([string]$r4k.tickets['7'].state -ceq 'DONE') -and (@($r4k.journal).Count -eq 1) -and ([string]$r4k.journal[0].state -ceq 'DONE') -and ([string]$r4kWait.state -ceq 'done')) '(11) F2 guard: the same ticket with no boot change goes DONE by the sweep, queues its one row, and the wait reads done (the DONE rule of section 2.4 is unchanged)'
+# a ticket of the current boot that is still running is still waited for (the lost reading is for the mark only)
+$r4w2 = New-R4DoneWorld $false
+$r4wait2 = Get-HeadPlcZWaitState $r4w2.tickets 7
+Check (([string]$r4wait2.state -ceq 'wait') -and ([string]$r4wait2.code -ceq '')) '(11) F2 guard: an ACKED ticket with no mark, still running in its own boot, is still waited for'
+
+Test-MutantW 'abort-span-reads-a-boot-ended-ticket' 'Get-HeadPlcAbortSpan' '    if ([bool]$newest.bootEnded) { return $null }' '    $null = 0' @(
+    @{ name = 'the-span-of-a-ticket-of-an-earlier-boot-is-not-read'; run = { $w = New-R4SpanWorld 500 'reboot'; $null -eq (Get-HeadPlcAbortSpan $w.tickets 0) } },
+    @{ name = 'the-plan-offers-no-raise-after-the-boot-for-seq-3'; run = { $w = New-R4SpanWorld 3 'reboot'; $p = Get-R4Plan $w; ((Get-R4RaiseText $p) -ceq '') -and (@($p.no_span) -contains 1) } }
+)
+Test-MutantW 'done-sweep-ignores-the-boot-mark' 'Get-HeadPlcDoneReport' '    if ([bool]$ticket.bootEnded) { return @{ done = $false; why = ''boot_ended'' } }' '    $null = 0' @(
+    @{ name = 'the-sweep-does-not-move-a-ticket-of-an-earlier-boot'; run = { $w = New-R4DoneWorld $true; $p = Invoke-R4DonePass $w; ($p.after -eq 0) -and ([string]$w.tickets['7'].state -ceq 'ACKED') -and (@($w.journal).Count -eq 0) } },
+    @{ name = 'the-report-says-boot-ended'; run = { $w = New-R4DoneWorld $true; Send-R3 $w (New-R4St 2 7 7 0 1 1 1 0) $false; (Get-HeadPlcDoneReport $w.tickets['7'] $w.st.fields 0).why -ceq 'boot_ended' } }
+)
+Test-MutantW 'wait-z-reads-a-boot-ended-ticket-as-open' 'Get-HeadPlcZWaitState' '    if (($s -ceq ''ACKED'') -and [bool]$t.bootEnded) {' '    if ($false) {' @(
+    @{ name = 'the-wait-on-a-ticket-of-an-earlier-boot-is-lost'; run = { $w = New-R4DoneWorld $true; $x = Get-HeadPlcZWaitState $w.tickets 7; ([string]$x.state -ceq 'refused') -and ([string]$x.code -ceq 'head_plc_ticket_lost') } }
+)
+
+# (c) F3, a recorded open item (docs/SAFETY-RESIDUALS.md, 2026-11-07, "narrow check of fix chain 3: fixes, headplc", item 3). The valve belief is NOT changed by this chain: an ACKED valve-ON ticket of an earlier boot
+# stays believed ON until ACK_SEQ reaches its SEQ, which a rebooted PLC (ACK_SEQ restarts at 0) may never do. What it should be believed after a boot is the owner's question (recommended: unknown until a
+# status read-back or an operator declaration), so this check PINS the answer of the present code and says so: a change to it must be made on purpose, with the owner's answer, and this check changed with it.
+function New-R4ValveWorld([bool]$boot) {
+    Reset-HeadPlcSuspectState
+    $script:r3Now = 1000.0
+    $hl = New-HeadLinkState
+    Send-R3 $hl (New-R4St 1 499 499 0 1 1) $false
+    $t = New-HeadPlcTicket 9 'WRITING' '' 'VALVE_SET'
+    $t.kind = 'valve'; $t.value = [long]1; $t.mask = [long]1
+    $hl.tickets['9'] = $t
+    Send-R3 $hl 'RES id=9 st=ACKED seq=500' $false
+    Send-R3 $hl (New-R4St 1 499 500 0 1 1 0 1 1) $false
+    if ($boot) { Send-R3 $hl (New-R4St 2 0 0 0 0 1 0 1 0) $false }
+    return $hl
+}
+$r4v0 = New-R4ValveWorld $false
+Check (Get-HeadPlcBelievedValveOn $r4v0.tickets 1 $r4v0.st.fields 0.0) '(11) F3 guard: an ACKED valve-ON ticket in its own boot, VALVE_STATE reading 1, is believed ON'
+$r4v = New-R4ValveWorld $true
+Check ([bool]$r4v.tickets['9'].bootEnded -and ([string]$r4v.tickets['9'].state -ceq 'ACKED') -and ([long]$r4v.st.fields['valve_state'] -eq 0) -and (Get-HeadPlcBelievedValveOn $r4v.tickets 1 $r4v.st.fields 0.0)) '(11) F3 (RECORDED OPEN ITEM, pinned not fixed): after a PLC boot (ACK_SEQ 0, VALVE_STATE 0) the ticket is marked and still ACKED, and nozzle 1 is still believed ON; what it should be believed is the owner''s question'
+Test-MutantW 'open-item-valve-belief-reads-the-boot-mark' 'Get-HeadPlcBelievedValveOn' '    if (($null -ne $acked) -and ((([long]$acked.value) -band $bit) -ne 0)) {' '    if (($null -ne $acked) -and (-not [bool]$acked.bootEnded) -and ((([long]$acked.value) -band $bit) -ne 0)) {' @(
+    @{ name = 'the-pinned-answer-of-the-open-item-changes-with-the-one-condition'; run = { $w = New-R4ValveWorld $true; [bool](Get-HeadPlcBelievedValveOn $w.tickets 1 $w.st.fields 0.0) } }
+)
+
+# (d) N3 (a): Set-HeadPlcLinkLine marks nothing on the first status of a link (no status before it), and a status of boot 0 is a status (the guard is 0 or more).
+function New-R4PlainTicket([long]$ackBoot) {
+    return @{ id = [long]7; kind = 'move'; op = 'MOVE_ABS'; state = 'ACKED'; axes = @(0); targets = @([long]-4000); hostTarget = [long]4000; seq = [long]500; ackBoot = $ackBoot; spans = @(); journaled = $false }
+}
+function Get-R4FirstStatusMark {
+    $script:r3Now = 1000.0
+    $hl = New-HeadLinkState
+    $hl.tickets['7'] = New-R4PlainTicket 1
+    Send-R3 $hl (New-R4St 3 2 2 0 1 1) $false
+    $first = [bool]$hl.tickets['7'].bootEnded
+    Send-R3 $hl (New-R4St 3 2 2 0 1 1) $false
+    $same = [bool]$hl.tickets['7'].bootEnded
+    Send-R3 $hl (New-R4St 4 0 0 0 0 1) $false
+    return @{ first = $first; same = $same; later = [bool]$hl.tickets['7'].bootEnded }
+}
+function Get-R4BootZeroMark {
+    $script:r3Now = 1000.0
+    $hl = New-HeadLinkState
+    Send-R3 $hl (New-R4St 0 499 499 0 1 1) $false
+    $null = Add-R3Move $hl 7 500
+    Send-R3 $hl (New-R4St 0 499 500 0 1 1) $false
+    $same = [bool]$hl.tickets['7'].bootEnded
+    Send-R3 $hl (New-R4St 1 0 0 0 0 1) $false
+    return @{ ackBoot = [long]$hl.tickets['7'].ackBoot; same = $same; later = [bool]$hl.tickets['7'].bootEnded }
+}
+$r4f = Get-R4FirstStatusMark
+Check ((-not $r4f.first) -and (-not $r4f.same) -and $r4f.later) ('(11) N3: a ticket with a recorded boot on a link with no status is not marked by the first status (boot 3), nor by a repeat of it, and is marked by the next boot change, 3 to 4 (first ' + $r4f.first + ', repeat ' + $r4f.same + ', later ' + $r4f.later + ')')
+$r4z = Get-R4BootZeroMark
+Check (($r4z.ackBoot -eq 0) -and (-not $r4z.same) -and $r4z.later) ('(11) N3: a ticket ACKED under BOOT_COUNT 0 is marked by the status of boot 1 and not by a repeat of boot 0: a status of boot 0 is a status (ackBoot ' + $r4z.ackBoot + ', repeat ' + $r4z.same + ', later ' + $r4z.later + ')')
+Test-MutantW 'boot-change-needs-a-prior-status' 'Set-HeadPlcLinkLine' '($prevBoot -ge 0) -and ' '' @(
+    @{ name = 'the-first-status-of-a-link-marks-nothing'; run = { $m = Get-R4FirstStatusMark; (-not $m.first) -and $m.later } }
+)
+Test-MutantW 'boot-zero-is-not-a-status' 'Set-HeadPlcLinkLine' '($prevBoot -ge 0)' '($prevBoot -gt 0)' @(
+    @{ name = 'a-change-from-boot-0-marks-the-ticket'; run = { $m = Get-R4BootZeroMark; ($m.ackBoot -eq 0) -and $m.later } }
+)
+
+# (e) N3 (b): the order inside Test-HeadPlcTicketInFlight. The status comes first: with no status, or a status without BUSY or DONE_SEQ, or a ticket with no SEQ, an ACKED ticket is in flight whether or not
+# it is marked (fail closed, as Test-HeadPlcAxisPending is without a status). With a complete status the mark wins over BUSY and DONE_SEQ (the rebooted PLC's numbers are not the old ticket's).
+function New-R4MoveTicket([bool]$marked, [long]$seq = 500) {
+    $t = @{ id = [long]1; kind = 'move'; op = 'MOVE_ABS'; state = 'ACKED'; axes = @(0); seq = $seq }
+    if ($marked) { $t.bootEnded = $true }
+    return $t
+}
+$r4m = New-R4MoveTicket $true
+$r4u = New-R4MoveTicket $false
+Check (Test-HeadPlcTicketInFlight $r4m $null 0) '(11) N3: a marked ACKED ticket with no status is in flight (fail closed; the old order released it)'
+Check ((Test-HeadPlcTicketInFlight $r4m @{ busy = '0' } 0) -and (Test-HeadPlcTicketInFlight $r4m @{ done_seq = '2' } 0) -and (Test-HeadPlcTicketInFlight $r4m @{ cv = '1' } 0)) '(11) N3: a marked ACKED ticket under a status without DONE_SEQ, without BUSY, or without both is in flight'
+Check (Test-HeadPlcTicketInFlight (New-R4MoveTicket $true -1) @{ busy = '0'; done_seq = '2' } 0) '(11) N3: a marked ACKED ticket with no SEQ is in flight (fail closed)'
+Check ((-not (Test-HeadPlcTicketInFlight $r4m @{ busy = '0'; done_seq = '2' } 0)) -and (-not (Test-HeadPlcTicketInFlight $r4m @{ busy = '1'; done_seq = '2' } 0)) -and (-not (Test-HeadPlcTicketInFlight $r4m @{ busy = '0'; done_seq = '600' } 0))) '(11) N3: with a complete status the mark wins: a marked ACKED ticket is not in flight whatever BUSY (axis 0 busy or idle) and DONE_SEQ (short of its SEQ or past it) say'
+Check ((Test-HeadPlcTicketInFlight $r4u $null 0) -and (Test-HeadPlcTicketInFlight $r4u @{ busy = '1'; done_seq = '2' } 0) -and (Test-HeadPlcTicketInFlight $r4u @{ busy = '0'; done_seq = '2' } 0) -and (-not (Test-HeadPlcTicketInFlight $r4u @{ busy = '0'; done_seq = '600' } 0))) '(11) N3 guard: the unmarked ticket is unchanged (in flight with no status, while BUSY, while DONE_SEQ is short of its SEQ; not in flight once idle and DONE_SEQ is past it)'
+Check ((Test-HeadPlcInitPending @{ '1' = $r4m } $null 0) -and (Test-HeadPlcAxisPending @{ '1' = $r4m } 0 $null)) '(11) N3: Test-HeadPlcInitPending and Test-HeadPlcAxisPending now agree for a marked ticket with no status (both pending)'
+Test-MutantW 'boot-mark-read-before-the-status' 'Test-HeadPlcTicketInFlight' '    if (($busy -lt 0) -or ($doneSeq -lt 0) -or ([long]$t.seq -lt 0)) { return $true }' '    if ((-not [bool]$t.bootEnded) -and (($busy -lt 0) -or ($doneSeq -lt 0) -or ([long]$t.seq -lt 0))) { return $true }' @(
+    @{ name = 'a-marked-ticket-with-no-status-is-in-flight'; run = { Test-HeadPlcTicketInFlight (New-R4MoveTicket $true) $null 0 } },
+    @{ name = 'a-marked-ticket-under-a-status-without-done-seq-is-in-flight'; run = { Test-HeadPlcTicketInFlight (New-R4MoveTicket $true) @{ busy = '0' } 0 } }
+)
+Test-MutantW 'boot-mark-read-after-the-busy-test' 'Test-HeadPlcTicketInFlight' '    if ([bool]$t.bootEnded) { return $false }' '    if ([bool]$t.bootEnded -and ((($busy -shr $axis) -band 1) -eq 0)) { return $false }' @(
+    @{ name = 'a-marked-ticket-on-a-busy-axis-is-not-in-flight'; run = { -not (Test-HeadPlcTicketInFlight (New-R4MoveTicket $true) @{ busy = '1'; done_seq = '2' } 0) } }
 )
 $script:r3Now = 0.0
 Reset-HeadPlcSuspectState

@@ -830,7 +830,10 @@ Thresholds below are engineering judgement, not from a source.
   rated output) and the date. The supply's display is not a measurement: it is reported to show 1.5 times its
   setting. Then check every other board on that supply against the measured value, from its own label and silk (the
   Z driver board, reported to have 25 V capacitors, the valves, the 4-channel R driver board, reported to have VM 6 to
-  28 V on its silk), and connect none whose limit is below it. The thresholds of 6.2 step 2 for a 24 V supply stand (FAIL above 25.0 V,
+  28 V on its silk), and connect none whose limit is below it. A nominal rating is not a limit: for the valves, whose label
+  gives `DC24V` and no limit, read the tolerance or maximum that the valve's data sheet or label states; if none is stated,
+  record "limit not stated", ask the project, and do not connect the valves until the project has answered (no tolerance is
+  chosen here; added in the re-review of fix chain 2, item 17). The thresholds of 6.2 step 2 for a 24 V supply stand (FAIL above 25.0 V,
   investigate above 24.5 V). The PLC's pulse and direction interface should be isolated from the driver side (3.2).
   Bench card A2 carries the steps. A recorded value passes no gate.
 - **R10 (added 2026-11-06).** The 24 V main current (the drivers' motor supply and the valves) must not pass through

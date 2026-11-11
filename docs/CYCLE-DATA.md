@@ -202,6 +202,7 @@ is `Send-Refusal` with the text and the code below. No route writes after a refu
 | `GET /api/feeders` | none | the feeders file's state and the feeders (`feeder_count`, `file`, `exists`, `problem`, `feeders`) | no |
 | `GET /api/cycle/data` | none | the cycle view: `cycle` (complete), `board` (points and surface), `feeders`, `datum_id`, `datum_source`, `z_timing_in_use`, `z_max_down_mm`, `z_pulses_per_mm`, `nozzle_count`, `park`, `load_problems` | no |
 | `GET /api/nozzle/tip-preview` | `nozzle` (1..nozzle_count) and EXACTLY ONE of `id` (1..80, a taught feeder) or `x` and `y` (mm, gantry frame) | **a preview, read only**: the gantry target that would put nozzle N's tip over feeder F's pocket or over the point, and the soft limits of that target. A soft-limit problem is reported as `soft_limit_problem`, not refused. The answer carries `tip_predicted: true`, `offset_measured` (false while the nozzle's offset is not marked calibrated, true for the reference nozzle), `offset_reference` (true for nozzle 1 in the `nozzle_1` frame with offset 0, 0, whose message then says it is the reference nozzle and its place rests on `top_link` alone, instead of "offset is not measured"), `datum_current` (false when the feeder was taught under another datum, or no datum is set now; the answer then names `feeder_datum_id` and `datum_id`, and the message says the target may be off by the datum shift; a point has no datum to check and is current), `motion: false` and `written: false`. It reads `feeders.json` and `nozzle-calibration.json` only: **it moves nothing, writes nothing, reads and sends nothing to the ZMC, and calls neither `Start-GantryMoveTo` nor `Sync-Hardware-State`**. A refusal is the answer itself (`ok: false`, `error`, `code`, `motion: false`, `written: false`); it is not sent through `Send-Refusal`, so it is neither journalled nor set as the last message. It is on the busy allowlist as a read, so it is answered during a run; the allowlist does not check the verb, so a POST to it is answered not found. The tip's place is the calibration's prediction, not a measurement on the machine | no |
+| `GET /api/nozzle/coverage`, `POST /api/nozzle/coverage` | none (GET); a run plan as the JSON body (POST: the same JSON `/api/run/check` takes, at most 4 MiB; an empty body is the same as a GET) | **the nozzle coverage table, read only** (section «The nozzle coverage table»): for every fitted nozzle and every feeder 1..80 the gantry point G that puts the nozzle's tip over the taught pocket (`G = X - top_link - offset`, `Get-RunGantryPoint`, the run check's own function), the distance to the nearest soft limit and which limit it is, whether G is inside (inclusive), the owner's declared pairs, and the provenance of every number (the nozzle's offset: `reference` / `measured` / `factory`; `top_link`'s own source text; whether the pocket was taught under the datum now in force); with a plan (POST) also every part's pick at its feeder and place at its point. The answer carries `prediction: true`, `motion: false`, `written: false`. **It moves nothing, writes nothing, sends no datagram, asks the ZMC nothing, and does not run `Sync-Hardware-State`.** A refusal is the answer itself (`ok: false`, `error`, `code`, `motion: false`, `written: false`), sent with `Send-Json`, not `Send-Refusal` (not journalled, no last message); a throw is journalled as an exception. Codes: `coverage_unavailable`, `coverage_body`, `coverage_plan_invalid` (plus `why`), `coverage_failed`, `coverage_stopped`. **Not on the busy allowlist**, so during a run it is answered `run_busy`. Every position in it is the calibration's prediction, not a measurement on the machine | no |
 | `POST /api/feeder/teach` | `id` (1..80) | records the feeder's position from the gantry now | yes |
 | `POST /api/feeder/depth` | `id` (1..80), `nozzle` (1..nozzle_count) | records the pick depth from the nozzle's commanded depth, referred through its tip delta, after these gates: the feeder is taught; the gantry is settled (not moving, no move awaiting its read-back) and not off target; the nozzle is over the pocket (1.0 mm, by belief); the head has not restarted; the nozzle is not in, or holding, a Z move; its height is known, below home and not over `z_max_down_mm`; it has a tip delta. Reads the gantry counter; moves nothing | yes |
 | `POST /api/feeder/set` | `id`, and any of `angle` (-180..180), `interval` (10..500), `settle` (0..1000), `kind`, `advance`, `enabled`. An empty value is ignored; at least one must be given | sets the feeder's settings; each value is checked before anything is written | no |
@@ -218,6 +219,8 @@ is `Send-Refusal` with the text and the code below. No route writes after a refu
 | `POST /api/cycle/set` | any of `blow_enabled`, `blow_ms` (0..2000), `dwell_pick_ms`, `dwell_place_ms` (0..5000), `hover_mm` (0..42), `place_press_mm` (0..5), `pick_bite_mm` (0..5), `console_presence_pause`. An empty value is ignored; at least one must be given | sets those settings | no |
 
 The preview's refusals (`GET /api/nozzle/tip-preview`) begin `Cycle data refused: ` like the others. Their codes, each with a Persian sentence in `REFUSAL_CODE_FA`: `preview_form` (the form takes EXACTLY ONE of `id` or `x` and `y`, with the nozzle), `nozzle_id`, `feeder_id`, `feeders_file`, `feeder_not_taught`, `bad_target`, `calibration_missing`, `calibration_missing_copy`, `calibration_unreadable`, `calibration_frame`, `top_link_missing` and `offset_missing`. The preview writes no data file and journals nothing, refused or not: a refusal is the route's own answer, so there is nothing to record and nothing to undo.
+
+The coverage route's refusals (`GET` and `POST /api/nozzle/coverage`) are answered with `Send-Json` like the preview's and carry `motion: false` and `written: false`: `coverage_unavailable`, `coverage_body`, `coverage_plan_invalid`, `coverage_failed`, `coverage_stopped`, each with Persian in `REFUSAL_CODE_FA`; while a run is running or pausing the route answers `run_busy` (it is not on the busy allowlist; a PAUSED run is served, `Test-RunBusy` gates only those two states).
 
 Booleans are read as `true`, `false`, `1` or `0` in any case. Numbers are read with the invariant culture.
 
@@ -681,6 +684,159 @@ Persian. Logged in `docs/SAFETY-RESIDUALS.md` (2026-11-11, S2).
 - Not built: re-basing a point from one datum to another (a stale point stays stale: teach it again under the current datum), any write of
   a predicted pocket, a per-nozzle pick table (S3).
 
+## The nozzle coverage table (S3, 2026-11-11)
+
+The owner (2026-11-11): the machine continues on its own system; the head board is out for repair, so there is no Z, no rotation, no vacuum and no top-camera lamp for now, and what is
+missing is that every nozzle must *know where every feeder is and where on the board it must place*. S3 is the **table that lets him SEE it**: for every fitted nozzle and every feeder,
+where the gantry would have to stand for that nozzle's **tip** to be over the feeder's taught pocket; the same for every part of the loaded job (the pick at its feeder, the place at its
+point); how far each of those is from the nearest soft limit and which limit that is; which pairs the owner declared unreachable; and what each number rests on. Everything is built and
+tested offline, against fixtures and a simulator. **Nothing here was run against the machine.**
+
+⚠ **Every position in it is a PREDICTION**: arithmetic from `nozzle-calibration.json` and from pockets taught by eye with the top camera. «Inside the soft limits» is not «safe» and not
+«the nozzle will land there». It measures nothing, it is not a safety function, and the soft limits it reports live only in this host. The page says «پیش‌بینی» wherever it shows a tip position.
+
+### Where it is, and that it is one implementation
+
+- **Server**: `cycle.ps1`, above the `# === RUN EXECUTOR BEGIN` marker (the half that reads and computes, which `scripts/test_run_plan.ps1` holds to a forbidden-command list), `Get-NozzleCoverage`
+  (pure: it reads the facts it is handed), `Get-NozzleCoverageFor` (the route's function: a STOP check, `Get-CoverageFacts`, the plan's shape, the table), `Get-CoverageLeg`, `Get-CoverageMargin`,
+  `Get-CoverageAgreement`, `Get-CoverageOrder`, `Get-CoverageCodes` (every code the answer can carry), `Get-CoverageLimits` (`max_job_rows` 2000), `Limit-CoverageText`, `New-CoverageStoppedAnswer`;
+  and `webui-server.ps1`, the route.
+- **One gantry arithmetic.** A leg of the table is `Get-RunGantryPoint` (`G = X - top_link - offset`, rounded to the micron) and `Test-RunInLimits` (inclusive), the functions the run check
+  (`Test-RunPlanAgainst`) calls. The table has no subtraction of its own (a test reads the function's text and fails on one, and another changes `Get-RunGantryPoint` and watches the table change).
+  The tip's place relative to the gantry counter is `0 - Get-RunGantryPoint(0, 0)`, so it too has no arithmetic of its own.
+- **One reading of the calibration.** `Get-RunCalibrationView` (new, `cycle.ps1`) turns what `Read-CalibFile` returned into the form both callers read: the problem and its reason, the frame, `top_link`, and
+  per nozzle its offset, `reference`, `measured` and `calibrated`. `Test-RunPlanAgainst` was changed to read it (its refusals, their codes and their order are unchanged; its tests pass as before), and
+  `Get-NozzleCoverage` reads the same, so the run check and the table cannot drift apart: one reading of the file, two callers.
+- **One plan format.** A job is sent as the run plan `/api/run/check` takes (the page's `buildRunPlan`, `Test-RunPlanShape` on the server). A plan never carries a gantry position (a plan with a gantry
+  field is refused by the same shape check); the server works every G out. The page fixture `scripts/fixtures/run_plan_page.json` is accepted as it is.
+- **One declared list and one datum rule.** `Find-RunDeclaredReach` over `Get-DeclaredReach` (nozzle 8 on feeders 1-6 and 41-46, nozzle 1 on 34-40 and 74-80) and `Test-RunOtherDatum` (a pocket taught
+  under a different datum id is old unless both are `switch_home`; no datum in force compares nothing).
+
+### What it reads, what it writes, what it moves
+
+- **Reads** `nozzle-calibration.json` and `feeders.json` through the server's own readers, and the soft limits, the datum in force and the nozzle count from the server's own variables.
+- **Writes nothing, sends nothing, moves nothing.** No datagram to either board, no ZMC command and no ZMC counter read, no `Sync-Hardware-State`, no file, no journal row except a throw
+  (`Write-JournalException`, the one journal call in the route). The test fails if the route's or the functions' text names a sender, a mover, a stop, a writer, `Send-Refusal` or a sleep.
+- **Not on the busy allowlist.** `Get-RunBusyRefusal` is default-deny, and a large plan's table would hold the server's one thread (the tick, the step boundary, the STOP) for longer than a run should be
+  held for a screen: while a run is **running or pausing** the route answers `run_busy` (a **paused** run is served: `Test-RunBusy` gates only `running` and `pausing`), and the card says so in its own words (nothing
+  needs stopping; the table is just not served meanwhile; the generic `run_busy` text tells the person to pause or press STOP, which is wrong for a screen). The page also does not ask on its own while the server's
+  run is live (`prdRunLive`), because a refusal is a journal row. (The tip preview, which is a single leg, *is* allowlisted.)
+- **`$script:busyWhat`** names the work (`reading the nozzle coverage table (nothing moves)`) while it runs and is restored in a `finally`, a throw included.
+- **A STOP is served at the next poll** (`Test-RunPlanStopPoll`: before anything is read, while the plan's shape is read, and **exactly once for every `poll_every` (50) parts of the job**: at the 50th, the 100th, the
+  150th and not before, a test counts them): the table is not sent and the answer is `coverage_stopped`. ⚠ `Test-StopRequested` answers any *other* request that is waiting at a poll point `Busy:` and journals a
+  refusal for it; it does not queue it. A job table's POST is therefore long work during which a request from the page (a jog, a teach) is refused and journalled: **the page never sends the job on its own**
+  (opening the tab reads the table, a GET, and only the person's press of «جدول کار بارگذاری‌شده» sends the plan). Time, measured once under `pwsh` 7 in the test: a job of 2300 parts took 3.4 to 3.7 s (a plan may hold 5000 parts); Windows PowerShell 5.1 is **not** measured and is likely slower, so a 5000-part
+  plan may hold the server's thread for tens of seconds there (open point).
+
+### The answer
+
+`kind: 'nozzle_coverage'`, `ok`, `stopped`, `invalid`, `why`, `prediction: true`, `motion: false`, `written: false`, then
+
+| field | what it holds |
+|---|---|
+| `limits`, `datum` | the soft limits (`x_min`, `x_max`, `y_min`, `y_max`) and the datum in force (`id`, `source`, `set`) |
+| `calibration` | `problem` (`''`, `calib_unreadable` or `calib_frame`), `why`, `missing`, `frame`, `top_link_missing`, `top_link` (`x_mm`, `y_mm`, `source`, `source_kind`: `imprint` when the file's own source text starts with `imprint`, `text` for any other text, `none` for no text) |
+| `feeders_problem`, `declared_reach`, `feeder_count`, `fitted` | the feeders file's reader's words (`''` when read), the owner's declared list, 80, the fitted nozzle numbers |
+| `nozzles` | one per fitted nozzle: `offset_x_mm`, `offset_y_mm`, **`offset_state`** (`reference`, `measured`, `factory`, `missing`, `unavailable`), the file's own `offset_source` text, `calibrated`, `tip_dx_mm` / `tip_dy_mm` (the **predicted** tip less the gantry counter, `top_link + offset`), `blank` |
+| `feeders` | one per feeder 1..80: `taught`, **`enabled`** (the feeder's own switch in `feeders.json`, the run check's `[bool]` reading; a feeder with no record is on; `null` when the file was not read; **shown, not applied**: see the job section), the taught point, `xy_source`, `datum_id`, `datum_source`, `taught_old_datum`, `datum_state` (`current`, `old`, `no_datum`) |
+| `cells` | one per feeder per fitted nozzle, in a fixed order (feeder 1 to 80, nozzle within): `state` (`ok`, `out`, `declared`, `blank`), `blank`, `declared`, `agreement`, `gx`, `gy`, `margin_mm`, `margin_edge`, `in_limits`, `violations` |
+| `per_nozzle`, `counts` | per nozzle `ok`, `out`, `declared`, `not_taught`, `no_data`, `total`, the smallest margin with its feeder and its limit; the same totals |
+| `order` | the nozzle-order block (below) |
+| `job` | `null` for a GET; for a POST: `parts`, `rows_shown`, `rows_truncated`, `counts` (`ok`, `out`, `declared`, `blank`), `per_nozzle`, and `rows` |
+
+**Cells.** `margin_mm` is the distance from G to the nearest soft limit: positive inside, **0 on a limit (a limit itself is inside, as `Test-RunInLimits` has it, and never `-0`)**, negative outside by how far
+G is past the limit it is furthest beyond; `margin_edge` names that limit, the first in the order `x_min`, `x_max`, `y_min`, `y_max` when two are equally near. G is rounded to the micron **before**
+it is compared. `violations` lists the limits G is past (empty exactly when `in_limits`; always a JSON list, also with one element or none).
+
+**A cell is `declared` whenever the owner declared the pair unreachable**, whatever the arithmetic says, taught or not, with or without a readable calibration (his word wins, as in the run check); its
+numbers are still given when they can be worked out, and `agreement` says how the arithmetic stands against his word: `agrees` (G falls past the very end of the X travel the declaration describes: side
+`min` is the low-X end), `other` (outside the limits, but not at that end: the pocket or a limit is suspect), `disagrees` (inside the limits, which contradicts him: `top_link`, the offset, the pocket or a limit is
+wrong, or there is an obstacle the limits do not know) or `unknown` (no G could be worked out). Otherwise a cell is `blank` when no G can be worked out, `ok` when G is inside, `out` when it is not.
+
+**Why a cell is blank** (`blank`, the first of these that applies): `calib_missing` (no `nozzle-calibration.json`), `calib_unreadable` (it cannot be read; the reader's words are in `calibration.why`),
+`calib_frame` (the offsets are still in the old top-camera frame), `top_link_missing` (no usable `top_link`), `feeders_unreadable` (`feeders.json` cannot be read; then no feeder is called taught or untaught and
+`counts.feeders_untaught` is `null` rather than 80), `offset_missing` (no usable offset for that nozzle), `feeder_not_taught` (no pocket: absent from the file, or one coordinate missing). A part adds
+`bottom_side_part` (the machine places the top side only) and `nozzle_not_fitted`. ⚠ **The order is not the same for a part's pick leg** (pinned by a test, as built): the calibration problems first, then the
+nozzle's own `offset_missing` (on both legs: the place leg needs only the offset), and only then `feeders_unreadable` and `feeder_not_taught` on the pick leg. So a part whose nozzle has no offset says `offset_missing`
+on both legs even when `feeders.json` cannot be read, and a part with an offset has its place leg and a pick leg that says `feeders_unreadable`; a *cell* checks the feeders file before the offset. `Get-CoverageCodes` lists every code the answer can carry, and a test makes each one by a fixture.
+
+### Provenance: what «measured» means
+
+- **`reference`**: nozzle 1 in the `nozzle_1` frame with offset 0, 0 (`Test-NozzleXyReference`): by definition, neither measured nor unmeasured (the S1 rule). A hand-edited nozzle 1 offset that is not 0, 0 is **not** the reference.
+- **`measured`**: the calibration file's own **`calibrated`** flag for that nozzle, nothing more. It is the flag the tip preview and the run check read (`$nz.calibrated -eq $true`), and it also stands for the bottom-camera
+  focus having been measured. ⚠ PowerShell's `-eq $true` also accepts the *text* `true` (and the number 1) in a hand-edited file; the table keeps the server's one rule and does not invent a stricter one.
+- **`factory`**: not calibrated: the maker's seed, never measured on this machine.
+- **`missing`** (the file has no usable offset for the nozzle) and **`unavailable`** (the calibration could not be read at all).
+- **`top_link` has no measured flag.** Its provenance is the free text of its `source` («imprint, top camera ...», `source_kind` `imprint`; any other text is `text`; none is `none`). It is the one number every
+  nozzle's place on the board rests on, and nothing vouches for it.
+- **The datum**: `taught_old_datum` and `datum_state` use the run check's own rule. A pocket taught under another datum may have moved; its cell is still computed and is marked, never hidden.
+
+### The nozzle-order block (display only)
+
+For one gantry point, nozzle n's tip stands at `G + top_link + offset_n`, so along X the order of the tips is the order of `top_link.x + offset_x`. `order` gives each nozzle's predicted tip, the gaps between neighbours,
+the direction (`ascending`, `descending`, `mixed` with its `crossings`, `single`, `unknown`), the nozzles with no tip (`unplaced`), and whether the owner's declared reach agrees with it (the nozzle that cannot reach the
+low-X end should have its tip at a higher X than the one that cannot reach the high-X end). `state` is `ok` when ascending and not disagreeing with the declaration, `check` otherwise, `unknown` with fewer than two tips.
+**It is shown and gates nothing**: no cell, no plan and no run is refused or changed by it.
+
+### The job
+
+A POST carries the run plan. Every part has a **pick leg** (G for its feeder's pocket) and a **place leg** (G for its point), each with its own margin, edge and in-limits, and a state: `declared` (the owner's pair),
+else `out` (either leg is outside), else `blank` (either leg cannot be worked out, with the reason on that leg), else `ok`. A bottom-side part is blank and is not looked up in the declared list. Every row also carries `pick_datum` (the pick feeder's `datum_state`, `''` for a feeder with no record) and its plan `board_k` (from 0; the page shows the
+board from 1 and exports both). ⚠ **A job row has no `enabled`**: a part from a feeder switched off in `feeders.json` has its numbers as usual and the run check is what refuses it (`feeder_disabled`); the feeder's row
+of the table does say `enabled: false`, and the page badges it. Counts and the
+per-nozzle summary cover **every** part; the **rows listed are the first 2000** (`Get-CoverageLimits.max_job_rows`, so that the answer and the tick are bounded) and `rows_truncated` says when that cut some. The page draws
+300 rows and says so; its exports carry every row the server sent. A row's `ref` is carried as the plan wrote it (control characters replaced, 64 characters).
+
+### The page: the card «پوشش نازل × فیدر»
+
+In the feeders tab, between the reach card and the feeders-and-heights card; the `// === COV BEGIN ===` ... `// === COV END ===` block of `webui/index.html` (every name `cov` / `COV`). **The page recomputes nothing**: it
+draws what the server answered (a test fails if the block names the REACH block's arithmetic or subtracts a calibration number), so there is one gantry arithmetic, on the server.
+
+- **Reads**: «خواندن جدول فیدرها از سرور» is a GET; «جدول کار بارگذاری‌شده (هر قطعه)» is a POST of `buildRunPlan({ mode: 'air', batch: 1, coverage: true })`. The `coverage` option leaves out **one** refusal of the
+  plan's builder (the declared pairs, which this card *shows* as ⛔ instead of stopping at): every other problem of the job still stops the plan and nothing is sent. Both go through `serverFetch` (so STOP aborts them),
+  one in flight at a time (a second press is refused with a sentence, not queued); no timer, no poll. **Opening the tab draws what is held and reads the TABLE again (a GET): it never re-sends the job** (see the STOP
+  bullet above), and while the server's run is running or pausing it asks nothing and says why. An explicit press still asks.
+- **The matrix**: 8 nozzles × 80 feeders as 640 buttons, **colour and text** (`cov-ok` ✓ and the margin in mm, `cov-out` ✗ and the negative margin, `cov-declared` ⛔, `cov-blank` — for a pocket not taught or ؟ for another reason,
+  the reason in the cell's title). A feeder not taught is badged, a pocket taught under another datum is badged ⚠, a feeder switched off in `feeders.json` is badged «غیرفعال» (its cells are unchanged: the table shows the switch, the run check applies it).
+  A margin is written to one decimal, **except** that one the rounding would turn into zero keeps its sign and three decimals (a point a micron outside a limit is «✗ -۰٫۰۰۱», never the «۰» of a point exactly on it). Click a cell: its numbers (the pocket and how it was taught, `top_link` and its source, the offset and
+  its provenance, G, the predicted tip, the margin and which limit, the declared pair and how the arithmetic stands against it).
+- **The per-nozzle summary** (reachable / out of limits / declared-unreachable / not taught / no data, with the smallest margin), the **provenance chips** per nozzle (reference, measured, factory), for `top_link`
+  and for the datum (green only when feeders were taught, the file was read, and every taught pocket was compared and is current under a datum in force; with no datum, no feeders file or no taught feeder nothing was
+  compared and the chip says so), the **order block** (it earns its ✓ only from offsets somebody measured or from the reference nozzle: while a factory seed is in the row the lines carry a bullet and a ⚠ line says the order
+  proves nothing), record and datum sources in Persian (a source the page has no Persian for is shown as it is, never hidden), and the **job** (a per-nozzle summary and a table of the parts with a filter: all / problems / out / declared / blank).
+- **Stale is not shown, not exported.** The job part remembers the job text and the fiducial read it was made for, **and a fingerprint of what its numbers rest on** (the limits, the datum, the calibration, the declared pairs,
+  the nozzles with their offsets and provenance, the feeders with their pockets, switches and datum). When the job or the fiducial read changes, or a later read of the table finds any of those different, the card says
+  which of the two it was (two texts), draws no row and exports none; the table itself is exported as read. A fingerprint is not a diff: a later read that differs only in a count leaves the job current.
+- **Exports** (generated in the page from what the server answered; nothing is sent): a CSV of the 640 cells, a CSV of the parts, and a JSON of the same rows. The CSV has a BOM and CRLF, **digits are ASCII with a point and at
+  most six decimals**, a text that a spreadsheet would read as a formula (it starts with `=`, `+`, `-`, `@`, a tab or CR) gets a leading apostrophe, a field with a comma, a quote or a line break is quoted. The JSON keeps
+  every name as the server sent it and says `prediction: true`, `read_at` (the table) and `job_read_at` (the job part, which a later table read does not move). CSV and JSON hold the same rows, column for column (`COV_CELL_COLS`, `COV_JOB_COLS`:
+  the cells gain `feeder_enabled` and `feeder_xy_source`, the parts `board` (from 1) beside `board_k` (the plan's own, from 0)).
+- **Refusals** are shown in Persian under their codes (`coverage_*` and `run_busy` in `REFUSAL_CODE_FA`; `run_busy` with the card's own text, as a warning); a lost, garbled, aborted or foreign answer keeps what was read before and says it may be stale; a body that
+  says it moved or wrote something, or is not a prediction, is not taken for the table.
+
+### What it does **not** do
+
+- It measures nothing and does not check the gantry counter's scale. Where a tip really lands is what a person sees through the camera. «✓» means «inside the soft limits of this arithmetic», not safe, not clear of the
+  feeder, not reachable by the nozzle's mechanics.
+- It does not make any nozzle's offset measured and does not change `calibrated`, `top_link` or any file.
+- The soft limits it reports are enforced by nothing but this host (no controller, no drive limit); the table only reports them.
+- The declared pairs are the owner's word and the only mechanical knowledge it has; every other obstacle (a feeder body, the rail, a clamp) is unknown to it.
+- It does not read the ZMC or the board, so it does not know where the gantry is, whether it is homed, or whether the datum in force is the one the pockets were taught under except by the id the server holds.
+- It adds no gate: no run, no move, no plan is refused or changed because of a cell.
+- Not verified: Windows PowerShell 5.1, a real browser (the downloads), and anything on the machine.
+
+### Decisions and assumptions taken for hamed (S3)
+
+1. **Not on the busy allowlist** (a run is a reason to keep the server's one thread for the run), so it is refused while a run is running or pausing and served while it is paused. Say if he wants it readable during a run; it would need a bound on the plan size and the poll.
+2. **«measured» is the file's `calibrated` flag**, as everywhere else in the server (including its acceptance of the text `true`). Tightening that to a real boolean would change the tip preview and the run check too.
+3. **Rows: 2000 listed by the server, 300 drawn**, counts for all. A plan may hold 5000 parts.
+4. **The order block is display only.** It does not gate; he can decide whether a mixed order should.
+5. **A declared pair is shown, not refused, on this card** (the run check and the planner still refuse it); the page's builder has one option for this and no other refusal is skipped.
+6. **Page / server parity** assumes the page's `buildRunPlan` and the server's `Test-RunPlanShape` agree on the format, as `scripts/test_run_plan.ps1` and `scripts/test_run_page.mjs` pin with one shared fixture.
+7. **A feeder's `enabled` is shown, not applied.** The table says where a nozzle would stand; whether the run check would let that feeder be used is the run check's (`feeder_disabled`). A job row has no `enabled` (open point: say if he wants a part from a switched-off feeder to be marked in the job table).
+8. **Boards are counted from 1 on the screen** and from 0 in `board_k` of the plan, and the export has both columns.
+9. **The tab never re-sends the job.** A job table is long work on the server's one thread and a request that lands meanwhile is answered `Busy:` and journalled; the job is read only when he presses its button, and a stale one is hidden, not refreshed.
+
 ## Open for the server (found in the step 16 review, outside that step's files)
 
 - **`/api/status` has no flag for a gantry move still awaiting its read-back.** `Start-GantryMoveTo` sets `$script:gantryTarget`
@@ -805,6 +961,39 @@ Mutation run of the review round: 54 one-line breakages of the page (a guard dro
 value flipped, a label removed, a column cap removed and so on) against `test_feeder_bank.mjs` and `test_feeder_guide_page.mjs`: 53 failed at least one
 test at once; the one that survived (the ± of the question zeroed: a row exactly on a line says ±0.00 either way) got a test with a noisy row and then failed.
 Not covered: a real browser, the real server, the machine, and whether a pocket is where a line says.
+
+`scripts/test_nozzle_coverage.ps1` (S3, 2026-11-11, `pwsh -NoProfile -File scripts/test_nozzle_coverage.ps1 [-WriteFixture]`, run under the same lock) loads the **real** server code with `scripts/lib/load_server.ps1`
+and reads real files in a temp folder of its own through the server's own readers. It checks: that `cycle.ps1` is functions only, UTF-8 with a BOM and LF, holds the coverage code above the executor marker and names no
+command that sends, moves, stops, journals, sleeps or writes, and that the route is found by the parser and runs behind a `Get-Command` guard with no sync, no ZMC command, no sender and no `Send-Refusal`; that there
+is one implementation (the leg is `Get-RunGantryPoint` and `Test-RunInLimits`, the calibration is read by `Get-RunCalibrationView` which the run check reads too, the datum and declared rules are the run check's, by the
+parser and by behaviour: a changed `Get-RunGantryPoint` changes the table); that every code of `Get-CoverageCodes` is produced by a fixture; the base world (8 nozzles × 80 feeders = 640 cells, each equal to an
+independent hand arithmetic written in the test, G of four nozzles by hand, the margins and the nearest limit named, the counts and the per-nozzle summary adding up); provenance (a reference nozzle, a measured
+nozzle and a factory nozzle; a hand-edited nozzle 1 is not the reference; `top_link`'s source kinds and that it has no measured flag); one fixture per blank reason (unreadable, missing and old-frame calibration, no
+`top_link`, no offset for one nozzle, `feeders.json` unreadable or absent, a pocket not taught) and what each leaves answerable; the declared pairs (declared whatever the arithmetic says, with the agreement); the limit
+edge (a G exactly **on** a limit is inside with margin 0 and never `-0`, a micron past is outside with margin `-0.001`, on all four limits; rounding before the comparison; a tie between two limits names the first);
+the datum (a pocket taught under another datum is `taught_old_datum` with the run check's rule, two `switch_home` ids are one frame, no datum in force compares nothing); the order block (ascending, descending, mixed,
+one nozzle, none, the declared reach for and against, an unplaced nozzle); the job (the page's plan fixture is accepted, a gantry field is refused, every leg equals the run check's own positions for the same plan,
+bottom-side, unfitted and untaught parts are blank with their reason, the rows are bounded and the counts are not); the route (GET and POST, every refusal code, a throw journalled as an exception with `busyWhat`
+restored, a STOP at every poll point and none after the last, no refusal through `Send-Refusal`); that nothing is sent (no sender, no stop, no ZMC command, no sync, no file touched, the machine state unchanged,
+nothing journalled), including with the ZMC lost while armed; and that the answer survives `Send-Json`'s depth, keeps its arrays at one element and at none, carries no `-0`, is the same under `fa-IR`, and is
+exactly the golden answer `scripts/fixtures/nozzle_coverage_answer.json` (`-WriteFixture` rewrites it; review the diff). Added in the review round (2026-11-11): the median of the gaps to the exact figure (21.95) and of an even and an odd count; the order block's every branch (descending, mixed against a downward row, level ends, a tie, two nozzles declared on one side, a declared nozzle with no tip, the same nozzle on both sides); the job's per-nozzle margins to the exact numbers by hand; a part's pick datum (`pick_datum`: current, old, none, no datum in force); a bottom-side part blank and not declared; the blank order of a cell against that of a part (they differ on purpose); `Limit-CoverageText` (120 kept, 123 at most, control characters replaced, the 500-character datum id cut to 67); a feeder's `enabled` (false, true, `null` with an unreadable file, its cells unchanged, and the run check's `feeder_disabled` for the same feeder); the view's use by both callers by behaviour (`top_link` moved by 1 mm moves the run check and the table together); the STOP poll counted per 50 parts and ending the job loop at the 50th and the 100th; an ascending row that goes against the declared reach is state `check`; a part names the calibration's problem (or a missing `top_link`) before its nozzle's own missing offset. 271 checks. Not covered: Windows PowerShell 5.1 and the machine.
+
+`scripts/test_nozzle_coverage_page.mjs` (S3, `node scripts/test_nozzle_coverage_page.mjs [page]`) runs the page's one inline script in a node vm against a stand-in DOM, a fake clock and a fake server, **fed the golden answer
+above**. It checks the card (once, in the feeders tab, a read-only badge, five buttons and no motion button, the residuals restated, «پیش‌بینی» on every tip) and the block (one route, a GET and a POST through
+`serverFetch`, no timer, no poll, no arithmetic of its own, markup written through one door, no storage); that every code of `Get-CoverageCodes` (read out of `cycle.ps1`) and every `coverage_*` code of the route has Persian;
+the matrix (640 cells, each colour class **and** text mark equal to the server's cell, the hand-checked cells, the badges, the counts, the per-nozzle rows, the chips, the provenance text, the order block, the click on a cell for
+a taught, a factory, a declared, an untaught and an old-datum pocket); hostile text from a file escaped; the job (the plan built with the coverage option and sent as the run check's format with no gantry position, the rows, the
+filter, a changed job or fiducial read makes it stale and it is neither drawn nor exported, a job that cannot be built sends nothing); the exports (CSV and JSON hold the same rows field for field and equal the server's own
+cells and parts, ASCII digits with a point, a BOM and CRLF, formula-looking and comma and quote and line-break names in the CSV and untouched in the JSON, the 300-row screen cap against 500 exported rows, the truncated list
+said); failure (every refusal code and `run_busy`, a lost, garbled, aborted and foreign answer keeping what was read, STOP, a second press while one is in flight, an unknown code shown as the code); and that nothing is sent
+by an export. Added in the review round: the margin text (a micron outside is «✗ -۰٫۰۰۱», exactly on the limit «✓ ۰»); the feeder switch's badge, detail and CSV column; the sources in Persian and an unknown one shown; the datum chip's five states (green only from one); the order block's tick only from measured offsets; the board counted from 1; the tab opening asks for the table only and never re-POSTs the job; a stale job told apart by reason (the job, or any of seven things a later table read can find different); the tab asking nothing while a run is running or pausing and serving a paused one; `run_busy`'s own text; the card's standing warning restating the residuals before any read; a sticky header. 168 checks. Not covered: a real browser (the download itself, layout) and the machine.
+
+Four existing tests were adjusted, none weakened: `scripts/test_run_page.mjs` takes the COV block out of the names it holds the RPL block's users to, pins that the COV block uses exactly `buildRunPlan` and `rplJobText`, and lists `prdRunLive` among the names the rest of the page may use from the RUN block (the coverage tab does not ask while a run is live);
+`scripts/test_reach_page.mjs` ends the reach card's slice at the new card; `scripts/test_run_busy_allowlist.ps1` lists the coverage route among the routes it knows and pins that it is **not** allowlisted. `scripts/test_stop_during_waits.ps1` (the fourth) got one line, a garbage collection forced before its first timed case, and **no limit changed**: it holds the parsed syntax tree of the whole server and measures wall-clock time against 200 ms, and the first collection after that parse (about 100 ms) fell between the stop's last board frame and `RAPIDSTOP(2)` in «park X, ZMC silent on ?IDLE» (200 to 220 ms against the limit) once a route was added to `webui-server.ps1`, and not before. Re-measured in the review round (2026-11-11), with the line removed and nothing else changed: `RAPIDSTOP(2)` read 212.4, 225.8 and 226 ms against the limit in **3 of 3** runs in this tree. Earlier it was seen to fall there on every run in the repository's own directory and on none in a copy of it, so the effect depends on the machine and the tree and is not claimed to be deterministic; a 512 MB first-generation budget and the forced collection each removed it. A counted or retried collection was considered and not done: it would hide a pause the owner may want to see. This is a harness fix and not a measurement of the machine: a pause of that size in the real server's stop path is possible in principle, and nothing measures it there.
+
+Mutation run of S3 (a `tar` copy of the tree, one line of production code broken at a time, only the two new tests run): 56 one-line breaks, 28 for `scripts/test_nozzle_coverage.ps1` and 28 for `scripts/test_nozzle_coverage_page.mjs`: **56 of 56 are caught, after one survivor and one mutant that did not apply were dealt with**. Server: the leg's own arithmetic without `top_link`; `Get-RunGantryPoint` rounding to two places; the limit test exclusive (in the table and in the shared run-check function); the sign of a margin; a margin of `-0`; a tie between two limits naming the last; a declared pair losing to blank and a declared pair not looked up; the blank reasons swapped; the provenance order and a `calibrated` flag ignored; no feeder ever under another datum and the `no_datum` branch removed; the job's row cap not applied; bottom-side and unfitted parts not blank; the tip's sign; the calibration frame not checked; the `imprint` kind never recognised; the agreement swapped; the answer claiming `motion true`; the run check no longer reading the calibration through `Get-RunCalibrationView`; no STOP poll, the poll not handed to the table and the `Get-Command` guard removed; `busyWhat` not restored; a `Send-Refusal` added to the route. Page: a leading `-` not neutralised in the CSV; a line break not quoted; no BOM; LF for CRLF; numbers not rounded; a column dropped; one colour class for every cell; the text mark missing (colour only); a stale job never detected, drawn or exported; a body that says `motion true` taken for the table; the plan built without the coverage option or posted empty; a part name not escaped; the reference chip coloured as a measured one; a Persian entry removed for `coverage_stopped` and for `declared`; the filter wrong; a second press starting a second read; a timer in the block; a bare `fetch`; the JSON saying it is not a prediction; arithmetic done by the page; the tab hook removed; the order block losing its words; a lost request wiping the table. **One survived first** (S04, the `+ 0.0` that keeps a margin from being `-0`: nothing checked the sign bit of a margin that rounds to zero from below), and two unit checks of `Get-CoverageMargin` now do (the test went from 236 to 238 checks); it is caught on a re-run. **One did not apply** (S24, written against a line that was not there); it was re-aimed at the run check's real call and is caught. A mutation check shows that a test notices a break it was written for; it does not show that the production code is right.
+
+Mutation run of the S3 review round (2026-11-11, a `tar` copy of the tree without `target/`, `.git/` and the firmware tree, one line of production code broken at a time, only the two coverage tests run): 39 one-line breaks, 17 for `scripts/test_nozzle_coverage.ps1` and 22 for `scripts/test_nozzle_coverage_page.mjs`. Server: a feeder's `enabled` always true; the job loop's poll cadence 25 and no poll at all in the job loop and none at the start; the median of an odd and of an even count; `Limit-CoverageText` cutting at 119 and not replacing control characters; a tie counted as agreement; a later agreement undoing a disagreement; the order state ignoring the declared reach; the blank order of a cell (offset before the feeders file) and of a part (offset before the calibration); a bottom-side part not blank and one that can be declared; the pick datum dropped; the row cap 2001; `top_link` off by a micron in the table. **Two survived first** (the order's `state` ignoring a disagreement with the declared reach when the row ascends, and a part's blank order calibration-versus-offset) and four new checks close them (267 to 271); both are caught on a re-run, and the other 15 were caught at the first run. Page: the margin text without the sign rule; the tab opening without the run guard and one that re-POSTs the job; a job part never stale for the table (no fingerprint, one without the feeders, one without the limits); the order block's tick always on; no badge for a switched-off feeder, none in the detail, none in the CSV; the board without the +1; the busy mark never set and `run_busy` shown as an error; the datum chip always green; an unknown record source shown raw and every record called top-camera taught; a datum source shown as its code; the stale texts swapped and the export message for a stale table; `job_read_at` the table's time; the card's standing warning without its residuals; no sticky header: **22 of 22 caught at the first run**. The page mutants were run by pointing the test at a changed copy of `webui/index.html` (the test takes the page as its argument). This shows that a test notices a break it was written for, not that the production code is right.
 
 `scripts/test_cycle_data.ps1` (run under `flock /tmp/claude-0/ps-suite.lock`) covers the plane fit and the hull, the
 outside-the-touched-area refusal, the tip arithmetic in both directions, missing inputs as codes, the depth over

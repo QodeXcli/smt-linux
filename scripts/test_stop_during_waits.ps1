@@ -354,6 +354,16 @@ if ($null -ne $ddAst) {
 }
 Report-Check ($ddSleeps.Count -eq 1 -and $ddSleepMs -eq 300 -and $ddRapidAt -ge 0 -and $ddSleepAt -gt $ddRapidAt -and $ddWdogAt -gt $ddSleepAt) "the stop core (Disable-Drives) has one Start-Sleep of 300 ms between RAPIDSTOP(2) and WDOG=0, read from its source"
 
+# S3 (2026-11-11), harness only, no limit changed: every timed case below measures wall-clock time against 200 ms, and this script holds the parsed syntax tree of the whole
+# server (hundreds of thousands of objects, freshly allocated). The first .NET garbage collection after that parse promotes them and takes about 100 ms; where it falls
+# depends on how much was allocated before (and on the machine and the tree: it was once seen not to fall there in a copy of the tree; re-measured in review on 2026-11-11 with the next line removed, RAPIDSTOP(2) read 212.4, 225.8 and 226 ms in 3 of 3 runs in this tree), so it fell between the stop's last board frame and RAPIDSTOP(2) in "park X, ZMC silent on ?IDLE" (about 200 to 220 ms against
+# the limit) once a read-only route was added to webui-server.ps1, and not before (a 512 MB first-generation budget removed it; a collection here removes it). The
+# collection is paid for once, here, before the first timed case, so a case measures the server and not when the harness's own garbage is collected. It is a harness
+# fix, not a measurement of the machine: a pause of that size in the real server's stop path is possible in principle and nothing measures it there. The standing
+# residuals are unchanged: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; no EDM; no guard
+# interlock; no controller- or drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+[GC]::Collect(); [GC]::WaitForPendingFinalizers(); [GC]::Collect()
+
 # ------------------------------------- park X -------------------------------------
 # Y is off its park position too, so that a Y move would follow the X move if the STOP did not stop it.
 Reset-Case

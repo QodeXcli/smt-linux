@@ -106,7 +106,7 @@ foreach ($u in $uses) {
 $routeSet = @($routes | Sort-Object -Unique)
 Check ($routeSet.Count -ge 60) ("(0) the parser finds the server's /api routes: " + $routeSet.Count + " distinct paths in " + $routes.Count + " comparisons")
 Check ($routes.Count -eq $routeSet.Count) "(0) every route is compared in one place only (a path compared twice would be two handlers)"
-foreach ($must in @('/api/stop', '/api/status', '/api/arm', '/api/jog', '/api/moveto', '/api/run/start', '/api/run/check', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/nozzles-empty', '/api/run/status', '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/head/valve', '/api/pump', '/api/feeder/advance', '/api/nozzle/tip-preview')) {
+foreach ($must in @('/api/stop', '/api/status', '/api/arm', '/api/jog', '/api/moveto', '/api/run/start', '/api/run/check', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/nozzles-empty', '/api/run/status', '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/head/valve', '/api/pump', '/api/feeder/advance', '/api/nozzle/tip-preview', '/api/nozzle/coverage')) {
     Check ($routeSet -contains $must) ("(0) the parser found the route " + $must)
 }
 Check ($unknown.Count -eq 0) ("(0) every use of the request path other than a route comparison is one this test has read: an assignment, a call that takes it whole (Test-IsApiPath, Get-RunBusyRefusal, Write-JournalForbidden), the static-file branch, the not-found text" + $(if ($unknown.Count -gt 0) { " - NOT READ: " + (($unknown | Select-Object -Unique) -join " | ") } else { "" }))
@@ -186,6 +186,10 @@ if ($gateCalls.Count -eq 1) {
 $allowed = @('/api/stop', '/api/status', '/api/run/check', '/api/run/start', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/nozzles-empty', '/api/run/status',
     '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/nozzle/tip-preview')
 foreach ($a in $allowed) { Check ($routeSet -contains $a) ("(3) the allowed path " + $a + " is a route the server has (a typo or a removed route would let nothing through and say nothing)") }
+# S3 (2026-11-11) added GET and POST /api/nozzle/coverage, a read that sends and writes nothing, and the DECISION recorded here is that it is NOT let through while a
+# run runs or pauses: a large plan's table is worked out on the server's one thread, and a run's step boundaries and its STOP should not wait behind a screen. It
+# is on no list, so the gate refuses it with run_busy like every route off the list; this holds it there, in both states and in three spellings.
+Check ($allowed -notcontains '/api/nozzle/coverage' -and $routeSet -contains '/api/nozzle/coverage') "(3) /api/nozzle/coverage is a route the server has and is NOT on the allowlist (decided 2026-11-11: a run is not held up by a coverage table)"
 function Set-RunState([string]$state) {
     if ($state -eq 'none') { $script:run = $null } else { $script:run = @{ state = $state } }
 }

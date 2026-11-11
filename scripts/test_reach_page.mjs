@@ -246,7 +246,9 @@ const tabFeeders = html.indexOf('<div class="view-panel" id="tab-feeders">');
 const cardAt = html.indexOf('<div class="card" id="reachCard">');
 report('the feeders tab has the card «کدام نازل از کدام فیدر می‌تواند بردارد» once, after the tip preview card and before the feeders card',
   (html.match(/\sid="reachCard"/g) || []).length === 1 && cardAt > html.indexOf('id="tpvCard"') && cardAt < html.indexOf('id="fdhCard"') && cardAt > tabFeeders);
-const cardHtml = html.slice(cardAt, html.indexOf('<!-- ======================= FEEDERS AND HEIGHTS'));
+// The card's own markup, up to the next card: the nozzle coverage card (S3) now stands between this card and the feeders-and-heights card.
+const reachEnd = [html.indexOf('<!-- ======================= NOZZLE COVERAGE', cardAt), html.indexOf('<!-- ======================= FEEDERS AND HEIGHTS', cardAt)].filter(i => i > 0).sort((a, b) => a - b)[0];
+const cardHtml = html.slice(cardAt, reachEnd);
 report('... it has the badge «فقط محاسبه», the reload button, the read time, the status line and the two tables, and no data-motion, no write button',
   cardHtml.includes('فقط محاسبه') && cardHtml.includes('onclick="reachReload()"') && cardHtml.includes('id="reachAt"') && cardHtml.includes('id="reachOut"')
   && cardHtml.includes('id="reachNozzleBody"') && cardHtml.includes('id="reachFeederBody"') && !/data-motion/.test(cardHtml) && (cardHtml.match(/<button/g) || []).length === 1);

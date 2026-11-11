@@ -155,6 +155,12 @@ place point of (119.989, 134.876) is `G = (119.989 - 78.6, 134.876 + 3.1) = (41.
 on the value **rounded to 3 decimals**, as `Start-GantryMoveTo` compares them. ⚠ They are a rule in this host only. No
 controller and no drive enforces a travel limit, and a plan inside them is not a plan inside the machine's travel.
 
+**The same arithmetic, shown (2026-11-11, S3).** `Get-RunGantryPoint` and `Test-RunInLimits` are also what the read-only nozzle coverage table
+(`GET` and `POST /api/nozzle/coverage`, `docs/CYCLE-DATA.md` «The nozzle coverage table») calls for every fitted nozzle against every feeder and for every
+part of a job, and `Get-RunCalibrationView` is the one reading of `nozzle-calibration.json` (the problem, the frame, `top_link`, each nozzle's offset with
+`reference`, `measured` and `calibrated`) that `Test-RunPlanAgainst` and the table both use, so the check and the table cannot drift apart. The check's
+refusals, their codes and their order are unchanged by that. The table is a prediction shown to a person: it adds no gate to this check. It also does not apply this check's `feeder_disabled` refusal: a feeder switched off in `feeders.json` is shown as such (`enabled: false`) and its cells are worked out as if it were on, because the table says where a nozzle would stand and this check says whether the feeder may be used. The route is refused while a run is running or pausing (`run_busy`) and served while it is paused.
+
 **Depths** are the ones `docs/CYCLE-DATA.md` defines (millimetres below home, positive down, commanded not measured). The
 pick depth is `Get-PickDepth`, the place depth `Get-PlaceDepthOnPlane`: the board surface is fitted **once for the whole
 plan** (`Get-BoardPlane`) and each place is read on it (`Get-PlaceDepth` is now a wrapper over the same function for a

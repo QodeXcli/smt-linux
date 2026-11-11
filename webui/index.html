@@ -2129,6 +2129,103 @@
       </div>
     </div>
 
+    <!-- ======================= NOZZLE COVERAGE (S3, 2026-11-11; GET and POST /api/nozzle/coverage) =======================
+         The table of every fitted nozzle against every feeder: where the gantry would have to stand for that nozzle's TIP to be over the
+         feeder's taught pocket (G = pocket - top_link - offset, worked out by the SERVER with the very function its run check uses; this card
+         recomputes nothing and only draws the answer), how far G is from the nearest soft limit and which, whether it is inside, what the owner
+         declared, and the provenance of every number (the nozzle's offset: reference / measured / factory; top_link's own source text; whether
+         the pocket was taught under the datum now in force). With a job loaded, the same for every part: the pick at its feeder and the place
+         at its point, built in the run-plan format the run check takes (buildRunPlan; there is no second format). It is a READ: no button here
+         is a motion button (none has the mark the motion buttons carry), nothing is sent to a board, nothing is written to a file, and the only thing it makes is an export (CSV,
+         JSON) in this page. It is not on the busy allowlist, so while a run is running or pausing the server answers run_busy (a paused run is served) and the card says so.
+         ⚠ None of this is a safety function, and every position here is a PREDICTION: arithmetic from nozzle-calibration.json and from points
+         a person taught by eye, never a measurement. The standing residuals hold: a single-channel E-stop that needs a person, and it is the
+         only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or
+         drive-enforced travel limit (the soft limits live only in the PowerShell host); racking (Y1 against Y2) undetected; the vendor boards
+         acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven. -->
+    <style id="covStyles">
+      .cov-table th, .cov-table td { padding: 2px 4px; text-align: center; white-space: nowrap; font-size: 12px; }
+      .cov-wrap { max-height: 520px; overflow-y: auto; }
+      .cov-wrap thead th { position: sticky; top: 0; z-index: 1; background: var(--surface-2); }
+      .cov-cell { min-width: 64px; padding: 2px 4px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface-2); color: var(--text); font: inherit; font-size: 12px; cursor: pointer; }
+      .cov-ok { border-color: var(--ok); background: var(--ok-soft); color: var(--ok); }
+      .cov-out { border-color: var(--bad); background: var(--bad-soft); color: var(--bad); }
+      .cov-declared { border-color: var(--warn); background: var(--warn-soft); color: var(--warn); }
+      .cov-blank { border-style: dashed; color: var(--dim); }
+      .cov-cell[aria-pressed="true"] { outline: 2px solid var(--focus); outline-offset: 1px; }
+      .cov-chip { display: inline-block; padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; font-size: 11px; background: var(--surface-2); }
+      .cov-chip-ok { border-color: var(--ok); color: var(--ok); }
+      .cov-chip-warn { border-color: var(--warn); color: var(--warn); }
+      .cov-chip-bad { border-color: var(--bad); color: var(--bad); }
+      .cov-chip-ref { border-color: var(--accent); color: var(--accent); }
+    </style>
+    <div class="card" id="covCard" aria-busy="false">
+      <div class="card-hd">
+        <h2>پوشش نازل × فیدر: نوک هر نازل کجا می‌ایستد (پیش‌بینی)</h2>
+        <span class="badge">فقط خواندن</span>
+      </div>
+      <div class="warn-note" id="covWarn">⚠ هر جای گانتری و هر جای نوک در این کارت «پیش‌بینی» است: حساب از فایل کالیبراسیون و از نقطه‌هایی که با چشم یاد داده شده‌اند، نه اندازه‌گیری روی دستگاه. «می‌رسد» فقط یعنی «داخل حدهای نرم این حساب است»، نه «ایمن است» و نه «حتماً می‌رسد». این کارت عملکرد ایمنی ندارد، چیزی را حرکت نمی‌دهد، چیزی را به بردها نمی‌فرستد و چیزی را روی دیسک نمی‌نویسد. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و حدهای نرم فقط در همین نرم‌افزار هستند؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند؛ و اثر فرمان توقف (106r) روی Z ثابت نشده است.</div>
+      <div class="note">برای هر نازل نصب‌شده و هر فیدر، سرور حساب می‌کند گانتری کجا باید بایستد (جای گانتری = جای جیب − top_link − آفست نازل، همان حسابی که بررسی برنامهٔ اجرا می‌کند)، چقدر تا نزدیک‌ترین حد نرم فاصله دارد، و آیا داخل حدهاست. جفت‌هایی که صاحب دستگاه «نمی‌رسد» اعلام کرده همیشه «اعلام» می‌مانند. روی هر خانه بزنید تا عددهایش را ببینید. با «جدول کار بارگذاری‌شده» همین حساب برای هر قطعهٔ کار (برداشتن در فیدرش و گذاشتن در نقطه‌اش) هم انجام می‌شود.</div>
+      <div class="toolbar">
+        <button class="btn" id="covReloadBtn" onclick="covReload()">خواندن جدول فیدرها از سرور</button>
+        <button class="btn" id="covJobBtn" onclick="covReadJob()">جدول کار بارگذاری‌شده (هر قطعه)</button>
+        <button class="btn btn-sm" id="covCsvBtn" onclick="covExportCsv('cells')">خروجی CSV (فیدر × نازل)</button>
+        <button class="btn btn-sm" id="covJobCsvBtn" onclick="covExportCsv('job')">خروجی CSV (قطعه‌ها)</button>
+        <button class="btn btn-sm" id="covJsonBtn" onclick="covExportJson()">خروجی JSON</button>
+        <span class="fl" id="covAt"></span>
+      </div>
+      <div class="note tpv-out" id="covOut" role="status" aria-live="polite"></div>
+      <div class="chips" id="covChips"></div>
+      <div class="note tpv-out" id="covProv"></div>
+      <div class="tbl-host">
+        <table class="cov-table">
+          <thead>
+            <tr><th>نازل</th><th>آفست X ، Y (mm)</th><th>منشأ آفست</th><th>جای نوک نسبت به شمارندهٔ گانتری (پیش‌بینی) X ، Y</th><th>می‌رسد</th><th>بیرون از حد</th><th>اعلام: نمی‌رسد</th><th>آموزش‌نداده</th><th>نامعلوم</th><th>کمترین فاصله تا حد (mm)</th></tr>
+          </thead>
+          <tbody id="covNozzleBody"></tbody>
+        </table>
+      </div>
+      <div class="note" id="covLegend">راهنما: ✓ می‌رسد (عدد: فاصله تا نزدیک‌ترین حد نرم، میلی‌متر) | ✗ بیرون از حد (عدد منفی: چقدر آن‌طرف حد است) | ⛔ اعلام صاحب دستگاه: نمی‌رسد | — جای جیب آموزش داده نشده | ؟ حساب ممکن نیست (کالیبراسیون، top_link یا آفست نیست، یا فایل فیدرها خوانده نشد).</div>
+      <div class="tbl-host cov-wrap">
+        <table class="cov-table">
+          <thead id="covHead"></thead>
+          <tbody id="covBody"></tbody>
+        </table>
+      </div>
+      <div class="note tpv-out" id="covDetail" role="status" aria-live="polite">روی یک خانه بزنید تا عددهایش را ببینید.</div>
+      <div class="sub" id="covOrderBlock">
+        <span class="sub-title">ترتیب جای نوک‌ها در امتداد X (پیش‌بینی؛ فقط نمایش، چیزی را رد نمی‌کند)</span>
+        <div class="note tpv-out" id="covOrder"></div>
+      </div>
+      <div class="sub" id="covJobBlock">
+        <span class="sub-title">کار بارگذاری‌شده: هر قطعه (برداشتن و گذاشتن)</span>
+        <div class="note tpv-out" id="covJobOut" role="status" aria-live="polite"></div>
+        <div class="row">
+          <label class="field"><span class="fl">نمایش</span>
+            <select id="covJobFilter" class="fi" onchange="covSetFilter(this.value)">
+              <option value="all">همهٔ قطعه‌ها</option>
+              <option value="problems">هر قطعه‌ای که نمی‌رسد یا نامعلوم است</option>
+              <option value="out">فقط بیرون از حد</option>
+              <option value="declared">فقط اعلام‌شده</option>
+              <option value="blank">فقط نامعلوم</option>
+            </select>
+          </label>
+        </div>
+        <div class="tbl-host">
+          <table class="cov-table">
+            <thead><tr><th>نازل</th><th>قطعه‌ها</th><th>می‌رسد</th><th>بیرون از حد</th><th>اعلام</th><th>نامعلوم</th><th>کمترین فاصلهٔ گذاشتن (mm)</th><th>کمترین فاصلهٔ برداشتن (mm)</th></tr></thead>
+            <tbody id="covJobNozzleBody"></tbody>
+          </table>
+        </div>
+        <div class="tbl-host cov-wrap">
+          <table class="cov-table">
+            <thead><tr><th>قطعه</th><th>برد</th><th>فیدر</th><th>نازل</th><th>وضعیت</th><th>جای گانتری برای برداشتن (پیش‌بینی) X ، Y</th><th>فاصله (mm)</th><th>جای گانتری برای گذاشتن (پیش‌بینی) X ، Y</th><th>فاصله (mm)</th><th>دیتوم جیب</th></tr></thead>
+            <tbody id="covJobBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
     <!-- ======================= FEEDERS AND HEIGHTS (production-cycle plan step 16) =======================
          What this page teaches the server's two data files, feeders.json and cycle.json (docs/CYCLE-DATA.md): where each
          feeder's pocket is, how deep a nozzle goes to its part, where the board's surface is (touch points), each nozzle's
@@ -2864,6 +2961,7 @@ function setTab(name) {
   if (name === 'runner') { updateProgress(); loadProductionStats(); prdReadModes(); aoiShown(); }
   if (name === 'feeders') { fdhShown(); tpvFillNozzle(); }   // the feeders and heights card (production-cycle plan step 16): reads on opening, no poller; the tip preview's nozzles
   if (name === 'feeders') reachShown();   // the reach card (REACH block): reads on opening
+  if (name === 'feeders') covShown();   // the nozzle coverage card (COV block): draws what it holds and reads again on opening
 }
 
 // ======================= Power-on: one press, and it is required =======================
@@ -3279,6 +3377,12 @@ const REFUSAL_CODE_FA = {
   run_plan_unavailable: 'این سرور بررسی و اجرای برنامهٔ اجرا را ندارد (فایل cycle.ps1 کنار webui-server.ps1 نیست یا بار نشد)، پس چیزی بررسی یا شروع نشد و هیچ چیز حرکت نکرد. فایل را کنار سرور بگذارید و سرور را دوباره راه بیندازید.',
   run_plan_failed: 'بررسی برنامهٔ اجرا در سرور با خطا تمام شد و چیزی بررسی نشد؛ هیچ چیز شروع نشد و حرکت نکرد. متن انگلیسی خطا در پیغام پایین آمده است.',
   run_plan_stopped: 'بررسی برنامهٔ اجرا با دکمهٔ توقف قطع شد: سرور توقف را اجرا کرد و بررسی را نیمه‌کاره رها کرد، پس هیچ جوابی دربارهٔ برنامه نداریم. چیزی شروع نشد و این بررسی چیزی را حرکت نمی‌داد. دوباره بررسی کنید.',
+  // Nozzle coverage (S3, 2026-11-11; GET and POST /api/nozzle/coverage): a read, so each of these read nothing, moved nothing and wrote nothing.
+  coverage_unavailable: 'این سرور جدول پوشش نازل را ندارد (فایل cycle.ps1 کنار webui-server.ps1 نیست یا بار نشد)، پس چیزی خوانده نشد و هیچ چیز حرکت نکرد.',
+  coverage_body: 'درخواست جدول پوشش خوانده نشد (بدنه‌اش بزرگ‌تر از حد مجاز بود یا JSON درست نبود)، پس چیزی خوانده نشد و هیچ چیز حرکت نکرد. صفحه را دوباره باز کنید (Ctrl+F5) و اگر ادامه داشت نسخهٔ سرور را با صفحه بررسی کنید.',
+  coverage_plan_invalid: 'سرور برنامهٔ اجرایی را که این صفحه از کار ساخت نپذیرفت (همان بررسی شکل برنامه که بررسی اجرا هم می‌کند)، پس جدول کار ساخته نشد. جدول فیدرها دست‌نخورده است و چیزی حرکت نکرد.',
+  coverage_failed: 'ساختن جدول پوشش در سرور با خطا تمام شد و جدولی نیامد؛ چیزی فرستاده یا نوشته نشد و هیچ چیز حرکت نکرد. متن انگلیسی خطا در پیغام پایین آمده است.',
+  coverage_stopped: 'ساختن جدول پوشش با دکمهٔ توقف قطع شد: سرور توقف را اجرا کرد و کار را نیمه‌کاره رها کرد، پس جدولی نداریم. چیزی حرکت نکرد.',
   // Production-cycle plan step 19: the run routes (POST /api/run/start, pause, resume, abandon) and the busy allowlist. A refusal sends
   // nothing and changes nothing; the sentences that also describe a run's fault ("stopped") say so, because the same code is a refusal
   // when a run is started or resumed and a reason when a running one is stopped. The executor's other fault codes are in PRD_WHY_FA.
@@ -10397,7 +10501,9 @@ function rplFiducials() {
   return { dx: rplR3(t.px - t.nx), dy: rplR3(t.py - t.ny), theta_deg: rplR3(t.theta_deg || 0), datum_id: String(fidResult.datum_id || ''),
     source: fidResult.mode === 'each' ? 'each' : 'panel' };
 }
-// The plan, from the job as the page holds it. opts: { mode, batch, pause_each, run_uid, name }. Pure: it reads the page's job and
+// The plan, from the job as the page holds it. opts: { mode, batch, pause_each, run_uid, name, coverage }. coverage: true is the nozzle coverage card's
+// (COV block): it leaves out ONE refusal, the owner's declared nozzle and feeder pairs, because that card SHOWS those pairs (as «اعلام») instead of stopping
+// at them; every other problem of the job still stops the plan, and no run is ever built or sent with this option (the run card never passes it). Pure: it reads the page's job and
 // writes nothing. Returns { ok, problems, plan, skipped }; problems are Persian sentences about the JOB (nothing is sent while there
 // are any), and the server's own checks come back from the check.
 // Board by board, in the job's order. A part on the bottom side is left out and listed in plan.skipped. Batches are formed greedily
@@ -10423,7 +10529,7 @@ function buildRunPlan(opts) {
   // The owner's declared physical facts (REACH_DECLARED) are refused here, whatever the arithmetic says: a job that sends nozzle 8 to feeders 1 to 6
   // or 41 to 46 (or nozzle 1 to 34 to 40 or 74 to 80) stops before a plan is built. The server's run check refuses the same pairs too
   // (nozzle_cannot_reach_feeder), for a plan that did not come through here.
-  const noReach = top.filter(c => reachDeclared(Number(c.nozzle), Number(c.feeder)) !== null).map(c => `${c.ref} (نازل ${faNum(Number(c.nozzle))}، فیدر ${faNum(Number(c.feeder))})`);
+  const noReach = (o.coverage === true ? [] : top).filter(c => reachDeclared(Number(c.nozzle), Number(c.feeder)) !== null).map(c => `${c.ref} (نازل ${faNum(Number(c.nozzle))}، فیدر ${faNum(Number(c.feeder))})`);
   if (noReach.length) problems.push(`${faNum(noReach.length)} قطعه نازلی دارد که از نظر فیزیکی (اعلام صاحب دستگاه) به فیدرش نمی‌رسد: ${noReach.slice(0, 8).join('، ')}${noReach.length > 8 ? ' …' : ''}`);
   const noPkg = top.filter(c => String(c.pkg === undefined || c.pkg === null ? '' : c.pkg).trim() === '').map(c => c.ref);
   if (noPkg.length) problems.push(`${faNum(noPkg.length)} قطعه نام بسته ندارد: ${noPkg.slice(0, 8).join(', ')}${noPkg.length > 8 ? ' …' : ''}`);
@@ -10649,6 +10755,599 @@ async function rplCheck() {
 // The controls' handler: a changed option makes the shown answer stale (rplClearIfStale), and the job line is redrawn.
 function rplOptionChanged() { rplRenderJobLine(); }
 // === RPL END ===
+
+// === COV BEGIN ===
+// The nozzle coverage card (S3, 2026-11-11; GET and POST /api/nozzle/coverage, cycle.ps1 Get-NozzleCoverage). The owner asked to SEE where every
+// nozzle would stand for every feeder and every part. The SERVER works every number out: G = pocket - top_link - offset (Get-RunGantryPoint, the
+// run check's own function), the distance to the nearest soft limit and which limit that is, whether G is inside, the owner's declared pairs and the
+// provenance of what each number rests on. This block draws that answer and exports it; it RECOMPUTES NOTHING (a test fails if it names the REACH
+// block's arithmetic or subtracts a calibration number), so there is one implementation of the gantry arithmetic on the server and the REACH block's
+// page-side copy is not joined by a third.
+// What it does: a GET of /api/nozzle/coverage (the table of the taught feeders) or a POST of the job's run plan (buildRunPlan, the format the run check
+// takes, with opts.coverage so that the owner's declared pairs are SHOWN rather than refusing the plan) for the table plus every part; both through
+// serverFetch (so STOP aborts them), never a bare fetch, no timer, no poll. It writes no file and no storage and sends nothing to a board; the one thing
+// it makes is an export (CSV, JSON), generated here from what the server answered and handed to the browser as a download. Opening the tab reads the TABLE
+// only (never the job: see covShown), and not at all while the server's run is running or pausing.
+// What it does NOT say: «می‌رسد» is «inside the soft limits on this arithmetic»; the numbers are PREDICTIONS from nozzle-calibration.json and from points
+// taught by eye (the tip position is labelled «پیش‌بینی» everywhere it is shown), `measured` is the calibration file's own `calibrated` flag (nozzle 1 is the
+// X/Y reference by definition), and top_link has NO measured flag, only the free text of its source.
+// ⚠ This is not a safety function. The soft limits live only in the PowerShell host. The standing residuals hold: a single-channel E-stop that needs a
+// person, and it is the only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or
+// drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on
+// a Z lift is unproven.
+const COV_PATH = '/api/nozzle/coverage';
+const COV_JOB_ROWS_SHOWN = 300;           // rows of the job the card draws (the server sends up to Get-CoverageLimits.max_job_rows; the exports carry them all)
+const COV_STATE_FA = { ok: 'می‌رسد', out: 'بیرون از حد', declared: 'اعلام: نمی‌رسد', blank: 'نامعلوم' };
+const COV_MARK = { ok: '✓', out: '✗', declared: '⛔', blank: '—' };
+// Why a cell or a part has no gantry point (cycle.ps1 Get-CoverageCodes: blank and job_blank), in Persian. A code not here is shown as the code.
+const COV_BLANK_FA = {
+  calib_unreadable: 'فایل کالیبراسیون نازل خوانده نشد',
+  calib_missing: 'فایل کالیبراسیون نازل (nozzle-calibration.json) وجود ندارد',
+  calib_frame: 'آفست‌ها هنوز در قاب قدیمی دوربین بالا هستند، نه قاب نازل ۱',
+  top_link_missing: 'top_link (جای نازل ۱ روی دوربین بالا) اندازه‌گیری نشده',
+  feeders_unreadable: 'فایل فیدرها (feeders.json) خوانده نشد',
+  offset_missing: 'آفست این نازل در فایل کالیبراسیون نیست',
+  feeder_not_taught: 'جای جیب این فیدر آموزش داده نشده',
+  bottom_side_part: 'قطعهٔ لایهٔ پایین است و این دستگاه فقط روی لایهٔ بالا می‌گذارد',
+  nozzle_not_fitted: 'این نازل روی دستگاه نصب نیست',
+};
+// The provenance of a nozzle's offset (the S1 states): reference (nozzle 1, 0 and 0 by definition), measured (the file's calibrated flag), factory.
+const COV_OFFSET_FA = {
+  reference: NOZ_REFERENCE_FA,
+  measured: 'اندازه‌گیری‌شده',
+  factory: 'کارخانه (اندازه‌گیری نشده)',
+  missing: 'آفست در فایل نیست',
+  unavailable: 'نامعلوم (کالیبراسیون خوانده نشد)',
+};
+const COV_DATUM_FA = { current: 'دیتوم فعلی', old: 'دیتوم قدیمی', no_datum: 'دیتومی برقرار نیست؛ مقایسه نشد' };
+// How a pocket was recorded (feeders.json xy_source) and where its datum came from (datum_source), in Persian; a datum source not here is shown as the file wrote
+// it, a record source not here as «ناشناخته (the word)».
+// The same words the feeders card uses, kept here so that this block names nothing of another block.
+const COV_SRC_FA = {
+  assumed: 'فرضی، اندازه‌گیری نشده', legacy: 'از نرم‌افزار قدیمی', operator: 'از شما', touch: 'از لمس نازل', taught_topcam: 'با دوربین بالا',
+  nominal: 'اسمی، اندازه‌گیری نشده', measured: 'اندازه‌گیری‌شده', vendor: 'مثل نرم‌افزار کارخانه', bottom_focus: 'از فوکوس دوربین پایین',
+};
+const COV_DSRC_FA = { switch_home: 'Home روی سنسورها', mark: 'علامت مرجع', corner_manual: 'گوشهٔ دستی' };
+const COV_TOPLINK_FA = { imprint: 'اثر نازل ۱ روی دوربین بالا (imprint)', text: 'متن آزاد در فایل', none: 'بدون منبع' };
+const COV_AGREE_FA = {
+  agrees: 'حساب با اعلام می‌خواند: گانتری از همان سر حرکت X بیرون می‌افتد',
+  other: 'حساب هم رد می‌کند ولی نه از همان سر حرکت X که اعلام می‌گوید (از سر دیگر یا از Y)؛ جیب یا حدها را بررسی کنید',
+  disagrees: '⚠ حساب می‌گوید داخل حدهاست و با اعلام نمی‌خواند: top_link، آفست، جیب یا حدها غلط است، یا مانعی هست که حدها نمی‌شناسند',
+  unknown: 'حساب نمی‌تواند چیزی بگوید (داده نیست)',
+};
+const COV_DIR_FA = {
+  ascending: 'با بالا رفتن شمارهٔ نازل، نوک در X بالاتر می‌نشیند',
+  descending: 'با بالا رفتن شمارهٔ نازل، نوک در X پایین‌تر می‌نشیند',
+  mixed: 'ترتیب نوک‌ها یکنواخت نیست',
+  single: 'فقط یک نازل جای نوک دارد',
+  unknown: 'جای نوک هیچ نازلی معلوم نیست',
+};
+const COV_EDGE_FA = { x_min: 'حد پایین X', x_max: 'حد بالای X', y_min: 'حد پایین Y', y_max: 'حد بالای Y' };
+const COV_RESIDUALS_FA = 'این کارت عملکرد ایمنی ندارد و هیچ‌چیز را اندازه نمی‌گیرد؛ هر عدد پیش‌بینی است. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و حدهای نرم فقط در همین نرم‌افزار هستند؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند؛ و اثر فرمان توقف (106r) روی Z ثابت نشده است.';
+const COV_NO_MOTION_FA = 'هیچ حرکتی انجام نشد، چیزی به بردها فرستاده نشد و چیزی نوشته نشد.';
+// The server refuses this route while a run is running or pausing (it is not on the busy allowlist, on purpose). The card says what that means for a
+// SCREEN: nothing needs stopping, the table is just not served meanwhile. (The generic run_busy text tells the person to pause or STOP, which is wrong here.)
+const COV_BUSY_FA = 'جدول پوشش در حین اجرای چرخه (در حال اجرا یا در حال رفتن به مکث) خوانده نمی‌شود: سرور برای اینکه قدم‌ها و STOP اجرا پشت یک صفحه معطل نمانند این خواندن را فقط وقتی اجرا نیست می‌پذیرد. اجرا ادامه دارد و چیزی لازم نیست بزنید؛ بعد از مکث یا پایان اجرا دوباره بخوانید. هیچ حرکتی انجام نشد و چیزی نوشته نشد.';
+// What a job part's table is stale for: the job (or the fiducial read) changed after it, or a later read of the table found another calibration, other pockets,
+// another datum or other limits than the ones the part was worked out from.
+const COV_STALE_JOB_FA = 'کار (یا خواندن فیدوشال) بعد از این جدول عوض شده است، پس این جدول برای کار فعلی نیست و نشان داده یا صادر نمی‌شود؛ «جدول کار بارگذاری‌شده» را دوباره بزنید.';
+const COV_STALE_TABLE_FA = 'جدول فیدرها بعد از جدول کار دوباره خوانده شد و کالیبراسیون، جیب‌ها، دیتوم یا حدها با آن زمان فرق دارند، پس عددهای این جدول کار برای وضع فعلی نیستند و نشان داده یا صادر نمی‌شوند؛ «جدول کار بارگذاری‌شده» را دوباره بزنید.';
+const COV_WAIT_FA = 'خواندن قبلی هنوز جواب نگرفته است؛ صبر کنید.';
+const COV = {
+  answer: null,     // the server's last table (kind nozzle_coverage), or null
+  index: null,      // Map 'feeder:nozzle' -> cell
+  job: null,        // the job part of the last answer to a POST, or null
+  jobAnswer: null,  // the WHOLE answer that job part came in: its nozzles, calibration, feeders and limits are what the job's numbers rest on
+  jobKey: null,     // covJobKey() of the job that answer was for
+  jobFp: '',        // covFp() of that answer: what the job's numbers were worked out from
+  jobAt: '',
+  seq: 0, loading: null, at: '', problem: '', busy: false, jobProblems: [],
+  sel: null,        // { feeder, nozzle } of the cell whose numbers are shown
+  filter: 'all',
+};
+
+// --- small helpers (numbers are written as the page writes them: Persian digits, three decimals at most) ---
+const covNum = v => tpvFa(v);
+// A margin or a coordinate to one decimal. A number the one-decimal rounding would turn into zero keeps its sign and shows three decimals (a point a micron
+// outside a limit is «-۰٫۰۰۱», not the «۰» of a point exactly on it), and a hair under that is «≈۰» with its sign.
+function covNum1(v) {
+  if (typeof v !== 'number' || !isFinite(v)) return 'نامعلوم';
+  let s = String(Number(v.toFixed(1)));
+  if (v !== 0 && Number(s) === 0) {
+    const t = Number(v.toFixed(3));
+    s = t === 0 ? (v < 0 ? '-≈0' : '≈0') : String(t);
+  }
+  return faNum(s.replace('.', '٫'));
+}
+const covInt = v => Number.isInteger(v) ? v : null;
+const covArr = v => Array.isArray(v) ? v : [];
+function covPut(id, html) { const el = document.getElementById(id); if (el) el.innerHTML = html; }
+function covSay(id, text, kind) { tpvSay(id, text, kind); }
+function covBlankText(code) { return Object.prototype.hasOwnProperty.call(COV_BLANK_FA, code) ? COV_BLANK_FA[code] : ('نامعلوم (' + String(code) + ')'); }
+function covOffsetText(s) { return Object.prototype.hasOwnProperty.call(COV_OFFSET_FA, s) ? COV_OFFSET_FA[s] : String(s); }
+function covEdgeText(e) { return Object.prototype.hasOwnProperty.call(COV_EDGE_FA, e) ? COV_EDGE_FA[e] : String(e); }
+function covSrcText(s) {
+  if (s === null || s === undefined || s === '') return 'نامعلوم';
+  return Object.prototype.hasOwnProperty.call(COV_SRC_FA, s) ? COV_SRC_FA[s] : 'ناشناخته (' + String(s) + ')';
+}
+function covDatumSrcText(s) {
+  if (s === null || s === undefined || s === '') return 'نامعلوم';
+  return Object.prototype.hasOwnProperty.call(COV_DSRC_FA, s) ? COV_DSRC_FA[s] : String(s);
+}
+// A pair as a short label.
+const covPair = (f, n) => `فیدر ${faNum(f)}، نازل ${faNum(n)}`;
+
+// Is d the server's table, and nothing else? A body that says it moved something or wrote something is not this route's answer.
+function covIsAnswer(d) {
+  return !!d && typeof d === 'object' && !Array.isArray(d) && d.kind === 'nozzle_coverage' && d.ok === true && d.prediction === true
+    && d.motion === false && d.written === false && Array.isArray(d.cells) && Array.isArray(d.nozzles) && Array.isArray(d.feeders)
+    && Array.isArray(d.per_nozzle) && !!d.counts && typeof d.counts === 'object' && !!d.order && typeof d.order === 'object'
+    && !!d.limits && typeof d.limits === 'object';
+}
+function covSetAnswer(d) {
+  COV.answer = d;
+  const m = new Map();
+  d.cells.forEach(c => { if (c && covInt(c.feeder) !== null && covInt(c.nozzle) !== null) m.set(c.feeder + ':' + c.nozzle, c); });
+  COV.index = m;
+  if (COV.sel && !m.has(COV.sel.feeder + ':' + COV.sel.nozzle)) COV.sel = null;
+}
+function covCellOf(f, n) { return COV.index ? (COV.index.get(f + ':' + n) || null) : null; }
+function covFeederOf(f) { return COV.answer ? (COV.answer.feeders.find(x => x && x.feeder === f) || null) : null; }
+function covNozzleOf(n) { return COV.answer ? (COV.answer.nozzles.find(x => x && x.nozzle === n) || null) : null; }
+// The nozzle's row in the answer the JOB part came in (what its numbers rest on), not in whatever table was read since.
+function covJobNozzleOf(n) { return COV.jobAnswer ? (covArr(COV.jobAnswer.nozzles).find(x => x && x.nozzle === n) || null) : null; }
+
+// What the job was when the job part of the answer was made: the job text and the fiducial read (the plan's inputs). A change after it makes that
+// part stale, and a stale part is neither drawn as current nor exported.
+function covJobKey() {
+  let fid = 'null';
+  try { fid = JSON.stringify(typeof fidResult === 'undefined' ? null : fidResult); } catch (e) { fid = 'unreadable'; }
+  return rplJobText() + '#' + fid;
+}
+function covJobStale() { return covJobStaleWhy() !== ''; }
+// What a table's numbers were worked out from: the limits, the datum, the calibration, the owner's declared pairs, the fitted nozzles with their offsets and
+// provenance and the feeders with their pockets and datum. The cells, the counts and the order are functions of these, so two answers with the same
+// fingerprint are the same table; the job part is not in it. The job part keeps the fingerprint of the answer it came in, and a later read that differs
+// makes it stale: the page never shows or exports job rows under a calibration they were not worked out with.
+function covFp(d) {
+  if (!d || typeof d !== 'object') return '';
+  try { return JSON.stringify([d.limits, d.datum, d.calibration, d.declared_reach, d.feeder_count, d.fitted, d.nozzles, d.feeders, d.feeders_problem]); } catch (e) { return 'unreadable'; }
+}
+// '' when the job part is current (or there is none), 'job' when the job or the fiducial read changed after it, 'table' when a later read of the table is another table.
+function covJobStaleWhy() {
+  if (!COV.job) return '';
+  if (COV.jobKey !== covJobKey()) return 'job';
+  if (COV.jobFp !== covFp(COV.answer)) return 'table';
+  return '';
+}
+
+// --- the cell ---
+function covCellText(c) {
+  if (c.state === 'ok' || c.state === 'out') return COV_MARK[c.state] + ' ' + covNum1(c.margin_mm);
+  if (c.state === 'declared') return COV_MARK.declared;
+  return c.blank === 'feeder_not_taught' ? COV_MARK.blank : '؟';
+}
+function covCellTitle(c) {
+  const st = Object.prototype.hasOwnProperty.call(COV_STATE_FA, c.state) ? c.state : 'blank';
+  let t = `${covPair(c.feeder, c.nozzle)}: ${COV_STATE_FA[st]}`;
+  if (typeof c.gx === 'number' && typeof c.gy === 'number') t += `؛ جای گانتری (پیش‌بینی) X ${covNum(c.gx)}، Y ${covNum(c.gy)}`;
+  if (typeof c.margin_mm === 'number') t += `؛ فاصله تا ${covEdgeText(c.margin_edge)}: ${covNum(c.margin_mm)} mm`;
+  if (c.blank) t += `؛ ${covBlankText(c.blank)}`;
+  return t;
+}
+function covCellHtml(c) {
+  const f = covInt(c.feeder), n = covInt(c.nozzle);
+  if (f === null || n === null) return '<td></td>';
+  const st = Object.prototype.hasOwnProperty.call(COV_STATE_FA, c.state) ? c.state : 'blank';
+  const sel = !!COV.sel && COV.sel.feeder === f && COV.sel.nozzle === n;
+  const title = esc(covCellTitle(c));
+  return `<td><button type="button" class="cov-cell cov-${st}" onclick="covPick(${f},${n})" title="${title}" aria-label="${title}" aria-pressed="${sel ? 'true' : 'false'}">${esc(covCellText(c))}</button></td>`;
+}
+function covFeederHead(f) {
+  let badge = '';
+  if (f.taught === false) badge = ' <span class="cov-chip">آموزش‌نداده</span>';
+  else if (f.taught === true && f.taught_old_datum === true) badge = ' <span class="cov-chip cov-chip-warn" title="این جیب با دیتوم دیگری آموزش داده شده است">⚠ دیتوم قدیمی</span>';
+  else if (f.taught === null) badge = ' <span class="cov-chip cov-chip-warn">فایل فیدرها خوانده نشد</span>';
+  // The table does not refuse a feeder switched off in feeders.json (the run check does, feeder_disabled): the cells of its row are as they would be if it were on.
+  if (f.enabled === false) badge += ' <span class="cov-chip cov-chip-warn" title="این فیدر در فایل فیدرها غیرفعال است؛ بررسی برنامهٔ اجرا هر قطعه‌ای را که از آن برداشته شود رد می‌کند (feeder_disabled). خانه‌های این ردیف از این بابت عوض نشده‌اند.">غیرفعال</span>';
+  return `<th scope="row">F${faNum(f.feeder)}${badge}</th>`;
+}
+function covMatrixHtml(a) {
+  const noz = covArr(a.nozzles).filter(z => z && covInt(z.nozzle) !== null);
+  const head = '<tr><th>فیدر</th>' + noz.map(z => `<th>N${faNum(z.nozzle)}<br><span class="note">${esc(z.letter || '')}</span></th>`).join('') + '</tr>';
+  let body = '';
+  covArr(a.feeders).forEach(f => {
+    if (!f || covInt(f.feeder) === null) return;
+    body += '<tr>' + covFeederHead(f) + noz.map(z => { const c = covCellOf(f.feeder, z.nozzle); return c ? covCellHtml(c) : '<td></td>'; }).join('') + '</tr>';
+  });
+  return { head, body };
+}
+
+// --- the nozzle rows, the chips, the provenance ---
+function covNozzleRowsHtml(a) {
+  const pn = new Map(covArr(a.per_nozzle).map(p => [p.nozzle, p]));
+  return covArr(a.nozzles).map(z => {
+    const p = pn.get(z.nozzle) || {};
+    const off = (typeof z.offset_x_mm === 'number' && typeof z.offset_y_mm === 'number') ? `${covNum(z.offset_x_mm)} ، ${covNum(z.offset_y_mm)}` : 'نامعلوم';
+    const tip = (typeof z.tip_dx_mm === 'number' && typeof z.tip_dy_mm === 'number') ? `${covNum(z.tip_dx_mm)} ، ${covNum(z.tip_dy_mm)} (پیش‌بینی)` : `نامعلوم${z.blank ? ' (' + esc(covBlankText(z.blank)) + ')' : ''}`;
+    const mm = (typeof p.min_margin_mm === 'number') ? `${covNum(p.min_margin_mm)} (فیدر ${faNum(p.min_margin_feeder)}، ${esc(covEdgeText(p.min_margin_edge))})` : '—';
+    return `<tr><td><b>N${faNum(z.nozzle)} (${esc(z.letter || z.nozzle)})</b></td><td>${off}</td><td>${esc(covOffsetText(z.offset_state))}</td><td>${tip}</td>`
+      + `<td class="${p.ok ? 'tpv-ok' : ''}">${faNum(p.ok || 0)}</td><td class="${p.out ? 'tpv-bad' : ''}">${faNum(p.out || 0)}</td><td class="${p.declared ? 'tpv-warn' : ''}">${faNum(p.declared || 0)}</td>`
+      + `<td>${faNum(p.not_taught || 0)}</td><td class="${p.no_data ? 'tpv-warn' : ''}">${faNum(p.no_data || 0)}</td><td>${mm}</td></tr>`;
+  }).join('');
+}
+function covChipsHtml(a) {
+  const chips = [];
+  covArr(a.nozzles).forEach(z => {
+    const cls = z.offset_state === 'reference' ? 'cov-chip-ref' : z.offset_state === 'measured' ? 'cov-chip-ok' : 'cov-chip-warn';
+    chips.push(`<span class="cov-chip ${cls}">N${faNum(z.nozzle)}: ${esc(covOffsetText(z.offset_state))}</span>`);
+  });
+  const cal = a.calibration || {};
+  const tl = cal.top_link;
+  if (tl && typeof tl === 'object') {
+    const kind = Object.prototype.hasOwnProperty.call(COV_TOPLINK_FA, tl.source_kind) ? tl.source_kind : 'text';
+    // Never green: top_link has no measured flag, only the free text of its source, so nothing here vouches for it. An imprint is the plain chip, any other
+    // source or none is a warning.
+    chips.push(`<span class="cov-chip${kind === 'imprint' ? '' : ' cov-chip-warn'}" title="top_link پرچم «اندازه‌گیری‌شده» ندارد؛ فقط متن منبعش را می‌شود نشان داد، و چیزی درستی آن را تضمین نمی‌کند">top_link: ${esc(COV_TOPLINK_FA[kind])}</span>`);
+  } else chips.push('<span class="cov-chip cov-chip-bad">top_link: نامعلوم</span>');
+  chips.push(covDatumChip(a));
+  return chips.join(' ');
+}
+// The datum chip: green only when feeders were taught, the file was read and EVERY taught one was compared and is under the datum in force. With no datum in force,
+// no feeders file or no taught feeder the server compared nothing, and the chip says so rather than «no old feeder».
+function covDatumChip(a) {
+  const d = a.datum || {};
+  const taught = covArr(a.feeders).filter(f => f && f.taught === true);
+  const chip = (cls, text) => `<span class="cov-chip${cls ? ' ' + cls : ''}">${esc(text)}</span>`;
+  if (a.feeders_problem) return chip('cov-chip-warn', 'فایل فیدرها خوانده نشد؛ دیتوم هیچ جیبی سنجیده نشد');
+  if (!taught.length) return chip('', 'هیچ فیدری آموزش داده نشده؛ دیتوم سنجیده نشد');
+  const old = taught.filter(f => f.datum_state === 'old').length;
+  if (old) return chip('cov-chip-warn', '⚠ ' + faNum(old) + ' فیدر با دیتوم قدیمی');
+  if (d.set !== true || !d.id || taught.some(f => f.datum_state !== 'current')) return chip('cov-chip-warn', 'دیتومی برقرار نیست؛ دیتوم جیب‌ها سنجیده نشد');
+  return chip('cov-chip-ok', 'هیچ فیدری با دیتوم قدیمی نیست');
+}
+function covProvLines(a) {
+  const L = [];
+  const cal = a.calibration || {};
+  if (cal.problem) L.push(`⚠ ${cal.problem === 'calib_frame' ? covBlankText('calib_frame') : (cal.missing ? covBlankText('calib_missing') : covBlankText('calib_unreadable'))}${cal.why ? ' (' + cal.why + ')' : ''}؛ هیچ جای گانتری حساب نشد.`);
+  else if (cal.top_link_missing) L.push(`⚠ ${covBlankText('top_link_missing')}؛ هیچ جای گانتری حساب نشد.`);
+  const tl = cal.top_link;
+  if (tl && typeof tl === 'object') {
+    L.push(`top_link: X ${covNum(tl.x_mm)}، Y ${covNum(tl.y_mm)} میلی‌متر. منبع (متنی که خود فایل نوشته): «${tl.source || 'ندارد'}». top_link پرچم «اندازه‌گیری‌شده» ندارد و فقط همین متن را می‌شود نشان داد.`);
+  }
+  if (a.feeders_problem) L.push(`⚠ ${covBlankText('feeders_unreadable')}: ${a.feeders_problem}`);
+  const d = a.datum || {};
+  L.push(d.id ? `دیتوم فعلی گانتری: «${d.id}»${d.source ? ' (' + covDatumSrcText(d.source) + ')' : ''}${d.set === false ? ' — هنوز برقرار نشده' : ''}.` : 'دیتومی برقرار نیست، پس سازگاری دیتوم هیچ جیبی سنجیده نشد.');
+  L.push('منشأ آفست‌ها: «' + NOZ_REFERENCE_FA + '» = نازل ۱، آفستش به تعریف صفر است؛ «اندازه‌گیری‌شده» = پرچم calibrated فایل کالیبراسیون؛ «کارخانه» = عدد اولیهٔ سازنده که هنوز اندازه‌گیری نشده است.');
+  return L;
+}
+
+// --- the cell's numbers ---
+function covDetailLines(f, n) {
+  const c = covCellOf(f, n), fr = covFeederOf(f), z = covNozzleOf(n), a = COV.answer;
+  if (!c || !fr || !z || !a) return ['این خانه در جواب سرور نیست.'];
+  const L = [`${covPair(f, n)}${z.letter ? ' (' + z.letter + ')' : ''}: ${COV_STATE_FA[c.state] || c.state}`];
+  if (fr.taught === true) {
+    // «taught» is the server's rule (a pocket with both numbers); only xy_source taught_topcam says it was taught with the top camera, and any other
+    // record is shown as a record, with the word it carries.
+    const how = fr.xy_source === 'taught_topcam' ? 'جیب آموزش‌دیده با دوربین بالا' : `جیب ثبت‌شده (منبع: ${covSrcText(fr.xy_source)}؛ با دوربین بالا آموزش داده نشده)`;
+    L.push(`${how}: X ${covNum(fr.x_mm)}، Y ${covNum(fr.y_mm)} (دیتوم جیب: ${fr.datum_id || 'ندارد'}${fr.datum_source ? ' / ' + covDatumSrcText(fr.datum_source) : ''} — ${COV_DATUM_FA[fr.datum_state] || fr.datum_state || '—'})`);
+    if (fr.enabled === false) L.push('⚠ این فیدر در فایل فیدرها غیرفعال است: بررسی برنامهٔ اجرا هر قطعه‌ای را که از آن برداشته شود رد می‌کند (feeder_disabled)، ولی این خانه از این بابت عوض نشده است.');
+    if (fr.taught_old_datum === true) L.push('⚠ این جیب با دیتوم دیگری آموزش داده شده؛ جایش در قاب فعلی ممکن است عوض شده باشد، پس این خانه ممکن است درست نباشد.');
+  } else L.push(fr.taught === false ? 'جای جیب این فیدر آموزش داده نشده است.' : 'فایل فیدرها خوانده نشد.');
+  const cal = a.calibration || {}, tl = cal.top_link;
+  if (tl && typeof tl === 'object') L.push(`top_link: X ${covNum(tl.x_mm)}، Y ${covNum(tl.y_mm)} (منبع: «${tl.source || 'ندارد'}»؛ ${COV_TOPLINK_FA[tl.source_kind] || tl.source_kind}؛ پرچم اندازه‌گیری ندارد)`);
+  if (typeof z.offset_x_mm === 'number') L.push(`آفست نازل ${faNum(n)}: X ${covNum(z.offset_x_mm)}، Y ${covNum(z.offset_y_mm)} — ${covOffsetText(z.offset_state)}${z.offset_source ? ' (منبع: «' + z.offset_source + '»)' : ''}`);
+  else L.push(`آفست نازل ${faNum(n)} در فایل نیست.`);
+  if (typeof c.gx === 'number') {
+    L.push(`جای گانتری G = جای جیب − top_link − آفست = X ${covNum(c.gx)}، Y ${covNum(c.gy)} میلی‌متر (پیش‌بینی).`);
+    L.push(`جای نوک (پیش‌بینی) = G + top_link + آفست: روی جیب، X ${covNum(fr.x_mm)}، Y ${covNum(fr.y_mm)}؛ این جای نوک اندازه‌گیری نشده است.`);
+    L.push(`فاصله تا نزدیک‌ترین حد نرم: ${covNum(c.margin_mm)} میلی‌متر، ${covEdgeText(c.margin_edge)}؛ ${c.in_limits ? 'داخل حدهای نرم' : 'بیرون از حدهای نرم (' + covArr(c.violations).map(covEdgeText).join('، ') + ')'}.`);
+  } else L.push(`جای گانتری حساب نشد: ${covBlankText(c.blank)}.`);
+  if (c.declared) L.push(`صاحب دستگاه اعلام کرده که نازل ${faNum(n)} به فیدر ${faNum(f)} نمی‌رسد، و همین همیشه رد می‌شود. ${COV_AGREE_FA[c.agreement] || ''}`);
+  return L;
+}
+
+// --- the order of the tips ---
+function covOrderLines(o, nozzleRows) {
+  const L = [];
+  const nz = covArr(o && o.nozzles);
+  // A tick is earned only by offsets somebody measured (or by the reference nozzle): the tip order follows from the offsets alone, so for factory seeds it
+  // is ascending by construction and says nothing about the machine.
+  const unmeasured = covArr(nozzleRows).filter(z => z && z.offset_state !== 'measured' && z.offset_state !== 'reference');
+  const tick = unmeasured.length ? '• ' : '✓ ';
+  L.push('جای نوک نازل n نسبت به شمارندهٔ گانتری = top_link + آفست آن نازل؛ پس برای هر جای گانتری، ترتیب نوک‌ها در امتداد X همان ترتیب این عددهاست (پیش‌بینی).');
+  if (nz.length < 2) { L.push(`برای سنجیدن ترتیب دست‌کم دو نازل با جای نوکِ قابل حساب لازم است؛ ${faNum(nz.length)} نازل دارند.`); }
+  else {
+    L.push((o.state === 'ok' ? tick : '⚠ ') + (COV_DIR_FA[o.direction] || o.direction) + '.');
+    L.push('ترتیب از X کم به زیاد: ' + covArr(o.by_tip_x).map(n => { const e = nz.find(x => x.nozzle === n); return `N${faNum(n)} (${e ? covNum(e.tip_dx_mm) : '؟'})`; }).join(' ← '));
+    L.push('فاصلهٔ نوک‌های همسایه (mm): ' + nz.filter(e => typeof e.gap_mm === 'number').map(e => `N${faNum(e.nozzle)}: ${covNum(e.gap_mm)}`).join('، ')
+      + (typeof o.gap_min_mm === 'number' ? `؛ کمترین ${covNum(o.gap_min_mm)}، بیشترین ${covNum(o.gap_max_mm)}، میانه ${covNum(o.gap_median_mm)}` : ''));
+    if (covArr(o.crossings).length) L.push('⚠ جفت‌هایی که خلاف جهت کلی می‌روند: ' + covArr(o.crossings).map(p => `N${faNum(p[0])} و N${faNum(p[1])}`).join('، '));
+  }
+  if (o && o.declared_agrees === true) L.push(tick + 'با اعلام صاحب دستگاه هم‌سو است: نازلی که به سر پایین X نمی‌رسد نوکش در X بالاتر از نازلی است که به سر بالای X نمی‌رسد.');
+  else if (o && o.declared_agrees === false) L.push('⚠ با اعلام صاحب دستگاه نمی‌خواند: نازلی که به سر پایین X نمی‌رسد باید نوکش در X بالاتر از نازلی باشد که به سر بالا نمی‌رسد، ولی آفست‌ها چنین نمی‌گویند. آفست‌ها یا top_link را بررسی کنید.');
+  if (unmeasured.length) L.push('⚠ آفست این نازل‌ها اندازه‌گیری نشده است (' + unmeasured.map(z => 'N' + faNum(z.nozzle) + ': ' + covOffsetText(z.offset_state)).join('، ') + ')؛ ترتیب بالا از عددهایی درآمده که کسی اندازه نگرفته، پس درست بودنش چیزی را ثابت نمی‌کند.');
+  if (o && covArr(o.unplaced).length) L.push('نازل‌های بدون جای نوک (آفست یا top_link یا کالیبراسیون ندارند): ' + covArr(o.unplaced).map(n => 'N' + faNum(n)).join('، '));
+  L.push('فقط نمایش است: هیچ چیز با این بلوک رد یا قفل نمی‌شود.');
+  return L;
+}
+
+// --- the job's parts ---
+function covJobFiltered(job) {
+  const rows = covArr(job && job.rows);
+  if (COV.filter === 'all') return rows;
+  if (COV.filter === 'problems') return rows.filter(r => r.state !== 'ok');
+  return rows.filter(r => r.state === COV.filter);
+}
+function covJobCell(blank, x, y) { return (typeof x === 'number' && typeof y === 'number') ? `${covNum(x)} ، ${covNum(y)}` : esc(covBlankText(blank)); }
+function covJobRowsHtml(job) {
+  const rows = covJobFiltered(job);
+  return rows.slice(0, COV_JOB_ROWS_SHOWN).map(r => {
+    const st = Object.prototype.hasOwnProperty.call(COV_STATE_FA, r.state) ? r.state : 'blank';
+    return `<tr><td>${esc(r.ref)}</td><td>${Number.isInteger(r.board_k) ? faNum(r.board_k + 1) : '—'}</td><td>F${faNum(r.feeder)}</td><td>N${faNum(r.nozzle)}</td>`
+      + `<td class="${st === 'ok' ? 'tpv-ok' : st === 'out' ? 'tpv-bad' : st === 'declared' ? 'tpv-warn' : ''}">${COV_MARK[st]} ${esc(COV_STATE_FA[st])}</td>`
+      + `<td>${covJobCell(r.pick_blank, r.pick_gx, r.pick_gy)}</td><td>${typeof r.pick_margin_mm === 'number' ? covNum(r.pick_margin_mm) : '—'}</td>`
+      + `<td>${covJobCell(r.place_blank, r.place_gx, r.place_gy)}</td><td>${typeof r.place_margin_mm === 'number' ? covNum(r.place_margin_mm) : '—'}</td>`
+      + `<td>${esc(COV_DATUM_FA[r.pick_datum] || r.pick_datum || '—')}</td></tr>`;
+  }).join('');
+}
+function covJobNozzleHtml(job) {
+  return covArr(job && job.per_nozzle).map(p => `<tr><td>N${faNum(p.nozzle)}</td><td>${faNum(p.parts)}</td><td class="${p.ok ? 'tpv-ok' : ''}">${faNum(p.ok)}</td><td class="${p.out ? 'tpv-bad' : ''}">${faNum(p.out)}</td>`
+    + `<td class="${p.declared ? 'tpv-warn' : ''}">${faNum(p.declared)}</td><td class="${p.blank ? 'tpv-warn' : ''}">${faNum(p.blank)}</td>`
+    + `<td>${typeof p.min_place_margin_mm === 'number' ? covNum(p.min_place_margin_mm) : '—'}</td><td>${typeof p.min_pick_margin_mm === 'number' ? covNum(p.min_pick_margin_mm) : '—'}</td></tr>`).join('');
+}
+
+// --- the card ---
+function covRender() {
+  const a = COV.answer;
+  const at = document.getElementById('covAt');
+  if (at) at.textContent = COV.at ? 'آخرین خواندن از سرور: ' + COV.at : '';
+  if (!a) {
+    covSay('covOut', COV.problem || 'هنوز از سرور خوانده نشده است؛ «خواندن جدول فیدرها از سرور» را بزنید.', COV.problem && !COV.busy ? 'bad' : 'warn');
+    covPut('covChips', ''); covPut('covNozzleBody', ''); covPut('covHead', ''); covPut('covBody', '');
+    covSay('covProv', ''); covSay('covOrder', ''); covRenderJob();
+    return;
+  }
+  const c = a.counts || {};
+  const lines = [`جدول از سرور خوانده شد: ${faNum(c.nozzles || 0)} نازل × ${faNum(c.feeders || 0)} فیدر = ${faNum(c.cells || 0)} خانه. می‌رسد ${faNum(c.ok || 0)}، بیرون از حد ${faNum(c.out || 0)}، اعلام صاحب دستگاه ${faNum(c.declared || 0)}، آموزش‌نداده ${faNum(c.not_taught || 0)}، نامعلوم ${faNum(c.no_data || 0)}.`];
+  lines.push(`${faNum(c.feeders_taught || 0)} فیدر آموزش داده شده است${typeof c.feeders_untaught === 'number' ? ' و ' + faNum(c.feeders_untaught) + ' نه' : ''}.`);
+  if (COV.problem) lines.push(COV.problem);
+  lines.push(COV_NO_MOTION_FA + ' ' + COV_RESIDUALS_FA);
+  const warn = !!(COV.problem || (a.calibration && (a.calibration.problem || a.calibration.top_link_missing)) || a.feeders_problem || c.out || c.no_data || (c.feeders_old_datum || 0) > 0);
+  covSay('covOut', lines.join('\n'), warn ? 'warn' : 'ok');
+  covPut('covChips', covChipsHtml(a));
+  covSay('covProv', covProvLines(a).join('\n'));
+  covPut('covNozzleBody', covNozzleRowsHtml(a));
+  const m = covMatrixHtml(a);
+  covPut('covHead', m.head);
+  covPut('covBody', m.body);
+  covRenderDetail();
+  covSay('covOrder', covOrderLines(a.order, a.nozzles).join('\n'), a.order && a.order.state === 'check' ? 'warn' : '');
+  covRenderJob();
+}
+function covRenderDetail() {
+  if (!COV.sel) { covSay('covDetail', 'روی یک خانه بزنید تا عددهایش را ببینید.'); return; }
+  covSay('covDetail', covDetailLines(COV.sel.feeder, COV.sel.nozzle).join('\n'));
+}
+function covRenderJob() {
+  const j = COV.job;
+  if (COV.jobProblems.length) {
+    covSay('covJobOut', 'برنامهٔ اجرا از این کار ساخته نشد و چیزی به سرور فرستاده نشد:\n' + COV.jobProblems.join('\n'), 'bad');
+    covPut('covJobNozzleBody', ''); covPut('covJobBody', '');
+    return;
+  }
+  if (!j) {
+    covSay('covJobOut', typeof components !== 'undefined' && Array.isArray(components) && components.length ? 'جدول کار هنوز خواسته نشده است؛ «جدول کار بارگذاری‌شده» را بزنید.' : 'کاری بارگذاری نشده است.', '');
+    covPut('covJobNozzleBody', ''); covPut('covJobBody', '');
+    return;
+  }
+  const why = covJobStaleWhy();
+  if (why !== '') {
+    covSay('covJobOut', why === 'table' ? COV_STALE_TABLE_FA : COV_STALE_JOB_FA, 'warn');
+    covPut('covJobNozzleBody', ''); covPut('covJobBody', '');
+    return;
+  }
+  const c = j.counts || {};
+  const shown = covJobFiltered(j).length;
+  const lines = [`${faNum(j.parts || 0)} قطعه (ساعت ${COV.jobAt}): می‌رسد ${faNum(c.ok || 0)}، بیرون از حد ${faNum(c.out || 0)}، اعلام صاحب دستگاه ${faNum(c.declared || 0)}، نامعلوم ${faNum(c.blank || 0)}. هر قطعه دو جای گانتری دارد: برداشتن در فیدرش و گذاشتن در نقطه‌اش (پیش‌بینی).`];
+  if (j.rows_truncated) lines.push(`⚠ سرور فقط ${faNum(j.rows_shown)} قطعهٔ اول را فهرست کرد؛ شمارش‌های بالا برای همهٔ قطعه‌هاست.`);
+  if (shown > COV_JOB_ROWS_SHOWN) lines.push(`در جدول ${faNum(COV_JOB_ROWS_SHOWN)} ردیف اول از ${faNum(shown)} نشان داده می‌شود؛ خروجی CSV و JSON همهٔ ردیف‌های سرور را دارد.`);
+  covSay('covJobOut', lines.join('\n'), (c.out || c.blank || c.declared) ? 'warn' : 'ok');
+  covPut('covJobNozzleBody', covJobNozzleHtml(j));
+  covPut('covJobBody', covJobRowsHtml(j));
+}
+function covBusyUi(on) {
+  const card = document.getElementById('covCard');
+  if (card) card.setAttribute('aria-busy', on ? 'true' : 'false');
+}
+function covPick(f, n) {
+  if (covInt(f) === null || covInt(n) === null) return;
+  COV.sel = { feeder: f, nozzle: n };
+  if (COV.answer) {
+    const m = covMatrixHtml(COV.answer);
+    covPut('covBody', m.body);
+  }
+  covRenderDetail();
+}
+function covSetFilter(v) {
+  COV.filter = ['all', 'problems', 'out', 'declared', 'blank'].includes(v) ? v : 'all';
+  covRenderJob();
+}
+
+// --- reading ---
+// One read: kind 'table' is a GET, kind 'job' is a POST of the job's run plan. Never rejects. At most one in flight (a second press is refused,
+// not queued; the tab opening takes the one in flight). A bad or lost answer leaves what was read before in place and says so.
+function covLoad(kind) {
+  if (COV.loading) { covSay('covOut', COV_WAIT_FA, 'warn'); return COV.loading; }
+  const seq = ++COV.seq;
+  const p = (async () => {
+    let plan = null;
+    if (kind === 'job') {
+      // The declared pairs are SHOWN by this card, not refused: buildRunPlan's coverage option leaves out only that one refusal. Every other problem
+      // of the job (no feeder or nozzle, no package, no board origin, the fiducials) still stops the plan, and nothing is sent.
+      const built = buildRunPlan({ mode: 'air', batch: 1, coverage: true });
+      if (!built.ok) { COV.jobProblems = built.problems.slice(); covRender(); return false; }
+      plan = built.plan;
+    }
+    COV.jobProblems = [];
+    const keyAtSend = kind === 'job' ? covJobKey() : null;
+    COV.busy = false;
+    covBusyUi(true);
+    let d = null;
+    try {
+      d = kind === 'job'
+        ? await serverFetch(COV_PATH, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(plan) }, jsonOr(() => null))
+        : await serverFetch(COV_PATH, { method: 'GET' }, jsonOr(() => null));
+    } catch (e) {
+      if (seq !== COV.seq) return false;
+      COV.problem = e && e.name === 'AbortError'
+        ? 'خواندن با STOP یا Disarm قطع شد؛ چیزی حرکت نکرد. آنچه پیش‌تر خوانده شده بود نگه داشته شد و ممکن است کهنه باشد.'
+        : 'جواب سرور نرسید (قطع شبکه یا زمان)؛ هرچه پیش‌تر خوانده شده بود نگه داشته شد و ممکن است کهنه باشد.';
+      covRender();
+      return false;
+    }
+    if (seq !== COV.seq) return false;
+    if (d && typeof d === 'object' && typeof d.error === 'string') {
+      // run_busy has the card's own words: the generic text tells the person to pause or STOP, and nothing here needs stopping.
+      COV.busy = d.code === 'run_busy';
+      COV.problem = String(COV.busy ? COV_BUSY_FA + '\n(' + d.error + ')' : translateRefusal(d.error, d.code)) + (COV.answer ? '\nآنچه پیش‌تر خوانده شده بود نگه داشته شد و ممکن است کهنه باشد.' : '');
+      covRender();
+      return false;
+    }
+    if (!covIsAnswer(d) || (kind === 'job' && !(d.job && typeof d.job === 'object' && Array.isArray(d.job.rows)))) {
+      COV.problem = 'جواب سرور خوانده نشد یا جواب این جدول نبود؛ نسخهٔ سرور را با این صفحه بررسی کنید. چیزی را نمی‌شود از آن نتیجه گرفت.';
+      covRender();
+      return false;
+    }
+    COV.problem = '';
+    covSetAnswer(d);
+    COV.at = new Date().toLocaleTimeString();
+    if (kind === 'job') { COV.job = d.job; COV.jobAnswer = d; COV.jobFp = covFp(d); COV.jobKey = keyAtSend; COV.jobAt = COV.at; }
+    covRender();
+    return true;
+  })().finally(() => { covBusyUi(false); if (COV.loading === p) COV.loading = null; });
+  COV.loading = p;
+  return p;
+}
+function covReload() { return covLoad('table'); }
+function covReadJob() {
+  if (typeof components === 'undefined' || !Array.isArray(components) || !components.length) {
+    COV.jobProblems = ['کاری بارگذاری نشده است.'];
+    covRender();
+    return Promise.resolve(false);
+  }
+  return covLoad('job');
+}
+// The tab opened: draw what is held and read the TABLE again (a GET: two files and 640 cells). It never re-sends the job: a job table is worked out on the
+// server's one thread for as long as the plan is long, and a request that lands while the server polls for a STOP in that work is answered Busy and journalled
+// (Test-StopRequested), and this tab is where the teach and jog controls are. The job is read only when the person presses «جدول کار بارگذاری‌شده»; what is
+// held of it stays shown with the time it was read, and is dropped when the job or a later table says it is not the one it was worked out for.
+// While the server holds a run that is running or pausing it refuses this route (run_busy, not on its allowlist): the page then does not ask, since a refusal
+// is a journal record, and says that the table is not read meanwhile.
+function covShown() {
+  covRender();
+  if (COV.loading) return COV.loading;
+  if (typeof prdRunLive === 'function' && prdRunLive()) {
+    COV.busy = true;
+    COV.problem = COV_BUSY_FA;
+    covRender();
+    return Promise.resolve(false);
+  }
+  return covLoad('table');
+}
+
+// --- the exports: the same rows as JSON and as CSV, generated here from what the server answered ---
+const COV_CELL_COLS = ['feeder', 'nozzle', 'state', 'blank', 'declared', 'agreement', 'gantry_x_mm', 'gantry_y_mm', 'margin_mm', 'margin_edge', 'in_limits', 'violations',
+  'feeder_taught', 'feeder_enabled', 'feeder_x_mm', 'feeder_y_mm', 'feeder_xy_source', 'feeder_datum_id', 'feeder_datum_state', 'feeder_taught_old_datum',
+  'offset_state', 'offset_x_mm', 'offset_y_mm', 'offset_source', 'tip_dx_mm', 'tip_dy_mm', 'top_link_x_mm', 'top_link_y_mm', 'top_link_source_kind', 'top_link_source'];
+const COV_JOB_COLS = ['idx', 'ref', 'board_k', 'board', 'side', 'feeder', 'nozzle', 'state', 'declared', 'pick_blank', 'place_blank', 'pick_datum', 'offset_state',
+  'pick_gx', 'pick_gy', 'pick_margin_mm', 'pick_edge', 'pick_in_limits', 'place_x', 'place_y', 'place_gx', 'place_gy', 'place_margin_mm', 'place_edge', 'place_in_limits'];
+function covCellRow(a, c) {
+  const fr = covFeederOf(c.feeder) || {}, z = covNozzleOf(c.nozzle) || {};
+  const tl = (a.calibration && a.calibration.top_link) || {};
+  const v = x => (x === undefined ? null : x);
+  return {
+    feeder: c.feeder, nozzle: c.nozzle, state: c.state, blank: c.blank || '', declared: !!c.declared, agreement: c.agreement || '',
+    gantry_x_mm: v(c.gx), gantry_y_mm: v(c.gy), margin_mm: v(c.margin_mm), margin_edge: v(c.margin_edge), in_limits: v(c.in_limits), violations: covArr(c.violations).join(' '),
+    feeder_taught: v(fr.taught), feeder_enabled: v(fr.enabled), feeder_x_mm: v(fr.x_mm), feeder_y_mm: v(fr.y_mm), feeder_xy_source: v(fr.xy_source), feeder_datum_id: v(fr.datum_id),
+    feeder_datum_state: fr.datum_state || '', feeder_taught_old_datum: v(fr.taught_old_datum),
+    offset_state: z.offset_state || '', offset_x_mm: v(z.offset_x_mm), offset_y_mm: v(z.offset_y_mm), offset_source: v(z.offset_source), tip_dx_mm: v(z.tip_dx_mm), tip_dy_mm: v(z.tip_dy_mm),
+    top_link_x_mm: v(tl.x_mm), top_link_y_mm: v(tl.y_mm), top_link_source_kind: tl.source_kind || '', top_link_source: v(tl.source),
+  };
+}
+function covJobRow(r) {
+  const z = covJobNozzleOf(r.nozzle) || {};
+  const v = x => (x === undefined ? null : x);
+  return {
+    // board_k is the plan's own index (from 0); board counts boards from 1, as the rest of this page does.
+    idx: r.idx, ref: r.ref, board_k: r.board_k, board: Number.isInteger(r.board_k) ? r.board_k + 1 : null, side: r.side, feeder: r.feeder, nozzle: r.nozzle, state: r.state, declared: !!r.declared,
+    pick_blank: r.pick_blank || '', place_blank: r.place_blank || '', pick_datum: r.pick_datum || '', offset_state: z.offset_state || '',
+    pick_gx: v(r.pick_gx), pick_gy: v(r.pick_gy), pick_margin_mm: v(r.pick_margin_mm), pick_edge: v(r.pick_edge), pick_in_limits: v(r.pick_in_limits),
+    place_x: v(r.place_x), place_y: v(r.place_y), place_gx: v(r.place_gx), place_gy: v(r.place_gy), place_margin_mm: v(r.place_margin_mm), place_edge: v(r.place_edge), place_in_limits: v(r.place_in_limits),
+  };
+}
+// The rows of each export, as objects with exactly the columns above: the CSV is these rows written as text, the JSON holds these rows.
+function covCellRows() { return COV.answer ? covArr(COV.answer.cells).map(c => covCellRow(COV.answer, c)) : []; }
+function covJobRows() { return (COV.job && !covJobStale()) ? covArr(COV.job.rows).map(covJobRow) : []; }
+// One CSV field. A number is written with a point and at most six decimals (the server rounds to that); a text that a spreadsheet would read as a
+// formula (it starts with = + - @ or a tab or CR) gets a leading apostrophe, so a part's name cannot become one; a field with a comma, a quote or a
+// line break is quoted, a quote doubled.
+function covCsvField(v) {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'boolean') return v ? 'true' : 'false';
+  if (typeof v === 'number') return isFinite(v) ? String(Number(v.toFixed(6))) : '';
+  let s = String(v);
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+function covCsv(cols, rows) {
+  return '\uFEFF' + [cols.join(',')].concat(rows.map(r => cols.map(k => covCsvField(r[k])).join(','))).join('\r\n') + '\r\n';
+}
+function covStamp() { return new Date().toISOString().replace(/[-:]/g, '').slice(0, 15); }
+function covJsonObject() {
+  const a = COV.answer;
+  if (!a) return null;
+  const job = (COV.job && !covJobStale()) ? COV.job : null;
+  return {
+    kind: 'nozzle_coverage_export', v: 1, prediction: true,
+    note: 'Every position is a PREDICTION: arithmetic from nozzle-calibration.json and from points taught by eye, G = pocket - top_link - offset. Not a measurement and not a safety function. A cell inside the soft limits is not safe.',
+    exported_at: new Date().toISOString(), read_at: COV.at, job_read_at: job ? COV.jobAt : null,
+    limits: a.limits, datum: a.datum, calibration: a.calibration, declared_reach: a.declared_reach, counts: a.counts, nozzles: a.nozzles, per_nozzle: a.per_nozzle, order: a.order,
+    cell_columns: COV_CELL_COLS, cells: covCellRows(),
+    job: job ? { counts: job.counts, parts: job.parts, rows_shown: job.rows_shown, rows_truncated: job.rows_truncated, per_nozzle: job.per_nozzle, columns: COV_JOB_COLS, rows: covJobRows() } : null,
+  };
+}
+// Hands text to the browser as a download. Returns false when the browser could not.
+function covDownload(name, text, mime) {
+  try {
+    const url = URL.createObjectURL(new Blob([text], { type: mime }));
+    const a = document.createElement('a');
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    return true;
+  } catch (e) { return false; }
+}
+function covExportCsv(which) {
+  if (!COV.answer) { covSay('covOut', 'چیزی برای صادر کردن نیست: جدول هنوز از سرور خوانده نشده است.', 'warn'); return false; }
+  if (which === 'job') {
+    if (!COV.job) { covSay('covOut', 'جدول کار هنوز خواسته نشده است؛ اول «جدول کار بارگذاری‌شده» را بزنید.', 'warn'); return false; }
+    const why = covJobStaleWhy();
+    if (why !== '') { covSay('covOut', (why === 'table' ? 'جدول فیدرها بعد از جدول کار عوض شده است و جدول کار صادر نمی‌شود' : 'کار بعد از این جدول عوض شده است و صادر نمی‌شود') + '؛ «جدول کار بارگذاری‌شده» را دوباره بزنید.', 'warn'); return false; }
+  }
+  const rows = which === 'job' ? covJobRows() : covCellRows();
+  const ok = covDownload(`nozzle-coverage-${which === 'job' ? 'job' : 'cells'}-${covStamp()}.csv`, covCsv(which === 'job' ? COV_JOB_COLS : COV_CELL_COLS, rows), 'text/csv;charset=utf-8');
+  covSay('covOut', ok ? `خروجی CSV با ${faNum(rows.length)} ردیف ساخته شد (همهٔ ردیف‌هایی که سرور فرستاد؛ هر عدد پیش‌بینی است). ${COV_NO_MOTION_FA}` : 'مرورگر نتوانست فایل را بدهد؛ چیزی نوشته نشد.', ok ? 'ok' : 'bad');
+  return ok;
+}
+function covExportJson() {
+  const o = covJsonObject();
+  if (!o) { covSay('covOut', 'چیزی برای صادر کردن نیست: جدول هنوز از سرور خوانده نشده است.', 'warn'); return false; }
+  const ok = covDownload(`nozzle-coverage-${covStamp()}.json`, JSON.stringify(o, null, 1), 'application/json;charset=utf-8');
+  covSay('covOut', ok ? `خروجی JSON ساخته شد (${faNum(o.cells.length)} خانه${o.job ? ' و ' + faNum(o.job.rows.length) + ' قطعه' : ''}؛ هر عدد پیش‌بینی است). ${COV_NO_MOTION_FA}` : 'مرورگر نتوانست فایل را بدهد؛ چیزی نوشته نشد.', ok ? 'ok' : 'bad');
+  return ok;
+}
+// === COV END ===
 
 // === AOI BEGIN ===
 // Automatic optical inspection (AOI) by the top camera: after the board is finished, is each placed part there, where, and turned how.

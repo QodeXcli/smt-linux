@@ -639,9 +639,16 @@ const RPL_NAME_RE = /\brpl[A-Za-z]*(?![-\w])|\bRPL[A-Za-z_]*|\bRUN_FA\b|\bbuildR
 const aoi0 = code.indexOf('// === AOI BEGIN ===');
 const aoi1 = code.indexOf('// === AOI END ===');
 const aoiBlock = aoi0 >= 0 && aoi1 > aoi0 ? code.slice(aoi0, aoi1) : '';
+// The COV block (the nozzle coverage card, 2026-11-11, S3) is a fourth reader of the plan's builder, on purpose, and the only other one: it asks the server
+// for the table of the plan the run check would get, so it calls buildRunPlan (with its coverage option) instead of keeping a second plan format, and
+// rplJobText for the key that tells it the job has changed since. It is taken out of "outside" here and held to exactly that list below.
+const cov0 = code.indexOf('// === COV BEGIN ===');
+const cov1 = code.indexOf('// === COV END ===');
+const covBlock = cov0 >= 0 && cov1 > cov0 ? code.slice(cov0, cov1) : '';
 const afterRpl = code.slice(rpl1, run0);
 const aoiInAfterRpl = aoi0 >= rpl1 && aoi1 <= run0;
-const outside = (code.slice(0, rpl0) + (aoiInAfterRpl ? afterRpl.replace(aoiBlock, '') : afterRpl) + code.slice(run1)).replace(/\/\/ === (RPL|RUN) (BEGIN|END) ===/g, '').match(RPL_NAME_RE) || [];
+const covInAfterRpl = cov0 >= rpl1 && cov1 <= run0;
+const outside = (code.slice(0, rpl0) + (aoiInAfterRpl ? (covInAfterRpl ? afterRpl.replace(covBlock, '') : afterRpl).replace(aoiBlock, '') : afterRpl) + code.slice(run1)).replace(/\/\/ === (RPL|RUN) (BEGIN|END) ===/g, '').match(RPL_NAME_RE) || [];
 report('every rpl/RPL name used outside the RPL block and the RUN block is defined in the RPL block',
   uniq(outside.filter(n => !blockNames.includes(n) && !allIds.includes(n))).length === 0, uniq(outside.filter(n => !blockNames.includes(n) && !allIds.includes(n))).join(', '));
 report('... and the only name of the block that code outside both blocks uses is rplRenderJobLine (refreshPlacement draws the job line); the tables of codes are entries, not calls',
@@ -649,6 +656,8 @@ report('... and the only name of the block that code outside both blocks uses is
 report('the AOI block sits between the RPL and the RUN block, and the only names of the RPL block it uses are rplMachineAngle, rplPackageName and runSha256 (plus rplR3, the 3-decimal rounding)',
   aoiInAfterRpl && uniq((aoiBlock.replace(/\/\/[^\n]*/g, '').match(RPL_NAME_RE) || []).filter(n => blockNames.includes(n))).join(',') === 'rplMachineAngle,rplPackageName,runSha256'
     && /\brplR3\(/.test(aoiBlock), uniq(aoiBlock.match(RPL_NAME_RE) || []).join(', '));
+report('the COV block sits between the RPL and the RUN block, and the only names of the RPL block it uses are buildRunPlan (the plan the run check gets, with the coverage option) and rplJobText (the key of the job its answer was for)',
+  covInAfterRpl && uniq((covBlock.replace(/\/\/[^\n]*/g, '').match(RPL_NAME_RE) || []).filter(n => blockNames.includes(n))).join(',') === 'buildRunPlan,rplJobText', uniq(covBlock.replace(/\/\/[^\n]*/g, '').match(RPL_NAME_RE) || []).join(', '));
 report('refreshPlacement draws the job line', /function refreshPlacement\(\) \{[\s\S]*?rplRenderJobLine\(\);[\s\S]*?\n\}/.test(code));
 
 report('the block names exactly one route, /api/run/check, and reaches it through serverFetch (so STOP aborts it), never a bare fetch and never api()',
@@ -1046,8 +1055,8 @@ report('the RUN block defines its names with the prefix prd/PRD and nothing else
   report('the RUN block uses these names of the RPL block and no others (buildRunPlan, RUN_FA, rplFindingHtml, rplFill, rplParseInt, rplArr, RPL, RPL_WAIT_FA), and each is defined there',
     JSON.stringify(used) === JSON.stringify(want) && used.every(n => blockNames.includes(n)), used.join(', '));
   const outPrd = uniq((noComments(code.slice(0, run0) + code.slice(run1)).match(/\bprd[A-Za-z]*|\bPRD[A-Za-z_]*/g) || [])).sort();
-  report('the rest of the page uses only prdOnStatus (updateUI), prdPollStatus (the boot poll), prdReadModes (boot, and the runner tab opening: one GET), prdRender (boot), prdResetHeldConfirm (the vendor Reset, the head reset and «همهٔ وکیوم‌ها خاموش»: the confirm before a held part is let go, plan step 21), prdRunHeld (the 0201 plans, the route test), prdStart (its pageMotion name), prdValveHeldConfirm (the per-nozzle valve buttons, the purge and the calibration release: the same confirm, plan step 21 review) and PRD_ROUTE_REFUSED_FA',
-    JSON.stringify(outPrd) === JSON.stringify(['PRD_ROUTE_REFUSED_FA', 'prdOnStatus', 'prdPollStatus', 'prdReadModes', 'prdRender', 'prdResetHeldConfirm', 'prdRunHeld', 'prdStart', 'prdValveHeldConfirm']), outPrd.join(', '));
+  report('the rest of the page uses only prdOnStatus (updateUI), prdPollStatus (the boot poll), prdReadModes (boot, and the runner tab opening: one GET), prdRender (boot), prdResetHeldConfirm (the vendor Reset, the head reset and «همهٔ وکیوم‌ها خاموش»: the confirm before a held part is let go, plan step 21), prdRunHeld (the 0201 plans, the route test), prdRunLive (the nozzle coverage tab: while the run is running or pausing it does not ask for the table, which the server would refuse and journal), prdStart (its pageMotion name), prdValveHeldConfirm (the per-nozzle valve buttons, the purge and the calibration release: the same confirm, plan step 21 review) and PRD_ROUTE_REFUSED_FA',
+    JSON.stringify(outPrd) === JSON.stringify(['PRD_ROUTE_REFUSED_FA', 'prdOnStatus', 'prdPollStatus', 'prdReadModes', 'prdRender', 'prdResetHeldConfirm', 'prdRunHeld', 'prdRunLive', 'prdStart', 'prdValveHeldConfirm']), outPrd.join(', '));
   report('... every name it uses is defined in the RUN block (the one exception, prdStart as a name in PAGE_MOTION_FA, is the wrapper\'s own name)',
     outPrd.filter(n => n !== 'prdStart').every(n => prdBlockNames.includes(n)) && prdBlockNames.includes('prdStart'));
 }

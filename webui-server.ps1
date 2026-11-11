@@ -8461,7 +8461,9 @@ function Test-RunBusy {
 # request cannot reach a route by the way it spells it, and the verb does not matter: the page POSTs some of the read-only routes, which
 # answer the same to either. The tip preview is the one read that is a GET route only, and the gate does not check the verb: a POST to it
 # is let through, and the dispatch answers it with the not-found text, which moves nothing and writes nothing. A path that is under
-# /api and on no list is refused: a route added later is refused during a run until someone decides it may run.
+# /api and on no list is refused: a route added later is refused during a run until someone decides it may run. Decided 2026-11-11 (S3):
+# /api/nozzle/coverage, a read that sends and writes nothing, is NOT on the list - a large plan's table is worked out on the server's one
+# thread and a run's step boundaries and STOP should not wait behind a screen - so it answers run_busy like any other route off the list.
 # Pure: it reads the run's state and the two strings, and answers @{ text; code } or $null.
 # ⚠ A refusal here is not a safety function and stops nothing: it keeps this server from adding commands to a machine a run is already
 # commanding. The standing residuals are unchanged: the E-stop is single-channel and needs a person; no external device monitoring
@@ -9630,6 +9632,77 @@ while ($listener.IsListening) {
                 $cr = Invoke-TipPreview $nozQ $idQ $xQ $yQ
                 if (-not $cr.ok) { Send-Json @{ ok = $false; error = [string]$cr.text; code = [string]$cr.code; motion = $false; written = $false }; continue }
                 Send-Json $cr.preview
+                continue
+            }
+
+            # ---- The nozzle coverage table (S3, 2026-11-11; docs/CYCLE-DATA.md, "The nozzle coverage table") -------------------------
+            # GET /api/nozzle/coverage answers the table of every fitted nozzle against every feeder: the gantry point G that puts the
+            # nozzle's tip over the feeder's taught pocket (G = X - top_link - off_n, Get-RunGantryPoint - the arithmetic the run check
+            # uses, one implementation), how far G is from the nearest soft limit and which, whether it is inside, the owner's declared
+            # pairs, and the provenance of every number (the nozzle's offset: reference / measured / factory; top_link's own source text;
+            # whether the feeder was taught under the datum now in force). POST /api/nozzle/coverage takes a run plan - the JSON
+            # /api/run/check takes, which the page builds with buildRunPlan: there is no second format - and answers the same table with
+            # the job's parts too (both legs of each: the pick at its feeder, the place at its point). Get-NozzleCoverageFor does it.
+            # A READ. It sends no datagram, issues no ZMC command and reads no ZMC counter, does NOT run Sync-Hardware-State, writes no file,
+            # starts nothing and moves nothing: it reads nozzle-calibration.json and feeders.json through the server's own readers and the
+            # server's own variables. Every position in the answer is a PREDICTION (arithmetic from the calibration and from points taught
+            # by eye), never a measurement, and "inside the soft limits" is not "safe".
+            # A refusal is answered here, not through Send-Refusal (as the tip preview's is): it is not journalled and does not set the last
+            # message. A throw is journalled as an exception (Write-JournalException, the one journal call here) and answered coverage_failed.
+            # It is NOT on the busy allowlist (Get-RunBusyRefusal): while a run is running or pausing (Test-RunBusy: a PAUSED run is served, as every route
+            # is) it answers run_busy, because a large plan's table would hold the server's one thread (the tick, the step boundary, the STOP) for longer
+            # than a run should be held for a screen. The page's tab does not re-send a job on opening (a request that lands at one of this route's polls is
+            # answered Busy by Test-StopRequested and journalled, it does not wait): the job is worked out only when the person asks for it.
+            # $script:busyWhat names it while it runs and is restored, a throw included; a STOP is served at the next poll
+            # (Test-RunPlanStopPoll: before anything is read, while the plan's shape is read, every 50 parts), the table is not sent, and the
+            # answer is coverage_stopped.
+            # ⚠ Residuals, restated: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three
+            # controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft
+            # limits live only in this host, and this table only reports them); racking (Y1 against Y2) undetected; the vendor boards
+            # acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven. Not a safety function.
+            if ($urlPath -eq "/api/nozzle/coverage" -and ($method -eq "GET" -or $method -eq "POST")) {
+                if (-not (Get-Command Get-NozzleCoverageFor -ErrorAction SilentlyContinue)) {
+                    Send-Json @{ ok = $false; error = "Nozzle coverage unavailable: cycle.ps1 is not loaded (it belongs beside webui-server.ps1). Nothing was read."; code = "coverage_unavailable"; motion = $false; written = $false }
+                    continue
+                }
+                $cvPlan = $null
+                if ($method -eq "POST") {
+                    $cvLimits = Get-RunPlanLimits
+                    $cvBody = Read-RunPlanBody $request.InputStream ([int]$cvLimits.max_body_bytes)
+                    if (-not $cvBody.ok) { Send-Json @{ ok = $false; error = ("Nozzle coverage refused: " + $cvBody.why + ". Nothing was read."); code = "coverage_body"; motion = $false; written = $false }; continue }
+                    # An empty body is "no plan": the table of the feeders alone. A body that is there is a run plan or it is refused.
+                    if ([string]$cvBody.text -ne "" -and ([string]$cvBody.text).Trim() -ne "") {
+                        $cvParsed = ConvertFrom-RunPlanText ([string]$cvBody.text)
+                        if (-not $cvParsed.ok) { Send-Json @{ ok = $false; error = ("Nozzle coverage refused: " + $cvParsed.why + ". Nothing was read."); code = "coverage_body"; motion = $false; written = $false }; continue }
+                        $cvPlan = $cvParsed.plan
+                    }
+                }
+                $cvAnswer = $null
+                $cvError = $null
+                $cvPrevBusy = $script:busyWhat
+                $script:busyWhat = 'reading the nozzle coverage table (nothing moves)'
+                try {
+                    $cvAnswer = Get-NozzleCoverageFor $cvPlan ${function:Test-RunPlanStopPoll}
+                } catch {
+                    $cvError = $_
+                } finally {
+                    $script:busyWhat = $cvPrevBusy
+                }
+                if ($null -ne $cvError) {
+                    $cvWhy = (($cvError.Exception.Message -replace '\s+', ' ').Trim())
+                    try { Write-JournalException $cvError "/api/nozzle/coverage" $method } catch { }
+                    Send-Json @{ ok = $false; error = ("Nozzle coverage failed: " + $cvWhy + ". Nothing was sent and nothing was written."); code = "coverage_failed"; motion = $false; written = $false }
+                    continue
+                }
+                if ($null -ne $cvAnswer -and $cvAnswer.stopped -eq $true) {
+                    Send-Json @{ ok = $false; error = "Nozzle coverage stopped: a STOP was carried out while the table was being worked out. Nothing was sent."; code = "coverage_stopped"; motion = $false; written = $false }
+                    continue
+                }
+                if ($null -ne $cvAnswer -and $cvAnswer.invalid -eq $true) {
+                    Send-Json @{ ok = $false; error = ("Nozzle coverage refused: the plan is not a run plan the check accepts (" + [string]$cvAnswer.why + "). Nothing was read."); code = "coverage_plan_invalid"; why = [string]$cvAnswer.why; motion = $false; written = $false }
+                    continue
+                }
+                Send-Json $cvAnswer
                 continue
             }
 

@@ -498,6 +498,65 @@ function Find-RunDeclaredReach($list, [int]$n, [int]$f) {
     return $null
 }
 
+# What nozzle-calibration.json (as Read-CalibFile returns it) says about where each nozzle's tip stands, in the ONE form that the run check
+# (Test-RunPlanAgainst) and the nozzle coverage table (Get-NozzleCoverage) both read, so the two cannot drift apart: one reading of the
+# file, two callers. $calib is Read-CalibFile's answer (or $null), $nozzleList the nozzle numbers whose offsets are wanted. Pure: it
+# reads its arguments; reading the file is the caller's. Returns
+#   @{ problem; why; missing; frame; top_link; top_link_missing; offset_missing; offsets }
+#   problem           '' when the file is read and in the nozzle_1 frame; 'calib_unreadable' (why says why, missing is true when there is no
+#                     file at all) or 'calib_frame' (frame names the frame the file is in); then nothing below is filled
+#   top_link          @{ x; y; source } (source is the file's free text, '' when none), or $null; top_link_missing is true when the file is
+#                     read, in the frame, and holds no usable top_link
+#   offsets           n -> @{ x; y; reference; measured; calibrated; source } for each wanted nozzle that has a usable offset; offset_missing
+#                     lists the wanted nozzles that do not, in the order asked
+# reference is Test-NozzleXyReference (nozzle 1, offset 0, 0 by definition: neither measured nor unmeasured); measured is true for it too and
+# for any other nozzle is the calibrated flag - the rule of 2026-11-11 (S1). calibrated is the flag itself.
+function Get-RunCalibrationView($calib, $nozzleList) {
+    $v = @{ problem = ''; why = ''; missing = $false; frame = ''; top_link = $null; top_link_missing = $false; offset_missing = @(); offsets = @{} }
+    $calibData = $null
+    if ($null -ne $calib) { $calibData = $calib.data }
+    if ($null -eq $calib -or [string]$calib.problem -ne "") {
+        $why = "nozzle-calibration.json could not be read"
+        if ($null -ne $calib -and [string]$calib.problem -ne "") { $why = [string]$calib.problem }
+        $v.problem = 'calib_unreadable'
+        $v.why = $why
+        return $v
+    }
+    if ($null -eq $calibData) {
+        $v.problem = 'calib_unreadable'
+        $v.missing = $true
+        $v.why = "there is no nozzle-calibration.json, so no nozzle's place on the board is known"
+        return $v
+    }
+    $frame = Get-CalibFrame $calibData
+    $v.frame = [string]$frame
+    if ($frame -ne 'nozzle_1') {
+        $v.problem = 'calib_frame'
+        return $v
+    }
+    $tl = $calibData.top_link
+    if ($null -eq $tl -or -not ((Test-FiniteNumber $tl.x_mm 1000) -and (Test-FiniteNumber $tl.y_mm 1000))) {
+        $v.top_link_missing = $true
+    } else {
+        $v.top_link = @{ x = [double]$tl.x_mm; y = [double]$tl.y_mm; source = [string]$tl.source }
+    }
+    $missing = New-Object System.Collections.ArrayList
+    foreach ($n in @($nozzleList)) {
+        $nz = $null
+        if ($calibData.nozzles) { $nz = $calibData.nozzles."$n" }
+        if ($null -eq $nz -or -not ((Test-FiniteNumber $nz.offset_x_mm 1000) -and (Test-FiniteNumber $nz.offset_y_mm 1000))) {
+            [void]$missing.Add([int]$n)
+        } else {
+            # reference: nozzle 1 in the nozzle_1 frame, offset 0, 0 by definition (Test-NozzleXyReference), which is neither measured nor
+            # unmeasured; measured is true for it too, so a reader of measured alone keeps working. For any other nozzle it is the calibrated flag.
+            $isRef = (Test-NozzleXyReference $calibData ([int]$n))
+            $v.offsets[[int]$n] = @{ x = [double]$nz.offset_x_mm; y = [double]$nz.offset_y_mm; reference = $isRef; measured = ($isRef -or ($nz.calibrated -eq $true)); calibrated = ($nz.calibrated -eq $true); source = [string]$nz.offset_source }
+        }
+    }
+    $v.offset_missing = @($missing.ToArray())
+    return $v
+}
+
 # Checks a run plan against the facts and works out every gantry position. Returns
 #   @{ kind = 'run_plan_check'; ok; problems = [{ code; args }]; warnings = [{ code; args }]; summary }
 # ok is true when there is no problem. Pure: it reads $plan and $facts only, writes nothing and sends nothing, so a test hands it
@@ -581,41 +640,19 @@ function Test-RunPlanAgainst($plan, $facts) {
     }
 
     # --- the calibration: top_link and each nozzle's offset, in the nozzle_1 frame ---
+    # Read by Get-RunCalibrationView, which the nozzle coverage table (Get-NozzleCoverage) reads with too: one reading of the file, two callers.
     $topLink = $null
     $offsets = @{}
-    $calib = $facts.calib
-    $calibData = $null
-    if ($null -ne $calib) { $calibData = $calib.data }
-    if ($null -eq $calib -or [string]$calib.problem -ne "") {
-        $why = "nozzle-calibration.json could not be read"
-        if ($null -ne $calib -and [string]$calib.problem -ne "") { $why = [string]$calib.problem }
-        Add-RunPlanProblem $rep 'calib_unreadable' '' @{ why = $why }
-    } elseif ($null -eq $calibData) {
-        Add-RunPlanProblem $rep 'calib_unreadable' '' @{ why = "there is no nozzle-calibration.json, so no nozzle's place on the board is known" }
+    $cv = Get-RunCalibrationView $facts.calib $nozzles
+    if ($cv.problem -eq 'calib_unreadable') {
+        Add-RunPlanProblem $rep 'calib_unreadable' '' @{ why = [string]$cv.why }
+    } elseif ($cv.problem -eq 'calib_frame') {
+        Add-RunPlanProblem $rep 'calib_frame' '' @{ frame = [string]$cv.frame }
     } else {
-        $frame = Get-CalibFrame $calibData
-        if ($frame -ne 'nozzle_1') {
-            Add-RunPlanProblem $rep 'calib_frame' '' @{ frame = [string]$frame }
-        } else {
-            $tl = $calibData.top_link
-            if ($null -eq $tl -or -not ((Test-FiniteNumber $tl.x_mm 1000) -and (Test-FiniteNumber $tl.y_mm 1000))) {
-                Add-RunPlanProblem $rep 'top_link_missing' '' @{}
-            } else {
-                $topLink = @{ x = [double]$tl.x_mm; y = [double]$tl.y_mm }
-            }
-            foreach ($n in $nozzles) {
-                $nz = $null
-                if ($calibData.nozzles) { $nz = $calibData.nozzles."$n" }
-                if ($null -eq $nz -or -not ((Test-FiniteNumber $nz.offset_x_mm 1000) -and (Test-FiniteNumber $nz.offset_y_mm 1000))) {
-                    Add-RunPlanProblem $rep 'offset_missing' ([string]$n) @{ nozzle = $n }
-                } else {
-                    # reference: nozzle 1 in the nozzle_1 frame, offset 0, 0 by definition (Test-NozzleXyReference), which is neither measured nor
-                    # unmeasured; measured is true for it too, so a reader of measured alone keeps working. For any other nozzle it is the calibrated flag.
-                    $isRef = (Test-NozzleXyReference $calibData $n)
-                    $offsets[$n] = @{ x = [double]$nz.offset_x_mm; y = [double]$nz.offset_y_mm; reference = $isRef; measured = ($isRef -or ($nz.calibrated -eq $true)) }
-                }
-            }
-        }
+        if ($cv.top_link_missing) { Add-RunPlanProblem $rep 'top_link_missing' '' @{} }
+        else { $topLink = @{ x = [double]$cv.top_link.x; y = [double]$cv.top_link.y } }
+        foreach ($mn in @($cv.offset_missing)) { Add-RunPlanProblem $rep 'offset_missing' ([string]$mn) @{ nozzle = [int]$mn } }
+        $offsets = $cv.offsets
     }
     $canPlace = ($null -ne $topLink)
 
@@ -982,6 +1019,505 @@ function ConvertFrom-RunPlanText([string]$text) {
     $r.ok = $true
     $r.plan = $d
     return $r
+}
+
+# === NOZZLE COVERAGE (S3, 2026-11-11) ===========================================================================================
+# A read-only table of where every fitted nozzle's TIP would have the gantry stand for every taught feeder (and, when a run plan is handed
+# over, for every part of the job): the gantry point G, how far G is from the nearest soft limit and which limit that is, whether G is inside
+# the soft limits, whether the owner declared the pair unreachable, and the provenance of every number it rests on - the nozzle's offset
+# (reference / measured / factory, the S1 states), top_link (the file's own source text; it has no measured flag), the feeder's taught point
+# and whether that was taught under the datum now in force. GET and POST /api/nozzle/coverage (webui-server.ps1) answer it.
+#
+# WHAT IT IS NOT. Every position in it is a PREDICTION, arithmetic from nozzle-calibration.json and from points a person taught by eye: it
+# measures nothing, it does not say a tip lands where the table says, and a green cell means "inside the soft limits on this arithmetic", never
+# "safe" or "reachable for certain". It sends nothing, moves nothing, writes nothing and journals nothing: it reads two files (through the
+# server's own readers) and the server's own variables, it reads NO ZMC counter and runs no Sync-Hardware-State. It is not a safety function.
+#
+# ONE IMPLEMENTATION. G is Get-RunGantryPoint (G = X - top_link - off_n, rounded to the micron), the inside test is Test-RunInLimits, the
+# declared pairs are Find-RunDeclaredReach over Get-DeclaredReach, the datum rule is Test-RunOtherDatum, and the calibration is read by
+# Get-RunCalibrationView, which the run check reads with too: the run check and this table cannot disagree about a number they both
+# compute (scripts/test_nozzle_coverage.ps1 holds them to it, pair by pair). The page does not recompute any of it: it draws this answer.
+#
+# ⚠ Residuals, restated, as every safety-relevant block of this server restates them: the E-stop is single-channel and needs a person, and it
+# is the only stop known to reach all three controllers (nothing stops this machine automatically except software that may itself have failed);
+# there is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit (the soft limits used here
+# live only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no
+# software stop is proven to reach the head board's Z lifts (the effect of 106r is unproven).
+
+# The words the answer is made of. blank: why a cell has no gantry point, in the order they are looked for - what is wrong for the WHOLE table first
+# (the calibration, the feeders file), then for a nozzle, then for a feeder. job_blank: the two more a part can have. The page keeps the Persian for
+# each (scripts/test_nozzle_coverage_page.mjs fails when one has no entry there).
+function Get-CoverageCodes {
+    return [ordered]@{
+        blank = @('calib_unreadable', 'calib_missing', 'calib_frame', 'top_link_missing', 'feeders_unreadable', 'offset_missing', 'feeder_not_taught')
+        job_blank = @('bottom_side_part', 'nozzle_not_fitted')
+        states = @('ok', 'out', 'declared', 'blank')
+        offset_states = @('reference', 'measured', 'factory', 'missing', 'unavailable')
+        datum_states = @('current', 'old', 'no_datum')
+        top_link_sources = @('imprint', 'text', 'none')
+        agreements = @('agrees', 'other', 'disagrees', 'unknown')
+        directions = @('ascending', 'descending', 'mixed', 'single', 'unknown')
+    }
+}
+
+# The bound on the job's rows the answer LISTS: a plan may hold 5000 parts (Get-RunPlanLimits) and a JSON answer of every part's two legs would hold the
+# server's one thread for seconds; the counts and the per-nozzle summary always cover every part, and the answer says when the list is cut
+# (job.rows_truncated), as the run check says it of its positions.
+function Get-CoverageLimits {
+    return @{ max_job_rows = 2000 }
+}
+
+# Everything Get-NozzleCoverage needs from the live server, read once and handed over as plain data (so the table itself touches no global and a
+# test hands it any state). Reads only: nozzle-calibration.json and feeders.json through the server's own readers, the soft limits, the datum and
+# the head's nozzle count. It asks no ZMC, no board, runs no Sync-Hardware-State and writes nothing.
+# ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller-
+# or drive-enforced travel limit (the soft limits live only in this host); racking (Y1 against Y2) undetected; the vendor boards acknowledge
+# nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+function Get-CoverageFacts {
+    $f = [ordered]@{}
+    $f.limits = @{ x_min = [double]$cal.x_min_safe_mm; x_max = [double]$cal.x_max_safe_mm; y_min = [double]$cal.y_min_safe_mm; y_max = [double]$cal.y_max_safe_mm }
+    $f.nozzle_count = [int]$headCfg.nozzle_count
+    $f.nozzle_letters = @($nozzleLetters.Keys | ForEach-Object { [int]$_ })
+    $letterOf = @{}
+    foreach ($k in $nozzleLetters.Keys) { $letterOf[[int]$k] = [string]$nozzleLetters[$k] }
+    $f.nozzle_letter_of = $letterOf
+    $f.feeder_count = [int]$cycleFeederCount
+    $f.datum_id = [string]$machineState.datum_id
+    $f.datum_source = [string]$machineState.datum_source
+    $f.datum_set = [bool]$machineState.datum_set
+    $f.calib = Read-CalibFile
+    $f.feeders = Get-FeedersFileState
+    $f.declared_reach = @(Get-DeclaredReach)
+    return $f
+}
+
+# The distance in mm from the gantry point (x, y) to the NEAREST soft limit, and which limit that is: @{ margin_mm; edge }. Positive inside the
+# limits, 0 on a limit (a limit itself is inside, as Test-RunInLimits has it), negative outside - by how far the point is past the limit it is
+# furthest beyond. edge is x_min, x_max, y_min or y_max; of two limits at the same distance the first in that order is named. Rounded to 6
+# decimals (G is a whole number of microns, so a margin is too, and the noise of a subtraction is gone), and never -0. Pure.
+function Get-CoverageMargin([double]$x, [double]$y, $lim) {
+    $d = @(
+        @{ edge = 'x_min'; mm = ($x - [double]$lim.x_min) },
+        @{ edge = 'x_max'; mm = ([double]$lim.x_max - $x) },
+        @{ edge = 'y_min'; mm = ($y - [double]$lim.y_min) },
+        @{ edge = 'y_max'; mm = ([double]$lim.y_max - $y) }
+    )
+    $best = $d[0]
+    foreach ($c in $d) { if ([double]$c.mm -lt [double]$best.mm) { $best = $c } }
+    return @{ margin_mm = ([Math]::Round([double]$best.mm, 6) + 0.0); edge = [string]$best.edge }
+}
+
+# One leg of a nozzle's trip: the gantry point that puts nozzle n's tip over the top-camera point (tx, ty) - Get-RunGantryPoint, the very
+# function the run check uses - and where that point stands against the soft limits. $topLink and $off are @{ x; y }, $lim is the soft limits.
+# Returns @{ gx; gy; margin_mm; edge; in_limits; violations } where in_limits is Test-RunInLimits (inclusive) and violations names the limits
+# G is past (empty exactly when in_limits). Pure: it moves nothing.
+function Get-CoverageLeg([double]$tx, [double]$ty, $topLink, $off, $lim) {
+    $g = Get-RunGantryPoint $tx $ty $topLink $off
+    $m = Get-CoverageMargin ([double]$g.x) ([double]$g.y) $lim
+    $viol = New-Object System.Collections.ArrayList
+    if ([double]$g.x -lt [double]$lim.x_min) { [void]$viol.Add('x_min') }
+    if ([double]$g.x -gt [double]$lim.x_max) { [void]$viol.Add('x_max') }
+    if ([double]$g.y -lt [double]$lim.y_min) { [void]$viol.Add('y_min') }
+    if ([double]$g.y -gt [double]$lim.y_max) { [void]$viol.Add('y_max') }
+    return @{ gx = [double]$g.x; gy = [double]$g.y; margin_mm = [double]$m.margin_mm; edge = [string]$m.edge; in_limits = (Test-RunInLimits ([double]$g.x) ([double]$g.y) $lim); violations = @($viol.ToArray()) }
+}
+
+# A text from a file (a calibration source, a datum id) as the answer carries it: control characters replaced, bounded. The page escapes it again.
+function Limit-CoverageText($t, [int]$max = 120) {
+    $s = ([string]$t) -replace '[\x00-\x1F\x7F]', ' '
+    if ($s.Length -gt $max) { $s = $s.Substring(0, $max) + "..." }
+    return $s
+}
+
+# What a declared pair's own end of the X travel says about the arithmetic: 'agrees' (G is past the very limit the declaration describes: side
+# 'min' is the low-X end, x_min; 'max' is x_max), 'other' (G is outside the limits but not at that end: the pocket or a limit is suspect),
+# 'disagrees' (G is inside the limits, which contradicts the owner's word: top_link, the nozzle's offset, the pocket or a limit is wrong, or there
+# is an obstacle the limits do not know) and 'unknown' (no G could be worked out). Pure.
+function Get-CoverageAgreement($decl, $leg) {
+    if ($null -eq $leg) { return 'unknown' }
+    if ($leg.in_limits) { return 'disagrees' }
+    $want = 'x_' + [string]$decl.side
+    if (@($leg.violations) -contains $want) { return 'agrees' }
+    return 'other'
+}
+
+# The answer of a coverage request a STOP ended: no table, and the route refuses with coverage_stopped.
+function New-CoverageStoppedAnswer {
+    return [ordered]@{ kind = 'nozzle_coverage'; ok = $false; stopped = $true; invalid = $false; why = '' }
+}
+
+# The head's nozzles in the order of their predicted tip X, and what that says about the offsets (display only: nothing is gated by it). The tip of
+# nozzle n stands at G + top_link + offset_n, so for any one gantry point the order along X is the order of tip_dx = top_link.x + offset_x. $rows are
+# the table's nozzle rows (nozzle, tip_dx_mm, tip_dy_mm; tip_* null when no tip can be worked out). Returns an ordered dictionary:
+#   state             'unknown' (fewer than two tips), 'ok' (tip X rises with the nozzle number and the owner's declared reach agrees) or 'check'
+#   direction         'ascending' / 'descending' (tip X rises / falls with every step in the nozzle number), 'mixed', 'single' or 'unknown'
+#   nozzles           [{ nozzle; tip_dx_mm; tip_dy_mm; gap_mm }], by nozzle number; gap_mm is this tip's X less the previous listed nozzle's
+#   by_tip_x          the nozzle numbers by tip X, lowest first (a tie by nozzle number)
+#   crossings         the [from, to] pairs of consecutive listed nozzles whose tip X does not move the way the whole row does (all pairs when the
+#                     row's ends are level)
+#   gap_min_mm, gap_max_mm, gap_median_mm   of the gaps, null with none
+#   declared_agrees   $true / $false / $null: the owner's declared reach (a nozzle that cannot reach the LOW-X end has the largest tip X, one that
+#                     cannot reach the HIGH-X end the smallest) against these tips, null when no declared pair can be compared
+#   unplaced          fitted nozzles with no tip (no offset, no top_link, no usable calibration)
+# Pure.
+function Get-CoverageOrder($rows, $declared) {
+    $known = New-Object System.Collections.ArrayList
+    $unplaced = New-Object System.Collections.ArrayList
+    foreach ($r in @($rows)) {
+        if ($null -ne $r.tip_dx_mm) { [void]$known.Add($r) } else { [void]$unplaced.Add([int]$r.nozzle) }
+    }
+    $entries = New-Object System.Collections.ArrayList
+    $gaps = New-Object System.Collections.ArrayList
+    $prev = $null
+    foreach ($r in $known) {
+        $gap = $null
+        if ($null -ne $prev) { $gap = [Math]::Round([double]$r.tip_dx_mm - [double]$prev.tip_dx_mm, 3) + 0.0; [void]$gaps.Add($gap) }
+        [void]$entries.Add([ordered]@{ nozzle = [int]$r.nozzle; tip_dx_mm = [double]$r.tip_dx_mm; tip_dy_mm = $r.tip_dy_mm; gap_mm = $gap })
+        $prev = $r
+    }
+    # by tip X, lowest first, a tie broken by the nozzle number (an insertion sort: at most twelve nozzles)
+    $sorted = New-Object System.Collections.ArrayList
+    foreach ($e in $entries) {
+        $at = $sorted.Count
+        for ($i = 0; $i -lt $sorted.Count; $i++) {
+            if ([double]$e.tip_dx_mm -lt [double]$sorted[$i].tip_dx_mm) { $at = $i; break }
+        }
+        $sorted.Insert($at, $e)
+    }
+    $direction = 'unknown'
+    $crossings = New-Object System.Collections.ArrayList
+    if ($entries.Count -eq 1) { $direction = 'single' }
+    elseif ($entries.Count -ge 2) {
+        $up = @($gaps | Where-Object { [double]$_ -gt 0 }).Count
+        $down = @($gaps | Where-Object { [double]$_ -lt 0 }).Count
+        if ($up -eq $gaps.Count) { $direction = 'ascending' }
+        elseif ($down -eq $gaps.Count) { $direction = 'descending' }
+        else {
+            $direction = 'mixed'
+            $span = [double]$entries[$entries.Count - 1].tip_dx_mm - [double]$entries[0].tip_dx_mm
+            for ($i = 1; $i -lt $entries.Count; $i++) {
+                $g = [double]$entries[$i].gap_mm
+                $bad = $true
+                if ($span -gt 0) { $bad = ($g -le 0) } elseif ($span -lt 0) { $bad = ($g -ge 0) }
+                if ($bad) { [void]$crossings.Add(@([int]$entries[$i - 1].nozzle, [int]$entries[$i].nozzle)) }
+            }
+        }
+    }
+    $gmin = $null; $gmax = $null; $gmed = $null
+    if ($gaps.Count -gt 0) {
+        $gs = @($gaps | Sort-Object)
+        $gmin = [double]$gs[0]; $gmax = [double]$gs[$gs.Count - 1]
+        $mid = [int][Math]::Floor($gs.Count / 2)
+        if (($gs.Count % 2) -eq 1) { $gmed = [double]$gs[$mid] } else { $gmed = [Math]::Round(([double]$gs[$mid - 1] + [double]$gs[$mid]) / 2.0, 3) + 0.0 }
+    }
+    # The owner's declared reach against the tips: a nozzle declared unable to reach the low-X end (side 'min') must have a larger tip X than any
+    # nozzle declared unable to reach the high-X end (side 'max').
+    $tipOf = @{}
+    foreach ($e in $entries) { $tipOf[[int]$e.nozzle] = [double]$e.tip_dx_mm }
+    $minSide = @(@($declared) | Where-Object { [string]$_.side -eq 'min' } | ForEach-Object { [int]$_.nozzle } | Sort-Object -Unique)
+    $maxSide = @(@($declared) | Where-Object { [string]$_.side -eq 'max' } | ForEach-Object { [int]$_.nozzle } | Sort-Object -Unique)
+    $agrees = $null
+    foreach ($a in $minSide) {
+        foreach ($b in $maxSide) {
+            if ($a -eq $b -or -not $tipOf.ContainsKey($a) -or -not $tipOf.ContainsKey($b)) { continue }
+            if ($tipOf[$a] -gt $tipOf[$b]) { if ($null -eq $agrees) { $agrees = $true } } else { $agrees = $false }
+        }
+    }
+    $state = 'unknown'
+    if ($entries.Count -ge 2) { $state = $(if ($direction -eq 'ascending' -and $agrees -ne $false) { 'ok' } else { 'check' }) }
+    return [ordered]@{
+        state = $state; direction = $direction
+        nozzles = @($entries.ToArray())
+        by_tip_x = @($sorted | ForEach-Object { [int]$_.nozzle })
+        crossings = @($crossings.ToArray())
+        gap_min_mm = $gmin; gap_max_mm = $gmax; gap_median_mm = $gmed
+        declared_agrees = $agrees
+        unplaced = @($unplaced.ToArray())
+    }
+}
+
+# The coverage table. $facts is Get-CoverageFacts' answer (or any state a test builds), $placements the run plan's placements when the job is
+# wanted too (they have passed Test-RunPlanShape: the plan format is the run check's, not a second one), $stopPoll the server's stop poll or
+# $null. Returns an ordered dictionary (kind 'nozzle_coverage'; ok $true; prediction $true; motion $false; written $false) with
+#   limits, datum, calibration (problem, why, frame, top_link {x_mm, y_mm, source, source_kind}), declared_reach, feeder_count, fitted
+#   nozzles   one per fitted nozzle: offset, its provenance (offset_state: reference / measured / factory / missing / unavailable), the file's
+#             own offset_source text, tip_dx_mm and tip_dy_mm (the predicted tip less the gantry counter = top_link + offset), and blank
+#   feeders   one per feeder number 1..feeder_count: taught, enabled (the feeder's own switch in feeders.json, shown and not applied to the cells: the
+#             run check refuses a part from a disabled feeder, feeder_disabled, and the table does not), the taught point, its xy_source and datum,
+#             taught_old_datum (Test-RunOtherDatum, the run check's own rule) and datum_state (current / old / no_datum)
+#   cells     one per feeder per fitted nozzle: state (ok / out / declared / blank), blank (the first reason, Get-CoverageCodes), declared and
+#             agreement (a declared pair against the arithmetic), gx, gy, margin_mm, margin_edge, in_limits, violations
+#   per_nozzle, counts, order (Get-CoverageOrder), and job when placements were given: one row per part with both legs (pick at its feeder,
+#             place at its point), its state, and per-nozzle counts. The counts cover every part; the rows listed are the first
+#             Get-CoverageLimits.max_job_rows of them, and rows_truncated says when that cut some.
+# A cell is 'declared' whenever the owner declared the pair unreachable (the owner's word wins over the arithmetic, taught or not, as in the run
+# check), and its numbers are still given when they can be worked out. A stop poll that reports a STOP while the job is worked through ends it:
+# the answer is then New-CoverageStoppedAnswer. Pure otherwise: reads $facts and $placements, writes nothing, sends nothing.
+# ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller-
+# or drive-enforced travel limit (the soft limits live only in this host); racking (Y1 against Y2) undetected; the vendor boards acknowledge
+# nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven. Every number here is a prediction.
+function Get-NozzleCoverage($facts, $placements = $null, $stopPoll = $null) {
+    if ($null -eq $facts.declared_reach) { throw "Get-NozzleCoverage was given no facts.declared_reach, so it cannot judge the owner's declared nozzle and feeder pairs" }
+    $lim = $facts.limits
+    $declared = @($facts.declared_reach)
+    $nowId = [string]$facts.datum_id
+    $nowSource = [string]$facts.datum_source
+    $datumSet = [bool]$facts.datum_set
+    $fc = [int]$facts.feeder_count
+    $fitted = @(@($facts.nozzle_letters) | ForEach-Object { [int]$_ } | Where-Object { $_ -ge 1 -and $_ -le [int]$facts.nozzle_count } | Sort-Object -Unique)
+
+    # --- the calibration, read as the run check reads it ---
+    $cv = Get-RunCalibrationView $facts.calib $fitted
+    $topLink = $cv.top_link
+    $calibBlank = ''
+    if ($cv.problem -eq 'calib_unreadable') { $calibBlank = $(if ($cv.missing) { 'calib_missing' } else { 'calib_unreadable' }) }
+    elseif ($cv.problem -eq 'calib_frame') { $calibBlank = 'calib_frame' }
+    elseif ($cv.top_link_missing) { $calibBlank = 'top_link_missing' }
+    $tlOut = $null
+    if ($null -ne $topLink) {
+        $src = [string]$topLink.source
+        $kind = 'none'
+        if ($src.Trim() -ne "") { $kind = $(if ($src.StartsWith('imprint', [System.StringComparison]::Ordinal)) { 'imprint' } else { 'text' }) }
+        $tlOut = [ordered]@{ x_mm = [double]$topLink.x; y_mm = [double]$topLink.y; source = (Limit-CoverageText $src); source_kind = $kind }
+    }
+
+    # --- the feeders file ---
+    $feedersBlank = ''
+    $feedersWhy = ''
+    $feederMap = $null
+    if ($null -eq $facts.feeders -or [string]$facts.feeders.problem -ne "") {
+        $feedersBlank = 'feeders_unreadable'
+        $feedersWhy = "feeders.json could not be read"
+        if ($null -ne $facts.feeders -and [string]$facts.feeders.problem -ne "") { $feedersWhy = [string]$facts.feeders.problem }
+    } else {
+        $feederMap = $facts.feeders.data.feeders
+    }
+    $feederRows = New-Object System.Collections.ArrayList
+    $feederAt = @{}
+    for ($f = 1; $f -le $fc; $f++) {
+        $rec = $null
+        if ($null -ne $feederMap -and $feederMap.Contains([string]$f)) { $rec = $feederMap[[string]$f] }
+        $taught = $null
+        if ($feedersBlank -eq '') { $taught = ($null -ne $rec -and $null -ne $rec.x_mm -and $null -ne $rec.y_mm) }
+        $old = $false
+        if ($taught -eq $true) { $old = [bool](Test-RunOtherDatum ([string]$rec.datum_id) ([string]$rec.datum_source) $nowId $nowSource) }
+        $dstate = ''
+        if ($taught -eq $true) { $dstate = $(if ($old) { 'old' } elseif ($nowId -eq "" -or -not $datumSet) { 'no_datum' } else { 'current' }) }
+        # The feeder's own on/off switch (feeders.json enabled), which the run check refuses a part for (feeder_disabled, the same [bool] reading): shown as the row's
+        # fact and NOT applied to the cells - the table says where a nozzle would stand, not whether the run check would let that feeder be used. $null when the file
+        # was not read; a feeder with no record has the default, on.
+        $enabled = $null
+        if ($feedersBlank -eq '') { $enabled = $true; if ($null -ne $rec) { $enabled = [bool]$rec.enabled } }
+        $row = [ordered]@{
+            feeder = $f; taught = $taught; enabled = $enabled
+            x_mm = $(if ($taught -eq $true) { [double]$rec.x_mm } else { $null })
+            y_mm = $(if ($taught -eq $true) { [double]$rec.y_mm } else { $null })
+            xy_source = $(if ($taught -eq $true) { Limit-CoverageText $rec.xy_source } else { $null })
+            datum_id = $(if ($taught -eq $true) { Limit-CoverageText $rec.datum_id 64 } else { $null })
+            datum_source = $(if ($taught -eq $true) { Limit-CoverageText $rec.datum_source 64 } else { $null })
+            taught_old_datum = $old; datum_state = $dstate
+        }
+        [void]$feederRows.Add($row)
+        $feederAt[$f] = $row
+    }
+
+    # --- the nozzles: provenance and tip ---
+    $nozzleRows = New-Object System.Collections.ArrayList
+    foreach ($n in $fitted) {
+        $off = $null
+        if ($cv.offsets.ContainsKey($n)) { $off = $cv.offsets[$n] }
+        $ostate = 'unavailable'
+        if ($cv.problem -eq '') { $ostate = $(if ($null -eq $off) { 'missing' } elseif ($off.reference) { 'reference' } elseif ($off.measured) { 'measured' } else { 'factory' }) }
+        $tdx = $null; $tdy = $null
+        if ($null -ne $topLink -and $null -ne $off) {
+            $g0 = Get-RunGantryPoint 0 0 $topLink $off
+            $tdx = (0.0 - [double]$g0.x) + 0.0
+            $tdy = (0.0 - [double]$g0.y) + 0.0
+        }
+        $nblank = $calibBlank
+        if ($nblank -eq '' -and $null -eq $off) { $nblank = 'offset_missing' }
+        $letter = ''
+        if ($facts.nozzle_letter_of -is [System.Collections.IDictionary] -and $facts.nozzle_letter_of.Contains($n)) { $letter = [string]$facts.nozzle_letter_of[$n] }
+        [void]$nozzleRows.Add([ordered]@{
+            nozzle = $n; letter = $letter
+            offset_x_mm = $(if ($null -ne $off) { [double]$off.x } else { $null })
+            offset_y_mm = $(if ($null -ne $off) { [double]$off.y } else { $null })
+            offset_state = $ostate
+            offset_source = $(if ($null -ne $off) { Limit-CoverageText $off.source } else { $null })
+            calibrated = $(if ($null -ne $off) { [bool]$off.calibrated } else { $null })
+            tip_dx_mm = $tdx; tip_dy_mm = $tdy; blank = $nblank
+        })
+    }
+
+    # --- the cells ---
+    $cells = New-Object System.Collections.ArrayList
+    $acc = @{}
+    foreach ($n in $fitted) { $acc[$n] = @{ ok = 0; out = 0; declared = 0; not_taught = 0; no_data = 0; min_margin = $null; min_feeder = $null; min_edge = $null } }
+    $tot = @{ ok = 0; out = 0; declared = 0; not_taught = 0; no_data = 0 }
+    foreach ($fr in $feederRows) {
+        $f = [int]$fr.feeder
+        foreach ($n in $fitted) {
+            $off = $null
+            if ($cv.offsets.ContainsKey($n)) { $off = $cv.offsets[$n] }
+            $blank = ''
+            if ($calibBlank -ne '') { $blank = $calibBlank }
+            elseif ($feedersBlank -ne '') { $blank = $feedersBlank }
+            elseif ($null -eq $off) { $blank = 'offset_missing' }
+            elseif ($fr.taught -ne $true) { $blank = 'feeder_not_taught' }
+            $leg = $null
+            if ($blank -eq '') { $leg = Get-CoverageLeg ([double]$fr.x_mm) ([double]$fr.y_mm) $topLink $off $lim }
+            $decl = Find-RunDeclaredReach $declared $n $f
+            # An array held in a variable and handed over whole stays an array in the answer; one made inside a $( ) of the hashtable below
+            # would be unrolled (empty -> $null, one -> a bare string), and the JSON would change shape with the count.
+            $viol = @()
+            if ($null -ne $leg) { $viol = @($leg.violations) }
+            $state = 'blank'
+            if ($null -ne $decl) { $state = 'declared' }
+            elseif ($blank -ne '') { $state = 'blank' }
+            elseif ($leg.in_limits) { $state = 'ok' }
+            else { $state = 'out' }
+            $a = $acc[$n]
+            if ($state -eq 'ok') { $a.ok++; $tot.ok++ }
+            elseif ($state -eq 'out') { $a.out++; $tot.out++ }
+            elseif ($state -eq 'declared') { $a.declared++; $tot.declared++ }
+            elseif ($blank -eq 'feeder_not_taught') { $a.not_taught++; $tot.not_taught++ }
+            else { $a.no_data++; $tot.no_data++ }
+            if ($null -ne $leg -and ($null -eq $a.min_margin -or [double]$leg.margin_mm -lt [double]$a.min_margin)) { $a.min_margin = [double]$leg.margin_mm; $a.min_feeder = $f; $a.min_edge = [string]$leg.edge }
+            [void]$cells.Add([ordered]@{
+                feeder = $f; nozzle = $n; state = $state; blank = $blank
+                declared = ($null -ne $decl); agreement = $(if ($null -ne $decl) { Get-CoverageAgreement $decl $leg } else { '' })
+                gx = $(if ($null -ne $leg) { $leg.gx } else { $null }); gy = $(if ($null -ne $leg) { $leg.gy } else { $null })
+                margin_mm = $(if ($null -ne $leg) { $leg.margin_mm } else { $null }); margin_edge = $(if ($null -ne $leg) { $leg.edge } else { $null })
+                in_limits = $(if ($null -ne $leg) { [bool]$leg.in_limits } else { $null })
+                violations = $viol
+            })
+        }
+    }
+    $perNozzle = New-Object System.Collections.ArrayList
+    foreach ($n in $fitted) {
+        $a = $acc[$n]
+        [void]$perNozzle.Add([ordered]@{
+            nozzle = $n; ok = $a.ok; out = $a.out; declared = $a.declared; not_taught = $a.not_taught; no_data = $a.no_data; total = ($a.ok + $a.out + $a.declared + $a.not_taught + $a.no_data)
+            min_margin_mm = $a.min_margin; min_margin_feeder = $a.min_feeder; min_margin_edge = $a.min_edge
+        })
+    }
+    $taughtCount = @($feederRows | Where-Object { $_.taught -eq $true }).Count
+    $oldCount = @($feederRows | Where-Object { $_.taught_old_datum -eq $true }).Count
+    $counts = [ordered]@{
+        feeders = $fc; feeders_taught = $taughtCount; feeders_untaught = $(if ($feedersBlank -eq '') { $fc - $taughtCount } else { $null }); feeders_old_datum = $oldCount
+        nozzles = $fitted.Count; cells = $cells.Count; ok = $tot.ok; out = $tot.out; declared = $tot.declared; not_taught = $tot.not_taught; no_data = $tot.no_data
+    }
+
+    $answer = [ordered]@{
+        kind = 'nozzle_coverage'; ok = $true; stopped = $false; invalid = $false; why = ''
+        prediction = $true; motion = $false; written = $false
+        limits = [ordered]@{ x_min = [double]$lim.x_min; x_max = [double]$lim.x_max; y_min = [double]$lim.y_min; y_max = [double]$lim.y_max }
+        datum = [ordered]@{ id = $nowId; source = $nowSource; set = $datumSet }
+        calibration = [ordered]@{ problem = [string]$cv.problem; why = [string]$cv.why; missing = [bool]$cv.missing; frame = [string]$cv.frame; top_link_missing = [bool]$cv.top_link_missing; top_link = $tlOut }
+        feeders_problem = $feedersWhy
+        declared_reach = @($declared | ForEach-Object { [ordered]@{ nozzle = [int]$_.nozzle; first = [int]$_.first; last = [int]$_.last; side = [string]$_.side; by = [string]$_.by; on = [string]$_.on } })
+        feeder_count = $fc
+        fitted = @($fitted)
+        nozzles = @($nozzleRows.ToArray())
+        feeders = @($feederRows.ToArray())
+        cells = @($cells.ToArray())
+        per_nozzle = @($perNozzle.ToArray())
+        counts = $counts
+        order = (Get-CoverageOrder @($nozzleRows.ToArray()) $declared)
+        job = $null
+    }
+
+    # --- the job's parts ---
+    if ($null -ne $placements) {
+        $lim2 = Get-RunPlanLimits
+        $pollEvery = [int]$lim2.poll_every
+        $maxRows = [int](Get-CoverageLimits).max_job_rows
+        $rows = New-Object System.Collections.ArrayList
+        $jn = @{}
+        $jt = @{ parts = 0; ok = 0; out = 0; declared = 0; blank = 0 }
+        $polled = 0
+        foreach ($p in @($placements)) {
+            $polled++
+            if (($polled % $pollEvery) -eq 0 -and (Test-RunPlanStopTaken $stopPoll)) { return (New-CoverageStoppedAnswer) }
+            $idx = [int]$p.idx; $n = [int]$p.nozzle; $fd = [int]$p.feeder
+            $tx = [double]$p.x_mm; $ty = [double]$p.y_mm
+            $off = $null
+            if ($cv.offsets.ContainsKey($n)) { $off = $cv.offsets[$n] }
+            $isFitted = ($fitted -contains $n)
+            $pickBlank = ''; $placeBlank = ''
+            if ([string]$p.side -ceq 'bottom') { $pickBlank = 'bottom_side_part'; $placeBlank = 'bottom_side_part' }
+            elseif (-not $isFitted) { $pickBlank = 'nozzle_not_fitted'; $placeBlank = 'nozzle_not_fitted' }
+            elseif ($calibBlank -ne '') { $pickBlank = $calibBlank; $placeBlank = $calibBlank }
+            elseif ($null -eq $off) { $pickBlank = 'offset_missing'; $placeBlank = 'offset_missing' }
+            else {
+                if ($feedersBlank -ne '') { $pickBlank = $feedersBlank }
+                elseif (-not $feederAt.ContainsKey($fd) -or $feederAt[$fd].taught -ne $true) { $pickBlank = 'feeder_not_taught' }
+            }
+            $pick = $null; $place = $null
+            if ($pickBlank -eq '') { $pick = Get-CoverageLeg ([double]$feederAt[$fd].x_mm) ([double]$feederAt[$fd].y_mm) $topLink $off $lim }
+            if ($placeBlank -eq '') { $place = Get-CoverageLeg $tx $ty $topLink $off $lim }
+            $decl = $null
+            if ([string]$p.side -cne 'bottom') { $decl = Find-RunDeclaredReach $declared $n $fd }
+            $state = 'ok'
+            if ($null -ne $decl) { $state = 'declared' }
+            elseif (($null -ne $pick -and -not $pick.in_limits) -or ($null -ne $place -and -not $place.in_limits)) { $state = 'out' }
+            elseif ($pickBlank -ne '' -or $placeBlank -ne '') { $state = 'blank' }
+            $pickDatum = ''
+            if ($feederAt.ContainsKey($fd)) { $pickDatum = [string]$feederAt[$fd].datum_state }
+            if ($rows.Count -lt $maxRows) { [void]$rows.Add([ordered]@{
+                idx = $idx; ref = (Limit-CoverageText $p.ref 64); board_k = [int]$p.board_k; side = [string]$p.side; feeder = $fd; nozzle = $n
+                state = $state; declared = ($null -ne $decl); pick_blank = $pickBlank; place_blank = $placeBlank; pick_datum = $pickDatum
+                pick_gx = $(if ($null -ne $pick) { $pick.gx } else { $null }); pick_gy = $(if ($null -ne $pick) { $pick.gy } else { $null })
+                pick_margin_mm = $(if ($null -ne $pick) { $pick.margin_mm } else { $null }); pick_edge = $(if ($null -ne $pick) { $pick.edge } else { $null })
+                pick_in_limits = $(if ($null -ne $pick) { [bool]$pick.in_limits } else { $null })
+                place_x = $tx; place_y = $ty
+                place_gx = $(if ($null -ne $place) { $place.gx } else { $null }); place_gy = $(if ($null -ne $place) { $place.gy } else { $null })
+                place_margin_mm = $(if ($null -ne $place) { $place.margin_mm } else { $null }); place_edge = $(if ($null -ne $place) { $place.edge } else { $null })
+                place_in_limits = $(if ($null -ne $place) { [bool]$place.in_limits } else { $null })
+            }) }
+            if (-not $jn.ContainsKey($n)) { $jn[$n] = @{ parts = 0; ok = 0; out = 0; declared = 0; blank = 0; min_place = $null; min_pick = $null } }
+            $b = $jn[$n]
+            $b.parts++; $b[$state]++
+            $jt.parts++; $jt[$state]++
+            if ($null -ne $place -and ($null -eq $b.min_place -or [double]$place.margin_mm -lt [double]$b.min_place)) { $b.min_place = [double]$place.margin_mm }
+            if ($null -ne $pick -and ($null -eq $b.min_pick -or [double]$pick.margin_mm -lt [double]$b.min_pick)) { $b.min_pick = [double]$pick.margin_mm }
+        }
+        $jper = New-Object System.Collections.ArrayList
+        foreach ($n in @($jn.Keys | Sort-Object)) {
+            $b = $jn[$n]
+            [void]$jper.Add([ordered]@{ nozzle = [int]$n; parts = $b.parts; ok = $b.ok; out = $b.out; declared = $b.declared; blank = $b.blank; min_place_margin_mm = $b.min_place; min_pick_margin_mm = $b.min_pick })
+        }
+        $answer.job = [ordered]@{
+            parts = $jt.parts
+            rows_shown = $rows.Count
+            rows_truncated = ($jt.parts -gt $rows.Count)
+            counts = [ordered]@{ ok = $jt.ok; out = $jt.out; declared = $jt.declared; blank = $jt.blank }
+            per_nozzle = @($jper.ToArray())
+            rows = @($rows.ToArray())
+        }
+    }
+    return $answer
+}
+
+# The coverage of THIS server, for the route: a STOP check first, the facts (Get-CoverageFacts), and, when a plan is given, the plan's shape - the
+# run check's own Test-RunPlanShape, so a plan the page built for the run check is a plan here and one the server would refuse is refused - then
+# Get-NozzleCoverage. Returns the table, New-CoverageStoppedAnswer (a STOP was carried out meanwhile: the route refuses with coverage_stopped), or
+# @{ kind; ok = $false; invalid = $true; why } when the plan is not a plan. Sends nothing, writes nothing and asks no ZMC.
+# ⚠ Residuals, restated: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; no
+# external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in this host);
+# racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+function Get-NozzleCoverageFor($plan, $stopPoll = $null) {
+    if (Test-RunPlanStopTaken $stopPoll) { return (New-CoverageStoppedAnswer) }
+    $placements = $null
+    if ($null -ne $plan) {
+        $stopped = $false
+        $why = Test-RunPlanShape $plan $stopPoll ([ref]$stopped)
+        if ($stopped) { return (New-CoverageStoppedAnswer) }
+        if ($why) { return [ordered]@{ kind = 'nozzle_coverage'; ok = $false; stopped = $false; invalid = $true; why = [string]$why } }
+        $placements = @($plan.placements)
+    }
+    $facts = Get-CoverageFacts
+    return (Get-NozzleCoverage $facts $placements $stopPoll)
 }
 
 # === RUN EXECUTOR BEGIN ======================================================================================================

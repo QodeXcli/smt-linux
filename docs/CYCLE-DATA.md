@@ -408,7 +408,8 @@ with a sentence all the same. The ranges the server accepts today are shown as a
   gives the height only when `z_heights` has none, and its busy time and held flag are said to be as of the last status.
 - **What moves**: «برو ببین» (a gantry move through the server's `Start-GantryMoveTo` and its gates; a routine of the page in
   the sense of `pageMotion`, so it is refused while a 0201 plan runs and while the job runner moves the camera) and the
-  nozzle's ▲ ▼ ▲▲. Those four carry `data-motion`; nothing else does.
+  nozzle's ▲ ▼ ▲▲. Those four carry `data-motion`; nothing else does. (Since 2026-11-11 the guide drawn inside the card adds one more,
+  «برو به جای پیش‌بینی‌شده», a gantry move to a PREDICTED point: see the section on the feeder bank model below.)
 - **The wait after a visit.** The card does **not** take the first status that says the gantry is idle for the end of the move:
   the server documents that an axis can read idle before its move has begun (`Test-GantryArrived`), and `/api/status` is
   answered from a snapshot up to 1 s old, so the first idle can be a read from before the move. The wait ends only on a status
@@ -438,6 +439,247 @@ those conditions, which is why they carry `data-motion` and sit beside a warning
 function. Logged in `docs/SAFETY-RESIDUALS.md` (2026-10-21, step 16).
 
 `scripts/test_teach_page.mjs` is the card's test (see Tests).
+
+## The feeder bank model and the guided teach of all 80 feeders (S2, 2026-11-11)
+
+The feeders stand in rows of equal spacing, so most pockets need not be taught one by one to be *found*: a straight line through
+the pockets the operator has taught says roughly where the others are. The feeders card got a **guide** that fits that line, says
+where every other feeder is **predicted** to be (kept apart from where it was **taught**), names the taught points that do not belong
+on the line, shows all 80 feeders as a progress grid, says which one to teach next, and has one button that sends the gantry to a
+predicted point. It is the `// === FBK BEGIN ===` … `// === FBK END ===` block of `webui/index.html` (every name prefixed `fbk`/`FBK`, right
+after the FDH block), drawn into `#fbkGuide` inside the feeders card (`#fdhGuideBlock`, above the feeder list).
+
+⚠ **A prediction is not a measurement.** It is a line fitted through points taught by eye with the top camera; where the pocket really
+is, is what the camera shows. Nothing here checks the gantry counter's scale (owner-confirmed 500 pulses/mm, not re-measured here) or
+that a pocket exists where the line says. The page never says that the camera arrived over a pocket, only what the status read. None of
+this is a safety function. Labels on the page: **ثبت‌شده** (taught, the operator's), **پیش‌بینی** (predicted, the line's), never one for
+the other.
+
+### What it reads, what it writes, what it moves
+
+- **Reads** `FDH.view` (`GET /api/cycle/data`, which the card already reads: the guide adds no read) and the datum in force (`fdhDatum()`,
+  the last status's). The guide draws again when the card does, when a feeder is selected, when the datum changes (or stops being set: the status keeps the old id then, and the guide offers no visit on it; this is one added
+  condition in the feeders card's own datum check) and when the working
+  nozzle is picked.
+- **Writes nothing, anywhere.** Nothing is added to `feeders.json` or `cycle.json`, no route is added, no browser storage is used (the
+  block has no `localStorage`, no timer). The grid, the predictions, the outlier list and the bank configuration live in page memory only;
+  a reload brings back the owner's layout. A pocket is written **only** by the operator's «ثبت جای فیدر» (`POST /api/feeder/teach`, the
+  card's own route, which records where the gantry counter reads *now*). The block has no code path that writes a pocket, and a prediction
+  is never sent as a taught point.
+- **Remembers, in page memory only,** the predicted point it last sent the gantry to for each feeder (`FBK.sent`), so that a teach with the
+  gantry still on it can be asked about (below). It is not sent anywhere and not stored.
+- **Moves, and only this:** «برو به جای پیش‌بینی‌شده» (below), the gantry only.
+- **One implementation.** The model is the text between `// === FBK PURE BEGIN ===` and `// === FBK PURE END ===`: no DOM, no network, no
+  clock, no storage, no random. `scripts/test_feeder_bank.mjs` reads that text out of the page and runs it alone in an empty vm, and
+  `scripts/test_feeder_guide_page.mjs` runs the whole page; there is no second copy of the model anywhere (the page test checks this).
+
+### The bank configuration (data, with a validator)
+
+The layout of the rows is a JSON text, not code (`fbkValidateConfig(cfg, feederCount)` → `{ ok, problems[], config }`; every problem has a
+code, a path and Persian text, and all are listed, none hidden behind another). Version 1:
+
+```
+{ "version": 1, "id": "…", "title": "…", "basis": "…",
+  "banks":  [ { "id": "A", "name": "…", "first": 1, "count": 40, "axis": "x", "direction": 1 }, … ],
+  "facing": [ { "a": "A", "b": "B", "map": "same" } ],
+  "rules":  { "outlier_floor_mm": 0.5, "outlier_sigma": 4, "min_pitch_mm": 1 } }
+```
+
+A bank is `count` consecutive feeders from `first`, in a row along `axis` (`x` or `y`); `direction` is `1` when that coordinate rises
+with the feeder number, `-1` when it falls, `null` when nothing is declared. `facing` pairs two banks of the same count and axis, `same`
+(feeder i against i) or `reversed` (i against the last minus i); `same` with opposite directions is refused, as is `reversed` with equal
+ones. Unknown keys are refused (a misspelt key would silently switch a setting off), as are overlapping banks, a bank past the last feeder,
+a duplicate id, more than 64 banks, a count over 400, a floor of 0 (a limit of zero would flag every pocket of a clean row), a gate under 2
+or over 10, and a text that is not JSON.
+
+- **The default is the owner's layout** (owner, 2026-10-28): two banks of 40, `1…40` and `41…80`, 41 facing 1 and 80 facing 40, both rows
+  running the same way along X. ⚠ **`direction: 1` (X rises with the feeder number) is not something the owner said**: it is read from his
+  reach list together with `docs/head-geometry.md` (nozzle 8, the highest, cannot reach feeders 1–6 and 41–46, which are therefore at the
+  low-X end of each row). If it is wrong the model says «direction conflict» and still predicts from the points; a bank's `direction: null`
+  declares nothing.
+- **Another layout is just another configuration**, for example three banks of ten (`first` 1, 11, 21, `count` 10, two `facing` pairs). It is
+  applied from the box «پیکربندی ردیف‌ها (داده)» at the foot of the guide («اعمال پیکربندی»), refused with every problem listed if it is
+  not valid (the layout in force then stays), and put back by «برگشت به چیدمان صاحب دستگاه». A configuration applied there lives in page
+  memory only.
+
+### What the model computes (per bank)
+
+Pocket *k* (*k* = 0 for the row's first feeder) is at `P(k) = A + k·S`: x and y are each fitted against *k* by ordinary least squares (the
+points are not regressed on each other, because the row's spacing is the point of the model). Then:
+
+- **Pitch** `|S|`, its standard error (the slope's), the **spread of the neighbours' spacing** (read from the taught pairs that are
+  adjacent), the **direction** (does the coordinate rise or fall with the number, against what the configuration declares: a conflict is
+  a warning, not a refusal), the residuals in mm and the largest.
+- **A predicted x, y for every feeder of the row**, with an uncertainty `σ·√(1 + 1/n + (k − k̄)²/Skk)` where `σ = √(SSR / (n − 2))` is the
+  **root-mean-square two-dimensional distance** of the taught points from the line (SSR = the sum of their squared distances, x and y
+  together), so it is about **√2 times the per-axis scatter**, not a per-axis standard deviation. It is the scatter **of the taught points
+  only**: the gantry counter's scale and any error all the points share (the whole row taught to one side) are not in it, and it is not a
+  measured accuracy. The page says all of this next to every ± (the sentence is `FBK_SCATTER_ONLY_FA`), and the same figure's label in the
+  row's pitch line reads «خطای معیار گام» (the pitch's standard error from the same scatter). The page also flags a feeder outside the span
+  of the taught ones (extrapolation). With exactly two points the fit is exact and no uncertainty can be estimated; the page says so.
+- **What counts as taught.** The model takes a position as **taught** only when its `xy_source` is `taught_topcam`, which is what
+  `POST /api/feeder/teach` writes (the top camera centred on the pocket, by eye). A record that has coordinates with another source
+  (a migrated or hand-typed one) or none is **not** counted as taught: it is left out of the fit and the grid says so in a warning naming the
+  feeder and its source (`not_taught_by_camera`), so a number nobody looked at never passes as «taught by eye». It still holds its place
+  against a second feeder in the teach check below, because two feeders must not share one pocket whoever wrote the first.
+- **Frames.** A point taught under another datum than the one in force may sit elsewhere on the machine. The model uses the rule the card
+  and the server already use (`fdhVisitNeedsConfirm`, `Test-RunOtherDatum`): two datums are the **same frame** when their ids are equal or
+  when both came from the home switches. A point in another frame is **stale**: it is shown as such, it is **not mixed into the fit**, and
+  the groups are reported (datum ids, sources, feeders). Mixed home-switch ids merged into one frame are listed in a warning, never merged
+  silently. The server's warn-not-refuse decision (`taught_old_datum`) is not touched, and nothing re-bases a point to another datum.
+  With no datum known (the status says `datum_set` false) the largest group is taken as the reference and the result says so, and **no
+  visit button is offered** (the frame the gantry now stands in is not known).
+- **Cross-bank consistency** for each `facing` pair, a number computed from the two fitted lines: the gap between facing feeders at the
+  two ends of the row (ΔX, ΔY), how much that gap changes from one end to the other (0 means the rows are parallel and keep step), the mean
+  shift along the row, and the difference of the pitches; more than half a pitch warns. It says whether two fitted rows agree with each
+  other, and proves neither is right.
+
+**Row states** (each with Persian wording): `ok` (a line, so predictions), `no_points` (nothing taught: no prediction, says to teach two,
+best the two ends), `one_point` (a line needs two: no prediction, names the feeder and which to teach next), `only_stale` (every taught
+point is in another frame: no prediction), `degenerate` (the points are nearly in one place: pitch under `min_pitch_mm`).
+**Feeder cells**: `taught` ✓, `predicted` ○ (predicted only), `missing` – (nothing taught and no prediction), `stale` ⚠ (taught under
+another frame), `outlier` ✖ (taught, off the line, left out of it); a **suspect** mark ؟ (see the outlier rule) and a **⛔ overlay**
+(below). Each cell is shown by colour **and** text: a class for the colour, a symbol on the cell, and the status in Persian in its tooltip
+and `aria-label`; the legend names all of them.
+
+### The outlier rule, and what it cannot see
+
+A taught point is an **outlier** when its distance from the line fitted through the *other* points exceeds
+
+```
+limit = max(floor, min(gate · σ_pred, pitch / 2))      with five or more points in the row
+limit = max(floor, pitch / 2)                           with four or fewer
+```
+
+`floor` = 0.5 mm, `gate` = 4, both configuration (`rules`). `σ_pred` is the scatter of the other points about their own line (a robust
+figure, the median of their radial residuals scaled to a per-axis σ), widened to the point's own place on the line. Why each term:
+
+- **`pitch / 2`** is the one fact that needs no data: a point more than half a pitch from its place is nearer another feeder's place than
+  its own, which is exactly what teaching the neighbour's pocket (or the wrong number) produces. It caps the limit however loose the others
+  are.
+- **`gate · σ_pred`** (4σ: for a two-dimensional normal error about 3 in 10 000) makes the limit follow how steadily *this* operator teaches.
+- **`floor`** is a stated rule, **not a measured teaching accuracy** (nothing measured one): below it nothing is called an outlier, because
+  a perfect row has zero scatter and would otherwise flag a micron.
+
+The point flagged is the one whose removal leaves the others on the straightest line (the best single deletion), not the one with the
+biggest leave-one-out residual (with few points a good end point can have a bigger leave-one-out residual than a bad one in the middle);
+it is removed and the test repeats while four or more points remain, so one wrong feeder does not drag every prediction. **A tie** between
+candidates, or **three points that disagree by more than half a pitch** (or by the floor, when the floor is larger: the limit of a row of four), cannot say *which* is wrong: nothing is removed, the points are
+marked **suspect** (؟) and the row warns. With two points nothing can be judged, and the page says so.
+
+Measured on synthetic rows (a scratch stress run of the model with deterministic seeds: 2 000 clean and 1 000 slipped rows per cell, the
+scatter per axis (so the two-dimensional distance the guide prints is about √2 times the σ of these rows), the slip in a random direction; **synthetic, not a machine**; `scripts/test_feeder_bank.mjs` bounds the same behaviour
+with its own seeds: clean rows of 8 at 0.1 mm under 2 %, rows of 4 and of 5 at 0.02 mm none, a pitch-sized slip found every time from four
+points on, a 3 mm slip found in at least 99 % of rows of 8 and 20 and 90 % of rows of 5 and never in a row of four):
+
+| | rows of 4 | of 5 | of 8 | of 20, 40 |
+|---|---|---|---|---|
+| clean, per-axis σ = 0.02 mm: rows flagged | 0 % | 0 % | 0 % | 0 % |
+| clean, per-axis σ = 0.1 mm: rows flagged | 0 % | 1.1 % | 0.15 % | 0 % |
+| clean, per-axis σ = 0.2 mm: rows flagged | 0 % | 10 % | 7 % | 4–5 % |
+| one point a pitch (17 mm) off: found | 100 % | 100 % | 99.9 % | 99.9–100 % |
+| one point 2–5 mm off: found | **0 %** | 98.7–100 % | 99.6–100 % | 99.8–100 % |
+| one point 1 mm off: found | 0 % | 90 % | 98.5 % | 99.9–100 % |
+
+**Limits, stated.** (1) **A slip of a few millimetres in a row of four is not reported** (the data-free half-pitch fact is all that can
+be used with so few points, since the others' scatter is read from `others − 2` degrees of freedom, which means nothing for four or fewer
+others); a slip over half a pitch is found from four points on. A row of three that disagrees is only *suspect*. (2) An operator who teaches
+with 0.2 mm scatter gets an occasional false flag from five points on (the floor and the gate are configuration for that). (3) The model
+finds points that disagree with the others; it cannot find an error shared by all of them (the whole row taught a pocket to one side).
+(4) It does not know the gantry counter's scale. Nothing here replaces looking at the camera.
+
+### Using the guided teach
+
+1. Open the feeders tab (the card reads the files). The progress grid shows all 80 feeders, one cell each, in the two rows (each row of
+   forty as two lines of twenty, so that no common window needs a sideways scroll to see a whole row; where one is needed the scroll the
+   operator had is kept across a redraw and a newly selected feeder is brought into view).
+2. **«فیدر بعدی»** selects the feeder to teach next: first the two **ends** of any row that has no line yet (two ends give a line), then the
+   feeders that were never taught (the cell says if one already has a predicted place), then outliers, then suspects, then the stale ones
+   (taught under another frame: teach them again under the current datum). It only selects; it sends nothing.
+3. Move the gantry by hand (the Move tab's jog) until the top camera shows the pocket's centre, then press **«ثبت جای فیدر»** (`POST
+   /api/feeder/teach?id=`: the card's own route, which records the gantry counter *now*). For a feeder that has a prediction,
+   **«برو به جای پیش‌بینی‌شده»** brings the camera near the pocket first; **the final centring is yours**.
+   **Two checks run before that press sends anything** (`fbkTeachGuard`, called by `fdhTeach`, so they cover both teach buttons). They read
+   the gantry counter of the **last status the page holds** (up to a second old; when the status has no counter neither check can be made
+   and the server alone decides):
+   - **Another feeder holds this spot: refused, nothing sent, nothing asked.** The counter is within `FBK_SPOT_TOL_MM` (1 mm) of another
+     feeder's recorded point in the frame in force (the second press with the gantry not moved, or the wrong number selected). Two feeders
+     would get one pocket, and with fewer than five points the outlier screen cannot see it. The sentence names the check, the counter,
+     up to three feeders and their distances (nearest first), and what clears it (move the camera onto this feeder's pocket, or select the
+     right feeder). A point under another frame is not compared (the two are not comparable); the feeder's own point is not «another».
+   - **Still on the predicted point: asked first.** The counter is exactly (to 0.01 mm) the point the guide sent the gantry to for this
+     feeder: teaching now would store the **prediction** under the label «taught by eye». The question says so and the operator may go on
+     (a pocket whose centre really is on the line is possible); a «no» stops it, nothing sent. It comes after the card's own «replace the
+     taught pocket?» question when both apply.
+   If the answer is yes and the teach goes through, the result line carries a warning that the stored point equals the predicted one, and
+   the cell is marked **✓≈** (a double border and the sentence in its tooltip), until the operator teaches the feeder again after moving
+   the camera. The tolerance is a constant in the page (`FBK_SPOT_TOL_MM`), not a configuration key: a judgement that pitches of 17.5 mm
+   make safe, to be revisited if a row is ever laid out tighter.
+4. **«شروع ثبت راهنمایی‌شده»** (off by default) selects the next feeder by itself after each «ثبت جای فیدر» that the server accepted (and
+   only then: a refused teach advances nothing). It never teaches, moves or writes by itself. It does **not** select the next feeder
+   while the feeder-settings form holds a value that was typed and not saved (selecting another feeder drops it): the line says so and the
+   selection stays; the operator saves the value, or presses «فیدر بعدی» himself (which drops it, as always).
+5. The selected feeder's panel shows the **taught point beside the predicted one** (two boxes, labelled), the difference between them, the
+   uncertainty of the fit, and, for a feeder the working nozzle cannot reach by the owner's declaration, a ⛔ note.
+
+**The ⛔ overlay.** For the working nozzle picked in the card, the cells of the feeders it cannot reach by the owner's declaration
+(`reachDeclared`: nozzle 8 cannot reach 1–6 and 41–46; nozzle 1 cannot reach 34–40 and 74–80, the same list as the placement table and the
+server) carry ⛔ and say so. It is a second signal on the cell, not another status, and **not a skip**: the top camera reaches those
+pockets and they can be taught; the refusal applies to picking with that nozzle.
+
+### «برو به جای پیش‌بینی‌شده» (the predicted visit)
+
+- **Route.** `POST /api/moveto?x=&y=` (three decimals), answered by the server with `Test-GantryReady`, `Sync-Hardware-State` and then
+  `Start-GantryMoveTo`, the same function «برو ببین» ends in (`Invoke-FeederVisit`): ARM, the STOP gate, the gantry's state, the off-target
+  gate, finite numbers, the soft limits, the nozzle travel check. `/api/feeder/visit` cannot be used for this: it takes an id and moves to
+  the **stored** pocket, so it cannot carry a point that is not stored (and it must not store one). **Assumption for hamed:** `/api/moveto`
+  is the existing guarded absolute move; it was chosen over adding a server route (nothing server-side changed in S2).
+- **Moves only the gantry** (the top camera): no Z, no rotation, no valve, no head. It is a routine of the page in the 0201 card's sense
+  (`pageMotion`, `PAGE_MOTION_FA.fbkVisitPredicted`), so it is refused while a 0201 plan or the AOI tour runs; it is refused while the job
+  runner moves the camera (`autoRunning`, `stepBusy`, `handStep`), while another move of the card is pending (`FDH.visiting`,
+  `TIPGO.busy`, `FBK.busy`) and while a request of the card is in flight. While it waits it is pending (`FDH.visiting`), so ▼ of the card
+  is refused.
+- **Refused by the page, with nothing sent** (a Persian sentence says which and what clears it): no prediction for that feeder; the datum in
+  force not known (no Reset); a prediction that is not a number; a point **outside the soft limits** the status carries (the server checks
+  them too; with no limits in the status the page invents none and lets the server decide); a bad feeder number.
+- **It asks first**, and the question says the point is **only predicted**, not measured and not taught (the line through the row's taught
+  points), gives X and Y and the uncertainty of the fit (or that two points cannot give one), says when the point is outside the taught
+  span (extrapolated), names the feeder's own taught place when it has one (and that it is known as an outlier), **lists every warning of
+  the feeder's row** (a trimmed point, a stale one, a direction or axis that disagrees, a two-point fit) **and of a facing row that
+  disagrees**, because a point predicted from a row that disagrees with itself is not asked about like a clean one, says that only the
+  gantry moves and nothing is saved, that the operator centres the pocket by eye and presses «ثبت جای فیدر» himself, and ends with the
+  residuals. The ± in it carries the same label as everywhere (scatter of the taught points only, not an accuracy). A STOP pressed while the
+  question is open cancels the send.
+- **What the page remembers as «sent».** The point is recorded for that feeder when the request is made, put back when the server refuses
+  it (the gantry did not go there), and kept when the answer is lost or unreadable (the gantry may have gone). It exists only to ask the
+  question in step 3 above.
+- **It waits as «برو ببین» does**: a status that says the gantry is idle **and** has the counter on the point sent (to 0.01 mm), never the
+  first idle (a status can be a snapshot up to 1 s old); 30 s at most; a STOP or Disarm ends it. It says what the status read, that the
+  point was a prediction, and that nothing was saved; it never says the camera arrived or is over a pocket. A refusal of the server is shown
+  in Persian with its cause and «گانتری حرکت نکرد»; an answer that was lost or not understood says that it is not known whether the move
+  was sent, that the gantry may be moving, to look at it and press STOP or the E-stop if it must not, at once and not after the wait.
+- **It never writes.** No teach, no set, no depth is sent by it; the page test checks the server's view of the feeders is byte-identical
+  after a visit.
+
+⚠ Residuals, unchanged, and the predicted visit rests on all of them like every gantry move: the E-stop is single-channel and needs a
+person, and it is the only stop known to reach all three controllers (nothing stops this machine automatically except software that may
+itself have failed); there is no external device monitoring (EDM); there is no guard interlock; no controller or drive enforces a travel
+limit (the soft limits live only in the PowerShell host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so
+a Z height is a belief; the effect of 106r on a Z lift is unproven. The card's top warning and the guide's own warning say the same in
+Persian. Logged in `docs/SAFETY-RESIDUALS.md` (2026-11-11, S2).
+
+### Decisions and assumptions taken for hamed (S2)
+
+- The teach check (refuse when another feeder holds the spot, ask when still on the predicted point) is in the page and reads the last
+  status; the 1 mm tolerance is a constant, not a configuration key. A point whose source is not `taught_topcam` is not counted as taught.
+  The ± is labelled as the scatter of the taught points, not an accuracy (it is **not** rescaled to a per-axis figure: the label says what
+  it is).
+- The predicted visit uses `/api/moveto` (above), not a new route. Guided mode is **off by default**. The configuration is page memory only
+  (nothing in `feeders.json`; a reload returns the owner's layout). `direction: 1` is inferred (above). The ⛔ overlay marks, and does not
+  skip, a feeder the nozzle cannot reach. Keyboard shortcuts were not built. The floor (0.5 mm) and the gate (4σ) are judgements, not
+  measurements, and are configuration.
+- Not built: re-basing a point from one datum to another (a stale point stays stale: teach it again under the current datum), any write of
+  a predicted pocket, a per-nozzle pick table (S3).
 
 ## Open for the server (found in the step 16 review, outside that step's files)
 
@@ -493,6 +735,76 @@ aborted answer), claims no arrival and holds ▼ back while pending (and only �
 asked about first; that the number boxes are text boxes (the stand-in models a browser's number box, which gives an empty value
 for text it cannot read); and the Z timing question, the Z step chips and the comment blocks of the motion routines. It sends
 nothing to a machine address. Not covered: a real browser, the real server, the machine.
+
+`scripts/test_feeder_bank.mjs` (S2, `node scripts/test_feeder_bank.mjs [page]`) runs the **pure model alone** (the text between the
+`FBK PURE` markers of the page, in an empty vm: it checks the region names no page global, network, clock, storage or random). It checks
+the configuration validator (the owner's layout and other layouts such as three banks of ten, every refusal with its code, path and
+Persian text, all problems listed, the bounds on their edges), the fit against an independent least-squares oracle (pitch, spread,
+residuals, predictions to better than a micron on exact rows and within the scatter on noisy ones, both rows, rows running along Y, a
+reversed direction), the datum frames (stale points never enter the fit, mixed home-switch ids are merged and reported, a mark datum is
+another frame, no datum known), the outlier rule term by term (floor, scatter, half-pitch cap, the gate and the floor as configuration,
+an end point, two outliers, three and four points, ties as suspects), coverage and refusal states (no point, one point, only stale,
+degenerate, unassigned and out-of-range feeders, garbage input), the cross-bank numbers, the order of «next feeder», the Persian wording
+of every state (none says `undefined`, `NaN` or `null`), that the input is never mutated, and the statistics quoted above (false-flag and
+detection rates over seeded random rows, including the stated limits).
+
+Added after a mutation run (a copy of the tree with one guard dropped or one condition inverted at a time): the floor being a floor under
+the half-pitch cap for rows of three and of four, home-switch points of different ids being one frame when no datum is known, the two reasons
+a row can be degenerate, the cross-bank limit being the smaller pitch's, a reversed pair's pitch difference, and a rule that is not a finite
+number being refused.
+
+Added in the S2 review round (2026-11-11): the «another feeder holds this spot» function (`fbkSpotHeldBy`) on its exact edges (a distance
+equal to the tolerance is held, a hair more is not), nearest first, other frames and the feeder's own point not counted, bad input
+answering empty; a position whose `xy_source` is not `taught_topcam` (migrated, empty, `null`) listed as ignored and never counted as
+taught; the validator's facing entry (a bank that was itself refused is not «unknown», an id in no bank says which one, a duplicate pair is
+found beside a refused bank, every problem of an entry listed); the exact edges of the outlier limit and of the suspects of an asymmetric
+row; the order and tie-break of «next feeder»; the cell fields (signed ΔX, ΔY, along and across, against an independent oracle); the
+neighbour-spacing figure against an oracle; the scatter term of the limit (and its widening for the number of points and the point's
+leverage) against an independent computation, with a ceiling on false flags for a loose hand; the raw nulls of an untaught row; and the whole
+sentences of a row (the pitch with its labelled ±, the direction, the stray with its distance then its limit, the rule, both cross-row
+sentences), each number in its own place.
+
+`scripts/test_feeder_guide_page.mjs` (S2, `node scripts/test_feeder_guide_page.mjs [page] [server]`) runs the page's one inline script in the
+same stand-in DOM, fake clock and loopback simulator as `test_teach_page.mjs`. It checks, from the server's text, that `/api/moveto` and
+the feeder visit end in the same `Start-GantryMoveTo` and that `/api/feeder/visit` takes only an id; that the block names exactly one route
+(`/api/moveto`, a POST through `serverFetch`), has no timer, no storage and one door for markup, registers the visit as a page routine, and
+restates the residuals; the grid (all 80 cells, each by colour and text, the ⛔ overlay for all eight nozzles against `reachDeclared`, the
+legend, the totals, a datum change); the selected feeder (taught beside predicted); the next feeder and guided teach (order, off by
+default, advances only after an accepted teach, ends with «all taught»); the predicted visit (the one POST, the question that says
+PREDICTED, the wait on idle-and-on-the-point, STOP, Disarm, a lost, unreadable or refused answer, every page refusal sending nothing, the
+server's view of the feeders unchanged); the configuration editor; escaping of everything the server supplies; and that the only POSTs the
+page ever sent were its boot report, its status polls, the operator's teach and the predicted move. It sends nothing to a machine address.
+
+Added after the same mutation run: each side of the soft limits and the edge itself, a STOP pressed while the move command is in flight, a
+counter on the point while the status still says moving, the action-log line, a prediction that is not a number, the extrapolation note, and
+the server's null-coordinate rows for untaught feeders.
+
+Added in the S2 review round (2026-11-11), section 9 of the file: the teach check (the counter on another feeder's point refused with the
+whole sentence, three feeders named nearest first, the tolerance edge, a point under another frame, the feeder's own point, a status without
+a counter or with a counter that is not a number; guided teach and the second press with the gantry not moved); the question asked when the
+gantry is still on the predicted point (once, the whole sentence, declined sends nothing, accepted sends one teach with no coordinates in it,
+the result line and the ✓≈ cell, legend and panel note, gone after a jog of 0.05 mm; a refused visit is not «sent», a lost answer is, «sent»
+belongs to one feeder, and the card's own overwrite question comes first); guided teach and an unsaved settings value; the visit's question
+as a whole sentence for a clean row, for a row with a trimmed and a stale point (every warning as a bullet, in the model's order) and for a
+facing row that disagrees (for a feeder of either row); feeder numbers 0, 81, 2.5, text, `NaN`, a page that is loading or waiting, feeder 80
+(extrapolated, sent to the micron) and, on a machine of 40, feeders 40 and 41; the pending sentences naming the move that is really pending;
+the row's lines, the card with its signed differences, the title, tooltip and the cross-row sentence as whole strings; positions of another
+source; the grid's scroll kept and the selected feeder brought into view (and a page where neither can be done); and the box's JSON error
+with its position. The hooks into the feeders card are checked in the text (the check comes first in `fdhTeach`, before the card's question
+and before the request).
+Added in the second pass of the same review round (section 10 of the file; each was checked by a mutation run, below): every line of a visit as a whole
+string typed in the test (the line while the gantry is on its way, the end line, the soft-limit refusal with each of the four limits in its own place,
+the no-datum refusal, the timeout lines for a status that said moving, idle but away, or nothing about moving, the disarm line, the STOP line), the
+value the visit returns for each (a timeout is `false`, never `true`), the kind of line (plain, green, warning, red) and whether the red toast is raised
+for each refusal, the machine state the move command's answer carries being taken (and a refusal's, but not one without `armed` and not a non-state
+answer), the ± of the question and of the panel for a row that is not exactly a line (the exact rows of the other tests print ±0.00 whatever the page
+prints), the guided toggle's value, the green line after the last feeder, the configuration box rewritten as two-space-indented JSON after an apply and
+a reset, and a row of ten drawn with ten columns. One wording was corrected on the way: a visit that ends because the machine is no longer armed said
+«no status was read» though one was; it now says what the status said.
+Mutation run of the review round: 54 one-line breakages of the page (a guard dropped, a tolerance loosened, a swapped X and Y, a toast removed, a return
+value flipped, a label removed, a column cap removed and so on) against `test_feeder_bank.mjs` and `test_feeder_guide_page.mjs`: 53 failed at least one
+test at once; the one that survived (the ± of the question zeroed: a row exactly on a line says ±0.00 either way) got a test with a noisy row and then failed.
+Not covered: a real browser, the real server, the machine, and whether a pocket is where a line says.
 
 `scripts/test_cycle_data.ps1` (run under `flock /tmp/claude-0/ps-suite.lock`) covers the plane fit and the hull, the
 outside-the-touched-area refusal, the tip arithmetic in both directions, missing inputs as codes, the depth over

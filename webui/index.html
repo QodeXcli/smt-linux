@@ -816,6 +816,48 @@
       #fdhCard .fdh-facts { grid-template-columns: 1fr; }
     }
   </style>
+  <style id="fbkStyles">
+    /* =================================================================================
+       The feeder bank guide inside the feeders card (S2, 2026-11-11). Its own block, on the page's tokens;
+       every rule is scoped to #fdhCard, so no other card's look changes. Colour never stands alone: every
+       cell carries a symbol and its state in words (title, aria-label and the legend).
+       ================================================================================= */
+    #fdhCard .fbk-out { white-space: pre-line; min-height: 1.5em; }
+    #fdhCard .fbk-ok { color: var(--ok); }
+    #fdhCard .fbk-bad { color: var(--bad); }
+    #fdhCard .fbk-warn { color: var(--warn); }
+    #fdhCard .fbk-pending { color: var(--warn); }
+    #fdhCard .fbk-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: var(--sp-3); }
+    #fdhCard .fbk-fact { background: #090d13; border: 1px solid var(--hair); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); display: flex; flex-direction: column; gap: 2px; }
+    #fdhCard .fbk-fact b { font-size: 13.5px; font-weight: 700; }
+    #fdhCard .fbk-chips { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+    #fdhCard .fbk-panel { border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); padding: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-3); }
+    #fdhCard .fbk-scroll { overflow-x: auto; padding-bottom: 4px; }
+    #fdhCard .fbk-grid { display: grid; grid-template-columns: repeat(var(--fbk-cols, 20), minmax(34px, 1fr)); gap: 3px; direction: ltr; min-width: min-content; }
+    #fdhCard .fbk-cell { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; min-height: 42px; padding: 2px 1px; border: 1px solid var(--border); border-radius: 6px; background: #090d13; color: var(--text); font-size: 11px; line-height: 1.25; font-family: inherit; cursor: pointer; }
+    #fdhCard .fbk-cell .fbk-n { font-weight: 700; }
+    #fdhCard .fbk-cell .fbk-sym { font-size: 12px; }
+    #fdhCard .fbk-s-taught { background: var(--ok-soft); border-color: var(--ok); }
+    #fdhCard .fbk-s-predicted { background: var(--accent-soft); border-color: var(--accent); border-style: dashed; }
+    #fdhCard .fbk-s-missing { background: #090d13; border-color: var(--border); color: var(--dim); }
+    #fdhCard .fbk-s-stale { background: var(--warn-soft); border-color: var(--warn); }
+    #fdhCard .fbk-s-outlier { background: var(--bad-soft); border-color: var(--bad); }
+    #fdhCard .fbk-unreach { outline: 2px dotted var(--purple); outline-offset: -3px; }
+    #fdhCard .fbk-eqpred { border-style: double; border-width: 3px; }
+    #fdhCard .fbk-sel { box-shadow: 0 0 0 2px var(--text); }
+    #fdhCard .fbk-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; align-items: center; }
+    #fdhCard .fbk-key { display: inline-flex; gap: 5px; align-items: center; }
+    #fdhCard .fbk-key i { min-height: 22px; min-width: 26px; cursor: default; font-style: normal; }
+    #fdhCard .fbk-chip.fbk-c-taught { background: var(--ok-soft); color: var(--ok); }
+    #fdhCard .fbk-chip.fbk-c-predicted { background: var(--accent-soft); color: var(--accent); }
+    #fdhCard .fbk-chip.fbk-c-missing { background: rgba(255, 255, 255, 0.08); color: var(--dim); }
+    #fdhCard .fbk-chip.fbk-c-stale { background: var(--warn-soft); color: var(--warn); }
+    #fdhCard .fbk-chip.fbk-c-outlier { background: var(--bad-soft); color: var(--bad); }
+    #fdhCard .fbk-chip.fbk-c-unreach { background: rgba(163, 113, 247, 0.15); color: var(--purple); }
+    #fdhCard .fbk-lines { display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; }
+    #fdhCard #fbkConfig summary { cursor: pointer; font-size: 13px; font-weight: 700; }
+    #fdhCard #fbkConfigText { width: 100%; box-sizing: border-box; font-family: var(--mono); font-size: 12px; direction: ltr; text-align: left; }
+  </style>
   <style id="rplStyles">
     /* =================================================================================
        Run plan check card (production-cycle plan step 17). Its own block, on the page's tokens;
@@ -2093,7 +2135,7 @@
          tip against the reference nozzle, each package's thickness, the reject bin and the Z timing model. The page only
          asks: every check is the server's, and a refusal is shown in Persian under its code. The script is between the
          FDH markers. Nothing here reads on its own: the card reads when the tab opens and after its own writes.
-         Only «برو ببین» and «بردن نوک نازل کاری روی جیب» (gantry moves) and the nozzle's ▲ ▼ move anything, and they carry data-motion.
+         Only «برو ببین», «بردن نوک نازل کاری روی جیب» and «برو به جای پیش‌بینی‌شده» (gantry moves; the last is drawn by the FBK block) and the nozzle's ▲ ▼ move anything, and they carry data-motion.
          ⚠ None of this is a safety function. The standing residuals hold for every move it makes: a single-channel E-stop
          that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced
          travel limit (the soft limits live only in the PowerShell host); Y1/Y2 racking undetected; the vendor boards
@@ -2104,7 +2146,7 @@
         <h2>فیدرها و ارتفاع‌ها</h2>
         <span class="badge" id="fdhBadge">هنوز خوانده نشده</span>
       </div>
-      <div class="warn-note" id="fdhWarn">⚠ این کارت عملکرد ایمنی ندارد و چیزی را اندازه نمی‌گیرد: هر عمق همان چیزی است که این سرور به نازل فرمان داده، نه جایی که نوک نازل ایستاده؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند، و هیچ سنسوری نمی‌بیند که نازل روی قطعه یا برد است. فقط «برو ببین» و دکمه‌های نازل (بالا، پایین، بالا تا خانه) چیزی را حرکت می‌دهند. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار است؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ و فرمان توقفی که به Z نازل‌ها برسد (106r) اثرش ثابت نشده است. دست روی E-Stop.</div>
+      <div class="warn-note" id="fdhWarn">⚠ این کارت عملکرد ایمنی ندارد و چیزی را اندازه نمی‌گیرد: هر عمق همان چیزی است که این سرور به نازل فرمان داده، نه جایی که نوک نازل ایستاده؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند، و هیچ سنسوری نمی‌بیند که نازل روی قطعه یا برد است. فقط «برو ببین»، «بردن نوک نازل کاری روی جیب» و «برو به جای پیش‌بینی‌شده» (این سه گانتری را می‌برند) و دکمه‌های نازل (بالا، پایین، بالا تا خانه) چیزی را حرکت می‌دهند. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار است؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ و فرمان توقفی که به Z نازل‌ها برسد (106r) اثرش ثابت نشده است. دست روی E-Stop.</div>
       <div class="note" id="fdhFiles"></div>
       <div class="stats" id="fdhSummary"></div>
       <div class="toolbar">
@@ -2134,6 +2176,29 @@
         <div class="note" id="fdhZRead">—</div>
         <div class="note" id="fdhXyRead">—</div>
         <div class="warn-note">⚠ ▲ و ▼ نازل را بدون هیچ سنسوری حرکت می‌دهند و بردها رسیدنش را تأیید نمی‌کنند: ارتفاعی که این‌جا می‌بینید فرمان‌داده‌شده است، نه اندازه‌گیری، و نوک نازل را با چشم از کنار ببینید. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ اثر فرمان توقف (106r) روی Z ثابت نشده است. دست روی E-Stop.</div>
+      </div>
+
+      <!-- The bank guide (FBK block of the script): the progress grid, the feeder to teach next, the taught point beside the predicted one, and the
+           configuration of the rows (data). It reads what the card has already read and writes nothing; the one move it can make is the predicted
+           visit, a gantry move drawn into #fbkGuide by script, never present in this static markup.
+           ⚠ None of this is a safety function. Residuals, unchanged: the E-stop is single-channel and needs a person; no external device monitoring
+           (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host); Y1/Y2
+           racking undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven. -->
+      <div class="sub" id="fdhGuideBlock">
+        <span class="sub-title">راهنمای ثبت جای همهٔ فیدرها: پیش‌بینی از روی ردیف و فیدر بعدی</span>
+        <span class="note">فیدرها در ردیف‌هایی با فاصلهٔ برابر ایستاده‌اند (چیدمان صاحب دستگاه: دو ردیف چهل‌تایی، ۱ تا ۴۰ و ۴۱ تا ۸۰، با ۴۱ روبه‌روی ۱ و ۸۰ روبه‌روی ۴۰ و هر دو ردیف در یک جهت در امتداد X). وقتی دست‌کم دو فیدر از یک ردیف را ثبت کرده‌اید (بهتر است دو سر ردیف)، از روی نقطه‌های ثبت‌شدهٔ خودتان خطی برازش می‌شود و جای بقیهٔ فیدرهای آن ردیف «پیش‌بینی» می‌شود؛ پیش‌بینی چیزی را ثبت نمی‌کند و فقط می‌گوید دوربین را کجا ببرید. جدول همهٔ فیدرها را با رنگ و نوشته نشان می‌دهد و «فیدر بعدی» می‌گوید کدام را باید ثبت کرد.</span>
+        <div class="warn-note">⚠ جای پیش‌بینی‌شده اندازه‌گیری نیست: خطی است که از نقطه‌های ثبت‌شدهٔ خودتان می‌گذرد و چیزی درستی‌اش را نمی‌سنجد؛ جیب واقعی هر جا باشد تصویر دوربین نشان می‌دهد. هیچ پیش‌بینی‌ای در فایل نوشته نمی‌شود، و فقط «ثبت جای فیدر» (با دست شما) جایی را می‌نویسد. این راهنما عملکرد ایمنی ندارد. «برو به جای پیش‌بینی‌شده» فقط گانتری را حرکت می‌دهد، با همان بررسی‌های هر حرکت دیگر گانتری. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار است؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند؛ و اثر فرمان توقف (106r) روی Z ثابت نشده است. دست روی E-Stop.</div>
+        <div id="fbkGuide"><div class="note">هنوز از سرور خوانده نشده است.</div></div>
+        <details id="fbkConfig">
+          <summary>پیکربندی ردیف‌ها (داده)</summary>
+          <span class="note">چیدمان ردیف‌ها یک متن JSON است، نه کد: شمارهٔ اولین فیدر و شمار فیدرهای هر ردیف، امتدادش (x یا y)، جهت (<span dir="ltr">1</span> یعنی مختصات با شمارهٔ فیدر زیاد می‌شود، <span dir="ltr">-1</span> کم می‌شود، <span dir="ltr">null</span> اعلام نشده؛ این‌ها را با رقم انگلیسی بنویسید، چون JSON فقط آن را می‌خواند)، جفت ردیف‌های روبه‌رو (same یا reversed) و قاعدهٔ پرت. هر پیکربندی ناجور (کلید ناشناخته، ردیف روی‌هم‌افتاده، فیدر بیرون از ۱ تا ۸۰ …) رد می‌شود و پیکربندی در کار همان می‌ماند. پیکربندی فقط در حافظهٔ همین صفحه می‌ماند؛ فایلی نوشته نمی‌شود و با باز کردن دوبارهٔ صفحه چیدمان صاحب دستگاه برمی‌گردد.</span>
+          <textarea id="fbkConfigText" class="fi" dir="ltr" rows="16" spellcheck="false" aria-label="پیکربندی ردیف‌ها (JSON)"></textarea>
+          <div class="toolbar">
+            <button class="btn btn-sm" onclick="fbkConfigApply()">اعمال پیکربندی</button>
+            <button class="btn btn-sm" onclick="fbkConfigReset()">برگشت به چیدمان صاحب دستگاه</button>
+          </div>
+          <div class="note fbk-out" id="fbkConfigOut" role="status" aria-live="polite"></div>
+        </details>
       </div>
 
       <div class="sub" id="fdhFeedersBlock">
@@ -4098,6 +4163,7 @@ const PAGE_MOTION_FA = {
   fdhVisit: '«برو ببین» (بردن دوربین بالا روی جیب فیدر)',
   tipGoFeeder: '«بردن نوک نازل کاری روی جیب» (فیدر)',
   tipGoComponent: '«بردن نوک نازل روی این قطعه»',
+  fbkVisitPredicted: '«برو به جای پیش‌بینی‌شده» (بردن دوربین بالا روی جای پیش‌بینی‌شدهٔ فیدر)',
   prdStart: 'شروع اجرای چرخه روی سرور (خواندن مارک‌ها، بررسی و فرستادن برنامه)',
   aoiScanRef: '«① عکس مرجع از برد خالی» (بازرسی نوری)',
   aoiScanPost: '«② بازرسی بعد از چیدن» (بازرسی نوری)',
@@ -7557,6 +7623,8 @@ function fdhRestoreDrafts() {
   }
 }
 function fdhClearDrafts(prefix) { for (const k of Object.keys(FDH.draft)) if (k.startsWith(prefix)) delete FDH.draft[k]; }
+// True when the feeder-settings form holds a typed value that was not saved (selecting another feeder drops it: fdhSelect). The guide's guided teach asks.
+function fdhHasFeederDraft() { return Object.keys(FDH.draft).some(k => k.startsWith('fdhF')); }
 // A number box. It is a TEXT box with the decimal keypad (inputmode), not type="number": a number box gives '' for text it cannot read
 // (a comma, Persian digits under an English browser), and '' is what an empty box gives too, so a typo would vanish without a word.
 // opt.min / opt.max / opt.width: the range the server accepts today is shown as a hint in the title and decides nothing.
@@ -7848,6 +7916,7 @@ function fdhRender() {
   fdhRenderReject();
   fdhRenderZTiming();
   fdhRenderSettings();
+  fbkRender();   // the bank guide (FBK block): drawn from the same view
 }
 
 // The readouts that follow the machine's status (updateUI, once a second while the page polls) and the Z step. They touch no field the
@@ -7892,9 +7961,9 @@ function fdhRenderLive(s, force) {
   // A new datum (every Set-Datum makes one: a Reset, a datum route, the mark) changes which records the chips call «taught under
   // another datum», and it must not wait for the next read of the files.
   const dNow = (s.datum_id !== undefined && s.datum_id !== null && String(s.datum_id) !== '') ? { id: String(s.datum_id), source: String(s.datum_source || ''), set: s.datum_set !== false } : null;
-  const dChanged = !!dNow && (!FDH.liveDatum || FDH.liveDatum.id !== dNow.id || FDH.liveDatum.source !== dNow.source);
+  const dChanged = !!dNow && (!FDH.liveDatum || FDH.liveDatum.id !== dNow.id || FDH.liveDatum.source !== dNow.source || FDH.liveDatum.set !== dNow.set);   // `set` too: a datum that is no longer set keeps its id, and the guide (FBK) offers no visit on it
   if (dNow) FDH.liveDatum = dNow;
-  if (FDH.view && dChanged) { fdhRenderSummary(); fdhRenderFeeders(); fdhRenderDetail(); fdhRenderBoard(); fdhRenderReject(); }
+  if (FDH.view && dChanged) { fdhRenderSummary(); fdhRenderFeeders(); fdhRenderDetail(); fdhRenderBoard(); fdhRenderReject(); fbkRender(); }   // the guide too: which points are stale follows the datum
   // A job that changed its feeders (the Placement tab) changes the list.
   else if (FDH.view && currentActiveTab === 'feeders' && job !== FDH.jobKey) { fdhRenderFeeders(); fdhRenderSummary(); fdhRenderDetail(); }
 }
@@ -8016,6 +8085,7 @@ function fdhSelect(n) {
   if (FDH.sel !== n) { fdhClearDrafts('fdhF'); FDH.sel = n; }
   fdhRenderFeeders();
   fdhRenderDetail();
+  fbkRender();
   return true;
 }
 function fdhAdd() {
@@ -8032,6 +8102,7 @@ function fdhPickNozzle(v) {
   if (!Number.isInteger(n) || n < 1 || n > fdhNozzleCount()) return;
   FDH.nozzle = n;
   fdhRenderLive(machineState, true);
+  fbkRender();   // the guide marks the feeders this nozzle cannot reach
 }
 function fdhNeedFeeder() {
   if (FDH.sel === null) { fdhSay('اول یک فیدر را از فهرست انتخاب کنید.', 'warn'); return null; }
@@ -8053,7 +8124,7 @@ async function fdhJog(dir) {
   if (dir > 0) {
     if (VCAL.busy) { showToast(VCAL_RUNNING_FA); fdhSay(VCAL_RUNNING_FA, 'bad'); return false; }
     if (FDH.visiting) {
-      const t = '«برو ببین» هنوز تمام نشده است (فرمانش فرستاده شده و گانتری ممکن است در حرکت باشد یا هنوز شروع نکرده باشد)، پس ▼ فرستاده نشد. صبر کنید گانتری روی نقطه ایستاده را ببینید، یا ▲ را بزنید. هیچ فرمانی فرستاده نشد.';
+      const t = (FBK.busy ? '«برو به جای پیش‌بینی‌شده»' : '«برو ببین»') + ' هنوز تمام نشده است (فرمانش فرستاده شده و گانتری ممکن است در حرکت باشد یا هنوز شروع نکرده باشد)، پس ▼ فرستاده نشد. صبر کنید گانتری روی نقطه ایستاده را ببینید، یا ▲ را بزنید. هیچ فرمانی فرستاده نشد.';
       fdhSay(t, 'warn');
       showToast(t);
       return false;
@@ -8082,15 +8153,24 @@ async function fdhZTop() {
 async function fdhTeach() {
   const f = fdhNeedFeeder();
   if (f === null) return false;
+  // The guide's checks (FBK block, fbkTeachGuard): the counter is on ANOTHER feeder's taught point (refused: nothing is sent), or still on the
+  // predicted point the guide sent the gantry to for this feeder (asked first).
+  const guard = fbkTeachGuard(f);
+  if (guard && guard.refuse) { fdhSay(guard.text, 'bad'); showToast(guard.text); return false; }
   const rec = fdhRec(f);
   if (fdhTaught(rec) && !confirm(`جای فیدر ${faNum(f)} قبلاً ثبت شده است (X ${fdhT(rec.x_mm)}، Y ${fdhT(rec.y_mm)} mm). با جای فعلی گانتری جایگزین شود؟`)) {
     fdhSay('جای فیدر تغییر نکرد.', 'warn');
+    return false;
+  }
+  if (guard && !confirm(guard.text)) {
+    fdhSay(`جای فیدر ${faNum(f)} ثبت نشد: گانتری هنوز روی نقطهٔ پیش‌بینی‌شده بود و شما ادامه ندادید. مرکز جیب را در تصویر دوربین ببینید و با جوگ درستش کنید.`, 'warn');
     return false;
   }
   const r = await fdhCall(`/api/feeder/teach?id=${f}`, v => {
     const x = (v.feeders.feeders || {})[String(f)] || {};
     return `جای فیدر ${faNum(f)} ثبت شد: X ${fdhT(x.x_mm)}، Y ${fdhT(x.y_mm)} mm (مختصات گانتری، مرجع ${v.datum_id || 'نامعلوم'}).`;
   });
+  if (r.ok) fbkAfterTeach(f);   // the guide (FBK block): where «next» goes on from, and in guided mode the next feeder
   return r.ok;
 }
 async function fdhDepth() {
@@ -8179,7 +8259,7 @@ async function fdhVisitRun() {
     showToast(t);
     return false;
   }
-  if (FDH.visiting) { fdhSay('حرکت قبلیِ «برو ببین» هنوز تمام نشده است؛ صبر کنید.', 'warn'); return false; }
+  if (FDH.visiting) { fdhSay(`حرکت قبلیِ ${FBK.busy ? '«برو به جای پیش‌بینی‌شده»' : '«برو ببین»'} هنوز تمام نشده است؛ صبر کنید.`, 'warn'); return false; }
   const before = fdhRec(f);
   if (fdhVisitNeedsConfirm(before)) {
     const now = fdhDatum();
@@ -8322,6 +8402,1084 @@ async function fdhSettingsSave() {
   return r.ok;
 }
 // === FDH END ===
+
+// === FBK BEGIN ===
+// ================ The feeder bank: a model of the rows, and the guided teach of all 80 feeders (S2, 2026-11-11) ================
+//
+// What it is. The feeders stand in rows of equal spacing. The pure part below (between FBK PURE BEGIN and END; scripts/test_feeder_bank.mjs
+// runs that text alone) fits each row as a straight line through the pockets the operator TAUGHT, PREDICTS the pocket of every other feeder of
+// the row, names the taught points that do not belong on the line, and reports what is missing and what is stale. The page part after it
+// draws that over the feeders card: a progress grid of all the feeders (colour AND text), the feeder to teach next, the taught point beside
+// the predicted one, and one button that sends the gantry to a predicted point.
+//
+// What it reads: FDH.view (GET /api/cycle/data, which the feeders card already reads) and the datum in force (fdhDatum). It sends no request
+// of its own except the one move below, and keeps nothing outside the page: the grid, the predictions, the outlier list and a bank
+// configuration the operator applies live in page memory only. Nothing is added to feeders.json or cycle.json, no storage is used, and a
+// reload brings back the owner's layout. A pocket is written only by the operator's «ثبت جای فیدر» (POST /api/feeder/teach, the card's
+// existing route, which records where the gantry counter reads NOW); this block has no code path that writes one, and a prediction is never
+// sent as a taught point.
+//
+// What it moves, and only this: «برو به جای پیش‌بینی‌شده» sends the gantry (the top camera, nothing else: no Z, no rotation, no valve) to a
+// predicted point through the page's own absolute move, POST /api/moveto, which the server answers with Start-GantryMoveTo: the same checks
+// (ARM, the STOP gate, the gantry's state, the off-target gate, finite, the soft limits, the nozzle travel check) and the same move that
+// «برو ببین» (/api/feeder/visit) makes. /api/feeder/visit itself cannot take a point (it moves to a STORED one), so it cannot be used for a
+// point that is not stored. The routine is a routine of the page in the 0201 card's sense (pageMotion), is refused beside a plan, the tour
+// and a pending visit, asks first (the question says that the point is PREDICTED, not measured), and then waits as «برو ببین» does: a status
+// that says the gantry is idle AND has the counter on the point sent. FDH.visiting is pending meanwhile, so ▼ of the card is refused.
+//
+// What it refuses and what it asks, on the card's «ثبت جای فیدر» (fdhTeach calls fbkTeachGuard before it sends anything): a teach with the gantry counter
+// (of the last status the page holds) within FBK_SPOT_TOL_MM of ANOTHER feeder's taught point is refused (the same pocket under two numbers: a second press
+// with the gantry not moved, or the wrong feeder selected), and a teach with the counter still exactly on the predicted point this page sent the gantry to
+// is asked about first (it would write the prediction with the label «taught by eye»). Neither check is a safety function; both guard the line the model
+// fits. With no counter in the last status neither can be made here and the server alone decides.
+//
+// ⚠ A PREDICTION IS NOT A MEASUREMENT. It is a line fitted through points taught by eye; where the pocket really is, is what the camera shows.
+// Nothing here checks the gantry counter's scale (the owner confirmed 500 pulses/mm; it is not re-measured here) or that a pocket exists
+// where the line says. The page never says the camera ARRIVED over a pocket, only what the status read. None of this is a safety function.
+// The standing residuals are unchanged and hold for the predicted visit as for every gantry move: the E-stop is single-channel and needs a
+// person (nothing stops this machine automatically except software that may itself have failed), and it is the only stop known to reach all
+// three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits
+// live only in the PowerShell host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a
+// belief; the effect of 106r on a Z lift is unproven.
+
+// === FBK PURE BEGIN ===
+// ---- The feeder bank model: pure. No DOM, no network, no clock, no random, no global of the page: scripts/test_feeder_bank.mjs runs
+// THIS TEXT ALONE in an empty vm context, so a reference to anything of the page would throw there. ----
+//
+// What it is. The feeders stand in rows (banks) of equal spacing. Given the pockets an operator has TAUGHT (feeder number -> the gantry
+// point with the top camera centred on the pocket, and the datum it was taught under) and a bank CONFIGURATION (data: which numbers form
+// a row, along which axis it runs and which way the numbers rise, which rows face each other), it fits each row as a straight line of
+// equally spaced pockets by least squares, PREDICTS the pocket of every feeder of the row, names the taught points that do not belong on
+// the line (outliers), and reports what is missing and what is stale. Nothing here moves a machine, reads a file or writes one.
+//
+// ⚠ A PREDICTION IS NOT A MEASUREMENT. It is a line fitted through what the operator taught by eye; the pocket's real place is whatever
+// the camera shows. Nothing in this model is ever written to feeders.json or cycle.json (the page keeps it in memory, and only the
+// operator's «ثبت جای فیدر» writes a pocket). The numbers it returns are PREDICTED (the line), TAUGHT (the operator's, by eye with the top
+// camera) or derived from the scatter of what was taught; none of them is a measurement of a pocket, and the scatter figures are the
+// scatter of an eye-taught set, not an accuracy that anything measured. The scale of the gantry counter itself is the owner-confirmed
+// 500 pulses/mm; this model neither checks nor corrects it. The standing residuals are unchanged: a single-channel E-stop that needs a
+// person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live
+// only in the PowerShell host); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift
+// is unproven.
+//
+// The model of a row. Pocket k (k = 0 for the row's first feeder) is at P(k) = A + k * S, with A the first pocket and S the step (the
+// pitch as a vector). x and y are each fitted against k by ordinary least squares; the points are NOT regressed on each other, because the
+// row's spacing is the point of the model. The pitch is |S|, its standard error is the slope's, and the spread of the neighbours' spacing
+// is read from the taught pairs that are adjacent (k and k + 1).
+//
+// Frames. A point taught under another datum than the one in force may sit elsewhere on the machine. The page's feeder card, the run
+// plan (Test-RunOtherDatum) and the visit's question already agree on one rule, and this model uses it: two datums are the SAME FRAME when
+// their ids are equal or when both came from the home switches (those are the same physical frame, repeatable, though every Set-Datum
+// makes a new id). A point in another frame is STALE: it is not mixed into the fit, it is reported in its own group, and the server's
+// warn-not-refuse decision (taught_old_datum) is not touched. When the datum in force is not known the frame of the most numerous group of
+// points is taken as the reference and the result says so. The ids that were merged into the reference frame are listed, so no merge is
+// silent.
+//
+// Outliers. A taught point is an outlier when its distance from the line fitted through the OTHER points exceeds
+//     limit = max(floor, min(gate * sigma_pred, pitch / 2))      when five or more points are taught in the row,
+//     limit = max(floor, pitch / 2)                              when it is four (see the last paragraph of this comment).
+// sigma_pred is the scatter of the other points about their own line (a robust figure: the median of their radial residuals, scaled to a
+// per-axis sigma) widened to the point's own place on the line. The three terms, and why:
+//   * pitch / 2 is the one fact that needs no data: a point more than half a pitch from its place is nearer to another feeder's place than
+//     to its own, which is exactly what teaching the neighbour's pocket (or the wrong number) produces. No scatter, however large, makes
+//     such a point acceptable, so it caps the limit.
+//   * gate * sigma_pred (gate = 4: for a 2-D normal error a point beyond 4 sigma is about 3 in 10000) makes the limit follow how steadily
+//     THIS operator teaches, so a careful operator is told of a small slip and a loose one is not told of every point.
+//   * floor (0.5 mm) is a stated rule: below it nothing is called an outlier however tight the others are (a perfect row has zero scatter
+//     and would otherwise flag a micron). It is NOT a measured teaching accuracy; nothing here measured one. It is configuration.
+// The point flagged is the one whose removal leaves the other points on the straightest line (the best single deletion), not the one with
+// the biggest leave-one-out residual: with few points a good end point can have a bigger leave-one-out residual than the bad one in the
+// middle. It is removed and the test repeats while four or more points remain, so one wrong feeder does not drag every prediction. A tie
+// between candidates, or three points that disagree by more than half a pitch (or the floor, if that is larger: the limit of a row of four),
+// cannot say WHICH point is wrong: nothing is removed and the points are reported as suspects. With two points the fit is exact and nothing can be judged: the result says so.
+// What this cannot see, measured on synthetic rows (scratch stress runs, the figures are in docs/CYCLE-DATA.md): the scatter of the OTHER
+// points is read from (others - 2) degrees of freedom, and with four or fewer others it means nothing (it flagged a clean row of four at a
+// few per cent and, after a correct removal, a good point as well). So a row of four taught points is judged by the data-free fact alone
+// (half a pitch), and a slip of a few millimetres in a row of four is NOT reported; from five points on the scatter is used and slips of
+// one to five millimetres were found. A loose operator (0.2 mm scatter) gets an occasional false flag from five points on (the gate and the
+// floor are configuration for that). Nothing here replaces looking at the camera.
+const FBK_CONFIG_VERSION = 1;
+const FBK_RADIAL_MEDIAN = 1.1774100225154747;   // sqrt(2 ln 2): the median of a 2-D normal error's length, in per-axis sigmas
+const FBK_CAP_PITCH_FRAC = 0.5;                 // an outlier limit never exceeds this fraction of the pitch (nearer another feeder's place)
+const FBK_TIE = 1e-9;                           // relative tolerance of "the same" sum of squares between two candidate deletions
+const FBK_MIN_SCATTER_POINTS = 4;               // the others' scatter is read only from this many points or more (that is, a row of five or more)
+const FBK_SPOT_TOL_MM = 1;                      // a pocket exists once: two feeders never stand this close, so a teach on ANOTHER feeder's taught point is a slip (fbkSpotHeldBy)
+const FBK_TAUGHT_SOURCE = 'taught_topcam';      // the one xy_source this model calls TAUGHT: what /api/feeder/teach writes (the top camera centred on the pocket, by eye)
+// What the ± of a fit is, said wherever one is shown: the scatter of what was taught by eye, not an accuracy that anything measured.
+const FBK_SCATTER_ONLY_FA = 'فقط از پراکندگیِ نقطه‌هایی که با چشم ثبت شده؛ خطای مقیاس شمارندهٔ گانتری و خطایی که همهٔ نقطه‌ها دارند در آن نیست، و دقتِ اندازه‌گیری‌شده نیست';
+const FBK_ID_RE = /^[A-Za-z0-9_-]{1,16}$/;
+const FBK_MAX_BANKS = 64;
+const FBK_MAX_COUNT = 400;
+const FBK_RULES_DEFAULT = Object.freeze({ outlier_floor_mm: 0.5, outlier_sigma: 4, min_pitch_mm: 1 });
+const FBK_RULE_BOUNDS = Object.freeze({ outlier_floor_mm: [0, 10, false], outlier_sigma: [2, 10, true], min_pitch_mm: [0, 1000, false] });   // [low, high, low is allowed]
+
+function fbkFreeze(o) {
+  if (o && typeof o === 'object' && !Object.isFrozen(o)) { Object.freeze(o); for (const k of Object.keys(o)) fbkFreeze(o[k]); }
+  return o;
+}
+
+// The owner's layout, as data. Owner, 2026-10-28: the feeders stand in two rows of forty, 1 to 40 and 41 to 80, 41 facing 1 and 80 facing 40,
+// both rows running the same way along X. direction 1 (the X coordinate rises with the feeder number) is NOT something the owner said: it is
+// read from his reach list together with docs/head-geometry.md (nozzle 8, the highest, cannot reach feeders 1 to 6 and 41 to 46, which are
+// therefore at the low-X end of each row). If it is wrong the model says «direction conflict» and still predicts from the points; set a bank's
+// direction to null to declare nothing.
+const FBK_DEFAULT_CONFIG = fbkFreeze({
+  version: FBK_CONFIG_VERSION,
+  id: 'owner_2026_10_28_two_rows_of_40',
+  title: 'دو ردیف چهل‌تایی روبه‌روی هم (۱ تا ۴۰ و ۴۱ تا ۸۰)',
+  basis: 'گفتهٔ صاحب دستگاه در ۲۰۲۶-۱۰-۲۸: فیدرها دو ردیف چهل‌تایی‌اند، ۴۱ روبه‌روی ۱ و ۸۰ روبه‌روی ۴۰، و هر دو ردیف در یک جهت در امتداد X می‌روند. اینکه شماره با بالا رفتن X زیاد می‌شود از فهرست «نازل ۸ به فیدرهای ۱ تا ۶ و ۴۱ تا ۴۶ نمی‌رسد» برداشت شده، نه اینکه خودش گفته باشد.',
+  banks: [
+    { id: 'A', name: 'ردیف اول (فیدرهای ۱ تا ۴۰)', first: 1, count: 40, axis: 'x', direction: 1 },
+    { id: 'B', name: 'ردیف دوم (فیدرهای ۴۱ تا ۸۰)', first: 41, count: 40, axis: 'x', direction: 1 },
+  ],
+  facing: [{ a: 'A', b: 'B', map: 'same' }],
+  rules: { outlier_floor_mm: 0.5, outlier_sigma: 4, min_pitch_mm: 1 },
+});
+
+// --- Text -----------------------------------------------------------------------------------------------------------------
+// v in Persian digits with '٫' as the decimal point and a minus kept in front, or «نامعلوم» when it is not a number.
+function fbkFa(v, nd) {
+  if (typeof v !== 'number' || !isFinite(v)) return 'نامعلوم';
+  const t = Math.abs(v).toFixed(nd === undefined ? 2 : nd);
+  const s = t.replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[d]).replace('.', '٫');
+  return (v < 0 && Number(t) !== 0) ? '‎−' + s : s;
+}
+const fbkShort = v => (typeof v === 'string' ? v : v === null ? 'null' : v === undefined ? 'نیامده' : (typeof v === 'number' || typeof v === 'boolean') ? String(v) : Array.isArray(v) ? 'فهرست' : 'شیء').slice(0, 40);   // what an operator reads: never the English word «undefined»
+const fbkRound3 = v => Math.round(v * 1000) / 1000 + 0;          // + 0 turns -0 into 0
+const fbkRound2 = v => Math.round(v * 100) / 100 + 0;
+const fbkMedian = a => { const s = a.slice().sort((p, q) => p - q), n = s.length; return n === 0 ? 0 : (n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2); };
+const fbkAxisFa = a => (a === 'y' ? 'Y' : 'X');
+// The Persian wording of every state this model reports: a feeder's, and a row's.
+const FBK_STATUS_FA = Object.freeze({
+  taught: 'ثبت‌شده (با دوربین بالا، چشمی)',
+  predicted: 'فقط پیش‌بینی (خط برازش‌شده؛ ثبت نشده)',
+  missing: 'ثبت نشده و پیش‌بینی ندارد',
+  stale: 'ثبت‌شده با مرجع گانتریِ دیگر (کهنه)',
+  outlier: 'ثبت‌شده ولی پرت (با خط ردیف نمی‌خواند)',
+});
+const FBK_BANK_STATE_FA = Object.freeze({
+  ok: 'خط دارد',
+  no_points: 'هیچ نقطه‌ای ثبت نشده',
+  only_stale: 'فقط نقطهٔ کهنه دارد',
+  one_point: 'یک نقطه دارد؛ پیش‌بینی ندارد',
+  degenerate: 'نقطه‌ها خط نمی‌دهند',
+});
+// 1 2 3 5 -> «۱ تا ۳، ۵» (two neighbours are «۱، ۲»): a list of feeder numbers as a person reads it.
+function fbkRangesFa(list) {
+  const a = [...new Set(list)].sort((p, q) => p - q), out = [];
+  for (let i = 0; i < a.length;) {
+    let j = i;
+    while (j + 1 < a.length && a[j + 1] === a[j] + 1) j++;
+    out.push(j === i ? fbkFa(a[i], 0) : (j === i + 1 ? fbkFa(a[i], 0) + '، ' + fbkFa(a[j], 0) : fbkFa(a[i], 0) + ' تا ' + fbkFa(a[j], 0)));
+    i = j + 1;
+  }
+  return out.join('، ');
+}
+
+// --- The configuration: data, and the validator that refuses what is not ----------------------------------------------------
+// cfg: the configuration as parsed JSON. feederCount: the machine's feeder count (a bank must lie inside 1..feederCount), or null.
+// Returns { ok, problems: [{ code, path, text }], config } where config is the normalized, frozen copy (null when not ok). Nothing is
+// ignored in silence: an unknown key is a problem, because a misspelt setting would otherwise be dropped without a word.
+function fbkValidateConfig(cfg, feederCount) {
+  const problems = [];
+  const bad = (code, path, text) => { problems.push({ code, path, text }); };
+  const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+  const maxNo = (Number.isInteger(feederCount) && feederCount >= 1) ? feederCount : null;
+  if (!isObj(cfg)) {
+    bad('config_type', '', 'پیکربندی ردیف‌ها باید یک شیء JSON باشد، مثل {"version":1,"banks":[…]}؛ چیزی که رسیده شیء نیست.');
+    return { ok: false, problems, config: null };
+  }
+  const noExtra = (obj, allowed, where, code) => {
+    for (const k of Object.keys(obj)) if (!allowed.includes(k)) bad(code, where ? where + '.' + fbkShort(k) : fbkShort(k), `کلید ناشناختهٔ «${fbkShort(k)}»${where ? ' در ' + where : ''}؛ کلیدی که نمی‌شناسیم نادیده گرفته نمی‌شود، چون غلط املایی یک تنظیم را بی‌صدا از کار می‌اندازد. کلیدهای مجاز: ${allowed.join('، ')}.`);
+  };
+  noExtra(cfg, ['version', 'id', 'title', 'basis', 'banks', 'facing', 'rules'], '', 'config_unknown_key');
+  if (cfg.version !== FBK_CONFIG_VERSION) bad('config_version', 'version', `«version» باید دقیقاً عدد "${FBK_CONFIG_VERSION}" باشد (قالب پیکربندی ردیف‌ها)؛ مقدار رسیده: ${fbkShort(typeof cfg.version === 'number' ? String(cfg.version) : cfg.version)}.`);
+  const text = (key, max) => {
+    if (cfg[key] === undefined) return '';
+    if (typeof cfg[key] !== 'string' || cfg[key].length > max) { bad('config_text', key, `«${key}» باید متنی حداکثر ${fbkFa(max, 0)} نویسه باشد.`); return ''; }
+    return cfg[key];
+  };
+  const id = text('id', 60), title = text('title', 120), basis = text('basis', 600);
+
+  const banks = [];
+  const seen = new Set();   // the id of every bank of the list that has a valid, first-of-its-name id, whether or not the bank itself was accepted
+  if (!Array.isArray(cfg.banks)) bad('banks_type', 'banks', '«banks» باید فهرست ردیف‌ها باشد (دست‌کم یک ردیف).');
+  else if (cfg.banks.length === 0) bad('banks_empty', 'banks', '«banks» خالی است؛ دست‌کم یک ردیف لازم است.');
+  else if (cfg.banks.length > FBK_MAX_BANKS) bad('banks_many', 'banks', `بیش از ${fbkFa(FBK_MAX_BANKS, 0)} ردیف پذیرفته نمی‌شود.`);
+  else {
+    cfg.banks.forEach((b, i) => {
+      const at = `banks[${i}]`;
+      if (!isObj(b)) { bad('bank_type', at, `${at} باید یک شیء باشد.`); return; }
+      noExtra(b, ['id', 'name', 'first', 'count', 'axis', 'direction'], at, 'bank_unknown_key');
+      let ok = true;
+      if (typeof b.id !== 'string' || !FBK_ID_RE.test(b.id)) { bad('bank_id', at + '.id', `${at}: «id» باید رشته‌ای از حرف انگلیسی، رقم، «_» و «-» باشد، یک تا شانزده نویسه.`); ok = false; }
+      else if (seen.has(b.id)) { bad('bank_id_duplicate', at + '.id', `${at}: «id» یعنی «${b.id}» دو بار آمده؛ هر ردیف شناسهٔ خودش را دارد.`); ok = false; }
+      else seen.add(b.id);
+      if (b.name !== undefined && (typeof b.name !== 'string' || b.name.length > 80)) { bad('bank_name', at + '.name', `${at}: «name» باید متنی حداکثر ۸۰ نویسه باشد.`); ok = false; }
+      if (!Number.isInteger(b.first) || b.first < 1) { bad('bank_first', at + '.first', `${at}: «first» (شمارهٔ اولین فیدر ردیف) باید عدد صحیح ۱ یا بیشتر باشد.`); ok = false; }
+      if (!Number.isInteger(b.count) || b.count < 1 || b.count > FBK_MAX_COUNT) { bad('bank_count', at + '.count', `${at}: «count» (شمار فیدرهای ردیف) باید عدد صحیح از ${fbkFa(1, 0)} تا ${fbkFa(FBK_MAX_COUNT, 0)} باشد.`); ok = false; }
+      if (b.axis !== 'x' && b.axis !== 'y') { bad('bank_axis', at + '.axis', `${at}: «axis» (امتدادی که ردیف در آن می‌رود) باید "x" یا "y" باشد.`); ok = false; }
+      if (b.direction !== undefined && b.direction !== null && b.direction !== 1 && b.direction !== -1) { bad('bank_direction', at + '.direction', `${at}: «direction» باید "1" (مختصات با بالا رفتن شمارهٔ فیدر زیاد می‌شود)، "-1" (کم می‌شود) یا null (اعلام نشده) باشد؛ عدد را با رقم انگلیسی بنویسید.`); ok = false; }
+      if (ok && maxNo !== null && b.first + b.count - 1 > maxNo) { bad('bank_range', at, `${at}: ردیف «${b.id}» تا فیدر ${fbkFa(b.first + b.count - 1, 0)} می‌رود ولی دستگاه ${fbkFa(maxNo, 0)} فیدر دارد.`); ok = false; }
+      if (ok) banks.push({ id: b.id, name: b.name === undefined ? 'ردیف ' + b.id : b.name, first: b.first, count: b.count, axis: b.axis, direction: b.direction === undefined ? null : b.direction, at });
+    });
+    // two rows never share a feeder number
+    for (let i = 0; i < banks.length; i++) for (let j = i + 1; j < banks.length; j++) {
+      const p = banks[i], q = banks[j];
+      if (p.first <= q.first + q.count - 1 && q.first <= p.first + p.count - 1) bad('bank_overlap', p.at, `ردیف‌های «${p.id}» (فیدر ${fbkFa(p.first, 0)} تا ${fbkFa(p.first + p.count - 1, 0)}) و «${q.id}» (فیدر ${fbkFa(q.first, 0)} تا ${fbkFa(q.first + q.count - 1, 0)}) روی هم می‌افتند؛ هر فیدر در یک ردیف است.`);
+    }
+  }
+
+  const facing = [];
+  if (cfg.facing !== undefined) {
+    if (!Array.isArray(cfg.facing)) bad('facing_type', 'facing', '«facing» باید فهرست جفت‌ردیف‌های روبه‌رو باشد.');
+    else {
+      const pairs = new Set();
+      cfg.facing.forEach((f, i) => {
+        const at = `facing[${i}]`;
+        if (!isObj(f)) { bad('facing_type', at, `${at} باید یک شیء باشد.`); return; }
+        noExtra(f, ['a', 'b', 'map'], at, 'facing_unknown_key');
+        // An id the list of banks names exists, even when that bank was itself refused above (a refused bank is a problem of its own, not a
+        // missing one): every problem of this entry that does not need the other bank's data is listed, none hidden behind another.
+        const named = x => typeof x === 'string' && seen.has(x);
+        const absent = [f.a, f.b].filter(x => !named(x));
+        const known = absent.length === 0;
+        if (!known) bad('facing_unknown_bank', at, `${at}: «a» و «b» باید شناسهٔ دو ردیف از فهرست «banks» باشند؛ «${fbkShort(f.a)}» و «${fbkShort(f.b)}» رسیده و ${absent.map(x => '«' + fbkShort(x) + '»').join(' و ')} در آن فهرست نیست.`);
+        if (known && f.a === f.b) bad('facing_same_bank', at, `${at}: یک ردیف روبه‌روی خودش نیست.`);
+        const mapOk = f.map === 'same' || f.map === 'reversed';
+        if (!mapOk) bad('facing_map', at + '.map', `${at}: «map» باید "same" (فیدر i ردیف a روبه‌روی فیدر i ردیف b) یا "reversed" (روبه‌روی آخر منهای i) باشد.`);
+        if (!known || f.a === f.b) return;
+        const refused = [f.a, f.b].filter(x => !banks.some(b => b.id === x));
+        if (refused.length) bad('facing_bank_refused', at, `${at}: ردیف ${refused.map(x => '«' + x + '»').join(' و ')} خودش ایراد دارد (در همین فهرست گفته شده)؛ شمار، امتداد و جهتِ این جفت تا درست شدن آن ردیف بررسی نمی‌شود، پس ممکن است پس از اصلاح آن ایراد، ایرادی تازه از این جفت برسد.`);
+        const key = [f.a, f.b].sort().join('|');
+        if (pairs.has(key)) { bad('facing_duplicate', at, `${at}: جفت «${f.a}» و «${f.b}» دو بار آمده.`); return; }
+        pairs.add(key);
+        if (refused.length) return;
+        const A = banks.find(x => x.id === f.a), B = banks.find(x => x.id === f.b);
+        if (A.count !== B.count) { bad('facing_counts', at, `${at}: ردیف‌های روبه‌رو باید شمار فیدر برابر داشته باشند؛ «${A.id}» ${fbkFa(A.count, 0)} و «${B.id}» ${fbkFa(B.count, 0)} دارد.`); return; }
+        if (A.axis !== B.axis) { bad('facing_axis', at, `${at}: ردیف‌های روبه‌رو باید در یک امتداد بروند؛ «${A.id}» در ${fbkAxisFa(A.axis)} و «${B.id}» در ${fbkAxisFa(B.axis)}.`); return; }
+        if (!mapOk) return;
+        if (A.direction !== null && B.direction !== null && ((f.map === 'same') !== (A.direction === B.direction))) {
+          bad('facing_direction', at, `${at}: با "${f.map}" جهت دو ردیف باید ${f.map === 'same' ? 'یکی' : 'مخالف'} باشد، ولی «${A.id}» "${A.direction}" و «${B.id}» "${B.direction}" است.`); return;
+        }
+        facing.push({ a: f.a, b: f.b, map: f.map });
+      });
+    }
+  }
+
+  const rules = Object.assign({}, FBK_RULES_DEFAULT);
+  if (cfg.rules !== undefined) {
+    if (!isObj(cfg.rules)) bad('rules_type', 'rules', '«rules» باید یک شیء باشد.');
+    else {
+      noExtra(cfg.rules, Object.keys(FBK_RULES_DEFAULT), 'rules', 'rules_unknown_key');
+      for (const k of Object.keys(FBK_RULES_DEFAULT)) {
+        if (cfg.rules[k] === undefined) continue;
+        const v = cfg.rules[k], [lo, hi, loOk] = FBK_RULE_BOUNDS[k];
+        if (typeof v !== 'number' || !isFinite(v) || v > hi || (loOk ? v < lo : v <= lo)) bad('rules_value', 'rules.' + k, `«rules.${k}» باید عددی ${loOk ? 'از ' + fbkFa(lo, 0) + ' تا ' + fbkFa(hi, 0) : 'بیشتر از ' + fbkFa(lo, 0) + ' و حداکثر ' + fbkFa(hi, 0)} باشد.`);
+        else rules[k] = v;
+      }
+    }
+  }
+  if (problems.length) return { ok: false, problems, config: null };
+  return { ok: true, problems: [], config: fbkFreeze({ version: FBK_CONFIG_VERSION, id, title, basis, banks: banks.map(b => ({ id: b.id, name: b.name, first: b.first, count: b.count, axis: b.axis, direction: b.direction })), facing, rules }) };
+}
+
+// --- One pocket, one number --------------------------------------------------------------------------------------------------
+// The feeders other than `skip` whose taught point lies within tol mm of the spot (x, y), counting only points in the frame of the datum in
+// force `cur` ({ id, source }; with none, nothing is comparable and the answer is empty). Nearest first. A teach that records the gantry
+// counter on ANOTHER feeder's taught point (the second press of a habit with the gantry not moved, or the wrong number selected) would give two
+// feeders one pocket, and with few points in a row that slip is invisible to the outlier screen (it needs five points) and bends the line and
+// every prediction from it. taught: the model's input map ({ "<feeder>": { x, y, datum_id, datum_source } }). Pure; it changes nothing.
+function fbkSpotHeldBy(taught, cur, x, y, skip, tol) {
+  const out = [];
+  if (!cur || !taught || typeof taught !== 'object' || Array.isArray(taught)) return out;
+  if (!(typeof x === 'number' && isFinite(x) && typeof y === 'number' && isFinite(y))) return out;
+  for (const key of Object.keys(taught)) {
+    const n = /^[1-9]\d{0,5}$/.test(key) ? Number(key) : NaN;
+    const t = taught[key];
+    if (!Number.isInteger(n) || n === skip || !t || typeof t !== 'object' || typeof t.x !== 'number' || !isFinite(t.x) || typeof t.y !== 'number' || !isFinite(t.y)) continue;
+    if (!fbkSameFrame({ datum_id: typeof t.datum_id === 'string' ? t.datum_id : '', datum_source: typeof t.datum_source === 'string' ? t.datum_source : '' }, cur)) continue;
+    const d = Math.hypot(t.x - x, t.y - y);
+    if (d <= tol) out.push({ feeder: n, distance_mm: d });
+  }
+  return out.sort((a, b) => (a.distance_mm - b.distance_mm) || (a.feeder - b.feeder));
+}
+
+// --- Least squares on a row --------------------------------------------------------------------------------------------------
+// pts: [{ k, x, y }] with at least two distinct k. x and y are fitted against k (equal spacing is the model), each by ordinary least squares.
+function fbkLine(pts) {
+  const n = pts.length;
+  let sk = 0, sx = 0, sy = 0;
+  for (const p of pts) { sk += p.k; sx += p.x; sy += p.y; }
+  const kb = sk / n, xb = sx / n, yb = sy / n;
+  let skk = 0, skx = 0, sky = 0;
+  for (const p of pts) { const dk = p.k - kb; skk += dk * dk; skx += dk * (p.x - xb); sky += dk * (p.y - yb); }
+  const bx = skx / skk, by = sky / skk;
+  return { n, kb, skk, ax: xb - bx * kb, bx, ay: yb - by * kb, by };
+}
+const fbkAt = (L, k) => ({ x: L.ax + L.bx * k, y: L.ay + L.by * k });
+// The residuals of pts about line L, their sum of squares, and their lengths.
+function fbkResiduals(L, pts) {
+  let ssr = 0;
+  const out = pts.map(p => { const q = fbkAt(L, p.k); const rx = p.x - q.x, ry = p.y - q.y; ssr += rx * rx + ry * ry; return { p, rx, ry, r: Math.hypot(rx, ry) }; });
+  return { out, ssr };
+}
+// Removing the point at index ci of `active` (four points or more): the line through the others, how straight they are on it, and how
+// far the removed point is from it. The limit applied to that distance is the rule above (the sigma is the others' own scatter).
+function fbkDeletion(active, ci, rules) {
+  const rest = active.filter((_, i) => i !== ci);
+  const L = fbkLine(rest);
+  const { out, ssr } = fbkResiduals(L, rest);
+  const m = rest.length;
+  const c = active[ci];
+  const q = fbkAt(L, c.k);
+  const dev = Math.hypot(c.x - q.x, c.y - q.y);
+  const sigmaAxis = fbkMedian(out.map(o => o.r)) / (FBK_RADIAL_MEDIAN * Math.sqrt((m - 2) / m));
+  const sigmaPred = sigmaAxis * Math.sqrt(1 + 1 / m + ((c.k - L.kb) * (c.k - L.kb)) / L.skk);
+  const pitch = Math.hypot(L.bx, L.by);
+  const cap = FBK_CAP_PITCH_FRAC * pitch;
+  // With fewer than FBK_MIN_SCATTER_POINTS others the scatter is read from one or two degrees of freedom and means nothing (it flagged clean rows
+  // of four at a few per cent and, after a correct removal, a good point as well): only the fact that needs no data is used.
+  const limit = m < FBK_MIN_SCATTER_POINTS ? Math.max(rules.outlier_floor_mm, cap) : Math.max(rules.outlier_floor_mm, Math.min(rules.outlier_sigma * sigmaPred, cap));
+  return { ci, c, L, ssr, dev, limit, over: dev > limit };
+}
+// The points of a row that is to be fitted, with the outliers taken out. ref: [{ n, k, x, y }] sorted by k, two or more.
+// Returns { active, trimmed: [{ feeder, deviation_mm, limit_mm }], suspects: [feeder numbers that disagree and cannot be told apart] }.
+function fbkTrim(ref, rules) {
+  let active = ref.slice();
+  const trimmed = [];
+  let suspects = [];
+  while (active.length >= 4) {
+    const cands = active.map((_, i) => fbkDeletion(active, i, rules));
+    const best = cands.reduce((a, b) => (b.ssr < a.ssr ? b : a));
+    const tied = cands.filter(d => Math.abs(d.ssr - best.ssr) <= FBK_TIE * Math.max(best.ssr, d.ssr) + 1e-12);
+    const over = tied.filter(d => d.over);
+    if (!over.length) break;
+    if (tied.length > 1) { suspects = over.map(d => d.c.n); break; }
+    trimmed.push({ feeder: best.c.n, deviation_mm: best.dev, limit_mm: best.limit });
+    active = active.filter((_, i) => i !== best.ci);
+  }
+  if (active.length === 3) {
+    // Three points cannot say which one is wrong, only that they do not agree: more than half a pitch.
+    const L = fbkLine(active);
+    const cap = Math.max(rules.outlier_floor_mm, FBK_CAP_PITCH_FRAC * Math.hypot(L.bx, L.by));   // the same limit as a row of four: half a pitch, or the floor when that is larger
+    const far = active.filter((c, i) => { const Lr = fbkLine(active.filter((_, j) => j !== i)); const q = fbkAt(Lr, c.k); return Math.hypot(c.x - q.x, c.y - q.y) > cap; });
+    if (far.length) suspects = far.map(c => c.n);
+  }
+  return { active, trimmed, suspects };
+}
+
+// --- Frames --------------------------------------------------------------------------------------------------------------------
+// True when a point taught under (datum_id, datum_source) is in the frame of the datum in force `cur` ({ id, source }): the rule of
+// Test-RunOtherDatum (cycle.ps1) and of the feeder card's visit question.
+function fbkSameFrame(p, cur) {
+  return !!cur && cur.id !== '' && (p.datum_id === cur.id || (p.datum_source === 'switch_home' && cur.source === 'switch_home'));
+}
+const fbkFrameKey = p => (p.datum_source === 'switch_home' ? 'switch_home' : 'id:' + p.datum_id);
+const fbkAsc = (a, b) => a - b;
+const fbkUniq = a => [...new Set(a)].sort();
+// The datum groups of a list of points (each with .ref): the reference frame's points together, then every other frame on its own.
+function fbkGroups(list) {
+  const mk = (arr, reference) => ({ reference, count: arr.length, feeders: arr.map(p => p.n).sort(fbkAsc), datum_ids: fbkUniq(arr.map(p => p.datum_id)), sources: fbkUniq(arr.map(p => p.datum_source)) });
+  const out = [];
+  const refPts = list.filter(p => p.ref);
+  if (refPts.length) out.push(mk(refPts, true));
+  const by = new Map();
+  for (const p of list) if (!p.ref) { const k = fbkFrameKey(p); if (!by.has(k)) by.set(k, []); by.get(k).push(p); }
+  for (const k of [...by.keys()].sort()) out.push(mk(by.get(k), false));
+  return out;
+}
+
+// --- One row ---------------------------------------------------------------------------------------------------------------------
+const fbkStepPair = (a, b) => Math.hypot(b.x - a.x, b.y - a.y) / (b.k - a.k);
+// A line's step split into the part along the row's axis and the part across it.
+const fbkAxisParts = (axis, L) => (axis === 'y' ? { along: L.by, across: L.bx } : { along: L.bx, across: L.by });
+function fbkBankResult(bank, pts, rules) {
+  const last = bank.first + bank.count - 1;
+  const inBank = [];
+  for (let n = bank.first; n <= last; n++) if (pts.has(n)) inBank.push(Object.assign({ k: n - bank.first }, pts.get(n)));
+  const ref = inBank.filter(p => p.ref), stale = inBank.filter(p => !p.ref);
+  const nums = a => a.map(p => p.n);
+  const r = {
+    id: bank.id, name: bank.name, first: bank.first, count: bank.count, axis: bank.axis, direction: bank.direction,
+    state: 'ok', state_fa: FBK_BANK_STATE_FA.ok, summary_fa: '', reason: '', can_predict: false,
+    taught: nums(inBank), current: nums(ref), stale: nums(stale), used: [], outliers: [], suspects: [], trimmed: [], missing: [],
+    groups: fbkGroups(inBank), fit: null, threshold: null, residuals: [], predicted: [], warnings: [],
+  };
+  for (let n = bank.first; n <= last; n++) if (!pts.has(n)) r.missing.push(n);
+  const warn = (code, text) => { r.warnings.push({ code, text }); };
+  if (stale.length) warn('stale_points', `${fbkFa(stale.length, 0)} نقطهٔ این ردیف با مرجع گانتری دیگری ثبت شده (فیدر ${stale.map(p => fbkFa(p.n, 0)).join('، ')}) و در برازش نمی‌آید؛ برای پیش‌بینی به کار نمی‌رود و برای اجرا باید دوباره ثبت شود.`);
+  if (r.groups.some(g => g.reference && g.datum_ids.length > 1)) warn('mixed_ids', 'نقطه‌های مرجع فعلی با چند شناسهٔ مرجع Home روی سنسور ثبت شده‌اند؛ طبق قاعدهٔ همهٔ این برنامه (هشدار اجرا و پرسش «برو ببین») همه یک قاب‌اند، ولی شناسه‌ها یکی نیستند.');
+  if (ref.length === 0) {
+    r.state = inBank.length === 0 ? 'no_points' : 'only_stale';
+    r.state_fa = FBK_BANK_STATE_FA[r.state];
+    r.reason = inBank.length === 0
+      ? 'هنوز هیچ فیدری از این ردیف ثبت نشده؛ برای پیش‌بینی دست‌کم دو فیدر را ثبت کنید (بهتر است دو سر ردیف).'
+      : `هر ${fbkFa(stale.length, 0)} نقطهٔ ثبت‌شدهٔ این ردیف با مرجع گانتری دیگری گرفته شده‌اند و در برازش نمی‌آیند؛ دست‌کم دو فیدر را با مرجع فعلی دوباره ثبت کنید.`;
+    return r;
+  }
+  if (ref.length === 1) {
+    r.state = 'one_point';
+    r.state_fa = FBK_BANK_STATE_FA.one_point;
+    r.reason = `فقط یک نقطه (فیدر ${fbkFa(ref[0].n, 0)}) با مرجع فعلی ثبت شده؛ یک خط دست‌کم دو نقطه می‌خواهد، پس پیش‌بینی ندارد. فیدر دیگری از این ردیف را ثبت کنید (بهتر است سر دیگر ردیف).`;
+    return r;
+  }
+  const L0 = fbkLine(ref);
+  if (Math.hypot(L0.bx, L0.by) < rules.min_pitch_mm) {
+    r.state = 'degenerate';
+    r.state_fa = FBK_BANK_STATE_FA.degenerate;
+    r.reason = `نقطه‌های ثبت‌شدهٔ این ردیف تقریباً روی یک جا هستند (گام کمتر از ${fbkFa(rules.min_pitch_mm, 2)} mm)، پس خطی از آن‌ها درنمی‌آید. شمارهٔ فیدرهایی را که ثبت کرده‌اید بررسی کنید.`;
+    return r;
+  }
+  const tr = fbkTrim(ref, rules);
+  const act = tr.active;
+  const L = fbkLine(act);
+  const pitch = Math.hypot(L.bx, L.by);
+  if (pitch < rules.min_pitch_mm) {
+    r.state = 'degenerate';
+    r.state_fa = FBK_BANK_STATE_FA.degenerate;
+    r.reason = `پس از کنار گذاشتن نقطه‌های پرت، گام ردیف کمتر از ${fbkFa(rules.min_pitch_mm, 2)} mm می‌ماند و خط درنمی‌آید. شمارهٔ فیدرهایی را که ثبت کرده‌اید بررسی کنید.`;
+    return r;
+  }
+  r.can_predict = true;
+  r.used = nums(act);
+  r.trimmed = tr.trimmed;
+  r.outliers = tr.trimmed.map(t => t.feeder).sort(fbkAsc);
+  r.suspects = tr.suspects.slice().sort(fbkAsc);
+  // the fit
+  const n = act.length;
+  const { out: res, ssr } = fbkResiduals(L, act);
+  // sigma is the RADIAL (two-dimensional) root-mean-square distance of the points from the line, sqrt(SSR / (n - 2)) over x and y residuals together:
+  // about sqrt(2) times the per-axis standard deviation. It is shown as that (a 2-D RMS distance), never as «one standard deviation».
+  const sigma = n >= 3 ? Math.sqrt(ssr / (n - 2)) : null;
+  const ux = L.bx / pitch, uy = L.by / pitch;
+  const ax = fbkAxisParts(r.axis, L);
+  const obs = Math.abs(ax.along) < 1e-9 ? 0 : (ax.along > 0 ? 1 : -1);
+  const steps = [];
+  for (let i = 1; i < act.length; i++) if (act[i].k - act[i - 1].k === 1) steps.push(fbkStepPair(act[i - 1], act[i]));
+  const stepMean = steps.length ? steps.reduce((s, v) => s + v, 0) / steps.length : null;
+  r.fit = {
+    n, origin: { x: fbkRound3(L.ax), y: fbkRound3(L.ay) }, step: { x: L.bx, y: L.by }, line: { ax: L.ax, ay: L.ay, bx: L.bx, by: L.by },
+    pitch_mm: pitch, pitch_se_mm: sigma === null ? null : sigma / Math.sqrt(L.skk),
+    neighbour_steps: steps.length ? { count: steps.length, min_mm: Math.min(...steps), max_mm: Math.max(...steps), sd_mm: steps.length >= 2 ? Math.sqrt(steps.reduce((s, v) => s + (v - stepMean) * (v - stepMean), 0) / (steps.length - 1)) : null } : null,
+    along: obs, axis_ok: Math.abs(ax.along) >= Math.abs(ax.across), direction_ok: bank.direction === null || obs === bank.direction,
+    angle_deg: Math.atan2(L.by, L.bx) * 180 / Math.PI,
+    rms_mm: Math.sqrt(ssr / n), max_residual_mm: res.reduce((m, o) => Math.max(m, o.r), 0), sigma_mm: sigma,
+  };
+  // every taught point of the reference frame against the final line (the outliers too: their distance from it is what made them outliers)
+  const dev = [...res.map(o => ({ p: o.p, rx: o.rx, ry: o.ry, outlier: false }))];
+  for (const t of tr.trimmed) { const p = ref.find(q => q.n === t.feeder); const q = fbkAt(L, p.k); dev.push({ p, rx: p.x - q.x, ry: p.y - q.y, outlier: true }); }
+  dev.sort((a, b) => a.p.n - b.p.n);
+  r.residuals = dev.map(d => ({ feeder: d.p.n, dx: d.rx, dy: d.ry, r_mm: Math.hypot(d.rx, d.ry), along_mm: d.rx * ux + d.ry * uy, across_mm: -d.rx * uy + d.ry * ux, outlier: d.outlier }));
+  r.threshold = {
+    floor_mm: rules.outlier_floor_mm, gate: rules.outlier_sigma, cap_mm: FBK_CAP_PITCH_FRAC * pitch,
+    rule_fa: `پرت یعنی دورتر از «بیشترِ این دو» از خطی که از بقیهٔ نقطه‌ها می‌گذرد: کف ${fbkFa(rules.outlier_floor_mm, 2)} mm، و کمترِ (${fbkFa(rules.outlier_sigma, 0)} برابر پراکندگی دیگر نقطه‌ها) با (نصف گام = ${fbkFa(FBK_CAP_PITCH_FRAC * pitch, 2)} mm). پراکندگی دیگر نقطه‌ها فقط وقتی به کار می‌رود که ردیف دست‌کم پنج نقطهٔ ثبت‌شده داشته باشد؛ با چهار نقطه یا کمتر فقط بیشترِ کف و نصف گام حد است.`,
+  };
+  r.summary_fa = `خط از ${fbkFa(n, 0)} نقطه` + (r.fit.pitch_se_mm === null ? '' : `؛ گام ${fbkFa(pitch, 3)} mm، با ±${fbkFa(r.fit.pitch_se_mm, 3)} mm خطای معیار گام (${FBK_SCATTER_ONLY_FA})`) +
+    `؛ بیشترین فاصلهٔ نقطه‌ها از خط ${fbkFa(r.fit.max_residual_mm, 2)} mm` + (n === 2 ? ' (با دو نقطه همیشه صفر است)' : '') + '.';
+  const kmin = act[0].k, kmax = act[act.length - 1].k;
+  for (let k = 0; k < bank.count; k++) {
+    const q = fbkAt(L, k);
+    r.predicted.push({
+      feeder: bank.first + k, k, x: fbkRound3(q.x), y: fbkRound3(q.y),
+      uncertainty_mm: sigma === null ? null : sigma * Math.sqrt(1 + 1 / n + ((k - L.kb) * (k - L.kb)) / L.skk),
+      extrapolated: k < kmin || k > kmax, taught: pts.has(bank.first + k),
+    });
+  }
+  // what the operator should read first
+  if (n === 2) warn('two_points', 'برازش با دو نقطه همیشه دقیق می‌نشیند و هیچ نشانی از درست بودن یا نبودن آن دو نقطه نمی‌دهد؛ پراکندگی از نقطهٔ سوم به بعد دیده می‌شود.');
+  if (r.trimmed.length) warn('trimmed', `${fbkFa(r.trimmed.length, 0)} نقطهٔ پرت از برازش بیرون ماند (فیدر ${r.outliers.map(x => fbkFa(x, 0)).join('، ')}): ${r.trimmed.map(t => `فیدر ${fbkFa(t.feeder, 0)}: ${fbkFa(t.deviation_mm, 2)} mm از خط، حد ${fbkFa(t.limit_mm, 2)} mm`).join('؛ ')}. دوباره ثبتش کنید، یا اگر جیبش واقعاً همان‌جاست آن را همان‌طور نگه دارید و حد را در پیکربندی ببینید.`);
+  if (r.suspects.length) warn('suspects', `نقطه‌ها با هم نمی‌خوانند ولی نمی‌شود گفت کدام اشتباه است (فیدر ${r.suspects.map(x => fbkFa(x, 0)).join('، ')})؛ یک فیدر دیگر از این ردیف را ثبت کنید تا معلوم شود.`);
+  if (!r.fit.axis_ok) warn('axis_conflict', `این ردیف باید در امتداد ${fbkAxisFa(r.axis)} برود ولی گام نقطه‌ها بیشتر در امتداد دیگر است؛ فیدری با شمارهٔ اشتباه ثبت شده یا پیکربندی ردیف درست نیست.`);
+  if (!r.fit.direction_ok) warn('direction_conflict', `نقطه‌ها می‌گویند با بالا رفتن شمارهٔ فیدر ${fbkAxisFa(r.axis)} ${obs > 0 ? 'زیاد' : (obs < 0 ? 'کم' : 'ثابت')} می‌شود، ولی پیکربندی می‌گوید ${bank.direction > 0 ? 'زیاد' : 'کم'} می‌شود؛ فیدری با شمارهٔ اشتباه ثبت شده یا جهت این ردیف در پیکربندی درست نیست. پیش‌بینی از نقطه‌ها آمده و به پیکربندی اعتماد نمی‌کند.`);
+  return r;
+}
+
+// --- Two rows that face each other -----------------------------------------------------------------------------------------------
+// For each facing pair of the configuration: the gap vector (b's pocket minus a's pocket) at the two ends of the rows, from the two fitted
+// lines. If the rows are parallel and equally spaced the gap is the same at both ends, so how much it VARIES is the one number that says
+// how well the two rows agree (0 mm: two parallel lines of the same pitch). The mean shift along the rows' axis says whether feeders that
+// are said to face each other are really abreast. Both are judged by the same geometric fact as an outlier: more than half a pitch means
+// a feeder would face its neighbour.
+function fbkCross(cfg, banks) {
+  const out = [];
+  for (const f of cfg.facing) {
+    const A = banks.find(b => b.id === f.a), B = banks.find(b => b.id === f.b);
+    const row = { a: f.a, b: f.b, map: f.map, state: 'ok', reason: '', pairs: [], gap_variation_mm: null, pitch_difference_mm: null, shift_mm: null, gap_mean: null, warnings: [] };
+    if (!A.can_predict || !B.can_predict) {
+      row.state = 'insufficient';
+      const which = [!A.can_predict ? A : null, !B.can_predict ? B : null].filter(Boolean).map(b => `«${b.id}»`).join(' و ');
+      row.reason = `هم‌خوانی دو ردیف روبه‌رو را نمی‌شود حساب کرد، چون ردیف ${which} هنوز خط ندارد (هر ردیف دست‌کم دو نقطهٔ ثبت‌شده با مرجع فعلی می‌خواهد).`;
+      out.push(row);
+      continue;
+    }
+    const N = A.count;
+    const idx = N === 1 ? [0] : [0, N - 1];
+    // the fits' own (unrounded) lines: the rounded origin would add up to half a micron to the gap
+    const la = A.fit.line, lb = B.fit.line;
+    const gaps = idx.map(i => {
+      const j = f.map === 'same' ? i : N - 1 - i;
+      const pa = fbkAt(la, i), pb = fbkAt(lb, j);
+      return { a: A.first + i, b: B.first + j, gap: { x: pb.x - pa.x, y: pb.y - pa.y } };
+    });
+    row.pairs = gaps;
+    let worst = 0;
+    for (let i = 0; i < gaps.length; i++) for (let j = i + 1; j < gaps.length; j++) worst = Math.max(worst, Math.hypot(gaps[i].gap.x - gaps[j].gap.x, gaps[i].gap.y - gaps[j].gap.y));
+    row.gap_variation_mm = worst;
+    const mean = { x: gaps.reduce((s, g) => s + g.gap.x, 0) / gaps.length, y: gaps.reduce((s, g) => s + g.gap.y, 0) / gaps.length };
+    row.gap_mean = mean;
+    row.shift_mm = Math.abs(A.axis === 'y' ? mean.y : mean.x);
+    const sgn = f.map === 'same' ? 1 : -1;
+    row.pitch_difference_mm = Math.hypot(la.bx - sgn * lb.bx, la.by - sgn * lb.by);
+    const half = FBK_CAP_PITCH_FRAC * Math.min(A.fit.pitch_mm, B.fit.pitch_mm);
+    if (row.gap_variation_mm > half) row.warnings.push({ code: 'cross_variation', text: `فاصلهٔ دو ردیف از یک سر تا سر دیگر ${fbkFa(row.gap_variation_mm, 2)} mm فرق می‌کند، یعنی بیش از نصف گام (${fbkFa(half, 2)} mm): دو ردیف موازی و هم‌گام نیستند، پس دست‌کم یکی از دو خط به نقطهٔ اشتباهی تکیه دارد (اختلاف گام ${fbkFa(row.pitch_difference_mm, 2)} mm برای هر فیدر).` });
+    if (row.shift_mm > half) row.warnings.push({ code: 'cross_shift', text: `فیدرهای روبه‌رو در امتداد ${fbkAxisFa(A.axis)} به‌طور میانگین ${fbkFa(row.shift_mm, 2)} mm از هم جابه‌جایند، یعنی بیش از نصف گام (${fbkFa(half, 2)} mm): فیدری که روبه‌روی دیگری گفته شده در واقع رو به همسایه‌اش است، یا نقطه‌ای با شمارهٔ اشتباه ثبت شده، یا پیکربندی «روبه‌رو» (same / reversed) درست نیست.` });
+    out.push(row);
+  }
+  return out;
+}
+
+// --- The whole bank -------------------------------------------------------------------------------------------------------------
+// config: the configuration (validated here; a bad one is refused with its problems and nothing else is computed).
+// taught: { "<feeder number>": { x, y, datum_id, datum_source, source? } }, the pockets the operator taught (anything else is listed in `ignored`).
+// `source` is the record's xy_source: when it is given, only FBK_TAUGHT_SOURCE ('taught_topcam', what the teach route writes) is TAUGHT; a position
+// from any other source (a hand-edited or migrated file: 'legacy', 'operator', nothing written) is listed in `ignored` with its source named, never
+// shown as taught by eye and never fitted. When it is not given (undefined) the point is taken as taught: the caller says nothing about it.
+// opts: { feederCount (default 80), current: { id, source } of the datum in force, or null when none is known }.
+// Returns { ok: false, state: 'bad_config', problems } or
+//   { ok: true, config, feeder_count, current_known, current, banks: [...], cross: [...], feeders: { "<n>": cell }, groups, ignored, notes, summary }
+// A cell: { n, bank, index, taught, stale, outlier, suspect, x, y, datum_id, datum_source, residual, predicted: { x, y, uncertainty_mm, extrapolated } | null,
+//           status: 'outlier' | 'stale' | 'taught' | 'predicted' | 'missing', status_fa }. `predicted` is the line's place and is kept apart from the taught x, y.
+function fbkAnalyse(configIn, taught, opts) {
+  const o = opts || {};
+  const feederCount = (Number.isInteger(o.feederCount) && o.feederCount >= 1) ? o.feederCount : 80;
+  const v = fbkValidateConfig(configIn, feederCount);
+  if (!v.ok) return { ok: false, state: 'bad_config', problems: v.problems };
+  const cfg = v.config;
+  const cur = (o.current && typeof o.current.id === 'string' && o.current.id !== '') ? { id: o.current.id, source: typeof o.current.source === 'string' ? o.current.source : '' } : null;
+
+  const ignored = [];
+  const pts = new Map();
+  if (taught && typeof taught === 'object' && !Array.isArray(taught)) {
+    for (const key of Object.keys(taught)) {
+      const n = /^[1-9]\d{0,5}$/.test(key) ? Number(key) : NaN;
+      const t = taught[key];
+      if (!(Number.isInteger(n) && n <= feederCount)) { ignored.push({ feeder: fbkShort(key), why: 'out_of_range', text: `نقطه‌ای با شمارهٔ «${fbkShort(key)}» داده شده که شمارهٔ فیدر ۱ تا ${fbkFa(feederCount, 0)} نیست؛ به کار نرفت.` }); continue; }
+      if (!t || typeof t !== 'object' || typeof t.x !== 'number' || !isFinite(t.x) || typeof t.y !== 'number' || !isFinite(t.y)) { ignored.push({ feeder: n, why: 'not_a_point', text: `برای فیدر ${fbkFa(n, 0)} مختصات عددی (x و y) داده نشده؛ به کار نرفت.` }); continue; }
+      if (t.source !== undefined && t.source !== FBK_TAUGHT_SOURCE) {
+        ignored.push({ feeder: n, why: 'not_taught_by_camera', text: `برای فیدر ${fbkFa(n, 0)} مختصات هست ولی منبعش ${t.source === '' || t.source === null ? 'نوشته نشده' : '«' + fbkShort(t.source) + '»'} است، نه «ثبت‌شده با دوربین بالا (چشمی)»؛ پس ثبت‌شده با چشم حساب نشد و در برازش و پیش‌بینی نیامد. اگر جیب را با دوربین بالا دیده‌اید، دوباره «ثبت جای فیدر» را بزنید.` });
+        continue;
+      }
+      pts.set(n, { n, x: t.x, y: t.y, datum_id: typeof t.datum_id === 'string' ? t.datum_id : '', datum_source: typeof t.datum_source === 'string' ? t.datum_source : '', ref: false });
+    }
+  }
+  // which frame each point is in
+  let refKey = null;
+  if (cur) for (const p of pts.values()) p.ref = fbkSameFrame(p, cur);
+  else {
+    const count = new Map();
+    for (const p of pts.values()) count.set(fbkFrameKey(p), (count.get(fbkFrameKey(p)) || 0) + 1);
+    if (count.size) refKey = [...count.entries()].sort((a, b) => (b[1] - a[1]) || (a[0] < b[0] ? -1 : 1))[0][0];
+    for (const p of pts.values()) p.ref = fbkFrameKey(p) === refKey;
+  }
+  const notes = [];
+  if (!cur) notes.push({ code: 'datum_unknown', text: pts.size ? 'مرجع فعلی گانتری معلوم نیست (هنوز Reset نشده یا وضعیت خوانده نشده)؛ مرجعِ پرتعدادترین نقطه‌ها مبنا گرفته شد و بقیه کهنه حساب می‌شوند. با Reset مرجع فعلی معلوم می‌شود.' : 'مرجع فعلی گانتری معلوم نیست.' });
+  for (const g of ignored) notes.push({ code: 'ignored_' + g.why, text: g.text });
+
+  const banks = cfg.banks.map(b => fbkBankResult(b, pts, cfg.rules));
+  const cross = fbkCross(cfg, banks);
+
+  // cells
+  const bankOf = new Map();
+  for (const b of banks) for (let n = b.first; n < b.first + b.count; n++) bankOf.set(n, b);
+  const feeders = {};
+  const unassigned = [];
+  for (let n = 1; n <= feederCount; n++) {
+    const b = bankOf.get(n) || null;
+    if (!b) unassigned.push(n);
+    const p = pts.get(n) || null;
+    const pr = b && b.can_predict ? b.predicted[n - b.first] : null;
+    const resid = b ? b.residuals.find(x => x.feeder === n) || null : null;
+    const outlier = !!b && b.outliers.includes(n);
+    const suspect = !!b && b.suspects.includes(n);
+    const stale = !!p && !p.ref;
+    let status;
+    if (p && p.ref && outlier) status = 'outlier';
+    else if (stale) status = 'stale';
+    else if (p) status = 'taught';
+    else if (pr) status = 'predicted';
+    else status = 'missing';
+    feeders[String(n)] = {
+      n, bank: b ? b.id : null, index: b ? n - b.first : null, taught: !!p, stale, outlier, suspect,
+      x: p ? p.x : null, y: p ? p.y : null, datum_id: p ? p.datum_id : null, datum_source: p ? p.datum_source : null,
+      residual: resid, predicted: pr ? { x: pr.x, y: pr.y, uncertainty_mm: pr.uncertainty_mm, extrapolated: pr.extrapolated } : null, status, status_fa: FBK_STATUS_FA[status],
+    };
+  }
+  const cells = Object.values(feeders);
+  const count = s => cells.filter(c => c.status === s).length;
+  const all = [...pts.values()];
+  return {
+    ok: true, config: cfg, feeder_count: feederCount, current_known: !!cur, current: cur, banks, cross, feeders, unassigned, ignored, notes, groups: fbkGroups(all),
+    summary: { total: feederCount, taught: count('taught'), outlier: count('outlier'), stale: count('stale'), predicted: count('predicted'), missing: count('missing'), suspect: cells.filter(c => c.suspect).length },
+  };
+}
+
+// The feeder to teach next. In this order: (1) a row that has no line yet needs its two end feeders; (2) a feeder never taught; (3) an outlier,
+// to teach again; (4) a feeder the row's other points disagree with (suspect); (5) a feeder taught under another datum. Within (2) to (5) the next one after `after` (a feeder number, or null),
+// wrapping round, so a walk along the rows is not thrown back to a feeder left behind. Returns { feeder, code, bank, text }; feeder is null
+// when nothing is left (or the analysis is not usable). code is 'bank_end' | 'missing' | 'outlier' | 'suspect' | 'stale' | 'done' | 'no_analysis'.
+function fbkNext(an, after) {
+  const none = (code, text) => ({ feeder: null, code, bank: null, text });
+  if (!an || an.ok !== true) return none('no_analysis', 'پیکربندی ردیف‌ها درست نیست، پس فیدر بعدی پیشنهاد نمی‌شود.');
+  const cells = Object.values(an.feeders).sort((a, b) => a.n - b.n);
+  const a = Number.isInteger(after) ? after : 0;
+  const cyc = list => list.find(c => c.n > a) || list[0] || null;
+  for (const b of an.banks) {
+    if (b.can_predict) continue;
+    const ends = b.count === 1 ? [b.first] : [b.first, b.first + b.count - 1];
+    for (const n of ends) {
+      const c = an.feeders[String(n)];
+      if (!c.taught || c.stale) return { feeder: n, code: 'bank_end', bank: b.id, text: `ردیف «${b.id}» هنوز خطی ندارد: اول دو سر ردیف را ثبت کنید (فیدر ${fbkFa(n, 0)})؛ بعد بقیهٔ فیدرها پیش‌بینی می‌شوند.` };
+    }
+  }
+  const miss = cyc(cells.filter(c => !c.taught));
+  if (miss) return { feeder: miss.n, code: 'missing', bank: miss.bank, text: `فیدر ${fbkFa(miss.n, 0)} هنوز ثبت نشده${miss.predicted ? ' (جای پیش‌بینی‌شده دارد: «برو به جای پیش‌بینی‌شده» دوربین را نزدیک جیب می‌برد)' : ''}.` };
+  const out = cyc(cells.filter(c => c.status === 'outlier'));
+  if (out) return { feeder: out.n, code: 'outlier', bank: out.bank, text: `فیدر ${fbkFa(out.n, 0)} پرت است (${fbkFa(out.residual ? out.residual.r_mm : null, 2)} mm از خط)؛ دوباره ثبتش کنید یا درستی‌اش را با چشم ببینید.` };
+  const sus = cyc(cells.filter(c => c.suspect && !c.stale));
+  if (sus) return { feeder: sus.n, code: 'suspect', bank: sus.bank, text: `فیدر ${fbkFa(sus.n, 0)} با بقیهٔ ردیف نمی‌خواند ولی نمی‌شود گفت خودش غلط است؛ جیبش را در تصویر دوربین ببینید و اگر لازم بود دوباره ثبتش کنید.` };
+  const old = cyc(cells.filter(c => c.stale));
+  if (old) return { feeder: old.n, code: 'stale', bank: old.bank, text: `فیدر ${fbkFa(old.n, 0)} با مرجع گانتری دیگری ثبت شده؛ با مرجع فعلی دوباره ثبتش کنید.` };
+  return none('done', 'همهٔ فیدرها با مرجع فعلی ثبت شده‌اند و پرتی نیست.');
+}
+// === FBK PURE END ===
+
+// --- The page's part: state, inputs, and the analysis --------------------------------------------------------------------------
+const FBK_SYM = Object.freeze({ taught: '✓', predicted: '○', missing: '–', stale: '⚠', outlier: '✖' });   // the text twin of each colour
+const FBK_ORDER = Object.freeze(['taught', 'predicted', 'missing', 'stale', 'outlier']);
+const FBK_GRID_COLS = 20;
+const FBK_PENDING_FA = 'یک حرکتِ «برو ببین»، «بردن نوک نازل» یا «برو به جای پیش‌بینی‌شده» هنوز تمام نشده است (فرمانش فرستاده شده و گانتری ممکن است در حرکت باشد)؛ صبر کنید. هیچ فرمانی فرستاده نشد.';
+const FBK = {
+  config: FBK_DEFAULT_CONFIG,   // the configuration in force: the owner's layout until the operator applies another (page memory only)
+  ownerJson: JSON.stringify(fbkValidateConfig(FBK_DEFAULT_CONFIG, null).config),
+  rev: 0,                       // advances when the configuration changes
+  an: null,                     // the last analysis
+  key: '',                      // what it was made from
+  guided: false,                // guided teach mode: after a teach, the next feeder is selected
+  after: null,                  // the feeder this page last taught (where «next» continues from when none is selected)
+  busy: false,                  // a predicted visit is pending
+  sent: {},                     // feeder -> { x, y }: the PREDICTED point this page last sent the gantry to for it (page memory; marks a teach that did not move)
+  shown: null,                  // the feeder that was selected when the guide was last drawn (a newly selected one is brought into view)
+  boxText: null,                // the configuration text last put in the box (a box the operator has edited is not overwritten)
+};
+// The taught pockets of FDH.view and the datum in force, as the pure model takes them.
+function fbkInputs() {
+  const taught = {};
+  const map = fdhFeederMap();
+  for (const k of Object.keys(map).sort((a, b) => Number(a) - Number(b))) {
+    const n = fdhKeyNo(k);
+    if (n === null || !fdhTaught(map[k])) continue;
+    const r = map[k];
+    taught[String(n)] = { x: r.x_mm, y: r.y_mm, datum_id: (r.datum_id === undefined || r.datum_id === null) ? '' : String(r.datum_id), datum_source: String(r.datum_source || ''), source: String(r.xy_source || '') };
+  }
+  // The datum in force; none when the status says no datum is set (the server keeps the old id then, and refuses every move).
+  const d = fdhDatum();
+  return { taught, current: (d.id !== '' && d.set) ? { id: d.id, source: d.source } : null, count: fdhMax() };
+}
+// The analysis of what the page holds now, kept while its inputs and the configuration are the same.
+function fbkCompute() {
+  const inp = fbkInputs();
+  const key = JSON.stringify([FBK.rev, inp]);
+  if (FBK.an && key === FBK.key) return FBK.an;
+  FBK.an = fbkAnalyse(FBK.config, inp.taught, { feederCount: inp.count, current: inp.current });
+  FBK.key = key;
+  return FBK.an;
+}
+// The point this page last sent the gantry to for feeder n ({ x, y }), or null.
+function fbkSentFor(n) { const t = FBK.sent[String(n)]; return (t && typeof t.x === 'number' && isFinite(t.x) && typeof t.y === 'number' && isFinite(t.y)) ? t : null; }
+// True when (x, y) is that point to within the status' rounding: a taught place equal to the prediction means nobody moved the camera after the visit.
+function fbkIsSent(n, x, y) {
+  const t = fbkSentFor(n);
+  return !!t && typeof x === 'number' && typeof y === 'number' && Math.abs(x - t.x) <= FDH_REACH_TOL_MM && Math.abs(y - t.y) <= FDH_REACH_TOL_MM;
+}
+const FBK_EQPRED_FA = `ثبت‌شده دقیقاً همان نقطهٔ پیش‌بینی‌شده است که گانتری به آن برده شد (تفاوت کمتر از ${fbkFa(FDH_REACH_TOL_MM, 2)} mm)؛ اگر پس از رسیدن جوگ نکرده‌اید، مرکز این جیب را کسی با چشم ندیده و این عددِ پیش‌بینی است که با برچسب «ثبت‌شده» آمده`;
+// The guide's two checks on a «ثبت جای فیدر» (called by fdhTeach before anything is sent). They read the gantry counter of the LAST STATUS the page holds
+// (up to a second old, and not read at all when the status has no counter: then neither check can be made here and the server, which reads the
+// counter itself, decides alone). Returns null, or { refuse, text }:
+//   * refuse true: the counter is within FBK_SPOT_TOL_MM of ANOTHER feeder's taught point in the frame in force: the same pocket under a second number
+//     (a second press with the gantry not moved, or the wrong feeder selected). Nothing is sent. What clears it: move the camera onto this feeder's pocket.
+//   * refuse false: the counter is still exactly on the PREDICTED point this page sent the gantry to for this feeder: teaching now would write the
+//     prediction with the label «taught by eye». The operator is asked (text) and may go on, having looked at the camera.
+function fbkTeachGuard(f) {
+  if (!FDH.view) return null;
+  const s = machineState;
+  const cx = s && typeof s.x === 'number' && isFinite(s.x) ? s.x : null;
+  const cy = s && typeof s.y === 'number' && isFinite(s.y) ? s.y : null;
+  if (cx === null || cy === null) return null;
+  const where = `X ${fbkFa(cx, 3)}، Y ${fbkFa(cy, 3)} mm`;
+  const inp = fbkInputs();
+  const held = fbkSpotHeldBy(inp.taught, inp.current, cx, cy, f, FBK_SPOT_TOL_MM);
+  if (held.length) {
+    const who = held.slice(0, 3).map(h => `فیدر ${fbkFa(h.feeder, 0)} (فاصله ${fbkFa(h.distance_mm, 3)} mm)`).join('، ');
+    return { refuse: true, text: `بررسی «دو فیدر در یک نقطه» جلوی ثبت را گرفت: شمارندهٔ گانتری در آخرین وضعیت ${where} است و ${who} همین‌جا (تا ${fbkFa(FBK_SPOT_TOL_MM, 0)} mm) ثبت شده؛ ثبت جای فیدر ${fbkFa(f, 0)} همین نقطه را به شمارهٔ دیگری هم می‌داد و خط ردیف را خراب می‌کرد. چیزی ثبت نشد. رفع: دوربین بالا را روی جیب فیدر ${fbkFa(f, 0)} ببرید (وضعیت هر ثانیه تازه می‌شود) و دوباره بزنید؛ اگر شمارهٔ فیدر را اشتباه گرفته‌اید، فیدر درست را انتخاب کنید.` };
+  }
+  if (fbkIsSent(f, cx, cy)) {
+    return { refuse: false, text: `گانتری هنوز روی نقطهٔ پیش‌بینی‌شدهٔ فیدر ${fbkFa(f, 0)} است (${where}؛ همان‌جا که «برو به جای پیش‌بینی‌شده» فرستادش) و از آن جابه‌جا نشده. ثبت یعنی خودِ عددِ پیش‌بینی با برچسب «ثبت‌شده با دوربین بالا (چشمی)» نوشته شود و در برازش ردیف مثل نقطهٔ تازه حساب شود، حتی اگر کسی جیب را ندیده باشد. اگر مرکز جیب را در تصویر دوربین دیده‌اید و همین‌جاست، ادامه دهید؛ وگرنه لغو کنید و با جوگ درستش کنید.` };
+  }
+  return null;
+}
+const fbkNumH = (v, nd) => `<span class="num">${esc(fbkFa(v, nd))}</span>`;
+const fbkChip = (text, kind) => `<span class="tag fbk-chip fbk-c-${kind}">${esc(text)}</span>`;
+function fbkProblemsFa(problems) { return problems.map(p => '• ' + p.text).join('\n'); }
+
+// --- Drawing ----------------------------------------------------------------------------------------------------------------------
+// One feeder's grid cell: the number and a symbol (the text twin of the colour), a tooltip and an aria-label that say the state in words.
+function fbkCellHtml(c, noz) {
+  const sel = FDH.sel === c.n;
+  const unreach = !!reachDeclared(noz, c.n);
+  const eq = c.taught && !c.stale && fbkIsSent(c.n, c.x, c.y);
+  const parts = [`فیدر ${fbkFa(c.n, 0)}: ${c.status_fa}`];
+  if (c.suspect) parts.push('با بقیهٔ ردیف نمی‌خواند ولی نمی‌شود گفت کدام غلط است');
+  if (eq) parts.push(FBK_EQPRED_FA);
+  if (c.predicted && c.status !== 'taught') parts.push(`جای پیش‌بینی‌شده X ${fbkFa(c.predicted.x, 3)}، Y ${fbkFa(c.predicted.y, 3)} mm`);
+  if (unreach) parts.push(`نازل ${fbkFa(noz, 0)} طبق اعلام صاحب دستگاه به آن نمی‌رسد`);
+  const tip = parts.join('؛ ');
+  const sym = FBK_SYM[c.status] + (c.suspect ? '؟' : '') + (eq ? '≈' : '') + (unreach ? '⛔' : '');
+  return `<button class="fbk-cell fbk-s-${c.status}${c.suspect ? ' fbk-suspect' : ''}${eq ? ' fbk-eqpred' : ''}${unreach ? ' fbk-unreach' : ''}${sel ? ' fbk-sel' : ''}" onclick="fdhSelect(${c.n})" title="${esc(tip)}" aria-label="${esc(tip)}" aria-pressed="${sel}">` +
+    `<span class="fbk-n">${esc(fbkFa(c.n, 0))}</span><span class="fbk-sym">${esc(sym)}</span></button>`;
+}
+function fbkLegendHtml(noz) {
+  const key = (cls, sym, text) => `<span class="fbk-key"><i class="fbk-cell fbk-s-${cls}"><span class="fbk-sym">${esc(sym)}</span></i>${esc(text)}</span>`;
+  return '<div class="fbk-legend" aria-label="راهنمای رنگ و نماد">' +
+    FBK_ORDER.map(s => key(s, FBK_SYM[s], FBK_STATUS_FA[s])).join('') +
+    `<span class="fbk-key"><i class="fbk-cell fbk-unreach"><span class="fbk-sym">⛔</span></i>${esc(`نازل کاری ${fbkFa(noz, 0)} طبق اعلام صاحب دستگاه به آن نمی‌رسد (فقط روی فیدرهایی که اعلام شده؛ ثبت جای فیدر با دوربین بالا را بی‌اثر نمی‌کند)`)}</span>` +
+    `<span class="fbk-key"><i class="fbk-cell fbk-s-taught"><span class="fbk-sym">✓؟</span></i>${esc('ثبت‌شده ولی با بقیهٔ ردیف نمی‌خواند و نمی‌شود گفت کدام غلط است')}</span>` +
+    `<span class="fbk-key"><i class="fbk-cell fbk-s-taught fbk-eqpred"><span class="fbk-sym">✓≈</span></i>${esc('ثبت‌شده دقیقاً روی نقطهٔ پیش‌بینی‌شده‌ای که گانتری به آن برده شد (جوگ نشده؛ جیب را دوباره با چشم ببینید)')}</span>` +
+    '</div>';
+}
+function fbkBankHtml(an, b, noz) {
+  const cells = [];
+  for (let n = b.first; n < b.first + b.count; n++) cells.push(fbkCellHtml(an.feeders[String(n)], noz));
+  const cols = Math.min(b.count, FBK_GRID_COLS);   // a row of forty is two lines of twenty: one line of forty needs a scroll on every common window
+  const head = `<span class="sub-title">${esc(b.name)} · فیدر ${esc(fbkFa(b.first, 0))} تا ${esc(fbkFa(b.first + b.count - 1, 0))} · امتداد ${esc(fbkAxisFa(b.axis))} · ${esc(b.state_fa)}</span>`;
+  const lines = [];
+  if (b.can_predict) {
+    lines.push(esc(b.summary_fa));
+    const f = b.fit;
+    const sd = f.neighbour_steps && f.neighbour_steps.sd_mm !== null ? `؛ پراکندگی فاصلهٔ فیدرهای مجاور ${fbkFa(f.neighbour_steps.sd_mm, 3)} mm (از ${fbkFa(f.neighbour_steps.count, 0)} جفت مجاور)` : '؛ جفت مجاور کافی برای پراکندگی فاصله نیست';
+    const dirText = f.along === 0 ? `با بالا رفتن شمارهٔ فیدر ${fbkAxisFa(b.axis)} تقریباً ثابت می‌ماند` : `با بالا رفتن شمارهٔ فیدر ${fbkAxisFa(b.axis)} ${f.along > 0 ? 'زیاد' : 'کم'} می‌شود`;
+    lines.push(esc(`جهت: ${dirText}${b.direction === null ? ' (پیکربندی جهتی اعلام نکرده)' : ` (پیکربندی: ${b.direction > 0 ? 'زیاد' : 'کم'})`}${sd}.`));
+    lines.push(esc(`نقطه‌های به‌کاررفته در خط: فیدر ${fbkRangesFa(b.used)}.`));
+  } else lines.push(esc(b.reason));
+  if (b.outliers.length) lines.push(`<b class="fbk-bad">${esc(`پرت: فیدر ${fbkRangesFa(b.outliers)} (${b.trimmed.map(t => `${fbkFa(t.feeder, 0)}: ${fbkFa(t.deviation_mm, 2)} mm از خط، حد ${fbkFa(t.limit_mm, 2)} mm`).join('؛ ')})`)}</b>`);
+  if (b.suspects.length) lines.push(`<b class="fbk-warn">${esc(`مشکوک (نقطه‌ها نمی‌خوانند، کدام غلط است معلوم نیست): فیدر ${fbkRangesFa(b.suspects)}`)}</b>`);
+  if (b.stale.length) lines.push(`<span class="fbk-warn">${esc(`کهنه (مرجع گانتریِ دیگر): فیدر ${fbkRangesFa(b.stale)}`)}</span>`);
+  lines.push(esc(`ثبت‌شده ${fbkFa(b.taught.length, 0)} از ${fbkFa(b.count, 0)}` + (b.missing.length ? `؛ ثبت‌نشده: فیدر ${fbkRangesFa(b.missing)}` : '؛ همه ثبت شده')));
+  if (b.threshold) lines.push(`<span class="note">${esc(b.threshold.rule_fa)}</span>`);
+  const warns = b.warnings.filter(w => w.code !== 'stale_points' && w.code !== 'trimmed' && w.code !== 'suspects').map(w => `<div class="note fbk-warn">⚠ ${esc(w.text)}</div>`).join('');
+  return `<div class="fbk-panel fbk-bank">${head}<div class="fbk-scroll"><div class="fbk-grid" style="--fbk-cols:${cols}">${cells.join('')}</div></div>` +
+    `<div class="fbk-lines">${lines.map(l => `<div>${l}</div>`).join('')}</div>${warns}</div>`;
+}
+function fbkCrossHtml(an) {
+  if (!an.cross.length) return '';
+  const rows = an.cross.map(x => {
+    const names = `ردیف «${x.a}» و «${x.b}» (فیدر ${x.map === 'same' ? 'i در برابر فیدر i' : 'i در برابر آخر منهای i'})`;
+    if (x.state !== 'ok') return `<div>${esc(names + ': ' + x.reason)}</div>`;
+    const first = x.pairs[0], last = x.pairs[x.pairs.length - 1];
+    return `<div>${esc(`${names}: فاصلهٔ فیدر ${fbkFa(first.a, 0)} تا فیدر ${fbkFa(first.b, 0)} برابر ΔX ${fbkFa(first.gap.x, 3)}، ΔY ${fbkFa(first.gap.y, 3)} mm، و فیدر ${fbkFa(last.a, 0)} تا ${fbkFa(last.b, 0)} برابر ΔX ${fbkFa(last.gap.x, 3)}، ΔY ${fbkFa(last.gap.y, 3)} mm؛ ` +
+      `تغییر این فاصله از یک سر تا سر دیگر ${fbkFa(x.gap_variation_mm, 2)} mm (صفر یعنی دو ردیف موازی و هم‌گام)؛ جابه‌جایی میانگین در امتداد ردیف ${fbkFa(x.shift_mm, 2)} mm؛ اختلاف گام ${fbkFa(x.pitch_difference_mm, 3)} mm.`)}</div>` +
+      x.warnings.map(w => `<div class="note fbk-warn">⚠ ${esc(w.text)}</div>`).join('');
+  }).join('');
+  return `<div class="fbk-panel"><span class="sub-title">هم‌خوانی ردیف‌های روبه‌روی هم</span>${rows}<div class="note">${esc('این عدد از دو خط برازش‌شده حساب می‌شود، نه از اندازه‌گیری، و فقط می‌گوید دو ردیف با هم می‌خوانند یا نه؛ درست بودن هیچ‌کدام را ثابت نمی‌کند.')}</div></div>`;
+}
+// The selected feeder: the taught point and the predicted one side by side, the two buttons, the warning.
+function fbkSelectedHtml(an, n) {
+  if (n === null || n === undefined) return `<div class="note">${esc('یک فیدر را از جدول زیر (یا از فهرست پایین‌تر) انتخاب کنید تا جای ثبت‌شده و جای پیش‌بینی‌شدهٔ آن کنار هم دیده شود.')}</div>`;
+  const c = an.feeders[String(n)];
+  if (!c) return '';
+  const bank = an.banks.find(b => b.id === c.bank) || null;
+  const taught = c.taught
+    ? `<b>X ${fbkNumH(c.x, 3)} · Y ${fbkNumH(c.y, 3)} mm</b><span class="note">${esc(`ثبت‌شده با دوربین بالا (چشمی) · مرجع ${c.datum_id === '' ? 'نامعلوم' : c.datum_id} (${fdhDatumFa(c.datum_source)})`)}${c.stale ? ' · ' + esc('با مرجع گانتریِ دیگر ثبت شده؛ در برازش نیامده') : ''}</span>` +
+      (!c.stale && fbkIsSent(c.n, c.x, c.y) ? `<span class="note fbk-warn">⚠ ${esc(FBK_EQPRED_FA)}.</span>` : '')
+    : `<b class="fbk-pending">ثبت نشده</b><span class="note">${esc('جیب را با دوربین بالا ببینید و «ثبت جای فیدر» را بزنید.')}</span>`;
+  let predicted;
+  if (c.predicted) {
+    const u = c.predicted.uncertainty_mm;
+    predicted = `<b>X ${fbkNumH(c.predicted.x, 3)} · Y ${fbkNumH(c.predicted.y, 3)} mm</b><span class="note">${esc('پیش‌بینی از برازش خط؛ اندازه‌گیری نیست.')} ` +
+      esc(u === null ? 'با دو نقطه نااطمینانی برآورد نمی‌شود.' : `نااطمینانی برازش ≈ ±${fbkFa(u, 2)} mm (ریشهٔ میانگین مربعِ فاصلهٔ دوبعدی از خط، ${FBK_SCATTER_ONLY_FA}).`) +
+      (c.predicted.extrapolated ? ' ' + esc('بیرون از بازهٔ نقطه‌های ثبت‌شده است (برون‌یابی)، پس اعتمادش کمتر است.') : '') + '</span>';
+  } else predicted = `<b class="fbk-pending">پیش‌بینی ندارد</b><span class="note">${esc(bank ? bank.reason : 'این فیدر در هیچ ردیفی از پیکربندی نیست.')}</span>`;
+  let diff = '';
+  if (c.taught && c.predicted && c.residual) {
+    diff = `<div class="fbk-fact"><span class="fl">تفاوت ثبت‌شده با خط</span><b>ΔX ${fbkNumH(c.residual.dx, 3)} · ΔY ${fbkNumH(c.residual.dy, 3)} mm (${fbkNumH(c.residual.r_mm, 3)} mm)</b>` +
+      `<span class="note">${esc(c.residual.outlier ? 'این نقطه از خط بیرون ماند و در برازش نیست.' : 'این نقطه در برازش است.')} ${esc(`در امتداد ردیف ${fbkFa(c.residual.along_mm, 3)}، در عرض ردیف ${fbkFa(c.residual.across_mm, 3)} mm.`)}</span></div>`;
+  }
+  const noz = FDH.nozzle;
+  const unreach = reachDeclared(noz, n);
+  let button;
+  if (!c.predicted) button = `<span class="note">${esc('«برو به جای پیش‌بینی‌شده» نیست، چون برای این فیدر پیش‌بینی نداریم.')}</span>`;
+  else if (!an.current_known) button = `<span class="note">${esc('«برو به جای پیش‌بینی‌شده» نیست، چون مرجع فعلی گانتری معلوم نیست (Reset نشده)؛ پیش‌بینی در قاب مرجعی است که معلوم نیست الان برقرار باشد.')}</span>`;
+  else button = `<button data-motion class="btn" onclick="fbkVisitPredicted(${c.n})">برو به جای پیش‌بینی‌شده (فقط گانتری)</button>`;
+  const title = `<span class="sub-title">فیدر F<span class="num">${c.n}</span> · ${esc(bank ? 'ردیف «' + bank.id + '»' : 'بدون ردیف')} · ${esc(c.status_fa)}${c.suspect ? ' · ' + esc('مشکوک') : ''}</span>`;
+  return `<div class="fbk-panel">${title}` +
+    (unreach ? `<div class="note fbk-warn">⛔ ${esc(`نازل کاری ${fbkFa(noz, 0)} طبق اعلام ${unreach.by} (${unreach.on}) از نظر فیزیکی به این فیدر نمی‌رسد. دوربین بالا می‌رسد و جای جیب را می‌شود ثبت کرد؛ برداشتن با این نازل از این فیدر رد می‌شود.`)}</div>` : '') +
+    `<div class="fbk-facts"><div class="fbk-fact"><span class="fl">ثبت‌شده (دست شما)</span>${taught}</div><div class="fbk-fact"><span class="fl">پیش‌بینی (برازش خط)</span>${predicted}</div>${diff}</div>` +
+    `<div class="toolbar">${button}<button class="btn btn-primary" onclick="fdhTeach()">ثبت جای فیدر ${esc(fbkFa(c.n, 0))} (همین‌جا که گانتری ایستاده)</button></div>` +
+    `<div class="note">${esc('«برو به جای پیش‌بینی‌شده» فقط گانتری را (دوربین بالا) روی نقطهٔ پیش‌بینی‌شده می‌برد و چیزی ثبت نمی‌کند؛ نازل‌ها و هد حرکت نمی‌کنند. بعد از رسیدن، مرکز جیب را در تصویر دوربین ببینید، با جوگ زبانهٔ «حرکت» درستش کنید و خودتان «ثبت جای فیدر» را بزنید: فقط آن دکمه چیزی می‌نویسد، و آن هم شمارندهٔ فعلی گانتری را، نه عدد پیش‌بینی را.')}</div>` +
+    `<div class="warn-note">${esc('⚠ جای پیش‌بینی‌شده اندازه‌گیری نیست، فقط خطی است که از نقطه‌های ثبت‌شدهٔ شما می‌گذرد؛ جیب واقعی هر جا باشد دوربین نشان می‌دهد. «برو به جای پیش‌بینی‌شده» گانتری را با همان بررسی‌های هر حرکت دیگر گانتری (ARM، توقف، حدهای نرم، حالت گانتری) حرکت می‌دهد و رسیدنش را فقط شمارندهٔ کنترلر نشان می‌دهد. ' + FDH_RESIDUALS_FA)}</div></div>`;
+}
+function fbkNextHtml(an) {
+  const nx = fbkNext(an, FDH.sel !== null ? FDH.sel : FBK.after);
+  const go = nx.feeder === null ? '' : `<button class="btn btn-primary" onclick="fbkGoNext()">فیدر بعدی: F${esc(String(nx.feeder))}</button>`;
+  return `<div class="fbk-panel"><span class="sub-title">فیدر بعدی برای ثبت</span><div>${esc(nx.text)}</div>` +
+    `<div class="toolbar">${go}<button class="btn${FBK.guided ? ' btn-warn' : ''}" aria-pressed="${FBK.guided}" onclick="fbkGuidedToggle()">${FBK.guided ? 'پایان ثبت راهنمایی‌شده' : 'شروع ثبت راهنمایی‌شده'}</button></div>` +
+    `<div class="note">${esc(FBK.guided ? 'ثبت راهنمایی‌شده روشن است: پس از هر «ثبت جای فیدر» که سرور بپذیرد، فیدر بعدی خودکار انتخاب می‌شود (اول دو سر هر ردیف، بعد بقیه). چیزی خودکار ثبت یا حرکت داده نمی‌شود. گانتری را خودتان روی جیب فیدر بعدی ببرید؛ اگر از ثبت قبلی جابه‌جا نشده باشد (دو فیدر در یک نقطه)، ثبت بعدی رد می‌شود.' : 'ثبت راهنمایی‌شده خاموش است: انتخاب فیدر دست شماست. با روشن کردنش، پس از هر ثبت فیدر بعدی خودکار انتخاب می‌شود.')}</div></div>`;
+}
+function fbkHtml(an) {
+  if (!an.ok) return `<div class="fbk-bad">${esc('پیکربندی ردیف‌ها درست نیست، پس راهنما کار نمی‌کند:')}</div><div class="note fbk-out">${esc(fbkProblemsFa(an.problems))}</div>`;
+  const noz = FDH.nozzle;
+  const s = an.summary;
+  const unreach = Object.values(an.feeders).filter(c => reachDeclared(noz, c.n)).length;
+  const custom = JSON.stringify(an.config) !== FBK.ownerJson;
+  const layout = `${an.config.title || an.config.id || 'پیکربندی بی‌نام'}${custom ? ' — پیکربندی دیگری که شما اعمال کرده‌اید (فقط در حافظهٔ همین صفحه است)' : ' — چیدمان صاحب دستگاه'}`;
+  const chips = [fbkChip(`ثبت‌شده ${fbkFa(s.taught, 0)}`, 'taught'), fbkChip(`فقط پیش‌بینی ${fbkFa(s.predicted, 0)}`, 'predicted'), fbkChip(`ثبت نشده و بی‌پیش‌بینی ${fbkFa(s.missing, 0)}`, 'missing')];
+  if (s.stale) chips.push(fbkChip(`کهنه ${fbkFa(s.stale, 0)}`, 'stale'));
+  if (s.outlier) chips.push(fbkChip(`پرت ${fbkFa(s.outlier, 0)}`, 'outlier'));
+  if (s.suspect) chips.push(fbkChip(`مشکوک ${fbkFa(s.suspect, 0)}`, 'stale'));
+  chips.push(fbkChip(`⛔ نمی‌رسد به نازل ${fbkFa(noz, 0)}: ${fbkFa(unreach, 0)}`, 'unreach'));
+  const notes = an.notes.map(x => `<div class="note fbk-warn">⚠ ${esc(x.text)}</div>`).join('');
+  const un = an.unassigned.length ? `<div class="note fbk-warn">⚠ ${esc(`فیدر ${fbkRangesFa(an.unassigned)} در هیچ ردیفی از پیکربندی نیست، پس پیش‌بینی ندارد.`)}</div>` : '';
+  return `<div class="note">${esc('چیدمان در کار: ' + layout)}</div>` +
+    `<div class="fbk-chips">${chips.join(' ')}</div>${notes}${un}` +
+    fbkNextHtml(an) + fbkSelectedHtml(an, FDH.sel) + fbkLegendHtml(noz) +
+    `<div class="note">${esc('این جدول شماره‌ها را در امتداد ردیف نشان می‌دهد، نه عکس دستگاه. روی هر فیدر بزنید تا انتخاب شود.')}</div>` +
+    an.banks.map(b => fbkBankHtml(an, b, noz)).join('') + fbkCrossHtml(an);
+}
+// Draws the guide (through fdhPut: drawn again only when its text changed). Called by fdhRender, fdhSelect, a datum change and the nozzle pick.
+function fbkRender() {
+  if (!document.getElementById('fbkGuide')) return;
+  if (!FDH.view) { fdhPut('fbkGuide', `<div class="note">${esc('هنوز از سرور خوانده نشده است؛ جای فیدرها که خوانده شود این راهنما آن را نشان می‌دهد.')}</div>`); return; }
+  const host = document.getElementById('fbkGuide');
+  const keep = fbkScrollGet(host);
+  const drawn = fdhPut('fbkGuide', fbkHtml(fbkCompute()));
+  if (drawn) {
+    fbkScrollPut(host, keep);
+    if (FBK.shown !== FDH.sel) { FBK.shown = FDH.sel; fbkScrollSel(); }
+  }
+  fbkSyncConfigBox(false);
+}
+// The grid is one box per row with its own horizontal scroll (only on a window narrower than twenty cells): a redraw makes new boxes, which start
+// at the end the page's direction starts at, so the scroll the operator had is put back, and a feeder newly selected is brought into view.
+function fbkScrollGet(host) {
+  try { return Array.from(host.querySelectorAll('.fbk-scroll')).map(e => e.scrollLeft); } catch (e) { return []; }
+}
+function fbkScrollPut(host, pos) {
+  try { Array.from(host.querySelectorAll('.fbk-scroll')).forEach((e, i) => { if (typeof pos[i] === 'number') e.scrollLeft = pos[i]; }); } catch (e) {}
+}
+function fbkScrollSel() {
+  try {
+    const host = document.getElementById('fbkGuide');
+    const el = host ? host.querySelector('.fbk-sel') : null;
+    if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  } catch (e) {}
+}
+
+// --- The configuration: data the operator may change, held in page memory ---------------------------------------------------------
+function fbkConfigSay(text, kind) {
+  const el = document.getElementById('fbkConfigOut');
+  if (!el) return;
+  el.textContent = String(text);
+  el.className = 'note fbk-out' + (kind ? ' fbk-' + kind : '');
+}
+// The box shows the configuration in force. A box the operator has edited and not applied is not overwritten, except by force.
+function fbkSyncConfigBox(force) {
+  const el = document.getElementById('fbkConfigText');
+  if (!el) return;
+  const text = JSON.stringify(FBK.config, null, 2);
+  if (force || String(el.value) === '' || String(el.value) === FBK.boxText) { el.value = text; FBK.boxText = text; }
+}
+// Applies the text of the box: parsed and validated (fbkValidateConfig) first; a text that is not JSON, or a configuration with any problem, is
+// refused with its problems in Persian and the configuration in force stays as it was.
+function fbkConfigApply() {
+  const el = document.getElementById('fbkConfigText');
+  let cfg;
+  try { cfg = JSON.parse(String(el ? el.value : '')); } catch (e) {
+    const pos = /position (\d+)/.exec(String(e && e.message ? e.message : e));
+    fbkConfigSay('متن پیکربندی JSON درست نیست و اعمال نشد؛ پیکربندی در کار همان است که بود.' + (pos ? ` خطا نزدیک نویسهٔ شمارهٔ ${fbkFa(Number(pos[1]), 0)} از متن است (از صفر شمرده).` : '') + ' عددها را با رقم انگلیسی بنویسید و کلیدها و متن‌ها را در "" بگذارید.', 'bad');
+    return false;
+  }
+  const v = fbkValidateConfig(cfg, fdhMax());
+  if (!v.ok) {
+    fbkConfigSay(`پیکربندی ${fbkFa(v.problems.length, 0)} ایراد دارد و اعمال نشد؛ پیکربندی در کار همان است که بود:\n` + fbkProblemsFa(v.problems), 'bad');
+    return false;
+  }
+  FBK.config = v.config;
+  FBK.rev++;
+  FBK.after = null;
+  fbkSyncConfigBox(true);
+  fbkRender();
+  fbkConfigSay(`پیکربندی اعمال شد: ${fbkFa(v.config.banks.length, 0)} ردیف. فقط در حافظهٔ همین صفحه می‌ماند (فایلی نوشته نشد) و با باز کردن دوبارهٔ صفحه چیدمان صاحب دستگاه برمی‌گردد.`, 'ok');
+  return true;
+}
+function fbkConfigReset() {
+  FBK.config = FBK_DEFAULT_CONFIG;
+  FBK.rev++;
+  FBK.after = null;
+  fbkSyncConfigBox(true);
+  fbkRender();
+  fbkConfigSay('چیدمان صاحب دستگاه (دو ردیف چهل‌تایی) برگشت.', 'ok');
+  return true;
+}
+
+// --- Guided teach: the next feeder ------------------------------------------------------------------------------------------------
+function fbkGoNext() {
+  if (!FDH.view) { fdhSay('هنوز از سرور خوانده نشده است.', 'warn'); return false; }
+  const nx = fbkNext(fbkCompute(), FDH.sel !== null ? FDH.sel : FBK.after);
+  if (nx.feeder === null) { fdhSay(nx.text, nx.code === 'done' ? 'ok' : 'warn'); return false; }
+  fdhSelect(nx.feeder);
+  fdhSay(nx.text, '');
+  return true;
+}
+function fbkGuidedToggle() {
+  FBK.guided = !FBK.guided;
+  if (FBK.guided && FDH.view) fbkGoNext();
+  fbkRender();
+  return FBK.guided;
+}
+// After a «ثبت جای فیدر» that the server accepted (fdhTeach): the place this page goes on from, and in guided mode the next feeder.
+// Two things are said beyond that. (1) A pocket the server just stored at exactly the predicted point this page sent the gantry to (the camera was not moved
+// after the visit): the result line says so, and the grid marks the cell (≈). (2) Guided mode does not select the next feeder while the card's feeder-settings
+// form holds typed values that were not saved (selecting another feeder drops them, fdhSelect): it says so and leaves the selection where it is.
+function fbkAfterTeach(f) {
+  FBK.after = f;
+  const rec = fdhRec(f);
+  const eq = !!rec && fdhTaught(rec) && fbkIsSent(f, rec.x_mm, rec.y_mm);
+  const head = (FDH.out ? FDH.out + '\n' : '') + (eq ? '⚠ ' + FBK_EQPRED_FA + '.\n' : '');
+  if (!FBK.guided) { if (eq) fdhSay(head.replace(/\n$/, ''), 'warn'); return; }
+  if (fdhHasFeederDraft()) {
+    fdhSay(head + 'ثبت راهنمایی‌شده فیدر بعدی را انتخاب نکرد، چون در فرم تنظیم‌های فیدر مقداری نوشته‌اید که هنوز ذخیره نشده و انتخاب فیدر دیگر آن را دور می‌انداخت. ذخیره‌اش کنید، یا «فیدر بعدی» را بزنید (آن مقدارهای ذخیره‌نشده کنار گذاشته می‌شود).', 'warn');
+    return;
+  }
+  const nx = fbkNext(fbkCompute(), f);
+  if (nx.feeder === null) { fdhSay(head + nx.text, nx.code === 'done' ? 'ok' : 'warn'); return; }
+  fdhSelect(nx.feeder);
+  fdhSay(head + 'فیدر بعدی: ' + nx.text, eq ? 'warn' : 'ok');
+}
+
+// --- The predicted visit -----------------------------------------------------------------------------------------------------------
+// ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; no
+// external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the
+// PowerShell host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of
+// 106r on a Z lift is unproven. This is a gantry move like any other and rests on all of them. The point is PREDICTED, never measured.
+async function fbkVisitPredicted(n) { return pageMotion('fbkVisitPredicted', () => fbkVisitPredictedRun(n)); }
+async function fbkVisitPredictedRun(n) {
+  const say = fdhSay;
+  n = Number(n);
+  const none = ' هیچ فرمانی فرستاده نشد.';
+  if (!Number.isInteger(n) || n < 1 || n > fdhMax()) { say('شمارهٔ فیدر درست نیست.' + none, 'warn'); return false; }
+  if (autoRunning || stepBusy || handStep) {
+    const t = 'تست مسیر (دکمهٔ «شروع تست مسیر») در حال اجراست و دوربین را خودش جابه‌جا می‌کند؛ «برو به جای پیش‌بینی‌شده» شروع نشد. اول آن را متوقف کنید.' + none;
+    say(t, 'bad');
+    showToast(t);
+    return false;
+  }
+  if (FDH.visiting || TIPGO.busy || FBK.busy) { say(FBK_PENDING_FA, 'warn'); return false; }
+  if (FDH.busy || FDH.loading) { say(FDH_WAIT_FA, 'warn'); return false; }
+  const an = fbkCompute();
+  const c = an.ok ? an.feeders[String(n)] : null;
+  const pr = c ? c.predicted : null;
+  if (!pr) {
+    const bank = an.ok ? an.banks.find(b => c && b.id === c.bank) : null;
+    say(`برای فیدر ${fbkFa(n, 0)} پیش‌بینی نداریم${bank ? ': ' + bank.reason : ''}.` + none, 'warn');
+    return false;
+  }
+  if (!an.current_known) {
+    const t = `مرجع فعلی گانتری معلوم نیست (Reset نشده یا وضعیت خوانده نشده)، پس معلوم نیست پیش‌بینی در همان قابی است که گانتری الان در آن می‌ایستد.${none} اول «⟲ ریست» را بزنید.`;
+    say(t, 'bad');
+    showToast(t);
+    return false;
+  }
+  if (!(isFinite(pr.x) && isFinite(pr.y))) { say('جای پیش‌بینی‌شده عدد نیست.' + none, 'bad'); return false; }
+  // The soft limits, when the page has them: a point outside them is not sent (the server refuses it too, and never clamps).
+  const lim = reachLimits();
+  if (lim && (pr.x < lim.x_min || pr.x > lim.x_max || pr.y < lim.y_min || pr.y > lim.y_max)) {
+    const t = `جای پیش‌بینی‌شدهٔ فیدر ${fbkFa(n, 0)} (X ${fbkFa(pr.x, 3)}، Y ${fbkFa(pr.y, 3)} mm) بیرون از حدهای نرم گانتری است (X ${fbkFa(lim.x_min, 1)} تا ${fbkFa(lim.x_max, 1)}، Y ${fbkFa(lim.y_min, 1)} تا ${fbkFa(lim.y_max, 1)}). یا پیش‌بینی (برون‌یابی از نقطه‌های ثبت‌شده) یا نقطه‌ها غلط است؛ نقطه‌ای را که در همین ردیف ثبت کرده‌اید بررسی کنید.${none}`;
+    say(t, 'bad');
+    showToast(t);
+    return false;
+  }
+  const u = pr.uncertainty_mm;
+  // What the row itself says against its line (suspects, trimmed points, an axis or direction that disagrees, two points only, stale points, the facing
+  // rows disagreeing): a point predicted from a row that disagrees with itself is not asked about like a clean one.
+  const bankOf = an.banks.find(b => b.id === c.bank);
+  const warns = bankOf ? bankOf.warnings.map(w => w.text).concat(an.cross.filter(x => x.a === bankOf.id || x.b === bankOf.id).flatMap(x => x.warnings.map(w => w.text))) : [];
+  const ask = `فیدر ${fbkFa(n, 0)}: گانتری (دوربین بالا) به جای «پیش‌بینی‌شده» برده شود؟\n\n` +
+    `این نقطه فقط پیش‌بینی است، نه اندازه‌گیری و نه نقطهٔ ثبت‌شده: خطی است که از نقطه‌های ثبت‌شدهٔ ردیف می‌گذرد. گانتری به X ${fbkFa(pr.x, 3)}، Y ${fbkFa(pr.y, 3)} mm می‌رود` +
+    (u === null ? ' (با دو نقطه نااطمینانی‌اش را نمی‌شود برآورد کرد)' : ` (نااطمینانی برازش ≈ ±${fbkFa(u, 2)} mm؛ ریشهٔ میانگین مربعِ فاصلهٔ دوبعدی از خط، ${FBK_SCATTER_ONLY_FA})`) +
+    (pr.extrapolated ? '؛ این نقطه بیرون از بازهٔ نقطه‌های ثبت‌شده است (برون‌یابی)' : '') +
+    (c.taught ? `؛ جای ثبت‌شدهٔ خود این فیدر X ${fbkFa(c.x, 3)}، Y ${fbkFa(c.y, 3)} mm است` + (c.outlier ? ' و پرت شناخته شده' : '') : '') + '.\n\n' +
+    (warns.length ? `هشدارهای همین ردیف (پیش‌بینی از ردیفی است که این‌ها را دارد):\n${warns.map(w => '• ' + w).join('\n')}\n\n` : '') +
+    'فقط گانتری حرکت می‌کند؛ نازل‌ها و هد حرکت نمی‌کنند و هیچ‌چیز ثبت نمی‌شود. بعد از رسیدن مرکز جیب را در تصویر دوربین ببینید و خودتان «ثبت جای فیدر» را بزنید.\n\n' +
+    '⚠ ' + FDH_RESIDUALS_FA;
+  const stops0 = stopCount;
+  if (!confirm(ask)) { say('«برو به جای پیش‌بینی‌شده» فرستاده نشد.', 'warn'); return false; }
+  if (stoppedSince(stops0)) { say('STOP یا Disarm زده شد؛' + none, 'warn'); return false; }
+  const tx = pr.x.toFixed(3), ty = pr.y.toFixed(3);
+  const pt = `نقطهٔ پیش‌بینی‌شده X ${fbkFa(pr.x, 3)}، Y ${fbkFa(pr.y, 3)} mm`;
+  FDH.visiting = true;
+  FBK.busy = true;
+  const sentBefore = FBK.sent[String(n)];
+  FBK.sent[String(n)] = { x: Number(tx), y: Number(ty) };   // the predicted point this feeder was sent to: a teach with the counter still on it is asked about (fbkTeachGuard)
+  try {
+    let a = null;
+    let unsure = '';
+    try {
+      a = await serverFetch(`/api/moveto?x=${tx}&y=${ty}`, { method: 'POST' }, jsonOr(() => null));
+    } catch (e) {
+      unsure = 'جواب سرور به فرمان حرکت نیامد (توقف، قطع شبکه یا زمان)، پس معلوم نیست فرمان فرستاده شده یا نه. ';
+    }
+    if (a && typeof a === 'object' && typeof a.error === 'string') {
+      const fa = translateRefusal(a.error, a.code);
+      say(fa + '\nگانتری حرکت نکرد.', 'bad');
+      showToast(fa);
+      logAction('⚠️ خطا: ' + a.error);
+      if (typeof a.armed === 'boolean') { try { updateUI(a); } catch (e) {} }   // a refusal answers the machine state
+      if (sentBefore === undefined) delete FBK.sent[String(n)]; else FBK.sent[String(n)] = sentBefore;   // the server refused: the gantry did not go there, so nothing is «sent» (a lost answer keeps it: the gantry may have moved)
+      return false;
+    }
+    if (!unsure && !(a && typeof a === 'object' && typeof a.armed === 'boolean')) unsure = 'جواب سرور به فرمان حرکت خوانده نشد، پس معلوم نیست فرمان فرستاده شده یا نه. ';
+    if (!unsure) { try { updateUI(a); } catch (e) {} }
+    logAction(`فیدرها و ارتفاع‌ها: فرمان رفتن گانتری به ${pt} برای فیدر ${fbkFa(n, 0)} (پیش‌بینی، نه اندازه‌گیری) ${unsure ? 'فرستاده شد یا نشد؛ جواب نیامد' : 'فرستاده شد'}.`);
+    // Said at once, so that the line a person reads while the gantry is on its way is not the sentence of an earlier move.
+    say(unsure ? `${unsure}ممکن است گانتری در حال حرکت باشد: به آن نگاه کنید، و اگر نباید حرکت کند STOP یا E-Stop را بزنید. ▼ تا پایان انتظار فرستاده نمی‌شود.`
+      : `فرمان رفتن گانتری به ${pt} (پیش‌بینی، نه اندازه‌گیری) فرستاده شد. گانتری در راه است؛ منتظر وضعیتی هستم که بگوید ایستاده و شمارنده روی نقطه است.`, unsure ? 'warn' : '');
+    let last = null;
+    const st = await waitUntilStopped(FDH_VISIT_MS, 150, { since: stops0, settled: s => { last = s; return s.moving === false && fdhOnPoint(s, pr.x, pr.y); } });
+    if (!st) {
+      const cause = stoppedSince(stops0) ? 'STOP یا Disarm زده شد'
+        : (machineState && machineState.armed === false ? 'دستگاه دیگر Arm نیست' : `زمان ${fdhT(FDH_VISIT_MS / 1000, 'ثانیه')} تمام شد`);
+      let seen;
+      // `last` is set only by a status that was idle-or-moving and still armed. A status that said «not armed» ended the wait without being one of those,
+      // so «no status was read» would be false for it: the page's own state (updated by that very status) is what says it.
+      if (!last) seen = (!stoppedSince(stops0) && machineState && machineState.armed === false) ? 'آخرین وضعیتی که خوانده شد می‌گفت دستگاه Arm نیست.' : 'هیچ وضعیتی خوانده نشد.';
+      else {
+        const ctr = `شمارنده X ${fdhT(last.x)}، Y ${fdhT(last.y)} mm`;
+        if (last.moving === true) seen = `آخرین وضعیتی که خوانده شد، گانتری را در حرکت نشان می‌داد (${ctr}؛ ${pt}).`;
+        else if (last.moving === false) seen = `آخرین وضعیتی که خوانده شد، گانتری را ایستاده اما دور از نقطه نشان می‌داد: ${ctr}؛ ${pt}. ممکن است حرکت هرگز شروع نشده یا جای دیگری تمام شده باشد.`;
+        else seen = `آخرین وضعیتی که خوانده شد، حرکت گانتری را نمی‌گفت (${ctr}؛ ${pt}).`;
+      }
+      say(`${unsure}ایستادن گانتری روی نقطهٔ فرمان‌داده‌شده دیده نشد (${cause}). ${seen} جای گانتری را از وضعیت و تصویر دوربین ببینید؛ اگر نباید حرکت کند STOP یا E-Stop را بزنید.`, 'warn');
+      return false;
+    }
+    say(`${unsure}وضعیت می‌گوید گانتری ایستاده و شمارندهٔ کنترلر روی نقطهٔ فرمان‌داده‌شده است: شمارنده X ${fdhT(st.x)}، Y ${fdhT(st.y)} mm؛ ${pt} (تفاوت کمتر از ${fdhT(FDH_REACH_TOL_MM, 'mm')}). ` +
+      'این نقطه پیش‌بینی بود، نه اندازه‌گیری، و این فقط خواندن شمارنده است؛ مرکز جیب را در تصویر دوربین بالا ببینید. چیزی ثبت نشد: «ثبت جای فیدر» را خودتان بزنید.', unsure ? 'warn' : 'ok');
+    return true;
+  } finally {
+    FBK.busy = false;
+    FDH.visiting = false;
+  }
+}
+// === FBK END ===
 
 // === TPV BEGIN ===
 // The tip preview (production-cycle plan step 16; GET /api/nozzle/tip-preview). The page only asks and shows the answer: the server
@@ -8466,7 +9624,7 @@ tpvFillNozzle();
 // lift is unproven.
 const TIPGO = { busy: false };
 const TIPGO_SEE_FA = 'این فقط خواندن شمارنده است و جای نوک از فایل کالیبراسیون پیش‌بینی شده، نه اندازه‌گیری؛ با چشم ببینید که نوک روی هدف است، و اگر نبود آفست آن نازل و top_link را در کالیبراسیون بررسی کنید.';
-const TIPGO_PENDING_FA = 'یک حرکتِ «برو ببین» یا «بردن نوک نازل» هنوز تمام نشده است (فرمانش فرستاده شده و گانتری ممکن است در حرکت باشد)؛ صبر کنید. هیچ فرمانی فرستاده نشد.';
+const TIPGO_PENDING_FA = 'یک حرکتِ «برو ببین»، «بردن نوک نازل» یا «برو به جای پیش‌بینی‌شده» هنوز تمام نشده است (فرمانش فرستاده شده و گانتری ممکن است در حرکت باشد)؛ صبر کنید. هیچ فرمانی فرستاده نشد.';
 const TIPGO_PATH_RUNNING_FA = 'تست مسیر (دکمهٔ «شروع تست مسیر») در حال اجراست و دوربین را خودش جابه‌جا می‌کند؛ بردن نوک نازل شروع نشد. اول آن را متوقف کنید. هیچ فرمانی فرستاده نشد.';
 
 // p: { nozzle, query (URLSearchParams for the preview and the move alike), go (the move's path), what (Persian: the target), say(text, kind), log }
@@ -9550,7 +10708,7 @@ const AOI = {
 const AOI_NAME_FA = { ref: '① عکس مرجع از برد خالی', post: '② بازرسی بعد از چیدن' };
 const AOI_RUNNING_FA = 'بازرسی نوری (AOI) در حال اجراست و دوربین را خودش جابه‌جا می‌کند؛ این کار شروع نشد. اول ⏹ یا STOP را بزنید. هیچ فرمانی فرستاده نشد.';
 const AOI_PATH_RUNNING_FA = 'تست مسیر (دکمهٔ «شروع تست مسیر») یا یک قدم دستی آن در حال اجراست و دوربین را خودش جابه‌جا می‌کند؛ بازرسی شروع نشد. اول آن را متوقف کنید. هیچ فرمانی فرستاده نشد.';
-const AOI_PENDING_FA = 'یک حرکتِ «برو ببین» یا «بردن نوک نازل» هنوز تمام نشده است؛ صبر کنید. هیچ فرمانی فرستاده نشد.';
+const AOI_PENDING_FA = 'یک حرکتِ «برو ببین»، «بردن نوک نازل» یا «برو به جای پیش‌بینی‌شده» هنوز تمام نشده است؛ صبر کنید. هیچ فرمانی فرستاده نشد.';
 const AOI_NO_SCALE_FA = 'مقیاس دوربین بالا هنوز اندازه‌گیری نشده است، و بازرسی بدون آن نمی‌داند هر پیکسل چند میلی‌متر است. رفع: در زبانهٔ «حرکت و سرعت» یک بار «🎯 رفتن دقیق روی نشانگر» را بزنید (یا کالیبراسیون دوربین بالا را در زبانهٔ کالیبراسیون اجرا کنید).';
 const AOI_ONLY_CHIPS_FA = 'این بازرسی فقط قطعه‌های دوپایه‌ای را می‌سنجد که بدنه‌شان مستطیل است (چیپ‌های ۰۲۰۱ تا ۱۲۰۶، یا بسته‌ای که بدنه‌اش را بدهید).';
 

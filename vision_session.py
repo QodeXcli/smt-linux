@@ -265,8 +265,25 @@ def _limits_box(limits):
     return tuple(vals)
 
 
-STATUS_KEYS = ("x", "y", "datum_id", "datum_source", "z_homed", "z_unhomed", "z_heights", "r_steps",
+STATUS_KEYS = ("x", "y", "datum_id", "datum_event_id", "datum_source", "z_homed", "z_unhomed", "z_heights", "r_steps",
                "rotations", "limits", "nozzle_count", "armed")
+
+
+def _datum_event(status):
+    """The identity of one datum-taking (a Reset, a re-home, a mark): what a session's pose continuity rests on.
+
+    P1 (2026-11-11): a datum from the home switches keeps the SAME datum_id across Resets while the homing
+    setup is the same (it names the frame), so datum_id alone no longer says "the gantry was homed again". The
+    server's datum_event_id is new for every datum taken. A session is a continuous physical run: a Reset in the
+    middle of it moves every coordinate under the gantry whatever frame it lands in, and ends it (pose_mismatch).
+    A status with no event id (an older server, a test rig) falls back to datum_id, which was unique per datum
+    then, so the check is never weaker than it was."""
+    if not isinstance(status, dict):
+        return None
+    e = status.get("datum_event_id")
+    if isinstance(e, str) and e != "":
+        return e
+    return status.get("datum_id")
 
 
 def status_subset(status):
@@ -975,6 +992,7 @@ class Session:
             raise Refusal(400, "bad_request", param="status.limits", value=self.limits)
         self.status0 = status_subset(status)
         self.datum_id = status.get("datum_id")
+        self.datum_event_id = _datum_event(status)
         self.params = self._params(params if isinstance(params, dict) else {})
         self._preconditions(status)
         self.samples = []           # one entry per measured stop, for the sidecar
@@ -1080,9 +1098,10 @@ class Session:
         k = int(self.steps[i].get("pose", 0))
         g = _status_xy(status)
         px, py = self._planned_pose(i)
-        if status.get("datum_id") != self.datum_id:
+        if _datum_event(status) != self.datum_event_id:
             return self._end("pose_mismatch", k=k + 1, i=i, why="datum", datum_id=status.get("datum_id"),
-                             datum_at_begin=self.datum_id)
+                             datum_at_begin=self.datum_id, datum_event_id=_datum_event(status),
+                             datum_event_at_begin=self.datum_event_id)
         if self.steps[i].get("rejog"):
             return None
         if not (abs(g[0] - px) <= POSE_TOL_MM and abs(g[1] - py) <= POSE_TOL_MM):
@@ -2455,6 +2474,8 @@ def part_verify_params(p):
     rs = int(rs)
     if not isinstance(part.get("bottom_map_id"), str) or not isinstance(part.get("datum_id"), str):
         bad("ids")
+    if part.get("datum_event_id") is not None and not isinstance(part.get("datum_event_id"), str):
+        bad("ids")
     if part.get("r_cal_id") is not None and not isinstance(part.get("r_cal_id"), str):
         bad("ids")
     r0 = _num(part.get("r_steps_at_check"))
@@ -2471,7 +2492,8 @@ def part_verify_params(p):
                      "v_mm": [float(x) for x in part["v_mm"]], "target_deg": float(part["target_deg"]),
                      "r_steps": rs, "rotate_deg_actual": float(part["rotate_deg_actual"]),
                      "theta_meas_deg": float(part["theta_meas_deg"]), "bottom_map_id": part["bottom_map_id"],
-                     "datum_id": part["datum_id"], "k_r_assumed": part.get("k_r_assumed"),
+                     "datum_id": part["datum_id"], "datum_event_id": part.get("datum_event_id"),
+                     "k_r_assumed": part.get("k_r_assumed"),
                      "r_cal_id": part.get("r_cal_id"), "r_steps_at_check": int(r0)},
             "r_ms_per_step": _param(p, "r_ms_per_step", 0.3, 0.0, 10.0),
             "z_ms_per_mm": _param(p, "z_ms_per_mm", Z_MS_PER_MM, 0.0, 2000.0)}
@@ -2629,7 +2651,7 @@ class PartSession(_PartSession):
                 "run": self.params["run"], "g0": list(self.g0), "z_part_mm": self.z_part,
                 "focus_z_steps": self.info["focus_z_steps"], "bottom_map_id": self.bmap.get("id"),
                 "r_cal_id": self.r_cal_id, "k_r": self.info["k_r"], "k_r_assumed": self.info["k_r_assumed"],
-                "datum_id": self.datum_id, "scale_source": "gantry_commanded", "J": np.asarray(self.J),
+                "datum_id": self.datum_id, "datum_event_id": self.datum_event_id, "scale_source": "gantry_commanded", "J": np.asarray(self.J),
                 "image": {"w": W, "h": H}, "centre_px": c, "s90_steps": self.s90,
                 "views": [dict(_part_views_plain([vws[k]])[0], k=k, frame=self._view_meta("view_%d" % k),
                                crop=_crop_box(vws[k]["u"], vws[k]["v"], self.J, W, H)) for k in range(3)],
@@ -2711,6 +2733,7 @@ def part_evidence_body(session_id, result, created_utc):
             "bounds": result["bounds"], "d_max_mm": result["d_max_mm"], "dtheta_max_deg": result["dtheta_max_deg"],
             "calibration": {"bottom_map": result["bottom_map_id"], "r_cal": result["r_cal_id"]},
             "k_r": result["k_r"], "k_r_assumed": result["k_r_assumed"], "datum_id": result["datum_id"],
+            "datum_event_id": result.get("datum_event_id"),
             "scale_source": "gantry_commanded", "g0": result["g0"], "z_part_mm": result["z_part_mm"],
             "focus_z_steps": result["focus_z_steps"], "J": result["J"], "image": result["image"],
             "centre_px": result["centre_px"], "s90_steps": result["s90_steps"]}
@@ -2808,7 +2831,11 @@ class PartVerifySession(_PartSession):
         part = self.params["part"]
         if part["bottom_map_id"] != self.bmap.get("id"):
             raise Refusal(409, "no_bottom_map", why="changed", id=self.bmap.get("id"), part_id=part["bottom_map_id"])
-        if status.get("datum_id") != part["datum_id"]:
+        # P1: the part check's DATUM EVENT when it carries one (a Reset in between moves every coordinate under the gantry even in the same
+        # frame); a part result with none (an older record) is judged by datum_id as before.
+        part_event = part.get("datum_event_id")
+        if (part_event is not None and part_event != "" and _datum_event(status) != part_event) or \
+                ((part_event is None or part_event == "") and status.get("datum_id") != part["datum_id"]):
             raise Refusal(409, "pose_mismatch", why="datum", datum_id=status.get("datum_id"),
                           datum_at_part=part["datum_id"])
         sx, sy = _status_xy(status)

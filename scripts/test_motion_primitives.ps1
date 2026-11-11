@@ -58,6 +58,7 @@
 #  (25) The arrival prediction with unequal ramps (acceleration 100, deceleration 50): a triangle and a trapezoid.
 #  (26) A second move is refused while the first is awaited, even when the axes read idle; no MOVE is sent.
 #  (27) An off-target arrival refuses the next move (no MOVE) and sets the last line; nothing is stopped; Set-Datum lifts it.
+#  (28) The place a COMMANDED move ends is remembered (P1 fix round): by an accepted move, not by a refused one; it is what the counter then reads; every datum and the /api/jog route clear it.
 #
 # WARNING None of this is a safety function, and a green run proves only that the server's code does what it intends
 # against a simulator. The simulator is the author's model of the controller: the rc semantics of MOVE on the real
@@ -84,7 +85,7 @@ $fails = 0
 function Check([bool]$ok, [string]$what) {
     if ($ok) { "PASS $what" } else { "FAIL $what"; $script:fails++ }
 }
-$wantFns = 'Start-GantryMoveTo', 'Test-GantryArrived', 'Invoke-GantryArrivalCheck', 'Invoke-GantryMoveCommand', 'Cancel-GantryAxis', 'Get-GantryReadyProblem', 'Get-TrapezoidMs', 'Invoke-Stop', 'Zmc-Exec', 'Set-GantryProfile', 'Set-AxisParams', 'Read-ZmcInteger', 'Get-StopRefusal', 'Test-StopFlag', 'Get-ArmedRefusal', 'Set-GantryProfileChecked', 'Set-GantryBaseChecked', 'Note-ZmcWrite', 'Get-GantryOffTargetRefusal', 'Set-Datum'
+$wantFns = 'Start-GantryMoveTo', 'Test-GantryArrived', 'Invoke-GantryArrivalCheck', 'Invoke-GantryMoveCommand', 'Cancel-GantryAxis', 'Get-GantryReadyProblem', 'Get-TrapezoidMs', 'Invoke-Stop', 'Zmc-Exec', 'Set-GantryProfile', 'Set-AxisParams', 'Read-ZmcInteger', 'Get-StopRefusal', 'Test-StopFlag', 'Get-ArmedRefusal', 'Set-GantryProfileChecked', 'Set-GantryBaseChecked', 'Note-ZmcWrite', 'Get-GantryOffTargetRefusal', 'Set-Datum', 'New-DatumIdentity', 'Get-HomeFrameSignature', 'Get-GantryPositionMm'
 $haveFns = @($top | Where-Object { $_ -is $FuncAst -and $wantFns -contains $_.Name } | ForEach-Object { $_.Name })
 Check ($errs.Count -eq 0 -and @($wantFns | Where-Object { $haveFns -notcontains $_ }).Count -eq 0 -and $state -match '\$cal\s*=' -and $stateAsts.Count -eq $stateNames.Count) "found the server's motion functions and its configuration (missing: $(@($wantFns | Where-Object { $haveFns -notcontains $_ }) -join ', '))"
 if ($fails -gt 0) { exit 1 }
@@ -266,6 +267,7 @@ function Reset-Sim([double[]]$start) {
     $script:gantryTarget = $null
     $script:gantryLastOutcome = $null
     $script:gantryOffTarget = $null
+    $script:gantryLastGoto = $null
     $script:axisWriteRefusal = $null
     $script:blowOpen.Clear()
     $feederSync.halt = $false
@@ -726,6 +728,51 @@ $lifted27 = ($null -eq $script:gantryOffTarget) -and ($null -eq (Get-GantryOffTa
 $r27c = Start-GantryMoveTo 300.0 300.0 0
 Invoke-GantryArrivalCheck
 Check ($lifted27 -and $null -eq $r27c -and $script:gantryLastOutcome -eq 'arrived') "(27) a datum set again (Set-Datum) lifts the refusal, and a move to the datum's own position is accepted and reads arrived"
+# P1 (2026-11-11): the REAL Set-Datum names the datum through New-DatumIdentity (it used to throw here, unseen, when that function was not loaded).
+Check ($script:machineState.datum_id -match '^sh-[0-9a-f]{10}$' -and $script:machineState.datum_stable -eq $true -and [string]$script:machineState.datum_event_id -match '^[0-9a-f]{12}$' -and $script:machineState.datum_event_id -ne $script:machineState.datum_id) "(27) the same Set-Datum names a home-switch datum by its frame (sh- and ten hex digits, stable) and by its own event (twelve hex digits)"
+$frame27 = [string]$script:machineState.datum_id; $event27 = [string]$script:machineState.datum_event_id
+Set-Datum 300.0 300.0 "switch_home"
+Check ($script:machineState.datum_id -ceq $frame27 -and $script:machineState.datum_event_id -cne $event27) "(27) a second Reset-style datum from the same homing setup is the SAME frame (same datum_id) and a NEW event"
+Set-Datum 300.0 300.0 "mark"
+Check ($script:machineState.datum_stable -eq $false -and $script:machineState.datum_id -cne $frame27 -and $script:machineState.datum_id -ceq $script:machineState.datum_event_id) "(27) a mark datum is never stable: its datum_id is its own event id, so it is not the same frame as the next one"
+
+# ------------------------------- (28) the place a COMMANDED move ends (P1 fix round, 2026-11-11) -------------------------------
+# The gantry counter (?DPOS) is a commanded position with no encoder behind it: right after a move it reads exactly the pulses the move was told to end on.
+# Start-GantryMoveTo remembers that place (gantryLastGoto); the reference check (Invoke-FrameCheck) refuses a reading that equals it, so a check pressed
+# without centring the camera by hand cannot record a perfect 0.000. A jog since (the /api/jog route) and every datum clear it. Memory only; moves nothing.
+Reset-Sim @([double]1001, [double]2001)
+$script:machineState = New-TestMachine
+Check ($null -eq $script:gantryLastGoto) "(28) after a start-up (Reset-Sim) no commanded place is remembered"
+$r28 = Start-GantryMoveTo 300.0 250.0 0
+$null = Run-UntilSettled 100000 25
+$pos28 = Get-GantryPositionMm
+Check ($null -eq $r28 -and $null -ne $script:gantryLastGoto -and $script:gantryLastGoto.px -eq [long](-150000) -and $script:gantryLastGoto.py -eq [long]125000) "(28) an accepted move remembers where it ends, in pulses: X 300 mm x -500 = -150000, Y 250 mm x 500 = 125000"
+Check ($pos28.ok -eq $true -and $pos28.px -eq $script:gantryLastGoto.px -and $pos28.py -eq $script:gantryLastGoto.py -and [Math]::Abs($pos28.x_mm - 300.0) -lt 1e-9 -and [Math]::Abs($pos28.y_mm - 250.0) -lt 1e-9) "(28) after the move has settled the counter, read by the real Get-GantryPositionMm (px, py in pulses and the millimetres), IS that place: the reading the reference check refuses as not centred"
+$keep = @{ px = [long]7; py = [long]9 }
+$script:gantryLastGoto = $keep
+$refused28 = Start-GantryMoveTo ([double]::NaN) 100.0 0
+Check ($null -ne $refused28 -and [object]::ReferenceEquals($script:gantryLastGoto, $keep) -and $script:gantryLastGoto.px -eq 7) "(28) a move that is refused (a NaN target) leaves the remembered place as it was"
+Reset-Sim @([double]1001, [double]2001)
+$script:machineState = New-TestMachine
+$script:gantryLastGoto = $keep
+[ZmcHardware]::RcCount = 1; [ZmcHardware]::RcValue = 3; [ZmcHardware]::RcOnAxis = 0
+$refused28b = Start-GantryMoveTo 300.0 300.0 0
+Check ($null -ne $refused28b -and $refused28b.text -like "ZMC refused MOVE*" -and [object]::ReferenceEquals($script:gantryLastGoto, $keep)) "(28) a MOVE the ZMC refuses leaves it as it was: only a move that was accepted is remembered"
+Reset-Sim @([double]1001, [double]2001)
+$script:machineState = New-TestMachine
+$script:gantryLastGoto = @{ px = [long]1; py = [long]2 }
+Set-Datum 300.0 300.0 "switch_home"
+Check ($null -eq $script:gantryLastGoto) "(28) every datum (here a Reset-style one) clears the remembered place"
+$script:gantryLastGoto = @{ px = [long]1; py = [long]2 }
+Set-Datum 300.0 300.0 "mark"
+Check ($null -eq $script:gantryLastGoto) "(28) a mark clears it too"
+$srv28 = [System.IO.File]::ReadAllText((Resolve-Path $Server).Path, [System.Text.Encoding]::UTF8)
+$jogAt = $srv28.IndexOf('if ($urlPath -eq "/api/jog")', [System.StringComparison]::Ordinal)
+$jogEnd = $(if ($jogAt -ge 0) { $srv28.IndexOf('if ($urlPath -eq "', $jogAt + 20, [System.StringComparison]::Ordinal) } else { -1 })
+$jogText = $(if ($jogAt -ge 0 -and $jogEnd -gt $jogAt) { $srv28.Substring($jogAt, $jogEnd - $jogAt) } else { "" })
+$moveAt = $jogText.IndexOf('Zmc-Exec "MOVE($pulses)"', [System.StringComparison]::Ordinal)
+$clearAt = $jogText.IndexOf('$script:gantryLastGoto = $null', [System.StringComparison]::Ordinal)
+Check ($jogText.Length -gt 500 -and $moveAt -gt 0 -and $clearAt -gt $moveAt -and ([regex]::Matches($jogText, 'gantryLastGoto')).Count -eq 1) "(28) the /api/jog route clears the remembered place, once, in the branch that sends the MOVE (read from the route's text: it is an HTTP route, not a function)"
 
 "failures: $fails"
 if ($fails -gt 0) { exit 1 }

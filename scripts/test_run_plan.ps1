@@ -996,6 +996,48 @@ Check (@(Get-Finding $res.warnings 'taught_old_datum')[0].args.what -eq 'reject'
 Reset-Machine; $w = New-World; $w.cycle.board.points[0].datum_id = 'D0'; $res = Invoke-World $w
 Expect-Warnings $res @('taught_old_datum', 'k_r_assumed', 'pump_not_commanded', 'part_check_off') "(6) a board touch made under another datum: taught_old_datum"
 Check (@(Get-Finding $res.warnings 'taught_old_datum')[0].args.what -eq 'board' -and @(Get-Finding $res.warnings 'taught_old_datum')[0].args.count -eq 1) "(6) ... what board, one point"
+# P1 fix round: the WHY of each stale warning (stale_why: Get-DatumFrameVerdict's reasons, each once, in a fixed order) for every holder of a position -
+# the page turns each reason into its Persian clause, so a holder whose warning carried no reason would read as an unexplained «old datum».
+function Get-StaleWhy($res, [string]$code, [string]$what) {
+    $fs = @(Get-Finding $res.warnings $code | Where-Object { $what -eq "" -or [string]$_.args.what -eq $what })
+    if ($fs.Count -ne 1) { return "(" + $fs.Count + " findings)" }
+    return [string]$fs[0].args.stale_why
+}
+Reset-Machine; $w = New-World; $w.feeders.feeders['3'].datum_id = 'D0'; $w.feeders.feeders['3'].datum_source = 'corner_manual'; $res = Invoke-World $w
+Check ((Get-StaleWhy $res 'taught_old_datum' 'feeder') -ceq 'other_source') "(6) stale_why of a feeder taught under a datum from another source: other_source"
+Reset-Machine; $w = New-World; $w.cycle.reject.datum_id = 'D0'; $w.cycle.reject.datum_source = 'mark'; $res = Invoke-World $w 'pick_to_reject'
+Check ((Get-StaleWhy $res 'taught_old_datum' 'reject') -ceq 'other_source') "(6) stale_why of the reject station taught under another source: other_source"
+Reset-Machine; $w = New-World; $w.cycle.board.points[0].datum_id = 'D0'; $res = Invoke-World $w
+Check ((Get-StaleWhy $res 'taught_old_datum' 'board') -ceq 'other_source') "(6) stale_why of a board touch made under another datum (its record has no source): other_source"
+Reset-Machine; $w = New-World; $w.plan.fiducials.datum_id = 'D0'; $res = Invoke-World $w
+Check ((Get-StaleWhy $res 'fiducial_old_datum' '') -ceq 'other_source') "(6) stale_why of fiducials read under another datum (no source stored): other_source"
+Reset-Machine; $w = New-World; $w.plan.fiducials.datum_id = 'sh-aaaaaaaaaa'; $res = Invoke-World $w
+Check ((Get-StaleWhy $res 'fiducial_old_datum' '') -ceq 'other_frame_changed') "(6) stale_why of fiducials read in another home-switch frame (a stable id that is not the one in force): other_frame_changed"
+Reset-Machine; $w = New-World; $w.feeders.feeders['3'].datum_id = 'sh-aaaaaaaaaa'; $w.feeders.feeders['3'].datum_source = 'switch_home'; $res = Invoke-World $w
+Check ((Get-StaleWhy $res 'taught_old_datum' 'feeder') -ceq 'other_frame_changed') "(6) stale_why of a feeder taught in another home-switch frame: other_frame_changed (the homing setup changed since)"
+Reset-Machine; $machineState.datum_source = 'corner_manual'; $machineState.datum_id = 'C2'; $w = New-World
+foreach ($fk in @($w.feeders.feeders.Keys)) { if ($null -ne $w.feeders.feeders[$fk].x_mm) { $w.feeders.feeders[$fk].datum_id = 'C2'; $w.feeders.feeders[$fk].datum_source = 'corner_manual' } }
+$w.cycle.reject.datum_id = 'C2'; $w.cycle.reject.datum_source = 'corner_manual'
+$w.feeders.feeders['3'].datum_id = 'C1'
+$res = Invoke-World $w
+Check ((Get-StaleWhy $res 'taught_old_datum' 'feeder') -ceq 'other_event') "(6) stale_why of a feeder taught under ANOTHER corner datum while a corner datum is in force: other_event (such a datum is not reproducible)"
+# Several holders: each reason once, in the fixed order (other_frame_changed, other_source, other_event), whatever order the feeders come in.
+Reset-Machine; $w = New-World
+$w.feeders.feeders['3'].datum_id = 'D0'; $w.feeders.feeders['3'].datum_source = 'mark'
+$w.feeders.feeders['5'].datum_id = 'sh-bbbbbbbbbb'; $w.feeders.feeders['5'].datum_source = 'switch_home'
+$res = Invoke-World $w
+Check ((Get-StaleWhy $res 'taught_old_datum' 'feeder') -ceq 'other_frame_changed,other_source') "(6) feeders 3 (other source) and 5 (other frame) -> stale_why lists both in the FIXED order, not the feeders' order: other_frame_changed,other_source"
+Reset-Machine; $w = New-World
+$w.feeders.feeders['3'].datum_id = 'D0'; $w.feeders.feeders['3'].datum_source = 'mark'
+$w.feeders.feeders['5'].datum_id = 'D9'; $w.feeders.feeders['5'].datum_source = 'mark'
+$res = Invoke-World $w
+Check ((Get-StaleWhy $res 'taught_old_datum' 'feeder') -ceq 'other_source') "(6) two feeders stale for the same reason -> that reason once (other_source), not repeated"
+# A feeder in the SAME frame (another id from the same home switches, taught before ids were stable) is not stale and adds no reason.
+Reset-Machine; $w = New-World
+$w.feeders.feeders['3'].datum_id = 'D0'; $w.feeders.feeders['3'].datum_source = 'switch_home'
+$w.feeders.feeders['5'].datum_id = 'D0'; $w.feeders.feeders['5'].datum_source = 'mark'
+$res = Invoke-World $w
+Check ((Get-StaleWhy $res 'taught_old_datum' 'feeder') -ceq 'other_source' -and [string]@(Get-Finding $res.warnings 'taught_old_datum')[0].args.feeders -eq '5') "(6) an unsigned home-switch record (feeder 3: same frame) is not listed and adds no reason; only feeder 5 is, for its source"
 # thickness_nominal
 Reset-Machine; $w = New-World; $w.cycle.packages['0402'].source = 'nominal'; $res = Invoke-World $w
 Expect-Warnings $res @('thickness_nominal', 'k_r_assumed', 'pump_not_commanded', 'part_check_off') "(6) the 0402 thickness is the nominal figure, not measured: thickness_nominal"

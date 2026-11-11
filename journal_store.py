@@ -321,6 +321,9 @@ EVENT_KINDS = [
     # Production-cycle plan step 13: a measurement of how the head board answers a Z move (GET /api/head/z-timing). It
     # changes no model value: the timing model stays as it was.
     ("head.z_timing", "homing", "info", "اندازه‌گیری زمان Z روی برد هد (مدل زمان تغییری نکرد)"),
+    # P1 (2026-11-11): the reference check after a Reset (POST /api/frame/check): how far the gantry counter reads from a taught feeder
+    # point. A measurement and nothing else: no stored point is shifted by it, and nothing is sent to the machine.
+    ("frame.check", "homing", "info", "بررسی مرجع بعد از ریست: انحراف شمارندهٔ گانتری از نقطهٔ فیدر ثبت‌شده اندازه‌گرفته شد (فقط اندازه‌گیری است؛ هیچ نقطه‌ای جابه‌جا نشد)"),
     # the ZMC and its link
     ("zmc.connected", "zmc", "info", "به کنترلر ZMC وصل شد"),
     ("zmc.connect_failed", "zmc", "warning", "اتصال به کنترلر ZMC برقرار نشد"),
@@ -3038,9 +3041,12 @@ def export_xlsx(conn, view, filters=None):
 # Evidence images (up to 2 GiB) are deliberately excluded: they are not configuration.
 # Production-cycle plan step 15: the feeders and the cycle data (docs/CYCLE-DATA.md) are configuration, and their .bak copies
 # are kept beside them, as nozzle-calibration.json's is.
+# P1 fix round (2026-11-11): frame-checks.json is the ONLY full record of the measured homing repeatability (the frame.check journal events carry
+# fewer fields), so it is archived with its .bak like the other machine data.
 CONFIG_FILES = ("machine-state.json", "nozzle-calibration.json", "nozzle-calibration.json.bak", "job.json",
                 "job.json.bak", "production-log.jsonl", "production-counters.json", "vision-cal/active.json",
-                "feeders.json", "feeders.json.bak", "cycle.json", "cycle.json.bak")
+                "feeders.json", "feeders.json.bak", "cycle.json", "cycle.json.bak",
+                "frame-checks.json", "frame-checks.json.bak")
 CONFIG_RECORDS_DIR = "vision-cal/records"     # every file in it
 
 _DAILY_RE = re.compile(r"^smt-(\d{8})-(\d{6})\.db$")

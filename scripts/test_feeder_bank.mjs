@@ -79,10 +79,19 @@ report('by its text the region names no page global, no network, no clock, no st
 report('the region is plain: no template-free DOM or timer calls, and every function in it is prefixed fbk (so nothing of the page can be shadowed)',
   [...noComments.matchAll(/^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)|^(?:const|let|var)\s+([A-Za-z_$][\w$]*)/gm)].every(m => /^(fbk|FBK_)/.test(m[1] || m[2])));
 
+// P1 (2026-11-11): the frame comparison is the page's ONE shared function (the DFR block, datumFrameVerdict), not a copy in this region. The region calls
+// datumSameFrame / datumIdIsStable and nothing else outside itself, and the DFR block is as pure as the region (scripts/test_frame_page.mjs checks that
+// and holds it to the server's table), so it is loaded into the same EMPTY context first.
+const d0 = html.indexOf('// === DFR BEGIN ===');
+const d1 = html.indexOf('// === DFR END ===');
+report('the shared frame comparison (the DFR block) is found once, before the FBK block', d0 > 0 && d1 > d0 && html.indexOf('// === DFR BEGIN ===', d0 + 1) < 0 && d1 < html.indexOf('// === FBK BEGIN ==='));
+const dfrRegion = html.slice(d0, d1 + '// === DFR END ==='.length);
+const outside = [...noComments.matchAll(/\b(datum[A-Za-z]*)\s*\(/g)].map(m => m[1]);
+report('the FBK region reaches outside itself only for the shared comparison (datumSameFrame, datumIdIsStable)', outside.every(n => n === 'datumSameFrame' || n === 'datumIdIsStable') && outside.length > 0, outside.join(','));
 const ctx = vm.createContext({});
 let loadErr = null;
-try { vm.runInContext(region, ctx); } catch (e) { loadErr = e; }
-report('the region runs alone in an EMPTY vm context (no globals of any kind but the language\'s own)', loadErr === null, loadErr && String(loadErr.message));
+try { vm.runInContext(dfrRegion, ctx); vm.runInContext(region, ctx); } catch (e) { loadErr = e; }
+report('the DFR block and then the region run alone in an EMPTY vm context (no globals of any kind but the language\'s own)', loadErr === null, loadErr && String(loadErr.message));
 if (loadErr) done();
 const g = name => vm.runInContext(name, ctx);
 const analyseRaw = g('fbkAnalyse'), nextRaw = g('fbkNext'), validateRaw = g('fbkValidateConfig');
@@ -466,7 +475,7 @@ const at = (L, k) => ({ x: L.ax + L.bx * k, y: L.ay + L.by * k });
   // the home-switch rule
   const H1 = { datum_id: 'H1', datum_source: 'switch_home' }, H2 = { datum_id: 'H2', datum_source: 'switch_home' };
   const two = analyse(undefined, both(row(1, 52, 100, 17.5, 0, [0, 5, 12], null, H1), row(1, 52, 100, 17.5, 0, [21, 30, 39], null, H2)), { current: { id: 'H2', source: 'switch_home' } });
-  report('two DIFFERENT home-switch ids with the current datum also from the home switches are ONE frame (each Set-Datum makes a new id; the switches are the same physical frame): all six points are used', same(two.banks[0].used, [1, 6, 13, 22, 31, 40]) && two.banks[0].stale.length === 0 && two.summary.stale === 0);
+  report('two DIFFERENT home-switch ids with the current datum also from the home switches are ONE frame (before P1 each Set-Datum made a new id, so a record can carry a random one; both are home-switch frames, the same corner): all six points are used', same(two.banks[0].used, [1, 6, 13, 22, 31, 40]) && two.banks[0].stale.length === 0 && two.summary.stale === 0);
   report('... but the merge is not silent: a «mixed_ids» warning names it, and the groups show both ids in the reference group', two.banks[0].warnings.some(w => w.code === 'mixed_ids' && PERSIAN.test(w.text)) && same(two.groups[0].datum_ids, ['H1', 'H2']) && two.groups[0].reference === true);
   const hm = analyse(undefined, row(1, 52, 100, 17.5, 0, [0, 5, 12, 21], null, { datum_id: 'M1', datum_source: 'mark' }), { current: { id: 'H2', source: 'switch_home' } });
   report('a point taught under a MARK datum is not the home-switch frame: with the current datum a home-switch one it is stale', hm.banks[0].state === 'only_stale' && hm.summary.stale === 4);
@@ -477,7 +486,7 @@ const at = (L, k) => ({ x: L.ax + L.bx * k, y: L.ay + L.by * k });
   const noid = analyse(undefined, row(1, 52, 100, 17.5, 0, [0, 39], null, { datum_id: '', datum_source: '' }), { current: CUR });
   report('a point with no datum id at all is stale against a known current datum (it cannot be shown to be in the frame)', noid.banks[0].state === 'only_stale' && noid.summary.stale === 2);
   const noidHome = analyse(undefined, row(1, 52, 100, 17.5, 0, [0, 39], null, { datum_id: '', datum_source: 'switch_home' }), { current: CUR });
-  report('... except that the home-switch rule is the server\'s rule as it stands: a point whose SOURCE is the home switches is in the frame of a current home-switch datum', noidHome.banks[0].state === 'ok');
+  report('... and so is one with no id whose SOURCE is the home switches (P1, 2026-11-11: «unsigned» is for a point that HAS an id from before the ids were stable; a point with none is not shown to be in any frame, the shared fixture has the case)', noidHome.banks[0].state === 'only_stale' && noidHome.summary.stale === 2);
   // stale only
   const only = analyse(undefined, row(1, 52, 100, 17.5, 0, [0, 39], null, D2));
   report('a row whose every point is stale: «only_stale», no prediction, a Persian reason that says to teach two again under the current datum; the next feeder is its first end', only.banks[0].state === 'only_stale' && !only.banks[0].can_predict && PERSIAN.test(only.banks[0].reason) && /مرجع فعلی/.test(only.banks[0].reason) && next(only).code === 'bank_end' && next(only).feeder === 1);

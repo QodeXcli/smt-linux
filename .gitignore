@@ -35,3 +35,7 @@ __pycache__/
 /.cycle.json.*.tmp
 /.run-plan.json.*.tmp
 /.run-state.json.*.tmp
+# P1 (2026-11-11): the reference-check series (POST /api/frame/check): measurements of the homing repeatability, machine data.
+/frame-checks.json
+/frame-checks.json.bak
+/.frame-checks.json.*.tmp

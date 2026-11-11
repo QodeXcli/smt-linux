@@ -706,12 +706,32 @@ foreach ($e in [MachineSim]::Timeline) { if ($e.Link -eq 'head' -and $e.Left -an
 Check ($lostN -eq 1 -and [string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 2) "(6) RESIDUAL: a head datagram lost on the way is invisible to the executor: the run completed 2 of 2 although the first descent never reached the board"
 Check ([MachineSim]::ZMaxSeen[1] -lt [MachineSim]::ClearMm) "(6) the lost datagram is the first pick's descent: nozzle 1 never went below clear in the model (only its place descent above the board happened)"
 
-# A new datum from the home switches is the same physical frame (each Set-Datum makes a new id, the rule of the feeder card's confirm): not a fault.
+# A new datum from the home switches is the same physical FRAME (the shared comparison, Get-DatumFrameVerdict; P1): by the frame alone it is not a fault.
+# This world records no datum EVENT at the run's start (a run restored from run-state.json has none either), so the watch has only the frame to judge by.
+# The machine DOES have an event by the time of the hook (every Set-Datum makes one): were the exemption missing, the run's empty event would differ from it and stop the run.
 Reset-SimWorld
+$script:machineState.datum_event_id = $null   # as a run restored from run-state.json: the execution has no event to compare with
 $null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
-Set-HookBeforeOp 'z_down' 'R1-1' 'z_pick' { $script:machineState.datum_id = 'D9'; $script:machineState.datum_source = 'switch_home' }
+Check ([string]$script:run.datum_event_id -ceq '') "(6) (setup) the run recorded no datum event at its start"
+Set-HookBeforeOp 'z_down' 'R1-1' 'z_pick' { $script:machineState.datum_id = 'D9'; $script:machineState.datum_source = 'switch_home'; $script:machineState.datum_event_id = 'ev-after-restore' }
 $null = Wait-SimRunEnd 3000
-Check ([string]$script:run.state -ceq 'completed' -and (Get-SimViolations).Count -eq 0) "(6) a new datum from the home switches (a new id, the same physical frame) is not a fault: the run completes"
+Check ([string]$script:run.state -ceq 'completed' -and (Get-SimViolations).Count -eq 0) "(6) a run with no datum event recorded is judged by the frame alone: a new home-switch datum (the same frame) is not a fault even though the machine now has an event, the run completes"
+
+# P1: but a datum taken DURING a run is a new origin under the machine (the gantry was homed again, its counter reset, and how closely a Reset repeats is not
+# measured), so a run that recorded the datum EVENT at its start stops when the event changes, even though the frame (id and source) is the same.
+Reset-SimWorld
+$script:machineState.datum_event_id = 'ev-before'
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+Set-HookBeforeOp 'z_down' 'R1-1' 'z_pick' { $script:machineState.datum_event_id = 'ev-after' }
+$null = Wait-SimRunEnd 3000
+Check ([string]$script:run.state -ceq 'stopped' -and [string]$script:run.why.code -ceq 'datum_changed') ("(6) a new datum EVENT during a run (the same frame, id and source unchanged) stops it with datum_changed (state " + [string]$script:run.state + ", code " + [string]$script:run.why.code + ")")
+Check ([string]$script:run.why.msg -like '*even though the frame is the same*') "(6) and the sentence says why: the counter was reset under the run although the frame is the same"
+# The same event all the way through: nothing is said.
+Reset-SimWorld
+$script:machineState.datum_event_id = 'ev-same'
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+$null = Wait-SimRunEnd 3000
+Check ([string]$script:run.state -ceq 'completed') "(6) the same datum event from start to end is not a fault"
 
 # The gantry board restarting is not a fault in air mode (nothing of the gantry board's is used): the run goes on.
 Reset-SimWorld @{ warmMs = 6000 }

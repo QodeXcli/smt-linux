@@ -1387,6 +1387,43 @@ for why in ("xy", "datum"):
           lambda: st == 200 and rP["reason"] == "pose_mismatch" and rP["abort"] is True and rP["detail"]["why"] == why
           and rP["detail"]["k"] == (6 if why == "xy" else 2) and cs._session is None, lambda: json.dumps(rP)[:300])
 
+# P1 (2026-11-11): a home-switch datum keeps the SAME datum_id across Resets, so datum_id alone no longer says "homed again". The session
+# compares the datum EVENT (the server's datum_event_id): a Reset in the middle of a run, landing in the same frame, still ends it.
+rigE = vs.FakeRig(seed=87, datum_id="sh-0123456789", datum_event_id="ev-first")
+rigE.z[1] = 6.0
+rigE.set_bottom(BW, BH, J_B, TIP_REF)
+rigE.start(rig_publish)
+
+
+def rehome_same_frame(rig, op):
+    if op["op"] == "measure" and op["pose"] == 1:
+        rig.datum_event_id = "ev-second"       # Reset again: same stable frame id, a new datum event
+
+
+runE = play("tipgrid", {"nozzle": 1}, rigE, hook=rehome_same_frame)
+rigE.stop()
+stE, rE = runE["end"]
+check("a Reset in the same frame mid-run (same datum_id, new datum_event_id) -> pose_mismatch: why datum, at that stop, abort",
+      lambda: stE == 200 and rE["reason"] == "pose_mismatch" and rE["abort"] is True and rE["detail"]["why"] == "datum"
+      and rE["detail"]["k"] == 2 and rE["detail"]["datum_id"] == "sh-0123456789"
+      and rE["detail"]["datum_event_at_begin"] == "ev-first" and rE["detail"]["datum_event_id"] == "ev-second" and cs._session is None,
+      lambda: json.dumps(rE)[:300])
+# ... and the same run with no Reset is not stopped by the event id (the status carries it, and it stays the same).
+rigE2 = vs.FakeRig(seed=88, datum_id="sh-0123456789", datum_event_id="ev-first")
+rigE2.z[1] = 6.0
+rigE2.set_bottom(BW, BH, J_B, TIP_REF)
+rigE2.start(rig_publish)
+runE2 = play("tipgrid", {"nozzle": 1}, rigE2)
+rigE2.stop()
+stE2, rE2 = runE2["end"]
+check("the same run with the datum event unchanged is not ended by it",
+      lambda: stE2 == 200 and rE2.get("reason") != "pose_mismatch" and rE2.get("ok") is True, lambda: json.dumps(rE2)[:300])
+check("the status subset a session keeps carries the datum event (STATUS_KEYS), and the session holds it apart from the frame's id",
+      lambda: vsess.status_subset(rigE2.status()).get("datum_event_id") == "ev-first"
+      and vsess.status_subset(rigE2.status()).get("datum_id") == "sh-0123456789"
+      and vsess._datum_event({"datum_id": "x"}) == "x" and vsess._datum_event({"datum_id": "x", "datum_event_id": ""}) == "x"
+      and vsess._datum_event({"datum_id": "x", "datum_event_id": "e"}) == "e" and vsess._datum_event(None) is None)
+
 # The tip not in view at the first stop: plan0201 section 7's ask step. The operator jogs it into
 # the image and presses continue; where he left the gantry is the new start.
 rigK = vs.FakeRig(pose_noise_mm=0.0015, seed=89)
@@ -2558,6 +2595,21 @@ stPM, bPM = v2("POST", "/api/v2/session/begin", {"kind": "part_verify", "params"
                                                 "status": rigP.status(), "calib": CALIB7})
 check("part_verify from another pose than the part's: 409 pose_mismatch, nothing moves",
       lambda: stPM == 409 and bPM["reason"] == "pose_mismatch" and cs._session is None, lambda: json.dumps(bPM)[:200])
+# P1: the part check's DATUM EVENT travels with it. A Reset between the check and the turn lands in the same frame (the same datum_id), but it is
+# a new datum event, and the turn is refused; a part result that carries no event is judged by datum_id as before (every PV above).
+stPE, bPE = v2("POST", "/api/v2/session/begin", {"kind": "part_verify", "params": {"part": dict(PV, datum_event_id="ev-at-check")},
+                                                "status": dict(rigP.status(), datum_event_id="ev-after-reset"), "calib": CALIB7})
+check("part_verify with the check's datum event no longer in force (same datum_id): 409 pose_mismatch why datum, nothing moves",
+      lambda: stPE == 409 and bPE["reason"] == "pose_mismatch" and bPE["detail"]["why"] == "datum" and cs._session is None, lambda: json.dumps(bPE)[:200])
+stPF, bPF = v2("POST", "/api/v2/session/begin", {"kind": "part_verify", "params": {"part": dict(PV, datum_event_id="ev-at-check")},
+                                                "status": dict(rigP.status(), datum_event_id="ev-at-check"), "calib": CALIB7})
+if cs._session is not None:
+    v2("POST", "/api/v2/session/%s/cancel" % cs._session.session_id)
+check("part_verify with the check's datum event still in force is not refused for the datum (a later precondition, the R base, may still refuse it)",
+      lambda: not (bPF.get("reason") == "pose_mismatch" and (bPF.get("detail") or {}).get("why") == "datum"),
+      lambda: json.dumps(bPF)[:200])
+if cs._session is not None:
+    v2("POST", "/api/v2/session/%s/cancel" % bPF.get("session_id"))
 
 # The pruning rule: a pick_reject's crops are protected, its ok neighbours are not. The store is
 # content-addressed, so one file can be named by an ok row and a reject row alike; the placement

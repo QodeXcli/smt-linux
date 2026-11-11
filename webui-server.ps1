@@ -35,6 +35,9 @@ $calibFile = Join-Path $scriptDir "nozzle-calibration.json"
 # Machine data, gitignored, and never written over an unreadable copy (Read-DataFile).
 $feedersFile = Join-Path $scriptDir "feeders.json"
 $cycleFile = Join-Path $scriptDir "cycle.json"
+# The reference checks (P1, 2026-11-11, docs/CYCLE-DATA.md): what the operator measured after a Reset, one entry per press of
+# the check. Machine data, gitignored, and never written over an unreadable copy (Read-DataFile). It moves no stored point.
+$frameChecksFile = Join-Path $scriptDir "frame-checks.json"
 # The run executor's files (plan step 18, docs/CYCLE.md): the plan a run was started with, and its checkpoint. Written atomically
 # (Write-JsonAtomic, with a .bak) and only by a run; a server that starts reads run-state.json (Initialize-RunState) and starts nothing.
 $runPlanFile = Join-Path $scriptDir "run-plan.json"
@@ -3250,6 +3253,70 @@ function Get-FactoryOffsetSource([int]$noz) {
     return "factory file 贴片机运行参数.txt L12-14 - read, NOT measured"
 }
 
+# ---- Which nozzles are still exactly the factory seed (P1, 2026-11-11) --------------------------------------------------------
+# /api/calibration/seed-from-factory used to overwrite every nozzle that was not `calibrated` and whose offset_source did not begin
+# "imprint" or "bottom camera". That is a list of what a measurement USED to be called, not a test for "this is still the seed": an offset
+# measured and applied without a focus depth keeps calibrated false (apply-offsets), and any other source text (a vision record's own, a
+# hand edit) was overwritten by the factory table with no word. Taught and measured values must stay (owner, 2026-11-11), so the test is now
+# the positive one, and it takes all three facts together: the nozzle's offset_source begins with THIS nozzle's own factory source text
+# (Get-FactoryOffsetSource), its stored X and Y equal the factory table's (to the three decimals the seed is written to), and it is not marked
+# calibrated. Anything else is KEPT, and the answer says which nozzle and why. Pure: it reads its argument, the two factory tables and
+# Get-FactoryOffsetSource, and writes nothing.
+# Returns @{ seed; state; why }: seed is true only when all three hold; otherwise state is one of (the field is NOT called `code`: it is a state
+# of one nozzle, not a refusal code - the answer's `kept` list carries it as `code`, where the page and the docs read it)
+#   no_entry        the file has no entry for the nozzle (there is nothing to overwrite; the first-time seeding of a missing file is /api/calibration/get's)
+#   calibrated      marked calibrated: measured with the bottom camera, with its focus depth
+#   no_source       no offset_source: where the offset came from is unknown, so it is not taken for the seed
+#   other_source    its offset_source is not the factory file's: something else (a measurement, an imprint, a hand edit) set it
+#   no_offsets      no usable X or Y offset
+#   edited          the source is the factory file's, but X or Y is not the table's: edited by hand, or re-expressed in the nozzle_1 frame, since it was seeded
+#   not_in_table    the factory table has no row for it
+# ⚠ Not a safety function; it decides what a button may overwrite. Residuals, restated: the E-stop is single-channel and needs a person; no
+# external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the
+# vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven. A factory offset is NOT measured.
+function Get-FactorySeedState($n, [int]$noz) {
+    $out = @{ seed = $false; state = ""; why = "" }
+    if ($null -eq $n) { $out.state = "no_entry"; $out.why = "the file has no entry for this nozzle"; return $out }
+    if (-not $factoryNozzleOffsetsX.ContainsKey($noz) -or -not $factoryNozzleOffsetsY.ContainsKey($noz)) { $out.state = "not_in_table"; $out.why = "the factory table has no row for this nozzle"; return $out }
+    if ($n.calibrated -eq $true) { $out.state = "calibrated"; $out.why = "it is marked calibrated (measured with the bottom camera)"; return $out }
+    $src = [string]$n.offset_source
+    if ($src -eq "") { $out.state = "no_source"; $out.why = "its offset has no source, so it is not taken for the factory seed"; return $out }
+    if (-not $src.StartsWith((Get-FactoryOffsetSource $noz), [System.StringComparison]::Ordinal)) {
+        $shown = $src
+        if ($shown.Length -gt 60) { $shown = $shown.Substring(0, 60) + "..." }
+        $out.state = "other_source"; $out.why = ("its offset's source is '" + $shown + "', not the factory file's"); return $out
+    }
+    if (-not ((Test-FiniteNumber $n.offset_x_mm 1000) -and (Test-FiniteNumber $n.offset_y_mm 1000))) { $out.state = "no_offsets"; $out.why = "it has no usable X and Y offset"; return $out }
+    $fx = [Math]::Round([double]$factoryNozzleOffsetsX[$noz], 3)
+    $fy = [Math]::Round([double]$factoryNozzleOffsetsY[$noz], 3)
+    $sx = [Math]::Round([double]$n.offset_x_mm, 3)
+    $sy = [Math]::Round([double]$n.offset_y_mm, 3)
+    if ($sx -ne $fx -or $sy -ne $fy) {
+        $out.state = "edited"
+        $out.why = ("its offset X " + (Format-CycleNum $sx) + ", Y " + (Format-CycleNum $sy) + " mm is not the factory table's X " + (Format-CycleNum $fx) + ", Y " + (Format-CycleNum $fy) + " mm (edited by hand, or re-expressed since it was seeded)")
+        return $out
+    }
+    $out.seed = $true
+    return $out
+}
+
+# A nozzle whose stored offsets are a MEASUREMENT or an operator's own (not the factory seed, not empty): the ones a stale page or a second
+# write must not silently turn back into the seed. True for a calibrated nozzle and for one whose source is not the factory file's.
+function Test-NozzleOffsetIsKept($n, [int]$noz) {
+    $s = Get-FactorySeedState $n $noz
+    return ($s.state -eq "calibrated" -or $s.state -eq "other_source")
+}
+
+# A nozzle whose stored figures a save or an apply-offsets must NAME when it changes them (P1 fix round, 2026-11-11): the kept ones above, and a nozzle
+# that still carries the factory source text but whose X or Y is not the factory table's (state `edited`: typed by the owner, or re-expressed since
+# it was seeded). Such a number is the owner's, but it is not protected from a deliberate save: typing the factory figures back is a legitimate
+# way to restore the seed, and refusing it would leave no page flow that can. So it is listed (`changed` of the save, `replaced` of apply-offsets),
+# never refused.
+function Test-NozzleOffsetIsNamed($n, [int]$noz) {
+    $s = Get-FactorySeedState $n $noz
+    return ($s.state -eq "calibrated" -or $s.state -eq "other_source" -or $s.state -eq "edited")
+}
+
 # ---------------------------------------------------------------------------
 # nozzle-calibration.json: ONE offset frame, and a file that is never silently replaced.
 #
@@ -3484,6 +3551,75 @@ $script:feedersLoadProblem = ""
 # The nominal thickness of each package, in mm, until the operator measures it (/api/cycle/package).
 function Get-CyclePackageNominal {
     return [ordered]@{ '0201' = 0.23; '0402' = 0.35; '0603' = 0.45; '0805' = 0.6; '1206' = 0.6 }
+}
+
+# ---- The ONE comparison of two datums (P1, 2026-11-11) -----------------------------------------------------------------------
+# Is a point taught under (recId, recSource) in the frame of the datum in force (nowId, nowSource)? Every consumer asks this one
+# function: the run check's warnings (Test-RunOtherDatum, cycle.ps1), the visit and tip-preview answers, the board surface, the
+# fiducials, the coverage table, the frame check. The page has the same function, datumFrameVerdict, and scripts/fixtures/
+# datum_frame_cases.json is the table both are run against (scripts/test_frame_identity.ps1 and scripts/test_frame_page.mjs), so
+# the two cannot drift apart without a test failing. The answer is a verdict, never a refusal: a point in another frame is SHOWN,
+# not refused and never re-based (docs/SAFETY-RESIDUALS.md, step 15), and nothing here shifts a stored point.
+#   no_datum             nothing in force: nothing to compare with (neither same nor other).
+#   same_id              the ids are equal: a home-switch frame's stable id, or the very datum event of a mark or a corner reference.
+#   same_unsigned        both are home-switch frames and the record's id is NOT a stable one: it was taught before home-switch datums
+#                        had a stable id, when every Reset made a random one. Taken as the same frame (what the vendor-era rule said),
+#                        and named «unsigned»: nothing vouches that the homing setup was the same then.
+#   other_frame_changed  both are home-switch frames, the record's id is a stable one and it differs: the homing setup (a sensor, a gap,
+#                        a stroke, x_sign, a scale, the stop position after homing, the creep speed) is not what it was when the point was taught.
+#   other_event          the same one-off source (mark / corner_manual) but another datum event: not reproducible.
+#   other_source         the sources differ, or the record's is unknown (an id that is not a stable one, with no source), or the
+#                        record has no id at all (it cannot be said which frame it was taught in).
+# A record with no source but a stable id ("sh-...") is a home-switch record: the id says what the source would. The board's touch
+# points and the fiducials store no datum_source, so this is how they are judged.
+# ⚠ Not a safety function. It decides what is SHOWN as stale; it makes no position right and refuses no move. Residuals, restated: the
+# E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or drive-enforced travel limit; racking (Y1
+# against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven. The homing repeatability
+# is NOT MEASURED: «same frame» means the same corner to within a number nobody has measured yet.
+function Test-DatumIdStable([string]$id) {
+    return $id.StartsWith("sh-", [System.StringComparison]::Ordinal)
+}
+function Get-DatumFrameVerdict([string]$recId, [string]$recSource, [string]$nowId, [string]$nowSource) {
+    $v = @{ how = "other_source"; same = $false; other = $true; unsigned = $false; why = "" }
+    if ($nowId -eq "") {
+        $v.how = "no_datum"; $v.other = $false
+        $v.why = "no datum is in force, so nothing can be compared"
+        return $v
+    }
+    if ($recId -ceq $nowId) {
+        $v.how = "same_id"; $v.same = $true; $v.other = $false
+        return $v
+    }
+    # A record with no datum id at all cannot be said to be in any frame (a hand-edited file, or a record that never had one): shown as
+    # another source, never as «unsigned», which is for a record that HAS an id from before the ids were stable.
+    if ($recId -eq "") {
+        $v.why = "it carries no datum id, so it cannot be said which frame it was taught in"
+        return $v
+    }
+    $recSrc = $recSource
+    if ($recSrc -eq "" -and (Test-DatumIdStable $recId)) { $recSrc = "switch_home" }
+    if ($recSrc -ceq "switch_home" -and $nowSource -ceq "switch_home") {
+        if (Test-DatumIdStable $recId) {
+            $v.how = "other_frame_changed"
+            $v.why = "the homing setup changed since it was taught (the home-switch frame it was taught in has another signature than the one in force)"
+            return $v
+        }
+        $v.how = "same_unsigned"; $v.same = $true; $v.other = $false; $v.unsigned = $true
+        $v.why = "it was taught before home-switch datums had a stable id: taken as the same frame, unsigned"
+        return $v
+    }
+    if ($recSrc -ceq $nowSource -and $recSrc -ne "") {
+        $v.how = "other_event"
+        $v.why = ("it was taught under another datum of the same kind (" + $recSrc + "), and such a datum is not reproducible")
+        return $v
+    }
+    $recSrcText = $(if ($recSrc -eq "") { "unknown" } else { $recSrc })
+    $v.why = ("it was taught under a datum from another source (" + $recSrcText + ") than the one in force (" + $(if ($nowSource -eq "") { "unknown" } else { $nowSource }) + ")")
+    return $v
+}
+# True when the record is in the frame in force (same_id or same_unsigned); false for other and for no datum.
+function Test-DatumSameFrame([string]$recId, [string]$recSource, [string]$nowId, [string]$nowSource) {
+    return [bool](Get-DatumFrameVerdict $recId $recSource $nowId $nowSource).same
 }
 
 # A feeder record as it is when nothing is known about the feeder yet. Taught fields are null until the operator teaches them.
@@ -4046,11 +4182,12 @@ function Get-GantryPositionMm {
     $p0 = Read-ZmcInteger "?DPOS(0)"
     $p1 = Read-ZmcInteger "?DPOS(1)"
     if ($null -eq $p0 -or $null -eq $p1) {
-        return @{ ok = $false; text = "ZMC not answering: the gantry position (?DPOS) could not be read. Nothing was written."; code = "gantry_position_unread"; x_mm = 0.0; y_mm = 0.0 }
+        return @{ ok = $false; text = "ZMC not answering: the gantry position (?DPOS) could not be read. Nothing was written."; code = "gantry_position_unread"; x_mm = 0.0; y_mm = 0.0; px = [long]0; py = [long]0 }
     }
     $x = [double]$cal.x_sign * [double]$p0 / [double]$cal.pulses_per_mm_x
     $y = [double]$p1 / [double]$cal.pulses_per_mm_y
-    return @{ ok = $true; text = ""; code = ""; x_mm = $x; y_mm = $y }
+    # px, py: the same two counters as read, in pulses (P1 fix round: the reference check compares them with the pulses of the last commanded move).
+    return @{ ok = $true; text = ""; code = ""; x_mm = $x; y_mm = $y; px = [long]$p0; py = [long]$p1 }
 }
 
 # A refusal sentence when the gantry point is outside the soft limits, or ''. Refuse, never clamp.
@@ -4255,14 +4392,19 @@ function Get-HullDistance([double]$x, [double]$y, $hull) {
 # point's depth is referred with its nozzle's tip delta (ref = depth - delta). A point whose nozzle has no tip delta is left
 # out and counted. Three usable points that are not collinear are needed. Returns a, b, c, hull (of the usable points), used,
 # untipped (left out for no tip), datum_mismatch (used, but touched under another datum: shown, not refused), problem and why.
-function Get-BoardPlane($cycle, [string]$datumId = "") {
-    $out = @{ a = 0.0; b = 0.0; c = 0.0; hull = @(); used = 0; untipped = 0; datum_mismatch = 0; problem = ""; why = "" }
+function Get-BoardPlane($cycle, [string]$datumId = "", [string]$datumSource = "") {
+    $out = @{ a = 0.0; b = 0.0; c = 0.0; hull = @(); used = 0; untipped = 0; datum_mismatch = 0; datum_mismatch_hows = @(); problem = ""; why = "" }
     $rows = New-Object System.Collections.ArrayList
     foreach ($p in @($cycle.board.points)) {
         $tip = Get-TipDelta ([int]$p.nozzle) $cycle
         if ($tip.problem) { $out.untipped++; continue }
         [void]$rows.Add([pscustomobject]@{ X = [double]$p.x_mm; Y = [double]$p.y_mm; Z = ([double]$p.depth_mm - [double]$tip.mm) })
-        if ($datumId -ne "" -and [string]$p.datum_id -ne $datumId) { $out.datum_mismatch++ }
+        # P1: the shared comparison. A touch point stores no datum_source (its schema is unchanged), so it is judged by its id: a stable
+        # home-switch id says what its source was; an older, random id with no source cannot be told from another frame and is counted.
+        if ($datumId -ne "") {
+            $bv = Get-DatumFrameVerdict ([string]$p.datum_id) "" $datumId $datumSource
+            if ($bv.other) { $out.datum_mismatch++; $out.datum_mismatch_hows += [string]$bv.how }
+        }
     }
     $out.used = $rows.Count
     if ($rows.Count -lt 3) {
@@ -4525,9 +4667,329 @@ function Invoke-FeederVisit([string]$idText) {
     if ($null -eq $rec -or $null -eq $rec.x_mm) { return (New-CycleProblem ("feeder " + $fd + " has no taught position yet - teach it first") "feeder_not_taught") }
     $refusal = Start-GantryMoveTo ([double]$rec.x_mm) ([double]$rec.y_mm) 0
     if ($null -ne $refusal) { return (New-CycleFailure ([string]$refusal.text) ([string]$refusal.code)) }
+    # P1: the shared comparison (Get-DatumFrameVerdict). A record taught under a datum that is not the one in force is named, with why; one
+    # taught before home-switch datums had a stable id is accepted as the same frame and named «unsigned». Nothing is refused or shifted.
     $note = ""
-    if ([string]$rec.datum_id -ne [string]$machineState.datum_id) { $note = " (taught under datum " + [string]$rec.datum_id + ", the current datum is " + [string]$machineState.datum_id + ")" }
+    $fv = Get-DatumFrameVerdict ([string]$rec.datum_id) ([string]$rec.datum_source) ([string]$machineState.datum_id) ([string]$machineState.datum_source)
+    if ($fv.other) { $note = " (taught under datum " + [string]$rec.datum_id + ", the current datum is " + [string]$machineState.datum_id + ": " + $fv.why + ")" }
+    elseif ($fv.unsigned) { $note = " (" + $fv.why + ")" }
     return (New-CycleSuccess ("Feeder " + $fd + ": the top camera is moving to the pocket at X " + (Format-CycleNum $rec.x_mm) + ", Y " + (Format-CycleNum $rec.y_mm) + " mm" + $note))
+}
+
+# ---- The reference check (P1, 2026-11-11): what turns «the frame stays the same» into a measured number ------------------------------
+# After a Reset the home-switch datum is the SAME FRAME as before (New-DatumIdentity), but nobody has measured how closely it is the same PLACE:
+# the homing repeatability (the switch's edge, the creep, the belt) is NOT MEASURED. This check measures it, one Reset at a time. The operator
+# centres the top camera on the pocket of a feeder that was taught BEFORE this Reset and presses the button; the server reads the gantry
+# counter, as the teach does, and records (dx, dy) = the counter now less the taught point, in mm. That number is the sum of three things it
+# cannot tell apart, and the page says so: how far this Reset's origin is from the one the point was taught under, the operator's eye-centring
+# error TWICE (once when the point was taught, once now), and the counter's scale on a small figure (mm = pulses / pulses_per_mm).
+# It is READ-ONLY on the machine and on every stored point. It moves nothing, sends nothing, writes no counter, and NO taught point is shifted,
+# re-based or corrected by it, ever: the only things it writes are frame-checks.json (its own series) and a frame.check journal event. What to do
+# about a number it shows is the owner's decision. It needs what a teach needs (armed, the gantry live, a datum, axes idle, no off-target move)
+# and one thing more: the datum must come from the home switches (a mark or a hand-pushed corner is not the homing the check is about).
+# It is refused, with nothing recorded, when:
+#   - the feeder has no taught position;
+#   - the feeder was taught in another FRAME than the one in force (the shared comparison, Get-DatumFrameVerdict): the number would be the
+#     change of frame, not the repeatability of a Reset;
+#   - no Reset lies between the teach and now (the feeder's taught_at is not before this datum's datum_at): the counter would be compared with
+#     the very reading that taught it;
+#   - the counter is more than $max_mm from the point: that is not a repeatability figure (the camera is on another pocket, or the frame is far
+#     out). The refusal states the figures, so a real fault is shown, but nothing is recorded.
+# "Measured" is claimed only once the checks cover enough DISTINCT Resets (measured_min_resets): several checks after one Reset share that Reset's
+# offset, so they are averaged into one value per Reset before the minimum, the maximum and the spread are taken, and they never count as
+# independent samples. Below that the numbers are shown as preliminary and the label stays «not measured».
+# The figure is the spread of (this Reset's offset less the offset of the Reset the feeder was taught in). It is the repeatability only when the
+# checks are made against points taught in one Reset; checks against feeders taught in different Resets add the spread of the teaching Resets.
+# frame-checks.json keeps the newest `keep` checks (the oldest drops off a full file); it is a measurement series, machine data, not configuration.
+# ⚠ Not a safety function, and it adds none: a small number here does not make any position right and a large one stops nothing. Residuals,
+# restated: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; no external device
+# monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in this host); racking (Y1
+# against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+function Get-FrameCheckLimits {
+    return [ordered]@{ max_mm = 5.0; keep = 200; list = 20; measured_min_resets = 5 }
+}
+
+function Get-FrameCheckKeys {
+    return @('at', 'feeder', 'dx_mm', 'dy_mm', 'r_mm', 'feeder_x_mm', 'feeder_y_mm', 'gantry_x_mm', 'gantry_y_mm', 'taught_at', 'datum_id', 'datum_event_id', 'datum_source', 'datum_stable', 'datum_at', 'frame_verdict')
+}
+
+# One check of frame-checks.json, every field present (nothing is defaulted: a check with no Reset id cannot be counted) and valid.
+function Test-FrameCheckRecordShape($rec) {
+    if (-not (($rec -is [System.Collections.IDictionary]) -or ($rec -is [System.Management.Automation.PSCustomObject]))) { return "the check is not an object" }
+    $keys = Get-FrameCheckKeys
+    $uk = Test-CycleKnownKeys $rec $keys ""
+    if ($uk) { return $uk }
+    $rq = Test-CycleRequired $rec $keys ""
+    if ($rq) { return $rq }
+    $checks = @(
+        (Test-CycleField $rec 'at' 'text'),
+        (Test-CycleField $rec 'feeder' 'integer' 1 $cycleFeederCount),
+        (Test-CycleField $rec 'dx_mm' 'number' -2000 2000),
+        (Test-CycleField $rec 'dy_mm' 'number' -2000 2000),
+        (Test-CycleField $rec 'r_mm' 'number' 0 4000),
+        (Test-CycleField $rec 'feeder_x_mm' 'number' -2000 2000),
+        (Test-CycleField $rec 'feeder_y_mm' 'number' -2000 2000),
+        (Test-CycleField $rec 'gantry_x_mm' 'number' -2000 2000),
+        (Test-CycleField $rec 'gantry_y_mm' 'number' -2000 2000),
+        (Test-CycleField $rec 'taught_at' 'text'),
+        (Test-CycleField $rec 'datum_id' 'text'),
+        (Test-CycleField $rec 'datum_event_id' 'text'),
+        (Test-CycleField $rec 'datum_source' 'text'),
+        (Test-CycleField $rec 'datum_stable' 'bool'),
+        (Test-CycleField $rec 'datum_at' 'text'),
+        (Test-CycleChoice $rec 'frame_verdict' @('same_id', 'same_unsigned'))
+    )
+    foreach ($c in $checks) { if ($c) { return $c } }
+    return ""
+}
+
+# Checks frame-checks.json: an object of version 1 with a list of checks, each passing Test-FrameCheckRecordShape. A list that is absent, or
+# empty (a one-element list comes back from the JSON reader as the element itself, an empty one as nothing: both are read as lists).
+function Test-FrameChecksShape($d) {
+    $uk = Test-CycleKnownKeys $d @('version', 'checks') ""
+    if ($uk) { return $uk }
+    if (-not (Test-CycleHas $d 'checks')) { return "" }
+    # Read straight from the object, not through Get-CycleValue: a function's return unrolls a list, so a list holding one null came back as
+    # nothing, and was read as an empty series instead of refused.
+    if ($d -is [System.Collections.IDictionary]) { $c = $d['checks'] } else { $c = $d.PSObject.Properties['checks'].Value }
+    if ($null -eq $c) { return "" }
+    $list = @($c)
+    $lim = Get-FrameCheckLimits
+    if ($list.Count -gt [int]$lim.keep) { return ("checks holds " + $list.Count + ", more than " + $lim.keep) }
+    $i = 0
+    foreach ($r in $list) {
+        $i++
+        if ($null -eq $r) { return ("check " + $i + " is null") }
+        $why = Test-FrameCheckRecordShape $r
+        if ($why) { return ("check " + $i + ": " + $why) }
+    }
+    return ""
+}
+
+# A check with every field, as the server writes it (numbers as numbers, the times as the text it wrote).
+function Complete-FrameCheckRecord($rec) {
+    $out = [ordered]@{}
+    foreach ($k in (Get-FrameCheckKeys)) {
+        $v = ConvertTo-CycleStored (Get-CycleValue $rec $k)
+        if ($k -in @('dx_mm', 'dy_mm', 'r_mm', 'feeder_x_mm', 'feeder_y_mm', 'gantry_x_mm', 'gantry_y_mm')) { $v = [double]$v }
+        elseif ($k -eq 'feeder') { $v = [int]$v }
+        elseif ($k -eq 'datum_stable') { $v = [bool]$v }
+        else { $v = [string]$v }
+        $out[$k] = $v
+    }
+    return $out
+}
+
+# frame-checks.json with every check complete, oldest first. $d is a checked file's data, or $null for the empty series.
+function Complete-FrameChecksData($d) {
+    $list = @()
+    if ($null -ne $d) {
+        $src = Get-CycleValue $d 'checks'
+        if ($null -ne $src) { foreach ($r in @($src)) { $list += ,(Complete-FrameCheckRecord $r) } }
+    }
+    return [ordered]@{ version = 1; checks = $list }
+}
+
+# frame-checks.json as the server reads it: data (complete), exists and problem. Nothing is written by reading it. A file that is there and
+# cannot be read is REFUSED and never replaced (Read-DataFile's rule), so a check is never written over a series the server cannot read.
+function Get-FrameChecksState {
+    $r = Read-DataFile $frameChecksFile "frame-checks.json"
+    $out = @{ exists = $r.exists; data = (Complete-FrameChecksData $null); problem = $r.problem }
+    if ($r.problem -ne "" -or $null -eq $r.data) { return $out }
+    $why = Test-FrameChecksShape $r.data
+    if ($why) { $out.problem = ("frame-checks.json is not read: " + $why + " - not replaced"); return $out }
+    $out.data = Complete-FrameChecksData $r.data
+    return $out
+}
+
+# A time the files hold ("o" text, or a DateTime the JSON reader made of it) as a UTC DateTime, or $null when it is not a time.
+function ConvertTo-FrameCheckTime($t) {
+    if ($null -eq $t) { return $null }
+    if ($t -is [datetime]) { return ([datetime]$t).ToUniversalTime() }
+    $d = [datetime]::MinValue
+    if ([datetime]::TryParse([string]$t, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$d)) { return $d.ToUniversalTime() }
+    return $null
+}
+
+# A signed figure for a message, three decimals, the invariant culture.
+function Format-FrameCheckNum([double]$v) {
+    return $v.ToString("+0.000;-0.000;0.000", [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# The minimum, maximum, mean and sample standard deviation (n - 1) of a list of numbers, rounded to three decimals; the spread is $null
+# for fewer than two numbers (one number has none), and the whole answer is $null for none.
+function Get-FrameCheckStats($values) {
+    $v = @($values | ForEach-Object { [double]$_ })
+    if ($v.Count -eq 0) { return $null }
+    $min = $v[0]; $max = $v[0]; $sum = 0.0
+    foreach ($x in $v) { if ($x -lt $min) { $min = $x }; if ($x -gt $max) { $max = $x }; $sum += $x }
+    $mean = $sum / $v.Count
+    $std = $null
+    if ($v.Count -ge 2) {
+        $ss = 0.0
+        foreach ($x in $v) { $ss += ($x - $mean) * ($x - $mean) }
+        $std = [Math]::Round([Math]::Sqrt($ss / ($v.Count - 1)), 3)
+    }
+    return [ordered]@{ n = $v.Count; min = [Math]::Round($min, 3); max = [Math]::Round($max, 3); mean = [Math]::Round($mean, 3); std = $std }
+}
+
+# What the series says. Only checks made under a datum from the home switches AND against a point taught in this frame (verdict same_id) count (they
+# are all that Invoke-FrameCheck writes; a hand-edited file with another source or verdict is kept and shown, counted in `excluded`, never pooled).
+# One value per distinct Reset (datum_event_id): the mean of that Reset's checks.
+# measured is true only when those Resets number at least measured_min_resets; below that dx, dy and worst_mm are preliminary.
+function Get-FrameCheckSummary($checks) {
+    $lim = Get-FrameCheckLimits
+    $byReset = [ordered]@{}
+    $total = 0
+    $excluded = 0
+    foreach ($c in @($checks)) {
+        $total++
+        # P1 fix round: only a check made against a point taught IN THIS FRAME (same_id: its own stable id is the one in force) is a sample
+        # of what a Reset does. A check with another verdict (same_unsigned, which this server no longer writes but a file may hold) cannot
+        # show that the homing setup was the same at the teach, so it is listed and counted in `excluded`, never pooled.
+        if ([string]$c.datum_source -cne "switch_home" -or [string]$c.frame_verdict -cne "same_id") { $excluded++; continue }
+        $e = [string]$c.datum_event_id
+        if (-not $byReset.Contains($e)) { $byReset[$e] = @{ sx = 0.0; sy = 0.0; k = 0 } }
+        $g = $byReset[$e]
+        $g.sx = $g.sx + [double]$c.dx_mm
+        $g.sy = $g.sy + [double]$c.dy_mm
+        $g.k = $g.k + 1
+    }
+    $resets = $byReset.Count
+    $out = [ordered]@{
+        checks = $total; excluded = $excluded; resets = $resets; min_resets = [int]$lim.measured_min_resets
+        measured = ($resets -ge [int]$lim.measured_min_resets)
+        dx = $null; dy = $null; worst_mm = $null
+    }
+    if ($resets -ge 1) {
+        $xs = @(); $ys = @(); $worst = 0.0
+        foreach ($e in $byReset.Keys) {
+            $g = $byReset[$e]
+            $mx = $g.sx / $g.k
+            $my = $g.sy / $g.k
+            $xs += $mx; $ys += $my
+            $r = [Math]::Sqrt($mx * $mx + $my * $my)
+            if ($r -gt $worst) { $worst = $r }
+        }
+        $out.dx = Get-FrameCheckStats $xs
+        $out.dy = Get-FrameCheckStats $ys
+        $out.worst_mm = [Math]::Round($worst, 3)
+    }
+    return $out
+}
+
+# The identity of the frame in force, as the page and the answers show it. kind: none (no datum), home_switch (a stable signature) or one_off.
+function Get-FrameIdentityView {
+    $kind = "none"
+    if ([bool]$machineState.datum_set) { $kind = $(if ([bool]$machineState.datum_stable) { "home_switch" } else { "one_off" }) }
+    return [ordered]@{
+        kind = $kind; datum_set = [bool]$machineState.datum_set
+        datum_id = [string]$machineState.datum_id; datum_event_id = [string]$machineState.datum_event_id
+        datum_source = [string]$machineState.datum_source; datum_stable = [bool]$machineState.datum_stable
+        datum_at = $machineState.datum_at; signature = $script:datumSignature
+    }
+}
+
+# GET /api/frame/checks: the frame in force, the limits, the newest checks (newest first) and what the series says. A read: no ZMC call, no write.
+function Get-FrameChecksView {
+    $st = Get-FrameChecksState
+    $lim = Get-FrameCheckLimits
+    $all = @($st.data.checks)
+    $listed = @()
+    $stop = [Math]::Max(0, $all.Count - [int]$lim.list)
+    for ($i = $all.Count - 1; $i -ge $stop; $i--) { $listed += ,$all[$i] }
+    return [ordered]@{
+        file = "frame-checks.json"; exists = [bool]$st.exists; problem = [string]$st.problem
+        frame = (Get-FrameIdentityView)
+        limits = $lim
+        count = $all.Count
+        checks = $listed
+        summary = (Get-FrameCheckSummary $all)
+        shifts_nothing = $true
+    }
+}
+
+# The reference check of feeder n (POST /api/frame/check?feeder=n). See the block above for what it measures and when it is refused. Returns
+# @{ ok; text; code; message; check } like the other cycle work; a refusal says nothing was recorded, and records nothing.
+function Invoke-FrameCheck([string]$idText) {
+    $id = Read-CycleInteger $idText 1 $cycleFeederCount "feeder"
+    if (-not $id.ok) { return (New-CycleProblem $id.why "feeder_id") }
+    $fd = [int]$id.value
+    $gate = Get-GantryReadyProblem
+    if ($null -ne $gate) { return (New-CycleFailure ([string]$gate.text) ([string]$gate.code)) }
+    $off = Get-GantryOffTargetRefusal
+    if ($null -ne $off) { return (New-CycleFailure ([string]$off.text) ([string]$off.code)) }
+    if ([string]$machineState.datum_source -cne "switch_home") {
+        return (New-CycleProblem ("the datum in force did not come from the home switches (it is " + [string]$machineState.datum_source + "), and the reference check measures the repeatability of a Reset - press Reset first") "frame_check_not_home_switch")
+    }
+    $st = Get-FeedersFileState
+    if ($st.problem) { return (New-CycleProblem $st.problem "feeders_file") }
+    $rec = $st.data.feeders[[string]$fd]
+    if ($null -eq $rec -or $null -eq $rec.x_mm -or $null -eq $rec.y_mm) { return (New-CycleProblem ("feeder " + $fd + " has no taught position yet - teach it first, then Reset, then check it") "feeder_not_taught") }
+    $fv = Get-DatumFrameVerdict ([string]$rec.datum_id) ([string]$rec.datum_source) ([string]$machineState.datum_id) ([string]$machineState.datum_source)
+    if (-not $fv.same) {
+        return (New-CycleProblem ("feeder " + $fd + " was taught in another frame than the one in force (" + $fv.why + "), so a check against it would measure the change of frame, not the repeatability of a Reset - teach it again in this frame") "frame_check_other_frame")
+    }
+    # P1 fix round (review, 2026-11-11): a feeder taught under a legacy random id is «the same frame» for the pages and the run check (what the
+    # vendor-era rule said), but for THIS check that is not enough: nothing shows that the gap, the stroke, the direction, the scale or the stop
+    # position were what they are now when it was taught, so a change of setup would sit in the figure as if it were the home switch's. The
+    # figure is refused for such a point, and the way out is the one the page already offers for a point taught in another frame: teach it
+    # again (it then carries a stable id), Reset, check.
+    if ($fv.unsigned) {
+        return (New-CycleProblem ("feeder " + $fd + " was taught before frames were signed (it carries a random datum id from the time every Reset made a new one), so nothing shows that the homing setup was the same when it was taught, and a check against it would mix a possible change of setup into the repeatability of a Reset - teach it again, then Reset, then check") "frame_check_unsigned")
+    }
+    $taughtAt = ConvertTo-FrameCheckTime $rec.taught_at
+    $datumAt = ConvertTo-FrameCheckTime $machineState.datum_at
+    if ($null -eq $taughtAt) { return (New-CycleProblem ("feeder " + $fd + " has no taught time, so it cannot be told whether a Reset lies between its teach and now - teach it again") "frame_check_no_taught_time") }
+    if ($null -eq $datumAt) { return (New-CycleProblem "the datum in force has no time, so it cannot be told whether a Reset lies after the feeder's teach - press Reset" "frame_check_no_datum_time") }
+    if ($taughtAt -ge $datumAt) {
+        return (New-CycleProblem ("feeder " + $fd + " was taught at or after the datum in force was taken: no Reset lies between its teach and now, and the check would compare the counter with the reading that taught it - press Reset, then check") "frame_check_same_reset")
+    }
+    $pos = Get-GantryPositionMm
+    if (-not $pos.ok) { return (New-CycleFailure ([string]$pos.text) ([string]$pos.code)) }
+    # P1 fix round (review, 2026-11-11), F2: the counter is a COMMANDED position (no encoder behind it). Right after a «go and look» (or any
+    # absolute move) it holds exactly the pulses the move was told to end on, so a check pressed without centring the camera would read
+    # dx = dy = 0.000 and count as a perfect Reset. A reading that is exactly the place the last commanded move ended is refused. A jog since
+    # (the operator centred by hand) clears that place (the /api/jog route), and so does every datum. This catches the one mistake the server
+    # can see; that the operator really centred by eye is the operator's word, and the page says so.
+    $lg = $script:gantryLastGoto
+    if ($null -ne $lg -and [long]$pos.px -eq [long]$lg.px -and [long]$pos.py -eq [long]$lg.py) {
+        return (New-CycleProblem ("the counter reads exactly the place the last commanded move ended (X " + (Format-CycleNum $pos.x_mm) + ", Y " + (Format-CycleNum $pos.y_mm) + " mm): that is where the gantry was told to go, not where the camera was centred on the pad, and it would be recorded as a perfect 0.000 - centre the camera on the centre of the pocket by eye (jog), then check") "frame_check_not_centred")
+    }
+    $lim = Get-FrameCheckLimits
+    $dx = [Math]::Round([double]$pos.x_mm - [double]$rec.x_mm, 3)
+    $dy = [Math]::Round([double]$pos.y_mm - [double]$rec.y_mm, 3)
+    $r = [Math]::Round([Math]::Sqrt($dx * $dx + $dy * $dy), 3)
+    if ($r -gt [double]$lim.max_mm) {
+        return (New-CycleProblem ("the counter reads " + (Format-FrameCheckNum $dx) + ", " + (Format-FrameCheckNum $dy) + " mm (" + (Format-CycleNum $r) + " mm) from feeder " + $fd + "'s taught point, more than the " + (Format-CycleNum $lim.max_mm) + " mm a repeatability figure can be - centre the camera on that pocket and check again; if it IS centred, the frame is far out (shown here, not recorded, and nothing was shifted)") "frame_check_too_far")
+    }
+    $cs = Get-FrameChecksState
+    if ($cs.problem) { return (New-CycleProblem $cs.problem "frame_checks_file") }
+    $check = [ordered]@{
+        at = (Get-Date).ToUniversalTime().ToString("o"); feeder = $fd
+        dx_mm = $dx; dy_mm = $dy; r_mm = $r
+        feeder_x_mm = [double]$rec.x_mm; feeder_y_mm = [double]$rec.y_mm
+        gantry_x_mm = [Math]::Round([double]$pos.x_mm, 3); gantry_y_mm = [Math]::Round([double]$pos.y_mm, 3)
+        taught_at = [string](ConvertTo-CycleStored $rec.taught_at)
+        datum_id = [string]$machineState.datum_id; datum_event_id = [string]$machineState.datum_event_id
+        datum_source = [string]$machineState.datum_source; datum_stable = [bool]$machineState.datum_stable
+        datum_at = [string](ConvertTo-CycleStored $machineState.datum_at)
+        frame_verdict = [string]$fv.how
+    }
+    $list = @($cs.data.checks)
+    $list += ,$check
+    while ($list.Count -gt [int]$lim.keep) { $list = @($list | Select-Object -Skip 1) }
+    $cs.data.checks = $list
+    $rb = Test-FrameChecksShape $cs.data
+    if ($rb) { return (New-CycleProblem ("the change would leave frame-checks.json unreadable (" + $rb + ")") "readback_refused") }
+    $why = Save-CycleFile $frameChecksFile $cs.data
+    if ($why) { return (New-CycleProblem $why "frame_checks_write") }
+    $sum = Get-FrameCheckSummary $list
+    $msg = "Reference check, feeder " + $fd + ": the counter reads dx " + (Format-FrameCheckNum $dx) + ", dy " + (Format-FrameCheckNum $dy) + " mm from the taught point (frame " + [string]$machineState.datum_id + ", " + [string]$machineState.datum_source + "). " + $sum.resets + " Reset(s) checked; homing repeatability " + $(if ($sum.measured) { "measured" } else { "NOT MEASURED (it needs " + $sum.min_resets + ")" }) + ". Nothing was moved and no taught point was shifted."
+    Write-Journal "frame.check" $msg @{ feeder = $fd; dx_mm = $dx; dy_mm = $dy; r_mm = $r; datum_id = [string]$machineState.datum_id; datum_event_id = [string]$machineState.datum_event_id; datum_source = [string]$machineState.datum_source; datum_stable = [bool]$machineState.datum_stable; frame_verdict = [string]$fv.how; resets = [int]$sum.resets; measured = [bool]$sum.measured } "gantry"
+    $ok = New-CycleSuccess $msg
+    $ok.check = $check
+    return $ok
 }
 
 # Moves the gantry so that nozzle n's TIP is over the given point, in gantry coordinates (the same frame as a feeder's pocket and a
@@ -4580,6 +5042,9 @@ function Invoke-TipPreview([string]$nozText, $idText, $xText, $yText) {
     # The datum the current frame is under, and the datum the pocket was taught under (a feeder only). Nothing to compare for a point.
     $curDatum = [string]$machineState.datum_id
     $feederDatum = $null
+    $feederDatumSource = $null
+    $frameHow = ""
+    $frameWhy = ""
     $datumCurrent = $true
     if ($hasId) {
         $id = Read-CycleInteger ([string]$idText) 1 $cycleFeederCount "feeder"
@@ -4593,8 +5058,13 @@ function Invoke-TipPreview([string]$nozText, $idText, $xText, $yText) {
         $py = [double]$rec.y_mm
         $kind = "feeder"
         $feederDatum = [string]$rec.datum_id
-        # Not current when no datum is set now, or when the pocket was taught under another one (the test the feeder's visit note makes too).
-        $datumCurrent = ($curDatum -ne "" -and $feederDatum -eq $curDatum)
+        $feederDatumSource = [string]$rec.datum_source
+        # Not current when no datum is set now, or when the pocket was taught in another FRAME (the test the feeder's visit note makes too: the one
+        # shared comparison, Get-DatumFrameVerdict - two Resets from the home switches are one frame; one taught before the stable id is «unsigned»).
+        $fv = Get-DatumFrameVerdict $feederDatum $feederDatumSource $curDatum ([string]$machineState.datum_source)
+        $frameHow = [string]$fv.how
+        $frameWhy = [string]$fv.why
+        $datumCurrent = ($curDatum -ne "" -and [bool]$fv.same)
     } else {
         $rx = Read-CycleNumber ([string]$xText) (-1000000.0) 1000000.0 "x"
         $ry = Read-CycleNumber ([string]$yText) (-1000000.0) 1000000.0 "y"
@@ -4619,6 +5089,9 @@ function Invoke-TipPreview([string]$nozText, $idText, $xText, $yText) {
     elseif (-not $place.offset_measured) { $msg += ": nozzle " + $noz + "'s offset is not measured" }
     if (-not $datumCurrent) {
         $msg += ". Feeder " + $fd + " was taught under datum " + $feederDatum + ", and the current datum is " + $(if ($curDatum -eq "") { "not set" } else { $curDatum }) + ": the pocket's place in this frame may have moved, so this gantry target may be off by the datum shift"
+        if ($frameWhy -ne "" -and $frameHow -ne "no_datum") { $msg += " (" + $frameWhy + ")" }
+    } elseif ($frameHow -eq "same_unsigned") {
+        $msg += ". Feeder " + $fd + " " + $frameWhy
     }
     $preview = [ordered]@{
         ok = $true; nozzle = $noz; point_kind = $kind; feeder = $fd
@@ -4626,7 +5099,8 @@ function Invoke-TipPreview([string]$nozText, $idText, $xText, $yText) {
         gantry_target = [ordered]@{ x = [Math]::Round($gx, 3); y = [Math]::Round($gy, 3) }
         tip_offset_mm = [ordered]@{ x = [Math]::Round([double]$place.x, 3); y = [Math]::Round([double]$place.y, 3) }
         tip_predicted = $true; offset_measured = [bool]$place.offset_measured; offset_reference = [bool]$place.offset_reference; soft_limit_problem = [string]$sl
-        feeder_datum_id = $feederDatum; datum_id = $curDatum; datum_current = [bool]$datumCurrent
+        feeder_datum_id = $feederDatum; feeder_datum_source = $feederDatumSource; datum_id = $curDatum; datum_source = [string]$machineState.datum_source; datum_current = [bool]$datumCurrent
+        frame_verdict = $frameHow; frame_why = $frameWhy
         motion = $false; written = $false; message = $msg
     }
     return @{ ok = $true; text = ""; code = ""; message = $msg; preview = $preview }
@@ -4985,12 +5459,13 @@ function Get-CycleView {
     $fv = Get-FeedersView
     $boardCount = @($cs.data.board.points).Count
     $plane = @{ problem = ""; used = 0; untipped = 0; datum_mismatch = 0 }
-    if ($boardCount -gt 0) { $p = Get-BoardPlane $cs.data ([string]$machineState.datum_id); $plane = @{ problem = $p.problem; used = $p.used; untipped = $p.untipped; datum_mismatch = $p.datum_mismatch; why = $p.why } }
+    if ($boardCount -gt 0) { $p = Get-BoardPlane $cs.data ([string]$machineState.datum_id) ([string]$machineState.datum_source); $plane = @{ problem = $p.problem; used = $p.used; untipped = $p.untipped; datum_mismatch = $p.datum_mismatch; why = $p.why } }
     return [ordered]@{
         file = "cycle.json"; exists = $cs.exists; problem = $cs.problem; cycle = $cs.data
         board = [ordered]@{ points = $boardCount; surface = $plane }
         feeders = $fv
         datum_id = [string]$machineState.datum_id; datum_source = [string]$machineState.datum_source
+        datum_event_id = [string]$machineState.datum_event_id; datum_stable = [bool]$machineState.datum_stable
         z_timing_in_use = [ordered]@{ base_ms = [double]$zTimingCfg.base_ms; ms_per_mm = [double]$zTimingCfg.ms_per_mm; source = [string]$zTimingCfg.source }
         z_max_down_mm = [double]$headCfg.z_max_down_mm; z_pulses_per_mm = [double]$headCfg.z_pulses_per_mm; nozzle_count = [int]$headCfg.nozzle_count
         park = (Get-ParkReport)
@@ -5036,15 +5511,24 @@ if ($feedersAtStart.problem -ne "") {
 }
 
 # Shared Live Machine State
+# The signature text of the home-switch frame the datum in force names (Get-HomeFrameSignature), $null for any other datum. Memory only.
+$script:datumSignature = $null
 $machineState = [hashtable]::Synchronized(@{
     armed = $false
     armed_by = ""
     datum_set = $false
     datum_source = $null
-    # Which datum the current gantry coordinates belong to, new at every Set-Datum, and when
-    # it was taken (UTC). Provenance only: a gantry position stored in a calibration carries
-    # it, so a position taken under an earlier Reset can be told apart. Nothing refuses on it.
+    # Which FRAME the current gantry coordinates belong to (datum_id), and when this datum was taken (UTC). A position stored in
+    # feeders.json, cycle.json or a calibration carries datum_id (and datum_source), and Test-DatumSameFrame decides whether
+    # a stored point is in the frame in force. P1 (2026-11-11): a datum from the HOME SWITCHES has a STABLE id, a signature of
+    # what places the counter's zero (New-DatumIdentity), so a Reset lands in the SAME frame and a point taught before it keeps
+    # its meaning; every other source (mark, corner_manual) is new at every Set-Datum. Nothing refuses on it.
     datum_id = $null
+    # What is new at EVERY Set-Datum, a Reset included: one id per datum EVENT. Memory only (and the datum.set journal event).
+    # A session that must notice that the machine was re-homed under it (the bottom-camera sessions) compares this one.
+    datum_event_id = $null
+    # True when datum_id is the stable signature of the home-switch frame (datum_source switch_home), false for a one-off id.
+    datum_stable = $false
     datum_at = $null
     moving = $false
     # "armed" = the operator authorised motion (head, feeders, conveyor). The gantry drives are
@@ -5998,6 +6482,10 @@ function Start-GantryMoveTo([double]$x, [double]$y, [double]$capMmS = 0) {
     if ($dy -ne 0) { $predY = Get-TrapezoidMs ([Math]::Abs($dy) / $ppmY) $vY.v $vY.acc $vY.dec }
     $pred = [Math]::Max($predX, $predY)
     $script:gantryTarget = @{ px = $tx; py = $ty; t0 = $t0; predictedMs = $pred; deadlineMs = ($t0 + 1000.0 + 2.0 * $pred) }
+    # Where this COMMANDED move ends, in pulses (P1 fix round, 2026-11-11). The reference check (Invoke-FrameCheck) refuses a reading that is
+    # exactly this place: the counter then holds what was commanded, not where the operator centred the camera. Memory only; cleared by a jog
+    # (the operator moved the gantry by hand since) and by every datum.
+    $script:gantryLastGoto = @{ px = $tx; py = $ty }
     $machineState.last = "Moved to absolute X=$x mm, Y=$y mm"
     return $null
 }
@@ -6314,6 +6802,89 @@ function Invoke-PurgePulse([int]$noz, [string]$msText) {
 #   "switch_home"   - the controller found both home switches. The only self-sufficient one.
 #   "mark"          - recovered from the reference mark by the top camera, no motion.
 #   "corner_manual" - the gantry was pushed into the rear-right corner by hand.
+# ---- The identity of a datum (P1, 2026-11-11) ------------------------------------------------------------------------------
+# A datum has two ids, and they answer two different questions.
+#   datum_id       WHICH FRAME the counters are in: what a stored point is compared with (Test-DatumSameFrame).
+#   datum_event_id WHICH SET-DATUM CALL made them: new every time, a Reset included.
+# Until P1 both were one random id, new at every Set-Datum. That made every Reset a new "datum", so every taught point (80 feeders, the
+# reject station, the board touches) was called «another datum» after each Reset or restart, a warning that fires every day and is
+# read by nobody. A Reset from the home switches does not land on the same PULSE (its repeatability has never been measured: the
+# reference check, POST /api/frame/check, is what measures it), but it lands in the same FRAME: the same switch edges name the same
+# corner. So a home-switch datum's datum_id is a SIGNATURE of what places the counter's origin, and two Resets with the same setup
+# are the same frame. mark and corner_manual datums are not reproducible, so each keeps a one-off id.
+#
+# WHAT PLACES THE ORIGIN, read off the homing cycle (the Reset route, Invoke-GantryHome, Get-HomedCoordinate): the counter is written
+# so that the point where the home input CLEARS on the creep reads the homed coordinate (Get-HomedCoordinate: the stroke less the gap
+# at the end the switch is, or the gap), in the corner frame, through x_sign and the pulses per mm. So the signature holds: which
+# input each home switch is on, the raw level each reads while triggered (the home search compares the input with it to tell which EDGE of the
+# switch it is on, so a flipped level lands the origin on the other edge: added by the P1 review round, which is why the text starts v=2),
+# which end each is at, each gap, each stroke, x_sign, the pulses per mm, the stop position after the homing (see below) and the creep speed
+# (the edge is found while creeping, so its place leans on that speed). Change any and the frame is taken to have moved, and every point
+# taught under the old value is STALE (a different id, so Test-DatumSameFrame says «other»). A v=1 id, if one was ever stored, therefore reads
+# as another frame: the safe direction.
+# THE STOP POSITION after the homing (homing.x_stop_from_home_mm / y_stop_from_home_mm) IS in the signature, because the owner's rule for
+# this change is that a changed stop position MUST make the taught points stale. ⚠ Read honestly, the homing code does not say it moves them:
+# the counters are named at the sensor's corner (Reset, step 4) before the gantry goes out to the stop position (step 5), so on that reading
+# the stop position only decides where the gantry WAITS. It is kept in anyway, on purpose: a stale flag raised for a figure that did not
+# move the frame costs one re-teach, and a flag NOT raised for one that did would leave a mis-placed part with nothing said. Nobody has
+# measured which it is (the reference check measures what a Reset does to a point, not what a changed stop position does). If the owner
+# decides the stop position is not a frame input, it is two lines here, one test and a new signature version.
+# WHAT DOES NOT: the soft limits (a limit is not where the origin is) and the park position (a station, taught on its own).
+# What it cannot see: a switch moved, a flag bent, a belt that slipped, a counter that lost pulses. The reference check measures the
+# sum of those after a Reset; nothing here detects them.
+# ⚠ Not a safety function, and it adds none: it makes a Reset's frame comparable, it does not make a position right. Residuals,
+# restated: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; no external
+# device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in this host);
+# racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift
+# is unproven. The homing repeatability is NOT MEASURED.
+# The values of the signature as text, "key=value;...", in the invariant culture, starting "v=2": a signature that gains or loses a
+# field is a new version and every id changes (documented, deliberate). Pure: it reads its two arguments ($cal and $homingCfg).
+function Get-HomeFrameSignature($calCfg, $homeCfg) {
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $fmt = {
+        param($v)
+        if ($null -eq $v) { return "null" }
+        if ($v -is [bool]) { return $(if ($v) { "true" } else { "false" }) }
+        if ($v -is [ValueType] -and -not ($v -is [char])) {
+            try { $d = [double]$v } catch { return "nan" }
+            if ($d -eq 0) { return "0" }
+            return $d.ToString("R", $inv)
+        }
+        return [string]$v
+    }
+    $pairs = @(
+        @('x_sensor_in', $homeCfg.x_datum_in), @('y_sensor_in', $homeCfg.y1_datum_in),
+        @('x_sensor_level', $homeCfg.x_home_active_level), @('y_sensor_level', $homeCfg.y1_home_active_level),
+        @('x_home_dir', $homeCfg.x_home_dir), @('y_home_dir', $homeCfg.y_home_dir),
+        @('x_home_gap_mm', $homeCfg.x_home_gap_mm), @('y_home_gap_mm', $homeCfg.y_home_gap_mm),
+        @('x_stroke_mm', $calCfg.x_total_stroke_mm), @('y_stroke_mm', $calCfg.y_total_stroke_mm),
+        @('x_sign', $calCfg.x_sign),
+        @('x_pulses_per_mm', $calCfg.pulses_per_mm_x), @('y_pulses_per_mm', $calCfg.pulses_per_mm_y),
+        @('x_stop_from_home_mm', $homeCfg.x_stop_from_home_mm), @('y_stop_from_home_mm', $homeCfg.y_stop_from_home_mm),
+        @('creep_speed', $homeCfg.creep_speed)
+    )
+    $parts = @('v=2')
+    foreach ($p in $pairs) { $parts += ($p[0] + "=" + (& $fmt $p[1])) }
+    return ($parts -join ";")
+}
+
+# The identity a datum taken now from `source` gets: @{ id; event_id; stable; signature }. event_id is new every call. id is the
+# home-switch frame's signature hash ("sh-" and ten hex digits of the SHA-256 of Get-HomeFrameSignature) for source switch_home, and
+# the event id itself for any other source. Reads its three arguments, writes nothing, sends nothing.
+function New-DatumIdentity([string]$source, $calCfg, $homeCfg) {
+    $event = [guid]::NewGuid().ToString("N").Substring(0, 12)
+    $out = @{ id = $event; event_id = $event; stable = $false; signature = $null }
+    if ($source -ceq "switch_home") {
+        $sig = Get-HomeFrameSignature $calCfg $homeCfg
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { $hash = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($sig)) } finally { $sha.Dispose() }
+        $out.id = "sh-" + ([System.BitConverter]::ToString($hash)).Replace("-", "").ToLowerInvariant().Substring(0, 10)
+        $out.stable = $true
+        $out.signature = $sig
+    }
+    return $out
+}
+
 function Set-Datum([double]$xMm, [double]$yMm, [string]$source = "corner_manual") {
     Zmc-Exec "STOPTASK 0" | Out-Null
     foreach ($ax in 0, 1, 2) { Zmc-Exec "BASE($ax)" | Out-Null; Zmc-Exec "UNITS=1" | Out-Null }
@@ -6325,17 +6896,24 @@ function Set-Datum([double]$xMm, [double]$yMm, [string]$source = "corner_manual"
     # A datum sets the carriage's position again, so it lifts the refusal of an off-target move (Get-GantryOffTargetRefusal;
     # production-cycle plan step 12, review of 2026-10-21). Every datum route comes through here.
     $script:gantryOffTarget = $null
-    # A new identity for every datum, even one taken at the same place: a Reset lands within the
-    # homing repeatability, not on the same pulse, so a position from before it is not one from
-    # after it. Provenance only.
-    $machineState.datum_id = [guid]::NewGuid().ToString("N").Substring(0, 12)
+    $script:gantryLastGoto = $null
+    # The identity (New-DatumIdentity, P1 2026-11-11). It used to be a new random id for every datum, "because a Reset lands within the
+    # homing repeatability, not on the same pulse, so a position from before it is not one from after it". That REVERSAL is recorded
+    # in docs/SAFETY-RESIDUALS.md (2026-11-11): a Reset from the home switches is the same FRAME, within a repeatability nobody has
+    # measured (the reference check measures it), so its datum_id is the frame's stable signature; the per-event uniqueness this
+    # comment used to speak of is datum_event_id, new at every call, in memory and in the datum.set journal event.
+    $ident = New-DatumIdentity $source $cal $homingCfg
+    $machineState.datum_id = [string]$ident.id
+    $machineState.datum_event_id = [string]$ident.event_id
+    $machineState.datum_stable = [bool]$ident.stable
+    $script:datumSignature = $ident.signature
     $machineState.datum_at = (Get-Date).ToUniversalTime().ToString("o")
     # How many limit reports the gantry board had made when this datum was set (step 21 review): a stop recovery forgives the reports made before
     # the datum of its Reset, which re-homed the gantry, and none after it. Memory only.
     $dlt = [long]0
     if ($null -ne $script:boardLimitTokens) { $dlt = [long]$script:boardLimitTokens }
     $script:datumLimitTokens = $dlt
-    Write-Journal "datum.set" $source @{ source = $source; id = $machineState.datum_id; x_mm = $xMm; y_mm = $yMm } "gantry"
+    Write-Journal "datum.set" $source @{ source = $source; id = $machineState.datum_id; event_id = $machineState.datum_event_id; stable = [bool]$machineState.datum_stable; signature = $ident.signature; x_mm = $xMm; y_mm = $yMm } "gantry"
 }
 
 # Write the three gantry position counters, in pulses, with the Y2 link OUT of the way: the
@@ -6474,6 +7052,9 @@ $script:gantryLastOutcome = $null
 # refused (Get-GantryOffTargetRefusal) until Set-Datum sets the datum again (production-cycle plan step 12, review of
 # 2026-10-21). Nothing is stopped by it.
 $script:gantryOffTarget = $null
+# The pulses at which the last COMMANDED move to a point (Start-GantryMoveTo) ended, @{ px; py }, or $null (P1 fix round, 2026-11-11). Read only by the
+# reference check, which refuses a counter that is exactly there. Cleared by a jog and by every Set-Datum. It decides no motion.
+$script:gantryLastGoto = $null
 # The first refusal of a ZMC write in the current profile or base write (Note-ZmcWrite), or $null. Read and cleared by
 # Set-GantryProfileChecked and Set-GantryBaseChecked, which refuse the move.
 $script:axisWriteRefusal = $null
@@ -8475,7 +9056,7 @@ function Get-RunBusyRefusal([string]$path, [string]$on = "") {
     if (-not $path.StartsWith("/api", $cmp)) { return $null }
     if ($path -eq "/api/stop" -or $path -eq "/api/status" -or $path.StartsWith("/api/run/", $cmp)) { return $null }
     if ($path -eq "/api/arm" -and $on -ne "1") { return $null }
-    $readOnly = @("/api/job/load", "/api/production/stats", "/api/calibration/get", "/api/feeders", "/api/cycle/data", "/api/head/z-log", "/api/machine", "/api/nozzle/tip-preview")
+    $readOnly = @("/api/job/load", "/api/production/stats", "/api/calibration/get", "/api/feeders", "/api/cycle/data", "/api/head/z-log", "/api/machine", "/api/nozzle/tip-preview", "/api/frame/checks")
     if ($readOnly -contains $path) { return $null }
     return @{ text = "Busy: a run is in progress - pause or stop it first"; code = "run_busy" }
 }
@@ -8832,6 +9413,9 @@ while ($listener.IsListening) {
                         Zmc-Exec "MOVE($pulses)"
                     }
                     $machineState.last = "Moving $axis by $mm mm (target: X=$targetX mm, Y=$targetY mm)"
+                    # P1 fix round: the operator moved the gantry by hand, so the place the last commanded move ended is no longer where the
+                    # counter is (the reference check, Invoke-FrameCheck, reads this).
+                    $script:gantryLastGoto = $null
                 }
             
                 Sync-Hardware-State
@@ -9569,6 +10153,27 @@ while ($listener.IsListening) {
                 $cr = Invoke-FeederTeach ([string]$request.QueryString["id"])
                 if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
                 Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            # ---- The reference check (P1, 2026-11-11; docs/CYCLE-DATA.md, "The frame and the reference check") -------------------------
+            # POST /api/frame/check?feeder=N reads the gantry counter (as the teach does, so it needs armed, a live gantry and a datum) and
+            # records how far it is from feeder N's taught point, after a Reset: the measurement of the homing repeatability. READ-ONLY on
+            # the machine and on every stored point: it moves nothing, sends nothing, and shifts, re-bases or corrects NO taught point. It
+            # writes frame-checks.json and a frame.check journal event, and nothing else. GET /api/frame/checks answers the series and the
+            # frame in force with no ZMC call and no write; it is on the busy allowlist as a read (Get-RunBusyRefusal), the POST is not.
+            # ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard
+            # interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge
+            # nothing; the effect of 106r on a Z lift is unproven. Not a safety function.
+            if ($urlPath -eq "/api/frame/checks" -and $method -eq "GET") { Send-Json (Get-FrameChecksView); continue }
+            if ($urlPath -eq "/api/frame/check" -and $method -eq "POST") {
+                Sync-Hardware-State
+                $cr = Invoke-FrameCheck ([string]$request.QueryString["feeder"])
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                $fa = Get-FrameChecksView
+                $fa.success = $true
+                $fa.message = [string]$cr.message
+                $fa.check = $cr.check
+                Send-Json $fa
                 continue
             }
             if ($urlPath -eq "/api/feeder/depth" -and $method -eq "POST") {
@@ -10420,9 +11025,17 @@ while ($listener.IsListening) {
                 continue
             }
 
-            # 22b. API: Re-seed uncalibrated nozzle offsets from the factory head table.
-            # Changes NOTHING on a nozzle the operator has measured: a measured offset is the
-            # authority and the factory file is only its seed. Moves nothing, energises nothing.
+            # 22b. API: Re-stamp the nozzles that are STILL EXACTLY the factory seed (P1, 2026-11-11: "saved positions stay saved").
+            # It used to overwrite every nozzle that was not `calibrated` and whose source did not begin "imprint" or "bottom camera", which
+            # took an offset measured and applied without a focus depth (apply-offsets keeps calibrated false then) and any hand edit with
+            # another source text. Now a nozzle is overwritten ONLY when Get-FactorySeedState says it is the seed: its offset_source begins
+            # with its own factory source text, its X and Y equal the factory table's, and it is not calibrated. Every other nozzle is KEPT, and
+            # the answer lists it under `kept` with the reason (code and sentence), so nothing is changed without being named. A file the
+            # operator has edited, measured or re-expressed is therefore not touched by this button at all. Nothing is written when nothing
+            # would change (no .bak churn). Moves nothing, energises nothing, and sends nothing to a board.
+            # ⚠ A factory offset is NOT measured. Residuals, restated: the E-stop is single-channel and needs a person; no external device
+            # monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the
+            # vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
             if ($urlPath -eq "/api/calibration/seed-from-factory" -and $method -eq "POST") {
                 # Read and written through the same helpers as every other writer of the file: the
                 # factory seeds are relative to nozzle 1, so they go into a nozzle_1-frame file only.
@@ -10430,32 +11043,42 @@ while ($listener.IsListening) {
                 if ($rd.problem) { Send-Refusal $rd.problem; continue }
                 $data = $rd.data
                 if (-not $data) { Send-Refusal "No calibration file yet - open the calibration tab once so it is created"; continue }
-                [void](Convert-CalibToNozzle1Frame $data)
+                $seedConverted = [bool](Convert-CalibToNozzle1Frame $data)
 
                 $seeded = @()
                 $kept = @()
+                $seedChanged = $false
                 for ($i = 1; $i -le $headCfg.nozzle_count; $i++) {
                     $nKey = "$i"
-                    $n = $data.nozzles.$nKey
-                    if (-not $n) { continue }
-                    $src = [string]$n.offset_source
-                    if ($n.calibrated -eq $true -or $src.StartsWith("imprint") -or $src.StartsWith("bottom camera")) {
-                        $kept += $i
+                    $n = $null
+                    if ($data.nozzles) { $n = $data.nozzles.$nKey }
+                    $ss = Get-FactorySeedState $n $i
+                    if (-not $ss.seed) {
+                        $kept += ,([ordered]@{ nozzle = $i; code = [string]$ss.state; reason = [string]$ss.why })
                         continue
                     }
-                    if (-not $factoryNozzleOffsetsX.ContainsKey($i)) { continue }
+                    # Exactly the seed already: re-stamped with the table's own values. Only a differing source text (a suffix the file
+                    # conversion appended) is a change; the values are equal by the test above.
+                    $wantSrc = Get-FactoryOffsetSource $i
+                    if ([string]$n.offset_source -cne $wantSrc) { $seedChanged = $true }
                     # Add-Member: an entry saved without one of these fields would throw on assignment.
                     Add-Member -InputObject $n -NotePropertyName offset_x_mm -NotePropertyValue ([Math]::Round([double]$factoryNozzleOffsetsX[$i], 3)) -Force
                     Add-Member -InputObject $n -NotePropertyName offset_y_mm -NotePropertyValue ([Math]::Round([double]$factoryNozzleOffsetsY[$i], 3)) -Force
-                    Add-Member -InputObject $n -NotePropertyName offset_source -NotePropertyValue (Get-FactoryOffsetSource $i) -Force
+                    Add-Member -InputObject $n -NotePropertyName offset_source -NotePropertyValue $wantSrc -Force
                     Add-Member -InputObject $n -NotePropertyName calibrated -NotePropertyValue $false -Force
                     $seeded += $i
                 }
-                Add-Member -InputObject $data -NotePropertyName last_updated -NotePropertyValue ((Get-Date).ToString("o")) -Force
-                $why = Write-CalibFile $data
-                if ($why) { Send-Refusal ("Calibration not saved: " + $why); continue }
-                $machineState.last = "Nozzle offsets seeded from the factory file for " + $seeded.Count + " nozzle(s); " + $kept.Count + " measured nozzle(s) left untouched"
-                Send-Json @{ success = $true; seeded = $seeded; kept_measured = $kept; message = $machineState.last }
+                $keptText = @()
+                foreach ($k in $kept) { $keptText += ("nozzle " + $k.nozzle + ": " + $k.reason) }
+                $wrote = $false
+                if ($seedChanged -or $seedConverted) {
+                    Add-Member -InputObject $data -NotePropertyName last_updated -NotePropertyValue ((Get-Date).ToString("o")) -Force
+                    $why = Write-CalibFile $data
+                    if ($why) { Send-Refusal ("Calibration not saved: " + $why); continue }
+                    $wrote = $true
+                }
+                $machineState.last = "Factory offsets: " + $seeded.Count + " nozzle(s) were still exactly the factory seed" + $(if ($wrote) { " and were re-stamped" } else { " (nothing to change, nothing written)" }) + "; " + $kept.Count + " nozzle(s) kept as they are" + $(if ($kept.Count -gt 0) { " (" + ($keptText -join "; ") + ")" } else { "" })
+                Send-Json @{ success = $true; seeded = $seeded; kept = $kept; written = $wrote; message = $machineState.last }
                 continue
             }
 
@@ -10483,10 +11106,50 @@ while ($listener.IsListening) {
                 # A body still in the old frame (a page that read the file before it was converted)
                 # is converted the same way before it is written.
                 [void](Convert-CalibToNozzle1Frame $data)
+                # P1 (2026-11-11, "saved positions stay saved"), the audit of this route. It writes the page's WHOLE copy, so a page that read
+                # the file before a measurement was applied (a second tab, a vision session's apply-offsets) would write the older figures back
+                # without a word. Two things are done about that, neither of which changes what a deliberate save does:
+                #   - a nozzle whose stored offset is a MEASUREMENT or an operator's own (calibrated, or a source that is not the factory file's:
+                #     Get-FactorySeedState) is REFUSED when the body would write it back as exactly the factory seed (nozzle_measured_to_seed). No
+                #     page flow does that on purpose: the factory seed is restored only by the seed route, which never touches such a nozzle;
+                #   - every such nozzle whose offsets, source or calibrated flag the save changes is listed in the answer (`changed`, with the
+                #     old and the new figures) and counted in the last message, so a changed measurement is never silent.
+                # Nothing else is checked here: the page remains free to save any valid calibration. A file that cannot be read is left to
+                # Write-CalibFile, which refuses it.
+                $saveChanged = @()
+                $saveCur = Read-CalibFile
+                if (-not $saveCur.problem -and $saveCur.data -and $saveCur.data.nozzles) {
+                    [void](Convert-CalibToNozzle1Frame $saveCur.data)
+                    $saveLost = ""
+                    foreach ($sp in @($data.nozzles.PSObject.Properties)) {
+                        $sk = [string]$sp.Name
+                        if ($sk -notmatch '^[0-9]{1,2}$') { continue }
+                        $si = [int]$sk
+                        $sOld = $saveCur.data.nozzles.$sk
+                        if ($null -eq $sOld -or -not (Test-NozzleOffsetIsNamed $sOld $si)) { continue }
+                        $sNew = $sp.Value
+                        # Only a MEASURED or other-sourced nozzle is refused its way back to the seed; a hand-edited one (factory source text, other
+                        # figures) is named in `changed` below but may be put back by a deliberate save (Test-NozzleOffsetIsNamed).
+                        if ((Test-NozzleOffsetIsKept $sOld $si) -and $null -ne $sNew -and (Get-FactorySeedState $sNew $si).seed) {
+                            $saveLost = "nozzle " + $si + " holds a measured or operator-set offset (" + (Get-FactorySeedState $sOld $si).why + ") and this save would turn it back into the factory seed"
+                            break
+                        }
+                        $oldTxt = (Format-CycleNum $sOld.offset_x_mm) + "," + (Format-CycleNum $sOld.offset_y_mm) + "," + [string]$sOld.offset_source + "," + [string]($sOld.calibrated -eq $true)
+                        $newTxt = $(if ($null -eq $sNew) { "gone" } else { (Format-CycleNum $sNew.offset_x_mm) + "," + (Format-CycleNum $sNew.offset_y_mm) + "," + [string]$sNew.offset_source + "," + [string]($sNew.calibrated -eq $true) })
+                        if ($oldTxt -cne $newTxt) {
+                            $saveChanged += ,([ordered]@{
+                                nozzle = $si
+                                was = [ordered]@{ offset_x_mm = $sOld.offset_x_mm; offset_y_mm = $sOld.offset_y_mm; offset_source = [string]$sOld.offset_source; calibrated = ($sOld.calibrated -eq $true) }
+                                now = $(if ($null -eq $sNew) { $null } else { [ordered]@{ offset_x_mm = $sNew.offset_x_mm; offset_y_mm = $sNew.offset_y_mm; offset_source = [string]$sNew.offset_source; calibrated = ($sNew.calibrated -eq $true) } })
+                            })
+                        }
+                    }
+                    if ($saveLost) { Send-Refusal ("Calibration not saved: " + $saveLost + " - reload the calibration tab (the page's copy is older than the file) and nothing was written") "nozzle_measured_to_seed"; continue }
+                }
                 $why = Write-CalibFile $data
                 if ($why) { Send-Refusal ("Calibration not saved: " + $why); continue }
-                $machineState.last = "Nozzle calibration saved to disk"
-                $res = @{ success = $true; message = "Calibration saved successfully" }
+                $machineState.last = "Nozzle calibration saved to disk" + $(if ($saveChanged.Count -gt 0) { " (" + $saveChanged.Count + " measured or operator-set nozzle(s) changed: " + (($saveChanged | ForEach-Object { [string]$_.nozzle }) -join ", ") + ")" } else { "" })
+                $res = @{ success = $true; message = "Calibration saved successfully"; changed = $saveChanged }
                 Send-Json $res
                 continue
             }
@@ -10564,10 +11227,21 @@ while ($listener.IsListening) {
                 $did = $null
                 if ($body.datum_id) { $did = [string]$body.datum_id }
                 $applied = @()
+                # P1 (2026-11-11), the audit of this route: it replaces what the listed nozzles hold, which is the point of a new measurement, but
+                # it did so without saying that it replaced a MEASUREMENT or an operator's own figure (calibrated, or a source that is not the
+                # factory file's: Get-FactorySeedState). Those are now listed in the answer, `replaced`, with the old and the new figures, and
+                # counted in the last message; what is written is exactly what it was. A nozzle that was still the factory seed or empty is not listed.
+                $replaced = @()
                 foreach ($it in $items) {
                     $nn = $it[0]
                     $v = $it[1]
                     $e = $data.nozzles."$nn"
+                    $wasKept = $false
+                    $wasFig = $null
+                    if ($null -ne $e) {
+                        $wasKept = [bool](Test-NozzleOffsetIsNamed $e $nn)
+                        if ($wasKept) { $wasFig = [ordered]@{ offset_x_mm = $e.offset_x_mm; offset_y_mm = $e.offset_y_mm; offset_source = [string]$e.offset_source; calibrated = ($e.calibrated -eq $true) } }
+                    }
                     if ($null -eq $e) {
                         $e = [pscustomobject][ordered]@{ id = $nn; letter = $nozzleLetters[$nn]; tip_type = "unknown"; calibrated = $false }
                         Add-Member -InputObject $data.nozzles -NotePropertyName "$nn" -NotePropertyValue $e -Force
@@ -10581,6 +11255,7 @@ while ($listener.IsListening) {
                     if ($null -ne $v.wobble_um) { $set.wobble_um = [double]$v.wobble_um }
                     if ($null -ne $v.wobble_phase_deg) { $set.wobble_phase_deg = [double]$v.wobble_phase_deg }
                     foreach ($k in $set.Keys) { Add-Member -InputObject $e -NotePropertyName $k -NotePropertyValue $set[$k] -Force }
+                    if ($wasKept) { $replaced += ,([ordered]@{ nozzle = $nn; was = $wasFig; now = [ordered]@{ offset_x_mm = $e.offset_x_mm; offset_y_mm = $e.offset_y_mm; offset_source = [string]$e.offset_source; calibrated = ($e.calibrated -eq $true) } }) }
                     $applied += $nn
                 }
                 if ($null -ne $bcc) {
@@ -10602,8 +11277,8 @@ while ($listener.IsListening) {
                 if ($applied.Count) { $parts += ("nozzle(s) " + ($applied -join ", ")) }
                 if ($null -ne $bcc) { $parts += "bottom camera centre" }
                 if ($null -ne $tl) { $parts += "top_link" }
-                $machineState.last = "Offsets applied to nozzle-calibration.json: " + ($parts -join ", ") + $(if ($rid) { " (record " + $rid + ")" } else { "" })
-                Send-Json @{ success = $true; nozzles = $applied; bottom_camera_center = ($null -ne $bcc); top_link = ($null -ne $tl); record_id = $rid; message = $machineState.last }
+                $machineState.last = "Offsets applied to nozzle-calibration.json: " + ($parts -join ", ") + $(if ($rid) { " (record " + $rid + ")" } else { "" }) + $(if ($replaced.Count -gt 0) { "; replaced the measured or operator-set offsets of nozzle(s) " + (($replaced | ForEach-Object { [string]$_.nozzle }) -join ", ") } else { "" })
+                Send-Json @{ success = $true; nozzles = $applied; bottom_camera_center = ($null -ne $bcc); top_link = ($null -ne $tl); record_id = $rid; replaced = $replaced; message = $machineState.last }
                 continue
             }
 

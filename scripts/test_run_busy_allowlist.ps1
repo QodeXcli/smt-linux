@@ -184,8 +184,12 @@ if ($gateCalls.Count -eq 1) {
 # section 9b), and for a stopped or interrupted run (no gate then) it only records the operator's word. A refusal by the gate would have said "Busy", which is no
 # truer than the handler's own refusal.
 $allowed = @('/api/stop', '/api/status', '/api/run/check', '/api/run/start', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/nozzles-empty', '/api/run/status',
-    '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/nozzle/tip-preview')
+    '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/nozzle/tip-preview',
+    '/api/frame/checks')
 foreach ($a in $allowed) { Check ($routeSet -contains $a) ("(3) the allowed path " + $a + " is a route the server has (a typo or a removed route would let nothing through and say nothing)") }
+# P1 (2026-11-11) added GET /api/frame/checks, which is on the allowlist as a READ: the reference checks and the frame in force from frame-checks.json (a few KB), no ZMC call, no write,
+# no journal row, so a screen that reads it while a run goes costs the run nothing and the journal no `run_busy` refusal. Its twin POST /api/frame/check reads the gantry counter and
+# writes a file, is on no list, and is refused with run_busy in both states like every route off the list (the loop below holds it there, in three spellings).
 # S3 (2026-11-11) added GET and POST /api/nozzle/coverage, a read that sends and writes nothing, and the DECISION recorded here is that it is NOT let through while a
 # run runs or pauses: a large plan's table is worked out on the server's one thread, and a run's step boundaries and its STOP should not wait behind a screen. It
 # is on no list, so the gate refuses it with run_busy like every route off the list; this holds it there, in both states and in three spellings.

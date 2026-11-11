@@ -76,6 +76,8 @@ $startIf = $top | Where-Object { $_ -is $I -and $_.Clauses[0].Item1.Extent.Text 
 $want = 'Write-Journal', 'Add-JournalCount', 'Get-JournalStatus', 'Write-JournalZmcConnect', 'Write-JournalServerStart',
     'Write-JournalException', 'Write-JournalHeadReset', 'Enter-SafeState', 'Test-EncoderLimits', 'Invoke-SoftwareStop', 'Test-StopRequested',
     'Sync-Hardware-State', 'Try-ConnectZmc', 'Invoke-Arm', 'Set-Datum',
+    # P1 (2026-11-11): Set-Datum names the datum's frame and event through these two (pure: they read the calibration and the homing configuration)
+    'New-DatumIdentity', 'Get-HomeFrameSignature',
     # production-cycle plan step 6: what Test-StopRequested calls to tell a STOP from other requests
     'Test-IsStopRequest',
     # production-cycle plan step 7 (review): Test-StopRequested takes its requests through these
@@ -655,7 +657,7 @@ foreach ($pair in @(@("zmc.not_answering", "zmc_not_answering"), @("zmc.connecti
 }
 Check $lostOk "each ZMC loss (zmc_lost_stops true): its safe_state, with its cause, right before its zmc.* row, which says the server entered the safe state"
 $arm = $k["arm"][0]; $ds = $k["datum.set"][0]
-Check ($arm.msg -eq "Gantry NOT enabled: ZMC not connected." -and $arm.data.gantry_enabled -eq $false -and $ds.data.source -eq "switch_home" -and [double]$ds.data.x_mm -eq 12.5 -and [double]$ds.data.y_mm -eq 7.25 -and $ds.data.id.Length -eq 12 -and $ds.st.datum -eq $true) "arm and datum.set: the gantry message, the source, the place and the new datum id"
+Check ($arm.msg -eq "Gantry NOT enabled: ZMC not connected." -and $arm.data.gantry_enabled -eq $false -and $ds.data.source -eq "switch_home" -and [double]$ds.data.x_mm -eq 12.5 -and [double]$ds.data.y_mm -eq 7.25 -and $ds.data.id -match '^sh-[0-9a-f]{10}$' -and $ds.data.event_id.Length -eq 12 -and $ds.data.event_id -ne $ds.data.id -and $ds.data.stable -eq $true -and ([string]$ds.data.signature).StartsWith("v=2;") -and $ds.st.datum -eq $true) "arm and datum.set: the gantry message, the source, the place, the home-switch frame's stable id (P1: sh- and ten hex digits), a separate datum event id, stable true and the signature"
 $hr = $k["head.reset"] | Where-Object { $_.data.via -eq "api/head/z-home" } | Select-Object -First 1; $zz = $k["head.z_zero_asserted"][0]
 Check ($hr.data.via -eq "api/head/z-home" -and $hr.data.ok -eq $true -and ($hr.data.missing -join ",") -eq "3" -and ($hr.data.homed -join ",") -eq "1,2" -and [int]$zz.data.nozzle_count -eq [int]$headCfg.nozzle_count) "head.reset (via, ok, homed, missing) and head.z_zero_asserted"
 $ex = $k["server.exception"][0]

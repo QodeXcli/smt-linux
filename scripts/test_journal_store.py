@@ -2285,7 +2285,9 @@ CONFIG = {"machine-state.json": b'{"park": {"x": 10}}', "nozzle-calibration.json
           "job.json": "{\"name\": \"برد آزمایشی\"}".encode("utf-8"), "production-log.jsonl": L1,
           "vision-cal/active.json": b'{"top": "r2"}', "vision-cal/records/r2.json": b'{"id": "r2"}',
           # Production-cycle plan step 15: the feeders and the cycle data are archived as configuration (CONFIG_FILES).
-          "feeders.json": b'{"version": 1, "feeders": {"3": {"x_mm": 300.0}}}', "cycle.json": b'{"version": 1, "ref_nozzle": 1}'}
+          "feeders.json": b'{"version": 1, "feeders": {"3": {"x_mm": 300.0}}}', "cycle.json": b'{"version": 1, "ref_nozzle": 1}',
+          # P1 fix round: the reference checks (the only full record of the measured homing repeatability) are archived too.
+          "frame-checks.json": b'{"version": 1, "checks": []}'}
 for rel, data in CONFIG.items():
     open(os.path.join(code, *rel.split("/")), "wb").write(data)
 bconn = opened(broot)
@@ -2329,6 +2331,9 @@ check("... and the feeders and cycle files, with their .bak copies named as abse
       "# absent: feeders.json.bak" in manifest and "# absent: cycle.json.bak" in manifest
       and {"feeders.json", "cycle.json"} <= names
       and {"feeders.json", "feeders.json.bak", "cycle.json", "cycle.json.bak"} <= set(js.CONFIG_FILES), sorted(names))
+check("... and frame-checks.json with its .bak named as absent when there is none (P1: the measured repeatability is archived)",
+      "frame-checks.json" in names and "# absent: frame-checks.json.bak" in manifest
+      and {"frame-checks.json", "frame-checks.json.bak"} <= set(js.CONFIG_FILES), sorted(names))
 check("... and leaves evidence images out", not any(n.startswith("evidence") for n in names))
 check("the mirror holds both, each read back and checked",
       b1["mirror"]["ok"] and sorted(os.listdir(usb)) == sorted([b1["file"], b1["file"] + ".sha256", "config-20261019.zip",

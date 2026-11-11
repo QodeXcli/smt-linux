@@ -391,21 +391,164 @@ $r = Invoke-Handler $applyBody @{} '{"record_id":"nozzle_axes-5","offset_frame":
 $f = Read-Json $calibFile
 Check ($r.success -and $f.offset_frame -eq "nozzle_1" -and (Near $f.top_link.x_mm 12.5) -and (Near $f.nozzles."2".offset_x_mm (22.25 - 12.5)) -and (Near $f.nozzles."3".offset_x_mm 44.25)) "apply-offsets into an old-frame file converts the file first, so the frames never mix"
 
-# --- seed-from-factory --------------------------------------------------------------------
+# --- seed-from-factory (P1, 2026-11-11: "saved positions stay saved") -----------------------
+# The button used to overwrite every nozzle that was not `calibrated` and whose source did not begin "imprint" or "bottom camera": a hand edit that
+# kept the factory source text, an offset applied without a focus depth (apply-offsets keeps calibrated false then), and an entry saved with no source
+# all went back to the factory table, silently. Now a nozzle is overwritten ONLY when Get-FactorySeedState says it is exactly the seed (its source is
+# the factory file's, X and Y equal the table's, not calibrated); every other nozzle is KEPT and named in `kept` with a code and a reason.
 Reset-Files
 $null = Invoke-Handler $getBody
 $c = Read-Json $calibFile
 $c.nozzles."2".offset_x_mm = 99.0
+$c.nozzles."8".offset_y_mm = 33.3   # Y alone edited, X and the source text untouched: a rule that looked at X only would call it the seed
 $null = Invoke-Handler $saveBody @{} ($c | ConvertTo-Json -Depth 8)
 $null = Invoke-Handler $applyBody @{} '{"record_id":"nozzle_axes-6","offset_frame":"nozzle_1","nozzles":{"4":{"offset_x_mm":66.5,"offset_y_mm":0.2}}}'
+$sBefore = Read-Json $calibFile
+$sHash = Get-FileHash64 $calibFile
 $r = Invoke-Handler $seedBody
 $f = Read-Json $calibFile
-Check ($r.success -and (Near $f.nozzles."2".offset_x_mm 22.25) -and (Near $f.nozzles."4".offset_x_mm 66.5) -and $f.nozzles."2".offset_source -eq $chinese -and (Test-NoBom $calibFile) -and (Test-Path $bakFile)) "seed-from-factory re-seeds only unmeasured nozzles, writes UTF-8 and keeps .bak"
+$keptCodes = @{}; foreach ($k in @($r.kept)) { $keptCodes[[int]$k.nozzle] = [string]$k.code }
+Check ($r.success -and (Near $f.nozzles."2".offset_x_mm 99.0) -and $keptCodes[2] -eq "edited" -and $f.nozzles."2".offset_source -eq $sBefore.nozzles."2".offset_source) "seed-from-factory KEEPS a nozzle whose X was edited by hand (source text unchanged): 99.0 stays, kept with code edited"
+Check ((Near $f.nozzles."4".offset_x_mm 66.5) -and (Near $f.nozzles."4".offset_y_mm 0.2) -and $f.nozzles."4".calibrated -eq $false -and $keptCodes[4] -eq "other_source" -and $f.nozzles."4".offset_source -eq $sBefore.nozzles."4".offset_source) "seed-from-factory KEEPS an offset measured and applied without a focus depth (calibrated false, 66.5 / 0.2): kept with code other_source, its source untouched"
+Check ((Near $f.nozzles."8".offset_y_mm 33.3) -and $keptCodes[8] -eq "edited") "seed-from-factory KEEPS a nozzle whose Y alone was edited by hand (X and the source text still the factory's): 33.3 stays, code edited"
+Check ($r.kept -isnot [string] -and @($r.kept | Where-Object { -not $_.reason }).Count -eq 0 -and @($r.kept | Where-Object { $_.nozzle -in 2, 4, 8 }).Count -eq 3) "every kept nozzle is named with its reason (nozzles 2, 4 and 8 here)"
+$stillSeed = @(3, 5, 6, 7) | Where-Object { $f.nozzles."$_" }
+$seedOk = $true
+foreach ($i in $stillSeed) { if (-not ((Near $f.nozzles."$i".offset_x_mm ([Math]::Round([double]$factoryNozzleOffsetsX[$i], 3))) -and $f.nozzles."$i".offset_source -eq (Get-FactoryOffsetSource $i) -and $f.nozzles."$i".calibrated -eq $false -and (@($r.seeded) -contains $i))) { $seedOk = $false } }
+Check ($seedOk -and (@($r.seeded) -notcontains 2) -and (@($r.seeded) -notcontains 4) -and (@($r.seeded) -notcontains 8)) "the nozzles that are still exactly the factory seed are the ones listed as seeded, and they hold the table's numbers"
+Check ((Get-FileHash64 $calibFile) -eq $sHash -and $r.written -eq $false) "nothing differed, so nothing was written (the file is byte-for-byte what it was, no .bak churn)"
+# A nozzle that IS the seed but whose source text carries a suffix (what the file conversion appends) is re-stamped to the exact factory text.
+$c = Read-Json $calibFile
+$c.nozzles."5".offset_source = (Get-FactoryOffsetSource 5) + " (moved to the nozzle_1 frame)"
+$null = Invoke-Handler $saveBody @{} ($c | ConvertTo-Json -Depth 8)
+$r = Invoke-Handler $seedBody
+$f = Read-Json $calibFile
+Check ($r.success -and (@($r.seeded) -contains 5) -and $f.nozzles."5".offset_source -eq (Get-FactoryOffsetSource 5) -and $r.written -eq $true -and (Test-NoBom $calibFile) -and (Test-Path $bakFile)) "a nozzle still equal to the table, with a suffix on its source, is re-stamped (UTF-8, .bak kept) and listed as seeded"
+# Entries saved without offset_source or calibrated: no throw, and they are KEPT, not overwritten (a missing source means nobody knows where the figure came from).
 $null = Invoke-Handler $saveBody @{} '{"offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":0,"offset_y_mm":0},"2":{"offset_x_mm":21.0,"offset_y_mm":0}}}'
 $threw = $false
 try { $r = Invoke-Handler $seedBody } catch { $threw = $true; "  threw: $_" }
 $f = Read-Json $calibFile
-Check (-not $threw -and $r.success -and (Near $f.nozzles."2".offset_x_mm 22.25) -and $f.nozzles."2".offset_source -eq $chinese -and $f.nozzles."2".calibrated -eq $false) "seed-from-factory on entries saved without offset_source or calibrated does not throw"
+$keptCodes = @{}; foreach ($k in @($r.kept)) { $keptCodes[[int]$k.nozzle] = [string]$k.code }
+Check (-not $threw -and $r.success -and (Near $f.nozzles."2".offset_x_mm 21.0) -and $keptCodes[2] -eq "no_source" -and $keptCodes[3] -eq "no_entry") "seed-from-factory on entries saved without offset_source or calibrated does not throw, keeps 21.0 (no_source) and says a missing entry is no_entry"
+# A calibrated nozzle is kept (code calibrated), whatever its source text says.
+Reset-Files
+New-LegacyFile
+$null = Invoke-Handler $getBody
+$r = Invoke-Handler $seedBody
+$f = Read-Json $calibFile
+$keptCodes = @{}; foreach ($k in @($r.kept)) { $keptCodes[[int]$k.nozzle] = [string]$k.code }
+Check ($r.success -and $keptCodes[3] -eq "calibrated" -and (Near $f.nozzles."3".offset_x_mm (56.7 - 12.5)) -and $f.nozzles."3".calibrated -eq $true) "a calibrated nozzle is kept with code calibrated (the legacy file's nozzle 3, measured with the bottom camera, re-expressed in the nozzle_1 frame by the get)"
+# The refusal paths of the rule, by the pure function the route and the save route share.
+$gs = Get-FactorySeedState $null 3
+Check ($gs.seed -eq $false -and $gs.state -eq "no_entry") "Get-FactorySeedState: no entry -> no_entry, not the seed"
+$gs = Get-FactorySeedState ([pscustomobject]@{ offset_x_mm = [double]$factoryNozzleOffsetsX[3]; offset_y_mm = [double]$factoryNozzleOffsetsY[3]; offset_source = (Get-FactoryOffsetSource 3); calibrated = $false }) 3
+Check ($gs.seed -eq $true -and $gs.state -eq "") "Get-FactorySeedState: the table's X and Y under the factory source, not calibrated -> the seed"
+$gs = Get-FactorySeedState ([pscustomobject]@{ offset_x_mm = [double]$factoryNozzleOffsetsX[3] + 0.001; offset_y_mm = [double]$factoryNozzleOffsetsY[3]; offset_source = (Get-FactoryOffsetSource 3); calibrated = $false }) 3
+Check ($gs.seed -eq $false -and $gs.state -eq "edited") "Get-FactorySeedState: one micron off the table under the factory source -> edited, not the seed"
+$gs = Get-FactorySeedState ([pscustomobject]@{ offset_x_mm = [double]$factoryNozzleOffsetsX[3]; offset_y_mm = [double]$factoryNozzleOffsetsY[3] + 0.001; offset_source = (Get-FactoryOffsetSource 3); calibrated = $false }) 3
+Check ($gs.seed -eq $false -and $gs.state -eq "edited") "Get-FactorySeedState: X on the table but Y one micron off, under the factory source -> edited, not the seed (a check on X alone would call it the seed)"
+$gs = Get-FactorySeedState ([pscustomobject]@{ offset_x_mm = [double]$factoryNozzleOffsetsX[3]; offset_y_mm = [double]$factoryNozzleOffsetsY[3] + 25; offset_source = (Get-FactoryOffsetSource 3); calibrated = $false }) 3
+Check ($gs.seed -eq $false -and $gs.state -eq "edited" -and (Test-NozzleOffsetIsKept ([pscustomobject]@{ offset_x_mm = [double]$factoryNozzleOffsetsX[3]; offset_y_mm = [double]$factoryNozzleOffsetsY[3] + 25; offset_source = (Get-FactoryOffsetSource 3); calibrated = $false }) 3) -eq $false) "Get-FactorySeedState: X on the table, Y 25 mm off -> edited (and an edited seed is not one of the nozzles a save is refused over)"
+$gs = Get-FactorySeedState ([pscustomobject]@{ offset_x_mm = [double]$factoryNozzleOffsetsX[3]; offset_y_mm = [double]$factoryNozzleOffsetsY[3]; offset_source = (Get-FactoryOffsetSource 3); calibrated = $true }) 3
+Check ($gs.seed -eq $false -and $gs.state -eq "calibrated") "Get-FactorySeedState: the table's numbers but calibrated -> calibrated, not the seed"
+$gs = Get-FactorySeedState ([pscustomobject]@{ offset_x_mm = [double]$factoryNozzleOffsetsX[3]; offset_y_mm = [double]$factoryNozzleOffsetsY[3]; offset_source = "bottom camera 2026-11-01"; calibrated = $false }) 3
+Check ($gs.seed -eq $false -and $gs.state -eq "other_source") "Get-FactorySeedState: the table's numbers under another source -> other_source, not the seed"
+$gs = Get-FactorySeedState ([pscustomobject]@{ offset_x_mm = [double]$factoryNozzleOffsetsX[3]; offset_y_mm = [double]$factoryNozzleOffsetsY[3]; calibrated = $false }) 3
+Check ($gs.seed -eq $false -and $gs.state -eq "no_source") "Get-FactorySeedState: no source at all -> no_source, not the seed"
+$gs = Get-FactorySeedState ([pscustomobject]@{ offset_source = (Get-FactoryOffsetSource 3); calibrated = $false }) 3
+Check ($gs.seed -eq $false -and $gs.state -eq "no_offsets") "Get-FactorySeedState: the factory source but no numbers -> no_offsets, not the seed"
+# Never a read in the rule's code of what a fresh read would hide: the route has no path that writes a kept nozzle.
+$seedRouteText = $seedBody
+Check ($seedRouteText -match 'Get-FactorySeedState' -and $seedRouteText -notmatch 'kept_measured' -and $seedRouteText -notmatch '(?m)^\s*if\s*\(\$n\.calibrated') "the seed route decides with Get-FactorySeedState alone (no calibrated-only rule, no kept_measured)"
+
+# --- save and apply-offsets never silently turn a measurement into the factory seed, and name what they change (P1 audit) ---
+Reset-Files
+$null = Invoke-Handler $getBody
+$null = Invoke-Handler $applyBody @{} '{"record_id":"nozzle_axes-7","offset_frame":"nozzle_1","nozzles":{"4":{"offset_x_mm":66.5,"offset_y_mm":0.2}}}'
+$c = Read-Json $calibFile
+$stale = Read-Json $calibFile
+$stale.nozzles."4".offset_x_mm = [Math]::Round([double]$factoryNozzleOffsetsX[4], 3); $stale.nozzles."4".offset_y_mm = [Math]::Round([double]$factoryNozzleOffsetsY[4], 3)
+$stale.nozzles."4".offset_source = (Get-FactoryOffsetSource 4); $stale.nozzles."4".calibrated = $false
+$hash0 = Get-FileHash64 $calibFile
+$r = Invoke-Handler $saveBody @{} ($stale | ConvertTo-Json -Depth 8)
+Check ($r.error -like "Calibration not saved: nozzle 4 holds a measured or operator-set offset*" -and $r.code -eq "nozzle_measured_to_seed" -and (Get-FileHash64 $calibFile) -eq $hash0) "save: a page copy that would turn a measured nozzle back into the factory seed is REFUSED (nozzle_measured_to_seed), and the file is unchanged"
+$same = Read-Json $calibFile
+$r = Invoke-Handler $saveBody @{} ($same | ConvertTo-Json -Depth 8)
+Check ($r.success -and @($r.changed).Count -eq 0) "save: the same figures back are saved and change nothing (changed is empty)"
+$edit = Read-Json $calibFile
+$edit.nozzles."4".offset_x_mm = 67.25
+$r = Invoke-Handler $saveBody @{} ($edit | ConvertTo-Json -Depth 8)
+$f = Read-Json $calibFile
+Check ($r.success -and @($r.changed).Count -eq 1 -and $r.changed[0].nozzle -eq 4 -and (Near $r.changed[0].was.offset_x_mm 66.5) -and (Near $r.changed[0].now.offset_x_mm 67.25) -and (Near $f.nozzles."4".offset_x_mm 67.25) -and $machineState.last -like "*measured or operator-set nozzle(s) changed: 4*") "save: a deliberate change of a measured nozzle IS saved, and the answer and the last line name it with the old and the new figure"
+$edit = Read-Json $calibFile
+$edit.nozzles."2".offset_x_mm = 23.5
+$r = Invoke-Handler $saveBody @{} ($edit | ConvertTo-Json -Depth 8)
+Check ($r.success -and @($r.changed).Count -eq 0) "save: changing a nozzle that is still the factory seed names nothing as changed (it was not measured)"
+$r = Invoke-Handler $applyBody @{} '{"record_id":"nozzle_axes-8","offset_frame":"nozzle_1","nozzles":{"4":{"offset_x_mm":67.0,"offset_y_mm":0.25},"6":{"offset_x_mm":110.0,"offset_y_mm":0.1}}}'
+Check ($r.success -and @($r.replaced).Count -eq 1 -and $r.replaced[0].nozzle -eq 4 -and (Near $r.replaced[0].was.offset_x_mm 67.25) -and (Near $r.replaced[0].now.offset_x_mm 67.0) -and $r.message -like "*replaced the measured or operator-set offset*") "apply-offsets: replacing a measured nozzle's offset is named in the answer (replaced: old and new), and a seed nozzle (6) is not named"
+$r = Invoke-Handler $getBody
+$hashG = Get-FileHash64 $calibFile
+$r = Invoke-Handler $getBody
+Check ((Get-FileHash64 $calibFile) -eq $hashG -and (Near $r.nozzles."4".offset_x_mm 67.0)) "get on an existing file never re-seeds: the measured nozzle and the file's bytes are as they were"
+
+# --- the other branches of the same rule (P1 fix round, 2026-11-11) ---
+# Nozzle 2 above is `edited` (factory source text, X 23.5): the third state the rule names. It is NAMED when a save changes it and it is NOT refused,
+# so typing the factory figures back is a legitimate way to restore the seed. (A reviewer asked for every state of Get-FactorySeedState to be
+# exercised through the routes, not only through the pure function.)
+$back = Read-Json $calibFile
+$back.nozzles."2".offset_x_mm = [Math]::Round([double]$factoryNozzleOffsetsX[2], 3)
+$r = Invoke-Handler $saveBody @{} ($back | ConvertTo-Json -Depth 8)
+$f = Read-Json $calibFile
+Check ($r.success -and -not $r.error -and @($r.changed).Count -eq 1 -and $r.changed[0].nozzle -eq 2 -and (Near $r.changed[0].was.offset_x_mm 23.5) -and (Near $r.changed[0].now.offset_x_mm 22.25) -and (Near $f.nozzles."2".offset_x_mm 22.25) -and (Get-FactorySeedState $f.nozzles."2" 2).seed) "save: an EDITED nozzle put back to the factory figures is saved, not refused, and is named in changed (23.5 -> 22.25); it is the seed again"
+$edit = Read-Json $calibFile
+$edit.nozzles."5".offset_y_mm = 1.5
+$null = Invoke-Handler $saveBody @{} ($edit | ConvertTo-Json -Depth 8)
+$edit = Read-Json $calibFile
+$edit.nozzles."5".offset_y_mm = 1.75
+$r = Invoke-Handler $saveBody @{} ($edit | ConvertTo-Json -Depth 8)
+Check ($r.success -and @($r.changed).Count -eq 1 -and $r.changed[0].nozzle -eq 5 -and (Near $r.changed[0].was.offset_y_mm 1.5) -and (Near $r.changed[0].now.offset_y_mm 1.75) -and $machineState.last -like "*changed: 5*") "save: changing an EDITED nozzle (factory source text, hand-typed Y) is named in changed with the old and the new figure (1.5 -> 1.75), and the last line says so"
+$r = Invoke-Handler $applyBody @{} '{"record_id":"nozzle_axes-9","offset_frame":"nozzle_1","nozzles":{"5":{"offset_x_mm":87.0,"offset_y_mm":0.3}}}'
+Check ($r.success -and @($r.replaced).Count -eq 1 -and $r.replaced[0].nozzle -eq 5 -and (Near $r.replaced[0].was.offset_y_mm 1.75) -and $r.replaced[0].was.calibrated -eq $false -and $r.message -like "*replaced the measured or operator-set offset*") "apply-offsets: replacing an EDITED nozzle's hand-typed figure is named in replaced (1.75 -> 0.3), not silent"
+
+# A CALIBRATED nozzle that still carries the factory source text and the factory figures: only the calibrated flag tells it from the seed. A save that
+# would clear the flag (a stale page copy: the flag is the one thing that page cannot know changed) is refused; an apply-offsets without a focus depth
+# replaces its figures, names them, and keeps the flag.
+Reset-Files
+$null = Invoke-Handler $getBody
+$c = Read-Json $calibFile
+$c.nozzles."6".calibrated = $true
+$null = Invoke-Handler $saveBody @{} ($c | ConvertTo-Json -Depth 8)
+$f = Read-Json $calibFile
+Check ($f.nozzles."6".calibrated -eq $true -and (Near $f.nozzles."6".offset_x_mm 109.6) -and $f.nozzles."6".offset_source -eq (Get-FactoryOffsetSource 6) -and (Get-FactorySeedState $f.nozzles."6" 6).state -eq "calibrated") "(setup) nozzle 6 is calibrated with the factory figures and the factory source text: the calibrated flag alone keeps it from being the seed"
+$hash6 = Get-FileHash64 $calibFile
+$stale6 = Read-Json $calibFile
+$stale6.nozzles."6".calibrated = $false
+$r = Invoke-Handler $saveBody @{} ($stale6 | ConvertTo-Json -Depth 8)
+Check ($r.code -eq "nozzle_measured_to_seed" -and $r.error -like "Calibration not saved: nozzle 6 holds a measured or operator-set offset*calibrated*" -and (Get-FileHash64 $calibFile) -eq $hash6) "save: a page copy that would clear a CALIBRATED nozzle's flag (figures and source text equal the seed) is REFUSED with nozzle_measured_to_seed, and the file is byte-for-byte unchanged"
+$r = Invoke-Handler $seedBody
+$f = Read-Json $calibFile
+$keptCodes = @{}; foreach ($k in @($r.kept)) { $keptCodes[[int]$k.nozzle] = [string]$k.code }
+Check ($r.success -and $keptCodes[6] -eq "calibrated" -and $f.nozzles."6".calibrated -eq $true -and (@($r.seeded) -notcontains 6) -and (@($r.seeded) -contains 7)) "seed-from-factory keeps that calibrated nozzle (code calibrated) and still lists the plain seed nozzle 7 as seeded"
+$r = Invoke-Handler $applyBody @{} '{"record_id":"nozzle_axes-10","offset_frame":"nozzle_1","nozzles":{"6":{"offset_x_mm":109.8,"offset_y_mm":0.05},"7":{"offset_x_mm":133.0,"offset_y_mm":0.0}}}'
+$f = Read-Json $calibFile
+Check ($r.success -and @($r.replaced).Count -eq 1 -and $r.replaced[0].nozzle -eq 6 -and $r.replaced[0].was.calibrated -eq $true -and $r.replaced[0].now.calibrated -eq $true -and (Near $r.replaced[0].was.offset_x_mm 109.6) -and (Near $r.replaced[0].now.offset_x_mm 109.8) -and $f.nozzles."6".calibrated -eq $true) "apply-offsets onto a CALIBRATED nozzle names it in replaced (109.6 -> 109.8, calibrated true before and after) and the seed nozzle 7 next to it is not named"
+
+# Nozzles 9..12: the factory table has rows for all twelve and the head in this test fits eight. Each table row is exactly the seed by the pure function
+# (so a later fit of nozzle 9..12 is protected the same way), 13 has no row, and the seed route and the save never touch an unfitted nozzle.
+$all12 = $true
+foreach ($i in 9..12) {
+    $gs = Get-FactorySeedState ([pscustomobject]@{ offset_x_mm = [Math]::Round([double]$factoryNozzleOffsetsX[$i], 3); offset_y_mm = [Math]::Round([double]$factoryNozzleOffsetsY[$i], 3); offset_source = (Get-FactoryOffsetSource $i); calibrated = $false }) $i
+    if (-not ($gs.seed -eq $true -and $gs.state -eq "")) { $all12 = $false; "  nozzle $i state: $($gs.state)" }
+}
+Check $all12 "Get-FactorySeedState: nozzles 9..12 given their table row, the factory source and calibrated false are exactly the seed"
+$gs13 = Get-FactorySeedState ([pscustomobject]@{ offset_x_mm = 1.0; offset_y_mm = 0.0; offset_source = "x"; calibrated = $false }) 13
+Check ($gs13.seed -eq $false -and $gs13.state -eq "not_in_table") "Get-FactorySeedState: nozzle 13 has no factory row -> not_in_table, never the seed"
+Check ([int]$headCfg.nozzle_count -eq 8) "(setup) the head fits 8 nozzles in this test, so nozzles 9..12 are table rows but not fitted"
+$r = Invoke-Handler $seedBody
+Check ($r.success -and @($r.seeded | Where-Object { $_ -gt 8 }).Count -eq 0 -and @($r.kept | Where-Object { $_.nozzle -gt 8 }).Count -eq 0) "seed-from-factory on an 8-nozzle head lists no nozzle above 8 as seeded or kept"
+$f = Read-Json $calibFile
+Check (@($f.nozzles.PSObject.Properties | Where-Object { [int]$_.Name -gt 8 }).Count -eq 0) "and the file holds no nozzle above 8 (the route does not conjure rows for unfitted nozzles)"
 
 # --- set-cam-center -----------------------------------------------------------------------
 Reset-Files

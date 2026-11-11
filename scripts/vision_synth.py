@@ -354,7 +354,7 @@ class FakeRig:
     (FrameSlot.fresh drops the one in flight). log lists every op applied, with its outcome."""
 
     def __init__(self, x=300.0, y=250.0, ppm=500.0, limits=None, pose_noise_mm=0.0, seed=0, datum_id="rigdatum0001",
-                 nozzle_count=12, z_ppm=100.0):
+                 nozzle_count=12, z_ppm=100.0, datum_event_id=None):
         self.ppm = float(ppm)
         self.pulses = [int(round(x * self.ppm)), int(round(y * self.ppm))]
         self.g_ref = np.array([self.pulses[0] / self.ppm, self.pulses[1] / self.ppm])
@@ -364,6 +364,9 @@ class FakeRig:
         self.limits = dict(limits or {"x_min_safe_mm": 20.0, "x_max_safe_mm": 660.0, "y_min_safe_mm": 20.0,
                                       "y_max_safe_mm": 500.0, "pulses_per_mm_x": self.ppm, "pulses_per_mm_y": self.ppm})
         self.datum_id = datum_id
+        # P1: the server's datum_event_id (new for every datum taken, even when a home-switch datum keeps its frame id). None (the default)
+        # leaves it out of status(), as an older server does: a session then judges continuity by datum_id.
+        self.datum_event_id = datum_event_id
         self.nozzle_count = int(nozzle_count)
         self.z_ppm = float(z_ppm)
         self.z = {n: 0.0 for n in range(1, self.nozzle_count + 1)}      # commanded mm down
@@ -552,7 +555,7 @@ class FakeRig:
     # --- the PS server -----------------------------------------------------------------
     def status(self):
         """The /api/status subset a session is sent (plan0201 section 5.1)."""
-        return {"x": round(self.pulses[0] / self.ppm, 3), "y": round(self.pulses[1] / self.ppm, 3),
+        st = {"x": round(self.pulses[0] / self.ppm, 3), "y": round(self.pulses[1] / self.ppm, 3),
                 "datum_id": self.datum_id, "datum_source": "home",
                 "z_homed": self.z_homed, "z_unhomed": list(self.z_unhomed),
                 "z_heights": {"z_%d" % n: int(round(mm * self.z_ppm)) for n, mm in self.z.items()},
@@ -560,6 +563,9 @@ class FakeRig:
                 "rotations": {"r_%d" % n: s / 17.778 for n, s in self.r.items()},
                 "limits": dict(self.limits), "nozzle_count": self.nozzle_count,
                 "z_cfg": {"z_pulses_per_mm": self.z_ppm}, "armed": True}
+        if self.datum_event_id is not None:
+            st["datum_event_id"] = self.datum_event_id
+        return st
 
     def apply(self, op):
         """Execute one plan op. Returns {ok} or {error} the way the server answers; a measure op

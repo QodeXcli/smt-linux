@@ -693,6 +693,15 @@ Invoke-CycleRoute "/api/feeders" "GET" @{}
 Check ($null -ne $script:sent -and $script:sent.feeder_count -eq 80) "(13) GET /api/feeders answers the feeder view, with the 80 feeders the machine has"
 Invoke-CycleRoute "/api/cycle/data" "GET" @{}
 Check ($null -ne $script:sent -and $script:sent.park.code_default.x_mm -eq 567.7 -and $script:sent.z_max_down_mm -eq 42.0) "(13) GET /api/cycle/data answers the cycle view, with the park report and the limits in use"
+# P1: the datum is named by its stable id, its source, and the event that made it (new at every Set-Datum), and the view says whether the id is stable.
+$dSave = @($machineState.datum_id, $machineState.datum_source, $machineState.datum_event_id, $machineState.datum_stable)
+$machineState.datum_id = "sh-0123456789"; $machineState.datum_source = "switch_home"; $machineState.datum_event_id = "ev0000000001"; $machineState.datum_stable = $true
+Invoke-CycleRoute "/api/cycle/data" "GET" @{}
+Check ($null -ne $script:sent -and $script:sent.datum_id -ceq "sh-0123456789" -and $script:sent.datum_source -ceq "switch_home" -and $script:sent.datum_event_id -ceq "ev0000000001" -and $script:sent.datum_stable -eq $true) "(13) GET /api/cycle/data carries the datum's id, source, event id and stability (a stable home-switch frame)"
+$machineState.datum_id = "ab12cd34ef56"; $machineState.datum_source = "mark"; $machineState.datum_event_id = "ab12cd34ef56"; $machineState.datum_stable = $false
+Invoke-CycleRoute "/api/cycle/data" "GET" @{}
+Check ($null -ne $script:sent -and $script:sent.datum_event_id -ceq "ab12cd34ef56" -and $script:sent.datum_stable -eq $false -and $script:sent.datum_source -ceq "mark") "(13) ... and for a mark it carries stable false and the id as its own event id"
+$machineState.datum_id = $dSave[0]; $machineState.datum_source = $dSave[1]; $machineState.datum_event_id = $dSave[2]; $machineState.datum_stable = $dSave[3]
 Invoke-CycleRoute "/api/feeder/teach" "GET" @{ id = "3" }
 Check ($null -eq $script:sent -and $null -eq $script:refusal) "(13) a route called with the wrong method falls through with no answer, to the server's 404"
 Invoke-CycleRoute "/api/feeder/teach" "POST" @{ id = "3" }
@@ -1059,6 +1068,7 @@ $machineState.datum_id = "d0000000002"
 Tip-Route @{ nozzle = "1"; id = "3" }
 $dS = $script:sent
 Check ($null -ne $dS -and $dS.ok -eq $true -and $dS.datum_current -eq $false -and $dS.feeder_datum_id -eq "d0000000001" -and $dS.datum_id -eq "d0000000002" -and [Math]::Abs([double]$dS.gantry_target.x - 290.0) -lt 1e-9) "(25) a pocket taught under datum d0000000001, with the current datum d0000000002: answered (X 290), with datum_current false and both datums in the answer"
+Check ($null -ne $dS -and $dS.frame_verdict -ceq "other_event" -and $dS.feeder_datum_source -ceq "mark" -and $dS.datum_source -ceq "mark") "(25) ... and the answer carries the shared verdict (two marks are another event) and both sources, which the page words"
 Check ($null -ne $dS -and $dS.message -like "*taught under datum d0000000001*" -and $dS.message -like "*may be off by the datum shift*") "(25) ... and the message names the datum it was taught under and says the target may be off by the shift"
 $machineState.datum_id = $null
 Tip-Route @{ nozzle = "1"; id = "3" }
@@ -1067,6 +1077,7 @@ Check ($null -ne $dN -and $dN.ok -eq $true -and $dN.datum_current -eq $false -an
 $machineState.datum_id = "d0000000001"
 Tip-Route @{ nozzle = "1"; id = "3" }
 $dC = $script:sent
+Check ($null -ne $dC -and $dC.frame_verdict -ceq "same_id") "(25) ... and says same_id for the datum it was taught under"
 Check ($null -ne $dC -and $dC.datum_current -eq $true -and $dC.message -notlike "*datum*") "(25) the same pocket under the datum it was taught under is current, and its message names no datum"
 Tip-Route @{ nozzle = "1"; x = "300"; y = "50" }
 Check ($null -ne $script:sent -and $script:sent.point_kind -eq "point" -and $script:sent.datum_current -eq $true) "(25) a point given in the gantry frame has no datum to check, and is current"

@@ -20,9 +20,10 @@ safety function.
 |---|---|---|---|
 | `feeders.json` | the server | `/api/feeder/*` routes only | no (each route reads it; its start-up state is journalled) |
 | `cycle.json` | the server | `/api/cycle/*` routes only | yes: its Z timing model is loaded, and `/api/cycle/z-timing/set` changes it live |
+| `frame-checks.json` | the server | `POST /api/frame/check` only (P1, 2026-11-11) | no (each route reads it). A **measurement series** (the newest 200 reference checks), machine data, not configuration: see «The frame and the reference check» |
 
-Both files are beside `machine-state.json` and are gitignored (`.gitignore`: `/feeders.json`, `/cycle.json`, their
-`.bak` copies and the `.<leaf>.<guid>.tmp` temporary copies). Both are machine data. Neither is in the repository.
+The files are beside `machine-state.json` and are gitignored (`.gitignore`: `/feeders.json`, `/cycle.json`, `/frame-checks.json`, their
+`.bak` copies and the `.<leaf>.<guid>.tmp` temporary copies). All are machine data. None is in the repository.
 
 ### How the files are read and written
 
@@ -125,6 +126,12 @@ record yet is read as the record below with every taught field `null`.
 `datum_id` and `datum_source` are the datum the position was taught under. The teach route copies them from
 `machineState` at the moment of teaching.
 
+Since P1 (2026-11-11) a `datum_id` taken from the home switches is a **frame id** (`sh-` and ten hex digits, the same after every Reset with
+the same homing setup), not a per-Reset random id; a mark's or a hand-pushed corner's is still one-off. Records written before P1 hold the old
+random ids with `datum_source` `switch_home`: they are read as the same frame and called «unsigned» (see «The frame and the reference check»).
+**No stored file is rewritten by P1**, and the strict schemas of `feeders.json`, `cycle.json` and the board points are not extended: a record
+carries the two fields it always carried.
+
 ## cycle.json
 
 ```
@@ -200,9 +207,11 @@ is `Send-Refusal` with the text and the code below. No route writes after a refu
 | route | query | effect | Sync first |
 |---|---|---|---|
 | `GET /api/feeders` | none | the feeders file's state and the feeders (`feeder_count`, `file`, `exists`, `problem`, `feeders`) | no |
-| `GET /api/cycle/data` | none | the cycle view: `cycle` (complete), `board` (points and surface), `feeders`, `datum_id`, `datum_source`, `z_timing_in_use`, `z_max_down_mm`, `z_pulses_per_mm`, `nozzle_count`, `park`, `load_problems` | no |
-| `GET /api/nozzle/tip-preview` | `nozzle` (1..nozzle_count) and EXACTLY ONE of `id` (1..80, a taught feeder) or `x` and `y` (mm, gantry frame) | **a preview, read only**: the gantry target that would put nozzle N's tip over feeder F's pocket or over the point, and the soft limits of that target. A soft-limit problem is reported as `soft_limit_problem`, not refused. The answer carries `tip_predicted: true`, `offset_measured` (false while the nozzle's offset is not marked calibrated, true for the reference nozzle), `offset_reference` (true for nozzle 1 in the `nozzle_1` frame with offset 0, 0, whose message then says it is the reference nozzle and its place rests on `top_link` alone, instead of "offset is not measured"), `datum_current` (false when the feeder was taught under another datum, or no datum is set now; the answer then names `feeder_datum_id` and `datum_id`, and the message says the target may be off by the datum shift; a point has no datum to check and is current), `motion: false` and `written: false`. It reads `feeders.json` and `nozzle-calibration.json` only: **it moves nothing, writes nothing, reads and sends nothing to the ZMC, and calls neither `Start-GantryMoveTo` nor `Sync-Hardware-State`**. A refusal is the answer itself (`ok: false`, `error`, `code`, `motion: false`, `written: false`); it is not sent through `Send-Refusal`, so it is neither journalled nor set as the last message. It is on the busy allowlist as a read, so it is answered during a run; the allowlist does not check the verb, so a POST to it is answered not found. The tip's place is the calibration's prediction, not a measurement on the machine | no |
+| `GET /api/cycle/data` | none | the cycle view: `cycle` (complete), `board` (points and surface), `feeders`, `datum_id`, `datum_source`, `datum_event_id`, `datum_stable` (P1), `z_timing_in_use`, `z_max_down_mm`, `z_pulses_per_mm`, `nozzle_count`, `park`, `load_problems` | no |
+| `GET /api/nozzle/tip-preview` | `nozzle` (1..nozzle_count) and EXACTLY ONE of `id` (1..80, a taught feeder) or `x` and `y` (mm, gantry frame) | **a preview, read only**: the gantry target that would put nozzle N's tip over feeder F's pocket or over the point, and the soft limits of that target. A soft-limit problem is reported as `soft_limit_problem`, not refused. The answer carries `tip_predicted: true`, `offset_measured` (false while the nozzle's offset is not marked calibrated, true for the reference nozzle), `offset_reference` (true for nozzle 1 in the `nozzle_1` frame with offset 0, 0, whose message then says it is the reference nozzle and its place rests on `top_link` alone, instead of "offset is not measured"), `datum_current` (false when the feeder was taught in another frame than the one in force, or no datum is set now; the answer then names `feeder_datum_id` and `datum_id`, and the message says the target may be off by the datum shift and why; a point has no datum to check and is current), and, for a feeder (P1), the shared verdict's fields `feeder_datum_source` (the source the pocket was taught under, or null), `datum_source` (the source in force), `frame_verdict` (`same_id`, `same_unsigned`, `other_frame_changed`, `other_event`, `other_source` or `no_datum`; empty for a point) and `frame_why` (the reason in words, English; empty when there is nothing to say), `motion: false` and `written: false`. It reads `feeders.json` and `nozzle-calibration.json` only: **it moves nothing, writes nothing, reads and sends nothing to the ZMC, and calls neither `Start-GantryMoveTo` nor `Sync-Hardware-State`**. A refusal is the answer itself (`ok: false`, `error`, `code`, `motion: false`, `written: false`); it is not sent through `Send-Refusal`, so it is neither journalled nor set as the last message. It is on the busy allowlist as a read, so it is answered during a run; the allowlist does not check the verb, so a POST to it is answered not found. The tip's place is the calibration's prediction, not a measurement on the machine | no |
 | `GET /api/nozzle/coverage`, `POST /api/nozzle/coverage` | none (GET); a run plan as the JSON body (POST: the same JSON `/api/run/check` takes, at most 4 MiB; an empty body is the same as a GET) | **the nozzle coverage table, read only** (section «The nozzle coverage table»): for every fitted nozzle and every feeder 1..80 the gantry point G that puts the nozzle's tip over the taught pocket (`G = X - top_link - offset`, `Get-RunGantryPoint`, the run check's own function), the distance to the nearest soft limit and which limit it is, whether G is inside (inclusive), the owner's declared pairs, and the provenance of every number (the nozzle's offset: `reference` / `measured` / `factory`; `top_link`'s own source text; whether the pocket was taught under the datum now in force); with a plan (POST) also every part's pick at its feeder and place at its point. The answer carries `prediction: true`, `motion: false`, `written: false`. **It moves nothing, writes nothing, sends no datagram, asks the ZMC nothing, and does not run `Sync-Hardware-State`.** A refusal is the answer itself (`ok: false`, `error`, `code`, `motion: false`, `written: false`), sent with `Send-Json`, not `Send-Refusal` (not journalled, no last message); a throw is journalled as an exception. Codes: `coverage_unavailable`, `coverage_body`, `coverage_plan_invalid` (plus `why`), `coverage_failed`, `coverage_stopped`. **Not on the busy allowlist**, so during a run it is answered `run_busy`. Every position in it is the calibration's prediction, not a measurement on the machine | no |
+| `GET /api/frame/checks` | none | **the reference checks, read only** (P1): the frame in force (`kind` `none` / `home_switch` / `one_off`, `datum_id`, `datum_event_id`, `datum_source`, `datum_stable`, `datum_at`, `signature`), the limits (`max_mm` 5, `keep` 200, `list` 20, `measured_min_resets` 5), the newest `list` checks newest first, and the summary (`checks`, `excluded` (listed but not pooled: a verdict other than `same_id`, or a datum that was not the home switches), `resets`, `min_resets`, `measured`, `dx`, `dy` as `{min, max, mean, std}` over **one value per distinct Reset** of the pooled checks, `worst_mm`). Always `shifts_nothing: true`. A file that cannot be read is `problem` and is not replaced. Sends nothing, asks the ZMC nothing, writes nothing. On the busy allowlist as a read | no |
+| `POST /api/frame/check` | `feeder` (1..80) | **the reference check**: reads the gantry counter (as a teach does) and records the counter now less the feeder's taught point, `dx`, `dy`, `r`, with the frame and Reset it was made in. Needs what a teach needs (armed, the gantry live, a datum, axes idle, no off-target move) and a datum **from the home switches**. Writes `frame-checks.json` and a `frame.check` journal event, **and nothing else: it moves nothing and shifts, re-bases or corrects no taught point**. **The answer** is the `GET /api/frame/checks` view plus `success: true`, `message` (English) and `check` (the record just written; this route's answer is that view, NOT the cycle view the other writing routes answer). Refusals below | yes |
 | `POST /api/feeder/teach` | `id` (1..80) | records the feeder's position from the gantry now | yes |
 | `POST /api/feeder/depth` | `id` (1..80), `nozzle` (1..nozzle_count) | records the pick depth from the nozzle's commanded depth, referred through its tip delta, after these gates: the feeder is taught; the gantry is settled (not moving, no move awaiting its read-back) and not off target; the nozzle is over the pocket (1.0 mm, by belief); the head has not restarted; the nozzle is not in, or holding, a Z move; its height is known, below home and not over `z_max_down_mm`; it has a tip delta. Reads the gantry counter; moves nothing | yes |
 | `POST /api/feeder/set` | `id`, and any of `angle` (-180..180), `interval` (10..500), `settle` (0..1000), `kind`, `advance`, `enabled`. An empty value is ignored; at least one must be given | sets the feeder's settings; each value is checked before anything is written | no |
@@ -300,12 +309,19 @@ the datum came from `corner_manual` and the machine can now home on its own sens
 server is unchanged. `scripts/test_teach_page.mjs` runs eighteen samples of these texts through `translateRefusal`, and
 checks that the fixed words each sample is built from are still in the server's gate function.
 
+The reference check's refusals (P1, `POST /api/frame/check`) begin `Cycle data refused: ` like the others and record nothing: `frame_check_not_home_switch` (the datum in force is a mark or a hand-pushed corner),
+`frame_check_other_frame` (the feeder was taught in another frame than the one in force: the number would be the change of frame), `frame_check_unsigned` (the feeder was taught under a legacy random id: the pages call that the same frame, but nothing shows the homing setup was the same when it was taught, so a check against it would mix a possible change of setup into the repeatability of a Reset; teach it again, Reset, check), `frame_check_not_centred` (the counter reads exactly the place the last commanded move ended: it holds what the gantry was told, not where the camera is centred, and would be recorded as a perfect 0.000; a jog since, or a new datum, lifts it), `frame_check_no_taught_time`, `frame_check_no_datum_time`, `frame_check_same_reset` (the
+feeder was taught at or after the datum in force was taken, so no Reset lies between), `frame_check_too_far` (more than 5 mm from the taught point: not a repeatability figure; the refusal states the figures and nothing is
+recorded), `frame_checks_file` (frame-checks.json is unreadable: refused, never replaced) and `frame_checks_write`; the gates of a teach (`feeder_id`, `feeder_not_taught`, `feeders_file`, the ARM, datum and motion-busy gates) and
+`readback_refused` as everywhere. The calibration save's refusal `nozzle_measured_to_seed` (see «Which nozzle the factory seed may overwrite») is a `Send-Refusal` of the calibration route, not of the cycle data. Each has a Persian sentence in `REFUSAL_CODE_FA` (`webui/index.html`).
+
 ## Journal
 
 - Every writing route records `config.changed` with its `what` (`feeder_position`, `feeder_pick_depth`,
   `feeder_settings`, `board_touch`, `board_clear`, `tip`, `package_thickness`, `reject_station`, `reject_drop_depth`,
   `z_timing_model`, `cycle_settings`), its `section` and `file`.
 - Teaching also records `feeder.taught` (the feeder, its position, `datum_id` and `datum_source`).
+- `datum.set` (every Set-Datum) now carries `id` (the frame), `event_id` (this call), `stable` and `signature` (the text the home-switch id was hashed from, or null). `frame.check` (P1) records a reference check: the feeder, `dx_mm`, `dy_mm`, `r_mm`, the frame and Reset ids, `frame_verdict`, and the Reset count and `measured` at that point (`journal_store.py` carries the kind).
 - At start-up, an unreadable cycle.json or feeders.json is recorded as `config.file_unreadable`. For cycle.json the Z timing
   model is then the built-in one (`assumed`); for feeders.json no feeder is used until the file is readable.
 - Refusals are classified by `REFUSAL_RULES`; the first rule, `^Cycle data refused`, makes them `cycle_data`.
@@ -378,7 +394,7 @@ with a sentence all the same. The ranges the server accepts today are shown as a
 | section of the card | what it shows | what it sends |
 |---|---|---|
 | feeders | the feeders the job uses (from the placement list) plus every feeder with a record plus ones added by number; per feeder chips: place taught or not, depth known or not, kind, disabled, taught under another datum | none |
-| one feeder (selected) | its place and its source and datum, its depth (commanded, for the reference nozzle, with the nozzle and tip delta it was taken with), the six settings with the source of each | «ثبت جای فیدر» `POST /api/feeder/teach?id=`; «ثبت عمق برداشت» `POST /api/feeder/depth?id=&nozzle=` (the working nozzle); «ذخیرهٔ تنظیم‌های فیدر» `POST /api/feeder/set?id=` with only the fields that changed; «برو ببین» `POST /api/feeder/visit?id=` (asks first when the record was made under another datum than the one in force, unless both came from the home switches) |
+| one feeder (selected) | its place and its source and datum, its depth (commanded, for the reference nozzle, with the nozzle and tip delta it was taken with), the six settings with the source of each | «ثبت جای فیدر» `POST /api/feeder/teach?id=`; «ثبت عمق برداشت» `POST /api/feeder/depth?id=&nozzle=` (the working nozzle); «ذخیرهٔ تنظیم‌های فیدر» `POST /api/feeder/set?id=` with only the fields that changed; «برو ببین» `POST /api/feeder/visit?id=` (asks first when the record was made in another frame than the one in force: the shared verdict, so a Reset from the home switches with the same setup asks nothing) |
 | nozzle and Z step | the working nozzle, the Z step (1, 0.1 or 0.05 mm), the commanded height of that nozzle, the last gantry counter | ▲ ▼ through the Heads tab's `jogNozZ` (`/api/head/z`), ▲▲ through `nozToTop` (`/api/head/z-to`) |
 | board surface | the touch points, the verdict of `board.surface` (none yet / too few / collinear / built from n points), points left out for a missing tip, points under another datum | «ثبت نقطهٔ سطح برد» `POST /api/cycle/board-touch?nozzle=[&job=]`; «پاک کردن همهٔ نقطه‌ها» `POST /api/cycle/board-clear` (asks first) |
 | tips | per nozzle its delta and source; the reference nozzle as zero by definition | «از فوکوس دوربین پایین» / «از لمس برد» `POST /api/cycle/tip?nozzle=&source=` (asks before replacing a tip) |
@@ -386,9 +402,10 @@ with a sentence all the same. The ranges the server accepts today are shown as a
 | reject bin | the place, the drop depth | «ثبت محل دورریز» `POST /api/cycle/reject/set-here`; «ثبت عمق رها کردن» `POST /api/cycle/reject/drop-depth?mm=` |
 | Z timing model | assumed or measured (the operator's), the two figures | «ثبت عددهای اندازه‌گیری‌شده» `POST /api/cycle/z-timing/set?base_ms=&ms_per_mm=` (asks first, showing the figures in use beside the new ones and calling out a figure that is lower: nozzles then count as up sooner and the gantry-travel and Z-down gates open sooner) |
 | heights and pauses | hover, press, bite, the two dwells, the blow time, the console pause | «ذخیرهٔ ارتفاع‌ها و مکث‌ها» `POST /api/cycle/set?` with only the settings that changed. Blow cannot be switched on from the card |
+| frame (P1) | the frame in force («مرجع: سوئیچ‌خانه (پایدار)») with the sentence that Home's repeatability is NOT MEASURED until the server says it is (and, when the series was not read or its file is unreadable, that it is UNKNOWN how many Resets were checked, never «none»), the newest checks and the per-Reset figures | «ثبت انحراف مرجع بعد از ریست» `POST /api/frame/check?feeder=` for the selected feeder (asks first; it needs the camera centred by hand, also after «برو ببین»); «خواندن فهرست بررسی‌ها» `GET /api/frame/checks` |
 
 - **Reads.** `GET /api/cycle/data` once when the tab opens, on «خواندن دوباره از سرور», and after a write whose outcome is
-  unclear (below); a write that succeeds answers with the view, so it needs no read. No read at boot and no timer of the card's
+  unclear (below); with it, `GET /api/frame/checks` when the tab opens and on its own button (P1; no timer); a write that succeeds answers with the view, so it needs no read. No read at boot and no timer of the card's
   own. The one place the card repeats a request is the wait after «برو ببین» (below): `/api/status` every 150 ms for at most
   30 s, through the page's `waitUntilStopped`.
 - **One request at a time.** At most one write of the card is in flight (`FDH.busy`), and a write is not started while a read
@@ -403,9 +420,10 @@ with a sentence all the same. The ranges the server accepts today are shown as a
 - **Typed values** that were not saved stay in their fields when a section is drawn again, unless the stored value under them
   changed (then the stored value is shown). A feeder's drafts are dropped when another feeder is selected.
 - **The datum in force** is the last status's (`datum_id`, `datum_source`, `datum_set`), not the one the view was read under:
-  every `Set-Datum` makes a new id, so after a Reset with the tab open the chips «با مرجع دیگری ثبت شده» move at once, with no
-  request. Two datums that both came from the home switches are the same physical frame and are not asked about before a visit;
-  with `datum_set` false the card asks nothing, because the server refuses the move.
+  a Reset from the home switches gives the same frame id as long as the homing setup is the same (P1), so after a Reset with the tab open the chips
+  do **not** move; they move when the frame changes (another setup, or a mark or a hand-pushed corner taken), with no request. The comparison is the
+  shared verdict (`datumFrameVerdict`, the DFR block; the server's `Get-DatumFrameVerdict`): a record made before P1 under a random id from the home
+  switches is the same frame and carries the chip «مرجع Home بدون امضا»; with `datum_set` false the card asks nothing, because the server refuses the move.
 - **The Z readout** takes the height from `z_heights` (every machine state carries it fresh, a Z jog's answer included). The
   `z_belief` block is attached to the state by `/api/status` only, so in the answer of a jog it is the previous status's: it
   gives the height only when `z_heights` has none, and its busy time and held flag are said to be as of the last status.
@@ -525,10 +543,11 @@ points are not regressed on each other, because the row's spacing is the point o
   (a migrated or hand-typed one) or none is **not** counted as taught: it is left out of the fit and the grid says so in a warning naming the
   feeder and its source (`not_taught_by_camera`), so a number nobody looked at never passes as «taught by eye». It still holds its place
   against a second feeder in the teach check below, because two feeders must not share one pocket whoever wrote the first.
-- **Frames.** A point taught under another datum than the one in force may sit elsewhere on the machine. The model uses the rule the card
-  and the server already use (`fdhVisitNeedsConfirm`, `Test-RunOtherDatum`): two datums are the **same frame** when their ids are equal or
-  when both came from the home switches. A point in another frame is **stale**: it is shown as such, it is **not mixed into the fit**, and
-  the groups are reported (datum ids, sources, feeders). Mixed home-switch ids merged into one frame are listed in a warning, never merged
+- **Frames.** A point taught under another datum than the one in force may sit elsewhere on the machine. The model uses the one comparison the card
+  and the server share since P1 (`datumFrameVerdict`, `Get-DatumFrameVerdict`; «The frame and the reference check»): a point is in the **frame in force** when
+  its datum id equals the id in force, or when it is a legacy home-switch record (a random id, source `switch_home`, taught before the stable id; called
+  «unsigned»). A point in another frame is **stale**: it is shown as such, it is **not mixed into the fit**, and
+  the groups are reported (datum ids, sources, feeders). Legacy ids merged into the frame in force are listed in a warning (`mixed_ids`), never merged
   silently. The server's warn-not-refuse decision (`taught_old_datum`) is not touched, and nothing re-bases a point to another datum.
   With no datum known (the status says `datum_set` false) the largest group is taken as the reference and the result says so, and **no
   visit button is offered** (the frame the gantry now stands in is not known).
@@ -709,8 +728,8 @@ tested offline, against fixtures and a simulator. **Nothing here was run against
   `Get-NozzleCoverage` reads the same, so the run check and the table cannot drift apart: one reading of the file, two callers.
 - **One plan format.** A job is sent as the run plan `/api/run/check` takes (the page's `buildRunPlan`, `Test-RunPlanShape` on the server). A plan never carries a gantry position (a plan with a gantry
   field is refused by the same shape check); the server works every G out. The page fixture `scripts/fixtures/run_plan_page.json` is accepted as it is.
-- **One declared list and one datum rule.** `Find-RunDeclaredReach` over `Get-DeclaredReach` (nozzle 8 on feeders 1-6 and 41-46, nozzle 1 on 34-40 and 74-80) and `Test-RunOtherDatum` (a pocket taught
-  under a different datum id is old unless both are `switch_home`; no datum in force compares nothing).
+- **One declared list and one datum rule.** `Find-RunDeclaredReach` over `Get-DeclaredReach` (nozzle 8 on feeders 1-6 and 41-46, nozzle 1 on 34-40 and 74-80) and `Test-RunOtherDatum` (the `other` of the shared `Get-DatumFrameVerdict`: a pocket
+  taught under another frame than the one in force is old; a legacy home-switch record is the same frame, «unsigned»; no datum in force compares nothing).
 
 ### What it reads, what it writes, what it moves
 
@@ -836,6 +855,106 @@ draws what the server answered (a test fails if the block names the REACH block'
 7. **A feeder's `enabled` is shown, not applied.** The table says where a nozzle would stand; whether the run check would let that feeder be used is the run check's (`feeder_disabled`). A job row has no `enabled` (open point: say if he wants a part from a switched-off feeder to be marked in the job table).
 8. **Boards are counted from 1 on the screen** and from 0 in `board_k` of the plan, and the export has both columns.
 9. **The tab never re-sends the job.** A job table is long work on the server's one thread and a request that lands meanwhile is answered `Busy:` and journalled; the job is read only when he presses its button, and a stale one is hidden, not refreshed.
+
+## The frame and the reference check (P1, 2026-11-11: «saved positions stay saved»)
+
+**What was wrong.** Every `Set-Datum`, a Reset included, made a new random `datum_id`, and most of what compared ids compared them for equality alone. So after every Reset and every server restart the Feeders card's chips,
+the tip preview, the board surface's `datum_mismatch`, `fiducial_old_datum` and the feeder guide read the 80 taught pockets, the reject station and the board touches as «taught under another datum», a warning that fires
+daily and is read by nobody. (Two places already took two `switch_home` datums for one frame whatever their ids: the run check and the visit's question, by the source alone; that source-only rule is what the shared comparison replaces.) The owner's rule
+(2026-11-11) is that a saved position stays saved. **What is true:** a Reset from the home switches does not land on the same *pulse* (nobody has measured how closely it does: **the homing repeatability is NOT MEASURED**), but it lands in the same *frame*, because the
+same switch edges name the same corner. P1 makes the two things separate and measurable. It changes nothing in the machine, moves nothing, and was **not run on it**.
+
+### Two ids
+
+| id | answers | new when | where it is |
+|---|---|---|---|
+| `datum_id` | WHICH FRAME the counters are in: what a stored point is compared with | `switch_home`: when the homing setup changes (below). `mark`, `corner_manual`: at every call (a one-off id, 12 hex) | `machineState` (so `/api/status` and `/api/cycle/data` carry it), stored with every taught point, the `datum.set` journal event |
+| `datum_event_id` | WHICH Set-Datum CALL made the counters | every call, a Reset included | `machineState`, `/api/cycle/data`, the `datum.set` and `frame.check` events, a run's start, a vision session. **Memory only**: not stored with any point |
+
+`machineState` also carries `datum_stable` (true only for a home-switch id) and `datum_at` (UTC, when the datum was taken). `/api/status` answers the machine state itself, so
+the page has all four. A `switch_home` `datum_id` is `sh-` and the first ten hex digits of the SHA-256 of the **signature** text
+`v=2;x_sensor_in=..;y_sensor_in=..;x_sensor_level=..;y_sensor_level=..;x_home_dir=..;y_home_dir=..;x_home_gap_mm=..;y_home_gap_mm=..;x_stroke_mm=..;y_stroke_mm=..;x_sign=..;x_pulses_per_mm=..;y_pulses_per_mm=..;x_stop_from_home_mm=..;y_stop_from_home_mm=..;creep_speed=..`
+(`Get-HomeFrameSignature`, invariant culture, round-trip numbers; `New-DatumIdentity`). The signature holds what places the counter's origin in the homing cycle and what the owner named: which input each switch is on, **the raw level each reads while triggered** (`x_home_active_level`, `y1_home_active_level`: the home search compares the input with it to tell which edge of the switch it is on, so a flipped level lands the origin on the other edge; added by the P1 review round, which is why the text starts `v=2`), which end each is at, each gap, each stroke, `x_sign`, the pulses per mm, **the stop position after homing** and the creep speed (the edge is
+found while creeping). Sixteen inputs. Change any one and the id changes, so **every point taught under the old setup reads as another frame**. A signature that gains or loses a field is a new version: every id changes, on purpose (a `v=1` id, if one was ever stored, reads as another frame: the safe direction).
+
+**The stop position after homing (`homing.x_stop_from_home_mm`, `y_stop_from_home_mm`) is in the signature because the owner's rule for this change is that a changed stop position MUST make the taught points stale.** ⚠ Read honestly, the homing code does not say it moves them:
+the counters are named at the sensor's corner (Reset, step 4) before the gantry goes out to the stop position (step 5), so on that reading the stop position only decides where the gantry waits. It is kept in on purpose: a stale flag raised for a figure that did not move
+the frame costs one re-teach, and a flag not raised for one that did would leave a mis-placed part with nothing said. **Nobody has measured which it is**, and **the evidence in the homing code says it probably does not shift the frame**: it is in the signature by the owner's rule alone, deliberately, so the id can change (and every taught point refuse as «another frame») after an edit that moved nothing. The page says so beside the changed-setup reason (`DFR_STOP_NOTE_FA`, and the same sentence in the run plan's `RPL_STALE_FA`), because the page cannot tell which input changed. If the owner decides it is not a frame input, it is two lines in `Get-HomeFrameSignature`, one test and a new signature version.
+The soft limits and the park position are not inputs. **What the signature cannot see**: a switch moved, a flag bent, a belt that slipped, a counter that lost pulses. The reference check measures the sum of those after a Reset.
+
+### The one comparison
+
+`Get-DatumFrameVerdict(recId, recSource, nowId, nowSource)` (server) and `datumFrameVerdict(...)` (page, the DFR block) are the same function twice, and **every place that used to compare two
+datum ids asks it**: the feeders card (chips, the visit's question, the reject station), «برو ببین» and the tip moves' answers, the feeder guide (FBK) and its reach check, the board surface
+(`datum_mismatch`), `Get-PlaceDepth`, the run check (`Test-RunOtherDatum`, `fiducial_old_datum`, `taught_old_datum`), the coverage table and the tip preview (`datum_current`). A test fails if the
+two disagree on a case: `scripts/fixtures/datum_frame_cases.json` (34 cases) is read by `scripts/test_frame_identity.ps1` and `scripts/test_frame_page.mjs`, each running its own implementation.
+null and the empty text are the same thing. The verdicts (`how`):
+
+| `how` | meaning | `same` | `other` |
+|---|---|---|---|
+| `no_datum` | no datum in force: nothing to compare with | no | no |
+| `same_id` | the ids are equal (a record with no source is judged by its id alone) | yes | no |
+| `same_unsigned` | both are home-switch frames and the record's id is **not** a stable one: taught before home-switch datums had a stable id (a random id with source `switch_home`). Taken as the same frame, and **called «unsigned»**: nothing vouches the homing setup was the same then | yes | no |
+| `other_frame_changed` | both are home-switch frames, the record's id is a stable one and differs: the homing setup is not what it was | no | yes |
+| `other_event` | the same one-off source (mark, hand-pushed corner), another datum | no | yes |
+| `other_source` | the sources differ, or the record's is unknown, or the record has **no id at all** | no | yes |
+
+A record with no source but a stable `sh-` id is a home-switch record (a board touch and a fiducial store no `datum_source`). A legacy random id with **no** source is **not** assumed to be a home-switch one (`other_source`).
+Ids and sources are compared case-sensitively. **A verdict decides what is SHOWN as stale; it refuses nothing and shifts nothing.** The text of a stale warning carries the reason (`stale_why`: the verdict's `how`), so
+the operator is told whether the setup changed, the source changed or it was a one-off, not only «another datum».
+
+### What a run does with it
+
+`Get-RunWatchProblem` is **stricter than the frame**, on purpose: a datum taken while a run goes is a new origin under the machine, so the run also compares the **event** (`datum_event_id` when the execution began) and stops
+(`datum_changed`) when a new datum was taken at all, even in the same frame. **This is stricter than before P1**, when two `switch_home` datums passed the watch whatever their ids; the visible effect is that a PAUSED run whose machine was Reset
+while it stood cannot be resumed (stop it and take it up again as a stopped run). A run restored from `run-state.json` has no event and is judged by the frame alone. A STOPPED or interrupted run taken up again (`Resume-StoppedRun`, which starts a new
+execution) keeps the frame of the run it continues and takes the current event as its baseline, so after a stop and a Reset it continues if the frame is the same, **as it did before P1** for two home-switch datums. A vision session compares the event
+(falling back to the frame id when a status carries no event).
+
+### The reference check (measures what «same frame» leaves open)
+
+The Feeders card has a status line (e.g. «مرجع: سوئیچ‌خانه (پایدار)» and a sentence that **the repeatability of Home is not measured**, with the count of Resets checked) and the button «ثبت انحراف مرجع بعد از ریست». After a Reset the
+operator selects a feeder taught **before** that Reset, centres the top camera on its pocket with the jog and presses it. `POST /api/frame/check?feeder=n` reads the gantry counter (as a teach does) and records
+`dx`, `dy` = the counter now less the taught point, and `r`. **It is read-only on the machine and on every stored point**: nothing is moved, no counter written, no point shifted, re-based or corrected, ever; it writes only
+`frame-checks.json` and a `frame.check` journal event. It needs armed, the gantry live, a datum, axes idle and no off-target move (as a teach), and a datum **from the home switches**. The refusals are listed under «Refusal codes».
+
+- **What the number is**: the sum of three things it cannot tell apart: how far this Reset's origin is from the Reset the point was taught in, the operator's eye-centring error **twice** (when the point was taught, and now), and the counter's scale on a small figure.
+  It is therefore an upper bound on the Home error, not the Home error. The page says so under the button.
+- **«Measured»** is claimed only once the checks cover **at least 5 distinct Resets** (`measured_min_resets`). Several checks after one Reset share that Reset's offset, so they are averaged into one value **per Reset** (`datum_event_id`) before the minimum, maximum, mean and sample standard deviation (n−1; none for one value) are taken; they are never counted as independent samples.
+  Only checks whose `datum_source` is `switch_home` **and** whose verdict is `same_id` count (`summary.excluded` says how many listed checks were not pooled; this server writes only `same_id`, so that is a hand-edited file). Below 5 the figures are shown as preliminary and the label stays «not measured» (Persian: اندازه‌گیری نشده). The page never decides «measured»: it shows the server's flag.
+- **A feeder taught under a legacy random id is refused** (`frame_check_unsigned`): for the pages it is «the same frame, unsigned», but nothing shows the gap, the stroke, the direction, the scale or the stop position were the same when it was taught, so its figure would be a prediction mixed with a measurement. Teach it again (it then carries a stable id), Reset, check.
+- **The counter is a commanded position** (no encoder), so right after «برو ببین» (or any absolute move) it holds exactly the pulses the move was told to end on, and a check pressed without centring would read 0.000. A reading that is **exactly the place the last commanded move ended** is refused (`frame_check_not_centred`); a jog since, or a new datum, clears that place. This catches the one mistake the server can see. **That the operator really centred by eye is his word**, and the page says so; the check cannot tell a careful centring from a careless one, and a check taken after a jog that did not centre is recorded as it reads.
+- The figure is the spread of (this Reset's offset less the offset of the Reset the feeder was taught in). It is the Home repeatability only when the checks are against points taught in **one** Reset; against feeders taught in different Resets it adds the spread of the teaching Resets.
+- `frame-checks.json` keeps the newest 200 checks (the oldest drops off a full file); the page and `GET /api/frame/checks` list the newest 20. A file that cannot be read is refused and never replaced, as the other two files.
+
+### Which nozzle the factory seed may overwrite (`/api/calibration/seed-from-factory`)
+
+The route used to overwrite every nozzle that was not `calibrated` and whose `offset_source` did not begin «imprint» or «bottom camera», which took an offset measured and applied without a focus depth (apply-offsets keeps `calibrated`
+false then) and any hand edit with another source text. Now a nozzle is overwritten **only when it is exactly the seed**: `Get-FactorySeedState` requires all three of: its `offset_source` begins with **its own** factory source text
+(`Get-FactoryOffsetSource`), its X and Y equal the factory table's (to the three decimals the seed is written to), and it is not `calibrated`. **Every other nozzle is kept, and the answer's `kept` lists it** with `nozzle`, `code` and `reason`: `calibrated`, `no_source`,
+`other_source`, `no_offsets`, `edited`, `no_entry`, `not_in_table`. Nothing is written when nothing would change. The answer is `{ success, seeded, kept, written, message }`.
+
+The same audit of the other writers of `nozzle-calibration.json`:
+
+- **`/api/calibration/save`** writes the page's whole copy, so a stale tab could write older figures back. A nozzle whose stored offset is a measurement or an operator's own (`calibrated`, or a source that is not the factory file's) is **refused**
+  (`nozzle_measured_to_seed`, nothing written, «reload the calibration tab») when the body would turn it back into exactly the factory seed; and every such nozzle whose offsets, source or `calibrated` flag the save changes is listed in the answer (`changed`, with the old and the new
+  figures) and counted in the last message. A nozzle in state `edited` (the factory source text, X or Y not the table's: typed by the owner) is **named** in `changed` but not refused, so typing the factory figures back stays a way to restore the seed. A deliberate save of any other valid calibration is unchanged.
+- **`/api/calibration/apply-offsets`** replaces what the listed nozzles hold, which is its purpose. What it replaces is now **named**: a measured, operator-set or hand-edited nozzle it overwrites is listed in the answer (`replaced`, old and new figures) and counted in the last message. What is written is unchanged.
+- **First-time seeding** (`/api/calibration/get` with no file): unchanged and already safe. It writes only when there is no file and no `.bak` or `.tmp` beside it (a file that exists and cannot be read is refused, never replaced), and not while a run is in progress.
+
+### Decisions and assumptions taken for hamed (P1)
+
+1. **A Reset from the home switches is the same frame; the repeatability is NOT MEASURED.** The whole change rests on it. The reference check is what will measure it, and until it has seen 5 Resets the page says «not measured». «Stable» means *the same frame*, not that Home lands on the same point.
+2. **The stop position after homing IS a frame input**, as you required, although the homing code reads as if it only decides where the gantry waits (above). Changing it makes every taught point stale. Tell me if it should not.
+3. **A legacy home-switch record is the same frame and called «unsigned»**, not stale and not silently trusted. Re-teaching it gives it a signed id. No stored file is rewritten.
+4. **A record with no id at all is shown as «another frame»** (`other_source`), as it always was.
+5. **A run's watch is now event-strict** (above): a Reset between a pause and its resume refuses the resume. That is the one place P1 refuses a run's step it used to allow, and it is the safe direction; say if a paused run should resume across a Reset in the same frame.
+6. **The reference check refuses a feeder taught in another frame, in the same Reset, or more than 5 mm out**, and records nothing then. The 5 mm limit and the 5 Resets are the owner's to change (`Get-FrameCheckLimits`).
+7. **The seed button no longer overwrites an offset someone measured or edited**, including one applied without a focus depth. A factory seed that has been edited is kept and reported; getting it back to the seed is a hand edit or deleting the nozzle's entry.
+8. **Everything above is shown, not enforced**: nothing here refuses a move, a run start or a teach on the strength of a frame. The only things P1 refuses are a reference check that would record a wrong number, a calibration save that would erase a measurement, and (item 5) the resume of a paused run across a Reset.
+
+⚠ **Residuals, unchanged and not softened:** the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced
+travel limit (the soft limits live only in this host); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven. A stable frame id is a comparison, not a protection.
 
 ## Open for the server (found in the step 16 review, outside that step's files)
 
@@ -1007,3 +1126,35 @@ the pocket tolerance, the absolute positions (G + top link + offset, the visit's
 nominal thicknesses, the GET-only views, and the Persian sentence for every code. The journal's tests
 (`scripts/test_journal_store.py`) check that `cycle_data` is the first rule and that both files and their `.bak` copies are
 archived.
+
+`scripts/test_frame_identity.ps1` (P1, 2026-11-11, `pwsh -NoProfile -File scripts/test_frame_identity.ps1`, 229 checks, under the same lock) runs the **real** server functions from `webui-server.ps1` against a simulated gantry
+and a temp folder. It checks: the signature (sixteen inputs, version `v=2`, one at a time: each changes the id, including the two switch levels, equal inputs give the same id, the pinned id of the test configuration, the stop position among them), a `switch_home`
+datum's stable id across Resets and restarts, a `mark` and a `corner_manual` datum keeping a one-off id, the event id being new at every Set-Datum and carried by `/api/status`, `/api/cycle/data` and the `datum.set` journal
+event; the **one comparison** against `scripts/fixtures/datum_frame_cases.json` (34 cases, every verdict the function can give), and the run check's own rule (`Test-RunOtherDatum` of `cycle.ps1`, taken by the parser) against
+the same table; the reference check (every refusal code with nothing recorded, the refusals before any file is touched, including `frame_check_unsigned` before the counter is read and `frame_check_not_centred` when the counter is the place the last accepted move was told to end on (cleared by a jog and by every Set-Datum), the pooled and the `excluded` checks counted apart, per-Reset means, minimum, maximum and the **sample** deviation, «measured» only from 5 distinct
+Resets, the list bounded at 200 and shown 20, a corrupt `frame-checks.json` refused and never replaced); that it is read-only (no ZMC command, no counter written, no move, `feeders.json`, `cycle.json` and
+`nozzle-calibration.json` byte for byte as before) and that `GET /api/frame/checks` is on the read-only allowlist and `POST /api/frame/check` is not; that the comparison functions are pure; and that the comments say
+what they must (NOT MEASURED, the residuals).
+
+`scripts/test_frame_page.mjs` (P1, `node scripts/test_frame_page.mjs [page]`, 133 checks) runs the page's `DFR` (comparison) and `FRM` (status line, check list) regions in an empty vm and the page's one inline script in the stand-in
+DOM. It runs the **same fixture** through `datumFrameVerdict` and `datumSameFrame` (parity with the server), checks the label («سوئیچ‌خانه (پایدار)» / one-off / none), that the unmeasured sentence is shown beside it whatever
+the number of checks, that «measured» is the server's flag and not the page's arithmetic, the card (one button, not a motion button, a question before any request, one POST to `/api/frame/check`, every string from the server
+escaped), the Persian for every refusal code in **each** of the two tables that carry one (`REFUSAL_CODE_FA` and the 0201 card's `VCAL_CODE_FA`, each read on its own), and that nothing but the operator's press sends anything.
+
+Changed for P1 and extended, not weakened: `test_cycle_sim.ps1` (the run's watch compares the datum event: a Reset in a paused run refuses the resume, a stopped run taken up again is judged by the frame),
+`test_calibration_file.ps1` (154 checks; the seed matrix: exactly the seed is overwritten, a nozzle edited in X or in Y alone, an applied offset with no focus depth, a measured nozzle and an entry with no source are kept and named;
+a save that would turn a measured or a calibrated nozzle back into the seed is refused with nothing written, an edited one is named but not refused, so typing the factory figures back restores the seed; apply-offsets lists what it replaces; nozzles 9 to 12 and 13 by the pure function; the route never lists an unfitted nozzle), `test_run_plan.ps1` (the `stale_why` reasons of every holder of a position, each once and in a fixed order), `test_motion_primitives.ps1` (the remembered place of the last accepted move), `test_cycle_data.ps1` (the datum fields of the cycle view and the tip preview's frame verdict), `test_run_busy_allowlist.ps1`, `test_teach_page.mjs`, `test_feeder_bank.mjs`,
+`test_vcal_page.mjs`, `test_run_page.mjs`, `test_event_log.ps1`, `test_motion_primitives.ps1`, `test_camera_v2.py`, `scripts/vision_synth.py`, `vision_session.py` and `journal_store.py` (the `frame.check` kind and the
+datum event id).
+
+**Mutation check (P1)**, on a tar copy of the tree: 35 one-line breakages (a signature input dropped, a mark datum made stable, the event id made the frame id, each verdict branch, the 5 mm and 5-Reset limits, a
+population deviation for a sample one, the seed rule on X only, the save and apply protections, the route off the allowlist, the run watch's event test, the run check's rule, and on the page the verdict, the «measured»
+flag, the button's question, escaping, a warning class, the unmeasured sentence, the Persian of two refusal tables and the bank model). The first run caught 32; the three survivors (the seed rule on X only, the run
+check's rule back to equal ids, a page test reading the wrong table for a Persian sentence) each got a check, and all 35 are now caught. Not covered: a real browser, the real server on the real machine, and what
+the Home repeatability actually is.
+
+**Mutation check (P1, review round)**, on a second tar copy: 42 further one-line breakages (the two new reference-check refusals and what clears the remembered place, the signature's two levels and version, the pooled and
+`excluded` series, the naming and protection rule one state at a time, the stale reasons of each holder and their order, the run watch's exemption and event test, the new fields of the cycle view and the tip preview, the
+position read's pulses, the journal archive, the allowlist, and on the page two refusal sentences, the unpooled-check note, the explanation of «stable» and the unsigned notes): **all 42 caught on the first run**, and 33 of the first
+round's 35 re-run on the changed tree, all caught (the other two were rewritten by this round's code). Details, and the two caveats (one breakage is caught by the test that runs the real function and not by the one that stubs it;
+the archive one fails as a crash), in `docs/SAFETY-RESIDUALS.md`, 2026-11-11 (P1, review round).

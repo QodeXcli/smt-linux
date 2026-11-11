@@ -73,6 +73,12 @@ report('the VCAL block is marked once, BEGIN before END', begins === 1 && ends =
 if (!(begins === 1 && ends === 1 && bAt < eAt)) done();
 const block = code.slice(bAt, eAt + '// === VCAL END ==='.length);
 const blockLine = lineOffset + code.slice(0, bAt).split('\n').length - 1;
+// P1 (2026-11-11): the block asks the page's ONE comparison of two datums (the DFR block, datumFrameVerdict) whether the datum moved since a measurement, so
+// that block is loaded beside it, as the page has it (its own test is scripts/test_frame_page.mjs).
+const dfrAt = code.indexOf('// === DFR BEGIN ==='), dfrEnd = code.indexOf('// === DFR END ===');
+report('the DFR block (the one comparison of two datums) is marked once and is found', dfrAt > 0 && dfrEnd > dfrAt && code.indexOf('// === DFR BEGIN ===', dfrAt + 1) < 0);
+if (!(dfrAt > 0 && dfrEnd > dfrAt)) done();
+const dfrSrc = code.slice(dfrAt, dfrEnd + '// === DFR END ==='.length);
 report('the VCAL block comes right after renderWizButtons()', /function renderWizButtons\(\)[\s\S]*?\n}\n\n\/\/ === VCAL BEGIN ===/.test(code));
 report('no hard-coded \'http://localhost:8082\' in the VCAL block (CAM is used)', !block.includes('http://localhost:8082'));
 {
@@ -611,6 +617,7 @@ function harness(cfg = {}) {
 ${escSrc}
 ${faNumSrc}
 ${camFaSrc}
+${dfrSrc}
 let autoRunning = false, stepBusy = null, handStep = null, stopCount = 0;
 // A run the SERVER holds (production-cycle plan step 19): the page's prdRunHeld() reads its own status view; here a flag stands in for it.
 let prdServerRun = false;
@@ -1775,6 +1782,22 @@ for (const [what, fin, words] of [
     report(`apply-offsets with ${label}: offsets_silent (unknown whether written), nothing read back, a retry button`, plain(h2.out(B3)).includes('معلوم نیست فایل نازل‌ها عوض شد یا نه')
       && h2.ofKind('loadCalib').length === 0 && h2.out(B3).includes(`vcalAxesAccept('${RID_AX}')`) && !plain(h2.out(B3)).includes('✓ آفست'));
   }
+}
+// ---- P1 fix round: the write names the nozzles whose earlier MEASURED or hand-set figures it replaced (the answer's `replaced`), never silently ----
+for (const [what, replaced, want, notWant] of [
+  ['one nozzle replaced (a single object, as PowerShell writes a one-element list)', { nozzle: 3, old_x_mm: -40.1, old_y_mm: 0.2, new_x_mm: -40.2, new_y_mm: 0.1 }, ['جایگزین شد', 'پیشین نازل‌های ۳ با'], []],
+  ['two nozzles replaced, out of order', [{ nozzle: 4 }, { nozzle: 1 }], ['جایگزین شد', 'پیشین نازل‌های ۱، ۴ با'], []],
+  ['nothing replaced (an empty list)', [], [], ['جایگزین شد']],
+  ['no `replaced` in the answer (an older server)', undefined, [], ['جایگزین شد']],
+  ['entries that are not nozzles are left out', [null, 7, { nozzle: 'x' }, { nozzle: 3 }], ['پیشین نازل‌های ۳ با'], ['پیشین نازل‌های ۳،']],
+]) {
+  const { h } = axesRig({ h: { server: async (path, body) => (path === '/api/calibration/apply-offsets'
+    ? Object.assign({ success: true, nozzles: Object.keys(body.nozzles).map(Number), record_id: body.record_id, message: 'Offsets applied' }, replaced === undefined ? {} : { replaced })
+    : 'default') } });
+  await h.run('vcalAxes()');
+  const t = plain(h.out(B3));
+  report(`apply-offsets answer with ${what}: the ✓ line ${want.length ? 'warns ' + want.join(' / ') : 'carries no replaced-warning'}, and the write itself is unchanged (one POST, the file read back)`,
+    t.includes('✓ آفست نازل‌های') && want.every(w => t.includes(w)) && notWant.every(w => !t.includes(w)) && axOffsetPosts(h).length === 1 && h.ofKind('loadCalib').length === 1 && !/undefined|NaN/.test(t), t.slice(-300));
 }
 for (const [what, record, words, retry] of [
   ['a record that no longer hashes to its id (verified false)', (id, h) => ({ ok: true, id, verified: false, why: 'hash_mismatch', active: true, record: h.records[id] }), 'با پرونده‌اش نمی‌خواند', false],
@@ -3195,6 +3218,46 @@ for (const [what, set] of [['the runner', 'autoRunning = true'], ['a hand step',
   const rf = await hf.run(`vcalAxesAccept('${RID_AX}', 'vcalHistOut')`);
   report('C8 «↩» on a fail record: refused before the confirm; nothing written, nothing activated',
     rf === false && hf.confirms.length === 0 && axOffsetPosts(hf).length === 0 && hf.camCalls(/^\/cal\/activate/).length === 0 && has(hf.out('vcalHistOut'), 'هرگز در فایل نازل‌ها نوشته نمی‌شود'));
+}
+
+// ---- P1 fix round: the confirm of «ثبت آفست‌ها در فایل نازل‌ها» says what the frame can and cannot vouch for, and never refuses for it ----
+// The record's proposal carries the datum id the measurement was taken under, its provenance the datum SOURCE, and status_at_begin the datum EVENT.
+// A legacy record (a random id, source switch_home) is «the same frame, unsigned»: the confirm says so (a page that said nothing would read as «fine»).
+{
+  const STOP_NOTE = 'نقطهٔ توقف بعد از Home به حکم صاحب دستگاه';
+  const MOVED = 'مرجع دستگاه از زمان این اندازه‌گیری عوض شده';
+  const REHOMED = 'بعد از این اندازه‌گیری دوباره Home شده';
+  const UNSIGNED = 'بدون امضا';
+  const cases = [
+    ['a legacy record (random id, source switch_home) under a stable frame', { datum_id: 'sh-fedcba9876', datum_source: 'switch_home', datum_event_id: 'ev2' }, '0a1b2c3d4e5f', { datum_source: 'switch_home' },
+      [UNSIGNED, 'فقط نشان داده می‌شود'], [MOVED, REHOMED]],
+    ['a stable id that is not the one in force (the homing setup changed)', { datum_id: 'sh-fedcba9876', datum_source: 'switch_home', datum_event_id: 'ev2' }, 'sh-0123456789', { datum_source: 'switch_home' },
+      [MOVED, 'تنظیم Home', STOP_NOTE], [UNSIGNED, REHOMED]],
+    ['a measurement under a mark, a Reset since', { datum_id: 'sh-fedcba9876', datum_source: 'switch_home', datum_event_id: 'ev2' }, 'ab12cd34ef56', { datum_source: 'mark' },
+      [MOVED, 'مرجعی از نوع دیگر'], [UNSIGNED, REHOMED]],
+    ['the same stable frame, another Reset since (the event differs)', { datum_id: 'sh-fedcba9876', datum_source: 'switch_home', datum_event_id: 'ev2' }, 'sh-fedcba9876', { datum_source: 'switch_home', status_at_begin: { datum_event_id: 'ev1' } },
+      [REHOMED, 'اندازه‌گیری نشده'], [MOVED, UNSIGNED]],
+    ['the same stable frame, the same Reset', { datum_id: 'sh-fedcba9876', datum_source: 'switch_home', datum_event_id: 'ev1' }, 'sh-fedcba9876', { datum_source: 'switch_home', status_at_begin: { datum_event_id: 'ev1' } },
+      [], [MOVED, UNSIGNED, REHOMED]],
+    ['no datum in force', { datum_id: '', datum_source: '', datum_event_id: '' }, 'sh-fedcba9876', { datum_source: 'switch_home' },
+      [], [MOVED, UNSIGNED, REHOMED]],
+  ];
+  for (const [what, status, datum, prov, must, mustNot] of cases) {
+    const h = harness({ confirm: false, activateKind: 'nozzle_axes', status });
+    const result = axesResult();
+    result.proposal.datum_id = datum;
+    h.records[RID_AX] = { id: RID_AX, kind: 'nozzle_axes', result, verdict: { level: 'ok', checks: [] }, provenance: prov };
+    const r = await h.run(`vcalAxesAccept('${RID_AX}', 'vcalHistOut')`);
+    const ct = h.confirms[h.confirms.length - 1] || '';
+    report(`vcalAxesAccept confirm, ${what}: asked once; says ${must.length ? must.map(m => '«' + m.slice(0, 18) + '…»').join(' and ') : 'nothing about the frame'}${mustNot.length ? '; not the others' : ''}; nothing written, nothing activated`,
+      r === false && h.confirms.length === 1 && has(ct, RID_AX) && must.every(m => ct.includes(m)) && mustNot.every(m => !ct.includes(m)) && axOffsetPosts(h).length === 0 && h.camCalls(/^\/cal\/activate/).length === 0 && !/undefined|NaN/.test(ct), ct.slice(0, 400));
+  }
+  // The same legacy record, the confirm accepted: the offsets ARE written (a note is not a refusal).
+  const hy = harness({ confirm: true, activateKind: 'nozzle_axes', status: { datum_id: 'sh-fedcba9876', datum_source: 'switch_home', datum_event_id: 'ev2' } });
+  const resultY = axesResult(); resultY.proposal.datum_id = '0a1b2c3d4e5f';
+  hy.records[RID_AX] = { id: RID_AX, kind: 'nozzle_axes', result: resultY, verdict: { level: 'ok', checks: [] }, provenance: { datum_source: 'switch_home' } };
+  const ry = await hy.run(`vcalAxesAccept('${RID_AX}', 'vcalHistOut')`);
+  report('vcalAxesAccept, a legacy (unsigned) record and the confirm accepted: the offsets are written once; the unsigned note is a note, not a refusal', ry === true && axOffsetPosts(hy).length === 1);
 }
 
 // ---- a slow history answer must not erase an action's result: each action's line survives the refresh it triggers ----

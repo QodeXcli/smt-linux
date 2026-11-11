@@ -760,7 +760,7 @@ const FA_DIGITS = s => String(s).replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[d]);
   fd['5'] = taughtRec(10, 20, { pick_depth_mm: 11, depth_source: 'touch', depth_nozzle: 1, depth_delta_mm: 0, depth_at: '2026-10-21T08:20:00.0000000Z', kind: 'pneumatic' });
   fd['7'] = taughtRec(30.5, 40.25);
   fd['12'] = rec({ kind: 'pneumatic', enabled: false });          // a record with nothing taught
-  fd['9'] = taughtRec(1, 2, { datum_id: 'OLD', pick_depth_mm: 3 });  // taught under another datum
+  fd['9'] = taughtRec(1, 2, { datum_id: 'sh-0123456789', pick_depth_mm: 3 });  // taught under another home-switch frame (a stable id that is not the one in force)
   fd['03'] = rec({});                                             // a key the server would refuse
   h.page(`components.push({ ref: 'R1', feeder: 3, skip: false }, { ref: 'R2', feeder: '5', skip: false }, { ref: 'R3', feeder: 5 }, { ref: 'R4', feeder: 40, skip: true }, { ref: 'R5', feeder: 999 }, { ref: 'R6' })`);
   await h.open();
@@ -1557,48 +1557,50 @@ async function visitPage(extra) {
 }
 
 // ============================== 7d. a record made under another datum is asked about before the gantry is sent ==============================
+const NOW_ID = 'sh-0000000001', NEXT_ID = 'sh-0000000002';
 {
   const h = await visitPage(hh => {
     const fd = hh.world.view.feeders.feeders;
     fd['4'] = taughtRec(VISIT_TX, VISIT_TY, { datum_id: 'D0', datum_source: 'corner_manual' });
-    fd['5'] = taughtRec(VISIT_TX, VISIT_TY, { datum_id: 'D0', datum_source: 'switch_home' });
-    fd['6'] = taughtRec(VISIT_TX, VISIT_TY, { datum_id: 'D1', datum_source: 'switch_home' });
+    fd['5'] = taughtRec(VISIT_TX, VISIT_TY, { datum_id: 'D0', datum_source: 'switch_home' });   // legacy random id, from the home switches: «unsigned», the same frame (P1)
+    fd['6'] = taughtRec(VISIT_TX, VISIT_TY, { datum_id: NOW_ID, datum_source: 'switch_home' });
     fd['7'] = taughtRec(VISIT_TX, VISIT_TY, { datum_id: '', datum_source: '' });
   });
   const W = h.world;
+  W.status.datum_id = NOW_ID;   // the stand-in server's own status (the visit reads it) carries the same frame as the page's
   const visits = from => h.posts(from).filter(r => r.path === '/api/feeder/visit').length;
   const go = async n => { await h.click('انتخاب', { host: 'fdhFeederList', onclick: `fdhSelect(${n})` }); W.script = [{ moving: false, x: VISIT_TX, y: VISIT_TY }]; const c0 = h.confirms.length; const n0 = h.requests.length; await h.until(h.page('fdhVisit()'), 150, 5000); return { asked: h.confirms.slice(c0), sent: visits(n0) }; };
-  // The status in force: datum D1 from the home switches.
-  h.page('updateUI(' + JSON.stringify(Object.assign(baseStatus(), { datum_id: 'D1', datum_source: 'switch_home', datum_set: true })) + ')');
+  // The status in force: a home-switch datum with a stable id (P1: «sh-» and ten hex digits).
+  h.page('updateUI(' + JSON.stringify(Object.assign(baseStatus(), { datum_id: NOW_ID, datum_source: 'switch_home', datum_set: true })) + ')');
   h.confirmAnswers.push(false);
   let r = await go(4);
-  report('a feeder taught under D0 (by hand, in the corner) while D1 (home switches) is in force: the card asks first, names both datums and their sources and says to keep a hand on the E-stop; declined, nothing is sent and nothing is pending',
-    r.asked.length === 1 && r.sent === 0 && r.asked[0].includes('«D0»') && r.asked[0].includes('«D1»') && r.asked[0].includes('گوشهٔ دستی') && r.asked[0].includes('Home روی سنسورها') && r.asked[0].includes('دست روی E-Stop') && h.page('FDH.visiting') === false && h.text('fdhOut') === '«برو ببین» فرستاده نشد.', JSON.stringify(r) + ' / ' + h.text('fdhOut'));
+  report('a feeder taught under D0 (by hand, in the corner) while the home-switch frame is in force: the card asks first, names both datums and their sources and says to keep a hand on the E-stop; declined, nothing is sent and nothing is pending',
+    r.asked.length === 1 && r.sent === 0 && r.asked[0].includes('«D0»') && r.asked[0].includes('«' + NOW_ID + '»') && r.asked[0].includes('گوشهٔ دستی') && r.asked[0].includes('Home روی سنسورها') && r.asked[0].includes('دست روی E-Stop') && h.page('FDH.visiting') === false && h.text('fdhOut') === '«برو ببین» فرستاده نشد.', JSON.stringify(r) + ' / ' + h.text('fdhOut'));
   h.confirmAnswers.push(true);
   r = await go(4);
   report('... accepted, the visit is sent', r.asked.length === 1 && r.sent === 1);
   r = await go(5);
   report('a feeder taught under another datum id that also came from the home switches (the same physical frame) is not asked about', r.asked.length === 0 && r.sent === 1, JSON.stringify(r));
   r = await go(6);
-  report('a feeder taught under the datum in force is not asked about', r.asked.length === 0 && r.sent === 1);
+  report('a feeder taught under the datum in force is not asked about', r.asked.length === 0 && r.sent === 1, JSON.stringify(r));
   h.confirmAnswers.push(false);
   r = await go(7);
   report('a record that names no datum is asked about (it cannot be said to be in this frame)', r.asked.length === 1 && r.sent === 0 && r.asked[0].includes('نامعلوم'), JSON.stringify(r));
   // No datum in force (the server keeps the old id and says datum_set false): it refuses the move itself, so nothing is asked.
-  h.page('updateUI(' + JSON.stringify(Object.assign(baseStatus(), { datum_id: 'D1', datum_source: 'switch_home', datum_set: false })) + ')');
+  h.page('updateUI(' + JSON.stringify(Object.assign(baseStatus(), { datum_id: NOW_ID, datum_source: 'switch_home', datum_set: false })) + ')');
   r = await go(4);
   report('with no datum in force (datum_set false) the card does not ask: the server refuses the move', r.asked.length === 0 && r.sent === 1, JSON.stringify(r));
   // The live datum, not the view: a Reset while the tab stays open (a new datum id in the status) changes the chips with no read.
-  h.page('updateUI(' + JSON.stringify(Object.assign(baseStatus(), { datum_id: 'D1', datum_source: 'switch_home', datum_set: true })) + ')');
+  h.page('updateUI(' + JSON.stringify(Object.assign(baseStatus(), { datum_id: NOW_ID, datum_source: 'switch_home', datum_set: true })) + ')');
   await h.click('خواندن دوباره از سرور');
   const chipsBefore = h.markup('fdhFeederList');
   const n0 = h.requests.length;
-  h.page('updateUI(' + JSON.stringify(Object.assign(baseStatus(), { datum_id: 'D2', datum_source: 'switch_home', datum_set: true })) + ')');
+  h.page('updateUI(' + JSON.stringify(Object.assign(baseStatus(), { datum_id: NEXT_ID, datum_source: 'switch_home', datum_set: true })) + ')');
   await h.settle();
   const row = n => (new RegExp(`<tr class="[^"]*"><td>F<span class="num">${n}</span>[\\s\\S]*?</tr>`).exec(h.markup('fdhFeederList')) || [''])[0];
-  report('a new datum in the status (a Reset with the tab open) moves the chips at once, with no request: feeder 6 (D1) is now «taught under another datum»; it was not before',
+  report('a new datum in the status (a Reset with the tab open) moves the chips at once, with no request: feeder 6 (taught under the old frame) is now «taught under another datum»; it was not before',
     !/با مرجع دیگری ثبت شده/.test((new RegExp(`<tr class="[^"]*"><td>F<span class="num">6</span>[\\s\\S]*?</tr>`).exec(chipsBefore) || [''])[0]) && row(6).includes('با مرجع دیگری ثبت شده') && h.cycleReqs(n0).length === 0, row(6));
-  report('... and the summary tile shows the datum in force', h.markup('fdhSummary').includes('D2'));
+  report('... and the summary tile shows the datum in force', h.markup('fdhSummary').includes(NEXT_ID));
   report('no page error', h.errors.length === 0, h.errors.map(e => (e && e.message) || String(e)).join(' | '));
   h.off();
 }

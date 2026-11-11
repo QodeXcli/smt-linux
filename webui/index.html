@@ -797,6 +797,11 @@
        every rule is scoped to #fdhCard, so no other card's look changes.
        ================================================================================= */
     #fdhCard .fdh-out { white-space: pre-line; min-height: 1.5em; }
+    #fdhCard .frm-line { font-weight: 600; }
+    #fdhCard .frm-out { white-space: pre-line; min-height: 1.5em; }
+    #fdhCard .frm-ok { color: var(--ok); }
+    #fdhCard .frm-bad { color: var(--bad); }
+    #fdhCard .frm-warn { color: var(--warn); }
     #fdhCard .fdh-ok { color: var(--ok); }
     #fdhCard .fdh-bad { color: var(--bad); }
     #fdhCard .fdh-warn { color: var(--warn); }
@@ -1577,7 +1582,7 @@
               خطا داد، یعنی علامت برعکس است و با دوربین پایین اصلاحش می‌کنیم.
             </div>
             <button class="btn" onclick="seedOffsetsFromFactory()" style="margin-top:8px;font-size:11.5px;padding:4px 10px">
-              ↺ بارگذاری دوبارهٔ مقادیر کارخانه (نازل‌های کالیبره‌شده دست‌نخورده می‌مانند)
+              ↺ بارگذاری دوبارهٔ مقادیر کارخانه (فقط نازل‌هایی که هنوز دقیقاً عدد کارخانه‌اند؛ بقیه دست‌نخورده می‌مانند)
             </button>
           </div>
         </div>
@@ -2251,6 +2256,19 @@
         <span class="note" id="fdhReadAt">هنوز از سرور خوانده نشده است.</span>
       </div>
       <div class="note fdh-out" id="fdhOut" role="status" aria-live="polite"></div>
+
+      <div class="sub" id="frmBlock">
+        <span class="sub-title">مرجع گانتری و بررسی تکرارپذیری Home</span>
+        <div class="note frm-line" id="frmStatus" role="status"></div>
+        <span class="note">بعد از هر ریست، فیدری را که پیش از آن یاد داده‌اید (و با ریست‌های قبلی هم‌قاب است، نه «بدون امضا») انتخاب کنید، دوربین بالا را با جوگ روی مرکز جیبش بیاورید و این دکمه را بزنید. بعد از «برو ببین» حتماً با جوگ مرکز کنید: شمارنده بعد از آن فرمان دقیقاً همان نقطهٔ ثبت‌شده را نشان می‌دهد، و چنین خوانشی ثبت نمی‌شود. این فقط اندازه می‌گیرد؛ هیچ نقطه‌ای را جابه‌جا نمی‌کند.</span>
+        <div class="toolbar">
+          <button class="btn btn-sm" id="frmCheckBtn" onclick="frmCheck()">ثبت انحراف مرجع بعد از ریست</button>
+          <button class="btn btn-sm" onclick="frmLoad()">↻ خواندن فهرست بررسی‌ها</button>
+        </div>
+        <div class="note frm-out" id="frmOut" role="status" aria-live="polite"></div>
+        <div id="frmChecks"></div>
+        <span class="note" id="frmWhat"></span>
+      </div>
 
       <div class="sub" id="fdhNozBlock">
         <span class="sub-title">نازل کاری و گام Z</span>
@@ -3403,7 +3421,9 @@ const REFUSAL_CODE_FA = {
   not_armed: 'دستگاه ARM نیست. اجرا شروع یا ادامه پیدا نمی‌کند، و اگر وسط اجرا ARM رفته باشد اجرا متوقف شده است. اول ARM کنید.',
   gantry_not_enabled: 'درایوهای گانتری روشن نیستند. اجرا شروع یا ادامه پیدا نمی‌کند، و اگر وسط اجرا خاموش شده باشند اجرا متوقف شده است. ARM کنید و «⟲ ریست» بزنید.',
   datum_lost: 'مرجع (Home) گانتری معلوم نیست، پس هیچ نقطه‌ای قابل اعتماد نیست. اجرا شروع یا ادامه پیدا نمی‌کند، و اگر وسط اجرا گم شده باشد اجرا متوقف شده است. «⟲ ریست» بزنید.',
-  datum_changed: 'مرجع گانتری عوض شده و نقطه‌های این اجرا در قاب دیگری حساب شده‌اند. اجرا ادامه پیدا نمی‌کند یا متوقف شده است. اجرا را پایان دهید و برنامه را دوباره بسازید.',
+  // datum_changed has TWO causes since P1 (the server's Get-RunWatchProblem): a datum taken while the run goes (a Reset or a Home again: the frame may be the SAME,
+  // but the gantry's counter was reset under the run and the repeatability of that is not measured), or a frame that is no longer the one the run's points were counted in.
+  datum_changed: 'در طول اجرا مرجع گانتری دوباره گرفته شده (ریست یا Home دوباره)، یا قابش عوض شده است. اگر قاب همان باشد (دو ریست پشت‌سرهم از سنسورهای Home با تنظیم یکسان)، باز هم شمارندهٔ گانتری زیر اجرا از نو تنظیم شده و تکرارپذیری Home اندازه‌گیری نشده است؛ اگر قاب عوض شده باشد، نقطه‌های این اجرا در قاب دیگری حساب شده‌اند. اجرا ادامه پیدا نمی‌کند یا متوقف شده است. اجرا را پایان دهید و برنامه را دوباره بسازید.',
   nozzle_not_up: 'یکی از نازل‌های برنامه بالا نیست (یا هنوز در حال حرکت است). اجرا شروع یا ادامه پیدا نمی‌کند. نازل‌ها را بالا ببرید و صبر کنید بایستند.',
   nozzle_unhomed: 'ارتفاع یکی از نازل‌های برنامه معلوم نیست، چون از آخرین ریست هد Home نشده. اجرا شروع یا ادامه پیدا نمی‌کند. «⌂ ریست هد» را بزنید.',
   zmc_silent: 'کنترلر ZMC جواب نمی‌دهد. اجرا شروع یا ادامه پیدا نمی‌کند، و اگر وسط اجرا ساکت شده باشد اجرا متوقف شده است. برق و کابل ZMC (192.168.0.11) را ببینید.',
@@ -3419,6 +3439,19 @@ const REFUSAL_CODE_FA = {
   vacuum_changed: 'وکیوم نازلی که اجرا روی آن قطعه‌ای را نگه داشته بود دیگر باز دانسته نمی‌شود: چیزی غیر از خود اجرا آن را بسته است، پس معلوم نیست قطعه هنوز روی نازل هست (برد دریافت فرمان را تأیید نمی‌کند و حسگری قطعه را نمی‌بیند). اجرا ادامه پیدا نمی‌کند، و اگر وسط اجرا پیش آمده باشد اجرا متوقف شده است. نازل‌ها را با چشم ببینید.',
   // A pick run does not start over a part the machine may still hold (plan step 20 review): nothing was sent, nothing was changed.
   nozzle_holds_part: 'ممکن است یکی از نازل‌ها هنوز قطعه‌ای نگه داشته باشد: یا اجرای قبلی آن را روی نازل رها کرده (توقف وکیوم را نمی‌بندد، پس قطعه روی نازل می‌ماند) یا وکیوم یکی از نازل‌های این برنامه باز دانسته می‌شود. اجرای برداشتن شروع نشد و چیزی فرستاده نشد. قطعه‌ها را با دست بردارید، بعد وکیوم را ببندید («همهٔ وکیوم‌ها خاموش» یا «ریست هد») و دوباره شروع کنید.',
+  // P1 (2026-11-11, "saved positions stay saved"): the reference check (POST /api/frame/check) and the nozzle calibration save. Each of
+  // these sent nothing, moved nothing and recorded nothing, and NONE of them shifts a taught point.
+  frame_check_not_home_switch: 'بررسی مرجع انجام نشد، چون مرجع (Home) فعلی از سوئیچ‌های خانه نیامده است (علامت مرجع یا گوشهٔ دستی است)، و این بررسی تکرارپذیری ریست را اندازه می‌گیرد. اول «⟲ ریست» را بزنید. چیزی ثبت نشد و هیچ نقطه‌ای جابه‌جا نشد.',
+  frame_check_other_frame: 'بررسی مرجع انجام نشد: این فیدر در قابی غیر از قاب فعلی یاد داده شده، پس عددش جابه‌جایی قاب می‌شد و نه تکرارپذیری ریست. فیدر را در همین قاب دوباره یاد بدهید. چیزی ثبت نشد و هیچ نقطه‌ای جابه‌جا نشد.',
+  frame_check_no_taught_time: 'این فیدر زمان یاد دادن ثبت‌شده ندارد، پس معلوم نیست بین یاد دادنش و حالا ریستی بوده یا نه. دوباره یادش بدهید. چیزی ثبت نشد و هیچ نقطه‌ای جابه‌جا نشد.',
+  frame_check_no_datum_time: 'برای مرجع فعلی زمانی ثبت نشده، پس معلوم نیست ریستی بعد از یاد دادن فیدر بوده یا نه. «⟲ ریست» را بزنید. چیزی ثبت نشد و هیچ نقطه‌ای جابه‌جا نشد.',
+  frame_check_same_reset: 'بررسی مرجع انجام نشد: این فیدر هم‌زمان با مرجع فعلی یا بعد از آن یاد داده شده، یعنی ریستی بین یاد دادن و حالا نیست و شمارنده با همان خوانشی مقایسه می‌شد که فیدر را یاد داد. «⟲ ریست» را بزنید و بعد بررسی کنید. چیزی ثبت نشد و هیچ نقطه‌ای جابه‌جا نشد.',
+  frame_check_too_far: 'شمارندهٔ گانتری از نقطهٔ یادداده‌شدهٔ این فیدر بیش از حد مجاز بررسی دور است (حد و فاصله‌ها در پیغام انگلیسی پایین آمده)؛ این دیگر عدد تکرارپذیری نیست (دوربین روی جیب دیگری است، یا قاب خیلی جابه‌جا شده). دوربین را روی جیب همین فیدر مرکز کنید و دوباره بزنید. چیزی ثبت نشد و هیچ نقطه‌ای جابه‌جا نشد.',
+  frame_check_unsigned: 'بررسی مرجع انجام نشد: این فیدر پیش از آن یاد داده شده که مرجع Home شناسهٔ پایدار داشته باشد (شناسهٔ تصادفیِ زمانی را دارد که هر ریست شناسهٔ تازه می‌ساخت)، پس چیزی نشان نمی‌دهد که تنظیم Home موقع یاد دادنش همین بوده، و عدد ممکن بود تغییر تنظیم را هم به حساب ریست بنویسد. فیدر را دوباره یاد بدهید، بعد ریست کنید و بعد بررسی کنید. چیزی ثبت نشد و هیچ نقطه‌ای جابه‌جا نشد.',
+  frame_check_not_centred: 'بررسی مرجع انجام نشد: شمارنده دقیقاً همان‌جاست که آخرین فرمان حرکت (مثلاً «برو ببین») گانتری را فرستاد. شمارنده فرمان‌داده‌شده را می‌خواند، نه جای دوربین را، پس این خوانش ۰٫۰۰۰ می‌شد و دربارهٔ ریست چیزی نمی‌گفت. دوربین را با جوگ روی مرکز جیب فیدر بیاورید و دوباره بزنید. چیزی ثبت نشد و هیچ نقطه‌ای جابه‌جا نشد.',
+  frame_checks_file: 'فایل بررسی‌های مرجع (frame-checks.json) خوانده نمی‌شود یا درست نیست، و این سرور آن را جایگزین نمی‌کند؛ چیزی ثبت نشد. فایل را ببینید یا کنار بگذارید. هیچ نقطه‌ای جابه‌جا نشد.',
+  frame_checks_write: 'فایل بررسی‌های مرجع نوشته نشد؛ فایل قبلی سر جایش است و چیزی ثبت نشد. هیچ نقطه‌ای جابه‌جا نشد.',
+  nozzle_measured_to_seed: 'کالیبراسیون ذخیره نشد: این ذخیره آفست یک نازل را که اندازه‌گرفته‌شده یا دستی ثبت شده بود دوباره به عدد کارخانه برمی‌گرداند (نسخهٔ این صفحه از فایل قدیمی‌تر است). تب کالیبراسیون را دوباره بارگذاری کنید. چیزی نوشته نشد.',
 };
 
 // The nozzle list a server refusal names, as Persian (plan step 13): "3 (raise not sent, last height 33 mm)" and "3 (moving, 0 mm)"
@@ -4021,8 +4054,12 @@ async function saveCalib(c) {
   c.last_updated = new Date().toISOString();
   let d = null;
   try { d = await serverFetch('/api/calibration/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(c) }); } catch (e) {}
-  if (!d || d.error) { showToast(d ? translateRefusal(d.error) : 'سرور جواب نداد؛ کالیبراسیون ذخیره نشد.'); loadCalibrationData(); return false; }
+  if (!d || d.error) { showToast(d ? translateRefusal(d.error, d.code) : 'سرور جواب نداد؛ کالیبراسیون ذخیره نشد.'); loadCalibrationData(); return false; }
   calibData = c; if (typeof renderCalibTable === 'function') renderCalibTable(c);
+  // P1: the save writes the page's whole copy; the server lists every measured or operator-set nozzle that this save CHANGED (the answer's `changed`:
+  // old and new offsets), so a changed measurement is never silent. A refusal (nozzle_measured_to_seed) is above: nothing was written.
+  const chg = Array.isArray(d.changed) ? d.changed : (d.changed && typeof d.changed === 'object' ? [d.changed] : []);
+  if (chg.length) logAction('کالیبراسیون ذخیره شد و آفست این نازل‌های اندازه‌گیری‌شده یا دستی عوض شد: ' + chg.map(k => k && typeof k === 'object' ? `نازل ${faNum(k.nozzle)}` : '').filter(Boolean).join('، ') + ' (قدیم و جدیدش در پاسخ سرور و در پیام آخر وضعیت است).');
   return true;
 }
 
@@ -4626,6 +4663,11 @@ const VCAL_CODE_FA = {
   run_plan_unavailable: '⛔ بررسی برنامهٔ اجرا در سرور انجام نشد. این به برنامهٔ کالیبراسیون ربطی ندارد و هیچ فرمانی فرستاده نشد.',
   run_plan_failed: '⛔ بررسی برنامهٔ اجرا در سرور انجام نشد. این به برنامهٔ کالیبراسیون ربطی ندارد و هیچ فرمانی فرستاده نشد.',
   run_plan_stopped: '⛔ بررسی برنامهٔ اجرا در سرور انجام نشد. این به برنامهٔ کالیبراسیون ربطی ندارد و هیچ فرمانی فرستاده نشد.',
+  // P1 (2026-11-11): the nozzle file's SAVE refuses a save that would put a measured nozzle's offset back to the factory number
+  // (POST /api/calibration/save). This card writes through /api/calibration/apply-offsets, which has no such refusal; the entry is
+  // here because scripts/test_vcal_page.mjs wants Persian in this table for every code the server refuses with. The longer wording
+  // is in REFUSAL_CODE_FA.
+  nozzle_measured_to_seed: '⛔ ذخیرهٔ کالیبراسیون در سرور رد شد: آفست یک نازل اندازه‌گرفته‌شده را به عدد کارخانه برمی‌گرداند. این به برنامهٔ کالیبراسیون ربطی ندارد و چیزی نوشته نشد.',
 };
 // The checks of a verdict (vision_session._CHECKS and verdict_for), by id: [Persian name, remedy].
 const VCAL_CHECK_FA = {
@@ -4694,7 +4736,7 @@ function vcalUnhomedList(v) {
   if (v === null || v === undefined || v === '') return [];
   return (Array.isArray(v) ? v : [v]).map(Number).filter(n => Number.isInteger(n) && n >= 1);
 }
-const VCAL_STATUS_KEYS = ['x', 'y', 'datum_id', 'datum_source', 'z_homed', 'z_unhomed', 'z_heights', 'r_steps',
+const VCAL_STATUS_KEYS = ['x', 'y', 'datum_id', 'datum_event_id', 'datum_source', 'z_homed', 'z_unhomed', 'z_heights', 'r_steps',
   'rotations', 'limits', 'nozzle_count', 'armed'];
 // The part of /api/status a session uses and its record keeps (plan0201 section 5.1).
 function vcalStatusSubset(s) {
@@ -6156,8 +6198,14 @@ async function vcalApplyOffsets(rec) {
   const fz = ns.filter(n => b.body.nozzles[n].focus_z_steps !== undefined);
   logAction(`آفست نازل‌ها از رکورد ${String(rec.id)} در فایل نازل‌ها نوشته شد (نازل‌های ${ns.map(n => faNum(n)).join('، ')}).`);
   await loadCalibrationData();
+  // P1: the server names every MEASURED or operator-set nozzle this write replaced (`replaced`: old and new offsets). A new measurement replacing an
+  // old one is the point of the write, but it is no longer silent: the line says which nozzles' earlier figures are gone from the file (the old
+  // figures are in the .bak, and in the answer).
+  const rp = Array.isArray(d.replaced) ? d.replaced : (d.replaced && typeof d.replaced === 'object' ? [d.replaced] : []);
+  const rpNs = rp.map(r => r && typeof r === 'object' ? Number(r.nozzle) : NaN).filter(n => Number.isInteger(n)).sort((x, y) => x - y);
   return { ok: true, retry: false, lines: [`✓ آفست نازل‌های ${vcalList(ns)} نسبت به نازل ۱ و جای دوربین پایین در فایل نازل‌ها نوشته شد (رکورد ${vcalS(rec.id)}).` +
-    (fz.length ? ` عمق فوکوس نازل‌های ${vcalList(fz)} هم نوشته شد، پس از این به بعد «رفتن روی دوربین پایین» آن‌ها را خودش تا همان عمق پایین می‌برد.` : '')] };
+    (fz.length ? ` عمق فوکوس نازل‌های ${vcalList(fz)} هم نوشته شد، پس از این به بعد «رفتن روی دوربین پایین» آن‌ها را خودش تا همان عمق پایین می‌برد.` : '') +
+    (rpNs.length ? ` ⚠ آفستِ اندازه‌گیری‌شده یا دستیِ پیشین نازل‌های ${vcalList(rpNs)} با این اندازه‌گیری جایگزین شد (عدد قدیمی در جواب سرور و در نسخهٔ .bak فایل نازل‌ها مانده است).` : '')] };
 }
 // The record by its id from the camera service - only one that still hashes to its id - and its
 // proposal written (the ok verdict's automatic write; vcalAxesAccept for the operator's click).
@@ -6268,11 +6316,24 @@ async function vcalAxesAccept(rid, outId) {
     const ns = Object.keys(b.body.nozzles).map(Number).sort((x, y) => x - y);
     const fz = ns.filter(n => b.body.nozzles[n].focus_z_steps !== undefined);
     const did = b.body.datum_id;
-    const moved = did !== null && machineState && typeof machineState.datum_id === 'string' && machineState.datum_id !== did;
+    // P1: «the datum changed» is the shared verdict (datumFrameVerdict). Two Resets from the home switches are ONE frame, so the old warning no longer
+    // fires for them; a measurement taken under a mark, a corner or another homing setup still does, with why. The measurement's record keeps the
+    // datum EVENT it was taken under (provenance.status_at_begin), so a Reset since then is still told, as «same frame, repeatability not measured».
+    const prov = (g.record.provenance && typeof g.record.provenance === 'object') ? g.record.provenance : {};
+    const fvNow = (did !== null && machineState && typeof machineState.datum_id === 'string')
+      ? datumFrameVerdict(did, prov.datum_source, machineState.datum_id, machineState.datum_source) : null;
+    const moved = !!(fvNow && fvNow.other);
+    const evThen = prov.status_at_begin && typeof prov.status_at_begin === 'object' ? prov.status_at_begin.datum_event_id : null;
+    const evNow = machineState ? machineState.datum_event_id : null;
+    const rehomed = !moved && !!fvNow && fvNow.same && typeof evThen === 'string' && evThen !== '' && typeof evNow === 'string' && evNow !== '' && evThen !== evNow;
     const L = [`آفست نازل‌های ${ns.map(n => f(n)).join('، ')} نسبت به نازل ۱ از رکورد ${rid} در فایل نازل‌ها نوشته شود و این رکورد فعال شود؟`,
       `جای دوربین پایین: X=${f(b.body.bottom_camera_center.x_mm, 3)}، Y=${f(b.body.bottom_camera_center.y_mm, 3)} mm (جدول زیر مرحله‌ی ۳ قبل و بعد را نشان می‌دهد).`];
     if (fz.length) L.push(`عمق فوکوس نازل‌های ${fz.map(n => f(n)).join('، ')} هم نوشته می‌شود: از آن به بعد «رفتن روی دوربین پایین» آن‌ها را خودش تا همان عمق پایین می‌برد، بدون این‌که ارتفاعشان اندازه گرفته شود.`);
-    if (moved) L.push('⚠ مرجع دستگاه از زمان این اندازه‌گیری عوض شده (Home یا «⟲ ریست» دوباره)؛ جای دوربین پایین با مرجع قبلی اندازه گرفته شده و اگر Home دقیقاً همان‌جا نیفتاده باشد، جابه‌جاست.');
+    if (moved) L.push('⚠ مرجع دستگاه از زمان این اندازه‌گیری عوض شده (Home یا «⟲ ریست» دوباره)؛ جای دوربین پایین با مرجع قبلی اندازه گرفته شده و اگر Home دقیقاً همان‌جا نیفتاده باشد، جابه‌جاست.' + (datumFrameWhyFa(fvNow, prov.datum_source, machineState.datum_source) ? ' ' + datumFrameWhyFa(fvNow, prov.datum_source, machineState.datum_source) : ''));
+    else if (rehomed) L.push('⚠ بعد از این اندازه‌گیری دوباره Home شده. قاب همان است (Home روی سنسورها)، ولی تکرارپذیری Home اندازه‌گیری نشده است؛ پس جای دوربین پایین ممکن است به همان اندازهٔ نامعلوم جابه‌جا باشد. (فقط نشان داده می‌شود؛ چیزی جابه‌جا یا رد نشد.)');
+    // A record from before the home-switch frame had a stable id (a random id, source switch_home) is taken for the same frame, UNSIGNED: with no datum event on it
+    // (an older record) the lines above say nothing, and a page that says nothing reads as «fine». This one says what cannot be confirmed.
+    if (fvNow && fvNow.unsigned) L.push('⚠ ' + datumFrameWhyFa(fvNow, prov.datum_source, machineState.datum_source) + ' (فقط نشان داده می‌شود؛ چیزی جابه‌جا یا رد نشد.)');
     if (lvl === 'warn') L.push('⚠ این نتیجه مرزی است (نه ok). آفست‌ها با همین حکم نوشته می‌شوند.');
     if (!confirm(L.join('\n'))) return false;
     // The activation and the write are two requests. If the record is activated here and the write is then refused, the
@@ -7225,17 +7286,45 @@ async function saveCurrentCalibration() {
   loadCalibrationData();
 }
 
-// Re-seeds only the nozzles nobody has measured. A measured offset is the authority;
+// Re-seeds only the nozzles that are STILL EXACTLY the factory seed (P1, below). A measured offset is the authority;
 // the factory file is its seed. No motion, nothing energised.
+// P1 (2026-11-11, «saved positions stay saved»): the button overwrites a nozzle ONLY when its offsets are still exactly the factory seed (its source
+// text is the factory file's, X and Y equal the factory table's, and it is not calibrated: the server's Get-FactorySeedState). Every other nozzle
+// is kept, and the answer lists it with a reason code; this is where each code is worded. A factory offset is NOT measured.
+const SEED_KEPT_FA = {
+  no_entry: 'در فایل کالیبراسیون ردیفی ندارد',
+  calibrated: 'کالیبره‌شده است (با دوربین پایین اندازه گرفته شده)',
+  no_source: 'منبع آفستش معلوم نیست، پس عدد کارخانه حساب نشد',
+  other_source: 'منبع آفستش فایل کارخانه نیست (اندازه‌گیری، رد نازل ۱ یا ویرایش دستی)',
+  no_offsets: 'آفست قابل‌استفاده ندارد',
+  edited: 'عددش با جدول کارخانه فرق دارد (دستی عوض شده یا بعد از ثبت در قاب نازل ۱ بازنویسی شده)',
+  not_in_table: 'جدول کارخانه برای آن ردیفی ندارد',
+};
+// The sentence the button shows for the server's answer: which nozzles were still the seed, which were kept and why. Pure.
+function seedAnswerText(d) {
+  const seeded = (Array.isArray(d && d.seeded) ? d.seeded : (d && d.seeded !== undefined && d.seeded !== null ? [d.seeded] : [])).map(Number).filter(n => Number.isInteger(n));
+  const keptRaw = d && d.kept;
+  const kept = (Array.isArray(keptRaw) ? keptRaw : (keptRaw && typeof keptRaw === 'object' ? [keptRaw] : [])).filter(k => k && typeof k === 'object');
+  const L = [];
+  L.push(seeded.length
+    ? `نازل‌های ${seeded.map(n => faNum(n)).join('، ')} هنوز دقیقاً عدد کارخانه بودند و از جدول کارخانه دوباره نوشته شدند${d.written === true ? '' : ' (چیزی عوض نشد؛ فایل دوباره نوشته نشد)'}.`
+    : 'هیچ نازلی نبود که آفستش هنوز دقیقاً عدد کارخانه باشد؛ چیزی نوشته نشد.');
+  if (kept.length) {
+    L.push(`${faNum(kept.length)} نازل دست‌نخورده ماند:`);
+    for (const k of kept) L.push(`• نازل ${faNum(k.nozzle)}: ${Object.prototype.hasOwnProperty.call(SEED_KEPT_FA, k.code) ? SEED_KEPT_FA[k.code] : String(k.reason || k.code || '')}`);
+  }
+  L.push('عدد کارخانه اندازه‌گیری‌شده نیست؛ فقط یک نقطهٔ شروع است.');
+  return L.join('\n');
+}
 async function seedOffsetsFromFactory() {
-  if (!confirm("آفست نازل‌هایی که کالیبره نشده‌اند، از فایل کارخانه بارگذاری شود؟ نازل‌های کالیبره‌شده تغییر نمی‌کنند.")) return;
+  if (!confirm("فقط نازل‌هایی دوباره از جدول کارخانه نوشته می‌شوند که آفستشان هنوز دقیقاً همان عدد کارخانه است (برای آن‌ها عدد عوض نمی‌شود). هر نازل دیگر، چه کالیبره‌شده باشد، چه اندازه‌گیری یا دستی ثبت شده باشد، دست‌نخورده می‌ماند و جواب نام و دلیلش را می‌گوید. ادامه؟")) return;
   const d = await serverFetch('/api/calibration/seed-from-factory', { method: 'POST' }, jsonOr(() => null));
   if (d && d.success) {
-    const n = (d.seeded || []).length;
-    const k = (d.kept_measured || []).length;
-    logAction(`آفست ${n} نازل از فایل کارخانه بارگذاری شد؛ ${k} نازل کالیبره‌شده دست‌نخورده ماند.`);
+    const text = seedAnswerText(d);
+    logAction('بارگذاری مقادیر کارخانه: ' + text.replace(/\n/g, ' '));
+    try { if (typeof alert === 'function') alert(text); } catch (e) {}
   } else {
-    logAction('بارگذاری مقادیر کارخانه انجام نشد: ' + ((d && (d.refusal || d.message)) || 'پاسخ نامعتبر'));
+    logAction('بارگذاری مقادیر کارخانه انجام نشد: ' + ((d && (d.refusal || d.error || d.message)) || 'پاسخ نامعتبر'));
   }
   loadCalibrationData();
 }
@@ -7635,22 +7724,26 @@ function fdhDatumFa(s) {
   if (s === null || s === undefined || s === '') return 'نامعلوم';
   return Object.prototype.hasOwnProperty.call(FDH_DATUM_FA, s) ? FDH_DATUM_FA[s] : String(s);
 }
-// The gantry datum in force now: the last status's when it carried one (every Set-Datum, a Reset included, makes a new datum_id, and
-// the view was read at one moment), else the view's. { id, source }, both text, '' when unknown.
+// The gantry datum in force now: the last status's when it carried one (a Reset from the home switches lands in the same FRAME and keeps its
+// stable id; a mark or a hand-pushed corner makes a new one, and the view was read at one moment), else the view's. { id, source, set },
+// text, '' when unknown.
 function fdhDatum() {
   const l = FDH.liveDatum;
   const v = FDH.view || {};
   return { id: String((l && l.id) || v.datum_id || ''), source: String((l && l.id ? l.source : v.datum_source) || ''), set: !(l && l.set === false) };
 }
-// True when a record made under the datum `id` is not from the datum in force: the ids differ.
-function fdhOtherDatum(id) { return String(id || '') !== fdhDatum().id; }
-// Whether «برو ببین» must ask first: the record was made under another datum than the one in force, and the two did not both come
-// from the home switches (those are the same physical frame, repeatable, though each Set-Datum makes a new id). With no datum in
-// force (the status says datum_set false: the server keeps the old id) the server refuses the move, so nothing is asked.
+// The shared verdict (datumFrameVerdict, the DFR block: the server's Get-DatumFrameVerdict) of a record made under datum `id` (and `source`,
+// '' when the record stores none) against the datum in force. { how, same, other, unsigned }.
+function fdhFrameVerdict(id, source) { const now = fdhDatum(); return datumFrameVerdict(id, source, now.id, now.source); }
+// True when a record made under the datum `id` is NOT in the frame in force (another frame: shown, never refused). false with no datum.
+function fdhOtherDatum(id, source) { return fdhFrameVerdict(id, source).other; }
+// Whether «برو ببین» must ask first: the record was made in another FRAME than the one in force (the shared comparison: two Resets from the
+// home switches with the same homing setup are one frame; a record taught before the stable id is the same frame, «بدون امضا»). With no
+// datum in force (the status says datum_set false: the server keeps the old id) the server refuses the move, so nothing is asked.
 function fdhVisitNeedsConfirm(r) {
   const now = fdhDatum();
-  if (!r || now.id === '' || !now.set || String(r.datum_id || '') === now.id) return false;
-  return !(String(r.datum_source || '') === 'switch_home' && now.source === 'switch_home');
+  if (!r || now.id === '' || !now.set) return false;
+  return datumFrameVerdict(r.datum_id, r.datum_source, now.id, now.source).other;
 }
 // HTML: a UTC time written by the server ("2026-10-21T08:15:30.1234567Z") as date and minutes, or its text.
 function fdhWhen(t) {
@@ -7771,7 +7864,11 @@ function fdhChips(rec) {
   const kind = rec ? rec.kind : 'unknown';
   out.push(kind === 'pneumatic' ? fdhTag('پنوماتیک', 'ok') : (kind === 'unknown' || kind === undefined ? fdhTag('نوع نامعلوم', 'warn') : fdhTag('نوع ناشناخته: ' + String(kind), 'warn')));
   if (rec && rec.enabled === false) out.push(fdhTag('غیرفعال', 'dim'));
-  if (taught && fdhOtherDatum(rec.datum_id)) out.push(fdhTag('با مرجع دیگری ثبت شده', 'warn'));
+  if (taught) {
+    const fv = fdhFrameVerdict(rec.datum_id, rec.datum_source);
+    if (fv.other) out.push(fdhTag('با مرجع دیگری ثبت شده', 'warn'));
+    else if (fv.unsigned) out.push(fdhTag('مرجع Home بدون امضا', 'dim'));
+  }
   return out.join(' ');
 }
 
@@ -7901,7 +7998,7 @@ function fdhRenderBoard() {
   if (fdhNum(sf.untipped) > 0) extra += `<div class="note fdh-warn">${esc(faNum(sf.untipped))} نقطه کنار گذاشته شد، چون نوک نازلشان معلوم نیست؛ اختلاف نوک آن نازل‌ها را بگیرید.</div>`;
   if (fdhNum(sf.datum_mismatch) > 0) extra += `<div class="note fdh-warn">${esc(faNum(sf.datum_mismatch))} نقطه با مرجع گانتری دیگری گرفته شده و با این حال در سطح به کار رفته است؛ نشان داده می‌شود، رد نمی‌شود.</div>`;
   const rows = pts.map((p, i) => {
-    const same = !fdhOtherDatum(p.datum_id);
+    const same = !fdhOtherDatum(p.datum_id, '');   // a board touch stores no datum_source: a stable id says «Home روی سنسورها» by itself
     return `<tr><td><span class="num">${i + 1}</span></td><td>${fdhN(p.nozzle)}</td><td>${fdhN(p.x_mm)}</td><td>${fdhN(p.y_mm)}</td><td>${fdhN(p.depth_mm)}</td>` +
       `<td>${p.job ? '<span class="num">' + esc(p.job) + '</span>' : '—'}</td><td>${same ? '' : fdhTag('مرجع دیگر', 'warn') + ' '}<span class="num">${fdhS(p.datum_id)}</span></td>` +
       `<td>${fdhWhen(p.at)}</td><td>${fdhOffsetTag(p)}</td></tr>`;
@@ -7958,7 +8055,7 @@ function fdhRenderReject() {
   const drop = rj ? rj.drop_depth_mm : null;
   const pos = rj
     ? `<b>X ${fdhN(rj.x_mm)} · Y ${fdhN(rj.y_mm)} mm</b><span class="note">مرجع <span class="num">${fdhS(rj.datum_id)}</span> (${esc(fdhDatumFa(rj.datum_source))}) · ${fdhWhen(rj.at)}` +
-      (fdhOtherDatum(rj.datum_id) ? ' ' + fdhTag('با مرجع دیگری ثبت شده', 'warn') : '') + '</span>'
+      (fdhOtherDatum(rj.datum_id, rj.datum_source) ? ' ' + fdhTag('با مرجع دیگری ثبت شده', 'warn') : '') + '</span>'
     : '<b class="fdh-pending">ثبت نشده</b><span class="note">تا ثبت نشود قطعه‌ای را نمی‌شود دور ریخت.</span>';
   const dropHtml = fdhNum(drop) !== null ? `<b>${fdhN(drop)} mm</b><span class="note">زیر خانه (فرمان‌داده‌شده)</span>` : '<b class="fdh-pending">ثبت نشده</b>';
   const max = fdhNum(v.z_max_down_mm) !== null ? v.z_max_down_mm : 42;
@@ -8021,6 +8118,7 @@ function fdhRender() {
   fdhRenderZTiming();
   fdhRenderSettings();
   fbkRender();   // the bank guide (FBK block): drawn from the same view
+  frmRender();   // the frame line and the reference checks (FRM block)
 }
 
 // The readouts that follow the machine's status (updateUI, once a second while the page polls) and the Z step. They touch no field the
@@ -8062,11 +8160,13 @@ function fdhRenderLive(s, force) {
     set('fdhZUpBtn', '▲ بالا' + (step ? ' ' + step : ''));
     set('fdhZDownBtn', '▼ پایین' + (step ? ' ' + step : ''));
   }
-  // A new datum (every Set-Datum makes one: a Reset, a datum route, the mark) changes which records the chips call «taught under
-  // another datum», and it must not wait for the next read of the files.
+  // A new datum frame (a mark or a hand-pushed corner always makes one; a Reset from the home switches makes one only when the homing setup changed:
+  // it keeps its stable id and gets a new datum_event_id) changes which records the chips call «taught under another datum», and it must not wait for the
+  // next read of the files.
   const dNow = (s.datum_id !== undefined && s.datum_id !== null && String(s.datum_id) !== '') ? { id: String(s.datum_id), source: String(s.datum_source || ''), set: s.datum_set !== false } : null;
   const dChanged = !!dNow && (!FDH.liveDatum || FDH.liveDatum.id !== dNow.id || FDH.liveDatum.source !== dNow.source || FDH.liveDatum.set !== dNow.set);   // `set` too: a datum that is no longer set keeps its id, and the guide (FBK) offers no visit on it
   if (dNow) FDH.liveDatum = dNow;
+  frmRender(s);   // the frame line follows the status (a Reset keeps a home-switch frame's id, but says it again: the line is drawn from the status, not from the files)
   if (FDH.view && dChanged) { fdhRenderSummary(); fdhRenderFeeders(); fdhRenderDetail(); fdhRenderBoard(); fdhRenderReject(); fbkRender(); }   // the guide too: which points are stale follows the datum
   // A job that changed its feeders (the Placement tab) changes the list.
   else if (FDH.view && currentActiveTab === 'feeders' && job !== FDH.jobKey) { fdhRenderFeeders(); fdhRenderSummary(); fdhRenderDetail(); }
@@ -8093,6 +8193,7 @@ function fdhShown() {
   fdhRenderLive(machineState, true);
   fdhRender();
   fdhLoad();
+  frmLoad();
 }
 // The reload button. Refused while a write is in flight: a read issued then could be answered before the write and put an older
 // view on the page than the write's own answer.
@@ -8190,6 +8291,7 @@ function fdhSelect(n) {
   fdhRenderFeeders();
   fdhRenderDetail();
   fbkRender();
+  frmRender();
   return true;
 }
 function fdhAdd() {
@@ -8367,7 +8469,9 @@ async function fdhVisitRun() {
   const before = fdhRec(f);
   if (fdhVisitNeedsConfirm(before)) {
     const now = fdhDatum();
+    const why = datumFrameWhyFa(datumFrameVerdict(before.datum_id, before.datum_source, now.id, now.source), before.datum_source, now.source);
     const ask = `فیدر ${faNum(f)} با مرجع «${before.datum_id || 'نامعلوم'}» (${fdhDatumFa(before.datum_source)}) ثبت شده، ولی مرجع گانتری الان «${now.id}» (${fdhDatumFa(now.source)}) است. ` +
+      (why ? why + ' ' : '') +
       'مختصاتی که در مرجع دیگری ثبت شده ممکن است جای دیگری از دستگاه باشد، و گانتری را همان‌جا می‌برد. ادامه؟ دست روی E-Stop باشد.';
     if (!confirm(ask)) { fdhSay('«برو ببین» فرستاده نشد.', 'warn'); return false; }
   }
@@ -8507,6 +8611,277 @@ async function fdhSettingsSave() {
 }
 // === FDH END ===
 
+// === DFR BEGIN ===
+// ================ The ONE comparison of two datums (P1, 2026-11-11) ================
+//
+// Is a point taught under (recId, recSource) in the frame of the datum in force (nowId, nowSource)? Every place of this page that used to compare
+// two datum ids asks this function: the feeders card (chips, the visit's question, the board table, the reject station), «برو ببین» and the
+// tip move's questions, the feeder guide (FBK), the reach check, the run plan's warnings and the coverage table. It is the page's twin of the
+// server's Get-DatumFrameVerdict / Test-DatumSameFrame (webui-server.ps1); scripts/fixtures/datum_frame_cases.json is the table both are run
+// against (scripts/test_frame_identity.ps1 and scripts/test_frame_page.mjs), so the two cannot drift apart without a test failing. It is PURE:
+// no DOM, no network, no clock, no global of the page; scripts/test_frame_page.mjs and scripts/test_feeder_bank.mjs run this very text alone.
+//
+// Why it is one rule now. A datum from the HOME SWITCHES has a stable id, a signature of what places the counter's origin (the sensors, the
+// gaps, the strokes, x_sign, the scales, the stop position after homing, the creep speed: «sh-» and ten hex digits), so a Reset lands in the SAME frame and a point taught
+// before it keeps its meaning; every other datum (the mark, the hand-pushed corner) has a one-off id. Before P1 every Reset made a new id, so
+// every taught point looked «taught under another datum» after every Reset, a warning that fired daily and was read by nobody.
+//   no_datum             no datum in force: nothing to compare with (neither same nor other).
+//   same_id              the ids are equal.
+//   same_unsigned        both are home-switch frames and the record's id is NOT a stable one: taught before home-switch datums had a stable id.
+//                        Taken as the same frame, and called «بدون امضا»: nothing vouches that the homing setup was the same then.
+//   other_frame_changed  both are home-switch frames, the record's id is a stable one and differs: the homing setup is not what it was.
+//   other_event          the same one-off source (mark, hand-pushed corner), another datum: not reproducible.
+//   other_source         the sources differ, or the record's is unknown, or the record has no id at all.
+// A record with no source but a stable id is a home-switch record (the board's touch points and the fiducials store no datum_source).
+// The answer is a verdict, never a refusal: a point in another frame is SHOWN, not refused and never re-based. HOMING REPEATABILITY IS NOT
+// MEASURED: «same frame» means the same corner to within a number nobody has measured yet (the reference check measures it).
+// ⚠ Not a safety function. The standing residuals are unchanged: E-stop single-channel and needs a person; no EDM; no guard interlock; no
+// controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r
+// on a Z lift is unproven.
+// The clause every «the homing setup changed» text carries: the page cannot tell WHICH input changed, and one of them (the stop position after homing) is
+// counted by the owner's decision, not by evidence. The run plan's table of stale reasons (in its own block) holds the same sentence; scripts/test_frame_page.mjs pins that they agree.
+const DFR_STOP_NOTE_FA = 'نقطهٔ توقف بعد از Home به حکم صاحب دستگاه جزو ورودی‌های قاب شمرده می‌شود، ولی این‌که واقعاً مبدأ را جابه‌جا کند اندازه‌گیری نشده است؛ اگر فقط همان را عوض کرده‌اید ممکن است این هشدار بی‌جا باشد.';
+function datumIdIsStable(id) { return typeof id === 'string' && id.startsWith('sh-'); }
+function datumFrameVerdict(recId, recSource, nowId, nowSource) {
+  const t = v => (v === null || v === undefined) ? '' : String(v);
+  const rid = t(recId), rsrc = t(recSource), nid = t(nowId), nsrc = t(nowSource);
+  if (nid === '') return { how: 'no_datum', same: false, other: false, unsigned: false };
+  if (rid === nid) return { how: 'same_id', same: true, other: false, unsigned: false };
+  if (rid === '') return { how: 'other_source', same: false, other: true, unsigned: false };
+  const eff = (rsrc === '' && datumIdIsStable(rid)) ? 'switch_home' : rsrc;
+  if (eff === 'switch_home' && nsrc === 'switch_home') {
+    if (datumIdIsStable(rid)) return { how: 'other_frame_changed', same: false, other: true, unsigned: false };
+    return { how: 'same_unsigned', same: true, other: false, unsigned: true };
+  }
+  if (eff !== '' && eff === nsrc) return { how: 'other_event', same: false, other: true, unsigned: false };
+  return { how: 'other_source', same: false, other: true, unsigned: false };
+}
+// True when the record is in the frame in force (same_id or same_unsigned); false for another frame and for no datum.
+function datumSameFrame(recId, recSource, nowId, nowSource) { return datumFrameVerdict(recId, recSource, nowId, nowSource).same; }
+// The datum source as a Persian word, for the sentences below.
+function datumSourceFa(s) {
+  const m = { switch_home: 'Home روی سنسورها', mark: 'علامت مرجع', corner_manual: 'گوشهٔ دستی' };
+  const k = (s === null || s === undefined) ? '' : String(s);
+  if (k === '') return 'نامعلوم';
+  return Object.prototype.hasOwnProperty.call(m, k) ? m[k] : k;
+}
+// Why a verdict says what it says, in Persian, for the operator: '' when there is nothing to say (the same frame, signed, or no datum).
+function datumFrameWhyFa(verdict, recSource, nowSource) {
+  const v = verdict || {};
+  if (v.how === 'same_unsigned') return 'در زمانی ثبت شده که مرجع Home روی سنسورها هنوز شناسهٔ پایدار نداشت؛ همان قاب گرفته می‌شود، «بدون امضا»: چیزی تضمین نمی‌کند که تنظیم Home آن روز همین بوده است.';
+  if (v.how === 'other_frame_changed') return 'تنظیم Home (سنسور و قطبیت آن، فاصله، کورس، علامت X، مقیاس پالس، نقطهٔ توقف بعد از Home یا سرعت خزش) از زمان ثبت عوض شده است؛ قاب Home آن روز با قاب فعلی یکی نیست. ' + DFR_STOP_NOTE_FA;
+  if (v.how === 'other_event') return 'با مرجع دیگری از همان نوع (' + datumSourceFa(recSource) + ') ثبت شده و چنین مرجعی قابل تکرار نیست.';
+  if (v.how === 'other_source') return 'با مرجعی از نوع دیگر (' + datumSourceFa(recSource) + ') ثبت شده، نه «' + datumSourceFa(nowSource) + '» که الان در کار است.';
+  return '';
+}
+// === DFR END ===
+
+// === FRM BEGIN ===
+// ================ The frame in force and the reference check (P1, 2026-11-11: «saved positions stay saved») ================
+//
+// What the Feeders card says about the gantry's reference, and the one button that measures how well it repeats.
+//   * A Reset homes X and Y to the sensors and takes the datum there. While the homing setup is the same (the sensors, the gaps, the strokes,
+//     x_sign, the scale, the stop position after homing, the creep speed) every Reset names the SAME frame (datum_id «sh-…»), so a position taught before a Reset is still in
+//     the frame in force afterwards (datumFrameVerdict, the DFR block). «Stable» says that, and nothing more: it does NOT say Home lands on
+//     the same point every time. HOW CLOSELY IT DOES IS NOT MEASURED; the status line says so until the check below has measured it.
+//   * «ثبت انحراف مرجع بعد از ریست» (POST /api/frame/check?feeder=N) reads the gantry counter, with the top camera centred by hand on the pocket
+//     of a feeder that was taught BEFORE the last Reset, and records the difference from the taught point (dx, dy) in frame-checks.json. It is
+//     READ-ONLY on the machine and on every stored point: it moves nothing, sends nothing, and shifts, re-bases or corrects NO taught point,
+//     ever. The number is the sum of three things it cannot tell apart (the Reset's own offset, the eye-centring error twice, the counter's
+//     scale on a small figure), and the card says so. The server refuses it when no Reset lies between the teach and now, or the point was taught
+//     in another frame, or it is more than the limit away (nothing is recorded then).
+//   * «Measured» is claimed only once the checks cover enough DISTINCT Resets (the server's measured_min_resets): several checks after one Reset
+//     share that Reset's offset, and below the minimum the figures are shown as preliminary and the label stays «not measured».
+// Pure functions first (they are loaded alone by scripts/test_frame_page.mjs), then the card. The page decides nothing here: every figure,
+// every refusal and every «measured» is the server's.
+// ⚠ Not a safety function, and it adds none: a small number does not make a position right, and a large one stops nothing. The standing
+// residuals are unchanged: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; no
+// external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the
+// vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+const FRM = { view: null, busy: false, loading: null, seq: 0, key: '' };
+// === FRM PURE BEGIN ===
+const frmArr = v => Array.isArray(v) ? v : (v && typeof v === 'object' ? [v] : []);   // PowerShell writes a one-element array as the element
+const frmNumOk = v => typeof v === 'number' && isFinite(v);
+// A figure for the card: Persian digits, '٫' as the decimal point, `nd` decimals, an explicit sign when `signed`. '—' for a non-number.
+function frmFa(v, nd, signed) {
+  if (!frmNumOk(v)) return '—';
+  const t = Math.abs(v).toFixed(nd === undefined ? 3 : nd);
+  const s = faNum(t).replace('.', '٫');
+  if (Number(t) === 0) return s;
+  return (v < 0 ? '−' : (signed ? '+' : '')) + s;
+}
+// The frame in force, as a label. `f`: the status (machineState: datum_set, datum_stable, datum_source, datum_id) or the answer's `frame`
+// ({ kind: none | home_switch | one_off, datum_source, datum_id }). { kind, text, stable }.
+function frmFrameLabel(f) {
+  const o = (f && typeof f === 'object') ? f : {};
+  const set = o.kind !== undefined ? o.kind !== 'none' : o.datum_set === true;
+  if (!set) return { kind: 'none', stable: false, text: 'مرجع: برقرار نیست (Home نشده، یا بعد از STOP فراموش شد).' };
+  const src = String(o.datum_source || '');
+  const stable = o.kind !== undefined ? o.kind === 'home_switch' : o.datum_stable === true;
+  if (stable && src === 'switch_home') return { kind: 'home_switch', stable: true, text: 'مرجع: سوئیچ‌خانه (پایدار).' };
+  if (src === 'mark') return { kind: 'one_off', stable: false, text: 'مرجع: علامت مرجع (یک‌بارمصرف؛ هر بار که دوباره گرفته شود قاب دیگری است).' };
+  if (src === 'corner_manual') return { kind: 'one_off', stable: false, text: 'مرجع: گوشهٔ دستی (یک‌بارمصرف؛ هر بار که دوباره گرفته شود قاب دیگری است).' };
+  return { kind: 'one_off', stable: false, text: 'مرجع: ' + datumSourceFa(src) + ' (یک‌بارمصرف).' };
+}
+// «Stable» is a statement about the FRAME, and this sentence is in every branch of the line below (P1 review): a stable id never says that Home lands on one point.
+const FRM_STABLE_FA = '«پایدار» یعنی همان قاب، نه این‌که Home هر بار دقیقاً همان نقطه را بدهد.';
+// What the checks say about the repeatability of Home, in words. `sum` is the answer's summary { checks, excluded, resets, min_resets, measured, dx, dy, worst_mm }.
+// Never says «measured» unless the server did. A summary that is not an object (the series was not read, or its file cannot be read) says it does NOT KNOW
+// how many Resets were checked (`unknownWhy`, the reason), and never «no Reset was checked»: that is a claim, and only a read summary can make it.
+function frmRepeatText(sum, unknownWhy) {
+  if (!(sum && typeof sum === 'object' && !Array.isArray(sum))) {
+    return 'تکرارپذیری Home اندازه‌گیری نشده است (' + (typeof unknownWhy === 'string' && unknownWhy !== '' ? unknownWhy : 'جواب سرور خلاصه‌ای از بررسی‌ها نداشت؛ نمی‌دانیم چند ریست بررسی شده') + '). ' + FRM_STABLE_FA;
+  }
+  const s = sum;
+  const resets = frmNumOk(s.resets) ? s.resets : 0;
+  const need = frmNumOk(s.min_resets) ? s.min_resets : 5;
+  if (s.measured === true) {
+    const rng = st => (st && typeof st === 'object' && frmNumOk(st.min) && frmNumOk(st.max)) ? `${frmFa(st.min, 3, true)} تا ${frmFa(st.max, 3, true)}` + (frmNumOk(st.std) ? ` (انحراف معیار ${frmFa(st.std, 3)})` : '') : '—';
+    return `تکرارپذیری Home اندازه‌گیری شد، روی ${faNum(resets)} ریست جدا: dx ${rng(s.dx)} mm، dy ${rng(s.dy)} mm، بدترین ریست ${frmFa(s.worst_mm, 3)} mm. این عدد خطای چشمی مرکز کردن را هم دارد (دو بار)، پس بالاترین حد خطای Home است، نه خود آن. ${FRM_STABLE_FA}`;
+  }
+  return 'تکرارپذیری Home اندازه‌گیری نشده است' + (resets > 0
+    ? ` (${faNum(resets)} ریست از دست‌کم ${faNum(need)} ریست لازم بررسی شده؛ عددهای زیر مقدماتی‌اند و به‌عنوان اندازه‌گیری حساب نمی‌شوند). ${FRM_STABLE_FA}`
+    : ` (هنوز هیچ ریستی بررسی نشده؛ دست‌کم ${faNum(need)} ریست لازم است). ${FRM_STABLE_FA}`);
+}
+// The status line: the frame in force and the repeatability, as one block of text. `live`: the status; `view`: the last answer of /api/frame/checks, or null.
+function frmStatusText(live, view) {
+  const lab = frmFrameLabel(live);
+  const v = (view && typeof view === 'object') ? view : null;
+  let rep;
+  if (v === null) rep = frmRepeatText(null, 'فهرست بررسی‌ها هنوز از سرور خوانده نشده؛ نمی‌دانیم چند ریست بررسی شده');
+  else if (typeof v.problem === 'string' && v.problem !== '') rep = frmRepeatText(null, 'نامعلوم: فایل بررسی‌ها خوانده نشد، پس نمی‌دانیم چند ریست بررسی شده');
+  else rep = frmRepeatText(v.summary);
+  return { label: lab, text: lab.text + ' ' + rep };
+}
+// The table of the newest checks, newest first, and the figures under it. '' when there is no check.
+function frmChecksHtml(view) {
+  const v = (view && typeof view === 'object') ? view : {};
+  const list = frmArr(v.checks).filter(c => c && typeof c === 'object');
+  if (!list.length) return '<div class="note">هنوز هیچ بررسی مرجعی ثبت نشده است.</div>';
+  const rows = list.map(c => {
+    const when = typeof c.at === 'string' ? esc(c.at.replace('T', ' ').slice(0, 16)) + ' UTC' : '—';
+    const how = c.frame_verdict === 'same_unsigned' ? 'بدون امضا' : 'همان قاب';
+    return `<tr><td><span class="num">${when}</span></td><td>F<span class="num">${esc(String(c.feeder))}</span></td>` +
+      `<td class="num">${esc(frmFa(c.dx_mm, 3, true))}</td><td class="num">${esc(frmFa(c.dy_mm, 3, true))}</td><td class="num">${esc(frmFa(c.r_mm, 3))}</td>` +
+      `<td><span class="num">${esc(String(c.datum_id || ''))}</span></td><td>${esc(how)}</td></tr>`;
+  }).join('');
+  const sum = (v.summary && typeof v.summary === 'object') ? v.summary : {};
+  const st = (name, s) => (s && typeof s === 'object' && frmNumOk(s.min))
+    ? `<tr><th>${esc(name)}</th><td class="num">${esc(frmFa(s.min, 3, true))}</td><td class="num">${esc(frmFa(s.max, 3, true))}</td><td class="num">${esc(frmFa(s.mean, 3, true))}</td><td class="num">${esc(frmFa(s.std, 3))}</td></tr>`
+    : '';
+  const stats = (st('dx (mm)', sum.dx) + st('dy (mm)', sum.dy))
+    ? `<div class="tbl-host"><table><thead><tr><th>${sum.measured === true ? 'اندازه‌گیری‌شده' : 'مقدماتی، اندازه‌گیری‌نشده'}: یک مقدار برای هر ریست</th><th>کمینه</th><th>بیشینه</th><th>میانگین</th><th>انحراف معیار</th></tr></thead><tbody>${st('dx (mm)', sum.dx)}${st('dy (mm)', sum.dy)}</tbody></table></div>`
+    : '';
+  // A check the server lists but did not pool (summary.excluded: a verdict other than «same frame», or a datum that was not the home switches) is said, never folded in silently.
+  const exNote = (frmNumOk(sum.excluded) && sum.excluded > 0)
+    ? `<div class="note frm-warn">${esc(faNum(sum.excluded))} بررسی در فهرست آمده ولی در اندازه‌گیری حساب نشده است (قابِ «بدون امضا» یا مرجعی که از سنسورهای Home نبوده).</div>` : '';
+  return `<div class="tbl-host"><table><thead><tr><th>زمان</th><th>فیدر</th><th>dx (mm)</th><th>dy (mm)</th><th>فاصله (mm)</th><th>مرجع</th><th>قاب</th></tr></thead><tbody>${rows}</tbody></table></div>` + exNote + stats;
+}
+// The sentence under the button: what the number is, and what is never done with it.
+const FRM_WHAT_FA = 'عدد = شمارندهٔ گانتری الان − نقطهٔ ثبت‌شدهٔ فیدر. حاصل جمع سه چیز است که از هم جدا نمی‌شوند: فاصلهٔ مبدأ این ریست با مبدأ ریستی که نقطه در آن ثبت شد، خطای چشمی مرکز کردن دوربین (دو بار: موقع ثبت و حالا)، و مقیاس شمارنده. فقط ثبت و نشان داده می‌شود: هیچ نقطه‌ای با آن جابه‌جا، اصلاح یا دوباره‌مبنا نمی‌شود، و هیچ چیزی حرکت نمی‌کند.';
+
+// === FRM PURE END ===
+
+// --- The card ---------------------------------------------------------------------------------------------------------------------
+function frmSay(text, kind) {
+  const el = document.getElementById('frmOut');
+  if (!el) return;
+  el.textContent = String(text);
+  el.className = 'note frm-out' + (kind ? ' frm-' + kind : '');
+}
+// Draws the status line from the live status and the last answer. Called from the status poll (fdhRenderLive) and after every answer.
+function frmRender(live) {
+  const st = frmStatusText(live || machineState, FRM.view);
+  const sel = (typeof FDH !== 'undefined' && FDH.sel !== null && FDH.sel !== undefined) ? FDH.sel : null;
+  const key = [st.text, sel, FRM.busy, JSON.stringify(FRM.view && FRM.view.checks), JSON.stringify(FRM.view && FRM.view.summary)].join('|');
+  if (key === FRM.key) return;
+  FRM.key = key;
+  const line = document.getElementById('frmStatus');
+  if (line) { line.textContent = st.text; line.className = 'note frm-line' + (st.label.stable ? '' : ' frm-warn'); }
+  const btn = document.getElementById('frmCheckBtn');
+  if (btn) {
+    btn.disabled = FRM.busy;
+    btn.textContent = sel === null ? 'ثبت انحراف مرجع بعد از ریست' : `ثبت انحراف مرجع بعد از ریست (فیدر ${faNum(sel)})`;
+  }
+  const list = document.getElementById('frmChecks');
+  if (list) list.innerHTML = FRM.view ? frmChecksHtml(FRM.view) : '<div class="note">هنوز از سرور خوانده نشده است.</div>';
+  const what = document.getElementById('frmWhat');
+  if (what) what.textContent = FRM_WHAT_FA;
+}
+function frmIsView(d) { return !!d && typeof d === 'object' && d.file === 'frame-checks.json' && d.summary && typeof d.summary === 'object' && !Array.isArray(d.summary); }
+// GET /api/frame/checks: a read (no ZMC call, no write). One in flight; a later call gets the same promise.
+function frmLoad() {
+  if (FRM.loading) return FRM.loading;
+  const seq = ++FRM.seq;
+  const p = (async () => {
+    try {
+      const d = await serverFetch('/api/frame/checks', { method: 'GET' }, jsonOr(() => null));
+      if (seq !== FRM.seq) return null;
+      if (frmIsView(d)) {
+        FRM.view = d;
+        if (typeof d.problem === 'string' && d.problem !== '') frmSay('فایل بررسی‌های مرجع (frame-checks.json) خوانده نمی‌شود و این سرور آن را جایگزین نمی‌کند: ' + d.problem, 'bad');
+      } else if (d && typeof d === 'object' && typeof d.error === 'string') frmSay(translateRefusal(d.error, d.code), 'bad');
+      frmRender();
+      return d;
+    } catch (e) {
+      frmSay('بررسی‌های مرجع از سرور خوانده نشد؛ دوباره بزنید.', 'warn');
+      return null;
+    } finally {
+      FRM.loading = null;
+    }
+  })();
+  FRM.loading = p;
+  return p;
+}
+// «ثبت انحراف مرجع بعد از ریست»: POST /api/frame/check?feeder=N for the feeder selected in the list. It asks first, because the number is only
+// worth recording when the camera is centred on that pocket by hand; every refusal is the server's (nothing recorded, nothing moved, nothing shifted).
+async function frmCheck() {
+  if (FRM.busy) { frmSay('بررسی قبلی هنوز جواب نگرفته است؛ صبر کنید.', 'warn'); return false; }
+  const f = (typeof FDH !== 'undefined' && FDH.sel !== null && FDH.sel !== undefined) ? FDH.sel : null;
+  if (f === null) { frmSay('اول یک فیدر را از فهرست فیدرها (پایین‌تر در همین کارت) انتخاب کنید؛ فیدری که پیش از آخرین ریست یاد داده شده و دوربین را با جوگ روی مرکز جیبش آورده‌اید.', 'warn'); return false; }
+  const ask = `دوربین بالا را با جوگ روی مرکز جیب فیدر ${faNum(f)} آورده‌اید (بعد از «برو ببین» هم باید جوگ بزنید)؟ این فیدر باید پیش از آخرین ریست یاد داده شده باشد. فقط شمارندهٔ گانتری خوانده و با نقطهٔ ثبت‌شده مقایسه می‌شود: چیزی حرکت نمی‌کند و هیچ نقطه‌ای جابه‌جا نمی‌شود. ثبت شود؟`;
+  if (!confirm(ask)) { frmSay('بررسی مرجع ثبت نشد.', 'warn'); return false; }
+  FRM.busy = true;
+  frmRender();
+  try {
+    let d = null;
+    try {
+      d = await serverFetch(`/api/frame/check?feeder=${encodeURIComponent(String(f))}`, { method: 'POST' }, jsonOr(() => null));
+    } catch (e) {
+      frmSay('جواب سرور نرسید (توقف، قطع شبکه یا زمان). ممکن است بررسی ثبت شده باشد؛ فهرست دوباره خوانده می‌شود و همان را نشان می‌دهد.', 'bad');
+      FRM.loading = null;
+      await frmLoad();
+      return false;
+    }
+    if (d && typeof d === 'object' && typeof d.error === 'string') {
+      const fa = translateRefusal(d.error, d.code);
+      frmSay(fa, 'bad');
+      showToast(fa);
+      logAction('⚠️ خطا: ' + d.error);
+      if (typeof d.armed === 'boolean') { try { updateUI(d); } catch (e) {} }
+      return false;
+    }
+    if (d && typeof d === 'object' && d.success === true && frmIsView(d)) {
+      FRM.seq++;
+      FRM.view = d;
+      frmRender();
+      const c = d.check || {};
+      const fa = `بررسی مرجع فیدر ${faNum(f)} ثبت شد: شمارنده ${frmFa(c.dx_mm, 3, true)}، ${frmFa(c.dy_mm, 3, true)} mm (فاصله ${frmFa(c.r_mm, 3)}) از نقطهٔ ثبت‌شده. ` + frmRepeatText(d.summary) + ' هیچ نقطه‌ای جابه‌جا نشد.';
+      frmSay(fa, 'ok');
+      logAction('مرجع: ' + fa);
+      return true;
+    }
+    frmSay('جواب سرور خوانده نشد یا از نوع انتظار نبود؛ نمی‌دانیم بررسی ثبت شد یا نه. فهرست دوباره خوانده می‌شود و همان را نشان می‌دهد.', 'bad');
+    FRM.loading = null;
+    await frmLoad();
+    return false;
+  } finally {
+    FRM.busy = false;
+    frmRender();
+  }
+}
+// === FRM END ===
+
 // === FBK BEGIN ===
 // ================ The feeder bank: a model of the rows, and the guided teach of all 80 feeders (S2, 2026-11-11) ================
 //
@@ -8572,9 +8947,10 @@ async function fdhSettingsSave() {
 // is read from the taught pairs that are adjacent (k and k + 1).
 //
 // Frames. A point taught under another datum than the one in force may sit elsewhere on the machine. The page's feeder card, the run
-// plan (Test-RunOtherDatum) and the visit's question already agree on one rule, and this model uses it: two datums are the SAME FRAME when
-// their ids are equal or when both came from the home switches (those are the same physical frame, repeatable, though every Set-Datum
-// makes a new id). A point in another frame is STALE: it is not mixed into the fit, it is reported in its own group, and the server's
+// plan (Test-RunOtherDatum) and the visit's question already agree on one rule, and this model uses it, the page's datumSameFrame (the DFR block, the
+// server's Get-DatumFrameVerdict; P1 2026-11-11): a home-switch Reset keeps its stable frame id (and takes a new datum_event_id), so two Resets with the
+// same homing setup are the SAME FRAME; a point taught before that id existed (a random id, source switch_home) is the same frame too, «unsigned»; a mark or
+// a hand-pushed corner makes a one-off id each time. A point in another frame is STALE: it is not mixed into the fit, it is reported in its own group, and the server's
 // warn-not-refuse decision (taught_old_datum) is not touched. When the datum in force is not known the frame of the most numerous group of
 // points is taken as the reference and the result says so. The ids that were merged into the reference frame are listed, so no merge is
 // silent.
@@ -8874,12 +9250,17 @@ function fbkTrim(ref, rules) {
 }
 
 // --- Frames --------------------------------------------------------------------------------------------------------------------
-// True when a point taught under (datum_id, datum_source) is in the frame of the datum in force `cur` ({ id, source }): the rule of
-// Test-RunOtherDatum (cycle.ps1) and of the feeder card's visit question.
+// True when a point taught under (datum_id, datum_source) is in the frame of the datum in force `cur` ({ id, source }): the ONE comparison
+// of the whole page, datumSameFrame (the DFR block, the server's Get-DatumFrameVerdict; P1 2026-11-11), which is also the rule of the run
+// check (Test-RunOtherDatum, cycle.ps1) and of the feeder card's visit question. This region needs the DFR region loaded before it (the
+// feeder bank test runs both, in that order, in an empty vm context).
 function fbkSameFrame(p, cur) {
-  return !!cur && cur.id !== '' && (p.datum_id === cur.id || (p.datum_source === 'switch_home' && cur.source === 'switch_home'));
+  return !!cur && cur.id !== '' && datumSameFrame(p.datum_id, p.datum_source, cur.id, cur.source);
 }
-const fbkFrameKey = p => (p.datum_source === 'switch_home' ? 'switch_home' : 'id:' + p.datum_id);
+// The key of the frame a point is in, for grouping the points of OTHER frames (and, with no datum known, for the most numerous one): a stable
+// home-switch id is its own frame; points taught before the stable id (a random id, source switch_home) are one group, as the old rule took them;
+// any other datum is its own, by its id.
+const fbkFrameKey = p => (datumIdIsStable(p.datum_id) ? 'id:' + p.datum_id : (p.datum_source === 'switch_home' ? 'switch_home' : 'id:' + p.datum_id));
 const fbkAsc = (a, b) => a - b;
 const fbkUniq = a => [...new Set(a)].sort();
 // The datum groups of a list of points (each with .ref): the reference frame's points together, then every other frame on its own.
@@ -8913,7 +9294,7 @@ function fbkBankResult(bank, pts, rules) {
   for (let n = bank.first; n <= last; n++) if (!pts.has(n)) r.missing.push(n);
   const warn = (code, text) => { r.warnings.push({ code, text }); };
   if (stale.length) warn('stale_points', `${fbkFa(stale.length, 0)} نقطهٔ این ردیف با مرجع گانتری دیگری ثبت شده (فیدر ${stale.map(p => fbkFa(p.n, 0)).join('، ')}) و در برازش نمی‌آید؛ برای پیش‌بینی به کار نمی‌رود و برای اجرا باید دوباره ثبت شود.`);
-  if (r.groups.some(g => g.reference && g.datum_ids.length > 1)) warn('mixed_ids', 'نقطه‌های مرجع فعلی با چند شناسهٔ مرجع Home روی سنسور ثبت شده‌اند؛ طبق قاعدهٔ همهٔ این برنامه (هشدار اجرا و پرسش «برو ببین») همه یک قاب‌اند، ولی شناسه‌ها یکی نیستند.');
+  if (r.groups.some(g => g.reference && g.datum_ids.length > 1)) warn('mixed_ids', 'نقطه‌های مرجع فعلی با چند شناسهٔ مرجع Home روی سنسور ثبت شده‌اند: بعضی در زمانی که این مرجع هنوز شناسهٔ پایدار نداشت («بدون امضا»؛ هر ریست شناسهٔ تازه می‌ساخت). طبق قاعدهٔ همهٔ این برنامه (هشدار اجرا و پرسش «برو ببین») همه یک قاب گرفته شده‌اند، ولی چیزی تضمین نمی‌کند که تنظیم Home آن روزها همین بوده؛ برای اطمینان دوباره ثبتشان کنید.');
   if (ref.length === 0) {
     r.state = inBank.length === 0 ? 'no_points' : 'only_stale';
     r.state_fa = FBK_BANK_STATE_FA[r.state];
@@ -9632,6 +10013,14 @@ function tpvSay(id, text, kind) {
   el.className = 'note tpv-out' + (kind ? ' tpv-' + kind : '');
 }
 
+// Why the pocket's frame is not the one in force (or is «unsigned»), in Persian, from the preview's frame_verdict (the server's shared
+// comparison, Get-DatumFrameVerdict): ' (why)' for a text, '' when the answer carries no verdict (an older answer) or has nothing to say.
+function tpvFrameWhyText(d) {
+  if (!d || typeof d.frame_verdict !== 'string') return '';
+  return datumFrameWhyFa({ how: d.frame_verdict }, d.feeder_datum_source, d.datum_source);
+}
+function tpvFrameWhy(d) { const t = tpvFrameWhyText(d); return t === '' ? '' : ' (' + t + ')'; }
+
 // The sentence for an answered preview: that it is a preview, the point, the gantry target, the tip's place as a prediction, the unmeasured
 // warning, a datum the pocket was not taught under, the soft limits, that it is not clearance, and that nothing moved.
 function tpvSuccessText(d, what) {
@@ -9644,7 +10033,8 @@ function tpvSuccessText(d, what) {
   ];
   if (d.offset_reference === true) lines.push(TPV_REFERENCE_FA(d.nozzle));
   else if (d.offset_measured !== true) lines.push('⚠ ' + TPV_UNMEASURED_FA + '.');
-  if (d.datum_current === false) lines.push('⚠ ' + TPV_DATUM_FA);
+  if (d.datum_current === false) lines.push('⚠ ' + TPV_DATUM_FA + tpvFrameWhy(d));
+  else if (d.frame_verdict === 'same_unsigned') lines.push('ℹ ' + tpvFrameWhyText(d));
   if (typeof d.soft_limit_problem === 'string' && d.soft_limit_problem !== '') {
     lines.push('⚠ هدف گانتری بیرون از حدهای نرم است. این فقط هشدار است: پیش‌نمایش آن را رد نمی‌کند و گانتری را به حد نزدیک نمی‌برد.');
     lines.push('(' + d.soft_limit_problem + ')');
@@ -9755,7 +10145,7 @@ async function tipGoRun(p) {
       return false;
     }
     const cautions = [];
-    if (d.datum_current === false) cautions.push(TPV_DATUM_FA);
+    if (d.datum_current === false) cautions.push(TPV_DATUM_FA + tpvFrameWhy(d));
     if (d.offset_measured !== true) cautions.push(`آفست نازل ${faNum(n)} اندازه‌گیری نشده: ${TPV_UNMEASURED_FA}.`);   // true for the reference nozzle (offset_reference), so it asks nothing here
     if (cautions.length) {
       const ask = `نوک نازل ${faNum(n)} روی ${p.what} برده شود؟ گانتری به X ${fdhT(g.x)}، Y ${fdhT(g.y)} mm می‌رود.\n\n` +
@@ -9938,7 +10328,7 @@ function reachFeederPoint(f) {
   const r = m && typeof m === 'object' ? m[String(f)] : null;
   if (!r || typeof r !== 'object') return null;
   const x = reachNum(r.x_mm), y = reachNum(r.y_mm);
-  return (x === null || y === null) ? null : { x, y, datum: r.datum_id === undefined || r.datum_id === null ? '' : String(r.datum_id) };
+  return (x === null || y === null) ? null : { x, y, datum: r.datum_id === undefined || r.datum_id === null ? '' : String(r.datum_id), datum_source: r.datum_source === undefined || r.datum_source === null ? '' : String(r.datum_source) };
 }
 // Nozzle n over feeder f's pocket, by the arithmetic alone: { state: 'ok' | 'no' | 'unknown', why?, gx, gy, violations: [{ axis, side, limit, short }], maxShort, measured }.
 // (reachOffset: measured is true for the reference nozzle, nozzle 1 in the nozzle_1 frame, which also carries reference: true.)
@@ -10212,9 +10602,21 @@ function reachRender() {
   const unmeasured = [];
   for (let n = 1; n <= m.N; n++) { const o = reachOffset(n); if (!o || !o.measured) unmeasured.push(n); }
   if (unmeasured.length) lines.push(`آفست این نازل‌ها اندازه‌گیری‌شده نیست (عدد کارخانه است) و جدول برایشان پیش‌بینی است: ${reachRanges(unmeasured)}.`);
+  // P1: «another datum» is the shared verdict (datumFrameVerdict): two Resets from the home switches are ONE frame and are not listed here; a point
+  // taught under no datum, another source, another mark or a changed homing setup is, with why (shown, never refused, never re-based).
   const cur = String((machineState && machineState.datum_id) || '');
-  const stale = m.taught.filter(f => { const p = reachFeederPoint(f); return cur === '' || p.datum !== cur; });
-  if (stale.length) lines.push(`${faNum(stale.length)} فیدر زیر دیتوم دیگری (یا بی‌دیتوم) آموزش داده شده‌اند؛ جایشان در این قاب ممکن است به اندازهٔ جابه‌جایی دیتوم عوض شده باشد: ${reachRanges(stale)}.`);
+  const curSrc = String((machineState && machineState.datum_source) || '');
+  const staleWhy = [];
+  const stale = m.taught.filter(f => {
+    const p = reachFeederPoint(f);
+    if (cur === '') return true;
+    const fv = datumFrameVerdict(p.datum, p.datum_source, cur, curSrc);
+    if (fv.same) return false;
+    const w = datumFrameWhyFa(fv, p.datum_source, curSrc);
+    if (w && !staleWhy.includes(w)) staleWhy.push(w);
+    return true;
+  });
+  if (stale.length) lines.push(`${faNum(stale.length)} فیدر زیر دیتوم دیگری (یا بی‌دیتوم) آموزش داده شده‌اند؛ جایشان در این قاب ممکن است به اندازهٔ جابه‌جایی دیتوم عوض شده باشد: ${reachRanges(stale)}.` + (staleWhy.length ? ' چرا: ' + staleWhy.join(' ') : ''));
   if (REACH.problem) lines.push(REACH.problem);
   lines.push('حساب: جای گانتری = (جای جیب − top_link) − آفست نازل، گرد شده تا ۰٫۰۰۱ میلی‌متر؛ بیرون از حدهای نرم (خود حد مجاز است) یعنی نمی‌رسد. فقط حد حرکت را می‌شناسد، نه مانع مکانیکی دیگر؛ آنچه صاحب دستگاه از فیزیک اعلام کرده بالاتر از این حساب است.');
   tpvSay('reachOut', lines.join('\n'), (decBad || unmeasured.length || stale.length || REACH.problem) ? 'warn' : 'ok');
@@ -10326,10 +10728,10 @@ const RUN_FA = {
   tape_settle_assumed: { what: 'زمان آرام‌گرفتن نوار فیدرهای {feeders} فرضی است.', fix: 'در کارت «فیدرها و ارتفاع‌ها» برای هر فیدر زمان واقعی را بنویسید.' },
   interval_legacy: { what: 'فاصلهٔ ضربهٔ فیدرهای {feeders} همان عدد نرم‌افزار قدیمی است.', fix: 'اگر نوار فیدر درست جلو می‌رود، همین را نگه دارید؛ وگرنه در کارت فیدرها عوضش کنید.' },
   pump_not_commanded: { what: 'روشن و خاموش شدن پمپ وکیوم را این برنامه فرمان نمی‌دهد.', fix: 'پمپ وکیوم را خودتان پیش از اجرا روشن کنید.' },
-  fiducial_old_datum: { what: 'مارک‌های برد در مرجع «{fiducial_datum}» خوانده شده‌اند و مرجع گانتری حالا «{datum}» است.', fix: 'اگر بین این دو ریست زده‌اید، مارک‌ها را دوباره بخوانید و برنامه را دوباره بسازید. ممکن است هشدار بی‌جا باشد: اگر هر دو مرجع از سنسورهای Home گرفته شده‌اند، Home هر بار همان نقطه را می‌دهد و مارک‌ها هنوز درست‌اند، ولی سرور فقط شناسهٔ مرجع را مقایسه می‌کند و نمی‌داند.' },
+  fiducial_old_datum: { what: 'مارک‌های برد در مرجع «{fiducial_datum}» خوانده شده‌اند و مرجع گانتری حالا «{datum}» است.', fix: 'چرا قاب دیگری حساب می‌شود: {stale_why}. مارک‌ها را دوباره بخوانید و برنامه را دوباره بسازید. (دو ریست پشت‌سرهم از سنسورهای Home با تنظیم یکسان یک قاب‌اند و این هشدار را نمی‌دهند؛ تکرارپذیری Home هنوز اندازه‌گیری نشده است، پس «یک قاب» یعنی یک گوشه تا حدی که هنوز کسی نسنجیده.)' },
   no_fiducials: { what: 'مارک برد خوانده نشده؛ جای قطعه‌ها فقط از مبدأ برد حساب شده و چرخش یا جابه‌جایی برد روی ریل اصلاح نمی‌شود.', fix: 'اگر برد روی ریل کج یا جابه‌جا شده، مارک‌ها را بخوانید و برنامه را دوباره بسازید.' },
   part_check_off: { what: 'بررسی قطعه خاموش است؛ قطعه‌ای که برداشته نشده هم گذاشته‌شده ثبت می‌شود، با برچسب «بررسی‌نشده».', fix: 'قطعه‌ها را در طول اجرا با چشم ببینید، یا بررسی قطعه را بعد از ساخته شدنش روشن کنید.' },
-  taught_old_datum: { what: '{what} با مرجعی غیر از مرجع گانتری حالا ثبت شده است ({count} مورد).', fix: 'اگر بعد از ثبتش ریست زده‌اید و آن دو مرجع هر دو از سنسورهای Home نبوده‌اند، دوباره ثبتش کنید. در کارت «فیدرها و ارتفاع‌ها» همان مورد با برچسب «با مرجع دیگری ثبت شده» دیده می‌شود.' },
+  taught_old_datum: { what: '{what} در قابی غیر از قاب مرجع گانتری حالا ثبت شده است ({count} مورد).', fix: 'چرا: {stale_why}. دوباره ثبتش کنید. (دو ریست پشت‌سرهم از سنسورهای Home با تنظیم یکسان یک قاب‌اند و این هشدار را نمی‌دهند؛ تکرارپذیری Home هنوز اندازه‌گیری نشده است.) در کارت «فیدرها و ارتفاع‌ها» همان مورد با برچسب «با مرجع دیگری ثبت شده» دیده می‌شود.' },
   air_depth_unknown: { what: 'در حالت هوا عمق {where} برای {count} مورد معلوم نیست.', fix: 'این فقط هشدار است و جلوی اجرای هوا را نمی‌گیرد. برای اجرای واقعی، عمق برداشت فیدرها، سطح برد و ضخامت بسته‌ها را در کارت «فیدرها و ارتفاع‌ها» ثبت کنید.' },
   thickness_nominal: { what: 'ضخامت بسته‌های {packages} عدد اسمی است و اندازه‌گیری نشده.', fix: 'ضخامت را با کولیس اندازه بگیرید و در کارت «فیدرها و ارتفاع‌ها» بنویسید.' },
 };
@@ -10346,8 +10748,15 @@ function rplFa(v) {
 }
 const rplArr = v => Array.isArray(v) ? v : (v && typeof v === 'object' ? [v] : []);   // PowerShell writes a one-element array as the element
 // The text of one argument of a finding. A key the table knows is worded; a number is shown with Persian digits; a text as it is.
+// P1: the reasons (the server's `stale_why`, comma-separated: the `how` of the shared verdict, Get-DatumFrameVerdict) a taught record is called stale.
+const RPL_STALE_FA = {
+  other_frame_changed: 'تنظیم Home (سنسور و قطبیت آن، فاصله، کورس، علامت X، مقیاس پالس، نقطهٔ توقف بعد از Home یا سرعت خزش) از زمان ثبت عوض شده است. نقطهٔ توقف بعد از Home به حکم صاحب دستگاه جزو ورودی‌های قاب شمرده می‌شود، ولی این‌که واقعاً مبدأ را جابه‌جا کند اندازه‌گیری نشده است؛ اگر فقط همان را عوض کرده‌اید ممکن است این هشدار بی‌جا باشد.',
+  other_source: 'نوع مرجعی که این نقطه‌ها در آن ثبت شده با نوع مرجع فعلی یکی نیست (مثلاً یکی Home روی سنسورها و دیگری علامت مرجع، گوشهٔ دستی یا نامعلوم)',
+  other_event: 'با مرجع دیگری از همان نوع (علامت مرجع یا گوشهٔ دستی) ثبت شده و چنین مرجعی قابل تکرار نیست',
+};
 function rplArg(k, v) {
   if (v === null || v === undefined || v === '') return 'نامعلوم';
+  if (k === 'stale_why') return String(v).split(',').map(h => Object.prototype.hasOwnProperty.call(RPL_STALE_FA, h) ? RPL_STALE_FA[h] : h).join('؛ ');
   if (k === 'where') return Object.prototype.hasOwnProperty.call(RPL_WHERE_FA, v) ? RPL_WHERE_FA[v] : String(v);
   if (k === 'missing') return Object.prototype.hasOwnProperty.call(RPL_MISSING_FA, v) ? RPL_MISSING_FA[v] : String(v);
   if (k === 'what') return Object.prototype.hasOwnProperty.call(RPL_WHAT_FA, v) ? RPL_WHAT_FA[v] : String(v);
@@ -11033,7 +11442,13 @@ function covDetailLines(f, n) {
     const how = fr.xy_source === 'taught_topcam' ? 'جیب آموزش‌دیده با دوربین بالا' : `جیب ثبت‌شده (منبع: ${covSrcText(fr.xy_source)}؛ با دوربین بالا آموزش داده نشده)`;
     L.push(`${how}: X ${covNum(fr.x_mm)}، Y ${covNum(fr.y_mm)} (دیتوم جیب: ${fr.datum_id || 'ندارد'}${fr.datum_source ? ' / ' + covDatumSrcText(fr.datum_source) : ''} — ${COV_DATUM_FA[fr.datum_state] || fr.datum_state || '—'})`);
     if (fr.enabled === false) L.push('⚠ این فیدر در فایل فیدرها غیرفعال است: بررسی برنامهٔ اجرا هر قطعه‌ای را که از آن برداشته شود رد می‌کند (feeder_disabled)، ولی این خانه از این بابت عوض نشده است.');
-    if (fr.taught_old_datum === true) L.push('⚠ این جیب با دیتوم دیگری آموزش داده شده؛ جایش در قاب فعلی ممکن است عوض شده باشد، پس این خانه ممکن است درست نباشد.');
+    // P1: why, from the shared verdict (the row carries the pocket's datum id and source; the answer carries the datum in force).
+    const covDn = a.datum || {};
+    const covFv = datumFrameVerdict(fr.datum_id, fr.datum_source, covDn.id, covDn.source);
+    if (fr.taught_old_datum === true) {
+      const why = datumFrameWhyFa(covFv, fr.datum_source, covDn.source);
+      L.push('⚠ این جیب با دیتوم دیگری آموزش داده شده؛ جایش در قاب فعلی ممکن است عوض شده باشد، پس این خانه ممکن است درست نباشد.' + (why ? ' چرا: ' + why : ''));
+    } else if (covFv.unsigned) L.push('ℹ ' + datumFrameWhyFa(covFv, fr.datum_source, covDn.source));
   } else L.push(fr.taught === false ? 'جای جیب این فیدر آموزش داده نشده است.' : 'فایل فیدرها خوانده نشد.');
   const cal = a.calibration || {}, tl = cal.top_link;
   if (tl && typeof tl === 'object') L.push(`top_link: X ${covNum(tl.x_mm)}، Y ${covNum(tl.y_mm)} (منبع: «${tl.source || 'ندارد'}»؛ ${COV_TOPLINK_FA[tl.source_kind] || tl.source_kind}؛ پرچم اندازه‌گیری ندارد)`);
@@ -14286,8 +14701,9 @@ async function readFiducialsRun(opts = {}) {
       }
       per[key] = t;
     }
-    // datum_id: the gantry datum in force when the marks were read (every Set-Datum, a Reset included, makes a new one). The run plan
-    // (step 17) records it, so the server can say that the marks were read under another datum than the one in force.
+    // datum_id: the gantry frame in force when the marks were read (a home-switch Reset keeps its stable id; a mark or a corner makes a new one each time,
+    // and a fiducial stores no source, so the server judges it by its id alone). The run plan (step 17) records it, so the server can say that the marks
+    // were read in another frame than the one in force.
     fidResult = { mode: groups[0].key === '*' ? 'panel' : 'each', at: new Date().toISOString(), datum_id: String(machineState.datum_id || ''), per };
     const ts = Object.values(per);
     const maxShift = Math.max(...ts.map(t => t.shift)), maxTh = Math.max(...ts.map(t => Math.abs(t.theta_deg)));

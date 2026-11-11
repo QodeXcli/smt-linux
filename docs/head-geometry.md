@@ -123,8 +123,11 @@ the X column. A nozzle landing 0.5 mm out in Y where the file says 0.25 means th
 inverted. The spread is ±0.25 mm, so the cost of being wrong is small and the bottom-camera
 wizard overwrites it either way.
 
-`POST /api/calibration/seed-from-factory` re-seeds on demand and **skips every nozzle the
-operator has measured**. It moves nothing and energises nothing.
+`POST /api/calibration/seed-from-factory` re-seeds on demand and overwrites **only a nozzle that
+is still exactly the seed** (its source is its own factory source text, its X and Y equal the
+factory table's, and it is not marked calibrated; P1, 2026-11-11). Every other nozzle, one measured,
+imprinted, edited by hand or applied without a focus depth included, is **kept and listed under
+`kept` with the reason**. It moves nothing and energises nothing.
 
 ## 2026-10-28 — which nozzle can reach which feeder (the head's width costs each end of the bank different nozzles)
 

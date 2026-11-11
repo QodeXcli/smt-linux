@@ -139,14 +139,22 @@ function Get-RunAngleDelta([double]$rotDeg, [double]$pocketDeg) {
     return $d
 }
 
-# True when a record taught under datum ($recId, $recSource) is not from the datum in force ($nowId, $nowSource): the ids differ
-# and the two did not both come from the home switches (the same physical frame, though each Set-Datum makes a new id: the rule
-# of the feeder card's «برو ببین» confirm). With no datum in force there is nothing to compare with.
+# True when a record taught under datum ($recId, $recSource) is NOT in the frame of the datum in force ($nowId, $nowSource). P1
+# (2026-11-11): this is Get-DatumFrameVerdict's `other` and nothing else, the ONE comparison every consumer shares (the page's
+# datumFrameVerdict is its twin). Two Resets from the home switches carry the same STABLE id while the homing setup is the same, so
+# they compare equal; a record taught before that id existed (a random id, source switch_home) is taken as the same frame and is named
+# «unsigned» (Get-DatumFrameVerdict says so; this answer is just false for it); a changed homing setup, another source or another
+# mark/corner datum event is other. With no datum in force there is nothing to compare with.
 function Test-RunOtherDatum([string]$recId, [string]$recSource, [string]$nowId, [string]$nowSource) {
-    if ($nowId -eq "") { return $false }
-    if ($recId -eq $nowId) { return $false }
-    if ($recSource -eq "switch_home" -and $nowSource -eq "switch_home") { return $false }
-    return $true
+    return [bool](Get-DatumFrameVerdict $recId $recSource $nowId $nowSource).other
+}
+
+# The reasons (Get-DatumFrameVerdict's `how`, the ones that are «other») a list of taught records are stale for, as the text the
+# warning carries: each reason once, in a fixed order, comma-separated; the page turns each into a Persian clause.
+function Format-RunStaleWhy($hows) {
+    $order = @('other_frame_changed', 'other_source', 'other_event')
+    $have = @($hows | ForEach-Object { [string]$_ })
+    return (@($order | Where-Object { $have -contains $_ }) -join ",")
 }
 
 # The gantry point that puts nozzle n's tip over the top-camera point (tx, ty): G = X - top_link - off_n, in mm to the micron.
@@ -773,7 +781,7 @@ function Test-RunPlanAgainst($plan, $facts) {
     $plane = $null
     $planeReason = ""
     if ($cycleOk -and ($mode -eq 'production' -or $mode -eq 'air')) {
-        $plane = Get-BoardPlane $cycle $nowId
+        $plane = Get-BoardPlane $cycle $nowId $nowSource
         if ($plane.problem) {
             $planeReason = [string]$plane.problem
             if ($mode -eq 'production') {
@@ -871,8 +879,12 @@ function Test-RunPlanAgainst($plan, $facts) {
     $fid = $plan.fiducials
     if ([string]$fid.source -ceq 'none') {
         Add-RunPlanWarning $rep 'no_fiducials' '' @{}
-    } elseif ($nowId -ne "" -and [string]$fid.datum_id -ne $nowId) {
-        Add-RunPlanWarning $rep 'fiducial_old_datum' '' @{ fiducial_datum = [string]$fid.datum_id; datum = $nowId }
+    } elseif ($nowId -ne "" -and (Test-RunOtherDatum ([string]$fid.datum_id) "" $nowId $nowSource)) {
+        # P1: the shared comparison. The fiducials store no datum_source (fiducials.source is how the marks were read), so a fiducial is judged by its id: a
+        # stable home-switch id compares equal across Resets, a random one (read before P1, or under the mark or the corner) only with the very datum
+        # event. The warning names both ids and why they are not one frame.
+        $fidHow = (Get-DatumFrameVerdict ([string]$fid.datum_id) "" $nowId $nowSource).how
+        Add-RunPlanWarning $rep 'fiducial_old_datum' '' @{ fiducial_datum = [string]$fid.datum_id; datum = $nowId; stale_why = (Format-RunStaleWhy @($fidHow)) }
     }
     if ($canPlace) {
         # The reference nozzle's offset is measured by definition (offsets[n].measured above), so it is never listed; a nozzle 1 whose stored offset is
@@ -904,13 +916,20 @@ function Test-RunPlanAgainst($plan, $facts) {
     # what was taught under another datum than the one in force
     if ($nowId -ne "") {
         $oldF = @()
+        $oldHows = @()
         foreach ($fd in $feederList) {
             $rec = $feederRec[$fd]
-            if ($null -ne $rec -and $feederTaught[$fd] -and (Test-RunOtherDatum ([string]$rec.datum_id) ([string]$rec.datum_source) $nowId $nowSource)) { $oldF += $fd }
+            if ($null -ne $rec -and $feederTaught[$fd]) {
+                $fvF = Get-DatumFrameVerdict ([string]$rec.datum_id) ([string]$rec.datum_source) $nowId $nowSource
+                if ($fvF.other) { $oldF += $fd; $oldHows += [string]$fvF.how }
+            }
         }
-        if ($oldF.Count -gt 0) { Add-RunPlanWarning $rep 'taught_old_datum' 'feeder' @{ what = 'feeder'; feeders = (Format-RunList $oldF); count = $oldF.Count } }
-        if ($null -ne $rejectInfo -and (Test-RunOtherDatum $rejectInfo.datum_id $rejectInfo.datum_source $nowId $nowSource)) { Add-RunPlanWarning $rep 'taught_old_datum' 'reject' @{ what = 'reject'; count = 1 } }
-        if ($null -ne $plane -and [int]$plane.datum_mismatch -gt 0) { Add-RunPlanWarning $rep 'taught_old_datum' 'board' @{ what = 'board'; count = [int]$plane.datum_mismatch } }
+        if ($oldF.Count -gt 0) { Add-RunPlanWarning $rep 'taught_old_datum' 'feeder' @{ what = 'feeder'; feeders = (Format-RunList $oldF); count = $oldF.Count; stale_why = (Format-RunStaleWhy $oldHows) } }
+        if ($null -ne $rejectInfo) {
+            $fvR = Get-DatumFrameVerdict ([string]$rejectInfo.datum_id) ([string]$rejectInfo.datum_source) $nowId $nowSource
+            if ($fvR.other) { Add-RunPlanWarning $rep 'taught_old_datum' 'reject' @{ what = 'reject'; count = 1; stale_why = (Format-RunStaleWhy @($fvR.how)) } }
+        }
+        if ($null -ne $plane -and [int]$plane.datum_mismatch -gt 0) { Add-RunPlanWarning $rep 'taught_old_datum' 'board' @{ what = 'board'; count = [int]$plane.datum_mismatch; stale_why = (Format-RunStaleWhy @($plane.datum_mismatch_hows)) } }
     }
     if ($mode -eq 'air') {
         if ($airPickUnknown.Count -gt 0) { Add-RunPlanWarning $rep 'air_depth_unknown' 'pick' @{ where = 'pick'; feeders = (Format-RunList $airPickUnknown); count = $airPickUnknown.Count } }
@@ -2204,6 +2223,16 @@ function Get-RunWatchProblem($r) {
     if (-not [bool]$machineState.datum_set) { return @{ code = 'datum_lost'; text = "The datum was forgotten during the run" } }
     if (Test-RunOtherDatum ([string]$r.datum_id) ([string]$r.datum_source) ([string]$machineState.datum_id) ([string]$machineState.datum_source)) {
         return @{ code = 'datum_changed'; text = "A different datum was set during the run, so its positions are in another frame" }
+    }
+    # P1: the SAME frame is not enough during a run. The frame's id survives a Reset (two home-switch datums carry one signature), but a datum taken
+    # while the run goes is a new origin under the machine: the gantry was homed again and its counter reset, and the repeatability of that is not
+    # measured. This is the run's own check, and it is STRICTER than the frame comparison above AND than the watch before P1 (which let two home-switch datums pass
+    # whatever their ids): it compares the datum EVENT. A Reset between a pause and its resume therefore refuses the resume; a stopped run taken up again starts a
+    # new execution with the current event as its baseline. A run whose record carries no event (restored from run-state.json) has nothing to compare and is
+    # judged by the frame alone, as above (scripts/test_cycle_sim.ps1 pins that exemption).
+    $evRun = [string]$r.datum_event_id
+    if ($evRun -ne "" -and [string]$machineState.datum_event_id -cne $evRun) {
+        return @{ code = 'datum_changed'; text = "A new datum was taken during the run (the gantry was homed or its reference re-taken), so its counter was reset under the run even though the frame is the same" }
     }
     if ([bool]$machineState.head_needs_reset) { return @{ code = 'head_rebooted'; text = "The head board announced itself again during the run" } }
     if ([bool]$machineState.gantry_stream_silent) { return @{ code = 'gantry_board_silent'; text = "The gantry board's position stream went silent during the run" } }
@@ -3901,6 +3930,9 @@ function Start-RunCore($plan, $stopPoll, $resume) {
         files0 = $files0
         uid = $uid; mode = [string]$plan.mode; state = 'running'; why = @{ code = ""; msg = "" }; fault = $null; stop_cause = ""
         plan_sha256 = $planSha; datum_id = [string]$facts.datum_id; datum_source = [string]$facts.datum_source
+        # P1: the datum EVENT in force when this execution began (memory only, not in run-state.json): a home-switch frame keeps its id across a Reset,
+        # but a Reset during a run is still a new origin under the machine, and Get-RunWatchProblem stops the run for it.
+        datum_event_id = [string]$machineState.datum_event_id
         total = @($plan.placements).Count; done = 0; done_idx = $null
         board_n = @(@($rows.Values) | ForEach-Object { [int]$_.board_k } | Sort-Object -Unique).Count
         rows = $rows; batch_idx = @($batchIdx.ToArray()); batch_i = -1; batch_count = $batchIdx.Count; last_idx = $lastIdx

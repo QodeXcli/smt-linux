@@ -788,7 +788,7 @@ const jobSpec = { components: [comp('R1', 'C0402', 10, 5, 0, 3, 1), comp('R2', '
     for (const k of argKeys[c] || []) {
       o[k] = { where: 'pick', missing: 'station', what: 'feeder', reason: 'insufficient', frame: 'top_camera_legacy', nozzle: 3, ref_nozzle: 1, feeder: 5, feeders: '3, 5', nozzles: '2, 4', count: 2, board_k: 0, idx: 4, batch: 2,
         x_mm: 16.4, y_mm: -3.25, base_ms: 280, ms_per_mm: 90, ms_per_deg: 2.5, steps_per_deg: 17.778, used: 2, untipped: 1, packages: '0402', pkg: 'SOT-23', ref: 'R7', gate: 'stop_halted',
-        datum: 'D2', fiducial_datum: 'D1', why: 'the server said so', at: '2026-10-22T08:00:00Z', age_ms: 4200, on: '2026-10-28' }[k];
+        datum: 'D2', fiducial_datum: 'D1', why: 'the server said so', stale_why: 'other_frame_changed', at: '2026-10-22T08:00:00Z', age_ms: 4200, on: '2026-10-28' }[k];
     }
     return o;
   };

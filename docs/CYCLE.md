@@ -289,10 +289,10 @@ is not a full Persian sentence. `scripts/test_run_plan.ps1` has one fixture per 
 | `tape_settle_assumed` | `feeders`, `count` | (pick modes) a feeder's tape settle time is assumed |
 | `interval_legacy` | `feeders`, `count` | (pick modes) a feeder's interval is the legacy figure |
 | `pump_not_commanded` | | (pick modes) the cycle never switches the pump; the pump's state contradicts itself between two vendor buttons |
-| `fiducial_old_datum` | `fiducial_datum`, `datum` | the marks were read under another datum than the one in force |
+| `fiducial_old_datum` | `fiducial_datum`, `datum`, `stale_why` | the marks were read in another frame than the one in force (P1: `Get-DatumFrameVerdict`, the one comparison; `stale_why` is why: `other_frame_changed`, `other_event` or `other_source`). A fiducial stores no `datum_source`, so it is judged by its id ALONE: a stable `sh-` id compares equal across Resets and is not flagged (two Resets from the home switches with the same homing setup are one frame); a legacy random id (marks read before P1) has no source to say it came from the home switches, so it is `other_source` and IS flagged until the marks are read again. The «unsigned» exception (same frame, not flagged) applies only to a record that carries `datum_source` `switch_home`, i.e. a feeder or the reject station taught under the home switches (the board's touch points store no source either, so a legacy touch point is counted like a fiducial) |
 | `no_fiducials` | | no board read: the placements are the nominal ones |
 | `part_check_off` | | (production) the part check is off |
-| `taught_old_datum` | `what` (`feeder`, `reject`, `board`), `feeders`?, `count` | a record was taught under another datum (two datums that both came from the home switches are the same frame and are not flagged) |
+| `taught_old_datum` | `what` (`feeder`, `reject`, `board`), `feeders`?, `count`, `stale_why` | a record was taught in another frame than the one in force (P1: the shared `Get-DatumFrameVerdict`; `stale_why` lists the reasons, `other_frame_changed` = the homing setup changed, `other_event` = another mark or hand-pushed corner, `other_source` = another kind of datum, or none recorded). A Reset from the home switches with the same setup is the same frame and is not flagged; a legacy home-switch record (a random id from before P1) is the same frame and is not flagged, only called «unsigned» in the Feeders card. Shown, not refused |
 | `air_depth_unknown` | `where`, `feeders`? or `reason`, `count` | (air) a pick or place depth cannot be worked out |
 | `thickness_nominal` | `packages`, `count` | (production) a package's thickness is the nominal one, not measured |
 
@@ -501,7 +501,7 @@ The preflight runs at the start, at a resume and before each batch (`Get-RunPref
 pending or holding, the head board not restarted and heard in the last 5 s (the tick's ping, never a ping of its own), every plan
 nozzle homed, believed up and past its busy window, the ZMC answering, no gantry move awaited or off target and both axes idle, and the
 gantry board's position stream not silent. Before every op the watch (`Get-RunWatchProblem`, memory only) looks for what a run must
-not lose behind its back: a flag a stop clears, a datum of another frame, a head board that restarted, a stream gone silent, a limit
+not lose behind its back: a flag a stop clears, a datum of another frame **or any new datum taken since the execution began** (P1: the frame's id survives a Reset, but a Reset during a run is a new origin under the machine, so the watch also compares `datum_event_id`, which is stricter than before, when two home-switch datums passed; a run restored from `run-state.json` has no event and is judged by the frame alone; a stopped run taken up again starts a new execution, so after a stop and a Reset it continues if the frame is the same, as before), a head board that restarted, a stream gone silent, a limit
 token the GANTRY board reported since the run started (`x+ x- y+ y-`; a head board's word of the same name is not counted), a move
 judged off target, and **an R turn the run did not make** (`r_changed`).
 
@@ -993,8 +993,8 @@ happens only with hamed present and a hand on the E-stop.**
 - **Review of 2026-10-22.** `Sync-Hardware-State` is out of the route (above). The check polls for a STOP. Two problems were added
   for the gantry board (`gantry_board_restarted`, `gantry_board_silent`), both in the modes that pick only. References are
   compared exactly (`R1` and `r1` on one board are two parts), the same way on both shells. A reject drop depth is checked with
-  and without a nozzle's tip delta. The page's package-name guess is conservative. `fiducial_old_datum` can still warn when both
-  datums came from the home switches, because the plan records only a datum id; its fix text says so, and no field was added.
+  and without a nozzle's tip delta. The page's package-name guess is conservative. `fiducial_old_datum` is judged by the shared frame comparison
+  since P1 (a fiducial stores a datum id and no source, so a stable `sh-` id says it came from the home switches and a random one with no source cannot be told from another frame); its text carries `stale_why`, and no field was added.
 
 ### Step 18, and why
 
@@ -1151,10 +1151,15 @@ happens only with hamed present and a hand on the E-stop.**
 - Polling inside the JSON parse, the file reads and the ZMC calls. A STOP waits for each of those (a ZMC that hangs holds the
   gate for up to two seconds).
 - A datum id on the board origin: only the fiducials carry one, so a board origin taught under another datum is not
-  flagged.
+  flagged. (P1, 2026-11-11: a board touch point stores a datum id and no source, and is judged by the shared frame comparison on
+  its id alone; the frame of a board origin that is typed in is still not recorded.)
 - Anything measured on the machine. Nothing here was run on the machine, in Windows PowerShell 5.1, or in a real browser,
   and the Persian wording has not been read by a native reader. The HTTP test runs on pwsh 7 on Linux with a model of the three
   controllers; the page test runs in a stand-in DOM. How long a poll or a STOP takes on the real machine, and whether a real
   `HttpListener` on Windows PowerShell 5.1 orders its queue as the loop assumes, is not measured.
 - A pause that waits for a boundary is not a quick one: a long placement (a slow R turn, a long gantry move) is finished first.
   «مکث» is not a stop; STOP is.
+
+## The frame and the reference check (P1, 2026-11-11)
+
+A datum from the home switches now has a stable frame id (`sh-` and ten hex digits of a signature of what places the counter's origin) and a separate `datum_event_id` that is new at every Set-Datum. The run's check, its watch, its warnings (`fiducial_old_datum`, `taught_old_datum`, each with `stale_why`) and every other consumer ask one comparison, `Get-DatumFrameVerdict`. The watch still compares the EVENT, so a datum taken during a run stops it. `POST /api/frame/check` is a read-only reference check that measures how closely a Reset repeats; **until it has seen 5 distinct Resets the homing repeatability is NOT MEASURED**. Everything about it, the verdicts, the signature and the decisions left for hamed is in `docs/CYCLE-DATA.md`, «The frame and the reference check»; the safety entry is `docs/SAFETY-RESIDUALS.md`, 2026-11-11 (P1).

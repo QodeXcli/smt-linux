@@ -1659,8 +1659,9 @@ function Invoke-SimReset([double]$timeoutSec = 30) {
     $hi = Invoke-HeadInit $timeoutSec
     if (-not $hi.ok) { throw ("the simulator's reset: the head reset failed: " + [string]$hi.msg) }
     [MachineSim]::PlaceGantry(300.0, 200.0)
-    # A NEW datum id, as every Set-Datum makes in the real server (a Reset lands within the homing repeatability, not on the same pulse): the
-    # run's datum was taken from the home switches and so is this one, which the recovery treats as the same frame (Test-RunOtherDatum).
+    # The datum of a Reset, taken from the home switches as the real server does (P1, 2026-11-11): the FRAME id is the stable signature of the homing setup,
+    # so it is the same as the run's (the recovery treats it as the same frame, Test-RunOtherDatum), and the datum EVENT id is new at every Set-Datum (the run's
+    # watch compares that one, Get-RunWatchProblem). A Reset lands within the homing repeatability, which is NOT measured, not on the same pulse.
     Set-Datum 300.0 200.0 'switch_home'
     Invoke-SimTicks 20
     return $hi

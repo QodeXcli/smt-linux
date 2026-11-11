@@ -26,6 +26,9 @@ if (-not (Test-Path $webuiDir)) {
 
 $stateFile = Join-Path $scriptDir "machine-state.json"
 $jobFile = Join-Path $scriptDir "job.json"
+# The named placement jobs (P2, 2026-11-11, docs/CYCLE-DATA.md «The placement job»): jobs\<name>.json, written only by an explicit save. job.json
+# above is the WORKING slot, the one the page autosaves into. Machine data, gitignored; never in the repository.
+$jobsDir = Join-Path $scriptDir "jobs"
 # One line per finished run, and the counters the operator page shows. Kept apart so the
 # counters can be zeroed for a new job or shift without losing the history.
 $prodLogFile = Join-Path $scriptDir "production-log.jsonl"
@@ -372,7 +375,7 @@ function Write-JournalForbidden([string]$origin, [string]$fetchSite, [string]$pa
 # job.saved, once job.json is written: the sha256 and size of exactly the bytes written, and
 # the job's name. The body itself is the journal service's to keep (its config watcher). An
 # operator's save, never on the stop path; the hash of a job file takes milliseconds.
-function Write-JournalJobSaved([string]$body, $parsed) {
+function Write-JournalJobSaved([string]$body, $parsed, [string]$file = "job.json", [string]$how = "") {
     if ($null -eq $journalSync) { return }
     try {
         $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($body)
@@ -383,7 +386,9 @@ function Write-JournalJobSaved([string]$body, $parsed) {
         $name = ""
         try { $name = [string]$parsed.name } catch { $name = "" }
         if ($name.Length -gt 200) { $name = $name.Substring(0, 200) }
-        Write-Journal "job.saved" ("job.json written: " + $bytes.Length + " bytes.") @{ file = "job.json"; sha256 = $sha; bytes = $bytes.Length; name = $name }
+        $jd = @{ file = $file; sha256 = $sha; bytes = $bytes.Length; name = $name }
+        if ($how -ne "") { $jd.how = $how }
+        Write-Journal "job.saved" ($file + " written: " + $bytes.Length + " bytes.") $jd
     } catch { }
 }
 
@@ -8592,6 +8597,517 @@ function Save-UnreadableDataCopy([string]$path) {
     }
 }
 
+# ---- Placement jobs: the working slot, the named jobs and what they keep (P2, 2026-11-11) -------------------------------------------
+# hamed (2026-11-11): a saved position stays until the user changes or recalibrates it. The placement job (components, the taught board
+# origin, the flips, the panel, the fiducials, the name) used to be one file, job.json, written only when the operator pressed save, with one
+# .bak, and never read back at start-up. Now:
+#   WORKING SLOT   job.json beside machine-state.json (the legacy file, the legacy routes POST /api/job/save and /api/job/load keep working
+#                  on it). The page saves into it by itself after every change (autosave: debounced, one request in flight, failure shown).
+#   NAMED JOBS     jobs/<name>.json, written ONLY by an explicit save (POST /api/jobs/save), so an autosave can never overwrite a job somebody
+#                  named. List, open, save as, rename and delete are /api/jobs/list, /load, /save, /rename and /delete.
+#   WHAT IS KEPT   every write goes through Write-JobBytesAtomic: a temporary copy beside the file, flushed, then the file is replaced and
+#                  the previous content stays as <file>.bak (the pattern of feeders.json). A DELETE and an OPEN that replaces working-slot content
+#                  no named job holds move the bytes to jobs/.kept/ first (Keep-JobCopy), so no route here destroys the last copy of anything
+#                  somebody saved. (P3 adds a full history; until then .bak and .kept are all there is.)
+#   NO LOST UPDATE A save of the working slot may carry `base`, the revision (the SHA-256 of the file's bytes) the page last read or wrote; when
+#                  the file is not that any more (another window saved) the save is refused (job_changed_elsewhere) and the page says so.
+# A name is a FILE NAME, so it is validated before it touches a path (Test-JobName): letters, digits, space, - _ . ( ) and the Persian half-space,
+# at most 60 characters, no path separator, no colon, no leading dot (so a name can never be one of this folder's own files: .kept, .last.json,
+# a temporary copy), no trailing dot or space, no "..", no Windows device name (CON, PRN, AUX, NUL, COM1-9, LPT1-9, with or without an extension),
+# Unicode NFC. The name arrives in a query string and is decoded here as UTF-8 (Get-JobQuery), never by the listener's own, code-page-dependent decoding.
+# The path is built from the validated name and checked to lie directly inside jobs/ (Get-JobPath). Names compare case-insensitively (Windows does).
+# A body larger than 8 MiB, one that is not valid UTF-8, not valid JSON, or not a JSON object is refused with nothing written.
+# ⚠ Not a safety function, and it adds none. It stores what the page sends. The job holds positions taught BY EYE with the top camera, and the
+# board origin in it is a belief about a frame (see its `frame`), not a measurement. Nothing here moves a machine or sends a datagram. The standing
+# residuals are unchanged: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; no
+# external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in this host);
+# racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+function Get-JobLimits {
+    return @{ max_bytes = 8388608; max_jobs = 200; name_max = 60 }
+}
+
+# Is `name` a name a job may have? @{ ok; code; why }. Pure.
+function Test-JobName([string]$name) {
+    $r = @{ ok = $false; code = "job_name_invalid"; why = "" }
+    $lim = Get-JobLimits
+    if ($null -eq $name -or $name.Length -eq 0) { $r.why = "The job name is empty"; return $r }
+    if ($name.Length -gt [int]$lim.name_max) { $r.why = ("The job name is longer than " + $lim.name_max + " characters"); return $r }
+    # \z, never $: a "$" would let "name`n" through (it matches before a final newline).
+    if (-not [regex]::IsMatch($name, '^[\p{L}\p{M}\p{Nd}‌ _.()\-]+\z')) { $r.why = "The job name may hold only letters, digits, space, - _ . ( ) and the Persian half-space"; return $r }
+    if (-not [regex]::IsMatch($name, '^[\p{L}\p{Nd}]')) { $r.why = "The job name must start with a letter or a digit"; return $r }
+    if ($name.EndsWith(" ") -or $name.EndsWith(".")) { $r.why = "The job name must not end with a space or a dot"; return $r }
+    if ($name.Contains("..")) { $r.why = "The job name must not contain two dots in a row"; return $r }
+    if (-not $name.IsNormalized([System.Text.NormalizationForm]::FormC)) { $r.why = "The job name must be in Unicode normal form C"; return $r }
+    $stem = $name
+    $dot = $name.IndexOf('.')
+    if ($dot -ge 0) { $stem = $name.Substring(0, $dot) }
+    $stem = $stem.TrimEnd(' ')
+    if ([regex]::IsMatch($stem, '^(con|prn|aux|nul|com[1-9]|lpt[1-9])\z', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) { $r.why = "The job name is a reserved device name"; return $r }
+    $r.ok = $true; $r.code = ""
+    return $r
+}
+
+# The query string of a request as decoded UTF-8 text, first value wins: the listener's own QueryString is decoded with the request's content
+# encoding, which is the system code page when the request names none, and a Persian name would arrive as other letters. "+" is NOT a space
+# here (encodeURIComponent never writes one, and no name may hold "+"). Never throws; a request with no readable URL has no query.
+function Get-JobQuery($request) {
+    $q = @{}
+    $raw = ""
+    try { $raw = [string]$request.Url.Query } catch { $raw = "" }
+    if ($raw.StartsWith("?")) { $raw = $raw.Substring(1) }
+    if ($raw -eq "") { return $q }
+    foreach ($pair in $raw.Split([char]'&')) {
+        if ($pair -eq "") { continue }
+        $i = $pair.IndexOf([char]'=')
+        $k = $pair; $v = ""
+        if ($i -ge 0) { $k = $pair.Substring(0, $i); $v = $pair.Substring($i + 1) }
+        try { $k = [System.Uri]::UnescapeDataString($k); $v = [System.Uri]::UnescapeDataString($v) } catch { continue }
+        if (-not $q.ContainsKey($k)) { $q[$k] = $v }
+    }
+    return $q
+}
+
+function Get-JobBytesSha256([byte[]]$bytes) {
+    $h = [System.Security.Cryptography.SHA256]::Create()
+    try { return ([System.BitConverter]::ToString($h.ComputeHash($bytes))).Replace("-", "").ToLowerInvariant() } finally { $h.Dispose() }
+}
+
+# The path of a named job: jobs/<name>.json for a valid name, $null for any other. The path is built from the validated name and must lie
+# DIRECTLY inside jobs/ (a second line of defence behind the name rules). Pure: it touches no file.
+function Get-JobPath([string]$name) {
+    if (-not (Test-JobName $name).ok) { return $null }
+    try {
+        $root = [System.IO.Path]::GetFullPath([string]$jobsDir).TrimEnd([char]'\', [char]'/')
+        $full = [System.IO.Path]::GetFullPath((Join-Path $root ($name + ".json")))
+        $dir = [System.IO.Path]::GetDirectoryName($full)
+        if ($dir -cne $root) { return $null }
+        if ([System.IO.Path]::GetFileName($full) -cne ($name + ".json")) { return $null }
+        return $full
+    } catch { return $null }
+}
+
+# Decodes a job's bytes and parses them: @{ ok; text; code; why }. The text has no byte-order mark. The refusal text for a body that is not
+# JSON is the one the route has always given.
+function Read-JobText([byte[]]$bytes) {
+    $r = @{ ok = $false; text = ""; code = "job_unreadable"; why = "" }
+    $lim = Get-JobLimits
+    if ($bytes.Length -gt [int]$lim.max_bytes) { $r.code = "job_too_large"; $r.why = ("The job is larger than " + $lim.max_bytes + " bytes"); return $r }
+    $start = 0
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $start = 3 }
+    $text = ""
+    try { $text = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($bytes, $start, $bytes.Length - $start) }
+    catch { $r.code = "job_not_utf8"; $r.why = "The job is not valid UTF-8 text"; return $r }
+    # An empty body is not JSON in any PowerShell: 5.1 throws on it, 7 answers nothing, and the answer must not depend on which one runs.
+    if ($text.Trim().Length -eq 0) { $r.code = "job_not_json"; $r.why = "Job is not valid JSON"; return $r }
+    $obj = $null
+    try { $obj = $text | ConvertFrom-Json } catch { $r.code = "job_not_json"; $r.why = "Job is not valid JSON"; return $r }
+    if ($null -eq $obj -or -not ($obj -is [System.Management.Automation.PSCustomObject])) { $r.code = "job_not_object"; $r.why = "The job is not a JSON object"; return $r }
+    $r.ok = $true; $r.code = ""; $r.text = $text; $r.obj = $obj
+    return $r
+}
+
+# Reads at most $max bytes of a request body: @{ ok; bytes; code; why }. A longer body is refused after $max + 1 bytes, never read to its end.
+function Read-JobRequestBody($stream, [int]$max) {
+    $r = @{ ok = $false; bytes = $null; code = "job_unreadable"; why = "" }
+    $ms = New-Object System.IO.MemoryStream
+    try {
+        $buf = New-Object byte[] 65536
+        while ($true) {
+            $n = $stream.Read($buf, 0, $buf.Length)
+            if ($n -le 0) { break }
+            $ms.Write($buf, 0, $n)
+            if ($ms.Length -gt $max) { $r.code = "job_too_large"; $r.why = ("The job is larger than " + $max + " bytes"); return $r }
+        }
+        $r.ok = $true
+        $r.bytes = $ms.ToArray()
+    } catch {
+        $r.why = "The request body could not be read: " + $_.Exception.Message
+    } finally {
+        $ms.Dispose()
+    }
+    return $r
+}
+
+# Writes bytes as a file, atomically: a temporary copy beside it (a dotted name, so no listing sees it), flushed to the disk, then the file is
+# replaced (the previous content kept as <file>.bak when $backup) or, when there is none yet, moved into place. An interrupted write leaves the old
+# file whole. Throws on failure, with the temporary copy removed. The same pattern as Write-JsonAtomic, for raw bytes (the job is stored as
+# the page sent it, no byte-order mark). $script:jobAtomicBeforeSwap is a test hook, called with the temporary and the final path.
+function Write-JobBytesAtomic([string]$path, [byte[]]$bytes, [bool]$backup) {
+    $full = [System.IO.Path]::GetFullPath($path)
+    $dir = [System.IO.Path]::GetDirectoryName($full)
+    $tmp = Join-Path $dir ("." + [System.IO.Path]::GetFileName($full) + "." + [guid]::NewGuid().ToString("N") + ".tmp")
+    if ($null -eq $script:fsFlushToDisk) { $script:fsFlushToDisk = [bool]([System.IO.FileStream].GetMethod('Flush', [type[]]@([bool]))) }
+    try {
+        $fs = [System.IO.FileStream]::new($tmp, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::WriteThrough)
+        try {
+            $fs.Write($bytes, 0, $bytes.Length)
+            $fs.Flush()
+            if ($script:fsFlushToDisk) { $fs.Flush($true) }
+        } finally { $fs.Dispose() }
+        for ($attempt = 1; $attempt -le 4; $attempt++) {
+            try {
+                if ($null -ne $script:jobAtomicBeforeSwap) { & $script:jobAtomicBeforeSwap $tmp $full }
+                if ([System.IO.File]::Exists($full)) {
+                    $bak = [System.Management.Automation.Language.NullString]::Value
+                    if ($backup) { $bak = $full + ".bak" }
+                    [System.IO.File]::Replace($tmp, $full, $bak)
+                } else {
+                    [System.IO.File]::Move($tmp, $full)
+                }
+                break
+            } catch [System.IO.IOException] {
+                if ($attempt -ge 4) { throw }
+                Start-Sleep -Milliseconds 50
+            }
+        }
+    } finally {
+        if ([System.IO.File]::Exists($tmp)) { try { [System.IO.File]::Delete($tmp) } catch { } }
+    }
+}
+
+# The named jobs on disk: @( @{ name; path; bytes; modified } ), by name. A file whose name is not a valid job name (a copy somebody dropped in,
+# a leftover) is not a job and is not listed. Reads the folder only: no file is opened.
+function Get-JobNames {
+    $out = New-Object System.Collections.ArrayList
+    if (-not (Test-Path -LiteralPath $jobsDir -PathType Container)) { return @() }
+    foreach ($f in @(Get-ChildItem -LiteralPath $jobsDir -File -Force -ErrorAction SilentlyContinue)) {
+        if ($f.Name.Length -le 5 -or -not $f.Name.EndsWith(".json", [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        $n = $f.Name.Substring(0, $f.Name.Length - 5)
+        if (-not (Test-JobName $n).ok) { continue }
+        [void]$out.Add(@{ name = $n; path = [string]$f.FullName; bytes = [long]$f.Length; modified = $f.LastWriteTimeUtc.ToString("o") })
+    }
+    return @($out.ToArray() | Sort-Object { $_.name })
+}
+
+# The named job whose name is `name` ignoring case (Windows ignores it, so two names that differ only by case are one file): its row, or $null.
+function Find-JobName([string]$name) {
+    foreach ($j in @(Get-JobNames)) {
+        if ([string]::Equals([string]$j.name, $name, [System.StringComparison]::OrdinalIgnoreCase)) { return $j }
+    }
+    return $null
+}
+
+# Keeps bytes under a name of their own in jobs/.kept/, never overwriting: "<label>.<reason>-<UTC time>-<12 hex of the SHA-256>.json". Returns the
+# full path, or "" when it could not be written (the caller then refuses what it was about to do). Never throws.
+function Keep-JobCopy([byte[]]$bytes, [string]$label, [string]$reason) {
+    try {
+        $dir = Join-Path ([string]$jobsDir) ".kept"
+        [void][System.IO.Directory]::CreateDirectory($dir)
+        $sha = (Get-JobBytesSha256 $bytes).Substring(0, 12)
+        $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss", [System.Globalization.CultureInfo]::InvariantCulture)
+        $dest = Join-Path $dir ($label + "." + $reason + "-" + $stamp + "-" + $sha + ".json")
+        if (-not [System.IO.File]::Exists($dest)) { Write-JobBytesAtomic $dest $bytes $false }
+        return $dest
+    } catch {
+        return ""
+    }
+}
+
+# The name a kept copy is shown under in answers and the journal: jobs/.kept/<file>. The full path is the server's business.
+function Get-JobKeptShown([string]$full) {
+    if ($full -eq "") { return "" }
+    return ("jobs/.kept/" + [System.IO.Path]::GetFileName($full))
+}
+
+# True when some named job holds exactly these bytes (a working slot a save-as just wrote is such a copy). Compares sizes first, so it hashes
+# only the files that could be equal.
+function Test-JobBytesHeld([byte[]]$bytes) {
+    $sha = ""
+    foreach ($j in @(Get-JobNames)) {
+        if ([long]$j.bytes -ne [long]$bytes.Length) { continue }
+        if ($sha -eq "") { $sha = Get-JobBytesSha256 $bytes }
+        try { if ((Get-JobBytesSha256 ([System.IO.File]::ReadAllBytes([string]$j.path))) -ceq $sha) { return $true } } catch { }
+    }
+    return $false
+}
+
+# The last opened (or saved-as) job: jobs/.last.json = {name, at_ticks, how}, or $null when there is none or it cannot be read. `at` is the time
+# as an "o" text (kept as ticks in the file: PowerShell 7 reads an ISO text back as a DateTime). `exists` says whether that job is still on disk.
+# Never throws.
+function Get-JobLast {
+    try {
+        $p = Join-Path ([string]$jobsDir) ".last.json"
+        if (-not [System.IO.File]::Exists($p)) { return $null }
+        $o = [System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        $n = [string]$o.name
+        if (-not (Test-JobName $n).ok) { return $null }
+        $at = ""
+        try { $at = (New-Object System.DateTime ([long]$o.at_ticks), ([System.DateTimeKind]::Utc)).ToString("o") } catch { $at = "" }
+        $hit = Find-JobName $n
+        return [ordered]@{ name = $n; at = $at; how = [string]$o.how; exists = [bool]($null -ne $hit) }
+    } catch { return $null }
+}
+function Set-JobLast([string]$name, [string]$how) {
+    try {
+        [void][System.IO.Directory]::CreateDirectory([string]$jobsDir)
+        $o = [ordered]@{ name = $name; at_ticks = [long][DateTime]::UtcNow.Ticks; how = $how }
+        Write-JobBytesAtomic (Join-Path ([string]$jobsDir) ".last.json") ((New-Object System.Text.UTF8Encoding($false)).GetBytes(($o | ConvertTo-Json))) $false
+        return $true
+    } catch { return $false }
+}
+function Clear-JobLast([string]$name) {
+    try {
+        $l = Get-JobLast
+        if ($null -ne $l -and [string]::Equals([string]$l.name, $name, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $p = Join-Path ([string]$jobsDir) ".last.json"
+            if ([System.IO.File]::Exists($p)) { [System.IO.File]::Delete($p) }
+        }
+    } catch { }
+}
+
+# The working slot as a file, with no parse: @{ exists; bytes; modified; rev; problem }. `rev` is the SHA-256 of its bytes: the page keeps it
+# as `base` for its next save. A file that cannot be read says so in `problem` (and has no rev).
+function Get-JobWorking {
+    $o = [ordered]@{ exists = $false; bytes = [long]0; modified = ""; rev = ""; problem = "" }
+    try {
+        if (-not [System.IO.File]::Exists([string]$jobFile)) { return $o }
+        $fi = Get-Item -LiteralPath ([string]$jobFile)
+        $o.exists = $true; $o.bytes = [long]$fi.Length; $o.modified = $fi.LastWriteTimeUtc.ToString("o")
+        if ($fi.Length -gt [long](Get-JobLimits).max_bytes) { $o.problem = "The working job is larger than the limit"; return $o }
+        $o.rev = Get-JobBytesSha256 ([System.IO.File]::ReadAllBytes([string]$jobFile))
+    } catch { $o.problem = "The working job could not be read: " + $_.Exception.Message }
+    return $o
+}
+
+# The answer of /api/jobs/list: the named jobs (name, size, time: no file is parsed, so the list costs the single server thread almost nothing),
+# the one last opened, and the working slot.
+function Get-JobListView {
+    $lim = Get-JobLimits
+    $names = @(Get-JobNames)
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($j in ($names | Select-Object -First ([int]$lim.max_jobs))) { [void]$rows.Add([ordered]@{ name = [string]$j.name; bytes = [long]$j.bytes; modified = [string]$j.modified }) }
+    return [ordered]@{
+        kind = "job_list"; jobs = @($rows.ToArray()); count = [int]$names.Count; truncated = [bool]($names.Count -gt [int]$lim.max_jobs)
+        last = (Get-JobLast); working = (Get-JobWorking); limits = $lim; dir = "jobs"; kept_dir = "jobs/.kept"
+    }
+}
+
+# What /api/job/load answers with: the working slot's bytes, checked. @{ ok; exists; bytes; rev; code; why }. No file is `{}` as it always was.
+# A file that is there and cannot be used is refused, and the answer says which of three things it is, because what was kept differs:
+#   job_working_unusable  its bytes were read and are not UTF-8, not JSON or not an object: a copy is kept BESIDE it, once, in the server's folder
+#                         (Save-UnreadableDataCopy: job.json.unreadable-<12 hex>, never in jobs/.kept), so the next write cannot take the evidence with it
+#   job_too_large         it is larger than the limit: it is not read and NO copy is made
+#   job_unreadable        it could not be read (locked, no permission): NO copy is made
+# In the last two the file itself is the only evidence, and it is untouched. (⚠ This read, a GET on the busy allowlist, writes that one copy file:
+# it changes no file the run reads.)
+function Read-JobWorking {
+    $r = @{ ok = $true; exists = $false; bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes("{}"); rev = ""; code = ""; why = "" }
+    if (-not [System.IO.File]::Exists([string]$jobFile)) { return $r }
+    $raw = $null
+    $big = $false
+    try {
+        if ((Get-Item -LiteralPath ([string]$jobFile)).Length -gt [long](Get-JobLimits).max_bytes) { $big = $true }
+        else { $raw = [System.IO.File]::ReadAllBytes([string]$jobFile) }
+    } catch {
+        return @{ ok = $false; exists = $true; bytes = $null; rev = ""; code = "job_unreadable"; why = ("The working job could not be read: " + $_.Exception.Message + ". No copy was made; the file is untouched"); kept = "" }
+    }
+    if ($big) { return @{ ok = $false; exists = $true; bytes = $null; rev = ""; code = "job_too_large"; why = "The working job (job.json) is larger than the limit. It was not read, no copy was made and the file is untouched"; kept = "" } }
+    $t = Read-JobText $raw
+    if (-not $t.ok) {
+        $kept = Save-UnreadableDataCopy ([string]$jobFile)
+        $why = "The working job (job.json) cannot be used: " + $t.why
+        if ($kept -ne "") { $why += ". A copy of its bytes is kept as " + [System.IO.Path]::GetFileName($kept) + " beside it" } else { $why += ". No copy of it could be made; the file is untouched" }
+        return @{ ok = $false; exists = $true; bytes = $null; rev = ""; code = "job_working_unusable"; why = $why; kept = $kept }
+    }
+    $r.exists = $true; $r.bytes = $raw; $r.rev = Get-JobBytesSha256 $raw
+    return $r
+}
+
+# Saves bytes into the working slot (job.json). `base` is what the caller last read or wrote: "" is no check (a caller that sends none, as the
+# legacy route always did), "none" means the caller saw no working job, and a SHA-256 (64 lower-case hex) is the revision it saw. When the file is
+# not what the caller saw, nothing is written and the answer carries the file's revision (code job_changed_elsewhere), unless $force. The previous
+# content is kept as job.json.bak, ONE generation: the next write over it pushes it out. So a write that REPLACES another writer's version on
+# purpose (the page's «replace with this page», force=1) passes $keepDisplaced, and the file's bytes are first copied to jobs/.kept/
+# (working.forced-over-..., Keep-JobCopy) unless they are empty (`{}`) or a named job already holds exactly them; the write is then refused
+# (job_keep_failed, nothing changed) when that copy cannot be made (a full disk, a file that is locked or larger than the limit).
+# Save-JobNamed and Open-JobNamed call this with $force and no $keepDisplaced: the first replaces the page's own earlier autosave, the second keeps
+# its copy itself. @{ ok; code; why; rev; bytes; modified; current_rev; kept }.
+function Save-JobWorking([byte[]]$bytes, [string]$base, [bool]$force, [bool]$keepDisplaced = $false) {
+    $r = @{ ok = $false; code = ""; why = ""; rev = ""; bytes = [long]$bytes.Length; modified = ""; current_rev = ""; kept = "" }
+    if ($base -ne "" -and $base -cne "none" -and $base -cnotmatch '^[0-9a-f]{64}\z') { $r.code = "job_base_invalid"; $r.why = "The base revision is not a SHA-256"; return $r }
+    if ($base -ne "" -and -not $force) {
+        $have = [System.IO.File]::Exists([string]$jobFile)
+        $cur = ""
+        if ($have) { try { $cur = Get-JobBytesSha256 ([System.IO.File]::ReadAllBytes([string]$jobFile)) } catch { $cur = "" } }
+        $same = $false
+        if ($base -ceq "none") { $same = (-not $have) } else { $same = ((-not $have) -or ($cur -ceq $base)) }
+        if (-not $same) {
+            $r.code = "job_changed_elsewhere"; $r.current_rev = $cur
+            $r.why = "The working job on disk is not the one this page last read or wrote: another window saved it"
+            return $r
+        }
+    }
+    # The bytes the file already holds are not written again: File.Replace would make job.json.bak a copy of the file itself and so push out the
+    # older content the .bak is there to keep. (The page's autosave never sends the same bytes twice, its body carries the time; an explicit save in
+    # the same millisecond, or a caller that resends, would.) The answer is the same as for a write: ok, the revision, the size.
+    $newRev = Get-JobBytesSha256 $bytes
+    $same = $false
+    try {
+        if ([System.IO.File]::Exists([string]$jobFile) -and ([System.IO.FileInfo]([string]$jobFile)).Length -eq [long]$bytes.Length) {
+            $same = ((Get-JobBytesSha256 ([System.IO.File]::ReadAllBytes([string]$jobFile))) -ceq $newRev)
+        }
+    } catch { $same = $false }
+    if (-not $same -and $keepDisplaced -and [System.IO.File]::Exists([string]$jobFile)) {
+        $old = $null
+        try {
+            if (([System.IO.FileInfo]([string]$jobFile)).Length -le [long](Get-JobLimits).max_bytes) { $old = [System.IO.File]::ReadAllBytes([string]$jobFile) }
+        } catch { $old = $null }
+        if ($null -eq $old) { $r.code = "job_keep_failed"; $r.why = "The working job on disk could not be read (it is locked or larger than the limit), so a copy of it could not be kept and it was not replaced"; return $r }
+        if ($old.Length -gt 2 -and -not (Test-JobBytesHeld $old)) {
+            $k = Keep-JobCopy $old "working" "forced-over"
+            if ($k -eq "") { $r.code = "job_keep_failed"; $r.why = "The working job on disk holds work no named job holds and a copy of it could not be kept, so it was not replaced"; return $r }
+            $r.kept = (Get-JobKeptShown $k)
+        }
+    }
+    if (-not $same) {
+        try { Write-JobBytesAtomic ([string]$jobFile) $bytes $true }
+        catch { $r.code = "job_write_failed"; $r.why = "The working job could not be written: " + $_.Exception.Message; $r.kept = ""; return $r }
+    }
+    $r.ok = $true
+    $r.rev = $newRev
+    try { $r.modified = (Get-Item -LiteralPath ([string]$jobFile)).LastWriteTimeUtc.ToString("o") } catch { }
+    return $r
+}
+
+# Saves a named job (explicit save, save as): jobs/<name>.json, then the working slot with the same bytes, then the last-opened pointer. A name
+# that is taken is refused (job_exists) unless $overwrite (the previous content stays as <name>.json.bak). If the named file is written and the
+# working slot is not, the save stands and says so (working_ok false). @{ ok; code; why; name; rev; bytes; working_ok; working_why }.
+function Save-JobNamed([string]$name, [byte[]]$bytes, [bool]$overwrite) {
+    $r = @{ ok = $false; code = ""; why = ""; name = $name; rev = ""; bytes = [long]$bytes.Length; working_ok = $false; working_why = ""; modified = "" }
+    $nm = Test-JobName $name
+    if (-not $nm.ok) { $r.code = $nm.code; $r.why = $nm.why; return $r }
+    $lim = Get-JobLimits
+    $hit = Find-JobName $name
+    if ($null -ne $hit) {
+        if (-not $overwrite) { $r.code = "job_exists"; $r.why = ("A job named " + [string]$hit.name + " already exists"); $r.name = [string]$hit.name; return $r }
+        $name = [string]$hit.name
+    } elseif (@(Get-JobNames).Count -ge [int]$lim.max_jobs) {
+        $r.code = "job_too_many"; $r.why = ("There are already " + $lim.max_jobs + " saved jobs"); return $r
+    }
+    $path = Get-JobPath $name
+    if ($null -eq $path) { $r.code = "job_name_invalid"; $r.why = "The job name does not make a path inside the jobs folder"; return $r }
+    try {
+        [void][System.IO.Directory]::CreateDirectory([string]$jobsDir)
+        Write-JobBytesAtomic $path $bytes $true
+    } catch { $r.code = "job_write_failed"; $r.why = "The job could not be written: " + $_.Exception.Message; return $r }
+    $r.ok = $true; $r.name = $name
+    $r.rev = Get-JobBytesSha256 $bytes
+    try { $r.modified = (Get-Item -LiteralPath $path).LastWriteTimeUtc.ToString("o") } catch { }
+    $w = Save-JobWorking $bytes "" $true
+    $r.working_ok = [bool]$w.ok
+    if (-not $w.ok) { $r.working_why = [string]$w.why }
+    [void](Set-JobLast $name "save")
+    return $r
+}
+
+# Opens a named job: its bytes become the working slot and the last-opened job. The working slot's previous content is kept first when no
+# named job holds it (jobs/.kept/working.replaced-...), and the open is refused (job_keep_failed) if that copy cannot be made. A job that cannot
+# be used is refused with nothing changed. @{ ok; code; why; name; rev; bytes; text; kept }.
+function Open-JobNamed([string]$name) {
+    $r = @{ ok = $false; code = ""; why = ""; name = $name; rev = ""; bytes = [long]0; text = ""; kept = "" }
+    $nm = Test-JobName $name
+    if (-not $nm.ok) { $r.code = $nm.code; $r.why = $nm.why; return $r }
+    $hit = Find-JobName $name
+    if ($null -eq $hit) { $r.code = "job_not_found"; $r.why = ("There is no job named " + $name); return $r }
+    $name = [string]$hit.name
+    $r.name = $name
+    $path = Get-JobPath $name
+    if ($null -eq $path) { $r.code = "job_name_invalid"; $r.why = "The job name does not make a path inside the jobs folder"; return $r }
+    $raw = $null
+    try {
+        if ((Get-Item -LiteralPath $path).Length -gt [long](Get-JobLimits).max_bytes) { $r.code = "job_too_large"; $r.why = "The job is larger than the limit"; return $r }
+        $raw = [System.IO.File]::ReadAllBytes($path)
+    } catch { $r.code = "job_unreadable"; $r.why = "The job could not be read: " + $_.Exception.Message; return $r }
+    $t = Read-JobText $raw
+    if (-not $t.ok) { $r.code = $t.code; $r.why = ("The job " + $name + " cannot be used: " + $t.why); return $r }
+    if ([System.IO.File]::Exists([string]$jobFile)) {
+        $wb = $null
+        try { $wb = [System.IO.File]::ReadAllBytes([string]$jobFile) } catch { $wb = $null }
+        if ($null -ne $wb -and $wb.Length -gt 2 -and -not (Test-JobBytesHeld $wb)) {
+            $k = Keep-JobCopy $wb "working" "replaced"
+            if ($k -eq "") { $r.code = "job_keep_failed"; $r.why = "The working job holds work no named job holds and a copy of it could not be kept, so nothing was opened"; return $r }
+            $r.kept = (Get-JobKeptShown $k)
+        }
+    }
+    $w = Save-JobWorking $raw "" $true
+    if (-not $w.ok) { $r.code = $w.code; $r.why = $w.why; return $r }
+    [void](Set-JobLast $name "open")
+    $r.ok = $true; $r.rev = $w.rev; $r.bytes = [long]$raw.Length; $r.text = $t.text
+    return $r
+}
+
+# Renames a named job (and its .bak). The new name must be free (case-insensitively) unless it is the same file in another case. The last-opened
+# pointer follows. @{ ok; code; why; name; from }.
+function Rename-JobNamed([string]$from, [string]$to) {
+    $r = @{ ok = $false; code = ""; why = ""; name = $to; from = $from }
+    foreach ($n in @($from, $to)) { $nm = Test-JobName $n; if (-not $nm.ok) { $r.code = $nm.code; $r.why = $nm.why; return $r } }
+    $src = Find-JobName $from
+    if ($null -eq $src) { $r.code = "job_not_found"; $r.why = ("There is no job named " + $from); return $r }
+    $r.from = [string]$src.name
+    $dst = Find-JobName $to
+    $sameFile = ($null -ne $dst -and [string]::Equals([string]$dst.name, [string]$src.name, [System.StringComparison]::OrdinalIgnoreCase))
+    if ($null -ne $dst -and -not $sameFile) { $r.code = "job_exists"; $r.why = ("A job named " + [string]$dst.name + " already exists"); return $r }
+    $srcPath = Get-JobPath ([string]$src.name)
+    $dstPath = Get-JobPath $to
+    if ($null -eq $srcPath -or $null -eq $dstPath) { $r.code = "job_name_invalid"; $r.why = "The job name does not make a path inside the jobs folder"; return $r }
+    $pairs = New-Object System.Collections.ArrayList
+    [void]$pairs.Add(@($srcPath, $dstPath))
+    if ([System.IO.File]::Exists($srcPath + ".bak")) { [void]$pairs.Add(@(($srcPath + ".bak"), ($dstPath + ".bak"))) }
+    try {
+        if (-not $sameFile -and [System.IO.File]::Exists($dstPath + ".bak")) {
+            # A .bak already stands under the new name (a leftover): it is kept, then the way is cleared. Nothing is overwritten unseen.
+            $k = Keep-JobCopy ([System.IO.File]::ReadAllBytes($dstPath + ".bak")) $to "bak-replaced"
+            if ($k -eq "") { $r.code = "job_keep_failed"; $r.why = "A .bak under the new name could not be kept, so nothing was renamed"; return $r }
+            [System.IO.File]::Delete($dstPath + ".bak")
+        }
+        foreach ($p in $pairs) {
+            if ($sameFile) {
+                # A change of case only: through a temporary name, so that a case-insensitive file system sees a rename and not a collision.
+                $tmpName = [string]$p[0] + "." + [guid]::NewGuid().ToString("N") + ".rename"
+                [System.IO.File]::Move([string]$p[0], $tmpName)
+                [System.IO.File]::Move($tmpName, [string]$p[1])
+            } else {
+                [System.IO.File]::Move([string]$p[0], [string]$p[1])
+            }
+        }
+    } catch { $r.code = "job_write_failed"; $r.why = "The job could not be renamed: " + $_.Exception.Message; return $r }
+    $l = Get-JobLast
+    if ($null -ne $l -and [string]::Equals([string]$l.name, [string]$src.name, [System.StringComparison]::OrdinalIgnoreCase)) { [void](Set-JobLast $to ([string]$l.how)) }
+    $r.ok = $true; $r.name = $to
+    return $r
+}
+
+# Deletes a named job: its bytes (and its .bak) are moved to jobs/.kept/ first, so a delete is a hiding, never a loss. Refused (job_keep_failed)
+# with the job untouched when the copy cannot be made. @{ ok; code; why; name; kept; kept_bak }.
+function Remove-JobNamed([string]$name) {
+    $r = @{ ok = $false; code = ""; why = ""; name = $name; kept = ""; kept_bak = "" }
+    $nm = Test-JobName $name
+    if (-not $nm.ok) { $r.code = $nm.code; $r.why = $nm.why; return $r }
+    $hit = Find-JobName $name
+    if ($null -eq $hit) { $r.code = "job_not_found"; $r.why = ("There is no job named " + $name); return $r }
+    $name = [string]$hit.name
+    $r.name = $name
+    $path = Get-JobPath $name
+    if ($null -eq $path) { $r.code = "job_name_invalid"; $r.why = "The job name does not make a path inside the jobs folder"; return $r }
+    try {
+        $b = [System.IO.File]::ReadAllBytes($path)
+        $k = Keep-JobCopy $b $name "deleted"
+        if ($k -eq "") { $r.code = "job_keep_failed"; $r.why = "A copy of the job could not be kept, so it was not deleted"; return $r }
+        $r.kept = (Get-JobKeptShown $k)
+        $kb = ""
+        if ([System.IO.File]::Exists($path + ".bak")) {
+            $kb = Keep-JobCopy ([System.IO.File]::ReadAllBytes($path + ".bak")) $name "deleted-bak"
+            if ($kb -eq "") { $r.code = "job_keep_failed"; $r.why = "A copy of the job's .bak could not be kept, so it was not deleted"; return $r }
+            $r.kept_bak = (Get-JobKeptShown $kb)
+        }
+        [System.IO.File]::Delete($path)
+        if ($kb -ne "") { [System.IO.File]::Delete($path + ".bak") }
+    } catch { $r.code = "job_write_failed"; $r.why = "The job could not be deleted: " + $_.Exception.Message; return $r }
+    Clear-JobLast $name
+    $r.ok = $true
+    return $r
+}
+
 # What the last write of machine-state.json held (without last_saved, which changes at every sync) and
 # when it was written, on Get-MonoMs's clock.
 $script:stateSaved = @{ json = $null; mono = $null }
@@ -9036,7 +9552,9 @@ function Test-RunBusy {
 
 # The busy allowlist (plan step 19): the refusal a request gets while a run is running or pausing, or $null when it is let through.
 # Let through: everything that is not under /api; /api/stop; /api/arm unless it arms (on=1), which is a disarm and so a stop;
-# /api/status; every /api/run/ route; and the read-only reads - the job, the production statistics, the nozzle calibration, the feeders,
+# /api/status; every /api/run/ route; and the read-only reads - the job (one exception to «writes nothing»: a job.json that cannot be used is copied
+# ONCE, beside it, to job.json.unreadable-<hash>, a file no run reads: Read-JobWorking) and, since P2 2026-11-11, the list of named jobs (a folder
+# read that parses no file), the production statistics, the nozzle calibration, the feeders,
 # the cycle data, the Z log, the machine and the nozzle tip preview (a GET that moves and writes nothing). Every other /api route is refused
 # with the code run_busy and does nothing. The test is by PATH and by nothing else, ignoring case as the routes' own comparisons do, so a
 # request cannot reach a route by the way it spells it, and the verb does not matter: the page POSTs some of the read-only routes, which
@@ -9056,7 +9574,7 @@ function Get-RunBusyRefusal([string]$path, [string]$on = "") {
     if (-not $path.StartsWith("/api", $cmp)) { return $null }
     if ($path -eq "/api/stop" -or $path -eq "/api/status" -or $path.StartsWith("/api/run/", $cmp)) { return $null }
     if ($path -eq "/api/arm" -and $on -ne "1") { return $null }
-    $readOnly = @("/api/job/load", "/api/production/stats", "/api/calibration/get", "/api/feeders", "/api/cycle/data", "/api/head/z-log", "/api/machine", "/api/nozzle/tip-preview", "/api/frame/checks")
+    $readOnly = @("/api/job/load", "/api/jobs/list", "/api/production/stats", "/api/calibration/get", "/api/feeders", "/api/cycle/data", "/api/head/z-log", "/api/machine", "/api/nozzle/tip-preview", "/api/frame/checks")
     if ($readOnly -contains $path) { return $null }
     return @{ text = "Busy: a run is in progress - pause or stop it first"; code = "run_busy" }
 }
@@ -9117,6 +9635,16 @@ while ($listener.IsListening) {
             function Send-Json($obj, [int]$depth = 5) {
                 $response.ContentType = "application/json; charset=utf-8"
                 $json = $obj | ConvertTo-Json -Depth $depth
+                $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+                $response.ContentLength64 = $bytes.Length
+                $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                $response.Close()
+            }
+
+            # The same, for an answer that is already JSON text (the job routes embed the stored job exactly as it is on disk: a job read, parsed
+            # and written out again would change its dates and numbers).
+            function Send-JsonText([string]$json) {
+                $response.ContentType = "application/json; charset=utf-8"
                 $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
                 $response.ContentLength64 = $bytes.Length
                 $response.OutputStream.Write($bytes, 0, $bytes.Length)
@@ -10904,15 +11432,71 @@ while ($listener.IsListening) {
                 continue
             }
 
-            # API: Save / load the placement job (components, feeder / nozzle assignment, board origin)
+            # API: the placement job (components, feeder / nozzle assignment, board origin, flips, panel, fiducials), P2 2026-11-11 (docs/CYCLE-DATA.md
+            # «The placement job»). /api/job/save and /api/job/load work on the WORKING slot, job.json: the page autosaves into it (kind=auto) and the
+            # explicit save writes it too. `base` is the revision (SHA-256 of the file's bytes) the page last read or wrote: a save over a file that is
+            # not that is refused (job_changed_elsewhere) unless force=1, and a force=1 first KEEPS the version it displaces under jobs/.kept. The body is
+            # stored as sent (UTF-8, at most 8 MiB, a JSON object); the previous file stays as job.json.bak (one generation). The named jobs are /api/jobs/*: only an explicit save writes one, and none of these routes moves anything or
+            # sends a datagram. All but the list are refused while a run runs (the busy gate), like every route that writes a file.
             if ($urlPath -eq "/api/job/save" -and $method -eq "POST") {
-                $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
-                $jsonBody = $reader.ReadToEnd()
-                try { $jobParsed = $jsonBody | ConvertFrom-Json } catch { Send-Refusal "Job is not valid JSON"; continue }
-                if (Test-Path $jobFile) { Copy-Item $jobFile ($jobFile + ".bak") -Force }
-                [System.IO.File]::WriteAllText($jobFile, $jsonBody, (New-Object System.Text.UTF8Encoding($false)))
-                Write-JournalJobSaved $jsonBody $jobParsed
-                Send-Json @{ success = $true }
+                $jq = Get-JobQuery $request
+                $jb = Read-JobRequestBody $request.InputStream ([int](Get-JobLimits).max_bytes)
+                if (-not $jb.ok) { Send-Refusal $jb.why $jb.code; continue }
+                $jt = Read-JobText $jb.bytes
+                if (-not $jt.ok) { Send-Refusal $jt.why $jt.code; continue }
+                $jsonBody = $jt.text
+                $jobParsed = $jt.obj
+                # force=1 is the page's «replace with this page»: it overwrites another writer's version ON PURPOSE, so the version it displaces is first kept
+                # under jobs/.kept (Save-JobWorking, $keepDisplaced), and the write is refused when that copy cannot be made.
+                $jforce = [bool]([string]$jq["force"] -ceq "1")
+                $jsv = Save-JobWorking $jb.bytes ([string]$jq["base"]) $jforce $jforce
+                if (-not $jsv.ok) { Send-Refusal $jsv.why $jsv.code @{ current_rev = [string]$jsv.current_rev }; continue }
+                if ([string]$jsv.kept -ne "") { Write-Journal "config.changed" "The working job was replaced by the page's version; the version it displaced is kept" @{ what = "job_replace_forced"; section = "jobs"; file = "job.json"; kept = [string]$jsv.kept; sha256 = [string]$jsv.rev } }
+                # An autosave is recorded at most once every 30 s (the config watcher of the journal service keeps every version of the file).
+                $jhow = $(if ([string]$jq["kind"] -ceq "auto") { "autosave" } else { "manual" })
+                $jheld = [long]0
+                if ($jhow -ne "autosave" -or (Test-JournalRate "job.autosave" 30 ([ref]$jheld))) { Write-JournalJobSaved $jsonBody $jobParsed "job.json" $jhow }
+                Send-Json @{ success = $true; kind = "job_save"; rev = [string]$jsv.rev; bytes = [long]$jsv.bytes; modified = [string]$jsv.modified; kept = [string]$jsv.kept }
+                continue
+            }
+            if ($urlPath -eq "/api/jobs/list") {
+                Send-Json (Get-JobListView)
+                continue
+            }
+            if ($urlPath -eq "/api/jobs/load" -and $method -eq "POST") {
+                $jq = Get-JobQuery $request
+                $jo = Open-JobNamed ([string]$jq["name"])
+                if (-not $jo.ok) { Send-Refusal $jo.why $jo.code @{ name = [string]$jq["name"] }; continue }
+                Write-Journal "config.changed" ("Job " + $jo.name + " opened as the working job") @{ what = "job_open"; section = "jobs"; file = ("jobs/" + $jo.name + ".json"); sha256 = [string]$jo.rev; kept = [string]$jo.kept }
+                Send-JsonText ('{"success":true,"kind":"job_load","name":' + (ConvertTo-Json -InputObject ([string]$jo.name) -Compress) + ',"rev":"' + [string]$jo.rev + '","bytes":' + [long]$jo.bytes + ',"kept":' + (ConvertTo-Json -InputObject ([string]$jo.kept) -Compress) + ',"job":' + ([string]$jo.text).Trim() + '}')
+                continue
+            }
+            if ($urlPath -eq "/api/jobs/save" -and $method -eq "POST") {
+                $jq = Get-JobQuery $request
+                $jb = Read-JobRequestBody $request.InputStream ([int](Get-JobLimits).max_bytes)
+                if (-not $jb.ok) { Send-Refusal $jb.why $jb.code; continue }
+                $jt = Read-JobText $jb.bytes
+                if (-not $jt.ok) { Send-Refusal $jt.why $jt.code; continue }
+                $jn = Save-JobNamed ([string]$jq["name"]) $jb.bytes ([bool]([string]$jq["overwrite"] -ceq "1"))
+                if (-not $jn.ok) { Send-Refusal $jn.why $jn.code @{ name = [string]$jn.name }; continue }
+                Write-JournalJobSaved $jt.text $jt.obj ("jobs/" + $jn.name + ".json") "named"
+                Send-Json @{ success = $true; kind = "job_save_named"; name = [string]$jn.name; rev = [string]$jn.rev; bytes = [long]$jn.bytes; modified = [string]$jn.modified; working_ok = [bool]$jn.working_ok; working_why = [string]$jn.working_why }
+                continue
+            }
+            if ($urlPath -eq "/api/jobs/rename" -and $method -eq "POST") {
+                $jq = Get-JobQuery $request
+                $jr = Rename-JobNamed ([string]$jq["from"]) ([string]$jq["to"])
+                if (-not $jr.ok) { Send-Refusal $jr.why $jr.code @{ name = [string]$jq["to"]; from = [string]$jq["from"] }; continue }
+                Write-Journal "config.changed" ("Job " + $jr.from + " renamed to " + $jr.name) @{ what = "job_rename"; section = "jobs"; file = ("jobs/" + $jr.name + ".json"); from = [string]$jr.from }
+                Send-Json @{ success = $true; kind = "job_rename"; name = [string]$jr.name; from = [string]$jr.from }
+                continue
+            }
+            if ($urlPath -eq "/api/jobs/delete" -and $method -eq "POST") {
+                $jq = Get-JobQuery $request
+                $jx = Remove-JobNamed ([string]$jq["name"])
+                if (-not $jx.ok) { Send-Refusal $jx.why $jx.code @{ name = [string]$jq["name"] }; continue }
+                Write-Journal "config.changed" ("Job " + $jx.name + " deleted (kept under jobs/.kept)") @{ what = "job_delete"; section = "jobs"; file = ("jobs/" + $jx.name + ".json"); kept = [string]$jx.kept; kept_bak = [string]$jx.kept_bak }
+                Send-Json @{ success = $true; kind = "job_delete"; name = [string]$jx.name; kept = [string]$jx.kept; kept_bak = [string]$jx.kept_bak }
                 continue
             }
             # API: production counters and history. The page sends one record when a run finishes;
@@ -10952,9 +11536,14 @@ while ($listener.IsListening) {
                 continue
             }
 
+            # The working slot as it is on disk (P2: checked, and with its revision in X-Job-Rev, which the page sends back as `base`). No file is `{}`,
+            # as it always was; a file that cannot be used is refused (job_unreadable) and its bytes are kept beside it (Read-JobWorking).
             if ($urlPath -eq "/api/job/load") {
+                $jl = Read-JobWorking
+                if (-not $jl.ok) { Send-Refusal $jl.why $jl.code; continue }
                 $response.ContentType = "application/json; charset=utf-8"
-                $bytes = if (Test-Path $jobFile) { [System.IO.File]::ReadAllBytes($jobFile) } else { [System.Text.Encoding]::UTF8.GetBytes("{}") }
+                if ([string]$jl.rev -ne "") { $response.AddHeader("X-Job-Rev", [string]$jl.rev) }
+                $bytes = $jl.bytes
                 $response.ContentLength64 = $bytes.Length
                 $response.OutputStream.Write($bytes, 0, $bytes.Length)
                 $response.Close()

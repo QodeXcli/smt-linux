@@ -39,3 +39,11 @@ __pycache__/
 /frame-checks.json
 /frame-checks.json.bak
 /.frame-checks.json.*.tmp
+# P2 (2026-11-11): the placement job (docs/CYCLE-DATA.md, «The placement job»): the working copy job.json with its .bak and the dotted temporary
+# copies, and the named jobs, their .bak copies, what a delete or an open kept (jobs/.kept) and the last-opened pointer. The component list and the
+# taught board origin: machine data, not source.
+/job.json
+/job.json.bak
+/.job.json.*.tmp
+/job.json.unreadable-*
+/jobs/

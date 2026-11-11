@@ -1150,15 +1150,40 @@ happens only with hamed present and a hand on the E-stop.**
   quiet); a board never heard this session is not flagged. Step 18's preflight and watch use exactly that.
 - Polling inside the JSON parse, the file reads and the ZMC calls. A STOP waits for each of those (a ZMC that hangs holds the
   gate for up to two seconds).
-- A datum id on the board origin: only the fiducials carry one, so a board origin taught under another datum is not
-  flagged. (P1, 2026-11-11: a board touch point stores a datum id and no source, and is judged by the shared frame comparison on
-  its id alone; the frame of a board origin that is typed in is still not recorded.)
+- ~~A datum id on the board origin~~ **Closed for origins taught from 2026-11-11 (P2), not for the run's check.** The board origin now
+  stores the frame it was taught in (`board_origin.frame`: `datum_id`, `datum_source`, `taught_at`, from the status the page held at the
+  press) and the page compares it with the frame in force by the same one comparison as every other taught point
+  (`datumFrameVerdict`, the DFR block): a different frame is a red chip on the origin card, a line on the run card, a line in the start
+  question and a line in the banner after a load. **Never a refusal and never a re-base:** nothing is shifted, cleared or re-taught by it.
+  What stays open, in this order:
+  1. **The run plan does not carry it.** The plan's schema is strict (`rplJobText` is deliberately untouched), so `/api/run/check` and
+     the executor do not see the origin's frame, and a run started with the origin in another frame is warned about by the page only.
+     A second page, or a script, that starts a run sees no warning.
+  2. **An origin taught before P2 has no frame** and says «مرجع نامعلوم»; the page does not invent one for it. Teaching it again stores one.
+  3. **The frame is a belief, and the origin is TAUGHT.** The origin is the top camera centred by eye on the CAD zero, with the datum the
+     status named at that moment. «The same frame» means the same Home corner to within a repeatability that is **NOT MEASURED**
+     (`docs/CYCLE-DATA.md`, the reference check); it does not say the origin is still where the board is.
+  4. A job file edited by hand, or written by another tool, may carry a `frame` that was never true. The page reads it as written.
 - Anything measured on the machine. Nothing here was run on the machine, in Windows PowerShell 5.1, or in a real browser,
   and the Persian wording has not been read by a native reader. The HTTP test runs on pwsh 7 on Linux with a model of the three
   controllers; the page test runs in a stand-in DOM. How long a poll or a STOP takes on the real machine, and whether a real
   `HttpListener` on Windows PowerShell 5.1 orders its queue as the loop assumes, is not measured.
 - A pause that waits for a boundary is not a quick one: a long placement (a slow R turn, a long gantry move) is finished first.
   «مکث» is not a stop; STOP is.
+
+## The placement job: autosave, named jobs, the origin's frame (P2, 2026-11-11)
+
+The job the run plan is built from (the parts, their feeder and nozzle, the taught board origin, the flips, the panel, the fiducials) used to live only in the page. It now reaches the disk by itself and
+comes back at start-up. **None of it moves anything or sends a datagram**; routes, files, limits, refusal codes and the decisions for hamed are in `docs/CYCLE-DATA.md` («The placement job»). What a run needs to know:
+
+- **The plan is unchanged.** `buildRunPlan` and `rplJobText` are untouched: the plan carries no origin frame, no job name and no slot, so `/api/run/check` and the executor behave exactly as before P2.
+- **Autosave is off while a run runs** (every write route of the job is refused with `run_busy`, like every route that writes a file); the page shows that and saves what changed after the run, **waiting for the run to end rather than retrying on a timer** (the server journals every refused write). Nothing is lost while it waits: the page holds it, and closing the page with a change not on the disk makes the browser ask first.
+- **The origin's frame is a warning, never a gate.** If the origin was taught in another frame than the one in force, the page says so on the origin card, the run card and in the start question; the run is not refused and nothing is shifted. A
+  script or a second page that starts a run sees no warning (the plan has no field for it). The page also **asks at the nine places where it uses the origin** (it moves the gantry to a point worked out from it, or stores a number worked out from it): a question the operator can always answer «go on», asked once per kind of use, never a refusal. ⚠ That is a belief-check on a taught origin, not a safety function.
+- **«Same frame» is never said alone:** every visible line that says it also says how closely Home repeats (**NOT MEASURED** until P1's reference check has measured it).
+- **«Replace with this page» keeps what it replaces:** the disk's version is copied to `jobs/.kept/` first, and nothing is written if that copy cannot be made.
+- **A job taught before P2 says «مرجع نامعلوم»:** its origin has no frame and cannot be compared.
+- **Loading never clears a taught origin silently:** a load that would replace or clear it asks first and names it.
 
 ## The frame and the reference check (P1, 2026-11-11)
 

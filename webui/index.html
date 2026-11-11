@@ -889,6 +889,37 @@
       #rplCard .rpl-facts { grid-template-columns: 1fr; }
     }
   </style>
+  <style id="jobStyles">
+    /* =================================================================================
+       The placement job bar (P2, 2026-11-11): the job's name, what autosave is doing, the named-jobs picker, the line
+       under the bar and the origin's frame chip. Its own block, on the page's tokens; every rule is scoped to
+       #jobBar / #jobBanner / #jobPicker or to .job-chip / .job-warn / .job-bad / .job-ok, so no other card's look changes. The banner and the picker are
+       hidden by an inline display:none that the script clears; their rules here give them the display they get then.
+       ================================================================================= */
+    .job-chip { display: inline-block; font-size: 12px; line-height: 1.7; padding: 1px 9px; border-radius: 999px; border: 1px solid var(--hair); color: var(--dim); background: var(--bg); }
+    .job-chip:empty { display: none; }
+    .job-chip.job-ok { color: var(--ok); border-color: var(--ok); }
+    .job-chip.job-warn { color: var(--warn); border-color: var(--warn); }
+    .job-chip.job-bad { color: var(--bad); border-color: var(--bad); font-weight: 700; }
+    .job-chip.job-dim { color: var(--dim); }
+    #jobBar .job-bar-name { font-weight: 700; font-size: 13px; }
+    #jobBanner { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-sm); border: 1px solid var(--hair); background: var(--bg); font-size: 13px; line-height: 1.8; white-space: pre-line; }
+    #jobBanner.job-ok { border-color: var(--ok); }
+    #jobBanner.job-warn { border-color: var(--warn); color: var(--warn); }
+    #jobBanner.job-bad { border-color: var(--bad); color: var(--bad); font-weight: 700; }
+    #jobBanner .job-banner-text { flex: 1; min-width: 220px; }
+    #jobBanner .job-banner-acts { display: flex; gap: 6px; flex-wrap: wrap; }
+    #jobPicker { display: flex; flex-direction: column; gap: var(--sp-2); }
+    #jobPicker .job-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 6px 10px; border: 1px solid var(--hair); border-radius: var(--radius-sm); background: var(--bg); }
+    #jobPicker .job-row.job-cur { border-color: var(--ok); }
+    #jobPicker .job-nm { font-weight: 700; font-size: 13px; }
+    #jobPicker .job-meta { color: var(--dim); font-size: 12px; }
+    #jobPicker .job-acts { display: flex; gap: 6px; flex-wrap: wrap; }
+    #jobPicker .job-save { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .job-warn { color: var(--warn); }
+    .job-bad { color: var(--bad); }
+    .job-ok { color: var(--ok); }
+  </style>
   <style id="prdStyles">
     /* =================================================================================
        Production run card (production-cycle plan step 19). Its own block, on the page's tokens;
@@ -1052,14 +1083,34 @@
         </label>
         <input type="file" id="csvFileInput" accept=".csv" style="display:none" onchange="handleFileUpload(event)">
         <button class="btn" onclick="toggleManualForm()" style="padding:8px 14px;font-weight:700">➕ افزودن دستی قطعه</button>
-        <button class="btn" onclick="saveJob()" style="padding:8px 14px">💾 ذخیره‌ی کار</button>
+        <button class="btn" onclick="saveJob()" style="padding:8px 14px" title="کار جاری را همین الان روی دیسک می‌نویسد (ذخیرهٔ خودکار هم بعد از هر تغییر این کار را می‌کند)">💾 ذخیره‌ی کار</button>
         <button class="btn" onclick="loadJob()" style="padding:8px 14px">📥 بارگذاری کار ذخیره‌شده</button>
+        <button class="btn" onclick="jobPickerToggle()" style="padding:8px 14px" title="کارهای نام‌دار: باز کردن، ذخیره با نام، تغییر نام، حذف">🗂 کارهای ذخیره‌شده…</button>
         <span id="csvFileName" style="color:var(--dim);font-size:12.5px">هیچ فایلی انتخاب نشده است</span>
       </div>
       <div style="display:flex;gap:8px">
         <button class="btn btn-primary" onclick="toggleSideFilter('all')" id="btnSideAll">همه لایه‌ها</button>
         <button class="btn" onclick="toggleSideFilter('top')" id="btnSideTop" style="border-color:#f0883e;color:#f0883e">لایه رو (Top)</button>
         <button class="btn" onclick="toggleSideFilter('bottom')" id="btnSideBot" style="border-color:#3fb950;color:#3fb950">لایه پشت (Bottom)</button>
+      </div>
+    </div>
+
+    <!-- The job on the server: its name, what autosave is doing, the line about what was loaded, the named jobs (P2, 2026-11-11). Nothing here sends a command to a machine. -->
+    <div class="card" id="jobBar" style="padding:10px 16px;gap:8px">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <b style="font-size:13px">کار:</b>
+        <bdi class="job-bar-name" id="jobBarName">کار بی‌نام</bdi>
+        <span class="job-chip job-dim" id="jobSaveState" role="status" aria-live="polite">در حال خواندن کار ذخیره‌شده…</span>
+      </div>
+      <div id="jobBanner" style="display:none" role="status" aria-live="polite"></div>
+      <div id="jobPicker" style="display:none">
+        <div class="card-hd"><h2>کارهای ذخیره‌شده</h2><span class="note">فهرست از سرور خوانده می‌شود؛ باز کردن یا ذخیره هیچ فرمانی به دستگاه نمی‌فرستد.</span></div>
+        <div id="jobPickList"></div>
+        <div class="job-save">
+          <input id="jobNameInput" class="fi" style="width:220px" maxlength="60" placeholder="نام کار (مثلاً برد-۱)" dir="auto" autocomplete="off">
+          <button class="btn btn-primary" onclick="jobSaveAs()">ذخیره با این نام</button>
+        </div>
+        <div class="note" id="jobPickMsg" role="status" aria-live="polite"></div>
       </div>
     </div>
 
@@ -1092,11 +1143,13 @@
     <div class="card" style="flex-direction:row;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 16px">
       <b style="font-size:13px">مبدأ برد روی دستگاه:</b>
       <span class="mono" id="originText">ثبت نشده</span>
+      <span class="job-chip" id="originFrame" title=""></span>
       <button class="btn" onclick="teachBoardOrigin()" style="padding:6px 12px">📍 ثبت مبدأ = موقعیت فعلی دوربین بالا</button>
       <button class="btn" onclick="gotoBoardOrigin()" style="padding:6px 12px">رفتن به مبدأ</button>
       <label style="display:flex;gap:4px;align-items:center;font-size:12.5px"><input type="checkbox" id="flipX" onchange="onFlipChange()"> X برد برعکس X دستگاه</label>
       <label style="display:flex;gap:4px;align-items:center;font-size:12.5px"><input type="checkbox" id="flipY" onchange="onFlipChange()" checked> Y برد برعکس Y دستگاه</label>
       <label style="display:flex;gap:4px;align-items:center;font-size:12.5px;margin-right:auto"><input type="checkbox" id="groupAssign" checked> تغییر فیدر/نازل روی همه‌ی قطعات هم‌مقدار و هم‌پکیج اعمال شود</label>
+      <span class="note" id="originFrameNote" style="width:100%" role="status" aria-live="polite"></span>
       <span class="note" style="width:100%">⚠ فرض شده دوربین بالا نقطه‌ی مرجع گانتری است. بدون مارک برد (کارت پایین)، چرخش و جابه‌جایی برد روی ریل دیده نمی‌شود؛ با دو مارک، دوربین بالا قبل از کار آن را اندازه می‌گیرد و از همه‌ی موقعیت‌ها کم می‌کند.</span>
     </div>
 
@@ -2488,6 +2541,7 @@
       </div>
       <div class="note">بررسی قطعه (بینایی): خاموش. هنوز ساخته نشده و در گام ۲۲ می‌آید؛ تا آن موقع قطعه‌ای که برداشته نشده هم گذاشته‌شده ثبت می‌شود، با برچسب «بررسی‌نشده».</div>
       <div class="note" id="rplJobLine">—</div>
+      <div class="note" id="jobRunFrameLine"></div>
       <div class="toolbar">
         <button class="btn btn-primary" id="rplCheckBtn" onclick="rplCheck()">🔍 بررسی برنامهٔ اجرا (چیزی حرکت نمی‌کند)</button>
       </div>
@@ -3452,6 +3506,22 @@ const REFUSAL_CODE_FA = {
   frame_checks_file: 'فایل بررسی‌های مرجع (frame-checks.json) خوانده نمی‌شود یا درست نیست، و این سرور آن را جایگزین نمی‌کند؛ چیزی ثبت نشد. فایل را ببینید یا کنار بگذارید. هیچ نقطه‌ای جابه‌جا نشد.',
   frame_checks_write: 'فایل بررسی‌های مرجع نوشته نشد؛ فایل قبلی سر جایش است و چیزی ثبت نشد. هیچ نقطه‌ای جابه‌جا نشد.',
   nozzle_measured_to_seed: 'کالیبراسیون ذخیره نشد: این ذخیره آفست یک نازل را که اندازه‌گرفته‌شده یا دستی ثبت شده بود دوباره به عدد کارخانه برمی‌گرداند (نسخهٔ این صفحه از فایل قدیمی‌تر است). تب کالیبراسیون را دوباره بارگذاری کنید. چیزی نوشته نشد.',
+  // P2 (2026-11-11, "the board's saved place stays saved"): the job routes (the working copy job.json, the named jobs under jobs/). They write and read DATA files; none of them
+  // sends a datagram or moves anything. Each says what was refused, what was left as it was, and what clears it.
+  job_name_invalid: 'نام کار قبول نشد و چیزی نوشته یا خوانده نشد. نام باید با حرف یا رقم شروع شود، حداکثر ۶۰ نویسه باشد و فقط حرف، رقم، فاصله، نیم‌فاصله و - _ . ( ) داشته باشد؛ دو نقطهٔ پشت‌سرهم، نقطه یا فاصله در پایان، و نام‌هایی مثل CON و NUL مجاز نیستند. نام دیگری بنویسید.',
+  job_exists: 'کاری با این نام هست و چیزی نوشته نشد. اگر می‌خواهید جایگزین شود، دوباره ذخیره کنید و پرسش جایگزینی را تأیید کنید؛ نسخهٔ قبلی‌اش به‌صورت .bak می‌ماند. یا نام دیگری بدهید.',
+  job_not_found: 'کاری با این نام روی دیسک نیست (شاید حذف یا تغییر نام شده، یا از پنجرهٔ دیگری). فهرست کارها را دوباره بخوانید.',
+  job_too_many: 'تعداد کارهای ذخیره‌شده به حد رسیده است و کار تازه‌ای ساخته نشد. چند کار قدیمی را حذف کنید (فایلشان در jobs/.kept می‌ماند) و دوباره ذخیره کنید.',
+  job_too_large: 'کار از اندازهٔ مجاز (۸ مگابایت) بزرگ‌تر است و چیزی نوشته یا خوانده نشد. اگر درخواست ذخیره بود، لیست قطعه‌ها را کوچک‌تر کنید یا کار را به چند فایل تقسیم کنید. اگر فایل روی دیسک بزرگ است، خود فایل دست‌نخورده می‌ماند و هیچ کپی ساخته نمی‌شود؛ آن را دستی جابه‌جا کنید.',
+  job_not_utf8: 'محتوای کار متن UTF-8 درست نیست، پس چیزی نوشته یا خوانده نشد. اگر فایل روی دیسک را دستی عوض کرده‌اید، نسخهٔ .bak کنارش را برگردانید.',
+  job_not_json: 'محتوای کار JSON درست نیست (خالی، ناقص یا خراب)، پس چیزی نوشته یا بارگذاری نشد و فایل روی دیسک همان‌طور که بود ماند. اگر فایل خراب است، نسخهٔ .bak کنارش را بررسی کنید.',
+  job_not_object: 'محتوای کار یک شیء JSON نیست (مثلاً فقط یک عدد یا فهرست است)، پس چیزی نوشته یا بارگذاری نشد. فایل روی دیسک همان‌طور که بود ماند.',
+  job_unreadable: 'خواندن کار ناموفق بود: فایل قفل است یا خوانده نمی‌شود (یا بدنهٔ درخواست نرسید). چیزی نوشته یا عوض نشد و برای این خطا هیچ کپی ساخته نشد؛ خود فایل، اگر هست، دست‌نخورده روی دیسک است. اگر فایل کار جاری (job.json) بود، ذخیرهٔ خودکار تا تصمیم شما چیزی روی دیسک نمی‌نویسد. برنامه‌ای که فایل را باز نگه داشته ببندید و دوباره امتحان کنید، یا از «کارهای ذخیره‌شده» یکی را باز کنید.',
+  job_working_unusable: 'محتوای فایل کار جاری (job.json) روی دیسک قابل استفاده نیست (متن UTF-8 یا JSON درست نیست، یا شیء JSON نیست)، پس چیزی بارگذاری نشد و خود فایل دست نخورد. یک کپی از بایت‌هایش به نام job.json.unreadable-… کنار job.json، در پوشهٔ خودِ سرور (نه در jobs/.kept)، گذاشته می‌شود؛ نام کپی در پرانتز انتهای پیام آمده، و اگر نامی نیامده کپی ساخته نشد و خود فایل تنها شاهد است. ذخیرهٔ خودکار تا تصمیم شما چیزی روی دیسک نمی‌نویسد. کپی یا نسخهٔ .bak را بررسی کنید، یا از «کارهای ذخیره‌شده» یکی را باز کنید.',
+  job_base_invalid: 'درخواست ذخیره نسخهٔ مبنا (base) نادرست داشت و چیزی نوشته نشد. صفحه را تازه کنید و دوباره ذخیره کنید.',
+  job_changed_elsewhere: 'کار روی دیسک دیگر همان نسخه‌ای نیست که این صفحه خوانده یا نوشته بود (پنجرهٔ دیگری یا کسی آن را عوض کرده)، پس ذخیره انجام نشد و آنچه روی دیسک است دست نخورد. ذخیرهٔ خودکار خاموش شد. «بارگذاری نسخهٔ دیسک» کار آنجا را می‌آورد، یا «جایگزینی با نسخهٔ این صفحه» کار این صفحه را می‌نویسد و نسخهٔ دیسک پیش از آن در jobs/.kept نگه داشته می‌شود (و اگر نگه‌داشتنش نشود، چیزی نوشته نمی‌شود).',
+  job_write_failed: 'روی دیسک نوشته یا تغییر داده نشد (دیسک پر یا فایل قفل است، یا پوشه نوشتنی نیست). فایل قبلی همان‌طور که بود ماند. اگر ذخیرهٔ کار بود: کار این صفحه هنوز روی صفحه است؛ صفحه را نبندید، مشکل دیسک را برطرف کنید و دوباره ذخیره کنید (ذخیرهٔ خودکار هم خودش دوباره تلاش می‌کند). اگر تغییر نام یا حذف بود: مشکل را برطرف کنید و فقط همان را دوباره امتحان کنید.',
+  job_keep_failed: 'نسخهٔ نگه‌داری (jobs/.kept) ساخته نشد، پس برای اینکه چیزی گم نشود کار انجام نشد: نه باز شد، نه حذف شد، نه تغییر نام داد، نه جایگزین شد. جای خالی دیسک و نوشتنی بودن پوشهٔ jobs را بررسی کنید؛ اگر فایل job.json قفل است یا از ۸ مگابایت بزرگ‌تر است، آن را دستی جابه‌جا کنید؛ بعد دوباره امتحان کنید.',
 };
 
 // The nozzle list a server refusal names, as Persian (plan step 13): "3 (raise not sent, last height 33 mm)" and "3 (moving, 0 mm)"
@@ -8796,6 +8866,7 @@ function frmRender(live) {
   const key = [st.text, sel, FRM.busy, JSON.stringify(FRM.view && FRM.view.checks), JSON.stringify(FRM.view && FRM.view.summary)].join('|');
   if (key === FRM.key) return;
   FRM.key = key;
+  try { jobOnFrameChecks(); } catch (e) { /* the origin's frame chip follows the reference check's answer (P2); a failure there never stops this card */ }
   const line = document.getElementById('frmStatus');
   if (line) { line.textContent = st.text; line.className = 'note frm-line' + (st.label.stable ? '' : ' frm-warn'); }
   const btn = document.getElementById('frmCheckBtn');
@@ -10229,6 +10300,7 @@ async function tipGoComponentRun() {
   if (!boardOrigin) { out('مبدأ برد ثبت نشده است، پس جای قطعه روی دستگاه معلوم نیست. اول «📍 ثبت مبدأ برد» را بزنید. چیزی فرستاده نشد.', 'warn'); return false; }
   const n = Number(c.nozzle);
   if (!Number.isInteger(n) || n < 1) { out('به این قطعه نازلی داده نشده است؛ نازلش را در جدول انتخاب کنید. چیزی فرستاده نشد.', 'warn'); return false; }
+  if (!jobUseGate('move', 'بردن نوک نازل روی ' + copyTag(selectedCopy) + c.ref)) { out('بردن نوک نازل فرستاده نشد: مبدأ برد در قاب دیگری ثبت شده و ادامه تأیید نشد.', 'warn'); return false; }
   const m = boardToMachine(c, selectedCopy);
   if (!isFinite(m.x) || !isFinite(m.y)) { out('مختصات قطعه روی دستگاه حساب نشد. چیزی فرستاده نشد.', 'bad'); return false; }
   const q = new URLSearchParams({ nozzle: String(n), x: String(m.x), y: String(m.y) });
@@ -13178,6 +13250,8 @@ function prdConfirmText(plan, d) {
     `${faNum(plan.placements.length)} قطعه در ${faNum(plan.batches.length)} دسته` + (plan.skipped.length ? `؛ ${faNum(plan.skipped.length)} قطعهٔ لایهٔ پایین کنار گذاشته می‌شود` : '') + '.'];
   if (plan.mode === 'pick_to_reject') lines.push('', PRD_PICK_CONFIRM_FA);
   if (plan.mode === 'production') lines.push('', PRD_PROD_CONFIRM_FA);
+  // P2: the board origin was taught in another gantry frame than the one in force. The run plan has no field for it (its schema is strict), so it is said here. Never a refusal.
+  try { const fs = jobFrameStateNow(); if (fs.state === 'other') lines.push('', fs.text); } catch (e) {}
   if (warns.length) {
     lines.push('', 'هشدارها (جلوی اجرا را نمی‌گیرند):');
     for (const w of warns) {
@@ -13506,6 +13580,7 @@ function updateUI(s) {
   }
   if (!s.armed) window.__expectDisarm = false;
   machineState = s;
+  try { jobOnStatus(s); } catch (e) {}   // the datum in force may have changed (a Reset): the origin's frame chip follows it
   try { renderJobSteps(); } catch (e) {}
   // The run block of the answer (production-cycle plan step 19): the production card draws it, and the poll rate follows it.
   try { prdOnStatus(s.run); } catch (e) {}
@@ -13691,7 +13766,7 @@ function drawRadar() {
 // A component's x / y are board coordinates (mm from the board origin, as in the CAD file).
 // Machine position = board origin + (flip ? -1 : 1) * board coordinate. The top camera is
 // assumed to be the gantry reference point, and the board is assumed square on the table.
-let boardOrigin = null;          // { x, y } in machine mm, taught with the top camera
+let boardOrigin = null;          // { x, y, frame } in machine mm, taught with the top camera; frame = { datum_id, datum_source, taught_at } or null (P2: the gantry frame it was taught in; a belief, see the JOB block)
 let selectedIdx = -1;
 let selectedCopy = 0;            // which board of the panel the selection and the camera are on
 let pcbView = null;              // last drawPCB transform, for click hit-testing
@@ -13771,6 +13846,7 @@ function refreshPlacement() {
   document.getElementById('originText').textContent = boardOrigin
     ? `X=${boardOrigin.x.toFixed(2)}  Y=${boardOrigin.y.toFixed(2)} mm` : 'ثبت نشده';
   rplRenderJobLine();
+  jobRenderFrame();
 }
 
 function drawPCB() {
@@ -14032,6 +14108,7 @@ async function addManualComponent(fromCamera) {
   let verified = false;
   if (fromCamera) {
     if (!boardOrigin) { alert('اول مبدأ برد را ثبت کنید.'); return; }
+    if (!jobUseGate('write', 'افزودن قطعه با موقعیت دوربین')) return;
     const b = machineToBoard(+machineState.x, +machineState.y, selectedCopy);
     x = Math.round(b.x * 100) / 100;
     y = Math.round(b.y * 100) / 100;
@@ -14070,7 +14147,9 @@ function teachBoardOrigin() {
   if (!machineState.datum_set) { alert(switchHomeOn() ? 'اول در زبانه‌ی حرکت یک بار «⟲ ریست» را بزنید تا گانتری Home شود.' : 'اول در زبانه‌ی حرکت مرجع بگیرید: سنسورها هنوز تأیید نشده‌اند، پس فعلاً «📍 مرجع دستی گوشه».'); return; }
   if (!confirm(`مرکز دوربین بالا الان دقیقاً روی مبدأ برد (نقطه‌ی 0,0 فایل CAD) است؟\nموقعیت فعلی: X=${machineState.x} Y=${machineState.y}`)) return;
   const hadOrigin = !!boardOrigin;
-  boardOrigin = { x: +machineState.x, y: +machineState.y };
+  // The origin is TAUGHT by eye, and it is taught in the gantry frame in force NOW: that frame is stored beside it (P2), so that a later page can ask whether it is
+  // still the one in force. A belief about where the counter's zero was, not a measurement; the confirm above is unchanged.
+  boardOrigin = { x: +machineState.x, y: +machineState.y, frame: jobTeachFrame() };
   // Every verified position was verified against the old origin.
   if (hadOrigin) components.forEach(c => c.verified = false);
   clearFidResult('مبدأ برد عوض شد', true);
@@ -14087,12 +14166,14 @@ function onFlipChange() {
 
 async function gotoBoardOrigin() {
   if (!boardOrigin) { alert('مبدأ برد ثبت نشده است.'); return; }
+  if (!jobUseGate('move', 'رفتن به مبدأ برد')) return;
   await api(`/api/moveto?x=${boardOrigin.x}&y=${boardOrigin.y}`);
 }
 
 // Move the top camera over a component. Out-of-range targets are refused, never clamped.
 async function moveCameraToComponent(c, k = 0, everyMs) {
   if (!boardOrigin) { alert('اول مبدأ برد را ثبت کنید.'); return null; }
+  if (!jobUseGate('move', 'بردن دوربین روی ' + copyTag(k) + c.ref)) return null;
   return await moveCameraTo(boardToMachine(c, k), copyTag(k) + c.ref, everyMs);
 }
 // The page's own soft-limit check, then the move, then the wait. Refused, never clamped.
@@ -14223,6 +14304,7 @@ function confirmSelectedPosition() {
   const c = components[selectedIdx];
   if (!c) { alert('اول یک قطعه انتخاب کنید.'); return; }
   if (!boardOrigin) { alert('اول مبدأ برد را ثبت کنید.'); return; }
+  if (!jobUseGate('write', 'تأیید موقعیت ' + c.ref)) return;
   const b = machineToBoard(+machineState.x, +machineState.y, selectedCopy);
   const nx = Math.round(b.x * 100) / 100, ny = Math.round(b.y * 100) / 100;
   const dx = nx - c.x, dy = ny - c.y;
@@ -14263,6 +14345,7 @@ function togglePanelCopy(k) {
 // next board along that axis.
 function teachPitch(axis) {
   if (!boardOrigin) { alert('اول مبدأ برد ۱ را ثبت کنید؛ گام، فاصله‌ی دوربین تا همین مبدأ است.'); return; }
+  if (!jobUseGate('write', 'ثبت گام پنل در جهت ' + axis.toUpperCase())) return;
   const b = machineToBoard(+machineState.x, +machineState.y, 0);
   const along = axis === 'x' ? b.x : b.y, across = axis === 'x' ? b.y : b.x, A = axis.toUpperCase();
   if (Math.abs(along) < 2) { alert(`دوربین تقریباً روی مبدأ برد ۱ است (${along.toFixed(2)} mm). اول آن را روی نقطه‌ی صفر بردی که در جهت ${A} کنار برد ۱ است ببرید.`); return; }
@@ -14353,6 +14436,7 @@ function editFid(m) {
 // sees when it sees one, else the image centre (the red cross).
 async function teachFidHere(m) {
   if (!boardOrigin) { alert('اول مبدأ برد ۱ را ثبت کنید؛ مارک نسبت به آن ثبت می‌شود.'); return; }
+  if (!jobUseGate('write', 'ثبت مارک M' + (m + 1))) return;
   let how = 'مرکز تصویر دوربین (دایره‌ای دیده نشد)';
   let off = { x: 0, y: 0 };
   if ((machineState.gantry_cfg || {}).cam_xx != null) {
@@ -14389,6 +14473,7 @@ async function findFidRun(m) {
   if (!f) { fidInfo(`مارک M${m + 1} تعریف نشده.`); return; }
   const why = fidReadBlocker();
   if (why) { fidInfo(why); return; }
+  if (!jobUseGate('move', 'رفتن دوربین روی مارک M' + (m + 1))) return;
   const stops = stopCount;
   if (!(machineState.lights || {}).upper) await api('/api/camera/light?cam=upper&state=1');
   if (stoppedSince(stops)) return;
@@ -14656,6 +14741,7 @@ async function readFiducialsRun(opts = {}) {
   const why = fidReadBlocker() || fidProblems()[0];
   if (why) { fidInfo(why); return false; }
   if (fidReading) return false;
+  if (!fromRunner && !jobUseGate('move', 'خواندن مارک‌ها')) return false;
   if (!fromRunner && !confirm(`دوربین بالا ${faNum(plan.length)} مارک را می‌خواند (${faNum(plan.length)} حرکت گانتری).\nهمه‌ی نازل‌ها بالا باشند و دست روی E-Stop. ادامه؟`)) return false;
   fidReading = true;
   try {
@@ -14778,11 +14864,220 @@ function renderFidCard() {
   ].map(([l, v, u, cls]) => `<div class="stat"><span class="fl">${l}</span><b class="${cls || ''}">${v} <small>${u}</small></b></div>`).join('');
 }
 
-// --- Save / load the job on the server (job.json next to webui-server.ps1) ---
-async function saveJob() {
-  const job = {
+// --- The placement job on the server: the working copy, autosave, named jobs (P2, 2026-11-11: «the board's saved place stays saved») ---
+// === JOB BEGIN ===
+// WHAT THIS IS. The job (the components, the board origin, the flips, the panel, the fiducials, the name) used to reach the server only when
+// the operator pressed «ذخیره‌ی کار», and was never read back at start-up: a closed browser took the taught origin with it. Now
+//   * WORKING COPY  job.json on the server (POST /api/job/save). The page saves into it BY ITSELF after every change (autosave): the job is compared with what
+//     the disk holds every 500 ms, and a change that has stayed still for 1.5 s is sent: one request in flight at a time, never a second one on top of it.
+//     A failure is SHOWN (the chip turns red, a toast, a line in the log) and retried with a longer wait each time; nothing about it is silent.
+//     Autosave writes the working copy ONLY: it can never overwrite a job somebody named.
+//   * NAMED JOBS   jobs/<name>.json: a picker (list, open, save as, rename, delete with a question). Only an explicit action writes one.
+//   * AT START-UP  after the first status answer the page reads the working copy and puts it back (nothing is sent to any machine address and nothing moves).
+//     Autosave is OFF until that read is over: an empty page must never overwrite a saved job.
+// WHAT IS KEPT. Every write on the server keeps the previous content (.bak), a delete and an open over unsaved work keep a copy under jobs/.kept; a save that
+// carries `base` (the revision this page last read or wrote) is refused when the disk is no longer that revision (another window saved): the page then stops
+// autosaving and asks. History comes with P3; until then .bak and .kept are all there is.
+// THE ORIGIN'S FRAME. When the board origin is taught the page records WHICH datum the gantry counter was in (board_origin.frame: datum_id, datum_source,
+// taught_at), so that a later page, or the same page after a Reset, can ask whether the origin is still in the frame in force. The comparison is the page's
+// ONE comparison (datumFrameVerdict, the DFR block): never a refusal, never a re-basing. A job saved before this carries no frame and says «مرجع نامعلوم».
+// ⚠ HONEST LABELS. The origin is TAUGHT: the top camera centred BY EYE on the CAD zero. The frame is a BELIEF about where the counter's zero was then; «the same
+// frame» means the same Home corner, not the same point to within any number: how closely Home repeats is NOT MEASURED. A different frame is shown, never
+// corrected: nothing is shifted, re-based or refused. The run plan carries no field for the origin's frame and its schema is strict, so the plan does not carry
+// it: the warning is this page's (the origin card, the run card's line, the start question).
+// ⚠ Not a safety function, and it adds none. It stores and shows what the page holds; it moves nothing and sends nothing to any controller. The standing residuals
+// are unchanged: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; no external device monitoring
+// (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host); racking (Y1 against Y2)
+// undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+const JOB_DEBOUNCE_MS = 1500;     // a change must stay still this long before it is sent
+const JOB_TICK_MS = 500;          // how often the page compares the job with what the disk holds
+const JOB_RETRY_MS = 5000;        // the first wait after a failed or refused save; doubled each time up to JOB_RETRY_MAX_MS
+const JOB_RETRY_MAX_MS = 60000;
+const JOB_ROUTES = { save: '/api/job/save', load: '/api/job/load', list: '/api/jobs/list', open: '/api/jobs/load', saveAs: '/api/jobs/save', rename: '/api/jobs/rename', del: '/api/jobs/delete' };
+const JOB_UNSAVED_MARK = '\u0000not-on-disk';   // a snapshot no real job can equal: the page holds something the disk does not
+const JOB = {
+  booted: false,       // the start-up read is over (autosave is off before that)
+  hold: '',            // why autosave is off: '' (it is on) | 'unread' | 'decide' | 'conflict'
+  slot: '',            // the named job this working copy came from ('' = none)
+  rev: '',             // the working file's revision as this page last read or wrote it: 64 hex, 'none' (the page saw no file) or '' (unknown: no check)
+  saved: '',           // the job's snapshot text as last read from, or written to, the disk
+  seen: '',            // the snapshot text at the last tick
+  changedAt: 0,        // the clock of the tick that last saw it change
+  inflight: false,     // an autosave request is out
+  pending: null,       // the promise of that request: an explicit action waits for it before it reads the revision it will send as base
+  op: false,           // an explicit action (open, save as, rename, delete, reload, replace) is running
+  failed: '', failCode: '', failCount: 0, failShown: '', underFail: null, retryAt: 0, retryMs: JOB_RETRY_MS,
+  busy: false,         // the last autosave was refused because a run is going: it waits for the run to end
+  savedAt: 0,          // the clock of the last autosave that went through
+  unsure: [],          // bodies sent whose answer never came: the disk may hold one of them (our own write is not «another window»)
+  list: null,          // the last list the server gave
+  shown: null,         // the list the picker was last DRAWN from: a row's button is an index into this one, never into a list read since
+  banner: null,        // the line under the job bar: { type, kind, text, actions }
+  pickerOpen: false, frameKey: '', stateKey: '', conflictRev: '',
+  useOk: { move: '', write: '' },   // the origin/frame state the operator has already said «go on» to, per kind of use (jobUseGate): asked once, not on every press
+};
+
+// === JOB PURE BEGIN ===
+// The pure part: no document, no network, no clock. scripts/test_job_page.mjs runs this text alone, with the page's faNum and esc and the DFR block beside it.
+const jobNumOk = v => typeof v === 'number' && isFinite(v);
+// A job's name as typed: Unicode NFC (a Persian name typed on two keyboards is one name) and no space at either end.
+function jobNormName(s) { return String(s === null || s === undefined ? '' : s).normalize('NFC').trim(); }
+// The frame a saved origin carries, cleaned: { datum_id, datum_source, taught_at }, or null when there is none (a job from before the origin had a frame).
+function jobNormFrame(f) {
+  if (!f || typeof f !== 'object') return null;
+  const id = typeof f.datum_id === 'string' ? f.datum_id : '';
+  if (id === '') return null;
+  return { datum_id: id, datum_source: typeof f.datum_source === 'string' ? f.datum_source : '', taught_at: typeof f.taught_at === 'string' ? f.taught_at : '' };
+}
+// The origin a saved job carries, cleaned: { x, y, frame } or null (none, or not two finite numbers).
+function jobNormOrigin(o) {
+  if (!o || typeof o !== 'object' || !jobNumOk(o.x) || !jobNumOk(o.y)) return null;
+  return { x: o.x, y: o.y, frame: jobNormFrame(o.frame) };
+}
+function jobSameOrigin(a, b) {
+  if (!a || !b) return !a && !b;
+  const fa = jobNormFrame(a.frame), fb = jobNormFrame(b.frame);
+  // Two frames are the same frame when the page's ONE comparison says so (the DFR block); no datum id is compared by hand here.
+  const sameFrame = (!fa && !fb) || (!!fa && !!fb && datumSameFrame(fa.datum_id, fa.datum_source, fb.datum_id, fb.datum_source));
+  return a.x === b.x && a.y === b.y && sameFrame;
+}
+// An origin as text, written as the origin card writes it («X=100.50  Y=50.25 mm», machine coordinates in Latin digits like every other coordinate of the page), or «ثبت نشده».
+function jobOriginFa(o) { return o ? `X=${Number(o.x).toFixed(2)}  Y=${Number(o.y).toFixed(2)} mm` : 'ثبت نشده'; }
+// What is said about how closely Home repeats, in the two lengths the states need: `short` (the words every visible line carries) and `full` (the sentence for the chip's title and the note). The default
+// is «not measured»; the page passes what the reference check's summary says (jobRepeatNow), so the words follow the measurement and are never a constant that can go stale.
+const JOB_REPEAT_DEFAULT = { short: 'تکرارپذیری Home اندازه‌گیری نشده است', full: 'تکرارپذیری Home اندازه‌گیری نشده است. «همان قاب» یعنی همان گوشهٔ Home، نه این‌که Home هر بار دقیقاً همان نقطه را بدهد.' };
+function jobRepeatClean(rep) {
+  return (rep && typeof rep === 'object' && typeof rep.short === 'string' && rep.short !== '' && typeof rep.full === 'string' && rep.full !== '') ? { short: rep.short, full: rep.full } : JOB_REPEAT_DEFAULT;
+}
+// Does the board origin the page holds sit in the frame in force? origin: boardOrigin or null. live: { id, source, set } or null (what the last status said: set false =
+// the gantry has no datum now). rep: { short, full } the words for how closely Home repeats (jobRepeatClean; the default says «not measured»). Returns { state, short, text, tone, caveat }
+// (caveat: the short words about Home's repeatability, '' unless the state is «same»: every visible line that says «same frame» carries them):
+//   no_origin  there is no origin to ask about
+//   unknown    the origin carries no frame (a job from before it did, or taught without one): «مرجع نامعلوم»
+//   no_live    the origin has a frame but no datum is in force now: nothing to compare with
+//   same       the frame in force is the one the origin was taught in (the shared verdict said same_id or same_unsigned; unsigned is said so)
+//   other      it is not: shown, never refused, never re-based
+// It uses the page's ONE comparison (datumFrameVerdict, the DFR block) and compares no datum id itself.
+function jobOriginFrameState(origin, live, rep) {
+  if (!origin) return { state: 'no_origin', short: 'بدون مبدأ', text: '', tone: '', caveat: '' };
+  const R = jobRepeatClean(rep);
+  const f = jobNormFrame(origin.frame);
+  if (!f) {
+    return { state: 'unknown', short: 'نامعلوم', tone: 'warn', caveat: '',
+      text: 'مرجع نامعلوم: این مبدأ بدون ثبتِ قاب گانتری ذخیره شده است (کار قدیمی، یا مبدأ وقتی ثبت شد که قاب معلوم نبود)، پس نمی‌شود دید با قاب فعلی یکی است یا نه. با «📍 ثبت مبدأ» دوباره ثبتش کنید تا قابش هم ثبت شود.' };
+  }
+  const l = (live && typeof live === 'object' && live.set === true && typeof live.id === 'string' && live.id !== '') ? live : null;
+  if (!l) {
+    return { state: 'no_live', short: 'Home نشده؛ قابل مقایسه نیست', tone: 'dim', caveat: '',
+      text: 'مرجع گانتری الان برقرار نیست (Home نشده یا بعد از STOP فراموش شد)، پس معلوم نیست مبدأ ثبت‌شده در قاب فعلی هست یا نه. بعد از «⟲ ریست» مقایسه می‌شود.' };
+  }
+  const v = datumFrameVerdict(f.datum_id, f.datum_source, l.id, l.source);
+  const why = datumFrameWhyFa(v, f.datum_source, l.source);
+  if (v.same) {
+    if (v.unsigned) return { state: 'same', short: 'همان قاب (بدون امضا)', tone: 'warn', caveat: R.short, text: 'مرجع: ' + why };
+    return { state: 'same', short: 'همان قاب', tone: 'ok', caveat: R.short,
+      text: 'مرجع: همان قابی که مبدأ در آن ثبت شد (' + datumSourceFa(f.datum_source) + '). ' + R.full };
+  }
+  return { state: 'other', short: 'قاب دیگر', tone: 'bad', caveat: '',
+    text: '⚠ مبدأ برد در قابی غیر از قاب فعلی گانتری ثبت شده است: ' + why + ' پس جای قطعه‌ها روی برد ممکن است از آنچه نقشه می‌گوید جابه‌جا باشد. مبدأ را دوباره ثبت کنید، یا با دوربین بالا ببینید نقطهٔ صفر برد هنوز زیر خط‌های قرمز است. هیچ نقطه‌ای جابه‌جا یا اصلاح نشد و اجرا هم رد نشد.' };
+}
+// The question asked where the page USES the board origin: when it moves the gantry to a point worked out from it (kind 'move') or stores a number worked out from it (kind 'write').
+// fs: the state above. '' when there is nothing to ask. A QUESTION, never a refusal and never a re-base: the operator may go on. 'other' (the origin was taught in another frame) is asked
+// for both kinds; 'unknown' (no frame stored: every job from before P2) only before a WRITE, because a write keeps the shift for good while a move only goes where the origin says.
+// what: the action in words, '' for none.
+function jobUseAsk(fs, kind, what) {
+  if (!fs || typeof fs !== 'object') return '';
+  const wr = kind === 'write';
+  const act = (wr ? 'عددی که الان ثبت می‌شود' : 'حرکتی که الان انجام می‌شود') + (what ? ' (' + what + ')' : '');
+  if (fs.state === 'other') {
+    return fs.text + '\n\n' + act + ' از همین مبدأ حساب می‌شود' + (wr ? '، پس اگر مبدأ جابه‌جا باشد همان جابه‌جایی در عدد ثبت‌شده می‌ماند.' : '، پس اگر مبدأ جابه‌جا باشد دوربین جای دیگری می‌رود.') + ' ادامه می‌دهید؟' + (wr ? '' : ' دست روی E-Stop باشد.');
+  }
+  if (fs.state === 'unknown' && wr) {
+    return 'مرجع مبدأ برد نامعلوم است: این مبدأ بدون ثبتِ قاب گانتری ذخیره شده (کار قدیمی)، پس نمی‌شود دید در قاب فعلی هست یا نه.\n\n' + act + ' از همین مبدأ حساب می‌شود و اگر مبدأ جابه‌جا باشد همان جابه‌جایی در عدد ثبت‌شده می‌ماند. ادامه می‌دهید؟ (با «📍 ثبت مبدأ» دوباره ثبتش کنید تا قابش هم ثبت شود.)';
+  }
+  return '';
+}
+// A UTC time written by the server («2026-11-11T08:15:30Z»), as date and minutes in Persian digits, or «نامعلوم».
+function jobWhenFa(t) {
+  if (typeof t !== 'string' || t === '') return 'نامعلوم';
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/.exec(t);
+  return m ? faNum(m[1] + ' ' + m[2]) + ' UTC' : 'نامعلوم';
+}
+// A size in bytes as KB in Persian digits.
+function jobSizeFa(n) { return jobNumOk(n) && n >= 0 ? faNum(Math.max(1, Math.round(n / 1024))) + ' KB' : '—'; }
+// The name of the job as shown: «name», or the unnamed working copy (with the file it was imported from).
+function jobLabelFa(slot, fileName) {
+  if (typeof slot === 'string' && slot !== '') return '«' + slot + '»';
+  return 'کار بی‌نام' + (typeof fileName === 'string' && fileName !== '' ? ' (فایل ' + fileName + ')' : '');
+}
+// The question before a saved job replaces what the page holds. cur: { count, origin, dirty } of the page; inc: { count, origin } of the job. '' when nothing the page
+// holds would be lost. The origin is named when it would be replaced or cleared: loading never takes a taught origin away without saying so.
+function jobReplaceAsk(cur, inc) {
+  const hasWork = cur.count > 0 || !!cur.origin;
+  if (!hasWork) return '';
+  const lines = [`لیست فعلی (${faNum(cur.count)} قطعه) با کار ذخیره‌شده (${faNum(inc.count)} قطعه) جایگزین شود؟`];
+  if (cur.origin && !inc.origin) lines.push(`مبدأ برد فعلی (${jobOriginFa(cur.origin)}) پاک می‌شود، چون کار ذخیره‌شده مبدأ ندارد؛ باید دوباره ثبتش کنید.`);
+  else if (cur.origin && !jobSameOrigin(cur.origin, inc.origin)) lines.push(`مبدأ برد فعلی (${jobOriginFa(cur.origin)}) با مبدأ کار ذخیره‌شده (${jobOriginFa(inc.origin)}) عوض می‌شود.`);
+  if (cur.dirty) lines.push('تغییرهای این صفحه که هنوز روی دیسک نرفته‌اند از بین می‌روند.');
+  return lines.join('\n');
+}
+// The question before a NAMED job is opened (its content is not known until the server answers, so the question is about what could change).
+function jobOpenAsk(name, cur) {
+  const hasWork = cur.count > 0 || !!cur.origin;
+  if (!hasWork) return '';
+  const lines = [`کار «${name}» باز شود و جای کار فعلی (${faNum(cur.count)} قطعه) را بگیرد؟`];
+  if (cur.origin) lines.push(`مبدأ برد فعلی (${jobOriginFa(cur.origin)}) با مبدأ همان کار عوض می‌شود، و اگر آن کار مبدأ نداشته باشد پاک می‌شود.`);
+  lines.push('اگر کار فعلی در هیچ کار نام‌داری نیست، نسخه‌ای از آن در jobs/.kept روی دیسک نگه داشته می‌شود.');
+  if (cur.dirty) lines.push('تغییرهای این صفحه که هنوز روی دیسک نرفته‌اند از بین می‌روند.');
+  return lines.join('\n');
+}
+// The chip beside the job's name: what autosave is doing, and what is not on the disk. s: { booted, hold, inflight, op, failed, busy, dirty, savedAtFa }.
+function jobSaveStateText(s) {
+  if (!s.booted) return { tone: 'dim', text: 'در حال خواندن کار ذخیره‌شده…' };
+  // A failure: the chip is short and the reason (the refusal's whole sentence) is in its title and in the banner under the bar (jobAutosave).
+  if (s.failed) return { tone: 'bad', text: '⚠ ذخیرهٔ خودکار انجام نشد؛ دوباره تلاش می‌شود. صفحه را نبندید.', title: s.failed };
+  if (s.hold === 'unread') return { tone: 'bad', text: '⚠ ذخیرهٔ خودکار خاموش است: کار ذخیره‌شده خوانده نشد. تا تصمیم شما چیزی روی دیسک نوشته نمی‌شود.' };
+  if (s.hold === 'decide') return { tone: 'bad', text: '⚠ ذخیرهٔ خودکار خاموش است: روی دیسک کاری هست که بارگذاری نشده. تا تصمیم شما چیزی روی دیسک نوشته نمی‌شود.' };
+  if (s.hold === 'conflict') return { tone: 'bad', text: '⚠ ذخیرهٔ خودکار خاموش است: کار روی دیسک را جای دیگری عوض کرده‌اند. تا تصمیم شما چیزی روی دیسک نوشته نمی‌شود.' };
+  if (s.op) return { tone: 'dim', text: 'در حال انجام…' };
+  if (s.inflight) return { tone: 'dim', text: 'در حال ذخیره…' };
+  if (s.busy && s.dirty) return { tone: 'warn', text: 'در حین اجرا ذخیره نمی‌شود؛ تغییرها بعد از پایان اجرا خودکار ذخیره می‌شوند.' };
+  if (s.dirty) return { tone: 'warn', text: 'تغییر ذخیره‌نشده؛ تا چند ثانیهٔ دیگر خودکار ذخیره می‌شود.' };
+  return { tone: 'ok', text: s.savedAtFa ? '✓ ذخیره‌شده ' + s.savedAtFa + ' (ساعت این رایانه)' : '✓ مطابق دیسک' };
+}
+// Does the server's list hold a job with this name (case-insensitively, as the server compares names)? A name that is not text, or a view that is not a list, holds nothing.
+function jobListHas(view, name) {
+  const jobs = (view && typeof view === 'object' && Array.isArray(view.jobs)) ? view.jobs : [];
+  if (typeof name !== 'string' || name === '') return false;
+  const n = name.toLowerCase();
+  return jobs.some(j => j && typeof j.name === 'string' && j.name.toLowerCase() === n);
+}
+// The picker's list: one row per named job. view: the server's job_list answer. A button names the row by its index, never by the name (a name is text, not code).
+function jobPickHtml(view, slot) {
+  const v = (view && typeof view === 'object') ? view : {};
+  const jobs = Array.isArray(v.jobs) ? v.jobs : [];
+  if (!jobs.length) return '<div class="note">کاری با نام ذخیره نشده است. یک نام بنویسید و «ذخیره با این نام» را بزنید.</div>';
+  const last = (v.last && typeof v.last === 'object' && v.last.exists === true) ? String(v.last.name || '') : '';
+  const rows = jobs.map((j, i) => {
+    const nm = String((j && j.name) || '');
+    const isSlot = slot !== '' && nm.toLowerCase() === String(slot).toLowerCase();
+    const isLast = last !== '' && nm.toLowerCase() === last.toLowerCase();
+    return `<div class="job-row${isSlot ? ' job-cur' : ''}" data-job="${i}"><bdi class="job-nm">${esc(nm)}</bdi>` +
+      `<small class="job-meta">${esc(jobSizeFa(j && j.bytes))} · ${esc(jobWhenFa(j && j.modified))}${isSlot ? ' · کار فعلی' : ''}${isLast ? ' · آخرین بازشده' : ''}</small>` +
+      `<span class="job-acts"><button class="btn btn-xs" onclick="jobOpen(${i})">باز کردن</button><button class="btn btn-xs" onclick="jobRename(${i})">تغییر نام</button><button class="btn btn-xs" onclick="jobDelete(${i})">حذف</button></span></div>`;
+  }).join('');
+  return rows + (v.truncated === true ? '<div class="note job-warn">فقط بخشی از کارها نشان داده شد، چون تعدادشان از حد گذشته است؛ تعدادی را حذف کنید.</div>' : '');
+}
+// === JOB PURE END ===
+
+// ---- what the page holds, as the job ----
+// The job as the page holds it. saved_at is the time of the save; the SNAPSHOT is the same object with it blank, so that two states of the page compare equal exactly when
+// they would save the same bytes (bar the time). fidResult is not part of it: it belongs to the board on the rails now.
+function jobBodyObject() {
+  return {
     saved_at: new Date().toISOString(),
     name: jobName,
+    slot: JOB.slot,
     board_origin: boardOrigin,
     flip_x: document.getElementById('flipX').checked,
     flip_y: document.getElementById('flipY').checked,
@@ -14790,36 +15085,593 @@ async function saveJob() {
     fiducials,
     components
   };
+}
+function jobSnapshot(slotOverride) { const o = jobBodyObject(); o.saved_at = ''; if (slotOverride !== undefined) o.slot = slotOverride; return JSON.stringify(o); }
+function jobBodyText(slotOverride) { const o = jobBodyObject(); if (slotOverride !== undefined) o.slot = slotOverride; return JSON.stringify(o); }
+function jobDirtyNow() { try { return jobSnapshot() !== JOB.saved; } catch (e) { return true; } }
+function jobPageHasWork() { return (Array.isArray(components) && components.length > 0) || !!boardOrigin; }
+function jobCurSummary() { return { count: Array.isArray(components) ? components.length : 0, origin: boardOrigin, dirty: JOB.booted && jobDirtyNow() }; }
+function jobClockFa(ms) { const d = new Date(ms); const p = n => String(n).padStart(2, '0'); return faNum(p(d.getHours()) + ':' + p(d.getMinutes())); }
+
+// ---- the frame ----
+// The gantry datum in force, from the last status (machineState): { id, source, set }. set is true only when the status says so.
+function jobLive() {
+  const s = (machineState && typeof machineState === 'object') ? machineState : {};
+  return { id: (s.datum_id === undefined || s.datum_id === null) ? '' : String(s.datum_id), source: (s.datum_source === undefined || s.datum_source === null) ? '' : String(s.datum_source), set: s.datum_set === true };
+}
+// What the reference check (P1) says about how closely Home repeats, as the two sentences jobOriginFrameState carries: from the last answer of the reference check's list (FRM.view), and «not measured» unless the
+// server's summary says measured. The words are P1's own (frmRepeatText), never a constant kept here that could go stale; null (the default words) if anything about it throws.
+function jobRepeatNow() {
   try {
-    const d = await serverFetch('/api/job/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(job) });
-    if (d.error) throw new Error(d.error);
-    logAction(`کار با ${components.length} قطعه ذخیره شد.`);
-  } catch (e) { alert('ذخیره نشد: ' + e.message); }
+    const v = (typeof FRM !== 'undefined' && FRM && FRM.view && typeof FRM.view === 'object') ? FRM.view : null;
+    const ok = !!v && !(typeof v.problem === 'string' && v.problem !== '') && !!v.summary && typeof v.summary === 'object' && !Array.isArray(v.summary);
+    const sum = ok ? v.summary : null;
+    return {
+      short: !!sum && sum.measured === true ? 'تکرارپذیری Home اندازه‌گیری شده (عدد در کارت فیدرها)' : 'تکرارپذیری Home اندازه‌گیری نشده است',
+      full: frmRepeatText(sum, v === null ? 'فهرست بررسی‌ها هنوز از سرور خوانده نشده؛ نمی‌دانیم چند ریست بررسی شده' : 'نامعلوم: فایل بررسی‌ها خوانده نشد، پس نمی‌دانیم چند ریست بررسی شده'),
+    };
+  } catch (e) { return null; }
+}
+function jobFrameStateNow() { return jobOriginFrameState(boardOrigin, jobLive(), jobRepeatNow()); }
+// The reference check's answer changed (a check was recorded, the list was read): what the chip and the banner say about Home's repeatability follows it.
+function jobOnFrameChecks() { jobRenderFrame(); jobRenderBanner(); }
+// ---- the frame at the points of use ----
+// The origin is USED where the page moves the gantry to a point worked out from it (kind 'move': the origin, the visit of a part, a mark, a tip) or stores a number worked out from it (kind 'write': a
+// verified position, the panel's pitch, a mark, a part added at the camera). The chip on the origin card says when the origin was taught in another frame, but these places said nothing, and a write keeps
+// the shift for good. So they ask HERE, before anything is sent or changed: a QUESTION, never a refusal and never a re-base (the operator may go on; nothing is shifted, cleared or re-taught).
+// 'other' is asked before both kinds, 'unknown' (the origin has no frame: every job from before P2) before a write only (jobUseAsk). Asked ONCE for an origin in a state: the answer «go on» is
+// remembered per kind until the origin, its frame or the frame in force changes, so a loop that moves to forty parts asks once. true = go on.
+function jobUseGate(kind, what) {
+  const k = kind === 'write' ? 'write' : 'move';
+  let ask = '';
+  let key = '';
+  try {
+    const fs = jobFrameStateNow();
+    ask = jobUseAsk(fs, k, what);
+    const o = boardOrigin || {}, f = jobNormFrame(o.frame), l = jobLive();
+    key = [fs.state, o.x, o.y, f ? f.datum_id : '', f ? f.datum_source : '', l.set, l.id, l.source].join('|');
+  } catch (e) { return true; }
+  if (ask === '') return true;
+  if (JOB.useOk[k] === key) return true;
+  if (!confirm(ask)) { logAction('⚠️ ' + (what || 'کار') + ' انجام نشد: مبدأ برد در قابی غیر از قاب فعلی ثبت شده (یا قابش نامعلوم است) و ادامه تأیید نشد.'); return false; }
+  JOB.useOk[k] = key;
+  return true;
+}
+// What the origin is taught in: the datum the status carries NOW (the page refuses to teach with none in force), or null when the status names none.
+function jobTeachFrame() {
+  const l = jobLive();
+  if (l.id === '') return null;
+  return { datum_id: l.id, datum_source: l.source, taught_at: new Date().toISOString() };
+}
+// The origin card's chip, the run card's line and the sentence under them. Drawn from the page's origin and the last status only; sends nothing.
+function jobRenderFrame() {
+  const fs = jobFrameStateNow();
+  const chip = document.getElementById('originFrame');
+  if (chip) {
+    chip.textContent = fs.state === 'no_origin' ? '' : fs.state === 'unknown' ? 'مرجع نامعلوم' : 'مرجع: ' + fs.short;
+    chip.className = 'job-chip' + (fs.tone ? ' job-' + fs.tone : '');
+    chip.title = fs.text;
+  }
+  // «Same frame» is a belief about the frame and says nothing about how closely Home repeats: every VISIBLE line that says it carries fs.caveat (the chip's title is a tooltip, which a touch
+  // screen never shows). The note under the origin shows the caveat even for the plain green state.
+  const note = document.getElementById('originFrameNote');
+  if (note) {
+    const parts = fs.state === 'no_origin' ? [] : fs.state === 'same' ? [fs.tone === 'ok' ? '' : fs.text, fs.caveat + '.'] : [fs.text];
+    note.textContent = parts.filter(t => t !== '').join(' ');
+  }
+  const run = document.getElementById('jobRunFrameLine');
+  if (run) {
+    run.textContent = (fs.state === 'no_origin') ? '' : 'مرجع مبدأ برد: ' + fs.short + (fs.state === 'same' ? ' (' + fs.caveat + ')' : '') + (fs.tone === 'warn' || fs.tone === 'bad' ? ' — ' + fs.text : '');
+    run.className = 'note' + (fs.tone === 'bad' ? ' job-bad' : fs.tone === 'warn' ? ' job-warn' : '');
+  }
+}
+// A status arrived: when the datum in force changed (a Reset, a mark), what the chip says changes with it.
+function jobOnStatus(s) {
+  if (!s || typeof s !== 'object' || typeof s.datum_set !== 'boolean') return;
+  const key = [s.datum_set, s.datum_id, s.datum_source].join('|');
+  if (key === JOB.frameKey) return;
+  JOB.frameKey = key;
+  jobRenderFrame();
+  jobRenderBanner();
 }
 
-async function loadJob() {
-  try {
-    const d = await serverFetch('/api/job/load', { method: 'POST' });
-    if (!d || !d.components) { alert('کار ذخیره‌شده‌ای پیدا نشد.'); return; }
-    if (components.length && !confirm('لیست فعلی با کار ذخیره‌شده جایگزین شود؟')) return;
-    components = d.components;
-    jobName = typeof d.name === 'string' ? d.name : '';
-    document.getElementById('csvFileName').textContent = jobName || 'کار ذخیره‌شده';
-    boardOrigin = d.board_origin || null;
-    document.getElementById('flipX').checked = !!d.flip_x;
-    document.getElementById('flipY').checked = d.flip_y !== false;
-    // Jobs saved before panels and fiducials existed are one board with no marks.
-    const p = d.panel || {};
-    panel = { cols: clampInt(p.cols, 1, 20), rows: clampInt(p.rows, 1, 20), pitch_x: +p.pitch_x || 0, pitch_y: +p.pitch_y || 0, skip: Array.isArray(p.skip) ? p.skip.map(Number) : [] };
-    const f = d.fiducials || {};
-    const mk = m => (m && isFinite(+m.x) && isFinite(+m.y)) ? { x: +m.x, y: +m.y, ref: m.ref || '' } : null;
-    fiducials = { mode: f.mode === 'each' ? 'each' : 'panel', tol_mm: +f.tol_mm > 0 ? +f.tol_mm : 0.3, marks: [mk((f.marks || [])[0]), mk((f.marks || [])[1])] };
-    fidResult = null;
-    selectedIdx = -1; selectedCopy = 0;
-    refreshPlacement();
-    logAction(`کار ذخیره‌شده (${d.saved_at || ''}) با ${components.length} قطعه بارگذاری شد.`);
-  } catch (e) { alert('بارگذاری نشد: ' + e.message); }
+// ---- the line under the job bar ----
+function jobBannerSet(b) { JOB.banner = b; jobRenderBanner(); }
+function jobBannerClose() { JOB.banner = null; jobRenderBanner(); }
+function jobBannerAct(i) { const b = JOB.banner; const a = b && b.actions && b.actions[i]; if (a && typeof a.fn === 'function') a.fn(); }
+function jobRenderBanner() {
+  const el = document.getElementById('jobBanner');
+  if (!el) return;
+  const b = JOB.banner;
+  if (!b) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  let kind = b.kind, text = b.text;
+  if (b.type === 'loaded') {
+    const fs = jobFrameStateNow();
+    text = `${b.verb || 'آخرین کار بارگذاری شد'}: ${b.label}، ذخیره‌شده ${b.when}، مرجع: ${fs.state === 'no_origin' ? 'مبدأ ندارد' : fs.short}` + (fs.state === 'same' ? ` (${fs.caveat})` : '') + '.'
+      + (fs.tone === 'warn' || fs.tone === 'bad' || fs.state === 'no_live' ? ' ' + fs.text : '') + (b.extra ? ' ' + b.extra : '');
+    // «dim» (no datum in force, so nothing was compared) is neutral, never the green of «all is well».
+    kind = fs.tone === 'bad' ? 'bad' : fs.tone === 'warn' ? 'warn' : fs.tone === 'dim' ? 'dim' : 'ok';
+  }
+  const acts = (b.actions || []).map((a, i) => `<button class="btn btn-xs" onclick="jobBannerAct(${i})">${esc(a.label)}</button>`).join('');
+  el.className = 'job-banner job-' + kind;
+  el.style.display = '';
+  el.innerHTML = `<span class="job-banner-text">${esc(text)}</span><span class="job-banner-acts">${acts}<button class="btn btn-xs" onclick="jobBannerClose()" aria-label="بستن">✕</button></span>`;
 }
+// The chip and the name beside it. Cheap: the DOM is written only when the text changed.
+function jobRenderState(snap) {
+  const dirty = JOB.booted && snap !== JOB.saved;
+  const st = jobSaveStateText({ booted: JOB.booted, hold: JOB.hold, inflight: JOB.inflight, op: JOB.op, failed: JOB.failed, busy: JOB.busy, dirty, savedAtFa: JOB.savedAt ? jobClockFa(JOB.savedAt) : '' });
+  const label = jobLabelFa(JOB.slot, jobName);
+  const key = st.tone + '|' + st.text + '|' + (st.title || '') + '|' + label;
+  if (key === JOB.stateKey) return;
+  JOB.stateKey = key;
+  const chip = document.getElementById('jobSaveState');
+  if (chip) { chip.textContent = st.text; chip.className = 'job-chip job-' + st.tone; chip.title = st.title || ''; }
+  const nm = document.getElementById('jobBarName');
+  if (nm) nm.textContent = label;
+}
+
+// ---- talking to the server ----
+// Every job request is a DATA request, not a motion one: it goes through serverFetch with stop = true, so a STOP or a Disarm pressed meanwhile does not abort it (an aborted
+// save would be a half-sent body, refused, and an aborted open could leave the server on one job and this page on another).
+async function jobCall(path, opts) {
+  try { return { d: await serverFetch(path, opts || {}, jsonOr(() => null), true), err: '' }; }
+  catch (e) { return { d: null, err: String((e && e.message) || e || 'خطای شبکه') }; }
+}
+function jobAnswerWhy(r) {
+  if (r.d && r.d.error) return translateRefusal(r.d.error, r.d.code);
+  if (r.d === null && r.err) return 'سرور جواب نداد: ' + r.err;
+  return 'جواب سرور خوانده نشد.';
+}
+// The list of named jobs, the last one opened and the working copy's revision: { ok, view, why }. A GET that changes nothing.
+async function jobReadList() {
+  const r = await jobCall(JOB_ROUTES.list, { cache: 'no-store' });
+  if (r.d && r.d.kind === 'job_list' && Array.isArray(r.d.jobs)) { JOB.list = r.d; return { ok: true, view: r.d, why: '' }; }
+  return { ok: false, view: null, why: jobAnswerWhy(r) };
+}
+// The working copy as the server has it, with its revision (the X-Job-Rev header; the list's working.rev when a header cannot be read): { d, rev, err }. d is the job
+// (an object; {} when there is none) or the refusal.
+async function jobFetchWorking() {
+  try {
+    return await serverFetch(JOB_ROUTES.load, { cache: 'no-store' }, async res => {
+      let rev = '';
+      try { if (res.headers && typeof res.headers.get === 'function') rev = String(res.headers.get('X-Job-Rev') || ''); } catch (e) { rev = ''; }
+      let d = null;
+      try { d = await res.json(); } catch (e) { d = null; }
+      return { d, rev, err: '' };
+    }, true);
+  } catch (e) { return { d: null, rev: '', err: String((e && e.message) || e) }; }
+}
+function jobRevFromList(view) {
+  const w = view && view.working;
+  if (!w || typeof w !== 'object') return '';
+  if (w.exists === false) return 'none';
+  return (typeof w.rev === 'string' && /^[0-9a-f]{64}$/.test(w.rev)) ? w.rev : '';
+}
+
+// ---- putting a saved job on the page ----
+// Replaces what the page holds with a job read from the disk, as the old «بارگذاری» always did, and makes that the state the disk holds (autosave is not woken by a load).
+// info: { slot, rev }. Returns the origin the page had before (so a caller can say what was replaced).
+function jobApply(d, info) {
+  const before = boardOrigin;
+  components = d.components;
+  jobName = typeof d.name === 'string' ? d.name : '';
+  document.getElementById('csvFileName').textContent = jobName || 'کار ذخیره‌شده';
+  boardOrigin = jobNormOrigin(d.board_origin);
+  document.getElementById('flipX').checked = !!d.flip_x;
+  document.getElementById('flipY').checked = d.flip_y !== false;
+  // Jobs saved before panels and fiducials existed are one board with no marks.
+  const p = d.panel || {};
+  panel = { cols: clampInt(p.cols, 1, 20), rows: clampInt(p.rows, 1, 20), pitch_x: +p.pitch_x || 0, pitch_y: +p.pitch_y || 0, skip: Array.isArray(p.skip) ? p.skip.map(Number) : [] };
+  const f = d.fiducials || {};
+  const mk = m => (m && isFinite(+m.x) && isFinite(+m.y)) ? { x: +m.x, y: +m.y, ref: m.ref || '' } : null;
+  fiducials = { mode: f.mode === 'each' ? 'each' : 'panel', tol_mm: +f.tol_mm > 0 ? +f.tol_mm : 0.3, marks: [mk((f.marks || [])[0]), mk((f.marks || [])[1])] };
+  fidResult = null;
+  selectedIdx = -1; selectedCopy = 0;
+  JOB.slot = (info && typeof info.slot === 'string') ? info.slot : (typeof d.slot === 'string' ? d.slot : '');
+  JOB.rev = (info && typeof info.rev === 'string') ? info.rev : '';
+  JOB.hold = ''; JOB.conflictRev = ''; JOB.busy = false; JOB.unsure = [];
+  jobFailClear();
+  refreshPlacement();
+  JOB.saved = jobSnapshot();
+  JOB.seen = JOB.saved;
+  JOB.changedAt = Date.now();
+  return before;
+}
+
+// ---- autosave ----
+// The failure of autosave is over (it worked, or the page was replaced by a job read from the disk): the chip, the retry wait and the failure banner go.
+function jobFailClear() {
+  JOB.failed = ''; JOB.failCode = ''; JOB.failCount = 0; JOB.failShown = ''; JOB.retryAt = 0; JOB.retryMs = JOB_RETRY_MS;
+  const back = JOB.underFail;
+  JOB.underFail = null;
+  if (JOB.banner && JOB.banner.failure) jobBannerSet(back || null);
+}
+// One pass of the clock. Compares the job with what the disk holds and, when a change has stayed still for JOB_DEBOUNCE_MS and nothing else is in flight, sends it.
+function jobTick() {
+  if (!JOB.booted) return;
+  let snap;
+  try { snap = jobSnapshot(); } catch (e) { return; }
+  const now = Date.now();
+  if (snap !== JOB.seen) { JOB.seen = snap; JOB.changedAt = now; }
+  jobRenderState(snap);
+  if (JOB.hold !== '' || JOB.inflight || JOB.op) return;
+  if (snap === JOB.saved) return;
+  if (now - JOB.changedAt < JOB_DEBOUNCE_MS) return;
+  if (now < JOB.retryAt) return;
+  // A save the server refused because a run is running or pausing waits for that run to END, as the run block's last status says (the server refuses every job write until then, and each refusal
+  // is a row in the journal). The first send after the run ends, and the first send after a page that cannot tell, are made as ever.
+  if (JOB.busy && jobRunLiveNow()) return;
+  JOB.pending = jobAutosave(snap);
+}
+// The server's run is running or pausing, as the run block's last answer said (the state the server refuses job writes in). false when the page cannot tell.
+function jobRunLiveNow() { try { return typeof prdRunLive === 'function' && !!prdRunLive(); } catch (e) { return false; } }
+// The tab went to the background or is closing: the timers slow down there, so a change waiting out its quiet time is sent at once.
+function jobFlushSoon() { JOB.changedAt = 0; JOB.retryAt = 0; try { jobTick(); } catch (e) {} }
+async function jobAutosave(snap) {
+  JOB.inflight = true;
+  const body = jobBodyText();
+  const q = ['kind=auto'];
+  if (JOB.rev !== '') q.push('base=' + encodeURIComponent(JOB.rev));
+  JOB.busy = false;
+  jobRenderState(snap);
+  const r = await jobCall(JOB_ROUTES.save + '?' + q.join('&'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+  JOB.inflight = false;
+  const d = r.d;
+  const now = Date.now();
+  if (d && d.success === true) {
+    JOB.rev = typeof d.rev === 'string' ? d.rev : '';
+    JOB.saved = snap; JOB.savedAt = now; JOB.unsure = [];
+    if (JOB.failed !== '') logAction('ذخیرهٔ خودکار دوباره کار کرد؛ کار روی دیسک است.');
+    jobFailClear();
+    JOB.busy = false;
+    jobRenderState(JOB.seen);
+    return true;
+  }
+  if (d && d.code === 'run_busy') {
+    // A run is going: the server writes no file the run reads. Not a failure: the change waits, and the chip says so. It waits for the run to END (jobTick asks the run block), not on a timer: a
+    // request every few seconds for the length of a run would be refused every time and each refusal is a row in the journal.
+    JOB.busy = true; JOB.retryAt = now + JOB_RETRY_MS;
+    jobRenderState(JOB.seen);
+    return false;
+  }
+  if (d && d.code === 'job_changed_elsewhere') {
+    const cur = typeof d.current_rev === 'string' ? d.current_rev : '';
+    // Our own write whose answer was lost is on the disk, and the disk is not «another window»'s: adopt it and send again.
+    if (cur !== '' && JOB.unsure.some(b => runSha256(b) === cur)) { JOB.rev = cur; JOB.unsure = []; JOB.retryAt = 0; jobRenderState(JOB.seen); return false; }
+    JOB.hold = 'conflict'; JOB.conflictRev = cur; JOB.failed = '';
+    jobBannerSet({ type: 'text', kind: 'bad', text: translateRefusal(d.error, d.code), actions: [{ label: 'بارگذاری نسخهٔ دیسک', fn: () => loadJob() }, { label: 'جایگزینی با نسخهٔ این صفحه', fn: () => jobHoldReplace() }] });
+    logAction('⚠️ ذخیرهٔ خودکار متوقف شد: کار روی دیسک را جای دیگری عوض کرده‌اند.');
+    showToast(translateRefusal(d.error, d.code));
+    jobRenderState(JOB.seen);
+    return false;
+  }
+  // Anything else: the save did not happen. It is shown, not hidden, and tried again with a longer wait each time.
+  const why = jobAnswerWhy(r);
+  if (d === null) { JOB.unsure.push(body); if (JOB.unsure.length > 3) JOB.unsure.shift(); }
+  JOB.failCount++;
+  JOB.failCode = (d && d.code) ? String(d.code) : 'no_answer';
+  JOB.failed = why;
+  JOB.retryAt = now + JOB.retryMs;
+  JOB.retryMs = Math.min(JOB.retryMs * 2, JOB_RETRY_MAX_MS);
+  if (JOB.failCount === 1) { logAction('⚠️ ذخیرهٔ خودکار انجام نشد: ' + why); showToast(why); }
+  // The chip is short; the reason stays on the page in the banner under the bar (and in the chip's title) for as long as the failure lasts. Shown once per reason: a banner the operator closed
+  // does not come back at every retry.
+  if (JOB.failCount === 1 || JOB.failShown !== why) {
+    JOB.failShown = why;
+    if (!(JOB.banner && JOB.banner.failure)) JOB.underFail = JOB.banner;   // the line it replaces comes back when the failure is over
+    jobBannerSet({ type: 'text', kind: 'bad', failure: true, text: 'ذخیرهٔ خودکار انجام نشد: ' + why, actions: [] });
+  }
+  jobRenderState(JOB.seen);
+  return false;
+}
+
+// An explicit action (save, open, save as, rename, delete, load, replace) runs with JOB.op set, which stops a NEW autosave from starting; an autosave already out is waited for here, so
+// that the revision the action reads (JOB.rev, the page's snapshot) is the one that autosave leaves behind, and its answer cannot land on a page the action has just replaced.
+async function jobIdle() {
+  while (JOB.inflight && JOB.pending) { try { await JOB.pending; } catch (e) { break; } }
+}
+
+// ---- the explicit save and the two ways out of a hold ----
+// «ذخیره‌ی کار»: the working copy is written now (the old button's meaning); when the working copy came from a named job, that job is written too.
+async function saveJob() {
+  if (JOB.op) return false;
+  if (JOB.hold !== '') return jobHoldReplace();
+  JOB.op = true;
+  try {
+    await jobIdle();
+    // The named job this working copy came from may be gone (deleted, or renamed from another window): the named write below uses overwrite=1 and would quietly MAKE IT AGAIN. So the list is read first.
+    let slotNote = '', listWhy = '';
+    if (JOB.slot !== '') {
+      const l = await jobReadList();
+      if (!l.ok) listWhy = l.why;
+      else if (!jobListHas(l.view, JOB.slot)) { slotNote = `کار «${JOB.slot}» دیگر روی دیسک نیست (از جای دیگری حذف یا تغییر نام داده شده)، پس فقط کار جاری ذخیره شد و آن کار دوباره ساخته نشد. اگر می‌خواهید، با «ذخیره با این نام» نگهش دارید.`; JOB.slot = ''; }
+    }
+    const snap = jobSnapshot();
+    const slot = JOB.slot;
+    const body = jobBodyText();
+    const q = ['kind=manual'];
+    if (JOB.rev !== '') q.push('base=' + encodeURIComponent(JOB.rev));
+    const r = await jobCall(JOB_ROUTES.save + '?' + q.join('&'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+    if (!(r.d && r.d.success === true)) {
+      if (r.d && r.d.code === 'job_changed_elsewhere') {
+        JOB.hold = 'conflict'; JOB.conflictRev = String(r.d.current_rev || '');
+        jobBannerSet({ type: 'text', kind: 'bad', text: translateRefusal(r.d.error, r.d.code), actions: [{ label: 'بارگذاری نسخهٔ دیسک', fn: () => loadJob() }, { label: 'جایگزینی با نسخهٔ این صفحه', fn: () => jobHoldReplace() }] });
+      }
+      alert('ذخیره نشد: ' + jobAnswerWhy(r));
+      return false;
+    }
+    JOB.rev = typeof r.d.rev === 'string' ? r.d.rev : '';
+    JOB.saved = snap; JOB.savedAt = Date.now(); JOB.unsure = [];
+    jobFailClear();
+    let named = '';
+    // The named half failing is shown twice (an alert now, and a line in the action log that stays): the working copy IS written, the named job is NOT, and the page is clean about the working copy.
+    if (slot !== '' && listWhy !== '') {
+      const t = `کار جاری ذخیره شد ولی در کار «${slot}» نوشته نشد: فهرست کارها خوانده نشد، پس معلوم نیست آن کار هنوز هست. ${listWhy}`;
+      alert(t); logAction('⚠️ ' + t);
+    } else if (slot !== '') {
+      const n = await jobCall(JOB_ROUTES.saveAs + '?overwrite=1&name=' + encodeURIComponent(slot), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+      if (n.d && n.d.success === true) { named = ` و در کار «${n.d.name}» هم`; if (n.d.working_ok === true && typeof n.d.rev === 'string') JOB.rev = n.d.rev; }
+      else { const t = `کار جاری ذخیره شد ولی در کار «${slot}» نوشته نشد: ${jobAnswerWhy(n)}`; alert(t); logAction('⚠️ ' + t); }
+    }
+    logAction(`کار با ${components.length} قطعه ذخیره شد${named}.`);
+    if (slotNote !== '') { alert(slotNote); logAction(slotNote); }
+    return true;
+  } finally { JOB.op = false; jobRenderState(JOB.seen); }
+}
+// Hold -> replace: the page's version goes over whatever the disk holds, after a question; the server first keeps the version it displaces under jobs/.kept (and writes nothing if it cannot).
+async function jobHoldReplace() {
+  if (JOB.op) return false;
+  const why = JOB.hold === 'unread' ? 'کار ذخیره‌شدهٔ روی دیسک خوانده نشد' : JOB.hold === 'decide' ? 'روی دیسک کاری هست که این صفحه بارگذاری نکرد' : JOB.hold === 'conflict' ? 'کار روی دیسک را جای دیگری عوض کرده‌اند' : '';
+  if (!confirm((why ? why + '. ' : '') + 'کار این صفحه جای آنچه روی دیسک هست نوشته شود؟\nنسخهٔ روی دیسک پیش از نوشتن در jobs/.kept نگه داشته می‌شود؛ اگر نگه‌داشتنش نشود، چیزی نوشته نمی‌شود.')) return false;
+  JOB.op = true;
+  try {
+    await jobIdle();
+    const snap = jobSnapshot();
+    const r = await jobCall(JOB_ROUTES.save + '?kind=manual&force=1', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: jobBodyText() });
+    if (!(r.d && r.d.success === true)) { alert('ذخیره نشد: ' + jobAnswerWhy(r)); return false; }
+    JOB.rev = typeof r.d.rev === 'string' ? r.d.rev : '';
+    JOB.saved = snap; JOB.savedAt = Date.now(); JOB.hold = ''; JOB.conflictRev = ''; JOB.unsure = [];
+    jobFailClear();
+    const kept = typeof r.d.kept === 'string' ? r.d.kept : '';
+    jobBannerSet({ type: 'text', kind: 'ok', text: 'کار این صفحه روی دیسک نوشته شد. ' + (kept !== '' ? `نسخهٔ قبلی دیسک در ${kept} نگه داشته شد (و تا ذخیرهٔ بعدی در job.json.bak هم هست).` : 'نسخهٔ قبلی دیسک چیزی نداشت که نگه داشته شود (خالی بود یا عین یکی از کارهای نام‌دار است).') + ' ذخیرهٔ خودکار دوباره روشن است.', actions: [] });
+    logAction('کار این صفحه جای نسخهٔ دیسک نوشته شد.');
+    return true;
+  } finally { JOB.op = false; jobRenderState(JOB.seen); }
+}
+// «بارگذاری کار ذخیره‌شده»: the working copy is read from the server and put on the page, after a question when something the page holds would go.
+async function loadJob() {
+  if (JOB.op) return false;
+  JOB.op = true;
+  try {
+    await jobIdle();
+    const w = await jobFetchWorking();
+    if (!w.d || w.d.error) { alert('بارگذاری نشد: ' + (w.d && w.d.error ? translateRefusal(w.d.error, w.d.code) : (w.err ? 'سرور جواب نداد: ' + w.err : 'جواب سرور خوانده نشد.'))); return false; }
+    if (!Array.isArray(w.d.components)) { alert('کار ذخیره‌شده‌ای پیدا نشد.'); return false; }
+    const ask = jobReplaceAsk(jobCurSummary(), { count: w.d.components.length, origin: jobNormOrigin(w.d.board_origin) });
+    if (ask !== '' && !confirm(ask)) return false;
+    // The named job the file says it came from may be gone: the page does not keep a name the disk no longer holds (an explicit save would make that job again).
+    let slot = typeof w.d.slot === 'string' ? w.d.slot : '';
+    let slotGone = false;
+    if (slot !== '') { const l = await jobReadList(); if (l.ok && !jobListHas(l.view, slot)) { slotGone = true; slot = ''; } }
+    const before = jobApply(w.d, { slot, rev: w.rev !== '' ? w.rev : (JOB.list ? jobRevFromList(JOB.list) : '') });
+    logAction(`کار ذخیره‌شده (${w.d.saved_at || ''}) با ${components.length} قطعه بارگذاری شد.` + (before && !boardOrigin ? ' مبدأ برد قبلی پاک شد، چون این کار مبدأ نداشت.' : ''));
+    jobBannerSet({ type: 'loaded', verb: 'کار ذخیره‌شده بارگذاری شد', label: jobLabelFa(JOB.slot, jobName), when: jobWhenFa(w.d.saved_at), extra: slotGone ? 'کار نام‌داری که این کار از آن آمده بود دیگر روی دیسک نیست.' : '', actions: [] });
+    return true;
+  } finally { JOB.op = false; jobRenderState(JOB.seen); }
+}
+
+// ---- named jobs: the picker ----
+function jobPickerToggle(force) {
+  JOB.pickerOpen = force === undefined ? !JOB.pickerOpen : !!force;
+  const el = document.getElementById('jobPicker');
+  if (el) el.style.display = JOB.pickerOpen ? '' : 'none';
+  if (JOB.pickerOpen) jobPickerRefresh();
+}
+function jobPickOut(text, kind) {
+  const el = document.getElementById('jobPickMsg');
+  if (el) { el.textContent = text; el.className = 'note' + (kind ? ' job-' + kind : ''); }
+}
+// keepMsg: the refresh that follows an action must not wipe the line that action just wrote («ذخیره شد»، «حذف شد»…).
+async function jobPickerRefresh(keepMsg) {
+  const r = await jobReadList();
+  const host = document.getElementById('jobPickList');
+  if (!r.ok) { if (host) host.innerHTML = ''; JOB.shown = null; jobPickOut('فهرست کارها خوانده نشد: ' + r.why, 'bad'); return false; }
+  if (host) host.innerHTML = jobPickHtml(r.view, JOB.slot);
+  JOB.shown = r.view;
+  if (keepMsg !== true) jobPickOut('', '');
+  return true;
+}
+function jobListedName(i) {
+  const j = JOB.shown && Array.isArray(JOB.shown.jobs) ? JOB.shown.jobs[i] : null;
+  return j && typeof j.name === 'string' ? j.name : '';
+}
+// Opens a named job: its content becomes the working copy and the page's job. `boot` is the start-up open of the last job (no question: the page holds nothing then).
+async function jobOpenNamed(name, boot) {
+  const r = await jobCall(JOB_ROUTES.open + '?name=' + encodeURIComponent(name), { method: 'POST' });
+  const d = r.d;
+  if (!(d && d.success === true && d.job && typeof d.job === 'object' && Array.isArray(d.job.components))) {
+    if (d && d.success === true) return { ok: false, why: 'کار روی سرور باز شد ولی فایلش فهرست قطعه‌ها (components) ندارد، پس روی صفحه نیامد؛ صفحه همان است که بود.' };
+    return { ok: false, why: jobAnswerWhy(r) };
+  }
+  const before = jobApply(d.job, { slot: String(d.name), rev: typeof d.rev === 'string' ? d.rev : '' });
+  const extra = (typeof d.kept === 'string' && d.kept !== '' ? `کار ذخیره‌نشدهٔ قبلی در ${d.kept} روی دیسک نگه داشته شد.` : '') + (before && !boardOrigin ? ' مبدأ برد قبلی پاک شد، چون این کار مبدأ نداشت.' : '');
+  return { ok: true, d, extra: extra.trim() };
+}
+async function jobOpen(i) {
+  const name = jobListedName(i);
+  if (name === '' || JOB.op) return false;
+  const ask = jobOpenAsk(name, jobCurSummary());
+  if (ask !== '' && !confirm(ask)) return false;
+  JOB.op = true;
+  try {
+    await jobIdle();
+    const o = await jobOpenNamed(name, false);
+    if (!o.ok) { jobPickOut('باز نشد: ' + o.why, 'bad'); alert('کار باز نشد: ' + o.why); return false; }
+    logAction(`کار «${o.d.name}» با ${components.length} قطعه باز شد.`);
+    jobBannerSet({ type: 'loaded', verb: 'کار باز شد', label: jobLabelFa(JOB.slot, jobName), when: jobWhenFa(o.d.job.saved_at), extra: o.extra, actions: [] });
+    await jobPickerRefresh();
+    return true;
+  } finally { JOB.op = false; jobRenderState(JOB.seen); }
+}
+// Save as: the working copy goes to jobs/<name>.json under a name the operator chose; a name that is taken is replaced only after a question.
+async function jobSaveAs() {
+  if (JOB.op) return false;
+  const inp = document.getElementById('jobNameInput');
+  let name = jobNormName(inp ? inp.value : '');
+  if (name === '') name = jobNormName(prompt('نام کار را بنویسید (حداکثر ۶۰ نویسه؛ حرف، رقم، فاصله، - _ . ( ) و نیم‌فاصله):', JOB.slot) || '');
+  if (name === '') { jobPickOut('نامی داده نشد؛ چیزی ذخیره نشد.', 'warn'); return false; }
+  if (JOB.hold !== '' && !(await jobHoldReplace())) return false;
+  JOB.op = true;
+  try {
+    await jobIdle();
+    const snap = jobSnapshot(name);   // the working copy a save-as writes carries the new name, so the page is clean once it is written
+    const body = jobBodyText(name);
+    const send = overwrite => jobCall(JOB_ROUTES.saveAs + '?' + (overwrite ? 'overwrite=1&' : '') + 'name=' + encodeURIComponent(name), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+    let r = await send(false);
+    if (r.d && r.d.code === 'job_exists') {
+      if (!confirm(`کاری به نام «${r.d.name || name}» هست. جایگزین شود؟\nنسخهٔ قبلی‌اش به‌صورت .bak کنارش می‌ماند.`)) { jobPickOut('کاری با این نام هست و جایگزین نشد.', 'warn'); return false; }
+      r = await send(true);
+    }
+    if (!(r.d && r.d.success === true)) { const why = jobAnswerWhy(r); jobPickOut('ذخیره نشد: ' + why, 'bad'); alert('ذخیره نشد: ' + why); return false; }
+    JOB.slot = String(r.d.name);
+    // The named job is written; the working copy (job.json) may not be (the server answers working_ok = false). Then the page is NOT clean about it (JOB.saved stays) and the autosave tries again, and
+    // the line says so instead of «saved».
+    const workOk = r.d.working_ok === true && typeof r.d.rev === 'string';
+    if (workOk) { JOB.rev = r.d.rev; JOB.saved = snap; JOB.savedAt = Date.now(); JOB.unsure = []; jobFailClear(); }
+    else { const l = await jobReadList(); JOB.rev = l.ok ? jobRevFromList(l.view) : ''; }
+    if (inp) inp.value = '';
+    logAction(`کار با ${components.length} قطعه با نام «${JOB.slot}» ذخیره شد.`);
+    if (workOk) jobPickOut(`ذخیره شد: «${JOB.slot}».`, 'ok');
+    else {
+      const t = `کار با نام «${JOB.slot}» ذخیره شد، ولی کار جاری (job.json) نوشته نشد` + (r.d.working_why ? ': ' + translateRefusal(String(r.d.working_why), '') : '') + '. ذخیرهٔ خودکار دوباره تلاشش می‌کند؛ صفحه را نبندید.';
+      jobPickOut(t, 'warn'); logAction('⚠️ ' + t);
+    }
+    await jobPickerRefresh(true);
+    return true;
+  } finally { JOB.op = false; jobRenderState(JOB.seen); }
+}
+async function jobRename(i) {
+  const from = jobListedName(i);
+  if (from === '' || JOB.op) return false;
+  const to = jobNormName(prompt(`نام تازه برای «${from}»:`, from) || '');
+  if (to === '' || to === from) { jobPickOut('نام عوض نشد.', 'warn'); return false; }
+  JOB.op = true;
+  try {
+    await jobIdle();
+    const r = await jobCall(JOB_ROUTES.rename + '?from=' + encodeURIComponent(from) + '&to=' + encodeURIComponent(to), { method: 'POST' });
+    if (!(r.d && r.d.success === true)) { const why = jobAnswerWhy(r); jobPickOut('نام عوض نشد: ' + why, 'bad'); alert('نام عوض نشد: ' + why); return false; }
+    if (JOB.slot !== '' && JOB.slot.toLowerCase() === String(r.d.from).toLowerCase()) JOB.slot = String(r.d.name);
+    logAction(`کار «${r.d.from}» به «${r.d.name}» تغییر نام داد.`);
+    jobPickOut(`نام عوض شد: «${r.d.name}».`, 'ok');
+    await jobPickerRefresh(true);
+    return true;
+  } finally { JOB.op = false; jobRenderState(JOB.seen); }
+}
+async function jobDelete(i) {
+  const name = jobListedName(i);
+  if (name === '' || JOB.op) return false;
+  if (!confirm(`کار «${name}» حذف شود؟\nفایلش پاک نمی‌شود: یک نسخه از آن (و از .bakش) در jobs/.kept نگه داشته می‌شود. دکمهٔ برگرداندن هنوز نیست (تاریخچه و برگرداندن در گام بعدی می‌آید)؛ تا آن موقع فقط با کپی دستی فایل از jobs/.kept به پوشهٔ jobs برمی‌گردد.`)) return false;
+  JOB.op = true;
+  try {
+    await jobIdle();
+    const r = await jobCall(JOB_ROUTES.del + '?name=' + encodeURIComponent(name), { method: 'POST' });
+    if (!(r.d && r.d.success === true)) { const why = jobAnswerWhy(r); jobPickOut('حذف نشد: ' + why, 'bad'); alert('حذف نشد: ' + why); return false; }
+    if (JOB.slot !== '' && JOB.slot.toLowerCase() === String(r.d.name).toLowerCase()) JOB.slot = '';
+    logAction(`کار «${r.d.name}» حذف شد (نسخه‌اش در ${r.d.kept || 'jobs/.kept'} است).`);
+    jobPickOut(`حذف شد: «${r.d.name}»؛ نسخه‌اش در ${r.d.kept || 'jobs/.kept'} نگه داشته شد.`, 'ok');
+    await jobPickerRefresh(true);
+    return true;
+  } finally { JOB.op = false; jobRenderState(JOB.seen); }
+}
+
+// ---- start-up ----
+// After the first status answer: read the list and the working copy and put the job back. Sends nothing to a machine address and moves nothing. Autosave is off until this
+// ends, and stays off (hold) whenever what the disk holds and what the page holds cannot both be kept without asking.
+async function jobBoot() {
+  try {
+    const lst = await jobReadList();
+    if (!lst.ok) {
+      JOB.hold = 'unread'; JOB.saved = JOB_UNSAVED_MARK;
+      jobBannerSet({ type: 'text', kind: 'bad', text: 'کار ذخیره‌شده خوانده نشد، پس ذخیرهٔ خودکار خاموش است و چیزی روی دیسک نوشته نمی‌شود: ' + lst.why, actions: [{ label: 'خواندن دوباره', fn: () => jobRetryBoot() }] });
+      return;
+    }
+    const w = await jobFetchWorking();
+    if (!w.d || w.d.error) {
+      JOB.hold = 'unread'; JOB.saved = JOB_UNSAVED_MARK;
+      const why = (w.d && w.d.error) ? translateRefusal(w.d.error, w.d.code) : (w.err ? 'سرور جواب نداد: ' + w.err : 'جواب سرور خوانده نشد.');
+      jobBannerSet({ type: 'text', kind: 'bad', text: 'کار ذخیره‌شده بارگذاری نشد و ذخیرهٔ خودکار خاموش است: ' + why, actions: [{ label: 'خواندن دوباره', fn: () => jobRetryBoot() }, { label: 'کارهای ذخیره‌شده…', fn: () => jobPickerToggle(true) }, { label: 'جایگزینی با کار این صفحه', fn: () => jobHoldReplace() }] });
+      return;
+    }
+    const rev = w.rev !== '' ? w.rev : jobRevFromList(lst.view);
+    const hasJob = Array.isArray(w.d.components);
+    if (hasJob && jobPageHasWork()) {
+      // The page was given work before the read ended (a CSV, a teach): neither version may be thrown away unasked.
+      JOB.rev = rev; JOB.hold = 'decide'; JOB.saved = JOB_UNSAVED_MARK;
+      jobBannerSet({ type: 'text', kind: 'bad', text: `روی دیسک کاری هست (${faNum(w.d.components.length)} قطعه، ذخیره‌شده ${jobWhenFa(w.d.saved_at)}) که بارگذاری نشد، چون این صفحه همین حالا کار دیگری دارد. ذخیرهٔ خودکار خاموش است تا شما تصمیم بگیرید.`,
+        actions: [{ label: 'بارگذاری نسخهٔ دیسک', fn: () => loadJob() }, { label: 'جایگزینی با نسخهٔ این صفحه', fn: () => jobHoldReplace() }] });
+      return;
+    }
+    if (hasJob) {
+      // The named job the working copy says it came from may be gone (deleted or renamed from another window, or before the page's own rename reached the disk): the page does not keep a name
+      // the disk no longer holds, because an explicit save would make that job again.
+      const named = typeof w.d.slot === 'string' ? w.d.slot : '';
+      const slotGone = named !== '' && !jobListHas(lst.view, named);
+      jobApply(w.d, { slot: slotGone ? '' : named, rev });
+      jobBannerSet({ type: 'loaded', label: jobLabelFa(JOB.slot, jobName), when: jobWhenFa(w.d.saved_at), extra: slotGone ? 'کار نام‌داری که این کار از آن آمده بود دیگر روی دیسک نیست.' : '', actions: [] });
+      logAction(`کار ذخیره‌شده (${w.d.saved_at || ''}) با ${components.length} قطعه خودکار بارگذاری شد.`);
+      return;
+    }
+    // No working copy: the job last opened (the server remembers it) is put back, when there is one and the page holds nothing.
+    // A page that already holds work (a CSV imported before the read ended) is NOT marked as matching the disk: the disk holds nothing, so that work is saved by the first autosave.
+    JOB.rev = rev;
+    JOB.saved = jobPageHasWork() ? JOB_UNSAVED_MARK : jobSnapshot();
+    const last = lst.view.last;
+    if (last && last.exists === true && typeof last.name === 'string' && last.name !== '' && !jobPageHasWork()) {
+      const o = await jobOpenNamed(last.name, true);
+      if (o.ok) {
+        jobBannerSet({ type: 'loaded', label: jobLabelFa(JOB.slot, jobName), when: jobWhenFa(o.d.job.saved_at), extra: o.extra, actions: [] });
+        logAction(`آخرین کار بازشده («${o.d.name}») با ${components.length} قطعه خودکار بارگذاری شد.`);
+      } else {
+        jobBannerSet({ type: 'text', kind: 'warn', text: `آخرین کار بازشده («${last.name}») بارگذاری نشد: ${o.why}`, actions: [{ label: 'کارهای ذخیره‌شده…', fn: () => jobPickerToggle(true) }] });
+      }
+    }
+  } catch (e) {
+    JOB.hold = 'unread'; JOB.saved = JOB_UNSAVED_MARK;
+    jobBannerSet({ type: 'text', kind: 'bad', text: 'بارگذاری خودکار کار با خطا ناتمام ماند و ذخیرهٔ خودکار خاموش است: ' + String((e && e.message) || e), actions: [] });
+  } finally {
+    JOB.booted = true;
+    JOB.seen = jobSnapshot();
+    jobRenderState(JOB.seen);
+    jobRenderFrame();
+  }
+}
+// «خواندن دوباره»: the start-up read failed (the server was busy or a STOP superseded it, the file was locked) and the page holds autosave off; this reads again, exactly as at start-up. Nothing is
+// written by it. Refused while another action runs, and when there is no read hold to leave.
+async function jobRetryBoot() {
+  if (JOB.op || JOB.hold !== 'unread') return false;
+  JOB.op = true;
+  try {
+    JOB.hold = ''; JOB.booted = false;
+    jobBannerClose();
+    await jobBoot();
+  } finally { JOB.op = false; jobRenderState(JOB.seen); }
+  return true;
+}
+// What boot() wires: the clock, and the two events after which a change must not be left waiting.
+function jobStart() {
+  setInterval(jobTick, JOB_TICK_MS);
+  try {
+    document.addEventListener('visibilitychange', () => { if (document.hidden) jobFlushSoon(); });
+    window.addEventListener('beforeunload', e => {
+      // A change not yet on the disk (or an autosave still out) when the page closes: the browser asks first. A page that cannot save (a hold) asks too.
+      // (A hold with nothing on the page to lose, such as a list that could not be read at start-up, asks nothing.)
+      if (JOB.booted && (JOB.inflight || (jobDirtyNow() && (JOB.hold === '' || jobPageHasWork())))) { e.preventDefault(); e.returnValue = ''; }
+    });
+  } catch (e) {}
+  return jobBoot();
+}
+// === JOB END ===
 
 function toggleSideFilter(side) {
   currentSideFilter = side;
@@ -14846,6 +15698,7 @@ function handleFileUpload(ev) {
 let jobName = '';
 function processCSVFile(file) {
   jobName = file.name;
+  JOB.slot = '';   // a CSV is a new job: it is no longer the named job the page had open
   document.getElementById('csvFileName').textContent = file.name;
   const reader = new FileReader();
   reader.onload = function(e) {
@@ -15423,6 +16276,9 @@ async function boot() {
     updateUI(s);
   } catch (e) {}
   prdReadModes();   // which run modes the server runs (a GET; never rejects), so the card can grey out the others (plan step 19)
+  // P2: read the saved job back and put it on the page (reads only: nothing is sent to any machine address and nothing moves). Not awaited: the page stays usable while it reads,
+  // and autosave stays OFF until the read is over, so an empty page can never overwrite a saved job.
+  try { jobStart(); } catch (e) { console.warn('jobStart', e); }
 
   // Periodic status poll. A tick is skipped while the last poll is still unanswered: a server
   // busy in a long route would otherwise collect one more request per second until the

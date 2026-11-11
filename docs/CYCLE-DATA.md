@@ -21,9 +21,10 @@ safety function.
 | `feeders.json` | the server | `/api/feeder/*` routes only | no (each route reads it; its start-up state is journalled) |
 | `cycle.json` | the server | `/api/cycle/*` routes only | yes: its Z timing model is loaded, and `/api/cycle/z-timing/set` changes it live |
 | `frame-checks.json` | the server | `POST /api/frame/check` only (P1, 2026-11-11) | no (each route reads it). A **measurement series** (the newest 200 reference checks), machine data, not configuration: see «The frame and the reference check» |
+| `job.json`, `jobs/` | the server | the `/api/job/*` and `/api/jobs/*` routes only (P2, 2026-11-11) | yes, by the **page** (not the server): the page autoloads the working copy and the last-opened job. The **placement job**: components, assignments, the taught board origin and its frame: see «The placement job» |
 
 The files are beside `machine-state.json` and are gitignored (`.gitignore`: `/feeders.json`, `/cycle.json`, `/frame-checks.json`, their
-`.bak` copies and the `.<leaf>.<guid>.tmp` temporary copies). All are machine data. None is in the repository.
+`.bak` copies and the `.<leaf>.<guid>.tmp` temporary copies; and, from P2, `/job.json`, `/job.json.bak`, `/.job.json.*.tmp`, `/job.json.unreadable-*` and `/jobs/`, see «The placement job»). All are machine data. None is in the repository.
 
 ### How the files are read and written
 
@@ -956,6 +957,122 @@ The same audit of the other writers of `nozzle-calibration.json`:
 ⚠ **Residuals, unchanged and not softened:** the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced
 travel limit (the soft limits live only in this host); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven. A stable frame id is a comparison, not a protection.
 
+## The placement job: autosave, named jobs and the origin's frame (P2, 2026-11-11: «the board's saved place stays saved»)
+
+**What was wrong.** The job (the component list with its feeder and nozzle assignments, the taught board origin, the flips, the panel, the fiducials) lived only in the page. The one explicit save wrote
+`job.json`; a reload, a crash or a closed tab lost everything since, there was one slot and no way to keep a second board, and the taught origin carried no record of the gantry frame it was taught in, so a job
+loaded after a Reset or a restart could not say whether its origin was still in the frame it was taught in. **What P2 does:** every change reaches the disk by itself, jobs have names, the page puts the last job back at
+start-up, and the origin stores the frame it was taught in. It **moves nothing, sends no datagram to any machine address and calls no controller**; it reads and writes files in the server's folder and
+nothing else, and it was **not run on the machine** (tests below).
+
+### What it reads, what it writes, what it moves
+
+| | |
+|---|---|
+| reads | `job.json`, `jobs/*.json`, `jobs/.last.json` (by the routes below) |
+| writes | `job.json` (+ `.bak`), `jobs/<name>.json` (+ `.bak`), `jobs/.kept/*`, `jobs/.last.json`, `job.json.unreadable-<12 hex>`; the journal (`job.saved`, and `config.changed` for an open, a rename, a delete and a forced replace) |
+| moves | **nothing**: no gantry, nozzle, valve, feeder or conveyor, no ZMC call, no UDP datagram to `:1000` or `:2000`. At start-up the page calls `GET /api/jobs/list` and `GET /api/job/load` and, only when there is no working copy and the page holds nothing, `POST /api/jobs/load` for the last-opened job (which **writes** `job.json` from that file and nothing else) |
+
+### Files
+
+| file | holds | written by |
+|---|---|---|
+| `job.json` | the **working copy**: what the page last saved. The page reads it at start-up | `POST /api/job/save` (the page's autosave and the explicit save), `POST /api/jobs/load`, `POST /api/jobs/save` |
+| `job.json.bak` | the content `job.json` had before its last change: **one generation** | the same writes |
+| `job.json.unreadable-<12 hex>` | a copy of a `job.json` that was **read** and cannot be used (not UTF-8, not JSON, not an object), made once, so the next write cannot take the evidence. **A file over the limit or one that cannot be read at all (locked, no permission) gets no copy** (see `job_too_large` and `job_unreadable` below): there the file itself is the only evidence and it is untouched | `GET /api/job/load` |
+| `jobs/<name>.json`, `.bak` | a **named job**, and the content it had before its last overwrite | `POST /api/jobs/save` (and rename moves both) |
+| `jobs/.kept/<label>.<reason>-<UTC time>-<12 hex of the SHA-256>.json` | a copy of bytes a route was about to destroy: `working.replaced` (an open over a working copy no named job holds), `working.forced-over` (a `force=1` save over a working copy that is neither empty nor held by a named job), `<name>.deleted` and `<name>.deleted-bak` (a delete), `<name>.bak-replaced` (a rename over a leftover `.bak`). **Never overwritten, never pruned by the server** | `POST /api/jobs/load`, `/delete`, `/rename`, and `POST /api/job/save` with `force=1` |
+| `jobs/.last.json` | `{name, at_ticks, how}`: the last job opened or saved as, which the page puts back at start-up | `/save`, `/load`, `/rename`, `/delete` |
+
+All are gitignored (`.gitignore`) and are **machine data**, not source. Writes are atomic (a dotted temporary copy beside the file, flushed, then `File.Replace` keeping the `.bak`; an interrupted write leaves the old file whole).
+**The body is stored exactly as the page sent it** (UTF-8, no byte-order mark added): `saved_at`, `name` (the CSV's file name), `slot` (the named job the page has open, or `""`), `board_origin`
+(`{x, y, frame}` with `frame` = `{datum_id, datum_source, taught_at}`, or `null`), `flip_x`, `flip_y`, `panel`, `fiducials`, `components`. A job saved before P2 has no `frame` in its origin and loads exactly as it was.
+
+### Routes
+
+None moves anything. All but the list are refused while a run is running or pausing (`run_busy`, the busy gate: they are **not** on the allowlist); `GET /api/job/load` and `GET /api/jobs/list` are, so the page can read while a run runs.
+A refusal is `Send-Refusal` with a code below; no route writes after a refusal. A name travels in the query, decoded as UTF-8 by the server itself (`Get-JobQuery`: `+` is a plus, the first value of a repeated key wins).
+
+| route | query | effect |
+|---|---|---|
+| `POST /api/job/save` (legacy, kept) | `kind` (`auto` or `manual`), `base`, `force` | writes the **working copy**. The body is a JSON object, at most 8 MiB. `base` is the revision the page last read or wrote: `""`/absent = no check (what the legacy caller always did), `none` = «I saw no working copy», or 64 lower-case hex digits (the SHA-256 of the file's bytes). A file that is not what `base` names is **not overwritten** (`job_changed_elsewhere`, with `current_rev`) unless `force=1`. **`force=1` replaces another writer's version on purpose, so the version it displaces is first copied to `jobs/.kept/working.forced-over-…`** (no copy when the file is empty (`{}`) or a named job already holds exactly those bytes) **and nothing is written (`job_keep_failed`) when that copy cannot be made** (a full disk, a file that is locked or over the limit). Bytes identical to the file's are not written again (so the `.bak` is not pushed out). Answers `{success, kind:"job_save", rev, bytes, modified, kept}` (`kept` = where the displaced version went, `""` when nothing was kept). An autosave is journalled at most once every 30 s; a manual save always; a forced replace that kept a version also writes a `config.changed` row (`what = job_replace_forced`) |
+| `GET /api/job/load` (legacy, kept) | none | the working copy's bytes as stored, with its revision in the **`X-Job-Rev`** header; no file is `{}` as it always was. A file that cannot be used is refused, and the code says **which of three things it is, because what was kept differs**: `job_working_unusable` (its bytes were read and are not UTF-8, not JSON or not an object: a copy is made beside it), `job_too_large` (over the limit: not read, **no copy**), `job_unreadable` (locked or no permission: **no copy**). In the last two the file is the only evidence and is untouched |
+| `GET /api/jobs/list` | none | `{jobs:[{name, bytes, modified}] (at most 200, by name), count, truncated, last:{name, at, how, exists}\|null, working:{exists, bytes, modified, rev, problem}, limits, dir, kept_dir}`. No file is parsed |
+| `POST /api/jobs/save` | `name`, `overwrite=1` | writes `jobs/<name>.json`, then the **working copy** with the same bytes, then the last-opened pointer. A name that is taken (compared **case-insensitively**, as Windows does) is refused (`job_exists`) unless `overwrite=1`, and the previous content stays as `.bak`. If the named file is written and the working copy is not, the save stands and says so (`working_ok:false`) |
+| `POST /api/jobs/load` | `name` | opens a named job: its bytes become the working copy and the last-opened job. The working copy's previous content is **kept first** in `jobs/.kept/` when no named job holds exactly those bytes, and the open is refused (`job_keep_failed`) if that copy cannot be made. A job that cannot be used is refused with nothing changed. Answers the name, the revision and the job |
+| `POST /api/jobs/rename` | `from`, `to` | renames the job and its `.bak`; a taken name is refused (`job_exists`); a change of case only is allowed; the last-opened pointer follows |
+| `POST /api/jobs/delete` | `name` | **a hiding, never a loss**: the job's bytes (and its `.bak`) are copied to `jobs/.kept/` first, and the delete is refused (`job_keep_failed`) with the job untouched if the copy cannot be made |
+
+A GET to a POST route falls through to the server's 404. **A job name** is 1 to 60 characters: letters of any script, combining marks, digits, space, `-` `_` `.` `(` `)` and the Persian half-space; it starts with a letter or a digit, does
+not end with a space or a dot, has no `..`, is Unicode normal form C, and is not a Windows device name (`con`, `prn`, `aux`, `nul`, `com1`…`com9`, `lpt1`…`lpt9`, with or without an extension). The path is built from the validated name and must lie
+**directly inside** `jobs/` and be exactly `<name>.json` (a second check behind the name rules, tested alone). At most **200** named jobs and **8 MiB** a job.
+
+**Refusal codes** (each has a Persian sentence in the page's `REFUSAL_CODE_FA`; the page test reads the codes out of the server's text and fails on one with no sentence, and on a sentence for a code the server does not use): `job_name_invalid`,
+`job_exists`, `job_not_found`, `job_too_many`, `job_too_large`, `job_unreadable`, `job_working_unusable`, `job_not_utf8`, `job_not_json`, `job_not_object`, `job_base_invalid`, `job_changed_elsewhere`, `job_write_failed`, `job_keep_failed`.
+
+**Journal.** `job.saved` (the working copy's autosave and manual save, and a named save) carries the file, `how` (`autosave`, `manual`, `named`), the SHA-256, the size in bytes and the job's name;
+`config.changed` with `what` = `job_open`, `job_rename`, `job_delete` or `job_replace_forced` records those four (the last carries `file`, `kept` and the SHA-256 of the new bytes, and is written only when a version was kept; docs/JOURNAL.md).
+
+### The page: what the operator sees
+
+- **Autosave.** The page compares the job with what the disk holds every 500 ms. A change that has stayed still for **1.5 s** is sent (`kind=auto`, with `base`). **One request in flight, always**: a change made meanwhile waits for the answer.
+  A page nobody has touched sends nothing (it matches the disk). ⚠ **A page the operator empties on purpose is a change like any other and is saved as an empty job**; there is no guard, and the previous version is then only in `job.json.bak` (one generation) or in a named job (see «What it does not do»). The chip beside the job's name says what is true: «✓ ذخیره‌شده hh:mm», «در حال ذخیره…», «تغییر ذخیره‌نشده», «در حین اجرا ذخیره نمی‌شود» (a run is running: saved after it), or in red «ذخیرهٔ خودکار انجام نشد» (short, with the reason in its tooltip) and that it will be tried again.
+  **A failure is never silent**: a red chip, a red banner under the bar with the whole reason, one line in the action log and one toast (the log line and the toast not repeated for the same failure; a banner the operator closed does not come back for the same reason). When the failure is over the banner that stood before it comes back. The retry waits 5 s, then doubles to 60 s, and stops waiting when the disk works again.
+  **`run_busy` is waiting, not failing, and it waits for the run to END** (the run block's last answer: running or pausing), not on a timer: the server journals every refused write, so a request every few seconds for the length of a run would be a row each time. One request is made, then silence; the first request after the run ends goes by itself. A page that cannot tell whether a run is going sends as ever.
+  A save whose answer is lost (the server may have written it) is recognised afterwards by the revision of the disk equalling the SHA-256 of what the page sent, so the page does not treat its own write as another window's. A page that is hidden sends at once; **closing** it with a change not on the disk (or a save out) makes the browser ask first (nothing is sent on close).
+- **A conflict is a hold, not a loss.** If the disk's working copy is no longer what the page read (another window saved), the server refuses and the page **stops autosaving**, shows a red chip and a banner with two ways out, **each asking first**: *load the disk's version* (this page's unsaved changes go) or *replace with this page* (`force=1`; **the disk's version is first copied to `jobs/.kept/` and nothing is written if that copy cannot be made**; it also stays as `job.json.bak` until the next write). Nothing is chosen for the operator.
+  The same hold stands at start-up when the page was given work (a CSV, a teach) before the disk's copy was read, when the saved job could not be read at all, and when the start-up read itself threw. A hold that is a failed **read** has a third button, **«خواندن دوباره»**, which reads exactly as at start-up and writes nothing (it does nothing under any other hold).
+- **Start-up (autoload).** The page reads the list and the working copy and puts the job back **without sending anything to any machine address and moving nothing**. If there is no working copy and the page holds nothing, the last-opened job is opened. The banner says
+  «آخرین کار بارگذاری شد: <name>، ذخیره‌شده <time>، مرجع: <frame state>». **Loading never clears a taught origin silently**: a load (or an open) that would replace or clear the origin the page holds asks first, names the origin
+  (`X=… Y=… mm`) and says it must be taught again; declined, nothing changes.
+- **The picker «کارهای ذخیره‌شده…»**: list (name, size, time UTC, marks for the open job and the last opened), open, save as, rename, delete. A name that is taken asks before it is overwritten; a delete asks and says the file is **kept** in `jobs/.kept/`, not erased; an open asks when it
+  would replace work the page holds, naming the copy that will be kept. A row acts on the job it showed when it was drawn (a list that has changed since cannot make a button open another job). The explicit «ذخیره‌ی کار» writes the working copy **and**, when a named job is open, that job (`overwrite=1`) — an **autosave never writes a named job**. It reads the list first: a named job that is gone from the disk (deleted or renamed from another window) is **not made again** (the page drops the name and says so), and when the list cannot be read the named half is not attempted and the operator is told twice (an alert and a line in the log). A named half the server refuses is told the same two ways. «ذخیره با این نام» whose named file was written but whose working copy (`job.json`) was not (`working_ok:false`) says so in amber instead of «saved», logs it, and leaves the page unsaved so the autosave tries again. A load, or a start-up, that finds the working copy naming a job the disk no longer holds puts the job back **without** that name (and says so in the banner).
+
+### The origin and its frame
+
+The board origin is **taught by eye** (the top camera centred on the CAD zero) and stored with the frame the status named at that moment: `board_origin.frame = {datum_id, datum_source, taught_at}` (P1's stable id for a home-switch frame). It is an **optional** job field.
+**On every load and at every use** the page compares it with the frame in force through the page's one comparison (`datumFrameVerdict`, the DFR block of P1; no id is compared by hand, and `test_frame_page.mjs` forbids it). The states, in Persian on the origin card, the run card, the start question and the banner:
+
+| state | says | when |
+|---|---|---|
+| no origin | — | there is no origin |
+| **«مرجع نامعلوم»** | the origin has no frame (a job from before P2, or taught when no frame was known): it cannot be compared; teach it again to store one | `frame` absent |
+| «Home نشده؛ قابل مقایسه نیست» (neutral grey, not an alarm) | no datum is in force now (not homed, or forgotten after a STOP): there is nothing to compare with, and it says «after Reset it is compared» | origin has a frame, no live datum |
+| «همان قاب» (green) / «همان قاب (بدون امضا)» (amber) | the frame in force is the one the origin was taught in; «unsigned» is said so | the shared verdict says same |
+| **«قاب دیگر»** (red) | the origin was taught in another frame; positions on the board may be shifted; the text says **nothing was shifted, re-based or refused** | the shared verdict says different |
+
+**A different frame is a warning, never a refusal and never a silent re-base:** nothing is shifted, cleared or re-taught. The run plan's schema is strict and **has no field for it** (`rplJobText` is untouched), so `/api/run/check` and the executor do not see it: the warning is on the **page only**: the chip, the banner, a line in the start question, and a **question at the nine places where the origin is used** (below).
+
+**The frame at the points of use (a question, not a refusal).** Where the page moves the gantry to a point worked out from the origin (`move`: «رفتن به مبدأ برد», the visit of a part, a mark, the tip) or stores a number worked out from it (`write`: a verified position, the panel's pitch, a mark, a part added at the camera) it asks **before anything is sent or changed** (`jobUseGate`; 9 call sites, each with a test that fails when its question is removed). `other` (taught in another frame) is asked before both kinds, with the E-Stop sentence before a move; `unknown` (no frame stored, every job from before P2) before a **write** only, because a write keeps the shift for good while a move only goes where the origin says. The operator may always go on, and the answer «go on» is remembered **per kind** until the origin, its frame or the frame in force changes, so a loop over forty parts asks once. A declined question sends nothing and logs «… انجام نشد». If the question itself cannot be worked out the move is not stopped (it is a belief-check, not a stop; nothing here refuses a motion on its own).
+
+**Every visible line that says «همان قاب» carries what is known about how closely Home repeats** (the banner, the note under the origin, the run card; the chip's tooltip is not enough, a touch screen never shows it): «تکرارپذیری Home اندازه‌گیری نشده است» by default, and the reference check's own words when P1's summary says measured. The words are P1's (`frmRepeatText`), not a constant kept here; an answer that is missing, has a problem or throws is never taken as a measurement.
+«Same frame» means the same Home corner to within a repeatability that is **NOT MEASURED** (the reference check, above); it does not say the origin is still where the board is. A job file edited by hand may carry a frame that was never true; the page reads it as written.
+
+### What it does **not** do
+
+- It does not protect against a wrong origin: the origin is a human's eye on a camera, and the frame is a belief.
+- No history: `job.json.bak` and a named job's `.bak` hold **one** generation; `jobs/.kept/` grows without bound and is never pruned. History, restore and export are P3.
+- **Named jobs are not in the journal's version archive, and not in the daily configuration backup.** The journal service keeps every version of `job.json` (the working copy) and `config-YYYYMMDD.zip` lists `job.json` and `job.json.bak` only (`CONFIG_FILES` in `journal_store.py`); `jobs/`, `jobs/.kept/` and `jobs/.last.json` are in neither. A named job has its `.bak` and a journal row with the SHA-256 of what was written, not a copy of every version (P3). A disk that dies takes the named jobs with it.
+- **An emptied page is saved as an empty job** (the operator removed every part and cleared the origin on purpose): there is no guard, and the version it replaces is in `job.json.bak` for one save and in a named job only if one was saved. C34 in `scripts/test_job_page.mjs` records the behaviour as it is, not as a guarantee.
+- **`Save-JobNamed` (a save under a name, and the named half of «ذخیره‌ی کار») writes the working copy by a forced write that keeps nothing.** The page has just written those very bytes under a name, so what it displaces is the page's own earlier autosave; but a **newer working copy written by another window that this page has not yet noticed** would be replaced with only the `.bak` behind it. The route that asks the operator (`force=1` on `/api/job/save`) keeps the displaced version; this one does not. **Open**, not changed in this round.
+- **A frame question is a belief-check on a taught origin, not a safety function.** It asks where the origin is used; it does not know where the board is. The vendor boards acknowledge nothing, so a Z height or a gantry position the page believes is a belief.
+- The server does not read the job's content beyond «a JSON object»: a hand-edited file with no `components` loads as an empty job, and the page's next autosave would write that (the previous content is in the `.bak`).
+- CSV import still replaces the component list without asking (as before P2); the job is then autosaved with the new content, and the previous working copy is in `job.json.bak` for one save.
+- Not verified: Windows PowerShell 5.1 (the code is written in its dialect), a real browser, anything on the machine, and the Persian wording has not been read by a native reader.
+
+### Decisions and assumptions taken for hamed (P2)
+
+1. **Autosave writes the working copy only, never a named job.** A named job changes only on an explicit save, so a name is a promise. Say if autosave should also write the open named job.
+2. **A conflict stops autosave until the operator chooses.** The alternative (last writer wins) is what the legacy route did, and is exactly the silent loss P2 is about.
+3. **A different frame warns and does not refuse**, as you required; the warning is page-side only because the plan has no field. Say if the run plan's schema should carry the origin's frame.
+4. **A delete is a hiding** (`jobs/.kept/`), and so is an open over a working copy no named job holds. `jobs/.kept/` is never pruned: a decision for you.
+5. **Names are compared case-insensitively** (Windows does); `Board-A` and `board-a` are one job.
+6. **Last opened is remembered on the server** (`jobs/.last.json`), not in the browser, so another browser on the same PC puts the same job back.
+7. **8 MiB, 200 jobs, 60 characters** are the limits (`Get-JobLimits`): chosen, not measured; the 5000-placement plan limit is far below 8 MiB.
+
+⚠ **Residuals, unchanged and not softened:** the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced
+travel limit (the soft limits live only in this host); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven. A saved job is data: it holds positions taught by eye and a frame that is a belief, and it moves nothing.
+
 ## Open for the server (found in the step 16 review, outside that step's files)
 
 - **`/api/status` has no flag for a gantry move still awaiting its read-back.** `Start-GantryMoveTo` sets `$script:gantryTarget`
@@ -1158,3 +1275,10 @@ the Home repeatability actually is.
 position read's pulses, the journal archive, the allowlist, and on the page two refusal sentences, the unpooled-check note, the explanation of «stable» and the unsigned notes): **all 42 caught on the first run**, and 33 of the first
 round's 35 re-run on the changed tree, all caught (the other two were rewritten by this round's code). Details, and the two caveats (one breakage is caught by the test that runs the real function and not by the one that stubs it;
 the archive one fails as a crash), in `docs/SAFETY-RESIDUALS.md`, 2026-11-11 (P1, review round).
+
+**P2 (the placement job, 2026-11-11).** `scripts/test_job_store.ps1` (142 checks, `pwsh -NoProfile -File scripts/test_job_store.ps1`) runs the server's own job functions on a temporary folder: the names that are accepted and a long list that are refused,
+the query decoding, the path (and its second check on its own, the name rules stubbed), the bodies and the size cap, the atomic write (an interrupted swap, a retried swap), the base/revision matrix, named save / open / rename / delete with the `.bak`, `.kept` and the pointer, the list at and past its limit,
+concurrent writers in runspaces of their own, a job saved before the origin carried a frame, the routes' source order, and (fix round) the forced replace that keeps what it displaces (and refuses when it cannot, when the file is locked or over the limit, when the write fails after the copy, and at the `{}` / three-byte boundary), the three working-slot refusals, the failure paths of open, rename and delete, the limits at exactly their value, and the list's own sort against a worst-order hand-over. `scripts/test_job_page.mjs` (295 checks, `node scripts/test_job_page.mjs [page]`) runs the page's JOB block alone (the pure part)
+and then the whole page in a node vm against a stand-in DOM, a fake clock and a fake job server (boot with every disk state, autosave timing, one in flight, failure and retry, the conflict hold and each way out, lost answers, `run_busy`, the picker, every question and its refusal, the frame states from P1's fixture, the banner and the chips; and, from the fix round, the nine frame questions, the words about Home's repeatability on every line, a job with every field away from its default round-tripping, the hold guards of the explicit actions, the start-up catch and retry, a named half or working copy not written, a vanished name at boot, load and explicit save, and the small things a cosmetic-looking breakage takes away). `scripts/test_cycle_http.ps1` section (10)
+(216 checks in the file) drives the routes over real HTTP against the machine simulator, with a Persian name over the wire, and checks that nothing was sent to any controller and what the journal recorded. Adjusted, none weakened: `test_event_log.ps1`, `test_run_busy_allowlist.ps1`, `test_run_page.mjs`.
+**Mutation check (P2):** 70 page and 71 server one-line breakages on a `tar` copy; the first run left 2 and 12 standing (the page's second a placeholder that became real), and each real gap got a check: all 70 page breakages are caught, and 70 of 71 server ones (the 71st is an equivalent mutant). The list, the gaps and what is not covered are in `docs/SAFETY-RESIDUALS.md`, 2026-11-11 (P2). **Fix round:** 66 more page and 33 more server breakages on a `tar` copy; 51 and 27 caught on the first run, the 15 and 6 survivors each got a check, and all are caught on the final tests (`docs/SAFETY-RESIDUALS.md`, 2026-11-11 (P2, fix round)).

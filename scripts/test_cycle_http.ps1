@@ -145,7 +145,9 @@ function Call([string]$method, [string]$path, $body = $null, $headers = $null) {
     $txt = [System.Text.Encoding]::UTF8.GetString($bytes)
     $obj = $null
     try { $obj = $txt | ConvertFrom-Json } catch { }
-    return @{ code = [int]$res.StatusCode; text = $txt; json = $obj; t0 = $t0; t1 = $t1; ms = ($t1 - $t0) }
+    $xrev = ''
+    try { $hv = $null; if ($res.Headers.TryGetValues('X-Job-Rev', [ref]$hv)) { $xrev = [string]@($hv)[0] } } catch { }
+    return @{ code = [int]$res.StatusCode; text = $txt; json = $obj; t0 = $t0; t1 = $t1; ms = ($t1 - $t0); xrev = $xrev; bytes = $bytes }
 }
 function WaitFor([scriptblock]$cond, [int]$ms = 20000) {
     $w = [System.Diagnostics.Stopwatch]::StartNew()
@@ -325,6 +327,8 @@ Check ([MachineSim]::VacuumOpens -eq 0 -and [MachineSim]::BlowOpens -eq 0 -and [
 
 # The files the read routes of the allowlist look at, in the test's own folder (none of them exists: the routes answer their empty state).
 $jobFile = Join-Path $simDir "job.json"
+# P2 (2026-11-11): the named jobs' folder, in the test's own folder too (the routes of the job store write only here).
+$jobsDir = Join-Path $simDir "jobs"
 $prodLogFile = Join-Path $simDir "production-log.jsonl"
 $prodCountFile = Join-Path $simDir "production-counters.json"
 $cal0 = (Get-SimServerValues @('cal')).cal
@@ -342,7 +346,7 @@ function Check-Stopped([string]$name, [string]$cause) {
 # =====================================================================================================================
 # (2) The busy allowlist, over HTTP: running, pausing, paused
 # =====================================================================================================================
-$scn = @{ name = 'busy'; world = @{ zModel = @(300.0, 60.0) }; limitS = 150; data = @{ plan = (Get-PlanText 1 12 4 $false); uid = $uidOf; jogMm = $jogMm; jogPx = $jogPx; jogPy = $jogPy }; client = @'
+$scn = @{ name = 'busy'; world = @{ zModel = @(300.0, 60.0) }; limitS = 150; data = @{ plan = (Get-PlanText 1 12 4 $false); uid = $uidOf; jogMm = $jogMm; jogPx = $jogPx; jogPy = $jogPy; simDir = $simDir }; client = @'
 $ka = Start-Storm 250
 $s = Call 'POST' '/api/run/start' $sync.plan
 $ok = WaitFor { $b = RunBlock; $null -ne $b -and $b.state -eq 'running' -and [string]$b.current.op -ne '' }
@@ -357,7 +361,7 @@ $busyCalls = @(
     @('POST', '/api/head/all-valves?state=1'), @('POST', '/api/head/purge'), @('POST', '/api/gantry-board/init'),
     @('POST', '/api/feeder/advance?id=3'), @('POST', '/api/pump?state=1'), @('POST', '/api/conveyor'), @('POST', '/api/clamp'), @('POST', '/api/rail'),
     @('POST', '/api/arm?on=1'), @('POST', '/api/calibration/save'), @('POST', '/api/calibration/apply-offsets'), @('POST', '/api/cycle/set'), @('POST', '/api/feeder/teach'),
-    @('POST', '/api/job/save'), @('POST', '/api/upload-csv'), @('POST', '/api/production/record'), @('POST', '/api/production/reset-counters'),
+    @('POST', '/api/job/save'), @('POST', '/api/jobs/save?name=busy-test'), @('POST', '/api/jobs/load?name=busy-test'), @('POST', '/api/jobs/rename?from=busy-test&to=busy-test2'), @('POST', '/api/jobs/delete?name=busy-test'), @('POST', '/api/upload-csv'), @('POST', '/api/production/record'), @('POST', '/api/production/reset-counters'),
     @('GET', '/api/io/inputs'), @('GET', '/api/board-reports'), @('POST', '/api/no-such-route'), @('POST', "/Api/Jog?axis=x&mm=$($sync.jogMm)"), @('POST', '/API/HEAD/VALVE?nozzle=1&type=vacuum&state=1')
 )
 $bad = New-Object System.Collections.ArrayList
@@ -366,12 +370,13 @@ foreach ($c in $busyCalls) {
     if (-not ($r.code -eq 200 -and $r.json.code -eq 'run_busy' -and $r.json.error -ceq 'Busy: a run is in progress - pause or stop it first')) { [void]$bad.Add(($c[0] + ' ' + $c[1] + ' -> ' + (Describe $r))) }
 }
 Rec ("(2) while the run is RUNNING, " + $busyCalls.Count + " routes off the allowlist (moves, Z, R, valves, feeders, the pump, ARM on, the datum, the saves, an unknown path, other letters) each answer run_busy with the stable text") ($bad.Count -eq 0) ($bad -join ' | ')
+Rec '(2) ... and the job routes that write (the working slot, save as, open, rename, delete) wrote nothing: no job.json and no jobs folder in the server''s folder' (-not [System.IO.File]::Exists((Join-Path $sync.simDir 'job.json')) -and -not [System.IO.Directory]::Exists((Join-Path $sync.simDir 'jobs'))) ('job.json ' + [System.IO.File]::Exists((Join-Path $sync.simDir 'job.json')) + ' jobs ' + [System.IO.Directory]::Exists((Join-Path $sync.simDir 'jobs')))
 $b = RunBlock
 Rec '(2) ... and the run went on: still running, not complete' ($b.state -eq 'running' -and [int]$b.done -lt [int]$b.total) ($b | ConvertTo-Json -Compress -Depth 3)
 $h = @($sync.headLog.ToArray()); $g = @($sync.gantryLog.ToArray()); $z = @($sync.zmcLog.ToArray())
 Rec '(2) ... and none of the frames those routes would have sent left: no jog MOVE, no valve open, no R turn of 100 steps, no purge, no feeder 3 advance' (($z -notcontains $px) -and ($z -notcontains $py) -and ($h -notcontains '001k') -and ($h -notcontains '00100a') -and ($h -notcontains '1022r') -and ($g -notcontains '013k') -and ($g -notcontains '013q')) ("zmc " + (($z | Select-Object -Last 4) -join ',') + " head " + (($h | Select-Object -Last 4) -join ',') + " gantry " + (($g | Select-Object -Last 4) -join ','))
 
-$readCalls = @(@('GET', '/api/status'), @('GET', '/api/run/status'), @('GET', '/api/feeders'), @('GET', '/api/cycle/data'), @('GET', '/api/machine'), @('GET', '/api/production/stats'), @('GET', '/api/calibration/get'), @('GET', '/api/head/z-log'), @('GET', '/api/job/load'), @('GET', '/'), @('GET', '/index.html'), @('GET', '/api/nozzle/tip-preview?nozzle=1&x=300&y=50'))
+$readCalls = @(@('GET', '/api/status'), @('GET', '/api/run/status'), @('GET', '/api/feeders'), @('GET', '/api/cycle/data'), @('GET', '/api/machine'), @('GET', '/api/production/stats'), @('GET', '/api/calibration/get'), @('GET', '/api/head/z-log'), @('GET', '/api/job/load'), @('GET', '/api/jobs/list'), @('GET', '/'), @('GET', '/index.html'), @('GET', '/api/nozzle/tip-preview?nozzle=1&x=300&y=50'))
 $bad = New-Object System.Collections.ArrayList
 foreach ($c in $readCalls) {
     $r = Call $c[0] $c[1]
@@ -379,7 +384,7 @@ foreach ($c in $readCalls) {
     $fine = $(if ($isPage) { $r.text.StartsWith('<!doctype html>') } else { $r.text -notmatch 'run_busy' -and $r.text.Length -gt 1 })
     if (-not ($r.code -eq 200 -and $fine)) { [void]$bad.Add(($c[0] + ' ' + $c[1] + ' -> ' + (Describe $r))) }
 }
-Rec ("(2) while the run is RUNNING, the " + $readCalls.Count + " reads of the allowlist (status, run status, feeders, cycle data, machine, production stats, calibration, Z log, job, the tip preview, the page) are answered") ($bad.Count -eq 0) ($bad -join ' | ')
+Rec ("(2) while the run is RUNNING, the " + $readCalls.Count + " reads of the allowlist (status, run status, feeders, cycle data, machine, production stats, calibration, Z log, job, the job list, the tip preview, the page) are answered") ($bad.Count -eq 0) ($bad -join ' | ')
 $ck = Call 'POST' '/api/run/check' $sync.plan
 Rec '(2) a plan check (a /api/run route) is let through while the run runs: it is answered, not run_busy, and it does not touch the run' ($ck.code -eq 200 -and $ck.json.code -ne 'run_busy' -and (RunBlock).state -eq 'running') (Describe $ck)
 $u = Call 'GET' '/api/job/load'
@@ -749,6 +754,155 @@ Rec '(9) the paused run is abandoned' ($ab.code -eq 200 -and $null -eq $ab.json.
 '@ }
 . $runScenario
 Check ($script:run.state -ceq 'cancelled' -and [MachineSim]::VacuumOpens -eq 0 -and [MachineSim]::PumpFrames -eq 0 -and [MachineSim]::Forbidden.Count -eq 0) "calread: the run ended abandoned, and nothing but air moves was sent"
+
+# =====================================================================================================================
+# (10) The placement job over HTTP: the working slot, the named jobs, the refusals (P2, 2026-11-11)
+# =====================================================================================================================
+# No run, no machine command: the job routes store a file the page sends and send nothing to any controller. The names go over the wire as the page
+# sends them (encodeURIComponent, UTF-8), so the server's own decoding of a Persian name with a half-space is exercised, not a stand-in's.
+$scn = @{ name = 'jobs'; world = @{}; limitS = 120; data = @{ simDir = $simDir }; client = @'
+$fa = -join ([char[]](0x0628, 0x0631, 0x062F, 0x200C, 0x06A9, 0x0627, 0x0631))
+$enc = [System.Uri]::EscapeDataString($fa)
+$u8 = New-Object System.Text.UTF8Encoding($false)
+$jobsDir = Join-Path $sync.simDir 'jobs'
+$z0 = @($sync.zmcLog.ToArray()).Count; $h0 = @($sync.headLog.ToArray()).Count; $g0 = @($sync.gantryLog.ToArray()).Count
+$j1 = '{"saved_at":"2026-11-11T00:00:00Z","name":"' + $fa + '","components":[{"ref":"R1"}],"board_origin":{"x_mm":10.5,"y_mm":20,"frame":{"id":"a1b2","source":"home_switch"}}}'
+$e = Call 'GET' '/api/job/load'
+Rec '(10) no working job: /api/job/load answers {} as it always did, with no revision header' ($e.code -eq 200 -and $e.text.Trim() -ceq '{}' -and $e.xrev -eq '') (Describe $e)
+$s1 = Call 'POST' '/api/job/save?kind=auto&base=none' $j1
+Rec '(10) the page''s first autosave (base=none) is written: success, the revision is the SHA-256 of the bytes sent' ($s1.code -eq 200 -and $s1.json.success -eq $true -and [string]$s1.json.rev -match '^[0-9a-f]{64}$') (Describe $s1)
+$sha = [System.Security.Cryptography.SHA256]::Create()
+$want = ([System.BitConverter]::ToString($sha.ComputeHash($u8.GetBytes($j1))) -replace '-', '').ToLowerInvariant()
+Rec '(10) ... and that revision is the hash of the exact bytes (UTF-8, Persian intact)' ([string]$s1.json.rev -ceq $want) ([string]$s1.json.rev + ' vs ' + $want)
+$l1 = Call 'GET' '/api/job/load'
+Rec '(10) /api/job/load returns the bytes as saved and X-Job-Rev says the same revision' ($l1.code -eq 200 -and $u8.GetString($l1.bytes) -ceq $j1 -and $l1.xrev -ceq $want) ((Describe $l1) + ' xrev ' + $l1.xrev)
+$s2 = Call 'POST' ('/api/job/save?kind=auto&base=' + ('0' * 64)) '{"name":"other window"}'
+Rec '(10) a save whose base is not the file''s revision is refused (job_changed_elsewhere) with the file''s revision, and the file is unchanged' ($s2.json.code -eq 'job_changed_elsewhere' -and [string]$s2.json.current_rev -ceq $want -and $u8.GetString((Call 'GET' '/api/job/load').bytes) -ceq $j1) (Describe $s2)
+$s3 = Call 'POST' ('/api/job/save?kind=auto&base=' + $want) ($j1 -replace 'R1', 'R2')
+Rec '(10) a save with the right base is written, and the previous content is job.json.bak' ($s3.json.success -eq $true -and [System.IO.File]::Exists((Join-Path $sync.simDir 'job.json.bak')) -and $u8.GetString([System.IO.File]::ReadAllBytes((Join-Path $sync.simDir 'job.json.bak'))) -ceq $j1) (Describe $s3)
+$s4 = Call 'POST' '/api/job/save' 'not json'
+Rec '(10) a body that is not JSON is refused with the text the route always gave, and the file is untouched' ($s4.json.error -ceq 'Job is not valid JSON' -and $s4.json.code -eq 'job_not_json') (Describe $s4)
+$s5 = Call 'POST' '/api/job/save' '[1,2]'
+Rec '(10) a JSON array is not a job (job_not_object)' ($s5.json.code -eq 'job_not_object') (Describe $s5)
+
+# ---- named jobs
+$n1 = Call 'POST' ('/api/jobs/save?name=' + $enc) $j1
+Rec '(10) save as: a name with Persian letters and a half-space is accepted and answered back as sent' ($n1.code -eq 200 -and $n1.json.success -eq $true -and $n1.json.name -ceq $fa -and [System.IO.File]::Exists((Join-Path $jobsDir ($fa + '.json')))) (Describe $n1)
+$ls = Call 'GET' '/api/jobs/list'
+Rec '(10) the list holds it (name intact), says it was the last one saved, and carries the working slot''s revision' ($ls.json.kind -eq 'job_list' -and @($ls.json.jobs).Count -eq 1 -and @($ls.json.jobs)[0].name -ceq $fa -and $ls.json.last.name -ceq $fa -and $ls.json.last.exists -eq $true -and [string]$ls.json.working.rev -match '^[0-9a-f]{64}$') (Describe $ls)
+$n2 = Call 'POST' ('/api/jobs/save?name=' + $enc) $j1
+Rec '(10) a second save under the same name is refused (job_exists), not overwritten' ($n2.json.code -eq 'job_exists') (Describe $n2)
+$n2b = Call 'POST' ('/api/jobs/save?overwrite=1&name=' + [System.Uri]::EscapeDataString($fa.ToUpperInvariant()) ) ($j1 -replace 'R1', 'R3')
+Rec '(10) overwrite=1 under the same name replaces it (the previous content is .bak)' ($n2b.json.success -eq $true -and [System.IO.File]::Exists((Join-Path $jobsDir ($fa + '.json.bak')))) (Describe $n2b)
+$bad = New-Object System.Collections.ArrayList
+$evil = @('..%2F..%2Fevil', '..%5C..%5Cevil', 'a%2Fb', 'a%5Cb', 'C%3A%5Cevil', '%2E%2E', '.hidden', 'x.', 'x%20', 'con', 'NUL.txt', 'a%3Ab', '%E2%80%AEevil', '%252e%252e%252fevil', 'a%00b', 'a%0Ab', ('a' * 61), '', 'a%2Bb', '.last')
+foreach ($ev in $evil) {
+    $r = Call 'POST' ('/api/jobs/save?name=' + $ev) $j1
+    if (-not ($r.json.code -eq 'job_name_invalid' -and $r.json.success -ne $true)) { [void]$bad.Add($ev + ' -> ' + (Describe $r)) }
+}
+Rec ('(10) ' + $evil.Count + ' names that are paths, device names, hidden, too long, empty or built to confuse are each refused (job_name_invalid)') ($bad.Count -eq 0) ($bad -join ' | ')
+$outside = @(Get-ChildItem -LiteralPath $sync.simDir -Recurse -Force -File | Where-Object { $_.Name -like '*evil*' })
+$inside = @(Get-ChildItem -LiteralPath $jobsDir -Force | ForEach-Object { $_.Name })
+Rec '(10) ... and nothing was written by them: no file named evil anywhere, the jobs folder holds only the job, its .bak and the last-opened pointer' ($outside.Count -eq 0 -and @($inside | Where-Object { $_ -ne ($fa + '.json') -and $_ -ne ($fa + '.json.bak') -and $_ -ne '.last.json' }).Count -eq 0) ('outside ' + ($outside | ForEach-Object { $_.FullName }) + ' inside ' + ($inside -join ','))
+$o1 = Call 'POST' ('/api/jobs/load?name=' + $enc)
+Rec '(10) open: the answer carries the job as stored (not re-written by the server), its revision and name, and it is now the working slot' ($o1.code -eq 200 -and $o1.json.success -eq $true -and $o1.json.job.components[0].ref -eq 'R3' -and $o1.json.job.board_origin.frame.id -eq 'a1b2' -and [string]$o1.json.rev -ceq (Call 'GET' '/api/job/load').xrev) (Describe $o1)
+$o2 = Call 'POST' '/api/jobs/load?name=nope'
+Rec '(10) opening a job that is not there is refused (job_not_found)' ($o2.json.code -eq 'job_not_found') (Describe $o2)
+$fb = 'bad' + [char]0x0646
+[System.IO.File]::WriteAllBytes((Join-Path $jobsDir ($fb + '.json')), [byte[]](0xFF, 0xFE, 0x41, 0x00))
+$o3 = Call 'POST' ('/api/jobs/load?name=' + [System.Uri]::EscapeDataString($fb))
+$cj = [System.IO.File]::ReadAllText((Join-Path $sync.simDir 'job.json'), [System.Text.Encoding]::UTF8)
+Rec '(10) a job file that is not UTF-8 is refused (job_not_utf8) and the working slot is not touched' ($o3.json.code -eq 'job_not_utf8' -and $cj.Contains('"R3"')) (Describe $o3)
+[System.IO.File]::WriteAllText((Join-Path $jobsDir ($fb + '.json')), '{"truncated":', $u8)
+$o4 = Call 'POST' ('/api/jobs/load?name=' + [System.Uri]::EscapeDataString($fb))
+Rec '(10) a corrupt (truncated) job file is refused (job_not_json), and a refused open leaves the working slot as it was' ($o4.json.code -eq 'job_not_json' -and ([System.IO.File]::ReadAllText((Join-Path $sync.simDir 'job.json'), [System.Text.Encoding]::UTF8)).Contains('"R3"')) (Describe $o4)
+$r1 = Call 'POST' ('/api/jobs/rename?from=' + $enc + '&to=renamed-1')
+Rec '(10) rename: done, and the old name is gone and the new one is listed, the last-opened pointer following it' ($r1.json.success -eq $true -and -not [System.IO.File]::Exists((Join-Path $jobsDir ($fa + '.json'))) -and [System.IO.File]::Exists((Join-Path $jobsDir 'renamed-1.json')) -and (Call 'GET' '/api/jobs/list').json.last.name -ceq 'renamed-1') (Describe $r1)
+$r2 = Call 'POST' ('/api/jobs/rename?from=renamed-1&to=' + [System.Uri]::EscapeDataString($fb))
+Rec '(10) rename onto a name that is taken is refused (job_exists)' ($r2.json.code -eq 'job_exists') (Describe $r2)
+$r3 = Call 'POST' '/api/jobs/rename?from=renamed-1&to=..%2Fx'
+Rec '(10) rename to a path is refused (job_name_invalid)' ($r3.json.code -eq 'job_name_invalid') (Describe $r3)
+$nb = Call 'POST' '/api/jobs/save?name=notjson' 'not json'
+$nc = Call 'POST' '/api/jobs/save?name=notobject' '[1,2]'
+Rec '(10) save as with a body that is not a JSON object is refused (job_not_json, job_not_object) and no file is written' ($nb.json.code -eq 'job_not_json' -and $nc.json.code -eq 'job_not_object' -and -not [System.IO.File]::Exists((Join-Path $jobsDir 'notjson.json')) -and -not [System.IO.File]::Exists((Join-Path $jobsDir 'notobject.json'))) ((Describe $nb) + ' | ' + (Describe $nc))
+# A GET must never change a job: the four writing routes are POST only (a link, a prefetch or a stray GET cannot delete, rename, open or save one).
+$wjBefore = [System.IO.File]::ReadAllText((Join-Path $sync.simDir 'job.json'), [System.Text.Encoding]::UTF8)
+$gets = @(@('/api/jobs/delete?name=renamed-1'), @('/api/jobs/rename?from=renamed-1&to=probe-x'), @('/api/jobs/load?name=renamed-1'), @('/api/jobs/save?name=probe-y')) | ForEach-Object { Call 'GET' $_[0] }
+Rec '(10) a GET to delete, rename, open or save falls through (404) and changes nothing: the job is still there, no probe file exists, the working slot is as it was' (@($gets | Where-Object { $_.code -ne 404 }).Count -eq 0 -and [System.IO.File]::Exists((Join-Path $jobsDir 'renamed-1.json')) -and -not [System.IO.File]::Exists((Join-Path $jobsDir 'probe-x.json')) -and -not [System.IO.File]::Exists((Join-Path $jobsDir 'probe-y.json')) -and ([System.IO.File]::ReadAllText((Join-Path $sync.simDir 'job.json'), [System.Text.Encoding]::UTF8)) -ceq $wjBefore) (($gets | ForEach-Object { [string]$_.code }) -join ',')
+$d1 = Call 'POST' '/api/jobs/delete?name=renamed-1'
+$kept = @(Get-ChildItem -LiteralPath (Join-Path $jobsDir '.kept') -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+Rec '(10) delete: the job is gone from the list and its bytes are kept under jobs/.kept (a delete hides, never loses)' ($d1.json.success -eq $true -and -not [System.IO.File]::Exists((Join-Path $jobsDir 'renamed-1.json')) -and @($kept | Where-Object { $_ -like 'renamed-1.deleted-*' }).Count -ge 1 -and ([string]$d1.json.kept) -like 'jobs/.kept/renamed-1.deleted-*') ((Describe $d1) + ' kept ' + ($kept -join ','))
+$d2 = Call 'POST' '/api/jobs/delete?name=renamed-1'
+Rec '(10) deleting it again is refused (job_not_found)' ($d2.json.code -eq 'job_not_found') (Describe $d2)
+$big = '{"x":"' + ('a' * 8388700) + '"}'
+$bg = $null
+try { $bg = Call 'POST' '/api/jobs/save?name=big' $big } catch { $bg = @{ code = 0; json = $null; text = [string]$_.Exception.Message } }
+Rec '(10) a body over 8 MiB is refused (job_too_large) or the connection is cut; either way no file is written' (($null -ne $bg.json -and $bg.json.code -eq 'job_too_large' -or $bg.code -eq 0) -and -not [System.IO.File]::Exists((Join-Path $jobsDir 'big.json'))) ((Describe $bg))
+# ---- the page's «replace with this page» (force=1) keeps what it displaces, over HTTP
+$wjPath = Join-Path $sync.simDir 'job.json'
+Remove-Item -LiteralPath $wjPath -Force -ErrorAction SilentlyContinue
+$aBody = '{"name":"window A","components":[{"ref":"A1"}]}'
+$bBody = '{"name":"window B","components":[{"ref":"B1"}]}'
+$cBody = '{"name":"window C","components":[{"ref":"C1"}]}'
+$fw0 = Call 'POST' '/api/job/save?kind=manual&base=none' $aBody
+$fwNo = Call 'POST' ('/api/job/save?kind=manual&base=' + ('0' * 64)) $bBody
+Rec '(10) a save over a version this page never read is refused (job_changed_elsewhere) WITHOUT force: nothing written, nothing kept' ($fw0.json.success -eq $true -and $fwNo.json.code -eq 'job_changed_elsewhere' -and $u8.GetString([System.IO.File]::ReadAllBytes($wjPath)) -ceq $aBody -and @(Get-ChildItem -LiteralPath (Join-Path $jobsDir '.kept') -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'working.forced-over-*' }).Count -eq 0) (Describe $fwNo)
+$fwSpell = @()
+foreach ($fv in @('0', 'true', 'yes', '', '11', '1x')) {
+    $fx = Call 'POST' ('/api/job/save?kind=manual&force=' + $fv + '&base=' + ('0' * 64)) $bBody
+    if ($fx.json.code -ne 'job_changed_elsewhere' -or $fx.json.success -eq $true -or $u8.GetString([System.IO.File]::ReadAllBytes($wjPath)) -cne $aBody) { $fwSpell += ('force=' + $fv + ' -> ' + (Describe $fx)) }
+}
+Rec '(10) only force=1 forces: force=0, true, yes, an empty value, 11 and 1x are all still a conflict (job_changed_elsewhere) and write nothing' ($fwSpell.Count -eq 0) ($fwSpell -join ' | ')
+$fw1 = Call 'POST' ('/api/job/save?kind=manual&force=1&base=' + ('0' * 64)) $bBody
+$forcedKept = @(Get-ChildItem -LiteralPath (Join-Path $jobsDir '.kept') -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'working.forced-over-*' })
+Rec '(10) force=1 replaces it, and the version it displaced (window A) is KEPT first: the answer names jobs/.kept/working.forced-over-..., the copy holds A byte for byte, job.json holds B' ($fw1.json.success -eq $true -and [string]$fw1.json.kept -like 'jobs/.kept/working.forced-over-*' -and $forcedKept.Count -eq 1 -and $u8.GetString([System.IO.File]::ReadAllBytes($forcedKept[0].FullName)) -ceq $aBody -and $u8.GetString([System.IO.File]::ReadAllBytes($wjPath)) -ceq $bBody) (Describe $fw1)
+$bRev = ([System.BitConverter]::ToString($sha.ComputeHash($u8.GetBytes($bBody))) -replace '-', '').ToLowerInvariant()
+$fw2 = Call 'POST' ('/api/job/save?kind=auto&base=' + $bRev) $cBody
+Rec '(10) the autosave that follows pushes A out of the .bak (one generation): the .bak now holds B and the displaced A is STILL in jobs/.kept' ($fw2.json.success -eq $true -and $u8.GetString([System.IO.File]::ReadAllBytes($wjPath + '.bak')) -ceq $bBody -and @(Get-ChildItem -LiteralPath (Join-Path $jobsDir '.kept') -File | Where-Object { $_.Name -like 'working.forced-over-*' }).Count -eq 1 -and $u8.GetString([System.IO.File]::ReadAllBytes($forcedKept[0].FullName)) -ceq $aBody) (Describe $fw2)
+$keptDirPath = Join-Path $jobsDir '.kept'
+Remove-Item -LiteralPath $keptDirPath -Recurse -Force
+[System.IO.File]::WriteAllText($keptDirPath, 'a file where the folder should be')
+$fw3 = Call 'POST' ('/api/job/save?kind=manual&force=1&base=' + ('0' * 64)) $aBody
+$cNow = $u8.GetString([System.IO.File]::ReadAllBytes($wjPath))
+Remove-Item -LiteralPath $keptDirPath -Force
+Rec '(10) force=1 when the displaced version cannot be kept (the .kept path is a file) is REFUSED (job_keep_failed): nothing written, job.json is still window C' ($fw3.json.code -eq 'job_keep_failed' -and $fw3.json.success -ne $true -and $cNow -ceq $cBody) (Describe $fw3)
+[System.IO.File]::WriteAllText($wjPath, '{}', $u8)
+$fw4 = Call 'POST' '/api/job/save?kind=manual&force=1' $bBody
+Rec '(10) force=1 over a job.json that holds only {} (nothing was ever saved there) does not make a copy: kept is empty, the write is made' ($fw4.json.success -eq $true -and [string]$fw4.json.kept -ceq '' -and $u8.GetString([System.IO.File]::ReadAllBytes($wjPath)) -ceq $bBody) (Describe $fw4)
+
+# ---- a working slot that cannot be used, over HTTP (the page's start-up read)
+[System.IO.File]::WriteAllBytes($wjPath, [byte[]](0xFF, 0xFE, 0x41, 0x00))
+$bc = Call 'GET' '/api/job/load'
+$unrC = @(Get-ChildItem -LiteralPath $sync.simDir -Force -File | Where-Object { $_.Name -like 'job.json.unreadable-*' })
+Rec '(10) /api/job/load over a job.json whose CONTENT is bad: the refusal job_working_unusable (a different code from a lock), the answer says a copy was kept beside job.json, the copy holds its four bytes, the file is unchanged, and there is no revision header' ($bc.json.code -eq 'job_working_unusable' -and [string]$bc.json.error -like '*job.json.unreadable-*' -and $unrC.Count -eq 1 -and [System.IO.File]::ReadAllBytes($unrC[0].FullName).Length -eq 4 -and [System.IO.File]::ReadAllBytes($wjPath).Length -eq 4 -and $bc.xrev -eq '') (Describe $bc)
+$bc2 = Call 'GET' '/api/job/load'
+Rec '(10) ... and reading it again makes no second copy (the same bytes are one copy)' ($bc2.json.code -eq 'job_working_unusable' -and @(Get-ChildItem -LiteralPath $sync.simDir -Force -File | Where-Object { $_.Name -like 'job.json.unreadable-*' }).Count -eq 1) (Describe $bc2)
+$fsOver = [System.IO.File]::Create($wjPath); $fsOver.SetLength(8388608 + 1); $fsOver.Dispose()
+$bc3 = Call 'GET' '/api/job/load'
+Rec '(10) /api/job/load over a job.json larger than 8 MiB: the refusal job_too_large, NOT read, and NO copy is made (the answer says so); the file is untouched' ($bc3.json.code -eq 'job_too_large' -and [string]$bc3.json.error -like '*no copy was made*' -and @(Get-ChildItem -LiteralPath $sync.simDir -Force -File | Where-Object { $_.Name -like 'job.json.unreadable-*' }).Count -eq 1 -and (Get-Item -LiteralPath $wjPath).Length -eq 8388609) (Describe $bc3)
+Remove-Item -LiteralPath $wjPath -Force
+
+# A named save that cannot write the working slot still stands, and says so (working_ok false): job.json is made a FOLDER, so the working write must fail.
+Remove-Item -LiteralPath (Join-Path $sync.simDir 'job.json') -Force
+[void][System.IO.Directory]::CreateDirectory((Join-Path $sync.simDir 'job.json'))
+$wf = Call 'POST' '/api/jobs/save?name=wfail' $j1
+Remove-Item -LiteralPath (Join-Path $sync.simDir 'job.json') -Recurse -Force
+Rec '(10) save as when the working slot cannot be written: the named job is written and the answer says working_ok false with the reason (the save stands, nothing is claimed that did not happen)' ($wf.json.success -eq $true -and $wf.json.working_ok -eq $false -and [string]$wf.json.working_why -ne '' -and [System.IO.File]::Exists((Join-Path $jobsDir 'wfail.json'))) (Describe $wf)
+$l2 = Call 'GET' '/api/status'
+Rec '(10) the server is still answering after all this' ($l2.code -eq 200 -and $null -eq $l2.json.error) (Describe $l2)
+Rec '(10) none of the job routes sent anything to the ZMC, the head board or the gantry board' (@($sync.zmcLog.ToArray()).Count -eq $z0 -and @($sync.headLog.ToArray()).Count -eq $h0 -and @($sync.gantryLog.ToArray()).Count -eq $g0) ("zmc " + @($sync.zmcLog.ToArray()).Count + "/$z0 head " + @($sync.headLog.ToArray()).Count + "/$h0 gantry " + @($sync.gantryLog.ToArray()).Count + "/$g0")
+'@ }
+. $runScenario
+Check ([MachineSim]::VacuumOpens -eq 0 -and [MachineSim]::BlowOpens -eq 0 -and [MachineSim]::PumpFrames -eq 0 -and [MachineSim]::Forbidden.Count -eq 0) "jobs: no valve, no pump and none of the frames the cycle never sends"
+# What the routes wrote to the journal (the simulator records Write-Journal): one row for each job the scenario opened, renamed and deleted, none for a refusal.
+$jjFa = -join ([char[]](0x0628, 0x0631, 0x062F, 0x200C, 0x06A9, 0x0627, 0x0631))
+$jjRows = @(Get-SimJournal 'config.changed' | Where-Object { [string]$_.data.section -ceq 'jobs' })
+$jjOpen = @($jjRows | Where-Object { [string]$_.data.what -ceq 'job_open' }); $jjRen = @($jjRows | Where-Object { [string]$_.data.what -ceq 'job_rename' }); $jjDel = @($jjRows | Where-Object { [string]$_.data.what -ceq 'job_delete' })
+Check ($jjOpen.Count -eq 1 -and [string]$jjOpen[0].data.file -ceq ('jobs/' + $jjFa + '.json') -and [string]$jjOpen[0].data.sha256 -match '^[0-9a-f]{64}$') "(10) the one successful open is journalled (config.changed, what job_open, the job's file and the SHA-256 of what became the working copy); the refused opens are not"
+Check ($jjRen.Count -eq 1 -and [string]$jjRen[0].data.file -ceq 'jobs/renamed-1.json' -and [string]$jjRen[0].data.from -ceq $jjFa) "(10) the one successful rename is journalled (job_rename, the new file and the old name); the refused ones are not"
+Check ($jjDel.Count -eq 1 -and [string]$jjDel[0].data.file -ceq 'jobs/renamed-1.json' -and [string]$jjDel[0].data.kept -like 'jobs/.kept/renamed-1.deleted-*') "(10) the one successful delete is journalled (job_delete, the file and where its bytes were kept); the refused ones are not"
+$jjForced = @($jjRows | Where-Object { [string]$_.data.what -ceq 'job_replace_forced' })
+Check ($jjForced.Count -eq 1 -and [string]$jjForced[0].data.file -ceq 'job.json' -and [string]$jjForced[0].data.kept -like 'jobs/.kept/working.forced-over-*' -and [string]$jjForced[0].data.sha256 -match '^[0-9a-f]{64}$') "(10) the one forced replace that kept a version is journalled (config.changed, what job_replace_forced, the file, where the displaced version was kept, the SHA-256 of the new one); the refused one and the one with nothing to keep are not"
 
 # =====================================================================================================================
 # Clean up, and the verdict

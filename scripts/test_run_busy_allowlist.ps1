@@ -106,7 +106,7 @@ foreach ($u in $uses) {
 $routeSet = @($routes | Sort-Object -Unique)
 Check ($routeSet.Count -ge 60) ("(0) the parser finds the server's /api routes: " + $routeSet.Count + " distinct paths in " + $routes.Count + " comparisons")
 Check ($routes.Count -eq $routeSet.Count) "(0) every route is compared in one place only (a path compared twice would be two handlers)"
-foreach ($must in @('/api/stop', '/api/status', '/api/arm', '/api/jog', '/api/moveto', '/api/run/start', '/api/run/check', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/nozzles-empty', '/api/run/status', '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/head/valve', '/api/pump', '/api/feeder/advance', '/api/nozzle/tip-preview', '/api/nozzle/coverage')) {
+foreach ($must in @('/api/stop', '/api/status', '/api/arm', '/api/jog', '/api/moveto', '/api/run/start', '/api/run/check', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/nozzles-empty', '/api/run/status', '/api/job/load', '/api/jobs/list', '/api/jobs/save', '/api/jobs/load', '/api/jobs/rename', '/api/jobs/delete', '/api/job/save', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/head/valve', '/api/pump', '/api/feeder/advance', '/api/nozzle/tip-preview', '/api/nozzle/coverage')) {
     Check ($routeSet -contains $must) ("(0) the parser found the route " + $must)
 }
 Check ($unknown.Count -eq 0) ("(0) every use of the request path other than a route comparison is one this test has read: an assignment, a call that takes it whole (Test-IsApiPath, Get-RunBusyRefusal, Write-JournalForbidden), the static-file branch, the not-found text" + $(if ($unknown.Count -gt 0) { " - NOT READ: " + (($unknown | Select-Object -Unique) -join " | ") } else { "" }))
@@ -185,11 +185,16 @@ if ($gateCalls.Count -eq 1) {
 # truer than the handler's own refusal.
 $allowed = @('/api/stop', '/api/status', '/api/run/check', '/api/run/start', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/nozzles-empty', '/api/run/status',
     '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/nozzle/tip-preview',
-    '/api/frame/checks')
+    '/api/frame/checks', '/api/jobs/list')
 foreach ($a in $allowed) { Check ($routeSet -contains $a) ("(3) the allowed path " + $a + " is a route the server has (a typo or a removed route would let nothing through and say nothing)") }
 # P1 (2026-11-11) added GET /api/frame/checks, which is on the allowlist as a READ: the reference checks and the frame in force from frame-checks.json (a few KB), no ZMC call, no write,
 # no journal row, so a screen that reads it while a run goes costs the run nothing and the journal no `run_busy` refusal. Its twin POST /api/frame/check reads the gantry counter and
 # writes a file, is on no list, and is refused with run_busy in both states like every route off the list (the loop below holds it there, in three spellings).
+# P2 (2026-11-11) added GET /api/jobs/list, a READ on the allowlist: the saved job names with their sizes and times and the working slot's revision, no file parsed, nothing written,
+# no journal row, so the page can fill its job picker while a run goes. Every route that WRITES a job (/api/job/save, /api/jobs/save, /api/jobs/load, /api/jobs/rename, /api/jobs/delete)
+# is on no list and is refused with run_busy in both states (the loop below holds it there, in three spellings); the page keeps an autosave that hits that refusal pending and
+# sends it when the run ends. /api/jobs/load WRITES (it makes the opened job the working slot), so it is not the read its name suggests: held here by the next check.
+Check (@('/api/job/save', '/api/jobs/save', '/api/jobs/load', '/api/jobs/rename', '/api/jobs/delete' | Where-Object { ($allowed -contains $_) -or ($routeSet -notcontains $_) }).Count -eq 0) "(3) the five routes that write a job are routes the server has and are NOT on the allowlist (decided 2026-11-11: no file the run reads changes during a run)"
 # S3 (2026-11-11) added GET and POST /api/nozzle/coverage, a read that sends and writes nothing, and the DECISION recorded here is that it is NOT let through while a
 # run runs or pauses: a large plan's table is worked out on the server's one thread, and a run's step boundaries and its STOP should not wait behind a screen. It
 # is on no list, so the gate refuses it with run_busy like every route off the list; this holds it there, in both states and in three spellings.

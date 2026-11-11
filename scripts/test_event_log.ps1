@@ -106,7 +106,9 @@ $want = 'Write-Journal', 'Add-JournalCount', 'Get-JournalStatus', 'Write-Journal
     # directions, then the Z-down gate), the superseding of an unsent move's hold (the operator's zero, /api/head/z-zero-here), and
     # the travel's Euclidean length
     'Get-NozzleZMoveRefusal', 'Get-StopRefusal', 'Test-StopFlag', 'Test-ActuatorsHalted', 'Set-NozzleZBeliefSuperseded',
-    'Get-GantryMoveLengthMm'
+    'Get-GantryMoveLengthMm',
+    # P2 (2026-11-11): /api/job/save goes through the job store (the request's query, its bounded body, the checked text, the atomic write)
+    'Get-JobLimits', 'Test-JobName', 'Get-JobQuery', 'Get-JobBytesSha256', 'Read-JobText', 'Read-JobRequestBody', 'Write-JobBytesAtomic', 'Save-JobWorking'
 $fnAsts = @($top | Where-Object { $_ -is $F -and $want -contains $_.Name })
 $defs = ($fnAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'axisAlarmMask', 'machineState', 'nozzleLetters'
@@ -837,7 +839,9 @@ function Invoke-Route([string]$path, [string]$body, [hashtable]$query = @{}, [st
     $script:journalRoute = $path
     $script:journalReq = $script:journalReq + 1
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
-    $script:request = [pscustomobject]@{ QueryString = $query; InputStream = (New-Object System.IO.MemoryStream(, $bytes)); Headers = @{} }
+    # Url carries the same query as a real request's (P2: the job routes read it through Get-JobQuery, as UTF-8 text).
+    $qs = (@($query.Keys | ForEach-Object { [System.Uri]::EscapeDataString([string]$_) + "=" + [System.Uri]::EscapeDataString([string]$query[$_]) }) -join "&")
+    $script:request = [pscustomobject]@{ QueryString = $query; Url = [System.Uri]("http://127.0.0.1:8080" + $path + $(if ($qs -ne "") { "?" + $qs } else { "" })); InputStream = (New-Object System.IO.MemoryStream(, $bytes)); Headers = @{} }
     $script:answer = $null
     $null = @(foreach ($once in 1) { . ([scriptblock]::Create($body)) })
     $script:journalRoute = ""
@@ -1018,6 +1022,12 @@ Check ($r.answer.success -eq $true -and (New-Object System.Text.UTF8Encoding($fa
 $r = Invoke-Route "/api/job/save" $jobSaveBody @{} 'not json'
 Check ($r.answer.error -eq "Job is not valid JSON" -and (Get-FileHash -LiteralPath $jobFile -Algorithm SHA256).Hash.ToLowerInvariant() -eq $jobSha) "... and refuses one that is not JSON, leaving the file, as before"
 [void]$six.Add("refusal")
+# P2 (2026-11-11): the page's autosave (kind=auto) writes at every change but is recorded at most once in 30 s (the journal service's config watcher keeps every version of the file).
+$jobJsonB = $jobJson -replace 'R1', 'R2'
+$ra1 = Invoke-Route "/api/job/save" $jobSaveBody @{ kind = "auto" } $jobJsonB
+$ra2 = Invoke-Route "/api/job/save" $jobSaveBody @{ kind = "auto" } $jobJson
+Check ($ra1.answer.success -eq $true -and $ra2.answer.success -eq $true -and (New-Object System.Text.UTF8Encoding($false)).GetString([System.IO.File]::ReadAllBytes($jobFile)) -eq $jobJson -and (New-Object System.Text.UTF8Encoding($false)).GetString([System.IO.File]::ReadAllBytes($jobFile + ".bak")) -eq $jobJsonB) "two autosaves are both written (the file holds the second, the .bak the first)"
+[void]$six.Add("job.saved")
 
 # --- the counts: feeder strokes and the feeder worker's send errors, Z downs, vacuum opens ---
 Reset-Machine
@@ -1121,8 +1131,11 @@ $cv = $k6["calibration.saved"]
 Check ($cv.Count -eq 2 -and $cv[0].data.route -eq "/api/calibration/save" -and $cv[0].data.file -eq "nozzle-calibration.json" -and $cv[0].data.previous_kept_as -eq "" -and $cv[1].data.previous_kept_as -eq "nozzle-calibration.json.bak") "calibration.saved: the route that wrote it and what the previous file was kept as; nothing for a refused write"
 $jsv = $k6["job.saved"][0]
 Check ($jsv.data.sha256 -eq $jobSha -and [int]$jsv.data.bytes -eq $jobBytes.Length -and $jsv.data.name -eq $fa -and $jsv.data.file -eq "job.json") "job.saved: the sha256 and size of the file as written, and the job's name (Persian intact)"
+Check ($jsv.data.how -eq "manual") "job.saved: says how it was saved (P2: manual here; autosave and named are the others)"
+Check ($k6["job.saved"].Count -eq 2 -and $k6["job.saved"][1].data.how -eq "autosave") "job.saved: of two autosaves only one is recorded (30 s gate), as autosave"
+
 $ss6 = $k6["server.stop"][0]
-Check ([int]$ss6.data.suppressed.'zmc:MOVE' -eq 1 -and [int]$ss6.data.suppressed.forbidden -eq 2 -and @($ss6.data.suppressed.PSObject.Properties).Count -eq 2) "server.stop carries what the rate limit still held back, by key"
+Check ([int]$ss6.data.suppressed.'zmc:MOVE' -eq 1 -and [int]$ss6.data.suppressed.forbidden -eq 2 -and [int]$ss6.data.suppressed.'job.autosave' -eq 1 -and @($ss6.data.suppressed.PSObject.Properties).Count -eq 3) "server.stop carries what the rate limit still held back, by key (the one autosave not recorded included)"
 $sum = @{}
 foreach ($o in @($objs | Where-Object { $_.kind -eq "counters" })) { foreach ($p in $o.data.delta.PSObject.Properties) { $sum[$p.Name] = [double]$sum[$p.Name] + [double]$p.Value } }
 $expectCounts = @{ "feeder:7|strokes_cmd" = 3; "feeder:7|send_errors" = 6; "feeder:9|send_errors" = 1; "nozzle:4|z_down_cmd" = 1; "feeder:80|strokes_cmd" = $n }
@@ -1193,7 +1206,7 @@ $wcfTry = $wcf.Body.EndBlock.Statements | Where-Object { $_ -is [System.Manageme
 $wcfStmts = $wcfTry.Body.Statements
 Check ($wcfStmts[-1].Extent.Text -eq 'return ""' -and $wcfStmts[-2].Extent.Text.StartsWith('Write-Journal "calibration.saved"')) "Write-CalibFile records calibration.saved last, once the file is in place, just before its `"`""
 $order = @(
-    @("/api/job/save", '[System.IO.File]::WriteAllText($jobFile', 'Write-JournalJobSaved $jsonBody $jobParsed', 'Send-Json @{ success = $true }'),
+    @("/api/job/save", 'Save-JobWorking $jb.bytes', 'Write-JournalJobSaved $jsonBody $jobParsed', 'Send-Json @{ success = $true; kind = "job_save"'),
     @("/api/production/reset-counters", '[System.IO.File]::WriteAllText($prodCountFile', 'Write-Journal "production.counters_reset"', 'Send-Json @{ success = $true; counters = $c }')
 )
 $badSeq = @($order | Where-Object { $b = Get-Body $_[0]; $i1 = $b.IndexOf($_[1]); $i2 = $b.IndexOf($_[2]); $i3 = $b.IndexOf($_[3]); -not ($i1 -ge 0 -and $i2 -gt $i1 -and $i3 -gt $i2) } | ForEach-Object { $_[0] })

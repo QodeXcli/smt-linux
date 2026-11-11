@@ -645,14 +645,24 @@ const aoiBlock = aoi0 >= 0 && aoi1 > aoi0 ? code.slice(aoi0, aoi1) : '';
 const cov0 = code.indexOf('// === COV BEGIN ===');
 const cov1 = code.indexOf('// === COV END ===');
 const covBlock = cov0 >= 0 && cov1 > cov0 ? code.slice(cov0, cov1) : '';
+// The JOB block (the placement job on the server: autosave, named jobs, the origin's frame; P2, 2026-11-11) is a fifth reader of the plan's names, on purpose, and the
+// only one after the RUN block: when a save is refused because the disk is no longer the revision the page last read, it asks whether the disk holds a body this page sent
+// whose answer was lost, and that is the SHA-256 the run plan already computes (runSha256), so it calls it instead of keeping a second copy that could drift.
+// It is taken out of "outside" here and held to exactly that name in a check below.
+const job0 = code.indexOf('// === JOB BEGIN ===');
+const job1 = code.indexOf('// === JOB END ===');
+const jobBlock = job0 >= 0 && job1 > job0 ? code.slice(job0, job1) : '';
+const jobAfterRun = job0 >= run1;
 const afterRpl = code.slice(rpl1, run0);
 const aoiInAfterRpl = aoi0 >= rpl1 && aoi1 <= run0;
 const covInAfterRpl = cov0 >= rpl1 && cov1 <= run0;
-const outside = (code.slice(0, rpl0) + (aoiInAfterRpl ? (covInAfterRpl ? afterRpl.replace(covBlock, '') : afterRpl).replace(aoiBlock, '') : afterRpl) + code.slice(run1)).replace(/\/\/ === (RPL|RUN) (BEGIN|END) ===/g, '').match(RPL_NAME_RE) || [];
+const outside = (code.slice(0, rpl0) + (aoiInAfterRpl ? (covInAfterRpl ? afterRpl.replace(covBlock, '') : afterRpl).replace(aoiBlock, '') : afterRpl) + (jobAfterRun ? code.slice(run1).replace(jobBlock, '') : code.slice(run1))).replace(/\/\/ === (RPL|RUN) (BEGIN|END) ===/g, '').match(RPL_NAME_RE) || [];
 report('every rpl/RPL name used outside the RPL block and the RUN block is defined in the RPL block',
   uniq(outside.filter(n => !blockNames.includes(n) && !allIds.includes(n))).length === 0, uniq(outside.filter(n => !blockNames.includes(n) && !allIds.includes(n))).join(', '));
 report('... and the only name of the block that code outside both blocks uses is rplRenderJobLine (refreshPlacement draws the job line); the tables of codes are entries, not calls',
   uniq(outside.filter(n => blockNames.includes(n))).join(',') === 'rplRenderJobLine', uniq(outside).join(', '));
+report('the JOB block sits after the RUN block, and the only name of the RPL block it uses is runSha256 (the SHA-256 the run plan already computes, to tell its own lost write from another window\'s)',
+  jobAfterRun && uniq((jobBlock.replace(/\/\/[^\n]*/g, '').match(RPL_NAME_RE) || []).filter(n => blockNames.includes(n))).join(',') === 'runSha256', uniq(jobBlock.replace(/\/\/[^\n]*/g, '').match(RPL_NAME_RE) || []).join(', '));
 report('the AOI block sits between the RPL and the RUN block, and the only names of the RPL block it uses are rplMachineAngle, rplPackageName and runSha256 (plus rplR3, the 3-decimal rounding)',
   aoiInAfterRpl && uniq((aoiBlock.replace(/\/\/[^\n]*/g, '').match(RPL_NAME_RE) || []).filter(n => blockNames.includes(n))).join(',') === 'rplMachineAngle,rplPackageName,runSha256'
     && /\brplR3\(/.test(aoiBlock), uniq(aoiBlock.match(RPL_NAME_RE) || []).join(', '));

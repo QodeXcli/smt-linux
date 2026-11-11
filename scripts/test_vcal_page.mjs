@@ -3322,11 +3322,72 @@ for (const [what, set] of [['the runner', 'autoRunning = true'], ['a hand step',
 // ---- the matrix's own fields: a hostile letter, phase, focus depth or last-cal date is escaped, not written as markup ----
 {
   const pm = await bootPage({ cam_xx: null, bcam_xx: null }, null);
-  pm.page(`renderCalibTable({ nozzles: { 1: { letter: '<i>L</i>', wobble_phase_deg: '<b>p</b>', focus_z_steps: '<u>z</u>', last_cal: '<s>d</s>' } } })`);
+  pm.page(`renderCalibTable({ nozzles: { 1: { letter: '<i>L</i>', wobble_phase_deg: '<b>p</b>', focus_z_steps: '<u>z</u>', calibrated: true, last_cal: '<s>d</s>' } } })`);
   const tb = String(pm.page("document.getElementById('calibTableBody').innerHTML"));
   report('C8 matrix: a hostile letter, phase, focus depth and last-cal date are escaped in their cells',
     tb.includes('&lt;i&gt;L&lt;/i&gt;') && tb.includes('&lt;b&gt;p&lt;/b&gt;') && tb.includes('&lt;u&gt;z&lt;/u&gt;') && tb.includes('&lt;s&gt;d&lt;/s&gt;')
     && !tb.includes('<i>L</i>') && !tb.includes('<b>p</b>') && !tb.includes('<u>z</u>') && !tb.includes('<s>d</s>'), tb.slice(0, 200));
+  pm.off();
+}
+// ---- S1 (2026-11-11): the matrix shows nozzle 1 as the X/Y reference, and a placeholder is not shown as if it were a value ----
+// The server seeds focus_z_steps 600 and no phase (null) for a nozzle nobody measured. A focus is shown only for a nozzle whose calibrated flag is set (the
+// server reads it for no other), a phase only when the file holds one; otherwise «اندازه‌گیری نشده». Nozzle 1 in the nozzle_1 frame at 0, 0 gets a «نازل مرجع» tag
+// beside its name; the status column (calibrated: the bottom-camera focus and the operator's centring) is not changed.
+{
+  const pm = await bootPage({ cam_xx: null, bcam_xx: null }, null);
+  const cellsOf = (tb, n) => {
+    const row = tb.split('</tr>').find(r => r.includes(`<b>نازل ${n}</b>`)) || '';
+    return [...row.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map(m => m[1]);
+  };
+  const plain = s => String(s).replace(/<[^>]*>/g, '').trim();
+  const draw = cal => { pm.page(`renderCalibTable(${JSON.stringify(cal)})`); return String(pm.page("document.getElementById('calibTableBody').innerHTML")); };
+  const NOZ = (extra = {}) => Object.assign({ letter: 'A', tip_type: 'unknown', offset_x_mm: 0, offset_y_mm: 0, wobble_um: null, wobble_phase_deg: null, focus_z_steps: 600, calibrated: false, last_cal: null }, extra);
+  const cal = {
+    offset_frame: 'nozzle_1',
+    nozzles: {
+      1: NOZ(),                                                                                        // the reference, nothing measured: seeded placeholders
+      2: NOZ({ letter: 'B', offset_x_mm: 22.25, offset_y_mm: -0.05, calibrated: true, focus_z_steps: 1030, wobble_um: 12, wobble_phase_deg: 12.5 }),   // measured
+      3: NOZ({ letter: 'C', offset_x_mm: 44.2, offset_y_mm: 0.2 }),                                   // a factory seed
+      4: NOZ({ letter: 'D', offset_x_mm: 66.1, calibrated: true, wobble_um: 3, wobble_phase_deg: 0 }),   // a measured phase that is really 0, focus 600 set with the flag
+    },
+  };
+  const tb = draw(cal);
+  const c1 = cellsOf(tb, 1), c2 = cellsOf(tb, 2), c3 = cellsOf(tb, 3), c4 = cellsOf(tb, 4);
+  report('S1 matrix: nozzle 1 (reference, nothing measured) carries the «نازل مرجع X/Y» tag beside its name; nozzles 2 to 4 do not', c1[0].includes('نازل مرجع X/Y') && c1[0].includes('class="tag dim"') && [c2, c3, c4].every(c => !c[0].includes('نازل مرجع')), c1[0]);
+  report('S1 matrix: the reference\'s offsets are shown as the stored 0.000, 0.000 (no value changes)', plain(c1[3]) === '0.000' && plain(c1[4]) === '0.000' && plain(c2[3]) === '22.250' && plain(c2[4]) === '-0.050', [c1[3], c1[4], c2[3], c2[4]].join(' '));
+  report('S1 matrix: a nozzle nobody measured (1 and 3) shows its focus and its phase as «اندازه‌گیری نشده», not as 600 and 0°',
+    plain(c1[6]) === 'اندازه‌گیری نشده' && plain(c1[7]) === 'اندازه‌گیری نشده' && plain(c3[6]) === 'اندازه‌گیری نشده' && plain(c3[7]) === 'اندازه‌گیری نشده' && !/600|0°/.test(plain(c1[6] + c1[7] + c3[6] + c3[7])), [c1[6], c1[7], c3[6], c3[7]].join(' | '));
+  report('S1 matrix: a measured nozzle (2) shows its phase and focus as numbers', plain(c2[6]) === '12.5°' && plain(c2[7]) === '1030', [c2[6], c2[7]].join(' | '));
+  report('S1 matrix: a phase that really is 0 (a number in the file) is shown as 0°, not as unmeasured; the focus of a calibrated nozzle is shown (nozzle 4)', plain(c4[6]) === '0°' && plain(c4[7]) === '600', [c4[6], c4[7]].join(' | '));
+  report('S1 matrix: the unmeasured words are the dim colour, not a tag, and the status column of a nozzle that is not the reference still reports the calibrated flag (calibrated: «تنظیم‌شده توسط اپراتور»; not calibrated: «اندازه‌گیری نشده»)',
+    c1[6].includes('var(--dim)') && plain(c2[8]) === 'تنظیم‌شده توسط اپراتور' && plain(c3[8]) === 'اندازه‌گیری نشده' && plain(c4[8]) === 'تنظیم‌شده توسط اپراتور', [c1[8], c2[8], c3[8], c4[8]].map(plain).join(' | '));
+  // The status cell of the REFERENCE row (not calibrated): it must not say the bare «اندازه‌گیری نشده» beside «نازل مرجع X/Y», which reads as an unmeasured offset. For
+  // that nozzle the unset flag can only be the bottom-camera focus, and the cell says so; the flag's own value and the tag's class are unchanged (still the warn tag).
+  const REF_FOCUS = 'فوکوس دوربین پایین اندازه‌گیری نشده';
+  report('S1 matrix: the reference row with calibrated false says «' + REF_FOCUS + '» in its status cell, not the bare «اندازه‌گیری نشده», and the cell is still the warn tag (the flag is not set)',
+    plain(c1[8]) === REF_FOCUS && c1[8].includes('class="tag warn"') && plain(c1[8]) !== 'اندازه‌گیری نشده' && !plain(c1[0] + c1[8]).replace(REF_FOCUS, '').includes('اندازه‌گیری نشده'), c1[8]);
+  const refCal = draw({ offset_frame: 'nozzle_1', nozzles: { 1: NOZ({ calibrated: true, focus_z_steps: 612 }) } });
+  report('S1 matrix: the reference row with calibrated true says «تنظیم‌شده توسط اپراتور» as any nozzle does, and keeps the tag', plain(cellsOf(refCal, 1)[8]) === 'تنظیم‌شده توسط اپراتور' && cellsOf(refCal, 1)[0].includes('نازل مرجع X/Y') && plain(cellsOf(refCal, 1)[7]) === '612', [cellsOf(refCal, 1)[0], cellsOf(refCal, 1)[8]].map(plain).join(' | '));
+  // the reference is a state of the file's frame and of the stored offset
+  const legacy = draw({ offset_frame: 'top_camera_legacy', nozzles: { 1: NOZ() } });
+  const nonZero = draw({ offset_frame: 'nozzle_1', nozzles: { 1: NOZ({ offset_x_mm: 0.4 }) } });
+  const noFrame = draw({ nozzles: { 1: NOZ() } });
+  const textZero = draw({ offset_frame: 'nozzle_1', nozzles: { 1: NOZ({ offset_x_mm: '0' }) } });
+  report('S1 matrix: not the reference in the legacy frame, with a stored offset that is not 0, 0, or with a text offset; with offset_frame absent it is (as the reach card reads a file)',
+    !cellsOf(legacy, 1)[0].includes('نازل مرجع') && !cellsOf(nonZero, 1)[0].includes('نازل مرجع') && !cellsOf(textZero, 1)[0].includes('نازل مرجع') && cellsOf(noFrame, 1)[0].includes('نازل مرجع X/Y'),
+    [legacy, nonZero, textZero, noFrame].map(t => plain(cellsOf(t, 1)[0])).join(' | '));
+  report('S1 matrix: a nozzle 1 that is NOT the reference (legacy frame, non-zero offset, text offset) keeps the bare «اندازه‌گیری نشده» in its status cell; the focus wording is the reference\'s alone',
+    [legacy, nonZero, textZero].every(t => plain(cellsOf(t, 1)[8]) === 'اندازه‌گیری نشده') && plain(cellsOf(noFrame, 1)[8]) === REF_FOCUS, [legacy, nonZero, textZero, noFrame].map(t => plain(cellsOf(t, 1)[8])).join(' | '));
+  const bare = draw({ nozzles: { 1: { letter: 'A' }, 2: { letter: 'B', calibrated: true } } });
+  report('S1 matrix: a row with nothing in it (no phase, no focus, no calibrated flag) shows both as «اندازه‌گیری نشده», and a calibrated row with no focus does too',
+    plain(cellsOf(bare, 1)[6]) === 'اندازه‌گیری نشده' && plain(cellsOf(bare, 1)[7]) === 'اندازه‌گیری نشده' && plain(cellsOf(bare, 2)[7]) === 'اندازه‌گیری نشده', [cellsOf(bare, 1)[6], cellsOf(bare, 1)[7], cellsOf(bare, 2)[7]].map(plain).join(' | '));
+  // A file written by hand may hold an empty string where the server writes null or a number: it is no more a value than null is. Each of the three
+  // empty forms of the phase and of the focus (undefined, null, '') is shown as «اندازه‌گیری نشده», never as a lone «°» or an empty cell.
+  const empt = draw({ nozzles: { 1: { letter: 'A', wobble_phase_deg: '', focus_z_steps: '' }, 2: { letter: 'B', calibrated: true, wobble_phase_deg: '', focus_z_steps: '' }, 3: { letter: 'C', wobble_phase_deg: null, focus_z_steps: null, calibrated: true } } });
+  report('S1 matrix: an empty-string phase and focus (hand-edited file) read as «اندازه‌گیری نشده», for a nozzle not calibrated and for one calibrated; a null focus of a calibrated nozzle too',
+    [1, 2].every(k => plain(cellsOf(empt, k)[6]) === 'اندازه‌گیری نشده' && plain(cellsOf(empt, k)[7]) === 'اندازه‌گیری نشده') && plain(cellsOf(empt, 3)[6]) === 'اندازه‌گیری نشده' && plain(cellsOf(empt, 3)[7]) === 'اندازه‌گیری نشده' && !plain(cellsOf(empt, 1)[6]).includes('°'),
+    [1, 2, 3].map(k => plain(cellsOf(empt, k)[6]) + ' / ' + plain(cellsOf(empt, k)[7])).join(' | '));
+  report('S1 matrix: no page error', pm.errors.length === 0, pm.errors.map(e => (e && e.message) || String(e)).join(' | '));
   pm.off();
 }
 

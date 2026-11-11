@@ -609,7 +609,10 @@ function Test-RunPlanAgainst($plan, $facts) {
                 if ($null -eq $nz -or -not ((Test-FiniteNumber $nz.offset_x_mm 1000) -and (Test-FiniteNumber $nz.offset_y_mm 1000))) {
                     Add-RunPlanProblem $rep 'offset_missing' ([string]$n) @{ nozzle = $n }
                 } else {
-                    $offsets[$n] = @{ x = [double]$nz.offset_x_mm; y = [double]$nz.offset_y_mm; measured = ($nz.calibrated -eq $true) }
+                    # reference: nozzle 1 in the nozzle_1 frame, offset 0, 0 by definition (Test-NozzleXyReference), which is neither measured nor
+                    # unmeasured; measured is true for it too, so a reader of measured alone keeps working. For any other nozzle it is the calibrated flag.
+                    $isRef = (Test-NozzleXyReference $calibData $n)
+                    $offsets[$n] = @{ x = [double]$nz.offset_x_mm; y = [double]$nz.offset_y_mm; reference = $isRef; measured = ($isRef -or ($nz.calibrated -eq $true)) }
                 }
             }
         }
@@ -835,7 +838,9 @@ function Test-RunPlanAgainst($plan, $facts) {
         Add-RunPlanWarning $rep 'fiducial_old_datum' '' @{ fiducial_datum = [string]$fid.datum_id; datum = $nowId }
     }
     if ($canPlace) {
-        $factory = @($nozzles | Where-Object { $_ -ne 1 -and $offsets.ContainsKey($_) -and -not $offsets[$_].measured })
+        # The reference nozzle's offset is measured by definition (offsets[n].measured above), so it is never listed; a nozzle 1 whose stored offset is
+        # not 0, 0 in this frame is not the reference and is judged by its calibrated flag like any other.
+        $factory = @($nozzles | Where-Object { $offsets.ContainsKey($_) -and -not $offsets[$_].measured })
         if ($factory.Count -gt 0) { Add-RunPlanWarning $rep 'offsets_factory' '' @{ nozzles = (Format-RunList $factory); count = $factory.Count } }
     }
     if ($rMoves -gt 0) {
@@ -882,7 +887,7 @@ function Test-RunPlanAgainst($plan, $facts) {
     $posOut = @()
     if ($shown -gt 0) { $posOut = @($positions.GetRange(0, $shown).ToArray()) }
     $offOut = @()
-    foreach ($n in $nozzles) { if ($offsets.ContainsKey($n)) { $offOut += ,([ordered]@{ nozzle = $n; x_mm = $offsets[$n].x; y_mm = $offsets[$n].y; measured = [bool]$offsets[$n].measured }) } }
+    foreach ($n in $nozzles) { if ($offsets.ContainsKey($n)) { $offOut += ,([ordered]@{ nozzle = $n; x_mm = $offsets[$n].x; y_mm = $offsets[$n].y; measured = [bool]$offsets[$n].measured; reference = [bool]$offsets[$n].reference }) } }
     $rejOut = @()
     foreach ($n in $nozzles) { if ($rejectG.ContainsKey($n)) { $rejOut += ,([ordered]@{ nozzle = $n; x_mm = $rejectG[$n].x; y_mm = $rejectG[$n].y }) } }
     $omitted = @{}

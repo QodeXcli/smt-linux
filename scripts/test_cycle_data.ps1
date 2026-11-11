@@ -50,6 +50,12 @@
 #  (26)  the nozzle-to-feeder move (POST /api/nozzle/go-feeder) refuses the pairs the owner declared physically unreachable (nozzle 8
 #        on feeders 1-6 and 41-46, nozzle 1 on 34-40 and 74-80), before the feeder file or the calibration is read, with
 #        nozzle_cannot_reach_feeder and no move; the pairs next to them are not held back by it; the list is exactly those four;
+#  (27)  nozzle 1 is the X/Y reference of the nozzle_1 frame (2026-11-11): Test-NozzleXyReference is true only for nozzle 1, in that frame, with an
+#        offset of exactly 0 and 0, whatever its calibrated flag says; the place on the board, the tip preview's answer and a board touch's record
+#        carry offset_reference and keep offset_measured true for it; nozzle 2 not calibrated (factory) and calibrated (measured) are unchanged; a
+#        hand-edited nozzle 1 offset (on either axis, by a hair) is not called the reference; the old top-camera frame keeps its calibration_frame
+#        refusal; nothing is stored; and `calibrated` stays the FOCUS fact: an uncalibrated nozzle 1 still refuses a bottom-focus tip, on either side
+#        of the pair (the move-to-bottom-cam half of the same pin is in test_calibration_file.ps1);
 #
 # WARNING None of this is a safety function, and it adds none. Teaching moves nothing; a pick or place depth is a commanded depth,
 # not a measurement of a lift; the Z timing model a route sets is the operator's figure, not one this server measured; and the
@@ -1332,6 +1338,173 @@ Check ($goFn.Length -gt 300 -and $goFn -match 'Find-DeclaredReach' -and $goHead 
 Check ($dlFn.Length -gt 200 -and $dlHead -match 'ONE LIST IN THREE PLACES' -and $dlHead -match 'not a safety function' -and $dlHead -match 'single-channel' -and $dlHead -match 'EDM' -and $dlHead -match 'racking') "(26) the declared list says it is one list in three places and not a safety function, and restates the residuals"
 Check ($faKeys -contains 'nozzle_cannot_reach_feeder') "(26) the page has a Persian sentence for the refusal code (REFUSAL_CODE_FA)"
 Check ($stepCodes -contains 'nozzle_cannot_reach_feeder') "(26) the scan of refusal codes finds nozzle_cannot_reach_feeder in the section"
+
+# =====================================================================================================================
+# (27): nozzle 1 is the X/Y REFERENCE of the nozzle_1 frame (2026-11-11). Every other nozzle's offset is its axis less nozzle 1's, so nozzle
+# 1's own is 0, 0 BY DEFINITION: it is not measured and not unmeasured, it is what the others are measured against. The server says so
+# (Test-NozzleXyReference, offset_reference) and keeps offset_measured true for it, so a reader of offset_measured alone is unchanged. It
+# is a different fact from `calibrated`, which still stands for nozzles 2 to 8's offsets and for every nozzle's bottom-camera focus.
+# Three states are pinned on every server answer: nozzle 1 (the reference), nozzle 2 not calibrated (factory), nozzle 2 calibrated (measured).
+# Nothing here measures anything: top_link, the one number nozzle 1's place rests on, still has no measured flag.
+# =====================================================================================================================
+function Set-CalibRef([bool]$n1Calibrated, [bool]$n2Calibrated, [double]$n1x = 0.0, [double]$n1y = 0.0) {
+    $o = [ordered]@{
+        version = 1; offset_frame = 'nozzle_1'
+        top_link = [ordered]@{ x_mm = 10.0; y_mm = 5.0 }
+        nozzles = [ordered]@{
+            '1' = [ordered]@{ offset_x_mm = $n1x; offset_y_mm = $n1y; calibrated = $n1Calibrated; focus_z_steps = 600 }
+            '2' = [ordered]@{ offset_x_mm = 1.5; offset_y_mm = -2.0; calibrated = $n2Calibrated; focus_z_steps = 1030 }
+        }
+    }
+    Write-TestText $calibFile ($o | ConvertTo-Json -Depth 6)
+}
+function Ref-Json([string]$json) { return ($json | ConvertFrom-Json) }
+
+# (a) the rule itself, on parsed objects as Read-CalibFile hands them over
+$refCases = @(
+    @{ name = "nozzle 1, nozzle_1 frame, offset 0 and 0, not calibrated"; n = 1; want = $true; json = '{"offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":0,"offset_y_mm":0,"calibrated":false}}}' },
+    @{ name = "nozzle 1, offset 0.0 and 0.0, calibrated (the flag does not decide it)"; n = 1; want = $true; json = '{"offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":0.0,"offset_y_mm":0.0,"calibrated":true}}}' },
+    @{ name = "nozzle 1, no calibrated key at all"; n = 1; want = $true; json = '{"offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":0,"offset_y_mm":0}}}' },
+    @{ name = "nozzle 1, no offset_frame but a top_link (the nozzle_1 frame by Get-CalibFrame)"; n = 1; want = $true; json = '{"top_link":{"x_mm":10,"y_mm":5},"nozzles":{"1":{"offset_x_mm":0,"offset_y_mm":0,"calibrated":false}}}' },
+    @{ name = "nozzle 1 with X 0.000001 (not exactly zero)"; n = 1; want = $false; json = '{"offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":0.000001,"offset_y_mm":0,"calibrated":false}}}' },
+    @{ name = "nozzle 1 with Y 0.000001 (not exactly zero, on the Y axis alone)"; n = 1; want = $false; json = '{"offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":0,"offset_y_mm":0.000001,"calibrated":false}}}' },
+    @{ name = "nozzle 1 with Y -0.4 (hand-edited, in contradiction with its frame)"; n = 1; want = $false; json = '{"offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":0,"offset_y_mm":-0.4,"calibrated":true}}}' },
+    @{ name = "nozzle 1 whose offsets are text ('0')"; n = 1; want = $false; json = '{"offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":"0","offset_y_mm":"0","calibrated":true}}}' },
+    @{ name = "nozzle 1 whose offsets are true"; n = 1; want = $false; json = '{"offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":true,"offset_y_mm":true,"calibrated":true}}}' },
+    @{ name = "nozzle 1 whose offsets are null"; n = 1; want = $false; json = '{"offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":null,"offset_y_mm":null,"calibrated":true}}}' },
+    @{ name = "nozzle 1 with no offset_y_mm"; n = 1; want = $false; json = '{"offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":0,"calibrated":true}}}' },
+    @{ name = "nozzle 2 with offsets of 0 and 0 (only nozzle 1 is the reference)"; n = 2; want = $false; json = '{"offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":0,"offset_y_mm":0},"2":{"offset_x_mm":0,"offset_y_mm":0,"calibrated":true}}}' },
+    @{ name = "nozzle 8 with offsets of 0 and 0"; n = 8; want = $false; json = '{"offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":0,"offset_y_mm":0},"8":{"offset_x_mm":0,"offset_y_mm":0}}}' },
+    @{ name = "nozzle 1 in the old top-camera frame (offset_frame top_camera_legacy), offsets 0 and 0"; n = 1; want = $false; json = '{"offset_frame":"top_camera_legacy","nozzles":{"1":{"offset_x_mm":0,"offset_y_mm":0,"calibrated":true}}}' },
+    @{ name = "nozzle 1 of a file the legacy detection reads as the old frame (imprint, nonzero)"; n = 1; want = $false; json = '{"nozzles":{"1":{"offset_x_mm":0.3,"offset_y_mm":0,"offset_source":"imprint top camera","calibrated":true}}}' },
+    @{ name = "a calibration with no nozzle 1"; n = 1; want = $false; json = '{"offset_frame":"nozzle_1","nozzles":{"2":{"offset_x_mm":1.5,"offset_y_mm":-2}}}' },
+    @{ name = "a calibration with an empty nozzles object"; n = 1; want = $false; json = '{"offset_frame":"nozzle_1","nozzles":{}}' },
+    @{ name = "a calibration with no nozzles at all"; n = 1; want = $false; json = '{"offset_frame":"nozzle_1"}' }
+)
+foreach ($rc in $refCases) {
+    $got = Test-NozzleXyReference (Ref-Json $rc.json) $rc.n
+    $wantText = $(if ($rc.want) { "the reference" } else { "not the reference" })
+    Check (($got -is [bool]) -and $got -eq $rc.want) ("(27) Test-NozzleXyReference: " + $rc.name + " is " + $wantText)
+}
+Check ((Test-NozzleXyReference $null 1) -eq $false) "(27) Test-NozzleXyReference: no calibration at all is not the reference"
+Check ((Test-NozzleXyReference (Ref-Json '{"offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":0,"offset_y_mm":0}}}') 0) -eq $false) "(27) Test-NozzleXyReference: nozzle 0 is not the reference"
+
+# (b) the place on the board, from the file: the three states, and the two cases that look like the reference and are not
+Reset-Fixture
+Set-CalibRef $false $false
+$g1 = Get-NozzleBoardXy 1 300.0 50.0
+Check ($g1.ok -eq $true -and $g1.offset_reference -eq $true -and $g1.offset_measured -eq $true -and [Math]::Abs([double]$g1.x - 310.0) -lt 1e-9 -and [Math]::Abs([double]$g1.y - 55.0) -lt 1e-9) "(27) Get-NozzleBoardXy: nozzle 1 with calibrated false is the reference, its offset counts as measured for old readers, and the place is G + top_link (310, 55)"
+$g2f = Get-NozzleBoardXy 2 288.5 47.0
+Check ($g2f.ok -eq $true -and $g2f.offset_reference -eq $false -and $g2f.offset_measured -eq $false -and [Math]::Abs([double]$g2f.x - 300.0) -lt 1e-9 -and [Math]::Abs([double]$g2f.y - 50.0) -lt 1e-9) "(27) Get-NozzleBoardXy: nozzle 2 with calibrated false is neither the reference nor measured (the factory state), and the place is unchanged (300, 50)"
+Set-CalibRef $false $true
+$g2m = Get-NozzleBoardXy 2 288.5 47.0
+Check ($g2m.ok -eq $true -and $g2m.offset_reference -eq $false -and $g2m.offset_measured -eq $true -and [Math]::Abs([double]$g2m.x - 300.0) -lt 1e-9) "(27) Get-NozzleBoardXy: nozzle 2 with calibrated true is measured and not the reference"
+Set-CalibRef $true $true
+$g1c = Get-NozzleBoardXy 1 300.0 50.0
+Check ($g1c.ok -eq $true -and $g1c.offset_reference -eq $true -and $g1c.offset_measured -eq $true -and [Math]::Abs([double]$g1c.x - 310.0) -lt 1e-9) "(27) Get-NozzleBoardXy: nozzle 1 with calibrated true is the reference all the same: the flag does not make or unmake it"
+Set-CalibRef $false $false 0.4 0.0
+$g1x = Get-NozzleBoardXy 1 300.0 50.0
+Check ($g1x.ok -eq $true -and $g1x.offset_reference -eq $false -and $g1x.offset_measured -eq $false -and [Math]::Abs([double]$g1x.x - 310.4) -lt 1e-9 -and [Math]::Abs([double]$g1x.y - 55.0) -lt 1e-9) "(27) Get-NozzleBoardXy: a hand-edited nozzle 1 offset of 0.4 is not the reference and, not calibrated, not measured; its value is still used as written (X 310.4)"
+Set-CalibRef $true $false 0.4 0.0
+$g1xc = Get-NozzleBoardXy 1 300.0 50.0
+Check ($g1xc.ok -eq $true -and $g1xc.offset_reference -eq $false -and $g1xc.offset_measured -eq $true) "(27) Get-NozzleBoardXy: the same nozzle 1 offset of 0.4 with calibrated true is measured by the flag as it always was, and still not the reference"
+$legacy = [ordered]@{ version = 1; offset_frame = 'top_camera_legacy'; top_link = [ordered]@{ x_mm = 10.0; y_mm = 5.0 }; nozzles = [ordered]@{ '1' = [ordered]@{ offset_x_mm = 0.0; offset_y_mm = 0.0; calibrated = $false } } }
+Write-TestText $calibFile ($legacy | ConvertTo-Json -Depth 6)
+$gL = Get-NozzleBoardXy 1 300.0 50.0
+Check ($gL.ok -eq $false -and $gL.code -eq "calibration_frame" -and $gL.offset_reference -eq $false -and $gL.offset_measured -eq $false) "(27) Get-NozzleBoardXy: the old top-camera frame keeps its calibration_frame refusal, and nozzle 1 is not called the reference there"
+
+# (c) the tip preview's answer, over a taught pocket: the flags, and the sentence
+Reset-Fixture
+Set-Gantry 300.0 50.0
+[void](Invoke-FeederTeach "3")
+Set-CalibRef $false $false
+Tip-Route @{ nozzle = "1"; id = "3" }
+$pRef = $script:sent
+Check ($null -ne $pRef -and $pRef.ok -eq $true -and $pRef.offset_reference -eq $true -and $pRef.offset_measured -eq $true -and $pRef.tip_predicted -eq $true) "(27) the preview for nozzle 1 (calibrated false): offset_reference true, offset_measured true (old readers), still a prediction"
+Check ($null -ne $pRef -and [Math]::Abs([double]$pRef.gantry_target.x - 290.0) -lt 1e-9 -and [Math]::Abs([double]$pRef.gantry_target.y - 45.0) -lt 1e-9) "(27) ... and the target is the pocket less top_link, X 290, Y 45, as it was"
+Check ($null -ne $pRef -and $pRef.message -like "*nozzle 1 is the reference nozzle*" -and $pRef.message -like "*offset is 0 by definition*" -and $pRef.message -like "*top_link alone*" -and $pRef.message -like "*predicted from nozzle-calibration.json*" -and $pRef.message -notlike "*not measured*") "(27) ... and the message says it is the reference nozzle, offset 0 by definition, resting on top_link alone, still predicted, and does not say 'not measured'"
+Tip-Route @{ nozzle = "2"; id = "3" }
+$pFac = $script:sent
+Check ($null -ne $pFac -and $pFac.ok -eq $true -and $pFac.offset_reference -eq $false -and $pFac.offset_measured -eq $false) "(27) the preview for nozzle 2 (calibrated false): offset_reference false, offset_measured false: the factory state"
+Check ($null -ne $pFac -and $pFac.message -like "*nozzle 2's offset is not measured*" -and $pFac.message -notlike "*reference nozzle*") "(27) ... and the message still says nozzle 2's offset is not measured, and names no reference"
+Set-CalibRef $false $true
+Tip-Route @{ nozzle = "2"; id = "3" }
+$pMea = $script:sent
+Check ($null -ne $pMea -and $pMea.ok -eq $true -and $pMea.offset_reference -eq $false -and $pMea.offset_measured -eq $true -and $pMea.message -notlike "*not measured*" -and $pMea.message -notlike "*reference nozzle*") "(27) the preview for nozzle 2 (calibrated true): offset_reference false, offset_measured true, and neither sentence"
+Set-CalibRef $false $false
+Tip-Route @{ nozzle = "1"; x = "310"; y = "55" }
+$pRefXy = $script:sent
+Check ($null -ne $pRefXy -and $pRefXy.ok -eq $true -and $pRefXy.point_kind -eq "point" -and $pRefXy.offset_reference -eq $true -and $pRefXy.offset_measured -eq $true -and [Math]::Abs([double]$pRefXy.gantry_target.x - 300.0) -lt 1e-9) "(27) the x and y form for nozzle 1 carries the same two flags (reference, measured)"
+Set-CalibRef $false $false 0.4 0.0
+Tip-Route @{ nozzle = "1"; id = "3" }
+$pOdd = $script:sent
+Check ($null -ne $pOdd -and $pOdd.ok -eq $true -and $pOdd.offset_reference -eq $false -and $pOdd.offset_measured -eq $false -and [Math]::Abs([double]$pOdd.gantry_target.x - 289.6) -lt 1e-9 -and $pOdd.message -like "*nozzle 1's offset is not measured*" -and $pOdd.message -notlike "*reference nozzle*") "(27) a hand-edited nozzle 1 offset of 0.4: not the reference, not measured, the 0.4 is used (X 289.6) and the message says the offset is not measured"
+$legacyPrev = [ordered]@{ version = 1; offset_frame = 'top_camera_legacy'; top_link = [ordered]@{ x_mm = 10.0; y_mm = 5.0 }; nozzles = [ordered]@{ '1' = [ordered]@{ offset_x_mm = 0.0; offset_y_mm = 0.0; calibrated = $false } } }
+Write-TestText $calibFile ($legacyPrev | ConvertTo-Json -Depth 6)
+Tip-Route @{ nozzle = "1"; id = "3" }
+$pLeg = Tip-Refusal
+Check ($null -ne $pLeg -and $pLeg.code -eq "calibration_frame" -and $null -eq $pLeg.offset_reference -and $null -eq $pLeg.gantry_target) "(27) the old top-camera frame is still refused for nozzle 1: calibration_frame, with no target and no reference flag"
+Set-CalibRef $false $false
+$snapRef1 = Tip-Snapshot
+Set-CalibRef $true $true
+Check ((Tip-Unchanged $snapRef1 (Tip-Snapshot)) -eq $false) "(27) the snapshot sees a change to the calibration file, so the unchanged check below is a real one"
+Set-CalibRef $false $false
+$snapRef2 = Tip-Snapshot
+Tip-Route @{ nozzle = "1"; id = "3" }
+Tip-Route @{ nozzle = "2"; id = "3" }
+Tip-Route @{ nozzle = "1"; x = "310"; y = "55" }
+Check (Tip-Unchanged $snapRef2 (Tip-Snapshot)) "(27) previews of the three states move nothing, sync nothing, journal nothing and leave the four files byte for byte as they were"
+
+# (d) a board touch records what the nozzle's place was, and the stored fields are unchanged: nozzle 1 is recorded as offset_measured true
+Reset-Fixture
+Set-CalibRef $false $false
+Set-Gantry 300.0 50.0
+Set-Nozzle 1 10.0
+$bt1 = Invoke-BoardTouch "1" "J1"
+$btRec1 = @((Read-Json $cycleFile).board.points)[0]
+Check ($bt1.ok -and [Math]::Abs([double]$btRec1.x_mm - 310.0) -lt 1e-9 -and [Math]::Abs([double]$btRec1.y_mm - 55.0) -lt 1e-9 -and $btRec1.offset_measured -eq $true) "(27) nozzle 1's board touch (calibrated false) is recorded at X 310, Y 55 with offset_measured true: the reference's zero offset is not an unmeasured one"
+Set-Gantry 288.5 47.0
+Set-Nozzle 2 9.7
+$bt2 = Invoke-BoardTouch "2" "J1"
+$btRec2 = @((Read-Json $cycleFile).board.points)[1]
+Check ($bt2.ok -and [Math]::Abs([double]$btRec2.x_mm - 300.0) -lt 1e-9 -and $btRec2.offset_measured -eq $false) "(27) nozzle 2's board touch (calibrated false) is recorded at X 300 with offset_measured false, as it always was"
+Set-CalibRef $false $true
+Set-Nozzle 2 9.7
+$bt2m = Invoke-BoardTouch "2" "J1"
+$btRec2m = @((Read-Json $cycleFile).board.points)[2]
+Check ($bt2m.ok -and $btRec2m.offset_measured -eq $true) "(27) nozzle 2's board touch (calibrated true) is recorded with offset_measured true"
+$btKeys = @($btRec1.PSObject.Properties.Name | Sort-Object)
+Check (($btKeys -join ",") -eq "at,datum_id,depth_mm,job,nozzle,offset_measured,x_mm,y_mm") "(27) a stored board point has exactly its eight keys: nothing was added to the file for the reference (no offset_reference)"
+$btAny = @((Read-Json $cycleFile).board.points | Where-Object { $_.PSObject.Properties.Name -contains 'offset_reference' })
+Check ($btAny.Count -eq 0) "(27) no stored board point carries an offset_reference key"
+
+# (d2) `calibrated` keeps its meaning: the bottom-camera FOCUS. Being the reference (nothing to measure in X/Y) does NOT make a nozzle's focus measured, so a tip
+# taken from focus still refuses for an uncalibrated nozzle 1, whichever side of the pair it is on, and never imports the factory 600 as a depth.
+Reset-Fixture
+Set-CalibRef $false $true
+[void](Invoke-TipSet "3" "touch")   # creates cycle.json with its defaults (the touch pair is missing, so nothing is stored), so the bytes below are a real file
+$snapFocus = Tip-Snapshot
+$tfr = Invoke-TipSet "2" "bottom_focus"
+Check (-not $tfr.ok -and $tfr.code -eq "tip_focus_not_measured" -and $tfr.text -like "*nozzle 1 has no measured bottom-camera focus*") "(27) an uncalibrated nozzle 1 (the reference) as the other side of a bottom-focus tip is refused with tip_focus_not_measured, naming nozzle 1: being the reference does not make its focus measured"
+Check (Tip-Unchanged $snapFocus (Tip-Snapshot)) "(27) ... and nothing was written: no tip for nozzle 2 was taken from the factory focus 600 (the four files are byte for byte as they were)"
+Set-CalibRef $true $true
+$tfok = Invoke-TipSet "2" "bottom_focus"
+Check ($tfok.ok -eq $true -and $null -ne (Read-Json $cycleFile).tips.'2') "(27) the control: with nozzle 1 calibrated (focus measured) the same tip is taken, so the refusal above was the focus fact and nothing else"
+Set-CalibRef $true $false
+$tfn2 = Invoke-TipSet "2" "bottom_focus"
+Check (-not $tfn2.ok -and $tfn2.code -eq "tip_focus_not_measured" -and $tfn2.text -like "*nozzle 2 has no measured bottom-camera focus*") "(27) ... and the other way round: nozzle 1 calibrated and nozzle 2 not is refused, naming nozzle 2 (nothing about nozzle 2 changed either)"
+
+# (e) the rule lives in one place, says what it is not, and restates the residuals
+$refAt = $src.IndexOf("function Test-NozzleXyReference", [System.StringComparison]::Ordinal)
+$refHead = $src.Substring([Math]::Max(0, $refAt - 2200), [Math]::Min(2200, $refAt))
+$refFn = [regex]::Match($src.Substring($refAt), '(?s)^function Test-NozzleXyReference.*?\r?\n\}').Value
+Check ($refAt -gt 0 -and $refFn.Length -gt 150) "(27) Test-NozzleXyReference is found in the server"
+Check ($refHead -match 'BY DEFINITION' -and $refHead -match '`calibrated`' -and $refHead -match 'bottom-camera FOCUS' -and $refHead -match 'top_link' -and $refHead -match 'single-channel' -and $refHead -match 'EDM' -and $refHead -match 'racking') "(27) its comment says it is a different fact from calibrated, that top_link is still unflagged, and restates the residuals"
+# The rule's behaviour (nozzle 1 only, the nozzle_1 frame only, exactly 0 and 0 on EACH axis, the calibrated flag never consulted) is pinned by the cases of (a) and
+# (b), not by the text of the function: a source-shape check would fail on a rewrite that keeps the behaviour. The one thing read from the text is that the function's
+# CODE (its comment lines removed) never names the calibrated flag, which is the invariant the cases above cannot prove for a flag value nobody thought to try.
+$refCode = (($refFn -split "\r?\n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+Check ($refCode -notmatch 'calibrated') "(27) the rule's code does not read the calibrated flag"
 
 # =====================================================================================================================
 # Clean up, and the verdict

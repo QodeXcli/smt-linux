@@ -353,6 +353,33 @@ for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n
 $script:sent.Clear()
 $r = Invoke-Handler $bottomCamBody @{ nozzle = "4" }
 Check (-not $r.error -and -not ($script:sent | Where-Object { $_ -like "HEAD:00*D" }) -and $machineState.last -like "*Z NOT lowered (nozzle not calibrated)") "move-to-bottom-cam then positions that nozzle but does not lower it"
+# S1 (2026-11-11): nozzle 1 is the X/Y REFERENCE (its offset is 0, 0 by definition), and that is a fact about its offset, not about its FOCUS. `calibrated` stays the
+# focus fact here: an uncalibrated nozzle 1 is positioned over the camera and NOT lowered (to a seeded 600 steps nobody measured), exactly as nozzle 4 above, however
+# much of a reference it is. The control below is the same call with the flag set, which does lower it, so the first half is the flag and nothing else.
+# ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced
+# travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+$c1 = Read-Json $calibFile
+$c1.nozzles."1".calibrated = $false
+[System.IO.File]::WriteAllText($calibFile, ($c1 | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+Check ($c1.nozzles."1".offset_x_mm -eq 0 -and $c1.nozzles."1".offset_y_mm -eq 0 -and $c1.offset_frame -eq "nozzle_1") "(S1 setup) nozzle 1 is at 0, 0 in the nozzle_1 frame (the reference) and is now not calibrated"
+# Z is made known (homed) for these two calls, so that a nozzle which WAS lowered would be lowered and seen: with Z unknown the head refuses every lowering and the
+# absence of a Z frame would prove nothing about the calibrated flag.
+$zHomedBefore = $machineState.z_homed
+$machineState.z_homed = $true
+$machineState.x = 160.0; $machineState.y = 61.0
+for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
+$script:sent.Clear()
+$r = Invoke-Handler $bottomCamBody @{ nozzle = "1" }
+Check (-not $r.error -and ($script:sent -contains "GANTRY:10190q") -and -not ($script:sent | Where-Object { $_ -like "HEAD:00*A" }) -and [int]$machineState.z_heights["z_1"] -eq 0 -and $machineState.last -like "*Z NOT lowered (nozzle not calibrated)") "move-to-bottom-cam for the uncalibrated reference nozzle 1 positions it, sends no Z frame and leaves Z at 0: being the reference does not make its focus measured"
+$c1.nozzles."1".calibrated = $true
+[System.IO.File]::WriteAllText($calibFile, ($c1 | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+$machineState.x = 160.0; $machineState.y = 61.0
+for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
+$script:sent.Clear()
+$r = Invoke-Handler $bottomCamBody @{ nozzle = "1" }
+Check (-not $r.error -and ($script:sent | Where-Object { $_ -like "HEAD:00*A" }) -and $machineState.last -like "*Z=612 steps*") "(S1 control) the same call with nozzle 1 calibrated lowers it to its measured focus (612 steps): the difference above was the flag"
+$machineState.z_homed = $zHomedBefore
+for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
 $r = Invoke-Handler $applyBody @{} '{"record_id":"nozzle_axes-4","offset_frame":"nozzle_1","nozzles":{"3":{"offset_x_mm":44.3,"offset_y_mm":0.19}}}'
 $f5 = Read-Json $calibFile
 Check ($r.success -and $f5.nozzles."3".calibrated -eq $true -and $f5.nozzles."3".focus_z_steps -eq 640) "an offset with no focus_z_steps keeps a nozzle that was calibrated calibrated, with its measured depth"

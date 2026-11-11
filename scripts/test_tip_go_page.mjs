@@ -352,6 +352,40 @@ async function drive(h, expr, maxMs = 45000) {
   const r2 = await drive(h, 'tipGoFeeder()');
   report('... and a «yes» sends the move, the result is shown as a warning (not green) because the tip\'s place is a prediction from an unmeasured offset', r2 === true && goReqs(h, k).length === 1 && h.cls('fdhOut').includes('fdh-warn') && !h.cls('fdhOut').includes('fdh-ok'), h.cls('fdhOut'));
 }
+// S1 (2026-11-11): the reference nozzle (nozzle 1: its offset is 0 by definition) is not asked about for its offset. The server answers offset_measured true and
+// offset_reference true for it; a nozzle 2 whose offset is not measured is still asked about (the block above), and so is any answer that does not say measured.
+{
+  const REF = { ...PREVIEW_OK, nozzle: 1, offset_measured: true, offset_reference: true, gantry_target: { x: 290, y: 45 } };
+  const h = await fresh({ preview: REF, stat: { x: 290, y: 45 } });
+  h.page('FDH.nozzle = 1;');
+  const from = h.requests.length;
+  const r = await drive(h, 'tipGoFeeder()');
+  const g = goReqs(h, from);
+  report('S1: the reference nozzle (offset_reference true) goes over the pocket with no question about its offset: no confirm, one move sent for nozzle 1, shown as done',
+    r === true && h.confirms.length === 0 && g.length === 1 && g[0].path === '/api/nozzle/go-feeder' && g[0].query.nozzle === '1' && g[0].query.id === '3' && h.cls('fdhOut').includes('fdh-ok'), JSON.stringify([r, h.confirms, g.map(x => x.search), h.cls('fdhOut')]));
+  report('S1: ... and it still says the tip\'s place is a prediction from the file, to be looked at (the see-it sentence)', h.text('fdhOut').includes('پیش‌بینی شده، نه اندازه‌گیری') && h.text('fdhOut').includes('با چشم ببینید'), h.text('fdhOut'));
+}
+{
+  const h = await fresh({ preview: { ...PREVIEW_OK, nozzle: 1, offset_measured: true, offset_reference: true, datum_current: false, feeder_datum_id: 'd1', datum_id: 'd2' } });
+  h.page('FDH.nozzle = 1;');
+  h.answer.value = false;
+  const r = await drive(h, 'tipGoFeeder()');
+  report('S1: a reference nozzle over a pocket taught under another datum is still asked about, for the datum only (no sentence about its offset), and a «no» sends no move',
+    r === false && h.confirms.length === 1 && h.confirms[0].includes('دیتوم دیگری') && !h.confirms[0].includes('اندازه‌گیری نشده') && goReqs(h).length === 0, JSON.stringify(h.confirms));
+}
+{
+  const h = await fresh({ preview: { ...PREVIEW_OK, nozzle: 1, offset_measured: false, offset_reference: true } });
+  h.page('FDH.nozzle = 1;');
+  h.answer.value = false;
+  const r = await drive(h, 'tipGoFeeder()');
+  report('S1: the question follows offset_measured, not offset_reference alone: an answer that says reference but not measured (the server never sends it) is asked about', r === false && h.confirms.length === 1 && h.confirms[0].includes('اندازه‌گیری نشده') && goReqs(h).length === 0, JSON.stringify(h.confirms));
+}
+{
+  const h = await fresh({ preview: { ...PREVIEW_OK, offset_measured: false, offset_reference: false } });
+  h.answer.value = false;
+  const r = await drive(h, 'tipGoFeeder()');
+  report('S1: nozzle 2 with an offset that is not measured and offset_reference false is asked about, as before (unchanged)', r === false && h.confirms.length === 1 && h.confirms[0].includes('آفست نازل ۲ اندازه‌گیری نشده') && goReqs(h).length === 0, JSON.stringify(h.confirms));
+}
 {
   const h = await fresh({ preview: { ...PREVIEW_OK, datum_current: false, feeder_datum_id: 'd1', datum_id: 'd2' } });
   h.answer.value = false;

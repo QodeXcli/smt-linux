@@ -338,7 +338,8 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
   report('the nozzle table: nozzle 1 loses «۳۴ تا ۴۰، ۷۴ تا ۸۰» (20 mm short, X high, feeder 34); nozzle 8 loses «۱ تا ۶، ۱۰، ۴۱ تا ۴۶» (84.8 mm short, X low, feeder 1); nozzle 3 loses nothing',
     tx(rowOf(1)).includes('۳۴ تا ۴۰، ۷۴ تا ۸۰') && tx(rowOf(1)).includes('۲۰ میلی‌متر (X بالا، فیدر ۳۴)') && tx(rowOf(8)).includes('۱ تا ۶، ۱۰، ۴۱ تا ۴۶') && tx(rowOf(8)).includes('۸۴٫۸ میلی‌متر (X پایین، فیدر ۱)')
     && tx(rowOf(3)).includes('هیچ') && tx(rowOf(5)).includes('۱۶٫۷ میلی‌متر'), [tx(rowOf(1)), tx(rowOf(8)), tx(rowOf(3))].join(' // '));
-  report('... offsets are shown with their source: nozzles 1 and 2 measured, the others factory', tx(rowOf(1)).includes('اندازه‌گیری‌شده') && tx(rowOf(2)).includes('۲۲٫۲۵ ، ۰') && tx(rowOf(4)).includes('کارخانه'), tx(rowOf(2)));
+  report('... offsets are shown with their source: nozzle 1 the reference (its own state, neither measured nor factory), nozzle 2 measured, the others factory',
+    tx(rowOf(1)).includes('نازل مرجع X/Y') && !tx(rowOf(1)).includes('اندازه‌گیری‌شده') && !tx(rowOf(1)).includes('کارخانه') && tx(rowOf(2)).includes('۲۲٫۲۵ ، ۰') && tx(rowOf(2)).includes('اندازه‌گیری‌شده') && !tx(rowOf(2)).includes('نازل مرجع') && tx(rowOf(4)).includes('کارخانه') && !tx(rowOf(4)).includes('نازل مرجع'), [tx(rowOf(1)), tx(rowOf(2)), tx(rowOf(4))].join(' // '));
   const fb = textOf(h.markup('reachFeederBody').replace(/<\/t[dh]>/g, ' | '));
   report('the feeder table has exactly the five runs, each with who reaches and who does not (F۱ تا F۶: N۱ تا N۴ / N۵ تا N۸; F۱۰; F۳۴ تا F۴۰: N۱ loses; F۴۱ تا F۴۶: N۵ تا N۸ lose; F۷۴ تا F۸۰: N۱ loses)',
     (h.markup('reachFeederBody').match(/<tr>/g) || []).length === 5 && fb.includes('F۱ تا F۶') && fb.includes('N۱ تا N۴') && fb.includes('N۵ تا N۸') && fb.includes('F۱۰') && fb.includes('N۶ تا N۸') && fb.includes('F۳۴ تا F۴۰') && fb.includes('F۴۱ تا F۴۶') && fb.includes('F۷۴ تا F۸۰') && fb.includes('N۲ تا N۸'), fb);
@@ -787,6 +788,66 @@ report('assignFeederNozzle is async: it reads fresh (reachEnsure(true)) BEFORE i
   fill('M2', '3', '');
   await h.page('addManualComponent(false)');
   report('... a part with only a feeder, or only a nozzle, is added without a check', h.page('components.length') === 2);
+}
+
+// --- 10b. S1 (2026-11-11): nozzle 1 is the X/Y reference of the nozzle_1 frame: never «unmeasured», whatever its calibrated flag says ---
+// The rule is calIsReference (the server's Test-NozzleXyReference for the file the page holds): nozzle 1, a file in the nozzle_1 frame (offset_frame says
+// so or says nothing) and a stored offset that is exactly 0, 0. Nozzle 2 stays measured or factory by its own calibrated flag.
+{
+  const tableOf = async (cal) => {
+    const h = await fresh({ cal, view: viewOf(feedersOf()) });
+    h.page("machineState.datum_id = 'D1'");
+    await h.page('reachEnsure(true)');
+    const nb = h.markup('reachNozzleBody');
+    const row = n => textOf((nb.split('</tr>').find(r => r.includes(`<b>N${n} (`)) || '').replace(/<\/t[dh]>/g, ' | '));
+    return { h, row, out: h.text('reachOut'), off: n => h.page(`reachOffset(${n})`), gx: (n, f) => h.page(`reachPair(${n}, ${f}).gx`) };
+  };
+  // (a) nozzle 1 with calibrated false (the bottom-camera focus was never measured): the reference, not factory, not in the unmeasured list
+  { const c = calOf(); c.nozzles['1'].calibrated = false;
+    const t = await tableOf(c);
+    const t0 = await tableOf(calOf());   // the control: nozzle 1 calibrated true
+    report('S1 reach: nozzle 1 with calibrated false is still the reference: its row says «نازل مرجع», never «کارخانه»', t.row(1).includes('نازل مرجع X/Y') && !t.row(1).includes('کارخانه') && !t.row(1).includes('اندازه‌گیری‌شده'), t.row(1));
+    report('S1 reach: ... and the line of unmeasured offsets names nozzles 3 to 8, not 1 (nor 2, which is measured)', t.out.includes('پیش‌بینی است: ۳ تا ۸.'), t.out);
+    report('S1 reach: ... reachOffset(1) is measured (so no reader of measured warns) and reference; nozzle 3 is neither', t.off(1).measured === true && t.off(1).reference === true && t.off(3).measured === false && t.off(3).reference === false, JSON.stringify([t.off(1), t.off(3)]));
+    report('S1 reach: ... and no value changes by being called the reference: the offset is the stored 0, 0 and the gantry target for nozzle 1 on feeder 3 is the same as with calibrated true',
+      t.off(1).x === 0 && t.off(1).y === 0 && Number.isFinite(t.gx(1, 3)) && t.gx(1, 3) === t0.gx(1, 3) && t.gx(2, 3) === t0.gx(2, 3), [t.gx(1, 3), t0.gx(1, 3)].join(' vs '));
+    t.h.off(); t0.h.off(); }
+  // (b) nozzle 2 factory vs measured: unchanged, and never the reference
+  { const c = calOf(); c.nozzles['2'].calibrated = false;
+    const t = await tableOf(c);
+    report('S1 reach: nozzle 2 with calibrated false is «کارخانه» and listed among the unmeasured; with true it is «اندازه‌گیری‌شده» (the control of the table above), never the reference',
+      t.row(2).includes('کارخانه') && !t.row(2).includes('نازل مرجع') && t.out.includes('پیش‌بینی است: ۲ تا ۸.') && t.off(2).reference === false && t.off(2).measured === false, t.row(2) + ' | ' + t.out);
+    t.h.off(); }
+  // (c) a stored nozzle 1 offset that is not 0, 0 in the nozzle_1 frame contradicts the frame: it is NOT the reference, it is read by calibrated as before
+  { const c = calOf(); c.nozzles['1'].offset_x_mm = 0.4; c.nozzles['1'].calibrated = false;
+    const t = await tableOf(c);
+    report('S1 reach: nozzle 1 stored with X 0.4 (against the frame\'s definition) is not called the reference: «کارخانه», listed as unmeasured', t.row(1).includes('کارخانه') && !t.row(1).includes('نازل مرجع') && t.off(1).reference === false && t.off(1).measured === false && t.out.includes('پیش‌بینی است: ۱، ۳ تا ۸.'), t.row(1) + ' | ' + t.out);
+    t.h.off(); }
+  { const c = calOf(); c.nozzles['1'].offset_y_mm = -0.01; c.nozzles['1'].calibrated = true;
+    const t = await tableOf(c);
+    report('S1 reach: ... with Y -0.01 and calibrated true it is «اندازه‌گیری‌شده» by its flag, still not the reference', t.row(1).includes('اندازه‌گیری‌شده') && !t.row(1).includes('نازل مرجع') && t.off(1).reference === false && t.off(1).measured === true, t.row(1));
+    t.h.off(); }
+  // (d) the frame and the shape of the offset: a legacy frame, a text zero, a missing nozzle 1, another nozzle at zero
+  { const h = await fresh();
+    const isRef = (n, cal) => h.page(`calIsReference(${n}, ${JSON.stringify(cal)})`);
+    const base = () => calOf();
+    const legacy = base(); legacy.offset_frame = 'top_camera_legacy';
+    const noFrame = base(); delete noFrame.offset_frame;
+    const nullFrame = base(); nullFrame.offset_frame = null;
+    const textZero = base(); textZero.nozzles['1'].offset_x_mm = '0';
+    const noNoz1 = base(); delete noNoz1.nozzles['1'];
+    const n2zero = base(); n2zero.nozzles['2'].offset_x_mm = 0;
+    const negZero = base(); negZero.nozzles['1'].offset_x_mm = -0;
+    report('S1 calIsReference: true for nozzle 1 in the nozzle_1 frame at 0, 0 (also with offset_frame absent or null, as reachFrame reads it, and with -0)', isRef(1, base()) === true && isRef(1, noFrame) === true && isRef(1, nullFrame) === true && isRef(1, negZero) === true, [isRef(1, base()), isRef(1, noFrame), isRef(1, nullFrame), isRef(1, negZero)].join());
+    report('S1 calIsReference: false in the legacy frame, for a text "0", for a file with no nozzle 1, for nozzle 2 even at 0, 0, for no file and for a file with no nozzles',
+      isRef(1, legacy) === false && isRef(1, textZero) === false && isRef(1, noNoz1) === false && isRef(2, n2zero) === false && h.page('calIsReference(1, null)') === false && h.page('calIsReference(1, {})') === false && h.page('calIsReference(1, { nozzles: null })') === false,
+      [isRef(1, legacy), isRef(1, textZero), isRef(1, noNoz1), isRef(2, n2zero)].join());
+    // The nozzle must be the NUMBER 1: the text '1' (and 1.0 written as text, true) is not nozzle 1. Each is asked of a real, valid calibration object (not of a
+    // null one, which would answer false before the comparison is reached), so only the strict comparison can make these false.
+    report('S1 calIsReference: the nozzle is the number 1 only: the text "1", true and 1.5 are not, asked of a valid nozzle_1 file where the number 1 is',
+      isRef(1, base()) === true && isRef("'1'", base()) === false && isRef('true', base()) === false && isRef(1.5, base()) === false && isRef("'1.0'", base()) === false,
+      [isRef(1, base()), isRef("'1'", base()), isRef('true', base()), isRef(1.5, base())].join());
+    h.off(); }
 }
 
 // --- 11. the pages' own start: nothing else changed in how the tab opens ---

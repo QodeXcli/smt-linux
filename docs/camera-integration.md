@@ -305,8 +305,15 @@ and the journal has no event for the operator's confirm. The sentence is left as
   centre. The gantry position over the bottom camera for nozzle n is `bcc − off_n`.
 - `top_link = (nozzle 1 axis) − (top camera centre ray) at board height`: the putty imprint, the
   one vector tying the nozzles to the top camera. It has a field of its own and is not an offset.
-- A future place target would be `G = T − (top_link + off_n) + gantry_add`. This is not built:
-  there is no pick-and-place cycle yet.
+- The place target is built, as `G = T − top_link − off_n`: `Get-NozzleBoardXy` and the tip preview
+  (`Invoke-TipPreview`) in `webui-server.ps1`, and `Get-RunGantryPoint` in `cycle.ps1` for the run plan. The
+  `+ gantry_add` term of the earlier sketch is not applied by any code. A production cycle exists
+  (`Start-Run` in `cycle.ps1`, `POST /api/run/start`, `docs/CYCLE.md`); it has run only against fixtures and a
+  simulator, never on the machine, and the plan check still refuses `part_check: on`
+  (`part_check_unavailable`), so no run checks a part with the bottom camera before it places it.
+- That place is a **prediction** from the file. For nozzle 1 it rests on `top_link` alone (its offset is 0 by
+  definition, reported as the reference nozzle, not as an unmeasured offset); for any other nozzle it also rests
+  on that nozzle's offset, which is marked measured only when `calibrated` says so. `top_link` has no measured flag.
 - A `focus_z_steps` written with an offset makes the nozzle calibrated. From then on
   move-to-bottom-cam lowers it to that depth on its own, open loop, and the head board does not
   acknowledge the Z move.

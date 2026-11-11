@@ -29,8 +29,8 @@ consistent. It is not a plan known to put a part where it should go.**
 | the production card | `webui/index.html`, `#prdCard` (Runner tab, between `// === RUN BEGIN ===` and `// === RUN END ===`) (step 19) | start, pause, resume, end this run and the progress; a STOP button beside them |
 | the placement ledger and the stop recovery | `cycle.ps1`, `Resume-StoppedRun`, `Set-RunNozzlesEmpty`, `Resolve-RunHeldReleased` (step 21) | what a production run placed, held and let go is kept in the checkpoint; a stopped or interrupted run is taken up again by `POST /api/run/resume` and carries every held part to the reject station first, so no part is placed twice and none is dropped from the books |
 | the production record | `cycle.ps1`, `Write-RunProductionRecord`, and the server's `Add-ProductionRecord` (step 21) | a run that completes adds one record to `production-log.jsonl` (kind `production`, or `route_test` for air and `pick_to_reject`); the page posts nothing for a server run |
-| the tip preview | `webui-server.ps1`, `Invoke-TipPreview` and `GET /api/nozzle/tip-preview`; the page's feeders card (`#tpvCard`) and the placement panel's button (`#tpvPlaceBtn`) | where a nozzle's tip would land over a taught pocket or a point, and the gantry target that needs: a read that moves nothing and writes nothing (`docs/CYCLE-DATA.md`, the routes) |
-| sending a nozzle's tip over a pocket or a part | `webui-server.ps1`, `Invoke-NozzleGoFeeder`, `Invoke-NozzleGoTo` and `POST /api/nozzle/go-feeder`, `/api/nozzle/go-tip`; the page's `// === TIPGO BEGIN ===` block: the feeders card's «بردن نوک نازل کاری روی جیب» and the placement panel's `#tipGoPlaceBtn` | the gantry goes where the tip, not the camera, is over the target; the page asks the preview first, asks (confirm) only when the offset is unmeasured or the datum stale, never sends a target past the soft limits, and waits for the counter. A reading, not a measurement of where the tip is (`scripts/test_tip_go_page.mjs`) |
+| the tip preview | `webui-server.ps1`, `Invoke-TipPreview` and `GET /api/nozzle/tip-preview`; the page's feeders card (`#tpvCard`) and the placement panel's button (`#tpvPlaceBtn`) | where a nozzle's tip would land over a taught pocket or a point, and the gantry target that needs: a read that moves nothing and writes nothing (`docs/CYCLE-DATA.md`, the routes); it names nozzle 1 as the reference nozzle (`offset_reference`) rather than as an unmeasured one |
+| sending a nozzle's tip over a pocket or a part | `webui-server.ps1`, `Invoke-NozzleGoFeeder`, `Invoke-NozzleGoTo` and `POST /api/nozzle/go-feeder`, `/api/nozzle/go-tip`; the page's `// === TIPGO BEGIN ===` block: the feeders card's «بردن نوک نازل کاری روی جیب» and the placement panel's `#tipGoPlaceBtn` | the gantry goes where the tip, not the camera, is over the target; the page asks the preview first, asks (confirm) only when the offset is unmeasured (the reference nozzle's offset, 0 by definition, is not an unmeasured one) or the datum stale, never sends a target past the soft limits, and waits for the counter. A reading, not a measurement of where the tip is (`scripts/test_tip_go_page.mjs`) |
 | which nozzle reaches which feeder | `smt-planner/src/reach.rs` (and `eligibility.rs`, `batch.rs`, `slots.rs`); the page's `// === REACH BEGIN ===` block and the feeders card `#reachCard`, the placement table's marks and the refusal in `assignFeederNozzle` / `addManualComponent` | the same arithmetic and inclusive limits as the run check's `target_outside_limits` (`Get-RunGantryPoint` / `Test-RunInLimits`), applied where a feeder or nozzle is chosen: a pair whose gantry point is outside the soft limits is marked, disabled in the lists and refused as a whole; a pair the numbers cannot judge is shown «؟» and not refused. The owner's declared facts (on both sides of the machine, 1 to 40 and 41 to 80: nozzle 8 cannot reach feeders 1 to 6 and 41 to 46, nozzle 1 cannot reach 34 to 40 and 74 to 80; `REACH_DECLARED`, `DeclaredReach`) are refused whatever the numbers say, also by `buildRunPlan` (one problem, no plan) and by the feeders card's tip button (nothing is sent), and the card shows whether the numbers agree, refuse for another reason, disagree or cannot tell; the server holds the same list (`Get-DeclaredReach` in `webui-server.ps1`, read against the page's by `scripts/test_reach_page.mjs`): its run check raises `nozzle_cannot_reach_feeder` and `POST /api/nozzle/go-feeder` refuses with the same code (`scripts/test_run_plan.ps1`, `scripts/test_cycle_data.ps1`). A planning refusal, not a safety function; only the travel limit is known besides the declared facts (`scripts/test_reach_page.mjs`, `scripts/test_run_page.mjs`, `cargo test -p smt-planner`) |
 | the shared test loader | `scripts/lib/load_server.ps1` | AST-extracts the top-level functions and named state of `webui-server.ps1` and `cycle.ps1` for new tests |
 
@@ -204,7 +204,7 @@ that nothing moved); that does not end the server's side, the stop poll does. Th
 { kind: "run_plan_check", ok: <no problem>, stopped: false,
   problems: [ { code, args: { ... } } ], warnings: [ { code, args } ],
   summary: { mode, placements, batches, boards, nozzles[], feeders[], skipped, bottom_side,
-             top_link{x_mm,y_mm}, ref_nozzle, offsets[{nozzle,x_mm,y_mm,measured}],
+             top_link{x_mm,y_mm}, ref_nozzle, offsets[{nozzle,x_mm,y_mm,measured,reference}],
              reject{x_mm,y_mm,drop_depth_mm}, reject_gantry[{nozzle,x_mm,y_mm}],
              limits{x_min,x_max,y_min,y_max}, z_max_mm, datum_id,
              positions[ { idx, ref, board_k, nozzle, feeder, pick_x, pick_y, place_x, place_y,
@@ -275,7 +275,7 @@ is not a full Persian sentence. `scripts/test_run_plan.ps1` has one fixture per 
 
 | code | args | raised when |
 |---|---|---|
-| `offsets_factory` | `nozzles`, `count` | a nozzle other than 1 has an offset that was not measured |
+| `offsets_factory` | `nozzles`, `count` | a nozzle has an offset that was not measured (`calibrated` false). The **reference nozzle** is never listed: nozzle 1 in the `nozzle_1` frame, whose offset is exactly 0, 0 by definition (see below). A nozzle 1 whose stored offset is anything else is not the reference and is listed like any other |
 | `k_r_assumed` | `steps_per_deg` | R turns somewhere (not in `pick_to_reject`): the 17.778 steps per degree is the factory figure, not measured |
 | `z_timing_assumed` | `base_ms`, `ms_per_mm` | the Z timing model is the assumed one |
 | `r_timing_assumed` | `base_ms`, `ms_per_deg` | (R turns) the R timing is the assumed one |
@@ -288,6 +288,18 @@ is not a full Persian sentence. `scripts/test_run_plan.ps1` has one fixture per 
 | `taught_old_datum` | `what` (`feeder`, `reject`, `board`), `feeders`?, `count` | a record was taught under another datum (two datums that both came from the home switches are the same frame and are not flagged) |
 | `air_depth_unknown` | `where`, `feeders`? or `reason`, `count` | (air) a pick or place depth cannot be worked out |
 | `thickness_nominal` | `packages`, `count` | (production) a package's thickness is the nominal one, not measured |
+
+**The reference nozzle (2026-11-11).** In the `nozzle_1` frame every other nozzle's offset is its axis less nozzle 1's, so nozzle 1's own X/Y offset
+is 0, 0 **by definition**: nothing is measured for it, it is what the others are measured against. The summary's `offsets` list carries it as
+`reference: true` (the page's word for it is «نازل مرجع X/Y»), and `measured: true` for it as well, so a reader of `measured` alone is unchanged; for every other
+nozzle `reference` is false and `measured` is its `calibrated` flag, as before. The rule is `Test-NozzleXyReference`: nozzle 1, the `nozzle_1`
+frame, and both stored offsets **exactly** 0. A hand-edited nozzle 1 offset that is not 0, 0 contradicts its own frame, is **not** called the
+reference, is used as written, and falls back to the flag. In the old top-camera frame the plan is refused (`calib_frame`) and no offset is listed.
+This is a different fact from `calibrated`, which also stands for the bottom-camera **focus** having been measured and is left as it was. It measures
+nothing: `top_link`, the one number nozzle 1's place on the board rests on, is a free-text imprint with no measured flag, and the plan's place stays a
+prediction from the file. ⚠ The run-plan page (`rplRender`) draws positions and facts and **does not render `summary.offsets` at all**, so `reference` is
+carried by the server's answer and read by no page code yet; the reference wording on the page is in the calibration table, the board-touch table, the
+reach table and the tip preview, not in the plan's table.
 
 ## Limits
 

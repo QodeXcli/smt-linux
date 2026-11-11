@@ -797,9 +797,22 @@ const FA_DIGITS = s => String(s).replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[d]);
   report('with no feeder anywhere the list says so and shows no table', h2.markup('fdhFeederList').includes('هنوز فیدری در فهرست نیست') && !h2.markup('fdhFeederList').includes('<table'), h2.markup('fdhFeederList').slice(0, 200));
   report('... and the detail asks for a feeder to be selected', h2.markup('fdhDetail').includes('یک فیدر را از فهرست انتخاب کنید'));
   // A PowerShell host writes a one-element array as the element: the board's points and the z_belief nozzles still read.
-  h2.world.view.cycle.board.points = { x_mm: 1, y_mm: 2, depth_mm: 3, nozzle: 1, at: '2026-10-21T09:10:00.0000000Z', job: 'J', datum_id: 'D1', offset_measured: false };
+  h2.world.view.cycle.board.points = { x_mm: 1, y_mm: 2, depth_mm: 3, nozzle: 2, at: '2026-10-21T09:10:00.0000000Z', job: 'J', datum_id: 'D1', offset_measured: false };
   await h2.click('خواندن دوباره از سرور');
   report('a board whose one point arrives as an object (not a one-element array) is drawn as one point', (h2.markup('fdhBoard').match(/<tr><td><span class="num">/g) || []).length === 1 && h2.markup('fdhBoard').includes('آفست اندازه‌گیری نشده'), h2.markup('fdhBoard').slice(0, 200));
+  // The offset tag of each touch (S1, 2026-11-11): nozzle 1 is the X/Y reference of the nozzle_1 frame - a state of its own, neither «اندازه‌گیری‌شده» nor
+  // «اندازه‌گیری نشده» - whatever offset_measured an earlier record of it carries (that was the calibrated flag, i.e. the bottom-camera focus); a
+  // touch of nozzle 2 reads its recorded offset_measured: unmeasured (amber) or measured (green). A nozzle that is not the number 1 is not the reference.
+  const pt = (n, m) => ({ x_mm: 1, y_mm: 2, depth_mm: 3, nozzle: n, at: '2026-10-21T09:10:00.0000000Z', job: 'J', datum_id: 'D1', offset_measured: m });
+  h2.world.view.cycle.board.points = [pt(1, false), pt(1, true), pt(2, false), pt(2, true), pt('1', false), pt(11, false)];
+  await h2.click('خواندن دوباره از سرور');
+  const offTags = [...h2.markup('fdhBoard').matchAll(/<span class="tag (\w+)">([^<]*)<\/span><\/td><\/tr>/g)].map(m => [m[1], m[2]]);
+  const REF_TAG = ['dim', 'نازل مرجع X/Y'], UNM_TAG = ['warn', 'آفست اندازه‌گیری نشده'], MEAS_TAG = ['ok', 'آفست اندازه‌گیری‌شده'];
+  report('board table: six touches, six offset tags', offTags.length === 6, JSON.stringify(offTags));
+  report('board table: nozzle 1 reads «نازل مرجع X/Y» (its role, no claim about the stored number), a neutral tag, whether its record says false (an earlier one) or true', JSON.stringify(offTags[0]) === JSON.stringify(REF_TAG) && JSON.stringify(offTags[1]) === JSON.stringify(REF_TAG), JSON.stringify(offTags.slice(0, 2)));
+  report('board table: nozzle 2 with false reads «آفست اندازه‌گیری نشده» (amber), with true «آفست اندازه‌گیری‌شده» (green): unchanged', JSON.stringify(offTags[2]) === JSON.stringify(UNM_TAG) && JSON.stringify(offTags[3]) === JSON.stringify(MEAS_TAG), JSON.stringify(offTags.slice(2, 4)));
+  report('board table: the reference is the number 1 only: the text "1" and nozzle 11 are read as their record says', JSON.stringify(offTags[4]) === JSON.stringify(UNM_TAG) && JSON.stringify(offTags[5]) === JSON.stringify(UNM_TAG), JSON.stringify(offTags.slice(4)));
+  report('board table: the reference is not drawn in the green of a measurement or the amber of an unmeasured offset', REF_TAG[0] === 'dim' && !h2.markup('fdhBoard').slice(0, h2.markup('fdhBoard').indexOf('</tr>', h2.markup('fdhBoard').indexOf('<tbody>'))).includes('class="tag warn"'));
   h.off(); h2.off();
 }
 
@@ -973,7 +986,24 @@ const FA_DIGITS = s => String(s).replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[d]);
   await only(() => h.click('ذخیرهٔ ارتفاع‌ها و مکث‌ها'), [], '... and with nothing changed, nothing');
   h.type('fdhSBlow', '-5');
   await only(() => h.click('ذخیرهٔ ارتفاع‌ها و مکث‌ها'), ['POST /api/cycle/set?blow_ms=-5'], 'a negative blow time is the server\'s to refuse, not the page\'s');
-  report('the settings are said to be read by no code yet', cardHtml.includes('هیچ کدی آن‌ها را به کار نمی‌برد') && h.markup('fdhDetail').includes('هنوز هیچ کدی آن‌ها را به کار نمی‌برد'));
+  // The two notes that used to say no code reads these values (stale since the run plan and the executor were built, steps 17 to 22) now say which
+  // code reads which, and that being read is not being measured. The claim is held to the code: cycle.ps1 really reads each of the six feeder fields.
+  const cycleSrc = readFileSync(join(here, '..', 'cycle.ps1'), 'utf8');
+  report('the settings block says the executor reads the cycle settings (and not that it is unbuilt or that no code reads them), and that read is not measured',
+    cardHtml.includes('اجراکنندهٔ چرخه این عددها را می‌خواند') && cardHtml.includes('خوانده‌شدن یعنی اندازه‌گیری‌شدن نیست') && !cardHtml.includes('هنوز ساخته نشده') && !cardHtml.includes('هیچ کدی'));
+  const sixNote = h.markup('fdhDetail');
+  report('the feeder panel says the code reads all six feeder fields, names each one, says that read is not measured, and no longer says no code uses them',
+    sixNote.includes('هر شش را می‌خواند') && ['زاویهٔ جیب', 'نوع فیدر', 'فیدر فعال است', 'فاصلهٔ ضربه', 'زمان آرام‌گرفتن نوار', 'جلو رفتن نوار'].every(w => sixNote.includes(w))
+    && sixNote.includes('خوانده‌شدن یعنی اندازه‌گیری‌شدن نیست') && !sixNote.includes('هیچ کدی') && !sixNote.includes('فقط ذخیره می‌شوند'));
+  const reads = {
+    'pocket_angle_deg (the R turn)': /\$rec\.pocket_angle_deg\b[\s\S]{0,80}Get-RunAngleDelta|Get-RunAngleDelta[\s\S]{0,200}\$pocket/.test(cycleSrc) && /\[double\]\$rec\.pocket_angle_deg/.test(cycleSrc),
+    'kind (pick modes need pneumatic)': /\$pickMode -and \$null -ne \$rec -and \[string\]\$rec\.kind -cne 'pneumatic'/.test(cycleSrc),
+    'enabled (a disabled feeder is refused)': /-not \[bool\]\$rec\.enabled\) \{ Add-RunPlanProblem \$rep 'feeder_disabled'/.test(cycleSrc),
+    'interval_ms (the executor strokes the feeder)': /interval_ms = \[int\]\$frec\.interval_ms/.test(cycleSrc),
+    'tape_settle_ms (the executor waits for rest)': /settle_ms = \[int\]\$frec\.tape_settle_ms/.test(cycleSrc),
+    'advance (before or after the pick)': /\[string\]\$frec\.advance -ceq 'after_pick'/.test(cycleSrc),
+  };
+  report('cycle.ps1 really reads each of the six feeder fields the note names (' + Object.keys(reads).filter(k => !reads[k]).join(', ') + ')', Object.values(reads).every(Boolean));
   report('no page error in the buttons', h.errors.length === 0, h.errors.map(e => (e && e.message) || String(e)).join(' | '));
   h.off();
 }

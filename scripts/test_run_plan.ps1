@@ -36,6 +36,10 @@
 #  (15)  the plan the page builds (scripts/fixtures/run_plan_page.json) is read, shape-checked and validated by the server's own code;
 #  (16)  the stop poll: a STOP during a check ends it (Test-RunPlanStopTaken, Test-RunPlanStopPoll, the poll counts for 6, 1500 and 5000
 #        placements), and the soft limits are tested at both ends of both axes, for a pick, a place and a reject, for two nozzles.
+#  S1 (2026-11-11), inside (5) and (6): nozzle 1 is the reference of the nozzle_1 frame (Test-NozzleXyReference). The summary's offsets list
+#        carries reference true and measured true for it, whatever its calibrated flag; nozzle 3 not calibrated is a factory seed named by
+#        offsets_factory, nozzle 2 calibrated is measured; a hand-edited nozzle 1 offset is not the reference, is used as written and is a factory
+#        seed when not calibrated; the old top-camera frame lists no offset.
 #
 # WARNING None of this is a safety function. A green run says the validator computes what it is written to compute, against
 # fixtures; it says nothing about the machine. The standing residuals are unchanged: the E-stop is single-channel and needs a person;
@@ -621,6 +625,7 @@ Expect-Alone $res 'calib_unreadable' "(5) no calibration file at all: calib_unre
 Reset-Machine; $w = New-World; $w.calib.offset_frame = 'top_camera_legacy'; $res = Invoke-World $w
 Expect-Alone $res 'calib_frame' "(5) a calibration still in the old top-camera frame: calib_frame"
 Check (@(Get-Finding $res.problems 'calib_frame')[0].args.frame -eq 'top_camera_legacy') "(5) ... naming the frame"
+Check (@($res.summary.offsets).Count -eq 0) "(5) ... and no offset is listed, so nozzle 1 is not called the reference in a frame where its offset is not 0"
 Reset-Machine; $w = New-World; $w.calib.Remove('top_link'); $res = Invoke-World $w
 Expect-Alone $res 'top_link_missing' "(5) a calibration without a top_link (the repo copy has none): top_link_missing"
 Reset-Machine; $w = New-World; $w.calib.top_link = [ordered]@{ x_mm = 'a'; y_mm = 1.0 }; $res = Invoke-World $w
@@ -628,6 +633,12 @@ Expect-Alone $res 'top_link_missing' "(5) a top_link that is not a pair of numbe
 Reset-Machine; $w = New-World; $w.calib.nozzles['3'].Remove('offset_x_mm'); $res = Invoke-World $w
 Expect-Alone $res 'offset_missing' "(5) nozzle 3 has no offset in the calibration: offset_missing"
 Check (@(Get-Finding $res.problems 'offset_missing')[0].args.nozzle -eq 3) "(5) ... naming nozzle 3"
+# A nozzle with no offset is a problem, never also a "factory seed" (offsets_factory is judged only for a nozzle whose offset is in the list): the reason shown
+# beside offset_missing must be the real one. Nozzle 1 is no longer skipped BY NUMBER there (S1), so its missing offset is held by the same guard.
+Check (@(Get-Finding $res.warnings 'offsets_factory').Count -eq 0 -and @($res.summary.offsets | Where-Object { $_.nozzle -eq 3 }).Count -eq 0) "(5) ... and nozzle 3, which has no offset, is neither listed among the offsets nor named by offsets_factory"
+Reset-Machine; $w = New-World; $w.calib.nozzles['1'].Remove('offset_y_mm'); $w.calib.nozzles['1'].calibrated = $false; $res = Invoke-World $w
+Expect-Alone $res 'offset_missing' "(5) nozzle 1 has no offset in the calibration (and is not calibrated): offset_missing"
+Check (@(Get-Finding $res.problems 'offset_missing')[0].args.nozzle -eq 1 -and @(Get-Finding $res.warnings 'offsets_factory').Count -eq 0 -and @($res.summary.offsets | Where-Object { $_.nozzle -eq 1 }).Count -eq 0) "(5) ... naming nozzle 1, with no offsets_factory warning and no offset listed for it: a missing offset is not a factory one, and not the reference either"
 # cycle data and feeders files
 Reset-Machine; $w = New-World; $w.cycleText = "{ broken"; $res = Invoke-World $w
 Expect-Alone $res 'cycle_unreadable' "(5) a cycle.json that cannot be read: cycle_unreadable"
@@ -911,6 +922,41 @@ $wf = @(Get-Finding $res.warnings 'offsets_factory')
 Check ($wf[0].args.nozzles -eq '3' -and $wf[0].args.count -eq 1) "(6) ... naming nozzle 3, once"
 Reset-Machine; $w = New-World; $w.calib.nozzles['1'].calibrated = $false; $res = Invoke-World $w
 Expect-Warnings $res @('k_r_assumed', 'pump_not_commanded', 'part_check_off') "(6) nozzle 1's offset (0, 0 by definition) is never a factory warning"
+# S1 (2026-11-11): nozzle 1 is the REFERENCE of the nozzle_1 frame, and the summary's offsets list says so. The three states side by side:
+# nozzle 1 (the reference), nozzle 3 not calibrated (a factory seed), nozzle 2 calibrated (measured).
+Reset-Machine; $w = New-World; $w.calib.nozzles['1'].calibrated = $false; $w.calib.nozzles['3'].calibrated = $false; $res = Invoke-World $w
+Expect-Problems $res @() "(6) nozzle 1 and nozzle 3 both not calibrated: nothing blocks"
+Expect-Warnings $res @('offsets_factory', 'k_r_assumed', 'pump_not_commanded', 'part_check_off') "(6) ... and only nozzle 3 is a factory seed"
+$wf2 = @(Get-Finding $res.warnings 'offsets_factory')
+Check ($wf2[0].args.nozzles -eq '3' -and $wf2[0].args.count -eq 1) "(6) ... offsets_factory names nozzle 3 and not nozzle 1, once"
+$so1 = @($res.summary.offsets | Where-Object { $_.nozzle -eq 1 })[0]
+$so2 = @($res.summary.offsets | Where-Object { $_.nozzle -eq 2 })[0]
+$so3 = @($res.summary.offsets | Where-Object { $_.nozzle -eq 3 })[0]
+Check ($so1.reference -eq $true -and $so1.measured -eq $true -and $so1.x_mm -eq 0 -and $so1.y_mm -eq 0) "(6) the offsets list: nozzle 1 (calibrated false) is the reference, 0 and 0, and measured is true for it so a reader of measured alone is unchanged"
+Check ($so2.reference -eq $false -and $so2.measured -eq $true -and $so2.x_mm -eq 22.25) "(6) the offsets list: nozzle 2 (calibrated true) is measured and not the reference"
+Check ($so3.reference -eq $false -and $so3.measured -eq $false -and $so3.x_mm -eq 44.2 -and $so3.y_mm -eq 0.2) "(6) the offsets list: nozzle 3 (calibrated false) is neither measured nor the reference, and its value is unchanged"
+Reset-Machine; $w = New-World; $res = Invoke-World $w
+$so1c = @($res.summary.offsets | Where-Object { $_.nozzle -eq 1 })[0]
+Check ($so1c.reference -eq $true -and $so1c.measured -eq $true) "(6) the offsets list: nozzle 1 with calibrated true is the reference as well, the flag does not make or unmake it"
+Check (@($res.summary.offsets | Where-Object { $_.reference -eq $true }).Count -eq 1 -and @($res.summary.offsets | Where-Object { $_.nozzle -ne 1 -and $_.reference -eq $true }).Count -eq 0) "(6) the offsets list: exactly one nozzle is the reference, nozzle 1, whatever the others carry"
+# a nozzle 1 whose stored offset is not 0, 0 in this frame contradicts the frame: it is not called the reference, its value is used as written,
+# and with calibrated false it is a factory seed (offsets_factory names nozzle 1 now, which it never did while nozzle 1 was skipped by number)
+Reset-Machine; $w = New-World; $w.calib.nozzles['1'].offset_x_mm = 0.4; $w.calib.nozzles['1'].calibrated = $false; $res = Invoke-World $w
+Expect-Problems $res @() "(6) a hand-edited nozzle 1 offset of 0.4, not calibrated: nothing blocks"
+Expect-Warnings $res @('offsets_factory', 'k_r_assumed', 'pump_not_commanded', 'part_check_off') "(6) ... and offsets_factory is raised, because it is not the reference"
+Check (@(Get-Finding $res.warnings 'offsets_factory')[0].args.nozzles -eq '1' -and @(Get-Finding $res.warnings 'offsets_factory')[0].args.count -eq 1) "(6) ... naming nozzle 1, once"
+$so1x = @($res.summary.offsets | Where-Object { $_.nozzle -eq 1 })[0]
+Check ($so1x.reference -eq $false -and $so1x.measured -eq $false -and $so1x.x_mm -eq 0.4) "(6) ... the offsets list says reference false, measured false, and keeps the 0.4"
+Check ((Near $res.summary.positions[0].pick_x 187.1) -and (Near $res.summary.positions[0].place_x 117.1)) "(6) ... and the arithmetic uses the 0.4 as written: pick X 187.1 and place X 117.1 for the first placement, nothing replaced by 0"
+# the same on the Y axis alone, and by a hair: the rule is EXACTLY 0 and 0 on each axis, so a nozzle 1 Y of 0.0001 (X still 0) is not the reference either
+Reset-Machine; $w = New-World; $w.calib.nozzles['1'].offset_y_mm = 0.0001; $w.calib.nozzles['1'].calibrated = $false; $res = Invoke-World $w
+$so1yh = @($res.summary.offsets | Where-Object { $_.nozzle -eq 1 })[0]
+Check ($so1yh.reference -eq $false -and $so1yh.measured -eq $false -and $so1yh.x_mm -eq 0 -and $so1yh.y_mm -eq 0.0001) "(6) a nozzle 1 Y offset of 0.0001 (X 0), not calibrated: not the reference, not measured, the 0.0001 is kept"
+Check (@(Get-Finding $res.warnings 'offsets_factory')[0].args.nozzles -eq '1') "(6) ... and offsets_factory names nozzle 1, because it is not the reference"
+Reset-Machine; $w = New-World; $w.calib.nozzles['1'].offset_x_mm = 0.4; $res = Invoke-World $w
+$so1y = @($res.summary.offsets | Where-Object { $_.nozzle -eq 1 })[0]
+Check ($so1y.reference -eq $false -and $so1y.measured -eq $true) "(6) a nozzle 1 offset of 0.4 with calibrated true: measured by the flag as before, not the reference"
+Expect-Warnings $res @('k_r_assumed', 'pump_not_commanded', 'part_check_off') "(6) ... and not a factory warning"
 Reset-Machine; $w = New-World; foreach ($p in $w.plan.placements) { $p.rot_deg = 0.0 }; $w.feeders.feeders['5'].pocket_angle_deg = 0.0; $res = Invoke-World $w
 Expect-Warnings $res @('pump_not_commanded', 'part_check_off') "(6) with no part to turn, the R scale is not used and k_r_assumed does not appear"
 Reset-Machine; $res = Invoke-World (New-World)

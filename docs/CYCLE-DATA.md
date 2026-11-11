@@ -87,8 +87,10 @@ Both files are beside `machine-state.json` and are gitignored (`.gitignore`: `/f
   is a tolerance on that belief, **not a sensor**: nothing sees the part, the tip or the pocket. The 1.0 mm figure is a
   chosen constant, not a measured one; the owner confirms it (decision 11). A consequence: a feeder depth needs a
   calibration with a `top_link` and this nozzle's offset, so none can be recorded before that calibration exists.
-- **`offset_measured` is informational.** Each board point records whether its nozzle's offset is marked calibrated.
-  Nothing reads it: the surface, the tips and the depths do not change with it, and no route is refused by it.
+- **`offset_measured` is informational.** Each board point records whether its nozzle's offset is marked calibrated, **or is the
+  reference nozzle's** (nozzle 1 in the `nozzle_1` frame: its offset is 0, 0 by definition, so there is nothing to measure and it is
+  recorded as `true`; see «The reference nozzle» below). Nothing reads it: the surface, the tips and the depths do not change with it,
+  and no route is refused by it.
 
 The pure functions return `@{ mm; problem; why }`: `problem` is the code, `''` when there is a number, and `why` is the
 sentence to show. They are `Get-TipDelta`, `Get-PickDepth`, `Get-BoardPlane`, `Get-HullDistance`, `Get-PlaceDepth`,
@@ -157,8 +159,37 @@ A board touch point:
   "datum_id": "<text>", "offset_measured": true|false }
 ```
 
-`datum_id` and `offset_measured` are fields this step adds to the point. `offset_measured` is true only when the nozzle's
-calibration offset is marked calibrated; a point from an uncalibrated offset says so.
+`datum_id` and `offset_measured` are fields this step adds to the point. `offset_measured` is true when the nozzle's
+calibration offset is marked calibrated, and for the reference nozzle (below); a point from an uncalibrated offset says so.
+No field was added for the reference: the point's key set is strict (a key it does not know is refused on read), and a file written
+with a new key would be refused by the server that wrote the previous version. The page derives «نازل مرجع X/Y» for a stored point from
+its `nozzle`, which is 1, and the tag names the nozzle's role only: it does not say «offset zero», because a stored point holds no offset.
+
+**A reader of `cycle.json` other than the page (an export, a provenance record) must do the same and never trust the stored
+`offset_measured` of a nozzle 1 point as a measurement.** For nozzle 1 the field is not a measurement in either direction: a point
+recorded before 2026-11-11 carries the nozzle's `calibrated` flag as it was then (`false` while the bottom-camera focus had not been
+measured, `true` after) and one recorded after says `true` (the reference), and none of them says the offset was measured, because it is
+0, 0 by definition. Label a nozzle 1 point «reference» from its
+nozzle number and the `nozzle_1` frame (every touch is recorded in that frame only), never «MEASURED» from the field. A nozzle 2 to 8 point
+still reads `offset_measured` as written. (The label «نازل مرجع» without «X/Y» belongs to the **Z tip-depth** reference, `ref_nozzle`, which
+is nozzle 1 only by default; the two are different facts and the page words them differently.)
+
+### The reference nozzle (2026-11-11)
+
+In the `nozzle_1` frame of `nozzle-calibration.json` every other nozzle's offset is its axis less nozzle 1's, so **nozzle 1's own X/Y
+offset is 0, 0 by definition**. It is not measured and it is not unmeasured: it is what the others are measured against (the imprint
+goes to `top_link`, and `/api/calibration/save` and `/apply-offsets` refuse a nozzle 1 offset that is not 0). `Test-NozzleXyReference`
+is true only for nozzle 1, only in the `nozzle_1` frame, and only when both stored offsets are exactly 0; whatever the nozzle's
+`calibrated` flag says. `Get-NozzleBoardXy` returns `offset_reference` with it and keeps `offset_measured` true for the reference, so a
+reader of `offset_measured` alone is unchanged. For every other nozzle `offset_reference` is false and `offset_measured` is the
+`calibrated` flag, as it always was. A hand-edited nozzle 1 offset that is not 0, 0 contradicts its frame: it is not the reference, its
+value is used as written, and it is measured only if `calibrated` says so. In the old top-camera frame (`top_camera_legacy`) the place is
+refused with `calibration_frame` and nobody is called the reference.
+
+`calibrated` is **not** changed by this: it still also stands for the bottom-camera focus having been measured (`Invoke-TipSet`'s
+`tip_focus_not_measured` and the move to the bottom camera read it for that). Nothing here measures anything: `top_link`, the one
+number nozzle 1's place on the board rests on, is a free-text imprint with no measured flag, so the reference nozzle's place on the
+board is still a prediction from the file.
 
 ## Routes
 
@@ -170,7 +201,7 @@ is `Send-Refusal` with the text and the code below. No route writes after a refu
 |---|---|---|---|
 | `GET /api/feeders` | none | the feeders file's state and the feeders (`feeder_count`, `file`, `exists`, `problem`, `feeders`) | no |
 | `GET /api/cycle/data` | none | the cycle view: `cycle` (complete), `board` (points and surface), `feeders`, `datum_id`, `datum_source`, `z_timing_in_use`, `z_max_down_mm`, `z_pulses_per_mm`, `nozzle_count`, `park`, `load_problems` | no |
-| `GET /api/nozzle/tip-preview` | `nozzle` (1..nozzle_count) and EXACTLY ONE of `id` (1..80, a taught feeder) or `x` and `y` (mm, gantry frame) | **a preview, read only**: the gantry target that would put nozzle N's tip over feeder F's pocket or over the point, and the soft limits of that target. A soft-limit problem is reported as `soft_limit_problem`, not refused. The answer carries `tip_predicted: true`, `offset_measured` (false while the nozzle's offset is not marked calibrated), `datum_current` (false when the feeder was taught under another datum, or no datum is set now; the answer then names `feeder_datum_id` and `datum_id`, and the message says the target may be off by the datum shift; a point has no datum to check and is current), `motion: false` and `written: false`. It reads `feeders.json` and `nozzle-calibration.json` only: **it moves nothing, writes nothing, reads and sends nothing to the ZMC, and calls neither `Start-GantryMoveTo` nor `Sync-Hardware-State`**. A refusal is the answer itself (`ok: false`, `error`, `code`, `motion: false`, `written: false`); it is not sent through `Send-Refusal`, so it is neither journalled nor set as the last message. It is on the busy allowlist as a read, so it is answered during a run; the allowlist does not check the verb, so a POST to it is answered not found. The tip's place is the calibration's prediction, not a measurement on the machine | no |
+| `GET /api/nozzle/tip-preview` | `nozzle` (1..nozzle_count) and EXACTLY ONE of `id` (1..80, a taught feeder) or `x` and `y` (mm, gantry frame) | **a preview, read only**: the gantry target that would put nozzle N's tip over feeder F's pocket or over the point, and the soft limits of that target. A soft-limit problem is reported as `soft_limit_problem`, not refused. The answer carries `tip_predicted: true`, `offset_measured` (false while the nozzle's offset is not marked calibrated, true for the reference nozzle), `offset_reference` (true for nozzle 1 in the `nozzle_1` frame with offset 0, 0, whose message then says it is the reference nozzle and its place rests on `top_link` alone, instead of "offset is not measured"), `datum_current` (false when the feeder was taught under another datum, or no datum is set now; the answer then names `feeder_datum_id` and `datum_id`, and the message says the target may be off by the datum shift; a point has no datum to check and is current), `motion: false` and `written: false`. It reads `feeders.json` and `nozzle-calibration.json` only: **it moves nothing, writes nothing, reads and sends nothing to the ZMC, and calls neither `Start-GantryMoveTo` nor `Sync-Hardware-State`**. A refusal is the answer itself (`ok: false`, `error`, `code`, `motion: false`, `written: false`); it is not sent through `Send-Refusal`, so it is neither journalled nor set as the last message. It is on the busy allowlist as a read, so it is answered during a run; the allowlist does not check the verb, so a POST to it is answered not found. The tip's place is the calibration's prediction, not a measurement on the machine | no |
 | `POST /api/feeder/teach` | `id` (1..80) | records the feeder's position from the gantry now | yes |
 | `POST /api/feeder/depth` | `id` (1..80), `nozzle` (1..nozzle_count) | records the pick depth from the nozzle's commanded depth, referred through its tip delta, after these gates: the feeder is taught; the gantry is settled (not moving, no move awaiting its read-back) and not off target; the nozzle is over the pocket (1.0 mm, by belief); the head has not restarted; the nozzle is not in, or holding, a Z move; its height is known, below home and not over `z_max_down_mm`; it has a tip delta. Reads the gantry counter; moves nothing | yes |
 | `POST /api/feeder/set` | `id`, and any of `angle` (-180..180), `interval` (10..500), `settle` (0..1000), `kind`, `advance`, `enabled`. An empty value is ignored; at least one must be given | sets the feeder's settings; each value is checked before anything is written | no |
@@ -328,7 +359,7 @@ tests.
 15. **Route words are case-insensitive; file words are not.** A route reads `Touch` as `touch`; a file must say `touch`.
 16. **The depth route syncs the hardware state first**, as teach and board-touch do, so the height belief it uses is the
     controller's latest report.
-17. **`offset_measured` is recorded and shown, and changes nothing** (see Conventions).
+17. **`offset_measured` is recorded and shown, and changes nothing** (see Conventions). It is true for the reference nozzle (2026-11-11).
 
 ## The page (step 16)
 
@@ -427,10 +458,15 @@ function. Logged in `docs/SAFETY-RESIDUALS.md` (2026-10-21, step 16).
   a stand-in DOM and a simulated server, and the PowerShell 5.1 server side of these routes is as step 15 left it.
 - The tip «از فوکوس دوربین پایین» needs a C6 bottom-focus measurement of both nozzles; the card always offers the button, and
   the server refuses (`tip_focus_not_measured`) until the measurement exists. The card takes no focus value of its own.
-- The executor and the run plan (later steps): nothing moves a nozzle to a feeder or a board point from these files. Only
-  `/api/feeder/visit` moves anything, and it moves the top camera.
-- `Get-PickDepth` and `Get-PlaceDepth` are unused by any route. They are the arithmetic a future executor will use, and
-  are tested by `scripts/test_cycle_data.ps1`.
+- The executor and the run plan were built after this step (plan steps 17 to 22, `docs/CYCLE.md`): the plan check
+  (`POST /api/run/check`) and the executor (`POST /api/run/start`, `Start-Run` in `cycle.ps1`) read these files, and
+  `/api/nozzle/go-feeder` and `/api/nozzle/go-tip` move the gantry so that a nozzle's tip, not the camera, is over a pocket or a
+  point (nothing there raises or lowers a nozzle). None of it has been run on the machine: it is tested against fixtures and a
+  simulator.
+- `Get-PickDepth` and `Get-PlaceDepth` are read by the run plan (`Test-RunPlanAgainst` in `cycle.ps1`: `Get-PickDepth`, and
+  `Get-PlaceDepthOnPlane`, the whole-plan form of `Get-PlaceDepth` that fits the board surface once) and so by the executor; no route of
+  this step calls them. They are tested by `scripts/test_cycle_data.ps1` and `scripts/test_run_plan.ps1`. Their answers are commanded
+  depths, never a measured height.
 - Every value in this file is now read by some code: `r_timing`, `place_press_mm`, `pick_bite_mm` and `hover_mm` by the air executor
   since plan step 18; `console_presence_pause` and `first_run_done` (and `first_run_done` is written) since step 19; the plan check reads
   `pocket_angle_deg` and a feeder's `kind` and `enabled` since step 17; the pick modes read `dwell.pick_ms` and each plan feeder's

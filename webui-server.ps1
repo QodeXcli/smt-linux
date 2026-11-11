@@ -4061,10 +4061,33 @@ function Get-CycleSoftLimitProblem([double]$x, [double]$y) {
     return ""
 }
 
+# Is nozzle $n the X/Y REFERENCE of the calibration object $data (nozzle-calibration.json as Read-CalibFile returns it)? In the nozzle_1
+# frame every other nozzle's offset is (its axis) - (nozzle 1's axis), so nozzle 1's own offset is 0, 0 BY DEFINITION: it is not
+# measured, it is what the others are measured against (the imprint goes to top_link; /api/calibration/save and /apply-offsets refuse a
+# nozzle 1 offset that is not 0). True only for nozzle 1, only in the nozzle_1 frame, and only when the stored offset really is exactly
+# 0, 0. A hand-edited file that gives nozzle 1 any other offset in that frame is in contradiction with its own frame: the arithmetic would
+# be using a number the definition does not allow, so it is NOT called the reference (the caller then falls back to the calibrated flag,
+# as before). In the legacy frame (top_camera_legacy) nozzle 1's offset is not 0 and the answer is false.
+# ⚠ This is a different fact from `calibrated`, which also stands for the bottom-camera FOCUS having been measured (Invoke-TipSet and
+# move-to-bottom-cam read it for that, and it is left as it was). It measures nothing: top_link, the one number nozzle 1's place on the
+# board rests on, is a free-text imprint with no measured flag. Reads $data only. Residuals, restated: the E-stop is single-channel and
+# needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1
+# against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+function Test-NozzleXyReference($data, [int]$n) {
+    if ($n -ne 1 -or $null -eq $data) { return $false }
+    if ((Get-CalibFrame $data) -ne "nozzle_1") { return $false }
+    $nz = $null
+    if ($data.nozzles) { $nz = $data.nozzles."1" }
+    if ($null -eq $nz) { return $false }
+    return ((Test-FiniteNumber $nz.offset_x_mm 0) -and (Test-FiniteNumber $nz.offset_y_mm 0))
+}
+
 # Nozzle n's tip position on the board, in gantry coordinates: G + top_link + offset_n (nozzle_1 frame). Returns @{ ok; x; y;
-# offset_measured; code; why }. A file without a top_link, or without this nozzle's offset, gives a code, never a position.
+# offset_measured; offset_reference; code; why }. A file without a top_link, or without this nozzle's offset, gives a code, never a position.
+# offset_reference is true for the reference nozzle (Test-NozzleXyReference: nozzle 1, offset 0, 0 by definition); offset_measured is true for
+# it as well, so a reader of offset_measured alone keeps working, and for any other nozzle it is the calibrated flag, as it always was.
 function Get-NozzleBoardXy([int]$n, [double]$gx, [double]$gy) {
-    $out = @{ ok = $false; x = 0.0; y = 0.0; offset_measured = $false; code = ""; why = "" }
+    $out = @{ ok = $false; x = 0.0; y = 0.0; offset_measured = $false; offset_reference = $false; code = ""; why = "" }
     $rd = Read-CalibFile
     if ($rd.problem) {
         $out.code = "calibration_unreadable"
@@ -4086,7 +4109,8 @@ function Get-NozzleBoardXy([int]$n, [double]$gx, [double]$gy) {
     $out.ok = $true
     $out.x = $gx + [double]$tl.x_mm + [double]$nz.offset_x_mm
     $out.y = $gy + [double]$tl.y_mm + [double]$nz.offset_y_mm
-    $out.offset_measured = ($nz.calibrated -eq $true)
+    $out.offset_reference = (Test-NozzleXyReference $c $n)
+    $out.offset_measured = ($out.offset_reference -or ($nz.calibrated -eq $true))
     return $out
 }
 
@@ -4530,8 +4554,9 @@ function Invoke-NozzleGoTo([string]$nozText, [double]$tipX, [double]$tipY, [stri
 # that gantry target is inside the soft limits. The point is a taught feeder pocket (id=) or a given point (x= and y=), both in the
 # gantry frame, the frame a feeder pocket and a board touch use. The gantry target is the point less nozzle n's place over the top
 # camera (top_link + its offset), worked out as Invoke-NozzleGoTo works it out. That place is PREDICTED from nozzle-calibration.json:
-# offset_measured says whether this nozzle's offset is measured (calibrated) or not, and the answer names the tip's place as a
-# prediction, never as a measurement. It MOVES NOTHING and WRITES NOTHING: no gantry or Z move, no ZMC read, no Sync-Hardware-State, and
+# offset_measured says whether this nozzle's offset is measured (calibrated, or the reference nozzle) or not, offset_reference says that it is
+# the reference nozzle (nozzle 1 in the nozzle_1 frame: its offset is 0 by definition, so there is nothing to measure and its place rests on
+# top_link alone), and the answer names the tip's place as a prediction, never as a measurement. It MOVES NOTHING and WRITES NOTHING: no gantry or Z move, no ZMC read, no Sync-Hardware-State, and
 # no write to any data file. A soft-limit problem is reported, never refused and never clamped. A refusal is answered by the route itself,
 # not by Send-Refusal: it is neither journalled nor set as the last message, because a read records nothing.
 # A feeder's pocket was taught under a datum (feeders.json, datum_id). When the current datum is not that one, the frame has moved and
@@ -4590,7 +4615,8 @@ function Invoke-TipPreview([string]$nozText, $idText, $xText, $yText) {
     $msg = "Preview only: nothing moved and nothing was written. Nozzle " + $noz + "'s tip would be over " + $where + " with the gantry at X " + (Format-CycleNum $gx) + ", Y " + (Format-CycleNum $gy) + " mm"
     # The tip's place is a prediction from the calibration file on every answer; it is named as one whether or not the offset is measured.
     $msg += ". The tip's place is predicted from nozzle-calibration.json"
-    if (-not $place.offset_measured) { $msg += ": nozzle " + $noz + "'s offset is not measured" }
+    if ($place.offset_reference) { $msg += ": nozzle " + $noz + " is the reference nozzle, so its X/Y offset is 0 by definition and its place rests on top_link alone" }
+    elseif (-not $place.offset_measured) { $msg += ": nozzle " + $noz + "'s offset is not measured" }
     if (-not $datumCurrent) {
         $msg += ". Feeder " + $fd + " was taught under datum " + $feederDatum + ", and the current datum is " + $(if ($curDatum -eq "") { "not set" } else { $curDatum }) + ": the pocket's place in this frame may have moved, so this gantry target may be off by the datum shift"
     }
@@ -4599,7 +4625,7 @@ function Invoke-TipPreview([string]$nozText, $idText, $xText, $yText) {
         point = [ordered]@{ x = [Math]::Round($px, 3); y = [Math]::Round($py, 3) }
         gantry_target = [ordered]@{ x = [Math]::Round($gx, 3); y = [Math]::Round($gy, 3) }
         tip_offset_mm = [ordered]@{ x = [Math]::Round([double]$place.x, 3); y = [Math]::Round([double]$place.y, 3) }
-        tip_predicted = $true; offset_measured = [bool]$place.offset_measured; soft_limit_problem = [string]$sl
+        tip_predicted = $true; offset_measured = [bool]$place.offset_measured; offset_reference = [bool]$place.offset_reference; soft_limit_problem = [string]$sl
         feeder_datum_id = $feederDatum; datum_id = $curDatum; datum_current = [bool]$datumCurrent
         motion = $false; written = $false; message = $msg
     }
@@ -4693,6 +4719,7 @@ function Invoke-BoardTouch([string]$nozText, [string]$job) {
     $point = [ordered]@{
         x_mm = [Math]::Round($xy.x, 3); y_mm = [Math]::Round($xy.y, 3); depth_mm = [Math]::Round($h.mm, 3); nozzle = $noz
         at = (Get-Date).ToUniversalTime().ToString("o"); job = (Limit-CycleText $job); datum_id = [string]$machineState.datum_id
+        # true for a calibrated nozzle and for the reference nozzle (nozzle 1 in the nozzle_1 frame, Test-NozzleXyReference); the stored fields are unchanged
         offset_measured = [bool]$xy.offset_measured
     }
     $cs.data.board.points = @($cs.data.board.points) + @($point)

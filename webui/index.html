@@ -2182,7 +2182,7 @@
 
       <div class="sub" id="fdhSettingsBlock">
         <span class="sub-title">ارتفاع‌های حرکت و مکث‌ها</span>
-        <span class="note">این عددها فقط ذخیره و بررسی می‌شوند؛ اجراکنندهٔ چرخه هنوز ساخته نشده و هیچ کدی آن‌ها را به کار نمی‌برد.</span>
+        <span class="note">اجراکنندهٔ چرخه این عددها را می‌خواند: ارتفاع شناور را حالت هوا، فشار برداشتن و فشار گذاشتن را عمق‌های برداشتن و گذاشتن، مکث‌ها را حالت‌های برداشتن و تولید (فقط وقتی بیشتر از صفر باشند)، و «مکث وقتی کنسول حاضر نیست» را هر اجرا. زمان دمیدن فقط وقتی به کار می‌آید که دمیدن روشن باشد، و روشن‌شدنش هنوز ممنوع است. خوانده‌شدن یعنی اندازه‌گیری‌شدن نیست: هر عدد همان است که شما نوشته‌اید یا پیش‌فرض است.</span>
         <div id="fdhSettings"></div>
       </div>
     </div>
@@ -2733,6 +2733,25 @@
 let NOZZLE_COUNT = 8;
 let zStepMm = 1;
 const NOZZLE_LETTERS = {1:'A',2:'B',3:'C',4:'D',5:'E',6:'F',7:'G',8:'H',9:'I',10:'J',11:'M',12:'N'};
+// Nozzle 1 in the nozzle_1 frame is the X/Y REFERENCE: every other nozzle's offset is (its axis) - (nozzle 1's axis), so nozzle 1's own offset is
+// 0, 0 by definition, and there is nothing to measure. It is not «اندازه‌گیری‌شده» (a measurement) and never «اندازه‌گیری نشده»: it is a state of its own.
+// `calibrated` is a different fact (it also stands for the bottom-camera focus) and is not read here. The same rule as Test-NozzleXyReference in the
+// server, for the calibration object the page holds (nozzle-calibration.json): nozzle 1, a file in the nozzle_1 frame (offset_frame says so, or says
+// nothing), and a stored offset that really is exactly 0, 0 - a file that says otherwise is not called the reference. This measures nothing: top_link,
+// which nozzle 1's place on the board rests on, is a free-text imprint with no measured flag.
+// The label names WHAT it is the reference for: the cycle settings have a second «نازل مرجع» (cycle.json ref_nozzle, the Z tip-depth reference, which
+// the tips table tags and which is nozzle 1 only by default and can be 1..12), so a bare «نازل مرجع» on nozzle 1 could contradict that one.
+const NOZ_REFERENCE_FA = 'نازل مرجع X/Y';
+// What the calibration table's status cell says for the reference nozzle when `calibrated` is false. That flag, for a nozzle whose X/Y offset has nothing to
+// measure, can only be the bottom-camera FOCUS, so the cell says that instead of the bare «اندازه‌گیری نشده» that would sit beside «نازل مرجع X/Y» and read as
+// if the offset were unmeasured.
+const NOZ_REFERENCE_FOCUS_FA = 'فوکوس دوربین پایین اندازه‌گیری نشده';
+function calIsReference(n, cal) {
+  if (n !== 1 || !cal || typeof cal !== 'object') return false;
+  if (cal.offset_frame !== undefined && cal.offset_frame !== null && cal.offset_frame !== 'nozzle_1') return false;
+  const z = cal.nozzles && typeof cal.nozzles === 'object' ? cal.nozzles['1'] : null;
+  return !!z && typeof z === 'object' && z.offset_x_mm === 0 && z.offset_y_mm === 0;
+}
 let machineState = { x: 0, y: 0, armed: false, valves: {}, z_heights: {}, rotations: {}, pump: false, clamp: false, lights: {upper: false, lower: false} };
 let currentStep = 1;
 let currentMicroStep = 0.005;
@@ -6946,20 +6965,31 @@ function renderCalibTable(data) {
     const wob = (n.wobble_um == null) ? '—' : (+n.wobble_um).toFixed(1);
     const ox = (+n.offset_x_mm || 0).toFixed(3);
     const oy = (+n.offset_y_mm || 0).toFixed(3);
-    
+    // A placeholder is not a value: the server seeds focus_z_steps 600 and no phase (null) for a nozzle nobody measured. A focus is shown only for a nozzle
+    // whose calibrated flag is set (the server reads it for no other), a phase only when the file holds one; otherwise «اندازه‌گیری نشده». (calibrated
+    // is also set by the wizard's step 2b and by the eye-jog save without any focus, which this table cannot tell from a measured one.)
+    const noMeasure = '<span style="color:var(--dim)">اندازه‌گیری نشده</span>';
+    const phaseCell = (n.wobble_phase_deg === null || n.wobble_phase_deg === undefined || n.wobble_phase_deg === '') ? noMeasure : `${esc(n.wobble_phase_deg)}°`;
+    const hasFocus = n.calibrated === true && n.focus_z_steps !== null && n.focus_z_steps !== undefined && n.focus_z_steps !== '';
+    const focusCell = hasFocus ? esc(n.focus_z_steps) : noMeasure;
+    const isRef = calIsReference(i, data);
+    const refTag = isRef ? ` <span class="tag dim">${esc(NOZ_REFERENCE_FA)}</span>` : '';
+    // The status cell reports the calibrated flag, never the offset: for the reference nozzle (nothing to measure in X/Y) an unset flag is the focus.
+    const certText = n.calibrated ? 'تنظیم‌شده توسط اپراتور' : (isRef ? NOZ_REFERENCE_FOCUS_FA : 'اندازه‌گیری نشده');
+
     html += `
       <tr>
-        <td><b>نازل ${i}</b></td>
+        <td><b>نازل ${i}</b>${refTag}</td>
         <td style="font-weight:700;color:var(--accent)">${esc(lettr)}</td>
         <td style="color:var(--dim)">${esc(n.tip_type && n.tip_type !== 'unknown' ? n.tip_type : 'نامعلوم')}</td>
         <td class="mono">${ox}</td>
         <td class="mono">${oy}</td>
         <td class="mono" style="color:${wob < 15 ? 'var(--ok)' : 'var(--warn)'}">${wob}</td>
-        <td class="mono">${esc(n.wobble_phase_deg || 0)}°</td>
-        <td class="mono">${esc(n.focus_z_steps || 600)}</td>
+        <td class="mono">${phaseCell}</td>
+        <td class="mono">${focusCell}</td>
         <td>
           <span class="tag ${isCert ? 'ok' : 'warn'}">
-            ${n.calibrated ? 'تنظیم‌شده توسط اپراتور' : 'اندازه‌گیری نشده'}
+            ${certText}
           </span>
         </td>
         <td style="font-size:11px;color:var(--dim)">${esc(n.last_cal || '-')}</td>
@@ -7667,7 +7697,19 @@ function fdhRenderDetail() {
     '<div class="warn-note">⚠ «برو ببین» گانتری را حرکت می‌دهد، با همان بررسی‌های هر حرکت دیگر گانتری، و رسیدنش را فقط شمارندهٔ کنترلر نشان می‌دهد. «بردن نوک نازل کاری روی جیب» هم همین‌طور است، و جای نوک را از فایل کالیبراسیون پیش‌بینی می‌کند، نه اندازه‌گیری. ' + esc(FDH_RESIDUALS_FA) + '</div>' +
     `<div class="row">${fields}</div>` +
     '<div class="toolbar"><button class="btn" onclick="fdhFeederSave()">ذخیرهٔ تنظیم‌های فیدر</button></div>' +
-    '<div class="note">این شش مقدار فقط ذخیره می‌شوند؛ هنوز هیچ کدی آن‌ها را به کار نمی‌برد. فقط مقدارهایی ثبت می‌شوند که تغییر داده باشید، تا منبع بقیه (فرضی یا قدیمی) به ناحق «از شما» نشود.</div></div>');
+    '<div class="note">این شش مقدار ذخیره می‌شوند و کد برنامهٔ اجرا (بررسی برنامه و اجراکننده) هر شش را می‌خواند: «زاویهٔ جیب» را برای چرخش R (زاویهٔ قطعه منهای زاویهٔ جیب) به کار می‌برد؛ «نوع فیدر» را در حالت‌های برداشتن (برداشتن و انداختن در ضایعات، و تولید) می‌خواهد پنوماتیک باشد؛ «فیدر فعال است» را در هر حالت می‌خواهد (فیدر غیرفعال رد می‌شود)؛ و «فاصلهٔ ضربه»، «زمان آرام‌گرفتن نوار» و «جلو رفتن نوار» را اجراکننده در حالت‌های برداشتن برای ضربه زدن به فیدر و صبر تا آرام شدن نوار به کار می‌برد. خوانده‌شدن یعنی اندازه‌گیری‌شدن نیست: هر عدد همان است که شما نوشته‌اید یا پیش‌فرض است، و دستگاه هیچ‌کدام را تأیید نمی‌کند. فقط مقدارهایی ثبت می‌شوند که تغییر داده باشید، تا منبع بقیه (فرضی یا قدیمی) به ناحق «از شما» نشود.</div></div>');
+}
+
+// The offset tag of one board touch. Nozzle 1 is the X/Y reference (calIsReference): a touch is only ever recorded in the nozzle_1 frame, where its offset is
+// 0 by definition, so its point reads «نازل مرجع X/Y» whatever offset_measured it was recorded with (an earlier record of nozzle 1 says false, which was the
+// calibrated flag, i.e. the bottom-camera focus). A neutral tag: not the green of a measurement, not the amber of an unmeasured offset. Any other nozzle
+// reads its recorded offset_measured as before. The tag names the nozzle's ROLE and says nothing of the stored number: a stored point holds no offset, and
+// a nozzle_1 file hand-edited to a non-zero nozzle 1 offset (which /api/calibration/save refuses, so only a direct file edit reaches it) would have been
+// used as written for that touch, so «offset zero» is not a claim this record can carry. The calibration table, which reads the live file, is where that
+// contradiction shows (calIsReference is false there).
+function fdhOffsetTag(p) {
+  if (p && p.nozzle === 1) return fdhTag(NOZ_REFERENCE_FA, 'dim');
+  return p && p.offset_measured === true ? fdhTag('آفست اندازه‌گیری‌شده', 'ok') : fdhTag('آفست اندازه‌گیری نشده', 'warn');
 }
 
 function fdhRenderBoard() {
@@ -7690,7 +7732,7 @@ function fdhRenderBoard() {
     const same = !fdhOtherDatum(p.datum_id);
     return `<tr><td><span class="num">${i + 1}</span></td><td>${fdhN(p.nozzle)}</td><td>${fdhN(p.x_mm)}</td><td>${fdhN(p.y_mm)}</td><td>${fdhN(p.depth_mm)}</td>` +
       `<td>${p.job ? '<span class="num">' + esc(p.job) + '</span>' : '—'}</td><td>${same ? '' : fdhTag('مرجع دیگر', 'warn') + ' '}<span class="num">${fdhS(p.datum_id)}</span></td>` +
-      `<td>${fdhWhen(p.at)}</td><td>${p.offset_measured === true ? fdhTag('آفست اندازه‌گیری‌شده', 'ok') : fdhTag('آفست اندازه‌گیری نشده', 'warn')}</td></tr>`;
+      `<td>${fdhWhen(p.at)}</td><td>${fdhOffsetTag(p)}</td></tr>`;
   }).join('');
   fdhPut('fdhBoard',
     '<div class="fdh-facts">' +
@@ -8292,6 +8334,9 @@ async function fdhSettingsSave() {
 // a belief; the effect of 106r on a Z lift is unproven. The tip's place is predicted from nozzle-calibration.json, not measured.
 const TPV_UNMEASURED_FA = 'جای نوک از فایل فاکتوری است؛ این نقطه هنوز اندازه‌گیری نشده';
 const TPV_PREDICTED_FA = 'جای نوک از روی فایل کالیبراسیون پیش‌بینی شده است، نه اندازه‌گیری روی دستگاه.';
+// The reference nozzle (offset_reference in the answer: nozzle 1 in the nozzle_1 frame): its offset is 0 by definition, so there is nothing to call
+// measured or unmeasured, and its place rests on top_link alone, which this preview does not vouch for either (the sentence above stays: it is a prediction).
+const TPV_REFERENCE_FA = n => `نازل ${faNum(n)} ${NOZ_REFERENCE_FA} است: آفست X و Y آن به تعریف صفر است و اندازه‌گیری نمی‌شود؛ جای نوکش فقط به top_link (جای نازل ۱ روی دوربین بالا) بستگی دارد.`;
 const TPV_DATUM_FA = 'این جیب با دیتوم دیگری یاد گرفته شده و دیتوم فعلی فرق دارد؛ جای جیب در این قاب ممکن است عوض شده باشد، پس این هدف ممکن است به اندازه‌ی جابه‌جایی دیتوم خطا داشته باشد. جیب را با دیتوم فعلی دوباره یاد بگیرید.';
 const TPV_NOT_CLEARANCE_FA = 'این پیش‌نمایش آمادگی حرکت را تأیید نمی‌کند: مرجع گانتری، فرمان، وضعیت نازل‌ها و حدهای ماشین هنوز بررسی هر حرکت واقعی را می‌گذرانند.';
 const TPV_NO_MOTION_FA = 'هیچ حرکتی انجام نشد و چیزی نوشته نشد.';
@@ -8335,7 +8380,8 @@ function tpvSuccessText(d, what) {
     `گانتری باید به X ${tpvFa(g.x)}، Y ${tpvFa(g.y)} میلی‌متر برود تا نوک نازل ${faNum(d.nozzle)} روی این نقطه باشد.`,
     TPV_PREDICTED_FA,
   ];
-  if (d.offset_measured !== true) lines.push('⚠ ' + TPV_UNMEASURED_FA + '.');
+  if (d.offset_reference === true) lines.push(TPV_REFERENCE_FA(d.nozzle));
+  else if (d.offset_measured !== true) lines.push('⚠ ' + TPV_UNMEASURED_FA + '.');
   if (d.datum_current === false) lines.push('⚠ ' + TPV_DATUM_FA);
   if (typeof d.soft_limit_problem === 'string' && d.soft_limit_problem !== '') {
     lines.push('⚠ هدف گانتری بیرون از حدهای نرم است. این فقط هشدار است: پیش‌نمایش آن را رد نمی‌کند و گانتری را به حد نزدیک نمی‌برد.');
@@ -8406,7 +8452,8 @@ tpvFillNozzle();
 // 0201 card's sense (pageMotion), its buttons carry data-motion, and the preview block is left as it was. It asks the same preview
 // first (GET /api/nozzle/tip-preview, read-only) for the gantry target the server works out and for what is wrong with it: a target
 // outside the soft limits is not sent, and a pocket taught under another datum or a nozzle whose offset is not measured is asked
-// about (confirm) before anything is sent; a clean target goes at once. Then one POST, then the wait «برو ببین» makes: a status that
+// about (confirm) before anything is sent; a clean target goes at once. The reference nozzle (nozzle 1: its offset is 0 by definition, the
+// preview answers offset_measured true and offset_reference true) is not asked about for its offset, which has no error to confirm. Then one POST, then the wait «برو ببین» makes: a status that
 // says the gantry is idle AND has the counter on the target (never the first idle alone, FDH_VISIT_MS at most). FDH.visiting is
 // pending from the moment the request is sent until the wait ends, whatever the answer was, and ▼ of the feeders card is refused
 // meanwhile (fdhJog). Nothing here lowers or raises a nozzle and nothing is written; the server refuses a move longer than
@@ -8447,7 +8494,7 @@ async function tipGoRun(p) {
     }
     const cautions = [];
     if (d.datum_current === false) cautions.push(TPV_DATUM_FA);
-    if (d.offset_measured !== true) cautions.push(`آفست نازل ${faNum(n)} اندازه‌گیری نشده: ${TPV_UNMEASURED_FA}.`);
+    if (d.offset_measured !== true) cautions.push(`آفست نازل ${faNum(n)} اندازه‌گیری نشده: ${TPV_UNMEASURED_FA}.`);   // true for the reference nozzle (offset_reference), so it asks nothing here
     if (cautions.length) {
       const ask = `نوک نازل ${faNum(n)} روی ${p.what} برده شود؟ گانتری به X ${fdhT(g.x)}، Y ${fdhT(g.y)} mm می‌رود.\n\n` +
         cautions.map(c => '⚠ ' + c).join('\n') + '\n\nنازل‌ها باید بالا باشند و دست روی E-Stop. ادامه؟';
@@ -8619,7 +8666,10 @@ function reachOffset(n) {
   const z = REACH.cal && REACH.cal.nozzles && REACH.cal.nozzles[String(n)];
   if (!z || typeof z !== 'object') return null;
   const x = reachNum(z.offset_x_mm), y = reachNum(z.offset_y_mm);
-  return (x === null || y === null) ? null : { x, y, measured: z.calibrated === true };
+  if (x === null || y === null) return null;
+  // The reference nozzle (calIsReference) is neither measured nor unmeasured; measured stays true for it, so it is never listed among the unmeasured.
+  const reference = calIsReference(n, REACH.cal);
+  return { x, y, measured: reference || z.calibrated === true, reference };
 }
 function reachFeederPoint(f) {
   const m = REACH.view && REACH.view.feeders && REACH.view.feeders.feeders;
@@ -8629,6 +8679,7 @@ function reachFeederPoint(f) {
   return (x === null || y === null) ? null : { x, y, datum: r.datum_id === undefined || r.datum_id === null ? '' : String(r.datum_id) };
 }
 // Nozzle n over feeder f's pocket, by the arithmetic alone: { state: 'ok' | 'no' | 'unknown', why?, gx, gy, violations: [{ axis, side, limit, short }], maxShort, measured }.
+// (reachOffset: measured is true for the reference nozzle, nozzle 1 in the nozzle_1 frame, which also carries reference: true.)
 function reachGeometry(n, f) {
   const fr = reachFrame();
   if (!fr.ok) return { state: 'unknown', why: fr.why };
@@ -8848,7 +8899,7 @@ function reachDrawTables(m, nb, fb) {
     const o = reachOffset(n), w = m.worst[n], b = m.blocked[n];
     h += `<tr><td><b>N${n} (${esc(NOZZLE_LETTERS[n] || n)})</b></td>`
       + `<td>${o ? tpvFa(o.x) + ' ، ' + tpvFa(o.y) : 'نامعلوم'}</td>`
-      + `<td>${o ? (o.measured ? 'اندازه‌گیری‌شده' : 'کارخانه') : '—'}</td>`
+      + `<td>${o ? (o.reference ? NOZ_REFERENCE_FA : (o.measured ? 'اندازه‌گیری‌شده' : 'کارخانه')) : '—'}</td>`
       + `<td class="${b.length ? 'tpv-bad' : ''}">${b.length ? reachRanges(b) + (known ? '' : ' (اعلام‌شده)') : (known && o && m.taught.length ? 'هیچ' : 'نامعلوم')}</td>`
       + `<td>${w ? tpvFa(w.short) + ' میلی‌متر (' + w.axis + ' ' + (w.side === 'min' ? 'پایین' : 'بالا') + '، فیدر ' + faNum(w.feeder) + ')' : '—'}</td></tr>`;
   }

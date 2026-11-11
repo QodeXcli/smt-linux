@@ -272,6 +272,11 @@ const ANSWER_UNMEASURED = { ok: true, nozzle: 2, point_kind: 'feeder', feeder: 3
   tip_offset_mm: { x: 11.5, y: 3 }, tip_predicted: true, offset_measured: false, soft_limit_problem: '', motion: false, written: false,
   message: "Preview only: nothing moved and nothing was written. Nozzle 2's tip would be over feeder 3's pocket with the gantry at X 288.5, Y 47 mm. The tip's place is predicted from nozzle-calibration.json: nozzle 2's offset is not measured" };
 const ANSWER_MEASURED = { ...ANSWER_UNMEASURED, offset_measured: true, message: 'Preview only: nothing moved and nothing was written. Nozzle 2 ...' };
+// S1 (2026-11-11): the reference nozzle (nozzle 1 in the nozzle_1 frame, offset 0 by definition): offset_measured true (so a reader of that field alone keeps
+// working) and offset_reference true; its message says it is the reference, never "not measured".
+const ANSWER_REFERENCE = { ...ANSWER_MEASURED, nozzle: 1, offset_reference: true, gantry_target: { x: 290, y: 45 }, tip_offset_mm: { x: 10, y: 5 },
+  message: "Preview only: nothing moved and nothing was written. Nozzle 1's tip would be over feeder 3's pocket with the gantry at X 290, Y 45 mm. The tip's place is predicted from nozzle-calibration.json: nozzle 1 is the reference nozzle, so its X/Y offset is 0 by definition and its place rests on top_link alone" };
+const REFERENCE_FA = 'نازل ۱ نازل مرجع X/Y است: آفست X و Y آن به تعریف صفر است و اندازه‌گیری نمی‌شود؛ جای نوکش فقط به top_link (جای نازل ۱ روی دوربین بالا) بستگی دارد.';
 const ANSWER_SOFT = { ...ANSWER_MEASURED, gantry_target: { x: 690, y: 47 }, soft_limit_problem: 'the gantry point X 690, Y 47 mm is outside the soft limits X 20..660, Y 20..500' };
 // A pocket taught under another datum: the server still answers, and says so.
 const ANSWER_STALE = { ...ANSWER_MEASURED, datum_current: false, feeder_datum_id: 'd0000000001', datum_id: 'd0000000002',
@@ -335,6 +340,28 @@ report('the nozzle choices follow the page\'s nozzle count (8 here): N1 to N8, a
   report('a measured answer inside the soft limits shows no unmeasured warning, no datum warning, and the no-motion sentence', !m.includes(OFFSET_FA) && !m.includes('حدهای نرم') && !m.includes(DATUM_FA) && m.includes(NO_MOTION_FA), m);
   report('... is shown plain: no tone class at all (never green, and not a warning), since a preview is not clearance to move', !/tpv-(ok|warn|bad)/.test(h.cls('tpvOut')) && h.cls('tpvOut').includes('tpv-out'), h.cls('tpvOut'));
   report('... and says the tip\'s place is predicted, and that the preview is not clearance to move', m.includes(PREDICTED_FA) && m.includes(NOT_CLEARANCE_FA), m);
+  report('a measured nozzle 2 says nothing of a reference (the reference sentence is only for an answer with offset_reference true)', !m.includes('نازل مرجع') && !t.includes('نازل مرجع'), m);
+  // S1: the reference nozzle. Neither the unmeasured warning nor a warning tone: it is plain, as a measured answer is, and it says why.
+  h.rules.push({ match: r => r.path === '/api/nozzle/tip-preview', reply: () => ({ body: ANSWER_REFERENCE }), once: true });
+  await press(h, 'tpvPreviewFeeder()'); await h.settle();
+  const rf = h.text('tpvOut');
+  report('S1: an answer for the reference nozzle shows its own sentence (offset 0 by definition, nothing to measure, the place rests on top_link alone)', rf.includes(REFERENCE_FA), rf);
+  report('S1: ... and not the «not measured» warning, nor any warning mark', !rf.includes(OFFSET_FA) && !rf.includes('اندازه‌گیری نشده') && !rf.includes('⚠'), rf);
+  report('S1: ... it still says the tip\'s place is predicted, not measured on the machine, that the preview is not clearance, that nothing moved, and shows the target (X ۲۹۰، Y ۴۵)', rf.includes(PREDICTED_FA) && rf.includes(NOT_CLEARANCE_FA) && rf.includes(NO_MOTION_FA) && rf.includes('X ۲۹۰، Y ۴۵') && rf.startsWith(PREVIEW_HEAD_FA), rf);
+  report('S1: ... shown plain, as a measured answer is (no tone class: never green, not a warning)', !/tpv-(ok|warn|bad)/.test(h.cls('tpvOut')) && h.cls('tpvOut').includes('tpv-out'), h.cls('tpvOut'));
+  h.rules.push({ match: r => r.path === '/api/nozzle/tip-preview', reply: () => ({ body: { ...ANSWER_REFERENCE, datum_current: false, feeder_datum_id: 'd1', datum_id: 'd2' } }), once: true });
+  await press(h, 'tpvPreviewFeeder()'); await h.settle();
+  report('S1: a reference answer for a pocket taught under another datum still warns about the datum (and only that), in the warning tone', h.text('tpvOut').includes(DATUM_FA) && h.text('tpvOut').includes(REFERENCE_FA) && !h.text('tpvOut').includes(OFFSET_FA) && h.cls('tpvOut').includes('tpv-warn'), h.text('tpvOut'));
+  // The words follow offset_reference === true exactly; the tone follows offset_measured, as it always did.
+  h.rules.push({ match: r => r.path === '/api/nozzle/tip-preview', reply: () => ({ body: { ...ANSWER_REFERENCE, offset_measured: false } }), once: true });
+  await press(h, 'tpvPreviewFeeder()'); await h.settle();
+  report('S1: an answer that says reference but not measured (the server never sends it) is still shown as a warning: the tone follows offset_measured', h.cls('tpvOut').includes('tpv-warn'), h.cls('tpvOut'));
+  h.rules.push({ match: r => r.path === '/api/nozzle/tip-preview', reply: () => ({ body: { ...ANSWER_UNMEASURED, offset_reference: 'true' } }), once: true });
+  await press(h, 'tpvPreviewFeeder()'); await h.settle();
+  report('S1: offset_reference must be the boolean true: the text "true" is not the reference, the unmeasured warning stays', h.text('tpvOut').includes('⚠ ' + OFFSET_FA) && !h.text('tpvOut').includes('نازل مرجع'), h.text('tpvOut'));
+  h.rules.push({ match: r => r.path === '/api/nozzle/tip-preview', reply: () => ({ body: ANSWER_UNMEASURED }), once: true });
+  await press(h, 'tpvPreviewFeeder()'); await h.settle();
+  report('S1: nozzle 2 not measured (offset_reference absent, as an older server sends it) keeps the warning and the warning tone', h.text('tpvOut').includes('⚠ ' + OFFSET_FA) && !h.text('tpvOut').includes('نازل مرجع') && h.cls('tpvOut').includes('tpv-warn'), h.text('tpvOut'));
   h.rules.push({ match: r => r.path === '/api/nozzle/tip-preview', reply: () => ({ body: ANSWER_STALE }), once: true });
   await press(h, 'tpvPreviewFeeder()'); await h.settle();
   const st = h.text('tpvOut');

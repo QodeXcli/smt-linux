@@ -1828,10 +1828,14 @@ Check ((Test-HeadPlcTicketInFlight $r4u $null 0) -and (Test-HeadPlcTicketInFligh
 Check ((Test-HeadPlcInitPending @{ '1' = $r4m } $null 0) -and (Test-HeadPlcAxisPending @{ '1' = $r4m } 0 $null)) '(11) N3: Test-HeadPlcInitPending and Test-HeadPlcAxisPending now agree for a marked ticket with no status (both pending)'
 Test-MutantW 'boot-mark-read-before-the-status' 'Test-HeadPlcTicketInFlight' '    if (($busy -lt 0) -or ($doneSeq -lt 0) -or ([long]$t.seq -lt 0)) { return $true }' '    if ((-not [bool]$t.bootEnded) -and (($busy -lt 0) -or ($doneSeq -lt 0) -or ([long]$t.seq -lt 0))) { return $true }' @(
     @{ name = 'a-marked-ticket-with-no-status-is-in-flight'; run = { Test-HeadPlcTicketInFlight (New-R4MoveTicket $true) $null 0 } },
-    @{ name = 'a-marked-ticket-under-a-status-without-done-seq-is-in-flight'; run = { Test-HeadPlcTicketInFlight (New-R4MoveTicket $true) @{ busy = '0' } 0 } }
+    @{ name = 'a-marked-ticket-under-a-status-without-done-seq-is-in-flight'; run = { Test-HeadPlcTicketInFlight (New-R4MoveTicket $true) @{ busy = '0' } 0 } },
+    @{ name = 'a-marked-ticket-with-no-seq-is-in-flight'; run = { Test-HeadPlcTicketInFlight (New-R4MoveTicket $true -1) @{ busy = '0'; done_seq = '2' } 0 } }
 )
 Test-MutantW 'boot-mark-read-after-the-busy-test' 'Test-HeadPlcTicketInFlight' '    if ([bool]$t.bootEnded) { return $false }' '    if ([bool]$t.bootEnded -and ((($busy -shr $axis) -band 1) -eq 0)) { return $false }' @(
     @{ name = 'a-marked-ticket-on-a-busy-axis-is-not-in-flight'; run = { -not (Test-HeadPlcTicketInFlight (New-R4MoveTicket $true) @{ busy = '1'; done_seq = '2' } 0) } }
+)
+Test-MutantW 'boot-mark-read-after-the-done-seq-test' 'Test-HeadPlcTicketInFlight' '    if ([bool]$t.bootEnded) { return $false }' '    if ([bool]$t.bootEnded -and (Test-HeadPlcSeqReached ([long]$t.seq) $doneSeq)) { return $false }' @(
+    @{ name = 'a-marked-ticket-whose-seq-the-new-boots-done-seq-has-not-reached-is-not-in-flight'; run = { -not (Test-HeadPlcTicketInFlight (New-R4MoveTicket $true) @{ busy = '0'; done_seq = '2' } 0) } }
 )
 $script:r3Now = 0.0
 Reset-HeadPlcSuspectState

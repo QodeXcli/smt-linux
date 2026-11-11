@@ -8,13 +8,19 @@
 #   pwsh -NoProfile -File scripts/test_stop_sentinel.ps1
 #
 # Cases: a POST from this server's origin, with two queued feeders, one open blow pair and the head board's Z lifts,
-# is answered 202 and sends its frames in the stop core's order, the first board frame within 50 ms of the POST; a
+# is answered 202 and sends its frames in the stop core's order, the first board frame within the timing bound of the POST; a
 # foreign Origin and a cross-site request are each answered 403 with no frame; the refusals are written to the journal
 # (request.forbidden, path /stop); the status fields the page reads; the main thread carries out the door's pending STOP,
 # with the door's frames in stop.software, cause sentinel_stop on safe_state, and RAPIDSTOP(2) after the board frames;
 # a queued state-changing request is refused as superseded while a status poll and a STOP stay queued; a STOP posted to
 # the door while the main thread waits in Wait-AxesIdle ends that wait within one 50 ms poll, and RAPIDSTOP(2) follows
-# within 200 ms of the POST; and the listener is closed on shutdown, so nothing listens on its port.
+# within the timing bound of the POST; and the listener is closed on shutdown, so nothing listens on its port.
+#
+# The timing bound (combined review fix, report item r1-68, docs/SAFETY-RESIDUALS.md, 2026-11-05): the figures that were here (50 ms, 200 ms, 1 s) were absolute wall-clock
+# bounds across several threads, and 14 of 30 runs failed under CPU load although the order of the frames was right. The ORDER checks are unchanged. Each figure is now
+# the bound of scripts/lib/timing_bound.ps1: 30 times the median of a baseline of loopback datagrams taken at the start of this run, between 250 and 1000 ms, and every
+# measured time is printed as an info: line. The waits for a thread to end are event waits of up to 5 s, not 1.5 s. The bound is a CI bound for this model on this
+# computer; it is not a figure for the machine PC talking to three controllers.
 #
 # Also (review of 2026-10-20): the origin and site edge cases (each refused, nothing sent, a GET is 405, another path 404),
 # a same-site request from this server's origin (accepted, as the plan specifies), the cap of 64 refusals kept for the tick,
@@ -41,6 +47,7 @@ function Check([bool]$ok, [string]$name, [string]$detail = "") {
     $script:total++
     if ($ok) { "PASS $name" } else { $script:fails++; "FAIL $name" + $(if ($detail) { " ($detail)" } else { "" }) }
 }
+. (Join-Path $PSScriptRoot 'lib/timing_bound.ps1')
 function Get-AssignRoot($a) {
     $l = $a.Left
     if ($l -is [System.Management.Automation.Language.MemberExpressionAst]) { $l = $l.Expression }
@@ -64,6 +71,8 @@ if ($null -eq $workerStmt -or $doorStmts.Count -lt 4 -or $defs.Length -eq 0) { "
 $HeadIp = '127.0.0.1'; $GantryIp = '127.0.0.1'; $ZmcIp = '127.0.0.1'
 $headBoard = [System.Net.Sockets.UdpClient]::new([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, 0))
 $gantryBoard = [System.Net.Sockets.UdpClient]::new([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, 0))
+# A sender of its own, only to time a datagram on this machine now (the timing baseline below); nothing in the server is pointed at it.
+$baseSender = [System.Net.Sockets.UdpClient]::new()
 $headBoardPort = [int]$headBoard.Client.LocalEndPoint.Port
 $gantryBoardPort = [int]$gantryBoard.Client.LocalEndPoint.Port
 # The server's own $headPort (its top level sets it to 2000, and Send-Head-Udp reads it). The door's table copies it when
@@ -83,14 +92,22 @@ $script:headPort = $headBoardPort
 $script:zmcLog = New-Object System.Collections.ArrayList
 $script:axisIdle = $false
 $script:rapidAt = $null
+$script:injectRapidMs = 0
+$script:idleQueryAt = New-Object System.Collections.ArrayList
 function Zmc-Exec([string]$c) {
     [void]$script:zmcLog.Add($c)
     if ($c -eq 'RAPIDSTOP(2)') {
+        # Rank 20 mutant hook: section 9n sets this to 200 to show that the best-of check fails on a RAPIDSTOP(2) that comes 200 ms late. 0 everywhere else.
+        if ([int]$script:injectRapidMs -gt 0) { Start-Sleep -Milliseconds ([int]$script:injectRapidMs) }
         if ($null -eq $script:rapidAt) { $script:rapidAt = [double]$monoClock.Elapsed.TotalMilliseconds }
         $script:axisIdle = $true
         return ""
     }
-    if ($c -match '^\?IDLE\((\d)\)$') { return $(if ($script:axisIdle) { "-1" } else { "0" }) }
+    if ($c -match '^\?IDLE\((\d)\)$') {
+        # Re-review item 9: the first IDLE query of each pass of Wait-AxesIdle is stamped, so that the period of its poll can be read off the gaps (Measure-PollPeriodMs).
+        if ($Matches[1] -eq '0') { [void]$script:idleQueryAt.Add([double]$monoClock.Elapsed.TotalMilliseconds) }
+        return $(if ($script:axisIdle) { "-1" } else { "0" })
+    }
     return ""
 }
 $script:journal = New-Object System.Collections.ArrayList
@@ -143,6 +160,29 @@ foreach ($pair in @(@($headBoard, $headRx), @($gantryBoard, $gantryRx))) {
 }
 function Get-Texts($list) { return @($list.ToArray() | ForEach-Object { [string]$_.text }) }
 
+# ---- the timing baseline (r1-68): how long a datagram takes from this thread to the head board's reader, which stamps it, on this machine, now ----
+# It is the head reader that is used, and no reader of its own: a reader is a runspace on a thread, and one more of them changes what is being timed (with a third
+# runspace the STOP of section 6 took 200 ms to reach RAPIDSTOP(2) where it took 12 ms without). The datagrams are cleared from the reader's list afterwards, so
+# nothing below sees them. Three samples are thrown away (the first send of a socket and the first wake of a reader carry the runtime's first-call costs), then 15 are
+# taken. The bound the latency checks use is 30 times their median, between 250 and 1000 ms (scripts/lib/timing_bound.ps1); with no sample at all it is 1000 ms.
+$baseBytes = [System.Text.Encoding]::ASCII.GetBytes('base')
+$baseEp = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, $headBoardPort)
+$baseSamples = @()
+for ($bi = 0; $bi -lt 18; $bi++) {
+    $bn0 = $headRx.Count
+    $bt0 = [double]$monoClock.Elapsed.TotalMilliseconds
+    [void]$baseSender.Send($baseBytes, $baseBytes.Length, $baseEp)
+    $bw = 0
+    while ($headRx.Count -le $bn0 -and $bw -lt 1000) { Start-Sleep -Milliseconds 1; $bw++ }
+    if ($headRx.Count -gt $bn0 -and $bi -ge 3) { $baseSamples += ([double]$headRx[$bn0].t - $bt0) }
+    Start-Sleep -Milliseconds 10
+}
+Start-Sleep -Milliseconds 50
+$headRx.Clear()
+$timingBoundMs = Get-TimingBoundMs $baseSamples
+$waitBoundMs = [Math]::Max(1000.0, 300.0 + 3.0 * $timingBoundMs)
+"info: timing baseline: a loopback datagram took a median of {0:N2} ms over {1} samples; the latency bound is {2:N0} ms (30 x the median, between 250 and 1000 ms) and the bound of the wait that includes a 300 ms WDOG wait is {3:N0} ms" -f (Get-TimingMedianMs $baseSamples), $baseSamples.Count, $timingBoundMs, $waitBoundMs
+
 # ---- the door: started the way the server starts it, on a free port, with the main port's origin allowed ----
 $probeL = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
 $probeL.Start(); $doorPort = [int]$probeL.LocalEndpoint.Port; $probeL.Stop()
@@ -175,7 +215,7 @@ function Wait-Task($task, [int]$ms) {
 # ================================ 1. a STOP from this server's origin ================================
 # A warm-up STOP with nothing queued goes first, and the main thread carries it out, so that the measured STOP below
 # does not carry the first-call costs of the door's send path (the runtime's JIT and the runspace's first UDP socket).
-# The 50 ms bound is for a door that has sent before, as one does once the server has run.
+# The timing bound is for a door that has sent before, as one does once the server has run.
 $task0 = Send-Door "http://localhost:$mainPort" 'same-origin'
 $done0 = Wait-Task $task0 3000
 Start-Sleep -Milliseconds 300
@@ -201,7 +241,7 @@ Check (($head1 -join ' ') -eq '106r 0013q') "head board: 106r, then the closing 
 Check (($gantry1 -join ' ') -eq '017k 0112k 101n 102n 106r') "gantry board: the two feeders' rest frames, then 101n, 102n and 106r" ($gantry1 -join ' ')
 $arrivals = @(@($headRx.ToArray()) + @($gantryRx.ToArray()) | Where-Object { $_.t -ge $tPost } | ForEach-Object { $_.t })
 $firstMs = if ($arrivals.Count) { ([double]($arrivals | Measure-Object -Minimum).Minimum) - $tPost } else { -1 }
-Check ($firstMs -ge 0 -and $firstMs -lt 50) "the first board frame arrives within 50 ms of the POST (CI bound; the prototype's median was 1.7 ms)" ("{0:N1} ms" -f $firstMs)
+Check ($firstMs -ge 0 -and $firstMs -lt $timingBoundMs) "the first board frame arrives within the timing bound of the POST (30 x the loopback baseline, 250 to 1000 ms; the prototype's median was 1.7 ms)" ("{0:N1} ms against a bound of {1:N0} ms" -f $firstMs, $timingBoundMs)
 "info: the first board frame of the measured STOP arrived {0:N1} ms after the POST was sent" -f $firstMs
 Check ($stopSync.requested -eq 2 -and $stopSync.halt -eq $true -and $stopSync.handled -eq 1) "the door counts the STOP as requested, halts, and leaves it unhandled for the main thread (the warm-up was handled)" ("requested $($stopSync.requested), handled $($stopSync.handled)")
 Check ($feederSync.halt -eq $true -and $feederSync.queue.Count -eq 0) "the feeder queue is halted and cleared: nothing queued is sent after the rest frame"
@@ -336,11 +376,11 @@ $null = $pHandle.AsyncWaitHandle.WaitOne(3000)
 $postedAt = [double]$probe.postedAt
 Check ($waited6 -eq $false -and $stopSync.handled -eq 4) "Wait-AxesIdle ends with false when the door's STOP is carried out in it" ("returned $waited6, handled $($stopSync.handled)")
 Check ([int]$probe.code -eq 202) "the STOP posted during the wait is answered 202" "status $($probe.code)"
-Check ($null -ne $script:rapidAt -and ($script:rapidAt - $postedAt) -ge 0 -and ($script:rapidAt - $postedAt) -lt 200) "RAPIDSTOP(2) follows the POST within 200 ms (one 50 ms poll and the board frames)" ("{0:N1} ms" -f ($script:rapidAt - $postedAt))
-Check (($w1 - $postedAt) -lt 1000) "the wait ends within 1 s of the POST, its 300 ms WDOG wait included" ("{0:N1} ms" -f ($w1 - $postedAt))
+Check ($null -ne $script:rapidAt -and ($script:rapidAt - $postedAt) -ge 0 -and ($script:rapidAt - $postedAt) -lt $timingBoundMs) "RAPIDSTOP(2) follows the POST within the timing bound (one 50 ms poll and the board frames)" ("{0:N1} ms against a bound of {1:N0} ms" -f ($script:rapidAt - $postedAt), $timingBoundMs)
+Check (($w1 - $postedAt) -lt $waitBoundMs) "the wait ends within the wait bound of the POST (1 s at least), its 300 ms WDOG wait included" ("{0:N1} ms against a bound of {1:N0} ms" -f ($w1 - $postedAt), $waitBoundMs)
 $lateArr = @(@($headRx.ToArray()) + @($gantryRx.ToArray()) | Where-Object { $_.t -ge $postedAt } | ForEach-Object { $_.t })
 $firstLate = if ($lateArr.Count) { ([double]($lateArr | Measure-Object -Minimum).Minimum) - $postedAt } else { -1 }
-Check ($firstLate -ge 0 -and $firstLate -lt 50) "the first board frame of that STOP arrives within 50 ms of the POST" ("{0:N1} ms" -f $firstLate)
+Check ($firstLate -ge 0 -and $firstLate -lt $timingBoundMs) "the first board frame of that STOP arrives within the timing bound of the POST" ("{0:N1} ms against a bound of {1:N0} ms" -f $firstLate, $timingBoundMs)
 "info: during Wait-AxesIdle, RAPIDSTOP(2) followed the POST by {0:N1} ms, and the wait ended {1:N1} ms after it" -f ($script:rapidAt - $postedAt), ($w1 - $postedAt)
 Check (@($script:zmcLog.ToArray()) -contains 'RAPIDSTOP(2)' -and @($script:journal | Where-Object { $_.kind -eq 'safe_state' -and $_.data.cause -eq 'sentinel_stop' }).Count -eq 1) "that STOP is recorded as sentinel_stop, once" ""
 
@@ -378,8 +418,8 @@ if ($bound8) {
     Check ($code8 -eq 202 -and [long]$s2.requested -eq ($before8 + 1)) "the door that bound answers a STOP 202 and counts it" "status $code8"
 }
 $s2.run = $false
-$s2exit = $s2handle.AsyncWaitHandle.WaitOne(1500)
-Check $s2exit "the second door's runspace ends within 1.5 s of its shutdown"
+$s2exit = $s2handle.AsyncWaitHandle.WaitOne(5000)
+Check $s2exit "the second door's runspace ends after its shutdown (an event wait of up to 5 s)"
 try { $s2sh.Dispose() } catch { }
 try { $s2rs.Close() } catch { }
 
@@ -452,13 +492,14 @@ $script:journal.Clear(); $script:zmcLog.Clear(); $script:rapidAt = $null; $scrip
 $script:readyRest.Clear()
 $p9b = Start-DoorPoster 50
 $t9b0 = [double]$monoClock.Elapsed.TotalMilliseconds
-$served9b = Wait-SlicesServingStop 1000
+$served9b = Wait-SlicesServingStop 5000
 $t9b1 = [double]$monoClock.Elapsed.TotalMilliseconds
 Stop-DoorPoster $p9b
 $post9b = [double]$p9b.probe.postedAt
-Check ($served9b -eq $true -and ($t9b1 - $t9b0) -lt 1000) 'Wait-SlicesServingStop (the purge''s waits) serves a door STOP that arrives during its 1 s wait, and returns true' ("returned $served9b after {0:N0} ms" -f ($t9b1 - $t9b0))
+Check ($served9b -eq $true -and ($t9b1 - $t9b0) -lt 4000) 'Wait-SlicesServingStop (the purge''s waits) serves a door STOP that arrives during its wait (5 s), returns true, and does so well before the wait runs out' ("returned $served9b after {0:N0} ms" -f ($t9b1 - $t9b0))
+"info: the purge's wait served the door STOP {0:N0} ms after it began, a STOP posted {1:N0} ms after it began" -f ($t9b1 - $t9b0), ($post9b - $t9b0)
 Check ([int]$p9b.probe.code -eq 202) 'the STOP posted during the purge''s wait is answered 202' "status $($p9b.probe.code)"
-Check ($null -ne $script:rapidAt -and ($script:rapidAt - $post9b) -ge 0 -and ($script:rapidAt - $post9b) -lt 200) 'RAPIDSTOP(2) follows that POST within 200 ms' ("{0:N1} ms" -f ($script:rapidAt - $post9b))
+Check ($null -ne $script:rapidAt -and ($script:rapidAt - $post9b) -ge 0 -and ($script:rapidAt - $post9b) -lt $timingBoundMs) 'RAPIDSTOP(2) follows that POST within the timing bound' ("{0:N1} ms against a bound of {1:N0} ms" -f ($script:rapidAt - $post9b), $timingBoundMs)
 Check ($script:superseded.Count -eq 0 -and $script:readyRest.Count -eq 0) 'the wait leaves nothing queued and refuses nothing it did not have to'
 
 # ---- 9c. Wait-GantryServingStop (the park's wait, which Wait-IdleServingStop serves) ends on a door STOP with outcome 'stopped'
@@ -515,8 +556,8 @@ if ($body9e -match '(\d+) of its (\d+) frames did not leave this PC') { $notLeft
 Check ($code9e -eq 202 -and $notLeft9e -ge 1 -and $total9e -gt $notLeft9e) 'a door whose head board address does not parse answers 202 and says how many of its frames did not leave this PC' ("status $code9e, body '$body9e'")
 Check ([long]$s9.requested -eq ($s9req0 + 1) -and [long]$stopSync.requested -eq $mainReq9e) 'that door counts its own STOP, and the main door''s count is left alone'
 $s9.run = $false
-$s9exit = $s9handle.AsyncWaitHandle.WaitOne(1500)
-Check $s9exit 'the door whose head address does not parse ends within 1.5 s of its shutdown'
+$s9exit = $s9handle.AsyncWaitHandle.WaitOne(5000)
+Check $s9exit 'the door whose head address does not parse ends after its shutdown (an event wait of up to 5 s)'
 try { $s9sh.Dispose() } catch { }
 try { $s9rs.Close() } catch { }
 
@@ -666,10 +707,169 @@ $tC9m = [double]$monoClock.Elapsed.TotalMilliseconds
 $rapid9m = @($script:zmcLog | Where-Object { $_ -eq 'RAPIDSTOP(2)' }).Count
 "info: one press runs the stop twice (status $code9m): the door's carry-out took {0:N0} ms and /api/stop's own full stop took {1:N0} ms, with a ZMC stub that answers at once; RAPIDSTOP(2) was sent {2} times" -f ($tB9m - $tA9m), ($tC9m - $tB9m), $rapid9m
 
+# ---- 9n. the best of five measured STOPs (regression review rank 20, tests-04; docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: tests")
+# The checks above hold ONE sample to a bound of 250 to 1000 ms, and on a quiet machine 250 ms is the bound, so a chain that took 200 ms where it takes 7 ms passed them. Here the same two chains are
+# measured five times each and the BEST sample is held to a tight bound: 10 times the baseline median, not below $tightFloorMs ms (scripts/lib/timing_bound.ps1, Get-TimingBoundMs with that factor and floor),
+# with the worst sample under the 1000 ms cap and no measurement missing (Get-BestOfVerdict). A scheduler stall slows some samples; a chain that is 200 ms slower slows all of them. Both chains are then
+# measured with 200 ms put back between the POST and the first board frame / RAPIDSTOP(2), and the verdict must fail on them.
+$tightFloorMs = 60.0
+$tightBoundMs = Get-TimingBoundMs $baseSamples 10.0 $tightFloorMs 1000.0
+$bestOfN = 5
+# Waits until neither board's reader has stamped a new datagram for $quietMs ms (at most 3 s), so that the next sample starts from a door that has finished the last one.
+function Wait-BoardsQuiet([int]$quietMs = 150) {
+    $last = $headRx.Count + $gantryRx.Count
+    $since = [double]$monoClock.Elapsed.TotalMilliseconds
+    $limit = $since + 3000.0
+    while ([double]$monoClock.Elapsed.TotalMilliseconds -lt $limit) {
+        Start-Sleep -Milliseconds 10
+        $nowCount = $headRx.Count + $gantryRx.Count
+        if ($nowCount -ne $last) { $last = $nowCount; $since = [double]$monoClock.Elapsed.TotalMilliseconds }
+        elseif (([double]$monoClock.Elapsed.TotalMilliseconds - $since) -ge $quietMs) { return }
+    }
+}
+# One STOP posted to the door on $port: the ms from the POST to the first board frame it caused; -1 when it was not answered 202 or no frame came in 3 s.
+function Measure-DoorFirstFrameMs([int]$port) {
+    Wait-BoardsQuiet
+    $h = [System.Net.Http.HttpClient]::new()
+    $h.Timeout = [TimeSpan]::FromSeconds(5)
+    $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, "http://localhost:$port/stop")
+    [void]$req.Headers.TryAddWithoutValidation('Origin', "http://localhost:$mainPort")
+    $t0 = [double]$monoClock.Elapsed.TotalMilliseconds
+    $task = $h.SendAsync($req)
+    $answered = Wait-Task $task 3000
+    $code = $(if ($answered) { [int]$task.Result.StatusCode } else { -1 })
+    $first = -1.0
+    $waited = 0
+    while ($first -lt 0 -and $waited -lt 3000) {
+        $arr = @(@($headRx.ToArray()) + @($gantryRx.ToArray()) | Where-Object { $_.t -ge $t0 } | ForEach-Object { [double]$_.t })
+        if ($arr.Count -gt 0) { $first = ([double]($arr | Measure-Object -Minimum).Minimum) - $t0 } else { Start-Sleep -Milliseconds 5; $waited += 5 }
+    }
+    try { $h.Dispose() } catch { }
+    if ($code -ne 202) { return -1.0 }
+    return $first
+}
+# Section 6's chain once: a STOP posted $delayMs ms into Wait-AxesIdle, and the ms from the POST to RAPIDSTOP(2); -1 when the wait did not end on the STOP or the POST was not answered 202. Wait-AxesIdle
+# looks for the STOP once every 50 ms, so a POST at a fixed delay always meets the same point of that cycle (50 ms into the wait the five samples were all 48 to 52 ms). The delays below meet many different points of it.
+# Re-review of fix chain 2, item 9 (tests-04; docs/SAFETY-RESIDUALS.md, 2026-11-06, "re-review of fix chain 2: fixes, tests"): the five delays of rank 20 (20, 37, 54, 71 and 88 ms) met only three points of a 50 ms cycle and
+# the check took the best of them, which is the sample the poll was nearly due for, so it bounded the CHAIN (about 14 ms) and not the wait for the poll: a poll of 100 ms stayed green. The eight delays below are spaced 14 ms
+# (13 ms from the first to the second) over 100 ms, so that a poll of 50 ms meets all of its phases within 9 ms and a poll of up to 100 ms meets all of its phases within 14 ms, whatever the offset between the poster's
+# start and the wait's start. The WORST of the eight is held to one sleep of 50 ms (as this machine times it) plus an allowance for the chain, and the period of the poll itself is read off the gaps between its IDLE queries.
+$idleDelays = @(8, 22, 36, 49, 63, 77, 91, 105)
+function Measure-IdleStopMs([int]$delayMs, [string]$waiter = 'Wait-AxesIdle') {
+    Wait-BoardsQuiet
+    $script:axisIdle = $false; $script:rapidAt = $null; $script:zmcLog.Clear(); $script:journal.Clear()
+    $pI = Start-DoorPoster $delayMs
+    $waitedI = & $waiter 5000
+    Stop-DoorPoster $pI
+    if (($null -eq $script:rapidAt) -or ($waitedI -ne $false) -or ([int]$pI.probe.code -ne 202)) { return -1.0 }
+    return [double]($script:rapidAt - [double]$pI.probe.postedAt)
+}
+# The period of the poll of a wait ($waiter is Wait-AxesIdle or a copy of it): it runs for $runMs against axes that stay busy with nobody posting a STOP, and the median gap between the first IDLE queries of its passes
+# is returned in ms (-1 when fewer than 6 passes were seen).
+function Measure-PollPeriodMs([string]$waiter, [int]$runMs = 800) {
+    Wait-BoardsQuiet
+    $script:axisIdle = $false; $script:rapidAt = $null; $script:zmcLog.Clear(); $script:journal.Clear()
+    $script:idleQueryAt.Clear()
+    $null = & $waiter $runMs
+    $at = @($script:idleQueryAt.ToArray())
+    if ($at.Count -lt 6) { return -1.0 }
+    $gaps = @()
+    for ($q = 1; $q -lt $at.Count; $q++) { $gaps += [double]($at[$q] - $at[$q - 1]) }
+    return [double](Get-TimingMedianMs $gaps)
+}
+function Format-Samples($v) { return ((@($v) | ForEach-Object { '{0:N1}' -f [double]$_ }) -join ', ') }
+
+# The real door, five STOPs; the main thread carries each one out, as it does in production, before the next is posted.
+$firstSamples = @()
+for ($bo = 0; $bo -lt $bestOfN; $bo++) {
+    $firstSamples += (Measure-DoorFirstFrameMs $doorPort)
+    $null = Invoke-SentinelStopIfRequested
+}
+$firstVerdict = Get-BestOfVerdict $firstSamples $tightBoundMs 1000.0 3
+Check ($firstVerdict.ok -eq $true) ('rank 20: the best of ' + $bestOfN + ' STOPs reaches a board within the tight bound of the POST, the worst within 1000 ms, no measurement missing') ("{0}; best {1:N1} ms, worst {2:N1} ms, tight bound {3:N0} ms, samples {4}" -f $firstVerdict.why, $firstVerdict.best, $firstVerdict.worst, $tightBoundMs, (Format-Samples $firstSamples))
+"info: first board frame after the POST, {0} STOPs (ms): {1}; best {2:N1}, worst {3:N1}; the tight bound is {4:N0} ms (10 x the baseline median of {5:N2} ms, not below {6:N0} ms)" -f $bestOfN, (Format-Samples $firstSamples), $firstVerdict.best, $firstVerdict.worst, $tightBoundMs, (Get-TimingMedianMs $baseSamples), $tightFloorMs
+
+# Re-review item 9: what a sleep of 50 ms costs on THIS machine (the median of nine), which is what the poll can be expected to take here; Linux gives about 51 ms, a Windows timer tick of 15.6 ms rounds it up to about 62 ms.
+$sleepSamples = @()
+for ($ks = 0; $ks -lt 9; $ks++) { $swK = [System.Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Milliseconds 50; $sleepSamples += [double]$swK.Elapsed.TotalMilliseconds }
+$sleep50Ms = Get-TimingMedianMs $sleepSamples
+# The allowance for the chain and for scheduler noise. 30 ms is the tightest value that is still well clear of both sides in the runs recorded in docs/SAFETY-RESIDUALS.md (2026-11-06, "re-review of fix chain 2: fixes, tests, addendum"):
+# the worst of the eight STOPs of the real poll was 46.8 to 54.4 ms (a sleep of 50 ms here takes 50.3 ms), and the worst of the eight of a poll of 100 ms can never be below about 100 - 14 + the chain, which is 94.6 ms or more there.
+# The report's own suggestion, a cap of 3 x the poll (150 ms), would pass a poll of 100 ms, so it is not used.
+$idleAllowanceMs = 30.0
+$idleWorstBoundMs = $sleep50Ms + $idleAllowanceMs
+$pollBoundMs = 1.5 * $sleep50Ms
+$idleSamples = @()
+foreach ($dl in $idleDelays) { $idleSamples += (Measure-IdleStopMs ([int]$dl)) }
+$idleVerdict = Get-BestOfVerdict $idleSamples $tightBoundMs $idleWorstBoundMs 3
+Check ($idleVerdict.ok -eq $true) ('rank 20 and re-review item 9: the best of ' + $idleDelays.Count + ' STOPs posted during Wait-AxesIdle, over a full poll, reaches RAPIDSTOP(2) within the tight bound of the POST (the chain), and the worst within one sleep of 50 ms plus the allowance (the wait for the poll)') ("{0}; best {1:N1} ms, worst {2:N1} ms, tight bound {3:N0} ms, samples {4}" -f $idleVerdict.why, $idleVerdict.best, $idleVerdict.worst, $tightBoundMs, (Format-Samples $idleSamples))
+("info: RAPIDSTOP(2) after the POST during Wait-AxesIdle, {0} STOPs (ms): {1}; best {2:N1}, worst {3:N1}; the worst bound is {4:N1} ms (a sleep of 50 ms takes a median of {5:N1} ms here, plus {6:N0} ms for the chain)" -f $idleDelays.Count, (Format-Samples $idleSamples), $idleVerdict.best, $idleVerdict.worst, $idleWorstBoundMs, $sleep50Ms, $idleAllowanceMs)
+$pollReal = Measure-PollPeriodMs 'Wait-AxesIdle'
+Check (($pollReal -gt 0) -and ($pollReal -le $pollBoundMs)) 're-review item 9: the poll of Wait-AxesIdle takes a median of no more than 1.5 sleeps of 50 ms between passes (the wait for the poll is bounded at its source)' ("median {0:N1} ms between passes, bound {1:N1} ms" -f $pollReal, $pollBoundMs)
+"info: the poll of Wait-AxesIdle: a median of {0:N1} ms between the first IDLE queries of its passes (the bound is {1:N1} ms, 1.5 x {2:N1} ms)" -f $pollReal, $pollBoundMs, $sleep50Ms
+
+# The mutants. (1) A door that waits 200 ms before it starts the STOP: the text of the worker with a Start-Sleep put at the top of Invoke-SentinelDoor, started on a port of its own beside the real one.
+$workerText = $stopSentinelWorker.ToString()
+$sleepFrom = 'function Invoke-SentinelDoor([string]$source) {'
+$sleepHits = ([regex]::Matches($workerText, [regex]::Escape($sleepFrom))).Count
+Check ($sleepHits -eq 1) 'rank 20 mutant: the text to put a 200 ms latency into the door (the top of Invoke-SentinelDoor) is in the worker exactly once' "$sleepHits times"
+if ($sleepHits -eq 1) {
+    $slowWorker = [scriptblock]::Create($workerText.Replace($sleepFrom, $sleepFrom + "`n        Start-Sleep -Milliseconds 200"))
+    $slowProbe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $slowProbe.Start(); $slowPort = [int]$slowProbe.LocalEndpoint.Port; $slowProbe.Stop()
+    $s3 = [hashtable]::Synchronized(@{})
+    foreach ($k in @($stopSync.Keys)) { $s3[$k] = $stopSync[$k] }
+    $s3.port = $slowPort; $s3.run = $true; $s3.bound = $false; $s3.bindCode = ''; $s3.bindError = ''; $s3.bindTries = [long]0; $s3.pending = $null
+    $s3rs = [runspacefactory]::CreateRunspace(); $s3rs.Open()
+    $s3sh = [powershell]::Create(); $s3sh.Runspace = $s3rs
+    [void]$s3sh.AddScript($slowWorker).AddArgument($s3)
+    $s3handle = $s3sh.BeginInvoke()
+    for ($i = 0; $i -lt 400 -and -not $s3.bound; $i++) { Start-Sleep -Milliseconds 10 }
+    Check ([bool]$s3.bound) 'rank 20 mutant: the door with 200 ms put back before its STOP binds its own port' ([string]$s3.bindError)
+    if ($s3.bound) {
+        $slowSamples = @()
+        for ($bo3 = 0; $bo3 -lt $bestOfN; $bo3++) { $slowSamples += (Measure-DoorFirstFrameMs $slowPort) }
+        $slowVerdict = Get-BestOfVerdict $slowSamples $tightBoundMs 1000.0 3
+        Check (($slowVerdict.ok -eq $false) -and ($slowVerdict.best -ge 150.0)) 'rank 20 mutant: with 200 ms put back between the POST and the first board frame the best-of check FAILS (the single-sample bound of 250 ms would have passed it)' ("{0}; best {1:N1} ms, samples {2}" -f $slowVerdict.why, $slowVerdict.best, (Format-Samples $slowSamples))
+    }
+    $s3.run = $false
+    $s3exit = $s3handle.AsyncWaitHandle.WaitOne(5000)
+    Check $s3exit 'rank 20 mutant: the slow door''s runspace ends after its shutdown (an event wait of up to 5 s)'
+    try { $s3sh.Dispose() } catch { }
+    try { $s3rs.Close() } catch { }
+}
+# (2) RAPIDSTOP(2) 200 ms late: the ZMC stand-in waits before it stamps the command.
+$script:injectRapidMs = 200
+$lateSamples = @()
+foreach ($dl3 in $idleDelays) { $lateSamples += (Measure-IdleStopMs ([int]$dl3)) }
+$script:injectRapidMs = 0
+$lateVerdict = Get-BestOfVerdict $lateSamples $tightBoundMs $idleWorstBoundMs 3
+Check (($lateVerdict.ok -eq $false) -and ($lateVerdict.best -ge 150.0)) 'rank 20 mutant: with RAPIDSTOP(2) 200 ms late the best-of check FAILS (the 250 ms single-sample bound would have passed it)' ("{0}; best {1:N1} ms, samples {2}" -f $lateVerdict.why, $lateVerdict.best, (Format-Samples $lateSamples))
+
+# (3) Re-review item 9: a poll of 100 ms instead of 50. The text of the server's own Wait-AxesIdle, with its name changed and its one Start-Sleep of 50 ms made 100, is defined beside the real one and run through the same two measurements:
+# the period of its poll, and the eight STOPs over a full poll. The old five delays and the 1000 ms cap passed it (worst 81 ms against 50 ms in the report); both new checks must fail it.
+$waitFn = @($top | Where-Object { ($_ -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($_.Name -eq 'Wait-AxesIdle') })
+$waitFnText = $(if ($waitFn.Count -eq 1) { [string]$waitFn[0].Extent.Text } else { '' })
+$pollFrom = 'Start-Sleep -Milliseconds 50'
+$pollNameFrom = 'function Wait-AxesIdle('
+$pollHits = ([regex]::Matches($waitFnText, [regex]::Escape($pollFrom))).Count
+$pollNameHits = ([regex]::Matches($waitFnText, [regex]::Escape($pollNameFrom))).Count
+Check (($pollHits -eq 1) -and ($pollNameHits -eq 1)) 're-review item 9 mutant: the text to make the poll 100 ms (the one Start-Sleep of 50 ms of Wait-AxesIdle, and its name) is in the function exactly once' "$pollHits sleeps, $pollNameHits names"
+if (($pollHits -eq 1) -and ($pollNameHits -eq 1)) {
+    . ([scriptblock]::Create($waitFnText.Replace($pollNameFrom, 'function Wait-AxesIdleSlowPoll(').Replace($pollFrom, 'Start-Sleep -Milliseconds 100')))
+    $pollSlow = Measure-PollPeriodMs 'Wait-AxesIdleSlowPoll'
+    Check ($pollSlow -gt $pollBoundMs) 're-review item 9 mutant: with the poll at 100 ms the poll-period check FAILS' ("median {0:N1} ms between passes, bound {1:N1} ms" -f $pollSlow, $pollBoundMs)
+    $pollSamples = @()
+    foreach ($dl4 in $idleDelays) { $pollSamples += (Measure-IdleStopMs ([int]$dl4) 'Wait-AxesIdleSlowPoll') }
+    $pollVerdict = Get-BestOfVerdict $pollSamples $tightBoundMs $idleWorstBoundMs 3
+    Check (($pollVerdict.ok -eq $false) -and ($pollVerdict.worst -ge $idleWorstBoundMs)) 're-review item 9 mutant: with the poll at 100 ms the eight STOPs over a full poll FAIL the worst bound (the old five delays and the 1000 ms cap passed it)' ("{0}; best {1:N1} ms, worst {2:N1} ms, worst bound {3:N1} ms, samples {4}" -f $pollVerdict.why, $pollVerdict.best, $pollVerdict.worst, $idleWorstBoundMs, (Format-Samples $pollSamples))
+    "info: with the poll at 100 ms: a median of {0:N1} ms between passes, STOPs (ms): {1}" -f $pollSlow, (Format-Samples $pollSamples)
+}
+
 # ================================ 7. the listener closes on shutdown ================================
 $stopSync.run = $false
-$exited = $doorHandle.AsyncWaitHandle.WaitOne(1500)
-Check $exited "the door's runspace ends within 1.5 s of shutdown"
+$exited = $doorHandle.AsyncWaitHandle.WaitOne(5000)
+Check $exited "the door's runspace ends after shutdown (an event wait of up to 5 s)"
 Check ($stopSync.bound -eq $false) "the door reports itself not bound after shutdown"
 $listening = $true
 try { $c = [System.Net.Sockets.TcpClient]::new('127.0.0.1', $doorPort); $c.Close() } catch { $listening = $false }
@@ -683,6 +883,7 @@ Start-Sleep -Milliseconds 100
 foreach ($r in $rxShells) { try { $r.runspace.Close() } catch { } }
 try { $headBoard.Close() } catch { }
 try { $gantryBoard.Close() } catch { }
+try { $baseSender.Close() } catch { }
 
 "$($script:total - $script:fails) of $($script:total) checks passed, $($script:fails) failed"
 "failures: $($script:fails)"

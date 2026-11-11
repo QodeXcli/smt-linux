@@ -168,7 +168,48 @@ SEARCH_DATA_CHARS = 4000             # how much of an event's data its search te
 # run_refused, for a start, pause, resume or abandon the executor refused ("Run refused: <why>"). A start refused for its body ("Run
 # plan refused: ...") keeps run_plan. A console that was not heard pauses the run (run.paused with data.reason console_lost) and is
 # not a safe state: the console_lost safe-state cause stays reserved, as before, for a stop (hamed decided it is a pause).
-CLASSIFIER_VERSION = 18              # bump when a rule below changes: old rows are re-classified
+# Head-backend step S1 (CLASSIFIER_VERSION stays 18): one new registered kind, server.main_gap (category system, info), written once a minute by
+# the server's tick. No rule and no cause is new, seed_catalogue upserts the kind at every start, and RECLASSIFIED_KINDS does not involve it, so
+# no database needs re-classifying and no stored row of the kind can predate it. A bump would also take the 19 that docs/HEAD-BACKEND.md sections 8.1 and
+# 8.4 reserve for the head backend's refusal rules.
+# Head-backend step S3b (CLASSIFIER_VERSION 19): three causes and their rules. head_backend_evidence and head_backend_t13_expired are
+# safe_state causes (stop); head_backend_refused is a refusal (warning), for the text Get-HeadArmRefusal makes. The 19 is the one
+# docs/HEAD-BACKEND.md sections 8.1 and 8.4 reserve for the head backend's refusal rules; step S12 of its section 10 is then 20. A row
+# stored under 18 is re-classified at its next start (safe_state and refusal are in RECLASSIFIED_KINDS).
+# Head-backend step S8b (CLASSIFIER_VERSION 20): three causes that the head PLC link raises (head_plc_link_lost, head_plc_watchdog and
+# head_plc_fault, all safe_state at stop), their rules for a row written without data.cause, and the texts of the two generic S8 safe-state
+# lines. The 20 is not the 19 of step S3b, which took it; step S12's bump becomes 21 (docs/HEAD-BACKEND.md section 10). The kinds
+# head.plc_link and head.plc_fault are registered with no writer yet [Edit, combined review fixes, group server, 2026-11-05 (item g1-33): the server's Write-JournalHeadPlcLinkRows writes them from the tick now]. Their titles were English until step S13, as the causes' were.
+# Head-backend step S9b (CLASSIFIER_VERSION 21): two refusal texts that step S9 gives under a PLC backend had no rule, so the journal's
+# refusal_other count went up by two. "Head PLC command not sent for the vacuum valves" now reads as head_link (the head board command
+# did not reach the board), and "Head PLC: purge needs a blow-off valve" as blow_policy (the blow valve is not offered). The 21 takes the
+# number that docs/HEAD-BACKEND.md section 10 reserved for step S12; S12's own bump is therefore 22. A row stored under 20 is re-classified.
+# Head-backend step S12 (CLASSIFIER_VERSION 22): four refusal causes and their rules, nozzle_not_on_plc, nozzle_r8_parked, gantry_token and
+# gantry_board_zmc_owns_axes (the gantry board's init refusal of step S10b). Three texts that earlier steps gave had no rule and are
+# classified here: S11's "Nothing was armed. The head PLC was not armed" reads as arm_not_taken, S10b's init refusal as the new cause, and
+# the STOP that arrived during a nozzle raise (commit 04ad433) as stop_pending. They take the number that section 10 reserved for S12,
+# after S9b's 21; a row stored under 21 is re-classified at the next start.
+# Head-backend step S13 (CLASSIFIER_VERSION 23): two refusal texts that step S13 gives under a PLC backend had no rule, and the scan of this
+# store's own test found them (refusal_other). "Upper lamp has no driver" is the new cause lamp_no_driver (a refusal, a notice: nothing was
+# sent to a board that is out), and "Head PLC: no blow-off valve is fitted" joins blow_policy with the purge refusal of S9b. The entry of step S13
+# had said the classifier stayed at 22 for the six titles that become Persian; that was true of the titles and not of these two rules, and the
+# addendum to the S13 entry corrects it. A row stored under 22 is re-classified at the next start.
+# Head-backend step S11d (CLASSIFIER_VERSION 24): one refusal cause, nozzle_not_declared, for the stop that the homing route and /api/head/z-home give under a
+# PLC backend when the Reset left a nozzle with no declared top (its text names each nozzle and what clears it), placed before nozzle_down, whose rule takes
+# every text that begins "Reset stopped before the gantry moved". The head PLC reset's own refusal text ("Head PLC reset NOT done: ...") joins head_link. That
+# cause's Persian title says the command did not reach the head board, which is approximate for a refusal such as an unconfirmed command; no second cause was added.
+# Combined review fixes, group server (CLASSIFIER_VERSION 25, docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: server"): one new refusal cause, head_plc_refused,
+# at warning, for the refusals a PLC backend gives that the vendor equivalents have as warnings and that read refusal_other until now (report item r1-56): the
+# head-not-ready text, the Z-down gate's text, "Head PLC refused the Z move" (and the R move), "Head PLC scale not set", the motion-window texts and the
+# unknown-height text. Its Persian title is NEW and is pending the owner's native review; it is built from the words of the head_backend_refused title. The single-valve
+# text of the vacuum route joins head_link, and the Reset route's two "head PLC was not armed / already reports ARMED" refusals read as arm_not_taken and no longer as
+# board_reports_unbound (report item g1-41). A row stored under 24 is re-classified at the next start.
+# One event kind, head.reset_declared, is registered with its writer (no bump of its own: seed_catalogue registers a kind at every start). A row stored under 23
+# is re-classified at the next start.
+# Head-backend step S11e (CLASSIFIER_VERSION stays 24): one event kind, head.z_suspect, is registered with its writer (a kind is registered at every start, so it is no
+# bump) and no cause is added. The work gate's refusal of a suspect nozzle keeps the code nozzle_unconfirmed, which is a code of the page and not a cause here, and its
+# text reads as refusal_other, as the gate's other texts do. The Persian title of the kind is pending the owner's native review.
+CLASSIFIER_VERSION = 25              # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -308,6 +349,9 @@ EVENT_KINDS = [
     # while the ZMC is not connected, and keeps no answer when it is).
     ("stop.software", "stop", "stop", "درخواست توقف نرم‌افزاری (STOP)"),
     ("safe_state", "stop", "stop", "حالت امن: سرور خاموش کردن درایوهای گانتری را خواست (فرستاده شدن یا انجام شدنش تأیید نمی‌شود)"),
+    # The legs of a software stop, one row after its safe_state (docs/HEAD-BACKEND.md section 8.4, step S4). Severity info, not stop: the
+    # v_stop view counts every stop-severity row as a stop, and this row describes the stop safe_state already records.
+    ("stop.legs", "stop", "info", "نتیجهٔ توقف برای هر کنترلر: پذیرفته یعنی کنترلر فرمان را پاسخ داد، نه اینکه حرکتی را متوقف کرده باشد"),
     # refused commands
     ("refusal", "refusal", "notice", "فرمان رد شد"),
     ("request.forbidden", "refusal", "warning", "درخواستی از صفحهٔ دیگر رد شد"),
@@ -317,10 +361,25 @@ EVENT_KINDS = [
     ("datum.set", "homing", "info", "مرجع گانتری ثبت شد"),
     ("homing.done", "homing", "info", "Home گانتری کامل شد"),
     ("head.reset", "homing", "info", "ریست هد"),
+    # Head-backend step S11d (docs/HEAD-BACKEND.md section 8.4): the nozzles a PLC Reset declared at the top (SET_COUNT 0, the operator's tick), raised by count, or
+    # looked at (the parked pair). The title is pending the owner's native review. A row says what the operator declared and what the PLC reported, not that a lift is up.
+    ("head.reset_declared", "homing", "notice", "نازل‌های اعلام‌شده یا بالا برده‌شده در ریست هد"),
+    # Head-backend step S11e (docs/HEAD-BACKEND.md sections 4.5 and 8.4): a nozzle marked suspect after an event that suggests the motor power may have gone (data.event is
+    # mark, and data.cause names the cause; an estop_proxy cause is a GUESS about an event the server saw, not a reading of the E-stop), or the mark cleared by a Reset
+    # declaration (data.event is clear). The title is pending the owner's native review. A row says what the host did, not that any lift is where its count says.
+    ("head.z_suspect", "homing", "notice", "نازل‌های مشکوک پس از رویداد توقف"),
     ("head.z_zero_asserted", "homing", "notice", "اپراتور اعلام کرد همهٔ نازل‌ها بالا هستند"),
     # Production-cycle plan step 13: a measurement of how the head board answers a Z move (GET /api/head/z-timing). It
     # changes no model value: the timing model stays as it was.
     ("head.z_timing", "homing", "info", "اندازه‌گیری زمان Z روی برد هد (مدل زمان تغییری نکرد)"),
+    # Head-backend step S8b: registered with no writer yet (docs/HEAD-BACKEND.md section 8.4). Persian titles from step S13 (they were English
+    # in S8b), pending the owner's native review. A title says what the server saw, never what an axis did.
+    ("head.plc_link", "homing", "warning", "وضعیت ارتباط با PLC هد عوض شد"),
+    ("head.plc_fault", "homing", "warning", "PLC هد در حالت ARM خطا یا تریپ نگهبان گزارش داد"),
+    # Head-backend step S9b (docs/HEAD-BACKEND.md section 8.4): a ticket that ended. The rule is DONE, REFUSED, EXPIRED and LOST only.
+    # S9b writes the LOST rows of the restart classification. This kind adds no cause; the refusal rules S9b does add are at CLASSIFIER_VERSION 21.
+    # Its title was English until step S13 and is Persian from it, pending the owner's native review.
+    ("head.plc_ticket", "homing", "notice", "یک فرمان PLC هد به پایان رسید"),
     # the ZMC and its link
     ("zmc.connected", "zmc", "info", "به کنترلر ZMC وصل شد"),
     ("zmc.connect_failed", "zmc", "warning", "اتصال به کنترلر ZMC برقرار نشد"),
@@ -397,6 +456,11 @@ EVENT_KINDS = [
     # Production-cycle plan step 9: machine-state.json could not be written (the previous file is kept and
     # the next sync tries again). Recorded at most once a minute; the state itself is not lost from memory.
     ("state.write_failed", "system", "warning", "فایل وضعیت ماشین نوشته نشد؛ فایل قبلی نگه داشته شد و همگام‌سازی بعدی دوباره تلاش می‌کند"),
+    # Head-backend step S1 (docs/HEAD-BACKEND.md section 7.2): once a minute the server's tick writes the largest gap, p50, p99 and p99.9 of the
+    # time between the main thread's lease points (the tick, Test-StopRequested, Wait-AxesIdle). A measurement of a thread, not a safety
+    # function, and it changes no behaviour. Stored (not in NOT_STORED): the rows are the evidence the head PLC's lease numbers are set from.
+    # No CLASSIFIER_VERSION bump: no rule and no cause, seed_catalogue registers the kind at every start, and no stored row can predate it.
+    ("server.main_gap", "system", "info", "فاصلهٔ زمانی رشتهٔ اصلی سرور در دقیقهٔ گذشته (فقط اندازه‌گیری؛ رفتاری عوض نمی‌شود)"),
     ("journal.gap", "system", "warning", "شکاف ثبت: شمارهٔ رویدادها پیوسته نیست"),
     ("journal.bad_line", "system", "warning", "خط خوانده‌نشده در فایل صف"),
     ("clock.jump", "system", "warning", "ساعت ویندوز جابه‌جا شد"),
@@ -435,6 +499,16 @@ CAUSES = [
     ("console_lost", "safe_state", "stop", "صفحهٔ کنترل اپراتور مدتی به سرور سر نزد"),
     ("sentinel_stop", "safe_state", "stop", "STOP از درِ دوم توقف"),
     ("server_error", "safe_state", "stop", "خطای داخلی سرور در میانهٔ کار"),
+    # Head-backend step S3b (CLASSIFIER_VERSION 19): the machine was seen under a backend that forbids it, or the T13 window ended, and the
+    # server latched refused. Both enter the safe state (docs/HEAD-BACKEND.md sections 1.4 and 1.5). Named in data.cause by headplc.ps1.
+    ("head_backend_evidence", "safe_state", "stop", "ماشین دیده شد، در حالتی که نباید دیده شود؛ پشتیبان هد رد شد"),
+    ("head_backend_t13_expired", "safe_state", "stop", "پنجرهٔ آزمون T13 تمام شد؛ پشتیبان هد رد شد"),
+    # Head-backend step S8b (CLASSIFIER_VERSION 20): the three head-PLC causes, named in data.cause by Enter-HeadPlcSafeState (webui-server.ps1).
+    # English titles until step S13, Persian from it (pending the owner's native review). They are safe_state at stop: the head PLC's link, watchdog
+    # or fault ends a run while the machine is armed. No title claims what an axis did: each says what the server saw.
+    ("head_plc_link_lost", "safe_state", "stop", "ارتباط با PLC هد در حالت ARM از دست رفت"),
+    ("head_plc_watchdog", "safe_state", "stop", "نگهبان PLC هد تریپ کرد یا PLC قفل توقف گرفت، در حالت ARM"),
+    ("head_plc_fault", "safe_state", "stop", "PLC هد در حالت ARM خطا یا تغییر BOOT_COUNT گزارش داد"),
     ("other", "safe_state", "stop", "حالت امن با علت دسته‌بندی‌نشده"),
     # refused commands, in the groups of the server map
     ("arm_gate", "refusal", "notice", "دستگاه ARM نیست"),
@@ -447,10 +521,14 @@ CAUSES = [
     ("stop_halted", "refusal", "notice", "STOP ماشین را متوقف کرده؛ تا ARM دوباره، فرمان روشن‌کردن یا حرکت فرستاده نمی‌شود"),
     ("head_link", "refusal", "warning", "فرمان به برد هد نرسید"),
     ("lamp_link", "refusal", "warning", "فرمان چراغ دوربین نرسید"),
+    ("lamp_no_driver", "refusal", "notice", "چراغ بالا راه‌انداز ندارد (PLC هد)"),
     ("gantry_not_delivered", "refusal", "warning", "فرمان به برد گانتری نرسید"),
     ("gantry_state", "refusal", "notice", "وضعیت گانتری اجازه نمی‌دهد"),
     ("soft_limit", "refusal", "notice", "بیرون از محدودهٔ مجاز حرکت"),
     ("nozzle_down", "refusal", "notice", "نازلی پایین است"),
+    # Head-backend step S11d (CLASSIFIER_VERSION 24): the Reset (or the head reset) under a PLC backend stopped before the gantry moved because a nozzle's top
+    # is not declared. Its Persian title is pending the owner's native review.
+    ("nozzle_not_declared", "refusal", "notice", "نازلی هنوز بالا اعلام نشده است"),
     # Production-cycle plan step 13: the measurement of a Z move's timing was refused, or stopped part-way (its own texts
     # begin "Z timing refused" or "Z timing stopped").
     ("z_timing", "refusal", "notice", "اندازه‌گیری زمان Z رد شد یا نیمه‌کاره ماند"),
@@ -480,6 +558,19 @@ CAUSES = [
     # Production-cycle plan step 19 (CLASSIFIER_VERSION 17): the busy allowlist and the run routes. Nothing was started, moved or sent.
     ("run_busy", "refusal", "notice", "درخواست رد شد: یک اجرا ماشین را در دست دارد (اول مکث یا STOP)"),
     ("run_refused", "refusal", "notice", "اجرا شروع یا ادامه نیافت، یا مکث و پایان آن پذیرفته نشد (برنامه، آمادگی دستگاه یا وضعیت اجرا)"),
+    # Head-backend step S3b (CLASSIFIER_VERSION 19): a head backend other than vendor-udp refused a head command, or the arm. Its text is
+    # "head_backend_refused: ..." (headplc.ps1's Get-HeadArmRefusal). Nothing was sent to the head.
+    ("head_backend_refused", "refusal", "warning", "پشتیبان هد فرمان را رد کرد: چیزی به هد فرستاده نشد"),
+    # Head-backend step S12 (CLASSIFIER_VERSION 22): three refusals that a PLC backend gives and that had no cause. Their Persian texts
+    # are pending the owner's native review (docs/SAFETY-RESIDUALS.md, step S12).
+    ("nozzle_not_on_plc", "refusal", "warning", "نازل روی PLC هد نیست (PLC هد نازل ۱ تا ۸ را دارد): چیزی فرستاده نشد"),
+    # Combined review fixes, group page (report item r1-58): decision 17 (option A, parked) is decided, so the title no longer says it is awaited; it follows the words of the page's
+    # REFUSAL_CODE_FA.nozzle_r8_parked. The Persian title is pending the owner's native review. A cause title is upserted at every start, so CLASSIFIER_VERSION is not bumped for it.
+    ("nozzle_r8_parked", "refusal", "warning", "نازل ۵ یا ۷ تا روشن شدن آزمون T15-14 (قاعدهٔ R8) روی PLC هد پارک است و حرکت نمی‌کند: چیزی فرستاده نشد"),
+    ("gantry_token", "refusal", "warning", "توکن گانتری داده نشد: حرکت گانتری تا وقتی همهٔ Z بالا و بی‌حرکت نیستند انجام نمی‌شود: چیزی فرستاده نشد"),
+    ("gantry_board_zmc_owns_axes", "refusal", "warning", "مقداردهی برد گانتری رد شد: ZMC وصل است و X و Y را در دست دارد؛ چیزی فرستاده نشد"),
+    # Combined review fixes, group server (CLASSIFIER_VERSION 25): a refusal by the head PLC backend. The Persian title is pending the owner's native review.
+    ("head_plc_refused", "refusal", "warning", "PLC هد فرمان هد را رد کرد: چیزی فرستاده نشد"),
     ("refusal_other", "refusal", "notice", "علت دسته‌بندی‌نشده"),
 ]
 CAUSE_INFO = {c: (k, s, t) for c, k, s, t in CAUSES}
@@ -503,11 +594,29 @@ REFUSAL_RULES = [
     ("busy", r"^Busy:"),
     ("feeders_halted", r"^Feeder stroke refused: the feeders are halted"),
     ("arm_gate", r"^Machine is DISARMED"),
-    ("arm_not_taken", r"^(Arm did not take|Armed, but the gantry is not live|Reset armed the machine but the gantry is not live)"),
+    # Head-backend step S3b (CLASSIFIER_VERSION 19): the head backend's refusal text. It stands before arm_not_taken, whose "Arm did not
+    # take." may begin the same message.
+    ("head_backend_refused", r"head_backend_refused: "),
+    # Head-backend step S12 (CLASSIFIER_VERSION 22): the nozzle the head PLC does not have or parks (decision 17, option A), and the
+    # gantry token that was not granted. Unanchored, so a message that wraps the text still classifies.
+    ("nozzle_not_on_plc", r"nozzle \d+ is not on the head PLC"),
+    ("nozzle_r8_parked", r"Nozzle \d+ is parked \(decision 17"),
+    ("gantry_token", r"The gantry token was not granted \("),
+    ("gantry_board_zmc_owns_axes", r"^Gantry board init refused: the ZMC is connected"),
+    # Combined review fixes, group server (CLASSIFIER_VERSION 25, report item r1-56): the head PLC backend's own refusals. The head-not-ready text, the Z-down gate's text
+    # ("Z down refused (nozzle N): ..."), the refused Z or R move, the unset scale, the motion-window texts of a Z move ("nozzle N: SPEED outside ...") and the unknown-height
+    # text. They stand before arm_not_taken and the rules that read a word anywhere in a text.
+    ("head_plc_refused", r"^The head PLC is not ready for head motion|^Z down refused[: (]|^Head PLC refused the [ZR] move|^Head PLC scale not set"
+                         r"|^plc\.motion has no z_speed or z_accel|nozzle \d+: (SPEED outside|ACCEL outside|\|DELTA\| over|t \S+ ms outside)"
+                         r"|^Nozzle \d+ height is unknown: only up moves are allowed"),
+    # Combined review fixes, group server (report item g1-41): the Reset route's refusal when the arm check refused ("the head PLC was not armed", or r1-29's "already reports ARMED")
+    # is an arm that did not take, and stands here, before board_reports_unbound's "^Reset stopped before anything moved".
+    ("arm_not_taken", r"^(Arm did not take|Armed, but the gantry is not live|Reset armed the machine but the gantry is not live|Nothing was armed\. The head PLC was not armed"
+                      r"|Reset stopped before anything moved: the head PLC (was not armed|already reports ARMED))"),
     ("zmc_down", r"^ZMC not connected|^ZMC not answering|^The \S+ (profile was not written|MOVE was not sent): ZMC not answering"),
     # Production-cycle plan step 12 (CLASSIFIER_VERSION 10): the actuators' STOP gates, and a MOVE or a profile write the
     # ZMC refused, or that was not sent because it was. Each text starts with its own words, so no earlier rule takes it.
-    ("stop_pending", r"^A STOP is being carried out"),
+    ("stop_pending", r"^A STOP is being carried out|^A STOP arrived during the raise"),
     ("stop_halted", r"^A STOP halted the machine"),
     ("zmc_refused", r"^ZMC refused MOVE|^The \S+ (profile was not written|MOVE was not sent)"),
     # Production-cycle plan step 13 (CLASSIFIER_VERSION 11): the measurement of a Z move's timing, refused or stopped part-way.
@@ -523,16 +632,26 @@ REFUSAL_RULES = [
     # failure, as "Head board command not delivered" is (CLASSIFIER_VERSION 7). Review 3 (CLASSIFIER_VERSION 8):
     # the phrase is matched wherever it stands, so the same cause is the same cause whatever else the message
     # says, and whether or not the head board said anything in the reset's wait.
-    ("head_link", r"^Head board command not delivered|^Head reset NOT done\.|The reset command 101w did not leave this PC"),
+    # Head-backend step S9b (CLASSIFIER_VERSION 21): the vacuum valves' refusal under a PLC backend says the head PLC command was not sent.
+    ("head_link", r"^Head board command not delivered|^Head reset NOT done\.|The reset command 101w did not leave this PC"
+                  r"|^Head PLC command not sent for the vacuum valve"
+                  # Head-backend step S11d (CLASSIFIER_VERSION 24): the head PLC reset's own refusal, unanchored so the homing route's lead does not hide it.
+                  r"|Head PLC reset NOT done:"),
     ("lamp_link", r"^Camera lamp command not delivered"),
+    # Head-backend step S13 (CLASSIFIER_VERSION 23): the upper lamp under a PLC backend has no driver. Nothing was sent to the head.
+    ("lamp_no_driver", r"^Upper lamp has no driver"),
     ("gantry_not_delivered", r"^Gantry board command not delivered"),
     ("removed_endpoint", r"^Plain datum removed"),
-    ("blow_policy", r"^Blow valve on/off is not offered"),
+    # Head-backend step S9b (CLASSIFIER_VERSION 21): the purge under a PLC backend needs the blow-off valve, which the head PLC does not carry.
+    # Head-backend step S13 (CLASSIFIER_VERSION 23): the two blow routes under a PLC backend say no blow-off valve is fitted.
+    ("blow_policy", r"^Blow valve on/off is not offered|^Head PLC: purge needs a blow-off valve|^Head PLC: no blow-off valve is fitted"),
     ("homing_unavailable", r"^(Homing is not available|Reset cannot home this machine yet)"),
     # Production-cycle plan step 8: UDP 6666 not bound, so the head reset could not hear the boards.
     # Before nozzle_down, whose "Reset stopped before" texts are about a nozzle left down. "Reset armed
     # the machine, then stopped" is Reset that armed the machine before it found the port lost (the
     # review of step 8); arm_not_taken's "Reset armed the machine but" is a different text.
+    # Head-backend step S11d (CLASSIFIER_VERSION 24): unanchored, and before nozzle_down, whose "Reset stopped before the gantry moved" would take it.
+    ("nozzle_not_declared", r"nozzles? \d+(, \d+)* not declared at the top"),
     ("board_reports_unbound", r"cannot hear the boards' reports|^Reset stopped before anything moved"
                               r"|^Reset armed the machine, then stopped before anything moved"),
     ("nozzle_down", r"Nozzle down:|^Reset stopped before the gantry moved"),
@@ -584,6 +703,14 @@ SAFE_STATE_RULES = [
     ("server_error", r"^Server error"),
     ("homing_failed", r"^Stopped by the operator during homing|home sensor|home search|home input|^Both sensors found"
                       r"|^Homed, but|Y not homed|did not finish within"),
+    # Head-backend step S3b (CLASSIFIER_VERSION 19): the reason texts headplc.ps1 gives the two latches, for a row written without data.cause.
+    ("head_backend_evidence", r"^machine evidence under plc-(sim|bench):"),
+    ("head_backend_t13_expired", r"^the T13 window has ended"),
+    # Head-backend step S8b (CLASSIFIER_VERSION 20): the texts Get-HeadPlcSafeStateText gives, for a row written without data.cause. The
+    # generic text is the one a cause the link does not name would get; the link names only the three causes (Get-HeadPlcStepCause).
+    ("head_plc_link_lost", r"^Stopped: the head PLC link was lost while the machine was armed"),
+    ("head_plc_watchdog", r"^Stopped: the head PLC watchdog tripped while the machine was armed"),
+    ("head_plc_fault", r"^Stopped: the head PLC reported a (fault|problem) while the machine was armed"),
 ]
 SAFE_STATE_FALLBACK = "other"
 # The safe-state causes a server may name itself in data.cause (production-cycle plan step 5:

@@ -1,0 +1,5022 @@
+; ==============================================================================================================
+; BEST-ESTIMATE BUILD. NOT FOR THE HEAD. BENCH ONLY, with nothing connected but test loads (LEDs, a scope).
+; Written 2026-11-02 on the owner's instruction to fill every unknown with the closest estimate. NOTHING here is MEASURED.
+; Values that axis_pins.json leaves null were taken from axis_pins.guess.json (sha256 921eea58f1acad08b14cfa37641af90d62100adde93642a5509b1d65136da65d).
+; axis_pins.json sha256 df536276d2382e581fc679136d861bc51215abc257472d5d87d198bb2f118c83. Every line below is a guess, a document value or an inference, never a measurement.
+; Each value is replaced by the bench test named for it in axis_pins.guess.json (settled_by). Gates G0-G8 stay NOT PASSED.
+; Outputs at STOP, power-up, CPU or watchdog fault and Ethernet loss are UNKNOWN for the clone. Not a safety function:
+;   the E-stop is single-channel and needs a person; no controller or drive enforces a travel limit on any axis.
+; Filled from the guess file (field = value, label):
+;   family = "DRVI"  (GUESS)
+;   start_timeout_ms = 200  (GUESS)
+;   ramp_reg_unit = "ms"  (DOC)
+;   ramp_time_ms_min = 50  (GUESS)
+;   ramp_time_ms_max = 5000  (GUESS)
+;   speed_hz_min = 10  (DOC)
+;   speed_hz_max = 200000  (DOC)
+;   count_abs_max = 999999  (DOC)
+;   ramp_enable_flag = "M8338"  (GUESS)
+;   abort_stop_flag = true  (GUESS)
+;   axes[*].dir_positive_on = true  (INFERRED, 16 axes)
+;   axes[*].d_block = "D8340" "D8350" "D8360" "D8370" "D8410" "D8420" "D8430" "D8450" "D8470" "D8480" "D8490" "D8500" "D8260" "D8270" "D8280" "D8290"  (DOC, 16 axes)
+;   axes[*].ramp_reg = "D8348" "D8358" "D8368" "D8378" "D8418" "D8428" "D8438" "D8458" "D8478" "D8488" "D8498" "D8508" "D8268" "D8278" "D8288" "D8298"  (DOC, 16 axes)
+;   CAP_R_MAX_ACCEL = 4000000  (in the line tagged CAP_R_MAX_ACCEL; NOT MEASURED; ARM is possible with this build)
+;   CAP_R_MAX_SPEED = 200000  (in the line tagged CAP_R_MAX_SPEED; NOT MEASURED; ARM is possible with this build)
+;   CAP_Z_MAX_ACCEL = 4000000  (in the line tagged CAP_Z_MAX_ACCEL; NOT MEASURED; ARM is possible with this build)
+;   CAP_Z_MAX_SPEED = 200000  (in the line tagged CAP_Z_MAX_SPEED; NOT MEASURED; ARM is possible with this build)
+; ==============================================================================================================
+; In THIS file module B IS present: a best-estimate build, generated and inserted at the B_INSERT_BEGIN marker. Any module A
+;   comment that says module B is not here predates it; for this file the banner above is what holds.
+;   This build is GENERATED: the IL by gen_axis_blocks.py --guess, its drawing from the IL by check_il_parity.py --draw.
+;   Any module A comment that calls it hand-maintained predates it too. Never edit either file; change axis_pins.json or
+;   axis_pins.guess.json and regenerate both (LADDER-README sections 7 and 9).
+;   Bench rule R8 keeps D8410 to D8419, M8438 and D8438 untouched (HARDWARE-FINDINGS 25.4 gives D8410 to D8416, M8438
+;   and D8438 to COM2 and lists D8419 with its scope unstated). A move of these axes writes inside that span:
+;     axis 4 (channel Y4): D8412 to D8414, D8418 and D8419.
+;     axis 6 (channel Y6): D8438 (its other writes, D8432 to D8434 and D8439, lie outside the span).
+;   No move on those axes goes through this build until hamed resolves the COM2 collision (T15-14) and changes R8
+;   (BENCH-FA R8 and card T18); plc_bench.py refuses them. The build itself holds their rungs and does not refuse a move.
+; head_v0.il.txt  Head PLC ladder v0, module A (supervisor).   DRAFT / PROPOSAL
+; STATUS (read first):
+;   - NOT compiled in GX Works2 and NOT run on any PLC. No PLC and no GX Works2 exist in the authoring environment.
+;     Offline evidence is limited to head-plc/ladder/check_il_parity.py, a Python model of this exact text.
+;   - DECIDED 2026-11-01, NOT FITTED, NOT POWERED. Nothing in this file moves or powers anything.
+;   - CLONE-DEPENDENT parts are marked CLONE-DEPENDENT. Module B (motion) is BLOCKED on the seller's manual and is not here.
+;   - Outputs at STOP, power-up, CPU or watchdog fault and Ethernet loss are UNKNOWN for the clone. The valve policy in this
+;     ladder (CFG_VALVE_POLICY, default HOLD) can NOT override a hardware default: when the ladder is not running, the pins
+;     do whatever the clone does (gate G3, bench T3).
+;   - Hand-maintained text, not generated: edit it by hand and re-run the checker. A clean check is not a compile; the checker's model
+;     was written by the same author as this file. The program ends with END (required by GX Works2; nothing may follow it).
+;   - This is not a safety function. It runs on an uncertified device with opaque firmware. The E-stop still needs a person.
+; Contract: head-plc/INTERFACE.md and regmap.json (layout id 0x0195). Devices: DEVICES.md. How to enter it: LADDER-README.md.
+; Format: ';' starts an annotation (not typed into GX Works2). One instruction per line. A rung is the lines between two
+;   rung comments '; Rnnnn [stage] title'. ';@TAG' marks a line the offline checker or the bench operator edits.
+; Instruction statuses (FX3U names; no clone manual exists): see LADDER-README.md section 4.
+;   LD LDI AND ANI OR ORI ANB ORB OUT SET RST  MOV DMOV BMOV ZRST  ADD SUB DADD DSUB MUL INC DEC  WAND WOR WXOR
+;   compare contacts LD= LD<> LD> LD< LD<= LD>= (AND/OR forms, and LDD.. ANDD.. ORD.. for 32 bit)   timer coil OUT T200
+;   special relays M8000 (always on in RUN) and M8002 (first scan) only.
+; Scan order (INTERFACE 4.4): S0 init, S1 sample, S2 stop sources, S3 mailbox, S3b stop actions, S4 execute (module B
+;   goes at the marked insertion point), S4b completions, S5 publish.
+
+; ----------------------------------------------------------------------------------------------
+; STAGE 0: FIRST_SCAN_INIT (every rung starts with M8002). BOOT: STOP latched, not armed, defaults written.
+
+; R0001 [S0] clear private flags M0-M499 (all latched/stale state is discarded)
+LD M8002
+ZRST M0 M499
+
+; R0002 [S0] clear private D400-D1199 (samples, masters, per-axis scratch, module B private)
+LD M8002
+ZRST D400 D1199
+
+; R0003 [S0] reserved contract words read 0
+LD M8002
+ZRST D124 D127
+ZRST D136 D139
+ZRST D142 D143
+MOV K0 D159
+ZRST D168 D199
+ZRST D201 D209
+ZRST D370 D399
+
+; R0004 [S0] host-owned words to contract defaults (retained memory can never replay a command)
+LD M8002
+MOV K0 D140 ;@INIT
+MOV K0 D141 ;@INIT
+MOV K0 D144 ;@INIT ;@POLICY_DEFAULT
+MOV K500 D145 ;@INIT
+DMOV K-4200 D146 ;@INIT
+DMOV K0 D148 ;@INIT
+ZRST D150 D158 ;@INIT
+ZRST D160 D167 ;@INIT
+ZRST D210 D305 ;@INIT
+
+; R0005 [S0] BOOT_COUNT_LATCHED D200 is the only word read before init: +1, copy to BOOT_COUNT master
+LD M8002
+INC D200 ;@INIT
+MOV D200 D615
+
+; R0006 [S0] state defaults: STOP_LATCHED, cause BOOT, epoch 1, ERROR_AXIS 0xFFFF, watchdog 500, policy default
+LD M8002
+SET M1
+MOV K1 D605
+MOV K-1 D610
+MOV K1 D613
+MOV K500 D617
+MOV K0 D618 ;@POLICY_DEFAULT
+
+; R0007 [S0] valves at first scan, policy DROP: all 8 outputs off
+LD M8002
+AND= D618 K1
+MOV K0 K2Y40
+
+; R0008 [S0] valves at first scan, policy HOLD: Y not written, VALVE_CMD := read-back of Y40-Y47
+LD M8002
+AND= D618 K0
+MOV K2Y40 D621
+
+; ----------------------------------------------------------------------------------------------
+; STAGE 1: SAMPLE. Host words are copied once; stages 2-4 use only the copies.
+
+; R0009 [S1] CAP constants (ceilings). 0 = not measured: ARM is refused while any is 0
+LD M8000
+DMOV K200000 D980 ;@CAP_Z_MAX_SPEED ; GUESS from axis_pins.guess.json, NOT MEASURED
+DMOV K4000000 D982 ;@CAP_Z_MAX_ACCEL ; GUESS from axis_pins.guess.json, NOT MEASURED
+DMOV K200000 D984 ;@CAP_R_MAX_SPEED ; GUESS from axis_pins.guess.json, NOT MEASURED
+DMOV K4000000 D986 ;@CAP_R_MAX_ACCEL ; GUESS from axis_pins.guess.json, NOT MEASURED
+
+; R0010 [S1] sample D140-D167 (session, config, mailbox) and D210-D305 (AX_CMD)
+LD M8000
+BMOV D140 D420 K28
+BMOV D210 D500 K96
+
+; R0011 [S1] clear one-scan pulses to module B; mailbox axis mask to bits M200-M215
+LD M8000
+MOV K0 K4M432
+MOV K0 K4M448
+MOV D441 K4M200
+
+; ----------------------------------------------------------------------------------------------
+; STAGE 2: STOP_SOURCES (judged BEFORE the mailbox). STOP_REQ, host watchdog, faults.
+
+; R0012 [S2] ladder self-check on the state left by the PREVIOUS scan (invariants of INTERFACE section 3: ARMED vs latches, latch vs cause, FAULT vs code); judged before this scan changes any of them
+LD M1
+OR M3
+OR M4
+AND M2
+LD M3
+ANI M1
+ORB
+LD M4
+ANI M1
+ORB
+LD M1
+AND= D605 K0
+ORB
+LDI M1
+AND<> D605 K0
+ORB
+LD M4
+AND= D606 K0
+ORB
+LDI M4
+AND<> D606 K0
+ORB
+OUT M9
+
+; R0013 [S2] host heartbeat changed since last scan (any change counts as alive)
+LD<> D420 D730
+OUT M10
+
+; R0014 [S2] remember heartbeat sample
+LD M8000
+MOV D420 D730
+
+; R0015 [S2] age timer T200 (10 ms unit) runs while the heartbeat is unchanged, resets on a change
+LDI M10
+OUT T200 K6554
+
+; R0016 [S2] age in ms (32 bit) = T200 x 10; window as 32 bit
+LD M8000
+MUL T200 K10 D741
+MOV D617 D743
+MOV K0 D744
+
+; R0017 [S2] HOST_HB_AGE_MS saturates at 65535
+LDD> D741 K65535
+MOV K-1 D616
+
+; R0018 [S2] HOST_HB_AGE_MS below saturation
+LDD<= D741 K65535
+MOV D741 D616
+
+; R0019 [S2] age over window (strict) = host silent
+LDD> D741 D743
+OUT M17
+
+; R0020 [S2] STOP_REQ present in the sample
+LD<> D421 K0
+OUT M11
+
+; R0021 [S2] consume STOP_REQ by SUBTRACTING the sampled value from the live word; count it
+LD M11
+SUB D141 D421 D141 ;@STOPREQ_CONSUME
+INC D614
+
+; R0022 [S2] watchdog trip: age over window and not yet tripped (every state, from first scan)
+LD M17
+ANI M3
+OUT M12
+
+; R0023 [S2] latch WDOG_TRIPPED
+LD M12
+SET M3
+
+; R0024 [S2] any pulse-engine fault reported by module B (previous scan)
+LD M480
+OR M481
+OR M482
+OR M483
+OR M484
+OR M485
+OR M486
+OR M487
+OR M488
+OR M489
+OR M490
+OR M491
+OR M492
+OR M493
+OR M494
+OR M495
+OUT M19
+
+; R0025 [S2] fault event = pulse fault or internal
+LD M19
+OR M9
+OUT M13
+
+; R0026 [S2] axis 0 pulse fault: ERR = PULSE_ENGINE, FAULT bit
+LD M480
+MOV K1 D650
+SET M308
+
+; R0027 [S2] axis 1 pulse fault: ERR = PULSE_ENGINE, FAULT bit
+LD M481
+MOV K1 D651
+SET M316
+
+; R0028 [S2] axis 2 pulse fault: ERR = PULSE_ENGINE, FAULT bit
+LD M482
+MOV K1 D652
+SET M324
+
+; R0029 [S2] axis 3 pulse fault: ERR = PULSE_ENGINE, FAULT bit
+LD M483
+MOV K1 D653
+SET M332
+
+; R0030 [S2] axis 4 pulse fault: ERR = PULSE_ENGINE, FAULT bit
+LD M484
+MOV K1 D654
+SET M340
+
+; R0031 [S2] axis 5 pulse fault: ERR = PULSE_ENGINE, FAULT bit
+LD M485
+MOV K1 D655
+SET M348
+
+; R0032 [S2] axis 6 pulse fault: ERR = PULSE_ENGINE, FAULT bit
+LD M486
+MOV K1 D656
+SET M356
+
+; R0033 [S2] axis 7 pulse fault: ERR = PULSE_ENGINE, FAULT bit
+LD M487
+MOV K1 D657
+SET M364
+
+; R0034 [S2] axis 8 pulse fault: ERR = PULSE_ENGINE, FAULT bit
+LD M488
+MOV K1 D658
+SET M372
+
+; R0035 [S2] axis 9 pulse fault: ERR = PULSE_ENGINE, FAULT bit
+LD M489
+MOV K1 D659
+SET M380
+
+; R0036 [S2] axis 10 pulse fault: ERR = PULSE_ENGINE, FAULT bit
+LD M490
+MOV K1 D660
+SET M388
+
+; R0037 [S2] axis 11 pulse fault: ERR = PULSE_ENGINE, FAULT bit
+LD M491
+MOV K1 D661
+SET M396
+
+; R0038 [S2] axis 12 pulse fault: ERR = PULSE_ENGINE, FAULT bit
+LD M492
+MOV K1 D662
+SET M404
+
+; R0039 [S2] axis 13 pulse fault: ERR = PULSE_ENGINE, FAULT bit
+LD M493
+MOV K1 D663
+SET M412
+
+; R0040 [S2] axis 14 pulse fault: ERR = PULSE_ENGINE, FAULT bit
+LD M494
+MOV K1 D664
+SET M420
+
+; R0041 [S2] axis 15 pulse fault: ERR = PULSE_ENGINE, FAULT bit
+LD M495
+MOV K1 D665
+SET M428
+
+; R0042 [S2] FAULT_CODE (first kept): PULSE_ENGINE
+LD M19
+AND= D606 K0
+MOV K1 D606
+
+; R0043 [S2] FAULT_CODE (first kept): INTERNAL
+LD M9
+AND= D606 K0
+MOV K3 D606
+
+; R0044 [S2] FAULT bit
+LD M13
+SET M4
+
+; R0045 [S2] module B fault flags consumed
+LD M8000
+MOV K0 K4M480
+
+; R0046 [S2] stop event STOP_REQ: epoch +1, cause STOP_REQ if none
+LD M11
+INC D613
+
+; R0047 [S2] cause STOP_REQ (first kept)
+LD M11
+AND= D605 K0
+MOV K2 D605
+
+; R0048 [S2] stop event WATCHDOG: epoch +1
+LD M12
+INC D613
+
+; R0049 [S2] cause WATCHDOG (first kept)
+LD M12
+AND= D605 K0
+MOV K4 D605
+
+; R0050 [S2] stop event FAULT: epoch +1
+LD M13
+INC D613
+
+; R0051 [S2] cause FAULT (first kept)
+LD M13
+AND= D605 K0
+MOV K5 D605
+
+; R0052 [S2] any stage-2 stop event: latch STOP, clear ARMED
+LD M11
+OR M12
+OR M13
+SET M1
+RST M2
+
+; ----------------------------------------------------------------------------------------------
+; STAGE 3: MAILBOX. SEQ rules, check word, rejection priority (INTERFACE 4.7), then effects.
+
+; R0053 [S3] per-command result scratch: not rejected, error 0, error-axis word 0xFFFF (none)
+LD M8000
+RST M24
+MOV K0 D732
+MOV K-1 D733
+
+; R0054 [S3] SEQ == ACK_SEQ: retransmission, ignored
+LD= D447 D607
+OUT M21
+
+; R0055 [S3] next SEQ = ACK_SEQ + 1 (16 bit wrap)
+LD M8000
+ADD D607 K1 D731
+
+; R0056 [S3] SEQ == next(ACK_SEQ): command is consumed in this scan
+LD= D447 D731
+OUT M20
+
+; R0057 [S3] any other SEQ: gap, not consumed
+LDI M20
+ANI M21
+OUT M23
+
+; R0058 [S3] REJECT_SEQ := SEQ on a gap (ACK_SEQ, ACK_STATUS, LAST_ERROR untouched)
+LD M23
+MOV D447 D612
+
+; R0059 [S3] decode opcode 0 (NOP) when a command is consumed
+LD M20
+AND= D440 K0
+OUT M30
+
+; R0060 [S3] decode opcode 1 (ARM) when a command is consumed
+LD M20
+AND= D440 K1
+OUT M31
+
+; R0061 [S3] decode opcode 2 (DISARM) when a command is consumed
+LD M20
+AND= D440 K2
+OUT M32
+
+; R0062 [S3] decode opcode 3 (STOP) when a command is consumed
+LD M20
+AND= D440 K3
+OUT M33
+
+; R0063 [S3] decode opcode 4 (CLR) when a command is consumed
+LD M20
+AND= D440 K4
+OUT M34
+
+; R0064 [S3] decode opcode 16 (ABS) when a command is consumed
+LD M20
+AND= D440 K16
+OUT M35
+
+; R0065 [S3] decode opcode 17 (REL) when a command is consumed
+LD M20
+AND= D440 K17
+OUT M36
+
+; R0066 [S3] decode opcode 18 (SETC) when a command is consumed
+LD M20
+AND= D440 K18
+OUT M37
+
+; R0067 [S3] decode opcode 19 (HOME) when a command is consumed
+LD M20
+AND= D440 K19
+OUT M38
+
+; R0068 [S3] decode opcode 32 (VALVE) when a command is consumed
+LD M20
+AND= D440 K32
+OUT M39
+
+; R0069 [S3] opcode not in the table
+LD M20
+ANI M30
+ANI M31
+ANI M32
+ANI M33
+ANI M34
+ANI M35
+ANI M36
+ANI M37
+ANI M38
+ANI M39
+OUT M40
+
+; R0070 [S3] MOVE = MOVE_ABS or MOVE_REL
+LD M35
+OR M36
+OUT M41
+
+; R0071 [S3] VALVE_SET: mask AND value
+LD M39
+WAND D442 D443 D734
+
+; R0072 [S3] VALVE_SET with any bit ON ((value & mask) != 0)
+LD M39
+AND<> D734 K0
+OUT M43
+
+; R0073 [S3] armed-gated command: MOVE_ABS, MOVE_REL, SET_COUNT, VALVE_SET with a bit ON
+LD M35
+OR M36
+OR M37
+OR M43
+OUT M44
+
+; R0074 [S3] check word: seed 0xA5A5 + SEQ + OPCODE + MASK + ARG0..ARG3
+LD M20
+MOV HA5A5 D745
+ADD D745 D447 D745
+ADD D745 D440 D745
+ADD D745 D441 D745
+ADD D745 D442 D745
+ADD D745 D443 D745
+ADD D745 D444 D745
+ADD D745 D445 D745
+
+; R0075 [S3] check word: axis 0 AX_CMD words if named in the mask
+LD M20
+AND M200
+ADD D745 D500 D745
+ADD D745 D501 D745
+ADD D745 D502 D745
+ADD D745 D503 D745
+ADD D745 D504 D745
+ADD D745 D505 D745
+
+; R0076 [S3] check word: axis 1 AX_CMD words if named in the mask
+LD M20
+AND M201
+ADD D745 D506 D745
+ADD D745 D507 D745
+ADD D745 D508 D745
+ADD D745 D509 D745
+ADD D745 D510 D745
+ADD D745 D511 D745
+
+; R0077 [S3] check word: axis 2 AX_CMD words if named in the mask
+LD M20
+AND M202
+ADD D745 D512 D745
+ADD D745 D513 D745
+ADD D745 D514 D745
+ADD D745 D515 D745
+ADD D745 D516 D745
+ADD D745 D517 D745
+
+; R0078 [S3] check word: axis 3 AX_CMD words if named in the mask
+LD M20
+AND M203
+ADD D745 D518 D745
+ADD D745 D519 D745
+ADD D745 D520 D745
+ADD D745 D521 D745
+ADD D745 D522 D745
+ADD D745 D523 D745
+
+; R0079 [S3] check word: axis 4 AX_CMD words if named in the mask
+LD M20
+AND M204
+ADD D745 D524 D745
+ADD D745 D525 D745
+ADD D745 D526 D745
+ADD D745 D527 D745
+ADD D745 D528 D745
+ADD D745 D529 D745
+
+; R0080 [S3] check word: axis 5 AX_CMD words if named in the mask
+LD M20
+AND M205
+ADD D745 D530 D745
+ADD D745 D531 D745
+ADD D745 D532 D745
+ADD D745 D533 D745
+ADD D745 D534 D745
+ADD D745 D535 D745
+
+; R0081 [S3] check word: axis 6 AX_CMD words if named in the mask
+LD M20
+AND M206
+ADD D745 D536 D745
+ADD D745 D537 D745
+ADD D745 D538 D745
+ADD D745 D539 D745
+ADD D745 D540 D745
+ADD D745 D541 D745
+
+; R0082 [S3] check word: axis 7 AX_CMD words if named in the mask
+LD M20
+AND M207
+ADD D745 D542 D745
+ADD D745 D543 D745
+ADD D745 D544 D745
+ADD D745 D545 D745
+ADD D745 D546 D745
+ADD D745 D547 D745
+
+; R0083 [S3] check word: axis 8 AX_CMD words if named in the mask
+LD M20
+AND M208
+ADD D745 D548 D745
+ADD D745 D549 D745
+ADD D745 D550 D745
+ADD D745 D551 D745
+ADD D745 D552 D745
+ADD D745 D553 D745
+
+; R0084 [S3] check word: axis 9 AX_CMD words if named in the mask
+LD M20
+AND M209
+ADD D745 D554 D745
+ADD D745 D555 D745
+ADD D745 D556 D745
+ADD D745 D557 D745
+ADD D745 D558 D745
+ADD D745 D559 D745
+
+; R0085 [S3] check word: axis 10 AX_CMD words if named in the mask
+LD M20
+AND M210
+ADD D745 D560 D745
+ADD D745 D561 D745
+ADD D745 D562 D745
+ADD D745 D563 D745
+ADD D745 D564 D745
+ADD D745 D565 D745
+
+; R0086 [S3] check word: axis 11 AX_CMD words if named in the mask
+LD M20
+AND M211
+ADD D745 D566 D745
+ADD D745 D567 D745
+ADD D745 D568 D745
+ADD D745 D569 D745
+ADD D745 D570 D745
+ADD D745 D571 D745
+
+; R0087 [S3] check word: axis 12 AX_CMD words if named in the mask
+LD M20
+AND M212
+ADD D745 D572 D745
+ADD D745 D573 D745
+ADD D745 D574 D745
+ADD D745 D575 D745
+ADD D745 D576 D745
+ADD D745 D577 D745
+
+; R0088 [S3] check word: axis 13 AX_CMD words if named in the mask
+LD M20
+AND M213
+ADD D745 D578 D745
+ADD D745 D579 D745
+ADD D745 D580 D745
+ADD D745 D581 D745
+ADD D745 D582 D745
+ADD D745 D583 D745
+
+; R0089 [S3] check word: axis 14 AX_CMD words if named in the mask
+LD M20
+AND M214
+ADD D745 D584 D745
+ADD D745 D585 D745
+ADD D745 D586 D745
+ADD D745 D587 D745
+ADD D745 D588 D745
+ADD D745 D589 D745
+
+; R0090 [S3] check word: axis 15 AX_CMD words if named in the mask
+LD M20
+AND M215
+ADD D745 D590 D745
+ADD D745 D591 D745
+ADD D745 D592 D745
+ADD D745 D593 D745
+ADD D745 D594 D745
+ADD D745 D595 D745
+
+; R0091 [S3] reject 2 CHECK: check word mismatch (consumed, rejected)
+LD M20
+AND<> D745 D446
+MOV K2 D732
+SET M24
+
+; R0092 [S3] reject 3 BAD_OPCODE
+LD M20
+ANI M24
+AND M40
+MOV K3 D732
+SET M24
+
+; R0093 [S3] reject 4 RESERVED_OPCODE (HOME)
+LD M20
+ANI M24
+AND M38
+MOV K4 D732
+SET M24
+
+; R0094 [S3] reject 11 WDOG_TRIPPED (armed-gated command)
+LD M20
+ANI M24
+AND M44
+AND M3
+MOV K11 D732
+SET M24
+
+; R0095 [S3] reject 10 STOP_LATCHED (armed-gated command)
+LD M20
+ANI M24
+AND M44
+AND M1
+MOV K10 D732
+SET M24
+
+; R0096 [S3] reject 12 NOT_ARMED (armed-gated command)
+LD M20
+ANI M24
+AND M44
+ANI M2
+MOV K12 D732
+SET M24
+
+; R0097 [S3] ARM: config check word, seed + D144..D157 (sampled copies)
+LD M31
+MOV HA5A5 D746
+ADD D746 D424 D746
+ADD D746 D425 D746
+ADD D746 D426 D746
+ADD D746 D427 D746
+ADD D746 D428 D746
+ADD D746 D429 D746
+ADD D746 D430 D746
+ADD D746 D431 D746
+ADD D746 D432 D746
+ADD D746 D433 D746
+ADD D746 D434 D746
+ADD D746 D435 D746
+ADD D746 D436 D746
+ADD D746 D437 D746
+
+; R0098 [S3] ARM: config invalid (check word, policy 0/1, window 200..5000, Z lo<=hi, four ceilings 1..CAP)
+LD<> D746 D438
+OR> D424 K1
+OR< D424 K0
+OR< D425 K200
+OR> D425 K5000
+ORD> D426 D428
+ORD<= D430 K0
+ORD> D430 D980
+ORD<= D432 K0
+ORD> D432 D982
+ORD<= D434 K0
+ORD> D434 D984
+ORD<= D436 K0
+ORD> D436 D986
+AND M31
+OUT M45
+
+; R0099 [S3] reject 11 WDOG_TRIPPED (ARM)
+LD M20
+ANI M24
+AND M31
+AND M3
+MOV K11 D732
+SET M24
+
+; R0100 [S3] reject 10 STOP_LATCHED (ARM)
+LD M20
+ANI M24
+AND M31
+AND M1
+MOV K10 D732
+SET M24
+
+; R0101 [S3] reject 13 ALREADY_ARMED (ARM)
+LD M20
+ANI M24
+AND M31
+AND M2
+MOV K13 D732
+SET M24
+
+; R0102 [S3] reject 14 HOST_SILENT (ARM)
+LD M20
+ANI M24
+AND M31
+AND M17
+MOV K14 D732
+SET M24
+
+; R0103 [S3] reject 17 CONFIG_INVALID (ARM)
+LD M20
+ANI M24
+AND M31
+AND M45
+MOV K17 D732
+SET M24
+
+; R0104 [S3] CLEAR_FAULT with a stop, watchdog trip or fault latched
+LD M1
+OR M3
+OR M4
+AND M34
+OUT M50
+
+; R0105 [S3] reject 14 HOST_SILENT (CLEAR_FAULT)
+LD M20
+ANI M24
+AND M50
+AND M17
+MOV K14 D732
+SET M24
+
+; R0106 [S3] reject 15 NOT_RESET (CLEAR_FAULT): ARG0 is not the current STOP_EPOCH
+LD M20
+ANI M24
+AND M50
+AND<> D613 D442
+MOV K15 D732
+SET M24
+
+; R0107 [S3] reject 16 FAULT_ACTIVE (CLEAR_FAULT): module B reports the fault condition still present
+LD M20
+ANI M24
+AND M50
+AND M47
+MOV K16 D732
+SET M24
+
+; R0108 [S3] VALVE_SET: mask OR value, and its bits 8-15
+LD M39
+WOR D442 D443 D735
+WAND D735 HFF00 D736
+
+; R0109 [S3] reject 20 BAD_MASK: MOVE_ABS, MOVE_REL or SET_COUNT with AXIS_MASK 0
+LD M35
+OR M36
+OR M37
+ANI M24
+AND= D441 K0
+MOV K20 D732
+SET M24
+
+; R0110 [S3] reject 22 VALVE_MASK: mask 0, bits 8-15, or value outside the mask
+LD= D442 K0
+OR<> D736 K0
+OR<> D735 D442
+AND M39
+ANI M24
+MOV K22 D732
+SET M24
+
+; R0111 [S3] axis 0 range-bad: SPEED/ACCEL 0 or above ceiling, or no motion body (M46 OFF)
+LDD<= D502 K0
+ORD> D502 D634
+ORD<= D504 K0
+ORD> D504 D636
+ORI M46
+AND M200
+AND M41
+OUT M220
+
+; R0112 [S3] axis 1 range-bad: SPEED/ACCEL 0 or above ceiling, or no motion body (M46 OFF)
+LDD<= D508 K0
+ORD> D508 D634
+ORD<= D510 K0
+ORD> D510 D636
+ORI M46
+AND M201
+AND M41
+OUT M221
+
+; R0113 [S3] axis 2 range-bad: SPEED/ACCEL 0 or above ceiling, or no motion body (M46 OFF)
+LDD<= D514 K0
+ORD> D514 D634
+ORD<= D516 K0
+ORD> D516 D636
+ORI M46
+AND M202
+AND M41
+OUT M222
+
+; R0114 [S3] axis 3 range-bad: SPEED/ACCEL 0 or above ceiling, or no motion body (M46 OFF)
+LDD<= D520 K0
+ORD> D520 D634
+ORD<= D522 K0
+ORD> D522 D636
+ORI M46
+AND M203
+AND M41
+OUT M223
+
+; R0115 [S3] axis 4 range-bad: SPEED/ACCEL 0 or above ceiling, or no motion body (M46 OFF)
+LDD<= D526 K0
+ORD> D526 D634
+ORD<= D528 K0
+ORD> D528 D636
+ORI M46
+AND M204
+AND M41
+OUT M224
+
+; R0116 [S3] axis 5 range-bad: SPEED/ACCEL 0 or above ceiling, or no motion body (M46 OFF)
+LDD<= D532 K0
+ORD> D532 D634
+ORD<= D534 K0
+ORD> D534 D636
+ORI M46
+AND M205
+AND M41
+OUT M225
+
+; R0117 [S3] axis 6 range-bad: SPEED/ACCEL 0 or above ceiling, or no motion body (M46 OFF)
+LDD<= D538 K0
+ORD> D538 D634
+ORD<= D540 K0
+ORD> D540 D636
+ORI M46
+AND M206
+AND M41
+OUT M226
+
+; R0118 [S3] axis 7 range-bad: SPEED/ACCEL 0 or above ceiling, or no motion body (M46 OFF)
+LDD<= D544 K0
+ORD> D544 D634
+ORD<= D546 K0
+ORD> D546 D636
+ORI M46
+AND M207
+AND M41
+OUT M227
+
+; R0119 [S3] axis 8 range-bad: SPEED/ACCEL 0 or above ceiling, or no motion body (M46 OFF)
+LDD<= D550 K0
+ORD> D550 D638
+ORD<= D552 K0
+ORD> D552 D640
+ORI M46
+AND M208
+AND M41
+OUT M228
+
+; R0120 [S3] axis 9 range-bad: SPEED/ACCEL 0 or above ceiling, or no motion body (M46 OFF)
+LDD<= D556 K0
+ORD> D556 D638
+ORD<= D558 K0
+ORD> D558 D640
+ORI M46
+AND M209
+AND M41
+OUT M229
+
+; R0121 [S3] axis 10 range-bad: SPEED/ACCEL 0 or above ceiling, or no motion body (M46 OFF)
+LDD<= D562 K0
+ORD> D562 D638
+ORD<= D564 K0
+ORD> D564 D640
+ORI M46
+AND M210
+AND M41
+OUT M230
+
+; R0122 [S3] axis 11 range-bad: SPEED/ACCEL 0 or above ceiling, or no motion body (M46 OFF)
+LDD<= D568 K0
+ORD> D568 D638
+ORD<= D570 K0
+ORD> D570 D640
+ORI M46
+AND M211
+AND M41
+OUT M231
+
+; R0123 [S3] axis 12 range-bad: SPEED/ACCEL 0 or above ceiling, or no motion body (M46 OFF)
+LDD<= D574 K0
+ORD> D574 D638
+ORD<= D576 K0
+ORD> D576 D640
+ORI M46
+AND M212
+AND M41
+OUT M232
+
+; R0124 [S3] axis 13 range-bad: SPEED/ACCEL 0 or above ceiling, or no motion body (M46 OFF)
+LDD<= D580 K0
+ORD> D580 D638
+ORD<= D582 K0
+ORD> D582 D640
+ORI M46
+AND M213
+AND M41
+OUT M233
+
+; R0125 [S3] axis 14 range-bad: SPEED/ACCEL 0 or above ceiling, or no motion body (M46 OFF)
+LDD<= D586 K0
+ORD> D586 D638
+ORD<= D588 K0
+ORD> D588 D640
+ORI M46
+AND M214
+AND M41
+OUT M234
+
+; R0126 [S3] axis 15 range-bad: SPEED/ACCEL 0 or above ceiling, or no motion body (M46 OFF)
+LDD<= D592 K0
+ORD> D592 D638
+ORD<= D594 K0
+ORD> D594 D640
+ORI M46
+AND M215
+AND M41
+OUT M235
+
+; R0127 [S3] reject 21 RANGE on axis 0 (first named axis ascending wins)
+LD M20
+ANI M24
+AND M220
+MOV K21 D732
+MOV K0 D733
+SET M24
+
+; R0128 [S3] reject 21 RANGE on axis 1 (first named axis ascending wins)
+LD M20
+ANI M24
+AND M221
+MOV K21 D732
+MOV K1 D733
+SET M24
+
+; R0129 [S3] reject 21 RANGE on axis 2 (first named axis ascending wins)
+LD M20
+ANI M24
+AND M222
+MOV K21 D732
+MOV K2 D733
+SET M24
+
+; R0130 [S3] reject 21 RANGE on axis 3 (first named axis ascending wins)
+LD M20
+ANI M24
+AND M223
+MOV K21 D732
+MOV K3 D733
+SET M24
+
+; R0131 [S3] reject 21 RANGE on axis 4 (first named axis ascending wins)
+LD M20
+ANI M24
+AND M224
+MOV K21 D732
+MOV K4 D733
+SET M24
+
+; R0132 [S3] reject 21 RANGE on axis 5 (first named axis ascending wins)
+LD M20
+ANI M24
+AND M225
+MOV K21 D732
+MOV K5 D733
+SET M24
+
+; R0133 [S3] reject 21 RANGE on axis 6 (first named axis ascending wins)
+LD M20
+ANI M24
+AND M226
+MOV K21 D732
+MOV K6 D733
+SET M24
+
+; R0134 [S3] reject 21 RANGE on axis 7 (first named axis ascending wins)
+LD M20
+ANI M24
+AND M227
+MOV K21 D732
+MOV K7 D733
+SET M24
+
+; R0135 [S3] reject 21 RANGE on axis 8 (first named axis ascending wins)
+LD M20
+ANI M24
+AND M228
+MOV K21 D732
+MOV K8 D733
+SET M24
+
+; R0136 [S3] reject 21 RANGE on axis 9 (first named axis ascending wins)
+LD M20
+ANI M24
+AND M229
+MOV K21 D732
+MOV K9 D733
+SET M24
+
+; R0137 [S3] reject 21 RANGE on axis 10 (first named axis ascending wins)
+LD M20
+ANI M24
+AND M230
+MOV K21 D732
+MOV K10 D733
+SET M24
+
+; R0138 [S3] reject 21 RANGE on axis 11 (first named axis ascending wins)
+LD M20
+ANI M24
+AND M231
+MOV K21 D732
+MOV K11 D733
+SET M24
+
+; R0139 [S3] reject 21 RANGE on axis 12 (first named axis ascending wins)
+LD M20
+ANI M24
+AND M232
+MOV K21 D732
+MOV K12 D733
+SET M24
+
+; R0140 [S3] reject 21 RANGE on axis 13 (first named axis ascending wins)
+LD M20
+ANI M24
+AND M233
+MOV K21 D732
+MOV K13 D733
+SET M24
+
+; R0141 [S3] reject 21 RANGE on axis 14 (first named axis ascending wins)
+LD M20
+ANI M24
+AND M234
+MOV K21 D732
+MOV K14 D733
+SET M24
+
+; R0142 [S3] reject 21 RANGE on axis 15 (first named axis ascending wins)
+LD M20
+ANI M24
+AND M235
+MOV K21 D732
+MOV K15 D733
+SET M24
+
+; R0143 [S3] per-axis checks apply: MOVE_ABS, MOVE_REL or SET_COUNT still undecided
+LD M35
+OR M36
+OR M37
+ANI M24
+OUT M42
+
+; R0144 [S3] axis 0: delta (ABS: target - count, REL: target) and target count after the move
+LD M42
+AND M35
+AND M200
+DSUB D500 D670 D820
+
+; R0145 [S3] axis 0: REL delta = target
+LD M42
+AND M36
+AND M200
+DMOV D500 D820
+
+; R0146 [S3] axis 0: target count after the move = count + delta
+LD M42
+AND M200
+DADD D670 D820 D780
+
+; R0147 [S3] axis 0: error scratch cleared
+LD M8000
+MOV K0 D760
+
+; R0148 [S3] axis 0 (Z): LIMIT 30, MOVE_ABS always, MOVE_REL only with a valid count
+LD M35
+LD M36
+AND M307
+ORB
+AND M42
+AND M200
+LDD< D780 D630
+ORD> D780 D632
+ANB
+MOV K30 D760
+
+; R0149 [S3] axis 0 (Z): COUNT_INVALID 31: ABS without count, REL without count unless delta > 0
+LD M35
+LD M36
+ANDD<= D500 K0
+ORB
+ANI M307
+AND M42
+AND M200
+MOV K31 D760
+
+; R0150 [S3] axis 0: BUSY 32
+LD M42
+AND M200
+AND M304
+MOV K32 D760
+
+; R0151 [S3] axis 0: AXIS_FAULT 33 (highest priority per axis)
+LD M42
+AND M200
+AND M308
+MOV K33 D760
+
+; R0152 [S3] axis 1: delta (ABS: target - count, REL: target) and target count after the move
+LD M42
+AND M35
+AND M201
+DSUB D506 D672 D822
+
+; R0153 [S3] axis 1: REL delta = target
+LD M42
+AND M36
+AND M201
+DMOV D506 D822
+
+; R0154 [S3] axis 1: target count after the move = count + delta
+LD M42
+AND M201
+DADD D672 D822 D782
+
+; R0155 [S3] axis 1: error scratch cleared
+LD M8000
+MOV K0 D761
+
+; R0156 [S3] axis 1 (Z): LIMIT 30, MOVE_ABS always, MOVE_REL only with a valid count
+LD M35
+LD M36
+AND M315
+ORB
+AND M42
+AND M201
+LDD< D782 D630
+ORD> D782 D632
+ANB
+MOV K30 D761
+
+; R0157 [S3] axis 1 (Z): COUNT_INVALID 31: ABS without count, REL without count unless delta > 0
+LD M35
+LD M36
+ANDD<= D506 K0
+ORB
+ANI M315
+AND M42
+AND M201
+MOV K31 D761
+
+; R0158 [S3] axis 1: BUSY 32
+LD M42
+AND M201
+AND M312
+MOV K32 D761
+
+; R0159 [S3] axis 1: AXIS_FAULT 33 (highest priority per axis)
+LD M42
+AND M201
+AND M316
+MOV K33 D761
+
+; R0160 [S3] axis 2: delta (ABS: target - count, REL: target) and target count after the move
+LD M42
+AND M35
+AND M202
+DSUB D512 D674 D824
+
+; R0161 [S3] axis 2: REL delta = target
+LD M42
+AND M36
+AND M202
+DMOV D512 D824
+
+; R0162 [S3] axis 2: target count after the move = count + delta
+LD M42
+AND M202
+DADD D674 D824 D784
+
+; R0163 [S3] axis 2: error scratch cleared
+LD M8000
+MOV K0 D762
+
+; R0164 [S3] axis 2 (Z): LIMIT 30, MOVE_ABS always, MOVE_REL only with a valid count
+LD M35
+LD M36
+AND M323
+ORB
+AND M42
+AND M202
+LDD< D784 D630
+ORD> D784 D632
+ANB
+MOV K30 D762
+
+; R0165 [S3] axis 2 (Z): COUNT_INVALID 31: ABS without count, REL without count unless delta > 0
+LD M35
+LD M36
+ANDD<= D512 K0
+ORB
+ANI M323
+AND M42
+AND M202
+MOV K31 D762
+
+; R0166 [S3] axis 2: BUSY 32
+LD M42
+AND M202
+AND M320
+MOV K32 D762
+
+; R0167 [S3] axis 2: AXIS_FAULT 33 (highest priority per axis)
+LD M42
+AND M202
+AND M324
+MOV K33 D762
+
+; R0168 [S3] axis 3: delta (ABS: target - count, REL: target) and target count after the move
+LD M42
+AND M35
+AND M203
+DSUB D518 D676 D826
+
+; R0169 [S3] axis 3: REL delta = target
+LD M42
+AND M36
+AND M203
+DMOV D518 D826
+
+; R0170 [S3] axis 3: target count after the move = count + delta
+LD M42
+AND M203
+DADD D676 D826 D786
+
+; R0171 [S3] axis 3: error scratch cleared
+LD M8000
+MOV K0 D763
+
+; R0172 [S3] axis 3 (Z): LIMIT 30, MOVE_ABS always, MOVE_REL only with a valid count
+LD M35
+LD M36
+AND M331
+ORB
+AND M42
+AND M203
+LDD< D786 D630
+ORD> D786 D632
+ANB
+MOV K30 D763
+
+; R0173 [S3] axis 3 (Z): COUNT_INVALID 31: ABS without count, REL without count unless delta > 0
+LD M35
+LD M36
+ANDD<= D518 K0
+ORB
+ANI M331
+AND M42
+AND M203
+MOV K31 D763
+
+; R0174 [S3] axis 3: BUSY 32
+LD M42
+AND M203
+AND M328
+MOV K32 D763
+
+; R0175 [S3] axis 3: AXIS_FAULT 33 (highest priority per axis)
+LD M42
+AND M203
+AND M332
+MOV K33 D763
+
+; R0176 [S3] axis 4: delta (ABS: target - count, REL: target) and target count after the move
+LD M42
+AND M35
+AND M204
+DSUB D524 D678 D828
+
+; R0177 [S3] axis 4: REL delta = target
+LD M42
+AND M36
+AND M204
+DMOV D524 D828
+
+; R0178 [S3] axis 4: target count after the move = count + delta
+LD M42
+AND M204
+DADD D678 D828 D788
+
+; R0179 [S3] axis 4: error scratch cleared
+LD M8000
+MOV K0 D764
+
+; R0180 [S3] axis 4 (Z): LIMIT 30, MOVE_ABS always, MOVE_REL only with a valid count
+LD M35
+LD M36
+AND M339
+ORB
+AND M42
+AND M204
+LDD< D788 D630
+ORD> D788 D632
+ANB
+MOV K30 D764
+
+; R0181 [S3] axis 4 (Z): COUNT_INVALID 31: ABS without count, REL without count unless delta > 0
+LD M35
+LD M36
+ANDD<= D524 K0
+ORB
+ANI M339
+AND M42
+AND M204
+MOV K31 D764
+
+; R0182 [S3] axis 4: BUSY 32
+LD M42
+AND M204
+AND M336
+MOV K32 D764
+
+; R0183 [S3] axis 4: AXIS_FAULT 33 (highest priority per axis)
+LD M42
+AND M204
+AND M340
+MOV K33 D764
+
+; R0184 [S3] axis 5: delta (ABS: target - count, REL: target) and target count after the move
+LD M42
+AND M35
+AND M205
+DSUB D530 D680 D830
+
+; R0185 [S3] axis 5: REL delta = target
+LD M42
+AND M36
+AND M205
+DMOV D530 D830
+
+; R0186 [S3] axis 5: target count after the move = count + delta
+LD M42
+AND M205
+DADD D680 D830 D790
+
+; R0187 [S3] axis 5: error scratch cleared
+LD M8000
+MOV K0 D765
+
+; R0188 [S3] axis 5 (Z): LIMIT 30, MOVE_ABS always, MOVE_REL only with a valid count
+LD M35
+LD M36
+AND M347
+ORB
+AND M42
+AND M205
+LDD< D790 D630
+ORD> D790 D632
+ANB
+MOV K30 D765
+
+; R0189 [S3] axis 5 (Z): COUNT_INVALID 31: ABS without count, REL without count unless delta > 0
+LD M35
+LD M36
+ANDD<= D530 K0
+ORB
+ANI M347
+AND M42
+AND M205
+MOV K31 D765
+
+; R0190 [S3] axis 5: BUSY 32
+LD M42
+AND M205
+AND M344
+MOV K32 D765
+
+; R0191 [S3] axis 5: AXIS_FAULT 33 (highest priority per axis)
+LD M42
+AND M205
+AND M348
+MOV K33 D765
+
+; R0192 [S3] axis 6: delta (ABS: target - count, REL: target) and target count after the move
+LD M42
+AND M35
+AND M206
+DSUB D536 D682 D832
+
+; R0193 [S3] axis 6: REL delta = target
+LD M42
+AND M36
+AND M206
+DMOV D536 D832
+
+; R0194 [S3] axis 6: target count after the move = count + delta
+LD M42
+AND M206
+DADD D682 D832 D792
+
+; R0195 [S3] axis 6: error scratch cleared
+LD M8000
+MOV K0 D766
+
+; R0196 [S3] axis 6 (Z): LIMIT 30, MOVE_ABS always, MOVE_REL only with a valid count
+LD M35
+LD M36
+AND M355
+ORB
+AND M42
+AND M206
+LDD< D792 D630
+ORD> D792 D632
+ANB
+MOV K30 D766
+
+; R0197 [S3] axis 6 (Z): COUNT_INVALID 31: ABS without count, REL without count unless delta > 0
+LD M35
+LD M36
+ANDD<= D536 K0
+ORB
+ANI M355
+AND M42
+AND M206
+MOV K31 D766
+
+; R0198 [S3] axis 6: BUSY 32
+LD M42
+AND M206
+AND M352
+MOV K32 D766
+
+; R0199 [S3] axis 6: AXIS_FAULT 33 (highest priority per axis)
+LD M42
+AND M206
+AND M356
+MOV K33 D766
+
+; R0200 [S3] axis 7: delta (ABS: target - count, REL: target) and target count after the move
+LD M42
+AND M35
+AND M207
+DSUB D542 D684 D834
+
+; R0201 [S3] axis 7: REL delta = target
+LD M42
+AND M36
+AND M207
+DMOV D542 D834
+
+; R0202 [S3] axis 7: target count after the move = count + delta
+LD M42
+AND M207
+DADD D684 D834 D794
+
+; R0203 [S3] axis 7: error scratch cleared
+LD M8000
+MOV K0 D767
+
+; R0204 [S3] axis 7 (Z): LIMIT 30, MOVE_ABS always, MOVE_REL only with a valid count
+LD M35
+LD M36
+AND M363
+ORB
+AND M42
+AND M207
+LDD< D794 D630
+ORD> D794 D632
+ANB
+MOV K30 D767
+
+; R0205 [S3] axis 7 (Z): COUNT_INVALID 31: ABS without count, REL without count unless delta > 0
+LD M35
+LD M36
+ANDD<= D542 K0
+ORB
+ANI M363
+AND M42
+AND M207
+MOV K31 D767
+
+; R0206 [S3] axis 7: BUSY 32
+LD M42
+AND M207
+AND M360
+MOV K32 D767
+
+; R0207 [S3] axis 7: AXIS_FAULT 33 (highest priority per axis)
+LD M42
+AND M207
+AND M364
+MOV K33 D767
+
+; R0208 [S3] axis 8: delta (ABS: target - count, REL: target) and target count after the move
+LD M42
+AND M35
+AND M208
+DSUB D548 D686 D836
+
+; R0209 [S3] axis 8: REL delta = target
+LD M42
+AND M36
+AND M208
+DMOV D548 D836
+
+; R0210 [S3] axis 8: target count after the move = count + delta
+LD M42
+AND M208
+DADD D686 D836 D796
+
+; R0211 [S3] axis 8: error scratch cleared
+LD M8000
+MOV K0 D768
+
+; R0212 [S3] axis 8 (R): COUNT_INVALID 31: MOVE_ABS without a valid count (no limit check on R)
+LD M35
+ANI M371
+AND M42
+AND M208
+MOV K31 D768
+
+; R0213 [S3] axis 8: BUSY 32
+LD M42
+AND M208
+AND M368
+MOV K32 D768
+
+; R0214 [S3] axis 8: AXIS_FAULT 33 (highest priority per axis)
+LD M42
+AND M208
+AND M372
+MOV K33 D768
+
+; R0215 [S3] axis 9: delta (ABS: target - count, REL: target) and target count after the move
+LD M42
+AND M35
+AND M209
+DSUB D554 D688 D838
+
+; R0216 [S3] axis 9: REL delta = target
+LD M42
+AND M36
+AND M209
+DMOV D554 D838
+
+; R0217 [S3] axis 9: target count after the move = count + delta
+LD M42
+AND M209
+DADD D688 D838 D798
+
+; R0218 [S3] axis 9: error scratch cleared
+LD M8000
+MOV K0 D769
+
+; R0219 [S3] axis 9 (R): COUNT_INVALID 31: MOVE_ABS without a valid count (no limit check on R)
+LD M35
+ANI M379
+AND M42
+AND M209
+MOV K31 D769
+
+; R0220 [S3] axis 9: BUSY 32
+LD M42
+AND M209
+AND M376
+MOV K32 D769
+
+; R0221 [S3] axis 9: AXIS_FAULT 33 (highest priority per axis)
+LD M42
+AND M209
+AND M380
+MOV K33 D769
+
+; R0222 [S3] axis 10: delta (ABS: target - count, REL: target) and target count after the move
+LD M42
+AND M35
+AND M210
+DSUB D560 D690 D840
+
+; R0223 [S3] axis 10: REL delta = target
+LD M42
+AND M36
+AND M210
+DMOV D560 D840
+
+; R0224 [S3] axis 10: target count after the move = count + delta
+LD M42
+AND M210
+DADD D690 D840 D800
+
+; R0225 [S3] axis 10: error scratch cleared
+LD M8000
+MOV K0 D770
+
+; R0226 [S3] axis 10 (R): COUNT_INVALID 31: MOVE_ABS without a valid count (no limit check on R)
+LD M35
+ANI M387
+AND M42
+AND M210
+MOV K31 D770
+
+; R0227 [S3] axis 10: BUSY 32
+LD M42
+AND M210
+AND M384
+MOV K32 D770
+
+; R0228 [S3] axis 10: AXIS_FAULT 33 (highest priority per axis)
+LD M42
+AND M210
+AND M388
+MOV K33 D770
+
+; R0229 [S3] axis 11: delta (ABS: target - count, REL: target) and target count after the move
+LD M42
+AND M35
+AND M211
+DSUB D566 D692 D842
+
+; R0230 [S3] axis 11: REL delta = target
+LD M42
+AND M36
+AND M211
+DMOV D566 D842
+
+; R0231 [S3] axis 11: target count after the move = count + delta
+LD M42
+AND M211
+DADD D692 D842 D802
+
+; R0232 [S3] axis 11: error scratch cleared
+LD M8000
+MOV K0 D771
+
+; R0233 [S3] axis 11 (R): COUNT_INVALID 31: MOVE_ABS without a valid count (no limit check on R)
+LD M35
+ANI M395
+AND M42
+AND M211
+MOV K31 D771
+
+; R0234 [S3] axis 11: BUSY 32
+LD M42
+AND M211
+AND M392
+MOV K32 D771
+
+; R0235 [S3] axis 11: AXIS_FAULT 33 (highest priority per axis)
+LD M42
+AND M211
+AND M396
+MOV K33 D771
+
+; R0236 [S3] axis 12: delta (ABS: target - count, REL: target) and target count after the move
+LD M42
+AND M35
+AND M212
+DSUB D572 D694 D844
+
+; R0237 [S3] axis 12: REL delta = target
+LD M42
+AND M36
+AND M212
+DMOV D572 D844
+
+; R0238 [S3] axis 12: target count after the move = count + delta
+LD M42
+AND M212
+DADD D694 D844 D804
+
+; R0239 [S3] axis 12: error scratch cleared
+LD M8000
+MOV K0 D772
+
+; R0240 [S3] axis 12 (R): COUNT_INVALID 31: MOVE_ABS without a valid count (no limit check on R)
+LD M35
+ANI M403
+AND M42
+AND M212
+MOV K31 D772
+
+; R0241 [S3] axis 12: BUSY 32
+LD M42
+AND M212
+AND M400
+MOV K32 D772
+
+; R0242 [S3] axis 12: AXIS_FAULT 33 (highest priority per axis)
+LD M42
+AND M212
+AND M404
+MOV K33 D772
+
+; R0243 [S3] axis 13: delta (ABS: target - count, REL: target) and target count after the move
+LD M42
+AND M35
+AND M213
+DSUB D578 D696 D846
+
+; R0244 [S3] axis 13: REL delta = target
+LD M42
+AND M36
+AND M213
+DMOV D578 D846
+
+; R0245 [S3] axis 13: target count after the move = count + delta
+LD M42
+AND M213
+DADD D696 D846 D806
+
+; R0246 [S3] axis 13: error scratch cleared
+LD M8000
+MOV K0 D773
+
+; R0247 [S3] axis 13 (R): COUNT_INVALID 31: MOVE_ABS without a valid count (no limit check on R)
+LD M35
+ANI M411
+AND M42
+AND M213
+MOV K31 D773
+
+; R0248 [S3] axis 13: BUSY 32
+LD M42
+AND M213
+AND M408
+MOV K32 D773
+
+; R0249 [S3] axis 13: AXIS_FAULT 33 (highest priority per axis)
+LD M42
+AND M213
+AND M412
+MOV K33 D773
+
+; R0250 [S3] axis 14: delta (ABS: target - count, REL: target) and target count after the move
+LD M42
+AND M35
+AND M214
+DSUB D584 D698 D848
+
+; R0251 [S3] axis 14: REL delta = target
+LD M42
+AND M36
+AND M214
+DMOV D584 D848
+
+; R0252 [S3] axis 14: target count after the move = count + delta
+LD M42
+AND M214
+DADD D698 D848 D808
+
+; R0253 [S3] axis 14: error scratch cleared
+LD M8000
+MOV K0 D774
+
+; R0254 [S3] axis 14 (R): COUNT_INVALID 31: MOVE_ABS without a valid count (no limit check on R)
+LD M35
+ANI M419
+AND M42
+AND M214
+MOV K31 D774
+
+; R0255 [S3] axis 14: BUSY 32
+LD M42
+AND M214
+AND M416
+MOV K32 D774
+
+; R0256 [S3] axis 14: AXIS_FAULT 33 (highest priority per axis)
+LD M42
+AND M214
+AND M420
+MOV K33 D774
+
+; R0257 [S3] axis 15: delta (ABS: target - count, REL: target) and target count after the move
+LD M42
+AND M35
+AND M215
+DSUB D590 D700 D850
+
+; R0258 [S3] axis 15: REL delta = target
+LD M42
+AND M36
+AND M215
+DMOV D590 D850
+
+; R0259 [S3] axis 15: target count after the move = count + delta
+LD M42
+AND M215
+DADD D700 D850 D810
+
+; R0260 [S3] axis 15: error scratch cleared
+LD M8000
+MOV K0 D775
+
+; R0261 [S3] axis 15 (R): COUNT_INVALID 31: MOVE_ABS without a valid count (no limit check on R)
+LD M35
+ANI M427
+AND M42
+AND M215
+MOV K31 D775
+
+; R0262 [S3] axis 15: BUSY 32
+LD M42
+AND M215
+AND M424
+MOV K32 D775
+
+; R0263 [S3] axis 15: AXIS_FAULT 33 (highest priority per axis)
+LD M42
+AND M215
+AND M428
+MOV K33 D775
+
+; R0264 [S3] pick axis 0: first failing axis ascending, its first error
+LD M42
+AND M200
+ANI M24
+AND<> D760 K0
+MOV D760 D732
+MOV K0 D733
+SET M24
+
+; R0265 [S3] pick axis 1: first failing axis ascending, its first error
+LD M42
+AND M201
+ANI M24
+AND<> D761 K0
+MOV D761 D732
+MOV K1 D733
+SET M24
+
+; R0266 [S3] pick axis 2: first failing axis ascending, its first error
+LD M42
+AND M202
+ANI M24
+AND<> D762 K0
+MOV D762 D732
+MOV K2 D733
+SET M24
+
+; R0267 [S3] pick axis 3: first failing axis ascending, its first error
+LD M42
+AND M203
+ANI M24
+AND<> D763 K0
+MOV D763 D732
+MOV K3 D733
+SET M24
+
+; R0268 [S3] pick axis 4: first failing axis ascending, its first error
+LD M42
+AND M204
+ANI M24
+AND<> D764 K0
+MOV D764 D732
+MOV K4 D733
+SET M24
+
+; R0269 [S3] pick axis 5: first failing axis ascending, its first error
+LD M42
+AND M205
+ANI M24
+AND<> D765 K0
+MOV D765 D732
+MOV K5 D733
+SET M24
+
+; R0270 [S3] pick axis 6: first failing axis ascending, its first error
+LD M42
+AND M206
+ANI M24
+AND<> D766 K0
+MOV D766 D732
+MOV K6 D733
+SET M24
+
+; R0271 [S3] pick axis 7: first failing axis ascending, its first error
+LD M42
+AND M207
+ANI M24
+AND<> D767 K0
+MOV D767 D732
+MOV K7 D733
+SET M24
+
+; R0272 [S3] pick axis 8: first failing axis ascending, its first error
+LD M42
+AND M208
+ANI M24
+AND<> D768 K0
+MOV D768 D732
+MOV K8 D733
+SET M24
+
+; R0273 [S3] pick axis 9: first failing axis ascending, its first error
+LD M42
+AND M209
+ANI M24
+AND<> D769 K0
+MOV D769 D732
+MOV K9 D733
+SET M24
+
+; R0274 [S3] pick axis 10: first failing axis ascending, its first error
+LD M42
+AND M210
+ANI M24
+AND<> D770 K0
+MOV D770 D732
+MOV K10 D733
+SET M24
+
+; R0275 [S3] pick axis 11: first failing axis ascending, its first error
+LD M42
+AND M211
+ANI M24
+AND<> D771 K0
+MOV D771 D732
+MOV K11 D733
+SET M24
+
+; R0276 [S3] pick axis 12: first failing axis ascending, its first error
+LD M42
+AND M212
+ANI M24
+AND<> D772 K0
+MOV D772 D732
+MOV K12 D733
+SET M24
+
+; R0277 [S3] pick axis 13: first failing axis ascending, its first error
+LD M42
+AND M213
+ANI M24
+AND<> D773 K0
+MOV D773 D732
+MOV K13 D733
+SET M24
+
+; R0278 [S3] pick axis 14: first failing axis ascending, its first error
+LD M42
+AND M214
+ANI M24
+AND<> D774 K0
+MOV D774 D732
+MOV K14 D733
+SET M24
+
+; R0279 [S3] pick axis 15: first failing axis ascending, its first error
+LD M42
+AND M215
+ANI M24
+AND<> D775 K0
+MOV D775 D732
+MOV K15 D733
+SET M24
+
+; R0280 [S3] command accepted = consumed and not rejected
+LD M20
+ANI M24
+OUT M49
+
+; ----------------------------------------------------------------------------------------------
+; STAGE 3 effects of an accepted command
+
+; R0281 [S3] effect ARM: latch config, ACTIVE_WDOG_MS, ACTIVE_VALVE_POLICY, set ARMED. Moves nothing, switches nothing
+LD M49
+AND M31
+SET M2
+MOV D425 D617
+MOV D424 D618
+DMOV D426 D630
+DMOV D428 D632
+DMOV D430 D634
+DMOV D432 D636
+DMOV D434 D638
+DMOV D436 D640
+
+; R0282 [S3] effect DISARM: clear ARMED, abort moving axes (stage 3b). Not a stop event, valves untouched
+LD M49
+AND M32
+OUT M16
+RST M2
+
+; R0283 [S3] effect STOP_ALL: a stop event (bookkeeping in stage 3b)
+LD M49
+AND M33
+OUT M14
+
+; R0284 [S3] effect CLEAR_FAULT: clear latch, cause, watchdog, fault, axis ERR/FAULT. Does not arm, keeps COUNT_VALID, valves, epoch
+LD M49
+AND M34
+RST M1
+RST M3
+RST M4
+MOV K0 D605
+MOV K0 D606
+ZRST D650 D665
+RST M308
+RST M316
+RST M324
+RST M332
+RST M340
+RST M348
+RST M356
+RST M364
+RST M372
+RST M380
+RST M388
+RST M396
+RST M404
+RST M412
+RST M420
+RST M428
+
+; R0285 [S3] effect VALVE_SET: VALVE_CMD := (VALVE_CMD & ~mask) | (value & mask)
+LD M49
+AND M39
+WXOR D442 HFFFF D737
+WAND D621 D737 D621
+WAND D443 D442 D738
+WOR D621 D738 D621
+
+; R0286 [S3] effect SET_COUNT axis 0: count := target, COUNT_VALID, clear ABORTED
+LD M49
+AND M37
+AND M200
+DMOV D500 D670
+SET M307
+RST M306
+
+; R0287 [S3] effect SET_COUNT axis 1: count := target, COUNT_VALID, clear ABORTED
+LD M49
+AND M37
+AND M201
+DMOV D506 D672
+SET M315
+RST M314
+
+; R0288 [S3] effect SET_COUNT axis 2: count := target, COUNT_VALID, clear ABORTED
+LD M49
+AND M37
+AND M202
+DMOV D512 D674
+SET M323
+RST M322
+
+; R0289 [S3] effect SET_COUNT axis 3: count := target, COUNT_VALID, clear ABORTED
+LD M49
+AND M37
+AND M203
+DMOV D518 D676
+SET M331
+RST M330
+
+; R0290 [S3] effect SET_COUNT axis 4: count := target, COUNT_VALID, clear ABORTED
+LD M49
+AND M37
+AND M204
+DMOV D524 D678
+SET M339
+RST M338
+
+; R0291 [S3] effect SET_COUNT axis 5: count := target, COUNT_VALID, clear ABORTED
+LD M49
+AND M37
+AND M205
+DMOV D530 D680
+SET M347
+RST M346
+
+; R0292 [S3] effect SET_COUNT axis 6: count := target, COUNT_VALID, clear ABORTED
+LD M49
+AND M37
+AND M206
+DMOV D536 D682
+SET M355
+RST M354
+
+; R0293 [S3] effect SET_COUNT axis 7: count := target, COUNT_VALID, clear ABORTED
+LD M49
+AND M37
+AND M207
+DMOV D542 D684
+SET M363
+RST M362
+
+; R0294 [S3] effect SET_COUNT axis 8: count := target, COUNT_VALID, clear ABORTED
+LD M49
+AND M37
+AND M208
+DMOV D548 D686
+SET M371
+RST M370
+
+; R0295 [S3] effect SET_COUNT axis 9: count := target, COUNT_VALID, clear ABORTED
+LD M49
+AND M37
+AND M209
+DMOV D554 D688
+SET M379
+RST M378
+
+; R0296 [S3] effect SET_COUNT axis 10: count := target, COUNT_VALID, clear ABORTED
+LD M49
+AND M37
+AND M210
+DMOV D560 D690
+SET M387
+RST M386
+
+; R0297 [S3] effect SET_COUNT axis 11: count := target, COUNT_VALID, clear ABORTED
+LD M49
+AND M37
+AND M211
+DMOV D566 D692
+SET M395
+RST M394
+
+; R0298 [S3] effect SET_COUNT axis 12: count := target, COUNT_VALID, clear ABORTED
+LD M49
+AND M37
+AND M212
+DMOV D572 D694
+SET M403
+RST M402
+
+; R0299 [S3] effect SET_COUNT axis 13: count := target, COUNT_VALID, clear ABORTED
+LD M49
+AND M37
+AND M213
+DMOV D578 D696
+SET M411
+RST M410
+
+; R0300 [S3] effect SET_COUNT axis 14: count := target, COUNT_VALID, clear ABORTED
+LD M49
+AND M37
+AND M214
+DMOV D584 D698
+SET M419
+RST M418
+
+; R0301 [S3] effect SET_COUNT axis 15: count := target, COUNT_VALID, clear ABORTED
+LD M49
+AND M37
+AND M215
+DMOV D590 D700
+SET M427
+RST M426
+
+; R0302 [S3] effect MOVE axis 0, delta 0: accepted and done at once
+LD M49
+AND M41
+AND M200
+ANDD= D820 K0
+SET M305
+RST M306
+
+; R0303 [S3] effect MOVE axis 0, delta != 0: request to module B, latch delta/speed/accel from the sample
+LD M49
+AND M41
+AND M200
+ANDD<> D820 K0
+SET M432
+RST M305
+RST M306
+MOV D447 D710
+DMOV D820 D860
+DMOV D502 D900
+DMOV D504 D940
+
+; R0304 [S3] effect MOVE axis 1, delta 0: accepted and done at once
+LD M49
+AND M41
+AND M201
+ANDD= D822 K0
+SET M313
+RST M314
+
+; R0305 [S3] effect MOVE axis 1, delta != 0: request to module B, latch delta/speed/accel from the sample
+LD M49
+AND M41
+AND M201
+ANDD<> D822 K0
+SET M433
+RST M313
+RST M314
+MOV D447 D711
+DMOV D822 D862
+DMOV D508 D902
+DMOV D510 D942
+
+; R0306 [S3] effect MOVE axis 2, delta 0: accepted and done at once
+LD M49
+AND M41
+AND M202
+ANDD= D824 K0
+SET M321
+RST M322
+
+; R0307 [S3] effect MOVE axis 2, delta != 0: request to module B, latch delta/speed/accel from the sample
+LD M49
+AND M41
+AND M202
+ANDD<> D824 K0
+SET M434
+RST M321
+RST M322
+MOV D447 D712
+DMOV D824 D864
+DMOV D514 D904
+DMOV D516 D944
+
+; R0308 [S3] effect MOVE axis 3, delta 0: accepted and done at once
+LD M49
+AND M41
+AND M203
+ANDD= D826 K0
+SET M329
+RST M330
+
+; R0309 [S3] effect MOVE axis 3, delta != 0: request to module B, latch delta/speed/accel from the sample
+LD M49
+AND M41
+AND M203
+ANDD<> D826 K0
+SET M435
+RST M329
+RST M330
+MOV D447 D713
+DMOV D826 D866
+DMOV D520 D906
+DMOV D522 D946
+
+; R0310 [S3] effect MOVE axis 4, delta 0: accepted and done at once
+LD M49
+AND M41
+AND M204
+ANDD= D828 K0
+SET M337
+RST M338
+
+; R0311 [S3] effect MOVE axis 4, delta != 0: request to module B, latch delta/speed/accel from the sample
+LD M49
+AND M41
+AND M204
+ANDD<> D828 K0
+SET M436
+RST M337
+RST M338
+MOV D447 D714
+DMOV D828 D868
+DMOV D526 D908
+DMOV D528 D948
+
+; R0312 [S3] effect MOVE axis 5, delta 0: accepted and done at once
+LD M49
+AND M41
+AND M205
+ANDD= D830 K0
+SET M345
+RST M346
+
+; R0313 [S3] effect MOVE axis 5, delta != 0: request to module B, latch delta/speed/accel from the sample
+LD M49
+AND M41
+AND M205
+ANDD<> D830 K0
+SET M437
+RST M345
+RST M346
+MOV D447 D715
+DMOV D830 D870
+DMOV D532 D910
+DMOV D534 D950
+
+; R0314 [S3] effect MOVE axis 6, delta 0: accepted and done at once
+LD M49
+AND M41
+AND M206
+ANDD= D832 K0
+SET M353
+RST M354
+
+; R0315 [S3] effect MOVE axis 6, delta != 0: request to module B, latch delta/speed/accel from the sample
+LD M49
+AND M41
+AND M206
+ANDD<> D832 K0
+SET M438
+RST M353
+RST M354
+MOV D447 D716
+DMOV D832 D872
+DMOV D538 D912
+DMOV D540 D952
+
+; R0316 [S3] effect MOVE axis 7, delta 0: accepted and done at once
+LD M49
+AND M41
+AND M207
+ANDD= D834 K0
+SET M361
+RST M362
+
+; R0317 [S3] effect MOVE axis 7, delta != 0: request to module B, latch delta/speed/accel from the sample
+LD M49
+AND M41
+AND M207
+ANDD<> D834 K0
+SET M439
+RST M361
+RST M362
+MOV D447 D717
+DMOV D834 D874
+DMOV D544 D914
+DMOV D546 D954
+
+; R0318 [S3] effect MOVE axis 8, delta 0: accepted and done at once
+LD M49
+AND M41
+AND M208
+ANDD= D836 K0
+SET M369
+RST M370
+
+; R0319 [S3] effect MOVE axis 8, delta != 0: request to module B, latch delta/speed/accel from the sample
+LD M49
+AND M41
+AND M208
+ANDD<> D836 K0
+SET M440
+RST M369
+RST M370
+MOV D447 D718
+DMOV D836 D876
+DMOV D550 D916
+DMOV D552 D956
+
+; R0320 [S3] effect MOVE axis 9, delta 0: accepted and done at once
+LD M49
+AND M41
+AND M209
+ANDD= D838 K0
+SET M377
+RST M378
+
+; R0321 [S3] effect MOVE axis 9, delta != 0: request to module B, latch delta/speed/accel from the sample
+LD M49
+AND M41
+AND M209
+ANDD<> D838 K0
+SET M441
+RST M377
+RST M378
+MOV D447 D719
+DMOV D838 D878
+DMOV D556 D918
+DMOV D558 D958
+
+; R0322 [S3] effect MOVE axis 10, delta 0: accepted and done at once
+LD M49
+AND M41
+AND M210
+ANDD= D840 K0
+SET M385
+RST M386
+
+; R0323 [S3] effect MOVE axis 10, delta != 0: request to module B, latch delta/speed/accel from the sample
+LD M49
+AND M41
+AND M210
+ANDD<> D840 K0
+SET M442
+RST M385
+RST M386
+MOV D447 D720
+DMOV D840 D880
+DMOV D562 D920
+DMOV D564 D960
+
+; R0324 [S3] effect MOVE axis 11, delta 0: accepted and done at once
+LD M49
+AND M41
+AND M211
+ANDD= D842 K0
+SET M393
+RST M394
+
+; R0325 [S3] effect MOVE axis 11, delta != 0: request to module B, latch delta/speed/accel from the sample
+LD M49
+AND M41
+AND M211
+ANDD<> D842 K0
+SET M443
+RST M393
+RST M394
+MOV D447 D721
+DMOV D842 D882
+DMOV D568 D922
+DMOV D570 D962
+
+; R0326 [S3] effect MOVE axis 12, delta 0: accepted and done at once
+LD M49
+AND M41
+AND M212
+ANDD= D844 K0
+SET M401
+RST M402
+
+; R0327 [S3] effect MOVE axis 12, delta != 0: request to module B, latch delta/speed/accel from the sample
+LD M49
+AND M41
+AND M212
+ANDD<> D844 K0
+SET M444
+RST M401
+RST M402
+MOV D447 D722
+DMOV D844 D884
+DMOV D574 D924
+DMOV D576 D964
+
+; R0328 [S3] effect MOVE axis 13, delta 0: accepted and done at once
+LD M49
+AND M41
+AND M213
+ANDD= D846 K0
+SET M409
+RST M410
+
+; R0329 [S3] effect MOVE axis 13, delta != 0: request to module B, latch delta/speed/accel from the sample
+LD M49
+AND M41
+AND M213
+ANDD<> D846 K0
+SET M445
+RST M409
+RST M410
+MOV D447 D723
+DMOV D846 D886
+DMOV D580 D926
+DMOV D582 D966
+
+; R0330 [S3] effect MOVE axis 14, delta 0: accepted and done at once
+LD M49
+AND M41
+AND M214
+ANDD= D848 K0
+SET M417
+RST M418
+
+; R0331 [S3] effect MOVE axis 14, delta != 0: request to module B, latch delta/speed/accel from the sample
+LD M49
+AND M41
+AND M214
+ANDD<> D848 K0
+SET M446
+RST M417
+RST M418
+MOV D447 D724
+DMOV D848 D888
+DMOV D586 D928
+DMOV D588 D968
+
+; R0332 [S3] effect MOVE axis 15, delta 0: accepted and done at once
+LD M49
+AND M41
+AND M215
+ANDD= D850 K0
+SET M425
+RST M426
+
+; R0333 [S3] effect MOVE axis 15, delta != 0: request to module B, latch delta/speed/accel from the sample
+LD M49
+AND M41
+AND M215
+ANDD<> D850 K0
+SET M447
+RST M425
+RST M426
+MOV D447 D725
+DMOV D850 D890
+DMOV D592 D930
+DMOV D594 D970
+
+; R0334 [S3] result of the consumed command: ACK_SEQ master := SEQ
+LD M20
+MOV D447 D607
+
+; R0335 [S3] result: REJECTED
+LD M20
+AND M24
+MOV K2 D608
+
+; R0336 [S3] result: ACCEPTED
+LD M20
+ANI M24
+MOV K1 D608
+
+; R0337 [S3] result: LAST_ERROR and ERROR_AXIS (written only when a command is consumed)
+LD M20
+MOV D732 D609
+MOV D733 D610
+
+; ----------------------------------------------------------------------------------------------
+; STAGE 3b: STOP ACTIONS (stage-2 events and STOP_ALL). Abort moving axes, valve policy.
+
+; R0338 [S3b] STOP_ALL event: epoch +1
+LD M14
+INC D613
+
+; R0339 [S3b] cause STOP_CMD (first kept)
+LD M14
+AND= D605 K0
+MOV K3 D605
+
+; R0340 [S3b] STOP_ALL: latch STOP, clear ARMED
+LD M14
+SET M1
+RST M2
+
+; R0341 [S3b] any stop event this scan
+LD M11
+OR M12
+OR M13
+OR M14
+OUT M15
+
+; R0342 [S3b] abort trigger = stop event or DISARM
+LD M15
+OR M16
+OUT M18
+
+; R0343 [S3b] abort axis 0 if moving: pulse to module B, BUSY 0, DONE 0, ABORTED 1, COUNT_VALID 0
+LD M18
+AND M304
+SET M448
+RST M304
+RST M305
+SET M306
+RST M307
+
+; R0344 [S3b] abort axis 1 if moving: pulse to module B, BUSY 0, DONE 0, ABORTED 1, COUNT_VALID 0
+LD M18
+AND M312
+SET M449
+RST M312
+RST M313
+SET M314
+RST M315
+
+; R0345 [S3b] abort axis 2 if moving: pulse to module B, BUSY 0, DONE 0, ABORTED 1, COUNT_VALID 0
+LD M18
+AND M320
+SET M450
+RST M320
+RST M321
+SET M322
+RST M323
+
+; R0346 [S3b] abort axis 3 if moving: pulse to module B, BUSY 0, DONE 0, ABORTED 1, COUNT_VALID 0
+LD M18
+AND M328
+SET M451
+RST M328
+RST M329
+SET M330
+RST M331
+
+; R0347 [S3b] abort axis 4 if moving: pulse to module B, BUSY 0, DONE 0, ABORTED 1, COUNT_VALID 0
+LD M18
+AND M336
+SET M452
+RST M336
+RST M337
+SET M338
+RST M339
+
+; R0348 [S3b] abort axis 5 if moving: pulse to module B, BUSY 0, DONE 0, ABORTED 1, COUNT_VALID 0
+LD M18
+AND M344
+SET M453
+RST M344
+RST M345
+SET M346
+RST M347
+
+; R0349 [S3b] abort axis 6 if moving: pulse to module B, BUSY 0, DONE 0, ABORTED 1, COUNT_VALID 0
+LD M18
+AND M352
+SET M454
+RST M352
+RST M353
+SET M354
+RST M355
+
+; R0350 [S3b] abort axis 7 if moving: pulse to module B, BUSY 0, DONE 0, ABORTED 1, COUNT_VALID 0
+LD M18
+AND M360
+SET M455
+RST M360
+RST M361
+SET M362
+RST M363
+
+; R0351 [S3b] abort axis 8 if moving: pulse to module B, BUSY 0, DONE 0, ABORTED 1, COUNT_VALID 0
+LD M18
+AND M368
+SET M456
+RST M368
+RST M369
+SET M370
+RST M371
+
+; R0352 [S3b] abort axis 9 if moving: pulse to module B, BUSY 0, DONE 0, ABORTED 1, COUNT_VALID 0
+LD M18
+AND M376
+SET M457
+RST M376
+RST M377
+SET M378
+RST M379
+
+; R0353 [S3b] abort axis 10 if moving: pulse to module B, BUSY 0, DONE 0, ABORTED 1, COUNT_VALID 0
+LD M18
+AND M384
+SET M458
+RST M384
+RST M385
+SET M386
+RST M387
+
+; R0354 [S3b] abort axis 11 if moving: pulse to module B, BUSY 0, DONE 0, ABORTED 1, COUNT_VALID 0
+LD M18
+AND M392
+SET M459
+RST M392
+RST M393
+SET M394
+RST M395
+
+; R0355 [S3b] abort axis 12 if moving: pulse to module B, BUSY 0, DONE 0, ABORTED 1, COUNT_VALID 0
+LD M18
+AND M400
+SET M460
+RST M400
+RST M401
+SET M402
+RST M403
+
+; R0356 [S3b] abort axis 13 if moving: pulse to module B, BUSY 0, DONE 0, ABORTED 1, COUNT_VALID 0
+LD M18
+AND M408
+SET M461
+RST M408
+RST M409
+SET M410
+RST M411
+
+; R0357 [S3b] abort axis 14 if moving: pulse to module B, BUSY 0, DONE 0, ABORTED 1, COUNT_VALID 0
+LD M18
+AND M416
+SET M462
+RST M416
+RST M417
+SET M418
+RST M419
+
+; R0358 [S3b] abort axis 15 if moving: pulse to module B, BUSY 0, DONE 0, ABORTED 1, COUNT_VALID 0
+LD M18
+AND M424
+SET M463
+RST M424
+RST M425
+SET M426
+RST M427
+
+; R0359 [S3b] valve policy DROP on a stop event: VALVE_CMD := 0
+LD M15
+AND= D618 K1
+MOV K0 D621
+
+; ----------------------------------------------------------------------------------------------
+; STAGE 4: EXECUTE. Valve outputs, Z home inputs, module B (insertion point), completions.
+
+; R0360 [S4] valve outputs Y40-Y47 follow VALVE_CMD master (never written from it on the first scan)
+LDI M8002
+MOV D621 K2Y40
+
+; R0361 [S4] Z home mirror, Z1: input X0 (PLACEHOLDER wiring) -> M64
+LD X0 ;@ZHOME
+OUT M64
+
+; R0362 [S4] Z home mirror, Z2: input X1 (PLACEHOLDER wiring) -> M65
+LD X1 ;@ZHOME
+OUT M65
+
+; R0363 [S4] Z home mirror, Z3: input X2 (PLACEHOLDER wiring) -> M66
+LD X2 ;@ZHOME
+OUT M66
+
+; R0364 [S4] Z home mirror, Z4: input X3 (PLACEHOLDER wiring) -> M67
+LD X3 ;@ZHOME
+OUT M67
+
+; R0365 [S4] Z home mirror, Z5: input X4 (PLACEHOLDER wiring) -> M68
+LD X4 ;@ZHOME
+OUT M68
+
+; R0366 [S4] Z home mirror, Z6: input X5 (PLACEHOLDER wiring) -> M69
+LD X5 ;@ZHOME
+OUT M69
+
+; R0367 [S4] Z home mirror, Z7: input X6 (PLACEHOLDER wiring) -> M70
+LD X6 ;@ZHOME
+OUT M70
+
+; R0368 [S4] Z home mirror, Z8: input X7 (PLACEHOLDER wiring) -> M71
+LD X7 ;@ZHOME
+OUT M71
+
+; R0369 [S4] Z_HOME_RAW master (raw input image, polarity unknown)
+LD M8000
+MOV K2M64 D623
+
+; ================================================================================================
+; MODULE B INSERTION POINT  (CLONE-DEPENDENT, BLOCKED)
+; Module B is the pulse generator. It is BLOCKED on the seller's manual (pulse instructions, header pinout, busy flags).
+; It is generated, not hand-written: python3 -I gen_axis_blocks.py refuses to emit anything until axis_pins.json is filled
+; from that manual. In v0 NOTHING is here, so M46 (motion body present) stays OFF and module A REJECTS every MOVE_ABS and
+; MOVE_REL with RANGE on the first named axis (INTERFACE section 7: a body rejects what it cannot do, never substitutes).
+; Interface of module B (DEVICES.md section 3): in M432+a REQ, M448+a ABORT, D860+2a DELTA, D900+2a SPEED, D940+2a ACCEL;
+; out M304+8a BUSY, M464+a FIN, M480+a PFAULT, M46 BODY, M47 FAULT_CONDITION.
+; ================================================================================================
+;@B_INSERT_BEGIN
+; ==============================================================================================================
+; BEST-ESTIMATE BUILD. NOT FOR THE HEAD. BENCH ONLY, with nothing connected but test loads (LEDs, a scope).
+; Written 2026-11-02 on the owner's instruction to fill every unknown with the closest estimate. NOTHING here is MEASURED.
+; Values that axis_pins.json leaves null were taken from axis_pins.guess.json (sha256 921eea58f1acad08b14cfa37641af90d62100adde93642a5509b1d65136da65d).
+; axis_pins.json sha256 df536276d2382e581fc679136d861bc51215abc257472d5d87d198bb2f118c83. Every line below is a guess, a document value or an inference, never a measurement.
+; Each value is replaced by the bench test named for it in axis_pins.guess.json (settled_by). Gates G0-G8 stay NOT PASSED.
+; Outputs at STOP, power-up, CPU or watchdog fault and Ethernet loss are UNKNOWN for the clone. Not a safety function:
+;   the E-stop is single-channel and needs a person; no controller or drive enforces a travel limit on any axis.
+; Filled from the guess file (field = value, label):
+;   family = "DRVI"  (GUESS)
+;   start_timeout_ms = 200  (GUESS)
+;   ramp_reg_unit = "ms"  (DOC)
+;   ramp_time_ms_min = 50  (GUESS)
+;   ramp_time_ms_max = 5000  (GUESS)
+;   speed_hz_min = 10  (DOC)
+;   speed_hz_max = 200000  (DOC)
+;   count_abs_max = 999999  (DOC)
+;   ramp_enable_flag = "M8338"  (GUESS)
+;   abort_stop_flag = true  (GUESS)
+;   axes[*].dir_positive_on = true  (INFERRED, 16 axes)
+;   axes[*].d_block = "D8340" "D8350" "D8360" "D8370" "D8410" "D8420" "D8430" "D8450" "D8470" "D8480" "D8490" "D8500" "D8260" "D8270" "D8280" "D8290"  (DOC, 16 axes)
+;   axes[*].ramp_reg = "D8348" "D8358" "D8368" "D8378" "D8418" "D8428" "D8438" "D8458" "D8478" "D8488" "D8498" "D8508" "D8268" "D8278" "D8288" "D8298"  (DOC, 16 axes)
+;   CAP_R_MAX_ACCEL = 4000000  (in the line tagged CAP_R_MAX_ACCEL; NOT MEASURED; ARM is possible with this build)
+;   CAP_R_MAX_SPEED = 200000  (in the line tagged CAP_R_MAX_SPEED; NOT MEASURED; ARM is possible with this build)
+;   CAP_Z_MAX_ACCEL = 4000000  (in the line tagged CAP_Z_MAX_ACCEL; NOT MEASURED; ARM is possible with this build)
+;   CAP_Z_MAX_SPEED = 200000  (in the line tagged CAP_Z_MAX_SPEED; NOT MEASURED; ARM is possible with this build)
+; ==============================================================================================================
+; ----------------------------------------------------------------------------------------------
+; MODULE B, GENERATED by gen_axis_blocks.py. Do not edit by hand; change axis_pins.json and regenerate.
+; family: DRVI   layout id: 0x0195   axis_pins.json sha256: df536276d2382e581fc679136d861bc51215abc257472d5d87d198bb2f118c83
+; STATUS: NOT compiled in GX Works2 and NOT run on the clone or on any PLC. CLONE-DEPENDENT: every instruction,
+;   pin, busy flag and ramp register below comes from axis_pins.json with its nulls filled from axis_pins.guess.json
+;   (GUESS, DOC or INFERRED as the banner above lists; never MEASURED).
+; Outputs at STOP, power-up, CPU or watchdog fault and Ethernet loss are UNKNOWN for the clone. The valve policy of
+;   module A cannot override a hardware default. This block is not a safety function; the E-stop needs a person.
+; Interface (DEVICES.md section 3): in M432+a REQ, M448+a ABORT, D860+2a DELTA, D900+2a SPEED, D940+2a ACCEL;
+;   out M304+8a BUSY, M464+a FIN, M480+a PFAULT, M46 BODY, M47 FAULT_CONDITION. Private: M240+a, D1000-D1063, T201-T216.
+; DRVI with a MILLISECOND ramp (INTERFACE section 7.2). Per move: t = ceil(1000 x SPEED / ACCEL) ms is written to both
+;   ramp registers of the channel block (+8 and +9), SPEED to its maximum-speed register (+3, 32 bit) and 0 to its base
+;   speed (+2), so the ramp spans 0 to SPEED under either reading of INTERFACE 7.1. The realised acceleration
+;   1000 x SPEED / t is at most ACCEL (t is rounded up).
+;   NOT STARTED, reported as PFAULT (PULSE_ENGINE) with the reason in D1100+a: SPEED outside 10..200000 Hz, |DELTA| above 999999,
+;   ACCEL above 4000000, t outside 50..5000 ms (reason 1); a written register that does not read back (reason 2); no
+;   busy flag within the start timeout (reason 3); the channel's busy flag already ON in the request scan, for example
+;   a train still decelerating after an abort (reason 4). Range of t for a host: SPEED x 1000 / 5000 <= ACCEL <= SPEED x 1000 / 50.
+;   Ramp enable flag: M8338 held ON every scan (one flag for all channels). Abort: drive contact OFF (a decelerated stop, DOC) plus the block's +9 pulse stop command, expected to stop at once.
+;   Private: D1064-D1067 DMUL product, D1068-D1071 DDIV quotient and remainder, D1072+a last t (ms), D1100+a reason.
+; Known limits: a move that finishes in less than one scan may never show the busy flag and is then reported as a
+;   pulse-engine fault by the start timeout. DDRVI drives DIR itself when it starts; no rung writes DIR, and the
+;   DIR-to-first-pulse setup time is the clone's (UNKNOWN). A stop cuts or decelerates the train as the clone does (UNKNOWN).
+; ----------------------------------------------------------------------------------------------
+
+; B0001 [S4] module B present: M46 ON, so module A stops refusing moves with RANGE
+LD M8000
+OUT M46
+
+; B0002 [S4] ramp enable M8338 held ON (one flag for all channels; OFF would mean no ramp)
+LD M8000
+OUT M8338
+
+; B0003 [S4] axis 0 (Z1): a request or an abort clears the pulse-seen latch
+LD M432
+OR M448
+RST M240
+
+; B0004 [S4] axis 0 (Z1): ramp time t = ceil(1000 x SPEED / ACCEL) ms into D1068 (DMUL product in D1064-D1067, low 32 bits used); reason cleared
+LD M432
+MOV K0 D1100
+DMUL D900 K1000 D1064
+DADD D1064 D940 D1064
+DSUB D1064 K1 D1064
+DDIV D1064 D940 D1068
+
+; B0005 [S4] axis 0 (Z1): refuse what DDRVI cannot take: SPEED outside 10..200000 Hz, |DELTA| above 999999, ACCEL above 4000000, t outside 50..5000 ms: PFAULT, reason 1
+LDD< D900 K10
+ORD> D900 K200000
+ORD> D860 K999999
+ORD< D860 K-999999
+ORD> D940 K4000000
+ORD< D1068 K50
+ORD> D1068 K5000
+AND M432
+SET M480
+MOV K1 D1100
+
+; B0006 [S4] axis 0 (Z1): channel still busy from an earlier train (busy flag M8340 ON in the request scan): not started, PFAULT, reason 4
+LD M432
+AND M8340
+ANI M480
+SET M480
+MOV K4 D1100
+
+; B0007 [S4] axis 0 (Z1): block registers: base speed 0, maximum speed := SPEED, acceleration and deceleration time := t, pulse stop command released
+LD M432
+ANI M480
+MOV K0 D8342
+DMOV D900 D8343
+MOV D1068 D8348
+MOV D1068 D8349
+MOV D1068 D1072
+RST M8349
+
+; B0008 [S4] axis 0 (Z1): read back what was written; a register that did not take its value refuses the move: PFAULT, reason 2
+LD<> D8348 D1068
+OR<> D8349 D1068
+ORD<> D8343 D900
+OR<> D8342 K0
+AND M432
+ANI M480
+SET M480
+MOV K2 D1100
+
+; B0009 [S4] axis 0 (Z1): speed and signed relative count handed to the instruction
+LD M432
+ANI M480
+DMOV D900 D1032
+DMOV D860 D1000
+
+; B0010 [S4] axis 0 (Z1): BUSY on a request that was not refused
+LD M432
+ANI M480
+SET M304
+
+; B0011 [S4] axis 0 (Z1): drive while BUSY (rung OFF on abort, stop or fault: a decelerated stop, DOC)
+LD M304
+ANI M448
+ANI M432
+DDRVI D1000 D1032 Y0 Y20
+
+; B0012 [S4] axis 0 (Z1): abort sets the pulse stop command M8349 (block +9; expected to stop the train at once, GUESS)
+LD M448
+SET M8349
+
+; B0013 [S4] axis 0 (Z1): pulse-busy flag seen while BUSY, never in the request scan (the drive rung is OFF in it)
+LD M8340
+AND M304
+ANI M432
+SET M240
+
+; B0014 [S4] axis 0 (Z1): finished = busy flag seen and now gone, still BUSY: FIN
+LD M240
+ANI M8340
+AND M304
+SET M464
+RST M240
+
+; B0015 [S4] axis 0 (Z1): start timeout runs while BUSY and no busy flag seen yet
+LD M304
+ANI M240
+OUT T201 K20
+
+; B0016 [S4] axis 0 (Z1): start timeout expired: PFAULT (pulse engine did not start), reason 3
+LD T201
+SET M480
+MOV K3 D1100
+
+; B0017 [S4] axis 1 (Z2): a request or an abort clears the pulse-seen latch
+LD M433
+OR M449
+RST M241
+
+; B0018 [S4] axis 1 (Z2): ramp time t = ceil(1000 x SPEED / ACCEL) ms into D1068 (DMUL product in D1064-D1067, low 32 bits used); reason cleared
+LD M433
+MOV K0 D1101
+DMUL D902 K1000 D1064
+DADD D1064 D942 D1064
+DSUB D1064 K1 D1064
+DDIV D1064 D942 D1068
+
+; B0019 [S4] axis 1 (Z2): refuse what DDRVI cannot take: SPEED outside 10..200000 Hz, |DELTA| above 999999, ACCEL above 4000000, t outside 50..5000 ms: PFAULT, reason 1
+LDD< D902 K10
+ORD> D902 K200000
+ORD> D862 K999999
+ORD< D862 K-999999
+ORD> D942 K4000000
+ORD< D1068 K50
+ORD> D1068 K5000
+AND M433
+SET M481
+MOV K1 D1101
+
+; B0020 [S4] axis 1 (Z2): channel still busy from an earlier train (busy flag M8350 ON in the request scan): not started, PFAULT, reason 4
+LD M433
+AND M8350
+ANI M481
+SET M481
+MOV K4 D1101
+
+; B0021 [S4] axis 1 (Z2): block registers: base speed 0, maximum speed := SPEED, acceleration and deceleration time := t, pulse stop command released
+LD M433
+ANI M481
+MOV K0 D8352
+DMOV D902 D8353
+MOV D1068 D8358
+MOV D1068 D8359
+MOV D1068 D1073
+RST M8359
+
+; B0022 [S4] axis 1 (Z2): read back what was written; a register that did not take its value refuses the move: PFAULT, reason 2
+LD<> D8358 D1068
+OR<> D8359 D1068
+ORD<> D8353 D902
+OR<> D8352 K0
+AND M433
+ANI M481
+SET M481
+MOV K2 D1101
+
+; B0023 [S4] axis 1 (Z2): speed and signed relative count handed to the instruction
+LD M433
+ANI M481
+DMOV D902 D1034
+DMOV D862 D1002
+
+; B0024 [S4] axis 1 (Z2): BUSY on a request that was not refused
+LD M433
+ANI M481
+SET M312
+
+; B0025 [S4] axis 1 (Z2): drive while BUSY (rung OFF on abort, stop or fault: a decelerated stop, DOC)
+LD M312
+ANI M449
+ANI M433
+DDRVI D1002 D1034 Y1 Y21
+
+; B0026 [S4] axis 1 (Z2): abort sets the pulse stop command M8359 (block +9; expected to stop the train at once, GUESS)
+LD M449
+SET M8359
+
+; B0027 [S4] axis 1 (Z2): pulse-busy flag seen while BUSY, never in the request scan (the drive rung is OFF in it)
+LD M8350
+AND M312
+ANI M433
+SET M241
+
+; B0028 [S4] axis 1 (Z2): finished = busy flag seen and now gone, still BUSY: FIN
+LD M241
+ANI M8350
+AND M312
+SET M465
+RST M241
+
+; B0029 [S4] axis 1 (Z2): start timeout runs while BUSY and no busy flag seen yet
+LD M312
+ANI M241
+OUT T202 K20
+
+; B0030 [S4] axis 1 (Z2): start timeout expired: PFAULT (pulse engine did not start), reason 3
+LD T202
+SET M481
+MOV K3 D1101
+
+; B0031 [S4] axis 2 (Z3): a request or an abort clears the pulse-seen latch
+LD M434
+OR M450
+RST M242
+
+; B0032 [S4] axis 2 (Z3): ramp time t = ceil(1000 x SPEED / ACCEL) ms into D1068 (DMUL product in D1064-D1067, low 32 bits used); reason cleared
+LD M434
+MOV K0 D1102
+DMUL D904 K1000 D1064
+DADD D1064 D944 D1064
+DSUB D1064 K1 D1064
+DDIV D1064 D944 D1068
+
+; B0033 [S4] axis 2 (Z3): refuse what DDRVI cannot take: SPEED outside 10..200000 Hz, |DELTA| above 999999, ACCEL above 4000000, t outside 50..5000 ms: PFAULT, reason 1
+LDD< D904 K10
+ORD> D904 K200000
+ORD> D864 K999999
+ORD< D864 K-999999
+ORD> D944 K4000000
+ORD< D1068 K50
+ORD> D1068 K5000
+AND M434
+SET M482
+MOV K1 D1102
+
+; B0034 [S4] axis 2 (Z3): channel still busy from an earlier train (busy flag M8360 ON in the request scan): not started, PFAULT, reason 4
+LD M434
+AND M8360
+ANI M482
+SET M482
+MOV K4 D1102
+
+; B0035 [S4] axis 2 (Z3): block registers: base speed 0, maximum speed := SPEED, acceleration and deceleration time := t, pulse stop command released
+LD M434
+ANI M482
+MOV K0 D8362
+DMOV D904 D8363
+MOV D1068 D8368
+MOV D1068 D8369
+MOV D1068 D1074
+RST M8369
+
+; B0036 [S4] axis 2 (Z3): read back what was written; a register that did not take its value refuses the move: PFAULT, reason 2
+LD<> D8368 D1068
+OR<> D8369 D1068
+ORD<> D8363 D904
+OR<> D8362 K0
+AND M434
+ANI M482
+SET M482
+MOV K2 D1102
+
+; B0037 [S4] axis 2 (Z3): speed and signed relative count handed to the instruction
+LD M434
+ANI M482
+DMOV D904 D1036
+DMOV D864 D1004
+
+; B0038 [S4] axis 2 (Z3): BUSY on a request that was not refused
+LD M434
+ANI M482
+SET M320
+
+; B0039 [S4] axis 2 (Z3): drive while BUSY (rung OFF on abort, stop or fault: a decelerated stop, DOC)
+LD M320
+ANI M450
+ANI M434
+DDRVI D1004 D1036 Y2 Y22
+
+; B0040 [S4] axis 2 (Z3): abort sets the pulse stop command M8369 (block +9; expected to stop the train at once, GUESS)
+LD M450
+SET M8369
+
+; B0041 [S4] axis 2 (Z3): pulse-busy flag seen while BUSY, never in the request scan (the drive rung is OFF in it)
+LD M8360
+AND M320
+ANI M434
+SET M242
+
+; B0042 [S4] axis 2 (Z3): finished = busy flag seen and now gone, still BUSY: FIN
+LD M242
+ANI M8360
+AND M320
+SET M466
+RST M242
+
+; B0043 [S4] axis 2 (Z3): start timeout runs while BUSY and no busy flag seen yet
+LD M320
+ANI M242
+OUT T203 K20
+
+; B0044 [S4] axis 2 (Z3): start timeout expired: PFAULT (pulse engine did not start), reason 3
+LD T203
+SET M482
+MOV K3 D1102
+
+; B0045 [S4] axis 3 (Z4): a request or an abort clears the pulse-seen latch
+LD M435
+OR M451
+RST M243
+
+; B0046 [S4] axis 3 (Z4): ramp time t = ceil(1000 x SPEED / ACCEL) ms into D1068 (DMUL product in D1064-D1067, low 32 bits used); reason cleared
+LD M435
+MOV K0 D1103
+DMUL D906 K1000 D1064
+DADD D1064 D946 D1064
+DSUB D1064 K1 D1064
+DDIV D1064 D946 D1068
+
+; B0047 [S4] axis 3 (Z4): refuse what DDRVI cannot take: SPEED outside 10..200000 Hz, |DELTA| above 999999, ACCEL above 4000000, t outside 50..5000 ms: PFAULT, reason 1
+LDD< D906 K10
+ORD> D906 K200000
+ORD> D866 K999999
+ORD< D866 K-999999
+ORD> D946 K4000000
+ORD< D1068 K50
+ORD> D1068 K5000
+AND M435
+SET M483
+MOV K1 D1103
+
+; B0048 [S4] axis 3 (Z4): channel still busy from an earlier train (busy flag M8370 ON in the request scan): not started, PFAULT, reason 4
+LD M435
+AND M8370
+ANI M483
+SET M483
+MOV K4 D1103
+
+; B0049 [S4] axis 3 (Z4): block registers: base speed 0, maximum speed := SPEED, acceleration and deceleration time := t, pulse stop command released
+LD M435
+ANI M483
+MOV K0 D8372
+DMOV D906 D8373
+MOV D1068 D8378
+MOV D1068 D8379
+MOV D1068 D1075
+RST M8379
+
+; B0050 [S4] axis 3 (Z4): read back what was written; a register that did not take its value refuses the move: PFAULT, reason 2
+LD<> D8378 D1068
+OR<> D8379 D1068
+ORD<> D8373 D906
+OR<> D8372 K0
+AND M435
+ANI M483
+SET M483
+MOV K2 D1103
+
+; B0051 [S4] axis 3 (Z4): speed and signed relative count handed to the instruction
+LD M435
+ANI M483
+DMOV D906 D1038
+DMOV D866 D1006
+
+; B0052 [S4] axis 3 (Z4): BUSY on a request that was not refused
+LD M435
+ANI M483
+SET M328
+
+; B0053 [S4] axis 3 (Z4): drive while BUSY (rung OFF on abort, stop or fault: a decelerated stop, DOC)
+LD M328
+ANI M451
+ANI M435
+DDRVI D1006 D1038 Y3 Y23
+
+; B0054 [S4] axis 3 (Z4): abort sets the pulse stop command M8379 (block +9; expected to stop the train at once, GUESS)
+LD M451
+SET M8379
+
+; B0055 [S4] axis 3 (Z4): pulse-busy flag seen while BUSY, never in the request scan (the drive rung is OFF in it)
+LD M8370
+AND M328
+ANI M435
+SET M243
+
+; B0056 [S4] axis 3 (Z4): finished = busy flag seen and now gone, still BUSY: FIN
+LD M243
+ANI M8370
+AND M328
+SET M467
+RST M243
+
+; B0057 [S4] axis 3 (Z4): start timeout runs while BUSY and no busy flag seen yet
+LD M328
+ANI M243
+OUT T204 K20
+
+; B0058 [S4] axis 3 (Z4): start timeout expired: PFAULT (pulse engine did not start), reason 3
+LD T204
+SET M483
+MOV K3 D1103
+
+; B0059 [S4] axis 4 (Z5): a request or an abort clears the pulse-seen latch
+LD M436
+OR M452
+RST M244
+
+; B0060 [S4] axis 4 (Z5): ramp time t = ceil(1000 x SPEED / ACCEL) ms into D1068 (DMUL product in D1064-D1067, low 32 bits used); reason cleared
+LD M436
+MOV K0 D1104
+DMUL D908 K1000 D1064
+DADD D1064 D948 D1064
+DSUB D1064 K1 D1064
+DDIV D1064 D948 D1068
+
+; B0061 [S4] axis 4 (Z5): refuse what DDRVI cannot take: SPEED outside 10..200000 Hz, |DELTA| above 999999, ACCEL above 4000000, t outside 50..5000 ms: PFAULT, reason 1
+LDD< D908 K10
+ORD> D908 K200000
+ORD> D868 K999999
+ORD< D868 K-999999
+ORD> D948 K4000000
+ORD< D1068 K50
+ORD> D1068 K5000
+AND M436
+SET M484
+MOV K1 D1104
+
+; B0062 [S4] axis 4 (Z5): channel still busy from an earlier train (busy flag M8410 ON in the request scan): not started, PFAULT, reason 4
+LD M436
+AND M8410
+ANI M484
+SET M484
+MOV K4 D1104
+
+; B0063 [S4] axis 4 (Z5): block registers: base speed 0, maximum speed := SPEED, acceleration and deceleration time := t, pulse stop command released
+LD M436
+ANI M484
+MOV K0 D8412
+DMOV D908 D8413
+MOV D1068 D8418
+MOV D1068 D8419
+MOV D1068 D1076
+RST M8419
+
+; B0064 [S4] axis 4 (Z5): read back what was written; a register that did not take its value refuses the move: PFAULT, reason 2
+LD<> D8418 D1068
+OR<> D8419 D1068
+ORD<> D8413 D908
+OR<> D8412 K0
+AND M436
+ANI M484
+SET M484
+MOV K2 D1104
+
+; B0065 [S4] axis 4 (Z5): speed and signed relative count handed to the instruction
+LD M436
+ANI M484
+DMOV D908 D1040
+DMOV D868 D1008
+
+; B0066 [S4] axis 4 (Z5): BUSY on a request that was not refused
+LD M436
+ANI M484
+SET M336
+
+; B0067 [S4] axis 4 (Z5): drive while BUSY (rung OFF on abort, stop or fault: a decelerated stop, DOC)
+LD M336
+ANI M452
+ANI M436
+DDRVI D1008 D1040 Y4 Y24
+
+; B0068 [S4] axis 4 (Z5): abort sets the pulse stop command M8419 (block +9; expected to stop the train at once, GUESS)
+LD M452
+SET M8419
+
+; B0069 [S4] axis 4 (Z5): pulse-busy flag seen while BUSY, never in the request scan (the drive rung is OFF in it)
+LD M8410
+AND M336
+ANI M436
+SET M244
+
+; B0070 [S4] axis 4 (Z5): finished = busy flag seen and now gone, still BUSY: FIN
+LD M244
+ANI M8410
+AND M336
+SET M468
+RST M244
+
+; B0071 [S4] axis 4 (Z5): start timeout runs while BUSY and no busy flag seen yet
+LD M336
+ANI M244
+OUT T205 K20
+
+; B0072 [S4] axis 4 (Z5): start timeout expired: PFAULT (pulse engine did not start), reason 3
+LD T205
+SET M484
+MOV K3 D1104
+
+; B0073 [S4] axis 5 (Z6): a request or an abort clears the pulse-seen latch
+LD M437
+OR M453
+RST M245
+
+; B0074 [S4] axis 5 (Z6): ramp time t = ceil(1000 x SPEED / ACCEL) ms into D1068 (DMUL product in D1064-D1067, low 32 bits used); reason cleared
+LD M437
+MOV K0 D1105
+DMUL D910 K1000 D1064
+DADD D1064 D950 D1064
+DSUB D1064 K1 D1064
+DDIV D1064 D950 D1068
+
+; B0075 [S4] axis 5 (Z6): refuse what DDRVI cannot take: SPEED outside 10..200000 Hz, |DELTA| above 999999, ACCEL above 4000000, t outside 50..5000 ms: PFAULT, reason 1
+LDD< D910 K10
+ORD> D910 K200000
+ORD> D870 K999999
+ORD< D870 K-999999
+ORD> D950 K4000000
+ORD< D1068 K50
+ORD> D1068 K5000
+AND M437
+SET M485
+MOV K1 D1105
+
+; B0076 [S4] axis 5 (Z6): channel still busy from an earlier train (busy flag M8420 ON in the request scan): not started, PFAULT, reason 4
+LD M437
+AND M8420
+ANI M485
+SET M485
+MOV K4 D1105
+
+; B0077 [S4] axis 5 (Z6): block registers: base speed 0, maximum speed := SPEED, acceleration and deceleration time := t, pulse stop command released
+LD M437
+ANI M485
+MOV K0 D8422
+DMOV D910 D8423
+MOV D1068 D8428
+MOV D1068 D8429
+MOV D1068 D1077
+RST M8429
+
+; B0078 [S4] axis 5 (Z6): read back what was written; a register that did not take its value refuses the move: PFAULT, reason 2
+LD<> D8428 D1068
+OR<> D8429 D1068
+ORD<> D8423 D910
+OR<> D8422 K0
+AND M437
+ANI M485
+SET M485
+MOV K2 D1105
+
+; B0079 [S4] axis 5 (Z6): speed and signed relative count handed to the instruction
+LD M437
+ANI M485
+DMOV D910 D1042
+DMOV D870 D1010
+
+; B0080 [S4] axis 5 (Z6): BUSY on a request that was not refused
+LD M437
+ANI M485
+SET M344
+
+; B0081 [S4] axis 5 (Z6): drive while BUSY (rung OFF on abort, stop or fault: a decelerated stop, DOC)
+LD M344
+ANI M453
+ANI M437
+DDRVI D1010 D1042 Y5 Y25
+
+; B0082 [S4] axis 5 (Z6): abort sets the pulse stop command M8429 (block +9; expected to stop the train at once, GUESS)
+LD M453
+SET M8429
+
+; B0083 [S4] axis 5 (Z6): pulse-busy flag seen while BUSY, never in the request scan (the drive rung is OFF in it)
+LD M8420
+AND M344
+ANI M437
+SET M245
+
+; B0084 [S4] axis 5 (Z6): finished = busy flag seen and now gone, still BUSY: FIN
+LD M245
+ANI M8420
+AND M344
+SET M469
+RST M245
+
+; B0085 [S4] axis 5 (Z6): start timeout runs while BUSY and no busy flag seen yet
+LD M344
+ANI M245
+OUT T206 K20
+
+; B0086 [S4] axis 5 (Z6): start timeout expired: PFAULT (pulse engine did not start), reason 3
+LD T206
+SET M485
+MOV K3 D1105
+
+; B0087 [S4] axis 6 (Z7): a request or an abort clears the pulse-seen latch
+LD M438
+OR M454
+RST M246
+
+; B0088 [S4] axis 6 (Z7): ramp time t = ceil(1000 x SPEED / ACCEL) ms into D1068 (DMUL product in D1064-D1067, low 32 bits used); reason cleared
+LD M438
+MOV K0 D1106
+DMUL D912 K1000 D1064
+DADD D1064 D952 D1064
+DSUB D1064 K1 D1064
+DDIV D1064 D952 D1068
+
+; B0089 [S4] axis 6 (Z7): refuse what DDRVI cannot take: SPEED outside 10..200000 Hz, |DELTA| above 999999, ACCEL above 4000000, t outside 50..5000 ms: PFAULT, reason 1
+LDD< D912 K10
+ORD> D912 K200000
+ORD> D872 K999999
+ORD< D872 K-999999
+ORD> D952 K4000000
+ORD< D1068 K50
+ORD> D1068 K5000
+AND M438
+SET M486
+MOV K1 D1106
+
+; B0090 [S4] axis 6 (Z7): channel still busy from an earlier train (busy flag M8430 ON in the request scan): not started, PFAULT, reason 4
+LD M438
+AND M8430
+ANI M486
+SET M486
+MOV K4 D1106
+
+; B0091 [S4] axis 6 (Z7): block registers: base speed 0, maximum speed := SPEED, acceleration and deceleration time := t, pulse stop command released
+LD M438
+ANI M486
+MOV K0 D8432
+DMOV D912 D8433
+MOV D1068 D8438
+MOV D1068 D8439
+MOV D1068 D1078
+RST M8439
+
+; B0092 [S4] axis 6 (Z7): read back what was written; a register that did not take its value refuses the move: PFAULT, reason 2
+LD<> D8438 D1068
+OR<> D8439 D1068
+ORD<> D8433 D912
+OR<> D8432 K0
+AND M438
+ANI M486
+SET M486
+MOV K2 D1106
+
+; B0093 [S4] axis 6 (Z7): speed and signed relative count handed to the instruction
+LD M438
+ANI M486
+DMOV D912 D1044
+DMOV D872 D1012
+
+; B0094 [S4] axis 6 (Z7): BUSY on a request that was not refused
+LD M438
+ANI M486
+SET M352
+
+; B0095 [S4] axis 6 (Z7): drive while BUSY (rung OFF on abort, stop or fault: a decelerated stop, DOC)
+LD M352
+ANI M454
+ANI M438
+DDRVI D1012 D1044 Y6 Y26
+
+; B0096 [S4] axis 6 (Z7): abort sets the pulse stop command M8439 (block +9; expected to stop the train at once, GUESS)
+LD M454
+SET M8439
+
+; B0097 [S4] axis 6 (Z7): pulse-busy flag seen while BUSY, never in the request scan (the drive rung is OFF in it)
+LD M8430
+AND M352
+ANI M438
+SET M246
+
+; B0098 [S4] axis 6 (Z7): finished = busy flag seen and now gone, still BUSY: FIN
+LD M246
+ANI M8430
+AND M352
+SET M470
+RST M246
+
+; B0099 [S4] axis 6 (Z7): start timeout runs while BUSY and no busy flag seen yet
+LD M352
+ANI M246
+OUT T207 K20
+
+; B0100 [S4] axis 6 (Z7): start timeout expired: PFAULT (pulse engine did not start), reason 3
+LD T207
+SET M486
+MOV K3 D1106
+
+; B0101 [S4] axis 7 (Z8): a request or an abort clears the pulse-seen latch
+LD M439
+OR M455
+RST M247
+
+; B0102 [S4] axis 7 (Z8): ramp time t = ceil(1000 x SPEED / ACCEL) ms into D1068 (DMUL product in D1064-D1067, low 32 bits used); reason cleared
+LD M439
+MOV K0 D1107
+DMUL D914 K1000 D1064
+DADD D1064 D954 D1064
+DSUB D1064 K1 D1064
+DDIV D1064 D954 D1068
+
+; B0103 [S4] axis 7 (Z8): refuse what DDRVI cannot take: SPEED outside 10..200000 Hz, |DELTA| above 999999, ACCEL above 4000000, t outside 50..5000 ms: PFAULT, reason 1
+LDD< D914 K10
+ORD> D914 K200000
+ORD> D874 K999999
+ORD< D874 K-999999
+ORD> D954 K4000000
+ORD< D1068 K50
+ORD> D1068 K5000
+AND M439
+SET M487
+MOV K1 D1107
+
+; B0104 [S4] axis 7 (Z8): channel still busy from an earlier train (busy flag M8450 ON in the request scan): not started, PFAULT, reason 4
+LD M439
+AND M8450
+ANI M487
+SET M487
+MOV K4 D1107
+
+; B0105 [S4] axis 7 (Z8): block registers: base speed 0, maximum speed := SPEED, acceleration and deceleration time := t, pulse stop command released
+LD M439
+ANI M487
+MOV K0 D8452
+DMOV D914 D8453
+MOV D1068 D8458
+MOV D1068 D8459
+MOV D1068 D1079
+RST M8459
+
+; B0106 [S4] axis 7 (Z8): read back what was written; a register that did not take its value refuses the move: PFAULT, reason 2
+LD<> D8458 D1068
+OR<> D8459 D1068
+ORD<> D8453 D914
+OR<> D8452 K0
+AND M439
+ANI M487
+SET M487
+MOV K2 D1107
+
+; B0107 [S4] axis 7 (Z8): speed and signed relative count handed to the instruction
+LD M439
+ANI M487
+DMOV D914 D1046
+DMOV D874 D1014
+
+; B0108 [S4] axis 7 (Z8): BUSY on a request that was not refused
+LD M439
+ANI M487
+SET M360
+
+; B0109 [S4] axis 7 (Z8): drive while BUSY (rung OFF on abort, stop or fault: a decelerated stop, DOC)
+LD M360
+ANI M455
+ANI M439
+DDRVI D1014 D1046 Y7 Y27
+
+; B0110 [S4] axis 7 (Z8): abort sets the pulse stop command M8459 (block +9; expected to stop the train at once, GUESS)
+LD M455
+SET M8459
+
+; B0111 [S4] axis 7 (Z8): pulse-busy flag seen while BUSY, never in the request scan (the drive rung is OFF in it)
+LD M8450
+AND M360
+ANI M439
+SET M247
+
+; B0112 [S4] axis 7 (Z8): finished = busy flag seen and now gone, still BUSY: FIN
+LD M247
+ANI M8450
+AND M360
+SET M471
+RST M247
+
+; B0113 [S4] axis 7 (Z8): start timeout runs while BUSY and no busy flag seen yet
+LD M360
+ANI M247
+OUT T208 K20
+
+; B0114 [S4] axis 7 (Z8): start timeout expired: PFAULT (pulse engine did not start), reason 3
+LD T208
+SET M487
+MOV K3 D1107
+
+; B0115 [S4] axis 8 (R1): a request or an abort clears the pulse-seen latch
+LD M440
+OR M456
+RST M248
+
+; B0116 [S4] axis 8 (R1): ramp time t = ceil(1000 x SPEED / ACCEL) ms into D1068 (DMUL product in D1064-D1067, low 32 bits used); reason cleared
+LD M440
+MOV K0 D1108
+DMUL D916 K1000 D1064
+DADD D1064 D956 D1064
+DSUB D1064 K1 D1064
+DDIV D1064 D956 D1068
+
+; B0117 [S4] axis 8 (R1): refuse what DDRVI cannot take: SPEED outside 10..200000 Hz, |DELTA| above 999999, ACCEL above 4000000, t outside 50..5000 ms: PFAULT, reason 1
+LDD< D916 K10
+ORD> D916 K200000
+ORD> D876 K999999
+ORD< D876 K-999999
+ORD> D956 K4000000
+ORD< D1068 K50
+ORD> D1068 K5000
+AND M440
+SET M488
+MOV K1 D1108
+
+; B0118 [S4] axis 8 (R1): channel still busy from an earlier train (busy flag M8470 ON in the request scan): not started, PFAULT, reason 4
+LD M440
+AND M8470
+ANI M488
+SET M488
+MOV K4 D1108
+
+; B0119 [S4] axis 8 (R1): block registers: base speed 0, maximum speed := SPEED, acceleration and deceleration time := t, pulse stop command released
+LD M440
+ANI M488
+MOV K0 D8472
+DMOV D916 D8473
+MOV D1068 D8478
+MOV D1068 D8479
+MOV D1068 D1080
+RST M8479
+
+; B0120 [S4] axis 8 (R1): read back what was written; a register that did not take its value refuses the move: PFAULT, reason 2
+LD<> D8478 D1068
+OR<> D8479 D1068
+ORD<> D8473 D916
+OR<> D8472 K0
+AND M440
+ANI M488
+SET M488
+MOV K2 D1108
+
+; B0121 [S4] axis 8 (R1): speed and signed relative count handed to the instruction
+LD M440
+ANI M488
+DMOV D916 D1048
+DMOV D876 D1016
+
+; B0122 [S4] axis 8 (R1): BUSY on a request that was not refused
+LD M440
+ANI M488
+SET M368
+
+; B0123 [S4] axis 8 (R1): drive while BUSY (rung OFF on abort, stop or fault: a decelerated stop, DOC)
+LD M368
+ANI M456
+ANI M440
+DDRVI D1016 D1048 Y10 Y30
+
+; B0124 [S4] axis 8 (R1): abort sets the pulse stop command M8479 (block +9; expected to stop the train at once, GUESS)
+LD M456
+SET M8479
+
+; B0125 [S4] axis 8 (R1): pulse-busy flag seen while BUSY, never in the request scan (the drive rung is OFF in it)
+LD M8470
+AND M368
+ANI M440
+SET M248
+
+; B0126 [S4] axis 8 (R1): finished = busy flag seen and now gone, still BUSY: FIN
+LD M248
+ANI M8470
+AND M368
+SET M472
+RST M248
+
+; B0127 [S4] axis 8 (R1): start timeout runs while BUSY and no busy flag seen yet
+LD M368
+ANI M248
+OUT T209 K20
+
+; B0128 [S4] axis 8 (R1): start timeout expired: PFAULT (pulse engine did not start), reason 3
+LD T209
+SET M488
+MOV K3 D1108
+
+; B0129 [S4] axis 9 (R2): a request or an abort clears the pulse-seen latch
+LD M441
+OR M457
+RST M249
+
+; B0130 [S4] axis 9 (R2): ramp time t = ceil(1000 x SPEED / ACCEL) ms into D1068 (DMUL product in D1064-D1067, low 32 bits used); reason cleared
+LD M441
+MOV K0 D1109
+DMUL D918 K1000 D1064
+DADD D1064 D958 D1064
+DSUB D1064 K1 D1064
+DDIV D1064 D958 D1068
+
+; B0131 [S4] axis 9 (R2): refuse what DDRVI cannot take: SPEED outside 10..200000 Hz, |DELTA| above 999999, ACCEL above 4000000, t outside 50..5000 ms: PFAULT, reason 1
+LDD< D918 K10
+ORD> D918 K200000
+ORD> D878 K999999
+ORD< D878 K-999999
+ORD> D958 K4000000
+ORD< D1068 K50
+ORD> D1068 K5000
+AND M441
+SET M489
+MOV K1 D1109
+
+; B0132 [S4] axis 9 (R2): channel still busy from an earlier train (busy flag M8480 ON in the request scan): not started, PFAULT, reason 4
+LD M441
+AND M8480
+ANI M489
+SET M489
+MOV K4 D1109
+
+; B0133 [S4] axis 9 (R2): block registers: base speed 0, maximum speed := SPEED, acceleration and deceleration time := t, pulse stop command released
+LD M441
+ANI M489
+MOV K0 D8482
+DMOV D918 D8483
+MOV D1068 D8488
+MOV D1068 D8489
+MOV D1068 D1081
+RST M8489
+
+; B0134 [S4] axis 9 (R2): read back what was written; a register that did not take its value refuses the move: PFAULT, reason 2
+LD<> D8488 D1068
+OR<> D8489 D1068
+ORD<> D8483 D918
+OR<> D8482 K0
+AND M441
+ANI M489
+SET M489
+MOV K2 D1109
+
+; B0135 [S4] axis 9 (R2): speed and signed relative count handed to the instruction
+LD M441
+ANI M489
+DMOV D918 D1050
+DMOV D878 D1018
+
+; B0136 [S4] axis 9 (R2): BUSY on a request that was not refused
+LD M441
+ANI M489
+SET M376
+
+; B0137 [S4] axis 9 (R2): drive while BUSY (rung OFF on abort, stop or fault: a decelerated stop, DOC)
+LD M376
+ANI M457
+ANI M441
+DDRVI D1018 D1050 Y11 Y31
+
+; B0138 [S4] axis 9 (R2): abort sets the pulse stop command M8489 (block +9; expected to stop the train at once, GUESS)
+LD M457
+SET M8489
+
+; B0139 [S4] axis 9 (R2): pulse-busy flag seen while BUSY, never in the request scan (the drive rung is OFF in it)
+LD M8480
+AND M376
+ANI M441
+SET M249
+
+; B0140 [S4] axis 9 (R2): finished = busy flag seen and now gone, still BUSY: FIN
+LD M249
+ANI M8480
+AND M376
+SET M473
+RST M249
+
+; B0141 [S4] axis 9 (R2): start timeout runs while BUSY and no busy flag seen yet
+LD M376
+ANI M249
+OUT T210 K20
+
+; B0142 [S4] axis 9 (R2): start timeout expired: PFAULT (pulse engine did not start), reason 3
+LD T210
+SET M489
+MOV K3 D1109
+
+; B0143 [S4] axis 10 (R3): a request or an abort clears the pulse-seen latch
+LD M442
+OR M458
+RST M250
+
+; B0144 [S4] axis 10 (R3): ramp time t = ceil(1000 x SPEED / ACCEL) ms into D1068 (DMUL product in D1064-D1067, low 32 bits used); reason cleared
+LD M442
+MOV K0 D1110
+DMUL D920 K1000 D1064
+DADD D1064 D960 D1064
+DSUB D1064 K1 D1064
+DDIV D1064 D960 D1068
+
+; B0145 [S4] axis 10 (R3): refuse what DDRVI cannot take: SPEED outside 10..200000 Hz, |DELTA| above 999999, ACCEL above 4000000, t outside 50..5000 ms: PFAULT, reason 1
+LDD< D920 K10
+ORD> D920 K200000
+ORD> D880 K999999
+ORD< D880 K-999999
+ORD> D960 K4000000
+ORD< D1068 K50
+ORD> D1068 K5000
+AND M442
+SET M490
+MOV K1 D1110
+
+; B0146 [S4] axis 10 (R3): channel still busy from an earlier train (busy flag M8490 ON in the request scan): not started, PFAULT, reason 4
+LD M442
+AND M8490
+ANI M490
+SET M490
+MOV K4 D1110
+
+; B0147 [S4] axis 10 (R3): block registers: base speed 0, maximum speed := SPEED, acceleration and deceleration time := t, pulse stop command released
+LD M442
+ANI M490
+MOV K0 D8492
+DMOV D920 D8493
+MOV D1068 D8498
+MOV D1068 D8499
+MOV D1068 D1082
+RST M8499
+
+; B0148 [S4] axis 10 (R3): read back what was written; a register that did not take its value refuses the move: PFAULT, reason 2
+LD<> D8498 D1068
+OR<> D8499 D1068
+ORD<> D8493 D920
+OR<> D8492 K0
+AND M442
+ANI M490
+SET M490
+MOV K2 D1110
+
+; B0149 [S4] axis 10 (R3): speed and signed relative count handed to the instruction
+LD M442
+ANI M490
+DMOV D920 D1052
+DMOV D880 D1020
+
+; B0150 [S4] axis 10 (R3): BUSY on a request that was not refused
+LD M442
+ANI M490
+SET M384
+
+; B0151 [S4] axis 10 (R3): drive while BUSY (rung OFF on abort, stop or fault: a decelerated stop, DOC)
+LD M384
+ANI M458
+ANI M442
+DDRVI D1020 D1052 Y12 Y32
+
+; B0152 [S4] axis 10 (R3): abort sets the pulse stop command M8499 (block +9; expected to stop the train at once, GUESS)
+LD M458
+SET M8499
+
+; B0153 [S4] axis 10 (R3): pulse-busy flag seen while BUSY, never in the request scan (the drive rung is OFF in it)
+LD M8490
+AND M384
+ANI M442
+SET M250
+
+; B0154 [S4] axis 10 (R3): finished = busy flag seen and now gone, still BUSY: FIN
+LD M250
+ANI M8490
+AND M384
+SET M474
+RST M250
+
+; B0155 [S4] axis 10 (R3): start timeout runs while BUSY and no busy flag seen yet
+LD M384
+ANI M250
+OUT T211 K20
+
+; B0156 [S4] axis 10 (R3): start timeout expired: PFAULT (pulse engine did not start), reason 3
+LD T211
+SET M490
+MOV K3 D1110
+
+; B0157 [S4] axis 11 (R4): a request or an abort clears the pulse-seen latch
+LD M443
+OR M459
+RST M251
+
+; B0158 [S4] axis 11 (R4): ramp time t = ceil(1000 x SPEED / ACCEL) ms into D1068 (DMUL product in D1064-D1067, low 32 bits used); reason cleared
+LD M443
+MOV K0 D1111
+DMUL D922 K1000 D1064
+DADD D1064 D962 D1064
+DSUB D1064 K1 D1064
+DDIV D1064 D962 D1068
+
+; B0159 [S4] axis 11 (R4): refuse what DDRVI cannot take: SPEED outside 10..200000 Hz, |DELTA| above 999999, ACCEL above 4000000, t outside 50..5000 ms: PFAULT, reason 1
+LDD< D922 K10
+ORD> D922 K200000
+ORD> D882 K999999
+ORD< D882 K-999999
+ORD> D962 K4000000
+ORD< D1068 K50
+ORD> D1068 K5000
+AND M443
+SET M491
+MOV K1 D1111
+
+; B0160 [S4] axis 11 (R4): channel still busy from an earlier train (busy flag M8500 ON in the request scan): not started, PFAULT, reason 4
+LD M443
+AND M8500
+ANI M491
+SET M491
+MOV K4 D1111
+
+; B0161 [S4] axis 11 (R4): block registers: base speed 0, maximum speed := SPEED, acceleration and deceleration time := t, pulse stop command released
+LD M443
+ANI M491
+MOV K0 D8502
+DMOV D922 D8503
+MOV D1068 D8508
+MOV D1068 D8509
+MOV D1068 D1083
+RST M8509
+
+; B0162 [S4] axis 11 (R4): read back what was written; a register that did not take its value refuses the move: PFAULT, reason 2
+LD<> D8508 D1068
+OR<> D8509 D1068
+ORD<> D8503 D922
+OR<> D8502 K0
+AND M443
+ANI M491
+SET M491
+MOV K2 D1111
+
+; B0163 [S4] axis 11 (R4): speed and signed relative count handed to the instruction
+LD M443
+ANI M491
+DMOV D922 D1054
+DMOV D882 D1022
+
+; B0164 [S4] axis 11 (R4): BUSY on a request that was not refused
+LD M443
+ANI M491
+SET M392
+
+; B0165 [S4] axis 11 (R4): drive while BUSY (rung OFF on abort, stop or fault: a decelerated stop, DOC)
+LD M392
+ANI M459
+ANI M443
+DDRVI D1022 D1054 Y13 Y33
+
+; B0166 [S4] axis 11 (R4): abort sets the pulse stop command M8509 (block +9; expected to stop the train at once, GUESS)
+LD M459
+SET M8509
+
+; B0167 [S4] axis 11 (R4): pulse-busy flag seen while BUSY, never in the request scan (the drive rung is OFF in it)
+LD M8500
+AND M392
+ANI M443
+SET M251
+
+; B0168 [S4] axis 11 (R4): finished = busy flag seen and now gone, still BUSY: FIN
+LD M251
+ANI M8500
+AND M392
+SET M475
+RST M251
+
+; B0169 [S4] axis 11 (R4): start timeout runs while BUSY and no busy flag seen yet
+LD M392
+ANI M251
+OUT T212 K20
+
+; B0170 [S4] axis 11 (R4): start timeout expired: PFAULT (pulse engine did not start), reason 3
+LD T212
+SET M491
+MOV K3 D1111
+
+; B0171 [S4] axis 12 (R5): a request or an abort clears the pulse-seen latch
+LD M444
+OR M460
+RST M252
+
+; B0172 [S4] axis 12 (R5): ramp time t = ceil(1000 x SPEED / ACCEL) ms into D1068 (DMUL product in D1064-D1067, low 32 bits used); reason cleared
+LD M444
+MOV K0 D1112
+DMUL D924 K1000 D1064
+DADD D1064 D964 D1064
+DSUB D1064 K1 D1064
+DDIV D1064 D964 D1068
+
+; B0173 [S4] axis 12 (R5): refuse what DDRVI cannot take: SPEED outside 10..200000 Hz, |DELTA| above 999999, ACCEL above 4000000, t outside 50..5000 ms: PFAULT, reason 1
+LDD< D924 K10
+ORD> D924 K200000
+ORD> D884 K999999
+ORD< D884 K-999999
+ORD> D964 K4000000
+ORD< D1068 K50
+ORD> D1068 K5000
+AND M444
+SET M492
+MOV K1 D1112
+
+; B0174 [S4] axis 12 (R5): channel still busy from an earlier train (busy flag M8260 ON in the request scan): not started, PFAULT, reason 4
+LD M444
+AND M8260
+ANI M492
+SET M492
+MOV K4 D1112
+
+; B0175 [S4] axis 12 (R5): block registers: base speed 0, maximum speed := SPEED, acceleration and deceleration time := t, pulse stop command released
+LD M444
+ANI M492
+MOV K0 D8262
+DMOV D924 D8263
+MOV D1068 D8268
+MOV D1068 D8269
+MOV D1068 D1084
+RST M8269
+
+; B0176 [S4] axis 12 (R5): read back what was written; a register that did not take its value refuses the move: PFAULT, reason 2
+LD<> D8268 D1068
+OR<> D8269 D1068
+ORD<> D8263 D924
+OR<> D8262 K0
+AND M444
+ANI M492
+SET M492
+MOV K2 D1112
+
+; B0177 [S4] axis 12 (R5): speed and signed relative count handed to the instruction
+LD M444
+ANI M492
+DMOV D924 D1056
+DMOV D884 D1024
+
+; B0178 [S4] axis 12 (R5): BUSY on a request that was not refused
+LD M444
+ANI M492
+SET M400
+
+; B0179 [S4] axis 12 (R5): drive while BUSY (rung OFF on abort, stop or fault: a decelerated stop, DOC)
+LD M400
+ANI M460
+ANI M444
+DDRVI D1024 D1056 Y14 Y34
+
+; B0180 [S4] axis 12 (R5): abort sets the pulse stop command M8269 (block +9; expected to stop the train at once, GUESS)
+LD M460
+SET M8269
+
+; B0181 [S4] axis 12 (R5): pulse-busy flag seen while BUSY, never in the request scan (the drive rung is OFF in it)
+LD M8260
+AND M400
+ANI M444
+SET M252
+
+; B0182 [S4] axis 12 (R5): finished = busy flag seen and now gone, still BUSY: FIN
+LD M252
+ANI M8260
+AND M400
+SET M476
+RST M252
+
+; B0183 [S4] axis 12 (R5): start timeout runs while BUSY and no busy flag seen yet
+LD M400
+ANI M252
+OUT T213 K20
+
+; B0184 [S4] axis 12 (R5): start timeout expired: PFAULT (pulse engine did not start), reason 3
+LD T213
+SET M492
+MOV K3 D1112
+
+; B0185 [S4] axis 13 (R6): a request or an abort clears the pulse-seen latch
+LD M445
+OR M461
+RST M253
+
+; B0186 [S4] axis 13 (R6): ramp time t = ceil(1000 x SPEED / ACCEL) ms into D1068 (DMUL product in D1064-D1067, low 32 bits used); reason cleared
+LD M445
+MOV K0 D1113
+DMUL D926 K1000 D1064
+DADD D1064 D966 D1064
+DSUB D1064 K1 D1064
+DDIV D1064 D966 D1068
+
+; B0187 [S4] axis 13 (R6): refuse what DDRVI cannot take: SPEED outside 10..200000 Hz, |DELTA| above 999999, ACCEL above 4000000, t outside 50..5000 ms: PFAULT, reason 1
+LDD< D926 K10
+ORD> D926 K200000
+ORD> D886 K999999
+ORD< D886 K-999999
+ORD> D966 K4000000
+ORD< D1068 K50
+ORD> D1068 K5000
+AND M445
+SET M493
+MOV K1 D1113
+
+; B0188 [S4] axis 13 (R6): channel still busy from an earlier train (busy flag M8270 ON in the request scan): not started, PFAULT, reason 4
+LD M445
+AND M8270
+ANI M493
+SET M493
+MOV K4 D1113
+
+; B0189 [S4] axis 13 (R6): block registers: base speed 0, maximum speed := SPEED, acceleration and deceleration time := t, pulse stop command released
+LD M445
+ANI M493
+MOV K0 D8272
+DMOV D926 D8273
+MOV D1068 D8278
+MOV D1068 D8279
+MOV D1068 D1085
+RST M8279
+
+; B0190 [S4] axis 13 (R6): read back what was written; a register that did not take its value refuses the move: PFAULT, reason 2
+LD<> D8278 D1068
+OR<> D8279 D1068
+ORD<> D8273 D926
+OR<> D8272 K0
+AND M445
+ANI M493
+SET M493
+MOV K2 D1113
+
+; B0191 [S4] axis 13 (R6): speed and signed relative count handed to the instruction
+LD M445
+ANI M493
+DMOV D926 D1058
+DMOV D886 D1026
+
+; B0192 [S4] axis 13 (R6): BUSY on a request that was not refused
+LD M445
+ANI M493
+SET M408
+
+; B0193 [S4] axis 13 (R6): drive while BUSY (rung OFF on abort, stop or fault: a decelerated stop, DOC)
+LD M408
+ANI M461
+ANI M445
+DDRVI D1026 D1058 Y15 Y35
+
+; B0194 [S4] axis 13 (R6): abort sets the pulse stop command M8279 (block +9; expected to stop the train at once, GUESS)
+LD M461
+SET M8279
+
+; B0195 [S4] axis 13 (R6): pulse-busy flag seen while BUSY, never in the request scan (the drive rung is OFF in it)
+LD M8270
+AND M408
+ANI M445
+SET M253
+
+; B0196 [S4] axis 13 (R6): finished = busy flag seen and now gone, still BUSY: FIN
+LD M253
+ANI M8270
+AND M408
+SET M477
+RST M253
+
+; B0197 [S4] axis 13 (R6): start timeout runs while BUSY and no busy flag seen yet
+LD M408
+ANI M253
+OUT T214 K20
+
+; B0198 [S4] axis 13 (R6): start timeout expired: PFAULT (pulse engine did not start), reason 3
+LD T214
+SET M493
+MOV K3 D1113
+
+; B0199 [S4] axis 14 (R7): a request or an abort clears the pulse-seen latch
+LD M446
+OR M462
+RST M254
+
+; B0200 [S4] axis 14 (R7): ramp time t = ceil(1000 x SPEED / ACCEL) ms into D1068 (DMUL product in D1064-D1067, low 32 bits used); reason cleared
+LD M446
+MOV K0 D1114
+DMUL D928 K1000 D1064
+DADD D1064 D968 D1064
+DSUB D1064 K1 D1064
+DDIV D1064 D968 D1068
+
+; B0201 [S4] axis 14 (R7): refuse what DDRVI cannot take: SPEED outside 10..200000 Hz, |DELTA| above 999999, ACCEL above 4000000, t outside 50..5000 ms: PFAULT, reason 1
+LDD< D928 K10
+ORD> D928 K200000
+ORD> D888 K999999
+ORD< D888 K-999999
+ORD> D968 K4000000
+ORD< D1068 K50
+ORD> D1068 K5000
+AND M446
+SET M494
+MOV K1 D1114
+
+; B0202 [S4] axis 14 (R7): channel still busy from an earlier train (busy flag M8280 ON in the request scan): not started, PFAULT, reason 4
+LD M446
+AND M8280
+ANI M494
+SET M494
+MOV K4 D1114
+
+; B0203 [S4] axis 14 (R7): block registers: base speed 0, maximum speed := SPEED, acceleration and deceleration time := t, pulse stop command released
+LD M446
+ANI M494
+MOV K0 D8282
+DMOV D928 D8283
+MOV D1068 D8288
+MOV D1068 D8289
+MOV D1068 D1086
+RST M8289
+
+; B0204 [S4] axis 14 (R7): read back what was written; a register that did not take its value refuses the move: PFAULT, reason 2
+LD<> D8288 D1068
+OR<> D8289 D1068
+ORD<> D8283 D928
+OR<> D8282 K0
+AND M446
+ANI M494
+SET M494
+MOV K2 D1114
+
+; B0205 [S4] axis 14 (R7): speed and signed relative count handed to the instruction
+LD M446
+ANI M494
+DMOV D928 D1060
+DMOV D888 D1028
+
+; B0206 [S4] axis 14 (R7): BUSY on a request that was not refused
+LD M446
+ANI M494
+SET M416
+
+; B0207 [S4] axis 14 (R7): drive while BUSY (rung OFF on abort, stop or fault: a decelerated stop, DOC)
+LD M416
+ANI M462
+ANI M446
+DDRVI D1028 D1060 Y16 Y36
+
+; B0208 [S4] axis 14 (R7): abort sets the pulse stop command M8289 (block +9; expected to stop the train at once, GUESS)
+LD M462
+SET M8289
+
+; B0209 [S4] axis 14 (R7): pulse-busy flag seen while BUSY, never in the request scan (the drive rung is OFF in it)
+LD M8280
+AND M416
+ANI M446
+SET M254
+
+; B0210 [S4] axis 14 (R7): finished = busy flag seen and now gone, still BUSY: FIN
+LD M254
+ANI M8280
+AND M416
+SET M478
+RST M254
+
+; B0211 [S4] axis 14 (R7): start timeout runs while BUSY and no busy flag seen yet
+LD M416
+ANI M254
+OUT T215 K20
+
+; B0212 [S4] axis 14 (R7): start timeout expired: PFAULT (pulse engine did not start), reason 3
+LD T215
+SET M494
+MOV K3 D1114
+
+; B0213 [S4] axis 15 (R8): a request or an abort clears the pulse-seen latch
+LD M447
+OR M463
+RST M255
+
+; B0214 [S4] axis 15 (R8): ramp time t = ceil(1000 x SPEED / ACCEL) ms into D1068 (DMUL product in D1064-D1067, low 32 bits used); reason cleared
+LD M447
+MOV K0 D1115
+DMUL D930 K1000 D1064
+DADD D1064 D970 D1064
+DSUB D1064 K1 D1064
+DDIV D1064 D970 D1068
+
+; B0215 [S4] axis 15 (R8): refuse what DDRVI cannot take: SPEED outside 10..200000 Hz, |DELTA| above 999999, ACCEL above 4000000, t outside 50..5000 ms: PFAULT, reason 1
+LDD< D930 K10
+ORD> D930 K200000
+ORD> D890 K999999
+ORD< D890 K-999999
+ORD> D970 K4000000
+ORD< D1068 K50
+ORD> D1068 K5000
+AND M447
+SET M495
+MOV K1 D1115
+
+; B0216 [S4] axis 15 (R8): channel still busy from an earlier train (busy flag M8290 ON in the request scan): not started, PFAULT, reason 4
+LD M447
+AND M8290
+ANI M495
+SET M495
+MOV K4 D1115
+
+; B0217 [S4] axis 15 (R8): block registers: base speed 0, maximum speed := SPEED, acceleration and deceleration time := t, pulse stop command released
+LD M447
+ANI M495
+MOV K0 D8292
+DMOV D930 D8293
+MOV D1068 D8298
+MOV D1068 D8299
+MOV D1068 D1087
+RST M8299
+
+; B0218 [S4] axis 15 (R8): read back what was written; a register that did not take its value refuses the move: PFAULT, reason 2
+LD<> D8298 D1068
+OR<> D8299 D1068
+ORD<> D8293 D930
+OR<> D8292 K0
+AND M447
+ANI M495
+SET M495
+MOV K2 D1115
+
+; B0219 [S4] axis 15 (R8): speed and signed relative count handed to the instruction
+LD M447
+ANI M495
+DMOV D930 D1062
+DMOV D890 D1030
+
+; B0220 [S4] axis 15 (R8): BUSY on a request that was not refused
+LD M447
+ANI M495
+SET M424
+
+; B0221 [S4] axis 15 (R8): drive while BUSY (rung OFF on abort, stop or fault: a decelerated stop, DOC)
+LD M424
+ANI M463
+ANI M447
+DDRVI D1030 D1062 Y17 Y37
+
+; B0222 [S4] axis 15 (R8): abort sets the pulse stop command M8299 (block +9; expected to stop the train at once, GUESS)
+LD M463
+SET M8299
+
+; B0223 [S4] axis 15 (R8): pulse-busy flag seen while BUSY, never in the request scan (the drive rung is OFF in it)
+LD M8290
+AND M424
+ANI M447
+SET M255
+
+; B0224 [S4] axis 15 (R8): finished = busy flag seen and now gone, still BUSY: FIN
+LD M255
+ANI M8290
+AND M424
+SET M479
+RST M255
+
+; B0225 [S4] axis 15 (R8): start timeout runs while BUSY and no busy flag seen yet
+LD M424
+ANI M255
+OUT T216 K20
+
+; B0226 [S4] axis 15 (R8): start timeout expired: PFAULT (pulse engine did not start), reason 3
+LD T216
+SET M495
+MOV K3 D1115
+
+; B0227 [S4] fault condition still present while any start timeout is expired
+LD T201
+OR T202
+OR T203
+OR T204
+OR T205
+OR T206
+OR T207
+OR T208
+OR T209
+OR T210
+OR T211
+OR T212
+OR T213
+OR T214
+OR T215
+OR T216
+OUT M47
+
+; end of generated module B
+;@B_INSERT_END
+
+; ----------------------------------------------------------------------------------------------
+; STAGE 4b: COMPLETIONS from module B (A forces BUSY 0, sets DONE, adds the delta to the count)
+
+; R0370 [S4b] axis 0 finished: count += delta, DONE, BUSY 0
+LD M464
+DADD D670 D860 D670
+SET M305
+RST M304
+
+; R0371 [S4b] axis 1 finished: count += delta, DONE, BUSY 0
+LD M465
+DADD D672 D862 D672
+SET M313
+RST M312
+
+; R0372 [S4b] axis 2 finished: count += delta, DONE, BUSY 0
+LD M466
+DADD D674 D864 D674
+SET M321
+RST M320
+
+; R0373 [S4b] axis 3 finished: count += delta, DONE, BUSY 0
+LD M467
+DADD D676 D866 D676
+SET M329
+RST M328
+
+; R0374 [S4b] axis 4 finished: count += delta, DONE, BUSY 0
+LD M468
+DADD D678 D868 D678
+SET M337
+RST M336
+
+; R0375 [S4b] axis 5 finished: count += delta, DONE, BUSY 0
+LD M469
+DADD D680 D870 D680
+SET M345
+RST M344
+
+; R0376 [S4b] axis 6 finished: count += delta, DONE, BUSY 0
+LD M470
+DADD D682 D872 D682
+SET M353
+RST M352
+
+; R0377 [S4b] axis 7 finished: count += delta, DONE, BUSY 0
+LD M471
+DADD D684 D874 D684
+SET M361
+RST M360
+
+; R0378 [S4b] axis 8 finished: count += delta, DONE, BUSY 0
+LD M472
+DADD D686 D876 D686
+SET M369
+RST M368
+
+; R0379 [S4b] axis 9 finished: count += delta, DONE, BUSY 0
+LD M473
+DADD D688 D878 D688
+SET M377
+RST M376
+
+; R0380 [S4b] axis 10 finished: count += delta, DONE, BUSY 0
+LD M474
+DADD D690 D880 D690
+SET M385
+RST M384
+
+; R0381 [S4b] axis 11 finished: count += delta, DONE, BUSY 0
+LD M475
+DADD D692 D882 D692
+SET M393
+RST M392
+
+; R0382 [S4b] axis 12 finished: count += delta, DONE, BUSY 0
+LD M476
+DADD D694 D884 D694
+SET M401
+RST M400
+
+; R0383 [S4b] axis 13 finished: count += delta, DONE, BUSY 0
+LD M477
+DADD D696 D886 D696
+SET M409
+RST M408
+
+; R0384 [S4b] axis 14 finished: count += delta, DONE, BUSY 0
+LD M478
+DADD D698 D888 D698
+SET M417
+RST M416
+
+; R0385 [S4b] axis 15 finished: count += delta, DONE, BUSY 0
+LD M479
+DADD D700 D890 D700
+SET M425
+RST M424
+
+; R0386 [S4b] module B finish flags consumed
+LD M8000
+MOV K0 K4M464
+
+; R0387 [S4b] DONE_SEQ scratch: max age = -1, none busy
+LD M8000
+MOV K-1 D739
+RST M48
+
+; R0388 [S4b] axis 0: age of its move in SEQ steps (busy or request pending)
+LD M304
+OR M432
+SUB D607 D710 D740
+
+; R0389 [S4b] axis 0: keep the oldest
+LD M304
+OR M432
+AND> D740 D739
+MOV D740 D739
+SET M48
+
+; R0390 [S4b] axis 1: age of its move in SEQ steps (busy or request pending)
+LD M312
+OR M433
+SUB D607 D711 D740
+
+; R0391 [S4b] axis 1: keep the oldest
+LD M312
+OR M433
+AND> D740 D739
+MOV D740 D739
+SET M48
+
+; R0392 [S4b] axis 2: age of its move in SEQ steps (busy or request pending)
+LD M320
+OR M434
+SUB D607 D712 D740
+
+; R0393 [S4b] axis 2: keep the oldest
+LD M320
+OR M434
+AND> D740 D739
+MOV D740 D739
+SET M48
+
+; R0394 [S4b] axis 3: age of its move in SEQ steps (busy or request pending)
+LD M328
+OR M435
+SUB D607 D713 D740
+
+; R0395 [S4b] axis 3: keep the oldest
+LD M328
+OR M435
+AND> D740 D739
+MOV D740 D739
+SET M48
+
+; R0396 [S4b] axis 4: age of its move in SEQ steps (busy or request pending)
+LD M336
+OR M436
+SUB D607 D714 D740
+
+; R0397 [S4b] axis 4: keep the oldest
+LD M336
+OR M436
+AND> D740 D739
+MOV D740 D739
+SET M48
+
+; R0398 [S4b] axis 5: age of its move in SEQ steps (busy or request pending)
+LD M344
+OR M437
+SUB D607 D715 D740
+
+; R0399 [S4b] axis 5: keep the oldest
+LD M344
+OR M437
+AND> D740 D739
+MOV D740 D739
+SET M48
+
+; R0400 [S4b] axis 6: age of its move in SEQ steps (busy or request pending)
+LD M352
+OR M438
+SUB D607 D716 D740
+
+; R0401 [S4b] axis 6: keep the oldest
+LD M352
+OR M438
+AND> D740 D739
+MOV D740 D739
+SET M48
+
+; R0402 [S4b] axis 7: age of its move in SEQ steps (busy or request pending)
+LD M360
+OR M439
+SUB D607 D717 D740
+
+; R0403 [S4b] axis 7: keep the oldest
+LD M360
+OR M439
+AND> D740 D739
+MOV D740 D739
+SET M48
+
+; R0404 [S4b] axis 8: age of its move in SEQ steps (busy or request pending)
+LD M368
+OR M440
+SUB D607 D718 D740
+
+; R0405 [S4b] axis 8: keep the oldest
+LD M368
+OR M440
+AND> D740 D739
+MOV D740 D739
+SET M48
+
+; R0406 [S4b] axis 9: age of its move in SEQ steps (busy or request pending)
+LD M376
+OR M441
+SUB D607 D719 D740
+
+; R0407 [S4b] axis 9: keep the oldest
+LD M376
+OR M441
+AND> D740 D739
+MOV D740 D739
+SET M48
+
+; R0408 [S4b] axis 10: age of its move in SEQ steps (busy or request pending)
+LD M384
+OR M442
+SUB D607 D720 D740
+
+; R0409 [S4b] axis 10: keep the oldest
+LD M384
+OR M442
+AND> D740 D739
+MOV D740 D739
+SET M48
+
+; R0410 [S4b] axis 11: age of its move in SEQ steps (busy or request pending)
+LD M392
+OR M443
+SUB D607 D721 D740
+
+; R0411 [S4b] axis 11: keep the oldest
+LD M392
+OR M443
+AND> D740 D739
+MOV D740 D739
+SET M48
+
+; R0412 [S4b] axis 12: age of its move in SEQ steps (busy or request pending)
+LD M400
+OR M444
+SUB D607 D722 D740
+
+; R0413 [S4b] axis 12: keep the oldest
+LD M400
+OR M444
+AND> D740 D739
+MOV D740 D739
+SET M48
+
+; R0414 [S4b] axis 13: age of its move in SEQ steps (busy or request pending)
+LD M408
+OR M445
+SUB D607 D723 D740
+
+; R0415 [S4b] axis 13: keep the oldest
+LD M408
+OR M445
+AND> D740 D739
+MOV D740 D739
+SET M48
+
+; R0416 [S4b] axis 14: age of its move in SEQ steps (busy or request pending)
+LD M416
+OR M446
+SUB D607 D724 D740
+
+; R0417 [S4b] axis 14: keep the oldest
+LD M416
+OR M446
+AND> D740 D739
+MOV D740 D739
+SET M48
+
+; R0418 [S4b] axis 15: age of its move in SEQ steps (busy or request pending)
+LD M424
+OR M447
+SUB D607 D725 D740
+
+; R0419 [S4b] axis 15: keep the oldest
+LD M424
+OR M447
+AND> D740 D739
+MOV D740 D739
+SET M48
+
+; R0420 [S4b] DONE_SEQ = oldest unfinished SEQ - 1
+LD M48
+SUB D607 D739 D611
+DEC D611
+
+; R0421 [S4b] DONE_SEQ = ACK_SEQ when nothing is unfinished
+LDI M48
+MOV D607 D611
+
+; ----------------------------------------------------------------------------------------------
+; STAGE 5: PUBLISH. Masters are private; the published words are write-only mirrors. Result group order is binding.
+
+; R0422 [S5] constants: IF_MAGIC, IF_VERSION, LAYOUT_ID
+LD M8000
+MOV H4850 D101
+MOV K1 D102
+MOV K405 D103
+
+; R0423 [S5] CAP words D128-D135 from the CAP constants
+LD M8000
+DMOV D980 D128
+DMOV D982 D130
+DMOV D984 D132
+DMOV D986 D134
+
+; R0424 [S5] STATE: RUN_ALIVE on, bits M0-M7 to D104
+LD M8000
+OUT M0
+MOV K2M0 D104
+
+; R0425 [S5] BUSY bit of axis 0 to the mask group
+LD M304
+OUT M104
+
+; R0426 [S5] FAULT bit of axis 0 to the mask group
+LD M308
+OUT M120
+
+; R0427 [S5] BUSY bit of axis 1 to the mask group
+LD M312
+OUT M105
+
+; R0428 [S5] FAULT bit of axis 1 to the mask group
+LD M316
+OUT M121
+
+; R0429 [S5] BUSY bit of axis 2 to the mask group
+LD M320
+OUT M106
+
+; R0430 [S5] FAULT bit of axis 2 to the mask group
+LD M324
+OUT M122
+
+; R0431 [S5] BUSY bit of axis 3 to the mask group
+LD M328
+OUT M107
+
+; R0432 [S5] FAULT bit of axis 3 to the mask group
+LD M332
+OUT M123
+
+; R0433 [S5] BUSY bit of axis 4 to the mask group
+LD M336
+OUT M108
+
+; R0434 [S5] FAULT bit of axis 4 to the mask group
+LD M340
+OUT M124
+
+; R0435 [S5] BUSY bit of axis 5 to the mask group
+LD M344
+OUT M109
+
+; R0436 [S5] FAULT bit of axis 5 to the mask group
+LD M348
+OUT M125
+
+; R0437 [S5] BUSY bit of axis 6 to the mask group
+LD M352
+OUT M110
+
+; R0438 [S5] FAULT bit of axis 6 to the mask group
+LD M356
+OUT M126
+
+; R0439 [S5] BUSY bit of axis 7 to the mask group
+LD M360
+OUT M111
+
+; R0440 [S5] FAULT bit of axis 7 to the mask group
+LD M364
+OUT M127
+
+; R0441 [S5] BUSY bit of axis 8 to the mask group
+LD M368
+OUT M112
+
+; R0442 [S5] FAULT bit of axis 8 to the mask group
+LD M372
+OUT M128
+
+; R0443 [S5] BUSY bit of axis 9 to the mask group
+LD M376
+OUT M113
+
+; R0444 [S5] FAULT bit of axis 9 to the mask group
+LD M380
+OUT M129
+
+; R0445 [S5] BUSY bit of axis 10 to the mask group
+LD M384
+OUT M114
+
+; R0446 [S5] FAULT bit of axis 10 to the mask group
+LD M388
+OUT M130
+
+; R0447 [S5] BUSY bit of axis 11 to the mask group
+LD M392
+OUT M115
+
+; R0448 [S5] FAULT bit of axis 11 to the mask group
+LD M396
+OUT M131
+
+; R0449 [S5] BUSY bit of axis 12 to the mask group
+LD M400
+OUT M116
+
+; R0450 [S5] FAULT bit of axis 12 to the mask group
+LD M404
+OUT M132
+
+; R0451 [S5] BUSY bit of axis 13 to the mask group
+LD M408
+OUT M117
+
+; R0452 [S5] FAULT bit of axis 13 to the mask group
+LD M412
+OUT M133
+
+; R0453 [S5] BUSY bit of axis 14 to the mask group
+LD M416
+OUT M118
+
+; R0454 [S5] FAULT bit of axis 14 to the mask group
+LD M420
+OUT M134
+
+; R0455 [S5] BUSY bit of axis 15 to the mask group
+LD M424
+OUT M119
+
+; R0456 [S5] FAULT bit of axis 15 to the mask group
+LD M428
+OUT M135
+
+; R0457 [S5] AXIS_BUSY_MASK and AXIS_FAULT_MASK masters
+LD M8000
+MOV K4M104 D619
+MOV K4M120 D620
+
+; R0458 [S5] VALVE_STATE master = read-back of Y40-Y47 (output image, not coil, not air)
+LD M8000
+MOV K2Y40 D622
+
+; R0459 [S5] status words except the result group (D105 D106 D113-D123)
+LD M8000
+MOV D605 D105
+MOV D606 D106
+MOV D613 D113
+MOV D614 D114
+MOV D615 D115
+MOV D616 D116
+MOV D617 D117
+MOV D618 D118
+MOV D619 D119
+MOV D620 D120
+MOV D621 D121
+MOV D622 D122
+MOV D623 D123
+
+; R0460 [S5] AX_STATUS axis 0: STATE, ERR, COUNT
+LD M8000
+MOV K2M304 D306
+MOV D650 D307
+DMOV D670 D308
+
+; R0461 [S5] AX_STATUS axis 1: STATE, ERR, COUNT
+LD M8000
+MOV K2M312 D310
+MOV D651 D311
+DMOV D672 D312
+
+; R0462 [S5] AX_STATUS axis 2: STATE, ERR, COUNT
+LD M8000
+MOV K2M320 D314
+MOV D652 D315
+DMOV D674 D316
+
+; R0463 [S5] AX_STATUS axis 3: STATE, ERR, COUNT
+LD M8000
+MOV K2M328 D318
+MOV D653 D319
+DMOV D676 D320
+
+; R0464 [S5] AX_STATUS axis 4: STATE, ERR, COUNT
+LD M8000
+MOV K2M336 D322
+MOV D654 D323
+DMOV D678 D324
+
+; R0465 [S5] AX_STATUS axis 5: STATE, ERR, COUNT
+LD M8000
+MOV K2M344 D326
+MOV D655 D327
+DMOV D680 D328
+
+; R0466 [S5] AX_STATUS axis 6: STATE, ERR, COUNT
+LD M8000
+MOV K2M352 D330
+MOV D656 D331
+DMOV D682 D332
+
+; R0467 [S5] AX_STATUS axis 7: STATE, ERR, COUNT
+LD M8000
+MOV K2M360 D334
+MOV D657 D335
+DMOV D684 D336
+
+; R0468 [S5] AX_STATUS axis 8: STATE, ERR, COUNT
+LD M8000
+MOV K2M368 D338
+MOV D658 D339
+DMOV D686 D340
+
+; R0469 [S5] AX_STATUS axis 9: STATE, ERR, COUNT
+LD M8000
+MOV K2M376 D342
+MOV D659 D343
+DMOV D688 D344
+
+; R0470 [S5] AX_STATUS axis 10: STATE, ERR, COUNT
+LD M8000
+MOV K2M384 D346
+MOV D660 D347
+DMOV D690 D348
+
+; R0471 [S5] AX_STATUS axis 11: STATE, ERR, COUNT
+LD M8000
+MOV K2M392 D350
+MOV D661 D351
+DMOV D692 D352
+
+; R0472 [S5] AX_STATUS axis 12: STATE, ERR, COUNT
+LD M8000
+MOV K2M400 D354
+MOV D662 D355
+DMOV D694 D356
+
+; R0473 [S5] AX_STATUS axis 13: STATE, ERR, COUNT
+LD M8000
+MOV K2M408 D358
+MOV D663 D359
+DMOV D696 D360
+
+; R0474 [S5] AX_STATUS axis 14: STATE, ERR, COUNT
+LD M8000
+MOV K2M416 D362
+MOV D664 D363
+DMOV D698 D364
+
+; R0475 [S5] AX_STATUS axis 15: STATE, ERR, COUNT
+LD M8000
+MOV K2M424 D366
+MOV D665 D367
+DMOV D700 D368
+
+; R0476 [S5] result group in binding order: ACK_STATUS, LAST_ERROR, ERROR_AXIS, DONE_SEQ, REJECT_SEQ, ACK_SEQ last
+LD M8000
+MOV D608 D108
+MOV D609 D109
+MOV D610 D110
+MOV D611 D111
+MOV D612 D112
+MOV D607 D107
+
+; R0477 [S5] PLC_HB: +1 every scan, the very last write
+LD M8000
+INC D600
+MOV D600 D100
+
+; END: last instruction of the program. Not a rung. GX Works2 will not convert a program that lacks it, and nothing may follow it.
+END

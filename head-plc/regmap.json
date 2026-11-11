@@ -1,0 +1,1708 @@
+{
+ "_status": "PROPOSAL. Never compiled, never run on any PLC. DECIDED 2026-11-01, NOT FITTED, NOT POWERED. Design values labelled GUESS are to be tuned on the bench. Authoritative for every address and number; head-plc/INTERFACE.md explains it and its tables are generated from this file.",
+ "_tags": "CONFIRMED (source named), INFERRED, GUESS, UNKNOWN, PROPOSAL (a design choice of this contract), CLONE-DEPENDENT (the clone decides; nobody has the fact), ASSUMPTION (the contract needs it and the bench must prove it).",
+ "schema": "head-plc-regmap/1",
+ "contract": {
+  "name": "HRI",
+  "version": 1,
+  "magic": 18512,
+  "layout_id": 405,
+  "status": "PROPOSAL"
+ },
+ "device": {
+  "d_lo": 100,
+  "d_hi": 399,
+  "special_from": 8000,
+  "word_bits": 16,
+  "word32_order": "low_word_first",
+  "latched_class_range": {
+   "lo": 200,
+   "hi": 511,
+   "tag": "PRECEDENT: another clone family's manual (Amsamotion FX3U-M32M). This board: UNKNOWN."
+  },
+  "retention": "UNKNOWN",
+  "transport": "Protocol-neutral D numbers. The transport maps D n to a Modbus holding register or an MC device. Mapping UNKNOWN until the seller proves the protocol.",
+  "axis_index": "0-7 = Z1-Z8, 8-15 = R1-R8; axis mask bit a = axis a",
+  "z_sign": "Z counts: 0 = operator zero at the top, negative = down, positive = up (vendor wire convention, z_down_sign = -1, webui-server.ps1:2994, observed 2026-10-16). INFERRED to hold behind the PLC; re-proven at gate G8."
+ },
+ "registers": [
+  {
+   "name": "PLC_HB",
+   "addr": 100,
+   "width": 1,
+   "type": "u16",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Heartbeat. +1 (mod 65536) every scan, written last in the scan. The same value in two polls 100 ms apart means the PLC is not scanning or the image is stale.",
+   "default": 0
+  },
+  {
+   "name": "IF_MAGIC",
+   "addr": 101,
+   "width": 1,
+   "type": "u16",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Constant 0x4850 ('HP'). Anything else: the host is not talking to this contract.",
+   "default": 18512,
+   "constant": true
+  },
+  {
+   "name": "IF_VERSION",
+   "addr": 102,
+   "width": 1,
+   "type": "u16",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Constant 1. Bumped on any change that is not backward compatible.",
+   "default": 1,
+   "constant": true
+  },
+  {
+   "name": "LAYOUT_ID",
+   "addr": 103,
+   "width": 1,
+   "type": "u16",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Constant. CRC-16/CCITT-FALSE of the layout, equal to contract.layout_id. The host refuses to ARM on a mismatch with its own regmap.json.",
+   "default": 405,
+   "constant": true
+  },
+  {
+   "name": "STATE",
+   "addr": 104,
+   "width": 1,
+   "type": "bits",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "State bits (bitfield state). Init writes STOP_LATCHED; the publish of the same scan adds RUN_ALIVE, so the first host read sees 0x0003.",
+   "default": 2,
+   "ref": "bitfield:state"
+  },
+  {
+   "name": "STOP_CAUSE",
+   "addr": 105,
+   "width": 1,
+   "type": "enum",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Why the stop is latched; the first cause is kept until CLEAR_FAULT. 0 only while no stop is latched. After the first scan: BOOT.",
+   "default": 1,
+   "ref": "enum:stop_cause"
+  },
+  {
+   "name": "FAULT_CODE",
+   "addr": 106,
+   "width": 1,
+   "type": "enum",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Latched fault detail, first kept until CLEAR_FAULT. 0 = none.",
+   "default": 0,
+   "ref": "enum:fault_code"
+  },
+  {
+   "name": "ACK_SEQ",
+   "addr": 107,
+   "width": 1,
+   "type": "u16",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Last mailbox SEQ consumed in order, accepted or rejected. Written last of the result group. 0 after boot.",
+   "default": 0
+  },
+  {
+   "name": "ACK_STATUS",
+   "addr": 108,
+   "width": 1,
+   "type": "enum",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Result of the command ACK_SEQ names: 0 none, 1 accepted, 2 rejected.",
+   "default": 0,
+   "ref": "enum:ack_status"
+  },
+  {
+   "name": "LAST_ERROR",
+   "addr": 109,
+   "width": 1,
+   "type": "u16",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Reason for the last rejection (errors table). 0 when the last consumed command was accepted. Written only together with ACK_SEQ, when a command is consumed.",
+   "default": 0
+  },
+  {
+   "name": "ERROR_AXIS",
+   "addr": 110,
+   "width": 1,
+   "type": "u16",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Axis index 0-15 that caused the last rejection, 0xFFFF when the reason is not axis-specific or the command was accepted. Written with LAST_ERROR.",
+   "default": 65535
+  },
+  {
+   "name": "DONE_SEQ",
+   "addr": 111,
+   "width": 1,
+   "type": "u16",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Highest SEQ such that that command and every earlier consumed command have finished (a rejected command finishes at once). Finished is not arrived: see the axis flags.",
+   "default": 0
+  },
+  {
+   "name": "REJECT_SEQ",
+   "addr": 112,
+   "width": 1,
+   "type": "u16",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Last SEQ that was not consumed because it was neither ACK_SEQ nor ACK_SEQ+1 (the SEQ_GAP condition). Never advances ACK_SEQ and never touches LAST_ERROR.",
+   "default": 0
+  },
+  {
+   "name": "STOP_EPOCH",
+   "addr": 113,
+   "width": 1,
+   "type": "u16",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Counts stop events (every consumed STOP_REQ, every accepted STOP_ALL, every watchdog trip, every fault latch). The first scan sets 1. CLEAR_FAULT must echo the value the host last read.",
+   "default": 1
+  },
+  {
+   "name": "STOP_REQ_COUNT",
+   "addr": 114,
+   "width": 1,
+   "type": "u16",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Number of STOP_REQ values consumed since boot (mod 65536). Lets the stop door confirm its own write was seen.",
+   "default": 0
+  },
+  {
+   "name": "BOOT_COUNT",
+   "addr": 115,
+   "width": 1,
+   "type": "u16",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Copy of BOOT_COUNT_LATCHED, refreshed every scan so one poll block holds it. Retention UNKNOWN: the value may be 1 after every boot, so it is never the only restart signal.",
+   "default": 0
+  },
+  {
+   "name": "HOST_HB_AGE_MS",
+   "addr": 116,
+   "width": 1,
+   "type": "u16",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Milliseconds since HOST_HB last changed, saturating at 65535. Resolution no coarser than 10 ms (CLONE-DEPENDENT timer).",
+   "default": 0
+  },
+  {
+   "name": "ACTIVE_WDOG_MS",
+   "addr": 117,
+   "width": 1,
+   "type": "u16",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Host-watchdog window in force: the default until the first ARM, afterwards the value ARM latched.",
+   "default": 500
+  },
+  {
+   "name": "ACTIVE_VALVE_POLICY",
+   "addr": 118,
+   "width": 1,
+   "type": "enum",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Valve policy in force on a stop: default until the first ARM, afterwards the value ARM latched. PENDING OWNER DECISION (see CFG_VALVE_POLICY).",
+   "default": 0,
+   "ref": "enum:valve_policy"
+  },
+  {
+   "name": "AXIS_BUSY_MASK",
+   "addr": 119,
+   "width": 1,
+   "type": "bits",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Bit a = axis a is issuing pulses. Mirrors the BUSY bit of AX_STATUS[a].STATE.",
+   "default": 0
+  },
+  {
+   "name": "AXIS_FAULT_MASK",
+   "addr": 120,
+   "width": 1,
+   "type": "bits",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Bit a = axis a has a latched fault. Mirrors the FAULT bit of AX_STATUS[a].STATE.",
+   "default": 0
+  },
+  {
+   "name": "VALVE_CMD",
+   "addr": 121,
+   "width": 1,
+   "type": "bits",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Bit n = vacuum valve of nozzle n+1 commanded ON by the last accepted VALVE_SET. Bits 8-15 always 0. Cleared by a stop under the drop policy. First scan: see section 5.3.",
+   "default": 0
+  },
+  {
+   "name": "VALVE_STATE",
+   "addr": 122,
+   "width": 1,
+   "type": "bits",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Ladder read-back of the 8 valve output points. An output image: not coil voltage, not coil current, not vacuum, not air state. Bit n = nozzle n+1.",
+   "default": 0
+  },
+  {
+   "name": "Z_HOME_RAW",
+   "addr": 123,
+   "width": 1,
+   "type": "bits",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_status",
+   "meaning": "Raw input image of the 8 Z home inputs. Bit n = Z(n+1), 1 = the input point is ON. Sensor type and polarity UNKNOWN, so 1 does not mean 'at home'. Which X point feeds which bit is in the ladder I/O table.",
+   "default": 0
+  },
+  {
+   "name": "CAP_Z_MAX_SPEED",
+   "addr": 128,
+   "width": 2,
+   "type": "u32",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_caps",
+   "meaning": "Ladder ceiling, pulses/s, compiled in after bench T5 to T7. 0 = not measured: ARM is refused (CONFIG_INVALID) while any CAP is 0.",
+   "default": 0
+  },
+  {
+   "name": "CAP_Z_MAX_ACCEL",
+   "addr": 130,
+   "width": 2,
+   "type": "u32",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_caps",
+   "meaning": "Ladder ceiling, pulses/s^2, in the host-facing unit. 0 = not measured.",
+   "default": 0
+  },
+  {
+   "name": "CAP_R_MAX_SPEED",
+   "addr": 132,
+   "width": 2,
+   "type": "u32",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_caps",
+   "meaning": "Ladder ceiling, pulses/s. 0 = not measured.",
+   "default": 0
+  },
+  {
+   "name": "CAP_R_MAX_ACCEL",
+   "addr": 134,
+   "width": 2,
+   "type": "u32",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "plc_caps",
+   "meaning": "Ladder ceiling, pulses/s^2. 0 = not measured.",
+   "default": 0
+  },
+  {
+   "name": "HOST_HB",
+   "addr": 140,
+   "width": 1,
+   "type": "u16",
+   "access": "host",
+   "writer": "link_worker",
+   "block": "host_session",
+   "meaning": "Host heartbeat. The link worker adds 1 (mod 65536) every period. Any change counts as alive; rewriting the same value counts as silence.",
+   "default": 0
+  },
+  {
+   "name": "STOP_REQ",
+   "addr": 141,
+   "width": 1,
+   "type": "u16",
+   "access": "host_any",
+   "writer": "any_host_connection",
+   "block": "host_session",
+   "meaning": "Dedicated stop (STOP_ALL as one word, no mailbox, no SEQ). Any host connection writes a nonzero value (contract value 1) with one single-register write. Nobody writes 0. The ladder consumes it by subtracting the value it read, so a write that lands during the scan is not lost.",
+   "default": 0
+  },
+  {
+   "name": "CFG_VALVE_POLICY",
+   "addr": 144,
+   "width": 1,
+   "type": "enum",
+   "access": "host",
+   "writer": "request_thread",
+   "block": "host_config",
+   "meaning": "What a stop does to the vacuum valves: 0 hold (leave as they are), 1 drop (all OFF). Default 0 because the repo's stop leaves a held part held (webui-server.ps1:8444-8445). PENDING OWNER DECISION. Latched at ARM.",
+   "default": 0,
+   "ref": "enum:valve_policy",
+   "status": "PENDING OWNER DECISION"
+  },
+  {
+   "name": "CFG_WDOG_MS",
+   "addr": 145,
+   "width": 1,
+   "type": "u16",
+   "access": "host",
+   "writer": "request_thread",
+   "block": "host_config",
+   "meaning": "Requested host-watchdog window in ms, 200 to 5000 (GUESS). Latched at ARM.",
+   "default": 500
+  },
+  {
+   "name": "CFG_Z_LIMIT_LO",
+   "addr": 146,
+   "width": 2,
+   "type": "i32",
+   "access": "host",
+   "writer": "request_thread",
+   "block": "host_config",
+   "meaning": "Z soft limit, deepest allowed commanded count, pulses. Default -4200 = 42.0 mm x 100 pulses/mm with down negative (webui-server.ps1:2992-2994). HOST-SIDE DUPLICATE, not a controller-enforced limit. Latched at ARM.",
+   "default": -4200
+  },
+  {
+   "name": "CFG_Z_LIMIT_HI",
+   "addr": 148,
+   "width": 2,
+   "type": "i32",
+   "access": "host",
+   "writer": "request_thread",
+   "block": "host_config",
+   "meaning": "Z soft limit, highest allowed commanded count (the top), pulses. Default 0. Same status as CFG_Z_LIMIT_LO.",
+   "default": 0
+  },
+  {
+   "name": "CFG_Z_MAX_SPEED",
+   "addr": 150,
+   "width": 2,
+   "type": "u32",
+   "access": "host",
+   "writer": "request_thread",
+   "block": "host_config",
+   "meaning": "Requested Z speed ceiling, pulses/s. 0 = unset: ARM refused. Must be <= CAP_Z_MAX_SPEED. Latched at ARM.",
+   "default": 0
+  },
+  {
+   "name": "CFG_Z_MAX_ACCEL",
+   "addr": 152,
+   "width": 2,
+   "type": "u32",
+   "access": "host",
+   "writer": "request_thread",
+   "block": "host_config",
+   "meaning": "Requested Z accel ceiling, pulses/s^2. 0 = unset. Must be <= CAP_Z_MAX_ACCEL.",
+   "default": 0
+  },
+  {
+   "name": "CFG_R_MAX_SPEED",
+   "addr": 154,
+   "width": 2,
+   "type": "u32",
+   "access": "host",
+   "writer": "request_thread",
+   "block": "host_config",
+   "meaning": "Requested R speed ceiling, pulses/s. 0 = unset. Must be <= CAP_R_MAX_SPEED.",
+   "default": 0
+  },
+  {
+   "name": "CFG_R_MAX_ACCEL",
+   "addr": 156,
+   "width": 2,
+   "type": "u32",
+   "access": "host",
+   "writer": "request_thread",
+   "block": "host_config",
+   "meaning": "Requested R accel ceiling, pulses/s^2. 0 = unset. Must be <= CAP_R_MAX_ACCEL.",
+   "default": 0
+  },
+  {
+   "name": "CFG_CHECK",
+   "addr": 158,
+   "width": 1,
+   "type": "u16",
+   "access": "host",
+   "writer": "request_thread",
+   "block": "host_config",
+   "meaning": "Check word over D144 to D157 in address order (check_word algorithm). Verified at ARM only.",
+   "default": 0
+  },
+  {
+   "name": "MB_OPCODE",
+   "addr": 160,
+   "width": 1,
+   "type": "u16",
+   "access": "host",
+   "writer": "request_thread",
+   "block": "host_mailbox",
+   "meaning": "Opcode (opcodes table). 0 = NOP, so a zeroed mailbox is a NOP.",
+   "default": 0
+  },
+  {
+   "name": "MB_AXIS_MASK",
+   "addr": 161,
+   "width": 1,
+   "type": "bits",
+   "access": "host",
+   "writer": "request_thread",
+   "block": "host_mailbox",
+   "meaning": "Bit a = axis a takes part (MOVE_ABS, MOVE_REL, SET_COUNT). Other opcodes ignore it.",
+   "default": 0
+  },
+  {
+   "name": "MB_ARG0",
+   "addr": 162,
+   "width": 1,
+   "type": "u16",
+   "access": "host",
+   "writer": "request_thread",
+   "block": "host_mailbox",
+   "meaning": "Argument 0: CLEAR_FAULT = the STOP_EPOCH the host read; VALVE_SET = valve mask.",
+   "default": 0
+  },
+  {
+   "name": "MB_ARG1",
+   "addr": 163,
+   "width": 1,
+   "type": "u16",
+   "access": "host",
+   "writer": "request_thread",
+   "block": "host_mailbox",
+   "meaning": "Argument 1: VALVE_SET = valve value bits.",
+   "default": 0
+  },
+  {
+   "name": "MB_ARG2",
+   "addr": 164,
+   "width": 1,
+   "type": "u16",
+   "access": "host",
+   "writer": "request_thread",
+   "block": "host_mailbox",
+   "meaning": "Reserved argument, ignored in v1, covered by the check word.",
+   "default": 0
+  },
+  {
+   "name": "MB_ARG3",
+   "addr": 165,
+   "width": 1,
+   "type": "u16",
+   "access": "host",
+   "writer": "request_thread",
+   "block": "host_mailbox",
+   "meaning": "Reserved argument, ignored in v1, covered by the check word.",
+   "default": 0
+  },
+  {
+   "name": "MB_CHECK",
+   "addr": 166,
+   "width": 1,
+   "type": "u16",
+   "access": "host",
+   "writer": "request_thread",
+   "block": "host_mailbox",
+   "meaning": "Check word over [SEQ, OPCODE, AXIS_MASK, ARG0..ARG3, AX_CMD words of the masked axes] (check_word section).",
+   "default": 0
+  },
+  {
+   "name": "MB_SEQ",
+   "addr": 167,
+   "width": 1,
+   "type": "u16",
+   "access": "host",
+   "writer": "request_thread",
+   "block": "host_mailbox",
+   "meaning": "Sequence number. The LAST word of the mailbox and the commit: the ladder looks at nothing else until this changes.",
+   "default": 0
+  },
+  {
+   "name": "BOOT_COUNT_LATCHED",
+   "addr": 200,
+   "width": 1,
+   "type": "u16",
+   "access": "plc",
+   "writer": "ladder",
+   "block": "latched",
+   "meaning": "Boot counter master: +1 on the first scan. The ONLY word the ladder reads before initialising. Retention UNKNOWN (empty battery footprint); D200-D511 is the latched range of another clone family (PRECEDENT), not of this board. If it does not retain, it reads 1 after every boot.",
+   "no_first_scan_init": true,
+   "retention": "UNKNOWN"
+  }
+ ],
+ "reserved": [
+  {
+   "name": "RSV_PLC_124",
+   "addr": 124,
+   "width": 4
+  },
+  {
+   "name": "RSV_PLC_136",
+   "addr": 136,
+   "width": 4
+  },
+  {
+   "name": "RSV_HOST_142",
+   "addr": 142,
+   "width": 2
+  },
+  {
+   "name": "RSV_HOST_159",
+   "addr": 159,
+   "width": 1
+  },
+  {
+   "name": "RSV_168",
+   "addr": 168,
+   "width": 32
+  },
+  {
+   "name": "RSV_201",
+   "addr": 201,
+   "width": 9
+  },
+  {
+   "name": "RSV_370",
+   "addr": 370,
+   "width": 30
+  }
+ ],
+ "arrays": [
+  {
+   "name": "AX_CMD",
+   "base": 210,
+   "stride": 6,
+   "count": 16,
+   "access": "host",
+   "writer": "request_thread",
+   "block": "axis_cmd",
+   "index_names": [
+    "Z1",
+    "Z2",
+    "Z3",
+    "Z4",
+    "Z5",
+    "Z6",
+    "Z7",
+    "Z8",
+    "R1",
+    "R2",
+    "R3",
+    "R4",
+    "R5",
+    "R6",
+    "R7",
+    "R8"
+   ],
+   "meaning": "Staged parameters of axis a, written before the mailbox command that names the axis. The ladder latches them when it consumes the command; rewriting them later never changes a move in progress.",
+   "fields": [
+    {
+     "name": "TARGET",
+     "offset": 0,
+     "width": 2,
+     "type": "i32",
+     "default": 0,
+     "meaning": "MOVE_ABS: target commanded count, pulses. MOVE_REL: signed delta, pulses. SET_COUNT: the new commanded count."
+    },
+    {
+     "name": "SPEED",
+     "offset": 2,
+     "width": 2,
+     "type": "u32",
+     "default": 0,
+     "meaning": "Pulses/s. 1 to the class ceiling, else RANGE. Never clamped."
+    },
+    {
+     "name": "ACCEL",
+     "offset": 4,
+     "width": 2,
+     "type": "u32",
+     "default": 0,
+     "meaning": "Pulses/s^2, the host-facing unit. 1 to the class ceiling, else RANGE. The ladder converts to the clone's ramp unit (CLONE-DEPENDENT) and rejects what it cannot realise."
+    }
+   ]
+  },
+  {
+   "name": "AX_STATUS",
+   "base": 306,
+   "stride": 4,
+   "count": 16,
+   "access": "plc",
+   "writer": "ladder",
+   "block": "axis_status",
+   "index_names": [
+    "Z1",
+    "Z2",
+    "Z3",
+    "Z4",
+    "Z5",
+    "Z6",
+    "Z7",
+    "Z8",
+    "R1",
+    "R2",
+    "R3",
+    "R4",
+    "R5",
+    "R6",
+    "R7",
+    "R8"
+   ],
+   "meaning": "Status of axis a.",
+   "fields": [
+    {
+     "name": "STATE",
+     "offset": 0,
+     "width": 1,
+     "type": "bits",
+     "default": 0,
+     "ref": "bitfield:axis_state",
+     "meaning": "Axis state bits. After the first scan 0 (no valid count)."
+    },
+    {
+     "name": "ERR",
+     "offset": 1,
+     "width": 1,
+     "type": "enum",
+     "default": 0,
+     "ref": "enum:fault_code",
+     "meaning": "Latched axis fault, 0 = none. Cleared by CLEAR_FAULT."
+    },
+    {
+     "name": "COUNT",
+     "offset": 2,
+     "width": 2,
+     "type": "i32",
+     "default": 0,
+     "meaning": "COMMANDED COUNT, NOT MEASURED POSITION. The ladder's tally of pulses issued since the last SET_COUNT. Open loop: lost steps are invisible. Meaningful only while COUNT_VALID is set."
+    }
+   ]
+  }
+ ],
+ "read_groups": [
+  {
+   "name": "STATUS",
+   "addr": 100,
+   "words": 24,
+   "use": "Every poll. Everything the host needs to see."
+  },
+  {
+   "name": "CAPS",
+   "addr": 128,
+   "words": 8,
+   "use": "Once at connect."
+  },
+  {
+   "name": "HOST_READBACK",
+   "addr": 140,
+   "words": 28,
+   "use": "Adopt and debug: the host's own words as the PLC holds them."
+  },
+  {
+   "name": "AXSTAT_Z",
+   "addr": 306,
+   "words": 32,
+   "use": "Z1-Z8 status, STATE ERR COUNT x8."
+  },
+  {
+   "name": "AXSTAT_R",
+   "addr": 338,
+   "words": 32,
+   "use": "R1-R8 status."
+  }
+ ],
+ "write_groups": [
+  {
+   "name": "HB",
+   "addr": 140,
+   "words": 1,
+   "use": "Single-register write by the link worker."
+  },
+  {
+   "name": "STOP",
+   "addr": 141,
+   "words": 1,
+   "use": "Single-register write by the door or the main thread."
+  },
+  {
+   "name": "CFG",
+   "addr": 144,
+   "words": 15,
+   "use": "Config words and CFG_CHECK in one request. Takes effect at the next ARM; a write while armed changes nothing until then."
+  },
+  {
+   "name": "MAILBOX_PAYLOAD",
+   "addr": 160,
+   "words": 7,
+   "use": "OPCODE..CHECK in one request (step 2 of the two-write form)."
+  },
+  {
+   "name": "MAILBOX_SEQ",
+   "addr": 167,
+   "words": 1,
+   "use": "SEQ alone, after the payload response (step 4)."
+  },
+  {
+   "name": "AX_CMD_Z1_Z5",
+   "addr": 210,
+   "words": 30,
+   "use": "Example: five axes in one request. Never split one axis across two requests."
+  }
+ ],
+ "bitfields": {
+  "state": [
+   {
+    "bit": 0,
+    "name": "RUN_ALIVE",
+    "meaning": "Set by the ladder every scan. 1 beside a frozen PLC_HB means a stale image."
+   },
+   {
+    "bit": 1,
+    "name": "STOP_LATCHED",
+    "meaning": "A stop is latched. Cleared only by CLEAR_FAULT."
+   },
+   {
+    "bit": 2,
+    "name": "ARMED",
+    "meaning": "Motion and valve-ON commands may be accepted."
+   },
+   {
+    "bit": 3,
+    "name": "WDOG_TRIPPED",
+    "meaning": "The host heartbeat was silent longer than the window. Cleared only by CLEAR_FAULT."
+   },
+   {
+    "bit": 4,
+    "name": "FAULT",
+    "meaning": "A latched fault (FAULT_CODE nonzero). Cleared only by CLEAR_FAULT."
+   }
+  ],
+  "axis_state": [
+   {
+    "bit": 0,
+    "name": "BUSY",
+    "meaning": "Pulses are being issued."
+   },
+   {
+    "bit": 1,
+    "name": "DONE",
+    "meaning": "The last accepted move issued all its pulses. Cleared when the next move is accepted. Not proof the nozzle arrived."
+   },
+   {
+    "bit": 2,
+    "name": "ABORTED",
+    "meaning": "A move was cut short (stop, DISARM, watchdog, fault). COMMANDED COUNT may be short of the target. Cleared by the next accepted move or SET_COUNT."
+   },
+   {
+    "bit": 3,
+    "name": "COUNT_VALID",
+    "meaning": "The commanded count refers to an operator-declared zero. 0 after boot and after an abort. Set only by SET_COUNT."
+   },
+   {
+    "bit": 4,
+    "name": "FAULT",
+    "meaning": "ERR is nonzero. Cleared only by CLEAR_FAULT."
+   }
+  ]
+ },
+ "enums": {
+  "ack_status": [
+   {
+    "code": 0,
+    "name": "NONE",
+    "meaning": "No command consumed since boot."
+   },
+   {
+    "code": 1,
+    "name": "ACCEPTED",
+    "meaning": "The command ACK_SEQ names was accepted and started or done."
+   },
+   {
+    "code": 2,
+    "name": "REJECTED",
+    "meaning": "Consumed and refused; LAST_ERROR says why; nothing happened."
+   }
+  ],
+  "stop_cause": [
+   {
+    "code": 0,
+    "name": "NONE",
+    "meaning": "No stop latched."
+   },
+   {
+    "code": 1,
+    "name": "BOOT",
+    "meaning": "First scan after power-up or STOP-to-RUN."
+   },
+   {
+    "code": 2,
+    "name": "STOP_REQ",
+    "meaning": "The dedicated STOP_REQ word."
+   },
+   {
+    "code": 3,
+    "name": "STOP_CMD",
+    "meaning": "The STOP_ALL opcode."
+   },
+   {
+    "code": 4,
+    "name": "WATCHDOG",
+    "meaning": "Host heartbeat silent longer than the window."
+   },
+   {
+    "code": 5,
+    "name": "FAULT",
+    "meaning": "An axis or ladder fault; FAULT_CODE says which."
+   }
+  ],
+  "fault_code": [
+   {
+    "code": 0,
+    "name": "NONE",
+    "meaning": "No fault."
+   },
+   {
+    "code": 1,
+    "name": "PULSE_ENGINE",
+    "meaning": "The clone reported a pulse-instruction error. CLONE-DEPENDENT detection."
+   },
+   {
+    "code": 2,
+    "name": "COUNT_MISMATCH",
+    "meaning": "Expected and read-back pulse count disagree after a move. CLONE-DEPENDENT detection."
+   },
+   {
+    "code": 3,
+    "name": "INTERNAL",
+    "meaning": "A ladder self-check failed (a state invariant of this contract is violated)."
+   }
+  ],
+  "valve_policy": [
+   {
+    "code": 0,
+    "name": "HOLD",
+    "meaning": "A stop leaves the vacuum valves as they are. This means the ladder stops writing them; it holds only while the ladder scans. In CPU STOP, after a fault or a watchdog reset the pins do whatever the clone hardware does (UNKNOWN, gate G3)."
+   },
+   {
+    "code": 1,
+    "name": "DROP",
+    "meaning": "A stop switches all 8 vacuum valves OFF."
+   }
+  ]
+ },
+ "errors": [
+  {
+   "code": 0,
+   "name": "OK",
+   "meaning": "Accepted."
+  },
+  {
+   "code": 1,
+   "name": "SEQ_GAP",
+   "meaning": "Name of the condition: SEQ is neither ACK_SEQ nor ACK_SEQ+1. Not consumed. Signalled only by REJECT_SEQ; never written to LAST_ERROR."
+  },
+  {
+   "code": 2,
+   "name": "CHECK",
+   "meaning": "Check word mismatch (torn or reordered write). Consumed, rejected."
+  },
+  {
+   "code": 3,
+   "name": "BAD_OPCODE",
+   "meaning": "Opcode not in the table."
+  },
+  {
+   "code": 4,
+   "name": "RESERVED_OPCODE",
+   "meaning": "Opcode exists but is RESERVED (HOME)."
+  },
+  {
+   "code": 10,
+   "name": "STOP_LATCHED",
+   "meaning": "A stop is latched."
+  },
+  {
+   "code": 11,
+   "name": "WDOG_TRIPPED",
+   "meaning": "The host watchdog has tripped."
+  },
+  {
+   "code": 12,
+   "name": "NOT_ARMED",
+   "meaning": "Not armed."
+  },
+  {
+   "code": 13,
+   "name": "ALREADY_ARMED",
+   "meaning": "ARM while armed. DISARM, rewrite the config, ARM."
+  },
+  {
+   "code": 14,
+   "name": "HOST_SILENT",
+   "meaning": "ARM or CLEAR_FAULT while HOST_HB_AGE_MS exceeds the window."
+  },
+  {
+   "code": 15,
+   "name": "NOT_RESET",
+   "meaning": "CLEAR_FAULT ARG0 is not the current STOP_EPOCH: a stop event happened after the host read it."
+  },
+  {
+   "code": 16,
+   "name": "FAULT_ACTIVE",
+   "meaning": "CLEAR_FAULT while the fault condition is still present (CLONE-DEPENDENT)."
+  },
+  {
+   "code": 17,
+   "name": "CONFIG_INVALID",
+   "meaning": "ARM refused: CFG_CHECK mismatch, a value out of range, a value above its CAP, or a CAP still 0."
+  },
+  {
+   "code": 20,
+   "name": "BAD_MASK",
+   "meaning": "AXIS_MASK is 0."
+  },
+  {
+   "code": 21,
+   "name": "RANGE",
+   "meaning": "SPEED or ACCEL is 0 or above the class ceiling. Never clamped."
+  },
+  {
+   "code": 22,
+   "name": "VALVE_MASK",
+   "meaning": "VALVE_SET mask is 0, or mask or value uses bits 8-15, or value has bits outside the mask."
+  },
+  {
+   "code": 30,
+   "name": "LIMIT",
+   "meaning": "Z target outside [CFG_Z_LIMIT_LO, CFG_Z_LIMIT_HI] (host-side duplicate, courtesy check)."
+  },
+  {
+   "code": 31,
+   "name": "COUNT_INVALID",
+   "meaning": "The move needs a valid commanded count (see MOVE_ABS and MOVE_REL)."
+  },
+  {
+   "code": 32,
+   "name": "BUSY",
+   "meaning": "The axis is moving. Overlap is rejected, never queued."
+  },
+  {
+   "code": 33,
+   "name": "AXIS_FAULT",
+   "meaning": "The axis has a latched fault."
+  }
+ ],
+ "opcodes": [
+  {
+   "code": 0,
+   "name": "NOP",
+   "status": "DEFINED",
+   "gate": "always",
+   "args": [],
+   "uses_axis_mask": false,
+   "effect": "No effect. Accepted in every state. Proves the ack path.",
+   "errors": []
+  },
+  {
+   "code": 1,
+   "name": "ARM",
+   "status": "DEFINED",
+   "gate": "arm_preconditions",
+   "args": [],
+   "uses_axis_mask": false,
+   "uses_config": true,
+   "effect": "Preconditions, first failure wins: WDOG_TRIPPED, STOP_LATCHED, ALREADY_ARMED, HOST_SILENT, CONFIG_INVALID (CFG_CHECK ok; policy 0 or 1; 200 <= window <= 5000; Z lo <= hi; the four ceilings nonzero, each <= its CAP, no CAP 0). Effect: latch the config, set ACTIVE_WDOG_MS and ACTIVE_VALVE_POLICY, set ARMED. Moves nothing and switches nothing.",
+   "errors": [
+    "WDOG_TRIPPED",
+    "STOP_LATCHED",
+    "ALREADY_ARMED",
+    "HOST_SILENT",
+    "CONFIG_INVALID"
+   ]
+  },
+  {
+   "code": 2,
+   "name": "DISARM",
+   "status": "DEFINED",
+   "gate": "always",
+   "args": [],
+   "uses_axis_mask": false,
+   "effect": "Accepted in every state. Aborts every moving axis (ABORTED, COUNT_VALID cleared for those axes), clears ARMED. Does not latch a stop. Valves untouched.",
+   "errors": []
+  },
+  {
+   "code": 3,
+   "name": "STOP_ALL",
+   "status": "DEFINED",
+   "gate": "always",
+   "args": [],
+   "uses_axis_mask": false,
+   "effect": "Accepted in every state, so a state never refuses a stop (SEQ_GAP and CHECK can: the dedicated STOP_REQ word is the stop that has no protocol to fail). A stop event (section 5.1). Idempotent.",
+   "errors": []
+  },
+  {
+   "code": 4,
+   "name": "CLEAR_FAULT",
+   "status": "DEFINED",
+   "gate": "clear_preconditions",
+   "args": [
+    {
+     "reg": "MB_ARG0",
+     "meaning": "STOP_EPOCH as the host last read it"
+    }
+   ],
+   "uses_axis_mask": false,
+   "effect": "If no stop, watchdog trip or fault is latched: accepted, no effect. Otherwise preconditions, first failure wins: HOST_SILENT, NOT_RESET (ARG0 != STOP_EPOCH), FAULT_ACTIVE. Effect: clear STOP_LATCHED, STOP_CAUSE, WDOG_TRIPPED, FAULT, FAULT_CODE, AXIS_FAULT_MASK and every axis ERR and FAULT bit. Does NOT arm, does NOT restore COUNT_VALID, does not touch valves, does not change STOP_EPOCH.",
+   "errors": [
+    "HOST_SILENT",
+    "NOT_RESET",
+    "FAULT_ACTIVE"
+   ]
+  },
+  {
+   "code": 16,
+   "name": "MOVE_ABS",
+   "status": "DEFINED",
+   "gate": "armed",
+   "args": [],
+   "uses_axis_mask": true,
+   "uses_axis_cmd": [
+    "target",
+    "speed",
+    "accel"
+   ],
+   "effect": "For every axis in AXIS_MASK: go to TARGET (commanded count, pulses) at SPEED with ACCEL. All or nothing: if any axis fails, none starts. Needs COUNT_VALID on every named axis. Z: TARGET within [CFG_Z_LIMIT_LO, CFG_Z_LIMIT_HI]. TARGET == count is accepted and done at once.",
+   "errors": [
+    "WDOG_TRIPPED",
+    "STOP_LATCHED",
+    "NOT_ARMED",
+    "BAD_MASK",
+    "RANGE",
+    "AXIS_FAULT",
+    "BUSY",
+    "COUNT_INVALID",
+    "LIMIT"
+   ]
+  },
+  {
+   "code": 17,
+   "name": "MOVE_REL",
+   "status": "DEFINED",
+   "gate": "armed",
+   "args": [],
+   "uses_axis_mask": true,
+   "uses_axis_cmd": [
+    "target",
+    "speed",
+    "accel"
+   ],
+   "effect": "For every axis in AXIS_MASK: move by the signed delta TARGET pulses at SPEED with ACCEL. All or nothing. Z with COUNT_VALID set: count+delta within the Z limits. Z with COUNT_VALID clear: accepted only for delta > 0 (up, toward the top; the host allows only up moves while a height is unknown, webui-server.ps1:6588-6596) and no limit check, since the count is unknown. R: accepted whatever COUNT_VALID. Runs only in the scan that consumes its SEQ, so it can never run twice.",
+   "errors": [
+    "WDOG_TRIPPED",
+    "STOP_LATCHED",
+    "NOT_ARMED",
+    "BAD_MASK",
+    "RANGE",
+    "AXIS_FAULT",
+    "BUSY",
+    "COUNT_INVALID",
+    "LIMIT"
+   ]
+  },
+  {
+   "code": 18,
+   "name": "SET_COUNT",
+   "status": "DEFINED",
+   "gate": "armed",
+   "args": [],
+   "uses_axis_mask": true,
+   "uses_axis_cmd": [
+    "target",
+    "speed",
+    "accel"
+   ],
+   "effect": "Operator zero. For every named axis: commanded count := TARGET, set COUNT_VALID, clear ABORTED. SPEED and ACCEL are covered by the check word but ignored. The host sends it only when a person has declared the physical position. Axis must not be BUSY or in fault. All or nothing.",
+   "errors": [
+    "WDOG_TRIPPED",
+    "STOP_LATCHED",
+    "NOT_ARMED",
+    "BAD_MASK",
+    "AXIS_FAULT",
+    "BUSY"
+   ]
+  },
+  {
+   "code": 19,
+   "name": "HOME",
+   "status": "RESERVED",
+   "gate": "reserved",
+   "args": [],
+   "uses_axis_mask": false,
+   "effect": "RESERVED. Always rejected with RESERVED_OPCODE. Blocked until the seller's manual and the bench results exist (the clone's zero-return behaviour, the Z home sensor type and polarity, the homing direction).",
+   "errors": [
+    "RESERVED_OPCODE"
+   ]
+  },
+  {
+   "code": 32,
+   "name": "VALVE_SET",
+   "status": "DEFINED",
+   "gate": "valve",
+   "args": [
+    {
+     "reg": "MB_ARG0",
+     "meaning": "valve mask, bits 0-7"
+    },
+    {
+     "reg": "MB_ARG1",
+     "meaning": "value bits, inside the mask"
+    }
+   ],
+   "uses_axis_mask": false,
+   "effect": "For each bit in the mask: set that VALVE_CMD bit to the value and drive the output. Bit n = nozzle n+1 vacuum valve. Mask 0, bits 8-15, or value bits outside the mask: VALVE_MASK. Turning any bit ON needs ARMED (WDOG_TRIPPED, STOP_LATCHED, NOT_ARMED otherwise). Turning bits OFF only (value & mask == 0) is accepted in every state: drop to safe. There is no blow valve and no blow command.",
+   "errors": [
+    "WDOG_TRIPPED",
+    "STOP_LATCHED",
+    "NOT_ARMED",
+    "VALVE_MASK"
+   ]
+  }
+ ],
+ "gating_matrix": {
+  "NOP": {
+   "stop_latched": "accept",
+   "wdog_tripped": "accept",
+   "idle": "accept",
+   "armed": "accept"
+  },
+  "ARM": {
+   "stop_latched": "reject:STOP_LATCHED",
+   "wdog_tripped": "reject:WDOG_TRIPPED",
+   "idle": "accept*",
+   "armed": "reject:ALREADY_ARMED"
+  },
+  "DISARM": {
+   "stop_latched": "accept",
+   "wdog_tripped": "accept",
+   "idle": "accept",
+   "armed": "accept"
+  },
+  "STOP_ALL": {
+   "stop_latched": "accept",
+   "wdog_tripped": "accept",
+   "idle": "accept",
+   "armed": "accept"
+  },
+  "CLEAR_FAULT": {
+   "stop_latched": "accept*",
+   "wdog_tripped": "accept*",
+   "idle": "accept",
+   "armed": "accept"
+  },
+  "MOVE_ABS": {
+   "stop_latched": "reject:STOP_LATCHED",
+   "wdog_tripped": "reject:WDOG_TRIPPED",
+   "idle": "reject:NOT_ARMED",
+   "armed": "accept*"
+  },
+  "MOVE_REL": {
+   "stop_latched": "reject:STOP_LATCHED",
+   "wdog_tripped": "reject:WDOG_TRIPPED",
+   "idle": "reject:NOT_ARMED",
+   "armed": "accept*"
+  },
+  "SET_COUNT": {
+   "stop_latched": "reject:STOP_LATCHED",
+   "wdog_tripped": "reject:WDOG_TRIPPED",
+   "idle": "reject:NOT_ARMED",
+   "armed": "accept*"
+  },
+  "HOME": {
+   "stop_latched": "reject:RESERVED_OPCODE",
+   "wdog_tripped": "reject:RESERVED_OPCODE",
+   "idle": "reject:RESERVED_OPCODE",
+   "armed": "reject:RESERVED_OPCODE"
+  },
+  "VALVE_SET (all bits OFF)": {
+   "stop_latched": "accept",
+   "wdog_tripped": "accept",
+   "idle": "accept",
+   "armed": "accept"
+  },
+  "VALVE_SET (any bit ON)": {
+   "stop_latched": "reject:STOP_LATCHED",
+   "wdog_tripped": "reject:WDOG_TRIPPED",
+   "idle": "reject:NOT_ARMED",
+   "armed": "accept*"
+  }
+ },
+ "rejection_priority": [
+  "SEQ_GAP (not consumed)",
+  "CHECK",
+  "BAD_OPCODE, RESERVED_OPCODE",
+  "state gate in this order: WDOG_TRIPPED, STOP_LATCHED, NOT_ARMED (opcodes whose gate is 'armed', and VALVE_SET with any bit ON)",
+  "argument checks: BAD_MASK or VALVE_MASK, then RANGE for every named axis in ascending order",
+  "per-axis checks in ascending axis order, per axis in this order: AXIS_FAULT, BUSY, COUNT_INVALID, LIMIT"
+ ],
+ "mailbox": {
+  "payload": [
+   "MB_OPCODE",
+   "MB_AXIS_MASK",
+   "MB_ARG0",
+   "MB_ARG1",
+   "MB_ARG2",
+   "MB_ARG3"
+  ],
+  "check": "MB_CHECK",
+  "seq": "MB_SEQ",
+  "write_rule": "two_write_form_required"
+ },
+ "check_word": {
+  "algorithm": "seeded_sum16",
+  "seed": 42405,
+  "definition": "check = (0xA5A5 + sum of the words) mod 65536, each word taken as an unsigned 16-bit value.",
+  "mailbox_cover_order": [
+   "SEQ (the value about to be written to MB_SEQ)",
+   "MB_OPCODE",
+   "MB_AXIS_MASK",
+   "MB_ARG0",
+   "MB_ARG1",
+   "MB_ARG2",
+   "MB_ARG3",
+   "then, for each axis in MB_AXIS_MASK in ascending axis order, its six AX_CMD words in address order: TARGET low, TARGET high, SPEED low, SPEED high, ACCEL low, ACCEL high"
+  ],
+  "config_cover": "D144 to D157 in address order (14 words), written to CFG_CHECK.",
+  "strength": "Detects every single-word difference. A tear that changes several words is missed only when the changes cancel (about 1 in 65536 for unrelated payloads). Including SEQ catches a SEQ that landed ahead of its payload. Not authentication.",
+  "vectors": [
+   {
+    "name": "nop_seq1",
+    "words": [
+     1,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "check": 42406,
+    "note": "NOP, SEQ 1, no axes. Words: SEQ, OPCODE, AXIS_MASK, ARG0..ARG3."
+   },
+   {
+    "name": "zeroed_mailbox_with_seq0",
+    "words": [
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "check": 42405,
+    "note": "A zeroed block is NOT valid (check 0xA5A5, not 0), by design of the seed."
+   },
+   {
+    "name": "arm_seq2",
+    "words": [
+     2,
+     1,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "check": 42408,
+    "note": "ARM, SEQ 2."
+   },
+   {
+    "name": "clear_fault_seq3_epoch5",
+    "words": [
+     3,
+     4,
+     0,
+     5,
+     0,
+     0,
+     0
+    ],
+    "check": 42417,
+    "note": "CLEAR_FAULT, SEQ 3, ARG0 = epoch 5."
+   },
+   {
+    "name": "valve_set_seq5",
+    "words": [
+     5,
+     32,
+     0,
+     5,
+     1,
+     0,
+     0
+    ],
+    "check": 42448,
+    "note": "VALVE_SET, SEQ 5, mask 0b101, value 0b001."
+   },
+   {
+    "name": "move_rel_z1_r1_seq4",
+    "words": [
+     4,
+     17,
+     257,
+     0,
+     0,
+     0,
+     0,
+     62236,
+     65535,
+     1000,
+     0,
+     20000,
+     0,
+     1778,
+     0,
+     1000,
+     0,
+     20000,
+     0
+    ],
+    "check": 17624,
+    "note": "MOVE_REL on Z1 and R1, SEQ 4. After the 7 mailbox words come Z1's six AX_CMD words, then R1's. Values are illustrative."
+   },
+   {
+    "name": "config_block_illustrative",
+    "words": [
+     0,
+     500,
+     61336,
+     65535,
+     0,
+     0,
+     1000,
+     0,
+     20000,
+     0,
+     6000,
+     0,
+     60000,
+     0
+    ],
+    "check": 60168,
+    "note": "The 14 config words D144-D157 in address order (CFG_CHECK covers these). Values are illustrative, not defaults."
+   }
+  ]
+ },
+ "scan_stages": [
+  {
+   "stage": 0,
+   "name": "FIRST_SCAN_INIT",
+   "text": "First scan only: initialise every contract word to its default, latch STOP (cause BOOT), publish, and end the scan. No mailbox evaluation, no motion, no valve-ON on this scan. BOOT_COUNT_LATCHED is read before it is touched, then incremented."
+  },
+  {
+   "stage": 1,
+   "name": "SAMPLE",
+   "text": "Copy HOST_HB, STOP_REQ and the mailbox words into private registers once. Stages 2-4 use only the copies."
+  },
+  {
+   "stage": 2,
+   "name": "STOP_SOURCES",
+   "text": "Consume STOP_REQ, evaluate the host watchdog, collect faults. Each is a stop event (section 5.1). Done BEFORE the mailbox, so a command that becomes visible in the same scan as a stop request is judged against the stopped state."
+  },
+  {
+   "stage": 3,
+   "name": "MAILBOX",
+   "text": "Apply the SEQ rules and the rejection priority. When a command is consumed, copy the named axes' AX_CMD words once; compute the check word from that copy and latch the move from the same copy. Execute accepted non-motion commands; hand accepted moves to the axis drivers."
+  },
+  {
+   "stage": 4,
+   "name": "EXECUTE",
+   "text": "Axis drivers produce pulses; valve outputs follow VALVE_CMD; the Z home inputs are copied."
+  },
+  {
+   "stage": 5,
+   "name": "PUBLISH",
+   "text": "Write status words. Result group order: ACK_STATUS, LAST_ERROR, ERROR_AXIS, DONE_SEQ, REJECT_SEQ, then ACK_SEQ last. PLC_HB is the very last write."
+  }
+ ],
+ "boot": {
+  "first_scan": [
+   "STATE = STOP_LATCHED (0x0002); ARMED, WDOG_TRIPPED and FAULT are 0. PLC_HB = 0. Defaults in the register table are what stage 0 writes: the publish of the same scan then sets RUN_ALIVE and adds 1 to PLC_HB, so the first host read sees STATE 0x0003 and PLC_HB 1.",
+   "STOP_CAUSE = BOOT, STOP_EPOCH = 1, ARMED = 0, FAULT_CODE = 0.",
+   "ACK_SEQ = 0, ACK_STATUS = 0, DONE_SEQ = 0, REJECT_SEQ = 0, LAST_ERROR = 0, ERROR_AXIS = 0xFFFF.",
+   "Host-owned words (HOST_HB, STOP_REQ, CFG_*, mailbox including MB_SEQ, AX_CMD) are written to their defaults, so retained memory can never replay a command: MB_SEQ == ACK_SEQ == 0 after the first scan.",
+   "Every axis: STATE = 0 (COUNT_VALID clear, not BUSY), ERR = 0, COUNT = 0.",
+   "All pulse output off.",
+   "Valves: the policy in force at the first scan is the regmap.json default of CFG_VALVE_POLICY, because no host has written anything yet (so changing the owner's decision means changing that default and regenerating the ladder, not only the host's config). Under DROP all 8 outputs are driven OFF and VALVE_CMD = 0. Under HOLD the ladder does not write the valve outputs, VALVE_STATE reads back whatever the outputs are, and VALVE_CMD is set equal to VALVE_STATE so the command word never contradicts the outputs. The output state at power-up is CLONE-DEPENDENT and unmeasured (gate G3): the host never assumes a part is held after a boot.",
+   "BOOT_COUNT_LATCHED += 1; BOOT_COUNT = BOOT_COUNT_LATCHED."
+  ],
+  "host_heartbeat": "HOST_HB_AGE_MS starts at 0 and counts from the first scan."
+ },
+ "stop_event": {
+  "sources": [
+   "STOP_REQ consumed (cause STOP_REQ)",
+   "STOP_ALL accepted (cause STOP_CMD)",
+   "watchdog trip (cause WATCHDOG)",
+   "axis or ladder fault (cause FAULT)"
+  ],
+  "actions": [
+   "STOP_EPOCH += 1 (mod 65536) on every event, including events while already latched.",
+   "STOP_LATCHED = 1; STOP_CAUSE = the cause only if it was 0 (first cause kept).",
+   "Every moving axis: pulses commanded to cease; BUSY = 0, DONE = 0, ABORTED = 1, COUNT_VALID = 0. Idle axes keep COUNT_VALID. Whether the pulse train decelerates or is cut, and how many pulses follow, is CLONE-DEPENDENT.",
+   "ARMED = 0.",
+   "Valves per ACTIVE_VALVE_POLICY: DROP = all 8 outputs OFF and VALVE_CMD = 0; HOLD = unchanged.",
+   "No Z retract, no motion of any kind: a stop is not motion (webui-server.ps1:8444-8445)."
+  ]
+ },
+ "watchdog": {
+  "age_register": "HOST_HB_AGE_MS",
+  "window_register": "ACTIVE_WDOG_MS",
+  "trip_when": "HOST_HB_AGE_MS > ACTIVE_WDOG_MS (strict) and WDOG_TRIPPED is clear; runs in every state from the first scan",
+  "on_trip": "WDOG_TRIPPED = 1 and a stop event with cause WATCHDOG",
+  "heartbeat_resuming": "does nothing: only CLEAR_FAULT clears WDOG_TRIPPED"
+ },
+ "invariants": [
+  "ARMED implies STOP_LATCHED = 0, WDOG_TRIPPED = 0 and FAULT = 0.",
+  "WDOG_TRIPPED implies STOP_LATCHED. FAULT implies STOP_LATCHED.",
+  "STOP_LATCHED = 1 if and only if STOP_CAUSE != 0.",
+  "FAULT = 1 if and only if FAULT_CODE != 0.",
+  "AXIS_BUSY_MASK bit a = BUSY of AX_STATUS[a]; AXIS_FAULT_MASK bit a = FAULT of AX_STATUS[a].",
+  "An axis that is BUSY is not DONE; an axis that is ABORTED has COUNT_VALID clear until SET_COUNT.",
+  "VALVE_CMD and VALVE_STATE never have bits 8-15 set.",
+  "ACK_SEQ changes only by +1 (mod 65536) per consumed command, and is 0 after boot.",
+  "No mailbox word is ever written by the ladder after the first scan."
+ ],
+ "timing": {
+  "tag": "GUESS",
+  "host_hb_period_ms": 100,
+  "wdog_min_ms": 200,
+  "wdog_default_ms": 500,
+  "wdog_max_ms": 5000,
+  "status_poll_ms": 100,
+  "status_poll_while_command_pending_ms": 50,
+  "axis_poll_busy_ms": 100,
+  "axis_poll_idle_ms": 500,
+  "link_lost_after_missed_polls": 3,
+  "ack_wait_timeout_ms": 250,
+  "command_resend_max": 2,
+  "stop_door_writes": 2,
+  "hb_age_resolution_ms_max": 10,
+  "notes": [
+   "All values are design values to tune on the bench (T9), not measurements. The scan time, the request-per-scan behaviour and the Ethernet latency of the clone are UNKNOWN.",
+   "Rule of thumb, GUESS: the watchdog window is at least 2 x the heartbeat period and at least 10 x the worst scan time seen at T2.",
+   "The window must also survive one slow heartbeat request: a beat that times out takes request_timeout (the host default is 250 ms), so a window at wdog_min_ms (200 ms) cannot be honoured under any network hiccup. At bench T9 choose request_timeout below the window and the window at least 2 x host_hb_period_ms + request_timeout; plc_link records WDOG_MARGIN when a configured window is below that. The heartbeat worker runs at a fixed rate, not at beat time plus a pause."
+  ]
+ },
+ "host_procedures": [
+  {
+   "id": "H1",
+   "name": "connect",
+   "text": "Read STATUS and CAPS. Refuse to go on if IF_MAGIC or IF_VERSION is wrong or LAYOUT_ID differs from contract.layout_id."
+  },
+  {
+   "id": "H2",
+   "name": "adopt",
+   "text": "On every connect and reconnect set next SEQ = (ACK_SEQ + 1) mod 65536. Reconnecting changes no PLC state: an armed PLC stays armed until the watchdog or a stop says otherwise, so the host treats an inherited session as unknown and either stops it or takes it over deliberately."
+  },
+  {
+   "id": "H3",
+   "name": "heartbeat",
+   "text": "A link worker independent of the request thread adds 1 to HOST_HB every host_hb_period_ms and starts before any command."
+  },
+  {
+   "id": "H4",
+   "name": "send",
+   "text": "Two-write form: (1) write the AX_CMD words of the named axes, one request per axis; (2) write MB_OPCODE..MB_CHECK in one request; (3) wait for the responses to (1) and (2); (4) write MB_SEQ alone. Never send payload and SEQ in one block."
+  },
+  {
+   "id": "H5",
+   "name": "depth one",
+   "text": "One unconsumed command at a time. Send the next only after ACK_SEQ equals the last SEQ."
+  },
+  {
+   "id": "H6",
+   "name": "confirm read",
+   "text": "When ACK_SEQ first equals the SEQ sent, read the result group once more and use the second read: a block read may be torn, and the ladder does not rewrite the result words until the next command."
+  },
+  {
+   "id": "H7",
+   "name": "resend",
+   "text": "After a timeout or reconnect read ACK_SEQ. If it equals the SEQ sent the command was consumed (read ACK_STATUS and LAST_ERROR). If it is the SEQ before, rewrite identical content and the same SEQ, at most command_resend_max times. If it is anything else, the PLC restarted or another writer exists: handle it as H9 and adopt. A SEQ is bound to one command's content: never reuse it for different content. A rejected command is never executed later, so it may be re-sent with the next SEQ."
+  },
+  {
+   "id": "H8",
+   "name": "claims",
+   "text": "Never report a command as sent before ACK_SEQ equals its SEQ, as accepted before ACK_STATUS = 1, or a move as done before DONE_SEQ has reached the SEQ (serial compare, mod 65536), the axis DONE bit is set and its ABORTED bit is clear. Even then it is a commanded count."
+  },
+  {
+   "id": "H9",
+   "name": "restart detection",
+   "text": "Declare a PLC restart when BOOT_COUNT changed, or STOP_CAUSE reads BOOT after the host had seen the stop clear, or ACK_SEQ moved by anything other than 0 or +1 between two of this link's reads, or IF_VERSION or LAYOUT_ID changed. After a restart every count is unknown, every held part is presumed dropped, and no job resumes by itself."
+  },
+  {
+   "id": "H10",
+   "name": "link loss",
+   "text": "Declare the link lost after link_lost_after_missed_polls failed polls, or when PLC_HB is the same in two polls a period apart. Refuse new commands while lost."
+  },
+  {
+   "id": "H11",
+   "name": "reset",
+   "text": "Reset is a host act: read STATE and STOP_EPOCH, show the cause, then send CLEAR_FAULT with ARG0 = that epoch. A reconnect or a resumed heartbeat never clears anything. Then write the config, then ARM."
+  },
+  {
+   "id": "H12",
+   "name": "stop door",
+   "text": "On its own pre-opened connection write STOP_REQ = 1 twice with single-register writes, no read first, never anything else. Then read STATE, STOP_REQ and STOP_REQ_COUNT. Report ACKNOWLEDGED only when STOP_LATCHED is set, STOP_REQ reads 0 and this stop is evidenced as consumed (at least one write was acknowledged, or STOP_REQ_COUNT moved since the door last read it: a latch left by an earlier stop proves nothing); SENT, NOT CONFIRMED otherwise; NOT SENT when the write failed."
+  },
+  {
+   "id": "H13",
+   "name": "ownership",
+   "text": "The host writes only host-owned words and never writes a PLC-owned word."
+  },
+  {
+   "id": "H14",
+   "name": "stale command",
+   "text": "A command left UNCONFIRMED is re-driven (same SEQ, identical content) only within unresolved_max_age_s of the verdict (about two ack windows, GUESS) and only if no stop was requested since. Older, or after a stop, it is never re-driven as a side effect of an unrelated send: the host stops, then consumes it under the stop latch (plc_link.resolve_stale), then CLEAR_FAULT and ARM. A stop requested while the mailbox cannot be used goes through the stop door."
+  },
+  {
+   "id": "H15",
+   "name": "stop generation",
+   "text": "A command issued before a stop is never written after it: every send_stop() moves a stop generation, and a command whose generation is older is refused before its first write and is never resent. The window between that last look and the bytes leaving is microseconds and is covered by the PLC's own STOP_LATCHED refusal."
+  }
+ ],
+ "clone_dependent": [
+  {
+   "item": "Pulse instruction family",
+   "contract_says": "Nothing. Only the axis-driver interface (section 7) is fixed. Which instruction (PLSY, PLSV, DRVI, DRVA, ZRN, DSZR or a maker-specific one) moves a pulse train is the ladder body's business."
+  },
+  {
+   "item": "Pulse pins and header",
+   "contract_says": "Nothing. Which header or Y point carries PUL and DIR of which axis, their levels and pinout, is a wiring fact in the ladder I/O table (gate G2)."
+  },
+  {
+   "item": "Ramp units",
+   "contract_says": "ACCEL is pulses/s^2 at the contract. The ladder converts to the clone's ramp unit and must reject (RANGE) what it cannot realise. No conversion is specified."
+  },
+  {
+   "item": "Count readback registers",
+   "contract_says": "COUNT is a commanded count. Whether it is read from a pulse counter, or computed by the ladder, and its width and reset behaviour, are not specified."
+  },
+  {
+   "item": "Output state at STOP, power-up, CPU or watchdog fault, Ethernet loss",
+   "contract_says": "Nothing. UNKNOWN until bench T3. The contract defines what the ladder writes, never what the pins do when the ladder is not running (gate G3). A glitch pulse on PUL at those transitions is not excluded."
+  },
+  {
+   "item": "Pulse behaviour at a stop",
+   "contract_says": "Nothing about deceleration, pulses after the stop, or lost steps (bench T8)."
+  },
+  {
+   "item": "Concurrency",
+   "contract_says": "The contract allows all 16 axes in one MOVE. Whether the clone can run them at once with independent starts and ramps is UNKNOWN (gate G4); if not, the ladder rejects what it cannot do."
+  },
+  {
+   "item": "Scan time and request servicing",
+   "contract_says": "Nothing. One request per scan, atomic block writes, and mid-scan memory updates are all UNKNOWN. The two-write form and the check word exist because of that."
+  },
+  {
+   "item": "Ethernet protocol, ports, unit id, D-to-register offset, connection count",
+   "contract_says": "Nothing. D numbers are transport-neutral. The contract needs three host connections (main, door, link worker) plus GX Works2 while commissioning (gate G5)."
+  },
+  {
+   "item": "Retention",
+   "contract_says": "Nothing. The contract comes up safe whatever is retained (boot rules). Only BOOT_COUNT_LATCHED uses retention, and nothing depends on it."
+  },
+  {
+   "item": "Timer resolution and first-scan flag",
+   "contract_says": "The contract needs a first-scan pulse and an age resolution of 10 ms or better; whether the clone offers them is UNKNOWN (PRECEDENT: M8002 exists in another clone family's manual)."
+  },
+  {
+   "item": "Input and output numbering, polarity, type",
+   "contract_says": "Nothing. X and Y numbering is octal on the silk (X0..X57, Y40..Y75). Home sensor type and polarity, and whether the output points sink or source, are bench facts (T3, T4, T11)."
+  },
+  {
+   "item": "Aggregate and per-axis frequency caps",
+   "contract_says": "Nothing. The CAP words stay 0 until bench T5 to T7 measured them, and ARM is refused while they are 0."
+  }
+ ],
+ "contract_assumes": [
+  {
+   "id": "A1",
+   "text": "D100 to D399 exist as 16-bit words that the ladder and the Ethernet side can both read and write (bench T1, T9).",
+   "tag": "ASSUMPTION"
+  },
+  {
+   "id": "A2",
+   "text": "The ladder has move, add, subtract, compare, bit logic, and either indirect addressing or enough room to unroll loops over 16 axes. 32-bit moves keep the low word first.",
+   "tag": "ASSUMPTION"
+  },
+  {
+   "id": "A3",
+   "text": "A first-scan flag exists (PRECEDENT: M8002 in another clone family's manual).",
+   "tag": "ASSUMPTION"
+  },
+  {
+   "id": "A4",
+   "text": "A 16-bit add wraps modulo 65536 without error.",
+   "tag": "ASSUMPTION"
+  },
+  {
+   "id": "A5",
+   "text": "A write confirmed by its response is visible to the ladder no later than the next scan, and writes of one connection are applied in the order they were confirmed.",
+   "tag": "ASSUMPTION"
+  },
+  {
+   "id": "A6",
+   "text": "At least three simultaneous host connections are served (main, stop door, link worker).",
+   "tag": "ASSUMPTION"
+  }
+ ],
+ "not_provided": [
+  "No safety function. Heartbeat, watchdog, latch and gating are interlocks inside an uncertified device with opaque firmware. They work only while the ladder, the scan, the pulse engine and the outputs all work. The E-stop is the only stop known to cut power and it needs a person.",
+  "The stale-frame window between the main connection and the stop door is narrowed, not closed. STOP_REQ is judged before the mailbox in the same scan, so a late command is refused at the device, but a command consumed in an earlier scan has already started, and the two TCP connections have no ordering guarantee.",
+  "A hung request thread or cycle executor (for example a nozzle left down) is not detected: the independent link worker keeps the heartbeat alive. Only the stop door or the E-stop catches that.",
+  "COUNT is a commanded count, not a measured position. Z and R are open loop, lost steps are invisible, and Z height remains a belief.",
+  "No controller-enforced travel limit. The Z limit words are a host-side duplicate.",
+  "No vacuum feedback and no valve air state. VALVE_STATE is an output image.",
+  "No blow or purge valve and no blow command: the host refuses blow (blow_polarity_unproven, webui-server.ps1:5312).",
+  "No HOME (RESERVED), no lamp output, no driver enable lines, no vision, no knowledge of the gantry. The Z-down-while-gantry-moving interlock stays host-side (Get-NozzleZDownRefusal, webui-server.ps1:6493).",
+  "No authentication. Anything that can reach the PLC's Ethernet port can write any word, STOP_REQ and the mailbox included. Keep the head NIC isolated permanently.",
+  "It does not say what the E-stop removes on the head (driver supply, valve supply, pump, a held part): unrecorded (gate G0).",
+  "A stop over this link reaches only this PLC. The ZMC and the gantry board need their own legs, and the per-command (not per-link) arm gate and admission gap stays open."
+ ]
+}

@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "verdict": "NO-GO",
+  "gates": {
+    "G0": "open",
+    "G1": "open",
+    "G2": "open",
+    "G3": "open",
+    "G4": "open",
+    "G5": "open",
+    "G6": "open",
+    "G7": "open",
+    "G8": "open"
+  },
+  "t13_window": null,
+  "bench_sessions": [],
+  "r7_hb_ok": false,
+  "residuals_sha256": null
+}

@@ -1,0 +1,113 @@
+{
+  "_status": "BEST ESTIMATE, written 2026-11-02 on the owner's instruction (10:55 UTC: write everything, each unknown at what is thought closest to reality). This file is NOT axis_pins.json and is never merged into it. gen_axis_blocks.py reads it only with --guess, takes from it ONLY the fields that axis_pins.json leaves null (a value already in axis_pins.json always wins), lists every value it took in a banner at the top of the output, and refuses an --out without '.guess.' in its name. NOTHING here is MEASURED and no value passes a gate: each one names the bench test that replaces it (settled_by). The build made with it (head_v0.guess.il.txt) is for the BENCH ONLY, with nothing connected but test loads; fitting the PLC to the head stays NO-GO until gates G0 to G8 of docs/HEAD-PLC.md pass. DECIDED 2026-11-01, NOT FITTED, NOT POWERED. Outputs at STOP, power-up, CPU or watchdog fault and Ethernet loss are UNKNOWN for the clone. Not a safety function: the E-stop is single-channel and needs a person, no controller or drive enforces a travel limit on any axis, and the limit flags of the factory table are program bits.",
+  "_labels": "DOC (a maker document the owner states applies to the unit), CHAT (a one-line seller answer), UNATTRIBUTED (a pasted text with no author), INFERRED (reasoned from documents, not stated), GUESS (the author's estimate, usually from the original FX3U), PROPOSAL (a choice made here). MEASURED and CONFIRMED are never used in this file; the generator refuses them.",
+  "layout_id": 405,
+  "top": {
+    "family": {
+      "value": "DRVI",
+      "label": "GUESS",
+      "why": "DRVI is listed with its operands in the maker's manual (DOC, pp.51 to 54: signed pulse count, frequency, pulse output, direction output) and ramps from the channel's own time registers. PLSY's operands are not described there and PLSY has no ramp; an open-loop stepper on Z or R needs a ramp at speed. That DDRVI accepts Y10 to Y17 is not documented (the operand footnotes name Y000 to Y007).",
+      "settled_by": "bench T5 (one axis), T16 (Y10 to Y17 accepted or not)"
+    },
+    "start_timeout_ms": {
+      "value": 200,
+      "label": "GUESS",
+      "why": "Time from the start request to the channel's busy flag. An original FX3U shows it within a scan or two. Module A is about 7,300 steps and this module B about 4,200 more (INFERRED from the FX step formula, about 11,600 in all), so a scan of 5 to 20 ms is plausible but UNKNOWN; 200 ms is at least 10 scans at 20 ms and still reports a channel that never starts within 0.2 s.",
+      "settled_by": "bench T2 and T18-08 (scan time), T5 (busy flag delay)"
+    },
+    "ramp_reg_unit": {
+      "value": "ms",
+      "label": "DOC",
+      "why": "The factory channel table gives offset +8 as the acceleration time and +9 as the deceleration time, in ms (D8348 and D8349 for Y0; docs/HARDWARE-FINDINGS.md 25.3). The manual's tables pp.68 to 70 swap the two; the build writes the same value to both, so a swapped pair changes nothing.",
+      "settled_by": "bench T15 (which word is which, word width)"
+    },
+    "ramp_time_ms_min": {
+      "value": 50,
+      "label": "GUESS",
+      "why": "The original FX3U's setting range for the acceleration and deceleration time registers as the author remembers it (50 to 5,000 ms). The maker's manual prints no range; its EXTR notes (pp.61 to 67) say an acceleration time, deceleration time or target speed outside the setting range gives a position control error at start, and that DRVI behaves the same is INFERRED.",
+      "settled_by": "bench T15-10 and T15-18 (write 0, 49, 50, 5000, 5001 and watch for the error)"
+    },
+    "ramp_time_ms_max": {
+      "value": 5000,
+      "label": "GUESS",
+      "why": "Same source as ramp_time_ms_min: the original FX3U range, not printed in the maker's manual.",
+      "settled_by": "bench T15"
+    },
+    "speed_hz_min": {
+      "value": 10,
+      "label": "DOC",
+      "why": "DRVI frequency operand, 32-bit form: 10 to 200,000 Hz (the maker's manual, DRVI and DRVA pages, pp.51 to 54).",
+      "settled_by": "bench T5"
+    },
+    "speed_hz_max": {
+      "value": 200000,
+      "label": "DOC",
+      "why": "Same operand range, 10 to 200,000 Hz. It is also this repository's planning ceiling per axis (docs/HARDWARE-FINDINGS.md 25.5). CHAT says 300 kHz for the first eight axes; DRVI's own operand stops at 200,000.",
+      "settled_by": "bench T5, T6"
+    },
+    "count_abs_max": {
+      "value": 999999,
+      "label": "DOC",
+      "why": "DRVI pulse-count operand, 32-bit form: -999,999 to +999,999, 0 excluded (the maker's manual, pp.51 to 54). A larger move is refused, never split.",
+      "settled_by": "bench T5"
+    },
+    "ramp_enable_flag": {
+      "value": "M8338",
+      "label": "GUESS",
+      "why": "M8338 is the one acceleration and deceleration on/off flag for all channels (DOC: factory table, and manual p.59 where OFF means a frequency change takes effect with no ramp). The manual describes it for PLSV only; holding it ON is harmless if DRVI ignores it and is the safe direction for an open-loop stepper if DRVI obeys it.",
+      "settled_by": "bench T15-19 (ramp with the flag ON and OFF)"
+    },
+    "abort_stop_flag": {
+      "value": true,
+      "label": "GUESS",
+      "why": "Offset +9 of each flag block is labelled 'pulse stop command' (DOC label, no description; INFERRED for Y10 to Y17). On the original FX3U the same flag stops the pulse output at once. Without it an abort is a decelerated stop (DOC p.52), which with ramps can run up to ramp_time_ms_max after the stop; INTERFACE section 7 asks stop-now to cease pulse output, and an aborted move already clears COUNT_VALID, so a lost step after an abrupt stop is already accounted for.",
+      "settled_by": "bench T15 step 3 and T8-11 (pulses after the flag is set), T8-09 (without it), T15-16 and T15-17 (the next move after release, a move with the flag ON)"
+    }
+  },
+  "axes": {
+    "dir_positive_on": {
+      "values": [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true],
+      "label": "INFERRED",
+      "why": "DDRVI drives the direction output itself: ON for a positive count on the original FX3U (the generator refuses false for DRVI). Which physical way 'positive' moves a nozzle depends on the driver wiring and is set at commissioning, never from this value.",
+      "settled_by": "bench T16-13 (direction output level for a positive and a negative DRVI move), then commissioning with the drivers"
+    },
+    "d_block": {
+      "values": ["D8340", "D8350", "D8360", "D8370", "D8410", "D8420", "D8430", "D8450", "D8470", "D8480", "D8490", "D8500", "D8260", "D8270", "D8280", "D8290"],
+      "label": "DOC",
+      "why": "The D side of each channel block carries the same digits as its M side (the diagram's 16-row channel table, crop_channel_MD_table.png; docs/HARDWARE-FINDINGS.md 25.2). The layout inside a block is DOC for Y0 to Y7 and INFERRED for Y10 to Y17. Two blocks coincide with words the manual gives to COM2 (the Y4 block D8410 to D8419, and D8438 in the Y6 block): DOC against DOC, no basis chosen; the build reads back every word it writes and refuses the move if a word did not take its value.",
+      "settled_by": "bench T15 (read the current value and the ramp words while one channel runs)"
+    },
+    "ramp_reg": {
+      "values": ["D8348", "D8358", "D8368", "D8378", "D8418", "D8428", "D8438", "D8458", "D8478", "D8488", "D8498", "D8508", "D8268", "D8278", "D8288", "D8298"],
+      "label": "DOC",
+      "why": "The acceleration-time word at offset +8 of each block (factory table, DOC for Y0 to Y7, INFERRED for Y10 to Y17). The generator checks that it is d_block + 8.",
+      "settled_by": "bench T15"
+    }
+  },
+  "caps": {
+    "CAP_Z_MAX_SPEED": {
+      "value": 200000,
+      "label": "GUESS",
+      "why": "A ceiling of the pulse engine, not of the mechanics: DRVI's 32-bit operand ceiling (DOC) and the repository's planning ceiling. The host's CFG ceilings at ARM must come from the Z mechanics (about 1.0 kpps assumed in docs/HEAD-PLC.md 2.1), never from this number. A non-zero CAP lets ARM succeed.",
+      "settled_by": "bench T5 to T7"
+    },
+    "CAP_Z_MAX_ACCEL": {
+      "value": 4000000,
+      "label": "GUESS",
+      "why": "The largest acceleration the build can realise: 1000 x 200,000 Hz / 50 ms. Any ACCEL above it is refused by module B anyway.",
+      "settled_by": "bench T5, T7"
+    },
+    "CAP_R_MAX_SPEED": {
+      "value": 200000,
+      "label": "GUESS",
+      "why": "As CAP_Z_MAX_SPEED. The R mechanics are about 5.9 kpps (assumed, docs/HEAD-PLC.md 2.1); CHAT gives the last eight axes 200 kHz.",
+      "settled_by": "bench T5 to T7"
+    },
+    "CAP_R_MAX_ACCEL": {
+      "value": 4000000,
+      "label": "GUESS",
+      "why": "As CAP_Z_MAX_ACCEL: 1000 x 200,000 Hz / 50 ms, the largest acceleration the build can realise.",
+      "settled_by": "bench T5, T7"
+    }
+  }
+}

@@ -33,6 +33,9 @@ use smt_contract::migration::{
     PulseEquivalents, LEGACY_X_LIMIT_MM, LEGACY_Y_LIMIT_MM, PROVISIONAL_POSITIVE_LIMIT_MM,
 };
 use smt_contract::safety_state::SafetyResidual;
+use smt_contract::stop_legs::StopLegs;
+use smt_link::head_backend::start_head_backend_read_here;
+use smt_link::soft_stop::{run_soft_stop, stop_legs_json};
 use smt_link::udp::{
     encode_gantry_high_speed, encode_gantry_speed_percent, encode_soft_stop_all, parse_inbound,
     parse_telemetry, vendor_handshake_parameter_push, vendor_reset_sequence, Axis, ControllerId,
@@ -131,6 +134,9 @@ struct State {
     x: f64,
     y: f64,
     last: String,
+    /// The legs of the last STOP this console sent, or `None` before any (head-backend
+    /// step S15). ⚠ A count of messages that left this PC, not of controllers that stopped.
+    stop_legs: Option<StopLegs>,
 }
 
 const MAX_JOG_MM: f64 = 300.0;
@@ -190,6 +196,7 @@ fn main() {
         x: 0.0,
         y: 0.0,
         last: String::new(),
+        stop_legs: None,
     }));
 
     // One thread owns receiving. The command path never touches the socket for reads,
@@ -378,35 +385,39 @@ fn route(
             // A stop is never refused, armed or not. Disarmed there is nothing in flight
             // to stop, and sending it anyway costs one datagram and keeps one rule
             // simple: this button always does the same thing.
+            //
+            // Combined review, item r1-27: the head-backend file is read on a thread of
+            // its own that is started HERE, before the state lock is taken, and the head
+            // step waits for the answer for at most 250 ms counted from this line. The
+            // read is not made under the lock, no file read stands in front of the first
+            // stop frame, and a path that does not answer (an unreachable share, a locked
+            // file, a FIFO) reads as "cannot tell", which sends the head frame.
+            let pending_backend = start_head_backend_read_here();
             let mut s = state.lock().unwrap();
-            let mut sent = Vec::new();
-            let mut failed = Vec::new();
             // ⚠ Every step is attempted even if an earlier one fails. A stop that gives up
             // halfway because one link is down is the worst possible behaviour for this
             // button: the other board is still moving and nothing was said about it.
-            for step in encode_soft_stop_all() {
-                match s.link.send_raw(step.controller, step.payload.as_bytes()) {
-                    Ok(()) => sent.push(step.payload),
-                    Err(e) => {
-                        failed.push(format!("{} to {:?}: {e}", step.payload, step.controller))
-                    }
-                }
-            }
-            s.last = if failed.is_empty() {
-                format!(
-                    "STOP sent ({}). 106r goes to BOTH boards \u{2014} but it is inferred \
-                     from the vendor's limit handler, not captured. The E-stop is still the \
-                     only thing that cuts motor power whether or not a controller listens.",
-                    sent.join(" ")
-                )
-            } else {
-                format!(
-                    "STOP PARTIAL \u{2014} sent ({}); FAILED ({}). USE THE E-STOP.",
-                    sent.join(" "),
-                    failed.join("; ")
-                )
-            };
-            let code = if failed.is_empty() { "200 OK" } else { "502 Bad Gateway" };
+            //
+            // Head-backend step S15 (docs/SAFETY-RESIDUALS.md, 2026-11-03 entry for step
+            // S15): `run_soft_stop` sends the steps of `encode_soft_stop_all` in their
+            // order, and takes the head-backend.json reading only when it reaches the head
+            // step (the read itself was started above, on its own thread). If
+            // the file says a PLC backend the head `106r` is NOT sent (the vendor head
+            // board is not the head) and the line says that the head was not stopped. This
+            // console has no stop for the head PLC (pending decision 16). Under
+            // vendor-udp, or with no file, the frames, their order and the two lines are
+            // what they were.
+            // ⚠ The E-stop is single-channel, has no external device monitoring and no
+            // guard interlock, and needs a person; it is the only stop known to reach all
+            // three controllers. This is a host check on a file, not a safety function.
+            let report = run_soft_stop(
+                &encode_soft_stop_all(),
+                || pending_backend.wait(),
+                |c, p| s.link.send_raw(c, p),
+            );
+            s.last = report.text.clone();
+            let code = if report.every_step_sent() { "200 OK" } else { "502 Bad Gateway" };
+            s.stop_legs = Some(report.legs);
             (code, "application/json", status_json_locked(&s))
         }
         ("POST", "/api/sequence") => {
@@ -872,7 +883,7 @@ fn status_json_locked(s: &State) -> String {
         // Both boards are reported: an operator looking at this console needs to know
         // which gantry AND which head it is pointed at, because they are two machines
         // as far as the wire is concerned.
-        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"signals":[{}],"watching_ms":{},"reset_ok_ms":{},"link_up":[{}],"limit_ms":{},"limit_word":{},"start_req_ms":{},"z_pulses":{},"last":{}}}"#,
+        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"signals":[{}],"watching_ms":{},"reset_ok_ms":{},"link_up":[{}],"limit_ms":{},"limit_word":{},"start_req_ms":{},"z_pulses":{},"last":{},"stop_legs":{}}}"#,
         s.armed,
         json_str(s.armed_by),
         s.ip,
@@ -896,7 +907,8 @@ fn status_json_locked(s: &State) -> String {
         limit_word.as_deref().map_or_else(|| "null".to_owned(), json_str),
         start_req_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
         z_pulses.map_or_else(|| "null".to_owned(), |v| v.to_string()),
-        json_str(&s.last)
+        json_str(&s.last),
+        s.stop_legs.as_ref().map_or_else(|| "null".to_owned(), stop_legs_json)
     )
 }
 fn json_str(s: &str) -> String {
@@ -1123,8 +1135,13 @@ the ruler is what proves the scale.</div>
     <div class="note"><strong>The board reports hardware limits.</strong>
       <code>x+</code> / <code>x-</code> / <code>y+</code> / <code>y-</code> name which end of
       which axis tripped, and <code>jt</code> is the feeder bounce protection. The vendor
-      answers all five by sending <code>106r</code> to both boards, and so does the STOP
-      button here.
+      answers all five by sending <code>106r</code> to both boards. The STOP button here
+      does the same only while the head is the vendor head board (no
+      <code>head-backend.json</code>, or one that says <code>vendor-udp</code>). When that
+      file names a <code>plc-*</code> backend the button sends <code>106r</code> to the
+      gantry board alone, <strong>does not stop the head</strong>, and its Last action line
+      says so; a file it cannot understand leaves the head <code>106r</code> sent, and the
+      line says that too.
       <br>⚠ <strong>This does not mean a board enforces a limit.</strong> The board
       <em>reports</em>; the host is what stops. Whether either board also stops itself is
       unknown, so the chain runs board → network → host alive → host parses → host sends

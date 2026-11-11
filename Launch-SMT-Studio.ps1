@@ -112,6 +112,17 @@ function New-LauncherJournal([string]$dataRoot) {
 # left behind gets a newline first, so it stays a line of its own. Times are the invariant
 # culture's, so a Persian-calendar Windows still writes a Gregorian t. Any failure is kept in
 # launcherJournal.error and swallowed: the launch goes on.
+# The last stop's legs, read from the server's /api/status before the server is stopped (docs/HEAD-BACKEND.md section 6.4, step S4), for
+# the launcher.session_end record. Read-only: it sends no command to any controller. Null when the server does not answer within 3 s, or
+# has no record of a stop; a null means "not read", not "no stop". Never throws.
+function Get-LauncherStopLegs([int]$port) {
+    try {
+        $st = Invoke-RestMethod -Uri ("http://localhost:" + [string]$port + "/api/status") -Method Get -TimeoutSec 3
+        if ($null -eq $st) { return $null }
+        return $st.stop_legs
+    } catch { return $null }
+}
+
 function Write-LauncherEvent([string]$kind, $data = $null, [string]$msg = "") {
     $j = $script:launcherJournal
     if ($null -eq $j) { return }
@@ -370,6 +381,13 @@ function Stop-Ours {
         # racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; and the effect of
         # 106r on a Z lift is unproven.
         elseif ($cl -like "*\journal_service.py*") { $what = "journal" }
+        # The head PLC sidecar (step S7b, docs/HEAD-BACKEND.md section 2.2) is matched by its file name with the folder before it, as the
+        # journal is, so a run of scripts\test_head_link_service.py is not one of ours. The server starts it as "$root\head_link_service.py" under
+        # plc-sim or plc-bench, and a launch kills it with the old server, as it kills the journal. ⚠ This is a kill without a disarm and it is
+        # not a stop of the PLC: in step S7b the sidecar sends no beat and no write. The standing residuals are unchanged: a
+        # single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced
+        # travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; and the effect of 106r on a Z lift is unproven.
+        elseif ($cl -like "*\head_link_service.py*") { $what = "head_link" }
         if (-not $what) { continue }
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
         @{ pid = [int]$p.ProcessId; what = $what }
@@ -581,12 +599,12 @@ if ($browser) {
     $disarmPost = ""
     try { $disarmPost = Invoke-DisarmPost "http://localhost:$port/api/arm?on=0" 5 } catch { $disarmPost = Get-DisarmPostResult $_ }
     if ($null -ne $uiProc) {
-        Write-LauncherEvent "launcher.session_end" @{ ended = "window_closed"; disarm_post = $disarmPost; ps_pid = $srvPid; server_running = $serverRunning }
+        Write-LauncherEvent "launcher.session_end" @{ ended = "window_closed"; disarm_post = $disarmPost; ps_pid = $srvPid; server_running = $serverRunning; stop_legs = $(if ($serverRunning) { Get-LauncherStopLegs $port } else { $null }) }
     }
     # No window was ever shown (its start threw): the record says so, and the disarm and the kill
     # above and below run all the same, as they did before this record existed.
     if ($null -eq $uiProc) {
-        Write-LauncherEvent "launcher.session_end" @{ ended = "ui_not_started"; error = $uiError; disarm_post = $disarmPost; ps_pid = $srvPid; server_running = $serverRunning } ("the window did not open: " + $uiError)
+        Write-LauncherEvent "launcher.session_end" @{ ended = "ui_not_started"; error = $uiError; disarm_post = $disarmPost; ps_pid = $srvPid; server_running = $serverRunning; stop_legs = $(if ($serverRunning) { Get-LauncherStopLegs $port } else { $null }) } ("the window did not open: " + $uiError)
     }
     Start-Sleep -Milliseconds 500
     $stopped = @(Stop-Ours)

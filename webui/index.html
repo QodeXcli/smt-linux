@@ -897,7 +897,7 @@
 <body>
 
 <!-- Header -->
-<header class="top">
+<header class="top" id="pageHeader">
   <div class="header-in">
     <div class="brand">
       <h1>SMT Studio Pro</h1>
@@ -915,6 +915,13 @@
       <div class="badge"><span class="dot" id="dotMargin"></span><b>محدوده ایمن:</b> ۲ سانتی‌متر، فقط نرم‌افزاری</div>
       <div class="badge"><span class="dot" id="dotCam"></span><b>دوربین‌ها:</b> <span id="camStatusText">آنلاین (Top/Bottom)</span></div>
       <div class="badge"><span class="dot" id="dotHead"></span><b>هد:</b> :2000</div>
+      <!-- The head backend chip (docs/HEAD-BACKEND.md section 1.6, step S3b): the backend name the server's resolver chose at its start, from
+           /api/status.head_backend.backend. Plain labels: the name and nothing more. It is a label, not a safety indication. -->
+      <div class="badge" id="badgeHeadBackend"><b>Head:</b> <span id="headBackendText">unknown</span></div>
+      <!-- The vacuum-on-stop line (docs/HEAD-BACKEND.md section 6.6, step S14b), shown under a head PLC backend only: the policy this host configured and whether the PLC's
+           ACTIVE_VALVE_POLICY read back as it, from /api/status.head_plc.valve_policy. It is the PLC's word about a configuration word, not the state of a valve, a held part,
+           the air or the vacuum, and it is a label, not a safety indication. The sentences that say so are in the badge's title (hover text) and in the Reset dialog. -->
+      <div class="badge" id="badgeHeadValvePolicy" style="display:none"><span id="headValvePolicyText"></span></div>
       <div class="badge"><span class="dot" id="dotGantry"></span><b>فیدر:</b> :1000</div>
       <!-- The journal (journal plan step 9): today's stops as the record has them, and a chip
            that shows only when the record itself has a problem. Both are a RECORD, not a safety
@@ -972,6 +979,12 @@
 <!-- Power-on banner. The one thing to do after switching the machine on. It is here, above
      every tab, because the machine does not know where its gantry is until it is done, and
      a message inside one tab is a message an operator can be looking away from. -->
+<!-- The last stop's legs (docs/HEAD-BACKEND.md section 6.4, step S4): one row per controller. A confirmation is a controller's answer, not a stop. -->
+<div id="stopLegsBar" style="display:none;border:2px solid;border-radius:8px;padding:8px 12px;margin:8px 0" role="status">
+  <b id="stopLegsTitle"></b>
+  <div id="stopLegsRows" style="white-space:pre-line"></div>
+  <div id="stopLegsWhy" class="note"></div>
+</div>
 <div id="powerOnBar" class="poweron" style="display:none">
   <div class="poweron-txt">
     <b id="powerOnTitle">⏻ دستگاه تازه روشن شده</b>
@@ -2752,6 +2765,48 @@ function setTab(name) {
 // happen. The software's job is to make the press REQUIRED and SUFFICIENT, not to replace
 // the person: the server refuses to move from a hand-pushed reference once a real home is
 // available, and this banner stays up until the datum exists.
+// The last stop's legs (docs/HEAD-BACKEND.md section 6.4, step S4), from /api/status.stop_legs. A confirmation here is a controller's
+// answer, not a stop: the ZMC confirms that it ran two commands, and the vendor boards confirm nothing. The banner says so and ends with
+// the E-stop sentence, word for word.
+const STOP_LEG_FA = { 'ACKNOWLEDGED': 'پذیرفته شد', 'SENT NOT CONFIRMED': 'فرستاده شد، تأیید نشد', 'NOT SENT': 'فرستاده نشد' };
+function stopLegsRowsFa(legs) {
+  const plc = !!(legs.backend && legs.backend !== 'vendor-udp');
+  const names = {
+    zmc: 'کنترلر ZMC گانتری (RAPIDSTOP و WDOG)',
+    gantry: 'برد گانتری (101n، 102n، 106r)',
+    head: (plc ? 'PLC هد' : 'برد هد') + ' (' + (plc ? 'توقف PLC' : '106r و بستن دمش') + ')'
+  };
+  return ['zmc', 'gantry', 'head'].filter(k => legs[k]).map(k => {
+    const leg = legs[k];
+    const unsent = (leg.unsent && leg.unsent.length) ? ' (جز این‌ها که از این کامپیوتر بیرون نرفتند: ' + leg.unsent.join('، ') + ')' : '';
+    return names[k] + ': ' + (STOP_LEG_FA[leg.st] || 'وضعیت نامعلوم') + unsent;
+  });
+}
+function stopLegsSummaryFa(legs) {
+  const boards = (legs.backend && legs.backend !== 'vendor-udp') ? 'برد گانتری هیچ تأییدی برنمی‌گرداند.' : 'برد گانتری و برد هد هیچ تأییدی برنمی‌گردانند.';
+  return faNum((legs.acknowledged | 0)) + ' از ' + faNum(legs.total || 3) + ' کنترلر توقف را تأیید کرد؛ ' + boards
+    + ' تأیید یعنی کنترلر فرمان را پاسخ داد؛ این نشان نمی‌دهد که چیزی ایستاده است. اثر 106r روی Z نازل‌ها ثابت نشده. اگر چیزی هنوز حرکت می‌کند، E-Stop را بزنید.';
+}
+function renderStopLegsBar(s) {
+  const bar = document.getElementById('stopLegsBar');
+  if (!bar) return;
+  const legs = s && s.stop_legs;
+  if (!legs || !legs.zmc) { bar.style.display = 'none'; return; }
+  const title = document.getElementById('stopLegsTitle');
+  const rows = document.getElementById('stopLegsRows');
+  const why = document.getElementById('stopLegsWhy');
+  if (title) title.textContent = 'آخرین توقف نرم‌افزاری';
+  if (rows) rows.textContent = stopLegsRowsFa(legs).join('\n');
+  if (why) why.textContent = stopLegsSummaryFa(legs);
+  bar.style.display = '';
+}
+// The line the Reset confirmation shows first about the last stop (step S4). Empty when the server has no record of a stop.
+function stopLegsResetLineFa() {
+  const legs = machineState && machineState.stop_legs;
+  if (!legs || !legs.zmc) return '';
+  return 'آخرین توقف: ' + stopLegsRowsFa(legs).join('؛ ') + '. ' + stopLegsSummaryFa(legs) + '\n';
+}
+
 function renderPowerOnBar(st) {
   const bar = document.getElementById('powerOnBar');
   if (!bar || !st) return;
@@ -2827,10 +2882,19 @@ async function pressReset() { return pageMotion('pressReset', () => pressResetRu
 async function pressResetRun() {
   // A held part: the reset's 00<n>q lets it go where the head stands (plan step 21). Asked before anything is sent; the press then goes on or is dropped.
   if (!(await prdResetHeldConfirm('reset'))) { logAction('ریست فرستاده نشد: روی نازل‌ها قطعه فرض می‌شد و تأیید نکردید.'); return; }
-  if ((!machineState.armed || !machineState.gantry_enabled)
-      && !confirm("ریست: درایوهای X و Y روشن می‌شوند، هد ریست می‌شود و همهٔ نازل‌ها روی سنسور خود بالا می‌روند، گانتری به سنسورهای گوشهٔ راست-عقب می‌رود و بعد روی نقطهٔ Home می‌ایستد.\nدست روی E-Stop باشد. ادامه؟")) return;
+  // Step S11d (docs/HEAD-BACKEND.md section 4.3): under a head PLC the Reset opens its dialog instead of the arm question; the dialog carries the arm warning, the
+  // restart / unconfirmed-command / fault confirmations, a tick per nozzle whose height is unknown and one look at the parked pair, and its answers go on the request.
+  // Under vendor-udp nothing changed. A closed dialog sends nothing.
+  let resetQuery = '';
+  if (headPlcResetModel(machineState).plc) {
+    const dlg = await headPlcResetDialog(machineState);
+    if (!dlg) { logAction('ریست فرستاده نشد: پنجرهٔ ریست را بستید.'); return; }
+    resetQuery = dlg.query;
+  }
+  else if ((!machineState.armed || !machineState.gantry_enabled)
+      && !confirm(stopLegsResetLineFa() + "ریست: درایوهای X و Y روشن می‌شوند، هد ریست می‌شود و همهٔ نازل‌ها روی سنسور خود بالا می‌روند، گانتری به سنسورهای گوشهٔ راست-عقب می‌رود و بعد روی نقطهٔ Home می‌ایستد.\nدست روی E-Stop باشد. ادامه؟")) return;
   let r;
-  try { r = await api('/api/datum/reset'); } finally { setupRefresh(); }   // the checklist is read again after a Reset, whatever its answer
+  try { r = await api('/api/datum/reset' + resetQuery); } finally { setupRefresh(); }   // the checklist is read again after a Reset, whatever its answer
   // How far each axis slid past its sensor before stopping: the margin the search speed uses.
   if (r && !r.error && r.home_past_mm) {
     logAction(`ریست شد در ${r.home_seconds} ثانیه. لغزش بعد از سنسور تا ایستادن: X ${r.home_past_mm.x} و Y ${r.home_past_mm.y} میلی‌متر (هر خواندن سنسور ${r.home_ms_per_read} میلی‌ثانیه).`);
@@ -2846,6 +2910,242 @@ function headResetFa(msg) {
   const m = /NOT homed: nozzle ([\d, ]+)/.exec(msg || '');
   if (m) return `نازل ${m[1].trim()} در ریست هد به سنسور بالای خود نرسید. سنسور، کابل یا مکانیک آن را ببینید؛ این نازل تا Home نشود فقط بالا می‌رود.\n(${msg})`;
   return translateRefusal(msg) + '\nبا چشم ببینید همهٔ نازل‌ها بالا هستند.';
+}
+
+// ---- Step S11d (docs/HEAD-BACKEND.md section 4.3; docs/SAFETY-RESIDUALS.md, 2026-11-04, step S11d): the Reset dialog under a head PLC ----------------
+//
+// Under plc-sim and plc-bench the Reset button opens this dialog before it sends anything. It shows what the server's /api/status.head_plc block says
+// (the PLC's state and BOOT_COUNT, a restart not yet acknowledged, an unconfirmed command, a latched fault, each nozzle's count and what the Reset will do
+// with it, the parked nozzles 5 and 7, whether the assisted raise is on, and the last stop's legs), and takes the operator's answers: a confirmation
+// for the restart, for the unconfirmed command and for the fault; a tick for each nozzle whose height is unknown ("I looked, it is at its top");
+// and one look at the parked pair. The answers go on the Reset request as restart_ack, stale_ack, fault_seen, declared (digits joined by :) and r8_look=1.
+//
+// WARNING: a tick is the operator's word and nothing more. The PLC takes it as the zero (SET_COUNT 0) and nothing measures that the nozzle is at its top
+// (residual 13); a tick that is wrong makes every later Z move start from a wrong count. An unticked nozzle is not declared, and the server stops the Reset
+// before the gantry moves. The dialog is a form: it stops nothing, and it is not a safety function. The standing residuals are unchanged: the E-stop is
+// single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit;
+// racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+//
+// Step S11e (docs/HEAD-BACKEND.md section 4.1; docs/SAFETY-RESIDUALS.md, 2026-11-04, step S11e): a nozzle the server reports suspect (a PLC restart, a link loss, an
+// abort, a command that was written and never confirmed, or an event the E-stop proxy guesses at, since it was last declared) keeps COUNT_VALID on the PLC and is still
+// asked here, like one whose count is invalid, with the server's reason shown as data. Residual 10 is narrowed, not closed: an idle axis that fell with no event seen is
+// not suspect, and the E-stop proxy is a guess about an event, not a measurement of the E-stop.
+//
+// Combined review fixes, group page (docs/SAFETY-RESIDUALS.md, 2026-11-05): item r1-60, the dialog always says (armed or not) what the vendor's Reset confirm says of the gantry, in the vendor's
+// own words, and that a nozzle goes up only by the PLC's count; item r1-61, a status block that is not fresh (st_fresh or link_up not true) is shown as no status at all, with no tick to give;
+// item r1-64, the unconfirmed-command line says what Reset does with the command and, with the machine armed and the gantry live, to Disarm first, and its tick is the design's sentence
+// (docs/HEAD-BACKEND.md section 4.3). Every sentence is one the repository already had, word for word, except raiseByCount, which is built from the words of 'raise'.
+// A dialog is a form: it stops nothing and is not a safety function; the head leg of a software stop reaches no device today.
+//
+// PENDING THE OWNER'S NATIVE REVIEW: no native speaker has read any Persian label below. Built with textContent only; the server's English reasons are
+// shown as data. Under vendor-udp the dialog is not opened and the Reset asks what it asked before.
+const HEAD_PLC_RESET_DLG_FA = {
+  title: 'ریست با PLC هد',
+  intro: 'تیک‌ها «گفتهٔ» شما هستند: PLC هد نمی‌سنجد که نازلی واقعاً بالاست و شمارش صفر را همان‌طور که اعلام می‌کنید می‌پذیرد. به نازل نگاه کنید و فقط اگر بالای بالاست تیک بزنید؛ تیک نادرست باعث می‌شود حرکت‌های بعدی Z از شمارش غلط شروع شوند.',
+  notShown: 'وضعیت PLC هد در دسترس نیست (وضعیتِ تازه‌ای نرسیده). ریست فرستاده می‌شود، ولی هیچ نازلی اعلام نمی‌شود و ریست پیش از حرکت گانتری می‌ایستد.',
+  state: 'PLC هد: {state}، شمارندهٔ راه‌اندازی (BOOT_COUNT) {boot}.',
+  restart: 'PLC هد از نو راه‌اندازی شده است (شمارندهٔ فعلی {boot}، تأییدشده {ack}). شمارش همهٔ Zها نامعلوم است و قطعه‌های روی نازل‌ها افتاده فرض می‌شوند.',
+  restartTick: 'راه‌اندازی دوباره را دیدم و تأیید می‌کنم (بدون این تیک ریست رد می‌شود).',
+  unresolved: 'یک فرمان به PLC هد ({op}، شمارهٔ {seq}) هرگز تأیید نشد و ممکن است پیش‌تر اجرا شده باشد. ریست ابتدا PLC را متوقف می‌کند و سپس، اگر PLC آن فرمان را هنوز مصرف نکرده باشد، می‌گذارد زیر قفل توقف مصرف شود، که هر حرکتی را رد می‌کند.',
+  unresolvedDisarm: 'اگر دستگاه مسلح است، ابتدا آن را از حالت مسلح خارج کنید؛ سپس ریست را بزنید و فرمان را در پنجرهٔ آن تأیید کنید.',
+  unresolvedUnknown: 'یک فرمان به PLC هد هرگز تأیید نشد و ممکن است پیش‌تر اجرا شده باشد، ولی شمارهٔ آن معلوم نیست؛ پس تأییدش از اینجا ممکن نیست. دستگاه را Disarm کنید و دوباره ریست بزنید.',
+  unresolvedTick: 'فرمان شمارهٔ {seq} ({op}) را خواندم؛ ممکن است پیش‌تر اجرا شده باشد؛ اگر نشده، ریست می‌گذارد PLC آن را زیر قفل توقف مصرف کند، و DISARM، خاموش کردن یک شیر یا SET_COUNT همچنان اثر می‌کند (بدون این تیک ریست رد می‌شود).',
+  fault: 'خطای ثبت‌شدهٔ PLC هد: کد {code}، {text}.',
+  faultTick: 'این خطا را دیدم و پاک‌شدنش را می‌پذیرم (بدون این تیک ریست رد می‌شود).',
+  homed: 'نازل‌های {list}: شمارش معتبر دارند و روی صفر (بالا) هستند.',
+  raise: 'نازل‌های {list}: شمارش معتبر دارند و پایین‌تر از صفرند؛ ریست آن‌ها را با شمارش PLC بالا می‌برد (فرمان به PLC است، نه اندازه‌گیری).',
+  suspect: 'نازل‌های {list}: PLC هد برایشان شمارش معتبر نگه داشته، ولی پس از آن رویدادی دیده شده که ممکن است آن‌ها را جابه‌جا کرده باشد (راه‌اندازی دوبارهٔ PLC، قطع ارتباط، توقف نیمه‌کاره، فرمان تأییدنشده یا رویدادی که قطع اضطراری را حدس می‌زند). این شمارش «معلوم» به حساب نمی‌آید.',
+  askHead: 'نازل‌هایی که ارتفاعشان معلوم نیست. به هر نازل نگاه کنید و فقط اگر بالای بالاست (روی سنسور یا ته‌بند بالا) تیکش را بزنید:',
+  askAll: 'به همهٔ این نازل‌ها نگاه کردم و همه بالا هستند.',
+  askOne: 'نازل {n}: نگاه کردم، بالای بالاست.',
+  other: 'نازل {n}: {reason}',
+  parkedTick: 'نازل‌های ۵ و ۷ پارک‌اند و با PLC حرکت نمی‌کنند. نگاه کردم و هر دو روی ته‌بند بالا هستند.',
+  parkedDone: 'نازل‌های ۵ و ۷ پارک‌اند و با PLC حرکت نمی‌کنند. در همین راه‌اندازی اعلام شده‌اند.',
+  assisted: 'بالا بردن کمکی روشن است (حاشیه {mm} میلی‌متر): نازلی که حرکتش با توقف نیمه‌کاره ماند کمی بالا می‌رود؛ این Home نیست و نازل تا تیک شما نامعلوم می‌ماند.',
+  unticked: 'نازل اعلام‌نشده یعنی ریست پیش از حرکت گانتری می‌ایستد؛ گانتری حرکت نمی‌کند.',
+  armWarn: 'ریست: درایوهای X و Y روشن می‌شوند و نازل‌ها بالا می‌روند. دست روی E-Stop باشد.',
+  // Item r1-60: the vendor Reset confirm's own sentences about the gantry and the E-Stop (pressResetRun), word for word, shown whether the machine is armed or not. The vendor's clause that
+  // every nozzle goes up on its own sensor is not carried: under a head PLC there is no home sensor (decision 15), and raiseByCount says how a nozzle goes up.
+  gantryTravel: 'گانتری به سنسورهای گوشهٔ راست-عقب می‌رود و بعد روی نقطهٔ Home می‌ایستد.',
+  gantryEStop: 'دست روی E-Stop باشد.',
+  raiseByCount: 'نازل‌ها فقط با شمارش PLC بالا می‌روند (فرمان به PLC است، نه اندازه‌گیری).',
+  go: 'ریست',
+  cancel: 'انصراف',
+};
+function headPlcResetFill(tpl, vals) {
+  let t = String(tpl);
+  for (const k of Object.keys(vals)) t = t.split('{' + k + '}').join(String(vals[k]));
+  return t;
+}
+// What the dialog shows, from one /api/status answer. Pure. plc: the backend is a head PLC one; shown: the status block is there to show.
+// A number that is not a whole number is treated as missing, and a nozzle row that is not an object is skipped.
+function headPlcResetModel(s) {
+  const hb = s && s.head_backend;
+  const backend = (hb && typeof hb.backend === 'string') ? hb.backend : '';
+  const plc = backend === 'plc-sim' || backend === 'plc-bench';
+  const blk = (s && s.head_plc && typeof s.head_plc === 'object') ? s.head_plc : null;
+  // Item r1-61: a block whose st_fresh or link_up is not true is a status the PLC did not just give (the link is down or the newest ST is stale). Its rows would all read COUNT_VALID clear,
+  // so the dialog would offer a tick for every nozzle, and the server would refuse the Reset at use. It is shown as no status at all (the notShown text), with no tick to give.
+  const fresh = !!(blk && blk.st_fresh === true && blk.link_up === true);
+  const m = { plc, backend, shown: !!(plc && blk && fresh), stale: !!(plc && blk && !fresh), armedNow: !!(s && s.armed && s.gantry_enabled), state: '', boot: -1, bootAck: -1, restart: null, unresolved: null, fault: null,
+    homed: [], raise: [], ask: [], suspect: [], other: [], parked: [], r8Declared: false, assisted: { offered: false, margin: null }, valvePolicy: null };
+  if (!m.shown) return m;
+  m.state = typeof blk.state === 'string' ? blk.state : '';
+  // Step S14b: the server's valve_policy object, handed to headPlcValvePolicyLine; a value that is not an object is no line.
+  m.valvePolicy = (blk.valve_policy && typeof blk.valve_policy === 'object') ? blk.valve_policy : null;
+  m.boot = Number.isInteger(blk.boot) ? blk.boot : -1;
+  m.bootAck = Number.isInteger(blk.boot_ack) ? blk.boot_ack : -1;
+  if (blk.restart === true && m.boot >= 0) m.restart = { boot: m.boot, ack: m.bootAck };
+  const u = blk.unresolved;
+  if (u && typeof u === 'object') m.unresolved = { seq: String(u.seq === undefined ? '' : u.seq), op: String(u.op === undefined ? '' : u.op), unknown: u.unknown === true || !/^[0-9]{1,6}$/.test(String(u.seq === undefined ? '' : u.seq)) };
+  const f = blk.fault;
+  if (f && typeof f === 'object') m.fault = { code: Number.isInteger(f.code) ? f.code : -1, text: String(f.text === undefined ? '' : f.text) };
+  for (const r of (Array.isArray(blk.nozzles) ? blk.nozzles : [])) {
+    if (!r || typeof r !== 'object' || !Number.isInteger(r.n)) continue;
+    const row = { n: r.n, count: Number.isInteger(r.count) ? r.count : 0, cv: r.cv === true, suspect: r.suspect === true, reason: String(r.reason === undefined ? '' : r.reason) };
+    if (r.parked === true) continue;
+    if (row.suspect) { m.ask.push(row); m.suspect.push(row); }
+    else if (r.homed === true) m.homed.push(row);
+    else if (r.raise === true) m.raise.push(row);
+    else if (!row.cv) m.ask.push(row);
+    else m.other.push(row);
+  }
+  m.parked = (Array.isArray(blk.parked) ? blk.parked : []).filter(n => Number.isInteger(n));
+  m.r8Declared = blk.r8_declared === true;
+  const a = blk.assisted;
+  if (a && typeof a === 'object' && a.offered === true) m.assisted = { offered: true, margin: a.margin_mm };
+  return m;
+}
+// The query of the Reset request for the dialog's ticks. t: { restart, unresolved, fault, r8, nozzles: { <n>: true } }. A tick that the model has no line for sends nothing,
+// and a nozzle is declared only if the model lists it as one whose height is unknown (the same nozzle can be ticked once). Pure.
+function headPlcResetQuery(m, t) {
+  const p = [];
+  const tk = t || {};
+  if (tk.restart && m.restart && m.restart.boot >= 0) p.push('restart_ack=' + m.restart.boot);
+  if (tk.unresolved && m.unresolved && !m.unresolved.unknown) p.push('stale_ack=' + m.unresolved.seq);
+  if (tk.fault && m.fault && m.fault.code >= 0) p.push('fault_seen=' + m.fault.code);
+  const dec = [];
+  for (const r of m.ask) if (tk.nozzles && tk.nozzles[r.n] === true && !dec.includes(r.n)) dec.push(r.n);
+  dec.sort((a, b) => a - b);
+  if (dec.length) p.push('declared=' + dec.join(':'));
+  if (tk.r8 && m.parked.length && !m.r8Declared) p.push('r8_look=1');
+  return p.length ? '?' + p.join('&') : '';
+}
+// The dialog's DOM, built with textContent only. Returns { root, ticks(), onGo, onCancel } where ticks() reads the boxes. doc is the document (a stub in the page test).
+function headPlcResetBuild(m, doc, armLine) {
+  const D = HEAD_PLC_RESET_DLG_FA;
+  const mk = (tag, text, css) => { const e = doc.createElement(tag); if (text !== undefined && text !== null) e.textContent = text; if (css) e.style.cssText = css; return e; };
+  const root = mk('div', null, 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:9500;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;direction:rtl');
+  root.id = 'headPlcResetDlg';
+  root.setAttribute('role', 'dialog');
+  root.setAttribute('aria-modal', 'true');
+  const box = mk('div', null, 'background:#161b22;border:1px solid #d29922;border-radius:10px;color:#fff;padding:16px 20px;max-width:min(720px,94vw);max-height:90vh;overflow:auto;font-size:14px;line-height:1.8');
+  root.appendChild(box);
+  const boxes = {};
+  const line = (text, css) => { const e = mk('div', text, css || 'margin:6px 0'); box.appendChild(e); return e; };
+  const tick = (key, label) => {
+    const wrap = mk('label', null, 'display:block;margin:6px 0');
+    const cb = mk('input');
+    cb.type = 'checkbox';
+    cb.id = 'hprd_' + key;
+    wrap.appendChild(cb);
+    wrap.appendChild(mk('span', ' ' + label));
+    box.appendChild(wrap);
+    boxes[key] = cb;
+    return cb;
+  };
+  const nums = list => list.map(r => faNum(r.n)).join('، ');
+  box.appendChild(mk('h3', D.title, 'margin:0 0 8px'));
+  line(D.intro, 'margin:6px 0;color:#f0c674');
+  const legs = (typeof stopLegsResetLineFa === 'function') ? String(stopLegsResetLineFa() || '').trim() : '';
+  if (legs) line(legs, 'margin:6px 0;color:#f0c674');
+  if (!m.shown) {
+    line(D.notShown, 'margin:6px 0;color:#ff7b72');
+  } else {
+    line(headPlcResetFill(D.state, { state: m.state || '؟', boot: m.boot >= 0 ? faNum(m.boot) : '؟' }));
+    // Step S14b: the vacuum-on-stop line and its sentences, from the same function as the header badge. Absent where that function is not defined (the dialog's page test).
+    const vpl = (typeof headPlcValvePolicyLine === 'function') ? headPlcValvePolicyLine(m.valvePolicy) : null;
+    if (vpl) {
+      line(vpl.text, vpl.level === 'warn' ? 'margin:6px 0;color:#ff7b72' : 'margin:6px 0');
+      for (const n of vpl.notes) line(n, 'margin:2px 0;color:#f0c674');
+    }
+    if (m.restart) { line(headPlcResetFill(D.restart, { boot: faNum(m.restart.boot), ack: m.restart.ack >= 0 ? faNum(m.restart.ack) : '؟' }), 'margin:6px 0;color:#ff7b72'); tick('restart', D.restartTick); }
+    if (m.unresolved) {
+      if (m.unresolved.unknown) line(D.unresolvedUnknown, 'margin:6px 0;color:#ff7b72');
+      else {
+        line(headPlcResetFill(D.unresolved, { op: m.unresolved.op, seq: faNum(m.unresolved.seq) }), 'margin:6px 0;color:#ff7b72');
+        // Item r1-64 (design 4.3): armed with the gantry live, the Reset route skips the arm sequence that resolves the command, so the line says to Disarm first.
+        if (m.armedNow) line(D.unresolvedDisarm, 'margin:6px 0;color:#ff7b72');
+        tick('unresolved', headPlcResetFill(D.unresolvedTick, { op: m.unresolved.op, seq: faNum(m.unresolved.seq) }));
+      }
+    }
+    if (m.fault) { line(headPlcResetFill(D.fault, { code: m.fault.code >= 0 ? faNum(m.fault.code) : '؟', text: m.fault.text }), 'margin:6px 0;color:#ff7b72'); if (m.fault.code >= 0) tick('fault', D.faultTick); }
+    if (m.homed.length) line(headPlcResetFill(D.homed, { list: nums(m.homed) }));
+    if (m.raise.length) line(headPlcResetFill(D.raise, { list: nums(m.raise) }));
+    if (m.suspect.length) {
+      line(headPlcResetFill(D.suspect, { list: nums(m.suspect) }), 'margin:6px 0;color:#ff7b72');
+      for (const r of m.suspect) { const e = line(headPlcResetFill(D.other, { n: faNum(r.n), reason: r.reason }), 'margin:2px 0;color:#f0c674'); e.dir = 'ltr'; }
+    }
+    if (m.ask.length) {
+      line(D.askHead, 'margin:10px 0 4px;color:#f0c674');
+      const all = tick('all', D.askAll);
+      for (const r of m.ask) tick('n' + r.n, headPlcResetFill(D.askOne, { n: faNum(r.n) }));
+      all.onchange = () => { for (const r of m.ask) boxes['n' + r.n].checked = all.checked === true; };
+    }
+    for (const r of m.other) { const e = line(headPlcResetFill(D.other, { n: faNum(r.n), reason: r.reason }), 'margin:6px 0;color:#f0c674'); e.dir = 'ltr'; }
+    if (m.parked.length) {
+      if (m.r8Declared) line(D.parkedDone);
+      else tick('r8', D.parkedTick);
+    }
+    if (m.assisted.offered) line(headPlcResetFill(D.assisted, { mm: faNum(m.assisted.margin) }));
+    line(D.unticked, 'margin:10px 0;color:#f0c674');
+  }
+  // Item r1-60: whatever the machine's state and whether or not a status is shown, the Reset sweeps the gantry to the corner sensors, and the operator is told so with a hand on the E-Stop.
+  line(D.gantryTravel, 'margin:6px 0;color:#ff7b72');
+  line(D.raiseByCount, 'margin:6px 0;color:#f0c674');
+  line(D.gantryEStop, 'margin:6px 0;color:#ff7b72');
+  if (armLine) line(armLine, 'margin:6px 0;color:#ff7b72');
+  const row = mk('div', null, 'display:flex;gap:12px;margin-top:12px');
+  const go = mk('button', D.go);
+  go.type = 'button';
+  go.id = 'hprd_go';
+  const cancel = mk('button', D.cancel);
+  cancel.type = 'button';
+  cancel.id = 'hprd_cancel';
+  row.appendChild(go);
+  row.appendChild(cancel);
+  box.appendChild(row);
+  const ticks = () => {
+    const t = { restart: false, unresolved: false, fault: false, r8: false, nozzles: {} };
+    if (boxes.restart) t.restart = boxes.restart.checked === true;
+    if (boxes.unresolved) t.unresolved = boxes.unresolved.checked === true;
+    if (boxes.fault) t.fault = boxes.fault.checked === true;
+    if (boxes.r8) t.r8 = boxes.r8.checked === true;
+    for (const r of m.ask) if (boxes['n' + r.n] && boxes['n' + r.n].checked === true) t.nozzles[r.n] = true;
+    return t;
+  };
+  return { root, go, cancel, ticks, boxes };
+}
+// Opens the dialog and answers when it is closed: { query } for Reset, null for Cancel. Never rejects. One dialog at a time (a second call answers null).
+let headPlcResetDlgOpen = false;
+function headPlcResetDialog(s) {
+  return new Promise(resolve => {
+    if (headPlcResetDlgOpen) { resolve(null); return; }
+    let dlg = null;
+    try {
+      const m = headPlcResetModel(s);
+      const armLine = m.armedNow ? '' : HEAD_PLC_RESET_DLG_FA.armWarn;
+      dlg = headPlcResetBuild(m, document, armLine);
+      const close = ans => { headPlcResetDlgOpen = false; try { if (dlg.root.parentNode) dlg.root.parentNode.removeChild(dlg.root); } catch (e) {} resolve(ans); };
+      dlg.go.onclick = () => close({ query: headPlcResetQuery(m, dlg.ticks()) });
+      dlg.cancel.onclick = () => close(null);
+      headPlcResetDlgOpen = true;
+      document.body.appendChild(dlg.root);
+    } catch (e) {
+      headPlcResetDlgOpen = false;
+      resolve(null);
+    }
+  });
 }
 
 // The sensor check, as one press. The controller still has to SEE each input change - a
@@ -3054,6 +3354,8 @@ function axisAlarmFa(msg) {
 
 // A refusal's code (the answer's "code"), which the page reads before the English text.
 const REFUSAL_CODE_FA = {
+  // Step S9 (docs/HEAD-BACKEND.md section 3.3, site 7): a purge needs the blow-off valve, which the head PLC does not have. Nothing is sent.
+  head_plc_no_purge: 'پرج این نازل از PLC هد ممکن نیست: پرج به شیر دمیدن نیاز دارد و آن شیر روی PLC هد نیست، پس هیچ چیزی فرستاده نشد.',
   board_reports_unbound: 'ریست انجام نشد و هیچ فرمانی فرستاده نشد، چون این سرور گزارش‌های بردها را روی پورت 6666 نمی‌شنود. بیشتر وقت‌ها پورت 6666 در دست برنامهٔ دیگری است؛ نرم‌افزار کارخانه را ببندید. علت دقیق در نوار قرمز بالای صفحه و در پیغام انگلیسی پایین آمده است. سرور یک ثانیه پس از آزاد شدن پورت خودش آن را می‌گیرد، و بعد می‌توانید دوباره «⟲ ریست» را بزنید.',
   // Reset armed the machine in the same press, and only then found UDP 6666 not heard (the port was lost
   // between its two checks): the drives are on, so this one must not say that nothing was sent.
@@ -3070,6 +3372,9 @@ const REFUSAL_CODE_FA = {
   // in brackets below the Persian).
   head_rebooted: 'حرکت هد رد شد: برد هد دوباره راه افتاده است و تا ریست هد انجام نشود، بالابرهای Z نازل‌ها به فرمان پاسخ نمی‌دهند. هیچ فرمانی فرستاده نشد. «⌂ ریست هد» یا «⟲ ریست» را بزنید.',
   gantry_board_restarted: 'فرمان گانتری رد شد: برد گانتری دوباره راه افتاده و پارامترهایش از دست رفته است. اول «🔌 راه‌اندازی برد گانتری (ارسال پارامترها)» را بزنید. هیچ فرمانی فرستاده نشد.',
+  // Pulled forward from step S13 under step S10c's blocker (docs/SAFETY-RESIDUALS.md, step S10c, open item 1). Pending the owner's
+  // native review. The server's English text is the gantry-board init refusal in webui-server.ps1; the page shows it in brackets.
+  gantry_board_zmc_owns_axes: 'راه‌اندازی برد گانتری رد شد: ZMC وصل است و محورهای X و Y را در اختیار دارد، و یک فریم پارامتر به برد گانتری می‌تواند محوری را فرمان دهد که ZMC هم فرمان می‌دهد. هیچ چیزی فرستاده نشد.',
   gantry_not_delivered: 'فرمان به برد گانتری (192.168.1.116) نرسید و انجام‌شده هم حساب نشد: پورت شبکهٔ این کامپیوتر که به برد گانتری می‌رود وصل نیست، یا کامپیوتر نتوانست فرمان را بفرستد. برق برد گانتری و کابل شبکه‌اش روی پورت کامپیوتر را چک کنید و بعد دوباره بزنید. اگر بخشی از فرمان رفته باشد، در پیغام انگلیسی پایین آمده است. تا وصل نشود، فیدرها، پمپ وکیوم، نوار نقاله، گیرهٔ برد و عرض ریل فرمان نمی‌گیرند.',
   // Production-cycle plan step 12: a STOP the second door accepted and the main thread has not carried out yet, and a
   // machine a STOP has halted until ARM. Each actuator (a valve, a lamp's ON, a rotation, the purge, a gantry move) is
@@ -3150,6 +3455,65 @@ const REFUSAL_CODE_FA = {
   readback_refused: 'این تغییر ذخیره نشد، چون شکل فایل پس از تغییر درست نبود و خوانده نمی‌شد؛ فایل قبلی سر جایش است و چیزی تغییر نکرد.',
   nozzle_busy: 'نازل هنوز در حرکت است (بر پایهٔ برآورد زمان Z هنوز نرسیده)؛ صبر کنید تا برسد و بعد ثبت کنید. هیچ فرمانی فرستاده نشد و چیزی نوشته نشد.',
   nozzle_unconfirmed: 'ارتفاع این نازل معلوم نیست، چون فرمان حرکت Z آن از این کامپیوتر فرستاده نشد و ارتفاعش نگه داشته شده است. اول ریست را بزنید. چیزی نوشته نشد.',
+  // Step S11 (docs/SAFETY-RESIDUALS.md, step S11): pulled forward from step S13 so the scan of the step-15 codes passes. Pending the owner's native review.
+  nozzle_moving: 'این نازل یک حرکت Z دارد که برد هد PLC هنوز تمام نکرده است؛ صبر کنید تا برسد و بعد ثبت کنید. هیچ فرمانی فرستاده نشد و چیزی نوشته نشد.',
+  // Step S11: the three codes the head-PLC datum and arm refusals answer with. Pending the owner's native review.
+  head_plc_not_armed: 'ماشین آرم نشد، چون PLC هد آرم نشد (دلیل در همین پیام آمده است). هیچ چیزی فعال نشد.',
+  head_plc_z_zero_use_reset: 'با PLC هد، «همه نازل‌ها در بالا هستند» در گفت‌وگوی ریست اعلام می‌شود، چون آن گفت‌وگو شمارش PLC را تنظیم می‌کند. چیزی تغییر نکرد.',
+  head_plc_no_z_timing: 'زمان‌بندی Z از گزارش‌های برد هد قدیمی می‌آید و با PLC هد در دسترس نیست. چیزی حرکت نکرد.',
+  head_plc_check_failed: 'بررسی PLC هد برای این کار اجرا نشد، پس چیزی تغییر نکرد یا حرکت نکرد. ریست را بزنید و دوباره امتحان کنید.',
+  // Step S13 (docs/HEAD-BACKEND.md section 3.5 and 8.3; docs/SAFETY-RESIDUALS.md, step S13): the Persian of every refusal code that the head-PLC backend
+  // emits and that had none, from the design's section 3.5 where it has a text and composed where it has not. PENDING THE OWNER'S NATIVE REVIEW: no
+  // native speaker has read any of these. The server's English text follows each one in brackets (translateRefusal), so a wrong sentence is never the
+  // only statement. A refusal is a host check, not a safety function. The standing residuals are unchanged: a single-channel E-stop that needs a person;
+  // no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the
+  // vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+  head_backend_refused: 'پشتیبان هد پذیرفته نشد یا برای این کار آماده نیست (دلیل در متن انگلیسی زیر آمده است). خروجی‌های هد و مسلح‌سازی (ARM) ممکن نیست و هیچ چیزی فرستاده نشد. فایل head-backend.json (یا فایل دروازه) را درست کنید و سرور را دوباره راه بیندازید.',
+  // The text names no "Reconnect head PLC" button, because this page has none (open item 7 of the S13 entry).
+  head_plc_link_down: 'ارتباط با PLC هد قطع است (وضعیت تازه‌ای نرسیده)؛ فرمان‌های هد رد می‌شوند و چیزی فرستاده نشد. برق و کابل شبکهٔ PLC را بررسی کنید و سپس ریست را بزنید.',
+  head_plc_contract: 'برنامهٔ PLC هد با این نرم‌افزار جور نیست (شناسهٔ خوانده‌شده در متن انگلیسی زیر آمده است)؛ چیزی روی آن نوشته نمی‌شود. برنامهٔ لدر layout 0x0195 را بارگذاری کنید یا نسخهٔ نرم‌افزاری را که با PLC جور است.',
+  head_plc_stop_leg_down: 'اتصال توقف PLC هد قطع است، پس دستگاه مسلح نشد: فرمان توقف به هد نمی‌رسید. کابل شبکهٔ PLC را بررسی کنید؛ وقتی اتصال برگشت، مسلح‌سازی ممکن است.',
+  head_plc_reconnect_busy: 'اتصال دوباره رد شد: یک اجرای تولید فعال (یا متوقف موقت) است یا دستگاه مسلح است. ابتدا اجرا را متوقف یا تمام کنید و دستگاه را از حالت مسلح خارج کنید.',
+  head_plc_hb_not_reaching: 'PLC هد ضربان میزبان را دریافت نمی‌کند (عمر ضربان بیش از پنجرهٔ نگهبان است)، پس مسلح نمی‌شود. ارتباط را بررسی کنید و سپس ریست را بزنید.',
+  head_plc_restart_unacknowledged: 'PLC هد از نو راه‌اندازی شد (شمارندهٔ BOOT_COUNT عوض شده است): شمارش همهٔ Zها نامعلوم است و قطعه‌های روی نازل افتاده فرض می‌شوند. ریست را بزنید و راه‌اندازی دوباره را در پنجرهٔ آن تأیید کنید.',
+  head_plc_unresolved_command: 'یک فرمان به PLC هد هرگز تأیید نشد و ممکن است پیش‌تر اجرا شده باشد (شمارهٔ آن در متن انگلیسی زیر آمده است). ریست ابتدا PLC را متوقف می‌کند و سپس، اگر PLC آن فرمان را هنوز مصرف نکرده باشد، می‌گذارد زیر قفل توقف مصرف شود، که هر حرکتی را رد می‌کند. اگر دستگاه مسلح است، ابتدا آن را از حالت مسلح خارج کنید؛ سپس ریست را بزنید و فرمان را در پنجرهٔ آن تأیید کنید.',
+  head_scale_unset: 'مقیاس پالس محورهای Z و R برای PLC هد تنظیم نشده؛ هیچ حرکتی فرستاده نمی‌شود. آن را در head-backend.json تنظیم کنید و سرور را دوباره راه بیندازید.',
+  head_plc_window: 'سرعت یا شتاب بیرون از بازهٔ مجاز PLC هد است؛ فرمان فرستاده نشد. مقادیر plc.motion را در head-backend.json درست کنید.',
+  head_plc_busy_after_abort: 'PLC هد: یک محور هنوز BUSY گزارش می‌کند (حرکتی پذیرفته‌شده در جریان است)؛ ریست ۲ ثانیه صبر کرد و متوقف شد. صبر کنید تا حرکت تمام شود، سپس دوباره ریست را بزنید.',
+  // Combined review fixes, group page (item r1-65): the cap is plc.z_unknown_raise_max_mm (default 2) and is configurable, so this sentence names no number; the English text that
+  // follows it carries the real figure. PENDING THE OWNER'S NATIVE REVIEW.
+  z_unknown_raise_cap: 'ارتفاع این نازل معلوم نیست: فقط حرکت رو به بالا مجاز است و هر بار حداکثر به اندازهٔ مقدار تنظیم‌شده (عدد در متن انگلیسی زیر آمده است). کم‌کم بالا ببرید، نگاه کنید، و سپس در پنجرهٔ ریست اعلام کنید که در بالاترین نقطه است.',
+  gantry_token: 'گانتری حرکت نکرد: همهٔ Zها با شمارش PLC در بالا تأیید نشده‌اند یا فرمان Z در صف است. صبر کنید تا فرمان Z تمام شود، یا ریست را بزنید تا همهٔ نازل‌ها بالا بروند و اعلام شوند.',
+  nozzle_not_declared: 'پیش از حرکت گانتری متوقف شد: ارتفاع یکی از نازل‌ها معلوم نیست (با شمارش PLC به صفر نرسیده و تیک هم نخورده). به آن نگاه کنید، در پنجرهٔ ریست تیکش را بزنید و ریست را بزنید.',
+  nozzle_not_on_plc: 'این نازل روی PLC هد نیست (این PLC فقط نازل ۱ تا ۸ را می‌راند). برنامه را طوری تغییر دهید که فقط از نازل ۱ تا ۸ استفاده کند.',
+  // Decision 17, option A: nozzles 5 and 7 are parked under the head PLC.
+  nozzle_r8_parked: 'نازل ۵ و ۷ تا روشن شدن آزمون T15-14 (قاعدهٔ R8) زیر PLC هد پارک هستند: حرکت Z و R ندارند و در برنامهٔ تولید جا ندارند. هر ریست از شما می‌خواهد با چشم تأیید کنید که در بالاترین نقطه‌اند.',
+  head_plc_no_blow: 'PLC هد شیر دمیدن هوا ندارد؛ فرمان دمیدن فرستاده نشد. گزینهٔ «دمیدن» را برای این اجرا خاموش کنید.',
+  // Pending decision 14: the upper lamp has no driver under the head PLC. For the target "both" the lower lamp's command was sent; the English text says so.
+  lamp_no_driver: 'چراغ بالایی راه‌انداز ندارد: برد هد سازنده از کار افتاده و PLC هد خروجی چراغ ندارد. چراغ بالایی روشن یا خاموش نشد.',
+  valve_policy_mismatch: 'PLC هد: سیاست وکیوم هنگام توقف که پس از مسلح‌سازی بازخوانی شد (D118) با plc.valve_policy_on_stop یکی نیست. فرمان توقف به PLC فرستاده شد. تنظیم را درست کنید و سپس ریست را بزنید.',
+  head_plc_config_mismatch: 'PLC هد: پنجرهٔ نگهبانی که پس از مسلح‌سازی بازخوانی شد با مقدار فرستاده‌شده یکی نیست. فرمان توقف به PLC فرستاده شد. تنظیمات plc را در head-backend.json بررسی کنید و سپس ریست را بزنید.',
+  // Section 3.5's informational code of the stop record. Nothing on the server emits it yet (open item 5 of the S13 entry).
+  head_plc_stop_no_blow_close: 'توقف: فرمان بستن دمیدن هوا لازم نبود؛ PLC هد شیر دمیدن ندارد.',
+  // The codes that later steps emit and that section 8.1 does not list (the S13 entry names them).
+  head_plc_threw: 'کار PLC هد با خطای برنامه تمام شد، و معلوم نیست فرمان به PLC رسیده یا نه. وضعیت نازل را با چشم ببینید، ریست را بزنید و دوباره امتحان کنید.',
+  head_plc_bad_op: 'فرمان برای PLC هد معتبر نبود (مثلاً حرکت صفر یا نام عملیات ناشناخته)؛ چیزی نوشته نشد. دلیل در متن انگلیسی زیر آمده است.',
+  head_plc_bad_axis: 'شمارهٔ محور برای PLC هد بیرون از ۰ تا ۱۵ است؛ چیزی نوشته نشد.',
+  head_plc_valve_mask: 'مقدار شیرها با ماسک آن جور نیست (یک بیت بیرون از ماسک است)؛ چیزی نوشته نشد.',
+  head_plc_ticket_refused: 'PLC هد فرمان را نپذیرفت (دلیل PLC در متن انگلیسی زیر آمده است)، پس انجام‌شده حساب نمی‌شود. وضعیت نازل را با چشم ببینید و بعد دوباره امتحان کنید.',
+  head_plc_ticket_expired: 'فرمان PLC هد پیش از نوشته شدن مهلتش تمام شد (EXPIRED)، پس انجام‌شده حساب نمی‌شود. ارتباط با PLC را بررسی کنید و بعد دوباره امتحان کنید.',
+  head_plc_ticket_lost: 'معلوم نیست فرمان PLC هد اجرا شد یا نه (LOST)، چون ارتباط یا برنامهٔ واسط وسط کار قطع شد. وضعیت نازل را با چشم ببینید و ریست را بزنید.',
+  head_plc_ticket_dropped: 'فرمان PLC هد به‌خاطر یک توقف (STOP) کنار گذاشته شد و نوشته نشد (DROPPED). پس از ARM دوباره، در صورت نیاز آن را دوباره بزنید.',
+  head_plc_ticket_unreadable: 'وضعیت فرمان Z این نازل روی PLC هد خوانده نشد، پس معلوم نیست حرکت تمام شده باشد. چیزی فرستاده نشد. ریست را بزنید و دوباره امتحان کنید.',
+  head_plc_reconnect_failed: 'اتصال دوباره به PLC هد انجام نشد: برنامهٔ واسط PLC راه نیفتاد (علت در دفتر رویدادها آمده است). کابل و برق PLC را بررسی کنید و سرور را دوباره راه بیندازید.',
+  z_down_r_busy: 'پایین رفتن Z رد شد: چرخش R همین نازل هنوز در حرکت است. صبر کنید تا چرخش تمام شود و دوباره امتحان کنید. چیزی فرستاده نشد.',
+  z_down_unhomed: 'پایین رفتن Z رد شد: ارتفاع این نازل معلوم نیست یا نازل پارک شده است. ریست را بزنید و ارتفاع را در پنجرهٔ آن اعلام کنید. چیزی فرستاده نشد.',
+  // The head leg's sentence of a stop under the head PLC, which the ZMC-loss stop texts use (REFUSAL_FA, the three "plc" variants). Section 8.3 names the
+  // first three. The fourth is for a stop whose legs the page does not hold. An ACKNOWLEDGED leg is the PLC's latch read back, not a stopped axis (residual 11).
+  stop_leg_head_plc_acknowledged: 'PLC هد قفل توقف را بازخوانی کرد (این یعنی قفل گرفته شد، نه اینکه حرکت ایستاد)',
+  stop_leg_head_plc_sent_not_confirmed: 'درخواست توقف به PLC هد فرستاده شد، ولی هنوز تأیید نشده',
+  stop_leg_head_plc_not_sent: 'درخواست توقف به PLC هد فرستاده نشد',
+  stop_leg_head_plc_unknown: 'وضعیت درخواست توقف به PLC هد در دست نیست',
   nozzle_not_at_pocket: 'نازل روی جیب فیدر نیست (بیش از حد مجاز ۱ میلی‌متر دور است)؛ اول آن را روی جیب ببرید و بعد ثبت کنید. چیزی نوشته نشد.',
   gantry_moving: 'گانتری هنوز در حرکت است یا یک حرکت آن هنوز بررسی می‌شود؛ صبر کنید تا متوقف شود و بعد ثبت کنید. هیچ فرمانی فرستاده نشد و چیزی نوشته نشد.',
   // Production-cycle plan step 17: the run-plan check (POST /api/run/check). Each of these checked nothing and moved nothing.
@@ -3380,6 +3744,33 @@ function renderZLog(d) {
   box.innerHTML = head + '<div class="tbl-host"><table class="rx-zlog"><thead><tr><th>زمان</th><th>نازل</th><th>فرمان</th><th>گام</th><th>گزارش‌های برد هد پس از آن</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
 }
 
+// Step S13 (docs/HEAD-BACKEND.md section 8.3; pending decision 16; pending the owner's native review). Which head a stop belonged to, and what the stop's own
+// legs say of the head, for the three ZMC-loss texts below. ctx is the status answer the text is shown with (updateUI hands over the poll that showed the
+// disarm, because machineState is still the previous poll's at that moment and its legs are the previous stop's); without one, the last status the
+// page read. The backend is the legs' own, or failing them /api/status.head_backend. A backend other than vendor-udp is a head PLC (the house test:
+// refused counts), and then the sentence is REFUSAL_CODE_FA's stop_leg_head_plc_*. A text is not a safety function: an ACKNOWLEDGED head leg is the
+// PLC's latch read back, not a stopped axis, and no board other than the ZMC confirms anything. The standing residuals are unchanged: a single-channel
+// E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1
+// against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+function headStopFa(ctx) {
+  let st = ctx;
+  if (!st || typeof st !== 'object') { try { st = machineState; } catch (e) { st = null; } }
+  const legs = st && typeof st === 'object' ? st.stop_legs : null;
+  let backend = '';
+  if (legs && typeof legs === 'object' && typeof legs.backend === 'string' && legs.backend !== '') backend = legs.backend;
+  else if (st && st.head_backend && typeof st.head_backend.backend === 'string') backend = st.head_backend.backend;
+  const plc = backend !== '' && backend !== 'vendor-udp';
+  const leg = legs && typeof legs === 'object' && legs.head && typeof legs.head === 'object' ? legs.head.st : '';
+  const key = leg === 'ACKNOWLEDGED' ? 'stop_leg_head_plc_acknowledged'
+    : leg === 'SENT NOT CONFIRMED' ? 'stop_leg_head_plc_sent_not_confirmed'
+    : leg === 'NOT SENT' ? 'stop_leg_head_plc_not_sent'
+    : 'stop_leg_head_plc_unknown';
+  return { plc: plc, sentence: REFUSAL_CODE_FA[key] };
+}
+// The plc form of head_rebooted (section 4.1, step S12b): a route answers it with the literal code head_rebooted and the English text "The head PLC is not
+// ready for head motion: <why>. Nothing was sent.", and the vendor sentence in REFUSAL_CODE_FA.head_rebooted says the head BOARD restarted and names the
+// vendor's head reset, both false of the PLC. translateRefusal chooses this one from the English text, before the code lookup.
+const HEAD_REBOOTED_PLC_FA = 'حرکت هد رد شد: PLC هد برای حرکت آماده نیست (علت در متن انگلیسی زیر آمده است: راه‌اندازی دوباره، ناسازگاری برنامه، قفل توقف یا خطا). هیچ فرمانی فرستاده نشد. ریست را بزنید.';
 const REFUSAL_FA = [
   // Plan step 9: a board that restarted after this session's init of it, for an answer without its code.
   [/^The head board restarted/, () => REFUSAL_CODE_FA.head_rebooted],
@@ -3429,11 +3820,60 @@ const REFUSAL_FA = [
   // The three ZMC losses the server stops on (production-cycle plan step 5): before /stopped
   // answering/ below, which is the homing route's own text. Nothing the server sends reaches a
   // lost ZMC, so each says so and names the E-stop.
+  // Step S13 (docs/HEAD-BACKEND.md section 8.3; pending decision 16; pending the owner's native review): the head PLC variant of each of the three ZMC losses
+  // below. Each is placed before its vendor entry and declines (null) unless headStopFa says the stop belonged to a head PLC, so the vendor entry is chosen
+  // otherwise and is not edited. A variant names "PLC هد" where the vendor text says "برد هد", takes the head leg's sentence from the stop's own legs (or says the
+  // legs are not held), says that the gantry board returns no acknowledgement, and keeps the ZMC clause, the E-Stop sentence and the closing instruction of its
+  // vendor entry word for word (the test pins that). A text is not a safety function: if anything is still moving, the E-stop is the only stop known to
+  // reach all three controllers, and it needs a person.
+  [/ZMC connection lost - machine disarmed/, (msg, ctx) => {
+    const h = headStopFa(ctx);
+    if (!h.plc) return null;
+    return 'ارتباط با کنترلر ZMC (192.168.0.11) قطع شد، پس سرور دستگاه را Disarm کرد و مرجع گانتری پاک شد. فرمان توقف به برد گانتری فرستاده شد و برد گانتری هیچ تأییدی برنمی‌گرداند. ' + h.sentence + '، و به خود ZMC هیچ فرمانی نرسید: اگر گانتری هنوز حرکت می‌کند، E-Stop را بزنید. کابل شبکه و برق ZMC را بررسی کنید؛ وقتی دوباره وصل شد، ARM کنید و مرجع گانتری را دوباره بگیرید.';
+  }],
+  [/ZMC stopped answering - machine disarmed/, (msg, ctx) => {
+    const h = headStopFa(ctx);
+    if (!h.plc) return null;
+    return 'کنترلر ZMC (192.168.0.11) دیگر جواب نداد، پس سرور دستگاه را Disarm کرد و مرجع گانتری پاک شد. فرمان توقف به برد گانتری و بعد به خود ZMC فرستاده شد. ' + h.sentence + '. برد گانتری هیچ تأییدی برنمی‌گرداند و شاید به ZMC نرسیده باشد: اگر گانتری هنوز حرکت می‌کند، E-Stop را بزنید. کابل شبکه و برق ZMC را بررسی کنید؛ وقتی دوباره جواب داد، ARM کنید و مرجع گانتری را دوباره بگیرید.';
+  }],
+  [/ZMC program restarted \(controller reboot\?\) - machine disarmed/, (msg, ctx) => {
+    const h = headStopFa(ctx);
+    if (!h.plc) return null;
+    return 'برنامهٔ کنترلر ZMC از نو اجرا شد (احتمالاً ZMC ریست شد یا برقش رفت و برگشت)، پس شمارندهٔ مکان گانتری دیگر معتبر نیست. سرور دستگاه را Disarm کرد، مرجع گانتری را پاک کرد و فرمان توقف را به برد گانتری و ZMC فرستاد. ' + h.sentence + '. برد گانتری هیچ تأییدی برنمی‌گرداند، پس اگر چیزی هنوز حرکت می‌کند E-Stop را بزنید. بعد دوباره ARM کنید (ARM برنامهٔ خود کنترلر را می‌بندد) و مرجع گانتری را دوباره بگیرید.';
+  }],
   [/ZMC connection lost - machine disarmed/, 'ارتباط با کنترلر ZMC (192.168.0.11) قطع شد، پس سرور دستگاه را Disarm کرد و مرجع گانتری پاک شد. فرمان توقف به برد هد و برد گانتری فرستاده شد، ولی هیچ‌کدام رسیدن آن را تأیید نمی‌کنند، و به خود ZMC هیچ فرمانی نرسید: اگر گانتری هنوز حرکت می‌کند، E-Stop را بزنید. کابل شبکه و برق ZMC را بررسی کنید؛ وقتی دوباره وصل شد، ARM کنید و مرجع گانتری را دوباره بگیرید.'],
   [/ZMC stopped answering - machine disarmed/, 'کنترلر ZMC (192.168.0.11) دیگر جواب نداد، پس سرور دستگاه را Disarm کرد و مرجع گانتری پاک شد. فرمان توقف به برد هد و برد گانتری و بعد به خود ZMC فرستاده شد، ولی هیچ‌کدام رسیدن آن را تأیید نمی‌کنند و شاید به ZMC نرسیده باشد: اگر گانتری هنوز حرکت می‌کند، E-Stop را بزنید. کابل شبکه و برق ZMC را بررسی کنید؛ وقتی دوباره جواب داد، ARM کنید و مرجع گانتری را دوباره بگیرید.'],
   [/ZMC program restarted \(controller reboot\?\) - machine disarmed/, 'برنامهٔ کنترلر ZMC از نو اجرا شد (احتمالاً ZMC ریست شد یا برقش رفت و برگشت)، پس شمارندهٔ مکان گانتری دیگر معتبر نیست. سرور دستگاه را Disarm کرد، مرجع گانتری را پاک کرد و فرمان توقف را به برد هد، برد گانتری و ZMC فرستاد؛ هیچ‌کدام رسیدن آن را تأیید نمی‌کنند، پس اگر چیزی هنوز حرکت می‌کند E-Stop را بزنید. بعد دوباره ARM کنید (ARM برنامهٔ خود کنترلر را می‌بندد) و مرجع گانتری را دوباره بگیرید.'],
+  // Step S6: the head PLC's software stop (docs/HEAD-BACKEND.md section 8.3). The server's text names the head PLC leg, the gantry frames that
+  // did not leave this PC, and whether the ZMC got its two commands. The closing sentence keeps the 106r warning and the E-Stop sentence word
+  // for word; it says the gantry board returns no acknowledgement, where the design says no board confirms receipt, because an ACKNOWLEDGED
+  // head leg is a read-back of the PLC's latch, and that would be false of it.
+  [/^SOFTWARE STOP \(head PLC\): /, (msg) => {
+    const m = /head PLC leg is (ACKNOWLEDGED|SENT NOT CONFIRMED|NOT SENT)\./.exec(msg);
+    const st = m ? m[1] : '';
+    const head = st === 'ACKNOWLEDGED'
+      ? 'برد هد فرمان توقف را روی PLC ثبت کرد و STOP_REQ را مصرف کرد. این نشان نمی‌دهد که محورها ایستادند.'
+      : st === 'SENT NOT CONFIRMED'
+        ? 'فرمان توقف به PLC برد هد فرستاده شد، ولی ثبت آن هنوز تأیید نشده است.'
+        : 'فرمان توقف به PLC برد هد نرسید و PLC آن را ثبت نکرد.';
+    const g = /NOT SENT \(this PC could not send them\): ([^.]+)\./.exec(msg);
+    const gantry = g ? 'جز این‌ها که از این کامپیوتر بیرون نرفتند: ' + g[1] + ' (کابل شبکه‌ای را که به برد گانتری می‌رود بررسی کنید). ' : '';
+    const zmc = /RAPIDSTOP\(2\) and WDOG=0 went to the ZMC/.test(msg)
+      ? 'فرمان‌های RAPIDSTOP(2) و WDOG=0 به ZMC فرستاده شد. '
+      : 'ZMC وصل نبود و چیزی به آن نرسید. ';
+    return 'توقف نرم‌افزاری (PLC برد هد): ' + head + ' ' + gantry + zmc + 'برد گانتری هیچ تأییدی برنمی‌گرداند و اثر 106r روی Z نازل‌ها ثابت نشده: اگر چیزی هنوز حرکت می‌کند، E-Stop را بزنید.';
+  }],
   [/^SOFTWARE STOP: /, (msg) => 'توقف نرم‌افزاری: فرمان‌های توقف برای برد هد و برد گانتری فرستاده شد' + (/NOT SENT \(this PC could not send them\): ([^.]+)\./.test(msg) ? '، جز این‌ها که از این کامپیوتر بیرون نرفتند: ' + /NOT SENT \(this PC could not send them\): ([^.]+)\./.exec(msg)[1] + ' (کابل شبکه‌ای را که به همان برد می‌رود بررسی کنید)' : '') + (/then RAPIDSTOP\(2\)/.test(msg) ? '، و بعد برای ZMC.' : '؛ ZMC وصل نبود و چیزی به آن نرسید.') + ' هیچ بردی رسیدن فرمان را تأیید نمی‌کند و اثر 106r روی Z نازل‌ها ثابت نشده: اگر چیزی هنوز حرکت می‌کند، E-Stop را بزنید.'],
   [/Arm did not take/, 'ARM نگه داشته نشد. علت در پیغام انگلیسی پایین است.'],
+  // Step S13 (docs/HEAD-BACKEND.md section 8.3; pending the owner's native review): the head PLC's own refusal texts, before the vendor's "Head board command
+  // not delivered" entry below, which names 192.168.2.116 and so is false of the PLC. The server still begins one head-PLC refusal with the vendor words
+  // ("Head board command not delivered: head_plc_link_down: ...", code head_plc_link_down); that one takes the link-down sentence, whatever the caller
+  // passed. The design's text begins "Head PLC command not queued"; the server's all-valves refusal begins "Head PLC command not sent", so both are matched.
+  [/Head board command not delivered: head_plc_/, () => REFUSAL_CODE_FA.head_plc_link_down],
+  [/^Head PLC command not (?:queued|sent)/, 'فرمان به PLC هد داده نشد (در صف نرفت یا فرستاده نشد)، پس انجام‌شده حساب نمی‌شود. علت در متن انگلیسی زیر آمده است.'],
+  [/^Head PLC refused the [ZR] move \(/, 'PLC هد حرکت را نپذیرفت (کد و دلیل در متن انگلیسی زیر آمده است). وضعیت نازل را با چشم ببینید و پس از رفع علت دوباره امتحان کنید.'],
+  [/^Head PLC: no blow-off valve is fitted/, () => REFUSAL_CODE_FA.head_plc_no_blow],
+  [/^Upper lamp has no driver/, () => REFUSAL_CODE_FA.lamp_no_driver],
   [/Head board command not delivered/, 'فرمان به برد هد نرسید، پس فرستاده نشد و انجام‌شده هم حساب نشد: برد هد (192.168.2.116) از این کامپیوتر جواب نمی‌دهد. برق برد هد و کابل شبکه‌اش روی پورت Ethernet 2 کامپیوتر را چک کنید. تا جواب ندهد، بالا و پایین رفتن، چرخش، وکیوم و پاف هوای نازل‌ها کار نمی‌کند.'],
   [/Gantry board command not delivered/, 'فرمان به برد گانتری (192.168.1.116) نرسید و انجام‌شده هم حساب نشد: پورت شبکهٔ این کامپیوتر که به برد گانتری می‌رود وصل نیست، یا کامپیوتر نتوانست فرمان را بفرستد. برق برد گانتری و کابل شبکه‌اش روی پورت کامپیوتر را چک کنید و بعد دوباره بزنید. اگر بخشی از فرمان رفته باشد، در پیغام انگلیسی پایین آمده است. تا وصل نشود، فیدرها، پمپ وکیوم، نوار نقاله، گیرهٔ برد و عرض ریل فرمان نمی‌گیرند.'],
   // The feeder strokes the server refuses before sending anything (production-cycle plan step 3).
@@ -3510,10 +3950,17 @@ const REFUSAL_FA = [
   [/Bottom camera centre not set/, 'مرکز دوربین پایین هنوز ثبت نشده است.'],
 ];
 // A refusal's code, when the answer carries one (plan step 8), is read before its English text.
-function translateRefusal(msg, code) {
+// Step S13: a third argument, ctx, is the status answer a stop text is shown with (see headStopFa). An entry whose function returns null declines, and the
+// next entry is tried: that is how the head PLC variants of the three ZMC-loss texts step aside for the vendor entries. No entry before step S13 returns null.
+function translateRefusal(msg, code, ctx) {
+  // The plc form of head_rebooted is chosen from the English text, before the code lookup that would give the vendor sentence (see HEAD_REBOOTED_PLC_FA).
+  if (typeof msg === 'string' && msg.indexOf('The head PLC is not ready for head motion: ') >= 0) return HEAD_REBOOTED_PLC_FA + '\n(' + msg + ')';
   if (code && Object.prototype.hasOwnProperty.call(REFUSAL_CODE_FA, code)) return REFUSAL_CODE_FA[code] + '\n(' + msg + ')';
   for (const [re, fa] of REFUSAL_FA) {
-    if (re.test(msg)) return (typeof fa === 'function' ? fa(msg) : fa) + '\n(' + msg + ')';
+    if (!re.test(msg)) continue;
+    const t = typeof fa === 'function' ? fa(msg, ctx) : fa;
+    if (t === null) continue;
+    return t + '\n(' + msg + ')';
   }
   return msg;
 }
@@ -3628,18 +4075,71 @@ function abortServerFetches() {
 // --- API Calls ---
 // stop = true marks a stop request (/api/stop, a Disarm): it is not registered, so no later
 // press aborts it.
-async function api(path, stop = false) {
+// Step S13: quietCode, when given, is a refusal code that the caller words itself (lampAutoOn), so api() logs that refusal as it logs every one and shows no
+// toast for it. Every other call is as before.
+async function api(path, stop = false, quietCode = '') {
   try {
     const data = await serverFetch(path, { method: 'POST' }, jsonOr(() => ({})), stop);
     if (data.error) {
       logAction("⚠️ خطا: " + data.error);
-      showToast(translateRefusal(data.error, data.code));
+      if (!(quietCode && data.code === quietCode)) showToast(translateRefusal(data.error, data.code));
     }
     updateUI(data);
     return data;
   } catch (err) {
     console.warn("API Error:", err);
   }
+}
+
+// The automatic lamp-on of the vision steps (the marker centring, the repeat test, the fiducial find and the fiducial read), docs/HEAD-BACKEND.md section 3.6,
+// step S13, pending decision 14, pending the owner's native review. It is the call each of those four made inline, with one change: under a head PLC the server
+// refuses the upper lamp with the code lamp_no_driver (the vendor head board is out and the PLC has no lamp output), and the answer to an automatic lamp-on is one
+// sticky, non-modal bar, once per page session, not a refusal toast on every vision step.
+// Combined review fixes, group page (docs/SAFETY-RESIDUALS.md, 2026-11-05, item r1-19): the bar was position:fixed at top:0 over the sticky header, and from about 1100 px wide
+// it covered the header's first row, which holds the STOP button. It is now a static block INSIDE the sticky header (found by the id pageHeader, below the tab bar): it takes
+// its own height from the header, covers nothing, and stays in view as the header does. If the header is not there it goes into the top of the body, still in the flow.
+// scripts/test_page_review.mjs measures it in a browser where one exists. api() is called as before, with the code as its quiet code. The manual
+// toggle (toggleCameraLight) and the calibration plan's light op are not changed: they show the refusal. Vision under a head PLC runs with the upper lamp dark,
+// and a measurement taken that way is not one taken with the lamp lit (G3). A lamp is not a safety device. The standing residuals are unchanged: a single-channel
+// E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2)
+// undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+const LAMP_NO_DRIVER_NOTICE_FA = 'چراغ بالا: راه‌انداز ندارد (PLC هد). دید دوربین با چراغ بالای خاموش کار می‌کند.';
+let lampNoDriverNoticeShown = false;
+function showLampNoDriverNotice() {
+  if (lampNoDriverNoticeShown) return;
+  lampNoDriverNoticeShown = true;
+  try {
+    let n = document.getElementById('lampNoDriverNotice');
+    if (!n) {
+      n = document.createElement('div');
+      n.id = 'lampNoDriverNotice';
+      n.setAttribute('role', 'status');
+      n.style.cssText = 'position:static;display:flex;gap:12px;align-items:center;justify-content:space-between;direction:rtl;' +
+        'background:#3d2f14;border-bottom:1px solid #d29922;color:#fff;padding:8px 14px;font-size:14px;line-height:1.6';
+      const t = document.createElement('span');
+      t.id = 'lampNoDriverNoticeText';
+      t.textContent = LAMP_NO_DRIVER_NOTICE_FA;
+      const x = document.createElement('button');
+      x.type = 'button';
+      x.id = 'lampNoDriverNoticeClose';
+      x.textContent = '✕';
+      x.setAttribute('aria-label', 'بستن');
+      x.onclick = () => { n.style.display = 'none'; };
+      n.appendChild(t);
+      n.appendChild(x);
+      const hdr = document.getElementById('pageHeader');
+      if (hdr) hdr.appendChild(n);
+      else if (typeof document.body.insertBefore === 'function') document.body.insertBefore(n, document.body.firstChild || null);
+      else document.body.appendChild(n);
+    }
+    n.style.display = 'flex';
+  } catch (e) {}
+}
+async function lampAutoOn() {
+  if ((machineState.lights || {}).upper) return undefined;
+  const d = await api('/api/camera/light?cam=upper&state=1', false, 'lamp_no_driver');
+  if (d && d.code === 'lamp_no_driver') showLampNoDriverNotice();
+  return d;
 }
 
 async function jog(axis, sign, step) {
@@ -4658,6 +5158,12 @@ const VCAL_FOCUS_GENERIC_WHY_FA = {
 const VCAL_CODE_FA = {
   run_busy: '⛔ چرخه‌ی تولید روی سرور در حال اجراست و سرور این فرمان را نپذیرفت. برنامه‌ی کالیبراسیون همین‌جا ایستاد و فرمان دیگری نفرستاد. رفع: صبر کنید چرخه تمام شود یا آن را متوقف کنید، بعد از اول بزنید.',
   gantry_not_delivered: '⛔ فرمان به برد گانتری نرسید و چیزی فرستاده نشد. برنامه همین‌جا ایستاد. رفع: کابل شبکه و برق برد گانتری را ببینید.',
+  // Pulled forward from step S13 under step S10c's blocker (docs/SAFETY-RESIDUALS.md, step S10c, open item 1), with the same text as
+  // REFUSAL_CODE_FA. Pending the owner's native review. scripts/test_vcal_page.mjs requires a key here for every code webui-server.ps1 refuses with.
+  gantry_board_zmc_owns_axes: 'راه‌اندازی برد گانتری رد شد: ZMC وصل است و محورهای X و Y را در اختیار دارد، و یک فریم پارامتر به برد گانتری می‌تواند محوری را فرمان دهد که ZMC هم فرمان می‌دهد. هیچ چیزی فرستاده نشد.',
+  // Step S11: the arm refusal of the Reset route and the ARM route (same text as REFUSAL_CODE_FA). Pending the owner's native review.
+  head_plc_not_armed: 'ماشین آرم نشد، چون PLC هد آرم نشد (دلیل در همین پیام آمده است). هیچ چیزی فعال نشد.',
+  head_plc_check_failed: 'بررسی PLC هد برای این کار اجرا نشد، پس چیزی تغییر نکرد یا حرکت نکرد. ریست را بزنید و دوباره امتحان کنید.',
   // The codes the production-cycle track's server refuses with (merge): each is a refusal, so nothing was sent for it, and this
   // block's reply is the same for all: the plan stops where it is and sends nothing more. The longer wording of each is in
   // REFUSAL_CODE_FA, which the rest of the page shows; the server's English text follows this one in brackets.
@@ -7349,7 +7855,7 @@ async function goToMarker() { return pageMotion('goToMarker', () => goToMarkerRu
 async function goToMarkerRun() {
   if (!machineState.datum_set) { vInfo('اول «⟲ ریست» را بزنید تا گانتری Home شود.'); return; }
   const stops = stopCount;
-  if (!(machineState.lights || {}).upper) await api('/api/camera/light?cam=upper&state=1');
+  await lampAutoOn();
   const g = machineState.gantry_cfg || {};
   const taught = g.mark_x_mm != null;
   if (!await settleMark()) {
@@ -7512,7 +8018,7 @@ async function motionRepeatTestRun() {
   };
   const btn = document.getElementById('repeatBtn'); if (btn) btn.disabled = true;
   try {
-    if (!(machineState.lights || {}).upper) await api('/api/camera/light?cam=upper&state=1');
+    await lampAutoOn();
     if (stoppedSince(stops)) { rec.reason = 'stop_before_start'; rec.verdict = 'STOP یا Disarm پیش از شروع زده شد.'; return; }
     info('رفتن روی نشانگر و نشاندن آن وسط تصویر...');
     let r = await api(`/api/moveto?x=${g.mark_x_mm}&y=${g.mark_y_mm}`);
@@ -9642,6 +10148,10 @@ const RUN_FA = {
   head_rebooted: { what: 'برد هد از آخرین ریست دوباره راه افتاده است، پس ارتفاع نازل‌ها معلوم نیست.', fix: '«⌂ ریست هد» را بزنید تا Z همهٔ نازل‌ها دوباره Home شود، و بعد بررسی کنید.' },
   gantry_board_restarted: { what: 'برد گانتری (فیدرها و پمپ وکیوم) بعد از راه‌اندازی این نشست دوباره خودش را معرفی کرده است (ساعت {at}) و پارامترهایش از دست رفته است.', fix: '«🔌 راه‌اندازی برد گانتری (ارسال پارامترها)» را بزنید و بعد بررسی کنید. این فقط در حالت‌هایی که قطعه برمی‌دارند مشکل است؛ حالت هوا به آن نیازی ندارد.' },
   gantry_board_silent: { what: 'برد گانتری (فیدرها و پمپ وکیوم) {age_ms} میلی‌ثانیه است که گزارش موقعیتش را نفرستاده، با اینکه پیش‌تر در همین نشست فرستاده بود.', fix: 'برق و کابل شبکهٔ برد گانتری (192.168.1.116) را ببینید و چند ثانیه صبر کنید؛ بعد دوباره بررسی کنید. این فقط یعنی «سرور چیزی نشنید»: بردها دریافت فرمان را تأیید نمی‌کنند. این پیام برای حالت هوا نمی‌آید.' },
+  nozzle_not_on_plc: { what: 'نازل {nozzle} روی PLC هد نیست: PLC هد فقط نازل‌های ۱ تا ۸ را دارد.', fix: 'در جدول قطعات، قطعه‌های نازل {nozzle} را به یکی از نازل‌های ۱ تا ۸ ببرید، یا آن نازل را از برنامه بردارید.' },
+  // Combined review fixes, group page (item r1-58): decision 17 (option A, parked) is decided; the words are those of REFUSAL_CODE_FA.nozzle_r8_parked. PENDING THE OWNER'S NATIVE REVIEW.
+  nozzle_r8_parked: { what: 'نازل {nozzle} تا روشن شدن آزمون T15-14 (قاعدهٔ R8) زیر PLC هد پارک است: حرکت Z و R ندارد و در برنامهٔ تولید جا ندارد.', fix: 'نازل‌های ۵ و ۷ در برنامه نمی‌آیند؛ قطعه‌ها را به نازل‌های دیگر بدهید.' },
+  head_plc_no_blow: { what: 'PLC هد شیر دمیدن ندارد، و این برنامه دمیدن را فعال دارد؛ اجرا شروع نشد.', fix: 'در تنظیمات چرخه دمیدن (blow) را خاموش کنید، سپس بررسی برنامه را دوباره بزنید.' },
   nozzle_not_fitted: { what: 'نازل {nozzle} روی این دستگاه نصب نیست.', fix: 'در جدول قطعات برای قطعه‌هایی که نازل {nozzle} دارند یکی از نازل‌های نصب‌شده را بگذارید.' },
   nozzle_unhomed: { what: 'ارتفاع نازل {nozzle} معلوم نیست، چون از آخرین ریست هد Home نشده.', fix: '«⌂ ریست هد» را بزنید تا Z همهٔ نازل‌ها Home شود و بعد دوباره بررسی کنید.' },
   calib_unreadable: { what: 'فایل کالیبراسیون نازل‌ها خوانده نشد: {why}', fix: 'بدون nozzle-calibration.json جای نوک نازل‌ها روی برد معلوم نیست و سرور آن را خودش جایگزین نمی‌کند. اگر فایل خراب است و کنارش nozzle-calibration.json.bak هست، آن را به نام اصلی برگردانید؛ اگر فایل اصلاً نیست، کالیبراسیون را از کارت ۰۲۰۱ دوباره بگیرید.' },
@@ -10224,6 +10734,11 @@ const PRD_WHY_FA = {
   abandoned: 'شما این اجرا را پایان دادید.',
   server_restarted: 'سرور وسط اجرا دوباره راه افتاد؛ گانتری، مرجع و زاویهٔ R مثل قبل نیستند.',
   state_unreadable: 'فایل وضعیت اجرای قبلی خوانده نشد، پس معلوم نیست نازلی چرخیده مانده یا نه.',
+  gantry_token: 'توکن گانتری داده نشد: حرکت گانتری تا وقتی همهٔ Z بالا و بی‌حرکت نیستند انجام نمی‌شود. اجرا متوقف شد؛ این حرکت فرستاده نشد.',
+  head_plc_link: 'ارتباط با PLC هد قطع است، یا قرارداد آن با این نرم‌افزار نمی‌خواند. اجرا متوقف شد؛ وضعیت PLC هد را در صفحهٔ هد بررسی کنید. اگر چیزی هنوز حرکت می‌کند، E-Stop را بزنید.',
+  head_plc_refused: 'PLC هد این فرمان را رد کرد. اجرا متوقف شد؛ علت را در گزارش سرور بخوانید. اگر چیزی هنوز حرکت می‌کند، E-Stop را بزنید.',
+  // head_plc_fault: one entry, below with the other two head-PLC causes (combined review fixes, group page, item r1-15: it was defined here and again below, and the later one
+  // replaced this one and dropped its E-Stop sentence).
   op_refused: 'سرور یکی از فرمان‌های اجرا را رد کرد، و اجرا متوقف شد.',
   feeder_nozzle_down: 'اجرا ضربهٔ فیدر خواست در حالی که یک نازل پایین فرض می‌شد و ممکن بود داخل فیدر باشد. هیچ ضربه‌ای فرستاده نشد و اجرا متوقف شد؛ ارتفاع نازل‌ها را با چشم ببینید.',
   feeder_not_at_rest: 'ضربهٔ یک فیدر در زمان مجاز تمام نشد یا هنوز در صف بود، پس معلوم نیست فیدر سر جای استراحتش و نوار آرام است. نازل پایین نیامد و اجرا متوقف شد؛ فیدر را با چشم ببینید.',
@@ -10249,9 +10764,33 @@ const PRD_WHY_FA = {
   cycle_fault: 'یک خطای سرور وسط اجرا پیش آمد.',
   board_restarted: 'یکی از بردهای هد یا گانتری دوباره راه افتاد.',
   sentinel_stop: 'STOP از درِ دوم توقف رسید.',
+  // Head-backend step S8b (docs/HEAD-BACKEND.md section 8.4): the three head-PLC causes. Each is a SOFTWARE stop; nothing here claims more.
+  // Combined review fixes, group page (docs/SAFETY-RESIDUALS.md, 2026-11-05, item r1-15): every head_plc_* text of this table, the two above and these three, ends with the
+  // E-Stop sentence of the vendor stop text, word for word. head_plc_fault is one entry that names every cause the S12 and S8b texts named (a fault, a pulse-engine fault, a
+  // watchdog trip, a restart while armed). The head leg of a software stop reaches no device today. PENDING THE OWNER'S NATIVE REVIEW; scripts/test_page_review.mjs checks it.
+  head_plc_link_lost: 'لینک با PLC هد قطع شد، یا وضعیتش کهنه شد، وقتی ماشین مسلح بود. اجرا متوقف شد. این یک توقف نرم‌افزاری است؛ وضعیت PLC هد از این صفحه معلوم نیست، پس پیش از ادامه آن را بررسی کنید. اگر چیزی هنوز حرکت می‌کند، E-Stop را بزنید.',
+  head_plc_watchdog: 'PLC هد وقتی ماشین مسلح بود واچ‌داگ خودش را زد، یا توقف را در خودش نگه داشت. اجرا متوقف شد. این یک توقف نرم‌افزاری است؛ وضعیت PLC هد از این صفحه معلوم نیست، پس پیش از ادامه آن را بررسی کنید. اگر چیزی هنوز حرکت می‌کند، E-Stop را بزنید.',
+  head_plc_fault: 'PLC هد وقتی ماشین مسلح بود خطا گزارش کرد، یا خطای موتور پالس یا وقفهٔ نگهبان داشت، یا دوباره راه افتاد. اجرا متوقف شد. این یک توقف نرم‌افزاری است؛ وضعیت PLC هد از این صفحه معلوم نیست، پس پیش از ادامه آن را بررسی کنید. اگر چیزی هنوز حرکت می‌کند، E-Stop را بزنید.',
   server_error: 'سرور خطای داخلی داد.',
   other: 'اجرا متوقف شد (علت دسته‌بندی‌نشده).',
 };
+const PRD_WHY_PLC_FA = {
+  // Regression review fixes, group page (docs/SAFETY-RESIDUALS.md, 2026-11-06, rank 11): under a head PLC backend the stop cause head_rebooted is a restart of the PLC (its BOOT_COUNT changed),
+  // and the vendor sentence in REFUSAL_CODE_FA.head_rebooted, which is what the run card showed, says the head BOARD restarted, offers the vendor's head-reset button and has no E-Stop
+  // sentence. This one is made only of sentences the page already had, in this order: the restart refusal's first sentence (head_plc_restart_unacknowledged), "the run stopped" and
+  // "this is a software stop; the state of the head PLC is not known from this page, so check it before going on" (head_plc_fault), the restart refusal's second sentence (press Reset and
+  // confirm the restart in its window), and the E-Stop sentence of the vendor stop text, word for word, as on the five head-PLC causes above. The head leg of a software stop reaches no
+  // device today. The "Zها" join is the page's own spelling in the restart refusal. PENDING THE OWNER'S NATIVE REVIEW; scripts/test_page_review.mjs checks every word of it against the originals.
+  head_rebooted: 'PLC هد از نو راه‌اندازی شد (شمارندهٔ BOOT_COUNT عوض شده است): شمارش همهٔ Zها نامعلوم است و قطعه‌های روی نازل افتاده فرض می‌شوند. اجرا متوقف شد. این یک توقف نرم‌افزاری است؛ وضعیت PLC هد از این صفحه معلوم نیست، پس پیش از ادامه آن را بررسی کنید. ریست را بزنید و راه‌اندازی دوباره را در پنجرهٔ آن تأیید کنید. اگر چیزی هنوز حرکت می‌کند، E-Stop را بزنید.',
+};
+// True when the last status read names a head PLC backend (plc-sim or plc-bench: the two names the Reset dialog, prdResetDropsAll and cycle.ps1 test). Reads machineState only; no backend, no status
+// or any other backend name (vendor-udp, refused) is false, and the vendor texts show.
+function prdHeadBackendIsPlc() {
+  const s = (typeof machineState === 'object' && machineState) ? machineState : null;
+  const hb = s && s.head_backend;
+  const backend = (hb && typeof hb.backend === 'string') ? hb.backend : '';
+  return backend === 'plc-sim' || backend === 'plc-bench';
+}
 // The executor's own warnings (cycle.ps1: Get-RunExecWarningCodes), in words; the plan check's are RUN_FA's.
 const PRD_WARN_FA = {
   air_no_clearance: { what: 'در {pick} برداشتن و {place} گذاشتن، پس از کم کردن ارتفاع مکث ({hover_mm} میلی‌متر) جایی برای پایین آمدن نمانده؛ نازل آن‌جا پایین نمی‌آید و فقط به آن نقطه می‌رود.', fix: 'ارتفاع مکث (hover_mm) را در تنظیمات چرخه کمتر کنید، یا عمق برداشتن و گذاشتن را درست کنید.' },
@@ -10289,6 +10828,7 @@ const PRD_JUMP_CODE = {
   feeder_kind_unknown: 'feedersBlock', feeder_depth_unknown: 'feedersBlock', board_not_touched: 'board', place_outside_touched_area: 'board',
   package_thickness_unknown: 'packages', depth_over_max: 'board', depth_not_below_home: 'board', target_outside_limits: 'placement',
   reject_not_taught: 'reject', batch_invalid: 'runner', bottom_side_part: 'placement', part_check_unavailable: 'runner',
+  nozzle_not_on_plc: 'placement', nozzle_r8_parked: 'head', head_plc_no_blow: 'runner',
 };
 
 // --- small helpers ----------------------------------------------------------------------------------------------------------
@@ -10373,12 +10913,24 @@ const prdNozzlesFa = list => list.map(n => faNum(n)).join('، ');
 // false (a read that fails says the cautious thing: the part falls). Sends nothing but that one read; never rejects.
 // ⚠ Not a safety function: a confirm stops nothing. The standing residuals are unchanged (single-channel E-stop that needs a person, no EDM, no guard
 // interlock, no controller- or drive-enforced travel limit, racking undetected, the vendor boards acknowledge nothing, the effect of 106r unproven).
+// Combined review fixes, group page (docs/SAFETY-RESIDUALS.md, 2026-11-05, item g1-13): under a head PLC backend whose configured valve policy is drop, the Reset clears every valve
+// whatever head_reset_keeps_held says (the server answers no kept nozzle, Get-HeadResetKeptNozzles, and Invoke-HeadInitPlc step 5 clears them all), so the question must not say the
+// vacuum stays open. The policy is the status block's valve_policy.configured; under hold, an unresolved policy, a missing block and vendor-udp the answer is false and nothing changes.
+function prdResetDropsAll() {
+  const s = (typeof machineState === 'object' && machineState) ? machineState : null;
+  const hb = s && s.head_backend;
+  const backend = (hb && typeof hb.backend === 'string') ? hb.backend : '';
+  if (backend !== 'plc-sim' && backend !== 'plc-bench') return false;
+  const blk = (s.head_plc && typeof s.head_plc === 'object') ? s.head_plc : null;
+  const vp = (blk && blk.valve_policy && typeof blk.valve_policy === 'object') ? blk.valve_policy : null;
+  return !!vp && vp.configured === 'drop';
+}
 async function prdResetHeldConfirm(kind) {
   const v = PRD.view;
   const held = prdHeldNozzles(v, true);
   if (!held.length) return true;
   let keeps = false;
-  if (kind === 'reset' && (v.state === 'stopped' || v.state === 'interrupted' || v.state === 'paused')) {
+  if (kind === 'reset' && !prdResetDropsAll() && (v.state === 'stopped' || v.state === 'interrupted' || v.state === 'paused')) {
     try {
       const d = await serverFetch(PRD_ROUTES.cycle, {}, jsonOr(() => null));
       keeps = !!(d && d.cycle && d.cycle.head_reset_keeps_held === true);
@@ -10425,6 +10977,8 @@ function prdWhyFa(code, state, pausedFor) {
     return pausedFor === 'each' ? 'مکث بعد از قطعه، طبق گزینهٔ «بعد از هر قطعه مکث». برای قطعهٔ بعد «ادامه» را بزنید.'
       : pausedFor === 'operator' ? 'مکث به درخواست شما.' : '';
   }
+  // Rank 11 of the regression review (docs/SAFETY-RESIDUALS.md, 2026-11-06): under a head PLC backend the PLC's own sentence for the codes of PRD_WHY_PLC_FA, before the vendor ones below.
+  if (prdHeadBackendIsPlc() && Object.prototype.hasOwnProperty.call(PRD_WHY_PLC_FA, c)) return PRD_WHY_PLC_FA[c];
   if (Object.prototype.hasOwnProperty.call(PRD_WHY_FA, c)) return PRD_WHY_FA[c];
   if (Object.prototype.hasOwnProperty.call(REFUSAL_CODE_FA, c)) return REFUSAL_CODE_FA[c];
   return c ? `کد ناشناخته از سرور: ${c}. جملهٔ فارسی این صفحه آن را نمی‌شناسد؛ متن انگلیسی سرور را بخوانید.` : '';
@@ -10950,8 +11504,94 @@ async function zTimingMeasureRun() {
   if (st) st.textContent = (data && !data.error) ? 'اندازه‌گیری تمام شد.' : '';
 }
 
+// ---- Step S14b (docs/HEAD-BACKEND.md section 6.6; docs/SAFETY-RESIDUALS.md, 2026-11-04, step S14b): the vacuum-on-stop line under a head PLC -------------
+//
+// Under plc-sim and plc-bench the server's /api/status.head_plc.valve_policy says which policy this host configured for a stop (hold or drop), and whether the PLC's
+// ACTIVE_VALVE_POLICY (D118) read back as it after the ARM that latched it. This is the page's line for that, one pure function over that object, shown as a header
+// badge and as a line of the Reset dialog. Four variants: HOLD (PLC readback), DROP (PLC readback), the configured policy "configured, not read back", and a mismatch
+// that names both. The page does not recompute the check: it trusts only a `readback` state whose own words agree (read_name equal to configured), and any other
+// object is an unread line, so the page never says HOLD or DROP (PLC readback) on a status that does not support it.
+//
+// WARNING: this is the PLC's word about a configuration word. It is not the state of a valve, of a held part, of the air or of the vacuum (VALVE_STATE is a readback
+// of an output image, not of coil voltage), and for HOLD a readback of 0 is also the ladder's default and what an unwritten config leaves, so the line cannot prove
+// HOLD. It is a label, not a safety indication: it stops nothing and prevents nothing. The standing residuals are unchanged: the E-stop is single-channel and needs a
+// person; there is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected;
+// the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven. drop is refused unless gate G3 is recorded, so it cannot appear on this machine.
+//
+// PENDING THE OWNER'S NATIVE REVIEW: no native speaker has read any Persian text below. Built with textContent only.
+const HEAD_PLC_VALVE_POLICY_FA = {
+  label: 'وکیوم هنگام توقف',
+  hold: 'نگه‌داشتن (HOLD)',
+  drop: 'رها کردن (DROP)',
+  fromPlc: 'بازخوانی PLC',
+  notRead: 'تنظیم‌شده، بازخوانی نشده',
+  unknown: '؟',
+  mismatch: 'ناهمخوان: تنظیم‌شده {cfg}، ولی PLC {read} را گزارش می‌دهد',
+  readNumber: 'عدد {n}',
+  caveat: 'این فقط گفتهٔ PLC دربارهٔ یک کلمهٔ پیکربندی است؛ وضعیت شیر، هوا، وکیوم یا قطعهٔ روی نازل را نشان نمی‌دهد.',
+  weakHold: 'عدد ۰ همان مقدار پیش‌فرض برنامهٔ PLC هم هست و وقتی نوشتن پیکربندی انجام نشده باشد هم همین خوانده می‌شود؛ پس HOLD را ثابت نمی‌کند.',
+  dropNote: 'با DROP پس از توقف شیرها خاموش می‌شوند و قطعه‌ها همان‌جا که هد ایستاده می‌افتند؛ ریست فقط وقتی باور «قطعه نگه داشته شده» را پاک می‌کند که خوانش VALVE_STATE صفر باشد.',
+  unreadNote: 'سیاست تنظیم‌شده وقتی اثر می‌کند که ARM آن را در PLC قفل کند؛ تا آن وقت PLC پیش‌فرض خودش را به کار می‌برد (در برنامهٔ فعلی HOLD).',
+  mismatchNote: 'PLC با تنظیم جور نیست و مسلح‌سازی باید رد شود. به این خط و به نگه‌داشته‌شدن قطعه‌ها اعتماد نکنید.',
+};
+// The line for one valve_policy object: { key, text, notes, level } or null when vp is not an object. key is readback_hold, readback_drop, mismatch or unread. Pure.
+function headPlcValvePolicyLine(vp) {
+  const D = HEAD_PLC_VALVE_POLICY_FA;
+  if (!vp || typeof vp !== 'object') return null;
+  const cfg = (vp.configured === 'hold' || vp.configured === 'drop') ? vp.configured : '';
+  const readName = (vp.read_name === 'hold' || vp.read_name === 'drop') ? vp.read_name : '';
+  const read = Number.isInteger(vp.read) ? vp.read : -1;
+  // The number 0 is hold and 1 is drop (D118). An object whose number and name disagree contradicts itself, and is shown as not read, never as a readback.
+  const impliedName = read === 0 ? 'hold' : (read === 1 ? 'drop' : '');
+  const consistent = read < 0 || readName === impliedName;
+  const head = D.label + ': ';
+  if (vp.state === 'readback' && cfg && readName === cfg && consistent) {
+    const notes = [D.caveat];
+    // A hold readback is the weak check whatever the server's weak flag says: a 0 is also the ladder's default and what an unwritten config leaves.
+    if (cfg === 'hold') notes.push(D.weakHold); else notes.push(D.dropNote);
+    return { key: 'readback_' + cfg, text: head + D[cfg] + ' (' + D.fromPlc + ')', notes, level: 'info' };
+  }
+  if ((vp.state === 'mismatch' || vp.state === 'readback') && cfg && read >= 0 && consistent) {
+    const what = readName ? D[readName] : D.readNumber.split('{n}').join(faNum(read));
+    const text = head + D.mismatch.split('{cfg}').join(D[cfg]).split('{read}').join(what);
+    return { key: 'mismatch', text, notes: [D.mismatchNote, D.caveat], level: 'warn' };
+  }
+  return { key: 'unread', text: head + (cfg ? D[cfg] : D.unknown) + ' (' + D.notRead + ')', notes: [D.unreadNote, D.caveat], level: 'info' };
+}
+// The header badge: shown under a head PLC backend (plc-sim or plc-bench), hidden otherwise. Its text is the line; its title holds the sentences. A status with a PLC
+// backend and no head_plc block is an unread line. Writes with textContent only; never throws into updateUI.
+function renderHeadValvePolicyBadge(s) {
+  const box = document.getElementById('badgeHeadValvePolicy');
+  const el = document.getElementById('headValvePolicyText');
+  if (!box || !el) return;
+  const hb = s && s.head_backend;
+  const backend = (hb && typeof hb.backend === 'string') ? hb.backend : '';
+  const plc = backend === 'plc-sim' || backend === 'plc-bench';
+  if (!plc) { box.style.display = 'none'; el.textContent = ''; box.title = ''; return; }
+  const blk = (s && s.head_plc && typeof s.head_plc === 'object') ? s.head_plc : null;
+  const line = headPlcValvePolicyLine((blk && blk.valve_policy && typeof blk.valve_policy === 'object') ? blk.valve_policy : { state: 'unread' });
+  if (!line) { box.style.display = 'none'; el.textContent = ''; box.title = ''; return; }
+  el.textContent = line.text;
+  box.title = line.notes.join('\n');
+  box.style.color = line.level === 'warn' ? 'var(--warn)' : '';
+  box.style.display = '';
+}
+// ---- end of Step S14b ----------------------------------------------------------------------------------------------------------------------------------
+
+// The head backend chip (docs/HEAD-BACKEND.md section 1.6, step S3b). It shows the backend name from /api/status.head_backend and nothing
+// more: no reason, window or colour. It is a label. A 'refused' chip does not stop, prevent or enable anything on this page.
+function renderHeadBackendChip(s) {
+  const el = document.getElementById('headBackendText');
+  if (!el) return;
+  const hb = s && s.head_backend;
+  const name = (hb && typeof hb.backend === 'string') ? hb.backend : '';
+  el.textContent = name || 'unknown';
+}
+
 function updateUI(s) {
   try {
+    renderHeadBackendChip(s);
+    try { renderHeadValvePolicyBadge(s); } catch (e) {}
     const hb = document.getElementById('homeBlockers');
     if (hb) {
       const why = (s && s.homing_blockers) || [];
@@ -10960,6 +11600,7 @@ function updateUI(s) {
         : 'آماده است: کنترلر هر محور را تا سنسور Home می‌برد.';
     }
     renderPowerOnBar(s);
+    try { renderStopLegsBar(s); } catch (e) {}
     try { renderBoardReports(s); } catch (e) {}
     try { renderBoardAlerts(s); } catch (e) {}
     try { fdhRenderLive(s); } catch (e) {}   // the feeders card's live readouts only (production-cycle plan step 16)
@@ -10978,7 +11619,8 @@ function updateUI(s) {
   const wasArmed = !!(machineState && machineState.armed);
   if (wasArmed && !s.armed && !window.__expectDisarm && s.last) {
     logAction('⚠️ ' + s.last);
-    showToast(translateRefusal(s.last));
+    // Step S13: this poll is the context of the text, because machineState is still the previous poll and its stop legs are the previous stop's.
+    showToast(translateRefusal(s.last, undefined, s));
   }
   if (!s.armed) window.__expectDisarm = false;
   machineState = s;
@@ -11822,7 +12464,7 @@ async function findFidRun(m) {
   const why = fidReadBlocker();
   if (why) { fidInfo(why); return; }
   const stops = stopCount;
-  if (!(machineState.lights || {}).upper) await api('/api/camera/light?cam=upper&state=1');
+  await lampAutoOn();
   if (stoppedSince(stops)) return;
   const want = boardToMachine(f, 0);
   const r = await locateMark(want, `M${m + 1}`);
@@ -11860,7 +12502,7 @@ async function readFiducialsRun(opts = {}) {
     fidResult = null;   // read against the positions as taught
     drawPCB();
     const stops = stopCount;
-    if (!(machineState.lights || {}).upper) await api('/api/camera/light?cam=upper&state=1');
+    await lampAutoOn();
     if (stoppedSince(stops)) return false;
     const got = {};
     for (const [k, m] of plan) {
@@ -14099,7 +14741,10 @@ function journalCauseTitle(ev) {
   const c = jState.causes && jState.causes[ev.cause];
   return (c && c.title_fa) || ev.cause_fa || String(ev.cause);
 }
+// Combined review fixes, group page (docs/SAFETY-RESIDUALS.md, 2026-11-05, item g1-38): the kind stop.legs has category stop and severity info; it describes the stop that the
+// safe_state row already records and that the store counts once, so it is not a stop row (no red row, no «۶۰ ثانیهٔ قبل» button anchored on a row that is not a stop).
 function journalIsStop(ev) {
+  if (ev.kind === 'stop.legs') return false;
   return ev.category === 'stop' || ev.severity === 'stop';
 }
 

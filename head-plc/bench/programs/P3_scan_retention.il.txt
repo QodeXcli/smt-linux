@@ -1,0 +1,141 @@
+; P3_scan_retention.il.txt   Scan time and retention test.   BENCH PROGRAM. NOT COMPILED, NOT RUN. UNVERIFIED ON THE CLONE
+; STATUS (read first):
+;   - NOT compiled in GX Works2 and NOT run on any PLC or on the clone board. No PLC and no GX Works2 existed where this file was
+;     written. Offline evidence is a Python model of this exact text, written by the same author (see INDEX.md). It says nothing
+;     about the clone.
+;   - Standard FX3U instruction names only. Whether the clone accepts each one, and how it behaves, is UNKNOWN. Every part that
+;     depends on clone behaviour is marked CLONE-DEPENDENT.
+;   - DECIDED, NOT FITTED, NOT POWERED. The PLC is on the bench alone. Nothing of the machine is connected to it.
+;   - Not a safety function. It runs on an uncertified device with opaque firmware. The E-stop still needs a person.
+;   - Format: ';' starts an annotation (not typed into GX Works2). One instruction per line. A rung is the run of lines between two
+;     rung comments. The ladder sketch above each rung is drawn from the instruction lines. Entry steps: ladder/LADDER-README.md
+;     section 2. Cards (Persian): bench/BENCH-FA.md.
+; Tags: CONFIRMED (with source), INFERRED, GUESS, UNKNOWN, CLONE-DEPENDENT. Nothing in this file is CONFIRMED on the clone.
+; PURPOSE: read the scan time two ways (card T2) and find out which D and M devices survive a power cycle and a STOP to RUN.
+; DRIVES: NOTHING. No Y point is written.
+; HOW TO USE:
+;   1. Enter, download, RUN. Wait at least 60 s so that the counters are well above 0.
+;   2. Scan time, method 1: D10 current, D11 minimum, D12 maximum (the FX3U registers D8010-D8012, unit 0.1 ms; CLONE-DEPENDENT).
+;      Scan time, method 2 (does not depend on those registers): D16-D17 = scans in the last second, so scan time = 1000 ms / D16.
+;   3. Retention: write down D20, D150, D500, D1100 and D200 shortly before you cut the power. Power off, wait, power on.
+;      At the first scan this program copies the cells into D60-D63 (the values the board kept) and the M flags into D70-D72
+;      BEFORE it touches them. D60-D63 near the old value means kept, 0 means cleared. D30 = 1234 proves that the first-scan relay
+;      M8002 worked. If D30 is not 1234 after a boot, M8002 is not the first-scan relay on this clone and the snapshot is void.
+;   4. D200 is a boot counter: it only increases by one per boot. After N boots D200 = N means kept; 1 means cleared.
+;   5. Repeat with RUN to STOP to RUN, a 5 s power off and a 10 minute power off (a supercap or a flash could differ).
+;   6. Empty-program scan time: enter a program that is only END and read D8010-D8012 in the monitor (no rung is needed).
+; DEVICES:
+;   D0-D1 scan counter. D10 D11 D12 copies of D8010 D8011 D8012. D14 seconds since RUN. D16-D17 scans in the last second
+;   D18-D19 scan count at the last tick. D20 D150 D500 D1100 cells counted up once per second. D200 boot counter. D30 marker.
+;   D60-D63 first-scan snapshot of D20 D150 D500 D1100. D64 D200 after its increment. D70 D71 D72 snapshot of M20 M520 M1100.
+;   M20 M520 M1100 flags set 5 s after RUN. The ranges are FX3U-style guesses (general, latched, far latched); a device number the
+;   clone does not have is refused at download: delete that line and write NOT AVAILABLE on the results sheet.
+;   M8000 and M8002 FX3U special relays, T0 100 ms timer: CLONE-DEPENDENT.
+
+; R0001 [P3] FIRST SCAN: snapshot of the D cells, taken before anything touches them (CLONE-DEPENDENT: M8002)
+;   |--[ M8002 ]--+-[MOV D20 D60]---+
+;   |             +-[MOV D150 D61]--+
+;   |             +-[MOV D500 D62]--+
+;   |             +-[MOV D1100 D63]-+
+LD M8002
+MOV D20 D60
+MOV D150 D61
+MOV D500 D62
+MOV D1100 D63
+
+; R0002 [P3] FIRST SCAN: snapshot words for the M flags start at 0
+;   |--[ M8002 ]--+-[MOV K0 D70]-+
+;   |             +-[MOV K0 D71]-+
+;   |             +-[MOV K0 D72]-+
+LD M8002
+MOV K0 D70
+MOV K0 D71
+MOV K0 D72
+
+; R0003 [P3] FIRST SCAN: M20 as found at boot
+;   |--[ M8002 ]--[ M20 ]--[MOV K1 D70]
+LD M8002
+AND M20
+MOV K1 D70
+
+; R0004 [P3] FIRST SCAN: M520 as found at boot
+;   |--[ M8002 ]--[ M520 ]--[MOV K1 D71]
+LD M8002
+AND M520
+MOV K1 D71
+
+; R0005 [P3] FIRST SCAN: M1100 as found at boot
+;   |--[ M8002 ]--[ M1100 ]--[MOV K1 D72]
+LD M8002
+AND M1100
+MOV K1 D72
+
+; R0006 [P3] FIRST SCAN: boot counter +1, copy it, set the marker that proves this rung ran
+;   |--[ M8002 ]--+-[INC D200]------+
+;   |             +-[MOV D200 D64]--+
+;   |             +-[MOV K1234 D30]-+
+LD M8002
+INC D200
+MOV D200 D64
+MOV K1234 D30
+
+; R0007 [P3] FIRST SCAN: clear the working words (scan counter, seconds, per-second scan words)
+;   |--[ M8002 ]--+-[ZRST D0 D1]---+
+;   |             +-[MOV K0 D14]---+
+;   |             +-[ZRST D16 D19]-+
+LD M8002
+ZRST D0 D1
+MOV K0 D14
+ZRST D16 D19
+
+; R0008 [P3] scan counter (32 bit). D0 is the word plc_probe.py reads at address 0: it must change while the PLC runs
+;   |--[ M8000 ]--[DINC D0]
+LD M8000
+DINC D0
+
+; R0009 [P3] scan time registers of the FX3U copied to D10-D12, unit 0.1 ms (CLONE-DEPENDENT: do they exist, what unit). Read only, never written
+;   |--[ M8000 ]--+-[MOV D8010 D10]-+
+;   |             +-[MOV D8011 D11]-+
+;   |             +-[MOV D8012 D12]-+
+LD M8000
+MOV D8010 D10
+MOV D8011 D11
+MOV D8012 D12
+
+; R0010 [P3] one-second tick (self-resetting 100 ms timer, period 1.0 s plus one scan, CLONE-DEPENDENT: timer unit)
+;   |--[/T0 ]--(OUT T0 K10)
+LDI T0
+OUT T0 K10
+
+; R0011 [P3] every second: seconds counter and the five test cells count up
+;   |--[ T0 ]--+-[INC D14]---+
+;   |          +-[INC D20]---+
+;   |          +-[INC D150]--+
+;   |          +-[INC D500]--+
+;   |          +-[INC D1100]-+
+LD T0
+INC D14
+INC D20
+INC D150
+INC D500
+INC D1100
+
+; R0012 [P3] every second: scans in the last second (D16-D17 = D0 - D18), then remember D0
+;   |--[ T0 ]--+-[DSUB D0 D18 D16]-+
+;   |          +-[DMOV D0 D18]-----+
+LD T0
+DSUB D0 D18 D16
+DMOV D0 D18
+
+; R0013 [P3] 5 s after RUN the three test flags go ON and stay ON (they are cleared only by the board or by you)
+;   |--[D14 >= K5 ]--+-(SET M20 )---+
+;   |                +-(SET M520 )--+
+;   |                +-(SET M1100 )-+
+LD>= D14 K5
+SET M20
+SET M520
+SET M1100
+
+; R0014 [P3] end of program
+;   |--[END]
+END

@@ -77,3 +77,10 @@ pub mod motion;
 
 /// Host-side vacuum-switch holder feeding the contract's vacuum decision function.
 pub mod vacuum;
+
+/// Which head backend `head-backend.json` names (head-backend step S15). Reads a file;
+/// sends nothing.
+pub mod head_backend;
+/// The console's soft stop, run against that backend: the head half is refused when the
+/// file says a PLC backend (head-backend step S15).
+pub mod soft_stop;

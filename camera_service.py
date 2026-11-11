@@ -519,15 +519,162 @@ def send_udp(ip, port, cmd):
         print(f"UDP Error {ip}:{port} {cmd} - {ex}")
         return False
 
+# Head-backend step S13 (docs/HEAD-BACKEND.md section 3.6; docs/SAFETY-RESIDUALS.md, step S13; pending decision 14). The upper lamp's frames
+# (1025q on, 1025k off) go to the vendor head board, and under a head-PLC backend that board is out and the PLC has no lamp output, so they must not be
+# sent: a datagram to 192.168.2.116 would be a frame to a board this machine no longer has on that path. head_backend_file() is the file this script
+# reads: the environment variable SMT_HEAD_BACKEND_FILE when it is set, else head-backend.json beside this script. Combined review fix (docs/SAFETY-RESIDUALS.md,
+# 2026-11-05, "combined review fixes: server", report item r1-37): the earlier comment here said that the launcher sets that variable to the file the server uses. That
+# was FALSE. The server ignores the variable and reads only the head-backend.json beside machine-state.json, and Launch-SMT-Studio.ps1 sets nothing. The readers that
+# honour the variable are this script, test-leds.ps1 and the Rust console; with the variable unset all of them read the file beside their own program, which is the
+# server's file only while they sit in one folder. Which reader should win is the owner's call (not decided), and nothing here changes where any reader looks.
+# head_backend_is_vendor() is True only when the head is the vendor board: no such file, or a file that passes the resolver's own
+# first checks (a JSON object, no key but schema, head, plc and link, schema the integer 1, head.backend a string, no two names that differ only in case) and says
+# vendor-udp. A file that is present and unreadable, not JSON, not an object, or says anything else (a PLC backend, an unknown name, or a shape the server would
+# refuse) is NOT vendor: the head part then fails toward not sending. Nothing here sends anything, and none of it is a safety function.
+# Report items r1-38, g1-10 and g1-25 (combined review fixes, group server). (1) The first answer is kept for the life of the process (a restart reads the file again),
+# as the server keeps its own: HEAD-BACKEND section 1.3 has no auto-switch. The file is still read on later calls, but a later reading can only turn "vendor" into "not
+# vendor" and never the reverse, so this script cannot start sending head frames that it was not sending at its start (a deleted file on a PLC machine), and a file
+# edited to a PLC backend stops them at once, which is the direction that sends nothing. (2) The bytes are decoded as the server decodes them (File.ReadAllText:
+# a UTF-32, UTF-16 or UTF-8 byte order mark is honoured), so a vendor-udp file written by Windows PowerShell 5.1 as UTF-16 is vendor here too. (3) A document with two
+# names that differ only in case is refused, as the server's ConvertFrom-Json refuses it.
+# Regression review fix (docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: server", report rank 23): a file that the server refuses must never read as vendor
+# here. Python's json reads three things the server refuses: the constants NaN, Infinity and -Infinity (parse_constant now raises; the server's strict pre-filter,
+# Test-HeadStrictObjectText, refuses a bare word and a number outside the JSON grammar), a property with an EMPTY name (no_case_variant_names refuses it; the server's
+# ConvertFrom-Json does, at any depth), and nesting deeper than 1024 levels (head_backend_nests_too_deep; the server's ConvertFrom-Json has a default depth of 1024, while
+# Python's own limit depends on its version). strict=True is stated: a raw character below 0x20 inside a string is refused, as the server does. Every one of these is a refusal, so
+# the reading can only turn "vendor" into "not vendor". scripts/fixtures/head_backend_samples.json is the table of sample files that this reading and the server's are both
+# tested against (head-plc/host/test_head_camera_lamp.py here, scripts/test_head_backend_resolve.ps1 there). Not verified: Windows PowerShell 5.1's parser, which differs.
+# WARNING A lamp is not a safety device, and this is a host check that may itself have failed. The standing residuals are unchanged: a
+# single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel
+# limit; Y1/Y2 racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven. A dark upper lamp degrades vision.
+HEAD_BACKEND_TOP_KEYS = ("schema", "head", "plc", "link")
+# The deepest nesting that the server's ConvertFrom-Json takes (its default depth, pwsh 7: 1024 levels resolve, 1025 are refused). The top-level object is level one.
+HEAD_BACKEND_MAX_DEPTH = 1024
+LAMP_NO_DRIVER_TEXT = ("Upper lamp has no driver: the vendor head board is out and the head PLC has no lamp output. "
+                       "The lamp was not switched.")
+
+
+def head_backend_file():
+    """The head-backend.json path: the environment variable SMT_HEAD_BACKEND_FILE when it is set and not empty, else head-backend.json beside this script."""
+    env = os.environ.get("SMT_HEAD_BACKEND_FILE")
+    if env:
+        return env
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "head-backend.json")
+
+
+def decode_head_backend_bytes(raw):
+    """The text of the bytes of head-backend.json, decoded as the server decodes them (System.IO.File.ReadAllText): a UTF-32 byte order mark, a UTF-16 one or the UTF-8 one is
+    honoured and stripped, and without one the bytes are UTF-8. Bytes that do not decode raise, and the caller reads that as 'not vendor'."""
+    if raw[:4] == b"\xff\xfe\x00\x00" or raw[:4] == b"\x00\x00\xfe\xff":
+        return raw.decode("utf-32")
+    if raw[:2] == b"\xff\xfe" or raw[:2] == b"\xfe\xff":
+        return raw.decode("utf-16")
+    return raw.decode("utf-8-sig")
+
+
+def refuse_json_constant(name):
+    """parse_constant: json.loads reads NaN, Infinity and -Infinity unless told otherwise; the server's strict pre-filter refuses all three (rank 23), so this raises."""
+    raise ValueError("JSON has no constant %s" % name)
+
+
+def head_backend_nests_too_deep(text):
+    """Whether the JSON text nests deeper than HEAD_BACKEND_MAX_DEPTH levels (brackets and braces outside strings; the top-level object is level one). Python's json has
+    a limit of its own that depends on the version (3.8 refuses from about 1000 levels, 3.13 takes thousands), the server's is 1024, so the limit is counted here, before the parse."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch == "[" or ch == "{":
+            depth += 1
+            if depth > HEAD_BACKEND_MAX_DEPTH:
+                return True
+        elif ch == "]" or ch == "}":
+            depth -= 1
+    return False
+
+
+def no_case_variant_names(pairs):
+    """object_pairs_hook: an object with two names that differ only in case is refused (the server's ConvertFrom-Json refuses it), and so is an empty name (it refuses that too, at
+    any depth); the same name twice is the last one, as before."""
+    spelt = {}
+    for name, _value in pairs:
+        if name == "":
+            raise ValueError("an empty property name")
+        folded = name.casefold()
+        if folded in spelt and spelt[folded] != name:
+            raise ValueError("two names that differ only in case: %r and %r" % (spelt[folded], name))
+        spelt[folded] = name
+    return dict(pairs)
+
+
+def read_head_backend_is_vendor():
+    """One reading of the file (see the comment above): True only when it says the head is the vendor board."""
+    path = head_backend_file()
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return True
+    except Exception:
+        return False
+    try:
+        text = decode_head_backend_bytes(raw)
+        if head_backend_nests_too_deep(text):
+            return False
+        doc = json.loads(text, object_pairs_hook=no_case_variant_names, parse_constant=refuse_json_constant, strict=True)
+    except Exception:
+        return False
+    if not isinstance(doc, dict):
+        return False
+    if any(k not in HEAD_BACKEND_TOP_KEYS for k in doc):
+        return False
+    schema = doc.get("schema")
+    if isinstance(schema, bool) or not isinstance(schema, int) or schema != 1:
+        return False
+    head = doc.get("head")
+    if not isinstance(head, dict):
+        return False
+    return head.get("backend") == "vendor-udp"
+
+
+# The first reading, kept (report item r1-38): empty until the first call, then one bool. main() makes that first call at start.
+HEAD_BACKEND_AT_START = []
+
+
+def head_backend_is_vendor():
+    """True only when the head is the vendor board: the reading at this process's start AND the reading now. A later reading can only refuse (see the comment above)."""
+    now = read_head_backend_is_vendor()
+    if not HEAD_BACKEND_AT_START:
+        HEAD_BACKEND_AT_START.append(now)
+    return HEAD_BACKEND_AT_START[0] and now
+
+
 def set_camera_light(target, state_on):
+    """Switches the lamps for target. Returns None when every part of the request was taken, else the refusal {"ok": False, "code": "lamp_no_driver",
+    "error": text}: the head part (upper, top, or the head half of both) is refused, with nothing sent to HEAD_IP, when the head is not the vendor board.
+    The lower part is unchanged and is handled in both cases."""
+    refusal = None
     if target in ("upper", "top", "both"):
-        cmd = "1025q" if state_on else "1025k"
-        send_udp(HEAD_IP, HEAD_PORT, cmd)
-        camera_state["top"]["light"] = state_on
+        if head_backend_is_vendor():
+            cmd = "1025q" if state_on else "1025k"
+            send_udp(HEAD_IP, HEAD_PORT, cmd)
+            camera_state["top"]["light"] = state_on
+        else:
+            refusal = {"ok": False, "code": "lamp_no_driver", "error": LAMP_NO_DRIVER_TEXT}
     if target in ("lower", "bottom", "both"):
         cmd = "10190q" if state_on else "10190k"
         send_udp(GANTRY_IP, GANTRY_PORT, cmd)
         camera_state["bottom"]["light"] = state_on
+    return refusal
 
 # =======================================================================================
 # Raw frames for measurement (plan0201: the /api/v2 endpoints)
@@ -2135,10 +2282,15 @@ class StreamHandler(BaseHTTPRequestHandler):
         if path == "/api/camera/light":
             target = qs.get("cam", ["both"])[0].lower()
             state = int(qs.get("state", [1])[0]) == 1
-            set_camera_light(target, state)
+            refusal = set_camera_light(target, state)
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.end_headers()
+            if refusal is not None:
+                # Step S13: success and ok are both false, so a caller that reads either one sees the refusal; the lower part, if any, was switched.
+                answer = {"success": False, "ok": False, "code": refusal["code"], "error": refusal["error"], "target": target, "state": state}
+                self.wfile.write(json.dumps(answer).encode('utf-8'))
+                return
             self.wfile.write(json.dumps({"success": True, "target": target, "state": state}).encode('utf-8'))
             return
 
@@ -2358,6 +2510,8 @@ class StreamHandler(BaseHTTPRequestHandler):
 
 def main():
     print(f"Starting SMT Dual-Camera & Micron Calibration Service on port {PORT}...")
+    # Report item r1-38: the head-backend reading that the upper lamp keeps for the life of this process is taken here, at the start.
+    print("Upper lamp: " + ("vendor head board" if head_backend_is_vendor() else "no driver (head-backend.json does not say vendor-udp)"))
     
     worker_top = CameraWorker(MV_GIGE_DEVICE, "top", 0)
     worker_top.start()

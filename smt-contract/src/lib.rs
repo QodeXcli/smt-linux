@@ -68,6 +68,7 @@
 //! | [`evidence`] | A7 | The Placement Provenance Record and its integrity rules. |
 //! | [`migration`] | A6 | Legacy calibration, and every gap in it, as data. |
 //! | [`profile`] | A0 | The freeze gate: what a profile must satisfy to exist. |
+//! | [`stop_legs`] | A1 | The three legs of a software stop, and how many of them it reached. Depends on nothing. |
 //!
 //! ## The dependency law (A8)
 //!
@@ -115,3 +116,5 @@ pub mod evidence;
 pub mod migration;
 
 pub mod profile;
+
+pub mod stop_legs;

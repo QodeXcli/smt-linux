@@ -1,0 +1,70 @@
+# sidecar_wire_vectors.txt: the HL1 lines that head_link_service.py writes for fixed scenarios (combined review items 6, 36 and 75).
+#
+# WHO WRITES IT. head-plc/host/test_head_link_review.py, from the real HeadLink against the mock PLC on loopback:
+#     python3 -I head-plc/host/test_head_link_review.py --write
+# WHO READS IT. The same file's VectorFileTests (the file equals what the sidecar writes now) and scripts/test_head_sidecar_wire.ps1, which
+# feeds each scenario to the server's ticket logic and compares the ST field list and the LINK forms with the fake sidecar's.
+# FORMAT. 'scenario <name>', then '> <line>' for each HL1 line in the order written, then 'end'. 'keys <name> <field> ...' is an ST field
+# list in order. 'link <name> <line>' is one LINK form.
+# NOT A SAFETY FUNCTION. It opens no socket outside loopback, writes no PLC but the mock, and measures nothing about a board or the machine.
+# The standing residuals of docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs a person, and nothing stops this machine
+# automatically except software that may itself have failed; there is no external device monitoring and no guard interlock; the head leg of a
+# software stop reaches no device today.
+scenario z_move_acked
+> SUBMITTED id=9
+> RES id=9 st=QUEUED
+> RES id=9 st=WRITING
+> RES id=9 st=ACKED seq=1
+end
+scenario z_move_lost_unconfirmed
+> SUBMITTED id=9
+> RES id=9 st=QUEUED
+> RES id=9 st=WRITING
+> RES id=9 st=LOST why=unconfirmed outcome=unknown
+end
+scenario restart_consumed
+> RESTART boot=1 lost=7 lost_outcome=consumed ack=NONE
+> LINK st=up
+end
+scenario restart_written_not_consumed
+> UNRESOLVED seq=1 op=MOVE_REL id=none
+> RESTART boot=1 lost=1 lost_outcome=written_not_consumed
+> LINK st=up
+end
+scenario command_lost_at_a_plc_restart
+> SUBMITTED id=4
+> RES id=4 st=QUEUED
+> RES id=4 st=WRITING
+> RES id=4 st=LOST why=restart outcome=unknown
+end
+scenario queued_request_refused_at_link_down
+> SUBMITTED id=40
+> RES id=40 st=QUEUED
+> RES id=40 st=REFUSED why=link_down
+> LINK st=down
+end
+scenario stop_after_writing
+> SUBMITTED id=9
+> RES id=9 st=QUEUED
+> SUBMITTED id=10
+> RES id=10 st=QUEUED
+> RES id=9 st=WRITING
+> RES id=10 st=DROPPED why=stop
+> RES id=9 st=ACKED seq=1
+end
+scenario tok_grant_and_regrant
+> GRANT id=7 tok=G gepoch=1
+> GRANT id=8 tok=G gepoch=1
+end
+scenario tok_deny
+> DENY id=7 why=r8_undeclared ax=4
+end
+scenario tok_held_deny
+> GRANT id=7 tok=G gepoch=1
+> DENY id=8 why=r8_undeclared ax=4
+end
+keys st_full age_ms epoch boot fault fcode state cause link contract ack_seq hb_age wdog busy valve_cmd valve_state valve_policy done_seq done aborted cv z r suspect awdog afm
+keys st_busy age_ms epoch boot fault fcode state cause link contract ack_seq hb_age wdog busy valve_cmd valve_state valve_policy done_seq suspect awdog afm
+link up LINK st=up
+link down LINK st=down
+link contract_mismatch LINK st=contract_mismatch

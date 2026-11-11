@@ -93,7 +93,8 @@ const listOf = name => {
 };
 const problemCodes = listOf('problems');
 const warningCodes = listOf('warnings');
-report('cycle.ps1 lists its problem codes and warning codes (31 and 13)', problemCodes.length === 31 && warningCodes.length === 13, `${problemCodes.length} ${warningCodes.length}`);
+// 34, not 31: head-backend step S12 adds nozzle_not_on_plc, nozzle_r8_parked and head_plc_no_blow (the warnings are unchanged).
+report('cycle.ps1 lists its problem codes and warning codes (34 and 13)', problemCodes.length === 34 && warningCodes.length === 13, `${problemCodes.length} ${warningCodes.length}`);
 const allCodes = problemCodes.concat(warningCodes);
 // The literals passed to a finding, with the argument names of each call.
 const argKeys = {};
@@ -270,7 +271,8 @@ async function fresh() {
   const h = await fresh();
   const keys = h.page('Object.keys(RUN_FA)');
   const missing = allCodes.filter(c => !keys.includes(c));
-  report(`every one of the ${allCodes.length} codes of cycle.ps1 has an entry in RUN_FA (without one: ${missing.join(', ')})`, missing.length === 0 && allCodes.length === 44);
+  // 47, not 44: head-backend step S12 adds nozzle_not_on_plc, nozzle_r8_parked and head_plc_no_blow to Get-RunPlanCodes.
+  report(`every one of the ${allCodes.length} codes of cycle.ps1 has an entry in RUN_FA (without one: ${missing.join(', ')})`, missing.length === 0 && allCodes.length === 47);
   const extra = keys.filter(c => !allCodes.includes(c));
   report('RUN_FA keeps no entry for a code the server does not have', extra.length === 0, extra.join(', '));
   const bad = [];
@@ -1927,6 +1929,41 @@ for (const [what, answers, want] of [['the first confirm is declined', [false], 
     await h.page("allValves('vacuum_off')");
     report('... all-vacuums-off closes them whatever the flag says, so its question stays', confirmsOf(h).length === 1 && confirmsOf(h)[0].includes('بستن وکیوم همهٔ نازل‌ها'));
     h.off();
+  }
+  // Combined review fixes, group page (docs/SAFETY-RESIDUALS.md, 2026-11-05, item g1-13): under a head PLC backend whose configured valve policy is drop, the Reset clears every valve
+  // whatever head_reset_keeps_held says (Get-HeadResetKeptNozzles answers empty and Invoke-HeadInitPlc step 5 clears all), so the confirm says the part falls, as for the default, and
+  // cycle.json is not even read. Under hold, an unresolved policy, a missing block and vendor-udp (a leftover block there is not read) the question is the one it was.
+  {
+    const KEEPS_PART = 'وکیوم این نازل‌ها را باز می‌گذارد';
+    const plcStatus = (backend, vp) => Object.assign(withRun(heldRun()), { head_backend: { backend }, head_plc: vp === undefined ? undefined : { valve_policy: vp } });
+    const ask = async (status, keeps) => {
+      const h = await fresh();
+      cycleRule(h, keeps);
+      h.page(`updateUI(${JSON.stringify(status)})`);
+      setConfirm(h, [false]);
+      const before = h.requests.length;
+      await h.page('pressReset()');
+      const c = confirmsOf(h);
+      const cycleReads = h.requests.slice(before).filter(r => r.path === '/api/cycle/data').length;
+      h.off();
+      return { c, cycleReads };
+    };
+    const drop = await ask(plcStatus('plc-sim', { configured: 'drop', state: 'readback', read: 1, read_name: 'drop' }), true);
+    report('under the PLC valve policy drop, with head_reset_keeps_held true and the run stopped, the Reset confirm is the plan\'s text (the part falls where the head stands): it does not say the vacuum stays open, and cycle.json is not read',
+      drop.c.length === 1 && drop.c[0].startsWith(PLAN_TEXT) && !drop.c[0].includes(KEEPS_PART) && !drop.c[0].includes('head_reset_keeps_held') && drop.cycleReads === 0, drop.c.join('||').slice(0, 200) + ' reads ' + drop.cycleReads);
+    const dropBench = await ask(plcStatus('plc-bench', { configured: 'drop', state: 'unread' }), true);
+    report('... the same under plc-bench, whatever the readback state says', dropBench.c.length === 1 && dropBench.c[0].startsWith(PLAN_TEXT) && !dropBench.c[0].includes(KEEPS_PART) && dropBench.cycleReads === 0);
+    const hold = await ask(plcStatus('plc-sim', { configured: 'hold', state: 'readback', read: 0, read_name: 'hold' }), true);
+    report('under the PLC valve policy hold the confirm is unchanged: head_reset_keeps_held true and the run stopped says the vacuum stays open, and cycle.json is read once',
+      hold.c.length === 1 && hold.c[0].includes('head_reset_keeps_held') && hold.c[0].includes(KEEPS_PART) && hold.cycleReads === 1, hold.c.join('||').slice(0, 200));
+    const unresolved = await ask(plcStatus('plc-sim', { configured: '', state: 'unread' }), true);
+    report('... and with no resolved policy (configured empty) it is unchanged too', unresolved.c.length === 1 && unresolved.c[0].includes(KEEPS_PART) && unresolved.cycleReads === 1);
+    const noBlock = await ask(plcStatus('plc-sim', undefined), true);
+    report('... and with no head_plc block at all', noBlock.c.length === 1 && noBlock.c[0].includes(KEEPS_PART) && noBlock.cycleReads === 1);
+    const vendor = await ask(plcStatus('vendor-udp', { configured: 'drop', state: 'readback' }), true);
+    report('under vendor-udp a leftover drop policy is not read: the confirm is the one it was', vendor.c.length === 1 && vendor.c[0].includes(KEEPS_PART) && vendor.cycleReads === 1);
+    const dropDefault = await ask(plcStatus('plc-sim', { configured: 'drop', state: 'readback' }), false);
+    report('under drop with head_reset_keeps_held false the confirm is still the plan\'s text', dropDefault.c.length === 1 && dropDefault.c[0].startsWith(PLAN_TEXT));
   }
   // no part held: no question and no extra request
   {

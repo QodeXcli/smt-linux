@@ -107,7 +107,9 @@ function Get-TopFunctionText([string[]]$names) {
     }
     return ($out -join "`n`n")
 }
-$serverFnText = Get-TopFunctionText @('Test-FiniteNumber', 'Get-CalibFrame', 'Read-CalibFile', 'Write-JsonAtomic', 'New-ActuatorRefusal', 'Get-ArmedRefusal', 'Get-GantryReadyProblem', 'Get-GantryOffTargetRefusal', 'Get-HeadRebootedText')
+# Step S10b: the section's feeder visit calls Test-GantryTokenMode, so it is loaded too. It reads $script:headBackend, which this test never sets,
+# so the vendor path runs and no token request is made (the token's own calls are not loaded, and are not reached).
+$serverFnText = Get-TopFunctionText @('Test-FiniteNumber', 'Get-CalibFrame', 'Read-CalibFile', 'Write-JsonAtomic', 'New-ActuatorRefusal', 'Get-ArmedRefusal', 'Get-GantryReadyProblem', 'Get-GantryOffTargetRefusal', 'Get-HeadRebootedText', 'Test-GantryTokenMode')
 
 function Get-TopAssignText([string[]]$names) {
     $out = New-Object System.Collections.ArrayList
@@ -760,7 +762,11 @@ Check ($ruleAt -gt $firstRuleAt -and $ruleAt -lt $busyAt -and $firstRuleAt -gt 0
 # as exact as before (scripts/test_journal_store.py pins the same 15).
 # Production-cycle plan step 21 registered cycle.reject and gave run.resumed and cycle.place new titles, and made it 18 (the version is bumped with the
 # registry, as at step 18). The pin moved from 17 to 18 and is as exact as before (scripts/test_journal_store.py pins the same 18).
-Check ($jsText -match 'CLASSIFIER_VERSION = 18\b') "(14) the classifier is at version 18: 12 was where the cycle_data rule was added, the merge with the journal track made it 13, the merge with the 0201 track made it 14, step 17's run_plan rule made it 15, step 18's executor kinds (run.resumed, cycle.place, a run.end that may say stopped or interrupted) made it 16, and step 19's run_busy and run_refused rules made it 17, and step 21's cycle.reject kind (with the new titles of run.resumed and cycle.place) made it 18"
+# Head-backend step S3b (docs/HEAD-BACKEND.md section 8.4) made it 19: the head_backend_refused rule and two causes. The pin moved with it.
+# Head-backend step S8b (docs/HEAD-BACKEND.md section 10) made it 20: the three head-PLC causes (head_plc_link_lost, head_plc_watchdog, head_plc_fault) and their rules. The pin moved with it.
+# Head-backend step S13 (docs/HEAD-BACKEND.md section 10) made it 23: the lamp_no_driver cause and its rule, and the blow routes' PLC refusal text in blow_policy. The pin moved with it.
+# Head-backend step S12 (docs/HEAD-BACKEND.md section 10, partial) made it 22: the four refusal causes of the plan check and the gantry token, and three texts that had no rule. The pin moved with it.
+Check ($jsText -match 'CLASSIFIER_VERSION = 25\b') "(14) the classifier is at version 25: the combined review fixes of group server made it 25 (the cause head_plc_refused and its rule, and the Reset route's head-PLC arm refusals moved to arm_not_taken), head-backend step S11d made it 24 (the cause nozzle_not_declared and its rule, the head PLC reset's own refusal text added to head_link, and the kind head.reset_declared), step S13 made it 23 (the cause lamp_no_driver and its rule, and the blow routes' PLC refusal text added to blow_policy), step S12 made it 22 (the causes nozzle_not_on_plc, nozzle_r8_parked, gantry_token and gantry_board_zmc_owns_axes, and the rules for the arm and STOP texts), step S9b made it 21 (the rules for the vacuum valves' and the purge's PLC refusal texts), step S8b made it 20 (the three head-PLC causes and their rules), S3b made it 19 (its refusal rule and two causes); 12 was where the cycle_data rule was added, the merge with the journal track made it 13, the merge with the 0201 track made it 14, step 17's run_plan rule made it 15, step 18's executor kinds (run.resumed, cycle.place, a run.end that may say stopped or interrupted) made it 16, and step 19's run_busy and run_refused rules made it 17, and step 21's cycle.reject kind (with the new titles of run.resumed and cycle.place) made it 18"
 Check ($jvText.Contains('("feeders.json", None)') -and $jvText.Contains('("cycle.json", None)')) "(14) journal_service.py watches feeders.json and cycle.json as whole files"
 
 # =====================================================================================================================

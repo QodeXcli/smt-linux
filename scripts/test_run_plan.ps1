@@ -347,7 +347,7 @@ Check ($r0.kind -eq 'run_plan_check') "(3) the answer says what it is: kind run_
 # =====================================================================================================================
 $codes = Get-RunPlanCodes
 $allCodes = @($codes.problems) + @($codes.warnings)
-Check (@($codes.problems).Count -eq 31 -and @($codes.warnings).Count -eq 13) "(1) 31 problem codes and 13 warning codes"
+Check (@($codes.problems).Count -eq 34 -and @($codes.warnings).Count -eq 13) "(1) 34 problem codes and 13 warning codes (31 before step S12, which adds nozzle_not_on_plc, nozzle_r8_parked and head_plc_no_blow)"
 Check ((@($allCodes | Sort-Object -Unique)).Count -eq $allCodes.Count) "(1) no code is in the list twice, or in both lists"
 Check (@($allCodes | Where-Object { $_ -notmatch '^[a-z][a-z0-9]*(_[a-z0-9]+)*$' }).Count -eq 0) "(1) every code is a stable snake_case name"
 foreach ($c in @('gantry_not_ready', 'head_unreachable', 'head_rebooted', 'gantry_board_restarted', 'gantry_board_silent', 'nozzle_not_fitted', 'nozzle_unhomed', 'calib_unreadable', 'calib_frame', 'top_link_missing', 'offset_missing', 'nozzle_tip_unknown',
@@ -604,6 +604,68 @@ $w.plan.placements[5].nozzle = 9
 $res = Invoke-World $w
 Expect-Alone $res 'nozzle_not_fitted' "(5) a nozzle beyond the 8 fitted: nozzle_not_fitted"
 Check (@(Get-Finding $res.problems 'nozzle_not_fitted')[0].args.nozzle -eq 9) "(5) ... naming nozzle 9"
+# (5b) step S12: under a PLC backend the head has 8 nozzles, 5 and 7 are parked (decision 17, option A), and blow is refused. The
+# head PLC's link answer is stubbed here as clean (Get-HeadPlcProblem is not loaded by this test); the vendor cases run after it.
+$script:plcStubProblem = ''
+function Get-HeadPlcProblem([double]$nowMs) { return [string]$script:plcStubProblem }
+$script:headBackend = 'plc-sim'
+Reset-Machine; $w = New-World
+$w.calib.nozzles['9'] = [ordered]@{ id = 9; offset_x_mm = 99.0; offset_y_mm = 0.0; calibrated = $true }
+$w.cycle.tips['9'] = [ordered]@{ delta_mm = 0.0; source = 'touch' }
+$w.plan.placements[5].nozzle = 9
+$res = Invoke-World $w
+Expect-Alone $res 'nozzle_not_on_plc' "(5b) under plc, a nozzle above 8 is not on the head PLC: nozzle_not_on_plc, alone"
+Check (@(Get-Finding $res.problems 'nozzle_not_on_plc')[0].args.nozzle -eq 9) "(5b) ... naming nozzle 9"
+Check (@(Get-Finding $res.problems 'nozzle_not_fitted').Count -eq 0) "(5b) ... and not nozzle_not_fitted, which is the vendor wording for the same nozzle"
+Reset-Machine; $w = New-World
+$w.cycle.tips['5'] = [ordered]@{ delta_mm = 0.0; source = 'touch' }
+$w.plan.placements[5].nozzle = 5
+$res = Invoke-World $w
+Expect-Alone $res 'nozzle_r8_parked' "(5b) under plc, nozzle 5 is parked: nozzle_r8_parked, alone"
+Check (@(Get-Finding $res.problems 'nozzle_r8_parked')[0].args.nozzle -eq 5) "(5b) ... naming nozzle 5"
+Reset-Machine; $w = New-World
+$w.cycle.tips['7'] = [ordered]@{ delta_mm = 0.0; source = 'touch' }
+$w.plan.placements[5].nozzle = 7
+$res = Invoke-World $w
+Expect-Alone $res 'nozzle_r8_parked' "(5b) under plc, nozzle 7 is parked too: nozzle_r8_parked, alone"
+Reset-Machine; $w = New-World
+$w.plan.placements[5].nozzle = 4
+$res = Invoke-World $w
+Check (@($res.problems).Count -eq 0) "(5b) under plc, nozzle 4 is an ordinary nozzle: the plan passes (no nozzle finding)"
+# Blow: the server refuses a cycle.json whose blow.enabled is true (webui-server.ps1, 'its polarity is unproven'), so the plan check's blow
+# rule is tested on the facts it reads: the real facts of a valid world, with head_blow set as a file that said true would set it.
+Reset-Machine; $w = New-World
+Write-WorldFiles $w
+$parsedB = ConvertFrom-RunPlanText (ConvertTo-TestJson $w.plan)
+$factsB = Get-RunPlanFacts
+$factsB.head_blow = $true
+$resB = Test-RunPlanAgainst $parsedB.plan $factsB
+Expect-Problems $resB @('head_plc_no_blow') "(5b) under plc, a plan whose facts say blow is enabled is refused before the run: head_plc_no_blow"
+Reset-Machine; $w = New-World
+Write-WorldFiles $w
+$parsedB = ConvertFrom-RunPlanText (ConvertTo-TestJson $w.plan)
+$factsB = Get-RunPlanFacts
+$factsB.head_blow = $false
+$resB = Test-RunPlanAgainst $parsedB.plan $factsB
+Check (@($resB.problems | Where-Object { $_.code -eq 'head_plc_no_blow' }).Count -eq 0) "(5b) under plc, with no blow the PLC blow rule does not fire"
+$script:headBackend = ''
+Reset-Machine; $w = New-World
+$w.calib.nozzles['9'] = [ordered]@{ id = 9; offset_x_mm = 99.0; offset_y_mm = 0.0; calibrated = $true }
+$w.cycle.tips['9'] = [ordered]@{ delta_mm = 0.0; source = 'touch' }
+$w.plan.placements[5].nozzle = 9
+$res = Invoke-World $w
+Expect-Alone $res 'nozzle_not_fitted' "(5b) under vendor-udp the same nozzle 9 is still nozzle_not_fitted (unchanged)"
+Reset-Machine; $w = New-World
+$w.plan.placements[5].nozzle = 5
+$res = Invoke-World $w
+Check (@($res.problems | Where-Object { $_.code -eq 'nozzle_r8_parked' }).Count -eq 0) "(5b) under vendor-udp nozzle 5 is not parked"
+Reset-Machine; $w = New-World
+Write-WorldFiles $w
+$parsedB = ConvertFrom-RunPlanText (ConvertTo-TestJson $w.plan)
+$factsB = Get-RunPlanFacts
+$factsB.head_blow = $true
+$resB = Test-RunPlanAgainst $parsedB.plan $factsB
+Check (@($resB.problems | Where-Object { $_.code -eq 'head_plc_no_blow' }).Count -eq 0) "(5b) under vendor-udp a blow plan is not refused by the PLC rule"
 Reset-Machine; $machineState.z_unhomed = @(2); $res = Invoke-World (New-World)
 Expect-Alone $res 'nozzle_unhomed' "(5) nozzle 2 has no known height (z_unhomed): nozzle_unhomed"
 Check (@(Get-Finding $res.problems 'nozzle_unhomed')[0].args.nozzle -eq 2) "(5) ... naming nozzle 2"

@@ -65,7 +65,9 @@ $routes = New-Object System.Collections.ArrayList
 $staticPaths = New-Object System.Collections.ArrayList
 $routeOffsets = New-Object System.Collections.ArrayList
 $unknown = New-Object System.Collections.ArrayList
-$knownCommands = @('Test-IsApiPath', 'Get-RunBusyRefusal', 'Write-JournalForbidden')
+# Step S11: Get-HeadPlcDatumRouteRefusal takes the path whole, inside the z-zero-here and z-timing routes that have already matched it. It can
+# only refuse a route (it returns a refusal or $null, and admits nothing), and it is called after the busy gate, so the gate is unchanged.
+$knownCommands = @('Test-IsApiPath', 'Get-RunBusyRefusal', 'Write-JournalForbidden', 'Get-HeadPlcDatumRouteRefusal')
 $knownAssign = @('$urlPath = $request.Url.AbsolutePath', '$urlPath = "/api/datum/home"', '$script:journalRoute = $urlPath')
 $memberOffsets = New-Object System.Collections.ArrayList
 foreach ($u in $uses) {
@@ -106,10 +108,10 @@ foreach ($u in $uses) {
 $routeSet = @($routes | Sort-Object -Unique)
 Check ($routeSet.Count -ge 60) ("(0) the parser finds the server's /api routes: " + $routeSet.Count + " distinct paths in " + $routes.Count + " comparisons")
 Check ($routes.Count -eq $routeSet.Count) "(0) every route is compared in one place only (a path compared twice would be two handlers)"
-foreach ($must in @('/api/stop', '/api/status', '/api/arm', '/api/jog', '/api/moveto', '/api/run/start', '/api/run/check', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/nozzles-empty', '/api/run/status', '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/head/valve', '/api/pump', '/api/feeder/advance', '/api/feeder/window', '/api/gauges/record')) {
+foreach ($must in @('/api/stop', '/api/status', '/api/arm', '/api/jog', '/api/moveto', '/api/run/start', '/api/run/check', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/nozzles-empty', '/api/run/status', '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/head/valve', '/api/pump', '/api/feeder/advance', '/api/feeder/window', '/api/gauges/record', '/api/head-plc/reconnect')) {
     Check ($routeSet -contains $must) ("(0) the parser found the route " + $must)
 }
-Check ($unknown.Count -eq 0) ("(0) every use of the request path other than a route comparison is one this test has read: an assignment, a call that takes it whole (Test-IsApiPath, Get-RunBusyRefusal, Write-JournalForbidden), the static-file branch, the not-found text" + $(if ($unknown.Count -gt 0) { " - NOT READ: " + (($unknown | Select-Object -Unique) -join " | ") } else { "" }))
+Check ($unknown.Count -eq 0) ("(0) every use of the request path other than a route comparison is one this test has read: an assignment, a call that takes it whole (Test-IsApiPath, Get-RunBusyRefusal, Write-JournalForbidden, Get-HeadPlcDatumRouteRefusal), the static-file branch, the not-found text" + $(if ($unknown.Count -gt 0) { " - NOT READ: " + (($unknown | Select-Object -Unique) -join " | ") } else { "" }))
 $lastRoute = ($routeOffsets | Measure-Object -Maximum).Maximum
 $firstRoute = ($routeOffsets | Measure-Object -Minimum).Minimum
 Check ($memberOffsets.Count -eq 1 -and [int]$memberOffsets[0] -gt [int]$lastRoute) "(0) the one use of the path as a file name ( `$urlPath.TrimStart ) comes after every /api route, so no /api path is served as a file"

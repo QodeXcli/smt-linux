@@ -50,7 +50,8 @@ function Get-RunPlanCodes {
     return [ordered]@{
         problems = @(
             'plan_invalid', 'run_active', 'homing_active', 'gantry_not_ready', 'head_unreachable', 'head_rebooted',
-            'gantry_board_restarted', 'gantry_board_silent', 'nozzle_not_fitted', 'nozzle_unhomed', 'calib_unreadable', 'calib_frame', 'top_link_missing', 'offset_missing',
+            'gantry_board_restarted', 'gantry_board_silent', 'nozzle_not_fitted', 'nozzle_not_on_plc', 'nozzle_r8_parked', 'head_plc_no_blow',
+            'nozzle_unhomed', 'calib_unreadable', 'calib_frame', 'top_link_missing', 'offset_missing',
             'nozzle_tip_unknown', 'cycle_unreadable', 'feeders_unreadable', 'feeder_not_taught', 'feeder_disabled',
             'feeder_kind_unknown', 'feeder_depth_unknown', 'board_not_touched', 'place_outside_touched_area',
             'package_thickness_unknown', 'depth_over_max', 'depth_not_below_home', 'target_outside_limits',
@@ -408,6 +409,30 @@ function Test-RunPlanBatches($placements, $batches, [int]$size) {
     return $null
 }
 
+# Step S12 (section 8.2, the 8-versus-12 rule): how many nozzles this backend's head has. 12 under vendor-udp, 8 under a PLC backend. It
+# reads $script:headBackend and nothing else, and the house test for "a PLC backend" is used: any backend that is not vendor-udp (and is
+# not empty) counts as a PLC. Get-RunPlanFacts caps the configured count with it only under a PLC backend, so vendor-udp is unchanged.
+# decision 17, option A (decided 2026-11-04), for the parked pair (Get-RunPlanHeadParked); the count of 8 is the head PLC's, and section 3.3 gives it.
+function Get-HeadNozzleMax {
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { return 8 }
+    return 12
+}
+
+# Step S12: the nozzles the head PLC parks (decision 17, option A): 5 and 7 under a PLC backend, none under vendor-udp. It is a copy of
+# $script:HeadPlcParkedNozzles in headplc.ps1, and scripts/test_head_plc_cycle.ps1 pins the two values to each other. Reads only.
+function Get-RunPlanHeadParked {
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { return @(5, 7) }
+    return @()
+}
+
+# Step S12: whether a plan check's facts were read under a PLC backend. It reads the facts only, so a test hands it any state; a facts set
+# with no head_backend (every fixture written before step S12) is vendor-udp, as it always was.
+function Test-RunPlanUnderPlc($facts) {
+    if ($null -eq $facts) { return $false }
+    $hb = [string]$facts.head_backend
+    return (($hb -ne '') -and ($hb -cne 'vendor-udp'))
+}
+
 # --- the facts the check reads ---------------------------------------------------------------------------------------------
 
 # Why the head board is not known to answer, from what the TICK last heard - without sending anything. Get-HeadBoardProblem asks
@@ -419,6 +444,20 @@ function Test-RunPlanBatches($placements, $batches, [int]$size) {
 # here live only in this host); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief;
 # the effect of 106r on a Z lift is unproven.
 function Get-RunPlanHeadProblem {
+    # Step S12: under a PLC backend the answer is the head board's own problem as the server gives it under plc (the link's last status,
+    # read and sent nothing: Get-HeadBoardProblem dispatches to the link's check without a ping). A failure to read it is a problem, never
+    # a pass: the check then refuses, as an unanswered ping does under vendor-udp.
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+        if ([string]$script:headBackend -clike 'plc-*') {
+            try {
+                return [string](Get-HeadBoardProblem)
+            } catch {
+                return ('the head PLC link problem could not be read: ' + $_.Exception.Message)
+            }
+        }
+        # A backend that is refused (or any other non-vendor name) has no head PLC answer to read, and the vendor ping is not sent under it.
+        return ('head_backend_refused: the head backend is ' + [string]$script:headBackend + ', which has no head PLC answer to read. Nothing was sent.')
+    }
     $port = Get-BoardPortProblem $HeadIp
     if ($port) { return $port }
     $now = $null
@@ -463,12 +502,24 @@ function Get-RunPlanFacts {
     if ($null -eq $g) { $g = Get-GantryOffTargetRefusal }
     $f.gantry_problem = $g
     $f.head_rebooted = [bool]$machineState.head_needs_reset
+    # Step S12b (section 4.1): under a head PLC backend the plan check's head_rebooted is the BOOT_COUNT case only. A disarmed PLC is normally
+    # watchdog-tripped, which is not a restart, and the preflight and the watch below still see every cause.
+    if ($f.head_rebooted -and (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) -and ([string]$script:headPlcResetCause -cne 'boot_count')) { $f.head_rebooted = $false }
     $f.head_problem = [string](Get-RunPlanHeadProblem)
     $f.gantry_board_restarted = [bool]$machineState.gantry_board_restarted
     $f.gantry_restarted_at = [string]$machineState.gantry_restarted_at
     $f.gantry_stream_silent = [bool]$machineState.gantry_stream_silent
     $f.gantry_stream_age_ms = $machineState.gantry_stream_age_ms
     $f.nozzle_count = [int]$headCfg.nozzle_count
+    # Step S12 (section 8.2, row 3): under a PLC backend the effective count is the configured one capped at 8, the parked nozzles are 5 and 7,
+    # and the backend is named. Under vendor-udp none of these changes what the check reads: the cap is not applied.
+    $f.head_backend = 'vendor-udp'
+    $f.head_max = Get-HeadNozzleMax
+    $f.head_parked = @(Get-RunPlanHeadParked)
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+        $f.head_backend = [string]$script:headBackend
+        $f.nozzle_count = [Math]::Min([int]$headCfg.nozzle_count, [int]$f.head_max)
+    }
     $f.nozzle_letters = @($nozzleLetters.Keys | ForEach-Object { [int]$_ })
     $f.z_homed = [bool]$machineState.z_homed
     $f.z_unhomed = @($machineState.z_unhomed | ForEach-Object { [int]$_ })
@@ -478,6 +529,9 @@ function Get-RunPlanFacts {
     $f.z_max_mm = [double]$headCfg.z_max_down_mm
     $f.calib = Read-CalibFile
     $f.cycle = Get-CycleFileState
+    # Step S12 (section 3.3, site 3): the blow setting the plan's rows copy from cycle.json. A PLC has no blow-off valve, so the check refuses it.
+    $f.head_blow = $false
+    if ($null -ne $f.cycle -and $null -ne $f.cycle.data -and $null -ne $f.cycle.data.blow) { $f.head_blow = [bool]$f.cycle.data.blow.enabled }
     $f.feeders = Get-FeedersFileState
     $f.z_timing_source = [string]$zTimingCfg.source
     return $f
@@ -543,6 +597,8 @@ function Test-RunPlanAgainst($plan, $facts) {
     }
     if ($facts.head_rebooted) { Add-RunPlanProblem $rep 'head_rebooted' '' @{} }
     if ([string]$facts.head_problem -ne "") { Add-RunPlanProblem $rep 'head_unreachable' '' @{ why = [string]$facts.head_problem } }
+    # Step S12 (section 8.2, row 3): a head PLC has no blow-off valve, so a plan whose rows blow is refused before the run starts.
+    if ((Test-RunPlanUnderPlc $facts) -and [bool]$facts.head_blow) { Add-RunPlanProblem $rep 'head_plc_no_blow' '' @{} }
     # The gantry board owns the feeders and the vacuum pump, so only the modes that pick depend on it. It acknowledges nothing: what
     # is checked is what the server HEARD (a second announcement, a stream gone quiet), and a board it never heard is not flagged.
     if ($pickMode) {
@@ -556,6 +612,14 @@ function Test-RunPlanAgainst($plan, $facts) {
 
     # --- the nozzles ---
     foreach ($n in $nozzles) {
+        # Step S12 (section 8.2, row 3): under a PLC backend a nozzle above the PLC's count is not on the head PLC, and a parked nozzle is
+        # refused (decision 17, option A), both before the fitted check. Vendor-udp never reaches these two lines.
+        if (Test-RunPlanUnderPlc $facts) {
+            $plcMax = 8
+            if ($null -ne $facts.head_max) { $plcMax = [int]$facts.head_max }
+            if ($n -gt $plcMax) { Add-RunPlanProblem $rep 'nozzle_not_on_plc' ([string]$n) @{ nozzle = $n }; continue }
+            if (@($facts.head_parked) -contains $n) { Add-RunPlanProblem $rep 'nozzle_r8_parked' ([string]$n) @{ nozzle = $n }; continue }
+        }
         $fitted = (($n -le [int]$facts.nozzle_count) -and (@($facts.nozzle_letters) -contains $n))
         if (-not $fitted) { Add-RunPlanProblem $rep 'nozzle_not_fitted' ([string]$n) @{ nozzle = $n }; continue }
         if ((-not $facts.z_homed) -or (@($facts.z_unhomed) -contains $n)) { Add-RunPlanProblem $rep 'nozzle_unhomed' ([string]$n) @{ nozzle = $n } }
@@ -1164,7 +1228,7 @@ function Get-RunFaultCodes {
             'not_armed', 'gantry_not_enabled', 'datum_lost', 'datum_changed', 'axes_not_idle', 'gantry_busy', 'nozzle_not_up', 'nozzle_unhomed',
             'zmc_silent', 'head_unreachable', 'head_rebooted', 'gantry_board_silent', 'gantry_board_restarted',
             'op_refused', 'zmc_move_refused', 'zmc_not_answering', 'gantry_off_target', 'gantry_unconfirmed', 'frame_not_sent',
-            'limit_token', 'r_changed', 'step_exception',
+            'limit_token', 'r_changed', 'step_exception', 'gantry_token', 'head_plc_link', 'head_plc_refused', 'head_plc_fault',
             'feeder_busy', 'feeder_nozzle_down', 'feeder_not_at_rest', 'gantry_unreachable', 'vacuum_changed',
             'checkpoint_not_written'
         )
@@ -1585,6 +1649,11 @@ function Get-RunPreflightProblem($nozzles, [bool]$pickMode) {
     if (-not [bool]$machineState.datum_set) { return @{ code = 'datum_lost'; text = "No datum is set, so no gantry position can be trusted" } }
     $sr = Get-StopRefusal
     if ($null -ne $sr) { return @{ code = [string]$sr.code; text = [string]$sr.text } }
+    # Step S12b (section 4.1): under a head PLC backend the flag is derived from the PLC's status, and its fault code follows its cause
+    # (Get-RunFaultForResetCause), with the text that names it. The vendor line below is unchanged and is not reached by this branch.
+    if ([bool]$machineState.head_needs_reset -and (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench'))) {
+        return @{ code = (Get-RunFaultForResetCause ([string]$script:headPlcResetCause)); text = [string](Get-HeadRebootedText) }
+    }
     if ([bool]$machineState.head_needs_reset) { return @{ code = 'head_rebooted'; text = "The head board announced itself again after the last head reset, so its lifts are not where they were believed to be" } }
     $hp = [string](Get-RunPlanHeadProblem)
     if ($hp -ne "") { return @{ code = 'head_unreachable'; text = $hp } }
@@ -1638,6 +1707,10 @@ function Get-RunWatchProblem($r) {
     if (-not [bool]$machineState.datum_set) { return @{ code = 'datum_lost'; text = "The datum was forgotten during the run" } }
     if (Test-RunOtherDatum ([string]$r.datum_id) ([string]$r.datum_source) ([string]$machineState.datum_id) ([string]$machineState.datum_source)) {
         return @{ code = 'datum_changed'; text = "A different datum was set during the run, so its positions are in another frame" }
+    }
+    # Step S12b (section 4.1): as in the preflight, the cause decides the fault under a head PLC backend. The vendor line below is unchanged.
+    if ([bool]$machineState.head_needs_reset -and (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench'))) {
+        return @{ code = (Get-RunFaultForResetCause ([string]$script:headPlcResetCause)); text = [string](Get-HeadRebootedText) }
     }
     if ([bool]$machineState.head_needs_reset) { return @{ code = 'head_rebooted'; text = "The head board announced itself again during the run" } }
     if ([bool]$machineState.gantry_stream_silent) { return @{ code = 'gantry_board_silent'; text = "The gantry board's position stream went silent during the run" } }
@@ -2079,14 +2152,49 @@ function Resolve-RunRefusal($r, $refusal) {
     # A ZMC that stopped answering shows up as the gantry gates' own words ("Gantry moving", "Axes still moving": the idle flags could not
     # be read), so those words name the ZMC when the link is down or the ZMC's last call got no return code or a non-zero one.
     $zmcSilent = ((-not [bool]$controllerConnected) -or ($null -ne $script:zmcLast -and ($null -eq $script:zmcLast.rc -or [int]$script:zmcLast.rc -ne 0)))
-    if ($text -like 'ZMC refused*' -or $text -like 'The * profile was not written*' -or $text -like 'The Y MOVE was not sent*') { $fc = 'zmc_move_refused' }
+    # Step S12, code first, before the text patterns and the head_needs_reset branch: a refusal whose code names a run fault maps to that
+    # fault (Get-RunFaultForRefusalCode). The stop class above is tested first, so a stop keeps its own path. Vendor refusals carry no such
+    # code, so they reach the text patterns exactly as before.
+    $codeFc = Get-RunFaultForRefusalCode $code
+    if ($codeFc -ne '') { $fc = $codeFc }
+    elseif ($text -like 'ZMC refused*' -or $text -like 'The * profile was not written*' -or $text -like 'The Y MOVE was not sent*') { $fc = 'zmc_move_refused' }
     elseif ($text -like 'ZMC not answering*' -or $text -like 'ZMC not connected*') { $fc = 'zmc_not_answering' }
     elseif ($zmcSilent -and ($text -like 'Gantry moving*' -or $text -like 'Axes still moving*')) { $fc = 'zmc_not_answering' }
+    elseif ([bool]$machineState.head_needs_reset -and (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench'))) { $fc = Get-RunFaultForResetCause ([string]$script:headPlcResetCause) }
     elseif ([bool]$machineState.head_needs_reset) { $fc = 'head_rebooted' }
     elseif ($text -like 'Head board command not delivered: the * datagram * could not be sent*') { $fc = 'frame_not_sent' }
     elseif ($text -like 'Head board command not delivered*') { $fc = 'head_unreachable' }
     Stop-RunFault $r $fc $text
     return 'fault'
+}
+
+# Step S12: the run fault a refusal's CODE names, or '' when the code names none (then the text patterns decide, as they did before). Pure.
+# gantry_token is the gantry token refusal of section 5.1. Under a PLC backend a head_plc_* code is one of three run faults:
+# head_plc_link (the link to the head PLC is down, its contract is refused, its stop leg is down, or a reconnect is busy), head_plc_fault
+# (the PLC reported a fault, a pulse-engine fault or a watchdog trip) or head_plc_refused (every other head_plc_* refusal, including the
+# NAK reasons). A code that does not match a listed name is head_plc_refused, never a silent pass.
+# ⚠ Residuals, restated: a refusal stops a run from going on; it does not stop a device, and nothing on the head PLC, the ZMC or a drive
+# enforces it. The E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock;
+# no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing.
+function Get-RunFaultForRefusalCode([string]$code) {
+    if ($code -ceq 'gantry_token') { return 'gantry_token' }
+    if ($code -cnotlike 'head_plc_*') { return '' }
+    if ($code -cmatch '^head_plc_(link_down|link_lost|contract|stop_leg_down|reconnect_busy)$') { return 'head_plc_link' }
+    if ($code -cmatch '^head_plc_(fault|pulse_engine|watchdog)$') { return 'head_plc_fault' }
+    return 'head_plc_refused'
+}
+
+# Step S12b (section 4.1): the run fault that a set head_needs_reset names under a head PLC backend, by its cause. Pure. boot_count is head_rebooted
+# (the PLC restarted, so its lifts are where nobody knows), contract is head_plc_link (the contract check failed, as Get-RunFaultForRefusalCode maps
+# head_plc_contract), and latched, fault or no recorded cause is head_plc_fault (section 4.1: a latched state maps to head_plc_fault; with no cause
+# recorded the answer leans to the fault, never to a restart that did not happen). The run fault codes are on Get-RunFaultCodes' list.
+# ⚠ Residuals, restated: a refusal stops a run from going on; it does not stop a device, and nothing on the head PLC, the ZMC or a drive enforces it.
+# The E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock; no controller or drive
+# enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing.
+function Get-RunFaultForResetCause([string]$cause) {
+    if ($cause -ceq 'boot_count') { return 'head_rebooted' }
+    if ($cause -ceq 'contract') { return 'head_plc_link' }
+    return 'head_plc_fault'
 }
 
 # --- the feeder stroke -----------------------------------------------------------------------------------------------------------
@@ -2398,6 +2506,34 @@ function Resolve-RunReleasing($r) {
 
 # --- one op ----------------------------------------------------------------------------------------------------------------------
 
+# Step S10b (section 5.1, Step-GantryTokenRequest): the executor's request for the gantry token. It never waits. It returns 'held' (the server holds G),
+# 'pending' (a TOK is out, or none is needed yet), 'denied' (the last answer was DENY, or a Z move is pending on the server, and the denial has lasted
+# less than token_wait_ms) or 'refused' (the denial has lasted token_wait_ms, or the TOK could not be sent: the op then faults with gantry_token).
+# Under vendor-udp it returns 'held' and sends nothing. $op keeps the start of a denial, so an op that is dropped leaves none behind.
+function Step-GantryTokenRequest($op) {
+    if (-not (Test-GantryTokenMode)) { return 'held' }
+    $now = [double](Get-MonoMs)
+    $ans = Read-GantryTokAnswer
+    if (Test-GantryTokenHeld) { $op.token_denied_ms = $null; return 'held' }
+    if (($ans -ceq 'DENY') -and ($null -eq $op.token_denied_ms)) { $op.token_denied_ms = $now }
+    if ($null -ne $op.token_denied_ms) {
+        if (($now - [double]$op.token_denied_ms) -gt (Get-GantryTokenWaitMs)) { return 'refused' }
+    }
+    if (Test-GantryTokenBusy) {
+        if ($null -eq $op.token_denied_ms) { return 'pending' }
+        return 'denied'
+    }
+    if (Test-GantryPendingZ) {
+        if ($null -eq $op.token_denied_ms) { $op.token_denied_ms = $now }
+        $script:gantryToken.lastDenyWhy = 'a Z move is pending on the server'
+        return 'denied'
+    }
+    $sent = Send-GantryTokRequest
+    if ($sent -cne 'sent') { $script:gantryToken.lastDenyWhy = 'TOK not sent: ' + $sent; return 'refused' }
+    if ($null -eq $op.token_denied_ms) { return 'pending' }
+    return 'denied'
+}
+
 # Runs one op. Returns
 #   'done'    - the op is complete (a move was issued, a wait is over, a count was made): the caller goes on to the next;
 #   'wait'    - the op is waiting on a deadline or on the tick's read-back: the caller returns, and the op is asked again on the next tick;
@@ -2428,6 +2564,11 @@ function Invoke-RunOp($r, $op) {
     }
 
     if ($k -ceq 'move') {
+        # Step S10b (section 5.1): under plc the gantry move waits for the token before anything is recorded. 'held' lets it go; 'pending' and 'denied'
+        # keep the op current; 'refused' faults with gantry_token, which Resolve-RunRefusal maps to op_refused.
+        $tkState = [string](Step-GantryTokenRequest $op)
+        if ($tkState -ceq 'refused') { return (Resolve-RunRefusal $r (New-GantryTokenRefusal (Get-GantryTokenLastDenyWhy))) }
+        if ($tkState -cne 'held') { return 'wait' }
         if ([bool]$op.first) { $r.place_start_ms = $now }
         # The move to the PLACE point of a production placement (step 21 review): the held part's entry says it is on its way ('to_place') in the
         # checkpoint BEFORE the move is sent, so a server that dies with the carriage under way does not remember a part still at the feeder.
@@ -2524,6 +2665,17 @@ function Invoke-RunOp($r, $op) {
         if ($k -ceq 'z_down') { $steps = [int][Math]::Round([double]$op.mm * [double]$r.z_ppm) - $cur }
         else { $steps = -$cur }
         if (($k -ceq 'z_down' -and $steps -le 0) -or ($k -ceq 'z_up' -and $steps -ge 0)) { return 'done' }
+        # Step S10b (section 5.1, the executor's wait for G): under plc a Z down waits while the server holds G or a TOK is out, for at most token_wait_ms
+        # (the tick releases G after the settle time), and then faults with gantry_token. Nothing is sent while it waits.
+        if (($k -ceq 'z_down') -and (Test-GantryTokenMode) -and ((Test-GantryTokenHeld) -or (Test-GantryTokenBusy))) {
+            if ($null -eq $op.token_since_ms) { $op.token_since_ms = $now }
+            # Combined review fixes (report items g1-15 and r1-57, docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: server"): the wait is the token wait plus the settle time (Get-GantryZDownWaitMs: the tick
+            # releases G only after the settle time), and a wait that runs out is a gantry token refusal like every other, through Resolve-RunRefusal (fault code gantry_token, words the journal's rule reads).
+            # The nozzle stays up and nothing is sent. Regression review fix (rank 14, docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: server"): here it is the Z down that waits, so
+            # the refusal is built with the side 'z_down' and its sentence names the gantry as the party the Z down waited for (the move op above keeps the gantry move's sentence).
+            if (($now - [double]$op.token_since_ms) -le (Get-GantryZDownWaitMs)) { return 'wait' }
+            return (Resolve-RunRefusal $r (New-GantryTokenRefusal ('the token was still held or requested ' + [string][int](Get-GantryZDownWaitMs) + ' ms after nozzle ' + [string]$n + ' was to go down, so it stays up') 'z_down'))
+        }
         # A production place (step 21): the nozzle's held entry says it is AT THE PLACE POINT before the frame that takes it down leaves, and the
         # checkpoint says so too. A head reset that lets go of a part there (00<n>q, vacuum off, wherever the nozzle is) can leave it on the board,
         # and the stop recovery counts such a placement placed and unverified instead of picking another part for it: a gap the operator can see,
@@ -2538,7 +2690,14 @@ function Invoke-RunOp($r, $op) {
         }
         $why = [string](Move-NozzleZ $n $steps)
         if (-not (Test-RunStateActive ([string]$r.state))) { return 'stopped' }
-        if ($why -ne "") { return (Resolve-RunRefusal $r $why) }
+        if ($why -ne "") {
+            # Combined review fix (report item r1-24, docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: server"): under a PLC backend the refusal carries the code the head PLC branch gave it
+            # (read as Get-NozzleZRefusalCode does), so that a link-down refusal is a head_plc_link fault and not, by its text, head_unreachable. Under vendor-udp the string is passed as it was.
+            $zrc = ''
+            if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { $zrc = [string]$script:headPlcLastCode }
+            if ($zrc -ne '') { return (Resolve-RunRefusal $r (New-ActuatorRefusal $why $zrc)) }
+            return (Resolve-RunRefusal $r $why)
+        }
         $zs = $null
         if ($null -ne $machineState.z_state) { $zs = $machineState.z_state["z_$n"] }
         if ($null -eq $zs -or -not [bool]$zs.left) {
@@ -2550,6 +2709,24 @@ function Invoke-RunOp($r, $op) {
     }
 
     if ($k -ceq 'wait_z') {
+        # Step S12b (section 2.4): under a head PLC backend the wait is on the nozzle's Z ticket, read through Get-NozzleZWaitState (the server's
+        # dispatcher: this file names no function of the head PLC's own file). The wait applies only when this run's last Z op issued a move
+        # (tmark_z is set by it and cleared here), so a Z op that had nothing to do is not made to wait on a ticket that is not its own.
+        # 'wait' keeps the op current; 'refused' (a ticket that ended REFUSED, EXPIRED, LOST or DROPPED, or that could not be read) goes to
+        # Resolve-RunRefusal, whose code-first mapping reports it; anything else is done. The vendor lines below are unchanged and are not
+        # reached under a head PLC backend. ⚠ DONE is the host's reading of ST, not a measurement of a lift. Residuals, restated: the E-stop is
+        # single-channel and needs a person; no EDM; no guard interlock; no controller- or drive-enforced travel limit; racking undetected; the
+        # vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+        if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+            if ($null -ne $r.tmark_z) {
+                $zw = Get-NozzleZWaitState $n
+                if ([string]$zw.state -ceq 'wait') { return 'wait' }
+                if ([string]$zw.state -ceq 'refused') { return (Resolve-RunRefusal $r (New-ActuatorRefusal ([string]$zw.text) ([string]$zw.code))) }
+                $r.timers.z_ms = [double]$r.timers.z_ms + ($now - [double]$r.tmark_z)
+                $r.tmark_z = $null
+            }
+            return 'done'
+        }
         $zs = $null
         if ($null -ne $machineState.z_state) { $zs = $machineState.z_state["z_$n"] }
         if ($null -ne $zs -and $null -ne $zs.busy_until_ms -and $now -lt [double]$zs.busy_until_ms) { return 'wait' }

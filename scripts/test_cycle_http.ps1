@@ -16,7 +16,7 @@
 #        (status, the run routes, the static page, the job, the production counters, the calibration, the feeders, the cycle data, the
 #        Z log, the machine) are answered; the test is by path, ignoring case; while the run is PAUSED everything is allowed again;
 #   (3)  STOP during a run, under a poll storm (a status poll every 30 ms): the answer, the board stop frames and the ZMC's RAPIDSTOP(2)
-#        all happen within 100 ms of wall time, in the stop core's order, the run is stopped with its cause and every monitor of the model is clean;
+#        all happen within the timing bound of wall time (see below), in the stop core's order, the run is stopped with its cause and every monitor of the model is clean;
 #   (4)  the second stop door (a STOP it accepted) and a disarm (POST /api/arm?on=0, which is the launcher's window-close disarm) each end the
 #        run, stopped, with their own cause, through the one stop core;
 #   (5)  the console-presence pause: no poll for 10 s pauses a running run with the code console_lost, and nothing is stopped (still armed,
@@ -37,18 +37,26 @@
 #
 # WARNING This is the AUTHOR'S MODEL of the machine, built from the same reading of the documents as the server. A green run says the routes
 # and the loop do what they are written to do against that model, in the order they are written to do it; it measures nothing about the real
-# machine, and the 100 ms bound is wall time on THIS computer talking to a model, not on the machine PC talking to three controllers. The
+# machine, and the timing bound is wall time on THIS computer talking to a model, not on the machine PC talking to three controllers. The
 # standing residuals are unchanged: the E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no
 # guard interlock; no controller or drive enforces a travel limit (the soft limits live only in the server); racking (Y1 against Y2) is
 # undetected on the machine; the vendor boards acknowledge nothing, so a Z height, an R angle and a vacuum are beliefs; and the effect of
 # 106r on a Z lift is unproven. Not verified here: Windows PowerShell 5.1, and anything on the machine. The first real run happens only
 # with hamed present and a hand on the E-stop.
 #
+# THE TIMING BOUND AND THE LATCH (combined review fix, report item r1-68, docs/SAFETY-RESIDUALS.md, 2026-11-05). The bound was an absolute 100 ms, and the three STOP
+# scenarios waited for a nozzle to be moving by sampling the run block's current op over HTTP, a state that lasts a few passes. Under CPU contention the test failed three
+# checks and took 4 min 24 s against a 300 s bound. The ORDER checks (the board frames before RAPIDSTOP(2), nothing after it) are unchanged. The bound is now the one of
+# scripts/lib/timing_bound.ps1: 30 times the median of 15 status round trips taken at the start of the scenario, between 250 and 1000 ms, and the measured times are printed
+# as info: lines. The moving nozzle is LATCHED by the model: the tick, which sees the executor's op on the model's own clock at every pass, notes the first pass with one
+# placement done and a Z op running, and holds the model still (no model time passes) until the stop has been carried out, so the nozzle is still moving when the STOP
+# arrives however slow the client is. The listener takes a free loopback port unless -Port is given.
+#
 #   pwsh -NoProfile -File scripts/test_cycle_http.ps1
-#   (on the machine PC: powershell.exe -NoProfile -File scripts\test_cycle_http.ps1 - it listens on localhost:18771 (loopback) only)
+#   (on the machine PC: powershell.exe -NoProfile -File scripts\test_cycle_http.ps1 - it listens on a free port of localhost (loopback) only)
 param(
     [string]$Root = (Join-Path $PSScriptRoot ".."),
-    [int]$Port = 18771
+    [int]$Port = 0
 )
 $ErrorActionPreference = 'Stop'
 [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('fa-IR')
@@ -69,6 +77,13 @@ function Check-Clean($problems, [string]$what) {
 }
 
 . (Join-Path $PSScriptRoot 'lib/load_server.ps1')
+. (Join-Path $PSScriptRoot 'lib/timing_bound.ps1')
+$timingLibText = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'lib/timing_bound.ps1'))
+# A free port of the loopback, unless one was given: a fixed port is taken when two runs share a machine (r1-68, optional part). The probe closes before the listener opens.
+if ($Port -le 0) {
+    $probeL = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback), 0
+    $probeL.Start(); $Port = [int]$probeL.LocalEndpoint.Port; $probeL.Stop()
+}
 $srv = Open-ServerSource -Root $Root
 # Board addresses that are not on this network (TEST-NET-1) and the ZMC's loopback: nothing is ever contacted, the simulator replaces every sender.
 $HeadIp = "192.0.2.2"; $GantryIp = "192.0.2.1"; $ZmcIp = "127.0.0.1"; $controllerConnected = $true
@@ -103,8 +118,11 @@ function Invoke-MachineTick {
         $sync.doorStop = $false
         Invoke-SimDoorStop 'http-test'
     }
-    Advance-Sim 50.0
-    if ($script:simStreamOn) { Add-SimBoardReport 'gantry' ([MachineSim]::StreamText()) ([MachineSim]::Now) }
+    # While the model is held (below) no model time passes: the nozzle the tick latched stays where it is until the STOP has been carried out.
+    if (-not $sync.freeze) {
+        Advance-Sim 50.0
+        if ($script:simStreamOn) { Add-SimBoardReport 'gantry' ([MachineSim]::StreamText()) ([MachineSim]::Now) }
+    }
     if ($null -ne $script:boardRx) { $script:boardRx.beat = [double][MachineSim]::Now }
     $script:simTicks++
     & $script:RealTick
@@ -119,6 +137,10 @@ function Invoke-MachineTick {
     $sync.armed = [bool]$script:machineState.armed
     $sync.wdog = [bool][MachineSim]::Wdog
     $sync.pollMs = $(if ($null -eq $script:consolePollMs) { [double]-1 } else { [double]$script:consolePollMs })
+    # r1-68: the latch. A scenario that sends its STOP while a nozzle is moving sets freezeAtZ. The first pass on which one placement is done and the executor's op is a Z
+    # move sets zLatched and holds the model, so that the client need not catch a state that lasts a few passes; the hold ends when the run is stopped.
+    if ($sync.freezeAtZ -and -not $sync.zLatched -and $null -ne $r -and [int]$r.done -ge 1 -and (@('z_pick', 'z_place') -contains [string]$r.current.op)) { $sync.zLatched = $true; $sync.freeze = $true }
+    if ($sync.freeze -and [string]$sync.runState -eq 'stopped') { $sync.freeze = $false }
     if ($sync.done -or ($sw.Elapsed.TotalSeconds - [double]$sync.startedAt) -gt [double]$sync.limitS) {
         if (-not $sync.done) { $sync.timedOut = $true }
         try { $script:listener.Stop() } catch { }
@@ -159,6 +181,20 @@ function WaitTicks([int]$n) {
 function RunBlock { $r = Call 'GET' '/api/status'; if ($null -ne $r.json) { return $r.json.run } return $null }
 function Describe($r) { return ("HTTP " + $r.code + " " + [string]$r.text).Substring(0, [Math]::Min(160, ("HTTP " + $r.code + " " + [string]$r.text).Length)) }
 function NowMs { return [double]$sync.sw.Elapsed.TotalMilliseconds }
+. ([scriptblock]::Create([string]$sync.timingLib))
+function Info([string]$t) { [void]$sync.info.Add($t) }
+# The timing bound of this scenario (r1-68): 30 x the median of 15 status round trips taken now (three more are thrown away first), between 250 and 1000 ms.
+function Measure-Bound {
+    $samples = @()
+    for ($i = 0; $i -lt 18; $i++) {
+        $r = Call 'GET' '/api/status'
+        if ($i -ge 3 -and $r.code -eq 200) { $samples += [double]$r.ms }
+        [System.Threading.Thread]::Sleep(5)
+    }
+    $b = Get-TimingBoundMs $samples
+    Info ('timing baseline: a status poll took a median of ' + [Math]::Round((Get-TimingMedianMs $samples), 1) + ' ms over ' + $samples.Count + ' polls; the bound for the STOP''s frames is ' + [Math]::Round($b) + ' ms (30 x the median, between 250 and 1000 ms)')
+    return $b
+}
 # A console that polls: a status poll every $everyMs ms, fired without waiting for the answer, from a runspace of its own. At 250 ms it is the
 # keepalive of a console that is there (the presence pause counts the MODEL's clock, 50 ms a pass); at 30 ms it is the storm the STOP is sent
 # into. Returns a handle for Stop-Storm; the counts of polls sent, answered and failed are in .st.
@@ -221,10 +257,13 @@ $runScenario = {
     $sync.ticks = 0; $sync.done = $false; $sync.timedOut = $false; $sync.doorStop = $false; $sync.startedAt = $sw.Elapsed.TotalSeconds; $sync.limitS = $scn.limitS
     $sync.clientError = ''; $sync.runState = ''; $sync.runWhy = ''; $sync.runDone = -1; $sync.pausedFor = ''; $sync.simNow = [double][MachineSim]::Now
     $sync.tl = [int][MachineSim]::Timeline.Count; $sync.tl0 = [int][MachineSim]::Timeline.Count; $sync.armed = [bool]$script:machineState.armed; $sync.wdog = [bool][MachineSim]::Wdog
+    $sync.timingLib = $timingLibText
+    $sync.info = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    $sync.freezeAtZ = $false; $sync.zLatched = $false; $sync.freeze = $false
     foreach ($k in $scn.data.Keys) { $sync[$k] = $scn.data[$k] }
     # What the client may read of the controllers' traffic (copies the main thread makes, as the model is not thread safe): every frame each
     # board was sent, and every command the ZMC was sent that is not a query. And the wall time of the first stop frame to each board and
-    # of the ZMC's RAPIDSTOP(2) after the client marked the instant it sent its STOP ($sync.stopSentAt), for the 100 ms bound.
+    # of the ZMC's RAPIDSTOP(2) after the client marked the instant it sent its STOP ($sync.stopSentAt), for the timing bound.
     $sync.headLog = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
     $sync.gantryLog = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
     $sync.zmcLog = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
@@ -254,6 +293,7 @@ $runScenario = {
         $line = $scn.name + ": " + $rr.name
         if ($rr.ok) { Check $true $line } else { Check $false ($line + $(if ($rr.detail) { " (" + $rr.detail + ")" } else { "" })) }
     }
+    foreach ($ii in @($sync.info.ToArray())) { "info: " + $scn.name + ": " + $ii }
     Check ($sync.results.Count -ge 3) ($scn.name + ": the client recorded its checks (" + $sync.results.Count + ")")
     Check ($null -eq $loopError -and -not $sync.timedOut -and $sync.clientError -eq '') ($scn.name + ": the loop ended with its listener, the client ended without an error and the scenario was not cut by its time limit" + $(if ($null -ne $loopError -or $sync.timedOut -or $sync.clientError -ne '') { " - loop=[$loopError] client=[$($sync.clientError)] timedOut=$($sync.timedOut)" } else { "" }))
     Check-Clean (Get-SimViolations) ($scn.name + ": the model's monitors saw nothing")
@@ -439,13 +479,14 @@ Check ([MachineSim]::VacuumOpens -eq 0 -and [MachineSim]::BlowOpens -eq 0 -and [
 # =====================================================================================================================
 # (3) STOP during a run, under a poll storm
 # =====================================================================================================================
-$scn = @{ name = 'storm'; world = @{}; limitS = 120; data = @{ plan = (Get-PlanText 1 12 4 $false); uid = $uidOf }; client = @'
+$scn = @{ name = 'storm'; world = @{}; limitS = 120; data = @{ plan = (Get-PlanText 1 12 4 $false); uid = $uidOf; freezeAtZ = $true }; client = @'
+$bound = Measure-Bound
 $storm = Start-Storm 30
 $s = Call 'POST' '/api/run/start' $sync.plan
 Rec '(3) a run is started with a console polling every 30 ms' ($s.code -eq 200 -and $null -eq $s.json.error -and $s.json.run.state -eq 'running') (Describe $s)
-$ok = WaitFor { $b = RunBlock; $null -ne $b -and [int]$b.done -ge 1 -and (@('z_pick', 'z_place') -contains [string]$b.current.op) } 60000
+$ok = WaitFor { [bool]$sync.zLatched } 60000
 $pre = $storm.st
-Rec '(3) one placement is done and a nozzle is on its way down or up when the STOP comes, and the storm is being answered (polls sent/answered/failed in the detail)' ($ok -and [int]$pre.ok -ge 10 -and [int]$pre.fail -eq 0) ("polls sent $($pre.sent) ok $($pre.ok) fail $($pre.fail), done $($sync.runDone)")
+Rec '(3) one placement is done and a nozzle is on its way down or up when the STOP comes (latched by the model''s tick, which then holds the model still until the STOP is carried out), and the storm is being answered (polls sent/answered/failed in the detail)' ($ok -and [int]$pre.ok -ge 10 -and [int]$pre.fail -eq 0) ("polls sent $($pre.sent) ok $($pre.ok) fail $($pre.fail), done $($sync.runDone)")
 $sync.stopSentAt = NowMs
 $st = Call 'POST' '/api/stop'
 $ok = WaitFor { [string]$sync.runState -eq 'stopped' } 15000
@@ -453,7 +494,8 @@ WaitTicks 6 | Out-Null
 $kst = Stop-Storm $storm
 $t0 = [double]$sync.stopSentAt; $h = $sync.head106At; $g = $sync.gantry101nAt; $z = $sync.rapidAt
 $dh = $(if ($null -ne $h) { [Math]::Round($h - $t0, 1) } else { 'never' }); $dg = $(if ($null -ne $g) { [Math]::Round($g - $t0, 1) } else { 'never' }); $dz = $(if ($null -ne $z) { [Math]::Round($z - $t0, 1) } else { 'never' })
-Rec ("(3) the head board's 106r, the gantry board's 101n and the ZMC's RAPIDSTOP(2) each left within 100 ms of the STOP being sent, into the storm (106r +" + $dh + " ms, 101n +" + $dg + " ms, RAPIDSTOP +" + $dz + " ms, the answer +" + [Math]::Round($st.t1 - $t0, 1) + " ms)") ($null -ne $h -and $null -ne $g -and $null -ne $z -and ($h - $t0) -lt 100 -and ($g - $t0) -lt 100 -and ($z - $t0) -lt 100) "106r $dh, 101n $dg, RAPIDSTOP $dz"
+Info ("the STOP into the storm: 106r +" + $dh + " ms, 101n +" + $dg + " ms, RAPIDSTOP +" + $dz + " ms, the answer +" + [Math]::Round($st.t1 - $t0, 1) + " ms, against a bound of " + [Math]::Round($bound) + " ms")
+Rec "(3) the head board's 106r, the gantry board's 101n and the ZMC's RAPIDSTOP(2) each left within the timing bound of the STOP being sent, into the storm" ($null -ne $h -and $null -ne $g -and $null -ne $z -and ($h - $t0) -lt $bound -and ($g - $t0) -lt $bound -and ($z - $t0) -lt $bound) "106r $dh, 101n $dg, RAPIDSTOP $dz, bound $bound"
 Rec '(3) the board frames left before the RAPIDSTOP(2), as the stop core orders them' ($null -ne $h -and $null -ne $g -and $null -ne $z -and $h -le $z -and $g -le $z) "106r $dh, 101n $dg, RAPIDSTOP $dz"
 Rec '(3) the STOP is answered 200 with no error, and the answer says the run is stopped and the machine disarmed (the page is not told running by the answer to the STOP)' ($ok -and $st.code -eq 200 -and $null -eq $st.json.error -and $st.json.run.state -eq 'stopped' -and $st.json.armed -eq $false) (Describe $st)
 Rec '(3) the storm went on being answered through the STOP: no poll failed or timed out' ([int]$kst.fail -eq 0 -and [int]$kst.ok -ge 10) ("polls sent $($kst.sent) ok $($kst.ok) fail $($kst.fail)")
@@ -469,12 +511,13 @@ Check-Stopped 'storm' 'software_stop'
 # =====================================================================================================================
 # (4) The second stop door, and a disarm
 # =====================================================================================================================
-$scn = @{ name = 'door'; world = @{}; limitS = 120; data = @{ plan = (Get-PlanText 1 12 4 $false); uid = $uidOf }; client = @'
+$scn = @{ name = 'door'; world = @{}; limitS = 120; data = @{ plan = (Get-PlanText 1 12 4 $false); uid = $uidOf; freezeAtZ = $true }; client = @'
+$bound = Measure-Bound
 $storm = Start-Storm 30
 $s = Call 'POST' '/api/run/start' $sync.plan
 Rec '(4) a run is started with a console polling every 30 ms' ($s.code -eq 200 -and $null -eq $s.json.error -and $s.json.run.state -eq 'running') (Describe $s)
-$ok = WaitFor { $b = RunBlock; $null -ne $b -and [int]$b.done -ge 1 -and (@('z_pick', 'z_place') -contains [string]$b.current.op) } 60000
-Rec '(4) a placement is done and a nozzle is moving when the second stop door takes a STOP' $ok ("done $($sync.runDone)")
+$ok = WaitFor { [bool]$sync.zLatched } 60000
+Rec '(4) a placement is done and a nozzle is moving (latched by the model''s tick, which holds the model still) when the second stop door takes a STOP' $ok ("done $($sync.runDone)")
 # The door accepts a STOP on its own thread in the real server and sends its board frames there and then; here the test hands it the
 # instant (the tick of the main thread calls the door's own function, Invoke-SentinelDoor), and the main thread carries the stop out at
 # the top of its next pass (Invoke-SentinelStopOutside), whatever else it is serving.
@@ -485,7 +528,8 @@ WaitTicks 6 | Out-Null
 $kst = Stop-Storm $storm
 $t0 = [double]$sync.stopSentAt; $h = $sync.head106At; $g = $sync.gantry101nAt; $z = $sync.rapidAt
 $dh = $(if ($null -ne $h) { [Math]::Round($h - $t0, 1) } else { 'never' }); $dg = $(if ($null -ne $g) { [Math]::Round($g - $t0, 1) } else { 'never' }); $dz = $(if ($null -ne $z) { [Math]::Round($z - $t0, 1) } else { 'never' })
-Rec ("(4) the door's STOP reached the executor: the run is stopped, and the door's board frames and the stop core's RAPIDSTOP(2) all left within 100 ms (106r +" + $dh + " ms, 101n +" + $dg + " ms, RAPIDSTOP +" + $dz + " ms)") ($ok -and $null -ne $h -and $null -ne $g -and $null -ne $z -and ($h - $t0) -lt 100 -and ($g - $t0) -lt 100 -and ($z - $t0) -lt 100) "106r $dh, 101n $dg, RAPIDSTOP $dz"
+Info ("the door's STOP: 106r +" + $dh + " ms, 101n +" + $dg + " ms, RAPIDSTOP +" + $dz + " ms, against a bound of " + [Math]::Round($bound) + " ms")
+Rec "(4) the door's STOP reached the executor: the run is stopped, and the door's board frames and the stop core's RAPIDSTOP(2) all left within the timing bound" ($ok -and $null -ne $h -and $null -ne $g -and $null -ne $z -and ($h - $t0) -lt $bound -and ($g - $t0) -lt $bound -and ($z - $t0) -lt $bound) "106r $dh, 101n $dg, RAPIDSTOP $dz, bound $bound"
 Rec '(4) the door sent its board frames first and the main thread''s RAPIDSTOP(2) came after them' ($null -ne $h -and $null -ne $g -and $null -ne $z -and $h -le $z -and $g -le $z) "106r $dh, 101n $dg, RAPIDSTOP $dz"
 $b = RunBlock
 Rec '(4) the status says: stopped, by the door (code sentinel_stop), and the machine is disarmed' ($b.state -eq 'stopped' -and $b.why.code -eq 'sentinel_stop' -and (Call 'GET' '/api/status').json.armed -eq $false) ($b | ConvertTo-Json -Compress -Depth 3)
@@ -494,18 +538,20 @@ Rec '(4) the storm was answered through it' ([int]$kst.fail -eq 0 -and [int]$kst
 . $runScenario
 Check-Stopped 'door' 'sentinel_stop'
 
-$scn = @{ name = 'disarm'; world = @{}; limitS = 120; data = @{ plan = (Get-PlanText 1 12 4 $false); uid = $uidOf }; client = @'
+$scn = @{ name = 'disarm'; world = @{}; limitS = 120; data = @{ plan = (Get-PlanText 1 12 4 $false); uid = $uidOf; freezeAtZ = $true }; client = @'
+$bound = Measure-Bound
 $ka = Start-Storm 250
 $s = Call 'POST' '/api/run/start' $sync.plan
 Rec '(4) a run is started' ($s.code -eq 200 -and $null -eq $s.json.error -and $s.json.run.state -eq 'running') (Describe $s)
-$ok = WaitFor { $b = RunBlock; $null -ne $b -and [int]$b.done -ge 1 -and (@('z_pick', 'z_place') -contains [string]$b.current.op) } 60000
-Rec '(4) a placement is done and a nozzle is moving when the disarm comes' $ok ("done $($sync.runDone)")
+$ok = WaitFor { [bool]$sync.zLatched } 60000
+Rec '(4) a placement is done and a nozzle is moving (latched by the model''s tick, which holds the model still) when the disarm comes' $ok ("done $($sync.runDone)")
 $sync.stopSentAt = NowMs
 $d = Call 'POST' '/api/arm?on=0'
 $ok = WaitFor { [string]$sync.runState -eq 'stopped' } 15000
 WaitTicks 6 | Out-Null
 $t0 = [double]$sync.stopSentAt; $z = $sync.rapidAt
-Rec '(4) POST /api/arm?on=0 (the launcher''s window-close disarm) is a STOP: answered 200 with the machine disarmed and the run stopped, and the RAPIDSTOP(2) left within 100 ms' ($ok -and $d.code -eq 200 -and $null -eq $d.json.error -and $d.json.armed -eq $false -and $d.json.run.state -eq 'stopped' -and $null -ne $z -and ($z - $t0) -lt 100) ((Describe $d) + " RAPIDSTOP +" + $(if ($null -ne $z) { [Math]::Round($z - $t0, 1) } else { 'never' }))
+Info ("the disarm: RAPIDSTOP +" + $(if ($null -ne $z) { [Math]::Round($z - $t0, 1) } else { 'never' }) + " ms, against a bound of " + [Math]::Round($bound) + " ms")
+Rec '(4) POST /api/arm?on=0 (the launcher''s window-close disarm) is a STOP: answered 200 with the machine disarmed and the run stopped, and the RAPIDSTOP(2) left within the timing bound' ($ok -and $d.code -eq 200 -and $null -eq $d.json.error -and $d.json.armed -eq $false -and $d.json.run.state -eq 'stopped' -and $null -ne $z -and ($z - $t0) -lt $bound) ((Describe $d) + " RAPIDSTOP +" + $(if ($null -ne $z) { [Math]::Round($z - $t0, 1) } else { 'never' }) + ", bound $bound")
 $b = RunBlock
 Rec '(4) the status says the run is stopped with the cause operator_disarm' ($b.state -eq 'stopped' -and $b.why.code -eq 'operator_disarm') ($b | ConvertTo-Json -Compress -Depth 3)
 $d2 = Call 'POST' '/api/arm?on=0'

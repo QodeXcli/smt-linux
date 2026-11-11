@@ -1,0 +1,773 @@
+; P8_eth_while_pulsing.il.txt   Ethernet while pulsing: long bounded pulse trains on up to 16 axes, plus a torn-write counter.   BENCH PROGRAM. NOT COMPILED, NOT RUN. UNVERIFIED ON THE CLONE. TEMPLATE
+; TEMPLATE: THIS FILE HAS NO EXECUTABLE LINES ON PURPOSE. DO NOT DOWNLOAD IT AS IT STANDS.
+;   Every instruction line starts with ';TPL '. Entered into GX Works2 as it stands (comments stripped) the file is an EMPTY
+;   program. The reason: the pulse pin(s) of this board are UNKNOWN. The seller's manual has not named them yet.
+;   To fill it in (a person with the seller's manual in hand):
+;     1. Replace every <<TOKEN>> (list below) by the device the manual names. A line that still contains '<<' is refused by
+;        GX Works2 on purpose.
+;     2. Remove the prefix:  sed -e 's/^;TPL //' P8_eth_while_pulsing.il.txt > filled.il.txt
+;     3. Strip comments and blank lines as ladder/LADDER-README.md section 2 says, then enter the result.
+;   Pulse pin candidates: try Y0, Y1, Y2, ... in the order the seller's manual gives. Y numbers are OCTAL: after Y7 comes Y10.
+;   A real FX3U drives PLSY only from Y0, Y1, Y2 (transistor outputs). Whether this clone does the same is UNKNOWN.
+; STATUS (read first):
+;   - NOT compiled in GX Works2 and NOT run on any PLC or on the clone board. No PLC and no GX Works2 existed where this file was
+;     written. Offline evidence is a Python model of this exact text, written by the same author (see INDEX.md). It says nothing
+;     about the clone.
+;   - Standard FX3U instruction names only. Whether the clone accepts each one, and how it behaves, is UNKNOWN. Every part that
+;     depends on clone behaviour is marked CLONE-DEPENDENT.
+;   - DECIDED, NOT FITTED, NOT POWERED. The PLC is on the bench alone. Nothing of the machine is connected to it.
+;   - Not a safety function. It runs on an uncertified device with opaque firmware. The E-stop still needs a person.
+;   - Format: ';' starts an annotation (not typed into GX Works2). One instruction per line. A rung is the run of lines between two
+;     rung comments. The ladder sketch above each rung is drawn from the instruction lines. Entry steps: ladder/LADDER-README.md
+;     section 2. Cards (Persian): bench/BENCH-FA.md.
+; Tags: CONFIRMED (with source), INFERRED, GUESS, UNKNOWN, CLONE-DEPENDENT. Nothing in this file is CONFIRMED on the clone.
+; TOKENS:
+;   <<PUL_00>> .. <<PUL_15>>  the pulse output point of axis 0..15 (axes 0-7 = Z1-Z8, axes 8-15 = R1-R8: the assignment is only a
+;                            convention of this bench kit). From the seller's manual. Every one must be a different point.
+;   <<DIR_00>> .. <<DIR_15>>  the direction output point of axis 0..15. From the seller's manual. Every one must be a different point.
+; PURPOSE: keep many axes pulsing for a known time while head-plc/tools/plc_probe.py measures round-trip time and connection counts (card T9).
+;   The torn-write counter is the PLC side of a torn-write test; the writer that feeds it is NOT part of this kit (plc_probe.py is read-only).
+; DRIVES: the 16 pins you put into <<PUL_00>>..<<PUL_15>> and <<DIR_00>>..<<DIR_15>>. NOTHING IS CONNECTED TO THE HEADERS except measuring
+;   instruments. No Y40-Y75 point is written. No driver, no motor.
+; HOW TO USE:
+;   1. Fill the template (header), download, RUN. D60 = 1: axis 0 only. Nothing pulses until M10 is written to 1.
+;   START DEFINITION: 'start' means write 1 into M10 ONCE (Device test, Modify device value; menu names UNVERIFIED, BENCH-FA.md 12.1 step 9).
+;      Do NOT use a forced registration or anything that holds a value against the program: it defeats 'RST M10', so the pass can repeat
+;      and the ABORT bit cannot clear M10. If a run repeats, cancel the force, then write M10 = 0.
+;   2. Table per axis a at D1000 + 8a: +0/+1 frequency (Hz), +2/+3 pulse count. Defaults 10 kHz and 600000 pulses = 60 s per axis.
+;      D60 enable mask, D61 direction mask, D62 window in 100 ms units (default 600 = 60 s, clamp 1..3000 = 5 minutes).
+;   3. All enabled axes start together when M10 is written to 1. M12 ON stops every axis in that scan. One run per M10.
+;   4. While it runs: python3 -I plc_probe.py latency ... (card T9). D0 grows every scan, so two reads of D0 and the time between them
+;      give the scan rate during pulsing.
+;   5. Torn-write counter: a writer must write the two words D100 and D101 as ONE block, always (A, NOT A). Each scan the PLC checks
+;      D100 XOR D101 = 0xFFFF. D103 counts violations, D104 counts checks. There is no such writer in this kit: row T9-xx stays NOT TESTED.
+;   6. Hard bounds: count per axis 1..4,000,000, frequency 1..400,000 Hz, window 1..3000, the manual abort M12 and the RUN/STOP switch.
+; DEVICES:
+;   D0-D1 scan counter. D50 burst clock (100 ms). D60 enable mask. D61 direction mask. D62 window. D65 aborts. D200 boot counter.
+;   D100 D101 torn-write pair. D102 their XOR. D103 torn count. D104 checks. D1000-D1127 axis table. M10 GO. M12 ABORT. M13 start pulse.
+;   M20 window open. M304-M319 enable bits. M320-M335 direction bits. M336-M351 drive bits. T0 burst clock (CLONE-DEPENDENT: unit).
+
+; R0001 [P8] FIRST SCAN: counters, window 60 s, only axis 0 enabled, torn pair consistent, everything disarmed (CLONE-DEPENDENT: M8002)
+;   |--[ M8002 ]--+-[INC D200]-----+
+;   |             +-[MOV K1 D60]---+
+;   |             +-[MOV K0 D61]---+
+;   |             +-[MOV K600 D62]-+
+;   |             +-[MOV K0 D65]---+
+;   |             +-[MOV K0 D50]---+
+;   |             +-[MOV K0 D100]--+
+;   |             +-[MOV K-1 D101]-+
+;   |             +-[MOV K0 D103]--+
+;   |             +-[MOV K0 D104]--+
+;   |             +-(RST M10 )-----+
+;   |             +-(RST M12 )-----+
+;   |             +-(RST M20 )-----+
+;TPL LD M8002
+;TPL INC D200
+;TPL MOV K1 D60
+;TPL MOV K0 D61
+;TPL MOV K600 D62
+;TPL MOV K0 D65
+;TPL MOV K0 D50
+;TPL MOV K0 D100
+;TPL MOV K-1 D101
+;TPL MOV K0 D103
+;TPL MOV K0 D104
+;TPL RST M10
+;TPL RST M12
+;TPL RST M20
+
+; R0002 [P8] FIRST SCAN: every axis table row gets 10 kHz and 600000 pulses (16 x 2 instructions)
+;   |--[ M8002 ]--[ for each axis a = 0..15: DMOV K10000 D(1000+8a), DMOV K600000 D(1002+8a) ]   (32 instructions)
+;TPL LD M8002
+;TPL DMOV K10000 D1000
+;TPL DMOV K600000 D1002
+;TPL DMOV K10000 D1008
+;TPL DMOV K600000 D1010
+;TPL DMOV K10000 D1016
+;TPL DMOV K600000 D1018
+;TPL DMOV K10000 D1024
+;TPL DMOV K600000 D1026
+;TPL DMOV K10000 D1032
+;TPL DMOV K600000 D1034
+;TPL DMOV K10000 D1040
+;TPL DMOV K600000 D1042
+;TPL DMOV K10000 D1048
+;TPL DMOV K600000 D1050
+;TPL DMOV K10000 D1056
+;TPL DMOV K600000 D1058
+;TPL DMOV K10000 D1064
+;TPL DMOV K600000 D1066
+;TPL DMOV K10000 D1072
+;TPL DMOV K600000 D1074
+;TPL DMOV K10000 D1080
+;TPL DMOV K600000 D1082
+;TPL DMOV K10000 D1088
+;TPL DMOV K600000 D1090
+;TPL DMOV K10000 D1096
+;TPL DMOV K600000 D1098
+;TPL DMOV K10000 D1104
+;TPL DMOV K600000 D1106
+;TPL DMOV K10000 D1112
+;TPL DMOV K600000 D1114
+;TPL DMOV K10000 D1120
+;TPL DMOV K600000 D1122
+
+; R0003 [P8] clamp the window: at most 3000 (5 minutes)
+;   |--[D62 > K3000 ]--[MOV K3000 D62]
+;TPL LD> D62 K3000
+;TPL MOV K3000 D62
+
+; R0004 [P8] clamp the window: at least 1
+;   |--[D62 < K1 ]--[MOV K1 D62]
+;TPL LD< D62 K1
+;TPL MOV K1 D62
+
+; R0005 [P8] axis 00: clamp frequency: at most 400000 Hz
+;   |--[D1000 D> K400000 ]--[DMOV K400000 D1000]
+;TPL LDD> D1000 K400000
+;TPL DMOV K400000 D1000
+
+; R0006 [P8] axis 00: clamp frequency: at least 1 Hz
+;   |--[D1000 D< K1 ]--[DMOV K1 D1000]
+;TPL LDD< D1000 K1
+;TPL DMOV K1 D1000
+
+; R0007 [P8] axis 00: clamp pulse count: at most 4000000 (the hard bound)
+;   |--[D1002 D> K4000000 ]--[DMOV K4000000 D1002]
+;TPL LDD> D1002 K4000000
+;TPL DMOV K4000000 D1002
+
+; R0008 [P8] axis 00: clamp pulse count: at least 1 (0 means endless output on an FX3U PLSY)
+;   |--[D1002 D< K1 ]--[DMOV K1 D1002]
+;TPL LDD< D1002 K1
+;TPL DMOV K1 D1002
+
+; R0009 [P8] axis 01: clamp frequency: at most 400000 Hz
+;   |--[D1008 D> K400000 ]--[DMOV K400000 D1008]
+;TPL LDD> D1008 K400000
+;TPL DMOV K400000 D1008
+
+; R0010 [P8] axis 01: clamp frequency: at least 1 Hz
+;   |--[D1008 D< K1 ]--[DMOV K1 D1008]
+;TPL LDD< D1008 K1
+;TPL DMOV K1 D1008
+
+; R0011 [P8] axis 01: clamp pulse count: at most 4000000 (the hard bound)
+;   |--[D1010 D> K4000000 ]--[DMOV K4000000 D1010]
+;TPL LDD> D1010 K4000000
+;TPL DMOV K4000000 D1010
+
+; R0012 [P8] axis 01: clamp pulse count: at least 1 (0 means endless output on an FX3U PLSY)
+;   |--[D1010 D< K1 ]--[DMOV K1 D1010]
+;TPL LDD< D1010 K1
+;TPL DMOV K1 D1010
+
+; R0013 [P8] axis 02: clamp frequency: at most 400000 Hz
+;   |--[D1016 D> K400000 ]--[DMOV K400000 D1016]
+;TPL LDD> D1016 K400000
+;TPL DMOV K400000 D1016
+
+; R0014 [P8] axis 02: clamp frequency: at least 1 Hz
+;   |--[D1016 D< K1 ]--[DMOV K1 D1016]
+;TPL LDD< D1016 K1
+;TPL DMOV K1 D1016
+
+; R0015 [P8] axis 02: clamp pulse count: at most 4000000 (the hard bound)
+;   |--[D1018 D> K4000000 ]--[DMOV K4000000 D1018]
+;TPL LDD> D1018 K4000000
+;TPL DMOV K4000000 D1018
+
+; R0016 [P8] axis 02: clamp pulse count: at least 1 (0 means endless output on an FX3U PLSY)
+;   |--[D1018 D< K1 ]--[DMOV K1 D1018]
+;TPL LDD< D1018 K1
+;TPL DMOV K1 D1018
+
+; R0017 [P8] axis 03: clamp frequency: at most 400000 Hz
+;   |--[D1024 D> K400000 ]--[DMOV K400000 D1024]
+;TPL LDD> D1024 K400000
+;TPL DMOV K400000 D1024
+
+; R0018 [P8] axis 03: clamp frequency: at least 1 Hz
+;   |--[D1024 D< K1 ]--[DMOV K1 D1024]
+;TPL LDD< D1024 K1
+;TPL DMOV K1 D1024
+
+; R0019 [P8] axis 03: clamp pulse count: at most 4000000 (the hard bound)
+;   |--[D1026 D> K4000000 ]--[DMOV K4000000 D1026]
+;TPL LDD> D1026 K4000000
+;TPL DMOV K4000000 D1026
+
+; R0020 [P8] axis 03: clamp pulse count: at least 1 (0 means endless output on an FX3U PLSY)
+;   |--[D1026 D< K1 ]--[DMOV K1 D1026]
+;TPL LDD< D1026 K1
+;TPL DMOV K1 D1026
+
+; R0021 [P8] axis 04: clamp frequency: at most 400000 Hz
+;   |--[D1032 D> K400000 ]--[DMOV K400000 D1032]
+;TPL LDD> D1032 K400000
+;TPL DMOV K400000 D1032
+
+; R0022 [P8] axis 04: clamp frequency: at least 1 Hz
+;   |--[D1032 D< K1 ]--[DMOV K1 D1032]
+;TPL LDD< D1032 K1
+;TPL DMOV K1 D1032
+
+; R0023 [P8] axis 04: clamp pulse count: at most 4000000 (the hard bound)
+;   |--[D1034 D> K4000000 ]--[DMOV K4000000 D1034]
+;TPL LDD> D1034 K4000000
+;TPL DMOV K4000000 D1034
+
+; R0024 [P8] axis 04: clamp pulse count: at least 1 (0 means endless output on an FX3U PLSY)
+;   |--[D1034 D< K1 ]--[DMOV K1 D1034]
+;TPL LDD< D1034 K1
+;TPL DMOV K1 D1034
+
+; R0025 [P8] axis 05: clamp frequency: at most 400000 Hz
+;   |--[D1040 D> K400000 ]--[DMOV K400000 D1040]
+;TPL LDD> D1040 K400000
+;TPL DMOV K400000 D1040
+
+; R0026 [P8] axis 05: clamp frequency: at least 1 Hz
+;   |--[D1040 D< K1 ]--[DMOV K1 D1040]
+;TPL LDD< D1040 K1
+;TPL DMOV K1 D1040
+
+; R0027 [P8] axis 05: clamp pulse count: at most 4000000 (the hard bound)
+;   |--[D1042 D> K4000000 ]--[DMOV K4000000 D1042]
+;TPL LDD> D1042 K4000000
+;TPL DMOV K4000000 D1042
+
+; R0028 [P8] axis 05: clamp pulse count: at least 1 (0 means endless output on an FX3U PLSY)
+;   |--[D1042 D< K1 ]--[DMOV K1 D1042]
+;TPL LDD< D1042 K1
+;TPL DMOV K1 D1042
+
+; R0029 [P8] axis 06: clamp frequency: at most 400000 Hz
+;   |--[D1048 D> K400000 ]--[DMOV K400000 D1048]
+;TPL LDD> D1048 K400000
+;TPL DMOV K400000 D1048
+
+; R0030 [P8] axis 06: clamp frequency: at least 1 Hz
+;   |--[D1048 D< K1 ]--[DMOV K1 D1048]
+;TPL LDD< D1048 K1
+;TPL DMOV K1 D1048
+
+; R0031 [P8] axis 06: clamp pulse count: at most 4000000 (the hard bound)
+;   |--[D1050 D> K4000000 ]--[DMOV K4000000 D1050]
+;TPL LDD> D1050 K4000000
+;TPL DMOV K4000000 D1050
+
+; R0032 [P8] axis 06: clamp pulse count: at least 1 (0 means endless output on an FX3U PLSY)
+;   |--[D1050 D< K1 ]--[DMOV K1 D1050]
+;TPL LDD< D1050 K1
+;TPL DMOV K1 D1050
+
+; R0033 [P8] axis 07: clamp frequency: at most 400000 Hz
+;   |--[D1056 D> K400000 ]--[DMOV K400000 D1056]
+;TPL LDD> D1056 K400000
+;TPL DMOV K400000 D1056
+
+; R0034 [P8] axis 07: clamp frequency: at least 1 Hz
+;   |--[D1056 D< K1 ]--[DMOV K1 D1056]
+;TPL LDD< D1056 K1
+;TPL DMOV K1 D1056
+
+; R0035 [P8] axis 07: clamp pulse count: at most 4000000 (the hard bound)
+;   |--[D1058 D> K4000000 ]--[DMOV K4000000 D1058]
+;TPL LDD> D1058 K4000000
+;TPL DMOV K4000000 D1058
+
+; R0036 [P8] axis 07: clamp pulse count: at least 1 (0 means endless output on an FX3U PLSY)
+;   |--[D1058 D< K1 ]--[DMOV K1 D1058]
+;TPL LDD< D1058 K1
+;TPL DMOV K1 D1058
+
+; R0037 [P8] axis 08: clamp frequency: at most 400000 Hz
+;   |--[D1064 D> K400000 ]--[DMOV K400000 D1064]
+;TPL LDD> D1064 K400000
+;TPL DMOV K400000 D1064
+
+; R0038 [P8] axis 08: clamp frequency: at least 1 Hz
+;   |--[D1064 D< K1 ]--[DMOV K1 D1064]
+;TPL LDD< D1064 K1
+;TPL DMOV K1 D1064
+
+; R0039 [P8] axis 08: clamp pulse count: at most 4000000 (the hard bound)
+;   |--[D1066 D> K4000000 ]--[DMOV K4000000 D1066]
+;TPL LDD> D1066 K4000000
+;TPL DMOV K4000000 D1066
+
+; R0040 [P8] axis 08: clamp pulse count: at least 1 (0 means endless output on an FX3U PLSY)
+;   |--[D1066 D< K1 ]--[DMOV K1 D1066]
+;TPL LDD< D1066 K1
+;TPL DMOV K1 D1066
+
+; R0041 [P8] axis 09: clamp frequency: at most 400000 Hz
+;   |--[D1072 D> K400000 ]--[DMOV K400000 D1072]
+;TPL LDD> D1072 K400000
+;TPL DMOV K400000 D1072
+
+; R0042 [P8] axis 09: clamp frequency: at least 1 Hz
+;   |--[D1072 D< K1 ]--[DMOV K1 D1072]
+;TPL LDD< D1072 K1
+;TPL DMOV K1 D1072
+
+; R0043 [P8] axis 09: clamp pulse count: at most 4000000 (the hard bound)
+;   |--[D1074 D> K4000000 ]--[DMOV K4000000 D1074]
+;TPL LDD> D1074 K4000000
+;TPL DMOV K4000000 D1074
+
+; R0044 [P8] axis 09: clamp pulse count: at least 1 (0 means endless output on an FX3U PLSY)
+;   |--[D1074 D< K1 ]--[DMOV K1 D1074]
+;TPL LDD< D1074 K1
+;TPL DMOV K1 D1074
+
+; R0045 [P8] axis 10: clamp frequency: at most 400000 Hz
+;   |--[D1080 D> K400000 ]--[DMOV K400000 D1080]
+;TPL LDD> D1080 K400000
+;TPL DMOV K400000 D1080
+
+; R0046 [P8] axis 10: clamp frequency: at least 1 Hz
+;   |--[D1080 D< K1 ]--[DMOV K1 D1080]
+;TPL LDD< D1080 K1
+;TPL DMOV K1 D1080
+
+; R0047 [P8] axis 10: clamp pulse count: at most 4000000 (the hard bound)
+;   |--[D1082 D> K4000000 ]--[DMOV K4000000 D1082]
+;TPL LDD> D1082 K4000000
+;TPL DMOV K4000000 D1082
+
+; R0048 [P8] axis 10: clamp pulse count: at least 1 (0 means endless output on an FX3U PLSY)
+;   |--[D1082 D< K1 ]--[DMOV K1 D1082]
+;TPL LDD< D1082 K1
+;TPL DMOV K1 D1082
+
+; R0049 [P8] axis 11: clamp frequency: at most 400000 Hz
+;   |--[D1088 D> K400000 ]--[DMOV K400000 D1088]
+;TPL LDD> D1088 K400000
+;TPL DMOV K400000 D1088
+
+; R0050 [P8] axis 11: clamp frequency: at least 1 Hz
+;   |--[D1088 D< K1 ]--[DMOV K1 D1088]
+;TPL LDD< D1088 K1
+;TPL DMOV K1 D1088
+
+; R0051 [P8] axis 11: clamp pulse count: at most 4000000 (the hard bound)
+;   |--[D1090 D> K4000000 ]--[DMOV K4000000 D1090]
+;TPL LDD> D1090 K4000000
+;TPL DMOV K4000000 D1090
+
+; R0052 [P8] axis 11: clamp pulse count: at least 1 (0 means endless output on an FX3U PLSY)
+;   |--[D1090 D< K1 ]--[DMOV K1 D1090]
+;TPL LDD< D1090 K1
+;TPL DMOV K1 D1090
+
+; R0053 [P8] axis 12: clamp frequency: at most 400000 Hz
+;   |--[D1096 D> K400000 ]--[DMOV K400000 D1096]
+;TPL LDD> D1096 K400000
+;TPL DMOV K400000 D1096
+
+; R0054 [P8] axis 12: clamp frequency: at least 1 Hz
+;   |--[D1096 D< K1 ]--[DMOV K1 D1096]
+;TPL LDD< D1096 K1
+;TPL DMOV K1 D1096
+
+; R0055 [P8] axis 12: clamp pulse count: at most 4000000 (the hard bound)
+;   |--[D1098 D> K4000000 ]--[DMOV K4000000 D1098]
+;TPL LDD> D1098 K4000000
+;TPL DMOV K4000000 D1098
+
+; R0056 [P8] axis 12: clamp pulse count: at least 1 (0 means endless output on an FX3U PLSY)
+;   |--[D1098 D< K1 ]--[DMOV K1 D1098]
+;TPL LDD< D1098 K1
+;TPL DMOV K1 D1098
+
+; R0057 [P8] axis 13: clamp frequency: at most 400000 Hz
+;   |--[D1104 D> K400000 ]--[DMOV K400000 D1104]
+;TPL LDD> D1104 K400000
+;TPL DMOV K400000 D1104
+
+; R0058 [P8] axis 13: clamp frequency: at least 1 Hz
+;   |--[D1104 D< K1 ]--[DMOV K1 D1104]
+;TPL LDD< D1104 K1
+;TPL DMOV K1 D1104
+
+; R0059 [P8] axis 13: clamp pulse count: at most 4000000 (the hard bound)
+;   |--[D1106 D> K4000000 ]--[DMOV K4000000 D1106]
+;TPL LDD> D1106 K4000000
+;TPL DMOV K4000000 D1106
+
+; R0060 [P8] axis 13: clamp pulse count: at least 1 (0 means endless output on an FX3U PLSY)
+;   |--[D1106 D< K1 ]--[DMOV K1 D1106]
+;TPL LDD< D1106 K1
+;TPL DMOV K1 D1106
+
+; R0061 [P8] axis 14: clamp frequency: at most 400000 Hz
+;   |--[D1112 D> K400000 ]--[DMOV K400000 D1112]
+;TPL LDD> D1112 K400000
+;TPL DMOV K400000 D1112
+
+; R0062 [P8] axis 14: clamp frequency: at least 1 Hz
+;   |--[D1112 D< K1 ]--[DMOV K1 D1112]
+;TPL LDD< D1112 K1
+;TPL DMOV K1 D1112
+
+; R0063 [P8] axis 14: clamp pulse count: at most 4000000 (the hard bound)
+;   |--[D1114 D> K4000000 ]--[DMOV K4000000 D1114]
+;TPL LDD> D1114 K4000000
+;TPL DMOV K4000000 D1114
+
+; R0064 [P8] axis 14: clamp pulse count: at least 1 (0 means endless output on an FX3U PLSY)
+;   |--[D1114 D< K1 ]--[DMOV K1 D1114]
+;TPL LDD< D1114 K1
+;TPL DMOV K1 D1114
+
+; R0065 [P8] axis 15: clamp frequency: at most 400000 Hz
+;   |--[D1120 D> K400000 ]--[DMOV K400000 D1120]
+;TPL LDD> D1120 K400000
+;TPL DMOV K400000 D1120
+
+; R0066 [P8] axis 15: clamp frequency: at least 1 Hz
+;   |--[D1120 D< K1 ]--[DMOV K1 D1120]
+;TPL LDD< D1120 K1
+;TPL DMOV K1 D1120
+
+; R0067 [P8] axis 15: clamp pulse count: at most 4000000 (the hard bound)
+;   |--[D1122 D> K4000000 ]--[DMOV K4000000 D1122]
+;TPL LDD> D1122 K4000000
+;TPL DMOV K4000000 D1122
+
+; R0068 [P8] axis 15: clamp pulse count: at least 1 (0 means endless output on an FX3U PLSY)
+;   |--[D1122 D< K1 ]--[DMOV K1 D1122]
+;TPL LDD< D1122 K1
+;TPL DMOV K1 D1122
+
+; R0069 [P8] masks to bits: enable and direction (digit groups start at multiples of 8)
+;   |--[ M8000 ]--+-[MOV D60 K4M304]-+
+;   |             +-[MOV D61 K4M320]-+
+;TPL LD M8000
+;TPL MOV D60 K4M304
+;TPL MOV D61 K4M320
+
+; R0070 [P8] scan counter (32 bit). D0 is the word plc_probe.py reads at address 0: it must change while the PLC runs
+;   |--[ M8000 ]--[DINC D0]
+;TPL LD M8000
+;TPL DINC D0
+
+; R0071 [P8] torn-write check: D100 XOR D101 must be 0xFFFF (-1)
+;   |--[ M8000 ]--[WXOR D100 D101 D102]
+;TPL LD M8000
+;TPL WXOR D100 D101 D102
+
+; R0072 [P8] torn-write violation counter
+;   |--[D102 <> K-1 ]--[INC D103]
+;TPL LD<> D102 K-1
+;TPL INC D103
+
+; R0073 [P8] torn-write checks counter
+;   |--[ M8000 ]--[INC D104]
+;TPL LD M8000
+;TPL INC D104
+
+; R0074 [P8] ABORT: window closed (every drive contact drops), GO off, abort flag off, count it
+;   |--[ M12 ]--+-(RST M20 )-+
+;   |           +-(RST M10 )-+
+;   |           +-(RST M12 )-+
+;   |           +-[INC D65]--+
+;TPL LD M12
+;TPL RST M20
+;TPL RST M10
+;TPL RST M12
+;TPL INC D65
+
+; R0075 [P8] start edge: one-scan pulse when GO turns ON
+;   |--[ M10 ]--(PLS M13 )
+;TPL LD M10
+;TPL PLS M13
+
+; R0076 [P8] start: open the window, clock to 0 (only if not already open)
+;   |--[ M13 ]--[/M20 ]--+-(SET M20 )---+
+;   |                    +-[MOV K0 D50]-+
+;TPL LD M13
+;TPL ANI M20
+;TPL SET M20
+;TPL MOV K0 D50
+
+; R0077 [P8] burst clock: 100 ms self-resetting timer while the window is open; period = 100 ms plus one scan, so delays and the window run a few percent long when the scan is a few ms (CLONE-DEPENDENT: unit)
+;   |--[ M20 ]--[/T0 ]--(OUT T0 K1)
+;TPL LD M20
+;TPL ANI T0
+;TPL OUT T0 K1
+
+; R0078 [P8] burst clock counts ticks
+;   |--[ T0 ]--[INC D50]
+;TPL LD T0
+;TPL INC D50
+
+; R0079 [P8] window end: the hard time cap of the run. Window closed, GO cleared
+;   |--[ M20 ]--[D50 >= D62 ]--+-(RST M20 )-+
+;   |                          +-(RST M10 )-+
+;TPL LD M20
+;TPL AND>= D50 D62
+;TPL RST M20
+;TPL RST M10
+
+; R0080 [P8] axis 00 drive: window open and axis enabled
+;   |--[ M20 ]--[ M304 ]--( M336 )
+;TPL LD M20
+;TPL AND M304
+;TPL OUT M336
+
+; R0081 [P8] axis 00 pulses (CLONE-DEPENDENT: instruction, pin)
+;   |--[ M336 ]--[DPLSY D1000 D1002 <<PUL_00>>]
+;TPL LD M336
+;TPL DPLSY D1000 D1002 <<PUL_00>> ;CLONE-DEPENDENT
+
+; R0082 [P8] axis 00 direction
+;   |--[ M320 ]--( <<DIR_00>> )
+;TPL LD M320
+;TPL OUT <<DIR_00>> ;CLONE-DEPENDENT
+
+; R0083 [P8] axis 01 drive: window open and axis enabled
+;   |--[ M20 ]--[ M305 ]--( M337 )
+;TPL LD M20
+;TPL AND M305
+;TPL OUT M337
+
+; R0084 [P8] axis 01 pulses (CLONE-DEPENDENT: instruction, pin)
+;   |--[ M337 ]--[DPLSY D1008 D1010 <<PUL_01>>]
+;TPL LD M337
+;TPL DPLSY D1008 D1010 <<PUL_01>> ;CLONE-DEPENDENT
+
+; R0085 [P8] axis 01 direction
+;   |--[ M321 ]--( <<DIR_01>> )
+;TPL LD M321
+;TPL OUT <<DIR_01>> ;CLONE-DEPENDENT
+
+; R0086 [P8] axis 02 drive: window open and axis enabled
+;   |--[ M20 ]--[ M306 ]--( M338 )
+;TPL LD M20
+;TPL AND M306
+;TPL OUT M338
+
+; R0087 [P8] axis 02 pulses (CLONE-DEPENDENT: instruction, pin)
+;   |--[ M338 ]--[DPLSY D1016 D1018 <<PUL_02>>]
+;TPL LD M338
+;TPL DPLSY D1016 D1018 <<PUL_02>> ;CLONE-DEPENDENT
+
+; R0088 [P8] axis 02 direction
+;   |--[ M322 ]--( <<DIR_02>> )
+;TPL LD M322
+;TPL OUT <<DIR_02>> ;CLONE-DEPENDENT
+
+; R0089 [P8] axis 03 drive: window open and axis enabled
+;   |--[ M20 ]--[ M307 ]--( M339 )
+;TPL LD M20
+;TPL AND M307
+;TPL OUT M339
+
+; R0090 [P8] axis 03 pulses (CLONE-DEPENDENT: instruction, pin)
+;   |--[ M339 ]--[DPLSY D1024 D1026 <<PUL_03>>]
+;TPL LD M339
+;TPL DPLSY D1024 D1026 <<PUL_03>> ;CLONE-DEPENDENT
+
+; R0091 [P8] axis 03 direction
+;   |--[ M323 ]--( <<DIR_03>> )
+;TPL LD M323
+;TPL OUT <<DIR_03>> ;CLONE-DEPENDENT
+
+; R0092 [P8] axis 04 drive: window open and axis enabled
+;   |--[ M20 ]--[ M308 ]--( M340 )
+;TPL LD M20
+;TPL AND M308
+;TPL OUT M340
+
+; R0093 [P8] axis 04 pulses (CLONE-DEPENDENT: instruction, pin)
+;   |--[ M340 ]--[DPLSY D1032 D1034 <<PUL_04>>]
+;TPL LD M340
+;TPL DPLSY D1032 D1034 <<PUL_04>> ;CLONE-DEPENDENT
+
+; R0094 [P8] axis 04 direction
+;   |--[ M324 ]--( <<DIR_04>> )
+;TPL LD M324
+;TPL OUT <<DIR_04>> ;CLONE-DEPENDENT
+
+; R0095 [P8] axis 05 drive: window open and axis enabled
+;   |--[ M20 ]--[ M309 ]--( M341 )
+;TPL LD M20
+;TPL AND M309
+;TPL OUT M341
+
+; R0096 [P8] axis 05 pulses (CLONE-DEPENDENT: instruction, pin)
+;   |--[ M341 ]--[DPLSY D1040 D1042 <<PUL_05>>]
+;TPL LD M341
+;TPL DPLSY D1040 D1042 <<PUL_05>> ;CLONE-DEPENDENT
+
+; R0097 [P8] axis 05 direction
+;   |--[ M325 ]--( <<DIR_05>> )
+;TPL LD M325
+;TPL OUT <<DIR_05>> ;CLONE-DEPENDENT
+
+; R0098 [P8] axis 06 drive: window open and axis enabled
+;   |--[ M20 ]--[ M310 ]--( M342 )
+;TPL LD M20
+;TPL AND M310
+;TPL OUT M342
+
+; R0099 [P8] axis 06 pulses (CLONE-DEPENDENT: instruction, pin)
+;   |--[ M342 ]--[DPLSY D1048 D1050 <<PUL_06>>]
+;TPL LD M342
+;TPL DPLSY D1048 D1050 <<PUL_06>> ;CLONE-DEPENDENT
+
+; R0100 [P8] axis 06 direction
+;   |--[ M326 ]--( <<DIR_06>> )
+;TPL LD M326
+;TPL OUT <<DIR_06>> ;CLONE-DEPENDENT
+
+; R0101 [P8] axis 07 drive: window open and axis enabled
+;   |--[ M20 ]--[ M311 ]--( M343 )
+;TPL LD M20
+;TPL AND M311
+;TPL OUT M343
+
+; R0102 [P8] axis 07 pulses (CLONE-DEPENDENT: instruction, pin)
+;   |--[ M343 ]--[DPLSY D1056 D1058 <<PUL_07>>]
+;TPL LD M343
+;TPL DPLSY D1056 D1058 <<PUL_07>> ;CLONE-DEPENDENT
+
+; R0103 [P8] axis 07 direction
+;   |--[ M327 ]--( <<DIR_07>> )
+;TPL LD M327
+;TPL OUT <<DIR_07>> ;CLONE-DEPENDENT
+
+; R0104 [P8] axis 08 drive: window open and axis enabled
+;   |--[ M20 ]--[ M312 ]--( M344 )
+;TPL LD M20
+;TPL AND M312
+;TPL OUT M344
+
+; R0105 [P8] axis 08 pulses (CLONE-DEPENDENT: instruction, pin)
+;   |--[ M344 ]--[DPLSY D1064 D1066 <<PUL_08>>]
+;TPL LD M344
+;TPL DPLSY D1064 D1066 <<PUL_08>> ;CLONE-DEPENDENT
+
+; R0106 [P8] axis 08 direction
+;   |--[ M328 ]--( <<DIR_08>> )
+;TPL LD M328
+;TPL OUT <<DIR_08>> ;CLONE-DEPENDENT
+
+; R0107 [P8] axis 09 drive: window open and axis enabled
+;   |--[ M20 ]--[ M313 ]--( M345 )
+;TPL LD M20
+;TPL AND M313
+;TPL OUT M345
+
+; R0108 [P8] axis 09 pulses (CLONE-DEPENDENT: instruction, pin)
+;   |--[ M345 ]--[DPLSY D1072 D1074 <<PUL_09>>]
+;TPL LD M345
+;TPL DPLSY D1072 D1074 <<PUL_09>> ;CLONE-DEPENDENT
+
+; R0109 [P8] axis 09 direction
+;   |--[ M329 ]--( <<DIR_09>> )
+;TPL LD M329
+;TPL OUT <<DIR_09>> ;CLONE-DEPENDENT
+
+; R0110 [P8] axis 10 drive: window open and axis enabled
+;   |--[ M20 ]--[ M314 ]--( M346 )
+;TPL LD M20
+;TPL AND M314
+;TPL OUT M346
+
+; R0111 [P8] axis 10 pulses (CLONE-DEPENDENT: instruction, pin)
+;   |--[ M346 ]--[DPLSY D1080 D1082 <<PUL_10>>]
+;TPL LD M346
+;TPL DPLSY D1080 D1082 <<PUL_10>> ;CLONE-DEPENDENT
+
+; R0112 [P8] axis 10 direction
+;   |--[ M330 ]--( <<DIR_10>> )
+;TPL LD M330
+;TPL OUT <<DIR_10>> ;CLONE-DEPENDENT
+
+; R0113 [P8] axis 11 drive: window open and axis enabled
+;   |--[ M20 ]--[ M315 ]--( M347 )
+;TPL LD M20
+;TPL AND M315
+;TPL OUT M347
+
+; R0114 [P8] axis 11 pulses (CLONE-DEPENDENT: instruction, pin)
+;   |--[ M347 ]--[DPLSY D1088 D1090 <<PUL_11>>]
+;TPL LD M347
+;TPL DPLSY D1088 D1090 <<PUL_11>> ;CLONE-DEPENDENT
+
+; R0115 [P8] axis 11 direction
+;   |--[ M331 ]--( <<DIR_11>> )
+;TPL LD M331
+;TPL OUT <<DIR_11>> ;CLONE-DEPENDENT
+
+; R0116 [P8] axis 12 drive: window open and axis enabled
+;   |--[ M20 ]--[ M316 ]--( M348 )
+;TPL LD M20
+;TPL AND M316
+;TPL OUT M348
+
+; R0117 [P8] axis 12 pulses (CLONE-DEPENDENT: instruction, pin)
+;   |--[ M348 ]--[DPLSY D1096 D1098 <<PUL_12>>]
+;TPL LD M348
+;TPL DPLSY D1096 D1098 <<PUL_12>> ;CLONE-DEPENDENT
+
+; R0118 [P8] axis 12 direction
+;   |--[ M332 ]--( <<DIR_12>> )
+;TPL LD M332
+;TPL OUT <<DIR_12>> ;CLONE-DEPENDENT
+
+; R0119 [P8] axis 13 drive: window open and axis enabled
+;   |--[ M20 ]--[ M317 ]--( M349 )
+;TPL LD M20
+;TPL AND M317
+;TPL OUT M349
+
+; R0120 [P8] axis 13 pulses (CLONE-DEPENDENT: instruction, pin)
+;   |--[ M349 ]--[DPLSY D1104 D1106 <<PUL_13>>]
+;TPL LD M349
+;TPL DPLSY D1104 D1106 <<PUL_13>> ;CLONE-DEPENDENT
+
+; R0121 [P8] axis 13 direction
+;   |--[ M333 ]--( <<DIR_13>> )
+;TPL LD M333
+;TPL OUT <<DIR_13>> ;CLONE-DEPENDENT
+
+; R0122 [P8] axis 14 drive: window open and axis enabled
+;   |--[ M20 ]--[ M318 ]--( M350 )
+;TPL LD M20
+;TPL AND M318
+;TPL OUT M350
+
+; R0123 [P8] axis 14 pulses (CLONE-DEPENDENT: instruction, pin)
+;   |--[ M350 ]--[DPLSY D1112 D1114 <<PUL_14>>]
+;TPL LD M350
+;TPL DPLSY D1112 D1114 <<PUL_14>> ;CLONE-DEPENDENT
+
+; R0124 [P8] axis 14 direction
+;   |--[ M334 ]--( <<DIR_14>> )
+;TPL LD M334
+;TPL OUT <<DIR_14>> ;CLONE-DEPENDENT
+
+; R0125 [P8] axis 15 drive: window open and axis enabled
+;   |--[ M20 ]--[ M319 ]--( M351 )
+;TPL LD M20
+;TPL AND M319
+;TPL OUT M351
+
+; R0126 [P8] axis 15 pulses (CLONE-DEPENDENT: instruction, pin)
+;   |--[ M351 ]--[DPLSY D1120 D1122 <<PUL_15>>]
+;TPL LD M351
+;TPL DPLSY D1120 D1122 <<PUL_15>> ;CLONE-DEPENDENT
+
+; R0127 [P8] axis 15 direction
+;   |--[ M335 ]--( <<DIR_15>> )
+;TPL LD M335
+;TPL OUT <<DIR_15>> ;CLONE-DEPENDENT
+
+; R0128 [P8] end of program
+;   |--[END]
+;TPL END

@@ -1,0 +1,232 @@
+; P1_output_walk.il.txt   Output walk Y40-Y75, one at a time, 1 s each.   BENCH PROGRAM. NOT COMPILED, NOT RUN. UNVERIFIED ON THE CLONE
+; STATUS (read first):
+;   - NOT compiled in GX Works2 and NOT run on any PLC or on the clone board. No PLC and no GX Works2 existed where this file was
+;     written. Offline evidence is a Python model of this exact text, written by the same author (see INDEX.md). It says nothing
+;     about the clone.
+;   - Standard FX3U instruction names only. Whether the clone accepts each one, and how it behaves, is UNKNOWN. Every part that
+;     depends on clone behaviour is marked CLONE-DEPENDENT.
+;   - DECIDED, NOT FITTED, NOT POWERED. The PLC is on the bench alone. Nothing of the machine is connected to it.
+;   - Not a safety function. It runs on an uncertified device with opaque firmware. The E-stop still needs a person.
+;   - Format: ';' starts an annotation (not typed into GX Works2). One instruction per line. A rung is the run of lines between two
+;     rung comments. The ladder sketch above each rung is drawn from the instruction lines. Entry steps: ladder/LADDER-README.md
+;     section 2. Cards (Persian): bench/BENCH-FA.md.
+; Tags: CONFIRMED (with source), INFERRED, GUESS, UNKNOWN, CLONE-DEPENDENT. Nothing in this file is CONFIRMED on the clone.
+; PURPOSE: find which screw terminal is which Y point (one lit at a time) and watch what an output does at RUN to STOP (cards T3, T11).
+;   Also the manual hold used for the load tests of card T11.
+; DRIVES: only Y40-Y75 (30 points, octal numbering), one at a time. It never writes Y0-Y37 (the presumed pulse and direction points).
+;   Put NOTHING on Y40-Y75 except a test resistor or a LED with its resistor. No valve, no driver, no motor.
+; HOW TO USE:
+;   1. Enter the instruction lines, download, RUN. Nothing lights until you ask: M10 is OFF and D40 is 0 IF memory was cleared. If this clone
+;      retains D40 (card T2), the last written output lights at the next RUN: write D40 = 0 before STOP or power-off, unless retention is
+;      exactly what you are testing.
+;   2. Walk: write M10 = 1 once (see START DEFINITION below). D40 runs 1..30, one second per step, then all outputs go OFF and M10 clears itself.
+;      One pass is the hard bound while M10 is written once: it cannot repeat by itself. A held (forced) M10 breaks that bound. M11 ON holds the current step. M12 ON aborts (all off).
+;   3. Manual hold (card T3 STOP test, card T11): with M10 OFF write D40 = n to keep output n ON, D40 = 0 for all off.
+;      n = 1..8 -> Y40..Y47, 9..16 -> Y50..Y57, 17..24 -> Y60..Y67, 25..30 -> Y70..Y75. Any other value lights nothing.
+;   4. The listing says 28 outputs, the silk shows 30. Steps 29 and 30 (Y74, Y75) may light nothing: write that down.
+;   START DEFINITION: 'start' means write 1 into M10 ONCE (Device test, Modify device value; menu names UNVERIFIED, BENCH-FA.md 12.1 step 9).
+;      Do NOT use a forced registration or anything that holds a value against the program: it defeats 'RST M10', so the pass can repeat
+;      and the ABORT bit cannot clear M10. If a run repeats, cancel the force, then write M10 = 0 and D40 = 0.
+; DEVICES:
+;   D0-D1 scan counter (the probe reads D0). D40 step 0..30 (0 = nothing lit; a cleared memory lights nothing, a retained D40 may, see HOW TO USE 1).
+;   M10 GO. M11 PAUSE. M12 ABORT. M13 start pulse. T0 step timer (100 ms unit, CLONE-DEPENDENT). M8000 always ON (FX3U name).
+
+; R0001 [P1] scan counter (32 bit). D0 is the word plc_probe.py reads at address 0: it must change while the PLC runs
+;   |--[ M8000 ]--[DINC D0]
+LD M8000
+DINC D0
+
+; R0002 [P1] ABORT: all off, walk ends, abort flag clears
+;   |--[ M12 ]--+-[MOV K0 D40]-+
+;   |           +-(RST M10 )---+
+;   |           +-(RST M12 )---+
+LD M12
+MOV K0 D40
+RST M10
+RST M12
+
+; R0003 [P1] start edge: one-scan pulse when GO turns ON
+;   |--[ M10 ]--(PLS M13 )
+LD M10
+PLS M13
+
+; R0004 [P1] on start: step 1
+;   |--[ M13 ]--[MOV K1 D40]
+LD M13
+MOV K1 D40
+
+; R0005 [P1] step timer: 1.0 s plus one scan, runs only while GO and not PAUSE
+;   |--[ M10 ]--[/M11 ]--[/T0 ]--(OUT T0 K10)
+LD M10
+ANI M11
+ANI T0
+OUT T0 K10
+
+; R0006 [P1] advance one step when the timer fires
+;   |--[ T0 ]--[ M10 ]--[/M11 ]--[INC D40]
+LD T0
+AND M10
+ANI M11
+INC D40
+
+; R0007 [P1] end of the single pass: past step 30 everything goes off and GO clears (the hard bound)
+;   |--[ M10 ]--[D40 > K30 ]--+-[MOV K0 D40]-+
+;   |                         +-(RST M10 )---+
+LD M10
+AND> D40 K30
+MOV K0 D40
+RST M10
+
+; R0008 [P1] decode: step 1 lights Y40
+;   |--[D40 = K1 ]--( Y40 )
+LD= D40 K1
+OUT Y40
+
+; R0009 [P1] decode: step 2 lights Y41
+;   |--[D40 = K2 ]--( Y41 )
+LD= D40 K2
+OUT Y41
+
+; R0010 [P1] decode: step 3 lights Y42
+;   |--[D40 = K3 ]--( Y42 )
+LD= D40 K3
+OUT Y42
+
+; R0011 [P1] decode: step 4 lights Y43
+;   |--[D40 = K4 ]--( Y43 )
+LD= D40 K4
+OUT Y43
+
+; R0012 [P1] decode: step 5 lights Y44
+;   |--[D40 = K5 ]--( Y44 )
+LD= D40 K5
+OUT Y44
+
+; R0013 [P1] decode: step 6 lights Y45
+;   |--[D40 = K6 ]--( Y45 )
+LD= D40 K6
+OUT Y45
+
+; R0014 [P1] decode: step 7 lights Y46
+;   |--[D40 = K7 ]--( Y46 )
+LD= D40 K7
+OUT Y46
+
+; R0015 [P1] decode: step 8 lights Y47
+;   |--[D40 = K8 ]--( Y47 )
+LD= D40 K8
+OUT Y47
+
+; R0016 [P1] decode: step 9 lights Y50
+;   |--[D40 = K9 ]--( Y50 )
+LD= D40 K9
+OUT Y50
+
+; R0017 [P1] decode: step 10 lights Y51
+;   |--[D40 = K10 ]--( Y51 )
+LD= D40 K10
+OUT Y51
+
+; R0018 [P1] decode: step 11 lights Y52
+;   |--[D40 = K11 ]--( Y52 )
+LD= D40 K11
+OUT Y52
+
+; R0019 [P1] decode: step 12 lights Y53
+;   |--[D40 = K12 ]--( Y53 )
+LD= D40 K12
+OUT Y53
+
+; R0020 [P1] decode: step 13 lights Y54
+;   |--[D40 = K13 ]--( Y54 )
+LD= D40 K13
+OUT Y54
+
+; R0021 [P1] decode: step 14 lights Y55
+;   |--[D40 = K14 ]--( Y55 )
+LD= D40 K14
+OUT Y55
+
+; R0022 [P1] decode: step 15 lights Y56
+;   |--[D40 = K15 ]--( Y56 )
+LD= D40 K15
+OUT Y56
+
+; R0023 [P1] decode: step 16 lights Y57
+;   |--[D40 = K16 ]--( Y57 )
+LD= D40 K16
+OUT Y57
+
+; R0024 [P1] decode: step 17 lights Y60
+;   |--[D40 = K17 ]--( Y60 )
+LD= D40 K17
+OUT Y60
+
+; R0025 [P1] decode: step 18 lights Y61
+;   |--[D40 = K18 ]--( Y61 )
+LD= D40 K18
+OUT Y61
+
+; R0026 [P1] decode: step 19 lights Y62
+;   |--[D40 = K19 ]--( Y62 )
+LD= D40 K19
+OUT Y62
+
+; R0027 [P1] decode: step 20 lights Y63
+;   |--[D40 = K20 ]--( Y63 )
+LD= D40 K20
+OUT Y63
+
+; R0028 [P1] decode: step 21 lights Y64
+;   |--[D40 = K21 ]--( Y64 )
+LD= D40 K21
+OUT Y64
+
+; R0029 [P1] decode: step 22 lights Y65
+;   |--[D40 = K22 ]--( Y65 )
+LD= D40 K22
+OUT Y65
+
+; R0030 [P1] decode: step 23 lights Y66
+;   |--[D40 = K23 ]--( Y66 )
+LD= D40 K23
+OUT Y66
+
+; R0031 [P1] decode: step 24 lights Y67
+;   |--[D40 = K24 ]--( Y67 )
+LD= D40 K24
+OUT Y67
+
+; R0032 [P1] decode: step 25 lights Y70
+;   |--[D40 = K25 ]--( Y70 )
+LD= D40 K25
+OUT Y70
+
+; R0033 [P1] decode: step 26 lights Y71
+;   |--[D40 = K26 ]--( Y71 )
+LD= D40 K26
+OUT Y71
+
+; R0034 [P1] decode: step 27 lights Y72
+;   |--[D40 = K27 ]--( Y72 )
+LD= D40 K27
+OUT Y72
+
+; R0035 [P1] decode: step 28 lights Y73
+;   |--[D40 = K28 ]--( Y73 )
+LD= D40 K28
+OUT Y73
+
+; R0036 [P1] decode: step 29 lights Y74
+;   |--[D40 = K29 ]--( Y74 )
+LD= D40 K29
+OUT Y74
+
+; R0037 [P1] decode: step 30 lights Y75
+;   |--[D40 = K30 ]--( Y75 )
+LD= D40 K30
+OUT Y75
+
+; R0038 [P1] end of program
+;   |--[END]
+END

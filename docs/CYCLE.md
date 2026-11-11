@@ -826,10 +826,10 @@ functions run on the model's clock; no socket is opened and no address contacted
   timing, and a `run-state.json` that cannot be written before the move to the place point, before the nozzle goes down there or before the vacuum-off frame (the run
   faults `checkpoint_not_written` with the command NOT sent, the ledger back at `held`).
 - `pwsh scripts/test_cycle_http.ps1` (step 19): the server's REAL main request loop on a real `HttpListener` on a private loopback port
-  (18771), with the real route handlers, stop core, second-door functions and executor on the simulator's clock, and a client in a runspace
+  (18771 [Edit 2026-11-05: a free loopback port unless `-Port` is given; combined review fix r1-68]), with the real route handlers, stop core, second-door functions and executor on the simulator's clock, and a client in a runspace
   of its own: nothing starts by itself; start, pause, resume and the end over HTTP; the busy allowlist while running, pausing and paused
   (40 refused routes, the reads that are answered, no frame sent by a refused one, the same jog allowed once paused); a STOP under a
-  poll every 30 ms, with the board frames and the ZMC's `RAPIDSTOP(2)` within 100 ms of wall time (this computer talking to a model);
+  poll every 30 ms, with the board frames and the ZMC's `RAPIDSTOP(2)` within 100 ms of wall time (this computer talking to a model) [Edit 2026-11-05, combined review fix r1-68: within a timing bound of 30 times a baseline measured at the start of the scenario, between 250 and 1000 ms (`scripts/lib/timing_bound.ps1`), with the times printed as `info:` lines, and the nozzle the STOP is sent into latched by the model's tick, which holds the model still until the stop is carried out];
   the second stop door and a disarm each ending the run through the one stop core; the console-presence pause (no poll for 10 s of the
   model's clock pauses it, nothing is stopped, a poll every 7.5 s never does, and with the setting off the status says so); bad plans.
   168 checks (the review of step 19 added three scenarios): `origin` (a request to `/API/...` or `/Api/...` from another origin, from a

@@ -1,0 +1,11 @@
+# The words for the outcome of one leg of a software stop, one line per outcome:
+#   <the Rust variant of smt_contract::stop_legs::LegOutcome>|<the wire word>
+# The wire word is what the server's stop_legs carries in "st", what every line the server
+# builds says, what the page's STOP_LEG_FA is keyed on, and what LegOutcome::st() and
+# LegOutcome::label() return. It has no comma: "SENT, NOT CONFIRMED" is not a spelling any
+# surface emits (combined review, item g1-32).
+# Read by smt-contract/src/stop_legs.rs (its tests) and by scripts/test_stop_leg_words.ps1.
+# Plain ASCII, LF or CRLF line ends, '#' starts a comment line, '|' separates the two fields.
+Acknowledged|ACKNOWLEDGED
+SentNotConfirmed|SENT NOT CONFIRMED
+NotSent|NOT SENT

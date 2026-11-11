@@ -88,6 +88,10 @@ $serverPath = (Resolve-Path $Server).Path
 $tokens = $null; $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($serverPath, [ref]$tokens, [ref]$errs)
 $top = $ast.EndBlock.Statements
+# Step S8: the head PLC link's step, Step-HeadPlcLink, is defined in headplc.ps1 beside the server, so its text is read from that file too.
+$hpSrcPath = Join-Path (Split-Path -Parent $serverPath) 'headplc.ps1'
+$hpTop = @()
+if (Test-Path -LiteralPath $hpSrcPath) { $hpTop = @(([System.Management.Automation.Language.Parser]::ParseFile($hpSrcPath, [ref]$tokens, [ref]$errs)).EndBlock.Statements) }
 $AssignAst = [System.Management.Automation.Language.AssignmentStatementAst]
 $FuncAst = [System.Management.Automation.Language.FunctionDefinitionAst]
 $IfAst = [System.Management.Automation.Language.IfStatementAst]
@@ -106,6 +110,7 @@ function Get-Body([string]$path) {
 }
 function Get-TopText([string]$name) {
     $f = @($top | Where-Object { $_ -is $FuncAst -and $_.Name -eq $name }) | Select-Object -First 1
+    if ($null -eq $f) { $f = @($hpTop | Where-Object { $_ -is $FuncAst -and $_.Name -eq $name }) | Select-Object -First 1 }
     if ($null -eq $f) { return "" }
     return [string]$f.Extent.Text
 }
@@ -418,8 +423,8 @@ Check ((Board-Frames $t0).Count -eq 0) "nothing was sent to the head board"
 Check (($script:pingStarts + $script:syncPings) -eq $pings0) "the refusal comes before the head ping is looked at"
 
 # --- 5. The homing cycle is not run by the tick -----------------------------------------------------------
-$homingFns = 'Invoke-GantryHome', 'Wait-IdleServingStop', 'Wait-GantryServingStop', 'Wait-SlicesServingStop', 'Wait-HomeEdge', 'Wait-HomeEdges', 'Exit-HomeSensor', 'Stop-HomingSearch', 'Test-StopRequested'
-$tickCallers = 'Invoke-MachineTick', 'Invoke-Supervision', 'Update-HeadPing', 'Update-BoardLiveness', 'Update-BoardReports'
+$homingFns = 'Invoke-GantryHome', 'Wait-IdleServingStop', 'Wait-GantryServingStop', 'Wait-SlicesServingStop', 'Wait-HomeEdge', 'Wait-HomeEdges', 'Exit-HomeSensor', 'Stop-HomingSearch', 'Test-StopRequested', 'Note-MainAlive', 'Step-HeadPlcLink'
+$tickCallers = 'Invoke-MachineTick', 'Invoke-Supervision', 'Update-HeadPing', 'Update-BoardLiveness', 'Update-BoardReports', 'Write-MainGapRow', 'Update-HeadPlcLink'
 $homingBad = @()
 foreach ($hf in $homingFns) {
     $txt = Get-TopText $hf
@@ -837,7 +842,7 @@ $bcBody = [string]$bodies['/api/calibration/move-to-bottom-cam']
 Check ($bcBody.IndexOf('head_needs_reset') -gt 0 -and $bcBody.IndexOf('head_needs_reset') -lt $bcBody.IndexOf('Zmc-Exec "MOVE(')) "the bottom-camera route's head gate comes before its first gantry MOVE"
 
 # --- 23. The safety-relevant comment blocks restate the residuals (CLAUDE.md: the ⚠ notes are not dropped) -------
-$resNames = 'Get-HeadBoardProblem', 'Get-HeadRebootedText', 'Update-HeadPing', 'Start-BoardInit', 'Complete-BoardInit', 'Register-BoardLinkUp', 'Update-BoardLiveness', 'Invoke-HeadInit', 'Write-JsonAtomic', 'Save-MachineState', 'Move-NozzleZ', 'Test-HeadReachable', 'Test-GantryBoardLive', 'Test-GantryHealth', 'Invoke-Supervision'
+$resNames = 'Get-HeadBoardProblem', 'Get-HeadRebootedText', 'Update-HeadPing', 'Start-BoardInit', 'Complete-BoardInit', 'Register-BoardLinkUp', 'Update-BoardLiveness', 'Invoke-HeadInit', 'Write-JsonAtomic', 'Save-MachineState', 'Move-NozzleZ', 'Test-HeadReachable', 'Test-GantryBoardLive', 'Test-GantryHealth', 'Invoke-Supervision', 'Note-MainAlive', 'Write-MainGapRow'
 $fileLines = [System.IO.File]::ReadAllLines($serverPath)
 $resMissing = @()
 foreach ($rn in $resNames) {

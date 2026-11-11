@@ -1,0 +1,86 @@
+; P2_input_echo.il.txt   Input echo: every X point copied to D words, nothing else.   BENCH PROGRAM. NOT COMPILED, NOT RUN. UNVERIFIED ON THE CLONE
+; STATUS (read first):
+;   - NOT compiled in GX Works2 and NOT run on any PLC or on the clone board. No PLC and no GX Works2 existed where this file was
+;     written. Offline evidence is a Python model of this exact text, written by the same author (see INDEX.md). It says nothing
+;     about the clone.
+;   - Standard FX3U instruction names only. Whether the clone accepts each one, and how it behaves, is UNKNOWN. Every part that
+;     depends on clone behaviour is marked CLONE-DEPENDENT.
+;   - DECIDED, NOT FITTED, NOT POWERED. The PLC is on the bench alone. Nothing of the machine is connected to it.
+;   - Not a safety function. It runs on an uncertified device with opaque firmware. The E-stop still needs a person.
+;   - Format: ';' starts an annotation (not typed into GX Works2). One instruction per line. A rung is the run of lines between two
+;     rung comments. The ladder sketch above each rung is drawn from the instruction lines. Entry steps: ladder/LADDER-README.md
+;     section 2. Cards (Persian): bench/BENCH-FA.md.
+; Tags: CONFIRMED (with source), INFERRED, GUESS, UNKNOWN, CLONE-DEPENDENT. Nothing in this file is CONFIRMED on the clone.
+; PURPOSE: find which X points exist, which terminal is the common (S/S), the input polarity and the ON/OFF voltage threshold (card T1B).
+;   The echo words can be read over Ethernet like any other D word.
+; DRIVES: NOTHING. No Y point is written. The program only reads X0-X57 (octal) and writes D and M words.
+; HOW TO USE:
+;   1. Enter, download, RUN. With nothing connected watch D0-D2: floating inputs that read 1 are a finding.
+;   2. Apply the test voltage of card T1B to one terminal at a time. Bit n of D0 is the n-th point from X0 in OCTAL order:
+;      bits 0-7 = X0-X7, bits 8-15 = X10-X17. D1 = X20-X37 the same way. D2 = X40-X57 the same way.
+;      M0-M7 copy X0-X7 as coils (the probe reads M0 x8 too).
+;   3. D3-D5 remember every bit that was ever ON since the last clear (write M10 = 1 once to clear D3-D6).
+;      D6 counts scans in which any echo word changed (chatter and bounce show up here).
+;   START DEFINITION: 'start' means write 1 into M10 ONCE (Device test, Modify device value; menu names UNVERIFIED, BENCH-FA.md 12.1 step 9).
+;      Do NOT use a forced registration or anything that holds a value against the program: it defeats 'RST M10', so the clear repeats
+;      every scan and D3-D6 stay empty. If that happens, cancel the force, then write M10 = 0.
+; DEVICES:
+;   D0 X0-X17, D1 X20-X37, D2 X40-X57. D3-D5 ever-ON words. D6 change counter. D10-D12 previous words. D20-D21 scan counter.
+;   M0-M7 copy of X0-X7. M10 clear request. M8000 always ON (FX3U name, CLONE-DEPENDENT).
+
+; R0001 [P2] echo words: digit groups start at multiples of 8 (octal) as the FX3U rule says (CLONE-DEPENDENT: K4X.. as a MOV source)
+;   |--[ M8000 ]--+-[MOV K4X0 D0]--+
+;   |             +-[MOV K4X20 D1]-+
+;   |             +-[MOV K4X40 D2]-+
+LD M8000
+MOV K4X0 D0
+MOV K4X20 D1
+MOV K4X40 D2
+
+; R0002 [P2] X0-X7 also as coils M0-M7
+;   |--[ M8000 ]--[MOV K2X0 K2M0]
+LD M8000
+MOV K2X0 K2M0
+
+; R0003 [P2] ever-ON words (OR of every echo seen)
+;   |--[ M8000 ]--+-[WOR D0 D3 D3]-+
+;   |             +-[WOR D1 D4 D4]-+
+;   |             +-[WOR D2 D5 D5]-+
+LD M8000
+WOR D0 D3 D3
+WOR D1 D4 D4
+WOR D2 D5 D5
+
+; R0004 [P2] change counter: any echo word differs from the previous scan
+;   |--+-[D0 <> D10 ]-+--[INC D6]
+;   |  +-[D1 <> D11 ]-+          
+;   |  +-[D2 <> D12 ]-+          
+LD<> D0 D10
+OR<> D1 D11
+OR<> D2 D12
+INC D6
+
+; R0005 [P2] remember this scan's words
+;   |--[ M8000 ]--+-[MOV D0 D10]-+
+;   |             +-[MOV D1 D11]-+
+;   |             +-[MOV D2 D12]-+
+LD M8000
+MOV D0 D10
+MOV D1 D11
+MOV D2 D12
+
+; R0006 [P2] clear: write M10 = 1 once to clear the ever-ON words and the change counter (M10 clears itself)
+;   |--[ M10 ]--+-[ZRST D3 D6]-+
+;   |           +-(RST M10 )---+
+LD M10
+ZRST D3 D6
+RST M10
+
+; R0007 [P2] scan counter (32 bit, D20-D21)
+;   |--[ M8000 ]--[DINC D20]
+LD M8000
+DINC D20
+
+; R0008 [P2] end of program
+;   |--[END]
+END

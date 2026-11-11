@@ -1212,6 +1212,29 @@ const refusalMessages = (() => {
 // 8. «📒 رویدادها»
 // =========================================================================================
 // A refusal the page translates, from the server's own messages.
+// Combined review fixes, group page (docs/SAFETY-RESIDUALS.md, 2026-11-05, item g1-38): the kind stop.legs has category stop and severity info; the store counts one stop for the
+// safe_state row that it follows, so the page draws the legs rows as ordinary rows: no red j-stop class and no «۶۰ ثانیهٔ قبل» button on them. stop.software and safe_state stay stops.
+{
+  const P = makePage();
+  const T = BASE_NOW;
+  P.J.events.push(
+    ev(301, T - 50_000, 'stop.software', { category: 'stop', severity: 'stop', msg: 'SOFTWARE STOP (head PLC): x' }),
+    ev(302, T - 49_000, 'safe_state', { category: 'stop', severity: 'stop', cause: 'software_stop', msg: 'Software STOP' }),
+    ev(303, T - 48_900, 'stop.legs', { category: 'stop', severity: 'info', msg: 'legs: zmc ACKNOWLEDGED' }),
+    ev(304, T - 48_800, 'stop.legs', { category: 'stop', severity: 'info', msg: 'legs: head NOT SENT' }),
+  );
+  await P.boot();
+  P.el('tabBtnEvidence').click();
+  await P.settle();
+  const list = P.el('jList').innerHTML;
+  const rowOf = id => { const a = list.indexOf(`data-id="${id}"`); const b = list.indexOf('<div class="j-row', a + 1); return list.slice(list.lastIndexOf('<div class="j-row', a), b < 0 ? list.length : b); };
+  report('g1-38: the stop.software and safe_state rows are stop rows (red, with «۶۰ ثانیهٔ قبل»)',
+    rowOf(301).startsWith('<div class="j-row j-stop"') && rowOf(302).startsWith('<div class="j-row j-stop"') && rowOf(301).includes('journalShowBefore(301)') && rowOf(302).includes('journalShowBefore(302)'));
+  report('g1-38: the stop.legs rows are ordinary rows: not red, and no «۶۰ ثانیهٔ قبل» button anchored on them',
+    rowOf(303).startsWith('<div class="j-row"') && rowOf(304).startsWith('<div class="j-row"') && !rowOf(303).includes('journalShowBefore(') && !rowOf(304).includes('journalShowBefore('), rowOf(303).slice(0, 120));
+  report('g1-38: one STOP shows two stop-styled rows and two buttons, not four', (list.match(/class="j-row j-stop"/g) || []).length === 2 && (list.match(/journalShowBefore\(/g) || []).length === 2, String((list.match(/class="j-row j-stop"/g) || []).length));
+}
+
 const translatedRefusal = (() => {
   for (const m of refusalMessages) {
     const t = P0.page(`translateRefusal(${JSON.stringify(m.text)})`);

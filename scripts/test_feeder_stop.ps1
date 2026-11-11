@@ -44,7 +44,9 @@ $A = [System.Management.Automation.Language.AssignmentStatementAst]
 $F = [System.Management.Automation.Language.FunctionDefinitionAst]
 $I = [System.Management.Automation.Language.IfStatementAst]
 # Plan step 13: the advance handler now refuses while a nozzle is believed down (Get-NozzleDownBoardRefusal), and that gate reads these.
-$want = 'Send-Gantry-Udp', 'Add-FeederStroke', 'Clear-FeederQueue', 'Test-FeederAtRest', 'Invoke-Arm', 'Write-Journal', 'Add-JournalCount', 'Get-NozzleDownBoardRefusal', 'Get-BelievedDownNozzles', 'Test-NozzleBelievedDown', 'Get-MonoMs'
+$want = 'Send-Gantry-Udp', 'Add-FeederStroke', 'Clear-FeederQueue', 'Test-FeederAtRest', 'Invoke-Arm', 'Write-Journal', 'Add-JournalCount', 'Get-NozzleDownBoardRefusal', 'Get-BelievedDownNozzles', 'Test-NozzleBelievedDown', 'Get-MonoMs',
+    # step S10b (section 5.1): Test-NozzleBelievedDown asks Test-GantryTokenMode first (webui-server.ps1), so the test loads it too
+    'Test-GantryTokenMode'
 $fnAsts = @($top | Where-Object { $_ -is $F -and $want -contains $_.Name })
 $defs = ($fnAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 # The feeder block's own assignments: those before the journal is handed its state.

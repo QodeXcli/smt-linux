@@ -815,10 +815,28 @@ $texts = @(
     @("Purge ms must be a whole number from 20 to 300 - nothing was sent.", 'Purge ms must be', $false),
     @("Superseded by a STOP that arrived after it - nothing was done.", 'Superseded by a STOP', $false)
 )
+# Head-backend step S13 (docs/SAFETY-RESIDUALS.md, 2026-11-04, step S13 addendum): translateRefusal skips an entry whose function returns null, and the
+# page now has a head PLC variant of each of the three ZMC-loss texts placed BEFORE the vendor entry of the same pattern. A variant is a multi-line
+# function, so this reader sees its first line only, `[/pattern/, (msg, ctx) => {`, and it declines (null) unless the stop belonged to a head PLC. These
+# vendor texts carry no head PLC context, so the page shows the vendor entry after the variant. The variants are therefore read from the text below, and
+# an entry is skipped here only when it is one of them, by the three lines that make it decline: `const h = headStopFa(ctx);` and `if (!h.plc) return null;`
+# straight after its first line. Anything else that matches first is still the entry the page shows, as before. The head PLC variants' own wording is
+# pinned in scripts/test_head_plc_ui_strings.mjs, which runs the page. WARNING A page text is not a safety function: the standing residuals hold
+# (single-channel E-stop that needs a person; no EDM; no guard interlock; no controller- or drive-enforced travel limit).
+$decliners = @()
+foreach ($d in @('ZMC connection lost - machine disarmed', 'ZMC stopped answering - machine disarmed', 'ZMC program restarted \(controller reboot\?\) - machine disarmed')) {
+    $needle = '[/' + $d + '/, (msg, ctx) => {'
+    $at = $html.IndexOf($needle, [System.StringComparison]::Ordinal)
+    if ($at -ge 0) {
+        $after = $html.Substring($at + $needle.Length, [Math]::Min(120, $html.Length - $at - $needle.Length))
+        if ($after -match '^\s*\r?\n\s*const h = headStopFa\(ctx\);\s*\r?\n\s*if \(!h\.plc\) return null;') { $decliners += $d }
+    }
+}
+Check ($decliners.Count -eq 3) "the page's three head PLC variants of the ZMC-loss texts each decline unless the stop belonged to a head PLC ($($decliners.Count) of 3 read)"
 $wrong = @()
 foreach ($t in $texts) {
     $needEStop = $(if ($t.Count -gt 2) { [bool]$t[2] } else { $true })
-    $first = $entries | Where-Object { $_.rx.IsMatch($t[0]) } | Select-Object -First 1
+    $first = $entries | Where-Object { $_.rx.IsMatch($t[0]) -and -not (($decliners -contains $_.pattern) -and ($_.text -match '^\(msg, ctx\) => \{\s*$')) } | Select-Object -First 1
     $shown = $(if ($null -ne $first) { [string]$first.text } else { "" })
     if ($shown -match '^\(\)\s*=>\s*REFUSAL_CODE_FA\.([A-Za-z0-9_]+)\s*\]') { $shown = [string]$codeText[$Matches[1]] }
     if ($null -eq $first -or $first.pattern -ne $t[1] -or $shown -notmatch '[؀-ۿ]' -or ($needEStop -and $shown -notmatch 'E-Stop')) { $wrong += $t[0] }

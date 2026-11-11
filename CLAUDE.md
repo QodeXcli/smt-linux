@@ -234,6 +234,20 @@ The controller decisions below stand unchanged:
   12 outputs. And it makes **homing and the initial stop position unconditionally this
   project's problem** — §10.37's ok-handshake push keeps its link-up half and loses its motion
   half, since that board no longer moves the gantry.
+
+  ⚠⚠ **2026-11-01: the head board is lost, and its replacement is decided, not fitted.** The
+  `192.168.2.116:2000` row above describes a board that died on 2026-10-29 (cause unknown,
+  firmware never backed up), after the rotation motors were swapped. The row stays: it records
+  what the board was and what the host still sends it. The owner has bought a Mitsubishi-clone
+  PLC (`F3U48-30-16H`, listed as 16-axis by the seller, which is not a measurement, and as 仿三菱) to be the head controller. **Decided,
+  NOT fitted, NOT powered, and nothing about it is documented**: no manual, maker, pulse-header
+  pinout, instruction list, Ethernet protocol or output state at STOP exists for it, and it
+  adds **no safety function**. ⚠ **The head leg of every software stop reaches no device
+  today**, and what the E-stop removes on the head (driver supply, valve supply, pump, a held
+  part) is unrecorded. A stop still has to reach three controllers (the `ZMC`, the gantry board,
+  the head's), and the per-command gate gap above stays open. Logged in
+  `docs/SAFETY-RESIDUALS.md` (2026-11-01) first; then `docs/HARDWARE-FINDINGS.md` §23 and
+  `docs/HEAD-PLC.md`, written after it as the standing rule requires.
 - **Neither board will be reflashed. Both keep their factory firmware** (owner decision,
   2026-09-12). The head board's firmware could not be read out over SWD, and Gate 3 of
   `docs/commissioning-gates.md` forbids erasing a chip whose image is not backed up — so
@@ -246,6 +260,15 @@ The controller decisions below stand unchanged:
   They stay in the workspace as the later option, and nothing in the near-term plan
   depends on them. The near-term host speaks the vendor protocol, which makes the
   head board's command grammar the single blocker for half the machine.
+
+  ⚠ **2026-11-01: for the head board this is moot, because the board is dead** (lost
+  2026-10-29, cause unknown). Nothing above is deleted. There is no head firmware left to
+  reflash or to leave alone, and the image Gate 3 protected was never backed up and the
+  board that held it no longer answers. "The head board's command grammar is the single
+  blocker" described a live board: the grammar stays on record (`docs/udp-protocol.md`
+  §10.4 to §10.21) as what the host still sends, and the head controller is now a separate
+  question: the PLC, decided and not fitted (the note under the table above). The gantry
+  board is unaffected and keeps its factory firmware.
 - Legacy report's claim of RS-232 @ 115200 with a framed binary protocol (0xAA55 header /
   0x0D0A trailer): **superseded** — the live link is UDP/ASCII on both boards.
 - 4 servo/stepper axes: X, Y (gantry), Z (nozzle), R (theta/rotation).
@@ -266,6 +289,10 @@ was exactly the "say so explicitly and ask" this paragraph asks for. **That exce
 on 2026-09-26** — the fitted drives are `PS100`, which take a pulse train from the vendor
 board. The drives are back inside the "do not revisit without asking" rule along with
 everything else.
+
+⚠ **2026-11-01:** for the **head** controller this is now the owner's own decision
+(`docs/SAFETY-RESIDUALS.md`, 2026-11-01, item 3): a clone PLC, decided, not fitted. The
+instruction still stands for the `ZMC` and the gantry board.
 
 ## Adaptations already decided (do not re-litigate)
 

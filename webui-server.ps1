@@ -19,12 +19,44 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 # no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2)
 # undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
 if (Test-Path -LiteralPath (Join-Path $scriptDir 'cycle.ps1')) { . (Join-Path $scriptDir 'cycle.ps1') }
+# The head backend (docs/HEAD-BACKEND.md sections 1 and 3.1, step S3): headplc.ps1 holds the resolver, the gate and mode checks, the
+# machine-evidence latch and the refusals. It is loaded behind Test-Path, as cycle.ps1 is. ⚠ Nothing in it is a safety function, and
+# the standing residuals hold: under plc the head leg of a software stop reaches no device in this step (pending decision 16).
+# [Superseded in place by step S6: under plc-sim and plc-bench the head leg is fired by the stop core, the homing stop and the second stop door.]
+if (Test-Path -LiteralPath (Join-Path $scriptDir 'headplc.ps1')) { . (Join-Path $scriptDir 'headplc.ps1') }
 $webuiDir = Join-Path $scriptDir "smt-linux-claude-pick-and-place-software-yl6sia\webui"
 if (-not (Test-Path $webuiDir)) {
     $webuiDir = Join-Path $scriptDir "webui"
 }
 
 $stateFile = Join-Path $scriptDir "machine-state.json"
+# The head backend (docs/HEAD-BACKEND.md section 1.2): resolved once, here, before the first Try-ConnectZmc call, and never again while
+# the process runs. No head-backend.json means vendor-udp, as before. A file that cannot be read or checked, or a headplc.ps1 that did
+# not load, latches refused, and nothing falls back to vendor-udp (section 1.3). ⚠ Not a safety function: the standing residuals hold.
+$script:headBackend = 'vendor-udp'
+$script:headBackendWhy = 'no head-backend.json'
+# Combined review fix (g1 item 1): the PLC mode the evidence latch replaces with refused (headplc.ps1), '' otherwise.
+$script:headBackendPre = ''
+$hbFile = Join-Path (Split-Path $stateFile) 'head-backend.json'
+if (Test-Path -LiteralPath $hbFile) {
+    if ($null -ne ${function:Resolve-HeadBackend}) {
+        try {
+            $hbRes = Resolve-HeadBackend $hbFile (Join-Path (Join-Path $scriptDir 'docs') 'HEAD-PLC-GATE.json') (Join-Path (Join-Path $scriptDir 'docs') 'SAFETY-RESIDUALS.md') $ZmcIp $GantryIp $HeadIp
+            $script:headBackend = [string]$hbRes.backend
+            $script:headBackendWhy = [string]$hbRes.why
+        } catch { $script:headBackend = 'refused'; $script:headBackendWhy = 'resolver threw: ' + $_.Exception.Message }
+    } else { $script:headBackend = 'refused'; $script:headBackendWhy = 'head-backend.json present but headplc.ps1 not loaded' }
+}
+# The head PLC stop leg (step S6, docs/HEAD-BACKEND.md section 6.2): started here, once, under plc-sim and plc-bench only, with the endpoint
+# from head-backend.json. Under vendor-udp nothing is loaded and nothing is called. A failure leaves the head leg NOT SENT, with its reason,
+# and the server runs on. Not a safety function: the standing residuals hold (single-channel E-stop, no EDM, no guard interlock, no
+# controller-enforced travel limit, racking undetected, the vendor boards acknowledge nothing, the effect of 106r is unproven).
+$script:headPlcStopType = ''
+if ((($script:headBackend -ceq 'plc-sim') -or ($script:headBackend -ceq 'plc-bench')) -and (Test-Path -LiteralPath $hbFile)) {
+    if ($null -ne ${function:Start-HeadPlcStopLeg}) {
+        try { [void](Start-HeadPlcStopLeg $hbFile) } catch { $script:headPlcStopType = ''; $script:headPlcStopWhy = 'the head PLC stop leg did not start: ' + $_.Exception.Message }
+    }
+}
 $jobFile = Join-Path $scriptDir "job.json"
 # One line per finished run, and the counters the operator page shows. Kept apart so the
 # counters can be zeroed for a new job or shift without losing the history.
@@ -98,7 +130,7 @@ $journalSync = [hashtable]::Synchronized(@{
     queue = [System.Collections.Queue]::Synchronized((New-Object System.Collections.Queue))
     max = 20000
     # Stop-class kinds: these may go keepExtra past max before they too are dropped.
-    keep = @{ "stop.software" = $true; "safe_state" = $true }
+    keep = @{ "stop.software" = $true; "safe_state" = $true; "stop.legs" = $true }
     keepExtra = 1000
     # Drops: in total and by kind for this process, and the current gap (under gapLock) that
     # the worker turns into a log.gap line.
@@ -129,6 +161,31 @@ $journalSync = [hashtable]::Synchronized(@{
     # worker records its send errors per feeder.
     feeder = $null
 })
+
+# A deep copy of a value that is about to be journalled (combined review fix, report item g1-9). Write-Journal enqueues its data by REFERENCE and the worker serialises it
+# later, so a table that the main thread goes on to change (the stop's legs, whose head leg Update-HeadPlcStopVerdict edits in place when the PLC's verdict arrives) would
+# be written with its LATER content, and could be enumerated by the worker while the main thread writes it. Hashtables and ordered dictionaries become new hashtables /
+# ordered dictionaries, other collections become new arrays, and a string, a number, a boolean, $null or any other object is kept as it is. Never throws: a value that cannot
+# be copied is returned as it was (the row is then written as before, which is the old behaviour and not a lost row). Reads nothing and sends nothing.
+function Copy-JournalValue($v, [int]$depth) {
+    if ($null -eq $v) { return $null }
+    if ($v -is [string]) { return $v }
+    if ($depth -gt 8) { return $v }
+    if ($v -is [System.Collections.IDictionary]) {
+        if ($v -is [System.Collections.Specialized.OrderedDictionary]) { $c = [ordered]@{} } else { $c = @{} }
+        foreach ($k in @($v.Keys)) { $c[$k] = Copy-JournalValue $v[$k] ($depth + 1) }
+        return $c
+    }
+    if ($v -is [System.Collections.IEnumerable]) {
+        $list = New-Object System.Collections.ArrayList
+        foreach ($item in $v) { [void]$list.Add((Copy-JournalValue $item ($depth + 1))) }
+        return ,$list.ToArray()
+    }
+    return $v
+}
+function Copy-JournalData($v) {
+    try { return (Copy-JournalValue $v 0) } catch { return $v }
+}
 
 # Queue one event. Returns nothing, whatever happens.
 function Write-Journal([string]$kind, [string]$msg = "", $data = $null, [string]$subj = "") {
@@ -278,7 +335,154 @@ function Write-JournalException($caught, [string]$route, [string]$method) {
 function Write-JournalHeadReset($hi, [string]$via) {
     if ($null -eq $journalSync) { return }
     try {
-        Write-Journal "head.reset" ([string]$hi.msg) @{ ok = [bool]$hi.ok; homed = @($hi.homed); missing = @($hi.missing); reset_done = $hi.reset_done; reset_token = [string]$hi.reset_token; heard = @($hi.heard); heard_extra = $hi.heard_extra; since_seq = $hi.since_seq; code = [string]$hi.code; z_factor = $motionCfg.z_factor; via = $via } "head"
+        Write-Journal "head.reset" ([string]$hi.msg) @{ ok = [bool]$hi.ok; homed = @($hi.homed); missing = @($hi.missing); reset_done = $hi.reset_done; reset_token = [string]$hi.reset_token; heard = @($hi.heard); heard_extra = $hi.heard_extra; since_seq = $hi.since_seq; code = [string]$hi.code; z_factor = $motionCfg.z_factor; via = $via; head_backend = [string]$script:headBackend; homed_basis = $(if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) { 'count_zero' } else { 'sensor' }) } "head"
+    } catch { }
+}
+
+# What "homed" means in a head.reset row (data.homed_basis, written above, inline so that a harness that loads only Write-JournalHeadReset still writes the row) and in the homing result (report items g1-37 and r1-20, docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: server"). Under the vendor backend a nozzle
+# is "homed" when the head board reported its home sensor, so the basis is 'sensor'. Under a PLC backend there is no home sensor (decision 15): a nozzle is "homed" when its count is valid and zero, which
+# is the operator's tick plus SET_COUNT 0, or a raise by the PLC count, so the basis is 'count_zero' (and the homing result's own wording, 'declared_or_counted'). Neither says that any lift is at its top.
+function Get-HomingNozzleBasis {
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) { return 'declared_or_counted' }
+    return 'sensor'
+}
+# The last clause of the homing result when the head reported no problem (report item r1-20). The vendor words are the ones the route always ended with. Under a PLC backend no sensor confirmed a nozzle,
+# so the words say who did: the operator's look and tick, or the PLC's count. A person's look is not a measurement, and a count is a belief (residual 13 of docs/HEAD-BACKEND.md).
+function Get-HomingNozzleClause {
+    if ((Get-HomingNozzleBasis) -ceq 'declared_or_counted') { return " Nozzle heights were declared by you (looked at, ticked) or raised by the PLC count; no sensor confirmed them." }
+    return " Every nozzle homed on its sensor."
+}
+
+# head.reset_declared (docs/HEAD-BACKEND.md section 8.4, step S11d): the row that Invoke-HeadInitPlc built for a sequence that raised, asked for or declared a
+# nozzle, written here because headplc.ps1 writes no journal row. The server has no operator identity, so the row records the route and says that the
+# declaration is the operator's tick on the Reset dialog; it records no person. Under plc-sim and plc-bench only. A row proves only that the server wrote it,
+# not that any lift is at its top, and it is not a safety function.
+function Write-JournalHeadResetDeclared($hi) {
+    if ($null -eq $journalSync) { return }
+    if (([string]$script:headBackend -cne 'plc-sim') -and ([string]$script:headBackend -cne 'plc-bench')) { return }
+    try {
+        if ($null -eq $hi) { return }
+        $row = $hi.journal
+        if ($null -eq $row) { return }
+        # Combined review fix (report item g1-37): data.via of this row is the init source ('reset' for the Reset homing cycle, 'z-home' for /api/head/z-home), which is not the vocabulary
+        # of head.reset's data.via ('homing', 'api/head/z-home'). data.route says the same thing in head.reset's words, so one query joins the two rows; via is left as it was.
+        try {
+            $rd = $row.data
+            if ($null -ne $rd) {
+                $rt = ''
+                if ([string]$rd['via'] -ceq 'reset') { $rt = 'homing' } elseif ([string]$rd['via'] -ceq 'z-home') { $rt = 'api/head/z-home' }
+                $rd['route'] = $rt
+            }
+        } catch { }
+        Write-Journal "head.reset_declared" ([string]$row.text) $row.data "head"
+    } catch { }
+}
+
+# head.plc_link and head.plc_fault (docs/HEAD-BACKEND.md section 8.4; combined review fix, report item g1-33). The two kinds were registered at step S8b and nothing wrote them, and the safe
+# state's own rows are written only while the machine is armed, so a link that went down or a PLC that restarted while the machine was not armed (the usual state during a Reset and a Z
+# homing) left a head.plc_ticket LOST or REFUSED row with no cause on record. Called by the tick (Update-HeadPlcLink) once per pass, armed or not, and it writes:
+#   head.plc_link  one row when the link state (the sidecar's LINK line, $hl.linkUp) differs from the state the last row stood for, and one row for each RESTART line the link read;
+#   head.plc_fault one row when the ST names a fault (FAULT not zero) or a watchdog trip (state WDOG_TRIPPED or cause WATCHDOG) that the last row did not, and one row when BOOT_COUNT
+#                  is not the one the last ST showed. STOP_LATCHED alone is not a fault here: a stop this server took latches the PLC by design.
+# Rate limit: a row of a kind is written at most once a second, and a state that changed inside that second is written at the first tick after it (the net change, not each flap),
+# so a link that flaps does not fill the journal. Each row says whether the machine was armed; the Persian title of head.plc_fault says "in ARM state" and a row written disarmed
+# carries data.armed false (the wording is the owner's to review). A row records what the link and the ST said when the server read them. It is a record, not a stop, not a
+# measurement of the PLC and not a safety function. Under plc-sim and plc-bench only.
+function Write-JournalHeadPlcLinkRows([bool]$armed) {
+    if ($null -eq $journalSync) { return }
+    if (([string]$script:headBackend -cne 'plc-sim') -and ([string]$script:headBackend -cne 'plc-bench')) { return }
+    try {
+        $hl = $script:headLink
+        if ($null -eq $hl) { return }
+        $now = [double](Get-MonoMs)
+        $minMs = 1000.0
+        # The link state.
+        $cur = 'down'
+        if ([bool]$hl.linkUp) { $cur = 'up' }
+        $was = [string]$script:headPlcLinkRowState
+        if ($was -eq '') { $was = 'down' }
+        $lastAt = -1.0
+        if ($null -ne $script:headPlcLinkRowAtMs) { $lastAt = [double]$script:headPlcLinkRowAtMs }
+        if (($cur -cne $was) -and (($lastAt -lt 0) -or (($now - $lastAt) -ge $minMs))) {
+            $script:headPlcLinkRowState = $cur
+            $script:headPlcLinkRowAtMs = $now
+            $why = [string]$hl.linkWhy
+            $txt = 'Head PLC link ' + $cur + ' (it was ' + $was + ').'
+            if (($cur -ceq 'down') -and ($why -ne '')) { $txt = 'Head PLC link down (it was up): ' + $why + '.' }
+            Write-Journal "head.plc_link" $txt @{ event = ('link_' + $cur); state = $cur; was = $was; why = $why; contract_mismatch = [bool]$hl.contractBad; armed = $armed; head_backend = [string]$script:headBackend } "head"
+        }
+        # A RESTART line the link read (the PLC restarted, or the first link's classification). One row for each line, told apart by the time the server read it.
+        $rs = $hl.restart
+        if ($null -ne $rs) {
+            $rsAt = [double]$rs.atMs
+            $seenAt = -1.0
+            if ($null -ne $script:headPlcRestartRowAtMs) { $seenAt = [double]$script:headPlcRestartRowAtMs }
+            $rsLast = -1.0
+            if ($null -ne $script:headPlcRestartRowWrittenMs) { $rsLast = [double]$script:headPlcRestartRowWrittenMs }
+            if (($rsAt -ne $seenAt) -and (($rsLast -lt 0) -or (($now - $rsLast) -ge $minMs))) {
+                $script:headPlcRestartRowAtMs = $rsAt
+                $script:headPlcRestartRowWrittenMs = $now
+                $rf = @{}
+                foreach ($k in @($rs.fields.Keys)) { $rf[[string]$k] = [string]$rs.fields[$k] }
+                Write-Journal "head.plc_link" 'Head PLC restart reported on the link (a RESTART line).' @{ event = 'restart'; fields = $rf; armed = $armed; head_backend = [string]$script:headBackend } "head"
+            }
+        }
+        # The newest ST: a fault, a watchdog trip, a BOOT_COUNT that is not the last one seen.
+        $stn = $hl.st
+        if (($null -ne $stn) -and ($null -ne $stn.fields)) {
+            $f = $stn.fields
+            $fault = [long]0
+            if ([regex]::IsMatch([string]$f['fault'], '^[0-9]{1,18}$')) { $fault = [long][string]$f['fault'] }
+            $state = [string]$f['state']
+            $cause = [string]$f['cause']
+            $tripped = (($state -ceq 'WDOG_TRIPPED') -or ($cause -ceq 'WATCHDOG'))
+            $key = ''
+            if (($fault -ne 0) -or $tripped) { $key = 'fault=' + [string]$fault + ';state=' + $state + ';cause=' + $cause }
+            $lastKey = [string]$script:headPlcFaultRowKey
+            $fAt = -1.0
+            if ($null -ne $script:headPlcFaultRowAtMs) { $fAt = [double]$script:headPlcFaultRowAtMs }
+            if ($key -cne $lastKey) {
+                if ($key -eq '') {
+                    $script:headPlcFaultRowKey = ''
+                } elseif (($fAt -lt 0) -or (($now - $fAt) -ge $minMs)) {
+                    $script:headPlcFaultRowKey = $key
+                    $script:headPlcFaultRowAtMs = $now
+                    $txt = 'Head PLC reports a fault: FAULT ' + [string]$fault + ', state ' + $state + ', cause ' + $cause + '.'
+                    if ($tripped -and ($fault -eq 0)) { $txt = 'Head PLC reports a watchdog trip: state ' + $state + ', cause ' + $cause + '.' }
+                    Write-Journal "head.plc_fault" $txt @{ event = 'fault'; fault = $fault; state = $state; cause = $cause; fcode = [string]$f['fcode']; armed = $armed; head_backend = [string]$script:headBackend } "head"
+                }
+            }
+            $boot = [long]-1
+            if ([regex]::IsMatch([string]$f['boot'], '^[0-9]{1,18}$')) { $boot = [long][string]$f['boot'] }
+            $seenBoot = [long]-1
+            if ($null -ne $script:headPlcBootSeen) { $seenBoot = [long]$script:headPlcBootSeen }
+            if ($boot -ge 0) {
+                if (($seenBoot -ge 0) -and ($boot -ne $seenBoot)) {
+                    $bAt = -1.0
+                    if ($null -ne $script:headPlcBootRowAtMs) { $bAt = [double]$script:headPlcBootRowAtMs }
+                    if (($bAt -lt 0) -or (($now - $bAt) -ge $minMs)) {
+                        $script:headPlcBootRowAtMs = $now
+                        $script:headPlcBootSeen = $boot
+                        Write-Journal "head.plc_fault" ('Head PLC BOOT_COUNT changed from ' + [string]$seenBoot + ' to ' + [string]$boot + ' (the PLC restarted).') @{ event = 'boot_count_changed'; boot_was = $seenBoot; boot = $boot; armed = $armed; head_backend = [string]$script:headBackend } "head"
+                    }
+                } elseif ($seenBoot -lt 0) {
+                    $script:headPlcBootSeen = $boot
+                }
+            }
+        }
+    } catch { }
+}
+
+# head.z_suspect (docs/HEAD-BACKEND.md section 8.4, step S11e): one row for each event that marked a nozzle suspect and one for each Reset declaration that cleared a mark,
+# built by headplc.ps1 (Add-HeadPlcSuspectRow queues it; headplc.ps1 writes no journal row) and written here. data.event is mark or clear and data.cause names the cause;
+# an estop_proxy cause is a GUESS about an event the server saw, not a reading of the E-stop. Under plc-sim and plc-bench only. A row proves only that the server wrote
+# it. It is not a safety function, and it does not say that any lift is where its count says.
+function Write-JournalHeadZSuspect($row) {
+    if ($null -eq $journalSync) { return }
+    if (([string]$script:headBackend -cne 'plc-sim') -and ([string]$script:headBackend -cne 'plc-bench')) { return }
+    try {
+        if ($null -eq $row) { return }
+        Write-Journal "head.z_suspect" ([string]$row.text) $row.data "head"
     } catch { }
 }
 
@@ -689,6 +893,13 @@ $script:lastConnectTry = [DateTime]::MinValue
 # Invoke-StartRestState's extra attempt is made this way, because its RAPIDSTOP(2) and WDOG=0 must come
 # before any relink; Sync-Hardware-State relinks Y2 after them, as it does at any sync.
 function Try-ConnectZmc([switch]$NoRelink) {
+    # The head backend (docs/HEAD-BACKEND.md section 1.2): under plc-sim and plc-bench no machine may be connected, so this refuses
+    # before any ping or ZMC call, for all four of its callers. The refusal is journaled once, not on every try.
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        $zmcRefusal = 'ZMC connection refused: head backend ' + [string]$script:headBackend + ' forbids a machine'
+        if ([string]$script:zmcRefusalText -cne $zmcRefusal) { $script:zmcRefusalText = $zmcRefusal; Write-JournalZmcConnect $false $null $zmcRefusal }
+        return $false
+    }
     if (([DateTime]::Now - $script:lastConnectTry).TotalSeconds -lt 10) { return $false }
     $script:lastConnectTry = [DateTime]::Now
     try {
@@ -717,6 +928,341 @@ $zmcHandle = [IntPtr]::Zero
 $controllerConnected = $false
 [void](Try-ConnectZmc)
 
+# ------------------------------------------------------------ the gantry token, server side (step S10b; docs/HEAD-BACKEND.md sections 5.1 to 5.4)
+# Under plc-sim and plc-bench only. Under vendor-udp none of this sends or waits, and the backstop in Zmc-Exec does nothing. The token is a host rule:
+# it is enforced here (the Zmc-Exec backstop and the request and release functions) and in the sidecar (GantryArbiter). Nothing on the ZMC, the head
+# PLC or a drive enforces it, and a second process or a direct ZMC call that does not pass the backstop bypasses it.
+# WARNING: not a safety function. The standing residuals of docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs a person; there is
+# no external device monitoring and no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected.
+
+# The token state, main thread only. held: the sidecar granted G and it is not yet released. gepoch: the epoch of that grant. tokId: the id of the TOK
+# out (0 when none). tokSentStops and stops: the stop count when that TOK was sent, and the count now. grantMs: when the grant was taken (-1 before any).
+# orphan: the epoch of a grant that is to be released once the gantry is idle, or -1. lastDenyWhy: the reason of the last denial, for the text.
+$script:gantryToken = @{ held = $false; gepoch = [long]0; tokId = [long]0; tokSentStops = [long]0; stops = [long]0; grantMs = [double]-1.0; orphan = [long]-1; lastDenyWhy = '' }
+# The time (Get-MonoMs) of the last gantry MOVE that the backstop let through; -1 before any. The settle time counts from the later of it and the grant.
+$script:gantryLastMoveMs = -1.0
+# The raw motion verbs that the backstop holds back (docs/HEAD-BACKEND.md section 5.1). CONNECT( is not one of them, on purpose.
+$script:gantryMotionVerbPattern = '(?i)\b(MOVE\w*|VMOVE|FORWARD|REVERSE|DATUM|CONNPATH|CAMBOX|CAM|MOVELINK|MOVESLINK|MHELICAL|MSPHERICAL|ADDAX)\s*\('
+
+# Whether a command is a raw motion verb that the backstop holds back (section 5.1). Pure: it reads the pattern above and sends nothing.
+function Test-ZmcMotionVerb([string]$cmd) {
+    return ([string]$cmd -match $script:gantryMotionVerbPattern)
+}
+
+function Test-GantryTokenMode {
+    return (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench'))
+}
+
+function Test-GantryTokenHeld { return [bool]$script:gantryToken.held }
+
+function Test-GantryTokenBusy { return ([long]$script:gantryToken.tokId -gt 0) }
+
+function Get-GantryTokenLastDenyWhy { return [string]$script:gantryToken.lastDenyWhy }
+
+# The executor's denial bound and the route's wait, in ms (section 5.1). The constants live in headplc.ps1 with the other token constants.
+function Get-GantryTokenWaitMs {
+    if ($null -ne $script:headPlcTokenWaitMs) { return [double]$script:headPlcTokenWaitMs }
+    return 1000.0
+}
+function Get-GantryTokenRouteMs {
+    if ($null -ne $script:headPlcTokenRouteMs) { return [double]$script:headPlcTokenRouteMs }
+    return 300.0
+}
+
+# The refusal a gantry move answers with when the token is not granted (code gantry_token). English only: its Persian text is step S13's.
+# Regression review fix (rank 14, docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: server"): the sentence after the reason names the party that waits. The
+# gantry's callers (every MOVE route, the executor's move op) pass no side and get the gantry move's sentence, byte for byte as before. The executor's Z down, which faults after
+# it waited for G to be released and for no TOK to be out, passes 'z_down' and gets the Z down's. A side other than 'z_down' reads as none. The code, the opening words (which
+# journal_store.py's gantry_token rule reads) and the reason are the same for both. Wording only: nothing here decides a refusal.
+function New-GantryTokenRefusal([string]$why, [string]$side = '') {
+    $waits = 'A gantry move waits until every Z is up and no Z is moving.'
+    if ($side -ceq 'z_down') { $waits = 'A Z down waits until the gantry is idle and G is released.' }
+    return (New-ActuatorRefusal ('The gantry token was not granted (' + $why + '). ' + $waits + ' Nothing was sent.') 'gantry_token')
+}
+
+# Whether the last Zmc-Exec call was refused by the backstop for want of the token.
+function Test-ZmcRefusedByToken {
+    if ($null -eq $script:zmcLast) { return $false }
+    return ([string]$script:zmcLast.refused -ceq 'gantry_token')
+}
+
+# The settle time (plc.gantry_settle_ms, default 150): the gantry must have been still this long after its last MOVE before G is released.
+function Get-GantrySettleMs {
+    $v = $null
+    try { if ($null -ne $script:headPlcCfg) { $v = $script:headPlcCfg.gantry_settle_ms } } catch { $v = $null }
+    $d = 0.0
+    if (([string]$v -ne '') -and [double]::TryParse([string]$v, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$d) -and ($d -ge 0.0) -and ($d -le 60000.0)) { return $d }
+    return 150.0
+}
+
+# How long the executor's z_down waits for G before it gives up (report item g1-15, docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: server"): the token wait plus the settle time. The tick
+# releases G only once the gantry has been still for the settle time after its last MOVE, so a wait that did not include it gave up before a legal setting (up to 60000 ms) could ever release G, and every
+# production run faulted. The wait sends nothing; Get-GantryTokenWaitMs itself is unchanged (it also bounds a denied gantry TOK, which has nothing to do with the settle time).
+function Get-GantryZDownWaitMs {
+    return ([double](Get-GantryTokenWaitMs) + [double](Get-GantrySettleMs))
+}
+
+# Whether the Y2 follower is linked and still (section 5.2, item 3): LINK_AXIS(2) = 1 and VP_SPEED(2) = 0. An unreadable flag is false.
+function Test-GantryY2Still {
+    if (-not $controllerConnected) { return $false }
+    $link = Read-ZmcInteger "?LINK_AXIS(2)"
+    if (($null -eq $link) -or ([long]$link -ne 1)) { return $false }
+    $vp = Read-ZmcInteger "?VP_SPEED(2)"
+    if ($null -eq $vp) { return $false }
+    return ([long]$vp -eq 0)
+}
+
+# Whether the gantry has been still for the settle time since the later of its last MOVE and the last grant (section 5.1).
+function Test-GantrySettled([double]$nowMs) {
+    $since = [double]$script:gantryLastMoveMs
+    if ([double]$script:gantryToken.grantMs -gt $since) { $since = [double]$script:gantryToken.grantMs }
+    if ($since -lt 0.0) { return $true }
+    return (($nowMs - $since) -ge (Get-GantrySettleMs))
+}
+
+# The release conditions of section 5.1 that the server reads from the ZMC: no gantry move awaits its arrival, axes 0 and 1 are idle, Y2 is linked and
+# still, and the settle time has passed. An unreadable flag is false. Reads the ZMC; sends nothing.
+function Test-GantryIdleAttested([double]$nowMs) {
+    if ($null -ne $script:gantryTarget) { return $false }
+    if (-not (Test-AxesIdle)) { return $false }
+    if (-not (Test-GantryY2Still)) { return $false }
+    return (Test-GantrySettled $nowMs)
+}
+
+# Takes the answer to the TOK out, if the link has read one (Get-HeadPlcTokAnswer). A GRANT is held, unless a stop was carried out after the TOK was
+# sent: then the grant names an epoch the sidecar has moved past, it is an orphan, it is not held here, and the tick releases it once the gantry is idle.
+# A DENY is recorded with its reason. Returns 'GRANT', 'DENY' (an orphan counts as DENY: it is not granted here), or '' when no answer has come.
+function Read-GantryTokAnswer {
+    $gt = $script:gantryToken
+    $id = [long]$gt.tokId
+    if ($id -le 0) {
+        # Combined review fix (report item r1-28, docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: server"): no TOK is out, so an answer that is still in the link's table is for a TOK
+        # whose id this state no longer holds (the link was lost with the TOK out, the state was reset, and the sidecar then answered). A GRANT among them means the sidecar holds G with no owner
+        # here, so it is recorded as an orphan, which the tick releases with a REL once the gantry is attested idle, as a grant for a TOK sent before a stop is released. A DENY is dropped.
+        # Nothing is granted to anything and no frame is sent here.
+        if ((Test-GantryTokenMode) -and ($null -ne $script:headLink) -and ($null -ne $script:headLink.tokenAnswers) -and ($script:headLink.tokenAnswers.Count -gt 0)) {
+            foreach ($uk in @($script:headLink.tokenAnswers.Keys)) {
+                $ua = $script:headLink.tokenAnswers[$uk]
+                [void]$script:headLink.tokenAnswers.Remove($uk)
+                if (($null -ne $ua) -and ([string]$ua.verb -ceq 'GRANT')) {
+                    $ugs = ''
+                    try { $ugs = [string]$ua.fields['gepoch'] } catch { $ugs = '' }
+                    if ([regex]::IsMatch($ugs, '^[0-9]{1,18}$')) { $gt.orphan = [long]$ugs; $gt.lastDenyWhy = 'a grant arrived for a request this state no longer held, so it is released' }
+                }
+            }
+        }
+        return ''
+    }
+    $a = $null
+    if ((Test-GantryTokenMode) -and ($null -ne ${function:Get-HeadPlcTokAnswer})) {
+        try { $a = Get-HeadPlcTokAnswer $id } catch { $a = $null }
+    }
+    $verb = ''
+    if ($null -ne $a) { $verb = [string]$a.verb }
+    if ($verb -ceq '') { return '' }
+    $gt.tokId = [long]0
+    if ($verb -ceq 'GRANT') {
+        if ([long]$gt.tokSentStops -ne [long]$gt.stops) {
+            $gt.orphan = [long]$a.gepoch
+            $gt.lastDenyWhy = 'a stop was carried out after the request, so its grant is released'
+            return 'DENY'
+        }
+        $gt.held = $true
+        $gt.gepoch = [long]$a.gepoch
+        $gt.grantMs = [double](Get-MonoMs)
+        $gt.lastDenyWhy = ''
+        return 'GRANT'
+    }
+    $why = [string]$a.why
+    if ([int]$a.ax -ge 0) { $why = $why + ' on axis ' + [string]$a.ax }
+    $gt.lastDenyWhy = $why
+    return 'DENY'
+}
+
+# Sends TOK want=G when none is out (Submit-HeadPlcTok). Returns 'sent', or why it was not sent. Nothing is waited for.
+function Send-GantryTokRequest {
+    if (Test-GantryTokenBusy) { return 'sent' }
+    $t = $null
+    if ((Test-GantryTokenMode) -and ($null -ne ${function:Submit-HeadPlcTok})) {
+        try { $t = Submit-HeadPlcTok } catch { $t = @{ ok = $false; id = [long]0; why = 'exception' } }
+    }
+    if ($null -eq $t) { return 'no_link' }
+    if (-not [bool]$t.ok) { return [string]$t.why }
+    $script:gantryToken.tokId = [long]$t.id
+    $script:gantryToken.tokSentStops = [long]$script:gantryToken.stops
+    return 'sent'
+}
+
+# Whether a Z move that has not reached DONE is pending on the server (section 5.1). A failure reads as pending: the request then refuses.
+function Test-GantryPendingZ {
+    $tickets = $null
+    if ($null -ne $script:headLink) { $tickets = $script:headLink.tickets }
+    # Combined review fix (g1 item 4): the newest fresh status lets a move that a stop aborted (ACKED for good) stop counting as pending once the axis shows idle. With no
+    # fresh status, or an error reading it, every ACKED move counts, as before.
+    $pendFields = $null
+    if ($null -ne ${function:Get-HeadPlcFreshFields}) { try { $pendFields = Get-HeadPlcFreshFields } catch { $pendFields = $null } }
+    if ((Test-GantryTokenMode) -and ($null -ne ${function:Test-HeadPlcAnyZPending})) {
+        try { return [bool](Test-HeadPlcAnyZPending $tickets $pendFields) } catch { return $true }
+    }
+    return $false
+}
+
+# The route's request for G (section 5.1, Request-GantryToken). Returns $null when the server holds G, else the refusal to answer with (code
+# gantry_token). It refuses at once while a Z move is pending on the server, with no round trip. Otherwise it sends TOK want=G when none is out, and
+# waits up to 300 ms, serving a STOP (Test-StopRequested renews the lease). Under vendor-udp it returns $null and sends nothing.
+function Request-GantryToken {
+    if (-not (Test-GantryTokenMode)) { return $null }
+    [void](Read-GantryTokAnswer)
+    if (Test-GantryTokenHeld) { return $null }
+    if (Test-GantryPendingZ) { return (New-GantryTokenRefusal 'a Z move is pending on the server') }
+    $sent = Send-GantryTokRequest
+    if ($sent -cne 'sent') { return (New-GantryTokenRefusal ('TOK not sent: ' + $sent)) }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $got = Read-GantryTokAnswer
+        if (Test-GantryTokenHeld) { return $null }
+        if ($got -ceq 'DENY') { return (New-GantryTokenRefusal (Get-GantryTokenLastDenyWhy)) }
+        if ($sw.ElapsedMilliseconds -ge (Get-GantryTokenRouteMs)) { break }
+        if (Test-StopRequested) { return (New-GantryTokenRefusal 'a STOP was carried out while the request waited') }
+        Start-Sleep -Milliseconds 10
+    }
+    return (New-GantryTokenRefusal ('no answer within ' + [string][int](Get-GantryTokenRouteMs) + ' ms'))
+}
+
+# Releases G (section 5.1). The local hold is cleared before REL is sent, so no MOVE passes the backstop after the release. The caller has attested
+# the gantry idle. Returns the send's result.
+function Send-GantryTokRelease {
+    $gt = $script:gantryToken
+    $ge = [long]$gt.gepoch
+    $gt.held = $false
+    $r = 'no_link'
+    if ((Test-GantryTokenMode) -and ($null -ne ${function:Send-HeadPlcRel})) {
+        try { $r = [string](Send-HeadPlcRel $ge $true ([long]0)) } catch { $r = 'exception' }
+    }
+    return $r
+}
+
+# The route's release (section 5.1, Release-GantryTokenIfSettled), after an arrival wait: it judges a move the arrival read-back has not judged yet,
+# then waits at most the settle time (plus a margin), serving a STOP, for the gantry to be attested idle, and releases G. Returns $true when G was
+# released. $false leaves G to the tick's Update-GantryTokenRelease.
+function Release-GantryTokenIfSettled {
+    if (-not (Test-GantryTokenMode)) { return $false }
+    if (-not (Test-GantryTokenHeld)) { return $false }
+    $limit = (Get-GantrySettleMs) + 100.0
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        if ($null -ne $script:gantryTarget) { [void](Test-GantryArrived) }
+        if (Test-GantryIdleAttested ([double](Get-MonoMs))) { break }
+        if ($sw.ElapsedMilliseconds -ge $limit) { return $false }
+        if (Test-StopRequested) { return $false }
+        Start-Sleep -Milliseconds 10
+    }
+    [void](Send-GantryTokRelease)
+    return $true
+}
+
+# The tick's part of the token (section 5.1): it takes the answer to a TOK out, releases a held G once the gantry is attested idle, and releases an
+# orphan grant the same way. It reads the ZMC only while G is held or an orphan is owed. Returns 'released', 'orphan' or ''.
+function Update-GantryTokenRelease {
+    if (-not (Test-GantryTokenMode)) { return '' }
+    [void](Read-GantryTokAnswer)
+    $gt = $script:gantryToken
+    if ((-not [bool]$gt.held) -and ([long]$gt.orphan -lt 0)) { return '' }
+    if (-not (Test-GantryIdleAttested ([double](Get-MonoMs)))) { return '' }
+    if ([bool]$gt.held) {
+        [void](Send-GantryTokRelease)
+        return 'released'
+    }
+    $og = [long]$gt.orphan
+    $gt.orphan = [long]-1
+    $r = 'no_link'
+    if ((Test-GantryTokenMode) -and ($null -ne ${function:Send-HeadPlcRel})) {
+        try { $r = [string](Send-HeadPlcRel $og $true ([long]0)) } catch { $r = 'exception' }
+    }
+    return 'orphan'
+}
+
+# A stop revokes the token here, as the sidecar's stop revokes its own (section 5.1). Under plc only. No frame is sent and no request is made. A TOK
+# out is still read, and a grant for it is then an orphan.
+function Revoke-GantryTokenOnStop {
+    # Combined review fix (g1 item 1): a backend that the evidence latch refused still revokes the token its stop belongs to (headplc.ps1, $script:headBackendPre).
+    $hbRev = [string]$script:headBackend
+    if ($hbRev -ceq 'refused') { $hbRev = [string]$script:headBackendPre }
+    if (($hbRev -cne 'plc-sim') -and ($hbRev -cne 'plc-bench')) { return }
+    $gt = $script:gantryToken
+    $gt.held = $false
+    $gt.stops = [long]$gt.stops + 1
+    $gt.lastDenyWhy = 'a stop was carried out'
+}
+
+# The link lost (section 2.8): the sidecar that held G is gone or is being restarted, so the token state is cleared. No frame is sent.
+function Reset-GantryTokenState {
+    $gt = $script:gantryToken
+    $gt.held = $false
+    $gt.tokId = [long]0
+    $gt.orphan = [long]-1
+    $gt.lastDenyWhy = ''
+}
+
+# The Z-down gate of section 5.2 for one nozzle under plc (Get-HeadPlcZDownGate over eight facts, each read here). Null when a Z down may be sent,
+# else the refusal (text and code). Reads the ZMC and sends nothing. A fact that cannot be read is false.
+function Get-NozzleZDownTokenRefusal([int]$noz) {
+    if (-not (Test-GantryTokenMode)) { return $null }
+    $now = [double](Get-MonoMs)
+    $facts = @{
+        controllerConnected = [bool]$controllerConnected
+        gantryIdle = $false
+        y2Still = $false
+        gantryTargetClear = ($null -eq $script:gantryTarget)
+        settled = $false
+        tokenFree = ((-not (Test-GantryTokenHeld)) -and (-not (Test-GantryTokenBusy)))
+        rNotBusy = $false
+        nozzleReady = $false
+    }
+    if ([bool]$controllerConnected) {
+        $facts.gantryIdle = [bool](Test-AxesIdle)
+        $facts.y2Still = [bool](Test-GantryY2Still)
+    }
+    $facts.settled = [bool](Test-GantrySettled $now)
+    $tickets = $null
+    $fields = $null
+    if ($null -ne $script:headLink) {
+        $tickets = $script:headLink.tickets
+        if ($null -ne $script:headLink.st) { $fields = $script:headLink.st.fields }
+    }
+    $rbFields = $null
+    if ($null -ne ${function:Get-HeadPlcFreshFields}) { try { $rbFields = Get-HeadPlcFreshFields } catch { $rbFields = $null } }
+    if ((Test-GantryTokenMode) -and ($null -ne ${function:Test-HeadPlcRBusy})) {
+        try { $facts.rNotBusy = (-not [bool](Test-HeadPlcRBusy $tickets $noz $rbFields)) } catch { $facts.rNotBusy = $false }
+    }
+    if ((Test-GantryTokenMode) -and ($null -ne ${function:Test-HeadPlcNozzleReady})) {
+        try { $facts.nozzleReady = [bool](Test-HeadPlcNozzleReady $noz $fields) } catch { $facts.nozzleReady = $false }
+    }
+    $g = $null
+    if ((Test-GantryTokenMode) -and ($null -ne ${function:Get-HeadPlcZDownGate})) {
+        try { $g = Get-HeadPlcZDownGate $facts } catch { $g = $null }
+    }
+    if ($null -eq $g) { return (New-ActuatorRefusal 'Z down refused: the gate could not run. Nothing was sent.' 'z_down_no_gantry_state') }
+    if ([bool]$g.ok) { return $null }
+    return (New-ActuatorRefusal ('Z down refused (nozzle ' + [string]$noz + '): ' + [string]$g.why + '. Nothing was sent.') ([string]$g.code))
+}
+
+# The strict belief of one nozzle under plc (section 5.4): Test-HeadPlcNozzleBelievedDown over the newest ST and the tickets. Until a status has been
+# read, a nozzle is believed down. A failure reads as down (fail closed).
+function Test-NozzleBelievedDownPlc([int]$noz) {
+    if ($null -eq $script:headLink) { return $true }
+    if ($null -eq $script:headLink.st) { return $true }
+    if ((Test-GantryTokenMode) -and ($null -ne ${function:Test-HeadPlcNozzleBelievedDown})) {
+        try {
+            $lim = [double][Math]::Round([double]$motionCfg.z_travel_clear_mm * [double]$headCfg.z_pulses_per_mm)
+            $plcPpm = $null
+            if ($null -ne $script:headPlcCfg) { $plcPpm = $script:headPlcCfg.z_pulses_per_mm }
+            return [bool](Test-HeadPlcNozzleBelievedDown $noz $script:headLink.st.fields $script:headLink.tickets $lim $headCfg.z_pulses_per_mm $plcPpm ([bool]$script:headPlcR8Declared))
+        } catch { return $true }
+    }
+    return $true
+}
+
 # The ZMC's answer to a command. A call waits up to 1000 ms, or what a wait has set in $script:zmcCallTimeoutMs
 # for its poll (Wait-IdleServingStop sets 100 ms; null otherwise).
 $script:zmcCallTimeoutMs = $null
@@ -734,6 +1280,16 @@ function Zmc-Exec([string]$cmd) {
     $callStart = 0.0
     try { $callStart = [double](Get-MonoMs) } catch { $callStart = 0.0 }
     $script:zmcLast = @{ cmd = $cmd; rc = $null; ms = 0.0 }
+    # Step S10b (section 5.1, the backstop): under plc a raw motion verb is not sent unless the server holds the gantry token. Nothing is sent, and the
+    # answer is null with zmcLast.refused set, so the caller answers gantry_token. A motion verb sent while the token is held stamps the time the
+    # settle time counts from. Not a safety function: a direct ZMC call that does not pass here is not held back by it.
+    if ((([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) -and (Test-ZmcMotionVerb $cmd)) {
+        if (-not [bool]$script:gantryToken.held) {
+            $script:zmcLast = @{ cmd = $cmd; rc = $null; ms = 0.0; refused = 'gantry_token' }
+            return $null
+        }
+        $script:gantryLastMoveMs = [double](Get-MonoMs)
+    }
     if (-not $controllerConnected -or $zmcHandle -eq [IntPtr]::Zero) { return "" }
     $timeoutMs = 1000
     if ($null -ne $script:zmcCallTimeoutMs) { $timeoutMs = [int]$script:zmcCallTimeoutMs }
@@ -763,6 +1319,113 @@ $monoClock = [System.Diagnostics.Stopwatch]::StartNew()
 function Get-MonoMs {
     if ($null -ne $script:monoClock) { return $script:monoClock.Elapsed.TotalMilliseconds }
     return ([System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency)
+}
+
+# The gaps between this server's main-thread LEASE POINTS (head-backend design step S1, docs/HEAD-BACKEND.md section 7.2; recorded in
+# docs/SAFETY-RESIDUALS.md, 2026-11-03). A lease point is a place where, under the head PLC design, a lease would be renewed: the tick,
+# every call of Test-StopRequested, and every pass of Wait-AxesIdle (every other stop-serving wait reaches Test-StopRequested on each
+# pass, so none has a call of its own). Note-MainAlive, called there, stores the time since the previous call in this ring buffer; the
+# tick closes each minute with Write-MainGapRow, which writes one server.main_gap journal row (the largest gap, p50, p99, p99.9 and the
+# sample count) and starts the next minute. The numbers set the head PLC's lease and watchdog from evidence instead of a guess
+# (docs/HEAD-BACKEND.md section 12, decision 4).
+#   - A MEASUREMENT ONLY. It sends nothing to any board, the ZMC or any PLC, changes no answer, adds no wait, no refusal and no fault.
+#     Each call from existing code is behind a function-drive guard and a try, so a failure of it never reaches the stop path.
+#   - The state is made HERE, by the server's top level, and nowhere else: a test that loads every function but never runs this line has
+#     no state, so Note-MainAlive returns at once and Write-MainGapRow writes nothing. The clock is the performance counter
+#     (Stopwatch.GetTimestamp: monotonic, not the wall clock), never Get-MonoMs, which a simulator replaces with a model clock.
+#   - Main thread only, a plain hashtable, no lock. Note-MainAlive writes into the buffer and does nothing else: no sort, no journal call.
+#   - 65536 gaps are kept in a ring. More than that in one minute (a tight poll loop can) and the percentiles are over the newest 65536
+#     (the row says kept); the largest gap stays exact. The first call has no predecessor and records no gap.
+#   - KNOWN LIMITS: a Start-Sleep of 10 or 50 ms inside a wait is rounded up to the system timer tick, about 15.6 ms on Windows PowerShell
+#     5.1, so a gap measured inside a wait is expected near that, not near the sleep (the counter itself is finer; the row carries hi_res).
+#     A served STOP shows as a gap of at least 300 ms (the stop core's WDOG wait runs inside the poll that serves it). A thread that hangs
+#     writes no row. The cost of a call is NOT measured on Windows PowerShell 5.1.
+# WARNING Not a safety function, and it adds none. The standing residuals: the E-stop is single-channel and needs a person, and it is the
+# only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller or drive enforces
+# a travel limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so
+# a Z height is a belief; the head leg of a software stop reaches no device today; and the effect of 106r on a Z lift is unproven.
+$mainGap = @{
+    buf = (New-Object 'double[]' 65536)
+    cap = 65536
+    pos = 0
+    n = [long]0
+    maxMs = 0.0
+    last = [long]-1
+    since = [long]-1
+    msPerTick = (1000.0 / [double][System.Diagnostics.Stopwatch]::Frequency)
+    hiRes = [bool][System.Diagnostics.Stopwatch]::IsHighResolution
+    windowMs = 60000.0
+}
+
+# Records the time since the previous lease point. Returns nothing, whatever happens; called only through the guard
+# if ($null -ne ${function:Note-MainAlive}) { try { Note-MainAlive } catch { } } so that it may be absent and may fail. ⚠ Not a safety
+# function. The standing residuals: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three
+# controllers; no EDM; no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the
+# vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+function Note-MainAlive {
+    $g = $script:mainGap
+    if ($null -eq $g) { return }
+    $t = [System.Diagnostics.Stopwatch]::GetTimestamp()
+    $prev = [long]$g.last
+    $g.last = $t
+    if ($prev -lt 0) { return }
+    $ms = [double]($t - $prev) * [double]$g.msPerTick
+    if ($ms -lt 0.0) { $ms = 0.0 }
+    $p = [int]$g.pos
+    $g.buf[$p] = $ms
+    $p = $p + 1
+    if ($p -ge [int]$g.cap) { $p = 0 }
+    $g.pos = $p
+    $g.n = [long]$g.n + 1
+    if ($ms -gt [double]$g.maxMs) { $g.maxMs = $ms }
+}
+
+# Closes the minute: when at least windowMs have passed since the last row, writes one server.main_gap row from the gaps noted since,
+# and starts the next minute (the largest gap and the count are cleared; the last call's time is kept, so a gap that straddles the
+# boundary is still counted). Called ONLY from the end of the tick, after the run executor's step, never from a stop poll and never from
+# another thread: it copies and sorts the buffer, which a stop poll must not pay for. Nearest-rank percentiles (the value at rank
+# ceil(kept x q) of the sorted gaps, so each is a gap that really happened). No row when no gap was noted. The window closes at a
+# tick, so window_ms can exceed 60000 after a long handler, and the row says so. The state is cleared BEFORE the row is queued, so a
+# row that failed is lost rather than retried on every tick. Writes nothing to any controller. ⚠ Not a safety function. The standing
+# residuals: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; no EDM; no
+# guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge
+# nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+function Write-MainGapRow {
+    $g = $script:mainGap
+    if ($null -eq $g) { return }
+    $now = [System.Diagnostics.Stopwatch]::GetTimestamp()
+    if ([long]$g.since -lt 0) { $g.since = $now; return }
+    $spanMs = [double]($now - [long]$g.since) * [double]$g.msPerTick
+    if ($spanMs -lt [double]$g.windowMs) { return }
+    $count = [long]$g.n
+    $peak = [double]$g.maxMs
+    $kept = 0
+    $sorted = $null
+    if ($count -gt 0) {
+        $kept = [int][Math]::Min([long]$g.cap, $count)
+        $sorted = New-Object 'double[]' $kept
+        [Array]::Copy($g.buf, $sorted, $kept)
+        [Array]::Sort($sorted)
+    }
+    $g.n = [long]0
+    $g.pos = 0
+    $g.maxMs = 0.0
+    $g.since = $now
+    if ($count -le 0) { return }
+    $perMille = @(500, 990, 999)
+    $pct = New-Object 'double[]' 3
+    for ($k = 0; $k -lt 3; $k++) {
+        $ix = ([int][Math]::Floor(([double]$kept * [double]$perMille[$k] + 999.0) / 1000.0)) - 1
+        if ($ix -lt 0) { $ix = 0 }
+        if ($ix -ge $kept) { $ix = $kept - 1 }
+        $pct[$k] = [Math]::Round([double]$sorted[$ix], 2)
+    }
+    $peak = [Math]::Round($peak, 2)
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $secs = [long][Math]::Round($spanMs / 1000.0)
+    $msg = "Main thread gaps over the last " + $secs.ToString($inv) + " s: largest " + $peak.ToString("0.##", $inv) + " ms, p50 " + $pct[0].ToString("0.##", $inv) + " ms, p99 " + $pct[1].ToString("0.##", $inv) + " ms, p99.9 " + $pct[2].ToString("0.##", $inv) + " ms (" + $count.ToString($inv) + " samples)."
+    $data = @{ window_ms = [Math]::Round($spanMs, 1); samples = $count; kept = $kept; max_ms = $peak; p50_ms = $pct[0]; p99_ms = $pct[1]; p999_ms = $pct[2]; hi_res = [bool]$g.hiRes }
+    Write-Journal "server.main_gap" $msg $data "system"
 }
 
 # UDP Communication helpers
@@ -811,6 +1474,9 @@ $script:gantryUdpError = ""
 $headPort = 2000
 
 function Send-Head-Udp([string]$cmd) {
+    # The head backend guard (docs/HEAD-BACKEND.md section 3.1): under any backend other than vendor-udp no UDP head frame leaves this
+    # PC. It fails closed and never translates. Pending decision 16: no head stop leg exists until steps S5 and S6.
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { $script:headUdpError = 'head backend is ' + [string]$script:headBackend + ': no UDP head frame'; return $false }
     try {
         $port = 2000
         if ($script:headPort) { $port = [int]$script:headPort }
@@ -874,6 +1540,14 @@ function Get-BoardPortProblem([string]$ip) {
 # live only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; and
 # the effect of 106r on a Z lift is unproven.
 function Get-HeadBoardProblem {
+    # Under a PLC backend the head board is the head PLC, and its problem is the link's (docs/HEAD-BACKEND.md section 1.2, step S8).
+    # Under vendor-udp this block is not reached and nothing here changes.
+    if ([string]$script:headBackend -clike 'plc-*') {
+        if ($null -ne ${function:Get-HeadPlcProblem}) {
+            try { return [string](Get-HeadPlcProblem ([double](Get-MonoMs))) } catch { return 'head_plc_link_down: the head PLC link check threw' }
+        }
+        return 'head_plc_link_down: the head PLC link check is not loaded'
+    }
     $port = Get-BoardPortProblem $HeadIp
     if ($port) { return $port }
     $now = $null
@@ -908,6 +1582,15 @@ function Get-HeadPingProblemText([string]$status) {
 # travel limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected; the vendor boards
 # acknowledge nothing; and the effect of 106r on a Z lift is unproven.
 function Get-HeadRebootedText {
+    # Step S12b (docs/HEAD-BACKEND.md section 4.1): under plc-sim and plc-bench the flag is derived from the head PLC's own status
+    # (Update-HeadPlcNeedsReset), and the text names that cause: a restart (BOOT_COUNT), a failed contract check, a latched stop or a fault.
+    # It never mentions the vendor's UDP port, which carries nothing under a head PLC. Under vendor-udp the text below is unchanged. The text
+    # is a statement of what the host read; it is not a safety function, and the residuals above hold.
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        $plcWhy = [string]$script:headPlcResetText
+        if ($plcWhy -eq '') { $plcWhy = 'the head PLC needs a reset' }
+        return ("The head PLC is not ready for head motion: " + $plcWhy + ". Nothing was sent.")
+    }
     return ("The head board restarted (it announced itself on UDP 6666 at " + [string]$machineState.head_restarted_at + ", after this session's head reset), and its lifts ignore motion until the head reset has run again. Press Reset first. Nothing was sent.")
 }
 
@@ -1485,6 +2168,12 @@ function Read-HeadReport([long]$sinceSeq = -1) {
 # gaining or losing the port and any foreign sender, measure each board's rate over at least 1 s, and
 # put the listener's state in $machineState.boards for /api/status. Emits nothing.
 function Update-BoardReports {
+    # The head backend (docs/HEAD-BACKEND.md section 1.5, headplc.ps1): under plc-sim, plc-bench and plc-t13 the machine-evidence latch
+    # and the end of the T13 window are checked on every tick. A throw latches refused, which fails closed. This is a proxy, not a
+    # safety function, and an E-stop press is still recorded nowhere.
+    if ((([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench') -or ([string]$script:headBackend -ceq 'plc-t13')) -and ($null -ne ${function:Invoke-HeadEvidenceCheck})) {
+        try { Invoke-HeadEvidenceCheck } catch { Invoke-HeadBackendLatch 'head_backend_evidence' ('the evidence check threw: ' + $_.Exception.Message) }
+    }
     $s = $script:boardRx
     if ($null -eq $s) { return }
     try {
@@ -1886,7 +2575,12 @@ function Update-BoardLiveness($now = $null) {
     try { $portCode = [string](Get-BoardRxProblemCode) } catch { $portCode = "state_unreadable" }
     if ($portCode) { [void]$alerts.Add(@{ code = 'port_unbound'; detail = $portCode }) }
     if ($machineState.gantry_stream_silent) { [void]$alerts.Add(@{ code = 'gantry_silent'; detail = [string]$machineState.gantry_stream_age_ms }) }
-    if ($machineState.head_needs_reset) { [void]$alerts.Add(@{ code = 'head_restarted'; detail = [string]$machineState.head_restarted_at }) }
+    if ($machineState.head_needs_reset) {
+        # Step S12b (section 4.1): under a head PLC backend the head_restarted chip shows for a BOOT_COUNT change only. A latched or faulted PLC is
+        # not a restart, and a disarmed PLC is normally watchdog-tripped. Under vendor-udp the chip is as it was.
+        $plcQuiet = ((([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) -and ([string]$script:headPlcResetCause -cne 'boot_count'))
+        if (-not $plcQuiet) { [void]$alerts.Add(@{ code = 'head_restarted'; detail = [string]$machineState.head_restarted_at }) }
+    }
     if ($machineState.gantry_board_restarted) { [void]$alerts.Add(@{ code = 'gantry_restarted'; detail = [string]$machineState.gantry_restarted_at }) }
     $machineState.board_alerts = @($alerts.ToArray())
 }
@@ -1900,6 +2594,14 @@ function Update-BoardLiveness($now = $null) {
 function Get-HeadResetKeptNozzles {
     $kept = @()
     try {
+        # Step S14b (docs/HEAD-BACKEND.md section 6.6, pending decision 1): under the head PLC's drop policy a Reset keeps no nozzle open, whatever head_reset_keeps_held says.
+        # Test-HeadPlcValveDrop is false under vendor-udp and under every other backend, so the vendor head reset reads this function exactly as before. Not a safety function;
+        # the residuals restated above hold (the E-stop is single-channel and needs a person, no EDM, no guard interlock, racking undetected, the vendor boards acknowledge nothing).
+        if ($null -ne ${function:Test-HeadPlcValveDrop}) {
+            $dropNow = $false
+            try { $dropNow = [bool](Test-HeadPlcValveDrop) } catch { $dropNow = $false }
+            if ($dropNow) { return @() }
+        }
         if ($null -eq (Get-Command Get-CycleFileState -ErrorAction SilentlyContinue)) { return @() }
         $cs = Get-CycleFileState
         if ($null -eq $cs -or [string]$cs.problem -ne "" -or $null -eq $cs.data) { return @() }
@@ -1942,6 +2644,27 @@ function Invoke-HeadInit([double]$timeoutSec = 30) {
     if ($null -ne $rx) { return @{ ok = $false; code = "board_reports_unbound"; homed = @(); missing = @(); reset_done = $false; reset_token = ""; heard = @(); heard_extra = 0; since_seq = (Get-BoardRxSeq); msg = ("The head reset cannot hear the boards' reports: " + $rx.state + ". Nothing was sent to the head board. " + $rx.advice + " Then try again.") } }
     $why = Get-HeadBoardProblem
     if ($why) { return @{ ok = $false; homed = @(); missing = @(); reset_done = $false; reset_token = ""; heard = @(); heard_extra = 0; since_seq = (Get-BoardRxSeq); msg = "Head board command not delivered: $why" } }
+    # Step S11d (docs/HEAD-BACKEND.md section 4.2, second half): under plc-sim and plc-bench the head reset is the head PLC's. Invoke-HeadInitPlc raises the nozzles whose
+    # count is valid, takes the operator's declarations, clears the valves, and answers with the nozzles still undeclared; no vendor frame is built below this point,
+    # and no board init window is opened (the head board is not the vendor's). The Reset route's answers were stamped with this request's number (section 4.3) and are
+    # used once. headplc.ps1 writes no journal row, so head.reset_declared is written here. Under vendor-udp this block is not entered and nothing above or below changes.
+    # Not a safety function; the standing residuals of docs/SAFETY-RESIDUALS.md hold.
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        $hiPlc = $null
+        try {
+            if ($null -ne ${function:Invoke-HeadInitPlc}) { $hiPlc = Invoke-HeadInitPlc $script:headPlcInitCall }
+        } catch {
+            $hiPlc = $null
+        }
+        $script:headPlcInitCall = $null
+        if ($null -eq $hiPlc) {
+            $hiPlc = @{ ok = $false; code = "head_plc_not_armed"; homed = @(); missing = @(); undeclared = @(); reset_done = $false; reset_token = ""; heard = @(); heard_extra = 0; since_seq = (Get-BoardRxSeq); msg = "Head PLC reset NOT done: the head PLC reset did not run (it threw, or is not loaded). No nozzle may be taken for raised." }
+        }
+        Write-JournalHeadResetDeclared $hiPlc
+        # Step S11e: the head.z_suspect rows of this sequence (a mark cleared by the declaration) are written now, after the reset row, so the two sit in order.
+        if ($null -ne ${function:Apply-HeadPlcSuspectRows}) { Apply-HeadPlcSuspectRows }
+        return $hiPlc
+    }
     # Only what arrives from here on counts: the newest datagram's number now, before any frame, where
     # this used to throw away up to 200 waiting reports. P or p counts only from the head's address
     # (Read-HeadReport reads nothing else), so a p from the gantry board cannot complete it.
@@ -2579,12 +3302,15 @@ function Lock-Gantry {
 function Disable-Drives($rec = $null) {
     if ($controllerConnected -and $zmcHandle -ne [IntPtr]::Zero) {
         Zmc-Exec "RAPIDSTOP(2)" | Out-Null
-        if ($null -ne $rec) { Add-StopFrame $rec "RAPIDSTOP(2)" $null }
+        # Each call's return code is kept for the stop's legs (step S4). A call that did not reach the controller leaves none.
+        $rapidRc = $script:zmcLastRc
+        if ($null -ne $rec) { Add-StopFrame $rec "RAPIDSTOP(2)" $null $rapidRc; Set-StopZmcAnswer $rec 'rapid' $rapidRc }
         Start-Sleep -Milliseconds 300
         $wdogAt = $null
         try { $wdogAt = [double](Get-MonoMs) } catch { $wdogAt = $null }
         Zmc-Exec "WDOG=0" | Out-Null
-        if ($null -ne $rec) { Add-StopFrame $rec "WDOG=0" $null }
+        $wdogRc = $script:zmcLastRc
+        if ($null -ne $rec) { Add-StopFrame $rec "WDOG=0" $null $wdogRc; Set-StopZmcAnswer $rec 'wdog' $wdogRc }
         # For the journal only, after the stop: Lock-Gantry lists here the relink it sends.
         $script:journalRelinkSent = @()
         $slow = $false
@@ -2690,11 +3416,63 @@ function Invoke-StartRestState {
     }
 }
 
+# Combined review r1-29 (docs/SAFETY-RESIDUALS.md): whether the head PLC arm sequence refused because the PLC already reads ARMED (an earlier press armed it and its gantry
+# half failed). The two routes then answer with a text that says so, and not that the PLC was not armed; every other refusal keeps the text it always had, so the journal's
+# arm_not_taken rule and the pins on those texts hold. It decides a message and nothing else: no refusal, code or step of the flow changes, and letting the second press run
+# only the gantry half is the owner's decision. Not a safety function; the standing residuals of docs/SAFETY-RESIDUALS.md hold.
+function Test-HeadArmRefusalAlready([string]$refusal) {
+    return ([string]$refusal).StartsWith('head_plc_not_armed: the head PLC already reports ARMED', [System.StringComparison]::Ordinal)
+}
+
+# Regression review fix (new-gates-02, English half): the answer of the ARM route and of the Reset route when the head PLC arm sequence failed AFTER ARM was written
+# ($script:armRefusalSent, set by Invoke-Arm from the sequence's armSent). The wrapper of a refusal before ARM says "nothing was armed", which was true only before the write; after it the
+# PLC may be ARMED, and the stop the sequence fired may not have left this PC (the refusal text says which). Both texts begin "Arm did not take", the journal's arm_not_taken
+# literal, so a Reset refusal is classified as an arm that did not take and not as board_reports_unbound. The host side is as the refusal says: nothing was enabled and armed
+# stays false. The code is the refusal's own (head_plc_arm_unconfirmed for the exits that were head_plc_not_armed, head_plc_link_down or head_plc_stop_leg_down). A text only: nothing
+# is sent and no flow changes. Not a safety function; the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; there is no
+# external device monitoring (EDM) and no guard interlock.
+function Get-HeadArmSentRefusalText([string]$refusal, [bool]$fromReset) {
+    $lead = 'Arm did not take. '
+    if ($fromReset) { $lead = 'Arm did not take. Reset stopped before anything moved: ' }
+    return ($lead + 'ARM was sent to the head PLC and the PLC may be ARMED: ' + $refusal + '. Nothing was enabled on the host side. Keep a hand on the E-stop: it is the only stop known to reach all three controllers.')
+}
+
 # Arm: head, feeders and conveyor are authorised, and the gantry drives are enabled when
 # the ZMC and the verified Y2 ratio allow it. Shared by the ARM button and by Reset, which
 # arms first when it has to (owner, 2026-10-18: one button). What happened to the gantry is
 # left in $script:armGantryMsg; $machineState.gantry_enabled says whether it is live.
 function Invoke-Arm {
+    # The head backend (docs/HEAD-BACKEND.md section 4.2, step S3): under any backend other than vendor-udp the arm is refused before any
+    # halt is released, and armed stays false. Step S11 adds the head PLC's arm sequence and the Reset route's check on $script:armRefusal,
+    # so until then this refusal is the whole of the plc arm (pending decision 16 is not involved in it).
+    # [Step S11c, docs/HEAD-BACKEND.md section 4.2: under plc-sim and plc-bench the refusal is now the head PLC arm sequence's. Invoke-HeadPlcArm runs here, first,
+    # behind this test and in a try that fails closed, so a refused arm releases no halt, sets nothing armed and leaves $script:armRefusal as <code>: <text>.
+    # Any other non-vendor backend (refused, plc-t13) keeps the refusal above. The Reset route hands its answers over in $script:headPlcArmCall, read once.
+    # Not a safety function: the standing residuals of docs/SAFETY-RESIDUALS.md hold, and an armed PLC is the PLC's own word.]
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+        $hpCall = $script:headPlcArmCall
+        $script:headPlcArmCall = $null
+        $hpRefusal = ''
+        $script:armRefusalSent = $false
+        if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+            if ($null -ne ${function:Invoke-HeadPlcArm}) {
+                try {
+                    $hpRes = Invoke-HeadPlcArm $hpCall
+                    if (-not [bool]$hpRes.ok) {
+                        $hpRefusal = [string]$hpRes.code + ': ' + [string]$hpRes.why
+                        # Regression review fix (new-gates-02): ARM was written before the sequence failed, so the routes must not say that nothing was armed.
+                        $script:armRefusalSent = [bool]$hpRes.armSent
+                    }
+                } catch { $hpRefusal = 'head_plc_not_armed: the head PLC arm sequence threw: ' + $_.Exception.Message }
+            } else { $hpRefusal = 'head_backend_refused: head PLC not wired' }
+        } elseif ($null -ne ${function:Get-HeadArmRefusal}) {
+            try { $hpRefusal = Get-HeadArmRefusal } catch { $hpRefusal = 'head_backend_refused: head PLC not wired' }
+        } else { $hpRefusal = 'head_backend_refused: head PLC not wired' }
+        if ($hpRefusal -ne '') {
+            $script:armRefusal = $hpRefusal
+            return
+        }
+    }
     # Arming is what releases the feeders a stop halted (Clear-FeederQueue): the operator's
     # authorisation, never something a stop or a timer undoes on its own.
     if ($null -ne $feederSync) { $feederSync.halt = $false }
@@ -2728,7 +3506,21 @@ function Invoke-Arm {
             $script:armGantryMsg = "Gantry drives enabled."
         }
     }
-    $machineState.last = "ARMED - head, feeders and conveyor live. $script:armGantryMsg Hand on the E-stop: it is the only stop that reaches all three controllers."
+    # Step S11c: under plc "head live" is printed only when the newest fresh status shows the PLC armed (an armed PLC is the PLC's own word, and the gantry half
+    # above takes time in which it can have stopped). Under vendor-udp $headLive stays true and the line is the one it always was.
+    $headLive = $true
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        $headLive = $false
+        # One pass of the link first: the gantry half above takes time, and the newest status would otherwise be stale and read as "not armed" when it is.
+        if ($null -ne ${function:Step-HeadPlcLink}) { try { [void](Step-HeadPlcLink $true) } catch { } }
+        if ($null -ne ${function:Test-HeadPlcStateArmed}) { try { $headLive = [bool](Test-HeadPlcStateArmed) } catch { $headLive = $false } }
+        try { Update-HeadPlcNeedsReset } catch { }
+    }
+    if ($headLive) {
+        $machineState.last = "ARMED - head, feeders and conveyor live. $script:armGantryMsg Hand on the E-stop: it is the only stop that reaches all three controllers."
+    } else {
+        $machineState.last = "Armed, but the head PLC status does not show ARMED. The head is not live. $script:armGantryMsg Hand on the E-stop: it is the only stop that reaches all three controllers."
+    }
     Write-Journal "arm" $script:armGantryMsg @{ gantry_enabled = [bool]$machineState.gantry_enabled; zmc_connected = [bool]$controllerConnected } "machine"
 }
 
@@ -2750,6 +3542,23 @@ function Wait-AxesIdle([int]$timeoutMs) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
         if ($null -ne ${function:Invoke-SentinelStopIfRequested} -and (Invoke-SentinelStopIfRequested)) { return $false }
+        # The head PLC link (docs/HEAD-BACKEND.md section 2.4, step S8): called here directly, because this wait does not go through
+        # Test-StopRequested. Under a PLC backend only. Not a safety function; the residuals above hold.
+        if ([string]$script:headBackend -and ([string]$script:headBackend -cne 'vendor-udp')) {
+            $hpCause = ''
+            if ($null -ne ${function:Step-HeadPlcLink}) { try { $hpCause = [string](Step-HeadPlcLink ([bool]$machineState.armed)) } catch { $hpCause = '' } }
+            if ($hpCause -ne '') {
+                Enter-HeadPlcSafeState $hpCause
+                return $false
+            }
+        }
+        # A lease point (server.main_gap, docs/HEAD-BACKEND.md section 7.2, step S1): one call notes the time since the previous lease point.
+        # A measurement only: it sends nothing, changes no answer, and a failure of it is swallowed here. Nothing in production code calls
+        # this function today, so this call measures nothing until something does. ⚠ Not a safety function. The standing residuals: the E-stop
+        # is single-channel and needs a person, and it is the only stop known to reach all three controllers; no EDM; no guard interlock; no
+        # controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z
+        # height is a belief; the effect of 106r on a Z lift is unproven.
+        if ($null -ne ${function:Note-MainAlive}) { try { Note-MainAlive } catch { } }
         if (Test-AxesIdle) { return $true }
         Start-Sleep -Milliseconds 50
     }
@@ -4129,6 +4938,54 @@ function Get-NozzleDepthMm([int]$n) {
 # height is a belief; the effect of 106r on a Z lift is unproven.
 function Get-NozzleWorkGate([int]$n) {
     if ($machineState.head_needs_reset) { return (New-CycleFailure (Get-HeadRebootedText) "head_rebooted") }
+    # Step S11 (docs/HEAD-BACKEND.md section 4.7): under the head PLC a nozzle's work is refused while a Z move of its own is still pending on
+    # the PLC, and while the PLC holds no valid count for it, so its height is not known. With no PLC status held the count is not valid, so
+    # this fails closed. Under vendor-udp the block does nothing and the vendor checks below run as before. It does not yet read the suspect
+    # state of residual 10 (the E-stop proxy, not in the code), so a suspect nozzle whose count is still valid passes this block.
+    # [Superseded in place by step S11e, for the two sentences above that say this block does not read the suspect state: it does. Test-HeadPlcCountValid is asked with
+    # its third argument, so a nozzle that is suspect (marked by the host after a PLC restart, a link loss, an abort, a lost Z command or an E-stop proxy event, or reported
+    # suspect by the sidecar) is refused here as unconfirmed, with a text that names the cause. The proxy is a guess about an event and not a reading of the E-stop; residual
+    # 10 is narrowed by this and not closed. A host check and not a safety function; the standing residuals above hold.]
+    # WARNING: a host check, not a safety function. The standing residuals hold: the E-stop is single-channel and needs a person; there is no
+    # external device monitoring and no guard interlock; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; a Z
+    # height under the head PLC is a belief, not a measurement.
+    # The backend test is the same one the server uses everywhere (Test-HeadPlcBackendActive in headplc.ps1 says the same thing). A helper
+    # that is missing or throws fails closed here, as an unknown height, and never as a pass.
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+        try {
+            $plcTickets = $null
+            $plcFields = $null
+            if ($null -ne $script:headLink) {
+                $plcTickets = $script:headLink.tickets
+                if ($null -ne $script:headLink.st) { $plcFields = $script:headLink.st.fields }
+            }
+            # Combined review fix (report item g1-26, docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: server"): a nozzle the head PLC does not count is refused for what it is, and
+            # the text does not send the operator to Reset, which can never make it countable (SET_COUNT is never sent for these). A nozzle beyond the PLC's eight, and a nozzle that is parked
+            # (decision 17, option A: 5 and 7). Both stay refused, as before; only the words and the code differ. The words are the ones the journal's rules for these two causes already match.
+            if (($n -lt 1) -or ($n -gt 8)) {
+                return (New-CycleProblem ("nozzle " + $n + " is not on the head PLC (it counts nozzles 1 to 8), so no Z height is known for it and it is not worked. Nothing was sent.") "nozzle_not_on_plc")
+            }
+            if (($null -ne ${function:Test-HeadPlcNozzleParked}) -and (Test-HeadPlcNozzleParked $n)) {
+                return (New-CycleProblem ("Nozzle " + $n + " is parked (decision 17, option A): the head PLC does not count its Z height or move it, so it is not worked. Nothing was sent.") "nozzle_r8_parked")
+            }
+            # Combined review fix (g1 item 4): with a fresh status an aborted move that stayed ACKED no longer holds the nozzle as moving.
+            $plcFresh = $null
+            if ($null -ne ${function:Get-HeadPlcFreshFields}) { $plcFresh = Get-HeadPlcFreshFields }
+            if (Test-HeadPlcAxisPending $plcTickets ($n - 1) $plcFresh) {
+                return (New-CycleProblem ("nozzle " + $n + " has a Z move the head PLC has not finished - wait for it to arrive, then record") "nozzle_moving")
+            }
+            if (($null -eq $plcFields) -or (-not (Test-HeadPlcCountValid $plcFields ($n - 1) $true))) {
+                $suspWhy = ''
+                if (($null -ne $plcFields) -and (Test-HeadPlcCountValid $plcFields ($n - 1)) -and ($null -ne ${function:Get-HeadPlcSuspectText})) { $suspWhy = [string](Get-HeadPlcSuspectText $n $plcFields) }
+                if ($suspWhy -ne '') {
+                    return (New-CycleProblem ("nozzle " + $n + " is suspect (" + $suspWhy + "), so its height is not known - declare it at its top in the Reset dialog before it is worked") "nozzle_unconfirmed")
+                }
+                return (New-CycleProblem ("nozzle " + $n + " has no valid height on the head PLC, so it is not known - press Reset before it is worked") "nozzle_unconfirmed")
+            }
+        } catch {
+            return (New-CycleProblem ("nozzle " + $n + " has no height the head PLC could be asked for, so it is not known - press Reset before it is worked") "nozzle_unconfirmed")
+        }
+    }
     $zs = $null
     if ($null -ne $machineState.z_state) { $zs = $machineState.z_state["z_$n"] }
     if ($null -eq $zs) { return $null }
@@ -5052,6 +5909,11 @@ function Invoke-FeederVisit([string]$idText) {
     if ($st.problem) { return (New-CycleProblem $st.problem "feeders_file") }
     $rec = $st.data.feeders[[string]$fd]
     if ($null -eq $rec -or $null -eq $rec.x_mm) { return (New-CycleProblem ("feeder " + $fd + " has no taught position yet - teach it first") "feeder_not_taught") }
+    # Step S10b (section 5.1): under plc the move needs the token, which this route asks for before it.
+    if (Test-GantryTokenMode) {
+        $tkFeeder = Request-GantryToken
+        if ($null -ne $tkFeeder) { return (New-CycleFailure ([string]$tkFeeder.text) ([string]$tkFeeder.code)) }
+    }
     $refusal = Start-GantryMoveTo ([double]$rec.x_mm) ([double]$rec.y_mm) 0
     if ($null -ne $refusal) { return (New-CycleFailure ([string]$refusal.text) ([string]$refusal.code)) }
     $note = ""
@@ -5507,6 +6369,17 @@ $machineState = [hashtable]::Synchronized(@{
     gantry_stream_age_ms = $null
     board_alerts = @()
 })
+
+# Step S13 (docs/HEAD-BACKEND.md section 8.2, row 8; docs/SAFETY-RESIDUALS.md, step S13). Under a head-PLC backend the head row of link_up names the
+# head PLC and its address, set here after the table is built, so the vendor board's row above is not edited and the vendor text never stands for the
+# PLC. The status answer refreshes the status. A row that cannot be read is Unknown, never the vendor's text. A label only: it is not a safety
+# indication, and the standing residuals of docs/SAFETY-RESIDUALS.md hold (the E-stop is single-channel and needs a person; no EDM; no guard interlock).
+if ([string]$script:headBackend -and ([string]$script:headBackend -cne 'vendor-udp')) {
+    $machineState.link_up[1] = @{ board = 'Head PLC (8-Z + 8-R + 8-Valves)'; ip = ''; port = 0; status = 'Unknown (head PLC row not read)' }
+    if ($null -ne ${function:Get-HeadPlcLinkRow}) {
+        try { $machineState.link_up[1] = Get-HeadPlcLinkRow $hbFile ([double](Get-MonoMs)) } catch { }
+    }
+}
 
 # Initialize nozzle states
 for ($i = 1; $i -le $headCfg.nozzle_count; $i++) {
@@ -6288,6 +7161,8 @@ function Get-SetupStatusAnswer {
 # the effect of 106r on a Z lift is unproven. A nozzle whose height is unknown (not homed) is believed up here, as
 # before this step: that is an open decision, not a closed hole (docs/SAFETY-RESIDUALS.md, 2026-10-21, step 13).
 function Test-NozzleBelievedDown([int]$noz, [double]$now) {
+    # Step S10b (section 5.4): under plc the belief is the head PLC's, strict, from the ST count and the tickets (Test-NozzleBelievedDownPlc).
+    if (Test-GantryTokenMode) { return (Test-NozzleBelievedDownPlc $noz) }
     $lim = [int][Math]::Round($motionCfg.z_travel_clear_mm * $headCfg.z_pulses_per_mm)
     if ([int]$machineState.z_heights["z_$noz"] -gt $lim) { return $true }
     if ($null -eq $machineState.z_state) { return $false }
@@ -6580,9 +7455,15 @@ function Get-ZBeliefStatus {
 # interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards
 # acknowledge nothing, so a Z height is a belief; and the effect of 106r on a Z lift is unproven.
 function Move-NozzleZ([int]$noz, [int]$steps) {
+    # Combined review fix (report item r1-24, docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: server"): the code of the last refusal is cleared first, so a refusal that has no code of its own
+    # (the vendor texts, "Nozzle N is not fitted", the head-rebooted text) is never given the code of an earlier call. Get-NozzleZRefusalCode reads it after the call.
+    $script:headPlcLastCode = ''
     if (-not $nozzleLetters.ContainsKey($noz) -or $noz -gt $headCfg.nozzle_count) { return "Nozzle $noz is not fitted" }
     if ($steps -eq 0) { return "" }
     if ($machineState.head_needs_reset) { return (Get-HeadRebootedText) }
+    # Step S9b (docs/HEAD-BACKEND.md section 3.3, site 4): under a PLC backend the move is the head PLC's, in Move-NozzleZPlc. The vendor
+    # body below is unchanged, and it runs only under vendor-udp.
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { return (Move-NozzleZPlc $noz $steps) }
     # A nozzle that did not report its home sensor in the last head reset has no known height,
     # exactly like every nozzle before any home: up only, with no top bound to check against.
     $unhomed = [bool]($machineState.z_unhomed -and ($machineState.z_unhomed -contains $noz))
@@ -6647,6 +7528,284 @@ function Move-NozzleZ([int]$noz, [int]$steps) {
     return ""
 }
 
+# ---- Step S9b: the head PLC's Z move (site 4), its R move (site 6) and the two ticks (docs/HEAD-BACKEND.md sections 2.3, 3.3, 4.1) -------
+# Under plc-sim and plc-bench only. Each body sits inside the backend test, so under vendor-udp nothing here runs. A Z move is a typed op
+# for Submit-HeadPlcOp: MOVE_ABS to the PLC count of a known Z, a bounded MOVE_REL up on an unknown one. A Z down (the host's steps greater
+# than zero, which is the sign the vendor path also reads as down) goes through the Z-down gate of step S10b (Get-NozzleZDownTokenRefusal) before
+# anything is recorded or submitted; the gate keys on that host step sign and not on the MOVE_ABS or MOVE_REL direction in the built op (HEAD-BACKEND
+# section 5.2 says so). [Regression review fix, rank 1, docs/SAFETY-RESIDUALS.md, 2026-11-06: a request that is up by sign but builds a MOVE_ABS that descends meets the gate too, once the op is built.] The vendor record's height is written before the submit, at the deeper of the old and the target height
+# (section 3.3, row 4). A refused submit leaves that belief until the next readback. Nothing is sent to any machine address.
+# ⚠ Residuals, S9b: R by step count is unmeasured (17.778 steps per degree is the vendor's assumption, and the rig records -17.81, signed);
+# the Z and R beliefs on the PLC are beliefs, corrected only at a count readback; suspect nozzles (section 4.5) and the CAPS speed clamp
+# (section 3.2) are not applied, and the PLC's own limits (CFG_Z_LIMIT_LO and HI) are the only soft bound below and above the host's;
+# a written-not-consumed SEQ stays refused for the life of the process. The host refusals here are not a safety function. The standing
+# residuals hold: the E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock;
+# racking (Y1 against Y2) is undetected.
+
+# Move one nozzle's Z under the head PLC (site 4). Returns "" when the op was submitted, else the reason. The code of a refusal is kept
+# in $script:headPlcLastCode. Only the stop gate (Get-StopRefusal), the link (Get-HeadBoardProblem) and the ARM belief are asked here; the
+# vendor's gantry and feeder gate (Get-NozzleZDownRefusal) reads the ZMC, which is not in the path under the PLC.
+function Move-NozzleZPlc([int]$noz, [int]$steps) {
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+        try {
+            $script:headPlcLastCode = ''
+            if (([string]$script:headBackend -cne 'plc-sim') -and ([string]$script:headBackend -cne 'plc-bench')) {
+                $script:headPlcLastCode = 'head_backend_refused'
+                return ('head_backend_refused: head PLC is not wired under ' + [string]$script:headBackend + ' (plc-sim and plc-bench only). Nothing was sent.')
+            }
+            $hl = $script:headLink
+            if (($null -eq $hl) -or ($null -eq $hl.st)) {
+                $script:headPlcLastCode = 'head_plc_link_down'
+                return 'Head board command not delivered: head_plc_link_down: no status has been read from the head PLC. Nothing was sent.'
+            }
+            if (-not [bool]$machineState.armed) {
+                $script:headPlcLastCode = 'head_plc_not_armed'
+                return 'Machine is DISARMED - arm first. Nothing was sent.'
+            }
+            $sr = Get-StopRefusal
+            if ($null -ne $sr) { $script:headPlcLastCode = [string]$sr.code; return [string]$sr.text }
+            $why = Get-HeadBoardProblem
+            if ($why) { $script:headPlcLastCode = 'head_plc_link_down'; return ('Head board command not delivered: ' + [string]$why + '.') }
+            # Step S10b (section 5.2): the Z-down gate for a move down, before anything is recorded or submitted.
+            if ($steps -gt 0) {
+                $zg = Get-NozzleZDownTokenRefusal $noz
+                if ($null -ne $zg) { $script:headPlcLastCode = [string]$zg.code; return [string]$zg.text }
+            }
+            $plcPpm = Get-HeadPropertyValue $script:headPlcCfg 'z_pulses_per_mm'
+            $mot = Get-HeadPropertyValue $script:headPlcCfg 'motion'
+            $zSpeed = Get-HeadPropertyValue $mot 'z_speed'
+            $zAccel = Get-HeadPropertyValue $mot 'z_accel'
+            $unk = Get-HeadPropertyValue $script:headPlcCfg 'z_unknown_raise_max_mm'
+            $curHost = [long]$machineState.z_heights["z_$noz"]
+            # Combined review fix (r1 item 52): the depth bound is the one the CFG line is built from (Get-HeadPlcZLimitDepth: the host's z_max_down_mm, narrowed by plc.z_max_down_mm), or the
+            # host's own number where that key is bad; nothing where the host has none. The builder refuses a target past it or above the top (z_travel_limit) before anything is recorded.
+            $maxDown = $null
+            $zl = Get-HeadPlcZLimitDepth $script:headPlcCfg $headCfg.z_max_down_mm
+            if ([bool]$zl.ok) { $maxDown = [double]$zl.depth }
+            elseif (($null -ne $headCfg.z_max_down_mm) -and ([double]$headCfg.z_max_down_mm -gt 0)) { $maxDown = [double]$headCfg.z_max_down_mm }
+            $op = New-HeadPlcZMoveOp $noz ([long]$steps) $curHost $headCfg.z_pulses_per_mm $plcPpm $hl.st.fields $hl.tickets $zSpeed $zAccel $unk $maxDown
+            if (-not [bool]$op.ok) { $script:headPlcLastCode = [string]$op.code; return [string]$op.why }
+            # Regression review fix (rank 1, docs/SAFETY-RESIDUALS.md, 2026-11-06, "regression review fixes: headplc"): the gate above keys on the sign of the request. A request to go up can still build an op that
+            # descends (a MOVE_ABS whose target count is below the believed count, or whose host target is deeper than the vendor record's depth), and that descent skipped the gate. It runs now, before anything
+            # is recorded or submitted; a request that is down by sign has met it already.
+            if (-not ($steps -gt 0)) {
+                $opDescends = $false
+                if (([string]$op.op -ceq 'MOVE_ABS') -and [bool]$op.known) {
+                    if ([long]@($op.deltas)[0] -lt 0) { $opDescends = $true }
+                    if (($null -ne $op.hostTarget) -and ([long]$op.hostTarget -gt $curHost)) { $opDescends = $true }
+                }
+                if ($opDescends) {
+                    $zg2 = Get-NozzleZDownTokenRefusal $noz
+                    if ($null -ne $zg2) { $script:headPlcLastCode = [string]$zg2.code; return [string]$zg2.text }
+                }
+            }
+            # The vendor record before the submit: the deeper of the old and the target height (section 3.3, row 4), with the busy window.
+            $newHost = $curHost
+            if ($null -ne $op.hostTarget) { $newHost = [Math]::Max($curHost, [long]$op.hostTarget) }
+            Reset-GantryTravelIfClear ([double](Get-MonoMs))
+            $machineState.z_heights["z_$noz"] = $newHost
+            Set-NozzleZBelief $noz $steps $curHost ([bool]$op.known) $newHost $true
+            $r = Submit-HeadPlcOp $op
+            if (-not [bool]$r.ok) {
+                $script:headPlcLastCode = [string]$r.code
+                return ('Head PLC refused the Z move (' + [string]$r.code + '): ' + [string]$r.why + '.')
+            }
+            # Step S12b (section 2.4): the nozzle's newest Z ticket, which the executor's wait_z reads (Get-NozzleZWaitState).
+            if ($null -eq $script:headPlcZTicket) { $script:headPlcZTicket = @{} }
+            $script:headPlcZTicket[[string]$noz] = [long]$r.ticket
+            # Combined review fix (report item r1-54): a Z-down COMMAND that was submitted is counted, as the vendor path counts one that left (a move up, or none, is not). A failing count never fails the move.
+            if ($steps -gt 0) { try { [void](Add-JournalCount ("nozzle:" + $noz) "z_down_cmd") } catch { } }
+            return ""
+        } catch {
+            $script:headPlcLastCode = 'head_plc_threw'
+            return ('the head PLC call threw: ' + $_.Exception.Message)
+        }
+    }
+    return 'head_backend_refused: the head PLC branch ran under the vendor backend. Nothing was sent.'
+}
+
+# The code of the refusal that Move-NozzleZ has just answered (report item r1-24), or '' when it answered none or the backend is vendor-udp, which sets no code. Move-NozzleZ still answers a string; the
+# routes and the executor read the code here and pass it on, so that a refused Z move reaches the page, the journal and the run's fault with the code the head PLC branch gave it.
+function Get-NozzleZRefusalCode {
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { return [string]$script:headPlcLastCode }
+    return ''
+}
+
+# Step S9b (site 6): one R rotation under the head PLC, as Move-NozzleR answers it (@{ refusal; cmd; letter }). The R state moves only when the
+# op was submitted, as the vendor path moves it only when its frame left. The R scale and the 17.778 are unmeasured (see the block above).
+function Move-NozzleRPlc([int]$noz, [int]$steps, [string]$mode = 'step', [double]$deg = 0.0) {
+    $letter = ""
+    if ($nozzleLetters.ContainsKey($noz)) { $letter = $nozzleLetters[$noz].ToLower() }
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+        try {
+            if (([string]$script:headBackend -cne 'plc-sim') -and ([string]$script:headBackend -cne 'plc-bench')) {
+                return @{ refusal = (New-ActuatorRefusal ('head_backend_refused: head PLC is not wired under ' + [string]$script:headBackend + ' (plc-sim and plc-bench only). Nothing was sent.') "head_backend_refused"); cmd = ""; letter = $letter }
+            }
+            $hl = $script:headLink
+            if (($null -eq $hl) -or ($null -eq $hl.st)) {
+                return @{ refusal = (New-ActuatorRefusal "Head board command not delivered: head_plc_link_down: no status has been read from the head PLC. Nothing was sent." "head_plc_link_down"); cmd = ""; letter = $letter }
+            }
+            if (-not [bool]$machineState.armed) {
+                return @{ refusal = (New-ActuatorRefusal "Machine is DISARMED - arm first. Nothing was sent." "head_plc_not_armed"); cmd = ""; letter = $letter }
+            }
+            $sr = Get-StopRefusal
+            if ($null -ne $sr) { return @{ refusal = $sr; cmd = ""; letter = $letter } }
+            $why = Get-HeadBoardProblem
+            if ($why) { return @{ refusal = (New-ActuatorRefusal ('Head board command not delivered: ' + [string]$why + '.') "head_plc_link_down"); cmd = ""; letter = $letter } }
+            $rppd = Get-HeadPropertyValue $script:headPlcCfg 'r_pulses_per_deg'
+            $mot = Get-HeadPropertyValue $script:headPlcCfg 'motion'
+            $op = New-HeadPlcRMoveOp $noz ([long]$steps) $rppd (Get-HeadPropertyValue $mot 'r_speed') (Get-HeadPropertyValue $mot 'r_accel')
+            if (-not [bool]$op.ok) { return @{ refusal = (New-ActuatorRefusal ([string]$op.why) ([string]$op.code)); cmd = ""; letter = $letter } }
+            $r = Submit-HeadPlcOp $op
+            if (-not [bool]$r.ok) {
+                return @{ refusal = (New-ActuatorRefusal ('Head PLC refused the R move (' + [string]$r.code + '): ' + [string]$r.why + '.') ([string]$r.code)); cmd = ""; letter = $letter }
+            }
+            if ($mode -eq 'absolute') {
+                $machineState.rotations["r_$noz"] = [Math]::Round($deg, 1)
+            } else {
+                $machineState.rotations["r_$noz"] = [double]($machineState.rotations["r_$noz"]) + ($steps / $script:HeadPlcRStepsPerDeg)
+            }
+            $machineState.r_steps["r_$noz"] = [int]$machineState.r_steps["r_$noz"] + $steps
+            return @{ refusal = $null; cmd = ("head PLC MOVE_REL ticket " + [string]$r.ticket); letter = $letter }
+        } catch {
+            return @{ refusal = (New-ActuatorRefusal ('the head PLC call threw: ' + $_.Exception.Message) "head_plc_threw"); cmd = ""; letter = $letter }
+        }
+    }
+    return @{ refusal = (New-ActuatorRefusal "head_backend_refused: the head PLC branch ran under the vendor backend. Nothing was sent." "head_backend_refused"); cmd = ""; letter = $letter }
+}
+
+# Step S9b (section 4.1): the Z heights of the vendor record, read back from the ST count for each nozzle whose COUNT_VALID is set and that has
+# no move pending on its axis. Under plc-sim and plc-bench only, and only while the link is up with a fresh status. The tick calls it.
+function Sync-HeadPlcZHeights {
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        try {
+            $hl = $script:headLink
+            if (($null -eq $hl) -or ($null -eq $hl.st)) { return }
+            if ([string](Get-HeadPlcProblem ([double](Get-MonoMs))) -ne '') { return }
+            $plcPpm = Get-HeadPropertyValue $script:headPlcCfg 'z_pulses_per_mm'
+            $plan = Get-HeadPlcZSyncPlan $hl.tickets $hl.st.fields $headCfg.z_pulses_per_mm $plcPpm
+            foreach ($row in @($plan)) {
+                $n = [int]$row.nozzle
+                if (($n -le [int]$headCfg.nozzle_count) -and [bool]$row.set) { $machineState.z_heights["z_$n"] = [long]$row.steps }
+            }
+        } catch { }
+    }
+}
+
+# Step S9b (section 2.3): the tickets that a RESTART line with lost= takes to LOST, applied once, each with one head.plc_ticket row (section 8.4).
+# Under plc-sim and plc-bench only. The tick calls it, after the link's pass.
+function Apply-HeadPlcRestartLoss {
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        try {
+            $hl = $script:headLink
+            if (($null -eq $hl) -or ($null -eq $hl.restart)) { return }
+            $rows = @(Set-HeadPlcRestartLoss $hl.restart $hl.tickets)
+            foreach ($row in $rows) {
+                $msg = 'head PLC ticket ' + [string]$row.ticket + ' LOST at a sidecar restart: ' + [string]$row.outcome + ' (result ' + [string]$row.result + ')'
+                Write-Journal "head.plc_ticket" $msg $row ""
+            }
+        } catch { }
+    }
+}
+
+# Step S9c (docs/HEAD-BACKEND.md section 8.4; docs/SAFETY-RESIDUALS.md, step S9c): writes the head.plc_ticket rows queued on the link, in
+# the order they were queued (headplc.ps1: New-HeadPlcTicketRow and Add-HeadPlcTicketRow). Under plc-sim and plc-bench only. Sends nothing
+# and moves nothing. The rows record the host's reading of what the sidecar reported, and they stop nothing. WARNING: not a safety
+# function. The standing residuals of docs/SAFETY-RESIDUALS.md hold: no external device monitoring, no guard interlock, a single-channel
+# E-stop that needs a person, and racking undetected.
+function Apply-HeadPlcTicketRows {
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        try {
+            $hl = $script:headLink
+            if (($null -eq $hl) -or ($null -eq $hl.journal)) { return }
+            $rows = @($hl.journal.ToArray())
+            $hl.journal.Clear()
+            foreach ($row in $rows) {
+                $seqText = 'none'
+                if ([long]$row.seq -ge 0) { $seqText = [string]$row.seq }
+                $msg = 'head PLC ticket ' + [string]$row.ticket + ': ' + [string]$row.outcome + ' (op ' + [string]$row.op + ', seq ' + $seqText + ')'
+                Write-Journal "head.plc_ticket" $msg $row ""
+            }
+        } catch { }
+    }
+}
+
+# Step S11e (docs/HEAD-BACKEND.md section 4.5; docs/SAFETY-RESIDUALS.md, step S11e): writes the head.z_suspect rows that headplc.ps1 queued (a nozzle marked suspect, a mark
+# cleared by a Reset declaration), in the order they were queued. Under plc-sim and plc-bench only. Sends nothing and moves nothing. WARNING: not a safety function.
+# The standing residuals of docs/SAFETY-RESIDUALS.md hold: no external device monitoring, no guard interlock, a single-channel E-stop that needs a person, and racking
+# undetected; residual 10 is narrowed by the suspect state and not closed.
+function Apply-HeadPlcSuspectRows {
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        try {
+            if ($null -eq $journalSync) { return }
+            if ($null -eq ${function:Take-HeadPlcSuspectRows}) { return }
+            $rows = @(Take-HeadPlcSuspectRows)
+            foreach ($row in $rows) { Write-JournalHeadZSuspect $row }
+        } catch { }
+    }
+}
+
+# Step S12b (docs/HEAD-BACKEND.md sections 2.4 and 4.1; docs/SAFETY-RESIDUALS.md, step S12b): what the executor's wait_z reads under a PLC backend.
+# The dispatcher is here and not in cycle.ps1, so that cycle.ps1 names no function of headplc.ps1 (section 9.4). The answer is @{ state; code; text }:
+# state 'wait' while the nozzle's newest Z ticket (recorded by Move-NozzleZPlc) is SUBMITTED, QUEUED, WRITING or ACKED, 'done' when it is DONE or none
+# was recorded, and 'refused' (with a head_plc_ticket_* code and a text) when it ended REFUSED, EXPIRED, LOST or DROPPED, or when the check itself could not
+# run (fail closed). Under vendor-udp it answers 'done' and reads nothing, and the executor does not call it there. Sends nothing and moves nothing.
+# WARNING: not a safety function. A ticket state is what the sidecar reported, and DONE is the host's reading of ST. The standing residuals of
+# docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard
+# interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing.
+function Get-NozzleZWaitState([int]$noz) {
+    $ans = @{ state = 'done'; code = ''; text = '' }
+    if ([string]$script:headBackend -clike 'plc-*') {
+        $ans.state = 'refused'
+        $ans.code = 'head_plc_ticket_unreadable'
+        $ans.text = ('The head PLC Z ticket of nozzle ' + [string]$noz + ' could not be read, so the move is not known to have finished. Nothing was sent.')
+        if ($null -ne ${function:Get-HeadPlcZWaitState}) {
+            try {
+                $zid = [long]0
+                if (($null -ne $script:headPlcZTicket) -and $script:headPlcZTicket.ContainsKey([string]$noz)) { $zid = [long]$script:headPlcZTicket[[string]$noz] }
+                $zt = $null
+                if ($null -ne $script:headLink) { $zt = $script:headLink.tickets }
+                $w = Get-HeadPlcZWaitState $zt $zid ([double](Get-MonoMs))
+                $ans.state = [string]$w.state
+                $ans.code = ''
+                $ans.text = ''
+                if ($ans.state -ceq 'refused') {
+                    $ans.code = [string]$w.code
+                    $ans.text = ('The head PLC Z move of nozzle ' + [string]$noz + ' did not complete (' + [string]$w.why + '), so the lift may or may not have moved. Nothing more was sent.')
+                }
+            } catch { }
+        }
+    }
+    return $ans
+}
+
+# Step S12b (section 4.1, the narrowing): the tick's derivation of head_needs_reset under plc-sim and plc-bench, from the newest ST and the link state
+# and never from the vendor 6666 link_up word. The first status read is the baseline of BOOT_COUNT (the acknowledge path, the Reset dialog and ACKRESTART,
+# is not written, so nothing moves the baseline afterwards and a later change stays set until the server restarts). It writes the flag, the time it was
+# first set, the cause ($script:headPlcResetCause: boot_count, contract, latched or fault) and its text. Under vendor-udp it does nothing. Sends nothing.
+# WARNING: not a safety function. It reads what the sidecar reported and refuses head motion for it; it stops no device. The standing residuals of
+# docs/SAFETY-RESIDUALS.md hold: the E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard
+# interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; residual 8 is open.
+function Update-HeadPlcNeedsReset {
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        try {
+            $hl = $script:headLink
+            if (($null -eq $hl) -or ($null -eq ${function:Get-HeadPlcResetNeed})) { return }
+            $need = Get-HeadPlcResetNeed $hl $script:headPlcBootAck
+            if (($null -eq $script:headPlcBootAck) -and ([long]$need.boot -ge 0)) { $script:headPlcBootAck = [long]$need.boot }
+            $was = [bool]$machineState.head_needs_reset
+            $machineState.head_needs_reset = [bool]$need.need
+            if ([bool]$need.need) {
+                if ((-not $was) -or ($null -eq $machineState.head_restarted_at)) { $machineState.head_restarted_at = [DateTime]::UtcNow.ToString('o') }
+            } else {
+                $machineState.head_restarted_at = $null
+            }
+            $script:headPlcResetCause = [string]$need.cause
+            $script:headPlcResetText = [string]$need.text
+        } catch { }
+    }
+}
+
 # ---- Production-cycle plan step 13: measuring Z timing (/api/head/z-timing) --------------------------------
 # A measurement makes two strokes through Move-NozzleZ, down to the depth and back up to the height the nozzle had. For
 # each stroke, every head report that arrives within window_ms of its command is timed from the command: the head
@@ -6700,7 +7859,7 @@ function Invoke-ZTimingStroke([int]$noz, [int]$steps, [int]$commandedPulses) {
     if ($null -ne $gate) { $st.refusal = $gate; return $st }
     $cmdMs = [double](Get-MonoMs)
     $why = Move-NozzleZ $noz $steps
-    if ($why) { $st.refusal = (New-ActuatorRefusal ([string]$why) ""); return $st }
+    if ($why) { $st.refusal = (New-ActuatorRefusal ([string]$why) (Get-NozzleZRefusalCode)); return $st }
     $zs = $null
     if ($null -ne $machineState.z_state) { $zs = $machineState.z_state["z_$noz"] }
     if ($null -eq $zs -or -not [bool]$zs.left) {
@@ -6834,6 +7993,14 @@ function Get-ZTimingSummary([int]$noz, [double]$mm, $down, $up) {
 # no controller- or drive-enforced travel limit (the soft limits live only in this host); racking (Y1 against Y2) is
 # undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
 function New-ActuatorRefusal([string]$text, [string]$code = "") { return @{ text = $text; code = $code } }
+
+# Step S13 (docs/HEAD-BACKEND.md section 3.3, site 7, and section 3.5): the answer the two blow routes (/api/head/valve with type=blow and
+# /api/head/all-valves with action=blow_off) give under a head-PLC backend. The head PLC has no blow-off valve, so "use Purge" would point at a feature
+# that is refused too (head_plc_no_purge). The vendor routes' own answer is not edited: it stays in front of vendor-udp. Sends nothing.
+# A refusal is a host check, not a safety function: the standing residuals hold (single-channel E-stop that needs a person, no EDM, no guard interlock).
+function New-HeadPlcBlowRouteRefusal {
+    return (New-ActuatorRefusal 'Head PLC: no blow-off valve is fitted; the blow was not sent. Turn off "blow" for this run.' "head_plc_no_blow")
+}
 
 # The ARM gate, first of every output and every motion (Test-Armed's check).
 # ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
@@ -7015,7 +8182,10 @@ function Get-TrapezoidMs([double]$mm, [double]$vMmS, [double]$accMmS2, [double]$
 # A refused MOVE is not proof that the axis stayed still: the controller may have started it before it answered, and the
 # CANCEL sent after the refusal is the only thing that stops it. The text says so, and says the target was not recorded.
 function Invoke-GantryMoveCommand([int]$axis, [long]$pulses) {
+    # Step S10b (section 5.1): under plc the MOVE needs the token, which the caller has requested. Nothing is sent without it.
+    if ((Test-GantryTokenMode) -and (-not (Test-GantryTokenHeld))) { return (New-GantryTokenRefusal ('the gantry token is not held for the MOVE on axis ' + [string]$axis)) }
     Zmc-Exec ("MOVE(" + $pulses + ")") | Out-Null
+    if (Test-ZmcRefusedByToken) { return (New-GantryTokenRefusal ('the MOVE on axis ' + [string]$axis + ' was refused by the backstop')) }
     $rc = $script:zmcLastRc
     $after = " CANCEL was sent to both axes, and its answer is not read. The axis may already have moved before that CANCEL, so its position was not confirmed and must be read back before the next command. The target was not recorded."
     if ($null -eq $rc) { return (New-ActuatorRefusal ("ZMC not answering: the MOVE on axis $axis got no return code." + $after)) }
@@ -7083,6 +8253,17 @@ function Start-GantryMoveTo([double]$x, [double]$y, [double]$capMmS = 0, [bool]$
     $lenMm = Get-GantryMoveLengthMm ([Math]::Abs($dx) / $ppmX) ([Math]::Abs($dy) / $ppmY)
     $why = Get-NozzleTravelProblem $lenMm
     if ($why -and $raiseFirst) { $rr = Invoke-RaiseNozzlesForMove; if ($null -ne $rr) { return $rr }; $why = Get-NozzleTravelProblem $lenMm }
+    if ($why) { return (New-ActuatorRefusal $why) }
+    # Step S10b (section 5.1): under plc the move needs the token before its first profile write. With $raiseFirst the route asks here, after the
+    # raise (Request-GantryToken waits). The cycle and the feeder visit ask before they call, and the cycle's move op has asked already.
+    if (Test-GantryTokenMode) {
+        if ($raiseFirst) {
+            $tkRaise = Request-GantryToken
+            if ($null -ne $tkRaise) { return $tkRaise }
+        } elseif (-not (Test-GantryTokenHeld)) {
+            return (New-GantryTokenRefusal 'the gantry token is not held for this move')
+        }
+    }
     if ($why) { return (New-ActuatorRefusal $why) }
     $vX = Get-AxisProfileMmS 0 $capMmS
     $vY = Get-AxisProfileMmS 1 $capMmS
@@ -7220,10 +8401,98 @@ function Invoke-GantryArrivalCheck {
 # a Z lift is unproven.
 function Send-VacuumFrame([int]$noz, [bool]$on) {
     if ($on -and $null -ne (Get-StopRefusal)) { return $false }
+    # Step S9 (docs/HEAD-BACKEND.md section 3.3, site 5): under a PLC backend the valve is one masked VALVE_SET. The vendor frame is never built.
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+        return (Send-HeadPlcValve $noz $on)
+    }
     $cmd = "00" + $noz + $(if ($on) { "k" } else { "q" })
     $sent = [bool](Send-Head-Udp $cmd)
     if ($sent) { $machineState.valves["v_$noz"] = $on }
     return $sent
+}
+
+# Step S9 (section 3.3, sites 5 and 5a). One nozzle's valve under plc-sim or plc-bench: a masked VALVE_SET, submitted and not waited for.
+# The valve record follows the belief (Get-HeadPlcBelievedValveOn): a pending ON shows at once, and an OFF shows only once VALVE_STATE
+# has read it. Returns $true when the write was submitted. A nozzle the PLC does not drive, or a backend that is not a PLC one, is $false.
+function Send-HeadPlcValve([int]$noz, [bool]$on) {
+    # Combined review fix (report item r1-53, docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: server"): the reason of a refusal is kept with its code (headPlcLastWhy, headPlcLastCode), and a
+    # submitted write leaves a note naming what was sent (headPlcLastValveNote). Set-NozzleVacuum reads all three. They are cleared first, so nothing is read from an earlier call.
+    $script:headPlcLastWhy = ''
+    $script:headPlcLastCode = ''
+    $script:headPlcLastValveNote = ''
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+        try {
+            $vmask = [long](Get-HeadPlcValveMask $noz)
+            if ($vmask -lt 0) {
+                $script:headPlcLastCode = 'nozzle_not_on_plc'
+                $script:headPlcLastWhy = 'nozzle ' + [string]$noz + ' is not on the head PLC (it counts nozzles 1 to 8)'
+                return $false
+            }
+            $r = Submit-HeadPlcOp (New-HeadPlcValveOp $noz $on)
+            if (-not [bool]$r.ok) { $script:headPlcLastCode = [string]$r.code; $script:headPlcLastWhy = [string]$r.why; return $false }
+            $script:headPlcLastValveNote = 'head PLC VALVE_SET mask=0x' + $vmask.ToString('X2') + ' ticket ' + [string]$r.ticket
+            Sync-HeadPlcValveBelief
+            return $true
+        } catch {
+            $script:headPlcLastCode = 'head_plc_threw'
+            $script:headPlcLastWhy = 'the head PLC call threw: ' + $_.Exception.Message
+            return $false
+        }
+    }
+    return $false
+}
+
+# The all-valves vacuum command under a PLC backend (docs/HEAD-BACKEND.md section 3.3, site 5a): one VALVE_SET over the effective nozzles (at most eight). It was inline in /api/head/all-valves and is a function
+# since the combined review fixes (report items r1-53 and r1-54), so that the refusal's code and the count of the opens are tested. Returns @{ refusal; nozzles }: refusal is $null when the write was submitted.
+# An open is counted per nozzle (vacuum_open_cmd), as the vendor path counts one per nozzle it sent. The text of a refusal is the one the route always gave; it now carries the op's code.
+function Set-AllVacuumValvesPlc([bool]$on) {
+    $why = ''
+    $code = ''
+    $sent = $false
+    $nozzles = 0
+    # The calls into headplc.ps1 sit inside the backend test and a try (test_head_backend_isolation.ps1 requires it of every one); the route calls this only under plc-sim and plc-bench.
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        try {
+            $allOp = New-HeadPlcAllValvesOp $headCfg.nozzle_count $on
+            $nozzles = [int]$allOp.nozzles
+            $allRes = Submit-HeadPlcOp $allOp
+            $sent = [bool]$allRes.ok
+            $why = [string]$allRes.why
+            $code = [string]$allRes.code
+        } catch {
+            $why = "the head PLC call threw: " + $_.Exception.Message
+            $code = 'head_plc_threw'
+        }
+    } else {
+        $why = 'the head PLC branch ran under the vendor backend. Nothing was sent'
+        $code = 'head_backend_refused'
+    }
+    if (-not $sent) { return @{ refusal = (New-ActuatorRefusal ("Head PLC command not sent for the vacuum valves: " + $why + ".") $code); nozzles = $nozzles } }
+    if ($null -ne ${function:Sync-HeadPlcValveBelief}) { Sync-HeadPlcValveBelief }
+    if ($on) {
+        for ($n = 1; $n -le $nozzles; $n++) { try { [void](Add-JournalCount ("nozzle:" + $n) "vacuum_open_cmd") } catch { } }
+    }
+    return @{ refusal = $null; nozzles = $nozzles }
+}
+
+# Step S9: the valve record of nozzles 1 to 8 from the belief, under plc-sim and plc-bench. The tick calls it after the link's pass.
+function Sync-HeadPlcValveBelief {
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        try {
+            if ($null -eq $script:headLink) { return }
+            $fields = $null
+            # Regression review fix (rank 7): the time the newest status was sampled (the server clock minus its age when written), for the rule that holds a LOST valve-ON
+            # until a status newer than the loss exists. -1 where there is no status, which holds.
+            $statusAt = -1.0
+            if ($null -ne $script:headLink.st) {
+                $fields = $script:headLink.st.fields
+                $statusAt = [double]$script:headLink.st.recvMs - [double]$script:headLink.st.ageMs
+            }
+            for ($n = 1; $n -le 8; $n++) {
+                $machineState.valves["v_$n"] = [bool](Get-HeadPlcBelievedValveOn $script:headLink.tickets $n $fields $statusAt)
+            }
+        } catch { }
+    }
 }
 
 # One nozzle's vacuum valve, as /api/head/valve. ON needs the head output gate (ARM, the head board, no STOP);
@@ -7239,6 +8508,8 @@ function Set-NozzleVacuum([int]$noz, [bool]$on) {
     }
     if (-not ($noz -ge 1 -and $noz -le $headCfg.nozzle_count)) { return $null }
     $cmd = "00" + $noz + $(if ($on) { "k" } else { "q" })
+    # Report item r1-53: what the head PLC branch records for this call is read below, so nothing recorded by an earlier call may be read as this one's.
+    $script:headPlcLastWhy = ''; $script:headPlcLastCode = ''; $script:headPlcLastValveNote = ''
     if (-not (Send-VacuumFrame $noz $on)) {
         # A STOP accepted after the gate above is the refusal: Send-VacuumFrame refuses an open under it, and the
         # answer must name the STOP, not a link fault. Nothing was sent in this call, so the text says so.
@@ -7246,10 +8517,21 @@ function Set-NozzleVacuum([int]$noz, [bool]$on) {
             $sr = Get-StopRefusal
             if ($null -ne $sr) { return $sr }
         }
+        # Combined review fix (report item r1-53): under a PLC backend no datagram was built or sent, so the refusal says what the head PLC branch recorded, with its code, and does not call it a
+        # datagram failure (a text that a pick run read as frame_not_sent). The words start as the all-valves refusal's do, which the journal's rule reads, and a nozzle the PLC does not drive
+        # keeps the words of its own cause. The vendor text below is unchanged.
+        if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+            $vwhy = [string]$script:headPlcLastWhy
+            if ($vwhy -eq '') { $vwhy = 'the head PLC did not take the write' }
+            return (New-ActuatorRefusal ("Head PLC command not sent for the vacuum valve of nozzle ${noz}: " + $vwhy + ". Nothing was sent.") ([string]$script:headPlcLastCode))
+        }
         return (New-ActuatorRefusal "Head board command not delivered: the vacuum datagram for nozzle $noz could not be sent.")
     }
     if ($on) { [void](Add-JournalCount ("nozzle:" + $noz) "vacuum_open_cmd") }
-    $machineState.last = "Vacuum Nozzle ${noz}: " + $(if ($on) { "ON (Pick)" } else { "OFF" }) + " (Cmd: $cmd)"
+    # Under a PLC backend the frame "00<n>k" was never built: the note names the write that was submitted (report item r1-53).
+    $cmdNote = "Cmd: $cmd"
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { $cmdNote = [string]$script:headPlcLastValveNote }
+    $machineState.last = "Vacuum Nozzle ${noz}: " + $(if ($on) { "ON (Pick)" } else { "OFF" }) + " ($cmdNote)"
     return $null
 }
 
@@ -7266,6 +8548,9 @@ function Move-NozzleR([int]$noz, [int]$steps, [string]$mode = 'step', [double]$d
     if (-not $nozzleLetters.ContainsKey($noz)) { return @{ refusal = (New-ActuatorRefusal "Nozzle $noz is not fitted"); cmd = ""; letter = "" } }
     $letter = $nozzleLetters[$noz].ToLower()
     if ($mode -eq 'absolute' -and $steps -eq 0) { return @{ refusal = $null; cmd = ""; letter = $letter } }
+    # Step S9b (docs/HEAD-BACKEND.md section 3.3, site 6): under a PLC backend the rotation is the head PLC's, in Move-NozzleRPlc. The vendor
+    # body below is unchanged, and it runs only under vendor-udp.
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { return (Move-NozzleRPlc $noz $steps $mode $deg) }
     # A rotation is a motion, so the STOP gate is checked here as well as by its routes (Get-NozzleRGate): a STOP pending or a
     # halted machine sends no R frame and changes no R state.
     $stopRefusal = Get-StopRefusal
@@ -7296,6 +8581,8 @@ function Move-NozzleR([int]$noz, [int]$steps, [string]$mode = 'step', [double]$d
 function Start-BlowPair([int]$noz) {
     if ($null -eq $script:blowOpen) { $script:blowOpen = [hashtable]::Synchronized(@{}) }
     if ($null -ne (Get-StopRefusal)) { return $false }
+    # Step S9 (section 3.3, site 7): the head PLC has no blow-off valve (head_plc_no_blow). Refused before any state is set or any frame built.
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { $script:headPlcLastWhy = 'head_plc_no_blow'; return $false }
     $script:blowOpen[$noz] = $true
     $opened = [bool](Send-Head-Udp ("00" + ($noz + 12) + "k"))
     if ($opened) {
@@ -7343,6 +8630,16 @@ function Set-Lamp([string]$cam, [bool]$on) {
         $r = Get-StopRefusal
         if ($null -ne $r) { return $r }
     }
+    # Step S13 (docs/HEAD-BACKEND.md section 3.6, site 10; pending decision 14): under any backend but vendor-udp (the house test, so refused counts) the
+    # upper lamp has no driver, because the vendor head board is out and the head PLC has no lamp output. Its part of the target is refused before the
+    # port check, for an OFF as well as an ON, and nothing goes to the head. The lower lamp is not touched: for 'both' the gantry half runs below, with
+    # its own port check, and the refusal is returned after it, saying so. Under vendor-udp none of this runs. A lamp is not a safety device, but a dark
+    # upper lamp degrades vision. Standing residuals hold: single-channel E-stop that needs a person, no EDM, no guard interlock.
+    $headNoDriver = ($wantHead -and [string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp')
+    if ($headNoDriver) {
+        if (-not $wantGantry) { return (New-ActuatorRefusal "Upper lamp has no driver: the vendor head board is out and the head PLC has no lamp output. The lamp was not switched." "lamp_no_driver") }
+        $wantHead = $false
+    }
     $portProblem = ""
     if ($wantHead) { $portProblem = Get-BoardPortProblem $HeadIp }
     if (-not $portProblem -and $wantGantry) { $portProblem = Get-BoardPortProblem $GantryIp }
@@ -7357,6 +8654,7 @@ function Set-Lamp([string]$cam, [bool]$on) {
         if (-not (Send-Gantry-Udp $cmd)) { return (New-ActuatorRefusal "Camera lamp command not delivered: the lower lamp's datagram did not leave this PC.") }
         $machineState.lights.lower = $on
     }
+    if ($headNoDriver) { return (New-ActuatorRefusal "Upper lamp has no driver: the vendor head board is out and the head PLC has no lamp output. The lamp was not switched. The lower lamp's command was sent." "lamp_no_driver") }
     return $null
 }
 
@@ -7375,6 +8673,8 @@ function Set-Lamp([string]$cam, [bool]$on) {
 function Invoke-PurgePulse([int]$noz, [string]$msText) {
     $r = Get-HeadOutputGate
     if ($null -ne $r) { return $r }
+    # Step S9 (section 3.3): under a PLC backend the purge needs the blow-off valve, which the head PLC does not have. Refused before the vacuum-off.
+    if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { return (New-ActuatorRefusal "Head PLC: purge needs a blow-off valve, which is not on the head PLC; nothing was sent." "head_plc_no_purge") }
     $ms = 120
     $msOk = $true
     if ($msText) {
@@ -7684,6 +8984,10 @@ $stopSync = [hashtable]::Synchronized(@{
     # Refusals that were not kept, because 64 were already waiting for the tick. Reported as sentinel_refused_dropped.
     refusedDropped = [long]0
     refusals = (New-Object System.Collections.ArrayList)
+    # The head backend, for the door's runspace (docs/HEAD-BACKEND.md section 3.1). The guard there reads it.
+    headBackend = $script:headBackend
+    # The head PLC stop leg's type name (step S6). The door's runspace resolves it with -as [type] and compiles nothing.
+    headPlcStopType = [string]$script:headPlcStopType
     # The text of Send-Head-Udp and Send-Gantry-Udp, which the door's runspace defines for itself (below).
     senderText = ""
 })
@@ -7717,17 +9021,39 @@ function Invoke-SoftwareStop([string]$via = "", [string]$path = "", [string]$cau
     $script:lastStop = $null
     Invoke-Stop "Software STOP" $cause $stopVia
     $machineState.homing_active = $false
-    $frames = @(); $notSent = @(); $zmcSent = $false
+    # Combined review fix (report item r1-33): the answer to a stop (/api/stop sends the machine state as it stands) carries the legs of THIS stop. They were set only by the /api/status handler, so
+    # a second press answered with the previous stop's legs until the next poll. The live table, as the status handler gives it; the verdict that arrives later reaches the next poll. Memory only.
+    $machineState.stop_legs = $null
+    try { if ($null -ne $script:lastStop) { $machineState.stop_legs = $script:lastStop.legs } } catch { $machineState.stop_legs = $null }
+    $frames = @(); $notSent = @(); $notApplicable = @(); $zmcSent = $false
     if ($null -ne $script:lastStop) {
         foreach ($fr in @($script:lastStop.frames)) {
+            # An entry marked not applicable (docs/HEAD-BACKEND.md section 3.1) is in neither list: it was never a frame this PC could send.
+            if ($fr.na -eq $true) { $notApplicable += [string]$fr.f; continue }
             if ($fr.ok -eq $false) { $notSent += [string]$fr.f } else { $frames += [string]$fr.f }
             if ($fr.f -eq "RAPIDSTOP(2)") { $zmcSent = $true }
         }
     }
+    # Step S6: under a PLC backend the text is built from the legs (docs/HEAD-BACKEND.md section 8.3). Under vendor-udp it is the vendor statement, unchanged.
+    # The backend as New-StopLegs reads it: an empty value is vendor-udp there, so the text and the legs agree.
+    $backendNow = 'vendor-udp'
+    try { if ([string]$script:headBackend -ne '') { $backendNow = [string]$script:headBackend } } catch { }
+    $vendorStop = ($backendNow -ceq 'vendor-udp')
+    $headStateNow = 'NOT SENT'
+    if ($vendorStop) {
     $machineState.last = "SOFTWARE STOP: stop frames to the vendor boards (106r head; 101n, 102n, 106r gantry), " +
         $(if ($zmcSent) { "then RAPIDSTOP(2) and WDOG=0 to the ZMC. " } else { "and nothing to the ZMC, which is not connected. " }) +
         $(if ($notSent.Count) { "NOT SENT (this PC could not send them): " + ($notSent -join ", ") + ". " } else { "" }) +
         "WARNING: 106r is inferred, not proven - use the E-stop if anything keeps moving."
+    } else {
+        try { if (($null -ne $script:lastStop) -and ($null -ne $script:lastStop.legs)) { $headStateNow = [string]$script:lastStop.legs.head.st } } catch { }
+        $gantryPart = 'no gantry board frame was left unsent, and the gantry board acknowledges nothing. '
+        if ($notSent.Count) { $gantryPart = 'NOT SENT (this PC could not send them): ' + ($notSent -join ", ") + '. ' }
+        $zmcPart = 'The ZMC is not connected, so nothing was sent to it. '
+        if ($zmcSent) { $zmcPart = 'RAPIDSTOP(2) and WDOG=0 went to the ZMC. ' }
+        $machineState.last = 'SOFTWARE STOP (head PLC): the head PLC leg is ' + $headStateNow + '. ' + $gantryPart + $zmcPart +
+            "WARNING: 106r is inferred, not proven - use the E-stop if anything keeps moving."
+    }
     # Recorded after the stop, never before it. frames_sent are the commands this stop SENT, in
     # the order sent (the stop core's record, $script:lastStop): the board frames first, the
     # feeders' rest frames among them, then the ZMC's only while it was connected
@@ -7749,7 +9075,14 @@ function Invoke-SoftwareStop([string]$via = "", [string]$path = "", [string]$cau
         zmc_connected = [bool]$controllerConnected
         shown = [string]$machineState.last
     }
-    if ($notSent.Count) { $journalData.frames_not_sent = $notSent }
+    # Step S6: under a PLC backend the head PLC write is listed in frames_not_sent when it did not leave this PC, and its leg is recorded.
+    $journalNotSent = @($notSent)
+    if (-not $vendorStop) {
+        $journalData.head_plc_leg = [string]$headStateNow
+        try { if (($null -ne $script:lastStop) -and (@($script:lastStop.legs.head.unsent) -contains 'STOP_REQ head PLC')) { $journalNotSent = @($journalNotSent) + 'STOP_REQ head PLC' } } catch { }
+    }
+    if ($journalNotSent.Count) { $journalData.frames_not_sent = $journalNotSent }
+    if ($notApplicable.Count) { $journalData.frames_not_applicable = $notApplicable }
     Write-Journal "stop.software" "Software STOP: stop frames sent, none acknowledged." $journalData "machine"
 }
 
@@ -7970,6 +9303,23 @@ function Test-StopRequested {
     # so a Z height is a belief; and no software stop is proven to reach the head board's Z lifts (the effect of 106r is
     # unproven).
     if ($null -ne ${function:Invoke-SentinelStopIfRequested} -and (Invoke-SentinelStopIfRequested)) { return $true }
+    # The head PLC link (docs/HEAD-BACKEND.md section 2.4, step S8). Under a PLC backend only: one drain of the link and the lease when one is due,
+    # and a head-PLC cause found while the machine is armed ends the wait as a stop. Not a safety function; the residuals above hold.
+    if ([string]$script:headBackend -and ([string]$script:headBackend -cne 'vendor-udp')) {
+        $hpCause = ''
+        if ($null -ne ${function:Step-HeadPlcLink}) { try { $hpCause = [string](Step-HeadPlcLink ([bool]$machineState.armed)) } catch { $hpCause = '' } }
+        if ($hpCause -ne '') {
+            Enter-HeadPlcSafeState $hpCause
+            return $true
+        }
+    }
+    # A lease point (server.main_gap, docs/HEAD-BACKEND.md section 7.2, step S1): one call notes the time since the previous lease point (the
+    # tick, this function, Wait-AxesIdle). Every wait that serves a STOP reaches this function on each pass, so each pass is counted once,
+    # here. After the door check, so a STOP the door took returns before it. A measurement only: it sends nothing, changes no answer, and a
+    # failure of it is swallowed here. ⚠ Not a safety function. The standing residuals: the E-stop is single-channel and needs a person, and it
+    # is the only stop known to reach all three controllers; no EDM; no guard interlock; no controller or drive enforces a travel limit; racking
+    # (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+    if ($null -ne ${function:Note-MainAlive}) { try { Note-MainAlive } catch { } }
     # A listener failure in the take is the listener's, not the waiting request's: it is recorded as route
     # listener with request number 0, as the drain's and the tick's are, and the wait goes on. While the
     # listener keeps failing no STOP can be taken; each check records the failure again, and the wait ends at
@@ -8074,8 +9424,46 @@ function Test-RunPlanStopPoll {
 # limits live only in this host); racking (Y1 against Y2) is undetected; the vendor boards
 # acknowledge nothing, so a Z height is a belief; and no software stop is proven to reach the head
 # board's Z lifts (the effect of 106r is unproven).
+# The text a wait gives when a STOP ended it (docs/HEAD-BACKEND.md section 2.4, step S8). When a head-PLC cause served the stop, the text names
+# that cause; otherwise the caller's vendor text comes back unchanged. Under vendor-udp no cause is ever recorded. The head-PLC text is built in
+# headplc.ps1 and is asked for only when that function is loaded.
+function Get-ServedStopText([string]$vendorText, [string]$what) {
+    if ([string]$script:stopServedCause -eq '') { return $vendorText }
+    if ($null -ne ${function:Get-HeadPlcStoppedText}) {
+        $hpText = ''
+        try { $hpText = [string](Get-HeadPlcStoppedText $what) } catch { $hpText = '' }
+        if ($hpText -ne '') { return $hpText }
+    }
+    return $vendorText
+}
+
+# A route's wait for a head-PLC ticket (docs/HEAD-BACKEND.md sections 2.4 and 12, decision 21; step S8). It waits for the ticket to reach untilState
+# or to end, for at most boundMs, and it calls Test-StopRequested on every pass, so a STOP is served during the wait. Returns @{ state; stopped }:
+# the state last received for the ticket, and whether a STOP ended the wait. A route that gets a state short of untilState answers that state,
+# labelled as the last one received. Under a PLC backend only.
+function Wait-HeadPlcTicket([long]$id, [string]$untilState, [int]$boundMs = 1500) {
+    $stopped = $false
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $reached = $true
+        if ($null -ne ${function:Test-HeadPlcTicketReached}) {
+            try { $reached = [bool](Test-HeadPlcTicketReached $id $untilState) } catch { $reached = $true }
+        }
+        if ($reached) { break }
+        if ($sw.ElapsedMilliseconds -ge $boundMs) { break }
+        if (Test-StopRequested) { $stopped = $true; break }
+        Start-Sleep -Milliseconds 10
+    }
+    $state = 'REFUSED'
+    if ($null -ne ${function:Get-HeadPlcTicketState}) {
+        try { $state = [string](Get-HeadPlcTicketState $id) } catch { $state = 'REFUSED' }
+    }
+    return @{ state = $state; stopped = $stopped }
+}
+
 function Wait-IdleServingStop([int]$timeoutMs, [string]$what, [bool]$stopOnTimeout = $true) {
     $script:idleWaitOutcome = "idle"
+    $script:stopServedCause = ''
     # The homing waits keep the text the journal files as a homing failure. A park, a camera move or a purge
     # is not a homing search, and the word 'homing' would be wrong for it.
     $stoppedText = $(if ($stopOnTimeout) { "Stopped by the operator during homing ($what)." } else { "The operator's STOP ended the wait for $what." })
@@ -8083,13 +9471,13 @@ function Wait-IdleServingStop([int]$timeoutMs, [string]$what, [bool]$stopOnTimeo
     while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
         # The queue is looked at before the axes are polled, so a ZMC that does not answer cannot hold back a
         # STOP that has arrived (production-cycle plan step 7, review).
-        if (Test-StopRequested) { $script:idleWaitOutcome = "stopped"; return $stoppedText }
+        if (Test-StopRequested) { $script:idleWaitOutcome = "stopped"; return (Get-ServedStopText $stoppedText $what) }
         # The poll gets 100 ms, not the 1000 ms of an ordinary ZMC call (Zmc-Exec reads $script:zmcCallTimeoutMs).
         $script:zmcCallTimeoutMs = 100
         try { $idle = Test-AxesIdle } finally { $script:zmcCallTimeoutMs = $null }
         if ($idle) {
             # A STOP that arrived while the axes were polled is served before the caller moves anything.
-            if (Test-StopRequested) { $script:idleWaitOutcome = "stopped"; return $stoppedText }
+            if (Test-StopRequested) { $script:idleWaitOutcome = "stopped"; return (Get-ServedStopText $stoppedText $what) }
             return ""
         }
         Start-Sleep -Milliseconds 10
@@ -8127,15 +9515,22 @@ function Wait-SlicesServingStop([int]$ms) {
 # off - away from its end stop, so inward - until the input clears; the search then runs from
 # just outside. Returns "" when the sensor is clear, otherwise why not.
 function Exit-HomeSensor([int]$axis, [int]$datumIn, [int]$ctrlDir, [int]$activeLevel, [double]$pulsesPerMm) {
+    $script:stopServedCause = ''
     $maxMm = [Math]::Abs($homingCfg.sensor_escape_max_mm)
     $maxPulses = [int][Math]::Round($maxMm * $pulsesPerMm)
     Zmc-Exec "BASE($axis)" | Out-Null
+    # Step S10b (section 5.1): under plc the escape MOVE needs the token. A denial returns its text before any wait (the caller answers with it).
+    if (Test-GantryTokenMode) {
+        $tkEscape = Request-GantryToken
+        if ($null -ne $tkEscape) { return [string]$tkEscape.text }
+    }
     Zmc-Exec ("MOVE(" + (-$ctrlDir * $maxPulses) + ")") | Out-Null
+    if (Test-ZmcRefusedByToken) { $tkEscRef = New-GantryTokenRefusal 'the escape MOVE was refused by the backstop'; return [string]$tkEscRef.text }
     $timeoutMs = [int](($maxPulses / [Math]::Max(1, $homingCfg.search_speed)) * 1000) + 5000
     $r = Wait-HomeEdge $axis $datumIn $activeLevel $timeoutMs
     switch ($r.how) {
         "edge" { }
-        "stopped" { return "Stopped by the operator during homing." }
+        "stopped" { return (Get-ServedStopText "Stopped by the operator during homing." "leaving the home sensor") }
         "ended" { return ("Axis $axis is still on its home sensor after moving " + $maxMm + " mm off it. Either its flag is longer than that, or the sensor is stuck on. Nothing else was moved.") }
         "lost" { return "Axis ${axis}: the controller stopped answering while moving off the home sensor - RAPIDSTOP sent." }
         default { return ("Axis $axis did not leave its home sensor within " + [Math]::Round($timeoutMs / 1000) + " s - stopped.") }
@@ -8166,7 +9561,11 @@ function Wait-HomeEdge([int]$axis, [int]$datumIn, [int]$activeLevel, [int]$timeo
         # IDLE only catches a move that ran out without leaving the sensor, so it is read every
         # fourth poll: each read is another round trip between two looks at the sensor.
         $polls++
-        if (($polls % 4) -eq 0 -and (Zmc-Exec "?IDLE($axis)") -eq "-1") { return @{ how = "ended" } }
+        if (($polls % 4) -eq 0 -and (Zmc-Exec "?IDLE($axis)") -eq "-1") {
+            # Report item g1-5: a creep that ran out while the input still reads blocked, with nothing moving, is what lost motor power looks like (see Stop-HomingSearch).
+            if (([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') -and ($null -ne ${function:Note-HeadPlcEStopEvent})) { try { [void](Note-HeadPlcEStopEvent 'homing_creep_ended') } catch { } }
+            return @{ how = "ended" }
+        }
         if (Test-StopRequested) { return @{ how = "stopped" } }
     }
     Stop-HomingSearch
@@ -8238,6 +9637,7 @@ function Wait-HomeEdges([object[]]$axes, [int]$base, [int]$timeoutMs) {
 # LAN, so a stalled link stalls the stop too. Run the first home with a hand on the E-stop.
 # Racking between Y1 and Y2 is not detected by anything while this runs.
 function Invoke-GantryHome([object[]]$axes) {
+    $script:stopServedCause = ''
     foreach ($a in $axes) {
         if ($null -eq $a.level) { return @{ err = ("Axis " + $a.axis + ": the home sensor's polarity was never recorded - run the sensor check for this axis again.") } }
         $a.level = [int]$a.level
@@ -8281,19 +9681,25 @@ function Invoke-GantryHome([object[]]$axes) {
         #    search that has not met its sensor by then is not moving toward it. The MOVEs go
         #    out last axis first, so BASE is left on X, which from the stop position meets
         #    its sensor first and so is cancelled with no BASE round trip in between.
+        # Step S10b (section 5.1): under plc the search MOVEs below need the token, requested once before the first one. A denial answers at once.
+        if (Test-GantryTokenMode) {
+            $tkSearch = Request-GantryToken
+            if ($null -ne $tkSearch) { return @{ err = [string]$tkSearch.text } }
+        }
         $timeoutMs = 0
         for ($i = $axes.Count - 1; $i -ge 0; $i--) {
             $a = $axes[$i]
             $pulses = [int][Math]::Round([Math]::Abs($a.maxMm) * $a.ppm)
             Zmc-Exec ("BASE(" + $a.axis + ")") | Out-Null
             Zmc-Exec ("MOVE(" + ($a.dir * $pulses) + ")") | Out-Null
+            if (Test-ZmcRefusedByToken) { $tkSearchRef = New-GantryTokenRefusal 'the search MOVE was refused by the backstop'; return @{ err = [string]$tkSearchRef.text } }
             $timeoutMs = [Math]::Max($timeoutMs, [int](($pulses / [Math]::Max(1, $homingCfg.search_speed)) * 1000) + 5000)
         }
         $r = Wait-HomeEdges $axes $axes[0].axis $timeoutMs
         $failed = @($axes | Where-Object { $_.axis -eq $r.axis }) | Select-Object -First 1
         switch ($r.how) {
             "edge" { }
-            "stopped" { return @{ err = "Stopped by the operator during homing." } }
+            "stopped" { return @{ err = (Get-ServedStopText "Stopped by the operator during homing." "homing") } }
             "ended" { return @{ err = ("Axis " + $r.axis + " travelled " + [Math]::Round($failed.maxMm) + " mm without reaching its home sensor - stopped.") } }
             "lost" { return @{ err = ("Axis " + $r.axis + ": the controller stopped answering during the home search - RAPIDSTOP sent. Use the E-stop if anything is still moving.") } }
             default { return @{ err = ("Axis " + $r.axis + " did not reach its home sensor within " + [Math]::Round($timeoutMs / 1000) + " s - stopped.") } }
@@ -8309,14 +9715,19 @@ function Invoke-GantryHome([object[]]$axes) {
             $stopPos = Zmc-Exec ("?DPOS(" + $a.axis + ")")
             $escPulses = [int][Math]::Round([Math]::Abs($homingCfg.sensor_escape_max_mm) * $a.ppm)
             # A STOP that arrived during the wait before this move ends the search before the move (production-cycle plan step 7).
-            if (Test-StopRequested) { return @{ err = "Stopped by the operator during homing." } }
+            if (Test-StopRequested) { return @{ err = (Get-ServedStopText "Stopped by the operator during homing." "homing") } }
             Set-AxisParams $a.axis ([ordered]@{ SPEED = $homingCfg.creep_speed })
+            if (Test-GantryTokenMode) {
+                $tkCreep = Request-GantryToken
+                if ($null -ne $tkCreep) { return @{ err = [string]$tkCreep.text } }
+            }
             Zmc-Exec ("MOVE(" + (-$a.dir * $escPulses) + ")") | Out-Null
+            if (Test-ZmcRefusedByToken) { $tkCreepRef = New-GantryTokenRefusal 'the creep MOVE was refused by the backstop'; return @{ err = [string]$tkCreepRef.text } }
             $creepMs = [int](($escPulses / [Math]::Max(1, $homingCfg.creep_speed)) * 1000) + 5000
             $e = Wait-HomeEdge $a.axis $a.input $a.level $creepMs
             switch ($e.how) {
                 "edge" { }
-                "stopped" { return @{ err = "Stopped by the operator during homing." } }
+                "stopped" { return @{ err = (Get-ServedStopText "Stopped by the operator during homing." "homing") } }
                 "ended" { return @{ err = ("Axis " + $a.axis + " is still on its home sensor after creeping " + $homingCfg.sensor_escape_max_mm + " mm off it. Either its flag is longer than that, or the sensor is stuck on.") } }
                 "lost" { return @{ err = ("Axis " + $a.axis + ": the controller stopped answering while creeping off the home sensor - RAPIDSTOP sent.") } }
                 default { return @{ err = ("Axis " + $a.axis + " did not leave its home sensor within " + [Math]::Round($creepMs / 1000) + " s - stopped.") } }
@@ -8326,6 +9737,8 @@ function Invoke-GantryHome([object[]]$axes) {
             # The same alarm bits that disarm the machine anywhere else end a home as a failure.
             $st = Zmc-Exec ("?AXISSTATUS(" + $a.axis + ")")
             if ($st -match '^\d+$' -and ([int]$st -band $axisAlarmMask) -ne 0) {
+                # Report item g1-5: the alarm bits that disarm the machine anywhere else are also what a drive reports when its power was cut (see Stop-HomingSearch).
+                if (([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') -and ($null -ne ${function:Note-HeadPlcEStopEvent})) { try { [void](Note-HeadPlcEStopEvent 'homing_axis_alarm') } catch { } }
                 return @{ err = ("Axis " + $a.axis + " ended the home search with AXISSTATUS=$st (" + (Get-AxisStatusText $st) + "): an axis error, not a completed home.") }
             }
             $past = $null
@@ -8472,9 +9885,15 @@ $stopOrder = 'boards_first'
 
 # One entry in the stop core's record (Invoke-Stop's $rec). Never throws, and does nothing
 # without a record.
-function Add-StopFrame($rec, [string]$f, $ok) {
+# $rc, when given, is the ZMC's return code for a ZMC command (RAPIDSTOP(2), WDOG=0); it is kept as rc in that entry, and a board
+# frame's entry has none (step S4, docs/HEAD-BACKEND.md section 6.1).
+function Add-StopFrame($rec, [string]$f, $ok, $rc = $null) {
     if ($null -eq $rec) { return }
-    try { [void]$rec.frames.Add([ordered]@{ f = $f; ms = [Math]::Round([double](Get-MonoMs) - [double]$rec.t0, 2); ok = $ok }) } catch { }
+    try {
+        $entry = [ordered]@{ f = $f; ms = [Math]::Round([double](Get-MonoMs) - [double]$rec.t0, 2); ok = $ok }
+        if ($null -ne $rc) { $entry['rc'] = [int]$rc }
+        [void]$rec.frames.Add($entry)
+    } catch { }
 }
 
 # One of the stop's board frames, through Send-Head-Udp or Send-Gantry-Udp and nothing else, so
@@ -8497,9 +9916,149 @@ function Send-StopFrame($rec, [string]$board, [string]$f) {
 # A new record for the stop core: t0 on Get-MonoMs, the frames in the order sent, the feeders
 # whose queued frames the stop dropped, and whether the relink was left out.
 function New-StopRecord {
-    $rec = @{ t0 = [double]0; frames = (New-Object System.Collections.ArrayList); cancelled = (New-Object System.Collections.ArrayList); relink_skipped = $false; req = $null }
+    $rec = @{ t0 = [double]0; frames = (New-Object System.Collections.ArrayList); cancelled = (New-Object System.Collections.ArrayList); relink_skipped = $false; req = $null; zmc = @{ rapid = $null; wdog = $null } }
     try { $rec.t0 = [double](Get-MonoMs) } catch { }
     return $rec
+}
+
+# The stop core's record of the ZMC's answer to one of its calls: 'rapid' for RAPIDSTOP(2), 'wdog' for WDOG=0. $rc is the return code
+# the call left in $script:zmcLastRc, or $null when the call did not reach the controller (or threw). Only the last answer of each
+# kind is kept: a 'zmc_first' stop calls RAPIDSTOP(2) twice. Never throws (step S4, docs/HEAD-BACKEND.md section 6.1).
+function Set-StopZmcAnswer($rec, [string]$which, $rc) {
+    if ($null -eq $rec) { return }
+    try {
+        if ($null -eq $rec['zmc']) { $rec['zmc'] = @{ rapid = $null; wdog = $null } }
+        $rec['zmc'][$which] = @{ rc = $rc }
+    } catch { }
+}
+
+# One ZMC call's words in a leg's reason: "RAPIDSTOP(2) returned 0", "... returned no code" or "... was not sent". Pure.
+function Get-StopZmcCallText([string]$name, $ask) {
+    if ($null -eq $ask) { return ($name + ' was not sent') }
+    if ($null -eq $ask['rc']) { return ($name + ' returned no code (no answer, or the call threw)') }
+    return ($name + ' returned ' + [string]([int]$ask['rc']))
+}
+
+# One leg's word for the console line and the journal row: ACK, SENT-NC or NOT SENT. Pure.
+function Get-StopLegWord($st) {
+    if ([string]$st -ceq 'ACKNOWLEDGED') { return 'ACK' }
+    if ([string]$st -ceq 'SENT NOT CONFIRMED') { return 'SENT-NC' }
+    return 'NOT SENT'
+}
+
+# The one-line summary of a stop's legs, for the server console and the journal's stop.legs row, for example
+# "ZMC ACK, gantry SENT-NC, head SENT-NC (1/3)". "not recorded" when there are no legs. Pure.
+function Get-StopLegsSummary($legs) {
+    if ($null -eq $legs) { return 'not recorded' }
+    return ('ZMC ' + (Get-StopLegWord ($legs.zmc.st)) + ', gantry ' + (Get-StopLegWord ($legs.gantry.st)) + ', head ' + (Get-StopLegWord ($legs.head.st)) + ' (' + [string]$legs.acknowledged + '/' + [string]$legs.total + ')')
+}
+
+# The per-leg outcome of one software stop, read from the stop core's record (docs/HEAD-BACKEND.md sections 6.1 and 6.4, step S4).
+# It takes the frames that left this PC and the ZMC's return codes, and nothing else. It never throws, and it never reports a leg
+# ACKNOWLEDGED that a return code does not show. Returns
+#   @{ zmc = @{ st; why }; gantry = @{ st; why; unsent }; head = @{ st; why; unsent; verdict_ms; coalesced }; acknowledged; total; backend }
+# where st is ACKNOWLEDGED, SENT NOT CONFIRMED or NOT SENT. Only the ZMC leg can be ACKNOWLEDGED, and only when RAPIDSTOP(2) and WDOG=0
+# both returned 0. That shows that the ZMC executed the two commands; it does not show that an axis stopped. The gantry board and the
+# vendor head board acknowledge nothing, so their legs are never ACKNOWLEDGED. unsent lists the frames that did not leave this PC.
+# verdict_ms and coalesced belong to the head PLC leg (step S6) and are null here.
+# Under a PLC backend the head leg is NOT SENT: the head PLC stop leg is not wired yet (steps S5 and S6, pending decision 16), and this
+# step sends nothing to the PLC.
+# [Superseded in place by step S6: under plc-sim and plc-bench the head leg is the outcome of the fire the stop recorded, read below.]
+# Residuals, unchanged: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers;
+# there is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit; racking (Y1
+# against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no software stop is proven to reach
+# the head board's Z lifts (the effect of 106r is unproven).
+function New-StopLegs($rec) {
+    $backend = 'vendor-udp'
+    try { if ([string]$script:headBackend -ne '') { $backend = [string]$script:headBackend } } catch { }
+    $frames = @()
+    try { if ($null -ne $rec) { $frames = @($rec.frames) } } catch { $frames = @() }
+
+    # The ZMC. Set-StopZmcAnswer keeps each call's answer; a call that was never made leaves $null.
+    $askRapid = $null; $askWdog = $null
+    try { if ($null -ne $rec -and $null -ne $rec['zmc']) { $askRapid = $rec['zmc']['rapid']; $askWdog = $rec['zmc']['wdog'] } } catch { }
+    $zst = 'NOT SENT'
+    $zwhy = 'no ZMC command was recorded for this stop (the ZMC is not connected, or the stop had no record)'
+    if (($null -ne $askRapid) -or ($null -ne $askWdog)) {
+        $rapidOk = (($null -ne $askRapid) -and ($null -ne $askRapid['rc']) -and ([int]$askRapid['rc'] -eq 0))
+        $wdogOk = (($null -ne $askWdog) -and ($null -ne $askWdog['rc']) -and ([int]$askWdog['rc'] -eq 0))
+        if ($rapidOk -and $wdogOk) {
+            $zst = 'ACKNOWLEDGED'
+            $zwhy = 'RAPIDSTOP(2) and WDOG=0 both returned 0: the ZMC executed the two commands. That does not show that an axis stopped.'
+        } else {
+            $zst = 'SENT NOT CONFIRMED'
+            $zwhy = (Get-StopZmcCallText 'RAPIDSTOP(2)' $askRapid) + '; ' + (Get-StopZmcCallText 'WDOG=0' $askWdog) + '.'
+        }
+    }
+
+    # The gantry board: the feeder cancels and 101n, 102n and 106r. Every frame that did not leave is listed.
+    $gFrames = @($frames | Where-Object { ([string]$_.f).EndsWith(' gantry', [System.StringComparison]::Ordinal) })
+    $gUnsent = @($gFrames | Where-Object { $_.ok -eq $false } | ForEach-Object { [string]$_.f })
+    $gst = 'NOT SENT'
+    $gwhy = 'no gantry board frame was recorded for this stop'
+    if ($gFrames.Count -gt 0) {
+        if ($gUnsent.Count -gt 0) {
+            $gwhy = [string]$gUnsent.Count + ' of ' + [string]$gFrames.Count + ' gantry board frames did not leave this PC'
+        } else {
+            $gst = 'SENT NOT CONFIRMED'
+            $gwhy = 'all ' + [string]$gFrames.Count + ' gantry board frames left this PC; the gantry board acknowledges nothing'
+        }
+    }
+
+    # The head board. Vendor: the 106r and the blow closes, each of which must have left this PC. Under a PLC backend (pending decision
+    # 16) the head leg is the PLC's and is not wired until steps S5 and S6, so it is NOT SENT here, and nothing is sent to the PLC.
+    $hst = 'NOT SENT'
+    $hwhy = 'no head board frame was recorded for this stop'
+    $hUnsent = @()
+    # Step S6: under plc-sim and plc-bench the head leg is the outcome of the fire that this stop recorded as head_plc (New-StopLegs reads only
+    # the record). A NOT_SENT fire lists its write as unsent; SENT and COALESCED wait for the verdict, which the tick reads.
+    $headFire = $null
+    try { if ($null -ne $rec) { $headFire = $rec['head_plc'] } } catch { $headFire = $null }
+    $hcoalesced = $false
+    # Combined review fix (g1 item 1): a fire that a latched (refused) backend made is read as the PLC mode it replaced made it.
+    $fireBackend = $backend
+    if ($backend -ceq 'refused') { $fireBackend = [string]$script:headBackendPre }
+    if ($backend -cne 'vendor-udp') {
+        if (($null -ne $headFire) -and (($fireBackend -ceq 'plc-sim') -or ($fireBackend -ceq 'plc-bench'))) {
+            $fo = [string]$headFire.outcome
+            if ($fo -ceq 'NOT_SENT') {
+                $hwhy = 'the STOP_REQ write to the head PLC did not leave this PC: ' + [string]$headFire.why
+                $hUnsent = @('STOP_REQ head PLC')
+            } else {
+                $hst = 'SENT NOT CONFIRMED'
+                $hcoalesced = ($fo -ceq 'COALESCED')
+                if ($hcoalesced) { $hwhy = 'the STOP_REQ write to the head PLC is queued for the link; the verdict is pending' }
+                else { $hwhy = 'the STOP_REQ write to the head PLC left this PC; the verdict is pending' }
+            }
+        } elseif (($backend -ceq 'plc-t13') -or ($backend -ceq 'plc-machine')) {
+            $hwhy = 'the head PLC stop leg is not fired under ' + $backend + ' (not wired for that backend, pending decision 16): nothing was sent to the PLC'
+        } else {
+            $hwhy = 'the head PLC stop leg is not wired yet (steps S5 and S6, pending decision 16): nothing was sent to the PLC'
+        }
+    } else {
+        $hFrames = @($frames | Where-Object { (([string]$_.f).EndsWith(' head', [System.StringComparison]::Ordinal)) -and ($_.na -ne $true) })
+        $hUnsent = @($hFrames | Where-Object { $_.ok -eq $false } | ForEach-Object { [string]$_.f })
+        if ($hFrames.Count -gt 0) {
+            if ($hUnsent.Count -gt 0) {
+                $hwhy = [string]$hUnsent.Count + ' of ' + [string]$hFrames.Count + ' head board frames did not leave this PC'
+            } else {
+                $hst = 'SENT NOT CONFIRMED'
+                $hwhy = 'all ' + [string]$hFrames.Count + ' head board frames left this PC; the head board acknowledges nothing'
+            }
+        }
+    }
+
+    $ack = 0
+    if ($zst -ceq 'ACKNOWLEDGED') { $ack = $ack + 1 }
+    if ($hst -ceq 'ACKNOWLEDGED') { $ack = $ack + 1 }
+    return @{
+        zmc = @{ st = $zst; why = $zwhy };
+        gantry = @{ st = $gst; why = $gwhy; unsent = @($gUnsent) };
+        head = @{ st = $hst; why = $hwhy; unsent = @($hUnsent); verdict_ms = $null; coalesced = $hcoalesced };
+        acknowledged = $ack;
+        total = 3;
+        backend = $backend
+    }
 }
 
 # The stop core's stage 0, memory only: the feeder worker halts ($feederSync.halt, set again by
@@ -8519,7 +10078,10 @@ function Send-StopRapid($rec) {
     try {
         if ($controllerConnected -and $zmcHandle -ne [IntPtr]::Zero) {
             Zmc-Exec "RAPIDSTOP(2)" | Out-Null
-            Add-StopFrame $rec "RAPIDSTOP(2)" $null
+            # The call's return code, for the stop's legs (step S4). A call that did not reach the controller leaves none.
+            $rc = $script:zmcLastRc
+            Add-StopFrame $rec "RAPIDSTOP(2)" $null $rc
+            Set-StopZmcAnswer $rec 'rapid' $rc
         }
     } catch { }
 }
@@ -8600,9 +10162,17 @@ function Send-StopBoardFrames($rec) {
 # stop is proven to reach the head board's Z lifts (the effect of 106r is unproven). A ZMC that
 # has stopped answering gets a RAPIDSTOP(2) it may never receive.
 function Stop-HomingSearch {
+    # Combined review fix (report item g1-5, docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: server"; docs/HEAD-BACKEND.md section 4.5): a homing search that fails because the ZMC stopped
+    # answering, a fast approach ran out, or a search or a settle ran out of time is also what the loss of motor power looks like (the E-stop cuts the power path while the ZMC and the PLC stay
+    # powered), so the E-stop proxy is told, as it is for the six events of Test-GantryHealth and Sync-Hardware-State: the fitted Z axes are marked suspect and the parked pair's declaration is
+    # cleared. It stands before everything the stop does, sends nothing and waits for nothing. A GUESS ABOUT AN EVENT and not a reading of the E-stop: a search that ends because a sensor is stuck
+    # looks the same, and leaves the Z axes suspect too (the next Reset asks for the declaration again). Behind the plc backend test, in a try, its result voided. An operator STOP is not an event.
+    if (([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') -and ($null -ne ${function:Note-HeadPlcEStopEvent})) { try { [void](Note-HeadPlcEStopEvent 'homing_search_failed') } catch { } }
     $rec = New-StopRecord
     $rec.req = $script:journalReq
     Set-StopHalts 'homing_failed'
+    # The head PLC stop leg (step S6): fired after Set-StopHalts and before the board frames, under plc-sim and plc-bench only.
+    Invoke-StopHeadPlcFire $rec 'main'
     $zmcFirst = ([string]$script:stopOrder -eq 'zmc_first')
     if ($zmcFirst) { Send-StopRapid $rec }
     Send-StopBoardFrames $rec
@@ -8611,6 +10181,222 @@ function Stop-HomingSearch {
 }
 $script:preStop = $null
 
+# The head PLC stop leg for one stop (step S6, docs/HEAD-BACKEND.md section 6.2): one Fire of the leg, kept in the stop's record as head_plc.
+# Under plc-sim and plc-bench only: under any other backend it does nothing, and the head leg keeps the reading New-StopLegs gives it. The Fire
+# is not waited for; its verdict reaches the record from the tick (Update-HeadPlcStopVerdict). Never throws.
+# Not a safety function. The head PLC is an uncertified device with opaque firmware and unknown retention; its Ethernet writes are
+# unauthenticated; its interlocks are not a safety function. ACKNOWLEDGED shows that the PLC latched the stop and consumed STOP_REQ, and not
+# that any axis stopped (residual 11 of docs/HEAD-BACKEND.md). The E-stop is single-channel and needs a person, and it is the only stop known
+# to reach all three controllers. There is no external device monitoring (EDM) and no guard interlock.
+function Invoke-StopHeadPlcFire($rec, [string]$src) {
+    if ($null -eq $rec) { return }
+    # Combined review fix (g1 item 1): a backend that the evidence latch refused still fires the leg it had open (headplc.ps1, $script:headBackendPre).
+    $hbFire = [string]$script:headBackend
+    if ($hbFire -ceq 'refused') { $hbFire = [string]$script:headBackendPre }
+    if (($hbFire -cne 'plc-sim') -and ($hbFire -cne 'plc-bench')) { return }
+    $fire = @{ outcome = 'NOT_SENT'; seq = -1; why = 'the head PLC stop leg is not loaded (headplc.ps1 did not load)' }
+    if ($null -ne ${function:Invoke-HeadPlcStopFire}) {
+        try { $fire = Invoke-HeadPlcStopFire $src } catch { $fire = @{ outcome = 'NOT_SENT'; seq = -1; why = 'the head PLC stop leg threw: ' + $_.Exception.Message } }
+    }
+    try { $rec['head_plc'] = $fire } catch { }
+}
+
+# ------------------------------------------------------------ the head PLC sidecar in the server (step S7b, docs/HEAD-BACKEND.md sections 2.1 to 2.6, 7.1 and 7.3)
+#
+# The sidecar's link is held here, on the main thread: its process, its ports and token, the thread whose id the lease must carry, the lease
+# clock and the supervisor (headplc.ps1 holds the state, the pure functions and the process functions). Every function below runs under
+# plc-sim and plc-bench only, and says so in its own test. The sidecar sends no beat, no ST and no write in this step, and it opens no
+# connection to a PLC, so a start, a restart, a loss or a stop changes nothing the PLC sees. Not a safety function. The standing residuals
+# hold: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-
+# enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+
+# The one TCP client of the sidecar (section 2.1). It is loopback only: the address is 127.0.0.1 and no other. The connect is bounded by
+# timeoutMs, and the socket is non-blocking after it, so no later send waits. Returns the socket, or $null. headplc.ps1 names no socket
+# class, so the client lives here.
+function Connect-HeadLinkSocket([int]$port, [int]$timeoutMs) {
+    $sock = $null
+    try {
+        $sock = New-Object -TypeName System.Net.Sockets.Socket -ArgumentList ([System.Net.Sockets.AddressFamily]::InterNetwork), ([System.Net.Sockets.SocketType]::Stream), ([System.Net.Sockets.ProtocolType]::Tcp)
+        # Combined review fix (r1 item 40): not inheritable by a process started later (the sidecar is restarted by this process).
+        if ($null -ne ${function:Set-HeadSocketNoInherit}) { try { [void](Set-HeadSocketNoInherit $sock) } catch { } }
+        # Combined review fix (r1 item 42): no Nagle delay on the HL1 link, as on the stop leg and the PLC sockets. A small write behind an unacknowledged segment can wait for the delayed ACK
+        # on Windows (up to about 200 ms), which would hold a STOPPED or REQ line behind a LEASE. The sidecar's accepted connection sets TCP_NODELAY too. Not measured on a Windows PC.
+        try { $sock.NoDelay = $true } catch { }
+        $ar = $sock.BeginConnect([System.Net.IPAddress]::Loopback, $port, $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne($timeoutMs)) { $sock.Close(); return $null }
+        $sock.EndConnect($ar)
+        $sock.Blocking = $false
+        return $sock
+    } catch {
+        if ($null -ne $sock) { try { $sock.Close() } catch { } }
+        return $null
+    }
+}
+
+# Starts the sidecar and its link (section 2.2), on the main thread: the process and its READY (headplc.ps1), the nudge port set on the stop leg
+# after READY (SetNudgePort), the TCP connect, and the HELLO. $restart is $true for a restart the supervisor makes, which counts against the
+# window, and $false for the first start at boot and for the operator's Reconnect. A failure at any step stops what was started, and is a loss
+# for the supervisor, which schedules the next restart or stops. Under plc-sim and plc-bench only: under any other backend nothing runs.
+function Start-HeadLinkSidecar([bool]$restart) {
+    if (($script:headBackend -ceq 'plc-sim') -or ($script:headBackend -ceq 'plc-bench')) {
+        try {
+            $hl = $script:headLink
+            $now = Get-MonoMs
+            if ($restart) { Register-HeadLinkRestart $hl.sup $now }
+            # Combined review fix (r1 item 10): whatever the previous session left open ends LOST before a new sidecar (which knows none of it) is started. Stop-HeadLinkSidecar does the same; this
+            # covers a start that follows no stop of this process's own.
+            if ($null -ne ${function:Close-HeadPlcSessionTickets}) { try { [void](Close-HeadPlcSessionTickets $hl) } catch { } }
+            # Combined review fix (r1 item 28): the same for the token state and the link's answers. A sidecar that is started knows no G and no TOK, so a TOK this state still had out, a G it still held and an
+            # answer that was never read belong to a session that is over; kept, they refuse every gantry move with gantry_token until the server restarts. No frame is sent: the sidecar that held G is gone.
+            $hl.linkUp = $false
+            $hl.st = $null
+            $hl.tokenAnswers = @{}
+            if ($null -ne ${function:Reset-GantryTokenState}) { try { Reset-GantryTokenState } catch { } }
+            $cfg = Read-HeadLinkConfig $hbFile
+            $st = Start-HeadLinkProcess $scriptDir $cfg
+            if (-not $st.ok) { [void](Register-HeadLinkLoss $hl.sup $now ([string]$st.why)); return }
+            $hl.proc = $st.proc
+            $hl.token = [string]$st.token
+            $hl.tcp = [int]$st.tcp
+            $hl.nudge = [int]$st.nudge
+            $hl.mainTid = [int][Threading.Thread]::CurrentThread.ManagedThreadId
+            $hl.lost = $false
+            $hl.lastLeaseMs = -1.0
+            $hl.leaseN = 0
+            $leg = $script:HeadPlcStopLegType -as [type]
+            if ($null -ne $leg) { $leg::SetNudgePort([int]$st.nudge) }
+            $sock = Connect-HeadLinkSocket ([int]$st.tcp) ([int]$script:HeadLinkConnectMs)
+            if ($null -eq $sock) {
+                [void](Stop-HeadLinkSidecar 0)
+                [void](Register-HeadLinkLoss $hl.sup $now 'the head PLC sidecar did not accept its HL1 connection within 2 s')
+                return
+            }
+            $hl.sock = $sock
+            $hl.inbuf = ''
+            $hello = Get-HeadLinkHelloLine ([string]$st.token) $PID ([int]$hl.mainTid)
+            $r = Send-HeadLinkLine $sock $hello
+            if ($r -ne 'sent') {
+                [void](Stop-HeadLinkSidecar 0)
+                [void](Register-HeadLinkLoss $hl.sup $now ('the HELLO was not sent to the head PLC sidecar: ' + $r))
+                return
+            }
+            $hl.sup.status = 'up'
+            $hl.sup.why = ''
+        } catch {
+            $why = 'the head PLC sidecar did not start: ' + $_.Exception.Message
+            try { [void](Stop-HeadLinkSidecar 0) } catch { }
+            try { [void](Register-HeadLinkLoss $script:headLink.sup (Get-MonoMs) $why) } catch { }
+        }
+    }
+}
+
+# The tick's head PLC step (docs/HEAD-BACKEND.md sections 2.1 and 2.4; step S8). It runs once per tick, after Update-BoardReports. It drains the
+# link and sends the lease when one is due, through Step-HeadPlcLink. A head-PLC cause that the drain finds while the machine is armed enters the
+# safe state with that cause. Under plc-sim and plc-bench only. Not a safety function: the lease is a host-side rule the PLC does not see, and its
+# absence is a watchdog trip only once G6 is passed (residual 11 of docs/HEAD-BACKEND.md). The standing residuals hold: the E-stop is
+# single-channel and needs a person; there is no external device monitoring and no guard interlock; racking (Y1 against Y2) is undetected.
+function Update-HeadPlcLink {
+    if (($script:headBackend -cne 'plc-sim') -and ($script:headBackend -cne 'plc-bench')) { return }
+    $cause = ''
+    if ($null -ne ${function:Step-HeadPlcLink}) {
+        try { $cause = [string](Step-HeadPlcLink ([bool]$machineState.armed)) } catch { $cause = '' }
+    }
+    # Combined review fix (g1 item 33): the link and fault rows, armed or not, before the safe state's own row so that the evidence is written ahead of the stop it caused.
+    if ($null -ne ${function:Write-JournalHeadPlcLinkRows}) { try { Write-JournalHeadPlcLinkRows ([bool]$machineState.armed) } catch { } }
+    if (($cause -ne '') -and [bool]$machineState.armed) {
+        Enter-HeadPlcSafeState $cause
+    }
+    # Step S9: the DONE rule over the newest ST, and the valve belief from the tickets and VALVE_STATE.
+    if (($null -ne $script:headLink) -and ($null -ne $script:headLink.st) -and ($null -ne ${function:Update-HeadPlcDone})) {
+        try { [void](Update-HeadPlcDone $script:headLink.tickets $script:headLink.st.fields $script:headLink) } catch { }
+        if ($null -ne ${function:Sync-HeadPlcValveBelief}) { Sync-HeadPlcValveBelief }
+    }
+    # Step S9b: the RESTART line's tickets (applied once, each journalled), then the Z heights read back from the ST count (after the DONE sweep,
+    # so a move that has just reached DONE is read back at once). Both sit behind the backend test in their own functions.
+    if ($null -ne ${function:Apply-HeadPlcRestartLoss}) { Apply-HeadPlcRestartLoss }
+    # Step S9c: the head.plc_ticket rows queued on the link (the DONE rows of the sweep above, and the REFUSED and EXPIRED rows of the
+    # drain and of a failed REQ write), one journal row each, in the order they were queued. Behind the backend test in its own function.
+    # Step S9d adds the LOST rows of the drain, the DONE rows of a RES st=DONE line, and the labelled row of a REFUSED or EXPIRED after a DONE.
+    if ($null -ne ${function:Apply-HeadPlcTicketRows}) { Apply-HeadPlcTicketRows }
+    # Combined review fix (r1 item 23): the old ended tickets are removed (above a size, and never the ones something still names: the newest per axis, the Z tickets that wait_z reads).
+    if (($null -ne $script:headLink) -and ($null -ne ${function:Remove-HeadPlcOldTickets})) {
+        try {
+            $keepZ = @()
+            if ($null -ne $script:headPlcZTicket) { $keepZ = @($script:headPlcZTicket.Values) }
+            [void](Remove-HeadPlcOldTickets $script:headLink ([double](Get-MonoMs)) $keepZ)
+        } catch { }
+    }
+    # Step S11e (section 4.5): the head.z_suspect rows queued by the suspect state and the E-stop proxy. Behind the backend test in its own function.
+    if ($null -ne ${function:Apply-HeadPlcSuspectRows}) { Apply-HeadPlcSuspectRows }
+    # Step S10b (section 5.1): the token's answers are read and a held G is released once the gantry is attested idle and settled. A lost link clears
+    # the token state, since the sidecar that held G is gone or is being restarted. Both functions test the backend.
+    if (($null -ne $script:headLink) -and (([bool]$script:headLink.lost) -or (-not [bool]$script:headLink.linkUp))) {
+        if ($null -ne ${function:Reset-GantryTokenState}) { try { Reset-GantryTokenState } catch { } }
+    }
+    if ($null -ne ${function:Update-GantryTokenRelease}) { try { [void](Update-GantryTokenRelease) } catch { } }
+    if ($null -ne ${function:Sync-HeadPlcZHeights}) { Sync-HeadPlcZHeights }
+    # Step S12b (section 4.1): head_needs_reset, derived from the newest ST and the link state. It sits behind the backend test in its own function.
+    if ($null -ne ${function:Update-HeadPlcNeedsReset}) { Update-HeadPlcNeedsReset }
+}
+
+# One pass of the head PLC link on the main thread (section 7.1, step S7b). It runs once per pass of the main loop, after the tick, and never
+# inside a request's wait, so a request that waits sends no lease, as section 7.3 requires. It checks that the sidecar is running and that no
+# HL1 send was lost, sends the lease when one is due, and runs the supervisor, which starts the sidecar again when its backoff has run out. A
+# sidecar that is lost is stopped with BYE, and then killed. Under plc-sim and plc-bench only. Not a safety function: the lease is a host-side
+# rule the PLC does not see, and its absence is a watchdog trip only once G6 is passed (residual 11 of docs/HEAD-BACKEND.md).
+function Invoke-HeadLinkPass {
+    if (($script:headBackend -ceq 'plc-sim') -or ($script:headBackend -ceq 'plc-bench')) {
+        try {
+            $hl = $script:headLink
+            $now = Get-MonoMs
+            if ($hl.sup.status -ceq 'up') {
+                $why = ''
+                if (-not (Test-HeadLinkProcessAlive $hl.proc)) { $why = 'the head PLC sidecar exited' }
+                elseif ($hl.lost) { $why = 'an HL1 send to the head PLC sidecar was lost' }
+                elseif (-not (Test-HeadLinkMainThread ([int]$hl.mainTid) ([int][Threading.Thread]::CurrentThread.ManagedThreadId))) {
+                    $why = 'the lease would leave a thread that is not the main thread'
+                }
+                # The lease is not sent here any more (step S8): Update-HeadPlcLink in the tick and Step-HeadPlcLink in each stop-serving
+                # wait send it, and a lease that cannot be sent sets the lost flag that the check above reads.
+                if ($why -ne '') {
+                    # Combined review fix (r1 item 1): a sidecar that is gone while the machine is armed is a lost link, and the machine stops for it here, before the
+                    # teardown, with the stop leg and the token revoke (HEAD-BACKEND.md section 2.8). The stop leg is connection #3 and does not need the sidecar.
+                    # Without this the teardown cleared the evidence and the machine stayed armed with the heartbeat stopped. Disarmed, nothing is entered.
+                    $linkArmed = $false
+                    try { $linkArmed = [bool]$machineState.armed } catch { $linkArmed = $false }
+                    if ($linkArmed -and ($null -ne ${function:Enter-HeadPlcSafeState})) {
+                        try { Enter-HeadPlcSafeState 'head_plc_link_lost' } catch { Write-TickFault $_ "head_link_safe_state" }
+                    }
+                    [void](Stop-HeadLinkSidecar 0)
+                    [void](Register-HeadLinkLoss $hl.sup $now $why)
+                }
+            }
+            if ((Get-HeadLinkDueAction $hl.sup $now) -ceq 'restart') { Start-HeadLinkSidecar $true }
+        } catch {
+            Write-TickFault $_ "head_link"
+        }
+    }
+}
+
+# The operator's Reconnect (POST /api/head-plc/reconnect, section 2.6, step S7b). The route has already refused a run that is active or paused,
+# and an armed machine. The sidecar that is running, if any, is stopped with BYE and the bounded kill, the supervisor's history is cleared (a new
+# budget: departure 3 of docs/SAFETY-RESIDUALS.md, step S7b), and the sidecar is started at once. Under plc-sim and plc-bench only. Returns the
+# supervisor's status, or 'none' under any other backend.
+function Invoke-HeadLinkReconnect {
+    if (($script:headBackend -ceq 'plc-sim') -or ($script:headBackend -ceq 'plc-bench')) {
+        try {
+            $hl = $script:headLink
+            [void](Stop-HeadLinkSidecar ([int]$script:HeadLinkByeMs))
+            Reset-HeadLinkSupervisor $hl.sup
+            Start-HeadLinkSidecar $false
+            return ([string]$hl.sup.status)
+        } catch {
+            return 'error'
+        }
+    }
+    return 'none'
+}
+
 # The stop core. Returns nothing, whatever happens: a PowerShell function's pipeline output IS
 # its return value, and its callers' returns are read (Test-EncoderLimits, Test-StopRequested).
 function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '') {
@@ -8618,6 +10404,8 @@ function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '
     # Production-cycle plan step 12: a gantry move awaited by the arrival read-back is forgotten first, before any stage
     # that could throw, so that no later tick judges that move once a stop has been taken.
     $script:gantryTarget = $null
+    # Step S10b (section 5.1): a stop revokes the gantry token here, as the sidecar revokes its own. Under plc only, and no frame is sent.
+    if ($null -ne ${function:Revoke-GantryTokenOnStop}) { try { Revoke-GantryTokenOnStop } catch { } }
     # A homing search that failed in this request has already sent stages 0 and 1 and
     # RAPIDSTOP(2) (Stop-HomingSearch): this stop continues its record. Taken once, whatever
     # the request.
@@ -8630,6 +10418,9 @@ function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '
 
     # 0. Memory only.
     Set-StopHalts $cause
+    # The head PLC stop leg (step S6, docs/HEAD-BACKEND.md section 6.2, step 1): fired before RAPIDSTOP and the vendor boards, under plc-sim and
+    # plc-bench only. Pending decision 16: a stop that the homing stop or the second door already fired fires again here.
+    Invoke-StopHeadPlcFire $rec 'main'
 
     $zmcFirst = ([string]$script:stopOrder -eq 'zmc_first')
     if ($zmcFirst) { Send-StopRapid $rec }
@@ -8639,6 +10430,13 @@ function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '
 
     # 2. The ZMC (Disable-Drives sends nothing while it is not connected).
     try { Disable-Drives $rec } catch { }
+    # The stop's legs (step S4, docs/HEAD-BACKEND.md section 6.1): one outcome per controller, read from the record now that the ZMC's
+    # calls have returned. A failure leaves them null, which the status and the journal report as not recorded.
+    $legs = $null
+    try { $legs = New-StopLegs $rec } catch { $legs = $null }
+    # The sequence of the head PLC fire whose verdict the tick still has to read (step S6). -1 when there is none, or when the fire did not leave.
+    $headSeq = -1
+    try { $hp = $rec['head_plc']; if (($null -ne $hp) -and ([string]$hp.outcome -cne 'NOT_SENT')) { $headSeq = [int]$hp.seq } } catch { $headSeq = -1 }
 
     # 3. This server's state, then the record.
     $cancelled = @()
@@ -8660,13 +10458,30 @@ function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '
         try { [Console]::Out.WriteLine("Stop cancelled queued feeder strokes: " + ($cancelled -join ", ")) } catch { }
     }
     try { [Console]::Out.WriteLine("SAFE STATE: $reason") } catch { }
-    try { $script:lastStop = @{ cause = $cause; via = $via; reason = $reason; frames = @($rec.frames); relink_skipped = [bool]$rec.relink_skipped } } catch { }
+    # One line for the stop's legs (step S4): what each controller answered, and how many acknowledged. An ACK is a return code, not a
+    # stopped axis.
+    try { [Console]::Out.WriteLine("STOP legs: " + (Get-StopLegsSummary $legs)) } catch { }
+    try { $script:lastStop = @{ cause = $cause; via = $via; reason = $reason; frames = @($rec.frames); relink_skipped = [bool]$rec.relink_skipped; legs = $legs; head_seq = $headSeq } } catch { }
     # What was ASKED of the drives, after it was asked: nothing confirms they switched off.
     # follows_stop: this request already took a software stop (Invoke-SoftwareStop), so this
     # is the homing route ending on it ("Stopped by the operator ..."), the same press entering
     # the safe state a second time. The store counts it once. cause is the caller's, which the
     # store prefers to its own reading of the reason; frames is the stop's record.
-    Write-Journal "safe_state" $reason @{ feeders_cancelled = @($cancelled); zmc_connected = [bool]$controllerConnected; follows_stop = ($script:journalStopReq -eq $script:journalReq); cause = $cause; frames = @($rec.frames); relink_skipped = [bool]$rec.relink_skipped } "machine"
+    # Combined review fix (g1 item 34): the head.plc_ticket rows queued before this stop (a DONE seen inside the wait that served it) are written first, so the journal does not show a completion
+    # that happened before the stop after the stop's own row. Behind the function guard and a try, and a no-op under vendor-udp.
+    try { if ($null -ne ${function:Apply-HeadPlcTicketRows}) { Apply-HeadPlcTicketRows } } catch { }
+    # Combined review fixes, group server (docs/SAFETY-RESIDUALS.md, 2026-11-05, "combined review fixes: server"). Item g1-8: follows_stop is true only inside a numbered request (journalReq
+    # above 0) that already took a software stop. The tick, the second door and the other scopes outside a request run with request number 0, and journalStopReq is left at 0 by a stop taken in
+    # one of them, so the old comparison made every later safe state raised from the tick "follow" a stop, graded it a warning and kept it out of the stop counts. Item g1-9: the legs go into the
+    # journal as a deep copy, one for each row: the live table stays in $script:lastStop, and the PLC's verdict, which edits it later, no longer changes a row that is queued but not yet written.
+    Write-Journal "safe_state" $reason @{ feeders_cancelled = @($cancelled); zmc_connected = [bool]$controllerConnected; follows_stop = (([long]$script:journalReq -gt 0) -and ($script:journalStopReq -eq $script:journalReq)); cause = $cause; frames = @($rec.frames); relink_skipped = [bool]$rec.relink_skipped; legs = (Copy-JournalData $legs) } "machine"
+    # The stop's legs as their own row, after its safe_state (step S4). Severity info, not stop: the v_stop view counts every stop-severity
+    # row as a stop, and this row describes the stop that safe_state already records.
+    # The row is a record. Its summary is made under a guard, so a summary that cannot be made cannot escape the stop core (the
+    # frames have gone out already); the row is then written with a note in its place. The record stays the last statement.
+    $legsText = '(summary not made)'
+    try { $legsText = Get-StopLegsSummary $legs } catch { }
+    Write-Journal "stop.legs" ("STOP legs: " + $legsText) @{ cause = $cause; legs = (Copy-JournalData $legs) } "machine"
 }
 
 # Force the machine to a safe state: stop the ZMC axes, remove drive enable, forget the datum.
@@ -8702,6 +10517,27 @@ function Enter-SafeState([string]$reason, [string]$cause = 'other') {
     Invoke-Stop $reason $cause
 }
 
+# The safe state for a head-PLC cause (docs/HEAD-BACKEND.md sections 2.4 and 2.8; step S8b). It records the cause in data.cause and the text
+# Get-HeadPlcSafeStateText gives. The cause names are written out here, each as a quoted constant, so that every Enter-SafeState names its
+# cause as a constant (production-cycle plan step 5). Get-HeadPlcStepCause returns only the three names; a cause it did not name would be
+# recorded as head_plc_fault. Not a safety function: the link is a host-side judgement on the PLC's reports, the PLC does not see the lease,
+# and the standing residuals hold (the E-stop is single-channel and needs a person; there is no external device monitoring and no guard
+# interlock; racking, Y1 against Y2, is undetected).
+function Enter-HeadPlcSafeState([string]$cause) {
+    $script:stopServedCause = $cause
+    $text = ''
+    if ($null -ne ${function:Get-HeadPlcSafeStateText}) {
+        try { $text = [string](Get-HeadPlcSafeStateText $cause) } catch { $text = '' }
+    }
+    # Combined review fix (report item g1-17): the request that served this stop is marked, as Invoke-SoftwareStop marks its own, so that a route which goes on to enter the safe state again (the
+    # head reset's "Stopped by the operator ...", the homing route's "homing_failed") is journalled as following a stop and not as a second one attributed to the operator. The second stop is still
+    # FIRED (a stop is never skipped here; pending decision 16 stays open). Outside a request (the tick) the request number is 0 and the mark has no effect (see follows_stop in Invoke-Stop).
+    if ($cause -ceq 'head_plc_link_lost') { Enter-SafeState $text "head_plc_link_lost"; $script:journalStopReq = $script:journalReq; return }
+    if ($cause -ceq 'head_plc_watchdog') { Enter-SafeState $text "head_plc_watchdog"; $script:journalStopReq = $script:journalReq; return }
+    Enter-SafeState $text "head_plc_fault"
+    $script:journalStopReq = $script:journalReq
+}
+
 # ---- The second stop door: the listener's runspace and the main thread's side (production-cycle plan step 10) ----
 # The door's loop, in its own runspace. Started by the top-level statements below the main listener, never by a
 # function. It takes what it needs from its parameter $s (the $stopSync table) and defines its own copies of the two
@@ -8724,6 +10560,8 @@ $stopSentinelWorker = {
     $script:gantryUdp = $null
     $script:headUdpError = ""
     $script:gantryUdpError = ""
+    # The head backend, copied from the stop table (docs/HEAD-BACKEND.md section 3.1). Read by the guard and by Invoke-SentinelDoor.
+    $script:headBackend = $s.headBackend
     # The frames the current request's STOP sent, and how many of them did not leave this PC (Invoke-SentinelRequest's answer).
     $script:doorFrameCount = 0
     $script:doorNotSentCount = 0
@@ -8757,6 +10595,20 @@ $stopSentinelWorker = {
         [void]$rec.frames.Add([ordered]@{ f = $f; ms = $ms; ok = $ok })
         $script:doorFrameCount = [int]$script:doorFrameCount + 1
         if (-not $ok) { $script:doorNotSentCount = [int]$script:doorNotSentCount + 1 }
+        # Per board, for the legs line of the 202 answer (step S4). A head frame is one whose name ends in " head".
+        if ($f.EndsWith(' head', [System.StringComparison]::Ordinal)) {
+            $script:doorHeadCount = [int]$script:doorHeadCount + 1
+            if (-not $ok) { $script:doorHeadNotSent = [int]$script:doorHeadNotSent + 1 }
+        } else {
+            $script:doorGantryCount = [int]$script:doorGantryCount + 1
+            if (-not $ok) { $script:doorGantryNotSent = [int]$script:doorGantryNotSent + 1 }
+        }
+    }
+    # One entry for a head frame that the backend does not send (docs/HEAD-BACKEND.md section 3.1). It is not a frame that left, it is
+    # counted in neither doorFrameCount nor doorNotSentCount, and so the 202 answer counts no head frame.
+    function Add-SentinelNotApplicable($rec, [string]$f) {
+        $ms = [Math]::Round([double]$s.clock.Elapsed.TotalMilliseconds - [double]$rec.t0, 2)
+        [void]$rec.frames.Add([ordered]@{ f = $f; ms = $ms; ok = $null; na = $true })
     }
     function Limit-SentinelText([string]$t) {
         if ($t.Length -gt 200) { return $t.Substring(0, 200) }
@@ -8768,6 +10620,29 @@ $stopSentinelWorker = {
     # 106r to the gantry board). The lock is held while they go, so the main thread never takes the record half written.
     function Invoke-SentinelDoor([string]$source) {
         $t0 = [double]$s.clock.Elapsed.TotalMilliseconds
+        # The head PLC stop leg, fired before $s.lock is taken (step S6, docs/HEAD-BACKEND.md section 6.2), under plc-sim and plc-bench only.
+        # This runspace names no type and compiles nothing: stopSync.headPlcStopType carries the type's name, -as [type] finds the type, which
+        # the main runspace compiled into this process. A failure is NOT_SENT with its reason, and nothing is waited for. Pending decision 16.
+        $headFire = $null
+        if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+            $headFire = @{ outcome = 'NOT_SENT'; seq = -1; why = 'the head PLC stop leg is not loaded in this process' }
+            $legName = [string]$s.headPlcStopType
+            if ($legName -ne '') {
+                try {
+                    $legClass = $legName -as [type]
+                    if ($null -ne $legClass) {
+                        $fireOut = [string]$legClass::Fire('door')
+                        $fireSeq = $legClass::LatestSeq
+                        $fireWhy = ''
+                        if ($fireOut -ceq 'NOT_SENT') { $fireWhy = 'the STOP_REQ write did not leave this PC' }
+                        $headFire = @{ outcome = $fireOut; seq = [int]$fireSeq; why = $fireWhy }
+                    }
+                } catch {
+                    $headFire = @{ outcome = 'NOT_SENT'; seq = -1; why = 'the head PLC stop leg threw: ' + $_.Exception.Message }
+                }
+            }
+        }
+        $script:doorHeadFire = $headFire
         [System.Threading.Monitor]::Enter($s.lock)
         try {
             $s.requested = [long]$s.requested + 1
@@ -8777,6 +10652,7 @@ $stopSentinelWorker = {
                 $s.pending = @{ t0 = $t0; frames = (New-Object System.Collections.ArrayList); cancelled = (New-Object System.Collections.ArrayList); relink_skipped = $false; req = $null }
             }
             $rec = $s.pending
+            if ($null -ne $headFire) { $rec['head_plc'] = $headFire }
             $s.halt = $true
             $queue = $feederSync.queue
             $fds = New-Object System.Collections.ArrayList
@@ -8792,20 +10668,27 @@ $stopSentinelWorker = {
                 $ok = Send-SentinelFrame "gantry" $f
                 Add-SentinelFrame $rec ($f + " gantry") $ok
             }
-            $ok = Send-SentinelFrame "head" "106r"
-            Add-SentinelFrame $rec "106r head" $ok
-            $open = $s.blowOpen
-            $nozzles = @()
-            if ($null -ne $open) {
-                [System.Threading.Monitor]::Enter($open.SyncRoot)
-                try { $nozzles = @($open.Keys) } finally { [System.Threading.Monitor]::Exit($open.SyncRoot) }
-            }
-            foreach ($n in $nozzles) {
-                $k = 0
-                if (-not [int]::TryParse([string]$n, [ref]$k) -or $k -lt 1 -or $k -gt 12) { continue }
-                $f = "00" + ($k + 12) + "q"
-                $ok = Send-SentinelFrame "head" $f
-                Add-SentinelFrame $rec ($f + " head") $ok
+            if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+                # Under a PLC backend this door sends neither the 106r nor the blow-close frames. One not_applicable entry stands for
+                # the head frames (docs/HEAD-BACKEND.md section 3.1; pending decision 16, since the head stop leg is steps S5 and S6).
+                # The entry records that the frame was not applicable. It never records that the frame was sent.
+                Add-SentinelNotApplicable $rec 'head: not_applicable (head PLC)'
+            } else {
+                $ok = Send-SentinelFrame "head" "106r"
+                Add-SentinelFrame $rec "106r head" $ok
+                $open = $s.blowOpen
+                $nozzles = @()
+                if ($null -ne $open) {
+                    [System.Threading.Monitor]::Enter($open.SyncRoot)
+                    try { $nozzles = @($open.Keys) } finally { [System.Threading.Monitor]::Exit($open.SyncRoot) }
+                }
+                foreach ($n in $nozzles) {
+                    $k = 0
+                    if (-not [int]::TryParse([string]$n, [ref]$k) -or $k -lt 1 -or $k -gt 12) { continue }
+                    $f = "00" + ($k + 12) + "q"
+                    $ok = Send-SentinelFrame "head" $f
+                    Add-SentinelFrame $rec ($f + " head") $ok
+                }
             }
             foreach ($f in "101n", "102n", "106r") {
                 $ok = Send-SentinelFrame "gantry" $f
@@ -8836,6 +10719,43 @@ $stopSentinelWorker = {
         } catch { }
         try { $resp.Close() } catch { }
     }
+    # The legs line of the 202 answer (docs/HEAD-BACKEND.md section 6.4, step S4), from the counts of this request's frames. The door sends
+    # no ZMC command, so the ZMC leg reads NOT SENT here: the server carries the stop out and records the ZMC leg itself. Under a PLC
+    # backend the head leg reads NOT SENT, because the head PLC stop leg is not wired yet (steps S5 and S6, pending decision 16) and this
+    # door sends nothing to the PLC.
+    function Get-SentinelLegsText {
+        $head = ''
+        if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+            if ($null -ne $script:doorHeadFire) {
+                $fo = [string]$script:doorHeadFire.outcome
+                if ($fo -ceq 'NOT_SENT') {
+                    $head = 'head PLC NOT SENT (' + [string]$script:doorHeadFire.why + ')'
+                } elseif ($fo -ceq 'COALESCED') {
+                    $head = 'head PLC SENT NOT CONFIRMED (the STOP_REQ write is queued for the link; the verdict is pending)'
+                } else {
+                    $head = 'head PLC SENT NOT CONFIRMED (the STOP_REQ write left this PC; the verdict is pending)'
+                }
+            } else {
+                $head = 'head PLC NOT SENT (the head PLC stop leg is not wired yet, so nothing was sent to it)'
+            }
+        } elseif ([int]$script:doorHeadCount -eq 0) {
+            $head = 'head board NOT SENT (no head frame was sent)'
+        } elseif ([int]$script:doorHeadNotSent -gt 0) {
+            $head = 'head board NOT SENT (' + [string][int]$script:doorHeadNotSent + ' of ' + [string][int]$script:doorHeadCount + ' frames did not leave this PC)'
+        } else {
+            $head = 'head board SENT NOT CONFIRMED'
+        }
+        $gantry = ''
+        if ([int]$script:doorGantryCount -eq 0) {
+            $gantry = 'gantry board NOT SENT (no gantry frame was sent)'
+        } elseif ([int]$script:doorGantryNotSent -gt 0) {
+            $gantry = 'gantry board NOT SENT (' + [string][int]$script:doorGantryNotSent + ' of ' + [string][int]$script:doorGantryCount + ' frames did not leave this PC)'
+        } else {
+            $gantry = 'gantry board SENT NOT CONFIRMED'
+        }
+        return ('legs: ' + $head + '; ' + $gantry + '; ZMC NOT SENT (the door cannot reach the ZMC; the server carries the stop out).')
+    }
+
     # One request. The origin check is the main server's (Test-IsForbiddenRequest): an Origin other than this server's two
     # is refused with 403 and nothing is sent. The site check is that test's too, with one difference: same-site is
     # accepted here, as plan step 10 specifies, where Test-IsForbiddenRequest refuses it. That is harmless because a
@@ -8867,12 +10787,18 @@ $stopSentinelWorker = {
         if ($origin -ne "") { $source = Limit-SentinelText $origin }
         $script:doorFrameCount = 0
         $script:doorNotSentCount = 0
+        $script:doorHeadCount = 0
+        $script:doorHeadNotSent = 0
+        $script:doorGantryCount = 0
+        $script:doorGantryNotSent = 0
         Invoke-SentinelDoor $source
         # The answer says how many of the frames left this PC: a frame whose send failed is not reported as sent.
         $total = [int]$script:doorFrameCount
         $notLeft = [int]$script:doorNotSentCount
         $answer = "STOP accepted by the second stop door: its $total frames left this PC, and the server carries the stop out."
         if ($notLeft -gt 0) { $answer = "STOP accepted by the second stop door: $notLeft of its $total frames did not leave this PC, and the server carries the stop out." }
+        # The legs of this request's frames (step S4): the head and gantry boards as the door sent them, and the ZMC, which the door never reaches.
+        $answer = $answer + "`n" + (Get-SentinelLegsText)
         Send-SentinelAnswer $resp 202 $answer ""
     }
     # What a failed bind says, as the page's code: another program holds the port, Windows refused it, or anything else.
@@ -9219,6 +11145,8 @@ function Test-GantryHealth($link2 = $null) {
     if ($null -eq $link2) { $link2 = Zmc-Exec "?LINK_AXIS(2)" }
     # The Y2 link must still be in place while the gantry is enabled; if it is not, Y1 could move alone.
     if ($link2 -ne "1") {
+        # Step S11e (docs/HEAD-BACKEND.md section 4.5): the E-stop proxy, keyed on this event and before the safe state. No I/O; a guess about an event, not a reading of the E-stop.
+        if (([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') -and ($null -ne ${function:Note-HeadPlcEStopEvent})) { try { [void](Note-HeadPlcEStopEvent 'y2_unlinked') } catch { } }
         Enter-SafeState "Y2 is no longer linked to Y1 (LINK_AXIS(2)=$link2)" "y2_unlinked"
     } elseif (-not (Test-EncoderLimits)) {
         # Test-EncoderLimits has already put the machine in the safe state.
@@ -9227,6 +11155,8 @@ function Test-GantryHealth($link2 = $null) {
             $st = Zmc-Exec "?AXISSTATUS($ax)"
             if ($st -match '^\d+') {
                 if (([int]$st -band $axisAlarmMask) -ne 0) {
+                    # Step S11e: the E-stop proxy, as above.
+                    if (([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') -and ($null -ne ${function:Note-HeadPlcEStopEvent})) { try { [void](Note-HeadPlcEStopEvent 'axis_alarm') } catch { } }
                     Enter-SafeState ("Axis $ax alarm (AXISSTATUS=${st}: " + (Get-AxisStatusText $st) + ")") "axis_alarm"
                     break
                 }
@@ -9273,9 +11203,13 @@ function Sync-Hardware-State {
             # undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no
             # software stop is proven to reach the head board's Z lifts (the effect of 106r is
             # unproven).
+            # Step S11e (docs/HEAD-BACKEND.md section 4.5): the E-stop proxy, keyed on this event and before the safe state. No I/O; a guess about an event, not a reading of the E-stop.
+            if (([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') -and ($null -ne ${function:Note-HeadPlcEStopEvent})) { try { [void](Note-HeadPlcEStopEvent 'zmc_lost') } catch { } }
             Enter-SafeState "ZMC connection lost - machine disarmed, datum cleared. No stop reached the ZMC: use the E-stop if the gantry is still moving." "zmc_lost"
             Write-Journal "zmc.connection_lost" "ZMC connection lost: the server entered the safe state (stop frames to both vendor boards, machine disarmed); nothing reached the ZMC or its drives." @{ armed_left = [bool]$machineState.armed; gantry_was_enabled = $journalWasEnabled; shown = [string]$machineState.last; safe_state = $true } "zmc"
         } elseif ($machineState.gantry_enabled) {
+            # Step S11e: the same event with gantry.zmc_lost_stops false; the proxy fires whatever the flag says. No I/O.
+            if (([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') -and ($null -ne ${function:Note-HeadPlcEStopEvent})) { try { [void](Note-HeadPlcEStopEvent 'zmc_lost') } catch { } }
             $machineState.gantry_enabled = $false
             $machineState.datum_set = $false
             $machineState.last = "SAFE STATE: ZMC connection lost - gantry disabled, datum cleared"
@@ -9307,6 +11241,8 @@ function Sync-Hardware-State {
             # undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no
             # software stop is proven to reach the head board's Z lifts (the effect of 106r is
             # unproven).
+            # Step S11e: the E-stop proxy, keyed on the event (the ZMC stopped answering), whatever the flag says and before the safe state. No I/O.
+            if (([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') -and ($null -ne ${function:Note-HeadPlcEStopEvent})) { try { [void](Note-HeadPlcEStopEvent 'zmc_not_answering') } catch { } }
             $zmcLostStop = ($gantryCfg.zmc_lost_stops -ne $false) -and ($machineState.gantry_enabled -or $machineState.armed)
             if ($zmcLostStop) {
                 Enter-SafeState "ZMC stopped answering - machine disarmed, datum cleared. The stop was sent to the ZMC as well, but it may not have reached it: use the E-stop if the gantry is still moving." "zmc_not_answering"
@@ -9354,6 +11290,8 @@ function Sync-Hardware-State {
             # undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no
             # software stop is proven to reach the head board's Z lifts (the effect of 106r is
             # unproven).
+            # Step S11e: the E-stop proxy, keyed on the event (the ZMC program restarted), whatever the flag says and before the safe state. No I/O.
+            if (([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') -and ($null -ne ${function:Note-HeadPlcEStopEvent})) { try { [void](Note-HeadPlcEStopEvent 'zmc_restarted') } catch { } }
             $zmcLostStop = ($gantryCfg.zmc_lost_stops -ne $false) -and ($machineState.gantry_enabled -or $machineState.armed)
             if ($zmcLostStop) {
                 Enter-SafeState "ZMC program restarted (controller reboot?) - machine disarmed, datum cleared. Arm again." "zmc_restarted"
@@ -9559,6 +11497,15 @@ function Invoke-MachineTick {
         try {
             Update-BoardReports
         } catch { try { Write-JournalException $_ "tick" "" } catch {} }
+        # The head PLC link's step (docs/HEAD-BACKEND.md section 2.1, step S8): under plc-sim and plc-bench, one drain and the lease, and a
+        # head-PLC cause found while armed enters the safe state. Under vendor-udp it does nothing.
+        if ($null -ne ${function:Update-HeadPlcLink}) { try { Update-HeadPlcLink } catch { try { Write-JournalException $_ "tick" "" } catch {} } }
+        # A lease point (server.main_gap, docs/HEAD-BACKEND.md section 7.2, step S1): one call notes the time since the previous lease point
+        # (a stop poll or an earlier tick). A measurement only: it sends nothing, changes no answer, and a failure of it is swallowed here.
+        # ⚠ Not a safety function. The standing residuals: the E-stop is single-channel and needs a person, and it is the only stop known to
+        # reach all three controllers; no EDM; no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is
+        # undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+        if ($null -ne ${function:Note-MainAlive}) { try { Note-MainAlive } catch { } }
         # Plan step 9: each step in its own block, so that one that throws does not stop the others. None of
         # them waits; the ZMC calls inside Invoke-Supervision take milliseconds.
         # Plan step 10: a STOP the second stop door accepted is carried out here if the loop has not yet; the door's
@@ -9566,6 +11513,27 @@ function Invoke-MachineTick {
         try { Invoke-SentinelStopOutside } catch { Write-TickFault $_ "sentinel_stop" }
         try { Write-StopSentinelRefusals } catch { Write-TickFault $_ "sentinel_refusals" }
         try { Set-StopDoorStatus } catch { Write-TickFault $_ "stop_door_status" }
+        # Step S6 (docs/HEAD-BACKEND.md section 6.2): the head PLC's verdict of the latest stop, once it is final, moves that stop's head leg, and
+        # the tick writes one more stop.legs row with the legs as they now stand. Under plc-sim and plc-bench only. It sends nothing and waits for
+        # nothing. Not a safety function: ACKNOWLEDGED shows that the PLC latched the stop, not that an axis stopped. Step S8b: an ACKNOWLEDGED
+        # verdict is answered once with STOPACK (Send-HeadPlcStopAck, in headplc.ps1). The sidecar's parent-death STOP_REQ is pending decision 16,
+        # not decided here, and is not sent from this tick.
+        $hbVerdict = [string]$script:headBackend
+        if ($hbVerdict -ceq 'refused') { $hbVerdict = [string]$script:headBackendPre }
+        if (($null -ne ${function:Update-HeadPlcStopVerdict}) -and (($hbVerdict -ceq 'plc-sim') -or ($hbVerdict -ceq 'plc-bench'))) {
+            try {
+                $changedLegs = Update-HeadPlcStopVerdict
+                if ($null -ne $changedLegs) {
+                    $verdictText = '(summary not made)'
+                    try { $verdictText = Get-StopLegsSummary $changedLegs } catch { }
+                    try { [Console]::Out.WriteLine("STOP legs: " + $verdictText) } catch { }
+                    $legsData = @{ cause = [string]$script:lastStop.cause; legs = (Copy-JournalData $changedLegs); head_verdict = 'final' }
+                    # Combined review fix (r1 item 31): a frame that did not leave this PC is listed in this row too, as the stop's own row lists it.
+                    try { if (@($changedLegs.head.unsent).Count -gt 0) { $legsData.frames_not_sent = @($changedLegs.head.unsent) } } catch { }
+                    Write-Journal "stop.legs" ("STOP legs: " + $verdictText) $legsData "machine"
+                }
+            } catch { Write-TickFault $_ "head_plc_verdict" }
+        }
         try { Update-HeadPing } catch { Write-TickFault $_ "head_ping" }
         try { Update-BoardLiveness } catch { Write-TickFault $_ "board_liveness" }
         # Plan step 12: a gantry move that was sent is read back here, and a move past its deadline is a stop.
@@ -9580,6 +11548,13 @@ function Invoke-MachineTick {
         # function drive, as Step-Run is, and in a block of its own: one that throws does not keep the step back.
         try { if ($null -ne ${function:Update-RunPresence}) { [void](Update-RunPresence) } } catch { Write-TickFault $_ "run_presence" }
         try { if ($null -ne ${function:Step-Run}) { Step-Run } } catch { Write-TickFault $_ "run_step" }
+        # Head-backend step S1: the minute's server.main_gap row, last of all, so that its copy and sort of the buffer are never paid for inside
+        # a stop poll and the step before it is not held back. In a block of its own, in this tick's own style: a broken writer is recorded
+        # here (Write-TickFault, at most once a minute). Looked up on the function drive. A measurement only: it sends nothing to any controller
+        # and stops nothing. ⚠ Not a safety function. The standing residuals: the E-stop is single-channel and needs a person, and it is the only
+        # stop known to reach all three controllers; no EDM; no guard interlock; no controller or drive enforces a travel limit; racking (Y1
+        # against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+        try { if ($null -ne ${function:Write-MainGapRow}) { Write-MainGapRow } } catch { Write-TickFault $_ "main_gap" }
     } catch {
         try { Write-JournalException $_ "tick" "" } catch {}
     } finally {
@@ -9634,6 +11609,12 @@ function Get-RunBusyRefusal([string]$path, [string]$on = "") {
     return @{ text = "Busy: a run is in progress - pause or stop it first"; code = "run_busy" }
 }
 
+# The head PLC sidecar (step S7b, docs/HEAD-BACKEND.md section 2.2): started once, here, before the request loop and after the stop leg, under
+# plc-sim and plc-bench only. A failed start is a loss for the supervisor, which starts it again on its backoff, and the server runs on either
+# way. Not a safety function: the sidecar sends no beat and no write in this step.
+if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+    try { Start-HeadLinkSidecar $false } catch { }
+}
 while ($listener.IsListening) {
     # One pass: wait up to $script:requestWaitMs for a request, then take every request that is
     # waiting and serve them in the order Get-ReadyRequests left them, STOP first. The tick runs
@@ -9852,6 +11833,33 @@ while ($listener.IsListening) {
                 # Plan step 18: the run block (memory only; $null when there has been no run since the server started).
                 $machineState.run = $null
                 if ($null -ne ${function:Get-RunStatus}) { $machineState.run = Get-RunStatus }
+                # The head backend (docs/HEAD-BACKEND.md section 1.6, step S3b): one field, the backend name the resolver gave, which the header
+                # chip shows. A failure reports refused, which fails closed. Not a safety function, and it changes no backend.
+                $machineState.head_backend = @{ backend = [string]$script:headBackend }
+                if ($null -ne ${function:Get-HeadBackendStatus}) {
+                    try { $machineState.head_backend = Get-HeadBackendStatus } catch { $machineState.head_backend = @{ backend = 'refused' } }
+                }
+                # Step S13 (section 8.2, row 8): under a head-PLC backend the link_up head row's status is refreshed from the link the tick keeps. A
+                # failure leaves the row as it was set. Reads memory only and sends nothing; a label, not a safety indication.
+                if ([string]$script:headBackend -and ([string]$script:headBackend -cne 'vendor-udp')) {
+                    if ($null -ne ${function:Get-HeadPlcLinkRow}) {
+                        try { $machineState.link_up[1] = Get-HeadPlcLinkRow $hbFile ([double](Get-MonoMs)) } catch { }
+                    }
+                }
+                # Step S11d (section 4.3, a subset of section 8.1's head_plc block): what the Reset dialog reads under a head-PLC backend: the PLC's state and
+                # BOOT_COUNT, the unconfirmed command, the latched fault, each nozzle's count and what the Reset will do with it, the parked pair, and whether the
+                # assisted raise is offered. Memory only; nothing is sent. A failure leaves it null, which the dialog reads as "the PLC's state cannot be shown".
+                # A report of what the PLC said, not a measurement of any lift, valve or nozzle, and not a safety indication. Absent under vendor-udp.
+                if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+                    $machineState.head_plc = $null
+                    try {
+                        if ($null -ne ${function:Get-HeadPlcStatusBlock}) { $machineState.head_plc = Get-HeadPlcStatusBlock }
+                    } catch { $machineState.head_plc = $null }
+                }
+                # The last stop's legs (docs/HEAD-BACKEND.md section 6.4, step S4): null until a stop has been taken since the server started.
+                # Read from the record of the last stop only; nothing is sent to any controller here.
+                $machineState.stop_legs = $null
+                try { if ($null -ne $script:lastStop) { $machineState.stop_legs = $script:lastStop.legs } } catch { $machineState.stop_legs = $null }
                 Send-Json $machineState
                 continue
             }
@@ -9866,6 +11874,29 @@ while ($listener.IsListening) {
                     limits = $cal
                     nozzles = 12
                     feeders = 80
+                }
+                # Step S13 (docs/HEAD-BACKEND.md section 8.2, row 7; docs/SAFETY-RESIDUALS.md, step S13): head_backend tells the operator console which head
+                # it is talking to. nozzles keeps its vendor value 12. Under vendor-udp the field names the vendor board, no nozzle is parked, and
+                # nozzles_effective is min(nozzle_count, 12). Under any other backend (the house test: refused counts) it is the PLC's, capped at eight, with
+                # nozzles 5 and 7 parked (decision 17, option A), and head_controller names the PLC. If headplc.ps1 is absent or throws, the PLC cap and no
+                # address are given, never the vendor's. A convenience of the page: the server enforces what it enforced before, and a page that is wrong,
+                # stale or bypassed enforces nothing. Reads memory and one file; sends nothing. The standing residuals hold (single-channel E-stop that needs
+                # a person, no EDM, no guard interlock, no controller enforces a limit, racking undetected).
+                $hbKind = [string]$script:headBackend
+                if ($hbKind -eq '') { $hbKind = 'vendor-udp' }
+                $info.head_backend = @{ kind = $hbKind; host = [string]$HeadIp; port = 2000; nozzles_effective = [Math]::Max(0, [Math]::Min(12, [int]$headCfg.nozzle_count)); parked = @() }
+                if ($hbKind -cne 'vendor-udp') {
+                    $info.head_backend = @{ kind = $hbKind; host = ''; port = 0; nozzles_effective = [Math]::Max(0, [Math]::Min(8, [int]$headCfg.nozzle_count)); parked = @(5, 7) }
+                    $info.head_controller = 'head PLC (no address: head backend ' + $hbKind + ')'
+                    if ($null -ne ${function:Get-HeadPlcMachineInfo}) {
+                        try {
+                            $plcInfo = Get-HeadPlcMachineInfo $hbFile ([int]$headCfg.nozzle_count)
+                            $info.head_backend = @{ kind = $hbKind; host = [string]$plcInfo.host; port = [int]$plcInfo.port; nozzles_effective = [int]$plcInfo.nozzles_effective; parked = @($plcInfo.parked) }
+                            $info.head_controller = [string]$plcInfo.controller
+                        } catch { }
+                    }
+                    # Combined review fix (g1 item 27): the recorded reason for a refused backend, so the console can say why. English text from the resolver; empty otherwise.
+                    if (($hbKind -ceq 'refused') -and ($info.head_backend -is [hashtable])) { $info.head_backend.why = [string]$script:headBackendWhy }
                 }
                 Send-Json $info
                 continue
@@ -9905,7 +11936,29 @@ while ($listener.IsListening) {
                 # and disarms the machine, and the arm does not take (the ARM-stop decision, card of
                 # 2026-10-19 13:51, time zone not recorded). With the flag false the machine stays
                 # armed and the reply says the gantry is not live.
+                # Step S11 (docs/HEAD-BACKEND.md section 4.2): the head PLC's refusal, if Invoke-Arm left one, is answered with its check, and
+                # nothing is enabled. It is cleared first, as the Reset route clears it. Under vendor-udp it is never set, and nothing changes.
+                $script:armRefusal = ''
+                $script:armRefusalSent = $false
+                $script:headPlcArmCall = $null
                 Invoke-Arm
+                if ([string]$script:armRefusal -cne '') {
+                    # Step S11c: the refusal's own code (head_plc_unresolved_command, head_plc_restart_unacknowledged, ...), and head_plc_not_armed when it carries none.
+                    $armRefCode = ([string]$script:armRefusal).Split(':')[0]
+                    if (-not [regex]::IsMatch($armRefCode, '^[a-z][a-z0-9_]*$')) { $armRefCode = "head_plc_not_armed" }
+                    # new-gates-02: the sequence failed after ARM was written. The PLC may be ARMED; the answer says so, not that nothing was armed.
+                    if ([bool]$script:armRefusalSent) {
+                        Send-Refusal (Get-HeadArmSentRefusalText ([string]$script:armRefusal) $false) $armRefCode
+                        continue
+                    }
+                    # r1-29: the PLC already reads ARMED (an earlier press armed it and its gantry half failed): the text says that, not that nothing was armed.
+                    if (Test-HeadArmRefusalAlready ([string]$script:armRefusal)) {
+                        Send-Refusal ("Arm did not take. The head PLC already reports ARMED, so this press did not arm it again: " + [string]$script:armRefusal + ". Nothing was enabled.") $armRefCode
+                        continue
+                    }
+                    Send-Refusal ("Nothing was armed. The head PLC was not armed: " + [string]$script:armRefusal + ". Nothing was enabled.") $armRefCode
+                    continue
+                }
                 Sync-Hardware-State
                 # An arm that did not take says why, as a refusal the page shows - until 2026-10-18
                 # the reason went only into a field the page never displayed, and the operator saw
@@ -9982,15 +12035,22 @@ while ($listener.IsListening) {
                 # Execute Real Motion on ZMC
                 # Plan step 13: the jog's length is counted against the travel allowance since a nozzle went below clear (before the MOVE).
                 Add-GantryTravelSinceClear $mm
+                # Step S10b (section 5.1): under plc the jog's MOVE needs the token. A denial is answered before the profile write and the MOVE.
+                if (Test-GantryTokenMode) {
+                    $tkJog = Request-GantryToken
+                    if ($null -ne $tkJog) { Send-Refusal ([string]$tkJog.text) ([string]$tkJog.code); continue }
+                }
                 if ($true) {
                     if ($axis -eq "x") {
                         $pulses = $cal.x_sign * [int][Math]::Round($mm * $cal.pulses_per_mm_x)
                         Set-GantryProfile 0
                         Zmc-Exec "MOVE($pulses)"
+                        if (Test-ZmcRefusedByToken) { $tkJogRef = New-GantryTokenRefusal 'the jog MOVE was refused by the backstop'; Send-Refusal ([string]$tkJogRef.text) ([string]$tkJogRef.code); continue }
                     } elseif ($axis -eq "y") {
                         $pulses = [int][Math]::Round($mm * $cal.pulses_per_mm_y)
                         Set-GantryProfile 1
                         Zmc-Exec "MOVE($pulses)"
+                        if (Test-ZmcRefusedByToken) { $tkJogRef = New-GantryTokenRefusal 'the jog MOVE was refused by the backstop'; Send-Refusal ([string]$tkJogRef.text) ([string]$tkJogRef.code); continue }
                     }
                     $machineState.last = "Moving $axis by $mm mm (target: X=$targetX mm, Y=$targetY mm)"
                 }
@@ -10044,8 +12104,14 @@ while ($listener.IsListening) {
                 # Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief;
                 # and no software stop is proven to reach the head board's Z lifts (106r is unproven).
                 if ([Math]::Abs($dx) -gt 0.01) {
+                    # Step S10b (section 5.1): under plc the X MOVE needs the token. A denial answers before the profile write and the MOVE.
+                    if (Test-GantryTokenMode) {
+                        $tkParkX = Request-GantryToken
+                        if ($null -ne $tkParkX) { Send-Refusal ([string]$tkParkX.text) ([string]$tkParkX.code); continue }
+                    }
                     Set-GantryProfile 0 200
                     Zmc-Exec ("MOVE(" + ($cal.x_sign * [int][Math]::Round($dx * $cal.pulses_per_mm_x)) + ")") | Out-Null
+                    if (Test-ZmcRefusedByToken) { $tkParkXRef = New-GantryTokenRefusal 'the park X MOVE was refused by the backstop'; Send-Refusal ([string]$tkParkXRef.text) ([string]$tkParkXRef.code); continue }
                     # STOP is served during this wait; its answer follows the 300 ms WDOG wait (see above).
                     $parkErr = Wait-GantryServingStop 30000 "parking" "park X"
                     if ($parkErr) {
@@ -10056,8 +12122,14 @@ while ($listener.IsListening) {
                 if ([Math]::Abs($dy) -gt 0.01) {
                     # A STOP that has arrived since the X wait ended is served before Y moves (production-cycle plan step 7).
                     if (Test-StopRequested) { Send-Json $machineState; continue }
+                    # Step S10b (section 5.1): under plc the Y MOVE needs the token, as the X MOVE did (the token is still held unless released).
+                    if (Test-GantryTokenMode) {
+                        $tkParkY = Request-GantryToken
+                        if ($null -ne $tkParkY) { Send-Refusal ([string]$tkParkY.text) ([string]$tkParkY.code); continue }
+                    }
                     Set-GantryProfile 1 120
                     Zmc-Exec ("MOVE(" + [int][Math]::Round($dy * $cal.pulses_per_mm_y) + ")") | Out-Null
+                    if (Test-ZmcRefusedByToken) { $tkParkYRef = New-GantryTokenRefusal 'the park Y MOVE was refused by the backstop'; Send-Refusal ([string]$tkParkYRef.text) ([string]$tkParkYRef.code); continue }
                     # STOP is served during this wait; its answer follows the 300 ms WDOG wait (see above).
                     $parkErr = Wait-GantryServingStop 30000 "parking" "park Y"
                     if ($parkErr) {
@@ -10065,6 +12137,8 @@ while ($listener.IsListening) {
                         Enter-SafeState "Park: Y did not arrive within 30 s" "move_timeout"; Send-Json $machineState; continue
                     }
                 }
+                # Step S10b (section 5.1): the park waited for its arrival, so the token is released once the gantry has settled (under plc only).
+                if (Test-GantryTokenMode) { [void](Release-GantryTokenIfSettled) }
                 Sync-Hardware-State
                 $machineState.last = "Parked at X=" + $gantryCfg.park_x_mm + " Y=" + $gantryCfg.park_y_mm + " mm"
                 Send-Json $machineState
@@ -10395,7 +12469,33 @@ while ($listener.IsListening) {
                 # not live, exactly as the ARM button would. The page asks once before it does.
                 if (-not $machineState.armed -or -not $machineState.gantry_enabled) {
                     $resetArmedHere = $true
+                    # Step S11 (docs/HEAD-BACKEND.md section 4.2): under the head PLC the arm can be refused, and then nothing was armed or
+                    # enabled. The refusal is cleared first, so an earlier press's refusal is not reported again. The check comes before the
+                    # drive-state sync, so a refused arm does not reach the ZMC. Under vendor-udp the refusal is never set, and nothing changes.
+                    $script:armRefusal = ''
+                    $script:armRefusalSent = $false
+                    # Step S11c (section 4.3): the dialog's answers travel on this request and are handed to the arm sequence for this one call, which checks each
+                    # against ST at the moment of use. Under vendor-udp they are ignored.
+                    $script:headPlcArmCall = $null
+                    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+                        $script:headPlcArmCall = @{ source = 'reset'; restart_ack = [string]$request.QueryString["restart_ack"]; stale_ack = [string]$request.QueryString["stale_ack"]; fault_seen = [string]$request.QueryString["fault_seen"] }
+                    }
                     Invoke-Arm
+                    if ([string]$script:armRefusal -cne '') {
+                        $armRefCode = ([string]$script:armRefusal).Split(':')[0]
+                        # new-gates-02: the sequence failed after ARM was written. The PLC may be ARMED; the answer says so, not that nothing was armed.
+                        if ([bool]$script:armRefusalSent) {
+                            Send-Refusal (Get-HeadArmSentRefusalText ([string]$script:armRefusal) $true) $armRefCode
+                            continue
+                        }
+                        # r1-29: the PLC already reads ARMED (an earlier press armed it and its gantry half failed): the text says that, not that it was not armed.
+                        if (Test-HeadArmRefusalAlready ([string]$script:armRefusal)) {
+                            Send-Refusal ("Reset stopped before anything moved: the head PLC already reports ARMED, so this press did not arm it again: " + [string]$script:armRefusal + ". Nothing was enabled.") $armRefCode
+                            continue
+                        }
+                        Send-Refusal ("Reset stopped before anything moved: the head PLC was not armed: " + [string]$script:armRefusal + ". Nothing was enabled.") $armRefCode
+                        continue
+                    }
                     Sync-Hardware-State
                     if (-not $machineState.gantry_enabled) {
                         # Either the arm could not enable it, or the first check after it took it down.
@@ -10403,6 +12503,14 @@ while ($listener.IsListening) {
                         Send-Refusal ("Reset armed the machine but the gantry is not live. " + $whyNot)
                         continue
                     }
+                }
+                # Step S11d (section 4.3): the dialog's declarations travel on this request, stamped with its number, and are handed to Invoke-HeadInitPlc for the one
+                # head reset that follows in this request. `declared` is the nozzles the operator looked at and ticked (digits joined by : or ,), r8_look is the
+                # parked nozzles 5 and 7 ticked at their top stop. An answer is used only at the moment of use, and only if the PLC count does not already decide
+                # (a nozzle with a valid count is raised or left by the PLC count, and its tick is ignored). Under vendor-udp they are ignored.
+                $script:headPlcInitCall = $null
+                if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+                    $script:headPlcInitCall = @{ req = $script:journalReq; source = 'reset'; declared = [string]$request.QueryString["declared"]; r8_look = [string]$request.QueryString["r8_look"] }
                 }
                 $urlPath = "/api/datum/home"
             }
@@ -10488,6 +12596,21 @@ while ($listener.IsListening) {
                     }
                     continue
                 }
+                # Step S11d (section 4.2, step 7): under the head PLC the sweep does not begin while the reset failed or a nozzle is still undeclared. A failed head reset
+                # does not stop the sweep under vendor-udp (below), but a PLC reset that was refused raised nothing, and a nozzle nobody has declared at the top could
+                # be anywhere. The answer names each nozzle and what clears it (look, tick, press Reset). Nothing has moved on the gantry. The datum stays cleared.
+                # Not a safety function: a person's tick is the declaration (decision 15, option A), and the standing residuals of docs/SAFETY-RESIDUALS.md hold.
+                if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+                    $hiStop = @{ code = "head_plc_check_failed"; text = "Reset stopped before the gantry moved: the head PLC reset's result could not be read. Nothing moved on the gantry." }
+                    try {
+                        if ($null -ne ${function:Get-HeadPlcInitStop}) { $hiStop = Get-HeadPlcInitStop $hi "Reset stopped before the gantry moved: " }
+                    } catch { }
+                    if ($null -ne $hiStop) {
+                        $machineState.homing_active = $false
+                        Send-Refusal ([string]$hiStop.text) ([string]$hiStop.code)
+                        continue
+                    }
+                }
                 $machineState.home_head_problem = $(if (-not $hi.ok) { $hi.msg + " Check by eye that every nozzle is up." } elseif ($hi.missing.Count) { $hi.msg } else { "" })
                 # ...except a nozzle this server itself sent down and nobody has seen come up: the
                 # sweep would drag it across the work area. Raising it, or 'nozzles are at the top'
@@ -10537,20 +12660,29 @@ while ($listener.IsListening) {
                 # stroke, not a search. Both ends of the line are inside the soft limits (checked
                 # above), so every point between them is too.
                 $machineState.last = "Homing: moving to the stop position..."
+                # Step S10b (section 5.1): under plc the stop-position MOVEs need the token. A denial enters homing_failed with its text, before any wait.
+                if (Test-GantryTokenMode) {
+                    $tkStop = Request-GantryToken
+                    if ($null -ne $tkStop) { $tkErr = [string]$tkStop.text; Enter-SafeState $tkErr "homing_failed"; $machineState.homing_active = $false; Send-Refusal ([string]$tkStop.text) ([string]$tkStop.code); continue }
+                }
                 Set-GantryProfile 0
                 Zmc-Exec ("MOVE(" + ($cal.x_sign * [int][Math]::Round(($stopX - $xNow) * $cal.pulses_per_mm_x)) + ")") | Out-Null
+                if (Test-ZmcRefusedByToken) { $tkStopRef = New-GantryTokenRefusal 'the stop-position MOVE was refused by the backstop'; $tkErr = [string]$tkStopRef.text; Enter-SafeState $tkErr "homing_failed"; $machineState.homing_active = $false; Send-Refusal ([string]$tkStopRef.text) ([string]$tkStopRef.code); continue }
                 Set-GantryProfile 1
                 Zmc-Exec ("MOVE(" + [int][Math]::Round(($stopY - $yNow) * $cal.pulses_per_mm_y) + ")") | Out-Null
+                if (Test-ZmcRefusedByToken) { $tkStopRefY = New-GantryTokenRefusal 'the stop-position MOVE was refused by the backstop'; $tkErr = [string]$tkStopRefY.text; Enter-SafeState $tkErr "homing_failed"; $machineState.homing_active = $false; Send-Refusal ([string]$tkStopRefY.text) ([string]$tkStopRefY.code); continue }
                 $err = Wait-IdleServingStop 30000 "the move to the stop position"
                 if ($err) { Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue }
+                # Step S10b (section 5.1): the stop position waited for its arrival, so the token is released once the gantry has settled (under plc only).
+                if (Test-GantryTokenMode) { [void](Release-GantryTokenIfSettled) }
 
                 $machineState.homing_active = $false
                 Sync-Hardware-State
                 $machineState.home_past_mm = @{ x = $hx.past_mm; y = $hy.past_mm }
                 $machineState.home_seconds = [Math]::Round($resetWatch.ElapsedMilliseconds / 1000.0, 1)
                 $machineState.home_ms_per_read = $hg.ms_per_read
-                $machineState.last = ("Homed on the sensors and stopped at X " + [Math]::Round($stopX, 2) + ", Y " + [Math]::Round($stopY, 2) + " mm (home corner X " + [Math]::Round($homeX, 2) + ", Y " + [Math]::Round($homeY, 2) + ") in " + $machineState.home_seconds + " s. Past the sensor before stopping: X " + $hx.past_mm + " mm, Y " + $hy.past_mm + " mm; " + $hg.ms_per_read + " ms per sensor read during the search. The gantry is homed, NOT squared - Y1 and Y2 moved together and nothing compared them." + $(if ($machineState.home_head_problem) { " ⚠ " + $machineState.home_head_problem } else { " Every nozzle homed on its sensor." }))
-                Write-Journal "homing.done" $machineState.last @{ seconds = $machineState.home_seconds; past_x_mm = $hx.past_mm; past_y_mm = $hy.past_mm; ms_per_read = $hg.ms_per_read; head_problem = [string]$machineState.home_head_problem; stop_x = $stopX; stop_y = $stopY } "gantry"
+                $machineState.last = ("Homed on the sensors and stopped at X " + [Math]::Round($stopX, 2) + ", Y " + [Math]::Round($stopY, 2) + " mm (home corner X " + [Math]::Round($homeX, 2) + ", Y " + [Math]::Round($homeY, 2) + ") in " + $machineState.home_seconds + " s. Past the sensor before stopping: X " + $hx.past_mm + " mm, Y " + $hy.past_mm + " mm; " + $hg.ms_per_read + " ms per sensor read during the search. The gantry is homed, NOT squared - Y1 and Y2 moved together and nothing compared them." + $(if ($machineState.home_head_problem) { " ⚠ " + $machineState.home_head_problem } else { Get-HomingNozzleClause }))
+                Write-Journal "homing.done" $machineState.last @{ seconds = $machineState.home_seconds; past_x_mm = $hx.past_mm; past_y_mm = $hy.past_mm; ms_per_read = $hg.ms_per_read; head_problem = [string]$machineState.home_head_problem; stop_x = $stopX; stop_y = $stopY; nozzle_basis = (Get-HomingNozzleBasis) } "gantry"
                 Send-Json $machineState
                 continue
             }
@@ -10631,7 +12763,7 @@ while ($listener.IsListening) {
                 $zGate = Get-NozzleZMoveRefusal $steps
                 if ($null -ne $zGate) { Send-Refusal $zGate.text $zGate.code; continue }
                 $why = Move-NozzleZ $noz $steps
-                if ($why) { Send-Refusal $why; continue }
+                if ($why) { Send-Refusal $why (Get-NozzleZRefusalCode); continue }
                 $machineState.last = "Head Z: nozzle $noz to " + [Math]::Round($mmTarget, 2) + " mm below home ($steps steps)"
                 Send-Json $machineState
                 continue
@@ -10665,7 +12797,7 @@ while ($listener.IsListening) {
                 $zGate = Get-NozzleZMoveRefusal $steps
                 if ($null -ne $zGate) { Send-Refusal $zGate.text $zGate.code; continue }
                 $why = Move-NozzleZ $noz $steps
-                if ($why) { Send-Refusal $why; continue }
+                if ($why) { Send-Refusal $why (Get-NozzleZRefusalCode); continue }
                 $zmm = [Math]::Round([int]$machineState.z_heights["z_$noz"] / $headCfg.z_pulses_per_mm, 2)
                 $machineState.last = "Head Z: nozzle $noz moved $steps steps -> " + $(if ($machineState.z_homed) { "$zmm mm below home" } else { "position unknown (not homed)" })
                 Send-Json $machineState
@@ -10675,6 +12807,15 @@ while ($listener.IsListening) {
             # The operator has raised every nozzle to its top stop and says so: Z = 0 from here,
             # for every nozzle, including one the last head reset did not see reach its sensor.
             if ($urlPath -eq "/api/head/z-zero-here") {
+                # Step S11 (docs/HEAD-BACKEND.md section 4.7; pending decision 20: the recommended option, not decided): under the head PLC the
+                # route is refused before it sets any belief, because the Reset dialog is the one place that sets the PLC count.
+                # Under vendor-udp the helper is not called at all. Under the head PLC a helper that is missing or throws refuses the route
+                # (head_plc_check_failed), so nothing is set when the check could not run.
+                $dzRefusal = $null
+                if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+                    try { $dzRefusal = Get-HeadPlcDatumRouteRefusal $urlPath } catch { $dzRefusal = @{ code = 'head_plc_check_failed'; why = 'The head PLC check for this route could not run, so nothing was changed.' } }
+                }
+                if ($null -ne $dzRefusal) { Send-Refusal $dzRefusal.why $dzRefusal.code; continue }
                 for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
                     $machineState.z_heights["z_$n"] = 0
                     # Plan step 13: the operator's word supersedes the hold an unsent move put on each nozzle (its busy window is kept).
@@ -10699,6 +12840,13 @@ while ($listener.IsListening) {
             # racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and the
             # effect of 106r on a Z lift is unproven. Z stays open loop: this measures what the head board SAYS, not where the lift is.
             if ($urlPath -eq "/api/head/z-timing") {
+                # Step S11 (docs/HEAD-BACKEND.md section 4.7): under the head PLC the route is refused, because it waits for the vendor head
+                # board's z reports on UDP 6666, which a head PLC does not send. Nothing is moved.
+                $dtRefusal = $null
+                if ([string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+                    try { $dtRefusal = Get-HeadPlcDatumRouteRefusal $urlPath } catch { $dtRefusal = @{ code = 'head_plc_check_failed'; why = 'The head PLC check for this route could not run, so nothing was moved.' } }
+                }
+                if ($null -ne $dtRefusal) { Send-Refusal $dtRefusal.why $dtRefusal.code; continue }
                 if (-not (Test-Armed)) { continue }
                 if (-not (Test-HeadReachable)) { continue }
                 $noz = [int]($request.QueryString["nozzle"])
@@ -10849,12 +12997,24 @@ while ($listener.IsListening) {
             # 102w, the vendor's Z-axis-zero button: it hangs this head board until a power cycle.
             if ($urlPath -eq "/api/head/z-home") {
                 if (-not (Test-Armed)) { continue }
+                # Step S11d (section 4.3): this route carries no tick. Any answers stamped for another request are not used (the stamp is the request number), and
+                # none is stamped here, so under the head PLC this is "nothing ticked, nothing confirmed": the nozzles with a valid count are raised, and the rest are
+                # undeclared. Under vendor-udp the line changes nothing.
+                $script:headPlcInitCall = $null
                 $hi = Invoke-HeadInit 30
                 Write-JournalHeadReset $hi "api/head/z-home"
                 # UDP 6666 not heard: the head reset refused before any frame. The page's code for this button is
                 # head_reset_unbound, whose Persian names the head reset's own button, not Reset's (review of step 8).
                 if ($hi.code -eq "board_reports_unbound") { Send-Refusal ([string]$hi.msg) "head_reset_unbound"; continue }
                 if (-not $hi.ok) { Send-Refusal $hi.msg ([string]$hi.code); continue }
+                # Step S11d: a head PLC reset that left a nozzle undeclared answers with nozzle_not_declared, as the homing route does (the nozzles it did raise stay raised).
+                if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+                    $hiStopZ = @{ code = "head_plc_check_failed"; text = "Head reset stopped: the head PLC reset's result could not be read. Nothing moved on the gantry." }
+                    try {
+                        if ($null -ne ${function:Get-HeadPlcInitStop}) { $hiStopZ = Get-HeadPlcInitStop $hi "Head reset stopped: " }
+                    } catch { }
+                    if ($null -ne $hiStopZ) { Send-Refusal ([string]$hiStopZ.text) ([string]$hiStopZ.code); continue }
+                }
                 $machineState.last = $hi.msg
                 Send-Json $machineState
                 continue
@@ -11078,6 +13238,7 @@ while ($listener.IsListening) {
 
                 # Blow-off polarity is unproven (CLAUDE.md: the vendor pair is k then q), so no on/off is offered for a
                 # blow valve - use the purge pulse, which sends the vendor's pair. Refused before any other check.
+                if ($type -eq "blow" -and [string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { $noBlow = New-HeadPlcBlowRouteRefusal; Send-Refusal $noBlow.text $noBlow.code; continue }
                 if ($type -eq "blow") { Send-Refusal "Blow valve on/off is not offered (polarity unproven) - use Purge"; continue }
                 # Closing a vacuum valve is always allowed. Opening one needs ARM, a head board that answers and no STOP,
                 # and Set-NozzleVacuum makes those checks (Get-HeadOutputGate); the frame's own return is checked too.
@@ -11094,10 +13255,22 @@ while ($listener.IsListening) {
                 $act = "$($request.QueryString["action"])".ToLower()
                 # The blow valves are refused (polarity unproven). The blow_off branch that used to follow this refusal
                 # could never run, and is gone (production-cycle plan step 12).
+                if ($act -eq "blow_off" -and [string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') { $noBlow = New-HeadPlcBlowRouteRefusal; Send-Refusal $noBlow.text $noBlow.code; continue }
                 if ($act -eq "blow_off") { Send-Refusal "Blow valve on/off is not offered (polarity unproven) - use Purge"; continue }
                 if ($act -eq "vacuum_on") {
                     $r = Get-HeadOutputGate
                     if ($null -ne $r) { Send-Refusal $r.text $r.code; continue }
+                }
+                if (($act -eq "vacuum_on" -or $act -eq "vacuum_off") -and [string]$script:headBackend -and [string]$script:headBackend -cne 'vendor-udp') {
+                    # Step S9 (section 3.3, site 5a): under a PLC backend, one VALVE_SET over the effective nozzles (at most eight).
+                    $on = ($act -eq "vacuum_on")
+                    # Report items r1-53 and r1-54: the submit, its refusal's code and the count of the opens are in Set-AllVacuumValvesPlc.
+                    $allRes = Set-AllVacuumValvesPlc $on
+                    if ($null -ne $allRes.refusal) { Send-Refusal $allRes.refusal.text $allRes.refusal.code; continue }
+                    $allNozzles = [int]$allRes.nozzles
+                    $machineState.last = "All " + [string]$allNozzles + " Vacuum Valves " + $(if ($on) { "OPEN" } else { "CLOSED" }) + " (one VALVE_SET)"
+                    Send-Json $machineState
+                    continue
                 }
                 if ($act -eq "vacuum_on" -or $act -eq "vacuum_off") {
                     $on = ($act -eq "vacuum_on")
@@ -11128,6 +13301,29 @@ while ($listener.IsListening) {
             # residuals are the ones stated at /api/park: the E-stop is single-channel and needs a person,
             # no EDM, no guard interlock, no controller-enforced travel limit, racking undetected, a Z
             # height is a belief, and no software stop is proven to reach the head board's Z lifts.
+            # The operator's Reconnect of the head PLC sidecar (step S7b, docs/HEAD-BACKEND.md section 2.6, POST /api/head-plc/reconnect). Refused with
+            # head_plc_reconnect_busy while a run is active or paused, or the machine is armed (Get-HeadPlcReconnectRefusal). A running run is refused
+            # earlier, by the busy allowlist (run_busy), since this route is on no allowlist. Under any other backend it is refused and does nothing.
+            # Otherwise the sidecar is stopped with BYE and the bounded kill, the supervisor's history is cleared, and the sidecar is started again.
+            # Not a safety function: the sidecar sends no beat and no write in this step. Residuals, unchanged: the E-stop is single-channel and
+            # needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking
+            # (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+            if ($urlPath -eq "/api/head-plc/reconnect") {
+                if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+                    try {
+                        $rr = Get-HeadPlcReconnectRefusal ([bool](Test-RunActive)) ([bool]$machineState.armed)
+                        if ($null -ne $rr) { Send-Refusal $rr.text $rr.code; continue }
+                        $hlStatus = [string](Invoke-HeadLinkReconnect)
+                        Send-Json @{ ok = ($hlStatus -ceq 'up'); status = $hlStatus; backend = [string]$script:headBackend }
+                    } catch {
+                        Send-Refusal 'Reconnect failed: the head PLC sidecar could not be started (see the journal).' 'head_plc_reconnect_failed'
+                    }
+                    continue
+                }
+                Send-Refusal 'head_backend_refused: the head PLC is not wired under this backend, so there is no sidecar to reconnect.' 'head_backend_refused'
+                continue
+            }
+
             if ($urlPath -eq "/api/head/purge") {
                 $noz = [int]($request.QueryString["nozzle"])
                 # Production-cycle plan step 12: the gate, the pulse's range (20..300 ms) and the pulse itself are
@@ -11146,6 +13342,12 @@ while ($listener.IsListening) {
             if ($urlPath -eq "/api/gantry-board/init") {
                 if (-not (Test-Armed)) { continue }
                 if (-not (Test-GantryBoardReachable)) { continue }
+                # Step S10b (section 5.1): under plc the vendor's parameter frames need the token, and are refused while the ZMC is connected, because it owns X and Y.
+                if (Test-GantryTokenMode) {
+                    if ([bool]$controllerConnected) { Send-Refusal "Gantry board init refused: the ZMC is connected and owns X and Y, so a parameter frame to the gantry board could command an axis it also commands. Nothing was sent." "gantry_board_zmc_owns_axes"; continue }
+                    $tkInit = Request-GantryToken
+                    if ($null -ne $tkInit) { Send-Refusal ([string]$tkInit.text) ([string]$tkInit.code); continue }
+                }
                 $frames = @("10666r", "5111333S", "5213500S", "6110S", "6210S", "7150S", "7250S", "73400S",
                             "74800S", "815S", "825S", "91900S", "92900S", "10187k")
                 # The first frame that cannot be sent ends the push: the rest, 10187k among them
@@ -11780,15 +13982,22 @@ while ($listener.IsListening) {
                     $deltaX = $safeX - $curX
                     $deltaY = $safeY - $curY
 
+                    # Step S10b (section 5.1): under plc the moves need the token. A denial is answered before the light, the wait and the nozzle.
+                    if ((Test-GantryTokenMode) -and (([Math]::Abs($deltaX) -gt 0.005) -or ([Math]::Abs($deltaY) -gt 0.005))) {
+                        $tkBc = Request-GantryToken
+                        if ($null -ne $tkBc) { Send-Refusal ([string]$tkBc.text) ([string]$tkBc.code); continue }
+                    }
                     if ([Math]::Abs($deltaX) -gt 0.005) {
                         $pulsesX = $cal.x_sign * [int][Math]::Round($deltaX * $cal.pulses_per_mm_x)
                         Set-GantryProfile 0 300
                         Zmc-Exec "MOVE($pulsesX)"
+                        if (Test-ZmcRefusedByToken) { $tkBcRef = New-GantryTokenRefusal 'the bottom-camera MOVE was refused by the backstop'; Send-Refusal ([string]$tkBcRef.text) ([string]$tkBcRef.code); continue }
                     }
                     if ([Math]::Abs($deltaY) -gt 0.005) {
                         $pulsesY = [int][Math]::Round($deltaY * $cal.pulses_per_mm_y)
                         Set-GantryProfile 1 160
                         Zmc-Exec "MOVE($pulsesY)"
+                        if (Test-ZmcRefusedByToken) { $tkBcRefY = New-GantryTokenRefusal 'the bottom-camera MOVE was refused by the backstop'; Send-Refusal ([string]$tkBcRefY.text) ([string]$tkBcRefY.code); continue }
                     }
                     # MOVE does not wait. The nozzle must not come down until the gantry has arrived.
                     # The wait serves STOP (production-cycle plan step 6): a STOP ends this request
@@ -11799,6 +14008,8 @@ while ($listener.IsListening) {
                     $bcErr = Wait-GantryServingStop 20000 "moving to the bottom camera" "the move to the bottom camera"
                     $moved = ($bcErr -eq "")
                     $bcStopped = ($script:idleWaitOutcome -eq "stopped")
+                    # Step S10b (section 5.1): the arrival wait is over, so the token is released once settled, before the Z down (under plc only).
+                    if (Test-GantryTokenMode) { [void](Release-GantryTokenIfSettled) }
                 }
 
                 if (-not $moved -and $bcStopped) { Send-Json $machineState; continue }
@@ -11924,6 +14135,16 @@ while ($listener.IsListening) {
         }
     }
 
+    # Step S11d (docs/HEAD-BACKEND.md section 4.2, step 10): the Reset window that a Reset route's arm leaves open for the init sequence is closed by that
+    # sequence. This is the backstop for a request that left before the sequence ran (a refusal between the arm and the head reset): the window is closed after the
+    # batch if it is still open, and the Reset route's answers are dropped. The sidecar's 60 s cap is behind it. Under plc-sim and plc-bench only; nothing is
+    # sent but the lease line. Not a safety function; the standing residuals of docs/SAFETY-RESIDUALS.md hold.
+    if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+        $script:headPlcInitCall = $null
+        try {
+            if ($null -ne ${function:Close-HeadPlcResetWindowIfOpen}) { [void](Close-HeadPlcResetWindowIfOpen) }
+        } catch { }
+    }
     # The tick: after every request taken in this pass. A failure in it is recorded, and the loop goes on.
     # Its records carry route 'tick' and request number 0 (Invoke-MachineTick sets them).
     try {
@@ -11932,10 +14153,19 @@ while ($listener.IsListening) {
         $tickError = $_
         Write-JournalOutsideRequest "tick" { Write-JournalException $tickError "" "" }
     }
+    # The head PLC link (step S7b, docs/HEAD-BACKEND.md section 7.1): once per pass, after the tick, so a request that waits sends no lease
+    # (section 7.3). It sends the lease when one is due, checks the sidecar, and runs the supervisor. Under plc-sim and plc-bench only, and it
+    # never throws. Not a safety function: the lease is a host-side rule that the PLC does not see (see the section above Connect-HeadLinkSocket).
+    Invoke-HeadLinkPass
 }
 # With what Test-JournalRate still held back, so no ZMC execute error or cross-origin request
 # goes uncounted.
 Write-Journal "server.stop" "The server's request loop ended." @{ suppressed = (Get-JournalSuppressed) }
+# The head PLC sidecar (step S7b, docs/HEAD-BACKEND.md section 7.3): BYE, a wait of at most HeadLinkByeMs for its exit, then the kill. Under
+# plc-sim and plc-bench only. The stop leg's keeper is not disposed here: that is open in step S7b (section 7.3, step 3).
+if (([string]$script:headBackend -ceq 'plc-sim') -or ([string]$script:headBackend -ceq 'plc-bench')) {
+    try { [void](Stop-HeadLinkSidecar ([int]$script:HeadLinkByeMs)) } catch { }
+}
 
 $feederSync.run = $false
 try { $feederShell.Dispose() } catch {}

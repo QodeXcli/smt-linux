@@ -154,7 +154,9 @@ const checksBlock = /^_CHECKS = \{([\s\S]*?)^\}/m.exec(pyText);
 const CHECK_IDS = checksBlock ? [...checksBlock[1].matchAll(/\(\s*"([a-z_]+)",\s*"(?:le|ge)"/g)].map(m => m[1]) : [];
 const verdictLiterals = [...pyText.matchAll(/_check\("([a-z_]+)"/g)].map(m => m[1]);
 report('the verdict checks parsed from vision_session.py', CHECK_IDS.length >= 10 && verdictLiterals.length >= 5, `${CHECK_IDS.length} + ${verdictLiterals.length}`);
-const PS_CODES = [...new Set([...psText.matchAll(/Send-Refusal\s+(?:\([^\n]*?\)|"[^"\n]*")\s+"([a-z_]+)"/g)].map(m => m[1]))];
+// The history routes (/api/history/*, P3) answer their own codes (history_internal_error is the one a handler's catch gives as a literal); the vision card never calls them, and the history
+// card's sentence for each is pinned by scripts/test_history_page.mjs (B14), so they are not required of VCAL_CODE_FA.
+const PS_CODES = [...new Set([...psText.matchAll(/Send-Refusal\s+(?:\([^\n]*?\)|"[^"\n]*")\s+"([a-z_]+)"/g)].map(m => m[1]))].filter(c => !/^history_/.test(c));
 
 // ================================== part 2: the block, on stubs ==================================
 const pick = (re, what) => {

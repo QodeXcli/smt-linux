@@ -573,7 +573,7 @@ operator would believe the new value was in use. `Start-Run` takes the sha256 of
 compares them: a file that differs, or that cannot be read now, refuses the resume and names the file. Nothing is forgiven, as with the limit
 count and the R count; the way on is to put the file back, or to end the run and start another from the new data. It is asked by the resume
 only (it reads three files; the tick's watch does not). A run with no record of its files (none made by this build) is not judged. The
-one write the run itself makes to `cycle.json`, `first_run_done` at the end of a completed run, comes after the last resume.
+one write the run itself makes to `cycle.json`, `first_run_done` at the end of a completed run, comes after the last resume. (P3: that write, like every write of `cycle.json`, `feeders.json`, `nozzle-calibration.json`, `job.json` and a named job, first copies the file it replaces into `data-history/` (reason `run-first-done` for this one); a copy that cannot be made refuses the write: the run completes all the same, `first_run_done` stays false (the page asks again) and `state.write_failed` is recorded, exactly as for any failed write of that file. A history **restore** is refused while a run is running, pausing **or paused** (`history_restore_run_active`) and while an armed motion is in progress, so a file a run started on cannot be put back under it: docs/CYCLE-DATA.md, «The history of the saved files».)
 
 ### The placement ledger and the stop recovery (plan step 21)
 

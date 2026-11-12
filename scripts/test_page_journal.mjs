@@ -552,8 +552,8 @@ function makePage(opts) {
     idInfo.has('jBanners') && idInfo.get('jBanners').hidden && markup.includes('هیچ‌کدام دکمه‌ای را غیرفعال نمی‌کند و هیچ‌کدام دستگاه را متوقف نمی‌کند'));
   report('tab-evidence and the chips carry no motion button (no data-motion), and no button there moves anything',
     !/data-motion/.test(tab) && !/data-motion/.test(badges)
-      && [...tab.matchAll(/onclick="([^"]*)"/g)].every(m => /^(journal\w+|evidence\w+|loadEvidence)\(/.test(m[1]) || /^if \(event\.key/.test(m[1])),
-    [...tab.matchAll(/onclick="([^"]*)"/g)].map(m => m[1]).filter(s => !/^(journal\w+|evidence\w+|loadEvidence)\(/.test(s)).join(' | '));
+      && [...tab.matchAll(/onclick="([^"]*)"/g)].every(m => /^(journal\w+|evidence\w+|loadEvidence|histReload|histExport)\(/.test(m[1]) || /^if \(event\.key/.test(m[1])),
+    [...tab.matchAll(/onclick="([^"]*)"/g)].map(m => m[1]).filter(s => !/^(journal\w+|evidence\w+|loadEvidence|histReload|histExport)\(/.test(s)).join(' | '));
   // The photos view is the old evidence card, plus the calibration kind and outcome.
   const photos = tab.slice(tab.indexOf('id="jView-photos"'), tab.indexOf('id="jView-health"'));
   report('«📸 عکس قطعه‌ها» holds the evidence grid with its controls',

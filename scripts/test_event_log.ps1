@@ -109,6 +109,9 @@ $want = 'Write-Journal', 'Add-JournalCount', 'Get-JournalStatus', 'Write-Journal
     'Get-GantryMoveLengthMm',
     # P2 (2026-11-11): /api/job/save goes through the job store (the request's query, its bounded body, the checked text, the atomic write)
     'Get-JobLimits', 'Test-JobName', 'Get-JobQuery', 'Get-JobBytesSha256', 'Read-JobText', 'Read-JobRequestBody', 'Write-JobBytesAtomic', 'Save-JobWorking'
+# P3 (2026-11-11): Write-CalibFile and Save-JobWorking copy the file they replace into data-history first, so the history functions are loaded too.
+$want += @($top | Where-Object { $_ -is $F -and $_.Name -match '-History' } | ForEach-Object { $_.Name })
+$want += 'Get-JobPath', 'Get-CalibBodyProblem'
 $fnAsts = @($top | Where-Object { $_ -is $F -and $want -contains $_.Name })
 $defs = ($fnAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'axisAlarmMask', 'machineState', 'nozzleLetters'

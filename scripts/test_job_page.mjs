@@ -232,10 +232,18 @@ const topVars = [...code.matchAll(/^(?:const|let|var)\s+([A-Za-z_$][\w$]*)/gm)].
 report('B: no id of the block\'s markup has the name of a global function or variable of the script, and no function of the page is declared twice', ids.every(i => !topNames.includes(i) && !topVars.includes(i)) && uniq(topNames.filter((x, i) => topNames.indexOf(x) !== i)).length === 0, uniq(topNames.filter((x, i) => topNames.indexOf(x) !== i)).join(', '));
 const blockNames = [...jobBlock.matchAll(/^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)|^(?:const|let)\s+([A-Za-z_$][\w$]*)/gm)].map(m => m[1] || m[2]);
 report('B: the block defines its names with the prefix job/JOB and nothing else but the two names the page\'s buttons always called (saveJob, loadJob)', blockNames.length > 40 && blockNames.every(n => /^(job|JOB)/.test(n) || n === 'saveJob' || n === 'loadJob'), blockNames.filter(n => !/^(job|JOB)/.test(n)).join(', '));
-const outsideJob = (code.slice(0, j0) + code.slice(j1)).replace(/\/\/[^\n]*/g, '');
+// The HIST block (P3, 2026-11-11: the history card) is the job block's second consumer and is pinned on its own just below: its names are the ones the card needs to replace the page's job
+// after a restore of job.json, and it is read from the HIST markers, not from here.
+const h0 = code.indexOf('// === HIST BEGIN ===');
+const h1 = code.indexOf('// === HIST END ===');
+const histBlockText = (h0 >= 0 && h1 > h0) ? code.slice(h0, h1) : '';
+const outsideJob = (code.slice(0, j0) + code.slice(j1)).replace(histBlockText, '').replace(/\/\/[^\n]*/g, '');
 const jobCalledOutside = uniq([...outsideJob.matchAll(/\b(job[A-Z][A-Za-z]*|JOB)\b/g)].map(m => m[1]).filter(n => blockNames.includes(n))).sort();
 report('B: the only names of the block that code outside it uses are the eight the hooks need: ' + jobCalledOutside.join(', '),
   JSON.stringify(jobCalledOutside) === JSON.stringify(['JOB', 'jobFrameStateNow', 'jobOnFrameChecks', 'jobOnStatus', 'jobRenderFrame', 'jobStart', 'jobTeachFrame', 'jobUseGate'].sort()));
+const histUses = uniq([...histBlockText.replace(/\/\/[^\n]*/g, '').matchAll(/\b(job[A-Z][A-Za-z]*|JOB)\b/g)].map(m => m[1]).filter(n => blockNames.includes(n))).sort();
+report('B: the HIST block (the history card) uses only these names of the JOB block, all of them the ones that put a saved job on the page the way «بارگذاری کار ذخیره‌شده» does and take the job bar\'s own lock: ' + histUses.join(', '),
+  histBlockText !== '' && JSON.stringify(histUses) === JSON.stringify(['JOB', 'jobApply', 'jobAutosave', 'jobBannerSet', 'jobDirtyNow', 'jobFetchWorking', 'jobIdle', 'jobLabelFa', 'jobListHas', 'jobPageHasWork', 'jobPickerRefresh', 'jobReadList', 'jobRenderState', 'jobRevFromList', 'jobSnapshot', 'jobWhenFa'].sort()));
 const fn = name => (code.match(new RegExp(`(?:async )?function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`)) || [''])[0];
 const teach = fn('teachBoardOrigin');
 report('B: teachBoardOrigin keeps its confirm (before anything is changed) and stores the frame beside the origin', teach.indexOf('confirm(') > 0 && teach.indexOf('confirm(') < teach.indexOf('boardOrigin = {') && /boardOrigin = \{ x: \+machineState\.x, y: \+machineState\.y, frame: jobTeachFrame\(\) \}/.test(teach));

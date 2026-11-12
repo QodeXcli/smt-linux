@@ -3483,6 +3483,43 @@ function Convert-CalibToNozzle1Frame($data) {
     return $true
 }
 
+# Is this parsed calibration one the server accepts as a saved file? "" when it is, else the refusal sentence /api/calibration/save gives (extracted from that
+# route unchanged so that a history restore (P3) is held to the SAME check): it must be JSON with nozzles, in a frame this server knows; and in the nozzle_1 frame
+# nozzle 1's offset must be 0 by definition (the imprint goes to top_link). Pure.
+function Get-CalibBodyProblem($data) {
+    $frame = Get-CalibFrame $data
+    if (-not $data -or -not $data.nozzles -or (@("nozzle_1", "top_camera_legacy") -notcontains $frame)) { return "Calibration not saved: not valid calibration JSON" }
+    if ($frame -eq "nozzle_1" -and $data.nozzles."1") {
+        $n1 = $data.nozzles."1"
+        $bad = $false
+        foreach ($v in @($n1.offset_x_mm, $n1.offset_y_mm)) {
+            if ($null -ne $v -and -not (Test-FiniteNumber $v 0)) { $bad = $true }
+        }
+        if ($bad) { return "Calibration not saved: nozzle 1 offset must be 0 - the imprint goes to top_link" }
+    }
+    return ""
+}
+
+# The first nozzle a calibration would turn from a MEASURED or operator-set offset (Test-NozzleOffsetIsKept: calibrated, or a source that is not the factory file's) back
+# into exactly the FACTORY SEED, or $null when there is none: @{ nozzle; why }, why being what Get-FactorySeedState says the old offset is. P1's refusal
+# (nozzle_measured_to_seed), now one function so that /api/calibration/save (the page's body) and a history restore (P3: the version's bytes) are held to the SAME rule: no
+# route puts the factory figure back over a measurement on purpose (the seed route never touches such a nozzle). $cur is the calibration on disk and $new the one that would
+# replace it, both already in the nozzle_1 frame (Convert-CalibToNozzle1Frame, on objects the caller owns: this function changes neither). A nozzle that is hand-edited
+# (the factory source text, other figures) is NOT in the rule: typing the factory figures back is a legitimate way to restore the seed. Pure.
+function Get-CalibSeedLoss($cur, $new) {
+    if ($null -eq $cur -or $null -eq $new -or -not $cur.nozzles -or -not $new.nozzles) { return $null }
+    foreach ($sp in @($new.nozzles.PSObject.Properties)) {
+        $sk = [string]$sp.Name
+        if ($sk -notmatch '^[0-9]{1,2}$') { continue }
+        $si = [int]$sk
+        $sOld = $cur.nozzles.$sk
+        if ($null -eq $sOld -or -not (Test-NozzleOffsetIsKept $sOld $si)) { continue }
+        $sNew = $sp.Value
+        if ($null -ne $sNew -and (Get-FactorySeedState $sNew $si).seed) { return @{ nozzle = $si; why = [string](Get-FactorySeedState $sOld $si).why } }
+    }
+    return $null
+}
+
 # Writes nozzle-calibration.json so that a failure at any point leaves a whole file behind:
 # the new one is written to .tmp (UTF-8 without BOM, which Python's json reads as it is) and
 # swapped in with File.Replace, which keeps the current file as .bak in the same call - the
@@ -3493,13 +3530,26 @@ function Convert-CalibToNozzle1Frame($data) {
 # replaces the last good .bak. A file still in the top_camera_legacy frame is also copied, once,
 # to nozzle-calibration.top_camera_legacy.json, which nothing rotates.
 # A missing file with a .bak or .tmp beside it is refused (Read-CalibFile), not written.
-function Write-CalibFile($data) {
+# P3 (2026-11-11): the file it replaces is first copied into data-history/nozzle-calibration.json/ (Add-HistoryCopy), BEFORE the swap, and a copy that cannot be made
+# refuses the write ("History copy failed: ..."; nothing written). $reason names what wrote (default: the route being served). A history RESTORE passes the version's
+# exact bytes ($rawBytes, written as they are) and $restore: it may then go over a missing file that has its .bak or .tmp beside it, which is the very case where an operator
+# has to put a saved version back. It writes through its OWN temporary (nozzle-calibration.json.restore.tmp), never the .tmp a cut-off write may have left: that file is a
+# complete copy of a newer calibration the operator was told to copy back by hand, and a restore must not overwrite or consume it. The .bak is left as it is when the file
+# was missing (when the file exists the swap keeps the file it replaces as .bak, as every write does; that file is in the history too).
+function Write-CalibFile($data, [byte[]]$rawBytes = $null, [bool]$restore = $false, [string]$reason = "") {
     $tmp = $calibFile + ".tmp"
+    if ($restore) { $tmp = $calibFile + ".restore.tmp" }
     $cur = Read-CalibFile
-    if (-not $cur.exists -and $cur.problem) { return $cur.problem }
+    if (-not $cur.exists -and $cur.problem -and -not ($restore -and [string]$cur.code -eq "calibration_missing_copy")) { return $cur.problem }
+    $hc = Add-HistoryCopy $calibFile $reason
+    if (-not $hc.ok) { return [string]$hc.why }
     try {
-        $json = $data | ConvertTo-Json -Depth 8
-        [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+        if ($null -ne $rawBytes) {
+            [System.IO.File]::WriteAllBytes($tmp, $rawBytes)
+        } else {
+            $json = $data | ConvertTo-Json -Depth 8
+            [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+        }
         if ($cur.exists) {
             $legacy = Join-Path (Split-Path -Parent $calibFile) "nozzle-calibration.top_camera_legacy.json"
             if ($cur.data -and (Get-CalibFrame $cur.data) -eq "top_camera_legacy" -and -not (Test-Path -LiteralPath $legacy)) {
@@ -3831,6 +3881,25 @@ function Get-ReadBackProblem([string]$leaf, $obj) {
 
 # --- the two files: read, check, complete, write ----------------------------------------------------------------------------
 
+# The text of one of the cycle data files -> @{ data; problem }: data is the parsed object only when it is an object of version 1, else problem is the sentence.
+# The ONE place that decides it: Read-DataFile reads the file with it, and a history restore (Test-HistoryBytes, P3) checks a version with it, so a restored file
+# is judged by exactly what the loader judges.
+function Test-DataFileText($text, [string]$label) {
+    $r = @{ data = $null; problem = "" }
+    $d = $null
+    if ($null -ne $text -and ([string]$text).Trim() -ne "") { try { $d = ([string]$text) | ConvertFrom-Json } catch { $d = $null } }
+    if ($d -is [System.Management.Automation.PSCustomObject] -and (Test-FiniteNumber $d.version 1000) -and [double]$d.version -eq 1) {
+        $r.data = $d
+        return $r
+    }
+    if ($d -is [System.Management.Automation.PSCustomObject]) {
+        $r.problem = ($label + " is a version this server does not read - not replaced")
+    } else {
+        $r.problem = ($label + " is unreadable - not replaced")
+    }
+    return $r
+}
+
 # Reads one of the cycle data files. Returns @{ exists; data; problem }: data is the parsed object only when it is an object of
 # version 1; problem is the sentence to refuse with, when the file is there and cannot be read, or when it is MISSING while a
 # .bak or a leftover temp file of it is beside it. ⚠ A file that is there and cannot be read is REFUSED and never replaced
@@ -3852,17 +3921,9 @@ function Read-DataFile([string]$path, [string]$label) {
     $r.exists = $true
     $text = $null
     try { $text = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8) } catch { $text = $null }
-    $d = $null
-    if ($null -ne $text -and $text.Trim() -ne "") { try { $d = $text | ConvertFrom-Json } catch { $d = $null } }
-    if ($d -is [System.Management.Automation.PSCustomObject] -and (Test-FiniteNumber $d.version 1000) -and [double]$d.version -eq 1) {
-        $r.data = $d
-        return $r
-    }
-    if ($d -is [System.Management.Automation.PSCustomObject]) {
-        $r.problem = ($label + " is a version this server does not read - not replaced")
-    } else {
-        $r.problem = ($label + " is unreadable - not replaced")
-    }
+    $tr = Test-DataFileText $text $label
+    $r.data = $tr.data
+    $r.problem = $tr.problem
     return $r
 }
 
@@ -4159,7 +4220,12 @@ function Get-CycleFileState {
 
 # Writes one of the cycle files atomically, keeping the previous one as .bak (Write-JsonAtomic: an interrupted write leaves the
 # old file). Returns '' when written, otherwise why not, and the file is then as it was.
-function Save-CycleFile([string]$path, $obj) {
+# P3 (2026-11-11): for feeders.json and cycle.json the file it replaces is first copied into data-history/<file>/ (Add-HistoryCopy), BEFORE the swap, and a copy that
+# cannot be made refuses the write ("History copy failed: ..."; nothing written). $reason names what wrote (default: the route being served). Any other file this
+# function is given (frame-checks.json) has no history kept.
+function Save-CycleFile([string]$path, $obj, [string]$reason = "") {
+    $hc = Add-HistoryCopy $path $reason
+    if (-not $hc.ok) { return [string]$hc.why }
     try {
         Write-JsonAtomic $path $obj -Backup
         return ""
@@ -8597,6 +8663,1119 @@ function Save-UnreadableDataCopy([string]$path) {
     }
 }
 
+# ---- History of the saved position files: a copy before every replace, a list, a difference, a restore, an export (P3, 2026-11-11) ------
+# hamed (2026-11-11): a saved position stays until the user changes or recalibrates it. Each writer below used to keep ONE .bak, so the second write after
+# a bad one pushed the good file out. Now every server writer of feeders.json, cycle.json, nozzle-calibration.json, job.json and the named jobs
+# (jobs/<name>.json) first copies the file it is about to replace into
+#     data-history/<file>/<UTC stamp>-<reason>.json          (named jobs: data-history/jobs/<name>.json/...)
+# beside the folder the file lives in (the history of a file is never inside the file's own folder listing: jobs/ stays a list of jobs). The stamp is
+# yyyyMMddTHHmmssfffZ (UTC, strictly increasing within a file); the reason is the route that wrote (or what changed), reduced to [a-z0-9_.-] and 60
+# characters. The bytes copied are the file's own, exactly (a byte-order mark included), so a version can be put back byte for byte.
+#   * THE COPY COMES FIRST. Add-HistoryCopy runs before the replace, inside each writer, and a copy that cannot be made REFUSES the write (code
+#     history_copy_failed, nothing written, the file as it was). The write itself keeps its atomic swap and its own validation, unchanged.
+#   * A copy equal to the newest copy already there is not made again (no information is lost: the bytes are in the history).
+#   * PRUNING keeps the newest 100 copies of a file and, besides them, the newest copy of each of the last 60 UTC days; the only copy is never pruned.
+#     Pruning runs after a successful copy and never refuses a write.
+#   * RESTORE (Invoke-HistoryRestore) puts one version back, byte for byte. It passes the SAME validators as a normal write of that file (the loader's own
+#     checks: Test-DataFileText + Get-ReadBackProblem for feeders.json and cycle.json, Get-CalibBodyProblem for the calibration, Read-JobText for a job),
+#     is refused while a production run holds the machine or an armed motion is in progress, is bound to the revision the operator was shown (expect: the
+#     SHA-256 of the current file, or «none»), snapshots the current file into the history FIRST (reason before-restore-<stamp>), is journalled as
+#     config.changed (what = history_restore) and is verified after the swap: if the file does not read back as the version, it is put back as it was.
+#   * EXPORT (Get-HistoryExportView) is the four files and what the server knows about the frame in force, with the SHA-256 of each part. Import is not built.
+# ⚠ WHAT HISTORY CANNOT DO. It keeps what was written; it cannot say that a number was RIGHT. A position TAUGHT by eye with the top camera, a MEASURED offset
+# and a FACTORY figure are kept with the same care and are not told apart by being kept, and a restored version is only as good as it was: nothing here
+# re-measures anything, moves the gantry, or sends a datagram. A restore of a cycle.json also refreshes the Z timing model this server holds in memory
+# from the restored file (the one number read at start-up); nothing else is read at start-up. Not a safety function, and it adds none. The standing
+# residuals are unchanged: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; no external device
+# monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in this host); racking (Y1 against Y2)
+# undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+# Test seams (null here): $script:historyBeforeSwap and $script:historyAfterSwap (scriptblocks, run around the swap of a history write / a restore) and
+# $script:historyNowUtc (a clock for the stamps and the pruning).
+$script:historyBeforeSwap = $null
+$script:historyAfterSwap = $null
+$script:historyNowUtc = $null
+
+# The limits of history. keep_newest / keep_days: pruning (the newest 100 copies of a file and the newest of each of the last 60 UTC days). max_listed: versions in one list.
+# The READ routes (files, list, diff) run on the server's one thread, where the tick, STOP and the status wait behind them, so each is bounded by work, not only by size (the
+# figures are measurements under PowerShell 7: ConvertFrom-Json of a 56 KB job 11 ms, flattening its 4500 values 130 ms; Windows PowerShell 5.1 parses JSON several times slower
+# and was NOT available to measure, so these are chosen to leave a wide margin, not proven on the machine PC):
+#   read_max_bytes          a file (a version or the file now) larger than this is never parsed by files / list / diff: it is shown by its size and time only
+#   list_read_budget_bytes  one list call reads and parses at most this many bytes of versions not read before (the newest first; the newest is always read when it is under
+#                           read_max_bytes; a version read once is remembered, so a reload reads the next ones); the rest are listed as «not counted»
+#   max_diff_bytes          two files together larger than this are not compared value by value (too_large)
+#   max_diff_leaves         a file with more values than this is not compared value by value (too_large)
+#   max_changes / max_warnings   what one answer carries
+function Get-HistoryLimits {
+    return @{ keep_newest = 100; keep_days = 60; max_listed = 200; max_changes = 400; max_warnings = 100; max_diff_bytes = 262144; max_diff_leaves = 6000; read_max_bytes = 524288; list_read_budget_bytes = 524288; reason_max = 60 }
+}
+
+# The files whose history is kept, by the name the routes and the page use for them.
+function Get-HistoryFixedKeys { return @('feeders.json', 'cycle.json', 'nozzle-calibration.json', 'job.json') }
+
+# A file's key (feeders.json, cycle.json, nozzle-calibration.json, job.json, or jobs/<name>) -> @{ ok; code; why; key; kind; live; dir; label; name }.
+# live is the file's full path, dir the folder of its history. kind is feeders | cycle | calibration | job | named_job. A name that is not a valid job name (Test-JobName)
+# is no key. Pure: it touches no file.
+function Resolve-HistoryTarget([string]$key) {
+    if ($null -eq $key) { $key = "" }
+    $r = @{ ok = $false; code = "history_file_unknown"; why = ""; key = $key; kind = ""; live = ""; dir = ""; label = ""; name = "" }
+    $live = ""
+    if ($key -ceq "feeders.json") { $r.kind = "feeders"; $live = [string]$feedersFile }
+    elseif ($key -ceq "cycle.json") { $r.kind = "cycle"; $live = [string]$cycleFile }
+    elseif ($key -ceq "nozzle-calibration.json") { $r.kind = "calibration"; $live = [string]$calibFile }
+    elseif ($key -ceq "job.json") { $r.kind = "job"; $live = [string]$jobFile }
+    if ($r.kind -ne "") {
+        if ($live -eq "") { $r.kind = ""; $r.why = "The path of " + $key + " is not known to this server"; return $r }
+        try {
+            $full = [System.IO.Path]::GetFullPath($live)
+            $r.live = $full
+            $r.dir = Join-Path (Join-Path ([System.IO.Path]::GetDirectoryName($full)) "data-history") $key
+        } catch { $r.kind = ""; $r.why = "The path of " + $key + " could not be resolved"; return $r }
+        $r.label = $key; $r.ok = $true; $r.code = ""
+        return $r
+    }
+    if ($key.StartsWith("jobs/", [System.StringComparison]::Ordinal)) {
+        $name = $key.Substring(5)
+        $nm = Test-JobName $name
+        if (-not $nm.ok) { $r.why = "Not a job name: " + $nm.why; return $r }
+        $path = Get-JobPath $name
+        if ($null -eq $path) { $r.why = "The job name does not make a path inside the jobs folder"; return $r }
+        try {
+            $root = [System.IO.Path]::GetFullPath([string]$jobsDir).TrimEnd([char]'\', [char]'/')
+            $r.dir = Join-Path (Join-Path (Join-Path ([System.IO.Path]::GetDirectoryName($root)) "data-history") "jobs") ($name + ".json")
+        } catch { $r.why = "The jobs folder could not be resolved"; return $r }
+        $r.kind = "named_job"; $r.name = $name; $r.live = [string]$path; $r.label = $key; $r.ok = $true; $r.code = ""
+        return $r
+    }
+    $r.why = "History is kept for feeders.json, cycle.json, nozzle-calibration.json, job.json and the named jobs (jobs/<name>) only"
+    return $r
+}
+
+# The key of the file at `path`, or "" when its history is not kept (frame-checks.json, run-state.json, anything else). Paths compare ignoring case, as Windows does.
+function Get-HistoryKeyForPath([string]$path) {
+    if ([string]::IsNullOrEmpty($path)) { return "" }
+    $cmp = [System.StringComparison]::OrdinalIgnoreCase
+    $full = ""
+    try { $full = [System.IO.Path]::GetFullPath($path) } catch { return "" }
+    foreach ($k in @(Get-HistoryFixedKeys)) {
+        $t = Resolve-HistoryTarget $k
+        if ($t.ok -and [string]::Equals([string]$t.live, $full, $cmp)) { return $k }
+    }
+    try {
+        $jroot = [System.IO.Path]::GetFullPath([string]$jobsDir).TrimEnd([char]'\', [char]'/')
+        if ([string]::Equals([System.IO.Path]::GetDirectoryName($full), $jroot, $cmp)) {
+            $leaf = [System.IO.Path]::GetFileName($full)
+            if ($leaf.Length -gt 5 -and $leaf.EndsWith(".json", $cmp)) {
+                $n = $leaf.Substring(0, $leaf.Length - 5)
+                if ((Test-JobName $n).ok) { return ("jobs/" + $n) }
+            }
+        }
+    } catch { }
+    return ""
+}
+
+function Get-HistoryNow {
+    if ($null -ne $script:historyNowUtc) { return ([datetime]$script:historyNowUtc).ToUniversalTime() }
+    return [DateTime]::UtcNow
+}
+function ConvertTo-HistoryStamp([datetime]$utc) {
+    return $utc.ToUniversalTime().ToString("yyyyMMdd'T'HHmmssfff'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
+}
+# The time a stamp names (UTC), or $null when it is not a stamp.
+function ConvertFrom-HistoryStamp([string]$s) {
+    $d = [datetime]::MinValue
+    $styles = ([System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal)
+    if ([datetime]::TryParseExact($s, "yyyyMMdd'T'HHmmssfff'Z'", [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$d)) { return $d }
+    return $null
+}
+
+# A reason as it goes into a file name: the route or the change, lower case, only a-z 0-9 _ . - (anything else becomes -), at most 60 characters, never empty.
+function ConvertTo-HistoryReason([string]$s) {
+    if ($null -eq $s) { $s = "" }
+    $trim = [char[]]@('-', '.')
+    $t = [regex]::Replace($s.Trim().ToLowerInvariant(), '[^a-z0-9_.\-]+', '-')
+    $t = [regex]::Replace($t, '-{2,}', '-').Trim($trim)
+    $max = [int](Get-HistoryLimits).reason_max
+    if ($t.Length -gt $max) { $t = $t.Substring(0, $max).TrimEnd($trim) }
+    if ($t -eq "") { $t = "write" }
+    return $t
+}
+# The reason of a copy: the one the writer gave, else the route being served (the journal's), else «write».
+function Get-HistoryReasonFor([string]$explicit) {
+    $s = $explicit
+    if ($null -eq $s -or $s.Trim() -eq "") { $s = [string]$script:journalRoute }
+    return (ConvertTo-HistoryReason $s)
+}
+
+function Get-HistoryBytesSha256([byte[]]$bytes) {
+    $h = [System.Security.Cryptography.SHA256]::Create()
+    try { return ([System.BitConverter]::ToString($h.ComputeHash($bytes))).Replace("-", "").ToLowerInvariant() } finally { $h.Dispose() }
+}
+
+# The copies in one history folder, NEWEST FIRST: @( [pscustomobject]@{ id; stamp; reason; path; bytes; at; ticks } ) (ticks: the file's last write, which with its path and size identifies it for the list's cache). id is the file name without .json. A file whose name is not
+# <stamp>-<reason>.json (a temporary copy, something somebody dropped in) is not a version and is never listed, never pruned, never restored.
+function Get-HistoryRows([string]$dir) {
+    $out = New-Object System.Collections.ArrayList
+    if ([string]::IsNullOrEmpty($dir) -or -not [System.IO.Directory]::Exists($dir)) { return @() }
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -Force -ErrorAction SilentlyContinue)) {
+        $m = [regex]::Match($f.Name, '^(?<stamp>[0-9]{8}T[0-9]{9}Z)-(?<reason>[A-Za-z0-9_.\-]{1,60})\.json\z')
+        if (-not $m.Success) { continue }
+        $at = ConvertFrom-HistoryStamp ([string]$m.Groups['stamp'].Value)
+        if ($null -eq $at) { continue }
+        [void]$out.Add([pscustomobject]@{ id = [string]$f.Name.Substring(0, $f.Name.Length - 5); stamp = [string]$m.Groups['stamp'].Value; reason = [string]$m.Groups['reason'].Value; path = [string]$f.FullName; bytes = [long]$f.Length; at = $at; ticks = [long]$f.LastWriteTimeUtc.Ticks })
+    }
+    if ($out.Count -eq 0) { return @() }
+    # NEWEST FIRST. Sort-Object on the stamp and then the id, descending: the stamp is 19 characters of digits with a fixed T and Z, which every culture orders the same way, and the id
+    # (the stamp and the reason) settles a tie. It is not [Array]::Sort with a comparer: that overload had never been used by this server and Windows PowerShell 5.1, which runs it, was
+    # not available to try it (an ambiguous overload there would have made every write fail with «History copy failed»).
+    return @($out.ToArray() | Sort-Object -Property stamp, id -Descending)
+}
+
+# The version of `target` called `id`, found by listing the folder (never by building a path from the id), or $null.
+function Find-HistoryRow($target, [string]$id) {
+    if ([string]::IsNullOrEmpty($id)) { return $null }
+    foreach ($row in @(Get-HistoryRows ([string]$target.dir))) {
+        if ([string]::Equals([string]$row.id, $id, [System.StringComparison]::Ordinal)) { return $row }
+    }
+    return $null
+}
+
+# What pruning keeps and drops. $rows is newest first (Get-HistoryRows). Kept: the first $keepNewest, and the newest copy of each UTC day of the last $keepDays
+# days (today counts as one). When that keeps nothing and there are copies, the newest is kept: the only copy is never pruned. Pure.
+# Returns @{ keep = @(rows); drop = @(rows) }.
+function Get-HistoryPrunePlan($rows, [datetime]$nowUtc, [int]$keepNewest, [int]$keepDays) {
+    $all = @($rows)
+    $keepIdx = New-Object 'System.Collections.Generic.HashSet[int]'
+    for ($i = 0; $i -lt $all.Count -and $i -lt $keepNewest; $i++) { [void]$keepIdx.Add($i) }
+    $cut = $nowUtc.ToUniversalTime().Date.AddDays(-([Math]::Max(1, $keepDays) - 1))
+    $seen = @{}
+    for ($i = 0; $i -lt $all.Count; $i++) {
+        $day = ([datetime]$all[$i].at).ToUniversalTime().Date
+        if ($day -lt $cut) { continue }
+        $dk = $day.ToString("yyyyMMdd", [System.Globalization.CultureInfo]::InvariantCulture)
+        if (-not $seen.ContainsKey($dk)) { $seen[$dk] = $true; [void]$keepIdx.Add($i) }
+    }
+    if ($keepIdx.Count -eq 0 -and $all.Count -gt 0) { [void]$keepIdx.Add(0) }
+    $keep = New-Object System.Collections.ArrayList
+    $drop = New-Object System.Collections.ArrayList
+    for ($i = 0; $i -lt $all.Count; $i++) { if ($keepIdx.Contains($i)) { [void]$keep.Add($all[$i]) } else { [void]$drop.Add($all[$i]) } }
+    return @{ keep = @($keep.ToArray()); drop = @($drop.ToArray()) }
+}
+
+# Prunes one history folder by the plan above. Returns how many copies it deleted. Never throws; a copy that cannot be deleted stays.
+function Invoke-HistoryPrune([string]$dir) {
+    $n = 0
+    try {
+        $lim = Get-HistoryLimits
+        $rows = @(Get-HistoryRows $dir)
+        if ($rows.Count -le 1) { return 0 }
+        $plan = Get-HistoryPrunePlan $rows (Get-HistoryNow) ([int]$lim.keep_newest) ([int]$lim.keep_days)
+        if (@($plan.keep).Count -eq 0) { return 0 }
+        foreach ($row in @($plan.drop)) {
+            try { [System.IO.File]::Delete([string]$row.path); $n++ } catch { }
+        }
+    } catch { }
+    return $n
+}
+
+# Writes bytes as a file, atomically (the pattern of Write-JobBytesAtomic: a dotted temporary beside it, flushed to the disk, then the file is replaced - the previous
+# content kept as <file>.bak when $backup - or, when there is none yet, moved into place). Throws on failure, the temporary removed. $script:historyBeforeSwap is
+# the test seam, called with the temporary and the final path before each swap attempt. With $create the file is NEW and is never put over an existing one: the
+# swap is a move that refuses a taken name, and the function answers $true (made) or $false (the name was taken meanwhile, nothing written).
+function Write-HistoryBytes([string]$path, [byte[]]$bytes, [bool]$backup, [bool]$create = $false) {
+    $full = [System.IO.Path]::GetFullPath($path)
+    $dir = [System.IO.Path]::GetDirectoryName($full)
+    $tmp = Join-Path $dir ("." + [System.IO.Path]::GetFileName($full) + "." + [guid]::NewGuid().ToString("N") + ".tmp")
+    if ($null -eq $script:fsFlushToDisk) { $script:fsFlushToDisk = [bool]([System.IO.FileStream].GetMethod('Flush', [type[]]@([bool]))) }
+    $taken = $false
+    try {
+        $fs = [System.IO.FileStream]::new($tmp, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::WriteThrough)
+        try {
+            $fs.Write($bytes, 0, $bytes.Length)
+            $fs.Flush()
+            if ($script:fsFlushToDisk) { $fs.Flush($true) }
+        } finally { $fs.Dispose() }
+        for ($attempt = 1; $attempt -le 4; $attempt++) {
+            try {
+                if ($null -ne $script:historyBeforeSwap) { & $script:historyBeforeSwap $tmp $full }
+                if ($create) {
+                    # A NEW file, never over one: the move refuses a name that is taken (another writer made it between the check and now), and that is an answer, not an error.
+                    [System.IO.File]::Move($tmp, $full)
+                } elseif ([System.IO.File]::Exists($full)) {
+                    $bak = [System.Management.Automation.Language.NullString]::Value
+                    if ($backup) { $bak = $full + ".bak" }
+                    [System.IO.File]::Replace($tmp, $full, $bak)
+                } else {
+                    [System.IO.File]::Move($tmp, $full)
+                }
+                break
+            } catch [System.IO.IOException] {
+                if ($create -and [System.IO.File]::Exists($full)) { $taken = $true; break }
+                if ($attempt -ge 4) { throw }
+                Start-Sleep -Milliseconds 50
+            }
+        }
+    } finally {
+        if ([System.IO.File]::Exists($tmp)) { try { [System.IO.File]::Delete($tmp) } catch { } }
+    }
+    if ($create) { return (-not $taken) }
+}
+
+# The stamp after `stamp` in a history folder: one millisecond later, and later than the newest copy listed now (a copy another writer made meanwhile).
+function Get-HistoryNextStamp([string]$dir, [string]$stamp) {
+    $next = (ConvertFrom-HistoryStamp $stamp).AddMilliseconds(1)
+    $rows = @(Get-HistoryRows $dir)
+    if ($rows.Count -gt 0) {
+        $n = (ConvertFrom-HistoryStamp ([string]$rows[0].stamp)).AddMilliseconds(1)
+        if ($n -gt $next) { $next = $n }
+    }
+    return (ConvertTo-HistoryStamp $next)
+}
+
+# THE COPY BEFORE THE REPLACE. Every writer of a file whose history is kept calls this with the path it is about to replace (or delete), BEFORE it does.
+# Returns @{ ok; tracked; copied; skipped; id; code; why }:
+#   ok false           the copy could not be made: the writer refuses (code history_copy_failed, `why` is the sentence) and writes nothing
+#   tracked false      the file's history is not kept (any other file): nothing to do, ok
+#   skipped no_file    there is no file to copy (the first write); same_as_newest: the newest copy already holds these bytes
+# The copy is the file's own bytes, written atomically into the history folder under a stamp strictly later than every copy there, and read back for its size.
+# Pruning runs afterwards and cannot make this fail.
+function Add-HistoryCopy([string]$path, [string]$reason = "") {
+    $r = @{ ok = $true; tracked = $false; copied = $false; skipped = ""; id = ""; code = ""; why = "" }
+    $key = Get-HistoryKeyForPath $path
+    if ($key -eq "") { return $r }
+    $t = Resolve-HistoryTarget $key
+    if (-not $t.ok) { return $r }
+    $r.tracked = $true
+    $leaf = [System.IO.Path]::GetFileName([string]$t.live)
+    if (-not [System.IO.File]::Exists([string]$t.live)) { $r.skipped = "no_file"; return $r }
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes([string]$t.live)
+        [void][System.IO.Directory]::CreateDirectory([string]$t.dir)
+        $rows = @(Get-HistoryRows ([string]$t.dir))
+        $sha = Get-HistoryBytesSha256 $bytes
+        if ($rows.Count -gt 0 -and [long]$rows[0].bytes -eq [long]$bytes.Length) {
+            if ((Get-HistoryBytesSha256 ([System.IO.File]::ReadAllBytes([string]$rows[0].path))) -ceq $sha) { $r.skipped = "same_as_newest"; $r.id = [string]$rows[0].id; return $r }
+        }
+        $stamp = ConvertTo-HistoryStamp (Get-HistoryNow)
+        if ($rows.Count -gt 0 -and [string]::CompareOrdinal($stamp, [string]$rows[0].stamp) -le 0) {
+            $stamp = ConvertTo-HistoryStamp ((ConvertFrom-HistoryStamp ([string]$rows[0].stamp)).AddMilliseconds(1))
+        }
+        $why = Get-HistoryReasonFor $reason
+        # Never over an existing copy, whoever else is writing this folder: the name is claimed by a move that refuses a taken name (Write-HistoryBytes with $create). A name
+        # that is taken (a file that is not listed, a clock that stood still, another writer) moves the stamp past the newest copy listed NOW, and the copy tries again.
+        $made = $false
+        $dest = ""
+        for ($guard = 0; $guard -lt 200; $guard++) {
+            $dest = Join-Path ([string]$t.dir) ($stamp + "-" + $why + ".json")
+            if (-not [System.IO.File]::Exists($dest)) {
+                if (Write-HistoryBytes $dest $bytes $false $true) { $made = $true; break }
+            }
+            $stamp = Get-HistoryNextStamp ([string]$t.dir) $stamp
+        }
+        if (-not $made) { throw "no free name for the copy" }
+        if (([System.IO.FileInfo]$dest).Length -ne [long]$bytes.Length) {
+            try { [System.IO.File]::Delete($dest) } catch { }
+            throw "the copy does not have the size of the file"
+        }
+        $r.copied = $true
+        $r.id = $stamp + "-" + $why
+    } catch {
+        $r.ok = $false; $r.copied = $false; $r.code = "history_copy_failed"
+        $r.why = "History copy failed: the previous " + $leaf + " could not be kept in data-history (" + (($_.Exception.Message -replace '\s+', ' ').Trim()) + ") - nothing was written"
+        return $r
+    }
+    [void](Invoke-HistoryPrune ([string]$t.dir))
+    return $r
+}
+
+# A file's bytes as text and an object: @{ ok; text; obj; bom; why }. The text has no byte-order mark; the bytes must be strict UTF-8; the JSON must be an object.
+function ConvertFrom-HistoryBytes([byte[]]$bytes) {
+    $r = @{ ok = $false; text = ""; obj = $null; bom = $false; why = "" }
+    $start = 0
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $start = 3; $r.bom = $true }
+    $text = ""
+    try { $text = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($bytes, $start, $bytes.Length - $start) }
+    catch { $r.why = "the bytes are not valid UTF-8 text"; return $r }
+    $r.text = $text
+    if ($text.Trim().Length -eq 0) { $r.why = "the file is empty"; return $r }
+    $obj = $null
+    try { $obj = $text | ConvertFrom-Json } catch { $r.why = "the file is not valid JSON"; return $r }
+    if ($null -eq $obj -or -not ($obj -is [System.Management.Automation.PSCustomObject])) { $r.why = "the file is not a JSON object"; return $r }
+    $r.ok = $true; $r.obj = $obj
+    return $r
+}
+
+# Would a normal write of this file have accepted these bytes? @{ ok; why; code; obj }. The SAME checks, not copies of them: feeders.json and cycle.json are read by
+# Test-DataFileText (what Read-DataFile does with the text) and checked by Get-ReadBackProblem (what every route's write is held to); the calibration by
+# Get-CalibBodyProblem (what /api/calibration/save checks); a job by Read-JobText (what /api/job/save checks, the 8 MiB limit included).
+function Test-HistoryBytes([string]$kind, [byte[]]$bytes) {
+    $r = @{ ok = $false; why = ""; code = "history_version_invalid"; obj = $null }
+    if ($kind -eq "job" -or $kind -eq "named_job") {
+        $jt = Read-JobText $bytes
+        if (-not $jt.ok) { $r.why = [string]$jt.why; return $r }
+        $r.obj = $jt.obj; $r.ok = $true
+        return $r
+    }
+    $p = ConvertFrom-HistoryBytes $bytes
+    if (-not $p.ok) { $r.why = [string]$p.why; return $r }
+    $r.obj = $p.obj
+    if ($kind -eq "feeders" -or $kind -eq "cycle") {
+        $leaf = $(if ($kind -eq "feeders") { "feeders.json" } else { "cycle.json" })
+        $dr = Test-DataFileText $p.text $leaf
+        if ($dr.problem) { $r.why = [string]$dr.problem; return $r }
+        $why = Get-ReadBackProblem $leaf $dr.data
+        if ($why) { $r.why = $leaf + " would not read back: " + $why; return $r }
+        $r.ok = $true
+        return $r
+    }
+    if ($kind -eq "calibration") {
+        $cp = Get-CalibBodyProblem $p.obj
+        if ($cp) { $r.why = [string]$cp; return $r }
+        $r.ok = $true
+        return $r
+    }
+    $r.why = "unknown kind of file"
+    return $r
+}
+
+# What the FILE NOW would refuse about a version that the version alone cannot show: the validators of a normal write (Test-HistoryBytes) see the bytes only, but a normal
+# write of a calibration is also held against the file it replaces. @{ code; why } or $null. Today that is one rule, P1's (nozzle_measured_to_seed): a calibration that turns a
+# MEASURED or operator-set nozzle back into exactly the factory seed is refused (Get-CalibSeedLoss, the function /api/calibration/save asks too), because a restore is a second way
+# to put a calibration in the file and must not be the one that undoes what P1 closed. It reads the calibration on disk the way the save route does (Read-CalibFile), and
+# parses the bytes again, so neither parsed object the caller holds is changed by the frame conversion. A file that is not there or does not read has no measurement to lose.
+function Get-HistoryRestoreRefusal($target, [byte[]]$bytes) {
+    if ([string]$target.kind -ne "calibration") { return $null }
+    $c = Read-CalibFile
+    if ($c.problem -or $null -eq $c.data -or -not $c.data.nozzles) { return $null }
+    $vp = ConvertFrom-HistoryBytes $bytes
+    if (-not $vp.ok) { return $null }
+    [void](Convert-CalibToNozzle1Frame $c.data)
+    [void](Convert-CalibToNozzle1Frame $vp.obj)
+    $loss = Get-CalibSeedLoss $c.data $vp.obj
+    if ($null -eq $loss) { return $null }
+    return @{ code = "history_restore_measured_to_seed"; why = ("Restore refused: nozzle " + $loss.nozzle + " holds a measured or operator-set offset (" + $loss.why + ") and this version has the exact factory seed for it. No route puts the factory figure back over a measurement on purpose (saving a calibration is refused the same way, nozzle_measured_to_seed). Pick a version in which that nozzle is not the factory seed, or measure it again. Nothing was written") }
+}
+
+# The counts a version is listed with (the page shows them in Persian). kind as Resolve-HistoryTarget; $obj the parsed file or $null.
+#   feeders      feeders (records), taught (a taught X and Y: nothing here writes a prediction), depth_set
+#   cycle        board_points, tips, reject_taught, z_timing_source
+#   calibration  nozzles, measured (calibrated: the bottom camera and its focus depth; for nozzle 1 it can mean only the focus), reference (nozzle 1 when it is the X/Y REFERENCE:
+#                Test-NozzleXyReference, offset 0, 0 by definition, never «factory» and never an unmeasured offset, and not already counted as measured), factory (exactly the
+#                factory seed: Get-FactorySeedState), other (an offset that is none of these: an imprint, an applied measurement without a focus depth, a hand edit), frame, top_link
+#   job          parts (components), origin (a board origin is taught), fiducials (marks), name
+function Get-HistorySummary([string]$kind, $obj) {
+    $s = [ordered]@{ readable = $false }
+    if ($null -eq $obj) { return $s }
+    $s.readable = $true
+    if ($kind -eq "feeders") {
+        $total = 0; $taught = 0; $depth = 0
+        $f = $obj.feeders
+        if ($f -is [System.Management.Automation.PSCustomObject]) {
+            foreach ($p in $f.PSObject.Properties) {
+                $rec = $p.Value
+                if ($null -eq $rec) { continue }
+                $total++
+                if ((Test-FiniteNumber $rec.x_mm 1e6) -and (Test-FiniteNumber $rec.y_mm 1e6)) { $taught++ }
+                if (Test-FiniteNumber $rec.pick_depth_mm 1e6) { $depth++ }
+            }
+        }
+        $s.feeders = $total; $s.taught = $taught; $s.depth_set = $depth
+    } elseif ($kind -eq "cycle") {
+        $pts = 0
+        if ($obj.board -and $null -ne $obj.board.points) { $pts = @($obj.board.points).Count }
+        $tips = 0
+        if ($obj.tips -is [System.Management.Automation.PSCustomObject]) { $tips = @($obj.tips.PSObject.Properties).Count }
+        $zs = ""
+        if ($obj.z_timing) { $zs = [string]$obj.z_timing.source }
+        $s.board_points = $pts; $s.tips = $tips; $s.reject_taught = [bool]($null -ne $obj.reject); $s.z_timing_source = $zs
+    } elseif ($kind -eq "calibration") {
+        $total = 0; $measured = 0; $factory = 0; $reference = 0
+        if ($obj.nozzles -is [System.Management.Automation.PSCustomObject]) {
+            foreach ($p in $obj.nozzles.PSObject.Properties) {
+                if (-not [regex]::IsMatch([string]$p.Name, '^[0-9]{1,2}$')) { continue }
+                $total++
+                $n = $p.Value
+                if ($null -eq $n) { continue }
+                if ($n.calibrated -eq $true) { $measured++ }
+                elseif ([int]$p.Name -eq 1 -and (Test-NozzleXyReference $obj 1)) { $reference++ }
+                elseif ((Get-FactorySeedState $n ([int]$p.Name)).seed) { $factory++ }
+            }
+        }
+        $s.nozzles = $total; $s.measured = $measured; $s.factory = $factory; $s.reference = $reference; $s.other = ($total - $measured - $factory - $reference)
+        $s.frame = (Get-CalibFrame $obj); $s.top_link = [bool]($null -ne $obj.top_link)
+    } else {
+        $parts = 0
+        if ($null -ne $obj.components) { $parts = @($obj.components).Count }
+        $fids = 0
+        if ($obj.fiducials -and $null -ne $obj.fiducials.marks) { $fids = @($obj.fiducials.marks | Where-Object { $null -ne $_ }).Count }
+        $s.parts = $parts; $s.origin = [bool]($null -ne $obj.board_origin); $s.fiducials = $fids; $s.name = [string]$obj.name
+    }
+    return $s
+}
+
+# The file now: @{ exists; bytes; sha256; modified; readable; skipped; why; summary; obj }. Reads it as bytes and writes nothing (Read-JobWorking's unreadable-copy write is NOT used).
+function Get-HistoryLiveInfo($target) {
+    $o = @{ exists = $false; bytes = [long]0; sha256 = ""; modified = ""; readable = $false; skipped = $false; why = ""; summary = $null; obj = $null }
+    try {
+        if (-not [System.IO.File]::Exists([string]$target.live)) { return $o }
+        $o.exists = $true
+        $b = [System.IO.File]::ReadAllBytes([string]$target.live)
+        $o.bytes = [long]$b.Length
+        $o.sha256 = Get-HistoryBytesSha256 $b
+        $o.modified = (Get-Item -LiteralPath ([string]$target.live)).LastWriteTimeUtc.ToString("o", [System.Globalization.CultureInfo]::InvariantCulture)
+        # A file larger than read_max_bytes is not parsed here (its size, time and hash are given): see Get-HistoryLimits. `skipped` says so; `readable` is then false and is not a verdict.
+        if ($o.bytes -gt [long](Get-HistoryLimits).read_max_bytes) {
+            $o.skipped = $true; $o.why = "the file is larger than history reads value by value"
+            $o.summary = [ordered]@{ readable = $false; skipped = $true }
+            return $o
+        }
+        $p = ConvertFrom-HistoryBytes $b
+        if ($p.ok) { $o.readable = $true; $o.obj = $p.obj; $o.summary = Get-HistorySummary ([string]$target.kind) $p.obj }
+        else { $o.why = [string]$p.why; $o.summary = Get-HistorySummary ([string]$target.kind) $null }
+    } catch { $o.why = "the file could not be read: " + (($_.Exception.Message -replace '\s+', ' ').Trim()) }
+    return $o
+}
+function ConvertTo-HistoryLivePublic($live) {
+    return [ordered]@{ exists = [bool]$live.exists; bytes = [long]$live.bytes; sha256 = [string]$live.sha256; modified = [string]$live.modified; readable = [bool]$live.readable; skipped = [bool]$live.skipped; why = [string]$live.why; summary = $live.summary }
+}
+
+# What a list says about a version file that does not need the file now: remembered by the file's path, size and last write (a copy in data-history is never changed once written, so
+# these three name its content), so a version read once is not read again. @{ sha256; readable; summary }. Bounded: it is emptied when it holds 4000.
+$script:historyFactsCache = @{}
+function Get-HistoryFactsKey($row) { return ([string]$row.path + "|" + [long]$row.bytes + "|" + [long]$row.ticks) }
+function Save-HistoryFacts($row, $facts) {
+    if ($null -eq $script:historyFactsCache -or $script:historyFactsCache.Count -ge 4000) { $script:historyFactsCache = @{} }
+    $script:historyFactsCache[(Get-HistoryFactsKey $row)] = $facts
+}
+# The facts of a version from its bytes. $parsed is the parse the caller already has (@{ ok; obj }, as ConvertFrom-HistoryBytes answers) or $null.
+function New-HistoryFacts([string]$kind, [byte[]]$bytes, $parsed) {
+    $f = @{ sha256 = (Get-HistoryBytesSha256 $bytes); readable = $false; summary = $null }
+    if ($null -eq $parsed) { $parsed = ConvertFrom-HistoryBytes $bytes }
+    $f.readable = [bool]$parsed.ok
+    $f.summary = Get-HistorySummary $kind $(if ($parsed.ok) { $parsed.obj } else { $null })
+    return $f
+}
+# The facts of a row of a list: from the memory, else read now when the budget allows, else $null (not read: the list says «not counted»). $budget is @{ limit; spent } (bytes of
+# versions read by this call; the first one read is always allowed). A version larger than read_max_bytes is never read here.
+function Get-HistoryRowFacts($target, $row, $budget) {
+    $key = Get-HistoryFactsKey $row
+    if ($null -ne $script:historyFactsCache -and $script:historyFactsCache.ContainsKey($key)) { return $script:historyFactsCache[$key] }
+    if ([long]$row.bytes -gt [long](Get-HistoryLimits).read_max_bytes) { return $null }
+    if ($null -ne $budget) {
+        if ([long]$budget.spent -gt 0 -and ([long]$budget.spent + [long]$row.bytes) -gt [long]$budget.limit) { return $null }
+        $budget.spent = [long]$budget.spent + [long]$row.bytes
+    }
+    $b = $null
+    try { $b = [System.IO.File]::ReadAllBytes([string]$row.path) } catch { return @{ sha256 = ""; readable = $false; summary = (Get-HistorySummary ([string]$target.kind) $null) } }
+    $f = New-HistoryFacts ([string]$target.kind) $b $null
+    Save-HistoryFacts $row $f
+    return $f
+}
+
+# A version as the lists show it: id, stamp, time, reason, size, sha256, read, readable, same_as_current, summary. $facts is Get-HistoryRowFacts' answer; $null means the version
+# was not read (read false, no counts: summary.skipped). Never throws.
+function Get-HistoryRowView($target, $row, $live, $facts) {
+    $v = [ordered]@{ id = [string]$row.id; stamp = [string]$row.stamp; at = ([datetime]$row.at).ToString("o", [System.Globalization.CultureInfo]::InvariantCulture); reason = [string]$row.reason; bytes = [long]$row.bytes; sha256 = ""; read = $false; readable = $false; same_as_current = $false; summary = [ordered]@{ readable = $false; skipped = $true } }
+    if ($null -eq $facts) { return $v }
+    $v.read = $true
+    $v.sha256 = [string]$facts.sha256; $v.readable = [bool]$facts.readable; $v.summary = $facts.summary
+    $v.same_as_current = [bool]($live.exists -and [string]$v.sha256 -ne "" -and ([string]$live.sha256 -ceq [string]$v.sha256))
+    return $v
+}
+# GET /api/history/files: the files whose history is kept, with what each holds now and how many versions it has. The named jobs that have a history are listed after the four.
+function Get-HistoryFilesView {
+    $files = New-Object System.Collections.ArrayList
+    foreach ($k in @(Get-HistoryFixedKeys)) {
+        $t = Resolve-HistoryTarget $k
+        if (-not $t.ok) { continue }
+        $rows = @(Get-HistoryRows ([string]$t.dir))
+        $live = Get-HistoryLiveInfo $t
+        $newest = ""
+        if ($rows.Count -gt 0) { $newest = [string]$rows[0].id }
+        [void]$files.Add([ordered]@{ key = $k; kind = [string]$t.kind; named = $false; versions = $rows.Count; newest = $newest; current = (ConvertTo-HistoryLivePublic $live) })
+    }
+    try {
+        $root = [System.IO.Path]::GetFullPath([string]$jobsDir).TrimEnd([char]'\', [char]'/')
+        $jdir = Join-Path (Join-Path ([System.IO.Path]::GetDirectoryName($root)) "data-history") "jobs"
+        if ([System.IO.Directory]::Exists($jdir)) {
+            foreach ($d in @(Get-ChildItem -LiteralPath $jdir -Directory -Force -ErrorAction SilentlyContinue | Sort-Object -Property Name)) {
+                if ($d.Name.Length -le 5 -or -not $d.Name.EndsWith(".json", [System.StringComparison]::Ordinal)) { continue }
+                $nm = $d.Name.Substring(0, $d.Name.Length - 5)
+                $t = Resolve-HistoryTarget ("jobs/" + $nm)
+                if (-not $t.ok) { continue }
+                $rows = @(Get-HistoryRows ([string]$t.dir))
+                if ($rows.Count -eq 0) { continue }
+                [void]$files.Add([ordered]@{ key = ("jobs/" + $nm); kind = "named_job"; named = $true; versions = $rows.Count; newest = [string]$rows[0].id; current = [ordered]@{ exists = [bool][System.IO.File]::Exists([string]$t.live) } })
+            }
+        }
+    } catch { }
+    return [ordered]@{ ok = $true; kind = "history_files"; files = @($files.ToArray()); limits = (Get-HistoryLimits); dir = "data-history" }
+}
+
+# GET /api/history/list?file=<key>: the versions of one file, newest first, and the file as it is now. At most list_read_budget_bytes of versions not read before are read and
+# parsed per call (see Get-HistoryLimits); the others are listed by size and time with read false, and `unread` counts them.
+function Get-HistoryListView([string]$key) {
+    $t = Resolve-HistoryTarget $key
+    if (-not $t.ok) { return @{ ok = $false; code = [string]$t.code; why = [string]$t.why } }
+    $lim = Get-HistoryLimits
+    $live = Get-HistoryLiveInfo $t
+    $rows = @(Get-HistoryRows ([string]$t.dir))
+    $list = New-Object System.Collections.ArrayList
+    $budget = @{ limit = [long]$lim.list_read_budget_bytes; spent = [long]0 }
+    $unread = 0
+    foreach ($row in @($rows | Select-Object -First ([int]$lim.max_listed))) {
+        $facts = Get-HistoryRowFacts $t $row $budget
+        if ($null -eq $facts) { $unread++ }
+        [void]$list.Add((Get-HistoryRowView $t $row $live $facts))
+    }
+    return [ordered]@{
+        ok = $true; kind = "history_list"; file = [string]$t.key; file_kind = [string]$t.kind; current = (ConvertTo-HistoryLivePublic $live)
+        versions = @($list.ToArray()); count = $rows.Count; truncated = [bool]($rows.Count -gt [int]$lim.max_listed); unread = $unread; limits = $lim
+    }
+}
+
+# Which path of a document an entity is: a feeder, a nozzle, a tip, a package (by number), a component, a fiducial block (by designator or index), or a section.
+# @{ group; id; field }. Pure.
+function Get-HistoryEntity([string]$path) {
+    $m = [regex]::Match($path, '^(feeders|nozzles|tips|packages)\.([^.\[\]]+)(?:\.(.*))?\z')
+    if ($m.Success) { return @{ group = [string]$m.Groups[1].Value; id = [string]$m.Groups[2].Value; field = [string]$m.Groups[3].Value } }
+    $m = [regex]::Match($path, '^(components)\[([^\]]*)\](?:\.(.*))?\z')
+    if ($m.Success) { return @{ group = [string]$m.Groups[1].Value; id = [string]$m.Groups[2].Value; field = [string]$m.Groups[3].Value } }
+    $m = [regex]::Match($path, '^([^.\[]+)(?:\.|(?=\[))?(.*)\z')
+    if ($m.Success) { return @{ group = [string]$m.Groups[1].Value; id = ""; field = [string]$m.Groups[2].Value } }
+    return @{ group = ""; id = ""; field = $path }
+}
+
+# The name an array of objects is matched by (ref, id or name: every element has it, and no two are equal), or "" (matched by position). Pure.
+function Get-HistoryArrayKeyName($items) {
+    $arr = @($items)
+    if ($arr.Count -eq 0) { return "" }
+    foreach ($cand in @('ref', 'id', 'name')) {
+        $seen = @{}
+        $good = $true
+        foreach ($it in $arr) {
+            if (-not ($it -is [System.Management.Automation.PSCustomObject])) { $good = $false; break }
+            $p = $it.PSObject.Properties[$cand]
+            if ($null -eq $p -or $null -eq $p.Value) { $good = $false; break }
+            if (-not (($p.Value -is [string]) -or ($p.Value -is [ValueType]))) { $good = $false; break }
+            $v = [string]$p.Value
+            if ($v -eq "" -or $seen.ContainsKey($v)) { $good = $false; break }
+            $seen[$v] = $true
+        }
+        if ($good) { return $cand }
+    }
+    return ""
+}
+
+# Flattens a parsed JSON document into path -> leaf in $out (an [ordered] dictionary). A leaf is @{ t; v } with t null | bool | num | str | emptyobj | emptyarr | deep.
+# Objects join their keys with ".", arrays use [key] (Get-HistoryArrayKeyName) or [index]. A time (PowerShell 7 reads an ISO text as a DateTime) is a text in one fixed form.
+function Add-HistoryLeaves($node, [string]$path, $out, [int]$depth, [int]$maxLeaves = 0, $state = $null) {
+    # Iterative: an explicit stack and no function call per node. The recursive form cost about 200 microseconds a leaf in PowerShell 7 (a 56 KB job of 4500 leaves took 0.95 s, twice
+    # for a difference), and a difference is worked out on the server's one thread, where STOP and the status wait behind it. Children are pushed last first, so the leaves are added
+    # in document order, as the recursive form added them.
+    $stack = New-Object 'System.Collections.Generic.Stack[object]'
+    $stack.Push(@($node, $path, $depth))
+    while ($stack.Count -gt 0) {
+        $fr = $stack.Pop()
+        $nd = $fr[0]; $pth = [string]$fr[1]; $dp = [int]$fr[2]
+        # $maxLeaves (0: no cap) bounds the work: past it the walk stops and $state.capped says so, so a document of many values cannot hold the thread.
+        if ($maxLeaves -gt 0 -and $out.Count -ge $maxLeaves) { if ($null -ne $state) { $state.capped = $true }; return }
+        if ($null -eq $nd) { $out[$pth] = [pscustomobject]@{ t = "null"; v = $null }; continue }
+        if ($dp -gt 24) { $out[$pth] = [pscustomobject]@{ t = "deep"; v = [string](ConvertTo-Json -InputObject $nd -Compress -Depth 4) }; continue }
+        if ($nd -is [string]) { $out[$pth] = [pscustomobject]@{ t = "str"; v = [string]$nd }; continue }
+        if ($nd -is [bool]) { $out[$pth] = [pscustomobject]@{ t = "bool"; v = [bool]$nd }; continue }
+        if ($nd -is [datetime]) { $out[$pth] = [pscustomobject]@{ t = "str"; v = ([datetime]$nd).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", [System.Globalization.CultureInfo]::InvariantCulture) }; continue }
+        if ($nd -is [System.Management.Automation.PSCustomObject]) {
+            $props = @($nd.PSObject.Properties)
+            if ($props.Count -eq 0) { $out[$pth] = [pscustomobject]@{ t = "emptyobj"; v = "{}" }; continue }
+            for ($i = $props.Count - 1; $i -ge 0; $i--) {
+                $nm = [string]$props[$i].Name
+                $stack.Push(@($props[$i].Value, $(if ($pth -eq "") { $nm } else { $pth + "." + $nm }), ($dp + 1)))
+            }
+            continue
+        }
+        if ($nd -is [System.Collections.IList]) {
+            $items = @($nd)
+            if ($items.Count -eq 0) { $out[$pth] = [pscustomobject]@{ t = "emptyarr"; v = "[]" }; continue }
+            $kn = Get-HistoryArrayKeyName $items
+            for ($i = $items.Count - 1; $i -ge 0; $i--) {
+                $seg = $(if ($kn -ne "") { "[" + [string]$items[$i].PSObject.Properties[$kn].Value + "]" } else { "[" + $i + "]" })
+                $stack.Push(@($items[$i], ($pth + $seg), ($dp + 1)))
+            }
+            continue
+        }
+        if ($nd -is [ValueType]) { $out[$pth] = [pscustomobject]@{ t = "num"; v = $nd }; continue }
+        $out[$pth] = [pscustomobject]@{ t = "str"; v = [string]$nd }
+    }
+}
+# Two leaves are equal when they are the same kind and the same value (numbers by value: 1 and 1.0 are one number). Pure.
+function Test-HistoryLeafEqual($a, $b) {
+    if ([string]$a.t -cne [string]$b.t) { return $false }
+    if ([string]$a.t -ceq "null") { return $true }
+    if ([string]$a.t -ceq "bool") { return ([bool]$a.v -eq [bool]$b.v) }
+    if ([string]$a.t -ceq "num") {
+        try { return ([double]$a.v -eq [double]$b.v) } catch { return ([string]$a.v -ceq [string]$b.v) }
+    }
+    return ([string]$a.v -ceq [string]$b.v)
+}
+
+# The paths that have a leaf BELOW them in `dict` (a path -> leaf table of Add-HistoryLeaves): every proper prefix of a leaf's path that ends where the path continues with a dot or
+# a bracket, and the root («») when the document has any leaf of its own below it. Built ONCE per document, on the first empty container that needs it: asking each empty
+# container by scanning every path was quadratic (3000 empty lists against 3000 values took 1.7 s under PowerShell 7, on the thread STOP waits behind). Pure.
+function Get-HistoryLeafPrefixes($dict) {
+    $set = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    $seps = [char[]]@([char]'.', [char]'[')
+    foreach ($k in $dict.Keys) {
+        $ks = [string]$k
+        if ($ks.Length -lt 2) { continue }
+        $i = $ks.IndexOfAny($seps, 1)
+        while ($i -ge 0) {
+            [void]$set.Add($ks.Substring(0, $i))
+            if ($i + 1 -ge $ks.Length) { break }
+            $i = $ks.IndexOfAny($seps, $i + 1)
+        }
+    }
+    if ($dict.Count -gt 0 -and -not $dict.Contains("")) { [void]$set.Add("") }
+    return ,$set
+}
+# Is there a leaf below `path`? $prefixes is Get-HistoryLeafPrefixes of the document. Pure.
+function Test-HistoryHasChildLeaf($prefixes, [string]$path) {
+    return [bool]$prefixes.Contains($path)
+}
+
+# What changes when $verObj replaces $curObj ($curObj $null = no file now): every leaf that differs, as @{ total; changes; truncated }. A change is
+# @{ path; group; id; field; kind; current; version }: kind changed (both have it, the values differ), removed (the file has it now and the version has not) or
+# added (the version has it and the file has not). current / version are the leaf values. At most $max changes are listed; total counts them all. $maxLeaves (0: none) caps the
+# values walked in each document; past it the answer is @{ capped = $true; total = 0 } and nothing is compared.
+function Get-HistoryChanges($curObj, $verObj, [int]$max, [int]$maxLeaves = 0) {
+    $a = [ordered]@{}
+    $b = [ordered]@{}
+    $cap = @{ capped = $false }
+    if ($null -ne $curObj) { Add-HistoryLeaves $curObj "" $a 0 $maxLeaves $cap }
+    Add-HistoryLeaves $verObj "" $b 0 $maxLeaves $cap
+    # A document with more values than $maxLeaves is not compared at all (a half walk would show a difference that is not one): capped, no changes.
+    if ($cap.capped) { return @{ total = 0; changes = @(); truncated = $false; capped = $true } }
+    $paths = New-Object System.Collections.ArrayList
+    foreach ($k in $a.Keys) { [void]$paths.Add([string]$k) }
+    foreach ($k in $b.Keys) { if (-not $a.Contains($k)) { [void]$paths.Add([string]$k) } }
+    $list = New-Object System.Collections.ArrayList
+    $total = 0
+    $prefA = $null; $prefB = $null
+    foreach ($pth in $paths) {
+        $inA = $a.Contains($pth)
+        $inB = $b.Contains($pth)
+        $kind = ""
+        if ($inA -and $inB) {
+            $la = $a[$pth]; $lb = $b[$pth]
+            # Two texts are compared right here (what Test-HistoryLeafEqual does for them, and most leaves are texts: a function call per leaf costs more than the rest of the walk); every other
+            # kind of leaf goes through it.
+            if ([string]$la.t -ceq "str" -and [string]$lb.t -ceq "str") { if ([string]$la.v -ceq [string]$lb.v) { continue } }
+            elseif (Test-HistoryLeafEqual $la $lb) { continue }
+            $kind = "changed"
+        } elseif ($inA) { $kind = "removed" } else { $kind = "added" }
+        # An empty list or object on ONE side only is the other side's container seen from above ({} against {"a":1}): its leaves are listed one by one, so the empty one
+        # is not a change of its own (it would read «points: [] added» beside every point «removed»).
+        if ($kind -ne "changed") {
+            $lf = $(if ($inA) { $a[$pth] } else { $b[$pth] })
+            if ([string]$lf.t -ceq "emptyobj" -or [string]$lf.t -ceq "emptyarr") {
+                $hasKids = $false
+                if ($inA) {
+                    if ($null -eq $prefB) { $prefB = Get-HistoryLeafPrefixes $b }
+                    $hasKids = Test-HistoryHasChildLeaf $prefB $pth
+                } else {
+                    if ($null -eq $prefA) { $prefA = Get-HistoryLeafPrefixes $a }
+                    $hasKids = Test-HistoryHasChildLeaf $prefA $pth
+                }
+                if ($hasKids) { continue }
+            }
+        }
+        $total++
+        if ($list.Count -ge $max) { continue }
+        $e = Get-HistoryEntity $pth
+        $cv = $null; $vv = $null
+        if ($inA) { $cv = $a[$pth].v }
+        if ($inB) { $vv = $b[$pth].v }
+        [void]$list.Add([ordered]@{ path = [string]$pth; group = [string]$e.group; id = [string]$e.id; field = [string]$e.field; kind = $kind; current = $cv; version = $vv })
+    }
+    return @{ total = $total; changes = @($list.ToArray()); truncated = [bool]($total -gt $list.Count); capped = $false }
+}
+
+# A record with a finite X and Y: what these files call TAUGHT (nothing here writes a prediction to them). Pure.
+function Test-HistoryTaughtXy($rec) { return ($null -ne $rec -and (Test-FiniteNumber $rec.x_mm 1e6) -and (Test-FiniteNumber $rec.y_mm 1e6)) }
+
+# Do two records differ in any of these numeric fields? A field that is a finite number on one side and not on the other differs; two finite numbers differ by value. Pure.
+function Test-HistoryFieldsDiffer($a, $b, [string[]]$names) {
+    foreach ($f in $names) {
+        $x = $a.$f; $y = $b.$f
+        $fx = Test-FiniteNumber $x 1e9
+        $fy = Test-FiniteNumber $y 1e9
+        if ($fx -ne $fy) { return $true }
+        if ($fx -and [double]$x -ne [double]$y) { return $true }
+    }
+    return $false
+}
+
+# A cycle.json board point as one text (its X, Y, depth and nozzle, numbers in their round-trip form), to tell whether the version still has the same touch. Pure.
+function Get-HistoryPointKey($pt) {
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $parts = New-Object System.Collections.ArrayList
+    foreach ($f in @('x_mm', 'y_mm', 'depth_mm', 'nozzle')) {
+        $v = $pt.$f
+        if (Test-FiniteNumber $v 1e9) { [void]$parts.Add(([double]$v).ToString("R", $inv)) } else { [void]$parts.Add("?" + [string]$v) }
+    }
+    return ($parts -join "|")
+}
+
+# What a restore would take away that somebody TAUGHT or MEASURED, named so the confirm cannot hide it (the labels are the page's: TAUGHT, MEASURED, FACTORY). Each warning is
+# @{ kind; ... }, and every kind has its Persian sentence on the page (histWarnFa; a test reads the kinds from this text):
+#   feeders      taught_lost       a feeder that is TAUGHT now (an X and a Y) and has none in the version         { feeder }
+#                taught_moved      a feeder taught in both, at another X or Y                                      { feeder }
+#   calibration  measured_lost     a nozzle that is MEASURED now (calibrated) and is not in the version            { nozzle; becomes: factory | other | missing; xy_reference }
+#                measured_moved    measured in both, at another X, Y or focus depth                                { nozzle; xy_reference }
+#                offset_replaced   a nozzle whose offset is the operator's or an applied measurement's (a source that is not the factory file's, not calibrated: the nozzles P1's
+#                                  rule keeps) and which the version changes                                        { nozzle; becomes }
+#                                  xy_reference is true for nozzle 1 when it is the X/Y reference (Test-NozzleXyReference): its «calibrated» then stands for the FOCUS depth only.
+#   cycle        board_points_lost board points TAUGHT now (a touch with its X, Y, depth and nozzle) that the version does not have   { lost; now; version }
+#                reject_lost       the reject station is taught now and the version has none                       { }
+#                reject_moved      taught in both, at another X, Y or drop depth                                    { }
+#                tips_lost         nozzles whose tip delta is kept now and the version has none                     { nozzles }
+#                tips_moved        nozzles whose tip delta differs                                                   { nozzles }
+#                z_timing_lost     the Z timing is MEASURED now and the version's is not                            { becomes: the version's source }
+#                z_timing_moved    measured in both, with other numbers                                              { }
+#   job          origin_lost       the board origin is TAUGHT now and the version has none                           { }
+#                origin_moved      taught in both, at another X or Y                                                 { }
+#                fiducials_lost    marks now, more than the version has                                              { now; version }
+# A feeder or nozzle key that is not a number is not looked at (a damaged file must not make the question throw). Pure: it reads the two parsed files.
+function Get-HistoryWarnings([string]$kind, $curObj, $verObj) {
+    $w = New-Object System.Collections.ArrayList
+    $max = [int](Get-HistoryLimits).max_warnings
+    if ($null -eq $curObj -or $null -eq $verObj) { return @() }
+    $isObj = [System.Management.Automation.PSCustomObject]
+    if ($kind -eq "calibration" -and $curObj.nozzles -is $isObj) {
+        foreach ($p in $curObj.nozzles.PSObject.Properties) {
+            if ($w.Count -ge $max) { break }
+            if (-not [regex]::IsMatch([string]$p.Name, '^[0-9]{1,2}$')) { continue }
+            $noz = [int]$p.Name
+            $cn = $p.Value
+            if ($null -eq $cn) { continue }
+            $measured = ($cn.calibrated -eq $true)
+            $operatorSet = ((-not $measured) -and ((Get-FactorySeedState $cn $noz).state -eq "other_source"))
+            if (-not ($measured -or $operatorSet)) { continue }
+            $vv = $null
+            if ($verObj.nozzles -is $isObj) { $vn = $verObj.nozzles.PSObject.Properties[[string]$p.Name]; if ($null -ne $vn) { $vv = $vn.Value } }
+            $ref = [bool](Test-NozzleXyReference $curObj $noz)
+            if ($measured -and $null -ne $vv -and $vv.calibrated -eq $true) {
+                if (Test-HistoryFieldsDiffer $cn $vv @('offset_x_mm', 'offset_y_mm', 'focus_z_steps')) { [void]$w.Add([ordered]@{ kind = "measured_moved"; nozzle = $noz; xy_reference = $ref }) }
+                continue
+            }
+            if ($operatorSet -and $null -ne $vv -and -not (Test-HistoryFieldsDiffer $cn $vv @('offset_x_mm', 'offset_y_mm')) -and [string]$cn.offset_source -ceq [string]$vv.offset_source -and $vv.calibrated -ne $true) { continue }
+            $becomes = "missing"
+            if ($null -ne $vv) { $becomes = $(if ((Get-FactorySeedState $vv $noz).seed) { "factory" } else { "other" }) }
+            if ($measured) { [void]$w.Add([ordered]@{ kind = "measured_lost"; nozzle = $noz; becomes = $becomes; xy_reference = $ref }) }
+            else { [void]$w.Add([ordered]@{ kind = "offset_replaced"; nozzle = $noz; becomes = $becomes }) }
+        }
+    }
+    if ($kind -eq "feeders" -and $curObj.feeders -is $isObj) {
+        foreach ($p in $curObj.feeders.PSObject.Properties) {
+            if ($w.Count -ge $max) { break }
+            if (-not [regex]::IsMatch([string]$p.Name, '^[0-9]{1,3}$')) { continue }
+            $cr = $p.Value
+            if (-not (Test-HistoryTaughtXy $cr)) { continue }
+            $vr = $null
+            if ($verObj.feeders -is $isObj) { $vp = $verObj.feeders.PSObject.Properties[[string]$p.Name]; if ($null -ne $vp) { $vr = $vp.Value } }
+            if (-not (Test-HistoryTaughtXy $vr)) {
+                [void]$w.Add([ordered]@{ kind = "taught_lost"; feeder = [int]$p.Name })
+            } elseif (Test-HistoryFieldsDiffer $cr $vr @('x_mm', 'y_mm')) {
+                [void]$w.Add([ordered]@{ kind = "taught_moved"; feeder = [int]$p.Name })
+            }
+        }
+    }
+    if ($kind -eq "cycle") {
+        $cp = @(); if ($curObj.board -and $null -ne $curObj.board.points) { $cp = @($curObj.board.points) }
+        $vpts = @(); if ($verObj.board -and $null -ne $verObj.board.points) { $vpts = @($verObj.board.points) }
+        if ($cp.Count -gt 0) {
+            $have = @{}
+            foreach ($pt in $vpts) { if ($null -ne $pt) { $have[(Get-HistoryPointKey $pt)] = $true } }
+            $lost = 0
+            foreach ($pt in $cp) { if ($null -ne $pt -and -not $have.ContainsKey((Get-HistoryPointKey $pt))) { $lost++ } }
+            if ($lost -gt 0) { [void]$w.Add([ordered]@{ kind = "board_points_lost"; lost = $lost; now = $cp.Count; version = $vpts.Count }) }
+        }
+        if (Test-HistoryTaughtXy $curObj.reject) {
+            if (-not (Test-HistoryTaughtXy $verObj.reject)) { [void]$w.Add([ordered]@{ kind = "reject_lost" }) }
+            elseif (Test-HistoryFieldsDiffer $curObj.reject $verObj.reject @('x_mm', 'y_mm', 'drop_depth_mm')) { [void]$w.Add([ordered]@{ kind = "reject_moved" }) }
+        }
+        if ($curObj.tips -is $isObj) {
+            $lostT = New-Object System.Collections.ArrayList
+            $movedT = New-Object System.Collections.ArrayList
+            foreach ($p in $curObj.tips.PSObject.Properties) {
+                if (-not [regex]::IsMatch([string]$p.Name, '^[0-9]{1,2}$') -or $null -eq $p.Value) { continue }
+                $vt = $null
+                if ($verObj.tips -is $isObj) { $vq = $verObj.tips.PSObject.Properties[[string]$p.Name]; if ($null -ne $vq) { $vt = $vq.Value } }
+                if ($null -eq $vt) { [void]$lostT.Add([int]$p.Name) }
+                elseif (Test-HistoryFieldsDiffer $p.Value $vt @('delta_mm')) { [void]$movedT.Add([int]$p.Name) }
+            }
+            if ($lostT.Count -gt 0) { [void]$w.Add([ordered]@{ kind = "tips_lost"; nozzles = @($lostT.ToArray()) }) }
+            if ($movedT.Count -gt 0) { [void]$w.Add([ordered]@{ kind = "tips_moved"; nozzles = @($movedT.ToArray()) }) }
+        }
+        if ($curObj.z_timing -and [string]$curObj.z_timing.source -ceq "measured") {
+            $vz = $verObj.z_timing
+            if (-not $vz -or [string]$vz.source -cne "measured") { [void]$w.Add([ordered]@{ kind = "z_timing_lost"; becomes = $(if ($vz) { [string]$vz.source } else { "" }) }) }
+            elseif (Test-HistoryFieldsDiffer $curObj.z_timing $vz @('base_ms', 'ms_per_mm')) { [void]$w.Add([ordered]@{ kind = "z_timing_moved" }) }
+        }
+    }
+    if ($kind -eq "job" -or $kind -eq "named_job") {
+        if (Test-HistoryTaughtXy $curObj.board_origin) {
+            if (-not (Test-HistoryTaughtXy $verObj.board_origin)) { [void]$w.Add([ordered]@{ kind = "origin_lost" }) }
+            elseif (Test-HistoryFieldsDiffer $curObj.board_origin $verObj.board_origin @('x_mm', 'y_mm')) { [void]$w.Add([ordered]@{ kind = "origin_moved" }) }
+        }
+        $cf = 0; if ($curObj.fiducials -and $null -ne $curObj.fiducials.marks) { $cf = @($curObj.fiducials.marks | Where-Object { $null -ne $_ }).Count }
+        $vf = 0; if ($verObj.fiducials -and $null -ne $verObj.fiducials.marks) { $vf = @($verObj.fiducials.marks | Where-Object { $null -ne $_ }).Count }
+        if ($cf -gt $vf) { [void]$w.Add([ordered]@{ kind = "fiducials_lost"; now = $cf; version = $vf }) }
+    }
+    if ($w.Count -gt $max) { return @($w.ToArray() | Select-Object -First $max) }
+    return @($w.ToArray())
+}
+# GET /api/history/diff?file=<key>&version=<id>: what a restore of that version would change. current.expect is the revision the restore must be given back
+# (the SHA-256 of the file as listed, or «none» when there is no file): a restore of a file that changed since is refused (history_stale).
+# can_restore / restore_problem / restore_code say whether a restore would accept the version: the validators of a normal write (history_version_invalid) and the rule that needs the
+# file now (Get-HistoryRestoreRefusal: history_restore_measured_to_seed). A version too large to be parsed here has validated false: can_restore is then true and the restore checks it.
+# Documents too large (max_diff_bytes together, max_diff_leaves values in one, read_max_bytes for one) are not compared value by value (too_large).
+function Get-HistoryDiffView([string]$key, [string]$id) {
+    $t = Resolve-HistoryTarget $key
+    if (-not $t.ok) { return @{ ok = $false; code = [string]$t.code; why = [string]$t.why } }
+    $row = Find-HistoryRow $t $id
+    if ($null -eq $row) { return @{ ok = $false; code = "history_version_not_found"; why = ("There is no version " + $id + " of " + $key) } }
+    $lim = Get-HistoryLimits
+    $vb = $null
+    try { $vb = [System.IO.File]::ReadAllBytes([string]$row.path) } catch { return @{ ok = $false; code = "history_version_unreadable"; why = ("The version could not be read: " + $_.Exception.Message) } }
+    $live = Get-HistoryLiveInfo $t
+    $vsha = Get-HistoryBytesSha256 $vb
+    $expect = $(if ($live.exists) { [string]$live.sha256 } else { "none" })
+    $identical = [bool]($live.exists -and ([string]$live.sha256 -ceq $vsha))
+    # A version larger than read_max_bytes is not parsed here at all (see Get-HistoryLimits): whether the validators accept it is not known until the restore, which runs them
+    # (validated false), and the answer says the file is too large to compare. Otherwise it is parsed ONCE, by the validators, and that parse is reused for the counts and the
+    # comparison (it used to be parsed three times).
+    $big = [bool]([long]$vb.Length -gt [long]$lim.read_max_bytes)
+    # The one cheap refusal a large version can get without being parsed: a job over the 8 MiB limit (Read-JobText answers before it parses anything).
+    $overJob = [bool](([string]$t.kind -eq "job" -or [string]$t.kind -eq "named_job") -and [long]$vb.Length -gt [long](Get-JobLimits).max_bytes)
+    $validated = [bool](-not $big -or $overJob)
+    $valid = @{ ok = $true; why = ""; obj = $null }
+    $vobj = $null
+    $parsed = $null
+    if ($validated) {
+        $valid = Test-HistoryBytes ([string]$t.kind) $vb
+        $vobj = $valid.obj
+        if ($null -eq $vobj) { $pp = ConvertFrom-HistoryBytes $vb; if ($pp.ok) { $vobj = $pp.obj } }
+        $parsed = @{ ok = [bool]($null -ne $vobj); obj = $vobj }
+    }
+    $rr = $null
+    if (-not $big -and $valid.ok) { $rr = Get-HistoryRestoreRefusal $t $vb }
+    $canRestore = [bool]($valid.ok -and $null -eq $rr)
+    $restoreProblem = ""; $restoreCode = ""
+    if (-not $valid.ok) { $restoreProblem = [string]$valid.why; $restoreCode = "history_version_invalid" }
+    elseif ($null -ne $rr) { $restoreProblem = [string]$rr.why; $restoreCode = [string]$rr.code }
+    $facts = $null
+    if (-not $big) { $facts = New-HistoryFacts ([string]$t.kind) $vb $parsed; Save-HistoryFacts $row $facts }
+    $rv = Get-HistoryRowView $t $row $live $facts
+    $out = [ordered]@{
+        ok = $true; kind = "history_diff"; file = [string]$t.key; file_kind = [string]$t.kind; version = $rv
+        current = (ConvertTo-HistoryLivePublic $live); expect = $expect
+        can_restore = $canRestore; validated = $validated; restore_problem = $restoreProblem; restore_code = $restoreCode
+        identical = $identical
+        compared = $false; too_large = $false; total_changes = 0; truncated = $false; changes = @(); warnings = @()
+    }
+    if ($identical) { return $out }
+    if ($big -or [bool]$live.skipped -or (([long]$vb.Length + [long]$live.bytes) -gt [long]$lim.max_diff_bytes)) { $out.too_large = $true; return $out }
+    if (-not $parsed.ok) { return $out }
+    if ($live.exists -and -not $live.readable) { return $out }
+    $ch = Get-HistoryChanges $live.obj $vobj ([int]$lim.max_changes) ([int]$lim.max_diff_leaves)
+    if ($ch.capped) { $out.too_large = $true; return $out }
+    $out.compared = $true; $out.total_changes = [int]$ch.total; $out.truncated = [bool]$ch.truncated; $out.changes = @($ch.changes)
+    $out.warnings = @(Get-HistoryWarnings ([string]$t.kind) $live.obj $vobj)
+    return $out
+}
+# The refusal a restore gets while a production run holds the machine (running, pausing or paused: the busy gate refuses the first two by path, but a paused run allows every
+# route, so this check names it itself) or while an armed motion is in progress (the machine is armed and a gantry move is still being checked, or a nozzle is believed
+# down). Belief reads only: nothing is asked of the ZMC or a board. $null when a restore may go on. @{ text; code }.
+function Get-HistoryMotionRefusal {
+    if (Test-RunActive) {
+        return @{ code = "history_restore_run_active"; text = "Restore refused: a production run holds the machine (running, pausing or paused). Stop or abandon the run first; a file a run started on must not change under it" }
+    }
+    $armed = $false
+    try { $armed = [bool]$machineState.armed } catch { $armed = $false }
+    if (-not $armed) { return $null }
+    if ($null -ne $script:gantryTarget) {
+        return @{ code = "history_restore_motion"; text = "Restore refused: the machine is armed and a gantry move is still being checked. Wait for it to finish, or press STOP, then restore" }
+    }
+    $down = $false
+    if ($null -ne ${function:Test-AnyNozzleBelievedDown}) { try { $down = [bool](Test-AnyNozzleBelievedDown ([double](Get-MonoMs))) } catch { $down = $false } }
+    if ($down) {
+        return @{ code = "history_restore_motion"; text = "Restore refused: the machine is armed and a nozzle is believed to be down or still moving. Raise it, or press STOP, then restore" }
+    }
+    return $null
+}
+
+# Does the file on disk now read the way the server reads it? "" when it does, else why not. The loaders themselves, not copies of their checks.
+function Get-HistoryLiveProblem($target) {
+    $kind = [string]$target.kind
+    if ($kind -eq "feeders") { $st = Get-FeedersFileState; return [string]$st.problem }
+    if ($kind -eq "cycle") { $st = Get-CycleFileState; return [string]$st.problem }
+    if ($kind -eq "calibration") {
+        $c = Read-CalibFile
+        if ($c.problem) { return [string]$c.problem }
+        if ($null -eq $c.data) { return "the calibration file is missing" }
+        return [string](Get-CalibBodyProblem $c.data)
+    }
+    try {
+        $b = [System.IO.File]::ReadAllBytes([string]$target.live)
+        $jt = Read-JobText $b
+        if (-not $jt.ok) { return [string]$jt.why }
+    } catch { return ("the file could not be read: " + $_.Exception.Message) }
+    return ""
+}
+
+# POST /api/history/restore: puts version `id` of file `key` back, byte for byte. $expect is the revision the operator was shown (current.expect of the diff). Returns
+# @{ ok; code; why; file; version; written; snapshot; sha256; bytes; previous_sha256 }. Order of the checks, each with its own code, nothing written before the last:
+#   history_file_unknown / history_version_not_found   the file or the version is not there
+#   history_restore_run_active / history_restore_motion  Get-HistoryMotionRefusal
+#   history_expect_invalid / history_stale             `expect` is not a SHA-256 or «none», or the file is no longer what the operator was shown
+#   history_live_unreadable                            the file is there and could not be read, so a copy of it could not be kept first
+#   history_version_invalid                            the validators of a normal write of that file refuse the bytes
+#   history_restore_measured_to_seed                   (a calibration) the version would turn a MEASURED or operator-set nozzle back into the factory seed (Get-HistoryRestoreRefusal)
+#   job_exists / job_too_many (a named job that is gone)  the name is taken in another case, or the folder is full
+#   history_copy_failed                                the current file could not be snapshotted first
+#   history_restore_write_failed / history_restore_unreadable  the swap failed, or the file does not read back as the version (it is put back as it was)
+# A version equal to the file now is a success that writes nothing.
+function Invoke-HistoryRestore([string]$key, [string]$id, [string]$expect) {
+    $r = @{ ok = $false; code = ""; why = ""; file = $key; version = $id; written = $false; snapshot = ""; sha256 = ""; bytes = [long]0; previous_sha256 = "" }
+    $t = Resolve-HistoryTarget $key
+    if (-not $t.ok) { $r.code = [string]$t.code; $r.why = [string]$t.why; return $r }
+    $row = Find-HistoryRow $t $id
+    if ($null -eq $row) { $r.code = "history_version_not_found"; $r.why = ("There is no version " + $id + " of " + $key); return $r }
+    $mr = Get-HistoryMotionRefusal
+    if ($null -ne $mr) { $r.code = [string]$mr.code; $r.why = [string]$mr.text; return $r }
+    if ($expect -cne "none" -and -not [regex]::IsMatch([string]$expect, '^[0-9a-f]{64}\z')) {
+        $r.code = "history_expect_invalid"; $r.why = "Restore refused: it must be given the revision of the file the operator was shown (expect: a SHA-256, or none when there was no file)"; return $r
+    }
+    $live = Get-HistoryLiveInfo $t
+    if ($live.exists -and [string]$live.sha256 -eq "") {
+        $r.code = "history_live_unreadable"; $r.why = "Restore refused: the current file could not be read, so a copy of it could not be kept first. " + [string]$live.why; return $r
+    }
+    $now = $(if ($live.exists) { [string]$live.sha256 } else { "none" })
+    $r.previous_sha256 = $(if ($live.exists) { [string]$live.sha256 } else { "" })
+    if ($expect -cne $now) {
+        $r.code = "history_stale"; $r.why = "Restore refused: the file changed after the difference was shown (another window, or a save). Look at the difference again, then restore"; return $r
+    }
+    $vb = $null
+    try { $vb = [System.IO.File]::ReadAllBytes([string]$row.path) } catch { $r.code = "history_version_unreadable"; $r.why = ("The version could not be read: " + $_.Exception.Message); return $r }
+    $v = Test-HistoryBytes ([string]$t.kind) $vb
+    if (-not $v.ok) { $r.code = "history_version_invalid"; $r.why = "Restore refused: this version would not be accepted as a saved file today (" + [string]$v.why + "). Nothing was written"; return $r }
+    $vsha = Get-HistoryBytesSha256 $vb
+    $r.sha256 = $vsha; $r.bytes = [long]$vb.Length
+    if ($live.exists -and [string]$live.sha256 -ceq $vsha) { $r.ok = $true; return $r }
+    $lr = Get-HistoryRestoreRefusal $t $vb
+    if ($null -ne $lr) { $r.code = [string]$lr.code; $r.why = [string]$lr.why; return $r }
+    if ([string]$t.kind -eq "named_job" -and -not $live.exists) {
+        $hit = Find-JobName ([string]$t.name)
+        if ($null -ne $hit) { $r.code = "job_exists"; $r.why = ("Restore refused: a job named " + [string]$hit.name + " exists (names ignore case), so this one cannot be made"); return $r }
+        if (@(Get-JobNames).Count -ge [int](Get-JobLimits).max_jobs) { $r.code = "job_too_many"; $r.why = ("Restore refused: there are already " + (Get-JobLimits).max_jobs + " saved jobs"); return $r }
+    }
+    # The current file goes into the history FIRST, under its own reason; a copy that cannot be made refuses the restore.
+    $snap = Add-HistoryCopy ([string]$t.live) ("before-restore-" + [string]$row.stamp)
+    if (-not $snap.ok) { $r.code = [string]$snap.code; $r.why = [string]$snap.why; return $r }
+    $r.snapshot = [string]$snap.id
+    $prev = $null
+    if ($live.exists) { try { $prev = [System.IO.File]::ReadAllBytes([string]$t.live) } catch { $prev = $null } }
+    $kind = [string]$t.kind
+    $wrote = ""
+    if ($kind -eq "calibration") {
+        $wrote = Write-CalibFile $v.obj $vb $true ("restore-" + [string]$row.stamp)
+    } elseif ($kind -eq "job") {
+        $w = Save-JobWorking $vb "" $true $false ("restore-" + [string]$row.stamp)
+        if (-not $w.ok) { $wrote = [string]$w.why }
+    } else {
+        try {
+            if ($kind -eq "named_job") { [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName([string]$t.live)) }
+            Write-HistoryBytes ([string]$t.live) $vb $true
+        } catch { $wrote = "the file could not be written: " + (($_.Exception.Message -replace '\s+', ' ').Trim()) }
+    }
+    if ($wrote -ne "") { $r.code = "history_restore_write_failed"; $r.why = "Restore failed: " + $wrote + ". The file is as it was"; return $r }
+    # Verified after the swap: the file must be the version, byte for byte, and must read the way the server reads it. If not it is put back as it was.
+    $bad = ""
+    try {
+        if ($null -ne $script:historyAfterSwap) { & $script:historyAfterSwap ([string]$t.live) }
+        $after = [System.IO.File]::ReadAllBytes([string]$t.live)
+        if ((Get-HistoryBytesSha256 $after) -cne $vsha) { $bad = "the file on disk is not the version that was written" }
+        if ($bad -eq "") { $bad = Get-HistoryLiveProblem $t }
+    } catch { $bad = "the file could not be read back: " + (($_.Exception.Message -replace '\s+', ' ').Trim()) }
+    if ($bad -ne "") {
+        try {
+            if ($null -ne $prev) { Write-HistoryBytes ([string]$t.live) $prev $false }
+            elseif ([System.IO.File]::Exists([string]$t.live)) { [System.IO.File]::Delete([string]$t.live) }
+        } catch { }
+        $r.code = "history_restore_unreadable"; $r.why = "Restore failed: " + $bad + ". The file was put back as it was"
+        return $r
+    }
+    # The one number this server reads from cycle.json at start-up, and the load problems it showed: they follow the restored file.
+    if ($kind -eq "cycle") {
+        $cs = Get-CycleFileState
+        if ($cs.problem -eq "") {
+            if ($null -ne $zTimingCfg) {
+                $zTimingCfg.base_ms = [double]$cs.data.z_timing.base_ms
+                $zTimingCfg.ms_per_mm = [double]$cs.data.z_timing.ms_per_mm
+                $zTimingCfg.source = [string]$cs.data.z_timing.source
+            }
+            $script:cycleLoadProblem = ""
+        }
+    } elseif ($kind -eq "feeders") {
+        $script:feedersLoadProblem = ""
+    }
+    $r.ok = $true; $r.written = $true
+    Write-Journal "config.changed" ("History: " + $key + " restored from version " + $id + $(if ($r.snapshot -ne "") { " (the file it replaced is kept as " + $r.snapshot + ")" } else { "" })) @{ what = "history_restore"; section = "history"; file = $key; version = $id; sha256 = $vsha; previous_sha256 = [string]$r.previous_sha256; snapshot = [string]$r.snapshot; bytes = [long]$vb.Length } "system"
+    return $r
+}
+
+# GET /api/history/export: the four files as one bundle, for the page to save: a header (the format, the time in UTC, the frame in force, for each file its size, SHA-256,
+# versions held and newest version) and the parts, each the file's EXACT text (bom says whether the bytes began with a byte-order mark; a file that is not UTF-8 text is
+# base64 instead), so the bundle's hash of a part is the hash of the bytes it holds. Reads the files as bytes and writes nothing. Import is not built.
+function Get-HistoryExportView {
+    $parts = [ordered]@{}
+    $files = [ordered]@{}
+    foreach ($k in @(Get-HistoryFixedKeys)) {
+        $t = Resolve-HistoryTarget $k
+        $meta = [ordered]@{ exists = $false; bytes = [long]0; sha256 = ""; bom = $false; encoding = ""; versions = 0; newest_version = "" }
+        $part = [ordered]@{ file = $k; exists = $false; encoding = ""; bom = $false; text = $null; base64 = $null }
+        if ($t.ok) {
+            $rows = @(Get-HistoryRows ([string]$t.dir))
+            $meta.versions = $rows.Count
+            if ($rows.Count -gt 0) { $meta.newest_version = [string]$rows[0].id }
+            try {
+                if ([System.IO.File]::Exists([string]$t.live)) {
+                    $b = [System.IO.File]::ReadAllBytes([string]$t.live)
+                    $meta.exists = $true; $meta.bytes = [long]$b.Length; $meta.sha256 = Get-HistoryBytesSha256 $b
+                    $part.exists = $true
+                    $start = 0
+                    if ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) { $start = 3; $meta.bom = $true; $part.bom = $true }
+                    $txt = $null
+                    try { $txt = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($b, $start, $b.Length - $start) } catch { $txt = $null }
+                    if ($null -ne $txt) { $meta.encoding = "utf-8"; $part.encoding = "utf-8"; $part.text = $txt }
+                    else { $meta.encoding = "base64"; $part.encoding = "base64"; $part.bom = $false; $meta.bom = $false; $part.base64 = [System.Convert]::ToBase64String($b) }
+                }
+            } catch { $meta.encoding = "unreadable: " + (($_.Exception.Message -replace '\s+', ' ').Trim()) }
+        }
+        $files[$k] = $meta
+        $parts[$k] = $part
+    }
+    $frame = $null
+    try { $frame = Get-FrameIdentityView } catch { $frame = $null }
+    $header = [ordered]@{
+        format = "smt-position-files"; format_version = 1
+        generated_at_utc = ([datetime]::UtcNow).ToString("o", [System.Globalization.CultureInfo]::InvariantCulture)
+        machine_frame = $frame; files = $files
+        note = "Each part is the file's exact bytes (bom, then text; or base64) and sha256 is the hash of those bytes. A position in it is TAUGHT, MEASURED or FACTORY as its file says; the bundle cannot say a number is right. Import is not built."
+    }
+    return [ordered]@{ ok = $true; kind = "history_export"; header = $header; parts = $parts }
+}
+
 # ---- Placement jobs: the working slot, the named jobs and what they keep (P2, 2026-11-11) -------------------------------------------
 # hamed (2026-11-11): a saved position stays until the user changes or recalibrates it. The placement job (components, the taught board
 # origin, the flips, the panel, the fiducials, the name) used to be one file, job.json, written only when the operator pressed save, with one
@@ -8608,7 +9787,8 @@ function Save-UnreadableDataCopy([string]$path) {
 #   WHAT IS KEPT   every write goes through Write-JobBytesAtomic: a temporary copy beside the file, flushed, then the file is replaced and
 #                  the previous content stays as <file>.bak (the pattern of feeders.json). A DELETE and an OPEN that replaces working-slot content
 #                  no named job holds move the bytes to jobs/.kept/ first (Keep-JobCopy), so no route here destroys the last copy of anything
-#                  somebody saved. (P3 adds a full history; until then .bak and .kept are all there is.)
+#                  somebody saved. (P3, below this block's neighbour: every one of these writes also copies the file it replaces into data-history/, see
+#                  «History of the saved position files».)
 #   NO LOST UPDATE A save of the working slot may carry `base`, the revision (the SHA-256 of the file's bytes) the page last read or wrote; when
 #                  the file is not that any more (another window saved) the save is refused (job_changed_elsewhere) and the page says so.
 # A name is a FILE NAME, so it is validated before it touches a path (Test-JobName): letters, digits, space, - _ . ( ) and the Persian half-space,
@@ -8922,7 +10102,7 @@ function Read-JobWorking {
 # (job_keep_failed, nothing changed) when that copy cannot be made (a full disk, a file that is locked or larger than the limit).
 # Save-JobNamed and Open-JobNamed call this with $force and no $keepDisplaced: the first replaces the page's own earlier autosave, the second keeps
 # its copy itself. @{ ok; code; why; rev; bytes; modified; current_rev; kept }.
-function Save-JobWorking([byte[]]$bytes, [string]$base, [bool]$force, [bool]$keepDisplaced = $false) {
+function Save-JobWorking([byte[]]$bytes, [string]$base, [bool]$force, [bool]$keepDisplaced = $false, [string]$historyReason = "") {
     $r = @{ ok = $false; code = ""; why = ""; rev = ""; bytes = [long]$bytes.Length; modified = ""; current_rev = ""; kept = "" }
     if ($base -ne "" -and $base -cne "none" -and $base -cnotmatch '^[0-9a-f]{64}\z') { $r.code = "job_base_invalid"; $r.why = "The base revision is not a SHA-256"; return $r }
     if ($base -ne "" -and -not $force) {
@@ -8960,6 +10140,9 @@ function Save-JobWorking([byte[]]$bytes, [string]$base, [bool]$force, [bool]$kee
         }
     }
     if (-not $same) {
+        # P3: the file this write replaces goes into the history first (data-history/job.json/), and a copy that cannot be made refuses the write.
+        $hc = Add-HistoryCopy ([string]$jobFile) $historyReason
+        if (-not $hc.ok) { $r.code = [string]$hc.code; $r.why = [string]$hc.why; $r.kept = ""; return $r }
         try { Write-JobBytesAtomic ([string]$jobFile) $bytes $true }
         catch { $r.code = "job_write_failed"; $r.why = "The working job could not be written: " + $_.Exception.Message; $r.kept = ""; return $r }
     }
@@ -8986,6 +10169,9 @@ function Save-JobNamed([string]$name, [byte[]]$bytes, [bool]$overwrite) {
     }
     $path = Get-JobPath $name
     if ($null -eq $path) { $r.code = "job_name_invalid"; $r.why = "The job name does not make a path inside the jobs folder"; return $r }
+    # P3: the named job this save replaces goes into the history first (data-history/jobs/<name>.json/); a copy that cannot be made refuses the save.
+    $hc = Add-HistoryCopy $path ""
+    if (-not $hc.ok) { $r.code = [string]$hc.code; $r.why = [string]$hc.why; return $r }
     try {
         [void][System.IO.Directory]::CreateDirectory([string]$jobsDir)
         Write-JobBytesAtomic $path $bytes $true
@@ -9100,6 +10286,9 @@ function Remove-JobNamed([string]$name) {
             if ($kb -eq "") { $r.code = "job_keep_failed"; $r.why = "A copy of the job's .bak could not be kept, so it was not deleted"; return $r }
             $r.kept_bak = (Get-JobKeptShown $kb)
         }
+        # P3: and the history keeps it too (data-history/jobs/<name>.json/, reason deleted): a deleted job can be listed and put back there.
+        $hc = Add-HistoryCopy $path "deleted"
+        if (-not $hc.ok) { $r.code = [string]$hc.code; $r.why = [string]$hc.why; return $r }
         [System.IO.File]::Delete($path)
         if ($kb -ne "") { [System.IO.File]::Delete($path + ".bak") }
     } catch { $r.code = "job_write_failed"; $r.why = "The job could not be deleted: " + $_.Exception.Message; return $r }
@@ -9563,6 +10752,8 @@ function Test-RunBusy {
 # /api and on no list is refused: a route added later is refused during a run until someone decides it may run. Decided 2026-11-11 (S3):
 # /api/nozzle/coverage, a read that sends and writes nothing, is NOT on the list - a large plan's table is worked out on the server's one
 # thread and a run's step boundaries and STOP should not wait behind a screen - so it answers run_busy like any other route off the list.
+# Decided 2026-11-11 (P3), for the same reason: none of the five /api/history/ routes (files, list, diff, export, restore) is on the list. The first four read the
+# copies and the files themselves (a diff or an export reads whole documents on this one thread) and the fifth writes a position file, which nothing may do under a run.
 # Pure: it reads the run's state and the two strings, and answers @{ text; code } or $null.
 # ⚠ A refusal here is not a safety function and stops nothing: it keeps this server from adding commands to a machine a run is already
 # commanding. The standing residuals are unchanged: the E-stop is single-channel and needs a person; no external device monitoring
@@ -11449,7 +12640,7 @@ while ($listener.IsListening) {
                 # force=1 is the page's «replace with this page»: it overwrites another writer's version ON PURPOSE, so the version it displaces is first kept
                 # under jobs/.kept (Save-JobWorking, $keepDisplaced), and the write is refused when that copy cannot be made.
                 $jforce = [bool]([string]$jq["force"] -ceq "1")
-                $jsv = Save-JobWorking $jb.bytes ([string]$jq["base"]) $jforce $jforce
+                $jsv = Save-JobWorking $jb.bytes ([string]$jq["base"]) $jforce $jforce $(if ([string]$jq["kind"] -ceq "auto") { "api-job-save-auto" } else { "api-job-save" })
                 if (-not $jsv.ok) { Send-Refusal $jsv.why $jsv.code @{ current_rev = [string]$jsv.current_rev }; continue }
                 if ([string]$jsv.kept -ne "") { Write-Journal "config.changed" "The working job was replaced by the page's version; the version it displaced is kept" @{ what = "job_replace_forced"; section = "jobs"; file = "job.json"; kept = [string]$jsv.kept; sha256 = [string]$jsv.rev } }
                 # An autosave is recorded at most once every 30 s (the config watcher of the journal service keeps every version of the file).
@@ -11497,6 +12688,51 @@ while ($listener.IsListening) {
                 if (-not $jx.ok) { Send-Refusal $jx.why $jx.code @{ name = [string]$jq["name"] }; continue }
                 Write-Journal "config.changed" ("Job " + $jx.name + " deleted (kept under jobs/.kept)") @{ what = "job_delete"; section = "jobs"; file = ("jobs/" + $jx.name + ".json"); kept = [string]$jx.kept; kept_bak = [string]$jx.kept_bak }
                 Send-Json @{ success = $true; kind = "job_delete"; name = [string]$jx.name; kept = [string]$jx.kept; kept_bak = [string]$jx.kept_bak }
+                continue
+            }
+            # API: the history of the saved position files (P3, 2026-11-11, docs/CYCLE-DATA.md «The history of the saved files»). GET /api/history/files, /list?file=,
+            # /diff?file=&version= and /export read the copies in data-history and the files themselves and write nothing; POST /api/history/restore?file=&version=&expect=
+            # puts one version back (Invoke-HistoryRestore: the same validators as a normal write of that file, refused while a run holds the machine or an armed motion is in
+            # progress, the current file snapshotted first, journalled as config.changed). None of them is on the run-busy allowlist: while a run is running or pausing each answers
+            # run_busy, like the other routes that read a large file on this one thread. None moves anything, energises anything or sends a datagram.
+            # ⚠ History keeps what was written; it cannot say a number was RIGHT. Residuals, restated: the E-stop is single-channel and needs a person; no external device
+            # monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing;
+            # the effect of 106r on a Z lift is unproven.
+            # Each handler is wrapped: a history route that THROWS (a damaged file that no function expected) is answered history_internal_error and the loop goes on. Without it the
+            # main loop's own catch would end a run that is only PAUSED (Invoke-Stop, cause cycle_fault) for a question about a file.
+            if ($urlPath -eq "/api/history/files") {
+                try { Send-Json (Get-HistoryFilesView) 8 }
+                catch { Send-Refusal ("History could not be read: " + (($_.Exception.Message -replace '\s+', ' ').Trim()) + " - nothing was written") "history_internal_error" }
+                continue
+            }
+            if ($urlPath -eq "/api/history/list") {
+                try {
+                    $hq = Get-JobQuery $request
+                    $hv = Get-HistoryListView ([string]$hq["file"])
+                    if (-not $hv.ok) { Send-Refusal ([string]$hv.why) ([string]$hv.code) @{ file = [string]$hq["file"] } } else { Send-Json $hv 8 }
+                } catch { Send-Refusal ("History could not be read: " + (($_.Exception.Message -replace '\s+', ' ').Trim()) + " - nothing was written") "history_internal_error" }
+                continue
+            }
+            if ($urlPath -eq "/api/history/diff") {
+                try {
+                    $hq = Get-JobQuery $request
+                    $hv = Get-HistoryDiffView ([string]$hq["file"]) ([string]$hq["version"])
+                    if (-not $hv.ok) { Send-Refusal ([string]$hv.why) ([string]$hv.code) @{ file = [string]$hq["file"]; version = [string]$hq["version"] } } else { Send-Json $hv 8 }
+                } catch { Send-Refusal ("History could not be read: " + (($_.Exception.Message -replace '\s+', ' ').Trim()) + " - nothing was written") "history_internal_error" }
+                continue
+            }
+            if ($urlPath -eq "/api/history/export") {
+                try { Send-Json (Get-HistoryExportView) 8 }
+                catch { Send-Refusal ("History could not be read: " + (($_.Exception.Message -replace '\s+', ' ').Trim()) + " - nothing was written") "history_internal_error" }
+                continue
+            }
+            if ($urlPath -eq "/api/history/restore" -and $method -eq "POST") {
+                $hq = Get-JobQuery $request
+                $hr = $null
+                try { $hr = Invoke-HistoryRestore ([string]$hq["file"]) ([string]$hq["version"]) ([string]$hq["expect"]) }
+                catch { Send-Refusal ("Restore failed unexpectedly: " + (($_.Exception.Message -replace '\s+', ' ').Trim()) + " - check the file before trying again") "history_internal_error"; continue }
+                if (-not $hr.ok) { Send-Refusal ([string]$hr.why) ([string]$hr.code) @{ file = [string]$hq["file"]; version = [string]$hq["version"] }; continue }
+                Send-Json @{ success = $true; kind = "history_restore"; file = [string]$hr.file; version = [string]$hr.version; written = [bool]$hr.written; snapshot = [string]$hr.snapshot; sha256 = [string]$hr.sha256; previous_sha256 = [string]$hr.previous_sha256; bytes = [long]$hr.bytes }
                 continue
             }
             # API: production counters and history. The page sends one record when a run finishes;
@@ -11682,16 +12918,10 @@ while ($listener.IsListening) {
                 $jsonBody = $reader.ReadToEnd()
                 $data = $null
                 try { $data = $jsonBody | ConvertFrom-Json } catch { $data = $null }
-                $frame = Get-CalibFrame $data
-                if (-not $data -or -not $data.nozzles -or (@("nozzle_1", "top_camera_legacy") -notcontains $frame)) { Send-Refusal "Calibration not saved: not valid calibration JSON"; continue }
-                if ($frame -eq "nozzle_1" -and $data.nozzles."1") {
-                    $n1 = $data.nozzles."1"
-                    $bad = $false
-                    foreach ($v in @($n1.offset_x_mm, $n1.offset_y_mm)) {
-                        if ($null -ne $v -and -not (Test-FiniteNumber $v 0)) { $bad = $true }
-                    }
-                    if ($bad) { Send-Refusal "Calibration not saved: nozzle 1 offset must be 0 - the imprint goes to top_link"; continue }
-                }
+                # Get-CalibBodyProblem: the checks this route has always made (valid calibration JSON in a known frame; nozzle 1's offset 0 in the nozzle_1 frame), now one
+                # function so that a history restore is held to the same ones (P3).
+                $calBodyProblem = Get-CalibBodyProblem $data
+                if ($calBodyProblem) { Send-Refusal $calBodyProblem; continue }
                 # A body still in the old frame (a page that read the file before it was converted)
                 # is converted the same way before it is written.
                 [void](Convert-CalibToNozzle1Frame $data)
@@ -11710,6 +12940,12 @@ while ($listener.IsListening) {
                 if (-not $saveCur.problem -and $saveCur.data -and $saveCur.data.nozzles) {
                     [void](Convert-CalibToNozzle1Frame $saveCur.data)
                     $saveLost = ""
+                    # Only a MEASURED or other-sourced nozzle is refused its way back to the seed; a hand-edited one (factory source text, other figures) is named in `changed`
+                    # below but may be put back by a deliberate save (Test-NozzleOffsetIsNamed). The rule is Get-CalibSeedLoss, which a history restore (P3) asks of a version too.
+                    $saveLoss = Get-CalibSeedLoss $saveCur.data $data
+                    if ($null -ne $saveLoss) {
+                        $saveLost = "nozzle " + $saveLoss.nozzle + " holds a measured or operator-set offset (" + $saveLoss.why + ") and this save would turn it back into the factory seed"
+                    }
                     foreach ($sp in @($data.nozzles.PSObject.Properties)) {
                         $sk = [string]$sp.Name
                         if ($sk -notmatch '^[0-9]{1,2}$') { continue }
@@ -11717,12 +12953,6 @@ while ($listener.IsListening) {
                         $sOld = $saveCur.data.nozzles.$sk
                         if ($null -eq $sOld -or -not (Test-NozzleOffsetIsNamed $sOld $si)) { continue }
                         $sNew = $sp.Value
-                        # Only a MEASURED or other-sourced nozzle is refused its way back to the seed; a hand-edited one (factory source text, other
-                        # figures) is named in `changed` below but may be put back by a deliberate save (Test-NozzleOffsetIsNamed).
-                        if ((Test-NozzleOffsetIsKept $sOld $si) -and $null -ne $sNew -and (Get-FactorySeedState $sNew $si).seed) {
-                            $saveLost = "nozzle " + $si + " holds a measured or operator-set offset (" + (Get-FactorySeedState $sOld $si).why + ") and this save would turn it back into the factory seed"
-                            break
-                        }
                         $oldTxt = (Format-CycleNum $sOld.offset_x_mm) + "," + (Format-CycleNum $sOld.offset_y_mm) + "," + [string]$sOld.offset_source + "," + [string]($sOld.calibrated -eq $true)
                         $newTxt = $(if ($null -eq $sNew) { "gone" } else { (Format-CycleNum $sNew.offset_x_mm) + "," + (Format-CycleNum $sNew.offset_y_mm) + "," + [string]$sNew.offset_source + "," + [string]($sNew.calibrated -eq $true) })
                         if ($oldTxt -cne $newTxt) {

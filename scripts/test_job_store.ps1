@@ -49,8 +49,10 @@ $expectFns = @('Clear-JobLast', 'Find-JobName', 'Get-JobBytesSha256', 'Get-JobKe
     'Get-JobWorking', 'Keep-JobCopy', 'Open-JobNamed', 'Read-JobRequestBody', 'Read-JobText', 'Read-JobWorking', 'Remove-JobNamed', 'Rename-JobNamed', 'Save-JobNamed', 'Save-JobWorking',
     'Set-JobLast', 'Test-JobBytesHeld', 'Test-JobName', 'Write-JobBytesAtomic') | Sort-Object
 Check (($jobFns -join ",") -ceq ($expectFns -join ",")) ("(1) the job store is exactly these " + $expectFns.Count + " functions (a new one must be tested here first): " + $(if (($jobFns -join ",") -cne ($expectFns -join ",")) { "found " + ($jobFns -join ",") } else { "as pinned" }))
-. ([scriptblock]::Create((Get-ServerFunctionText $srv ($jobFns + @('Save-UnreadableDataCopy')))))
-$fnText = Get-ServerFunctionText $srv ($jobFns + @('Save-UnreadableDataCopy'))
+# P3 (2026-11-11): every job write now copies the file it replaces into data-history first (Add-HistoryCopy), so the history functions are loaded with the job store.
+$histFns = @(Get-ServerFunctionNames $srv 'server' | Where-Object { $_ -match '-History' } | Sort-Object)
+. ([scriptblock]::Create((Get-ServerFunctionText $srv ($jobFns + $histFns + @('Save-UnreadableDataCopy')))))
+$fnText = Get-ServerFunctionText $srv ($jobFns + $histFns + @('Save-UnreadableDataCopy'))
 $lim = Get-JobLimits
 Check ([int]$lim.max_bytes -eq 8388608 -and [int]$lim.max_jobs -eq 200 -and [int]$lim.name_max -eq 60) "(1) the limits: 8 MiB a job, 200 named jobs, 60 characters a name"
 

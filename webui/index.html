@@ -920,6 +920,25 @@
     .job-bad { color: var(--bad); }
     .job-ok { color: var(--ok); }
   </style>
+  <style id="histStyles">
+    /* =================================================================================
+       The history card «تاریخچهٔ نسخه‌ها» (P3, 2026-11-11), in the records tab's settings view: the versions kept of feeders.json, cycle.json,
+       nozzle-calibration.json, job.json and the named jobs, the difference to the file now, the restore and the export. Its own block, on the page's tokens;
+       every rule is scoped to #histCard, so no other card's look changes. The tone classes (job-ok / job-warn / job-bad) are the job bar's.
+       ================================================================================= */
+    #histCard .hist-list { display: flex; flex-direction: column; gap: var(--sp-2); }
+    #histCard .hist-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 6px 10px; border: 1px solid var(--hair); border-radius: var(--radius-sm); background: var(--bg); }
+    #histCard .hist-row.hist-sel { border-color: var(--accent); }
+    #histCard .hist-row.hist-same { border-color: var(--ok); }
+    #histCard .hist-when { font-weight: 700; font-size: 13px; }
+    #histCard .hist-when bdi { direction: ltr; unicode-bidi: isolate; }
+    #histCard .hist-meta { color: var(--dim); font-size: 12px; flex: 1; min-width: 200px; }
+    #histCard .hist-acts { display: flex; gap: 6px; flex-wrap: wrap; }
+    #histCard .hist-diff { display: flex; flex-direction: column; gap: var(--sp-2); margin-top: var(--sp-2); }
+    #histCard .hist-warns { margin: 4px 0 0; padding-inline-start: 18px; }
+    #histCard .hist-warns li { margin: 2px 0; }
+    #histCard .j-table td.hist-num { font-family: var(--mono); font-size: 11.5px; direction: ltr; unicode-bidi: isolate; text-align: start; }
+  </style>
   <style id="prdStyles">
     /* =================================================================================
        Production run card (production-cycle plan step 19). Its own block, on the page's tokens;
@@ -2853,6 +2872,34 @@
           <div id="jCfgVersions" class="stack"></div>
         </div>
       </div>
+      <!-- «🕘 تاریخچهٔ نسخه‌ها» (P3, 2026-11-11): the copies the server keeps of the position files before each is replaced, the difference of one to the file now, putting one back
+           and the export of the four files. Reads GET /api/history/*; the one write is POST /api/history/restore. It moves nothing, energises nothing and sends nothing to a controller. -->
+      <div class="card" id="histCard">
+        <div class="card-hd">
+          <h2>🕘 تاریخچهٔ نسخه‌ها</h2>
+          <div class="toolbar">
+            <button type="button" class="btn" onclick="histReload()">↻ بازخوانی</button>
+            <button type="button" class="btn btn-quiet" id="histExportBtn" onclick="histExport()">⬇ صادر کردن هر چهار فایل</button>
+          </div>
+        </div>
+        <div class="note">پیش از هر بار که سرور یکی از فایل‌های فیدرها، چرخه، آفست نازل‌ها یا کار (جاری و نام‌دار) را عوض می‌کند، نسخهٔ قبلی‌اش در پوشهٔ data-history کنار سرور نگه داشته می‌شود: ۱۰۰ نسخهٔ آخر هر فایل و، جدا از آن‌ها، آخرین نسخهٔ هر یک از ۶۰ روز آخر؛ تنها نسخه هرگز پاک نمی‌شود. اگر نگه‌داشتن نسخه نشود، نوشتن انجام نمی‌شود و علتش گفته می‌شود.</div>
+        <div class="note">هر ردیف فایل را همان‌طور که بود نشان می‌دهد، <b>پیش از</b> تغییری که زمانش روی ردیف است؛ نه بعد از آن. زمانِ ردیف زمانِ همان تغییر است و «تغییری که جایش را گرفت» همان تغییر است (مثلاً یاد دادن یک فیدر). برای داشتن فایل به شکلی که ساعت ۰۸:۳۰ بود، ردیفی را بردارید که زمانش اولین تغییرِ بعد از ۰۸:۳۰ است. برگرداندن در حال اجرا، در حال مکث‌شدن و مکث‌شدهٔ یک اجرای تولید رد می‌شود (مکث همه‌چیز را آزاد نمی‌کند؛ باید «پایان این اجرا» را بزنید)، و وقتی ماشین ARM است و یک حرکت هنوز در کار است.</div>
+        <div class="warn-note">⚠ تاریخچه فقط نگه می‌دارد چه نوشته شده؛ نمی‌تواند بگوید یک عدد درست بود. موقعیتِ آموزش‌داده‌شده با چشم و دوربین بالا، آفست اندازه‌گیری‌شده و عدد کارخانه با همان دقت نگه داشته می‌شوند و از روی نگه‌داری از هم جدا نمی‌شوند؛ برگرداندن یک نسخه چیزی را دوباره اندازه نمی‌گیرد و فقط به اندازهٔ همان روز درست است. این کارت ماشین را حرکت نمی‌دهد، چیزی را به گانتری یا بردها نمی‌فرستد و عملکرد ایمنی نیست.</div>
+        <div class="toolbar">
+          <div class="field"><label class="fl" for="histFile">فایل</label>
+            <select id="histFile" class="fi" onchange="histFileChanged()">
+              <option value="feeders.json">فیدرها (feeders.json)</option>
+              <option value="cycle.json">تنظیمات چرخه (cycle.json)</option>
+              <option value="nozzle-calibration.json">آفست نازل‌ها (nozzle-calibration.json)</option>
+              <option value="job.json">کار جاری (job.json)</option>
+            </select></div>
+        </div>
+        <div class="note" id="histCurrent"></div>
+        <div id="histVersions" class="hist-list"></div>
+        <div id="histDiff"></div>
+        <div class="note" id="histMsg" role="status" aria-live="polite"></div>
+        <div class="note">صادر کردن یک فایل JSON از همین چهار فایل می‌سازد (با سربرگ: قاب فعلی گانتری، زمان UTC، نسخه‌ها و هش SHA-256 هر بخش) تا بایت‌به‌بایت نگه داشته یا بررسی شود. وارد کردن (import) ساخته نشده است.</div>
+      </div>
     </div>
 
     <!-- ======================= TRACEABILITY / PLACEMENT IMAGES ======================= -->
@@ -3522,6 +3569,21 @@ const REFUSAL_CODE_FA = {
   job_changed_elsewhere: 'کار روی دیسک دیگر همان نسخه‌ای نیست که این صفحه خوانده یا نوشته بود (پنجرهٔ دیگری یا کسی آن را عوض کرده)، پس ذخیره انجام نشد و آنچه روی دیسک است دست نخورد. ذخیرهٔ خودکار خاموش شد. «بارگذاری نسخهٔ دیسک» کار آنجا را می‌آورد، یا «جایگزینی با نسخهٔ این صفحه» کار این صفحه را می‌نویسد و نسخهٔ دیسک پیش از آن در jobs/.kept نگه داشته می‌شود (و اگر نگه‌داشتنش نشود، چیزی نوشته نمی‌شود).',
   job_write_failed: 'روی دیسک نوشته یا تغییر داده نشد (دیسک پر یا فایل قفل است، یا پوشه نوشتنی نیست). فایل قبلی همان‌طور که بود ماند. اگر ذخیرهٔ کار بود: کار این صفحه هنوز روی صفحه است؛ صفحه را نبندید، مشکل دیسک را برطرف کنید و دوباره ذخیره کنید (ذخیرهٔ خودکار هم خودش دوباره تلاش می‌کند). اگر تغییر نام یا حذف بود: مشکل را برطرف کنید و فقط همان را دوباره امتحان کنید.',
   job_keep_failed: 'نسخهٔ نگه‌داری (jobs/.kept) ساخته نشد، پس برای اینکه چیزی گم نشود کار انجام نشد: نه باز شد، نه حذف شد، نه تغییر نام داد، نه جایگزین شد. جای خالی دیسک و نوشتنی بودن پوشهٔ jobs را بررسی کنید؛ اگر فایل job.json قفل است یا از ۸ مگابایت بزرگ‌تر است، آن را دستی جابه‌جا کنید؛ بعد دوباره امتحان کنید.',
+  // P3 (2026-11-11): the history of the saved position files (data-history/) and the restore of one version. Each says what was refused, what was left as it was, and what clears it.
+  history_copy_failed: 'نسخهٔ فایلِ قبلی در پوشهٔ data-history نگه داشته نشد (دیسک پر است، پوشه نوشتنی نیست یا فایل قفل است)، پس برای اینکه چیزی گم نشود نوشتن انجام نشد و فایل همان‌طور که بود ماند. رفع: جای خالی و اجازهٔ نوشتن پوشهٔ data-history کنار سرور را ببینید (علت دقیق در پیغام انگلیسی پایین است)، بعد دوباره امتحان کنید.',
+  history_file_unknown: 'این فایل جزو فایل‌هایی نیست که تاریخچه‌اش نگه داشته می‌شود (feeders.json، cycle.json، nozzle-calibration.json، job.json یا یک کار نام‌دار) و چیزی خوانده یا نوشته نشد. فهرست را دوباره بخوانید و فایل را از خود کارت انتخاب کنید.',
+  history_version_not_found: 'این نسخه در تاریخچه نیست (شاید هرس شده یا از دیسک پاک شده) و چیزی خوانده یا نوشته نشد. فهرست نسخه‌ها را دوباره بخوانید.',
+  history_version_unreadable: 'فایل این نسخه از دیسک خوانده نشد (قفل است یا خراب)، پس مقایسه یا برگرداندنی انجام نشد و چیزی نوشته نشد. دوباره امتحان کنید؛ اگر ادامه داشت، فایل را در پوشهٔ data-history ببینید.',
+  history_version_invalid: 'این نسخه امروز به‌عنوان فایل ذخیره‌شده پذیرفته نمی‌شود: همان بررسی‌هایی که هنگام ذخیرهٔ عادی همین فایل انجام می‌شود آن را رد می‌کند (علت در پیغام انگلیسی پایین است). برنگردانده شد و فایل فعلی همان‌طور که بود ماند. رفع: نسخهٔ دیگری را انتخاب کنید.',
+  history_expect_invalid: 'درخواست برگرداندن «شمارهٔ نسخهٔ فایلی که به شما نشان داده شد» را درست نداشت و چیزی نوشته نشد. صفحه را تازه کنید و تفاوت را دوباره ببینید.',
+  history_stale: 'فایل فعلی بعد از نشان دادن تفاوت عوض شده است (پنجرهٔ دیگری یا یک ذخیره)، پس چیزی برنگردانده شد. رفع: تفاوت را دوباره ببینید (کارت خودش دوباره می‌خواند) و اگر هنوز می‌خواهید، دوباره برگردانید.',
+  history_live_unreadable: 'فایل فعلی خوانده نشد، پس نمی‌شد پیش از برگرداندن نسخه‌ای از آن نگه داشت و چیزی نوشته نشد. رفع: فایل قفل یا خراب است؛ آزادش کنید یا دستی کنار بگذارید (مثلاً به .bak)، بعد دوباره برگردانید.',
+  history_restore_run_active: 'یک اجرای تولید ماشین را نگه داشته است (در حال اجرا، در حال مکث‌شدن یا مکث‌شده) و فایلی که اجرا با آن شروع شده نباید زیر دستش عوض شود. چیزی برنگردانده شد. مکث همه‌چیز را آزاد نمی‌کند. رفع: اجرا را تمام کنید یا با «پایان این اجرا» ببندید، بعد برگردانید.',
+  history_restore_measured_to_seed: 'این نسخه برنگردانده شد: آفست اندازه‌گیری‌شده یا دستیِ یک نازل را که اکنون در فایل است دقیقاً به عدد کارخانه برمی‌گرداند، و «ذخیرهٔ کالیبراسیون» هم همین را رد می‌کند (nozzle_measured_to_seed). هیچ راهی عمداً عدد کارخانه را روی یک اندازه‌گیری برنمی‌گرداند. چیزی نوشته نشد. رفع: نسخه‌ای را انتخاب کنید که آن نازل در آن عدد کارخانه نیست، یا نازل را دوباره اندازه بگیرید؛ اگر واقعاً عدد کارخانه را می‌خواهید، فایل را دستی ویرایش کنید.',
+  history_internal_error: 'سرور در خواندن یا مقایسهٔ تاریخچه (یا در میانهٔ برگرداندن) به خطای غیرمنتظره خورد؛ خطا گرفته شد و اجرایی را که شاید مکث شده باشد نایستاند. اگر خواندن یا مقایسه بود چیزی نوشته نشد. اگر برگرداندن بود معلوم نیست تا کجا رسید: «فایل فعلی» و فهرست نسخه‌ها را در همین کارت ببینید و پیش از دوباره امتحان کردن مطمئن شوید فایل همان است که می‌خواهید (علت در پیغام انگلیسی پایین است).',
+  history_restore_motion: 'ماشین ARM است و یک حرکت گانتری هنوز بررسی می‌شود یا یک نازل پایین یا در حرکت به حساب می‌آید، پس چیزی برنگردانده شد. رفع: صبر کنید تمام شود یا STOP بزنید و نازل را بالا ببرید، بعد دوباره برگردانید.',
+  history_restore_write_failed: 'نوشتن نسخه روی فایل ناموفق بود (دیسک پر است یا فایل قفل است) و فایل همان‌طور که بود ماند. فایل فعلی پیش از آن در تاریخچه نگه داشته شده است. رفع: دیسک و قفل فایل را ببینید و دوباره امتحان کنید.',
+  history_restore_unreadable: 'نسخه نوشته شد ولی فایل بعد از آن همان‌طور که سرور می‌خواند خوانده نشد، پس سرور فایل را به حالت پیشین برگرداند (علت در پیغام انگلیسی پایین است). رفع: نسخهٔ دیگری را امتحان کنید.',
 };
 
 // The nozzle list a server refusal names, as Persian (plan step 13): "3 (raise not sent, last height 33 mm)" and "3 (moving, 0 mm)"
@@ -3840,6 +3902,9 @@ const REFUSAL_FA = [
 ];
 // A refusal's code, when the answer carries one (plan step 8), is read before its English text.
 function translateRefusal(msg, code) {
+  // P3: a write refused because the file it replaces could not be copied into data-history first (Add-HistoryCopy) says so wherever the route wrapped it: the cycle routes answer it
+  // under feeders_write / cycle_write and the calibration routes after «Calibration not saved: », and those sentences alone would hide the reason.
+  if (typeof msg === 'string' && /History copy failed/.test(msg)) return REFUSAL_CODE_FA.history_copy_failed + '\n(' + msg + ')';
   if (code && Object.prototype.hasOwnProperty.call(REFUSAL_CODE_FA, code)) return REFUSAL_CODE_FA[code] + '\n(' + msg + ')';
   for (const [re, fa] of REFUSAL_FA) {
     if (re.test(msg)) return (typeof fa === 'function' ? fa(msg) : fa) + '\n(' + msg + ')';
@@ -14877,7 +14942,8 @@ function renderFidCard() {
 //     Autosave is OFF until that read is over: an empty page must never overwrite a saved job.
 // WHAT IS KEPT. Every write on the server keeps the previous content (.bak), a delete and an open over unsaved work keep a copy under jobs/.kept; a save that
 // carries `base` (the revision this page last read or wrote) is refused when the disk is no longer that revision (another window saved): the page then stops
-// autosaving and asks. History comes with P3; until then .bak and .kept are all there is.
+// autosaving and asks. P3 adds the HISTORY: the server copies each of these files into data-history/ before it replaces it, and the card «تاریخچهٔ نسخه‌ها» (HIST block, settings view of the records tab)
+// lists, compares, restores and exports; .bak and .kept stay as they were.
 // THE ORIGIN'S FRAME. When the board origin is taught the page records WHICH datum the gantry counter was in (board_origin.frame: datum_id, datum_source,
 // taught_at), so that a later page, or the same page after a Reset, can ask whether the origin is still in the frame in force. The comparison is the page's
 // ONE comparison (datumFrameVerdict, the DFR block): never a refusal, never a re-basing. A job saved before this carries no frame and says «مرجع نامعلوم».
@@ -15571,7 +15637,7 @@ async function jobRename(i) {
 async function jobDelete(i) {
   const name = jobListedName(i);
   if (name === '' || JOB.op) return false;
-  if (!confirm(`کار «${name}» حذف شود؟\nفایلش پاک نمی‌شود: یک نسخه از آن (و از .bakش) در jobs/.kept نگه داشته می‌شود. دکمهٔ برگرداندن هنوز نیست (تاریخچه و برگرداندن در گام بعدی می‌آید)؛ تا آن موقع فقط با کپی دستی فایل از jobs/.kept به پوشهٔ jobs برمی‌گردد.`)) return false;
+  if (!confirm(`کار «${name}» حذف شود؟\nفایلش پاک نمی‌شود: یک نسخه از آن (و از .bakش) در jobs/.kept نگه داشته می‌شود. یک نسخه هم در تاریخچه (data-history) می‌ماند. برگرداندنش: در زبانهٔ «🗂️ سوابق» بخش «تنظیمات و کالیبراسیون»، کارت «تاریخچهٔ نسخه‌ها»، فایل «کار نام‌دار «${name}»» را انتخاب کنید و آخرین نسخه را برگردانید.`)) return false;
   JOB.op = true;
   try {
     await jobIdle();
@@ -15672,6 +15738,590 @@ function jobStart() {
   return jobBoot();
 }
 // === JOB END ===
+
+// === HIST BEGIN ===
+// WHAT THIS IS (P3, 2026-11-11; hamed: «a saved position stays until the user changes or recalibrates it»). The card «تاریخچهٔ نسخه‌ها» of the records tab's settings view. The SERVER keeps a copy of
+// feeders.json, cycle.json, nozzle-calibration.json, job.json and every named job BEFORE it replaces it (data-history/<file>/<UTC stamp>-<reason>.json: the newest 100 of a file and the
+// newest of each of the last 60 days; the only copy is never pruned; a copy that cannot be made REFUSES the write, and the page says so in Persian wherever that write was asked for).
+// This block only READS that history and asks the server to put one version back:
+//   GET  /api/history/files, /list?file=, /diff?file=&version=, /export     read-only
+//   POST /api/history/restore?file=&version=&expect=                        the one write: the server validates the version with the SAME checks as a normal write of that file, keeps the
+//                                                                           current file in the history first, refuses it while a run holds the machine or an armed motion is in
+//                                                                           progress, and journals it (config.changed, what = history_restore)
+// Every request goes through serverFetch with stop = true: it is a DATA request, and a STOP or a Disarm pressed meanwhile must not abort a restore half-way. Nothing here sends a datagram, moves
+// the machine, energises anything or asks a controller anything; the page's own cards are re-read afterwards with the reads they already make.
+// THE RESTORE'S QUESTION is read from a difference fetched NOW (not the one drawn earlier), and the revision sent back (expect) is that file's: what the operator confirms is the file as it is this
+// moment, and a file that changed after the question is refused by the server (history_stale), never overwritten blind.
+// job.json is the one file the PAGE also holds. A restore of it takes the job bar's own lock (JOB.op: no autosave starts, one in flight is waited for), writes the page's unsaved change into job.json
+// FIRST (so it is in the file the server then keeps in the history, and nothing the operator did is lost), and, after the server has put the version back, replaces the page's job with the
+// file exactly as «بارگذاری کار ذخیره‌شده» does. While autosave is held for a reason (a conflict, or work the page was given that the disk does not have) the restore is refused and says what clears it.
+// ⚠ WHAT HISTORY CANNOT DO. It keeps what was written; it cannot say that a number was RIGHT. A position TAUGHT by eye with the top camera (آموزش‌داده‌شده), a MEASURED offset (اندازه‌گیری‌شده) and
+// a FACTORY figure (کارخانه) are kept with the same care and are not told apart by being kept, and a restored version is only as good as it was: nothing here re-measures anything. Every position
+// carries the Home frame it was taught in; a restore does not check or correct it, and the question says so.
+// ⚠ Not a safety function, and it adds none. The standing residuals are unchanged: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three
+// controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host); racking (Y1 against
+// Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+const HIST_ROUTES = { files: '/api/history/files', list: '/api/history/list', diff: '/api/history/diff', restore: '/api/history/restore', exp: '/api/history/export' };
+const HIST_FIXED = ['feeders.json', 'cycle.json', 'nozzle-calibration.json', 'job.json'];   // the four files whose history is always listed; named jobs come from the server's list
+const HIST_SHOW_MAX = 200;   // rows of a difference drawn (the server sends at most 400 and says when it cut)
+const HIST_ASK_MAX = 8;      // changes (and warnings) named in the restore's question before «and N more»
+const HIST = {
+  files: null,       // the last /api/history/files answer
+  file: 'feeders.json',   // the file picked
+  list: null,        // the last /api/history/list answer, of HIST.file
+  sel: '',           // the version whose difference is shown
+  diff: null,        // that difference, as the server answered it (null while it is being read)
+  busy: false,       // a restore or an export is running
+  seq: 0, dseq: 0,   // the last list / difference read issued: only its answer is drawn
+  msg: { text: '', kind: '' },
+};
+
+// === HIST PURE BEGIN ===
+// The pure part: no network, no clock, no document except what it is handed. scripts/test_history_page.mjs runs this text alone with the page's faNum and esc beside it.
+const histNumOk = v => typeof v === 'number' && isFinite(v);
+const histCnt = n => histNumOk(n) ? faNum(n) : '—';
+const HIST_FILE_FA = { 'feeders.json': 'فیدرها (feeders.json)', 'cycle.json': 'تنظیمات چرخه (cycle.json)', 'nozzle-calibration.json': 'آفست نازل‌ها (nozzle-calibration.json)', 'job.json': 'کار جاری (job.json)' };
+// A file's key as a name the operator reads: the four files, or «کار نام‌دار «name»» for jobs/<name>.
+function histFileFa(key) {
+  const k = typeof key === 'string' ? key : '';
+  if (Object.prototype.hasOwnProperty.call(HIST_FILE_FA, k)) return HIST_FILE_FA[k];
+  if (k.startsWith('jobs/') && k.length > 5) return 'کار نام‌دار «' + k.slice(5) + '»';
+  return k === '' ? '—' : k;
+}
+// A UTC time the server wrote («2026-11-11T08:15:30.1230000Z»), as date and seconds in Persian digits with the zone said, or «نامعلوم».
+function histWhenFa(at) {
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/.exec(typeof at === 'string' ? at : '');
+  return m ? faNum(m[1] + ' ' + m[2]) + ' UTC' : 'نامعلوم';
+}
+// A version's stamp («20261111T081530123Z», or lower case inside a reason) as the same text.
+function histStampFa(s) {
+  const m = /^(\d{4})(\d{2})(\d{2})t(\d{2})(\d{2})(\d{2})\d{3}z$/i.exec(typeof s === 'string' ? s : '');
+  return m ? histWhenFa(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}`) : 'نامعلوم';
+}
+function histSizeFa(n) { return histNumOk(n) && n >= 0 ? (n < 1024 ? faNum(Math.round(n)) + ' بایت' : faNum(Math.max(1, Math.round(n / 1024))) + ' KB') : '—'; }
+// The reasons the server writes into a copy's name (the route that wrote, or what changed), in Persian; '' for one this page does not know (the row then shows the reason as it is).
+const HIST_REASON_FA = {
+  'api-feeder-teach': 'یاد دادن فیدر', 'api-feeder-depth': 'عمق برداشت فیدر', 'api-feeder-set': 'تنظیم فیدر',
+  'api-cycle-board-touch': 'ثبت نقطهٔ برد', 'api-cycle-board-clear': 'پاک کردن نقطه‌های برد', 'api-cycle-tip': 'ثبت نوک نازل', 'api-cycle-package': 'ضخامت پکیج',
+  'api-cycle-reject-set-here': 'ثبت جای ریجکت', 'api-cycle-reject-drop-depth': 'عمق ریجکت', 'api-cycle-z-timing-set': 'زمان‌بندی Z', 'api-cycle-set': 'تنظیم چرخه', 'run-first-done': 'پایان اولین اجرای کار',
+  'api-calibration-save': 'ذخیرهٔ کالیبراسیون', 'api-calibration-apply-offsets': 'ثبت آفست‌های اندازه‌گیری‌شده', 'api-calibration-seed-from-factory': 'بذر از عدد کارخانه', 'api-calibration-set-cam-center': 'مرکز دوربین پایین',
+  'api-calibration-get': 'خواندن کالیبراسیون که فایل قدیمی را به قاب نازل ۱ برد',
+  'api-job-save': 'ذخیرهٔ کار', 'api-job-save-auto': 'ذخیرهٔ خودکار کار', 'api-jobs-save': 'ذخیرهٔ کار با نام', 'api-jobs-load': 'باز کردن کار نام‌دار', 'deleted': 'حذف کار نام‌دار', 'write': 'نوشتن',
+};
+function histReasonFa(reason) {
+  const r = typeof reason === 'string' ? reason : '';
+  let m = /^before-restore-(\d{8}t\d{9}z)$/i.exec(r);
+  if (m) return 'پیش از برگرداندن نسخهٔ ' + histStampFa(m[1]);
+  m = /^restore-(\d{8}t\d{9}z)$/i.exec(r);
+  if (m) return 'برگرداندن نسخهٔ ' + histStampFa(m[1]);
+  return Object.prototype.hasOwnProperty.call(HIST_REASON_FA, r) ? HIST_REASON_FA[r] : '';
+}
+const histZSrcFa = s => s === 'assumed' ? 'فرضی' : s === 'measured' ? 'اندازه‌گیری‌شده' : String(s);
+// The words a source field holds (xy_source, depth_source, offset_source's key words, z_timing.source, ...), in Persian. A word not here is shown as the file wrote it, never as a guess; a value is always shown with its raw word too.
+const HIST_SRC_FA = {
+  assumed: 'فرضی، اندازه‌گیری نشده', legacy: 'از نرم‌افزار قدیمی', nominal: 'اسمی، اندازه‌گیری نشده', vendor: 'مثل نرم‌افزار کارخانه', measured: 'اندازه‌گیری‌شده', operator: 'از شما', touch: 'از لمس نازل',
+  taught_topcam: 'آموزش‌داده‌شده با دوربین بالا', bottom_focus: 'از فوکوس دوربین پایین', switch_home: 'Home روی سنسورها', corner_manual: 'گوشهٔ دستی', mark: 'علامت مرجع',
+};
+// What a row's time and reason ARE: the copy is the file as it was BEFORE the write that replaced it, so the time is that write's and the reason names it (P3 fix round, 2026-11-12).
+const histBeforeFa = at => 'پیش از تغییرِ ' + histWhenFa(at);
+const HIST_REASON_LBL = 'تغییری که جایش را گرفت: ';
+// What a version (or the file now) holds, as counts, in Persian. kind: feeders | cycle | calibration | job | named_job; s: the server's summary ({ readable, ... }).
+function histSummaryFa(kind, s) {
+  if (s && typeof s === 'object' && s.skipped === true) return 'شمرده نشد';
+  if (!s || typeof s !== 'object' || s.readable !== true) return 'خوانده نشد (متن JSON درست نیست)';
+  if (kind === 'feeders') return `${histCnt(s.feeders)} فیدر، ${histCnt(s.taught)} آموزش‌داده‌شده` + (histNumOk(s.depth_set) && s.depth_set > 0 ? `، ${histCnt(s.depth_set)} با عمق برداشت` : '');
+  if (kind === 'calibration') {
+    return `${histCnt(s.nozzles)} نازل: ${histCnt(s.measured)} اندازه‌گیری‌شده، ${histCnt(s.factory)} کارخانه` + (histNumOk(s.reference) && s.reference > 0 ? `، ${histCnt(s.reference)} نازل مرجع X/Y (آفستش طبق تعریف صفر است)` : '') + (histNumOk(s.other) && s.other > 0 ? `، ${histCnt(s.other)} نه این و نه آن (دستی یا ناقص)` : '');
+  }
+  if (kind === 'cycle') {
+    return `${histCnt(s.board_points)} نقطهٔ برد، ${histCnt(s.tips)} نوک نازل، ` + (s.reject_taught ? 'جای ریجکت آموزش‌داده‌شده' : 'بدون جای ریجکت') + (s.z_timing_source ? '، زمان‌بندی Z: ' + histZSrcFa(s.z_timing_source) : '');
+  }
+  return `${histCnt(s.parts)} قطعه، مبدأ برد ` + (s.origin ? 'آموزش‌داده‌شده' : 'ندارد') + `، ${histCnt(s.fiducials)} مارک` + (s.name ? '، فایل ' + s.name : '');
+}
+const HIST_GROUP_FA = { feeders: 'فیدر', nozzles: 'نازل', tips: 'نوک نازل', packages: 'پکیج', components: 'قطعه' };
+const HIST_SECTION_FA = {
+  board: 'نقطه‌های برد', reject: 'جای ریجکت', z_timing: 'زمان‌بندی Z', r_timing: 'زمان‌بندی R', board_origin: 'مبدأ برد', panel: 'پنل', fiducials: 'مارک‌ها', top_link: 'لینک دوربین بالا', offset_frame: 'قاب آفست',
+  ref_nozzle: 'نازل مرجع', blow: 'پاف هوا', name: 'نام کار', slot: 'نام کار نام‌دار', flip_x: 'قلب X', flip_y: 'قلب Y', saved_at: 'زمان ذخیره', version: 'نسخهٔ قالب فایل',
+  place_press_mm: 'فشار گذاشتن روی برد', pick_bite_mm: 'فشار برداشتن روی قطعه', hover_mm: 'ارتفاع شناور', dwell: 'مکث پس از وکیوم و گذاشتن', head_reset_keeps_held: 'ریست هد قطعهٔ نگه‌داشته را نگه می‌دارد',
+  console_presence_pause: 'مکث وقتی کنسول اپراتور حاضر نیست', first_run_done: 'اجرای اول انجام‌شده', bottom_camera_center: 'مرکز دوربین پایین', last_updated: 'زمان آخرین به‌روزرسانی',
+};
+const HIST_FIELD_FA = {
+  x_mm: 'X (mm)', y_mm: 'Y (mm)', pick_depth_mm: 'عمق برداشت (mm)', offset_x_mm: 'آفست X (mm)', offset_y_mm: 'آفست Y (mm)', calibrated: 'اندازه‌گیری‌شده', delta_mm: 'اختلاف (mm)', thickness_mm: 'ضخامت (mm)',
+  source: 'منبع', taught_at: 'زمان آموزش', x: 'X', y: 'Y', rot: 'زاویه', ref: 'نام', val: 'مقدار', pkg: 'پکیج', feeder: 'فیدر', nozzle: 'نازل', skip: 'ردشده', side: 'سمت', verified: 'تأییدشده',
+  xy_source: 'منبع X و Y', datum_source: 'منبع مرجع (datum)', datum_id: 'شناسهٔ مرجع (datum)', depth_source: 'منبع عمق', depth_nozzle: 'نازلِ اندازهٔ عمق', depth_delta_mm: 'اختلاف عمق (mm)', depth_at: 'زمان ثبت عمق',
+  pocket_angle_deg: 'زاویهٔ جیب (درجه)', pocket_angle_source: 'منبع زاویهٔ جیب', interval_ms: 'فاصلهٔ ضربه (ms)', interval_source: 'منبع فاصلهٔ ضربه', tape_settle_ms: 'زمان آرام‌گرفتن نوار (ms)', tape_settle_source: 'منبع زمان آرام‌گرفتن',
+  kind: 'نوع فیدر', advance: 'جلو رفتن نوار', advance_source: 'منبع جلو رفتن نوار', enabled: 'فعال', offset_source: 'منبع آفست', focus_z_steps: 'فوکوس Z (گام)', tip_type: 'نوع نوک', certified_0201: 'گواهی‌شده برای 0201', last_cal: 'زمان آخرین کالیبراسیون',
+  wobble_um: 'لنگی (µm)', wobble_phase_deg: 'فاز لنگی (درجه)', letter: 'حرف نازل', id: 'شمارهٔ نازل', base_ms: 'زمان پایه (ms)', ms_per_mm: 'ms برای هر mm', ms_per_deg: 'ms برای هر درجه', mm: 'مقدار (mm)', pick_ms: 'مکث پس از وکیوم برداشتن (ms)',
+  place_ms: 'مکث پس از گذاشتن (ms)', ms: 'زمان (ms)', margin_mm: 'حاشیهٔ برد (mm)', drop_depth_mm: 'عمق ریختن (mm)', depth_mm: 'عمق (mm)', offset_measured: 'آفست اندازه‌گیری‌شده بود', at: 'زمان ثبت', job: 'کار', set_by_operator: 'ثبت‌شده توسط اپراتور',
+  points: 'نقطه‌های برد', frame: 'قاب', air: 'اجرای هوایی', pick_to_reject: 'برداشت تا ریجکت', production: 'اجرای تولید', _note: 'یادداشت',
+};
+// A value of a difference as text. Numbers keep their Latin digits, exactly as the file holds them (a coordinate is read and compared as written).
+function histValFa(v) {
+  if (v === null || v === undefined) return 'خالی (null)';
+  if (typeof v === 'boolean') return v ? 'بله' : 'خیر';
+  if (typeof v === 'number') return isFinite(v) ? String(v) : '؟';
+  const s = String(v);
+  return s.length > 80 ? s.slice(0, 77) + '…' : s;
+}
+// A value of a source field (the field's name ends in _source, or is `source`): the Persian words and the raw word beside them («آموزش‌داده‌شده با دوربین بالا (taught_topcam)»); a text that is not one of the known words is the raw text.
+function histSrcVal(field, v) {
+  const raw = histValFa(v);
+  if (typeof v !== 'string' || !(field === 'source' || /_source$/.test(String(field)))) return raw;
+  return Object.prototype.hasOwnProperty.call(HIST_SRC_FA, v) ? HIST_SRC_FA[v] + ' (' + raw + ')' : raw;
+}
+// One change of a difference as { who, field, kind, kindFa, cur, ver }: who is the thing it is about («فیدر ۱۲»), field the field's name as the file has it, fieldFa its Persian name or ''.
+// cur is the value now, ver the value in the version; a thing that is not on one side says so instead of a value.
+function histChangeRow(ch) {
+  const c = (ch && typeof ch === 'object') ? ch : {};
+  const g = typeof c.group === 'string' ? c.group : '';
+  const id = typeof c.id === 'string' ? c.id : '';
+  const f = typeof c.field === 'string' ? c.field : '';
+  const kind = c.kind === 'added' || c.kind === 'removed' ? c.kind : 'changed';
+  let who;
+  if (Object.prototype.hasOwnProperty.call(HIST_GROUP_FA, g) && id !== '') who = HIST_GROUP_FA[g] + ' ' + (/^\d+$/.test(id) && g !== 'packages' ? faNum(id) : id);
+  else if (Object.prototype.hasOwnProperty.call(HIST_SECTION_FA, g)) who = HIST_SECTION_FA[g];
+  else who = typeof c.path === 'string' && c.path !== '' ? c.path : (g !== '' ? g : '—');
+  const last = f.split('.').pop();
+  const has = k => Object.prototype.hasOwnProperty.call(HIST_FIELD_FA, k);
+  return {
+    who, field: f, fieldFa: has(f) ? HIST_FIELD_FA[f] : (has(last) ? HIST_FIELD_FA[last] : ''), kind,
+    kindFa: kind === 'added' ? 'در نسخه هست و افزوده می‌شود' : kind === 'removed' ? 'در نسخه نیست و پاک می‌شود' : 'تغییر',
+    cur: kind === 'added' ? '— (ندارد)' : histSrcVal(last, c.current), ver: kind === 'removed' ? '— (ندارد)' : histSrcVal(last, c.version),
+  };
+}
+// The line a change is in the restore's question: «فیدر ۱۲ — X (mm): 106.5 ← 101.5» (now ← in the version).
+function histChangeLine(ch) {
+  const r = histChangeRow(ch);
+  return `${r.who}${r.field !== '' ? ' — ' + (r.fieldFa || r.field) : ''}: ${r.cur} ← ${r.ver}`;
+}
+// A warning of a difference (what a restore would take away that somebody TAUGHT or MEASURED, or set by hand), in Persian. One sentence for every kind the server can raise
+// (Get-HistoryWarnings); scripts/test_history_page.mjs reads the kinds from the server's text, so a kind added there without a sentence here fails there.
+const histNozList = a => (Array.isArray(a) ? a : []).map(n => histCnt(n)).join('، ');
+function histBecomesFa(b) { return b === 'factory' ? 'عدد کارخانه' : b === 'other' ? 'مقداری که نه اندازه‌گیری‌شده است و نه کارخانه' : 'بدون ردیف (در آن نسخه ردیفی برای این نازل نیست)'; }
+function histWarnFa(w) {
+  const o = (w && typeof w === 'object') ? w : {};
+  const k = o.kind;
+  if (k === 'taught_lost') return `فیدر ${histCnt(o.feeder)}: موقعیت آموزش‌داده‌شدهٔ فعلی در این نسخه نیست و از فایل می‌رود.`;
+  if (k === 'taught_moved') return `فیدر ${histCnt(o.feeder)}: موقعیت آموزش‌داده‌شدهٔ فعلی به جای دیگری برمی‌گردد.`;
+  if (k === 'measured_lost') {
+    // Nozzle 1 is the X/Y REFERENCE: its offset is 0, 0 by definition, so only the focus (calibrated) is what was measured and goes.
+    if (o.xy_reference === true) return `نازل ${histCnt(o.nozzle)} (مرجع X/Y؛ آفستش طبق تعریف صفر است): علامت «اندازه‌گیری‌شده» و فوکوس اندازه‌گیری‌شدهٔ فعلی از فایل می‌رود و می‌شود: ${histBecomesFa(o.becomes)}.`;
+    return `نازل ${histCnt(o.nozzle)}: آفست اندازه‌گیری‌شدهٔ فعلی از فایل می‌رود و می‌شود: ${histBecomesFa(o.becomes)}.`;
+  }
+  if (k === 'measured_moved') {
+    if (o.xy_reference === true) return `نازل ${histCnt(o.nozzle)} (مرجع X/Y؛ آفستش طبق تعریف صفر است): فوکوس (یا آفست) اندازه‌گیری‌شدهٔ فعلی با مقدار اندازه‌گیری‌شدهٔ دیگرِ این نسخه عوض می‌شود؛ فعلی‌اش از فایل می‌رود.`;
+    return `نازل ${histCnt(o.nozzle)}: آفست یا فوکوس اندازه‌گیری‌شدهٔ فعلی با اندازه‌گیری دیگرِ این نسخه عوض می‌شود؛ فعلی‌اش از فایل می‌رود.`;
+  }
+  if (k === 'offset_replaced') return `نازل ${histCnt(o.nozzle)}: آفستی که با منبعی جز فایل کارخانه ثبت شده (دست‌ساز یا از یک ثبت دیگر؛ علامت «اندازه‌گیری‌شده» ندارد) از فایل می‌رود و می‌شود: ${histBecomesFa(o.becomes)}.`;
+  if (k === 'board_points_lost') return `نقطه‌های برد: ${histCnt(o.lost)} نقطه از ${histCnt(o.now)} نقطهٔ ثبت‌شدهٔ فعلی در این نسخه نیست و از فایل می‌رود (این نسخه ${histCnt(o.version)} نقطه دارد).`;
+  if (k === 'reject_lost') return 'جای ریجکت آموزش‌داده‌شدهٔ فعلی در این نسخه نیست و از فایل می‌رود (تا دوباره آموزش ندهید، قطعهٔ ردشده جایی برای ریخته شدن ندارد).';
+  if (k === 'reject_moved') return 'جای ریجکت آموزش‌داده‌شدهٔ فعلی (یا عمق ریختنش) به مقدار دیگری برمی‌گردد.';
+  if (k === 'tips_lost') return `نوک نازل ثبت‌شدهٔ فعلی برای نازل ${histNozList(o.nozzles)} در این نسخه نیست و از فایل می‌رود.`;
+  if (k === 'tips_moved') return `اختلاف نوک نازل ثبت‌شدهٔ فعلی برای نازل ${histNozList(o.nozzles)} به مقدار دیگری برمی‌گردد.`;
+  if (k === 'z_timing_lost') {
+    const b = o.becomes === '' || o.becomes === undefined || o.becomes === null ? 'بدون زمان‌بندی Z در آن نسخه' : (Object.prototype.hasOwnProperty.call(HIST_SRC_FA, o.becomes) ? HIST_SRC_FA[o.becomes] : String(o.becomes)) + ' (' + String(o.becomes) + ')';
+    return `زمان‌بندی Z اندازه‌گیری‌شدهٔ فعلی از فایل می‌رود و می‌شود: ${b}.`;
+  }
+  if (k === 'z_timing_moved') return 'زمان‌بندی Z اندازه‌گیری‌شدهٔ فعلی (زمان پایه یا ms برای هر mm) با اندازه‌گیری دیگرِ این نسخه عوض می‌شود؛ فعلی‌اش از فایل می‌رود.';
+  if (k === 'origin_lost') return 'مبدأ برد آموزش‌داده‌شدهٔ فعلی در این نسخه نیست و از کار می‌رود.';
+  if (k === 'origin_moved') return 'مبدأ برد آموزش‌داده‌شدهٔ فعلی به جای دیگری برمی‌گردد (قاب Home هر مبدأ را خودش همراه دارد؛ برگرداندن آن را بررسی نمی‌کند).';
+  if (k === 'fiducials_lost') return `مارک‌ها: ${histCnt(o.now)} مارک فعلی است و این نسخه ${histCnt(o.version)} مارک دارد؛ بقیه از کار می‌رود.`;
+  return 'هشدار ناشناخته: ' + String(k === undefined ? '' : k);
+}
+// The file now, in one line: its size, its last change and what it holds.
+function histCurrentFa(kind, cur) {
+  const c = (cur && typeof cur === 'object') ? cur : null;
+  if (!c) return '';
+  if (c.exists === false) return 'فایل فعلی: وجود ندارد.';
+  if (c.exists !== true) return '';
+  const head = `فایل فعلی: ${histSizeFa(c.bytes)}، آخرین تغییر ${histWhenFa(c.modified)}، `;
+  if (c.skipped === true) return head + 'از حدی که مقدار به مقدار خوانده می‌شود بزرگ‌تر است؛ شمرده و مقایسه نمی‌شود (درست یا خراب بودنش اینجا گفته نمی‌شود).';
+  return head + (c.readable === true ? histSummaryFa(kind, c.summary) : 'متن JSON درست نیست' + (c.why ? ' (' + c.why + ')' : ''));
+}
+// The list of versions as HTML. view: the server's list answer; selId: the version whose difference is shown.
+// A row is the file AS IT WAS BEFORE a change: «پیش از تغییرِ <time>», and the change that took its place is the reason (the copy is made just before the write that replaces it).
+function histVersionsHtml(view, selId) {
+  const v = (view && typeof view === 'object') ? view : {};
+  const vs = Array.isArray(v.versions) ? v.versions : [];
+  if (!vs.length) return '<div class="note">برای این فایل هنوز نسخه‌ای نگه داشته نشده است. نسخه از اولین باری ساخته می‌شود که فایل عوض شود (خودِ فایل فعلی تا عوض نشود نسخه نیست).</div>';
+  const kind = typeof v.file_kind === 'string' ? v.file_kind : '';
+  const readMax = (v.limits && histNumOk(v.limits.read_max_bytes)) ? v.limits.read_max_bytes : null;
+  const rows = vs.map((x, i) => {
+    const o = (x && typeof x === 'object') ? x : {};
+    const id = typeof o.id === 'string' ? o.id : '';
+    const why = histReasonFa(o.reason);
+    const cls = 'hist-row' + (id !== '' && id === selId ? ' hist-sel' : '') + (o.same_as_current === true ? ' hist-same' : '');
+    let sum = histSummaryFa(kind, o.summary);
+    if (o.read === false) {
+      sum = 'شمرده نشد' + (readMax !== null && histNumOk(o.bytes) && o.bytes > readMax ? ' (فایل بزرگ است و مقدار به مقدار خوانده نمی‌شود؛ برگرداندنش ممکن است)' : ' (در این بار نوبتش نرسید؛ «بازخوانی» را بزنید)');
+    }
+    return `<div class="${cls}" data-ver="${esc(id)}"><span class="hist-when">پیش از تغییرِ <bdi>${esc(histWhenFa(o.at))}</bdi></span>` +
+      `<small class="hist-meta">${esc(HIST_REASON_LBL)}${why !== '' ? esc(why) + ' · ' : ''}<bdi>${esc(String(o.reason === undefined ? '' : o.reason))}</bdi> · ${esc(histSizeFa(o.bytes))} · ${esc(sum)}${o.same_as_current === true ? ' · همان فایل فعلی' : ''}</small>` +
+      `<span class="hist-acts"><button type="button" class="btn btn-xs" onclick="histPick(${i})">مقایسه با فایل فعلی</button></span></div>`;
+  }).join('');
+  let tail = '';
+  if (v.truncated === true) tail += `<div class="note job-warn">فقط ${histCnt(vs.length)} نسخهٔ تازه‌تر از ${histCnt(v.count)} نسخه نشان داده شد؛ قدیمی‌ترها هنوز روی دیسک‌اند.</div>`;
+  if (histNumOk(v.unread) && v.unread > 0) tail += `<div class="note job-warn">برای اینکه سرور برای STOP و وضعیت آزاد بماند، در هر بار فقط تعدادی نسخه خوانده و شمرده می‌شود؛ ${histCnt(v.unread)} نسخه شمرده نشد. «بازخوانی» چند تای دیگر را می‌شمارد؛ «مقایسه با فایل فعلی» برای هر نسخه خودش آن را می‌خواند.</div>`;
+  return rows + tail;
+}
+// The difference of one version to the file now, as HTML: what it is, the notes that decide whether it can be put back, the warnings, the changes and the restore button.
+// diff: the server's answer (null while it is read); opts: { busy, loading }.
+function histDiffHtml(diff, opts) {
+  const o = opts || {};
+  if (o.loading || !diff || typeof diff !== 'object') return '<div class="note">در حال خواندن تفاوت…</div>';
+  const kind = typeof diff.file_kind === 'string' ? diff.file_kind : '';
+  const ver = (diff.version && typeof diff.version === 'object') ? diff.version : {};
+  const cur = (diff.current && typeof diff.current === 'object') ? diff.current : {};
+  const parts = [];
+  const why = histReasonFa(ver.reason);
+  parts.push(`<div><b>فایل پیش از تغییرِ <bdi>${esc(histWhenFa(ver.at))}</bdi> در برابر فایل فعلی</b> <small class="hist-meta">${esc(HIST_REASON_LBL)}${why !== '' ? esc(why) + ' · ' : ''}<bdi>${esc(String(ver.reason === undefined ? '' : ver.reason))}</bdi></small></div>`);
+  parts.push(`<div class="note">در این نسخه: ${esc(histSummaryFa(kind, ver.summary))}</div>`);
+  const nowLine = histCurrentFa(kind, cur);
+  if (nowLine !== '') parts.push(`<div class="note">${esc(nowLine)}</div>`);
+  if (diff.can_restore !== true && diff.restore_code === 'history_restore_measured_to_seed') {
+    parts.push(`<div class="warn-note">⛔ این نسخه برگردانده نمی‌شود: آفست اندازه‌گیری‌شده یا دستیِ یک نازل را که اکنون در فایل است دقیقاً به عدد کارخانه برمی‌گرداند، و «ذخیرهٔ کالیبراسیون» هم همین را رد می‌کند (${esc(String(diff.restore_problem || ''))}). رفع: نسخه‌ای را انتخاب کنید که آن نازل در آن عدد کارخانه نیست، یا نازل را دوباره اندازه بگیرید. اگر واقعاً عدد کارخانه را می‌خواهید، فایل را دستی ویرایش کنید؛ این راه عمداً از این کارت باز نیست.</div>`);
+  } else if (diff.can_restore !== true) {
+    parts.push(`<div class="warn-note">این نسخه برگردانده نمی‌شود: امروز به‌عنوان فایل ذخیره‌شده پذیرفته نمی‌شود (${esc(String(diff.restore_problem || ''))}). رفع: نسخهٔ دیگری را انتخاب کنید.</div>`);
+  } else if (diff.identical === true) {
+    parts.push('<div class="note job-ok">این نسخه بایت‌به‌بایت همان فایل فعلی است؛ چیزی برای برگرداندن نیست.</div>');
+  }
+  if (cur.exists === true && cur.readable === false && diff.identical !== true) {
+    parts.push('<div class="warn-note">فایل فعلی متن JSON درست نیست، پس تفاوتِ مقدار به مقدار نشان داده نمی‌شود. برگرداندن ممکن است و بایت‌های فایل فعلی پیش از آن در تاریخچه نگه داشته می‌شود.</div>');
+  }
+  const warns = Array.isArray(diff.warnings) ? diff.warnings : [];
+  if (warns.length) parts.push('<div class="warn-note">⚠ برگرداندن این نسخه چیزهایی را که اکنون در فایل است از آن می‌برد:<ul class="hist-warns">' + warns.map(w => '<li>' + esc(histWarnFa(w)) + '</li>').join('') + '</ul></div>');
+  if (diff.validated === false) parts.push('<div class="note job-warn">این نسخه آن‌قدر بزرگ است که پیش از برگرداندن اینجا بررسی نشد؛ سرور هنگام برگرداندن آن را با همان بررسی‌های ذخیرهٔ عادی می‌سنجد و اگر نپذیرد چیزی نمی‌نویسد (آن‌وقت علتش گفته می‌شود).</div>');
+  if (diff.too_large === true) parts.push('<div class="note job-warn">دو فایل از حدی که مقدار به مقدار مقایسه می‌شود بزرگ‌ترند؛ تفاوت نشان داده نمی‌شود و هشدار «چه چیز از دست می‌رود» هم حساب نشده است. برگرداندن کل فایل را با این نسخه جایگزین می‌کند.</div>');
+  const ch = Array.isArray(diff.changes) ? diff.changes : [];
+  if (diff.compared === true && ch.length === 0 && diff.identical !== true) parts.push('<div class="note">هیچ مقداری فرق ندارد؛ فقط قالب فایل (فاصله‌ها، پایان خط یا نشانهٔ BOM) فرق دارد.</div>');
+  if (ch.length) {
+    const shown = ch.slice(0, HIST_SHOW_MAX);
+    const rows = shown.map(c => {
+      const r = histChangeRow(c);
+      return `<tr><td>${esc(r.who)}${r.field !== '' ? ' — ' + (r.fieldFa !== '' ? esc(r.fieldFa) + ' ' : '') + '<bdi class="j-ltr">' + esc(r.field) + '</bdi>' : ''}</td><td>${esc(r.kindFa)}</td><td class="hist-num">${esc(r.cur)}</td><td class="hist-num">${esc(r.ver)}</td></tr>`;
+    }).join('');
+    parts.push(`<div class="note">${histCnt(diff.total_changes)} تغییر` + (histNumOk(diff.total_changes) && diff.total_changes > shown.length ? ` (${histCnt(shown.length)} تای اول نشان داده شد)` : '') + '؛ «اکنون» مقدار فایل فعلی است و «در نسخه» مقداری که بعد از برگرداندن می‌ماند.</div>');
+    parts.push(`<div class="j-table-wrap"><table class="j-table"><thead><tr><th>چه چیزی</th><th>چه می‌شود</th><th>اکنون</th><th>در نسخه</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+    if (diff.truncated === true) parts.push('<div class="note job-warn">تعداد تغییرها از حد گذشت و بقیه نشان داده نشد؛ پرسشِ برگرداندن هم همین را می‌گوید.</div>');
+  }
+  const can = diff.can_restore === true && diff.identical !== true && !o.busy;
+  parts.push(`<div class="toolbar"><button type="button" class="btn btn-warn" id="histRestoreBtn" onclick="histRestore()"${can ? '' : ' disabled'}>↩ برگرداندن این نسخه…</button></div>`);
+  return `<div class="hist-diff">${parts.join('')}</div>`;
+}
+// The question asked before a version is put back. file: the key; diff: the difference fetched just now; ctx: { slot, count } of the page's job (for job.json and the named job it came from).
+// It names what changes (the first HIST_ASK_MAX changes, with the old and the new number), what TAUGHT or MEASURED value would go, and what is kept; it never says more than the server does.
+function histConfirmText(file, diff, ctx) {
+  const d = (diff && typeof diff === 'object') ? diff : {};
+  const c = (ctx && typeof ctx === 'object') ? ctx : {};
+  const ver = (d.version && typeof d.version === 'object') ? d.version : {};
+  const lines = [`«${histFileFa(file)}» همان‌طور که پیش از تغییرِ ${histWhenFa(ver.at)} بود برگردانده شود؟`];
+  const why = histReasonFa(ver.reason);
+  lines.push(`(این نسخه فایل را پیش از آن تغییر نشان می‌دهد، نه بعد از آن` + (why !== '' ? `؛ تغییری که جایش را گرفت: ${why}` : '') + ')');
+  lines.push('');
+  const ch = Array.isArray(d.changes) ? d.changes : [];
+  if (d.validated === false) lines.push('این نسخه آن‌قدر بزرگ است که پیش از این پرسش بررسی نشد؛ سرور هنگام برگرداندن با همان بررسی‌های ذخیرهٔ عادی می‌سنجدش و اگر نپذیرد چیزی نمی‌نویسد.');
+  if (d.too_large === true) lines.push('فایل‌ها از حدی که مقدار به مقدار مقایسه می‌شود بزرگ‌ترند؛ کل فایل با این نسخه جایگزین می‌شود و تفاوتش و اینکه چه چیز آموزش‌داده‌شده یا اندازه‌گیری‌شده‌ای از دست می‌رود را نمی‌شود نشان داد.');
+  else if (d.compared !== true) lines.push('تفاوت مقدار به مقدار خوانده نشد (فایل فعلی نیست یا درست نیست)؛ کل فایل با این نسخه جایگزین می‌شود.');
+  else if (!(histNumOk(d.total_changes) && d.total_changes > 0)) lines.push('هیچ مقداری عوض نمی‌شود؛ فقط قالب فایل فرق دارد.');
+  else {
+    lines.push(`آنچه عوض می‌شود: ${faNum(d.total_changes)} تغییر (اکنون ← در نسخه):`);
+    for (const x of ch.slice(0, HIST_ASK_MAX)) lines.push('• ' + histChangeLine(x));
+    if (d.total_changes > Math.min(ch.length, HIST_ASK_MAX)) lines.push(`… و ${faNum(d.total_changes - Math.min(ch.length, HIST_ASK_MAX))} تغییر دیگر (در جدول کارت هست)`);
+  }
+  const warns = Array.isArray(d.warnings) ? d.warnings : [];
+  if (warns.length) {
+    lines.push('');
+    for (const w of warns.slice(0, HIST_ASK_MAX)) lines.push('⚠ ' + histWarnFa(w));
+    if (warns.length > HIST_ASK_MAX) lines.push(`⚠ … و ${faNum(warns.length - HIST_ASK_MAX)} هشدار دیگر`);
+  }
+  lines.push('');
+  lines.push('فایل فعلی پیش از آن در تاریخچه (data-history) نگه داشته می‌شود؛ پس این کار را با همین کارت می‌شود برگرداند.');
+  lines.push('برگرداندن هیچ چیز را حرکت نمی‌دهد و هیچ عددی را دوباره اندازه نمی‌گیرد: نسخه فقط به اندازهٔ همان روز درست است.');
+  if (file === 'feeders.json' || file === 'cycle.json' || file === 'job.json' || (typeof file === 'string' && file.startsWith('jobs/'))) {
+    lines.push('هر موقعیت قاب Home خودش را همراه دارد؛ برگرداندن آن را بررسی یا اصلاح نمی‌کند. بعد از برگرداندن، وضعیت «مرجع» را در کارت فیدرها و کار ببینید.');
+  }
+  if (file === 'cycle.json') lines.push('مدل زمان‌بندی Z که سرور در حافظه دارد هم از نسخهٔ برگردانده‌شده خوانده می‌شود.');
+  if (file === 'job.json') lines.push(`کار روی این صفحه (${histCnt(c.count)} قطعه) با این نسخه جایگزین می‌شود؛ آنچه الان روی صفحه است پیش از آن در job.json نوشته شده و در تاریخچه می‌ماند.`);
+  if (typeof file === 'string' && file.startsWith('jobs/') && typeof c.slot === 'string' && c.slot !== '' && ('jobs/' + c.slot).toLowerCase() === file.toLowerCase()) {
+    lines.push('کار روی صفحه از همین کار نام‌دار آمده و عوض نمی‌شود، مگر دوباره بازش کنید.');
+  }
+  return lines.join('\n');
+}
+// ---- the export of the four files ----
+// The name of the downloaded file: the time the server generated the bundle, in UTC.
+function histExportName(d) {
+  const t = d && d.header && typeof d.header.generated_at_utc === 'string' ? d.header.generated_at_utc : '';
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/.exec(t);
+  return 'smt-position-files-' + (m ? `${m[1]}${m[2]}${m[3]}T${m[4]}${m[5]}${m[6]}Z` : 'unknown-time') + '.json';
+}
+// The bundle's text: the server's header and parts, nothing added or left out, indented, UTF-8 without a byte-order mark when it is saved.
+function histExportText(d) { return JSON.stringify({ header: d.header, parts: d.parts }, null, 2) + '\n'; }
+// '' when the answer has the shape of a bundle (the format, the four files in the header and in the parts), else what is wrong.
+function histExportShape(d) {
+  if (!d || typeof d !== 'object' || !d.header || typeof d.header !== 'object' || !d.parts || typeof d.parts !== 'object') return 'سربرگ یا بخش‌ها نیست';
+  if (d.header.format !== 'smt-position-files' || d.header.format_version !== 1) return 'قالب یا نسخهٔ قالب شناخته نشد';
+  if (!d.header.files || typeof d.header.files !== 'object') return 'فهرست فایل‌های سربرگ نیست';
+  for (const k of HIST_FIXED) {
+    const m = d.header.files[k], p = d.parts[k];
+    if (!m || typeof m !== 'object' || !p || typeof p !== 'object') return 'فایل ' + k + ' در سربرگ یا بخش‌ها نیست';
+    if (m.exists !== p.exists) return 'سربرگ و بخش دربارهٔ وجود ' + k + ' یکی نیستند';
+  }
+  return '';
+}
+// The bytes of one part exactly as the file held them: the byte-order mark when the part says it had one, then the text as UTF-8; or the base64 of a file that was not UTF-8 text. null when the file was not there.
+function histPartBytes(p) {
+  if (!p || p.exists !== true) return null;
+  if (p.encoding === 'base64') {
+    const bin = atob(String(p.base64 === undefined || p.base64 === null ? '' : p.base64));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  const body = new TextEncoder().encode(String(p.text === undefined || p.text === null ? '' : p.text));
+  if (p.bom !== true) return body;
+  const out = new Uint8Array(body.length + 3);
+  out[0] = 0xEF; out[1] = 0xBB; out[2] = 0xBF; out.set(body, 3);
+  return out;
+}
+const histHex = buf => Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+// Does each part hash to what the header says? '' when all do (or a file is absent on both sides), else the first that does not. subtle: crypto.subtle.
+async function histExportVerify(d, subtle) {
+  for (const k of HIST_FIXED) {
+    const m = d.header.files[k], bytes = histPartBytes(d.parts[k]);
+    if (bytes === null) continue;
+    if (m.bytes !== bytes.length) return `اندازهٔ بخش ${k} با سربرگ نمی‌خواند`;
+    if (histHex(await subtle.digest('SHA-256', bytes)) !== m.sha256) return `هش SHA-256 بخش ${k} با سربرگ نمی‌خواند`;
+  }
+  return '';
+}
+// === HIST PURE END ===
+
+// ---- the card ----
+function histEl(id) { return document.getElementById(id); }
+function histSay(text, kind) {
+  HIST.msg = { text: String(text === undefined || text === null ? '' : text), kind: kind || '' };
+  const el = histEl('histMsg');
+  if (el) { el.textContent = HIST.msg.text; el.className = 'note' + (kind ? ' job-' + kind : ''); }
+}
+async function histCall(path, opts) {
+  try { return { d: await serverFetch(path, opts || {}, jsonOr(() => null), true), err: '' }; }
+  catch (e) { return { d: null, err: String((e && e.message) || e || 'خطای شبکه') }; }
+}
+function histWhy(r) {
+  if (r.d && r.d.error) return translateRefusal(r.d.error, r.d.code);
+  if (r.d === null && r.err) return 'سرور جواب نداد: ' + r.err;
+  return 'جواب سرور خوانده نشد.';
+}
+function histRenderFiles() {
+  const sel = histEl('histFile');
+  if (!sel) return;
+  const files = HIST.files && Array.isArray(HIST.files.files) ? HIST.files.files : [];
+  const keys = HIST_FIXED.slice();
+  for (const f of files) if (f && typeof f.key === 'string' && keys.indexOf(f.key) < 0) keys.push(f.key);
+  if (HIST.file !== '' && keys.indexOf(HIST.file) < 0) keys.push(HIST.file);   // a file picked stays in the list even when the server no longer lists it
+  sel.innerHTML = keys.map(k => {
+    const f = files.find(x => x && x.key === k);
+    const n = f && histNumOk(f.versions) ? f.versions : null;
+    return `<option value="${esc(k)}"${k === HIST.file ? ' selected' : ''}>${esc(histFileFa(k))}${n !== null ? ' — ' + faNum(n) + ' نسخه' : ''}</option>`;
+  }).join('');
+  sel.value = HIST.file;
+}
+function histRenderList() {
+  const cur = histEl('histCurrent'), host = histEl('histVersions');
+  const l = HIST.list;
+  if (cur) cur.textContent = l ? histCurrentFa(l.file_kind, l.current) : '';
+  if (host) host.innerHTML = l ? histVersionsHtml(l, HIST.sel) : '';
+}
+function histRenderDiff() {
+  const host = histEl('histDiff');
+  if (!host) return;
+  if (HIST.sel === '') { host.innerHTML = ''; return; }
+  host.innerHTML = histDiffHtml(HIST.diff, { busy: HIST.busy, loading: HIST.diff === null });
+}
+async function histLoadFiles() {
+  const r = await histCall(HIST_ROUTES.files, { cache: 'no-store' });
+  if (r.d && r.d.kind === 'history_files' && Array.isArray(r.d.files)) { HIST.files = r.d; histRenderFiles(); return true; }
+  histSay('فهرست فایل‌هایی که تاریخچه دارند خوانده نشد: ' + histWhy(r), 'bad');
+  return false;
+}
+async function histLoadList() {
+  const key = HIST.file;
+  if (key === '') return false;
+  const seq = ++HIST.seq;
+  const r = await histCall(HIST_ROUTES.list + '?file=' + encodeURIComponent(key), { cache: 'no-store' });
+  if (seq !== HIST.seq || key !== HIST.file) return false;   // a newer read was issued, or another file was picked meanwhile
+  if (r.d && r.d.kind === 'history_list' && Array.isArray(r.d.versions)) {
+    HIST.list = r.d;
+    if (HIST.sel !== '' && !r.d.versions.some(v => v && v.id === HIST.sel)) { HIST.sel = ''; HIST.diff = null; histRenderDiff(); }
+    histRenderList();
+    return true;
+  }
+  HIST.list = null; HIST.sel = ''; HIST.diff = null;
+  histRenderList(); histRenderDiff();
+  histSay('نسخه‌های این فایل خوانده نشد: ' + histWhy(r), 'bad');
+  return false;
+}
+// The card came into sight (the settings view of the records tab): read what it shows. Sends only reads.
+function histShown() {
+  if (HIST.busy) return;
+  histRenderFiles();
+  histLoadFiles().then(() => histLoadList()).catch(() => {});
+}
+function histReload() {
+  if (HIST.busy) return;
+  HIST.sel = ''; HIST.diff = null; histRenderDiff(); histSay('', '');
+  histShown();
+}
+function histFileChanged() {
+  if (HIST.busy) { histRenderFiles(); return; }
+  const sel = histEl('histFile');
+  HIST.file = sel ? String(sel.value) : HIST.file;
+  HIST.sel = ''; HIST.diff = null; HIST.list = null;
+  histRenderList(); histRenderDiff(); histSay('', '');
+  histLoadList();
+}
+// Shows the difference of version `id` to the file now.
+async function histShowDiff(id) {
+  const key = HIST.file;
+  const seq = ++HIST.dseq;
+  HIST.sel = id; HIST.diff = null;
+  histRenderList(); histRenderDiff();
+  const r = await histCall(`${HIST_ROUTES.diff}?file=${encodeURIComponent(key)}&version=${encodeURIComponent(id)}`, { cache: 'no-store' });
+  if (seq !== HIST.dseq || key !== HIST.file) return false;
+  if (r.d && r.d.kind === 'history_diff') { HIST.diff = r.d; histRenderDiff(); return true; }
+  HIST.sel = ''; HIST.diff = null;
+  histRenderList(); histRenderDiff();
+  histSay('تفاوت این نسخه خوانده نشد: ' + histWhy(r), 'bad');
+  return false;
+}
+async function histPick(i) {
+  const v = HIST.list && Array.isArray(HIST.list.versions) ? HIST.list.versions[i] : null;
+  if (!v || typeof v.id !== 'string' || v.id === '') return false;
+  histSay('', '');
+  return histShowDiff(v.id);
+}
+// After the server has put job.json back: the page's job is replaced with the file, as «بارگذاری کار ذخیره‌شده» does. Returns the sentence about it.
+async function histApplyJob() {
+  const w = await jobFetchWorking();
+  if (!w.d || w.d.error) {
+    return 'ولی کار جاری روی صفحه بارگذاری نشد (' + (w.d && w.d.error ? translateRefusal(w.d.error, w.d.code) : (w.err ? 'سرور جواب نداد: ' + w.err : 'جواب سرور خوانده نشد')) + '): صفحه هنوز کار پیشین را نشان می‌دهد و ذخیرهٔ خودکارش، اگر چیزی را عوض کنید، نسخهٔ دیسک را نمی‌نویسد بی‌آنکه بپرسد. «بارگذاری کار ذخیره‌شده» را بزنید.';
+  }
+  if (!Array.isArray(w.d.components)) {
+    return 'ولی این نسخه فهرست قطعه‌ها (components) ندارد، پس روی صفحه نیامد: صفحه همان کار پیشین را نشان می‌دهد و اگر چیزی را عوض کنید، ذخیرهٔ خودکار نسخهٔ دیسک را بی‌پرسش نمی‌نویسد.';
+  }
+  let slot = typeof w.d.slot === 'string' ? w.d.slot : '';
+  let slotGone = false;
+  if (slot !== '') { const l = await jobReadList(); if (l.ok && !jobListHas(l.view, slot)) { slotGone = true; slot = ''; } }
+  jobApply(w.d, { slot, rev: w.rev !== '' ? w.rev : (JOB.list ? jobRevFromList(JOB.list) : '') });
+  logAction(`کار جاری از تاریخچه برگردانده و روی صفحه بارگذاری شد (${components.length} قطعه).`);
+  jobBannerSet({ type: 'loaded', verb: 'نسخهٔ برگردانده‌شده بارگذاری شد', label: jobLabelFa(JOB.slot, jobName), when: jobWhenFa(w.d.saved_at), extra: slotGone ? 'کار نام‌داری که این کار از آن آمده بود دیگر روی دیسک نیست.' : '', actions: [] });
+  return ` کار روی صفحه با ${faNum(components.length)} قطعه جایگزین شد.`;
+}
+// «برگرداندن این نسخه»: the whole restore, in the order that keeps what the operator did and what the disk holds.
+async function histRestore() {
+  if (HIST.busy) return false;
+  const key = HIST.file, vid = HIST.sel;
+  if (key === '' || vid === '') return false;
+  const isJob = key === 'job.json';
+  if (isJob) {
+    if (JOB.op) { histSay('کار جاری هم‌اکنون در دست یک کار دیگر است (باز کردن، ذخیره، …). تمام شود، بعد برگردانید.', 'warn'); return false; }
+    if (!JOB.booted) { histSay('کار ذخیره‌شده هنوز از سرور خوانده نمی‌شود (شروع صفحه). چند ثانیه بعد دوباره امتحان کنید.', 'warn'); return false; }
+    if (JOB.hold !== '' && jobPageHasWork()) {
+      histSay('ذخیرهٔ خودکار خاموش است و کار روی این صفحه روی دیسک نیست، پس برگرداندنِ کار آن را از بین می‌برد؛ برگردانده نشد. رفع: پیام زیر نوار کار را (بارگذاری نسخهٔ دیسک یا جایگزینی با نسخهٔ این صفحه) تمام کنید یا کار را با «ذخیره با نام» نگه دارید، بعد برگردانید.', 'bad');
+      return false;
+    }
+  }
+  HIST.busy = true;
+  if (isJob) JOB.op = true;
+  histRenderDiff();
+  try {
+    if (isJob) {
+      await jobIdle();
+      if (JOB.hold === '' && jobDirtyNow()) {
+        // What the page holds goes into job.json first, so it is in the file the server then keeps in the history: restoring never costs the operator the change they just made.
+        const wrote = await jobAutosave(jobSnapshot());
+        if (!wrote) { histSay('تغییر ذخیره‌نشدهٔ این صفحه روی دیسک نوشته نشد (علتش زیر نوار کار آمده) و برگرداندنِ کار آن را از بین می‌برد؛ برگردانده نشد. رفع: اول مشکل ذخیره را رفع کنید.', 'bad'); return false; }
+      }
+    }
+    // The difference, read now: the question and the revision sent back are of the file as it is this moment.
+    const r1 = await histCall(`${HIST_ROUTES.diff}?file=${encodeURIComponent(key)}&version=${encodeURIComponent(vid)}`, { cache: 'no-store' });
+    if (!(r1.d && r1.d.kind === 'history_diff')) { histSay('تفاوت خوانده نشد، پس چیزی برنگردانده شد: ' + histWhy(r1), 'bad'); return false; }
+    const d = r1.d;
+    HIST.diff = d; histRenderDiff();
+    if (d.can_restore !== true) {
+      const rc = (typeof d.restore_code === 'string' && /^history_[a-z_]+$/.test(d.restore_code) && Object.prototype.hasOwnProperty.call(REFUSAL_CODE_FA, d.restore_code)) ? d.restore_code : 'history_version_invalid';
+      histSay('این نسخه برنگردانده شد: ' + translateRefusal(String(d.restore_problem || ''), rc), 'bad');
+      return false;
+    }
+    if (d.identical === true) { histSay('این نسخه بایت‌به‌بایت همان فایل فعلی است؛ چیزی برای برگرداندن نبود.', 'ok'); return false; }
+    const expect = typeof d.expect === 'string' ? d.expect : '';
+    if (expect !== 'none' && !/^[0-9a-f]{64}$/.test(expect)) { histSay('جواب سرور شمارهٔ نسخهٔ فایل فعلی را نداشت، پس چیزی برنگردانده شد. صفحه را تازه کنید.', 'bad'); return false; }
+    if (!confirm(histConfirmText(key, d, { slot: JOB.slot, count: Array.isArray(components) ? components.length : 0 }))) { histSay('برگردانده نشد؛ چیزی عوض نشد.', 'warn'); return false; }
+    const r2 = await histCall(`${HIST_ROUTES.restore}?file=${encodeURIComponent(key)}&version=${encodeURIComponent(vid)}&expect=${encodeURIComponent(expect)}`, { method: 'POST' });
+    if (!(r2.d && r2.d.success === true && r2.d.kind === 'history_restore')) {
+      const why = histWhy(r2);
+      histSay('برگردانده نشد: ' + why, 'bad');
+      logAction('⚠️ برگرداندن نسخهٔ ' + key + ' انجام نشد: ' + why);
+      showToast(why);
+      if (r2.d && r2.d.code === 'history_stale') await histShowDiff(vid);   // the file moved on: show the difference that is true now
+      return false;
+    }
+    const o = r2.d;
+    let extra = '';
+    if (isJob) extra = await histApplyJob();
+    else if (key === 'nozzle-calibration.json') { try { if (typeof loadCalibrationData === 'function') await loadCalibrationData(); } catch (e) {} }
+    else if (key === 'feeders.json' || key === 'cycle.json') { try { if (typeof fdhLoad === 'function') await fdhLoad(true); } catch (e) {} }
+    else if (key.startsWith('jobs/')) { try { if (JOB.pickerOpen) await jobPickerRefresh(true); } catch (e) {} }
+    const when = histWhenFa(d.version && d.version.at);
+    const text = o.written === false
+      ? 'این نسخه همان فایل فعلی بود؛ چیزی نوشته نشد.'
+      : `«${histFileFa(key)}» همان‌طور که پیش از تغییرِ ${when} بود برگردانده شد.` + (o.snapshot ? ` فایلی که جایش را گرفت در تاریخچه ماند (${o.snapshot}).` : '') + extra;
+    histSay(text, 'ok');
+    logAction(text);
+    HIST.sel = ''; HIST.diff = null; histRenderDiff();
+    await histLoadFiles();
+    await histLoadList();
+    return true;
+  } finally {
+    if (isJob) { JOB.op = false; jobRenderState(JOB.seen); }
+    HIST.busy = false;
+    histRenderDiff();
+  }
+}
+// «صادر کردن هر چهار فایل»: the server's bundle (the four files exactly, with a header and the hash of each part) saved by the browser. The hash of each part is checked here before it is
+// saved when the browser can (crypto.subtle: a page opened over a plain-http address on another machine has none, and says so).
+async function histExport() {
+  if (HIST.busy) return false;
+  HIST.busy = true;
+  const btn = histEl('histExportBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await histCall(HIST_ROUTES.exp, { cache: 'no-store' });
+    const d = r.d;
+    if (!(d && d.kind === 'history_export')) { histSay('صادر کردن انجام نشد: ' + histWhy(r), 'bad'); return false; }
+    const shape = histExportShape(d);
+    if (shape !== '') { histSay('جواب سرور شکل بستهٔ صادرات را نداشت (' + shape + ')؛ چیزی ذخیره نشد.', 'bad'); return false; }
+    const subtle = (typeof crypto !== 'undefined' && crypto && crypto.subtle) ? crypto.subtle : null;
+    let verified = false;
+    if (subtle) {
+      let bad = '';
+      try { bad = await histExportVerify(d, subtle); } catch (e) { bad = 'هش بخش‌ها حساب نشد: ' + String((e && e.message) || e); }
+      if (bad !== '') { histSay('بسته ذخیره نشد: ' + bad + '.', 'bad'); return false; }
+      verified = true;
+    }
+    const name = histExportName(d);
+    const ok = covDownload(name, histExportText(d), 'application/json;charset=utf-8');
+    if (!ok) { histSay('مرورگر نتوانست فایل را بدهد؛ چیزی ذخیره نشد.', 'bad'); return false; }
+    histSay(`فایل ${name} ساخته شد: چهار فایل بایت‌به‌بایت، با سربرگ (قاب گانتری، زمان UTC، نسخه‌ها و هش هر بخش).` + (verified ? ' هش هر بخش پیش از ذخیره با سربرگ مقایسه شد.' : ' این مرورگر هش را حساب نمی‌کند، پس مقایسه نشد؛ هش‌ها در سربرگ هست.') + ' هر موقعیت در آن همان‌قدر درست است که در خود فایل بود (آموزش‌داده‌شده، اندازه‌گیری‌شده یا کارخانه)؛ وارد کردن (import) ساخته نشده است.', 'ok');
+    logAction('بستهٔ چهار فایل موقعیت‌ها صادر شد: ' + name);
+    return true;
+  } finally {
+    HIST.busy = false;
+    if (btn) btn.disabled = false;
+    histRenderDiff();
+  }
+}
+// === HIST END ===
 
 function toggleSideFilter(side) {
   currentSideFilter = side;
@@ -17286,6 +17936,8 @@ function journalViewShown() {
   } else if (jState.view === 'measurements') {
     journalLoadMeasurements();
   } else if (jState.view === 'settings') {
+    // P3: the history card (HIST block) reads its own routes; one that fails there never touches the journal's own view, and the other way round.
+    try { if (typeof histShown === 'function') histShown(); } catch (e) {}
     journalLoadSettings();
   }
 }

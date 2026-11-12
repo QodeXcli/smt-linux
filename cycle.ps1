@@ -3471,7 +3471,7 @@ function Set-RunFirstDone([string]$mode) {
         $cs.data.first_run_done[$mode] = $true
         $rb = Get-ReadBackProblem "cycle.json" $cs.data
         if ($rb) { throw ("the file would not read back: " + $rb) }
-        $why = Save-CycleFile $cycleFile $cs.data
+        $why = Save-CycleFile $cycleFile $cs.data "run-first-done"
         if ($why) { throw $why }
         Write-Journal "config.changed" ("The first " + $mode + " run went through to its end: cycle.json first_run_done." + $mode + " is now true.") @{ what = "first_run_done"; section = "cycle"; file = "cycle.json"; mode = $mode } "gantry"
         return $true

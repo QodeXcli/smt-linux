@@ -121,6 +121,10 @@ function Get-TopFunctionText([string[]]$names) {
     return ($out -join "`n`n")
 }
 $serverFnText = Get-TopFunctionText @('Test-FiniteNumber', 'Get-CalibFrame', 'Read-CalibFile', 'Write-JsonAtomic', 'New-ActuatorRefusal', 'Get-ArmedRefusal', 'Get-GantryReadyProblem', 'Get-GantryOffTargetRefusal', 'Get-HeadRebootedText')
+# P3 (2026-11-11): every write of feeders.json / cycle.json / the calibration now copies the file it replaces into data-history first (Add-HistoryCopy and what it calls), and
+# Write-CalibFile / Save-CycleFile need Get-CalibBodyProblem's neighbours: the history functions are loaded with them.
+$histFnNames = @($top | Where-Object { $_ -is $FuncAst -and $_.Name -match '-History' } | ForEach-Object { $_.Name })
+$serverFnText += "`n`n" + (Get-TopFunctionText $histFnNames)
 
 function Get-TopAssignText([string[]]$names) {
     $out = New-Object System.Collections.ArrayList

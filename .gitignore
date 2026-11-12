@@ -47,3 +47,6 @@ __pycache__/
 /.job.json.*.tmp
 /job.json.unreadable-*
 /jobs/
+# P3 (2026-11-11): the history of the saved position files (docs/CYCLE-DATA.md, «The history of the saved files»): a copy of each of feeders.json, cycle.json,
+# nozzle-calibration.json, job.json and the named jobs, made before it is replaced (data-history/<file>/<UTC stamp>-<reason>.json). Machine data, not source.
+/data-history/

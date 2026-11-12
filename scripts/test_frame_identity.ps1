@@ -204,6 +204,10 @@ function Reset-Fixture {
         foreach ($x in @($p, ($p + ".bak"))) { if (Test-Path -LiteralPath $x) { Remove-Item -LiteralPath $x -Force } }
     }
     foreach ($t in @(Get-ChildItem -LiteralPath $dir -Force -Filter ".*.tmp" -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $t.FullName -Force }
+    # H2 (2026-11-11): a position file that is gone while its versions are still in data-history is REFUSED by the readers (History -> restore is the way back),
+    # no longer read as a fresh install; so a fixture that starts from nothing removes the history too.
+    $histDir = Join-Path $dir "data-history"
+    if (Test-Path -LiteralPath $histDir) { Remove-Item -LiteralPath $histDir -Recurse -Force }
     $script:jlog.Clear(); $script:moveCalls.Clear(); $script:counterCalls.Clear(); $script:zmcLog.Clear()
     $script:zmcReads = 0; $script:syncs = 0; $script:axesIdle = $true; $script:moveRefusal = $null
     $script:sent = $null; $script:sentCount = 0; $script:refusal = $null; $script:refusalCount = 0

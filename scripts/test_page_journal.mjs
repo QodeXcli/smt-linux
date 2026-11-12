@@ -1602,6 +1602,18 @@ const translatedRefusal = (() => {
   report('a failed backup gives the reason, the stages that failed and the second copy\'s error',
     fail.includes(P.page('esc(JOURNAL_REFUSAL_FA.backup_failed)')) && fail.includes(P.page("esc(journalFill(JOURNAL_MSG_FA.backup_failures, { list: 'copy: disk full' }))"))
       && fail.includes(P.page("esc(journalFill(JOURNAL_MSG_FA.backup_mirror_failed, { 'علت': 'E: not there' }))")));
+  // H2 fix round (2026-11-11): the daily archive is CUT when jobs/ and data-history/ pass the cap. That is a standing condition, not a transient one: the page says in Persian what is left out and that pressing the
+  // button again does not clear it, besides the English stage line. A config failure that is NOT a cut (an unreadable file) and a failure of another stage do not get that line.
+  P.J.backup = { status: 503, body: { ok: false, reason: 'backup_failed', failures: [{ stage: 'config', error: 'the archive is cut: 2 files (100 bytes) of jobs/ and data-history/ are not in it, because more than 250 bytes of them exist; the cap keeps the versions of feeders.json, cycle.json and nozzle-calibration.json first, then jobs/, then every other version, each newest first. Left out: a, b' }], mirror: null } };
+  P.page('journalBackupNow()');
+  await P.settle();
+  const cut = P.el('jBackupResult').innerHTML;
+  report('a backup whose archive is CUT says so in Persian: what is left out, that the MANIFEST names it, and that pressing the button again does not clear it',
+    cut.includes(P.page('esc(JOURNAL_MSG_FA.backup_cut)')) && cut.includes('دوباره «💾 پشتیبان‌گیری الان» زدن این را رفع نمی‌کند') && cut.includes('the archive is cut: 2 files'));
+  P.J.backup = { status: 503, body: { ok: false, reason: 'backup_failed', failures: [{ stage: 'config', error: 'unreadable, not archived: jobs/a.json' }, { stage: 'copy', error: 'the archive is cut: not really' }], mirror: null } };
+  P.page('journalBackupNow()');
+  await P.settle();
+  report('... and an unreadable file, or another stage that happens to use the words, is not called a cut archive', !P.el('jBackupResult').innerHTML.includes(P.page('esc(JOURNAL_MSG_FA.backup_cut)')));
   P.J.hangPaths.add('/api/backup/now');
   const n0 = P.j('/api/backup/now').length;
   P.page('journalBackupNow(); journalBackupNow()');

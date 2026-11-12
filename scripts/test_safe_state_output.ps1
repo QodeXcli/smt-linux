@@ -53,6 +53,9 @@ $want = 'Enter-SafeState', 'Test-EncoderLimits', 'Invoke-SoftwareStop', 'Test-St
     # and writes the state file through Save-MachineState, which writes it with Write-JsonAtomic and rate-limits its
     # journal line with Test-JournalRate (none of which prints)
     'Test-GantryHealth', 'Save-MachineState', 'Write-JsonAtomic', 'Test-JournalRate',
+    # H2 (2026-11-11): Save-MachineState keeps an unreadable machine-state.json before its first write (Invoke-MachineStateKeep, which copies with Save-UnreadableDataCopy). Without
+    # them here the call threw CommandNotFound inside Save-MachineState's own try, and every check around it passed because nothing was ever written.
+    'Invoke-MachineStateKeep', 'Save-UnreadableDataCopy',
     # production-cycle plan step 9 (review): the tick and the supervision reach Enter-SafeState (through Test-GantryHealth),
     # so they must emit nothing either; the head ping and the liveness facts are run from the tick
     'Invoke-Supervision', 'Update-BoardLiveness', 'Update-HeadPing', 'Invoke-MachineTick'
@@ -60,6 +63,7 @@ $fnAsts = @($top | Where-Object { $_ -is [System.Management.Automation.Language.
 $defs = ($fnAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'axisAlarmMask', 'machineState', 'nozzleLetters'
 $stateNames += 'script:boardInit', 'script:boardInitGraceMs', 'script:gantrySilentMs', 'script:streamRecorded', 'script:stateSaved', 'script:jsonAtomicBeforeSwap'  # plan step 9: the supervision and state-file state (webui-server.ps1)
+$stateNames += 'script:machineStateKeep', 'script:machineStateLoadProblem', 'script:machineStateKeepOk'  # H2 (2026-11-11): the keep's own state (webui-server.ps1)
 $state = ($top | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $stateNames -contains $_.Left.VariablePath.UserPath } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 
 $dir = Join-Path ([System.IO.Path]::GetTempPath()) ("safestate-" + [guid]::NewGuid().ToString("N"))
@@ -205,6 +209,30 @@ Check ($axisReads.Count -eq 0) "Sync-Hardware-State reads no AXISSTATUS after Te
 Check (@($script:log | Where-Object { $_ -eq "Disable-Drives" }).Count -eq 1 -and $machineState.last -like "SAFE STATE: Axis 0 following error *") "... enters the safe state once, and keeps the following error as the reason"
 Check ($r.out.Count -eq 0 -and @($r.console | Where-Object { $_ -like "SAFE STATE: *" }).Count -eq 1) "... prints the SAFE STATE line to the console and nothing to the pipeline"
 
+# ------------------------------------- Save-MachineState (H2) -------------------------------------
+# The state file is written from Sync-Hardware-State, which is the safe-state path's neighbour: it must put nothing on the pipeline, on a write that lands AND on one that is refused, and
+# the write must really HAPPEN here (the earlier form of this test did not load the functions Save-MachineState calls, so it threw inside its own try and wrote nothing, and the checks passed anyway).
+$machineStateLoad = "ok"
+$script:machineStateKeep = $null; $script:machineStateLoadProblem = ""; $script:machineStateKeepOk = $true
+$script:stateSaved = @{ json = $null; mono = $null }
+$saveData = @{ calibration = $cal; current_position = @{ x_mm = 1.5; y_mm = 2.5; last_saved = "t" }; status = @{ datum_set_this_session = $true } }
+$r = Invoke-Captured { Save-MachineState $saveData 1000.0 }
+$writtenOk = $false
+try { $writtenOk = ((Test-Path -LiteralPath $stateFile) -and ((Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json).current_position.x_mm -eq 1.5)) } catch { $writtenOk = $false }
+Check ((Test-OnlyBool $r.out $true) -and $r.console.Count -eq 0 -and $writtenOk) "Save-MachineState writes machine-state.json (the file exists and holds what was saved), returns exactly one `$true and prints nothing"
+# A file the loader could not read, and a disk that will not take the copy: the write is REFUSED, one `$false, nothing printed, the file byte for byte as it was.
+[System.IO.File]::WriteAllText($stateFile, '{ not json', (New-Object System.Text.UTF8Encoding($false)))
+$damaged = [System.IO.File]::ReadAllBytes($stateFile)
+$machineStateLoad = "unreadable: the file is empty or could not be read"
+$script:machineStateKeep = $null; $script:stateSaved = @{ json = $null; mono = $null }
+. ([scriptblock]::Create('function Save-UnreadableDataCopy([string]$path) { return "" }'))
+$r = Invoke-Captured { Save-MachineState $saveData 2000.0 }
+$after = [System.IO.File]::ReadAllBytes($stateFile)
+Check ((Test-OnlyBool $r.out $false) -and $r.console.Count -eq 0 -and $after.Length -eq $damaged.Length -and ([System.BitConverter]::ToString($after) -ceq [System.BitConverter]::ToString($damaged))) "Save-MachineState with a damaged file whose copy cannot be made: exactly one `$false, nothing printed, the file untouched"
+$machineStateLoad = "ok"; $script:machineStateKeep = $null
+. ([scriptblock]::Create([string](@($fnAsts | Where-Object { $_.Name -eq 'Save-UnreadableDataCopy' }) | Select-Object -First 1).Extent.Text))   # the server's own copy function again
+Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue
+
 # ------------------------------------- Enter-SafeState -------------------------------------
 Reset-Machine
 $script:cancelled = @(3, 17)
@@ -273,7 +301,7 @@ $esa = $fnAsts | Where-Object { $_.Name -eq 'Enter-SafeState' } | Select-Object 
 $core = $fnAsts | Where-Object { $_.Name -eq 'Invoke-Stop' } | Select-Object -First 1
 $quiet = 'Enter-SafeState', 'Invoke-Stop', 'New-StopRecord', 'Set-StopHalts', 'Send-StopRapid', 'Send-StopBoardFrames', 'Stop-HomingSearch',
     'Sync-Hardware-State', 'Test-EncoderLimits', 'Test-StopRequested', 'Invoke-SoftwareStop', 'Test-GantryHealth', 'Save-MachineState',
-    'Invoke-Supervision', 'Update-BoardLiveness', 'Update-HeadPing', 'Invoke-MachineTick'
+    'Invoke-Supervision', 'Update-BoardLiveness', 'Update-HeadPing', 'Invoke-MachineTick', 'Invoke-MachineStateKeep', 'Save-UnreadableDataCopy'
 $quietAsts = @($fnAsts | Where-Object { $quiet -contains $_.Name })
 $printers = @($quietAsts | ForEach-Object { $_.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and @('Write-Output', 'echo', 'Write-Host', 'Out-Host', 'Out-Default') -contains $n.GetCommandName() }, $true) })
 Check ($quietAsts.Count -eq $quiet.Count -and $printers.Count -eq 0) "the stop core, its stages, Enter-SafeState and every function here that calls them call no Write-Output, echo, Write-Host, Out-Host or Out-Default"

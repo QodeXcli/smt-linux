@@ -275,6 +275,15 @@ const refusal = Object.fromEntries([...tableText('REFUSAL_CODE_FA').matchAll(/^ 
 const serverCodes = uniq([...serverText.matchAll(/\bcode\s*=\s*"(job_[a-z0-9_]+)"/g)].map(m => m[1])).sort();
 report('B: the server\'s job codes are read from its text and the page has a Persian sentence for each, and for none the server does not use: ' + serverCodes.join(', '),
   serverCodes.length >= 13 && serverCodes.every(c => PERSIAN.test(refusal[c] || '')) && Object.keys(refusal).every(c => serverCodes.includes(c)), serverCodes.filter(c => !refusal[c]).join(', '));
+// H2 fix round (2026-11-11): the same codes, read from the server, are the ones docs/CYCLE-DATA.md lists under «Refusal codes» of the placement job routes. A new code (job_working_missing_copy, which H2 added) that
+// the document does not name is a statement wider than the document: a reader who trusts «no file is {}» or the list does not expect the refusal. Both directions.
+const cycleDataDoc = readFileSync(join(here, '..', 'docs', 'CYCLE-DATA.md'), 'utf8').replace(/^\uFEFF/, '');
+const docJobPara = cycleDataDoc.split(/\n\s*\n/).find(par => par.startsWith('**Refusal codes**') && par.includes('`job_name_invalid`')) || '';
+const docJobCodes = uniq([...docJobPara.matchAll(/`(job_[a-z0-9_]+)`/g)].map(m => m[1])).sort();
+report('B: docs/CYCLE-DATA.md lists, under the job routes\' «Refusal codes», every job_ code the server answers with and none it does not: ' + docJobCodes.join(', '),
+  docJobCodes.length > 0 && isDeepStrictEqual(docJobCodes, serverCodes), 'server only: ' + serverCodes.filter(c => !docJobCodes.includes(c)).join(', ') + '; document only: ' + docJobCodes.filter(c => !serverCodes.includes(c)).join(', '));
+const docLoadRow = cycleDataDoc.split('\n').find(l => l.startsWith('| `GET /api/job/load`')) || '';
+report('B: the document\'s row for GET /api/job/load names the missing-with-a-copy refusal (job_working_missing_copy) and no longer says a missing file is `{}` «as it always was» without it', docLoadRow.includes('job_working_missing_copy') && !/no file is `\{\}` as it always was/.test(docLoadRow));
 report('B: no job refusal sentence says undefined, and each says what was left as it was or what to do next', Object.values(refusal).every(t => !BAD_WORDS.test(t) && t.length > 60));
 report('B: the refusals that stop a write say the file on disk was left as it was, and the two that are about a name say what a name may hold', ['job_not_json', 'job_not_object', 'job_changed_elsewhere', 'job_write_failed'].every(c => /همان‌طور که بود|دست نخورد|تغییر نکرد|چیزی نوشته نشد|جای|نوشته نشد/.test(refusal[c])) && refusal.job_name_invalid.includes('۶۰') && refusal.job_name_invalid.includes('نیم‌فاصله'));
 report('B: job_changed_elsewhere names both ways out (load the disk\'s copy, or write this page\'s after the disk\'s is kept in jobs/.kept, and not at all when it cannot be kept) and that autosave stopped', ['بارگذاری نسخهٔ دیسک', 'جایگزینی با نسخهٔ این صفحه', 'jobs/.kept', 'چیزی نوشته نمی‌شود', 'ذخیرهٔ خودکار خاموش'].every(s => refusal.job_changed_elsewhere.includes(s)));
@@ -324,6 +333,8 @@ function makeServer() {
       if (S.loadMode === 'throw') return { throws: true };
       if (S.loadMode === 'refuse') return refuse('The working job (job.json) cannot be used: Job is not valid JSON', 'job_working_unusable');
       if (S.loadMode === 'locked') return refuse('The working job (job.json) could not be read: the file is locked', 'job_unreadable');
+      // H2 (2026-11-11): no working slot, but a copy of it beside where it was (job.json.bak, a kept job.json.unreadable-*, or versions in data-history/job.json): refused, not answered {}.
+      if (S.loadMode === 'missing_copy') return refuse('The working job (job.json) is missing, but job.json.bak and 2 earlier versions in data-history/job.json are there. It was not answered as an empty job and nothing was written. History -> restore is the way back, or open a saved job', 'job_working_missing_copy');
       if (!S.work) return { body: {} };
       return { body: JSON.parse(S.work.text), headers: { 'X-Job-Rev': S.work.rev } };
     }
@@ -915,6 +926,21 @@ try {
     await h5.advance(3500);
     report('C12 ... and the next change is saved over the revision it read', saves(h5).length === 1 && saves(h5)[0].query.base === sha(JSON.stringify(JOB_A())) && JSON.parse(srv5.work.text).components[0].feeder === 4);
     h5.off();
+    // H2 (2026-11-11): the working slot is GONE but a copy of it is beside where it was (job_working_missing_copy): a hold too, with the true reason - not «a locked file», not «bad content», not an empty job
+    const srv6 = makeServer();
+    srv6.putWork(JOB_A());
+    srv6.loadMode = 'missing_copy';
+    const h6 = await open({ server: srv6 });
+    const ban6 = h6.text('jobBanner');
+    report('C12 a working slot that is missing with a copy beside it (job_working_missing_copy) is a hold, red, saying the file is gone but a copy is there, that nothing was written, and that «تاریخچهٔ نسخه‌ها ← برگرداندن» is the way back; not the locked-file or bad-content reasons', h6.page('JOB.hold') === 'unread' && h6.cls('jobBanner').includes('job-bad') && ban6.includes('نیست، ولی نسخه‌ای از آن مانده') && ban6.includes('تاریخچهٔ نسخه‌ها ← برگرداندن') && ban6.includes('چیزی ننوشت') && !ban6.includes('قفل') && !ban6.includes('قابل استفاده نیست') && saves(h6).length === 0, ban6);
+    mutate(h6, 'components.push(' + JSON.stringify(COMP('N1', 0)) + '); refreshPlacement();');
+    await h6.advance(60000);
+    report('C12 ... typing changes nothing on the disk: no save in 60 s (an autosave there would make a fresh working slot over the memory of the old one)', saves(h6).length === 0 && h6.page('JOB.hold') === 'unread');
+    srv6.loadMode = 'ok';
+    await h6.page('jobBannerAct(0)');
+    await h6.advance(300);
+    report('C12 ... «خواندن دوباره» after the slot is back (restored by History) reads the disk again: the page has typed meanwhile, so it asks which to keep (hold decide), autosave stays off and the page writes nothing over the restored slot', h6.page('JOB.hold') === 'decide' && h6.page('JOB.booted') === true && saves(h6).length === 0 && h6.errors.length === 0 && srv6.work.text === JSON.stringify(JOB_A()), errText(h6) + ' hold=' + h6.page('JOB.hold') + ' saves=' + saves(h6).length);
+    h6.off();
     const srv3 = makeServer();
     srv3.putWork(JOB_A());
     srv3.listMode = 'garbage';

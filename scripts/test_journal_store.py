@@ -2290,6 +2290,24 @@ CONFIG = {"machine-state.json": b'{"park": {"x": 10}}', "nozzle-calibration.json
           "frame-checks.json": b'{"version": 1, "checks": []}'}
 for rel, data in CONFIG.items():
     open(os.path.join(code, *rel.split("/")), "wb").write(data)
+# H2 (2026-11-11): the named jobs and the version history are position data too, and are archived whole (CONFIG_TREES). A Persian job
+# name, a job's .bak, jobs/.kept and jobs/.last.json, kept evidence that is NOT valid JSON, a copy in data-history/<file>/ and one in
+# data-history/jobs/<name>.json/ (the folder is named after the job).
+TREE = {"jobs/برد آزمایشی.json": "{\"name\": \"برد آزمایشی\", \"placements\": [{\"x\": 12.5}]}".encode("utf-8"),
+        "jobs/برد آزمایشی.json.bak": b'{"name": "older"}',
+        "jobs/plain.json": b'{"name": "plain"}',
+        "jobs/.last.json": b'{"name": "plain", "how": "open"}',
+        "jobs/.kept/plain.delete-20261018-120000-0123456789ab.json": b'{"name": "deleted, kept"}',
+        "jobs/.kept/job.unreadable-20261018-120001-ba9876543210.json": b'{"this is not valid json',
+        "data-history/feeders.json/20261018T120000000Z-api-feeders-save.json": b'{"version": 1, "feeders": {"3": {"x_mm": 299.5}}}',
+        "data-history/jobs/برد آزمایشی.json/20261018T120000123Z-deleted.json": b'{"name": "history of a named job"}'}
+# What the server leaves half-written beside them, and never data: the dotted temp of every atomic writer, and a job renamed by case.
+TREE_TEMPS = {"jobs/.plain.json.0123456789abcdef0123456789abcdef.tmp": b'{"half',
+              "jobs/Plain.json.0123456789abcdef0123456789abcdef.rename": b'{"half',
+              "data-history/feeders.json/.20261018T120000999Z-write.json.0123456789abcdef0123456789abcdef.tmp": b'{"half'}
+for rel, data in list(TREE.items()) + list(TREE_TEMPS.items()):
+    os.makedirs(os.path.dirname(os.path.join(code, *rel.split("/"))), exist_ok=True)
+    open(os.path.join(code, *rel.split("/")), "wb").write(data)
 bconn = opened(broot)
 spool_file(broot, "ps-20261019T050000Z-" + B + ".jsonl", line("ps", B, 1, "note", T0, msg="before the backup"))
 drain(bconn, broot)
@@ -2315,6 +2333,11 @@ def sidecar(p):
     return open(p + ".sha256", encoding="ascii").read().split()
 
 
+def z_read(zp, member):
+    with zipfile.ZipFile(zp) as zz:
+        return zz.read(member)
+
+
 check("... its .sha256 sidecar reads '<sha256>  <name>' and matches", sidecar(bpath) == [sha_of(bpath), b1["file"]]
       and b1["sha256"] == sha_of(bpath) and not os.path.exists(bpath + ".part"))
 zpath = os.path.join(broot, "backup", "config-20261019.zip")
@@ -2323,9 +2346,26 @@ with zipfile.ZipFile(zpath) as z:
     manifest = z.read("MANIFEST").decode("utf-8").splitlines()
     sums = dict((l.split("  ", 1)[1], l.split("  ", 1)[0]) for l in manifest if not l.startswith("#"))
     members_ok = all(hashlib.sha256(z.read(n)).hexdigest() == sums[n] and z.read(n) == CONFIG[n] for n in CONFIG)
+    tree_ok = all(hashlib.sha256(z.read(n)).hexdigest() == sums[n] and z.read(n) == TREE[n] for n in TREE)
+    tree_infos = {i.filename: i.flag_bits for i in z.infolist()}
 check("the configuration archive holds every file there is, each with its sha256 in MANIFEST",
-      names == set(CONFIG) | {"MANIFEST"} and members_ok and sidecar(zpath)[0] == sha_of(zpath)
+      names == set(CONFIG) | set(TREE) | {"MANIFEST"} and members_ok and sidecar(zpath)[0] == sha_of(zpath)
       and "# absent: job.json.bak" in manifest and "# absent: production-counters.json" in manifest, names)
+# H2: the named jobs and the history, each with its own sha256 line, a Persian name stored as UTF-8, and the server's half-written files left out.
+check("... the named jobs, jobs/.kept, jobs/.last.json and data-history, whole, each with its sha256 in MANIFEST and read back identical",
+      tree_ok and set(TREE) <= set(sums) and sorted(TREE) == sorted(n for n in sums if n.split("/")[0] in ("jobs", "data-history")),
+      sorted(sums))
+check("... a Persian job name is a UTF-8 member name (the zip's language-encoding bit is set) and its MANIFEST line, and a copy of a file that was not valid JSON is kept as read",
+      all(tree_infos[n] & 0x800 for n in TREE if not n.isascii()) and any(l.endswith("  jobs/برد آزمایشی.json") for l in manifest)
+      and z_read(zpath, "jobs/.kept/job.unreadable-20261018-120001-ba9876543210.json") == b'{"this is not valid json'
+      and not any("not valid JSON" in l and "unreadable-2026" in l for l in manifest), manifest)
+check("... and the half-written temporary files of the server's writers are not in it, nor named as missing",
+      not any(n in names for n in TREE_TEMPS) and not any(".tmp" in l or ".rename" in l for l in manifest), manifest)
+check("... and says how much of the folders it took, and that nothing was cut",
+      any(l == "# jobs/ and data-history/: %d files, %d bytes archived, at most %d bytes; %s." %
+          (len(TREE), sum(len(v) for v in TREE.values()), js.CONFIG_TREE_MAX_BYTES, js.CONFIG_TREE_ORDER) for l in manifest)
+      and not any("TRUNCATED" in l for l in manifest) and b1["config_zip"]["tree_files"] == len(TREE)
+      and b1["config_zip"]["tree_bytes"] == sum(len(v) for v in TREE.values()) and b1["config_zip"]["tree_left_out"] == 0, manifest)
 # Production-cycle plan step 15: the .bak copies of the two new files are archived when they exist, and named when they do not.
 check("... and the feeders and cycle files, with their .bak copies named as absent when there are none",
       "# absent: feeders.json.bak" in manifest and "# absent: cycle.json.bak" in manifest
@@ -2368,6 +2408,473 @@ check("every backup says what it did through the journal's spool: backup.done, b
       and done[0]["mirror"]["ok"] is True and done[1]["mirror"]["ok"] is False and failed == ["mirror", "disk_space"]
       and done[0]["config_zip"] == "config-20261019.zip", (done, failed))
 bconn.close()
+
+# ------------------------------------------------------------------------------------------
+# H2 (2026-11-11): jobs/ and data-history/ in config-YYYYMMDD.zip. The positions the owner saved must still be in an archive when
+# the disk that holds the live files is gone, so the named jobs and the version history are archived whole, newest first, within a cap
+# whose cut is WRITTEN in the MANIFEST (an archive that is missing positions must not pass for a whole one).
+# ------------------------------------------------------------------------------------------
+def tree_code(name, files, mtimes=None):
+    """A code folder holding just these files (rel -> bytes), with these modification times (rel -> epoch seconds)."""
+    croot = os.path.join(TMP, name)
+    os.makedirs(croot)
+    for rel, data in files.items():
+        p = os.path.join(croot, *rel.split("/"))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "wb").write(data)
+        if mtimes and rel in mtimes:
+            os.utime(p, (mtimes[rel], mtimes[rel]))
+    return croot
+
+
+def tree_backup(name, croot, spool=QUIET, **kw):
+    """backup_now over a fresh data root with a database: (report, the archive's MANIFEST lines, its member names, its data root)."""
+    droot = new_root(name)
+    opened(droot).close()
+    rep = js.backup_now(None, droot, croot, None, t_ms=T0, spool=spool, **kw)
+    with zipfile.ZipFile(os.path.join(droot, "backup", "config-20261019.zip")) as zz:
+        return rep, zz.read("MANIFEST").decode("utf-8").splitlines(), set(zz.namelist()) - {"MANIFEST"}, droot
+
+
+EPOCH_OLD, EPOCH_NEW = ms("2026-01-01T00:00:00") / 1000, ms("2026-06-01T00:00:00") / 1000
+CUT = {"jobs/a.json": b"a" * 100, "jobs/b.json": b"b" * 100,
+       "data-history/feeders.json/20261010T100000000Z-api-x.json": b"1" * 50,
+       "data-history/feeders.json/20261011T100000000Z-api-x.json": b"2" * 50,
+       "data-history/feeders.json/20261012T100000000Z-api-x.json": b"3" * 50}
+# The history's modification times run the OPPOSITE way to its stamps (a folder copied from another disk has them all set to the day it was copied),
+# so a file that is ordered by its mtime and not by the stamp in its name is caught.
+CUT_MTIMES = {"jobs/a.json": EPOCH_OLD, "jobs/b.json": EPOCH_NEW,
+              "data-history/feeders.json/20261010T100000000Z-api-x.json": EPOCH_NEW + 3,
+              "data-history/feeders.json/20261011T100000000Z-api-x.json": EPOCH_NEW + 2,
+              "data-history/feeders.json/20261012T100000000Z-api-x.json": EPOCH_NEW + 1}
+H10, H11, H12 = sorted(k for k in CUT if k.startswith("data-history/"))
+
+cut_root = tree_code("tree-cut", CUT, CUT_MTIMES)
+w1 = new_root("tree-cut-data")
+w1c = opened(w1)
+c1 = js.backup_now(None, w1, cut_root, None, t_ms=T0, tree_max_bytes=250)
+with zipfile.ZipFile(os.path.join(w1, "backup", "config-20261019.zip")) as zz:
+    c1_names, c1_man = set(zz.namelist()) - {"MANIFEST"}, zz.read("MANIFEST").decode("utf-8").splitlines()
+drain(w1c, w1)
+c1_failed = [json.loads(d) for (d,) in w1c.execute("SELECT data FROM event WHERE kind='backup.failed' ORDER BY t_ms, id")]
+c1_done = [json.loads(d) for (d,) in w1c.execute("SELECT data FROM event WHERE kind='backup.done' ORDER BY t_ms, id")]
+w1c.close()
+check("the cap: the versions of a position file are taken first (newest by their STAMP, though their mtimes run the other way), then the named jobs newest first: "
+      "with 250 bytes the three copies and the newest job fit, and the OLDER job is the one left out",
+      c1_names == {H10, H11, H12, "jobs/b.json"} and c1["config_zip"]["tree_files"] == 4 and c1["config_zip"]["tree_bytes"] == 250, sorted(c1_names))
+check("... the cut is WRITTEN in the MANIFEST: how many files and bytes, of which folders, the cap, the order the cap keeps things in, and the names",
+      "# TRUNCATED: 1 files, 100 bytes of jobs/ and data-history/ are NOT in this archive, because more than 250 bytes of them exist; "
+      "%s. Left out (in that order): jobs/a.json" % js.CONFIG_TREE_ORDER in c1_man
+      and "# jobs/ and data-history/: 4 files, 250 bytes archived, at most 250 bytes; %s." % js.CONFIG_TREE_ORDER in c1_man
+      and "the cap keeps the versions of feeders.json, cycle.json and nozzle-calibration.json first, then jobs/, then every other version, each newest first" in js.CONFIG_TREE_ORDER, c1_man)
+check("... and the backup says it: the database copy is verified (ok), the config stage failed with the counts and the names, and the report carries them",
+      c1["ok"] and [f["stage"] for f in c1["failures"]] == ["config"]
+      and "the archive is cut: 1 files (100 bytes) of jobs/ and data-history/ are not in it" in c1["failures"][0]["error"]
+      and js.CONFIG_TREE_ORDER in c1["failures"][0]["error"] and "Left out: jobs/a.json" in c1["failures"][0]["error"]
+      and c1["config_zip"]["tree_left_out"] == 1 and c1["config_zip"]["tree_left_out_bytes"] == 100
+      and [f["stage"] for f in c1_failed] == ["config"] and c1_done[0]["config_tree_left_out"] == 1
+      and c1_done[0]["config_tree_files"] == 4 and c1_done[0]["config_tree_bytes"] == 250, (c1["failures"], c1_failed, c1_done))
+c2, c2_man, c2_names, _ = tree_backup("tree-cut-150", cut_root, tree_max_bytes=150)
+check("with 150 bytes only the three position-file copies fit: BOTH jobs go before any of them is given up (jobs are never taken ahead of a copy of the file the owner taught)",
+      c2_names == {H10, H11, H12} and c2["config_zip"]["tree_left_out"] == 2 and c2["config_zip"]["tree_left_out_bytes"] == 200
+      and any(l.startswith("# TRUNCATED: 2 files, 200 bytes ") and l.endswith("Left out (in that order): jobs/b.json, jobs/a.json") for l in c2_man), c2_man)
+
+# The order itself, one file of each class and each class's two members: the cap keeps class 0 (the versions of feeders.json, cycle.json and
+# nozzle-calibration.json) first, then the named jobs (class 1), then every other version (class 2: data-history/job.json/, data-history/jobs/<name>/),
+# whatever the stamps and the modification times say between the classes.
+check("_tree_class: the versions of the three position files are 0, anything under jobs/ is 1, every other version in data-history/ is 2",
+      [js._tree_class(r) for r in ("data-history/feeders.json/20261012T100000000Z-x.json", "data-history/cycle.json/20261012T100000000Z-x.json",
+                                   "data-history/nozzle-calibration.json/20261012T100000000Z-x.json", "jobs/a.json", "jobs/.kept/x.json", "jobs/.last.json",
+                                   "data-history/job.json/20261012T100000000Z-x.json", "data-history/jobs/a.json/20261012T100000000Z-x.json",
+                                   "data-history/feeders.json")] == [0, 0, 0, 1, 1, 1, 2, 2, 2]
+      and js.CONFIG_TREE_POSITION_LEAVES == ("feeders.json", "cycle.json", "nozzle-calibration.json"))
+def left_out_names(man):
+    """The names the MANIFEST's TRUNCATED line spells out, in the order it gives them."""
+    lines = [l for l in man if l.startswith("# TRUNCATED")]
+    return lines[0].split("Left out (in that order): ", 1)[1].split(", ") if lines else []
+
+
+ORDER = {"data-history/feeders.json/20260101T100000000Z-api-x.json": b"f" * 50,
+         "data-history/cycle.json/20260102T100000000Z-api-x.json": b"c" * 50,
+         "data-history/nozzle-calibration.json/20260103T100000000Z-api-x.json": b"n" * 50,
+         "jobs/j1.json": b"j" * 50,
+         "data-history/jobs/j1.json/20261201T100000000Z-deleted.json": b"h" * 50,
+         "data-history/job.json/20261201T100000000Z-api-x.json": b"w" * 50}
+ORDER_MTIMES = {"jobs/j1.json": EPOCH_OLD}          # the job is the OLDEST file by its mtime, and the class-2 copies are the newest by their stamp
+o1, o1_man, o1_names, _ = tree_backup("tree-order-200", tree_code("tree-order", ORDER, ORDER_MTIMES), tree_max_bytes=200)
+check("the cap keeps the position files' versions, then the job, and gives up the other versions first, whatever the stamps and mtimes say between classes (cap 200: four of six)",
+      o1_names == {n for n in ORDER if js._tree_class(n) < 2} | {"jobs/j1.json"} and o1["config_zip"]["tree_left_out"] == 2
+      and sorted(left_out_names(o1_man)) == sorted(n for n in ORDER if js._tree_class(n) == 2), (sorted(o1_names), o1_man))
+o2, _o2m, o2_names, _ = tree_backup("tree-order-150", tree_code("tree-order-150-code", ORDER, ORDER_MTIMES), tree_max_bytes=150)
+check("... and with room for three, it is the three position files' versions, and the job is given up before any of them",
+      o2_names == {n for n in ORDER if js._tree_class(n) == 0} and o2["config_zip"]["tree_left_out"] == 3, sorted(o2_names))
+
+# A file that does not fit never stops a smaller one behind it, in the same class or the next.
+SKIP = {"data-history/feeders.json/20261012T100000000Z-api-big.json": b"B" * 200,
+        "data-history/feeders.json/20261011T100000000Z-api-small.json": b"s" * 50,
+        "jobs/j.json": b"j" * 40}
+k1, k1_man, k1_names, _ = tree_backup("tree-skip", tree_code("tree-skip-code", SKIP), tree_max_bytes=120)
+check("a file that does not fit does not stop a smaller one behind it: the newest copy (200 bytes) is left out and named, the older copy (50) and the job (40) still go in",
+      k1_names == {"data-history/feeders.json/20261011T100000000Z-api-small.json", "jobs/j.json"} and k1["config_zip"]["tree_left_out"] == 1
+      and left_out_names(k1_man) == ["data-history/feeders.json/20261012T100000000Z-api-big.json"]
+      and any(l.startswith("# TRUNCATED: 1 files, 200 bytes ") and l.endswith("Left out (in that order): data-history/feeders.json/20261012T100000000Z-api-big.json") for l in k1_man), k1_man)
+c3, c3_man, c3_names, _ = tree_backup("tree-cut-none", cut_root)
+check("with the default cap (%d MiB) all of them are in and nothing is cut" % (js.CONFIG_TREE_MAX_BYTES >> 20),
+      js.CONFIG_TREE_MAX_BYTES == 256 * 1024 * 1024 and c3_names == set(CUT) and not c3["failures"] and c3["config_zip"]["tree_left_out"] == 0
+      and not any("TRUNCATED" in l for l in c3_man), c3["failures"])
+many = {"data-history/cycle.json/2026101%dT10000000%dZ-api-x.json" % (d, i): b"x" for d in range(1, 3) for i in range(1, 6)}
+c4, c4_man, _c4n, _ = tree_backup("tree-cut-many", tree_code("tree-many", many), tree_max_bytes=0)
+check("a MANIFEST line never spells out more than %d names: the rest are counted ('and N more')" % js.CONFIG_TREE_LISTED,
+      js.CONFIG_TREE_LISTED == 20 and js._listed(["n%d" % i for i in range(25)]) == ", ".join("n%d" % i for i in range(20)) + " and 5 more"
+      and js._listed(["a", "b"]) == "a, b" and c4["config_zip"]["tree_left_out"] == 10 and any("TRUNCATED: 10 files, 10 bytes" in l for l in c4_man), c4_man)
+many2 = {"data-history/cycle.json/20261001T10000000%dZ-api-x.json" % i: b"x" for i in range(10)}
+many2.update({"data-history/feeders.json/20261002T1000000%02dZ-api-x.json" % i: b"x" for i in range(15)})
+c5, c5_man, _c5n, _ = tree_backup("tree-cut-25", tree_code("tree-many-25", many2), tree_max_bytes=0)
+check("... 25 files left out: the MANIFEST line and the failure message each name 20 and count the 5 more",
+      c5["config_zip"]["tree_left_out"] == 25 and any(l.startswith("# TRUNCATED: 25 files, 25 bytes ") and l.endswith(" and 5 more") for l in c5_man)
+      and [f["stage"] for f in c5["failures"]] == ["config"] and c5["failures"][0]["error"].endswith(" and 5 more"), (c5_man, c5["failures"]))
+
+# A folder that is not there is no fault, and a folder with nothing in it is none either.
+nf_root = tree_code("tree-none", {"job.json": b'{"x": 1}'})
+n1, n1_man, n1_names, _ = tree_backup("tree-none-data", nf_root)
+check("no jobs/ and no data-history/ (a machine that has saved no named job): the archive is made, the MANIFEST names both as absent, nothing fails",
+      not n1["failures"] and n1["ok"] and n1_names == {"job.json"} and "# absent: jobs/" in n1_man and "# absent: data-history/" in n1_man
+      and "# jobs/ and data-history/: 0 files, 0 bytes archived, at most %d bytes; %s." % (js.CONFIG_TREE_MAX_BYTES, js.CONFIG_TREE_ORDER) in n1_man
+      and n1["config_zip"]["tree_files"] == 0, (n1["failures"], n1_man))
+os.makedirs(os.path.join(nf_root, "jobs"))
+os.makedirs(os.path.join(nf_root, "data-history", "feeders.json"))
+n2, n2_man, n2_names, _ = tree_backup("tree-empty-data", nf_root)
+check("... and the folders there but empty: the same, and neither is called absent", not n2["failures"] and n2_names == {"job.json"}
+      and "# absent: jobs/" not in n2_man and "# absent: data-history/" not in n2_man, n2_man)
+open(os.path.join(nf_root, "jobs", "only.json"), "wb").write(b"{}")
+shutil.rmtree(os.path.join(nf_root, "data-history"))
+n3, n3_man, n3_names, _ = tree_backup("tree-jobs-only-data", nf_root)
+check("... and jobs/ alone: it is archived, and data-history/ is named absent", n3_names == {"job.json", "jobs/only.json"}
+      and "# absent: data-history/" in n3_man and "# absent: jobs/" not in n3_man and not n3["failures"], n3_man)
+
+# What cannot be read is named, never skipped without a word, and never costs the other files.
+unr_root = tree_code("tree-unreadable", {"jobs/plain.json": b'{"name": "plain"}', "jobs/other.json": b'{"name": "other"}',
+                                        "jobs/gone.json": b'{"name": "gone"}',
+                                        "data-history/feeders.json/20261012T100000000Z-api-x.json": b"{}"})
+refused_path = os.path.join(unr_root, "jobs", "plain.json")
+gone_path = os.path.join(unr_root, "jobs", "gone.json")
+
+
+def tree_open(path, *a, **k):
+    if str(path) == refused_path:
+        raise PermissionError(13, "The process cannot access the file because it is being used by another process", str(path))
+    if str(path) == gone_path:
+        raise FileNotFoundError(2, "No such file or directory", str(path))      # it was there when the folder was listed
+    return open(path, *a, **k)
+
+
+js.open = tree_open
+try:
+    u1, u1_man, u1_names, _ = tree_backup("tree-unreadable-data", unr_root)
+finally:
+    del js.open
+check("a job another process holds open: it is read again, stays refused, is named in the MANIFEST and fails stage config, and the other files are archived",
+      u1["ok"] and u1["config_zip"]["unreadable"] == ["jobs/plain.json"] and "jobs/plain.json" not in u1_names
+      and {"jobs/other.json", "data-history/feeders.json/20261012T100000000Z-api-x.json"} <= u1_names
+      and any(l.startswith("# unreadable, not archived (PermissionError") and l.endswith(": jobs/plain.json") for l in u1_man)
+      and [(f["stage"], "jobs/plain.json" in f["error"]) for f in u1["failures"]] == [("config", True)], (u1["failures"], u1_man))
+check("... a file that was deleted or moved between the listing and the read is said so ('vanished'), and that is no failure",
+      u1["config_zip"]["vanished"] == ["jobs/gone.json"] and "jobs/gone.json" not in u1_names
+      and "# vanished while the archive was written, not archived: jobs/gone.json" in u1_man
+      and all("gone.json" not in f["error"] for f in u1["failures"]), u1_man)
+real_scandir = os.scandir
+locked_dir = os.path.join(unr_root, "jobs", "locked")
+os.makedirs(locked_dir)
+
+
+def tree_scandir(path="."):
+    if str(path) == locked_dir:
+        raise PermissionError(13, "Permission denied", str(path))
+    return real_scandir(path)
+
+
+os.scandir = tree_scandir
+try:
+    u2, u2_man, u2_names, _ = tree_backup("tree-locked-data", unr_root)
+finally:
+    os.scandir = real_scandir
+check("a folder that cannot be listed is named in the MANIFEST (with a trailing /) and fails stage config, and the rest is archived",
+      u2["ok"] and "jobs/locked/" in u2["config_zip"]["unreadable"] and {"jobs/plain.json", "jobs/other.json"} <= u2_names
+      and any(l.startswith("# unreadable, not archived (PermissionError") and l.endswith(": jobs/locked/") for l in u2_man)
+      and any(f["stage"] == "config" and "jobs/locked/" in f["error"] for f in u2["failures"]), (u2["failures"], u2_man))
+if os.name != "nt" and hasattr(os, "symlink"):
+    os.rmdir(locked_dir)
+    try:
+        os.symlink(unr_root, os.path.join(unr_root, "jobs", "loop"), target_is_directory=True)
+    except OSError:
+        pass
+    open(os.path.join(unr_root, "jobs", "x\n" + "0" * 64 + "  forged.json"), "wb").write(b"{}")
+    u3, u3_man, u3_names, _ = tree_backup("tree-odd-data", unr_root)
+    check("a link to a folder is not followed (a link back to the code folder would never end), and a name with a line break is not archived: "
+          "named with its break escaped, so it can never write a MANIFEST line of its own",
+          not any(n.startswith("jobs/loop") for n in u3_names) and {"jobs/plain.json", "jobs/other.json"} <= u3_names
+          and not any(l.startswith("0" * 64) for l in u3_man) and not any("forged.json" in n for n in u3_names)
+          and any("\\n" + "0" * 64 in l and "line break" in l for l in u3_man), (sorted(u3_names), u3_man))
+else:
+    check("(links and a line break in a name: not made on this OS)", True)
+
+
+def raw_manifest(droot):
+    """The MANIFEST exactly as written (a str, never split by a reader that breaks lines at more than \\n)."""
+    with zipfile.ZipFile(os.path.join(droot, "backup", "config-20261019.zip")) as zz:
+        return zz.read("MANIFEST").decode("utf-8")
+
+
+# Every character str.splitlines() breaks a line at is written out, not carried: a MANIFEST reader that splits on \r alone, on U+2028, on a vertical tab or
+# on U+0085 is fooled by a name that holds one as surely as by \n, and what follows the break would read as a MANIFEST line of its own.
+if os.name != "nt":
+    lb_names = {"cr": "jobs/a\r" + "1" * 64 + "  forged-cr.json", "ls": "jobs/b\u2028" + "2" * 64 + "  forged-ls.json",
+                "vt": "jobs/c\x0b" + "3" * 64 + "  forged-vt.json", "nel": "jobs/d\x85" + "4" * 64 + "  forged-nel.json"}
+    lb_root = tree_code("tree-linebreak", dict({"jobs/ok.json": b"{}"}, **{n: b"{}" for n in lb_names.values()}))
+    lb, lb_man, lb_names_in, lb_data = tree_backup("tree-linebreak-data", lb_root)
+    lb_raw = raw_manifest(lb_data)
+    check("a name with \\r, U+2028, a vertical tab or U+0085 in it (not only \\n) is named with the break written out, never archived, and never writes a MANIFEST line of its own",
+          lb_names_in == {"jobs/ok.json"} and len(lb["config_zip"]["unreadable"]) == 4
+          and not any(l.startswith(d * 64) for l in lb_raw.splitlines() for d in "1234")
+          and len(lb_raw.splitlines()) == lb_raw.count("\n")                      # no character but \n breaks a line of the MANIFEST
+          and all(e in lb_raw for e in ("\\r" + "1" * 64, "\\u2028" + "2" * 64, "\\x0b" + "3" * 64, "\\x85" + "4" * 64)), (sorted(lb_names_in), lb_man))
+    check("... and each of the four is named with the reason, and stage config fails (an archive missing a file is not a whole one)",
+          sum(1 for l in lb_man if l.startswith("# unreadable, not archived (its name has a line break") ) == 4
+          and [f["stage"] for f in lb["failures"]] == ["config"], (lb["failures"], lb_man))
+    # A folder that cannot be listed, whose NAME and whose error text hold line breaks: both are escaped (the folder's name is in the MANIFEST line, the text is in it too).
+    lbd_root = tree_code("tree-linebreak-dir", {"jobs/ok.json": b"{}"})
+    lbd_dir = os.path.join(lbd_root, "jobs", "lock\u2028" + "5" * 64 + "  ed")
+    os.makedirs(lbd_dir)
+
+    def lbd_scandir(path="."):
+        if str(path) == lbd_dir:
+            raise PermissionError(13, "Permission\ndenied\r" + "6" * 64 + "  forged-msg", str(path))
+        return real_scandir(path)
+
+    os.scandir = lbd_scandir
+    try:
+        lbd, lbd_man, lbd_names, lbd_data = tree_backup("tree-linebreak-dir-data", lbd_root)
+    finally:
+        os.scandir = real_scandir
+    lbd_raw = raw_manifest(lbd_data)
+    check("a folder that cannot be listed, with a line break in its NAME and in the error's text: both written out, the rest archived, no forged MANIFEST line",
+          lbd_names == {"jobs/ok.json"} and any("/" in e and e.startswith("jobs/lock") for e in lbd["config_zip"]["unreadable"])
+          and not any(l.startswith(d * 64) for l in lbd_raw.splitlines() for d in "56") and len(lbd_raw.splitlines()) == lbd_raw.count("\n")
+          and "\\u2028" + "5" * 64 in lbd_raw and "\\ndenied\\r" + "6" * 64 in lbd_raw, (lbd["config_zip"]["unreadable"], lbd_man))
+    # A file whose stat fails with a message that holds line breaks: the same.
+    st_root = tree_code("tree-stat-error", {"jobs/ok.json": b"{}", "jobs/sick.json": b"{}"})
+    sick_path = os.path.join(st_root, "jobs", "sick.json")
+    real_stat = os.stat
+
+    def sick_stat(path, *a, **k):
+        if str(path) == sick_path:
+            raise OSError(5, "Input/output\nerror\u2028" + "7" * 64 + "  forged-stat")
+        return real_stat(path, *a, **k)
+
+    os.stat = sick_stat
+    try:
+        st1, st1_man, st1_names, st1_data = tree_backup("tree-stat-error-data", st_root)
+    finally:
+        os.stat = real_stat
+    st1_raw = raw_manifest(st1_data)
+    check("a file that cannot be examined (stat fails, the error's text holds line breaks): named with the text on one line, the rest archived, stage config fails",
+          st1_names == {"jobs/ok.json"} and st1["config_zip"]["unreadable"] == ["jobs/sick.json"] and [f["stage"] for f in st1["failures"]] == ["config"]
+          and not any(l.startswith("7" * 64) for l in st1_raw.splitlines()) and len(st1_raw.splitlines()) == st1_raw.count("\n")
+          and "\\nerror\\u2028" + "7" * 64 in st1_raw, (st1["failures"], st1_man))
+else:
+    check("(names with line breaks: not made on this OS)", True)
+
+# The server's temporary names are left out; a name that only LOOKS like one is data and is archived.
+nd_root = tree_code("tree-nodot-tmp", {"jobs/notes.tmp": b"keep me", "jobs/.last.json": b"{}", "jobs/job.rename.json": b"{}",
+                                       "jobs/.half.json.0123456789abcdef0123456789abcdef.tmp": b"half",
+                                       "jobs/Half.json.0123456789abcdef0123456789abcdef.rename": b"half"})
+nd1, nd1_man, nd1_names, _ = tree_backup("tree-nodot-tmp-data", nd_root)
+check("a file called x.tmp with NO leading dot is a job, not the server's half-written copy: it is archived (and .last.json, job.rename.json); the dotted .tmp and the .rename are not",
+      nd1_names == {"jobs/notes.tmp", "jobs/.last.json", "jobs/job.rename.json"} and not nd1["failures"], (sorted(nd1_names), nd1_man))
+
+# A file another process holds open for a moment (Windows: a sharing violation, an antivirus scan) is read again, as the fixed files are: it is archived,
+# not named unreadable, and nothing fails.
+tl_root = tree_code("tree-transient", {"jobs/busy.json": b'{"name": "busy"}', "jobs/free.json": b"{}"})
+busy_path = os.path.join(tl_root, "jobs", "busy.json")
+tl_calls, tl_naps = [], []
+
+
+def tl_open(path, *a, **k):
+    if str(path) == busy_path:
+        tl_calls.append(1)
+        if len(tl_calls) == 1:
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process", str(path))
+    return open(path, *a, **k)
+
+
+js.open = tl_open
+real_sleep_tl = time.sleep
+time.sleep = lambda secs: tl_naps.append(secs)
+try:
+    tl, tl_man, tl_names, _ = tree_backup("tree-transient-data", tl_root)
+finally:
+    del js.open
+    time.sleep = real_sleep_tl
+check("a job another process holds for an instant is read again and archived (the first open is refused, the second is read): not named unreadable, no failure, and the wait was a short one",
+      tl_names == {"jobs/busy.json", "jobs/free.json"} and len(tl_calls) == 2 and tl["config_zip"]["unreadable"] == [] and not tl["failures"]
+      and tl_naps and max(tl_naps) <= 0.5 and not any("unreadable" in l for l in tl_man), (tl_calls, tl_naps, tl_man))
+
+# A file that stays unreadable is named with the OS's own message, and that message is written on ONE line too (a message may carry a line break, and
+# what follows it must not read as a MANIFEST line of its own).
+if os.name != "nt":
+    ul_root = tree_code("tree-unreadable-text", {"jobs/ok.json": b"{}", "jobs/locked.json": b"{}"})
+    locked_path = os.path.join(ul_root, "jobs", "locked.json")
+
+    def ul_open(path, *a, **k):
+        if str(path) == locked_path:
+            raise PermissionError(13, "sharing\nviolation\r" + "8" * 64 + "  forged-read", str(path))
+        return open(path, *a, **k)
+
+    js.open = ul_open
+    real_sleep_ul = time.sleep
+    time.sleep = lambda secs: None
+    try:
+        ul, ul_man, ul_names, ul_data = tree_backup("tree-unreadable-text-data", ul_root)
+    finally:
+        del js.open
+        time.sleep = real_sleep_ul
+    ul_raw = raw_manifest(ul_data)
+    check("a file that stays unreadable is named with the OS's message on ONE line (the message holds \\n and \\r): no forged MANIFEST line, the rest archived, stage config fails",
+          ul_names == {"jobs/ok.json"} and ul["config_zip"]["unreadable"] == ["jobs/locked.json"] and [f["stage"] for f in ul["failures"]] == ["config"]
+          and not any(l.startswith("8" * 64) for l in ul_raw.splitlines()) and len(ul_raw.splitlines()) == ul_raw.count("\n")
+          and "sharing\\nviolation\\r" + "8" * 64 in ul_raw, (ul["failures"], ul_man))
+
+# The zip format holds dates from 1980 to 2107. A file whose time is outside that (copied from a medium with no clock: epoch 0; a clock gone wrong:
+# year 2200) must still be archived, with the nearest date the format can write, not stop the archive with a ValueError.
+check("_zip_date: a normal time is itself, before 1980 is 1980-01-01, after 2107 is 2107-12-31 23:59:58, the edges are themselves, and a time that is not a date is the backup's own",
+      js._zip_date(ms("2026-06-01T12:34:56") / 1000, T0) == (2026, 6, 1, 12, 34, 56)
+      and js._zip_date(0, T0) == (1980, 1, 1, 0, 0, 0) and js._zip_date(ms("1979-12-31T23:59:59") / 1000, T0) == (1980, 1, 1, 0, 0, 0)
+      and js._zip_date(ms("1980-01-01T00:00:00") / 1000, T0) == (1980, 1, 1, 0, 0, 0)
+      and js._zip_date(ms("2200-06-01T00:00:00") / 1000, T0) == (2107, 12, 31, 23, 59, 58)
+      and js._zip_date(ms("2107-12-31T23:59:58") / 1000, T0) == (2107, 12, 31, 23, 59, 58)
+      and js._zip_date(1e30, T0) == (2026, 10, 19, 5, 0, 0) and js._zip_date(float("nan"), T0) == (2026, 10, 19, 5, 0, 0)
+      and js._zip_date(-1e30, T0) == (2026, 10, 19, 5, 0, 0))
+ZD = {"job.json": b'{"x": 1}', "jobs/zero.json": b"{}", "jobs/y1979.json": b"{}", "jobs/y2200.json": b"{}", "jobs/ok.json": b"{}"}
+ZD_TIMES = {"job.json": 0, "jobs/zero.json": 0, "jobs/y1979.json": ms("1979-06-01T00:00:00") / 1000, "jobs/y2200.json": ms("2200-06-01T00:00:00") / 1000,
+            "jobs/ok.json": ms("2026-06-01T12:34:56") / 1000}
+zd, zd_man, zd_names, zd_data = tree_backup("tree-zipdate-data", tree_code("tree-zipdate", ZD, ZD_TIMES))
+with zipfile.ZipFile(os.path.join(zd_data, "backup", "config-20261019.zip")) as zz:
+    zd_dates = {i.filename: i.date_time for i in zz.infolist()}
+check("a file with the time 0, a time before 1980 or a time in 2200 is archived (a fixed file and the jobs alike), with the nearest date the zip can write, and nothing fails",
+      zd["ok"] and not zd["failures"] and zd_names == set(ZD)
+      and zd_dates["job.json"] == (1980, 1, 1, 0, 0, 0) and zd_dates["jobs/zero.json"] == (1980, 1, 1, 0, 0, 0) and zd_dates["jobs/y1979.json"] == (1980, 1, 1, 0, 0, 0)
+      and zd_dates["jobs/y2200.json"] == (2107, 12, 31, 23, 59, 58) and zd_dates["jobs/ok.json"] == (2026, 6, 1, 12, 34, 56), (zd["failures"], zd_dates))
+
+# A file that is not a regular file is never opened (a named pipe in jobs/ would block the backup for ever), and a file that grew between the listing
+# and the read is held to the cap by what was READ, not by what the listing said.
+if os.name != "nt" and hasattr(os, "mkfifo"):
+    fifo_root = tree_code("tree-fifo", {"jobs/real.json": b"{}"})
+    os.mkfifo(os.path.join(fifo_root, "jobs", "pipe.json"))
+    f1c, f1_man, f1_names, _ = tree_backup("tree-fifo-data", fifo_root)
+    check("a named pipe in jobs/ is passed over (never opened: it would block for ever), the real job is archived, and nothing fails",
+          f1_names == {"jobs/real.json"} and not f1c["failures"] and not any("pipe.json" in l for l in f1_man), f1_man)
+else:
+    check("(a named pipe: not made on this OS)", True)
+grow_root = tree_code("tree-grow", {"jobs/small.json": b"s" * 100, "jobs/grows.json": b"g" * 10})
+grow_path = os.path.join(grow_root, "jobs", "grows.json")
+
+
+def grow_open(path, *a, **k):
+    if str(path) == grow_path:
+        return io.BytesIO(b"G" * 500)       # the listing said 10 bytes; 500 are read
+    return open(path, *a, **k)
+
+
+js.open = grow_open
+try:
+    g1, g1_man, g1_names, _ = tree_backup("tree-grow-data", grow_root, tree_max_bytes=300)
+finally:
+    del js.open
+check("a file that grew between the listing and the read is held to the cap by what was READ: it is left out and named, not archived over the cap",
+      "jobs/grows.json" not in g1_names and "jobs/small.json" in g1_names and g1["config_zip"]["tree_left_out"] == 1 and g1["config_zip"]["tree_bytes"] == 100
+      and any(l.startswith("# TRUNCATED: 1 files, 500 bytes ") for l in g1_man), g1_man)
+# A file that is over the cap by the size the LISTING gave is not opened at all: a runaway file in a watched folder is left out and named without being
+# read into memory first (the check after the read is for a file that grew meanwhile, above).
+big_root = tree_code("tree-big", {"jobs/small.json": b"s" * 100, "jobs/big.json": b"B" * 400})
+big_path = os.path.join(big_root, "jobs", "big.json")
+big_opened = []
+
+
+def spy_open(path, *a, **k):
+    big_opened.append(str(path))
+    return open(path, *a, **k)
+
+
+js.open = spy_open
+try:
+    b1, b1_man, b1_names, _ = tree_backup("tree-big-data", big_root, tree_max_bytes=300)
+finally:
+    del js.open
+check("a file over the cap by its LISTED size is never opened: it is left out and named, and the file that fits is archived",
+      big_path not in big_opened and "jobs/big.json" not in b1_names and "jobs/small.json" in b1_names and b1["config_zip"]["tree_left_out"] == 1
+      and any(l.startswith("# TRUNCATED: 1 files, 400 bytes ") for l in b1_man), (big_opened, b1_man))
+# Kept evidence of a file that did NOT parse is read once and kept as read: no waiting for it to become valid JSON (the fixed files wait, a half-written
+# machine-state.json may be about to be whole; these are written whole and never changed in place).
+nap = []
+real_sleep = time.sleep
+time.sleep = lambda secs: nap.append(secs)
+try:
+    e1, e1_man, e1_names, _ = tree_backup("tree-evidence-data", tree_code("tree-evidence", {"jobs/.kept/job.unreadable-20261018-120001-ba9876543210.json": b'{"not valid'}))
+finally:
+    time.sleep = real_sleep
+check("kept evidence that is not valid JSON is archived as read with no wait for it to parse (the fixed files may wait for a half-written file; these never do)",
+      e1_names == {"jobs/.kept/job.unreadable-20261018-120001-ba9876543210.json"} and nap == [] and not e1["failures"]
+      and not any("not valid JSON" in l for l in e1_man), (nap, e1_man))
+# The archive is read back before it is kept, member by member: a member that does not read back as its MANIFEST line says (here a jobs/ file and a fixed
+# file, read back wrong) fails stage config and leaves NO archive behind, never one that says what it does not hold.
+real_zip_open = zipfile.ZipFile.open
+rb_root = tree_code("tree-readback", {"jobs/plain.json": b'{"name": "plain"}', "job.json": b'{"x": 1}'})
+
+
+def bad_zip_open(self, name, mode="r", *a, **k):
+    fh = real_zip_open(self, name, mode, *a, **k)
+    if mode == "r" and getattr(name, "filename", name) == "jobs/plain.json":
+        return io.BytesIO(fh.read()[:-1] + b"X")
+    return fh
+
+
+zipfile.ZipFile.open = bad_zip_open
+try:
+    rb_data = new_root("tree-readback-data")
+    opened(rb_data).close()
+    rb = js.backup_now(None, rb_data, rb_root, None, t_ms=T0, spool=QUIET)
+finally:
+    zipfile.ZipFile.open = real_zip_open
+check("a member that does not read back as its MANIFEST line says: stage config fails with its name, and no archive is kept",
+      [f["stage"] for f in rb["failures"]] == ["config"] and "jobs/plain.json" in rb["failures"][0]["error"] and "does not match its MANIFEST line" in rb["failures"][0]["error"]
+      and rb["config_zip"] is None and not os.path.exists(os.path.join(rb_data, "backup", "config-20261019.zip"))
+      and not any(n.endswith(".part") for n in os.listdir(os.path.join(rb_data, "backup"))), (rb["failures"], os.listdir(os.path.join(rb_data, "backup"))))
+
+# The mirror's copy is the same archive, with the jobs and the history in it (the disk that died is the point).
+with zipfile.ZipFile(os.path.join(usb, "config-20261019.zip")) as zz:
+    usb_names = set(zz.namelist())
+check("the mirror holds the archive with the named jobs and the history in it", set(TREE) <= usb_names
+      and z_read(os.path.join(usb, "config-20261019.zip"), "jobs/برد آزمایشی.json") == TREE["jobs/برد آزمایشی.json"], sorted(usb_names))
+
+# The file table of docs/CYCLE-DATA.md and the archive, both ways (scripts/test_config_archive_table.mjs reads the same two lists as text and is in the runner;
+# this suite is run by hand). Read: the first column of the first table under «## Files», every `code span` in it; a path that ends in / is a folder (it
+# must be a CONFIG_TREES entry), any other is a file (it must be in CONFIG_FILES). The other way: every position file the project writes is in the table, and
+# every entry of CONFIG_FILES is in the table, is the .bak of one that is, or is on the short list of files archived on purpose and not in the table.
+doc_text = open(os.path.join(ROOT, "docs", "CYCLE-DATA.md"), encoding="utf-8").read()
+files_sec = doc_text.split("\n## Files\n", 1)[1].split("\n## ", 1)[0].split("\n### ", 1)[0]
+doc_paths = [p for row in files_sec.splitlines() if row.startswith("| `") for p in re.findall(r"`([^`]+)`", row.split("|")[1])]
+doc_missing = [p for p in doc_paths if (p.rstrip("/") not in js.CONFIG_TREES if p.endswith("/") else p not in js.CONFIG_FILES)]
+check("every path in the file table of docs/CYCLE-DATA.md (%d found) is in CONFIG_FILES or is a folder in CONFIG_TREES" % len(doc_paths),
+      len(doc_paths) >= 8 and {"machine-state.json", "nozzle-calibration.json", "feeders.json", "cycle.json", "job.json", "jobs/", "data-history/"} <= set(doc_paths)
+      and not doc_missing, (doc_paths, doc_missing))
+POSITION_PATHS = ["machine-state.json", "nozzle-calibration.json", "feeders.json", "cycle.json", "job.json", "frame-checks.json", "jobs/", "data-history/"]
+ARCHIVED_NOT_IN_TABLE = {"production-log.jsonl", "production-counters.json", "vision-cal/active.json"}
+not_in_table = [p for p in POSITION_PATHS if p not in doc_paths]
+not_accounted = [f for f in js.CONFIG_FILES if f not in doc_paths and f not in ARCHIVED_NOT_IN_TABLE
+                 and not (f.endswith(".bak") and (f[:-4] in doc_paths or f[:-4] in ARCHIVED_NOT_IN_TABLE))]
+check("... and the other way: every position file the project writes is in the table, and every entry of CONFIG_FILES is in the table, the .bak of one that is, or on the short list of archived non-positions",
+      not not_in_table and not not_accounted and ARCHIVED_NOT_IN_TABLE <= set(js.CONFIG_FILES)
+      and ["%s/" % t for t in js.CONFIG_TREES] == ["jobs/", "data-history/"], (not_in_table, not_accounted))
 
 # What Windows refuses (a file another process holds open, a sharing violation), simulated by
 # making the call fail: the kept files must still match their sidecars, and one refused file
@@ -2461,7 +2968,7 @@ with zipfile.ZipFile(fz) as z:
     zman = z.read("MANIFEST").decode("utf-8").splitlines()
 check("... one that stays refused is named in the MANIFEST, the other files are archived, and stage config says so",
       s2b["ok"] and (s2b["config_zip"] or {}).get("unreadable") == ["machine-state.json"] and "machine-state.json" not in znames
-      and znames == set(CONFIG) - {"machine-state.json"} | {"MANIFEST"} and matches(fz)
+      and znames == set(CONFIG) - {"machine-state.json"} | set(TREE) | {"MANIFEST"} and matches(fz)
       and any(l.startswith("# unreadable, not archived (PermissionError") and l.endswith(": machine-state.json")
               for l in zman)
       and [(f["stage"], "machine-state.json" in f["error"]) for f in s2b["failures"]] == [("config", True)],

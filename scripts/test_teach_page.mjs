@@ -672,6 +672,33 @@ const FA_DIGITS = s => String(s).replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[d]);
   report('translateRefusal gives each of the ' + codes.length + ' codes a Persian sentence of its own, with the server\'s English under it', stub.length === 0, stub.join(', '));
   const sameFa = uniq(codes.map(c => h.page(`translateRefusal('x', ${JSON.stringify(c)})`).split('\n(')[0]));
   report('... and no two step-15 codes share one sentence (each says its own cause)', sameFa.length === codes.length, `${sameFa.length} sentences for ${codes.length} codes`);
+  // H2 fix round (2026-11-11): the server's sentence for a MISSING calibration file with something left of it (a .bak or .tmp, a kept .unreadable copy, versions in data-history) reaches translateRefusal WITH its
+  // code on the routes that send it (calibration_missing_copy) and WITHOUT one where a route wraps it («Calibration not saved: », «Offsets not applied: ») or the page reads /api/calibration/get itself
+  // (translateRefusal(res.error)). The two must give the SAME Persian, the code's. Before, the text rule said «the backup copy exists, rename it back», which is wrong for a file with only its history left, and
+  // never named «تاریخچهٔ نسخه‌ها ← برگرداندن».
+  const CAL_MISS = [
+    'Calibration file missing - not seeded; 1 earlier version is in data-history/nozzle-calibration.json - History -> restore is the way back',
+    'Calibration file missing - not seeded; the bytes of an earlier file that could not be read are kept as nozzle-calibration.json.unreadable',
+    'Calibration file missing - not seeded; nozzle-calibration.json.bak is there - copy it back to nozzle-calibration.json',
+    'Calibration file missing - not seeded; nozzle-calibration.json.bak is there - copy it back to nozzle-calibration.json; the bytes of an earlier file that could not be read are kept as nozzle-calibration.json.unreadable; 3 earlier versions are in data-history/nozzle-calibration.json - History -> restore is the way back',
+    'Calibration not saved: Calibration file missing - not seeded; 2 earlier versions are in data-history/nozzle-calibration.json - History -> restore is the way back',
+    'Offsets not applied: Calibration file missing - not seeded; the bytes of an earlier file that could not be read are kept as nozzle-calibration.json.unreadable',
+  ];
+  const calBad = [];
+  for (const msg of CAL_MISS) {
+    const noCode = h.page(`translateRefusal(${JSON.stringify(msg)})`);
+    const withCode = h.page(`translateRefusal(${JSON.stringify(msg)}, 'calibration_missing_copy')`);
+    const head = noCode.split('\n(')[0];
+    const ok = noCode === withCode && noCode.endsWith('\n(' + msg + ')') && head.includes('«تاریخچهٔ نسخه‌ها ← برگرداندن»') && head.includes('.unreadable') && head.includes('data-history')
+      && !head.includes('نسخه‌ی پشتیبانش هست') && !head.includes('آن نسخه را به نام nozzle-calibration.json برگردانید');
+    if (!ok) calBad.push(msg.slice(0, 70) + ' => ' + head.slice(0, 80));
+  }
+  report('a missing calibration file with something left of it is said the same in Persian with the code and without it (a prefixed or page-read message): the code\'s sentence, naming «تاریخچهٔ نسخه‌ها ← برگرداندن», the .unreadable copy and data-history, not the old «rename the backup back»', calBad.length === 0, calBad.join(' | '));
+  // The four sentences that send the operator to the history say that the history holds a file as it was BEFORE each change, so the newest save may be missing.
+  const CAVEAT_CODES = ['feeders_file', 'cycle_file', 'calibration_missing_copy', 'job_working_missing_copy'];
+  const noCaveat = CAVEAT_CODES.filter(c => { const head = h.page(`translateRefusal('x', ${JSON.stringify(c)})`).split('\n(')[0]; return !(head.includes('پیش از هر تغییر بود') && head.includes('آخرین ذخیره ممکن است در آن نباشد') && head.includes('دوباره بررسی کنید')); });
+  report('the four sentences that name «برگرداندن» as the way back for a missing file (feeders, cycle, calibration, the working job) say that the history holds the file as it was BEFORE each change, so the newest save may be missing, and to check the latest values after restoring', noCaveat.length === 0, noCaveat.join(', '));
+  report('... and the calibration sentence no longer says the restore makes the file «as it was»', !h.page(`REFUSAL_CODE_FA.calibration_missing_copy`).includes('همان‌طور که بود می‌سازد'));
   h.off();
 }
 
@@ -1236,7 +1263,7 @@ const FA_DIGITS = s => String(s).replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[d]);
   const X = '<img src=x onerror="alert(1)">&\'';
   const Q = '" autofocus onfocus="alert(2)';
   const v = W.view;
-  v.problem = X; v.feeders.problem = Q; v.load_problems = { cycle: X, feeders: Q };
+  v.problem = X; v.feeders.problem = Q; v.load_problems = { cycle: X, feeders: Q, machine_state: X, machine_state_kept: true };
   v.datum_id = X; v.datum_source = X;
   v.z_timing_in_use = { base_ms: 300, ms_per_mm: 100, source: X };
   v.cycle.tips = { '2': { delta_mm: -0.3, source: X }, '3': { delta_mm: 0.2, source: Q } };
@@ -1298,6 +1325,25 @@ const FA_DIGITS = s => String(s).replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[d]);
   await h.open();
   report('an unreadable cycle.json and feeders.json are said so in red; the badge says a file cannot be read; the lists are said to be defaults, not the files',
     h.text('fdhBadge') === 'فایلی خوانده نمی‌شود' && h.markup('fdhFiles').includes('خوانده نمی‌شود و این سرور آن را جایگزین نمی‌کند') && h.markup('fdhFiles').includes('فهرست خالی یعنی فایل خوانده نشد') && h.markup('fdhFiles').includes('هنگام روشن شدن سرور فایل چرخه خوانده نشد'), h.markup('fdhFiles').replace(/<[^>]*>/g, ' ').slice(0, 300));
+  // H2 (2026-11-11): machine-state.json (the calibration and the gantry, homing and head settings) that the server could not read at start-up, or found missing with a .bak beside it. The
+  // banner line is the server's own sentence, drawn as text, in two variants: its bytes are KEPT (amber) or the copy could NOT be made and nothing is written to the file (red).
+  const msKept = 'machine-state.json: unreadable: Unexpected character - the original bytes are kept as machine-state.json.unreadable-0123456789ab and machine-state.json.bak.unreadable-fedcba987654';
+  W.view.load_problems = { cycle: '', feeders: '', machine_state: msKept, machine_state_kept: true };
+  await h.click('خواندن دوباره از سرور');
+  const msA = h.markup('fdhFiles');
+  report('a machine-state.json that was not read, its bytes kept: an amber line naming the file, saying what was left of it (the file and/or the .bak beside it) is kept, that there is NO restore button for it, that it is put back by hand with the SERVER STOPPED first (the server rewrites the file every 30 s at the latest and would overwrite a copy put there while it runs), and the server sentence with both copy names',
+    msA.includes('fdh-warn') && msA.includes('machine-state.json') && msA.includes('نگه داشته شد') && msA.includes('دکمهٔ برگرداندن نیست') && msA.includes('اول سرور را ببندید') && msA.includes('سرور را دوباره روشن کنید') && msA.includes('رونویسی می‌شود') && msA.includes('machine-state.json.unreadable-0123456789ab') && msA.includes('machine-state.json.bak.unreadable-fedcba987654') && !msA.includes('ساخته نشد؛ پس سرور'), msA);
+  W.view.load_problems = { cycle: '', feeders: '', machine_state: 'machine-state.json: unreadable: x - NOT kept (machine-state.json could not be copied aside); nothing is written to machine-state.json until the copy can be made', machine_state_kept: false };
+  await h.click('خواندن دوباره از سرور');
+  const msB = h.markup('fdhFiles');
+  report('... and when the copy could NOT be made: a red line saying nothing is written to the file until it can be, and to check the free space and the folder',
+    /fdh-bad[^>]*>[^<]*تنظیمات ماشین/.test(msB) && msB.includes('ساخته نشد؛ پس سرور تا ساخته شدن کپی چیزی در آن نمی‌نویسد') && msB.includes('NOT kept'), msB);
+  W.view.load_problems = { cycle: '', feeders: '', machine_state: '', machine_state_kept: true };
+  await h.click('خواندن دوباره از سرور');
+  report('... and with nothing to say (the file was read) there is no machine-state line', !h.markup('fdhFiles').includes('تنظیمات ماشین'));
+  W.view.load_problems = { cycle: '', feeders: '' };
+  await h.click('خواندن دوباره از سرور');
+  report('... and an older server that sends no machine_state at all draws no line and no error', !h.markup('fdhFiles').includes('تنظیمات ماشین') && h.errors.length === 0);
   W.view.problem = ''; W.view.feeders.problem = ''; W.view.load_problems = { cycle: '', feeders: '' }; W.view.exists = false; W.view.feeders.exists = false;
   await h.click('خواندن دوباره از سرور');
   report('files that do not exist yet are said to be made by the first write', h.markup('fdhFiles').includes('هنوز ساخته نشده است') && h.text('fdhBadge') === 'خوانده شد');

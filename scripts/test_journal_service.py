@@ -344,6 +344,12 @@ check("_is_corrupt: SQLITE_CORRUPT and NOTADB are damage, a locked database is n
       jsvc._is_corrupt(sqlite3.DatabaseError("database disk image is malformed"))
       and jsvc._is_corrupt(sqlite3.DatabaseError("file is not a database"))
       and not jsvc._is_corrupt(sqlite3.OperationalError("database is locked")))
+# H2 (2026-11-11): jobs/ and data-history/ are in the daily configuration archive (journal_store.CONFIG_TREES) and are NOT watched: a named job
+# saved between two archives is in the next archive as it then is, and is never a config.file_changed row. The service's own list of watched
+# files is the one the page's settings view and the watcher read; adding a folder to it would make every history copy a journal row.
+check("H2: the folders of the daily archive are not in the config watcher's list",
+      js.CONFIG_TREES == ("jobs", "data-history") and not any(rel.split("/")[0] in js.CONFIG_TREES for rel, _ in jsvc.WATCHED)
+      and "job.json" in [rel for rel, _ in jsvc.WATCHED], [rel for rel, _ in jsvc.WATCHED])
 mem = sqlite3.connect(":memory:")
 json_errors = []
 for sql in ("SELECT json('[')", "SELECT json_extract('{', '$.a')"):

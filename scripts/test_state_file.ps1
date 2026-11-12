@@ -54,10 +54,11 @@ $FuncAst = [System.Management.Automation.Language.FunctionDefinitionAst]
 $IfAst = [System.Management.Automation.Language.IfStatementAst]
 
 # Get-FeederRestGapMs is the loader's one helper: it reads gantry.feeder_rest_gap_ms through it.
-$wantFns = 'Write-JsonAtomic', 'Save-MachineState', 'Test-JournalRate', 'Get-FeederRestGapMs'
+# H2 (2026-11-11): Save-MachineState keeps an unreadable file first (Invoke-MachineStateKeep, which copies with Save-UnreadableDataCopy), so both are the server's own here.
+$wantFns = 'Write-JsonAtomic', 'Save-MachineState', 'Test-JournalRate', 'Get-FeederRestGapMs', 'Invoke-MachineStateKeep', 'Save-UnreadableDataCopy', 'Write-JournalServerStart'
 $fnAsts = @($top | Where-Object { $_ -is $FuncAst -and $wantFns -contains $_.Name })
 $fnDefs = ($fnAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
-$stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'script:jsonAtomicBeforeSwap', 'script:stateSaved'
+$stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'script:jsonAtomicBeforeSwap', 'script:stateSaved', 'script:machineStateKeep', 'script:machineStateLoadProblem', 'script:machineStateKeepOk'
 $stateAsts = @($top | Where-Object { $_ -is $AssignAst -and $stateNames -contains $_.Left.VariablePath.UserPath })
 $stateDefs = ($stateAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $loaderIf = $top | Where-Object { $_ -is $IfAst -and $_.Clauses[0].Item1.Extent.Text -eq 'Test-Path $stateFile' } | Select-Object -First 1
@@ -87,6 +88,8 @@ if ($fails -gt 0) { exit 1 }
 $dir = Join-Path ([System.IO.Path]::GetTempPath()) ("statefile-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $dir | Out-Null
 $stateFile = Join-Path $dir "machine-state.json"
+# What the loader answered; Invoke-MachineStateKeep reads it (the server's own top-level variable). Each section below sets it as its own start needs.
+$machineStateLoad = "missing"
 $script:now = 200000.0
 $script:log = New-Object System.Collections.ArrayList
 $script:journal = New-Object System.Collections.ArrayList
@@ -109,8 +112,8 @@ function Same-Bytes([byte[]]$a, [byte[]]$b) {
 }
 # The existing loader, as the server runs it at start-up: the text of its top-level block, against $stateFile.
 function Run-Loader {
-    # The loader assigns $machineStateLoad in the scope it runs in, which is this function's.
-    $machineStateLoad = $null
+    # The loader assigns $machineStateLoad in the scope it runs in, which is this function's. The server sets it to "missing" on the line before the loader.
+    $machineStateLoad = "missing"
     . ([scriptblock]::Create($loaderText))
     return [string]$machineStateLoad
 }
@@ -130,6 +133,10 @@ function New-SaveData {
 function Remove-StateFiles {
     foreach ($f in @($stateFile, ($stateFile + ".bak"))) { if (Test-Path $f) { Remove-Item -Force $f } }
     Get-ChildItem -Path $dir -Force -Filter "*.tmp" | Remove-Item -Force
+    # H2: the kept copies of an unreadable file, and the keep's once-per-process memory, so each section starts as a new process would.
+    Get-ChildItem -Path $dir -Force -Filter "*.unreadable-*" | Remove-Item -Force
+    $script:machineStateKeep = $null; $script:machineStateLoadProblem = ""; $script:machineStateKeepOk = $true
+    $script:machineStateLoad = "missing"
 }
 
 # --- (1) the written file, read back by the existing loader -------------------------------------------
@@ -326,6 +333,192 @@ Check ((Same-Bytes (Read-Bytes) $old9) -and @(Get-ChildItem -Path $dir -Force -F
 $wjText = [string](@($fnAsts | Where-Object { $_.Name -eq 'Write-JsonAtomic' }) | Select-Object -First 1).Extent.Text
 Check ($wjText -match 'FileOptions\]::WriteThrough' -and $wjText -match 'GetMethod' -and $wjText -match "'Flush'") "the temp file is opened WriteThrough, and FileStream.Flush(bool) is looked for at run time rather than assumed"
 Check ($wjText.IndexOf('jsonAtomicBeforeSwap') -gt $wjText.IndexOf('for ($attempt') -and $wjText -match 'catch \[System\.IO\.IOException\]') "the swap is retried on an IOException only, and the seam runs inside each attempt"
+
+# --- (11) H2 (2026-11-11): the bytes of a file the loader could not read are KEPT before the first write, once, under a name later saves never replace ----
+# What went wrong: a machine-state.json that failed to parse loaded the code defaults, the first save wrote those defaults over it at once (and again every 30 s), the swap
+# kept the damaged bytes as the one .bak, the next swap replaced that too, and the .bak that was the LAST GOOD file went out with the first swap. A file that was MISSING with
+# a .bak beside it lost that .bak the same way. Now Invoke-MachineStateKeep (called by Save-MachineState before its first write, and by Write-JournalServerStart) copies both
+# aside with Save-UnreadableDataCopy; a copy that cannot be made refuses the write. NOT added: a history target, a restore route, an acknowledge latch.
+function Sha12([byte[]]$b) {
+    $h = [System.Security.Cryptography.SHA256]::Create()
+    try { return ([System.BitConverter]::ToString($h.ComputeHash($b))).Replace("-", "").ToLowerInvariant().Substring(0, 12) } finally { $h.Dispose() }
+}
+function Kept-Names { return @(Get-ChildItem -Path $dir -Force -Filter "*.unreadable-*" | Sort-Object Name | ForEach-Object { $_.Name }) }
+$enc11 = New-Object System.Text.UTF8Encoding($false)
+$realCopyFnText = [string](@($fnAsts | Where-Object { $_.Name -eq 'Save-UnreadableDataCopy' }) | Select-Object -First 1).Extent.Text
+
+# A: a corrupt file with a good .bak beside it.
+Remove-StateFiles
+$cal.pulses_per_mm_x = 123.25
+$null = Write-JsonAtomic $stateFile (New-SaveData)
+$cal.pulses_per_mm_x = 124.5
+$null = Write-JsonAtomic $stateFile (New-SaveData) -Backup
+$goodBak = [System.IO.File]::ReadAllBytes($stateFile + ".bak")
+$badBytes = $enc11.GetBytes('{ "calibration": { "pulses_per_mm_x": 99, the write was cut off here')
+[System.IO.File]::WriteAllBytes($stateFile, $badBytes)
+$machineStateLoad = Run-Loader
+Check ($machineStateLoad -like 'unreadable*') "(11) the fixture: a corrupt machine-state.json is reported by the loader"
+Check (@(Kept-Names).Count -eq 0) "(11) the loader keeps nothing itself (it runs before the copy function exists in the server)"
+$script:journal.Clear()
+$script:stateSaved = @{ json = $null; mono = $null }
+$cal.pulses_per_mm_x = 123.25
+$wroteA = Save-MachineState (New-SaveData) $script:now
+$nameBad = "machine-state.json.unreadable-" + (Sha12 $badBytes)
+$nameBak = "machine-state.json.bak.unreadable-" + (Sha12 $goodBak)
+Check ($wroteA -eq $true -and (Run-Loader) -eq 'ok') "(11) the first save writes, and the file then loads"
+$kn = @(Kept-Names)
+Check ($kn.Count -eq 2 -and $kn -ccontains $nameBad -and $kn -ccontains $nameBak) "(11) the corrupt file and the .bak beside it are kept: .unreadable-<12 hex of the sha256> for each"
+Check ((Same-Bytes ([System.IO.File]::ReadAllBytes((Join-Path $dir $nameBad))) $badBytes) -and (Same-Bytes ([System.IO.File]::ReadAllBytes((Join-Path $dir $nameBak))) $goodBak)) "(11) both copies are the original bytes, byte for byte"
+Check ((Same-Bytes ([System.IO.File]::ReadAllBytes($stateFile + ".bak")) $badBytes)) "(11) the swap itself still keeps the corrupt bytes as the .bak (the existing behaviour is unchanged)"
+Check ($script:machineStateKeepOk -eq $true -and $script:machineStateLoadProblem -like 'machine-state.json: unreadable*' -and $script:machineStateLoadProblem.Contains($nameBad) -and $script:machineStateLoadProblem.Contains($nameBak)) "(11) the sentence the page's banner shows names the load result and both kept copies"
+# Later saves (a change, then the 30 s rewrite, many times) never replace the kept copies, and make no others.
+for ($i = 1; $i -le 5; $i++) {
+    $script:now += 31000
+    $dd = New-SaveData; $dd.current_position.y_mm = 10.0 + $i
+    $null = Save-MachineState $dd $script:now
+}
+Check ((Same-Bytes ([System.IO.File]::ReadAllBytes($stateFile + ".bak")) $badBytes) -eq $false) "(11) after more saves the .bak no longer holds the corrupt bytes - the evidence is only in the kept copy"
+$kn2 = @(Kept-Names)
+Check ($kn2.Count -eq 2 -and ($kn2 -join ",") -ceq ($kn -join ",") -and (Same-Bytes ([System.IO.File]::ReadAllBytes((Join-Path $dir $nameBad))) $badBytes) -and (Same-Bytes ([System.IO.File]::ReadAllBytes((Join-Path $dir $nameBak))) $goodBak)) "(11) five more saves leave the kept copies as they were, and make no more"
+Check (@(Journal-Of 'state.write_failed').Count -eq 0) "(11) no write failed"
+# A second start over the same corrupt bytes keeps them once (the name is the hash), not twice.
+[System.IO.File]::WriteAllBytes($stateFile, $badBytes)
+$script:machineStateKeep = $null; $script:machineStateLoadProblem = ""; $machineStateLoad = Run-Loader
+$kp = Invoke-MachineStateKeep
+$badCopies = @(Kept-Names | Where-Object { $_ -like 'machine-state.json.unreadable-*' })
+$bakCopies = @(Kept-Names | Where-Object { $_ -like 'machine-state.json.bak.unreadable-*' })
+Check ($kp.ok -eq $true -and $kp.copy -ceq $nameBad -and $badCopies.Count -eq 1) "(11) a second start over the same corrupt bytes keeps them once: the same name, not a second copy"
+Check ($bakCopies.Count -eq 2 -and $bakCopies -ccontains $nameBak -and $bakCopies -ccontains ("machine-state.json.bak.unreadable-" + (Sha12 ([System.IO.File]::ReadAllBytes($stateFile + ".bak"))))) "(11) the .bak beside it is a different file by then (the last good save), so it is kept too, and the first one stays"
+Check ((Invoke-MachineStateKeep) -is [hashtable] -and [object]::ReferenceEquals((Invoke-MachineStateKeep), $script:machineStateKeep)) "(11) a made keep is remembered for the process: the file is hashed once"
+
+# B: a copy that cannot be made REFUSES the write; the file stays as it was; the next sync tries again.
+Remove-StateFiles
+[System.IO.File]::WriteAllBytes($stateFile, $badBytes)
+$machineStateLoad = Run-Loader
+$script:journal.Clear()
+$script:stateSaved = @{ json = $null; mono = $null }
+. ([scriptblock]::Create('function Save-UnreadableDataCopy([string]$path) { return "" }'))   # the disk will not take the copy
+$wroteB = Save-MachineState (New-SaveData) $script:now
+Check ($wroteB -eq $false -and (Same-Bytes (Read-Bytes) $badBytes)) "(11) when the copy cannot be made the write is refused: the file is byte for byte as it was"
+$wfB = @(Journal-Of 'state.write_failed')
+Check ($wfB.Count -eq 1 -and [string]$wfB[0].msg -like '*could not be copied aside first*' -and [string]$wfB[0].data.error -like '*machine-state.json*') "(11) state.write_failed says the original could not be copied aside first, and names the file"
+Check ($script:machineStateKeepOk -eq $false -and $script:machineStateLoadProblem -like '*NOT kept*' -and $null -eq $script:machineStateKeep) "(11) the banner sentence says NOT kept, and a failed keep is not remembered"
+Check (-not (Test-Path ($stateFile + ".bak")) -and @(Kept-Names).Count -eq 0) "(11) no .bak was made and nothing else was written"
+$script:now += 1000
+. ([scriptblock]::Create($realCopyFnText))                                                    # the disk takes it again
+$wroteB2 = Save-MachineState (New-SaveData) $script:now
+Check ($wroteB2 -eq $true -and @(Kept-Names) -ccontains ("machine-state.json.unreadable-" + (Sha12 $badBytes)) -and (Run-Loader) -eq 'ok') "(11) the next sync tries again: the copy is made first, then the file is written and loads"
+Check ($script:machineStateKeepOk -eq $true -and $script:machineStateLoadProblem -like '*kept as*' -and $script:machineStateLoadProblem -notlike '*NOT kept*') "(11) and the banner sentence now says where the original is kept"
+
+# C: a file that is MISSING with a .bak beside it: the .bak is kept before the second write pushes it out.
+Remove-StateFiles
+$cal.pulses_per_mm_x = 130.5
+$null = Write-JsonAtomic $stateFile (New-SaveData)
+$null = Write-JsonAtomic $stateFile (New-SaveData) -Backup
+$bakC = [System.IO.File]::ReadAllBytes($stateFile + ".bak")
+Remove-Item -Force $stateFile
+$machineStateLoad = Run-Loader
+Check ($machineStateLoad -ceq 'missing') "(11) the fixture: a machine-state.json that is missing"
+$script:stateSaved = @{ json = $null; mono = $null }
+$cal.pulses_per_mm_x = 123.25
+$null = Save-MachineState (New-SaveData) $script:now
+$knC = @(Kept-Names)
+Check ($knC.Count -eq 1 -and $knC[0] -ceq ("machine-state.json.bak.unreadable-" + (Sha12 $bakC)) -and (Same-Bytes ([System.IO.File]::ReadAllBytes((Join-Path $dir $knC[0]))) $bakC)) "(11) a missing file with a .bak beside it: the .bak is kept (and nothing else: there is no file to copy)"
+Check ($script:machineStateLoadProblem -like 'machine-state.json is missing, but machine-state.json.bak is beside it*' -and $script:machineStateLoadProblem.Contains($knC[0])) "(11) and the banner sentence says so, with the copy's name"
+$script:now += 31000; $dC = New-SaveData; $dC.current_position.y_mm = 55.5; $null = Save-MachineState $dC $script:now
+Check ((Same-Bytes ([System.IO.File]::ReadAllBytes($stateFile + ".bak")) $bakC) -eq $false -and (Same-Bytes ([System.IO.File]::ReadAllBytes((Join-Path $dir $knC[0]))) $bakC)) "(11) the second write pushes the .bak out, and the kept copy still holds it"
+
+# D: a file that loaded, and a first start with nothing beside it: nothing is kept, nothing is said.
+Remove-StateFiles
+$null = Write-JsonAtomic $stateFile (New-SaveData)
+$null = Write-JsonAtomic $stateFile (New-SaveData) -Backup
+$machineStateLoad = Run-Loader
+$script:stateSaved = @{ json = $null; mono = $null }
+$null = Save-MachineState (New-SaveData) $script:now
+Check ($machineStateLoad -ceq 'ok' -and @(Kept-Names).Count -eq 0 -and $script:machineStateLoadProblem -ceq '' -and $script:machineStateKeepOk -eq $true) "(11) a file that loaded keeps nothing and says nothing"
+Remove-StateFiles
+$machineStateLoad = Run-Loader
+$script:stateSaved = @{ json = $null; mono = $null }
+$wroteE = Save-MachineState (New-SaveData) $script:now
+Check ($wroteE -eq $true -and @(Kept-Names).Count -eq 0 -and $script:machineStateLoadProblem -ceq '') "(11) a first start (no file, no .bak) keeps nothing, says nothing and writes"
+# F: corrupt, no .bak: the one copy.
+Remove-StateFiles
+[System.IO.File]::WriteAllBytes($stateFile, $badBytes)
+$machineStateLoad = Run-Loader
+$script:stateSaved = @{ json = $null; mono = $null }
+$null = Save-MachineState (New-SaveData) $script:now
+Check (@(Kept-Names).Count -eq 1 -and @(Kept-Names)[0] -ceq ("machine-state.json.unreadable-" + (Sha12 $badBytes)) -and $script:machineStateKeep.bak_copy -ceq '') "(11) a corrupt file with no .bak beside it is kept alone"
+
+# G: the loader's calibration block: a key the file does not hold keeps the value that was there (it was [double]$null = 0 for every key).
+Remove-StateFiles
+$cal.pulses_per_mm_x = 123.25; $cal.x_sign = 1
+$cal.x_max_safe_mm = 111.0
+$keepY = $cal.pulses_per_mm_y; $keepStroke = $cal.x_total_stroke_mm; $keepMargin = $cal.safety_margin_mm
+[System.IO.File]::WriteAllText($stateFile, '{ "calibration": { "x_sign": -1, "x_max_safe_mm": 321.5, "pulses_per_mm_x": null } }', $enc11)
+$mlG = Run-Loader
+Check ($mlG -ceq 'ok' -and $cal.pulses_per_mm_x -eq 123.25 -and $cal.pulses_per_mm_y -eq $keepY -and $cal.x_total_stroke_mm -eq $keepStroke -and $cal.safety_margin_mm -eq $keepMargin) "(11) a calibration block that lacks pulses_per_mm_x (or holds null) keeps the value it had: not 0 pulses per mm, not a 0 stroke, not a 0 margin"
+Check ($cal.x_max_safe_mm -eq 321.5 -and $cal.x_sign -eq -1) "(11) and the keys the file does hold are still read"
+$cal.x_sign = 1
+[System.IO.File]::WriteAllText($stateFile, '{ "calibration": { } }', $enc11)
+$mlG2 = Run-Loader
+Check ($mlG2 -ceq 'ok' -and $cal.pulses_per_mm_x -eq 123.25 -and $cal.x_max_safe_mm -eq 321.5) "(11) an empty calibration block changes nothing"
+$cal.x_max_safe_mm = 111.0
+Remove-StateFiles
+
+# G2 (H2 fix round): ALL NINE keys are read, each one by itself. Nine unguarded casts became one loop over the key names, and a name dropped from that list or misspelt would load the built-in
+# default after every restart (a soft limit, a stroke, a margin or a scale silently not the saved one) with every check above still green, because they look at three of the nine. So: all nine are
+# written with distinct values that are none of the defaults and each must land; then each key is left out in turn (absent, then a JSON null) and must keep the value it had while the other eight land.
+$calKeys = @('pulses_per_mm_x', 'pulses_per_mm_y', 'x_total_stroke_mm', 'y_total_stroke_mm', 'safety_margin_mm', 'x_min_safe_mm', 'x_max_safe_mm', 'y_min_safe_mm', 'y_max_safe_mm')
+$calFileVal = @{}; $calBase = @{}; $calSaved = @{}
+for ($i = 0; $i -lt $calKeys.Count; $i++) { $calFileVal[$calKeys[$i]] = 1000.0 + 7.25 * ($i + 1); $calBase[$calKeys[$i]] = 2000.0 + 3.5 * ($i + 1); $calSaved[$calKeys[$i]] = $cal[$calKeys[$i]] }
+function Set-CalBaseline { foreach ($k in $calKeys) { $cal[$k] = [double]$calBase[$k] } }
+function Write-CalBlock([string]$omit, [bool]$asNull) {
+    $blk = [ordered]@{}
+    foreach ($k in $calKeys) {
+        if ($k -ceq $omit) { if ($asNull) { $blk[$k] = $null } } else { $blk[$k] = [double]$calFileVal[$k] }
+    }
+    $json = (@{ calibration = $blk } | ConvertTo-Json -Depth 4)
+    [System.IO.File]::WriteAllText($stateFile, $json, $enc11)
+}
+Check ($calKeys.Count -eq 9 -and (@($calKeys | Sort-Object -Unique)).Count -eq 9 -and @($calKeys | Where-Object { $calFileVal[$_] -eq $calBase[$_] -or $calFileVal[$_] -eq $calSaved[$_] }).Count -eq 0) "(11) G2 fixture: nine distinct keys whose file values are neither the baseline nor the built-in default"
+Set-CalBaseline
+Write-CalBlock '' $false
+$mlAll = Run-Loader
+$landed = @($calKeys | Where-Object { $cal[$_] -eq $calFileVal[$_] })
+Check ($mlAll -ceq 'ok' -and $landed.Count -eq 9) ("(11) G2: all nine calibration keys are read from the file" + $(if ($landed.Count -ne 9) { " - NOT read: " + (@($calKeys | Where-Object { $landed -cnotcontains $_ }) -join ", ") } else { "" }))
+foreach ($asNull in @($false, $true)) {
+    foreach ($omit in $calKeys) {
+        Set-CalBaseline
+        Write-CalBlock $omit $asNull
+        $mlK = Run-Loader
+        $others = @($calKeys | Where-Object { $_ -cne $omit -and $cal[$_] -eq $calFileVal[$_] })
+        $what = $(if ($asNull) { "a null" } else { "no" }) + " " + $omit
+        Check ($mlK -ceq 'ok' -and $cal[$omit] -eq $calBase[$omit] -and $others.Count -eq 8) ("(11) G2: " + $what + " keeps the value it had (not 0), and the other eight are still read")
+    }
+}
+foreach ($k in $calKeys) { $cal[$k] = $calSaved[$k] }
+Remove-StateFiles
+
+# H: where the keep is called from - pinned in the server's own text.
+$loaderNoKeep = ($loaderText -notmatch 'Invoke-MachineStateKeep' -and $loaderText -notmatch 'Save-UnreadableDataCopy')
+Check $loaderNoKeep "(11) the loader itself does not call the keep or the copy (it runs before Save-UnreadableDataCopy is defined; the first save and the start-up journal call it)"
+$smsText = [string](@($fnAsts | Where-Object { $_.Name -eq 'Save-MachineState' }) | Select-Object -First 1).Extent.Text
+Check ($smsText.IndexOf('Invoke-MachineStateKeep') -gt 0 -and $smsText.IndexOf('Invoke-MachineStateKeep') -lt $smsText.IndexOf('Write-JsonAtomic $stateFile')) "(11) Save-MachineState keeps the original before it writes"
+$jsAst = @($top | Where-Object { $_ -is $FuncAst -and $_.Name -eq 'Write-JournalServerStart' }) | Select-Object -First 1
+$jsKeepCall = $(if ($null -ne $jsAst) { $jsAst.Extent.Text.IndexOf('$kept = Invoke-MachineStateKeep') } else { -1 })
+Check ($jsKeepCall -gt 0 -and $jsKeepCall -lt $jsAst.Extent.Text.IndexOf('if ($null -eq $journalSync)')) "(11) Write-JournalServerStart calls the keep (the CALL, not the word in a comment) before it returns for want of a journal"
+# ... and as behaviour: with NO journal at all (the state of a server whose journal service was never reached) the corrupt file is still kept, and nothing is journalled.
+Remove-StateFiles
+[System.IO.File]::WriteAllBytes($stateFile, $badBytes)
+$machineStateLoad = Run-Loader
+$script:journal.Clear()
+$savedSync = $journalSync; $journalSync = $null
+try { $null = Write-JournalServerStart } finally { $journalSync = $savedSync }
+Check (@(Kept-Names) -ccontains ("machine-state.json.unreadable-" + (Sha12 $badBytes)) -and $script:journal.Count -eq 0 -and (Same-Bytes (Read-Bytes) $badBytes)) "(11) Write-JournalServerStart with no journal at all still keeps the corrupt file (byte for byte), writes nothing to machine-state.json and journals nothing"
+Remove-StateFiles
+$keepFnAst = @($fnAsts | Where-Object { $_.Name -eq 'Invoke-MachineStateKeep' }) | Select-Object -First 1
+$copyAst = @($fnAsts | Where-Object { $_.Name -eq 'Save-UnreadableDataCopy' }) | Select-Object -First 1
+Check ($null -ne $keepFnAst -and $null -ne $copyAst -and $keepFnAst.Extent.Text -match 'Save-UnreadableDataCopy' -and $keepFnAst.Extent.Text -notmatch 'Remove-Item|Move-Item|Add-HistoryCopy|Write-HistoryBytes') "(11) the keep copies with the existing Save-UnreadableDataCopy, deletes and moves nothing, and has no history target"
 
 # ------------------------------------------------------------------------------------------------------
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue

@@ -4,10 +4,11 @@
 #
 #   (1)  the source: the history functions are pinned, every writer of the four files is inventoried (a new one fails here until it is considered), and in each writer the
 #        copy comes BEFORE the replace and a copy that fails refuses the write;
-#   (2)  the pure parts: the stamp, the reason, the key of a path or a name, the prune plan (a hand-made matrix, the 60-day boundary, the only copy, and 200 random scenarios
-#        against a second, differently made reference);
+#   (2)  the pure parts: the stamp, the reason, the key of a path or a name, the prune plan (a hand-made matrix, the 60-day boundary, the only copy, the newest AND the oldest
+#        copy of each day, the reasons that are never pruned, and 200 random scenarios against a second, differently made reference; H2, 2026-11-11);
 #   (3)  the copy: exact bytes (a byte-order mark kept), no copy of a missing file or of a file whose history is not kept, no second copy of the same bytes, stamps that only
-#        go forward, the reason, pruning on a write and a prune that cannot make a write fail;
+#        go forward, the reason, pruning on a write (130 autosaves in one UTC day keep the day's first copy; a before-restore, a restore, a deleted and an operator's reason stay)
+#        and a prune that cannot make a write fail, and the count the missing-file guard uses (Get-SavedFileExtraCopies) against the list;
 #   (4)  every writer produces a copy of what it replaces (feeders, cycle, calibration, the working job, a named job saved over, a delete, an open, a restore, and the real
 #        route functions that write them);
 #   (5)  a copy that fails REFUSES each writer: the file stays byte for byte, no temporary is left, and the refusal says so;
@@ -371,12 +372,20 @@ $tod = New-Object System.Collections.ArrayList
 for ($i = 0; $i -lt 150; $i++) { [void]$tod.Add((New-PlanRow $now.Date.AddMinutes($i) ([string]$i))) }
 $tod = Sort-Newest $tod
 $p = Get-HistoryPrunePlan $tod $now 100 60
-Check (@($p.keep).Count -eq 100 -and @($p.drop).Count -eq 50) "(2) prune plan: 150 copies in one day keep the newest 100 (the day's newest is among them)"
+Check (@($p.keep).Count -eq 101 -and @($p.drop).Count -eq 49 -and (Ids $p.keep) -ceq (Ids (@($tod | Select-Object -First 100) + @($tod | Select-Object -Last 1)))) "(2) prune plan: 150 copies in one day keep the newest 100 AND the day's oldest copy (H2: the file as the day before ended; the newest-100 rule alone dropped exactly that one): 101 kept, 49 dropped"
 $mixed = Sort-Newest @((New-PlanRow $now.Date.AddHours(1) 'a'), (New-PlanRow $now.Date.AddHours(2) 'b'), (New-PlanRow $now.Date.AddHours(3) 'c'), (New-PlanRow $now.AddDays(-1).Date.AddHours(5) 'd'), (New-PlanRow $now.AddDays(-1).Date.AddHours(9) 'e'), (New-PlanRow $now.AddDays(-5).Date.AddHours(1) 'f'), (New-PlanRow $now.AddDays(-5).Date.AddHours(8) 'g'), (New-PlanRow $now.AddDays(-5).Date.AddHours(23) 'h'))
 $p = Get-HistoryPrunePlan $mixed $now 0 60
-Check ((Ids $p.keep) -ceq (Ids @($mixed | Where-Object { $_.id -like '*-tc' -or $_.id -like '*-te' -or $_.id -like '*-th' })) -and @($p.drop).Count -eq 5) "(2) prune plan: with the newest-N rule at 0, the newest copy of each day within the window is what stays (3 days, 3 kept, 5 dropped)"
+Check ((Ids $p.keep) -ceq (Ids @($mixed | Where-Object { $_.id -match '-t[acedfh]$' })) -and @($p.drop).Count -eq 2 -and (Ids $p.drop) -ceq (Ids @($mixed | Where-Object { $_.id -match '-t[bg]$' }))) "(2) prune plan: with the newest-N rule at 0, the newest AND the oldest copy of each day within the window stay (3 days: 6 kept, the 2 in between dropped)"
 $p = Get-HistoryPrunePlan $mixed $now 1 60
-Check (@($p.keep).Count -eq 3 -and @($p.drop).Count -eq 5) "(2) prune plan: the newest copy is also the newest of today, so it is not counted twice"
+Check (@($p.keep).Count -eq 6 -and @($p.drop).Count -eq 2) "(2) prune plan: the newest copy is also the newest of today, so it is not counted twice"
+# a day with a single copy: it is both the newest and the oldest of its day, and is kept once
+$oneDay = Sort-Newest @((New-PlanRow $now.Date.AddHours(2) 'a'), (New-PlanRow $now.AddDays(-1).Date.AddHours(5) 'b'), (New-PlanRow $now.AddDays(-3).Date.AddHours(5) 'c'), (New-PlanRow $now.AddDays(-3).Date.AddHours(6) 'd'))
+$p = Get-HistoryPrunePlan $oneDay $now 0 60
+Check (@($p.keep).Count -eq 4 -and @($p.drop).Count -eq 0) "(2) prune plan: a day with one copy keeps it (newest and oldest at once), a day with two keeps both: nothing dropped"
+# the oldest copy of a day OUTSIDE the window is not kept by the day rule (only the window's days have one)
+$outDay = Sort-Newest @((New-PlanRow $now 'a'), (New-PlanRow $now.AddDays(-100).Date.AddHours(1) 'b'), (New-PlanRow $now.AddDays(-100).Date.AddHours(2) 'c'), (New-PlanRow $now.AddDays(-100).Date.AddHours(3) 'd'))
+$p = Get-HistoryPrunePlan $outDay $now 1 60
+Check (@($p.keep).Count -eq 1 -and $p.keep[0].id -like '*-ta' -and @($p.drop).Count -eq 3) "(2) prune plan: the oldest copy of a day outside the 60-day window is not kept by the day rule: 1 kept (the newest), 3 dropped"
 # the 60-day boundary: today is day 1, so the window opens on 2026-09-13
 $edge = Sort-Newest @((New-PlanRow $now 'now'), (New-PlanRow ([datetime]::new(2026, 9, 13, 0, 0, 0, [System.DateTimeKind]::Utc)) 'in'), (New-PlanRow ([datetime]::new(2026, 9, 12, 23, 59, 59, 999, [System.DateTimeKind]::Utc)) 'out'), (New-PlanRow ([datetime]::new(2026, 9, 12, 10, 0, 0, [System.DateTimeKind]::Utc)) 'out2'))
 $p = Get-HistoryPrunePlan $edge $now 1 60
@@ -391,33 +400,57 @@ for ($i = 0; $i -lt 120; $i++) { [void]$big.Add((New-PlanRow $now.Date.AddMinute
 for ($i = 1; $i -le 80; $i++) { [void]$big.Add((New-PlanRow $now.Date.AddDays(-$i).AddHours(12) ('d' + $i))) }
 $big = Sort-Newest $big
 $p = Get-HistoryPrunePlan $big $now 100 60
-$expKeep = @($big | Select-Object -First 100) + @($big | Where-Object { $_.id -match '-td([0-9]+)$' -and [int]$Matches[1] -le 59 })
-Check (@($p.keep).Count -eq 159 -and @($p.drop).Count -eq 41 -and (Ids $p.keep) -ceq (Ids ($big | Where-Object { $expKeep.id -contains $_.id }))) "(2) prune plan: 200 copies (120 today, then one a day for 80 days) keep the newest 100 and the 59 days before today: 159 kept, 41 dropped"
+$expKeep = @($big | Select-Object -First 100) + @($big | Where-Object { $_.id -match '-td([0-9]+)$' -and [int]$Matches[1] -le 59 }) + @($big | Where-Object { $_.id -like '*-tm0' })
+Check (@($p.keep).Count -eq 160 -and @($p.drop).Count -eq 40 -and (Ids $p.keep) -ceq (Ids ($big | Where-Object { $expKeep.id -contains $_.id }))) "(2) prune plan: 200 copies (120 today, then one a day for 80 days) keep the newest 100, today's oldest copy and the 59 days before today: 160 kept, 40 dropped"
+# H2: the copies somebody made a decision about are never pruned: before-restore-*, restore-*, deleted and any reason that is not a routine one (api-<route>, run-first-done, write, tick, stop).
+function New-ReasonRow([datetime]$at, [string]$reason) { return [pscustomobject]@{ id = ((ConvertTo-HistoryStamp $at) + '-' + $reason); at = $at; reason = $reason } }
+$protNames = @('before-restore-20261001T000000000Z', 'restore-20261001T000000000Z', 'deleted', 'operator-note', 'api-', 'Write')
+$routNames = @('api-calibration-save', 'run-first-done', 'write', 'tick', 'stop', 'api-job-save')
+$reasonRows = New-Object System.Collections.ArrayList
+$hrs = 0
+foreach ($nm in (@('api-newest') + @($protNames) + @($routNames))) { [void]$reasonRows.Add((New-ReasonRow $now.AddDays(-200).AddHours(-$hrs) $nm)); $hrs++ }
+$reasonRows = Sort-Newest $reasonRows
+$p = Get-HistoryPrunePlan $reasonRows $now 1 60
+$keptReasons = @($p.keep | ForEach-Object { $_.reason }) -join ","
+Check (@($p.keep).Count -eq 1 + $protNames.Count -and @($p.drop).Count -eq $routNames.Count -and (@($protNames | Where-Object { @($p.keep | ForEach-Object { $_.reason }) -ccontains $_ }).Count -eq $protNames.Count) -and (@($routNames | Where-Object { @($p.drop | ForEach-Object { $_.reason }) -ccontains $_ }).Count -eq $routNames.Count)) ("(2) prune plan: 200-day-old copies are kept when their reason is not a routine one (before-restore-*, restore-*, deleted, an operator's own note, a bare api-, a different case) and dropped when it is (api-<route>, run-first-done, write, tick, stop): kept [" + $keptReasons + "]")
+$noReason = Sort-Newest @((New-PlanRow $now.AddDays(-300) 'a'), (New-PlanRow $now.AddDays(-301) 'b'), (New-PlanRow $now.AddDays(-302) 'c'))
+$p = Get-HistoryPrunePlan $noReason $now 1 60
+Check (@($p.keep).Count -eq 1 -and @($p.drop).Count -eq 2) "(2) prune plan: a row with no reason at all is routine (Get-HistoryRows always gives one), so the plan of rows that carry only an id and a time is unchanged"
+# the only copy, even when its reason is routine and nothing else keeps it
+$onlyRouting = @((New-ReasonRow $now.AddDays(-500) 'api-x'))
+$p = Get-HistoryPrunePlan $onlyRouting $now 0 60
+Check (@($p.keep).Count -eq 1 -and @($p.drop).Count -eq 0) "(2) prune plan: the only copy is never pruned, whatever its reason, with every rule at its minimum"
 $fut = Sort-Newest @((New-PlanRow $now.AddDays(1) 'f'), (New-PlanRow $now 'n'), (New-PlanRow $now.AddDays(-400) 'o'))
 $p = Get-HistoryPrunePlan $fut $now 1 60
 Check (@($p.keep).Count -eq 2 -and $p.keep[0].id -like '*-tf' -and $p.keep[1].id -like '*-tn' -and @($p.drop).Count -eq 1) "(2) prune plan: a copy stamped in the future (a clock that was ahead) is kept as the newest of its day, with no error"
 # 150 random scenarios against a second formulation: age in whole days, and a seen-days table, instead of a cut date
-function Get-RefKeep($times, [datetime]$nowUtc, [int]$kn, [int]$kd) {
+function Get-RefKeep($times, $reasons, $protList, [datetime]$nowUtc, [int]$kn, [int]$kd) {
     $n = $times.Count
     if ($n -eq 0) { return "" }
     $keep = @{}
     for ($i = 0; $i -lt [Math]::Min($kn, $n); $i++) { $keep[$i] = $true }
     $win = [Math]::Max(1, $kd)
-    $seen = @{}
+    $first = @{}; $last = @{}
     for ($i = 0; $i -lt $n; $i++) {
         $age = [int][Math]::Round(($nowUtc.Date - $times[$i].Date).TotalDays)
         if ($age -gt ($win - 1)) { continue }
         $k = [string]$times[$i].Date.Ticks
-        if (-not $seen.ContainsKey($k)) { $seen[$k] = $true; $keep[$i] = $true }
+        if (-not $first.ContainsKey($k)) { $first[$k] = $i }
+        $last[$k] = $i
     }
+    foreach ($k in $first.Keys) { $keep[[int]$first[$k]] = $true; $keep[[int]$last[$k]] = $true }
+    for ($i = 0; $i -lt $n; $i++) { if ($protList -ccontains [string]$reasons[$i]) { $keep[$i] = $true } }
     if ($keep.Count -eq 0) { $keep[0] = $true }
     return ((@($keep.Keys | Sort-Object) | ForEach-Object { [string]$_ }) -join ",")
 }
-$rng = New-Object System.Random 20261111
+$rng = New-Object System.Random 20261112
 $badSc = New-Object System.Collections.ArrayList
 $knChoices = @(0, 1, 5, 100)
 $kdChoices = @(1, 3, 60)
-for ($sc = 0; $sc -lt 150; $sc++) {
+$routPool = @('', 'api-calibration-save', 'api-feeder-set', 'run-first-done', 'write', 'tick', 'stop')
+$protPool = @('before-restore-20261101T000000000Z', 'restore-20261101T000000000Z', 'deleted', 'operator-note', 'api-', 'Write')
+$sawProtected = 0; $sawOldestExtra = 0
+for ($sc = 0; $sc -lt 200; $sc++) {
     $n = $rng.Next(0, 121)
     $set = New-Object 'System.Collections.Generic.HashSet[long]'
     $times = New-Object System.Collections.ArrayList
@@ -426,18 +459,22 @@ for ($sc = 0; $sc -lt 150; $sc++) {
         if ($set.Add($mins)) { [void]$times.Add($now.AddMinutes(-$mins)) }
     }
     $sorted = @($times | Sort-Object -Descending)
-    $rows = @(); for ($i = 0; $i -lt $sorted.Count; $i++) { $rows += ,([pscustomobject]@{ id = [string]$i; at = $sorted[$i] }) }
+    $reasons = @(); for ($i = 0; $i -lt $sorted.Count; $i++) { if ($rng.Next(0, 100) -lt 15) { $reasons += $protPool[$rng.Next(0, $protPool.Count)] } else { $reasons += $routPool[$rng.Next(0, $routPool.Count)] } }
+    $rows = @(); for ($i = 0; $i -lt $sorted.Count; $i++) { $rows += ,([pscustomobject]@{ id = [string]$i; at = $sorted[$i]; reason = [string]$reasons[$i] }) }
     $kn = $knChoices[$rng.Next(0, 4)]; $kd = $kdChoices[$rng.Next(0, 3)]
     $plan = Get-HistoryPrunePlan $rows $now $kn $kd
     $gotKeep = ((@($plan.keep | ForEach-Object { [int]$_.id } | Sort-Object) | ForEach-Object { [string]$_ }) -join ",")
-    $ref = Get-RefKeep $sorted $now $kn $kd
+    $ref = Get-RefKeep $sorted $reasons $protPool $now $kn $kd
     $all = (@($plan.keep | ForEach-Object { [int]$_.id }) + @($plan.drop | ForEach-Object { [int]$_.id }) | Sort-Object) -join ","
     $want = ""
     if ($n -gt 0) { $want = ((0..($n - 1)) | ForEach-Object { [string]$_ }) -join "," }
-    $inv = ($all -ceq $want) -and ($n -eq 0 -or (@($plan.keep).Count -ge 1 -and [int]$plan.keep[0].id -eq 0))
+    # The newest copy is always kept when the newest-N rule is at least 1 (the server's is 100); with it at 0 something is always kept (the only copy is never pruned).
+    $inv = ($all -ceq $want) -and ($n -eq 0 -or (@($plan.keep).Count -ge 1 -and ($kn -lt 1 -or [int]$plan.keep[0].id -eq 0)))
+    $inv = $inv -and (@($plan.drop | Where-Object { $protPool -ccontains [string]$_.reason }).Count -eq 0)
+    $sawProtected += @($reasons | Where-Object { $protPool -ccontains $_ }).Count
     if ($gotKeep -cne $ref -or -not $inv) { [void]$badSc.Add("scenario " + $sc + " n=" + $n + " kn=" + $kn + " kd=" + $kd + " got [" + $gotKeep + "] ref [" + $ref + "]") }
 }
-Check ($badSc.Count -eq 0) ("(2) prune plan: 150 random scenarios (0 to 120 copies over 120 days, newest-N of 0/1/5/100, windows of 1/3/60 days) agree with a second formulation; every copy is kept or dropped once, and the newest is always kept" + $(if ($badSc.Count) { " - " + ($badSc | Select-Object -First 3) -join " | " } else { "" }))
+Check ($badSc.Count -eq 0 -and $sawProtected -gt 100) ("(2) prune plan: 200 random scenarios (0 to 120 copies over 120 days, a random 15% with a protected reason, newest-N of 0/1/5/100, windows of 1/3/60 days) agree with a second formulation that keeps the newest and the oldest copy of each day in the window and every protected reason; every copy is kept or dropped once, something is always kept (the newest whenever the newest-N rule is 1 or more), and no protected copy is ever dropped (" + $sawProtected + " protected copies were generated)" + $(if ($badSc.Count) { " - " + ($badSc | Select-Object -First 3) -join " | " } else { "" }))
 
 # =============================== (3) the copy ===============================
 $d = New-Case
@@ -543,13 +580,13 @@ $script:historyBeforeSwap = { param($t, $f)
     if ([string]$f -like '*data-history*' -and $script:burst -lt 1) {
         $script:burst++
         $s0 = ConvertFrom-HistoryStamp ([System.IO.Path]::GetFileName([string]$f).Substring(0, 19))
-        for ($i = 0; $i -lt 250; $i++) { [System.IO.File]::WriteAllBytes((Join-Path ([System.IO.Path]::GetDirectoryName([string]$f)) ((ConvertTo-HistoryStamp $s0.AddMilliseconds($i)) + '-burst.json')), [byte[]](0x7B, 0x7D)) }
+        for ($i = 0; $i -lt 250; $i++) { [System.IO.File]::WriteAllBytes((Join-Path ([System.IO.Path]::GetDirectoryName([string]$f)) ((ConvertTo-HistoryStamp $s0.AddMilliseconds($i)) + '-api-burst.json')), [byte[]](0x7B, 0x7D)) }
     }
 }
-$rN = Add-HistoryCopy $feedersFile "burst"
+$rN = Add-HistoryCopy $feedersFile "api-burst"
 $script:historyBeforeSwap = $null
 $rowsN = Rows 'feeders.json'
-Check ($rN.ok -and $rN.copied -and $rowsN.Count -eq 100 -and $rowsN[0].id -ceq '20261111T080000250Z-burst' -and (Same-Bytes (Get-Bytes $rowsN[0].path) $feedersA) -and $rowsN[1].id -ceq '20261111T080000249Z-burst' -and @($rowsN | Select-Object -Skip 1 | Where-Object { (Get-Bytes $_.path).Length -ne 2 }).Count -eq 0) "(3) 250 copies another writer made between the listing and the swap are stepped past in one go (past the newest listed now, not a millisecond at a time, which would give up after 200): the copy is made after them, none of theirs is touched, and the pruning that follows keeps the newest 100"
+Check ($rN.ok -and $rN.copied -and $rowsN.Count -eq 101 -and $rowsN[0].id -ceq '20261111T080000250Z-api-burst' -and (Same-Bytes (Get-Bytes $rowsN[0].path) $feedersA) -and $rowsN[1].id -ceq '20261111T080000249Z-api-burst' -and $rowsN[100].id -ceq '20261111T080000000Z-api-burst' -and @($rowsN | Select-Object -Skip 1 | Where-Object { (Get-Bytes $_.path).Length -ne 2 }).Count -eq 0) "(3) 250 copies another writer made between the listing and the swap are stepped past in one go (past the newest listed now, not a millisecond at a time, which would give up after 200): the copy is made after them, none of theirs is touched, and the pruning that follows keeps the newest 100 and the oldest copy of that day (101)"
 
 # --- pruning on a write ---
 $d = New-Case
@@ -558,12 +595,12 @@ Put $feedersFile $feedersA
 $hdir = Hdir 'feeders.json'
 [void][System.IO.Directory]::CreateDirectory($hdir)
 $base = [datetime]::new(2026, 1, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
-for ($i = 0; $i -lt 105; $i++) { PutText (Join-Path $hdir ((ConvertTo-HistoryStamp $base.AddHours($i)) + '-old.json')) ('{"i":' + $i + '}') }
+for ($i = 0; $i -lt 105; $i++) { PutText (Join-Path $hdir ((ConvertTo-HistoryStamp $base.AddHours($i)) + '-api-old.json')) ('{"i":' + $i + '}') }
 PutText (Join-Path $hdir 'notes.txt') 'keep me'
-$r = Add-HistoryCopy $feedersFile 'new'
+$r = Add-HistoryCopy $feedersFile 'api-new'
 $rows = Rows 'feeders.json'
-Check ($r.ok -and $r.copied -and $rows.Count -eq 100 -and $rows[0].id -ceq '20261111T080000000Z-new') "(3) a copy prunes: 105 old copies and the new one is 106; the newest 100 stay"
-$oldLeft = @($rows | Where-Object { $_.reason -ceq 'old' } | ForEach-Object { $_.stamp })
+Check ($r.ok -and $r.copied -and $rows.Count -eq 100 -and $rows[0].id -ceq '20261111T080000000Z-api-new') "(3) a copy prunes: 105 old copies and the new one is 106; the newest 100 stay"
+$oldLeft = @($rows | Where-Object { $_.reason -ceq 'api-old' } | ForEach-Object { $_.stamp })
 $expectLeft = @(6..104 | ForEach-Object { ConvertTo-HistoryStamp $base.AddHours($_) } | Sort-Object -Descending)
 Check ((($oldLeft | Sort-Object -Descending) -join ",") -ceq ($expectLeft -join ",")) "(3) it is the 6 OLDEST that went, and the 99 newest old copies are all still there"
 Check ((Get-Content -LiteralPath (Join-Path $hdir 'notes.txt') -Raw) -ceq 'keep me') "(3) a file that is not a version is never touched by pruning"
@@ -573,12 +610,55 @@ Set-Clock '2026-11-11T08:00:00Z'
 Put $feedersFile $feedersA
 $hdir = Hdir 'feeders.json'
 [void][System.IO.Directory]::CreateDirectory($hdir)
-for ($i = 0; $i -lt 120; $i++) { PutText (Join-Path $hdir ((ConvertTo-HistoryStamp ([datetime]::new(2026, 11, 10, 0, 0, 0, [System.DateTimeKind]::Utc).AddMinutes($i))) + '-y.json')) ('{"i":' + $i + '}') }
-for ($i = 1; $i -le 3; $i++) { PutText (Join-Path $hdir ((ConvertTo-HistoryStamp ([datetime]::new(2026, 10, 1, 0, 0, 0, [System.DateTimeKind]::Utc).AddDays($i).AddHours(3))) + '-z.json')) '{}' }
-$r = Add-HistoryCopy $feedersFile 'new'
+for ($i = 0; $i -lt 120; $i++) { PutText (Join-Path $hdir ((ConvertTo-HistoryStamp ([datetime]::new(2026, 11, 10, 0, 0, 0, [System.DateTimeKind]::Utc).AddMinutes($i))) + '-api-y.json')) ('{"i":' + $i + '}') }
+for ($i = 1; $i -le 3; $i++) { PutText (Join-Path $hdir ((ConvertTo-HistoryStamp ([datetime]::new(2026, 10, 1, 0, 0, 0, [System.DateTimeKind]::Utc).AddDays($i).AddHours(3))) + '-api-z.json')) '{}' }
+$r = Add-HistoryCopy $feedersFile 'api-new'
 $rows = Rows 'feeders.json'
-$zs = @($rows | Where-Object { $_.reason -ceq 'z' })
-Check ($r.ok -and $zs.Count -eq 3 -and @($rows | Where-Object { $_.reason -ceq 'y' }).Count -eq 99 -and $rows.Count -eq 103) "(3) the newest copy of each of the last 60 days stays even when 100 newer copies exist (3 older days kept, 100 newest kept: 99 of yesterday's and today's)"
+$zs = @($rows | Where-Object { $_.reason -ceq 'api-z' })
+$ys = @($rows | Where-Object { $_.reason -ceq 'api-y' })
+Check ($r.ok -and $zs.Count -eq 3 -and $ys.Count -eq 100 -and $rows.Count -eq 104) "(3) the newest copy of each of the last 60 days stays even when 100 newer copies exist, and so does the OLDEST copy of each of those days (3 older days kept, the 100 newest kept, and yesterday's oldest: 99 + 1 of yesterday's and today's)"
+Check (@($ys | Where-Object { $_.id -ceq '20261110T000000000Z-api-y' }).Count -eq 1 -and (Get-Content -LiteralPath ($ys | Where-Object { $_.id -ceq '20261110T000000000Z-api-y' }).path -Raw) -ceq '{"i":0}') "(3) the one that stays is yesterday's first copy (the file as the day before ended), with its own bytes"
+# H2: more than 100 autosaves in one UTC day. Before, the newest-100 rule alone dropped the day's FIRST copy - the file as the day before ended.
+$d = New-Case
+Set-Clock '2026-11-11T08:00:00Z'
+Put $feedersFile $feedersA
+$hdir = Hdir 'feeders.json'
+[void][System.IO.Directory]::CreateDirectory($hdir)
+$dayStart = [datetime]::new(2026, 11, 11, 0, 0, 0, [System.DateTimeKind]::Utc)
+for ($i = 0; $i -lt 130; $i++) { PutText (Join-Path $hdir ((ConvertTo-HistoryStamp $dayStart.AddMinutes($i)) + '-api-autosave.json')) ('{"i":' + $i + '}') }
+$r = Add-HistoryCopy $feedersFile 'api-new'
+$rows = Rows 'feeders.json'
+$firstOfDay = @($rows | Where-Object { $_.id -ceq '20261111T000000000Z-api-autosave' })
+Check ($r.ok -and $r.copied -and $rows.Count -eq 101 -and $firstOfDay.Count -eq 1 -and (Get-Content -LiteralPath $firstOfDay[0].path -Raw) -ceq '{"i":0}') "(3) 130 autosaves in one UTC day and one more copy: the newest 100 stay AND the day's first copy (the file as the day before ended) with its own bytes: 101 copies"
+$left = @($rows | Where-Object { $_.reason -ceq 'api-autosave' } | ForEach-Object { $_.stamp } | Sort-Object)
+$expectDay = @(0) + @(31..129)
+Check (($left -join ",") -ceq ((@($expectDay | ForEach-Object { ConvertTo-HistoryStamp $dayStart.AddMinutes($_) }) | Sort-Object) -join ",")) "(3) it is the 30 copies between the first and the newest hundred that went, and nothing else"
+Check ((Invoke-HistoryPrune $hdir) -eq 0 -and (Rows 'feeders.json').Count -eq 101) "(3) pruning again deletes nothing: the plan is stable"
+# H2: a copy somebody decided about is never pruned, however old and however many copies there are
+$d = New-Case
+Set-Clock '2026-11-11T08:00:00Z'
+Put $feedersFile $feedersA
+$hdir = Hdir 'feeders.json'
+[void][System.IO.Directory]::CreateDirectory($hdir)
+$base = [datetime]::new(2026, 1, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
+$protectedIds = @('20260101T000000000Z-before-restore-20260101T000000000Z', '20260102T000000000Z-restore-20260101T000000000Z', '20260103T000000000Z-deleted', '20260104T000000000Z-operator-note')
+foreach ($pid2 in $protectedIds) { PutText (Join-Path $hdir ($pid2 + '.json')) '{"keep":1}' }
+for ($i = 0; $i -lt 130; $i++) { PutText (Join-Path $hdir ((ConvertTo-HistoryStamp $base.AddDays(10).AddHours($i)) + '-api-old.json')) ('{"i":' + $i + '}') }
+$r = Add-HistoryCopy $feedersFile 'api-new'
+$ids = @((Rows 'feeders.json') | ForEach-Object { $_.id })
+Check ($r.ok -and @($protectedIds | Where-Object { $ids -ccontains $_ }).Count -eq 4 -and @((Rows 'feeders.json') | Where-Object { $_.reason -ceq 'api-old' }).Count -eq 99) "(3) a before-restore, a restore, a deleted and an operator's own reason are never pruned, however old (all 4 stay), while the routine copies go by the newest-100 rule (99 + the new one)"
+# the deletion of a named job leaves a «deleted» copy that pruning of that job's folder keeps
+Check ((Invoke-HistoryPrune $hdir) -eq 0) "(3) and a second pass deletes nothing"
+# H2: the history count the missing-file guard uses and the list the page shows agree, over valid names, foreign names and impossible times
+. ([scriptblock]::Create((Get-FnText 'Get-SavedFileExtraCopies')))
+$d = New-Case
+$hdir = Hdir 'feeders.json'
+[void][System.IO.Directory]::CreateDirectory($hdir)
+$good = @('20261101T100000000Z-api-a.json', '20261102T100000000Z-before-restore-20261101T100000000Z.json', '20261103T235959999Z-deleted.json', '20200101T000000000Z-write.json')
+$foreign = @('notes.txt', '20261301T100000000Z-save.json', '20261101T100000000Z-.json', 'readme.json', '20261101T100000000Z-save.txt', '20261101T100000Z-save.json', '20260230T100000000Z-save.json', '20261101T250000000Z-save.json', '20261101T100000000Z-' + ('a' * 61) + '.json', '20261101T100000000Z-a b.json')
+foreach ($nm in ($good + $foreign)) { PutText (Join-Path $hdir $nm) '{}' }
+$cnt = (Get-SavedFileExtraCopies $feedersFile).history
+Check ($cnt -eq (Rows 'feeders.json').Count -and $cnt -eq $good.Count) ("(3) the number of versions the missing-file guard counts in data-history/<file>/ is the number Get-HistoryRows lists (" + $cnt + " of " + ($good.Count + $foreign.Count) + " files: valid names only, a real time, a reason of 1 to 60 characters)")
 # pruning never refuses a write, and never takes the only copy
 $d = New-Case
 Set-Clock '2026-11-11T08:00:00Z'

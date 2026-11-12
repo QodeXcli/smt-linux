@@ -56,9 +56,18 @@ WARNING What is NOT claimed here:
     (backup_mirror_dir) they live on the same disk, and health says so.
   * On Windows the config watcher, and the daily configuration archive, read
     nozzle-calibration.json with Python's open(), which does not share DELETE. A save by the
-    server (File.Replace in Write-CalibFile, which has no retry) that lands in the same
-    millisecond fails as "being used by another process". That window is one read after each
-    save; the retry belongs in the server, which this step does not change.
+    server (File.Replace in Write-CalibFile) that lands while one of those reads is open meets
+    "being used by another process". H2 (2026-11-11): Write-CalibFile now tries the swap four
+    times, 50 ms apart, so a read open for less than about 150 ms no longer fails a save; a read
+    held open longer still does, and the save is then refused with its Persian reason and the
+    old file stays as it was. The reads here are of one small file at a time, the retry is the
+    server's, and Python's open() still does not share DELETE.
+  * The daily archive also carries jobs/ and data-history/ (journal_store.CONFIG_TREES), read
+    file by file and not watched: a named job or a history copy that changes between two daily
+    archives is in the next archive as it then is, and is never a config.file_changed row.
+    Past CONFIG_TREE_MAX_BYTES the files that come last in the _tree_class order (every other
+    version, then the jobs, then the versions of the three taught files) are left out and the
+    archive's MANIFEST says so.
 """
 
 import argparse

@@ -120,7 +120,7 @@ function Get-TopFunctionText([string[]]$names) {
     }
     return ($out -join "`n`n")
 }
-$serverFnText = Get-TopFunctionText @('Test-FiniteNumber', 'Get-CalibFrame', 'Read-CalibFile', 'Write-JsonAtomic', 'New-ActuatorRefusal', 'Get-ArmedRefusal', 'Get-GantryReadyProblem', 'Get-GantryOffTargetRefusal', 'Get-HeadRebootedText')
+$serverFnText = Get-TopFunctionText @('Test-FiniteNumber', 'Get-CalibFrame', 'Get-SavedFileExtraCopies', 'Read-CalibFile', 'Write-JsonAtomic', 'New-ActuatorRefusal', 'Get-ArmedRefusal', 'Get-GantryReadyProblem', 'Get-GantryOffTargetRefusal', 'Get-HeadRebootedText')
 # P3 (2026-11-11): every write of feeders.json / cycle.json / the calibration now copies the file it replaces into data-history first (Add-HistoryCopy and what it calls), and
 # Write-CalibFile / Save-CycleFile need Get-CalibBodyProblem's neighbours: the history functions are loaded with them.
 $histFnNames = @($top | Where-Object { $_ -is $FuncAst -and $_.Name -match '-History' } | ForEach-Object { $_.Name })
@@ -262,6 +262,10 @@ function Reset-Fixture {
         foreach ($x in @($p, ($p + ".bak"))) { if (Test-Path -LiteralPath $x) { Remove-Item -LiteralPath $x -Force } }
     }
     foreach ($t in @(Get-ChildItem -LiteralPath $dir -Force -Filter ".*.tmp" -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $t.FullName -Force }
+    # H2 (2026-11-11): data-history and a kept .unreadable copy count as «a copy beside it» of a MISSING file, so a fixture that starts from nothing removes them too.
+    $histRootFx = Join-Path $dir "data-history"
+    if (Test-Path -LiteralPath $histRootFx) { Remove-Item -LiteralPath $histRootFx -Recurse -Force }
+    foreach ($t in @(Get-ChildItem -LiteralPath $dir -File -Force -Filter "*.unreadable*" -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $t.FullName -Force }
     $script:jlog.Clear(); $script:moveCalls.Clear(); $script:moveRefusal = $null
     $script:sent = $null; $script:sentCount = 0; $script:refusal = $null; $script:refusalCount = 0
     $script:syncs = 0; $script:switchHome = $false; $script:jsonAtomicBeforeSwap = $null; $script:seamHits = 0
@@ -583,6 +587,77 @@ $mb = Get-CycleFileState
 Check ($mb.problem -like "cycle.json is missing, but cycle.json.bak*") "(8) a missing cycle.json with a .bak beside it is refused, not seeded"
 $mbw = Invoke-CycleSet @{ hover_mm = "8" }
 Check (-not $mbw.ok -and -not (Test-Path -LiteralPath $cycleFile)) "(8) a settings write then refuses, and the defaults are not written over the .bak"
+# (8h) H2 (2026-11-11): a missing file with a non-empty data-history/<leaf>/, or a kept .unreadable copy, beside it is refused too - per kind.
+# Before: with the file and its .bak both gone the reader said «missing, nothing beside it» and showed (and a write then stored) the defaults while every taught position sat
+# in the history. Now both count as a copy beside it, the refusal says that History -> restore is the way back, and nothing is written. The restore itself does not read the
+# file through this reader (scripts/test_history_store.ps1 restores into a missing live file for every kind), so the way back stays open.
+$histRootCd = Join-Path $dir "data-history"
+function Put-HistVersion([string]$leaf, [string]$name) {
+    $hd = Join-Path $histRootCd $leaf
+    $null = New-Item -ItemType Directory -Path $hd -Force
+    Write-TestText (Join-Path $hd $name) '{"version": 1}'
+}
+$kinds8h = @(
+    @{ leaf = 'cycle.json'; file = $cycleFile; label = 'cycle.json'; state = { Get-CycleFileState }; write = { Invoke-CycleSet @{ hover_mm = "8" } } },
+    @{ leaf = 'feeders.json'; file = $feedersFile; label = 'feeders.json'; state = { Get-FeedersFileState }; write = { Invoke-FeederSet "3" @{ interval = "40" } } }
+)
+foreach ($k8 in $kinds8h) {
+    $lf = [string]$k8.leaf
+    $tag = "(8h) " + $lf + ": "
+    Reset-Fixture
+    Put-HistVersion $lf "20261101T100000000Z-save.json"
+    $st = & $k8.state
+    Check ($st.problem -ceq ($lf + " is missing, but 1 earlier version is in data-history/" + $lf + " - History -> restore is the way back; the defaults are not written over it")) ($tag + "gone, with one version in data-history: refused, and the sentence says History -> restore is the way back")
+    $wr = & $k8.write
+    Check (-not $wr.ok -and -not (Test-Path -LiteralPath $k8.file) -and @(Get-ChildItem -LiteralPath (Join-Path $histRootCd $lf) -File).Count -eq 1) ($tag + "a write then refuses, creates no file, and leaves the history as it was")
+    Reset-Fixture
+    Put-HistVersion $lf "20261101T100000000Z-save.json"; Put-HistVersion $lf "20261102T100000000Z-before-restore-20261102T100000000Z.json"
+    $st = & $k8.state
+    Check ($st.problem -ceq ($lf + " is missing, but 2 earlier versions are in data-history/" + $lf + " - History -> restore is the way back; the defaults are not written over it")) ($tag + "two versions are counted")
+    Reset-Fixture
+    Write-TestText ($k8.file + ".unreadable-0123456789ab") 'garbage {'
+    $st = & $k8.state
+    Check ($st.problem -ceq ($lf + " is missing, but the bytes of an earlier file that could not be read are kept as " + $lf + ".unreadable-0123456789ab; the defaults are not written over it")) ($tag + "gone, with a kept .unreadable copy: refused, and the copy is named")
+    $wr = & $k8.write
+    Check (-not $wr.ok -and -not (Test-Path -LiteralPath $k8.file)) ($tag + "a write then refuses and creates no file")
+    Reset-Fixture
+    Write-TestText ($k8.file + ".bak") '{"version": 1}'
+    Put-HistVersion $lf "20261101T100000000Z-save.json"
+    $st = & $k8.state
+    Check ($st.problem -ceq ($lf + " is missing, but " + $lf + ".bak is there - copy it back by hand; 1 earlier version is in data-history/" + $lf + " - History -> restore is the way back; the defaults are not written over it")) ($tag + "a .bak and a version together: one sentence naming both")
+    Reset-Fixture
+    Write-TestText ($k8.file + ".bak") '{"version": 1}'
+    $st = & $k8.state
+    Check ($st.problem -ceq ($lf + " is missing, but " + $lf + ".bak is there - copy it back by hand; the defaults are not written over it")) ($tag + "a .bak alone: the sentence is the one it always was")
+    Reset-Fixture
+    $hd = Join-Path $histRootCd $lf; $null = New-Item -ItemType Directory -Path $hd -Force
+    foreach ($nm in @("notes.txt", "20261301T100000000Z-save.json", "20261101T100000000Z-.json", "readme.json", "20261101T100000000Z-save.txt")) { Write-TestText (Join-Path $hd $nm) 'x' }
+    $st = & $k8.state
+    Check ($st.problem -ceq "") ($tag + "a history folder with only foreign names (not <stamp>-<reason>.json, or not a real time) is not a copy: the defaults are shown as before")
+    Reset-Fixture
+    $other = $(if ($lf -eq 'cycle.json') { 'feeders.json' } else { 'cycle.json' })
+    Put-HistVersion $other "20261101T100000000Z-save.json"
+    $st = & $k8.state
+    Check ($st.problem -ceq "") ($tag + "a version of the OTHER file in data-history is not a copy of this one")
+    # Through the writers themselves: two writes, the file deleted, the history is what is left.
+    Reset-Fixture
+    $w1 = & $k8.write
+    $w2 = & { if ($lf -eq 'cycle.json') { Invoke-CycleSet @{ hover_mm = "9" } } else { Invoke-FeederSet "3" @{ interval = "41" } } }
+    $hn = @(Get-ChildItem -LiteralPath (Join-Path $histRootCd $lf) -File -ErrorAction SilentlyContinue).Count
+    Remove-Item -LiteralPath $k8.file -Force
+    foreach ($e in @(".bak")) { if (Test-Path -LiteralPath ($k8.file + $e)) { Remove-Item -LiteralPath ($k8.file + $e) -Force } }
+    $st = & $k8.state
+    Check ($w1.ok -and $w2.ok -and $hn -ge 1 -and $st.problem -like ($lf + " is missing, but * in data-history/" + $lf + " - History -> restore is the way back*")) ($tag + "after two real writes and a deleted file (and its .bak), the versions the writes kept are what the reader refuses on")
+}
+# At start-up the same sentence is the load problem, journalled once.
+Reset-Fixture
+Put-HistVersion 'cycle.json' "20261101T100000000Z-save.json"
+$script:jlog.Clear()
+. ([scriptblock]::Create($startText))
+Check ($script:cycleLoadProblem -like "cycle.json is missing, but 1 earlier version is in data-history/cycle.json - History -> restore is the way back*" -and @($script:jlog | Where-Object { $_.kind -eq "config.file_unreadable" -and $_.data.file -eq "cycle.json" }).Count -eq 1 -and -not (Test-Path -LiteralPath $cycleFile)) "(8h) at start-up a cycle.json that is gone with history beside it is the load problem, journalled once, and is not seeded"
+$script:cycleLoadProblem = ""; $script:feedersLoadProblem = ""
+Reset-Fixture
+
 Reset-Fixture
 Write-TestText $calibFile '{ not json'
 Set-Nozzle 1 10.0
@@ -706,6 +781,16 @@ $machineState.datum_id = "ab12cd34ef56"; $machineState.datum_source = "mark"; $m
 Invoke-CycleRoute "/api/cycle/data" "GET" @{}
 Check ($null -ne $script:sent -and $script:sent.datum_event_id -ceq "ab12cd34ef56" -and $script:sent.datum_stable -eq $false -and $script:sent.datum_source -ceq "mark") "(13) ... and for a mark it carries stable false and the id as its own event id"
 $machineState.datum_id = $dSave[0]; $machineState.datum_source = $dSave[1]; $machineState.datum_event_id = $dSave[2]; $machineState.datum_stable = $dSave[3]
+# H2 (2026-11-11): the view carries what the loader could not do with machine-state.json (the page's load-problems banner reads it), and whether its bytes were kept.
+$mlSave = @($script:machineStateLoadProblem, $script:machineStateKeepOk)
+$script:machineStateLoadProblem = ""; $script:machineStateKeepOk = $true
+Invoke-CycleRoute "/api/cycle/data" "GET" @{}
+Check ($null -ne $script:sent -and $null -ne $script:sent.load_problems -and [string]$script:sent.load_problems.machine_state -ceq "" -and $script:sent.load_problems.machine_state_kept -eq $true -and
+    @($script:sent.load_problems.Keys) -ccontains "cycle" -and @($script:sent.load_problems.Keys) -ccontains "feeders") "(13) H2: the view's load_problems has a machine_state sentence (empty when the file loaded) next to cycle and feeders, and machine_state_kept"
+$script:machineStateLoadProblem = "machine-state.json: unreadable: test - the original bytes are kept as machine-state.json.unreadable-0123456789ab"; $script:machineStateKeepOk = $false
+Invoke-CycleRoute "/api/cycle/data" "GET" @{}
+Check ($null -ne $script:sent -and [string]$script:sent.load_problems.machine_state -ceq "machine-state.json: unreadable: test - the original bytes are kept as machine-state.json.unreadable-0123456789ab" -and $script:sent.load_problems.machine_state_kept -eq $false) "(13) ... and it carries the sentence the server built and a kept flag that is false when the copy could not be made"
+$script:machineStateLoadProblem = $mlSave[0]; $script:machineStateKeepOk = $mlSave[1]
 Invoke-CycleRoute "/api/feeder/teach" "GET" @{ id = "3" }
 Check ($null -eq $script:sent -and $null -eq $script:refusal) "(13) a route called with the wrong method falls through with no answer, to the server's 404"
 Invoke-CycleRoute "/api/feeder/teach" "POST" @{ id = "3" }
@@ -1136,6 +1221,13 @@ Write-TestText ($calibFile + ".bak") '{ "version": 1 }'
 Tip-Route @{ nozzle = "1"; x = "300"; y = "50" }
 $rCopy = Tip-Refusal
 Check ($null -ne $rCopy -and $rCopy.code -eq "calibration_missing_copy" -and $rCopy.error -like "*nozzle-calibration.json.bak*" -and -not (Test-Path -LiteralPath $calibFile)) "(25) a missing nozzle-calibration.json with a .bak beside it is refused with its own code, calibration_missing_copy, and the file is not seeded"
+# H2 (2026-11-11): the tip preview's reader: a missing calibration file with a version beside it has its own code, not calibration_missing.
+Reset-Fixture
+Remove-Item -LiteralPath $calibFile -Force
+Put-HistVersion 'nozzle-calibration.json' "20261101T100000000Z-save.json"
+Tip-Route @{ nozzle = "1"; x = "300"; y = "50" }
+$rHist = Tip-Refusal
+Check ($null -ne $rHist -and $rHist.code -eq "calibration_missing_copy" -and $rHist.error -like "*History -> restore is the way back*" -and -not (Test-Path -LiteralPath $calibFile)) "(25) a missing nozzle-calibration.json with a version in data-history (and no .bak) is refused with calibration_missing_copy, and says History -> restore is the way back"
 Reset-Fixture
 Reset-Fixture
 $oldFrame = [ordered]@{ version = 1; offset_frame = 'top_camera_legacy'; top_link = [ordered]@{ x_mm = 10.0; y_mm = 5.0 }; nozzles = [ordered]@{ '1' = [ordered]@{ offset_x_mm = 0.0; offset_y_mm = 0.0; calibrated = $true } } }

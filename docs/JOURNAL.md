@@ -146,7 +146,7 @@ step 9 the page posts `note` («✍ یادداشت»); it starts posting the oth
 | `feeder.taught` | config | info | موقعیت فیدر از گانتری ثبت شد | server: `Invoke-FeederTeach`, after `feeders.json` is written and before the answer; the same teach is also a `config.changed` *(step 15)* |
 | `config.file_changed` | config | info | فایل تنظیمات عوض شد | journal service: config watcher |
 | `config.values_lost` | config | warning | مقادیری از تنظیمات پاک شد | journal service: config watcher |
-| `config.file_unreadable` | config | warning | فایل تنظیمات خوانده نشد؛ مقادیر پیش‌فرض برگشت | server: at start, when `machine-state.json` was not read *(step 5)* |
+| `config.file_unreadable` | config | warning | فایل تنظیمات خوانده نشد؛ مقادیر پیش‌فرض برگشت | server: at start, when `machine-state.json` was not read *(step 5)*; from H2 (2026-11-11) the row also names the copies the server kept of the bytes it could not read (`data.copy`, `data.bak_copy`) |
 | `calibration.saved` | config | info | کالیبراسیون نازل ذخیره شد | server: `Write-CalibFile` *(step 6)* |
 | `job.saved` | config | info | برنامهٔ برد ذخیره شد | server: `/api/job/save` *(step 6)* |
 | `setting.changed` | config | info | تنظیم سوابق عوض شد | page, through the journal service (`/api/settings`) |
@@ -606,7 +606,7 @@ server's own default would have been. A `SMT_DATA_ROOT` that is not a usable pat
 | `spool\<src>-<yyyymmddThhmmssZ>-<boot>.jsonl` | one append-only file per producer process start | never, in v1 |
 | `smt.db`, `smt.db-wal`, `smt.db-shm` | the database, in WAL mode | never by the journal |
 | `backup\smt-YYYYMMDD-HHMMSS.db` and `.sha256` | a verified database backup; the name is UTC | by retention: the newest of each of the 14 most recent days and of the 12 most recent months are kept |
-| `backup\config-YYYYMMDD.zip` and `.sha256` | the configuration files, with a `MANIFEST` of their sha256s | by retention: the 30 most recent days, and the newest of every month |
+| `backup\config-YYYYMMDD.zip` and `.sha256` | the configuration files and, from H2 (2026-11-11), every file of `jobs\` and `data-history\`, with a `MANIFEST` of their sha256s | by retention: the 30 most recent days, and the newest of every month |
 | `backup\smt-premigration-v<from>-to-v<to>-<utc>.db` and `.sha256` | the verified copy taken before a migration | kept |
 | `backup\*.part` | a copy being written; one left by a crash | after an hour, by the next backup |
 | `smt.db.corrupt-<utc>`, with `-wal`, `-shm` | a damaged database and its side files, moved aside by recovery | never by the journal |
@@ -905,6 +905,34 @@ for a failed stage; it records it and goes on to the stages that can still help:
    or still unreadable, and the other files are archived all the same. A file still unreadable
    is also a `config` failure, so `backup.failed` names it. Evidence images (up to 2 GiB) are
    excluded: they are not configuration.
+   **H2 (2026-11-11): the archive also carries the saved positions that live in folders.**
+   Every regular file of `jobs\` (the named jobs, their `.bak`, `jobs\.kept\`, `jobs\.last.json`) and of
+   `data-history\` (recursive: `data-history\<file>\<stamp>-<reason>.json`, and
+   `data-history\jobs\<name>.json\` for the named jobs) goes in, **each with its own sha256 line in
+   the `MANIFEST`**, a name that is not ASCII (a Persian job name) stored as UTF-8. The folders are
+   walked file by file in the order the cap keeps things (`_tree_class` in `journal_store.py`): the versions
+   of the three small position files (`data-history\feeders.json\`, `cycle.json\`,
+   `nozzle-calibration.json\`) first, then `jobs\`, then every other version, each class newest first (a
+   history copy by the UTC stamp in its name, any other file by its last write), and read as they are, with
+   no JSON check: some are kept evidence of a file that did not parse. The server's half-written
+   temporary files (`.<name>.<guid>.tmp`, `<name>.<guid>.rename`) are skipped. Content stops at
+   `CONFIG_TREE_MAX_BYTES` (256 MiB): a file that would pass it is left out, a smaller one after it
+   still goes in, and the `MANIFEST` carries `# TRUNCATED: <n> files, <b> bytes ... Left out
+   (in that order): <twenty names and «and N more»>` (the line also states the order); the backup then also reports a `config`
+   failure, so `backup.failed` says the archive is cut. A folder that is not there is `# absent:
+   jobs/` (no fault: a machine that has saved no named job has none); one that cannot be listed, a
+   file that stays unreadable and a name with a line break (it cannot be one `MANIFEST` line) are
+   named like any unreadable file; a file deleted between the listing and the read is
+   `# vanished while the archive was written`, and is no failure. A line break of any kind in a
+   name or in an error's text (`\n`, `\r`, U+2028, a vertical tab, U+0085: everything `splitlines()`
+   breaks at) is written out as an escape, never carried into the `MANIFEST`. A file time outside the
+   zip format's 1980 to 2107 (a medium with no clock) is held to the nearest date it can write. The
+   kept `….unreadable-…` copies beside the fixed files are **not** archived (only `jobs\.kept\` is).
+   `backup.done` carries
+   `config_tree_files`, `config_tree_bytes` and `config_tree_left_out`, and the report's
+   `config_zip` the same three with `tree_left_out_bytes` and `vanished`. These folders are **not
+   watched** (`journal_service.WATCHED` is unchanged): a job saved between two archives is in the
+   next archive as it then is, and is never a `config.file_changed` row.
 7. Both files are copied to the second folder, `backup_mirror_dir`, when one is named, read
    back and checked against their sha256. A named folder that is not there is a failure
    (`mirror_missing`) and is **never created**, because a missing USB stick is not a place to
@@ -1670,7 +1698,7 @@ served:
 | `server.exception` | the loop's 500 catch, after the 500 answer; also a tick step that throws (route `tick`, at most one a minute per step, *(step 9)*) | the error | | `route`, `method`, `type`, `line` |
 | `state.write_failed` | `Save-MachineState`, when `Write-JsonAtomic` throws, at most one every 60 s *(step 9)* | `machine-state.json was not written (<error>). The previous file is kept, and the next sync tries again.` | `system` | `error`, `suppressed` |
 | `server.start` | once the listener is up | `Server started on port <n>.` | | `ps_version`, `clr`, `is64`, `culture`, `tz`, `port`, `pid`, `script_sha256`, `data_root`, `spool`, `zmc_connected`, `wdog_at_start`, `machine_state_load`, `wdog_cleared`, `feeders_rested` *(production-cycle step 11)* |
-| `config.file_unreadable` | with `server.start`, when `machine-state.json` was missing or not read | `machine-state.json: <why>. …` | | `file`, `load` |
+| `config.file_unreadable` | with `server.start`, when `machine-state.json` was missing or not read | `machine-state.json: <why>. …` (from H2: `… Its bytes are kept as machine-state.json.unreadable-<12 hex>.`, and the `.bak` beside it, which the first save would have replaced, as `….bak.unreadable-<12 hex>`) | | `file`, `load`, and from H2 `copy`, `bak_copy` (the leaf names of the kept copies; empty when none was made) |
 | `gantry.move_error` | `Test-GantryArrived` (the tick's read-back), when both axes report idle, past the predicted time, with X or Y off the target; the move is then not awaited, and nothing is stopped; a later motion is refused until the datum is set again *(step 12)* | `Gantry move ended off target by <n> pulses (X <x>, Y <y> pulses from the target).` | `zmc` | `off_x`, `off_y`, `target_x`, `target_y`, `predicted_ms`, `elapsed_ms` |
 | `zmc.execute_error` | `Zmc-Exec`, after the call, when it returned a non-zero code or threw; at most one every 10 s per command head (the text before `(` or `=`); a command answered with 0 is never recorded *(step 6)* | the command | `zmc` | `rc` (null when the call threw), `head`, `suppressed` (how many under that head were held back since the last one), `error` (when it threw) |
 | `request.forbidden` | the loop's cross-origin check, after `StatusCode = 403` and before the answer is written, as `Send-Refusal` records; at most one every 10 s *(step 6)* | `Forbidden: cross-origin request` | | `origin`, `fetch_site`, `path`, `method` (each cut to 200 characters), `suppressed` |
@@ -2885,10 +2913,13 @@ machine PC before the journal service relies on them:
   retention to remove an hour later.
 - **A save of `nozzle-calibration.json` while the config watcher reads it.** The server's
   `Write-CalibFile` replaces the file with `[System.IO.File]::Replace`, which needs DELETE access,
-  and has no retry. Python's `open()` does not share DELETE, so a save that lands in the
-  millisecond of the watcher's one read after a save (or of the daily archive's read) fails with
-  "being used by another process". The fix is a short retry in `Write-CalibFile`, as
-  `vision_session._atomic_write` already does for its own files: a server change, not this one.
+  and had no retry. Python's `open()` does not share DELETE, so a save that landed in the
+  millisecond of the watcher's one read after a save (or of the daily archive's read) failed with
+  "being used by another process". **[Corrected 2026-11-11 (H2): the retry is built.** `Write-CalibFile`
+  now tries the swap four times on an `IOException` or an `UnauthorizedAccessException` (a file another process holds raises either), 50 ms apart, after writing its temporary through
+  a `FileStream` opened `WriteThrough` with a flush, as the other writers do. A read held open for
+  longer than about 150 ms still fails the save, which is then refused with its reason and leaves
+  the old file as it was; Python's `open()` still does not share DELETE.**]**
 - **A mirror folder on a network share that is off**: how long `os.path.isdir` waits on Windows.
   Health no longer waits for it (the folder is looked for in a thread of its own), so only how
   late `mirror_missing` appears depends on it.
@@ -3022,7 +3053,18 @@ include items 1 to 3. CI runs no Python. Its `ps-tests` job runs every `scripts/
 under PowerShell 7 and every `scripts/test_*.mjs` with node, through `scripts/run_ps_tests.ps1`,
 so the PowerShell items below run in CI as well. The Python items are run by hand (Python 3.8
 or newer, standard library only, where the machine PC has `C:\Python314`), and Windows
-PowerShell 5.1 (`powershell.exe`) is exercised only on the machine PC.
+PowerShell 5.1 (`powershell.exe`) is exercised only on the machine PC. **The eight
+`scripts/test_*.py` files are in neither `scripts/run_ps_tests.ps1` nor CI**: a Python-side
+change (the configuration archive among them) is proved by running `python3 -I
+scripts/test_journal_store.py` and `python3 -I scripts/test_journal_service.py` yourself, with
+`TMPDIR` on a disk that has room. `scripts/test_journal_store.py` has **one red that was already there at the
+commit H2 started from**: «every refusal message classifies to a cause other than refusal_other»
+(the history routes' catch handlers, «History could not be read: …» and «Restore failed
+unexpectedly: …», classify as `refusal_other`; which cause they belong to is the owner's call, and
+a new rule moves `CLASSIFIER_VERSION`). Everything else in it passes. Because the archive is a thing
+a disk failure is answered from, the question «is every position file in it?» is also asked by
+`scripts/test_config_archive_table.mjs`, a node test that **is** in the runner (it reads the file
+table of `docs/CYCLE-DATA.md` and the lists in `journal_store.py` as text, both ways).
 
 1. `cargo test -p smt-contract --test journal_fault_catalogue`: `journal_faults.json` matches
    `FaultCode::ALL` and `default_policy_table()` text for text; 902 `OperatorStopRequest` and

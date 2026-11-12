@@ -345,8 +345,12 @@ report('B10 the four files are listed in the markup as they are in the block, in
 const cardText = textOf(cardMarkup.slice(0, cardMarkup.indexOf('</div>\n    </div>')));
 report('B11 the card says what history cannot do (it cannot say a number was right; TAUGHT, MEASURED and FACTORY are kept alike; a restore re-measures nothing), that it moves nothing and is no safety function, and that import is not built',
   cardText.includes('نمی‌تواند بگوید یک عدد درست بود') && cardText.includes('آموزش‌داده‌شده') && cardText.includes('اندازه‌گیری‌شده') && cardText.includes('عدد کارخانه') && cardText.includes('چیزی را دوباره اندازه نمی‌گیرد') && cardText.includes('ماشین را حرکت نمی‌دهد') && cardText.includes('عملکرد ایمنی نیست') && cardText.includes('وارد کردن (import) ساخته نشده است'));
-report('B12 the card says what is kept and what happens when a copy cannot be made (100 newest, one per day for 60 days, the only copy never pruned; the write is refused)',
-  cardText.includes('۱۰۰ نسخهٔ آخر') && cardText.includes('۶۰ روز') && cardText.includes('تنها نسخه هرگز پاک نمی‌شود') && cardText.includes('نوشتن انجام نمی‌شود'));
+report('B12 the card says what is kept and what happens when a copy cannot be made (100 newest, the newest and the oldest of each day for 60 days, before-restore and before-delete copies never pruned, the only copy never pruned; the write is refused) and claims no way for an operator to give a version a reason (no route does)',
+  cardText.includes('۱۰۰ نسخهٔ آخر') && cardText.includes('۶۰ روز') && cardText.includes('تنها نسخه هرگز پاک نمی‌شود') && cardText.includes('نوشتن انجام نمی‌شود') &&
+  cardText.includes('آخرین و اولین نسخهٔ هر یک از ۶۰ روز آخر') && cardText.includes('پیش از برگرداندن') && cardText.includes('پیش از حذف یک کار') && cardText.includes('هرگز پاک نمی‌شوند') &&
+  !cardText.includes('کسی نوشته'));
+report('B12b the card says what happens when one of the files is GONE and a copy is left here: the server writes no default over it and «برگرداندن» is the way back',
+  cardText.includes('ناپدید شود') && cardText.includes('مقدار پیش‌فرض به جایش نمی‌نویسد') && cardText.includes('«برگرداندن» همین کارت راه برگشت است'));
 const viewShown = (code.match(/function journalViewShown\(\) \{[\s\S]*?\n\}/) || [''])[0];
 report('B13 the settings view calls the card when it comes into sight, guarded and in a try, before the journal\'s own load (a failure of one never reaches the other)', /jState\.view === 'settings'\) \{\s*\n[^\n]*\n\s*try \{ if \(typeof histShown === 'function'\) histShown\(\); \} catch \(e\) \{\}\s*\n\s*journalLoadSettings\(\);/.test(viewShown));
 const tableText = name => { const i = html.indexOf('const ' + name + ' = {'); const j = html.indexOf('\n};', i); return i < 0 || j < 0 ? '' : html.slice(i, j); };

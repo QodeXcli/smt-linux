@@ -115,6 +115,7 @@ import pathlib
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 import time
 import uuid
@@ -3048,6 +3049,20 @@ CONFIG_FILES = ("machine-state.json", "nozzle-calibration.json", "nozzle-calibra
                 "feeders.json", "feeders.json.bak", "cycle.json", "cycle.json.bak",
                 "frame-checks.json", "frame-checks.json.bak")
 CONFIG_RECORDS_DIR = "vision-cal/records"     # every file in it
+# H2 (2026-11-11): the positions the owner saved are also in two folders the fixed list above does not name, and the disk that dies takes
+# them with the live files: jobs/ (the named jobs, their .bak, jobs/.kept/ and jobs/.last.json) and data-history/ (P3: every version of
+# the four position files, and data-history/jobs/<name>.json/ for every named job). They go into config-YYYYMMDD.zip whole, each file
+# with its own sha256 line in MANIFEST, walked file by file (a name can be Persian: it is stored UTF-8). They are NOT watched
+# (journal_service.WATCHED): a job saved between two daily archives is in the next one as it then is, and is no config.file_changed row.
+# The server's own temporary names (.<name>.<guid>.tmp, <name>.<guid>.rename) are half-written files and never archived.
+# Past CONFIG_TREE_MAX_BYTES of file content the files that come LAST are left out, and the MANIFEST says how many, how many bytes and
+# which, and the backup says "config" failed: an archive that is missing positions must not pass for a whole one. The order (_tree_class,
+# each class newest first) is what is kept first: the versions of the three small position files that the owner taught (feeders.json,
+# cycle.json, nozzle-calibration.json under data-history/), then the named jobs (jobs/), then every other version (data-history/job.json/
+# and data-history/jobs/). A file that does not fit is skipped and a smaller one behind it still goes in.
+CONFIG_TREES = ("jobs", "data-history")
+CONFIG_TREE_MAX_BYTES = 256 * 1024 * 1024
+CONFIG_TREE_LISTED = 20          # how many names a MANIFEST line or a failure message spells out; the rest are counted
 
 _DAILY_RE = re.compile(r"^smt-(\d{8})-(\d{6})\.db$")
 _PREMIGRATION_RE = re.compile(r"^smt-premigration-v\d+-to-v\d+-(\d{8})-(\d{6})\.db$")
@@ -3248,13 +3263,15 @@ def prune_backups(directory, keep=(), now_s=None, errors=None):
     return sorted(removed)
 
 
-def _read_settled(path, tries=5):
+def _read_settled(path, tries=5, parse=True):
     """(bytes, parses, error) for one file. bytes is None when it is absent or unreadable, and
     error then says why it was unreadable. A .json file that does not parse is read again a few
     times: the server rewrites machine-state.json in place, and a read can land mid-write. A
     read that is refused (on Windows a sharing or lock violation while another process writes,
     or an antivirus scan) is tried again the same way. parses is None for a file that is not
-    .json."""
+    .json, and for any file when parse is False: the files of jobs/ and data-history/ are
+    written whole and then never changed in place, and some are kept evidence of a file that was
+    NOT valid JSON, so they are kept as read, with no waiting for them to parse."""
     data, error = None, None
     for i in range(tries):
         try:
@@ -3266,7 +3283,7 @@ def _read_settled(path, tries=5):
             data, error = None, "%s: %s" % (type(e).__name__, e)
             time.sleep(0.05 * (i + 1))
             continue
-        if not path.endswith(".json"):
+        if not parse or not path.endswith(".json"):
             return data, None, None
         try:
             json.loads(data.decode("utf-8-sig"))
@@ -3278,12 +3295,146 @@ def _read_settled(path, tries=5):
     return data, False, None
 
 
-def _config_zip(code_root, directory, t_ms):
-    """config-YYYYMMDD.zip of CONFIG_FILES and vision-cal/records, with a MANIFEST of each
-    member's sha256 (sha256sum -c reads it), checked after writing, fsynced, with a sidecar."""
+def _tree_skipped_name(name):
+    """The server's temporary names: .<name>.<guid>.tmp (Write-CalibFile, Write-JobBytesAtomic,
+    Write-HistoryBytes) and <name>.<guid>.rename (a job renamed by case). A file that is only
+    half there is not data and is never archived. A real file of jobs/ or data-history/ never
+    starts with a dot AND ends in .tmp (.last.json and the .kept folder start with one but are not
+    temporary), and the rename ends in a guid and .rename."""
+    return (name.startswith(".") and name.endswith(".tmp")) or name.endswith(".rename")
+
+
+# What str.splitlines() (and so any line-based MANIFEST reader) breaks a line at, besides \n and \r. A name or a message that holds one is
+# never written raw into a MANIFEST line: it would split the line, and what follows it would read as a line of its own.
+_LINE_BREAK_RE = re.compile("[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+def _has_line_break(text):
+    return _LINE_BREAK_RE.search(text) is not None
+
+
+def _one_line(text):
+    """text with every line-break character written out as an escape (\\n, \\r, \\x0b, \\u2028 ...), so it fits one MANIFEST line."""
+    return _LINE_BREAK_RE.sub(lambda m: m.group(0).encode("unicode_escape").decode("ascii"), text)
+
+
+# The three position files whose history is the smallest and the most precious (the file the owner taught, one version per change).
+CONFIG_TREE_POSITION_LEAVES = ("feeders.json", "cycle.json", "nozzle-calibration.json")
+# What the MANIFEST says about the order the cap keeps things in (the same sentence in the summary line and in the TRUNCATED line).
+CONFIG_TREE_ORDER = ("the cap keeps the versions of %s first, then jobs/, then every other version, each newest first"
+                     % (", ".join(CONFIG_TREE_POSITION_LEAVES[:-1]) + " and " + CONFIG_TREE_POSITION_LEAVES[-1]))
+
+
+def _tree_class(rel):
+    """What the cap keeps first (lower is kept first): 0 the versions of a position file (data-history/feeders.json/, cycle.json/,
+    nozzle-calibration.json/), 1 the named jobs and what they keep (jobs/), 2 every other version (data-history/job.json/, data-history/jobs/)."""
+    parts = rel.split("/")
+    if parts[0] == "data-history":
+        return 0 if len(parts) >= 3 and parts[1] in CONFIG_TREE_POSITION_LEAVES else 2
+    return 1
+
+
+_TREE_STAMP_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(\d{3})Z-")
+
+
+def _tree_age(name, mtime):
+    """Seconds since the epoch that order files newest first. A copy in data-history is named by
+    the UTC time it was made (20261112T101530123Z-<reason>.json), and that is used when the name
+    carries one: a folder copied from another disk has every mtime set to the day it was copied.
+    Any other file (a named job, a kept copy) is ordered by its last write."""
+    m = _TREE_STAMP_RE.match(name)
+    if m:
+        try:
+            y, mo, d, h, mi, sec, ms = (int(g) for g in m.groups())
+            return datetime(y, mo, d, h, mi, sec, ms * 1000, tzinfo=timezone.utc).timestamp()
+        except (ValueError, OverflowError, OSError):
+            pass
+    return mtime
+
+
+def _listed(names, limit=None):
+    """'a, b, c and 17 more': at most CONFIG_TREE_LISTED names spelled out, the rest counted."""
+    limit = CONFIG_TREE_LISTED if limit is None else limit
+    names = list(names)
+    if len(names) <= limit:
+        return ", ".join(names)
+    return "%s and %d more" % (", ".join(names[:limit]), len(names) - limit)
+
+
+def _tree_walk(code_root):
+    """What CONFIG_TREES hold, without opening a file: (files, absent, errors).
+    files is [(rel, path, size, age)], one per regular file, rel relative to code_root with '/'
+    whatever the OS; absent is the trees (as 'jobs/') that are not there, which is no fault (a
+    machine that has saved no named job has no jobs/); errors is [(rel, why)] for a folder that
+    cannot be listed, a file that cannot be examined and a name with a line break (it cannot be
+    one MANIFEST line). A link to a folder is not followed."""
+    files, absent, errors = [], [], []
+    for top in CONFIG_TREES:
+        root = os.path.join(code_root, top)
+        if not os.path.isdir(root):
+            absent.append(top + "/")
+            continue
+
+        def onerror(e, top=top):
+            where = getattr(e, "filename", None) or os.path.join(code_root, top)
+            errors.append((_one_line(os.path.relpath(where, code_root).replace(os.sep, "/")) + "/",
+                           _one_line("%s: %s" % (type(e).__name__, e))))
+
+        for dirpath, dirnames, filenames in os.walk(root, onerror=onerror):
+            dirnames.sort()
+            for n in sorted(filenames):
+                if _tree_skipped_name(n):
+                    continue
+                p = os.path.join(dirpath, n)
+                rel = os.path.relpath(p, code_root).replace(os.sep, "/")
+                if _has_line_break(rel):
+                    errors.append((_one_line(rel), "its name has a line break, which one MANIFEST line cannot carry"))
+                    continue
+                try:
+                    st = os.stat(p)
+                except FileNotFoundError:
+                    continue                    # moved or deleted between the listing and now
+                except OSError as e:
+                    errors.append((rel, _one_line("%s: %s" % (type(e).__name__, e))))
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                files.append((rel, p, st.st_size, _tree_age(n, st.st_mtime)))
+    return files, absent, errors
+
+
+def _zip_date(mtime_s, fallback_t_ms):
+    """The (y, m, d, h, mi, s) a zip member carries: the file's modification time, held to what the zip format can write (1980-01-01 to
+    2107-12-31; a file copied from a medium with no clock, or with a clock gone wrong, has an epoch-0 or a far-future time) and, when the
+    time cannot be turned into a date at all, the time of the backup."""
+    try:
+        tm = time.gmtime(mtime_s)
+    except (OverflowError, OSError, ValueError):
+        tm = time.gmtime(fallback_t_ms / 1000.0)
+    if tm.tm_year < 1980:
+        return (1980, 1, 1, 0, 0, 0)
+    if tm.tm_year > 2107:
+        return (2107, 12, 31, 23, 59, 58)
+    return tuple(tm[:6])
+
+
+def _config_zip(code_root, directory, t_ms, tree_max_bytes=None):
+    """config-YYYYMMDD.zip of CONFIG_FILES, vision-cal/records and the files of CONFIG_TREES
+    (jobs/, data-history/), with a MANIFEST of each member's sha256 (sha256sum -c reads it),
+    checked after writing, fsynced, with a sidecar.
+
+    The trees are walked file by file in the order _tree_class gives (the versions of the three
+    position files, then jobs/, then every other version of data-history/), each class newest first,
+    and a file is left out once the content taken would pass tree_max_bytes (default
+    CONFIG_TREE_MAX_BYTES; a smaller file after it still goes in): what is left out is counted
+    and named in the MANIFEST ('# TRUNCATED') and reported as tree_left_out, so a cut archive
+    says so. The fixed files are never cut. A file of a tree is read whole and kept as read (no JSON
+    check: some are kept evidence of a file that did not parse) and written into the archive at
+    once, so memory holds one of them at a time."""
     name = "config-%s.zip" % _utc_stamp(t_ms)[:8]
     dest = os.path.join(directory, name)
     part = dest + ".part"
+    cap = CONFIG_TREE_MAX_BYTES if tree_max_bytes is None else int(tree_max_bytes)
     rels = list(CONFIG_FILES)
     rdir = os.path.join(code_root, *CONFIG_RECORDS_DIR.split("/"))
     try:
@@ -3303,16 +3454,19 @@ def _config_zip(code_root, directory, t_ms):
         if parses is False:
             torn.append(rel)
         try:
-            mtime = time.gmtime(os.path.getmtime(p))
+            mt = os.path.getmtime(p)
         except OSError:
-            mtime = time.gmtime(t_ms / 1000.0)
-        members.append((rel, data, tuple(mtime[:6]) if mtime.tm_year >= 1980 else (1980, 1, 1, 0, 0, 0)))
-    manifest = ["# SMT configuration archive, %s. sha256 of each file as it was read; check with sha256sum -c MANIFEST."
-                % utc_iso(t_ms)]
-    manifest += ["%s  %s" % (hashlib.sha256(data).hexdigest(), rel) for rel, data, _ in members]
-    manifest += ["# absent: %s" % rel for rel in absent]
-    manifest += ["# not valid JSON when read (kept as read): %s" % rel for rel in torn]
-    manifest += ["# unreadable, not archived (%s): %s" % (error, rel) for rel, error in unreadable]
+            mt = t_ms / 1000.0
+        members.append((rel, data, _zip_date(mt, t_ms)))
+    tree, tree_absent, tree_errors = _tree_walk(code_root)
+    absent += tree_absent
+    unreadable += tree_errors
+    # What the cap keeps first (_tree_class: the versions of the three position files, then the named jobs, then every other version), each class
+    # newest first, by name when equal
+    tree.sort(key=lambda f: (f[3], f[0]), reverse=True)
+    tree.sort(key=lambda f: _tree_class(f[0]))
+    sums = {rel: hashlib.sha256(data).hexdigest() for rel, data, _ in members}
+    tree_done, left_out, vanished, tree_bytes, left_bytes = [], [], [], 0, 0
     os.makedirs(directory, exist_ok=True)
     try:
         with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as z:
@@ -3320,13 +3474,58 @@ def _config_zip(code_root, directory, t_ms):
                 zi = zipfile.ZipInfo(rel, date_time=dt)
                 zi.compress_type = zipfile.ZIP_DEFLATED
                 z.writestr(zi, data)
+            for rel, p, size, _age in tree:
+                if tree_bytes + size > cap:
+                    left_out.append(rel)
+                    left_bytes += size
+                    continue
+                data, _, error = _read_settled(p, parse=False)
+                if error is not None:
+                    unreadable.append((rel, error))
+                    continue
+                if data is None:
+                    vanished.append(rel)        # deleted or moved while the archive was written
+                    continue
+                if tree_bytes + len(data) > cap:       # it grew between the listing and the read
+                    left_out.append(rel)
+                    left_bytes += len(data)
+                    continue
+                try:
+                    mt = os.path.getmtime(p)
+                except OSError:
+                    mt = t_ms / 1000.0
+                zi = zipfile.ZipInfo(rel, date_time=_zip_date(mt, t_ms))
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                z.writestr(zi, data)
+                tree_bytes += len(data)
+                sums[rel] = hashlib.sha256(data).hexdigest()
+                tree_done.append(rel)
+            manifest = ["# SMT configuration archive, %s. sha256 of each file as it was read; check with sha256sum -c MANIFEST."
+                        % utc_iso(t_ms)]
+            manifest += ["%s  %s" % (sums[rel], rel) for rel, _, _ in members]
+            manifest += ["%s  %s" % (sums[rel], rel) for rel in sorted(tree_done)]
+            manifest += ["# absent: %s" % rel for rel in absent]
+            manifest += ["# not valid JSON when read (kept as read): %s" % rel for rel in torn]
+            manifest += ["# unreadable, not archived (%s): %s" % (_one_line(error), rel) for rel, error in unreadable]
+            manifest += ["# vanished while the archive was written, not archived: %s" % rel for rel in vanished]
+            manifest.append("# %s: %d files, %d bytes archived, at most %d bytes; %s."
+                            % (" and ".join(t + "/" for t in CONFIG_TREES), len(tree_done), tree_bytes, cap, CONFIG_TREE_ORDER))
+            if left_out:
+                manifest.append("# TRUNCATED: %d files, %d bytes of %s are NOT in this archive, because more than %d bytes of them "
+                                "exist; %s. Left out (in that order): %s"
+                                % (len(left_out), left_bytes, " and ".join(t + "/" for t in CONFIG_TREES), cap, CONFIG_TREE_ORDER,
+                                  _listed(left_out)))
             z.writestr("MANIFEST", ("\n".join(manifest) + "\n").encode("utf-8"))
         with zipfile.ZipFile(part) as z:
             bad = z.testzip()
             if bad is not None:
                 raise ValueError("member %s of the archive does not read back" % bad)
-            for rel, data, _ in members:
-                if hashlib.sha256(z.read(rel)).hexdigest() != hashlib.sha256(data).hexdigest():
+            for rel, sha in sums.items():
+                h = hashlib.sha256()
+                with z.open(rel) as f:
+                    for block in iter(lambda: f.read(1 << 20), b""):
+                        h.update(block)
+                if h.hexdigest() != sha:
                     raise ValueError("member %s of the archive does not match its MANIFEST line" % rel)
         sha = _sha256_file(part, fsync=True)
         _install(part, dest, sha)
@@ -3334,7 +3533,9 @@ def _config_zip(code_root, directory, t_ms):
         _remove_quietly(part)
         raise
     return {"name": name, "path": dest, "sha256": sha, "files": [rel for rel, _, _ in members], "absent": absent,
-            "not_json": torn, "unreadable": [rel for rel, _ in unreadable]}
+            "not_json": torn, "unreadable": [rel for rel, _ in unreadable], "vanished": vanished,
+            "tree_files": len(tree_done), "tree_bytes": tree_bytes, "tree_left_out": len(left_out),
+            "tree_left_out_bytes": left_bytes, "tree_left_out_names": left_out}
 
 
 def _copy_verified(src, directory, expect_sha):
@@ -3371,7 +3572,7 @@ def _drive(path):
 
 
 def backup_now(conn_factory=None, data_root=None, code_root=None, mirror_dir=None, spool=None, t_ms=None,
-               min_free_bytes=MIN_FREE_BYTES):
+               min_free_bytes=MIN_FREE_BYTES, tree_max_bytes=None):
     """One backup, journal plan section 9 steps 1 to 8. Returns a report; never raises for a
     failed stage, which is recorded instead.
 
@@ -3383,7 +3584,10 @@ def backup_now(conn_factory=None, data_root=None, code_root=None, mirror_dir=Non
       6. config-YYYYMMDD.zip of the configuration files, with its MANIFEST, even when step 1-5
          failed: those files are worth keeping on their own. A file that stays unreadable
          (a sharing violation) is named in the MANIFEST and is a 'config' failure, and the
-         others are still archived.
+         others are still archived. H2 (2026-11-11): the archive also carries every file of jobs/
+         (named jobs, .kept, .last.json) and data-history/ (CONFIG_TREES), in _tree_class order, each newest first, up to
+         tree_max_bytes (default CONFIG_TREE_MAX_BYTES) of content; files left out past that cap
+         are written in the MANIFEST and are a 'config' failure too.
       7. Both are copied to mirror_dir when one is named, each read back and checked against
          its sha256. A named folder that is not there is a failure (mirror_missing); it is
          never created, because a missing USB stick is not a place to make one. No folder named
@@ -3437,12 +3641,20 @@ def backup_now(conn_factory=None, data_root=None, code_root=None, mirror_dir=Non
                 finally:
                     conn.close()
         try:
-            z = _config_zip(code_root, bdir, t)
-            report["config_zip"] = {k: z[k] for k in ("name", "sha256", "files", "absent", "not_json", "unreadable")}
+            z = _config_zip(code_root, bdir, t, tree_max_bytes)
+            report["config_zip"] = {k: z[k] for k in ("name", "sha256", "files", "absent", "not_json", "unreadable", "vanished",
+                                                       "tree_files", "tree_bytes", "tree_left_out", "tree_left_out_bytes")}
             made.append((z["path"], z["sha256"]))
             if z["unreadable"]:
-                # The archive is kept, but it is missing a file: backup.failed says which.
-                fail("config", "unreadable, not archived: %s" % ", ".join(z["unreadable"]))
+                # The archive is kept, but it is missing a file: backup.failed says which (a few names; the MANIFEST has them all).
+                fail("config", "unreadable, not archived: %s" % _listed(z["unreadable"]))
+            if z["tree_left_out"]:
+                # The archive is kept, but it is cut: the files that come last in the _tree_class order are not in it.
+                cap = CONFIG_TREE_MAX_BYTES if tree_max_bytes is None else int(tree_max_bytes)
+                fail("config", "the archive is cut: %d files (%d bytes) of %s are not in it, because more than %d bytes of them exist; "
+                               "%s. Left out: %s"
+                               % (z["tree_left_out"], z["tree_left_out_bytes"], " and ".join(d + "/" for d in CONFIG_TREES), cap,
+                                  CONFIG_TREE_ORDER, _listed(z["tree_left_out_names"])))
         except (OSError, ValueError, zipfile.BadZipFile) as e:
             fail("config", "%s: %s" % (type(e).__name__, e))
         keep = [os.path.basename(p) for p, _ in made]
@@ -3482,6 +3694,9 @@ def backup_now(conn_factory=None, data_root=None, code_root=None, mirror_dir=Non
                         "user_version": report["user_version"],
                         "config_zip": report["config_zip"]["name"] if report["config_zip"] else None,
                         "config_files": len(report["config_zip"]["files"]) if report["config_zip"] else 0,
+                        "config_tree_files": report["config_zip"]["tree_files"] if report["config_zip"] else 0,
+                        "config_tree_bytes": report["config_zip"]["tree_bytes"] if report["config_zip"] else 0,
+                        "config_tree_left_out": report["config_zip"]["tree_left_out"] if report["config_zip"] else 0,
                         "mirror": {k: report["mirror"][k] for k in ("dir", "ok", "error")} if report["mirror"] else None,
                         "pruned": len(report["pruned"]), "free_mb": free // 1048576 if free is not None else None}))
     for f in report["failures"]:

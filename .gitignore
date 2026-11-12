@@ -50,3 +50,7 @@ __pycache__/
 # P3 (2026-11-11): the history of the saved position files (docs/CYCLE-DATA.md, «The history of the saved files»): a copy of each of feeders.json, cycle.json,
 # nozzle-calibration.json, job.json and the named jobs, made before it is replaced (data-history/<file>/<UTC stamp>-<reason>.json). Machine data, not source.
 /data-history/
+# H2 (2026-11-11): the bytes of a machine-state.json (and of the .bak beside it) that the server could not read, kept before the first write over them
+# (Invoke-MachineStateKeep): evidence of a damaged file, machine data, not source. machine-state.json itself is tracked; these copies are not.
+/machine-state.json.unreadable-*
+/machine-state.json.bak.unreadable-*

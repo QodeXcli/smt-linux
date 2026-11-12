@@ -231,6 +231,10 @@ function Write-JournalZmcConnect([bool]$ok, $rc, [string]$ping) {
 # is the ?WDOG it read BEFORE its stop, so it is the state as found; WDOG=0 would have cleared it. This
 # function reads ?WDOG itself only when the block did not run.
 function Write-JournalServerStart {
+    # H2: the machine-state.json the loader could not use is kept here at the latest, journal or no journal (Invoke-MachineStateKeep: Save-MachineState keeps it
+    # before its first write as well, and whichever runs first does the work once).
+    $kept = $null
+    try { $kept = Invoke-MachineStateKeep } catch { $kept = $null }
     if ($null -eq $journalSync) { return }
     try {
         $sha = ""
@@ -254,7 +258,14 @@ function Write-JournalServerStart {
             wdog_cleared = $wdogCleared; feeders_rested = $feedersRested
         }
         if ($load -ne "ok") {
-            Write-Journal "config.file_unreadable" ("machine-state.json: " + $load + ". Every value not read from it is the built-in default.") @{ file = "machine-state.json"; load = $load }
+            $copy = ""; $bakCopy = ""; $note = ""
+            if ($null -ne $kept) {
+                $copy = [string]$kept.copy; $bakCopy = [string]$kept.bak_copy
+                if ($copy -ne "") { $note += " Its bytes are kept as " + $copy + "." }
+                if ($bakCopy -ne "") { $note += " The .bak beside it, which the first save would have replaced, is kept as " + $bakCopy + "." }
+                if (-not $kept.ok) { $note += " Its bytes could not be copied aside (" + (@($kept.failed) -join " and ") + "); machine-state.json is not written until they can be." }
+            }
+            Write-Journal "config.file_unreadable" ("machine-state.json: " + $load + ". Every value not read from it is the built-in default." + $note) @{ file = "machine-state.json"; load = $load; copy = $copy; bak_copy = $bakCopy }
         }
     } catch { }
 }
@@ -3179,16 +3190,12 @@ if (Test-Path $stateFile) {
             $motionCfg.set_by_operator = $true
         }
         if ($loaded.calibration) {
-            $cal.pulses_per_mm_x = [double]$loaded.calibration.pulses_per_mm_x
             if ($loaded.calibration.x_sign -eq 1 -or $loaded.calibration.x_sign -eq -1) { $cal.x_sign = [int]$loaded.calibration.x_sign }
-            $cal.pulses_per_mm_y = [double]$loaded.calibration.pulses_per_mm_y
-            $cal.x_total_stroke_mm = [double]$loaded.calibration.x_total_stroke_mm
-            $cal.y_total_stroke_mm = [double]$loaded.calibration.y_total_stroke_mm
-            $cal.safety_margin_mm = [double]$loaded.calibration.safety_margin_mm
-            $cal.x_min_safe_mm = [double]$loaded.calibration.x_min_safe_mm
-            $cal.x_max_safe_mm = [double]$loaded.calibration.x_max_safe_mm
-            $cal.y_min_safe_mm = [double]$loaded.calibration.y_min_safe_mm
-            $cal.y_max_safe_mm = [double]$loaded.calibration.y_max_safe_mm
+            # H2 (2026-11-11): a key the file does not hold keeps the default, like the gantry block above. The casts used to be unguarded, and
+            # [double]$null is 0: a parseable file that lacked pulses_per_mm_x loaded 0 pulses per mm, and the stroke and the soft limits with it.
+            foreach ($k in 'pulses_per_mm_x', 'pulses_per_mm_y', 'x_total_stroke_mm', 'y_total_stroke_mm', 'safety_margin_mm', 'x_min_safe_mm', 'x_max_safe_mm', 'y_min_safe_mm', 'y_max_safe_mm') {
+                if ($null -ne $loaded.calibration.$k) { $cal[$k] = [double]$loaded.calibration.$k }
+            }
         }
         $machineStateLoad = $(if ($null -ne $loaded) { "ok" } else { "unreadable: the file is empty or could not be read" })
     } catch { $machineStateLoad = "unreadable: " + $_.Exception.Message }
@@ -3378,10 +3385,49 @@ function Test-FiniteNumber($v, [double]$maxAbs) {
     return ([Math]::Abs($d) -le $maxAbs)
 }
 
+# What else of a saved position file is beside it when the file itself is MISSING (H2, 2026-11-11), besides the .bak and the temporary copy the readers
+# below have always looked for: @{ unreadable = @(names); history = <versions> }.
+#   unreadable  the files named <leaf>.unreadable* beside it (the bytes of an earlier file the server could not read, kept by Write-CalibFile and
+#               Read-JobWorking, so a later write cannot take the evidence);
+#   history     how many versions data-history/<leaf>/ holds, for the four files whose history is kept (feeders.json, cycle.json, nozzle-calibration.json,
+#               job.json); any other file has none. A version is a file named <stamp>-<reason>.json with a stamp that is a real UTC time, the same rule
+#               Get-HistoryRows lists by (scripts/test_history_store.ps1 pins that the two count alike): a folder with only foreign files is not a way back.
+# Why: with the file and its .bak both gone the readers answered «missing, nothing beside it» and seeded the factory or empty content as a fresh state while
+# every taught value sat in the history. This function stands HERE, before its callers, and uses no later function: Read-DataFile runs at start-up (the
+# cycle and feeders files are read once before the history module below is defined). Reads the folder only; never throws.
+# ⚠ Not a safety function, and it adds none: it decides whether a missing position file may be seeded as new. The standing residuals are unchanged: the E-stop is
+# single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against
+# Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+function Get-SavedFileExtraCopies([string]$path) {
+    $r = @{ unreadable = @(); history = 0 }
+    if ([string]::IsNullOrEmpty($path)) { return $r }
+    try {
+        $full = [System.IO.Path]::GetFullPath($path)
+        $dir = [System.IO.Path]::GetDirectoryName($full)
+        $leaf = [System.IO.Path]::GetFileName($full)
+        $r.unreadable = @(Get-ChildItem -LiteralPath $dir -File -Force -Filter ($leaf + ".unreadable*") -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Name } | Sort-Object)
+        if (@('feeders.json', 'cycle.json', 'nozzle-calibration.json', 'job.json') -ccontains $leaf) {
+            $hd = Join-Path (Join-Path $dir "data-history") $leaf
+            if ([System.IO.Directory]::Exists($hd)) {
+                $styles = ([System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal)
+                $n = 0
+                foreach ($f in @(Get-ChildItem -LiteralPath $hd -File -Force -ErrorAction SilentlyContinue)) {
+                    $m = [regex]::Match($f.Name, '^(?<stamp>[0-9]{8}T[0-9]{9}Z)-[A-Za-z0-9_.\-]{1,60}\.json\z')
+                    if (-not $m.Success) { continue }
+                    $d = [datetime]::MinValue
+                    if ([datetime]::TryParseExact([string]$m.Groups['stamp'].Value, "yyyyMMdd'T'HHmmssfff'Z'", [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$d)) { $n++ }
+                }
+                $r.history = $n
+            }
+        }
+    } catch { }
+    return $r
+}
+
 # Reads nozzle-calibration.json. exists: the file is there. data: the parsed object, only when
 # it is a calibration this server can interpret (an object with nozzles, in a frame it knows).
 # problem: the refusal to send when the file is there and data is not - or when it is missing
-# but a .bak or .tmp of it is not.
+# but a .bak or .tmp of it is not - or (H2) a kept .unreadable copy, or a version in data-history, is.
 # ⚠ A file that exists and cannot be read is REFUSED, never replaced: until 2026-10-18
 # /api/calibration/get wrote the factory seeds over it, so one stray byte cost every measured
 # offset. Read as UTF-8 explicitly: the file is written without a BOM, and Windows
@@ -3390,6 +3436,9 @@ function Test-FiniteNumber($v, [double]$maxAbs) {
 # (an operator who deleted a broken file to put the .bak back, a write cut off half-way) the
 # seeds would go in, the next write would copy them into .bak, and every measured offset
 # would be gone - so that is refused too, and the copy is put back by hand.
+# H2 (2026-11-11): a kept .unreadable copy and a non-empty data-history/nozzle-calibration.json/ count as «a copy beside it» too
+# (Get-SavedFileExtraCopies): with the file and its .bak both gone the seeds used to be written as a fresh state while the taught offsets sat in the history. The
+# refusal then says that History -> restore is the way back. The restore stays exempt (Write-CalibFile, $restore: it must be able to make the file again).
 function Read-CalibFile {
     # code: set only for a missing file with a copy beside it (calibration_missing_copy), so a caller can tell that from a torn file.
     $r = @{ exists = $false; data = $null; problem = ""; code = "" }
@@ -3398,8 +3447,13 @@ function Read-CalibFile {
         foreach ($ext in @(".bak", ".tmp")) {
             if (Test-Path -LiteralPath ($calibFile + $ext)) { $left += ("nozzle-calibration.json" + $ext) }
         }
-        if ($left.Count) {
-            $r.problem = "Calibration file missing - not seeded; " + ($left -join " and ") + $(if ($left.Count -gt 1) { " are there - copy one" } else { " is there - copy it" }) + " back to nozzle-calibration.json"
+        $extra = Get-SavedFileExtraCopies $calibFile
+        if ($left.Count -or @($extra.unreadable).Count -or [int]$extra.history -gt 0) {
+            $segs = @()
+            if ($left.Count) { $segs += (($left -join " and ") + $(if ($left.Count -gt 1) { " are there - copy one" } else { " is there - copy it" }) + " back to nozzle-calibration.json") }
+            if (@($extra.unreadable).Count) { $segs += ("the bytes of an earlier file that could not be read are kept as " + (@($extra.unreadable) -join " and ")) }
+            if ([int]$extra.history -gt 0) { $segs += ([string][int]$extra.history + " earlier version" + $(if ([int]$extra.history -gt 1) { "s are" } else { " is" }) + " in data-history/nozzle-calibration.json - History -> restore is the way back") }
+            $r.problem = "Calibration file missing - not seeded; " + ($segs -join "; ")
             $r.code = "calibration_missing_copy"
         }
         return $r
@@ -3536,6 +3590,22 @@ function Get-CalibSeedLoss($cur, $new) {
 # has to put a saved version back. It writes through its OWN temporary (nozzle-calibration.json.restore.tmp), never the .tmp a cut-off write may have left: that file is a
 # complete copy of a newer calibration the operator was told to copy back by hand, and a restore must not overwrite or consume it. The .bak is left as it is when the file
 # was missing (when the file exists the swap keeps the file it replaces as .bak, as every write does; that file is in the history too).
+# H2 (2026-11-11): the temporary is written as the strong writers write theirs (Write-JsonAtomic, Write-JobBytesAtomic, Write-HistoryBytes): a FileStream opened
+# WriteThrough, Flush(), and Flush($true) where the runtime has that overload (looked for, never assumed: $script:fsFlushToDisk), and the swap is tried up to four
+# times on an IOException or an UnauthorizedAccessException with 50 ms between the tries (.NET on Windows can report a target another process holds for a moment either
+# way, and a file whose delete is pending as an access error; which one it is was NOT verified on the machine PC; a refusal that is permanent costs three waits of 50 ms
+# and is then refused with its reason, as before), so the instant at which the journal service's config watcher (Python's open() does not share DELETE) or an
+# antivirus scan holds the file no longer fails a save. Before this it was WriteAllBytes / WriteAllText and ONE File.Replace. What did NOT change, on purpose: the
+# fixed temporary name (.tmp; .restore.tmp for a restore), because Read-CalibFile treats a .tmp or .bak beside a missing file as «copy it back, do not seed»; the
+# .bak, the .unreadable keep and the legacy copy. The four writers of this server are deliberately NOT one primitive (recorded non-goal, docs/CYCLE-DATA.md: their
+# temporary names, backups and refusals differ, and a merge would change one of them while claiming to change none).
+# Test seams (null here): $script:calibBeforeFlush (a scriptblock called with the temporary and the final path after the bytes are written and before the flush: a
+# throw is a flush the disk refused; it is not retried), $script:calibBeforeSwap (the same arguments, before each swap attempt: an IOException or an
+# UnauthorizedAccessException is a transient lock) and $script:calibLastFlush, a record and not a switch: "" before a write, "stream" once Flush() returned, "disk" once
+# Flush($true) returned as well (only on a runtime that has the overload), so a test can see which flush a write reached.
+# ⚠ Not a safety function, and it adds none: it makes a position file more likely to reach the disk whole. The standing residuals are unchanged: the E-stop is
+# single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against
+# Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
 function Write-CalibFile($data, [byte[]]$rawBytes = $null, [bool]$restore = $false, [string]$reason = "") {
     $tmp = $calibFile + ".tmp"
     if ($restore) { $tmp = $calibFile + ".restore.tmp" }
@@ -3544,21 +3614,38 @@ function Write-CalibFile($data, [byte[]]$rawBytes = $null, [bool]$restore = $fal
     $hc = Add-HistoryCopy $calibFile $reason
     if (-not $hc.ok) { return [string]$hc.why }
     try {
-        if ($null -ne $rawBytes) {
-            [System.IO.File]::WriteAllBytes($tmp, $rawBytes)
-        } else {
+        $body = $rawBytes
+        if ($null -eq $body) {
             $json = $data | ConvertTo-Json -Depth 8
-            [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+            $body = (New-Object System.Text.UTF8Encoding($false)).GetBytes($json)
         }
+        if ($null -eq $script:fsFlushToDisk) { $script:fsFlushToDisk = [bool]([System.IO.FileStream].GetMethod('Flush', [type[]]@([bool]))) }
+        $fs = [System.IO.FileStream]::new($tmp, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::WriteThrough)
+        $script:calibLastFlush = ""
+        try {
+            $fs.Write($body, 0, $body.Length)
+            if ($null -ne $script:calibBeforeFlush) { & $script:calibBeforeFlush $tmp $calibFile }
+            $fs.Flush()
+            $script:calibLastFlush = "stream"
+            if ($script:fsFlushToDisk) { $fs.Flush($true); $script:calibLastFlush = "disk" }
+        } finally { $fs.Dispose() }
+        $keep = ""
         if ($cur.exists) {
             $legacy = Join-Path (Split-Path -Parent $calibFile) "nozzle-calibration.top_camera_legacy.json"
             if ($cur.data -and (Get-CalibFrame $cur.data) -eq "top_camera_legacy" -and -not (Test-Path -LiteralPath $legacy)) {
                 Copy-Item -LiteralPath $calibFile -Destination $legacy -ErrorAction Stop
             }
             $keep = $(if ($cur.data) { $calibFile + ".bak" } else { $calibFile + ".unreadable" })
-            [System.IO.File]::Replace($tmp, $calibFile, $keep)
-        } else {
-            [System.IO.File]::Move($tmp, $calibFile)
+        }
+        for ($attempt = 1; $attempt -le 4; $attempt++) {
+            try {
+                if ($null -ne $script:calibBeforeSwap) { & $script:calibBeforeSwap $tmp $calibFile }
+                if ($cur.exists) { [System.IO.File]::Replace($tmp, $calibFile, $keep) } else { [System.IO.File]::Move($tmp, $calibFile) }
+                break
+            } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+                if ($attempt -ge 4) { throw }
+                Start-Sleep -Milliseconds 50
+            }
         }
         # Recorded once the file is in place, with the request that wrote it. The content is the
         # journal service's to keep (its config watcher). Write-Journal never throws.
@@ -3905,6 +3992,9 @@ function Test-DataFileText($text, [string]$label) {
 # .bak or a leftover temp file of it is beside it. ⚠ A file that is there and cannot be read is REFUSED and never replaced
 # (Read-CalibFile's rule). A missing file with a copy beside it is refused too, so that the defaults never go over the last good
 # copy. Read as UTF-8 explicitly, as the rest of this server reads its JSON.
+# H2 (2026-11-11): a kept .unreadable copy and a non-empty data-history/<leaf>/ (feeders.json, cycle.json) count as «a copy beside it» too
+# (Get-SavedFileExtraCopies), and the refusal then says that History -> restore is the way back: with the file and its .bak both gone the defaults used to be
+# shown as a fresh state while the taught positions sat in the history. A restore does not read the file through this function, so it can still make it again.
 function Read-DataFile([string]$path, [string]$label) {
     $r = @{ exists = $false; data = $null; problem = "" }
     if (-not (Test-Path -LiteralPath $path)) {
@@ -3915,7 +4005,14 @@ function Read-DataFile([string]$path, [string]$label) {
         $temps = @()
         try { $temps = @(Get-ChildItem -LiteralPath $dir -Force -Filter ("." + $leaf + ".*.tmp") -ErrorAction SilentlyContinue) } catch { $temps = @() }
         if ($temps.Count -gt 0) { $left += ($label + " temporary copy") }
-        if ($left.Count -gt 0) { $r.problem = ($label + " is missing, but " + ($left -join " and ") + " is there - copy it back by hand; the defaults are not written over it") }
+        $extra = Get-SavedFileExtraCopies $path
+        if ($left.Count -gt 0 -or @($extra.unreadable).Count -gt 0 -or [int]$extra.history -gt 0) {
+            $segs = @()
+            if ($left.Count -gt 0) { $segs += (($left -join " and ") + " is there - copy it back by hand") }
+            if (@($extra.unreadable).Count -gt 0) { $segs += ("the bytes of an earlier file that could not be read are kept as " + (@($extra.unreadable) -join " and ")) }
+            if ([int]$extra.history -gt 0) { $segs += ([string][int]$extra.history + " earlier version" + $(if ([int]$extra.history -gt 1) { "s are" } else { " is" }) + " in data-history/" + $leaf + " - History -> restore is the way back") }
+            $r.problem = ($label + " is missing, but " + ($segs -join "; ") + "; the defaults are not written over it")
+        }
         return $r
     }
     $r.exists = $true
@@ -5540,7 +5637,7 @@ function Get-CycleView {
         z_timing_in_use = [ordered]@{ base_ms = [double]$zTimingCfg.base_ms; ms_per_mm = [double]$zTimingCfg.ms_per_mm; source = [string]$zTimingCfg.source }
         z_max_down_mm = [double]$headCfg.z_max_down_mm; z_pulses_per_mm = [double]$headCfg.z_pulses_per_mm; nozzle_count = [int]$headCfg.nozzle_count
         park = (Get-ParkReport)
-        load_problems = [ordered]@{ cycle = [string]$script:cycleLoadProblem; feeders = [string]$script:feedersLoadProblem }
+        load_problems = [ordered]@{ cycle = [string]$script:cycleLoadProblem; feeders = [string]$script:feedersLoadProblem; machine_state = [string]$script:machineStateLoadProblem; machine_state_kept = [bool]$script:machineStateKeepOk }
     }
 }
 
@@ -8588,6 +8685,10 @@ function Set-StopDoorStatus {
 $script:jsonAtomicBeforeSwap = $null
 # Whether this runtime's FileStream has Flush(bool). Found at the first write.
 $script:fsFlushToDisk = $null
+# H2 (2026-11-11): the test seams of Write-CalibFile (described there), null here: a scriptblock before the flush and one before each swap attempt.
+$script:calibBeforeFlush = $null
+$script:calibBeforeSwap = $null
+$script:calibLastFlush = ""
 # Write-JsonAtomic writes $obj to a temp file in the same folder as $path, UTF-8 with a byte order mark
 # (as before), then swaps it in: [IO.File]::Replace when $path exists (keeping $path.bak with -Backup),
 # otherwise a move. A failure before the swap leaves $path as it was; the temp file is removed either way.
@@ -8674,7 +8775,9 @@ function Save-UnreadableDataCopy([string]$path) {
 #   * THE COPY COMES FIRST. Add-HistoryCopy runs before the replace, inside each writer, and a copy that cannot be made REFUSES the write (code
 #     history_copy_failed, nothing written, the file as it was). The write itself keeps its atomic swap and its own validation, unchanged.
 #   * A copy equal to the newest copy already there is not made again (no information is lost: the bytes are in the history).
-#   * PRUNING keeps the newest 100 copies of a file and, besides them, the newest copy of each of the last 60 UTC days; the only copy is never pruned.
+#   * PRUNING keeps the newest 100 copies of a file and, besides them, the newest AND the oldest copy of each of the last 60 UTC days (the oldest copy of a day holds
+#     the file as the day before ended: after more than 100 autosaves in a day the newest-100 rule alone dropped exactly that one, H2 2026-11-11) and every copy whose
+#     reason is not a routine one (before-restore-*, restore-*, deleted, and any other reason the routine list below does not name: those are never pruned); the only copy is never pruned.
 #     Pruning runs after a successful copy and never refuses a write.
 #   * RESTORE (Invoke-HistoryRestore) puts one version back, byte for byte. It passes the SAME validators as a normal write of that file (the loader's own
 #     checks: Test-DataFileText + Get-ReadBackProblem for feeders.json and cycle.json, Get-CalibBodyProblem for the calibration, Read-JobText for a job),
@@ -8695,7 +8798,7 @@ $script:historyBeforeSwap = $null
 $script:historyAfterSwap = $null
 $script:historyNowUtc = $null
 
-# The limits of history. keep_newest / keep_days: pruning (the newest 100 copies of a file and the newest of each of the last 60 UTC days). max_listed: versions in one list.
+# The limits of history. keep_newest / keep_days: pruning (the newest 100 copies of a file and the newest and the oldest of each of the last 60 UTC days; see Get-HistoryPrunePlan). max_listed: versions in one list.
 # The READ routes (files, list, diff) run on the server's one thread, where the tick, STOP and the status wait behind them, so each is bounded by work, not only by size (the
 # figures are measurements under PowerShell 7: ConvertFrom-Json of a 56 KB job 11 ms, flattening its 4500 values 130 ms; Windows PowerShell 5.1 parses JSON several times slower
 # and was NOT available to measure, so these are chosen to leave a wide margin, not proven on the machine PC):
@@ -8839,8 +8942,16 @@ function Find-HistoryRow($target, [string]$id) {
     return $null
 }
 
-# What pruning keeps and drops. $rows is newest first (Get-HistoryRows). Kept: the first $keepNewest, and the newest copy of each UTC day of the last $keepDays
-# days (today counts as one). When that keeps nothing and there are copies, the newest is kept: the only copy is never pruned. Pure.
+# What pruning keeps and drops. $rows is newest first (Get-HistoryRows). Kept:
+#   * the first $keepNewest;
+#   * the newest copy of each UTC day of the last $keepDays days (today counts as one);
+#   * H2 (2026-11-11): the OLDEST copy of each of those days too. A copy holds the file as it was BEFORE the write that replaced it, so the oldest copy of a day holds the
+#     file as the previous day ended, which is what «put it back as I left it yesterday» asks for. After more than $keepNewest autosaves in one UTC day the first rule alone
+#     pruned exactly that copy;
+#   * H2: every copy whose reason is not a ROUTINE one. A routine reason is one the server writes by itself on every ordinary save (api-<route>, run-first-done, write, and tick / stop, the two internal routes the journal names);
+#     before-restore-<stamp>, restore-<stamp>, deleted (the copies made by a decision a person took: a restore, a delete) and any other reason this list does not name (the SERVER always writes the reason: a route, or one of these words; a reason nobody has listed as routine is kept until somebody decides it is) are never pruned. A row with no
+#     reason is treated as routine (Get-HistoryRows always gives one).
+# When that keeps nothing and there are copies, the newest is kept: the only copy is never pruned. Pure.
 # Returns @{ keep = @(rows); drop = @(rows) }.
 function Get-HistoryPrunePlan($rows, [datetime]$nowUtc, [int]$keepNewest, [int]$keepDays) {
     $all = @($rows)
@@ -8848,11 +8959,20 @@ function Get-HistoryPrunePlan($rows, [datetime]$nowUtc, [int]$keepNewest, [int]$
     for ($i = 0; $i -lt $all.Count -and $i -lt $keepNewest; $i++) { [void]$keepIdx.Add($i) }
     $cut = $nowUtc.ToUniversalTime().Date.AddDays(-([Math]::Max(1, $keepDays) - 1))
     $seen = @{}
+    $oldestOfDay = @{}
     for ($i = 0; $i -lt $all.Count; $i++) {
         $day = ([datetime]$all[$i].at).ToUniversalTime().Date
         if ($day -lt $cut) { continue }
         $dk = $day.ToString("yyyyMMdd", [System.Globalization.CultureInfo]::InvariantCulture)
         if (-not $seen.ContainsKey($dk)) { $seen[$dk] = $true; [void]$keepIdx.Add($i) }
+        # Newest first, so the last row seen for a day is its oldest.
+        $oldestOfDay[$dk] = $i
+    }
+    foreach ($dk in @($oldestOfDay.Keys)) { [void]$keepIdx.Add([int]$oldestOfDay[$dk]) }
+    for ($i = 0; $i -lt $all.Count; $i++) {
+        $rs = ""
+        if ($null -ne $all[$i].PSObject.Properties['reason']) { $rs = [string]$all[$i].reason }
+        if ($rs -ne "" -and $rs -cnotmatch '^(api-.+|run-first-done|write|tick|stop)\z') { [void]$keepIdx.Add($i) }
     }
     if ($keepIdx.Count -eq 0 -and $all.Count -gt 0) { [void]$keepIdx.Add(0) }
     $keep = New-Object System.Collections.ArrayList
@@ -10068,11 +10188,29 @@ function Get-JobListView {
 #                         (Save-UnreadableDataCopy: job.json.unreadable-<12 hex>, never in jobs/.kept), so the next write cannot take the evidence with it
 #   job_too_large         it is larger than the limit: it is not read and NO copy is made
 #   job_unreadable        it could not be read (locked, no permission): NO copy is made
+#   job_working_missing_copy  (H2, 2026-11-11) there is NO working slot, but a copy of it is beside where it was: job.json.bak, a kept job.json.unreadable-*, or a
+#                         version in data-history/job.json/ (Get-SavedFileExtraCopies). Answering «no job, {}» there showed the board as a fresh state while the taught
+#                         origin and places sat in the history, and the page's next autosave would have written a new working slot over the memory of it. Nothing is
+#                         written, no copy is made. The way back is History -> restore, opening a named job, or «replace with this page»; none of them reads the slot through
+#                         here, so none is blocked. A fresh install (no .bak, no history, no copy) still answers `{}` as it always did.
 # In the last two the file itself is the only evidence, and it is untouched. (⚠ This read, a GET on the busy allowlist, writes that one copy file:
 # it changes no file the run reads.)
 function Read-JobWorking {
     $r = @{ ok = $true; exists = $false; bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes("{}"); rev = ""; code = ""; why = "" }
-    if (-not [System.IO.File]::Exists([string]$jobFile)) { return $r }
+    if (-not [System.IO.File]::Exists([string]$jobFile)) {
+        $extra = Get-SavedFileExtraCopies ([string]$jobFile)
+        $has = @()
+        if ([System.IO.File]::Exists([string]$jobFile + ".bak")) { $has += "job.json.bak" }
+        $has += @($extra.unreadable)
+        if ($has.Count -gt 0 -or [int]$extra.history -gt 0) {
+            $segs = @()
+            if ($has.Count -gt 0) { $segs += ($has -join " and ") }
+            if ([int]$extra.history -gt 0) { $segs += ([string][int]$extra.history + " earlier version" + $(if ([int]$extra.history -gt 1) { "s" } else { "" }) + " in data-history/job.json") }
+            $why = "The working job (job.json) is missing, but " + ($segs -join " and ") + $(if ($segs.Count -gt 1 -or $has.Count -gt 1) { " are" } else { " is" }) + " there. It was not answered as an empty job and nothing was written. History -> restore is the way back, or open a saved job"
+            return @{ ok = $false; exists = $false; bytes = $null; rev = ""; code = "job_working_missing_copy"; why = $why; kept = "" }
+        }
+        return $r
+    }
     $raw = $null
     $big = $false
     try {
@@ -10300,6 +10438,57 @@ function Remove-JobNamed([string]$name) {
 # What the last write of machine-state.json held (without last_saved, which changes at every sync) and
 # when it was written, on Get-MonoMs's clock.
 $script:stateSaved = @{ json = $null; mono = $null }
+# H2 (2026-11-11): the machine-state.json the loader could not use is KEPT before this process writes over it.
+# What went wrong: a file that failed to parse loaded the code defaults; the first Save-MachineState (at once, then every 30 s even when nothing changed) wrote those
+# defaults over it, and the swap kept the damaged bytes as the one .bak, which the 30 s rewrite replaced with the defaults too - so the damaged bytes were gone, and
+# the LAST GOOD .bak beside it went out with the first swap. A file that was MISSING with a .bak beside it lost that .bak the same way (the second write pushes it out).
+# Invoke-MachineStateKeep copies, once per process and before the first write, the file the loader could not read and the .bak beside it, with Save-UnreadableDataCopy
+# (the existing function: <file>.unreadable-<12 hex of the sha256>, never overwriting a copy, never throwing). Write-JsonAtomic never touches such a name, so no later
+# save can replace it. Called by Save-MachineState (before its first write: the guard) and by Write-JournalServerStart (so the journal and the page can say what
+# was kept); not by the loader, which runs long before Save-UnreadableDataCopy is defined. A copy that cannot be made REFUSES the write (the file stays as it was and
+# state.write_failed says why, once a minute) and is tried again at the next sync: the file was already not readable, so a refused write loses nothing the server held.
+# Answers @{ copy; bak_copy; failed; problem; ok }: the leaf of the copy of machine-state.json, of its .bak, the names that could not be copied, the sentence the page's
+# load-problems banner shows (`problem`, empty when the file loaded or was missing with nothing beside it), and whether every copy that was needed was made.
+# DOES NOT: add a history target for this file or a restore route (the journal already versions it, a live restore would be overwritten by the next sync, and the
+# loader is start-up code), or an acknowledge latch. machine-state.json has NO one-click restore: the operator copies a kept file back by hand.
+# ⚠ Not a safety function, and it adds none. The file says what the server believes, not what the machine does. The standing residuals are unchanged: the E-stop is
+# single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live
+# only in this host); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+$script:machineStateKeep = $null
+$script:machineStateLoadProblem = ""
+$script:machineStateKeepOk = $true
+function Invoke-MachineStateKeep {
+    if ($null -ne $script:machineStateKeep) { return $script:machineStateKeep }
+    $load = [string]$machineStateLoad
+    $r = @{ copy = ""; bak_copy = ""; failed = @(); problem = ""; ok = $true }
+    $bakPath = [string]$stateFile + ".bak"
+    $targets = @()
+    if ($load.StartsWith("unreadable", [System.StringComparison]::Ordinal)) {
+        $targets = @(@([string]$stateFile, "machine-state.json"), @($bakPath, "machine-state.json.bak"))
+        $r.problem = "machine-state.json: " + $load
+    } elseif ($load -ceq "missing" -and (Test-Path -LiteralPath $bakPath)) {
+        $targets = @(, @($bakPath, "machine-state.json.bak"))
+        $r.problem = "machine-state.json is missing, but machine-state.json.bak is beside it"
+    }
+    foreach ($t in $targets) {
+        if (-not (Test-Path -LiteralPath ([string]$t[0]))) { continue }
+        $k = [string](Save-UnreadableDataCopy ([string]$t[0]))
+        if ($k -eq "") { $r.failed += [string]$t[1] }
+        elseif ([string]$t[1] -ceq "machine-state.json") { $r.copy = (Split-Path -Leaf $k) }
+        else { $r.bak_copy = (Split-Path -Leaf $k) }
+    }
+    $r.ok = (@($r.failed).Count -eq 0)
+    if ($r.problem -ne "") {
+        $names = @($r.copy, $r.bak_copy) | Where-Object { $_ -ne "" }
+        if (@($names).Count -gt 0) { $r.problem += " - the original bytes are kept as " + (@($names) -join " and ") }
+        if (-not $r.ok) { $r.problem += " - NOT kept (" + (@($r.failed) -join " and ") + " could not be copied aside); nothing is written to machine-state.json until the copy can be made" }
+    }
+    $script:machineStateLoadProblem = [string]$r.problem
+    $script:machineStateKeepOk = [bool]$r.ok
+    # A failed keep is not remembered: the next call tries again. A made one is, so the file is hashed once.
+    if ($r.ok) { $script:machineStateKeep = $r }
+    return $r
+}
 # Writes machine-state.json from the full sync's $data only when its content has changed (last_saved
 # left out of the comparison) or 30 s have passed since the last write. A failed write keeps the
 # previous file and is recorded (state.write_failed, at most one every 60 s); the next sync tries again.
@@ -10323,6 +10512,9 @@ function Save-MachineState($data, $now = $null) {
     $due = ($null -eq $script:stateSaved.mono) -or (([double]$now - [double]$script:stateSaved.mono) -ge 30000)
     if (($cmp -ceq [string]$script:stateSaved.json) -and -not $due) { return $false }
     try {
+        # H2: the machine-state.json the loader could not use (and the .bak beside it) is kept before this process writes over it; no copy, no write.
+        $kp = Invoke-MachineStateKeep
+        if (-not $kp.ok) { throw ("the original " + (@($kp.failed) -join " and ") + " could not be copied aside first, so it is not written over") }
         Write-JsonAtomic $stateFile $data -Backup
         $script:stateSaved = @{ json = $cmp; mono = [double]$now }
         return $true
@@ -12799,7 +12991,7 @@ while ($listener.IsListening) {
             if ($urlPath -eq "/api/calibration/get") {
                 $calRunBusy = [bool](Test-RunBusy)
                 $rd = Read-CalibFile
-                if ($rd.problem) { Send-Refusal $rd.problem; continue }
+                if ($rd.problem) { Send-Refusal $rd.problem ([string]$rd.code); continue }
                 $data = $rd.data
                 if ($data -and (Convert-CalibToNozzle1Frame $data)) {
                     $why = ""
@@ -12865,7 +13057,7 @@ while ($listener.IsListening) {
                 # Read and written through the same helpers as every other writer of the file: the
                 # factory seeds are relative to nozzle 1, so they go into a nozzle_1-frame file only.
                 $rd = Read-CalibFile
-                if ($rd.problem) { Send-Refusal $rd.problem; continue }
+                if ($rd.problem) { Send-Refusal $rd.problem ([string]$rd.code); continue }
                 $data = $rd.data
                 if (-not $data) { Send-Refusal "No calibration file yet - open the calibration tab once so it is created"; continue }
                 $seedConverted = [bool](Convert-CalibToNozzle1Frame $data)
@@ -13035,7 +13227,7 @@ while ($listener.IsListening) {
                 if ($why) { Send-Refusal ("Offsets not applied: " + $why); continue }
 
                 $rd = Read-CalibFile
-                if ($rd.problem) { Send-Refusal ("Offsets not applied: " + $rd.problem); continue }
+                if ($rd.problem) { Send-Refusal ("Offsets not applied: " + $rd.problem) ([string]$rd.code); continue }
                 if (-not $rd.exists) { Send-Refusal "Offsets not applied: there is no nozzle-calibration.json yet - open the calibration tab once so it is created"; continue }
                 $data = $rd.data
                 [void](Convert-CalibToNozzle1Frame $data)
@@ -13124,7 +13316,7 @@ while ($listener.IsListening) {
                 Sync-Hardware-State
 
                 $rd = Read-CalibFile
-                if ($rd.problem) { Send-Refusal $rd.problem; continue }
+                if ($rd.problem) { Send-Refusal $rd.problem ([string]$rd.code); continue }
                 $cdata = $rd.data
                 $cam = $null
                 if ($cdata) { $cam = $cdata.bottom_camera_center }
@@ -13233,7 +13425,7 @@ while ($listener.IsListening) {
 
                 if (-not $machineState.datum_set) { Send-Refusal "No datum set in this session"; continue }
                 $rd = Read-CalibFile
-                if ($rd.problem) { Send-Refusal $rd.problem; continue }
+                if ($rd.problem) { Send-Refusal $rd.problem ([string]$rd.code); continue }
                 $cdata = $rd.data
                 if (-not $cdata) { Send-Refusal "No calibration file yet - open the calibration tab once so it is created"; continue }
                 [void](Convert-CalibToNozzle1Frame $cdata)

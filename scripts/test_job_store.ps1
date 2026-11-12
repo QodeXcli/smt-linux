@@ -51,8 +51,8 @@ $expectFns = @('Clear-JobLast', 'Find-JobName', 'Get-JobBytesSha256', 'Get-JobKe
 Check (($jobFns -join ",") -ceq ($expectFns -join ",")) ("(1) the job store is exactly these " + $expectFns.Count + " functions (a new one must be tested here first): " + $(if (($jobFns -join ",") -cne ($expectFns -join ",")) { "found " + ($jobFns -join ",") } else { "as pinned" }))
 # P3 (2026-11-11): every job write now copies the file it replaces into data-history first (Add-HistoryCopy), so the history functions are loaded with the job store.
 $histFns = @(Get-ServerFunctionNames $srv 'server' | Where-Object { $_ -match '-History' } | Sort-Object)
-. ([scriptblock]::Create((Get-ServerFunctionText $srv ($jobFns + $histFns + @('Save-UnreadableDataCopy')))))
-$fnText = Get-ServerFunctionText $srv ($jobFns + $histFns + @('Save-UnreadableDataCopy'))
+. ([scriptblock]::Create((Get-ServerFunctionText $srv ($jobFns + $histFns + @('Save-UnreadableDataCopy', 'Get-SavedFileExtraCopies')))))
+$fnText = Get-ServerFunctionText $srv ($jobFns + $histFns + @('Save-UnreadableDataCopy', 'Get-SavedFileExtraCopies'))
 $lim = Get-JobLimits
 Check ([int]$lim.max_bytes -eq 8388608 -and [int]$lim.max_jobs -eq 200 -and [int]$lim.name_max -eq 60) "(1) the limits: 8 MiB a job, 200 named jobs, 60 characters a name"
 
@@ -469,6 +469,86 @@ $rwb = Read-JobWorking
 Check ($rwb.ok -and $rwb.bytes.Length -eq 5) "(9) a working slot with a byte-order mark (an old file written by Out-File) is read, and its bytes are returned as they are"
 $gw = Get-JobWorking
 Check ($gw.exists -and $gw.bytes -eq 5 -and $gw.rev -match '^[0-9a-f]{64}$' -and $gw.problem -eq "") "(9) Get-JobWorking: size and revision with no parse"
+
+# (9h) H2 (2026-11-11): NO working slot, but a copy of it beside where it was. Before, every such case answered {} - a fresh state - and the page's next autosave then wrote a
+# new working slot over the memory of the board's origin and places that sat in job.json.bak, a kept job.json.unreadable-*, or data-history/job.json/. Now it is refused
+# (job_working_missing_copy), nothing is written, nothing is copied; the ways back (History -> restore, opening a named job, «replace with this page») do not read the slot here.
+function Get-AllNames([string]$root) { return @(Get-ChildItem -LiteralPath $root -Recurse -Force -File | ForEach-Object { $_.FullName.Substring($root.Length) } | Sort-Object) }
+$wantPre = 'The working job (job.json) is missing, but '
+$wantPost = ' there. It was not answered as an empty job and nothing was written. History -> restore is the way back, or open a saved job'
+# the history alone: two writes make one version (the first write had nothing to copy)
+$d = New-Case
+[void](Save-JobWorking (B $j1) "" $false)
+[void](Save-JobWorking (B $j2) "" $false)
+$hdJob = Join-Path (Join-Path $d "data-history") "job.json"
+Check (@(Get-ChildItem -LiteralPath $hdJob -File -ErrorAction SilentlyContinue).Count -eq 1) "(9h) fixture: two writes leave one version in data-history/job.json/"
+Remove-Item -LiteralPath $jobFile -Force
+Remove-Item -LiteralPath ($jobFile + ".bak") -Force -ErrorAction SilentlyContinue
+$namesBefore = @(Get-AllNames $d)
+$rm = Read-JobWorking
+Check (-not $rm.ok -and -not $rm.exists -and $rm.code -ceq 'job_working_missing_copy' -and $null -eq $rm.bytes -and $rm.rev -ceq "" -and $rm.why -ceq ($wantPre + "1 earlier version in data-history/job.json is" + $wantPost)) "(9h) no working slot with one version in data-history: refused as job_working_missing_copy, not answered as {}, and the sentence says History -> restore is the way back"
+Check ((@(Get-AllNames $d) -join "|") -ceq ($namesBefore -join "|")) "(9h) and it wrote nothing and copied nothing: the folder is exactly as it was"
+# a .bak alone
+$d = New-Case
+[void](Save-JobWorking (B $j1) "" $false)
+[void](Save-JobWorking (B $j2) "" $false)
+Remove-Item -LiteralPath (Join-Path $d "data-history") -Recurse -Force
+Remove-Item -LiteralPath $jobFile -Force
+Check ([System.IO.File]::Exists($jobFile + ".bak")) "(9h) fixture: a job.json.bak and no history"
+$rm = Read-JobWorking
+Check (-not $rm.ok -and $rm.code -ceq 'job_working_missing_copy' -and $rm.why -ceq ($wantPre + "job.json.bak is" + $wantPost)) "(9h) no working slot with only a job.json.bak beside it: refused, naming it"
+# a kept .unreadable-* alone
+$d = New-Case
+[System.IO.File]::WriteAllText(($jobFile + ".unreadable-0123456789ab"), 'garbage{', $enc)
+$rm = Read-JobWorking
+Check (-not $rm.ok -and $rm.code -ceq 'job_working_missing_copy' -and $rm.why -ceq ($wantPre + "job.json.unreadable-0123456789ab is" + $wantPost)) "(9h) no working slot with only a kept job.json.unreadable-* beside it: refused, naming it"
+# all three together, and two versions
+$d = New-Case
+[System.IO.File]::WriteAllText(($jobFile + ".bak"), '{}', $enc)
+[System.IO.File]::WriteAllText(($jobFile + ".unreadable-0123456789ab"), 'garbage{', $enc)
+$hdJob = Join-Path (Join-Path $d "data-history") "job.json"
+[void][System.IO.Directory]::CreateDirectory($hdJob)
+foreach ($nm in @("20261101T100000000Z-save.json", "20261102T100000000Z-save.json")) { [System.IO.File]::WriteAllText((Join-Path $hdJob $nm), '{}', $enc) }
+$rm = Read-JobWorking
+Check (-not $rm.ok -and $rm.why -ceq ($wantPre + "job.json.bak and job.json.unreadable-0123456789ab and 2 earlier versions in data-history/job.json are" + $wantPost)) "(9h) a .bak, a kept copy and two versions together: one sentence naming all of them"
+# what is NOT a copy: nothing, foreign names in the history folder, another file's history, named jobs alone
+$d = New-Case
+$rm = Read-JobWorking
+Check ($rm.ok -and -not $rm.exists -and $enc.GetString($rm.bytes) -ceq '{}') "(9h) a fresh install (no slot, no .bak, no history, no copy) still answers {} as it always did"
+$d = New-Case
+$hdJob = Join-Path (Join-Path $d "data-history") "job.json"
+[void][System.IO.Directory]::CreateDirectory($hdJob)
+foreach ($nm in @("notes.txt", "20261301T100000000Z-save.json", "20261101T100000000Z-.json", "readme.json", "20261101T100000000Z-save.txt", "20261101T100000Z-save.json")) { [System.IO.File]::WriteAllText((Join-Path $hdJob $nm), '{}', $enc) }
+$rm = Read-JobWorking
+Check ($rm.ok -and $enc.GetString($rm.bytes) -ceq '{}') "(9h) a history folder with only foreign names (not <stamp>-<reason>.json, or not a real time) is not a copy: {} as before"
+$d = New-Case
+$hdOther = Join-Path (Join-Path $d "data-history") "cycle.json"
+[void][System.IO.Directory]::CreateDirectory($hdOther)
+[System.IO.File]::WriteAllText((Join-Path $hdOther "20261101T100000000Z-save.json"), '{}', $enc)
+$rm = Read-JobWorking
+Check ($rm.ok -and $enc.GetString($rm.bytes) -ceq '{}') "(9h) a version of ANOTHER file in data-history is not a copy of the working job"
+$d = New-Case
+[void](Save-JobNamed 'only-named' (B $j1) $false)
+Remove-Item -LiteralPath $jobFile -Force -ErrorAction SilentlyContinue
+$hdNamed = Join-Path (Join-Path $d "data-history") "jobs"
+$rm = Read-JobWorking
+Check ($rm.ok -and $enc.GetString($rm.bytes) -ceq '{}') "(9h) a library of named jobs (and their history under data-history/jobs/) is not a copy of the WORKING slot: {} as before"
+# the ways back are not closed: opening a named job and a plain save both make the slot again, and then it reads
+$d = New-Case
+[void](Save-JobNamed 'keepme' (B $j1) $false)
+Remove-Item -LiteralPath $jobFile -Force -ErrorAction SilentlyContinue                         # a save as also writes the working slot; the case is its absence
+Remove-Item -LiteralPath (Join-Path $d "data-history") -Recurse -Force -ErrorAction SilentlyContinue
+[System.IO.File]::WriteAllText(($jobFile + ".bak"), '{}', $enc)
+Check ((Read-JobWorking).code -ceq 'job_working_missing_copy') "(9h) fixture: a missing slot with a .bak is refused"
+$sj = Save-JobWorking (B $j2) "none" $false
+Check ($sj.ok -and (Read-JobWorking).ok -and $enc.GetString((Read-JobWorking).bytes) -ceq $j2) "(9h) a save (base none: the page saw no working job) still makes the slot, and it then reads"
+Remove-Item -LiteralPath $jobFile -Force
+$oj = Open-JobNamed 'keepme'
+Check ($oj.ok -and (Read-JobWorking).ok -and $enc.GetString((Read-JobWorking).bytes) -ceq $j1) "(9h) opening a named job still makes the slot, and it then reads"
+# the function's own text: no write, no copy, no history call in the missing-file branch
+$rjText = [string](@((Get-ServerFunctionText $srv @('Read-JobWorking'))) -join "")
+$missingBranch = $rjText.Substring(0, $rjText.IndexOf('$raw = $null'))
+Check ($missingBranch -match 'Get-SavedFileExtraCopies' -and $missingBranch -notmatch 'Save-UnreadableDataCopy|WriteAll|Add-HistoryCopy|Copy-Item|Move-Item|Remove-Item|Set-Content|Out-File') "(9h) the missing-slot branch reads the folder only: it calls no copy, no write and no history function"
 
 # =============================== (10) concurrent writers ===============================
 $d = New-Case

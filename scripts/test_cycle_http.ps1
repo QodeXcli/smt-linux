@@ -881,6 +881,21 @@ $fsOver = [System.IO.File]::Create($wjPath); $fsOver.SetLength(8388608 + 1); $fs
 $bc3 = Call 'GET' '/api/job/load'
 Rec '(10) /api/job/load over a job.json larger than 8 MiB: the refusal job_too_large, NOT read, and NO copy is made (the answer says so); the file is untouched' ($bc3.json.code -eq 'job_too_large' -and [string]$bc3.json.error -like '*no copy was made*' -and @(Get-ChildItem -LiteralPath $sync.simDir -Force -File | Where-Object { $_.Name -like 'job.json.unreadable-*' }).Count -eq 1 -and (Get-Item -LiteralPath $wjPath).Length -eq 8388609) (Describe $bc3)
 Remove-Item -LiteralPath $wjPath -Force
+# H2 (2026-11-11): no working slot, but a kept job.json.unreadable-* (the one copy made above) beside where it was: the page's start-up read is REFUSED, not answered {}. A page that
+# was answered {} would show a fresh board and its first autosave would write a new working slot over the memory of the origin and places. Nothing is written by this read.
+$namesBeforeM = @(Get-ChildItem -LiteralPath $sync.simDir -Recurse -Force -File | ForEach-Object { $_.FullName } | Sort-Object)
+$bm = Call 'GET' '/api/job/load'
+$namesAfterM = @(Get-ChildItem -LiteralPath $sync.simDir -Recurse -Force -File | ForEach-Object { $_.FullName } | Sort-Object)
+Rec '(10) H2: /api/job/load with no working slot but a kept job.json.unreadable-* beside it: the refusal job_working_missing_copy (not {}), it names History -> restore, there is no revision header, and the read wrote nothing' ($bm.json.code -eq 'job_working_missing_copy' -and [string]$bm.json.error -like '*job.json.unreadable-*' -and [string]$bm.json.error -like '*History -> restore is the way back*' -and $bm.xrev -eq '' -and -not [System.IO.File]::Exists($wjPath) -and (($namesBeforeM -join '|') -ceq ($namesAfterM -join '|'))) (Describe $bm)
+foreach ($uc in @(Get-ChildItem -LiteralPath $sync.simDir -Force -File | Where-Object { $_.Name -like 'job.json.unreadable-*' })) { Remove-Item -LiteralPath $uc.FullName -Force }
+$histJobDir = Join-Path (Join-Path $sync.simDir 'data-history') 'job.json'
+$histJobSave = $null
+if (Test-Path -LiteralPath $histJobDir) { $histJobSave = Join-Path $sync.simDir 'data-history-job-aside'; Move-Item -LiteralPath $histJobDir -Destination $histJobSave }
+if (Test-Path -LiteralPath ($wjPath + '.bak')) { Move-Item -LiteralPath ($wjPath + '.bak') -Destination (Join-Path $sync.simDir 'job.json.bak.aside') -Force }
+$bm2 = Call 'GET' '/api/job/load'
+Rec '(10) H2: with nothing of the working slot beside it (no .bak, no history, no copy) /api/job/load answers {} as it always did' ($bm2.code -eq 200 -and $bm2.text.Trim() -ceq '{}' -and $bm2.xrev -eq '') (Describe $bm2)
+if ($null -ne $histJobSave) { Move-Item -LiteralPath $histJobSave -Destination $histJobDir }
+if (Test-Path -LiteralPath (Join-Path $sync.simDir 'job.json.bak.aside')) { Move-Item -LiteralPath (Join-Path $sync.simDir 'job.json.bak.aside') -Destination ($wjPath + '.bak') -Force }
 
 # A named save that cannot write the working slot still stands, and says so (working_ok false): job.json is made a FOLDER, so the working write must fail.
 Remove-Item -LiteralPath (Join-Path $sync.simDir 'job.json') -Force

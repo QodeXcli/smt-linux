@@ -90,7 +90,7 @@ $want = 'Write-Journal', 'Add-JournalCount', 'Get-JournalStatus', 'Write-Journal
     'Test-RunActive',
     # step 6
     'Test-JournalRate', 'Get-JournalSuppressed', 'Write-JournalZmcError', 'Write-JournalForbidden', 'Write-JournalJobSaved',
-    'Add-FeederStroke', 'Move-NozzleZ', 'Write-CalibFile', 'Read-CalibFile', 'Get-CalibFrame', 'Test-FiniteNumber',
+    'Add-FeederStroke', 'Move-NozzleZ', 'Write-CalibFile', 'Read-CalibFile', 'Get-SavedFileExtraCopies', 'Invoke-MachineStateKeep', 'Save-UnreadableDataCopy', 'Get-CalibFrame', 'Test-FiniteNumber',
     # production-cycle plan step 5: the stop core, which Enter-SafeState and Invoke-SoftwareStop are
     'Invoke-Stop', 'Add-StopFrame', 'Send-StopFrame', 'Get-MonoMs', 'New-StopRecord', 'Set-StopHalts', 'Send-StopRapid',
     'Send-StopBoardFrames', 'Stop-HomingSearch',
@@ -115,7 +115,7 @@ $want += 'Get-JobPath', 'Get-CalibBodyProblem'
 $fnAsts = @($top | Where-Object { $_ -is $F -and $want -contains $_.Name })
 $defs = ($fnAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'axisAlarmMask', 'machineState', 'nozzleLetters'
-$stateNames += 'script:boardInit', 'script:boardInitGraceMs', 'script:gantrySilentMs', 'script:streamRecorded', 'script:stateSaved', 'script:jsonAtomicBeforeSwap'  # plan step 9: the supervision and state-file state (webui-server.ps1)
+$stateNames += 'script:boardInit', 'script:boardInitGraceMs', 'script:gantrySilentMs', 'script:streamRecorded', 'script:stateSaved', 'script:jsonAtomicBeforeSwap', 'script:machineStateKeep', 'script:machineStateLoadProblem', 'script:machineStateKeepOk'  # H2 (2026-11-11): the keep of an unreadable machine-state.json; plan step 9: the supervision and state-file state (webui-server.ps1)
 # plan step 13: the Z timing model the belief's busy windows read (Set-NozzleZBelief)
 $stateNames += 'zTimingCfg'
 $state = ($top | Where-Object { $_ -is $A -and $stateNames -contains $_.Left.VariablePath.UserPath } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
@@ -529,6 +529,10 @@ $script:journalRoute = ""
 
 # server.start, and config.file_unreadable when machine-state.json was not read.
 $machineStateLoad = "unreadable: test"
+# H2 (2026-11-11): the bytes the loader could not read, and the .bak beside them, are KEPT before anything writes over them, and the row says under which names.
+[System.IO.File]::WriteAllBytes($stateFile, [System.Text.Encoding]::UTF8.GetBytes('{"calibration": {"scale_x'))
+[System.IO.File]::WriteAllBytes($stateFile + ".bak", [System.Text.Encoding]::UTF8.GetBytes('{"calibration": {"scale_x": 100}}'))
+$script:machineStateKeep = $null
 $script:zmc["?WDOG"] = "0"
 $r = Invoke-Captured { Write-JournalServerStart }
 Check ($r.out.Count -eq 0) "Write-JournalServerStart writes nothing to the pipeline"
@@ -671,6 +675,12 @@ $ss = $k["server.start"][0]; $cu = $k["config.file_unreadable"][0]
 $sha = (Get-FileHash -LiteralPath $serverPath -Algorithm SHA256).Hash.ToLowerInvariant()
 Check ($ss.data.script_sha256 -eq $sha -and $ss.data.wdog_at_start -eq "0" -and $ss.data.machine_state_load -eq "unreadable: test" -and [int]$ss.data.port -eq 8080 -and [int]$ss.data.pid -eq $PID -and $ss.data.spool -eq $journalSync.path -and $null -ne $ss.data.is64 -and $ss.data.ps_version) "server.start: the script's sha256, ?WDOG as read, the load result, port, pid, spool"
 Check ($cu.data.load -eq "unreadable: test" -and $cu.data.file -eq "machine-state.json") "config.file_unreadable when machine-state.json was not read"
+# H2: ... and it names the copies it kept (the damaged file and the last good .bak, which the first save would have pushed out), and the bytes are really there.
+$keptMain = @(Get-ChildItem -LiteralPath $base -File -Force | Where-Object { $_.Name -like "machine-state.json.unreadable-*" })
+$keptBak = @(Get-ChildItem -LiteralPath $base -File -Force | Where-Object { $_.Name -like "machine-state.json.bak.unreadable-*" })
+Check ($keptMain.Count -eq 1 -and $keptBak.Count -eq 1 -and [string]$cu.data.copy -ceq $keptMain[0].Name -and [string]$cu.data.bak_copy -ceq $keptBak[0].Name -and
+    [System.IO.File]::ReadAllText($keptMain[0].FullName) -ceq '{"calibration": {"scale_x' -and [System.IO.File]::ReadAllText($keptBak[0].FullName) -ceq '{"calibration": {"scale_x": 100}}' -and
+    [string]$cu.msg -like "*Its bytes are kept as machine-state.json.unreadable-*" -and [string]$cu.msg -like "*The .bak beside it, which the first save would have replaced, is kept as machine-state.json.bak.unreadable-*") "H2: config.file_unreadable carries the names of the kept copies (copy, bak_copy), the kept files hold the original bytes, and the message says so"
 $cn = @($k["counters"])
 $cnSum = @{}
 foreach ($o in $cn) { foreach ($p in $o.data.delta.PSObject.Properties) { $cnSum[$p.Name] = [double]$cnSum[$p.Name] + [double]$p.Value } }

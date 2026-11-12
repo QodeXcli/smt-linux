@@ -2913,7 +2913,7 @@
             <button type="button" class="btn btn-quiet" id="histExportBtn" onclick="histExport()">⬇ صادر کردن هر چهار فایل</button>
           </div>
         </div>
-        <div class="note">پیش از هر بار که سرور یکی از فایل‌های فیدرها، چرخه، آفست نازل‌ها یا کار (جاری و نام‌دار) را عوض می‌کند، نسخهٔ قبلی‌اش در پوشهٔ data-history کنار سرور نگه داشته می‌شود: ۱۰۰ نسخهٔ آخر هر فایل و، جدا از آن‌ها، آخرین نسخهٔ هر یک از ۶۰ روز آخر؛ تنها نسخه هرگز پاک نمی‌شود. اگر نگه‌داشتن نسخه نشود، نوشتن انجام نمی‌شود و علتش گفته می‌شود.</div>
+        <div class="note">پیش از هر بار که سرور یکی از فایل‌های فیدرها، چرخه، آفست نازل‌ها یا کار (جاری و نام‌دار) را عوض می‌کند، نسخهٔ قبلی‌اش در پوشهٔ data-history کنار سرور نگه داشته می‌شود: ۱۰۰ نسخهٔ آخر هر فایل و، جدا از آن‌ها، آخرین و اولین نسخهٔ هر یک از ۶۰ روز آخر (اولین نسخهٔ هر روز فایل را همان‌طور نگه می‌دارد که روز پیش تمام شده بود)؛ نسخه‌هایی که پیش از برگرداندن گرفته شده‌اند و نسخهٔ پیش از حذف یک کار هرگز پاک نمی‌شوند؛ تنها نسخه هرگز پاک نمی‌شود. اگر نگه‌داشتن نسخه نشود، نوشتن انجام نمی‌شود و علتش گفته می‌شود. اگر یکی از این فایل‌ها از روی دیسک ناپدید شود و نسخه‌ای از آن اینجا مانده باشد، سرور مقدار پیش‌فرض به جایش نمی‌نویسد: «برگرداندن» همین کارت راه برگشت است.</div>
         <div class="note">هر ردیف فایل را همان‌طور که بود نشان می‌دهد، <b>پیش از</b> تغییری که زمانش روی ردیف است؛ نه بعد از آن. زمانِ ردیف زمانِ همان تغییر است و «تغییری که جایش را گرفت» همان تغییر است (مثلاً یاد دادن یک فیدر). برای داشتن فایل به شکلی که ساعت ۰۸:۳۰ بود، ردیفی را بردارید که زمانش اولین تغییرِ بعد از ۰۸:۳۰ است. برگرداندن در حال اجرا، در حال مکث‌شدن و مکث‌شدهٔ یک اجرای تولید رد می‌شود (مکث همه‌چیز را آزاد نمی‌کند؛ باید «پایان این اجرا» را بزنید)، و وقتی ماشین ARM است و یک حرکت هنوز در کار است.</div>
         <div class="warn-note">⚠ تاریخچه فقط نگه می‌دارد چه نوشته شده؛ نمی‌تواند بگوید یک عدد درست بود. موقعیتِ آموزش‌داده‌شده با چشم و دوربین بالا، آفست اندازه‌گیری‌شده و عدد کارخانه با همان دقت نگه داشته می‌شوند و از روی نگه‌داری از هم جدا نمی‌شوند؛ برگرداندن یک نسخه چیزی را دوباره اندازه نمی‌گیرد و فقط به اندازهٔ همان روز درست است. این کارت ماشین را حرکت نمی‌دهد، چیزی را به گانتری یا بردها نمی‌فرستد و عملکرد ایمنی نیست.</div>
         <div class="toolbar">
@@ -3001,7 +3001,7 @@
             <button type="button" class="btn" onclick="journalPollTick(true)">↻ بازخوانی</button>
           </div>
         </div>
-        <div class="note">پشتیبان‌گیری فقط از بانک سوابق و فایل‌های تنظیمات کپی می‌گیرد؛ به دستگاه هیچ فرمانی نمی‌فرستد و هیچ چیزی را حرکت نمی‌دهد.</div>
+        <div class="note">پشتیبان‌گیری از بانک سوابق، فایل‌های تنظیمات، همهٔ کارهای نام‌دار (پوشهٔ jobs) و همهٔ نسخه‌های قبلی فایل‌های موقعیت (پوشهٔ data-history) کپی می‌گیرد؛ به دستگاه هیچ فرمانی نمی‌فرستد و هیچ چیزی را حرکت نمی‌دهد. آرشیو روی همین دیسک است، مگر اینکه پوشهٔ پشتیبان دوم نام برده شده باشد؛ دیسکی که خراب شود فایل‌ها و آرشیو را با هم می‌برد.</div>
         <div class="note" id="jHealthState"></div>
         <div class="stats" id="jHealthStats"></div>
         <div class="note" id="jBackupResult" role="status" aria-live="polite"></div>
@@ -3480,9 +3480,9 @@ const REFUSAL_CODE_FA = {
   preview_form: 'پیش‌نمایش نوک فرم درستی ندارد: باید یا شمارهٔ فیدر داده شود، یا x و y (میلی‌متر، قاب گانتری) همراه با شمارهٔ نازل؛ نه هر دو و نه هیچ‌کدام. هیچ حرکتی انجام نشد و چیزی نوشته نشد.',
   feeder_value: 'یکی از مقدارهای فیدر (زاویه، فاصله، تأخیر، نوع، پیش‌روی یا روشن/خاموش) معتبر نیست؛ چیزی نوشته نشد.',
   request_empty: 'چیزی برای تنظیم داده نشده است؛ یک مقدار بدهید. چیزی نوشته نشد.',
-  feeders_file: 'فایل فیدرها (feeders.json) خوانده نمی‌شود یا درست نیست، و این سرور آن را جایگزین نمی‌کند؛ چیزی نوشته نشد. فایل را بررسی کنید.',
+  feeders_file: 'فایل فیدرها (feeders.json) خوانده نمی‌شود یا درست نیست، و این سرور آن را جایگزین نمی‌کند؛ چیزی نوشته نشد. فایل را بررسی کنید. اگر فایل اصلاً نیست ولی نسخه‌ای از آن در تاریخچه (data-history) یا کنارش (.bak، .unreadable) مانده، سرور به جایش مقدار پیش‌فرض نمی‌نویسد تا آن نسخه‌ها گم نشوند؛ راه برگشت «تاریخچهٔ نسخه‌ها ← برگرداندن» است، یا کپی دستی آن نسخه. تاریخچه هر فایل را همان‌طور نگه می‌دارد که پیش از هر تغییر بود، پس آخرین ذخیره ممکن است در آن نباشد؛ بعد از برگرداندن، آخرین مقدارهای آموزش‌داده‌شده یا اندازه‌گیری‌شده را دوباره بررسی کنید.',
   feeders_write: 'فایل فیدرها نوشته نشد؛ فایل قبلی سر جایش است و چیزی تغییر نکرد.',
-  cycle_file: 'فایل چرخه (cycle.json) خوانده نمی‌شود یا درست نیست، و این سرور آن را جایگزین نمی‌کند؛ چیزی نوشته نشد. فایل را بررسی کنید.',
+  cycle_file: 'فایل چرخه (cycle.json) خوانده نمی‌شود یا درست نیست، و این سرور آن را جایگزین نمی‌کند؛ چیزی نوشته نشد. فایل را بررسی کنید. اگر فایل اصلاً نیست ولی نسخه‌ای از آن در تاریخچه (data-history) یا کنارش (.bak، .unreadable) مانده، سرور به جایش مقدار پیش‌فرض نمی‌نویسد تا آن نسخه‌ها گم نشوند؛ راه برگشت «تاریخچهٔ نسخه‌ها ← برگرداندن» است، یا کپی دستی آن نسخه. تاریخچه هر فایل را همان‌طور نگه می‌دارد که پیش از هر تغییر بود، پس آخرین ذخیره ممکن است در آن نباشد؛ بعد از برگرداندن، آخرین مقدارهای آموزش‌داده‌شده یا اندازه‌گیری‌شده را دوباره بررسی کنید.',
   cycle_write: 'فایل چرخه نوشته نشد؛ فایل قبلی سر جایش است و چیزی تغییر نکرد.',
   gantry_position_unread: 'کنترلر ZMC موقعیت گانتری را جواب نداد، پس موقعیت خوانده نشد؛ چیزی نوشته نشد.',
   outside_soft_limits: 'نقطهٔ گانتری بیرون از حدهای نرم است؛ به حد نزدیک برده نشد و چیزی نوشته نشد.',
@@ -3494,7 +3494,7 @@ const REFUSAL_CODE_FA = {
   nozzle_cannot_reach_feeder: 'صاحب دستگاه اعلام کرده است که این نازل از نظر فیزیکی به این فیدر نمی‌رسد، پس فرمان حرکتی فرستاده نشد. نازل دیگری انتخاب کنید یا فیدر دیگری را امتحان کنید. هیچ حرکتی انجام نشد.',
   calibration_unreadable: 'فایل کالیبراسیون نازل (nozzle-calibration.json) خوانده نمی‌شود و جایگزین نمی‌شود؛ چیزی نوشته نشد.',
   calibration_missing: 'فایل کالیبراسیون نازل هنوز وجود ندارد، پس جای نازل روی تخته معلوم نیست؛ چیزی نوشته نشد.',
-  calibration_missing_copy: 'فایل کالیبراسیون نازل نیست، ولی نسخهٔ پشتیبان یا موقت آن کنارش هست؛ این سرور آن را با مقدار پیش‌فرض جایگزین نمی‌کند. آن نسخه را دستی به جای فایل بگذارید؛ تا آن وقت جای نازل روی تخته معلوم نیست. چیزی نوشته نشد.',
+  calibration_missing_copy: 'فایل کالیبراسیون نازل نیست، ولی نسخه‌ای از آن مانده است: نسخهٔ پشتیبان یا موقت کنارش، یا بایت‌های فایلی که خوانده نشد (.unreadable)، یا نسخه‌هایی در تاریخچه (data-history)؛ این سرور آن را با مقدار پیش‌فرض جایگزین نمی‌کند. راه برگشت: «تاریخچهٔ نسخه‌ها ← برگرداندن» (یکی از نسخه‌های قبلی را به جای فایل می‌گذارد)، یا گذاشتن دستی آن نسخه به جای فایل؛ تا آن وقت جای نازل روی تخته معلوم نیست. تاریخچه هر فایل را همان‌طور نگه می‌دارد که پیش از هر تغییر بود، پس آخرین ذخیره ممکن است در آن نباشد؛ بعد از برگرداندن، آخرین مقدارهای آموزش‌داده‌شده یا اندازه‌گیری‌شده را دوباره بررسی کنید. چیزی نوشته نشد.',
   calibration_frame: 'فایل کالیبراسیون نازل هنوز در قاب دوربین بالایی قدیمی است، پس جای نازل روی تخته معلوم نیست؛ چیزی نوشته نشد.',
   top_link_missing: 'در فایل کالیبراسیون نازل، top_link (جای نازل ۱ روی دوربین بالا) نیست؛ جای نازل روی تخته معلوم نیست. چیزی نوشته نشد.',
   offset_missing: 'این نازل در فایل کالیبراسیون نازل آفست ندارد؛ جای آن روی تخته معلوم نیست. چیزی نوشته نشد.',
@@ -3595,6 +3595,7 @@ const REFUSAL_CODE_FA = {
   job_not_json: 'محتوای کار JSON درست نیست (خالی، ناقص یا خراب)، پس چیزی نوشته یا بارگذاری نشد و فایل روی دیسک همان‌طور که بود ماند. اگر فایل خراب است، نسخهٔ .bak کنارش را بررسی کنید.',
   job_not_object: 'محتوای کار یک شیء JSON نیست (مثلاً فقط یک عدد یا فهرست است)، پس چیزی نوشته یا بارگذاری نشد. فایل روی دیسک همان‌طور که بود ماند.',
   job_unreadable: 'خواندن کار ناموفق بود: فایل قفل است یا خوانده نمی‌شود (یا بدنهٔ درخواست نرسید). چیزی نوشته یا عوض نشد و برای این خطا هیچ کپی ساخته نشد؛ خود فایل، اگر هست، دست‌نخورده روی دیسک است. اگر فایل کار جاری (job.json) بود، ذخیرهٔ خودکار تا تصمیم شما چیزی روی دیسک نمی‌نویسد. برنامه‌ای که فایل را باز نگه داشته ببندید و دوباره امتحان کنید، یا از «کارهای ذخیره‌شده» یکی را باز کنید.',
+  job_working_missing_copy: 'فایل کار جاری (job.json) روی دیسک نیست، ولی نسخه‌ای از آن مانده است (job.json.bak، یا کپی job.json.unreadable-… ، یا نسخه‌هایی در تاریخچه، data-history/job.json). به همین دلیل سرور آن را «کاری خالی» جواب نداد و چیزی ننوشت، تا ذخیرهٔ خودکار صفحه روی آن نسخه‌ها فایل تازه‌ای نسازد. راه برگشت: «تاریخچهٔ نسخه‌ها ← برگرداندن» برای job.json، یا باز کردن یکی از «کارهای ذخیره‌شده»؛ ذخیرهٔ خودکار تا تصمیم شما چیزی روی دیسک نمی‌نویسد. تاریخچه هر فایل را همان‌طور نگه می‌دارد که پیش از هر تغییر بود، پس آخرین ذخیره ممکن است در آن نباشد؛ بعد از برگرداندن، آخرین مقدارهای آموزش‌داده‌شده یا اندازه‌گیری‌شده را دوباره بررسی کنید.',
   job_working_unusable: 'محتوای فایل کار جاری (job.json) روی دیسک قابل استفاده نیست (متن UTF-8 یا JSON درست نیست، یا شیء JSON نیست)، پس چیزی بارگذاری نشد و خود فایل دست نخورد. یک کپی از بایت‌هایش به نام job.json.unreadable-… کنار job.json، در پوشهٔ خودِ سرور (نه در jobs/.kept)، گذاشته می‌شود؛ نام کپی در پرانتز انتهای پیام آمده، و اگر نامی نیامده کپی ساخته نشد و خود فایل تنها شاهد است. ذخیرهٔ خودکار تا تصمیم شما چیزی روی دیسک نمی‌نویسد. کپی یا نسخهٔ .bak را بررسی کنید، یا از «کارهای ذخیره‌شده» یکی را باز کنید.',
   job_base_invalid: 'درخواست ذخیره نسخهٔ مبنا (base) نادرست داشت و چیزی نوشته نشد. صفحه را تازه کنید و دوباره ذخیره کنید.',
   job_changed_elsewhere: 'کار روی دیسک دیگر همان نسخه‌ای نیست که این صفحه خوانده یا نوشته بود (پنجرهٔ دیگری یا کسی آن را عوض کرده)، پس ذخیره انجام نشد و آنچه روی دیسک است دست نخورد. ذخیرهٔ خودکار خاموش شد. «بارگذاری نسخهٔ دیسک» کار آنجا را می‌آورد، یا «جایگزینی با نسخهٔ این صفحه» کار این صفحه را می‌نویسد و نسخهٔ دیسک پیش از آن در jobs/.kept نگه داشته می‌شود (و اگر نگه‌داشتنش نشود، چیزی نوشته نمی‌شود).',
@@ -3912,7 +3913,10 @@ const REFUSAL_FA = [
   [/^This datum came from the gantry being pushed into the corner by hand/, 'مرجع فعلی با هل‌دادن دستی گانتری به گوشه گرفته شده، ولی این دستگاه حالا می‌تواند روی سنسورهای خودش Home کند، پس تا یک بار «⟲ ریست» نزنید جای فیدر، نقطهٔ برد و محل دورریز ثبت نمی‌شود و «برو ببین» حرکت نمی‌کند. هیچ فرمانی فرستاده نشد و چیزی نوشته نشد.'],
   [/Calibration file unreadable - not replaced; the previous copy/, 'فایل کالیبراسیون نازل‌ها خوانده نمی‌شود و عمداً با عددهای کارخانه جایگزین نشد. نسخه‌ی قبلی nozzle-calibration.json.bak است؛ آن را به‌جای فایل خراب بگذارید.'],
   [/Calibration file unreadable/, 'فایل کالیبراسیون نازل‌ها خوانده نمی‌شود و عمداً جایگزین نشد. نسخه‌ی پشتیبانی هم کنارش نیست؛ فایل را از پشتیبان خودتان برگردانید.'],
-  [/Calibration file missing - not seeded/, 'فایل کالیبراسیون نازل‌ها نیست ولی نسخه‌ی پشتیبانش هست (نامش در پیغام انگلیسی پایین است)، پس عددهای کارخانه رویش نوشته نشد. آن نسخه را به نام nozzle-calibration.json برگردانید.'],
+  // H2 (2026-11-11): the server's sentence for a missing calibration file with something left of it (a .bak or .tmp, a kept .unreadable copy, versions in data-history) reaches the page with no code on
+  // some paths (the page's own load, a save or apply-offsets that wrap it in a prefix), so the text rule answers with the SAME Persian as the code does: one sentence, in one place. The old text here said a
+  // backup copy exists and should be renamed back, which is wrong for a file with only its history left.
+  [/Calibration file missing - not seeded/, () => REFUSAL_CODE_FA.calibration_missing_copy],
   [/Calibration not saved: not valid/, 'فایل کالیبراسیون ذخیره نشد: داده‌ی فرستاده‌شده JSON معتبر نیست. فایل قبلی دست‌نخورده ماند.'],
   [/nozzle 1 offset must be 0/, 'آفست نازل ۱ همیشه صفر است؛ اثر خمیر جداگانه (پیوند به دوربین بالا) ذخیره می‌شود.'],
   [/outside the soft limits - re-measure/, 'جای این نازل روی دوربین پایین بیرون از محدوده‌ی ایمن است؛ به‌جای بریدن عدد، حرکتی انجام نشد. آفست‌ها را دوباره بسنجید.'],
@@ -8076,6 +8080,12 @@ function fdhRenderSummary() {
   const lp = v.load_problems || {};
   if (lp.cycle) notes += `<div class="fdh-warn">هنگام روشن شدن سرور فایل چرخه خوانده نشد و مدل زمان Z داخلی (فرضی) به کار رفت: <span class="num">${esc(lp.cycle)}</span></div>`;
   if (lp.feeders) notes += `<div class="fdh-warn">هنگام روشن شدن سرور فایل فیدرها خوانده نشد: <span class="num">${esc(lp.feeders)}</span></div>`;
+  // H2 (2026-11-11): machine-state.json (the calibration, the gantry and homing settings, the head settings) the server could not read at start-up, or found missing with a .bak beside it. Its bytes
+  // (and the .bak that the first save would have replaced) are copied aside by the server before it writes: machine_state_kept false means a copy could NOT be made and the server then writes nothing
+  // to it. There is no restore button for this file: the kept copy is put back by hand.
+  if (lp.machine_state) notes += lp.machine_state_kept === false
+    ? `<div class="fdh-bad">هنگام روشن شدن سرور فایل تنظیمات ماشین (machine-state.json: کالیبراسیون، گانتری، هومینگ، هد) خوانده نشد یا نبود، و کپی بایت‌های اصلی‌اش ساخته نشد؛ پس سرور تا ساخته شدن کپی چیزی در آن نمی‌نویسد و مقدارهای داخلی کد به کار رفته‌اند. جای خالی دیسک و نوشتنی بودن پوشهٔ سرور را بررسی کنید: <span class="num">${esc(lp.machine_state)}</span></div>`
+    : `<div class="fdh-warn">هنگام روشن شدن سرور فایل تنظیمات ماشین (machine-state.json: کالیبراسیون، گانتری، هومینگ، هد) خوانده نشد یا نبود و مقدارهای داخلی کد به کار رفته‌اند. هر چه از آن مانده بود (خود فایل اگر بود، و نسخهٔ .bak کنارش که اولین ذخیره جایش را می‌گرفت) کنار فایل نگه داشته شد و نوشتن بعدی آن‌ها را عوض نمی‌کند؛ نام هر کپی در جملهٔ آخر آمده است. برای این فایل دکمهٔ برگرداندن نیست. برای برگرداندن اول سرور را ببندید، کپی نگه‌داشته‌شده را به جای machine-state.json بگذارید و بعد سرور را دوباره روشن کنید: سرور این فایل را دست‌کم هر ۳۰ ثانیه دوباره می‌نویسد، پس کپی‌ای که وسط کار سرور گذاشته شود رونویسی می‌شود. <span class="num">${esc(lp.machine_state)}</span></div>`;
   if (v.exists === false && !v.problem) notes += '<div>فایل چرخه (cycle.json) هنوز ساخته نشده است؛ مقدارهای اولیه نشان داده می‌شود و با اولین ثبت فایل ساخته می‌شود.</div>';
   if (v.feeders && v.feeders.exists === false && !v.feeders.problem) notes += '<div>فایل فیدرها (feeders.json) هنوز ساخته نشده است؛ با اولین ثبت ساخته می‌شود.</div>';
   fdhPut('fdhFiles', notes);
@@ -16192,7 +16202,7 @@ function jobStart() {
 // === HIST BEGIN ===
 // WHAT THIS IS (P3, 2026-11-11; hamed: «a saved position stays until the user changes or recalibrates it»). The card «تاریخچهٔ نسخه‌ها» of the records tab's settings view. The SERVER keeps a copy of
 // feeders.json, cycle.json, nozzle-calibration.json, job.json and every named job BEFORE it replaces it (data-history/<file>/<UTC stamp>-<reason>.json: the newest 100 of a file and the
-// newest of each of the last 60 days; the only copy is never pruned; a copy that cannot be made REFUSES the write, and the page says so in Persian wherever that write was asked for).
+// newest AND oldest of each of the last 60 days, and every before-restore / restore / deleted copy (and any reason that is not a routine one; no route lets an operator give one today) (H2, 2026-11-11); the only copy is never pruned; a copy that cannot be made REFUSES the write, and the page says so in Persian wherever that write was asked for).
 // This block only READS that history and asks the server to put one version back:
 //   GET  /api/history/files, /list?file=, /diff?file=&version=, /export     read-only
 //   POST /api/history/restore?file=&version=&expect=                        the one write: the server validates the version with the SAME checks as a normal write of that file, keeps the
@@ -18271,6 +18281,7 @@ const JOURNAL_MSG_FA = {
   backup_mirror_ok: 'نسخهٔ دوم هم در پوشهٔ پشتیبان دوم کپی و بررسی شد.',
   backup_mirror_failed: 'نسخهٔ دوم در پوشهٔ پشتیبان دوم کپی نشد: {علت}',
   backup_failures: 'مرحله‌هایی که انجام نشد: {list}',
+  backup_cut: 'آرشیو فایل‌های تنظیمات بریده شد و کامل نیست: بخشی از فایل‌های پوشهٔ کارها (jobs) و تاریخچهٔ نسخه‌ها (data-history) در آن نیست، چون حجم آن‌ها از سقف آرشیو بیشتر است؛ سقف اول نسخه‌های سه فایل موقعیت (feeders، cycle، nozzle-calibration) را نگه می‌دارد، بعد کارهای نام‌دار را، بعد هر نسخهٔ دیگر را، و در هر دسته تازه‌ترین‌ها را؛ فهرست نام‌های جاافتاده در MANIFEST درون آرشیو آمده است. دوباره «💾 پشتیبان‌گیری الان» زدن این را رفع نمی‌کند: تا وقتی آن پوشه‌ها کوچک نشوند (یا سازندهٔ نرم‌افزار سقف را بالا نبرد) هر آرشیو روزانه همین‌طور بریده می‌شود.',
   outbox_waiting: '{n} مورد در صف این صفحه منتظر است تا سرویس سوابق آن را بپذیرد.',
   outbox_empty: 'صف این صفحه خالی است: هر چه این صفحه فرستاده، سرویس سوابق پذیرفته است.',
   outbox_last_error: 'آخرین تلاش ناموفق: {علت}',
@@ -19452,6 +19463,8 @@ async function journalBackupNow() {
         list: failures.map(f => (f && typeof f === 'object') ? (String(f.stage || '?') + ': ' + String(f.error || '')) : String(f)).join('؛ '),
       }));
     }
+    // H2 (2026-11-11): a stage-config failure that says the archive is CUT (the cap on jobs/ and data-history/) is a standing condition, not a transient one: say what is left out and that retrying does not clear it.
+    if (failures.some(f => f && typeof f === 'object' && f.stage === 'config' && /the archive is cut/.test(String(f.error || '')))) lines.push(JOURNAL_MSG_FA.backup_cut);
     if (b.error) lines.push(String(b.error));
     say(lines);
   } finally {

@@ -21,6 +21,7 @@ $defs = ($top | Where-Object { $_ -is [System.Management.Automation.Language.Fun
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'nozzleLetters',
     'factoryNozzleOffsetsX', 'factoryNozzleOffsetsY', 'machineState'
 $stateNames += 'script:boardInit', 'script:boardInitGraceMs', 'script:gantrySilentMs', 'script:streamRecorded', 'script:stateSaved', 'script:jsonAtomicBeforeSwap'  # plan step 9: the supervision and state-file state (webui-server.ps1)
+$stateNames += 'script:calibBeforeFlush', 'script:calibBeforeSwap', 'script:fsFlushToDisk', 'script:calibLastFlush'  # H2 (2026-11-11): the calibration write's test seams, its flush probe and its flush record
 $state = ($top | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $stateNames -contains $_.Left.VariablePath.UserPath } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $init = ($top | Where-Object { $_ -is [System.Management.Automation.Language.ForStatementAst] -and $_.Extent.Text -like '*machineState.valves*' } | ForEach-Object { $_.Extent.Text }) -join "`n"
 function Get-Body([string]$path) {
@@ -99,7 +100,14 @@ function Get-FileText([string]$p) { return [System.IO.File]::ReadAllText($p, [Sy
 function Get-FileHash64([string]$p) { if (-not (Test-Path -LiteralPath $p)) { return "" }; return [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($p)) }
 function Test-NoBom([string]$p) { $b = [System.IO.File]::ReadAllBytes($p); return -not ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) }
 function Read-Json([string]$p) { return (Get-FileText $p | ConvertFrom-Json) }
-function Reset-Files { foreach ($f in @($calibFile, $bakFile, $tmpFile, ($calibFile + ".unreadable"), $legacyCopy)) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force } } }
+# H2 (2026-11-11): data-history beside the file is cleared too. A write of the file copies the one it replaces into data-history/nozzle-calibration.json/, and the reader now
+# counts a version there (and a kept .unreadable copy) as a copy beside a MISSING file, so a fixture that deletes the file to start from nothing must delete those as well.
+$histRoot = Join-Path $dir "data-history"
+function Reset-Files {
+    foreach ($f in @($calibFile, $bakFile, $tmpFile, ($calibFile + ".restore.tmp"), $legacyCopy)) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force } }
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -Force -Filter "nozzle-calibration.json.unreadable*")) { Remove-Item -LiteralPath $f.FullName -Force }
+    if (Test-Path -LiteralPath $histRoot) { Remove-Item -LiteralPath $histRoot -Recurse -Force }
+}
 function Near([double]$a, [double]$b) { return [Math]::Abs($a - $b) -lt 1e-9 }
 # A file the old server and page would have written: BOM (Encoding.UTF8), the imprint in
 # nozzle 1's offset, nozzle 3 centred over the bottom camera in the top-camera frame.
@@ -209,6 +217,208 @@ Reset-Files
 [System.IO.File]::WriteAllText($tmpFile, '{"nozzles": {}}', (New-Object System.Text.UTF8Encoding($false)))
 $r = Invoke-Handler $getBody
 Check ($r.error -eq "Calibration file missing - not seeded; nozzle-calibration.json.bak and nozzle-calibration.json.tmp are there - copy one back to nozzle-calibration.json") "with both a .bak and a .tmp left, the refusal names both"
+
+# --- H2 (2026-11-11): a kept .unreadable copy, or a version in data-history, is «a copy beside it» too -------------------------------------
+# With the file and its .bak both gone the reader answered «missing, nothing beside it» and the seeds were written as a fresh state - while every taught offset sat in
+# data-history/nozzle-calibration.json/ (or in the .unreadable copy of an earlier broken file). Now both count, and the refusal says that History -> restore is the way back.
+$histDirCalib = Join-Path $histRoot "nozzle-calibration.json"
+function Get-HistNames { if (-not (Test-Path -LiteralPath $histDirCalib)) { return @() }; return @(Get-ChildItem -LiteralPath $histDirCalib -File -Force | ForEach-Object { $_.Name } | Sort-Object) }
+Reset-Files
+$null = Invoke-Handler $getBody                                  # the seeds: the first write, which has nothing to copy
+$cH = Read-Json $calibFile
+$cH.nozzles."4".offset_x_mm = 66.321; $cH.nozzles."4".calibrated = $true
+$rH = Invoke-Handler $saveBody @{} ($cH | ConvertTo-Json -Depth 8)  # the second write copies the seeds into data-history
+$histBefore = @(Get-HistNames)
+Check ($rH.success -and $histBefore.Count -eq 1) "(H2) fixture: after a second write the file's history holds one version"
+$taughtBytes = [System.IO.File]::ReadAllBytes($calibFile)
+Remove-Item -LiteralPath $calibFile -Force; Remove-Item -LiteralPath $bakFile -Force
+$wantHist = "Calibration file missing - not seeded; 1 earlier version is in data-history/nozzle-calibration.json - History -> restore is the way back"
+$r = Invoke-Handler $getBody
+Check ($r.error -ceq $wantHist -and -not (Test-Path -LiteralPath $calibFile)) "(H2) get with the file and its .bak gone but a version in data-history refuses, seeds nothing, and says History -> restore is the way back"
+# The CODE travels with the refusal on every route that reads the file and sends its problem on (the page then uses the code's Persian, calibration_missing_copy, not a text rule written for a .bak): a refusal that
+# carried the sentence only would be translated by the English text, which is a second place to keep right.
+Check ($r.code -ceq "calibration_missing_copy") "(H2) get answers the refusal WITH its code (calibration_missing_copy)"
+Check (((@(Get-HistNames) -join ",") -ceq ($histBefore -join ","))) "(H2) and the history is as it was"
+$r = Invoke-Handler $saveBody @{} '{"offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":0,"offset_y_mm":0}}}'
+Check ($r.error -like "Calibration not saved: Calibration file missing - not seeded; 1 earlier version*History -> restore is the way back" -and -not (Test-Path -LiteralPath $calibFile)) "(H2) save with only history beside it refuses and writes nothing"
+$r = Invoke-Handler $applyBody @{} '{"record_id":"nozzle_axes-1","offset_frame":"nozzle_1","nozzles":{"3":{"offset_x_mm":44.25,"offset_y_mm":0.19,"focus_z_steps":640}}}'
+Check ($r.error -like "Offsets not applied: Calibration file missing - not seeded*History -> restore is the way back" -and -not (Test-Path -LiteralPath $calibFile)) "(H2) apply-offsets with only history beside it refuses and writes nothing"
+Check ($r.code -ceq "calibration_missing_copy") "(H2) apply-offsets answers the refusal WITH its code"
+$machineState.datum_set = $true
+foreach ($h in @(@("seed-from-factory", $seedBody), @("set-cam-center", $camCenterBody), @("move-to-bottom-cam", $bottomCamBody))) {
+    $r = Invoke-Handler $h[1] @{ nozzle = "3" }
+    Check ($r.error -like "Calibration file missing - not seeded*History -> restore is the way back" -and -not (Test-Path -LiteralPath $calibFile)) ("(H2) " + $h[0] + " with only history beside it refuses")
+    Check ($r.code -ceq "calibration_missing_copy") ("(H2) " + $h[0] + " answers the refusal WITH its code")
+}
+
+# The restore is the way back, so it is the one write that may make the file again (Write-CalibFile's $restore exemption): it passes the same reader, and the file is made.
+$msgRestore = Write-CalibFile $null ([byte[]]$taughtBytes) $true "restore-test"
+Check ($msgRestore -eq "" -and (Test-Path -LiteralPath $calibFile) -and ((Get-FileHash64 $calibFile) -ceq [Convert]::ToBase64String($taughtBytes)) -and -not (Test-Path -LiteralPath ($calibFile + ".restore.tmp"))) "(H2) a restore may make the missing file again, byte for byte, with only history beside it"
+Remove-Item -LiteralPath $calibFile -Force; Remove-Item -LiteralPath $bakFile -Force -ErrorAction SilentlyContinue
+$msgNormal = Write-CalibFile ($cH) $null $false "not-a-restore"
+Check ($msgNormal -ceq $wantHist -and -not (Test-Path -LiteralPath $calibFile)) "(H2) the same write, not as a restore, is refused with the same sentence"
+# Two versions: the plural.
+Reset-Files
+$null = New-Item -ItemType Directory -Path $histDirCalib -Force
+foreach ($nm in @("20261101T100000000Z-save.json", "20261102T100000000Z-save.json")) { [System.IO.File]::WriteAllText((Join-Path $histDirCalib $nm), '{"nozzles":{}}', (New-Object System.Text.UTF8Encoding($false))) }
+$r = Invoke-Handler $getBody
+Check ($r.error -ceq "Calibration file missing - not seeded; 2 earlier versions are in data-history/nozzle-calibration.json - History -> restore is the way back") "(H2) two versions: the sentence counts them"
+# A folder with only foreign files is not a way back (the count is by the history's own naming rule).
+Reset-Files
+$null = New-Item -ItemType Directory -Path $histDirCalib -Force
+foreach ($nm in @("notes.txt", "20261301T100000000Z-save.json", "20261101T100000000Z-.json", "readme.json")) { [System.IO.File]::WriteAllText((Join-Path $histDirCalib $nm), 'x', (New-Object System.Text.UTF8Encoding($false))) }
+$r = Invoke-Handler $getBody
+Check (-not $r.error -and (Test-Path -LiteralPath $calibFile)) "(H2) a history folder with only foreign names (not <stamp>-<reason>.json, or not a real time) is not a copy: the seeds are written as before"
+# Another file's history does not count for this one.
+Reset-Files
+$otherHist = Join-Path $histRoot "feeders.json"
+$null = New-Item -ItemType Directory -Path $otherHist -Force
+[System.IO.File]::WriteAllText((Join-Path $otherHist "20261101T100000000Z-save.json"), '{}', (New-Object System.Text.UTF8Encoding($false)))
+$r = Invoke-Handler $getBody
+Check (-not $r.error -and (Test-Path -LiteralPath $calibFile)) "(H2) a version of ANOTHER file in data-history is not a copy of this one"
+# A kept .unreadable copy alone.
+Reset-Files
+[System.IO.File]::WriteAllText(($calibFile + ".unreadable"), 'garbage {', (New-Object System.Text.UTF8Encoding($false)))
+$r = Invoke-Handler $getBody
+Check ($r.error -ceq "Calibration file missing - not seeded; the bytes of an earlier file that could not be read are kept as nozzle-calibration.json.unreadable" -and -not (Test-Path -LiteralPath $calibFile) -and (Get-FileText ($calibFile + ".unreadable")) -eq 'garbage {') "(H2) get with the file gone but a kept .unreadable copy refuses and names it, seeding nothing"
+$r = Invoke-Handler $saveBody @{} '{"offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":0,"offset_y_mm":0}}}'
+Check ($r.error -like "Calibration not saved: Calibration file missing - not seeded; the bytes of an earlier file*" -and -not (Test-Path -LiteralPath $calibFile)) "(H2) save with only a kept .unreadable copy beside it refuses and writes nothing"
+# All three at once: the segments are joined, none is dropped.
+Reset-Files
+[System.IO.File]::WriteAllText($bakFile, '{"nozzles": {}}', (New-Object System.Text.UTF8Encoding($false)))
+[System.IO.File]::WriteAllText(($calibFile + ".unreadable"), 'garbage {', (New-Object System.Text.UTF8Encoding($false)))
+$null = New-Item -ItemType Directory -Path $histDirCalib -Force
+[System.IO.File]::WriteAllText((Join-Path $histDirCalib "20261101T100000000Z-save.json"), '{"nozzles":{}}', (New-Object System.Text.UTF8Encoding($false)))
+$r = Invoke-Handler $getBody
+Check ($r.error -ceq "Calibration file missing - not seeded; nozzle-calibration.json.bak is there - copy it back to nozzle-calibration.json; the bytes of an earlier file that could not be read are kept as nozzle-calibration.json.unreadable; 1 earlier version is in data-history/nozzle-calibration.json - History -> restore is the way back") "(H2) a .bak, a kept copy and a version together: one sentence naming all three"
+Reset-Files
+
+# A refusal that is NOT «missing with a copy beside it» carries no such code (an unreadable file is a different thing, with a different way back).
+Reset-Files
+[System.IO.File]::WriteAllText($calibFile, 'garbage {', (New-Object System.Text.UTF8Encoding($false)))
+$r = Invoke-Handler $getBody
+Check ($r.error -like "Calibration file unreadable*" -and [string]$r.code -ceq "") "(H2) an unreadable file is refused without the missing-copy code"
+Reset-Files
+
+# --- H2 (2026-11-11): the calibration write itself - WriteThrough, flushed to disk, the swap tried again on a held file ----------------------------
+# Before: [IO.File]::WriteAllBytes to the .tmp (no flush) and one swap attempt, which a program holding the file (journal_service.py reads it) failed. Now the temp file is a
+# FileStream opened WriteThrough and flushed to the disk (FileStream.Flush(bool), looked for at run time), and the SWAP is tried up to four times, 50 ms apart, on an
+# IOException only - the same shape as Write-JsonAtomic. The temp name, the .restore.tmp, the .bak and the .unreadable keep are unchanged, and the four writers
+# (Write-JsonAtomic, Write-CalibFile, Write-JobBytesAtomic, Write-HistoryBytes) are deliberately NOT merged into one.
+Reset-Files
+$null = Invoke-Handler $getBody
+$c0 = Read-Json $calibFile
+$c0.nozzles."4".offset_x_mm = 61.5; $c0.nozzles."4".calibrated = $true
+$beforeW = Get-FileHash64 $calibFile
+$script:calibTries = 0; $script:calibSeamTmp = $null
+$script:calibBeforeSwap = { param($t, $f) $script:calibTries++; $script:calibSeamTmp = $t; if ($script:calibTries -le 2) { throw (New-Object System.IO.IOException "simulated: nozzle-calibration.json is held by another program") } }
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+$msgW = Write-CalibFile $c0 $null $false "test-held"
+$sw.Stop()
+$script:calibBeforeSwap = $null
+Check ($msgW -eq "" -and $script:calibTries -eq 3) "(H2) a swap that meets a held file (an IOException) is tried again and lands on the third try"
+Check ($sw.ElapsedMilliseconds -ge 90) ("(H2) the two retries wait 50 ms each (took " + $sw.ElapsedMilliseconds + " ms)")
+$fW = Read-Json $calibFile
+Check ((Near $fW.nozzles."4".offset_x_mm 61.5) -and (Get-FileHash64 $bakFile) -eq $beforeW -and -not (Test-Path -LiteralPath $tmpFile)) "(H2) the new file is in place, .bak is the old file byte for byte, and no .tmp is left"
+Check ($script:calibSeamTmp -ceq $tmpFile) "(H2) the temp file is still the fixed name nozzle-calibration.json.tmp"
+
+# A file that stays held: four tries, then the failure reaches the caller as a message, and the old file, its .bak and the folder are as they were.
+$beforeW = Get-FileHash64 $calibFile; $bakW = Get-FileHash64 $bakFile
+$script:calibTries = 0
+$script:calibBeforeSwap = { param($t, $f) $script:calibTries++; throw (New-Object System.IO.IOException "simulated: the file stays held") }
+$c1 = Read-Json $calibFile; $c1.nozzles."4".offset_x_mm = 62.5
+$msgW = Write-CalibFile $c1 $null $false "test-held"
+$script:calibBeforeSwap = $null
+Check ($msgW -like "could not write nozzle-calibration.json:*stays held*" -and $script:calibTries -eq 4) "(H2) a file that stays held is tried four times, then the refusal carries the reason"
+Check ((Get-FileHash64 $calibFile) -eq $beforeW -and (Get-FileHash64 $bakFile) -eq $bakW -and -not (Test-Path -LiteralPath $tmpFile)) "(H2) and the old file and its .bak are kept byte for byte, with the temp file removed"
+# Only a file-held error is retried: an IOException or an UnauthorizedAccessException (.NET on Windows can report a target held for a moment either way; which one was not verified on the machine PC).
+$script:calibTries = 0
+$script:calibBeforeSwap = { param($t, $f) $script:calibTries++; throw (New-Object System.InvalidOperationException "simulated: not a file-held error") }
+$msgW = Write-CalibFile $c1 $null $false "test-other"
+$script:calibBeforeSwap = $null
+Check ($msgW -like "could not write nozzle-calibration.json:*" -and $script:calibTries -eq 1 -and (Get-FileHash64 $calibFile) -eq $beforeW -and -not (Test-Path -LiteralPath $tmpFile)) "(H2) an error that is neither an IOException nor an UnauthorizedAccessException is not retried"
+$script:calibTries = 0
+$script:calibBeforeSwap = { param($t, $f) $script:calibTries++; if ($script:calibTries -le 2) { throw (New-Object System.UnauthorizedAccessException "simulated: access to nozzle-calibration.json is denied for a moment") } }
+$c1u = Read-Json $calibFile; $c1u.nozzles."4".offset_x_mm = 63.5
+$msgW = Write-CalibFile $c1u $null $false "test-denied"
+$script:calibBeforeSwap = $null
+Check ($msgW -eq "" -and $script:calibTries -eq 3 -and (Near (Read-Json $calibFile).nozzles."4".offset_x_mm 63.5) -and (Get-FileHash64 $bakFile) -eq $beforeW -and -not (Test-Path -LiteralPath $tmpFile)) "(H2) a swap met with an UnauthorizedAccessException is tried again too, and lands on the third try (the .bak is the file it replaced)"
+$beforeW = Get-FileHash64 $calibFile; $bakW = Get-FileHash64 $bakFile
+$script:calibTries = 0
+$script:calibBeforeSwap = { param($t, $f) $script:calibTries++; throw (New-Object System.UnauthorizedAccessException "simulated: access is denied for good") }
+$msgW = Write-CalibFile $c1 $null $false "test-denied-for-good"
+$script:calibBeforeSwap = $null
+Check ($msgW -like "could not write nozzle-calibration.json:*denied for good*" -and $script:calibTries -eq 4 -and (Get-FileHash64 $calibFile) -eq $beforeW -and (Get-FileHash64 $bakFile) -eq $bakW -and -not (Test-Path -LiteralPath $tmpFile)) "(H2) a denial that never clears is tried four times, then refused with its reason; the old file and its .bak stand, no temp is left"
+
+# A flush that fails: nothing is swapped in, the old file stands, the temp file is removed.
+$script:flushSaw = $null; $script:calibTries = 0
+$script:calibBeforeFlush = { param($t, $f) $script:flushSaw = @{ tmp = $t; same = ((Get-FileHash64 $f) -eq $script:flushBefore) }; throw (New-Object System.IO.IOException "simulated: the disk would not flush") }
+$script:flushBefore = $beforeW
+$script:calibBeforeSwap = { param($t, $f) $script:calibTries++ }
+$msgW = Write-CalibFile $c1 $null $false "test-flush"
+$script:calibBeforeFlush = $null; $script:calibBeforeSwap = $null
+Check ($msgW -like "could not write nozzle-calibration.json:*would not flush*" -and $script:calibTries -eq 0) "(H2) a failed flush refuses the write before any swap is tried"
+Check ($null -ne $script:flushSaw -and $script:flushSaw.tmp -ceq $tmpFile -and $script:flushSaw.same -eq $true) "(H2) the flush runs on the fixed .tmp while the target still holds the old file"
+Check ((Get-FileHash64 $calibFile) -eq $beforeW -and (Get-FileHash64 $bakFile) -eq $bakW -and -not (Test-Path -LiteralPath $tmpFile)) "(H2) after a failed flush the file is byte for byte the old one, the .bak is untouched, and no temp is left"
+# A restore writes through its own temp name, and the same seams.
+$script:calibSeamTmp = $null
+$script:calibBeforeSwap = { param($t, $f) $script:calibSeamTmp = $t }
+$msgW = Write-CalibFile $null ([byte[]][System.IO.File]::ReadAllBytes($calibFile)) $true "restore-seam"
+$script:calibBeforeSwap = $null
+Check ($msgW -eq "" -and $script:calibSeamTmp -ceq ($calibFile + ".restore.tmp") -and -not (Test-Path -LiteralPath ($calibFile + ".restore.tmp"))) "(H2) a restore writes through nozzle-calibration.json.restore.tmp"
+# Which flush a write REACHED, seen through $script:calibLastFlush (a record the write keeps): on a runtime that has FileStream.Flush(bool) a normal write ends with the flush to the DISK, and on one that does not
+# it ends with the stream's own flush and still lands. A text pin alone cannot see an inverted guard (the string «$fs.Flush($true)» is still in the function), this can.
+$hasFlushBool = [bool]([System.IO.FileStream].GetMethod('Flush', [type[]]@([bool])))
+$script:fsFlushToDisk = $null; $script:calibLastFlush = "x"
+$c3 = Read-Json $calibFile; $c3.nozzles."4".offset_x_mm = 64.5
+$msgF = Write-CalibFile $c3 $null $false "test-flush-record"
+Check ($msgF -eq "" -and $script:fsFlushToDisk -eq $hasFlushBool -and $script:calibLastFlush -ceq $(if ($hasFlushBool) { "disk" } else { "stream" })) ("(H2) a normal write reaches the flush to disk where the runtime has the overload (" + $hasFlushBool + "), and the stream flush where it does not: it was found at the first write, not assumed")
+$script:fsFlushToDisk = $false; $script:calibLastFlush = "x"
+$c3 = Read-Json $calibFile; $c3.nozzles."4".offset_x_mm = 65.5
+$msgF = Write-CalibFile $c3 $null $false "test-flush-record-none"
+Check ($msgF -eq "" -and $script:calibLastFlush -ceq "stream" -and (Near (Read-Json $calibFile).nozzles."4".offset_x_mm 65.5)) "(H2) on a runtime that has no Flush(bool) (simulated) the write ends with the stream flush only, and still lands"
+if ($hasFlushBool) {
+    $script:fsFlushToDisk = $true; $script:calibLastFlush = "x"
+    $c3 = Read-Json $calibFile; $c3.nozzles."4".offset_x_mm = 66.5
+    $msgF = Write-CalibFile $c3 $null $false "test-flush-record-yes"
+    Check ($msgF -eq "" -and $script:calibLastFlush -ceq "disk") "(H2) and where the overload is known to exist the write ends with the flush to disk"
+}
+$script:fsFlushToDisk = $null
+$script:calibBeforeFlush = { param($t, $f) throw (New-Object System.IO.IOException "simulated: the disk would not flush") }
+$msgF = Write-CalibFile $c3 $null $false "test-flush-record-fail"
+$script:calibBeforeFlush = $null
+Check ($msgF -like "could not write*would not flush*" -and $script:calibLastFlush -ceq "") "(H2) a write whose flush failed has reached no flush: the record is empty"
+
+# The temporary is created with FileMode.Create: a leftover from a power cut is OVERWRITTEN. WriteAllBytes did that, and a CreateNew would refuse every later save until somebody deleted the file by hand,
+# which would block recording the nozzle offsets. Test both temporary names beside an EXISTING file (beside a missing one the leftover is a refusal on purpose: Read-CalibFile).
+Reset-Files
+$null = Invoke-Handler $getBody
+$cS = Read-Json $calibFile; $cS.nozzles."4".offset_x_mm = 70.5
+$rS = Invoke-Handler $saveBody @{} ($cS | ConvertTo-Json -Depth 8)
+$beforeS = Get-FileHash64 $calibFile
+[System.IO.File]::WriteAllText($tmpFile, 'a half-written newer calibration {"nozzles":', (New-Object System.Text.UTF8Encoding($false)))
+$cS.nozzles."4".offset_x_mm = 71.5
+$rS = Invoke-Handler $saveBody @{} ($cS | ConvertTo-Json -Depth 8)
+Check ($rS.success -and (Near (Read-Json $calibFile).nozzles."4".offset_x_mm 71.5) -and -not (Test-Path -LiteralPath $tmpFile) -and (Get-FileHash64 $bakFile) -eq $beforeS) "(H2) a save over an existing file with a stale .tmp beside it overwrites the leftover: it lands, the .tmp is gone, and the .bak is the file it replaced"
+$beforeS = Get-FileHash64 $calibFile
+[System.IO.File]::WriteAllText(($calibFile + ".restore.tmp"), 'a stale restore {', (New-Object System.Text.UTF8Encoding($false)))
+$newBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes(((Read-Json $calibFile) | ForEach-Object { $_.nozzles."4".offset_x_mm = 72.5; $_ } | ConvertTo-Json -Depth 8))
+$msgS = Write-CalibFile $null ([byte[]]$newBytes) $true "restore-over-stale-temp"
+Check ($msgS -eq "" -and (Get-FileHash64 $calibFile) -ceq [Convert]::ToBase64String($newBytes) -and -not (Test-Path -LiteralPath ($calibFile + ".restore.tmp")) -and (Get-FileHash64 $bakFile) -eq $beforeS) "(H2) a restore over an existing file with a stale .restore.tmp beside it overwrites the leftover too, byte for byte"
+# ... and a leftover .tmp of the OTHER name is not touched by a restore (a .tmp is a complete newer copy the operator was told to copy back by hand).
+[System.IO.File]::WriteAllText($tmpFile, 'the complete newer copy', (New-Object System.Text.UTF8Encoding($false)))
+$msgS = Write-CalibFile $null ([byte[]]$newBytes) $true "restore-keeps-tmp"
+Check ($msgS -eq "" -and (Get-FileText $tmpFile) -ceq 'the complete newer copy') "(H2) a restore leaves a .tmp beside it as it was"
+Reset-Files
+
+# The write's own form, pinned in the server's text.
+$wcText = [string](@($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Write-CalibFile' }) | Select-Object -First 1).Extent.Text
+Check ($wcText -match 'FileOptions\]::WriteThrough' -and $wcText -match "GetMethod\('Flush', \[type\[\]\]@\(\[bool\]\)\)" -and $wcText -match 'if \(\$script:fsFlushToDisk\) \{ \$fs\.Flush\(\$true\)' -and $wcText -notmatch '-not \$script:fsFlushToDisk') "(H2) the temp file is opened WriteThrough and flushed to disk (FileStream.Flush(bool), looked for rather than assumed), and the guard is the exact shape (the behaviour is checked above)"
+Check ($wcText -notmatch 'WriteAllBytes|WriteAllText') "(H2) Write-CalibFile no longer writes with WriteAllBytes (which flushes nothing)"
+Check ($wcText -match 'for \(\$attempt = 1; \$attempt -le 4; \$attempt\+\+\)' -and $wcText -match 'catch \[System\.IO\.IOException\], \[System\.UnauthorizedAccessException\]' -and $wcText -match 'Start-Sleep -Milliseconds 50' -and $wcText.IndexOf('calibBeforeSwap') -gt $wcText.IndexOf('for ($attempt')) "(H2) the swap is tried four times, 50 ms apart, on an IOException only, with the seam inside each attempt"
+Check ($wcText.IndexOf('$fs.Flush()') -gt 0 -and $wcText.IndexOf('$fs.Flush()') -lt $wcText.IndexOf('for ($attempt') -and $wcText.IndexOf('Add-HistoryCopy') -lt $wcText.IndexOf('FileStream]::new')) "(H2) the history copy comes first, then the write and the flush, and only then the swap"
+Check ($wcText -match '\$calibFile \+ "\.tmp"' -and $wcText -match '\$calibFile \+ "\.restore\.tmp"' -and $wcText -match '\$calibFile \+ "\.bak"' -and $wcText -match '\$calibFile \+ "\.unreadable"') "(H2) the fixed .tmp, the .restore.tmp, the .bak and the .unreadable keep are all still there (the writers were not merged)"
+Reset-Files
 
 # --- get on an old top-camera-frame file: migrated once -----------------------------------
 Reset-Files

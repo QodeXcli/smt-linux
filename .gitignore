@@ -4,3 +4,53 @@ target/
 /venv/
 /logs/
 __pycache__/
+
+# Placement image archive written by camera_service.py on the machine PC.
+# Content-addressed images and the daily record files: machine data, not source.
+/evidence/
+
+# AOI pictures and results written by camera_service.py (docs/AOI.md): the lossless reference and
+# post-placement crops of each job and its results.jsonl / board.json - machine data, not source.
+/aoi/
+
+# Calibration records written by camera_service.py on the machine PC (vision_session.Store):
+# immutable records, their samples and active.json - machine data, not source.
+/vision-cal/
+
+# The journal's data root (docs/JOURNAL.md): spool files, smt.db and its backups. Machine data,
+# not source. SMT_DATA_ROOT can move it out of the code folder.
+/data/
+
+# Production-cycle data (plan step 15, docs/CYCLE-DATA.md): the feeders, the cycle settings and the run files, with their
+# .bak copies and the dotted temporary files Write-JsonAtomic writes beside them. Machine data, not source.
+/feeders.json
+/cycle.json
+/run-plan.json
+/run-state.json
+/feeders.json.bak
+/cycle.json.bak
+/run-plan.json.bak
+/run-state.json.bak
+/.feeders.json.*.tmp
+/.cycle.json.*.tmp
+/.run-plan.json.*.tmp
+/.run-state.json.*.tmp
+# P1 (2026-11-11): the reference-check series (POST /api/frame/check): measurements of the homing repeatability, machine data.
+/frame-checks.json
+/frame-checks.json.bak
+/.frame-checks.json.*.tmp
+# P2 (2026-11-11): the placement job (docs/CYCLE-DATA.md, «The placement job»): the working copy job.json with its .bak and the dotted temporary
+# copies, and the named jobs, their .bak copies, what a delete or an open kept (jobs/.kept) and the last-opened pointer. The component list and the
+# taught board origin: machine data, not source.
+/job.json
+/job.json.bak
+/.job.json.*.tmp
+/job.json.unreadable-*
+/jobs/
+# P3 (2026-11-11): the history of the saved position files (docs/CYCLE-DATA.md, «The history of the saved files»): a copy of each of feeders.json, cycle.json,
+# nozzle-calibration.json, job.json and the named jobs, made before it is replaced (data-history/<file>/<UTC stamp>-<reason>.json). Machine data, not source.
+/data-history/
+# H2 (2026-11-11): the bytes of a machine-state.json (and of the .bak beside it) that the server could not read, kept before the first write over them
+# (Invoke-MachineStateKeep): evidence of a damaged file, machine data, not source. machine-state.json itself is tracked; these copies are not.
+/machine-state.json.unreadable-*
+/machine-state.json.bak.unreadable-*

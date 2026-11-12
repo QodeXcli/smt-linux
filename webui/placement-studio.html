@@ -35,6 +35,12 @@
 }
 *{box-sizing:border-box}
 html,body{height:100%}
+/* H3 (2026-11-11): this page is a DEMONSTRATION. It is not connected to the machine, sends nothing to it, and every number on it is invented. The banner says so, at the top of the
+   window where it cannot be scrolled away: it sits in ONE sticky wrapper together with the page's own header, so the banner takes the height its text needs (the sentence wraps to
+   as many lines as a narrow window requires, none of it is cut) and the header follows it with no height written down anywhere. The page the operator works in is index.html. */
+.top-wrap{position:sticky;top:0;z-index:1000;flex:none}
+.demo-banner{box-sizing:border-box;display:block;padding:8px 14px;background:#B23A48;color:#fff;font:600 13px/1.7 system-ui,"Segoe UI",Tahoma,sans-serif;text-align:center;direction:rtl;
+  overflow-wrap:anywhere;border-bottom:2px solid #7d1f2b}
 body{background:var(--ground);color:var(--ink);font-family:var(--sans);font-size:13.5px;line-height:1.5;margin:0;
   -webkit-font-smoothing:antialiased;display:flex;flex-direction:column;min-height:100vh}
 h1,h2,h3{font-family:var(--disp);margin:0;letter-spacing:-.01em}
@@ -52,7 +58,7 @@ input[type=range]{padding:0}
 
 /* header */
 header.top{background:color-mix(in srgb,var(--ground) 90%,transparent);backdrop-filter:blur(10px);
-  border-bottom:1px solid var(--border);position:sticky;top:0;z-index:30}
+  border-bottom:1px solid var(--border);position:relative;z-index:30}
 .top-in{display:flex;align-items:center;gap:18px;padding:10px 18px;flex-wrap:wrap}
 .brand{display:flex;flex-direction:column;gap:0;margin-right:auto}
 .brand .t{font-family:var(--disp);font-weight:800;font-size:16px;letter-spacing:-.02em}
@@ -188,6 +194,9 @@ tbody tr.tested td:first-child{box-shadow:inset 3px 0 0 var(--pend)}
 .drop.on{display:grid}
 </style>
 
+<div class="top-wrap">
+<div id="demoBanner" class="demo-banner" role="note" lang="fa" dir="rtl">⚠ این صفحه فقط نمایشی است: هیچ اتصالی به دستگاه ندارد، هیچ فرمانی به آن نمی‌فرستد و همهٔ عددهایش ساختگی‌اند (نه اندازه‌گیری‌شده‌اند و نه ذخیره‌شده). برای کار با دستگاه از صفحهٔ اصلی (index.html) استفاده کنید.</div>
+
 <header class="top">
   <div class="top-in">
     <div class="brand"><div class="t">Placement Studio</div><div class="s" id="jobname">pick-and-place.csv · double-sided</div></div>
@@ -202,6 +211,7 @@ tbody tr.tested td:first-child{box-shadow:inset 3px 0 0 var(--pend)}
     <button class="theme-btn" id="theme" aria-label="Theme">◐</button>
   </div>
 </header>
+</div>
 
 <div class="passbar" id="passbar"></div>
 

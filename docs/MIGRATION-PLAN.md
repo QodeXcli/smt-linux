@@ -144,8 +144,8 @@ The blocking gaps, in the order worth attacking them:
 |---|---|---|
 | `pbsj.txt:grid.z_values` | 100 Z values absent; board height correction impossible | Read the file; confirm row/column order against a known-tilted board |
 | `fdsj.txt:slot[8..=12]` | Slots given as a range, not listed | Read the individual rows |
-| `fdsj.txt:slot.pick_angle` | R described as 0–360° but every angle is negative | Command a known angle and log the frame |
-| `fdsj.txt:slot.z` | Slot Z is 0.00 while nozzle baselines are ≈ −24 mm, so it is probably an offset | Confirm from the legacy pick sequence |
+| `fdsj.txt:slot.angle_comp` | Column 6 is 角度补偿, a signed angle compensation (zero in the real export); the report's "negative angles" were the pick-height column. Open: which way a positive value turns the nozzle | Command a known angle and log the frame |
+| `fdsj.txt:slot.pick_height` | Column 7 is 取料高度, the pick height in the vendor's own Z frame (`-15`, `-27`); the report's "Z 0.00" was the angle compensation. No conversion to this host's Z is measured | Never used as a live depth until measured |
 | `xzsj.txt:nozzle.identity` | Nothing says how the machine knows which nozzle is fitted | Determine whether it is a sensor, the program, or operator trust |
 | `xzsj.txt:nozzle.offset_reference` | Offsets given without saying what from | Place with each nozzle at one coordinate and measure |
 | `xjsj.txt:pixel_scale` | Three scales, two cameras, no mapping | Image a target of known size on each camera |

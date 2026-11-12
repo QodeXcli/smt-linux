@@ -1,0 +1,12 @@
+### Module positions - created on Wed Nov 11 09:10:11 2026 ###
+### Printed by Pcbnew version kicad 7.0.2
+## Unit = mm, Angle = deg.
+## Side : All
+# Ref     Val                    Package                PosX       PosY       Rot  Side
+C1        100n                   C_0603_1608Metric      45.2000    -31.7500   90.0000  top
+C2        "4.7 uF"               C_0805_2012Metric      52.1000    -31.7500   0.0000   top
+FID1      Fiducial               Fiducial_1mm_Mask2mm   5.0000     -5.0000    0.0000   top
+FID2      Fiducial               Fiducial_1mm_Mask2mm   95.0000    -75.0000   0.0000   top
+R1        10k                    R_0603_1608Metric      60.3000    -40.0000   180.0000 top
+U1        STM32F103              LQFP-48_7x7mm_P0.5mm   70.0000    -50.0000   270.0000 bottom
+## End

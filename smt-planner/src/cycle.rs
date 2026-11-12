@@ -108,6 +108,15 @@ pub struct Cycle {
     pub ops: Vec<PlannedOp>,
     /// The pose at the end (over the board, at safe height, at the placement angle).
     pub end_pose: Pose,
+    /// Index into [`Cycle::ops`] of the descend-into-the-feeder move.
+    ///
+    /// Carried rather than re-derived because [`crate::overlap`] has to know the instant
+    /// the nozzle enters the feeder, and matching on a note string would silently break
+    /// the moment the choreography is edited.
+    pub descend_to_pick: usize,
+    /// Index into [`Cycle::ops`] of the move that lifts the part clear of the feeder —
+    /// the instant the feeder is free to be stroked again.
+    pub lift_with_part: usize,
 }
 
 fn seconds(d: DurationNs) -> f64 {
@@ -166,6 +175,8 @@ pub fn build_cycle(
         &mut cursor,
     );
     // 2. Descend to the pick depth. ⚠ into the feeder.
+    // Bound where the op is pushed, so it cannot drift out of step with the choreography.
+    let descend_to_pick = ops.len();
     travel(
         Pose::new(pick_x, pick_y, params.pick_z_mm, pick_r),
         CyclePhase::Idle,
@@ -189,6 +200,7 @@ pub fn build_cycle(
         note: "vacuum settle",
     });
     // 5. Lift the part clear. Phase Carrying.
+    let lift_with_part = ops.len();
     travel(
         Pose::new(pick_x, pick_y, params.safe_z_mm, pick_r),
         CyclePhase::Carrying,
@@ -253,7 +265,7 @@ pub fn build_cycle(
         &mut cursor,
     );
 
-    Ok(Cycle { ops, end_pose: cursor })
+    Ok(Cycle { ops, end_pose: cursor, descend_to_pick, lift_with_part })
 }
 
 #[cfg(test)]

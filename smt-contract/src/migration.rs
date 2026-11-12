@@ -145,11 +145,14 @@ pub struct FeederSlotCalibration {
     pub x: PhysicalParameter<f64>,
     /// Pick Y.
     pub y: PhysicalParameter<f64>,
-    /// Pick Z. Zero in every documented slot, which is itself suspicious — see the
-    /// corresponding [`MigrationGap`].
-    pub z: PhysicalParameter<f64>,
-    /// Nozzle rotation applied at pick.
-    pub pick_angle: PhysicalParameter<f64>,
+    /// Column 5, `角度补偿`: the lane's angle compensation, degrees, signed. Zero on every
+    /// lane of the real export. Which way a positive value turns the nozzle on this
+    /// machine is unmeasured — see the `fdsj.txt:slot.angle_comp` [`MigrationGap`].
+    pub angle_comp: PhysicalParameter<f64>,
+    /// Column 6, `取料高度`: the height the vendor software picked at, millimetres in its
+    /// own Z frame (`-15` on slots 1-6, `-27` on slot 7). ⚠ Never a live depth: no
+    /// conversion from the old Z frame to this host's has been measured.
+    pub pick_height_legacy: PhysicalParameter<f64>,
 }
 
 /// One nozzle's tuned baseline and offset.
@@ -440,6 +443,11 @@ pub fn legacy_snapshot() -> Result<LegacyCalibrationSnapshot, ParameterError> {
     // Feeder slots 1..=7 are the only ones given individually. Slots 8..=12 are
     // summarised as a range in the report and are therefore absent here, not
     // interpolated — see the gap list.
+    // (slot, x, y, angle compensation, pick height). Column 5 of the real export is the
+    // angle compensation (all zero) and column 6 the pick height (-15 / -27 mm). An
+    // earlier version of this table read them the other way round — the pick height as a
+    // pick angle in degrees — and `smt-migration/tests/real_files.rs` now pins the table
+    // to the real export so the swap cannot come back.
     let feeder_rows: [(i64, f64, f64, f64, f64); 7] = [
         (1, -534.04, -405.19, 0.00, -15.0),
         (2, -517.03, -405.16, 0.00, -15.0),
@@ -450,13 +458,13 @@ pub fn legacy_snapshot() -> Result<LegacyCalibrationSnapshot, ParameterError> {
         (7, -432.18, -405.89, 0.00, -27.0),
     ];
     let mut feeders = Vec::with_capacity(feeder_rows.len());
-    for (slot, x, y, z, angle) in feeder_rows {
+    for (slot, x, y, angle_comp, pick_height) in feeder_rows {
         feeders.push(FeederSlotCalibration {
             slot: StructuralParameter::new("feeder.slot", slot, 1, 12)?,
             x: mm(x, "fdsj.txt:slot.x")?,
             y: mm(y, "fdsj.txt:slot.y")?,
-            z: mm(z, "fdsj.txt:slot.z")?,
-            pick_angle: degrees(angle, "fdsj.txt:slot.pick_angle")?,
+            angle_comp: degrees(angle_comp, "fdsj.txt:slot.angle_comp")?,
+            pick_height_legacy: small_mm(pick_height, "fdsj.txt:slot.pick_height")?,
         });
     }
 
@@ -581,7 +589,7 @@ impl LegacyCalibrationSnapshot {
             },
             MigrationGap {
                 file: LegacyFile::Feeder,
-                field: "fdsj.txt:slot.pick_angle",
+                field: "fdsj.txt:slot.angle_comp",
                 kind: GapKind::AmbiguousSemantics,
                 detail: "The contradiction this gap recorded - R spans 0..360 yet every \
                          'pick angle' is negative - was a misreading, and the vendor UI \
@@ -599,12 +607,15 @@ impl LegacyCalibrationSnapshot {
                 file: LegacyFile::Feeder,
                 field: "fdsj.txt:slot.pitch",
                 kind: GapKind::AmbiguousUnits,
-                detail: "Pitch is given as 50 with the column headed 'Pitch (mm)'. Slot \
-                         centres are ~17 mm apart and standard tape pitches are 2/4/8 mm, \
-                         so 50 mm is not a tape pitch. The value is likely in 0.1 mm units \
-                         or is a feed step count.",
-                resolution: "Compare against the CMD_FEEDER_TRIGGER payload the legacy \
-                             software sends for a known tape.",
+                detail: "The report read the 50 in the feeder rows as the pitch. It is not: \
+                         that column is 间隔时间, the milliseconds the vendor sleeps between \
+                         the frames of a feeder advance (docs/udp-protocol.md section \
+                         10.21). The pitch is column 14, 飞达规格, and the real export fills \
+                         it on only six lanes (4 on two, 12 on three, 16 on one). Whether \
+                         12 and 16 are millimetres of tape pitch or a feeder-spec code is \
+                         unconfirmed, and no plan uses the value.",
+                resolution: "Read the 飞达规格 box of a lane that shows 12 or 16 in the \
+                             vendor software and see what the box offers for that tape.",
                 blocks_production: false,
             },
             MigrationGap {
@@ -949,13 +960,51 @@ mod tests {
     }
 
     #[test]
-    fn the_seventh_feeder_slots_odd_pick_angle_survives_migration() {
-        // Slot 7 is -27 degrees where every other slot is -15. That is either a real
-        // mechanical difference or a typo in the legacy file, and either way the
+    fn the_seventh_feeder_slots_odd_pick_height_survives_migration() {
+        // Slot 7 picks at -27 mm where every other slot picks at -15. That is either a
+        // real mechanical difference or a typo in the legacy file, and either way the
         // migration must carry it verbatim rather than "correcting" it.
         let s = legacy_snapshot().expect("valid");
         let slot7 = s.feeders.iter().find(|f| f.slot.value == 7).expect("slot 7");
-        assert_eq!(slot7.pick_angle.value(), -27.0);
+        assert_eq!(slot7.pick_height_legacy.value(), -27.0);
+    }
+
+    #[test]
+    fn column_five_is_an_angle_compensation_and_column_six_a_pick_height() {
+        // The snapshot once carried the pick height in a `pick_angle` field, in degrees,
+        // and the angle compensation in a `z` field. Column 5 (角度补偿) is the angle and
+        // column 6 (取料高度) the height; a unit or a tag swapped back fails here.
+        let s = legacy_snapshot().expect("valid");
+        for f in &s.feeders {
+            assert_eq!(f.angle_comp.value(), 0.0, "slot {}: compensation is zero", f.slot.value);
+            assert_eq!(f.angle_comp.unit(), Unit::Degree);
+            assert!(f.pick_height_legacy.value() < 0.0, "a pick height is below the datum");
+            assert_eq!(f.pick_height_legacy.unit(), Unit::Millimeter);
+            for (p, field) in [
+                (&f.angle_comp, "fdsj.txt:slot.angle_comp"),
+                (&f.pick_height_legacy, "fdsj.txt:slot.pick_height"),
+            ] {
+                match p.source() {
+                    ParameterSource::MigratedLegacyCalibration { legacy_field } => {
+                        assert_eq!(legacy_field, field);
+                    }
+                    other => panic!("expected a migrated source, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_feeder_pitch_gap_does_not_mistake_the_interval_for_a_pitch() {
+        let s = legacy_snapshot().expect("valid");
+        let gap = s
+            .gaps()
+            .into_iter()
+            .find(|g| g.field == "fdsj.txt:slot.pitch")
+            .expect("the pitch gap is still listed");
+        assert!(gap.detail.contains("间隔时间"), "the 50 is the interval column");
+        assert!(gap.detail.contains("飞达规格"), "the pitch is the 飞达规格 column");
+        assert!(!gap.blocks_production, "no plan uses the pitch");
     }
 
     #[test]

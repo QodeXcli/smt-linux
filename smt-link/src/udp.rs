@@ -1524,12 +1524,13 @@ pub fn encode_rail_width_delta_mm(delta_mm: f64) -> Option<Vec<u8>> {
     Some(format!("10{pulses}B").into_bytes())
 }
 
-/// How many feeder slots `fdsj.txt` holds on this machine./// How many feeder slots `fdsj.txt` holds on this machine./// How many feeder slots `fdsj.txt` holds on this machine.
+/// How many feeders this machine has: eighty, as the owner has confirmed repeatedly.
 ///
-/// ⚠ A count from the machine's own feeder file, **not** a range the board was observed to
-/// accept. [`FeederIndex`] uses it as the bound because sending a feeder number the table
-/// does not have is a command about a feeder nobody has taught.
-pub const FEEDER_COUNT: u8 = 66;
+/// ⚠ The owner's count, **not** the number of rows in the vendor's exported `fdsj.txt` (the
+/// export holds fewer, and the vendor file is known to be faulty) and not a range the board
+/// was observed to accept. [`FeederIndex`] uses it as the bound because a feeder number
+/// beyond the machine is a command about a feeder that does not exist.
+pub const FEEDER_COUNT: u8 = 80;
 
 /// One feeder slot, 1-based as `fdsj.txt` and the vendor's grid number them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -2725,10 +2726,12 @@ mod tests {
     }
 
     #[test]
-    fn the_feeder_range_is_the_machines_own_table() {
+    fn the_feeder_range_is_the_machines_eighty_feeders() {
         assert!(FeederIndex::new(0).is_none());
+        assert!(FeederIndex::new(1).is_some());
         assert!(FeederIndex::new(66).is_some());
-        assert!(FeederIndex::new(67).is_none());
+        assert!(FeederIndex::new(80).is_some());
+        assert!(FeederIndex::new(81).is_none());
     }
 
     #[test]

@@ -1,0 +1,6 @@
+Ref,Val,Package,PosX,PosY,Rot,Side
+R1,"10k, 1%",R_0603,10,20,0,top
+R2,"say ""hi""",R_0603,11,21,0,top
+R3,"multi
+line",R_0603,12,22,0,top
+R4,plain,"R_0603, hand",13,23,0,top

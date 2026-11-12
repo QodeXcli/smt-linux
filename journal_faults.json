@@ -1,0 +1,251 @@
+{
+  "note": [
+    "WARNING: the journal is a RECORD, not a safety function. It stops nothing, prevents",
+    "nothing and detects nothing in time. The machine's protection is unchanged: a",
+    "single-channel E-stop that needs a person; no external device monitoring (EDM); no",
+    "guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2)",
+    "undetected; no software stop reaches the head board's Z lifts or rotations.",
+    "",
+    "Fault codes for the SMT journal: its store seeds the fault_code table from this file.",
+    "Generated from smt-contract (FaultCode::ALL and default_policy_table()). Do not edit by",
+    "hand. To regenerate, run cargo test -p smt-contract --test journal_fault_catalogue and",
+    "paste the text it prints over this file. A changed fingerprint means a policy row changed.",
+    "",
+    "severity, response, latch, isolation and reset are the contract's policy for each code.",
+    "They are not a record of what webui-server.ps1 did, and the journal never shows them as",
+    "one. The journal attaches a code to an event only where the code means that event",
+    "exactly: 902 OperatorStopRequest for stop.software with data.via api/stop or",
+    "homing_watch_stop, and 203 AxisFollowingError for the following_error safe state. It",
+    "never attaches 102 LinkTimeout to a ZMC link loss, and never 901 HardwareEstop: the",
+    "E-stop input is mapped to no controller, so a press cannot be recorded, and the journal",
+    "has no E-stop event kind."
+  ],
+  "fingerprint": "e5adaf313d40ae11",
+  "codes": [
+    {
+      "number": 101,
+      "name": "FrameCorrupt",
+      "severity": "Warning",
+      "response": "LogOnly",
+      "latch": "Transient",
+      "isolation": "None",
+      "reset": "Operator"
+    },
+    {
+      "number": 102,
+      "name": "LinkTimeout",
+      "severity": "EmergencyStop",
+      "response": "ImmediateStop",
+      "latch": "ManualReset",
+      "isolation": "WholeMachine",
+      "reset": "Operator"
+    },
+    {
+      "number": 103,
+      "name": "FrameSequenceFault",
+      "severity": "Degraded",
+      "response": "RestrictToDegradedMode",
+      "latch": "CycleLatched",
+      "isolation": "None",
+      "reset": "Operator"
+    },
+    {
+      "number": 104,
+      "name": "FirmwareProtocolMismatch",
+      "severity": "EmergencyStop",
+      "response": "ImmediateStop",
+      "latch": "PowerCycle",
+      "isolation": "WholeMachine",
+      "reset": "PowerCycleOnly"
+    },
+    {
+      "number": 105,
+      "name": "HostCycleOverrun",
+      "severity": "Degraded",
+      "response": "RestrictToDegradedMode",
+      "latch": "CycleLatched",
+      "isolation": "None",
+      "reset": "Operator"
+    },
+    {
+      "number": 201,
+      "name": "UnexpectedLimitSwitch",
+      "severity": "EmergencyStop",
+      "response": "ImmediateStop",
+      "latch": "ManualReset",
+      "isolation": "WholeMachine",
+      "reset": "Maintenance"
+    },
+    {
+      "number": 202,
+      "name": "AxisSoftLimitViolation",
+      "severity": "Stop",
+      "response": "ControlledStop",
+      "latch": "ManualReset",
+      "isolation": "WholeMachine",
+      "reset": "Operator"
+    },
+    {
+      "number": 203,
+      "name": "AxisFollowingError",
+      "severity": "Stop",
+      "response": "ControlledStop",
+      "latch": "ManualReset",
+      "isolation": "SubjectAxis",
+      "reset": "Maintenance"
+    },
+    {
+      "number": 204,
+      "name": "AxisCommandRejected",
+      "severity": "Stop",
+      "response": "ControlledStop",
+      "latch": "ManualReset",
+      "isolation": "WholeMachine",
+      "reset": "Operator"
+    },
+    {
+      "number": 301,
+      "name": "VacuumDrop",
+      "severity": "Stop",
+      "response": "ControlledStop",
+      "latch": "ManualReset",
+      "isolation": "PickPath",
+      "reset": "Operator"
+    },
+    {
+      "number": 302,
+      "name": "VacuumNeverAchieved",
+      "severity": "Stop",
+      "response": "ControlledStop",
+      "latch": "ManualReset",
+      "isolation": "PickPath",
+      "reset": "Operator"
+    },
+    {
+      "number": 303,
+      "name": "VacuumSensorImplausible",
+      "severity": "EmergencyStop",
+      "response": "ImmediateStop",
+      "latch": "ManualReset",
+      "isolation": "PickPath",
+      "reset": "Maintenance"
+    },
+    {
+      "number": 304,
+      "name": "ComponentNotReleased",
+      "severity": "Stop",
+      "response": "ControlledStop",
+      "latch": "ManualReset",
+      "isolation": "PickPath",
+      "reset": "Operator"
+    },
+    {
+      "number": 305,
+      "name": "ValveInterlockViolation",
+      "severity": "EmergencyStop",
+      "response": "ImmediateStop",
+      "latch": "ManualReset",
+      "isolation": "PickPath",
+      "reset": "Maintenance"
+    },
+    {
+      "number": 306,
+      "name": "FeederJam",
+      "severity": "Stop",
+      "response": "ControlledStop",
+      "latch": "ManualReset",
+      "isolation": "PickPath",
+      "reset": "Operator"
+    },
+    {
+      "number": 401,
+      "name": "VisionAlignmentLowConfidence",
+      "severity": "Degraded",
+      "response": "RestrictToDegradedMode",
+      "latch": "CycleLatched",
+      "isolation": "VisionCorrection",
+      "reset": "Operator"
+    },
+    {
+      "number": 402,
+      "name": "VisionFrameTimeout",
+      "severity": "Degraded",
+      "response": "RestrictToDegradedMode",
+      "latch": "CycleLatched",
+      "isolation": "VisionCorrection",
+      "reset": "Operator"
+    },
+    {
+      "number": 403,
+      "name": "VisionCorrectionOutOfBounds",
+      "severity": "Stop",
+      "response": "ControlledStop",
+      "latch": "ManualReset",
+      "isolation": "VisionCorrection",
+      "reset": "Maintenance"
+    },
+    {
+      "number": 501,
+      "name": "ProfileHashMismatch",
+      "severity": "EmergencyStop",
+      "response": "ImmediateStop",
+      "latch": "ManualReset",
+      "isolation": "WholeMachine",
+      "reset": "Maintenance"
+    },
+    {
+      "number": 502,
+      "name": "CalibrationExpired",
+      "severity": "Stop",
+      "response": "ControlledStop",
+      "latch": "ManualReset",
+      "isolation": "WholeMachine",
+      "reset": "Maintenance"
+    },
+    {
+      "number": 503,
+      "name": "EvidenceWriteFailure",
+      "severity": "Stop",
+      "response": "ControlledStop",
+      "latch": "ManualReset",
+      "isolation": "WholeMachine",
+      "reset": "Operator"
+    },
+    {
+      "number": 601,
+      "name": "BoardTransportRefused",
+      "severity": "Stop",
+      "response": "ControlledStop",
+      "latch": "CycleLatched",
+      "isolation": "WholeMachine",
+      "reset": "Operator"
+    },
+    {
+      "number": 602,
+      "name": "BoardNotInPlace",
+      "severity": "Stop",
+      "response": "ControlledStop",
+      "latch": "ManualReset",
+      "isolation": "WholeMachine",
+      "reset": "Operator"
+    },
+    {
+      "number": 901,
+      "name": "HardwareEstop",
+      "severity": "EmergencyStop",
+      "response": "ImmediateStop",
+      "latch": "PowerCycle",
+      "isolation": "WholeMachine",
+      "reset": "PowerCycleOnly"
+    },
+    {
+      "number": 902,
+      "name": "OperatorStopRequest",
+      "severity": "Stop",
+      "response": "ControlledStop",
+      "latch": "ManualReset",
+      "isolation": "WholeMachine",
+      "reset": "Operator"
+    }
+  ]
+}

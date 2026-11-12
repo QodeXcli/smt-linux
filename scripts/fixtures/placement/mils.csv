@@ -1,0 +1,3 @@
+Ref,Val,Package,X (mil),Y (mil),Rot,Side
+R1,10k,0603,1000,2000,0,top
+R2,10k,0603,1500,2500.5,90,bottom

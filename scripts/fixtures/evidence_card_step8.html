@@ -1,0 +1,48 @@
+    <div class="card">
+      <div class="card-hd">
+        <h2>سوابق و تصویر هر قطعه</h2>
+        <div class="toolbar">
+          <button class="btn" onclick="evidenceCapture('bottom')">📸 عکس از دوربین پایین</button>
+          <button class="btn" onclick="evidenceCapture('top')">📸 عکس از دوربین بالا</button>
+          <button class="btn" onclick="loadEvidence()">↻ بازخوانی</button>
+        </div>
+      </div>
+      <div class="note">دستگاه‌های رده‌بالا (Juki، ASM) از هر قطعه‌ای که برداشته می‌شود یک عکس با دوربین پایین نگه می‌دارند
+        تا یک شیفت بعد بشود پرسید «چرا R47 رد شد؟» و جواب را دید، نه حدس زد. این بخش همان است.</div>
+      <div class="note">هر عکس با <b>اثر انگشت محتوای خودش (SHA-256)</b> ذخیره می‌شود و رکورد قطعه با همان اثر انگشت
+        به عکس اشاره می‌کند. یعنی عکس را نمی‌شود بی‌سروصدا با عکس دیگری عوض کرد — همین چیزی است که این را از یک
+        یادداشت ساده به «سند» تبدیل می‌کند. دو فریم یکسان هم یک فایل می‌گیرند.</div>
+      <div class="note">⚠ مقیاس میکرون‌بر‌پیکسل دوربین پایین روی این دستگاه <b>اندازه‌گیری نشده</b> است، پس عددهای میکرونی
+        زیر عکس‌ها در واحدی هستند که هنوز تأیید نشده. مقیاسی که با آن حساب شده‌اند داخل خود رکورد ذخیره می‌شود تا یک
+        اجرای اندازه‌گیری‌شدهٔ بعدی با این قاطی نشود.</div>
+      <div class="note">⚠ این آرشیو نشان می‌دهد دوربین <b>چه دید</b>. دربارهٔ اینکه قطعه آخرش کجا نشست چیزی نمی‌گوید:
+        این دستگاه بازرسی بعد از نصب ندارد.</div>
+
+      <div class="toolbar" style="align-items:end;margin:10px 0">
+        <div class="field"><label class="fl">نوع</label>
+          <select id="evKind" class="fi" onchange="loadEvidence()">
+            <option value="">همه</option>
+            <option value="pick_verify">تأیید برداشت (قطعه روی نازل)</option>
+            <option value="pick_reject">قطعهٔ ردشده</option>
+            <option value="board_fiducial">مارک برد</option>
+            <option value="pre_place">قبل از نصب</option>
+            <option value="post_place">بعد از نصب</option>
+            <option value="nozzle_check">بازبینی نازل</option>
+            <option value="manual">دستی</option>
+          </select></div>
+        <div class="field"><label class="fl">نتیجه</label>
+          <select id="evOutcome" class="fi" onchange="loadEvidence()">
+            <option value="">همه</option><option value="ok">موفق</option>
+            <option value="reject">ردشده</option><option value="abort">متوقف‌شده</option>
+          </select></div>
+        <div class="field"><label class="fl">رفرنس قطعه</label><input id="evRefdes" class="fi" style="width:110px" placeholder="R47" onchange="loadEvidence()"></div>
+        <div class="field"><label class="fl">نازل</label><input id="evNozzle" class="fi" style="width:70px" placeholder="3" onchange="loadEvidence()"></div>
+        <div class="field"><label class="fl">تعداد</label><input id="evLimit" class="fi" type="number" value="60" style="width:80px" onchange="loadEvidence()"></div>
+        <div class="toolbar-end"><span class="note" id="evStats">—</span></div>
+        <button class="btn" onclick="evidencePrune()" title="عکس‌های قدیمیِ قطعاتِ موفق را تا رسیدن به سقف فضا پاک می‌کند. عکس هیچ قطعهٔ ردشده‌ای پاک نمی‌شود و هیچ رکوردی حذف نمی‌شود.">🧹 آزادسازی فضا</button>
+      </div>
+
+      <div id="evGrid" class="thumb-grid"></div>
+      <div class="note" id="evEmpty" style="display:none">هنوز عکسی ثبت نشده. دکمه‌های بالا یک عکس دستی ثبت می‌کنند؛
+        وقتی چرخهٔ خودکار برداشت‌ونصب راه بیفتد، هر برداشت خودش یک رکورد می‌سازد.</div>
+    </div>

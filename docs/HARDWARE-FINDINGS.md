@@ -3012,3 +3012,1126 @@ implies 20 mm of travel per motor revolution — still unmeasured; a ruler settl
 `webui-server.ps1` carries the encoder checks behind `gantry.y_encoders_wired` /
 `gantry.x_encoder_wired` (default off): `ATYPE 4`, a per-axis following-error limit (3 mm) and a
 Y1/Y2 racking limit (0.5 mm), each of which stops the ZMC axes and removes drive enable.
+
+---
+
+## ⚠⚠ 17. Why the controller does not know where the gantry is at power-on — 2026-10-17
+
+Owner's report, in one line: *"when the machine is turned on, the controller cannot find the
+gantry position."* The answer is already in this file in three separate places; it has never
+been stated as one chain. `SAFETY-RESIDUALS.md` (2026-10-17) carries the safety half and was
+written first, per `CLAUDE.md`'s standing rule.
+
+### 17.1 The chain, end to end
+
+| step | what holds a position | what happens at power-off |
+|---|---|---|
+| motor | `ECMA-C20604RS`, **17-bit incremental** (§10.3) | ✗ encoder count is relative; nothing is retained |
+| drive | `ASD-A2-0421-L` in PT mode, a pulse counter | ✗ cleared |
+| controller | `ZMC303X` `DPOS`, the pulses it has sent | ✗ `DPOS = 0` at boot, wherever the gantry stands |
+| host | `machine-state.json` remembers the last `DPOS` | ⚠ a record of the past, not a measurement of now |
+
+✓ Nothing in the chain is absolute. **This is not a fault to find; it is a sensor that is not
+there.** Only an absolute (`A`-code) motor with a battery box, or a home switch the controller
+can read, closes it.
+
+### 17.2 ⚠⚠ The switches exist — on the wrong board
+
+This is the part that makes the machine *worse* than it was, and it is §12.3 item 3 stated
+plainly:
+
+- The X / Y home and limit switches **are fitted on this machine** and terminate at the
+  **vendor gantry board** (`192.168.1.116:1000`).
+- The vendor's own `XY轴回零` button sent **`101g` to that board** (`udp-protocol.md` §10.29),
+  and the board ran the homing cycle against those switches.
+- Motion moved to the `ZMC` on 2026-09-26 (§11, §12). The switches did not move with it.
+- ⚠⚠ So the `ZMC` — the only thing commanding the gantry today — **has no home signal of any
+  kind**, and `autorun.bas` contains no `DATUM`, no `DATUM_IN`.
+
+✓ That also closes the long-standing question behind the 2026-09-12 report that "the gantry
+used to stop at the beginning and now does not". §12.2 recorded homing becoming this
+project's problem. This is what that looks like from the operator's chair.
+
+### 17.3 The three ways out, in the order they should be taken
+
+| | needs | gives | repeatability |
+|---|---|---|---|
+| **a. switches on the `ZMC`** | re-land the existing X / Y home switches on `IN0`–`IN23`; one wire run, no new sensor | `DATUM()` per axis, a real homing cycle at every power-on | switch + creep speed, typically ±0.05 mm |
+| **b. + the drive's index** | `OZ±` into the `ZMC`'s `EZ±` (DB15 6/14, §16.2), `ATYPE` 4 or 7 | the switch coarse, the `Z` pulse fine | one encoder count, but only within one revolution (≈20 mm) — needs (a) |
+| **c. the top camera on the fixed mark** | nothing new; the mark and the camera scale are already taught | the datum recovered **with no motion**, whenever the mark is in the camera's field | the camera's own scale; and it is only as good as the manual corner reference it was taught from |
+
+⚠ (c) is the one that works today, and it works only if the machine is **parked over the mark**
+and nobody moves the gantry by hand while it is off. It is a way of carrying the existing
+reference across a power cycle, not a way of measuring an absolute position.
+
+⚠⚠ None of the three compares `Y1` with `Y2`. (a) with **two** switches, one per `Y` side, and
+the `CONNECT` dropped for the last few millimetres, would square the gantry as well as home it —
+that is a second decision, nothing here does it, and **racking stays undetected**.
+
+### 17.4 What the software now carries
+
+`webui-server.ps1`:
+
+- `$homingCfg` — `method`, the `ZMC` input numbers, the `DATUM` modes, search and creep speeds,
+  a travel bound, and the machine coordinates of the switches. ⚠ Every value is a placeholder;
+  `method` starts at `"none"` and nothing is asserted as measured.
+- `Get-HomingBlockers` — the reasons homing cannot run, as sentences the operator UI shows in
+  place of a button that would only refuse.
+- `Invoke-AxisDatum` — `DATUM_IN` / `SPEED` / `CREEP` / `DATUM(mode)` per axis, with the search
+  bounded **both** by elapsed time and by watching `DPOS` against `search_max_mm`, and a
+  `RAPIDSTOP` + safe state if either bound is reached. ⚠ Completion is judged by the axis
+  finishing idle with `AXISSTATUS = 0`; the specific "datum completed" bit is not established
+  on this unit. ⚠⚠ A datum input **stuck ON** is indistinguishable from a gantry already at
+  home, and nothing here detects it — only the opposite failure, a switch that never makes,
+  is caught.
+- `/api/datum/home` and `/api/datum/recover-from-mark`, and the Persian explanation of both in
+  the operator UI.
+
+### ✓✓ 17.5 The sensors, identified by the owner — 2026-10-17
+
+Owner, asked which home switches the machine has and where: **two**, both on the **right-hand
+side** of the gantry.
+
+| position | what it sees | the axis it homes |
+|---|---|---|
+| upper | **the head** reaching the end of the beam | **X** |
+| lower | **the end of travel** of the right rail | **Y** |
+
+✓✓ That is one home sensor per axis — exactly the two signals 17.3(a) needs, and they are
+already on the machine. ⚠ An earlier reading in this thread took them for the two ends of one
+rail; the owner's description corrects it, and the corrected reading is the better one.
+
+⚠ What the machine still does **not** have: a second sensor at the opposite end of either axis
+(so no end-of-travel limit the controller can enforce, in either direction, on either axis),
+and **no sensor on the left-hand Y side** — so a homing cycle homes the gantry and cannot
+square it. **Racking stays undetected.**
+
+#### ✓ How they are mounted, and what each one actually tells the machine — owner, 2026-10-17
+
+*"A piece of metal is fixed at the extreme right of the machine; when the gantry reaches it the
+sensor fires, and that says where the gantry is and how much room it has each way. And when the
+head travels right the other sensor fires, which says how far it can go left."*
+
+✓ So **both references are at the right-hand extreme** — the `Y` flag at the right end of the
+gantry's travel, the `X` flag at the right end of the beam. ✓ That agrees with the corner
+reference the operator UI already uses (rear-right = `X` = stroke, `Y` = 0), so the two do not
+contradict each other, and **the homing search runs rightward on both axes**.
+
+⚠⚠ Which is the thing to get right first: with the search direction reversed, an axis runs
+*left* instead, and no controller- and no drive-enforced travel limit exists to stop it. The
+only thing that would is `Invoke-AxisDatum`'s own travel and time bound — software, in the
+host. **The first home is taken with a hand on the E-stop.**
+
+⚠ And the owner's *"how much room it has each way"* rests on two figures this project has not
+measured: the strokes (`680` / `520` mm) and `500 pulses/mm`. The sensor gives an exact
+**reference point**; the **distance remaining** from it is only as good as those two. One ruler
+measurement after the first successful home settles both — and it is the same measurement §16.4
+and `CAPABILITY-GAP.md` have been asking for since 2026-10-05.
+
+#### ⚖ The home point looks like the **vendor's initial stop position** — a lead, 2026-10-17
+
+Owner, approximate and to be measured exactly: the home point is *"about 12 cm in from the
+extreme right, and about 15 cm to the left"*.
+
+⚖ Those are the two numbers this project already holds. `smt_link::udp`'s `as_read()` carries
+the vendor's **initial stop position** from `贴片机运行参数.txt` as **X `113.33` mm** and
+**Y `135.00` mm** — the only two values the vendor scales before uploading them as `51…S` /
+`52…S`. `11.33` cm and `13.50` cm against the owner's *"about 12"* and *"about 15"*.
+
+✓ If that holds, it is worth more than a coincidence: `CLAUDE.md` has carried *"a gantry that
+homes and does not know where to stop is exactly what its absence produces"* since the
+ok-handshake push was found (§10.37). The sensors' home point being that same point would mean
+the migrated figure can **be** `x_at_home_mm` / `y_at_home_mm`, and tomorrow's measurement is a
+**check on migrated calibration** rather than a measurement from nothing.
+
+⚠⚠ **Which number belongs to which axis is exactly what is not settled.** The owner's phrasing
+pairs *12 cm* with travel in from the right and *15 cm* with travel to the left; the vendor's
+file pairs `113.33` with **X** and `135.00` with **Y**. Swap them and both axes land ~22 mm
+off their true home. The exact figures must come **named by axis**.
+
+⚠ And measured from the mechanical end stop to the point where the sensor **just fires**, not
+to where the flag sits — those differ by the width of the flag, which on a 5 mm slot sensor is
+not nothing.
+
+⚠ The migrated `113.33` mm was read from a file whose scale was `100 pulses/mm`, where this UI
+now uses `500`. The **millimetre** figure is what is being compared, so the scale does not enter
+the comparison — but it does mean a match here says nothing about which pulse scale is right.
+
+⚠⚠ **And `x_at_home_mm` is a machine coordinate, not a distance from the end stop.** If the X
+sensor fires `113.33` mm in from the right and the corner reference calls the rear-right corner
+`X = 680`, the value to write is `680 − 113.33 = 566.67` — so **the unmeasured stroke enters the
+arithmetic**. Even a perfectly correct `113.33` yields an unverified coordinate until the stroke
+is confirmed. The same applies to Y, where the corner reference calls that end `Y = 0` and the
+value is the offset itself.
+
+⚠ The owner's position, 2026-10-17: *"if these numbers were in the factory file then it is
+certain."* ⚖ What is certain is that the **vendor's software sent** them as the initial stop
+position. What is not is that this is the point where the **sensor fires** — the vendor board
+may have homed on the switch and then moved to this coordinate, and the file cannot distinguish
+the two. `as_read()`'s own comment is the rule this project set itself: *"Read, not measured,
+like everything else from that file."* The measurement is being taken anyway, so the file is
+used as the **prediction** and the ruler as the **confirmation**; nothing is written into
+`machine-state.json` before that.
+
+⚠ Owner's chosen inputs, 2026-10-17: **`IN10`** and **`IN16`**. ✓ Clear of `IN0`/`IN1` (§18.2's
+position latch). ⚠ They sit on **two different 10-pin blocks** (`IN8`–`IN15` and `IN16`–`IN23`),
+each with its own pair of `EGND` pins. ⚠⚠ Which input is X and which is Y is **not written into
+`machine-state.json` from this paragraph** — it is written after `/api/io/inputs` has been read
+on the machine with a flag in each slot (§18.5).
+
+#### Part: `AOMINGGS` `EE-SX672-WR`, four wires
+
+A clone of the Omron `EE-SX67` slot photomicrosensor. The owner confirms a four-core lead in
+**pink, brown, blue, black**, which is the Omron series' own colour code:
+
+| wire | function |
+|---|---|
+| brown | `+V`, 5–24 VDC |
+| blue | `0V` |
+| black | output — **NPN open collector**, 100 mA max |
+| pink | `L` terminal, mode select: **open = dark-ON**, tied to **brown** = light-ON |
+
+⚠⚠ The pink `L` wire must **never** go to `0V`. Unused, it is cut at the base and insulated,
+or it picks up noise (Omron's own note).
+
+Planned wiring to the controller: brown → `+24V`, blue → `0V` common with the `ZMC`'s input
+common, black → one of `IN0`–`IN23`, pink open.
+
+⚠⚠ **Two things are checked with a meter before anything is connected**, because this is a
+clone and not the Omron part, and because a third-party listing of this very model number
+calls it PNP while Omron's own ordering table puts it in the NPN column (the `-P` suffix is
+Omron's PNP variant):
+
+1. Power the sensor from 24 V, put a flag in the slot, and see whether **black** goes to
+   **blue** (NPN, sinking) or to **brown** (PNP, sourcing).
+2. The `ZMC303X`'s own input type — sinking or sourcing — and its input common. §15.1
+   established the `ZMC`'s general *outputs* are NPN; its **inputs are not established in
+   this record at all**, and the `IN0`–`IN23` range quoted throughout this file is the
+   **`ZMC304X`/`306X`** figure (`MOTION-CONTROLLER-SELECTION.md`), not the `ZMC303`'s — a
+   three-axis unit does not necessarily carry twenty-four inputs. The answer is in
+   `ZMC303 Motion Controller User Manual V1.7.1.pdf`, which is on the machine PC and **not
+   in this repo**; §16 already cites its §3.9 for the axis connectors.
+
+✓✓ **Model confirmed by the owner, 2026-10-17: `ZMC303X`.** That settles the three-way
+disagreement this file carried — §16's `ZMC303X` (owner, 2026-10-16), the `ZMC304X-1` assumed
+from §11 onward, and the `ZMC-403X-1` recorded on 2026-10-05. ⚠ Every `DB26` pin table in §11.2
+and §12 was written for the `ZMC304X-1` and **does not apply**; §16.2's `DB15` table is the one
+written for this unit.
+
+Once both are answered, `homing.x_datum_in` and `homing.y1_datum_in` in `machine-state.json`
+take the two input numbers and `homing.method` becomes `"switch"`.
+
+### Still open after this section
+
+1. ✓ ~~Where do the X / Y home switches terminate, and what type are they?~~ **Answered in
+   §17.5** for the type and the roles. ⚠ Where their leads terminate **today** (presumed the
+   vendor gantry board) is still unconfirmed, and the vendor board loses them when they move.
+2. ⚠⚠ The two meter checks in §17.5 — sensor output polarity, and the `ZMC`'s input type.
+3. ⚠ The `DATUM()` mode table and the completed-datum status bit, from the RTSys help, checked
+   against this unit.
+4. ⚠ The search direction and the machine coordinate of each sensor (`x_at_home_mm`,
+   `y_at_home_mm`), measured once against a corner reference.
+5. ⚠ `500 pulses/mm` against a ruler — unchanged from §16.4, and it scales every homed
+   coordinate.
+
+⚠ **Standing residuals, because this is a motion path:** a homing search is an unbounded move
+on a machine where no controller and no drive enforces a travel limit; the bounds added here
+are software, in the host that could itself be at fault. Single-channel safety wiring, no
+external device monitoring, no guard interlock, and **the E-stop needs a person** — a hand on
+it for the first home.
+
+---
+
+## ✓✓ 18. The controller hardware manual, in the repo's hands at last — 2026-10-17
+
+Owner supplied `ZMC304X306X 运动控制器硬件手册 V1.3` (Zmotion). This is the **first controller
+hardware manual this project has held**, and it closes questions §12.4 and §17.5 left open —
+and reopens one §16 thought settled.
+
+### ✓✓ 18.1 The general inputs are **sinking**, and an NPN sensor wires straight in
+
+§2.2.4 (p. 7) gives the input circuit, and it is unambiguous: a filter, then an optocoupler
+whose far side is tied **through a resistor to `E24V`**; the `IN` pin is the near side, and the
+diagram shows the external switch connecting **`IN` to `EGND`**.
+
+So the input is **internally pulled up to 24 V and made active by pulling it down to `EGND`**:
+sinking, 漏型, NPN. ✓✓ **An NPN open-collector sensor's output wire goes directly to the input
+pin, with no resistor and no level converter.** That is exactly what the `EE-SX672-WR` in §17.5
+is — if it reads NPN on the meter.
+
+| the home sensor's wire | goes to |
+|---|---|
+| brown `+V` | `E+24V` (the controller's own supply terminal, so the grounds are common) |
+| blue `0V` | `EGND` |
+| black output | the chosen `INn` |
+| pink `L` | **open** (dark-ON), cut back and insulated — ⚠⚠ never to `0V` |
+
+### ✓ 18.2 Where the inputs are, and one to avoid
+
+§2.2.4.1–3: three 10-pin terminal blocks, each starting with **two `EGND` pins**, then
+`IN0`–`IN7`, `IN8`–`IN15`, `IN16`–`IN23`. ✓ They are **silkscreened on the board** (layout
+p. 4), so the terminal is read off the unit itself and needs no manual.
+
+⚠ `IN0` and `IN1` carry a second function — **锁存 A / 锁存 B**, the hardware position latch.
+Leave them free: a latch input captures an axis position at the signal edge, which is a
+*better* home than a `DATUM()` creep, and spending them on an ordinary switch throws that away.
+Use something from `IN2` upward.
+
+✓ §2.2.8: **each axis connector carries one more general input** (`IN24`–`29`, pin 2,
+"suggested: drive alarm") **and one more general output** (`OUT12`–`17`, pin 3, "suggested:
+drive enable").
+
+### ✓ 18.3 §15.1 confirmed from the manual, and §12.4's enable question answered
+
+§2.2.5's output circuit is an optocoupler driving a **MOS transistor whose source is `EGND`**,
+with a freewheel diode to `E24V` — a **low-side switch**. ✓ That is `NPN` / sinking, exactly as
+§15.1 concluded from the seller's drawing, now from the vendor's own manual. ⚠⚠ §12.4 asked
+"whether the `ZMC`'s outputs are `NPN` or `PNP` is recorded nowhere in this repo" — **it is
+recorded now**: sinking, and the drive's `SON` is wired from `+24V` through the `ENABLE` pin
+down to the controller.
+
+### ⚠⚠ 18.4 And it reopens the model question §16 closed
+
+§2.2.8's axis connector is a **26-pin DB26**: `EGND 1`, `IN24-29/ALM 2`, `OUT12-17/ENABLE 3`,
+`EA− 4`, `EB− 5`, `EZ− 6`, `+5V 7`, `DIR+ 9`, `GND 10`, `PUL− 11`, `GND 13`, `OVCC 14` (+24 V
+out), `EA+ 17`, `EB+ 18`, `EZ+ 19`, `GND 20/21`, `DIR− 22`, `PUL+ 23`, `GND 24`.
+
+⚠⚠ **That is §11.2's table, the one §16 declared inapplicable.** `PUL+ 23` / `GND 24` is the
+pair the owner metered at 5 V on 2026-09-26. §16 recorded the unit as a **`ZMC303X`** with
+**three DB15** axis connectors, on the owner's word and a `ZMC303` manual on the machine PC;
+the owner confirmed `ZMC303X` again on 2026-10-17 — and then supplied the `304X/306X` manual.
+
+### ✓✓ 18.5 Settled by the wiring that already works — 2026-10-17 (owner)
+
+Owner, asked to count the pins: *"the wiring did not change at all from the `304X-1` — I used
+the same `DB26`, the same connector with the same pin numbers, and it answered and it works."*
+
+✓✓ **So the connector and its pin numbering are `DB26` as §11.2 and §2.2.8 give them**, and
+that is established by a **working pulse path** rather than by a document: the drive turns, in
+both directions, on those pins. This manual is the one that describes this unit's I/O.
+
+Consequences, and the one limit of what this proves:
+
+- ✓✓ The unit has **`IN0`–`IN23` on three 10-pin blocks**, plus one general input per axis
+  connector. §17.5's rewire has its input count, and §18.1's wiring is the right wiring.
+- ⚠⚠ **§16.2's `DB15` ↔ `CN1` table is superseded** and was never what this machine was
+  wired to. It stays on the record as a reading that was overtaken, not as a map to follow.
+- ⚠ What this does **not** establish is the nameplate. The owner has said `ZMC303X` twice;
+  what is proven is the connector, not the model number printed on the case. No conclusion
+  about the model is drawn here beyond the I/O, and nothing needs one.
+
+#### How the input number gets settled without a pin table at all
+
+`/api/io/inputs` reads every input live and is **read-only** — it sends no motion command,
+needs no arm and energises nothing. Wire a sensor, read, put a flag in its slot, read again:
+the input that changed is the one, and the direction it changed in is the sensor's polarity.
+That answers both of §17.5's meter questions at once, at no risk, and it is what the operator
+UI's "پیدا کردن شمارهٔ ورودی سنسور" panel does.
+
+⚠ `homing.x_datum_in` / `y1_datum_in` stay `null` until that read has actually been taken on
+this machine. A plausible input number is still a guess, and a guessed datum input is an axis
+searching for a switch that is not on that pin.
+
+⚠ **Standing residuals, because this section is read in support of a motion path:** nothing in
+it changes the machine. Single-channel safety wiring, no external device monitoring, no guard
+interlock, and **the E-stop needs a person**. Racking is undetected; no controller- or
+drive-enforced travel limit exists at either end of either axis. `SafetyResidual::AS_BUILT` is
+unchanged, and this section reads a manual and changes no hardware, so there is no
+`SAFETY-RESIDUALS.md` entry to precede it.
+
+### 17.6 The planned sensor wiring, off the controller's own manual (2026-10-17)
+
+The owner asked for the input numbers and a colour-by-colour map, and said he would wire it
+exactly as given. Taken from `ZMC304X306X 运动控制器硬件手册` V1.3 §2.2.4 and the board
+drawing on p. 4 — both sensors on the block the board prints as `IN8`…`IN15`, so both inputs
+and both returns land on one connector:
+
+| wire | sensor | to | pin of that block |
+|---|---|---|---|
+| black | upper (head at the end of the beam → **X**) | `IN10` | 5 |
+| black | lower (end of the right rail → **Y**) | `IN11` | 6 |
+| blue | upper | `EGND` | 1 |
+| blue | lower | `EGND` | 2 |
+| brown | both | `+24 V` of the supply that feeds the controller | — |
+| pink | both | left open and insulated (dark-ON) | — |
+
+✓ **The input circuit is sinking**, read off the figure in §2.2.4: inside the controller the
+opto is pulled through a resistor to `E24V` and the external switch connects `IN` to `EGND`.
+So the sensor's NPN open-collector output lands directly, with no resistor and no level
+converter. ⚠ A PNP sensor on such an input simply never activates; it is not destroyed.
+
+⚠ `IN0` / `IN1` are kept free: they are the hardware position latch (锁存 A/B), which captures
+an axis position at the signal edge and would make a better home than a `DATUM()` creep.
+
+`homing.x_datum_in = 10` / `y1_datum_in = 11` are now written in `machine-state.json` as the
+**planned** wiring. ⚠ `homing.method` stays `"none"`, so `/api/datum/home` still refuses: the
+numbers are confirmed by an `/api/io/inputs` read on the machine (pass metal through the slot,
+see which input changes), not by this table.
+
+### 17.7 The vendor's initial stop position, carried as the factory default (2026-10-17)
+
+Owner: *"put the factory default in, I will give you the exact one tomorrow, because the
+factory figure counts as real for now."* So `homing.x_stop_from_home_mm = 113.33` and
+`y_stop_from_home_mm = 135.00` now sit in `machine-state.json`, from `贴片机运行参数.txt` via
+`smt_link::udp`'s `as_read()` (11333 / 13500 pulses at that file's 100 pulses/mm).
+
+⚠⚠ **They are not `x_at_home_mm` / `y_at_home_mm`, and that distinction matters tomorrow.**
+These two are where the vendor *parked* the gantry after homing — X 113.33 mm in from the
+right end. `x_at_home_mm` is a machine **coordinate** of the point where the **sensor fires**,
+which needs the frame's origin as well, i.e. the stroke. They stay `0.0`.
+
+⚖ The owner's own reading off this console with the gantry parked there
+(`gantry.park_x_mm 557.0`, `park_y_mm 118.1`) agrees on X to ~0.3 mm against a ~670 mm stroke,
+and differs on Y by ~17 mm. ⚠ Nothing applies either figure yet — a post-home park move needs
+a home first, and that needs the sensors on the ZMC.
+
+### 17.8 A third sensor, at the left end of the beam (owner, 2026-10-17)
+
+Owner: there is another sensor at the **top-left end of the gantry**, unmarked — no brand, no
+model — with **two wires**, almost certainly sensing that the **head has reached the left end
+of the beam**. He suspects the existing loom was terminated on these sensors and will trace it.
+
+⚖ Two wires is normally a **dry contact** (microswitch or reed): no 24 V, one wire to the
+input and the other to `EGND`. The alternative is a 2-wire DC proximity sensor, which is
+polarised and must sit in the supply line. ⚠ The two cannot be told apart by looking, so the
+owner meters the pair with the power **off** (continuity while passing metal) before anything
+is connected. If it is a dry contact, the NO/NC state at rest decides whether the input reads
+inverted.
+
+✓ **Why it matters beyond homing.** X has had a sensor at the right end only, so the axis had
+a home but no travel limit. With both ends sensed, this input can be assigned as the
+controller's own limit — the manual states plainly that the positive/negative limit and origin
+signals may be mapped to any input (`轴正负限位信号口/原点信号口可以随意配置为任何输入口`,
+§1 feature list). That would put a stop between a wrong target and the mechanical end stop
+that does not depend on this software being correct.
+
+⚠⚠ **It closes nothing on Y.** Y still has one end sensed and nothing compares Y1 with Y2, so
+`SafetyResidual::NoControllerSideTravelLimit` stands for Y, racking stays undetected, and the
+single-channel E-stop still needs a person's hand.
+
+Planned input if it proves a dry contact: `IN12` (pin 7 of the `IN8`…`IN15` block), return on
+the `IN16`…`IN23` block's `EGND` pin 1, since that block's own two `EGND` pins carry the blue
+wires of the two `EE-SX672-WR` sensors. ⚠ Nothing is written to config for it yet.
+
+#### 17.8a Identified: `PIC MS-324/988`, a reed sensor (owner, 2026-10-17)
+
+✓ The third sensor is a **`PIC MS-324`** — a flatpack **magnetic reed** sensor, a dry contact
+in a package, not an optical or proximity device (distributor listings: Conrad 503528 /
+Bürklin 30g4703; the `-3` variant is 1 N/O contact, 1 A, 10 W). That settles the two-wire
+question: **no supply, no polarity**, one wire to the input and one to `EGND`.
+
+⚠ **It is actuated by a MAGNET, not by a metal flag.** The meter check is done with a magnet,
+and a magnet must therefore be fitted on the head or the gantry — this is a different
+detection principle from the two `EE-SX672-WR` slot sensors, which see metal. The earlier note
+in §17.8 saying "pass metal" applies to those two, not to this one.
+
+⚠ A reed contact bounces and is less repeatable than the optical slot sensors, so this one is
+for a **travel limit**, where a few milliseconds of bounce costs nothing — homing stays on the
+two optical sensors. ⚠ Its rest state (N/O vs N/C) is still to be confirmed with the magnet,
+and that decides whether the input reads inverted.
+
+✓✓ **Confirmed from the seller's spec sheet** (owner-supplied photo, 2026-10-17), which
+settles the rest state without a meter:
+
+| | |
+|---|---|
+| switch type | `常开式` — **normally open**; the note states the contact is open when no magnet is near |
+| switching | < 200 V DC/AC, < 0.5 A; load < 1 A, < 10 W; contact resistance 100 mΩ |
+| sensing distance | **1–40 mm**, depending on the magnet |
+| life | 1 000 000 operations |
+| leads | 2 × `UL1007` AWG24, 300 mm, no polarity |
+| body | 23 × 14 × 14 mm, supplied as a **pair**: sensor block + magnet block |
+
+✓ So the input reads straight, with no inversion: closed = the head is at that end.
+
+⚠ **The 1–40 mm sensing distance is why this is a limit and not a home.** It asserts over a
+wide span, which is exactly what a travel limit wants and exactly what a datum does not. The
+two optical slot sensors keep the homing job.
+
+✓ **Both halves are fitted** (owner, 2026-10-17): the reed block at the left end and its
+counterpart on the head, the latter with **no wire on it** — which is correct, the magnet
+half is passive and has no leads. So the only cable to run is the reed's own pair. ⚠ What is
+not yet checked is that the two pass close enough (the sheet allows 1–40 mm, magnet
+dependent) as the head arrives. ⚠ 10⁶ operations is ample for a limit that rarely trips, and not for anything
+actuated every cycle.
+
+#### 17.8b A SECOND magnetic sensor, and the wiring given for both (owner, 2026-10-18)
+
+Owner, asked for the colour-by-colour map: *"there are two magnetic sensors"*. This repo has
+carried **one** since §17.8a — the `PIC MS-324/988` reed at the top-left end of the beam. A
+second is new information and **where it is mounted is not yet stated**.
+
+✓ **It does not block the wiring**, because a reed is a dry contact: two leads, no supply, no
+polarity, one lead to an input and one to `EGND`. The same pair of wires is correct wherever
+the sensor turns out to be, so both can be run now and **named afterwards** by the read-only
+`/api/io/inputs` scan — which is how the input number is established in this project anyway
+(§17.7), never by typing a number into a file.
+
+⚠ Which axis and which end each reed guards decides what it is *used for*, and nothing is
+written to config until the scan says which input is which. ⚠ A reed bounces, so neither is a
+datum: homing stays on the two optical sensors (§17.8a).
+
+**The complete map given to the owner on 2026-10-18.** Both optical sensors on the block the
+board prints `IN8`…`IN15`; both reeds on the next two inputs of that same block, with their
+returns on the `IN16`…`IN23` block's `EGND` pins, because this block's own two `EGND` pins are
+taken by the optical sensors' blue wires. All `EGND` pins are common.
+
+| sensor | lead | to | pin |
+|---|---|---|---|
+| optical upper — head at the right end of the beam (**X home**) | black | `IN10` | 5 |
+| | blue | `EGND` | 1 |
+| | brown | `+24 V` of the controller's own supply | — |
+| | pink | **open, insulated** | — |
+| optical lower — gantry at the end of the right rail (**Y home**) | black | `IN11` | 6 |
+| | blue | `EGND` | 2 |
+| | brown | `+24 V` of the controller's own supply | — |
+| | pink | **open, insulated** | — |
+| reed 1 (`MS-324`, left end of the beam) | either lead | `IN12` | 7 |
+| | other lead | `EGND`, `IN16`…`IN23` block | 1 |
+| reed 2 (position not yet stated) | either lead | `IN13` | 8 |
+| | other lead | `EGND`, `IN16`…`IN23` block | 2 |
+
+⚠⚠ **The pink lead never goes to `0 V`.** Open is dark-ON, which is the mode this wiring
+assumes; tied to blue it would select the opposite output state and the homing search would
+read inverted.
+
+⚠⚠ **No 24 V on a reed.** Its contact is rated < 0.5 A and it is a switch, not a sensor with
+a supply — putting it across 24 V and `EGND` is a short through the contact.
+
+⚠ `IN0` and `IN1` stay free (hardware position latch, §18.2).
+
+⚠ Wiring is done with the controller and the 24 V supply **off**, and nothing here energises a
+servo or commands motion. The first homing cycle after the scan confirms the inputs is run
+with a hand on the E-stop (`docs/SAFETY-RESIDUALS.md` 2026-10-17, third entry).
+
+#### 17.8c Both reeds placed, and what that does for Y (owner, 2026-10-18)
+
+The owner described all four sensors by mounting. Written out, because *which part each one
+is bolted to* decides what it can see:
+
+| sensor | the part it is ON | the part its target is ON | so it senses |
+|---|---|---|---|
+| optical, upper | fixed | the **head** | head along the beam → **X home** |
+| optical, lower | fixed | the **gantry** | gantry along the rail → **Y home** |
+| reed, front of the gantry, right side | the **gantry** (moves) | magnet on the **machine body** (fixed) | gantry travel → **Y, far end** |
+| reed, left of the gantry, at the top | the **gantry** (moves) | magnet on the **head** (moves in X) | head at the left end → **X, far end** |
+
+✓ The two optical sensors are confirmed as already recorded (§17.5): upper sees the head,
+lower sees the gantry. No change to `IN10` / `IN11`.
+
+✓✓ **The input map given in §17.8b stands unchanged** — the left-end reed is `IN12` and the
+front reed is `IN13`, which is the assignment already sent. Nothing needs rewiring.
+
+### ⚖ What this changes: Y may have both ends sensed for the first time
+
+§17.8 could only claim this for X. If the lower optical sensor is at the **rear** of the Y
+travel — which is what the operator console's rear-right corner reference has always assumed
+(X = stroke, Y = 0) — then the front reed sits at the **opposite** end, and Y gains an end
+stop the controller can enforce on `IN13`, exactly as X gains one on `IN12`. The manual allows
+either: `轴正负限位信号口/原点信号口可以随意配置为任何输入口`.
+
+⚠ **Stated as conditional because this project has not established that the Y home sensor is
+at the rear rather than the front.** Two sensors on the same axis at the same end would give
+Y no limit at all, and the difference is not visible from the description. The `/api/io/inputs`
+scan settles it in the same pass that names the inputs: trigger each by hand and watch which
+input changes, then drive nothing until both ends are accounted for.
+
+⚠⚠ **It does not touch racking.** Both Y sensors — home and limit — see the gantry as one
+body. Nothing compares `Y1` against `Y2`, there is still no sensor on the **left Y side**, and
+`SafetyResidual::AS_BUILT` is unchanged. A limit at each end of Y stops the gantry running
+into its end stop; it cannot tell that the gantry arrived there twisted.
+
+### ⚠ Both reed cables move
+
+Both reeds are bolted to the **gantry**, so unlike the two optical sensors their cables travel
+with it over the full Y stroke. The spec sheet gives 300 mm `UL1007` AWG24 flying leads
+(§17.8a), which does not reach the controller from a moving gantry: each pair is extended and
+routed through the drag chain with slack for the whole stroke, not pulled taut at one end of
+travel. ⚠ A reed's two leads have no polarity, so an extension cannot be joined the wrong way
+round — the failure mode here is mechanical, not electrical.
+
+#### 17.8d Y home is at the rear — and the datum switch IS the end of travel (owner, 2026-10-18)
+
+Owner, answering §17.8c's one open question: *"the Y home is at the rear — it goes to the
+rear-right exactly, they put a piece of metal there, the sensor reaches it and the travel is
+finished, the far extreme right, the last place the gantry can go."*
+
+✓ **§17.8c's condition is met.** The lower optical sensor is at the **rear** of Y, so the
+front-of-gantry reed is at the **opposite** end. Each axis now has a sensor at both ends:
+
+| axis | one end | other end |
+|---|---|---|
+| X | optical upper, right end of the beam — **home** | reed, left end — limit (`IN12`) |
+| Y | optical lower, rear — **home** | reed, front — limit (`IN13`) |
+
+### ⚠⚠ The consequence nobody asked for: the datum has no overtravel margin
+
+The owner's sentence says more than where the sensor is. *"The sensor reaches it and the
+travel is finished"* means the home switch sits at the **mechanical extreme** — there is
+little or no travel beyond it. A homing cycle normally wants room past the switch to
+decelerate into; here there may be none, so:
+
+- ⚠⚠ **The approach must be slow enough to stop within whatever margin exists**, and that
+  margin is unmeasured. `Invoke-AxisDatum` sets `SPEED` and `CREEP`; the creep figure stops
+  being a tuning preference and becomes the thing standing between the search and the end
+  stop. Neither value is validated on this machine.
+- ⚠⚠ **An overshoot has nothing to catch it.** The software travel-and-time bound in
+  `Invoke-AxisDatum` is still the only limit, and it is in the host that would be at fault.
+  First home with a hand on the E-stop (`docs/SAFETY-RESIDUALS.md` 2026-10-17, third entry).
+
+### ⚠ So home and limit must not be the same input
+
+Because the home switch is also physically the end of travel, it is tempting to configure
+that input as both the origin and a limit. **Do not**: the controller would trip its own
+limit during every homing cycle, which is a fault and not a datum. The assignment that
+follows from this section is one job per input — rear optical = **origin** for Y, front reed
+= **limit** for Y; right optical = **origin** for X, left reed = **limit** for X. The ZMC
+allows any mapping (`轴正负限位信号口/原点信号口可以随意配置为任何输入口`), which is exactly
+why the choice has to be made deliberately.
+
+### Residuals unchanged
+
+⚠ Both ends of both axes being *sensed* is not a limit being *enforced*. Nothing is wired to
+the `ZMC` yet, no input is configured as a limit, and
+`SafetyResidual::NoControllerSideTravelLimit` therefore stands for both axes. It is retired
+when the wiring is in, the scan has named the inputs and the limits are configured — recorded
+in `docs/SAFETY-RESIDUALS.md` first, per `CLAUDE.md`.
+
+⚠⚠ **Racking is untouched.** Both Y sensors see the gantry as one body, nothing compares `Y1`
+with `Y2`, and there is still no sensor on the left Y side. `SafetyResidual::AS_BUILT` is
+unchanged.
+
+#### 17.8e The park is a move FROM home — and the owner's two figures are swapped against the file (2026-10-18)
+
+Owner: *"it goes there, you get the zero point, then it comes forward about 11 cm per the
+factory documentation, which is correct, and 13 cm to the left."*
+
+### ✓✓ The useful half: the stop position is relative to the datum
+
+This settles what §17.7 could only suspect. The vendor's sequence is **home, then move** —
+the initial stop position is an offset **from the home point**, not a coordinate in an
+absolute frame. That matters because §17.6 recorded the unmeasured stroke entering the
+arithmetic of `x_at_home_mm`: it does not enter *this*. A post-home park can be commanded as
+a relative move the moment the switches are wired, with no stroke measurement and no verified
+machine origin. One dependency removed, and not by measuring anything.
+
+### ⚠⚠ The other half: which number goes on which axis is now contradicted, not confirmed
+
+Taking the geometry as this repo has it — X runs along the beam (left/right, the head moves),
+Y runs along the rails (front/rear, the gantry moves) — the two readings do not agree:
+
+| | travel **forward** (Y, from the rear home) | travel **left** (X, from the right home) |
+|---|---|---|
+| `贴片机运行参数.txt` via `as_read()` | `Y = 135.00` mm = **13.5 cm** | `X = 113.33` mm = **11.33 cm** |
+| owner, 2026-10-18 | **about 11 cm** | **about 13 cm** |
+
+⚠⚠ **They are transposed.** The owner's sentence pairs *forward* with the figure the file
+pairs with *X*, and *left* with the figure the file pairs with *Y*. This is exactly the swap
+§17.6 warned about — the two differ by 21.67 mm, so getting it backwards puts the park ~22 mm
+out on **both** axes, which on this machine is many feeder pitches.
+
+⚖ The owner's own words are *"per the factory documentation, which is correct"*, i.e. he
+reads his description as agreeing with the file. Under this repo's axis mapping it does not,
+so one of three things is true and the repo cannot choose between them:
+
+1. the cm figures are from memory and approximate, and the file's pairing stands;
+2. the **vendor's** `X` in that file is the front/rear axis, i.e. its axis naming is not ours;
+3. this repo has the beam and rail axes the wrong way round.
+
+⚠ Nothing is changed in config on the strength of this. `homing.x_stop_from_home_mm = 113.33`
+and `y_stop_from_home_mm = 135.00` stay as they are, from the file, because a figure from a
+file beats a figure recalled in centimetres — and because changing them would make the error
+silent either way.
+
+### How it gets settled, at no cost
+
+It settles itself on the first homed park: home, move the recorded offsets, then put a ruler
+on the two gaps. One measurement — the distance from the rear end stop to where the gantry
+sits — distinguishes 110 mm from 135 mm with no ambiguity at all. ⚠ Until then the park
+position is **one of two values 22 mm apart**, and the operator UI should not present it as a
+taught position. Noted alongside the `x_at_home_mm` / `y_at_home_mm` placeholders, which are
+unaffected: they are machine coordinates and still need the stroke.
+
+#### 17.8f The home switches go on `IN0` / `IN1` — decided before the wiring (2026-10-18)
+
+Owner: *"say right now which is better and write the program for it, so I do the correct
+wiring — there is no time to come back later and change it."* A fair constraint, and it
+changes which way to be wrong: an input choice that is merely *fine* today but closes a door
+is worse than one that is identical today and leaves it open.
+
+### The choice
+
+**Both home sensors move from `IN10` / `IN11` to `IN0` / `IN1`.** The two reed limits take
+`IN2` and `IN3`, so all four land on the block the board prints `IN0`…`IN7`.
+
+### Why, and why it is low-regret rather than clever
+
+§18.2 recorded `IN0` / `IN1` as carrying a second function — **锁存 A / 锁存 B**, the hardware
+position latch — and said to leave them free rather than spend them on a switch. That advice
+is **inverted here, deliberately**, and the reasoning is worth stating because it reads like
+a contradiction:
+
+- A latch input is still an **ordinary input**. `DATUM()` on `IN0` behaves exactly as on
+  `IN10`, so **today the two wirings are indistinguishable**. Nothing is risked.
+- The latch captures the axis position **at the signal edge, in hardware**. That is a better
+  datum than a creep, and it is better *specifically here*: §17.8d established that the home
+  switch sits at the mechanical extreme, so the creep pass this machine most wants to avoid
+  is exactly the one `DATUM()` requires.
+- Nothing else on this machine needs an on-the-fly position capture. "Leave them free" was
+  advice to reserve them for the best available use, and homing **is** that use.
+- The cost of being wrong is asymmetric. Home on `IN0`/`IN1` and never building the latch
+  path loses nothing. Home on `IN10`/`IN11` and later wanting the latch costs a rewire on a
+  machine whose owner has just said there is no second visit.
+
+### ⚠ What is NOT being claimed
+
+**No latch homing is written, and none is promised on a date.** This repo holds exactly one
+line about the latch — a sentence from the manual's feature list, quoted in §18.2. There is
+no documentation here of the register names, of how many latch channels exist, or of whether
+two axes can latch independently. Writing a motion routine against guessed register names,
+for a search that is already an unbounded move (§17.8d), is precisely what this project does
+not do. The latch chapter gets read first; until then `/api/datum/reset` uses `DATUM()` on
+these inputs exactly as before.
+
+### What changed in code
+
+`webui-server.ps1`: `homing.x_datum_in = 0`, `y1_datum_in = 1`, and the two reed limits
+recorded as `x_limit_in = 2` / `y_limit_in = 3`. ✓ Every guard on these fields is a
+`$null -eq` test, so the value `0` passes correctly where a truthiness test would have read
+it as unset — checked at all nine use sites.
+
+⚠ They remain **PLANNED**. `homing.method` stays `"none"` and `/api/io/datum-check` still has
+to see each input change on the machine before switch homing turns on; moving the numbers
+changes nothing about that gate. ⚠ `x_limit_in` / `y_limit_in` are **read by nothing** — no
+input is configured as a controller-side limit, so `SafetyResidual::NoControllerSideTravelLimit`
+stands for both axes.
+
+#### 17.8g Reset as the owner described it, and four defects it would have hit first (2026-10-18)
+
+Owner, with both sensors wired to the `ZMC`: *"It doesn't matter where the gantry is: when we
+press home, it first goes and finds the rear sensors, goes slower, then comes forward and
+stops on home."* Logged first in `docs/SAFETY-RESIDUALS.md` (2026-10-18).
+
+### The cycle `/api/datum/reset` now runs
+
+| step | what | bounded by |
+|---|---|---|
+| 1 | every nozzle up (`102w`, as the vendor's reset did) | fixed 3 s; the head board acknowledges nothing |
+| 2 | X to its sensor at the right end at 20 mm/s, then `CREEP` (2 mm/s) back off it — `DATUM(4)` | wrong-way stop at 3 mm, travel ≤ stroke + 20 mm, time |
+| 3 | Y to its sensor at the rear the same way, Y2 following Y1 | the same three |
+| 4 | that corner named in the corner frame: X = stroke − `x_home_gap_mm`, Y = `y_home_gap_mm` | — |
+| 5 | out to the factory stop position: X 113.33 mm left, Y 135 mm forward → X 566.67, Y 135 | checked inside the soft limits before step 1 |
+
+A search that **starts on its sensor** first moves off it inward (≤ `sensor_escape_max_mm`,
+30 mm) until the input clears. STOP and disarm from the page are served throughout.
+
+### ⚠⚠ The four defects, none of which had reached the machine
+
+1. **Wrong search direction.** Both modes were a typed `3`. ZMotion's own example describes
+   `datum(3)` as searching **forward**; both homes are in the **negative** controller
+   direction (X: `x_sign = −1`, right = `−DPOS(0)`; Y: rear = `−DPOS(1)`). Both axes would have
+   searched away from their sensors into the far end stops. The mode is now derived from
+   `x_home_dir` / `y_home_dir` (the end the sensor is at) and the axis sign. ⚠ Mode 4 as the
+   reverse search is **inferred** from the same pattern (it is the Trio convention ZBasic
+   copies); the wrong-way guard is what makes that inference cost 3 mm if it is wrong.
+2. **Wrong active level.** The `ZMC` treats an origin input as **active when OFF**
+   (ZMotion: *ZMC控制器输入OFF时,认为有信号输入*). The `EE-SX672` with its pink lead open is
+   **dark-ON**: the input goes ON when the flag is in the slot. Sent as written, `DATUM()`
+   would have seen "home" everywhere except at home. The sensor check now records the level
+   each input reads while blocked; the search sets `INVERT_IN` from it, for the search only.
+3. **Wrong frame for X.** `x_at_home_mm = 0.0` put X = 0 at the right-hand end. The soft-limit
+   rule lets a jog run "inward" toward 20 mm, which from X = 0 is `X+` — into the end stop.
+   Replaced by `x_home_gap_mm` / `y_home_gap_mm` (end stop to the point where the sensor
+   clears; 0 until measured) in the frame the corner reference always used.
+4. **Defaults that could not change.** The server writes the whole homing block to
+   `machine-state.json` on every sync and read every field back, so the committed file's
+   `IN10` / `IN11`, mode 3 and 40 mm/s would have overridden this code silently. Input numbers
+   and polarity now load only once confirmed on the machine; modes and speeds do not load.
+
+### ⚠⚠ Y2 and the zeroing of Y1 — measured at arm, not assumed
+
+`DATUM()` zeroes Y1's position when it finds the switch, with Y2 linked to Y1 by `CONNECT`.
+Nothing in this repo says whether `CONNECT` takes a **redefinition** of the driving axis as
+motion. If it does, Y2 would be driven by the whole search distance with Y1 standing still.
+At every arm, with `WDOG=0`, the server moves Y1's counters by 100 pulses and back and watches
+Y2's commanded position (`Test-LinkFollowsRedefinition`). Y2 moved → Y homing refused. The
+counters are no longer written with the link in place anywhere (`Set-GantryCounters`).
+⚠ It tests a counter write, not `DATUM()` itself — the nearest thing measurable with the
+drives off.
+
+### The sensor check, in one press
+
+The page records the inputs with the sensors clear, then polls while the operator holds a
+finger in the upper slot, waits for the hand to come out, and does the same for the lower one.
+Same proof as before — exactly one input changed and it was the named one — plus the polarity.
+A sensor found on one other, unused input has that number adopted **unconfirmed** and is
+checked again (the change pushed to this branch alongside this one); an input that already has
+a job — the other home sensor, so a swapped pair, or a travel limit — is refused and nothing
+changes.
+
+### Tested offline, not on the machine
+
+`scripts/test_homing_sim.ps1` runs the server's own handler against a simulated `ZMC` with end
+stops at both ends: start mid-travel, at the far end, on one sensor, on both, a light-ON
+sensor, a controller whose mode 4 searches the other way (stopped after 3.2 mm, no end stop
+hit), a Y2 that follows redefinitions (refused before any motion), STOP mid-search, and the
+sensor check wired right, swapped, on an unexpected input, and light-ON. `scripts/test_stop_during_homing.ps1` checks
+STOP over real HTTP while a homing cycle holds the server. ⚠ The simulator is built from the
+same reading of the ZMotion documentation as the server; it proves the server does what it
+intends, not that the controller agrees. The first home is run with a hand on the E-stop.
+
+### Still open
+
+- The X/Y pairing of the factory stop figures (§17.8e): after the first Reset, a tape measure
+  from the stopped gantry to the rear end — 135 mm means the file's pairing is right, ~110 mm
+  means it is transposed.
+- `x_home_gap_mm` / `y_home_gap_mm`: the owner's measurement from each end stop to where its
+  sensor fires.
+- The reed limits on `IN2` / `IN3` are read by nothing; no controller-side limit exists.
+- Latch homing on `IN0` / `IN1` (§17.8f) is still not written.
+
+#### 17.8h One button, and a search this host drives instead of `DATUM()` (2026-10-18, later)
+
+Owner, after confirming both sensors with the one-press check: *"the sensors are confirmed but
+it won't arm … one button: it arms, I press reset, it goes to the right corner, the sensor
+confirms the position, it goes onto home and stops."* Logged first in
+`docs/SAFETY-RESIDUALS.md` (2026-10-18, second entry).
+
+**Why it would not go.** §17.8g's probe runs at every arm and writes Y1's counters with Y2
+linked. If Y2 followed (`$true`), Reset was disabled and the page — matching the general
+"Reset cannot home" line first — told the operator to run the sensor check he had just passed;
+if the probe could not run (`$null`), Reset refused with "disarm and arm again". Either way the
+operator saw a machine that would not arm. ⚠ Which of the two happened is **not known** from
+here: the line under the page would say.
+
+**What changed.**
+
+| step | before (§17.8g) | now |
+|---|---|---|
+| arm | separate ARM press, then Reset | Reset arms itself if the gantry is not live (`Invoke-Arm`, the ARM button's own sequence); the page asks once |
+| search | `DATUM(4)` with `INVERT_IN`, a wrong-way guard, and counters zeroed first | `MOVE` toward the sensor at 20 mm/s, `?IN` polled with no sleep, `CANCEL` the moment it reads blocked; then `MOVE` out at 2 mm/s until it reads clear — that `DPOS` is the edge |
+| datum | `DATUM()` zeroes each axis (Y1 with Y2 linked) | nothing redefined during the search; once both edges are known, `Set-Datum` names the current position from them with the Y2 link out |
+| stop position | relative to the home corner | relative to where the gantry actually stands after creeping off |
+
+✓ It relies only on `MOVE`, `?IN`, `?DPOS` and `CANCEL`, all already used on this machine,
+plus the level the sensor check recorded. None of §17.8g's three inferences — mode 4's
+direction, the origin input's active level, `CONNECT` and a redefinition of Y1 — is on its path.
+
+⚠ Precision now depends on the poll: about one LAN round trip × 2 mm/s at the edge (a few µm
+in the simulator), and ≈ 0.1–0.2 mm overshoot past the sensor on the fast approach, where a
+sensor at the mechanical extreme leaves little room. A stalled link stalls the stop, so a
+search that cannot read its input sends `RAPIDSTOP` and gives up.
+
+⚠⚠ **The arm probe is removed** — put to the owner as a question first, since it is a safety
+check, and removed on his answer (2026-10-18, 04:23 UTC). On the new path it guarded nothing:
+no linked axis is redefined, and the one function that writes gantry counters
+(`Set-GantryCounters`) drops the Y2 link first. ⚠ Whether `CONNECT` moves Y2 on a redefinition
+of Y1 is therefore measured nowhere now; the simulator runs a controller that does, and the
+gantry still homes with zero racking.
+
+`scripts/test_homing_sim.ps1` now also runs Reset from a **disarmed** machine through the real
+arm sequence, a controller that stops answering mid-search, and counts writes to Y1's counters
+while Y2 is linked (zero on every path, arming included). 13 cases pass; the end position is
+within 0.005 mm of where the simulated sensor puts it. ⚠ Same caveat as §17.8g: a simulator built
+from this repo's reading of the controller.
+
+#### 17.8i First Reset on the machine; faster search; the marker button (2026-10-18, 05:03 UTC)
+
+✓ **Reset worked on the machine** after `ae4571d` cleared `MAIN.BAS`'s limit inputs: it armed,
+homed both axes and stopped on the factory stop position (owner: *"it came exactly here and
+stopped"*). Then he asked for two things.
+
+**Faster.** The search ran at 20 mm/s. Speed costs nothing in precision here — the home is the
+point where the input clears on the 2 mm/s creep — but it does set how far an axis slides past
+the point its sensor fires, and §17.8d says that margin is unmeasured. So the search goes to
+50 mm/s with the stop made sharper instead of longer: no S-curve during the search (arming sets
+`SRAMP = 50`), `DECEL` 5000 mm/s², cancel before reading the position, `IDLE` read every fourth
+poll. Estimated slide ≈ 0.5 mm; the simulator (1 ms per command) gives 0.40 mm on both axes.
+**Every Reset now reports the slide it measured** ("past the sensor: X … mm, Y … mm", and in
+Persian in the page log), so the margin question gets data instead of guesses. The move out to
+the stop position runs at the jog speeds (X 500, Y 200 mm/s). Logged first in
+`docs/SAFETY-RESIDUALS.md` (2026-10-18, fourth).
+
+**"A button that stopped exactly on the marker."** The top camera's round-mark tools already
+existed as a three-step setup (`calibrateTopCam`, `teachRefMark`, `visionHome`). They are now one
+button, **🎯 رفتن دقیق روی نشانگر** in the motion tab: top lamp on, go to the recorded marker if
+it is not in view, centre it on the image (≤ 5 mm steps, two agreeing detections each). The
+first press, with the marker in view, calibrates the camera (1 mm in X and Y) and records the
+marker. It **positions only** — the datum stays the sensor home — and reports the marker's
+distance from where it was recorded, i.e. the sensor home's repeatability, measured. A record
+more than 2 mm off is from an older reference and is taken again.
+
+✗ **Found on the way:** `/api/datum/from-mark` called `Set-Datum` without a source, so the datum
+became `corner_manual` and every move after it was refused once sensor homing was on. Fixed
+(source `mark`); the new button does not call it.
+
+⚠ **The top lamp did not light because nothing reached the head board.** Its port on the PC
+(`Ethernet 2`, `192.168.2.100`) reads *Disconnected* — no cable or no power at the board — so
+the nozzles and valves cannot be commanded either. The server used to report the lamp ON
+regardless (unacknowledged UDP); it now checks for a live port on the board's subnet and says
+which port is down. Also seen at 05:02 UTC: the ZMC and the gantry board stopped answering the
+PC at all (ping timed out), and the server disarmed and cleared the datum as designed. Rotation
+and Z lift (owner, 05:27) are head-board commands too, so they share that cause.
+
+✗ **"Nozzle 5's adjustment is not saved; it goes back to its default"** (owner, 05:26). The
+calibration tab's flow — go over the bottom camera, micro-jog the tip to the centre, *save* —
+saved the file without ever turning the jogged position into an offset, so the next visit used
+the factory offset again. Save now sets `offset = bottom camera centre − gantry` for the nozzle
+last taken there (refusing if the selection changed), shows old → new before writing, and
+marks it `bottom camera, centred by the operator`. Nozzle 1 with an imprint offset moves the
+camera centre instead, as wizard step 2b does. The status position is now reported to 0.001 mm
+(one pulse is 0.002 mm); at 0.01 mm the last 10 µm of a micro-jog were thrown away.
+
+### 19 Both velocity ceilings, and why the gantry's gear is already right (2026-10-17)
+
+Owner: *"three thousand revolutions is our speed ceiling"* — the motor's rated speed,
+3000 rpm. ⚖ That is a motor figure, and a step/direction axis has **two** velocity
+ceilings. The lower one wins:
+
+| ceiling | arithmetic |
+|---|---|
+| motor | `rpm / 60 × mm per rev` |
+| controller | `max pulse rate ÷ pulses per mm` |
+
+⚠⚠ **This section first claimed the machine was locked at 100 mm/s, a tenth of the servo.
+That was wrong, and it is corrected here rather than quietly rewritten.** The 100 mm/s
+came from `P1-44/P1-45 = 128/10` and the 5000 pulses/mm of the **bench rail** (§16.3), and
+was carried over to the machine without evidence. The owner then stated (2026-10-17) that
+**all three gantry axes are set to `128/1`**, which is a different machine entirely. The
+error is recorded because a reader acting on the first version would have coarsened the
+gear tenfold for nothing.
+
+#### What `128/1` actually gives
+
+`1 280 000` internal counts per revolution divided by a gear of `128` is **10 000 command
+pulses per motor revolution**. At the rated 3000 rpm — 50 rev/s — the drive therefore wants
+`50 × 10 000` = **500 000 pulses/s**, and the `ZMC`'s line-driver output delivers exactly
+**500 kpps** (§11.2).
+
+✓✓ **The two ceilings coincide exactly, and — the useful part — they coincide for any
+mechanical lead.** Let the lead be `L` mm/rev. The motor ceiling is `50 × L` mm/s. The
+scale is `10 000 / L` pulses/mm, so the controller ceiling is `500 000 ÷ (10 000 / L)`
+= `50 × L` mm/s. Identical, whatever `L` is. **So this gear can be called optimal without
+knowing the machine's lead**, which is exactly the number nobody has measured.
+
+With the 20 mm lead measured on the bench rail, both come to 1000 mm/s and the scale is
+500 pulses/mm — which is what `autorun.bas` already carries, from an independent route.
+
+#### The 17-bit trap, and why it does not apply here
+
+⚠ A reader reaching for the motor's encoder depth at this point gets the wrong answer. The
+`ECMA-C20604RS` is **incremental 17-bit**, 131 072 counts/rev (§ the `ECMA` naming table) —
+and that figure plays **no part** in the gear arithmetic. The drive's own citation settles
+it: *"the `ASDA-A2`'s internal encoder unit is **1 280 000 pulse/rev, fixed**, whatever the
+motor's own encoder bit depth"* (MANUAL §7.6; `P1-44`/`P1-45` at p. 8-69), already recorded
+above in the gear-ratio section. `P1-44/P1-45 = 1 280 000 / P`, so `128/1` gives
+`P = 1 280 000 × 1 / 128` = **10 000**, and `128/10` gives 100 000 — which is exactly the
+figure the bench rail's 2026-10-06 run was read against.
+
+Substituting 131 072 instead would give 1 024 pulses/rev, about 51 kpps at rated speed and
+tenfold headroom, and would make this section's conclusion wrong. It is the motor's number,
+not the drive's.
+
+⚠ This holds because these are **Delta** drives. `P1-44`/`P1-45` do not exist on a `PS100`,
+so the owner setting them on three axes is itself evidence that all three gantry axes are
+Delta — consistent with `CLAUDE.md`'s 2026-10-16 correction, though not a statement of it.
+
+#### Why neither direction is an improvement
+
+* **Coarser** (fewer pulses/mm): the controller gains headroom it cannot use, because the
+  motor still stops at 3000 rpm. No speed, less resolution.
+* **Finer** (more pulses/mm): the pulse rate becomes the limit and the axis falls behind
+  the servo — the bench rail's state.
+
+So `P1-44/P1-45` is **not** a parameter to change on this machine. Modelled in
+`smt_planner::limits::AxisDrive`, which reports which ceiling binds and what a change
+would cost.
+
+⚠ **Which drive sits on X, Y1 and Y2 is worth confirming.** `CLAUDE.md`'s latest dated
+correction (2026-10-16) says the Delta `ASD-A2-0421-L` units are fitted and `ZMC`-driven;
+earlier entries describe `PS100` units. The owner setting `P1-44`/`P1-45` on three axes is
+a Delta parameter on three axes, which supports the 2026-10-16 reading, but it has not been
+stated outright.
+
+⚠ **Velocity is not the number that decides cycle time.** Acceleration is, on the move
+lengths this machine makes: reaching 1000 mm/s within a 50 mm hop needs about 10 m/s², and
+below that the axis never reaches its top speed at all, so the ceiling is not what is
+costing time. `AxisDrive` therefore offers **no** conversion into `MotionLimits` — the
+planner's limits stay non-authoritative until the acceleration is measured on the machine.
+
+### 20 Should the 80 feeders move to the `ZMC`? Not yet, and not alone (2026-10-17)
+
+Owner's question: the feeders hang off the vendor `STM32` gantry board — should the `ZMC`
+take all 80 over?
+
+**It is possible.** The controller has **12 general outputs** on board (plus one per axis),
+which is nowhere near 80 — but its manual's feature list offers CAN expansion to **512
+isolated inputs or outputs** over `ZCAN` with `ZIO` modules (§1.3, §1.4 table, ch. 3). At
+16 outputs a module that is five to seven modules, their power, their panel space and 80
+re-landed feeder wires.
+
+**Three reasons to say not yet.**
+
+1. ⚠⚠ **It removes no controller.** The vendor gantry board also owns the conveyor and its
+   clamp, the vacuum pump and the rail width (§12). Move only the feeders and the board is
+   still there, still on its own link — so the stop still has to reach three controllers
+   over three links, which is the gap `CLAUDE.md` names. The consolidation argument only
+   pays if *everything* on that board moves, and that is a much larger job than 80 wires.
+2. ✓ **The speed gain people expect from this is already available in software.** A feeder
+   advance is `01<n>k` / `01<n>q` to `:1000`, and the vendor boards **never acknowledge
+   anything**. So the host can fire the next feeder's advance and travel to the board in
+   the same breath; nothing about the present wiring forces the wait. If the current code
+   waits, that is a host-side sequencing choice, not a hardware limit.
+3. ⚠ **It is the kind of rewiring that is expensive to get wrong.** 80 circuits, no label
+   convention recorded, on a machine that currently advances feeders correctly.
+
+**What moving them would actually buy**, and it is worth revisiting for: *deterministic*
+timing. On the `ZMC` a feeder output can be fired from the motion program at a position,
+rather than by the host guessing across a `UDP` link with no acknowledgement. That is a
+real gain for a machine running near its limits, and no gain at all for one that has not
+yet placed a part.
+
+⚠ Unchecked if it is ever done: what a feeder solenoid draws against the `ZMC`'s **300 mA**
+per output (§1.3), and whether the feeder coil is 24 V. Neither is in this repository.
+
+**Recorded position:** keep the feeders on the vendor board. Revisit when a measurement
+shows the feeder path is costing cycle time, or as one part of retiring that board whole.
+
+---
+
+## §21 The feeder stroke is host-side time, and it was being paid twice (2026-10-17)
+
+Follows §20, which recorded why the 80 feeders stay on the vendor board. The owner's
+question there was about throughput, and §20's second answer — *the expected speed gain is
+already available in software* — is now built.
+
+### Where the time was going
+
+The pneumatic stroke (`docs/udp-protocol.md` §10.21) is three datagrams with the feeder
+row's own `间隔时间` between them:
+
+```text
+"01" + <feeder> + "k"   →  :1000      solenoid off
+Sleep(间隔时间)
+"01" + <feeder> + "q"   →  :1000      solenoid on
+Sleep(间隔时间)
+"01" + <feeder> + "k"   →  :1000      solenoid off
+```
+
+**Those sleeps belong to the host, not to the board.** The gantry board is `UDP` and
+acknowledges nothing, so no part of the link requires the host to be idle across them. A
+host that waits pays the stroke twice: once in the feeder, and once in a gantry that could
+have been travelling. Over several hundred placements it is the largest single piece of
+avoidable host-side time this project has identified.
+
+⚠⚠ It was also costing something that is not throughput: `webui-server.ps1` ran those
+sleeps on the thread that owns `$listener.GetContext()`, so **`/api/stop` could not be
+served while a feeder advanced**. Logged in `docs/SAFETY-RESIDUALS.md` (2026-10-17, second
+entry), before this section, per the standing rule.
+
+### The scheduling result
+
+`smt_planner::overlap` places each stroke as **late as it can start and still be finished
+on arrival**: `start = max(arrival − stroke, the moment the nozzle last lifted clear of
+that feeder)`. Three outcomes follow, and they are the useful part:
+
+| case | outcome | what it means |
+|---|---|---|
+| the approach move is longer than the stroke | `Hidden { slack_s }` | the stroke costs the run **nothing** |
+| the window is shorter | `Delays { wait_s }` | the machine still waits, and by exactly this much |
+| two picks from the **same** feeder in quick succession | the window opens only at the lift | the second stroke is clamped, never shortened |
+
+`OverlapPlan::still_waiting()` ranks the feeders that still cost time, worst first. That
+list is the actionable output: a feeder near the top either has an interval longer than it
+needs, or sits too close in the route to the placement before it. Nothing is averaged away.
+
+### The rule that makes overlapping safe
+
+A feeder may be stroked at any time **except while a nozzle is inside it**. The clamp is per
+feeder, which is the granularity the hazard has — a tape moves only inside its own feeder,
+so a stroke on feeder 12 is unconstrained by a nozzle down in feeder 13.
+`OverlapPlan::violations()` re-checks the finished schedule against both bounds instead of
+trusting the construction, and a test asserts it is empty for every case in the module.
+
+⚠ The seconds are computed under `MotionLimits`, which is still the placeholder set, so
+`CostBasis` travels with every plan and says the figures **rank** schedules and are not a
+cycle time. The axes' acceleration ceilings measured on the machine are what turn them into
+real seconds — the same measurement §19 and the planner already wait on.
+
+⚠ Unmeasured and carried rather than guessed: how long the tape needs to settle *after* the
+last datagram. `FeederAdvance::settle_s` defaults to zero, which is the vendor's own
+assumption inherited, not a figure established here.
+
+## §22 The datum has a provenance, and one press after power-on (2026-10-17)
+
+§17 established *why* the controller does not know where the gantry is at power-on: the
+`ECMA-C20604RS` encoders are incremental, the `ZMC` keeps its position in volatile count,
+and `autorun.bas` has no home cycle. What it left behind was a workaround — the operator
+ticked a box saying the gantry had been pushed to the rear-right corner, and the server took
+that as the origin.
+
+The home switches are now confirmed on the machine (team note *gantry-home-sensors*: two
+`EE-SX672-WR`, `NPN`, at the right extreme; the upper homes X, the lower homes Y; a
+`MS-324/988` reed switch at the beam's left end is an X travel limit, **not** a home). So the
+workaround can retire. This section records what replaced it and, more usefully, **what the
+machine had to prove before it was allowed to**.
+
+### 22.1 Three ways to know where the gantry is, and they are not interchangeable
+
+A datum now carries `datum_source`:
+
+| source | how it was obtained | worth |
+|---|---|---|
+| `switch_home` | the axis drove onto its own switch and the controller reported the edge | repeatable to the switch's own repeatability |
+| `mark` | the top camera found a taught mark | only valid if the gantry was parked on it and nobody pushed it |
+| `corner_manual` | a person pushed the gantry to a mechanical end and said so | repeatable only as far as the end stops, over an **unmeasured** X stroke |
+
+Before this, all three produced the same fact — "the datum is set" — and every gate in the
+server treated them alike. ⚠⚠ `Test-GantryReady` now **refuses** to move from a
+`corner_manual` datum once switch homing is available, and names the press that fixes it.
+A silent fallback to the worse reference is how an operator comes to believe the machine
+homed itself when it did not.
+
+### 22.2 The input check: why a sensor proves itself on the wire
+
+Homing is not switched on by a setting anyone can type into `machine-state.json`.
+`/api/io/datum-check` reads every input as a baseline, the operator triggers that one sensor
+by hand on the machine, and the server reads again. Confirmation is granted **only if exactly
+one input changed and it is the input named for that axis**. Two inputs changing proves
+nothing and is refused; the wrong input changing reports which input the sensor is actually
+on, which is the more useful answer anyway. Both axes confirmed, the server writes
+`homing.method = "switch"` itself.
+
+The reason is the hazard and not tidiness. ⚠⚠ **A homing search on this machine is an
+unbounded move.** `P2-15 = P2-16 = P2-17 = 0` on the Delta drives (§9.4) and the `ZMC`'s
+inputs define no limit, so the only bound on the search is the travel-and-time limit in
+`Invoke-AxisDatum` — software, in the same host that would be at fault for the wrong input
+number. A figure typed into a config file is not evidence for an unbounded move. A figure the
+controller was **seen** to change is. The whole check is read-only: `/api/io/inputs` and two
+samples of it.
+
+### 22.3 What is deliberately not automatic
+
+⚠ **The homing cycle does not start by itself at boot**, and this is a decision, not an
+omission. An unbounded move with nobody at the machine is the one thing this project must not
+ship. What the software does instead is make the press *required* — a banner above every tab
+states what the machine knows about its own position and stays up until a datum exists, and
+the move gates refuse without one — and *sufficient*: one `/api/datum/reset` homes both axes
+or refuses, and never falls back.
+
+### 22.4 Residuals this does not retire
+
+- ⚠⚠ Homing moves Y1 and Y2 together on **one** switch. It homes the gantry; it does not
+  square it, and **racking stays undetected** — no sensor on the left Y side, and nothing
+  compares the two counts (§3).
+- ⚠ No second sensor at either opposite end, so neither axis has a hardware-enforced travel
+  limit, homed or not. The `MS-324/988` is one end of one axis and is read as a limit input,
+  not as a home.
+- ⚠ `500 pulses/mm` is still unverified with a ruler on this machine (§19), so a homed
+  position is an exact count in an unverified unit.
+- ⚠ `x_at_home_mm` and `y_at_home_mm` are still `0.0`. The owner's measurement — the distance
+  from each mechanical end to where that sensor first fires, **labelled by axis** — is what
+  fills them; a swap is about 22 mm.
+- ⚠ The `DATUM()` mode numbers are unverified on this unit.
+
+Logged in `docs/SAFETY-RESIDUALS.md` (2026-10-17, third entry) first, per `CLAUDE.md`.

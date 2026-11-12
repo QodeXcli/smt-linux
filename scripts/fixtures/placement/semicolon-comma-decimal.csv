@@ -1,0 +1,4 @@
+Ref;Val;Package;PosX;PosY;Rot;Side
+C1;100n;0603;45,2;-31,75;90;top
+R1;10k;0603;60,3;-40;180;Top
+U1;STM32;LQFP48;70,125;-50,5;270;Bottom

@@ -1,0 +1,101 @@
+{
+  "schema": "part_session_contract/1",
+  "what": "The shapes of /api/v2 part sessions (vision_session part, part_turns, part_verify; camera_service C7): what a begin, a sample and a finish answer contain, and what a refusal contains. scripts/test_camera_v2.py validates the answers the service really gives against this file.",
+  "notation": {
+    "int": "an integer (a JSON number with no fraction; a boolean is not one)",
+    "number": "a finite number (integer or float; a boolean is not one)",
+    "str": "a string",
+    "bool": "true or false",
+    "null": "null",
+    "list": "any JSON array",
+    "object": "any JSON object",
+    "any": "anything",
+    "a|b": "either a or b, each in this notation",
+    "true / false": "that exact JSON literal",
+    "{\"enum\": [...]}": "one of the listed JSON values",
+    "{\"list_of\": T}": "a JSON array whose every item has the shape T",
+    "{...} as an object": "a JSON object; every key listed must be present with its shape; keys not listed are allowed"
+  },
+  "begin": {
+    "request": {
+      "kind": {"enum": ["part", "part_turns", "part_verify"]},
+      "params": {"nozzle": "int", "pkg": {"enum": ["0201", "0402", "0603"]}, "target_deg": "number", "executor": {"enum": ["page", "server"]}},
+      "status": "object",
+      "calib": "object"
+    },
+    "answer_ok": {
+      "ok": {"enum": [true]},
+      "session_id": "str",
+      "kind": {"enum": ["part", "part_turns", "part_verify"]},
+      "record_kind": "str|null",
+      "disposition": {"enum": ["evidence", "record", "report"]},
+      "executor": "str|null",
+      "cam": {"enum": ["bottom"]},
+      "stage": "str",
+      "steps": {"list_of": {"op": {"enum": ["moveto", "z", "r", "wait", "light", "measure"]}, "i": "int", "why_fa": "str"}},
+      "next_i": "int|null",
+      "envelope": {"moves": "int", "measures": "int", "nozzle_down": "int|null", "z_known": "bool", "z_unknown": "list"}
+    },
+    "answer_refused": {"ok": {"enum": [false]}, "reason": "str", "detail": "object", "abort": "bool"}
+  },
+  "sample": {
+    "request": {"i": "int", "status": "object"},
+    "answer_ok": {
+      "ok": {"enum": [true]},
+      "live": "object",
+      "frames": "int",
+      "seq": "int",
+      "seqs": {"list_of": "int"},
+      "frame_num": "int|null",
+      "age_ms": "number|null",
+      "serial": "str|null",
+      "image": {"w": "int", "h": "int"},
+      "spread_px": "number",
+      "elapsed_ms": "number",
+      "frame_ts": {"list_of": {"seq": "int", "frame_num": "int|null", "host_ts": "int|null", "age_ms": "number|null"}}
+    },
+    "answer_refused": {"ok": {"enum": [false]}, "reason": "str", "detail": "object", "abort": "bool"}
+  },
+  "finish": {
+    "part": {
+      "ok": {"enum": [true]},
+      "session_id": "str",
+      "kind": {"enum": ["part"]},
+      "disposition": {"enum": ["evidence"]},
+      "verdict": {"enum": ["ok", "reject"]},
+      "reason": "str|null",
+      "detail": "object",
+      "r_steps": "int|null",
+      "gantry_add_mm": "list|null",
+      "rotate_deg_actual": "number|null",
+      "sigma_um": "number|null",
+      "evidence_ids": {"record": "str", "images": {"list_of": "str"}},
+      "result": {"kind": {"enum": ["part"]}, "verdict": {"enum": ["ok", "reject"]}, "nozzle": "int", "pkg": "str", "k_r_assumed": "bool", "r_steps_at_check": "int|null", "scale_source": {"enum": ["gantry_commanded"]}}
+    },
+    "part_turns": {
+      "ok": {"enum": [true]},
+      "session_id": "str",
+      "kind": {"enum": ["r_cal"]},
+      "record_id": "str",
+      "result": {"k_r": "number|null", "angle_rms_deg": "number|null", "closure_deg": "number|null", "backlash_deg": "number|null", "centre_repeat_um": "number"},
+      "verdict": {"level": {"enum": ["ok", "warn", "fail"]}, "checks": "list"},
+      "activated": "bool",
+      "active": "object",
+      "images": "list",
+      "evidence": "list"
+    },
+    "part_verify": {
+      "ok": {"enum": [true]},
+      "session_id": "str",
+      "kind": {"enum": ["part_verify"]},
+      "disposition": {"enum": ["report"]},
+      "verdict": {"enum": ["report"]},
+      "reason": {"enum": [null]},
+      "detail": "object",
+      "result": {"rotate_residual_deg": "number", "centre_residual_um": "number", "xy_residual_um": "number", "gantry_add_mm": "list", "r_steps": "int"}
+    }
+  },
+  "refusals_new": ["r_cal_missing", "part_move_too_large", "nozzle_not_measured", "no_bottom_map"],
+  "verdict_values": {"part": ["ok", "reject"], "part_turns": ["ok", "warn", "fail"], "part_verify": ["report"]},
+  "residuals": "A part session moves the gantry and turns and lowers a nozzle by belief: the E-stop is single-channel and needs a person, there is no EDM and no guard interlock, racking is undetected, no drive enforces a travel limit, and the boards acknowledge nothing (docs/SAFETY-RESIDUALS.md, 2026-10-20 and 2026-10-21, 0201 C7). The contract describes answers; it grants no motion."
+}

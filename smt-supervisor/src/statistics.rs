@@ -315,6 +315,9 @@ mod tests {
             active_faults: BTreeSet::new(),
             outcome,
             result_error: ResultError::not_determined(),
+            // Statistics are counted from outcomes, not from pictures, so these
+            // fixtures archive none.
+            images: Vec::new(),
         }
     }
 

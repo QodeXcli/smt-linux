@@ -3852,3 +3852,106 @@ now says.
 
 ⚠ And the hypothesis test is **unaffected**: "the board reports nothing after a reset" fails
 if *any* of the three arrives, and none of them arriving is the finding either way.
+
+### 10.40 The server's listener on UDP 6666: what it keeps, and what it never does (2026-10-20)
+
+Production-cycle plan step 8, in `webui-server.ps1`. Both vendor boards send their reports to this
+PC's UDP 6666 (§10.31). Until this step the server opened 6666 only inside a head reset, so a
+report sent between resets was lost, and the first correction of it drained the socket only from
+the main thread. The listener now opens 6666 when the server starts, in a runspace of its own
+(`$boardRxWorker`), and keeps every report with its sender, the time it took it, and a sequence
+number.
+
+**One socket, bound exclusively.** `UdpClient(InterNetwork)`, `ExclusiveAddressUse = $true`, no
+address reuse, a 50 ms receive timeout and a 1 MB receive buffer. While another program holds
+6666, the bind fails and the listener tries again every second; the status says why
+(`boards.problem_code`: `port_held`, `port_denied`, `bind_failed`, `socket_failing`, `not_started`,
+`binding`, `stalled`). ⚠ **The vendor's own software holds the same port**, so the two cannot run
+at once: while it is open, this server hears nothing, and the head reset and Reset are refused
+before any frame (`board_reports_unbound`).
+
+**Attribution is by source address, and only by it.** `$HeadIp` is the head board, `$GantryIp` the
+gantry board, and anything else is `foreign`: counted, its last text and address kept, never queued
+and never used. A report is never attributed by its content. ⚠ Nothing authenticates a UDP source
+address: a device on either board's subnet that sends from that board's address is taken for it.
+
+**What each text is** (`ConvertFrom-BoardReport`, case-sensitive, a pure function):
+
+| text | kind | from | kept as |
+|---|---|---|---|
+| `t` | `heartbeat` | either | counted, never queued |
+| `x,<X>,<Y>,s` | `gantry_pos` | gantry | counted, the latest kept; the vendor board's own counters, ⚠ never the gantry's position (the ZMC drives X, Y1 and Y2) |
+| `z,<pulses>,s` | `z_pos` | either | queued; the head's is paired in the Z log |
+| `z1` … `z12` | `z_home` | either | queued; the head reset counts the head's |
+| `P`, `p` | `reset_done` | **head only** | queued; from the gantry it is a `word` |
+| `ok` / `OK` | `link_up` | gantry / head | queued; the board's link-up (§10.38), shown as `restarted_at` |
+| `x+` `x-` `y+` `y-` | `limit` | either | queued |
+| `B` | `motion_end` | either | queued |
+| `k` `d` `f` `jt` | `feeder_marker` | either | queued |
+| `KK` | `start_request` | either | queued, counted, recorded; ⚠ **never acted on** |
+| `by` | `widen_request` | either | queued, counted, recorded; ⚠ **never acted on** |
+| `bc` | `outputs_request` | either | queued, counted, recorded; ⚠ **never acted on** |
+| anything else | `word` | either | queued |
+
+`KK` is the vendor's start command (§10.34), `by` asks for the rails to widen and `bc` for the
+outputs. The vendor's software moves the machine on them. **This server does not**: no code that
+names them can send a frame (`scripts/test_board_reports.ps1` §7), and each is recorded as
+`board.motion_token` (`KK`, `by`) or `board.report` (`bc`) with `acted_on` false, so a board asking for
+motion is seen.
+
+**The queues.** One per board, 4096 deep, oldest dropped first and counted per board (`dropped`), so
+a flood from one board cannot evict the other's reports. The main loop takes them in at every pass
+(`Update-BoardReports`, from `Invoke-MachineTick`) and the head reset's wait takes them in directly
+(`Read-HeadReport`). Each take is bounded to 256 reports, the oldest first by sequence number across
+both boards, and the rest stay queued for the next pass: the request thread serves no STOP while it
+takes reports in, so one take costs a STOP at most one batch (in one run of
+`scripts/test_board_reports.ps1` under pwsh 7 on the build machine, 15 ms for the first take of a full
+2 x 4096 backlog and 74 ms for the slowest of its 32; the whole backlog in one take, as the first
+correction did it, took 352 ms there and 903 ms in the review's run; ⚠ none of this is measured under
+Windows PowerShell 5.1 on the machine PC). A report's time stamp is the listener's, taken when it arrived, so a
+report taken in a pass later is still timed by when it came. ⚠ The operating system can still drop a
+datagram unseen, but only when more than the 1 MB receive buffer arrives while the listener's thread is
+not running; the listener does not wait on the main thread.
+
+**The head reset reads only the head's reports, and only new ones.** `Invoke-HeadInit` takes the
+newest sequence number before its first frame, and counts only `z<n>` and `P`/`p` received after it
+and from `$HeadIp`. A `p` from the gantry board can no longer complete a head reset, and a `P` left
+over from an earlier reset cannot either. ⚠ §10.39 still stands: which token answers `101w` is not
+established. The server accepts `P` or `p` from the head as the end of the reset because the plan
+names both. The first on-machine head reset after this step shows what actually arrives after
+`101w`, in three places: the reset's result and its `head.reset` journal row carry `reset_token` (the
+text that ended it, `P` or `p`, or `""`), `heard` (every report from the head's address it read, in
+order, 64 kept) and `since_seq`; `GET /api/board-reports` carries `recent.head` and `recent.gantry`,
+each board's newest 64 reports (not the position stream or the heartbeats) with `seq`, `mono_ms`,
+`utc`, `ip`, `port`, `kind` and `text`, oldest first; and `GET /api/head/z-log` gives the `101w`'s own
+`seq`, so every report numbered above it arrived after it was sent. A gantry `p`, if one comes, shows
+in `recent.gantry` with the gantry's address. The listener refuses the reset the same way while it
+holds 6666 and has stopped reading it (`stalled`); that refusal says the port is bound but not read.
+
+**The Z log** (`GET /api/head/z-log`). Every Z frame `Move-NozzleZ` handed to the network, the head
+reset's `101w` when it was, and every stop's `106r` that was (`Get-ZLogStamp`: each command's time and
+number are read just **before** its frame is sent, so every report the frame causes has a later time and
+a larger `seq`; a frame that did not leave is never logged, and a `101w` that did not leave is said so in
+the reset's result, `ok` false, `code` `head_reset_not_sent`, and it writes no lift state). A Z move whose frame
+did not leave is still answered as sent, and its height is still recorded: that is open for hamed (`docs/SAFETY-RESIDUALS.md`,
+2026-10-20, step 8, review 3). The reset's eight parameter frames and eight nozzle-output frames are each checked, and one that did not
+leave is named in the reset's message; the reset still runs (review 3: refusing it is a decision for hamed). The
+stop's `106r` is written after the stop's last board frame, so it
+delays none of them. The head's `z,<pulses>,s` and `D` (a `word`) reports are paired to the newest command
+whose stamp is earlier than each one's **arrival** (the listener's time stamp, not the time the main thread
+took it in). A lift's report after a STOP is therefore paired with the `106r` and timed from it.
+⚠ **The pairing is by time only**: `z,<pulses>,s` names no nozzle, so which lift spoke is a guess
+whenever two Z commands are close together. It is a record. Nothing is decided from it, and a report
+is not proof of a height.
+
+**What the status shows** (`/api/status` `boards`, and `GET /api/board-reports`): whether 6666 is bound
+and why not; per board, the count, the age of the last report, the rate over the last second or more,
+the last non-stream word and its kind, `restarted_at` (the last link-up word), and the drops; the
+foreign senders; the motion tokens with `acted_on` false. `GET /api/board-reports` adds `recent`,
+above; `/api/status` does not carry it, to keep the page's poll small.
+
+⚠ None of this is a safety function, and none of it changes the machine's protection: a
+single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock;
+no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards
+acknowledge nothing, so a report is what a board said and never proof that anything moved; and the
+effect of `106r` on a Z lift is unproven.

@@ -19,6 +19,37 @@ fn fixtures() -> PathBuf {
 }
 
 #[test]
+fn the_contracts_feeder_snapshot_agrees_with_the_real_export_column_for_column() {
+    // `smt_contract::migration::legacy_snapshot` is typed by hand from the reverse-engineering
+    // report and is a profile-freeze input. It once held the pick height in the angle's place
+    // and the angle in the height's; this pins every slot it carries to the parsed export.
+    let files = load_dir(fixtures()).expect("the fixture directory loads");
+    let feeders = files.feeders.expect("fdsj.txt present");
+    let snapshot = smt_contract::migration::legacy_snapshot().expect("the snapshot is valid");
+    assert!(!snapshot.feeders.is_empty());
+    for row in &snapshot.feeders {
+        let slot = row.slot.value;
+        let parsed = feeders
+            .slots
+            .iter()
+            .find(|s| s.index == slot)
+            .unwrap_or_else(|| panic!("slot {slot} of the snapshot is absent from the export"));
+        assert_eq!(row.x.value(), parsed.x_mm, "slot {slot} x");
+        assert_eq!(row.y.value(), parsed.y_mm, "slot {slot} y");
+        assert_eq!(
+            Some(row.angle_comp.value()),
+            parsed.angle_comp_deg,
+            "slot {slot} angle compensation"
+        );
+        assert_eq!(
+            Some(row.pick_height_legacy.value()),
+            parsed.pick_height_legacy_mm,
+            "slot {slot} pick height"
+        );
+    }
+}
+
+#[test]
 fn the_real_files_load_and_agree_with_the_owners_machine() {
     let files = load_dir(fixtures()).expect("the fixture directory loads");
 
@@ -28,7 +59,16 @@ fn the_real_files_load_and_agree_with_the_owners_machine() {
     let slot1 = &feeders.slots[0];
     assert_eq!(slot1.x_mm, -534.04);
     assert_eq!(slot1.y_mm, -405.19);
-    assert_eq!(slot1.z_mm, 0.0, "feeder Z is an offset and is uniformly zero");
+    // Row 1 is `1,,,-534.04,-405.19,0,-15,50`: under the vendor grid's names that is no
+    // angle compensation, a pick height of -15 in the old Z frame, and a 50 ms interval.
+    assert_eq!(slot1.angle_comp_deg, Some(0.0), "column 5 is 角度补偿");
+    assert_eq!(slot1.pick_height_legacy_mm, Some(-15.0), "column 6 is 取料高度");
+    assert_eq!(slot1.interval_ms, Some(50.0), "column 7 is 间隔时间");
+    // Across the whole export: the compensation is zero on every lane and every negative
+    // number sits in the height column, so nothing that reads the angle gets a Z height.
+    assert!(feeders.slots.iter().all(|s| s.angle_comp_deg == Some(0.0)));
+    assert!(feeders.slots.iter().all(|s| s.pick_height_legacy_mm.is_some_and(|h| h < 0.0)));
+    assert!(feeders.slots.iter().all(|s| s.interval_ms.is_some_and(|t| t > 0.0)));
 
     // 12 head rows, of which 7 are fitted.
     let nozzles = files.nozzles.expect("xzsj.txt present");

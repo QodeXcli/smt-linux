@@ -1,0 +1,941 @@
+{
+ "board_accept": {
+  "board": {
+   "convention": {
+    "n": 3,
+    "near90": 0,
+    "suspect": false
+   },
+   "counts": {
+    "expected": 3,
+    "fail": 0,
+    "not_inspected": 0,
+    "pass": 3,
+    "unknown": 0
+   },
+   "failed": [],
+   "not_inspected": [],
+   "schema": "smt-aoi/1",
+   "stale": [],
+   "unexpected": [],
+   "unknown": [],
+   "verdict": "accept"
+  },
+  "job": "job_b",
+  "ok": true,
+  "t": 1793170596.6941137
+ },
+ "board_reject": {
+  "board": {
+   "convention": {
+    "n": 3,
+    "near90": 0,
+    "suspect": false
+   },
+   "counts": {
+    "expected": 4,
+    "fail": 1,
+    "not_inspected": 0,
+    "pass": 3,
+    "unknown": 0
+   },
+   "failed": [
+    {
+     "code": "missing",
+     "k": 1,
+     "ref": "R210"
+    }
+   ],
+   "not_inspected": [],
+   "schema": "smt-aoi/1",
+   "stale": [],
+   "unexpected": [],
+   "unknown": [],
+   "verdict": "reject"
+  },
+  "job": "job_b",
+  "ok": true,
+  "t": 1793170599.1606562
+ },
+ "board_review": {
+  "board": {
+   "convention": {
+    "n": 3,
+    "near90": 0,
+    "suspect": false
+   },
+   "counts": {
+    "expected": 4,
+    "fail": 0,
+    "not_inspected": 1,
+    "pass": 3,
+    "unknown": 0
+   },
+   "failed": [],
+   "not_inspected": [
+    {
+     "k": 1,
+     "ref": "NEVER"
+    }
+   ],
+   "schema": "smt-aoi/1",
+   "stale": [],
+   "unexpected": [],
+   "unknown": [],
+   "verdict": "review"
+  },
+  "job": "job_b",
+  "ok": true,
+  "t": 1793170596.6945477
+ },
+ "capture_ok": {
+  "job": "job_a",
+  "k": 1,
+  "key": "R101__1",
+  "ok": true,
+  "picture": {
+   "J_px_per_mm": [
+    [
+     34.48275862068966,
+     0.0
+    ],
+    [
+     0.0,
+     34.48275862068966
+    ]
+   ],
+   "box": {
+    "h": 300,
+    "w": 300,
+    "x0": 20,
+    "y0": 20
+   },
+   "bytes": 48138,
+   "cam_offset_mm": null,
+   "exposure": 5000.0,
+   "frame_nums": [
+    26,
+    27,
+    28
+   ],
+   "frame_seqs": [
+    26,
+    27,
+    28
+   ],
+   "gain": 0.0,
+   "h": 340,
+   "iso": "2026-10-28T06:56:03Z",
+   "job": "job_a",
+   "k": 1,
+   "key": "R101__1",
+   "part": {
+    "L": 1.6,
+    "W": 0.8,
+    "pkg": "0603",
+    "term": 0.3
+   },
+   "ref": "R101",
+   "role": "ref",
+   "schema": "smt-aoi-picture/1",
+   "serial": "TOP-0001",
+   "settle": {
+    "elapsed_ms": 27.0,
+    "frames": 3,
+    "judged": 2,
+    "spread_px": 0.0042,
+    "tol_px": 0.15
+   },
+   "sha256": "b1d9e4341a40b3284b76b117af99ed80587c74a8fbce01195fac81e36599cd01",
+   "t": 1793170563.640169,
+   "target_mm": null,
+   "w": 340
+  },
+  "ref": "R101",
+  "role": "ref"
+ },
+ "inspect_fail": {
+  "code": "missing",
+  "evidence": {
+   "id": "aoi_part-30b959dd1ff0300c",
+   "post": "d5075a9cfdeac81284617a9ff80a859b8b6d3c6a6881f5d30d50463c4d1bdd8e",
+   "ref": "1b6fdbd82cf2aca69d65a1bb0653522b2302d65db04c594df7613b02c2fdc88a"
+  },
+  "job": "job_a",
+  "key": "R102__1",
+  "ok": true,
+  "result": {
+   "angle": null,
+   "cam_offset_source": "none",
+   "capture": {
+    "post": {
+     "exposure": 5000.0,
+     "frame_seqs": [
+      849,
+      850,
+      851
+     ],
+     "gain": 0.0,
+     "settle": {
+      "elapsed_ms": 20.7,
+      "frames": 3,
+      "judged": 2,
+      "spread_px": 0.008,
+      "tol_px": 0.15
+     },
+     "sha256": "6a714f79708c5ced6f9e2040122804c55ab5c578b52e64c3f65b0aa6b4e72ed0",
+     "t": 1793170567.0606976
+    },
+    "ref": {
+     "exposure": 5000.0,
+     "frame_seqs": [
+      831,
+      832,
+      833
+     ],
+     "gain": 0.0,
+     "settle": {
+      "elapsed_ms": 22.0,
+      "frames": 3,
+      "judged": 2,
+      "spread_px": 0.0133,
+      "tol_px": 0.15
+     },
+     "sha256": "ee87c677ca753061dd2c16c523c881fe2548329069a8b67129a2ac2e29c7d1b0",
+     "t": 1793170566.9858215
+    }
+   },
+   "checks": {
+    "presence": "bad"
+   },
+   "code": "missing",
+   "elapsed_ms": 1682.7,
+   "evidence": {
+    "change_rms_dn": 1.09,
+    "contrast_dn": 8.79,
+    "decoy_change_rms_dn": 1.1,
+    "decoy_max": 0.0,
+    "decoys": 8,
+    "ratio": 0.0,
+    "sigma_d_dn": 1.469,
+    "thresholds": {
+     "absent_ratio": 1.25,
+     "contrast_dn": 6.0,
+     "ratio": 2.0,
+     "z": 100.0
+    },
+    "z": 0.0
+   },
+   "k": 1,
+   "notes": [],
+   "offset_mm": null,
+   "pkg": "0603",
+   "present": false,
+   "ref": "R102",
+   "registration": {
+    "converged": true,
+    "du": -0.00031761280584561506,
+    "dv": 0.0006625951663303969,
+    "gain": 0.9984959186743393,
+    "n_used": 69165,
+    "noise_dn": 1.3352,
+    "offset": 0.19424710652313237,
+    "ok": true,
+    "peak": 0.6618,
+    "ratio": 42.668,
+    "rms_dn": 1.0834,
+    "shift_se_px": 0.002,
+    "sigma_dn": 1.4694,
+    "structure": 1.1,
+    "textured": true,
+    "why": null
+   },
+   "schema": "smt-aoi/1",
+   "size": null,
+   "tol": {
+    "ang_deg": 5.0,
+    "pos_mm": 0.2,
+    "size_rel": 0.12
+   },
+   "verdict": "fail"
+  },
+  "verdict": "fail"
+ },
+ "inspect_pass": {
+  "code": "ok",
+  "evidence": {
+   "id": "aoi_part-7531b110f7a6177e",
+   "post": "77a2b6fe1a6cf59fee88aa34416225598c5ad59469dda5028ce73875f3d0d2db",
+   "ref": "1f58554ee986cc933c0e093c2f928fb89707fc7d37bbc9916bce37a0b35d99ee"
+  },
+  "job": "job_a",
+  "key": "R101__1",
+  "ok": true,
+  "result": {
+   "angle": {
+    "error_deg": -0.007,
+    "expected_deg": 0.0,
+    "measured_deg": -0.007,
+    "period_deg": 180.0,
+    "sigma_deg": 0.125
+   },
+   "cam_offset_source": "none",
+   "capture": {
+    "post": {
+     "exposure": 5000.0,
+     "frame_seqs": [
+      278,
+      279,
+      280
+     ],
+     "gain": 0.0,
+     "settle": {
+      "elapsed_ms": 23.2,
+      "frames": 3,
+      "judged": 2,
+      "spread_px": 0.0079,
+      "tol_px": 0.15
+     },
+     "sha256": "fbbf7abdd845d865bd6fb47bc8eb67ffc1625be7edab5a43844a98aaa611576f",
+     "t": 1793170564.685924
+    },
+    "ref": {
+     "exposure": 5000.0,
+     "frame_seqs": [
+      46,
+      47,
+      48
+     ],
+     "gain": 0.0,
+     "settle": {
+      "elapsed_ms": 24.2,
+      "frames": 3,
+      "judged": 2,
+      "spread_px": 0.0026,
+      "tol_px": 0.15
+     },
+     "sha256": "b1d9e4341a40b3284b76b117af99ed80587c74a8fbce01195fac81e36599cd01",
+     "t": 1793170563.7217686
+    }
+   },
+   "checks": {
+    "angle": "ok",
+    "position": "ok",
+    "presence": "ok",
+    "shape": "ok",
+    "size": "ok"
+   },
+   "code": "ok",
+   "elapsed_ms": 1555.1,
+   "evidence": {
+    "bin": 1,
+    "contrast_dn": 67.55,
+    "decoy_max": 0.0,
+    "decoys": 8,
+    "edge_sigma_px": 0.622,
+    "ratio": 117308.44,
+    "residual_ratio": 0.6,
+    "sigma_d_dn": 1.473,
+    "thresholds": {
+     "absent_ratio": 1.25,
+     "contrast_dn": 6.0,
+     "ratio": 2.0,
+     "z": 100.0
+    },
+    "z": 2932710.9
+   },
+   "k": 1,
+   "notes": [],
+   "offset_mm": {
+    "cam": [
+     0.0,
+     0.0
+    ],
+    "r": 0.0001,
+    "sigma": 0.0017,
+    "sigma_x": 0.0017,
+    "sigma_y": 0.0017,
+    "x": -0.0,
+    "y": -0.0001
+   },
+   "pkg": "0603",
+   "present": true,
+   "ref": "R101",
+   "registration": {
+    "converged": true,
+    "du": 0.0001260421077815989,
+    "dv": 0.00033963667921864404,
+    "gain": 0.9989347912572275,
+    "n_used": 69165,
+    "noise_dn": 1.3232,
+    "offset": 0.11395323523743073,
+    "ok": true,
+    "peak": 0.6756,
+    "ratio": 49.955,
+    "rms_dn": 1.0745,
+    "shift_se_px": 0.0017,
+    "sigma_dn": 1.4731,
+    "structure": 1.113,
+    "textured": true,
+    "why": null
+   },
+   "schema": "smt-aoi/1",
+   "size": {
+    "len_mm": 1.602,
+    "len_nominal_mm": 1.6,
+    "sigma_len_mm": 0.0001,
+    "sigma_wid_mm": 0.0001,
+    "wid_mm": 0.7989,
+    "wid_nominal_mm": 0.8
+   },
+   "tol": {
+    "ang_deg": 5.0,
+    "pos_mm": 0.2,
+    "size_rel": 0.12
+   },
+   "verdict": "pass"
+  },
+  "verdict": "pass"
+ },
+ "inspect_unknown": {
+  "code": "registration_failed",
+  "evidence": {
+   "id": "aoi_part-582451008c62d3b1",
+   "post": "5f50f354cce0f4c1f00b1035cd28b734f48434965178135f88bea315c33d7693",
+   "ref": "5f50f354cce0f4c1f00b1035cd28b734f48434965178135f88bea315c33d7693"
+  },
+  "job": "job_flat",
+  "key": "FLAT1__1",
+  "ok": true,
+  "result": {
+   "angle": null,
+   "cam_offset_source": "none",
+   "capture": {
+    "post": {
+     "exposure": 5000.0,
+     "frame_seqs": [
+      3355,
+      3356,
+      3357
+     ],
+     "gain": 0.0,
+     "settle": {
+      "elapsed_ms": 19.9,
+      "frames": 3,
+      "judged": 0,
+      "spread_px": 0.0,
+      "tol_px": 0.15
+     },
+     "sha256": "8a616d38d69844956c83de0275631ae5121936e5c565fb59f2cb902ce90c4479",
+     "t": 1793170577.4986196
+    },
+    "ref": {
+     "exposure": 5000.0,
+     "frame_seqs": [
+      3337,
+      3338,
+      3339
+     ],
+     "gain": 0.0,
+     "settle": {
+      "elapsed_ms": 23.8,
+      "frames": 3,
+      "judged": 0,
+      "spread_px": 0.0,
+      "tol_px": 0.15
+     },
+     "sha256": "8a616d38d69844956c83de0275631ae5121936e5c565fb59f2cb902ce90c4479",
+     "t": 1793170577.4247077
+    }
+   },
+   "checks": null,
+   "code": "registration_failed",
+   "elapsed_ms": 39.4,
+   "evidence": null,
+   "k": 1,
+   "notes": [
+    "the reference could not be registered onto the new picture: poor_fit"
+   ],
+   "offset_mm": null,
+   "pkg": "0603",
+   "present": null,
+   "ref": "FLAT1",
+   "registration": {
+    "converged": true,
+    "du": 5.711431327881655e-12,
+    "dv": 2.5863089447852872e-11,
+    "gain": 1.0,
+    "n_used": 69165,
+    "noise_dn": 0.0,
+    "offset": 0.0,
+    "ok": false,
+    "peak": 1.0,
+    "ratio": 30857718.767,
+    "rms_dn": 0.0,
+    "shift_se_px": 0.0,
+    "sigma_dn": 0.0,
+    "structure": null,
+    "textured": true,
+    "why": "poor_fit"
+   },
+   "schema": "smt-aoi/1",
+   "size": null,
+   "tol": {
+    "ang_deg": 5.0,
+    "pos_mm": 0.2,
+    "size_rel": 0.12
+   },
+   "verdict": "unknown"
+  },
+  "verdict": "unknown"
+ },
+ "job_with_board": {
+  "board": {
+   "expected": [
+    {
+     "k": 1,
+     "ref": "R200"
+    },
+    {
+     "k": 1,
+     "ref": "R201"
+    },
+    {
+     "k": 1,
+     "ref": "R202"
+    },
+    {
+     "k": 1,
+     "ref": "R210"
+    }
+   ],
+   "iso": "2026-10-28T06:56:41Z",
+   "job": "job_b",
+   "schema": "smt-aoi-board/1",
+   "software": {
+    "cv2": "5.0.0",
+    "numpy": "2.5.3",
+    "python": "3.13.16",
+    "schema": "smt-aoi/1",
+    "sha256": {
+     "aoi_core.py": "bec877e8ed574ff2205d1b6a2e5f2ada2f4ed3c23b74e3ec2257b7cd71bae220",
+     "camera_service.py": "d5d62fbd6003bfb5bfc99b6f43a830c24f45cb0acb9bc47e15b7bc761d7f5ccb"
+    }
+   },
+   "t": 1793170601.424603,
+   "verdict": {
+    "convention": {
+     "n": 4,
+     "near90": 0,
+     "suspect": false
+    },
+    "counts": {
+     "expected": 4,
+     "fail": 0,
+     "not_inspected": 0,
+     "pass": 4,
+     "unknown": 0
+    },
+    "failed": [],
+    "not_inspected": [],
+    "schema": "smt-aoi/1",
+    "stale": [],
+    "unexpected": [],
+    "unknown": [],
+    "verdict": "accept"
+   }
+  },
+  "job": "job_b",
+  "meta": {
+   "h": 340,
+   "iso": "2026-10-28T06:56:31Z",
+   "job": "job_b",
+   "schema": "smt-aoi-job/1",
+   "serial": "TOP-0001",
+   "t": 1793170591.1831746,
+   "w": 340
+  },
+  "ok": true,
+  "pictures": {
+   "R200__1": {
+    "post": {
+     "exposure": 5000.0,
+     "gain": 0.0,
+     "k": 1,
+     "ref": "R200",
+     "settle": {
+      "elapsed_ms": 25.1,
+      "frames": 3,
+      "judged": 2,
+      "spread_px": 0.01,
+      "tol_px": 0.15
+     },
+     "sha256": "5d9de0ee4e1ce1d5f51db7695562210dc3a67ba6f655c051ccc97ccf484c8e41",
+     "t": 1793170591.2633371
+    },
+    "ref": {
+     "exposure": 5000.0,
+     "gain": 0.0,
+     "k": 1,
+     "ref": "R200",
+     "settle": {
+      "elapsed_ms": 23.8,
+      "frames": 3,
+      "judged": 2,
+      "spread_px": 0.0075,
+      "tol_px": 0.15
+     },
+     "sha256": "e9684e8a17c62f3c19d24a0d75825aa24ccd3695a59a3df25358fb1256cfb05e",
+     "t": 1793170591.1831746
+    }
+   },
+   "R201__1": {
+    "post": {
+     "exposure": 5000.0,
+     "gain": 0.0,
+     "k": 1,
+     "ref": "R201",
+     "settle": {
+      "elapsed_ms": 24.9,
+      "frames": 3,
+      "judged": 2,
+      "spread_px": 0.0046,
+      "tol_px": 0.15
+     },
+     "sha256": "3831ef11c5d6818ea351635d1b8f9a624ee01d27accd5896f091a09bb15cea7b",
+     "t": 1793170593.077075
+    },
+    "ref": {
+     "exposure": 5000.0,
+     "gain": 0.0,
+     "k": 1,
+     "ref": "R201",
+     "settle": {
+      "elapsed_ms": 26.7,
+      "frames": 3,
+      "judged": 2,
+      "spread_px": 0.0092,
+      "tol_px": 0.15
+     },
+     "sha256": "15530b43e659d4ea5e2e611db10bad89c378c94389cded3fb4124b52e1dc29c3",
+     "t": 1793170592.997532
+    }
+   },
+   "R202__1": {
+    "post": {
+     "exposure": 5000.0,
+     "gain": 0.0,
+     "k": 1,
+     "ref": "R202",
+     "settle": {
+      "elapsed_ms": 24.8,
+      "frames": 3,
+      "judged": 2,
+      "spread_px": 0.005,
+      "tol_px": 0.15
+     },
+     "sha256": "4a7af357fb5cd8a4d0febf01b19d39d002d336c110ba1283d4f88684c6f3d6b6",
+     "t": 1793170594.9655652
+    },
+    "ref": {
+     "exposure": 5000.0,
+     "gain": 0.0,
+     "k": 1,
+     "ref": "R202",
+     "settle": {
+      "elapsed_ms": 27.8,
+      "frames": 3,
+      "judged": 2,
+      "spread_px": 0.0078,
+      "tol_px": 0.15
+     },
+     "sha256": "7baaac38c61c7918d23d4401cfad63a5924ce76cbc8a3aa5e04ef5bc63266f0f",
+     "t": 1793170594.8859646
+    }
+   },
+   "R210__1": {
+    "post": {
+     "exposure": 5000.0,
+     "gain": 0.0,
+     "k": 1,
+     "ref": "R210",
+     "settle": {
+      "elapsed_ms": 26.4,
+      "frames": 3,
+      "judged": 2,
+      "spread_px": 0.0051,
+      "tol_px": 0.15
+     },
+     "sha256": "57913c31c242580c00e72c3d2cd7135c915fa310231be3d0f4be742f70d9da56",
+     "t": 1793170599.8188057
+    },
+    "ref": {
+     "exposure": 5000.0,
+     "gain": 0.0,
+     "k": 1,
+     "ref": "R210",
+     "settle": {
+      "elapsed_ms": 24.9,
+      "frames": 3,
+      "judged": 2,
+      "spread_px": 0.0074,
+      "tol_px": 0.15
+     },
+     "sha256": "d4714e9ec8b0974c815d2f2ada4a19088c9354d5651cf32f16f245cce43a46e1",
+     "t": 1793170597.3430378
+    }
+   }
+  },
+  "results": [
+   {
+    "angle": {
+     "error_deg": 0.001,
+     "sigma_deg": 0.125
+    },
+    "code": "ok",
+    "evidence": {
+     "id": "aoi_part-556a6e7faec25ad5",
+     "post": "95532a87842a986ca7ce20aa9727b71f39c61af1f9cf2a0614a351b7fb4cb070",
+     "ref": "a496d469448d19888362425d7a9346c958813ca1f943c2e013d584cedc24ec1d"
+    },
+    "k": 1,
+    "notes": [],
+    "offset_mm": {
+     "r": 0.0,
+     "sigma": 0.0017,
+     "x": 0.0,
+     "y": -0.0
+    },
+    "present": true,
+    "ref": "R200",
+    "size": {
+     "len_mm": 1.6019,
+     "wid_mm": 0.7989
+    },
+    "t": 1793170592.916427,
+    "verdict": "pass"
+   },
+   {
+    "angle": {
+     "error_deg": 0.547,
+     "sigma_deg": 0.125
+    },
+    "code": "ok",
+    "evidence": {
+     "id": "aoi_part-17aa0b2dc1dca99c",
+     "post": "e2d710fc3f73a06d58e88da5cf2a1a6ae59917dd0cd24bfbef9cb9fb37ca2dec",
+     "ref": "3e1a268fa245c779a71da63c677abc94bf2c734ab0272696f2bf9844b067e35e"
+    },
+    "k": 1,
+    "notes": [],
+    "offset_mm": {
+     "r": 0.015,
+     "sigma": 0.0017,
+     "x": 0.0106,
+     "y": -0.0106
+    },
+    "present": true,
+    "ref": "R201",
+    "size": {
+     "len_mm": 1.6031,
+     "wid_mm": 0.7992
+    },
+    "t": 1793170594.8037326,
+    "verdict": "pass"
+   },
+   {
+    "angle": {
+     "error_deg": 0.983,
+     "sigma_deg": 0.125
+    },
+    "code": "ok",
+    "evidence": {
+     "id": "aoi_part-4ab712c5089431c3",
+     "post": "065c45a8bbc9a5172fbbe8fe3b8647d452fff0fe74f1a3009e32511fe334ecaf",
+     "ref": "9e1cb967c5de113fb5ac15ea7c09319022a2874ce66eb2fb471f1cdacd2616d0"
+    },
+    "k": 1,
+    "notes": [],
+    "offset_mm": {
+     "r": 0.0278,
+     "sigma": 0.0017,
+     "x": 0.0192,
+     "y": -0.0201
+    },
+    "present": true,
+    "ref": "R202",
+    "size": {
+     "len_mm": 1.6029,
+     "wid_mm": 0.7996
+    },
+    "t": 1793170596.693407,
+    "verdict": "pass"
+   },
+   {
+    "angle": {
+     "error_deg": -0.005,
+     "sigma_deg": 0.125
+    },
+    "code": "ok",
+    "evidence": {
+     "id": "aoi_part-dc139f022491c236",
+     "post": "6aa389dd1651744d674198dfaa96254e245d25044f48a6d8f2a4f508653ac68f",
+     "ref": "ed5c913087082373bca80ee7ca64fa3ad28873a886e4ac6d357852d16cacb432"
+    },
+    "k": 1,
+    "notes": [],
+    "offset_mm": {
+     "r": 0.0002,
+     "sigma": 0.0017,
+     "x": 0.0,
+     "y": 0.0001
+    },
+    "present": true,
+    "ref": "R210",
+    "size": {
+     "len_mm": 1.6021,
+     "wid_mm": 0.7989
+    },
+    "t": 1793170601.4238722,
+    "verdict": "pass"
+   }
+  ],
+  "stale": []
+ },
+ "jobs": {
+  "crop_min_half_mm": 3.0,
+  "jobs": [
+   {
+    "board": true,
+    "iso": "2026-10-28T06:56:31Z",
+    "job": "job_b",
+    "posts": 4,
+    "refs": 4,
+    "t": 1793170591.1831746
+   },
+   {
+    "board": false,
+    "iso": "2026-10-28T06:56:24Z",
+    "job": "job_nooff",
+    "posts": 1,
+    "refs": 1,
+    "t": 1793170584.2205083
+   },
+   {
+    "board": false,
+    "iso": "2026-10-28T06:56:20Z",
+    "job": "job_off",
+    "posts": 1,
+    "refs": 1,
+    "t": 1793170580.273995
+   },
+   {
+    "board": false,
+    "iso": "2026-10-28T06:56:17Z",
+    "job": "job_flat",
+    "posts": 1,
+    "refs": 1,
+    "t": 1793170577.4247077
+   },
+   {
+    "board": false,
+    "iso": "2026-10-28T06:56:03Z",
+    "job": "job_a",
+    "posts": 6,
+    "refs": 7,
+    "t": 1793170563.640169
+   }
+  ],
+  "keep": 6,
+  "ok": true,
+  "packages": {
+   "0201": {
+    "L": 0.6,
+    "W": 0.3,
+    "term": 0.15,
+    "tol": {
+     "ang_deg": 5.0,
+     "pos_mm": 0.075,
+     "size_rel": 0.12
+    }
+   },
+   "0402": {
+    "L": 1.0,
+    "W": 0.5,
+    "term": 0.25,
+    "tol": {
+     "ang_deg": 5.0,
+     "pos_mm": 0.125,
+     "size_rel": 0.12
+    }
+   },
+   "0603": {
+    "L": 1.6,
+    "W": 0.8,
+    "term": 0.3,
+    "tol": {
+     "ang_deg": 5.0,
+     "pos_mm": 0.2,
+     "size_rel": 0.12
+    }
+   },
+   "0805": {
+    "L": 2.0,
+    "W": 1.25,
+    "term": 0.4,
+    "tol": {
+     "ang_deg": 5.0,
+     "pos_mm": 0.3125,
+     "size_rel": 0.12
+    }
+   },
+   "1206": {
+    "L": 3.2,
+    "W": 1.6,
+    "term": 0.5,
+    "tol": {
+     "ang_deg": 5.0,
+     "pos_mm": 0.4,
+     "size_rel": 0.12
+    }
+   }
+  },
+  "software": {
+   "cv2": "5.0.0",
+   "numpy": "2.5.3",
+   "python": "3.13.16",
+   "schema": "smt-aoi/1",
+   "sha256": {
+    "aoi_core.py": "bec877e8ed574ff2205d1b6a2e5f2ada2f4ed3c23b74e3ec2257b7cd71bae220",
+    "camera_service.py": "d5d62fbd6003bfb5bfc99b6f43a830c24f45cb0acb9bc47e15b7bc761d7f5ccb"
+   }
+  }
+ },
+ "refusal_bad_request": {
+  "detail": {
+   "code": "package_unsupported",
+   "param": "part",
+   "pkg": "9999"
+  },
+  "ok": false,
+  "reason": "bad_request"
+ },
+ "refusal_no_reference": {
+  "detail": {
+   "code": "aoi_no_reference",
+   "job": "nope"
+  },
+  "ok": false,
+  "reason": "not_found"
+ },
+ "refusal_not_settled": {
+  "detail": {
+   "cam": "top",
+   "spread": 8.0,
+   "t": 0.6,
+   "tol": 0.15
+  },
+  "ok": false,
+  "reason": "not_settled"
+ }
+}

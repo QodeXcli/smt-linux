@@ -196,7 +196,8 @@ the check. `homing_active` is read as the server holds it.
 `Test-StopRequested` reduced to one boolean, the question every long wait of the server asks). The validator asks it before it
 reads anything, once for every 50 placements while the shape check reads them, once after the shape check, once for every 50
 placements while it works through them, and once before the batches check: `3 + 2 * floor(N / 50)` asks for a plan that passes
-(`Get-RunPlanLimits().poll_every`). `$script:busyWhat` names the check meanwhile (`checking a run plan (nothing moves)`, restored
+(`Get-RunPlanLimits().poll_every`), and from H1 (2026-11-12) one more for every 50 feeders of the «two feeders on one spot» comparison
+(`floor((F - 1) / 50)` for the F taught feeders of the plan in the frame in force: none up to 50 feeders, one for 80). `$script:busyWhat` names the check meanwhile (`checking a run plan (nothing moves)`, restored
 in a `finally`, a throw included), so a request refused while the check runs says what holds the thread, and `Test-StopRequested`
 serves a STOP at once, answers the other waiting requests as busy and a status poll with the state. A STOP that was carried out
 ends the check with `stopped: true`, the route refuses with `run_plan_stopped`, and no verdict is sent. A poll that throws is
@@ -262,7 +263,7 @@ is not a full Persian sentence. `scripts/test_run_plan.ps1` has one fixture per 
 | `nozzle_tip_unknown` | `nozzle`, `ref_nozzle` | a nozzle other than the reference has no tip delta |
 | `cycle_unreadable` | `why` | `cycle.json` is unreadable |
 | `feeders_unreadable` | `why` | `feeders.json` is unreadable |
-| `feeder_not_taught` | `feeder` | the feeder has no taught place |
+| `feeder_not_taught` | `feeder` | the feeder has no taught place: **one rule** (H1, 2026-11-12, `Test-FeederTaught`): `x_mm` AND `y_mm` both finite numbers, nothing else (`xy_source` is not part of it). Half a position (an X and no Y, or a Y and no X) is not a position and is named by this code, never used; it is **never refused on load** (a file with a half record still reads, the half is kept as it was written) |
 | `feeder_disabled` | `feeder` | the feeder is switched off |
 | `feeder_kind_unknown` | `feeder` | (pick modes) the feeder's kind is not `pneumatic` |
 | `feeder_depth_unknown` | `feeder` | (pick modes) no pick depth can be worked out |
@@ -293,6 +294,7 @@ is not a full Persian sentence. `scripts/test_run_plan.ps1` has one fixture per 
 | `no_fiducials` | | no board read: the placements are the nominal ones |
 | `part_check_off` | | (production) the part check is off |
 | `taught_old_datum` | `what` (`feeder`, `reject`, `board`), `feeders`?, `count`, `stale_why` | a record was taught in another frame than the one in force (P1: the shared `Get-DatumFrameVerdict`; `stale_why` lists the reasons, `other_frame_changed` = the homing setup changed, `other_event` = another mark or hand-pushed corner, `other_source` = another kind of datum, or none recorded). A Reset from the home switches with the same setup is the same frame and is not flagged; a legacy home-switch record (a random id from before P1) is the same frame and is not flagged, only called «unsigned» in the Feeders card. Shown, not refused |
+| `feeder_spot_shared` | `feeders`, `count`, `pairs`, `closest_mm`, `tol_mm` | (H1, 2026-11-12) two or more TAUGHT feeders the plan uses stand on ONE spot: within `tol_mm` (`Get-RunSpotTolMm`, 1 mm, inclusive) of each other, in the frame in force. One pocket under two numbers, or two feeders on one tape. A **warning only**: it blocks nothing, writes nothing and moves nothing, and it is one finding for the whole plan. Only feeders the plan uses are compared, only those with both numbers (a half record is `feeder_not_taught`, not a neighbour), and only those taught in the frame in force (`Get-RunSpotComparable` then `Get-RunSpotNear`, the two halves of `Get-RunSpotHeldBy`, through `Get-DatumFrameVerdict`, the one comparison, asked once per feeder: a point of another frame is `taught_old_datum`, and is **neither a neighbour nor a feeder a neighbour is looked up for**; with no datum in force nothing is comparable). The 1 mm is a constant of this software, **never a measurement** and not a config key; it is held equal to the page's `FBK_SPOT_TOL_MM` by `scripts/fixtures/feeder_spot_cases.json` (`scripts/test_feeder_spot_parity.ps1`, `scripts/test_feeder_spot_page.mjs`). Not a safety function: two feeders may be one pocket and the nozzle will still go where each says |
 | `air_depth_unknown` | `where`, `feeders`? or `reason`, `count` | (air) a pick or place depth cannot be worked out |
 | `thickness_nominal` | `packages`, `count` | (production) a package's thickness is the nominal one, not measured |
 
@@ -318,7 +320,10 @@ Measured (pwsh 7 on Linux in the build sandbox, under load; `test_run_plan.ps1` 
 between two polls 179 ms. 5000 placements, the largest plan accepted: JSON parse 28 ms, shape check 3.9 to 5.4 s, the whole check
 about 6.5 s, 203 polls, the longest gap 281 ms. Before the shape check polled (the first build), the longest gap for 5000
 placements was 3.4 s, the shape check itself. So a STOP waits for the work between two polls (tens to a few hundred milliseconds
-here) plus whatever it cannot interrupt, never for the whole check. **Windows PowerShell 5.1, the machine PC's shell, is
+here) plus whatever it cannot interrupt, never for the whole check. The «two feeders on one spot» comparison (H1, 2026-11-12; `feeder_spot_shared`)
+is counted by feeders, not by pairs: the first build asked the frame verdict for **every pair** and took **929 ms for 80 feeders** (6400 verdicts) on the
+main thread, where a STOP waits; it now asks once per feeder (165 verdicts for a whole plan of 80 well-spaced feeders, bounded below 400 by a test) and takes
+about 40 to 60 ms, 95 to 140 ms when all 80 stand on one spot, with a stop poll every 50 feeders. **Windows PowerShell 5.1, the machine PC's shell, is
 unmeasured**; it is generally slower than pwsh 7 at this kind of loop, so these figures are a floor, not a promise. Not verified: Windows PowerShell 5.1's `ConvertFrom-Json` is believed to refuse
 a text over about 2 MB (its serializer's own limit); a plan within the limits above is well under that, and a larger body would be
 refused as `run_plan_body` ("the body is not JSON"), not misread.

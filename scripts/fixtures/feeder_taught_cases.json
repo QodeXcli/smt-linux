@@ -1,0 +1,253 @@
+{
+  "version": 1,
+  "note": "The table the server's rule for «this feeder is taught» (Test-FeederTaught / Get-FeederTaughtMissing, webui-server.ps1) and the page's twin (fdhTaughtMissing / fdhTaught, webui/index.html), and the teach's frame predicate (Test-FeederTeachFrameStable, and the page's fdhTeachFrameStable), are BOTH run against: scripts/test_cycle_data.ps1 and scripts/test_teach_page.mjs read this one file, so the two cannot drift apart without a test failing (H1, 2026-11-12; the same pattern as datum_frame_cases.json). 'cases': a feeder record (only the fields that matter; a missing key is a missing field) and `missing`, what it lacks of a position: '' (nothing: taught), 'y' (an X and no Y), 'x' (a Y and no X), 'both'. The rule: x_mm and y_mm both finite numbers within 1e6 mm; xy_source is NOT part of it. 'frame_cases': the datum a teach was taken under and whether that frame can recur: stable is true only for a datum from the home switches (source switch_home) that carries a stable id ('sh-' prefix). Not a safety function: it says a number was recorded and a frame is one a Reset can reproduce; it measures no pocket.",
+  "cases": [
+    {
+      "name": "both numbers",
+      "rec": {
+        "x_mm": 120.5,
+        "y_mm": 44.25
+      },
+      "missing": ""
+    },
+    {
+      "name": "both numbers and a source text",
+      "rec": {
+        "x_mm": 120.5,
+        "y_mm": 44.25,
+        "xy_source": "taught_topcam"
+      },
+      "missing": ""
+    },
+    {
+      "name": "both numbers and no xy_source at all: xy_source is not part of the rule",
+      "rec": {
+        "x_mm": 120.5,
+        "y_mm": 44.25
+      },
+      "missing": ""
+    },
+    {
+      "name": "both numbers and an empty xy_source",
+      "rec": {
+        "x_mm": 120.5,
+        "y_mm": 44.25,
+        "xy_source": ""
+      },
+      "missing": ""
+    },
+    {
+      "name": "both zero: a pocket AT the origin is a position",
+      "rec": {
+        "x_mm": 0,
+        "y_mm": 0
+      },
+      "missing": ""
+    },
+    {
+      "name": "whole numbers",
+      "rec": {
+        "x_mm": 300,
+        "y_mm": 50
+      },
+      "missing": ""
+    },
+    {
+      "name": "negative numbers",
+      "rec": {
+        "x_mm": -3.5,
+        "y_mm": -0.25
+      },
+      "missing": ""
+    },
+    {
+      "name": "exactly the bound, 1e6 mm, on both",
+      "rec": {
+        "x_mm": 1000000,
+        "y_mm": -1000000
+      },
+      "missing": ""
+    },
+    {
+      "name": "an X and no Y (the key is missing)",
+      "rec": {
+        "x_mm": 120.5
+      },
+      "missing": "y"
+    },
+    {
+      "name": "an X and a null Y",
+      "rec": {
+        "x_mm": 120.5,
+        "y_mm": null
+      },
+      "missing": "y"
+    },
+    {
+      "name": "a Y and no X (the key is missing)",
+      "rec": {
+        "y_mm": 44.25
+      },
+      "missing": "x"
+    },
+    {
+      "name": "a Y and a null X",
+      "rec": {
+        "x_mm": null,
+        "y_mm": 44.25
+      },
+      "missing": "x"
+    },
+    {
+      "name": "neither, with a source text: a source with no position is not a position",
+      "rec": {
+        "x_mm": null,
+        "y_mm": null,
+        "xy_source": "taught_topcam"
+      },
+      "missing": "both"
+    },
+    {
+      "name": "neither: both null",
+      "rec": {
+        "x_mm": null,
+        "y_mm": null
+      },
+      "missing": "both"
+    },
+    {
+      "name": "neither: an empty record",
+      "rec": {},
+      "missing": "both"
+    },
+    {
+      "name": "no record at all",
+      "rec": null,
+      "missing": "both"
+    },
+    {
+      "name": "X a text of a number",
+      "rec": {
+        "x_mm": "120.5",
+        "y_mm": 44.25
+      },
+      "missing": "x"
+    },
+    {
+      "name": "Y a text of a number",
+      "rec": {
+        "x_mm": 120.5,
+        "y_mm": "44.25"
+      },
+      "missing": "y"
+    },
+    {
+      "name": "X a boolean",
+      "rec": {
+        "x_mm": true,
+        "y_mm": 44.25
+      },
+      "missing": "x"
+    },
+    {
+      "name": "Y a boolean",
+      "rec": {
+        "x_mm": 120.5,
+        "y_mm": false
+      },
+      "missing": "y"
+    },
+    {
+      "name": "X beyond any machine (just above 1e6 mm)",
+      "rec": {
+        "x_mm": 1000000.5,
+        "y_mm": 44.25
+      },
+      "missing": "x"
+    },
+    {
+      "name": "Y beyond any machine",
+      "rec": {
+        "x_mm": 120.5,
+        "y_mm": -2000000
+      },
+      "missing": "y"
+    },
+    {
+      "name": "both beyond any machine",
+      "rec": {
+        "x_mm": 2000000,
+        "y_mm": 2000000
+      },
+      "missing": "both"
+    }
+  ],
+  "frame_cases": [
+    {
+      "datum_source": "switch_home",
+      "datum_id": "sh-0123456789",
+      "stable": true,
+      "why": "a home-switch datum with a stable id recurs"
+    },
+    {
+      "datum_source": "mark",
+      "datum_id": "d0000000001",
+      "stable": false,
+      "why": "a mark is a one-off datum"
+    },
+    {
+      "datum_source": "corner_manual",
+      "datum_id": "c0000000002",
+      "stable": false,
+      "why": "a hand-pushed corner is a one-off datum"
+    },
+    {
+      "datum_source": "switch_home",
+      "datum_id": "a1b2c3d4e5f6",
+      "stable": false,
+      "why": "a home-switch datum carrying a legacy random id (unsigned) is not a stable frame"
+    },
+    {
+      "datum_source": "switch_home",
+      "datum_id": "",
+      "stable": false,
+      "why": "no id"
+    },
+    {
+      "datum_source": "",
+      "datum_id": "",
+      "stable": false,
+      "why": "no datum"
+    },
+    {
+      "datum_source": "",
+      "datum_id": "sh-0123456789",
+      "stable": false,
+      "why": "no source: the teach always writes one, so it is not taken for a home-switch datum here"
+    },
+    {
+      "datum_source": "mark",
+      "datum_id": "sh-0123456789",
+      "stable": false,
+      "why": "a mark never carries a stable id; the source decides"
+    },
+    {
+      "datum_source": "switch_home",
+      "datum_id": "SH-0123456789",
+      "stable": false,
+      "why": "the stable prefix is lower case, exactly"
+    },
+    {
+      "datum_source": "switch_home",
+      "datum_id": "xsh-0123456789",
+      "stable": false,
+      "why": "the stable prefix is a prefix, not a substring"
+    },
+    {
+      "datum_source": "Switch_Home",
+      "datum_id": "sh-0123456789",
+      "stable": false,
+      "why": "the source is compared exactly"
+    }
+  ]
+}

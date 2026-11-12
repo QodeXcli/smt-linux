@@ -793,6 +793,205 @@ mod tests {
         assert_eq!(round3(-2.25), -2.25);
     }
 
+    /// The rows of `scripts/fixtures/g_vectors.json`, group by group: `(group, [tx, ty, top_x, top_y, off_x, off_y, run_gx, run_gy, go_gx, go_gy])`.
+    ///
+    /// The file is written one row per line, between a group's header line and its closing
+    /// line (`scripts/test_g_vectors.ps1 -Regenerate`), so it is read here line by line: the
+    /// planner has no JSON dependency and gets none for a test.
+    fn g_vector_rows() -> Vec<(String, [f64; 10])> {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/fixtures/g_vectors.json");
+        let text = std::fs::read_to_string(path)
+            .expect("scripts/fixtures/g_vectors.json is in the repository");
+        let mut group: Option<String> = None;
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            let t = line.trim();
+            if let Some(name) = t.strip_prefix('"').and_then(|r| r.strip_suffix("\": [")) {
+                if line.starts_with("    \"") && !line.starts_with("     ") {
+                    group = Some(name.to_string());
+                    continue;
+                }
+            }
+            if t == "]" || t == "]," {
+                group = None;
+                continue;
+            }
+            if let (Some(g), true) = (&group, t.starts_with('[')) {
+                let inner = t.trim_end_matches(',').trim_start_matches('[').trim_end_matches(']');
+                let cells: Vec<f64> =
+                    inner.split(',').map(|c| c.trim().parse::<f64>().expect("a number")).collect();
+                let row: [f64; 10] = cells.try_into().expect("ten numbers in a row");
+                rows.push((g.clone(), row));
+            }
+        }
+        rows
+    }
+
+    /// A top-level line of the table that is one `"name": ...,` entry, read as text (`g_vector_rows` shows why the file is read by hand): the part after the colon, trimmed
+    /// of its trailing comma. Panics when the line is not there: the table is part of the repository.
+    fn g_vector_entry(name: &str) -> String {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/fixtures/g_vectors.json");
+        let text = std::fs::read_to_string(path)
+            .expect("scripts/fixtures/g_vectors.json is in the repository");
+        let key = format!("  \"{name}\": ");
+        let line = text
+            .lines()
+            .find(|l| l.starts_with(&key))
+            .unwrap_or_else(|| panic!("the table has a `{name}` line"));
+        line[key.len()..].trim_end_matches(',').to_string()
+    }
+
+    /// The soft limits of the table as `(x_min, x_max, y_min, y_max)`, from its one-line `soft_limits` object.
+    fn g_vector_limits() -> (f64, f64, f64, f64) {
+        let obj = g_vector_entry("soft_limits");
+        let num = |k: &str| -> f64 {
+            let at =
+                obj.find(&format!("\"{k}\": ")).unwrap_or_else(|| panic!("soft_limits has {k}"));
+            let rest = &obj[at + k.len() + 4..];
+            let end = rest.find([',', ' ', '}']).unwrap_or(rest.len());
+            rest[..end].parse::<f64>().expect("a number")
+        };
+        (num("x_min"), num("x_max"), num("y_min"), num("y_max"))
+    }
+
+    #[test]
+    fn g_vectors_the_shared_table_is_read() {
+        let rows = g_vector_rows();
+        let groups: std::collections::BTreeSet<&str> =
+            rows.iter().map(|(g, _)| g.as_str()).collect();
+        assert_eq!(
+            groups.into_iter().collect::<Vec<_>>(),
+            ["edge", "hand", "limit_edge", "micron", "random", "ties"]
+        );
+        assert!(rows.len() >= 600, "{} rows", rows.len());
+        // test_run_plan.ps1's hand-checked row: feeder 7 at x 95, nozzle 4: G = (16.4, 203.1)
+        let (_, first) = rows.iter().find(|(g, _)| g == "hand").expect("a hand row");
+        assert_eq!((first[6], first[7]), (16.4, 203.1));
+    }
+
+    #[test]
+    fn g_vectors_round3_of_the_subtraction_is_the_servers_run_g_to_the_last_bit() {
+        // H1 (2026-11-12): the server's Get-RunGantryPoint is `[Math]::Round(tx - top - off, 3)`
+        // (half to even, on a double); `round3` is that, and the table holds what the server made
+        // of every row. Zero is zero whichever sign it has.
+        let zero = |v: f64| if v == 0.0 { 0.0 } else { v };
+        let mut bad = Vec::new();
+        for (g, r) in g_vector_rows() {
+            let gx = round3(r[0] - r[2] - r[4]);
+            let gy = round3(r[1] - r[3] - r[5]);
+            if zero(gx).to_bits() != zero(r[6]).to_bits()
+                || zero(gy).to_bits() != zero(r[7]).to_bits()
+            {
+                bad.push(format!("{g} {:?}: rust {gx},{gy} table {},{}", &r[..6], r[6], r[7]));
+            }
+        }
+        assert!(bad.is_empty(), "{} rows differ: {:?}", bad.len(), &bad[..bad.len().min(3)]);
+    }
+
+    #[test]
+    fn g_vectors_reach_frame_check_gives_the_same_gantry_point_on_every_row() {
+        // The same rows through the planner's own entry point (`ReachFrame::check`), with a travel
+        // wide enough that no row is refused for it: the point it reports is the table's run G.
+        let zero = |v: f64| if v == 0.0 { 0.0 } else { v };
+        let mut bad = Vec::new();
+        for (g, r) in g_vector_rows() {
+            let offsets = std::iter::once((
+                HeadId(2),
+                HeadReachOffset { x_mm: r[4], y_mm: r[5], measured: true },
+            ))
+            .collect();
+            let frame = ReachFrame::new(
+                GantryEnvelope::new(-1.0e9, 1.0e9, -1.0e9, 1.0e9).expect("envelope"),
+                (r[2], r[3]),
+                offsets,
+            )
+            .expect("frame");
+            let reach = frame
+                .check(HeadId(2), r[0], r[1])
+                .expect("inside a travel of a billion millimetres");
+            if zero(reach.gantry_x_mm).to_bits() != zero(r[6]).to_bits()
+                || zero(reach.gantry_y_mm).to_bits() != zero(r[7]).to_bits()
+            {
+                bad.push(format!(
+                    "{g} {:?}: rust {},{} table {},{}",
+                    &r[..6],
+                    reach.gantry_x_mm,
+                    reach.gantry_y_mm,
+                    r[6],
+                    r[7]
+                ));
+            }
+        }
+        assert!(bad.is_empty(), "{} rows differ: {:?}", bad.len(), &bad[..bad.len().min(3)]);
+    }
+
+    #[test]
+    fn g_vectors_the_limit_edge_verdict_of_the_planner_is_the_runs_not_the_go_tips() {
+        // H1 fix round (2026-11-12): the soft limits are inclusive on every path but not on the same number. The server's run check (Test-RunInLimits) judges the micron-rounded G; its go-tip
+        // (Start-GantryMoveTo) and the tip preview judge the UNROUNDED target. `ReachFrame::check` rounds like the run (`round3`), so on every `limit_edge` row its verdict must be the run's
+        // verdict the server pinned (the first letter of each triple of `limit_edge_pattern`: run, go-tip, preview; A accepted, R refused), and the rows where the go-tip disagrees are
+        // counted: a gantry point less than half a micron past a limit is inside for the planner and the run and outside for the go button. Pinned, not changed.
+        let (x_min, x_max, y_min, y_max) = g_vector_limits();
+        assert_eq!((x_min, x_max, y_min, y_max), (20.0, 660.0, 20.0, 500.0));
+        let pattern = g_vector_entry("limit_edge_pattern").trim_matches('"').to_string();
+        let split: usize = g_vector_entry("limit_edge_split").parse().expect("a count");
+        let rows: Vec<[f64; 10]> = g_vector_rows()
+            .into_iter()
+            .filter(|(g, _)| g == "limit_edge")
+            .map(|(_, r)| r)
+            .collect();
+        assert_eq!(rows.len(), 132);
+        assert_eq!(pattern.len(), 3 * rows.len());
+        assert!(pattern.chars().all(|c| c == 'A' || c == 'R'), "{pattern}");
+        let mut bad = Vec::new();
+        let (mut accepted, mut accepted_go_refuses) = (0, 0);
+        for (i, r) in rows.iter().enumerate() {
+            let offsets = std::iter::once((
+                HeadId(2),
+                HeadReachOffset { x_mm: r[4], y_mm: r[5], measured: true },
+            ))
+            .collect();
+            let frame = ReachFrame::new(
+                GantryEnvelope::new(x_min, x_max, y_min, y_max).expect("envelope"),
+                (r[2], r[3]),
+                offsets,
+            )
+            .expect("frame");
+            let ok = frame.check(HeadId(2), r[0], r[1]).is_ok();
+            let letters = &pattern[3 * i..3 * i + 3];
+            if ok != letters.starts_with('A') {
+                bad.push(format!(
+                    "{:?}: planner {} pattern {letters}",
+                    &r[..6],
+                    if ok { "accepts" } else { "refuses" }
+                ));
+            }
+            if ok {
+                accepted += 1;
+                if letters.as_bytes()[1] == b'R' {
+                    accepted_go_refuses += 1;
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} rows differ: {:?}", bad.len(), &bad[..bad.len().min(3)]);
+        assert!(accepted > 0 && accepted < rows.len(), "{accepted} of {}", rows.len());
+        assert_eq!(accepted_go_refuses, split);
+        assert!(split >= 12, "{split}");
+    }
+
+    #[test]
+    fn g_vectors_the_micron_rounded_g_is_within_half_a_micron_of_the_unrounded_target() {
+        // The pinned divergence of the server's two paths (the run commands the rounded G, the
+        // go-tip the unrounded one) never exceeds half a micron: `round3` moves a value by at
+        // most 0.0005 mm, and the largest gap on the table reaches that.
+        let mut max_gap = 0.0_f64;
+        for (_, r) in g_vector_rows() {
+            max_gap = max_gap.max((r[6] - r[8]).abs()).max((r[7] - r[9]).abs());
+        }
+        assert!(max_gap <= 0.0005 + 1e-9, "{max_gap}");
+        assert!(max_gap > 0.0004, "{max_gap}");
+    }
+
     #[test]
     fn a_pick_point_is_turned_into_the_hand_checked_gantry_point() {
         // test_run_plan.ps1: feeder 7 at x 95, nozzle 4 (66.1): 95 - 12.5 - 66.1 = 16.4, refused.

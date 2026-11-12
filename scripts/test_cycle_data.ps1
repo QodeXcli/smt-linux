@@ -200,7 +200,7 @@ function Write-Journal([string]$kind, [string]$msg = "", $data = $null, [string]
     [void]$script:jlog.Add(@{ kind = $kind; msg = $msg; data = $data; subj = $subj })
 }
 function Send-Json($obj) { $script:sent = $obj; $script:sentCount++ }
-function Send-Refusal([string]$msg, [string]$code = "") { $script:refusal = @{ text = $msg; code = $code }; $script:refusalCount++ }
+function Send-Refusal([string]$msg, [string]$code = "", $extra = $null) { $script:refusal = @{ text = $msg; code = $code; extra = $extra }; $script:refusalCount++ }
 
 # The real functions and state, then the section's own functions and constants, then its start-up block (run where a test wants it).
 . ([scriptblock]::Create(@($serverFnText, $serverVarText, $secFnText, $constText) -join "`n`n"))
@@ -1313,7 +1313,7 @@ $hitsRoute = @($motionWords | Where-Object { $tipRouteCode -match [regex]::Escap
 Check ($tipFn.Length -gt 500 -and $hitsFn.Count -eq 0) ("(25) Invoke-TipPreview names none of the calls that move, read the ZMC or write (found: " + ($hitsFn -join ", ") + ")")
 Check ($tipFn -notmatch 'machineState\.last\s*=') "(25) Invoke-TipPreview sets no last message (the server's machineState.last is a display of the run, and a read leaves it as it was)"
 Check ($tipRoute.Length -gt 200 -and $hitsRoute.Count -eq 0 -and $tipRouteCode -notmatch 'Send-Refusal' -and $tipRouteCode -notmatch 'machineState' `
-    -and $tipRouteCode -match 'Send-Json @\{ ok = \$false; error = \[string\]\$cr\.text; code = \[string\]\$cr\.code' -and $tipRouteCode -match 'Send-Json \$cr\.preview') `
+    -and $tipRouteCode -match '\$tpAns = @\{ ok = \$false; error = \[string\]\$cr\.text; code = \[string\]\$cr\.code' -and $tipRouteCode -match 'Send-Json \$tpAns' -and $tipRouteCode -match 'Send-Json \$cr\.preview') `
     ("(25) the route answers a refusal itself, as the answer (ok false, the text and the code), not through Send-Refusal, and sets no machine state; it names none of the calls that move, read the ZMC or write (found: " + ($hitsRoute -join ", ") + ")")
 Check ($tipRoute -match 'Residuals, restated' -and $tipRoute -match 'E-stop is single-channel') "(25) the route's comment restates the residuals, as its neighbours do"
 Check ($tipFn -match 'motion = \$false' -and $tipFn -match 'written = \$false') "(25) the answer says motion false and written false, as values"
@@ -1612,6 +1612,196 @@ Check ($refHead -match 'BY DEFINITION' -and $refHead -match '`calibrated`' -and 
 # CODE (its comment lines removed) never names the calibrated flag, which is the invariant the cases above cannot prove for a flag value nobody thought to try.
 $refCode = (($refFn -split "\r?\n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
 Check ($refCode -notmatch 'calibrated') "(27) the rule's code does not read the calibrated flag"
+
+# =====================================================================================================================
+# (28): H1 (2026-11-12) - ONE rule for «this feeder is taught»: x_mm AND y_mm both finite numbers (Test-FeederTaught). Before it, the visit, the
+# go-to-feeder move, the tip preview and the pick depth tested x_mm ALONE, and [double]$null is 0, so a record with an X and no Y would have been
+# visited at Y = 0. A record with one half loads (the shape allows null) and is refused AT USE, by name, with the half that is missing; a teach
+# under a datum that can never recur carries a WARNING (frame_stable false), never a refusal.
+# =====================================================================================================================
+
+# (a) the rule on a table of records, as objects of both kinds the server meets (a parsed file's PSCustomObject, a new record's dictionary)
+function New-H1Rec($x, $y, $src = $null) { return [pscustomobject]@{ x_mm = $x; y_mm = $y; xy_source = $src } }
+$h1Rows = @(
+    @{ n = "both numbers"; r = (New-H1Rec 120.5 44.25 "taught_topcam"); want = ""; ok = $true },
+    @{ n = "both numbers, no xy_source at all (a restored or older record): xy_source is not part of the rule"; r = (New-H1Rec 120.5 44.25 $null); want = ""; ok = $true },
+    @{ n = "both numbers, an empty xy_source"; r = (New-H1Rec 120.5 44.25 ""); want = ""; ok = $true },
+    @{ n = "both zero (a pocket AT the origin is a position, 0 is a number)"; r = (New-H1Rec 0 0); want = ""; ok = $true },
+    @{ n = "both whole numbers"; r = (New-H1Rec 300 50); want = ""; ok = $true },
+    @{ n = "negative numbers"; r = (New-H1Rec (-3.5) (-0.25)); want = ""; ok = $true },
+    @{ n = "X only"; r = (New-H1Rec 120.5 $null "taught_topcam"); want = "y"; ok = $false },
+    @{ n = "Y only"; r = (New-H1Rec $null 44.25 "taught_topcam"); want = "x"; ok = $false },
+    @{ n = "neither, with a source text (a source with no position is not a position)"; r = (New-H1Rec $null $null "taught_topcam"); want = "both"; ok = $false },
+    @{ n = "neither"; r = (New-H1Rec $null $null); want = "both"; ok = $false },
+    @{ n = "no record at all"; r = $null; want = "both"; ok = $false },
+    @{ n = "X a string"; r = (New-H1Rec "120.5" 44.25); want = "x"; ok = $false },
+    @{ n = "Y a string"; r = (New-H1Rec 120.5 "44.25"); want = "y"; ok = $false },
+    @{ n = "X a boolean"; r = (New-H1Rec $true 44.25); want = "x"; ok = $false },
+    @{ n = "X not a number (NaN)"; r = (New-H1Rec ([double]::NaN) 44.25); want = "x"; ok = $false },
+    @{ n = "Y infinite"; r = (New-H1Rec 120.5 ([double]::PositiveInfinity)); want = "y"; ok = $false },
+    @{ n = "X beyond any machine (above 1e6 mm)"; r = (New-H1Rec 2000000 44.25); want = "x"; ok = $false }
+)
+foreach ($row in $h1Rows) {
+    Check ((Test-FeederTaught $row.r) -eq $row.ok -and (Get-FeederTaughtMissing $row.r) -ceq $row.want) ("(28) the rule on a record: " + $row.n + " is " + $(if ($row.ok) { "taught" } else { "not taught, missing «" + $row.want + "»" }))
+}
+$h1Dict = New-FeederRecord
+Check ((Test-FeederTaught $h1Dict) -eq $false -and (Get-FeederTaughtMissing $h1Dict) -ceq "both") "(28) a blank new record (a dictionary, x_mm and y_mm null) is not taught"
+$h1Dict.x_mm = 12.5; $h1Dict.y_mm = 7.0
+Check ((Test-FeederTaught $h1Dict) -eq $true) "(28) the same dictionary with both numbers set is taught"
+$h1Dict.y_mm = $null
+Check ((Test-FeederTaught $h1Dict) -eq $false -and (Get-FeederTaughtMissing $h1Dict) -ceq "y") "(28) ... and with one half set again, not taught: it is missing Y"
+Check ((Test-HistoryTaughtXy (New-H1Rec 1 2)) -eq $true -and (Test-HistoryTaughtXy (New-H1Rec 1 $null)) -eq $false -and (Test-HistoryTaughtXy $null) -eq $false) "(28) the history warnings ask the same rule (Test-HistoryTaughtXy)"
+$h1Sum = Get-HistorySummary "feeders" ('{"feeders":{"1":{"x_mm":1,"y_mm":2},"2":{"x_mm":1},"3":{"y_mm":2},"4":{"x_mm":1,"y_mm":"2"},"5":{}}}' | ConvertFrom-Json)
+Check ($h1Sum.feeders -eq 5 -and $h1Sum.taught -eq 1) "(28) the history summary counts only the feeder with both numbers as taught (5 records, 1 taught)"
+
+# the shared table (scripts/fixtures/feeder_taught_cases.json): the page's twin (fdhTaughtMissing) is run against the same rows by scripts/test_teach_page.mjs, so the two cannot drift apart
+$h1FixPath = Join-Path $PSScriptRoot "fixtures/feeder_taught_cases.json"
+$h1Fix = [System.IO.File]::ReadAllText($h1FixPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+Check ($h1Fix.version -eq 1 -and @($h1Fix.cases).Count -ge 20 -and @($h1Fix.frame_cases).Count -ge 8) "(28) the shared table is read: version 1, $(@($h1Fix.cases).Count) records, $(@($h1Fix.frame_cases).Count) frames"
+$h1FixBad = New-Object System.Collections.ArrayList
+foreach ($fc in @($h1Fix.cases)) {
+    $fcMiss = [string](Get-FeederTaughtMissing $fc.rec)
+    $fcOk = [bool](Test-FeederTaught $fc.rec)
+    if ($fcMiss -cne [string]$fc.missing -or $fcOk -ne ([string]$fc.missing -eq "")) { [void]$h1FixBad.Add($fc.name + " (got '" + $fcMiss + "')") }
+}
+Check ($h1FixBad.Count -eq 0) ("(28) every record of the shared table is judged as the table says (wrong: " + ($h1FixBad -join " | ") + ")")
+$h1Miss = @($h1Fix.cases | ForEach-Object { [string]$_.missing } | Sort-Object -Unique)
+Check (($h1Miss -join ",") -eq ",both,x,y") ("(28) the table covers taught, missing X, missing Y and neither (" + ($h1Miss -join ",") + ")")
+$h1FrameBad = New-Object System.Collections.ArrayList
+foreach ($ff in @($h1Fix.frame_cases)) {
+    $ffNow = [bool](Test-FeederTeachFrameStable ([string]$ff.datum_source) ([string]$ff.datum_id))
+    $ffNote = ((Get-FeederTeachFrameNote ([string]$ff.datum_source) ([string]$ff.datum_id)) -eq "")
+    if ($ffNow -ne [bool]$ff.stable -or $ffNote -ne [bool]$ff.stable) { [void]$h1FrameBad.Add($ff.why) }
+}
+Check ($h1FrameBad.Count -eq 0) ("(28) every datum of the shared table is judged stable or not as the table says, and the teach's note is empty exactly when it is stable (wrong: " + ($h1FrameBad -join " | ") + ")")
+
+# (b) the four routes' work, on records with one half: refused by name, with the half that is missing, and nothing moves or is written
+$h1Json = '{"version": 1, "feeders": {"7": {"x_mm": 120.5, "xy_source": "taught_topcam"}, "8": {"y_mm": 44.25, "xy_source": "taught_topcam"}, "9": {"x_mm": 300.0, "y_mm": 50.0, "xy_source": "taught_topcam", "datum_id": "d0000000001", "datum_source": "mark"}}}'
+function Set-H1Fixture {
+    Reset-Fixture
+    Write-TestText $feedersFile $h1Json
+    Write-TestText $cycleFile '{"version": 1, "tips": {"2": {"delta_mm": -0.3, "source": "touch"}}}'
+    Set-Nozzle 2 19.5
+    Set-Gantry 300.0 50.0
+}
+Set-H1Fixture
+$h1Snap = Tip-Snapshot
+$h1Cases = @(
+    @{ f = "7"; miss = "y"; word = "no taught Y" },
+    @{ f = "8"; miss = "x"; word = "no taught X" }
+)
+foreach ($hc in $h1Cases) {
+    $script:moveCalls.Clear()
+    $v = Invoke-FeederVisit $hc.f
+    Check (-not $v.ok -and $v.code -eq "feeder_not_taught" -and $v.missing -ceq $hc.miss -and $v.text -like ("Cycle data refused: feeder " + $hc.f + " has a taught*" + $hc.word + "*Nothing was written.") -and $script:moveCalls.Count -eq 0) ("(28) a visit to feeder " + $hc.f + " (half a position) is refused as feeder_not_taught, names the missing " + $hc.miss.ToUpper() + ", and sends no move")
+    $v2 = Invoke-FeederDepth $hc.f "2"
+    Check (-not $v2.ok -and $v2.code -eq "feeder_not_taught" -and $v2.missing -ceq $hc.miss -and $v2.text -like "*so that the nozzle can be checked over its pocket*") ("(28) a pick depth for feeder " + $hc.f + " (half a position) is refused as feeder_not_taught with the missing half named, and the depth text keeps its tail")
+    $v3 = Invoke-NozzleGoFeeder "1" $hc.f
+    Check (-not $v3.ok -and $v3.code -eq "feeder_not_taught" -and $v3.missing -ceq $hc.miss -and $v3.text -notlike "Cycle data refused*" -and $script:moveCalls.Count -eq 0) ("(28) the move of nozzle 1 to feeder " + $hc.f + " (half a position) is refused as feeder_not_taught with the missing half named, and sends no move")
+    $v4 = Invoke-TipPreview "1" $hc.f $null $null
+    Check (-not $v4.ok -and $v4.code -eq "feeder_not_taught" -and $v4.missing -ceq $hc.miss -and $null -eq $v4.preview) ("(28) the tip preview of feeder " + $hc.f + " (half a position) is refused as feeder_not_taught with the missing half named, and carries no preview (so no gantry target at Y = 0)")
+}
+$h1After = Tip-Snapshot
+Check ((Same-Bytes $h1Snap.feeders $h1After.feeders) -and (Same-Bytes $h1Snap.cycle $h1After.cycle) -and (Same-Bytes $h1Snap.calib $h1After.calib) -and (Same-Bytes $h1Snap.state $h1After.state) -and $script:moveCalls.Count -eq 0 -and $h1Snap.zmcExecs -eq $h1After.zmcExecs -and $h1Snap.journalled -eq $h1After.journalled) "(28) ... and the eight refusals (both halves) wrote nothing, sent the ZMC nothing and moved nothing: the four files are byte for byte as they were"
+# the same four, no record at all, and a blank record: missing «both», the sentence the page always had
+$v5 = Invoke-FeederVisit "4"
+Check (-not $v5.ok -and $v5.code -eq "feeder_not_taught" -and $v5.missing -ceq "both" -and $v5.text -eq "Cycle data refused: feeder 4 has no taught position yet - teach it first. Nothing was written.") "(28) a feeder with no record is refused with the sentence it always had, and missing «both»"
+$v6 = Invoke-NozzleGoFeeder "1" "4"
+Check (-not $v6.ok -and $v6.code -eq "feeder_not_taught" -and $v6.missing -ceq "both" -and $v6.text -eq "feeder 4 has no taught position yet - teach it first") "(28) the nozzle move to a feeder with no record keeps its plain sentence (it never said «Cycle data refused»), with missing «both»"
+# the control: a feeder with both numbers is not refused by the rule, on the same four
+$script:moveCalls.Clear()
+$v7 = Invoke-FeederVisit "9"
+Check ($v7.ok -and $script:moveCalls.Count -eq 1) "(28) the control: feeder 9 (both numbers) is visited, so the refusals above were the rule and nothing else"
+$v8 = Invoke-TipPreview "1" "9" $null $null
+Check ($v8.ok -and $null -ne $v8.preview) "(28) ... and previewed"
+$script:moveCalls.Clear()
+$v9 = Invoke-NozzleGoFeeder "1" "9"
+Check ($v9.ok -and $script:moveCalls.Count -eq 1) "(28) ... and the nozzle moves to it"
+
+# (c) the routes answer `missing` beside the code (Send-Refusal's extra), and only for this refusal
+Set-H1Fixture
+Invoke-CycleRoute "/api/feeder/visit" "POST" @{ id = "7" }
+Check ($null -ne $script:refusal -and $script:refusal.code -eq "feeder_not_taught" -and $null -ne $script:refusal.extra -and $script:refusal.extra.missing -ceq "y") "(28) POST /api/feeder/visit answers a half record with its code and missing «y»"
+Invoke-CycleRoute "/api/feeder/depth" "POST" @{ id = "8"; nozzle = "2" }
+Check ($null -ne $script:refusal -and $script:refusal.code -eq "feeder_not_taught" -and $script:refusal.extra.missing -ceq "x") "(28) POST /api/feeder/depth answers a half record with its code and missing «x»"
+Invoke-CycleRoute "/api/nozzle/go-feeder" "POST" @{ nozzle = "1"; id = "7" }
+Check ($null -ne $script:refusal -and $script:refusal.code -eq "feeder_not_taught" -and $script:refusal.extra.missing -ceq "y") "(28) POST /api/nozzle/go-feeder answers a half record with its code and missing «y»"
+Tip-Route @{ nozzle = "1"; id = "8" }
+$h1Tp = Tip-Refusal
+Check ($null -ne $h1Tp -and $h1Tp.code -eq "feeder_not_taught" -and $h1Tp.missing -ceq "x" -and $h1Tp.motion -eq $false -and $h1Tp.written -eq $false) "(28) GET /api/nozzle/tip-preview answers a half record with its code and missing «x», and still motion false, written false"
+Invoke-CycleRoute "/api/feeder/visit" "POST" @{ id = "abc" }
+Check ($null -ne $script:refusal -and $script:refusal.code -eq "feeder_id" -and $null -eq $script:refusal.extra) "(28) a refusal of another kind (feeder_id) carries no extra: only feeder_not_taught adds «missing»"
+Tip-Route @{ nozzle = "1"; id = "abc" }
+$h1Tp2 = Tip-Refusal
+Check ($null -ne $h1Tp2 -and $h1Tp2.code -eq "feeder_id" -and -not $h1Tp2.ContainsKey('missing')) "(28) ... and the tip preview's other refusals carry no «missing» either"
+
+# (d) a half record loads and restores (it is refused at USE, not at load): the shape check accepts it, and the feeders view lists it as not taught
+Set-H1Fixture
+$h1Read = Get-FeedersFileState
+Check ($h1Read.problem -eq "" -and $null -ne $h1Read.data.feeders['7'] -and $null -ne $h1Read.data.feeders['8']) "(28) a feeders.json with half records is read without a problem (Test-FeederRecordShape is unchanged: no refusal at load or restore)"
+Check ((Test-FeedersShape ('{"version": 1, "feeders": {"7": {"x_mm": 120.5, "y_mm": null}}}' | ConvertFrom-Json)) -eq "") "(28) Test-FeedersShape accepts an X with a null Y"
+
+# (e) a teach under a datum that can never recur: a WARNING in the answer, in the journal and on the route; it refuses nothing and the point is saved
+Reset-Fixture
+Check ($machineState.datum_source -eq "mark") "(28) the fixture's datum is a mark (it can never recur)"
+$tm = Invoke-FeederTeach "3"
+Check ($tm.ok -and $tm.frame_stable -eq $false -and $tm.frame_note -like "Warning:*cannot recur (mark, id d0000000001)*" -and $tm.frame_note -like "*taught again*Nothing was refused*") "(28) a teach under a mark is saved and answers frame_stable false with a sentence naming the datum"
+Check ($null -ne (Read-Json $feedersFile).feeders.'3'.x_mm -and (Read-Json $feedersFile).feeders.'3'.datum_id -eq "d0000000001") "(28) ... and the point is written as it always was, under that datum"
+$tmj = @($script:jlog | Where-Object { $_.kind -eq "feeder.taught" })
+Check ($tmj.Count -eq 1 -and $tmj[0].data.frame_stable -eq $false -and $tmj[0].data.datum_source -eq "mark") "(28) the existing feeder.taught event carries frame_stable false (no new event)"
+Check (@($script:jlog | Where-Object { $_.kind -eq "config.changed" }).Count -eq 1) "(28) ... and config.changed is still written once"
+$script:jlog.Clear()
+Invoke-CycleRoute "/api/feeder/teach" "POST" @{ id = "4" }
+Check ($null -ne $script:sent -and $script:sent.success -eq $true -and $script:sent.frame_stable -eq $false -and [string]$script:sent.frame_note -like "Warning:*") "(28) POST /api/feeder/teach answers success with frame_stable false and the sentence"
+$machineState.datum_source = "corner_manual"; $machineState.datum_id = "c0000000002"
+$script:switchHome = $false
+$tc = Invoke-FeederTeach "5"
+Check ($tc.ok -and $tc.frame_stable -eq $false -and $tc.frame_note -like "*corner_manual*") "(28) a teach under a corner reference warns the same way (home switches not available: still allowed, still not refused)"
+$machineState.datum_source = "switch_home"; $machineState.datum_id = "sh-0123456789"
+$script:jlog.Clear()
+$ts = Invoke-FeederTeach "6"
+Check ($ts.ok -and $ts.frame_stable -eq $true -and $ts.frame_note -eq "") "(28) a teach under a home-switch datum with a stable id answers frame_stable true and no sentence"
+$tsj = @($script:jlog | Where-Object { $_.kind -eq "feeder.taught" })
+Check ($tsj.Count -eq 1 -and $tsj[0].data.frame_stable -eq $true) "(28) ... and journals frame_stable true"
+$machineState.datum_source = "switch_home"; $machineState.datum_id = "a1b2c3d4e5f6"
+$tl = Invoke-FeederTeach "7"
+Check ($tl.ok -and $tl.frame_stable -eq $false) "(28) a home-switch datum that carries a legacy random id (unsigned) is not a stable frame either"
+# ... and its sentence says what is TRUE of it: Get-DatumFrameVerdict takes such a record as the same frame and shows it unsigned (same_unsigned), so the note may not say it will be shown in another frame
+$verdictLegacy = Get-DatumFrameVerdict "a1b2c3d4e5f6" "switch_home" "sh-0123456789" "switch_home"
+Check ($verdictLegacy.same -eq $true -and $verdictLegacy.how -eq "same_unsigned") "(28) the shared frame verdict takes a legacy-id home-switch record as the SAME frame, unsigned (what the legacy note must not contradict)"
+Check ($tl.frame_note -like "Warning:*a1b2c3d4e5f6*not a stable signature*" -and $tl.frame_note -like "*taken as the same frame and shown as unsigned*" -and $tl.frame_note -like "*Nothing was refused and nothing was shifted.*" -and $tl.frame_note -notlike "*cannot recur*" -and $tl.frame_note -notlike "*another frame*") "(28) the legacy-id note says the id is the problem, that the point is taken as the same frame and shown as unsigned, and not that it will be shown as another frame or that the datum cannot recur"
+Check ((Get-FeederTeachFrameNote "" "x1") -like "Warning:*cannot recur (unknown source, id x1)*") "(28) a datum with no source is named «unknown source» in the note, never left blank"
+Check ((Get-FeederTeachFrameNote "mark" "") -like "*(mark, id )*" -and (Get-FeederTeachFrameNote "mark" "sh-0123456789") -like "*cannot recur (mark, id sh-0123456789)*") "(28) a mark never recurs, whatever its id looks like: an «sh-» id under another source gets the generic note"
+Invoke-CycleRoute "/api/feeder/teach" "POST" @{ id = "abc" }
+Check ($null -ne $script:refusal -and $script:refusal.code -eq "feeder_id") "(28) a refused teach is still refused as before, with no frame_stable"
+# the (source, id) pairs the predicate is asked about: stable only for a home-switch datum with a stable id, the id half being the same predicate Get-DatumFrameVerdict reads
+$idRows = @(
+    @("switch_home", "sh-0123456789", $true), @("mark", "d0000000001", $false), @("corner_manual", "c0000000002", $false), @("switch_home", "a1b2c3d4e5f6", $false),
+    @("switch_home", "", $false), @("", "", $false), @("", "sh-0123456789", $false), @("mark", "sh-0123456789", $false), @("switch_home", "SH-0123456789", $false), @("switch_home", "xsh-0123456789", $false), @("Switch_Home", "sh-0123456789", $false)
+)
+$idOk = $true
+$idBad = New-Object System.Collections.ArrayList
+foreach ($ir in $idRows) {
+    $stableNow = [bool](Test-FeederTeachFrameStable ([string]$ir[0]) ([string]$ir[1]))
+    $noteEmpty = ((Get-FeederTeachFrameNote ([string]$ir[0]) ([string]$ir[1])) -eq "")
+    if ($stableNow -ne [bool]$ir[2] -or $noteEmpty -ne $stableNow) { $idOk = $false; [void]$idBad.Add(([string]$ir[0] + "/" + [string]$ir[1])) }
+}
+Check $idOk ("(28) the frame is stable exactly for a switch_home datum with a stable id, and the teach's note is empty exactly then (wrong: " + ($idBad -join ", ") + ")")
+$stFn = [regex]::Match($secFnText, '(?s)function Test-FeederTeachFrameStable.*?\r?\n\}').Value
+$noteFn = [regex]::Match($secFnText, '(?s)function Get-FeederTeachFrameNote.*?\r?\n\}').Value
+$teachFn = [regex]::Match($secFnText, '(?s)function Invoke-FeederTeach.*?\r?\n\}').Value
+Check ($stFn.Length -gt 80 -and $stFn -match 'Test-DatumIdStable' -and $stFn -match 'switch_home' -and $stFn -notmatch "sh-") "(28) the stability predicate asks Test-DatumIdStable (the one Get-DatumFrameVerdict asks) and holds no copy of its prefix test"
+Check ($noteFn.Length -gt 100 -and $noteFn -match 'Test-FeederTeachFrameStable' -and $noteFn -notmatch "sh-") "(28) the note asks the stability predicate and holds no copy of the prefix test"
+Check ($teachFn -match 'Test-FeederTeachFrameStable' -and $teachFn -match 'Get-FeederTeachFrameNote' -and $teachFn -notmatch "'sh-'|`"sh-`"|-like 'sh") "(28) Invoke-FeederTeach asks the same predicate and the same note, with no copy of the prefix test"
+Check ($teachFn -notmatch 'throw|Remove-Item|exit\b' -and $teachFn -match 'frame_stable = \$frameStable' -and $teachFn -match '\$ok\.frame_stable') "(28) the teach reports the flag in the journal event and in its result, and refuses nothing because of it"
+
+# (f) the rule is one function and nothing else tests a feeder's x_mm against null; the helpers restate the residuals
+$allCode = (@($src -split "`n") | Where-Object { $_.TrimStart() -notlike '#*' }) -join "`n"
+Check ($allCode -notmatch '\$null -(eq|ne) \$\w+\.(x_mm|y_mm)\b') "(28) no line of the server tests a record's x_mm or y_mm against null by hand any more"
+$ruleAt = $src.IndexOf("function Get-FeederTaughtMissing", [System.StringComparison]::Ordinal)
+$ruleHead = $src.Substring([Math]::Max(0, $ruleAt - 2200), [Math]::Min(2200, $ruleAt))
+Check ($ruleAt -gt 0 -and $ruleHead -match 'ONE rule' -and $ruleHead -match 'xy_source is NOT part' -and $ruleHead -match 'refused AT USE' -and $ruleHead -match 'single-channel' -and $ruleHead -match 'EDM' -and $ruleHead -match 'racking' -and $ruleHead -match 'Not a safety function') "(28) the rule's comment says what it is, that xy_source is not part of it, that a half record is refused at use, and restates the residuals"
+Check ($faKeys -contains 'feeder_not_taught') "(28) the page has a Persian sentence for the refusal code (REFUSAL_CODE_FA)"
 
 # =====================================================================================================================
 # Clean up, and the verdict

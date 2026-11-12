@@ -3937,10 +3937,14 @@ const REFUSAL_FA = [
   [/Bottom camera centre not set/, 'مرکز دوربین پایین هنوز ثبت نشده است.'],
 ];
 // A refusal's code, when the answer carries one (plan step 8), is read before its English text.
-function translateRefusal(msg, code) {
+function translateRefusal(msg, code, extra) {
   // P3: a write refused because the file it replaces could not be copied into data-history first (Add-HistoryCopy) says so wherever the route wrapped it: the cycle routes answer it
   // under feeders_write / cycle_write and the calibration routes after «Calibration not saved: », and those sentences alone would hide the reason.
   if (typeof msg === 'string' && /History copy failed/.test(msg)) return REFUSAL_CODE_FA.history_copy_failed + '\n(' + msg + ')';
+  // H1 (2026-11-12): a feeder that is not taught says WHICH half of its position is missing (the answer's `missing`: 'x', 'y'; 'both' is the plain sentence of the code), in Persian; the
+  // server's English text follows in brackets and names the feeder. The sites that can receive this refusal (the card's visit and depth, the reference check, the tip preview and the
+  // move of a nozzle's tip to a feeder) pass the whole answer.
+  if (code === 'feeder_not_taught' && extra && typeof extra === 'object' && (extra.missing === 'x' || extra.missing === 'y')) return fdhNotTaughtFa(extra.missing, null) + ' هیچ حرکتی انجام نشد.' + '\n(' + msg + ')';
   if (code && Object.prototype.hasOwnProperty.call(REFUSAL_CODE_FA, code)) return REFUSAL_CODE_FA[code] + '\n(' + msg + ')';
   for (const [re, fa] of REFUSAL_FA) {
     if (re.test(msg)) return (typeof fa === 'function' ? fa(msg) : fa) + '\n(' + msg + ')';
@@ -7871,6 +7875,7 @@ const FDH = {
   live: '',          // the live readouts as last drawn
   jobKey: '',        // the job's feeders as last drawn
   readAt: '',        // when the view was read (a clock text)
+  outKind: '',       // the level the status line was last said at ('ok', 'warn', 'bad' or ''): fbkAfterTeach keeps a warning a teach answered with (H1)
 };
 const FDH_RESIDUALS_FA = 'E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار است؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند؛ و اثر فرمان توقف (106r) روی Z ثابت نشده است. دست روی E-Stop.';
 // The words the server writes in a source field, and the datum sources, in Persian. A word not here is shown as the server sent it.
@@ -7953,6 +7958,42 @@ function fdhVisitNeedsConfirm(r) {
   if (!r || now.id === '' || !now.set) return false;
   return datumFrameVerdict(r.datum_id, r.datum_source, now.id, now.source).other;
 }
+// A teach under a datum that can never recur (H1, 2026-11-12): a WARNING, never a refusal. The server answers a teach with frame_stable (true only for a
+// datum taken from the home switches that carries a stable id: Test-FeederTeachFrameStable, which asks the predicate Get-DatumFrameVerdict reads), and
+// this is its twin, run against the same table (scripts/fixtures/feeder_taught_cases.json) so the question asked BEFORE the teach and the answer AFTER it
+// cannot disagree. A point taught under a mark or a hand-pushed corner is never recognised again: after the next Reset from the home switches it is
+// shown as taught in another frame (taught_old_datum, «با مرجع دیگری ثبت شده») and must be taught again - up to 80 times. Nothing here refuses, shifts or
+// rewrites a point. ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no
+// controller- or drive-enforced travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift
+// is unproven; and «the same frame» of two Resets from the home switches is the same corner to within a repeatability NOBODY HAS MEASURED yet.
+function fdhTeachFrameStable(source, id) { return String(source === null || source === undefined ? '' : source) === 'switch_home' && datumIdIsStable(id === null || id === undefined ? '' : String(id)); }
+// The sentence asked beside the confirm questions the teach already has: '' when the datum in force is one that recurs, when none is set (the server
+// refuses the teach then), or when no Reset from the home switches is available to take another one (switchHome false: nothing to advise).
+function fdhTeachFrameAskFa(datum, switchHome) {
+  const d = datum || {};
+  if (!switchHome || d.set === false || String(d.id || '') === '' || fdhTeachFrameStable(d.source, d.id)) return '';
+  // A datum from the home switches whose id is of the old random kind (it cannot be in force on a server that stamps every Reset, but a predicate that says «unstable» must not say the datum «cannot recur»):
+  // what is wrong is the id, and the shared verdict (Get-DatumFrameVerdict) takes such a point as the SAME frame, called «unsigned» (same_unsigned), not as another one. One Reset gives a stable id.
+  if (String(d.source || '') === 'switch_home') return `⚠ مرجع گانتری الان «${datumSourceFa(d.source)}» است ولی شناسه‌اش از نوع قدیمی است و هیچ ریستی آن را تأیید نمی‌کند: اگر با آن آموزش بدهید، این نقطه بعد از ریست بعدی همان قاب گرفته می‌شود ولی «بدون امضا» نشان داده می‌شود. یک بار «⟲ ریست» را بزنید تا نقطه‌ها با شناسهٔ پایدار ثبت شوند و بعد آموزش بدهید. این فقط هشدار است؛ ادامه بدهید یا نه با شماست.`;
+  return `⚠ مرجع گانتری الان «${datumSourceFa(d.source)}» است و دوباره پیدا نمی‌شود: اگر با آن آموزش بدهید، بعد از ریست بعدی (از سنسورهای Home) این نقطه «با مرجع دیگری ثبت شده» و کهنه نشان داده می‌شود و باید دوباره آموزش داده شود. بهتر است اول «⟲ ریست» را بزنید و بعد آموزش بدهید. این فقط هشدار است؛ ادامه بدهید یا نه با شماست.`;
+}
+// The sentence the card's status carries after a teach whose answer said frame_stable false (rec: the record the server wrote, switchHome: whether a Reset
+// from the home switches is available).
+function fdhTeachFrameAnswerFa(f, rec, switchHome) {
+  const r = rec || {};
+  const oldId = String(r.datum_source || '') === 'switch_home' && !datumIdIsStable(String(r.datum_id || ''));   // a home-switch datum whose id is the old random kind: the id is what no Reset confirms (see fdhTeachFrameAskFa)
+  const head = oldId
+    ? `هشدار: جای فیدر ${faNum(f)} با مرجع «${datumSourceFa(r.datum_source)}» ثبت شد ولی شناسه‌اش (${r.datum_id || 'نامعلوم'}) از نوع قدیمی است و هیچ ریستی آن را تأیید نمی‌کند.`
+    : `هشدار: جای فیدر ${faNum(f)} با مرجعی ثبت شد که دوباره پیدا نمی‌شود («${datumSourceFa(r.datum_source)}»، شناسه ${r.datum_id || 'نامعلوم'}).`;
+  // The sentence without a Reset to advise says what is KNOWN, the frame the point was recorded in, and not where the point is: the counter is dead-reckoned, racking is undetected and
+  // nothing here measures a position.
+  const tail = oldId
+    ? ' بعد از ریست بعدی (از سنسورهای Home) این نقطه همان قاب گرفته می‌شود ولی «بدون امضا» نشان داده می‌شود؛ یک بار «⟲ ریست» را بزنید و بعد دوباره آموزش بدهید تا امضا شود.'
+    : switchHome
+    ? ' بعد از ریست بعدی (از سنسورهای Home) این نقطه «با مرجع دیگری ثبت شده» و کهنه نشان داده می‌شود و باید دوباره آموزش داده شود؛ اول «⟲ ریست» را بزنید و بعد آموزش بدهید.'
+    : ' تا مرجع گانتری عوض نشود، همین مرجع برای این نقطه ثبت شده است؛ با هر مرجع تازه (ریست، علامت مرجع، گوشهٔ دستی) کهنه نشان داده می‌شود و باید دوباره آموزش داده شود.';
+  return head + tail + ' چیزی رد نشد و هیچ نقطه‌ای جابه‌جا نشد.';
+}
 // HTML: a UTC time written by the server ("2026-10-21T08:15:30.1234567Z") as date and minutes, or its text.
 function fdhWhen(t) {
   if (typeof t !== 'string' || !t) return 'نامعلوم';
@@ -7978,7 +8019,36 @@ function fdhMax() { const n = FDH.view && FDH.view.feeders && FDH.view.feeders.f
 function fdhNozzleCount() { const n = FDH.view && FDH.view.nozzle_count; return (Number.isInteger(n) && n >= 1 && n <= 12) ? n : (NOZZLE_COUNT || 8); }
 function fdhFeederMap() { const f = FDH.view && FDH.view.feeders && FDH.view.feeders.feeders; return (f && typeof f === 'object') ? f : {}; }
 function fdhRec(n) { const r = fdhFeederMap()[String(n)]; return (r && typeof r === 'object') ? r : null; }
-const fdhTaught = r => !!r && fdhNum(r.x_mm) !== null && fdhNum(r.y_mm) !== null;
+// === THE ONE RULE of «this feeder is taught» (H1, 2026-11-12) ===
+// The page's twin of the server's Test-FeederTaught / Get-FeederTaughtMissing (webui-server.ps1), run against the same table
+// (scripts/fixtures/feeder_taught_cases.json: scripts/test_cycle_data.ps1 and scripts/test_teach_page.mjs): a feeder is TAUGHT when its record holds BOTH
+// x_mm and y_mm as finite numbers (nothing beyond 1e6 mm either: the server's bound), and nothing else is part of the rule - xy_source is not. Half a
+// position (an X and no Y, or a Y and no X: only a hand edit of feeders.json or a restored copy of one can make it) is NOT taught, and a feeder that is not
+// taught is refused AT USE by the server (feeder_not_taught, with `missing` naming the half) and by this card before it asks. It is never refused on load,
+// so a hand-edited file stays readable and restorable. Not a safety function: it says a number was RECORDED, never that the pocket is where it says.
+// ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or
+// drive-enforced travel limit (the soft limits live only in the PowerShell host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge
+// nothing; the effect of 106r on a Z lift is unproven.
+const FDH_TAUGHT_MAX_MM = 1e6;
+const fdhHalfNum = v => (typeof v === 'number' && isFinite(v) && Math.abs(v) <= FDH_TAUGHT_MAX_MM) ? v : null;
+// What a record lacks of a position: '' (nothing: taught), 'y' (an X and no Y), 'x' (a Y and no X), 'both' (neither, or no record at all).
+function fdhTaughtMissing(r) {
+  if (!r || typeof r !== 'object') return 'both';
+  const hx = fdhHalfNum(r.x_mm) !== null, hy = fdhHalfNum(r.y_mm) !== null;
+  if (hx && hy) return '';
+  if (hx) return 'y';
+  if (hy) return 'x';
+  return 'both';
+}
+const fdhTaught = r => fdhTaughtMissing(r) === '';
+// The Persian for a feeder that is not taught: which half is missing (`missing`: 'x', 'y' or 'both'), for feeder f when it is known (the server's answer
+// does not carry the number beside the code: its English text, which follows this in brackets, does).
+function fdhNotTaughtFa(missing, f) {
+  const who = (f === null || f === undefined) ? 'این فیدر' : `فیدر ${faNum(f)}`;
+  if (missing === 'y') return `${who} فقط X دارد و Y ندارد؛ نصف یک موقعیت هرگز به کار نمی‌رود، پس این فیدر «ثبت‌نشده» حساب می‌شود. دوربین بالا را روی جیب آن ببرید و دوباره «ثبت جای فیدر» را بزنید.`;
+  if (missing === 'x') return `${who} فقط Y دارد و X ندارد؛ نصف یک موقعیت هرگز به کار نمی‌رود، پس این فیدر «ثبت‌نشده» حساب می‌شود. دوربین بالا را روی جیب آن ببرید و دوباره «ثبت جای فیدر» را بزنید.`;
+  return `جای ${who} هنوز ثبت نشده است؛ اول دوربین بالا را روی جیب آن ببرید و «ثبت جای فیدر» را بزنید.`;
+}
 function fdhKeyNo(k) { return (/^[1-9]\d{0,2}$/.test(k) && Number(k) <= fdhMax()) ? Number(k) : null; }
 function fdhCycle() { return (FDH.view && FDH.view.cycle) || {}; }
 // The feeders the job takes parts from, and how many parts each: from the job list of the Placement tab.
@@ -8160,7 +8230,9 @@ function fdhRenderDetail() {
   const parts = fdhJobFeeders().get(f);
   const pos = taught
     ? `<b>X ${fdhN(rec.x_mm)} · Y ${fdhN(rec.y_mm)} mm</b><span class="note">${esc(fdhSrc(rec.xy_source))} · مرجع <span class="num">${fdhS(rec.datum_id)}</span> (${esc(fdhDatumFa(rec.datum_source))}) · ${fdhWhen(rec.taught_at)}</span>`
-    : '<b class="fdh-pending">ثبت نشده</b><span class="note">دوربین بالا را وسط جیب ببرید و «ثبت جای فیدر» را بزنید.</span>';
+    : '<b class="fdh-pending">ثبت نشده</b><span class="note">' + (rec && fdhTaughtMissing(rec) !== 'both'
+      ? esc(fdhNotTaughtFa(fdhTaughtMissing(rec), null) + ` (در فایل: X ${fdhT(rec.x_mm)}، Y ${fdhT(rec.y_mm)}.)`)   // H1: half a position is not a position, and the card says which half is missing
+      : 'دوربین بالا را وسط جیب ببرید و «ثبت جای فیدر» را بزنید.') + '</span>';
   const hasDepth = rec && fdhNum(rec.pick_depth_mm) !== null;
   const depth = hasDepth
     ? `<b>${fdhN(rec.pick_depth_mm)} mm</b><span class="note">برای نازل مرجع ${esc(faNum(ref))}، زیر خانه؛ ثبت‌شده با نازل ${fdhN(rec.depth_nozzle)} با اختلاف نوک ${fdhN(rec.depth_delta_mm)} mm · ${esc(fdhSrc(rec.depth_source))} · ${fdhWhen(rec.depth_at)}</span>`
@@ -8389,6 +8461,7 @@ function fdhRenderLive(s, force) {
 // --- Reading and writing ----------------------------------------------------------------------------------------------------
 function fdhSay(text, kind) {
   FDH.out = String(text);
+  FDH.outKind = kind ? String(kind) : '';
   const el = document.getElementById('fdhOut');
   if (!el) return;
   el.textContent = FDH.out;
@@ -8450,6 +8523,8 @@ function fdhLoad(force) {
 // answer that is neither, or none at all, leaves the card unsure whether the write was made, so the files are read again.
 // texts, when given, replaces the sentences for a lost answer and for one not understood (texts.lost, texts.unknown, texts.log): a
 // request that may have MOVED something (the visit) says so there, and says what to do, instead of speaking of files.
+// describe(view) returns the sentence, or { text, level } when the answer carries a warning the status must show as one (level 'warn': H1, a teach under a
+// datum that can never recur); a write that succeeded is otherwise shown as done ('ok').
 // Not started while a write or a read of the card is in flight. Returns { ok, why, code, error, view }.
 async function fdhCall(path, describe, texts) {
   if (FDH.busy || FDH.loading) { fdhSay(FDH_WAIT_FA, 'warn'); return { ok: false, why: 'busy' }; }
@@ -8467,7 +8542,7 @@ async function fdhCall(path, describe, texts) {
       return { ok: false, why: 'lost' };
     }
     if (d && typeof d === 'object' && typeof d.error === 'string') {
-      const fa = translateRefusal(d.error, d.code);
+      const fa = translateRefusal(d.error, d.code, d);
       fdhSay(fa, 'bad');
       showToast(fa);
       logAction('⚠️ خطا: ' + d.error);
@@ -8482,8 +8557,12 @@ async function fdhCall(path, describe, texts) {
       if (at) at.textContent = 'آخرین پاسخ سرور: ' + FDH.readAt;
       fdhRender();
       let fa = 'انجام شد.';
-      try { fa = describe(d); } catch (e) { fa = 'انجام شد.'; }
-      fdhSay(fa + (typeof d.message === 'string' && d.message ? '\n(' + d.message + ')' : ''), 'ok');
+      let level = 'ok';
+      try {
+        const t = describe(d);
+        if (t && typeof t === 'object' && typeof t.text === 'string') { fa = t.text; if (t.level === 'warn') level = 'warn'; } else fa = t;
+      } catch (e) { fa = 'انجام شد.'; level = 'ok'; }
+      fdhSay(fa + (typeof d.message === 'string' && d.message ? '\n(' + d.message + ')' : ''), level);
       logAction('فیدرها و ارتفاع‌ها: ' + fa);
       return { ok: true, view: d };
     }
@@ -8578,17 +8657,25 @@ async function fdhTeach() {
   const guard = fbkTeachGuard(f);
   if (guard && guard.refuse) { fdhSay(guard.text, 'bad'); showToast(guard.text); return false; }
   const rec = fdhRec(f);
-  if (fdhTaught(rec) && !confirm(`جای فیدر ${faNum(f)} قبلاً ثبت شده است (X ${fdhT(rec.x_mm)}، Y ${fdhT(rec.y_mm)} mm). با جای فعلی گانتری جایگزین شود؟`)) {
+  // H1 (2026-11-12): when the datum in force can never recur and a Reset from the home switches is available, ONE line is added to the confirm question the teach
+  // already asks (the replace question, else the predicted-point one): never a refusal and never a question of its own. The status says the same after the answer.
+  const frameLine = fdhTeachFrameAskFa(fdhDatum(), switchHomeOn());
+  const replaceAsk = fdhTaught(rec);
+  if (replaceAsk && !confirm(`جای فیدر ${faNum(f)} قبلاً ثبت شده است (X ${fdhT(rec.x_mm)}، Y ${fdhT(rec.y_mm)} mm). با جای فعلی گانتری جایگزین شود؟` + (frameLine === '' ? '' : '\n\n' + frameLine))) {
     fdhSay('جای فیدر تغییر نکرد.', 'warn');
     return false;
   }
+  if (guard && frameLine !== '' && !replaceAsk) guard.text += '\n\n' + frameLine;   // the line goes in ONE question: the replace one when it is asked, else the guide's
   if (guard && !confirm(guard.text)) {
     fdhSay(`جای فیدر ${faNum(f)} ثبت نشد: گانتری هنوز روی نقطهٔ پیش‌بینی‌شده بود و شما ادامه ندادید. مرکز جیب را در تصویر دوربین ببینید و با جوگ درستش کنید.`, 'warn');
     return false;
   }
   const r = await fdhCall(`/api/feeder/teach?id=${f}`, v => {
     const x = (v.feeders.feeders || {})[String(f)] || {};
-    return `جای فیدر ${faNum(f)} ثبت شد: X ${fdhT(x.x_mm)}، Y ${fdhT(x.y_mm)} mm (مختصات گانتری، مرجع ${v.datum_id || 'نامعلوم'}).`;
+    const said = `جای فیدر ${faNum(f)} ثبت شد: X ${fdhT(x.x_mm)}، Y ${fdhT(x.y_mm)} mm (مختصات گانتری، مرجع ${v.datum_id || 'نامعلوم'}).`;
+    // The server's own word on the frame (frame_stable), read as it came: only an explicit false is a warning (an older server says nothing, and says nothing here).
+    if (v.frame_stable === false) return { text: said + '\n' + fdhTeachFrameAnswerFa(f, x, switchHomeOn()), level: 'warn' };
+    return said;
   });
   if (r.ok) fbkAfterTeach(f);   // the guide (FBK block): where «next» goes on from, and in guided mode the next feeder
   return r.ok;
@@ -8681,6 +8768,15 @@ async function fdhVisitRun() {
   }
   if (FDH.visiting) { fdhSay(`حرکت قبلیِ ${FBK.busy ? '«برو به جای پیش‌بینی‌شده»' : '«برو ببین»'} هنوز تمام نشده است؛ صبر کنید.`, 'warn'); return false; }
   const before = fdhRec(f);
+  // H1 (2026-11-12): a feeder that is not taught (no position, or half of one) is said here, with the half that is missing, before the server is asked: the one rule
+  // (fdhTaught) is the server's (Test-FeederTaught), which refuses the same visit by name. Nothing is sent.
+  const missing = fdhTaughtMissing(before);
+  if (missing !== '') {
+    const t = fdhNotTaughtFa(missing, f) + ' هیچ فرمانی فرستاده نشد.';
+    fdhSay(t, 'bad');
+    showToast(t);
+    return false;
+  }
   if (fdhVisitNeedsConfirm(before)) {
     const now = fdhDatum();
     const why = datumFrameWhyFa(datumFrameVerdict(before.datum_id, before.datum_source, now.id, now.source), before.datum_source, now.source);
@@ -9196,7 +9292,7 @@ async function frmCheck() {
       return false;
     }
     if (d && typeof d === 'object' && typeof d.error === 'string') {
-      const fa = translateRefusal(d.error, d.code);
+      const fa = translateRefusal(d.error, d.code, d);
       frmSay(fa, 'bad');
       showToast(fa);
       logAction('⚠️ خطا: ' + d.error);
@@ -9325,7 +9421,11 @@ const FBK_RADIAL_MEDIAN = 1.1774100225154747;   // sqrt(2 ln 2): the median of a
 const FBK_CAP_PITCH_FRAC = 0.5;                 // an outlier limit never exceeds this fraction of the pitch (nearer another feeder's place)
 const FBK_TIE = 1e-9;                           // relative tolerance of "the same" sum of squares between two candidate deletions
 const FBK_MIN_SCATTER_POINTS = 4;               // the others' scatter is read only from this many points or more (that is, a row of five or more)
+// ONE NUMBER IN TWO PLACES (H1, 2026-11-12): this one, and Get-RunSpotTolMm in cycle.ps1 (the run check's WARNING feeder_spot_shared for two feeders the plan uses that stand on one spot). They are held
+// equal by scripts/test_feeder_spot_parity.ps1 and scripts/test_feeder_spot_page.mjs, which run fbkSpotHeldBy and the server's Get-RunSpotHeldBy against ONE table (scripts/fixtures/feeder_spot_cases.json).
+// A change goes into both and into the table. A plausibility limit on two numbers, never a measurement of a pocket. A page constant, NOT a config key.
 const FBK_SPOT_TOL_MM = 1;                      // a pocket exists once: two feeders never stand this close, so a teach on ANOTHER feeder's taught point is a slip (fbkSpotHeldBy)
+const FBK_SPOT_COORD_MAX_MM = 1e6;              // a coordinate beyond this is not a coordinate: the bound of the rule «taught» (the server's Test-FeederTaught and FDH_TAUGHT_MAX_MM), so fbkSpotHeldBy skips such a record as Get-RunSpotComparable does (cycle.ps1)
 const FBK_TAUGHT_SOURCE = 'taught_topcam';      // the one xy_source this model calls TAUGHT: what /api/feeder/teach writes (the top camera centred on the pocket, by eye)
 // What the ± of a fit is, said wherever one is shown: the scatter of what was taught by eye, not an accuracy that anything measured.
 const FBK_SCATTER_ONLY_FA = 'فقط از پراکندگیِ نقطه‌هایی که با چشم ثبت شده؛ خطای مقیاس شمارندهٔ گانتری و خطایی که همهٔ نقطه‌ها دارند در آن نیست، و دقتِ اندازه‌گیری‌شده نیست';
@@ -9520,6 +9620,7 @@ function fbkSpotHeldBy(taught, cur, x, y, skip, tol) {
     const n = /^[1-9]\d{0,5}$/.test(key) ? Number(key) : NaN;
     const t = taught[key];
     if (!Number.isInteger(n) || n === skip || !t || typeof t !== 'object' || typeof t.x !== 'number' || !isFinite(t.x) || typeof t.y !== 'number' || !isFinite(t.y)) continue;
+    if (Math.abs(t.x) > FBK_SPOT_COORD_MAX_MM || Math.abs(t.y) > FBK_SPOT_COORD_MAX_MM) continue;
     if (!fbkSameFrame({ datum_id: typeof t.datum_id === 'string' ? t.datum_id : '', datum_source: typeof t.datum_source === 'string' ? t.datum_source : '' }, cur)) continue;
     const d = Math.hypot(t.x - x, t.y - y);
     if (d <= tol) out.push({ feeder: n, distance_mm: d });
@@ -10181,6 +10282,9 @@ function fbkAfterTeach(f) {
   FBK.after = f;
   const rec = fdhRec(f);
   const eq = !!rec && fdhTaught(rec) && fbkIsSent(f, rec.x_mm, rec.y_mm);
+  // H1 fix round (2026-11-12): the status this extends was said by fdhCall at the level the teach's answer asked for - 'warn' when the point was taught under a datum that
+  // can never recur (frame_stable false). Every way out below says it again with the guide's words added, so each one carries that level on: a warning is never repainted as done.
+  const kept = FDH.outKind === 'warn';
   const head = (FDH.out ? FDH.out + '\n' : '') + (eq ? '⚠ ' + FBK_EQPRED_FA + '.\n' : '');
   if (!FBK.guided) { if (eq) fdhSay(head.replace(/\n$/, ''), 'warn'); return; }
   if (fdhHasFeederDraft()) {
@@ -10188,9 +10292,9 @@ function fbkAfterTeach(f) {
     return;
   }
   const nx = fbkNext(fbkCompute(), f);
-  if (nx.feeder === null) { fdhSay(head + nx.text, nx.code === 'done' ? 'ok' : 'warn'); return; }
+  if (nx.feeder === null) { fdhSay(head + nx.text, (nx.code === 'done' && !kept) ? 'ok' : 'warn'); return; }
   fdhSelect(nx.feeder);
-  fdhSay(head + 'فیدر بعدی: ' + nx.text, eq ? 'warn' : 'ok');
+  fdhSay(head + 'فیدر بعدی: ' + nx.text, (eq || kept) ? 'warn' : 'ok');
 }
 
 // --- The predicted visit -----------------------------------------------------------------------------------------------------------
@@ -10403,7 +10507,7 @@ async function tpvAsk(query, out, what) {
   const d = await tpvGet(query);
   if (seq !== TPV.seq) return;
   if (d && d.tpvLost) { tpvSay(out, 'جواب سرور نرسید (توقف، قطع شبکه یا زمان). پیش‌نمایش هیچ حرکتی نمی‌کند؛ دوباره بزنید.', 'bad'); return; }
-  if (d && typeof d === 'object' && typeof d.error === 'string') { tpvSay(out, translateRefusal(d.error, d.code), 'bad'); return; }
+  if (d && typeof d === 'object' && typeof d.error === 'string') { tpvSay(out, translateRefusal(d.error, d.code, d), 'bad'); return; }
   if (d && typeof d === 'object' && d.ok === true && d.gantry_target && typeof d.gantry_target === 'object') {
     // Never green: a clean answer is only the target, not clearance to move, so it is shown plain; anything unmeasured, stale or past a soft limit is a warning.
     const clean = d.offset_measured === true && !d.soft_limit_problem && d.datum_current !== false;
@@ -10481,7 +10585,7 @@ async function tipGoRun(p) {
     say('هدف گانتری از سرور خواسته می‌شود (پیش‌نمایش)؛ هنوز هیچ حرکتی فرستاده نشده است.', '');
     const d = await tpvGet(p.query);
     if (d && d.tpvLost) { say('جواب سرور به پیش‌نمایش نیامد (توقف، قطع شبکه یا زمان). هیچ فرمان حرکتی فرستاده نشد؛ دوباره بزنید.', 'bad'); return false; }
-    if (d && typeof d === 'object' && typeof d.error === 'string') { const fa = translateRefusal(d.error, d.code); say(fa + '\nهیچ فرمان حرکتی فرستاده نشد.', 'bad'); showToast(fa); return false; }
+    if (d && typeof d === 'object' && typeof d.error === 'string') { const fa = translateRefusal(d.error, d.code, d); say(fa + '\nهیچ فرمان حرکتی فرستاده نشد.', 'bad'); showToast(fa); return false; }
     const g = (d && typeof d === 'object' && d.ok === true && d.gantry_target && typeof d.gantry_target === 'object') ? d.gantry_target : null;
     if (!g || fdhNum(g.x) === null || fdhNum(g.y) === null) {
       say('جواب سرور برای هدف نوک خوانده نشد، پس نمی‌دانیم گانتری کجا باید برود. هیچ فرمان حرکتی فرستاده نشد؛ دوباره بزنید.', 'bad');
@@ -10513,7 +10617,7 @@ async function tipGoRun(p) {
       }
       if (a && typeof a === 'object' && typeof a.error === 'string') {
         TIPGO.sent = false;   // the server answered the move with a refusal: it did not move
-        const fa = translateRefusal(a.error, a.code);
+        const fa = translateRefusal(a.error, a.code, a);
         say(fa, 'bad');
         showToast(fa);
         logAction('⚠️ خطا: ' + a.error);
@@ -11476,6 +11580,7 @@ const RUN_FA = {
   no_fiducials: { what: 'مارک برد خوانده نشده؛ جای قطعه‌ها فقط از مبدأ برد حساب شده و چرخش یا جابه‌جایی برد روی ریل اصلاح نمی‌شود.', fix: 'اگر برد روی ریل کج یا جابه‌جا شده، مارک‌ها را بخوانید و برنامه را دوباره بسازید.' },
   part_check_off: { what: 'بررسی قطعه خاموش است؛ قطعه‌ای که برداشته نشده هم گذاشته‌شده ثبت می‌شود، با برچسب «بررسی‌نشده».', fix: 'قطعه‌ها را در طول اجرا با چشم ببینید، یا بررسی قطعه را بعد از ساخته شدنش روشن کنید.' },
   taught_old_datum: { what: '{what} در قابی غیر از قاب مرجع گانتری حالا ثبت شده است ({count} مورد).', fix: 'چرا: {stale_why}. دوباره ثبتش کنید. (دو ریست پشت‌سرهم از سنسورهای Home با تنظیم یکسان یک قاب‌اند و این هشدار را نمی‌دهند؛ تکرارپذیری Home هنوز اندازه‌گیری نشده است.) در کارت «فیدرها و ارتفاع‌ها» همان مورد با برچسب «با مرجع دیگری ثبت شده» دیده می‌شود.' },
+  feeder_spot_shared: { what: 'فیدرهای {feeders} ({count} فیدر، {pairs} جفت) روی یک نقطه ثبت شده‌اند: نزدیک‌ترین جفت فقط {closest_mm} mm از هم فاصله دارد (حد هشدار: {tol_mm} mm یا کمتر).', fix: 'یک جیب فقط یک بار وجود دارد و دو فیدر معمولاً این‌قدر به هم نزدیک نیستند، پس احتمالاً یکی از این ثبت‌ها به شمارهٔ اشتباه خورده است (فیدری دوباره ثبت شده، یا نقطهٔ فیدر دیگری با این شماره ثبت شده). سنجش نمی‌داند کدام‌یک درست است؛ اگر عمداً دو شماره را روی یک جیب گذاشته‌اید، همین هشدار را باز هم می‌دهد و می‌توانید نادیده‌اش بگیرید. این فقط هشدار است: جلوی اجرا را نمی‌گیرد و چیزی را عوض نمی‌کند. در کارت «فیدرها و ارتفاع‌ها» جای هر دو را با دوربین بالا دوباره ببینید و آن را که اشتباه است دوباره ثبت کنید. فقط نقطه‌هایی که در قاب مرجع فعلی ثبت شده‌اند با هم سنجیده شده‌اند، و {tol_mm} mm حدّ باورپذیری دو عدد است، نه اندازهٔ جیب.' },
   air_depth_unknown: { what: 'در حالت هوا عمق {where} برای {count} مورد معلوم نیست.', fix: 'این فقط هشدار است و جلوی اجرای هوا را نمی‌گیرد. برای اجرای واقعی، عمق برداشت فیدرها، سطح برد و ضخامت بسته‌ها را در کارت «فیدرها و ارتفاع‌ها» ثبت کنید.' },
   thickness_nominal: { what: 'ضخامت بسته‌های {packages} عدد اسمی است و اندازه‌گیری نشده.', fix: 'ضخامت را با کولیس اندازه بگیرید و در کارت «فیدرها و ارتفاع‌ها» بنویسید.' },
 };

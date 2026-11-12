@@ -24,9 +24,9 @@
 # STOP that arrives while it runs would wait for it. The check therefore polls: the server hands Test-RunPlan a stop poll (a
 # scriptblock that asks Test-StopRequested, the question every long wait of the server asks), the check asks it before it reads
 # anything, then every Get-RunPlanLimits().poll_every placements while the shape check reads them and again while the check works
-# through them (and once before the batches check), and a STOP that was carried out ends the check at once with
-# stopped = $true and no answer (the route refuses with run_plan_stopped). The second stop door sends its board frames on its own
-# thread whatever this thread is doing; what a poll gains is that RAPIDSTOP(2), WDOG=0 and the stop's record are not made to wait for
+# through them (and once before the batches check, and every poll_every feeders of the «two feeders on one spot» comparison, H1),
+# and a STOP that was carried out ends the check at once with stopped = $true and no answer (the route refuses with run_plan_stopped).
+# The second stop door sends its board frames on its own thread whatever this thread is doing; what a poll gains is that RAPIDSTOP(2), WDOG=0 and the stop's record are not made to wait for
 # the rest of a check. What a poll cannot interrupt: the JSON parse of the body, a file read, and a ZMC call, which takes up to
 # 1000 ms when the ZMC does not answer (the gate asks two). docs/CYCLE.md gives the measured lengths.
 #
@@ -59,7 +59,7 @@ function Get-RunPlanCodes {
         warnings = @(
             'offsets_factory', 'k_r_assumed', 'z_timing_assumed', 'r_timing_assumed', 'tape_settle_assumed', 'interval_legacy',
             'pump_not_commanded', 'fiducial_old_datum', 'no_fiducials', 'part_check_off', 'taught_old_datum',
-            'air_depth_unknown', 'thickness_nominal'
+            'air_depth_unknown', 'thickness_nominal', 'feeder_spot_shared'
         )
     }
 }
@@ -73,6 +73,13 @@ function Get-RunPlanLimits {
         cap_per_code = 25; max_positions = 500; max_name = 200; max_text = 64; poll_every = 50
     }
 }
+
+# H1 (2026-11-12): two feeders taught within this many mm of each other, in the frame in force, are the same pocket under two numbers (a
+# pocket exists once: the feeders stand at least a tape's width apart). The run check says so as a WARNING (feeder_spot_shared). ONE NUMBER IN
+# TWO PLACES, held equal by scripts/test_feeder_spot_parity.ps1 and scripts/test_feeder_spot_page.mjs against the one table
+# scripts/fixtures/feeder_spot_cases.json: this one, and FBK_SPOT_TOL_MM in webui/index.html (the teach's refusal of a second press on a
+# feeder's point). A change goes into both and the fixture. It is a plausibility limit on two numbers, never a measurement of a pocket.
+function Get-RunSpotTolMm { return 1.0 }
 
 # The modes, in the order they are first used (docs/CYCLE.md).
 function Get-RunPlanModes { return @('air', 'pick_to_reject', 'production') }
@@ -155,6 +162,59 @@ function Format-RunStaleWhy($hows) {
     $order = @('other_frame_changed', 'other_source', 'other_event')
     $have = @($hows | ForEach-Object { [string]$_ })
     return (@($order | Where-Object { $have -contains $_ }) -join ",")
+}
+
+# The taught points that CAN be compared with each other, as a list of @{ feeder; x; y } (feeder an [int], x and y in mm as [double]): the entries of the
+# map $taught ({ feeder number -> @{ x; y; datum_id; datum_source } }) that are a feeder number as the page reads one (plain digits, no leading zero, at most six:
+# the page's regex, so a key like "03" is skipped by both), carry two finite numbers within +-1e6 mm (the bound of the rule «taught», Test-FeederTaught) and are in
+# the frame of the datum in force ($nowId, $nowSource) by Get-DatumFrameVerdict's `same` - the ONE frame comparison, so a point taught under another datum is a
+# point in another coordinate system and is never compared, as a neighbour OR as the point a neighbour is looked up for (H1 fix round, 2026-11-12: the filter used to
+# be applied to the neighbours only, so a stale feeder with the lower number still raised the warning against a current one). With no datum in force
+# nothing is comparable and the answer is empty. The frame is asked ONCE per feeder here and never per pair: the run check compares every taught feeder it uses with
+# every other, and one verdict (a hashtable and string work) per pair made 80 feeders cost about a second on the server's main thread, which a STOP cannot interrupt.
+# Pure: it reads its arguments and changes nothing. A caller wraps the call in @( ) as every list-returning function of this file is called, because the pipeline
+# hands one element back as the element.
+function Get-RunSpotComparable($taught, [string]$nowId, [string]$nowSource) {
+    $out = New-Object System.Collections.ArrayList
+    if ($nowId -eq "" -or $null -eq $taught) { return @() }
+    foreach ($key in @($taught.Keys)) {
+        if (-not [regex]::IsMatch([string]$key, '^[1-9][0-9]{0,5}$')) { continue }
+        $t = $taught[$key]
+        if ($null -eq $t) { continue }
+        if (-not ((Test-RunNumber $t.x -1000000 1000000) -and (Test-RunNumber $t.y -1000000 1000000))) { continue }
+        $v = Get-DatumFrameVerdict ([string]$t.datum_id) ([string]$t.datum_source) $nowId $nowSource
+        if (-not $v.same) { continue }
+        [void]$out.Add(@{ feeder = [int][string]$key; x = [double]$t.x; y = [double]$t.y })
+    }
+    return @($out.ToArray())
+}
+
+# The entries of $comparable (Get-RunSpotComparable's answer) other than feeder $skip that lie within $tol mm of the point (x, y), nearest first, then by number:
+# a list of @{ feeder; distance_mm } (distance unrounded). The boundary is inclusive, as the page's is: a distance of exactly $tol is a neighbour. Plain arithmetic
+# on numbers that are already checked, with no function call per entry: |dx| > $tol or |dy| > $tol cannot be within $tol, and sqrt(dx*dx + dy*dy) is never less than
+# either of them in floating point, so skipping them early changes no answer. Pure.
+function Get-RunSpotNear($comparable, [double]$x, [double]$y, [int]$skip, [double]$tol) {
+    $out = New-Object System.Collections.ArrayList
+    if ($null -eq $comparable) { return @() }
+    foreach ($e in @($comparable)) {
+        if ($e.feeder -eq $skip) { continue }
+        $dx = $e.x - $x
+        if ($dx -gt $tol -or $dx -lt -$tol) { continue }
+        $dy = $e.y - $y
+        if ($dy -gt $tol -or $dy -lt -$tol) { continue }
+        $d = [Math]::Sqrt($dx * $dx + $dy * $dy)
+        if ($d -le $tol) { [void]$out.Add(@{ feeder = $e.feeder; distance_mm = $d }) }
+    }
+    if ($out.Count -lt 2) { return @($out.ToArray()) }
+    return @($out.ToArray() | Sort-Object -Property @{ Expression = { [double]$_.distance_mm } }, @{ Expression = { [int]$_.feeder } })
+}
+
+# The feeders other than $skip whose taught point lies within $tol mm of (x, y), counting only the points in the frame of the datum in force: Get-RunSpotNear over
+# Get-RunSpotComparable. Nearest first, then by number. The twin of the page's fbkSpotHeldBy, run against the same table (scripts/fixtures/feeder_spot_cases.json).
+# The boundary is inclusive, as the page's is: a distance of exactly $tol is a neighbour. Pure. The answer is a list of @{ feeder; distance_mm } (distance unrounded);
+# a caller wraps the call in @( ).
+function Get-RunSpotHeldBy($taught, [string]$nowId, [string]$nowSource, [double]$x, [double]$y, [int]$skip, [double]$tol) {
+    return @(Get-RunSpotNear @(Get-RunSpotComparable $taught $nowId $nowSource) $x $y $skip $tol)
 }
 
 # The gantry point that puts nozzle n's tip over the top-camera point (tx, ty): G = X - top_link - off_n, in mm to the micron.
@@ -704,7 +764,8 @@ function Test-RunPlanAgainst($plan, $facts) {
             $rec = $null
             if ($feederMap.Contains([string]$fd)) { $rec = $feederMap[[string]$fd] }
             $feederRec[$fd] = $rec
-            $taught = ($null -ne $rec -and $null -ne $rec.x_mm -and $null -ne $rec.y_mm)
+            # H1 (2026-11-12): the one rule of the server (Test-FeederTaught, webui-server.ps1): x_mm and y_mm both finite numbers.
+            $taught = (Test-FeederTaught $rec)
             $feederTaught[$fd] = $taught
             if (-not $taught) { Add-RunPlanProblem $rep 'feeder_not_taught' ([string]$fd) @{ feeder = $fd } }
             if ($null -ne $rec -and -not [bool]$rec.enabled) { Add-RunPlanProblem $rep 'feeder_disabled' ([string]$fd) @{ feeder = $fd } }
@@ -930,6 +991,40 @@ function Test-RunPlanAgainst($plan, $facts) {
             if ($fvR.other) { Add-RunPlanWarning $rep 'taught_old_datum' 'reject' @{ what = 'reject'; count = 1; stale_why = (Format-RunStaleWhy @($fvR.how)) } }
         }
         if ($null -ne $plane -and [int]$plane.datum_mismatch -gt 0) { Add-RunPlanWarning $rep 'taught_old_datum' 'board' @{ what = 'board'; count = [int]$plane.datum_mismatch; stale_why = (Format-RunStaleWhy @($plane.datum_mismatch_hows)) } }
+    }
+    # H1 (2026-11-12): two feeders the plan uses that stand on ONE spot (within Get-RunSpotTolMm, in the frame in force) are one pocket under two
+    # numbers: a WARNING, never a problem (it blocks nothing and writes nothing), one finding for the whole plan. Only taught feeders are
+    # compared, and only those in the frame in force (Get-RunSpotComparable, then Get-RunSpotNear: the two halves of Get-RunSpotHeldBy, the twin of the
+    # page's fbkSpotHeldBy): a feeder taught under another datum is already named by taught_old_datum and is a point of another frame - neither a neighbour
+    # NOR a feeder a neighbour is looked up for, so the number a feeder happens to carry decides nothing. With no datum in force nothing is comparable.
+    # The frame is asked once per feeder (80 verdicts at most) and the pairs are plain arithmetic: the whole block is bounded by the feeder count, never by a
+    # verdict per pair, because a STOP waits for this thread (STOP DURING A CHECK, in the header).
+    if ($feedersOk -and $nowId -ne "") {
+        $spotTaught = @{}
+        foreach ($fd in $feederList) {
+            $rec = $feederRec[$fd]
+            if ($null -ne $rec -and $feederTaught[$fd]) { $spotTaught[[string]$fd] = @{ x = [double]$rec.x_mm; y = [double]$rec.y_mm; datum_id = [string]$rec.datum_id; datum_source = [string]$rec.datum_source } }
+        }
+        $spotTol = [double](Get-RunSpotTolMm)
+        $spotSame = @(Get-RunSpotComparable $spotTaught $nowId $nowSource)
+        $spotFeeders = @{}
+        $spotPairs = 0
+        $spotClosest = $null
+        $spotPolled = 0
+        foreach ($sp in $spotSame) {
+            # The stop poll, as the placements' loop asks it: every poll_every feeders (never at the first, the batches check has just asked).
+            if ($spotPolled -gt 0 -and ($spotPolled % $pollEvery) -eq 0 -and (Test-RunPlanStopTaken $poll)) { return (New-RunPlanStoppedAnswer) }
+            $spotPolled++
+            foreach ($nb in @(Get-RunSpotNear $spotSame $sp.x $sp.y $sp.feeder $spotTol)) {
+                if ([int]$nb.feeder -lt [int]$sp.feeder) { continue }
+                $spotFeeders[[int]$sp.feeder] = $true; $spotFeeders[[int]$nb.feeder] = $true
+                $spotPairs++
+                if ($null -eq $spotClosest -or [double]$nb.distance_mm -lt $spotClosest) { $spotClosest = [double]$nb.distance_mm }
+            }
+        }
+        if ($spotPairs -gt 0) {
+            Add-RunPlanWarning $rep 'feeder_spot_shared' '' @{ feeders = (Format-RunList @($spotFeeders.Keys)); count = $spotFeeders.Count; pairs = $spotPairs; closest_mm = [Math]::Round($spotClosest, 3); tol_mm = $spotTol }
+        }
     }
     if ($mode -eq 'air') {
         if ($airPickUnknown.Count -gt 0) { Add-RunPlanWarning $rep 'air_depth_unknown' 'pick' @{ where = 'pick'; feeders = (Format-RunList $airPickUnknown); count = $airPickUnknown.Count } }
@@ -1317,7 +1412,7 @@ function Get-NozzleCoverage($facts, $placements = $null, $stopPoll = $null) {
         $rec = $null
         if ($null -ne $feederMap -and $feederMap.Contains([string]$f)) { $rec = $feederMap[[string]$f] }
         $taught = $null
-        if ($feedersBlank -eq '') { $taught = ($null -ne $rec -and $null -ne $rec.x_mm -and $null -ne $rec.y_mm) }
+        if ($feedersBlank -eq '') { $taught = [bool](Test-FeederTaught $rec) }
         $old = $false
         if ($taught -eq $true) { $old = [bool](Test-RunOtherDatum ([string]$rec.datum_id) ([string]$rec.datum_source) $nowId $nowSource) }
         $dstate = ''

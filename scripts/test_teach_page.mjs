@@ -426,7 +426,12 @@ async function bootPage() {
     switch (r.path) {
       case '/api/feeder/teach':
         fd[q.id] = rec(Object.assign({}, fd[q.id] || {}, { x_mm: st.x, y_mm: st.y, xy_source: 'taught_topcam', datum_id: v.datum_id, datum_source: v.datum_source, taught_at: '2026-10-21T09:00:00.0000000Z' }));
-        return okView(`Feeder ${q.id} taught at ${st.x}, ${st.y}`);
+        {
+          const o = okView(`Feeder ${q.id} taught at ${st.x}, ${st.y}`);
+          // H1 (2026-11-12): the real server's answer carries frame_stable (and the English sentence) - set world.teachFrameStable to answer like it; left undefined, like a server from before H1.
+          if (world.teachFrameStable !== undefined) { o.body.frame_stable = world.teachFrameStable; o.body.frame_note = world.teachFrameStable ? '' : 'Warning: this point was taught under a datum that cannot recur.'; }
+          return o;
+        }
       case '/api/feeder/depth':
         fd[q.id] = rec(Object.assign({}, fd[q.id] || {}, { pick_depth_mm: 12.34, depth_source: 'touch', depth_nozzle: n, depth_delta_mm: (c.tips[String(n)] || {}).delta_mm || 0, depth_at: '2026-10-21T09:05:00.0000000Z' }));
         return okView(`Feeder ${q.id} pick depth recorded`);
@@ -1792,6 +1797,275 @@ const NOW_ID = 'sh-0000000001', NEXT_ID = 'sh-0000000002';
       RESIDUALS_EN.every(re => re.test(c)) && /needs a person/.test(c), RESIDUALS_EN.filter(re => !re.test(c)).join(' ') + ' | ' + c.slice(0, 80));
   }
   report('no page error', h.errors.length === 0, h.errors.map(e => (e && e.message) || String(e)).join(' | '));
+  h.off();
+}
+
+// ============================== 7h. H1 (2026-11-12): one rule for «taught», the refusal that names the missing half, the warning on a teach under a datum that cannot recur ==============================
+// The rule is the server's (Test-FeederTaught): x_mm AND y_mm both finite numbers. Half a position is not a position: the card says so before it asks, the server refuses it by name, and the card
+// shows which half is missing. A teach under a mark or a hand-pushed corner (a datum no Reset reproduces) is WARNED about - in the question the teach already asks, and in the status after it - and never refused.
+const taughtFix = JSON.parse(readFileSync(join(here, 'fixtures', 'feeder_taught_cases.json'), 'utf8').replace(/^﻿/, ''));
+const hasMissing = t => /ندارد؛ نصف یک موقعیت هرگز به کار نمی‌رود/.test(t);
+{
+  const h = await fresh();
+  // (a) the rule on the shared table, and the frame predicate on the shared table: the server's twins are run against the same file (scripts/test_cycle_data.ps1)
+  const bad = [];
+  for (const c of taughtFix.cases) {
+    const m = h.page(`fdhTaughtMissing(${JSON.stringify(c.rec)})`);
+    const t = h.page(`fdhTaught(${JSON.stringify(c.rec)})`);
+    if (m !== c.missing || t !== (c.missing === '')) bad.push(`${c.name} (got '${m}')`);
+  }
+  report('the page\'s rule gives the shared table\'s answer for every record (' + taughtFix.cases.length + ')' + (bad.length ? ': ' + bad.join(' | ') : ''), taughtFix.version === 1 && taughtFix.cases.length >= 20 && bad.length === 0);
+  report('the table has taught, missing X, missing Y and neither', uniq(taughtFix.cases.map(c => c.missing)).join(',') === ',both,x,y');
+  const badF = taughtFix.frame_cases.filter(c => h.page(`fdhTeachFrameStable(${JSON.stringify(c.datum_source)}, ${JSON.stringify(c.datum_id)})`) !== c.stable).map(c => c.why);
+  report('the page\'s frame predicate gives the shared table\'s answer for every datum (' + taughtFix.frame_cases.length + ')' + (badF.length ? ': ' + badF.join(' | ') : ''), taughtFix.frame_cases.length >= 8 && badF.length === 0);
+  report('fdhTaughtMissing(undefined) and (a non-object) say «both»: no record is not a position', h.page('fdhTaughtMissing(undefined)') === 'both' && h.page('fdhTaughtMissing("x")') === 'both' && h.page('fdhTaught(null)') === false);
+  // The rule is the one place: nothing else of the page tests a record's x_mm or y_mm for being a number by hand.
+  const strippedCode = code.split('\n').map(l => l.replace(/\/\/.*$/, '')).join('\n');
+  const handTests = [...strippedCode.matchAll(/fdhNum\(\s*[A-Za-z_.]*\b[xy]_mm\s*\)\s*(?:!==|===)\s*null/g)].map(m => m[0]);
+  report('no other line of the page tests a feeder record\'s x_mm / y_mm against null by hand (the rule is fdhTaughtMissing, once)', handTests.length === 0 && (strippedCode.match(/function fdhTaughtMissing\(/g) || []).length === 1, handTests.join(' | '));
+  const ruleAt = code.indexOf('function fdhTaughtMissing(');
+  const ruleHead = code.slice(Math.max(0, ruleAt - 2300), ruleAt);
+  report('the rule\'s comment says it is the server\'s twin, that xy_source is not part of it, that half a position is refused at use and never on load, and restates the residuals',
+    /Test-FeederTaught/.test(ruleHead) && /xy_source is not/.test(ruleHead) && /refused AT USE/.test(ruleHead) && /never refused on load/.test(ruleHead) && /single-channel/.test(ruleHead) && /EDM/.test(ruleHead) && /racking/.test(ruleHead) && /Not a safety function/.test(ruleHead));
+  report('the Persian sentences name the missing half: Y missing says «فقط X دارد و Y ندارد», X missing says «فقط Y دارد و X ندارد», both says the place is not recorded yet, and none says undefined',
+    hasMissing(h.page('fdhNotTaughtFa("y", 7)')) && h.page('fdhNotTaughtFa("y", 7)').includes('فقط X دارد و Y ندارد') && h.page('fdhNotTaughtFa("y", 7)').includes('فیدر ۷')
+    && h.page('fdhNotTaughtFa("x", null)').includes('فقط Y دارد و X ندارد') && h.page('fdhNotTaughtFa("x", null)').includes('این فیدر') && h.page('fdhNotTaughtFa("both", 7)').includes('هنوز ثبت نشده')
+    && !hasMissing(h.page('fdhNotTaughtFa("both", 7)')) && ['x', 'y', 'both'].every(m => !/undefined|NaN|\[object/.test(h.page(`fdhNotTaughtFa(${JSON.stringify(m)}, 3)`))));
+  h.off();
+}
+{
+  // (b) the card's visit: a feeder that is not taught is said before the server is asked, with the half that is missing; nothing is sent
+  const h = await fresh();
+  const W = h.world;
+  W.view.feeders.feeders['7'] = rec({ x_mm: 120.5, y_mm: null, xy_source: 'taught_topcam', datum_id: 'D1', datum_source: 'switch_home' });
+  W.view.feeders.feeders['8'] = rec({ x_mm: null, y_mm: 44.25, xy_source: 'taught_topcam', datum_id: 'D1', datum_source: 'switch_home' });
+  W.view.feeders.feeders['9'] = taughtRec(VISIT_TX, VISIT_TY);
+  await h.open();
+  h.document.hidden = true;
+  const visitsSince = n0 => h.posts(n0).filter(r => r.path === '/api/feeder/visit').length;
+  const CASES = [[7, 'فقط X دارد و Y ندارد'], [8, 'فقط Y دارد و X ندارد'], [4, 'هنوز ثبت نشده']];
+  for (const [n, want] of CASES) {
+    h.page(`fdhSelect(${n})`);   // feeder 4 has no record, so it is not in the list: the page's own selection is used
+    const n0 = h.requests.length, t0 = h.toastList.length;
+    const res = await h.run(h.page('fdhVisit()'));
+    report(`«برو ببین» on feeder ${n} (${want.startsWith('هنوز') ? 'no record' : 'half a position'}) says «${want}» and that nothing was sent, as an error, with a toast; no request of any kind reaches the server and nothing is pending`,
+      res === false && h.text('fdhOut').includes(want) && h.text('fdhOut').includes('هیچ فرمانی فرستاده نشد') && h.cls('fdhOut').includes('fdh-bad') && h.toastList.length === t0 + 1 && h.requests.slice(n0).filter(r => r.origin === 'localhost:8080' && r.method === 'POST').length === 0
+        && visitsSince(n0) === 0 && h.page('FDH.visiting') === false && h.page('pageMotionCodes()').length === 0, h.text('fdhOut'));
+  }
+  // The control: a feeder with both numbers is visited (so the refusals above were the rule and nothing else), and a record under another datum is still asked about.
+  await h.click('انتخاب', { host: 'fdhFeederList', onclick: 'fdhSelect(9)' });
+  W.script = [{ moving: false, x: VISIT_TX, y: VISIT_TY }];
+  const n1 = h.requests.length;
+  await h.until(h.page('fdhVisit()'), 150, 5000);
+  report('the control: feeder 9 (both numbers) is visited as before: one POST /api/feeder/visit', visitsSince(n1) === 1);
+  // (c) the detail panel names the half that is missing, and the list shows neither number for a half record
+  await h.click('انتخاب', { host: 'fdhFeederList', onclick: 'fdhSelect(7)' });
+  const d7 = h.markup('fdhDetail');
+  report('the detail of a feeder with only an X says so under «ثبت نشده», with the numbers that are in the file, and its chip says «جایش ثبت نشده»',
+    d7.includes('ثبت نشده') && d7.includes('فقط X دارد و Y ندارد') && d7.includes('در فایل: X ۱۲۰٫۵') && d7.includes('Y نامعلوم') && d7.includes('جایش ثبت نشده') && !d7.includes('جایش ثبت شده'), d7.slice(0, 400));
+  const row7 = (new RegExp('<tr class="[^"]*"><td>F<span class="num">7</span>[\\s\\S]*?</tr>').exec(h.markup('fdhFeederList')) || [''])[0];
+  report('... and the list row shows neither number (a position is both or nothing)', row7.includes('جایش ثبت نشده') && !row7.includes('۱۲۰٫۵'), row7);
+  report('no page error', h.errors.length === 0, h.errors.map(e => (e && e.message) || String(e)).join(' | '));
+  h.off();
+}
+{
+  // (d) a refusal from the server: the half that is missing in Persian, the server's English under it; 'both' is the sentence the code always had; another code is untouched
+  const h = await fresh();
+  const W = h.world;
+  W.view.feeders.feeders['5'] = taughtRec(10, 20);
+  await h.open();
+  await h.click('انتخاب', { host: 'fdhFeederList', onclick: 'fdhSelect(5)' });
+  const EN = {
+    y: 'Cycle data refused: feeder 5 has a taught X but no taught Y, so it is not taught (half a position is never used) - teach it again, so that the nozzle can be checked over its pocket. Nothing was written.',
+    x: 'Cycle data refused: feeder 5 has a taught Y but no taught X, so it is not taught (half a position is never used) - teach it again, so that the nozzle can be checked over its pocket. Nothing was written.',
+    both: 'Cycle data refused: feeder 5 has no taught position yet - teach it first, so that the nozzle can be checked over its pocket. Nothing was written.',
+  };
+  for (const missing of ['y', 'x', 'both']) {
+    h.rules.length = 0;
+    h.rules.push({ match: r => r.path === '/api/feeder/depth', reply: () => { const o = h.refusal(EN[missing], 'feeder_not_taught'); o.body.missing = missing; return o; } });
+    const n0 = h.requests.length;
+    await h.click('ثبت عمق برداشت');
+    const t = h.text('fdhOut');
+    const first = t.split('\n(')[0];
+    const ok = t.endsWith('(' + EN[missing] + ')') && h.cls('fdhOut').includes('fdh-bad')
+      && (missing === 'both' ? first === h.page('REFUSAL_CODE_FA.feeder_not_taught') : (hasMissing(first) && first.includes(missing === 'y' ? 'فقط X دارد و Y ندارد' : 'فقط Y دارد و X ندارد')));
+    report(`the server's feeder_not_taught with missing «${missing}» is shown ${missing === 'both' ? 'with the code\'s own sentence' : 'as the half-position sentence'}, the server's English under it, and one POST was made`, ok && h.posts(n0).length === 1, t.slice(0, 200));
+  }
+  // translateRefusal's third argument: only feeder_not_taught reads it
+  report('translateRefusal reads `missing` only for feeder_not_taught: another code with the same field, a missing «both», no extra and a non-object extra give the old sentences',
+    h.page(`translateRefusal('E', 'feeder_id', { missing: 'y' })`) === h.page(`translateRefusal('E', 'feeder_id')`) && h.page(`translateRefusal('E', 'feeder_not_taught', { missing: 'both' })`) === h.page(`translateRefusal('E', 'feeder_not_taught')`)
+    && h.page(`translateRefusal('E', 'feeder_not_taught', null)`) === h.page(`translateRefusal('E', 'feeder_not_taught')`) && h.page(`translateRefusal('E', 'feeder_not_taught', 'y')`) === h.page(`translateRefusal('E', 'feeder_not_taught')`)
+    && h.page(`translateRefusal('E', 'feeder_not_taught', { missing: 'z' })`) === h.page(`translateRefusal('E', 'feeder_not_taught')`));
+  // The half-position sentence says «هیچ حرکتی انجام نشد» like the code's own sentence does (the five sites that pass it are visit, depth, check and two tip moves: none moved anything when refused)
+  const halfY = h.page(`translateRefusal('E-y', 'feeder_not_taught', { missing: 'y' })`), halfX = h.page(`translateRefusal('E-x', 'feeder_not_taught', { missing: 'x' })`);
+  report('the half-position sentences end with «هیچ حرکتی انجام نشد.» and then the server\'s English in brackets, exactly once, for X and for Y; the «both» sentence is the code\'s own and says it too',
+    halfY.endsWith(' هیچ حرکتی انجام نشد.\n(E-y)') && halfX.endsWith(' هیچ حرکتی انجام نشد.\n(E-x)') && (halfY.match(/هیچ حرکتی انجام نشد/g) || []).length === 1 && (halfX.match(/هیچ حرکتی انجام نشد/g) || []).length === 1
+    && h.page(`translateRefusal('E', 'feeder_not_taught')`).includes('هیچ حرکتی انجام نشد'), halfY + ' || ' + halfX);
+  report('the History-copy refusal still wins over the code (the order B18 of scripts/test_history_page.mjs pins)', h.page(`translateRefusal('History copy failed: x', 'feeder_not_taught', { missing: 'y' })`).startsWith(h.page('REFUSAL_CODE_FA.history_copy_failed')));
+  // The five sites that can receive the refusal pass the whole answer: the card's call (fdhCall), the reference check, the tip preview (card and move) and the move of a nozzle's tip to a feeder.
+  const passed = (strippedCode0 => [...strippedCode0.matchAll(/translateRefusal\(\s*([a-z]+)\.error,\s*\1\.code,\s*\1\)/g)].map(m => m[0]))(code.split('\n').map(l => l.replace(/\/\/.*$/, '')).join('\n'));
+  report('exactly five call sites pass the whole answer to translateRefusal (fdhCall, the reference check, tpvAsk, the tip move\'s preview and its move)', passed.length === 5, JSON.stringify(passed));
+  h.off();
+}
+{
+  // (e) the teach under a datum that cannot recur: a line in the question the teach already asks, a warning in the status after it, never a refusal
+  const MARK = { datum_id: 'd0000000001', datum_source: 'mark', datum_set: true };
+  const HOME = { datum_id: 'sh-0123456789', datum_source: 'switch_home', datum_set: true };
+  const status = (datum, switchHome) => 'updateUI(' + JSON.stringify(Object.assign(baseStatus(), datum, { switch_home_available: switchHome })) + ')';
+  const setup = async (datum, switchHome, opts) => {
+    const h = await fresh();
+    const W = h.world;
+    W.view.feeders.feeders['3'] = taughtRec(10, 20, { datum_id: datum.datum_id, datum_source: datum.datum_source });
+    W.view.datum_id = datum.datum_id; W.view.datum_source = datum.datum_source;
+    if (opts && opts.frame !== undefined) W.teachFrameStable = opts.frame;
+    await h.open();
+    h.document.hidden = true;
+    h.page(status(datum, switchHome));
+    return h;
+  };
+  const teaches = (h, n0) => h.posts(n0).filter(r => r.path === '/api/feeder/teach');
+  const LINE = 'دوباره پیدا نمی‌شود';
+  // the replace question carries the line when the datum is a mark and the home switches are available; declined, nothing is sent; accepted, it is saved
+  let h = await setup(MARK, true, { frame: false });
+  await h.click('انتخاب', { host: 'fdhFeederList', onclick: 'fdhSelect(3)' });
+  h.confirmAnswers.push(false);
+  let n0 = h.requests.length, c0 = h.confirms.length;
+  await h.click('ثبت جای فیدر');
+  report('a re-teach under a MARK datum with the home switches available asks the replace question with ONE added line: the datum is named, the next Reset is named, and the advice is to press Reset first; declined, nothing is sent',
+    h.confirms.length === c0 + 1 && h.confirms[c0].includes('قبلاً ثبت شده') && h.confirms[c0].includes(LINE) && h.confirms[c0].includes('«علامت مرجع»') && h.confirms[c0].includes('بعد از ریست بعدی') && h.confirms[c0].includes('اول «⟲ ریست» را بزنید')
+      && h.confirms[c0].includes('فقط هشدار است') && (h.confirms[c0].match(new RegExp(LINE, 'g')) || []).length === 1 && teaches(h, n0).length === 0, h.confirms[c0]);
+  h.confirmAnswers.push(true);
+  n0 = h.requests.length;
+  await h.click('ثبت جای فیدر');
+  report('... accepted, the teach is sent and saved (the line is a warning: no refusal, no new gate), and the status after it is a WARNING that names the datum, the next Reset, and says nothing was refused or shifted',
+    teaches(h, n0).length === 1 && h.cls('fdhOut').includes('fdh-warn') && !h.cls('fdhOut').includes('fdh-ok') && h.text('fdhOut').startsWith('جای فیدر ۳ ثبت شد') && h.text('fdhOut').includes('هشدار: جای فیدر ۳ با مرجعی ثبت شد که دوباره پیدا نمی‌شود («علامت مرجع»، شناسه d0000000001)')
+      && h.text('fdhOut').includes('بعد از ریست بعدی (از سنسورهای Home)') && h.text('fdhOut').includes('چیزی رد نشد و هیچ نقطه‌ای جابه‌جا نشد'), h.text('fdhOut'));
+  h.off();
+  // a first teach has no question of its own, so no question is added: the warning is in the status only
+  h = await setup(MARK, true, { frame: false });
+  h.page('fdhSelect(4)');   // no record: not in the list, so the page's own selection is used
+  n0 = h.requests.length; c0 = h.confirms.length;
+  await h.click('ثبت جای فیدر');
+  report('a FIRST teach under a mark asks nothing new (no confirm is added where the card asked none), is sent, and the status carries the warning',
+    h.confirms.length === c0 && teaches(h, n0).length === 1 && h.cls('fdhOut').includes('fdh-warn') && h.text('fdhOut').includes('هشدار: جای فیدر ۴'), h.text('fdhOut'));
+  h.off();
+  // the guide's question (the counter still on the predicted point) takes the line when the replace question is not asked
+  h = await setup(MARK, true, { frame: false });
+  h.page('fdhSelect(4)');   // no record: not in the list, so the page's own selection is used
+  h.page('FBK.sent["4"] = { x: machineState.x, y: machineState.y }');
+  n0 = h.requests.length; c0 = h.confirms.length;
+  await h.click('ثبت جای فیدر');
+  report('on the predicted point the guide\'s own question is asked, with the line added once; accepted, it is sent',
+    h.confirms.length === c0 + 1 && h.confirms[c0].includes('پیش‌بینی') && h.confirms[c0].includes(LINE) && teaches(h, n0).length === 1, h.confirms[c0]);
+  h.off();
+  // both questions: the line goes in the first only
+  h = await setup(MARK, true, { frame: false });
+  await h.click('انتخاب', { host: 'fdhFeederList', onclick: 'fdhSelect(3)' });
+  h.page('FBK.sent["3"] = { x: machineState.x, y: machineState.y }');
+  c0 = h.confirms.length;
+  await h.click('ثبت جای فیدر');
+  report('when both questions are asked the line is in ONE of them (the replace question), not both',
+    h.confirms.length === c0 + 2 && h.confirms[c0].includes(LINE) && !h.confirms[c0 + 1].includes(LINE) && h.confirms[c0 + 1].includes('پیش‌بینی'), JSON.stringify(h.confirms.slice(c0)));
+  h.off();
+  // a corner reference, and a home-switch datum with the home switches not available
+  h = await setup({ datum_id: 'c0000000002', datum_source: 'corner_manual', datum_set: true }, true, { frame: false });
+  await h.click('انتخاب', { host: 'fdhFeederList', onclick: 'fdhSelect(3)' });
+  c0 = h.confirms.length;
+  await h.click('ثبت جای فیدر');
+  report('a hand-pushed corner is named as such in the line', h.confirms[c0].includes('«گوشهٔ دستی»') && h.confirms[c0].includes(LINE), h.confirms[c0]);
+  h.off();
+  h = await setup(MARK, false, { frame: false });
+  await h.click('انتخاب', { host: 'fdhFeederList', onclick: 'fdhSelect(3)' });
+  c0 = h.confirms.length; n0 = h.requests.length;
+  await h.click('ثبت جای فیدر');
+  report('with NO home-switch Reset available the question has no line (nothing to advise: a mark may be the only datum there is), the teach is sent, and the status still warns without advising a Reset',
+    h.confirms.length === c0 + 1 && !h.confirms[c0].includes(LINE) && teaches(h, n0).length === 1 && h.cls('fdhOut').includes('fdh-warn') && !h.text('fdhOut').includes('اول «⟲ ریست» را بزنید') && h.text('fdhOut').includes('تا مرجع گانتری عوض نشود'), h.text('fdhOut'));
+  h.off();
+  // a datum that recurs: no line, no warning, the status is the plain «done»
+  h = await setup(HOME, true, { frame: true });
+  await h.click('انتخاب', { host: 'fdhFeederList', onclick: 'fdhSelect(3)' });
+  c0 = h.confirms.length; n0 = h.requests.length;
+  await h.click('ثبت جای فیدر');
+  report('under a home-switch datum with a stable id the question has no line, the teach is sent, and the status is «done», not a warning',
+    h.confirms.length === c0 + 1 && !h.confirms[c0].includes(LINE) && teaches(h, n0).length === 1 && h.cls('fdhOut').includes('fdh-ok') && !h.text('fdhOut').includes('هشدار'), h.text('fdhOut'));
+  h.off();
+  // an older server (no frame_stable in the answer) says nothing, and so does the card; only an explicit false warns
+  h = await setup(MARK, true, {});
+  h.page('fdhSelect(4)');   // no record: not in the list, so the page's own selection is used
+  await h.click('ثبت جای فیدر');
+  report('an answer with no frame_stable (a server from before H1) is not a warning: the status is «done»', h.cls('fdhOut').includes('fdh-ok') && !h.text('fdhOut').includes('هشدار'), h.text('fdhOut'));
+  h.off();
+  // GUIDED mode (the FBK guide): fbkAfterTeach says the status again with «فیدر بعدی» added. A warning the teach's answer asked for must survive that (it used to be repainted as done),
+  // in both ways out of it: the next feeder is selected, and nothing is left to teach.
+  h = await setup(MARK, true, { frame: false });
+  h.page('FBK.guided = true');
+  h.page('fdhSelect(4)');   // no record: not in the list, so the page's own selection is used
+  n0 = h.requests.length;
+  await h.click('ثبت جای فیدر');
+  report('guided mode, a teach under a MARK datum: the status goes on to «فیدر بعدی» and STAYS a warning (fdh-warn, never fdh-ok), with the teach\'s own warning first and the level kept in FDH.outKind',
+    teaches(h, n0).length === 1 && h.cls('fdhOut').includes('fdh-warn') && !h.cls('fdhOut').includes('fdh-ok') && h.text('fdhOut').startsWith('جای فیدر ۴ ثبت شد') && h.text('fdhOut').includes('هشدار: جای فیدر ۴') && h.text('fdhOut').includes('فیدر بعدی:') && h.page('FDH.outKind') === 'warn' && h.page('FDH.sel') !== 4, h.text('fdhOut'));
+  h.off();
+  h = await setup(HOME, true, { frame: true });
+  h.page('FBK.guided = true');
+  h.page('fdhSelect(4)');
+  n0 = h.requests.length;
+  await h.click('ثبت جای فیدر');
+  report('the control: guided mode under a home-switch datum with a stable id says «فیدر بعدی» as done (fdh-ok), no warning',
+    teaches(h, n0).length === 1 && h.cls('fdhOut').includes('fdh-ok') && !h.cls('fdhOut').includes('fdh-warn') && h.text('fdhOut').includes('فیدر بعدی:') && !h.text('fdhOut').includes('هشدار') && h.page('FDH.outKind') === 'ok', h.text('fdhOut'));
+  h.off();
+  // nothing left to teach: the guide's «done» is an ok line, unless the teach just warned; the guide is stood in for here (the model's own «done» is pinned by scripts/test_feeder_guide_page.mjs)
+  const DONE = `fbkNext = () => ({ feeder: null, code: 'done', bank: null, text: 'همهٔ فیدرها با مرجع فعلی ثبت شده‌اند و پرتی نیست.' })`;
+  h = await setup(MARK, true, { frame: false });
+  h.page('FBK.guided = true');
+  h.page(DONE);
+  h.page('fdhSelect(4)');
+  n0 = h.requests.length;
+  await h.click('ثبت جای فیدر');
+  report('guided mode, nothing left to teach, but the teach was under a MARK datum: the status is still a WARNING (the «done» line must not repaint it as ok), and both sentences are there',
+    teaches(h, n0).length === 1 && h.cls('fdhOut').includes('fdh-warn') && !h.cls('fdhOut').includes('fdh-ok') && h.text('fdhOut').includes('هشدار: جای فیدر ۴') && h.text('fdhOut').includes('همهٔ فیدرها با مرجع فعلی ثبت شده‌اند'), h.text('fdhOut'));
+  h.off();
+  h = await setup(HOME, true, { frame: true });
+  h.page('FBK.guided = true');
+  h.page(DONE);
+  h.page('fdhSelect(4)');
+  n0 = h.requests.length;
+  await h.click('ثبت جای فیدر');
+  report('the control: the same «done» after a teach that recurs is ok (fdh-ok)', teaches(h, n0).length === 1 && h.cls('fdhOut').includes('fdh-ok') && !h.cls('fdhOut').includes('fdh-warn') && h.text('fdhOut').includes('همهٔ فیدرها با مرجع فعلی ثبت شده‌اند'), h.text('fdhOut'));
+  h.off();
+  // not guided, a teach that was not on the predicted point: the guide adds nothing, so the status is exactly what the teach said
+  h = await setup(MARK, true, { frame: false });
+  h.page('fdhSelect(4)');
+  n0 = h.requests.length;
+  await h.click('ثبت جای فیدر');
+  report('not guided: the guide adds nothing to the status and the warning stands as the teach said it (no «فیدر بعدی»)', teaches(h, n0).length === 1 && h.cls('fdhOut').includes('fdh-warn') && !h.text('fdhOut').includes('فیدر بعدی'), h.text('fdhOut'));
+  h.off();
+  h = await fresh();
+  // a home-switch datum whose id is the OLD random kind (a record from before the stable «sh-» id): taken as the same frame and shown unsigned (Get-DatumFrameVerdict, same_unsigned), so no
+  // sentence may say it will be shown as stale after a Reset; what is wrong is the id, and one Reset gives a stable one
+  const OLD = { datum_id: 'd0000000009', datum_source: 'switch_home' };
+  const oldAsk = h.page(`fdhTeachFrameAskFa({ id: 'd0000000009', source: 'switch_home', set: true }, true)`);
+  const oldAns = h.page(`fdhTeachFrameAnswerFa(5, ${JSON.stringify(OLD)}, true)`);
+  const oldAnsNo = h.page(`fdhTeachFrameAnswerFa(5, ${JSON.stringify(OLD)}, false)`);
+  report('a home-switch datum with an old-style id: the question and the status say the ID is the problem (old kind, no Reset confirms it), that the point is taken as the same frame but «بدون امضا», and advise one Reset; neither says the point will be shown as stale or as taught under another reference',
+    [oldAsk, oldAns, oldAnsNo].every(s => s.includes('از نوع قدیمی') && s.includes('بدون امضا') && s.includes('⟲ ریست') && !s.includes('با مرجع دیگری ثبت شده') && !s.includes('کهنه') && !s.includes('دوباره پیدا نمی‌شود')) && oldAns.includes('d0000000009') && oldAns.includes('چیزی رد نشد و هیچ نقطه‌ای جابه‌جا نشد'), [oldAsk, oldAns, oldAnsNo].join(' || '));
+  const markNo = h.page(`fdhTeachFrameAnswerFa(5, { datum_id: 'd1', datum_source: 'mark' }, false)`);
+  const markYes = h.page(`fdhTeachFrameAnswerFa(5, { datum_id: 'd1', datum_source: 'mark' }, true)`);
+  report('the tail for a datum that cannot recur: without a Reset to advise it says the datum in force is the one this point was recorded under and that any new reference makes it stale; with one it advises the Reset first; the two differ and neither is the old-id text',
+    markNo.includes('تا مرجع گانتری عوض نشود، همین مرجع برای این نقطه ثبت شده است') && !markNo.includes('اول «⟲ ریست» را بزنید') && markYes.includes('اول «⟲ ریست» را بزنید') && markNo !== markYes && !markNo.includes('بدون امضا') && !markYes.includes('بدون امضا'), markNo + ' || ' + markYes);
+  h.off();
+  // the page's own question and the server's answer cannot disagree: the helper the question uses is the predicate the table pins
+  h = await fresh();
+  report('the question helper is silent for a datum that recurs, with no datum, and with no home-switch Reset available; it speaks for a mark and a corner',
+    h.page(`fdhTeachFrameAskFa({ id: 'sh-0123456789', source: 'switch_home', set: true }, true)`) === '' && h.page(`fdhTeachFrameAskFa({ id: '', source: '', set: true }, true)`) === '' && h.page(`fdhTeachFrameAskFa({ id: 'd1', source: 'mark', set: false }, true)`) === ''
+    && h.page(`fdhTeachFrameAskFa({ id: 'd1', source: 'mark', set: true }, false)`) === '' && h.page(`fdhTeachFrameAskFa({ id: 'd1', source: 'mark', set: true }, true)`).includes('«علامت مرجع»') && h.page(`fdhTeachFrameAskFa({ id: 'c1', source: 'corner_manual', set: true }, true)`).includes('«گوشهٔ دستی»'));
+  report('no teach text of the page says undefined, NaN or [object]', ['fdhTeachFrameAskFa({ id: "d1", source: "mark", set: true }, true)', 'fdhTeachFrameAnswerFa(5, { datum_id: "d1", datum_source: "mark" }, true)', 'fdhTeachFrameAnswerFa(5, {}, false)', 'fdhTeachFrameAnswerFa(5, null, true)'].every(e => !/undefined|NaN|\[object/.test(h.page(e))));
+  const askAt = code.indexOf('function fdhTeachFrameStable(');
+  const askHead = code.slice(Math.max(0, askAt - 2300), askAt);
+  report('the warning\'s comment says it is a warning and never a refusal, says what it twins on the server, and restates the residuals (including that the repeatability of the home switches is not measured)',
+    /WARNING, never a refusal/.test(askHead) && /Test-FeederTeachFrameStable/.test(askHead) && /single-channel/.test(askHead) && /EDM/.test(askHead) && /racking/.test(askHead) && /NOBODY HAS MEASURED/.test(askHead));
+  const teachFnText = (/async function fdhTeach\(\) \{[\s\S]*?\n\}\n/.exec(code) || [''])[0];
+  report('fdhTeach never returns early because of the frame: the only `return false` paths are the card\'s own (no feeder, the guide\'s refusal, a declined question, a refused or lost answer), and the line is added to a question that exists',
+    teachFnText.length > 300 && !/frameLine[^\n]*return false/.test(teachFnText) && /replaceAsk/.test(teachFnText) && (teachFnText.match(/fdhTeachFrameAskFa\(/g) || []).length === 1 && /v\.frame_stable === false/.test(teachFnText));
   h.off();
 }
 

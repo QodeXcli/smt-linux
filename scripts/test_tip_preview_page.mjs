@@ -101,9 +101,13 @@ function fnText(name) {
 const previewFn = fnText('Invoke-TipPreview');
 const calibFn = fnText('Get-NozzleBoardXy');
 report('the server has the preview function and the calibration place it calls', previewFn.length > 800 && calibFn.length > 300, `${previewFn.length} ${calibFn.length}`);
+// H1 (2026-11-12): the refusal of a feeder that is not taught is made by one helper that every route shares (New-FeederNotTaughtRefusal), so the code literal is read from it,
+// and the preview is checked to call it.
+const notTaughtFn = fnText('New-FeederNotTaughtRefusal');
+report('the preview refuses a feeder that is not taught through the shared helper, whose code is feeder_not_taught', /New-FeederNotTaughtRefusal \$fd \$rec/.test(previewFn) && /"feeder_not_taught"\)/.test(notTaughtFn), `${previewFn.length} ${notTaughtFn.length}`);
 const codes = uniq([
-  ...[...(previewFn + '\n' + calibFn).matchAll(/"([a-z][a-z0-9_]*)"\s*\)+\s*(?:\}.*)?$/gm)].map(m => m[1]),
-  ...[...(previewFn + '\n' + calibFn).matchAll(/\bcode\s*=\s*"([a-z][a-z0-9_]*)"/g)].map(m => m[1]),
+  ...[...(previewFn + '\n' + calibFn + '\n' + notTaughtFn).matchAll(/"([a-z][a-z0-9_]*)"\s*\)+\s*(?:\}.*)?$/gm)].map(m => m[1]),
+  ...[...(previewFn + '\n' + calibFn + '\n' + notTaughtFn).matchAll(/\bcode\s*=\s*"([a-z][a-z0-9_]*)"/g)].map(m => m[1]),
 ].filter(c => /^[a-z]+(_[a-z0-9]+)+$|^[a-z]+$/.test(c) && !['x', 'y'].includes(c)));
 const MUST_CODES = ['preview_form', 'nozzle_id', 'feeder_id', 'feeders_file', 'feeder_not_taught', 'bad_target',
   'calibration_unreadable', 'calibration_missing', 'calibration_missing_copy', 'calibration_frame', 'top_link_missing', 'offset_missing'];

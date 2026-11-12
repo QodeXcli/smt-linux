@@ -471,6 +471,15 @@ $w = New-CovWorld; $w.feedersText = "<none>"; $a = Get-Cov $w
 Check ($a.feeders_problem -eq "" -and $a.counts.feeders_taught -eq 0 -and $a.counts.not_taught -eq 614 -and $a.counts.declared -eq 26 -and $a.counts.ok -eq 0) "(5) no feeders.json at all is not an error: every feeder is untaught (614 cells not taught; the 26 declared cells stay declared)"
 $c = Get-Cell $a0 5 2; Check ($c.state -eq 'blank' -and $c.blank -eq 'feeder_not_taught' -and $null -eq $c.gx -and $c.agreement -eq "") "(5) a pocket that is not taught (feeder 5, absent from the file): blank, feeder_not_taught, no number"
 $c = Get-Cell $a0 30 2; Check ($c.state -eq 'blank' -and $c.blank -eq 'feeder_not_taught' -and (Get-FeederRow $a0 30).taught -eq $false -and $null -eq (Get-FeederRow $a0 30).x_mm) "(5) a record with a y and no x is not taught either (the server's own rule: both must be present)"
+# H1 (2026-11-12): ONE rule of «taught» (Test-FeederTaught, webui-server.ps1: x_mm AND y_mm both finite numbers, xy_source NOT part of it), the same as the run plan's, the frame check's and the visit's.
+$w = New-CovWorld; $w.feeders.feeders['3'].y_mm = $null; $a = Get-Cov $w
+$c = Get-Cell $a 3 2; $fr = Get-FeederRow $a 3
+Check ($c.state -eq 'blank' -and $c.blank -eq 'feeder_not_taught' -and $null -eq $c.gx -and $fr.taught -eq $false -and $null -eq $fr.x_mm -and $null -eq $fr.y_mm -and $a.counts.feeders_taught -eq ($a0.counts.feeders_taught - 1)) "(5) H1: a record with an X and no Y is not taught either: blank, feeder_not_taught, no number, and the row shows neither half"
+$w = New-CovWorld; $w.feeders.feeders['3'].xy_source = ''; $a = Get-Cov $w
+$c = Get-Cell $a 3 2; $fr = Get-FeederRow $a 3
+Check ($fr.taught -eq $true -and $c.state -ne 'blank' -and $a.counts.feeders_taught -eq $a0.counts.feeders_taught) "(5) H1: a record with both numbers and NO xy_source is taught (the rule asks for the numbers only), as in the run check"
+$w = New-CovWorld; $w.feeders.feeders['3'].x_mm = $null; $w.feeders.feeders['3'].y_mm = $null; $a = Get-Cov $w
+Check ((Get-FeederRow $a 3).taught -eq $false -and (Get-Cell $a 3 2).blank -eq 'feeder_not_taught') "(5) H1: a record with neither number is not taught"
 $fr = Get-FeederRow $a0 3
 Check ($fr.taught -eq $true -and (Near $fr.x_mm 200) -and (Near $fr.y_mm 40) -and $fr.xy_source -eq 'taught_topcam' -and $fr.datum_id -eq 'D1' -and $fr.datum_source -eq 'switch_home') "(5) a taught feeder row carries the pocket, how it was taught (xy_source) and under which datum"
 $w = New-CovWorld; $w.feeders.feeders['3'].xy_source = 'typed'; $a = Get-Cov $w

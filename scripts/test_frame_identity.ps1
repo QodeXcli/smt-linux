@@ -150,7 +150,7 @@ function Write-Journal([string]$kind, [string]$msg = "", $data = $null, [string]
     [void]$script:jlog.Add(@{ kind = $kind; msg = $msg; data = $data; subj = $subj })
 }
 function Send-Json($obj) { $script:sent = $obj; $script:sentCount++ }
-function Send-Refusal([string]$msg, [string]$code = "") { $script:refusal = @{ text = $msg; code = $code }; $script:refusalCount++ }
+function Send-Refusal([string]$msg, [string]$code = "", $extra = $null) { $script:refusal = @{ text = $msg; code = $code; extra = $extra }; $script:refusalCount++ }
 
 # A route's text, run the way the server runs it: as the body of a block that answers once ('continue' leaves it).
 function Invoke-Route([string]$bodyText, [hashtable]$query = @{}) {
@@ -573,6 +573,35 @@ Assert-Refused "the datum in force is a hand-pushed corner (the motion gate refu
 Check ($r.text -like "*Press Reset*") "(7) the refusal for a hand-pushed corner says to press Reset"
 Get-Fresh; $fb = Get-StoredFilesBytes
 Assert-Refused "the feeder has never been taught" (Invoke-FrameCheck "6") "feeder_not_taught" $fb 0
+# H1 (2026-11-12): ONE rule for «taught» (Test-FeederTaught: x_mm AND y_mm both finite numbers). The check already refused a record with no Y; it now asks the
+# shared rule, and names the half that is missing. A record with ONE half is refused at use (it loads fine), and the check records nothing.
+foreach ($half in @(@("y", "an X and no Y (half a position)", $true, $false), @("x", "a Y and no X (half a position)", $false, $true))) {
+    Get-Fresh
+    $hst = Get-FeedersFileState
+    $hrec = $hst.data.feeders["5"]
+    if (-not $half[2]) { $hrec.x_mm = $null }
+    if (-not $half[3]) { $hrec.y_mm = $null }
+    $hst.data.feeders["5"] = $hrec
+    $hwhy = Save-CycleFile $feedersFile $hst.data
+    Check ($hwhy -eq "") "(7) the fixture: a feeders.json with $($half[1]) is written (a half record is a valid file)"
+    $fb = Get-StoredFilesBytes
+    $rh = Invoke-FrameCheck "5"
+    Assert-Refused ("the feeder has " + $half[1]) $rh "feeder_not_taught" $fb 0
+    Check ($rh.missing -ceq $half[0] -and $rh.text -like "Cycle data refused: feeder 5 has a taught*but no taught*teach it again, then Reset, then check it*") ("(7) the refusal names the half that is missing («" + $half[0] + "») and keeps the sentence's tail: teach it again, then Reset, then check it")
+}
+Get-Fresh
+$hst = Get-FeedersFileState
+$hrec = $hst.data.feeders["5"]; $hrec.x_mm = $null; $hrec.y_mm = $null
+$hst.data.feeders["5"] = $hrec; [void](Save-CycleFile $feedersFile $hst.data); $fb = Get-StoredFilesBytes
+$rh = Invoke-FrameCheck "5"
+Assert-Refused "the feeder has a record and no position at all" $rh "feeder_not_taught" $fb 0
+Check ($rh.missing -ceq "both" -and $rh.text -eq "Cycle data refused: feeder 5 has no taught position yet - teach it first, then Reset, then check it. Nothing was written.") "(7) ... and keeps the sentence it always had, with missing «both»"
+Get-Fresh
+$hst = Get-FeedersFileState
+$hrec = $hst.data.feeders["5"]; $hrec.xy_source = $null
+$hst.data.feeders["5"] = $hrec; [void](Save-CycleFile $feedersFile $hst.data)
+$rh = Invoke-FrameCheck "5"
+Check ($rh.ok -eq $true) "(7) the control: a record with both numbers and NO xy_source is taught (xy_source is not part of the rule), so the check measures it"
 Get-Fresh
 Write-FeederBeforeReset 5 "sh-ffffffffff" "switch_home"; $fb = Get-StoredFilesBytes
 $r = Invoke-FrameCheck "5"
@@ -891,6 +920,12 @@ Set-Gantry 300.0 50.0
 $script:gantryLastGoto = @{ px = [long]$script:dpos0; py = [long]$script:dpos1 }
 Invoke-Route $checkPostBody @{ feeder = "5" }
 Check ($null -eq $script:sent -and $script:refusal.code -ceq "frame_check_not_centred" -and $script:refusal.text -like "Cycle data refused:*" -and -not (Test-Path -LiteralPath $frameChecksFile)) "(11) a POST at the last commanded place is refused over HTTP with frame_check_not_centred, no view, and nothing written"
+Get-Fresh
+$hst = Get-FeedersFileState
+$hrec = $hst.data.feeders["5"]; $hrec.y_mm = $null
+$hst.data.feeders["5"] = $hrec; [void](Save-CycleFile $feedersFile $hst.data)
+Invoke-Route $checkPostBody @{ feeder = "5" }
+Check ($null -eq $script:sent -and $script:refusal.code -ceq "feeder_not_taught" -and $null -ne $script:refusal.extra -and $script:refusal.extra.missing -ceq "y" -and -not (Test-Path -LiteralPath $frameChecksFile)) "(11) a POST for a feeder with half a position is refused over HTTP with feeder_not_taught and missing «y» beside it, no view, and nothing written"
 Get-Fresh
 Write-FeederBeforeReset 5 "0a1b2c3d4e5f" "switch_home"
 Invoke-Route $checkPostBody @{ feeder = "5" }

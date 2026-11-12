@@ -93,7 +93,7 @@ const listOf = name => {
 };
 const problemCodes = listOf('problems');
 const warningCodes = listOf('warnings');
-report('cycle.ps1 lists its problem codes and warning codes (32 and 13)', problemCodes.length === 32 && warningCodes.length === 13, `${problemCodes.length} ${warningCodes.length}`);
+report('cycle.ps1 lists its problem codes and warning codes (32 and 14)', problemCodes.length === 32 && warningCodes.length === 14, `${problemCodes.length} ${warningCodes.length}`);
 const allCodes = problemCodes.concat(warningCodes);
 // The literals passed to a finding, with the argument names of each call.
 const argKeys = {};
@@ -270,7 +270,7 @@ async function fresh() {
   const h = await fresh();
   const keys = h.page('Object.keys(RUN_FA)');
   const missing = allCodes.filter(c => !keys.includes(c));
-  report(`every one of the ${allCodes.length} codes of cycle.ps1 has an entry in RUN_FA (without one: ${missing.join(', ')})`, missing.length === 0 && allCodes.length === 45);
+  report(`every one of the ${allCodes.length} codes of cycle.ps1 has an entry in RUN_FA (without one: ${missing.join(', ')})`, missing.length === 0 && allCodes.length === 46);
   const extra = keys.filter(c => !allCodes.includes(c));
   report('RUN_FA keeps no entry for a code the server does not have', extra.length === 0, extra.join(', '));
   const bad = [];
@@ -798,7 +798,8 @@ const jobSpec = { components: [comp('R1', 'C0402', 10, 5, 0, 3, 1), comp('R2', '
     for (const k of argKeys[c] || []) {
       o[k] = { where: 'pick', missing: 'station', what: 'feeder', reason: 'insufficient', frame: 'top_camera_legacy', nozzle: 3, ref_nozzle: 1, feeder: 5, feeders: '3, 5', nozzles: '2, 4', count: 2, board_k: 0, idx: 4, batch: 2,
         x_mm: 16.4, y_mm: -3.25, base_ms: 280, ms_per_mm: 90, ms_per_deg: 2.5, steps_per_deg: 17.778, used: 2, untipped: 1, packages: '0402', pkg: 'SOT-23', ref: 'R7', gate: 'stop_halted',
-        datum: 'D2', fiducial_datum: 'D1', why: 'the server said so', stale_why: 'other_frame_changed', at: '2026-10-22T08:00:00Z', age_ms: 4200, on: '2026-10-28' }[k];
+        datum: 'D2', fiducial_datum: 'D1', why: 'the server said so', stale_why: 'other_frame_changed', at: '2026-10-22T08:00:00Z', age_ms: 4200, on: '2026-10-28',
+        pairs: 1, closest_mm: 0.5, tol_mm: 1 }[k];   // H1 (2026-11-12): the arguments of feeder_spot_shared
     }
     return o;
   };

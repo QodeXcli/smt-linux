@@ -351,7 +351,7 @@ Check ($r0.kind -eq 'run_plan_check') "(3) the answer says what it is: kind run_
 # =====================================================================================================================
 $codes = Get-RunPlanCodes
 $allCodes = @($codes.problems) + @($codes.warnings)
-Check (@($codes.problems).Count -eq 32 -and @($codes.warnings).Count -eq 13) "(1) 32 problem codes and 13 warning codes"
+Check (@($codes.problems).Count -eq 32 -and @($codes.warnings).Count -eq 14) "(1) 32 problem codes and 14 warning codes (H1, 2026-11-12: feeder_spot_shared)"
 Check ((@($allCodes | Sort-Object -Unique)).Count -eq $allCodes.Count) "(1) no code is in the list twice, or in both lists"
 Check (@($allCodes | Where-Object { $_ -notmatch '^[a-z][a-z0-9]*(_[a-z0-9]+)*$' }).Count -eq 0) "(1) every code is a stable snake_case name"
 foreach ($c in @('gantry_not_ready', 'head_unreachable', 'head_rebooted', 'gantry_board_restarted', 'gantry_board_silent', 'nozzle_not_fitted', 'nozzle_unhomed', 'calib_unreadable', 'calib_frame', 'top_link_missing', 'offset_missing', 'nozzle_tip_unknown',
@@ -1059,6 +1059,149 @@ Check (@(Get-Finding $res.warnings 'air_depth_unknown')[0].args.reason -eq 'plac
 Reset-Machine; $w = New-World; $w.plan.placements[0].pkg = 'SOT-23'; $res = Invoke-World $w 'air'
 Expect-Problems $res @() "(6) air mode, a package with no thickness: no problem"
 Expect-Warnings $res @('air_depth_unknown', 'k_r_assumed') "(6) ... air_depth_unknown, reason package_unknown"
+
+# feeder_spot_shared (H1, 2026-11-12): two feeders of the plan on ONE spot. A WARNING only (it blocks nothing, writes nothing); the base feeders stand 20 mm apart.
+$spotBase = @('k_r_assumed', 'pump_not_commanded', 'part_check_off')
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].x_mm = 200.5; $res = Invoke-World $w
+Expect-Problems $res @() "(6) feeders 3 and 5 half a millimetre apart: no problem (a warning blocks nothing)"
+Expect-Warnings $res (@('feeder_spot_shared') + $spotBase) "(6) ... feeder_spot_shared"
+$sp = @(Get-Finding $res.warnings 'feeder_spot_shared')
+Check ($res.ok -eq $true -and $sp.Count -eq 1 -and $sp[0].args.feeders -eq '3, 5' -and $sp[0].args.count -eq 2 -and $sp[0].args.pairs -eq 1 -and [double]$sp[0].args.closest_mm -eq 0.5 -and [double]$sp[0].args.tol_mm -eq 1.0) "(6) ... naming feeders 3, 5, one pair, 0.5 mm, the tolerance of 1 mm; the check is still ok"
+Check ($script:forbiddenCalls.Count -eq 0 -and @($script:zmcCmds | Where-Object { $_ -notlike '?IDLE(*' }).Count -eq 0) "(6) ... and nothing was sent, moved or written (the only ZMC commands are the ?IDLE reads)"
+Check ([double]$sp[0].args.tol_mm -eq [double](Get-RunSpotTolMm)) "(6) ... the tolerance in the finding is Get-RunSpotTolMm's (the number the page's FBK_SPOT_TOL_MM is held equal to by scripts/fixtures/feeder_spot_cases.json)"
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].x_mm = 201.0; $res = Invoke-World $w
+Expect-Warnings $res (@('feeder_spot_shared') + $spotBase) "(6) ... exactly on the tolerance (1.0 mm) is shared: the boundary is inclusive"
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].x_mm = 201.001; $res = Invoke-World $w
+Expect-Warnings $res $spotBase "(6) ... a micron past the tolerance is not"
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].y_mm = 40.6; $w.feeders.feeders['5'].x_mm = 200.0; $res = Invoke-World $w
+Expect-Warnings $res (@('feeder_spot_shared') + $spotBase) "(6) ... along Y the same: 0.6 mm is shared"
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].x_mm = 200.4; $w.feeders.feeders['7'].x_mm = 200.7; $res = Invoke-World $w
+$sp = @(Get-Finding $res.warnings 'feeder_spot_shared')
+Expect-Warnings $res (@('feeder_spot_shared') + $spotBase) "(6) three feeders on one spot: ONE finding for the whole plan"
+Check ($sp.Count -eq 1 -and $sp[0].args.feeders -eq '3, 5, 7' -and $sp[0].args.count -eq 3 -and $sp[0].args.pairs -eq 3 -and [double]$sp[0].args.closest_mm -eq 0.3) "(6) ... feeders 3, 5, 7, three pairs, the closest 0.3 mm (5 and 7)"
+# the frame filter: a record of another frame is a point of another coordinate system, not a neighbour
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].x_mm = 200.5; $w.feeders.feeders['5'].datum_id = 'D0'; $w.feeders.feeders['5'].datum_source = 'corner_manual'; $res = Invoke-World $w
+Expect-Warnings $res (@('taught_old_datum') + $spotBase) "(6) a neighbour taught under ANOTHER datum is not compared (taught_old_datum already names it): no feeder_spot_shared"
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].x_mm = 200.5; $w.feeders.feeders['5'].datum_id = 'D0'; $res = Invoke-World $w
+Expect-Warnings $res (@('feeder_spot_shared') + $spotBase) "(6) ... a different id from the same home switches IS the same frame (the one comparison, Get-DatumFrameVerdict): compared"
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].x_mm = 200.5; $w.feeders.feeders['5'].datum_id = ''; $w.feeders.feeders['5'].datum_source = ''; $res = Invoke-World $w
+Check (@(Get-Finding $res.warnings 'feeder_spot_shared').Count -eq 0) "(6) ... a neighbour with no datum recorded is not compared either"
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].x_mm = 200.5; $machineState.datum_id = ''; $machineState.datum_source = ''; $machineState.datum_set = $false; $res = Invoke-World $w
+Check (@(Get-Finding $res.warnings 'feeder_spot_shared').Count -eq 0) "(6) ... and with NO datum in force nothing is comparable: no feeder_spot_shared"
+# THE FEEDER A NEIGHBOUR IS LOOKED UP FOR is itself in the frame in force (H1 fix round, 2026-11-12). Before it, only the neighbours were filtered, so a stale feeder with the LOWER number
+# still raised the warning against a current feeder 0.5 mm from it (the pair is counted from the lower number's side), while the same two feeders with the numbers swapped raised nothing:
+# what the warning said depended on how the feeders were numbered. Two numbers of different coordinate systems say nothing about one pocket.
+Reset-Machine; $w = New-World; $w.feeders.feeders['3'].datum_id = 'D0'; $w.feeders.feeders['3'].datum_source = 'corner_manual'; $w.feeders.feeders['5'].x_mm = 200.5; $res = Invoke-World $w
+Expect-Warnings $res (@('taught_old_datum') + $spotBase) "(6) the LOWER-numbered feeder (3) taught under ANOTHER datum, 0.5 mm from a current-frame feeder 5: no feeder_spot_shared (taught_old_datum names 3; a point of another frame is no anchor either)"
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].datum_id = 'D0'; $w.feeders.feeders['5'].datum_source = 'corner_manual'; $w.feeders.feeders['5'].x_mm = 200.5; $res = Invoke-World $w
+Expect-Warnings $res (@('taught_old_datum') + $spotBase) "(6) ... and with the numbers swapped (the HIGHER one stale) the answer is the same: the numbering decides nothing"
+Reset-Machine; $w = New-World; $w.feeders.feeders['3'].datum_id = 'D0'; $w.feeders.feeders['3'].datum_source = 'corner_manual'; $w.feeders.feeders['5'].x_mm = 200.4; $w.feeders.feeders['7'].x_mm = 200.7; $res = Invoke-World $w
+$sp = @(Get-Finding $res.warnings 'feeder_spot_shared')
+Expect-Warnings $res (@('taught_old_datum', 'feeder_spot_shared') + $spotBase) "(6) feeder 3 stale beside feeders 5 and 7 that share a spot in the frame in force: the spot warning is raised, for 5 and 7"
+Check ($sp.Count -eq 1 -and $sp[0].args.feeders -eq '5, 7' -and $sp[0].args.count -eq 2 -and $sp[0].args.pairs -eq 1 -and [double]$sp[0].args.closest_mm -eq 0.3) "(6) ... naming feeders 5, 7 only, one pair, 0.3 mm: the stale feeder 3 (0.4 and 0.7 mm away, in another frame) is in neither the list nor the count"
+# the figure the operator reads is rounded to the micron and no coarser (a 0.123456 mm gap is 0.123, not 0.1 or 0)
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].x_mm = 200.123456; $res = Invoke-World $w
+$sp = @(Get-Finding $res.warnings 'feeder_spot_shared')
+Check ($sp.Count -eq 1 -and [double]$sp[0].args.closest_mm -eq 0.123) ("(6) the closest distance is rounded to the micron: 0.123456 mm is reported as 0.123 (" + $(if ($sp.Count -eq 1) { $sp[0].args.closest_mm } else { 'no finding' }) + ")")
+# a feeders.json that cannot be read: one problem, no spot warning, no exception (the spot check has nothing to compare and says nothing)
+Reset-Machine; $w = New-World; $w.feedersText = "{ broken"; $res = Invoke-World $w
+Check (@(Get-Finding $res.problems 'feeders_unreadable').Count -eq 1 -and @(Get-Finding $res.warnings 'feeder_spot_shared').Count -eq 0 -and $res.kind -eq 'run_plan_check') "(6) a feeders.json that cannot be read raises no feeder_spot_shared and does not throw"
+# a feeder-level problem beside a pair on one spot: the pair is still said (the warning is independent of the problems), and nothing is hidden by a problem
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].x_mm = 200.5; $w.feeders.feeders['7'].enabled = $false; $res = Invoke-World $w
+Check (@(Get-Finding $res.problems 'feeder_disabled').Count -eq 1 -and @(Get-Finding $res.warnings 'feeder_spot_shared').Count -eq 1) "(6) a disabled feeder (7) beside the pair 3 and 5 on one spot: the problem and the spot warning are both said"
+# EIGHTY FEEDERS, the whole bank, which is the owner's target: the frame is asked once per feeder and never once per pair, so the check is bounded by the feeder count (Get-DatumFrameVerdict
+# is counted by a wrapper; 80 taught feeders make at most a few hundred calls, where one per pair made 6400 and about a second on the server's main thread, which a STOP cannot interrupt)
+function New-SpotWorld([int]$count, [double]$spacing) {
+    $w = New-World
+    $w.feeders.feeders = [ordered]@{}
+    for ($i = 1; $i -le $count; $i++) { $w.feeders.feeders[[string]$i] = New-WorldFeeder (100.0 + $spacing * ($i - 1)) 40.0 20.0 0.0 }
+    $plc = New-Object System.Collections.ArrayList
+    $bat = New-Object System.Collections.ArrayList
+    $cur = New-Object System.Collections.ArrayList
+    for ($i = 1; $i -le $count; $i++) {
+        $k = $i - 1
+        # nozzles 2, 3 and 4 in turn (they have tip deltas, reach every feeder, and a batch uses each nozzle once), batches of three
+        [void]$plc.Add((New-WorldPlacement $k 0 ("P" + $k) '0402' $i (2 + ($k % 3)) (110.0 + ($k % 10) * 15) (105.0 + [Math]::Floor($k / 10) * 10) 0.0))
+        [void]$cur.Add($k)
+        if ($cur.Count -eq 3 -or $i -eq $count) { [void]$bat.Add(@($cur.ToArray())); $cur.Clear() }
+    }
+    $w.plan.placements = $plc.ToArray()
+    $w.plan.batches = @($bat | ForEach-Object { , @($_) })
+    return $w
+}
+$script:verdictCalls = 0
+$verdictReal = ${function:Get-DatumFrameVerdict}
+function Get-DatumFrameVerdict { $script:verdictCalls++; return (& $verdictReal @args) }
+Reset-Machine; $script:verdictCalls = 0
+$swS = [System.Diagnostics.Stopwatch]::StartNew()
+$res = Invoke-World (New-SpotWorld 80 7.0) 'air'
+$swS.Stop()
+$callsSpaced = $script:verdictCalls
+"info: a plan that uses all 80 taught feeders, well apart, was checked in " + [int]$swS.ElapsedMilliseconds + " ms (including its files and its JSON), with " + $callsSpaced + " frame verdicts"
+Check ($res.ok -and $res.summary.placements -eq 80 -and @(Get-Finding $res.warnings 'feeder_spot_shared').Count -eq 0 -and @(Get-Finding $res.warnings 'taught_old_datum').Count -eq 0) ("(6) a plan that uses all 80 feeders, 7 mm apart, is ok and raises no spot warning [problems: " + (Join-Codes $res.problems) + "; warnings: " + (Join-Codes $res.warnings) + "]")
+Check ($callsSpaced -ge 80 -and $callsSpaced -lt 400) ("(6) ... and asks the frame comparison " + $callsSpaced + " times, a few for each feeder and never one for each PAIR of feeders (80 x 80 would be 6400)")
+Reset-Machine; $script:verdictCalls = 0
+$res = Invoke-World (New-SpotWorld 80 0.2) 'air'
+$spD = @(Get-Finding $res.warnings 'feeder_spot_shared')
+Check ($spD.Count -eq 1 -and $spD[0].args.count -eq 80 -and $spD[0].args.pairs -gt 80 -and $script:verdictCalls -lt 400) ("(6) 80 feeders 0.2 mm apart (a row on one pocket): ONE finding naming all 80 and " + $(if ($spD.Count -eq 1) { $spD[0].args.pairs } else { 0 }) + " pairs, and still " + $script:verdictCalls + " frame verdicts, not one per pair")
+Set-Item -Path Function:\Get-DatumFrameVerdict -Value $verdictReal
+# a STOP during the spot comparison ends the check, as it does anywhere else in it: every poll_every feeders (never at the first). The last ask of a check with 60 feeders is the one
+# inside that loop (feeder 51), so a STOP served on the LAST ask is a stop only if the loop asks at all.
+$script:spotAsks = 0; $script:spotStopAt = 0
+$spotPoll = { $script:spotAsks++; return ($script:spotStopAt -gt 0 -and $script:spotAsks -ge $script:spotStopAt) }
+Reset-Machine; $script:spotAsks = 0; $script:spotStopAt = 0
+$res = Invoke-World (New-SpotWorld 60 7.0) 'air' $spotPoll
+$asks60 = $script:spotAsks
+Check ($res.ok -and $res.stopped -eq $false -and $asks60 -ge 5) ("(6) a check of 60 taught feeders is polled " + $asks60 + " times and passes [problems: " + (Join-Codes $res.problems) + "]")
+# (the count of asks alone cannot tell where a STOP landed: a check whose spot loop never asks would simply have one ask fewer and stop at the ask before it. So Get-RunSpotNear is counted
+# too: it is what the spot loop calls for each feeder it has passed, so a STOP served inside the loop leaves exactly poll_every (50) calls behind it, and one served before it, none.)
+$script:nearCalls = 0
+$nearReal = ${function:Get-RunSpotNear}
+function Get-RunSpotNear { $script:nearCalls++; return (& $nearReal @args) }
+Reset-Machine; $script:spotAsks = 0; $script:spotStopAt = $asks60; $script:nearCalls = 0
+$res = Invoke-World (New-SpotWorld 60 7.0) 'air' $spotPoll
+$nearAtStop = $script:nearCalls
+Check ($res.stopped -eq $true -and -not $res.ok -and @($res.warnings).Count -eq 0 -and $script:spotAsks -eq $asks60) ("(6) a STOP served at the LAST ask (" + $asks60 + ", inside the spot comparison) ends the check: stopped true, no finding, no more asks")
+Check ($nearAtStop -eq 50) ("(6) ... and that ask is the one INSIDE the spot loop: the loop had compared exactly poll_every (50) feeders when it asked (" + $nearAtStop + "); with no ask in the loop the STOP would have landed before the comparison, at 0")
+Reset-Machine; $script:spotAsks = 0; $script:spotStopAt = 0; $script:nearCalls = 0
+$res = Invoke-World (New-SpotWorld 60 7.0) 'air' $spotPoll
+Check ($res.ok -and $script:nearCalls -eq 60) ("(6) ... and a check nobody stops compares every feeder once (60 calls): " + $script:nearCalls)
+Set-Item -Path Function:\Get-RunSpotNear -Value $nearReal
+Reset-Machine; $script:spotAsks = 0; $script:spotStopAt = 0
+$res = Invoke-World (New-SpotWorld 10 7.0) 'air' $spotPoll
+$asks10 = $script:spotAsks
+Check ($asks60 -gt $asks10) ("(6) the comparison asks again only after poll_every feeders: 10 feeders are polled " + $asks10 + " times, 60 feeders " + $asks60)
+
+# only feeders the plan uses, only taught ones
+Reset-Machine; $w = New-World; $f9 = New-WorldFeeder 200.3 40.0 20.0 0.0; $w.feeders.feeders['9'] = $f9; $res = Invoke-World $w
+Expect-Warnings $res $spotBase "(6) a feeder the plan does not use (9, 0.3 mm from feeder 3) is not compared"
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].x_mm = 200.5; $w.plan.placements[2].feeder = 3; $w.plan.placements[2].nozzle = 3; $res = Invoke-World $w
+Expect-Warnings $res $spotBase "(6) ... a feeder that has left the plan (feeder 5 unused) is not compared with the feeders that stay"
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].x_mm = 200.5; $w.feeders.feeders['5'].y_mm = $null; $res = Invoke-World $w
+Expect-Alone $res 'feeder_not_taught' "(6) half a position (feeder 5: X only) is not taught: feeder_not_taught, and it is not a neighbour either"
+Check (@(Get-Finding $res.warnings 'feeder_spot_shared').Count -eq 0) "(6) ... no feeder_spot_shared from a half record"
+# a half record is not read as a point on the axis it lacks (a missing number read as 0 would put feeder 5 at Y 0, beside a feeder taught at Y 0.3)
+Reset-Machine; $w = New-World; $w.feeders.feeders['3'].y_mm = 0.3; $w.feeders.feeders['5'].x_mm = 200.0; $w.feeders.feeders['5'].y_mm = $null; $res = Invoke-World $w
+Check (@(Get-Finding $res.problems 'feeder_not_taught').Count -eq 1 -and @(Get-Finding $res.warnings 'feeder_spot_shared').Count -eq 0) "(6) ... a half record is not read as a point on the axis it lacks: feeder 5 with no Y is not at Y 0, so feeder 3 at Y 0.3 is not its neighbour"
+Reset-Machine; $w = New-World; $w.feeders.feeders['3'].x_mm = 0.3; $w.feeders.feeders['3'].y_mm = 40.0; $w.feeders.feeders['5'].x_mm = $null; $w.feeders.feeders['5'].y_mm = 40.0; $res = Invoke-World $w
+Check (@(Get-Finding $res.problems 'feeder_not_taught').Count -eq 1 -and @(Get-Finding $res.warnings 'feeder_spot_shared').Count -eq 0) "(6) ... and likewise a record with no X is not at X 0"
+# the mode does not matter: the plan goes to the same pockets
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].x_mm = 200.5; $res = Invoke-World $w 'air'
+Expect-Warnings $res @('feeder_spot_shared', 'k_r_assumed') "(6) ... in air mode too"
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].x_mm = 200.5; $res = Invoke-World $w 'pick_to_reject'
+Expect-Warnings $res @('feeder_spot_shared', 'pump_not_commanded') "(6) ... and in pick_to_reject"
+# H1: one rule for «taught» in the run plan: X AND Y numbers, nothing else (xy_source is not part of it); half a position is refused by name
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].y_mm = $null; $res = Invoke-World $w
+Expect-Alone $res 'feeder_not_taught' "(5) feeder 5 with an X and no Y: feeder_not_taught (half a position is never used)"
+Check (@(Get-Finding $res.problems 'feeder_not_taught')[0].args.feeder -eq 5) "(5) ... naming feeder 5"
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].x_mm = $null; $res = Invoke-World $w
+Expect-Alone $res 'feeder_not_taught' "(5) feeder 5 with a Y and no X: feeder_not_taught"
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].y_mm = $null; $res = Invoke-World $w 'air'
+Expect-Alone $res 'feeder_not_taught' "(5) ... in air mode too (a Y-less pocket is not gone over)"
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].xy_source = ''; $res = Invoke-World $w
+Expect-Problems $res @() "(5) a feeder with both numbers and NO xy_source is taught (the rule asks for the numbers only): no problem"
+Reset-Machine; $w = New-World; $w.feeders.feeders['5'].x_mm = '220'; $res = Invoke-World $w
+Expect-Alone $res 'feeders_unreadable' "(5) an X that is a text is refused by the file's shape check on load (feeders_unreadable), so the rule never sees it"
 
 # =====================================================================================================================
 # (7) which check applies in which mode

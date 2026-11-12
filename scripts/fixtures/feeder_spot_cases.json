@@ -1,0 +1,704 @@
+{
+  "version": 1,
+  "note": "The table the server's Get-RunSpotHeldBy (cycle.ps1) and the page's fbkSpotHeldBy (webui/index.html, FBK PURE block) are BOTH run against: scripts/test_feeder_spot_parity.ps1 and scripts/test_feeder_spot_page.mjs read this one file, so the two cannot drift apart without a test failing (H1, 2026-11-12; the same pattern as datum_frame_cases.json). tolerance_mm is the ONE number held in two places: Get-RunSpotTolMm in cycle.ps1 and FBK_SPOT_TOL_MM in the page; both tests fail when either is not this number. 'taught' is the model's input map { feeder number: { x, y, datum_id, datum_source } } (mm, gantry frame); 'query' is the point asked about and the feeder to skip (0: none); 'held_by' is the answer: every OTHER feeder whose taught point lies within tolerance_mm of the point, in the frame of the datum in force (now_id, now_source), nearest first and then by number; distance_mm is checked to 1e-9. A point in another frame is never compared (it is shown stale by the frame verdict, not counted as a neighbour). The boundary is inclusive. A coordinate beyond +-1e6 mm is not a coordinate (the bound of the rule «taught», Test-FeederTaught and the page's fdhTaught): it is skipped on both sides, and +-1e6 itself is held. Not a safety function: it says two numbers are one pocket under two names; it measures no pocket and refuses nothing on its own (the page's teach refuses a second press on a point, the run check warns).",
+  "tolerance_mm": 1,
+  "cases": [
+    {
+      "name": "no feeder taught: nobody holds the spot",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {},
+      "query": {
+        "x": 200,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": []
+    },
+    {
+      "name": "one feeder 0.5 mm away in the frame in force",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200.4,
+        "y": 40.3,
+        "skip": 5
+      },
+      "held_by": [
+        {
+          "feeder": 3,
+          "distance_mm": 0.5
+        }
+      ]
+    },
+    {
+      "name": "exactly on the tolerance (1 mm along X): inclusive, held",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 201,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": [
+        {
+          "feeder": 3,
+          "distance_mm": 1
+        }
+      ],
+      "why": "the boundary is inclusive on both sides"
+    },
+    {
+      "name": "exactly on the tolerance (1 mm along Y): inclusive, held",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200,
+        "y": 41,
+        "skip": 5
+      },
+      "held_by": [
+        {
+          "feeder": 3,
+          "distance_mm": 1
+        }
+      ]
+    },
+    {
+      "name": "a micron past the tolerance (1.001 mm): not held",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 201.001,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": []
+    },
+    {
+      "name": "a micron inside the tolerance (0.999 mm): held",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200.999,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": [
+        {
+          "feeder": 3,
+          "distance_mm": 0.999
+        }
+      ]
+    },
+    {
+      "name": "a diagonal of 0.7 and 0.7 (0.99 mm): held",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200.7,
+        "y": 40.7,
+        "skip": 5
+      },
+      "held_by": [
+        {
+          "feeder": 3,
+          "distance_mm": 0.98994949366117
+        }
+      ],
+      "why": "the distance is Euclidean, not a box: a corner of the 1 mm square is 1.41 mm away"
+    },
+    {
+      "name": "a diagonal of 0.8 and 0.8 (1.13 mm): not held",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200.8,
+        "y": 40.8,
+        "skip": 5
+      },
+      "held_by": []
+    },
+    {
+      "name": "the feeder's own point is not its neighbour (skip)",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "5": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": []
+    },
+    {
+      "name": "with no feeder to skip (0) a feeder on the very point is held at distance 0",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "5": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200,
+        "y": 40,
+        "skip": 0
+      },
+      "held_by": [
+        {
+          "feeder": 5,
+          "distance_mm": 0
+        }
+      ]
+    },
+    {
+      "name": "a feeder taught under another home-switch frame (the homing setup changed): another frame, not compared",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "sh-ffffffffff",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200.2,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": []
+    },
+    {
+      "name": "a legacy record (a random id, source switch_home) with a home-switch frame in force: unsigned, taken as the same frame, held",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "0a1b2c3d4e5f",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200.2,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": [
+        {
+          "feeder": 3,
+          "distance_mm": 0.2
+        }
+      ]
+    },
+    {
+      "name": "a feeder taught under a mark while the home switches are in force: another frame, not compared",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "m00000000001",
+          "datum_source": "mark"
+        }
+      },
+      "query": {
+        "x": 200.2,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": []
+    },
+    {
+      "name": "two feeders taught under the very same mark event (a mark is in force): the same frame, held",
+      "now_id": "m00000000001",
+      "now_source": "mark",
+      "taught": {
+        "3": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "m00000000001",
+          "datum_source": "mark"
+        }
+      },
+      "query": {
+        "x": 200.2,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": [
+        {
+          "feeder": 3,
+          "distance_mm": 0.2
+        }
+      ]
+    },
+    {
+      "name": "a feeder taught under ANOTHER mark event than the one in force: another frame, not compared",
+      "now_id": "m00000000001",
+      "now_source": "mark",
+      "taught": {
+        "3": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "m00000000002",
+          "datum_source": "mark"
+        }
+      },
+      "query": {
+        "x": 200.2,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": []
+    },
+    {
+      "name": "no datum in force: nothing is comparable, nobody holds the spot",
+      "now_id": "",
+      "now_source": "",
+      "taught": {
+        "3": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200.2,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": []
+    },
+    {
+      "name": "a feeder with no datum id at all: it cannot be said which frame, not compared",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 200,
+          "y": 40,
+          "datum_id": null,
+          "datum_source": null
+        }
+      },
+      "query": {
+        "x": 200.2,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": []
+    },
+    {
+      "name": "a stable id and no source: judged by the id (a home-switch record), held",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": null
+        }
+      },
+      "query": {
+        "x": 200.2,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": [
+        {
+          "feeder": 3,
+          "distance_mm": 0.2
+        }
+      ]
+    },
+    {
+      "name": "two neighbours: nearest first, whatever the numbers",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 200.6,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        },
+        "7": {
+          "x": 200.3,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": [
+        {
+          "feeder": 7,
+          "distance_mm": 0.3
+        },
+        {
+          "feeder": 3,
+          "distance_mm": 0.6
+        }
+      ]
+    },
+    {
+      "name": "two neighbours at the same distance: the lower number first",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "9": {
+          "x": 199.5,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        },
+        "4": {
+          "x": 200.5,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": [
+        {
+          "feeder": 4,
+          "distance_mm": 0.5
+        },
+        {
+          "feeder": 9,
+          "distance_mm": 0.5
+        }
+      ]
+    },
+    {
+      "name": "a record with no X is not a point: skipped",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": null,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": []
+    },
+    {
+      "name": "a record with no Y is not a point: skipped",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 200,
+          "y": null,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": []
+    },
+    {
+      "name": "a feeder key that is not a plain number (03, abc, 0) is skipped",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "03": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        },
+        "abc": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        },
+        "0": {
+          "x": 200,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": []
+    },
+    {
+      "name": "far away in the same frame (the next feeder of a row, 20 mm): not held",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 220,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": []
+    },
+    {
+      "name": "one neighbour in the frame and one in another: only the one in the frame",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 200.2,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        },
+        "7": {
+          "x": 200.3,
+          "y": 40,
+          "datum_id": "sh-ffffffffff",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": [
+        {
+          "feeder": 3,
+          "distance_mm": 0.2
+        }
+      ]
+    },
+    {
+      "name": "a coordinate of exactly +1e6 mm is still a coordinate (the bound of the rule «taught» is inclusive): held",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 1000000,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 1000000.5,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": [
+        {
+          "feeder": 3,
+          "distance_mm": 0.5
+        }
+      ]
+    },
+    {
+      "name": "a coordinate beyond +1e6 mm (1000001) is not a coordinate: skipped, though it is 0.5 mm from the point",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 1000001,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 1000000.5,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": []
+    },
+    {
+      "name": "a coordinate of exactly -1e6 mm: held",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": -1000000,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": -1000000.5,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": [
+        {
+          "feeder": 3,
+          "distance_mm": 0.5
+        }
+      ]
+    },
+    {
+      "name": "a coordinate beyond -1e6 mm (-1000001): skipped",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": -1000001,
+          "y": 40,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": -1000000.5,
+        "y": 40,
+        "skip": 5
+      },
+      "held_by": []
+    },
+    {
+      "name": "a Y of exactly +1e6 mm: held",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 200,
+          "y": 1000000,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200,
+        "y": 1000000.5,
+        "skip": 5
+      },
+      "held_by": [
+        {
+          "feeder": 3,
+          "distance_mm": 0.5
+        }
+      ]
+    },
+    {
+      "name": "a Y beyond +1e6 mm (1000001): skipped",
+      "now_id": "sh-0123456789",
+      "now_source": "switch_home",
+      "taught": {
+        "3": {
+          "x": 200,
+          "y": 1000001,
+          "datum_id": "sh-0123456789",
+          "datum_source": "switch_home"
+        }
+      },
+      "query": {
+        "x": 200,
+        "y": 1000000.5,
+        "skip": 5
+      },
+      "held_by": []
+    }
+  ]
+}

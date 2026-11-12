@@ -4258,6 +4258,79 @@ function Test-FeedersShape($d) {
     return ""
 }
 
+# ---- H1 (2026-11-12): ONE rule for «this feeder is taught» ------------------------------------------------------------------------
+# A feeder is TAUGHT when its record holds BOTH x_mm and y_mm as finite numbers. That is the whole rule. xy_source is NOT part of it (a
+# record restored from a copy, or written by an older version, can hold a position and no source text, and it is still a position), and
+# nothing here relies on a prediction being kept out of the file by this rule: a prediction is never written to feeders.json at all.
+# Before H1 the rule was written in nine places and four of them (the visit, the go-to-feeder move, the tip preview and the pick depth)
+# tested x_mm ALONE, so a record with an X and no Y was «taught» for them and [double]$null is 0: they would have sent the top camera, or a
+# nozzle's tip, to Y = 0, which is OUTSIDE the soft limits (Y from y_min_safe_mm, 20 mm on this machine), so only that limit refused it, by accident. The run plan, the coverage table, the reference check, the history
+# warnings, the history summary and the page (fdhTaught) now ask THIS function, so the places cannot drift apart again.
+# A record with one half is NOT refused on load or on restore (Test-FeederRecordShape lets x_mm and y_mm be null on purpose, and a half
+# record that is refused at load would make the whole file unreadable): it is refused AT USE, by name, with the half that is missing.
+# Pure: reads its argument, nothing else.
+# ⚠ Not a safety function. It says a number was RECORDED, never that the pocket is where the number says. Residuals, restated: the E-stop is
+# single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel
+# limit (the soft limits live only in this host); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of
+# 106r on a Z lift is unproven.
+function Get-FeederTaughtMissing($rec) {
+    if ($null -eq $rec) { return "both" }
+    $hasX = (Test-FiniteNumber $rec.x_mm 1e6)
+    $hasY = (Test-FiniteNumber $rec.y_mm 1e6)
+    if ($hasX -and $hasY) { return "" }
+    if ($hasX) { return "y" }
+    if ($hasY) { return "x" }
+    return "both"
+}
+function Test-FeederTaught($rec) { return ((Get-FeederTaughtMissing $rec) -eq "") }
+
+# The refusal's English sentence, for a record that is not taught: which half is missing ("x", "y" or "both"). The page has the Persian,
+# keyed by the code and by `missing` (REFUSAL_CODE_FA and translateRefusal). $after is the sentence's own tail where a route has one.
+function Get-FeederNotTaughtText([int]$fd, [string]$missing, [string]$after = "") {
+    if ($missing -ceq "x") { return ("feeder " + $fd + " has a taught Y but no taught X, so it is not taught (half a position is never used) - teach it again" + $after) }
+    if ($missing -ceq "y") { return ("feeder " + $fd + " has a taught X but no taught Y, so it is not taught (half a position is never used) - teach it again" + $after) }
+    return ("feeder " + $fd + " has no taught position yet - teach it first" + $after)
+}
+
+# The refusal of a feeder that is not taught: the code feeder_not_taught, the sentence above, and `missing` ("x", "y" or "both") beside it,
+# which the route answers (Get-CycleRefusalExtra) and the page turns into the half that is missing. $asProblem is the "Cycle data refused"
+# wording (a refusal of this step's own checks, nothing written); $false is the plain failure of the go-to-feeder move.
+function New-FeederNotTaughtRefusal([int]$fd, $rec, [string]$after = "", [bool]$asProblem = $true) {
+    $miss = Get-FeederTaughtMissing $rec
+    $text = Get-FeederNotTaughtText $fd $miss $after
+    $r = $null
+    if ($asProblem) { $r = (New-CycleProblem $text "feeder_not_taught") } else { $r = (New-CycleFailure $text "feeder_not_taught") }
+    $r.missing = $miss
+    return $r
+}
+
+# What a route adds to its refusal beside the text and the code: @{ missing } for a feeder that is not taught, $null for every other refusal.
+function Get-CycleRefusalExtra($cr) {
+    if (($cr -is [System.Collections.IDictionary]) -and $cr.Contains('missing') -and ([string]$cr.missing -ne "")) { return @{ missing = [string]$cr.missing } }
+    return $null
+}
+
+# What a teach says about the frame it was taught in (H1, 2026-11-12). frame_stable is true ONLY for a datum taken from the home switches
+# (source switch_home) that carries a stable id: the id half is the answer of Test-DatumIdStable, the very predicate Get-DatumFrameVerdict
+# reads (one predicate, not a copy of its prefix test), and the source half says which kind of datum it was. A point taught under any other
+# datum (a mark, a corner reference) can never be recognised as the same frame again: the next Reset from the home switches is another
+# frame, and the point is then shown stale (Get-DatumFrameVerdict: other_source). It is a WARNING that the teach carries; it refuses nothing
+# and the point is saved as it always was. Pure: reads its two arguments.
+function Test-FeederTeachFrameStable([string]$datumSource, [string]$datumId) {
+    return (($datumSource -ceq "switch_home") -and (Test-DatumIdStable $datumId))
+}
+# The English sentence of the warning, "" when the frame is stable. The page has the Persian (fdhTeachFrameFa), keyed by frame_stable.
+function Get-FeederTeachFrameNote([string]$datumSource, [string]$datumId) {
+    if (Test-FeederTeachFrameStable $datumSource $datumId) { return "" }
+    # A home-switch datum whose id is the old random kind (not reachable while every Reset is stamped by New-DatumIdentity, but a predicate that says «not stable» must say what is true of it):
+    # Get-DatumFrameVerdict takes such a point as the SAME frame and calls it unsigned (same_unsigned); it is not shown as another frame.
+    if ($datumSource -ceq "switch_home") {
+        return ("Warning: this point was taught under a home-switch datum whose id (" + $datumId + ") is not a stable signature, so no Reset from the home switches can confirm the frame it was taught in. After the next Reset it is taken as the same frame and shown as unsigned; teach it again after a Reset to sign it. Nothing was refused and nothing was shifted.")
+    }
+    $src = $(if ($datumSource -eq "") { "unknown source" } else { $datumSource })
+    return ("Warning: this point was taught under a datum that cannot recur (" + $src + ", id " + $datumId + "). After the next Reset from the home switches it will be shown as taught in another frame, and it must then be taught again. Nothing was refused and nothing was shifted.")
+}
+
 # Checks one board touch point: every field the server writes, present; a finite position, a depth from 0 to 50 mm, a nozzle 1..12,
 # and the texts. Nothing is defaulted: a point with no depth or no nozzle would otherwise read as 0.
 function Test-CycleBoardPointShape($p) {
@@ -4898,9 +4971,16 @@ function Invoke-FeederTeach([string]$idText) {
     $why = Save-CycleFile $feedersFile $st.data
     if ($why) { return (New-CycleProblem $why "feeders_write") }
     $msg = "Feeder " + $fd + " taught at X " + (Format-CycleNum $rec.x_mm) + ", Y " + (Format-CycleNum $rec.y_mm) + " mm, datum " + $rec.datum_id
+    # H1 (2026-11-12): the frame the point was taught in can or cannot recur. A WARNING in the answer and in the journal, never a refusal: the
+    # point is saved as it always was (a teach under a mark or a corner reference is still the way to work when the home switches are not available).
+    $frameStable = [bool](Test-FeederTeachFrameStable ([string]$rec.datum_source) ([string]$rec.datum_id))
+    $frameNote = Get-FeederTeachFrameNote ([string]$rec.datum_source) ([string]$rec.datum_id)
     Write-Journal "config.changed" $msg @{ what = "feeder_position"; section = "feeders"; file = "feeders.json"; feeder = $fd; x_mm = $rec.x_mm; y_mm = $rec.y_mm; datum_id = $rec.datum_id } "gantry"
-    Write-Journal "feeder.taught" $msg @{ feeder = $fd; x_mm = $rec.x_mm; y_mm = $rec.y_mm; datum_id = $rec.datum_id; datum_source = $rec.datum_source } "gantry"
-    return (New-CycleSuccess $msg)
+    Write-Journal "feeder.taught" $msg @{ feeder = $fd; x_mm = $rec.x_mm; y_mm = $rec.y_mm; datum_id = $rec.datum_id; datum_source = $rec.datum_source; frame_stable = $frameStable } "gantry"
+    $ok = New-CycleSuccess $msg
+    $ok.frame_stable = $frameStable
+    $ok.frame_note = $frameNote
+    return $ok
 }
 
 # Records a pick depth for feeder n: nozzle k's commanded depth, referred to the reference nozzle through k's tip delta. Refused
@@ -4939,7 +5019,7 @@ function Invoke-FeederDepth([string]$idText, [string]$nozText) {
     if ($st.problem) { return (New-CycleProblem $st.problem "feeders_file") }
     $key = [string]$fd
     $rec = $st.data.feeders[$key]
-    if ($null -eq $rec -or $null -eq $rec.x_mm) { return (New-CycleProblem ("feeder " + $fd + " has no taught position yet - teach it first, so that the nozzle can be checked over its pocket") "feeder_not_taught") }
+    if (-not (Test-FeederTaught $rec)) { return (New-FeederNotTaughtRefusal $fd $rec ", so that the nozzle can be checked over its pocket") }
     $xy = Get-NozzleBoardXy $noz $pos.x_mm $pos.y_mm
     if (-not $xy.ok) { return (New-CycleProblem $xy.why $xy.code) }
     $reach = [Math]::Sqrt(([double]$xy.x - [double]$rec.x_mm) * ([double]$xy.x - [double]$rec.x_mm) + ([double]$xy.y - [double]$rec.y_mm) * ([double]$xy.y - [double]$rec.y_mm))
@@ -5017,7 +5097,7 @@ function Invoke-FeederVisit([string]$idText) {
     $st = Get-FeedersFileState
     if ($st.problem) { return (New-CycleProblem $st.problem "feeders_file") }
     $rec = $st.data.feeders[[string]$fd]
-    if ($null -eq $rec -or $null -eq $rec.x_mm) { return (New-CycleProblem ("feeder " + $fd + " has no taught position yet - teach it first") "feeder_not_taught") }
+    if (-not (Test-FeederTaught $rec)) { return (New-FeederNotTaughtRefusal $fd $rec) }
     $refusal = Start-GantryMoveTo ([double]$rec.x_mm) ([double]$rec.y_mm) 0
     if ($null -ne $refusal) { return (New-CycleFailure ([string]$refusal.text) ([string]$refusal.code)) }
     # P1: the shared comparison (Get-DatumFrameVerdict). A record taught under a datum that is not the one in force is named, with why; one
@@ -5278,7 +5358,7 @@ function Invoke-FrameCheck([string]$idText) {
     $st = Get-FeedersFileState
     if ($st.problem) { return (New-CycleProblem $st.problem "feeders_file") }
     $rec = $st.data.feeders[[string]$fd]
-    if ($null -eq $rec -or $null -eq $rec.x_mm -or $null -eq $rec.y_mm) { return (New-CycleProblem ("feeder " + $fd + " has no taught position yet - teach it first, then Reset, then check it") "feeder_not_taught") }
+    if (-not (Test-FeederTaught $rec)) { return (New-FeederNotTaughtRefusal $fd $rec ", then Reset, then check it") }
     $fv = Get-DatumFrameVerdict ([string]$rec.datum_id) ([string]$rec.datum_source) ([string]$machineState.datum_id) ([string]$machineState.datum_source)
     if (-not $fv.same) {
         return (New-CycleProblem ("feeder " + $fd + " was taught in another frame than the one in force (" + $fv.why + "), so a check against it would measure the change of frame, not the repeatability of a Reset - teach it again in this frame") "frame_check_other_frame")
@@ -5406,7 +5486,7 @@ function Invoke-TipPreview([string]$nozText, $idText, $xText, $yText) {
         $st = Get-FeedersFileState
         if ($st.problem) { return (New-CycleProblem $st.problem "feeders_file") }
         $rec = $st.data.feeders[[string]$fd]
-        if ($null -eq $rec -or $null -eq $rec.x_mm) { return (New-CycleProblem ("feeder " + $fd + " has no taught position yet - teach it first") "feeder_not_taught") }
+        if (-not (Test-FeederTaught $rec)) { return (New-FeederNotTaughtRefusal $fd $rec) }
         $px = [double]$rec.x_mm
         $py = [double]$rec.y_mm
         $kind = "feeder"
@@ -5509,7 +5589,7 @@ function Invoke-NozzleGoFeeder([string]$nozText, [string]$idText) {
     $st = Get-FeedersFileState
     if ($st.problem) { return (New-CycleFailure $st.problem "feeders_file") }
     $rec = $st.data.feeders[[string]$fd]
-    if ($null -eq $rec -or $null -eq $rec.x_mm) { return (New-CycleFailure ("feeder " + $fd + " has no taught position yet - teach it first") "feeder_not_taught") }
+    if (-not (Test-FeederTaught $rec)) { return (New-FeederNotTaughtRefusal $fd $rec "" $false) }
     return (Invoke-NozzleGoTo $nozText ([double]$rec.x_mm) ([double]$rec.y_mm) ("feeder " + $fd + "'s pocket"))
 }
 
@@ -9379,7 +9459,7 @@ function Get-HistorySummary([string]$kind, $obj) {
                 $rec = $p.Value
                 if ($null -eq $rec) { continue }
                 $total++
-                if ((Test-FiniteNumber $rec.x_mm 1e6) -and (Test-FiniteNumber $rec.y_mm 1e6)) { $taught++ }
+                if (Test-FeederTaught $rec) { $taught++ }
                 if (Test-FiniteNumber $rec.pick_depth_mm 1e6) { $depth++ }
             }
         }
@@ -9705,7 +9785,8 @@ function Get-HistoryChanges($curObj, $verObj, [int]$max, [int]$maxLeaves = 0) {
 }
 
 # A record with a finite X and Y: what these files call TAUGHT (nothing here writes a prediction to them). Pure.
-function Test-HistoryTaughtXy($rec) { return ($null -ne $rec -and (Test-FiniteNumber $rec.x_mm 1e6) -and (Test-FiniteNumber $rec.y_mm 1e6)) }
+# H1 (2026-11-12): it asks the one rule (Test-FeederTaught), which is «x_mm and y_mm are both finite numbers», for a feeder, the reject point and the board origin alike.
+function Test-HistoryTaughtXy($rec) { return (Test-FeederTaught $rec) }
 
 # Do two records differ in any of these numeric fields? A field that is a finite number on one side and not on the other differs; two finite numbers differ by value. Pure.
 function Test-HistoryFieldsDiffer($a, $b, [string[]]$names) {
@@ -12248,7 +12329,11 @@ while ($listener.IsListening) {
                 Sync-Hardware-State
                 $cr = Invoke-FeederTeach ([string]$request.QueryString["id"])
                 if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
-                Send-Json (Get-CycleAnswer $cr.message)
+                # H1: the answer says whether the frame the point was taught in can recur (a warning, never a refusal).
+                $ta = Get-CycleAnswer $cr.message
+                $ta.frame_stable = [bool]$cr.frame_stable
+                $ta.frame_note = [string]$cr.frame_note
+                Send-Json $ta
                 continue
             }
             # ---- The reference check (P1, 2026-11-11; docs/CYCLE-DATA.md, "The frame and the reference check") -------------------------
@@ -12264,7 +12349,7 @@ while ($listener.IsListening) {
             if ($urlPath -eq "/api/frame/check" -and $method -eq "POST") {
                 Sync-Hardware-State
                 $cr = Invoke-FrameCheck ([string]$request.QueryString["feeder"])
-                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code (Get-CycleRefusalExtra $cr); continue }
                 $fa = Get-FrameChecksView
                 $fa.success = $true
                 $fa.message = [string]$cr.message
@@ -12275,7 +12360,7 @@ while ($listener.IsListening) {
             if ($urlPath -eq "/api/feeder/depth" -and $method -eq "POST") {
                 Sync-Hardware-State
                 $cr = Invoke-FeederDepth ([string]$request.QueryString["id"]) ([string]$request.QueryString["nozzle"])
-                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code (Get-CycleRefusalExtra $cr); continue }
                 Send-Json (Get-CycleAnswer $cr.message)
                 continue
             }
@@ -12288,7 +12373,7 @@ while ($listener.IsListening) {
             if ($urlPath -eq "/api/feeder/visit" -and $method -eq "POST") {
                 Sync-Hardware-State
                 $cr = Invoke-FeederVisit ([string]$request.QueryString["id"])
-                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code (Get-CycleRefusalExtra $cr); continue }
                 Sync-Hardware-State
                 Send-Json (Get-CycleAnswer $cr.message)
                 continue
@@ -12297,7 +12382,7 @@ while ($listener.IsListening) {
             if ($urlPath -eq "/api/nozzle/go-feeder" -and $method -eq "POST") {
                 Sync-Hardware-State
                 $cr = Invoke-NozzleGoFeeder ([string]$request.QueryString["nozzle"]) ([string]$request.QueryString["id"])
-                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code (Get-CycleRefusalExtra $cr); continue }
                 Sync-Hardware-State
                 Send-Json (Get-CycleAnswer $cr.message)
                 continue
@@ -12331,7 +12416,13 @@ while ($listener.IsListening) {
                 $yQ = $qs["y"]
                 $nozQ = [string]$qs["nozzle"]
                 $cr = Invoke-TipPreview $nozQ $idQ $xQ $yQ
-                if (-not $cr.ok) { Send-Json @{ ok = $false; error = [string]$cr.text; code = [string]$cr.code; motion = $false; written = $false }; continue }
+                if (-not $cr.ok) {
+                    $tpAns = @{ ok = $false; error = [string]$cr.text; code = [string]$cr.code; motion = $false; written = $false }
+                    $tpExtra = Get-CycleRefusalExtra $cr
+                    if ($null -ne $tpExtra) { $tpAns.missing = [string]$tpExtra.missing }
+                    Send-Json $tpAns
+                    continue
+                }
                 Send-Json $cr.preview
                 continue
             }

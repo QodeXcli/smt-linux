@@ -533,6 +533,45 @@ foreach ($v in $in) {
     });
     report(`the page's G (reachCompute) equals cycle.ps1's own Get-RunGantryPoint, run by pwsh, on ${vecs.length} points (random, half-micron ties, negative values, 4-decimal offsets), to the last bit`, lines.length === vecs.length && bad.length === 0, bad.slice(0, 3).join(' | ') || `${lines.length} lines`);
   }
+  // H1 (2026-11-12): the same arithmetic against the ONE table the server's test (scripts/test_g_vectors.ps1, Get-RunGantryPoint / Invoke-NozzleGoTo / Invoke-TipPreview) and the Rust
+  // planner (smt-planner/src/reach.rs, `cargo test -p smt-planner g_vectors`) are run against: scripts/fixtures/g_vectors.json. Its «run» columns are what Get-RunGantryPoint made of each
+  // row (the micron-rounded G, half to even); the page's reachCompute must give them to the last bit. Its «go» columns (what the go-tip hands the gantry, NOT rounded) are the server's
+  // own business: the page does not move a nozzle by this number, and the difference between the two is pinned by test_g_vectors.ps1, not here.
+  const gv = JSON.parse(readFileSync(join(here, 'fixtures', 'g_vectors.json'), 'utf8').replace(/^\uFEFF/, ''));
+  const rowsAll = Object.entries(gv.groups).flatMap(([g, rows]) => rows.map(r => ({ g, r })));
+  const norm0 = v => (v === 0 ? 0 : v);
+  const badGv = [];
+  for (const { g, r } of rowsAll) {
+    const c = h.page(`reachCompute({ top: { x: ${r[2]}, y: ${r[3]} }, lim: { x_min: -1e9, x_max: 1e9, y_min: -1e9, y_max: 1e9 } }, { x: ${r[4]}, y: ${r[5]} }, { x: ${r[0]}, y: ${r[1]} })`);
+    if (!(Object.is(norm0(c.gx), norm0(r[6])) && Object.is(norm0(c.gy), norm0(r[7])))) badGv.push(`${g} ${JSON.stringify(r.slice(0, 6))}: page ${c.gx},${c.gy} table ${r[6]},${r[7]}`);
+  }
+  report(`the page's G (reachCompute) equals the shared table's run G (scripts/fixtures/g_vectors.json, what the server's Get-RunGantryPoint made of each row) on all ${rowsAll.length} rows, to the last bit`,
+    gv.version === 1 && rowsAll.length >= 600 && Object.keys(gv.groups).join(',') === 'hand,ties,micron,random,edge,limit_edge' && badGv.length === 0, badGv.slice(0, 3).join(' | '));
+  // the page rounds the way the table says: the largest distance between the page's G and the unrounded go target is under half a micron
+  let maxGap = 0;
+  for (const { r } of rowsAll) maxGap = Math.max(maxGap, Math.abs(r[6] - r[8]), Math.abs(r[7] - r[9]));
+  report(`the table's run G and go target never differ by more than half a micron (the page's G is the rounded one; the largest gap on the table is ${maxGap.toPrecision(3)} mm)`, maxGap <= gv.max_sub_pulse_mm + 1e-9 && maxGap > 0.0004, String(maxGap));
+  // The soft limits (group limit_edge: G at each of the four limits and a few tenths of a micron either side). The page rounds G to the micron and compares INCLUSIVELY, like the run's check, so its
+  // verdict must be the RUN's verdict the server pinned for each row (the first of the three letters per row of limit_edge_pattern: run, go-tip, preview). The go-tip and the preview judge the
+  // UNROUNDED target, so on the rows the pattern marks «run accepts, go-tip refuses» (a gantry point less than half a micron past a limit) the page says «reaches» where the go button would be
+  // refused: pinned by test_g_vectors.ps1 and counted here, not changed.
+  const lim = gv.soft_limits, pat = gv.limit_edge_pattern, leRows = gv.groups.limit_edge;
+  const badLim = [];
+  let pageAcceptsGoRefuses = 0, pageAccepts = 0;
+  leRows.forEach((r, i) => {
+    const c = h.page(`reachCompute({ top: { x: ${r[2]}, y: ${r[3]} }, lim: { x_min: ${lim.x_min}, x_max: ${lim.x_max}, y_min: ${lim.y_min}, y_max: ${lim.y_max} } }, { x: ${r[4]}, y: ${r[5]} }, { x: ${r[0]}, y: ${r[1]} })`);
+    const accepted = c.violations.length === 0;
+    if (accepted !== (pat[3 * i] === 'A')) badLim.push(`${JSON.stringify(r.slice(0, 6))}: page ${accepted ? 'accepts' : 'refuses'}, pattern ${pat.slice(3 * i, 3 * i + 3)}`);
+    if (accepted) pageAccepts++;
+    if (accepted && pat[3 * i + 1] === 'R') pageAcceptsGoRefuses++;
+  });
+  report(`the page's soft-limit verdict (reachCompute on the rounded G, limits inclusive) is the RUN's verdict the server pinned, on all ${leRows.length} limit_edge rows (${pageAccepts} accepted)`,
+    leRows.length === 132 && pat.length === 3 * leRows.length && /^[AR]+$/.test(pat) && lim.x_min === 20 && lim.x_max === 660 && lim.y_min === 20 && lim.y_max === 500 && badLim.length === 0 && pageAccepts > 0 && pageAccepts < leRows.length, badLim.slice(0, 3).join(' | '));
+  report(`... and it is NOT the go-tip's: on ${pageAcceptsGoRefuses} rows (the table records ${gv.limit_edge_split}) the page and the run accept a gantry point less than half a micron past a limit that the go-tip and the preview refuse`,
+    pageAcceptsGoRefuses === gv.limit_edge_split && pageAcceptsGoRefuses >= 12);
+  // reachCompute's limit comparison, in the page's own text: strict inequalities against the limit, so a G exactly ON a limit is inside (inclusive)
+  const rcText = (/function reachCompute\(fr, o, p\) \{[\s\S]*?\n\}\n/.exec(html) || [''])[0];
+  report('reachCompute compares the ROUNDED G against the limits with strict inequalities (a G exactly on a limit is inside), and the rounding is applied before the comparison', /if \(gx < L\.x_min\)/.test(rcText) && /if \(gx > L\.x_max\)/.test(rcText) && /if \(gy < L\.y_min\)/.test(rcText) && /if \(gy > L\.y_max\)/.test(rcText) && /const gx = reachRound3\(/.test(rcText) && rcText.indexOf('reachRound3') < rcText.indexOf('if (gx < L.x_min)'), rcText.slice(0, 120));
   h.off();
 }
 

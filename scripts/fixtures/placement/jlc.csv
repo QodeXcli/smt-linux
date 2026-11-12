@@ -1,0 +1,4 @@
+﻿Designator,Footprint,Mid X,Mid Y,Ref X,Ref Y,Pad X,Pad Y,Layer,Rotation,Comment
+C1,C0603,45.2mm,31.75mm,45.2mm,31.75mm,44.4mm,31.75mm,T,90,100n
+R1,R0603,60.3mm,40mm,60.3mm,40mm,59.5mm,40mm,T,180,10k
+U1,LQFP-48,70mm,50mm,70mm,50mm,66mm,50mm,B,270,STM32F103

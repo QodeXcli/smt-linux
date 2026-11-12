@@ -1,0 +1,7 @@
+Altium Designer Pick and Place Locations
+D:\Projects\board\Board.PcbDoc
+=============================================================================================================
+Designator,Comment,Layer,Footprint,Center-X(mil),Center-Y(mil),Rotation,Description
+C1,100n,TopLayer,0603,1800.0000,-1250.0000,90,"Capacitor, ceramic"
+R1,10k,TopLayer,0603,2400,-1600,180,Resistor
+U1,STM32F103,BottomLayer,LQFP48,2800,-2000,270,MCU

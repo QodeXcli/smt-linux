@@ -22,7 +22,7 @@ file are **UNVERIFIED**.
 ## 0. What the code does now
 
 - **Two marks.** `panel` mode reads M1 on board 1 and M2 on the last copy; `each` mode reads both on every
-  placed copy (`fidReadPlan`). The auto-pick takes the two fiducial-like parts furthest apart.
+  placed copy (`fidReadPlan`). The auto-pick takes the two fiducial-like parts furthest apart. **[S4, 2026-11-11: the placement import applies that auto-pick only when its «take the marks from the file» box is ticked; the box starts ticked only when the file has fiducial rows and no mark is defined yet, so marks that were taught are no longer replaced by an import unless the operator ticks it.]**
 - **`rigidFrom`** gives rotation and a shift about the midpoints. Scale is a distance ratio, **reported, not
   applied**. The only redundancy is the distance, checked against `fiducials.tol_mm` (0.3 mm, allowed 0.05-2).
   `boardToMachine` applies `cos`, `sin` and the midpoint shift; no scale is in the applied transform.

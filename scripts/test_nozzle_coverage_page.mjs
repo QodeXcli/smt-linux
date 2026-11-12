@@ -648,8 +648,9 @@ report('Get-CoverageCodes was read out of cycle.ps1: 7 blank reasons, 2 job-only
   const body = rq.length ? JSON.parse(rq[0].body) : null;
   report('«جدول کار بارگذاری‌شده» sends ONE POST of /api/nozzle/coverage whose body is a run plan in the run check\'s format: v 1, a mode, settings, the job\'s hash, fiducials, the placements and the batches',
     jok === true && rq.length === 1 && rq[0].method === 'POST' && body && body.v === 1 && body.mode === 'air' && body.placements.length === 4 && Array.isArray(body.batches) && /^[0-9a-f]{64}$/.test(body.job.sha256) && body.settings.pause_each === true && 'fiducials' in body, JSON.stringify(rq.map(r => r.body)).slice(0, 200));
+  // The run id is a random base-36 string (journalUid) and could contain the letters g and x by chance, which made this check fail about one run in twenty; it is taken out before the words are looked for.
   report('... a placement carries exactly idx, board_k, ref, pkg, side, feeder, nozzle, x_mm, y_mm, rot_deg, and no gantry position anywhere in the body: the server works every one out',
-    body.placements.every(p => JSON.stringify(Object.keys(p)) === JSON.stringify(['idx', 'board_k', 'ref', 'pkg', 'side', 'feeder', 'nozzle', 'x_mm', 'y_mm', 'rot_deg'])) && !/gantry|gx|gy|margin|in_limits/i.test(rq[0].body)
+    body.placements.every(p => JSON.stringify(Object.keys(p)) === JSON.stringify(['idx', 'board_k', 'ref', 'pkg', 'side', 'feeder', 'nozzle', 'x_mm', 'y_mm', 'rot_deg'])) && !/gantry|gx|gy|margin|in_limits/i.test(rq[0].body.replace(/"run_uid":"[^"]*"/, ''))
     && body.placements[2].ref === 'C1' && body.placements[2].nozzle === 8 && body.placements[2].feeder === 3);
   report('... and the exact same plan the page would send to the run check (buildRunPlan, run_uid and the coverage option aside)',
     (() => { const b = clone(h.page("buildRunPlan({ mode: 'air', batch: 1, coverage: true, run_uid: " + JSON.stringify(body.run_uid) + ' })')).plan; return JSON.stringify(b) === JSON.stringify(body); })());

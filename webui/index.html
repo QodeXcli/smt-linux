@@ -1098,9 +1098,9 @@
     <div class="card" style="flex-direction:row;justify-content:space-between;align-items:center;padding:10px 16px;flex-wrap:wrap;gap:12px">
       <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
         <label for="csvFileInput" class="btn" style="background:var(--accent);color:#fff;border-color:var(--accent);padding:8px 16px;cursor:pointer;border-radius:7px;font-weight:700">
-          📂 بارگذاری فایل Pick & Place (CSV)
+          📂 بارگذاری فایل Pick & Place (CSV، POS کی‌کد، …)
         </label>
-        <input type="file" id="csvFileInput" accept=".csv" style="display:none" onchange="handleFileUpload(event)">
+        <input type="file" id="csvFileInput" accept=".csv,.pos,.txt,.tsv,.tab,text/csv,text/plain" style="display:none" onchange="handleFileUpload(event)">
         <button class="btn" onclick="toggleManualForm()" style="padding:8px 14px;font-weight:700">➕ افزودن دستی قطعه</button>
         <button class="btn" onclick="saveJob()" style="padding:8px 14px" title="کار جاری را همین الان روی دیسک می‌نویسد (ذخیرهٔ خودکار هم بعد از هر تغییر این کار را می‌کند)">💾 ذخیره‌ی کار</button>
         <button class="btn" onclick="loadJob()" style="padding:8px 14px">📥 بارگذاری کار ذخیره‌شده</button>
@@ -1131,6 +1131,19 @@
         </div>
         <div class="note" id="jobPickMsg" role="status" aria-live="polite"></div>
       </div>
+    </div>
+
+    <!-- The preview of a placement file (S4, 2026-11-11): the file is READ here and nothing of the job changes until «وارد کردن». Sends nothing to any machine. -->
+    <style id="impStyles">
+      .imp-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
+      .imp-errors ul { margin: 4px 0; padding-inline-start: 22px; font-size: 12.5px; line-height: 1.8; color: var(--bad); max-height: 220px; overflow-y: auto; }
+      .imp-checks { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+      .imp-warn, .imp-hist { white-space: pre-line; }
+      .imp-sample td, .imp-sample th { white-space: nowrap; }
+    </style>
+    <div class="card" id="impCard" style="display:none;padding:10px 16px;gap:8px">
+      <div class="card-hd"><h2>پیش‌نمایش وارد کردن فایل چیدمان</h2><span class="badge">هنوز چیزی وارد نشده</span></div>
+      <div id="impBody"></div>
     </div>
 
     <!-- How to get the camera onto the board and onto a component, as live steps. -->
@@ -1322,18 +1335,33 @@
                 <th>زاویه</th>
                 <th>فیدر</th>
                 <th>نازل</th>
+                <th title="آیا گانتری می‌تواند نوک این نازل را روی این قطعهٔ برد بیاورد؟ پیش‌بینی از مبدأ برد، top_link و آفست نازل در برابر حدهای نرم؛ نه اندازه‌گیری و نه مجوز حرکت">گانتری روی برد</th>
                 <th></th>
               </tr>
             </thead>
             <tbody id="pnpTableBody">
               <tr>
-                <td colspan="10" style="text-align:center;padding:30px;color:var(--dim)">
+                <td colspan="11" style="text-align:center;padding:30px;color:var(--dim)">
                   هنوز قطعه‌ای وارد نشده است.
                 </td>
               </tr>
             </tbody>
           </table>
         </div>
+      </div>
+
+      <!-- The nozzle route test (S4, 2026-11-11): nozzle n's TIP over a part of the board, one part per click, through the same guarded gantry move as «بردن نوک نازل روی این قطعه».
+           No Z, no valve, no vacuum, no loop, nothing written. Its words are predictions and the operator's own eye; nothing is recorded as measured. -->
+      <style id="nrtStyles">
+        .nrt-res { line-height: 1.8; }
+        #nrtBody table th, #nrtBody table td { vertical-align: top; }
+      </style>
+      <div class="card" id="nrtCard" style="padding:10px 16px;gap:8px;grid-column:1/-1">
+        <div class="card-hd"><h2>تست مسیر نازل روی برد</h2><span class="badge" id="nrtBadge">فقط گانتری · بدون Z · هر کلیک یک قطعه</span></div>
+        <div class="note">برای هر نازلِ نصب‌شده نوک آن را روی یکی از قطعه‌های برد می‌آورد تا با چشم ببینید نوک روی قطعه است یا نه. هر دکمه یک قطعه و یک حرکت گانتری است؛ حلقهٔ خودکار ندارد. حرکت همان مسیر «بردن نوک نازل روی این قطعه» است با همهٔ بررسی‌هایش (پیش‌نمایش سرور، حدهای نرم، پرسش دربارهٔ آفست و مرجع)، و «نمایش نوک (بدون حرکت)» همان پیش‌نمایش است. هیچ نازلی پایین نمی‌آید، شیر و وکیومی کار نمی‌کند، و چیزی ذخیره یا به‌عنوان اندازه‌گیری ثبت نمی‌شود.</div>
+        <div class="warn-note">⚠ بردن نوک نازل گانتری را حرکت می‌دهد: نازل‌ها باید بالا باشند و دست روی E-Stop. جای نوک پیش‌بینی است (از فایل کالیبراسیون و مبدأ برد) و این کارت جای آن را ثابت نمی‌کند؛ با چشم ببینید. E-Stop یک‌کاناله است و باید کسی دست روی آن باشد، و تنها توقفی است که به هر سه کنترلر می‌رسد؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند (حدهای نرم فقط در نرم‌افزار چک می‌شوند)؛ کج شدن Y1/Y2 را چیزی تشخیص نمی‌دهد؛ بردهای فروشنده هیچ فرمانی را تأیید نمی‌کنند، پس ارتفاع Z فقط باور نرم‌افزار است، و اثر فرمان توقف بر Z ثابت نشده است.</div>
+        <div id="nrtBody"></div>
+        <div class="note tpv-out" id="nrtOut" role="status" aria-live="polite">هنوز چیزی خواسته نشده است. «نمایش نوک (بدون حرکت)» فقط می‌پرسد؛ «بردن نوک نازل» گانتری را می‌برد.</div>
       </div>
     </div>
   </div>
@@ -2144,6 +2172,9 @@
       .tpv-ok { color: var(--ok); }
       .tpv-bad { color: var(--bad); }
       .tpv-warn { color: var(--warn); }
+      .reach-na { color: var(--dim); }
+      .reach-unk { color: var(--warn); }
+      .reach-ok { color: var(--text); }
     </style>
     <div class="card" id="tpvCard">
       <div class="card-hd">
@@ -4439,6 +4470,7 @@ const PAGE_MOTION_FA = {
   fdhVisit: '«برو ببین» (بردن دوربین بالا روی جیب فیدر)',
   tipGoFeeder: '«بردن نوک نازل کاری روی جیب» (فیدر)',
   tipGoComponent: '«بردن نوک نازل روی این قطعه»',
+  nrtGo: '«بردن نوک نازل» در تست مسیر نازل روی برد (یک قطعه)',
   fbkVisitPredicted: '«برو به جای پیش‌بینی‌شده» (بردن دوربین بالا روی جای پیش‌بینی‌شدهٔ فیدر)',
   prdStart: 'شروع اجرای چرخه روی سرور (خواندن مارک‌ها، بررسی و فرستادن برنامه)',
   aoiScanRef: '«① عکس مرجع از برد خالی» (بازرسی نوری)',
@@ -10225,6 +10257,7 @@ async function tpvPreviewComponent() {
   if (!boardOrigin) { tpvSay(out, 'مبدأ برد ثبت نشده است، پس جای قطعه روی دستگاه معلوم نیست. اول «📍 ثبت مبدأ برد» را بزنید. چیزی فرستاده نشد.', 'warn'); return; }
   const n = Number(c.nozzle);
   if (!Number.isInteger(n) || n < 1) { tpvSay(out, 'به این قطعه نازلی داده نشده است؛ نازلش را در جدول انتخاب کنید. چیزی فرستاده نشد.', 'warn'); return; }
+  if (!partCoordsAreNumbers(c)) { tpvSay(out, PART_COORD_BAD_FA + ' چیزی فرستاده نشد.', 'bad'); return; }
   const m = boardToMachine(c, selectedCopy);
   if (!isFinite(m.x) || !isFinite(m.y)) { tpvSay(out, 'مختصات قطعه روی دستگاه حساب نشد. چیزی فرستاده نشد.', 'bad'); return; }
   const fix = fidFor(selectedCopy) ? ' (با اصلاح مارک)' : '';
@@ -10252,7 +10285,10 @@ tpvFillNozzle();
 // (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host);
 // racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z
 // lift is unproven.
-const TIPGO = { busy: false };
+// last: what the last move that ENDED on target saw (the route test card reads it); null at the start of every move.
+// sent: true from the moment the move's POST is issued until the server ANSWERS it with a refusal (then it is false again: the server said no, nothing moved); a move that
+// ends without arriving while this is still true is one whose effect is NOT KNOWN (the command left the page; the gantry may be travelling). False at the start of every move.
+const TIPGO = { busy: false, last: null, sent: false };
 const TIPGO_SEE_FA = 'این فقط خواندن شمارنده است و جای نوک از فایل کالیبراسیون پیش‌بینی شده، نه اندازه‌گیری؛ با چشم ببینید که نوک روی هدف است، و اگر نبود آفست آن نازل و top_link را در کالیبراسیون بررسی کنید.';
 const TIPGO_PENDING_FA = 'یک حرکتِ «برو ببین»، «بردن نوک نازل» یا «برو به جای پیش‌بینی‌شده» هنوز تمام نشده است (فرمانش فرستاده شده و گانتری ممکن است در حرکت باشد)؛ صبر کنید. هیچ فرمانی فرستاده نشد.';
 const TIPGO_PATH_RUNNING_FA = 'تست مسیر (دکمهٔ «شروع تست مسیر») در حال اجراست و دوربین را خودش جابه‌جا می‌کند؛ بردن نوک نازل شروع نشد. اول آن را متوقف کنید. هیچ فرمانی فرستاده نشد.';
@@ -10264,6 +10300,8 @@ async function tipGoRun(p) {
   if (autoRunning || stepBusy || handStep) { say(TIPGO_PATH_RUNNING_FA, 'bad'); showToast(TIPGO_PATH_RUNNING_FA); return false; }
   if (TIPGO.busy || FDH.visiting) { say(TIPGO_PENDING_FA, 'warn'); return false; }
   TIPGO.busy = true;
+  TIPGO.last = null;
+  TIPGO.sent = false;
   const stops0 = stopCount;
   try {
     say('هدف گانتری از سرور خواسته می‌شود (پیش‌نمایش)؛ هنوز هیچ حرکتی فرستاده نشده است.', '');
@@ -10293,12 +10331,14 @@ async function tipGoRun(p) {
     try {
       let a = null;
       let unsure = '';
+      TIPGO.sent = true;   // the request is issued on the next line: from here on «nothing was sent» is no longer something this page can say
       try {
         a = await serverFetch(p.go, { method: 'POST' }, jsonOr(() => null));
       } catch (e) {
         unsure = 'جواب سرور به فرمان حرکت نیامد (توقف، قطع شبکه یا زمان)، پس معلوم نیست فرمان فرستاده شده یا نه. ';
       }
       if (a && typeof a === 'object' && typeof a.error === 'string') {
+        TIPGO.sent = false;   // the server answered the move with a refusal: it did not move
         const fa = translateRefusal(a.error, a.code);
         say(fa, 'bad');
         showToast(fa);
@@ -10326,6 +10366,12 @@ async function tipGoRun(p) {
         return false;
       }
       const clean = !unsure && d.offset_measured === true && d.datum_current !== false;
+      // What this move saw, for the route test card (NRT block): the point the page sent (a part's move has one), the target the server worked out, the counter. Nothing is stored or sent from it.
+      TIPGO.last = {
+        nozzle: n, what: p.what, clean, unsure: unsure !== '', measured: d.offset_measured === true, reference: d.offset_reference === true, datumCurrent: d.datum_current !== false,
+        point: (p.query.has('x') && p.query.has('y')) ? { x: Number(p.query.get('x')), y: Number(p.query.get('y')) } : null,
+        target: { x: Number(g.x), y: Number(g.y) }, counter: { x: Number(st.x), y: Number(st.y) },
+      };
       say(`${unsure}وضعیت می‌گوید گانتری ایستاده و شمارندهٔ کنترلر روی هدف است: شمارنده X ${fdhT(st.x)}، Y ${fdhT(st.y)} mm؛ ${pt}. نوک نازل ${faNum(n)} باید روی ${p.what} باشد. ${TIPGO_SEE_FA}`, clean ? 'ok' : 'warn');
       return true;
     } finally {
@@ -10362,15 +10408,29 @@ async function tipGoComponentRun() {
   const out = (t, k) => tpvSay('tipGoPlaceOut', t, k);
   const c = components[selectedIdx];
   if (!c) { out('اول یک قطعه را از جدول یا نقشه انتخاب کنید. چیزی فرستاده نشد.', 'warn'); return false; }
-  if (!boardOrigin) { out('مبدأ برد ثبت نشده است، پس جای قطعه روی دستگاه معلوم نیست. اول «📍 ثبت مبدأ برد» را بزنید. چیزی فرستاده نشد.', 'warn'); return false; }
+  return tipGoPartRun(c, selectedCopy, out);
+}
+// The part side of that button, for any part on any copy of the panel (the route test card, NRT block, goes through it one part at a time): the checks
+// that need no server, then the point, then the move through tipGoRun above, with everything it asks and refuses. out(text, kind) is where the words go.
+// forMove false is the PREVIEW's version: the same point and the same words, without the question about the origin's frame (nothing moves).
+// Answers { nozzle, query, what } or null (and says why through out; nothing was asked of the server).
+function tipGoPartTarget(c, k, out, forMove) {
+  if (!boardOrigin) { out('مبدأ برد ثبت نشده است، پس جای قطعه روی دستگاه معلوم نیست. اول «📍 ثبت مبدأ برد» را بزنید. چیزی فرستاده نشد.', 'warn'); return null; }
   const n = Number(c.nozzle);
-  if (!Number.isInteger(n) || n < 1) { out('به این قطعه نازلی داده نشده است؛ نازلش را در جدول انتخاب کنید. چیزی فرستاده نشد.', 'warn'); return false; }
-  if (!jobUseGate('move', 'بردن نوک نازل روی ' + copyTag(selectedCopy) + c.ref)) { out('بردن نوک نازل فرستاده نشد: مبدأ برد در قاب دیگری ثبت شده و ادامه تأیید نشد.', 'warn'); return false; }
-  const m = boardToMachine(c, selectedCopy);
-  if (!isFinite(m.x) || !isFinite(m.y)) { out('مختصات قطعه روی دستگاه حساب نشد. چیزی فرستاده نشد.', 'bad'); return false; }
-  const q = new URLSearchParams({ nozzle: String(n), x: String(m.x), y: String(m.y) });
-  const fix = fidFor(selectedCopy) ? ' (با اصلاح مارک)' : '';
-  return tipGoRun({ nozzle: n, query: q, go: '/api/nozzle/go-tip?' + q.toString(), what: `قطعهٔ ${copyTag(selectedCopy)}${c.ref}${fix}`, say: out, log: 'نوک نازل' });
+  if (!Number.isInteger(n) || n < 1) { out('به این قطعه نازلی داده نشده است؛ نازلش را در جدول انتخاب کنید. چیزی فرستاده نشد.', 'warn'); return null; }
+  // A coordinate that is not a number is not 0: boardToMachine would add a null or an empty string as 0 and a numeric string as text, and the gantry would be sent to a
+  // point the part is not at. The part's own two numbers come first (the import refuses such a row; a job written by another tool can still carry one).
+  if (!partCoordsAreNumbers(c)) { out(PART_COORD_BAD_FA + ' چیزی فرستاده نشد.', 'bad'); return null; }
+  if (forMove && !jobUseGate('move', 'بردن نوک نازل روی ' + copyTag(k) + c.ref)) { out('بردن نوک نازل فرستاده نشد: مبدأ برد در قاب دیگری ثبت شده و ادامه تأیید نشد.', 'warn'); return null; }
+  const m = boardToMachine(c, k);
+  if (!isFinite(m.x) || !isFinite(m.y)) { out('مختصات قطعه روی دستگاه حساب نشد. چیزی فرستاده نشد.', 'bad'); return null; }
+  const fix = fidFor(k) ? ' (با اصلاح مارک)' : '';
+  return { nozzle: n, query: new URLSearchParams({ nozzle: String(n), x: String(m.x), y: String(m.y) }), what: `قطعهٔ ${copyTag(k)}${c.ref}${fix}` };
+}
+async function tipGoPartRun(c, k, out) {
+  const t = tipGoPartTarget(c, k, out, true);
+  if (!t) return false;
+  return tipGoRun({ nozzle: t.nozzle, query: t.query, go: '/api/nozzle/go-tip?' + t.query.toString(), what: t.what, say: out, log: 'نوک نازل' });
 }
 // === TIPGO END ===
 
@@ -10442,13 +10502,13 @@ function reachLimits() {
 // What the arithmetic needs besides one nozzle and one pocket, or why it cannot be had.
 function reachFrame() {
   const cal = REACH.cal;
-  if (!cal) return { ok: false, why: 'فایل کالیبراسیون نازل هنوز از سرور خوانده نشده است.' };
-  if (cal.offset_frame !== undefined && cal.offset_frame !== null && cal.offset_frame !== 'nozzle_1') return { ok: false, why: 'فایل کالیبراسیون نازل هنوز در قاب قدیمی دوربین بالاست، پس جای هر نازل روی تخته معلوم نیست.' };
+  if (!cal) return { ok: false, code: 'no_cal', why: 'فایل کالیبراسیون نازل هنوز از سرور خوانده نشده است.' };
+  if (cal.offset_frame !== undefined && cal.offset_frame !== null && cal.offset_frame !== 'nozzle_1') return { ok: false, code: 'old_frame', why: 'فایل کالیبراسیون نازل هنوز در قاب قدیمی دوربین بالاست، پس جای هر نازل روی تخته معلوم نیست.' };
   const tl = cal.top_link;
   const tx = tl && typeof tl === 'object' ? reachNum(tl.x_mm) : null, ty = tl && typeof tl === 'object' ? reachNum(tl.y_mm) : null;
-  if (tx === null || ty === null) return { ok: false, why: 'در فایل کالیبراسیون نازل، top_link (جای نازل ۱ روی دوربین بالا) نیست؛ مرحلهٔ C6 کارت کالیبراسیون ۰۲۰۱ آن را اندازه می‌گیرد.' };
+  if (tx === null || ty === null) return { ok: false, code: 'no_top_link', why: 'در فایل کالیبراسیون نازل، top_link (جای نازل ۱ روی دوربین بالا) نیست؛ مرحلهٔ C6 کارت کالیبراسیون ۰۲۰۱ آن را اندازه می‌گیرد.' };
   const lim = reachLimits();
-  if (!lim) return { ok: false, why: 'حدهای نرم گانتری هنوز از سرور خوانده نشده‌اند.' };
+  if (!lim) return { ok: false, code: 'no_limits', why: 'حدهای نرم گانتری هنوز از سرور خوانده نشده‌اند.' };
   return { ok: true, top: { x: tx, y: ty }, lim };
 }
 function reachOffset(n) {
@@ -10476,14 +10536,21 @@ function reachGeometry(n, f) {
   if (!o) return { state: 'unknown', why: `آفست نازل ${faNum(n)} در فایل کالیبراسیون نیست.` };
   const p = reachFeederPoint(f);
   if (!p) return { state: 'unknown', why: `جای جیب فیدر ${faNum(f)} هنوز آموزش داده نشده است.` };
+  const a = reachCompute(fr, o, p);
+  return Object.assign({ state: a.violations.length ? 'no' : 'ok' }, a, { measured: o.measured });
+}
+// THE arithmetic, in one place (the feeder pairs above and the placement parts of reachBoardGeometry both go through it): the gantry point
+// that puts nozzle n's tip over the machine point p is G = P - top_link - offset_n, rounded to the micron as the server rounds it
+// (Get-RunGantryPoint), and a G past a soft limit (the limit itself is inside: Test-RunInLimits) is a violation. fr is a reachFrame() that is ok,
+// o a reachOffset(n), p the machine point { x, y }. Pure: { gx, gy, violations: [{ axis, side, limit, short }], maxShort }.
+function reachCompute(fr, o, p) {
   const gx = reachRound3((p.x - fr.top.x) - o.x), gy = reachRound3((p.y - fr.top.y) - o.y);
   const L = fr.lim, v = [];
   if (gx < L.x_min) v.push({ axis: 'X', side: 'min', limit: L.x_min, short: reachRound3(L.x_min - gx) });
   if (gx > L.x_max) v.push({ axis: 'X', side: 'max', limit: L.x_max, short: reachRound3(gx - L.x_max) });
   if (gy < L.y_min) v.push({ axis: 'Y', side: 'min', limit: L.y_min, short: reachRound3(L.y_min - gy) });
   if (gy > L.y_max) v.push({ axis: 'Y', side: 'max', limit: L.y_max, short: reachRound3(gy - L.y_max) });
-  const base = { gx, gy, violations: v, maxShort: v.reduce((a, x) => Math.max(a, x.short), 0), measured: o.measured };
-  return Object.assign({ state: v.length ? 'no' : 'ok' }, base);
+  return { gx, gy, violations: v, maxShort: v.reduce((m, x) => Math.max(m, x.short), 0) };
 }
 // What the arithmetic alone (g, from reachGeometry) says about a declared pair d: 'no' = it falls off the very end of the X travel the
 // declaration describes (agreement), 'other' = it refuses too but for another reason (the other end, or Y: a pocket or a limit is
@@ -10501,6 +10568,13 @@ function reachPair(n, f) {
   if (!d) return g;
   return Object.assign({}, g, { state: 'no', declared: d, geometry: reachAgreement(d, g), violations: g.violations || [], maxShort: g.maxShort || 0 });
 }
+// A number for a sentence. Where the gantry would have to stand can be negative, and a plain minus in front of Persian digits after a Persian word is
+// drawn BEHIND the digits in right-to-left text («۴۱۰-»); a left-to-right mark and the real minus sign keep it in front, the way vcalFa writes it.
+const reachFaNum = v => (typeof v === 'number' && isFinite(v) && Number(v.toFixed(3)) < 0) ? '\u200E\u2212' + tpvFa(-v) : tpvFa(v);
+// One violation as a clause: the axis, where the gantry would have to stand, which limit it is past and by how much. r carries gx and gy.
+function reachViolationText(v, r) {
+  return `${v.axis} باید ${reachFaNum(v.axis === 'X' ? r.gx : r.gy)} باشد ولی حد ${v.side === 'min' ? 'پایین' : 'بالای'} ${v.axis} برابر ${reachFaNum(v.limit)} است (${tpvFa(v.short)} میلی‌متر ${v.side === 'min' ? 'کم' : 'زیاد'} می‌آید)`;
+}
 function reachWhyNo(n, f, r) {
   if (r.declared) {
     const d = r.declared;
@@ -10511,7 +10585,7 @@ function reachWhyNo(n, f, r) {
     else t += ' حساب هندسه هنوز نمی‌تواند نظر بدهد: ' + String(r.why || '');
     return t;
   }
-  const parts = r.violations.map(v => `${v.axis} باید ${tpvFa(v.axis === 'X' ? r.gx : r.gy)} باشد ولی حد ${v.side === 'min' ? 'پایین' : 'بالای'} ${v.axis} برابر ${tpvFa(v.limit)} است (${tpvFa(v.short)} میلی‌متر ${v.side === 'min' ? 'کم' : 'زیاد'} می‌آید)`);
+  const parts = r.violations.map(v => reachViolationText(v, r));
   return `برای اینکه نوک نازل ${faNum(n)} روی جیب فیدر ${faNum(f)} بیفتد، گانتری باید روی X ${tpvFa(r.gx)}، Y ${tpvFa(r.gy)} برود: ` + parts.join('؛ ') + '.';
 }
 // 1 2 3 5 -> «۱ تا ۳، ۵».
@@ -10591,6 +10665,112 @@ function reachBadge(c) {
 function reachUnreachableCount() {
   return components.filter(c => !c.skip && Number(c.nozzle) >= 1 && Number(c.feeder) >= 1 && reachPair(Number(c.nozzle), Number(c.feeder)).state === 'no').length;
 }
+// ---- The placement table's board-reach mark (S4): can the gantry put nozzle n's tip over THIS PART on the board? ----
+// The same arithmetic as the feeder pairs above (reachCompute: G = P - top_link - offset_n against the soft limits, the limit itself inside), with
+// P the part's machine point: where the page's own board-to-machine conversion (boardToMachine: origin, flips, panel offset, and the fiducial
+// correction when one was read) puts it on copy k of the panel, rounded to the micron the way the run plan hands it to the server (reachPlanR3, the same rounding). So
+// the mark says BEFORE a run is built what the run check (target_outside_limits) would say about the same part. Three answers, and a fourth that
+// is not an answer: 'ok' (G inside the limits), 'no' (G past a limit: which one, by how many mm), 'unknown' (no board origin, no calibration read,
+// no top_link, no soft limits, no offset for the nozzle: the mark says which, and refuses nothing), and 'na' (nothing to judge: the part is
+// left out of the job, is on the bottom layer, or has no nozzle yet).
+// It READS (the page's job, REACH.cal and the status limits) and writes nothing, sends nothing and moves nothing. It never refuses: it is a
+// mark, the assignment lists and the run check are what refuse.
+// ⚠ A mark is a PREDICTION, never a clearance. The nozzle's place is predicted from nozzle-calibration.json (top_link and the offset; an offset
+// that is the factory seed is said to be), the board's place from the taught origin and, when read, the marks; nothing senses either. The server
+// rounds a run plan's G to the micron and the go-tip route does not round, so a part within half a micron of a limit may be told differently by the
+// two; the route test (NRT block) goes through the route that decides. Not a safety function: the standing residuals hold (the E-stop is
+// single-channel and needs a person, and it is the only stop known to reach all three controllers; no external device monitoring (EDM); no guard
+// interlock; no controller- or drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; 106r on a Z lift unproven).
+// The page rounds a placement's machine point to the micron before it goes into a plan (the run-plan block's own rounding: Math.round, and no negative
+// zero); the server then rounds G from that rounded point. This is the same rounding, kept here so this block calls nothing of that block; a test holds the two equal.
+function reachPlanR3(v) { const r = Math.round(Number(v) * 1000) / 1000; return r === 0 ? 0 : r; }
+function reachBoardGeometry(c, k) {
+  const n = Number(c.nozzle);
+  if (!boardOrigin) return { state: 'unknown', code: 'no_origin', why: 'مبدأ برد ثبت نشده است، پس جای قطعه روی دستگاه معلوم نیست؛ «📍 ثبت مبدأ برد» را بزنید.' };
+  const fr = reachFrame();
+  if (!fr.ok) return { state: 'unknown', code: fr.code, why: fr.why };
+  const o = reachOffset(n);
+  if (!o) return { state: 'unknown', code: 'no_offset', why: `آفست نازل ${faNum(n)} در فایل کالیبراسیون نیست.` };
+  // A coordinate that is not a number is not zero: boardToMachine would add a null or an empty string as 0 and a numeric string as text, so the part's own
+  // two numbers are checked first (the import rejects such a row; this is for a job that came from somewhere else).
+  const m = partCoordsAreNumbers(c) ? boardToMachine(c, k) : { x: NaN, y: NaN };
+  if (!(isFinite(m.x) && isFinite(m.y))) return { state: 'unknown', code: 'bad_point', why: PART_COORD_BAD_FA };
+  const p = { x: reachPlanR3(m.x), y: reachPlanR3(m.y) };
+  const a = reachCompute(fr, o, p);
+  return Object.assign({ state: a.violations.length ? 'no' : 'ok', k, mx: p.x, my: p.y, measured: o.measured, reference: o.reference }, a);
+}
+// The verdict for a component over every board of the panel that is placed (a part is judged where it would be placed): 'no' when any board's
+// point is out, with the worst violation and the boards it is out on; else 'unknown' when any could not be worked out; else 'ok'.
+// onlyK (a copy's number) judges the part on that one board only (the route test card's rows are one board each); left out it is every board that is placed.
+function reachPartVerdict(c, onlyK) {
+  if (!c) return { state: 'na', code: 'none', why: '' };
+  if (c.skip) return { state: 'na', code: 'skipped', why: 'این قطعه از لیست نصب برداشته شده است؛ رسیدن گانتری برایش حساب نمی‌شود.' };
+  if (c.side === 'bottom') return { state: 'na', code: 'bottom', why: 'این قطعه روی لایهٔ پایین است و در اجرا کنار گذاشته می‌شود (دستگاه فقط روی لایهٔ بالا می‌گذارد)؛ رسیدن گانتری برایش حساب نمی‌شود.' };
+  const n = Number(c.nozzle);
+  if (!(Number.isInteger(n) && n >= 1)) return { state: 'na', code: 'no_nozzle', why: 'به این قطعه نازلی داده نشده است؛ بعد از انتخاب نازل رسیدن گانتری حساب می‌شود.' };
+  const ks = onlyK === undefined ? placedCopies() : (placedCopies().includes(onlyK) ? [onlyK] : []);
+  if (!ks.length) return { state: 'unknown', code: 'no_copy', nozzle: n, why: 'همهٔ بردهای پنل کنار گذاشته شده‌اند.' };
+  const per = ks.map(k => reachBoardGeometry(c, k));
+  const out = per.filter(g => g.state === 'no');
+  if (out.length) {
+    const worst = out.reduce((a, g) => (g.maxShort > a.maxShort ? g : a), out[0]);
+    const v = worst.violations.reduce((a, x) => (x.short > a.short ? x : a), worst.violations[0]);
+    return { state: 'no', code: 'outside', nozzle: n, per, out, worst, v, boards: ks.length, measured: worst.measured, reference: worst.reference };
+  }
+  const unk = per.find(g => g.state === 'unknown');
+  if (unk) return { state: 'unknown', code: unk.code, nozzle: n, why: unk.why, per };
+  return { state: 'ok', code: 'inside', nozzle: n, per, boards: ks.length, measured: per[0].measured, reference: per[0].reference };
+}
+const REACH_BOARD_UNKNOWN_FA = {
+  no_origin: 'مبدأ برد نیست', no_cal: 'کالیبراسیون خوانده نشده', old_frame: 'کالیبراسیون در قاب قدیمی', no_top_link: 'top_link نیست',
+  no_limits: 'حدهای نرم خوانده نشده', no_offset: 'آفست نازل نیست', bad_point: 'مختصات قطعه نامعتبر', no_copy: 'برد فعالی نیست',
+};
+const REACH_BOARD_NA_FA = { skipped: 'کنار گذاشته', bottom: 'لایهٔ پایین', no_nozzle: 'بدون نازل' };
+const reachBoardCopies = list => list.map(g => faNum(g.k + 1)).join('، ');
+// The one-line text of the mark, in words (what the cell shows, without markup).
+function reachBoardShort(r) {
+  if (r.state === 'ok') return '✓ می‌رسد (پیش‌بینی)' + (r.reference || r.measured ? '' : ' · آفست کارخانه');
+  if (r.state === 'no') return `⛔ بیرون از حد ${r.v.axis} ${r.v.side === 'min' ? 'پایین' : 'بالا'}: ${tpvFa(r.v.short)} mm` + (r.boards > 1 ? ` (برد ${reachBoardCopies(r.out)})` : '');
+  if (r.state === 'unknown') return '؟ نامعلوم: ' + (REACH_BOARD_UNKNOWN_FA[r.code] || 'حساب نمی‌شود');
+  return REACH_BOARD_NA_FA[r.code] || '—';
+}
+// The longer sentence (the mark's tooltip, and what the route test card shows): the numbers, and that they are a prediction.
+// What the board origin's FRAME says, for the words of the mark: '' when the origin was taught in the frame in force (or nothing can be compared: no Home yet), else a short phrase
+// (the origin was taught in another frame, or without one; the job bar's chip has the full sentence). The mark judges against the origin the page holds and does not look at its
+// frame; this says so, and refuses nothing (the move itself asks: jobUseGate). The frame is a belief about the datum, not a measurement.
+function reachFrameNote() {
+  try {
+    const fs = jobFrameStateNow();
+    if (fs.state === 'other') return 'مبدأ برد در قابی غیر از قاب فعلی گانتری گرفته شده است';
+    if (fs.state === 'unknown') return 'قاب مبدأ برد نامعلوم است (مبدأ بدون قاب گانتری نگه داشته شده است)';
+    return '';
+  } catch (e) { return ''; }
+}
+function reachBoardWhy(r, c) {
+  if (r.state === 'na' || r.state === 'unknown') return r.why;
+  const fn = reachFrameNote(), frame = fn ? '\n⚠ ' + fn + '؛ این علامت قاب مبدأ را بررسی نمی‌کند و چیزی را مسدود نمی‌کند.' : '';
+  const n = r.nozzle, tail = ` این پیش‌بینی از top_link و آفست نازل ${faNum(n)} در فایل کالیبراسیون است (${r.reference ? NOZ_REFERENCE_FA : (r.measured ? 'آفست اندازه‌گیری‌شده' : 'آفست کارخانه، اندازه‌گیری نشده')})` +
+    ` و از جای برد (${fidResult ? 'با اصلاح مارک' : 'بدون اصلاح مارک'}) نه اندازه‌گیری؛ مجوز حرکت نیست: حرکت واقعی همهٔ بررسی‌های خودش را دارد.`;
+  if (r.state === 'no') {
+    const g = r.worst;
+    const where = r.boards > 1 ? ` روی برد ${reachBoardCopies(r.out)} از ${faNum(r.boards)} برد پنل` : '';
+    return `نازل ${faNum(n)} به قطعهٔ ${c ? c.ref : ''}${where} نمی‌رسد: برای اینکه نوکش روی آن بیفتد گانتری باید روی X ${reachFaNum(g.gx)}، Y ${reachFaNum(g.gy)} برود: ` + g.violations.map(v => reachViolationText(v, g)).join('؛ ') + '.' + tail + frame;
+  }
+  const g = r.per[0];
+  return `نازل ${faNum(n)} به قطعهٔ ${c ? c.ref : ''} می‌رسد: گانتری باید روی X ${reachFaNum(g.gx)}، Y ${reachFaNum(g.gy)} برود و این داخل حدهای نرم است` + (r.boards > 1 ? ` (روی هر ${faNum(r.boards)} برد پنل)` : '') + '.' + tail + frame;
+}
+// The placement table's column cell for a component.
+function reachBoardBadge(c, onlyK) {
+  const r = reachPartVerdict(c, onlyK);
+  // 'ok' is NOT green: green is what the page paints for a thing that was checked, and this is a prediction (the words say so too).
+  const cls = r.state === 'ok' ? 'reach-ok' : r.state === 'no' ? 'tpv-bad' : r.state === 'unknown' ? 'reach-unk' : 'reach-na';
+  return `<span class="${cls}" data-reach-board="${r.state}" title="${esc(reachBoardWhy(r, c))}">${esc(reachBoardShort(r))}</span>`;
+}
+// How many parts of the job (placed, top layer, with a nozzle) are out of the gantry's reach on at least one board.
+function reachBoardOutCount() {
+  return components.filter(c => reachPartVerdict(c).state === 'no').length;
+}
+
 // The sentence that refuses an assignment. bad: [{ ref, n, f, r }]; field: what the operator changed.
 function reachRefuseText(bad, field) {
   const b = bad[0];
@@ -10760,6 +10940,259 @@ function reachRender() {
   reachDrawTables(m, nb, fb);
 }
 // === REACH END ===
+
+// === NRT BEGIN ===
+// The nozzle route test (the card under «تأیید موقعیت قطعه» on the placement tab). For a list of the job's parts, nozzle n's TIP is brought over a part of the
+// board, ONE PART PER CLICK, so that the operator can LOOK at whether the tip is on the part. The list is the parts that will be placed (top layer, not left out,
+// with a nozzle) on one board of the panel: all of them, one for each assigned nozzle, or those of one nozzle.
+// It adds nothing to the machine's side. The move is the TIPGO block's tipGoPartRun, the very route the button «بردن نوک نازل روی این قطعه» uses: the server's
+// tip preview, the soft limits (a target outside them is not sent), the question when the pocket's datum or the nozzle's offset is in doubt, ONE POST
+// /api/nozzle/go-tip, and the wait for the controller's counter to stand on the target. «نمایش نوک (بدون حرکت)» is the preview alone (tpvAsk, a GET). Nothing here
+// lowers or raises a nozzle, touches a valve or the vacuum, or writes anything: not the job, the board origin, the flips, the panel, the marks, a feeder, a nozzle
+// offset, the calibration or the cycle file (the job bar's autosave sees nothing change). It has no loop and no timer: a click is one part, nrtGo is called by a
+// button and by nothing else, and the one that goes on to «the next» (nrtNext) only picks which row that click is for.
+// Honest about what each thing is. PREDICTED: where the gantry has to stand (the page's own arithmetic, G = P - top_link - offset, the REACH block's reachCompute, the
+// same point the server works out) and that the tip is then over the part; both come from nozzle-calibration.json and from the board origin and marks, and the offset
+// that is the factory seed is said to be. READ: the controller's counter after the move, which is a reading of where the gantry was told to be. LOOKED AT: the
+// operator's «با چشم» answer, which is his opinion, kept in this page's memory only (a reload forgets it) and never counted as a measurement. Nothing here is
+// TAUGHT or MEASURED, and nothing here says so.
+// ⚠ Not a safety function, and nothing says the tip ARRIVED over the part: look at it. A row that the board-reach mark calls «بیرون از حد» is not hidden and not
+// blocked here: the route decides (the server's preview says the same about the soft limits and nothing is sent). Residuals, unchanged: the E-stop is single-channel
+// and needs a person, and it is the only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or
+// drive-enforced travel limit (the soft limits live only in the PowerShell host); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z
+// height is a belief; the effect of 106r on a Z lift is unproven.
+const NRT = { scope: 'all', copy: 0, steps: new Map(), cur: '', shown: [], html: '', owner: null };
+const NRT_MAX_ROWS = 200;
+const NRT_EYE_FA = { on: 'نوک روی قطعه بود', off: 'نوک روی قطعه نبود', unsure: 'نتوانستم تشخیص دهم' };
+const NRT_NOTE_FA = 'پیش‌بینی همان حساب صفحه و سرور است (از top_link و آفست نازل و از جای برد)، نه اندازه‌گیری. «با چشم» نظر خود شماست: فقط در حافظهٔ همین صفحه می‌ماند، ذخیره نمی‌شود، اندازه‌گیری حساب نمی‌شود و چیزی را در کالیبراسیون یا چیدمان عوض نمی‌کند.';
+const NRT_OFF_FA = 'اگر نوک از قطعه دور بود: اگر فقط یک نازل دور بود آفست همان نازل را در کالیبراسیون بررسی کنید؛ اگر همهٔ نازل‌ها یک‌جور دور بودند مبدأ برد، مارک‌ها یا top_link را. این کارت چیزی را اصلاح یا ذخیره نمی‌کند.';
+const NRT_AGREE_MM = 0.0015;   // the page rounds G to the micron and the preview's target is the server's: they may differ by a rounding, not more
+
+// A step belongs to the part OBJECT, not to its ref: a job may carry two rows with one ref (the run plan refuses that, this card does not hide it), and one row's answer must never
+// be read as the other's. The id is made the first time a part is asked for and lives in a WeakMap (nothing is added to the part, so nothing about it reaches a file).
+const NRT_IDS = new WeakMap();
+let nrtNextId = 1;
+function nrtKey(e) {
+  let id = NRT_IDS.get(e.c);
+  if (!id) { id = nrtNextId++; NRT_IDS.set(e.c, id); }
+  return e.k + '|' + id;
+}
+function nrtSay(text, kind) { tpvSay('nrtOut', text, kind); }
+// The board the rows are for: the chosen one while it is placed, else the first placed one; -1 when none is.
+function nrtCopyNow() { const ks = placedCopies(); return ks.includes(NRT.copy) ? NRT.copy : (ks.length ? ks[0] : -1); }
+// Every part that would be placed on board k, with a nozzle, in the table's order: { c, idx, k, ref, nozzle }.
+function nrtEligible(k) {
+  const out = [];
+  components.forEach((c, idx) => {
+    if (!c || c.skip || c.side === 'bottom') return;
+    const n = Number(c.nozzle);
+    if (!(Number.isInteger(n) && n >= 1)) return;
+    out.push({ c, idx, k, ref: String(c.ref), nozzle: n });
+  });
+  return out;
+}
+// The list for the chosen scope: every part, the first part of each nozzle (nozzle by nozzle), or the parts of one nozzle.
+function nrtList() {
+  const k = nrtCopyNow();
+  if (k < 0) return [];
+  const all = nrtEligible(k);
+  if (NRT.scope === 'one_per_nozzle') {
+    const seen = new Set();
+    return all.filter(e => (seen.has(e.nozzle) ? false : (seen.add(e.nozzle), true))).sort((a, b) => a.nozzle - b.nozzle);
+  }
+  const m = /^nozzle:([0-9]+)$/.exec(NRT.scope);
+  if (m) return all.filter(e => e.nozzle === Number(m[1]));
+  return all;
+}
+// A step is out of date when the part's nozzle or the point the page would send is not what was sent.
+function nrtMoved(e, st) {
+  try {
+    if (!boardOrigin || !st || !st.point) return true;
+    const m = boardToMachine(e.c, e.k);
+    return !(Number(e.c.nozzle) === st.nozzle && m.x === st.point.x && m.y === st.point.y);
+  } catch (err) { return true; }
+}
+const nrtTried = e => { const st = NRT.steps.get(nrtKey(e)); return !!st && !(st.state === 'went' && nrtMoved(e, st)); };
+// The row that button i was drawn for, still the same part with the same nozzle; or null (and says so, and draws the list again).
+function nrtResolve(i) {
+  const e = Number.isInteger(i) ? NRT.shown[i] : null;
+  const c = e ? components[e.idx] : null;
+  if (!e || c !== e.c || c.skip || c.side === 'bottom' || Number(c.nozzle) !== e.nozzle || !placedCopies().includes(e.k)) {
+    nrtSay('این ردیف دیگر همان نیست که بود (قطعه یا نازلش عوض شده)؛ فهرست دوباره رسم شد. چیزی فرستاده نشد.', 'warn');
+    nrtRender();
+    return null;
+  }
+  return { e, c };
+}
+
+function nrtSetScope(v) {
+  const s = String(v);
+  if (s === 'all' || s === 'one_per_nozzle' || /^nozzle:[0-9]+$/.test(s)) NRT.scope = s;
+  nrtRender();
+}
+function nrtSetCopy(v) {
+  const k = Number(v);
+  if (Number.isInteger(k) && k >= 0 && placedCopies().includes(k)) NRT.copy = k;
+  nrtRender();
+}
+function nrtClear() {
+  NRT.steps.clear();
+  nrtSay('نتیجه‌های این کارت پاک شد (فقط در حافظهٔ همین صفحه بودند). چیزی فرستاده نشد.', '');
+  nrtRender();
+}
+// The operator's answer for a part whose tip has just been brought over it. The same answer again takes it back. Memory only: nothing is sent or stored.
+function nrtEye(i, v) {
+  const e = Number.isInteger(i) ? NRT.shown[i] : null;
+  const st = e ? NRT.steps.get(nrtKey(e)) : null;
+  if (!e || !st || st.state !== 'went' || nrtMoved(e, st) || !Object.prototype.hasOwnProperty.call(NRT_EYE_FA, v)) {
+    nrtSay('«با چشم» فقط برای ردیفی ثبت می‌شود که نوکش همین الان رفته و از آن بار عوض نشده است. چیزی ثبت نشد.', 'warn');
+    return false;
+  }
+  st.eye = st.eye === v ? '' : v;
+  nrtRender();
+  return true;
+}
+// The preview alone: the same point and the same words as the move, a read-only GET, no motion.
+async function nrtPreview(i) {
+  const got = nrtResolve(i);
+  if (!got) return false;
+  const t = tipGoPartTarget(got.c, got.e.k, nrtSay, false);
+  if (!t) return false;
+  await tpvAsk(t.query, 'nrtOut', t.what);
+  return true;
+}
+// One part, one move, through the placement tab's own route. It is a routine of this page in the 0201 card's sense (pageMotion): a plan of that card refuses it.
+async function nrtGo(i) { return pageMotion('nrtGo', () => nrtGoRun(i)); }
+async function nrtGoRun(i) {
+  const got = nrtResolve(i);
+  if (!got) return false;
+  if (TIPGO.busy || FDH.visiting) { nrtSay(TIPGO_PENDING_FA, 'warn'); return false; }
+  const { e, c } = got;
+  const key = nrtKey(e);
+  let line = '';
+  const say = (t, kind) => { line = String(t); nrtSay(t, kind); };
+  NRT.cur = key;
+  nrtRender();
+  let ok = false;
+  let last = null;
+  let sent = false;
+  let thrown = null;
+  try {
+    ok = await tipGoPartRun(c, e.k, say);
+    last = ok ? TIPGO.last : null;
+  } catch (err) {
+    thrown = err;
+  } finally {
+    NRT.cur = '';
+  }
+  // Read at once: TIPGO.sent is true when the move's POST left the page and the server did not answer it with a refusal. Such a move that did not END on target
+  // is not «نرفت» (nothing was sent): the command left and the gantry may be travelling.
+  sent = TIPGO.sent === true;
+  if (ok && last && last.point) {
+    const pg = reachBoardGeometry(c, e.k);
+    NRT.steps.set(key, { state: 'went', nozzle: last.nozzle, point: last.point, target: last.target, counter: last.counter, clean: last.clean, unsure: last.unsure,
+      measured: last.measured, reference: last.reference, page: (pg && isFinite(pg.gx) && isFinite(pg.gy)) ? { gx: pg.gx, gy: pg.gy } : null, eye: '', text: line });
+  } else if (sent) {
+    NRT.steps.set(key, { state: 'sent_unconfirmed', ref: e.ref, copy: e.k, text: line || 'خطای غیرمنتظره در صفحه پس از فرستادن فرمان.' });
+  } else {
+    NRT.steps.set(key, { state: 'not_sent', text: line || 'خطای غیرمنتظره در صفحه پیش از فرستادن فرمان.' });
+  }
+  nrtRender();
+  if (thrown) throw thrown;
+  return ok;
+}
+// The button that goes on: the first row nothing has been tried for. It picks the row; the click is still one part.
+function nrtNext() {
+  nrtRender();
+  // A move that was SENT and whose arrival was not seen has an unknown effect (the gantry may be travelling): nothing goes on from it until the operator has looked.
+  const unsure = Array.from(NRT.steps.values()).find(st => st.state === 'sent_unconfirmed');
+  if (unsure) {
+    nrtSay(`«قطعهٔ بعدی» شروع نشد: فرمان حرکت قطعهٔ ${unsure.ref} فرستاده شد ولی ایستادن گانتری روی هدفش دیده نشد، پس معلوم نیست گانتری ایستاده است. اول جای گانتری را از وضعیت ببینید (اگر در حرکت است STOP یا E-Stop)؛ با «بردن نوک نازل» همان ردیف (و دیدن ایستادن روی هدف) یا «پاک‌کردن نتیجه‌ها» این مانع برداشته می‌شود. چیزی فرستاده نشد.`, 'bad');
+    return false;
+  }
+  const i = NRT.shown.findIndex(e => !nrtTried(e));
+  if (i < 0) {
+    nrtSay(NRT.shown.length ? 'هر قطعهٔ فهرست یک بار امتحان شده است. برای دوباره، «بردن نوک نازل» همان ردیف را بزنید یا نتیجه‌ها را پاک کنید. چیزی فرستاده نشد.' : 'فهرست خالی است (قطعه‌ای با نازل و برای نصب در این برد نیست). چیزی فرستاده نشد.', 'warn');
+    return false;
+  }
+  return nrtGo(i);
+}
+
+// ---- the card ----
+function nrtOneLine(t) { return String(t || '').split('\n')[0]; }
+function nrtResultHtml(e, st, i) {
+  const key = nrtKey(e);
+  if (NRT.cur === key) return '<span class="tpv-warn">در حال رفتن؛ منتظر جواب سرور و ایستادن گانتری…</span>';
+  if (!st) return '<span class="reach-na">هنوز نرفته</span>';
+  if (st.state === 'sent_unconfirmed') return `<span class="tpv-bad" title="${esc(st.text)}">فرمان فرستاده شد؛ نتیجه نامعلوم</span>: ${esc(nrtOneLine(st.text))}<br><span class="tpv-bad">ایستادن گانتری روی هدف دیده نشد؛ معلوم نیست گانتری ایستاده است. جایش را از وضعیت ببینید.</span>`;
+  if (st.state !== 'went') return `<span class="tpv-warn" title="${esc(st.text)}">نرفت (هیچ فرمانی فرستاده نشد)</span>: ${esc(nrtOneLine(st.text))}`;
+  if (nrtMoved(e, st)) return '<span class="tpv-warn">قدیمی: از آن بار جای قطعه یا نازلش در صفحه عوض شده؛ دوباره ببرید.</span>';
+  const t = st.target, p = st.page, c = st.counter;
+  let agree;
+  if (!p) agree = 'صفحه نتوانست جای گانتری را پیش‌بینی کند (دلیلش در ستون «گانتری روی برد»).';
+  else {
+    const d = Math.max(Math.abs(t.x - p.gx), Math.abs(t.y - p.gy));
+    agree = d <= NRT_AGREE_MM ? 'حساب صفحه و هدف سرور یکی است.' : `⚠ حساب صفحه با هدف سرور ${tpvFa(d)} mm فرق دارد.`;
+  }
+  const eye = Object.keys(NRT_EYE_FA).map(v => `<button class="btn btn-xs${st.eye === v ? ' btn-primary' : ''}" onclick="nrtEye(${i}, '${v}')">${NRT_EYE_FA[v]}</button>`).join(' ');
+  const eyeText = st.eye ? `<span class="${st.eye === 'on' ? 'tpv-ok' : st.eye === 'off' ? 'tpv-bad' : 'reach-na'}">با چشم (نظر شما): ${NRT_EYE_FA[st.eye]}</span>` : '<span class="reach-na">با چشم: هنوز دیده نشده</span>';
+  return `<div class="nrt-res">رفت؛ شمارندهٔ کنترلر روی هدف ایستاد (خواندن شمارنده: X ${reachFaNum(c.x)}، Y ${reachFaNum(c.y)} mm).`
+    + `<br>هدف سرور: X ${reachFaNum(t.x)}، Y ${reachFaNum(t.y)} mm · پیش‌بینی صفحه: ${p ? `X ${reachFaNum(p.gx)}، Y ${reachFaNum(p.gy)} mm` : 'نامعلوم'} · ${esc(agree)}`
+    + (st.measured !== true ? '<br><span class="tpv-warn">آفست این نازل اندازه‌گیری نشده است.</span>' : '') + (st.unsure ? '<br><span class="tpv-warn">جواب سرور به فرمان حرکت خوانده نشد؛ معلوم نیست فرمان فرستاده شد.</span>' : '')
+    + `<br>${eyeText}<br>با چشم نگاه کنید: ${eye}</div>`;
+}
+function nrtRender() {
+  const body = document.getElementById('nrtBody');
+  if (!body) return;
+  if (NRT.owner !== components) { NRT.owner = components; NRT.steps.clear(); }   // another job: what was seen of the old one says nothing about it
+  const ks = placedCopies();
+  const k = nrtCopyNow();
+  const list = nrtList();
+  const shown = list.slice(0, NRT_MAX_ROWS);
+  NRT.shown = shown;
+  const eligible = k >= 0 ? nrtEligible(k) : [];
+  const nozzles = Array.from(new Set(eligible.map(e => e.nozzle))).sort((a, b) => a - b);
+  const scopes = [['all', 'همهٔ قطعه‌های نصب‌شدنی (به ترتیب جدول)'], ['one_per_nozzle', 'یک قطعه برای هر نازلِ استفاده‌شده']].concat(nozzles.map(n => ['nozzle:' + n, `فقط قطعه‌های نازل ${faNum(n)}`]));
+  if (!scopes.some(s => s[0] === NRT.scope)) scopes.push([NRT.scope, NRT.scope]);
+  const unassigned = components.filter(c => c && !c.skip && c.side !== 'bottom' && !(Number.isInteger(Number(c.nozzle)) && Number(c.nozzle) >= 1)).length;
+  let h = '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">'
+    + `<div><label class="fl" for="nrtScope">کدام قطعه‌ها</label><select id="nrtScope" class="fi" onchange="nrtSetScope(this.value)">${scopes.map(s => `<option value="${esc(s[0])}"${s[0] === NRT.scope ? ' selected' : ''}>${esc(s[1])}</option>`).join('')}</select></div>`
+    + (copyCount() > 1 ? `<div><label class="fl" for="nrtCopy">روی کدام بردِ پنل</label><select id="nrtCopy" class="fi" onchange="nrtSetCopy(this.value)">${ks.map(j => `<option value="${j}"${j === k ? ' selected' : ''}>برد ${faNum(j + 1)}</option>`).join('')}</select></div>` : '')
+    + '<button data-motion class="btn btn-primary" onclick="nrtNext()" title="اولین قطعه‌ای را که هنوز امتحان نشده انتخاب می‌کند و نوک نازلش را فقط روی همان یک قطعه می‌برد">قطعهٔ بعدی فهرست (یک حرکت)</button>'
+    + '<button class="btn" onclick="nrtClear()" title="فقط نتیجه‌هایی را که این کارت در حافظهٔ صفحه نگه داشته پاک می‌کند">پاک‌کردن نتیجه‌ها</button>'
+    + '</div>';
+  const st = shown.map(e => NRT.steps.get(nrtKey(e)));
+  const went = shown.filter((e, i) => st[i] && st[i].state === 'went' && !nrtMoved(e, st[i]));
+  const eyeOf = v => went.filter(e => NRT.steps.get(nrtKey(e)).eye === v).length;
+  const seen = eyeOf('on') + eyeOf('off') + eyeOf('unsure');
+  const untried = shown.filter(e => !nrtTried(e)).length;
+  const unsureN = Array.from(NRT.steps.values()).filter(x => x.state === 'sent_unconfirmed').length;
+  h += `<div class="note" style="margin-top:6px">${faNum(list.length)} قطعه در فهرست${list.length > shown.length ? ` (فقط ${faNum(shown.length)} ردیف اول نشان داده می‌شود؛ فهرست را با «کدام قطعه‌ها» کوچک کنید)` : ''}`
+    + ` · ${faNum(went.length)} رفته · با چشم (نظر شما): ${faNum(eyeOf('on'))} روی قطعه، ${faNum(eyeOf('off'))} نه، ${faNum(eyeOf('unsure'))} نامطمئن، ${faNum(went.length - seen)} هنوز دیده نشده`
+    + (unsureN ? ` · <b class="tpv-bad">${faNum(unsureN)} فرمان فرستاده شد و نتیجه‌اش نامعلوم است</b>` : '')
+    + ` · ${faNum(untried)} هنوز امتحان نشده${unassigned ? ` · ${faNum(unassigned)} قطعهٔ نصب‌شدنی نازل ندارد و در فهرست نیست` : ''}</div>`;
+  const frameNote = reachFrameNote();
+  if (frameNote && shown.length) h += `<div class="note tpv-warn" id="nrtFrame">⚠ ${esc(frameNote)}؛ پیش‌بینی‌های این فهرست از همین مبدأ حساب شده‌اند و این کارت چیزی را مسدود نمی‌کند (حرکت خودش می‌پرسد).</div>`;
+  if (k < 0) h += '<div class="note tpv-warn">همهٔ بردهای پنل کنار گذاشته شده‌اند؛ فهرستی نیست.</div>';
+  else if (!components.length) h += '<div class="note">هنوز قطعه‌ای وارد نشده است.</div>';
+  else if (!list.length) h += '<div class="note tpv-warn">در این فهرست قطعه‌ای نیست: قطعه‌ای که نصب شود و نازل داشته باشد پیدا نشد.</div>';
+  if (shown.some((e, i) => st[i] && st[i].state === 'went' && !nrtMoved(e, st[i]) && st[i].eye === 'off')) h += `<div class="note tpv-warn">${NRT_OFF_FA}</div>`;
+  if (shown.length) {
+    h += '<div class="tbl-host"><table><thead><tr><th>قطعه</th><th>نازل</th><th title="پیش‌بینی از مبدأ برد، top_link و آفست نازل در برابر حدهای نرم؛ نه اندازه‌گیری و نه مجوز حرکت">گانتری روی برد</th><th title="جایی که گانتری باید بایستد تا نوک این نازل روی قطعه باشد (حساب صفحه، پیش‌بینی)">پیش‌بینی جای گانتری</th><th>نتیجه</th><th></th></tr></thead><tbody>';
+    shown.forEach((e, i) => {
+      const g = reachBoardGeometry(e.c, e.k);
+      const pred = (g && isFinite(g.gx) && isFinite(g.gy)) ? `X ${reachFaNum(g.gx)}، Y ${reachFaNum(g.gy)} mm` : '—';
+      h += `<tr${NRT.cur === nrtKey(e) ? ' class="selected"' : ''}><td><b>${esc(e.ref)}</b></td><td>${faNum(e.nozzle)}</td><td style="white-space:nowrap;font-size:11.5px">${reachBoardBadge(e.c, e.k)}</td>`
+        + `<td style="font-size:11.5px">${pred}</td><td style="font-size:12px;min-width:220px">${nrtResultHtml(e, st[i], i)}</td>`
+        + `<td style="white-space:nowrap"><button class="btn btn-xs" onclick="nrtPreview(${i})" title="پیش‌نمایش: گانتری را حرکت نمی‌دهد و چیزی نمی‌نویسد">نمایش نوک (بدون حرکت)</button> `
+        + `<button data-motion class="btn btn-xs" onclick="nrtGo(${i})" title="گانتری را فقط برای همین قطعه می‌برد؛ نازل‌ها باید بالا باشند">بردن نوک نازل</button></td></tr>`;
+    });
+    h += '</tbody></table></div>';
+  }
+  h += `<div class="note">${NRT_NOTE_FA}</div>`;
+  if (h !== NRT.html) { NRT.html = h; body.innerHTML = h; }
+}
+// === NRT END ===
 
 // === RPL BEGIN ===
 // ================ Run plan: the page builds it, the server checks it, nothing moves (production-cycle plan step 17) ================
@@ -11079,6 +11512,10 @@ function buildRunPlan(opts) {
   if (noReach.length) problems.push(`${faNum(noReach.length)} قطعه نازلی دارد که از نظر فیزیکی (اعلام صاحب دستگاه) به فیدرش نمی‌رسد: ${noReach.slice(0, 8).join('، ')}${noReach.length > 8 ? ' …' : ''}`);
   const noPkg = top.filter(c => String(c.pkg === undefined || c.pkg === null ? '' : c.pkg).trim() === '').map(c => c.ref);
   if (noPkg.length) problems.push(`${faNum(noPkg.length)} قطعه نام بسته ندارد: ${noPkg.slice(0, 8).join(', ')}${noPkg.length > 8 ? ' …' : ''}`);
+  // A part whose own x or y is not a number (null, an empty string, text, a numeric string) would be placed at the board's origin (boardToMachine adds it as 0 or as text) and the
+  // server's plan check would accept that point: a plan is not built for it (S4 fix round, 2026-11-11).
+  const noPoint = top.filter(c => !partCoordsAreNumbers(c)).map(c => c.ref);
+  if (noPoint.length) problems.push(`${faNum(noPoint.length)} قطعه مختصاتش عدد نیست (خالی، متن یا نامعتبر؛ به‌جای صفر گذاشته نمی‌شود، چون قطعه روی مبدأ برد می‌افتاد): ${noPoint.slice(0, 8).join(', ')}${noPoint.length > 8 ? ' …' : ''}`);
   const seen = {};
   top.forEach(c => { seen[c.ref] = (seen[c.ref] || 0) + 1; });
   const dups = Object.keys(seen).filter(k => seen[k] > 1);
@@ -12138,7 +12575,7 @@ function aoiPrepare(cfg) {
       const rot = rplMachineAngle(c.rot, k);
       const pkg = rplPackageName(c.pkg);
       const key = aoiKeyOf(ref, k);
-      if (ref === '' || !Number.isFinite(m.x) || !Number.isFinite(m.y) || !Number.isFinite(rot) || pkg === '') { bad.push(String(c.ref || '؟')); return; }
+      if (ref === '' || !partCoordsAreNumbers(c) || !Number.isFinite(m.x) || !Number.isFinite(m.y) || !Number.isFinite(rot) || pkg === '') { bad.push(String(c.ref || '؟')); return; }
       if (seen.has(key)) { problems.push(`دو قطعه روی برد ${faNum(k + 1)} همان نام «${ref}» را پیدا می‌کنند (حرف‌های غیرمجاز به _ عوض می‌شوند): ${String(seen.get(key))} و ${String(c.ref)}.`); return; }
       seen.set(key, c.ref);
       const p = { key, ref, name: String(c.ref), k, pkg, x: rplR3(m.x), y: rplR3(m.y), rot, dims: aoiDimsFor(pkg, cfg), idx: parts.length };
@@ -13862,6 +14299,12 @@ function nominalMachine(bx, by, k = 0) {
   return { x: boardOrigin.x + flipSx() * (bx + o.x), y: boardOrigin.y + flipSy() * (by + o.y) };
 }
 function fidFor(k) { return fidResult ? (fidResult.per['*'] || fidResult.per[k] || null) : null; }
+// A part's own x and y are numbers, and finite ones. boardToMachine ADDS them to the origin, so a null or an empty string is read as 0 and a numeric string is joined
+// to the origin as text: the part would then be taken to be at the board's origin (or at a point made of text), not refused. The import refuses such a row; a job
+// file written by another tool is not checked by the server. Every consumer that turns a part's place into a machine point (the tip routes, the reach mark, the run
+// plan, the camera visit, the single-part preview, the AOI tour) asks this first and refuses with PART_COORD_BAD_FA.
+const PART_COORD_BAD_FA = 'مختصات قطعه عدد نیست، پس جایش روی دستگاه حساب نمی‌شود.';
+function partCoordsAreNumbers(c) { return !!c && typeof c.x === 'number' && isFinite(c.x) && typeof c.y === 'number' && isFinite(c.y); }
 // Machine position of a component on copy k, with the fiducial correction when one was read.
 function boardToMachine(c, k = 0) {
   const n = nominalMachine(c.x, c.y, k), t = fidFor(k);
@@ -14039,8 +14482,9 @@ function renderPlacementTable() {
   const tb = document.getElementById('pnpTableBody');
   if (!tb) return;
   if (components.length === 0) {
-    tb.innerHTML = `<tr><td colspan="10" style="text-align:center;padding:30px;color:var(--dim)">هنوز قطعه‌ای وارد نشده است.</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="11" style="text-align:center;padding:30px;color:var(--dim)">هنوز قطعه‌ای وارد نشده است.</td></tr>`;
     document.getElementById('jobSummary').textContent = '';
+    nrtRender();
     return;
   }
   // The first table with parts in it starts the one read of the taught pockets and the calibration the pair marks need (REACH block).
@@ -14060,6 +14504,7 @@ function renderPlacementTable() {
         <td><input type="number" step="0.1" class="fi" style="width:60px" value="${c.rot}" onchange="editComponent(${idx}, 'rot', this.value)"></td>
         <td><select class="fi" onchange="assignFeederNozzle(${idx}, 'feeder', this.value)">${feederOptions(c.feeder, c.nozzle)}</select></td>
         <td><select class="fi" onchange="assignFeederNozzle(${idx}, 'nozzle', this.value)">${nozzleOptions(c.nozzle, c.feeder)}</select>${reachBadge(c)}</td>
+        <td style="white-space:nowrap;font-size:11.5px">${reachBoardBadge(c)}</td>
         <td style="white-space:nowrap"><button class="btn btn-xs btn-quiet" onclick="deleteComponent(${idx})">حذف</button></td>
       </tr>`;
   });
@@ -14075,9 +14520,12 @@ function renderPlacementTable() {
   const unassigned = active.filter(c => !c.feeder || !c.nozzle).length;
   const unverified = active.filter(c => !c.verified).length;
   const unreachable = reachUnreachableCount();
+  const boardOut = reachBoardOutCount();
   document.getElementById('jobSummary').textContent =
     `${active.length} از ${components.length} قطعه نصب می‌شود · ${unassigned} بدون فیدر/نازل · ${unverified} موقعیت تأییدنشده`
-    + (unreachable ? ` · ⛔ ${unreachable} قطعه نازلی دارد که به فیدرش نمی‌رسد` : '');
+    + (unreachable ? ` · ⛔ ${unreachable} قطعه نازلی دارد که به فیدرش نمی‌رسد` : '')
+    + (boardOut ? ` · ⛔ ${boardOut} قطعه روی برد بیرون از حد گانتری است (ستون «گانتری روی برد»)` : '');
+  nrtRender();   // the route test card's list follows the table (NRT block)
 }
 
 // A click anywhere on a row selects that component, except on the row's own controls: the
@@ -14238,6 +14686,8 @@ async function gotoBoardOrigin() {
 // Move the top camera over a component. Out-of-range targets are refused, never clamped.
 async function moveCameraToComponent(c, k = 0, everyMs) {
   if (!boardOrigin) { alert('اول مبدأ برد را ثبت کنید.'); return null; }
+  // Before the question about the origin's frame: a move that will not be sent is not asked about.
+  if (!partCoordsAreNumbers(c)) { const t = `${copyTag(k)}${c ? c.ref : ''}: ${PART_COORD_BAD_FA} دوربین حرکت داده نشد.`; logAction('⚠️ ' + t); showToast(t); return null; }
   if (!jobUseGate('move', 'بردن دوربین روی ' + copyTag(k) + c.ref)) return null;
   return await moveCameraTo(boardToMachine(c, k), copyTag(k) + c.ref, everyMs);
 }
@@ -16340,87 +16790,650 @@ function handleDropFile(ev) {
 
 function handleFileUpload(ev) {
   const file = ev.target.files[0];
+  try { ev.target.value = ''; } catch (e) { /* the same file can then be chosen again after a cancel */ }
   if (!file) return;
   processCSVFile(file);
 }
 
 // The job's name, for the run history: the file it was imported from, kept in job.json.
 let jobName = '';
-function processCSVFile(file) {
-  jobName = file.name;
-  JOB.slot = '';   // a CSV is a new job: it is no longer the named job the page had open
-  document.getElementById('csvFileName').textContent = file.name;
-  const reader = new FileReader();
-  reader.onload = function(e) {
-    parseCSV(e.target.result);
+// === IMP BEGIN ===
+// The placement-file import (S4, 2026-11-11), which replaced a naive split on commas (every column by its place, every bad number a 0, any layer name with «bot» in it the bottom). Two parts:
+// a PURE parser (impParse: CSV, KiCad .pos, Altium, EasyEDA / JLC and generic files in, rows in millimetres and a list of refused rows with line numbers out) and the page part (the preview,
+// its corrections, and «وارد کردن»).
+// === IMP PURE BEGIN ===
+// The pure part: no document, no network, no clock, no other name of the page. scripts/test_placement_import.mjs runs this text alone in an empty context.
+// impParse(text, opts) reads a pick-and-place file and answers what it holds, in millimetres, with every row it could not read listed by its line:
+//   opts: { mapping: { ref, val, pkg, x, y, rot, side } (column numbers, -1 = none; what the operator corrected), unit: 'auto' | 'mm' | 'mil' | 'inch',
+//           delimiter: 'auto' | ',' | ';' | '\t' | ' ' (a run of white space), decimal: 'auto' | 'dot' | 'comma' }
+//   answer: { ok, fatal, fatalCode, delimiter, delimiterAuto, headerLine, headerGuess, columns, auto, map, unit, unitSource, unitNote, decimal, rows, errors, duplicates,
+//             counts, warnings, extent, sample }
+// What it refuses to do, on purpose: guess a column by its position (a header that names the reference, X and Y is required, or the operator maps them), read
+// a number it cannot read as 0, take a side from a part of a word, take a comma for a decimal point when it could as well be a thousands mark, or keep a row
+// whose cells are not the header's cells. Each of those is a row error with its line number, and a row with an error is left OUT; it is never repaired.
+const IMP_LIMITS = { ref: 64, pkg: 64, coord: 10000, rot: 360 };   // the run plan's own limits (cycle.ps1): a longer name or a farther point would only be refused later
+const IMP_UNIT_MM = { mm: 1, mil: 0.0254, inch: 25.4 };
+const IMP_UNIT_FA = { mm: 'میلی‌متر (mm)', mil: 'میل (mil، هزارم اینچ)', inch: 'اینچ (inch)' };
+const IMP_FIELDS = ['ref', 'val', 'pkg', 'x', 'y', 'rot', 'side'];
+const IMP_REQUIRED = ['ref', 'x', 'y'];
+const IMP_FIELD_FA = { ref: 'نام قطعه (Ref)', val: 'مقدار', pkg: 'بسته (Package)', x: 'X', y: 'Y', rot: 'زاویه', side: 'لایه (Top/Bottom)' };
+const IMP_DELIM_FA = { ',': 'ویرگول (,)', ';': 'نقطه‌ویرگول (;)', '\t': 'تب (Tab)', ' ': 'فاصله (ستون‌های هم‌تراز، مثل فایل .pos کی‌کد)' };
+// The header words each field answers to, best first, after impHeaderInfo has taken off the unit, the brackets and the separators (so «Center-X(mil)», «Mid X» and
+// «PosX» are 'centerx', 'midx', 'posx'). Whole words only: «Ref» is the reference, «Ref X» is a coordinate. KiCad (.pos and CSV), Altium, EasyEDA / JLC, generic.
+const IMP_KEYS = {
+  ref: ['designator', 'refdes', 'refdesignator', 'referencedesignator', 'reference', 'ref', 'partreference'],
+  val: ['value', 'val', 'comment', 'partvalue'],
+  pkg: ['package', 'pkg', 'footprint', 'pattern', 'patternname', 'packagetype'],
+  x: ['posx', 'midx', 'centerx', 'centrex', 'locationx', 'x', 'xpos', 'refx'],
+  y: ['posy', 'midy', 'centery', 'centrey', 'locationy', 'y', 'ypos', 'refy'],
+  rot: ['rot', 'rotation', 'rotate', 'angle', 'orientation'],
+  side: ['side', 'layer', 'topbottom', 'tb', 'mountside'],
+};
+// The side words, exactly (after taking off case, spaces, underscores and hyphens). Not «contains»: «Bottom Silk» and «Rebot» are neither.
+const IMP_BOTTOM = new Set(['bottom', 'bot', 'b', 'b.cu', 'back', 'bottomlayer']);
+const IMP_TOP = new Set(['top', 't', 'f.cu', 'front', 'toplayer']);
+const impFa = v => String(v).replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[d]);
+// A number as the preview writes it: Persian digits, a Persian decimal mark, at most three decimals, and a negative one with a real minus (U+2212) after a left-to-right mark. A plain «-»
+// in front of Persian digits is drawn at the far end of a right-to-left line («۳۷٫۶-»), and the sign is the thing most likely to be misread. Same text as the page's reachFaNum.
+const impFaNum = v => {
+  if (typeof v !== 'number' || !isFinite(v)) return 'نامعلوم';
+  const t = Number(v.toFixed(3));
+  return (t < 0 ? '\u200E\u2212' : '') + impFa(String(Math.abs(t)).replace('.', '٫'));
+};
+const impUnitName = u => { const s = String(u).toLowerCase(); return s === 'mm' ? 'mm' : (s.indexOf('mil') === 0 || s === 'thou') ? 'mil' : 'inch'; };
+// The same two tests as the page's isFiducialLike: a fiducial is copper, not a part (the page keeps the two copies equal; a test holds them so).
+const impIsFiducial = (ref, pkg) => /^(fid|fiducial|mark)/i.test(ref || '') || /fiducial|^fid/i.test(pkg || '');
+const impBlank = cells => cells.every(c => String(c).trim() === '');
+
+// Splits text into records of cells, RFC 4180 style: a quote opens a quoted cell only at the start of a cell, "" inside it is a quote, and a quoted cell may hold the
+// delimiter and line breaks. delim: ',' ';' '\t' or ' ' (a run of white space is one separator, no empty cells). A record carries the line it STARTS on.
+function impTokenize(text, delim) {
+  const ws = delim === ' ';
+  const recs = [];
+  const n = text.length;
+  let i = 0, line = 1, recLine = 1, recStart = 0;
+  let cells = [], cur = '', quotedCell = false, inQ = false, cellStart = true;
+  const pushCell = () => { cells.push({ t: cur, q: quotedCell }); cur = ''; quotedCell = false; cellStart = true; };
+  const endRecord = (endIdx, unterminated) => {
+    if (!ws || cur !== '' || quotedCell) pushCell();
+    recs.push({ line: recLine, cells: cells.map(c => c.t), quoted: cells.map(c => c.q), raw: text.slice(recStart, endIdx), unterminated: !!unterminated });
+    cells = []; cur = ''; quotedCell = false; cellStart = true;
   };
+  while (i < n) {
+    const ch = text[i];
+    if (inQ) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { cur += '"'; i += 2; continue; }
+        inQ = false; i++; continue;
+      }
+      if (ch === '\r') { if (text[i + 1] === '\n') i++; cur += '\n'; line++; i++; continue; }
+      if (ch === '\n') { cur += '\n'; line++; i++; continue; }
+      cur += ch; i++; continue;
+    }
+    if (ch === '\r' || ch === '\n') {
+      endRecord(i, false);
+      if (ch === '\r' && text[i + 1] === '\n') i++;
+      i++; line++; recLine = line; recStart = i;
+      continue;
+    }
+    if (ch === '"' && cellStart) { inQ = true; quotedCell = true; cellStart = false; i++; continue; }
+    if (ws ? (ch === ' ' || ch === '\t') : ch === delim) {
+      if (ws) { if (cur !== '' || quotedCell) pushCell(); i++; cellStart = true; continue; }
+      pushCell(); i++; continue;
+    }
+    cur += ch; cellStart = false; i++;
+  }
+  if (inQ || cur !== '' || cells.length || quotedCell || i > recStart) endRecord(n, inQ);
+  return recs;
+}
+
+// One header cell: its words with the unit and any bracket taken off, and the unit it named («X (mil)», «Center-X(mil)», «Pos X mm» -> mil / mil / mm), or ''.
+function impHeaderInfo(cell) {
+  let s = String(cell === undefined || cell === null ? '' : cell).trim();
+  let unit = '';
+  const g = /[\(\[]\s*(mm|mils?|thou|inch(?:es)?|in)\s*[\)\]]/i.exec(s);
+  if (g) { unit = impUnitName(g[1]); s = s.slice(0, g.index) + s.slice(g.index + g[0].length); }
+  else { const t = /[\s_\-]+(mm|mils?|thou|inch(?:es)?|in)$/i.exec(s); if (t) { unit = impUnitName(t[1]); s = s.slice(0, t.index); } }
+  s = s.replace(/[\(\[][^\)\]]*[\)\]]/g, '');
+  return { key: s.toLowerCase().replace(/[\s_\-./]+/g, ''), unit };
+}
+// The columns a header row names: { map: { ref, val, pkg, x, y, rot, side } (column number or -1), infos, count }. The first column of the best word wins.
+function impMapHeader(cells) {
+  const infos = cells.map(impHeaderInfo);
+  const map = {};
+  let count = 0;
+  for (const f of IMP_FIELDS) {
+    map[f] = -1;
+    for (const k of IMP_KEYS[f]) { const j = infos.findIndex(h => h.key === k); if (j >= 0) { map[f] = j; count++; break; } }
+  }
+  return { map, infos, count };
+}
+const impHasRequired = map => IMP_REQUIRED.every(f => map[f] >= 0);
+const impIsComment = rec => { const c = String(rec.cells[0] === undefined ? '' : rec.cells[0]).trim(); return c.charAt(0) === '#' && !rec.quoted[0]; };
+// A KiCad header is a comment («# Ref Val Package PosX PosY Rot Side»): the # marks, alone or stuck to the first word, are not part of the first name.
+function impHeaderCells(rec) {
+  const c = rec.cells.slice();
+  if (c.length && !rec.quoted[0]) { const t = c[0].trim().replace(/^#+\s*/, ''); if (t === '') c.shift(); else c[0] = t; }
+  return c;
+}
+
+// Tries one delimiter: tokenises, looks for the header row (the first of the first 80 records that names a reference, X and Y), and scores how well the rest fits it.
+function impTry(text, delim) {
+  const recs = impTokenize(text, delim);
+  let seen = 0, head = null;
+  for (let r = 0; r < recs.length && seen < 80; r++) {
+    const rec = recs[r];
+    if (impBlank(rec.cells)) continue;
+    seen++;
+    const cells = impHeaderCells(rec);
+    if (cells.length < 3) continue;
+    const m = impMapHeader(cells);
+    if (impHasRequired(m.map)) { head = { at: r, cells, m }; break; }
+  }
+  if (!head) return { delim, recs, head: null, score: 0 };
+  let ok = 0, total = 0;
+  const H = impTrimLen(head.cells, null);
+  for (let r = head.at + 1; r < recs.length; r++) {
+    const rec = recs[r];
+    if (impBlank(rec.cells) || impIsComment(rec)) continue;
+    total++;
+    if (impTrimLen(rec.cells, rec.quoted) <= H) ok++;
+  }
+  return { delim, recs, head, score: 1000 + head.m.count * 10 + (total ? Math.round(9 * ok / total) : 0) };
+}
+// The length of a record's cells without the empty ones at its end (a trailing delimiter is not a column).
+function impTrimLen(cells, quoted) {
+  let L = cells.length;
+  while (L > 0 && String(cells[L - 1]).trim() === '' && !(quoted && quoted[L - 1])) L--;
+  return L;
+}
+
+// A cell as a number, or why not. dec: { mode: 'auto' | 'dot' | 'comma', file: 'dot' | 'comma' | null } (what the operator chose, and what the file's own numbers say).
+// Returns { ok, v, unit } (unit: the unit a suffix on the cell named, or '') or { ok: false, why: 'empty' | 'nan' | 'mixed' | 'ambiguous' | 'comma_in_dot' | 'dot_in_comma' }.
+// angle true is the rotation cell: a trailing °, deg or degrees is taken off (and only there), and a length unit on it is not a unit of an angle, so it is «not a number».
+function impNumber(cell, dec, angle) {
+  let s = String(cell === undefined || cell === null ? '' : cell).trim();
+  if (s === '') return { ok: false, why: 'empty' };
+  s = s.replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[−–]/g, '-');
+  let explicit = false;
+  if (s.indexOf('٫') >= 0) { explicit = true; s = s.replace(/٫/g, '.'); }
+  let unit = '';
+  if (angle) {
+    const a = /^(.*?)\s*(°|º|˚|degrees?|degs?)$/i.exec(s);
+    if (a && a[1].trim() !== '') s = a[1].trim();
+  } else {
+    const u = /^(.*?)\s*(mm|mils?|thou|inch(?:es)?|in|")$/i.exec(s);
+    if (u && u[1].trim() !== '') { unit = u[2] === '"' ? 'inch' : impUnitName(u[2]); s = u[1].trim(); }
+  }
+  if (/\d[.,]\d+[.,]\d/.test(s)) return { ok: false, why: 'mixed' };
+  const m = /^([+-]?)(\d*)([.,]?)(\d*)(?:[eE]([+-]?\d+))?$/.exec(s);
+  if (!m || (m[2] === '' && m[4] === '')) return { ok: false, why: 'nan' };
+  let isDec = false;
+  if (m[3] === '.') {
+    if (dec.mode === 'comma' && !explicit) return { ok: false, why: 'dot_in_comma' };
+    isDec = true;
+  } else if (m[3] === ',') {
+    if (dec.mode === 'dot') return { ok: false, why: 'comma_in_dot' };
+    if (dec.mode === 'comma' || dec.file === 'comma') isDec = true;
+    else if (dec.file === 'dot') return { ok: false, why: 'comma_in_dot' };
+    else if (m[4].length === 3) return { ok: false, why: 'ambiguous' };
+    else isDec = true;
+  }
+  const v = Number(m[1] + (m[2] || '0') + (isDec ? '.' + (m[4] || '0') : '') + (m[5] ? 'e' + m[5] : ''));
+  return isFinite(v) ? { ok: true, v, unit } : { ok: false, why: 'nan' };
+}
+// What the file's own numbers say about its decimal mark: 'dot' when its X and Y cells show a decimal point and no decimal comma, 'comma' when they show a comma that cannot be
+// a thousands mark (not exactly three digits after it) and no point, null when they show neither or both (each cell is then judged alone, and a lone «1,234» stays ambiguous).
+function impInferDecimal(cells) {
+  let dot = 0, comma = 0, any = 0;
+  for (const c of cells) {
+    const s = String(c).trim().replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/٫/g, '.');
+    if (/^[+-]?\d*\.\d+/.test(s) && !/,/.test(s)) dot++;
+    else if (/^[+-]?\d*,\d+/.test(s) && !/\./.test(s)) { any++; if (!/^[+-]?\d*,\d{3}(?!\d)/.test(s)) comma++; }
+  }
+  if (dot > 0 && any === 0) return 'dot';
+  if (comma > 0 && dot === 0) return 'comma';
+  return null;
+}
+// The side word, exactly: 'top', 'bottom' or null.
+function impSide(cell) {
+  const s = String(cell === undefined || cell === null ? '' : cell).trim().toLowerCase().replace(/[\s_\-]+/g, '');
+  if (IMP_BOTTOM.has(s)) return 'bottom';
+  if (IMP_TOP.has(s)) return 'top';
+  return null;
+}
+// The unit the file itself names, from the comment lines around the table («## Unit = mm, Angle = deg.», «Units used: mil»), or ''.
+function impCommentUnit(recs) {
+  for (const rec of recs) {
+    if (!impIsComment(rec) && !(rec.cells.length <= 2)) continue;
+    const m = /\bunits?(?:\s+used)?\s*[=:]\s*(mm|millimet\w*|mils?|thou|inch\w*|in)\b/i.exec(rec.raw);
+    if (m) return /^millimet/i.test(m[1]) ? 'mm' : impUnitName(m[1]);
+  }
+  return '';
+}
+
+const IMP_PROBLEM_FA = {
+  quote_open: p => 'کوتیشن («"») باز شده و بسته نشده است' + (p.lines > 1 ? `؛ این خط و ${impFa(p.lines - 1)} خط بعدی تا انتهای فایل در آن فرو رفتند و هیچ‌کدامشان خوانده نشد` : ''),
+  col_count: p => `تعداد ستون‌های این سطر (${impFa(p.n)}) از سطر عنوان (${impFa(p.h)}) بیشتر است؛ احتمالاً داخل یک مقدار ویرگول یا جداکننده‌ای هست که در کوتیشن نیست و ستون‌ها جابه‌جا می‌شدند`,
+  short_row: p => `سطر کوتاه است: ستون «${IMP_FIELD_FA[p.field]}» (ستون ${impFa(p.col + 1)}) در آن نیست`,
+  ref_empty: () => 'نام قطعه (Ref) خالی است',
+  ref_long: p => `نام قطعه ${impFa(p.n)} نویسه است و از ${impFa(IMP_LIMITS.ref)} نویسه بلندتر؛ بررسی اجرا آن را رد می‌کند`,
+  pkg_long: p => `نام بسته ${impFa(p.n)} نویسه است و از ${impFa(IMP_LIMITS.pkg)} نویسه بلندتر؛ بررسی اجرا آن را رد می‌کند`,
+  num_bad: p => {
+    const f = IMP_FIELD_FA[p.field];
+    const c = `«${p.cell}»`;
+    switch (p.why) {
+      case 'empty': return `${f} خالی است (به‌جای صفر گذاشته نمی‌شود)`;
+      case 'ambiguous': return `${f} ${c} مبهم است: ویرگول اعشار است یا جداکنندهٔ هزارگان؟ «ممیز اعشار» را بالا انتخاب کنید`;
+      case 'mixed': return `${f} ${c} هم نقطه دارد هم ویرگول؛ جداکنندهٔ هزارگان پشتیبانی نمی‌شود`;
+      case 'comma_in_dot': return `${f} ${c} ویرگول دارد ولی ممیز اعشار فایل نقطه است`;
+      case 'dot_in_comma': return `${f} ${c} نقطه دارد ولی ممیز اعشار انتخاب‌شده ویرگول است`;
+      default: return `${f} ${c} عدد نیست (به‌جای صفر گذاشته نمی‌شود)`;
+    }
+  },
+  coord_range: p => `${IMP_FIELD_FA[p.field]} (${impFaNum(p.v)} میلی‌متر) از ±${impFa(IMP_LIMITS.coord)} میلی‌متر بیرون است`,
+  rot_range: p => `زاویه ${impFaNum(p.v)} از ±${impFa(IMP_LIMITS.rot)} درجه بیرون است`,
+  side_unknown: p => `لایه «${p.cell}» شناخته نشد (فقط Top / Bottom و معادل‌های دقیق: T، B، F.Cu، B.Cu، Front، Back، TopLayer، BottomLayer؛ بخشی از کلمه حساب نمی‌شود)`,
+};
+const impProblem = (code, p) => Object.assign({ code }, p || {}, { text: IMP_PROBLEM_FA[code](p || {}) });
+
+function impParse(text, opts) {
+  const o = Object.assign({ mapping: {}, unit: 'auto', delimiter: 'auto', decimal: 'auto' }, opts || {});
+  const res = {
+    ok: false, fatal: '', fatalCode: '', delimiter: ',', delimiterAuto: o.delimiter === 'auto', headerLine: 0, headerGuess: false, columns: [], auto: null, map: null,
+    unit: 'mm', unitSource: 'default', unitNote: '', decimal: 'none', decimalSource: 'none', rows: [], errors: [], duplicates: [], warnings: [], extent: null, sample: [],
+    counts: { data: 0, ok: 0, bad: 0, top: 0, bottom: 0, fiducials: 0, pkgDefaulted: 0, comments: 0, ignoredBefore: 0 },
+  };
+  const fatal = (code, t) => { res.fatal = t; res.fatalCode = code; res.ok = false; return res; };
+  const src = String(text === undefined || text === null ? '' : text).replace(/^﻿/, '');
+  if (src.trim() === '') return fatal('empty', 'فایل خالی است.');
+  const cands = o.delimiter === 'auto' ? [',', ';', '\t', ' '] : [o.delimiter];
+  let best = null;
+  for (const d of cands) { const t = impTry(src, d); if (!best || t.score > best.score) best = t; }
+  res.delimiter = best.delim;
+  const recs = best.recs;
+  let headAt, cells, auto;
+  if (best.head) { headAt = best.head.at; cells = best.head.cells; auto = best.head.m; }
+  else {
+    // No row names a reference, X and Y: the first row with a few cells stands in as the header so that the operator can say which column is which.
+    headAt = recs.findIndex(r => !impBlank(r.cells) && !impIsComment(r) && r.cells.length >= 3);
+    if (headAt < 0) return fatal('no_header', 'هیچ سطری با چند ستون در فایل نیست؛ این فایل جدول چیدمان نیست.');
+    res.headerGuess = true;
+    cells = impHeaderCells(recs[headAt]);
+    auto = impMapHeader(cells);
+  }
+  res.headerLine = recs[headAt].line;
+  res.auto = auto.map;
+  const map = {};
+  for (const f of IMP_FIELDS) {
+    const v = o.mapping && Number.isInteger(o.mapping[f]) ? o.mapping[f] : auto.map[f];
+    map[f] = (Number.isInteger(v) && v >= 0 && v < cells.length) ? v : -1;
+  }
+  res.map = map;
+  res.columns = cells.map((c, i) => ({ index: i, name: String(c).trim(), field: IMP_FIELDS.find(f => map[f] === i) || '' }));
+  const missing = IMP_REQUIRED.filter(f => map[f] < 0);
+  if (missing.length) {
+    return fatal('map_missing', (res.headerGuess ? 'در فایل سطری که ستون‌ها را نام ببرد پیدا نشد. ' : '') + `ستون ${missing.map(f => '«' + IMP_FIELD_FA[f] + '»').join(' و ')} مشخص نیست؛ از فهرست‌های «ستون‌ها» بالا انتخاب کنید (هیچ ستونی از روی جایش حدس زده نمی‌شود).`);
+  }
+  const used = IMP_FIELDS.filter(f => map[f] >= 0);
+  const twice = used.find(f => used.some(g => g !== f && map[g] === map[f]));
+  if (twice) { const other = used.find(g => g !== twice && map[g] === map[twice]); return fatal('map_dup', `یک ستون برای دو چیز انتخاب شده (ستون ${impFa(map[twice] + 1)}: «${IMP_FIELD_FA[twice]}» و «${IMP_FIELD_FA[other]}»)؛ هر ستون فقط یک معنی دارد.`); };
+  // ---- the unit ----
+  const hints = [];
+  for (const f of ['x', 'y']) { const u = impHeaderInfo(cells[map[f]]).unit; if (u) hints.push({ unit: u, from: 'header' }); }
+  const cu = impCommentUnit(recs);
+  if (cu) hints.push({ unit: cu, from: 'comment' });
+  const kinds = [...new Set(hints.map(h => h.unit))];
+  if (o.unit !== 'auto' && IMP_UNIT_MM[o.unit]) {
+    res.unit = o.unit; res.unitSource = 'operator';
+    if (kinds.length && !(kinds.length === 1 && kinds[0] === o.unit)) res.unitNote = `فایل واحد ${kinds.map(k => IMP_UNIT_FA[k]).join(' و ')} را نام برده ولی شما ${IMP_UNIT_FA[o.unit]} را انتخاب کرده‌اید؛ انتخاب شما اجرا می‌شود.`;
+  } else if (kinds.length > 1) {
+    return fatal('unit_conflict', `واحد فایل روشن نیست: عنوان‌ها و توضیح فایل ${kinds.map(k => IMP_UNIT_FA[k]).join(' و ')} را می‌گویند. واحد را بالا انتخاب کنید.`);
+  } else if (kinds.length === 1) {
+    res.unit = kinds[0]; res.unitSource = hints[0].from;
+  } else { res.unit = 'mm'; res.unitSource = 'default'; }
+  // ---- the records after the header ----
+  const data = [];
+  for (let r = headAt + 1; r < recs.length; r++) {
+    const rec = recs[r];
+    if (impBlank(rec.cells)) continue;
+    if (impIsComment(rec)) { res.counts.comments++; continue; }
+    data.push(rec);
+  }
+  res.counts.ignoredBefore = recs.slice(0, headAt).filter(r => !impBlank(r.cells)).length;
+  const H = impTrimLen(cells, null);
+  const maxCol = Math.max(...used.map(f => map[f]));
+  // ---- the decimal mark ----
+  const numCells = [];
+  for (const rec of data) for (const f of ['x', 'y']) if (rec.cells[map[f]] !== undefined) numCells.push(rec.cells[map[f]]);
+  const fileDec = o.decimal === 'dot' || o.decimal === 'comma' ? o.decimal : impInferDecimal(numCells);
+  res.decimal = o.decimal === 'dot' || o.decimal === 'comma' ? o.decimal : (fileDec || 'none');
+  res.decimalSource = o.decimal === 'dot' || o.decimal === 'comma' ? 'operator' : (fileDec ? 'file' : 'none');
+  const dec = { mode: o.decimal === 'dot' || o.decimal === 'comma' ? o.decimal : 'auto', file: fileDec };
+  const toMm = (v, cellUnit) => {
+    const k = IMP_UNIT_MM[cellUnit || res.unit];
+    const mm = v * k;
+    return k === 1 ? mm : Math.sign(mm) * Math.round(Math.abs(mm) * 10000) / 10000;   // to 0.1 µm, half away from zero on both sides of 0
+  };
+  // ---- the rows ----
+  const rows = [];
+  const cellUnitLines = new Set();   // lines whose X or Y cell names its own unit and so overrides the file's / the operator's
+  for (const rec of data) {
+    res.counts.data++;
+    const c = rec.cells;
+    const problems = [];
+    const refText = c[map.ref] === undefined ? '' : String(c[map.ref]).trim();
+    // An open quote makes the rest of the file one cell, so this one record stands for every line from here to the end: say how many non-empty lines went with it.
+    if (rec.unterminated) problems.push(impProblem('quote_open', { lines: String(rec.raw).split(/\r\n|\r|\n/).filter(t => t.trim() !== '').length }));
+    const L = impTrimLen(c, rec.quoted);
+    if (!problems.length && L > H) problems.push(impProblem('col_count', { n: L, h: H }));
+    if (!problems.length && c.length <= maxCol) { const f = IMP_FIELDS.find(g => map[g] >= c.length); problems.push(impProblem('short_row', { field: f, col: map[f] })); }
+    let row = null;
+    if (!problems.length) {
+      const ref = refText;
+      const val = map.val >= 0 ? String(c[map.val]).trim() : '';
+      let pkg = map.pkg >= 0 ? String(c[map.pkg]).trim() : '';
+      if (ref === '') problems.push(impProblem('ref_empty'));
+      else if (ref.length > IMP_LIMITS.ref) problems.push(impProblem('ref_long', { n: ref.length }));
+      let defaulted = false;
+      if (pkg === '') { pkg = 'SMD'; defaulted = true; }
+      else if (pkg.length > IMP_LIMITS.pkg) problems.push(impProblem('pkg_long', { n: pkg.length }));
+      const fid = impIsFiducial(ref, pkg);
+      const xy = {};
+      for (const f of ['x', 'y']) {
+        const n = impNumber(c[map[f]], dec);
+        if (!n.ok) { problems.push(impProblem('num_bad', { field: f, cell: String(c[map[f]]).trim(), why: n.why })); continue; }
+        if (n.unit && n.unit !== res.unit) cellUnitLines.add(rec.line);
+        const mm = toMm(n.v, n.unit);
+        if (Math.abs(mm) > IMP_LIMITS.coord) { problems.push(impProblem('coord_range', { field: f, v: mm })); continue; }
+        xy[f] = mm;
+      }
+      let rot = 0;
+      if (map.rot >= 0) {
+        const n = impNumber(c[map.rot], dec, true);
+        // A fiducial has no orientation: its rotation is not read, and never makes the mark go missing.
+        if (!n.ok) { if (!fid) problems.push(impProblem('num_bad', { field: 'rot', cell: String(c[map.rot]).trim(), why: n.why })); }
+        else if (Math.abs(n.v) > IMP_LIMITS.rot) { if (!fid) problems.push(impProblem('rot_range', { v: n.v })); }
+        else rot = n.v;
+      }
+      let side = 'top';
+      if (map.side >= 0) {
+        const s = impSide(c[map.side]);
+        if (s === null) problems.push(impProblem('side_unknown', { cell: String(c[map.side]).trim() }));
+        else side = s;
+      }
+      if (!problems.length) { row = { line: rec.line, ref, val, pkg, x: xy.x, y: xy.y, rot, side, fiducial: fid }; if (defaulted) res.counts.pkgDefaulted++; }
+    }
+    if (row) rows.push(row);
+    else res.errors.push({ line: rec.line, ref: refText, problems, codes: problems.map(p => p.code), text: `خط ${impFa(rec.line)}${refText ? ' (' + refText + ')' : ''}: ` + problems.map(p => p.text).join('؛ ') });
+  }
+  res.rows = rows;
+  res.counts.ok = rows.length;
+  res.counts.bad = res.errors.length;
+  res.counts.top = rows.filter(r => r.side === 'top').length;
+  res.counts.bottom = rows.filter(r => r.side === 'bottom').length;
+  res.counts.fiducials = rows.filter(r => r.fiducial).length;
+  // ---- the same name twice ----
+  const at = new Map();
+  for (const r of rows) { if (!at.has(r.ref)) at.set(r.ref, []); at.get(r.ref).push(r.line); }
+  for (const [ref, lines] of at) if (lines.length > 1) res.duplicates.push({ ref, lines });
+  // ---- what the answer is not sure of ----
+  if (res.headerGuess) res.warnings.push({ code: 'header_guess', text: `سطر عنوان خودکار شناخته نشد؛ خط ${impFa(res.headerLine)} به‌جای آن گرفته شد و ستون‌ها را شما انتخاب کرده‌اید.` });
+  if (map.rot < 0) res.warnings.push({ code: 'no_rot', text: 'ستون زاویه نیست: زاویهٔ همهٔ قطعه‌ها ۰ درجه می‌شود.' });
+  if (map.side < 0) res.warnings.push({ code: 'no_side', text: 'ستون لایه نیست: همهٔ قطعه‌ها «بالا» حساب می‌شوند.' });
+  if (map.pkg < 0) res.warnings.push({ code: 'no_pkg', text: 'ستون بسته نیست: بستهٔ همهٔ قطعه‌ها «SMD» می‌شود.' });
+  else if (res.counts.pkgDefaulted) res.warnings.push({ code: 'pkg_defaulted', text: `${impFa(res.counts.pkgDefaulted)} قطعه بستهٔ خالی داشت و «SMD» گذاشته شد.` });
+  if (res.unitNote) res.warnings.push({ code: 'unit_note', text: res.unitNote });
+  if (cellUnitLines.size) {
+    const ls = Array.from(cellUnitLines);
+    res.warnings.push({ code: 'cell_unit', lines: ls, text: `⚠ در ${impFa(ls.length)} سطر، سلولِ X یا Y واحد خودش را دارد (مثل «۱۰mil») و آن واحد با ${IMP_UNIT_FA[res.unit]} که برای فایل گرفته شده فرق دارد؛ برای آن سلول واحد خودش اجرا شد، نه واحد بالا (خط ${ls.slice(0, 8).map(impFa).join('، ')}${ls.length > 8 ? ' …' : ''}). مقدارها را در جدول پایین ببینید.` });
+  }
+  if (res.unitSource === 'default') res.warnings.push({ code: 'unit_default', text: 'در فایل واحدی نیامده است؛ میلی‌متر فرض شد. اگر مختصات میل یا اینچ است، واحد را بالا عوض کنید.' });
+  const xs = rows.map(r => r.x), ys = rows.map(r => r.y);
+  if (rows.length) {
+    const ex = { minx: Math.min(...xs), maxx: Math.max(...xs), miny: Math.min(...ys), maxy: Math.max(...ys) };
+    ex.w = Math.round((ex.maxx - ex.minx) * 1e4) / 1e4; ex.h = Math.round((ex.maxy - ex.miny) * 1e4) / 1e4;
+    res.extent = ex;
+  }
+  res.sample = rows.slice(0, 8);
+  res.ok = rows.length > 0;
+  if (!rows.length) { res.fatal = res.errors.length ? 'هیچ ردیفی خوانده نشد؛ همهٔ ردیف‌ها خطا داشتند (فهرست پایین).' : 'بعد از سطر عنوان هیچ ردیف داده‌ای نیست.'; res.fatalCode = 'no_rows'; }
+  return res;
+}
+// === IMP PURE END ===
+
+// The page part of the import. A file the operator chooses or drops is read here (FileReader) and parsed by impParse; NOTHING is put in the job until the operator
+// presses «وارد کردن» in the preview. What the preview shows: the detected format, delimiter, unit and decimal mark (each one correctable), the column each field was
+// read from (correctable), how many rows will come in and which will not (every refused row with its line and why), the same name twice, the first rows as they
+// will be, and what the import will and will not touch.
+// WHAT AN IMPORT TOUCHES. Only the placement list (components) and the job's name. It never touches the board origin, the flips, the panel, or a feeder's or a nozzle's
+// taught or calibrated value (it has no way to: those are other files). Two things go beyond the list, and each is a visible box the operator can untick or tick:
+//   * the board marks (fiducials.marks): a file's fiducial rows are taken off the placement list as they always were (skip), and the two farthest apart become M1 and M2 as
+//     they always did, but only with the box ticked. The box starts ticked only when no mark is defined (then nothing taught is replaced and the outcome is what it
+//     always was); with marks already defined it starts unticked and the existing marks stay. fidResult (the last camera reading) is cleared as it always was.
+//   * the feeder and nozzle of a part (c.feeder, c.nozzle): a part of the new file with the same name, value and package as one in the current list may take its pair, but only
+//     with its box ticked (it starts unticked: a new file starts with no pairs, as it always did).
+// WHERE IT GOES. «Import» goes through the job's own mechanisms and no other writer: the page job changes (the ordinary dirty mark: jobDirtyNow), and the autosave tick
+// (jobTick) writes it to job.json by itself when it has stayed still. The server copies the bytes it replaces into data-history, so the previous version of the job stays.
+// To make THAT sentence true, the version the page holds now is first written by the same autosave (jobFlushSoon, then jobIdle: the page's existing way to «send it now»), and if it
+// cannot be written (autosave is held, a run is live, the server did not answer) the operator is asked before anything is replaced. While an explicit job action runs (JOB.op: open,
+// save as, rename, delete, reload) the import does not start, and while it replaces the list it holds JOB.op itself, as those do. The job's name and its named slot change
+// WHEN THE LIST DOES (a preview the operator cancels changes nothing: the job open stays the job open).
+// ⚠ Not a safety function, and it sends nothing to any machine: no request of this block goes anywhere (the only requests are the job's own, made by the autosave it hands over to). The
+// standing residuals are unchanged: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; no external device monitoring (EDM); no guard
+// interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing,
+// so a Z height is a belief; the effect of 106r on a Z lift is unproven. An imported position is a number from a CAD file: it is not verified until the camera has looked at it.
+const IMP_HISTORY_OK_FA = 'جایگزین چیدمان فعلی می‌شود؛ نسخهٔ قبلی در تاریخچه می‌ماند';
+const IMP_HISTORY_EMPTY_FA = 'چیدمان فعلی خالی است؛ چیزی جایگزین نمی‌شود و نسخهٔ قبلی‌ای هم نیست.';
+const IMP_JOB_BUSY_FA = 'یک کار روی کارت «کار» در حال انجام است (باز کردن، ذخیره با نام، تغییر نام، حذف یا بارگذاری)؛ وارد کردن شروع نشد. صبر کنید تمام شود و دوباره بزنید. چیدمان فعلی همان ماند.';
+const IMP_UNIT_SOURCE_FA = { operator: 'انتخاب شما', header: 'از عنوان ستون', comment: 'از توضیح فایل', default: 'پیش‌فرض: در فایل نیامده' };
+const IMP = { name: '', text: '', opts: null, res: null, error: '', msg: '', ack: false, ackFor: '', marks: false, carry: false, applying: false, open: false };
+const impDefaultOpts = () => ({ mapping: {}, unit: 'auto', delimiter: 'auto', decimal: 'auto' });
+const impKey = c => [c.ref, c.val, c.pkg].join('\u0000');
+// What «I know these rows are not imported» was ticked for: WHICH rows (their lines and why), not how many. A different set of refused rows (another unit, mark or column) is a different question.
+const impAckSig = r => r.errors.map(e => e.line + ':' + e.codes.join('+')).join(',');
+const impAckedNow = r => IMP.ack && IMP.ackFor === impAckSig(r);
+
+// A file arrives (the picker, a drop): it is only READ and previewed. Nothing of the job changes here.
+function processCSVFile(file) {
+  const reader = new FileReader();
+  reader.onload = e => impLoadText(file.name, String(e && e.target && e.target.result !== undefined && e.target.result !== null ? e.target.result : ''));
+  reader.onerror = () => { IMP.name = String(file.name); IMP.text = ''; IMP.res = null; IMP.error = 'فایل خوانده نشد (مرورگر نتوانست آن را بخواند). چیدمان فعلی همان ماند.'; IMP.open = true; impRender(); };
   reader.readAsText(file);
 }
+function impLoadText(name, text) {
+  IMP.name = String(name); IMP.text = String(text); IMP.opts = impDefaultOpts(); IMP.error = ''; IMP.msg = ''; IMP.ack = false; IMP.ackFor = ''; IMP.carry = false; IMP.open = true; IMP.res = null;
+  impReparse();
+}
+// Parse again with the options as they are now (a choice of the operator changed one). The marks box starts from what today's import did where that harms nothing: ticked
+// when the file has fiducial rows and no mark is defined; it is set again only when the file's having fiducial rows at all changes.
+function impReparse() {
+  const had = IMP.res ? IMP.res.counts.fiducials > 0 : null;
+  IMP.msg = '';
+  IMP.res = impParse(IMP.text, IMP.opts);
+  const has = IMP.res.counts.fiducials > 0;
+  if (had === null || had !== has) IMP.marks = has && !fidDefined();
+  const sig = impAckSig(IMP.res);
+  if (IMP.ackFor !== sig) { IMP.ack = false; IMP.ackFor = sig; }
+  impRender();
+}
+function impSetMap(field, v) { if (!IMP.opts || IMP_FIELDS.indexOf(field) < 0) return; IMP.opts.mapping[field] = parseInt(v, 10); impReparse(); }
+function impSetOpt(name, v) {
+  if (!IMP.opts || ['unit', 'delimiter', 'decimal'].indexOf(name) < 0) return;
+  IMP.opts[name] = String(v);
+  if (name === 'delimiter') IMP.opts.mapping = {};   // another delimiter is another set of columns: the corrections for the old ones no longer mean anything
+  impReparse();
+}
+function impToggle(name, on) { IMP.msg = ''; if (name === 'ack') IMP.ack = !!on; else if (name === 'marks') IMP.marks = !!on; else if (name === 'carry') IMP.carry = !!on; impRender(); }
+function impCancel() { IMP.open = false; IMP.res = null; IMP.text = ''; IMP.error = ''; IMP.msg = ''; impRender(); }
 
-function parseCSV(text) {
-  const lines = text.trim().split(/\r?\n/);
-  if (lines.length < 2) return;
-  const parsed = [];
-  
-  // Find header indices
-  const headerParts = lines[0].toLowerCase().split(',').map(s => s.replace(/["']/g, '').trim());
-  let refIdx = headerParts.findIndex(h => h.includes('designator') || h === 'ref');
-  let valIdx = headerParts.findIndex(h => h.includes('comment') || h.includes('val'));
-  let pkgIdx = headerParts.findIndex(h => h.includes('footprint') || h.includes('pkg') || h.includes('package'));
-  let xIdx = headerParts.findIndex(h => h === 'mid x' || h === 'x' || h.includes('center-x'));
-  let yIdx = headerParts.findIndex(h => h === 'mid y' || h === 'y' || h.includes('center-y'));
-  let rotIdx = headerParts.findIndex(h => h.includes('rot') || h.includes('angle'));
-  let layerIdx = headerParts.findIndex(h => h.includes('layer') || h.includes('side'));
-
-  if (refIdx === -1) refIdx = 0;
-  if (valIdx === -1) valIdx = 1;
-  if (pkgIdx === -1) pkgIdx = 2;
-  if (xIdx === -1) xIdx = 3;
-  if (yIdx === -1) yIdx = 4;
-  if (rotIdx === -1) rotIdx = 5;
-
-  for (let i = 1; i < lines.length; i++) {
-    const parts = lines[i].split(',').map(s => s.replace(/["']/g, '').trim());
-    if (parts.length > Math.max(xIdx, yIdx)) {
-      parsed.push({
-        ref: parts[refIdx] || `C${i}`,
-        val: parts[valIdx] || '',
-        pkg: parts[pkgIdx] || 'SMD',
-        x: parseFloat(parts[xIdx]) || 0,
-        y: parseFloat(parts[yIdx]) || 0,
-        rot: parseFloat(parts[rotIdx]) || 0,
-        side: (layerIdx !== -1 && parts[layerIdx]) ? (parts[layerIdx].toLowerCase().includes('bot') ? 'bottom' : 'top') : 'top',
-        skip: false,
-        // Not guessed: the operator assigns feeder and nozzle per component.
-        feeder: null,
-        nozzle: null,
-        verified: false
-      });
+// Is the sentence «the previous version stays in the history» true for the job as the page holds it now? { ok, why }. It is when there is nothing to replace, or when the job's
+// autosave is on and nothing stands in its way; it is not while the start-up read is not over, while autosave is held, while a save is failing or while a run keeps the server from writing.
+function impHistoryState() {
+  if (!jobPageHasWork()) return { ok: true, why: '' };
+  if (!JOB.booted) return { ok: false, why: 'کار ذخیره‌شده هنوز از سرور خوانده نشده و ذخیرهٔ خودکار هنوز روشن نشده است' };
+  if (JOB.hold === 'unread') return { ok: false, why: 'کار ذخیره‌شدهٔ روی سرور خوانده نشد و ذخیرهٔ خودکار خاموش است' };
+  if (JOB.hold === 'decide') return { ok: false, why: 'روی سرور کاری هست که تکلیفش روشن نشده و ذخیرهٔ خودکار خاموش است' };
+  if (JOB.hold === 'conflict') return { ok: false, why: 'کار روی سرور را جای دیگری عوض کرده‌اند و ذخیرهٔ خودکار خاموش است' };
+  if (JOB.failed !== '') return { ok: false, why: 'ذخیرهٔ خودکار الان خطا دارد: ' + JOB.failed };
+  if (JOB.busy && jobRunLiveNow()) return { ok: false, why: 'اجرای چرخه در حال انجام است و سرور نوشتن کار را تا پایانش رد می‌کند' };
+  return { ok: true, why: '' };
+}
+// What stands between the preview and the import, or '' (the button is off and says it): the file gave no row, rows were refused and the operator has not said «I know», one is running.
+function impBlocker() {
+  const r = IMP.res;
+  if (IMP.applying) return 'وارد کردن در حال انجام است.';
+  if (!r) return IMP.error || 'فایلی خوانده نشده است.';
+  if (!r.ok) return r.fatal || 'ردیفی برای وارد کردن نیست.';
+  if (r.errors.length && !impAckedNow(r)) return `${faNum(r.errors.length)} ردیف خطا دارد و وارد نمی‌شود. برای ادامه تیک «می‌دانم ${faNum(r.errors.length)} ردیف خطادار وارد نمی‌شود» را بزنید، یا فایل را اصلاح کنید و دوباره بارگذاری کنید.`;
+  return '';
+}
+// The warnings the page can add to the parser's: a board that cannot be the size the unit says, by the machine's own travel.
+function impPageWarnings(r) {
+  const w = r.warnings.map(x => x.text);
+  if (r.extent) {
+    const lim = reachLimits();
+    const size = `${tpvFa(r.extent.w)} × ${tpvFa(r.extent.h)}`;
+    if (lim && (r.extent.w > lim.x_max - lim.x_min || r.extent.h > lim.y_max - lim.y_min)) {
+      w.push(`⚠ ابعاد قطعه‌ها (${size} mm) از کورس نرم گانتری (${tpvFa(lim.x_max - lim.x_min)} × ${tpvFa(lim.y_max - lim.y_min)} mm) بزرگ‌تر است؛ واحد درست انتخاب شده؟`);
     }
+    if (Math.max(r.extent.w, r.extent.h) < 5 && r.rows.length > 1) w.push(`⚠ ابعاد قطعه‌ها فقط ${size} mm است؛ واحد درست انتخاب شده؟`);
   }
+  return w;
+}
+function impSelect(name, current, items) {
+  return `<select class="fi" onchange="impSetOpt('${name}', this.value)">` + items.map(it => `<option value="${esc(it[0])}"${String(it[0]) === String(current) ? ' selected' : ''}>${esc(it[1])}</option>`).join('') + '</select>';
+}
+function impRender() {
+  const card = document.getElementById('impCard'), body = document.getElementById('impBody');
+  if (!card || !body) return;
+  card.style.display = IMP.open ? '' : 'none';
+  if (!IMP.open) { body.innerHTML = ''; return; }
+  const r = IMP.res;
+  let h = `<div class="note">فایل: <bdi>${esc(IMP.name)}</bdi></div>`;
+  if (!r) {
+    h += `<div class="warn-note">${esc(IMP.error || 'فایلی خوانده نشده است.')}</div><div class="toolbar"><button class="btn" onclick="impCancel()">بستن</button></div>`;
+    body.innerHTML = h;
+    return;
+  }
+  const hist = impHistoryState();
+  h += !jobPageHasWork() ? `<div class="note imp-hist" id="impHist">${esc(IMP_HISTORY_EMPTY_FA)}</div>`
+    : hist.ok ? `<div class="note imp-hist" id="impHist">${esc(IMP_HISTORY_OK_FA)}.</div>`
+    : `<div class="warn-note imp-hist" id="impHist">⚠ جایگزین چیدمان فعلی می‌شود، ولی ${esc(hist.why)}؛ پس نسخهٔ قبلی تا وقتی روی سرور ذخیره نشود در تاریخچه نمی‌ماند. پیش از جایگزینی، اگر کار فعلی ذخیره نشده باشد از شما پرسیده می‌شود.</div>`;
+  h += `<div class="note">این کار فقط چیدمان قطعه‌ها و نام کار را عوض می‌کند. مبدأ برد، جهت محورهای برد (برعکس بودن X/Y)، پنل، مارک‌های ثبت‌شده و فیدر و نازل قطعه‌ها دست نمی‌خورند، مگر جعبه‌ای را خودتان تیک بزنید. هیچ فرمانی به دستگاه فرستاده نمی‌شود؛ موقعیت‌ها عددهای فایل CAD‌اند و تا دوربین ندیده، تأیید نشده‌اند.</div>`;
+  // The «auto» entry of a list says what AUTO would choose, not what the operator has chosen: the same file parsed with that one choice taken off.
+  const autoOf = name => IMP.opts[name] === 'auto' ? r : impParse(IMP.text, Object.assign({}, IMP.opts, { [name]: 'auto' }, name === 'delimiter' ? { mapping: {} } : {}));
+  const aDel = autoOf('delimiter'), aUnit = autoOf('unit'), aDec = autoOf('decimal');
+  h += `<div class="imp-row"><label class="field"><span class="fl">جداکننده${r.delimiterAuto ? ' (خودکار)' : ''}</span>${impSelect('delimiter', IMP.opts.delimiter, [['auto', 'خودکار: ' + (IMP_DELIM_FA[aDel.delimiter] || '')], [',', IMP_DELIM_FA[',']], [';', IMP_DELIM_FA[';']], ['\t', IMP_DELIM_FA['\t']], [' ', IMP_DELIM_FA[' ']]])}</label>`
+    + `<label class="field"><span class="fl">واحد مختصات</span>${impSelect('unit', IMP.opts.unit, [['auto', aUnit.fatalCode === 'unit_conflict' ? 'خودکار: روشن نیست (عنوان‌ها و توضیح فایل با هم نمی‌خوانند)' : `خودکار: ${IMP_UNIT_FA[aUnit.unit]} (${IMP_UNIT_SOURCE_FA[aUnit.unitSource]})`], ['mm', IMP_UNIT_FA.mm], ['mil', IMP_UNIT_FA.mil], ['inch', IMP_UNIT_FA.inch]])}</label>`
+    + `<label class="field"><span class="fl">ممیز اعشار</span>${impSelect('decimal', IMP.opts.decimal, [['auto', 'خودکار' + (aDec.decimalSource === 'file' ? ': ' + (aDec.decimal === 'comma' ? 'ویرگول' : 'نقطه') + ' (از اعداد فایل)' : '')], ['dot', 'نقطه (۱۲.۵)'], ['comma', 'ویرگول (۱۲٫۵)']])}</label></div>`;
+  h += `<div class="note">سطر عنوان: خط ${faNum(r.headerLine)}${r.counts.ignoredBefore ? ` (${faNum(r.counts.ignoredBefore)} سطر مقدمهٔ قبل از آن نادیده گرفته شد)` : ''}. هر ستون از کجا خوانده می‌شود (می‌توانید عوض کنید؛ چیزی از روی جای ستون حدس زده نمی‌شود):</div>`;
+  h += '<div class="imp-row">' + IMP_FIELDS.map(f => {
+    const cur = r.map ? r.map[f] : -1;
+    const req = IMP_REQUIRED.indexOf(f) >= 0;
+    return `<label class="field"><span class="fl">${esc(IMP_FIELD_FA[f])}${req ? ' *' : ''}</span><select class="fi" data-imp-field="${f}" onchange="impSetMap('${f}', this.value)">`
+      + `<option value="-1"${cur < 0 ? ' selected' : ''}>${req ? '— انتخاب کنید' : '— ندارد'}</option>`
+      + r.columns.map(c => `<option value="${c.index}"${c.index === cur ? ' selected' : ''}>${faNum(c.index + 1)}: ${esc(c.name || '(بی‌نام)')}</option>`).join('') + '</select></label>';
+  }).join('') + '</div>';
+  if (r.fatal) h += `<div class="warn-note" id="impFatal">⛔ ${esc(r.fatal)}</div>`;
+  if (r.rows.length || r.errors.length) {
+    h += `<div class="note" id="impCounts">${faNum(r.counts.data)} سطر داده · ${faNum(r.counts.ok)} قابل وارد کردن (${faNum(r.counts.top)} بالا، ${faNum(r.counts.bottom)} پایین)`
+      + (r.counts.fiducials ? ` · ${faNum(r.counts.fiducials)} مارک (فیدوشیال)` : '') + ` · ${faNum(r.counts.bad)} ردیف رد شده · واحد: ${esc(IMP_UNIT_FA[r.unit])}`
+      + (r.counts.comments ? ` · ${faNum(r.counts.comments)} سطر توضیح (با # شروع می‌شد) نادیده گرفته شد` : '')
+      + (r.extent ? ` · ابعاد قطعه‌ها ${tpvFa(r.extent.w)} × ${tpvFa(r.extent.h)} mm` : '') + '</div>';
+  }
+  impPageWarnings(r).forEach(t => { h += `<div class="warn-note imp-warn">${esc(t)}</div>`; });
+  if (r.errors.length) {
+    h += `<div class="imp-errors" id="impErrors"><b>ردیف‌های رد شده (وارد نمی‌شوند؛ هیچ‌کدام صفر یا چیز دیگری به‌جایش گذاشته نشده):</b><ul>`
+      + r.errors.slice(0, 40).map(e => `<li data-line="${e.line}">${esc(e.text)}</li>`).join('') + '</ul>'
+      + (r.errors.length > 40 ? `<div class="note">و ${faNum(r.errors.length - 40)} ردیف دیگر.</div>` : '') + '</div>';
+  }
+  if (r.duplicates.length) {
+    h += `<div class="warn-note" id="impDups">⚠ نام تکراری: ${r.duplicates.slice(0, 12).map(d => `${esc(d.ref)} (خط ${d.lines.map(n => faNum(n)).join('، ')})`).join('؛ ')}${r.duplicates.length > 12 ? ' …' : ''}. هر دو ردیف وارد می‌شوند، ولی بررسی اجرا نام تکراری را رد می‌کند؛ فایل را اصلاح کنید.</div>`;
+  }
+  if (r.sample.length) {
+    h += `<div class="tbl-host"><table class="imp-sample"><thead><tr><th>خط</th><th>نام</th><th>مقدار</th><th>بسته</th><th>X (mm)</th><th>Y (mm)</th><th>زاویه</th><th>لایه</th></tr></thead><tbody>`
+      + r.sample.map(x => `<tr><td>${faNum(x.line)}</td><td><b>${esc(x.ref)}</b>${x.fiducial ? ' <span class="note">(مارک)</span>' : ''}</td><td>${esc(x.val)}</td><td>${esc(x.pkg)}</td><td>${impFaNum(x.x)}</td><td>${impFaNum(x.y)}</td><td>${impFaNum(x.rot)}</td><td>${x.side === 'bottom' ? 'پایین' : 'بالا'}</td></tr>`).join('')
+      + `</tbody></table></div><div class="note">${r.rows.length > r.sample.length ? `${faNum(r.sample.length)} ردیف اول از ${faNum(r.rows.length)}.` : ''}</div>`;
+  }
+  const checks = [];
+  if (r.errors.length) checks.push(`<label><input type="checkbox" id="impAck" ${impAckedNow(r) ? 'checked' : ''} onchange="impToggle('ack', this.checked)"> می‌دانم ${faNum(r.errors.length)} ردیف خطادار وارد نمی‌شود</label>`);
+  if (r.counts.fiducials) checks.push(`<label><input type="checkbox" id="impMarks" ${IMP.marks ? 'checked' : ''} onchange="impToggle('marks', this.checked)"> مارک‌های برد را از ردیف‌های مارک (فیدوشیال) فایل بگیر (دو تای دورتر از هم)${fidDefined() ? ' — الان مارک ثبت شده و با این تیک عوض می‌شود؛ بدون تیک می‌ماند' : ' — الان مارکی ثبت نشده'}</label>`);
+  const cur = Array.isArray(components) ? components.filter(c => c && (c.feeder || c.nozzle)).length : 0;
+  if (cur) checks.push(`<label><input type="checkbox" id="impCarry" ${IMP.carry ? 'checked' : ''} onchange="impToggle('carry', this.checked)"> فیدر و نازل قطعه‌های هم‌نام (نام، مقدار و بسته یکی) را از چیدمان فعلی نگه دار (${faNum(cur)} قطعه فعلی جفت دارد)</label>`);
+  if (checks.length) h += '<div class="imp-checks">' + checks.join('') + '</div>';
+  const why = impBlocker();
+  h += `<div class="toolbar"><button class="btn btn-primary" id="impApplyBtn" onclick="impApply()"${why ? ' disabled' : ''}>وارد کردن ${faNum(r.counts.ok)} قطعه و جایگزین کردن چیدمان</button><button class="btn" onclick="impCancel()">لغو (چیزی عوض نمی‌شود)</button></div>`;
+  h += `<div class="note imp-why" id="impWhy">${esc(why)}</div><div class="note" id="impMsg" role="status" aria-live="polite">${esc(IMP.msg)}</div>`;
+  body.innerHTML = h;
+  try { card.scrollIntoView({ block: 'nearest' }); } catch (e) { /* no scrolling is not a problem */ }
+}
+function impSay(text) { IMP.msg = String(text); const e = document.getElementById('impMsg'); if (e) e.textContent = IMP.msg; }
 
-  if (parsed.length > 0) {
-    components = parsed;
-    selectedIdx = -1; selectedCopy = 0;
-    // Fiducials are copper, not parts: they are taken off the placement list, and the two
-    // furthest apart become M1 and M2, replacing marks that belonged to the previous file.
-    const fids = components.filter(isFiducialLike);
-    fids.forEach(c => { c.skip = true; });
-    let note = fidDefined() && !fids.length ? ' مارک‌های قبلی برد نگه داشته شد؛ اگر برد عوض شده، دوباره تعریفشان کنید.' : '';
-    if (fids.length) {
-      let pair = [fids[0], null], best = -1;
-      for (let i = 0; i < fids.length; i++) for (let j = i + 1; j < fids.length; j++) {
-        const d = Math.hypot(fids[i].x - fids[j].x, fids[i].y - fids[j].y);
-        if (d > best) { best = d; pair = [fids[i], fids[j]]; }
-      }
-      fiducials.marks = pair.map(c => c ? { x: c.x, y: c.y, ref: c.ref } : null);
-      note = ` مارک برد: ${pair.filter(Boolean).map(c => c.ref).join(' و ')}.`;
+// «وارد کردن»: the list in the preview replaces the page's, and the job's own autosave takes it from there.
+async function impApply() {
+  const r = IMP.res;
+  const why = impBlocker();
+  if (why) { impSay(why); return false; }
+  if (JOB.op) { impSay(IMP_JOB_BUSY_FA); return false; }
+  IMP.applying = true;
+  impRender();   // the button goes off at once: a second press while this one waits for the autosave does nothing, and the operator sees it
+  try {
+    // The version the page holds now goes to the disk first, by the page's own autosave, so that «the previous version stays in the history» is true. jobFlushSoon sends at once only a change the
+    // autosave's own clock has already SEEN (jobTick compares with JOB.seen every half second); a change of the last half second is first seen by the first call and sent by the second.
+    if (JOB.booted && JOB.hold === '' && jobPageHasWork() && jobDirtyNow()) { jobFlushSoon(); jobFlushSoon(); await jobIdle(); }
+    if (JOB.op) { impSay(IMP_JOB_BUSY_FA); return false; }
+    if (IMP.res !== r) { impSay('فایل یا گزینه‌ها در همین فاصله عوض شد؛ پیش‌نمایش تازه را ببینید و دوباره بزنید. چیدمان فعلی همان ماند.'); return false; }
+    const hs = impHistoryState();
+    if (jobPageHasWork() && (!hs.ok || jobDirtyNow())) {
+      const n = Array.isArray(components) ? components.length : 0;
+      const q = `چیدمان فعلی (${faNum(n)} قطعه) روی سرور ذخیره نیست${hs.why ? ' (' + hs.why + ')' : ' (ذخیرهٔ خودکار آن را ننوشت)'}. اگر ادامه بدهید این چیدمان جایگزین می‌شود و در تاریخچه هم نمی‌ماند.\n\nادامه؟`;
+      if (!confirm(q)) { impSay('وارد کردن انجام نشد؛ چیدمان فعلی همان ماند.'); return false; }
+      if (JOB.op || IMP.res !== r) { impSay('در همین فاصله چیزی عوض شد؛ دوباره بزنید. چیدمان فعلی همان ماند.'); return false; }
     }
-    fidResult = null;
-    refreshPlacement();
-    logAction(`تعداد ${components.length} قطعه با موفقیت از فایل بارگذاری شد.` + (fids.length ? ` ${fids.length} مارک (${fids.map(c => c.ref).join(', ')}) از لیست نصب کنار گذاشته شد.` + note : ''));
+    JOB.op = true;
+    try { impReplace(r); } finally { JOB.op = false; jobRenderState(JOB.seen); }
+    return true;
+  } finally {
+    IMP.applying = false;
+    impRender();
   }
 }
+// The replacement itself: synchronous, and it touches the list, the selection, the job's name and (only with the box ticked) the marks, nothing else.
+function impReplace(r) {
+  const keep = new Map();
+  if (IMP.carry) components.forEach(c => { if (c && (c.feeder || c.nozzle)) keep.set(impKey(c), { feeder: c.feeder, nozzle: c.nozzle }); });
+  const parsed = r.rows.map(x => ({ ref: x.ref, val: x.val, pkg: x.pkg, x: x.x, y: x.y, rot: x.rot, side: x.side, skip: false,
+    // Not guessed: the operator assigns feeder and nozzle per component (unless the box that carries them over is ticked).
+    feeder: null, nozzle: null, verified: false }));
+  let carried = 0;
+  if (IMP.carry) parsed.forEach(c => { const k = keep.get(impKey(c)); if (k) { c.feeder = k.feeder; c.nozzle = k.nozzle; carried++; } });
+  components = parsed;
+  selectedIdx = -1; selectedCopy = 0;
+  jobName = IMP.name;
+  JOB.slot = '';   // a file is a new job: it is no longer the named job the page had open
+  document.getElementById('csvFileName').textContent = IMP.name;
+  // Fiducials are copper, not parts: they are taken off the placement list. With the box ticked the two furthest apart become M1 and M2, replacing marks that belonged to the previous file.
+  const fids = components.filter(isFiducialLike);
+  fids.forEach(c => { c.skip = true; });
+  let note = '';
+  if (fids.length && IMP.marks) {
+    let pair = [fids[0], null], best = -1;
+    for (let i = 0; i < fids.length; i++) for (let j = i + 1; j < fids.length; j++) {
+      const d = Math.hypot(fids[i].x - fids[j].x, fids[i].y - fids[j].y);
+      if (d > best) { best = d; pair = [fids[i], fids[j]]; }
+    }
+    fiducials.marks = pair.map(c => c ? { x: c.x, y: c.y, ref: c.ref } : null);
+    note = ` مارک برد: ${pair.filter(Boolean).map(c => c.ref).join(' و ')}.`;
+  } else if (fids.length) note = fidDefined() ? ' مارک‌های ثبت‌شدهٔ برد دست نخورد (تیک گرفتن مارک از فایل نبود).' : ' مارکی تعریف نشد (تیک گرفتن مارک از فایل نبود).';
+  else if (fidDefined()) note = ' مارک‌های قبلی برد نگه داشته شد؛ اگر برد عوض شده، دوباره تعریفشان کنید.';
+  fidResult = null;
+  IMP.open = false; IMP.res = null; IMP.text = '';
+  refreshPlacement();
+  logAction(`تعداد ${components.length} قطعه با موفقیت از فایل بارگذاری شد.` + (r.errors.length ? ` ${r.errors.length} ردیف خطادار وارد نشد.` : '') + (carried ? ` فیدر و نازل ${carried} قطعه از چیدمان قبلی نگه داشته شد.` : '')
+    + (fids.length ? ` ${fids.length} مارک (${fids.map(c => c.ref).join(', ')}) از لیست نصب کنار گذاشته شد.` + note : note));
+}
+// === IMP END ===
 
 function updateAlignmentSelector() {
   const sel = document.getElementById('alignCompSelect');

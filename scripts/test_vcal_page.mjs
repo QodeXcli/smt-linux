@@ -2301,7 +2301,9 @@ const bridgePosts = p => p.requests.filter(r => r.method === 'POST' && r.path.st
     // Added by production-cycle plan step 19: the production card's start (a self-moving routine of this page, run by the server).
     'prdStart()',
     // Added by the AOI card: its two tours move the camera over every part's place (pageMotion, like the 0201 plan's own moves).
-    'aoiScanRef()', 'aoiScanPost()'];
+    'aoiScanRef()', 'aoiScanPost()',
+    // Added by the S4 nozzle route test (NRT block): its per-part move goes through the placement tab's go-tip route and is a routine of this page too.
+    'nrtGo(0)'];
   const leaked = [];
   for (const call of ROUTINES) {
     const expr = call.includes('(') ? call : call + '()';

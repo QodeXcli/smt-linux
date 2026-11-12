@@ -237,13 +237,22 @@ report('B: the block defines its names with the prefix job/JOB and nothing else 
 const h0 = code.indexOf('// === HIST BEGIN ===');
 const h1 = code.indexOf('// === HIST END ===');
 const histBlockText = (h0 >= 0 && h1 > h0) ? code.slice(h0, h1) : '';
-const outsideJob = (code.slice(0, j0) + code.slice(j1)).replace(histBlockText, '').replace(/\/\/[^\n]*/g, '');
+// The IMP block (S4, 2026-11-11: the placement-file import) is the job block's third consumer: it replaces the page's list through the job's own dirty mark and autosave, and it is
+// pinned on its own just below, read from the IMP markers.
+const i0 = code.indexOf('// === IMP BEGIN ===');
+const i1 = code.indexOf('// === IMP END ===');
+const impBlockText = (i0 >= 0 && i1 > i0) ? code.slice(i0, i1) : '';
+const outsideJob = (code.slice(0, j0) + code.slice(j1)).replace(histBlockText, '').replace(impBlockText, '').replace(/\/\/[^\n]*/g, '');
 const jobCalledOutside = uniq([...outsideJob.matchAll(/\b(job[A-Z][A-Za-z]*|JOB)\b/g)].map(m => m[1]).filter(n => blockNames.includes(n))).sort();
-report('B: the only names of the block that code outside it uses are the eight the hooks need: ' + jobCalledOutside.join(', '),
-  JSON.stringify(jobCalledOutside) === JSON.stringify(['JOB', 'jobFrameStateNow', 'jobOnFrameChecks', 'jobOnStatus', 'jobRenderFrame', 'jobStart', 'jobTeachFrame', 'jobUseGate'].sort()));
+// (Before S4 `JOB` was an eighth name here: the old import cleared JOB.slot from outside. That now happens in impReplace, which the IMP block's own pin below holds to its names.)
+report('B: the only names of the block that code outside it uses are the seven the hooks need: ' + jobCalledOutside.join(', '),
+  JSON.stringify(jobCalledOutside) === JSON.stringify(['jobFrameStateNow', 'jobOnFrameChecks', 'jobOnStatus', 'jobRenderFrame', 'jobStart', 'jobTeachFrame', 'jobUseGate'].sort()));
 const histUses = uniq([...histBlockText.replace(/\/\/[^\n]*/g, '').matchAll(/\b(job[A-Z][A-Za-z]*|JOB)\b/g)].map(m => m[1]).filter(n => blockNames.includes(n))).sort();
 report('B: the HIST block (the history card) uses only these names of the JOB block, all of them the ones that put a saved job on the page the way «بارگذاری کار ذخیره‌شده» does and take the job bar\'s own lock: ' + histUses.join(', '),
   histBlockText !== '' && JSON.stringify(histUses) === JSON.stringify(['JOB', 'jobApply', 'jobAutosave', 'jobBannerSet', 'jobDirtyNow', 'jobFetchWorking', 'jobIdle', 'jobLabelFa', 'jobListHas', 'jobPageHasWork', 'jobPickerRefresh', 'jobReadList', 'jobRenderState', 'jobRevFromList', 'jobSnapshot', 'jobWhenFa'].sort()));
+const impUses = uniq([...impBlockText.replace(/\/\/[^\n]*/g, '').matchAll(/\b(job[A-Z][A-Za-z]*|JOB)\b/g)].map(m => m[1]).filter(n => blockNames.includes(n))).sort();
+report('B: the IMP block (the placement-file import) uses only these names of the JOB block: the job state, the page\'s own dirty test, the autosave\'s «send it now» and its wait, and the chip redraw: ' + impUses.join(', '),
+  impBlockText !== '' && JSON.stringify(impUses) === JSON.stringify(['JOB', 'jobDirtyNow', 'jobFlushSoon', 'jobIdle', 'jobPageHasWork', 'jobRenderState', 'jobRunLiveNow'].sort()));
 const fn = name => (code.match(new RegExp(`(?:async )?function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`)) || [''])[0];
 const teach = fn('teachBoardOrigin');
 report('B: teachBoardOrigin keeps its confirm (before anything is changed) and stores the frame beside the origin', teach.indexOf('confirm(') > 0 && teach.indexOf('confirm(') < teach.indexOf('boardOrigin = {') && /boardOrigin = \{ x: \+machineState\.x, y: \+machineState\.y, frame: jobTeachFrame\(\) \}/.test(teach));
@@ -252,7 +261,9 @@ report('B: the origin is asked about where it is USED: jobUseGate is called at f
 report('B: at the call sites the question comes BEFORE the request or the stored number: go to the origin, move the camera to a part, confirm a position, teach the pitch', gateBefore('gotoBoardOrigin', "jobUseGate('move'", 'api(') && gateBefore('moveCameraToComponent', "jobUseGate('move'", 'moveCameraTo(') && gateBefore('confirmSelectedPosition', "jobUseGate('write'", 'machineToBoard(') && gateBefore('teachPitch', "jobUseGate('write'", 'machineToBoard('));
 report('B: updateUI tells the block when the status says the datum changed, in a try (a failure there never stops the status)', /machineState = s;\s*\n\s*try \{ jobOnStatus\(s\); \} catch \(e\) \{\}/.test(code));
 report('B: refreshPlacement redraws the frame chip; boot starts the block after the first status answer, inside a try, not awaited', /function refreshPlacement\(\) \{[\s\S]*?jobRenderFrame\(\);\s*\n\}/.test(code) && /prdReadModes\(\);[^\n]*\n[^\n]*\n[^\n]*\n\s*try \{ jobStart\(\); \} catch \(e\) \{ console\.warn\('jobStart', e\); \}/.test(fn('boot')));
-report('B: importing a CSV forgets which named job the page had open', /function processCSVFile\(file\) \{\s*\n\s*jobName = file\.name;\s*\n\s*JOB\.slot = '';/.test(code));
+// S4: the import is a preview first. Reading the file changes nothing (the job open stays the job open if the operator cancels); the name and the slot change WHEN THE LIST DOES, in impReplace.
+report('B: importing a CSV forgets which named job the page had open, when the import is applied (impReplace), and not when the file is merely read (processCSVFile)',
+  /components = parsed;[\s\S]*?jobName = IMP\.name;\s*\n\s*JOB\.slot = '';/.test(fn('impReplace')) && fn('processCSVFile').length > 50 && !/jobName\s*=|JOB\.slot\s*=/.test(fn('processCSVFile')));
 report('B: the run question names a frame that is not the one in force (state «other» only, in a try, never a refusal)', /function prdConfirmText[\s\S]*?const fs = jobFrameStateNow\(\); if \(fs\.state === 'other'\) lines\.push\('', fs\.text\);[\s\S]*?\n\}/.test(code));
 report('B: the old save/load code is gone: there is one saveJob and one loadJob, both in the block', (code.match(/async function saveJob\(/g) || []).length === 1 && (code.match(/async function loadJob\(/g) || []).length === 1 && jobBlock.includes('async function saveJob(') && jobBlock.includes('async function loadJob('));
 report('B: the buttons of the page still call saveJob() and loadJob(), and the picker button and the save-as button call the block', ['onclick="saveJob()"', 'onclick="loadJob()"', 'onclick="jobPickerToggle()"', 'onclick="jobSaveAs()"'].every(s => html.includes(s)));
@@ -1315,14 +1326,18 @@ try {
     h.off();
   }
 
-  // ---------- C20. a CSV import forgets the slot; the page never throws
+  // ---------- C20. a CSV import forgets the slot when it is applied (S4: after the preview), never when the file is only read; the page never throws
   {
     const srv = makeServer();
     srv.putJob('Board-A', JOB_A({ slot: 'Board-A' }));
     srv.putWork(JOB_A({ slot: 'Board-A' }));
     const h = await open({ server: srv });
     h.page("processCSVFile({ name: 'new-board.csv' })");
-    report('C20 importing a CSV forgets the named job the page had open (it is a new job now), and the next autosave carries the new file name and no slot', h.page('JOB.slot') === '' && h.page('jobName') === 'new-board.csv');
+    report('C20 reading a file changes nothing of the job: the named job stays open, the name stays, the list stays (the preview is only a preview)', h.page('JOB.slot') === 'Board-A' && h.page('jobName') === 'board-a.csv' && compsNow(h).length === 3);
+    h.page("impLoadText('new-board.csv', 'Ref,Val,Package,PosX,PosY,Rot,Side\\nR9,10k,0603,5,6,0,top\\n')");
+    report('C20 ... and a preview of it changes nothing either', h.page('JOB.slot') === 'Board-A' && h.page('jobName') === 'board-a.csv' && compsNow(h).length === 3);
+    await h.page('impApply()');
+    report('C20 importing a CSV forgets the named job the page had open (it is a new job now), and the next autosave carries the new file name and no slot', h.page('JOB.slot') === '' && h.page('jobName') === 'new-board.csv' && compsNow(h).length === 1 && compsNow(h)[0].ref === 'R9');
     await h.advance(3600);
     report('C20 ... and that is what the disk gets', saves(h).length === 1 && bodyOf(saves(h)[0]).slot === '' && bodyOf(saves(h)[0]).name === 'new-board.csv');
     h.off();

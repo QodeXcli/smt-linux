@@ -1669,6 +1669,7 @@
             <span style="font-size:12px;color:var(--dim)">تعریف این نقطه به عنوان صفر مرجع دوربین پایین:</span>
             <button class="btn btn-sm" onclick="setBottomCamCenter()">⌂ ثبت مرکز دوربین</button>
           </div>
+          <div id="bcfStatus" role="status" style="font-size:12px;line-height:1.8;color:var(--dim)"></div>
           <div style="border-top:1px solid var(--hair);padding-top:8px">
             <div style="font-size:12px;color:var(--dim);line-height:1.8">
               <b>مقدار پیش‌فرض آفست نازل‌ها از فایل کارخانهٔ خود دستگاه خوانده می‌شود</b>
@@ -4225,6 +4226,12 @@ async function saveCalib(c) {
   let d = null;
   try { d = await serverFetch('/api/calibration/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(c) }); } catch (e) {}
   if (!d || d.error) { showToast(d ? translateRefusal(d.error, d.code) : 'سرور جواب نداد؛ کالیبراسیون ذخیره نشد.'); loadCalibrationData(); return false; }
+  // H3: the SERVER stamps the centre (this page never does): adopt what it stored, so that the page's copy does not call a stamped centre unsigned until the next read.
+  const cs = d.centre_stamp;
+  if (cs && typeof cs === 'object' && cs.action !== 'none' && c.bottom_camera_center && typeof c.bottom_camera_center === 'object') {
+    c.bottom_camera_center.datum_id = (typeof cs.datum_id === 'string' && cs.datum_id !== '') ? cs.datum_id : null;
+    c.bottom_camera_center.datum_source = (typeof cs.datum_source === 'string' && cs.datum_source !== '') ? cs.datum_source : null;
+  }
   calibData = c; if (typeof renderCalibTable === 'function') renderCalibTable(c);
   // P1: the save writes the page's whole copy; the server lists every measured or operator-set nozzle that this save CHANGED (the answer's `changed`:
   // old and new offsets), so a changed measurement is never silent. A refusal (nozzle_measured_to_seed) is above: nothing was written.
@@ -4286,6 +4293,9 @@ async function wizNozzleOverBottomRun(n) {
   const cam = c.bottom_camera_center || {};
   if (n !== 1) {
     if (!cam.set_by_operator) { alert('اول مرحله‌ی ۲-ب برای نازل ۱.'); return; }
+    // H3: the offset written below is worked out from this centre, and so is the rough start. A centre taught in ANOTHER frame is asked about ONCE, before the gantry moves
+    // (bcfConfirm, the BCF block): «cancel» moves nothing and writes nothing; «yes» does exactly what it always did. An unsigned centre is not asked about.
+    if (!bcfConfirm(cam, 'wizard', n)) { wInfo(`نازل ${n}: مرکز دوربین پایین با مرجع دیگری ثبت شده بود و تأیید نشد؛ چیزی حرکت نکرد و ذخیره نشد.`); return; }
     // Rough start: bottom camera minus the nozzle's current (nominal or measured) offset.
     const nz = c.nozzles[String(n)] || {};
     const tx = cam.x_mm - (nz.offset_x_mm || 0), ty = cam.y_mm - (nz.offset_y_mm || 0);
@@ -7231,11 +7241,22 @@ let bottomCamNozzle = null;
 // Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
 // vcalRun while it runs, so the two never command the machine at once.
 async function moveToBottomCam() { return pageMotion('moveToBottomCam', () => moveToBottomCamRun()); }
+// H3 (2026-11-11): the centre is a gantry coordinate taught in a frame (the datum). When it was taught in ANOTHER frame than the one in force, ONE question is asked before
+// the gantry moves (bcfConfirm: it names both frames and says what «yes» does); «cancel» sends nothing. A centre with NO stamp is not asked about (it is «بدون مهر قاب», shown
+// in the card and in the log). Nothing is refused here, clamped or shifted: with «yes» the route moves exactly as it always did, and its answer carries the verdict
+// (bottom_cam_frame) with the server's own Persian sentence, which is logged. ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device
+// monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect
+// of 106r on a Z lift is unproven.
 async function moveToBottomCamRun() {
   const noz = parseInt(document.getElementById('calibNozSelect').value, 10) || 1;
+  const fileNow = await loadCalib();
+  const camNow = (fileNow && fileNow.bottom_camera_center) || (calibData && calibData.bottom_camera_center) || null;
+  if (camNow && !bcfConfirm(camNow, 'move', noz)) { logAction(`رفتن نازل ${noz} به مرکز دوربین پایین فرستاده نشد: مرکز با مرجع دیگری ثبت شده بود و تأیید نشد.`); return; }
   logAction(`در حال هدایت نازل ${noz} به مرکز دوربین پایین و تنظیم فوکوس...`);
   const r = await api(`/api/calibration/move-to-bottom-cam?nozzle=${noz}`);
   bottomCamNozzle = (r && !r.error) ? noz : null;
+  const bf = r && !r.error && r.bottom_cam_frame;
+  if (bf && typeof bf === 'object' && typeof bf.frame_fa === 'string' && bf.frame_fa !== '') logAction(bf.frame_fa);
   // The gantry arrives even when the nozzle cannot be lowered; say why it stayed up.
   const why = r && !r.error && /Z NOT lowered: (.*)$/.exec(r.last || '');
   if (why && /Head board command not delivered/.test(why[1])) showToast('نازل پایین نیامد. ' + translateRefusal(why[1]));
@@ -7349,7 +7370,7 @@ async function loadCalibrationData() {
     const res = await serverFetch('/api/calibration/get');
     // An unreadable or missing-with-backup file is refused, not replaced: say so instead of
     // drawing an empty table that looks like nothing was ever measured.
-    if (res && res.error) { showToast(translateRefusal(res.error)); return; }
+    if (res && res.error) { showToast(translateRefusal(res.error)); bcfReadRefused = true; try { renderBcfStatus(); } catch (e) {} return; }   // H3: the centre's line says «not read», not «not set»
     calibData = res;
     renderCalibTable(res);
   } catch(e) {}
@@ -7357,6 +7378,7 @@ async function loadCalibrationData() {
 
 function renderCalibTable(data) {
   setTimeout(renderWizButtons, 0);
+  try { renderBcfStatus(data); } catch (e) {}   // H3: the centre's frame, one line under the centre's buttons
   const tb = document.getElementById('calibTableBody');
   if (!tb || !data || !data.nozzles) return;
   let html = '';
@@ -7438,7 +7460,10 @@ async function saveCurrentCalibration() {
     said = `مرکز دوربین پایین با نازل ۱ ذخیره شد: X ${nx}، Y ${ny} میلی‌متر.`;
   } else {
     const ox = +(cam.x_mm - s.x).toFixed(3), oy = +(cam.y_mm - s.y).toFixed(3);
-    if (!confirm(`آفست نازل ${noz}:\nX ${(+nz.offset_x_mm).toFixed(3)} → ${ox}\nY ${(+nz.offset_y_mm).toFixed(3)} → ${oy}\nذخیره شود؟`)) return;
+    // H3: when the centre was taught in ANOTHER frame, its warning is part of THIS question (still one confirm): the offset is the centre minus where the gantry stands.
+    const bcfWarn = bcfWarnFa(cam, 'offset', noz);
+    const ask = `آفست نازل ${noz}:\nX ${(+nz.offset_x_mm).toFixed(3)} → ${ox}\nY ${(+nz.offset_y_mm).toFixed(3)} → ${oy}\nذخیره شود؟`;
+    if (!confirm(bcfWarn === '' ? ask : bcfWarn + '\n\n' + ask)) return;
     nz.offset_x_mm = ox; nz.offset_y_mm = oy;
     nz.offset_source = 'bottom camera, centred by the operator ' + now;
     said = `آفست نازل ${noz} ذخیره شد: X ${ox}، Y ${oy} میلی‌متر.`;
@@ -7501,7 +7526,9 @@ async function seedOffsetsFromFactory() {
 }
 
 async function setBottomCamCenter() {
-  if (!confirm("آیا موقعیت فعلی به عنوان مختصات مبنای دوربین پایین ذخیره شود؟")) return;
+  // H3: this REPLACES the saved centre with where the gantry stands now (the status line under the button tells the operator to press it to teach the centre again), so the question
+  // says that and what has to be true: nozzle 1 on the image centre. «Cancel» sends nothing.
+  if (!confirm("آیا موقعیت فعلی گانتری به عنوان مختصات مبنای دوربین پایین ذخیره شود؟ این کار مرکز ذخیره‌شدهٔ قبلی را جایگزین می‌کند. فقط وقتی تأیید کنید که نوک نازل ۱ با جوگ دقیقاً وسط تصویر دوربین پایین است.")) return;
   await api('/api/calibration/set-cam-center');
   logAction("موقعیت مبنای دوربین پایین ذخیره شد.");
   loadCalibrationData();
@@ -7756,7 +7783,14 @@ async function testFeeder(id) {
   await api(`/api/feeder/advance?id=${id}&interval=${iv}`);
   if (btn) setTimeout(() => { btn.style.background = ''; }, 300);
 }
+// H3 (2026-11-11): a fiducial correction was READ off the board that stood under the camera. The conveyor takes that board in or out, so the correction belongs to a board
+// that may no longer be there: it is cleared (clearFidResult) when the command is sent, answered or not, and the next run reads the marks again. Cleared FIRST, because a
+// command the page could not see the answer to may have moved the board. The log says what was DONE (a command was sent), not that the board moved: the server may refuse
+// it (not armed, board not reachable...), in which case nothing moved and the correction was cleared as a precaution only. No age limit and no refusal: only «read again».
+// ⚠ Moves a board on the conveyor, which is not a safety function: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or drive-enforced
+// travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
 async function conveyorCmd(dir) {
+  if (fidResult) clearFidResult('فرمان جابه‌جایی بورد روی ریل فرستاده شد؛ اگر سرور رد کند بورد جابه‌جا نشده و اصلاح فقط به‌احتیاط پاک شده است', false);
   await api(`/api/conveyor?dir=${dir}`);
 }
 async function toggleCylinderClamp() {
@@ -7769,6 +7803,9 @@ async function initGantryBoard() {
 
 async function adjustRailWidth(sign) {
   const d = (parseFloat(document.getElementById('railMmInput').value) || 5) * sign;
+  // H3: moving a rail moves the board sitting on it, so a correction read before is no longer true (see conveyorCmd, which also restates the standing residuals): cleared first,
+  // read again at the next run. The log says the command was SENT; a refused one moved nothing and the correction was cleared as a precaution only.
+  if (fidResult) clearFidResult('فرمان عوض کردن عرض ریل فرستاده شد؛ اگر سرور رد کند ریل حرکت نکرده و اصلاح فقط به‌احتیاط پاک شده است', false);
   await api(`/api/rail?delta_mm=${d}`);
 }
 
@@ -8852,6 +8889,133 @@ function datumFrameWhyFa(verdict, recSource, nowSource) {
   return '';
 }
 // === DFR END ===
+
+// === BCF BEGIN ===
+// ================ The bottom camera's centre and the frame it was taught in (H3, 2026-11-11: «a position he saved stays until he changes or recalibrates it») ================
+//
+// bottom_camera_center is a gantry COORDINATE (where the gantry stands with nozzle 1's axis on the bottom camera's image centre), so it belongs to the frame (the
+// datum) it was taught in, and every nozzle's offset is worked out from it. The SERVER stamps it (datum_id, datum_source): in /api/calibration/save only when its
+// numbers change, in set-cam-center and in apply-offsets. This page NEVER writes the stamp: a save sends the centre with no stamp at all, and the server keeps the stored
+// one or stamps the datum in force. This block only READS the stamp, through the ONE shared comparison (datumFrameVerdict, the DFR block above); scripts/fixtures/
+// datum_frame_cases.json (centre_cases) holds this block's bcfFrame and the server's Get-BottomCamFrame to the same rows.
+//   same      the centre's frame is the frame in force (the same id, or the legacy unsigned home-switch id).
+//   other     another frame: SHOWN, with ONE question before the gantry moves or an offset is written. Never refused, never re-based, never clamped, nothing shifted.
+//   unsigned  the centre has NO stamp (it was taught before centres were stamped): allowed, used as it is, and shown as «بدون مهر قاب». The shared verdict says
+//             other_source for a record with no id; that is NOT what is meant for a centre, and it is never asked as a question.
+//   no_datum  no datum in force: nothing to compare with.
+//   not_loaded the calibration file has not been read (yet), or its read was refused: nothing is known about the centre, and the line says exactly that (never «not set»).
+// ⚠ «Same frame» is the same Home corner, not the same point. Whether Home's repeatability is measured is the Feeders card's to say (the reference check), and this block never
+// says it for it: its default note points there and claims neither, and the status line shows the card's own state-aware sentence when the page has it (repeatFa). A stamp says
+// which frame the centre was taught in, not that it is right. A stale second tab that saves old numbers over a newer centre carrying no stamp of its own is stamped current by
+// the server (it cannot tell it from a re-teach): a residual, documented in docs/CYCLE-DATA.md. «Teach it again» (BCF_RETEACH_FA) is a RE-TEACH, not a re-stamp: the button
+// replaces the saved centre with where the gantry stands, so nozzle 1 must be on the image centre first, and the text says so. Not a safety function; this block adds no motion and
+// removes no check. Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced
+// travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+// The two sentences below are the server's too (Get-BcfReteachFa, Get-BcfHomeNoteFa): held equal by scripts/fixtures/datum_frame_cases.json (bcf_texts_fa).
+const BCF_RETEACH_FA = 'برای ثبت دوبارهٔ مرکز: اول نوک نازل ۱ را با جوگ دقیقاً وسط تصویر دوربین پایین بیاورید و بعد «⌂ ثبت مرکز دوربین» را بزنید. این دکمه مرکز ذخیره‌شده را با جای فعلی گانتری جایگزین می‌کند، پس وقتی نازل ۱ روی مرکز نیست نزنید.';
+const BCF_HOME_NOTE_FA = 'تکرارپذیری Home را «ثبت انحراف مرجع بعد از ریست» در کارت فیدرها می‌سنجد و وضعیتش (اندازه‌گیری شده یا نه) همان‌جا نوشته است. «همان مرجع» یعنی همان گوشهٔ Home، نه این‌که Home هر بار دقیقاً همان نقطه را بدهد؛ این جمله آن را اندازه‌گیری‌شده فرض نمی‌کند.';
+// A stamp field as text: '' for a missing one, null, or text that is only white space (the server's Get-CentreStampText).
+function bcfText(v) { if (v === null || v === undefined) return ''; const s = String(v); return s.trim() === '' ? '' : s; }
+// The frame of the bottom camera's centre against the datum in force. { frame: same | other | unsigned | no_datum, how, same, other, unsigned }. Pure.
+// With no datum in force there is nothing to compare with; a centre with no id is UNSIGNED (not «other»); otherwise the shared verdict.
+function bcfFrame(centre, nowId, nowSource) {
+  const c = (centre && typeof centre === 'object') ? centre : {};
+  const cid = bcfText(c.datum_id), csrc = bcfText(c.datum_source), nid = bcfText(nowId), nsrc = bcfText(nowSource);
+  if (nid === '') return { frame: 'no_datum', how: 'no_datum', same: false, other: false, unsigned: false };
+  if (cid === '') return { frame: 'unsigned', how: 'unstamped', same: false, other: false, unsigned: true };
+  const v = datumFrameVerdict(cid, csrc, nid, nsrc);
+  return { frame: v.other ? 'other' : 'same', how: v.how, same: v.same, other: v.other, unsigned: v.unsigned };
+}
+// The frame the centre carries as words: «id» (source), or «بدون مهر قاب».
+function bcfCentreFa(centre) {
+  const c = (centre && typeof centre === 'object') ? centre : {};
+  const cid = bcfText(c.datum_id);
+  return cid === '' ? 'بدون مهر قاب' : '«' + cid + '» (' + datumSourceFa(c.datum_source) + ')';
+}
+// The frame the centre carries, as the clause a sentence needs: «با مرجع «id» (source)», or «بدون مهر قاب» (which already says «without»: never «با بدون مهر قاب»).
+function bcfCentreWithFa(centre) {
+  const c = (centre && typeof centre === 'object') ? centre : {};
+  return bcfText(c.datum_id) === '' ? 'بدون مهر قاب' : 'با مرجع ' + bcfCentreFa(c);
+}
+// The datum in force as words.
+function bcfNowFa(nowId, nowSource) {
+  const nid = bcfText(nowId);
+  return nid === '' ? 'هیچ مرجعی در کار نیست' : '«' + nid + '» (' + datumSourceFa(nowSource) + ')';
+}
+// The one status line the calibration card shows under the centre's buttons. { frame, level: ok | warn | dim, text }. Pure. repeatFa: the sentence for Home's repeatability under a
+// home-switch datum when the page has the Feeders card's own (state-aware) one; the default note, which claims neither, otherwise.
+function bcfStatusFa(centre, nowId, nowSource, repeatFa) {
+  const c = (centre && typeof centre === 'object') ? centre : null;
+  if (!c || c.set_by_operator !== true) return { frame: 'not_set', level: 'dim', text: 'مرکز دوربین پایین هنوز ثبت نشده است؛ عدد فعلی فقط جای‌نگهدار است، نه اندازه‌گیری.' };
+  const v = bcfFrame(c, nowId, nowSource);
+  if (v.frame === 'no_datum') return { frame: v.frame, level: 'dim', text: 'مرجعی در کار نیست (هنوز Home یا «⟲ ریست» نشده)، پس قاب مرکز دوربین پایین با چیزی مقایسه نشد. این مرکز ' + bcfCentreWithFa(c) + ' ثبت شده است.' };
+  if (v.frame === 'unsigned') return { frame: v.frame, level: 'warn', text: 'مرکز دوربین پایین «بدون مهر قاب» است (قبل از این‌که مرکزها با مرجعشان مهر شوند ثبت شده)، پس معلوم نیست در کدام مرجع گرفته شده. همان‌طور که هست به کار می‌رود و رد نمی‌شود. ' + BCF_RETEACH_FA };
+  if (v.frame === 'other') return { frame: v.frame, level: 'warn', text: 'هشدار: مرکز دوربین پایین ' + bcfCentreWithFa(c) + ' ثبت شده، ولی مرجع گانتری الان ' + bcfNowFa(nowId, nowSource) + ' است. مختصاتی که در مرجع دیگری ثبت شده ممکن است جای دیگری از دستگاه باشد؛ پیش از رفتن و پیش از ذخیرهٔ آفست یک بار پرسیده می‌شود. ' + BCF_RETEACH_FA };
+  let t = 'مرکز دوربین پایین با همین مرجع فعلی ثبت شده است ' + bcfNowFa(nowId, nowSource) + '.';
+  if (bcfText(nowSource) === 'switch_home') t += ' ' + (typeof repeatFa === 'string' && repeatFa.trim() !== '' ? repeatFa : BCF_HOME_NOTE_FA);
+  if (v.unsigned) t += ' این مرکز قبل از شناسهٔ پایدار Home ثبت شده («بدون امضا»: شناسه دارد، ولی شناسهٔ تصادفی قدیمی است؛ این غیر از «بدون مهر قاب» است که هیچ شناسه‌ای ندارد): همان قاب گرفته شد، ولی چیزی تضمین نمی‌کند که تنظیم Home آن روز همین بوده است.';
+  return { frame: v.frame, level: 'ok', text: t };
+}
+// The status line for a whole calibration answer. When the calibration has not been read (null, not an object, no nozzles: its read was refused or has not happened) NOTHING is
+// known about the centre, and the line says that, never «not set» (a centre may well be taught in the file). Pure.
+function bcfStatusOfData(data, nowId, nowSource, repeatFa) {
+  const d = (data && typeof data === 'object') ? data : null;
+  if (!d || !d.nozzles || typeof d.nozzles !== 'object') {
+    return { frame: 'not_loaded', level: 'dim', text: 'فایل کالیبراسیون هنوز از سرور خوانده نشده یا خواندنش رد شد، پس نمی‌دانیم مرکز دوربین پایین ثبت شده یا نه و در کدام مرجع گرفته شده است. این خط را «ثبت نشده» نخوانید.' };
+  }
+  return bcfStatusFa(d.bottom_camera_center, nowId, nowSource, repeatFa);
+}
+// The one question for a centre of ANOTHER frame, naming both frames in plain Persian and saying what «yes» does. kind: 'move' (the gantry goes to the saved
+// coordinate), 'wizard' (it goes there, then an offset is written), 'offset' (an offset is written). n: the nozzle. Pure.
+function bcfAskFa(centre, nowId, nowSource, kind, n) {
+  const c = (centre && typeof centre === 'object') ? centre : {};
+  const why = datumFrameWhyFa(datumFrameVerdict(bcfText(c.datum_id), bcfText(c.datum_source), bcfText(nowId), bcfText(nowSource)), c.datum_source, nowSource);
+  const head = 'مرکز دوربین پایین ' + bcfCentreWithFa(c) + ' ثبت شده، ولی مرجع گانتری الان ' + bcfNowFa(nowId, nowSource) + ' است. ' + (why ? why + ' ' : '') +
+    'مختصاتی که در مرجع دیگری ثبت شده ممکن است جای دیگری از دستگاه باشد. ';
+  let yes;
+  if (kind === 'offset') yes = 'اگر «تأیید» را بزنید آفست نازل ' + n + ' با همین مرکز حساب و ذخیره می‌شود و همین جابه‌جایی را به خود می‌گیرد؛ هیچ عددی عوض یا محدود نمی‌شود. اگر لغو کنید چیزی ذخیره نمی‌شود.';
+  else if (kind === 'wizard') yes = 'اگر «تأیید» را بزنید گانتری به نقطهٔ شروعی می‌رود که از همین مرکز حساب می‌شود (مرکز منهای آفست فعلی نازل ' + n + ') و بعد از مرکز کردن، آفست نازل ' + n + ' با همین مرکز حساب و ذخیره می‌شود و همین جابه‌جایی را به خود می‌گیرد. اگر لغو کنید هیچ حرکتی و هیچ ذخیره‌ای انجام نمی‌شود.';
+  else yes = 'اگر «تأیید» را بزنید گانتری برای نازل ' + n + ' به نقطه‌ای می‌رود که از همین مرکز حساب می‌شود (مرکز منهای آفست نازل ' + n + '؛ برای نازل ۱ خود مرکز)، و چیزی محدود یا جابه‌جا نمی‌شود. اگر لغو کنید هیچ حرکتی انجام نمی‌شود.';
+  return head + yes + ' ' + BCF_RETEACH_FA + (kind === 'offset' ? '' : ' دست روی E-Stop باشد.');
+}
+// === BCF END ===
+
+// The datum in force now, from the last status: { id, source }. With datum_set false (the server keeps the old id after the datum is cleared) none is in force.
+function bcfNow() {
+  const s = (typeof machineState === 'object' && machineState) ? machineState : {};
+  if (s.datum_set === false) return { id: '', source: '' };
+  return { id: bcfText(s.datum_id), source: bcfText(s.datum_source) };
+}
+// The question's text when the centre is of ANOTHER frame than the one in force, '' otherwise (the same frame, an unsigned centre, no datum: nothing is asked).
+function bcfWarnFa(centre, kind, n) {
+  const now = bcfNow();
+  return bcfFrame(centre, now.id, now.source).frame === 'other' ? bcfAskFa(centre, now.id, now.source, kind, n) : '';
+}
+// ONE confirm for a centre of another frame; true (go on) when nothing needs asking. Never refuses by itself: «cancel» is the operator's answer.
+function bcfConfirm(centre, kind, n) {
+  const w = bcfWarnFa(centre, kind, n);
+  return w === '' ? true : confirm(w);
+}
+// Draws the status line under the centre's buttons (the calibration card). `data`: a calibration answer; the page's own copy when omitted. Changes the line only when its text changes.
+// A read of the calibration that was REFUSED (bcfReadRefused: loadCalibrationData) makes the line say it does not know, until a later read or save gives the page a copy again.
+// Under a home-switch datum the line carries the Feeders card's own sentence about Home's repeatability (jobRepeatNow: measured or not, and how many Resets), not a fixed one.
+let bcfShown = null;
+let bcfReadRefused = false;
+function renderBcfStatus(data) {
+  const el = document.getElementById('bcfStatus');
+  if (!el) return;
+  if (data) bcfReadRefused = false;
+  const d = bcfReadRefused ? null : (data || calibData);
+  const now = bcfNow();
+  let rep = '';
+  try { const r = (typeof jobRepeatNow === 'function') ? jobRepeatNow() : null; if (r && typeof r.full === 'string') rep = r.full; } catch (e) { rep = ''; }
+  const st = bcfStatusOfData(d, now.id, now.source, rep);
+  const key = st.level + '|' + st.text;
+  if (key === bcfShown) return;
+  bcfShown = key;
+  el.textContent = st.text;
+  el.style.color = st.level === 'warn' ? 'var(--warn)' : (st.level === 'ok' ? 'var(--ok)' : 'var(--dim)');
+}
 
 // === FRM BEGIN ===
 // ================ The frame in force and the reference check (P1, 2026-11-11: «saved positions stay saved») ================
@@ -14093,6 +14257,7 @@ function updateUI(s) {
   if (!s.armed) window.__expectDisarm = false;
   machineState = s;
   try { jobOnStatus(s); } catch (e) {}   // the datum in force may have changed (a Reset): the origin's frame chip follows it
+  try { renderBcfStatus(); } catch (e) {}   // H3: so does the bottom camera centre's frame line
   try { renderJobSteps(); } catch (e) {}
   // The run block of the answer (production-cycle plan step 19): the production card draws it, and the poll rate follows it.
   try { prdOnStatus(s.run); } catch (e) {}
@@ -14835,8 +15000,10 @@ function confirmSelectedPosition() {
   const dx = nx - c.x, dy = ny - c.y;
   if (Math.hypot(dx, dy) > 3 &&
       !confirm(`موقعیت فعلی ${Math.hypot(dx, dy).toFixed(2)} mm با موقعیت فایل فاصله دارد. واقعاً دوربین روی ${c.ref} است؟`)) return;
+  // H3: the position above was worked out THROUGH the fiducial correction when one is in force (machineToBoard asks fidFor); the line says so, with when the marks were read.
+  const withFid = fidFor(selectedCopy) ? ` با اصلاح مارک (خوانده‌شده ${fidAtFa(fidResult && fidResult.at)})` : '';
   c.x = nx; c.y = ny; c.verified = true;
-  logAction(`موقعیت ${c.ref} تأیید شد: X=${nx} Y=${ny} (اصلاح ΔX=${dx.toFixed(2)} ΔY=${dy.toFixed(2)} mm)`);
+  logAction(`موقعیت ${c.ref} تأیید شد: X=${nx} Y=${ny} (اصلاح ΔX=${dx.toFixed(2)} ΔY=${dy.toFixed(2)} mm)${withFid}`);
   refreshPlacement();
 }
 
@@ -15329,6 +15496,13 @@ async function readFiducialsRun(opts = {}) {
     refreshPlacement();
   }
 }
+// H3: when the marks were read (fidResult.at, an ISO time the page wrote), as the page's own date and minutes in Persian digits (like the counts beside it); «نامعلوم» for anything that is not a date. Pure.
+function fidAtFa(at) {
+  const ms = (typeof at === 'string') ? Date.parse(at) : NaN;
+  if (!isFinite(ms)) return 'نامعلوم';
+  const t = faDateTime(ms);
+  return t === '—' ? 'نامعلوم' : faNum(t);
+}
 function clearFidResult(why, quiet) {
   if (!fidResult) { if (!quiet) fidInfo('اصلاحی برای پاک کردن نیست.'); return; }
   fidResult = null;
@@ -15373,7 +15547,7 @@ function renderFidCard() {
   document.getElementById('fidEachCount').textContent = `${faNum(marks * placedCopies().length)} خواندن`;
   if (document.getElementById('fidTol') !== ae) document.getElementById('fidTol').value = fiducials.tol_mm;
   const ok = !!fidResult;
-  badge.textContent = !marks ? 'تعریف نشده' : (ok ? `خوانده شد ✓` : `${faNum(marks)} مارک · خوانده نشده`);
+  badge.textContent = !marks ? 'تعریف نشده' : (ok ? `خوانده شد ✓ ${fidAtFa(fidResult.at)}` : `${faNum(marks)} مارک · خوانده نشده`);
   badge.style.color = ok ? 'var(--ok)' : (marks ? 'var(--warn)' : '');
   badge.style.borderColor = ok ? 'var(--ok)' : (marks ? 'var(--warn)' : '');
   const st = document.getElementById('fidStats');
@@ -15386,6 +15560,7 @@ function renderFidCard() {
     ['چرخش برد', errs.length ? Math.max(...ts.map(t => Math.abs(t.theta_deg))).toFixed(3) : '—', '°'],
     ['اختلاف فاصله', errs.length ? Math.max(...errs).toFixed(0) : '—', 'µm'],
     ['خوانده شده', fidResult.mode === 'each' ? `${faNum(ts.length)} برد` : 'کل پنل', '', 'fa'],
+    ['زمان خواندن', esc(fidAtFa(fidResult.at)), '', 'fa'],
   ].map(([l, v, u, cls]) => `<div class="stat"><span class="fl">${l}</span><b class="${cls || ''}">${v} <small>${u}</small></b></div>`).join('');
 }
 

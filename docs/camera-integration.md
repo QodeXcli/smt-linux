@@ -225,6 +225,8 @@ fastest possible pick-and-place:
 These are recorded so the FFI is written to the standard the first time; the studio's
 Camera tab (`webui/placement-studio.html`) already models the operator side of this
 (per-head nozzle→camera calibration, fiducial teach, light, similarity, pixel scale).
+⚠ That page is a **demonstration**, not the design: it is not connected to the machine, sends nothing to it and every number on it is invented (it carries a banner saying so; see
+`docs/CYCLE-DATA.md`, «The bottom camera's centre … (H3)»). Treat it as a sketch of the operator side, never as evidence of how the machine behaves.
 
 ## Calibration — the open gap, and which model is authoritative
 

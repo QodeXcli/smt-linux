@@ -2357,8 +2357,12 @@ const bridgePosts = p => p.requests.filter(r => r.method === 'POST' && r.path.st
   // (centerWith) is test_page_stop.mjs's; here it reports centred at once.
   const file = { offset_frame: 'nozzle_1', bottom_camera_center: { x_mm: 120, y_mm: 60, set_by_operator: true },
     nozzles: { 1: { id: 1, offset_x_mm: 0, offset_y_mm: 0, calibrated: true, focus_z_steps: 230 }, 2: { id: 2, offset_x_mm: -20, offset_y_mm: 0.1, calibrated: true } } };
+  // H3 (2026-11-11): the move-to-bottom-cam and save answers can be set by the tests below (the server's verdict, and the stamp it stored); null = the state, as before.
+  let moveAnswer = null, saveAnswer = null, getAnswer = null;   // getAnswer: what /api/calibration/get answers instead of the file (a refusal, for the not-read tests); null = the file
   const p = await bootPage({ cam_xx: 50, cam_xy: 0, cam_yx: 0, cam_yy: 50, bcam_xx: 20, bcam_xy: 0, bcam_yx: 0, bcam_yy: 20 }, activeAnswer([]),
-    { answer: r => (r.path === '/api/calibration/get' ? clone(file) : undefined) });
+    { answer: r => (r.path === '/api/calibration/get' ? (getAnswer ? clone(getAnswer) : clone(file))
+      : (r.path.startsWith('/api/calibration/move-to-bottom-cam') && moveAnswer ? clone(moveAnswer)
+      : (r.path === '/api/calibration/save' && saveAnswer ? clone(saveAnswer) : undefined))) });
   const posts = path => p.requests.filter(r => r.method === 'POST' && r.path === path).map(r => JSON.parse(r.body));
   const run = async expr => {
     let fin = false;
@@ -2400,6 +2404,240 @@ const bridgePosts = p => p.requests.filter(r => r.method === 'POST' && r.path.st
   report('hand calibration, nozzle 2: its offset is the centre - where the gantry stands; the centre and nozzle 1 unchanged',
     f5 && s4.length === 4 && s4[3].nozzles['2'].offset_x_mm === -20.5 && s4[3].nozzles['2'].offset_y_mm === 0.05 && canon(s4[3].bottom_camera_center) === canon(file.bottom_camera_center)
       && s4[3].nozzles['1'].offset_x_mm === 0 && s4[3].nozzles['1'].offset_y_mm === 0, canon(s4[3]));
+  // ---- H3: the bottom camera's centre carries the frame it was taught in; ONE question before the gantry moves, or an offset is written, for a centre of ANOTHER frame ----
+  // «A position he saved stays until he changes or recalibrates it»: the centre is a gantry coordinate that belongs to its frame (the datum). The page reads the stamp the SERVER wrote
+  // (it never writes one: the pinned bodies above carry no stamp), and asks ONE question when the frame differs (naming both frames, saying what «yes» does), never refuses, never
+  // re-bases. An unsigned centre (no stamp) and the same frame ask nothing. ⚠ Not a safety function. Residuals, restated: the E-stop is single-channel and needs a person; no EDM; no guard
+  // interlock; no controller- or drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+  const setNow = (id, source, set = true) => { p.state.datum_id = id; p.state.datum_source = source; p.state.datum_set = set; p.page('updateUI(' + JSON.stringify(p.state) + ')'); };
+  const stampFile = (id, source) => { file.bottom_camera_center = { x_mm: 120, y_mm: 60, set_by_operator: true }; if (id !== null) { file.bottom_camera_center.datum_id = id; file.bottom_camera_center.datum_source = source; } };
+  const ask = answer => p.page(`globalThis.__asked = []; globalThis.__ans = ${answer}; globalThis.confirm = t => { __asked.push(String(t)); return __ans; }`);
+  const asked = () => JSON.parse(p.page('JSON.stringify(__asked)'));
+  const reqsSince = (n, pred) => p.requests.slice(n).filter(pred);
+  const moveReq = r => r.path.startsWith('/api/calibration/move-to-bottom-cam');
+  const logText = () => String(p.page("document.getElementById('jobLogBox').textContent"));
+  const SHA = 'sh-0123456789', SHB = 'sh-fedcba9876';
+  p.page('centerWith = async () => true');
+  p.page("document.getElementById('calibNozSelect').value = '2'");
+  // 1. another frame, moveToBottomCam («cancel»): nothing is sent
+  stampFile(SHA, 'switch_home'); setNow(SHB, 'switch_home'); ask(false);
+  let n0 = p.requests.length;
+  await run('moveToBottomCam()');
+  let q = asked();
+  report('H3: a centre of ANOTHER frame, «go to the bottom camera», the operator cancels: ONE question, no request to move, and the log says why',
+    q.length === 1 && reqsSince(n0, moveReq).length === 0 && q[0].includes(SHA) && q[0].includes(SHB) && q[0].includes('Home روی سنسورها') && q[0].includes('اگر «تأیید»') && q[0].includes('لغو') && q[0].includes('E-Stop')
+      && logText().includes('فرستاده نشد') && logText().includes('تأیید نشد'), q.join(' | ').slice(0, 300));
+  // 2. ...and says yes: it moves exactly as before, and the server's Persian sentence is logged
+  moveAnswer = Object.assign(clone(p.state), { last: 'Positioned Nozzle 2 (B) above Bottom Camera', bottom_cam_frame: { frame: 'other', how: 'other_frame_changed', other: true, same: false, unsigned: false, frame_fa: 'جملهٔ سرور برای قاب دیگر' } });
+  ask(true); n0 = p.requests.length;
+  await run('moveToBottomCam()');
+  q = asked();
+  report('H3: ...and says yes: the route is called once, exactly as before (nozzle 2, nothing added), after ONE question; bottomCamNozzle is set',
+    q.length === 1 && reqsSince(n0, moveReq).length === 1 && reqsSince(n0, moveReq)[0].path === '/api/calibration/move-to-bottom-cam?nozzle=2' && p.page('bottomCamNozzle') === 2
+      && logText().includes('جملهٔ سرور برای قاب دیگر'), JSON.stringify(reqsSince(n0, moveReq).map(r => r.path)));
+  moveAnswer = null;
+  // 3. an UNSIGNED centre (no stamp), the same frame, and no datum in force: no question at all, and the route is called
+  for (const [name, id, source, nowId, nowSrc, nowSet] of [['an UNSIGNED centre (no stamp)', null, null, SHB, 'switch_home', true], ['the same frame', SHA, 'switch_home', SHA, 'switch_home', true],
+    ['a legacy home-switch id (same frame, unsigned)', '0a1b2c3d4e5f', 'switch_home', SHB, 'switch_home', true], ['no datum in force (datum_set false)', SHA, 'switch_home', SHB, 'switch_home', false]]) {
+    stampFile(id, source); setNow(nowId, nowSrc, nowSet); ask(true); n0 = p.requests.length;
+    await run('moveToBottomCam()');
+    report(`H3: ${name}: NO question is asked and the route is called (shown, never refused)`, asked().length === 0 && reqsSince(n0, moveReq).length === 1, JSON.stringify(asked()));
+  }
+  setNow(SHB, 'switch_home', true);
+  // 4. the wizard, nozzle 2, another frame: ONE question before the rough start; «cancel» moves and writes nothing
+  stampFile(SHA, 'switch_home'); ask(false);
+  n0 = p.requests.length;
+  p.state.x = 140.25; p.state.y = 59.8;
+  await run('wizNozzleOverBottom(2)');
+  q = asked();
+  report('H3: wizard step 3 (nozzle 2), the centre of ANOTHER frame, «cancel»: ONE question naming both frames, no move, no save',
+    q.length === 1 && q[0].includes(SHA) && q[0].includes(SHB) && q[0].includes('نازل 2') && reqsSince(n0, r => r.path.startsWith('/api/moveto')).length === 0 && reqsSince(n0, r => r.path === '/api/calibration/save').length === 0, q.join(' | ').slice(0, 300));
+  ask(true); n0 = p.requests.length;
+  await run('wizNozzleOverBottom(2)');
+  const sv = reqsSince(n0, r => r.path === '/api/calibration/save').map(r => JSON.parse(r.body));
+  report('H3: ...«yes»: the same move and the same save as before (the offset is the centre minus where it is centred), after ONE question',
+    asked().length === 1 && reqsSince(n0, r => r.path === '/api/moveto?x=140.000&y=59.900').length === 1 && sv.length === 1 && sv[0].nozzles['2'].offset_x_mm === -20.25 && sv[0].nozzles['2'].offset_y_mm === 0.2, canon(sv));
+  // ...an unsigned centre and the same frame ask nothing in the wizard either
+  for (const [name, id] of [['an unsigned centre', null], ['the same frame', SHB]]) {
+    stampFile(id, 'switch_home'); ask(true);
+    await run('wizNozzleOverBottom(2)');
+    report(`H3: wizard step 3, ${name}: no question`, asked().length === 0);
+  }
+  // 5. the wizard, NOZZLE 1: the centre is being replaced (re-taught): no question, and the page sends NO stamp (the server stamps it)
+  stampFile(SHA, 'switch_home'); ask(true); n0 = p.requests.length;
+  p.state.x = 120.4; p.state.y = 59.7;
+  await run('wizNozzleOverBottom(1)');
+  const sv1 = reqsSince(n0, r => r.path === '/api/calibration/save').map(r => JSON.parse(r.body));
+  report('H3: wizard step 2b (nozzle 1) with a centre of another frame: no question (it is being re-taught), and the saved centre carries NO stamp from the page (the server stamps it)',
+    asked().length === 0 && sv1.length === 1 && canon(sv1[0].bottom_camera_center) === canon({ x_mm: 120.4, y_mm: 59.7, set_by_operator: true }), canon(sv1));
+  // 6. the hand calibration, nozzle 2, another frame: the warning is folded into the ONE existing question
+  stampFile(SHA, 'switch_home'); p.page("document.getElementById('calibNozSelect').value = '2'; bottomCamNozzle = 2"); ask(false); n0 = p.requests.length;
+  p.state.x = 140.5; p.state.y = 59.95;
+  await run('saveCurrentCalibration()');
+  q = asked();
+  report('H3: hand calibration, nozzle 2, a centre of ANOTHER frame, «cancel»: ONE question that holds both the frame warning AND the offset question; nothing saved',
+    q.length === 1 && q[0].includes(SHA) && q[0].includes(SHB) && q[0].includes('آفست نازل 2') && q[0].includes('ذخیره شود؟') && reqsSince(n0, r => r.path === '/api/calibration/save').length === 0, q.join(' | ').slice(0, 400));
+  ask(true); n0 = p.requests.length;
+  await run('saveCurrentCalibration()');
+  const sv2 = reqsSince(n0, r => r.path === '/api/calibration/save').map(r => JSON.parse(r.body));
+  report('H3: ...«yes»: the same save as before (offset = centre - gantry, nothing clamped or shifted), after ONE question',
+    asked().length === 1 && sv2.length === 1 && sv2[0].nozzles['2'].offset_x_mm === -20.5 && sv2[0].nozzles['2'].offset_y_mm === 0.05, canon(sv2));
+  // ...and with nothing to say the question is the old one, exactly (the same frame, an unsigned centre)
+  for (const [name, id] of [['the same frame', SHB], ['an unsigned centre', null]]) {
+    stampFile(id, 'switch_home'); p.page("bottomCamNozzle = 2"); ask(true);
+    await run('saveCurrentCalibration()');
+    q = asked();
+    report(`H3: hand calibration, nozzle 2, ${name}: the old question only (no frame warning)`, q.length === 1 && q[0].startsWith('آفست نازل 2:') && !q[0].includes('مرجع'), q.join(' | ').slice(0, 200));
+  }
+  // 6b. EVERY nozzle is asked, not only nozzle 2: the move for nozzles 1, 2, 3 and the last one (the move for nozzle 1 drives to the stored centre ITSELF, offset 0), the wizard and the
+  // hand save for nozzles 2, 3 and the last one. «cancel» sends nothing and writes nothing; «yes» does exactly what it did. Each call site passes ITS OWN kind, so what «yes» does is
+  // said where it is true: the move says where the gantry goes and writes nothing; the wizard moves AND saves; the hand save saves and moves nothing.
+  const NZ = Number(p.page('NOZZLE_COUNT'));
+  for (const k of [3, NZ]) file.nozzles[k] = { id: k, offset_x_mm: -20 - k, offset_y_mm: 0.1, calibrated: true };
+  const sel = k => p.page(`document.getElementById('calibNozSelect').value = '${k}'`);
+  setNow(SHB, 'switch_home', true);
+  const moveSet = [1, 2, 3, NZ];
+  const wizSet = [2, 3, NZ];
+  for (const k of moveSet) {
+    stampFile(SHA, 'switch_home'); sel(k); ask(false);
+    n0 = p.requests.length;
+    await run('moveToBottomCam()');
+    q = asked();
+    const t0 = q[0] || '';
+    report(`H3: «go to the bottom camera», nozzle ${k}, a centre of ANOTHER frame, «cancel»: ONE question, no request; it is the MOVE wording (the gantry goes to centre MINUS the nozzle ${k} offset, E-Stop, nothing written)`,
+      q.length === 1 && reqsSince(n0, moveReq).length === 0 && t0.includes(SHA) && t0.includes(SHB) && t0.includes('مرکز منهای آفست نازل ' + k) && t0.includes('E-Stop') && !t0.includes('حساب و ذخیره') && !t0.includes('دقیقاً با همین مختصات'), t0.slice(0, 260));
+    ask(true); n0 = p.requests.length;
+    await run('moveToBottomCam()');
+    report(`H3: ...nozzle ${k}, «yes»: ONE question and the route called once with nozzle=${k}`, asked().length === 1 && reqsSince(n0, moveReq).length === 1 && reqsSince(n0, moveReq)[0].path === `/api/calibration/move-to-bottom-cam?nozzle=${k}`, JSON.stringify(reqsSince(n0, moveReq).map(r => r.path)));
+  }
+  for (const k of wizSet) {
+    stampFile(SHA, 'switch_home'); ask(false);
+    n0 = p.requests.length;
+    p.state.x = 140.25; p.state.y = 59.8;
+    await run(`wizNozzleOverBottom(${k})`);
+    q = asked();
+    const t0 = q[0] || '';
+    report(`H3: wizard step 3, nozzle ${k}, a centre of ANOTHER frame, «cancel»: ONE question, no move, no save; it is the WIZARD wording (goes there, then works out and SAVES the offset of nozzle ${k})`,
+      q.length === 1 && reqsSince(n0, r => r.path.startsWith('/api/moveto')).length === 0 && reqsSince(n0, r => r.path === '/api/calibration/save').length === 0 && t0.includes(SHA) && t0.includes(SHB)
+        && t0.includes('حساب و ذخیره') && t0.includes('مرکز منهای آفست فعلی نازل ' + k) && t0.includes('E-Stop'), t0.slice(0, 260));
+    ask(true); n0 = p.requests.length;
+    await run(`wizNozzleOverBottom(${k})`);
+    report(`H3: ...nozzle ${k}, «yes»: ONE question, the rough-start move and the save, as before`, asked().length === 1 && reqsSince(n0, r => r.path.startsWith('/api/moveto')).length === 1 && reqsSince(n0, r => r.path === '/api/calibration/save').length === 1);
+  }
+  for (const k of wizSet) {
+    stampFile(SHA, 'switch_home'); sel(k); p.page(`bottomCamNozzle = ${k}`); ask(false);
+    n0 = p.requests.length;
+    p.state.x = 140.5; p.state.y = 59.95;
+    await run('saveCurrentCalibration()');
+    q = asked();
+    const t0 = q[0] || '';
+    report(`H3: hand calibration, nozzle ${k}, a centre of ANOTHER frame, «cancel»: ONE question (frame warning + the offset question), nothing saved; it is the OFFSET wording (saves, moves nothing, no E-Stop line)`,
+      q.length === 1 && reqsSince(n0, r => r.path === '/api/calibration/save').length === 0 && t0.includes(SHA) && t0.includes(SHB) && t0.includes('حساب و ذخیره') && !t0.includes('E-Stop') && !t0.includes('می‌رود') && t0.includes(`آفست نازل ${k}:`) && t0.includes('ذخیره شود؟'), t0.slice(0, 260));
+    ask(true); n0 = p.requests.length;
+    await run('saveCurrentCalibration()');
+    report(`H3: ...nozzle ${k}, «yes»: ONE question and the one save, as before`, asked().length === 1 && reqsSince(n0, r => r.path === '/api/calibration/save').length === 1);
+  }
+  // nozzle 1's hand save is the RE-TEACH of the centre itself: its own question only, with no frame warning, and no stamp sent by the page
+  stampFile(SHA, 'switch_home'); sel(1); p.page('bottomCamNozzle = 1'); ask(true);
+  n0 = p.requests.length;
+  p.state.x = 120.4; p.state.y = 59.7;
+  await run('saveCurrentCalibration()');
+  q = asked();
+  const sv1h = reqsSince(n0, r => r.path === '/api/calibration/save').map(r => JSON.parse(r.body));
+  report('H3: hand calibration, NOZZLE 1 (the centre is re-taught): its own question only, no frame warning; the saved centre carries no stamp from the page', q.length === 1 && q[0].startsWith('نازل ۱ مرجع است') && !q[0].includes(SHA) && sv1h.length === 1 && canon(sv1h[0].bottom_camera_center) === canon({ x_mm: 120.4, y_mm: 59.7, set_by_operator: true }), q.join(' | ').slice(0, 200));
+  sel(2);
+  // the file read can fail: the question falls back to the page's own copy of the calibration, and a centre of another frame is still asked about
+  stampFile(SHA, 'switch_home'); setNow(SHB, 'switch_home', true); ask(false);
+  p.page(`calibData = ${JSON.stringify({ nozzles: file.nozzles, bottom_camera_center: file.bottom_camera_center })}`);
+  getAnswer = { error: 'Calibration file cannot be read', code: 'calibration_unreadable' };
+  n0 = p.requests.length;
+  await run('moveToBottomCam()');
+  q = asked();
+  report('H3: when the file read is REFUSED the move still asks, from the page\'s own copy of the centre (one question, nothing sent on «cancel»)', q.length === 1 && q[0].includes(SHA) && q[0].includes(SHB) && reqsSince(n0, moveReq).length === 0, q.join(' | ').slice(0, 200));
+  getAnswer = null;
+  // the button that REPLACES the saved centre says so, and what has to be true; «cancel» sends nothing
+  ask(false); n0 = p.requests.length;
+  await run('setBottomCamCenter()');
+  q = asked();
+  report('H3: «⌂ ثبت مرکز دوربین» asks whether the gantry\'s PRESENT position replaces the saved centre, and says nozzle 1 must be on the image centre first; «cancel» sends nothing',
+    q.length === 1 && q[0].includes('جایگزین می‌کند') && q[0].includes('نوک نازل ۱') && q[0].includes('دقیقاً وسط تصویر') && reqsSince(n0, r => r.path === '/api/calibration/set-cam-center').length === 0, q.join(' | ').slice(0, 260));
+  ask(true); n0 = p.requests.length;
+  await run('setBottomCamCenter()');
+  report('H3: ...«yes» sends the one request, as before', asked().length === 1 && reqsSince(n0, r => r.path === '/api/calibration/set-cam-center').length === 1);
+  setNow(SHB, 'switch_home', true);
+
+  // 7. the page adopts the stamp the server stored (and never writes one). Through saveCalib itself, on a copy of its own: the reads that follow a hand save would replace the page's copy.
+  saveAnswer = { success: true, message: 'Calibration saved successfully', changed: [], centre_stamp: { action: 'stamped', datum_id: SHB, datum_source: 'switch_home', why: '' } };
+  p.page("globalThis.__c = { nozzles: { 1: { offset_x_mm: 0, offset_y_mm: 0 } }, bottom_camera_center: { x_mm: 5, y_mm: 6, set_by_operator: true } }");
+  await p.page('saveCalib(__c)');
+  const adopted = JSON.parse(p.page('JSON.stringify(__c.bottom_camera_center)'));
+  report('H3: after a save the page copy of the centre holds what the SERVER stamped (its answer), nothing the page made up', adopted.datum_id === SHB && adopted.datum_source === 'switch_home' && adopted.x_mm === 5 && adopted.y_mm === 6, canon(adopted));
+  saveAnswer = { success: true, message: 'Calibration saved successfully', changed: [], centre_stamp: { action: 'none', datum_id: null, datum_source: null, why: '' } };
+  p.page("globalThis.__c2 = { nozzles: { 1: { offset_x_mm: 0, offset_y_mm: 0 } }, bottom_camera_center: { x_mm: 5, y_mm: 6, set_by_operator: true, datum_id: 'keep-me', datum_source: 'mark' } }");
+  await p.page('saveCalib(__c2)');
+  report('H3: an answer that says the server stamped nothing (action none) leaves the page copy as it is', p.page('__c2.bottom_camera_center.datum_id') === 'keep-me');
+  saveAnswer = { success: true, message: 'Calibration saved successfully', changed: [], centre_stamp: { action: 'cleared', datum_id: null, datum_source: null, why: 'stale' } };
+  p.page("globalThis.__c3 = { nozzles: { 1: { offset_x_mm: 0, offset_y_mm: 0 } }, bottom_camera_center: { x_mm: 5, y_mm: 6, set_by_operator: true, datum_id: 'forged', datum_source: 'mark' } }");
+  await p.page('saveCalib(__c3)');
+  report('H3: an answer that says the centre was stored UNSIGNED (cleared) makes the page copy unsigned too: a forged stamp is not kept', p.page('__c3.bottom_camera_center.datum_id') === null && p.page('__c3.bottom_camera_center.datum_source') === null);
+  saveAnswer = null;
+  // 8. the status line under the centre's buttons says which frame, in Persian, and never says «same frame» alone
+  const line = (c, nowId, nowSrc) => { p.page(`calibData = ${JSON.stringify({ nozzles: file.nozzles, bottom_camera_center: c })}; machineState = Object.assign({}, machineState, { datum_id: ${JSON.stringify(nowId)}, datum_source: ${JSON.stringify(nowSrc)}, datum_set: true }); bcfShown = null; renderBcfStatus()`); return String(p.page("document.getElementById('bcfStatus').textContent")); };
+  const lOther = line({ x_mm: 1, y_mm: 2, set_by_operator: true, datum_id: SHA, datum_source: 'switch_home' }, SHB, 'switch_home');
+  const lUns = line({ x_mm: 1, y_mm: 2, set_by_operator: true }, SHB, 'switch_home');
+  const lSame = line({ x_mm: 1, y_mm: 2, set_by_operator: true, datum_id: SHB, datum_source: 'switch_home' }, SHB, 'switch_home');
+  const lNo = line({ x_mm: 1, y_mm: 2, set_by_operator: false }, SHB, 'switch_home');
+  report('H3: the card line for a centre of another frame is a warning naming both frames; an unsigned centre says «بدون مهر قاب» and that it is used as it is; a placeholder says it is not set',
+    lOther.includes('هشدار') && lOther.includes(SHA) && lOther.includes(SHB) && lUns.includes('بدون مهر قاب') && lUns.includes('رد نمی‌شود') && !lUns.includes('هشدار') && lNo.includes('ثبت نشده'), [lOther, lUns, lNo].join(' | ').slice(0, 400));
+  report('H3: the card line for the same frame also says Home\'s repeatability is NOT measured (it is never said alone)', lSame.includes('تکرارپذیری Home') && lSame.includes('نشده') && !/undefined|NaN|\[object/.test(lSame), lSame);
+  // The line is redrawn by the two things that can make it stale, and each is checked ALONE (a mutation that removes one must not hide behind the other): a calibration read
+  // (renderCalibTable draws it from the data it was given) and a status poll (updateUI: the datum in force changed, e.g. a Reset, so a centre that was «same» is now «another frame»).
+  const statusEl = () => String(p.page("document.getElementById('bcfStatus').textContent"));
+  p.page(`machineState = Object.assign({}, machineState, { datum_id: ${JSON.stringify(SHB)}, datum_source: 'switch_home', datum_set: true }); bcfShown = null; document.getElementById('bcfStatus').textContent = ''`);
+  p.page(`renderCalibTable(${JSON.stringify({ nozzles: file.nozzles, bottom_camera_center: { x_mm: 1, y_mm: 2, set_by_operator: true, datum_id: SHA, datum_source: 'switch_home' } })})`);
+  const viaTable = statusEl();
+  report('H3: renderCalibTable ALONE draws the centre\'s frame line (a centre of another frame is a warning naming both)', viaTable.includes('هشدار') && viaTable.includes(SHA) && viaTable.includes(SHB), viaTable.slice(0, 200));
+  p.page(`calibData = ${JSON.stringify({ nozzles: file.nozzles, bottom_camera_center: { x_mm: 1, y_mm: 2, set_by_operator: true, datum_id: SHA, datum_source: 'switch_home' } })}; machineState = Object.assign({}, machineState, { datum_id: ${JSON.stringify(SHA)}, datum_source: 'switch_home', datum_set: true }); bcfShown = null; renderBcfStatus()`);
+  const beforePoll = statusEl();
+  p.page(`updateUI(Object.assign({}, machineState, { datum_id: ${JSON.stringify(SHB)}, datum_source: 'switch_home', datum_set: true }))`);
+  const afterPoll = statusEl();
+  report('H3: a status poll ALONE redraws the line when the datum in force changes: the same frame (with the Home caveat), then, after the datum changes, a warning naming both frames',
+    beforePoll.includes('تکرارپذیری Home') && !beforePoll.includes('هشدار') && afterPoll.includes('هشدار') && afterPoll.includes(SHA) && afterPoll.includes(SHB), [beforePoll, afterPoll].join(' | ').slice(0, 300));
+  // The line redraws when its TEXT changes, not only when its level does: a Reset into a THIRD frame leaves the level at «warn» but the warning must name the new frame. bcfShown is NOT
+  // reset between the two draws, which is what the dedupe key is for.
+  const SHC = 'sh-aaaabbbbcc';
+  p.page(`calibData = ${JSON.stringify({ nozzles: file.nozzles, bottom_camera_center: { x_mm: 1, y_mm: 2, set_by_operator: true, datum_id: SHA, datum_source: 'switch_home' } })}; machineState = Object.assign({}, machineState, { datum_id: ${JSON.stringify(SHB)}, datum_source: 'switch_home', datum_set: true }); bcfShown = null; bcfReadRefused = false; renderBcfStatus()`);
+  const lineB = statusEl();
+  p.page(`updateUI(Object.assign({}, machineState, { datum_id: ${JSON.stringify(SHC)}, datum_source: 'switch_home', datum_set: true }))`);
+  const lineC = statusEl();
+  report('H3: after a Reset into a THIRD frame the warning (still level warn) names the NEW frame: the redraw key is the text, not the level', lineB.includes('هشدار') && lineB.includes(SHB) && !lineB.includes(SHC) && lineC.includes('هشدار') && lineC.includes(SHC) && !lineC.includes(SHB), [lineB, lineC].join(' | ').slice(0, 300));
+  // not read: the calibration was never read, or its read was refused: nothing is known, and the line says so (never «not set», never «placeholder»)
+  p.page('calibData = null; bcfShown = null; bcfReadRefused = false; renderBcfStatus()');
+  const lineNull = statusEl();
+  report('H3: with the calibration not read yet the line says it is NOT KNOWN (not «ثبت نشده است», not «جای‌نگهدار»)', lineNull.includes('خوانده نشده') && !lineNull.includes('جای‌نگهدار') && !lineNull.includes('هنوز ثبت نشده است'), lineNull.slice(0, 200));
+  stampFile(SHA, 'switch_home'); setNow(SHA, 'switch_home', true);
+  await run('loadCalibrationData()');
+  const lineRead = statusEl();
+  getAnswer = { error: 'Calibration file cannot be read', code: 'calibration_unreadable' };
+  await run('loadCalibrationData()');
+  const lineRefused = statusEl();
+  getAnswer = null;
+  await run('loadCalibrationData()');
+  const lineAgain = statusEl();
+  report('H3: a calibration read that is REFUSED turns the line to «not read» even though the page holds an older copy, and the next good read brings the centre\'s own line back',
+    lineRead.includes('همین مرجع فعلی') && lineRefused.includes('خوانده نشده') && lineRefused.includes('رد شد') && !lineRefused.includes('همین مرجع فعلی') && !lineRefused.includes('جای‌نگهدار') && lineAgain.includes('همین مرجع فعلی') && !lineAgain.includes('فایل کالیبراسیون هنوز'), [lineRead, lineRefused, lineAgain].join(' | ').slice(0, 360));
+  // under the home switches the line carries the Feeders card's own sentence about Home's repeatability: «not measured» until the check measured it, and then it says so
+  p.page('FRM.view = null; bcfShown = null; renderBcfStatus()');
+  const lineUnread = statusEl();
+  p.page("FRM.view = { problem: '', checks: [], summary: { checks: 5, excluded: 0, resets: 5, min_resets: 5, measured: true, dx: { min: -0.04, max: 0.05, std: 0.02 }, dy: { min: -0.03, max: 0.04, std: 0.02 }, worst_mm: 0.06 } }; renderBcfStatus()");
+  const lineMeasured = statusEl();
+  p.page("FRM.view = { problem: '', checks: [], summary: { checks: 2, excluded: 0, resets: 2, min_resets: 5, measured: false } }; renderBcfStatus()");
+  const linePrelim = statusEl();
+  p.page('FRM.view = null; renderBcfStatus()');
+  report('H3: under the home switches the centre\'s line says what the Feeders card says about Home\'s repeatability: not measured while nothing was read or too few Resets, MEASURED once the check measured it',
+    lineUnread.includes('اندازه‌گیری نشده') && lineMeasured.includes('اندازه‌گیری شد') && !lineMeasured.includes('اندازه‌گیری نشده') && lineMeasured.includes('۵ ریست') && linePrelim.includes('اندازه‌گیری نشده') && linePrelim.includes('۲ ریست'), [lineUnread, lineMeasured, linePrelim].join(' | ').slice(0, 500));
+  report('H3: no page error through the frame checks', p.errors.length === 0, p.errors.map(e => (e && e.message) || String(e)).join(' | '));
+  p.page('globalThis.confirm = () => true');
   const fnBody = name => (new RegExp(`^async function ${name}\\(([^)]*)\\) \\{([\\s\\S]*?)^\\}`, 'm').exec(code) || ['', '', ''])[2];
   report('nothing after step 1 needs its imprint (wiz.off1), and step 1 sends no nozzle offset', fnBody('wizImprintRun').length > 100 && !/nozzles/.test(fnBody('wizImprintRun'))
     && !fnBody('wizNozzleOverBottomRun').includes('off1') && !fnBody('saveCurrentCalibration').includes('off1') && fnBody('saveCurrentCalibration').length > 100);

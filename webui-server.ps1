@@ -3764,6 +3764,191 @@ function Test-DatumSameFrame([string]$recId, [string]$recSource, [string]$nowId,
     return [bool](Get-DatumFrameVerdict $recId $recSource $nowId $nowSource).same
 }
 
+# ---- The bottom camera's centre carries the frame it was taught in (H3, 2026-11-11: «a position he saved stays until he changes or recalibrates it») ----
+# bottom_camera_center is the gantry position with nozzle 1's axis on the bottom camera's image centre. It is a gantry COORDINATE, so it belongs to the
+# frame (the datum) it was taught in, and every nozzle's offset is worked out from it (offset_n = centre - where the gantry stood with n centred) and
+# move-to-bottom-cam drives to it. Until H3 only set-cam-center and apply-offsets stamped it, and the page's whole-file save (/api/calibration/save,
+# which the wizard's step 2b and the hand calibration use) wrote it with no stamp at all, so a centre taught in one frame could be used in another without a
+# word, and an offset re-measured against it (centre - gantry now) silently carried the difference into every pick and place of that nozzle.
+# The stamp is two fields on the centre, datum_id and datum_source, read ONLY through the ONE shared comparison (Get-DatumFrameVerdict, run against
+# scripts/fixtures/datum_frame_cases.json with the page's twin):
+#   - set-cam-center stamps the datum in force (id and source); apply-offsets keeps the id the measurement session ran under (its body's datum_id, and its
+#     datum_source when the body has one: it is the SESSION's datum, which is not necessarily the one in force now, and that must stay);
+#   - /api/calibration/save stamps the datum in force ONLY when the centre's numbers CHANGE against the stored file; when they do not change it keeps the
+#     stored stamp. The stamp is therefore the SERVER's decision: a page that omits the field cannot erase a stamp and one that forges it cannot invent one
+#     (Update-CalibCentreStamp). A datum is «in force» only while datum_set is true (Get-DatumInForce): the server never clears datum_id, it only sets datum_set to
+#     false (a STOP, a Disarm, a ZMC reconnect), so the id alone names the datum that WAS in force, and a coordinate read with no datum is stamped with none.
+#     A changed centre that CARRIES a stamp of its own (whatever it says: the stored one, another, or only a source) is a copy of an older centre (a stale tab) or a
+#     hand-made request: it cannot be vouched for, so it is stored UNSTAMPED and is never stamped current. Only a changed centre with NO stamp, marked as set by
+#     the operator, is a re-teach (what the page always sends) and is stamped. A placeholder (not set by the operator) is never stamped.
+#   - A centre with NO stamp (taught before H3) is allowed and called «unsigned»: it is used as it is and SHOWN as unsigned. It is not refused, and it is not
+#     treated as «another frame» either, which is what Get-DatumFrameVerdict says of a record with no id (Get-BottomCamFrame handles this case first).
+# The verdict is SHOWN, never a refusal and never a re-basing (P1's rule): move-to-bottom-cam still moves, and its answer carries the verdict and a Persian
+# sentence; the page asks one question before it moves, and before it writes an offset worked out from a centre of another frame. No motion gate was added or
+# removed here, nothing is clamped and no number is shifted.
+# ⚠ What it does NOT protect, and must not be read as doing: (1) the stamp is the datum in force when the SERVER received the save, not when the gantry was
+# read (the page reads the status and saves a moment later; a Reset between the two, which the page's own routines do not allow, would stamp the new datum on
+# a coordinate read under the old one). (2) A stale second tab that saves OLD numbers back over a newer centre carrying NO stamp of its own (a tab that
+# loaded a file whose centre was unsigned) is stamped current: the server cannot tell it from a re-teach. A stale tab whose copy carries ANY stamp (the old
+# one, or the stored one) is detected: its centre is stored unsigned, not current. (3) «Same frame» means the same Home corner, not the same point: the
+# repeatability of Home is NOT MEASURED. (4) None of this says the centre is RIGHT; it says which frame it was taught in. (5) A body with NO usable centre
+# object is saved as it is, which drops a taught centre from the file: it is NAMED (centre_dropped in the answer and in the last message), not refused.
+# (6) The part-check station (vision_session.py, centre minus the nozzle's seed offset) and the 0201 plans fed from the page's copy of the calibration
+# use the centre with no verdict at all: only move-to-bottom-cam and the page's own writers are covered here. Not a safety function. Residuals, restated:
+# the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit;
+# racking (Y1 against Y2) undetected; each vendor board acknowledges nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+# The datum in force RIGHT NOW as { id, source }: the id and source of machineState only while datum_set is true, and empty strings otherwise. The server never
+# clears datum_id (Enter-SafeState, the ZMC reconnect and the homing routes only set datum_set to false), so reading the id alone would call a datum that a STOP or
+# a controller reboot has already invalidated «in force»; the page's own bcfNow() reads it the same way. Pure: it changes nothing.
+function Get-DatumInForce {
+    $r = [ordered]@{ id = ""; source = "" }
+    if ([bool]$machineState.datum_set) {
+        $r.id = [string]$machineState.datum_id
+        $r.source = [string]$machineState.datum_source
+    }
+    return $r
+}
+# The two Persian sentences the frame verdict and the page's BCF block both say. Held EQUAL to scripts/fixtures/datum_frame_cases.json (bcf_texts_fa) by both test files,
+# so the server's words and the page's words cannot drift apart. The first says how to teach the centre again: the button REPLACES the saved centre with where the gantry
+# stands now, so nozzle 1 must be centred first. The second is the Home note, which does not claim Home's repeatability is measured or not (the Feeders card says that).
+function Get-BcfReteachFa {
+    return 'برای ثبت دوبارهٔ مرکز: اول نوک نازل ۱ را با جوگ دقیقاً وسط تصویر دوربین پایین بیاورید و بعد «⌂ ثبت مرکز دوربین» را بزنید. این دکمه مرکز ذخیره‌شده را با جای فعلی گانتری جایگزین می‌کند، پس وقتی نازل ۱ روی مرکز نیست نزنید.'
+}
+function Get-BcfHomeNoteFa {
+    return 'تکرارپذیری Home را «ثبت انحراف مرجع بعد از ریست» در کارت فیدرها می‌سنجد و وضعیتش (اندازه‌گیری شده یا نه) همان‌جا نوشته است. «همان مرجع» یعنی همان گوشهٔ Home، نه این‌که Home هر بار دقیقاً همان نقطه را بدهد؛ این جمله آن را اندازه‌گیری‌شده فرض نمی‌کند.'
+}
+# The datum source as a Persian word, the same words as the page's datumSourceFa (held equal by scripts/fixtures/datum_frame_cases.json, source_names_fa).
+function Get-DatumSourceFa([string]$source) {
+    if ($source -ceq "switch_home") { return 'Home روی سنسورها' }
+    if ($source -ceq "mark") { return 'علامت مرجع' }
+    if ($source -ceq "corner_manual") { return 'گوشهٔ دستی' }
+    if ($source -eq "") { return 'نامعلوم' }
+    return $source
+}
+# One field of a centre's stamp as text, "" when there is none (a missing field, null, or text that is only white space).
+function Get-CentreStampText($centre, [string]$field) {
+    if ($null -eq $centre) { return "" }
+    $v = $null
+    try { $v = $centre.$field } catch { $v = $null }
+    if ($null -eq $v) { return "" }
+    $s = [string]$v
+    if ($s.Trim() -eq "") { return "" }
+    return $s
+}
+# True when the centre holds an x_mm and a y_mm that are both finite numbers (what move-to-bottom-cam needs, and what a stamp can be about).
+function Test-CentreNumbers($centre) {
+    if ($null -eq $centre) { return $false }
+    return ((Test-FiniteNumber $centre.x_mm 1e6) -and (Test-FiniteNumber $centre.y_mm 1e6))
+}
+# The frame verdict of a stored centre against the datum in force: an ordered record that move-to-bottom-cam answers with.
+#   frame  same | other | unsigned | no_datum          how  the shared verdict's how, or «unstamped» for a centre with no stamp
+#   same   other   unsigned                              booleans; unsigned is true for a centre with no stamp and for a legacy home-switch id
+#   why    the English reason          frame_fa  the Persian sentence the page shows
+# Pure: it reads $machineState through its arguments only and changes nothing.
+function Get-BottomCamFrame($centre, [string]$nowId, [string]$nowSource) {
+    $cid = Get-CentreStampText $centre "datum_id"
+    $csrc = Get-CentreStampText $centre "datum_source"
+    $r = [ordered]@{
+        frame = "no_datum"; how = "no_datum"; same = $false; other = $false; unsigned = $false; why = ""
+        centre_datum_id = $(if ($cid -eq "") { $null } else { $cid }); centre_datum_source = $(if ($csrc -eq "") { $null } else { $csrc })
+        datum_id = $(if ($nowId -eq "") { $null } else { $nowId }); datum_source = $(if ($nowSource -eq "") { $null } else { $nowSource })
+        frame_fa = ""
+    }
+    if ($nowId -eq "") {
+        $r.why = "no datum is in force, so the centre cannot be compared with anything"
+        $r.frame_fa = 'مرجعی در کار نیست، پس مرکز دوربین پایین با هیچ مرجعی مقایسه نشد.'
+        return $r
+    }
+    if ($cid -eq "") {
+        $r.frame = "unsigned"; $r.how = "unstamped"; $r.unsigned = $true
+        $r.why = "the centre carries no datum id (it was taught before centres were stamped), so it cannot be said which frame it was taught in; it is used as it is, not refused"
+        $r.frame_fa = 'مرکز دوربین پایین «بدون مهر قاب» است (قبل از این‌که مرکز با مرجعش مهر شود ثبت شده)، پس معلوم نیست در کدام مرجع گرفته شده. همان‌طور که هست به کار رفت و رد نشد. ' + (Get-BcfReteachFa)
+        return $r
+    }
+    $v = Get-DatumFrameVerdict $cid $csrc $nowId $nowSource
+    $r.how = [string]$v.how; $r.same = [bool]$v.same; $r.other = [bool]$v.other; $r.unsigned = [bool]$v.unsigned; $r.why = [string]$v.why
+    $nowSrcFa = Get-DatumSourceFa $nowSource
+    if ($v.other) {
+        $r.frame = "other"
+        $r.frame_fa = 'هشدار: مرکز دوربین پایین با مرجع «' + $cid + '» (' + (Get-DatumSourceFa $csrc) + ') ثبت شده، ولی مرجع گانتری الان «' + $nowId + '» (' + $nowSrcFa + ') است. ' +
+            'مختصاتی که در مرجع دیگری ثبت شده ممکن است جای دیگری از دستگاه باشد؛ گانتری به نقطه‌ای که از همین مرکز حساب می‌شود (مرکز منهای آفست نازل) حرکت کرد، و آفستِ هر نازلی که با همین مرکز اندازه بگیرید هم همین جابه‌جایی را به خود می‌گیرد. ' +
+            (Get-BcfReteachFa) + ' حرکت رد نشد: این فقط نشان داده می‌شود.'
+        return $r
+    }
+    $r.frame = "same"
+    $r.frame_fa = 'مرکز دوربین پایین با همین مرجع فعلی (' + $nowSrcFa + ') ثبت شده است.'
+    if ($nowSource -ceq "switch_home") {
+        $r.frame_fa += ' ' + (Get-BcfHomeNoteFa)
+    }
+    if ($v.unsigned) {
+        $r.frame_fa += ' این مرکز قبل از شناسهٔ پایدار Home ثبت شده («بدون امضا»: شناسه دارد، ولی شناسهٔ تصادفی قدیمی است؛ این غیر از «بدون مهر قاب» است که هیچ شناسه‌ای ندارد): همان قاب گرفته شد، ولی چیزی تضمین نمی‌کند که تنظیم Home آن روز همین بوده است.'
+    }
+    return $r
+}
+# What /api/calibration/save does with the centre's stamp (the rules are in the comment above). $body is the parsed body the page sent (it is changed in place:
+# its bottom_camera_center gets datum_id and datum_source set by THIS function, whatever the page put there) and $stored the parsed file on disk, or $null when
+# there is none that could be read. Returns an ordered record: action none (the body has no centre object, nothing is stamped), kept (the numbers did not change:
+# the stored stamp is written back, the body's own is discarded), stamped (they changed, the centre carries no stamp of its own and a datum is in force: that
+# datum), unsigned (they changed and nothing can be claimed: no datum is in force, or the centre is a placeholder not set by the operator: no stamp), cleared (they
+# changed and the centre carries a stamp of its own, or its numbers are not numbers: no stamp), plus datum_id, datum_source, why and centre_dropped (true when the
+# body holds no usable centre object although the file holds a taught one: the save drops it, and says so). The numbers are compared to $centreSameMm: the page
+# sends back the numbers it read, which round-trip, so «the same» is exact to a nanometre and a change of one command step (10 um) or one micron is a change.
+function Update-CalibCentreStamp($body, $stored) {
+    $centreSameMm = 1e-9
+    $res = [ordered]@{ action = "none"; datum_id = $null; datum_source = $null; why = ""; centre_dropped = $false }
+    if ($null -eq $body) { return $res }
+    $c = $body.bottom_camera_center
+    $storedC = $null
+    if ($null -ne $stored) { $storedC = $stored.bottom_camera_center }
+    if ($null -eq $c -or -not ($c -is [System.Management.Automation.PSCustomObject])) {
+        # Nothing to stamp. A taught centre in the file is dropped by this save (the body is written as it is): that is NAMED, never silent.
+        if ($storedC -is [System.Management.Automation.PSCustomObject] -and $storedC.set_by_operator -eq $true -and (Test-CentreNumbers $storedC)) {
+            $res.centre_dropped = $true
+            $res.why = "the request holds no bottom_camera_center object, so the centre the file holds (taught by the operator) is no longer in it after this save"
+        }
+        return $res
+    }
+    $sId = Get-CentreStampText $storedC "datum_id"
+    $sSrc = Get-CentreStampText $storedC "datum_source"
+    $bId = Get-CentreStampText $c "datum_id"
+    $bSrc = Get-CentreStampText $c "datum_source"
+    $newOk = Test-CentreNumbers $c
+    $oldOk = Test-CentreNumbers $storedC
+    $unchanged = $false
+    if ($newOk -and $oldOk) {
+        $unchanged = ([Math]::Abs([double]$c.x_mm - [double]$storedC.x_mm) -lt $centreSameMm -and [Math]::Abs([double]$c.y_mm - [double]$storedC.y_mm) -lt $centreSameMm)
+    }
+    $id = ""
+    $src = ""
+    if ($unchanged) {
+        $res.action = "kept"
+        $id = $sId; $src = $sSrc
+    } elseif (-not $newOk) {
+        $res.action = "cleared"
+        $res.why = "the centre's x_mm and y_mm are not both finite numbers, so no frame is claimed for it"
+    } elseif ($bId -ne "" -or $bSrc -ne "") {
+        $res.action = "cleared"
+        $res.why = "the centre changed and carries a stamp of its own (a copy of an older centre, a stale tab or a hand-made request), which cannot be vouched for: it is stored unsigned and is not stamped current"
+    } elseif ($c.set_by_operator -ne $true) {
+        $res.action = "unsigned"
+        $res.why = "the centre is not marked as set by the operator (a placeholder), so no frame is claimed for it"
+    } else {
+        $inForce = Get-DatumInForce
+        if ($inForce.id -ne "") {
+            $res.action = "stamped"
+            $id = $inForce.id; $src = $inForce.source
+        } else {
+            $res.action = "unsigned"
+            $res.why = "the centre changed while no datum was in force, so there is no frame to stamp it with"
+        }
+    }
+    Add-Member -InputObject $c -NotePropertyName datum_id -NotePropertyValue $(if ($id -eq "") { $null } else { $id }) -Force
+    Add-Member -InputObject $c -NotePropertyName datum_source -NotePropertyValue $(if ($src -eq "") { $null } else { $src }) -Force
+    $res.datum_id = $(if ($id -eq "") { $null } else { $id })
+    $res.datum_source = $(if ($src -eq "") { $null } else { $src })
+    return $res
+}
+
 # A feeder record as it is when nothing is known about the feeder yet. Taught fields are null until the operator teaches them.
 function New-FeederRecord {
     return [ordered]@{
@@ -13157,16 +13342,29 @@ while ($listener.IsListening) {
                     }
                     if ($saveLost) { Send-Refusal ("Calibration not saved: " + $saveLost + " - reload the calibration tab (the page's copy is older than the file) and nothing was written") "nozzle_measured_to_seed"; continue }
                 }
+                # H3 (2026-11-11): the bottom camera's centre is stamped with the frame it was taught in, HERE and by the server alone (Update-CalibCentreStamp, rules in
+                # the comment above Get-BottomCamFrame): the datum in force (datum_set true, Get-DatumInForce) when the centre's numbers change against the stored file and the
+                # centre carries no stamp of its own, the stored stamp when they do not, and never the page's own. A changed centre that carries a stamp, a placeholder, or a
+                # change made with no datum in force is stored unsigned; a body with no centre object is saved as it is and the taught centre it drops is named (centre_dropped).
+                # Nothing is refused for it and no number is changed. ⚠ The stamp is the datum in force when this request was received. Residuals: the E-stop is single-channel and
+                # needs a person; no EDM; no guard interlock; no controller- or drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; 106r unproven.
+                $saveStored = $null
+                if (-not $saveCur.problem -and $saveCur.data) { $saveStored = $saveCur.data }
+                $saveStamp = Update-CalibCentreStamp $data $saveStored
                 $why = Write-CalibFile $data
                 if ($why) { Send-Refusal ("Calibration not saved: " + $why); continue }
-                $machineState.last = "Nozzle calibration saved to disk" + $(if ($saveChanged.Count -gt 0) { " (" + $saveChanged.Count + " measured or operator-set nozzle(s) changed: " + (($saveChanged | ForEach-Object { [string]$_.nozzle }) -join ", ") + ")" } else { "" })
-                $res = @{ success = $true; message = "Calibration saved successfully"; changed = $saveChanged }
+                $stampNote = ""
+                if ($saveStamp.action -eq "stamped") { $stampNote = "; bottom camera centre stamped with datum " + $saveStamp.datum_id }
+                elseif ($saveStamp.action -eq "unsigned" -or $saveStamp.action -eq "cleared") { $stampNote = "; bottom camera centre stored UNSIGNED (" + $saveStamp.why + ")" }
+                elseif ($saveStamp.centre_dropped) { $stampNote = "; bottom camera centre DROPPED (" + $saveStamp.why + ")" }
+                $machineState.last = "Nozzle calibration saved to disk" + $(if ($saveChanged.Count -gt 0) { " (" + $saveChanged.Count + " measured or operator-set nozzle(s) changed: " + (($saveChanged | ForEach-Object { [string]$_.nozzle }) -join ", ") + ")" } else { "" }) + $stampNote
+                $res = @{ success = $true; message = "Calibration saved successfully"; changed = $saveChanged; centre_stamp = $saveStamp }
                 Send-Json $res
                 continue
             }
 
             # 23b. API: Apply measured offsets to nozzle-calibration.json (POST, JSON body):
-            #   {record_id, offset_frame:"nozzle_1", datum_id,
+            #   {record_id, offset_frame:"nozzle_1", datum_id?, datum_source?,
             #    bottom_camera_center:{x_mm,y_mm}?, top_link:{x_mm,y_mm,source}?,
             #    nozzles:{"n":{offset_x_mm, offset_y_mm, focus_z_steps, wobble_um, wobble_phase_deg, offset_source}}?}
             # A validated MERGE, never a whole-file save: only the nozzles listed change, and the
@@ -13199,6 +13397,7 @@ while ($listener.IsListening) {
                 elseif ($null -ne $body.record_id -and -not ($body.record_id -is [string])) { $why = "record_id must be text" }
                 elseif (($null -ne $body.nozzles -or $null -ne $bcc) -and -not ([string]$body.record_id).Trim()) { $why = "record_id is required with nozzles or bottom_camera_center - they must name the measurement they came from" }
                 elseif ($null -ne $body.datum_id -and -not ($body.datum_id -is [string])) { $why = "datum_id must be text" }
+                elseif ($null -ne $body.datum_source -and -not ($body.datum_source -is [string])) { $why = "datum_source must be text" }
                 elseif ($null -ne $body.nozzles -and -not ($body.nozzles -is [System.Management.Automation.PSCustomObject])) { $why = "nozzles must be an object keyed by nozzle number" }
                 elseif ($null -ne $bcc -and -not ((Test-FiniteNumber $bcc.x_mm 1000) -and (Test-FiniteNumber $bcc.y_mm 1000))) { $why = "bottom_camera_center needs x_mm and y_mm as finite numbers within 1000 mm" }
                 elseif ($null -ne $tl -and -not ((Test-FiniteNumber $tl.x_mm 1000) -and (Test-FiniteNumber $tl.y_mm 1000))) { $why = "top_link needs x_mm and y_mm as finite numbers within 1000 mm" }
@@ -13237,6 +13436,10 @@ while ($listener.IsListening) {
                 if (([string]$body.record_id).Trim()) { $rid = ([string]$body.record_id).Trim() }
                 $did = $null
                 if ($body.datum_id) { $did = [string]$body.datum_id }
+                # H3 (2026-11-11): the centre keeps the datum the measurement session ran under (its id, which must stay: it is the SESSION's datum and not necessarily the
+                # one in force now) and, when the body names it, that datum's source. Neither is taken from the machine's datum in force.
+                $dsrc = $null
+                if ($body.datum_source) { $dsrc = [string]$body.datum_source }
                 $applied = @()
                 # P1 (2026-11-11), the audit of this route: it replaces what the listed nozzles hold, which is the point of a new measurement, but
                 # it did so without saying that it replaced a MEASUREMENT or an operator's own figure (calibrated, or a source that is not the
@@ -13271,7 +13474,7 @@ while ($listener.IsListening) {
                 }
                 if ($null -ne $bcc) {
                     Add-Member -InputObject $data -NotePropertyName bottom_camera_center -NotePropertyValue ([ordered]@{
-                        x_mm = [double]$bcc.x_mm; y_mm = [double]$bcc.y_mm; set_by_operator = $true; frame = "nozzle_1"; datum_id = $did; source = $rid
+                        x_mm = [double]$bcc.x_mm; y_mm = [double]$bcc.y_mm; set_by_operator = $true; frame = "nozzle_1"; datum_id = $did; datum_source = $dsrc; source = $rid
                     }) -Force
                 }
                 if ($null -ne $tl) {
@@ -13325,6 +13528,12 @@ while ($listener.IsListening) {
                 if (-not $nz -or -not ((Test-FiniteNumber $nz.offset_x_mm 1000) -and (Test-FiniteNumber $nz.offset_y_mm 1000))) { Send-Refusal "Nozzle $noz has no offset in nozzle-calibration.json"; continue }
                 $zSteps = [int]$nz.focus_z_steps
                 $nozCalibrated = ($nz.calibrated -eq $true)
+                # H3 (2026-11-11): which frame the centre was taught in, against the datum in force, worked out BEFORE anything moves and carried by the answer
+                # (bottom_cam_frame: frame same | other | unsigned | no_datum, how, why and a Persian sentence). SHOWN, never a refusal: the route moves exactly as it did, a
+                # centre of another frame is not clamped, refused or shifted (the page asks its question before calling this). A centre with no stamp is «unsigned»
+                # and used as it is. No motion gate is added or removed by this line. Get-BottomCamFrame, and the comment above it, say what a verdict does not mean.
+                $bcNow = Get-DatumInForce
+                $bcFrame = Get-BottomCamFrame $cam $bcNow.id $bcNow.source
                 # Plan step 9 (review, blocking): a restarted head refuses the Z lowering that this route is for (Move-NozzleZ
                 # refuses it too, but only after the gantry has moved and the light has come on). For a calibrated nozzle
                 # the route is therefore refused here, before any motion, with the head's reason; nothing is sent. An
@@ -13409,7 +13618,11 @@ while ($listener.IsListening) {
                     $machineState.last = "Positioned Nozzle $noz ($letter) above Bottom Camera - Z NOT lowered (nozzle not calibrated)"
                 }
                 Sync-Hardware-State
-                Send-Json $machineState
+                # H3: the state, as it always was, with the centre's frame beside it (a copy, so the verdict is never kept in the machine's own state).
+                $bcAnswer = @{}
+                foreach ($bcKey in $machineState.Keys) { $bcAnswer[$bcKey] = $machineState[$bcKey] }
+                $bcAnswer.bottom_cam_frame = $bcFrame
+                Send-Json $bcAnswer
                 continue
             }
 
@@ -13419,6 +13632,11 @@ while ($listener.IsListening) {
             # it refuses when there is no file, or one it cannot read, instead of writing a file
             # holding nothing but the centre over it; and it assigns through Add-Member, because
             # assigning a property a parsed file does not have throws.
+            # H3 (2026-11-11): it stamps the centre with the datum in force, its id AND its source (datum_source), which the frame verdict (Get-BottomCamFrame) reads
+            # through the one shared comparison. Moves nothing, energises nothing and sends nothing to a board. ⚠ A stamp says which frame the centre was taught in, not
+            # that it is right; «same frame» is the same Home corner, whose repeatability is NOT MEASURED. Residuals, restated:
+            # the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit;
+            # racking (Y1 against Y2) undetected; each vendor board acknowledges nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
             if ($urlPath -eq "/api/calibration/set-cam-center") {
                 $curX = [double]$machineState.x
                 $curY = [double]$machineState.y
@@ -13431,6 +13649,7 @@ while ($listener.IsListening) {
                 [void](Convert-CalibToNozzle1Frame $cdata)
                 Add-Member -InputObject $cdata -NotePropertyName bottom_camera_center -NotePropertyValue ([ordered]@{
                     x_mm = $curX; y_mm = $curY; set_by_operator = $true; frame = "nozzle_1"; datum_id = $machineState.datum_id
+                    datum_source = $(if ([string]$machineState.datum_source -ne "") { [string]$machineState.datum_source } else { $null })
                 }) -Force
                 Add-Member -InputObject $cdata -NotePropertyName last_updated -NotePropertyValue ((Get-Date).ToString("o")) -Force
                 $why = Write-CalibFile $cdata

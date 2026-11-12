@@ -782,6 +782,14 @@ $t0 = [double]$script:now
 $bc = Invoke-Route '/api/calibration/move-to-bottom-cam' @{ nozzle = '1' }
 Check ($null -ne $bc -and [string]$bc.code -eq 'head_rebooted' -and [string]$bc.error -match '^The head board restarted') "the bottom-camera route, for a calibrated nozzle, is refused with head_rebooted while the head has restarted"
 Check ((Board-Frames $t0).Count -eq 0 -and @(Zmc-Calls $t0 | Where-Object { $_.e -like 'ZMC:MOVE(*' }).Count -eq 0) "...and before any motion: no gantry move, no light, no head frame"
+Check ($null -ne $bc -and $null -eq $bc.bottom_cam_frame) "(H3) ...and the refusal carries no frame verdict (the centre here has no datum_id, so it is UNSIGNED, which is shown on a move that is made and never refuses one)"
+# (H3) the same centre, no stamp on it, a datum in force and the head fine: the move is made and the answer says UNSIGNED (not another frame, not a refusal)
+Reset-Case
+$machineState.datum_set = $true; $machineState.datum_id = "sh-0123456789"; $machineState.datum_source = "switch_home"
+$t0 = [double]$script:now
+$bc = Invoke-Route '/api/calibration/move-to-bottom-cam' @{ nozzle = '1' }
+Check ($null -ne $bc -and [string]$bc.code -ne 'head_rebooted' -and $null -eq $bc.error -and [string]$bc.bottom_cam_frame.frame -ceq 'unsigned' -and -not [bool]$bc.bottom_cam_frame.other) "(H3) a centre with no datum_id under a home-switch datum: the move is not refused and the verdict says unsigned"
+$machineState.datum_set = $false; $machineState.datum_id = ""; $machineState.datum_source = ""
 
 # --- 21. Nothing the tick or the supervision runs emits to the pipeline (the rule for every path to a stop) -------
 Reset-Case

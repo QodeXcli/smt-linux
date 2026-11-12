@@ -114,6 +114,111 @@ const handCompared = outside.map((l, i) => ({ l, i })).filter(x => idCmpA.test(x
 report('A: no other code of the page compares two datum ids with === or !== (they ask the DFR block)' + (handCompared.length ? ': ' + handCompared.join(' || ') : ''), handCompared.length === 0);
 report('A: the page uses the shared comparison in its consumers (the feeders card, the guide, the reach check, the coverage table, the run plan)', (html.match(/datumFrameVerdict\(|datumSameFrame\(/g) || []).length >= 8, String((html.match(/datumFrameVerdict\(|datumSameFrame\(/g) || []).length));
 
+// ============================== A2. the bottom camera centre's frame (the BCF block, H3, 2026-11-11) ==============================
+// The centre is a gantry coordinate taught in a frame. bcfFrame reads the stamp the SERVER wrote, through the ONE comparison above, and is held to the same rows as the server's
+// Get-BottomCamFrame (fixture.centre_cases). A centre with NO stamp is UNSIGNED (shown, used as it is), not «other», though the shared verdict says other_source for a record with no id.
+// ⚠ Not a safety function. Residuals, restated: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or drive-enforced travel limit; racking
+// undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven. «Same frame» is the same Home corner: whether Home's repeatability is measured is the
+// Feeders card's to say, and this block neither claims it measured nor claims it not (its note points there; the status line carries the card's own sentence when it has it).
+const a2b0 = html.indexOf('// === BCF BEGIN ===');
+const a2b1 = html.indexOf('// === BCF END ===');
+report('A2: the BCF block is in the page, once each marker, after the DFR block', a2b0 > d1 && a2b1 > a2b0 && html.indexOf('// === BCF BEGIN ===', a2b0 + 1) < 0 && html.indexOf('// === BCF END ===', a2b1 + 1) < 0);
+const a2BcfSrc = html.slice(a2b0, a2b1 + '// === BCF END ==='.length);
+const a2Hit = FORBIDDEN.exec(strip(a2BcfSrc));
+report('A2: by its text the BCF block names no page global, no network, no clock, no storage, no random, no dialog', a2Hit === null, a2Hit ? a2Hit[0] : '');
+const a2bcfCtx = vm.createContext({});
+let BCF = null;
+try {
+  vm.runInContext(dfr, a2bcfCtx);
+  vm.runInContext(a2BcfSrc, a2bcfCtx);
+  BCF = vm.runInContext('({ bcfText, bcfFrame, bcfCentreFa, bcfCentreWithFa, bcfNowFa, bcfStatusFa, bcfStatusOfData, bcfAskFa, BCF_HOME_NOTE_FA, BCF_RETEACH_FA, datumSourceFa })', a2bcfCtx);
+} catch (e) { report('A2: the BCF block runs in an empty context together with the DFR block', false, String(e)); }
+if (!BCF) done();
+report('A2: the BCF block runs in an empty context together with the DFR block (it needs nothing else)', typeof BCF.bcfFrame === 'function' && typeof BCF.bcfAskFa === 'function' && typeof BCF.BCF_HOME_NOTE_FA === 'string');
+const a2cc = fixture.centre_cases;
+report(`A2: the shared fixture has its centre rows: ${a2cc.length}`, Array.isArray(a2cc) && a2cc.length >= 14);
+const a2badC = [];
+for (const c of a2cc) {
+  for (const variant of ['as is', 'undefined for null']) {
+    const u = v => (variant === 'as is' ? v : (v === null ? undefined : v));
+    const v = BCF.bcfFrame({ x_mm: 1, y_mm: 2, datum_id: u(c.centre_id), datum_source: u(c.centre_source) }, u(c.now_id), u(c.now_source));
+    if (!(v.frame === c.frame && v.how === c.how && v.same === c.same && v.other === c.other && v.unsigned === c.unsigned)) a2badC.push(`${c.name} [${variant}] (got ${v.frame}/${v.how})`);
+  }
+}
+report('A2: bcfFrame answers every centre row of the shared table as the table says (null and undefined are the same thing)' + (a2badC.length ? ': ' + a2badC.join('; ') : ''), a2badC.length === 0);
+report('A2: the table covers every centre frame: same, other, unsigned and no_datum', [...new Set(a2cc.map(c => c.frame))].sort().join(',') === 'no_datum,other,same,unsigned');
+const a2rawV = DFR.datumFrameVerdict('', '', 'sh-fedcba9876', 'switch_home');
+const a2unsV = BCF.bcfFrame({ x_mm: 1, y_mm: 2 }, 'sh-fedcba9876', 'switch_home');
+report('A2: a centre with NO stamp: the shared verdict says other_source, the centre\'s own verdict says UNSIGNED (not other, not same): handled explicitly, never refused on .other',
+  a2rawV.other === true && a2rawV.how === 'other_source' && a2unsV.frame === 'unsigned' && a2unsV.other === false && a2unsV.same === false && a2unsV.unsigned === true);
+report('A2: no centre object at all (null, undefined, a number) is unsigned, never an error', [null, undefined, 7, 'x'].every(c => BCF.bcfFrame(c, 'sh-fedcba9876', 'switch_home').frame === 'unsigned') && BCF.bcfFrame(null, '', '').frame === 'no_datum');
+const a2sn = fixture.source_names_fa;
+const a2badSn = a2sn.filter(r => BCF.datumSourceFa(r.source) !== r.fa || DFR.datumSourceFa(r.source) !== r.fa).map(r => String(r.source));
+report('A2: the page\'s Persian source words are the shared table\'s (the server\'s Get-DatumSourceFa is held to the same rows)', a2sn.length >= 6 && a2badSn.length === 0, a2badSn.join(', '));
+const a2stSame = BCF.bcfStatusFa({ x_mm: 1, y_mm: 2, set_by_operator: true, datum_id: 'sh-0123456789', datum_source: 'switch_home' }, 'sh-0123456789', 'switch_home');
+const a2stSameMark = BCF.bcfStatusFa({ x_mm: 1, y_mm: 2, set_by_operator: true, datum_id: '0a1b2c3d4e5f', datum_source: 'mark' }, '0a1b2c3d4e5f', 'mark');
+const a2stLegacy = BCF.bcfStatusFa({ x_mm: 1, y_mm: 2, set_by_operator: true, datum_id: '0a1b2c3d4e5f', datum_source: 'switch_home' }, 'sh-fedcba9876', 'switch_home');
+const a2stOther = BCF.bcfStatusFa({ x_mm: 1, y_mm: 2, set_by_operator: true, datum_id: 'sh-0123456789', datum_source: 'switch_home' }, 'sh-fedcba9876', 'switch_home');
+const a2stUns = BCF.bcfStatusFa({ x_mm: 1, y_mm: 2, set_by_operator: true }, 'sh-fedcba9876', 'switch_home');
+const a2stNo = BCF.bcfStatusFa({ x_mm: 1, y_mm: 2, set_by_operator: true, datum_id: 'sh-0123456789', datum_source: 'switch_home' }, '', '');
+const a2stNotSet = BCF.bcfStatusFa({ x_mm: 210, y_mm: 55, set_by_operator: false }, 'sh-fedcba9876', 'switch_home');
+const a2all = [a2stSame, a2stSameMark, a2stLegacy, a2stOther, a2stUns, a2stNo, a2stNotSet];
+report('A2: every status line is Persian, with no undefined, NaN or [object]', a2all.every(s => PERSIAN.test(s.text) && !BAD_WORDS.test(s.text)), a2all.map(s => s.text).filter(x => BAD_WORDS.test(x)).join(' | '));
+report('A2: the same frame is never said alone: with the home-switch datum the line also says «same frame» is the same Home corner and points to the Feeders card for whether Home\'s repeatability is measured (it claims neither), and the legacy id says «بدون امضا» besides',
+  a2stSame.text.includes('تکرارپذیری Home') && a2stSame.text.includes('کارت فیدرها') && a2stSame.text.includes('فرض نمی‌کند') && a2stSame.level === 'ok' && a2stLegacy.text.includes('تکرارپذیری Home') && a2stLegacy.text.includes('بدون امضا') && !a2stSameMark.text.includes('تکرارپذیری Home'));
+// the two sentences the server says too are the shared fixture's words
+report('A2: the re-teach sentence and the Home note are the shared fixture\'s words (bcf_texts_fa), the same ones the server says', fixture.bcf_texts_fa && BCF.BCF_RETEACH_FA === fixture.bcf_texts_fa.reteach && BCF.BCF_HOME_NOTE_FA === fixture.bcf_texts_fa.home_note && PERSIAN.test(BCF.BCF_RETEACH_FA));
+report('A2: the Home note default claims neither measured nor not measured (it points to the Feeders card), and it is in the line only for the home switches', a2stSame.text.includes(BCF.BCF_HOME_NOTE_FA) && !a2stSameMark.text.includes(BCF.BCF_HOME_NOTE_FA) && !BCF.BCF_HOME_NOTE_FA.includes('اندازه‌گیری نشده'));
+// with the Feeders card's own state-aware sentence (repeatFa) the line carries THAT, in place of the default note
+const a2Rep = 'تکرارپذیری Home اندازه‌گیری شد، روی ۵ ریست جدا: نمونهٔ جملهٔ کارت فیدرها.';
+const a2stRep = BCF.bcfStatusFa({ x_mm: 1, y_mm: 2, set_by_operator: true, datum_id: 'sh-0123456789', datum_source: 'switch_home' }, 'sh-0123456789', 'switch_home', a2Rep);
+const a2stRepMark = BCF.bcfStatusFa({ x_mm: 1, y_mm: 2, set_by_operator: true, datum_id: '0a1b2c3d4e5f', datum_source: 'mark' }, '0a1b2c3d4e5f', 'mark', a2Rep);
+const a2stRepBlank = BCF.bcfStatusFa({ x_mm: 1, y_mm: 2, set_by_operator: true, datum_id: 'sh-0123456789', datum_source: 'switch_home' }, 'sh-0123456789', 'switch_home', '   ');
+report('A2: given the Feeders card\'s sentence (repeatFa) the same-frame line under the home switches carries it instead of the default note; a mark never carries it; a blank one falls back to the default',
+  a2stRep.text.includes(a2Rep) && !a2stRep.text.includes(BCF.BCF_HOME_NOTE_FA) && !a2stRepMark.text.includes(a2Rep) && a2stRepBlank.text.includes(BCF.BCF_HOME_NOTE_FA));
+// the remedy is a RE-TEACH, said in words, in the unsigned line, the other-frame line and the question (every kind)
+const a2Re = BCF.BCF_RETEACH_FA;
+report('A2: the remedy is a RE-TEACH, not a bare «register again»: it says nozzle 1 must be centred on the image first and that the button REPLACES the saved centre with where the gantry stands, in the unsigned line, the other-frame line and the question of every kind',
+  a2Re.includes('نوک نازل ۱') && a2Re.includes('جایگزین می‌کند') && a2Re.includes('⌂ ثبت مرکز دوربین') && a2stUns.text.includes(a2Re) && a2stOther.text.includes(a2Re)
+    && ['move', 'wizard', 'offset'].every(k => BCF.bcfAskFa({ x_mm: 1, y_mm: 2, datum_id: 'sh-0123456789', datum_source: 'switch_home' }, 'sh-fedcba9876', 'switch_home', k, 3).includes(a2Re)));
+// the grammar: «بدون مهر قاب» already says «without», never «با بدون مهر قاب» and never «با «بدون مهر قاب»» (the guillemet form was left alive by a mutant of the unsigned line: BAD_WITH covers both)
+const BAD_WITH = /با\s*«?\s*بدون/;
+const a2noDatumUns = BCF.bcfStatusFa({ x_mm: 1, y_mm: 2, set_by_operator: true }, '', '');
+const a2noDatumSt = BCF.bcfStatusFa({ x_mm: 1, y_mm: 2, set_by_operator: true, datum_id: 'sh-0123456789', datum_source: 'switch_home' }, '', '');
+report('A2: with no datum in force an UNSIGNED centre reads «این مرکز بدون مهر قاب ثبت شده است» (not «با بدون مهر قاب»), a stamped one «با مرجع «id» (source)»; bcfCentreWithFa builds the clause per state',
+  a2noDatumUns.text.includes('این مرکز بدون مهر قاب ثبت شده است') && !BAD_WITH.test(a2noDatumUns.text) && a2noDatumSt.text.includes('این مرکز با مرجع «sh-0123456789» (Home روی سنسورها) ثبت شده است')
+    && BCF.bcfCentreWithFa({ datum_id: 'x', datum_source: 'mark' }) === 'با مرجع «x» (علامت مرجع)' && BCF.bcfCentreWithFa({}) === 'بدون مهر قاب' && BCF.bcfCentreWithFa(null) === 'بدون مهر قاب'
+    && [a2all, [a2noDatumUns, a2noDatumSt]].flat().every(s => !BAD_WITH.test(s.text)));
+report('A2: a question about an unsigned centre (never asked by the page, but built safely) has no «با بدون» either', !BAD_WITH.test(BCF.bcfAskFa({ x_mm: 1, y_mm: 2 }, 'sh-fedcba9876', 'switch_home', 'move', 3)));
+report('A2: the UNSIGNED status line itself (the one the operator sees on every file taught before H3) says «بدون مهر قاب است» and never puts «با» in front of it', a2stUns.frame === 'unsigned' && a2stUns.text.includes('بدون مهر قاب') && !BAD_WITH.test(a2stUns.text), a2stUns.text.slice(0, 120));
+// the calibration not read (or its read refused) is not «not set»
+const a2Nl = [null, undefined, {}, { nozzles: null }, { nozzles: 5 }, 'x', 7].map(d => BCF.bcfStatusOfData(d, 'sh-fedcba9876', 'switch_home'));
+const a2NlGood = BCF.bcfStatusOfData({ nozzles: { 1: {} }, bottom_camera_center: { x_mm: 1, y_mm: 2, set_by_operator: true, datum_id: 'sh-fedcba9876', datum_source: 'switch_home' } }, 'sh-fedcba9876', 'switch_home');
+const a2NlNoCentre = BCF.bcfStatusOfData({ nozzles: { 1: {} } }, 'sh-fedcba9876', 'switch_home');
+report('A2: a calibration that has not been read (null, undefined, no nozzles, not an object) is «not_loaded» (dim, says it is not known, and never «ثبت نشده است» alone, never «جای‌نگهدار»); a read file with no centre in it is «not_set»; a read file with a centre is judged',
+  a2Nl.every(s => s.frame === 'not_loaded' && s.level === 'dim' && PERSIAN.test(s.text) && !BAD_WORDS.test(s.text) && s.text.includes('خوانده نشده') && !s.text.includes('جای‌نگهدار') && !s.text.includes('هنوز ثبت نشده است'))
+    && a2NlNoCentre.frame === 'not_set' && a2NlGood.frame === 'same' && a2NlGood.level === 'ok', a2Nl.map(s => s.frame).join(','));
+report('A2: another frame is a warning that names both frames; an unsigned centre is shown as «بدون مهر قاب» and used as it is (a warning level, no «هشدار» of another frame); no datum and a placeholder are dim',
+  a2stOther.level === 'warn' && a2stOther.text.includes('هشدار') && a2stOther.text.includes('sh-0123456789') && a2stOther.text.includes('sh-fedcba9876') && a2stUns.level === 'warn' && a2stUns.text.includes('بدون مهر قاب') && a2stUns.text.includes('رد نمی‌شود') && !a2stUns.text.includes('هشدار')
+    && a2stNo.level === 'dim' && a2stNotSet.level === 'dim' && a2stNotSet.frame === 'not_set');
+const a2askOf = kind => BCF.bcfAskFa({ x_mm: 1, y_mm: 2, datum_id: 'sh-0123456789', datum_source: 'switch_home' }, 'sh-fedcba9876', 'switch_home', kind, 3);
+const a2askM = a2askOf('move'), a2askW = a2askOf('wizard'), a2askO = a2askOf('offset');
+report('A2: the question names both frames in Persian, says what «yes» does and what «cancel» does, and says nothing is clamped, shifted or refused',
+  [a2askM, a2askW, a2askO].every(a => PERSIAN.test(a) && !BAD_WORDS.test(a) && a.includes('sh-0123456789') && a.includes('sh-fedcba9876') && a.includes('اگر «تأیید»') && a.includes('لغو') && a.includes('Home روی سنسورها') && a.includes('⌂ ثبت مرکز دوربین'))
+    && a2askM.includes('E-Stop') && a2askW.includes('نازل 3') && a2askW.includes('ذخیره') && a2askO.includes('نازل 3') && a2askO.includes('محدود نمی‌شود') && !a2askO.includes('E-Stop'));
+// what «yes» does is SAID PER KIND (the three call sites each pass their own kind, scripts/test_vcal_page.mjs holds them to it): a move says where the gantry goes (centre MINUS the nozzle's
+// offset, not «exactly these coordinates») and writes nothing; the wizard says it moves there AND writes the offset; the hand save says it writes and moves nothing
+report('A2: the move question says the gantry goes to centre MINUS the nozzle\'s offset (not «exactly these coordinates») and says nothing is written; the wizard says it goes there and then works out and SAVES the offset; the offset question moves nothing',
+  a2askM.includes('مرکز منهای آفست نازل 3') && !a2askM.includes('دقیقاً با همین مختصات') && !a2askM.includes('حساب و ذخیره') && a2askM.includes('هیچ حرکتی انجام نمی‌شود')
+    && a2askW.includes('مرکز منهای آفست فعلی نازل 3') && a2askW.includes('حساب و ذخیره') && a2askW.includes('E-Stop') && !a2askW.includes('دقیقاً با همین مختصات')
+    && a2askO.includes('حساب و ذخیره') && !a2askO.includes('می‌رود') && !a2askO.includes('E-Stop') && a2askO.includes('چیزی ذخیره نمی‌شود'));
+report('A2: the three questions are three different texts (a move, a move and a write, a write)', new Set([a2askM, a2askW, a2askO]).size === 3);
+report('A2: the verdict and the sentences change nothing they are given and are the same twice', (() => {
+  const c = { x_mm: 1, y_mm: 2, datum_id: 'sh-0123456789', datum_source: 'switch_home' }; const before = JSON.stringify(c);
+  return JSON.stringify(BCF.bcfFrame(c, 'sh-fedcba9876', 'switch_home')) === JSON.stringify(BCF.bcfFrame(c, 'sh-fedcba9876', 'switch_home')) && BCF.bcfAskFa(c, 'sh-fedcba9876', 'switch_home', 'move', 1) === BCF.bcfAskFa(c, 'sh-fedcba9876', 'switch_home', 'move', 1) && JSON.stringify(c) === before;
+})());
+// the page code outside the DFR block compares no datum ids by hand (the rule of section A), BCF included: that test above scanned everything outside the DFR block
+
 // ============================== B. the pure part of the FRM block ==============================
 const f0 = html.indexOf('// === FRM PURE BEGIN ===');
 const f1 = html.indexOf('// === FRM PURE END ===');

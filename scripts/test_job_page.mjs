@@ -245,8 +245,11 @@ const impBlockText = (i0 >= 0 && i1 > i0) ? code.slice(i0, i1) : '';
 const outsideJob = (code.slice(0, j0) + code.slice(j1)).replace(histBlockText, '').replace(impBlockText, '').replace(/\/\/[^\n]*/g, '');
 const jobCalledOutside = uniq([...outsideJob.matchAll(/\b(job[A-Z][A-Za-z]*|JOB)\b/g)].map(m => m[1]).filter(n => blockNames.includes(n))).sort();
 // (Before S4 `JOB` was an eighth name here: the old import cleared JOB.slot from outside. That now happens in impReplace, which the IMP block's own pin below holds to its names.)
-report('B: the only names of the block that code outside it uses are the seven the hooks need: ' + jobCalledOutside.join(', '),
-  JSON.stringify(jobCalledOutside) === JSON.stringify(['jobFrameStateNow', 'jobOnFrameChecks', 'jobOnStatus', 'jobRenderFrame', 'jobStart', 'jobTeachFrame', 'jobUseGate'].sort()));
+// H3 (2026-11-11): jobRepeatNow is the eighth, deliberately: the bottom camera's status line (the BCF block, renderBcfStatus) says about Home's repeatability exactly what the Feeders card's
+// origin chip says (measured or not, and on how many Resets), by calling this ONE read-only function instead of keeping a second copy of the sentence that could drift from the first.
+// It reads FRM.view and changes nothing; the BCF block calls it behind a typeof test and a try, so the line still draws if the name is ever gone.
+report('B: the only names of the block that code outside it uses are the eight the hooks need (jobRepeatNow is the bottom camera line\'s, read-only): ' + jobCalledOutside.join(', '),
+  JSON.stringify(jobCalledOutside) === JSON.stringify(['jobFrameStateNow', 'jobOnFrameChecks', 'jobOnStatus', 'jobRenderFrame', 'jobRepeatNow', 'jobStart', 'jobTeachFrame', 'jobUseGate'].sort()));
 const histUses = uniq([...histBlockText.replace(/\/\/[^\n]*/g, '').matchAll(/\b(job[A-Z][A-Za-z]*|JOB)\b/g)].map(m => m[1]).filter(n => blockNames.includes(n))).sort();
 report('B: the HIST block (the history card) uses only these names of the JOB block, all of them the ones that put a saved job on the page the way «بارگذاری کار ذخیره‌شده» does and take the job bar\'s own lock: ' + histUses.join(', '),
   histBlockText !== '' && JSON.stringify(histUses) === JSON.stringify(['JOB', 'jobApply', 'jobAutosave', 'jobBannerSet', 'jobDirtyNow', 'jobFetchWorking', 'jobIdle', 'jobLabelFa', 'jobListHas', 'jobPageHasWork', 'jobPickerRefresh', 'jobReadList', 'jobRenderState', 'jobRevFromList', 'jobSnapshot', 'jobWhenFa'].sort()));

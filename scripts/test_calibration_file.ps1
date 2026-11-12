@@ -804,6 +804,319 @@ $script:sent.Clear()
 $r = Invoke-Handler $bottomCamBody @{ nozzle = "3" }
 Check ($r.error -like "Bottom camera centre not set*" -and $script:sent.Count -eq 0) "move-to-bottom-cam with no file refuses as before"
 
+# --- H3 (2026-11-11): the bottom camera's centre carries the frame it was taught in ------------------------------------------------------------------------------
+# «A position he saved stays until he changes or recalibrates it»: the centre is a gantry coordinate that belongs to the frame (the datum) it was taught in, and every
+# nozzle's offset is worked out from it. set-cam-center and apply-offsets stamped it; the page's whole-file save (/api/calibration/save) did not, so a centre could be
+# re-saved, or a stale tab could write an old one back, with no frame on it. Now the SERVER stamps it, once, in the save, and only when the centre's numbers change.
+# The verdict is SHOWN, never a refusal (move-to-bottom-cam moves exactly as it did and carries the verdict in its answer); a centre with NO stamp is «unsigned», allowed
+# and shown, not «another frame» (Get-DatumFrameVerdict says other_source for a record with no id; Get-BottomCamFrame handles that first). One shared comparison.
+# ⚠ Not a safety function. Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller-
+# or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is
+# unproven. «Same frame» is the same Home corner: its repeatability is NOT MEASURED.
+$h3Fixture = (Get-FileText (Join-Path $PSScriptRoot "fixtures/datum_frame_cases.json")) | ConvertFrom-Json
+$h3Persian = '[؀-ۿ]'
+
+# (a) the pure verdict, against the shared table (the page's twin, bcfFrame, is run against the same rows by scripts/test_frame_page.mjs)
+$h3Cases = @($h3Fixture.centre_cases)
+Check ($h3Cases.Count -ge 14) ("(H3) the shared table has its centre rows: " + $h3Cases.Count)
+$h3Bad = @()
+foreach ($hc in $h3Cases) {
+    $hcentre = [pscustomobject]@{ x_mm = 1.0; y_mm = 2.0; datum_id = $hc.centre_id; datum_source = $hc.centre_source }
+    $hv = Get-BottomCamFrame $hcentre ([string]$hc.now_id) ([string]$hc.now_source)
+    $hok = ($hv.frame -ceq [string]$hc.frame -and $hv.how -ceq [string]$hc.how -and [bool]$hv.same -eq [bool]$hc.same -and [bool]$hv.other -eq [bool]$hc.other -and [bool]$hv.unsigned -eq [bool]$hc.unsigned)
+    if (-not $hok) { $h3Bad += ($hc.name + " (got " + $hv.frame + "/" + $hv.how + ")") }
+    if ([string]$hv.frame_fa -notmatch $h3Persian -or [string]$hv.frame_fa -match 'undefined|NaN|\[object') { $h3Bad += ($hc.name + " (its Persian sentence is missing or broken)") }
+}
+Check ($h3Bad.Count -eq 0) ("(H3) Get-BottomCamFrame answers every centre row of the shared table as the table says" + $(if ($h3Bad.Count -gt 0) { ": " + ($h3Bad -join "; ") } else { "" }))
+# ...and never says «other» of a centre with no stamp, which is what Get-DatumFrameVerdict says of it (the decided legacy rule)
+$h3Raw = Get-DatumFrameVerdict "" "" "sh-fedcba9876" "switch_home"
+$h3Unsigned = Get-BottomCamFrame ([pscustomobject]@{ x_mm = 1.0; y_mm = 2.0 }) "sh-fedcba9876" "switch_home"
+Check ($h3Raw.other -eq $true -and $h3Raw.how -eq "other_source" -and $h3Unsigned.other -eq $false -and $h3Unsigned.frame -eq "unsigned" -and $h3Unsigned.unsigned -eq $true -and $h3Unsigned.same -eq $false) "(H3) a centre with no stamp: the shared verdict says other_source, and the centre's own verdict says UNSIGNED (not other, not same) - handled explicitly, not refused on .other"
+$h3NoCentre = Get-BottomCamFrame $null "sh-fedcba9876" "switch_home"
+Check ($h3NoCentre.frame -eq "unsigned" -and $h3NoCentre.other -eq $false) "(H3) no centre object at all is unsigned, never another frame (and never an error)"
+$h3Same = Get-BottomCamFrame ([pscustomobject]@{ x_mm = 1.0; y_mm = 2.0; datum_id = "sh-0123456789"; datum_source = "switch_home" }) "sh-0123456789" "switch_home"
+Check ($h3Same.frame_fa -like "*تکرارپذیری Home*" -and $h3Same.frame_fa -like "*فرض نمی‌کند*") "(H3) the same frame is never said alone: with the home-switch datum the sentence also says «same frame» is the same Home corner and does not assume Home's repeatability is measured"
+$h3SameMark = Get-BottomCamFrame ([pscustomobject]@{ x_mm = 1.0; y_mm = 2.0; datum_id = "0a1b2c3d4e5f"; datum_source = "mark" }) "0a1b2c3d4e5f" "mark"
+Check ($h3SameMark.frame -eq "same" -and $h3SameMark.frame_fa -notlike "*تکرارپذیری Home*") "(H3) the Home caveat is about the home switches only: a mark in the same event is the same frame without it"
+$h3Other = Get-BottomCamFrame ([pscustomobject]@{ x_mm = 1.0; y_mm = 2.0; datum_id = "sh-0123456789"; datum_source = "switch_home" }) "sh-fedcba9876" "switch_home"
+Check ($h3Other.frame -eq "other" -and $h3Other.frame_fa -like "*sh-0123456789*" -and $h3Other.frame_fa -like "*sh-fedcba9876*" -and $h3Other.frame_fa -like "*رد نشد*") "(H3) another frame is named in Persian with BOTH ids, and the sentence says the move was not refused"
+$h3Names = @($h3Fixture.source_names_fa)
+$h3NameBad = @($h3Names | Where-Object { (Get-DatumSourceFa ([string]$_.source)) -cne [string]$_.fa })
+Check ($h3Names.Count -ge 6 -and $h3NameBad.Count -eq 0) "(H3) the server's Persian source words are the table's (the page's datumSourceFa is held to the same rows)"
+# the same function twice answers the same, and it changes nothing it was given
+$h3C = [pscustomobject]@{ x_mm = 1.0; y_mm = 2.0; datum_id = "sh-0123456789"; datum_source = "switch_home" }
+$h3Before = $h3C | ConvertTo-Json -Compress
+$h3V1 = Get-BottomCamFrame $h3C "sh-fedcba9876" "switch_home"
+$h3V2 = Get-BottomCamFrame $h3C "sh-fedcba9876" "switch_home"
+Check (($h3V1 | ConvertTo-Json -Compress) -ceq ($h3V2 | ConvertTo-Json -Compress) -and ($h3C | ConvertTo-Json -Compress) -ceq $h3Before) "(H3) the verdict is pure: the same answer twice, and the centre it was given is unchanged"
+
+# the datum in force is the one the server says is SET: datum_id alone names a datum that WAS in force (the server never clears it, a STOP only sets datum_set false)
+$machineState.datum_set = $true; $machineState.datum_id = "sh-aaaaaaaaaa"; $machineState.datum_source = "switch_home"
+$h3In = Get-DatumInForce
+Check ($h3In.id -ceq "sh-aaaaaaaaaa" -and $h3In.source -ceq "switch_home") "(H3) Get-DatumInForce: with datum_set true the datum in force is machineState's id and source"
+$machineState.datum_set = $false
+$h3In = Get-DatumInForce
+Check ($h3In.id -ceq "" -and $h3In.source -ceq "" -and [string]$machineState.datum_id -ceq "sh-aaaaaaaaaa") "(H3) Get-DatumInForce: with datum_set false NO datum is in force, although machineState still holds the old id (the server never clears it)"
+$machineState.datum_set = $true
+# the two sentences the server and the page both say are the fixture's (the page's twins are held to the same rows by scripts/test_frame_page.mjs)
+Check ((Get-BcfReteachFa) -ceq [string]$h3Fixture.bcf_texts_fa.reteach -and (Get-BcfHomeNoteFa) -ceq [string]$h3Fixture.bcf_texts_fa.home_note) "(H3) the re-teach sentence and the Home note are the shared fixture's words (bcf_texts_fa)"
+$h3ReUns = Get-BottomCamFrame ([pscustomobject]@{ x_mm = 1.0; y_mm = 2.0 }) "sh-fedcba9876" "switch_home"
+$h3ReOth = Get-BottomCamFrame ([pscustomobject]@{ x_mm = 1.0; y_mm = 2.0; datum_id = "sh-0123456789"; datum_source = "switch_home" }) "sh-fedcba9876" "switch_home"
+Check ($h3ReUns.frame_fa -like ("*" + [string]$h3Fixture.bcf_texts_fa.reteach + "*") -and $h3ReOth.frame_fa -like ("*" + [string]$h3Fixture.bcf_texts_fa.reteach + "*")) "(H3) the remedy in the unsigned and the other-frame sentences is a RE-TEACH (nozzle 1 centred first, the button REPLACES the saved centre with where the gantry stands), not a bare «register again»"
+Check ($h3ReUns.frame_fa -like "*جایگزین می‌کند*" -and $h3ReUns.frame_fa -like "*نوک نازل ۱*" -and $h3ReOth.frame_fa -like "*جایگزین می‌کند*") "(H3) ...and it says in words that the saved centre is replaced and that nozzle 1 must be on the centre first"
+Check ($h3ReOth.frame_fa -like "*مرکز منهای آفست نازل*" -and $h3ReOth.frame_fa -notlike "*با همین مختصات حرکت کرد*") "(H3) the other-frame sentence says the gantry went to centre MINUS the nozzle's offset, not «to exactly these coordinates»"
+Check ($h3Same.frame_fa -like ("*" + [string]$h3Fixture.bcf_texts_fa.home_note + "*") -and $h3SameMark.frame_fa -notlike "*کارت فیدرها*") "(H3) the Home note is the shared sentence (it points to the Feeders card for whether Home's repeatability is measured; it does not claim either), and only for the home switches"
+$h3Legacy = Get-BottomCamFrame ([pscustomobject]@{ x_mm = 1.0; y_mm = 2.0; datum_id = "0a1b2c3d4e5f"; datum_source = "switch_home" }) "sh-fedcba9876" "switch_home"
+Check ($h3Legacy.frame -eq "same" -and $h3Legacy.unsigned -eq $true -and $h3ReUns.unsigned -eq $true -and $h3Legacy.how -eq "same_unsigned" -and $h3ReUns.how -eq "unstamped" -and $h3Legacy.frame_fa -like "*غیر از «بدون مهر قاب»*") "(H3) 'unsigned' is true both for a legacy id (frame same, how same_unsigned) and for a centre with no stamp (frame unsigned, how unstamped): the two are told apart by frame/how, and the legacy sentence says it is NOT the no-stamp case"
+
+# (b) set-cam-center stamps the id AND the source
+Reset-Files
+$null = Invoke-Handler $getBody
+$machineState.datum_set = $true; $machineState.datum_id = "sh-aaaaaaaaaa"; $machineState.datum_source = "switch_home"; $machineState.x = 205.125; $machineState.y = 58.5
+$r = Invoke-Handler $camCenterBody
+$f = Read-Json $calibFile
+Check ($r.success -and $f.bottom_camera_center.datum_id -ceq "sh-aaaaaaaaaa" -and $f.bottom_camera_center.datum_source -ceq "switch_home" -and (Near $f.bottom_camera_center.x_mm 205.125)) "(H3) set-cam-center stores the datum in force: its id and its source"
+$machineState.datum_source = ""
+$r = Invoke-Handler $camCenterBody
+$f = Read-Json $calibFile
+Check ($r.success -and $f.bottom_camera_center.datum_id -ceq "sh-aaaaaaaaaa" -and $null -eq $f.bottom_camera_center.datum_source) "(H3) set-cam-center with no source known stores no source (null), not an empty text"
+$machineState.datum_source = "switch_home"
+$null = Invoke-Handler $camCenterBody
+
+# (c) the save stamps the centre, once, on the server
+function Send-H3Save([scriptblock]$h3Mutate) {
+    $h3Body = Read-Json $calibFile
+    & $h3Mutate $h3Body
+    return (Invoke-Handler $saveBody @{} ($h3Body | ConvertTo-Json -Depth 8))
+}
+$nozBefore = (Read-Json $calibFile).nozzles | ConvertTo-Json -Depth 8 -Compress
+# c1: the page rewrote the centre as a NEW object with no stamp, same numbers, after a Reset to another frame: the stored stamp stays
+$machineState.datum_id = "sh-bbbbbbbbbb"
+$r = Send-H3Save { param($b) $b.bottom_camera_center = [pscustomobject]@{ x_mm = [double]$b.bottom_camera_center.x_mm; y_mm = [double]$b.bottom_camera_center.y_mm; set_by_operator = $true } }
+$f = Read-Json $calibFile
+Check ($r.success -and $r.centre_stamp.action -eq "kept" -and $f.bottom_camera_center.datum_id -ceq "sh-aaaaaaaaaa" -and $f.bottom_camera_center.datum_source -ceq "switch_home") "(H3) a save whose centre has the same numbers and NO stamp (the page's own rewrite) keeps the stored stamp: a page that omits the field cannot erase it, and a new datum in force does not re-stamp it"
+Check ((($f.nozzles | ConvertTo-Json -Depth 8 -Compress) -ceq $nozBefore)) "(H3) the stamping touches the centre only: every nozzle is as it was"
+# c2: a forged stamp (the datum in force now) on unchanged numbers is ignored
+$r = Send-H3Save { param($b) $b.bottom_camera_center | Add-Member -NotePropertyName datum_id -NotePropertyValue "sh-bbbbbbbbbb" -Force; $b.bottom_camera_center | Add-Member -NotePropertyName datum_source -NotePropertyValue "mark" -Force }
+$f = Read-Json $calibFile
+Check ($r.success -and $r.centre_stamp.action -eq "kept" -and $f.bottom_camera_center.datum_id -ceq "sh-aaaaaaaaaa" -and $f.bottom_camera_center.datum_source -ceq "switch_home") "(H3) a forged stamp on unchanged numbers is ignored: the stored one stays (a page that forges the field cannot invent a frame)"
+$r = Send-H3Save { param($b) $b.bottom_camera_center | Add-Member -NotePropertyName datum_id -NotePropertyValue ([pscustomobject]@{ a = 1 }) -Force }
+$f = Read-Json $calibFile
+Check ($r.success -and $r.centre_stamp.action -eq "kept" -and $f.bottom_camera_center.datum_id -ceq "sh-aaaaaaaaaa") "(H3) a stamp of the wrong type on unchanged numbers is ignored the same way"
+# c3: changed numbers and no stamp: stamped with the datum in force NOW (id and source), by the server
+$r = Send-H3Save { param($b) $b.bottom_camera_center = [pscustomobject]@{ x_mm = [double]$b.bottom_camera_center.x_mm + 1.5; y_mm = [double]$b.bottom_camera_center.y_mm; set_by_operator = $true } }
+$f = Read-Json $calibFile
+Check ($r.success -and $r.centre_stamp.action -eq "stamped" -and $r.centre_stamp.datum_id -ceq "sh-bbbbbbbbbb" -and $f.bottom_camera_center.datum_id -ceq "sh-bbbbbbbbbb" -and $f.bottom_camera_center.datum_source -ceq "switch_home" -and (Near $f.bottom_camera_center.x_mm 206.625)) "(H3) a save whose centre CHANGED is stamped by the server with the datum in force (id and source)"
+Check ($machineState.last -like "*bottom camera centre stamped with datum sh-bbbbbbbbbb*") "(H3) the stamp is named in the machine's last message"
+# c4: a stale tab: OLD numbers carrying the OLD stamp over a newer centre: stored unsigned, never stamped current
+$r = Send-H3Save { param($b) $b.bottom_camera_center = [pscustomobject]@{ x_mm = 205.125; y_mm = 58.5; set_by_operator = $true; datum_id = "sh-aaaaaaaaaa"; datum_source = "switch_home" } }
+$f = Read-Json $calibFile
+Check ($r.success -and $r.centre_stamp.action -eq "cleared" -and $null -eq $f.bottom_camera_center.datum_id -and $null -eq $f.bottom_camera_center.datum_source -and (Near $f.bottom_camera_center.x_mm 205.125)) "(H3) a stale tab (old numbers with the OLD stamp over a newer centre) is stored UNSIGNED: it is never stamped as current, and its numbers are not refused or changed"
+Check ($machineState.last -like "*bottom camera centre stored UNSIGNED*") "(H3) ...and the last message says the centre was stored unsigned"
+# c5: changed numbers carrying the STORED stamp: a stale tab (it loaded the stored centre, then another tab re-taught it under the SAME frame, then a Reset made another frame the
+# datum in force) or a hand-made request. The server cannot vouch for it, so it is stored UNSIGNED, never stamped with the datum in force now: C1 was taught in the old frame, and
+# stamping it with the new one would make it read as «same frame» and silence the one question this stamp exists for.
+$null = Invoke-Handler $camCenterBody
+$h3Stored = (Read-Json $calibFile).bottom_camera_center
+$machineState.datum_id = "sh-cccccccccc"
+$r = Send-H3Save { param($b) $b.bottom_camera_center | Add-Member -NotePropertyName y_mm -NotePropertyValue ([double]$b.bottom_camera_center.y_mm - 2.0) -Force }
+$f = Read-Json $calibFile
+Check ($h3Stored.datum_id -ceq "sh-bbbbbbbbbb" -and $r.success -and $r.centre_stamp.action -eq "cleared" -and $null -eq $f.bottom_camera_center.datum_id -and $null -eq $f.bottom_camera_center.datum_source -and (Near $f.bottom_camera_center.y_mm ([double]$h3Stored.y_mm - 2.0))) "(H3) changed numbers on a copy that carries the STORED stamp (a stale tab, or a hand-made request) are stored UNSIGNED, never stamped with the datum in force now; the numbers are saved as sent"
+Check ($machineState.last -like "*bottom camera centre stored UNSIGNED*") "(H3) ...and the last message says the centre was stored unsigned"
+# the same with the stale copy's own stamp being ANOTHER one, and with only a source on it: any stamp on a changed centre is a copy, not a re-teach
+$null = Invoke-Handler $camCenterBody
+$r = Send-H3Save { param($b) $b.bottom_camera_center | Add-Member -NotePropertyName x_mm -NotePropertyValue ([double]$b.bottom_camera_center.x_mm + 3.0) -Force; $b.bottom_camera_center | Add-Member -NotePropertyName datum_id -NotePropertyValue "sh-zzzzzzzzzz" -Force }
+$f = Read-Json $calibFile
+Check ($r.success -and $r.centre_stamp.action -eq "cleared" -and $null -eq $f.bottom_camera_center.datum_id) "(H3) a changed centre carrying ANOTHER id than the stored one is stored unsigned (the old stale-tab rule, unchanged)"
+$null = Invoke-Handler $camCenterBody
+$r = Send-H3Save { param($b) $b.bottom_camera_center = [pscustomobject]@{ x_mm = [double]$b.bottom_camera_center.x_mm + 3.0; y_mm = [double]$b.bottom_camera_center.y_mm; set_by_operator = $true; datum_source = "switch_home" } }
+$f = Read-Json $calibFile
+Check ($r.success -and $r.centre_stamp.action -eq "cleared" -and $null -eq $f.bottom_camera_center.datum_id -and $null -eq $f.bottom_camera_center.datum_source) "(H3) a changed centre carrying ONLY a source is also a copy: stored unsigned (a source alone is a stamp on it)"
+# ...while a re-teach, which is what the page always sends (a NEW centre object with no stamp), is stamped with the datum in force
+$r = Send-H3Save { param($b) $b.bottom_camera_center = [pscustomobject]@{ x_mm = [double]$b.bottom_camera_center.x_mm + 3.0; y_mm = [double]$b.bottom_camera_center.y_mm; set_by_operator = $true } }
+$f = Read-Json $calibFile
+Check ($r.success -and $r.centre_stamp.action -eq "stamped" -and $f.bottom_camera_center.datum_id -ceq "sh-cccccccccc" -and $f.bottom_camera_center.datum_source -ceq "switch_home") "(H3) a changed centre with NO stamp (a re-teach: the page's own new object) is stamped with the datum in force"
+# c6: changed while NO datum is in force: no frame to claim, stored unsigned. Two ways to have none: the id is empty (never had one), or datum_set is false while the id is
+# still there (a STOP, a Disarm or a ZMC reconnect only set datum_set false: the server never clears the id, so the id alone would be a datum that WAS in force)
+$machineState.datum_id = ""; $machineState.datum_source = ""
+$r = Send-H3Save { param($b) $b.bottom_camera_center = [pscustomobject]@{ x_mm = 210.0; y_mm = 60.0; set_by_operator = $true } }
+$f = Read-Json $calibFile
+Check ($r.success -and $r.centre_stamp.action -eq "unsigned" -and $null -eq $f.bottom_camera_center.datum_id -and (Near $f.bottom_camera_center.x_mm 210.0)) "(H3) a changed centre saved while no datum is in force (no id) is stored unsigned (there is no frame to stamp it with)"
+$machineState.datum_set = $false; $machineState.datum_id = "sh-staleoldid0"; $machineState.datum_source = "switch_home"
+$r = Send-H3Save { param($b) $b.bottom_camera_center = [pscustomobject]@{ x_mm = 211.0; y_mm = 61.0; set_by_operator = $true } }
+$f = Read-Json $calibFile
+Check ($r.success -and $r.centre_stamp.action -eq "unsigned" -and $null -eq $r.centre_stamp.datum_id -and $null -eq $f.bottom_camera_center.datum_id -and $null -eq $f.bottom_camera_center.datum_source -and (Near $f.bottom_camera_center.x_mm 211.0) -and $machineState.last -like "*stored UNSIGNED*") "(H3) a changed centre saved with datum_set FALSE while the old id is still in machineState (STOP, Disarm, ZMC reconnect) is stored unsigned: a datum that is no longer in force is not claimed (the page's own bcfNow() says the same)"
+# ...and unchanged numbers under datum_set false keep the stored stamp (the stamp is the stored one's, whatever is in force)
+$machineState.datum_set = $true; $machineState.datum_id = "sh-aaaaaaaaaa"; $machineState.datum_source = "switch_home"
+$null = Invoke-Handler $camCenterBody
+$machineState.datum_set = $false
+$r = Send-H3Save { param($b) $b.bottom_camera_center = [pscustomobject]@{ x_mm = [double]$b.bottom_camera_center.x_mm; y_mm = [double]$b.bottom_camera_center.y_mm; set_by_operator = $true } }
+$f = Read-Json $calibFile
+Check ($r.success -and $r.centre_stamp.action -eq "kept" -and $f.bottom_camera_center.datum_id -ceq "sh-aaaaaaaaaa") "(H3) unchanged numbers under datum_set false keep the stored stamp"
+$machineState.datum_set = $true
+# c6c: a changed centre that is a PLACEHOLDER (not set by the operator: the factory seed's 210/55, a stale copy) is never stamped: a prediction is not a taught position
+$machineState.datum_id = "sh-bbbbbbbbbb"
+$r = Send-H3Save { param($b) $b.bottom_camera_center = [pscustomobject]@{ x_mm = 210.0; y_mm = 55.0; set_by_operator = $false } }
+$f = Read-Json $calibFile
+Check ($r.success -and $r.centre_stamp.action -eq "unsigned" -and $null -eq $f.bottom_camera_center.datum_id -and $f.bottom_camera_center.set_by_operator -eq $false -and $machineState.last -like "*stored UNSIGNED*placeholder*") "(H3) a changed centre that is a placeholder (set_by_operator false) is stored unsigned, never stamped with the datum in force (a prediction labelled as taught)"
+$r = Send-H3Save { param($b) $b.bottom_camera_center = [pscustomobject]@{ x_mm = 212.0; y_mm = 56.0 } }
+$f = Read-Json $calibFile
+Check ($r.success -and $r.centre_stamp.action -eq "unsigned" -and $null -eq $f.bottom_camera_center.datum_id) "(H3) ...and so is a changed centre with no set_by_operator at all"
+# c7: an unsigned centre with the same numbers stays unsigned, whatever datum is in force: a stamp is never invented
+$machineState.datum_set = $false; $machineState.datum_id = ""; $machineState.datum_source = ""
+$r = Send-H3Save { param($b) $b.bottom_camera_center = [pscustomobject]@{ x_mm = 210.0; y_mm = 60.0; set_by_operator = $true } }
+$f = Read-Json $calibFile
+Check ($r.centre_stamp.action -eq "unsigned" -and $null -eq $f.bottom_camera_center.datum_id) "(H3) c7 set-up: the centre is stored unsigned (it changed while no datum was in force)"
+$machineState.datum_set = $true
+$machineState.datum_id = "sh-dddddddddd"; $machineState.datum_source = "switch_home"
+$r = Send-H3Save { param($b) $b.bottom_camera_center = [pscustomobject]@{ x_mm = [double]$b.bottom_camera_center.x_mm; y_mm = [double]$b.bottom_camera_center.y_mm; set_by_operator = $true } }
+$f = Read-Json $calibFile
+Check ($r.success -and $r.centre_stamp.action -eq "kept" -and $null -eq $f.bottom_camera_center.datum_id) "(H3) an UNSIGNED centre saved again with the same numbers stays unsigned: the save does not invent a stamp for a position nobody re-taught"
+# c8: the numbers are not numbers: no frame is claimed (and the save is not turned into a refusal by the stamping)
+$r = Send-H3Save { param($b) $b.bottom_camera_center = [pscustomobject]@{ x_mm = "abc"; y_mm = 5; set_by_operator = $true; datum_id = "sh-dddddddddd" } }
+$f = Read-Json $calibFile
+Check ($r.success -and $r.centre_stamp.action -eq "cleared" -and $null -eq $f.bottom_camera_center.datum_id) "(H3) a centre whose numbers are not both numbers gets no stamp, whatever it carries"
+# c8b: ...and with NO stamp on it at all, while a datum is in force: still no frame is claimed (the stamp must not be handed to numbers that are not a position)
+$machineState.datum_id = "sh-dddddddddd"; $machineState.datum_source = "switch_home"
+$r = Send-H3Save { param($b) $b.bottom_camera_center = [pscustomobject]@{ x_mm = "abc"; y_mm = 5; set_by_operator = $true } }
+$f = Read-Json $calibFile
+Check ($r.success -and $r.centre_stamp.action -eq "cleared" -and $null -eq $r.centre_stamp.datum_id -and $null -eq $f.bottom_camera_center.datum_id -and $null -eq $f.bottom_camera_center.datum_source) "(H3) a centre with no stamp whose numbers are not both numbers is stored UNSIGNED while a datum is in force: no frame is claimed for it"
+$r = Send-H3Save { param($b) $b.bottom_camera_center = [pscustomobject]@{ y_mm = 5; set_by_operator = $true } }
+$f = Read-Json $calibFile
+Check ($r.success -and $r.centre_stamp.action -eq "cleared" -and $null -eq $f.bottom_camera_center.datum_id) "(H3) a centre with no x_mm is stored unsigned the same way"
+# c9: no centre at all in the body: nothing to stamp, nothing thrown; the save is as before (the body is written as it is), but a TAUGHT centre it drops is NAMED
+$null = Invoke-Handler $camCenterBody
+$threw = $false
+try { $r = Send-H3Save { param($b) $b.PSObject.Properties.Remove("bottom_camera_center") } } catch { $threw = $true; "  threw: $_" }
+$f = Read-Json $calibFile
+Check (-not $threw -and $r.success -and $r.centre_stamp.action -eq "none" -and $null -eq $f.bottom_camera_center) "(H3) a body with no centre object is saved as before and stamps nothing"
+Check ($r.centre_stamp.centre_dropped -eq $true -and $r.centre_stamp.why -like "*no bottom_camera_center object*" -and $machineState.last -like "*bottom camera centre DROPPED*") "(H3) ...but the taught centre it drops from the file is NAMED in the answer (centre_dropped) and in the last message, never silent"
+foreach ($h3Odd in @(5, "x", @(1, 2))) {
+    $null = Invoke-Handler $camCenterBody
+    $r = Send-H3Save { param($b) $b.bottom_camera_center = $h3Odd }
+    Check ($r.success -and $r.centre_stamp.action -eq "none" -and $r.centre_stamp.centre_dropped -eq $true) ("(H3) a centre that is not an object (" + (ConvertTo-Json $h3Odd -Compress) + ") is saved as before, stamps nothing, and the dropped taught centre is named")
+}
+# nothing is claimed dropped when the file held no taught centre: a placeholder, or no file
+$null = Invoke-Handler $camCenterBody
+$h3Ph = Read-Json $calibFile
+$h3Ph.bottom_camera_center = [pscustomobject]@{ x_mm = 210.0; y_mm = 55.0; set_by_operator = $false }
+[System.IO.File]::WriteAllText($calibFile, ($h3Ph | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+$r = Send-H3Save { param($b) $b.PSObject.Properties.Remove("bottom_camera_center") }
+Check ($r.success -and $r.centre_stamp.action -eq "none" -and $r.centre_stamp.centre_dropped -eq $false -and $machineState.last -notlike "*DROPPED*") "(H3) a placeholder in the file is not a taught centre: dropping it is not named"
+# c10: there is no file yet to compare with (a first save), a datum in force: stamped (the centre is new)
+Reset-Files
+$null = Invoke-Handler $getBody
+$machineState.datum_id = "sh-eeeeeeeeee"; $machineState.datum_source = "switch_home"
+$r = Send-H3Save { param($b) $b.bottom_camera_center = [pscustomobject]@{ x_mm = 222.0; y_mm = 66.0; set_by_operator = $true } }
+$f = Read-Json $calibFile
+Check ($r.success -and $r.centre_stamp.action -eq "stamped" -and $f.bottom_camera_center.datum_id -ceq "sh-eeeeeeeeee") "(H3) the seed's placeholder centre (not set by the operator) replaced by a taught one is stamped with the datum in force"
+
+# c11: the comparison of the numbers has edges, tested on BOTH sides. «The same» is exact to a nanometre (the page sends back the numbers it read, which round-trip): a change
+# of a micron, of one command step (10 um) or of a millimetre under ANOTHER datum is a RE-TEACH in the new frame and must be stamped with it (a Reset into a different Home frame
+# followed by a re-teach that moved the centre by less than a millimetre must not keep the OLD frame's stamp: that is a false label on a coordinate just taught in the new frame).
+function Put-H3Taught([string]$h3Id) {
+    Reset-Files
+    $null = Invoke-Handler $getBody
+    $machineState.datum_set = $true; $machineState.datum_id = $h3Id; $machineState.datum_source = "switch_home"; $machineState.x = 205.125; $machineState.y = 58.5
+    $null = Invoke-Handler $camCenterBody
+}
+function Test-H3Edge([string]$h3Name, [double]$h3Dx, [double]$h3Dy, [string]$h3Expect) {
+    Put-H3Taught "sh-aaaaaaaaaa"
+    $machineState.datum_id = "sh-bbbbbbbbbb"
+    $h3r = Send-H3Save { param($b) $b.bottom_camera_center = [pscustomobject]@{ x_mm = [double]$b.bottom_camera_center.x_mm + $h3Dx; y_mm = [double]$b.bottom_camera_center.y_mm + $h3Dy; set_by_operator = $true } }
+    $h3f = Read-Json $calibFile
+    $h3want = $(if ($h3Expect -eq "kept") { "sh-aaaaaaaaaa" } else { "sh-bbbbbbbbbb" })
+    Check ($h3r.success -and $h3r.centre_stamp.action -eq $h3Expect -and $h3f.bottom_camera_center.datum_id -ceq $h3want) ("(H3) the centre's numbers " + $h3Name + ": " + $h3Expect + " (stamp " + $h3want + ")")
+}
+Test-H3Edge "differ by 1e-12 mm in x and y (below the nanometre)" 1e-12 (-1e-12) "kept"
+Test-H3Edge "differ by 5e-10 mm in x (still below the nanometre)" 5e-10 0 "kept"
+Test-H3Edge "differ by 2e-9 mm in x (just above the nanometre)" 2e-9 0 "stamped"
+Test-H3Edge "differ by one micron in x only (0.001 mm)" 0.001 0 "stamped"
+Test-H3Edge "differ by one micron in y only (0.001 mm)" 0 0.001 "stamped"
+Test-H3Edge "differ by one command step (0.01 mm) in x" 0.01 0 "stamped"
+Test-H3Edge "differ by 0.5 mm in y" 0 0.5 "stamped"
+Test-H3Edge "do not differ at all" 0 0 "kept"
+
+# (d) apply-offsets keeps the MEASUREMENT SESSION's datum id (not the one in force now) and its source when the body names it
+Reset-Files
+$null = Invoke-Handler $getBody
+$machineState.datum_set = $true; $machineState.datum_id = "sh-eeeeeeeeee"; $machineState.datum_source = "switch_home"
+$r = Invoke-Handler $applyBody @{} '{"record_id":"nozzle_axes-h3a","offset_frame":"nozzle_1","datum_id":"0a1b2c3d4e5f","datum_source":"mark","bottom_camera_center":{"x_mm":231.5,"y_mm":61.25},"nozzles":{"3":{"offset_x_mm":44.25,"offset_y_mm":0.2,"focus_z_steps":640}}}'
+$f = Read-Json $calibFile
+Check ($r.success -and $f.bottom_camera_center.datum_id -ceq "0a1b2c3d4e5f" -and $f.bottom_camera_center.datum_source -ceq "mark") "(H3) apply-offsets keeps the BODY's datum id and source (the measurement session's), not the datum in force now (sh-eeeeeeeeee)"
+$r = Invoke-Handler $applyBody @{} '{"record_id":"nozzle_axes-h3b","offset_frame":"nozzle_1","datum_id":"0a1b2c3d4e5f","bottom_camera_center":{"x_mm":231.5,"y_mm":61.25},"nozzles":{"3":{"offset_x_mm":44.25,"offset_y_mm":0.2,"focus_z_steps":640}}}'
+$f = Read-Json $calibFile
+Check ($r.success -and $f.bottom_camera_center.datum_id -ceq "0a1b2c3d4e5f" -and $null -eq $f.bottom_camera_center.datum_source) "(H3) apply-offsets with an id and no source keeps the id and stores no source (it does not borrow the source in force now)"
+$r = Invoke-Handler $applyBody @{} '{"record_id":"nozzle_axes-h3c","offset_frame":"nozzle_1","bottom_camera_center":{"x_mm":231.5,"y_mm":61.25},"nozzles":{"3":{"offset_x_mm":44.25,"offset_y_mm":0.2,"focus_z_steps":640}}}'
+$f = Read-Json $calibFile
+Check ($r.success -and $null -eq $f.bottom_camera_center.datum_id -and $null -eq $f.bottom_camera_center.datum_source) "(H3) apply-offsets with no datum in the body stores a centre with no stamp (UNSIGNED), not the datum in force now"
+$before = Get-FileHash64 $calibFile
+$r = Invoke-Handler $applyBody @{} '{"record_id":"nozzle_axes-h3d","offset_frame":"nozzle_1","datum_id":"0a1b2c3d4e5f","datum_source":5,"bottom_camera_center":{"x_mm":231.5,"y_mm":61.25},"nozzles":{"3":{"offset_x_mm":44.25,"offset_y_mm":0.2}}}'
+Check ($r.error -eq "Offsets not applied: datum_source must be text" -and (Get-FileHash64 $calibFile) -eq $before) "(H3) apply-offsets refuses a datum_source that is not text and changes nothing"
+
+# (e) move-to-bottom-cam carries the verdict in its answer, before any motion, and is NOT refused for another frame or for a missing stamp
+function Move-H3([string]$noz) {
+    $machineState.x = 100.0; $machineState.y = 100.0
+    $script:sent.Clear()
+    return (Invoke-Handler $bottomCamBody @{ nozzle = $noz })
+}
+function Put-H3Centre([string]$h3Id, [string]$h3Src) {
+    $h3Json = '{"record_id":"nozzle_axes-h3m","offset_frame":"nozzle_1",'
+    if ($h3Id) { $h3Json += '"datum_id":"' + $h3Id + '",' }
+    if ($h3Src) { $h3Json += '"datum_source":"' + $h3Src + '",' }
+    $h3Json += '"bottom_camera_center":{"x_mm":231.5,"y_mm":61.25},"nozzles":{"3":{"offset_x_mm":44.25,"offset_y_mm":0.2,"focus_z_steps":640}}}'
+    $h3r = Invoke-Handler $applyBody @{} $h3Json
+    return $h3r
+}
+$null = Put-H3Centre "sh-0123456789" "switch_home"
+$machineState.datum_set = $true; $machineState.datum_id = "sh-0123456789"; $machineState.datum_source = "switch_home"
+$r = Move-H3 "3"
+Check (-not $r.error -and $r.bottom_cam_frame.frame -eq "same" -and $r.bottom_cam_frame.how -eq "same_id" -and $r.bottom_cam_frame.frame_fa -like "*تکرارپذیری Home*" -and ($script:sent -contains "MOVE(-43625)") -and ($script:sent -contains "GANTRY:10190q")) "(H3) move-to-bottom-cam, the centre of the frame in force: the answer says same (with the Home caveat) and the move is exactly as before"
+Check ($null -ne $r.x -and $null -ne $r.last -and $null -ne $r.armed -and $r.last -like "*Bottom Camera*") "(H3) the answer is still the machine's state (x, last, armed) with the verdict beside it"
+Check ($machineState.Keys -notcontains "bottom_cam_frame") "(H3) the verdict is carried by a copy of the state: the machine's own state never holds it"
+$machineState.datum_id = "sh-fedcba9876"
+$r = Move-H3 "3"
+Check (-not $r.error -and $r.bottom_cam_frame.frame -eq "other" -and $r.bottom_cam_frame.how -eq "other_frame_changed" -and $r.bottom_cam_frame.other -eq $true -and $r.bottom_cam_frame.frame_fa -like "*sh-0123456789*" -and $r.bottom_cam_frame.frame_fa -like "*sh-fedcba9876*") "(H3) a centre of ANOTHER frame: the answer says other, names both ids in Persian..."
+Check (($script:sent -contains "MOVE(-43625)") -and ($script:sent -contains "MOVE(-19475)") -and ($script:sent -contains "GANTRY:10190q")) "(H3) ...and the gantry still moves to exactly the same target and the light still goes on: shown, never refused, never re-based, never clamped"
+Check ($r.bottom_cam_frame.centre_datum_id -ceq "sh-0123456789" -and $r.bottom_cam_frame.datum_id -ceq "sh-fedcba9876") "(H3) the verdict carries both ids, so the page can say which is which"
+$null = Put-H3Centre "" ""
+$r = Move-H3 "3"
+Check (-not $r.error -and $r.bottom_cam_frame.frame -eq "unsigned" -and $r.bottom_cam_frame.other -eq $false -and $r.bottom_cam_frame.unsigned -eq $true -and ($script:sent -contains "MOVE(-43625)") -and ($script:sent -contains "GANTRY:10190q")) "(H3) a centre with no stamp (taught before H3): the answer says UNSIGNED (not another frame) and the move is exactly as before"
+$null = Put-H3Centre "0a1b2c3d4e5f" "mark"
+$machineState.datum_id = "0a1b2c3d4e5f"; $machineState.datum_source = "mark"
+$r = Move-H3 "3"
+Check (-not $r.error -and $r.bottom_cam_frame.frame -eq "same" -and $r.bottom_cam_frame.how -eq "same_id" -and $r.bottom_cam_frame.frame_fa -notlike "*تکرارپذیری Home*") "(H3) a centre taught under a mark, the same mark event in force: same frame"
+$machineState.datum_id = "ffeeddccbbaa"
+$r = Move-H3 "3"
+Check (-not $r.error -and $r.bottom_cam_frame.frame -eq "other" -and $r.bottom_cam_frame.how -eq "other_event" -and ($script:sent -contains "MOVE(-43625)")) "(H3) a centre taught under one mark, another mark in force: other (another event), and the move still happens"
+$machineState.datum_id = ""; $machineState.datum_source = ""
+$r = Move-H3 "3"
+Check (-not $r.error -and $r.bottom_cam_frame.frame -eq "no_datum" -and $r.bottom_cam_frame.other -eq $false -and $r.bottom_cam_frame.same -eq $false -and ($script:sent -contains "MOVE(-43625)")) "(H3) with no datum in force the verdict is no_datum (neither same nor other) and the move is exactly as before"
+# no datum in force by datum_set, with the old id still there (a STOP, a Disarm, a ZMC reconnect): the verdict says no_datum, as the page's bcfNow() does, not «same» or «other»
+$null = Put-H3Centre "sh-0123456789" "switch_home"
+$machineState.datum_set = $false; $machineState.datum_id = "sh-0123456789"; $machineState.datum_source = "switch_home"
+$r = Move-H3 "3"
+Check (-not $r.error -and $r.bottom_cam_frame.frame -eq "no_datum" -and $r.bottom_cam_frame.same -eq $false -and $r.bottom_cam_frame.other -eq $false -and $null -eq $r.bottom_cam_frame.datum_id -and ($script:sent -contains "MOVE(-43625)")) "(H3) with datum_set false and the old id still in machineState the verdict is no_datum (never same, never other) and the move is exactly as before"
+$machineState.datum_set = $true
+$machineState.datum_id = "sh-fedcba9876"
+$r = Move-H3 "3"
+Check ($r.bottom_cam_frame.frame -eq "other" -and $r.bottom_cam_frame.datum_id -ceq "sh-fedcba9876") "(H3) ...and with datum_set true the same id is a datum in force again"
+# another SOURCE in force (a home-switch centre while a mark is in force, and the reverse) is shown as other_source and is never a refusal either: a verdict, not a gate
+$machineState.datum_id = "ffeeddccbbaa"; $machineState.datum_source = "mark"
+$r = Move-H3 "3"
+Check (-not $r.error -and $r.bottom_cam_frame.frame -eq "other" -and $r.bottom_cam_frame.how -eq "other_source" -and ($script:sent -contains "MOVE(-43625)") -and ($script:sent -contains "MOVE(-19475)") -and ($script:sent -contains "GANTRY:10190q")) "(H3) a home-switch centre while a MARK is in force: other (another source), shown, never a refusal, and the same MOVE frames"
+$null = Put-H3Centre "0a1b2c3d4e5f" "mark"
+$machineState.datum_id = "sh-fedcba9876"; $machineState.datum_source = "switch_home"
+$r = Move-H3 "3"
+Check (-not $r.error -and $r.bottom_cam_frame.frame -eq "other" -and $r.bottom_cam_frame.how -eq "other_source" -and ($script:sent -contains "MOVE(-43625)") -and ($script:sent -contains "MOVE(-19475)") -and ($script:sent -contains "GANTRY:10190q")) "(H3) a mark centre while the home switches are in force: other (another source), shown, never a refusal, and the same MOVE frames"
+# a refusal carries no verdict: it is what it always was
+$machineState.datum_id = "sh-0123456789"; $machineState.datum_source = "switch_home"
+$c = Read-Json $calibFile
+$c.nozzles.PSObject.Properties.Remove("5")
+[System.IO.File]::WriteAllText($calibFile, ($c | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+$r = Move-H3 "5"
+Check ($r.error -eq "Nozzle 5 has no offset in nozzle-calibration.json" -and $null -eq $r.bottom_cam_frame -and -not ($script:sent | Where-Object { $_ -like "MOVE*" })) "(H3) a refusal is what it always was: no verdict in it, and nothing moved"
+
 # --- Set-Datum ------------------------------------------------------------------------------
 Set-Datum 680 0 "corner_manual"
 $id1 = $machineState.datum_id; $at1 = $machineState.datum_at
@@ -911,6 +1224,18 @@ foreach ($routePath in "/api/calibration/apply-offsets", "/api/calibration/move-
     if ($lacking.Count) { $lackText = " (lacks: " + ($lacking -join ", ") + ")" }
     Check ($routeComment.Length -gt 0 -and $lacking.Count -eq 0) ("the comment above $routePath names every standing residual" + $lackText)
 }
+
+# (f) the comments say what the stamp does not mean, and carry the residuals (a comment is no control, but a dropped one fails here)
+$h3C0 = $serverText.IndexOf("# ---- The bottom camera's centre carries the frame it was taught in (H3")
+$h3C1 = $serverText.IndexOf("function Get-DatumSourceFa")
+$h3Comment = ""
+if ($h3C0 -ge 0 -and $h3C1 -gt $h3C0) { $h3Comment = $serverText.Substring($h3C0, $h3C1 - $h3C0) }
+$h3Words = "single-channel", "needs a person", "EDM", "guard interlock", "travel limit", "racking", "acknowledge", "106r", "NOT MEASURED", "stale", "unsigned"
+$h3Lack = @($h3Words | Where-Object { $h3Comment -notlike "*$_*" })
+Check ($h3Comment.Length -gt 0 -and $h3Lack.Count -eq 0) ("(H3) the comment above Get-BottomCamFrame names every standing residual, the stale-tab residual and the unsigned rule" + $(if ($h3Lack.Count -gt 0) { " (lacks: " + ($h3Lack -join ", ") + ")" } else { "" }))
+$h3Set = Get-RouteComment "/api/calibration/set-cam-center"
+$h3SetLack = @($residualWords | Where-Object { $h3Set -notlike "*$_*" })
+Check ($h3Set.Length -gt 0 -and $h3SetLack.Count -eq 0) ("(H3) the comment above /api/calibration/set-cam-center names every standing residual" + $(if ($h3SetLack.Count -gt 0) { " (lacks: " + ($h3SetLack -join ", ") + ")" } else { "" }))
 
 Remove-Item -Recurse -Force $dir
 if ($fails) { "$fails FAILED"; exit 1 } else { "ALL PASS" }

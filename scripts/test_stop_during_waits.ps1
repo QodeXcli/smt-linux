@@ -774,6 +774,30 @@ $script:onIdle = $null
 $camBody = Read-Answer $camTask
 $zFrames = @($script:sent | Where-Object { $_ -like "HEAD:00-300*" })
 Report-Check ($zFrames.Count -eq 1 -and [int]$machineState.z_heights["z_1"] -eq 300) "bottom camera, calibrated nozzle 1, no STOP: the nozzle is lowered once, to its focus height (control: the branch is entered)"
+# H3 (2026-11-11): this fixture's centre carries NO datum_id (a centre taught before centres were stamped). With a datum in force the route must still move and lower
+# exactly as above (the verdict is SHOWN, never a refusal), and its answer must call the centre UNSIGNED, not «another frame» (Get-DatumFrameVerdict says
+# other_source for a record with no id, and the route does not refuse on that). Same fixture, one change: the datum in force.
+# ⚠ Not a safety function. Residuals, restated: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or drive-enforced travel
+# limit; racking undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+Reset-Case
+$script:calibData = $calibratedCal
+$machineState.datum_id = "sh-0123456789"; $machineState.datum_source = "switch_home"
+$machineState.x = 280.0
+$machineState.y = 200.0
+$machineState.z_homed = $true
+$machineState.z_unhomed = @()
+$machineState.z_heights["z_1"] = 0
+$camTask = Post-Async "/api/calibration/move-to-bottom-cam?nozzle=1"
+Serve-Next
+$script:onIdle = { param($n) if ($n -eq 2) { $script:axisIdle = $true } }
+. ([scriptblock]::Create((Get-HandlerBody "/api/calibration/move-to-bottom-cam")))
+$script:onIdle = $null
+$camBody = Read-Answer $camTask
+$zFrames = @($script:sent | Where-Object { $_ -like "HEAD:00-300*" })
+Report-Check ($zFrames.Count -eq 1 -and [int]$machineState.z_heights["z_1"] -eq 300 -and (Index-Of "GANTRY:10190q") -ge 0) "bottom camera, a centre with no datum_id and a datum in force: the move is NOT refused (the light is on, the nozzle is lowered once)"
+Report-Check ($null -ne $camBody -and $null -ne $camBody.bottom_cam_frame -and [string]$camBody.bottom_cam_frame.frame -eq "unsigned" -and $camBody.bottom_cam_frame.other -eq $false -and $camBody.bottom_cam_frame.unsigned -eq $true -and [string]$camBody.bottom_cam_frame.frame_fa -match '[\u0600-\u06FF]') "bottom camera, a centre with no datum_id: the answer says UNSIGNED (not another frame), in Persian"
+Report-Check ($null -ne $camBody -and [string]$camBody.last -like "*Z=300 steps*" -and $null -ne $camBody.x -and $null -ne $camBody.armed) "bottom camera: the answer is still the machine's state (last, x, armed) with the verdict beside it"
+$machineState.datum_id = ""; $machineState.datum_source = ""
 
 Reset-Case
 $script:calibData = $calibratedCal

@@ -9,9 +9,18 @@
 //!
 //! ```text
 //! 16,0201/R4K7,0201,-334.89,-403.73,0,-25,50,False,False,运行,打开,校正,模板,4,
-//! │  └part──┘   └pkg┘ └x────┘ └y────┘ z θpick pitch                         └ col14
-//! index
+//! │  └part──┘   └pkg┘ └x────┘ └y────┘ θ Z  pitch                         └ col14
+//! index                     angle depth
 //! ```
+//!
+//! ⚠ **Columns 5 and 6 were parsed swapped until 2026-11-30**: column 5 is
+//! the pick angle (vendor 角度补偿, uniformly `0` in the real data) and
+//! column 6 is the legacy pick depth Z in millimetres (vendor 取料高度,
+//! `-15..-27`), not the other way round. See
+//! [`smt_migration::feeder`] and `docs/SAFETY-RESIDUALS.md` 2026-11-30. The
+//! legacy Z is unvalidated data and must never drive motion directly — the
+//! head board takes motor steps, and the Z mm-to-steps factor is not
+//! ruler-verified.
 
 use std::collections::BTreeMap;
 
@@ -33,10 +42,16 @@ pub struct FeederAssignment {
     pub x_mm: f64,
     /// Pick Y, machine millimetres.
     pub y_mm: f64,
-    /// Column 5. Uniformly `0` in the data — a Z offset from the nozzle baseline, per
-    /// [`smt_migration::feeder`], not an absolute height.
-    pub z_offset_mm: f64,
-    /// Pick rotation, degrees (column 6). Negative in the real data (`-20..=-25`).
+    /// Legacy pick depth Z, millimetres (column 6, vendor 取料高度). `-15`
+    /// in most rows, `-27`/`-25`/`-16` in a few.
+    ///
+    /// ⚠ **Unvalidated legacy data** — see [`smt_migration::feeder`]. The
+    /// head board (`:2000`) takes Z in motor steps, and the Z mm-to-steps
+    /// factor is not ruler-verified, so this value must never drive motion
+    /// directly; it is a seed for the pick-depth teach only.
+    pub legacy_pick_z_mm: f64,
+    /// Pick angle, degrees (column 5, vendor 角度补偿 — an angle
+    /// compensation, signed, normally zero). Uniformly `0` in the real data.
     pub pick_angle_deg: f64,
     /// Tape pitch (column 7), in the file's own units — the migration plan's open
     /// question, carried verbatim.
@@ -92,8 +107,8 @@ impl FeederTable {
                 package,
                 x_mm,
                 y_mm: f.f64(4)?,
-                z_offset_mm: f.f64_opt(5)?.unwrap_or(0.0),
-                pick_angle_deg: f.f64_opt(6)?.unwrap_or(0.0),
+                legacy_pick_z_mm: f.f64_opt(6)?.unwrap_or(0.0),
+                pick_angle_deg: f.f64_opt(5)?.unwrap_or(0.0),
                 pitch: f.f64_opt(7)?.unwrap_or(0.0),
                 trailing: f.i64_opt(14)?,
             };
@@ -152,7 +167,9 @@ mod tests {
         assert_eq!(loaded.part.as_deref(), Some("R4K7"));
         assert_eq!(loaded.package.as_deref(), Some("0201"));
         assert_eq!(loaded.x_mm, -334.89);
-        assert_eq!(loaded.pick_angle_deg, -25.0);
+        // Column 5 is the pick angle (0); column 6 is the legacy pick depth.
+        assert_eq!(loaded.pick_angle_deg, 0.0);
+        assert_eq!(loaded.legacy_pick_z_mm, -25.0);
         assert_eq!(loaded.trailing, Some(4));
     }
 

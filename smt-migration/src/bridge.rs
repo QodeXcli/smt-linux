@@ -107,8 +107,8 @@ mod tests {
             package: None,
             x_mm: -534.04,
             y_mm: -405.19,
-            z_mm: 0.0,
-            pick_angle_deg: -15.0,
+            legacy_pick_z_mm: -15.0,
+            pick_angle_deg: 0.0,
             pitch: 50.0,
             group: Some(12),
         }

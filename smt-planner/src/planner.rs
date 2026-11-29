@@ -102,6 +102,9 @@ impl Planner {
         let mut placed = 0;
 
         for step in &sequence.steps {
+            // The feeder's pick angle (column 5, vendor 角度补偿 — uniformly
+            // 0° in the real data). Until 2026-11-30 this read column 6, the
+            // legacy pick depth, and the planner rotated -15..-27° at pick.
             let pick_angle = job.feeders.get(step.feeder).map(|f| f.pick_angle_deg);
             match build_cycle(step, pick_angle, &self.cycle, &self.limits, cursor) {
                 Ok(cycle) => {

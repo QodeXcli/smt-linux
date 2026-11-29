@@ -25,8 +25,11 @@ incomplete**:
 
 Additional confirmations from the real data:
 
-- **Feeder slot Z is an offset** — it is `0` in all 80 rows, applied on the fitted
-  nozzle's baseline. (Gap closed.)
+- **Feeder slot columns 5/6 are angle, then pick depth** — column 5 is the
+  pick angle (vendor 角度补偿, uniformly `0`) and column 6 is the legacy pick
+  depth Z in millimetres (`-15..-27`), not the other way round (corrected
+  2026-11-30; the mm value is unvalidated legacy data and never drives motion
+  directly). (Gap closed, then re-read correctly.)
 - **Camera optical centre** `-295.04 / -315.55`, **pixel scales** `1.5 / 6.4 / 14.4`,
   and the distortion coefficients are all present in `xjsj.txt` and match the report.
   The **Halcon `.tup` files** (`Mark.tup`, `xz.tup`) are the authoritative distortion

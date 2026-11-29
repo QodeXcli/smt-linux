@@ -116,9 +116,18 @@ fn seconds(d: DurationNs) -> f64 {
 
 /// Build the pick-place cycle for one placement.
 ///
-/// `pick_angle_deg` is the feeder's pick rotation, if known; when `None`, the nozzle is
-/// not pre-rotated at the feeder (no angle is invented) and only the placement rotation
-/// is applied on the way to the board.
+/// `pick_angle_deg` is the feeder's pick angle (vendor 角度补偿 — an angle
+/// compensation, signed, normally `0°`), if known; when `None`, the nozzle is
+/// not pre-rotated at the feeder (no angle is invented) and only the placement
+/// rotation is applied on the way to the board. ⚠ Until 2026-11-30 this field
+/// carried the legacy pick-depth column (`-15..-27`) by a column swap, so the
+/// planner built pick cycles with a `-15..-27°` rotation that never existed;
+/// after the fix every feeder reads `0°`. Whether a compensation should be
+/// *added to* the placement rotation rather than *replacing* the pick
+/// rotation is still open (the R sign-convention gap in
+/// `smt-contract/src/migration.rs`) — with every compensation at `0°` the
+/// two readings agree, so this stays as-is until a non-zero compensation is
+/// measured.
 ///
 /// # Errors
 /// [`CycleSkip::NoPickLocation`] if the placement has no resolved feeder coordinate.

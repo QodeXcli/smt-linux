@@ -28,7 +28,9 @@ fn the_real_files_load_and_agree_with_the_owners_machine() {
     let slot1 = &feeders.slots[0];
     assert_eq!(slot1.x_mm, -534.04);
     assert_eq!(slot1.y_mm, -405.19);
-    assert_eq!(slot1.z_mm, 0.0, "feeder Z is an offset and is uniformly zero");
+    // Column 5 is the pick angle (0); column 6 is the legacy pick depth Z.
+    assert_eq!(slot1.pick_angle_deg, 0.0, "column 5 is the angle, uniformly 0");
+    assert_eq!(slot1.legacy_pick_z_mm, -15.0, "column 6 is the legacy pick depth");
 
     // 12 head rows, of which 7 are fitted.
     let nozzles = files.nozzles.expect("xzsj.txt present");

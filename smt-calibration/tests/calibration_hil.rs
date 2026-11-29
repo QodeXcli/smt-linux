@@ -229,8 +229,8 @@ fn slot(index: i64, part: Option<&str>, package: Option<&str>, x: f64, y: f64) -
         package: package.map(str::to_owned),
         x_mm: x,
         y_mm: y,
-        z_offset_mm: 0.0,
-        pick_angle_deg: -25.0,
+        legacy_pick_z_mm: -25.0,
+        pick_angle_deg: 0.0,
         pitch: 50.0,
         trailing: Some(4),
     }

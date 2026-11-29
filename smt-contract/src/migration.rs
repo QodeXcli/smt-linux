@@ -27,7 +27,10 @@
 //! - **`fzku.txt` column 2 is the nozzle number, not "Head Speed".** Confirmed by the
 //!   real values (501/503/505/507).
 //! - **Nozzle identity is configured per head** in `xzsj.txt` (`无` = empty station).
-//! - **Feeder slot Z is an offset** — it is `0` in all 80 rows.
+//! - **Feeder slot columns 5/6 are angle, then pick depth** — column 5 is the
+//!   pick angle (vendor 角度补偿, uniformly `0`) and column 6 is the legacy
+//!   pick depth Z in millimetres (`-15..-27`), not the other way round
+//!   (corrected 2026-11-30; see `docs/SAFETY-RESIDUALS.md`).
 //!
 //! Those gaps are resolved below. What remains in [`LegacyCalibrationSnapshot::gaps`] is
 //! the genuinely-still-open set, and nothing here guesses a value it does not have: a
@@ -145,10 +148,14 @@ pub struct FeederSlotCalibration {
     pub x: PhysicalParameter<f64>,
     /// Pick Y.
     pub y: PhysicalParameter<f64>,
-    /// Pick Z. Zero in every documented slot, which is itself suspicious — see the
-    /// corresponding [`MigrationGap`].
+    /// Legacy pick depth Z (vendor 取料高度), millimetres. `-15` in most
+    /// slots, `-27`/`-25`/`-16` in a few — consistent with the 15 mm head
+    /// stroke. ⚠ Unvalidated legacy data: the head board takes motor steps
+    /// and the Z mm-to-steps factor is not ruler-verified, so this value is a
+    /// seed for the pick-depth teach, never a motion target.
     pub z: PhysicalParameter<f64>,
-    /// Nozzle rotation applied at pick.
+    /// Pick angle (vendor 角度补偿 — an angle compensation, signed, normally
+    /// zero). Uniformly `0` in the real data.
     pub pick_angle: PhysicalParameter<f64>,
 }
 
@@ -441,13 +448,13 @@ pub fn legacy_snapshot() -> Result<LegacyCalibrationSnapshot, ParameterError> {
     // summarised as a range in the report and are therefore absent here, not
     // interpolated — see the gap list.
     let feeder_rows: [(i64, f64, f64, f64, f64); 7] = [
-        (1, -534.04, -405.19, 0.00, -15.0),
-        (2, -517.03, -405.16, 0.00, -15.0),
-        (3, -499.70, -405.38, 0.00, -15.0),
-        (4, -482.34, -405.37, 0.00, -15.0),
-        (5, -465.75, -405.53, 0.00, -15.0),
-        (6, -449.17, -405.27, 0.00, -15.0),
-        (7, -432.18, -405.89, 0.00, -27.0),
+        (1, -534.04, -405.19, -15.0, 0.00),
+        (2, -517.03, -405.16, -15.0, 0.00),
+        (3, -499.70, -405.38, -15.0, 0.00),
+        (4, -482.34, -405.37, -15.0, 0.00),
+        (5, -465.75, -405.53, -15.0, 0.00),
+        (6, -449.17, -405.27, -15.0, 0.00),
+        (7, -432.18, -405.89, -27.0, 0.00),
     ];
     let mut feeders = Vec::with_capacity(feeder_rows.len());
     for (slot, x, y, z, angle) in feeder_rows {
@@ -949,13 +956,17 @@ mod tests {
     }
 
     #[test]
-    fn the_seventh_feeder_slots_odd_pick_angle_survives_migration() {
-        // Slot 7 is -27 degrees where every other slot is -15. That is either a real
-        // mechanical difference or a typo in the legacy file, and either way the
-        // migration must carry it verbatim rather than "correcting" it.
+    fn the_seventh_feeder_slots_deep_pick_height_survives_migration() {
+        // Slot 7 carries a -27 mm legacy pick depth where every other slot
+        // is -15, and a 0° pick angle like all of them. That is either a real
+        // mechanical difference or a typo in the legacy file, and either way
+        // the migration must carry it verbatim rather than "correcting" it.
+        // (Before 2026-11-30 the two columns were read swapped, so this test
+        // asserted a -27° "pick angle" that never existed.)
         let s = legacy_snapshot().expect("valid");
         let slot7 = s.feeders.iter().find(|f| f.slot.value == 7).expect("slot 7");
-        assert_eq!(slot7.pick_angle.value(), -27.0);
+        assert_eq!(slot7.z.value(), -27.0);
+        assert_eq!(slot7.pick_angle.value(), 0.0);
     }
 
     #[test]

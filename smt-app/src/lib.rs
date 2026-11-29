@@ -33,3 +33,7 @@ pub mod report;
 /// compiled with `--features mvs-ffi,zmc-ffi` (both vendor SDKs); see the module.
 #[cfg(all(feature = "mvs-ffi", feature = "zmc-ffi"))]
 pub mod camera_service;
+
+/// Feeder↔nozzle calibration (`smt calibrate`). `diagnose` and `apply` run
+/// anywhere; the teach commands need `--features mvs-ffi,zmc-ffi`.
+pub mod calibrate;

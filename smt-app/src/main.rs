@@ -95,6 +95,157 @@ enum Command {
         #[arg(long, default_value = "192.168.0.11")]
         zmc_ip: std::net::Ipv4Addr,
     },
+    /// Feeder<->nozzle calibration: `diagnose` and `apply` run anywhere; the
+    /// teach commands move real hardware and need `--features mvs-ffi,zmc-ffi`
+    /// and both vendor SDKs on the machine host.
+    Calibrate {
+        #[command(subcommand)]
+        op: CalibrateOp,
+    },
+}
+
+#[derive(Subcommand)]
+enum CalibrateOp {
+    /// Print the calibration state of every (feeder, head) pair the job needs.
+    Diagnose {
+        #[command(flatten)]
+        store: StoreArgs,
+    },
+    /// Plan the job, apply the store, print the calibrated sequence.
+    Apply {
+        #[command(flatten)]
+        store: StoreArgs,
+        /// Feeder-fetch strategy.
+        #[arg(long, value_enum, default_value_t = StrategyArg::FileOrder)]
+        strategy: StrategyArg,
+    },
+    /// Teach one feeder's measured pick point with the top camera.
+    TeachFeeder {
+        #[command(flatten)]
+        store: StoreArgs,
+        #[command(flatten)]
+        conn: TeachConnArgs,
+        /// Feeder number to teach.
+        #[arg(long)]
+        feeder: u8,
+        /// Feeder kind: pneumatic or electric (electric refuses honestly).
+        #[arg(long, value_enum)]
+        kind: FeederKindArg,
+        /// Advance interval from the feeder grid's 间隔时间 column, ms.
+        /// No default: it is per-feeder data, not a constant.
+        #[arg(long)]
+        advance_interval_ms: u64,
+    },
+    /// Teach one (feeder, head) pick depth, camera-only verification.
+    TeachDepth {
+        #[command(flatten)]
+        store: StoreArgs,
+        #[command(flatten)]
+        conn: TeachConnArgs,
+        /// Feeder number to teach.
+        #[arg(long)]
+        feeder: u8,
+        /// Head position 1..=12.
+        #[arg(long)]
+        head: u8,
+        /// Nozzle type fitted on this head (e.g. 503), when known.
+        #[arg(long)]
+        nozzle_id: Option<u16>,
+        /// Gantry XY that puts this head's tip over the bottom camera.
+        #[arg(long, allow_hyphen_values = true)]
+        camera_station_x: f64,
+        /// Gantry XY that puts this head's tip over the bottom camera.
+        #[arg(long, allow_hyphen_values = true)]
+        camera_station_y: f64,
+        /// Safe/travel Z, motor steps (operator-measured).
+        #[arg(long, allow_hyphen_values = true)]
+        safe_z_steps: i64,
+        /// Descent increment per probe step, motor steps.
+        #[arg(long, allow_hyphen_values = true, default_value_t = 10)]
+        step_increment_steps: i64,
+        /// Maximum descent below the safe height, motor steps.
+        #[arg(long, allow_hyphen_values = true, default_value_t = 2000)]
+        max_descent_steps: i64,
+        /// Descent sign: -1 (default; z pulses decrease as nozzles descend,
+        /// 2026-09-12 incident) or +1 if a jog test shows the opposite.
+        #[arg(long, allow_hyphen_values = true, default_value_t = -1)]
+        descend_sign: i32,
+    },
+}
+
+/// Job file + calibration store, shared by every `calibrate` command.
+#[derive(clap::Args)]
+struct StoreArgs {
+    /// Job file (feeder table).
+    #[arg(long)]
+    job: PathBuf,
+    /// Calibration store file.
+    #[arg(long, default_value = "calibration.json")]
+    store: PathBuf,
+}
+
+/// Connection + measurement parameters, shared by the teach commands.
+#[derive(clap::Args)]
+struct TeachConnArgs {
+    /// Gantry board IPv4 (feeders).
+    #[arg(long, default_value = "192.168.1.116")]
+    gantry_ip: std::net::Ipv4Addr,
+    /// Head board IPv4 (Z/R/valves).
+    #[arg(long, default_value = "192.168.2.116")]
+    head_ip: std::net::Ipv4Addr,
+    /// ZMC303X IPv4 (motion).
+    #[arg(long, default_value = "192.168.0.11")]
+    zmc_ip: std::net::Ipv4Addr,
+    /// Millimetres per top-camera pixel (operator-measured or nine-point).
+    #[arg(long)]
+    top_px_mm: f64,
+    /// Minimum subpixel match score to accept a measurement.
+    #[arg(long, default_value_t = 0.5)]
+    min_score: f64,
+    /// Subpixel gradient threshold.
+    #[arg(long, default_value_t = 8.0)]
+    min_gradient: f64,
+    /// Parts are dark on bright tape (default: bright on dark tape).
+    #[arg(long)]
+    dark_on_bright: bool,
+    /// Image +x is mirrored against machine +X.
+    #[arg(long)]
+    top_flip_x: bool,
+    /// Image +y is mirrored against machine +Y.
+    #[arg(long)]
+    top_flip_y: bool,
+    /// Z soft-limit low bound, motor steps (operator-measured).
+    #[arg(long, allow_hyphen_values = true)]
+    z_min_steps: i64,
+    /// Z soft-limit high bound, motor steps (operator-measured).
+    #[arg(long, allow_hyphen_values = true)]
+    z_max_steps: i64,
+    /// Z backlash margin, motor steps.
+    #[arg(long, default_value_t = 0)]
+    z_backlash_steps: i64,
+    /// Z settle tolerance for the telemetry wait, motor steps.
+    #[arg(long, default_value_t = 5)]
+    z_settle_tol_steps: i64,
+    /// Z settle timeout, ms.
+    #[arg(long, default_value_t = 5000)]
+    z_settle_timeout_ms: u64,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum FeederKindArg {
+    /// `气动飞达` — pneumatic.
+    Pneumatic,
+    /// `电动飞达` — electric (refuses: sequence unknown).
+    Electric,
+}
+
+impl From<FeederKindArg> for smt_link::udp::FeederKind {
+    fn from(k: FeederKindArg) -> Self {
+        match k {
+            FeederKindArg::Pneumatic => smt_link::udp::FeederKind::Pneumatic,
+            FeederKindArg::Electric => smt_link::udp::FeederKind::Electric,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -103,6 +254,11 @@ fn main() -> ExitCode {
     // it bypasses the config/report flow entirely.
     if let Command::CameraService { port, gantry_ip, head_ip, zmc_ip } = &cli.command {
         return run_camera_service(*port, *gantry_ip, *head_ip, *zmc_ip);
+    }
+    // Calibration likewise bypasses the config/report flow (it has its own
+    // job/store inputs); `diagnose` and `apply` need no hardware at all.
+    if let Command::Calibrate { op } = &cli.command {
+        return run_calibrate(op);
     }
     match execute(&cli) {
         Ok((report, ok)) => {
@@ -157,6 +313,164 @@ fn run_camera_service(
          Rebuild with: cargo build -p smt-app --features mvs-ffi,zmc-ffi"
     );
     ExitCode::from(1)
+}
+
+/// Run a `calibrate` subcommand. `diagnose` and `apply` need no hardware;
+/// the teach commands need the vendor features (see below).
+fn run_calibrate(op: &CalibrateOp) -> ExitCode {
+    let result = match op {
+        CalibrateOp::Diagnose { store } => {
+            smt_app::calibrate::diagnose_cmd(&store.job, &store.store)
+        }
+        CalibrateOp::Apply { store, strategy } => {
+            smt_app::calibrate::apply_cmd(&store.job, &store.store, (*strategy).into())
+        }
+        CalibrateOp::TeachFeeder { store, conn, feeder, kind, advance_interval_ms } => {
+            run_teach_feeder(store, conn, *feeder, (*kind).into(), *advance_interval_ms)
+        }
+        CalibrateOp::TeachDepth {
+            store,
+            conn,
+            feeder,
+            head,
+            nozzle_id,
+            camera_station_x,
+            camera_station_y,
+            safe_z_steps,
+            step_increment_steps,
+            max_descent_steps,
+            descend_sign,
+        } => run_teach_depth(
+            store,
+            conn,
+            *feeder,
+            *head,
+            *nozzle_id,
+            (*camera_station_x, *camera_station_y),
+            *safe_z_steps,
+            *step_increment_steps,
+            *max_descent_steps,
+            *descend_sign,
+        ),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("smt calibrate: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Teach one feeder's pick point (both vendor SDKs present).
+#[cfg(all(feature = "mvs-ffi", feature = "zmc-ffi"))]
+fn run_teach_feeder(
+    store: &StoreArgs,
+    conn: &TeachConnArgs,
+    feeder: u8,
+    kind: smt_link::udp::FeederKind,
+    advance_interval_ms: u64,
+) -> Result<(), String> {
+    let conn = smt_app::calibrate::TeachConn {
+        job_path: store.job.clone(),
+        store_path: store.store.clone(),
+        gantry_ip: conn.gantry_ip,
+        head_ip: conn.head_ip,
+        zmc_ip: conn.zmc_ip,
+        top_px_mm: conn.top_px_mm,
+        min_score: conn.min_score,
+        min_gradient: conn.min_gradient,
+        bright_on_dark: !conn.dark_on_bright,
+        top_flip_x: conn.top_flip_x,
+        top_flip_y: conn.top_flip_y,
+        z_min_steps: conn.z_min_steps,
+        z_max_steps: conn.z_max_steps,
+        z_backlash_steps: conn.z_backlash_steps,
+        z_settle_tol_steps: conn.z_settle_tol_steps,
+        z_settle_timeout: std::time::Duration::from_millis(conn.z_settle_timeout_ms),
+    };
+    smt_app::calibrate::teach_feeder_cmd(
+        &conn,
+        feeder,
+        kind,
+        std::time::Duration::from_millis(advance_interval_ms),
+    )
+}
+
+/// Teach one pick depth (both vendor SDKs present).
+#[cfg(all(feature = "mvs-ffi", feature = "zmc-ffi"))]
+#[allow(clippy::too_many_arguments)]
+fn run_teach_depth(
+    store: &StoreArgs,
+    conn: &TeachConnArgs,
+    feeder: u8,
+    head: u8,
+    nozzle_id: Option<u16>,
+    camera_station: (f64, f64),
+    safe_z_steps: i64,
+    step_increment_steps: i64,
+    max_descent_steps: i64,
+    descend_sign: i32,
+) -> Result<(), String> {
+    let conn = smt_app::calibrate::TeachConn {
+        job_path: store.job.clone(),
+        store_path: store.store.clone(),
+        gantry_ip: conn.gantry_ip,
+        head_ip: conn.head_ip,
+        zmc_ip: conn.zmc_ip,
+        top_px_mm: conn.top_px_mm,
+        min_score: conn.min_score,
+        min_gradient: conn.min_gradient,
+        bright_on_dark: !conn.dark_on_bright,
+        top_flip_x: conn.top_flip_x,
+        top_flip_y: conn.top_flip_y,
+        z_min_steps: conn.z_min_steps,
+        z_max_steps: conn.z_max_steps,
+        z_backlash_steps: conn.z_backlash_steps,
+        z_settle_tol_steps: conn.z_settle_tol_steps,
+        z_settle_timeout: std::time::Duration::from_millis(conn.z_settle_timeout_ms),
+    };
+    smt_app::calibrate::teach_depth_cmd(
+        &conn,
+        feeder,
+        head,
+        nozzle_id,
+        camera_station,
+        safe_z_steps,
+        step_increment_steps,
+        max_descent_steps,
+        descend_sign,
+    )
+}
+
+/// The teach commands without the vendor features: refuse clearly.
+#[cfg(not(all(feature = "mvs-ffi", feature = "zmc-ffi")))]
+fn run_teach_feeder(
+    _store: &StoreArgs,
+    _conn: &TeachConnArgs,
+    _feeder: u8,
+    _kind: smt_link::udp::FeederKind,
+    _advance_interval_ms: u64,
+) -> Result<(), String> {
+    Err("smt calibrate teach-feeder needs --features mvs-ffi,zmc-ffi and both vendor SDKs on the machine host. Rebuild with: cargo build -p smt-app --features mvs-ffi,zmc-ffi".to_owned())
+}
+
+/// The teach commands without the vendor features: refuse clearly.
+#[cfg(not(all(feature = "mvs-ffi", feature = "zmc-ffi")))]
+#[allow(clippy::too_many_arguments)]
+fn run_teach_depth(
+    _store: &StoreArgs,
+    _conn: &TeachConnArgs,
+    _feeder: u8,
+    _head: u8,
+    _nozzle_id: Option<u16>,
+    _camera_station: (f64, f64),
+    _safe_z_steps: i64,
+    _step_increment_steps: i64,
+    _max_descent_steps: i64,
+    _descend_sign: i32,
+) -> Result<(), String> {
+    Err("smt calibrate teach-depth needs --features mvs-ffi,zmc-ffi and both vendor SDKs on the machine host. Rebuild with: cargo build -p smt-app --features mvs-ffi,zmc-ffi".to_owned())
 }
 
 /// Run a subcommand. Returns the report and whether the outcome counts as success for
@@ -240,6 +554,10 @@ fn execute(cli: &Cli) -> Result<(RunReport, bool), Box<dyn std::error::Error>> {
         Command::CameraService { .. } => {
             // Intercepted in main() before execute() runs; unreachable here.
             unreachable!("camera-service is handled in main()");
+        }
+        Command::Calibrate { .. } => {
+            // Intercepted in main() before execute() runs; unreachable here.
+            unreachable!("calibrate is handled in main()");
         }
     }
 

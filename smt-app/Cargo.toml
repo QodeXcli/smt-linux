@@ -20,6 +20,7 @@ smt-migration  = { path = "../smt-migration" }
 smt-job        = { path = "../smt-job" }
 smt-planner    = { path = "../smt-planner" }
 smt-link       = { path = "../smt-link" }
+smt-calibration = { path = "../smt-calibration" }
 smt-supervisor = { path = "../smt-supervisor" }
 # Camera service only (`--features mvs-ffi,zmc-ffi`): the pure-Rust vision traits
 # and the quarantined vendor drivers. Never linked without the features.

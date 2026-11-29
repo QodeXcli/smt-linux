@@ -454,6 +454,7 @@ dependencies = [
  "jpeg-encoder",
  "serde",
  "serde_json",
+ "smt-calibration",
  "smt-contract",
  "smt-job",
  "smt-link",
@@ -466,6 +467,18 @@ dependencies = [
  "smt-zmc-ffi",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "smt-calibration"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "smt-contract",
+ "smt-job",
+ "smt-link",
+ "smt-vision",
 ]
 
 [[package]]

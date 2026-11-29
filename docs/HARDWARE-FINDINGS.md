@@ -2543,6 +2543,11 @@ Logged in `docs/SAFETY-RESIDUALS.md` (2026-11-29) first, per the standing rule.
 - **§12.3 item 2 — CLOSED for the ZMC path.** The owner commanded moves and measured
   them with a ruler: **500 pulses/mm and the axis directions are correct.**
   (The PS100 `PA11` question is moot — no PS100 is fitted.)
+- **The vendor origin is the machine origin, exactly (owner, 2026-11-30).** No frame
+  offset exists or is needed: the feeder table XYs are used as-is. The calibration
+  design's frame-offset step was dropped on this statement; the per-slot measured
+  deltas and the pick-depth teach stand. Logged in `docs/SAFETY-RESIDUALS.md`
+  (2026-11-30) first.
 - **§12.3 items 3 and 4 — still open, narrowed.** The limit / home switches are still
   not wired to the ZMC303X's `IN0`–`IN23` and nothing reads them
   (`NoControllerSideTravelLimit` stands). The stop fan-out is now modelled per-controller

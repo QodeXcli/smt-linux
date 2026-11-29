@@ -87,6 +87,11 @@ protection); racking detection **narrowed, not closed** (the host driver now pol
 1000-pulse threshold is unvalidated); the stop fan-out **half closed** in the router
 (`StopFanoutReport`), still per-command in the contract layer.
 
+✓✓ **Corrected 2026-11-30: the vendor origin is exactly the machine origin — no frame
+offset.** The feeder table XYs are used as-is; the calibration design's frame-offset step
+was dropped on this statement. Per-slot measured deltas and the pick-depth teach stand.
+Logged in `docs/SAFETY-RESIDUALS.md` (2026-11-30) first, per the standing rule.
+
 ✓ **That retires the `-F` blocker**, which used to stand here as the project's top blocking
 note: an `ASD-A2-0421-F` is the DMCNET model and has no pulse input (manual p. 1-6 model-type
 table, p. 3-79 note 5 "A2-F only supports DMCNET mode"). The finding was correct about the

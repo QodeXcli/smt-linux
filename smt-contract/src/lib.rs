@@ -64,6 +64,7 @@
 //! | [`pneumatic`] | — | Valves, vacuum thresholds, and the pick interlock. |
 //! | [`conveyor`] | A1, A6 | The three rails, the inline handshake, and the signal tower. |
 //! | [`head`] | A6 | Which head may pick: fitment, mask, and the measured-offset gate. |
+//! | [`feeder_bank`] | A6, A9 | Which feeder may pick: live calibration, pick-Z depth in steps, and automatic invalidation. |
 //! | [`stations`] | A6 | Reject, park and nozzle-change positions — and where a refused part goes. |
 //! | [`evidence`] | A7 | The Placement Provenance Record and its integrity rules. |
 //! | [`migration`] | A6 | Legacy calibration, and every gap in it, as data. |
@@ -107,6 +108,8 @@ pub mod pneumatic;
 pub mod conveyor;
 
 pub mod head;
+
+pub mod feeder_bank;
 
 pub mod stations;
 

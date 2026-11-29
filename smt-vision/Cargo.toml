@@ -8,9 +8,10 @@ description = "Vision pipeline: camera acquisition + Halcon shape matching -> Pe
 
 [features]
 default = []
-# The real bindings link against the Hikvision MVS C SDK and the Halcon C interface.
-# They are OFF by default so the crate builds and tests with no proprietary SDK present;
-# enable on the machine that has them installed. See src/ffi.rs.
+# The real bindings moved to the quarantined crates `smt-vision-ffi` (MVS cameras)
+# and `smt-zmc-ffi` (ZMC303X motion), wired only via `smt-app --features
+# mvs-ffi,zmc-ffi`. This flag is a no-op compatibility marker; see src/ffi.rs.
+# The Halcon matcher side is still unimplemented (no SDK); `subpixel` covers it.
 hikvision-halcon-ffi = []
 # Persistent camera/focus/LED settings (SQLite WAL + RAM cache + audit). See src/settings.rs.
 sqlite-store = ["dep:rusqlite", "dep:serde"]

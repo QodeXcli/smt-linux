@@ -8,8 +8,11 @@
 //! host-testable with no camera and no Halcon licence. [`camera::Camera`] and
 //! [`matcher::ShapeMatcher`] are the seams; a mock drives them in tests, and the real
 //! bindings — the native Hikvision MVS C SDK and the Halcon C interface, per `CLAUDE.md`,
-//! *not* the legacy `.NET` wrappers — live behind the `hikvision-halcon-ffi` feature in
-//! `ffi`, off by default because the proprietary SDKs are not in this workspace.
+//! *not* the legacy `.NET` wrappers — live in the quarantined crates `smt-vision-ffi`
+//! (MVS cameras) and `smt-zmc-ffi` (ZMC303X motion), wired only via `smt-app`
+//! `--features mvs-ffi,zmc-ffi`. The old `ffi` module is documentation only; the
+//! `hikvision-halcon-ffi` feature is a no-op marker (the Halcon matcher side is still
+//! unimplemented — `subpixel` covers alignment without it).
 //!
 //! ## ⚠ A correction moves a real gantry
 //!

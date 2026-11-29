@@ -1,0 +1,23 @@
+[package]
+name = "smt-vision-ffi"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Quarantined Hikvision MVS C-SDK driver implementing smt_vision::frame::PixelCamera. The ONLY crate (with smt-zmc-ffi) where unsafe is allowed: it loads libMvCameraControl.so at runtime and speaks the vendor C API. Cameras are matched by serial number only, never by enumeration index."
+
+[dependencies]
+smt-contract = { path = "../smt-contract" }
+smt-vision = { path = "../smt-vision" }
+libloading = "0.9"
+
+# ⚠ DELIBERATELY NOT `[lints] workspace = true`: this crate is quarantined from the
+# workspace `unsafe_code = "forbid"` because FFI is its entire purpose. `unsafe` is
+# confined to `sys` (raw vendor declarations) and the driver boundary; only safe
+# traits escape the crate. Every other lint is kept at workspace strength.
+[lints.rust]
+unsafe_code = "allow"
+missing_docs = "warn"
+
+[lints.clippy]
+indexing_slicing = "warn"

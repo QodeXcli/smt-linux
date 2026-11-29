@@ -10,6 +10,8 @@ members = [
     "smt-firmware",
     "smt-supervisor",
     "smt-vision",
+    "smt-vision-ffi",
+    "smt-zmc-ffi",
     "smt-app",
 ]
 exclude = [

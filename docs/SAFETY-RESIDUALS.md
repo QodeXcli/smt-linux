@@ -1269,3 +1269,80 @@ have — the same failure mode as a false `⚠`.
 single-channel safety wiring, no external device monitoring, no guard interlock, and an E-stop
 that needs a person. The hazards named above are consequences of new code, recorded here so
 they are not discovered at the machine.
+
+## 2026-11-29 — the motion controller is fitted: PS100 out, ZMC303X in
+
+Owner, at the bench, in two statements:
+
+- *"درایور های PS100 رو کلا از دستگاه بیرون اوردم و اصلا داخل دستگاه نیستن"* —
+  the PS100 drives are completely removed from the machine; they are not in
+  the machine at all.
+- *"تنها کنترلر حرکتی zmotion 303X هستش که دوتا محور Y و یک محور X روش نصب هستن"*
+  — the only motion controller is the Zmotion 303X, with two Y axes and one X
+  axis on it.
+
+And on the same day, motion was ruler-verified by the owner: moves were
+commanded and measured with a ruler — **500 pulses/mm and the axis directions
+are correct.**
+
+### ✓ What this closes
+
+- **§12.1 rewiring hazard — CLOSED.** The vendor board's pulse wiring left
+  with the PS100 drives; there is no second pulse source on the drives any
+  more, and the ZMC303X is the only motion controller. (The router still
+  structurally refuses X / Y datagrams to `:1000` — the protection stays in
+  code even though the hazard is gone in hardware.)
+- **The "stated direction, not fitted" caveat on the three-controller split —
+  CLOSED for motion.** The machine *is* a three-controller machine now:
+  ZMC303X owns X / Y1 / Y2 (fitted), the vendor gantry board `:1000` owns
+  feeders / conveyor / pump / rail width, the vendor head board `:2000`
+  owns Z / R / valves / purge. The active topology in `smt-link` is
+  `MachineTopology::ThreeControllerZmc303x`; `TwoBoardVendorGantry` is
+  legacy only.
+- **The ZMC model question.** The fitted controller is the **Zmotion 303X
+  (ZMC303X)**. The repo's ZMC304X-ZD decision (2026-09-20,
+  `MOTION-CONTROLLER-SELECTION.md`) is superseded — it described a
+  controller that was bought and then removed, not the one now fitted. The
+  fitted controller program is `autorun.bas` (ZMC303X V4.34): X = 0, Y1 = 1,
+  Y2 = 2, `AXIS_MODE(Y2) = 2` (lock), `CONNECT(-1, Y1)`, `WDOG = 1`.
+- **§12.3 item 2 (scale against a ruler) — CLOSED for the ZMC path:**
+  500 pulses/mm ruler-verified. (The PS100 `PA11` question is moot — no
+  PS100 is fitted.)
+- **§12.3 item 1 (5 V meter) — already closed** 2026-09-26 by measurement.
+
+### ⚠ What still stands
+
+- **Single-channel E-stop, no EDM, no guard interlock, needs a person**
+  (residuals 3, 4, 5). Nothing about the controller swap changes the safety
+  wiring, and the physical E-stop remains the only stop that reaches all
+  three controllers.
+- **`NoControllerSideTravelLimit` — ACTIVE and unchanged.** The ZMC303X has
+  `IN0`–`IN23`, but the limit / home switches have not been wired to them
+  and nothing reads them; the host soft limit is still the only travel
+  protection. (§12.3 item 3 still open.)
+- **Racking detection — NARROWED, not closed.** The host driver now polls
+  `MPOS(Y1)` / `MPOS(Y2)` and rapid-stops on skew past the limit (50 ms
+  poll, software), and the skew monitor is baselined at connect / homing so
+  it measures *change* since homing, not an absolute sum. That is a
+  host-side monitor, not the 1 ms firmware comparison this residual's spec
+  asks for: a fast divergence between polls is not caught, and it stops
+  nothing if the host or the link fails. The 1000-pulse threshold is
+  unvalidated. The residual stands.
+- **The stop fan-out (§12.3 item 4) — half closed.** `MachineRouter::stop_all`
+  now models per-controller acceptance (`StopFanoutReport`) — the code gap
+  is closed in the router — but the contract layer's arm gate is still
+  per-command, not per-link, and nothing models "two of three accepted the
+  stop". The physical E-stop remains the only stop reaching all three
+  unconditionally.
+
+### ⚠ New work this enables, and its own hazards — feeder↔nozzle calibration
+
+- The calibration routines move a real nozzle toward a real feeder tape to
+  teach pick depth. The head board enforces no travel limit; the host soft
+  limit is the only protection. The teach routine bounds every Z target
+  against the axis's `soft_limits_steps()`, descends in small steps, and
+  verifies the pick (vacuum switch at single-head breadth, and/or the
+  bottom-camera tip check) before recording a depth. A taught depth is never
+  trusted beyond the (feeder, head, part) it was measured for: a feeder
+  change invalidates it.
+- Nothing here retires a residual. `SafetyResidual::AS_BUILT` is unchanged.

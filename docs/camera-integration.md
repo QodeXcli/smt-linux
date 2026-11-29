@@ -11,9 +11,10 @@ This note records the confirmed hardware and the wiring/software plan so the FFI
 firmware trigger, and the calibration are not re-derived. It is the camera counterpart to
 [encoder-integration.md](encoder-integration.md). The software seams already exist —
 `smt_vision::camera::Camera`, `ShapeMatcher`, `CameraCalibration`, `pipeline::align` — and
-`smt_vision::ffi` documents the exact MVS call sequence behind an off-by-default feature.
-What is missing is only the SDK on the build host and a calibration run; nothing in the
-architecture blocks.
+the MVS driver is implemented in the quarantined `smt-vision-ffi` crate (see "The FFI"
+below), with the ZMC303X driver in `smt-zmc-ffi` and the MJPEG service in `smt-app`.
+What is missing is only the SDK on the build host (for the bindgen layout diff) and a
+calibration run; nothing in the architecture blocks.
 
 ## The two cameras (confirmed models, owner 2026-09)
 
@@ -179,24 +180,45 @@ stream) through the firewall.
 `/opt/MVS/Samples/64/C/GrabImage` (or the Python sample under
 `/opt/MVS/Samples/64/Python`), or launch the GUI once. The Dev Guide is in `/opt/MVS/doc`.
 
-### The FFI — already scaffolded, complete it on-target
+### The FFI — implemented in the quarantined crates (`smt-vision-ffi`, `smt-zmc-ffi`)
 
-`smt_vision::ffi` (behind the `hikvision-halcon-ffi` feature, off by default with a
-`compile_error!` guard so it never ships empty) already documents the exact sequence a
-real backend runs:
+The MVS camera driver lives in `smt-vision-ffi`, **not** in `smt_vision::ffi` (that
+module is now documentation-only; its old `compile_error!` guard was removed when the
+real crates landed, and `hikvision-halcon-ffi` is a no-op compatibility marker). The
+driver implements the exact sequence below, with the additions the pure-Rust layer
+requires:
 
 ```
 MV_CC_EnumDevices → MV_CC_CreateHandle → MV_CC_OpenDevice → MV_CC_StartGrabbing
-per frame: (MV_CC_SetCommandValue "TriggerSoftware" | hardware trigger)
+per frame: MV_CC_ClearImageBuffer (discard stale) → MV_CC_SetCommandValue "TriggerSoftware"
            → MV_CC_GetImageBuffer → … → MV_CC_FreeImageBuffer
 ```
 
-Implement `camera::Camera` over these; keep every `unsafe` confined to `ffi.rs` and expose
-only the safe trait, exactly as the `MockCamera` does. The struct layouts
-(`MV_CC_DEVICE_INFO`, `MV_FRAME_OUT`) must come from the installed `MvCameraControl.h` —
-generate them with `bindgen` rather than hand-typing, so the field layout is the SDK's, not
-a guess. The matcher side loads the migrated `.shm` shape models via Halcon
-`read_shape_model` / `find_shape_model`.
+plus `ExposureAuto`/`GainAuto` off and `PixelFormat=Mono8` on open, GigE packet size
+via `GetOptimalPacketSize` (top camera only). Cameras are matched **by serial only**
+(`DA6699970` top, `DA5607758` bottom), never by enumeration index.
+
+⚠ **Not yet bindgen-verified.** The SDK is absent from the development VM, so the
+`MV_CC_DEVICE_INFO` / `MV_FRAME_OUT` layouts in `smt-vision-ffi/src/sys.rs` are
+hand-written from the public header and asserted in unit tests (serial offsets,
+sizes). Before first use on the machine host, run the bindgen diff procedure in
+that module's docs and fix any drift. The crates compile with no SDK present
+(runtime `dlopen`) and fail loudly at `open()` time, naming the searched paths.
+
+The ZMC303X motion driver lives in `smt-zmc-ffi` (`ZMC_OpenEth` / `ZMC_Execute` /
+`ZMC_Close`, signatures from the repo's `.ps1` DllImports). It implements
+`ZmcGantryMotion` over BASIC (`BASE(0,1)+MOVE`, `RAPIDSTOP`, `MPOS` polling) with
+the dual-Y skew check **signed for the fitted `CONNECT(-1)` lock**:
+`|MPOS(1) + MPOS(2)|`, not `|MPOS_Y1 − MPOS_Y2|` (the unsigned form reads ~2× the
+Y position as skew). The 500 pulses/mm scale comes from the fitted `autorun.bas`,
+not from a ruler — verify on-machine.
+
+The dual-camera MJPEG service (`smt camera-service`, port 8082) lives in `smt-app`
+behind `--features mvs-ffi,zmc-ffi` and replaces `camera_service.py` (streams,
+snapshots, nozzle auto-centering, LED control via the three-controller topology
+router). It commands no motion. Text overlays are omitted (no font rasterizer in
+pure Rust); the same values are served as JSON (`/api/vision/nozzle-center`,
+`/status`).
 
 ## Standards compliance & throughput (owner, 2026-09-10: use the full HikRobot standard)
 

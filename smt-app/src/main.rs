@@ -78,10 +78,32 @@ enum Command {
     /// Evaluate every production gate; refuse unless all pass. Never opens a port on
     /// a refusal.
     Run,
+    /// Dual-camera MJPEG service replacing `camera_service.py` (port 8082): top +
+    /// bottom streams, snapshots, nozzle auto-centering, UDP LED control. Needs
+    /// `--features mvs-ffi,zmc-ffi` and both vendor SDKs on the machine host.
+    CameraService {
+        /// HTTP port.
+        #[arg(long, default_value_t = 8082)]
+        port: u16,
+        /// Gantry board IPv4 (LED + feeders).
+        #[arg(long, default_value = "192.168.1.116")]
+        gantry_ip: std::net::Ipv4Addr,
+        /// Head board IPv4 (LED + Z/R/valves).
+        #[arg(long, default_value = "192.168.2.116")]
+        head_ip: std::net::Ipv4Addr,
+        /// ZMC303X IPv4 (topology router backend).
+        #[arg(long, default_value = "192.168.0.11")]
+        zmc_ip: std::net::Ipv4Addr,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // The camera service is a long-lived server, not a report-producing command:
+    // it bypasses the config/report flow entirely.
+    if let Command::CameraService { port, gantry_ip, head_ip, zmc_ip } = &cli.command {
+        return run_camera_service(*port, *gantry_ip, *head_ip, *zmc_ip);
+    }
     match execute(&cli) {
         Ok((report, ok)) => {
             let text = if cli.json {
@@ -101,6 +123,40 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// Run the dual-camera MJPEG service (both vendor SDKs present).
+#[cfg(all(feature = "mvs-ffi", feature = "zmc-ffi"))]
+fn run_camera_service(
+    port: u16,
+    gantry_ip: std::net::Ipv4Addr,
+    head_ip: std::net::Ipv4Addr,
+    zmc_ip: std::net::Ipv4Addr,
+) -> ExitCode {
+    let config = smt_app::camera_service::CameraServiceConfig { port, gantry_ip, head_ip, zmc_ip };
+    match smt_app::camera_service::run(config) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("smt camera-service: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// The `camera-service` subcommand without the vendor features: refuse clearly.
+#[cfg(not(all(feature = "mvs-ffi", feature = "zmc-ffi")))]
+fn run_camera_service(
+    _port: u16,
+    _gantry_ip: std::net::Ipv4Addr,
+    _head_ip: std::net::Ipv4Addr,
+    _zmc_ip: std::net::Ipv4Addr,
+) -> ExitCode {
+    eprintln!(
+        "smt camera-service: this binary was built without --features mvs-ffi,zmc-ffi. \
+         The service needs the MVS SDK (/opt/MVS) and libzmotion on the machine host. \
+         Rebuild with: cargo build -p smt-app --features mvs-ffi,zmc-ffi"
+    );
+    ExitCode::from(1)
 }
 
 /// Run a subcommand. Returns the report and whether the outcome counts as success for
@@ -180,6 +236,10 @@ fn execute(cli: &Cli) -> Result<(RunReport, bool), Box<dyn std::error::Error>> {
                     });
                 }
             }
+        }
+        Command::CameraService { .. } => {
+            // Intercepted in main() before execute() runs; unreachable here.
+            unreachable!("camera-service is handled in main()");
         }
     }
 

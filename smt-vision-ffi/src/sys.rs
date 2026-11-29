@@ -44,7 +44,8 @@ use libloading::{Library, Symbol};
 /// `MV_OK` — every MVS call returns `0` on success.
 pub const MV_OK: i32 = 0;
 
-/// `MV_E_NODATA` — no frame arrived within the timeout (maps to [`CameraError::Timeout`]).
+/// `MV_E_NODATA` — no frame arrived within the timeout (maps to `CameraError::Timeout`
+/// in `smt_vision::camera`).
 ///
 /// From the public SDK error table (`MV_CC_GetImageBuffer` timeout path). The SDK
 /// returns error codes as unsigned 32-bit values with the high bit set; as an `i32`
@@ -370,7 +371,7 @@ impl MvsApi {
     /// # Safety
     /// The library must be a genuine `libMvCameraControl.so`: resolving a symbol of
     /// the wrong type from another library would be undefined behaviour. The caller
-    /// guarantees the path (see [`sdk_search_paths`]).
+    /// guarantees the path (see `sdk_search_paths` in this module).
     pub unsafe fn load(lib: &Library) -> Result<Self, libloading::Error> {
         // `Symbol<T>` borrows the library; copying the function pointer out keeps the
         // table owned alongside an `Arc<Library>` in the driver.

@@ -1,0 +1,1158 @@
+//! Dual-camera MJPEG service replacing `camera_service.py` (port 8082).
+//!
+//! The Python prototype's behaviour, reimplemented in Rust on the pure-Rust vision
+//! stack (`smt-vision` traits + the quarantined `smt-vision-ffi` driver):
+//!
+//! * Two cameras by serial only — top mark `MV-CB060-10GM-S-W` (`DA6699970`, GigE)
+//!   and bottom fly-vision `MV-CU013-A0UM` (`DA5607758`, USB3) — each with its own
+//!   reconnecting capture loop (`grab_fresh_frame`, software trigger).
+//! * MJPEG streams `/stream/top`, `/stream/bottom`, `/stream/calib`
+//!   (`multipart/x-mixed-replace; boundary=frame`, ~25 fps), snapshots
+//!   `/snapshot/top` and `/snapshot/bottom` (latest JPEG, or 503 while offline).
+//! * Nozzle auto-centering on the bottom camera's calibration zoom (`/stream/calib`
+//!   and `/api/vision/nozzle-center`): centre crop → threshold → largest dark blob
+//!   near the centre → offset in microns (`MICRONS_PER_PIXEL`) + concentric
+//!   10/25/50/100 µm reticle rings.
+//! * LED control `/api/camera/light?cam=upper|lower|both&state=0|1` through the
+//!   [`MachineRouter`](smt_link::topology::MachineRouter) (`1025q/k` on head `:2000`,
+//!   `10190q/k` on gantry `:1000`), and `/status` + `/health` JSON.
+//!
+//! # Deliberate deviations from the Python prototype
+//!
+//! * **No text overlays.** The prototype draws status text onto the video
+//!   (`"DX: … um"`, `"0201 ALIGNED"`). Pure Rust has no font rasterizer without a
+//!   new dependency, and a font is not worth the weight here: the same values are
+//!   served as JSON (`/api/vision/nozzle-center`, `/status`). Rings, crosshair and
+//!   the status box are drawn; text is not.
+//! * **No OpenCV.** Resize is bilinear in pure Rust; the tip detector is threshold
+//!   + connected components (the prototype's `findContours` + `minEnclosingCircle`
+//!   equivalent); JPEG comes from the pure-Rust `jpeg-encoder` crate.
+//! * **Micron scale is the prototype's unvalidated constant** (`3.75 µm/px`). The
+//!   `.tup` calibration scales in `docs/camera-integration.md` disagree with it
+//!   (~36 µm/px for the bottom camera) — the calibration run must settle which is
+//!   right; until then the service reproduces the prototype's numbers and the
+//!   offset is observation, never a motion correction.
+//! * **The router is the fitted three-controller topology.** The service builds a
+//!   `MachineRouter::new(ThreeControllerZmc303x, …)` with the real `ZmcDriver`, so
+//!   it refuses to start without both vendor SDKs — correct on the machine host,
+//!   loud everywhere else.
+//!
+//! # ⚠ Safety
+//!
+//! This service streams pixels and switches LEDs. It commands **no motion**: the
+//! only router method it ever calls is `set_camera_led`. The ZMC driver is opened
+//! only so the router can be constructed in the fitted topology; no jog, lift or
+//! rotate path exists in this module.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use smt_contract::time::TimePoint;
+use smt_link::topology::{MachineRouter, MachineTopology};
+use smt_link::udp::MachineLink;
+use smt_vision::camera::CameraId;
+use smt_vision::frame::{GrayFrame, PixelCamera};
+use smt_vision_ffi::MvsCamera;
+use smt_zmc_ffi::{ZmcConfig, ZmcDriver};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+/// Default HTTP port (same as `camera_service.py`).
+pub const DEFAULT_PORT: u16 = 8082;
+
+/// Default gantry board address (LED + feeders).
+pub const DEFAULT_GANTRY_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 116);
+/// Default head board address (LED + Z/R/valves).
+pub const DEFAULT_HEAD_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 2, 116);
+/// Default ZMC303X address (`query-zmc.ps1`).
+pub const DEFAULT_ZMC_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 11);
+
+/// Optical scale from the Python prototype (`MICRONS_PER_PIXEL = 3.75`).
+///
+/// ⚠ Unvalidated legacy constant — see the module docs. The `.tup` scales disagree.
+pub const MICRONS_PER_PIXEL: f64 = 3.75;
+
+/// Preview sizes (same as the prototype's `cv2.resize` targets).
+const TOP_PREVIEW_W: u32 = 960;
+const TOP_PREVIEW_H: u32 = 640;
+const BOTTOM_PREVIEW_W: u32 = 640;
+const BOTTOM_PREVIEW_H: u32 = 512;
+/// Calibration zoom crop (prototype: 400×320 centre crop → 640×512).
+const CALIB_CROP_W: u32 = 400;
+const CALIB_CROP_H: u32 = 320;
+
+/// Tip-detector tuning, from the prototype (`threshold 45`, area 300–50000,
+/// centre distance < 180 px, 0201-aligned within ±15 µm).
+const TIP_THRESHOLD: u8 = 45;
+const TIP_MIN_AREA: usize = 300;
+const TIP_MAX_AREA: usize = 50_000;
+const TIP_MAX_CENTER_DIST_PX: f64 = 180.0;
+const TIP_ALIGNED_UM: f64 = 15.0;
+
+/// Service configuration (CLI flags).
+#[derive(Debug, Clone, Copy)]
+pub struct CameraServiceConfig {
+    /// HTTP port.
+    pub port: u16,
+    /// Gantry board IPv4 (LED + feeders).
+    pub gantry_ip: Ipv4Addr,
+    /// Head board IPv4 (LED + Z/R/valves).
+    pub head_ip: Ipv4Addr,
+    /// ZMC303X IPv4 (topology router backend).
+    pub zmc_ip: Ipv4Addr,
+}
+
+impl Default for CameraServiceConfig {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_PORT,
+            gantry_ip: DEFAULT_GANTRY_IP,
+            head_ip: DEFAULT_HEAD_IP,
+            zmc_ip: DEFAULT_ZMC_IP,
+        }
+    }
+}
+
+/// Nozzle-tip offset measured on the bottom camera's calibration zoom.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NozzleOffset {
+    /// A tip was found near the centre.
+    pub detected: bool,
+    /// Horizontal offset, microns (+ = tip right of centre).
+    pub dx_um: f64,
+    /// Vertical offset, microns (+ = tip below centre).
+    pub dy_um: f64,
+    /// Tip radius, microns.
+    pub radius_um: f64,
+}
+
+impl Default for NozzleOffset {
+    fn default() -> Self {
+        Self { detected: false, dx_um: 0.0, dy_um: 0.0, radius_um: 0.0 }
+    }
+}
+
+/// Per-camera shared state: the latest JPEGs, liveness, and (bottom) tip offset.
+#[derive(Default)]
+struct CameraSlot {
+    /// A capture loop is currently delivering frames.
+    online: bool,
+    /// Frames delivered in the last second.
+    fps: u32,
+    /// LED ring state (last commanded).
+    light: bool,
+    /// Latest preview JPEG.
+    frame: Option<Arc<Vec<u8>>>,
+    /// Latest calibration-zoom JPEG (bottom camera only).
+    calib_frame: Option<Arc<Vec<u8>>>,
+    /// Latest tip measurement (bottom camera only).
+    offset: NozzleOffset,
+}
+
+/// Shared service state.
+#[derive(Default)]
+struct SharedState {
+    /// Top-mark camera slot.
+    top: CameraSlot,
+    /// Bottom fly-vision camera slot.
+    bottom: CameraSlot,
+}
+
+/// Read the shared state, tolerating a poisoned lock (a panicked capture loop must
+/// not take the HTTP server down with it).
+fn read_state(state: &RwLock<SharedState>) -> std::sync::RwLockReadGuard<'_, SharedState> {
+    state.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Write the shared state, tolerating a poisoned lock.
+fn write_state(state: &RwLock<SharedState>) -> std::sync::RwLockWriteGuard<'_, SharedState> {
+    state.write().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---------------------------------------------------------------------------
+// Pure image processing (no I/O; unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// Bilinear downscale of a `Mono8` buffer (`sw`×`sh` → `tw`×`th`).
+///
+/// Returns an empty vector for a zero target size.
+#[must_use]
+pub fn downscale_bilinear(src: &[u8], sw: u32, sh: u32, tw: u32, th: u32) -> Vec<u8> {
+    if tw == 0 || th == 0 || sw == 0 || sh == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; (tw * th) as usize];
+    let scale_x = f64::from(sw) / f64::from(tw);
+    let scale_y = f64::from(sh) / f64::from(th);
+    for oy in 0..th {
+        for ox in 0..tw {
+            let sx = (f64::from(ox) + 0.5).mul_add(scale_x, -0.5);
+            let sy = (f64::from(oy) + 0.5).mul_add(scale_y, -0.5);
+            let v = sample_bilinear(src, sw, sh, sx, sy);
+            if let Some(slot) = out.get_mut((oy * tw + ox) as usize) {
+                *slot = v;
+            }
+        }
+    }
+    out
+}
+
+/// Bilinear sample of a `Mono8` buffer at fractional coordinates, clamped to the
+/// edges (0 outside the buffer is impossible: coordinates are clamped first).
+fn sample_bilinear(src: &[u8], sw: u32, sh: u32, x: f64, y: f64) -> u8 {
+    let x = x.clamp(0.0, f64::from(sw.saturating_sub(1)));
+    let y = y.clamp(0.0, f64::from(sh.saturating_sub(1)));
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(sw - 1);
+    let y1 = (y0 + 1).min(sh - 1);
+    let dx = x - f64::from(x0);
+    let dy = y - f64::from(y0);
+    let at =
+        |xx: u32, yy: u32| -> f64 { f64::from(*src.get((yy * sw + xx) as usize).unwrap_or(&0)) };
+    let top = at(x0, y0) + dx * (at(x1, y0) - at(x0, y0));
+    let bot = at(x0, y1) + dx * (at(x1, y1) - at(x0, y1));
+    (top + dy * (bot - top)).round().clamp(0.0, 255.0) as u8
+}
+
+/// Expand `Mono8` to `RGB8` (grey → `(v, v, v)`).
+#[must_use]
+pub fn mono_to_rgb(gray: &[u8]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(gray.len() * 3);
+    for &v in gray {
+        rgb.push(v);
+        rgb.push(v);
+        rgb.push(v);
+    }
+    rgb
+}
+
+/// A small RGB drawing surface over a `Vec<u8>` buffer (bounds-checked, no slice
+/// indexing — the workspace lints forbid it in safe code).
+struct Canvas<'a> {
+    rgb: &'a mut [u8],
+    w: u32,
+    h: u32,
+}
+
+impl Canvas<'_> {
+    /// Set one pixel, bounds-checked (out-of-range writes are silently dropped).
+    fn set(&mut self, x: i32, y: i32, color: (u8, u8, u8)) {
+        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 {
+            return;
+        }
+        let idx = ((y as u32 * self.w + x as u32) * 3) as usize;
+        if let Some(px) = self.rgb.get_mut(idx..idx + 3) {
+            for (slot, v) in px.iter_mut().zip([color.0, color.1, color.2]) {
+                *slot = v;
+            }
+        }
+    }
+
+    /// Bresenham line.
+    fn line(&mut self, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: (u8, u8, u8)) {
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        loop {
+            self.set(x0, y0, color);
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += sy;
+            }
+        }
+    }
+
+    /// Midpoint circle outline.
+    fn circle(&mut self, cx: i32, cy: i32, r: i32, color: (u8, u8, u8)) {
+        if r <= 0 {
+            return;
+        }
+        let mut x = 0;
+        let mut y = r;
+        let mut d = 3 - 2 * r;
+        while y >= x {
+            for (px, py) in [
+                (cx + x, cy + y),
+                (cx - x, cy + y),
+                (cx + x, cy - y),
+                (cx - x, cy - y),
+                (cx + y, cy + x),
+                (cx - y, cy + x),
+                (cx + y, cy - x),
+                (cx - y, cy - x),
+            ] {
+                self.set(px, py, color);
+            }
+            x += 1;
+            if d > 0 {
+                y -= 1;
+                d += 4 * (x - y) + 10;
+            } else {
+                d += 4 * x + 6;
+            }
+        }
+    }
+
+    /// Rectangle outline.
+    fn rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: (u8, u8, u8)) {
+        self.line(x0, y0, x1, y0, color);
+        self.line(x1, y0, x1, y1, color);
+        self.line(x1, y1, x0, y1, color);
+        self.line(x0, y1, x0, y0, color);
+    }
+
+    /// Filled rectangle.
+    fn fill_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: (u8, u8, u8)) {
+        for y in y0.max(0)..=y1.min(self.h as i32 - 1) {
+            for x in x0.max(0)..=x1.min(self.w as i32 - 1) {
+                self.set(x, y, color);
+            }
+        }
+    }
+}
+
+/// Encode an `RGB8` buffer as JPEG.
+fn encode_jpeg_rgb(rgb: &[u8], w: u16, h: u16, quality: u8) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let encoder = jpeg_encoder::Encoder::new(&mut buf, quality);
+    encoder
+        .encode(rgb, w, h, jpeg_encoder::ColorType::Rgb)
+        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+    Ok(buf)
+}
+
+/// Crop the centre `cw`×`ch` region of a `Mono8` frame.
+#[must_use]
+pub fn center_crop(frame: &GrayFrame, cw: u32, ch: u32) -> Vec<u8> {
+    let (sw, sh) = (frame.width(), frame.height());
+    let x0 = sw.saturating_sub(cw) / 2;
+    let y0 = sh.saturating_sub(ch) / 2;
+    let mut out = Vec::with_capacity((cw * ch) as usize);
+    for y in y0..(y0 + ch).min(sh) {
+        for x in x0..(x0 + cw).min(sw) {
+            out.push(frame.pixel(x, y).unwrap_or(0));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tip detection + frame rendering
+// ---------------------------------------------------------------------------
+
+/// The largest dark blob near the centre of a greyscale buffer, if any.
+///
+/// Mirrors the prototype: threshold (dark → foreground) → connected components →
+/// the blob with the largest area inside 300–50000 px and within 180 px of the
+/// centre wins. Returns `(centroid_x, centroid_y, radius_px, area_px)`.
+fn find_tip_blob(gray: &[u8], w: u32, h: u32) -> Option<(f64, f64, f64, usize)> {
+    let n = (w * h) as usize;
+    if gray.len() < n {
+        return None;
+    }
+    let cx = f64::from(w) / 2.0;
+    let cy = f64::from(h) / 2.0;
+    let mut visited = vec![false; n];
+    let mut best: Option<(f64, f64, f64, usize)> = None;
+    for i in 0..n {
+        let foreground = gray.get(i).is_some_and(|&v| v <= TIP_THRESHOLD);
+        if visited.get(i).copied().unwrap_or(true) || !foreground {
+            continue;
+        }
+        // Flood-fill one connected component (8-connected, explicit stack).
+        let mut stack = vec![i];
+        if let Some(slot) = visited.get_mut(i) {
+            *slot = true;
+        }
+        let mut sum_x: u64 = 0;
+        let mut sum_y: u64 = 0;
+        let mut area: usize = 0;
+        let mut px: Vec<(u32, u32)> = Vec::new();
+        while let Some(p) = stack.pop() {
+            let x = (p as u32) % w;
+            let y = (p as u32) / w;
+            sum_x += u64::from(x);
+            sum_y += u64::from(y);
+            area += 1;
+            px.push((x, y));
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    let np = (ny as u32 * w + nx as u32) as usize;
+                    let unvisited = !visited.get(np).copied().unwrap_or(true);
+                    let fg = gray.get(np).is_some_and(|&v| v <= TIP_THRESHOLD);
+                    if unvisited && fg {
+                        if let Some(slot) = visited.get_mut(np) {
+                            *slot = true;
+                        }
+                        stack.push(np);
+                    }
+                }
+            }
+        }
+        if !(TIP_MIN_AREA..=TIP_MAX_AREA).contains(&area) {
+            continue;
+        }
+        let bcx = sum_x as f64 / area as f64;
+        let bcy = sum_y as f64 / area as f64;
+        let dist = ((bcx - cx).powi(2) + (bcy - cy).powi(2)).sqrt();
+        if dist > TIP_MAX_CENTER_DIST_PX {
+            continue;
+        }
+        let radius = px
+            .iter()
+            .map(|&(x, y)| ((f64::from(x) - bcx).powi(2) + (f64::from(y) - bcy).powi(2)).sqrt())
+            .fold(0.0f64, f64::max);
+        if best.as_ref().map_or(true, |(_, _, _, best_area)| area > *best_area) {
+            best = Some((bcx, bcy, radius, area));
+        }
+    }
+    best
+}
+
+/// Detect the nozzle tip in a bottom-camera frame's calibration crop.
+///
+/// Returns the offset in microns (prototype's `MICRONS_PER_PIXEL` scale) and the
+/// tip radius. `None` when no blob is found.
+///
+/// The crop holds ORIGINAL sensor pixels, so one crop pixel is one
+/// `MICRONS_PER_PIXEL` — the prototype's `scale_factor = 400/640` only undoes its
+/// own upscale to the 640-wide preview before reading the centroid. Do NOT
+/// multiply by the scale here (that would undershoot the offset by 1.6×).
+#[must_use]
+pub fn detect_nozzle_tip(frame: &GrayFrame) -> Option<NozzleOffset> {
+    let crop = center_crop(frame, CALIB_CROP_W, CALIB_CROP_H);
+    let (bcx, bcy, radius, _) = find_tip_blob(&crop, CALIB_CROP_W, CALIB_CROP_H)?;
+    let ccx = f64::from(CALIB_CROP_W) / 2.0;
+    let ccy = f64::from(CALIB_CROP_H) / 2.0;
+    Some(NozzleOffset {
+        detected: true,
+        dx_um: (bcx - ccx) * MICRONS_PER_PIXEL,
+        dy_um: (bcy - ccy) * MICRONS_PER_PIXEL,
+        radius_um: radius * MICRONS_PER_PIXEL,
+    })
+}
+
+/// Render a top-camera frame as a preview JPEG (960×640, green crosshair + orange
+/// fiducial circle, like the prototype).
+fn render_top(frame: &GrayFrame) -> Result<Vec<u8>, String> {
+    let small = downscale_bilinear(
+        frame.pixels(),
+        frame.width(),
+        frame.height(),
+        TOP_PREVIEW_W,
+        TOP_PREVIEW_H,
+    );
+    let mut rgb = mono_to_rgb(&small);
+    let (w, h) = (TOP_PREVIEW_W as i32, TOP_PREVIEW_H as i32);
+    let cx = w / 2;
+    let cy = h / 2;
+    let mut canvas = Canvas { rgb: &mut rgb, w: TOP_PREVIEW_W, h: TOP_PREVIEW_H };
+    canvas.line(cx - 25, cy, cx + 25, cy, (120, 255, 0));
+    canvas.line(cx, cy - 25, cx, cy + 25, (120, 255, 0));
+    canvas.circle(cx, cy, 12, (255, 200, 0));
+    canvas.circle(cx, cy, 4, (255, 200, 0));
+    encode_jpeg_rgb(&rgb, TOP_PREVIEW_W as u16, TOP_PREVIEW_H as u16, 80)
+}
+
+/// Render a bottom-camera frame as a preview JPEG (640×512, crosshair + circle).
+fn render_bottom(frame: &GrayFrame) -> Result<Vec<u8>, String> {
+    let small = downscale_bilinear(
+        frame.pixels(),
+        frame.width(),
+        frame.height(),
+        BOTTOM_PREVIEW_W,
+        BOTTOM_PREVIEW_H,
+    );
+    let mut rgb = mono_to_rgb(&small);
+    let (w, h) = (BOTTOM_PREVIEW_W as i32, BOTTOM_PREVIEW_H as i32);
+    let cx = w / 2;
+    let cy = h / 2;
+    let mut canvas = Canvas { rgb: &mut rgb, w: BOTTOM_PREVIEW_W, h: BOTTOM_PREVIEW_H };
+    canvas.line(cx - 20, cy, cx + 20, cy, (0, 255, 0));
+    canvas.line(cx, cy - 20, cx, cy + 20, (0, 255, 0));
+    canvas.circle(cx, cy, 12, (0, 255, 255));
+    encode_jpeg_rgb(&rgb, BOTTOM_PREVIEW_W as u16, BOTTOM_PREVIEW_H as u16, 80)
+}
+
+/// Render the bottom-camera calibration zoom (400×320 centre crop → 640×512)
+/// with reticle rings at 10/25/50/100 µm and a status box.
+///
+/// The tip marker + offset text of the prototype are NOT drawn: no font rasterizer
+/// in pure Rust (see module docs); the numbers are served via JSON.
+fn render_calib(frame: &GrayFrame, offset: Option<NozzleOffset>) -> Result<Vec<u8>, String> {
+    let crop = center_crop(frame, CALIB_CROP_W, CALIB_CROP_H);
+    let small =
+        downscale_bilinear(&crop, CALIB_CROP_W, CALIB_CROP_H, BOTTOM_PREVIEW_W, BOTTOM_PREVIEW_H);
+    let mut rgb = mono_to_rgb(&small);
+    let (w, h) = (BOTTOM_PREVIEW_W as i32, BOTTOM_PREVIEW_H as i32);
+    let cx = w / 2;
+    let cy = h / 2;
+    let mut canvas = Canvas { rgb: &mut rgb, w: BOTTOM_PREVIEW_W, h: BOTTOM_PREVIEW_H };
+    canvas.line(cx - 20, cy, cx + 20, cy, (0, 255, 0));
+    canvas.line(cx, cy - 20, cx, cy + 20, (0, 255, 0));
+    // Reticle rings: prototype's px_per_um = 1 / (3.75 / 1.6) ≈ 0.4267.
+    let zoom_scale = f64::from(BOTTOM_PREVIEW_W) / f64::from(CALIB_CROP_W);
+    let px_per_um = 1.0 / (MICRONS_PER_PIXEL / zoom_scale);
+    for (radius_um, color) in [
+        (10.0, (100, 255, 0)),
+        (25.0, (255, 220, 0)),
+        (50.0, (255, 150, 0)),
+        (100.0, (255, 100, 150)),
+    ] {
+        let r = (radius_um * px_per_um).round() as i32;
+        if r > 3 {
+            canvas.circle(cx, cy, r, color);
+        }
+    }
+    // Status box (numbers via /api/vision/nozzle-center — no text drawn).
+    canvas.fill_rect(10, 10, 380, 58, (30, 20, 15));
+    canvas.rect(10, 10, 380, 58, (100, 70, 50));
+    // Tip marker: green circle at the detected tip position (upscaled crop coords).
+    if let Some(off) = offset.filter(|o| o.detected) {
+        let scale = f64::from(BOTTOM_PREVIEW_W) / f64::from(CALIB_CROP_W);
+        let tx = (f64::from(cx) + off.dx_um / MICRONS_PER_PIXEL * scale).round() as i32;
+        let ty = (f64::from(cy) + off.dy_um / MICRONS_PER_PIXEL * scale).round() as i32;
+        let tr = (off.radius_um / MICRONS_PER_PIXEL * scale).round() as i32;
+        canvas.circle(tx, ty, tr.max(3), (0, 255, 0));
+    }
+    encode_jpeg_rgb(&rgb, BOTTOM_PREVIEW_W as u16, BOTTOM_PREVIEW_H as u16, 85)
+}
+
+/// Dark placeholder JPEG for offline streams (640×480, border box).
+fn placeholder_jpeg() -> Vec<u8> {
+    let (w, h) = (640u32, 480u32);
+    let mut rgb = vec![40u8; (w * h * 3) as usize];
+    let mut canvas = Canvas { rgb: &mut rgb, w, h };
+    canvas.rect(8, 8, w as i32 - 8, h as i32 - 8, (120, 120, 120));
+    encode_jpeg_rgb(&rgb, 640, 480, 70).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Capture loops (blocking threads; each camera reconnects on failure)
+// ---------------------------------------------------------------------------
+
+/// Open one camera by role (serial only, never enumeration index).
+fn open_camera(id: CameraId) -> Result<MvsCamera, String> {
+    match id {
+        CameraId::TopMark => MvsCamera::open_top(),
+        CameraId::BottomComponent => MvsCamera::open_bottom(),
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// One camera's capture loop: open → grab → render → publish, forever (or until
+/// `stop` is set). Reopens after any failure, mirroring the Python worker.
+fn capture_loop(id: CameraId, state: Arc<RwLock<SharedState>>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Relaxed) {
+        let mut camera = match open_camera(id) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("camera-service: {id:?} open failed: {e} (retry in 2s)");
+                sleep_blocking(Duration::from_secs(2), &stop);
+                continue;
+            }
+        };
+        eprintln!("camera-service: {id:?} opened (serial {})", camera.serial());
+        {
+            let mut st = write_state(&state);
+            let slot = slot_mut(&mut st, id);
+            slot.online = true;
+        }
+        let mut frames: u32 = 0;
+        let mut fps_window_start = Instant::now();
+        let origin = Instant::now();
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let now = TimePoint::from_nanos(
+                u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+            match camera.grab_fresh_frame(1, now) {
+                Ok(frame) => {
+                    frames += 1;
+                    let (preview, calib, offset) = render_frame(id, &frame);
+                    let mut st = write_state(&state);
+                    let slot = slot_mut(&mut st, id);
+                    if let Some(jpeg) = preview {
+                        slot.frame = Some(Arc::new(jpeg));
+                    }
+                    if let Some(jpeg) = calib {
+                        slot.calib_frame = Some(Arc::new(jpeg));
+                    }
+                    if let Some(off) = offset {
+                        slot.offset = off;
+                    }
+                    if fps_window_start.elapsed() >= Duration::from_secs(1) {
+                        slot.fps = frames;
+                        frames = 0;
+                        fps_window_start = Instant::now();
+                    }
+                }
+                Err(e) => {
+                    eprintln!("camera-service: {id:?} grab failed: {e:?} (reopening)");
+                    let mut st = write_state(&state);
+                    slot_mut(&mut st, id).online = false;
+                    break;
+                }
+            }
+        }
+        sleep_blocking(Duration::from_secs(1), &stop);
+    }
+}
+
+/// Blocking sleep that wakes early when `stop` is set.
+fn sleep_blocking(d: Duration, stop: &AtomicBool) {
+    let deadline = Instant::now() + d;
+    while Instant::now() < deadline {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Render one grabbed frame into its JPEG(s). Errors are logged by the caller and
+/// the frame is skipped (a failed render must not kill the capture loop).
+fn render_frame(
+    id: CameraId,
+    frame: &GrayFrame,
+) -> (Option<Vec<u8>>, Option<Vec<u8>>, Option<NozzleOffset>) {
+    match id {
+        CameraId::TopMark => match render_top(frame) {
+            Ok(jpeg) => (Some(jpeg), None, None),
+            Err(e) => {
+                eprintln!("camera-service: top render failed: {e}");
+                (None, None, None)
+            }
+        },
+        CameraId::BottomComponent => {
+            let offset = detect_nozzle_tip(frame);
+            let preview = match render_bottom(frame) {
+                Ok(jpeg) => Some(jpeg),
+                Err(e) => {
+                    eprintln!("camera-service: bottom render failed: {e}");
+                    None
+                }
+            };
+            let calib = match render_calib(frame, offset) {
+                Ok(jpeg) => Some(jpeg),
+                Err(e) => {
+                    eprintln!("camera-service: calib render failed: {e}");
+                    None
+                }
+            };
+            (preview, calib, offset)
+        }
+    }
+}
+
+fn slot_mut(state: &mut SharedState, id: CameraId) -> &mut CameraSlot {
+    match id {
+        CameraId::TopMark => &mut state.top,
+        CameraId::BottomComponent => &mut state.bottom,
+    }
+}
+
+fn slot(state: &SharedState, id: CameraId) -> &CameraSlot {
+    match id {
+        CameraId::TopMark => &state.top,
+        CameraId::BottomComponent => &state.bottom,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP server (hand-rolled; the service has no web framework dependency)
+// ---------------------------------------------------------------------------
+
+/// Handle one connection: parse the request line, route, write the response.
+async fn handle_conn(
+    mut stream: TcpStream,
+    state: Arc<RwLock<SharedState>>,
+    router: Arc<MachineRouter>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut buf = [0u8; 8192];
+    let n = match stream.read(&mut buf).await {
+        Ok(0) | Err(_) => return,
+        Ok(n) => n,
+    };
+    let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+    let mut lines = req.lines();
+    let Some(first) = lines.next() else { return };
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/");
+    if method != "GET" {
+        let _ = write_response(&mut stream, 405, "text/plain", b"Method Not Allowed", true).await;
+        return;
+    }
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+    match path {
+        "/health" => {
+            let body = b"OK";
+            let _ = write_response(&mut stream, 200, "text/plain", body, true).await;
+        }
+        "/status" => {
+            let body = status_json(&state);
+            let _ =
+                write_response(&mut stream, 200, "application/json", body.as_bytes(), true).await;
+        }
+        "/api/camera/light" => {
+            let params = parse_query(query.unwrap_or(""));
+            let cam = params.get("cam").map(String::as_str).unwrap_or("");
+            let on = params.get("state").map(String::as_str).unwrap_or("") == "1";
+            let targets: Vec<CameraId> = match cam {
+                "upper" => vec![CameraId::TopMark],
+                "lower" => vec![CameraId::BottomComponent],
+                "both" => vec![CameraId::TopMark, CameraId::BottomComponent],
+                _ => vec![],
+            };
+            if targets.is_empty() {
+                let body = serde_json::json!({"error": "cam must be upper|lower|both"});
+                let _ = write_response(
+                    &mut stream,
+                    400,
+                    "application/json",
+                    body.to_string().as_bytes(),
+                    true,
+                )
+                .await;
+                return;
+            }
+            for id in &targets {
+                if let Err(e) = router.set_camera_led(*id == CameraId::TopMark, on) {
+                    let body = serde_json::json!({"error": format!("LED control failed: {e:?}")});
+                    let _ = write_response(
+                        &mut stream,
+                        502,
+                        "application/json",
+                        body.to_string().as_bytes(),
+                        true,
+                    )
+                    .await;
+                    return;
+                }
+                let mut st = write_state(&state);
+                slot_mut(&mut st, *id).light = on;
+            }
+            let body = serde_json::json!({"cam": cam, "state": if on { 1 } else { 0 }});
+            let _ = write_response(
+                &mut stream,
+                200,
+                "application/json",
+                body.to_string().as_bytes(),
+                true,
+            )
+            .await;
+        }
+        "/api/vision/nozzle-center" => {
+            let off = {
+                let st = read_state(&state);
+                st.bottom.offset
+            };
+            let body = serde_json::json!({
+                "detected": off.detected,
+                "dx_um": off.dx_um,
+                "dy_um": off.dy_um,
+                "radius_um": off.radius_um,
+                "aligned_0201": off.detected && off.dx_um.abs() <= TIP_ALIGNED_UM && off.dy_um.abs() <= TIP_ALIGNED_UM,
+                "microns_per_pixel": MICRONS_PER_PIXEL,
+            });
+            let _ = write_response(
+                &mut stream,
+                200,
+                "application/json",
+                body.to_string().as_bytes(),
+                true,
+            )
+            .await;
+        }
+        "/snapshot/top" | "/snapshot/bottom" => {
+            let id =
+                if path == "/snapshot/top" { CameraId::TopMark } else { CameraId::BottomComponent };
+            let frame = {
+                let st = read_state(&state);
+                slot(&st, id).frame.clone()
+            };
+            match frame {
+                Some(jpeg) => {
+                    let _ = write_response(&mut stream, 200, "image/jpeg", &jpeg, true).await;
+                }
+                None => {
+                    let _ = write_response(&mut stream, 503, "text/plain", b"camera offline", true)
+                        .await;
+                }
+            }
+        }
+        "/stream/top" | "/stream/bottom" | "/stream/calib" => {
+            let id =
+                if path == "/stream/top" { CameraId::TopMark } else { CameraId::BottomComponent };
+            let calib = path == "/stream/calib";
+            let _ = serve_mjpeg(&mut stream, &state, id, calib, &stop).await;
+        }
+        _ => {
+            let _ = write_response(&mut stream, 404, "text/plain", b"Not Found", true).await;
+        }
+    }
+}
+
+/// Parse a `a=b&c=d` query string (no percent-decoding needed for our parameters).
+fn parse_query(query: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            out.insert(k.to_string(), v.to_string());
+        }
+    }
+    out
+}
+
+/// Write one complete HTTP response (`Connection: close`).
+async fn write_response(
+    stream: &mut TcpStream,
+    code: u16,
+    content_type: &str,
+    body: &[u8],
+    close: bool,
+) -> io::Result<()> {
+    let reason = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "OK",
+    };
+    let header = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{}\r\n",
+        body.len(),
+        if close { "Connection: close" } else { "Connection: keep-alive" }
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await
+}
+
+/// `/status` JSON, mirroring the prototype's fields.
+fn status_json(state: &RwLock<SharedState>) -> String {
+    let st = read_state(state);
+    serde_json::json!({
+        "cameras": {
+            "top": {
+                "model": "MV-CB060-10GM-S-W",
+                "serial": "DA6699970",
+                "online": st.top.online,
+                "fps": st.top.fps,
+                "light": st.top.light,
+            },
+            "bottom": {
+                "model": "MV-CU013-A0UM",
+                "serial": "DA5607758",
+                "online": st.bottom.online,
+                "fps": st.bottom.fps,
+                "light": st.bottom.light,
+            },
+        },
+        "nozzle_center": {
+            "detected": st.bottom.offset.detected,
+            "dx_um": st.bottom.offset.dx_um,
+            "dy_um": st.bottom.offset.dy_um,
+            "radius_um": st.bottom.offset.radius_um,
+        },
+    })
+    .to_string()
+}
+
+/// Serve one MJPEG stream until the client disconnects or the service stops.
+async fn serve_mjpeg(
+    stream: &mut TcpStream,
+    state: &RwLock<SharedState>,
+    id: CameraId,
+    calib: bool,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    stream.write_all(header.as_bytes()).await?;
+    let placeholder = placeholder_jpeg();
+    let mut ticker = tokio::time::interval(Duration::from_millis(40));
+    loop {
+        ticker.tick().await;
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let frame: Option<Arc<Vec<u8>>> = {
+            let st = read_state(state);
+            let slot = slot(&st, id);
+            if calib {
+                slot.calib_frame.clone().or_else(|| slot.frame.clone())
+            } else {
+                slot.frame.clone()
+            }
+        };
+        let jpeg: &[u8] = frame.as_deref().unwrap_or(&placeholder);
+        let part_header = format!(
+            "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+            jpeg.len()
+        );
+        if stream.write_all(part_header.as_bytes()).await.is_err() {
+            return Ok(());
+        }
+        if stream.write_all(jpeg).await.is_err() {
+            return Ok(());
+        }
+        if stream.write_all(b"\r\n").await.is_err() {
+            return Ok(());
+        }
+        if stream.flush().await.is_err() {
+            return Ok(());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+/// Run the camera service until Ctrl-C. Builds the fitted three-controller
+/// topology router with the real ZMC driver, then serves HTTP on `config.port`.
+pub fn run(config: CameraServiceConfig) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+    rt.block_on(serve(config))
+}
+
+async fn serve(config: CameraServiceConfig) -> Result<(), String> {
+    // The router owns the LED path: gantry UDP for the lower LED, head UDP for the
+    // upper LED, ZMC303X as the motion backend of the fitted topology. Opening the
+    // ZMC driver verifies the controller is reachable before any LED is switched.
+    let link = MachineLink::connect(config.gantry_ip, config.head_ip).map_err(|e| {
+        format!("MachineLink connect failed ({:?}/{:?}): {e}", config.gantry_ip, config.head_ip)
+    })?;
+    let zmc = ZmcDriver::open(ZmcConfig { ip: config.zmc_ip, ..Default::default() })
+        .map_err(|e| format!("ZMC303X open failed: {e}"))?;
+    let router = Arc::new(
+        MachineRouter::new(
+            MachineTopology::ThreeControllerZmc303x,
+            Arc::new(link),
+            Some(Arc::new(zmc)),
+        )
+        .map_err(|e| format!("topology router failed: {e:?}"))?,
+    );
+    let state = Arc::new(RwLock::new(SharedState::default()));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    for id in [CameraId::TopMark, CameraId::BottomComponent] {
+        let state = Arc::clone(&state);
+        let stop = Arc::clone(&stop);
+        tokio::task::spawn_blocking(move || capture_loop(id, state, stop));
+    }
+
+    let listener = TcpListener::bind(("0.0.0.0", config.port))
+        .await
+        .map_err(|e| format!("failed to bind 0.0.0.0:{}: {e}", config.port))?;
+    eprintln!("camera-service: listening on 0.0.0.0:{}", config.port);
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("camera-service: Ctrl-C, shutting down");
+                stop.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        let state = Arc::clone(&state);
+                        let router = Arc::clone(&router);
+                        let stop = Arc::clone(&stop);
+                        tokio::spawn(async move {
+                            handle_conn(stream, state, router, stop).await;
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("camera-service: accept failed: {e}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smt_contract::time::TimePoint;
+    use smt_vision::camera::FrameHandle;
+
+    fn test_frame(id: CameraId, w: u32, h: u32, fill: u8) -> GrayFrame {
+        GrayFrame::new(
+            FrameHandle {
+                camera: id,
+                frame_id: 0,
+                triggered_at: TimePoint::from_nanos(0),
+                ready_at: TimePoint::from_nanos(0),
+                width_px: w,
+                height_px: h,
+            },
+            vec![fill; (w * h) as usize],
+        )
+        .expect("test frame")
+    }
+
+    fn is_jpeg(bytes: &[u8]) -> bool {
+        bytes.len() > 4
+            && bytes[0] == 0xFF
+            && bytes[1] == 0xD8
+            && bytes[bytes.len() - 2] == 0xFF
+            && bytes[bytes.len() - 1] == 0xD9
+    }
+
+    #[test]
+    fn downscale_keeps_uniform_frames_uniform() {
+        let src = vec![200u8; 1280 * 1024];
+        let out = downscale_bilinear(&src, 1280, 1024, 640, 512);
+        assert_eq!(out.len(), 640 * 512);
+        assert!(out.iter().all(|&v| v == 200));
+    }
+
+    #[test]
+    fn downscale_averages_a_2x2_block() {
+        let src = vec![0u8, 100, 200, 255];
+        let out = downscale_bilinear(&src, 2, 2, 1, 1);
+        assert_eq!(out.len(), 1);
+        // Bilinear sample at the block centre = mean of the four corners.
+        assert!((out[0] as i32 - 139).abs() <= 1, "got {}", out[0]);
+    }
+
+    #[test]
+    fn downscale_identity_preserves_pixels() {
+        let src: Vec<u8> = (0..16).collect();
+        let out = downscale_bilinear(&src, 4, 4, 4, 4);
+        assert_eq!(out, src);
+    }
+
+    #[test]
+    fn mono_to_rgb_expands_grey() {
+        assert_eq!(mono_to_rgb(&[0, 128, 255]), vec![0, 0, 0, 128, 128, 128, 255, 255, 255]);
+    }
+
+    #[test]
+    fn center_crop_takes_the_middle() {
+        // 6x4 frame with pixel = x; centre 2x2 crop starts at (2, 1).
+        let mut pixels = vec![0u8; 6 * 4];
+        for y in 0..4 {
+            for x in 0..6 {
+                pixels[y * 6 + x] = x as u8;
+            }
+        }
+        let frame = GrayFrame::new(
+            FrameHandle {
+                camera: CameraId::BottomComponent,
+                frame_id: 0,
+                triggered_at: TimePoint::from_nanos(0),
+                ready_at: TimePoint::from_nanos(0),
+                width_px: 6,
+                height_px: 4,
+            },
+            pixels,
+        )
+        .expect("test frame");
+        assert_eq!(center_crop(&frame, 2, 2), vec![2, 3, 2, 3]);
+    }
+
+    #[test]
+    fn tip_detection_measures_a_known_disc() {
+        // 1280x1024 bottom frame, bright background, one dark disc (r=20) centred
+        // 10 px right of the frame centre → dx = 10 * 3.75 = 37.5 µm, dy = 0.
+        let (w, h) = (1280u32, 1024u32);
+        let mut pixels = vec![200u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as i32 - 650;
+                let dy = y as i32 - 512;
+                if dx * dx + dy * dy <= 20 * 20 {
+                    pixels[(y * w + x) as usize] = 10;
+                }
+            }
+        }
+        let frame = GrayFrame::new(
+            FrameHandle {
+                camera: CameraId::BottomComponent,
+                frame_id: 0,
+                triggered_at: TimePoint::from_nanos(0),
+                ready_at: TimePoint::from_nanos(0),
+                width_px: w,
+                height_px: h,
+            },
+            pixels,
+        )
+        .expect("test frame");
+        let off = detect_nozzle_tip(&frame).expect("tip found");
+        assert!(off.detected);
+        assert!((off.dx_um - 37.5).abs() < 2.0, "dx_um = {}", off.dx_um);
+        assert!(off.dy_um.abs() < 2.0, "dy_um = {}", off.dy_um);
+        assert!((off.radius_um - 75.0).abs() < 5.0, "radius_um = {}", off.radius_um);
+    }
+
+    #[test]
+    fn tip_detection_finds_nothing_on_a_blank_frame() {
+        let frame = test_frame(CameraId::BottomComponent, 1280, 1024, 200);
+        assert!(detect_nozzle_tip(&frame).is_none());
+    }
+
+    #[test]
+    fn renders_produce_valid_jpegs() {
+        let top = test_frame(CameraId::TopMark, 3072, 2048, 128);
+        assert!(is_jpeg(&render_top(&top).expect("top render")));
+        let bottom = test_frame(CameraId::BottomComponent, 1280, 1024, 128);
+        assert!(is_jpeg(&render_bottom(&bottom).expect("bottom render")));
+        assert!(is_jpeg(&render_calib(&bottom, None).expect("calib render")));
+        assert!(is_jpeg(&placeholder_jpeg()));
+    }
+
+    #[test]
+    fn query_parsing_splits_pairs() {
+        let q = parse_query("cam=upper&state=1");
+        assert_eq!(q.get("cam").map(String::as_str), Some("upper"));
+        assert_eq!(q.get("state").map(String::as_str), Some("1"));
+        assert!(parse_query("").is_empty());
+    }
+
+    #[test]
+    fn status_json_names_both_cameras() {
+        let state = RwLock::new(SharedState::default());
+        let json = status_json(&state);
+        assert!(json.contains("DA6699970"), "{json}");
+        assert!(json.contains("DA5607758"), "{json}");
+    }
+}

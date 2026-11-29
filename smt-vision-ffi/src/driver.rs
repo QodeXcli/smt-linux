@@ -3,7 +3,7 @@
 //!
 //! # How it works
 //!
-//! 1. `dlopen` `libMvCameraControl.so` (see [`sys::sdk_search_paths`]) — the crate
+//! 1. `dlopen` `libMvCameraControl.so` (see `sys::sdk_search_paths` in this crate) — the crate
 //!    compiles with no SDK present; opening a camera without it fails loudly.
 //! 2. `MV_CC_EnumDevices(GIGE | USB)` and match the camera **by serial number only**
 //!    (`TOP_MARK_SERIAL` / `BOTTOM_COMPONENT_SERIAL`, `docs/camera-integration.md`).

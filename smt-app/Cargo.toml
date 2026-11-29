@@ -21,10 +21,32 @@ smt-job        = { path = "../smt-job" }
 smt-planner    = { path = "../smt-planner" }
 smt-link       = { path = "../smt-link" }
 smt-supervisor = { path = "../smt-supervisor" }
+# Camera service only (`--features mvs-ffi,zmc-ffi`): the pure-Rust vision traits
+# and the quarantined vendor drivers. Never linked without the features.
+smt-vision     = { path = "../smt-vision", optional = true }
+smt-vision-ffi = { path = "../smt-vision-ffi", optional = true }
+smt-zmc-ffi    = { path = "../smt-zmc-ffi", optional = true }
+tokio          = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"], optional = true }
+jpeg-encoder   = { version = "0.7", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4.5.61", features = ["derive"] }
 toml = "0.9.6"
+
+[features]
+default = []
+# Dual-camera MJPEG service (`camera-service` subcommand): needs the MVS camera
+# driver (mvs-ffi) and the ZMC303X driver (zmc-ffi, for the topology router that
+# switches the camera LEDs). Both vendor SDKs must be installed on the machine
+# host; the service refuses to start loudly without them.
+mvs-ffi = [
+    "dep:smt-vision-ffi",
+    "dep:smt-vision",
+    "dep:tokio",
+    "dep:jpeg-encoder",
+]
+# ZMC303X motion driver (topology router backend).
+zmc-ffi = ["dep:smt-zmc-ffi"]
 
 [lints]
 workspace = true

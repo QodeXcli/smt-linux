@@ -100,7 +100,7 @@ impl ZmcApi {
     /// # Safety
     /// The library must be a genuine `libzmotion.so`: resolving a symbol of the
     /// wrong type from another library would be undefined behaviour. The caller
-    /// guarantees the path (see [`sdk_search_paths`]).
+    /// guarantees the path (see `sdk_search_paths` in this module).
     pub unsafe fn load(lib: &Library) -> Result<Self, libloading::Error> {
         unsafe fn sym<T>(lib: &Library, name: &[u8]) -> Result<T, libloading::Error>
         where

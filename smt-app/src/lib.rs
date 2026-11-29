@@ -28,3 +28,8 @@ pub mod config;
 pub mod gates;
 pub mod pipeline;
 pub mod report;
+
+/// Dual-camera MJPEG service replacing `camera_service.py` (port 8082). Only
+/// compiled with `--features mvs-ffi,zmc-ffi` (both vendor SDKs); see the module.
+#[cfg(all(feature = "mvs-ffi", feature = "zmc-ffi"))]
+pub mod camera_service;

@@ -12,6 +12,7 @@ members = [
     "smt-vision",
     "smt-vision-ffi",
     "smt-zmc-ffi",
+    "smt-calibration",
     "smt-app",
 ]
 exclude = [

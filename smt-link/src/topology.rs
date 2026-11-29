@@ -91,6 +91,33 @@ pub enum TopologyError {
     NoPositionFeedback,
 }
 
+impl std::fmt::Display for TopologyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingZmcController => {
+                write!(f, "three-controller topology selected without a ZMC303X backend")
+            }
+            Self::GantryBoardDoesNotOwnMotion => {
+                write!(f, "attempted X/Y motion to :1000 while ThreeControllerZmc303x is active")
+            }
+            Self::UdpIo(e) => write!(f, "UDP link error on :1000 or :2000: {e}"),
+            Self::Zmc(e) => write!(f, "ZMC303X error: {e}"),
+            Self::NoPositionFeedback => {
+                write!(f, "no absolute gantry position is available in this topology")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TopologyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::UdpIo(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
 /// Honest per-controller outcome of a software stop fan-out (`CLAUDE.md`: "nothing models
 /// a stop accepted by two of three controllers").
 #[derive(Debug, Clone, PartialEq, Eq)]

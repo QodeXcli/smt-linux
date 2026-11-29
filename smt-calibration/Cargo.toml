@@ -1,0 +1,18 @@
+[package]
+name = "smt-calibration"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Feeder<->nozzle calibration: machine-frame verification, per-feeder measured pick points, per-nozzle pick-depth teach, and the honest-refusal wiring into the fetch sequence."
+
+[dependencies]
+smt-contract = { path = "../smt-contract" }
+smt-job = { path = "../smt-job" }
+smt-link = { path = "../smt-link" }
+smt-vision = { path = "../smt-vision" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

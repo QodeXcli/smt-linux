@@ -36,5 +36,5 @@
 pub mod driver;
 pub mod sys;
 
-pub use driver::{skew, ZmcConfig, ZmcDriver, ZmcError};
+pub use driver::{skew, SkewBaseline, SkewMonitor, ZmcConfig, ZmcDriver, ZmcError};
 pub use sys::ZMC_DEFAULT_IP;

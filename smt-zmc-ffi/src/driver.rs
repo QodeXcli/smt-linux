@@ -6,9 +6,8 @@
 //! * Axis 0 = X (head), axis 1 = Y1 (master gantry), axis 2 = Y2 (slave gantry).
 //! * `UNITS = 1` with `500 pulses/mm` (the program's own comment: Delta `P1-44=128`,
 //!   `P1-45=1`). The millimetre→pulse scale is therefore `500`, taken from the fitted
-//!   program — **not yet verified with a ruler on this machine** (`CLAUDE.md` demands
-//!   that measurement for every migrated scale; until it is done, treat the scale as
-//!   the program's claim, not a fact).
+//!   program — **ruler-verified by the owner on the machine 2026-11-29** (moves
+//!   commanded and measured with a ruler; axis directions also verified).
 //! * Y2 follows Y1 through the controller's FPGA `CONNECT(-1, Y1)` lock, so the
 //!   driver commands axes 0 and 1 only, and Y2 needs no separate move.
 //!
@@ -20,6 +19,18 @@
 //! `|MPOS(1) + MPOS(2)|`. A naive `|MPOS(1) − MPOS(2)|` would read roughly twice
 //! the Y position as "skew" and trip on the first move. `y2_sign` is configurable
 //! (`ZmcConfig`) in case the lock is ever reconfigured.
+//!
+//! # ⚠ Skew baseline — the sum is only meaningful against homing
+//!
+//! The raw sum is only zero when both encoders are zeroed (or exactly opposite)
+//! after homing. If `autorun.bas` only zeroes `MPOS(1)`, the raw sum is non-zero
+//! from the first move and a raw monitor false-alarms. [`SkewMonitor`] therefore
+//! records a **baseline** — the sum at connect, re-recorded after every homing
+//! ([`ZmcDriver::record_skew_baseline`]) — and monitors the *change* since then:
+//! `|sum_now − baseline|`. A baseline that is itself past the limit after homing
+//! means the homing did not leave the gantry square, and is reported, not hidden.
+//! ⚠ The connect-time baseline is only valid until the next homing: homing moves
+//! the encoders, so the baseline must be re-recorded after it.
 //!
 //! # ⚠ Safety residuals
 //!
@@ -47,8 +58,8 @@ const Y1_AXIS: u32 = 1;
 const Y2_AXIS: u32 = 2;
 
 /// Pulses per millimetre, from `autorun.bas` (`UNITS = 1`, "500 pulses/mm").
-/// ⚠ The fitted program's claim — verify with a ruler before trusting it for
-/// production moves.
+/// Ruler-verified by the owner on the machine 2026-11-29 (moves commanded and
+/// measured with a ruler; axis directions also verified).
 pub const DEFAULT_PULSES_PER_MM: f64 = 500.0;
 
 /// Default dual-Y skew trip limit, pulses (2 mm at 500 pulses/mm).
@@ -66,7 +77,8 @@ pub const DEFAULT_SETTLE_TOL_PULSES: i64 = 5;
 pub struct ZmcConfig {
     /// Controller address (default `192.168.0.11`, `query-zmc.ps1`).
     pub ip: Ipv4Addr,
-    /// Millimetre→pulse scale (default 500, `autorun.bas` — ruler-unverified).
+    /// Millimetre→pulse scale (default 500, `autorun.bas` — ruler-verified by the
+    /// owner on the machine 2026-11-29).
     pub pulses_per_mm: f64,
     /// Dual-Y skew trip limit, pulses (default 1000 — unvalidated, tune on-machine).
     pub skew_limit_pulses: i64,
@@ -106,9 +118,16 @@ pub enum ZmcError {
     /// The controller answered a query with text that does not parse: (command, reply).
     BadReply(String, String),
     /// Dual-Y skew passed the limit mid-move; the gantry was rapid-stopped.
+    /// The skew that tripped is the **relative** skew (change since the recorded
+    /// baseline); the raw sum and the baseline are carried so the operator can
+    /// tell a racked gantry from a stale baseline.
     SkewExceeded {
-        /// Measured skew, pulses.
+        /// Measured *relative* skew `|raw − baseline|`, pulses.
         skew_pulses: i64,
+        /// Raw skew `|MPOS(Y1) − y2_sign · MPOS(Y2)|` at the trip, pulses.
+        raw_skew_pulses: i64,
+        /// The baseline the relative skew was measured against, pulses.
+        baseline_pulses: Option<i64>,
         /// Configured limit, pulses.
         limit_pulses: i64,
     },
@@ -136,10 +155,12 @@ impl std::fmt::Display for ZmcError {
             Self::BadReply(cmd, reply) => {
                 write!(f, "controller reply to {cmd:?} did not parse: {reply:?}")
             }
-            Self::SkewExceeded { skew_pulses, limit_pulses } => write!(
-                f,
-                "dual-Y skew {skew_pulses} pulses exceeds limit {limit_pulses}; gantry rapid-stopped"
-            ),
+            Self::SkewExceeded { skew_pulses, raw_skew_pulses, baseline_pulses, limit_pulses } => {
+                write!(
+                    f,
+                    "dual-Y skew {skew_pulses} pulses (raw {raw_skew_pulses}, baseline {baseline_pulses:?}) exceeds limit {limit_pulses}; gantry rapid-stopped"
+                )
+            }
             Self::MoveTimeout { target, last } => write!(
                 f,
                 "move to {target:?} did not settle in time (last MPOS {last:?}); gantry rapid-stopped"
@@ -192,6 +213,8 @@ pub struct ZmcDriver {
     handle: Mutex<*mut c_void>,
     /// Driver configuration.
     config: ZmcConfig,
+    /// Dual-Y skew monitor, baselined at connect and re-recorded after homing.
+    skew: Mutex<SkewMonitor>,
 }
 
 // SAFETY: the raw controller handle is only ever touched while holding the
@@ -218,9 +241,21 @@ impl ZmcDriver {
         if ret != 0 || handle.is_null() {
             return Err(ZmcError::OpenFailed(ip, ret));
         }
-        let driver = Self { lib, handle: Mutex::new(handle), config };
-        // Fail fast: prove the link and the axis map before any motion is possible.
-        driver.mpos()?;
+        let monitor = SkewMonitor::new(config.skew_limit_pulses, config.y2_sign);
+        let driver = Self {
+            lib,
+            handle: Mutex::new(handle),
+            config,
+            skew: Mutex::new(monitor),
+        };
+        // Fail fast: prove the link and the axis map before any motion is possible,
+        // and record the connect-time skew baseline from the same read.
+        // ⚠ This baseline is only valid until the next homing — homing moves the
+        // encoders, so call `record_skew_baseline` after every homing.
+        let (_, y1, y2) = driver.mpos()?;
+        if let Ok(mut monitor) = driver.skew.lock() {
+            monitor.record_baseline(y1, y2);
+        }
         Ok(driver)
     }
 
@@ -269,12 +304,69 @@ impl ZmcDriver {
     /// Current dual-Y skew `|MPOS(Y1) − y2_sign · MPOS(Y2)|`, pulses.
     ///
     /// With the fitted lock (`y2_sign = −1`) this is `|MPOS(1) + MPOS(2)|`.
+    /// ⚠ This is the **raw** sum. It is a diagnostic; the move monitor watches
+    /// the *relative* skew instead — see [`Self::relative_skew_pulses`].
     ///
     /// # Errors
     /// [`ZmcError`] on a failed query or an unparsable reply.
     pub fn skew_pulses(&self) -> Result<i64, ZmcError> {
         let (_, y1, y2) = self.mpos()?;
         Ok(skew(y1, y2, self.config.y2_sign))
+    }
+
+    /// Current dual-Y skew **relative to the recorded baseline**, pulses:
+    /// `|raw − baseline|`. This is what the move monitor trips on.
+    ///
+    /// # Errors
+    /// [`ZmcError`] on a failed query or an unparsable reply.
+    pub fn relative_skew_pulses(&self) -> Result<i64, ZmcError> {
+        let (_, y1, y2) = self.mpos()?;
+        Ok(self.relative_skew(y1, y2))
+    }
+
+    /// Relative skew for one `MPOS` read, via the monitor (raw fallback when no
+    /// baseline has been recorded yet).
+    fn relative_skew(&self, y1: i64, y2: i64) -> i64 {
+        self.skew
+            .lock()
+            .map(|m| m.relative_skew(y1, y2).unwrap_or_else(|| m.raw_skew(y1, y2)))
+            .unwrap_or_else(|_| skew(y1, y2, self.config.y2_sign))
+    }
+
+    /// Re-record the skew baseline from a fresh `MPOS` read. Call this **after
+    /// every homing** — homing moves the encoders, so the connect-time baseline
+    /// is stale from then on.
+    ///
+    /// Returns the baseline and whether it is itself abnormal (`|baseline| >
+    /// limit`): a non-zero baseline after homing means the homing did not leave
+    /// the gantry square (or did not zero both encoders) and the operator should
+    /// investigate before trusting the monitor.
+    ///
+    /// # Errors
+    /// [`ZmcError`] on a failed query or an unparsable reply.
+    pub fn record_skew_baseline(&self) -> Result<SkewBaseline, ZmcError> {
+        let (_, y1, y2) = self.mpos()?;
+        let mut monitor = self
+            .skew
+            .lock()
+            .map_err(|_| ZmcError::InvalidParameter("ZMC skew mutex poisoned"))?;
+        let abnormal = monitor.record_baseline(y1, y2);
+        let baseline_pulses =
+            monitor.baseline().unwrap_or_else(|| skew(y1, y2, self.config.y2_sign));
+        Ok(SkewBaseline { baseline_pulses, abnormal })
+    }
+
+    /// The currently recorded skew baseline, pulses, if any.
+    #[must_use]
+    pub fn skew_baseline(&self) -> Option<i64> {
+        self.skew.lock().map(|m| m.baseline()).unwrap_or(None)
+    }
+
+    /// `true` when the recorded baseline is itself past the limit — the homing
+    /// did not leave the gantry square. `false` when no baseline is recorded.
+    #[must_use]
+    pub fn skew_baseline_abnormal(&self) -> bool {
+        self.skew_baseline().is_some_and(|b| b.abs() > self.config.skew_limit_pulses)
     }
 
     /// The configured controller IP.
@@ -286,8 +378,99 @@ impl ZmcDriver {
 
 /// Dual-Y skew in pulses: `|y1 − y2_sign · y2|`.
 #[must_use]
-pub fn skew(y1: i64, y2: i64, y2_sign: i32) -> i64 {
-    (y1 - i64::from(y2_sign) * y2).abs()
+pub const fn skew(y1: i64, y2: i64, y2_sign: i32) -> i64 {
+    (y1 - y2_sign as i64 * y2).abs()
+}
+
+/// The result of (re-)recording a skew baseline after homing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkewBaseline {
+    /// The recorded baseline sum `MPOS(Y1) − y2_sign · MPOS(Y2)`, pulses.
+    pub baseline_pulses: i64,
+    /// `true` when `|baseline| > limit` — the homing did not leave the gantry
+    /// square (or did not zero both encoders). Investigate before trusting the
+    /// monitor; do not silently re-zero around it.
+    pub abnormal: bool,
+}
+
+/// Dual-Y skew monitor: measures skew **relative to a baseline** recorded at
+/// connect / homing, not the raw encoder sum.
+///
+/// The fitted lock ratio is −1, so the raw skew is the signed sum
+/// `MPOS(Y1) + MPOS(Y2)` — but that sum is only zero when both encoders are
+/// zeroed (or exactly opposite) after homing. If `autorun.bas` only zeroes
+/// `MPOS(1)`, the raw sum is non-zero from the first move and a raw monitor
+/// false-alarms. The baseline records that homing sum; the monitor then watches
+/// the *change* since homing: `|sum_now − baseline|`.
+///
+/// Pure and hardware-free: the driver holds one behind a `Mutex` and feeds it
+/// live `MPOS` reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkewMonitor {
+    /// The homing sum, or `None` until a baseline is recorded.
+    baseline_pulses: Option<i64>,
+    /// Trip limit on the *relative* skew, pulses.
+    limit_pulses: i64,
+    /// Sign of the Y2 lock ratio (−1 fitted).
+    y2_sign: i32,
+}
+
+impl SkewMonitor {
+    /// Build a monitor with no baseline yet. Nothing is `exceeded` on a raw
+    /// reading alone until [`Self::record_baseline`] is called — see
+    /// [`Self::exceeded`] for the fail-safe.
+    #[must_use]
+    pub const fn new(limit_pulses: i64, y2_sign: i32) -> Self {
+        Self { baseline_pulses: None, limit_pulses, y2_sign }
+    }
+
+    /// The trip limit on the relative skew, pulses.
+    #[must_use]
+    pub const fn limit_pulses(self) -> i64 {
+        self.limit_pulses
+    }
+
+    /// The recorded baseline, or `None` until one is recorded.
+    #[must_use]
+    pub const fn baseline(self) -> Option<i64> {
+        self.baseline_pulses
+    }
+
+    /// Raw skew for one `MPOS` read: `|y1 − y2_sign · y2|`.
+    #[must_use]
+    pub const fn raw_skew(self, y1: i64, y2: i64) -> i64 {
+        skew(y1, y2, self.y2_sign)
+    }
+
+    /// Record the baseline from a fresh `MPOS` read. Returns `true` when the
+    /// baseline itself is abnormal (`|baseline| > limit`) — the homing did not
+    /// leave the gantry square, or the homing did not zero both encoders.
+    /// The baseline is recorded either way: an abnormal baseline is a fact to
+    /// report, not a reason to refuse to monitor.
+    pub fn record_baseline(&mut self, y1: i64, y2: i64) -> bool {
+        let baseline = self.raw_skew(y1, y2);
+        self.baseline_pulses = Some(baseline);
+        baseline.abs() > self.limit_pulses
+    }
+
+    /// Relative skew `|raw − baseline|` for one `MPOS` read, or `None` until a
+    /// baseline is recorded.
+    #[must_use]
+    pub fn relative_skew(self, y1: i64, y2: i64) -> Option<i64> {
+        self.baseline_pulses.map(|b| (self.raw_skew(y1, y2) - b).abs())
+    }
+
+    /// `true` when the relative skew exceeds the limit. With no baseline
+    /// recorded yet, falls back to the **raw** skew (fail-safe: a gantry that
+    /// is already badly racked still trips, at the cost of a possible
+    /// false alarm before the first homing).
+    #[must_use]
+    pub fn exceeded(self, y1: i64, y2: i64) -> bool {
+        match self.relative_skew(y1, y2) {
+            Some(relative) => relative > self.limit_pulses,
+            None => self.raw_skew(y1, y2) > self.limit_pulses,
+        }
+    }
 }
 
 /// Parse a `?MPOS(0), MPOS(1), MPOS(2)` reply such as `"1000,2000,-2000"`.
@@ -340,10 +523,16 @@ impl ZmcDriver {
         }
 
         let (x0, y1_0, y2_0) = self.mpos()?;
-        let skew0 = skew(y1_0, y2_0, self.config.y2_sign);
-        if skew0 > self.config.skew_limit_pulses {
+        // Trip on the skew *relative to the baseline* (change since connect /
+        // homing), not the raw sum — the raw sum is non-zero from the first move
+        // when homing did not zero both encoders.
+        let raw0 = skew(y1_0, y2_0, self.config.y2_sign);
+        let relative0 = self.relative_skew(y1_0, y2_0);
+        if relative0 > self.config.skew_limit_pulses {
             return Err(ZmcError::SkewExceeded {
-                skew_pulses: skew0,
+                skew_pulses: relative0,
+                raw_skew_pulses: raw0,
+                baseline_pulses: self.skew_baseline(),
                 limit_pulses: self.config.skew_limit_pulses,
             });
         }
@@ -358,11 +547,14 @@ impl ZmcDriver {
         let deadline = Instant::now() + self.config.move_timeout;
         loop {
             let (x, y1, y2) = self.mpos()?;
-            let s = skew(y1, y2, self.config.y2_sign);
-            if s > self.config.skew_limit_pulses {
+            let raw = skew(y1, y2, self.config.y2_sign);
+            let relative = self.relative_skew(y1, y2);
+            if relative > self.config.skew_limit_pulses {
                 let _ = self.rapid_stop();
                 return Err(ZmcError::SkewExceeded {
-                    skew_pulses: s,
+                    skew_pulses: relative,
+                    raw_skew_pulses: raw,
+                    baseline_pulses: self.skew_baseline(),
                     limit_pulses: self.config.skew_limit_pulses,
                 });
             }
@@ -426,6 +618,52 @@ mod tests {
         assert_eq!((10.0 * cfg.pulses_per_mm).round() as i64, 5000);
         assert_eq!(cfg.y2_sign, -1);
         assert_eq!(cfg.ip.to_string(), "192.168.0.11");
+    }
+
+    #[test]
+    fn skew_monitor_measures_change_since_baseline() {
+        // The homing trap: autorun.bas zeroes only MPOS(1), so the gantry sits
+        // at Y1 = 0, Y2 = 500 after homing — a raw sum of 500 that is NOT racking.
+        let mut monitor = SkewMonitor::new(1000, -1);
+        assert_eq!(monitor.baseline(), None);
+        assert_eq!(monitor.relative_skew(0, 500), None);
+        // Recording the baseline at homing must not flag it as abnormal, and the
+        // same reading afterwards must read as zero relative skew.
+        assert!(!monitor.record_baseline(0, 500));
+        assert_eq!(monitor.baseline(), Some(500));
+        assert_eq!(monitor.relative_skew(0, 500), Some(0));
+        assert!(!monitor.exceeded(0, 500));
+        // A real divergence of 100 pulses from the homing sum is a relative
+        // skew of 100 — below the limit, not a trip.
+        assert_eq!(monitor.relative_skew(0, 400), Some(100));
+        assert!(!monitor.exceeded(0, 400));
+        // A divergence past the limit trips, and the raw sum (500) alone would
+        // never have told the two apart.
+        assert_eq!(monitor.relative_skew(0, -1600), Some(1100));
+        assert!(monitor.exceeded(0, -1600));
+    }
+
+    #[test]
+    fn skew_monitor_flags_an_abnormal_baseline() {
+        let mut monitor = SkewMonitor::new(1000, -1);
+        // Homing left the gantry badly racked (or did not zero either encoder):
+        // the baseline itself is past the limit. It is recorded (a fact to
+        // report) and flagged.
+        assert!(monitor.record_baseline(0, -1500));
+        assert_eq!(monitor.baseline(), Some(1500));
+        // The same reading now reads as zero *relative* skew — the monitor
+        // watches change, so the operator must see the abnormal flag, not the
+        // relative zero. That is why `record_skew_baseline` returns it.
+        assert_eq!(monitor.relative_skew(0, -1500), Some(0));
+    }
+
+    #[test]
+    fn skew_monitor_without_baseline_falls_back_to_raw() {
+        let monitor = SkewMonitor::new(1000, -1);
+        // No baseline yet: fail-safe is the raw skew, so a badly racked gantry
+        // still trips before the first homing.
+        assert!(monitor.exceeded(0, -1500));
+        assert!(!monitor.exceeded(0, 500));
     }
 
     #[test]

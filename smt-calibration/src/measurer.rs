@@ -1,11 +1,13 @@
 //! The seams the teach routines need from the machine: camera measurements,
-//! feeder advance, vacuum readings, tip checks.
+//! feeder advance, vacuum readings, tip checks, valve control.
 //!
 //! Each trait is one question the host answers. The host implementations live
 //! in `smt-app` (cameras via `smt-vision-ffi`, motion via the router, vacuum
 //! via the link's switch reading); the HIL tests use in-memory fakes. An
 //! `Err` is always an honest refusal with an operator-facing message — a
 //! teach that cannot measure refuses rather than recording a guess.
+
+use smt_link::udp::{HeadValve, ValveSignal};
 
 /// Measures a feeder's pick point in machine millimetres.
 ///
@@ -71,4 +73,19 @@ pub trait TipChecker {
     /// Anything that prevents the check: camera error, nozzle not over the
     /// camera, uncalibrated scale. The message is the operator-facing refusal.
     fn part_on_tip(&mut self, head: u8) -> Result<bool, String>;
+}
+
+/// Opens or closes one head valve (vacuum or blow-off) for one nozzle.
+///
+/// The host implementation sends the valve datagram to the head board
+/// (`:2000`) via the router. The vacuum signal is a level: it stays open
+/// until closed, so the pick-depth teach closes it on every exit path — the
+/// tests assert that sequence, because a valve left open is a part dropped
+/// somewhere over the board.
+pub trait ValveControl {
+    /// Set one valve to a signal (`OPEN` / `CLOSED`).
+    ///
+    /// # Errors
+    /// The link failed. The message is the operator-facing refusal.
+    fn set_valve(&mut self, valve: HeadValve, signal: ValveSignal) -> Result<(), String>;
 }

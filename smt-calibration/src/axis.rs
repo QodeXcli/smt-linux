@@ -8,8 +8,10 @@
 use std::time::Duration;
 
 use smt_link::topology::MachineRouter;
-use smt_link::udp::{HeadMode, NozzleIndex};
+use smt_link::udp::{HeadMode, HeadValve, NozzleIndex, ValveSignal};
 use smt_vision::frame::StepFocusAxis;
+
+use crate::measurer::ValveControl;
 
 /// Move the gantry to an absolute machine XY (`x_mm`, `y_mm`).
 ///
@@ -140,5 +142,25 @@ impl StepFocusAxis for RouterStepAxis<'_> {
         // best effort is the full software stop fan-out. The physical E-stop
         // remains the only stop independent of host/link liveness.
         let _ = self.router.stop_all();
+    }
+}
+
+/// Valve control over a [`MachineRouter`]: one head valve on `:2000`.
+pub struct RouterValves<'a> {
+    /// The router (owns the link and the topology routing).
+    router: &'a MachineRouter,
+}
+
+impl<'a> RouterValves<'a> {
+    /// Build valve control over a router.
+    #[must_use]
+    pub fn new(router: &'a MachineRouter) -> Self {
+        Self { router }
+    }
+}
+
+impl ValveControl for RouterValves<'_> {
+    fn set_valve(&mut self, valve: HeadValve, signal: ValveSignal) -> Result<(), String> {
+        self.router.set_head_valve(valve, signal).map_err(|e| e.to_string())
     }
 }

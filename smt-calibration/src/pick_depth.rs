@@ -53,7 +53,7 @@ use smt_link::udp::{HeadValve, NozzleIndex, ValveBankId, ValveSignal};
 use smt_vision::frame::StepFocusAxis;
 
 use crate::axis::move_gantry_to;
-use crate::measurer::{PositionMeasurer, TipChecker, VacuumProbe};
+use crate::measurer::{PositionMeasurer, TipChecker, VacuumProbe, ValveControl};
 use crate::types::{FeederCorrection, PickDepth, PickVerification};
 
 /// How far below the taught depth the executor may ever descend, motor steps.
@@ -119,7 +119,7 @@ pub struct VacuumSeam<'a> {
 
 /// Everything one pick-depth teach needs.
 pub struct PickDepthTeach<'a> {
-    /// The router (gantry jogs, head lifts, valves).
+    /// The router (gantry jogs).
     pub router: &'a MachineRouter,
     /// The Z axis for this head (soft limits + telemetry settle).
     pub axis: &'a mut dyn StepFocusAxis,
@@ -127,6 +127,8 @@ pub struct PickDepthTeach<'a> {
     pub measurer: &'a mut dyn PositionMeasurer,
     /// The bottom-camera tip checker.
     pub tip: &'a mut dyn TipChecker,
+    /// The head-valve control (vacuum open/close for this head).
+    pub valves: &'a mut dyn ValveControl,
     /// The vacuum seam, when a reading is available.
     pub vacuum: Option<VacuumSeam<'a>>,
     /// The head position 1..=12 (the Z lift that descends).
@@ -226,7 +228,7 @@ pub fn teach_pick_depth(mut teach: PickDepthTeach<'_>) -> Result<PickDepthOutcom
     let mut cleanup_notes: Vec<String> = Vec::new();
     if vacuum_opened {
         let valve = HeadValve::new(ValveBankId::Vacuum, teach.head);
-        if let Err(e) = teach.router.set_head_valve(valve, ValveSignal::CLOSED) {
+        if let Err(e) = teach.valves.set_valve(valve, ValveSignal::CLOSED) {
             cleanup_notes.push(format!("vacuum valve failed to close: {e}"));
         }
     }
@@ -321,7 +323,7 @@ fn teach_inner(
             // settle/grace clock runs from valve-open, which is now the touch
             // time — not the start of the descent.
             let valve = HeadValve::new(ValveBankId::Vacuum, teach.head);
-            teach.router.set_head_valve(valve, ValveSignal::OPEN).map_err(|e| e.to_string())?;
+            teach.valves.set_valve(valve, ValveSignal::OPEN).map_err(|e| e.to_string())?;
             *vacuum_opened = true;
             let vacuum_on_ns = (s.now_ns)();
             match poll_vacuum(s, teach.head_id, vacuum_on_ns, config)? {
@@ -335,8 +337,8 @@ fn teach_inner(
                     // on the next approach) and descend further.
                     let valve = HeadValve::new(ValveBankId::Vacuum, teach.head);
                     teach
-                        .router
-                        .set_head_valve(valve, ValveSignal::CLOSED)
+                        .valves
+                        .set_valve(valve, ValveSignal::CLOSED)
                         .map_err(|e| e.to_string())?;
                     *vacuum_opened = false;
                 }

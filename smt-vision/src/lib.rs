@@ -35,12 +35,18 @@
 //! scalar model cannot represent — reports what the fit could not explain, and refuses a
 //! calibration that does not fit its own data.
 
+pub mod auto_exposure;
+pub mod autofocus;
 pub mod calibration;
 pub mod camera;
+pub mod frame;
 pub mod matcher;
 pub mod nine_point;
 pub mod pipeline;
+pub mod settings;
+pub mod subpixel;
 
+pub mod async_runtime;
 pub mod ffi;
 
 pub use calibration::CameraCalibration;

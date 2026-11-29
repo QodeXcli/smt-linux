@@ -12,9 +12,16 @@ default = []
 # They are OFF by default so the crate builds and tests with no proprietary SDK present;
 # enable on the machine that has them installed. See src/ffi.rs.
 hikvision-halcon-ffi = []
+# Persistent camera/focus/LED settings (SQLite WAL + RAM cache + audit). See src/settings.rs.
+sqlite-store = ["dep:rusqlite", "dep:serde"]
+# Tokio async concurrency layer (per-camera locks, spawn_blocking). See src/async_runtime.rs.
+async-runtime = ["dep:tokio"]
 
 [dependencies]
 smt-contract = { path = "../smt-contract" }
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"], optional = true }
 
 [lints]
 workspace = true

@@ -23,10 +23,13 @@
 //! the feeder was swapped since the last run) — the bank, not the job file,
 //! decides what is calibrated.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use smt_contract::feeder_bank::{FeederBank, FeederSlotState};
+use smt_contract::pneumatic::HeadId;
 use smt_job::job::JobPlan;
+use smt_vision::camera::CameraId;
 use smt_vision::settings::{SettingsRepository, StoreError};
 
 /// The calibration store: a [`FeederBank`] backed by one SQLite file.
@@ -99,6 +102,42 @@ impl BankStore {
         at_unix_ms: i64,
     ) -> Result<(), String> {
         self.repo.record_feeder_audit(slot, event, detail, at_unix_ms).map_err(store_err)
+    }
+
+    /// Per-head Z trims from the bottom camera's focus calibration, in
+    /// steps: `focus_z_steps[head] − focus_z_steps[ref_head]` for every head
+    /// with focus data, keyed by head. Focus lives in this same SQLite file
+    /// under (`bottom_component`, `nozzle:<head>`).
+    ///
+    /// Empty when the reference head has no focus data (no focus calibration
+    /// yet) — the caller records no trims rather than inventing them. Heads
+    /// without focus data are skipped (trim 0). The trims are initial values
+    /// only: a pick test confirms them, and the gate refuses a trimmed
+    /// target past the depth ceiling.
+    ///
+    /// # Errors
+    /// When the focus rows cannot be read.
+    pub fn focus_trims(&self, ref_head: u8) -> Result<BTreeMap<HeadId, i64>, String> {
+        let ref_focus = self
+            .repo
+            .load(CameraId::BottomComponent, &format!("nozzle:{ref_head}"))
+            .map_err(store_err)?
+            .map(|s| s.focus_z_steps);
+        let Some(ref_focus) = ref_focus else { return Ok(BTreeMap::new()) };
+        let mut trims = BTreeMap::new();
+        for head in 1..=12_u8 {
+            if head == ref_head {
+                continue;
+            }
+            if let Some(s) = self
+                .repo
+                .load(CameraId::BottomComponent, &format!("nozzle:{head}"))
+                .map_err(store_err)?
+            {
+                trims.insert(HeadId(head), s.focus_z_steps - ref_focus);
+            }
+        }
+        Ok(trims)
     }
 
     /// Load the stored bank and seed the slots the job needs that the store

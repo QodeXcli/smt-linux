@@ -343,14 +343,16 @@ impl SettingsRepository {
             ],
         )?;
         tx.execute("DELETE FROM feeder_head_z_trim WHERE slot = ?1", params![slot.slot])?;
-        if let FeederCalibration::Measured { pick_depth, .. } = &slot.calibration {
-            if let PickDepth::TaughtSteps { per_head_trim_steps, .. } = pick_depth {
-                for (head, trim) in per_head_trim_steps {
-                    tx.execute(
-                        "INSERT INTO feeder_head_z_trim (slot, head_id, trim_steps) VALUES (?1, ?2, ?3)",
-                        params![slot.slot, head.0, trim],
-                    )?;
-                }
+        if let FeederCalibration::Measured {
+            pick_depth: PickDepth::TaughtSteps { per_head_trim_steps, .. },
+            ..
+        } = &slot.calibration
+        {
+            for (head, trim) in per_head_trim_steps {
+                tx.execute(
+                    "INSERT INTO feeder_head_z_trim (slot, head_id, trim_steps) VALUES (?1, ?2, ?3)",
+                    params![slot.slot, head.0, trim],
+                )?;
             }
         }
         tx.execute(
@@ -420,11 +422,7 @@ impl SettingsRepository {
                 "SELECT slot, head_id, trim_steps FROM feeder_head_z_trim ORDER BY slot, head_id",
             )?;
             let trows = tstmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
             })?;
             for row in trows {
                 let (slot, head, trim) = row?;
@@ -471,8 +469,8 @@ impl SettingsRepository {
                 }
                 "invalidated" => {
                     let reason_text = reason.as_deref().unwrap_or("");
-                    let reason_parsed: InvalidationReason =
-                        serde_json::from_str(reason_text).map_err(|e| {
+                    let reason_parsed: InvalidationReason = serde_json::from_str(reason_text)
+                        .map_err(|e| {
                             StoreError::Invalid(format!(
                                 "feeder slot {slot} has an unparsable invalidation reason: {e}"
                             ))
@@ -523,17 +521,9 @@ impl SettingsRepository {
         StoreError,
     > {
         match &slot.calibration {
-            FeederCalibration::NotMeasured => Ok((
-                "not_measured",
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
-                0,
-                String::new(),
-            )),
+            FeederCalibration::NotMeasured => {
+                Ok(("not_measured", None, None, None, None, false, None, 0, String::new()))
+            }
             FeederCalibration::Measured {
                 pick_x_mm,
                 pick_y_mm,
@@ -678,7 +668,7 @@ mod tests {
         let path = temp_db("v1tov2");
         // Build a genuine v1 database by hand: v1 tables + user_version 1.
         {
-            let mut conn = Connection::open(&path).unwrap();
+            let conn = Connection::open(&path).unwrap();
             conn.busy_timeout(Duration::from_secs(5)).unwrap();
             conn.pragma_update(None, "journal_mode", "WAL").unwrap();
             conn.execute_batch(
@@ -707,10 +697,7 @@ mod tests {
         }
         let repo = SettingsRepository::open(&path).unwrap();
         // The camera row survived the migration, and the schema is v2.
-        assert_eq!(
-            repo.load(CameraId::TopMark, "nozzle:1").unwrap().unwrap().focus_z_steps,
-            600
-        );
+        assert_eq!(repo.load(CameraId::TopMark, "nozzle:1").unwrap().unwrap().focus_z_steps, 600);
         let ver: i32 = repo
             .conn
             .lock()
@@ -735,12 +722,32 @@ mod tests {
     }
 
     #[test]
+    fn newer_schema_version_is_refused_not_downgraded() {
+        let path = temp_db("newer-schema");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", 99).unwrap();
+            drop(conn);
+        }
+        let err = match SettingsRepository::open(&path) {
+            Ok(_) => panic!("version 99 must refuse"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, StoreError::Invalid(_)), "{err:?}");
+        if let StoreError::Invalid(msg) = err {
+            assert!(msg.contains("newer"), "{msg}");
+        }
+        remove_db(&path);
+    }
+
+    #[test]
     fn feeder_slots_round_trip_with_trims_and_invalidation() {
         let path = temp_db("feeder-rt");
         let repo = SettingsRepository::open(&path).unwrap();
         repo.save_feeder_slot(&measured_slot(16)).unwrap();
 
-        let mut invalidated = FeederSlotState::seeded(18, Some((-200.0, -400.0)), Some("C1uF".into()));
+        let mut invalidated =
+            FeederSlotState::seeded(18, Some((-200.0, -400.0)), Some("C1uF".into()));
         invalidated.calibration = FeederCalibration::Invalidated {
             reason: InvalidationReason::ConsecutivePickFailures { failures: 3 },
             last_x_mm: -199.8,
@@ -816,10 +823,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        assert!(matches!(
-            repo.load_feeder_bank(),
-            Err(StoreError::Invalid(_))
-        ));
+        assert!(matches!(repo.load_feeder_bank(), Err(StoreError::Invalid(_))));
         drop(repo);
         remove_db(&path);
     }

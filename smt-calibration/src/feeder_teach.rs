@@ -35,7 +35,7 @@ pub struct MeasuredPickPoint {
     /// The package loaded when measured.
     pub package: String,
     /// Unix time in milliseconds when measured.
-    pub measured_at_unix_ms: u64,
+    pub measured_at_unix_ms: i64,
     /// Who/what measured it, e.g. `teach-feeder`.
     pub measured_by: String,
 }
@@ -87,7 +87,7 @@ pub fn teach_feeder(
     advancer: &mut dyn FeederAdvancer,
     slot: &FeederAssignment,
     config: &FeederTeachConfig,
-    now_unix_ms: u64,
+    now_unix_ms: i64,
 ) -> Result<MeasuredPickPoint, String> {
     let feeder_no = u8::try_from(slot.index)
         .map_err(|_| format!("feeder index {} is not a feeder number", slot.index))?;

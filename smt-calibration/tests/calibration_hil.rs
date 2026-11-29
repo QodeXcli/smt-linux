@@ -404,10 +404,19 @@ fn pick_depth_teaches_with_vacuum() {
     .expect("vacuum teach succeeds");
     // The vacuum asserts once the nozzle reaches -50: the first gripping
     // depth is -50 (safe 0, down is decreasing, 10-step increments).
-    assert!(matches!(
-        &outcome.depth,
-        PickDepth::TaughtSteps { baseline_steps: -50, max_safe_steps: -50, vacuum_verified: true, .. }
-    ), "depth {:?}", outcome.depth);
+    assert!(
+        matches!(
+            &outcome.depth,
+            PickDepth::TaughtSteps {
+                baseline_steps: -50,
+                max_safe_steps: -50,
+                vacuum_verified: true,
+                ..
+            }
+        ),
+        "depth {:?}",
+        outcome.depth
+    );
     assert_eq!(outcome.verified_by, smt_calibration::PickVerification::Vacuum);
     assert!(outcome.vacuum_verified);
     assert!(!outcome.camera_verified);
@@ -460,10 +469,11 @@ fn pick_depth_teaches_with_camera_only() {
         now_unix_ms: 1_700_000_000_001,
     })
     .expect("camera-only teach succeeds");
-    assert!(matches!(
-        &outcome.depth,
-        PickDepth::TaughtSteps { baseline_steps: -80, .. }
-    ), "depth {:?}", outcome.depth);
+    assert!(
+        matches!(&outcome.depth, PickDepth::TaughtSteps { baseline_steps: -80, .. }),
+        "depth {:?}",
+        outcome.depth
+    );
     assert!(!outcome.vacuum_verified);
     assert!(outcome.camera_verified);
     assert_eq!(outcome.verified_by, smt_calibration::PickVerification::Camera);
@@ -775,8 +785,8 @@ fn gate_job_refuses_uncalibrated_slots_and_passes_when_calibrated() {
     let refusals = gate_job(&job, &bank);
     assert_eq!(refusals.len(), 2, "both slots refuse: {refusals:?}");
     assert!(refusals.iter().all(|r| !r.describe().is_empty()), "every refusal says why");
-    assert_eq!(refusals[0].slot(), 16);
-    assert_eq!(refusals[1].slot(), 18);
+    assert_eq!(refusals.first().expect("two refusals").slot(), 16);
+    assert_eq!(refusals.get(1).expect("two refusals").slot(), 18);
     let _ = std::fs::remove_dir_all(dir);
 
     // The same job against the fully calibrated bank arms.
@@ -795,8 +805,9 @@ fn swap_reload_bounce_and_failures_invalidate() {
     bank.notify_slot_loaded(16, None, Some("R9K9".to_owned()), 1_700_000_000_002);
     let refusals = gate_job(&job, &bank);
     assert_eq!(refusals.len(), 1, "only the reloaded slot refuses: {refusals:?}");
-    assert_eq!(refusals[0].slot(), 16);
-    assert!(refusals[0].describe().contains("R9K9"), "{}", refusals[0].describe());
+    let refusal = refusals.first().expect("one refusal");
+    assert_eq!(refusal.slot(), 16);
+    assert!(refusal.describe().contains("R9K9"), "{}", refusal.describe());
 
     // Re-teach the slot — but first the feeder must hold R4K7 again: a
     // re-measured XY does not change what is loaded, and the gate refuses
@@ -844,13 +855,59 @@ fn swap_reload_bounce_and_failures_invalidate() {
     assert!(gate_job(&job, &bank).is_empty(), "both re-taught");
     assert!(!record_pick_result(&mut bank, 16, false, 1_700_000_000_009));
     assert!(!record_pick_result(&mut bank, 16, false, 1_700_000_000_010));
-    assert!(!record_pick_result(&mut bank, 16, true, 1_700_000_000_011), "a success resets the streak");
+    assert!(
+        !record_pick_result(&mut bank, 16, true, 1_700_000_000_011),
+        "a success resets the streak"
+    );
     assert!(!record_pick_result(&mut bank, 16, false, 1_700_000_000_012));
     assert!(!record_pick_result(&mut bank, 16, false, 1_700_000_000_013));
-    assert!(record_pick_result(&mut bank, 16, false, 1_700_000_000_014), "third consecutive failure quarantines");
+    assert!(
+        record_pick_result(&mut bank, 16, false, 1_700_000_000_014),
+        "third consecutive failure quarantines"
+    );
     let refusals = gate_job(&job, &bank);
     assert_eq!(refusals.len(), 1, "only the quarantined slot refuses: {refusals:?}");
-    assert_eq!(refusals[0].slot(), 16);
+    assert_eq!(refusals.first().expect("one refusal").slot(), 16);
+}
+
+#[test]
+fn focus_trims_come_from_bottom_camera_focus_deltas() {
+    use smt_vision::settings::{CameraSettings, SettingsRepository};
+
+    let (_store, dir) = temp_bank("focus-trims");
+    let path = dir.join("calibration.db");
+    // No focus data yet: no trims are invented.
+    let store = BankStore::open(&path).expect("opens");
+    assert!(store.focus_trims(4).expect("reads").is_empty(), "no focus data, no trims");
+    drop(store);
+
+    // Bottom-camera focus per head: head 4 at 600 (the reference), head 5
+    // at 615, head 6 at 580.
+    let repo = SettingsRepository::open(&path).expect("opens");
+    for (head, focus) in [(4_i64, 600_i64), (5, 615), (6, 580)] {
+        repo.save(&CameraSettings {
+            camera_id: "bottom_component".to_owned(),
+            context_id: format!("nozzle:{head}"),
+            exposure_us: 4000.0,
+            gain_db: 0.0,
+            focus_z_steps: focus,
+            led_on: true,
+            last_focus_score: 1000.0,
+            updated_at_unix_ms: 1_700_000_000_000,
+            calibrated_by: "test".to_owned(),
+        })
+        .expect("saves focus");
+    }
+    drop(repo);
+
+    let store = BankStore::open(&path).expect("reopens");
+    let trims = store.focus_trims(4).expect("reads");
+    assert_eq!(trims.len(), 2, "heads 5 and 6 only — the reference head's trim is 0");
+    assert_eq!(trims.get(&HeadId(5)), Some(&15));
+    assert_eq!(trims.get(&HeadId(6)), Some(&-20));
+    // A reference head with no focus data yields no trims at all.
+    assert!(store.focus_trims(9).expect("reads").is_empty());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -965,4 +1022,3 @@ fn router_step_axis_moves_and_settles_against_a_fake_head_board() {
     assert!(err.contains("outside soft limits"), "{err}");
     assert_eq!(board.received.lock().unwrap().len(), before, "no datagram for a refused move");
 }
-

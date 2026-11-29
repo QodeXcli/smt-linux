@@ -188,7 +188,10 @@ mod tests {
                 let edge = ((radius_px - d) + 0.5).clamp(0.0, 1.0);
                 let val = bg + (fg - bg) * edge;
                 let idx = (y * width + x) as usize;
-                pixels[idx] = val.round().clamp(0.0, 255.0) as u8;
+                // x < width and y < height by the loop bounds, so the index
+                // is in range; the get_mut keeps the no-indexing rule.
+                *pixels.get_mut(idx).expect("loop bounds keep the index in range") =
+                    val.round().clamp(0.0, 255.0) as u8;
             }
         }
         let handle = FrameHandle {

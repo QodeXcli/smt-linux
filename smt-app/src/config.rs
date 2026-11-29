@@ -30,6 +30,13 @@ pub struct AppConfig {
     /// Checkpoint sampling interval, seconds.
     #[serde(default = "default_checkpoint_dt")]
     pub checkpoint_dt_s: f64,
+    /// Path to the feeder-calibration SQLite store (`calibration.db`), when a
+    /// real run should be gated on feeder calibration. Absent: the feeders
+    /// gate fails "not evaluated" and a real run is refused — the same
+    /// discipline as the profile gate. The store is opened read-only in
+    /// effect: loading seeds missing slots in memory only, never persisting.
+    #[serde(default)]
+    pub calibration_store: Option<PathBuf>,
 }
 
 /// Serial port settings for a real run.

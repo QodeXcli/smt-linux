@@ -57,13 +57,9 @@ impl InvalidationReason {
     #[must_use]
     pub fn describe(&self) -> String {
         match self {
-            Self::FeederReplaced => {
-                "feeder cartridge was swapped or removed".to_owned()
-            }
+            Self::FeederReplaced => "feeder cartridge was swapped or removed".to_owned(),
             Self::ReelReloaded => "tape reel was spliced or reloaded".to_owned(),
-            Self::FeederBounceTripped => {
-                "feeder bounce protection (jt) tripped".to_owned()
-            }
+            Self::FeederBounceTripped => "feeder bounce protection (jt) tripped".to_owned(),
             Self::ConsecutivePickFailures { failures } => {
                 format!("{failures} consecutive pick failures — quarantined")
             }
@@ -119,7 +115,9 @@ impl PickDepth {
     pub fn resolve_steps(&self, head: HeadId) -> Option<i64> {
         match self {
             PickDepth::NotTaught => None,
-            PickDepth::TaughtSteps { baseline_steps, max_safe_steps, per_head_trim_steps, .. } => {
+            PickDepth::TaughtSteps {
+                baseline_steps, max_safe_steps, per_head_trim_steps, ..
+            } => {
                 let trim = per_head_trim_steps.get(&head).copied().unwrap_or(0);
                 let target = baseline_steps.checked_add(trim)?;
                 if target >= *max_safe_steps {
@@ -393,12 +391,7 @@ impl FeederBank {
     /// Refuses (returns `false`, records nothing) when the slot is unknown or
     /// its XY is not measured — a depth without a measured pick point is not
     /// a calibration.
-    pub fn record_depth(
-        &mut self,
-        slot: u8,
-        depth: PickDepth,
-        at_unix_millis: i64,
-    ) -> bool {
+    pub fn record_depth(&mut self, slot: u8, depth: PickDepth, at_unix_millis: i64) -> bool {
         let Some(st) = self.slots.get_mut(&slot) else {
             return false;
         };
@@ -407,8 +400,7 @@ impl FeederBank {
         else {
             return false;
         };
-        let (pick_x_mm, pick_y_mm, calibrated_by) =
-            (*pick_x_mm, *pick_y_mm, calibrated_by.clone());
+        let (pick_x_mm, pick_y_mm, calibrated_by) = (*pick_x_mm, *pick_y_mm, calibrated_by.clone());
         st.calibration = FeederCalibration::Measured {
             pick_x_mm,
             pick_y_mm,
@@ -502,7 +494,8 @@ impl FeederBank {
         let keys: Vec<u8> = self.slots.keys().copied().collect();
         let mut changed = false;
         for slot in keys {
-            changed |= self.invalidate_slot(slot, InvalidationReason::FeederBounceTripped, at_unix_millis);
+            changed |=
+                self.invalidate_slot(slot, InvalidationReason::FeederBounceTripped, at_unix_millis);
         }
         changed
     }
@@ -541,21 +534,11 @@ mod tests {
     #[test]
     fn the_gate_refuses_everything_until_a_slot_is_measured_and_taught() {
         let mut bank = FeederBank::default();
-        assert_eq!(
-            bank.admits(16, "R4K7", HeadId(4)),
-            Err(FeederRefusal::UnknownSlot(16))
-        );
+        assert_eq!(bank.admits(16, "R4K7", HeadId(4)), Err(FeederRefusal::UnknownSlot(16)));
         bank.upsert(FeederSlotState::seeded(16, Some((-100.0, -400.0)), None));
         assert_eq!(bank.admits(16, "R4K7", HeadId(4)), Err(FeederRefusal::EmptySlot(16)));
-        bank.upsert(FeederSlotState::seeded(
-            16,
-            Some((-100.0, -400.0)),
-            Some("R4K7".to_owned()),
-        ));
-        assert_eq!(
-            bank.admits(16, "R4K7", HeadId(4)),
-            Err(FeederRefusal::NotCalibrated(16))
-        );
+        bank.upsert(FeederSlotState::seeded(16, Some((-100.0, -400.0)), Some("R4K7".to_owned())));
+        assert_eq!(bank.admits(16, "R4K7", HeadId(4)), Err(FeederRefusal::NotCalibrated(16)));
         // Measured XY but no depth: still refused.
         assert!(bank.record_measurement(16, -99.7, -400.2, 1, "test"));
         assert_eq!(
@@ -635,10 +618,7 @@ mod tests {
         bank.notify_slot_loaded(16, Some("FEED-2".to_owned()), Some("C1uF".to_owned()), 14);
         assert_eq!(
             bank.admits(16, "C1uF", HeadId(4)),
-            Err(FeederRefusal::Invalidated {
-                slot: 16,
-                reason: InvalidationReason::ReelReloaded
-            })
+            Err(FeederRefusal::Invalidated { slot: 16, reason: InvalidationReason::ReelReloaded })
         );
         // The invalidated slot keeps its last XY as a re-teach seed.
         let st = bank.get(16).expect("slot 16");
@@ -716,10 +696,7 @@ mod tests {
         let mut bank = FeederBank::default();
         bank.upsert(FeederSlotState::seeded(16, Some((-100.0, -400.0)), Some("R4K7".to_owned())));
         assert!(!bank.record_depth(16, depth(-50, -60), 1), "XY unmeasured");
-        assert_eq!(
-            bank.admits(16, "R4K7", HeadId(4)),
-            Err(FeederRefusal::NotCalibrated(16))
-        );
+        assert_eq!(bank.admits(16, "R4K7", HeadId(4)), Err(FeederRefusal::NotCalibrated(16)));
     }
 
     #[test]

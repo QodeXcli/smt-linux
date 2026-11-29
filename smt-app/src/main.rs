@@ -135,6 +135,10 @@ enum CalibrateOp {
         /// No default: it is per-feeder data, not a constant.
         #[arg(long)]
         advance_interval_ms: u64,
+        /// EIA-481 sprocket auto-teach: find the 1.50 mm sprocket hole
+        /// instead of the part and derive the pocket from the fixed offsets.
+        #[arg(long)]
+        sprocket: bool,
     },
     /// Teach one (feeder, head) pick depth, camera-only verification.
     TeachDepth {
@@ -148,9 +152,6 @@ enum CalibrateOp {
         /// Head position 1..=12.
         #[arg(long)]
         head: u8,
-        /// Nozzle type fitted on this head (e.g. 503), when known.
-        #[arg(long)]
-        nozzle_id: Option<u16>,
         /// Gantry XY that puts this head's tip over the bottom camera.
         #[arg(long, allow_hyphen_values = true)]
         camera_station_x: f64,
@@ -170,6 +171,12 @@ enum CalibrateOp {
         /// 2026-09-12 incident) or +1 if a jog test shows the opposite.
         #[arg(long, allow_hyphen_values = true, default_value_t = -1)]
         descend_sign: i32,
+        /// Hard ceiling for the taught depth, absolute motor steps
+        /// (operator-measured). No default: a guessed ceiling is worse than
+        /// none — the teach refuses above it, and the gate refuses any
+        /// target deeper than it.
+        #[arg(long, allow_hyphen_values = true)]
+        max_safe_z_steps: i64,
     },
 }
 
@@ -179,8 +186,8 @@ struct StoreArgs {
     /// Job file (feeder table).
     #[arg(long)]
     job: PathBuf,
-    /// Calibration store file.
-    #[arg(long, default_value = "calibration.json")]
+    /// Calibration store file (SQLite).
+    #[arg(long, default_value = "calibration.db")]
     store: PathBuf,
 }
 
@@ -325,32 +332,32 @@ fn run_calibrate(op: &CalibrateOp) -> ExitCode {
         CalibrateOp::Apply { store, strategy } => {
             smt_app::calibrate::apply_cmd(&store.job, &store.store, (*strategy).into())
         }
-        CalibrateOp::TeachFeeder { store, conn, feeder, kind, advance_interval_ms } => {
-            run_teach_feeder(store, conn, *feeder, (*kind).into(), *advance_interval_ms)
+        CalibrateOp::TeachFeeder { store, conn, feeder, kind, advance_interval_ms, sprocket } => {
+            run_teach_feeder(store, conn, *feeder, (*kind).into(), *advance_interval_ms, *sprocket)
         }
         CalibrateOp::TeachDepth {
             store,
             conn,
             feeder,
             head,
-            nozzle_id,
             camera_station_x,
             camera_station_y,
             safe_z_steps,
             step_increment_steps,
             max_descent_steps,
             descend_sign,
+            max_safe_z_steps,
         } => run_teach_depth(
             store,
             conn,
             *feeder,
             *head,
-            *nozzle_id,
             (*camera_station_x, *camera_station_y),
             *safe_z_steps,
             *step_increment_steps,
             *max_descent_steps,
             *descend_sign,
+            *max_safe_z_steps,
         ),
     };
     match result {
@@ -370,6 +377,7 @@ fn run_teach_feeder(
     feeder: u8,
     kind: smt_link::udp::FeederKind,
     advance_interval_ms: u64,
+    sprocket: bool,
 ) -> Result<(), String> {
     let conn = smt_app::calibrate::TeachConn {
         job_path: store.job.clone(),
@@ -394,6 +402,7 @@ fn run_teach_feeder(
         feeder,
         kind,
         std::time::Duration::from_millis(advance_interval_ms),
+        sprocket,
     )
 }
 
@@ -405,12 +414,12 @@ fn run_teach_depth(
     conn: &TeachConnArgs,
     feeder: u8,
     head: u8,
-    nozzle_id: Option<u16>,
     camera_station: (f64, f64),
     safe_z_steps: i64,
     step_increment_steps: i64,
     max_descent_steps: i64,
     descend_sign: i32,
+    max_safe_z_steps: i64,
 ) -> Result<(), String> {
     let conn = smt_app::calibrate::TeachConn {
         job_path: store.job.clone(),
@@ -434,12 +443,12 @@ fn run_teach_depth(
         &conn,
         feeder,
         head,
-        nozzle_id,
         camera_station,
         safe_z_steps,
         step_increment_steps,
         max_descent_steps,
         descend_sign,
+        max_safe_z_steps,
     )
 }
 
@@ -451,6 +460,7 @@ fn run_teach_feeder(
     _feeder: u8,
     _kind: smt_link::udp::FeederKind,
     _advance_interval_ms: u64,
+    _sprocket: bool,
 ) -> Result<(), String> {
     Err("smt calibrate teach-feeder needs --features mvs-ffi,zmc-ffi and both vendor SDKs on the machine host. Rebuild with: cargo build -p smt-app --features mvs-ffi,zmc-ffi".to_owned())
 }
@@ -463,12 +473,12 @@ fn run_teach_depth(
     _conn: &TeachConnArgs,
     _feeder: u8,
     _head: u8,
-    _nozzle_id: Option<u16>,
     _camera_station: (f64, f64),
     _safe_z_steps: i64,
     _step_increment_steps: i64,
     _max_descent_steps: i64,
     _descend_sign: i32,
+    _max_safe_z_steps: i64,
 ) -> Result<(), String> {
     Err("smt calibrate teach-depth needs --features mvs-ffi,zmc-ffi and both vendor SDKs on the machine host. Rebuild with: cargo build -p smt-app --features mvs-ffi,zmc-ffi".to_owned())
 }
@@ -535,6 +545,24 @@ fn execute(cli: &Cli) -> Result<(RunReport, bool), Box<dyn std::error::Error>> {
             inputs.limits_authoritative = planned.limits.is_authoritative();
             inputs.plan_ready = Some(planned.plan.is_production_ready());
             report.plan = Some(planned.summary);
+            // The feeder gate: when a calibration store is configured, load
+            // the bank (seeding missing slots from the job in memory only)
+            // and refuse to arm on any slot the job needs that does not
+            // admit. When no store is configured the gate stays unevaluated
+            // (None) and fails; when the store cannot be opened the same —
+            // a run must never arm on a calibration state it did not read.
+            if let Some(store_path) = &cfg.calibration_store {
+                match smt_calibration::BankStore::open(store_path).and_then(|store| {
+                    store.load_bank_for_job(&job, smt_app::calibrate::now_unix_ms())
+                }) {
+                    Ok(bank) => {
+                        inputs.feeder_refusals = Some(smt_calibration::gate_job(&job, &bank));
+                    }
+                    Err(e) => {
+                        eprintln!("feeder calibration store {store_path:?} could not be read: {e}");
+                    }
+                }
+            }
             match pipeline::readiness(&cfg) {
                 Ok(r) => {
                     inputs.profile_blockers = Some(r.blockers.len());

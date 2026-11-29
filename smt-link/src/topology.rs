@@ -15,6 +15,7 @@
 //!   datagram can never reach the wrong board.
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -145,6 +146,14 @@ pub struct MachineRouter {
     topology: MachineTopology,
     udp: Arc<MachineLink>,
     zmc: Option<Arc<dyn ZmcGantryMotion>>,
+    /// Latched feeder-bounce event: set when `jt` (feeder bounce protection)
+    /// arrives on `:6666` and cleared only when the executor drains it via
+    /// [`MachineRouter::take_bounce_event`]. The board names no slot, so a
+    /// latched bounce invalidates every slot in the feeder bank
+    /// (`smt_calibration::apply_bounce_event`). The latch survives the
+    /// `wait_z_telemetry_settled` error return — the wait refuses the move,
+    /// and the invalidation is a separate, deliberate step by the executor.
+    bounce_latched: AtomicBool,
 }
 
 impl MachineRouter {
@@ -161,7 +170,17 @@ impl MachineRouter {
         if topology == MachineTopology::ThreeControllerZmc303x && zmc.is_none() {
             return Err(TopologyError::MissingZmcController);
         }
-        Ok(Self { topology, udp, zmc })
+        Ok(Self { topology, udp, zmc, bounce_latched: AtomicBool::new(false) })
+    }
+
+    /// Drain a latched feeder-bounce event (`jt`): returns `true` once per
+    /// latched bounce, then clears the latch. The executor calls this between
+    /// cycles and invalidates the feeder bank when it returns `true` — a
+    /// bounce the wait already refused must still quarantine the slots,
+    /// because the feeder that bounced may have lost its tape position.
+    #[must_use]
+    pub fn take_bounce_event(&self) -> bool {
+        self.bounce_latched.swap(false, Ordering::SeqCst)
     }
 
     /// Active wiring topology.
@@ -364,6 +383,10 @@ impl MachineRouter {
                             ));
                         }
                         Some(Inbound::FeederBounceProtection) => {
+                            // Latch first: the executor drains this after the
+                            // wait returns, and the latch must survive the
+                            // error return below.
+                            self.bounce_latched.store(true, Ordering::SeqCst);
                             let _ = self.stop_all();
                             return Err("feeder bounce protection (jt) tripped".to_owned());
                         }
@@ -379,5 +402,48 @@ impl MachineRouter {
         Err(format!(
             "Z settle timeout waiting for {target_step} steps (last telemetry: {last_z:?})"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, UdpSocket};
+
+    /// Whether this host permits UDP sends at all. This sandbox blocks
+    /// `sendto` (EPERM) while the machine host does not; the test skips here
+    /// rather than failing the code for the environment.
+    fn udp_send_works() -> bool {
+        let Ok(sock) = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 1), 0)) else { return false };
+        sock.send_to(b"probe", (Ipv4Addr::new(127, 0, 0, 1), 59_999)).is_ok()
+    }
+
+    #[test]
+    fn jt_latches_a_bounce_event_for_the_executor() {
+        if !udp_send_works() {
+            return;
+        }
+        let link =
+            match MachineLink::connect(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(127, 0, 0, 1)) {
+                Ok(link) => Arc::new(link),
+                Err(_) => return, // status port busy — a shared runner holds it
+            };
+        let router =
+            MachineRouter::new(MachineTopology::TwoBoardVendorGantry, link, None).expect("builds");
+        assert!(!router.take_bounce_event(), "nothing latched before any jt");
+
+        // A board trips bounce protection mid-wait.
+        let sender = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 1), 0)).expect("sender binds");
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = sender.send_to(b"jt", (Ipv4Addr::new(127, 0, 0, 1), 6666));
+        });
+        let err = router
+            .wait_z_telemetry_settled(0, 5, Duration::from_secs(5))
+            .expect_err("jt refuses the wait");
+        assert!(err.contains("jt"), "{err}");
+        let _ = handle.join();
+        assert!(router.take_bounce_event(), "the bounce is latched for the executor");
+        assert!(!router.take_bounce_event(), "draining clears the latch");
     }
 }

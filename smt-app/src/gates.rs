@@ -8,8 +8,8 @@
 //! # ⚠ What these gates do NOT check, and the vendor does
 //!
 //! Every gate here is a fact about the **plan and the data**: limits authoritative, cycle
-//! parameters consistent, profile blockers, plan ready, residuals acknowledged, transport
-//! configured. None is a fact about the **machine's state right now**.
+//! parameters consistent, profile blockers, plan ready, feeders calibrated, residuals
+//! acknowledged, transport configured. None is a fact about the **machine's state right now**.
 //!
 //! The vendor's own run handler checks eleven of those before it will start a placement
 //! run (`docs/udp-protocol.md` §10.25):
@@ -31,6 +31,7 @@
 //! these gates exist to prevent. Closing it means giving the pipeline a live machine-state
 //! source first; the gates come after that, not before.
 
+use smt_contract::feeder_bank::FeederRefusal;
 use smt_contract::safety_state::{ResidualAcknowledgement, SafetyResidual, SafetySnapshot};
 use smt_contract::time::CycleStamp;
 
@@ -54,6 +55,12 @@ pub struct GateInputs {
     pub acknowledgement: Option<ResidualAcknowledgement>,
     /// Whether a real transport is configured (a non-empty serial port).
     pub transport_configured: bool,
+    /// The feeder gate's refusals, when the bank was evaluated for this run:
+    /// `None` if no calibration store was configured (not evaluated — never
+    /// rendered as "all calibrated"), `Some(vec![])` when every slot the job
+    /// needs admits, `Some(refusals)` naming the slots that must be
+    /// (re-)taught first. Tri-state on purpose, like `profile_blockers`.
+    pub feeder_refusals: Option<Vec<FeederRefusal>>,
 }
 
 /// The safety residuals **active** on the machine as built, taken from the contract's
@@ -165,6 +172,36 @@ pub fn evaluate(inputs: &GateInputs) -> Vec<GateVerdict> {
         safety_relevant: false,
     });
 
+    // Safety-relevant: an uncalibrated feeder is a nozzle driven at a
+    // guessed depth into a tape that may not be where the table says it is.
+    // The gate refuses the run and names every slot that needs teaching.
+    let (passed, detail) = match &inputs.feeder_refusals {
+        Some(refusals) if refusals.is_empty() => {
+            (true, "every feeder the job needs is calibrated (pick point + depth)".to_owned())
+        }
+        Some(refusals) => (
+            false,
+            format!(
+                "feeders NOT CALIBRATED: {} slot(s) refuse — {}",
+                refusals.len(),
+                refusals.iter().map(|r| r.describe()).collect::<Vec<_>>().join("; ")
+            ),
+        ),
+        None => (
+            false,
+            "feeder calibration not evaluated: no calibration store configured, or the \
+             configured store could not be read (see the run log) — a run never arms \
+             on a calibration state it did not read"
+                .to_owned(),
+        ),
+    };
+    gates.push(GateVerdict {
+        gate: "feeders_calibrated".into(),
+        passed,
+        detail,
+        safety_relevant: true,
+    });
+
     gates.push(GateVerdict {
         gate: "transport_configured".into(),
         passed: inputs.transport_configured,
@@ -251,5 +288,34 @@ mod tests {
             "the active set exceeds the constant"
         );
         assert!(lines.iter().any(|l| l.contains("Single-channel safety wiring")));
+    }
+
+    #[test]
+    fn feeders_calibrated_gate_is_tri_state() {
+        use smt_contract::pneumatic::HeadId;
+
+        // Not evaluated (no store configured) refuses — never "all calibrated".
+        let gates = evaluate(&GateInputs::default());
+        let g = gates.iter().find(|g| g.gate == "feeders_calibrated").unwrap();
+        assert!(!g.passed);
+        assert!(g.safety_relevant, "an uncalibrated feeder is a safety refusal");
+        assert!(g.detail.contains("not evaluated"), "{}", g.detail);
+
+        // Refusals name the slots.
+        let gates = evaluate(&GateInputs {
+            feeder_refusals: Some(vec![
+                FeederRefusal::NotCalibrated(16),
+                FeederRefusal::PickDepthNotReady { slot: 18, head: HeadId(4) },
+            ]),
+            ..Default::default()
+        });
+        let g = gates.iter().find(|g| g.gate == "feeders_calibrated").unwrap();
+        assert!(!g.passed);
+        assert!(g.detail.contains("16"), "{}", g.detail);
+        assert!(g.detail.contains("18"), "{}", g.detail);
+
+        // An empty refusal list passes.
+        let gates = evaluate(&GateInputs { feeder_refusals: Some(vec![]), ..Default::default() });
+        assert!(gates.iter().find(|g| g.gate == "feeders_calibrated").unwrap().passed);
     }
 }

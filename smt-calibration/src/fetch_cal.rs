@@ -62,7 +62,12 @@ fn status_of(result: Result<(), FeederRefusal>) -> CalibrationStatus {
 ///
 /// Slot numbers start at 1 and heads at 1, so `0` is the sentinel for "not
 /// a feeder/head number at all" when the job's numbers do not fit `u8`.
-fn gate_pair(job: &JobPlan, bank: &FeederBank, feeder: i64, head: i64) -> Result<(), FeederRefusal> {
+fn gate_pair(
+    job: &JobPlan,
+    bank: &FeederBank,
+    feeder: i64,
+    head: i64,
+) -> Result<(), FeederRefusal> {
     let Ok(feeder_no) = u8::try_from(feeder) else {
         return Err(FeederRefusal::UnknownSlot(0));
     };

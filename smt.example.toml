@@ -29,3 +29,9 @@ profile    = "scurve"
 # r = [v_max_deg_s, a_max_deg_s2, j_max_deg_s3]
 
 checkpoint_dt_s = 0.002
+
+# Feeder calibration gate: point at the SQLite calibration store
+# (`smt calibrate`, default ./calibration.db) to refuse a real run on any
+# uncalibrated feeder. Absent: the feeders gate fails "not evaluated" and a
+# real run is refused.
+# calibration_store = "calibration.db"

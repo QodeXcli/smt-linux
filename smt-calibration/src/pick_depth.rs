@@ -162,7 +162,7 @@ pub struct PickDepthTeach<'a> {
     /// Teach configuration.
     pub config: &'a PickDepthConfig,
     /// Unix time in milliseconds, for the record.
-    pub now_unix_ms: u64,
+    pub now_unix_ms: i64,
 }
 
 /// What a successful teach returns.
@@ -258,8 +258,7 @@ pub fn teach_pick_depth(mut teach: PickDepthTeach<'_>) -> Result<PickDepthOutcom
             // The ceiling is the operator's when given; otherwise the taught
             // depth itself — nothing may ever descend deeper than the
             // measured grip point.
-            let max_safe_steps =
-                teach.config.max_safe_steps.unwrap_or(pick_z_steps);
+            let max_safe_steps = teach.config.max_safe_steps.unwrap_or(pick_z_steps);
             Ok(PickDepthOutcome {
                 depth: PickDepth::TaughtSteps {
                     baseline_steps: pick_z_steps,
@@ -328,11 +327,8 @@ fn teach_inner(
             break;
         }
         if let Some(ceiling) = config.max_safe_steps {
-            let past_ceiling = if config.descend_sign == -1 {
-                candidate < ceiling
-            } else {
-                candidate > ceiling
-            };
+            let past_ceiling =
+                if config.descend_sign == -1 { candidate < ceiling } else { candidate > ceiling };
             if past_ceiling {
                 break;
             }

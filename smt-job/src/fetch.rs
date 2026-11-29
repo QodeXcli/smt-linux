@@ -53,6 +53,14 @@ pub struct PickPlace {
     pub pick_x_mm: Option<f64>,
     /// Pick location Y, machine millimetres.
     pub pick_y_mm: Option<f64>,
+    /// Pick depth, head-board **motor steps** to descend to at the feeder — the
+    /// taught depth for (feeder, head, part) from the calibration store
+    /// (`smt-calibration`). `None` until taught: a step with a pick XY but no pick
+    /// Z is **not pickable** (the head board enforces no travel limit, so no depth
+    /// may be guessed). The strategies leave this `None`; `smt_calibration`'s
+    /// `apply_calibration` fills it, and refuses the whole pick (all three to
+    /// `None`) when the feeder or the depth is uncalibrated.
+    pub pick_z_steps: Option<i64>,
     /// Place location X, millimetres: panel origin composed with the placement offset.
     pub place_x_mm: f64,
     /// Place location Y, millimetres.
@@ -82,6 +90,17 @@ pub struct PickSequence {
     /// The number of times consecutive steps use a different feeder — a proxy for how
     /// often the gantry must travel to a new feeder. Lower is better.
     pub feeder_changes: usize,
+    /// `true` once `smt_calibration::apply_calibration` has run over this sequence
+    /// (calibrated picks filled, uncalibrated ones refused). The strategies leave
+    /// this `false`: an uncalibrated sequence must never be mistaken for one whose
+    /// picks were all verified.
+    pub calibrated: bool,
+    /// Steps whose pick was refused for lack of calibration (feeder unmeasured,
+    /// pick depth untaught, part changed, or frame offset stale). Refused steps
+    /// stay in the sequence with `pick_x_mm` / `pick_y_mm` / `pick_z_steps` all
+    /// `None`, like an unresolved feeder — never silently dropped, never run on
+    /// stale table coordinates.
+    pub refused_picks: usize,
 }
 
 impl PickSequence {
@@ -97,7 +116,7 @@ impl PickSequence {
             }
             prev = Some(step.feeder);
         }
-        PickSequence { steps, feeder_changes }
+        PickSequence { steps, feeder_changes, calibrated: false, refused_picks: 0 }
     }
 }
 
@@ -130,6 +149,9 @@ fn expand(job: &JobPlan) -> Vec<PickPlace> {
                 feeder: task.feeder,
                 pick_x_mm: pick_x,
                 pick_y_mm: pick_y,
+                // No pick depth until calibrated: `smt_calibration` fills this
+                // (and refuses the pick when it cannot).
+                pick_z_steps: None,
                 place_x_mm: ox + task.x_mm,
                 place_y_mm: oy + task.y_mm,
                 rotation_deg: task.rotation_deg,

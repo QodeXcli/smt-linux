@@ -1346,3 +1346,27 @@ are correct.**
   trusted beyond the (feeder, head, part) it was measured for: a feeder
   change invalidates it.
 - Nothing here retires a residual. `SafetyResidual::AS_BUILT` is unchanged.
+
+## 2026-11-30 — the vendor origin is the machine origin, exactly
+
+Owner, 2026-11-30: the vendor origin is **EXACTLY** our origin — precise,
+without a micron of error. There is **no frame offset**.
+
+### What this means
+
+- The feeder table XYs (`fdsj.txt`) are valid as-is. No frame-offset check is
+  needed and none is performed: the calibration routines use the table XYs
+  directly, and the only XY correction is the per-slot measured delta (tape
+  seating, slot wear — not a frame shift).
+- The frame-offset step of the feeder↔nozzle calibration design was dropped
+  on this statement. The per-feeder measured pick points and the per-nozzle
+  pick-depth teach stand unchanged.
+
+### What this does NOT mean
+
+- It does not mean the table is right per-slot: a feeder's tape can still sit
+  off its stored position, which is what the per-slot teach measures.
+- It does not mean pick depth exists anywhere: the Z column is still uniformly
+  0 and no pick-Z is taught yet.
+
+Nothing in the register changes. `SafetyResidual::AS_BUILT` stands.

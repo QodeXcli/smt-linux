@@ -1393,3 +1393,42 @@ process is over.
   verification) remain unvalidated.
 
 Nothing in the register changes. `SafetyResidual::AS_BUILT` stands.
+
+## 2026-11-30 — `fdsj.txt` columns 5/6 were parsed swapped; the legacy pick-Z is now visible
+
+The parsers in `smt-migration/src/feeder.rs` and `smt-job/src/feeder_map.rs`
+read column 5 as the Z offset and column 6 as the pick angle. That is
+backwards. `docs/head-geometry.md` records the layout as `id, name,
+footprint, X, Y, angle, Zdepth, …`, and the real data agrees: column 5 is
+uniformly `0` across all 64 configured rows while column 6 is `-15` (57
+rows), `-27` (5), `-25` (1), `-16` (1). A pick angle of `-25°` on a feeder
+tape is physically absurd; a pick depth of `-15..-27 mm` matches the 15 mm
+head stroke and the `xzsj.txt` place heights (`-24.0..-25.0 mm`). The
+contract's own gap record (`smt-contract/src/migration.rs`, field
+`fdsj.txt:slot.pick_angle`) already knew this reading — column 5 headed
+角度补偿 (angle compensation, signed, normally zero), column 6 the 取料高度
+pick-height column — while the parsers still had it backwards. This fix
+aligns the code with that record.
+
+### What this changes
+
+- Column 5 is the pick angle (vendor 角度补偿, signed, normally `0°`).
+  Column 6 is the legacy pick depth Z in millimetres, now carried as
+  `legacy_pick_z_mm`.
+- The planner was building pick cycles with a rotation of `-15..-27°` from
+  the swapped column. After the fix every feeder's pick angle is `0°`, so
+  the pick rotation is `0°` until a real non-zero compensation is measured.
+
+### What this does NOT settle — ⚠ unvalidated
+
+- `legacy_pick_z_mm` is **unvalidated legacy data**. The head board
+  (`:2000`) takes Z commands in motor steps (`00<steps><A..N>`), and the Z
+  mm-to-steps factor (claimed `100 pulses/mm`) has **not** been
+  ruler-verified on the machine. The mm value must **never** drive motion
+  directly; it is a seed for the pick-depth teach only.
+- The definitive check — the column names in the vendor software's
+  `dataGridViewfd` grid — can only be done by the owner on the host (the
+  vendor app is not in this repo). If it ever contradicts this reading, the
+  parse reverts.
+
+Nothing in the register changes. `SafetyResidual::AS_BUILT` stands.

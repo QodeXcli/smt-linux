@@ -2524,6 +2524,36 @@ no external device monitoring, no guard interlock, and **the E-stop needs a pers
 only thing that reaches all three controllers. Racking is undetected and travel limits are
 unenforced at both ends of the chain.
 
+## ✓ 12.3a Fitted 2026-11-29 — the ZMC303X is in, the PS100 is out (owner)
+
+Logged in `docs/SAFETY-RESIDUALS.md` (2026-11-29) first, per the standing rule.
+
+- The **PS100 drives are completely removed** from the machine — not present at all.
+  The only motion controller is the **Zmotion 303X (ZMC303X)**, with X and two Y axes
+  (Y1, Y2) on it. The `ZMC304X-ZD` decision (2026-09-20) is superseded: that controller
+  was bought and then removed, not fitted. The fitted controller program is `autorun.bas`
+  (ZMC303X V4.34): X = 0, Y1 = 1, Y2 = 2, `ATYPE = 1`, `UNITS = 1`,
+  `AXIS_MODE(Y2) = 2` (lock), `CONNECT(-1, Y1)`, `WDOG = 1`.
+- **§12.1 rewiring hazard — CLOSED.** The vendor board's pulse wiring left with the
+  PS100 drives; there is no second pulse source on the drives any more.
+- **The "stated direction, not fitted" caveat above — CLOSED for motion.** The machine
+  *is* a three-controller machine now: ZMC303X owns X / Y1 / Y2 (fitted), vendor gantry
+  `:1000` owns the 80 feeders / conveyor / clamp / vacuum pump / rail width, vendor head
+  `:2000` owns the 12 Z lifts / 12 rotations / 24 valves / purge.
+- **§12.3 item 2 — CLOSED for the ZMC path.** The owner commanded moves and measured
+  them with a ruler: **500 pulses/mm and the axis directions are correct.**
+  (The PS100 `PA11` question is moot — no PS100 is fitted.)
+- **§12.3 items 3 and 4 — still open, narrowed.** The limit / home switches are still
+  not wired to the ZMC303X's `IN0`–`IN23` and nothing reads them
+  (`NoControllerSideTravelLimit` stands). The stop fan-out is now modelled per-controller
+  in the router (`StopFanoutReport` in `smt-link/src/topology.rs`), but the contract
+  layer's arm gate is still per-command, not per-link.
+- **Racking — narrowed, not closed.** The host driver (`smt-zmc-ffi`) now polls
+  `MPOS(Y1)` / `MPOS(Y2)` and rapid-stops on skew past the limit (50 ms poll), with the
+  skew monitor baselined at connect / homing. That is a host-side monitor, not the 1 ms
+  firmware comparison the residual asks for, and the 1000-pulse threshold is unvalidated.
+- The table above still names the `ZMC304X-1` in its first row; read it as the `ZMC303X`.
+
 
 ## ✓ 12.4 The cables are bought pre-terminated — the build sheet — 2026-09-26 (owner)
 

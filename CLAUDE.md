@@ -64,6 +64,29 @@ Both changes are logged in `docs/SAFETY-RESIDUALS.md` (2026-09-26) and detailed 
 `docs/HARDWARE-FINDINGS.md` §8, in that order, as the standing rule at the bottom of this file
 requires.
 
+✓✓ **Corrected again 2026-11-29 — the PS100 drives are completely removed, and the ZMC303X
+is the only motion controller.** The owner removed the `PS100` drives from the machine
+entirely, and fitted the **Zmotion 303X (`ZMC303X`)** with **X and two Y axes (Y1, Y2)** on it.
+Motion is **ruler-verified**: the owner commanded moves and measured them with a ruler —
+**500 pulses/mm and the axis directions are correct**. Logged in `docs/SAFETY-RESIDUALS.md`
+(2026-11-29) first, per the standing rule, then here and in `docs/HARDWARE-FINDINGS.md` §12.
+
+What this retires in this file: the `PS100` scale warning (`PA11`, the 100 pulses/mm
+reconciliation, the "verify with a ruler" demand) is moot — no `PS100` is fitted, and the
+scale is now ruler-verified on the `ZMC303X` path. The `ZMC304X-ZD` decision (2026-09-20) is
+**superseded**: that controller was bought and then removed; the fitted one is the `ZMC303X`.
+The three-controller split is now **fitted, not just a stated direction** — the active
+topology is `MachineTopology::ThreeControllerZmc303x` (`TwoBoardVendorGantry` is legacy only).
+**§12.1 rewiring hazard is CLOSED**: the vendor board's pulse wiring left with the `PS100`
+drives. What still stands, unchanged: the single-channel E-stop (no EDM, no guard interlock,
+needs a person); `NoControllerSideTravelLimit` (the limit / home switches are not wired to
+the `ZMC303X`'s `IN0`–`IN23` and nothing reads them — the host soft limit is the only travel
+protection); racking detection **narrowed, not closed** (the host driver now polls
+`MPOS(Y1)` / `MPOS(Y2)` and rapid-stops on skew past the limit, baselined at connect / homing
+— a 50 ms software poll, not the 1 ms firmware comparison the residual asks for, and the
+1000-pulse threshold is unvalidated); the stop fan-out **half closed** in the router
+(`StopFanoutReport`), still per-command in the contract layer.
+
 ✓ **That retires the `-F` blocker**, which used to stand here as the project's top blocking
 note: an `ASD-A2-0421-F` is the DMCNET model and has no pulse input (manual p. 1-6 model-type
 table, p. 3-79 note 5 "A2-F only supports DMCNET mode"). The finding was correct about the
@@ -205,9 +228,11 @@ The controller decisions below stand unchanged:
   ⚠⚠ **Hardened 2026-09-26: two links became three.** The owner settled the split —
   *"the feeders and the vacuum stay on the vendor board; only the gantry and its axes move to
   the motion controller."* So the gantry board keeps the **feeders (80), the conveyor and its
-  clamp, the vacuum pump and the rail width**, and **X / Y1 / Y2 move to the `ZMC304X-1`** on a
+  clamp, the vacuum pump and the rail width**, and **X / Y1 / Y2 move to the `ZMC303X`** on a
   third link. `docs/HARDWARE-FINDINGS.md` §12, logged after `docs/SAFETY-RESIDUALS.md`
-  (2026-09-26, fifth).
+  (2026-09-26, fifth). ⚠ Corrected 2026-11-29: the fitted controller is the `ZMC303X`, not
+  the `ZMC304X-1` named here — the 304X decision is superseded; see the 2026-11-29 entry at
+  the top of this section.
 
   ⚠⚠ **A stop must now reach three independent controllers over three independent links, and
   only the E-stop reaches all three.** Any software stop that fails to fan out to all three
@@ -223,6 +248,10 @@ The controller decisions below stand unchanged:
   stale datagram to `:1000` would command an axis the `ZMC` is also commanding.
   **Disconnect, label, then wire** (§12.1; §3d records the cables were cut and that unlabelled
   bundles make X / Y1 / Y2 indistinguishable).
+
+  ✓ **CLOSED 2026-11-29.** The `PS100` drives are completely removed from the machine, and
+  with them the vendor board's pulse wiring; the `ZMC303X` is the only motion controller.
+  Kept here as history; see `docs/SAFETY-RESIDUALS.md` 2026-11-29.
 
   ✓ This also closes §11.4's arithmetic worry: 80 feeders were never going to the `ZMC`'s
   12 outputs. And it makes **homing and the initial stop position unconditionally this

@@ -64,6 +64,11 @@ pub mod transport;
 /// `link`/`smt-protocol` path). See `udp` for the confirmed grammar.
 pub mod udp;
 
+/// Explicit hardware-topology routing: the fitted three-controller `ZMC303X` split
+/// vs. the legacy two-board wiring. See `topology` for the active/legacy split and
+/// the per-controller stop fan-out.
+pub mod topology;
+
 /// A machine program that lowers confirmed moves to UDP command datagrams — the
 /// execution backend between planning and the wire.
 pub mod program;

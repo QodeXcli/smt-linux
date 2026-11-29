@@ -1,0 +1,298 @@
+//! Explicit hardware-topology routing: the **fitted three-controller ZMC303X split**
+//! (active since 2026-11-29) vs. the **legacy two-board wiring** (`CLAUDE.md` §12,
+//! `docs/HARDWARE-FINDINGS.md` §12).
+//!
+//! # ⚠ Standing safety residuals (non-negotiable per `CLAUDE.md`)
+//!
+//! * The hardware E-stop cuts motor power directly and is the **only** stop that reaches
+//!   every controller unconditionally. It is single-channel, unmonitored, unguarded, and
+//!   requires a person's hand (`smt_contract::safety_state::SafetyResidual::AS_BUILT`).
+//! * Neither STM32 board enforces travel limits (`NoControllerSideTravelLimit`).
+//! * **Rewiring hazard (`CLAUDE.md` §12.1), closed 2026-11-29:** the `PS100` drives were
+//!   removed from the machine entirely and the `ZMC303X` was fitted as the only motion
+//!   controller, so the vendor gantry board (`:1000`) no longer drives X/Y. This router
+//!   still structurally refuses to emit X/Y motion datagrams to `:1000`, so a stale
+//!   datagram can never reach the wrong board.
+
+use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::udp::{
+    encode_head, encode_jog, encode_soft_stop_all, parse_inbound, Axis, ControllerId, HeadMode,
+    HeadTarget, Inbound, MachineLink, NozzleIndex,
+};
+
+/// Active physical wiring topology of the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineTopology {
+    /// **Legacy wiring (up to 2026-11-29):** `PS100` drives wired to the vendor gantry
+    /// board (`192.168.1.116:1000`). Two controllers total (`:1000` + `:2000`).
+    /// Superseded: the `PS100` drives were removed from the machine entirely and the
+    /// `ZMC303X` fitted as the only motion controller.
+    TwoBoardVendorGantry,
+    /// **Active fitted topology (2026-11-29):** `ZMC303X` owns X, Y1 and Y2 exclusively;
+    /// vendor gantry board (`:1000`) owns feeders, conveyor, clamp, vacuum pump, rail width
+    /// and lower LED; vendor head board (`:2000`) owns Z1..Z12, R1..R12, 24 valves, purge
+    /// and upper LED.
+    ThreeControllerZmc303x,
+}
+
+/// Abstract seam for the `ZMC303X` gantry motion controller (X, Y1, Y2 only).
+///
+/// The real C FFI over `libzmotion.so` lives in an isolated FFI crate (`smt-zmc-ffi`) so
+/// the main workspace retains `unsafe_code = "forbid"`.
+pub trait ZmcGantryMotion: Send + Sync {
+    /// Command a relative XY move on `ZMC303X` (in millimetres) and wait for `Y1`/`Y2`
+    /// settling while monitoring dual-Y encoder skew (`|MPOS_Y1 - MPOS_Y2|`).
+    ///
+    /// # Errors
+    /// Describes axis faults, soft-limit violations, dual-Y racking skew, or I/O errors.
+    fn move_xy_rel_mm(&self, dx_mm: f64, dy_mm: f64) -> Result<(), String>;
+
+    /// Issue immediate `Rapidstop` on `ZMC303X` (X, Y1, Y2).
+    ///
+    /// # Errors
+    /// Describes any communication error preventing confirmation of the stop command.
+    fn rapid_stop(&self) -> Result<(), String>;
+}
+
+/// Refusal when a command violates the active wiring topology or I/O fails.
+#[derive(Debug)]
+pub enum TopologyError {
+    /// Three-controller topology selected without a connected `ZMC303X` backend.
+    MissingZmcController,
+    /// Attempted to send X/Y motion to `:1000` while `ThreeControllerZmc303x` is active.
+    GantryBoardDoesNotOwnMotion,
+    /// UDP link error on `:1000` or `:2000`.
+    UdpIo(io::Error),
+    /// Motion controller (`ZMC303X`) error.
+    Zmc(String),
+}
+
+/// Honest per-controller outcome of a software stop fan-out (`CLAUDE.md`: "nothing models
+/// a stop accepted by two of three controllers").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopFanoutReport {
+    /// Whether the vendor gantry board (`:1000`) accepted its stop datagrams.
+    pub gantry_board_ok: bool,
+    /// Whether the vendor head board (`:2000`) accepted `106r`.
+    pub head_board_ok: bool,
+    /// `None` in `TwoBoardVendorGantry` mode; `Some(bool)` in `ThreeControllerZmc303x`.
+    pub zmc_ok: Option<bool>,
+    /// Human-readable error details for any controller that failed to accept stop.
+    pub errors: Vec<String>,
+}
+
+impl StopFanoutReport {
+    /// `true` only if **every** controller in the active topology accepted the stop.
+    #[must_use]
+    pub fn all_accepted(&self) -> bool {
+        self.gantry_board_ok && self.head_board_ok && self.zmc_ok.unwrap_or(true)
+    }
+}
+
+/// Hardware-aware command router across `:1000`, `:2000`, and (optionally) `ZMC303X`.
+pub struct MachineRouter {
+    topology: MachineTopology,
+    udp: Arc<MachineLink>,
+    zmc: Option<Arc<dyn ZmcGantryMotion>>,
+}
+
+impl MachineRouter {
+    /// Construct a router, refusing `ThreeControllerZmc303x` if no `ZMC303X` driver is
+    /// attached.
+    ///
+    /// # Errors
+    /// [`TopologyError::MissingZmcController`] if `ThreeControllerZmc303x` has `zmc = None`.
+    pub fn new(
+        topology: MachineTopology,
+        udp: Arc<MachineLink>,
+        zmc: Option<Arc<dyn ZmcGantryMotion>>,
+    ) -> Result<Self, TopologyError> {
+        if topology == MachineTopology::ThreeControllerZmc303x && zmc.is_none() {
+            return Err(TopologyError::MissingZmcController);
+        }
+        Ok(Self { topology, udp, zmc })
+    }
+
+    /// Active wiring topology.
+    #[must_use]
+    pub const fn topology(&self) -> MachineTopology {
+        self.topology
+    }
+
+    /// Command a relative gantry jog `(dx_mm, dy_mm)`, routed strictly by [`MachineTopology`].
+    ///
+    /// - `TwoBoardVendorGantry`: sends `00<±mm×100>x` / `y` to `:1000`.
+    /// - `ThreeControllerZmc303x`: sends ONLY to `ZMC303X`, never to `:1000`.
+    ///
+    /// # Errors
+    /// [`TopologyError`] on topology mismatch or transport failure.
+    pub fn jog_xy_mm(&self, dx_mm: f64, dy_mm: f64) -> Result<(), TopologyError> {
+        match self.topology {
+            MachineTopology::TwoBoardVendorGantry => {
+                if dx_mm.abs() > 1e-6 {
+                    self.udp
+                        .send_raw(ControllerId::Gantry, &encode_jog(Axis::X, dx_mm))
+                        .map_err(TopologyError::UdpIo)?;
+                }
+                if dy_mm.abs() > 1e-6 {
+                    self.udp
+                        .send_raw(ControllerId::Gantry, &encode_jog(Axis::Y, dy_mm))
+                        .map_err(TopologyError::UdpIo)?;
+                }
+                Ok(())
+            }
+            MachineTopology::ThreeControllerZmc303x => {
+                let zmc = self.zmc.as_ref().ok_or(TopologyError::MissingZmcController)?;
+                zmc.move_xy_rel_mm(dx_mm, dy_mm).map_err(TopologyError::Zmc)
+            }
+        }
+    }
+
+    /// Command a single nozzle Z lift on the head board (`:2000`) in **motor steps**.
+    ///
+    /// Identical in both topologies — the head board always owns `Z1..Z12` and `R1..R12`.
+    ///
+    /// # Errors
+    /// [`TopologyError::UdpIo`] on socket or short-write failure.
+    pub fn head_lift_steps(
+        &self,
+        mode: HeadMode,
+        nozzle: NozzleIndex,
+        steps: i64,
+    ) -> Result<(), TopologyError> {
+        let payload = encode_head(mode, HeadTarget::Lift(nozzle), steps);
+        self.udp.send_raw(ControllerId::Head, &payload).map_err(TopologyError::UdpIo)
+    }
+
+    /// Command a single nozzle rotation on the head board (`:2000`) in **motor steps**.
+    ///
+    /// # Errors
+    /// [`TopologyError::UdpIo`] on socket or short-write failure.
+    pub fn head_rotate_steps(
+        &self,
+        mode: HeadMode,
+        nozzle: NozzleIndex,
+        steps: i64,
+    ) -> Result<(), TopologyError> {
+        let payload = encode_head(mode, HeadTarget::Rotation(nozzle), steps);
+        self.udp.send_raw(ControllerId::Head, &payload).map_err(TopologyError::UdpIo)
+    }
+
+    /// Switch the confirmed camera LED rings (`docs/commands.md`, `camera_service.py`):
+    /// - Upper (`TopMark`): `1025q` (on) / `1025k` (off) on **Head** `:2000`
+    /// - Lower (`BottomComponent`): `10190q` (on) / `10190k` (off) on **Gantry** `:1000`
+    ///
+    /// # Errors
+    /// [`TopologyError::UdpIo`] on socket or short-write failure.
+    pub fn set_camera_led(&self, is_top_camera: bool, on: bool) -> Result<(), TopologyError> {
+        let (ctrl, payload): (ControllerId, &[u8]) = match (is_top_camera, on) {
+            (true, true) => (ControllerId::Head, b"1025q"),
+            (true, false) => (ControllerId::Head, b"1025k"),
+            (false, true) => (ControllerId::Gantry, b"10190q"),
+            (false, false) => (ControllerId::Gantry, b"10190k"),
+        };
+        self.udp.send_raw(ctrl, payload).map_err(TopologyError::UdpIo)
+    }
+
+    /// Fan out software stop to EVERY active controller and report partial failures
+    /// honestly rather than swallowing them.
+    ///
+    /// ⚠ Software stop only — the physical E-stop remains the only stop independent of
+    /// host/link liveness.
+    #[must_use]
+    pub fn stop_all(&self) -> StopFanoutReport {
+        let mut gantry_ok = true;
+        let mut head_ok = true;
+        let mut errors = Vec::new();
+
+        for step in encode_soft_stop_all() {
+            // In ThreeController mode, skip gantry-board XY jog stops (`101n`/`102n`) since
+            // X/Y live on ZMC303X, but still send `106r` to both STM32 boards.
+            if self.topology == MachineTopology::ThreeControllerZmc303x
+                && step.controller == ControllerId::Gantry
+                && step.payload != "106r"
+            {
+                continue;
+            }
+            if let Err(e) = self.udp.send_raw(step.controller, step.payload.as_bytes()) {
+                match step.controller {
+                    ControllerId::Gantry => gantry_ok = false,
+                    ControllerId::Head => head_ok = false,
+                }
+                errors.push(format!("{:?} {}: {e}", step.controller, step.payload));
+            }
+        }
+
+        let zmc_ok = match (self.topology, self.zmc.as_ref()) {
+            (MachineTopology::ThreeControllerZmc303x, Some(zmc)) => match zmc.rapid_stop() {
+                Ok(()) => Some(true),
+                Err(e) => {
+                    errors.push(format!("ZMC303X rapid_stop: {e}"));
+                    Some(false)
+                }
+            },
+            (MachineTopology::ThreeControllerZmc303x, None) => {
+                errors.push("ZMC303X not connected".to_owned());
+                Some(false)
+            }
+            (MachineTopology::TwoBoardVendorGantry, _) => None,
+        };
+
+        StopFanoutReport { gantry_board_ok: gantry_ok, head_board_ok: head_ok, zmc_ok, errors }
+    }
+
+    /// Wait passively on `:6666` for a Z position stream (`z,<pulses>,s`) to reach
+    /// `target_step` within `tol_steps`, without ever reacting to inbound `KK` or `ok`.
+    ///
+    /// # Errors
+    /// Returns an error on timeout or if a hardware limit (`x+`/`x-`/`y+`/`y-`) or feeder
+    /// bounce (`jt`) arrives during the wait.
+    pub fn wait_z_telemetry_settled(
+        &self,
+        target_step: i64,
+        tol_steps: i64,
+        timeout: Duration,
+    ) -> Result<i64, String> {
+        let deadline = Instant::now() + timeout;
+        let mut buf = [0u8; 128];
+        let mut last_z: Option<i64> = None;
+
+        while Instant::now() < deadline {
+            match self.udp.recv_from(&mut buf) {
+                Ok((n, _who)) => {
+                    let slice = buf.get(..n).unwrap_or(&[]);
+                    match parse_inbound(slice) {
+                        Some(Inbound::ZPosition { pulses }) => {
+                            last_z = Some(pulses);
+                            if (pulses - target_step).abs() <= tol_steps {
+                                return Ok(pulses);
+                            }
+                        }
+                        Some(Inbound::LimitTripped { axis, positive }) => {
+                            let _ = self.stop_all();
+                            return Err(format!(
+                                "hardware limit tripped ({axis}{})",
+                                if positive { '+' } else { '-' }
+                            ));
+                        }
+                        Some(Inbound::FeederBounceProtection) => {
+                            let _ = self.stop_all();
+                            return Err("feeder bounce protection (jt) tripped".to_owned());
+                        }
+                        // ⚠ Deliberately ignore `KK` (StartRequested) and `ok` here.
+                        _ => {}
+                    }
+                }
+                Err(e)
+                    if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                Err(e) => return Err(format!("UDP recv error: {e}")),
+            }
+        }
+        Err(format!(
+            "Z settle timeout waiting for {target_step} steps (last telemetry: {last_z:?})"
+        ))
+    }
+}

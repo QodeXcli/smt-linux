@@ -1,11 +1,12 @@
 //! Per-feeder measured pick point: move the gantry to the table XY, image the
-//! feeder's pick point, record the measured delta.
+//! feeder's pick point, record the measured absolute pick point in the
+//! [`FeederBank`](smt_contract::feeder_bank::FeederBank).
 //!
 //! The table XYs are used as-is — the vendor origin is the machine origin
 //! (owner-confirmed 2026-11-30), so there is no frame offset to apply. The
-//! delta is a pure per-slot correction: tape seating, slot wear.
+//! measurement is a pure per-slot correction: tape seating, slot wear.
 //!
-//! The correction is bound to the part/package loaded when it was measured. A
+//! The measurement is bound to the part/package loaded when it was measured. A
 //! feeder change invalidates it: when the part/package in a slot differs from
 //! the calibrated one, that slot is uncalibrated until re-measured (see
 //! [`crate::fetch_cal::apply_calibration`]).
@@ -16,7 +17,28 @@ use smt_link::udp::FEEDER_COUNT;
 
 use crate::axis::move_gantry_to;
 use crate::measurer::{FeederAdvancer, PositionMeasurer};
-use crate::types::FeederCorrection;
+
+/// The measured pick point for one feeder, as taught: the absolute machine
+/// XY the nozzle must go to, with the identity it was measured for. The
+/// caller records it in the [`smt_contract::feeder_bank::FeederBank`] (via
+/// `record_measurement`) — this struct is a teach result, not a store record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeasuredPickPoint {
+    /// 1-based feeder number.
+    pub feeder: u8,
+    /// Measured pick X, machine millimetres.
+    pub pick_x_mm: f64,
+    /// Measured pick Y, machine millimetres.
+    pub pick_y_mm: f64,
+    /// The part loaded when measured — a change invalidates the measurement.
+    pub part: String,
+    /// The package loaded when measured.
+    pub package: String,
+    /// Unix time in milliseconds when measured.
+    pub measured_at_unix_ms: u64,
+    /// Who/what measured it, e.g. `teach-feeder`.
+    pub measured_by: String,
+}
 
 /// Configuration for [`teach_feeder`].
 #[derive(Debug, Clone, Copy)]
@@ -47,7 +69,7 @@ impl Default for FeederTeachConfig {
 ///    the same position within tolerance. This proves the pocket is loaded
 ///    and the advance put a part where the next pick expects it.
 ///
-/// Returns the [`FeederCorrection`] (the caller records it in the store).
+/// Returns the [`MeasuredPickPoint`] (the caller records it in the bank).
 ///
 /// ⚠ A failed advance with a part already in the pocket is not detectable
 /// here — the post-advance measurement still finds a part at the pick point.
@@ -66,7 +88,7 @@ pub fn teach_feeder(
     slot: &FeederAssignment,
     config: &FeederTeachConfig,
     now_unix_ms: u64,
-) -> Result<FeederCorrection, String> {
+) -> Result<MeasuredPickPoint, String> {
     let feeder_no = u8::try_from(slot.index)
         .map_err(|_| format!("feeder index {} is not a feeder number", slot.index))?;
     if !(1..=FEEDER_COUNT).contains(&feeder_no) {
@@ -110,8 +132,6 @@ pub fn teach_feeder(
     let n = config.grabs_per_sample as f64;
     let mean_x = sum_x / n;
     let mean_y = sum_y / n;
-    let dx_mm = mean_x - slot.x_mm;
-    let dy_mm = mean_y - slot.y_mm;
 
     // Advance once, then confirm a part is at the pick point at the same
     // position. A part that moved with the advance proves the pocket is
@@ -126,10 +146,10 @@ pub fn teach_feeder(
         ));
     }
 
-    Ok(FeederCorrection {
+    Ok(MeasuredPickPoint {
         feeder: feeder_no,
-        dx_mm,
-        dy_mm,
+        pick_x_mm: mean_x,
+        pick_y_mm: mean_y,
         part,
         package,
         measured_at_unix_ms: now_unix_ms,

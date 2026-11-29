@@ -1,76 +1,79 @@
-//! Feeder↔nozzle calibration: the machine's feeder positions and nozzle pick
-//! depths, measured on the machine, stored with their provenance, and applied
-//! to the fetch sequence — or refused honestly when they are missing.
+//! Feeder↔nozzle calibration: measured pick points and taught pick depths,
+//! wired into the fetch sequence and gated before any job arms.
 //!
-//! # Why this crate exists
+//! # One source of truth
 //!
-//! The vendor feeder table (`fdsj.txt`, via `smt-migration`) and the job's
-//! per-job snapshot (`smt-job`) carry feeder XY positions, but they say nothing
-//! about how far down a nozzle must come to pick, and nothing about whether a
-//! feeder's stored position is where its tape actually sits. Two gaps:
+//! The live calibration state is a [`FeederBank`](smt_contract::feeder_bank::FeederBank)
+//! persisted in SQLite through [`BankStore`] (the `smt-vision` settings
+//! store, SCHEMA_VERSION 2). The JSON `calibration.json` + `.audit.jsonl`
+//! store of the previous step is **retired and removed**: no taught data
+//! ever lived in it — every store started empty and every machine run refused
+//! until taught — so there is nothing to migrate. The CLI's `--store` now
+//! takes the SQLite path (default `./calibration.db`).
 //!
-//! 1. **Per-feeder measured pick point** ([`feeder_teach`]): move the gantry
-//!    to the table XY, image the feeder's pick point, record the measured
-//!    delta. The correction is bound to the part/package loaded when it was
-//!    measured — a feeder change invalidates it.
-//! 2. **Pick depth per nozzle** ([`pick_depth`]): descend in small steps from
-//!    the safe height, verify the pick (vacuum switch at single-head breadth,
-//!    and/or the bottom-camera tip check), record the depth. The head board
-//!    enforces **no** travel limit, so the host soft limit is the only
-//!    protection: every Z target is bounds-checked against
-//!    [`smt_vision::frame::StepFocusAxis::soft_limits_steps`].
+//! # What is calibrated, and what is not
 //!
-//! # No frame offset — the vendor origin is the machine origin
+//! - **Frame:** there is none. The vendor origin is exactly the machine
+//!   origin (owner-confirmed 2026-11-30), so the feeder table XYs are used
+//!   as-is. The only XY correction is the per-slot measured pick point.
+//! - **Pick point:** per feeder, measured by [`teach_feeder`] (top camera,
+//!   with a feeder advance + pocket check). Bound to the part/package loaded
+//!   when measured; a feeder swap or reel reload invalidates it.
+//! - **Pick depth:** per (feeder, head) pair, taught by [`teach_pick_depth`]
+//!   in motor steps — no mm factor anywhere. The depth carries a hard
+//!   ceiling (`max_safe_steps`); the gate refuses any target deeper than it.
+//!   The ceiling is sign-aware: down is decreasing steps on the fitted
+//!   machine (descend_sign −1), so the ceiling is a floor in absolute steps.
+//! - **Per-head trims:** from bottom-camera focus calibration deltas
+//!   (`focus_z_steps[head] − focus_z_steps[ref_head]`) as initial values,
+//!   confirmed by a pick test.
 //!
-//! There is deliberately **no** frame-offset check and no global XY correction
-//! in this crate. The vendor origin is exactly the machine origin
-//! (owner-confirmed 2026-11-30: precise, without a micron of error), so the
-//! feeder table XYs are used as-is. The only XY correction is the per-slot
-//! measured delta from [`feeder_teach`] — tape seating and slot wear, not a
-//! frame shift.
+//! # Refusal, not guessing
 //!
-//! # The store ([`store`])
+//! A step is pickable only when [`FeederBank::admits`](smt_contract::feeder_bank::FeederBank::admits)
+//! passes for its (feeder, head) pair. Anything else refuses the pick —
+//! [`apply_calibration`] sets all three pick fields to `None` and counts
+//! the refusal, and [`gate_job`] returns the exact list of slots needing
+//! calibration before a job may arm. Nothing here ever falls back to the
+//! stale table coordinates: the table XYs are the *starting point* for a
+//! calibrated pick, never a substitute for one.
 //!
-//! A versioned JSON file plus an append-only JSONL audit log — chosen over the
-//! SQLite `settings.rs` pattern because calibration data is tiny (≤ 80 slots +
-//! 12 heads), must be human-readable on the host as a safety record, and is
-//! diffable in version control. The store refuses a corrupt file rather than
-//! guessing, and records nothing without an audit line.
+//! # Safety
 //!
-//! # Honest refusal ([`fetch_cal`])
+//! - Every Z target is bounds-checked against operator-supplied soft limits
+//!   (there is no default — the operator must supply them).
+//! - The legacy pick-Z from `fdsj.txt` (`legacy_pick_z_mm`, col6) is
+//!   unvalidated legacy data: the head board takes steps and the Z
+//!   mm-to-steps factor (claimed 100 pulses/mm) has NOT been ruler-verified,
+//!   so it is a seed for the teach procedure only and never drives motion.
+//! - On every teach exit the vacuum valve is closed and the head is retracted
+//!   to the safe height; a cleanup failure is reported, never swallowed.
+//! - Bounce (`jt` on the link) invalidates every slot; three consecutive
+//!   pick failures quarantine one (Axiom A9). Both are recorded in the audit
+//!   table (Axiom A7).
 //!
-//! `apply_calibration` rewrites a [`smt_job::fetch::PickSequence`] with
-//! calibrated pick points and depths. A step whose feeder is unmeasured, whose
-//! depth is untaught, or whose part changed is refused — all three pick fields
-//! to `None`, the step kept in the sequence — never run on stale table
-//! coordinates. `diagnose` reports every (feeder, head) pair's state so the
-//! operator can see what is missing.
+//! # Verification without the machine
 //!
-//! # ⚠ Safety
-//!
-//! The teach routines move a real nozzle toward a real feeder tape. The head
-//! board enforces no travel limit; the only protection is the host soft limit
-//! and the small descent steps. Nothing here makes a safety decision (Axiom
-//! A2): the routines refuse and report; the operator and the E-stop remain the
-//! safety layer. See `docs/SAFETY-RESIDUALS.md` 2026-11-29.
+//! Everything here is verified against mocks (HIL tests): the axis is a
+//! [`MockStepAxis`](crate::axis::MockStepAxis), the measurer a scripted
+//! [`MockMeasurer`](crate::measurer::MockMeasurer), the vacuum a scripted
+//! probe. The real numbers — per-slot deltas, pick depths, top-camera scale,
+//! Z soft limits, camera-station XYs — can only be measured on the host.
 
 pub mod axis;
+pub mod bank_store;
 pub mod feeder_teach;
 pub mod fetch_cal;
 pub mod measurer;
 pub mod pick_depth;
-pub mod store;
 pub mod types;
 
 pub use axis::{RouterStepAxis, RouterValves};
-pub use feeder_teach::{teach_feeder, FeederTeachConfig};
-pub use fetch_cal::{apply_calibration, diagnose};
+pub use bank_store::{apply_bounce_event, record_pick_result, BankStore};
+pub use feeder_teach::{teach_feeder, FeederTeachConfig, MeasuredPickPoint};
+pub use fetch_cal::{apply_calibration, diagnose, gate_job};
 pub use measurer::{FeederAdvancer, PositionMeasurer, TipChecker, VacuumProbe, ValveControl};
 pub use pick_depth::{
     teach_pick_depth, PickDepthConfig, PickDepthOutcome, PickDepthTeach, VacuumSeam,
 };
-pub use store::{CalibrationError, CalibrationStore};
-pub use types::{
-    CalibrationStatus, FeederCorrection, FeederDiagnosis, FeederIdentity, PickDepth,
-    PickVerification,
-};
+pub use types::{CalibrationStatus, FeederDiagnosis, PickVerification};

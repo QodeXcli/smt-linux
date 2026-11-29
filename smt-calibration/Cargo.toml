@@ -10,9 +10,8 @@ description = "Feeder<->nozzle calibration: machine-frame verification, per-feed
 smt-contract = { path = "../smt-contract" }
 smt-job = { path = "../smt-job" }
 smt-link = { path = "../smt-link" }
-smt-vision = { path = "../smt-vision" }
+smt-vision = { path = "../smt-vision", features = ["sqlite-store"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 
 [lints]
 workspace = true

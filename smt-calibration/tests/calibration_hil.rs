@@ -1,6 +1,7 @@
 //! HIL-style tests for `smt-calibration`: the teach routines against in-memory
-//! fakes (the `vision_hil.rs` mock pattern), the store against temp files, and
-//! the `RouterStepAxis` against a fake head board on loopback UDP.
+//! fakes (the `vision_hil.rs` mock pattern), the bank store against temp
+//! SQLite files, and the `RouterStepAxis` against a fake head board on
+//! loopback UDP.
 //!
 //! Nothing here touches real hardware. The fakes model the physics the
 //! routines depend on: the vacuum switch asserts once the nozzle is deep
@@ -19,11 +20,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use smt_calibration::{
-    apply_calibration, diagnose, teach_feeder, teach_pick_depth, CalibrationStatus,
-    CalibrationStore, FeederAdvancer, FeederTeachConfig, PickDepthConfig, PickDepthTeach,
-    PositionMeasurer, RouterStepAxis, TipChecker, VacuumProbe, VacuumSeam, ValveControl,
+    apply_bounce_event, apply_calibration, diagnose, gate_job, record_pick_result, teach_feeder,
+    teach_pick_depth, BankStore, CalibrationStatus, FeederAdvancer, FeederTeachConfig,
+    PickDepthConfig, PickDepthTeach, PositionMeasurer, RouterStepAxis, TipChecker, VacuumProbe,
+    VacuumSeam, ValveControl,
 };
-use smt_contract::pneumatic::{HeadId, NozzleId, VacuumSwitch};
+use smt_contract::feeder_bank::{FeederBank, FeederSlotState, PickDepth};
+use smt_contract::pneumatic::{HeadId, VacuumSwitch};
 use smt_contract::time::DurationNs;
 use smt_job::feeder_map::FeederAssignment;
 use smt_job::fetch::{FetchStrategy, FileOrder};
@@ -248,7 +251,7 @@ const INTERLEAVED: &str = "===***贴放文件***===\r\n\
     18,0201/C1uF,0201,-200.0,-400.0,0,-25,50,False,False,运行,打开,校正,模板,4,\r\n";
 
 #[test]
-fn teach_feeder_records_the_measured_delta() {
+fn teach_feeder_records_the_measured_pick_point() {
     let guard = lock_guard();
     let Some((router, _zmc)) = router_with(&guard, MockZmc::new(0.0, 0.0)) else { return };
     // Table (-100, -400); the camera measures (-99.7, -400.2): the tape sits
@@ -256,7 +259,7 @@ fn teach_feeder_records_the_measured_delta() {
     let mut measurer =
         MockMeasurer::new(vec![Ok((-99.7, -400.2)), Ok((-99.7, -400.2)), Ok((-99.7, -400.2))]);
     let mut advancer = MockAdvancer { advanced: Vec::new(), refuse: false };
-    let correction = teach_feeder(
+    let measured = teach_feeder(
         &router,
         &mut measurer,
         &mut advancer,
@@ -265,11 +268,11 @@ fn teach_feeder_records_the_measured_delta() {
         1_700_000_000_000,
     )
     .expect("teach succeeds");
-    assert_eq!(correction.feeder, 16);
-    assert!((correction.dx_mm - 0.3).abs() < 1e-9, "dx {}", correction.dx_mm);
-    assert!((correction.dy_mm + 0.2).abs() < 1e-9, "dy {}", correction.dy_mm);
-    assert_eq!(correction.part, "R4K7");
-    assert_eq!(correction.package, "0201");
+    assert_eq!(measured.feeder, 16);
+    assert!((measured.pick_x_mm - -99.7).abs() < 1e-9, "x {}", measured.pick_x_mm);
+    assert!((measured.pick_y_mm - -400.2).abs() < 1e-9, "y {}", measured.pick_y_mm);
+    assert_eq!(measured.part, "R4K7");
+    assert_eq!(measured.package, "0201");
     assert_eq!(advancer.advanced, vec![16]);
     // The gantry went to the table XY: one relative move from (0, 0).
     assert_eq!(_zmc.moves.lock().unwrap().len(), 1);
@@ -382,15 +385,6 @@ fn pick_depth_teaches_with_vacuum() {
             clock.now_ns.set(clock.now_ns.get() + u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
         },
     };
-    let correction = smt_calibration::FeederCorrection {
-        feeder: 16,
-        dx_mm: 0.3,
-        dy_mm: -0.2,
-        part: "R4K7".to_owned(),
-        package: "0201".to_owned(),
-        measured_at_unix_ms: 1_700_000_000_000,
-        measured_by: "teach-feeder".to_owned(),
-    };
     let outcome = teach_pick_depth(PickDepthTeach {
         router: &router,
         axis: &mut axis,
@@ -401,8 +395,7 @@ fn pick_depth_teaches_with_vacuum() {
         head: NozzleIndex::new(4).unwrap(),
         head_id: HeadId(4),
         feeder,
-        correction: Some(&correction),
-        nozzle_id: Some(NozzleId(503)),
+        pick_point: (-99.7, -400.2),
         camera_station: None,
         safe_z_steps: 0,
         config: &PickDepthConfig { require_camera: false, ..PickDepthConfig::default() },
@@ -411,14 +404,15 @@ fn pick_depth_teaches_with_vacuum() {
     .expect("vacuum teach succeeds");
     // The vacuum asserts once the nozzle reaches -50: the first gripping
     // depth is -50 (safe 0, down is decreasing, 10-step increments).
-    assert_eq!(outcome.depth.pick_z_steps, -50);
-    assert_eq!(outcome.depth.feeder, 16);
-    assert_eq!(outcome.depth.head, 4);
-    assert_eq!(outcome.depth.nozzle_id, Some(503));
-    assert_eq!(outcome.depth.safe_z_steps, 0);
+    assert!(matches!(
+        &outcome.depth,
+        PickDepth::TaughtSteps { baseline_steps: -50, max_safe_steps: -50, vacuum_verified: true, .. }
+    ), "depth {:?}", outcome.depth);
+    assert_eq!(outcome.verified_by, smt_calibration::PickVerification::Vacuum);
     assert!(outcome.vacuum_verified);
     assert!(!outcome.camera_verified);
-    assert_eq!(outcome.depth.verified_by, smt_calibration::PickVerification::Vacuum);
+    // No operator ceiling was given, so the taught depth itself is the
+    // ceiling: nothing may ever descend deeper than the measured grip point.
     // Cleanup: the head retracted to safe, and the last axis move was the
     // retract — not a deeper descent.
     assert_eq!(*position.lock().unwrap(), 0);
@@ -459,18 +453,20 @@ fn pick_depth_teaches_with_camera_only() {
         head: NozzleIndex::new(4).unwrap(),
         head_id: HeadId(4),
         feeder,
-        correction: None,
-        nozzle_id: Some(NozzleId(503)),
+        pick_point: (-100.0, -400.0),
         camera_station: Some((-300.0, -351.4)),
         safe_z_steps: 0,
         config: &PickDepthConfig::default(),
         now_unix_ms: 1_700_000_000_001,
     })
     .expect("camera-only teach succeeds");
-    assert_eq!(outcome.depth.pick_z_steps, -80);
+    assert!(matches!(
+        &outcome.depth,
+        PickDepth::TaughtSteps { baseline_steps: -80, .. }
+    ), "depth {:?}", outcome.depth);
     assert!(!outcome.vacuum_verified);
     assert!(outcome.camera_verified);
-    assert_eq!(outcome.depth.verified_by, smt_calibration::PickVerification::Camera);
+    assert_eq!(outcome.verified_by, smt_calibration::PickVerification::Camera);
     assert_eq!(*position.lock().unwrap(), 0, "retracted to safe");
     assert_eq!(tip.calls, 8, "one tip check per candidate");
     assert!(valves.events.is_empty(), "no vacuum, no valve use");
@@ -509,8 +505,7 @@ fn pick_depth_refuses_when_nothing_grips() {
         head: NozzleIndex::new(4).unwrap(),
         head_id: HeadId(4),
         feeder,
-        correction: None,
-        nozzle_id: None,
+        pick_point: (-100.0, -400.0),
         camera_station: None,
         safe_z_steps: 0,
         config: &PickDepthConfig {
@@ -564,8 +559,7 @@ fn pick_depth_refuses_contradictory_evidence() {
         head: NozzleIndex::new(4).unwrap(),
         head_id: HeadId(4),
         feeder,
-        correction: None,
-        nozzle_id: None,
+        pick_point: (-100.0, -400.0),
         camera_station: Some((-300.0, -351.4)),
         safe_z_steps: 0,
         config: &PickDepthConfig::default(),
@@ -599,8 +593,7 @@ fn pick_depth_refuses_a_safe_height_outside_the_limits() {
         head: NozzleIndex::new(4).unwrap(),
         head_id: HeadId(4),
         feeder,
-        correction: None,
-        nozzle_id: None,
+        pick_point: (-100.0, -400.0),
         camera_station: Some((-300.0, -351.4)),
         safe_z_steps: 500,
         config: &PickDepthConfig::default(),
@@ -611,75 +604,116 @@ fn pick_depth_refuses_a_safe_height_outside_the_limits() {
     assert!(axis.moves.is_empty(), "the axis never moved");
 }
 
-fn stored_correction(
-    feeder: u8,
-    dx: f64,
-    dy: f64,
-    part: &str,
-    package: &str,
-) -> smt_calibration::FeederCorrection {
-    smt_calibration::FeederCorrection {
+#[test]
+fn pick_depth_refuses_above_max_safe_steps() {
+    let guard = lock_guard();
+    let Some((router, _zmc)) = router_with(&guard, MockZmc::new(0.0, 0.0)) else { return };
+    let job = JobPlan::parse(INTERLEAVED.as_bytes()).expect("parses");
+    let feeder = job.feeders.get(16).expect("feeder 16");
+    let position = Arc::new(Mutex::new(0_i64));
+    let mut axis = MockStepAxis::new(position.clone(), (-5000, 5000));
+    let mut measurer = MockMeasurer::new(vec![Ok((-100.0, -400.0))]);
+    let mut tip = MockTipChecker { grip_after_calls: usize::MAX, calls: 0 };
+    let mut valves = MockValves { events: Vec::new() };
+    let clock = FakeClock::default();
+    let switch = VacuumSwitch { acquisition_grace: DurationNs::from_millis(50) };
+    // The vacuum asserts at -50, but the operator's ceiling is -40: the
+    // grip depth is deeper than the ceiling permits, so the teach must
+    // refuse rather than record a depth the gate would never admit.
+    let mut probe = MockVacuumProbe { position: position.clone(), grip_at_or_below: -50 };
+    let seam = VacuumSeam {
+        switch: &switch,
+        probe: &mut probe,
+        now_ns: &|| clock.now_ns.get(),
+        sleep: &|d| {
+            clock.now_ns.set(clock.now_ns.get() + u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        },
+    };
+    let err = teach_pick_depth(PickDepthTeach {
+        router: &router,
+        axis: &mut axis,
+        measurer: &mut measurer,
+        tip: &mut tip,
+        valves: &mut valves,
+        vacuum: Some(seam),
+        head: NozzleIndex::new(4).unwrap(),
+        head_id: HeadId(4),
         feeder,
-        dx_mm: dx,
-        dy_mm: dy,
-        part: part.to_owned(),
-        package: package.to_owned(),
-        measured_at_unix_ms: 1_700_000_000_000,
-        measured_by: "teach-feeder".to_owned(),
-    }
-}
-
-fn stored_depth(
-    feeder: u8,
-    head: u8,
-    pick_z_steps: i64,
-    part: &str,
-    package: &str,
-) -> smt_calibration::PickDepth {
-    smt_calibration::PickDepth {
-        feeder,
-        head,
-        nozzle_id: Some(503),
-        pick_z_steps,
+        pick_point: (-100.0, -400.0),
+        camera_station: None,
         safe_z_steps: 0,
-        verified_by: smt_calibration::PickVerification::Vacuum,
-        part: part.to_owned(),
-        package: package.to_owned(),
-        measured_at_unix_ms: 1_700_000_000_001,
-        measured_by: "teach-depth".to_owned(),
-    }
+        config: &PickDepthConfig {
+            max_safe_steps: Some(-40),
+            require_camera: false,
+            ..PickDepthConfig::default()
+        },
+        now_unix_ms: 1_700_000_000_001,
+    })
+    .expect_err("a grip below the ceiling must refuse");
+    assert!(err.contains("no pick"), "{err}");
+    // The search stopped at the ceiling: the axis never went below -40,
+    // and it retracted to safe.
+    assert!(axis.moves.iter().all(|m| *m >= -40), "moves {:?}", axis.moves);
+    assert_eq!(*position.lock().unwrap(), 0, "retracted to safe even on refusal");
 }
 
-fn temp_store(name: &str) -> (CalibrationStore, std::path::PathBuf) {
+/// A bank with feeder 16 fully calibrated (measured pick point + taught
+/// depth, ceiling -100) and feeder 18 measured only (no depth).
+fn calibrated_bank() -> FeederBank {
+    let mut bank = FeederBank::default();
+    bank.upsert(FeederSlotState::seeded(16, Some((-100.0, -400.0)), Some("R4K7".to_owned())));
+    bank.upsert(FeederSlotState::seeded(18, Some((-200.0, -400.0)), Some("C1uF".to_owned())));
+    assert!(bank.record_measurement(16, -99.7, -400.2, 1_700_000_000_000, "teach-feeder"));
+    assert!(bank.record_measurement(18, -200.0, -399.9, 1_700_000_000_000, "teach-feeder"));
+    assert!(bank.record_depth(
+        16,
+        PickDepth::TaughtSteps {
+            baseline_steps: -50,
+            max_safe_steps: -100,
+            per_head_trim_steps: Default::default(),
+            vacuum_verified: true,
+        },
+        1_700_000_000_001,
+    ));
+    bank
+}
+
+/// Both feeders fully calibrated — the bank a job arms against.
+fn fully_calibrated_bank() -> FeederBank {
+    let mut bank = calibrated_bank();
+    assert!(bank.record_depth(
+        18,
+        PickDepth::TaughtSteps {
+            baseline_steps: -55,
+            max_safe_steps: -100,
+            per_head_trim_steps: Default::default(),
+            vacuum_verified: true,
+        },
+        1_700_000_000_001,
+    ));
+    bank
+}
+
+fn temp_bank(name: &str) -> (BankStore, std::path::PathBuf) {
     let dir =
         std::env::temp_dir().join(format!("smt-calibration-test-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("calibration.json");
+    let path = dir.join("calibration.db");
     let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(format!("{}.audit.jsonl", path.display()));
-    let store = CalibrationStore::open(&path).expect("fresh store opens");
+    let store = BankStore::open(&path).expect("fresh store opens");
     (store, dir)
 }
 
 #[test]
 fn apply_calibration_fills_calibrated_picks_and_refuses_the_rest() {
-    let (mut store, dir) = temp_store("apply");
-    store
-        .record_feeder_correction(stored_correction(16, 0.3, -0.2, "R4K7", "0201"), "test")
-        .unwrap();
-    store
-        .record_feeder_correction(stored_correction(18, 0.0, 0.1, "C1uF", "0201"), "test")
-        .unwrap();
-    // Feeder 16 has a depth; feeder 18 does not.
-    store.record_pick_depth(stored_depth(16, 4, -50, "R4K7", "0201"), "test").unwrap();
-
+    let bank = calibrated_bank();
     let job = JobPlan::parse(INTERLEAVED.as_bytes()).expect("parses");
     let seq = FileOrder.plan(&job);
     assert_eq!(seq.steps.len(), 4);
-    let calibrated = apply_calibration(&job, seq, &store, None);
+    let calibrated = apply_calibration(&job, seq, &bank);
     assert!(calibrated.calibrated);
     assert_eq!(calibrated.refused_picks, 2, "both feeder-18 picks refuse");
-    // R1, R2 (feeder 16): table + delta, taught depth.
+    // R1, R2 (feeder 16): measured pick point, taught depth.
     for step in calibrated.steps.iter().filter(|s| s.feeder == 16) {
         assert_eq!(step.pick_x_mm, Some(-99.7), "{}", step.refdes);
         assert_eq!(step.pick_y_mm, Some(-400.2), "{}", step.refdes);
@@ -692,49 +726,35 @@ fn apply_calibration_fills_calibrated_picks_and_refuses_the_rest() {
         assert_eq!(step.pick_z_steps, None, "{}", step.refdes);
     }
     assert_eq!(calibrated.steps.len(), 4, "refused steps are kept, not dropped");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn apply_calibration_invalidates_on_part_change() {
-    let (mut store, dir) = temp_store("part-change");
-    store
-        .record_feeder_correction(stored_correction(16, 0.3, -0.2, "R4K7", "0201"), "test")
-        .unwrap();
-    store.record_pick_depth(stored_depth(16, 4, -50, "R4K7", "0201"), "test").unwrap();
-
-    // The same feeder now loads R9K9: the correction and the depth were
-    // measured for R4K7 and must not be used.
+    let bank = calibrated_bank();
+    // The same feeder now loads R9K9: the measurement and the depth were
+    // recorded for R4K7 and must not be used.
     let changed = INTERLEAVED.replace("0201/R4K7", "0201/R9K9");
     let job = JobPlan::parse(changed.as_bytes()).expect("parses");
     let seq = FileOrder.plan(&job);
-    let calibrated = apply_calibration(&job, seq, &store, None);
+    let calibrated = apply_calibration(&job, seq, &bank);
     assert_eq!(calibrated.refused_picks, 4, "every pick refuses on a part change");
     assert!(calibrated.steps.iter().all(|s| s.pick_x_mm.is_none()));
-    let diagnosis = diagnose(&job, &store, None);
+    let diagnosis = diagnose(&job, &bank);
     assert_eq!(diagnosis.len(), 2);
     let first = diagnosis.first().expect("two pairs diagnosed");
     assert_eq!(first.status, CalibrationStatus::PartChanged);
     assert_eq!(first.feeder, 16);
-    // Feeder 18 has no correction recorded in this test at all.
+    // Feeder 18 has no depth taught in this test at all.
     let second = diagnosis.get(1).expect("two pairs diagnosed");
-    assert_eq!(second.status, CalibrationStatus::FeederUnmeasured);
+    assert_eq!(second.status, CalibrationStatus::DepthUntaught);
     assert_eq!(second.feeder, 18);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn diagnose_reports_statuses() {
-    let (mut store, dir) = temp_store("diagnose");
-    store
-        .record_feeder_correction(stored_correction(16, 0.3, -0.2, "R4K7", "0201"), "test")
-        .unwrap();
-    store.record_pick_depth(stored_depth(16, 4, -50, "R4K7", "0201"), "test").unwrap();
-    store
-        .record_feeder_correction(stored_correction(18, 0.0, 0.1, "C1uF", "0201"), "test")
-        .unwrap();
+    let bank = calibrated_bank();
     let job = JobPlan::parse(INTERLEAVED.as_bytes()).expect("parses");
-    let diagnosis = diagnose(&job, &store, None);
+    let diagnosis = diagnose(&job, &bank);
     assert_eq!(diagnosis.len(), 2, "one entry per (feeder, head) pair");
     let first = diagnosis.first().expect("two pairs diagnosed");
     assert_eq!(first.feeder, 16);
@@ -743,62 +763,123 @@ fn diagnose_reports_statuses() {
     let second = diagnosis.get(1).expect("two pairs diagnosed");
     assert_eq!(second.feeder, 18);
     assert_eq!(second.status, CalibrationStatus::DepthUntaught);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
-fn store_round_trip_and_refuses_corrupt_files() {
-    let (mut store, dir) = temp_store("store");
-    store
-        .record_feeder_correction(stored_correction(16, 0.3, -0.2, "R4K7", "0201"), "test")
-        .unwrap();
-    store.record_pick_depth(stored_depth(16, 4, -50, "R4K7", "0201"), "test").unwrap();
-    let path = store.path().to_owned();
+fn gate_job_refuses_uncalibrated_slots_and_passes_when_calibrated() {
+    let job = JobPlan::parse(INTERLEAVED.as_bytes()).expect("parses");
+    // A fresh store seeded from the job: both slots are NotMeasured, so the
+    // gate refuses both.
+    let (store, dir) = temp_bank("gate-fresh");
+    let bank = store.load_bank_for_job(&job, 1_700_000_000_000).expect("seeds from job");
+    let refusals = gate_job(&job, &bank);
+    assert_eq!(refusals.len(), 2, "both slots refuse: {refusals:?}");
+    assert!(refusals.iter().all(|r| !r.describe().is_empty()), "every refusal says why");
+    assert_eq!(refusals[0].slot(), 16);
+    assert_eq!(refusals[1].slot(), 18);
+    let _ = std::fs::remove_dir_all(dir);
+
+    // The same job against the fully calibrated bank arms.
+    let bank = fully_calibrated_bank();
+    assert!(gate_job(&job, &bank).is_empty(), "calibrated job arms");
+}
+
+#[test]
+fn swap_reload_bounce_and_failures_invalidate() {
+    let job = JobPlan::parse(INTERLEAVED.as_bytes()).expect("parses");
+    let mut bank = fully_calibrated_bank();
+    assert!(gate_job(&job, &bank).is_empty(), "starts calibrated");
+
+    // A reel reload (same feeder, new part) invalidates the slot; the other
+    // slot is untouched.
+    bank.notify_slot_loaded(16, None, Some("R9K9".to_owned()), 1_700_000_000_002);
+    let refusals = gate_job(&job, &bank);
+    assert_eq!(refusals.len(), 1, "only the reloaded slot refuses: {refusals:?}");
+    assert_eq!(refusals[0].slot(), 16);
+    assert!(refusals[0].describe().contains("R9K9"), "{}", refusals[0].describe());
+
+    // Re-teach the slot — but first the feeder must hold R4K7 again: a
+    // re-measured XY does not change what is loaded, and the gate refuses
+    // R4K7 picks from a slot holding R9K9.
+    bank.notify_slot_loaded(16, None, Some("R4K7".to_owned()), 1_700_000_000_003);
+    assert!(bank.record_measurement(16, -99.7, -400.2, 1_700_000_000_004, "teach-feeder"));
+    assert!(bank.record_depth(
+        16,
+        PickDepth::TaughtSteps {
+            baseline_steps: -50,
+            max_safe_steps: -100,
+            per_head_trim_steps: Default::default(),
+            vacuum_verified: true,
+        },
+        1_700_000_000_005,
+    ));
+    assert!(gate_job(&job, &bank).is_empty(), "re-taught slot arms again");
+    assert!(apply_bounce_event(&mut bank, 1_700_000_000_006), "bounce invalidated slots");
+    assert_eq!(gate_job(&job, &bank).len(), 2, "bounce quarantines every slot");
+
+    // Re-teach again, then three consecutive pick failures quarantine one
+    // slot (Axiom A9); two failures and a success do not.
+    assert!(bank.record_measurement(16, -99.7, -400.2, 1_700_000_000_007, "teach-feeder"));
+    assert!(bank.record_depth(
+        16,
+        PickDepth::TaughtSteps {
+            baseline_steps: -50,
+            max_safe_steps: -100,
+            per_head_trim_steps: Default::default(),
+            vacuum_verified: true,
+        },
+        1_700_000_000_008,
+    ));
+    assert!(bank.record_measurement(18, -200.0, -399.9, 1_700_000_000_007, "teach-feeder"));
+    assert!(bank.record_depth(
+        18,
+        PickDepth::TaughtSteps {
+            baseline_steps: -55,
+            max_safe_steps: -100,
+            per_head_trim_steps: Default::default(),
+            vacuum_verified: true,
+        },
+        1_700_000_000_008,
+    ));
+    assert!(gate_job(&job, &bank).is_empty(), "both re-taught");
+    assert!(!record_pick_result(&mut bank, 16, false, 1_700_000_000_009));
+    assert!(!record_pick_result(&mut bank, 16, false, 1_700_000_000_010));
+    assert!(!record_pick_result(&mut bank, 16, true, 1_700_000_000_011), "a success resets the streak");
+    assert!(!record_pick_result(&mut bank, 16, false, 1_700_000_000_012));
+    assert!(!record_pick_result(&mut bank, 16, false, 1_700_000_000_013));
+    assert!(record_pick_result(&mut bank, 16, false, 1_700_000_000_014), "third consecutive failure quarantines");
+    let refusals = gate_job(&job, &bank);
+    assert_eq!(refusals.len(), 1, "only the quarantined slot refuses: {refusals:?}");
+    assert_eq!(refusals[0].slot(), 16);
+}
+
+#[test]
+fn bank_store_round_trip_and_job_seeding() {
+    let (mut store, dir) = temp_bank("round-trip");
+    let bank = calibrated_bank();
+    for slot in bank.slots().map(|s| s.slot).collect::<Vec<u8>>() {
+        let state = bank.get(slot).expect("slot present").clone();
+        store.save_slot(&state).expect("saves");
+    }
+    drop(bank);
     drop(store);
 
-    let reopened = CalibrationStore::open(&path).expect("reopens");
-    assert_eq!(reopened.feeder_correction_count(), 1);
-    assert_eq!(reopened.pick_depth_count(), 1);
-    assert_eq!(reopened.feeder_correction(16).unwrap().dx_mm, 0.3);
-    assert_eq!(reopened.pick_depth(16, 4).unwrap().pick_z_steps, -50);
-    // The audit log holds one line per mutation.
-    let audit = std::fs::read_to_string(reopened.audit_path()).unwrap();
-    assert_eq!(audit.lines().count(), 2);
-    assert!(audit.contains("feeder_correction"));
-    assert!(audit.contains("pick_depth"));
+    let store = BankStore::open(&dir.join("calibration.db")).expect("reopens");
+    let bank = store.load_bank().expect("loads");
+    let pick = bank.admits(16, "R4K7", HeadId(4)).expect("feeder 16 admits after reopen");
+    assert_eq!(pick.x_mm, -99.7);
+    assert_eq!(pick.y_mm, -400.2);
+    assert_eq!(pick.z_steps, -50);
+    assert!(bank.admits(18, "C1uF", HeadId(4)).is_err(), "feeder 18 still has no depth");
 
-    // A wrong version is refused, never migrated silently.
-    std::fs::write(
-        &path,
-        serde_json::json!({"format": "smt-calibration", "version": 2, "feeders": [], "pick_depths": []}).to_string(),
-    )
-    .unwrap();
-    let err = CalibrationStore::open(&path).expect_err("version 2 must refuse");
-    assert!(err.to_string().contains("version"), "{err}");
-
-    // A duplicate (feeder, head) depth is refused.
-    std::fs::write(
-        &path,
-        serde_json::json!({"format": "smt-calibration", "version": 1, "feeders": [], "pick_depths": [
-            stored_depth(16, 4, -50, "R4K7", "0201"),
-            stored_depth(16, 4, -60, "R4K7", "0201"),
-        ]}).to_string(),
-    )
-    .unwrap();
-    let err = CalibrationStore::open(&path).expect_err("duplicate depth must refuse");
-    assert!(err.to_string().contains("duplicate"), "{err}");
-
-    // A feeder outside 1..=80 is refused.
-    std::fs::write(
-        &path,
-        serde_json::json!({"format": "smt-calibration", "version": 1, "feeders": [
-            stored_correction(99, 0.0, 0.0, "R4K7", "0201"),
-        ], "pick_depths": []})
-        .to_string(),
-    )
-    .unwrap();
-    let err = CalibrationStore::open(&path).expect_err("feeder 99 must refuse");
-    assert!(err.to_string().contains("outside"), "{err}");
+    // Seeding from a job whose slot 16 now loads a different part
+    // invalidates it in memory only — the stored bank still admits R4K7.
+    let changed = INTERLEAVED.replace("0201/R4K7", "0201/R9K9");
+    let job = JobPlan::parse(changed.as_bytes()).expect("parses");
+    let seeded = store.load_bank_for_job(&job, 1_700_000_000_002).expect("seeds");
+    assert!(seeded.admits(16, "R9K9", HeadId(4)).is_err(), "seeded bank refuses the new part");
+    let stored = store.load_bank().expect("reloads stored bank");
+    assert!(stored.admits(16, "R4K7", HeadId(4)).is_ok(), "the store itself is untouched");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -884,3 +965,4 @@ fn router_step_axis_moves_and_settles_against_a_fake_head_board() {
     assert!(err.contains("outside soft limits"), "{err}");
     assert_eq!(board.received.lock().unwrap().len(), before, "no datagram for a refused move");
 }
+

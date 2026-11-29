@@ -97,6 +97,11 @@ impl SettingsRepository {
 
     fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if ver > SCHEMA_VERSION {
+            return Err(StoreError::Invalid(format!(
+                "settings schema version {ver} is newer than this build understands (max {SCHEMA_VERSION}) — the file was written by a newer build; do not downgrade it"
+            )));
+        }
         // Stepwise, in one transaction: a v1 database gains only the feeder
         // tables, and a fresh database gains both. `CREATE TABLE IF NOT
         // EXISTS` keeps each step idempotent.
@@ -159,7 +164,7 @@ impl SettingsRepository {
                     recorded_at_unix_ms INTEGER NOT NULL
                 );",
             )?;
-            tx.pragma_update(None, "user_version", 2)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
         Ok(())

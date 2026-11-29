@@ -43,8 +43,9 @@
 
 use std::time::Duration;
 
+use smt_contract::feeder_bank::PickDepth;
 use smt_contract::pneumatic::{
-    HeadId, NozzleId, PickBreadth, PickPhase, SwitchVerdict, VacuumSwitch, VacuumSwitchReading,
+    HeadId, PickBreadth, PickPhase, SwitchVerdict, VacuumSwitch, VacuumSwitchReading,
 };
 use smt_contract::time::{CycleStamp, DurationNs, TimePoint};
 use smt_job::feeder_map::FeederAssignment;
@@ -54,7 +55,7 @@ use smt_vision::frame::StepFocusAxis;
 
 use crate::axis::move_gantry_to;
 use crate::measurer::{PositionMeasurer, TipChecker, VacuumProbe, ValveControl};
-use crate::types::{FeederCorrection, PickDepth, PickVerification};
+use crate::types::PickVerification;
 
 /// How far below the taught depth the executor may ever descend, motor steps.
 ///
@@ -72,6 +73,13 @@ pub struct PickDepthConfig {
     /// Maximum descent below the safe height in one teach, motor steps.
     /// Default 2000 — operator-set; must stay inside the soft limits.
     pub max_descent_steps: i64,
+    /// Hard ceiling for the taught depth, absolute motor steps in the axis
+    /// frame: the deepest the teach may ever probe, and the `max_safe_steps`
+    /// recorded on the taught depth. `None` means no operator ceiling — the
+    /// taught depth itself becomes the ceiling, so nothing may ever descend
+    /// deeper than the measured grip point. The CLI passes the operator's
+    /// `--max-safe-z-steps`; the library refuses to invent one.
+    pub max_safe_steps: Option<i64>,
     /// Vacuum settle time after opening the valve before the switch is
     /// believed. Default 300 ms.
     pub vacuum_settle: Duration,
@@ -94,6 +102,7 @@ impl Default for PickDepthConfig {
         Self {
             step_increment_steps: 10,
             max_descent_steps: 2000,
+            max_safe_steps: None,
             vacuum_settle: Duration::from_millis(300),
             vacuum_grace: Duration::from_millis(1000),
             vacuum_poll: Duration::from_millis(50),
@@ -137,11 +146,10 @@ pub struct PickDepthTeach<'a> {
     pub head_id: HeadId,
     /// The feeder slot being taught (table XY + loaded part/package).
     pub feeder: &'a FeederAssignment,
-    /// The measured pick-point correction for this feeder, when taught.
-    pub correction: Option<&'a FeederCorrection>,
-    /// The nozzle type fitted on this head, when known. Recorded on the depth
-    /// so a nozzle swap invalidates it.
-    pub nozzle_id: Option<NozzleId>,
+    /// The absolute pick point to teach at: the bank's measured XY when the
+    /// feeder is calibrated, else the table XY as-is (the vendor origin is
+    /// the machine origin — no frame offset).
+    pub pick_point: (f64, f64),
     /// Gantry XY that puts this head's tip over the bottom camera, when the
     /// tip check is to run. Required when there is no vacuum probe, or when
     /// `require_camera` is set. The operator measures it by jogging the tip
@@ -160,8 +168,10 @@ pub struct PickDepthTeach<'a> {
 /// What a successful teach returns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PickDepthOutcome {
-    /// The taught depth (the caller records it in the store).
+    /// The taught depth (the caller records it in the bank).
     pub depth: PickDepth,
+    /// How the pick was verified.
+    pub verified_by: PickVerification,
     /// `true` when the vacuum switch confirmed the seat.
     pub vacuum_verified: bool,
     /// `true` when the bottom-camera tip check confirmed the part.
@@ -171,7 +181,7 @@ pub struct PickDepthOutcome {
 /// Teach one (feeder, head) pick depth.
 ///
 /// The returned [`PickDepth`] is **not** stored by this function — the caller
-/// records it in the store, so a failed teach (or a crash between teach and
+/// records it in the bank, so a failed teach (or a crash between teach and
 /// record) never leaves a half-taught depth behind.
 ///
 /// On every exit the vacuum valve is closed (when opened) and the head is
@@ -186,12 +196,14 @@ pub struct PickDepthOutcome {
 pub fn teach_pick_depth(mut teach: PickDepthTeach<'_>) -> Result<PickDepthOutcome, String> {
     let feeder_no = u8::try_from(teach.feeder.index)
         .map_err(|_| format!("feeder index {} is not a feeder number", teach.feeder.index))?;
-    let part = teach.feeder.part.clone().ok_or_else(|| {
-        format!("feeder {feeder_no} has no part loaded — cannot teach an empty slot")
-    })?;
-    let package = teach.feeder.package.clone().ok_or_else(|| {
-        format!("feeder {feeder_no} has no package loaded — cannot teach an empty slot")
-    })?;
+    if teach.feeder.part.is_none() {
+        return Err(format!("feeder {feeder_no} has no part loaded — cannot teach an empty slot"));
+    }
+    if teach.feeder.package.is_none() {
+        return Err(format!(
+            "feeder {feeder_no} has no package loaded — cannot teach an empty slot"
+        ));
+    }
     if teach.config.step_increment_steps <= 0 {
         return Err("pick-depth step increment must be > 0".to_owned());
     }
@@ -216,7 +228,6 @@ pub fn teach_pick_depth(mut teach: PickDepthTeach<'_>) -> Result<PickDepthOutcom
         );
     }
 
-    let head_no = teach.head.get();
     let mut seam = teach.vacuum.take();
     let mut vacuum_opened = false;
 
@@ -244,19 +255,19 @@ pub fn teach_pick_depth(mut teach: PickDepthTeach<'_>) -> Result<PickDepthOutcom
                     cleanup_notes.join("; ")
                 ));
             }
+            // The ceiling is the operator's when given; otherwise the taught
+            // depth itself — nothing may ever descend deeper than the
+            // measured grip point.
+            let max_safe_steps =
+                teach.config.max_safe_steps.unwrap_or(pick_z_steps);
             Ok(PickDepthOutcome {
-                depth: PickDepth {
-                    feeder: feeder_no,
-                    head: head_no,
-                    nozzle_id: teach.nozzle_id.map(|n| n.0),
-                    pick_z_steps,
-                    safe_z_steps: teach.safe_z_steps,
-                    verified_by,
-                    part,
-                    package,
-                    measured_at_unix_ms: teach.now_unix_ms,
-                    measured_by: "teach-depth".to_owned(),
+                depth: PickDepth::TaughtSteps {
+                    baseline_steps: pick_z_steps,
+                    max_safe_steps,
+                    per_head_trim_steps: Default::default(),
+                    vacuum_verified,
                 },
+                verified_by,
                 vacuum_verified,
                 camera_verified,
             })
@@ -285,13 +296,10 @@ fn teach_inner(
     // Park at the safe height first: no gantry move with a nozzle down.
     teach.axis.move_to_step_and_settle(teach.safe_z_steps)?;
 
-    // Move the gantry to the calibrated pick point (table XY + per-slot delta
-    // when measured; the table XYs as-is otherwise — the vendor origin is the
-    // machine origin, there is no frame offset).
-    let (pick_x, pick_y) = match teach.correction {
-        Some(c) => (teach.feeder.x_mm + c.dx_mm, teach.feeder.y_mm + c.dy_mm),
-        None => (teach.feeder.x_mm, teach.feeder.y_mm),
-    };
+    // Move the gantry to the pick point: the bank's measured XY when the
+    // feeder is calibrated, else the table XY as-is — the vendor origin is
+    // the machine origin, there is no frame offset.
+    let (pick_x, pick_y) = teach.pick_point;
     move_gantry_to(teach.router, pick_x, pick_y)?;
 
     // Pocket check: a part must be present at the pick point. A successful
@@ -302,7 +310,10 @@ fn teach_inner(
     })?;
 
     // Descend in small steps. The candidate depth is bounded by the soft
-    // limits and by max_descent below the safe height — whichever comes first.
+    // limits, by max_descent below the safe height, and by the operator's
+    // hard ceiling — whichever comes first. The ceiling is sign-aware: down
+    // is decreasing steps with descend_sign -1 (the fitted machine), so a
+    // candidate below the ceiling ends the search; with +1 it is the mirror.
     let mut depth: Option<i64> = None;
     let mut vacuum_verified = false;
     let mut camera_verified = false;
@@ -315,6 +326,16 @@ fn teach_inner(
         }
         if (candidate - teach.safe_z_steps).abs() > config.max_descent_steps {
             break;
+        }
+        if let Some(ceiling) = config.max_safe_steps {
+            let past_ceiling = if config.descend_sign == -1 {
+                candidate < ceiling
+            } else {
+                candidate > ceiling
+            };
+            if past_ceiling {
+                break;
+            }
         }
         teach.axis.move_to_step_and_settle(candidate)?;
 

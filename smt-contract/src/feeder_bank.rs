@@ -496,12 +496,15 @@ impl FeederBank {
     }
 
     /// Invalidate every calibrated slot when `jt` (feeder bounce protection) trips and the
-    /// exact bounced slot is not named by the board.
-    pub fn invalidate_all_on_bounce(&mut self, at_unix_millis: i64) {
+    /// exact bounced slot is not named by the board. Returns `true` when at
+    /// least one slot was invalidated.
+    pub fn invalidate_all_on_bounce(&mut self, at_unix_millis: i64) -> bool {
         let keys: Vec<u8> = self.slots.keys().copied().collect();
+        let mut changed = false;
         for slot in keys {
-            self.invalidate_slot(slot, InvalidationReason::FeederBounceTripped, at_unix_millis);
+            changed |= self.invalidate_slot(slot, InvalidationReason::FeederBounceTripped, at_unix_millis);
         }
+        changed
     }
 }
 

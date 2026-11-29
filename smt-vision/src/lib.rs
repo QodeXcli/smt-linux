@@ -47,6 +47,7 @@ pub mod matcher;
 pub mod nine_point;
 pub mod pipeline;
 pub mod settings;
+pub mod sprocket;
 pub mod subpixel;
 
 pub mod async_runtime;

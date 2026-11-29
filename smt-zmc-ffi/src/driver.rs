@@ -500,6 +500,11 @@ impl ZmcGantryMotion for ZmcDriver {
         self.move_xy_rel(dx_mm, dy_mm).map_err(|e| e.to_string())
     }
 
+    fn position_mm(&self) -> Result<(f64, f64), String> {
+        let (x, y1, _y2) = self.mpos().map_err(|e| e.to_string())?;
+        Ok((x as f64 / self.config.pulses_per_mm, y1 as f64 / self.config.pulses_per_mm))
+    }
+
     fn rapid_stop(&self) -> Result<(), String> {
         self.execute("RAPIDSTOP", 1000).map(|_| ()).map_err(|e| e.to_string())
     }

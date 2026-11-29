@@ -55,6 +55,19 @@ pub trait ZmcGantryMotion: Send + Sync {
     /// Describes axis faults, soft-limit violations, dual-Y racking skew, or I/O errors.
     fn move_xy_rel_mm(&self, dx_mm: f64, dy_mm: f64) -> Result<(), String>;
 
+    /// Current gantry position `(x_mm, y_mm)`, from the controller's measured
+    /// positions. The Y coordinate is the master axis (`MPOS(Y1)`).
+    ///
+    /// The default refuses: a backend with no position feedback (the vendor
+    /// gantry board streams telemetry only while moving, and nothing tracks it)
+    /// cannot answer this, and a guessed position would be worse than a refusal.
+    ///
+    /// # Errors
+    /// Describes any communication error, or the lack of a position source.
+    fn position_mm(&self) -> Result<(f64, f64), String> {
+        Err("motion backend reports no absolute gantry position".to_owned())
+    }
+
     /// Issue immediate `Rapidstop` on `ZMC303X` (X, Y1, Y2).
     ///
     /// # Errors
@@ -73,6 +86,9 @@ pub enum TopologyError {
     UdpIo(io::Error),
     /// Motion controller (`ZMC303X`) error.
     Zmc(String),
+    /// No absolute gantry position is available in this topology: the vendor
+    /// gantry board streams telemetry only while moving and nothing tracks it.
+    NoPositionFeedback,
 }
 
 /// Honest per-controller outcome of a software stop fan-out (`CLAUDE.md`: "nothing models
@@ -152,6 +168,25 @@ impl MachineRouter {
             MachineTopology::ThreeControllerZmc303x => {
                 let zmc = self.zmc.as_ref().ok_or(TopologyError::MissingZmcController)?;
                 zmc.move_xy_rel_mm(dx_mm, dy_mm).map_err(TopologyError::Zmc)
+            }
+        }
+    }
+
+    /// Current gantry position `(x_mm, y_mm)` from the motion controller's
+    /// measured positions (master Y axis). Only the three-controller topology
+    /// can answer this: the vendor gantry board streams telemetry only while
+    /// moving and nothing tracks it, so the legacy topology refuses honestly.
+    ///
+    /// # Errors
+    /// [`TopologyError::MissingZmcController`] without a ZMC backend,
+    /// [`TopologyError::NoPositionFeedback`] in the legacy topology,
+    /// [`TopologyError::Zmc`] on a controller error.
+    pub fn gantry_position_mm(&self) -> Result<(f64, f64), TopologyError> {
+        match self.topology {
+            MachineTopology::TwoBoardVendorGantry => Err(TopologyError::NoPositionFeedback),
+            MachineTopology::ThreeControllerZmc303x => {
+                let zmc = self.zmc.as_ref().ok_or(TopologyError::MissingZmcController)?;
+                zmc.position_mm().map_err(TopologyError::Zmc)
             }
         }
     }

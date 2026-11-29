@@ -280,7 +280,7 @@ fn validate(data: &CalibrationData) -> Result<(), CalibrationError> {
     }
     for (i, correction) in data.feeders.iter().enumerate() {
         validate_correction(correction)?;
-        if data.feeders[..i].iter().any(|c| c.feeder == correction.feeder) {
+        if data.feeders.iter().take(i).any(|c| c.feeder == correction.feeder) {
             return Err(CalibrationError::Invalid(format!(
                 "duplicate feeder correction for feeder {}",
                 correction.feeder
@@ -289,7 +289,7 @@ fn validate(data: &CalibrationData) -> Result<(), CalibrationError> {
     }
     for (i, depth) in data.pick_depths.iter().enumerate() {
         validate_depth(depth)?;
-        if data.pick_depths[..i].iter().any(|d| d.feeder == depth.feeder && d.head == depth.head)
+        if data.pick_depths.iter().take(i).any(|d| d.feeder == depth.feeder && d.head == depth.head)
         {
             return Err(CalibrationError::Invalid(format!(
                 "duplicate pick depth for feeder {} head {}",

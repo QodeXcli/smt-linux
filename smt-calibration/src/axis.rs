@@ -21,11 +21,7 @@ use crate::measurer::ValveControl;
 ///
 /// # Errors
 /// No position feedback (legacy topology), or the jog itself failed.
-pub fn move_gantry_to(
-    router: &MachineRouter,
-    x_mm: f64,
-    y_mm: f64,
-) -> Result<(), String> {
+pub fn move_gantry_to(router: &MachineRouter, x_mm: f64, y_mm: f64) -> Result<(), String> {
     let (cx, cy) = router.gantry_position_mm().map_err(|e| e.to_string())?;
     let dx = x_mm - cx;
     let dy = y_mm - cy;
@@ -86,9 +82,7 @@ impl<'a> RouterStepAxis<'a> {
         settle_timeout: Duration,
     ) -> Result<Self, String> {
         if min_steps > max_steps {
-            return Err(format!(
-                "Z soft limits inverted: min {min_steps} > max {max_steps}"
-            ));
+            return Err(format!("Z soft limits inverted: min {min_steps} > max {max_steps}"));
         }
         if backlash_margin_steps < 0 || settle_tol_steps < 0 {
             return Err("backlash margin and settle tolerance must be >= 0".to_owned());

@@ -55,18 +55,20 @@
 //! safety layer. See `docs/SAFETY-RESIDUALS.md` 2026-11-29.
 
 pub mod axis;
-pub mod fetch_cal;
 pub mod feeder_teach;
+pub mod fetch_cal;
 pub mod measurer;
 pub mod pick_depth;
 pub mod store;
 pub mod types;
 
 pub use axis::{RouterStepAxis, RouterValves};
-pub use fetch_cal::{apply_calibration, diagnose};
 pub use feeder_teach::{teach_feeder, FeederTeachConfig};
+pub use fetch_cal::{apply_calibration, diagnose};
 pub use measurer::{FeederAdvancer, PositionMeasurer, TipChecker, VacuumProbe, ValveControl};
-pub use pick_depth::{teach_pick_depth, PickDepthConfig, PickDepthOutcome, PickDepthTeach, VacuumSeam};
+pub use pick_depth::{
+    teach_pick_depth, PickDepthConfig, PickDepthOutcome, PickDepthTeach, VacuumSeam,
+};
 pub use store::{CalibrationError, CalibrationStore};
 pub use types::{
     CalibrationStatus, FeederCorrection, FeederDiagnosis, FeederIdentity, PickDepth,

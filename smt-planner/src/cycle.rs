@@ -280,6 +280,7 @@ mod tests {
             feeder: 27,
             pick_x_mm: Some(-82.65),
             pick_y_mm: Some(-404.20),
+            pick_z_steps: None,
             place_x_mm: 1.24,
             place_y_mm: -1.46,
             rotation_deg: 90.0,

@@ -69,7 +69,7 @@ pub fn teach_feeder(
 ) -> Result<FeederCorrection, String> {
     let feeder_no = u8::try_from(slot.index)
         .map_err(|_| format!("feeder index {} is not a feeder number", slot.index))?;
-    if feeder_no < 1 || feeder_no > FEEDER_COUNT {
+    if !(1..=FEEDER_COUNT).contains(&feeder_no) {
         return Err(format!("feeder {feeder_no} outside 1..={FEEDER_COUNT}"));
     }
     if config.grabs_per_sample < 1 {

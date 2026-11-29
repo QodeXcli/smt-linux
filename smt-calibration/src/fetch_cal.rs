@@ -83,10 +83,9 @@ pub fn apply_calibration(
             refused += 1;
             continue;
         };
-        let (Some(correction), Some(depth)) = (
-            store.feeder_correction(feeder_no),
-            store.pick_depth(feeder_no, head_no),
-        ) else {
+        let (Some(correction), Some(depth)) =
+            (store.feeder_correction(feeder_no), store.pick_depth(feeder_no, head_no))
+        else {
             step.pick_x_mm = None;
             step.pick_y_mm = None;
             step.pick_z_steps = None;
@@ -130,10 +129,9 @@ pub fn diagnose(
         .map(|(feeder, head)| {
             let status = pair_status(job, store, heads, feeder, head);
             let (part, package) = match job.feeders.get(feeder) {
-                Some(a) => (
-                    a.part.clone().unwrap_or_default(),
-                    a.package.clone().unwrap_or_default(),
-                ),
+                Some(a) => {
+                    (a.part.clone().unwrap_or_default(), a.package.clone().unwrap_or_default())
+                }
                 None => (String::new(), String::new()),
             };
             FeederDiagnosis {
@@ -159,13 +157,13 @@ fn pair_status(
     let Ok(feeder_no) = u8::try_from(feeder) else {
         return CalibrationStatus::FeederUnmeasured;
     };
-    if feeder_no < 1 || feeder_no > FEEDER_COUNT {
+    if !(1..=FEEDER_COUNT).contains(&feeder_no) {
         return CalibrationStatus::FeederUnmeasured;
     }
     let Ok(head_no) = u8::try_from(head) else {
         return CalibrationStatus::DepthUntaught;
     };
-    if head_no < 1 || head_no > NOZZLE_COUNT {
+    if !(1..=NOZZLE_COUNT).contains(&head_no) {
         return CalibrationStatus::DepthUntaught;
     }
     let Some(assignment) = job.feeders.get(feeder) else {

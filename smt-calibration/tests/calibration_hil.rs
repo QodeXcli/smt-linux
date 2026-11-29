@@ -82,12 +82,9 @@ impl ZmcGantryMotion for MockZmc {
 
 /// Build a router over a fake ZMC, or `None` when the status port is busy
 /// (skip rather than fail a shared runner — the repo's own convention).
-fn router_with(
-    _guard: &MutexGuard<'_, ()>,
-    zmc: MockZmc,
-) -> Option<(MachineRouter, Arc<MockZmc>)> {
-    let link = MachineLink::connect(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(127, 0, 0, 1))
-        .ok()?;
+fn router_with(_guard: &MutexGuard<'_, ()>, zmc: MockZmc) -> Option<(MachineRouter, Arc<MockZmc>)> {
+    let link =
+        MachineLink::connect(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(127, 0, 0, 1)).ok()?;
     let zmc = Arc::new(zmc);
     let router = MachineRouter::new(
         MachineTopology::ThreeControllerZmc303x,
@@ -122,7 +119,7 @@ impl PositionMeasurer for MockMeasurer {
         self.calls.push((feeder, gantry_x_mm, gantry_y_mm));
         let idx = self.next.min(self.script.len().saturating_sub(1));
         self.next += 1;
-        self.script[idx].clone()
+        self.script.get(idx).cloned().ok_or_else(|| "mock measurer script exhausted".to_owned())?
     }
 }
 
@@ -256,11 +253,8 @@ fn teach_feeder_records_the_measured_delta() {
     let Some((router, _zmc)) = router_with(&guard, MockZmc::new(0.0, 0.0)) else { return };
     // Table (-100, -400); the camera measures (-99.7, -400.2): the tape sits
     // 0.3 mm right and 0.2 mm low of its stored position.
-    let mut measurer = MockMeasurer::new(vec![
-        Ok((-99.7, -400.2)),
-        Ok((-99.7, -400.2)),
-        Ok((-99.7, -400.2)),
-    ]);
+    let mut measurer =
+        MockMeasurer::new(vec![Ok((-99.7, -400.2)), Ok((-99.7, -400.2)), Ok((-99.7, -400.2))]);
     let mut advancer = MockAdvancer { advanced: Vec::new(), refuse: false };
     let correction = teach_feeder(
         &router,
@@ -385,9 +379,7 @@ fn pick_depth_teaches_with_vacuum() {
         probe: &mut probe,
         now_ns: &|| clock.now_ns.get(),
         sleep: &|d| {
-            clock.now_ns.set(
-                clock.now_ns.get() + u64::try_from(d.as_nanos()).unwrap_or(u64::MAX),
-            );
+            clock.now_ns.set(clock.now_ns.get() + u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
         },
     };
     let correction = smt_calibration::FeederCorrection {
@@ -426,10 +418,7 @@ fn pick_depth_teaches_with_vacuum() {
     assert_eq!(outcome.depth.safe_z_steps, 0);
     assert!(outcome.vacuum_verified);
     assert!(!outcome.camera_verified);
-    assert_eq!(
-        outcome.depth.verified_by,
-        smt_calibration::PickVerification::Vacuum
-    );
+    assert_eq!(outcome.depth.verified_by, smt_calibration::PickVerification::Vacuum);
     // Cleanup: the head retracted to safe, and the last axis move was the
     // retract — not a deeper descent.
     assert_eq!(*position.lock().unwrap(), 0);
@@ -442,14 +431,8 @@ fn pick_depth_teaches_with_vacuum() {
     let vacuum_valve = HeadValve::new(ValveBankId::Vacuum, NozzleIndex::new(4).unwrap());
     assert_eq!(valves.events.len(), 10);
     assert!(valves.events.iter().all(|(v, _)| *v == vacuum_valve));
-    assert_eq!(
-        valves.events.iter().filter(|(_, s)| *s == ValveSignal::OPEN).count(),
-        5
-    );
-    assert_eq!(
-        valves.events.iter().filter(|(_, s)| *s == ValveSignal::CLOSED).count(),
-        5
-    );
+    assert_eq!(valves.events.iter().filter(|(_, s)| *s == ValveSignal::OPEN).count(), 5);
+    assert_eq!(valves.events.iter().filter(|(_, s)| *s == ValveSignal::CLOSED).count(), 5);
     assert_eq!(valves.events.last(), Some(&(vacuum_valve, ValveSignal::CLOSED)));
 }
 
@@ -487,10 +470,7 @@ fn pick_depth_teaches_with_camera_only() {
     assert_eq!(outcome.depth.pick_z_steps, -80);
     assert!(!outcome.vacuum_verified);
     assert!(outcome.camera_verified);
-    assert_eq!(
-        outcome.depth.verified_by,
-        smt_calibration::PickVerification::Camera
-    );
+    assert_eq!(outcome.depth.verified_by, smt_calibration::PickVerification::Camera);
     assert_eq!(*position.lock().unwrap(), 0, "retracted to safe");
     assert_eq!(tip.calls, 8, "one tip check per candidate");
     assert!(valves.events.is_empty(), "no vacuum, no valve use");
@@ -516,9 +496,7 @@ fn pick_depth_refuses_when_nothing_grips() {
         probe: &mut probe,
         now_ns: &|| clock.now_ns.get(),
         sleep: &|d| {
-            clock.now_ns.set(
-                clock.now_ns.get() + u64::try_from(d.as_nanos()).unwrap_or(u64::MAX),
-            );
+            clock.now_ns.set(clock.now_ns.get() + u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
         },
     };
     let err = teach_pick_depth(PickDepthTeach {
@@ -549,14 +527,8 @@ fn pick_depth_refuses_when_nothing_grips() {
     // Three candidates, each opened and closed: the valve is not left open
     // on a refusal either.
     assert_eq!(valves.events.len(), 6);
-    assert_eq!(
-        valves.events.iter().filter(|(_, s)| *s == ValveSignal::OPEN).count(),
-        3
-    );
-    assert_eq!(
-        valves.events.iter().filter(|(_, s)| *s == ValveSignal::CLOSED).count(),
-        3
-    );
+    assert_eq!(valves.events.iter().filter(|(_, s)| *s == ValveSignal::OPEN).count(), 3);
+    assert_eq!(valves.events.iter().filter(|(_, s)| *s == ValveSignal::CLOSED).count(), 3);
 }
 
 #[test]
@@ -579,9 +551,7 @@ fn pick_depth_refuses_contradictory_evidence() {
         probe: &mut probe,
         now_ns: &|| clock.now_ns.get(),
         sleep: &|d| {
-            clock.now_ns.set(
-                clock.now_ns.get() + u64::try_from(d.as_nanos()).unwrap_or(u64::MAX),
-            );
+            clock.now_ns.set(clock.now_ns.get() + u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
         },
     };
     let err = teach_pick_depth(PickDepthTeach {
@@ -641,7 +611,13 @@ fn pick_depth_refuses_a_safe_height_outside_the_limits() {
     assert!(axis.moves.is_empty(), "the axis never moved");
 }
 
-fn stored_correction(feeder: u8, dx: f64, dy: f64, part: &str, package: &str) -> smt_calibration::FeederCorrection {
+fn stored_correction(
+    feeder: u8,
+    dx: f64,
+    dy: f64,
+    part: &str,
+    package: &str,
+) -> smt_calibration::FeederCorrection {
     smt_calibration::FeederCorrection {
         feeder,
         dx_mm: dx,
@@ -675,10 +651,8 @@ fn stored_depth(
 }
 
 fn temp_store(name: &str) -> (CalibrationStore, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!(
-        "smt-calibration-test-{}-{name}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("smt-calibration-test-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("calibration.json");
     let _ = std::fs::remove_file(&path);
@@ -739,11 +713,13 @@ fn apply_calibration_invalidates_on_part_change() {
     assert!(calibrated.steps.iter().all(|s| s.pick_x_mm.is_none()));
     let diagnosis = diagnose(&job, &store, None);
     assert_eq!(diagnosis.len(), 2);
-    assert_eq!(diagnosis[0].status, CalibrationStatus::PartChanged);
-    assert_eq!(diagnosis[0].feeder, 16);
+    let first = diagnosis.first().expect("two pairs diagnosed");
+    assert_eq!(first.status, CalibrationStatus::PartChanged);
+    assert_eq!(first.feeder, 16);
     // Feeder 18 has no correction recorded in this test at all.
-    assert_eq!(diagnosis[1].status, CalibrationStatus::FeederUnmeasured);
-    assert_eq!(diagnosis[1].feeder, 18);
+    let second = diagnosis.get(1).expect("two pairs diagnosed");
+    assert_eq!(second.status, CalibrationStatus::FeederUnmeasured);
+    assert_eq!(second.feeder, 18);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -760,11 +736,13 @@ fn diagnose_reports_statuses() {
     let job = JobPlan::parse(INTERLEAVED.as_bytes()).expect("parses");
     let diagnosis = diagnose(&job, &store, None);
     assert_eq!(diagnosis.len(), 2, "one entry per (feeder, head) pair");
-    assert_eq!(diagnosis[0].feeder, 16);
-    assert_eq!(diagnosis[0].head, 4);
-    assert_eq!(diagnosis[0].status, CalibrationStatus::Calibrated);
-    assert_eq!(diagnosis[1].feeder, 18);
-    assert_eq!(diagnosis[1].status, CalibrationStatus::DepthUntaught);
+    let first = diagnosis.first().expect("two pairs diagnosed");
+    assert_eq!(first.feeder, 16);
+    assert_eq!(first.head, 4);
+    assert_eq!(first.status, CalibrationStatus::Calibrated);
+    let second = diagnosis.get(1).expect("two pairs diagnosed");
+    assert_eq!(second.feeder, 18);
+    assert_eq!(second.status, CalibrationStatus::DepthUntaught);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -815,7 +793,8 @@ fn store_round_trip_and_refuses_corrupt_files() {
         &path,
         serde_json::json!({"format": "smt-calibration", "version": 1, "feeders": [
             stored_correction(99, 0.0, 0.0, "R4K7", "0201"),
-        ], "pick_depths": []}).to_string(),
+        ], "pick_depths": []})
+        .to_string(),
     )
     .unwrap();
     let err = CalibrationStore::open(&path).expect_err("feeder 99 must refuse");
@@ -843,23 +822,21 @@ impl FakeHeadBoard {
         let handle = std::thread::spawn(move || {
             let mut buf = [0u8; 256];
             while !stop_thread.load(Ordering::Relaxed) {
-                match sock.recv_from(&mut buf) {
-                    Ok((n, from)) => {
-                        let datagram = buf[..n].to_vec();
-                        received_thread.lock().unwrap().push(datagram.clone());
-                        // `00<steps><letter>`: reply with the commanded steps
-                        // as the board's measured position.
-                        if datagram.len() >= 4 && datagram.starts_with(b"00") {
-                            let body = &datagram[2..datagram.len() - 1];
-                            if let Ok(text) = std::str::from_utf8(body) {
-                                if let Ok(steps) = text.parse::<i64>() {
-                                    let reply = format!("z,{steps},s");
-                                    let _ = sock.send_to(reply.as_bytes(), from);
-                                }
+                if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                    // `recv_from` guarantees n <= the buffer length.
+                    let datagram = buf.get(..n).expect("recv length within buffer").to_vec();
+                    received_thread.lock().unwrap().push(datagram.clone());
+                    // `00<steps><letter>`: reply with the commanded steps
+                    // as the board's measured position.
+                    if datagram.len() >= 4 && datagram.starts_with(b"00") {
+                        let body = datagram.get(2..datagram.len() - 1).expect("length checked");
+                        if let Ok(text) = std::str::from_utf8(body) {
+                            if let Ok(steps) = text.parse::<i64>() {
+                                let reply = format!("z,{steps},s");
+                                let _ = sock.send_to(reply.as_bytes(), from);
                             }
                         }
                     }
-                    Err(_) => {}
                 }
             }
         });
@@ -878,7 +855,9 @@ impl Drop for FakeHeadBoard {
 
 #[test]
 fn router_step_axis_moves_and_settles_against_a_fake_head_board() {
-    if !udp_send_works() { return; }
+    if !udp_send_works() {
+        return;
+    }
     let guard = lock_guard();
     let Some(board) = FakeHeadBoard::start() else { return };
     let Some((router, _zmc)) = router_with(&guard, MockZmc::new(0.0, 0.0)) else { return };
@@ -897,18 +876,11 @@ fn router_step_axis_moves_and_settles_against_a_fake_head_board() {
     axis.move_to_step_and_settle(-300).expect("move settles");
     std::thread::sleep(Duration::from_millis(150));
     let received = board.received.lock().unwrap();
-    assert!(
-        received.iter().any(|d| d == b"00-300A"),
-        "head lift datagram sent: {received:?}"
-    );
+    assert!(received.iter().any(|d| d == b"00-300A"), "head lift datagram sent: {received:?}");
     drop(received);
     // A move outside the limits is refused before anything is sent.
     let before = board.received.lock().unwrap().len();
     let err = axis.move_to_step_and_settle(99_999).expect_err("outside the limits");
     assert!(err.contains("outside soft limits"), "{err}");
-    assert_eq!(
-        board.received.lock().unwrap().len(),
-        before,
-        "no datagram for a refused move"
-    );
+    assert_eq!(board.received.lock().unwrap().len(), before, "no datagram for a refused move");
 }

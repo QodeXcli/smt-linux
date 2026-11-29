@@ -308,8 +308,8 @@ fn teach_inner(
     let mut camera_verified = false;
     let mut k: i64 = 1;
     loop {
-        let candidate = teach.safe_z_steps
-            + i64::from(config.descend_sign) * k * config.step_increment_steps;
+        let candidate =
+            teach.safe_z_steps + i64::from(config.descend_sign) * k * config.step_increment_steps;
         if candidate < soft_min || candidate > soft_max {
             break;
         }
@@ -347,8 +347,8 @@ fn teach_inner(
             // No vacuum probe: retract, check the tip at the camera station.
             teach.axis.move_to_step_and_settle(teach.safe_z_steps)?;
             let (sx, sy) = teach.camera_station.ok_or_else(|| {
-                        "no bottom-camera station given for the camera-only teach".to_owned()
-                    })?;
+                "no bottom-camera station given for the camera-only teach".to_owned()
+            })?;
             move_gantry_to(teach.router, sx, sy)?;
             if teach.tip.part_on_tip(teach.head.get())? {
                 depth = Some(candidate);
@@ -396,7 +396,10 @@ fn teach_inner(
         (true, false) => PickVerification::Vacuum,
         (false, true) => PickVerification::Camera,
         (false, false) => {
-            return Err("pick depth found but neither vacuum nor camera verified it — refusing to record".to_owned());
+            return Err(
+                "pick depth found but neither vacuum nor camera verified it — refusing to record"
+                    .to_owned(),
+            );
         }
     };
     Ok((pick_z_steps, verified_by, vacuum_verified, camera_verified))
@@ -427,13 +430,10 @@ fn poll_vacuum(
     let settle = DurationNs::from_millis(
         u64::try_from(config.vacuum_settle.as_millis()).unwrap_or(u64::MAX),
     );
-    let grace = DurationNs::from_millis(
-        u64::try_from(config.vacuum_grace.as_millis()).unwrap_or(u64::MAX),
-    );
+    let grace =
+        DurationNs::from_millis(u64::try_from(config.vacuum_grace.as_millis()).unwrap_or(u64::MAX));
     let vacuum_on_at = TimePoint::from_nanos(vacuum_on_ns);
-    let deadline_ns = vacuum_on_ns
-        .saturating_add(settle.0)
-        .saturating_add(grace.0);
+    let deadline_ns = vacuum_on_ns.saturating_add(settle.0).saturating_add(grace.0);
     loop {
         let now_ns = (seam.now_ns)();
         let reading = VacuumSwitchReading {

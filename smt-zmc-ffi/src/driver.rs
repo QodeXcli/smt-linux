@@ -242,12 +242,7 @@ impl ZmcDriver {
             return Err(ZmcError::OpenFailed(ip, ret));
         }
         let monitor = SkewMonitor::new(config.skew_limit_pulses, config.y2_sign);
-        let driver = Self {
-            lib,
-            handle: Mutex::new(handle),
-            config,
-            skew: Mutex::new(monitor),
-        };
+        let driver = Self { lib, handle: Mutex::new(handle), config, skew: Mutex::new(monitor) };
         // Fail fast: prove the link and the axis map before any motion is possible,
         // and record the connect-time skew baseline from the same read.
         // ⚠ This baseline is only valid until the next homing — homing moves the
@@ -346,10 +341,8 @@ impl ZmcDriver {
     /// [`ZmcError`] on a failed query or an unparsable reply.
     pub fn record_skew_baseline(&self) -> Result<SkewBaseline, ZmcError> {
         let (_, y1, y2) = self.mpos()?;
-        let mut monitor = self
-            .skew
-            .lock()
-            .map_err(|_| ZmcError::InvalidParameter("ZMC skew mutex poisoned"))?;
+        let mut monitor =
+            self.skew.lock().map_err(|_| ZmcError::InvalidParameter("ZMC skew mutex poisoned"))?;
         let abnormal = monitor.record_baseline(y1, y2);
         let baseline_pulses =
             monitor.baseline().unwrap_or_else(|| skew(y1, y2, self.config.y2_sign));

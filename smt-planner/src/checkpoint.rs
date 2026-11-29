@@ -106,6 +106,7 @@ mod tests {
             feeder: 27,
             pick_x_mm: Some(-80.0),
             pick_y_mm: Some(-400.0),
+            pick_z_steps: None,
             place_x_mm: 1.0,
             place_y_mm: -1.0,
             rotation_deg: 90.0,

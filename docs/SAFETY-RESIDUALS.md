@@ -1370,3 +1370,26 @@ without a micron of error. There is **no frame offset**.
   0 and no pick-Z is taught yet.
 
 Nothing in the register changes. `SafetyResidual::AS_BUILT` stands.
+
+## 2026-11-30 — the fitted servo drives are Delta ASD-A2-0421-L
+
+Owner, 2026-11-30, with explicit and complete certainty: the fitted drives
+are **Delta ASD-A2-0421-L** — and the `-F` was **never installed**; that
+process is over.
+
+### What this closes
+
+- The 2026-09-26 `-F`→`-L` exchange question ("decided, not fitted") —
+  CLOSED, and the 2026-09-18 model number is corrected: the fitted drives
+  are `-L`; the `-F` was never installed and that episode is closed. The
+  `-F` blocking issue (no pulse input, DMCNET only) never applied to the
+  fitted machine — the ZMC303X pulse outputs command `-L` drives.
+- The fitted `autorun.bas` electronic-gear values (`P1-44 = 128` /
+  `P1-45 = 1`) belong to these ASD-A2-0421-L drives.
+
+### What this does NOT settle
+
+- The 1000-pulse skew limit and the gear-ratio readback (`P1-44`/`P1-45`
+  verification) remain unvalidated.
+
+Nothing in the register changes. `SafetyResidual::AS_BUILT` stands.

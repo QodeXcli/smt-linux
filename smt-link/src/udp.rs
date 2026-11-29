@@ -1524,12 +1524,17 @@ pub fn encode_rail_width_delta_mm(delta_mm: f64) -> Option<Vec<u8>> {
     Some(format!("10{pulses}B").into_bytes())
 }
 
-/// How many feeder slots `fdsj.txt` holds on this machine./// How many feeder slots `fdsj.txt` holds on this machine./// How many feeder slots `fdsj.txt` holds on this machine.
+/// How many feeder slots `fdsj.txt` holds on this machine.
 ///
 /// ⚠ A count from the machine's own feeder file, **not** a range the board was observed to
 /// accept. [`FeederIndex`] uses it as the bound because sending a feeder number the table
 /// does not have is a command about a feeder nobody has taught.
-pub const FEEDER_COUNT: u8 = 66;
+///
+/// Corrected 2026-11-29: was `66`, which contradicted the migration module
+/// (`smt-migration/src/feeder.rs`: "there are 80 feeder positions on this machine") and
+/// made slots 67–80 unaddressable. The fixture in `smt-migration/tests/data/fdsj.txt`
+/// holds only 64 rows — it is a sample, not the machine's file.
+pub const FEEDER_COUNT: u8 = 80;
 
 /// One feeder slot, 1-based as `fdsj.txt` and the vendor's grid number them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -2727,8 +2732,8 @@ mod tests {
     #[test]
     fn the_feeder_range_is_the_machines_own_table() {
         assert!(FeederIndex::new(0).is_none());
-        assert!(FeederIndex::new(66).is_some());
-        assert!(FeederIndex::new(67).is_none());
+        assert!(FeederIndex::new(80).is_some());
+        assert!(FeederIndex::new(81).is_none());
     }
 
     #[test]

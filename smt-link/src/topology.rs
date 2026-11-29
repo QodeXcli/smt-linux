@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::udp::{
-    encode_head, encode_jog, encode_soft_stop_all, parse_inbound, Axis, ControllerId, HeadMode,
-    HeadTarget, Inbound, MachineLink, NozzleIndex,
+    encode_head, encode_head_valve, encode_jog, encode_soft_stop_all, parse_inbound, Axis,
+    ControllerId, HeadMode, HeadTarget, HeadValve, Inbound, MachineLink, NozzleIndex, ValveSignal,
 };
 
 /// Active physical wiring topology of the machine.
@@ -44,7 +44,12 @@ pub enum MachineTopology {
 /// the main workspace retains `unsafe_code = "forbid"`.
 pub trait ZmcGantryMotion: Send + Sync {
     /// Command a relative XY move on `ZMC303X` (in millimetres) and wait for `Y1`/`Y2`
-    /// settling while monitoring dual-Y encoder skew (`|MPOS_Y1 - MPOS_Y2|`).
+    /// settling while monitoring dual-Y encoder skew.
+    ///
+    /// The fitted gantry lock ratio is −1, so the skew is the **signed sum**
+    /// `|MPOS(Y1) + MPOS(Y2) − skew_baseline|`, where `skew_baseline` is the sum recorded
+    /// at connect / homing — not the raw difference `|MPOS_Y1 − MPOS_Y2|` (that would
+    /// trip on the first move). See `smt_zmc_ffi::SkewMonitor`.
     ///
     /// # Errors
     /// Describes axis faults, soft-limit violations, dual-Y racking skew, or I/O errors.
@@ -195,6 +200,24 @@ impl MachineRouter {
             (false, false) => (ControllerId::Gantry, b"10190k"),
         };
         self.udp.send_raw(ctrl, payload).map_err(TopologyError::UdpIo)
+    }
+
+    /// Open or close one head valve on the head board (`:2000`): vacuum (bank `00<n>`,
+    /// wire `n`) or blow-off (bank `00<n+12>`, wire `12 + n`) for one nozzle.
+    ///
+    /// Identical in both topologies — the head board always owns the 24 valves. The
+    /// vacuum signal is a level: it stays open until closed, so the caller must close
+    /// it (see `smt_calibration`'s pick-depth teach, which closes on every exit path).
+    ///
+    /// # Errors
+    /// [`TopologyError::UdpIo`] on socket or short-write failure.
+    pub fn set_head_valve(
+        &self,
+        valve: HeadValve,
+        signal: ValveSignal,
+    ) -> Result<(), TopologyError> {
+        let payload = encode_head_valve(valve, signal);
+        self.udp.send_raw(ControllerId::Head, &payload).map_err(TopologyError::UdpIo)
     }
 
     /// Fan out software stop to EVERY active controller and report partial failures

@@ -80,14 +80,17 @@ pub enum PickDepth {
     NotTaught,
     /// Taught on the physical machine for this feeder/tape height.
     TaughtSteps {
-        /// Baseline Z descent from Z-zero in motor steps (e.g. `1500` steps).
+        /// Baseline Z descent from Z-zero in motor steps (e.g. `-1500` steps
+        /// on this machine, where descent is negative).
         baseline_steps: i64,
         /// Hard software ceiling in motor steps: the deepest permitted
         /// absolute step. On this machine the step decreases as the nozzle
         /// descends (`descend_sign = -1`, 2026-09-12 incident), so this is
-        /// more negative than `baseline_steps`; a commanded step below it
-        /// refuses (see [`PickDepth::resolve_steps`]).
-        max_safe_steps: i64,
+        /// more negative than `baseline_steps`. Named for what it is — the
+        /// deepest safe step — because `max` on negative numbers invited a
+        /// sign error (2026-11-30). See [`PickDepth::resolve_steps`] and
+        /// [`PickDepth::z_step_within_ceiling`].
+        deepest_safe_steps: i64,
         /// Optional per-head fine step trim (`head_id -> delta_steps`) for nozzle length delta.
         per_head_trim_steps: BTreeMap<HeadId, i64>,
         /// Whether vacuum seal was confirmed at this depth during teaching.
@@ -96,31 +99,84 @@ pub enum PickDepth {
 }
 
 impl PickDepth {
+    /// Whether `deepest_safe_steps` is a usable ceiling at all in the axis
+    /// frame given by `descend_sign`: non-positive when descent is negative
+    /// (`-1`, this machine), non-negative when descent is positive (`+1`).
+    /// A ceiling with the wrong sign is an operator error (e.g. a forgotten
+    /// minus in `--deepest-safe-z-steps`), never a value to clamp or
+    /// proceed with.
+    #[must_use]
+    pub fn ceiling_is_valid(deepest_safe_steps: i64, descend_sign: i32) -> bool {
+        match descend_sign {
+            -1 => deepest_safe_steps <= 0,
+            1 => deepest_safe_steps >= 0,
+            _ => false,
+        }
+    }
+
+    /// Whether `target` is a safe commanded Z step against the ceiling
+    /// `deepest_safe_steps` — the ONE ceiling check, shared by the gate
+    /// ([`PickDepth::resolve_steps`]) and the teach search loop.
+    ///
+    /// In the fitted frame (`descend_sign = -1`) descent is negative
+    /// (0 = up/home, negative = down — `place_height` -60.0..0.0 in
+    /// `xzsj.txt`, and the 2026-09-12 incident telemetry `z,-8217,s` with
+    /// pulses decreasing toward negative). The check is two-sided,
+    /// deliberately: the ceiling itself must not be positive, and the target
+    /// must lie in `[deepest_safe_steps, 0]`. The one-sided check
+    /// (`target >= deepest_safe_steps`) alone is open to a sign error: with
+    /// a ceiling of -60, a mistakenly positive target such as +600 (the old
+    /// `focus_z_steps: 600`, which was positive) passes it and would drive
+    /// the nozzle UPWARD into the head's mechanical stop; a forgotten minus
+    /// in the ceiling (+60 instead of -60) inverts the check the same way.
+    /// Both are refused here. The `+1` frame is the mirror
+    /// (`[0, deepest_safe_steps]`, ceiling non-negative).
+    #[must_use]
+    pub fn z_step_within_ceiling(target: i64, deepest_safe_steps: i64, descend_sign: i32) -> bool {
+        if !Self::ceiling_is_valid(deepest_safe_steps, descend_sign) {
+            return false;
+        }
+        match descend_sign {
+            -1 => target >= deepest_safe_steps && target <= 0,
+            1 => target >= 0 && target <= deepest_safe_steps,
+            _ => false,
+        }
+    }
+
     /// Resolve the exact Z motor step for `head`, checking the hard safety ceiling.
     ///
-    /// ⚠ Deviation from the spec this module was drafted from: the draft's
-    /// check was `target <= max_safe_steps`, which assumes the commanded step
-    /// *increases* as the nozzle descends (the HMI jog frame, `+50`/`+10`
-    /// steps down). On this machine the fitted `descend_sign` is `-1` — the
-    /// axis step **decreases** as the nozzle descends (2026-09-12 incident:
-    /// `z,<pulses>,s` decreased while nozzles descended) — so the ceiling is
-    /// a floor in absolute steps: the target must not go *below*
-    /// `max_safe_steps` (deeper = more negative). With the draft's `<=`, a
-    /// normally-taught depth would refuse and an over-deep target would pass
-    /// — the ceiling inverted, which is exactly the wrong direction for a
-    /// safety check. `max_safe_steps` is therefore the **deepest permitted
-    /// absolute step** (more negative than the baseline), and a trim that
-    /// would push past it refuses.
+    /// ⚠ The direction was approved by the owner 2026-11-30 and must never
+    /// revert: the draft's check was `target <= max_safe_steps`, which assumes
+    /// the commanded step *increases* as the nozzle descends (the HMI jog
+    /// frame, `+50`/`+10` steps down). On this machine the fitted
+    /// `descend_sign` is `-1` — the axis step **decreases** as the nozzle
+    /// descends (2026-09-12 incident: `z,<pulses>,s` decreased while nozzles
+    /// descended) — so the ceiling is a floor in absolute steps: the target
+    /// must not go *below* `deepest_safe_steps` (deeper = more negative).
+    /// With the draft's `<=`, a normally-taught depth would refuse and an
+    /// over-deep target would pass — the ceiling inverted, which is exactly
+    /// the wrong direction for a safety check. `deepest_safe_steps` is
+    /// therefore the **deepest permitted absolute step** (more negative than
+    /// the baseline), and a trim that would push past it refuses.
+    ///
+    /// The bound is two-sided (see [`PickDepth::z_step_within_ceiling`]):
+    /// a positive target is refused even though it passes the one-sided
+    /// `>=` check — that is the sign-error hole the owner closed 2026-11-30.
+    /// This module models the fitted `-1` frame; the teach loop passes its
+    /// configured sign to the same predicate.
     #[must_use]
     pub fn resolve_steps(&self, head: HeadId) -> Option<i64> {
         match self {
             PickDepth::NotTaught => None,
             PickDepth::TaughtSteps {
-                baseline_steps, max_safe_steps, per_head_trim_steps, ..
+                baseline_steps,
+                deepest_safe_steps,
+                per_head_trim_steps,
+                ..
             } => {
                 let trim = per_head_trim_steps.get(&head).copied().unwrap_or(0);
                 let target = baseline_steps.checked_add(trim)?;
-                if target >= *max_safe_steps {
+                if Self::z_step_within_ceiling(target, *deepest_safe_steps, -1) {
                     Some(target)
                 } else {
                     None
@@ -239,7 +295,7 @@ pub enum FeederRefusal {
         /// Why it was invalidated.
         reason: InvalidationReason,
     },
-    /// XY is calibrated, but Z pick depth is untaught or exceeds `max_safe_steps` for this head.
+    /// XY is calibrated, but Z pick depth is untaught or exceeds `deepest_safe_steps` for this head.
     PickDepthNotReady {
         /// Slot number.
         slot: u8,
@@ -505,10 +561,10 @@ impl FeederBank {
 mod tests {
     use super::*;
 
-    fn depth(baseline: i64, max_safe: i64) -> PickDepth {
+    fn depth(baseline: i64, deepest: i64) -> PickDepth {
         PickDepth::TaughtSteps {
             baseline_steps: baseline,
-            max_safe_steps: max_safe,
+            deepest_safe_steps: deepest,
             per_head_trim_steps: BTreeMap::new(),
             vacuum_verified: true,
         }
@@ -595,6 +651,42 @@ mod tests {
         assert_eq!(d3.resolve_steps(HeadId(4)), Some(-45));
         // Untaught resolves to nothing.
         assert_eq!(PickDepth::NotTaught.resolve_steps(HeadId(4)), None);
+    }
+
+    #[test]
+    fn the_ceiling_is_two_sided_a_sign_error_refuses() {
+        // (a) A positive ceiling is not a ceiling at all: it refuses
+        // everything, even a normally-taught depth. A ceiling of 0 admits
+        // only a target of exactly 0 (never descend below home).
+        assert_eq!(depth(-50, 60).resolve_steps(HeadId(4)), None);
+        assert_eq!(depth(-50, 0).resolve_steps(HeadId(4)), None);
+        assert_eq!(depth(0, 0).resolve_steps(HeadId(4)), Some(0));
+        // (b) A positive target is refused even though it passes the old
+        // one-sided check: +600 >= -60, but +600 would drive the nozzle
+        // UPWARD into the head's mechanical stop (the old focus_z_steps:
+        // 600 was positive). Same for a trim that pushes the target above 0.
+        assert_eq!(depth(600, -60).resolve_steps(HeadId(4)), None);
+        let mut d = depth(-50, -60);
+        if let PickDepth::TaughtSteps { per_head_trim_steps, .. } = &mut d {
+            per_head_trim_steps.insert(HeadId(4), 100);
+        }
+        assert_eq!(d.resolve_steps(HeadId(4)), None, "+50 must refuse");
+        // (c) A target exactly at home (0) is admitted: the ceiling bounds
+        // the interval [deepest, 0], and 0 is its top end.
+        assert_eq!(depth(0, -60).resolve_steps(HeadId(4)), Some(0));
+        let mut d2 = depth(-10, -60);
+        if let PickDepth::TaughtSteps { per_head_trim_steps, .. } = &mut d2 {
+            per_head_trim_steps.insert(HeadId(4), 10);
+        }
+        assert_eq!(d2.resolve_steps(HeadId(4)), Some(0));
+        // The shared predicate agrees with resolve_steps, in both frames.
+        assert!(PickDepth::z_step_within_ceiling(-50, -60, -1));
+        assert!(!PickDepth::z_step_within_ceiling(600, -60, -1));
+        assert!(!PickDepth::z_step_within_ceiling(-50, 60, -1));
+        assert!(PickDepth::z_step_within_ceiling(50, 60, 1));
+        assert!(!PickDepth::z_step_within_ceiling(-50, 60, 1));
+        assert!(!PickDepth::ceiling_is_valid(60, -1));
+        assert!(PickDepth::ceiling_is_valid(-60, -1));
     }
 
     #[test]

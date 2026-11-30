@@ -143,7 +143,7 @@ impl SettingsRepository {
                     pick_x_mm REAL,
                     pick_y_mm REAL,
                     baseline_z_steps INTEGER,
-                    max_safe_z_steps INTEGER,
+                    deepest_safe_z_steps INTEGER,
                     vacuum_verified INTEGER NOT NULL DEFAULT 0,
                     state TEXT NOT NULL CHECK (state IN ('not_measured', 'measured', 'invalidated')),
                     invalidation_reason TEXT,
@@ -307,12 +307,12 @@ impl SettingsRepository {
     pub fn save_feeder_slot(&self, slot: &FeederSlotState) -> Result<(), StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction()?;
-        let (state, pick_x, pick_y, baseline, max_safe, vacuum, reason, at, by) =
+        let (state, pick_x, pick_y, baseline, deepest, vacuum, reason, at, by) =
             Self::slot_columns(slot)?;
         tx.execute(
             "INSERT INTO feeder_calibration (
                 slot, feeder_serial, loaded_part, pick_x_mm, pick_y_mm,
-                baseline_z_steps, max_safe_z_steps, vacuum_verified, state,
+                baseline_z_steps, deepest_safe_z_steps, vacuum_verified, state,
                 invalidation_reason, updated_at_unix_ms, calibrated_by
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(slot) DO UPDATE SET
@@ -321,7 +321,7 @@ impl SettingsRepository {
                 pick_x_mm = excluded.pick_x_mm,
                 pick_y_mm = excluded.pick_y_mm,
                 baseline_z_steps = excluded.baseline_z_steps,
-                max_safe_z_steps = excluded.max_safe_z_steps,
+                deepest_safe_z_steps = excluded.deepest_safe_z_steps,
                 vacuum_verified = excluded.vacuum_verified,
                 state = excluded.state,
                 invalidation_reason = excluded.invalidation_reason,
@@ -334,7 +334,7 @@ impl SettingsRepository {
                 pick_x,
                 pick_y,
                 baseline,
-                max_safe,
+                deepest,
                 i32::from(vacuum),
                 state,
                 reason,
@@ -396,7 +396,7 @@ impl SettingsRepository {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let mut stmt = conn.prepare(
             "SELECT slot, feeder_serial, loaded_part, pick_x_mm, pick_y_mm,
-                    baseline_z_steps, max_safe_z_steps, vacuum_verified, state,
+                    baseline_z_steps, deepest_safe_z_steps, vacuum_verified, state,
                     invalidation_reason, updated_at_unix_ms, calibrated_by
              FROM feeder_calibration ORDER BY slot",
         )?;
@@ -433,7 +433,7 @@ impl SettingsRepository {
         }
         let mut bank = FeederBank::default();
         for row in rows {
-            let (slot_no, serial, part, x, y, baseline, max_safe, vacuum, state, reason, at, by) =
+            let (slot_no, serial, part, x, y, baseline, deepest, vacuum, state, reason, at, by) =
                 row?;
             let Ok(slot) = u8::try_from(slot_no) else {
                 return Err(StoreError::Invalid(format!(
@@ -448,10 +448,10 @@ impl SettingsRepository {
                             "feeder slot {slot} is 'measured' without a pick point"
                         )));
                     };
-                    let depth = match (baseline, max_safe) {
+                    let depth = match (baseline, deepest) {
                         (Some(b), Some(m)) => PickDepth::TaughtSteps {
                             baseline_steps: b,
-                            max_safe_steps: m,
+                            deepest_safe_steps: m,
                             per_head_trim_steps: trims.remove(&slot).unwrap_or_default(),
                             vacuum_verified: vacuum,
                         },
@@ -531,21 +531,21 @@ impl SettingsRepository {
                 at_unix_millis,
                 calibrated_by,
             } => {
-                let (baseline, max_safe, vacuum) = match pick_depth {
+                let (baseline, deepest, vacuum) = match pick_depth {
                     PickDepth::NotTaught => (None, None, false),
                     PickDepth::TaughtSteps {
                         baseline_steps,
-                        max_safe_steps,
+                        deepest_safe_steps,
                         vacuum_verified,
                         ..
-                    } => (Some(*baseline_steps), Some(*max_safe_steps), *vacuum_verified),
+                    } => (Some(*baseline_steps), Some(*deepest_safe_steps), *vacuum_verified),
                 };
                 Ok((
                     "measured",
                     Some(*pick_x_mm),
                     Some(*pick_y_mm),
                     baseline,
-                    max_safe,
+                    deepest,
                     vacuum,
                     None,
                     *at_unix_millis,
@@ -653,7 +653,7 @@ mod tests {
             pick_y_mm: -400.2,
             pick_depth: PickDepth::TaughtSteps {
                 baseline_steps: -50,
-                max_safe_steps: -60,
+                deepest_safe_steps: -60,
                 per_head_trim_steps: trims,
                 vacuum_verified: true,
             },
@@ -768,11 +768,11 @@ mod tests {
                 match pick_depth {
                     PickDepth::TaughtSteps {
                         baseline_steps,
-                        max_safe_steps,
+                        deepest_safe_steps,
                         per_head_trim_steps,
                         vacuum_verified,
                     } => {
-                        assert_eq!((*baseline_steps, *max_safe_steps), (-50, -60));
+                        assert_eq!((*baseline_steps, *deepest_safe_steps), (-50, -60));
                         assert_eq!(per_head_trim_steps.get(&HeadId(4)), Some(&-10));
                         assert_eq!(per_head_trim_steps.get(&HeadId(6)), Some(&5));
                         assert!(vacuum_verified);

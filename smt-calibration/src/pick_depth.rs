@@ -74,12 +74,15 @@ pub struct PickDepthConfig {
     /// Default 2000 — operator-set; must stay inside the soft limits.
     pub max_descent_steps: i64,
     /// Hard ceiling for the taught depth, absolute motor steps in the axis
-    /// frame: the deepest the teach may ever probe, and the `max_safe_steps`
+    /// frame: the deepest the teach may ever probe, and the `deepest_safe_steps`
     /// recorded on the taught depth. `None` means no operator ceiling — the
     /// taught depth itself becomes the ceiling, so nothing may ever descend
     /// deeper than the measured grip point. The CLI passes the operator's
-    /// `--max-safe-z-steps`; the library refuses to invent one.
-    pub max_safe_steps: Option<i64>,
+    /// `--deepest-safe-z-steps`; the library refuses to invent one. The
+    /// value must have the descent sign (negative with `descend_sign = -1`):
+    /// a wrong-signed ceiling is refused before any motion
+    /// ([`PickDepth::ceiling_is_valid`]).
+    pub deepest_safe_steps: Option<i64>,
     /// Vacuum settle time after opening the valve before the switch is
     /// believed. Default 300 ms.
     pub vacuum_settle: Duration,
@@ -102,7 +105,7 @@ impl Default for PickDepthConfig {
         Self {
             step_increment_steps: 10,
             max_descent_steps: 2000,
-            max_safe_steps: None,
+            deepest_safe_steps: None,
             vacuum_settle: Duration::from_millis(300),
             vacuum_grace: Duration::from_millis(1000),
             vacuum_poll: Duration::from_millis(50),
@@ -213,6 +216,19 @@ pub fn teach_pick_depth(mut teach: PickDepthTeach<'_>) -> Result<PickDepthOutcom
     if teach.config.descend_sign != 1 && teach.config.descend_sign != -1 {
         return Err("pick-depth descend sign must be +1 or -1".to_owned());
     }
+    // Fail fast on a wrong-signed ceiling, BEFORE any motion: a positive
+    // ceiling with descend_sign -1 is an operator error (a forgotten minus
+    // in --deepest-safe-z-steps, or a focus_z_steps value pasted as a
+    // ceiling), not a value to clamp or proceed with. The teach refuses
+    // here rather than probing toward an inverted bound.
+    if let Some(ceiling) = teach.config.deepest_safe_steps {
+        if !PickDepth::ceiling_is_valid(ceiling, teach.config.descend_sign) {
+            return Err(format!(
+                "deepest safe Z {ceiling} steps has the wrong sign for descend_sign {} — descent is negative on this machine, so the ceiling must be <= 0 (did you forget the minus in --deepest-safe-z-steps?); refusing before any motion",
+                teach.config.descend_sign
+            ));
+        }
+    }
     let (soft_min, soft_max) = teach.axis.soft_limits_steps();
     if teach.safe_z_steps < soft_min || teach.safe_z_steps > soft_max {
         return Err(format!(
@@ -258,11 +274,11 @@ pub fn teach_pick_depth(mut teach: PickDepthTeach<'_>) -> Result<PickDepthOutcom
             // The ceiling is the operator's when given; otherwise the taught
             // depth itself — nothing may ever descend deeper than the
             // measured grip point.
-            let max_safe_steps = teach.config.max_safe_steps.unwrap_or(pick_z_steps);
+            let deepest_safe_steps = teach.config.deepest_safe_steps.unwrap_or(pick_z_steps);
             Ok(PickDepthOutcome {
                 depth: PickDepth::TaughtSteps {
                     baseline_steps: pick_z_steps,
-                    max_safe_steps,
+                    deepest_safe_steps,
                     per_head_trim_steps: Default::default(),
                     vacuum_verified,
                 },
@@ -310,9 +326,10 @@ fn teach_inner(
 
     // Descend in small steps. The candidate depth is bounded by the soft
     // limits, by max_descent below the safe height, and by the operator's
-    // hard ceiling — whichever comes first. The ceiling is sign-aware: down
-    // is decreasing steps with descend_sign -1 (the fitted machine), so a
-    // candidate below the ceiling ends the search; with +1 it is the mirror.
+    // hard ceiling — whichever comes first. The ceiling uses the ONE shared
+    // check (PickDepth::z_step_within_ceiling, same as the gate): a candidate
+    // outside the safe interval ends the search. It is two-sided, so a sign
+    // error ends the teach instead of probing past the ceiling.
     let mut depth: Option<i64> = None;
     let mut vacuum_verified = false;
     let mut camera_verified = false;
@@ -326,10 +343,8 @@ fn teach_inner(
         if (candidate - teach.safe_z_steps).abs() > config.max_descent_steps {
             break;
         }
-        if let Some(ceiling) = config.max_safe_steps {
-            let past_ceiling =
-                if config.descend_sign == -1 { candidate < ceiling } else { candidate > ceiling };
-            if past_ceiling {
+        if let Some(ceiling) = config.deepest_safe_steps {
+            if !PickDepth::z_step_within_ceiling(candidate, ceiling, config.descend_sign) {
                 break;
             }
         }

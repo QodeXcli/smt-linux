@@ -409,7 +409,7 @@ fn pick_depth_teaches_with_vacuum() {
             &outcome.depth,
             PickDepth::TaughtSteps {
                 baseline_steps: -50,
-                max_safe_steps: -50,
+                deepest_safe_steps: -50,
                 vacuum_verified: true,
                 ..
             }
@@ -615,7 +615,7 @@ fn pick_depth_refuses_a_safe_height_outside_the_limits() {
 }
 
 #[test]
-fn pick_depth_refuses_above_max_safe_steps() {
+fn pick_depth_refuses_above_deepest_safe_steps() {
     let guard = lock_guard();
     let Some((router, _zmc)) = router_with(&guard, MockZmc::new(0.0, 0.0)) else { return };
     let job = JobPlan::parse(INTERLEAVED.as_bytes()).expect("parses");
@@ -653,7 +653,7 @@ fn pick_depth_refuses_above_max_safe_steps() {
         camera_station: None,
         safe_z_steps: 0,
         config: &PickDepthConfig {
-            max_safe_steps: Some(-40),
+            deepest_safe_steps: Some(-40),
             require_camera: false,
             ..PickDepthConfig::default()
         },
@@ -665,6 +665,59 @@ fn pick_depth_refuses_above_max_safe_steps() {
     // and it retracted to safe.
     assert!(axis.moves.iter().all(|m| *m >= -40), "moves {:?}", axis.moves);
     assert_eq!(*position.lock().unwrap(), 0, "retracted to safe even on refusal");
+}
+
+#[test]
+fn pick_depth_refuses_a_wrong_signed_ceiling_before_any_motion() {
+    let guard = lock_guard();
+    let Some((router, _zmc)) = router_with(&guard, MockZmc::new(0.0, 0.0)) else { return };
+    let job = JobPlan::parse(INTERLEAVED.as_bytes()).expect("parses");
+    let feeder = job.feeders.get(16).expect("feeder 16");
+    let position = Arc::new(Mutex::new(0_i64));
+    let mut axis = MockStepAxis::new(position.clone(), (-5000, 5000));
+    let mut measurer = MockMeasurer::new(vec![Ok((-100.0, -400.0))]);
+    let mut tip = MockTipChecker { grip_after_calls: usize::MAX, calls: 0 };
+    let mut valves = MockValves { events: Vec::new() };
+    let clock = FakeClock::default();
+    let switch = VacuumSwitch { acquisition_grace: DurationNs::from_millis(50) };
+    let mut probe = MockVacuumProbe { position: position.clone(), grip_at_or_below: -50 };
+    let seam = VacuumSeam {
+        switch: &switch,
+        probe: &mut probe,
+        now_ns: &|| clock.now_ns.get(),
+        sleep: &|d| {
+            clock.now_ns.set(clock.now_ns.get() + u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        },
+    };
+    // A positive ceiling with descend_sign -1 is a sign error (a forgotten
+    // minus in --deepest-safe-z-steps, or a focus_z_steps value pasted as a
+    // ceiling): the teach must refuse BEFORE any motion, not clamp it and
+    // not probe toward an inverted bound.
+    let err = teach_pick_depth(PickDepthTeach {
+        router: &router,
+        axis: &mut axis,
+        measurer: &mut measurer,
+        tip: &mut tip,
+        valves: &mut valves,
+        vacuum: Some(seam),
+        head: NozzleIndex::new(4).unwrap(),
+        head_id: HeadId(4),
+        feeder,
+        pick_point: (-100.0, -400.0),
+        camera_station: None,
+        safe_z_steps: 0,
+        config: &PickDepthConfig {
+            deepest_safe_steps: Some(60),
+            require_camera: false,
+            ..PickDepthConfig::default()
+        },
+        now_unix_ms: 1_700_000_000_001,
+    })
+    .expect_err("a positive ceiling must refuse before any motion");
+    assert!(err.contains("wrong sign"), "{err}");
+    assert!(err.contains("deepest-safe-z-steps"), "{err}");
+    assert!(axis.moves.is_empty(), "the axis never moved: {:?}", axis.moves);
+    assert_eq!(*position.lock().unwrap(), 0, "never left safe");
 }
 
 /// A bank with feeder 16 fully calibrated (measured pick point + taught
@@ -679,7 +732,7 @@ fn calibrated_bank() -> FeederBank {
         16,
         PickDepth::TaughtSteps {
             baseline_steps: -50,
-            max_safe_steps: -100,
+            deepest_safe_steps: -100,
             per_head_trim_steps: Default::default(),
             vacuum_verified: true,
         },
@@ -695,7 +748,7 @@ fn fully_calibrated_bank() -> FeederBank {
         18,
         PickDepth::TaughtSteps {
             baseline_steps: -55,
-            max_safe_steps: -100,
+            deepest_safe_steps: -100,
             per_head_trim_steps: Default::default(),
             vacuum_verified: true,
         },
@@ -818,7 +871,7 @@ fn swap_reload_bounce_and_failures_invalidate() {
         16,
         PickDepth::TaughtSteps {
             baseline_steps: -50,
-            max_safe_steps: -100,
+            deepest_safe_steps: -100,
             per_head_trim_steps: Default::default(),
             vacuum_verified: true,
         },
@@ -835,7 +888,7 @@ fn swap_reload_bounce_and_failures_invalidate() {
         16,
         PickDepth::TaughtSteps {
             baseline_steps: -50,
-            max_safe_steps: -100,
+            deepest_safe_steps: -100,
             per_head_trim_steps: Default::default(),
             vacuum_verified: true,
         },
@@ -846,7 +899,7 @@ fn swap_reload_bounce_and_failures_invalidate() {
         18,
         PickDepth::TaughtSteps {
             baseline_steps: -55,
-            max_safe_steps: -100,
+            deepest_safe_steps: -100,
             per_head_trim_steps: Default::default(),
             vacuum_verified: true,
         },

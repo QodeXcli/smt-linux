@@ -172,11 +172,15 @@ enum CalibrateOp {
         #[arg(long, allow_hyphen_values = true, default_value_t = -1)]
         descend_sign: i32,
         /// Hard ceiling for the taught depth, absolute motor steps
-        /// (operator-measured). No default: a guessed ceiling is worse than
-        /// none — the teach refuses above it, and the gate refuses any
-        /// target deeper than it.
+        /// (operator-measured): the deepest step the teach may ever probe.
+        /// Descent is negative on this machine, so this MUST be negative
+        /// (0 = up/home) — a positive value is refused before any motion
+        /// (a forgotten minus, or a focus_z_steps value pasted as a
+        /// ceiling). No default: a guessed ceiling is worse than none —
+        /// the teach refuses above it, and the gate refuses any target
+        /// deeper than it.
         #[arg(long, allow_hyphen_values = true)]
-        max_safe_z_steps: i64,
+        deepest_safe_z_steps: i64,
     },
 }
 
@@ -346,7 +350,7 @@ fn run_calibrate(op: &CalibrateOp) -> ExitCode {
             step_increment_steps,
             max_descent_steps,
             descend_sign,
-            max_safe_z_steps,
+            deepest_safe_z_steps,
         } => run_teach_depth(
             store,
             conn,
@@ -357,7 +361,7 @@ fn run_calibrate(op: &CalibrateOp) -> ExitCode {
             *step_increment_steps,
             *max_descent_steps,
             *descend_sign,
-            *max_safe_z_steps,
+            *deepest_safe_z_steps,
         ),
     };
     match result {
@@ -419,7 +423,7 @@ fn run_teach_depth(
     step_increment_steps: i64,
     max_descent_steps: i64,
     descend_sign: i32,
-    max_safe_z_steps: i64,
+    deepest_safe_z_steps: i64,
 ) -> Result<(), String> {
     let conn = smt_app::calibrate::TeachConn {
         job_path: store.job.clone(),
@@ -448,7 +452,7 @@ fn run_teach_depth(
         step_increment_steps,
         max_descent_steps,
         descend_sign,
-        max_safe_z_steps,
+        deepest_safe_z_steps,
     )
 }
 
@@ -478,7 +482,7 @@ fn run_teach_depth(
     _step_increment_steps: i64,
     _max_descent_steps: i64,
     _descend_sign: i32,
-    _max_safe_z_steps: i64,
+    _deepest_safe_z_steps: i64,
 ) -> Result<(), String> {
     Err("smt calibrate teach-depth needs --features mvs-ffi,zmc-ffi and both vendor SDKs on the machine host. Rebuild with: cargo build -p smt-app --features mvs-ffi,zmc-ffi".to_owned())
 }

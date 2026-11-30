@@ -1432,3 +1432,32 @@ aligns the code with that record.
   parse reverts.
 
 Nothing in the register changes. `SafetyResidual::AS_BUILT` stands.
+
+## 2026-11-30 — the pick-depth ceiling is two-sided; `max_safe_steps` renamed
+
+Owner, 2026-11-30 09:12 CST, approving the `resolve_steps` deviation: `target >=
+max_safe_steps` stays and never reverts to `<=`. Evidence: `place_height` in
+`xzsj.txt` is -60.0..0.0 (negative downward), and real Z telemetry during the
+descent incident was `z,-8217,s` with pulses decreasing toward negative. With
+`descend_sign = -1`, more negative is deeper, so `>=` is the only correct
+direction for the floor.
+
+### What the approval left open — now closed
+
+The one-sided check only closed the bottom floor (nozzle into the feeder). It
+was open to a sign error: with a ceiling of -60, a mistakenly positive target
+such as +600 (the old `focus_z_steps: 600`, which was positive) passes
+`+600 >= -60` and would drive the nozzle UPWARD into the head's mechanical
+stop; a forgotten minus in `--deepest-safe-z-steps` (+60 instead of -60) inverts
+the check the same way. The check is now two-sided: the ceiling itself must
+not be positive, and the target must lie in `[deepest_safe_steps, 0]`. The
+`teach-depth` CLI refuses a positive ceiling before any motion.
+
+### What this changes
+
+- The field is renamed `max_safe_steps` → `deepest_safe_steps` (contract,
+  teach config, SQLite column, CLI flag `--deepest-safe-z-steps`) so the name
+  "max" on negative numbers cannot confuse a future engineer into another
+  sign error. No taught data existed anywhere, so the rename loses nothing.
+
+Nothing in the register changes. `SafetyResidual::AS_BUILT` stands.

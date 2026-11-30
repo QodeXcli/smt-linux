@@ -21,7 +21,7 @@
 //!   (sub-20 µm in one frame); without it the part itself is measured.
 //! * `teach-depth` — teach one (feeder, head) pick depth, verified by the
 //!   bottom-camera tip check (the vacuum-switch link path is not decoded yet,
-//!   so the teach runs camera-only and says so). `--max-safe-z-steps` is the
+//!   so the teach runs camera-only and says so). `--deepest-safe-z-steps` is the
 //!   hard ceiling (required, no default); per-head trims come from the
 //!   bottom-camera focus deltas when focus data exists in the store.
 //!
@@ -620,7 +620,7 @@ mod hardware {
     /// Teach one (feeder, head) pick depth and record it in the bank.
     /// Camera-only verification: the vacuum-switch link path is not decoded
     /// yet. The feeder must already have a measured pick point — run
-    /// `teach-feeder` first. `--max-safe-z-steps` is the hard ceiling
+    /// `teach-feeder` first. `--deepest-safe-z-steps` is the hard ceiling
     /// (required, no default); per-head trims come from the bottom-camera
     /// focus deltas when focus data exists in the store, and are confirmed
     /// by a pick test — the gate refuses a trimmed target past the ceiling.
@@ -637,7 +637,7 @@ mod hardware {
         step_increment_steps: i64,
         max_descent_steps: i64,
         descend_sign: i32,
-        max_safe_z_steps: i64,
+        deepest_safe_z_steps: i64,
     ) -> Result<(), String> {
         println!("note: no vacuum probe — the switch reading is not on the link yet, so this teach verifies by the bottom-camera tip check only");
         println!("note: nozzle fitment is an operator duty — the bank tracks no nozzle; confirm the fitted nozzle matches the taught one");
@@ -714,7 +714,7 @@ mod hardware {
                 step_increment_steps,
                 max_descent_steps,
                 descend_sign,
-                max_safe_steps: Some(max_safe_z_steps),
+                deepest_safe_steps: Some(deepest_safe_z_steps),
                 ..PickDepthConfig::default()
             },
             now_unix_ms: now_unix_ms(),
@@ -728,8 +728,8 @@ mod hardware {
             *per_head_trim_steps = trims.clone();
         }
         let (baseline, ceiling) = match &depth {
-            PickDepth::TaughtSteps { baseline_steps, max_safe_steps, .. } => {
-                (*baseline_steps, *max_safe_steps)
+            PickDepth::TaughtSteps { baseline_steps, deepest_safe_steps, .. } => {
+                (*baseline_steps, *deepest_safe_steps)
             }
             PickDepth::NotTaught => (0, 0),
         };

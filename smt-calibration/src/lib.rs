@@ -21,7 +21,7 @@
 //!   when measured; a feeder swap or reel reload invalidates it.
 //! - **Pick depth:** per (feeder, head) pair, taught by [`teach_pick_depth`]
 //!   in motor steps — no mm factor anywhere. The depth carries a hard
-//!   ceiling (`max_safe_steps`); the gate refuses any target deeper than it.
+//!   ceiling (`deepest_safe_steps`); the gate refuses any target deeper than it.
 //!   The ceiling is sign-aware: down is decreasing steps on the fitted
 //!   machine (descend_sign −1), so the ceiling is a floor in absolute steps.
 //! - **Per-head trims:** from bottom-camera focus calibration deltas

@@ -72,14 +72,36 @@ impl ClarityEngine {
         })
     }
 
+    /// محاسبه واقعی sharpness با واریانس لاپلاسین
     fn compute_sharpness(&self, frame: &Mat) -> f64 {
         let mut laplacian = Mat::default();
-        let _ = imgproc::laplacian(frame, &mut laplacian, opencv::core::CV_64F, 1, 1.0, 0.0, opencv::core::BORDER_DEFAULT);
-        // در نسخه واقعی واریانس محاسبه می‌شود
-        55.0 // مقدار نمونه
+        if imgproc::laplacian(
+            frame,
+            &mut laplacian,
+            opencv::core::CV_64F,
+            1,
+            1.0,
+            0.0,
+            opencv::core::BORDER_DEFAULT,
+        )
+        .is_err()
+        {
+            return 0.0;
+        }
+        let mut mean = opencv::core::Scalar::default();
+        let mut stddev = opencv::core::Scalar::default();
+        if opencv::core::mean_std_dev(&laplacian, &mut mean, &mut stddev, &opencv::core::no_array())
+            .is_err()
+        {
+            return 0.0;
+        }
+        stddev[0] * stddev[0] // واریانس
     }
 
-    fn compute_brightness(&self, _frame: &Mat) -> f64 {
-        130.0 // مقدار نمونه
+    /// محاسبه واقعی روشنایی
+    fn compute_brightness(&self, frame: &Mat) -> f64 {
+        opencv::core::mean(frame, &opencv::core::no_array())
+            .map(|m| m[0])
+            .unwrap_or(0.0)
     }
 }

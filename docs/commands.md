@@ -42,7 +42,7 @@ camera.
 | `10182k` then `10182q` | `打开夹板气缸` — clamp cylinder. ⚠ recorded literally | IL |
 | `01<feeder>k` / `01<feeder>q` | feeder solenoid off / on — **pulsed** | IL |
 | `12<count>k` / `12<count>q` | electric feeder's 2nd channel; `count` = pick-batch size | IL |
-| `10188q` / `10188k` | vacuum **pump** on / off | IL |
+| `10188k` / `10188q` | vacuum **pump** on / off | IL |
 | `10190q` / `10190k` | lower camera LED | IL |
 | `44<v>Q` / `45<v>Q` | flight-camera parameters | IL |
 | `<30…41><pos>F` | flight-camera trigger position, nozzle **in the code** | IL |

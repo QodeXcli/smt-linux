@@ -89,15 +89,21 @@ async fn train(
 ) -> Result<Json<ShapeModel>, StatusCode> {
     let sessions = state.sessions.read().await;
     let session = sessions.get(&session_id).ok_or(StatusCode::NOT_FOUND)?;
-    let image = session.current_image.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
+    let image = session.current_image.clone().ok_or(StatusCode::BAD_REQUEST)?; // clone برای Send
     let roi = session.roi.ok_or(StatusCode::BAD_REQUEST)?;
+    let params = req.params.clone();
+    let matcher = state.matcher.clone();
+    drop(sessions);
 
-    let model = state.matcher
-        .train(image, roi, &req.params)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // کار سنگین CPU (آموزش مدل) را از runtime async جدا می‌کنیم
+    let model = tokio::task::spawn_blocking(move || {
+        matcher.train(&image, roi, &params)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     // به‌روزرسانی session
-    drop(sessions);
     let mut sessions = state.sessions.write().await;
     if let Some(s) = sessions.get_mut(&session_id) {
         s.last_model = Some(model.clone());
@@ -113,20 +119,29 @@ async fn test_match(
 ) -> Result<Json<ShapeMatchEvidence>, StatusCode> {
     let sessions = state.sessions.read().await;
     let session = sessions.get(&session_id).ok_or(StatusCode::NOT_FOUND)?;
-    let image = session.current_image.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
-    let model = session.last_model.as_ref().ok_or(StatusCode::BAD_REQUEST)?;
+    let image = session.current_image.clone().ok_or(StatusCode::BAD_REQUEST)?;
+    let model = session.last_model.clone().ok_or(StatusCode::BAD_REQUEST)?;
+    let roi = session.roi;
+    let camera_id = session.camera_id.clone();
+    let params = req.params.clone();
+    let matcher = state.matcher.clone();
+    drop(sessions);
 
-    let matches = state.matcher
-        .find(image, std::slice::from_ref(model), session.roi, &req.params)
-        .unwrap_or_default();
+    // تطبیق سنگین CPU را در thread pool جدا اجرا می‌کنیم (Rayon داخل آن آزاد است)
+    let matches = tokio::task::spawn_blocking(move || {
+        matcher.find(&image, std::slice::from_ref(&model), roi, &params)
+            .unwrap_or_default()
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let evidence = ShapeMatchEvidence {
-        camera_id: session.camera_id.clone(),
+        camera_id,
         timestamp: chrono::Utc::now(),
-        model_id: model.id.clone(),
+        model_id: model.id,
         matches,
-        search_region: session.roi,
-        params_used: req.params,
+        search_region: roi,
+        params_used: params,
         residual_ok: true,
         clarity_proof_id: None,
     };

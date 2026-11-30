@@ -92,3 +92,22 @@ pub fn match_board_from_csv<M: ShapeBasedMatcher>(
 
     Ok(results)
 }
+
+/// نسخه Async کامل — مناسب Supervisor و Teach
+/// کار سنگین CPU را با spawn_blocking آفلود می‌کند.
+pub async fn match_board_from_csv_async<M>(
+    request: BoardMatchRequest,
+    image: Mat,
+    matcher: std::sync::Arc<M>,
+    store: std::sync::Arc<ModelStore>,
+    find_params: FindParams,
+) -> Result<Vec<PlacementMatchResult>, BoardError>
+where
+    M: ShapeBasedMatcher + Send + Sync + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        match_board_from_csv(&request, &image, matcher.as_ref(), store.as_ref(), &find_params)
+    })
+    .await
+    .map_err(|_| BoardError::MatchFailed("spawn_blocking failed".into()))?
+}

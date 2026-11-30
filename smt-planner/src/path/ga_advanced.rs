@@ -17,15 +17,74 @@ pub struct AdvancedGaConfig {
 
 impl Default for AdvancedGaConfig {
     fn default() -> Self {
-        Self {
-            population_size: 60,
-            generations: 50,
-            crossover_rate: 0.85,
-            mutation_rate: 0.12,
-            elite_count: 5,
-            initial_temperature: 100.0,
-            cooling_rate: 0.95,
+        Self::preset_for(40)
+    }
+}
+
+impl AdvancedGaConfig {
+    /// Presetهای صنعتی بر اساس تعداد قطعات
+    pub fn preset_for(placement_count: usize) -> Self {
+        match placement_count {
+            0..=20 => Self {
+                population_size: 30,
+                generations: 25,
+                crossover_rate: 0.80,
+                mutation_rate: 0.10,
+                elite_count: 3,
+                initial_temperature: 40.0,
+                cooling_rate: 0.92,
+            },
+            21..=60 => Self {
+                population_size: 50,
+                generations: 40,
+                crossover_rate: 0.85,
+                mutation_rate: 0.12,
+                elite_count: 4,
+                initial_temperature: 80.0,
+                cooling_rate: 0.95,
+            },
+            61..=150 => Self {
+                population_size: 70,
+                generations: 60,
+                crossover_rate: 0.88,
+                mutation_rate: 0.14,
+                elite_count: 6,
+                initial_temperature: 120.0,
+                cooling_rate: 0.96,
+            },
+            _ => Self {
+                population_size: 90,
+                generations: 80,
+                crossover_rate: 0.90,
+                mutation_rate: 0.15,
+                elite_count: 8,
+                initial_temperature: 180.0,
+                cooling_rate: 0.97,
+            },
         }
+    }
+}
+
+impl AdvancedGeneticAlgorithm {
+    /// دمای اولیه تطبیقی بر اساس پراکندگی fitness
+    pub fn adaptive_initial_temperature(population: &[Individual]) -> f64 {
+        if population.len() < 2 {
+            return 50.0;
+        }
+        let mut sum_delta = 0.0;
+        let mut count = 0;
+        for w in population.windows(2) {
+            let d = (w[0].fitness - w[1].fitness).abs();
+            if d > 1e-6 {
+                sum_delta += d;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return 50.0;
+        }
+        let avg = sum_delta / count as f64;
+        (avg * 2.5).clamp(15.0, 250.0)
     }
 }
 

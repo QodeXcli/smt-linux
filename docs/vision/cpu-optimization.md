@@ -2,6 +2,43 @@
 
 ## CPU Optimizations for Shape Matching (tiny components)
 
+### Rayon Parallelism
+```toml
+# Cargo.toml
+rayon = "1.10"
+```
+
+```rust
+use rayon::prelude::*;
+
+// Parallel match against multiple models
+pub fn find_parallel(
+    image: &Mat,
+    models: &[ShapeModel],
+    region: Option<Rect>,
+    params: &FindParams,
+) -> Vec<MatchResult> {
+    models
+        .par_iter()
+        .filter_map(|model| {
+            // Call single-model match (CPU path)
+            match find_native_single(image, model, region, params) {
+                Ok(mut matches) if !matches.is_empty() => Some(matches.remove(0)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+// Parallel pyramid level processing (when independent)
+pub fn process_pyramid_levels(image: &Mat, levels: u8) -> Vec<ResponseMap> {
+    (0..levels)
+        .into_par_iter()
+        .map(|level| build_response_map_at_level(image, level))
+        .collect()
+}
+```
+
 - **Rayon**: Parallelize independent pyramid levels or multi-model searches.
   ```rust
   use rayon::prelude::*;

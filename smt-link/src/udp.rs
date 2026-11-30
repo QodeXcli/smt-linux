@@ -910,12 +910,15 @@ fn join4(v: [i64; 4]) -> String {
 /// | `从当前行运行` run from current row | `e37IOrDLZA` | 1 | sets the row pointer, calls the next |
 /// | `手动启动` manual start | `rGmQGKm0Z` | 8 | `101r` to **both** boards |
 ///
-/// # ⚠ Two things in this sequence contradict what came before it
+/// # ⚠ One thing in this sequence is still unconfirmed
 ///
-/// **The vacuum pump goes OFF here.** `10188k` is the first datagram. The reset button
-/// sends `10188q` and turns the same pump **on**. So the pump's state at the start of a
-/// placement cycle is the opposite of its state after a reset, and neither this crate nor
-/// the IL says why. Recorded, not reconciled.
+/// **The vacuum pump goes ON here.** `10188k` is the first datagram
+/// (pneumatics are active-low on the wire, `k` = active, §10.36). The reset
+/// button sends `10188q` and turns the same pump **off**. So the pump's state
+/// at the start of a placement cycle is the opposite of its state after a
+/// reset — which is exactly what a reset-to-safe-state should do. Reconciled
+/// by §10.36 (2026-09-13); the earlier reading had the two backwards (the
+/// `真空泵打开` caption misreading — see also `docs/udp-protocol.md` §10.36).
 ///
 /// **`101r` goes to both boards back to back with no pause.** That fits the gap rule
 /// (§10.20: the vendor pauses only between frames to the *same* board) and it is the first
@@ -950,8 +953,8 @@ pub fn vendor_start_sequence() -> Vec<SequenceStep> {
     let gantry = ControllerId::Gantry;
     let head = ControllerId::Head;
     vec![
-        // ⚠ OFF. The reset button turns this same pump ON.
-        step(gantry, "10188k", "vacuum pump off", g),
+        // Pneumatics are active-low: `k` = ON (§10.36).
+        step(gantry, "10188k", "vacuum pump on", g),
         step(head, "1025q", "upper camera LED on", g),
         // ⚠ Three outputs nobody has identified.
         step(gantry, "10186k", "unidentified gantry output 186 off", g),

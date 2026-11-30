@@ -169,6 +169,32 @@
     <div class="out" id="outStamp">Stamp a dot with the nozzle, move TopMark over it, calibrate. Repeatability target &lt; 20 µm.</div>
   </section>
 
+  <!-- ============ NINE-POINT (persisted) ============ -->
+  <section id="sec-ninepoint">
+    <h2>4b · Nine-point affine fit <span>persisted in SQLite, auto-loaded at start</span></h2>
+    <div class="row">
+      <label>Camera <select id="npCam"><option value="top">TopMark</option><option value="bottom">BottomComponent</option></select></label>
+      <label>Bound mm <input type="number" step="0.01" id="npBound" value="0.05"></label>
+      <label>Max residual mm <input type="number" step="0.001" id="npRes" value="0.012"></label>
+    </div>
+    <div class="row">
+      <label>a <input type="number" step="0.0001" id="npA" value="0.016"></label>
+      <label>b <input type="number" step="0.0001" id="npB" value="0"></label>
+      <label>c <input type="number" step="0.01" id="npC" value="-224.576"></label>
+    </div>
+    <div class="row">
+      <label>d <input type="number" step="0.0001" id="npD" value="0"></label>
+      <label>e <input type="number" step="0.0001" id="npE" value="0.016"></label>
+      <label>f <input type="number" step="0.01" id="npF" value="-166.384"></label>
+    </div>
+    <div class="row">
+      <label>Optical centre u <input type="number" step="1" id="npCu" value="1536"></label>
+      <label>v <input type="number" step="1" id="npCv" value="1024"></label>
+      <button id="btnNinePointSave">Save nine-point fit</button>
+    </div>
+    <div class="out" id="outNinePoint">Save a ready-made fit (a–f + residual) from the nine-point run. A fit whose residual exceeds the bound is stored unvalidated and refuses motion until a validated fit is saved.</div>
+  </section>
+
   <!-- ============ FEEDER ============ -->
   <section id="sec-feeder">
     <h2>5 · Feeder teach <span>dry-hover · verify-pick · auto-nudge</span></h2>
@@ -468,6 +494,26 @@ async function stampCalibrate() {
   } catch (e) { show("outStamp", e.message, true); }
 }
 $("btnStampAuto").onclick = stampCalibrate;
+
+// ---------- nine-point (persisted) ----------
+async function saveNinePoint() {
+  const cam = $("npCam").value;
+  try {
+    const r = await post("/api/admin/camera/" + cam + "/nine-point", {
+      optical_center_px: [Number($("npCu").value), Number($("npCv").value)],
+      bound_mm: Number($("npBound").value),
+      samples: null,
+      fit: {
+        a: Number($("npA").value), b: Number($("npB").value), c: Number($("npC").value),
+        d: Number($("npD").value), e: Number($("npE").value), f: Number($("npF").value),
+        max_residual_mm: Number($("npRes").value),
+      },
+    });
+    show("outNinePoint", r);
+    logLine("nine-point " + cam + " saved: validated " + r.validated + ", max residual " + r.max_residual_mm + " mm");
+  } catch (e) { show("outNinePoint", e.message, true); }
+}
+$("btnNinePointSave").onclick = saveNinePoint;
 
 // ---------- feeder ----------
 $("btnDryHover").onclick = async () => {

@@ -1478,16 +1478,18 @@ bypasses the session lock and fans out across all three controllers.
 
 - The safe-Z interlock before ZMC XY motion is now real: `safe_move_gantry_to`
   sends `102w` (`HEAD_Z_RETURN_TO_ZERO`, all twelve Z axes to zero on `:2000`)
-  and WAITS for the fitted heads' (1–8) `z<n>` zero markers on `:6666`
-  (`MachineRouter::wait_z_zero_reached`) before any XY move. The send alone
-  proves nothing — the gantry does not move until every fitted axis has
-  reported home. Heads 9–12 are empty and are never waited for. A
-  `z_retracted` flag in `AdminState` skips the round-trip while the nozzles
-  are already known up (set false on any Z descend), so micro-jogs and
-  Click-to-Center do not re-home the Z sensors on every click. The earlier
-  draft of this interlock called `head_lift_steps` with `0` steps on head 1 —
-  a no-op that moved nothing while claiming a retract. That hole is closed
-  by this change, not by the draft.
+  and WAITS for the `z<n>` zero markers of the heads that descended since
+  the last confirmed retract (`dirty_heads` bitmask in `MachineRouter`;
+  a fresh router with no descend yet falls back to the fitted set 1–8)
+  on `:6666` (`MachineRouter::wait_z_zero_reached`) before any XY move.
+  The send alone proves nothing — the gantry does not move until every
+  required axis has reported home. Heads 9–12 are empty and are never
+  waited for. A `z_retracted` flag in `AdminState` skips the round-trip
+  while the nozzles are already known up (set false on any Z descend), so
+  micro-jogs and Click-to-Center do not re-home the Z sensors on every
+  click. The earlier draft of this interlock called `head_lift_steps` with
+  `0` steps on head 1 — a no-op that moved nothing while claiming a
+  retract. That hole is closed by this change, not by the draft.
 - Trial-place vacuum and blow are now really transmitted: vacuum OPEN/CLOSED
   via `MachineRouter::set_head_valve`, blow via the new
   `MachineRouter::head_blow`, which runs the vendor's full 3-stage sequence
@@ -1518,12 +1520,14 @@ bypasses the session lock and fans out across all three controllers.
 ### What this does NOT settle — ⚠ unvalidated
 
 - **Exactly how many `z<n>` markers `102w` returns is unconfirmed.** The
-  interlock waits for the fitted heads 1–8, but whether an already-zero axis
-  re-sends its marker is unknown: if it does not, a retract issued while all
-  nozzles are already up would time out (safe — the move refuses — but the
-  operator must then confirm on the host). The `z_retracted` flag avoids the
-  wait in exactly that case, but the first retract after a descend is the
-  test: watch `:6666` for `z1`…`z8` after one `102w` and record the count.
+  interlock waits for the heads that descended since the last confirmed
+  retract (dirty-heads bitmask; a fresh router with no descend yet falls back
+  to the fitted set 1–8), but whether an already-zero axis re-sends its marker
+  is unknown: if it does not, a retract issued while all nozzles are already
+  up would time out (safe — the move refuses — but the operator must then
+  confirm on the host). The `z_retracted` flag avoids the wait in exactly that
+  case, but the first retract after a descend is the test: watch `:6666` for
+  the dirty heads' `z<n>` markers after one `102w` and record the count.
 - **A stale `z<n>` marker can survive an errored wait.** If a zero wait
   returns early on a limit/`jt` error having consumed only some markers, a
   leftover marker sits in the socket buffer; a later wait could consume it
@@ -1536,16 +1540,21 @@ bypasses the session lock and fans out across all three controllers.
   (`00<n>k`) / `CLOSED` (`00<n>q`) comes from the vendor IL only
   (`smt-link/src/udp.rs`, `ValveSignal::OPEN` docs) and was never observed
   on the machine. The 1-minute on-host test closes it before the first
-  verify-pick: vacuum pump ON (`10188q` on `:1000`; `10188k` is pump OFF),
-  send `001k`, watch nozzle 1 — confirm suction really engages and is not
-  reversed. Until then, every vacuum OPEN/CLOSED in this layer is the wire
-  convention, not observed physics. If the test shows the polarity reversed,
-  the fix belongs in `ValveSignal`, not in the admin handlers.
-- **The admin API has no authentication.** Port 8082 binds `0.0.0.0` with no
-  login; arming a teach session is a single POST. It is LAN-only by deployment
-  and must never be exposed beyond the machine network. Anyone on the LAN can
-  arm it and move the machine — that is the same trust model as the MJPEG
-  streams, now with motion behind it.
+  verify-pick: audio check `10188k` vs `10188q` on `:1000` first (one of
+  them turns the pump sound on — pneumatics are active-low, `k` = active,
+  `docs/commands.md` §10.36, so `10188k` is pump ON and `10188q` is pump
+  OFF), and only when the pump is really on, `001k` vs `001q` on nozzle 1 —
+  confirm suction really engages and is not reversed. Until then, every
+  vacuum OPEN/CLOSED in this layer is the wire convention, not observed
+  physics. If the test shows the polarity reversed, the fix belongs in
+  `ValveSignal`, not in the admin handlers.
+- **The admin API has no authentication.** Port 8082 binds `127.0.0.1` by
+  default (since the 2026-11-30 pre-host fixes; `--bind` opens it
+  explicitly) with no login; arming a teach session is a single POST. It is
+  loopback-only unless the operator passes an explicit `--bind` address,
+  and must never be exposed beyond the machine network. Anyone able to
+  reach it can arm it and move the machine — that is the same trust model
+  as the MJPEG streams, now with motion behind it.
 - **The Z settle wait assumes the `z,<pulses>,s` telemetry stream follows the
   axis that just moved.** If the stream reports a different axis (or nothing
   while idle), the wait times out and the move is refused — safe, but the
@@ -1559,9 +1568,13 @@ bypasses the session lock and fans out across all three controllers.
   refuses outright without limits.
 - **The nine-point affine fits start unset.** Click-to-center, stamp
   calibration, dry-verify and trial-place refuse until validated
-  `TopMark`/`BottomComponent` fits are loaded into the service, and this
-  change adds no loading path for them — nine-point must be run first (see the
-  on-machine procedure) and the loading path is an open follow-up.
+  `TopMark`/`BottomComponent` fits are loaded into the service. Since the
+  2026-11-30 pre-host fixes the fits persist in the
+  `camera_affine_calibration` SQLite table (validated rows only) and load
+  automatically at service start; `POST /api/admin/camera/{cam}/nine-point`
+  saves a `fit_and_accept` result (or a ready fit) directly. A fresh store
+  still starts unset — nine-point must be run first (see the on-machine
+  procedure).
 - **The UI tracks the current Z client-side.** The Z-jog bounds check trusts
   the `current_z_steps` the browser sends; the service has no encoder read
   behind it. A stale browser value weakens the check (the 102w interlock
@@ -1569,5 +1582,70 @@ bypasses the session lock and fans out across all three controllers.
 - **The feeder bank is loaded from the store at service start.** Nudges and
   pick results are persisted back to the same SQLite file; if a write fails
   the endpoint reports it instead of silently diverging.
+
+Nothing in the register changes. `SafetyResidual::AS_BUILT` stands.
+
+## 2026-11-30 — Pre-host fixes: pump polarity, nine-point persistence, loopback bind, 102w retracts, dirty-heads wait
+
+Before any host/bindgen run, four real issues from the Admin Teach review
+were closed on `feat/feeder-nozzle-calibration` (one commit, no push).
+
+### What changed
+
+- **Pump polarity corrected (10188k = ON).** The previous entry and the
+  Admin Teach code said the vacuum pump turns on with `10188q`, citing
+  `udp.rs:915`. That was wrong: the pneumatics are active-low on the wire,
+  `k` = active (`udp.rs` §10.36: "`k` opens a valve and switches the pump
+  on"; `docs/commands.md`: pump `10188` and the 24 valves `00<n>` use
+  `k` = active, only the camera LEDs use `q` = on). The `udp.rs:915`
+  comment ("the reset button sends `10188q` and turns the same pump on")
+  is the pre-§10.36 unreconciled reading — the `真空泵打开` + `10188q`
+  pairing was a misreading of button captions, and §10.36 explicitly
+  corrects it. The corrected on-host vacuum test is: audio check `10188k`
+  vs `10188q` first (one of them turns the pump sound on), and only when
+  the pump is really on, `001k` vs `001q` on nozzle 1. The valve polarity
+  (`OPEN` = `K`, `CLOSED` = `Q`) is still IL-only and unconfirmed.
+- **Nine-point fits now persist.** The `camera_affine_calibration` table
+  (6 `AffineFit` coefficients, optical centre, worst residual, validated
+  flag) was added to the SQLite v3 migration — v3 was created one commit
+  ago, never shipped, and no v3 database file exists in the repo, so
+  extending v3 in place is safe. Validated rows auto-load at
+  `smt camera-service` start; `POST /api/admin/camera/{cam}/nine-point`
+  saves a `fit_and_accept` result (or a ready fit) directly.
+- **Default bind is now loopback.** The service binds `127.0.0.1:8082` by
+  default; `--bind <addr:port>` (e.g. `--bind 0.0.0.0:8082`) opens it to
+  the network explicitly. The host has four NICs including the office LAN
+  (192.168.31.x); the admin API has no authentication and can move the
+  machine once armed.
+- **Positive-step Z retracts replaced by the 102w path.** `HeadMode::Code00`
+  is still unproven relative vs absolute, so trial-place / verify-pick /
+  return-to-pocket no longer raise a nozzle with a positive step
+  (`-pick.z_steps`, `-place_z_steps`) — they retract with `102w`
+  (`ensure_z_retracted`). Upward Z jogs are refused outright until the
+  host test proves Code00 relative. The host test: send `00-50A` twice in
+  a row and watch `z,<pulses>,s` on `:6666` — `-50` then `-100` means
+  relative, `-50` both times means absolute; only if relative may the
+  positive-step retract return (behind a named constant, never a bare
+  negation).
+- **ZeroReached wait follows dirty heads.** The wait no longer demands all
+  eight fitted heads' `z<n>` markers: it waits only for the heads that
+  descended since the last confirmed retract (`dirty_heads` bitmask, set
+  on any negative Z step, cleared for the required heads on a confirmed
+  `102w`). A fresh router (no descend yet, e.g. startup) falls back to
+  the full fitted set 1–8. Head 5 has no nozzle and 7/8 are masked, so a
+  single-nozzle descend no longer risks a false timeout waiting for heads
+  that never moved.
+
+### What this does NOT settle — ⚠ unvalidated
+
+- **Code00 relative/absolute is still unproven** (see the host test above).
+  Until it is proven, every Z raise in the admin layer goes through `102w`.
+- **Exactly how many `z<n>` markers `102w` returns is still unconfirmed**
+  (whether an already-zero axis re-sends its marker). The dirty-heads wait
+  narrows the requirement to heads that moved, but the first retract after
+  a descend is still the test: watch `:6666` and record the count.
+- **Vacuum polarity is still IL-only** (valve `OPEN` = `K`); the corrected
+  audio-first pump test above is the on-host check before the first
+  verify-pick.
 
 Nothing in the register changes. `SafetyResidual::AS_BUILT` stands.

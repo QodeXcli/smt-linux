@@ -1596,7 +1596,7 @@ software sends nothing**, so a capture taken from an un-logged-in session contai
 ```text
 1025k     :2000    upper camera LED off
 10190q    :1000    lower camera LED on
-10188q    :1000    vacuum pump ON
+10188q    :1000    vacuum pump OFF — reset switches the pump off (`k` = active, §10.36; the earlier "ON" annotation here was the caption misreading)
           Thread.Sleep(5)
 001q      :2000    ; sleep 5
 002q      :2000    ; sleep 5

@@ -2,6 +2,7 @@
 //! - `top_cam_nozzle_offsets` (TopMark optical axis -> Nozzle 1..12 mechanical axis)
 //! - `placement_settings` (per-board / per-package / per-refdes Z depth, dwell, blow, XY/theta trim)
 //! - `board_fiducial_runs` (recorded board alignments and residuals)
+//! - `camera_affine_calibration` (persisted nine-point affine fits, one row per camera)
 //!
 //! # ⚠ Standing safety residuals
 //!
@@ -17,6 +18,7 @@
 
 #![cfg(feature = "sqlite-store")]
 
+use crate::nine_point::AffineFit;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use smt_contract::feeder_bank::PickDepth;
@@ -208,16 +210,63 @@ pub struct BoardFiducialRun {
     pub operator_id: String,
 }
 
+/// Persisted `TopMark` (`"top"`) / `BottomComponent` (`"bottom"`) nine-point
+/// affine calibration: the six [`AffineFit`] coefficients, the optical
+/// centre in raw image pixels, and the worst residual of the accepted fit.
+///
+/// A row with `validated == false` is a record, not a calibration: it must
+/// never be loaded into `AdminState` (the service auto-load filters on it),
+/// so click-to-center / stamp / verify-pad / trial-place refuse honestly
+/// until a validated fit is saved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CameraAffineCalibration {
+    /// `"top"` (`TopMark`) or `"bottom"` (`BottomComponent`).
+    pub camera: String,
+    /// The six affine coefficients: `x = a·u + b·v + c`, `y = d·u + e·v + f`.
+    pub fit: AffineFit,
+    /// Optical centre in raw image pixels `(u, v)`.
+    pub optical_center_px: (f64, f64),
+    /// Worst residual of the accepted fit, millimetres.
+    pub max_residual_mm: f64,
+    /// Whether this fit may drive motion (residual within the stated bound).
+    pub validated: bool,
+    /// UTC milliseconds of last save.
+    pub updated_at_unix_ms: i64,
+}
+
 /// Upgrade an existing SQLite connection to schema `v3` idempotently.
 ///
 /// Assumes the v2 migration (feeder tables) already ran; [`SettingsRepository::open`]
 /// runs v1 -> v2 -> v3 in order, so a caller going through the repository never
-/// has to think about this.
+/// has to think about this. The `camera_affine_calibration` table is created
+/// unconditionally (idempotent) before the version guard, so a stray v3 file
+/// gains it too.
 ///
 /// # Errors
 /// [`rusqlite::Error`] if DDL or pragma update fails.
 pub fn migrate_to_v3(conn: &mut Connection) -> rusqlite::Result<()> {
     let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    // The nine-point table is created unconditionally (idempotent) rather
+    // than inside the version guard below: v3 was written one commit ago
+    // and never shipped, so extending v3 in place is safe — but a stray v3
+    // file (e.g. created by a dev run) would skip the guarded batch and
+    // miss the table. Verified 2026-11-30: no *.db file exists in the repo.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS camera_affine_calibration (
+            camera TEXT PRIMARY KEY CHECK (camera IN ('top', 'bottom')),
+            a REAL NOT NULL,
+            b REAL NOT NULL,
+            c REAL NOT NULL,
+            d REAL NOT NULL,
+            e REAL NOT NULL,
+            f REAL NOT NULL,
+            center_u_px REAL NOT NULL,
+            center_v_px REAL NOT NULL,
+            max_residual_mm REAL NOT NULL CHECK (max_residual_mm >= 0),
+            validated INTEGER NOT NULL,
+            updated_at_unix_ms INTEGER NOT NULL
+        );",
+    )?;
     if ver >= ADMIN_SCHEMA_VERSION {
         return Ok(());
     }
@@ -295,6 +344,81 @@ pub fn migrate_to_v3(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.pragma_update(None, "user_version", ADMIN_SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
+}
+
+/// Upsert a `TopMark`/`BottomComponent` nine-point affine fit.
+///
+/// An unvalidated row is stored (so the residual is recorded) but never
+/// drives motion: [`load_camera_affine_calibration`] callers must filter on
+/// `validated` (the service auto-load does).
+///
+/// # Errors
+/// [`rusqlite::Error`] on SQLite failure.
+pub fn save_camera_affine_calibration(
+    conn: &mut Connection,
+    c: &CameraAffineCalibration,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO camera_affine_calibration
+            (camera, a, b, c, d, e, f, center_u_px, center_v_px, max_residual_mm, validated, updated_at_unix_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT(camera) DO UPDATE SET
+            a = excluded.a, b = excluded.b, c = excluded.c,
+            d = excluded.d, e = excluded.e, f = excluded.f,
+            center_u_px = excluded.center_u_px, center_v_px = excluded.center_v_px,
+            max_residual_mm = excluded.max_residual_mm,
+            validated = excluded.validated,
+            updated_at_unix_ms = excluded.updated_at_unix_ms",
+        params![
+            c.camera,
+            c.fit.a,
+            c.fit.b,
+            c.fit.c,
+            c.fit.d,
+            c.fit.e,
+            c.fit.f,
+            c.optical_center_px.0,
+            c.optical_center_px.1,
+            c.max_residual_mm,
+            c.validated as i64,
+            c.updated_at_unix_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Load the stored nine-point fit for one camera (`"top"` / `"bottom"`),
+/// `None` when nothing was ever saved.
+///
+/// # Errors
+/// [`rusqlite::Error`] on SQLite failure.
+pub fn load_camera_affine_calibration(
+    conn: &Connection,
+    camera: &str,
+) -> rusqlite::Result<Option<CameraAffineCalibration>> {
+    conn.query_row(
+        "SELECT camera, a, b, c, d, e, f, center_u_px, center_v_px, max_residual_mm, validated, updated_at_unix_ms
+         FROM camera_affine_calibration WHERE camera = ?1",
+        params![camera],
+        |row| {
+            Ok(CameraAffineCalibration {
+                camera: row.get(0)?,
+                fit: AffineFit {
+                    a: row.get(1)?,
+                    b: row.get(2)?,
+                    c: row.get(3)?,
+                    d: row.get(4)?,
+                    e: row.get(5)?,
+                    f: row.get(6)?,
+                },
+                optical_center_px: (row.get(7)?, row.get(8)?),
+                max_residual_mm: row.get(9)?,
+                validated: row.get::<_, i64>(10)? != 0,
+                updated_at_unix_ms: row.get(11)?,
+            })
+        },
+    )
+    .optional()
 }
 
 /// Upsert one `TopMark -> Nozzle[head_id]` offset and append an audit entry atomically.
@@ -554,6 +678,31 @@ mod tests {
         save_top_nozzle_offset(&mut conn, &off).unwrap();
         assert_eq!(load_top_nozzle_offset(&conn, 1).unwrap(), Some(off));
         assert_eq!(load_top_nozzle_offset(&conn, 2).unwrap(), None);
+    }
+
+    #[test]
+    fn camera_affine_calibration_round_trip_through_sqlite() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_to_v3(&mut conn).unwrap();
+        assert_eq!(load_camera_affine_calibration(&conn, "top").unwrap(), None);
+        let fit = AffineFit { a: 0.016, b: 0.0, c: -224.576, d: 0.0, e: 0.016, f: -166.384 };
+        let cal = CameraAffineCalibration {
+            camera: "top".to_owned(),
+            fit,
+            optical_center_px: (1536.0, 1024.0),
+            max_residual_mm: 0.012,
+            validated: true,
+            updated_at_unix_ms: 1_700_000_000_000,
+        };
+        save_camera_affine_calibration(&mut conn, &cal).unwrap();
+        assert_eq!(load_camera_affine_calibration(&conn, "top").unwrap(), Some(cal.clone()));
+        // Overwrite with an unvalidated fit: the row is replaced, not duplicated.
+        let mut unvalidated = cal.clone();
+        unvalidated.max_residual_mm = 0.5;
+        unvalidated.validated = false;
+        save_camera_affine_calibration(&mut conn, &unvalidated).unwrap();
+        assert_eq!(load_camera_affine_calibration(&conn, "top").unwrap(), Some(unvalidated));
+        assert_eq!(load_camera_affine_calibration(&conn, "bottom").unwrap(), None);
     }
 
     #[test]

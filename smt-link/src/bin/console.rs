@@ -415,7 +415,7 @@ fn route(
             // machine is known to do, not an arbitrary ordering of datagrams.
             let (label, steps): (&str, Vec<SequenceStep>) = match qget(query, "name").as_deref() {
                 Some("reset") => (
-                    "复位 reset — vacuum pump on, twelve outputs on, home the head",
+                    "复位 reset — vacuum pump off, twelve outputs on, home the head",
                     vendor_reset_sequence(),
                 ),
                 Some("z_zero") => (

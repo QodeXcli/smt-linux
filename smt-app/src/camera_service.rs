@@ -52,9 +52,10 @@
 //! and every Z bound is the two-sided check `deepest_safe_z_steps <= target <= 0`.
 //! `POST /api/admin/stop-all` bypasses the session, cancels the token, fans stop
 //! out to all three controllers, and disarms. The admin API has **no
-//! authentication**: it binds `0.0.0.0:8082` and is LAN-only by deployment — never
-//! expose this port beyond the machine's own network. See
-//! `docs/SAFETY-RESIDUALS.md` 2026-11-30 before opening it to anyone.
+//! authentication**: it binds `127.0.0.1:8082` by default (loopback-only; pass
+//! `--bind` to open it explicitly) — never expose this port beyond the
+//! machine's own network. See `docs/SAFETY-RESIDUALS.md` 2026-11-30 before
+//! opening it to anyone.
 
 use std::collections::HashMap;
 use std::io;
@@ -69,7 +70,9 @@ use smt_calibration::bank_store::BankStore;
 use smt_contract::time::TimePoint;
 use smt_link::topology::{MachineRouter, MachineTopology};
 use smt_link::udp::MachineLink;
-use smt_vision::admin_store::{migrate_to_v3, PlacementSettings};
+use smt_vision::admin_store::{
+    load_camera_affine_calibration, migrate_to_v3, CameraAffineCalibration, PlacementSettings,
+};
 use smt_vision::camera::CameraId;
 use smt_vision::frame::{CancelToken, GrayFrame, PixelCamera};
 use smt_vision_ffi::MvsCamera;
@@ -79,11 +82,17 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::admin_api::{
     AdminState, ArmSessionReq, BoardFiducialAlignReq, ClickCenterReq, DryHoverReq, FeederNudgeReq,
-    JogReq, PartReleaseReq, StampCalibrateReq, TrialPlaceReq, VerifyPadReq, VerifyPickReq,
+    JogReq, NinePointSaveReq, PartReleaseReq, StampCalibrateReq, TrialPlaceReq, VerifyPadReq,
+    VerifyPickReq,
 };
 
 /// Default HTTP port (same as `camera_service.py`).
 pub const DEFAULT_PORT: u16 = 8082;
+
+/// Default bind address: loopback only. The admin API has no authentication
+/// and can move the machine once armed, so the service never listens on the
+/// LAN unless the operator passes an explicit `--bind` address.
+pub const DEFAULT_BIND: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
 
 /// Default gantry board address (LED + feeders).
 pub const DEFAULT_GANTRY_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 116);
@@ -125,6 +134,10 @@ const ADMIN_FRAME_MAX_AGE: Duration = Duration::from_secs(2);
 /// Service configuration (CLI flags).
 #[derive(Debug, Clone)]
 pub struct CameraServiceConfig {
+    /// Bind address for the HTTP listener (loopback by default; see
+    /// [`DEFAULT_BIND`]). The admin API has no authentication, so opening
+    /// this to the LAN must be an explicit operator decision.
+    pub bind: Ipv4Addr,
     /// HTTP port.
     pub port: u16,
     /// Gantry board IPv4 (LED + feeders).
@@ -146,6 +159,7 @@ pub struct CameraServiceConfig {
 impl Default for CameraServiceConfig {
     fn default() -> Self {
         Self {
+            bind: DEFAULT_BIND,
             port: DEFAULT_PORT,
             gantry_ip: DEFAULT_GANTRY_IP,
             head_ip: DEFAULT_HEAD_IP,
@@ -1085,6 +1099,12 @@ fn dispatch_admin(
             admin.handle_save_placement_settings(settings)?;
             Ok(serde_json::json!({"ok": true}))
         }
+        ["api", "admin", "camera", cam, "nine-point"] => {
+            let req: NinePointSaveReq =
+                serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+            let saved = admin.handle_save_nine_point(cam, &req)?;
+            serde_json::to_value(saved).map_err(|e| e.to_string())
+        }
         ["api", "admin", "place", "trial-place"] => {
             let req: TrialPlaceReq =
                 serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
@@ -1228,8 +1248,9 @@ pub fn run(config: CameraServiceConfig) -> Result<(), String> {
 /// Build the Admin Teach state from the store + router. The feeder bank and
 /// the v3 admin tables live in one SQLite store (`config.store`, default
 /// `calibration.db`): [`BankStore::open`] runs the v1 → v3 migration, and the
-/// second connection re-runs v3 idempotently. Nine-point affine fits start
-/// unset here — `nine_point` must run first; there is no loading path yet.
+/// second connection re-runs v3 idempotently. Nine-point affine fits load
+/// from the `camera_affine_calibration` table here (validated rows only);
+/// a fresh store still starts unset — `nine_point` must run first.
 fn build_admin_state(
     config: &CameraServiceConfig,
     router: Arc<MachineRouter>,
@@ -1249,6 +1270,12 @@ fn build_admin_state(
             (0.0, 0.0)
         }
     };
+    // The nine-point fits persist in SQLite: a restart must not lose the
+    // calibration, or the on-host procedure dead-ends at step 5. Validated
+    // rows only — an unvalidated row loads as absent and the service refuses
+    // honestly until a validated fit is saved.
+    let top_affine = load_validated_affine(&db, "top")?.map(|c| (c.fit, c.optical_center_px));
+    let bottom_affine = load_validated_affine(&db, "bottom")?.map(|c| (c.fit, c.optical_center_px));
     Ok(Arc::new(AdminState {
         router,
         cancel: CancelToken::new(),
@@ -1256,8 +1283,8 @@ fn build_admin_state(
         bank_store: Mutex::new(bank_store),
         db: Mutex::new(db),
         session: Mutex::new(None),
-        top_affine: Mutex::new(None),
-        bottom_affine: Mutex::new(None),
+        top_affine: Mutex::new(top_affine),
+        bottom_affine: Mutex::new(bottom_affine),
         gantry_xy_mm: Mutex::new(gantry_xy_mm),
         z_retracted: Mutex::new(false),
         active_board_alignment: Mutex::new(None),
@@ -1265,6 +1292,28 @@ fn build_admin_state(
         bottom_cam_center_xy_mm: config.bottom_cam_center_xy_mm,
         max_single_nudge_mm: 0.50,
     }))
+}
+
+/// Load one stored nine-point fit for service start: `Some` only when a
+/// validated row exists. An unvalidated row is reported and ignored — it is
+/// a record, not a calibration, and must not drive motion.
+fn load_validated_affine(
+    db: &Connection,
+    camera: &str,
+) -> Result<Option<CameraAffineCalibration>, String> {
+    match load_camera_affine_calibration(db, camera)
+        .map_err(|e| format!("nine-point load failed: {e}"))?
+    {
+        Some(c) if c.validated => Ok(Some(c)),
+        Some(c) => {
+            eprintln!(
+                "camera-service: stored {camera} nine-point fit is unvalidated (max residual {:.3} mm) — ignoring until a validated fit is saved",
+                c.max_residual_mm
+            );
+            Ok(None)
+        }
+        None => Ok(None),
+    }
 }
 
 async fn serve(config: CameraServiceConfig) -> Result<(), String> {
@@ -1294,10 +1343,10 @@ async fn serve(config: CameraServiceConfig) -> Result<(), String> {
         tokio::task::spawn_blocking(move || capture_loop(id, state, stop));
     }
 
-    let listener = TcpListener::bind(("0.0.0.0", config.port))
+    let listener = TcpListener::bind((config.bind, config.port))
         .await
-        .map_err(|e| format!("failed to bind 0.0.0.0:{}: {e}", config.port))?;
-    eprintln!("camera-service: listening on 0.0.0.0:{}", config.port);
+        .map_err(|e| format!("failed to bind {}:{}: {e}", config.bind, config.port))?;
+    eprintln!("camera-service: listening on {}:{}", config.bind, config.port);
 
     loop {
         tokio::select! {
@@ -1377,6 +1426,16 @@ mod tests {
         let src: Vec<u8> = (0..16).collect();
         let out = downscale_bilinear(&src, 4, 4, 4, 4);
         assert_eq!(out, src);
+    }
+
+    #[test]
+    fn default_bind_is_loopback_only() {
+        // The admin API has no authentication and can move the machine once
+        // armed: the default must never listen on the LAN.
+        let cfg = CameraServiceConfig::default();
+        assert_eq!(cfg.bind, Ipv4Addr::new(127, 0, 0, 1));
+        assert_eq!(cfg.bind, DEFAULT_BIND);
+        assert_eq!(cfg.port, DEFAULT_PORT);
     }
 
     #[test]

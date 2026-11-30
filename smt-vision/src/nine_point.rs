@@ -42,6 +42,7 @@
 //! scalar model instead of quietly dropping the rotation.
 
 use crate::calibration::CameraCalibration;
+use serde::{Deserialize, Serialize};
 
 /// One stop of the calibration run: where the machine was, and where the target landed
 /// in the image.
@@ -140,7 +141,11 @@ pub enum CalibrationError {
 }
 
 /// An affine image→machine map: `x = a·u + b·v + c`, `y = d·u + e·v + f`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// Serializable so a validated fit can be persisted (see
+/// [`crate::admin_store::CameraAffineCalibration`]) and reloaded at service
+/// start instead of living only in `AdminState` memory.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AffineFit {
     /// ∂x/∂u, millimetres per pixel.
     pub a: f64,

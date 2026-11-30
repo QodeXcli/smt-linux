@@ -12,14 +12,19 @@
 //!   `deepest_safe_z_steps <= target <= 0` (shared [`PickDepth`] predicates) —
 //!   a positive ceiling or a positive target is refused before any motion.
 //!   The safe-Z interlock (`102w`) is NOT fire-and-forget: the gantry waits
-//!   for the fitted heads' (1–8) `z<n>` zero markers on `:6666` before any XY
-//!   move, and a [`AdminState::z_retracted`] flag skips the round-trip only
-//!   while the nozzles are already known up.
+//!   for the `z<n>` zero markers of the heads that descended since the last
+//!   confirmed retract (`dirty_heads` bitmask; a fresh router falls back to
+//!   the fitted set 1–8) on `:6666` before any XY move, and a
+//!   [`AdminState::z_retracted`] flag skips the round-trip only while the
+//!   nozzles are already known up.
 //! * Vacuum polarity is **unconfirmed on hardware**: `ValveSignal::OPEN`
 //!   (`00<n>k`) / `CLOSED` (`00<n>q`) comes from the vendor IL only — the
-//!   1-minute on-host test (`001k` on nozzle 1 with the pump on, `10188q`
-//!   on `:1000`) must close it before the first verify-pick. This module
-//!   uses the signal names as the wire convention, never as observed physics.
+//!   1-minute on-host test (audio check `10188k` vs `10188q` on `:1000`
+//!   first — pneumatics are active-low, `k` = active, so `10188k` is pump
+//!   ON and `10188q` is pump OFF — then `001k` vs `001q` on nozzle 1 with
+//!   the pump really on) must close it before the first verify-pick. This
+//!   module uses the signal names as the wire convention, never as observed
+//!   physics.
 //! * Blow is the vendor's full 3-stage sequence (`1022r`, 58 ms gap,
 //!   `10<t>Q`, then the per-nozzle pulse) — see
 //!   [`MachineRouter::head_blow`](smt_link::topology::MachineRouter::head_blow).
@@ -51,12 +56,13 @@ use smt_planner::fiducial::{
     align as align_fiducials, Alignment, AlignmentBounds, Fiducial, ScalePolicy,
 };
 use smt_vision::admin_store::{
-    load_top_nozzle_offset, resolve_placement_settings, save_placement_settings,
-    save_top_nozzle_offset, OffsetMethod, PlacementSettings, TopCamNozzleOffset,
+    load_top_nozzle_offset, resolve_placement_settings, save_camera_affine_calibration,
+    save_placement_settings, save_top_nozzle_offset, CameraAffineCalibration, OffsetMethod,
+    PlacementSettings, TopCamNozzleOffset,
 };
 use smt_vision::frame::{CancelToken, GrayFrame};
 use smt_vision::matcher::MatchOutcome;
-use smt_vision::nine_point::AffineFit;
+use smt_vision::nine_point::{fit_and_accept, AffineFit, CalibrationSample};
 use smt_vision::subpixel::{align_chip_subpixel, detect_fiducial_subpixel};
 use smt_vision::top_nozzle_cal::{
     build_pad_verify_overlay, click_to_center_gantry_delta, compute_feeder_nudge,
@@ -67,8 +73,9 @@ use smt_vision::top_nozzle_cal::{
 const Z_SETTLE_TOL_STEPS: i64 = 5;
 /// Z telemetry settle timeout for retract / pick / place confirmation.
 const Z_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Timeout for the `102w` retract confirmation: all fitted heads (1–8) must
-/// report their `z<n>` zero marker inside this window, or the XY move refuses.
+/// Timeout for the `102w` retract confirmation: the required heads (dirty
+/// set; the fitted set 1–8 when none descended yet) must report their `z<n>`
+/// zero marker inside this window, or the XY move refuses.
 const Z_ZERO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default hover clearance above the taught pick depth, in motor steps.
 /// A UI default in steps, not a measured machine fact (the Z scale in
@@ -117,7 +124,8 @@ pub struct AdminState {
     pub gantry_xy_mm: Mutex<(f64, f64)>,
     /// Whether all Z axes are known to be at zero (retracted). `false` at
     /// startup (unknown) and after any Z descend; set `true` only by a
-    /// `102w` retract confirmed with the fitted-set `z<n>` markers
+    /// `102w` retract confirmed with the required heads' `z<n>` markers
+    /// (dirty set; fitted set when none descended yet)
     /// ([`AdminState::ensure_z_retracted`]). A single-nozzle lift back to 0
     /// never sets it — it proves one axis, not twelve. When `true`,
     /// [`AdminState::safe_move_gantry_to`] skips the `102w` round-trip, so
@@ -346,6 +354,57 @@ pub struct TrialPlaceReq {
     pub inspect_after_place: bool,
 }
 
+/// `POST /api/admin/camera/{cam}/nine-point` — save a nine-point affine fit
+/// (persisted to SQLite and loaded into memory immediately).
+///
+/// Accepts exactly one of `samples` (nine 9-point samples, fitted here with
+/// `fit_and_accept`) or `fit` (a ready-made fit with its worst residual).
+#[derive(Debug, Deserialize)]
+pub struct NinePointSaveReq {
+    /// Optical centre in raw image pixels `(u, v)`.
+    pub optical_center_px: (f64, f64),
+    /// Acceptance bound in millimetres (worst residual).
+    pub bound_mm: f64,
+    /// Nine-point run: exactly 9 samples, fitted here with `fit_and_accept`.
+    #[serde(default)]
+    pub samples: Option<Vec<NinePointSampleDto>>,
+    /// Ready-made fit (6 coefficients + worst residual), saved as-is.
+    #[serde(default)]
+    pub fit: Option<ReadyFitDto>,
+}
+
+/// One nine-point sample: machine stop + matched image point.
+#[derive(Debug, Deserialize)]
+pub struct NinePointSampleDto {
+    /// Machine X at this stop, millimetres.
+    pub machine_x_mm: f64,
+    /// Machine Y at this stop, millimetres.
+    pub machine_y_mm: f64,
+    /// Where the target matched in the image, pixels (column).
+    pub pixel_u: f64,
+    /// Where the target matched in the image, pixels (row).
+    pub pixel_v: f64,
+}
+
+/// A ready-made affine fit with its worst residual.
+#[derive(Debug, Deserialize)]
+pub struct ReadyFitDto {
+    /// ∂x/∂u, millimetres per pixel.
+    pub a: f64,
+    /// ∂x/∂v, millimetres per pixel.
+    pub b: f64,
+    /// X translation, millimetres.
+    pub c: f64,
+    /// ∂y/∂u, millimetres per pixel.
+    pub d: f64,
+    /// ∂y/∂v, millimetres per pixel.
+    pub e: f64,
+    /// Y translation, millimetres.
+    pub f: f64,
+    /// Worst residual of this fit, millimetres.
+    pub max_residual_mm: f64,
+}
+
 /// Response for `POST /api/admin/stop-all`.
 #[derive(Debug, Serialize)]
 pub struct StopAllResp {
@@ -462,11 +521,18 @@ impl AdminState {
         self.persist_slot(&st)
     }
 
-    /// Lift one nozzle by relative `steps`, then confirm the axis settled at
-    /// `target_after` (absolute steps, `0` = home) on the `:6666` Z telemetry
-    /// stream. The caller must know the axis starts where the target math
-    /// assumes — every sequence here starts from Z = 0, re-established by the
-    /// `102w` interlock inside [`AdminState::safe_move_gantry_to`].
+    /// Descend one nozzle by relative `steps` (negative only), then confirm
+    /// the axis settled at `target_after` (absolute steps, `0` = home) on
+    /// the `:6666` Z telemetry stream. The caller must know the axis starts
+    /// where the target math assumes — every sequence here starts from Z = 0,
+    /// re-established by the `102w` interlock inside
+    /// [`AdminState::safe_move_gantry_to`].
+    ///
+    /// Positive `steps` are refused outright: `HeadMode::Code00`
+    /// relative/absolute is still unproven, and a positive step could drive
+    /// the nozzle into the top stop if Code00 is absolute. Retracts go
+    /// through [`AdminState::ensure_z_retracted`] (`102w`) instead — never
+    /// through a bare `-z_steps` negation here.
     ///
     /// A descend (`steps < 0`) or any failed move clears
     /// [`AdminState::z_retracted`]: the next XY move must re-run the `102w`
@@ -478,6 +544,12 @@ impl AdminState {
         steps: i64,
         target_after: i64,
     ) -> Result<(), String> {
+        if steps > 0 {
+            return Err(
+                "positive-step Z raise refused: HeadMode::Code00 relative/absolute is unproven — retract via ensure_z_retracted (102w) instead"
+                    .to_owned(),
+            );
+        }
         if steps < 0 {
             self.clear_z_retracted();
         }
@@ -508,11 +580,12 @@ impl AdminState {
     /// already known retracted ([`AdminState::z_retracted`]).
     ///
     /// The send (`102w` on `:2000`) is NOT fire-and-forget: the gantry must
-    /// not move until every fitted head (1–8) has answered with its `z<n>`
-    /// zero marker on `:6666` ([`MachineRouter::wait_z_zero_reached`]).
-    /// Heads 9–12 are empty and are never waited for. On success the flag
-    /// is set (the next XY move skips the round-trip); on any failure it is
-    /// cleared and the error is returned.
+    /// not move until every required head (dirty set; the fitted set 1–8
+    /// when none descended yet) has answered with its `z<n>` zero marker
+    /// on `:6666` ([`MachineRouter::wait_z_zero_reached`]). Heads 9–12 are
+    /// empty and are never waited for. On success the flag is set (the next
+    /// XY move skips the round-trip); on any failure it is cleared and the
+    /// error is returned.
     fn ensure_z_retracted(&self) -> Result<(), String> {
         let already = *self.z_retracted.lock().map_err(|_| "z-retract lock poisoned".to_owned())?;
         if already {
@@ -558,8 +631,9 @@ impl AdminState {
         self.router
             .set_head_valve(HeadValve::new(ValveBankId::Vacuum, nozzle), ValveSignal::CLOSED)
             .map_err(|e| format!("return-to-pocket vacuum close failed: {e:?}"))?;
-        self.lift_settled(nozzle, -pick_z_steps, 0)
-            .map_err(|e| format!("return-to-pocket retract failed: {e}"))
+        // The retract is absolute (`102w`): a positive-step lift is refused
+        // until the host test proves Code00 relative.
+        self.ensure_z_retracted().map_err(|e| format!("return-to-pocket retract failed: {e}"))
     }
 
     /// Guarded relative XY move on `ZMC303X` after retracting all Z axes to safe home (`102w`).
@@ -588,7 +662,7 @@ impl AdminState {
         }
 
         // Cross-controller safety interlock: retract ALL Z axes to safe home
-        // (`102w` on :2000, confirmed by the fitted heads' `z<n>` markers)
+        // (`102w` on :2000, confirmed by the required heads' `z<n>` markers)
         // before any ZMC XY motion — unless they are already known retracted
         // (micro-jogs / Click-to-Center on already-up nozzles skip the
         // round-trip). A zero-step lift on one head is NOT a retract and must
@@ -603,7 +677,9 @@ impl AdminState {
     /// `POST /api/admin/jog` — safe micro-jog for XY (`ZMC303X`) or per-nozzle Z/R (`:2000`).
     ///
     /// # Errors
-    /// Refuses unarmed sessions, out-of-bounds XY, or positive Z targets.
+    /// Refuses unarmed sessions, out-of-bounds XY, positive Z targets, or
+    /// positive-step Z raises (`HeadMode::Code00` relative/absolute is
+    /// unproven — retracts go through the `102w` path instead).
     pub fn handle_jog(&self, req: &JogReq) -> Result<(f64, f64), String> {
         let _op = self.require_armed_session()?;
         if !req.delta.is_finite() {
@@ -634,6 +710,17 @@ impl AdminState {
                 let curr = req.current_z_steps.unwrap_or(0);
                 #[allow(clippy::cast_possible_truncation)]
                 let delta_steps = req.delta.round() as i64;
+                // ⚠ A positive Z step is a raise, and HeadMode::Code00
+                // relative/absolute is still unproven: if Code00 is
+                // absolute, a positive step drives the nozzle into the top
+                // stop. Refuse outright until the host test proves Code00
+                // relative; retracts go through `ensure_z_retracted` (102w).
+                if delta_steps > 0 {
+                    return Err(
+                        "positive-step Z raise refused: HeadMode::Code00 relative/absolute is unproven — retract via the 102w path instead"
+                            .to_owned(),
+                    );
+                }
                 let next = curr.saturating_add(delta_steps);
                 if !PickDepth::z_step_within_ceiling(next, deepest, -1) {
                     return Err(format!("Z jog target {next} outside safe band [{deepest}, 0]"));
@@ -831,16 +918,18 @@ impl AdminState {
     /// operator wants to discard instead of placing).
     ///
     /// The held part rides the nozzle, so the sequence is: retract ALL Z to
-    /// zero first (with the fitted-set `z<n>` confirmation — the part rises
-    /// with the nozzle instead of dragging across the board), move to the
-    /// operator-chosen park point if one was given, then close the vacuum.
+    /// zero first (with the required heads' `z<n>` confirmation — the part
+    /// rises with the nozzle instead of dragging across the board), move to
+    /// the operator-chosen park point if one was given, then close the vacuum.
     /// The part drops from full Z height at the park point: park over a
     /// tray or bin, never over the board or a feeder. There is no taught
     /// Reject station on this machine — the operator chooses the point.
     ///
     /// ⚠ Vacuum polarity (`ValveSignal::CLOSED` here) is IL-derived and
-    /// unconfirmed on hardware; the 1-minute on-host test (`001k`, pump
-    /// `10188q`) must close it before the first verify-pick.
+    /// unconfirmed on hardware; the 1-minute on-host test (audio check
+    /// `10188k` vs `10188q` first — `k` = active, so `10188k` is pump ON —
+    /// then `001k` vs `001q` on nozzle 1 with the pump really on) must close
+    /// it before the first verify-pick.
     ///
     /// # Errors
     /// Refuses unarmed sessions and missing XY limits (when a park point
@@ -924,10 +1013,10 @@ impl AdminState {
             let _ = self.ensure_z_retracted();
             return Err(format!("pick Z descend failed: {e}"));
         }
-        if let Err(e) = self.lift_settled(nozzle, -pick.z_steps, 0) {
-            // Part is on the nozzle at unknown Z: retract absolutely, keep the
-            // vacuum (do not drop the part), report.
-            let _ = self.ensure_z_retracted();
+        // Retract is absolute (`102w`): a positive-step lift is refused until
+        // the host test proves Code00 relative. The vacuum stays open on
+        // failure (do not drop the part).
+        if let Err(e) = self.ensure_z_retracted() {
             return Err(format!("pick Z retract failed: {e}"));
         }
 
@@ -1117,6 +1206,115 @@ impl AdminState {
         save_placement_settings(&mut db, &s)
     }
 
+    /// `POST /api/admin/camera/{cam}/nine-point` — save a nine-point affine fit
+    /// (persisted to SQLite and loaded into memory immediately, so
+    /// click-to-center / stamp / verify-pad / trial-place work without a
+    /// restart).
+    ///
+    /// Accepts exactly one of `samples` (nine 9-point samples, fitted here
+    /// with `fit_and_accept`) or `fit` (a ready-made fit with its residual).
+    /// `bound_mm` is the acceptance bound in both forms: a samples fit must
+    /// explain its samples within it (else refused), a ready fit is stored
+    /// `validated` only when `max_residual_mm <= bound_mm`. An unvalidated
+    /// save is recorded but loads as absent and clears the in-memory fit, so
+    /// the service refuses honestly until a validated fit is saved.
+    ///
+    /// # Errors
+    /// Refuses unarmed sessions, unknown cameras, non-finite values, a
+    /// non-positive bound, a sample count other than nine, or a fit that
+    /// misses its bound.
+    pub fn handle_save_nine_point(
+        &self,
+        cam: &str,
+        req: &NinePointSaveReq,
+    ) -> Result<CameraAffineCalibration, String> {
+        let _op = self.require_armed_session()?;
+        let camera = match cam {
+            "top" => "top",
+            "bottom" => "bottom",
+            _ => return Err(format!("unknown camera {cam:?} (expected top|bottom)")),
+        };
+        if !req.bound_mm.is_finite() || req.bound_mm <= 0.0 {
+            return Err("bound_mm must be a positive finite number".to_owned());
+        }
+        if !req.optical_center_px.0.is_finite() || !req.optical_center_px.1.is_finite() {
+            return Err("optical_center_px must be finite".to_owned());
+        }
+        let (fit, max_residual_mm, validated) =
+            match (&req.samples, &req.fit) {
+                (Some(samples), None) => {
+                    if samples.len() != 9 {
+                        return Err(format!(
+                            "nine-point needs exactly 9 samples, got {}",
+                            samples.len()
+                        ));
+                    }
+                    let converted: Vec<CalibrationSample> = samples
+                        .iter()
+                        .map(|s| CalibrationSample {
+                            machine_x_mm: s.machine_x_mm,
+                            machine_y_mm: s.machine_y_mm,
+                            pixel_u: s.pixel_u,
+                            pixel_v: s.pixel_v,
+                        })
+                        .collect();
+                    if !converted.iter().all(|s| {
+                        s.machine_x_mm.is_finite()
+                            && s.machine_y_mm.is_finite()
+                            && s.pixel_u.is_finite()
+                            && s.pixel_v.is_finite()
+                    }) {
+                        return Err("nine-point samples must be finite".to_owned());
+                    }
+                    let (fit, residuals) = fit_and_accept(&converted, req.bound_mm)
+                        .map_err(|e| format!("nine-point fit refused: {e:?}"))?;
+                    (fit, residuals.max_mm, true)
+                }
+                (None, Some(ready)) => {
+                    let coeffs = [ready.a, ready.b, ready.c, ready.d, ready.e, ready.f];
+                    if !coeffs.iter().all(|v| v.is_finite()) {
+                        return Err("fit coefficients must be finite".to_owned());
+                    }
+                    if !ready.max_residual_mm.is_finite() || ready.max_residual_mm < 0.0 {
+                        return Err("max_residual_mm must be >= 0 and finite".to_owned());
+                    }
+                    let fit = AffineFit {
+                        a: ready.a,
+                        b: ready.b,
+                        c: ready.c,
+                        d: ready.d,
+                        e: ready.e,
+                        f: ready.f,
+                    };
+                    (fit, ready.max_residual_mm, ready.max_residual_mm <= req.bound_mm)
+                }
+                _ => return Err(
+                    "nine-point needs exactly one of samples (9-point run) or fit (ready-made fit)"
+                        .to_owned(),
+                ),
+            };
+        let record = CameraAffineCalibration {
+            camera: camera.to_owned(),
+            fit,
+            optical_center_px: req.optical_center_px,
+            max_residual_mm,
+            validated,
+            updated_at_unix_ms: now_unix_ms(),
+        };
+        {
+            let mut db = self.db.lock().map_err(|_| "db lock poisoned".to_owned())?;
+            save_camera_affine_calibration(&mut db, &record).map_err(|e| e.to_string())?;
+        }
+        // Load into memory immediately so click-center / stamp / verify-pad /
+        // trial-place work without a restart. An unvalidated save clears the
+        // slot: the next restart would load it as absent, so the session must
+        // refuse honestly right away too.
+        let slot = if camera == "top" { &self.top_affine } else { &self.bottom_affine };
+        let mut guard = slot.lock().map_err(|_| "affine lock poisoned".to_owned())?;
+        *guard = if validated { Some((fit, req.optical_center_px)) } else { None };
+        Ok(record)
+    }
+
     /// `POST /api/admin/place/trial-place` (`试贴`) — single-part pick -> bottom vision align ->
     /// guarded negative-Z place -> optional immediate `TopMark` post-place visual inspection.
     ///
@@ -1186,9 +1384,10 @@ impl AdminState {
             let _ = self.ensure_z_retracted();
             return Err(format!("pick Z descend failed: {e}"));
         }
-        // Retract to safe Z before moving to bottom camera.
-        if let Err(e) = self.lift_settled(nozzle, -pick.z_steps, 0) {
-            let _ = self.ensure_z_retracted();
+        // Retract to safe Z before moving to bottom camera — absolute
+        // (`102w`), never a positive-step lift (Code00 relative/absolute
+        // unproven).
+        if let Err(e) = self.ensure_z_retracted() {
             return Err(format!("pick Z retract failed: {e}"));
         }
 
@@ -1269,7 +1468,9 @@ impl AdminState {
             }
         }
 
-        if let Err(e) = self.lift_settled(nozzle, -place_z_steps, 0) {
+        // Retract is absolute (`102w`): a positive-step lift is refused until
+        // the host test proves Code00 relative.
+        if let Err(e) = self.ensure_z_retracted() {
             return Err(format!(
                 "part placed but place Z retract failed: {e} (nozzle may still be down on the part)"
             ));
@@ -1305,7 +1506,8 @@ mod tests {
     use smt_link::topology::MachineTopology;
     use smt_link::udp::MachineLink;
     use smt_vision::admin_store::{
-        migrate_to_v3, save_top_nozzle_offset, OffsetMethod, TopCamNozzleOffset,
+        load_camera_affine_calibration, migrate_to_v3, save_top_nozzle_offset, OffsetMethod,
+        TopCamNozzleOffset,
     };
 
     static STORE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1313,7 +1515,10 @@ mod tests {
     /// Serialises tests that bind the fixed local `:6666` status port
     /// (`MachineLink::connect`): parallel tests would collide with
     /// `AddrInUse`. The guard is held for the whole test, because the link
-    /// lives that long.
+    /// lives that long. It only serialises within this test binary — cargo
+    /// runs binaries in parallel, so another binary (e.g. smt-link's
+    /// topology tests) may hold `:6666` at the same time; `test_state`
+    /// retries briefly on `AddrInUse` instead of panicking.
     static LINK_LOCK: Mutex<()> = Mutex::new(());
 
     /// A throwaway store file (unique per call; the caller removes it after the test).
@@ -1335,8 +1540,25 @@ mod tests {
     /// must keep alive for the whole test.
     fn test_state() -> (AdminState, std::path::PathBuf, std::sync::MutexGuard<'static, ()>) {
         let link_guard = LINK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let link = MachineLink::connect(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(127, 0, 0, 1))
-            .expect("loopback link connects");
+        // Another test binary (e.g. smt-link's topology tests) may hold the
+        // fixed `:6666` status port right now — cargo runs binaries in
+        // parallel and LINK_LOCK only serialises within this process. Retry
+        // briefly on AddrInUse instead of panicking on the transient clash;
+        // any other error is a real failure.
+        let mut link = None;
+        for _ in 0..40 {
+            match MachineLink::connect(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(127, 0, 0, 1)) {
+                Ok(l) => {
+                    link = Some(l);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("loopback link connects: {e}"),
+            }
+        }
+        let link = link.expect("loopback link connects (port 6666 stayed busy)");
         let router = Arc::new(
             MachineRouter::new(MachineTopology::TwoBoardVendorGantry, Arc::new(link), None)
                 .expect("router builds"),
@@ -1471,7 +1693,16 @@ mod tests {
             })
             .unwrap_err();
         assert!(err.contains("outside safe band"), "{err}");
-        // Positive target: passes the old one-sided check, refused here.
+        remove_store_files(&path);
+    }
+
+    #[test]
+    fn jog_z_refuses_positive_step_raise_until_code00_is_proven() {
+        let (state, path, _link_guard) = test_state();
+        arm(&state);
+        // Positive target from home: refused by the Code00 guard before the
+        // band check — a positive step is a raise, and relative/absolute is
+        // unproven.
         let err = state
             .handle_jog(&JogReq {
                 axis: "z".to_owned(),
@@ -1481,7 +1712,19 @@ mod tests {
                 current_z_steps: Some(0),
             })
             .unwrap_err();
-        assert!(err.contains("outside safe band"), "{err}");
+        assert!(err.contains("positive-step"), "{err}");
+        // A raise from below home that lands inside the band is refused too:
+        // it is still a positive step while Code00 is unproven.
+        let err = state
+            .handle_jog(&JogReq {
+                axis: "z".to_owned(),
+                delta: 50.0,
+                head_id: Some(1),
+                deepest_safe_z_steps: Some(-60),
+                current_z_steps: Some(-100),
+            })
+            .unwrap_err();
+        assert!(err.contains("positive-step"), "{err}");
         remove_store_files(&path);
     }
 
@@ -1639,6 +1882,124 @@ mod tests {
         arm(&state);
         let _report = state.stop_all();
         assert!(state.require_armed_session().is_err());
+        remove_store_files(&path);
+    }
+
+    #[test]
+    fn save_nine_point_samples_fits_and_loads_into_memory() {
+        let (state, path, _link_guard) = test_state();
+        arm(&state);
+        {
+            let mut db = state.db.lock().unwrap();
+            migrate_to_v3(&mut db).unwrap();
+        }
+        // A 3x3 grid around (-200, -150) mm, exact affine a = e = 0.016 with
+        // centre (1536, 1024) px: machine = 0.016 * pixel - 224.576 / -166.384.
+        let mut samples = Vec::new();
+        for mx in [-201.0, -200.0, -199.0] {
+            for my in [-151.0, -150.0, -149.0] {
+                samples.push(NinePointSampleDto {
+                    machine_x_mm: mx,
+                    machine_y_mm: my,
+                    pixel_u: (mx + 224.576) / 0.016,
+                    pixel_v: (my + 166.384) / 0.016,
+                });
+            }
+        }
+        let saved = state
+            .handle_save_nine_point(
+                "top",
+                &NinePointSaveReq {
+                    optical_center_px: (1536.0, 1024.0),
+                    bound_mm: 0.05,
+                    samples: Some(samples),
+                    fit: None,
+                },
+            )
+            .expect("exact grid fits within 0.05 mm");
+        assert!(saved.validated);
+        assert!(saved.max_residual_mm < 1e-6, "residual: {}", saved.max_residual_mm);
+        assert!((saved.fit.a - 0.016).abs() < 1e-6);
+        assert!((saved.fit.e - 0.016).abs() < 1e-6);
+        // Loaded into memory immediately: click-to-center no longer refuses
+        // on a missing affine.
+        assert!(state.top_affine.lock().unwrap().is_some());
+        // And persisted: a fresh load from the store returns the same row.
+        let db = state.db.lock().unwrap();
+        let loaded = load_camera_affine_calibration(&db, "top").unwrap().expect("saved row");
+        assert_eq!(loaded, saved);
+        drop(db);
+        remove_store_files(&path);
+    }
+
+    #[test]
+    fn save_nine_point_ready_fit_over_bound_is_recorded_but_not_loaded() {
+        let (state, path, _link_guard) = test_state();
+        arm(&state);
+        {
+            let mut db = state.db.lock().unwrap();
+            migrate_to_v3(&mut db).unwrap();
+        }
+        let saved = state
+            .handle_save_nine_point(
+                "bottom",
+                &NinePointSaveReq {
+                    optical_center_px: (640.0, 480.0),
+                    bound_mm: 0.05,
+                    samples: None,
+                    fit: Some(ReadyFitDto {
+                        a: 0.016,
+                        b: 0.0,
+                        c: 0.0,
+                        d: 0.0,
+                        e: 0.016,
+                        f: 0.0,
+                        max_residual_mm: 0.5,
+                    }),
+                },
+            )
+            .expect("over-bound ready fit is recorded, not refused");
+        assert!(!saved.validated);
+        assert_eq!(saved.max_residual_mm, 0.5);
+        // Recorded in the store, but loads as absent in memory.
+        assert!(state.bottom_affine.lock().unwrap().is_none());
+        let db = state.db.lock().unwrap();
+        let loaded = load_camera_affine_calibration(&db, "bottom").unwrap().expect("saved row");
+        assert_eq!(loaded, saved);
+        drop(db);
+        remove_store_files(&path);
+    }
+
+    #[test]
+    fn save_nine_point_refuses_bad_requests() {
+        let (state, path, _link_guard) = test_state();
+        arm(&state);
+        {
+            let mut db = state.db.lock().unwrap();
+            migrate_to_v3(&mut db).unwrap();
+        }
+        let req = NinePointSaveReq {
+            optical_center_px: (1536.0, 1024.0),
+            bound_mm: 0.05,
+            samples: None,
+            fit: None,
+        };
+        assert!(state.handle_save_nine_point("top", &req).unwrap_err().contains("exactly one of"));
+        let err = state.handle_save_nine_point("side", &req).unwrap_err();
+        assert!(err.contains("unknown camera"), "{err}");
+        // Eight samples, not nine.
+        let samples: Vec<NinePointSampleDto> = (0..8)
+            .map(|i| NinePointSampleDto {
+                machine_x_mm: f64::from(i),
+                machine_y_mm: 0.0,
+                pixel_u: f64::from(i),
+                pixel_v: 0.0,
+            })
+            .collect();
+        let err = state
+            .handle_save_nine_point("top", &NinePointSaveReq { samples: Some(samples), ..req })
+            .unwrap_err();
+        assert!(err.contains("exactly 9 samples"), "{err}");
         remove_store_files(&path);
     }
 }

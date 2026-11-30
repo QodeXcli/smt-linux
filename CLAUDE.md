@@ -479,9 +479,12 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
     that **clears** them. The missing `101r` is unaffected and is still the lead.
   - **Three unnamed gantry outputs**: `10185q`, `10186k`, `10187q`, sent at the start of
     every placement cycle, in no band and in no valve family.
-  - ⚠ **The pump's state contradicts itself between two vendor buttons.** `复位` sends
-    `10188q` (on); `手动启动` sends `10188k` (off). Both are asserted in tests so neither
-    can be quietly tidied to match the other.
+  - ⚠ **Pump polarity (IL reading, unconfirmed on hardware).** `复位` sends
+    `10188q` (off — reset switches the pump off); `手动启动` sends `10188k`
+    (on). Pneumatics are active-low (`k` = active, §10.36); an earlier
+    reading of this list had the two backwards (the `真空泵打开` caption
+    misreading). Both datagrams are asserted in tests so neither can be
+    quietly tidied to match the other.
   - **Machine-state gates.** `smt_app::gates` checks the plan and the data; the vendor also
     refuses to start a run on eleven facts about the machine *now* (homed, not already
     running, not paused, both links up, no limit alarm, not mid-reset). ⚠ Named in

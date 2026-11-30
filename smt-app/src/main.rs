@@ -82,6 +82,8 @@ enum Command {
     /// bottom streams, snapshots, nozzle auto-centering, UDP LED control, plus
     /// the Admin Teach panel at `GET /admin` (`/api/admin/*`). Needs
     /// `--features mvs-ffi,zmc-ffi` and both vendor SDKs on the machine host.
+    /// Binds `127.0.0.1:8082` by default; `--bind 0.0.0.0` opens it to the
+    /// LAN (the admin API has no authentication, so that must be explicit).
     /// XY limits and the bottom-camera station are operator-supplied: without
     /// `--x-min/--x-max/--y-min/--y-max` all admin XY motion refuses; without
     /// `--bottom-cam-x/--bottom-cam-y` verify-pick and trial-place refuse.
@@ -89,6 +91,9 @@ enum Command {
         /// HTTP port.
         #[arg(long, default_value_t = 8082)]
         port: u16,
+        /// HTTP bind address (loopback by default; see the variant docs).
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: std::net::Ipv4Addr,
         /// Gantry board IPv4 (LED + feeders).
         #[arg(long, default_value = "192.168.1.116")]
         gantry_ip: std::net::Ipv4Addr,
@@ -290,6 +295,7 @@ fn main() -> ExitCode {
     // it bypasses the config/report flow entirely.
     if let Command::CameraService {
         port,
+        bind,
         gantry_ip,
         head_ip,
         zmc_ip,
@@ -304,6 +310,7 @@ fn main() -> ExitCode {
     {
         return run_camera_service(
             *port,
+            *bind,
             *gantry_ip,
             *head_ip,
             *zmc_ip,
@@ -340,8 +347,10 @@ fn main() -> ExitCode {
 
 /// Run the dual-camera MJPEG service (both vendor SDKs present).
 #[cfg(all(feature = "mvs-ffi", feature = "zmc-ffi"))]
+#[allow(clippy::too_many_arguments)]
 fn run_camera_service(
     port: u16,
+    bind: std::net::Ipv4Addr,
     gantry_ip: std::net::Ipv4Addr,
     head_ip: std::net::Ipv4Addr,
     zmc_ip: std::net::Ipv4Addr,
@@ -389,6 +398,7 @@ fn run_camera_service(
         }
     };
     let config = smt_app::camera_service::CameraServiceConfig {
+        bind,
         port,
         gantry_ip,
         head_ip,
@@ -408,8 +418,10 @@ fn run_camera_service(
 
 /// The `camera-service` subcommand without the vendor features: refuse clearly.
 #[cfg(not(all(feature = "mvs-ffi", feature = "zmc-ffi")))]
+#[allow(clippy::too_many_arguments)]
 fn run_camera_service(
     _port: u16,
+    _bind: std::net::Ipv4Addr,
     _gantry_ip: std::net::Ipv4Addr,
     _head_ip: std::net::Ipv4Addr,
     _zmc_ip: std::net::Ipv4Addr,

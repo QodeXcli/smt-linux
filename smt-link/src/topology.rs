@@ -15,7 +15,7 @@
 //!   datagram can never reach the wrong board.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -161,6 +161,15 @@ pub struct MachineRouter {
     /// `wait_z_telemetry_settled` error return — the wait refuses the move,
     /// and the invalidation is a separate, deliberate step by the executor.
     bounce_latched: AtomicBool,
+    /// Heads that descended (negative Z steps) since the last confirmed
+    /// `102w` retract, as a bitmask (bit `n - 1` = head `n`).
+    /// [`MachineRouter::wait_z_zero_reached`] waits only for these heads'
+    /// `z<n>` markers: an axis that never moved may never re-send its
+    /// marker, and head 5 has no nozzle while 7/8 are masked, so demanding
+    /// all eight after a single-nozzle descend would false-timeout. A fresh
+    /// router (no descend yet) has an empty mask and falls back to the full
+    /// fitted set.
+    dirty_heads: AtomicU16,
 }
 
 impl MachineRouter {
@@ -177,7 +186,13 @@ impl MachineRouter {
         if topology == MachineTopology::ThreeControllerZmc303x && zmc.is_none() {
             return Err(TopologyError::MissingZmcController);
         }
-        Ok(Self { topology, udp, zmc, bounce_latched: AtomicBool::new(false) })
+        Ok(Self {
+            topology,
+            udp,
+            zmc,
+            bounce_latched: AtomicBool::new(false),
+            dirty_heads: AtomicU16::new(0),
+        })
     }
 
     /// Drain a latched feeder-bounce event (`jt`): returns `true` once per
@@ -248,6 +263,17 @@ impl MachineRouter {
     ///
     /// Identical in both topologies — the head board always owns `Z1..Z12` and `R1..R12`.
     ///
+    /// A negative `steps` (descend) marks the head dirty, so the next `102w`
+    /// retract waits for this head's `z<n>` marker (see
+    /// [`MachineRouter::wait_z_zero_reached`]). The bit is set BEFORE sending:
+    /// a failed send leaves the axis position unknown, so the next retract
+    /// must still wait for the marker rather than assume the descend never
+    /// happened.
+    ///
+    /// Positive `steps` (raise) are only valid while `Code00` is known
+    /// relative — that is still unproven on this machine, so callers must
+    /// use `ensure_z_retracted` (the `102w` path) for retracts instead.
+    ///
     /// # Errors
     /// [`TopologyError::UdpIo`] on socket or short-write failure.
     pub fn head_lift_steps(
@@ -256,6 +282,9 @@ impl MachineRouter {
         nozzle: NozzleIndex,
         steps: i64,
     ) -> Result<(), TopologyError> {
+        if steps < 0 {
+            self.dirty_heads.fetch_or(1u16 << (nozzle.get() - 1), Ordering::SeqCst);
+        }
         let payload = encode_head(mode, HeadTarget::Lift(nozzle), steps);
         self.udp.send_raw(ControllerId::Head, &payload).map_err(TopologyError::UdpIo)
     }
@@ -314,7 +343,8 @@ impl MachineRouter {
     /// This is the safe-Z interlock before any ZMC XY motion: no nozzle may be
     /// down while the gantry moves. The send alone proves nothing about where
     /// the axes are — the caller must confirm the retract with
-    /// [`MachineRouter::wait_z_zero_reached`] (fitted heads 1–8) before moving.
+    /// [`MachineRouter::wait_z_zero_reached`] (the required heads — dirty set,
+    /// or the fitted set 1–8 when none descended yet) before moving.
     /// A `head_lift_steps` call with `0` steps is NOT a retract (it moves
     /// nothing); only `102w` retracts.
     ///
@@ -491,12 +521,21 @@ impl MachineRouter {
     ///
     /// This is the confirmation for the safe-Z interlock: `102w` is one
     /// datagram and proves nothing on its own — the gantry must not move
-    /// until every fitted Z axis has reported home. The single-value
+    /// until every required Z axis has reported home. The single-value
     /// `z,<pulses>,s` stream ([`MachineRouter::wait_z_telemetry_settled`])
     /// cannot confirm a retract-all: it follows one axis, not twelve.
     ///
-    /// Only heads 1–8 are waited for. Heads 9–12 are empty and the board may
-    /// never send `z9`…`z12`; demanding them would time out every move.
+    /// Only the heads that descended since the last confirmed retract are
+    /// waited for (`dirty_heads` bitmask, set by
+    /// [`MachineRouter::head_lift_steps`] on any negative Z step). An
+    /// already-zero axis may never re-send its marker, and head 5 has no
+    /// nozzle while 7/8 are masked, so demanding all eight after a
+    /// single-nozzle descend would false-timeout on every move. A fresh
+    /// router (no descend yet — e.g. startup) has an empty mask and falls
+    /// back to the full fitted set 1–8. Heads 9–12 are empty and are never
+    /// waited for. A confirmed wait clears exactly the required bits; any
+    /// other dirty bit was set by a descend this wait did not cover, so it
+    /// stays and the next retract waits for it.
     ///
     /// ⚠ Open on-host question: exactly how many `z<n>` markers `102w`
     /// returns — in particular whether an already-zero axis re-sends its
@@ -508,21 +547,29 @@ impl MachineRouter {
     /// hardware limit (`x+`/`x-`/`y+`/`y-`) or feeder bounce (`jt`) arrives
     /// during the wait.
     pub fn wait_z_zero_reached(&self, timeout: Duration) -> Result<Vec<u8>, String> {
+        let fitted_mask: u16 = (1u16 << FITTED_NOZZLE_COUNT) - 1;
+        let dirty = self.dirty_heads.load(Ordering::SeqCst) & fitted_mask;
+        let required_mask = if dirty != 0 { dirty } else { fitted_mask };
+        let required: Vec<u8> =
+            (1..=FITTED_NOZZLE_COUNT).filter(|h| required_mask & (1u16 << (h - 1)) != 0).collect();
         let deadline = Instant::now() + timeout;
-        let mut seen = [false; FITTED_NOZZLE_COUNT as usize];
+        let mut seen_mask: u16 = 0;
         let mut buf = [0u8; 128];
 
         while Instant::now() < deadline {
-            if seen.iter().all(|&b| b) {
-                return Ok((1..=FITTED_NOZZLE_COUNT).collect());
+            if (seen_mask & required_mask) == required_mask {
+                // Confirmed: clear exactly the required bits.
+                self.dirty_heads.fetch_and(!required_mask, Ordering::SeqCst);
+                return Ok(required);
             }
             match self.udp.recv_from(&mut buf) {
                 Ok((n, _who)) => {
                     let slice = buf.get(..n).unwrap_or(&[]);
                     match parse_inbound(slice) {
                         Some(Inbound::ZeroReached(idx)) => {
-                            if let Some(slot) = seen.get_mut(idx.get() as usize - 1) {
-                                *slot = true;
+                            let head = idx.get();
+                            if (1..=FITTED_NOZZLE_COUNT).contains(&head) {
+                                seen_mask |= 1u16 << (head - 1);
                             }
                             // Heads 9–12 are empty: their markers, if any
                             // arrive, are ignored, never waited for.
@@ -551,15 +598,14 @@ impl MachineRouter {
                 Err(e) => return Err(format!("UDP recv error: {e}")),
             }
         }
-        let missing: Vec<u8> = seen
-            .iter()
-            .enumerate()
-            .filter(|(_, reached)| !**reached)
-            .map(|(i, _)| i as u8 + 1)
+        let missing: Vec<u8> = (1..=FITTED_NOZZLE_COUNT)
+            .filter(|h| {
+                required_mask & (1u16 << (h - 1)) != 0 && seen_mask & (1u16 << (h - 1)) == 0
+            })
             .collect();
         Err(format!(
             "102w retract not confirmed: zero markers missing for heads {missing:?} \
-             (fitted set 1–8; heads 9–12 are empty and never waited for)"
+             (required {required:?} of the fitted set 1–8; heads 9–12 are empty and never waited for)"
         ))
     }
 }
@@ -664,5 +710,111 @@ mod tests {
         let _ = handle.join();
         assert!(err.contains("[8]"), "{err}");
         assert!(err.contains("1–8"), "{err}");
+    }
+
+    #[test]
+    fn zero_reached_waits_only_for_dirty_heads() {
+        if !udp_send_works() {
+            return;
+        }
+        let link =
+            match MachineLink::connect(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(127, 0, 0, 1)) {
+                Ok(link) => Arc::new(link),
+                Err(_) => return, // status port busy — a shared runner holds it
+            };
+        let router =
+            MachineRouter::new(MachineTopology::TwoBoardVendorGantry, link, None).expect("builds");
+
+        // Only nozzle 1 descended. The send may fail in this sandbox — the
+        // dirty bit is set before sending, so the wait still proves the
+        // bitmask logic.
+        let _ =
+            router.head_lift_steps(HeadMode::Code00, NozzleIndex::new(1).expect("head 1"), -100);
+
+        // The board answers 102w with only z1: heads 2–8 never moved and
+        // never re-send their markers. That must confirm the retract.
+        let sender = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 1), 0)).expect("sender binds");
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = sender.send_to(b"z1", (Ipv4Addr::new(127, 0, 0, 1), 6666));
+        });
+        let confirmed = router
+            .wait_z_zero_reached(Duration::from_secs(5))
+            .expect("only the dirty head must be waited for");
+        let _ = handle.join();
+        assert_eq!(confirmed, vec![1], "only head 1 descended");
+    }
+
+    #[test]
+    fn zero_reached_timeout_names_only_the_dirty_missing_heads() {
+        if !udp_send_works() {
+            return;
+        }
+        let link =
+            match MachineLink::connect(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(127, 0, 0, 1)) {
+                Ok(link) => Arc::new(link),
+                Err(_) => return, // status port busy — a shared runner holds it
+            };
+        let router =
+            MachineRouter::new(MachineTopology::TwoBoardVendorGantry, link, None).expect("builds");
+
+        // Heads 1 and 3 descended; only z1 arrives.
+        let _ =
+            router.head_lift_steps(HeadMode::Code00, NozzleIndex::new(1).expect("head 1"), -100);
+        let _ =
+            router.head_lift_steps(HeadMode::Code00, NozzleIndex::new(3).expect("head 3"), -100);
+
+        let sender = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 1), 0)).expect("sender binds");
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = sender.send_to(b"z1", (Ipv4Addr::new(127, 0, 0, 1), 6666));
+        });
+        let err = router
+            .wait_z_zero_reached(Duration::from_millis(300))
+            .expect_err("head 3 missing, the wait must refuse");
+        let _ = handle.join();
+        assert!(err.contains("[3]"), "{err}");
+        assert!(!err.contains("[2]") && !err.contains("[4]"), "only dirty heads are named: {err}");
+    }
+
+    #[test]
+    fn zero_reached_clears_dirty_bits_on_a_confirmed_retract() {
+        if !udp_send_works() {
+            return;
+        }
+        let link =
+            match MachineLink::connect(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(127, 0, 0, 1)) {
+                Ok(link) => Arc::new(link),
+                Err(_) => return, // status port busy — a shared runner holds it
+            };
+        let router =
+            MachineRouter::new(MachineTopology::TwoBoardVendorGantry, link, None).expect("builds");
+
+        let _ =
+            router.head_lift_steps(HeadMode::Code00, NozzleIndex::new(1).expect("head 1"), -100);
+
+        // z1 arrives → confirmed, and the dirty bit clears. The next wait
+        // (no new descend) falls back to the full fitted set: z1 alone must
+        // no longer confirm it.
+        let sender = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 1), 0)).expect("sender binds");
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = sender.send_to(b"z1", (Ipv4Addr::new(127, 0, 0, 1), 6666));
+        });
+        let confirmed =
+            router.wait_z_zero_reached(Duration::from_secs(5)).expect("z1 confirms the retract");
+        let _ = handle.join();
+        assert_eq!(confirmed, vec![1]);
+
+        let sender = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 1), 0)).expect("sender binds");
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = sender.send_to(b"z1", (Ipv4Addr::new(127, 0, 0, 1), 6666));
+        });
+        let err = router
+            .wait_z_zero_reached(Duration::from_millis(300))
+            .expect_err("dirty bits cleared: the next wait needs the full fitted set");
+        let _ = handle.join();
+        assert!(err.contains("[2, 3, 4, 5, 6, 7, 8]"), "{err}");
     }
 }

@@ -2,6 +2,7 @@
 //! چون CUDA/GPU در دسترس نیست، این مسیر فقط CPU است.
 
 use opencv::core::{Mat, Rect};
+use rayon::prelude::*;
 use crate::shape::{ShapeModel, TrainParams, FindParams, MatchResult, ShapeError, GradientFeature};
 
 // در نسخه واقعی از cxx استفاده می‌شود. اینجا اسکلت کامل آمده است.
@@ -44,19 +45,22 @@ pub fn find_native(
         Rect::new(0, 0, image.cols(), image.rows())
     });
 
-    let mut results = Vec::new();
-    for model in models {
-        // شبیه‌سازی یک تطبیق موفق در مرکز ROI
-        results.push(MatchResult {
-            x: (search.x + search.width / 2) as f64,
-            y: (search.y + search.height / 2) as f64,
-            angle: 0.0,
-            scale: 1.0,
-            score: 0.82,
-            model_id: model.id.clone(),
-            residual: Some(0.4),
-        });
-    }
+    // موازی‌سازی با Rayon روی مدل‌ها (CPU-only)
+    let mut results: Vec<MatchResult> = models
+        .par_iter()
+        .filter_map(|model| {
+            // شبیه‌سازی تطبیق (در نسخه واقعی اینجا محاسبات سنگین هر مدل انجام می‌شود)
+            Some(MatchResult {
+                x: (search.x + search.width / 2) as f64,
+                y: (search.y + search.height / 2) as f64,
+                angle: 0.0,
+                scale: 1.0,
+                score: 0.82,
+                model_id: model.id.clone(),
+                residual: Some(0.4),
+            })
+        })
+        .collect();
 
     // فیلتر بر اساس min_score
     results.retain(|r| r.score >= params.min_score);

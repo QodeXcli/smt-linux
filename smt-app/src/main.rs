@@ -79,8 +79,12 @@ enum Command {
     /// a refusal.
     Run,
     /// Dual-camera MJPEG service replacing `camera_service.py` (port 8082): top +
-    /// bottom streams, snapshots, nozzle auto-centering, UDP LED control. Needs
+    /// bottom streams, snapshots, nozzle auto-centering, UDP LED control, plus
+    /// the Admin Teach panel at `GET /admin` (`/api/admin/*`). Needs
     /// `--features mvs-ffi,zmc-ffi` and both vendor SDKs on the machine host.
+    /// XY limits and the bottom-camera station are operator-supplied: without
+    /// `--x-min/--x-max/--y-min/--y-max` all admin XY motion refuses; without
+    /// `--bottom-cam-x/--bottom-cam-y` verify-pick and trial-place refuse.
     CameraService {
         /// HTTP port.
         #[arg(long, default_value_t = 8082)]
@@ -94,6 +98,27 @@ enum Command {
         /// ZMC303X IPv4 (topology router backend).
         #[arg(long, default_value = "192.168.0.11")]
         zmc_ip: std::net::Ipv4Addr,
+        /// SQLite store for the feeder bank + v3 admin tables.
+        #[arg(long, default_value = "calibration.db")]
+        store: std::path::PathBuf,
+        /// Machine XY workspace soft limits, mm — all four or none.
+        #[arg(long, allow_hyphen_values = true)]
+        x_min: Option<f64>,
+        /// Machine XY workspace soft limits, mm — all four or none.
+        #[arg(long, allow_hyphen_values = true)]
+        x_max: Option<f64>,
+        /// Machine XY workspace soft limits, mm — all four or none.
+        #[arg(long, allow_hyphen_values = true)]
+        y_min: Option<f64>,
+        /// Machine XY workspace soft limits, mm — all four or none.
+        #[arg(long, allow_hyphen_values = true)]
+        y_max: Option<f64>,
+        /// Gantry X where a nozzle sits over the BottomComponent camera — both or neither.
+        #[arg(long, allow_hyphen_values = true)]
+        bottom_cam_x: Option<f64>,
+        /// Gantry Y where a nozzle sits over the BottomComponent camera — both or neither.
+        #[arg(long, allow_hyphen_values = true)]
+        bottom_cam_y: Option<f64>,
     },
     /// Feeder<->nozzle calibration: `diagnose` and `apply` run anywhere; the
     /// teach commands move real hardware and need `--features mvs-ffi,zmc-ffi`
@@ -263,8 +288,29 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     // The camera service is a long-lived server, not a report-producing command:
     // it bypasses the config/report flow entirely.
-    if let Command::CameraService { port, gantry_ip, head_ip, zmc_ip } = &cli.command {
-        return run_camera_service(*port, *gantry_ip, *head_ip, *zmc_ip);
+    if let Command::CameraService {
+        port,
+        gantry_ip,
+        head_ip,
+        zmc_ip,
+        store,
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        bottom_cam_x,
+        bottom_cam_y,
+    } = &cli.command
+    {
+        return run_camera_service(
+            *port,
+            *gantry_ip,
+            *head_ip,
+            *zmc_ip,
+            store.clone(),
+            (*x_min, *x_max, *y_min, *y_max),
+            (*bottom_cam_x, *bottom_cam_y),
+        );
     }
     // Calibration likewise bypasses the config/report flow (it has its own
     // job/store inputs); `diagnose` and `apply` need no hardware at all.
@@ -299,8 +345,58 @@ fn run_camera_service(
     gantry_ip: std::net::Ipv4Addr,
     head_ip: std::net::Ipv4Addr,
     zmc_ip: std::net::Ipv4Addr,
+    store: std::path::PathBuf,
+    xy: (Option<f64>, Option<f64>, Option<f64>, Option<f64>),
+    bottom_cam: (Option<f64>, Option<f64>),
 ) -> ExitCode {
-    let config = smt_app::camera_service::CameraServiceConfig { port, gantry_ip, head_ip, zmc_ip };
+    // Validate the operator-supplied geometry before opening any hardware:
+    // limits all-or-none with min < max; bottom station both-or-neither and
+    // inside the limits when limits are set.
+    let xy_limits_mm = match xy {
+        (Some(xmin), Some(xmax), Some(ymin), Some(ymax)) => {
+            if !(xmin < xmax && ymin < ymax) {
+                eprintln!("smt camera-service: --x-min must be < --x-max and --y-min < --y-max");
+                return ExitCode::from(2);
+            }
+            Some(((xmin, xmax), (ymin, ymax)))
+        }
+        (None, None, None, None) => None,
+        _ => {
+            eprintln!(
+                "smt camera-service: --x-min/--x-max/--y-min/--y-max must be given together (or not at all)"
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let bottom_cam_center_xy_mm = match bottom_cam {
+        (Some(x), Some(y)) => {
+            if let Some(((xmin, xmax), (ymin, ymax))) = xy_limits_mm {
+                if !(x >= xmin && x <= xmax && y >= ymin && y <= ymax) {
+                    eprintln!(
+                        "smt camera-service: --bottom-cam-x/--bottom-cam-y must lie inside the XY limits"
+                    );
+                    return ExitCode::from(2);
+                }
+            }
+            Some((x, y))
+        }
+        (None, None) => None,
+        _ => {
+            eprintln!(
+                "smt camera-service: --bottom-cam-x and --bottom-cam-y must be given together (or not at all)"
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let config = smt_app::camera_service::CameraServiceConfig {
+        port,
+        gantry_ip,
+        head_ip,
+        zmc_ip,
+        store,
+        xy_limits_mm,
+        bottom_cam_center_xy_mm,
+    };
     match smt_app::camera_service::run(config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -317,6 +413,9 @@ fn run_camera_service(
     _gantry_ip: std::net::Ipv4Addr,
     _head_ip: std::net::Ipv4Addr,
     _zmc_ip: std::net::Ipv4Addr,
+    _store: std::path::PathBuf,
+    _xy: (Option<f64>, Option<f64>, Option<f64>, Option<f64>),
+    _bottom_cam: (Option<f64>, Option<f64>),
 ) -> ExitCode {
     eprintln!(
         "smt camera-service: this binary was built without --features mvs-ffi,zmc-ffi. \

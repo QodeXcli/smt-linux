@@ -16,6 +16,11 @@
 //! * LED control `/api/camera/light?cam=upper|lower|both&state=0|1` through the
 //!   [`MachineRouter`](smt_link::topology::MachineRouter) (`1025q/k` on head `:2000`,
 //!   `10190q/k` on gantry `:1000`), and `/status` + `/health` JSON.
+//! * Admin Teach panel at `GET /admin` (`webui/admin-teach.html`) with the
+//!   `/api/admin/*` endpoints from [`crate::admin_api`]: armed-session motion
+//!   (jog, click-to-center, nozzle stamp calibration, feeder dry-hover /
+//!   verify-pick / auto-nudge, board fiducials, dry-verify, trial-place) and
+//!   unconditional `POST /api/admin/stop-all`. See the safety section below.
 //!
 //! # Deliberate deviations from the Python prototype
 //!
@@ -39,27 +44,43 @@
 //!
 //! # ⚠ Safety
 //!
-//! This service streams pixels and switches LEDs. It commands **no motion**: the
-//! only router method it ever calls is `set_camera_led`. The ZMC driver is opened
-//! only so the router can be constructed in the fitted topology; no jog, lift or
-//! rotate path exists in this module.
+//! This service streams pixels and switches LEDs — and, through the Admin Teach
+//! API (`/api/admin/*`, panel at `GET /admin`), it now also **moves the machine**
+//! (gantry jogs, Z lifts, valve opens, trial-place). That motion is gated behind
+//! an armed operator session (`POST /api/admin/session/arm` with an explicit
+//! acknowledgement of `SafetyResidual::AS_BUILT`) with a 15-minute idle deadman,
+//! and every Z bound is the two-sided check `deepest_safe_z_steps <= target <= 0`.
+//! `POST /api/admin/stop-all` bypasses the session, cancels the token, fans stop
+//! out to all three controllers, and disarms. The admin API has **no
+//! authentication**: it binds `0.0.0.0:8082` and is LAN-only by deployment — never
+//! expose this port beyond the machine's own network. See
+//! `docs/SAFETY-RESIDUALS.md` 2026-11-30 before opening it to anyone.
 
 use std::collections::HashMap;
 use std::io;
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use rusqlite::Connection;
+use smt_calibration::bank_store::BankStore;
 use smt_contract::time::TimePoint;
 use smt_link::topology::{MachineRouter, MachineTopology};
 use smt_link::udp::MachineLink;
+use smt_vision::admin_store::{migrate_to_v3, PlacementSettings};
 use smt_vision::camera::CameraId;
-use smt_vision::frame::{GrayFrame, PixelCamera};
+use smt_vision::frame::{CancelToken, GrayFrame, PixelCamera};
 use smt_vision_ffi::MvsCamera;
 use smt_zmc_ffi::{ZmcConfig, ZmcDriver};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+use crate::admin_api::{
+    AdminState, ArmSessionReq, BoardFiducialAlignReq, ClickCenterReq, DryHoverReq, FeederNudgeReq,
+    JogReq, PartReleaseReq, StampCalibrateReq, TrialPlaceReq, VerifyPadReq, VerifyPickReq,
+};
 
 /// Default HTTP port (same as `camera_service.py`).
 pub const DEFAULT_PORT: u16 = 8082;
@@ -93,8 +114,16 @@ const TIP_MAX_AREA: usize = 50_000;
 const TIP_MAX_CENTER_DIST_PX: f64 = 180.0;
 const TIP_ALIGNED_UM: f64 = 15.0;
 
+/// Maximum POST body accepted by the admin API (64 KiB — JSON DTOs only).
+const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
+/// Maximum total request bytes (headers + body) read before refusing.
+const MAX_REQUEST_BYTES: usize = 72 * 1024;
+/// Maximum age of a camera frame an admin handler may act on (stamp-calibrate,
+/// verify-pick, trial-place). Stale or absent frames refuse outright.
+const ADMIN_FRAME_MAX_AGE: Duration = Duration::from_secs(2);
+
 /// Service configuration (CLI flags).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CameraServiceConfig {
     /// HTTP port.
     pub port: u16,
@@ -104,6 +133,14 @@ pub struct CameraServiceConfig {
     pub head_ip: Ipv4Addr,
     /// ZMC303X IPv4 (topology router backend).
     pub zmc_ip: Ipv4Addr,
+    /// SQLite store for the feeder bank + v3 admin tables (`calibration.db`).
+    pub store: PathBuf,
+    /// Machine XY workspace soft limits, when configured. `None` refuses all
+    /// admin XY motion — no default envelope is invented.
+    pub xy_limits_mm: Option<((f64, f64), (f64, f64))>,
+    /// Gantry XY where a nozzle sits over the `BottomComponent` camera, when
+    /// taught. `None` refuses verify-pick and trial-place.
+    pub bottom_cam_center_xy_mm: Option<(f64, f64)>,
 }
 
 impl Default for CameraServiceConfig {
@@ -113,6 +150,9 @@ impl Default for CameraServiceConfig {
             gantry_ip: DEFAULT_GANTRY_IP,
             head_ip: DEFAULT_HEAD_IP,
             zmc_ip: DEFAULT_ZMC_IP,
+            store: PathBuf::from("calibration.db"),
+            xy_limits_mm: None,
+            bottom_cam_center_xy_mm: None,
         }
     }
 }
@@ -151,6 +191,10 @@ struct CameraSlot {
     calib_frame: Option<Arc<Vec<u8>>>,
     /// Latest tip measurement (bottom camera only).
     offset: NozzleOffset,
+    /// Latest raw `Mono8` frame + arrival time, for the admin handlers
+    /// (stamp-calibrate, verify-pick, trial-place). Frames older than
+    /// [`ADMIN_FRAME_MAX_AGE`] are refused by the dispatcher.
+    raw: Option<(Arc<GrayFrame>, Instant)>,
 }
 
 /// Shared service state.
@@ -594,9 +638,11 @@ fn capture_loop(id: CameraId, state: Arc<RwLock<SharedState>>, stop: Arc<AtomicB
             match camera.grab_fresh_frame(1, now) {
                 Ok(frame) => {
                     frames += 1;
-                    let (preview, calib, offset) = render_frame(id, &frame);
+                    let raw_frame = Arc::new(frame);
+                    let (preview, calib, offset) = render_frame(id, &raw_frame);
                     let mut st = write_state(&state);
                     let slot = slot_mut(&mut st, id);
+                    slot.raw = Some((Arc::clone(&raw_frame), Instant::now()));
                     if let Some(jpeg) = preview {
                         slot.frame = Some(Arc::new(jpeg));
                     }
@@ -684,40 +730,120 @@ fn slot(state: &SharedState, id: CameraId) -> &CameraSlot {
     }
 }
 
+/// Latest raw frame for `id`, if one arrived within `max_age`. Admin handlers
+/// act on pixels, so a stale or absent frame refuses instead of measuring on
+/// minutes-old light.
+fn fresh_frame(
+    state: &RwLock<SharedState>,
+    id: CameraId,
+    max_age: Duration,
+) -> Option<Arc<GrayFrame>> {
+    let st = read_state(state);
+    match &slot(&st, id).raw {
+        Some((frame, at)) if at.elapsed() <= max_age => Some(Arc::clone(frame)),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HTTP server (hand-rolled; the service has no web framework dependency)
 // ---------------------------------------------------------------------------
+
+/// Read one complete HTTP request: headers, then exactly `Content-Length`
+/// body bytes (0 for GET). Bodies are capped at [`MAX_REQUEST_BODY_BYTES`];
+/// anything larger is refused before it is read in full.
+async fn read_http_request(stream: &mut TcpStream) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut scratch = [0u8; 8192];
+    loop {
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            let head_end = pos + 4;
+            let content_length = parse_content_length(buf.get(..head_end).unwrap_or(&[]));
+            if content_length > MAX_REQUEST_BODY_BYTES {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "body too large"));
+            }
+            if buf.len() >= head_end + content_length {
+                let mut body = buf.split_off(head_end);
+                body.truncate(content_length);
+                return Ok((buf, body));
+            }
+        }
+        if buf.len() >= MAX_REQUEST_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "request too large"));
+        }
+        let n = stream.read(&mut scratch).await?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed"));
+        }
+        buf.extend_from_slice(scratch.get(..n).unwrap_or(&[]));
+    }
+}
+
+/// First offset of `needle` in `haystack`, if any.
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// `Content-Length` from a header block (0 when absent or unparsable — GETs).
+fn parse_content_length(head: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(head);
+    for line in text.lines().skip(1) {
+        let lower = line.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("content-length:") {
+            if let Ok(n) = rest.trim().parse::<usize>() {
+                return n;
+            }
+        }
+    }
+    0
+}
 
 /// Handle one connection: parse the request line, route, write the response.
 async fn handle_conn(
     mut stream: TcpStream,
     state: Arc<RwLock<SharedState>>,
     router: Arc<MachineRouter>,
+    admin: Arc<AdminState>,
     stop: Arc<AtomicBool>,
 ) {
-    let mut buf = [0u8; 8192];
-    let n = match stream.read(&mut buf).await {
-        Ok(0) | Err(_) => return,
-        Ok(n) => n,
+    let (head, body) = match read_http_request(&mut stream).await {
+        Ok(r) => r,
+        Err(_) => {
+            let _ =
+                write_response(&mut stream, 413, "text/plain", b"Request Too Large", true).await;
+            return;
+        }
     };
-    let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
-    let mut lines = req.lines();
+    let head_str = String::from_utf8_lossy(&head);
+    let mut lines = head_str.lines();
     let Some(first) = lines.next() else { return };
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("/");
-    if method != "GET" {
-        let _ = write_response(&mut stream, 405, "text/plain", b"Method Not Allowed", true).await;
-        return;
-    }
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (target, None),
     };
+    if method == "POST" && path.starts_with("/api/admin/") {
+        handle_admin(&mut stream, &state, &admin, path, &body).await;
+        return;
+    }
+    if method != "GET" {
+        let _ = write_response(&mut stream, 405, "text/plain", b"Method Not Allowed", true).await;
+        return;
+    }
     match path {
         "/health" => {
             let body = b"OK";
             let _ = write_response(&mut stream, 200, "text/plain", body, true).await;
+        }
+        "/admin" => {
+            // Single-file industrial panel, compiled into the binary so the host
+            // needs no runtime file path for it.
+            let html = include_str!("../webui/admin-teach.html");
+            let _ =
+                write_response(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes(), true)
+                    .await;
         }
         "/status" => {
             let body = status_json(&state);
@@ -823,6 +949,152 @@ async fn handle_conn(
     }
 }
 
+/// Route one `POST /api/admin/*` request. Admin handlers block on UDP and
+/// sleeps, so they run on a blocking thread; fresh camera frames are
+/// snapshotted (cheap `Arc` clones) on the async side first.
+async fn handle_admin(
+    stream: &mut TcpStream,
+    state: &Arc<RwLock<SharedState>>,
+    admin: &Arc<AdminState>,
+    path: &str,
+    body: &[u8],
+) {
+    let admin = Arc::clone(admin);
+    let path = path.to_owned();
+    let body = body.to_vec();
+    let top_frame = fresh_frame(state, CameraId::TopMark, ADMIN_FRAME_MAX_AGE);
+    let bottom_frame = fresh_frame(state, CameraId::BottomComponent, ADMIN_FRAME_MAX_AGE);
+    let result = tokio::task::spawn_blocking(move || {
+        dispatch_admin(&admin, &path, &body, top_frame.as_deref(), bottom_frame.as_deref())
+    })
+    .await;
+    match result {
+        Ok(Ok(json)) => {
+            let _ =
+                write_response(stream, 200, "application/json", json.to_string().as_bytes(), true)
+                    .await;
+        }
+        Ok(Err(e)) => {
+            let body = serde_json::json!({"error": e});
+            let _ =
+                write_response(stream, 400, "application/json", body.to_string().as_bytes(), true)
+                    .await;
+        }
+        Err(e) => {
+            let body = serde_json::json!({"error": format!("admin handler task failed: {e}")});
+            let _ =
+                write_response(stream, 500, "application/json", body.to_string().as_bytes(), true)
+                    .await;
+        }
+    }
+}
+
+/// Synchronous admin dispatcher: path → DTO → [`AdminState`] handler → JSON.
+/// Every arm returns `Ok(json)` on success (HTTP 200) or `Err(message)` on
+/// refusal (HTTP 400); the response field names are exactly what
+/// `webui/admin-teach.html` reads.
+fn dispatch_admin(
+    admin: &AdminState,
+    path: &str,
+    body: &[u8],
+    top_frame: Option<&GrayFrame>,
+    bottom_frame: Option<&GrayFrame>,
+) -> Result<serde_json::Value, String> {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    match segs.as_slice() {
+        ["api", "admin", "session", "arm"] => {
+            let req: ArmSessionReq =
+                serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+            admin.arm_session(&req)?;
+            Ok(serde_json::json!({"ok": true}))
+        }
+        ["api", "admin", "session", "disarm"] => {
+            admin.disarm_session();
+            Ok(serde_json::json!({"ok": true}))
+        }
+        ["api", "admin", "stop-all"] => {
+            let resp = admin.stop_all();
+            serde_json::to_value(resp).map_err(|e| e.to_string())
+        }
+        ["api", "admin", "jog"] => {
+            let req: JogReq = serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+            let (x, y) = admin.handle_jog(&req)?;
+            Ok(serde_json::json!({"gantry_xy_mm": [x, y]}))
+        }
+        ["api", "admin", "click-center"] => {
+            let req: ClickCenterReq =
+                serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+            let (x, y) = admin.handle_click_center(&req)?;
+            Ok(serde_json::json!({"gantry_xy_mm": [x, y]}))
+        }
+        ["api", "admin", "nozzle", head, "stamp-calibrate"] => {
+            let head_id: u8 = head.parse().map_err(|_| format!("bad head id: {head}"))?;
+            let req: StampCalibrateReq =
+                serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+            if req.head_id != head_id {
+                return Err("head_id in path and body differ".to_owned());
+            }
+            let off = admin.handle_stamp_calibrate(&req, top_frame)?;
+            serde_json::to_value(off).map_err(|e| e.to_string())
+        }
+        ["api", "admin", "feeder", slot, "dry-hover"] => {
+            let slot: u8 = slot.parse().map_err(|_| format!("bad feeder slot: {slot}"))?;
+            let req: DryHoverReq =
+                serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+            let resp = admin.handle_dry_hover(slot, &req)?;
+            serde_json::to_value(resp).map_err(|e| e.to_string())
+        }
+        ["api", "admin", "feeder", slot, "verify-pick"] => {
+            let slot: u8 = slot.parse().map_err(|_| format!("bad feeder slot: {slot}"))?;
+            let req: VerifyPickReq =
+                serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+            let resp = admin.handle_verify_pick(slot, &req, bottom_frame)?;
+            serde_json::to_value(resp).map_err(|e| e.to_string())
+        }
+        ["api", "admin", "feeder", slot, "nudge"] => {
+            let slot: u8 = slot.parse().map_err(|_| format!("bad feeder slot: {slot}"))?;
+            let req: FeederNudgeReq =
+                serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+            let (x, y) = admin.handle_feeder_nudge(slot, &req)?;
+            Ok(serde_json::json!({"pick_xy_mm": [x, y]}))
+        }
+        ["api", "admin", "part", "release"] => {
+            let req: PartReleaseReq =
+                serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+            let resp = admin.handle_part_release(&req)?;
+            serde_json::to_value(resp).map_err(|e| e.to_string())
+        }
+        ["api", "admin", "board", "fiducials", "align"] => {
+            let req: BoardFiducialAlignReq =
+                serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+            let (aln, max_res_um) = admin.handle_board_fiducial_align(&req)?;
+            Ok(serde_json::json!({
+                "rotation_deg": aln.rotation_correction_deg(),
+                "max_residual_um": max_res_um,
+            }))
+        }
+        ["api", "admin", "place", "verify-pad"] => {
+            let req: VerifyPadReq =
+                serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+            let resp = admin.handle_verify_pad(&req)?;
+            serde_json::to_value(resp).map_err(|e| e.to_string())
+        }
+        ["api", "admin", "place", "settings"] => {
+            let settings: PlacementSettings =
+                serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+            admin.handle_save_placement_settings(settings)?;
+            Ok(serde_json::json!({"ok": true}))
+        }
+        ["api", "admin", "place", "trial-place"] => {
+            let req: TrialPlaceReq =
+                serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+            let (x, y, a) = admin.handle_trial_place(&req, bottom_frame)?;
+            Ok(serde_json::json!({"pad_xy_mm": [x, y], "target_angle_deg": a}))
+        }
+        _ => Err(format!("unknown admin route: {path}")),
+    }
+}
+
 /// Parse a `a=b&c=d` query string (no percent-decoding needed for our parameters).
 fn parse_query(query: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
@@ -847,6 +1119,8 @@ async fn write_response(
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        413 => "Request Too Large",
+        500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "OK",
@@ -951,6 +1225,48 @@ pub fn run(config: CameraServiceConfig) -> Result<(), String> {
     rt.block_on(serve(config))
 }
 
+/// Build the Admin Teach state from the store + router. The feeder bank and
+/// the v3 admin tables live in one SQLite store (`config.store`, default
+/// `calibration.db`): [`BankStore::open`] runs the v1 → v3 migration, and the
+/// second connection re-runs v3 idempotently. Nine-point affine fits start
+/// unset here — `nine_point` must run first; there is no loading path yet.
+fn build_admin_state(
+    config: &CameraServiceConfig,
+    router: Arc<MachineRouter>,
+) -> Result<Arc<AdminState>, String> {
+    let bank_store = BankStore::open(&config.store)
+        .map_err(|e| format!("calibration store open failed: {e}"))?;
+    let bank = bank_store.load_bank().map_err(|e| format!("feeder bank load failed: {e}"))?;
+    let mut db =
+        Connection::open(&config.store).map_err(|e| format!("admin store open failed: {e}"))?;
+    db.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| format!("admin store busy_timeout failed: {e}"))?;
+    migrate_to_v3(&mut db).map_err(|e| format!("admin store v3 migration failed: {e}"))?;
+    let gantry_xy_mm = match router.gantry_position_mm() {
+        Ok(xy) => xy,
+        Err(e) => {
+            eprintln!("camera-service: gantry position unknown ({e:?}); starting at (0, 0)");
+            (0.0, 0.0)
+        }
+    };
+    Ok(Arc::new(AdminState {
+        router,
+        cancel: CancelToken::new(),
+        feeders: Mutex::new(bank),
+        bank_store: Mutex::new(bank_store),
+        db: Mutex::new(db),
+        session: Mutex::new(None),
+        top_affine: Mutex::new(None),
+        bottom_affine: Mutex::new(None),
+        gantry_xy_mm: Mutex::new(gantry_xy_mm),
+        z_retracted: Mutex::new(false),
+        active_board_alignment: Mutex::new(None),
+        xy_limits_mm: config.xy_limits_mm,
+        bottom_cam_center_xy_mm: config.bottom_cam_center_xy_mm,
+        max_single_nudge_mm: 0.50,
+    }))
+}
+
 async fn serve(config: CameraServiceConfig) -> Result<(), String> {
     // The router owns the LED path: gantry UDP for the lower LED, head UDP for the
     // upper LED, ZMC303X as the motion backend of the fitted topology. Opening the
@@ -968,6 +1284,7 @@ async fn serve(config: CameraServiceConfig) -> Result<(), String> {
         )
         .map_err(|e| format!("topology router failed: {e:?}"))?,
     );
+    let admin = build_admin_state(&config, Arc::clone(&router))?;
     let state = Arc::new(RwLock::new(SharedState::default()));
     let stop = Arc::new(AtomicBool::new(false));
 
@@ -994,9 +1311,10 @@ async fn serve(config: CameraServiceConfig) -> Result<(), String> {
                     Ok((stream, _)) => {
                         let state = Arc::clone(&state);
                         let router = Arc::clone(&router);
+                        let admin = Arc::clone(&admin);
                         let stop = Arc::clone(&stop);
                         tokio::spawn(async move {
-                            handle_conn(stream, state, router, stop).await;
+                            handle_conn(stream, state, router, admin, stop).await;
                         });
                     }
                     Err(e) => {

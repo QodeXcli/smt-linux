@@ -34,6 +34,13 @@ pub mod report;
 #[cfg(all(feature = "mvs-ffi", feature = "zmc-ffi"))]
 pub mod camera_service;
 
+/// Enterprise Admin Teach & Verify API (`/api/admin/*` on port 8082): armed-session
+/// motion endpoints for nozzle calibration, feeder teach, board fiducials and
+/// trial-place. Only compiled with `--features mvs-ffi,zmc-ffi`, next to the
+/// camera service it drives. See `docs/SAFETY-RESIDUALS.md` 2026-11-30 first.
+#[cfg(all(feature = "mvs-ffi", feature = "zmc-ffi"))]
+pub mod admin_api;
+
 /// Feeder↔nozzle calibration (`smt calibrate`). `diagnose` and `apply` run
 /// anywhere; the teach commands need `--features mvs-ffi,zmc-ffi`.
 pub mod calibrate;

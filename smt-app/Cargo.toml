@@ -29,6 +29,9 @@ smt-vision-ffi = { path = "../smt-vision-ffi", optional = true }
 smt-zmc-ffi    = { path = "../smt-zmc-ffi", optional = true }
 tokio          = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"], optional = true }
 jpeg-encoder   = { version = "0.7", optional = true }
+# Admin Teach API only (`--features mvs-ffi,zmc-ffi`): the SQLite store behind the
+# feeder bank and the v3 admin tables. Same crate/version as smt-vision uses.
+rusqlite       = { version = "0.32", features = ["bundled"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4.5.61", features = ["derive"] }
@@ -43,8 +46,10 @@ default = []
 mvs-ffi = [
     "dep:smt-vision-ffi",
     "dep:smt-vision",
+    "smt-vision/sqlite-store",
     "dep:tokio",
     "dep:jpeg-encoder",
+    "dep:rusqlite",
 ]
 # ZMC303X motion driver (topology router backend).
 zmc-ffi = ["dep:smt-zmc-ffi"]

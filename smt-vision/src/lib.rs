@@ -49,6 +49,12 @@ pub mod pipeline;
 pub mod settings;
 pub mod sprocket;
 pub mod subpixel;
+pub mod top_nozzle_cal;
+
+/// SQLite schema v3 extensions for Admin Teach & Verify (offsets, placement
+/// settings, board fiducial runs). Only with `sqlite-store`; see `admin_store.rs`.
+#[cfg(feature = "sqlite-store")]
+pub mod admin_store;
 
 pub mod async_runtime;
 pub mod ffi;

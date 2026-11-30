@@ -451,7 +451,13 @@ async fn tokio_calibrates_top_and_bottom_cameras_in_parallel() {
         ),
     ];
 
-    let results = mgr.calibrate_parallel(jobs, Duration::from_secs(5)).await.unwrap();
+    // ⚠ 15 s, not 5 s: the full AF sweep (coarse 40 + fine 4 over z 400..750)
+    // on synthetic frames costs ~5 s per camera in debug builds — pure-Rust
+    // pixel loops, no SIMD, on a shared-CPU VM — so a 5 s bound flakes at the
+    // boundary (BottomComponent timed out on 2 of 3 runs). The timeout guards
+    // against a hung calibration, not against a slow one; 15 s keeps the
+    // guard while giving the sweep headroom. Library behaviour is unchanged.
+    let results = mgr.calibrate_parallel(jobs, Duration::from_secs(15)).await.unwrap();
     let top = results.get(&CameraId::TopMark).expect("TopMark calibration result");
     let bottom =
         results.get(&CameraId::BottomComponent).expect("BottomComponent calibration result");

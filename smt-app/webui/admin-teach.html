@@ -1,0 +1,679 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin Teach — smt camera-service</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #14161a; color: #e8e8e8; font: 14px/1.45 system-ui, sans-serif; }
+  header { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 12px;
+    padding: 10px 14px; background: #1d2026; border-bottom: 2px solid #333; }
+  header h1 { font-size: 17px; margin: 0; flex: 1; }
+  header h1 small { color: #999; font-weight: normal; }
+  #stopAll { background: #c00; color: #fff; border: 3px solid #ff5a5a; font-size: 18px; font-weight: 800;
+    padding: 10px 22px; border-radius: 8px; cursor: pointer; letter-spacing: 1px; }
+  #stopAll:hover { background: #e00; }
+  #sessionState { font-weight: 700; padding: 6px 10px; border-radius: 6px; background: #333; }
+  #sessionState.armed { background: #14532d; color: #a7f3c7; }
+  main { padding: 12px; display: grid; grid-template-columns: repeat(auto-fit, minmax(430px, 1fr)); gap: 12px; }
+  section { background: #1d2026; border: 1px solid #333; border-radius: 8px; padding: 12px; }
+  section h2 { margin: 0 0 10px; font-size: 15px; border-bottom: 1px solid #333; padding-bottom: 6px; }
+  section h2 span { color: #888; font-size: 12px; font-weight: normal; }
+  label { display: inline-block; margin: 4px 8px 4px 0; color: #bbb; font-size: 13px; }
+  input, select { background: #111; color: #eee; border: 1px solid #555; border-radius: 4px; padding: 5px 7px; font-size: 13px; }
+  input[type=number] { width: 90px; }
+  input[type=text] { width: 130px; }
+  button { background: #2b6cb0; color: #fff; border: 1px solid #4299e1; border-radius: 5px;
+    padding: 6px 12px; font-size: 13px; cursor: pointer; margin: 3px 4px 3px 0; }
+  button:hover { background: #3182ce; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.danger { background: #7b1d1d; border-color: #c53030; }
+  button.ok { background: #276749; border-color: #38a169; }
+  .row { margin: 6px 0; }
+  .out { background: #111; border: 1px solid #333; border-radius: 5px; padding: 8px; margin-top: 8px;
+    font-family: ui-monospace, monospace; font-size: 12.5px; white-space: pre-wrap; word-break: break-word;
+    min-height: 20px; }
+  .out.err { border-color: #c53030; color: #feb2b2; }
+  .warn { background: #3a2f00; border: 1px solid #a68b00; color: #ffe98a; border-radius: 5px; padding: 8px; font-size: 12.5px; margin: 8px 0; }
+  .imgwrap { position: relative; overflow: auto; max-height: 480px; background: #000; border: 1px solid #333; border-radius: 4px; }
+  .imgwrap img { display: block; width: 100%; }
+  .imgwrap canvas.overlay { position: absolute; left: 0; top: 0; pointer-events: none; }
+  .imgwrap svg.rings { position: absolute; left: 0; top: 0; pointer-events: none; }
+  .imgwrap svg.rings circle { fill: none; stroke: #22d3ee; stroke-width: 1; opacity: .85; }
+  .imgwrap svg.rings text { fill: #22d3ee; font-size: 11px; font-family: ui-monospace, monospace; }
+  .camgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .camgrid .imgwrap { max-height: 320px; }
+  .camlabel { font-size: 12px; color: #aaa; margin: 4px 0; }
+  .jogpad { display: grid; grid-template-columns: repeat(3, 64px); gap: 4px; align-items: center; }
+  .jogpad button { margin: 0; padding: 8px 0; }
+  table.marks { border-collapse: collapse; width: 100%; margin: 6px 0; }
+  table.marks th, table.marks td { border: 1px solid #444; padding: 4px; text-align: left; font-size: 12.5px; }
+  table.marks input { width: 78px; }
+  #log { grid-column: 1 / -1; max-height: 220px; overflow: auto; }
+  #log .out { max-height: 180px; overflow: auto; }
+  .mono { font-family: ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Admin Teach <small>smt camera-service :8082 — ZMC303X + :1000 + :2000</small></h1>
+  <span id="sessionState">NOT ARMED</span>
+  <button id="stopAll" title="Unconditional stop: cancels the token, fans stop out to all three controllers, disarms the session.">■ STOP ALL</button>
+</header>
+
+<main>
+  <!-- ============ SESSION ============ -->
+  <section id="sec-session">
+    <h2>1 · Teach session <span>motion refuses until armed</span></h2>
+    <div class="warn">⚠ Arming acknowledges the standing safety residuals: single-channel E-stop
+      needing a human hand, no EDM, no guard interlock, no STM32 travel limits.
+      Session auto-disarms after 15 min idle. STOP ALL bypasses the session.</div>
+    <div class="row">
+      <label>Operator <input type="text" id="operatorId" placeholder="name / badge"></label>
+      <label><input type="checkbox" id="ackSafety"> I acknowledge SafetyResidual::AS_BUILT</label>
+    </div>
+    <div class="row">
+      <button id="btnArm" class="ok">Arm session</button>
+      <button id="btnDisarm">Disarm</button>
+    </div>
+    <div class="out" id="outSession">—</div>
+  </section>
+
+  <!-- ============ CAMERAS ============ -->
+  <section id="sec-cams">
+    <h2>2 · Cameras <span>click TopMark to Click-to-Center · rings are 10/25/50/100 µm on the calib zoom</span></h2>
+    <div class="row">
+      <label>Top zoom
+        <select id="topZoom">
+          <option value="1">1×</option><option value="2">2×</option><option value="4">4×</option>
+        </select></label>
+      <button id="btnLightTop">Top LED toggle</button>
+      <button id="btnLightBottom">Bottom LED toggle</button>
+      <span class="mono" id="gantryReadout">gantry (—, —) mm · Z 0 steps</span>
+    </div>
+    <div class="camlabel">TopMark (MV-CB060-10GM-S-W · DA6699970) — click = Click-to-Center, or stamp / fiducial pick when armed by the buttons below</div>
+    <div class="imgwrap" id="topWrap">
+      <img id="imgTop" src="/stream/top" alt="top camera">
+      <canvas class="overlay" id="padOverlay"></canvas>
+    </div>
+    <div class="camgrid">
+      <div>
+        <div class="camlabel">BottomComponent (MV-CU013-A0UM · DA5607758)</div>
+        <div class="imgwrap"><img id="imgBottom" src="/stream/bottom" alt="bottom camera"></div>
+      </div>
+      <div>
+        <div class="camlabel">Calib zoom — nozzle centre + µm rings</div>
+        <div class="imgwrap" id="calibWrap">
+          <img id="imgCalib" src="/stream/calib" alt="calibration zoom">
+          <svg class="rings" id="ringsSvg" width="100%" height="100%">
+            <circle id="ring10" cx="50%" cy="50%" r="0"/><circle id="ring25" cx="50%" cy="50%" r="0"/>
+            <circle id="ring50" cx="50%" cy="50%" r="0"/><circle id="ring100" cx="50%" cy="50%" r="0"/>
+            <text id="ringLbl" x="52%" y="48%">10 / 25 / 50 / 100 µm</text>
+          </svg>
+        </div>
+      </div>
+    </div>
+    <div class="out" id="outCam">Click the TopMark image to centre the gantry on that pixel.</div>
+  </section>
+
+  <!-- ============ JOG ============ -->
+  <section id="sec-jog">
+    <h2>3 · Jog <span>XY on ZMC303X (102w safe-Z first) · Z/R on :2000</span></h2>
+    <div class="warn">⚠ The Z readout below is tracked <b>client-side</b> in this page — there is no
+      encoder read behind it. It resets to 0 after any XY move (the safe-Z interlock
+      retracts all Z to 0 first). Treat it as an operator aid, not a measurement.</div>
+    <div class="row">
+      <div class="jogpad">
+        <span></span><button data-jog="y" data-delta="1">Y+1</button><span></span>
+        <button data-jog="x" data-delta="-1">X−1</button><button id="btnJogHome">⌂ 0,0</button><button data-jog="x" data-delta="1">X+1</button>
+        <span></span><button data-jog="y" data-delta="-1">Y−1</button><span></span>
+      </div>
+      <label>Step mm <select id="jogStep"><option>0.1</option><option selected>1</option><option>10</option></select></label>
+    </div>
+    <div class="row">
+      <label>Head <select id="jogHead"></select></label>
+      <label>Deepest safe Z (steps, ≤ 0) <input type="number" id="jogDeepest" value="-600"></label>
+      <label>Current Z (steps) <span class="mono" id="currentZReadout">0</span></label>
+    </div>
+    <div class="row">
+      <button data-jogz="-100">Z−100</button><button data-jogz="-50">Z−50</button><button data-jogz="-10">Z−10</button>
+      <button data-jogz="10">Z+10</button><button data-jogz="50">Z+50</button><button data-jogz="100">Z+100</button>
+    </div>
+    <div class="row">
+      <button data-jogr="-100">R−100</button><button data-jogr="-10">R−10</button>
+      <button data-jogr="10">R+10</button><button data-jogr="100">R+100</button>
+    </div>
+    <div class="out" id="outJog">—</div>
+  </section>
+
+  <!-- ============ NOZZLE STAMP ============ -->
+  <section id="sec-nozzle">
+    <h2>4 · Nozzle stamp calibration <span>TopMark → Nozzle[1..12]</span></h2>
+    <div class="row">
+      <label>Head <select id="stampHead"></select></label>
+      <label>Stamp gantry X <input type="number" step="0.01" id="stampX" value="0"></label>
+      <label>Y <input type="number" step="0.01" id="stampY" value="0"></label>
+    </div>
+    <div class="row">
+      <label>View gantry X <input type="number" step="0.01" id="viewX" value="0"></label>
+      <label>Y <input type="number" step="0.01" id="viewY" value="0"></label>
+      <label>Expected dot radius px <input type="number" id="stampRadius" value="24"></label>
+    </div>
+    <div class="row">
+      <button id="btnStampAuto">Stamp-calibrate (auto-detect dot)</button>
+      <button id="btnStampManual">Pick dot on image…</button>
+      <span class="mono" id="stampManualReadout"></span>
+    </div>
+    <div class="out" id="outStamp">Stamp a dot with the nozzle, move TopMark over it, calibrate. Repeatability target &lt; 20 µm.</div>
+  </section>
+
+  <!-- ============ FEEDER ============ -->
+  <section id="sec-feeder">
+    <h2>5 · Feeder teach <span>dry-hover · verify-pick · auto-nudge</span></h2>
+    <div class="row">
+      <label>Slot <input type="number" id="feederSlot" value="16" min="1" max="80"></label>
+      <label>Expected part <input type="text" id="feederPart" value="C0201/0.1uf"></label>
+      <label>Head <select id="feederHead"></select></label>
+    </div>
+    <div class="row">
+      <label>Hover clearance (steps above pick depth) <input type="number" id="dryHoverClearance" value="200"></label>
+      <button id="btnDryHover">Dry-hover (no pick)</button>
+      <button id="btnVerifyPick">Verify-pick (bottom proof)</button>
+    </div>
+    <div class="row">
+      <label>Park X <input type="number" step="0.01" id="releaseParkX" placeholder="—"></label>
+      <label>Park Y <input type="number" step="0.01" id="releaseParkY" placeholder="—"></label>
+      <button id="btnReleasePark">Use gantry XY</button>
+      <button id="btnRelease" class="danger">Release held part</button>
+    </div>
+    <div class="warn">⚠ Release drops the part from full Z height at the park point — park over a
+      tray or bin, never over the board or a feeder. Leave the park point empty to
+      release in place. There is no taught Reject station on this machine.</div>
+    <div class="row">
+      <label>Bottom dx µm <input type="number" step="0.1" id="nudgeDx" value="0"></label>
+      <label>dy µm <input type="number" step="0.1" id="nudgeDy" value="0"></label>
+      <label>Pick angle° <input type="number" step="0.1" id="nudgePickA" value="0"></label>
+      <label>Inspect angle° <input type="number" step="0.1" id="nudgeInspA" value="0"></label>
+      <button id="btnNudge">Auto-nudge (≤ 0.50 mm)</button>
+    </div>
+    <div class="out" id="outFeeder">Verify-pick target: bottom-camera error locks under 15 µm.</div>
+  </section>
+
+  <!-- ============ FIDUCIALS ============ -->
+  <section id="sec-fid">
+    <h2>6 · Board fiducials <span>rigid alignment, scale fixed</span></h2>
+    <div class="row">
+      <label>Board ID <input type="text" id="boardId" value="board-1"></label>
+      <label>Max rot° <input type="number" step="0.1" id="fidMaxRot" value="2"></label>
+      <label>Max trans mm <input type="number" step="0.1" id="fidMaxTrans" value="5"></label>
+      <label>Max residual µm <input type="number" id="fidMaxRes" value="35"></label>
+    </div>
+    <table class="marks" id="fidTable">
+      <thead><tr><th>#</th><th>Nominal X</th><th>Nominal Y</th><th>Measured X</th><th>Measured Y</th><th></th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div class="row">
+      <button id="btnFidAdd">+ Add mark</button>
+      <button id="btnFidAlign" class="ok">Align board</button>
+    </div>
+    <div class="out" id="outFid">Click-to-center a fiducial on the TopMark image, then “Use gantry” fills its measured XY from the gantry position.</div>
+  </section>
+
+  <!-- ============ PLACE ============ -->
+  <section id="sec-place">
+    <h2>7 · Dry-Verify &amp; trial-place <span>试贴</span></h2>
+    <div class="row">
+      <label>RefDes <input type="text" id="placeRef" value="R1"></label>
+      <label>Package <input type="text" id="placePkg" value="0402"></label>
+      <label>CAD X <input type="number" step="0.01" id="placeX" value="0"></label>
+      <label>Y <input type="number" step="0.01" id="placeY" value="0"></label>
+      <label>Rot° <input type="number" step="0.1" id="placeRot" value="0"></label>
+    </div>
+    <div class="row">
+      <label>Part W mm <input type="number" step="0.01" id="placeW" value="1.0"></label>
+      <label>H mm <input type="number" step="0.01" id="placeH" value="0.5"></label>
+      <button id="btnVerifyPad">Dry-Verify pad</button>
+    </div>
+    <div class="row">
+      <label>Scope <input type="text" id="setScope" value="pkg:0402"></label>
+      <label>PCB surface Z <input type="number" id="setSurface" value="-600"></label>
+      <label>Part thickness <input type="number" id="setThick" value="50"></label>
+      <label>Deepest safe Z <input type="number" id="setDeepest" value="-650"></label>
+    </div>
+    <div class="row">
+      <label>Dwell ms <input type="number" id="setDwell" value="100"></label>
+      <label><input type="checkbox" id="setBlow" checked> Blow-off</label>
+      <label>Blow ms <input type="number" id="setBlowMs" value="80"></label>
+      <label>Trim X <input type="number" step="0.01" id="setTrimX" value="0"></label>
+      <label>Trim Y <input type="number" step="0.01" id="setTrimY" value="0"></label>
+      <label>Trim° <input type="number" step="0.1" id="setTrimA" value="0"></label>
+      <button id="btnSaveSettings">Save placement settings</button>
+    </div>
+    <div class="row">
+      <label>Feeder slot <input type="number" id="trialSlot" value="16" min="1" max="80"></label>
+      <label>Expected part <input type="text" id="trialPart" value="C0201/0.1uf"></label>
+      <label>Head <select id="trialHead"></select></label>
+      <label>Head Z trim <input type="number" id="trialTrim" value="0"></label>
+      <label><input type="checkbox" id="trialInspect" checked> Inspect after place</label>
+      <button id="btnTrialPlace" class="ok">Trial-place (试贴)</button>
+    </div>
+    <div class="out" id="outPlace">Dry-Verify first on 2 opposite board corners, then trial-place with auto top-camera inspection.</div>
+  </section>
+
+  <!-- ============ STATUS + LOG ============ -->
+  <section id="sec-status">
+    <h2>Status <span>refreshed every 2 s</span></h2>
+    <div class="out" id="outStatus">—</div>
+  </section>
+  <section id="log">
+    <h2>Log</h2>
+    <div class="out" id="outLog"></div>
+  </section>
+</main>
+
+<script>
+"use strict";
+// TopMark sensor size (MV-CB060-10GM-S-W, 3072x2048). Clicks on the displayed
+// preview are scaled back to raw sensor pixels by this ratio.
+const TOP_W = 3072, TOP_H = 2048;
+// Bottom calib zoom: 400x320 sensor crop rendered as 640x512; 3.75 um/px is the
+// prototype's UNVALIDATED constant — rings are observation, never a correction.
+const MICRONS_PER_PX = 3.75;
+
+let currentZ = 0;          // ⚠ client-side tracked Z only — no encoder read behind it
+let gantryXY = [0, 0];     // last gantry position reported by the server
+let lightTop = false, lightBottom = false;
+let clickMode = null;      // null | {kind:'stamp'} | {kind:'fid', row: n}
+
+const $ = (id) => document.getElementById(id);
+
+function logLine(msg, isErr) {
+  const t = new Date().toLocaleTimeString();
+  const el = $("outLog");
+  el.textContent += (isErr ? "[ERR " : "[") + t + "] " + msg + "\n";
+  el.scrollTop = el.scrollHeight;
+}
+function show(outId, obj, isErr) {
+  const el = $(outId);
+  el.textContent = typeof obj === "string" ? obj : JSON.stringify(obj, null, 2);
+  el.classList.toggle("err", !!isErr);
+  if (isErr) logLine(outId + ": " + el.textContent, true);
+}
+async function post(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+  return j;
+}
+function updateZReadout() {
+  $("currentZReadout").textContent = String(currentZ);
+  $("gantryReadout").textContent = "gantry (" + gantryXY[0].toFixed(3) + ", " + gantryXY[1].toFixed(3) + ") mm · Z " + currentZ + " steps";
+}
+function noteGantry(xy) { gantryXY = xy; updateZReadout(); }
+function noteZRetracted() { // every XY move runs the 102w safe-Z interlock first
+  currentZ = 0; updateZReadout();
+}
+function fillHeadSelects() {
+  for (const id of ["jogHead", "stampHead", "feederHead", "trialHead"]) {
+    const sel = $(id);
+    for (let h = 1; h <= 12; h++) {
+      const o = document.createElement("option");
+      o.value = String(h); o.textContent = "Nozzle " + h; sel.appendChild(o);
+    }
+  }
+}
+
+// ---------- session ----------
+$("btnArm").onclick = async () => {
+  try {
+    await post("/api/admin/session/arm", {
+      operator_id: $("operatorId").value,
+      acknowledged_safety_residuals: $("ackSafety").checked,
+    });
+    $("sessionState").textContent = "ARMED · " + $("operatorId").value;
+    $("sessionState").classList.add("armed");
+    show("outSession", "session armed (15 min idle deadman)");
+    logLine("session armed");
+  } catch (e) { show("outSession", e.message, true); }
+};
+$("btnDisarm").onclick = async () => {
+  try {
+    await post("/api/admin/session/disarm", {});
+    $("sessionState").textContent = "NOT ARMED";
+    $("sessionState").classList.remove("armed");
+    show("outSession", "session disarmed");
+  } catch (e) { show("outSession", e.message, true); }
+};
+$("stopAll").onclick = async () => {
+  try {
+    const r = await post("/api/admin/stop-all", {});
+    $("sessionState").textContent = "NOT ARMED";
+    $("sessionState").classList.remove("armed");
+    currentZ = 0; updateZReadout();
+    show("outSession", r);
+    logLine("STOP ALL: " + JSON.stringify(r), !r.all_accepted);
+  } catch (e) { show("outSession", e.message, true); }
+};
+
+// ---------- lights ----------
+async function toggleLight(which) {
+  const isTop = which === "upper";
+  const next = isTop ? !lightTop : !lightBottom;
+  const r = await fetch("/api/camera/light?cam=" + which + "&state=" + (next ? 1 : 0));
+  if (!r.ok) throw new Error("light failed: HTTP " + r.status);
+  if (isTop) lightTop = next; else lightBottom = next;
+  logLine(which + " LED " + (next ? "ON" : "OFF"));
+}
+$("btnLightTop").onclick = () => toggleLight("upper").catch((e) => show("outCam", e.message, true));
+$("btnLightBottom").onclick = () => toggleLight("lower").catch((e) => show("outCam", e.message, true));
+
+// ---------- top image: zoom + click-to-center ----------
+$("topZoom").onchange = (e) => {
+  $("imgTop").style.width = (Number(e.target.value) * 100) + "%";
+  drawPadOverlay();
+};
+function topClickToRaw(ev) {
+  const img = $("imgTop");
+  const rect = img.getBoundingClientRect();
+  const u = (ev.clientX - rect.left) / rect.width * TOP_W;
+  const v = (ev.clientY - rect.top) / rect.height * TOP_H;
+  return [u, v];
+}
+$("imgTop").addEventListener("click", async (ev) => {
+  const [u, v] = topClickToRaw(ev);
+  if (clickMode && clickMode.kind === "stamp") {
+    $("stampManualReadout").textContent = "dot at (" + u.toFixed(1) + ", " + v.toFixed(1) + ") px";
+    clickMode.px = [u, v];
+    show("outStamp", "manual dot picked at (" + u.toFixed(1) + ", " + v.toFixed(1) + ") px — now press Stamp-calibrate.");
+    return;
+  }
+  if (clickMode && clickMode.kind === "fid") {
+    show("outFid", "Fiducial click only centres the gantry — press “Use gantry” on the mark row after the move.");
+    clickMode = null;
+  }
+  try {
+    const r = await post("/api/admin/click-center", { pixel_u: u, pixel_v: v });
+    noteGantry(r.gantry_xy_mm); noteZRetracted();
+    show("outCam", r);
+  } catch (e) { show("outCam", e.message, true); }
+});
+
+// ---------- jog ----------
+document.querySelectorAll("[data-jog]").forEach((b) => {
+  b.onclick = async () => {
+    const step = Number($("jogStep").value);
+    const delta = Number(b.dataset.delta) * step;
+    try {
+      const r = await post("/api/admin/jog", { axis: b.dataset.jog, delta });
+      noteGantry(r.gantry_xy_mm); noteZRetracted();
+      show("outJog", r);
+    } catch (e) { show("outJog", e.message, true); }
+  };
+});
+$("btnJogHome").onclick = async () => {
+  try {
+    // Home = move to (0, 0) via two jogs is wrong if already past it; use click-center
+    // on the optical centre instead: it recentres on the current view centre.
+    const r = await post("/api/admin/jog", { axis: "x", delta: -gantryXY[0] });
+    noteGantry(r.gantry_xy_mm); noteZRetracted();
+    const r2 = await post("/api/admin/jog", { axis: "y", delta: -gantryXY[1] });
+    noteGantry(r2.gantry_xy_mm); noteZRetracted();
+    show("outJog", r2);
+  } catch (e) { show("outJog", e.message, true); }
+};
+document.querySelectorAll("[data-jogz]").forEach((b) => {
+  b.onclick = async () => {
+    const delta = Number(b.dataset.jogz);
+    try {
+      const r = await post("/api/admin/jog", {
+        axis: "z", delta, head_id: Number($("jogHead").value),
+        deepest_safe_z_steps: Number($("jogDeepest").value), current_z_steps: currentZ,
+      });
+      currentZ += delta; updateZReadout();
+      show("outJog", r);
+    } catch (e) { show("outJog", e.message, true); }
+  };
+});
+document.querySelectorAll("[data-jogr]").forEach((b) => {
+  b.onclick = async () => {
+    try {
+      const r = await post("/api/admin/jog", {
+        axis: "r", delta: Number(b.dataset.jogr), head_id: Number($("jogHead").value),
+      });
+      show("outJog", r);
+    } catch (e) { show("outJog", e.message, true); }
+  };
+});
+
+// ---------- nozzle stamp ----------
+$("btnStampManual").onclick = () => {
+  clickMode = { kind: "stamp", px: null };
+  show("outStamp", "Click the stamp dot on the TopMark image.");
+};
+async function stampCalibrate() {
+  const manual = clickMode && clickMode.kind === "stamp" ? clickMode.px : null;
+  try {
+    const r = await post("/api/admin/nozzle/" + $("stampHead").value + "/stamp-calibrate", {
+      head_id: Number($("stampHead").value),
+      stamp_gantry_xy_mm: [Number($("stampX").value), Number($("stampY").value)],
+      view_gantry_xy_mm: [Number($("viewX").value), Number($("viewY").value)],
+      manual_click_px: manual,
+      expected_radius_px: Number($("stampRadius").value),
+    });
+    clickMode = null;
+    show("outStamp", r);
+    logLine("stamp nozzle " + r.head_id + ": dx " + r.dx_mm.toFixed(3) + " dy " + r.dy_mm.toFixed(3) + " mm, residual " + r.residual_um.toFixed(1) + " um");
+  } catch (e) { show("outStamp", e.message, true); }
+}
+$("btnStampAuto").onclick = stampCalibrate;
+
+// ---------- feeder ----------
+$("btnDryHover").onclick = async () => {
+  try {
+    const r = await post("/api/admin/feeder/" + $("feederSlot").value + "/dry-hover", {
+      head_id: Number($("feederHead").value),
+      clearance_steps: Number($("dryHoverClearance").value),
+    });
+    noteGantry(r.gantry_xy_mm);
+    currentZ = r.hover_z_steps; updateZReadout(); // nozzle hovers at this Z, not 0
+    show("outFeeder", r);
+    if (r.hover_z_clamped) logLine("dry-hover: clearance exceeded the taught depth — stayed at safe Z", true);
+  } catch (e) { show("outFeeder", e.message, true); }
+};
+$("btnReleasePark").onclick = () => {
+  $("releaseParkX").value = gantryXY[0].toFixed(3);
+  $("releaseParkY").value = gantryXY[1].toFixed(3);
+};
+$("btnRelease").onclick = async () => {
+  const px = $("releaseParkX").value, py = $("releaseParkY").value;
+  try {
+    const r = await post("/api/admin/part/release", {
+      head_id: Number($("feederHead").value),
+      park_xy_mm: (px === "" || py === "") ? null : [Number(px), Number(py)],
+    });
+    noteGantry(r.released_over_xy_mm); noteZRetracted();
+    show("outFeeder", r);
+    logLine("part released over (" + r.released_over_xy_mm[0].toFixed(3) + ", " + r.released_over_xy_mm[1].toFixed(3) + ") mm");
+  } catch (e) { show("outFeeder", e.message, true); }
+};
+$("btnVerifyPick").onclick = async () => {
+  try {
+    const r = await post("/api/admin/feeder/" + $("feederSlot").value + "/verify-pick", {
+      head_id: Number($("feederHead").value), expected_part: $("feederPart").value,
+    });
+    noteZRetracted();
+    show("outFeeder", r);
+    logLine("verify-pick: dx " + r.dx_um.toFixed(1) + " um, dy " + r.dy_um.toFixed(1) + " um, angle " + r.angle_deg.toFixed(2) + " deg");
+  } catch (e) { show("outFeeder", e.message, true); }
+};
+$("btnNudge").onclick = async () => {
+  try {
+    const r = await post("/api/admin/feeder/" + $("feederSlot").value + "/nudge", {
+      bottom_offset_um: [Number($("nudgeDx").value), Number($("nudgeDy").value)],
+      pick_angle_deg: Number($("nudgePickA").value),
+      inspect_angle_deg: Number($("nudgeInspA").value),
+    });
+    show("outFeeder", r);
+    logLine("nudge: new pick XY (" + r.pick_xy_mm[0].toFixed(3) + ", " + r.pick_xy_mm[1].toFixed(3) + ") mm");
+  } catch (e) { show("outFeeder", e.message, true); }
+};
+
+// ---------- fiducials ----------
+function fidRow(nomX, nomY) {
+  const tr = document.createElement("tr");
+  tr.innerHTML = "<td></td>" +
+    '<td><input type="number" step="0.01" class="nomX" value="' + nomX + '"></td>' +
+    '<td><input type="number" step="0.01" class="nomY" value="' + nomY + '"></td>' +
+    '<td><input type="number" step="0.01" class="measX" placeholder="—"></td>' +
+    '<td><input type="number" step="0.01" class="measY" placeholder="—"></td>' +
+    '<td><button class="useGantry">Use gantry</button> <button class="pickImg">Pick on image</button></td>';
+  tr.querySelector(".useGantry").onclick = () => {
+    tr.querySelector(".measX").value = gantryXY[0].toFixed(3);
+    tr.querySelector(".measY").value = gantryXY[1].toFixed(3);
+  };
+  tr.querySelector(".pickImg").onclick = () => {
+    clickMode = { kind: "fid" };
+    show("outFid", "Click the fiducial on the TopMark image to centre it, then “Use gantry”.");
+  };
+  return tr;
+}
+function renumberFidRows() {
+  document.querySelectorAll("#fidTable tbody tr").forEach((tr, i) => { tr.firstChild.textContent = String(i + 1); });
+}
+$("btnFidAdd").onclick = () => {
+  $("fidTable").querySelector("tbody").appendChild(fidRow(0, 0));
+  renumberFidRows();
+};
+$("btnFidAlign").onclick = async () => {
+  const marks = [];
+  document.querySelectorAll("#fidTable tbody tr").forEach((tr) => {
+    const nom = [Number(tr.querySelector(".nomX").value), Number(tr.querySelector(".nomY").value)];
+    const mx = tr.querySelector(".measX").value, my = tr.querySelector(".measY").value;
+    marks.push([nom, (mx === "" || my === "") ? null : [Number(mx), Number(my)]]);
+  });
+  try {
+    const r = await post("/api/admin/board/fiducials/align", {
+      board_id: $("boardId").value, marks,
+      max_rotation_deg: Number($("fidMaxRot").value),
+      max_translation_mm: Number($("fidMaxTrans").value),
+      max_residual_um: Number($("fidMaxRes").value),
+    });
+    show("outFid", r);
+    logLine("board align: rotation " + r.rotation_deg.toFixed(3) + " deg, max residual " + r.max_residual_um.toFixed(1) + " um");
+  } catch (e) { show("outFid", e.message, true); }
+};
+
+// ---------- place ----------
+function drawPadOverlay() {
+  const img = $("imgTop");
+  const cv = $("padOverlay");
+  const wrap = $("topWrap");
+  cv.width = wrap.clientWidth; cv.height = wrap.clientHeight;
+  cv.style.width = wrap.clientWidth + "px"; cv.style.height = wrap.clientHeight + "px";
+  const ctx = cv.getContext("2d");
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  if (!window._padOverlay) return;
+  const o = window._padOverlay;
+  const sx = cv.width / TOP_W, sy = cv.height / TOP_H;
+  const cx = o.overlay_center_px[0] * sx, cy = o.overlay_center_px[1] * sy;
+  const w = o.overlay_width_px * sx, h = o.overlay_height_px * sy;
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(o.overlay_angle_deg * Math.PI / 180);
+  ctx.strokeStyle = "#22d3ee"; ctx.lineWidth = 2;
+  ctx.strokeRect(-w / 2, -h / 2, w, h);
+  ctx.beginPath(); ctx.moveTo(-w / 2, 0); ctx.lineTo(w / 2, 0); ctx.moveTo(0, -h / 2); ctx.lineTo(0, h / 2);
+  ctx.strokeStyle = "#f59e0b"; ctx.stroke();
+  ctx.restore();
+}
+$("btnVerifyPad").onclick = async () => {
+  try {
+    const r = await post("/api/admin/place/verify-pad", {
+      refdes: $("placeRef").value, package: $("placePkg").value,
+      place_x_mm: Number($("placeX").value), place_y_mm: Number($("placeY").value),
+      rotation_deg: Number($("placeRot").value),
+      part_width_mm: Number($("placeW").value), part_height_mm: Number($("placeH").value),
+    });
+    window._padOverlay = r;
+    noteGantry(r.target_machine_xy_mm); noteZRetracted();
+    drawPadOverlay();
+    show("outPlace", r);
+  } catch (e) { show("outPlace", e.message, true); }
+};
+$("btnSaveSettings").onclick = async () => {
+  try {
+    const r = await post("/api/admin/place/settings", {
+      scope_key: $("setScope").value,
+      pcb_surface_z_steps: Number($("setSurface").value),
+      part_thickness_steps: Number($("setThick").value),
+      deepest_safe_z_steps: Number($("setDeepest").value),
+      place_dwell_ms: Number($("setDwell").value),
+      blow_enabled: $("setBlow").checked,
+      blow_time_ms: Number($("setBlowMs").value),
+      trim_x_mm: Number($("setTrimX").value),
+      trim_y_mm: Number($("setTrimY").value),
+      trim_angle_deg: Number($("setTrimA").value),
+      updated_at_unix_ms: Date.now(),
+      calibrated_by: $("operatorId").value || "operator",
+    });
+    show("outPlace", r);
+    logLine("placement settings saved for " + $("setScope").value);
+  } catch (e) { show("outPlace", e.message, true); }
+};
+$("btnTrialPlace").onclick = async () => {
+  try {
+    const r = await post("/api/admin/place/trial-place", {
+      feeder_slot: Number($("trialSlot").value),
+      expected_part: $("trialPart").value,
+      head_id: Number($("trialHead").value),
+      refdes: $("placeRef").value,
+      package: $("placePkg").value,
+      head_z_trim_steps: Number($("trialTrim").value),
+      cad_pose: [Number($("placeX").value), Number($("placeY").value), Number($("placeRot").value)],
+      inspect_after_place: $("trialInspect").checked,
+    });
+    noteZRetracted();
+    show("outPlace", r);
+    logLine("trial-place: pad (" + r.pad_xy_mm[0].toFixed(3) + ", " + r.pad_xy_mm[1].toFixed(3) + ") mm, angle " + r.target_angle_deg.toFixed(2) + " deg");
+  } catch (e) { show("outPlace", e.message, true); }
+};
+
+// ---------- micron rings on the calib zoom ----------
+function drawRings() {
+  const img = $("imgCalib");
+  const w = img.clientWidth || 640;
+  // calib JPEG is 640x512 for a 400x320 sensor crop: 1 sensor px = w/400 display px.
+  const pxPerSensor = w / 400;
+  for (const [id, um] of [["ring10", 10], ["ring25", 25], ["ring50", 50], ["ring100", 100]]) {
+    $(id).setAttribute("r", String((um / MICRONS_PER_PX) * pxPerSensor));
+  }
+}
+window.addEventListener("resize", () => { drawRings(); drawPadOverlay(); });
+
+// ---------- status polling ----------
+async function pollStatus() {
+  try {
+    const r = await fetch("/status");
+    const j = await r.json();
+    const nc = await (await fetch("/api/vision/nozzle-center")).json().catch(() => null);
+    let txt = JSON.stringify(j, null, 2);
+    if (nc) txt += "\nnozzle-center: " + JSON.stringify(nc);
+    $("outStatus").textContent = txt;
+  } catch (e) { $("outStatus").textContent = "status poll failed: " + e.message; }
+}
+
+// ---------- init ----------
+fillHeadSelects();
+$("fidTable").querySelector("tbody").appendChild(fidRow(10, 10));
+$("fidTable").querySelector("tbody").appendChild(fidRow(110, 10));
+renumberFidRows();
+updateZReadout();
+drawRings();
+$("imgCalib").addEventListener("load", drawRings);
+setInterval(pollStatus, 2000);
+pollStatus();
+</script>
+</body>
+</html>

@@ -20,7 +20,8 @@ use smt_contract::feeder_bank::{
 };
 use smt_contract::pneumatic::HeadId;
 
-const SCHEMA_VERSION: i32 = 2;
+/// Current schema version: v1 camera settings, v2 feeder bank, v3 Admin Teach.
+const SCHEMA_VERSION: i32 = 3;
 
 /// Persisted optical settings for one `(camera, context_id)` pair (e.g. `nozzle:1`..`nozzle:12`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -104,7 +105,9 @@ impl SettingsRepository {
         }
         // Stepwise, in one transaction: a v1 database gains only the feeder
         // tables, and a fresh database gains both. `CREATE TABLE IF NOT
-        // EXISTS` keeps each step idempotent.
+        // EXISTS` keeps each step idempotent. Each step stamps its own
+        // version (not SCHEMA_VERSION) so a later step is never skipped by an
+        // early stamp: the v3 step runs after this transaction commits.
         let tx = conn.transaction()?;
         if ver < 1 {
             tx.execute_batch(
@@ -164,9 +167,13 @@ impl SettingsRepository {
                     recorded_at_unix_ms INTEGER NOT NULL
                 );",
             )?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.pragma_update(None, "user_version", 2)?;
         }
         tx.commit()?;
+        // v3: Admin Teach tables (top_cam_nozzle_offsets, placement_settings,
+        // board_fiducial_runs + audits). Runs in its own transaction inside
+        // `migrate_to_v3`; idempotent, no-op once `user_version` is 3.
+        crate::admin_store::migrate_to_v3(conn)?;
         Ok(())
     }
 
@@ -664,7 +671,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_to_v2_migration_preserves_camera_settings() {
+    fn v1_to_v3_migration_preserves_camera_settings() {
         let path = temp_db("v1tov2");
         // Build a genuine v1 database by hand: v1 tables + user_version 1.
         {
@@ -696,7 +703,8 @@ mod tests {
             drop(conn);
         }
         let repo = SettingsRepository::open(&path).unwrap();
-        // The camera row survived the migration, and the schema is v2.
+        // The camera row survived the migration, and the schema is v3
+        // (v1 -> v2 feeder bank -> v3 Admin Teach, in one open).
         assert_eq!(repo.load(CameraId::TopMark, "nozzle:1").unwrap().unwrap().focus_z_steps, 600);
         let ver: i32 = repo
             .conn
@@ -704,7 +712,7 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 2);
+        assert_eq!(ver, 3);
         let feeder_tables: i64 = repo
             .conn
             .lock()
@@ -716,6 +724,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(feeder_tables, 3, "feeder_calibration + trims + audit");
+        let admin_tables: i64 = repo
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN \
+                 ('top_cam_nozzle_offsets', 'placement_settings', 'board_fiducial_runs')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(admin_tables, 3, "v3 admin tables");
         assert_eq!(repo.load_feeder_bank().unwrap().slots().count(), 0);
         drop(repo);
         remove_db(&path);

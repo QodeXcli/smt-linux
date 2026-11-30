@@ -20,9 +20,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::udp::{
-    encode_head, encode_head_valve, encode_jog, encode_soft_stop_all, parse_inbound, Axis,
-    ControllerId, HeadMode, HeadTarget, HeadValve, Inbound, MachineLink, NozzleIndex, ValveSignal,
+    blow_pulse_sequence, encode_blow_duration, encode_head, encode_head_valve, encode_jog,
+    encode_soft_stop_all, parse_inbound, Axis, ControllerId, HeadMode, HeadTarget, HeadValve,
+    Inbound, MachineLink, NozzleIndex, SequenceStep, ValveSignal, BLOW_ENABLE,
+    HEAD_Z_RETURN_TO_ZERO, VENDOR_BLOW_ENABLE_GAP,
 };
+
+/// Nozzles physically fitted on this machine (heads 1–8). Heads 9–12 are
+/// empty: the head board may never send `z9`…`z12`, so a retract wait that
+/// demands all twelve would time out on every move.
+pub const FITTED_NOZZLE_COUNT: u8 = 8;
 
 /// Active physical wiring topology of the machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +308,80 @@ impl MachineRouter {
         self.udp.send_raw(ControllerId::Head, &payload).map_err(TopologyError::UdpIo)
     }
 
+    /// Send the retract-all datagram `102w` ([`HEAD_Z_RETURN_TO_ZERO`]) to the
+    /// head board (`:2000`): all twelve Z axes drive to zero in one datagram.
+    ///
+    /// This is the safe-Z interlock before any ZMC XY motion: no nozzle may be
+    /// down while the gantry moves. The send alone proves nothing about where
+    /// the axes are — the caller must confirm the retract with
+    /// [`MachineRouter::wait_z_zero_reached`] (fitted heads 1–8) before moving.
+    /// A `head_lift_steps` call with `0` steps is NOT a retract (it moves
+    /// nothing); only `102w` retracts.
+    ///
+    /// Identical in both topologies — the head board always owns `Z1..Z12`.
+    ///
+    /// # Errors
+    /// [`TopologyError::UdpIo`] on socket or short-write failure.
+    pub fn head_return_all_z_to_zero(&self) -> Result<(), TopologyError> {
+        self.udp
+            .send_raw(ControllerId::Head, HEAD_Z_RETURN_TO_ZERO.as_bytes())
+            .map_err(TopologyError::UdpIo)
+    }
+
+    /// Execute a vendor command sequence: send each step's datagram to its
+    /// board, pausing `step.pause` after each one (the vendor host's own gap —
+    /// e.g. the blow duration inside [`blow_pulse_sequence`]).
+    ///
+    /// Fails on the first transport error; the caller decides whether a
+    /// partial sequence is safe to retry (for blow, a failed first frame means
+    /// the second frame must NOT be sent alone).
+    ///
+    /// # Errors
+    /// [`TopologyError::UdpIo`] on socket or short-write failure.
+    pub fn send_sequence(&self, steps: &[SequenceStep]) -> Result<(), TopologyError> {
+        for step in steps {
+            self.udp
+                .send_raw(step.controller, step.payload.as_bytes())
+                .map_err(TopologyError::UdpIo)?;
+            if !step.pause.is_zero() {
+                std::thread::sleep(step.pause);
+            }
+        }
+        Ok(())
+    }
+
+    /// Blow-off puff for one nozzle on the head board (`:2000`), running the
+    /// vendor's full 3-stage sequence:
+    ///
+    /// 1. `1022r` ([`BLOW_ENABLE`]) — enable the blow function;
+    /// 2. a 58 ms pause ([`VENDOR_BLOW_ENABLE_GAP`] — the vendor host's own
+    ///    literal `Thread.Sleep(58)`);
+    /// 3. the duration `10<t>Q` ([`encode_blow_duration`]) AND the per-nozzle
+    ///    pulse ([`blow_pulse_sequence`]).
+    ///
+    /// Stage 3 honours the one-number-two-places coupling: the blow duration
+    /// is sent to the board as `10<t>Q` AND used as the host-side gap inside
+    /// the pulse sequence — both, always, from this one call, so a caller can
+    /// never honour one and forget the other. Stages 1–2 are the part the
+    /// draft missed: without the enable the duration datagram arms nothing.
+    ///
+    /// The caller owns the vendor's `checkBox吹气` choice: only call this when
+    /// blow is enabled for the operation.
+    ///
+    /// # Errors
+    /// [`TopologyError::UdpIo`] on socket or short-write failure.
+    pub fn head_blow(&self, nozzle: NozzleIndex, blow_time: Duration) -> Result<(), TopologyError> {
+        // Stage 1: enable the blow function on the head board.
+        self.udp.send_raw(ControllerId::Head, BLOW_ENABLE).map_err(TopologyError::UdpIo)?;
+        // Stage 2: the vendor's own gap before the duration datagram.
+        std::thread::sleep(VENDOR_BLOW_ENABLE_GAP);
+        // Stage 3: duration + per-nozzle pulse, honouring the coupling.
+        let ms = i64::try_from(blow_time.as_millis()).unwrap_or(i64::MAX);
+        let duration_cmd = encode_blow_duration(ms);
+        self.udp.send_raw(ControllerId::Head, &duration_cmd).map_err(TopologyError::UdpIo)?;
+        self.send_sequence(&blow_pulse_sequence(nozzle, blow_time))
+    }
+
     /// Fan out software stop to EVERY active controller and report partial failures
     /// honestly rather than swallowing them.
     ///
@@ -403,6 +484,84 @@ impl MachineRouter {
             "Z settle timeout waiting for {target_step} steps (last telemetry: {last_z:?})"
         ))
     }
+
+    /// Wait passively on `:6666` for the `z<n>` zero-reached markers
+    /// ([`Inbound::ZeroReached`]) of the fitted nozzles (heads 1–8) after a
+    /// `102w` retract-all. Returns the confirmed head numbers.
+    ///
+    /// This is the confirmation for the safe-Z interlock: `102w` is one
+    /// datagram and proves nothing on its own — the gantry must not move
+    /// until every fitted Z axis has reported home. The single-value
+    /// `z,<pulses>,s` stream ([`MachineRouter::wait_z_telemetry_settled`])
+    /// cannot confirm a retract-all: it follows one axis, not twelve.
+    ///
+    /// Only heads 1–8 are waited for. Heads 9–12 are empty and the board may
+    /// never send `z9`…`z12`; demanding them would time out every move.
+    ///
+    /// ⚠ Open on-host question: exactly how many `z<n>` markers `102w`
+    /// returns — in particular whether an already-zero axis re-sends its
+    /// marker — is unconfirmed (see `docs/SAFETY-RESIDUALS.md` 2026-11-30).
+    /// A timeout names the missing heads instead of guessing.
+    ///
+    /// # Errors
+    /// Returns an error on timeout (naming the missing heads) or if a
+    /// hardware limit (`x+`/`x-`/`y+`/`y-`) or feeder bounce (`jt`) arrives
+    /// during the wait.
+    pub fn wait_z_zero_reached(&self, timeout: Duration) -> Result<Vec<u8>, String> {
+        let deadline = Instant::now() + timeout;
+        let mut seen = [false; FITTED_NOZZLE_COUNT as usize];
+        let mut buf = [0u8; 128];
+
+        while Instant::now() < deadline {
+            if seen.iter().all(|&b| b) {
+                return Ok((1..=FITTED_NOZZLE_COUNT).collect());
+            }
+            match self.udp.recv_from(&mut buf) {
+                Ok((n, _who)) => {
+                    let slice = buf.get(..n).unwrap_or(&[]);
+                    match parse_inbound(slice) {
+                        Some(Inbound::ZeroReached(idx)) => {
+                            if let Some(slot) = seen.get_mut(idx.get() as usize - 1) {
+                                *slot = true;
+                            }
+                            // Heads 9–12 are empty: their markers, if any
+                            // arrive, are ignored, never waited for.
+                        }
+                        Some(Inbound::LimitTripped { axis, positive }) => {
+                            let _ = self.stop_all();
+                            return Err(format!(
+                                "hardware limit tripped ({axis}{})",
+                                if positive { '+' } else { '-' }
+                            ));
+                        }
+                        Some(Inbound::FeederBounceProtection) => {
+                            // Latch first: the executor drains this after the
+                            // wait returns, and the latch must survive the
+                            // error return below.
+                            self.bounce_latched.store(true, Ordering::SeqCst);
+                            let _ = self.stop_all();
+                            return Err("feeder bounce protection (jt) tripped".to_owned());
+                        }
+                        // ⚠ Deliberately ignore `KK` (StartRequested) and `ok` here.
+                        _ => {}
+                    }
+                }
+                Err(e)
+                    if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                Err(e) => return Err(format!("UDP recv error: {e}")),
+            }
+        }
+        let missing: Vec<u8> = seen
+            .iter()
+            .enumerate()
+            .filter(|(_, reached)| !**reached)
+            .map(|(i, _)| i as u8 + 1)
+            .collect();
+        Err(format!(
+            "102w retract not confirmed: zero markers missing for heads {missing:?} \
+             (fitted set 1–8; heads 9–12 are empty and never waited for)"
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -445,5 +604,65 @@ mod tests {
         let _ = handle.join();
         assert!(router.take_bounce_event(), "the bounce is latched for the executor");
         assert!(!router.take_bounce_event(), "draining clears the latch");
+    }
+
+    #[test]
+    fn zero_reached_waits_for_the_fitted_eight_not_twelve() {
+        if !udp_send_works() {
+            return;
+        }
+        let link =
+            match MachineLink::connect(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(127, 0, 0, 1)) {
+                Ok(link) => Arc::new(link),
+                Err(_) => return, // status port busy — a shared runner holds it
+            };
+        let router =
+            MachineRouter::new(MachineTopology::TwoBoardVendorGantry, link, None).expect("builds");
+
+        // The board answers 102w with z1..z8 for the fitted heads; z9..z12
+        // (empty heads) may or may not arrive — either way they are not waited for.
+        let sender = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 1), 0)).expect("sender binds");
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            for n in 1..=12u8 {
+                let payload = format!("z{n}");
+                let _ = sender.send_to(payload.as_bytes(), (Ipv4Addr::new(127, 0, 0, 1), 6666));
+            }
+        });
+        let confirmed = router
+            .wait_z_zero_reached(Duration::from_secs(5))
+            .expect("fitted eight confirm the retract");
+        let _ = handle.join();
+        assert_eq!(confirmed, vec![1, 2, 3, 4, 5, 6, 7, 8], "exactly the fitted set");
+    }
+
+    #[test]
+    fn zero_reached_timeout_names_the_missing_heads() {
+        if !udp_send_works() {
+            return;
+        }
+        let link =
+            match MachineLink::connect(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(127, 0, 0, 1)) {
+                Ok(link) => Arc::new(link),
+                Err(_) => return, // status port busy — a shared runner holds it
+            };
+        let router =
+            MachineRouter::new(MachineTopology::TwoBoardVendorGantry, link, None).expect("builds");
+
+        // Only z1..z7 arrive; head 8 never reports.
+        let sender = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 1), 0)).expect("sender binds");
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            for n in 1..=7u8 {
+                let payload = format!("z{n}");
+                let _ = sender.send_to(payload.as_bytes(), (Ipv4Addr::new(127, 0, 0, 1), 6666));
+            }
+        });
+        let err = router
+            .wait_z_zero_reached(Duration::from_millis(300))
+            .expect_err("head 8 missing, the wait must refuse");
+        let _ = handle.join();
+        assert!(err.contains("[8]"), "{err}");
+        assert!(err.contains("1–8"), "{err}");
     }
 }

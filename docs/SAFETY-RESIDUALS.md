@@ -1461,3 +1461,113 @@ not be positive, and the target must lie in `[deepest_safe_steps, 0]`. The
   sign error. No taught data existed anywhere, so the rename loses nothing.
 
 Nothing in the register changes. `SafetyResidual::AS_BUILT` stands.
+
+## 2026-11-30 — Admin Teach layer: the camera service now moves the machine
+
+Until now `smt camera-service` (port 8082) only streamed pixels and switched
+LEDs; it commanded no motion. The Admin Teach layer (`/admin` + `/api/admin/*`)
+adds real motion to that same service: gantry jogs, click-to-center, stamp
+calibration, feeder dry-hover / test-pick / auto-nudge, board fiducial
+alignment, dry-verify, and a full trial-place (`试贴`) that picks a real part
+from a feeder and places it on the board. Every motion endpoint requires an
+armed `AdminTeachSession` (explicit operator acknowledgement of
+`SafetyResidual::AS_BUILT`, 15-minute idle deadman), and `POST /api/admin/stop-all`
+bypasses the session lock and fans out across all three controllers.
+
+### What this changes
+
+- The safe-Z interlock before ZMC XY motion is now real: `safe_move_gantry_to`
+  sends `102w` (`HEAD_Z_RETURN_TO_ZERO`, all twelve Z axes to zero on `:2000`)
+  and WAITS for the fitted heads' (1–8) `z<n>` zero markers on `:6666`
+  (`MachineRouter::wait_z_zero_reached`) before any XY move. The send alone
+  proves nothing — the gantry does not move until every fitted axis has
+  reported home. Heads 9–12 are empty and are never waited for. A
+  `z_retracted` flag in `AdminState` skips the round-trip while the nozzles
+  are already known up (set false on any Z descend), so micro-jogs and
+  Click-to-Center do not re-home the Z sensors on every click. The earlier
+  draft of this interlock called `head_lift_steps` with `0` steps on head 1 —
+  a no-op that moved nothing while claiming a retract. That hole is closed
+  by this change, not by the draft.
+- Trial-place vacuum and blow are now really transmitted: vacuum OPEN/CLOSED
+  via `MachineRouter::set_head_valve`, blow via the new
+  `MachineRouter::head_blow`, which runs the vendor's full 3-stage sequence
+  (`1022r` enable, 58 ms gap, `10<t>Q` duration, then the
+  `00<n+12>k -> sleep -> 00<n+12>q` pulse sequence) from the one call, so
+  the one-number-two-places coupling cannot be half-honoured. The earlier
+  draft computed the vacuum/blow commands and discarded them with `let _ =`
+  — a trial-place that never opened vacuum would pick nothing while reporting
+  success.
+- Dry-hover parks the NOZZLE (not the camera) over the pocket: the pocket XY
+  is shifted by the validated `TopMark` ↔ Nozzle offset, and a measured slot
+  descends to `baseline_z_steps + clearance_steps`, clamped AGAIN with
+  `<= 0`, so a clearance larger than the taught depth stays at safe Z instead
+  of driving a positive step to the head board. A seed slot never descends.
+- A held part has an explicit way out: `POST /api/admin/part/release`
+  retracts all Z first (part rises with the nozzle), parks at an
+  operator-chosen point, then closes the vacuum. There is no taught Reject
+  station on this machine — the operator chooses the park point, over a tray
+  or bin, never over the board or a feeder.
+- Every Z bound in the new layer uses the two-sided check
+  `deepest_safe_z_steps <= target <= 0` (shared predicates
+  `ceiling_is_valid` / `z_step_within_ceiling`), and a positive ceiling is
+  refused before any motion.
+- A failed pick, or a failed bottom-vision alignment after a successful pick,
+  returns the part to its feeder pocket (descend, close vacuum, retract)
+  instead of leaving a part on the nozzle.
+
+### What this does NOT settle — ⚠ unvalidated
+
+- **Exactly how many `z<n>` markers `102w` returns is unconfirmed.** The
+  interlock waits for the fitted heads 1–8, but whether an already-zero axis
+  re-sends its marker is unknown: if it does not, a retract issued while all
+  nozzles are already up would time out (safe — the move refuses — but the
+  operator must then confirm on the host). The `z_retracted` flag avoids the
+  wait in exactly that case, but the first retract after a descend is the
+  test: watch `:6666` for `z1`…`z8` after one `102w` and record the count.
+- **A stale `z<n>` marker can survive an errored wait.** If a zero wait
+  returns early on a limit/`jt` error having consumed only some markers, a
+  leftover marker sits in the socket buffer; a later wait could consume it
+  as fresh confirmation of a different retract. The window needs a
+  limit/`jt` error, then a descend, then a retry to matter — and the retry
+  still sends a real `102w` — but the wait does not drain the buffer first,
+  so this stays an open residual until the host test above also watches for
+  duplicate markers.
+- **Vacuum polarity is unconfirmed on hardware.** `ValveSignal::OPEN`
+  (`00<n>k`) / `CLOSED` (`00<n>q`) comes from the vendor IL only
+  (`smt-link/src/udp.rs`, `ValveSignal::OPEN` docs) and was never observed
+  on the machine. The 1-minute on-host test closes it before the first
+  verify-pick: vacuum pump ON (`10188q` on `:1000`; `10188k` is pump OFF),
+  send `001k`, watch nozzle 1 — confirm suction really engages and is not
+  reversed. Until then, every vacuum OPEN/CLOSED in this layer is the wire
+  convention, not observed physics. If the test shows the polarity reversed,
+  the fix belongs in `ValveSignal`, not in the admin handlers.
+- **The admin API has no authentication.** Port 8082 binds `0.0.0.0` with no
+  login; arming a teach session is a single POST. It is LAN-only by deployment
+  and must never be exposed beyond the machine network. Anyone on the LAN can
+  arm it and move the machine — that is the same trust model as the MJPEG
+  streams, now with motion behind it.
+- **The Z settle wait assumes the `z,<pulses>,s` telemetry stream follows the
+  axis that just moved.** If the stream reports a different axis (or nothing
+  while idle), the wait times out and the move is refused — safe, but the
+  assumption itself is unvalidated until the first on-machine trial-place.
+  The same assumption already underlies `smt-calibration`'s pick-depth teach.
+- **The bottom-camera station XY and the XY soft limits are operator-supplied
+  CLI values** (`--bottom-cam-x/--bottom-cam-y`, `--x-min/--x-max/--y-min/--y-max`).
+  No independent check exists that they are right; a wrong station moves the
+  gantry (with a part on the nozzle) to the wrong place. Until both are
+  supplied, verify-pick and trial-place refuse outright, and XY motion
+  refuses outright without limits.
+- **The nine-point affine fits start unset.** Click-to-center, stamp
+  calibration, dry-verify and trial-place refuse until validated
+  `TopMark`/`BottomComponent` fits are loaded into the service, and this
+  change adds no loading path for them — nine-point must be run first (see the
+  on-machine procedure) and the loading path is an open follow-up.
+- **The UI tracks the current Z client-side.** The Z-jog bounds check trusts
+  the `current_z_steps` the browser sends; the service has no encoder read
+  behind it. A stale browser value weakens the check (the 102w interlock
+  before XY motion still re-establishes Z = 0 independently).
+- **The feeder bank is loaded from the store at service start.** Nudges and
+  pick results are persisted back to the same SQLite file; if a write fails
+  the endpoint reports it instead of silently diverging.
+
+Nothing in the register changes. `SafetyResidual::AS_BUILT` stands.

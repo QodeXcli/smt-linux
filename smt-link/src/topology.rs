@@ -476,7 +476,7 @@ impl MachineRouter {
         let mut last_z: Option<i64> = None;
 
         while Instant::now() < deadline {
-            match self.udp.recv_from(&mut buf) {
+            match self.udp.recv_from_forward(&mut buf) {
                 Ok((n, _who)) => {
                     let slice = buf.get(..n).unwrap_or(&[]);
                     match parse_inbound(slice) {
@@ -562,7 +562,7 @@ impl MachineRouter {
                 self.dirty_heads.fetch_and(!required_mask, Ordering::SeqCst);
                 return Ok(required);
             }
-            match self.udp.recv_from(&mut buf) {
+            match self.udp.recv_from_forward(&mut buf) {
                 Ok((n, _who)) => {
                     let slice = buf.get(..n).unwrap_or(&[]);
                     match parse_inbound(slice) {

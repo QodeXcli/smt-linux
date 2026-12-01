@@ -109,6 +109,17 @@ pub const HEAD_CMD_PORT: u16 = 2000;
 /// both boards share this socket and only the source address tells them apart, which is
 /// why [`MachineLink::recv_from`] reports the sender.
 pub const STATUS_PORT: u16 = 6666;
+/// Fallback telemetry port (loopback only).
+///
+/// The boards stream to `:6666` and nothing on this machine can change that, so
+/// when two `smt` processes run together (the console on :8080 and camera-service
+/// on :8082) only one of them can own `:6666`. The loser binds this port on
+/// loopback instead and reads forwarded copies: whichever process owns `:6666`
+/// re-sends every datagram it receives to `127.0.0.1:6667`
+/// ([`MachineLink::forward_telemetry`]). The copy is fire-and-forget UDP — if no
+/// peer is listening it is silently dropped, so a single process behaves exactly
+/// as before.
+pub const STATUS_PORT_FALLBACK: u16 = 6667;
 /// Wire scale: 1 wire unit = 0.01 mm, i.e. 100 units per millimetre. Confirmed by the
 /// exact `10 → 1000`, `20 → 2000`, `100 → 10000` mapping in the X-jog capture.
 pub const UNITS_PER_MM: i32 = 100;
@@ -1335,8 +1346,9 @@ impl HeadValve {
     }
 }
 
-/// Encode one head-board valve output: `00` + wire index + `q` (on) or `k` (off), to
-/// `:2000`.
+/// Encode one head-board valve output: `00` + wire index + `k` (open/on) or `q`
+/// (closed/off), to `:2000`. Pneumatics are active-low: `k` opens a valve and
+/// turns the pump on (`docs/udp-protocol.md` §10.36).
 ///
 /// ⚠ **The same code and port carry a completely different command under a different
 /// letter.** `00<steps>A` on `:2000` is nozzle 1's *lift*; `001q` is nozzle 1's vacuum on.
@@ -1946,6 +1958,11 @@ pub struct MachineLink {
     sock: UdpSocket,
     gantry: SocketAddr,
     head: SocketAddr,
+    /// Whether this link owns the boards' telemetry port (`:6666`). When false the
+    /// link bound [`STATUS_PORT_FALLBACK`] on loopback and reads forwarded copies;
+    /// when true it must forward every datagram it receives (see
+    /// [`MachineLink::forward_telemetry`]) so the peer still sees the boards.
+    owns_status_port: bool,
 }
 
 impl MachineLink {
@@ -1964,7 +1981,74 @@ impl MachineLink {
             sock,
             gantry: SocketAddr::from((gantry_ip, ControllerId::Gantry.command_port())),
             head: SocketAddr::from((head_ip, ControllerId::Head.command_port())),
+            owns_status_port: true,
         })
+    }
+
+    /// Bind the telemetry port, falling back to loopback `:6667` when another `smt`
+    /// process already owns `:6666`.
+    ///
+    /// This is what the console and camera-service use so both can run together:
+    /// whichever starts second binds the fallback and reads the forwarded copies
+    /// (see [`STATUS_PORT_FALLBACK`]). A process that binds the fallback can still
+    /// send commands — the boards reply to `:6666`, which the owner forwards.
+    ///
+    /// # Errors
+    /// Fails only when neither port can be bound (privilege, or both already in
+    /// use).
+    pub fn connect_or_fallback(gantry_ip: Ipv4Addr, head_ip: Ipv4Addr) -> io::Result<Self> {
+        match Self::connect(gantry_ip, head_ip) {
+            Ok(link) => Ok(link),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, STATUS_PORT_FALLBACK))?;
+                sock.set_read_timeout(Some(Duration::from_millis(500)))?;
+                Ok(Self {
+                    sock,
+                    gantry: SocketAddr::from((gantry_ip, ControllerId::Gantry.command_port())),
+                    head: SocketAddr::from((head_ip, ControllerId::Head.command_port())),
+                    owns_status_port: false,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether this link owns the boards' telemetry port (`:6666`).
+    #[must_use]
+    pub const fn owns_status_port(&self) -> bool {
+        self.owns_status_port
+    }
+
+    /// Forward one received telemetry datagram to the fallback peer, if this link
+    /// owns `:6666`.
+    ///
+    /// Best-effort and silent: if no peer is listening on `127.0.0.1:6667` the
+    /// datagram is dropped by UDP, which is exactly the single-process behaviour.
+    /// A link that does not own `:6666` never forwards — a forwarded copy must not
+    /// be forwarded again.
+    pub fn forward_telemetry(&self, datagram: &[u8]) {
+        if self.owns_status_port {
+            let _ = self
+                .sock
+                .send_to(datagram, SocketAddr::from((Ipv4Addr::LOCALHOST, STATUS_PORT_FALLBACK)));
+        }
+    }
+
+    /// Receive one datagram, reporting **which board sent it**, and forward a copy
+    /// to the fallback peer when this link owns `:6666`.
+    ///
+    /// Telemetry waits ([`crate::topology::MachineRouter::wait_z_telemetry_settled`],
+    /// [`crate::topology::MachineRouter::wait_z_zero_reached`]) read through here so
+    /// the peer process keeps seeing the boards while this one owns the port.
+    ///
+    /// # Errors
+    /// The socket error, including a timeout when nothing arrives.
+    pub fn recv_from_forward(&self, buf: &mut [u8]) -> io::Result<(usize, Option<ControllerId>)> {
+        let (n, who) = self.recv_from(buf)?;
+        if let Some(datagram) = buf.get(..n) {
+            self.forward_telemetry(datagram);
+        }
+        Ok((n, who))
     }
 
     /// The address a given board is at.
@@ -2494,6 +2578,75 @@ mod tests {
         assert_eq!(link.peer(Axis::X.controller()).port(), 1000);
         assert_eq!(link.peer(Axis::Z.controller()).port(), 2000);
         assert_ne!(link.peer(ControllerId::Gantry), link.peer(ControllerId::Head));
+    }
+
+    /// Whether this host permits UDP sends at all. This sandbox blocks
+    /// `sendto` (EPERM) while the machine host does not; the forwarding phase of
+    /// the test below skips here rather than failing the code for the environment
+    /// (same probe as `topology::tests::udp_send_works`).
+    fn udp_send_works() -> bool {
+        let Ok(sock) = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 1), 0)) else { return false };
+        sock.send_to(b"probe", (Ipv4Addr::new(127, 0, 0, 1), 59_999)).is_ok()
+    }
+
+    /// The console and camera-service run together: the second process binds the
+    /// loopback fallback (`:6667`) instead of failing, and the owner of `:6666`
+    /// forwards every datagram it receives there. One sequential test, so the two
+    /// phases cannot race each other for the ports.
+    #[test]
+    fn telemetry_port_sharing_fallback_and_forward() {
+        let gantry = Ipv4Addr::new(192, 168, 1, 116);
+        let head = Ipv4Addr::new(192, 168, 2, 116);
+
+        // Phase A — `:6666` held by a dummy: the fallback binds loopback `:6667`
+        // and does not own the port. No datagram is sent here, so this phase runs
+        // even where the sandbox blocks `sendto`.
+        let dummy = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, STATUS_PORT)) {
+            Ok(s) => s,
+            // Another test holds :6666; skip rather than fail a shared runner.
+            Err(_) => return,
+        };
+        let fallback = match MachineLink::connect_or_fallback(gantry, head) {
+            Ok(l) => l,
+            Err(e) => panic!("fallback bind failed while :6666 was held: {e}"),
+        };
+        assert!(!fallback.owns_status_port());
+        let local = fallback.try_clone_socket().expect("clone").local_addr().expect("addr");
+        assert_eq!(local.port(), STATUS_PORT_FALLBACK);
+        // `owns_status_port() == false` is the no-forward contract: `forward_telemetry`
+        // sends nothing unless the flag is set (Phase B proves the true case).
+        drop(fallback);
+        drop(dummy);
+
+        // Phase B — `:6666` free: the owner forwards, both by explicit call and
+        // through `recv_from_forward`. Needs working UDP sends; skipped where the
+        // sandbox blocks them (the machine host does not).
+        if !udp_send_works() {
+            return;
+        }
+        let owner = match MachineLink::connect(gantry, head) {
+            Ok(l) => l,
+            // Binding :6666 needs the port free; skip rather than fail a shared runner.
+            Err(_) => return,
+        };
+        assert!(owner.owns_status_port());
+        let listener = match UdpSocket::bind((Ipv4Addr::LOCALHOST, STATUS_PORT_FALLBACK)) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        listener.set_read_timeout(Some(Duration::from_millis(500))).expect("timeout");
+        owner.forward_telemetry(b"B");
+        let mut buf = [0u8; 8];
+        let (n, _) = listener.recv_from(&mut buf).expect("forwarded B");
+        assert_eq!(&buf[..n], b"B");
+
+        // A datagram arriving on :6666 is forwarded on receipt.
+        let probe = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe");
+        probe.send_to(b"P", SocketAddr::from((Ipv4Addr::LOCALHOST, STATUS_PORT))).expect("send");
+        let (n, _) = owner.recv_from_forward(&mut buf).expect("recv");
+        assert_eq!(&buf[..n], b"P");
+        let (n, _) = listener.recv_from(&mut buf).expect("forwarded P");
+        assert_eq!(&buf[..n], b"P");
     }
 
     #[test]

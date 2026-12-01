@@ -20,10 +20,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::udp::{
-    blow_pulse_sequence, encode_blow_duration, encode_head, encode_head_valve, encode_jog,
-    encode_soft_stop_all, parse_inbound, Axis, ControllerId, HeadMode, HeadTarget, HeadValve,
-    Inbound, MachineLink, NozzleIndex, SequenceStep, ValveSignal, BLOW_ENABLE,
-    HEAD_Z_RETURN_TO_ZERO, VENDOR_BLOW_ENABLE_GAP,
+    blow_sequence, encode_head, encode_head_valve, encode_jog, encode_soft_stop_all, parse_inbound,
+    Axis, ControllerId, HeadMode, HeadTarget, HeadValve, Inbound, MachineLink, NozzleIndex,
+    SequenceStep, ValveSignal, HEAD_Z_RETURN_TO_ZERO,
 };
 
 /// Nozzles physically fitted on this machine (heads 1–8). Heads 9–12 are
@@ -360,7 +359,7 @@ impl MachineRouter {
 
     /// Execute a vendor command sequence: send each step's datagram to its
     /// board, pausing `step.pause` after each one (the vendor host's own gap —
-    /// e.g. the blow duration inside [`blow_pulse_sequence`]).
+    /// e.g. the blow duration inside [`crate::udp::blow_pulse_sequence`]).
     ///
     /// Fails on the first transport error; the caller decides whether a
     /// partial sequence is safe to retry (for blow, a failed first frame means
@@ -381,13 +380,11 @@ impl MachineRouter {
     }
 
     /// Blow-off puff for one nozzle on the head board (`:2000`), running the
-    /// vendor's full 3-stage sequence:
+    /// vendor's full 3-stage sequence ([`crate::udp::blow_sequence`]):
     ///
-    /// 1. `1022r` ([`BLOW_ENABLE`]) — enable the blow function;
-    /// 2. a 58 ms pause ([`VENDOR_BLOW_ENABLE_GAP`] — the vendor host's own
-    ///    literal `Thread.Sleep(58)`);
-    /// 3. the duration `10<t>Q` ([`encode_blow_duration`]) AND the per-nozzle
-    ///    pulse ([`blow_pulse_sequence`]).
+    /// 1. `1022r` — enable the blow function;
+    /// 2. a 58 ms pause (the vendor host's own literal `Thread.Sleep(58)`);
+    /// 3. the duration `10<t>Q` AND the per-nozzle pulse.
     ///
     /// Stage 3 honours the one-number-two-places coupling: the blow duration
     /// is sent to the board as `10<t>Q` AND used as the host-side gap inside
@@ -401,15 +398,7 @@ impl MachineRouter {
     /// # Errors
     /// [`TopologyError::UdpIo`] on socket or short-write failure.
     pub fn head_blow(&self, nozzle: NozzleIndex, blow_time: Duration) -> Result<(), TopologyError> {
-        // Stage 1: enable the blow function on the head board.
-        self.udp.send_raw(ControllerId::Head, BLOW_ENABLE).map_err(TopologyError::UdpIo)?;
-        // Stage 2: the vendor's own gap before the duration datagram.
-        std::thread::sleep(VENDOR_BLOW_ENABLE_GAP);
-        // Stage 3: duration + per-nozzle pulse, honouring the coupling.
-        let ms = i64::try_from(blow_time.as_millis()).unwrap_or(i64::MAX);
-        let duration_cmd = encode_blow_duration(ms);
-        self.udp.send_raw(ControllerId::Head, &duration_cmd).map_err(TopologyError::UdpIo)?;
-        self.send_sequence(&blow_pulse_sequence(nozzle, blow_time))
+        self.send_sequence(&blow_sequence(nozzle, blow_time))
     }
 
     /// Fan out software stop to EVERY active controller and report partial failures

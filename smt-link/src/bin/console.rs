@@ -34,16 +34,19 @@ use smt_contract::migration::{
 };
 use smt_contract::safety_state::SafetyResidual;
 use smt_link::udp::{
-    encode_gantry_high_speed, encode_gantry_speed_percent, encode_soft_stop_all, parse_inbound,
-    parse_telemetry, vendor_handshake_parameter_push, vendor_reset_sequence, Axis, ControllerId,
-    Inbound, MachineLink, ParameterUpload, SequenceStep, GANTRY_XY_HOME, HEAD_Z_RETURN_TO_ZERO,
-    NOZZLE_COUNT, UNITS_PER_MM,
+    blow_sequence, encode_gantry_high_speed, encode_gantry_speed_percent, encode_head,
+    encode_head_valve, encode_rail_width_delta_mm, encode_soft_stop_all, feeder_advance_sequence,
+    parse_inbound, parse_telemetry, vendor_handshake_parameter_push, vendor_reset_sequence, Axis,
+    ControllerId, FeederIndex, FeederKind, HeadMode, HeadTarget, HeadValve, Inbound, MachineLink,
+    NozzleIndex, ParameterUpload, SequenceStep, ValveBankId, ValveSignal, CONVEYOR_BOARD_IN,
+    CONVEYOR_BOARD_OUT, CONVEYOR_CLAMP_CYLINDER, GANTRY_XY_HOME, HEAD_Z_RETURN_TO_ZERO,
+    NOZZLE_COUNT, STATUS_PORT_FALLBACK, UNITS_PER_MM,
 };
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// What the board itself says, kept current by a dedicated receive thread.
 ///
@@ -122,7 +125,10 @@ struct Signal {
 
 struct State {
     live: Arc<Mutex<Live>>,
-    link: MachineLink,
+    /// Shared (not held across the sleeps in multi-datagram sequences): a
+    /// purge or feeder advance pauses between datagrams, and holding this
+    /// state's lock across those pauses would stall every `/api/status` poll.
+    link: Arc<MachineLink>,
     armed: bool,
     /// How the console came to be armed, for the status line and the evidence archive.
     armed_by: &'static str,
@@ -130,6 +136,19 @@ struct State {
     head_ip: Ipv4Addr,
     x: f64,
     y: f64,
+    /// Vacuum pump state as last commanded here (`10188k` = on). The pages read
+    /// this to render the pump toggle; the board is never asked, so a pump
+    /// switched by another process shows stale here until this console toggles it.
+    pump: bool,
+    /// Conveyor clamp cylinder state as last commanded here (`10182k`/`10182q`).
+    /// Same staleness caveat as the pump.
+    clamp: bool,
+    /// Head-board valve states as last commanded here: `[0..12)` vacuum
+    /// (`00<n>`), `[12..24)` blow (`00<n+12>`). The board never reports valve
+    /// states, so this is what THIS console sent — the pages' valve toggles
+    /// read it to decide the next state. A valve switched by another process
+    /// shows stale here until this console toggles it.
+    valves: [bool; 24],
     last: String,
 }
 
@@ -171,13 +190,24 @@ fn main() {
         }
     }
 
-    let link = match MachineLink::connect(ip, head_ip) {
+    // camera-service (port 8082) binds the same telemetry port: whichever
+    // process starts second falls back to loopback :6667 and reads the
+    // forwarded copies (`smt_link::udp::STATUS_PORT_FALLBACK`). The :6666 owner
+    // forwards every datagram it receives (see the receive thread below and
+    // `MachineLink::recv_from_forward` in the router waits).
+    let link = Arc::new(match MachineLink::connect_or_fallback(ip, head_ip) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("cannot bind status port :6666 ({e}). Is another smt process running?");
+            eprintln!("cannot bind status port :6666 nor fallback :6667 ({e}).");
             std::process::exit(1);
         }
-    };
+    });
+    if link.owns_status_port() {
+        eprintln!("telemetry: :6666 (owner — forwarding copies to 127.0.0.1:6667)");
+    } else {
+        eprintln!("telemetry: 127.0.0.1:6667 (fallback — reading forwarded copies)");
+    }
+    let owns_status_port = link.owns_status_port();
     let rx_sock = link.try_clone_socket();
     let live: Arc<Mutex<Live>> = Arc::new(Mutex::new(Live::default()));
     let state = Arc::new(Mutex::new(State {
@@ -189,6 +219,9 @@ fn main() {
         head_ip,
         x: 0.0,
         y: 0.0,
+        pump: false,
+        clamp: false,
+        valves: [false; 24],
         last: String::new(),
     }));
 
@@ -202,6 +235,15 @@ fn main() {
                 loop {
                     let Ok((n, _from)) = sock.recv_from(&mut buf) else { continue };
                     let Some(msg) = buf.get(..n) else { continue };
+                    // Forward a copy to the fallback peer when this process owns
+                    // :6666, so camera-service (or a second console) still sees
+                    // the boards. Best-effort: no peer, no error, no retry.
+                    if owns_status_port {
+                        let _ = sock.send_to(
+                            msg,
+                            std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, STATUS_PORT_FALLBACK)),
+                        );
+                    }
                     let Some(m) = parse_inbound(msg) else { continue };
                     let Ok(mut l) = live.lock() else { continue };
                     l.frames = l.frames.saturating_add(1);
@@ -303,6 +345,7 @@ fn handle(mut stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<(
     reader.read_line(&mut req)?;
     // drain the rest of the headers (we take params from the query string, not the body)
     let mut clen = 0usize;
+    let mut content_type: Option<String> = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
@@ -311,18 +354,28 @@ fn handle(mut stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<(
         if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
             clen = v.trim().parse().unwrap_or(0);
         }
+        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-type:") {
+            content_type = Some(v.trim().to_owned());
+        }
     }
-    if clen > 0 {
-        let mut body = vec![0u8; clen.min(4096)];
+    // The body is kept (not drained and dropped): the camera-service proxy
+    // forwards POST bodies verbatim. Capped at 64 KiB, matching
+    // camera-service's own read cap — the admin and calibration requests are
+    // small JSON objects.
+    let body: Vec<u8> = if clen > 0 {
+        let mut body = vec![0u8; clen.min(65536)];
         let _ = reader.read_exact(&mut body);
-    }
+        body
+    } else {
+        Vec::new()
+    };
 
     let mut it = req.split_whitespace();
     let method = it.next().unwrap_or("");
     let target = it.next().unwrap_or("/");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
-    let (status, ctype, body) = route(method, path, query, state);
+    let (status, ctype, body) = route(method, path, query, &body, content_type.as_deref(), state);
     write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
@@ -363,14 +416,220 @@ fn percent_decode(v: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Send one datagram under the Arm gate. `note` is appended to the status
+/// line (e.g. the Code00 caveat on head moves); pass `""` when there is none.
+/// `on_success` runs while the state lock is held, after the send succeeds —
+/// the arms use it to record the commanded state (pump, clamp, valve).
+/// The link is cloned out of the lock before sending, so a slow socket never
+/// stalls `/api/status`.
+fn send_when_armed(
+    state: &Arc<Mutex<State>>,
+    controller: ControllerId,
+    payload: &[u8],
+    note: &str,
+    on_success: impl FnOnce(&mut State),
+) -> (&'static str, &'static str, String) {
+    let what = String::from_utf8_lossy(payload).into_owned();
+    let (armed, link) = {
+        let s = state.lock().unwrap();
+        (s.armed, Arc::clone(&s.link))
+    };
+    if !armed {
+        let mut s = state.lock().unwrap();
+        s.last = format!(
+            "DRY RUN — would send {what}{note} · nothing was sent. Tick the acknowledgement and press ARM to move the machine."
+        );
+        return ("200 OK", "application/json", status_json_locked(&s));
+    }
+    match link.send_raw(controller, payload) {
+        Ok(()) => {
+            let mut s = state.lock().unwrap();
+            on_success(&mut s);
+            s.last = format!("sent {what}{note}");
+            ("200 OK", "application/json", status_json_locked(&s))
+        }
+        Err(e) => {
+            let mut s = state.lock().unwrap();
+            s.last = format!("{what} send failed: {e}");
+            ("502 Bad Gateway", "application/json", status_json_locked(&s))
+        }
+    }
+}
+
+/// Send a multi-datagram sequence (purge, feeder advance, all-valves) under
+/// the Arm gate, without holding the state lock across the pauses between
+/// datagrams. On a mid-sequence failure the status line names the step that
+/// failed and how many steps went out; `on_success` runs only when every step
+/// was sent, so the tracked state is never updated for a partial sequence.
+fn send_sequence_armed(
+    state: &Arc<Mutex<State>>,
+    steps: &[SequenceStep],
+    what: &str,
+    on_success: impl FnOnce(&mut State),
+) -> (&'static str, &'static str, String) {
+    let (armed, link) = {
+        let s = state.lock().unwrap();
+        (s.armed, Arc::clone(&s.link))
+    };
+    if !armed {
+        let mut s = state.lock().unwrap();
+        s.last = format!(
+            "DRY RUN — would send {what} · nothing was sent. Tick the acknowledgement and press ARM to move the machine."
+        );
+        return ("200 OK", "application/json", status_json_locked(&s));
+    }
+    for (i, step) in steps.iter().enumerate() {
+        if let Err(e) = link.send_raw(step.controller, step.payload.as_bytes()) {
+            let mut s = state.lock().unwrap();
+            s.last = format!(
+                "{what} send failed at step {}/{} ({}): {e}",
+                i + 1,
+                steps.len(),
+                step.what
+            );
+            return ("502 Bad Gateway", "application/json", status_json_locked(&s));
+        }
+        if !step.pause.is_zero() {
+            std::thread::sleep(step.pause);
+        }
+    }
+    let mut s = state.lock().unwrap();
+    on_success(&mut s);
+    s.last = format!("sent {what}");
+    ("200 OK", "application/json", status_json_locked(&s))
+}
+
+/// Camera-service base address for the JSON proxy (the console is :8080, the
+/// camera-service is :8082, both loopback). The proxy exists because the pages
+/// are same-origin with the console while the camera-service lives on another
+/// port — browsers would block the cross-origin fetch.
+const CAMERA_SERVICE_ADDR: &str = "127.0.0.1:8082";
+
+/// Forward one JSON request to camera-service :8082 and return its status
+/// line, content type and body. The body is forwarded verbatim. Only JSON
+/// routes are proxied (admin, calibration, autofocus, camera-light, vision);
+/// the MJPEG streams and snapshots stay absolute `:8082` `<img>` sources,
+/// which browsers load cross-origin without CORS. A 5 s connect timeout and a
+/// 300 s read timeout: an autofocus sweep can take minutes (Z moves +
+/// Tenengrad frames), and this connection thread is the only thing that waits.
+fn proxy_to_camera_service(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    content_type: Option<&str>,
+) -> (&'static str, &'static str, String) {
+    let target = if query.is_empty() { path.to_string() } else { format!("{path}?{query}") };
+    let addr: std::net::SocketAddr = match CAMERA_SERVICE_ADDR.parse() {
+        Ok(a) => a,
+        Err(_) => {
+            return (
+                "502 Bad Gateway",
+                "application/json",
+                r#"{"error":"camera-service address is not parseable"}"#.into(),
+            );
+        }
+    };
+    let mut upstream = match std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                "502 Bad Gateway",
+                "application/json",
+                format!(
+                    r#"{{"error":"camera-service :8082 is not reachable ({e}); start smt camera-service first"}}"#
+                ),
+            );
+        }
+    };
+    let _ = upstream.set_read_timeout(Some(Duration::from_secs(300)));
+    let _ = upstream.set_write_timeout(Some(Duration::from_secs(10)));
+    let ct = content_type.unwrap_or("application/json");
+    let mut req = format!(
+        "{method} {target} HTTP/1.1\r\nHost: {CAMERA_SERVICE_ADDR}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(body);
+    if upstream.write_all(&req).is_err() {
+        return (
+            "502 Bad Gateway",
+            "application/json",
+            r#"{"error":"failed writing to camera-service"}"#.into(),
+        );
+    }
+    let mut raw = Vec::new();
+    if upstream.read_to_end(&mut raw).is_err() {
+        return (
+            "502 Bad Gateway",
+            "application/json",
+            r#"{"error":"failed reading from camera-service"}"#.into(),
+        );
+    }
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let Some((head, resp_body)) = text.split_once("\r\n\r\n") else {
+        return (
+            "502 Bad Gateway",
+            "application/json",
+            r#"{"error":"camera-service returned a malformed response"}"#.into(),
+        );
+    };
+    let status_code: u16 =
+        head.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(502);
+    let upstream_ctype = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase().strip_prefix("content-type:").map(|v| v.trim().to_owned())
+        })
+        .unwrap_or_default();
+    if !upstream_ctype.starts_with("application/json") {
+        return (
+            "502 Bad Gateway",
+            "application/json",
+            r#"{"error":"camera-service returned a non-JSON response; this route is not proxied"}"#
+                .into(),
+        );
+    }
+    // The console's route() returns static status strings; the proxy maps the
+    // upstream code to the same set it already uses.
+    let status: &'static str = match status_code {
+        200 => "200 OK",
+        400 => "400 Bad Request",
+        401 => "401 Unauthorized",
+        403 => "403 Forbidden",
+        404 => "404 Not Found",
+        405 => "405 Method Not Allowed",
+        409 => "409 Conflict",
+        413 => "413 Payload Too Large",
+        500 => "500 Internal Server Error",
+        503 => "503 Service Unavailable",
+        _ => "502 Bad Gateway",
+    };
+    (status, "application/json", resp_body.to_string())
+}
+
 fn route(
     method: &str,
     path: &str,
     query: &str,
+    body: &[u8],
+    content_type: Option<&str>,
     state: &Arc<Mutex<State>>,
 ) -> (&'static str, &'static str, String) {
     match (method, path) {
-        ("GET", "/") => ("200 OK", "text/html; charset=utf-8", PAGE.to_string()),
+        // The original operator UI, restored: SMT Studio Pro is the home page,
+        // the operator console and the placement studio are one path each.
+        // The old inline page stays reachable at /classic. Served from the
+        // console so the pages are same-origin with /api/*; the camera streams
+        // stay on camera-service :8082 (proxied below for the JSON calls).
+        ("GET", "/") => ("200 OK", "text/html; charset=utf-8", STUDIO_HTML.to_string()),
+        ("GET", "/console") => {
+            ("200 OK", "text/html; charset=utf-8", OPERATOR_CONSOLE_HTML.to_string())
+        }
+        ("GET", "/placement") => {
+            ("200 OK", "text/html; charset=utf-8", PLACEMENT_STUDIO_HTML.to_string())
+        }
+        ("GET", "/classic") => ("200 OK", "text/html; charset=utf-8", PAGE.to_string()),
         ("GET", "/api/status") => ("200 OK", "application/json", status_json(state)),
         ("GET", "/api/machine") => ("200 OK", "application/json", machine_json(state)),
         ("POST", "/api/arm") => {
@@ -714,8 +973,453 @@ fn route(
             }
             ("200 OK", "application/json", status_json(state))
         }
+        // --- Head (12 Z lifts, 12 rotations, 24 valves) ---
+        //
+        // The pages' head controls, which were 404s until now. Z is in motor
+        // steps (i64), never mm. Positive Z steps are refused outright (the
+        // admin API's `lift_settled` rule): Code00 relative/absolute is
+        // unproven on the host (truth test 3), and a positive step under the
+        // wrong reading drives a nozzle UP into its mechanical stop. A retract
+        // is 102w (sequence `z_zero`), never a positive step.
+        ("POST", "/api/head/z") => {
+            let nozzle = qget(query, "nozzle").and_then(|v| v.parse::<u8>().ok());
+            let steps = qget(query, "steps").and_then(|v| v.parse::<i64>().ok());
+            let (Some(nozzle), Some(steps)) = (nozzle, steps) else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"nozzle (1..12) and steps are required"}"#.into(),
+                );
+            };
+            let Some(nozzle) = NozzleIndex::new(nozzle) else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"nozzle out of 1..=12"}"#.into(),
+                );
+            };
+            if steps > 0 {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"positive Z steps refused: Code00 relative/absolute is unproven — retract via 102w (sequence z_zero) instead"}"#.into(),
+                );
+            }
+            let payload = encode_head(HeadMode::Code00, HeadTarget::Lift(nozzle), steps);
+            send_when_armed(
+                state,
+                ControllerId::Head,
+                &payload,
+                " (Code00 absolute vs relative unproven — host test 3)",
+                |_| {},
+            )
+        }
+        ("POST", "/api/head/r") => {
+            let nozzle = qget(query, "nozzle").and_then(|v| v.parse::<u8>().ok());
+            let steps = qget(query, "steps").and_then(|v| v.parse::<i64>().ok());
+            let (Some(nozzle), Some(steps)) = (nozzle, steps) else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"nozzle (1..12) and steps are required"}"#.into(),
+                );
+            };
+            let Some(nozzle) = NozzleIndex::new(nozzle) else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"nozzle out of 1..=12"}"#.into(),
+                );
+            };
+            // Rotation steps are signed (direction), not a Z lift: no positive
+            // refusal applies here.
+            let payload = encode_head(HeadMode::Code00, HeadTarget::Rotation(nozzle), steps);
+            send_when_armed(
+                state,
+                ControllerId::Head,
+                &payload,
+                " (Code00 absolute vs relative unproven — host test 3)",
+                |_| {},
+            )
+        }
+        ("POST", "/api/nozzle/rotate-deg") => {
+            let nozzle = qget(query, "nozzle").and_then(|v| v.parse::<u8>().ok());
+            let deg: Option<f64> = qget(query, "deg").and_then(|v| v.parse().ok());
+            let scale: Option<f64> = qget(query, "steps_per_deg").and_then(|v| v.parse().ok());
+            let (Some(nozzle), Some(deg)) = (nozzle, deg) else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"nozzle (1..12) and deg are required"}"#.into(),
+                );
+            };
+            let Some(nozzle) = NozzleIndex::new(nozzle) else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"nozzle out of 1..=12"}"#.into(),
+                );
+            };
+            // There is NO measured R scale on this machine: the degrees-to-steps
+            // scale lives in the vendor's runtime configuration, not in its
+            // binary, and no value has ever been measured here. The operator
+            // supplies the scale they measured; without it the request is
+            // refused rather than guessed.
+            let Some(scale) = scale.filter(|s| s.is_finite() && *s > 0.0) else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"steps_per_deg is required: no measured rotation scale exists on this machine — pass the host-measured steps per degree"}"#.into(),
+                );
+            };
+            if !deg.is_finite() || deg.abs() > 360.0 {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"deg must be finite and within ±360"}"#.into(),
+                );
+            }
+            let steps_f = deg * scale;
+            if !steps_f.is_finite() || steps_f.abs() >= 9.0e18 {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"deg × steps_per_deg does not fit a step count"}"#.into(),
+                );
+            }
+            let steps = steps_f.round() as i64;
+            let payload = encode_head(HeadMode::Code00, HeadTarget::Rotation(nozzle), steps);
+            send_when_armed(
+                state,
+                ControllerId::Head,
+                &payload,
+                &format!(" ({deg}° × {scale} steps/deg; Code00 absolute vs relative unproven — host test 3)"),
+                |_| {},
+            )
+        }
+        ("POST", "/api/head/valve") => {
+            let nozzle = qget(query, "nozzle").and_then(|v| v.parse::<u8>().ok());
+            let valve_type = qget(query, "type");
+            let valve_state = qget(query, "state").and_then(|v| v.parse::<u8>().ok());
+            let (Some(nozzle), Some(valve_type), Some(valve_state)) =
+                (nozzle, valve_type, valve_state)
+            else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"nozzle (1..12), type (vacuum|blow) and state (0|1) are required"}"#.into(),
+                );
+            };
+            let Some(nozzle) = NozzleIndex::new(nozzle) else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"nozzle out of 1..=12"}"#.into(),
+                );
+            };
+            let (bank, open) = match (valve_type.as_str(), valve_state) {
+                ("vacuum", 1) => (ValveBankId::Vacuum, true),
+                ("vacuum", 0) => (ValveBankId::Vacuum, false),
+                ("blow", 0) => (ValveBankId::Blow, false),
+                // A blow valve held open is not a state the vendor ever
+                // commands: blow is a pulse (see /api/head/purge), not a
+                // steady state.
+                ("blow", 1) => {
+                    return (
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":"blow cannot be held open: blow is a pulse, not a steady state — use /api/head/purge"}"#.into(),
+                    );
+                }
+                _ => {
+                    return (
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":"type must be vacuum|blow and state 0|1"}"#.into(),
+                    );
+                }
+            };
+            let signal = if open { ValveSignal::OPEN } else { ValveSignal::CLOSED };
+            let valve = HeadValve::new(bank, nozzle);
+            let payload = encode_head_valve(valve, signal);
+            let idx = valve.wire_index() as usize - 1;
+            send_when_armed(state, ControllerId::Head, &payload, "", move |s| {
+                // `idx` is a wire index 1..=24 minus one, so always in range;
+                // `get_mut` keeps the workspace's no-indexing lint happy.
+                if let Some(v) = s.valves.get_mut(idx) {
+                    *v = open;
+                }
+            })
+        }
+        ("POST", "/api/head/purge") => {
+            let nozzle = qget(query, "nozzle").and_then(|v| v.parse::<u8>().ok());
+            let ms: i64 = qget(query, "ms").and_then(|v| v.parse().ok()).unwrap_or(120);
+            let Some(nozzle) = nozzle.and_then(NozzleIndex::new) else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"nozzle (1..12) is required"}"#.into(),
+                );
+            };
+            // The admin API caps blow at 250 ms (PlacementSettings); the
+            // console honours the same bound.
+            if !(1..=250).contains(&ms) {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"ms must be 1..=250"}"#.into(),
+                );
+            }
+            let steps = blow_sequence(nozzle, Duration::from_millis(ms as u64));
+            send_sequence_armed(
+                state,
+                &steps,
+                &format!("purge nozzle {} ({} ms blow)", nozzle.get(), ms),
+                |_| {},
+            )
+        }
+        ("POST", "/api/head/all-valves") => {
+            let (bank, open) = match qget(query, "action").as_deref() {
+                Some("vacuum_on") => (ValveBankId::Vacuum, true),
+                Some("vacuum_off") => (ValveBankId::Vacuum, false),
+                Some("blow_off") => (ValveBankId::Blow, false),
+                // There is no blow_on: blow is a pulse, not a steady state.
+                Some("blow_on") => {
+                    return (
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":"blow cannot be held open: blow is a pulse — use /api/head/purge per nozzle"}"#.into(),
+                    );
+                }
+                _ => {
+                    return (
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":"action must be vacuum_on|vacuum_off|blow_off"}"#.into(),
+                    );
+                }
+            };
+            let steps: Vec<SequenceStep> = (1..=NOZZLE_COUNT)
+                .filter_map(NozzleIndex::new)
+                .map(|nozzle| {
+                    let valve = HeadValve::new(bank, nozzle);
+                    let signal = if open { ValveSignal::OPEN } else { ValveSignal::CLOSED };
+                    let payload =
+                        String::from_utf8_lossy(&encode_head_valve(valve, signal)).into_owned();
+                    SequenceStep {
+                        controller: ControllerId::Head,
+                        payload,
+                        what: "head valve",
+                        pause: Duration::ZERO,
+                    }
+                })
+                .collect();
+            let bank_name = if bank == ValveBankId::Vacuum { "vacuum" } else { "blow" };
+            let base = if bank == ValveBankId::Vacuum { 0 } else { 12 };
+            let what = format!("all {bank_name} valves {}", if open { "open" } else { "closed" });
+            send_sequence_armed(state, &steps, &what, move |s| {
+                for i in 0..12 {
+                    if let Some(v) = s.valves.get_mut(base + i) {
+                        *v = open;
+                    }
+                }
+            })
+        }
+        // --- Peripherals (gantry board :1000) ---
+        ("POST", "/api/pump") => {
+            let state_param = qget(query, "state").and_then(|v| v.parse::<u8>().ok());
+            let Some(state_param) = state_param else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"state (0|1) is required"}"#.into(),
+                );
+            };
+            let on = match state_param {
+                1 => true,
+                0 => false,
+                _ => {
+                    return (
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":"state must be 0|1"}"#.into(),
+                    );
+                }
+            };
+            // Pneumatics are active-low: `k` = ON. 10188k = pump ON,
+            // 10188q = pump OFF (udp-protocol.md §10.36).
+            let payload = if on { "10188k" } else { "10188q" };
+            send_when_armed(state, ControllerId::Gantry, payload.as_bytes(), "", move |s| {
+                s.pump = on;
+            })
+        }
+        ("POST", "/api/conveyor") => {
+            let dir = qget(query, "dir");
+            let payload = match dir.as_deref() {
+                Some("in") => CONVEYOR_BOARD_IN,
+                Some("out") => CONVEYOR_BOARD_OUT,
+                _ => {
+                    return (
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":"dir must be in|out"}"#.into(),
+                    );
+                }
+            };
+            send_when_armed(state, ControllerId::Gantry, payload.as_bytes(), "", |_| {})
+        }
+        ("POST", "/api/clamp") => {
+            // The clamp cylinder's polarity is NOT established: the vendor
+            // sends the literal pair `10182k` then `10182q` and the docs
+            // record it uninterpreted (see `CONVEYOR_CLAMP_CYLINDER`) —
+            // guessing which one clamps would put a wrong note on an actuator
+            // that closes on whatever is between its jaws. So this route
+            // alternates the pair and reports only which datagram was sent;
+            // `clamp` in /api/status means "the last clamp datagram was
+            // 10182k", not "the clamp is closed".
+            let (armed, link, next_is_k) = {
+                let s = state.lock().unwrap();
+                (s.armed, Arc::clone(&s.link), !s.clamp)
+            };
+            let payload =
+                if next_is_k { CONVEYOR_CLAMP_CYLINDER[0] } else { CONVEYOR_CLAMP_CYLINDER[1] };
+            if !armed {
+                let mut s = state.lock().unwrap();
+                s.last = format!(
+                    "DRY RUN — would send {payload} (clamp cylinder) · nothing was sent. Tick the acknowledgement and press ARM to move the machine."
+                );
+                return ("200 OK", "application/json", status_json_locked(&s));
+            }
+            match link.send_raw(ControllerId::Gantry, payload.as_bytes()) {
+                Ok(()) => {
+                    let mut s = state.lock().unwrap();
+                    s.clamp = next_is_k;
+                    s.last = format!(
+                        "sent {payload} (clamp cylinder — which of k/q clamps is not established; see the route docs)"
+                    );
+                    ("200 OK", "application/json", status_json_locked(&s))
+                }
+                Err(e) => {
+                    let mut s = state.lock().unwrap();
+                    s.last = format!("{payload} send failed: {e}");
+                    ("502 Bad Gateway", "application/json", status_json_locked(&s))
+                }
+            }
+        }
+        ("POST", "/api/rail") => {
+            let delta: Option<f64> = qget(query, "delta_mm").and_then(|v| v.parse().ok());
+            let Some(delta) = delta else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"delta_mm is required"}"#.into(),
+                );
+            };
+            let Some(payload) = encode_rail_width_delta_mm(delta) else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"delta_mm must be finite and non-zero after rounding to rail pulses"}"#.into(),
+                );
+            };
+            send_when_armed(state, ControllerId::Gantry, &payload, "", |_| {})
+        }
+        ("POST", "/api/feeder/advance") => {
+            let id = qget(query, "id").and_then(|v| v.parse::<u8>().ok());
+            let interval: i64 = qget(query, "interval").and_then(|v| v.parse().ok()).unwrap_or(80);
+            let Some(id) = id.and_then(FeederIndex::new) else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"id (1..80) is required"}"#.into(),
+                );
+            };
+            if !(1..=10_000).contains(&interval) {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"interval must be 1..=10000 ms"}"#.into(),
+                );
+            }
+            let Some(steps) = feeder_advance_sequence(
+                FeederKind::Pneumatic,
+                id,
+                Duration::from_millis(interval as u64),
+            ) else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"feeder advance refused for this feeder kind"}"#.into(),
+                );
+            };
+            send_sequence_armed(
+                state,
+                &steps,
+                &format!("feeder {} advance ({} ms dwell)", id.get(), interval),
+                |_| {},
+            )
+        }
+        // --- Absolute moves and datum ---
+        ("POST", "/api/moveto") => {
+            let x: f64 = qget(query, "x").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let y: f64 = qget(query, "y").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let (here_x, here_y) = here_xy(state);
+            let dx = x - here_x;
+            let dy = y - here_y;
+            if dx.abs() > 0.005 {
+                let _ = do_jog(state, Axis::X, dx);
+            }
+            if dy.abs() > 0.005 {
+                let _ = do_jog(state, Axis::Y, dy);
+            }
+            let mut s = state.lock().unwrap();
+            // `do_jog` already wrote the refusal or the send into `last`
+            // when a move was refused or failed; only overwrite it when the
+            // gantry actually got there.
+            if (s.x - x).abs() <= 0.005 && (s.y - y).abs() <= 0.005 {
+                s.last = format!("moveto {x:.2}, {y:.2} (from {here_x:.2}, {here_y:.2})");
+            }
+            ("200 OK", "application/json", status_json_locked(&s))
+        }
+        ("POST", "/api/set-datum") => {
+            let mut s = state.lock().unwrap();
+            // The datum is this console's tracked position only: the boards
+            // carry no datum command, and the vendor origin is the machine
+            // origin (no frame offset). Resetting the accumulator declares the
+            // current physical position the new (0, 0).
+            s.x = 0.0;
+            s.y = 0.0;
+            s.last = "datum set: current position is now 0, 0 (this console's tracked position only — the boards carry no datum)"
+                .into();
+            ("200 OK", "application/json", status_json_locked(&s))
+        }
+        // --- Camera-service proxy (JSON only) ---
+        //
+        // The admin, calibration, autofocus, camera-light and vision calls
+        // live in camera-service :8082. The pages are same-origin with this
+        // console, so they call the relative paths here and the console
+        // forwards them server-side — the browser never fetches :8082
+        // cross-origin. The MJPEG streams and snapshots are NOT proxied (the
+        // pages load them as absolute :8082 `<img>` sources, which need no
+        // CORS), and neither is /admin (camera-service serves it directly).
+        _ if path.starts_with("/api/admin/")
+            || path.starts_with("/api/calibration/")
+            || path.starts_with("/api/camera/")
+            || path.starts_with("/api/vision/") =>
+        {
+            proxy_to_camera_service(method, path, query, body, content_type)
+        }
         _ => ("404 Not Found", "application/json", r#"{"error":"not found"}"#.into()),
     }
+}
+
+/// Where the gantry actually is, preferring what the board says over what
+/// this console has commanded — the same rule `do_jog` uses for its envelope
+/// check. Shared by `/api/moveto` (absolute moves are deltas from here).
+fn here_xy(state: &Arc<Mutex<State>>) -> (f64, f64) {
+    let s = state.lock().unwrap();
+    let from_board = s.live.lock().ok().and_then(|l| l.last_rx.map(|_| (l.x_mm, l.y_mm)));
+    from_board.unwrap_or((s.x, s.y))
 }
 
 /// The travel envelope this console will not command outside of.
@@ -887,11 +1591,24 @@ fn status_json_locked(s: &State) -> String {
         ),
         Err(_) => (String::new(), String::new(), String::new(), None),
     };
+    // Valve states as last commanded here (see `State::valves`): the pages'
+    // valve toggles read these to decide the next state.
+    let valves = s
+        .valves
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let bank = if i < 12 { 'v' } else { 'b' };
+            let n = i % 12 + 1;
+            format!(r#""{bank}_{n}":{v}"#)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
         // Both boards are reported: an operator looking at this console needs to know
         // which gantry AND which head it is pointed at, because they are two machines
         // as far as the wire is concerned.
-        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"signals":[{}],"watching_ms":{},"reset_ok_ms":{},"link_up":[{}],"limit_ms":{},"limit_word":{},"start_req_ms":{},"z_pulses":{},"last":{}}}"#,
+        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"signals":[{}],"watching_ms":{},"reset_ok_ms":{},"link_up":[{}],"limit_ms":{},"limit_word":{},"start_req_ms":{},"z_pulses":{},"pump":{},"clamp":{},"valves":{{{}}},"last":{}}}"#,
         s.armed,
         json_str(s.armed_by),
         s.ip,
@@ -915,6 +1632,9 @@ fn status_json_locked(s: &State) -> String {
         limit_word.as_deref().map_or_else(|| "null".to_owned(), json_str),
         start_req_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
         z_pulses.map_or_else(|| "null".to_owned(), |v| v.to_string()),
+        s.pump,
+        s.clamp,
+        valves,
         json_str(&s.last)
     )
 }
@@ -932,6 +1652,14 @@ fn json_str(s: &str) -> String {
     out.push('"');
     out
 }
+
+/// The original operator UI (`webui/`, present since the base commit), served
+/// from the console on :8080 so the pages are same-origin with `/api/*`.
+/// Compiled into the binary like the camera-service does for `/admin`, so the
+/// host needs no runtime file path for them.
+const STUDIO_HTML: &str = include_str!("../../../webui/index.html");
+const OPERATOR_CONSOLE_HTML: &str = include_str!("../../../webui/operator-console.html");
+const PLACEMENT_STUDIO_HTML: &str = include_str!("../../../webui/placement-studio.html");
 
 const PAGE: &str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1009,6 +1737,7 @@ input[type=number]{font:inherit;background:var(--panel-2);border:1px solid var(-
   <div>
     <h1>SMT operator console</h1>
     <div class="pills" id="boards"></div>
+    <div style="margin-top:6px;font-size:13px;color:var(--dim)">Pages: <a href="/">Studio</a> · <a href="/console">Operator Console</a> · <a href="/placement">Placement Studio</a> · this page is <a href="/classic">/classic</a></div>
   </div>
   <button class="stop" onclick="stop()">STOP</button>
 </div>

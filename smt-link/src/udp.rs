@@ -1482,6 +1482,38 @@ pub fn blow_pulse_sequence(nozzle: NozzleIndex, blow_time: Duration) -> Vec<Sequ
     ]
 }
 
+/// The vendor's full 3-stage blow sequence as ordered [`SequenceStep`]s, for
+/// one nozzle: `1022r` (enable the blow function), a 58 ms pause (the vendor
+/// host's own literal `Thread.Sleep(58)`), the duration `10<t>Q`, then the
+/// per-nozzle pulse frames ([`blow_pulse_sequence`]).
+///
+/// Both [`crate::topology::MachineRouter::head_blow`] and the operator
+/// console's purge route send exactly this sequence — any change to the blow
+/// protocol is made here, not in two places. `blow_time` is the vendor's
+/// `textBox吹气` value; its unit is not established (milliseconds is the
+/// obvious reading — see [`encode_blow_duration`]).
+#[must_use]
+pub fn blow_sequence(nozzle: NozzleIndex, blow_time: Duration) -> Vec<SequenceStep> {
+    let ms = i64::try_from(blow_time.as_millis()).unwrap_or(i64::MAX);
+    let mut steps = vec![
+        SequenceStep {
+            controller: ControllerId::Head,
+            payload: String::from_utf8_lossy(BLOW_ENABLE).into_owned(),
+            what: "blow enable (1022r)",
+            pause: VENDOR_BLOW_ENABLE_GAP,
+        },
+        SequenceStep {
+            controller: ControllerId::Head,
+            payload: String::from_utf8(encode_blow_duration(ms))
+                .expect("encode_blow_duration emits ASCII"),
+            what: "blow duration (10<t>Q)",
+            pause: Duration::ZERO,
+        },
+    ];
+    steps.extend(blow_pulse_sequence(nozzle, blow_time));
+    steps
+}
+
 /// The rail-width motor's pulses per millimetre — `Bmc`, column 4 of line 2 of
 /// `贴片机运行参数.txt`.
 ///
@@ -3265,6 +3297,22 @@ mod tests {
         // Two vendor pauses, two different lengths, two different sequences -- so
         // neither is a general rate limit.
         assert_ne!(VENDOR_BLOW_ENABLE_GAP, VENDOR_Q_DATAGRAM_GAP);
+    }
+
+    #[test]
+    fn blow_sequence_is_enable_gap_duration_then_the_pulse_frames() {
+        let seq = blow_sequence(NozzleIndex::new(1).unwrap(), Duration::from_millis(120));
+        assert_eq!(seq.len(), 4);
+        assert_eq!(seq[0].payload, "1022r");
+        assert_eq!(seq[0].pause, VENDOR_BLOW_ENABLE_GAP);
+        assert_eq!(seq[1].payload, "10120Q");
+        assert_eq!(seq[1].pause, Duration::ZERO);
+        // The per-nozzle pulse frames, with the blow time as the gap between them.
+        assert_eq!(seq[2].payload, "0013k");
+        assert_eq!(seq[2].pause, Duration::from_millis(120));
+        assert_eq!(seq[3].payload, "0013q");
+        assert_eq!(seq[3].pause, Duration::ZERO);
+        assert!(seq.iter().all(|s| s.controller == ControllerId::Head));
     }
 
     #[test]

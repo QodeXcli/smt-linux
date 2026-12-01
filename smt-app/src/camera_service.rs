@@ -1145,8 +1145,15 @@ async fn write_response(
         503 => "Service Unavailable",
         _ => "OK",
     };
+    // The header block MUST end with the blank line (`\r\n\r\n`): without it the
+    // body bytes are parsed as more headers by every HTTP client — curl
+    // reports "transfer closed with N bytes remaining", Python raises
+    // `IncompleteRead`, and .NET fails with "Header name is invalid" — even
+    // though every byte was written and `Content-Length` was exact. (This was
+    // the host smoke-test failure of 2026-12-01: the missing terminator, not a
+    // missing flush or a wrong length.)
     let header = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{}\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{}\r\n\r\n",
         body.len(),
         if close { "Connection: close" } else { "Connection: keep-alive" }
     );
@@ -1531,5 +1538,218 @@ mod tests {
         let json = status_json(&state);
         assert!(json.contains("DA6699970"), "{json}");
         assert!(json.contains("DA5607758"), "{json}");
+    }
+
+    // --- HTTP response framing regression tests (2026-12-01 host failure) ---
+    //
+    // `write_response` used to emit the header block WITHOUT the terminating
+    // blank line, so every HTTP client parsed the body bytes as more headers
+    // and never saw a body (curl: "transfer closed with N bytes remaining",
+    // Python: `IncompleteRead`, .NET: "Header name is invalid") — even though
+    // all bytes were written and `Content-Length` was exact. These tests read
+    // a whole response off a loopback socket and assert it parses as valid
+    // HTTP: blank-line-terminated headers, `Content-Length` == body length,
+    // body bytes exactly as sent.
+
+    use std::sync::atomic::AtomicU64;
+
+    static HTTP_TEST_STORE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// Split one raw HTTP response at the FIRST blank line; assert the body
+    /// length equals `Content-Length`; return `(head, body)`.
+    fn split_response(raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let pos =
+            find_subslice(raw, b"\r\n\r\n").expect("response header block ends with a blank line");
+        let head = raw.get(..pos).unwrap_or(&[]).to_vec();
+        let body = raw.get(pos + 4..).unwrap_or(&[]).to_vec();
+        let cl = parse_content_length(&head);
+        assert_eq!(body.len(), cl, "body length must equal Content-Length");
+        (head, body)
+    }
+
+    #[tokio::test]
+    async fn write_response_terminates_headers_and_delivers_full_body() {
+        for size in [275usize, 200_000] {
+            // Body with embedded CRLFCRLF sequences: a client that splits at
+            // the FIRST blank line must still recover the whole body.
+            let mut body: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            for at in [10usize, 1000, size / 2] {
+                if at + 4 <= size {
+                    body[at..at + 4].copy_from_slice(b"\r\n\r\n");
+                }
+            }
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let body_for_server = body.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                // `handle_conn` reads the whole request before responding; do
+                // the same — closing with the request still unread in the
+                // receive buffer resets the connection (RST) and discards the
+                // response bytes the client has not read yet.
+                let _ = read_http_request(&mut stream).await;
+                write_response(
+                    &mut stream,
+                    200,
+                    "application/octet-stream",
+                    &body_for_server,
+                    true,
+                )
+                .await
+                .expect("write_response succeeds");
+                // `handle_conn` drops the stream right after the response; do
+                // the same so the client sees EOF.
+            });
+            let mut client = TcpStream::connect(addr).await.expect("connect");
+            client.write_all(b"GET /x HTTP/1.1\r\nHost: x\r\n\r\n").await.expect("request write");
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).await.expect("read_to_end");
+            server.await.expect("server task");
+            let (head, got) = split_response(&raw);
+            assert_eq!(got, body, "body bytes must round-trip exactly (size {size})");
+            assert!(
+                std::str::from_utf8(&head).expect("head is ASCII").contains("Content-Length: "),
+                "head: {}",
+                String::from_utf8_lossy(&head)
+            );
+        }
+    }
+
+    /// Serialises the loopback-router tests in this binary (the `:6666` link
+    /// is a single fixed port; the guard is held for the whole test because
+    /// the link lives that long). An async-aware lock: the guard is held
+    /// across await points, which clippy forbids for a `std` mutex guard.
+    /// Cross-binary clashes are still handled by the retry loop below.
+    static HTTP_LINK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Loopback `:6666` link for the router, retrying on `AddrInUse` like
+    /// `admin_api::tests::test_state` (another test binary may hold it).
+    /// Returns the router and the link guard, which the caller must keep alive
+    /// for the whole test.
+    async fn loopback_router() -> (Arc<MachineRouter>, tokio::sync::MutexGuard<'static, ()>) {
+        let link_guard = HTTP_LINK_LOCK.lock().await;
+        let mut link = None;
+        for _ in 0..100 {
+            match MachineLink::connect(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(127, 0, 0, 1)) {
+                Ok(l) => {
+                    link = Some(l);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("loopback link connects: {e}"),
+            }
+        }
+        let link = link.expect("loopback link connects (port 6666 stayed busy)");
+        (
+            Arc::new(
+                MachineRouter::new(MachineTopology::TwoBoardVendorGantry, Arc::new(link), None)
+                    .expect("router builds"),
+            ),
+            link_guard,
+        )
+    }
+
+    /// A throwaway [`AdminState`] on the loopback router, like
+    /// `admin_api::tests::test_state`. Returns the store path for cleanup.
+    fn test_admin_state(router: Arc<MachineRouter>) -> (AdminState, std::path::PathBuf) {
+        let n = HTTP_TEST_STORE_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let store_path =
+            std::env::temp_dir().join(format!("camera_http_test_{}_{n}.db", std::process::id()));
+        let bank_store = BankStore::open(&store_path).expect("test store opens");
+        let bank = bank_store.load_bank().expect("empty bank loads");
+        let db = Connection::open_in_memory().expect("in-memory db opens");
+        (
+            AdminState {
+                router,
+                cancel: CancelToken::new(),
+                feeders: Mutex::new(bank),
+                bank_store: Mutex::new(bank_store),
+                db: Mutex::new(db),
+                session: Mutex::new(None),
+                top_affine: Mutex::new(None),
+                bottom_affine: Mutex::new(None),
+                gantry_xy_mm: Mutex::new((0.0, 0.0)),
+                z_retracted: Mutex::new(false),
+                active_board_alignment: Mutex::new(None),
+                xy_limits_mm: None,
+                bottom_cam_center_xy_mm: None,
+                max_single_nudge_mm: 0.50,
+            },
+            store_path,
+        )
+    }
+
+    fn remove_store_files(path: &std::path::Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let p = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// End-to-end: `GET /snapshot/top` through the real [`handle_conn`] must
+    /// deliver a large seeded frame byte-for-byte (the host case: 13,547 bytes
+    /// arrived as 13,485 with 62 missing).
+    #[tokio::test]
+    async fn handle_conn_snapshot_delivers_full_body() {
+        let mut jpeg = vec![0xAB; 100_000];
+        jpeg[0] = 0xFF;
+        jpeg[1] = 0xD8;
+        jpeg[100_000 - 2] = 0xFF;
+        jpeg[100_000 - 1] = 0xD9;
+        jpeg[5000..5004].copy_from_slice(b"\r\n\r\n");
+        let state = Arc::new(RwLock::new(SharedState::default()));
+        {
+            let mut st = write_state(&state);
+            st.top.frame = Some(Arc::new(jpeg.clone()));
+        }
+        let (router, _link_guard) = loopback_router().await;
+        let (admin, store_path) = test_admin_state(Arc::clone(&router));
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            handle_conn(stream, state, router, Arc::new(admin), stop).await;
+        });
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client
+            .write_all(b"GET /snapshot/top HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .expect("request write");
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.expect("read_to_end");
+        server.await.expect("server task");
+        let (_head, got) = split_response(&raw);
+        assert_eq!(got, jpeg, "snapshot body must round-trip exactly");
+        remove_store_files(&store_path);
+    }
+
+    /// End-to-end: `GET /status` through the real [`handle_conn`] must return
+    /// a body that parses as JSON (the host case: headers arrived, body never
+    /// did — `Content-Length: 275` with 0 body bytes read).
+    #[tokio::test]
+    async fn handle_conn_status_returns_parseable_json() {
+        let state = Arc::new(RwLock::new(SharedState::default()));
+        let (router, _link_guard) = loopback_router().await;
+        let (admin, store_path) = test_admin_state(Arc::clone(&router));
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            handle_conn(stream, state, router, Arc::new(admin), stop).await;
+        });
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client.write_all(b"GET /status HTTP/1.1\r\nHost: x\r\n\r\n").await.expect("request write");
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.expect("read_to_end");
+        server.await.expect("server task");
+        let (_head, body) = split_response(&raw);
+        let value: serde_json::Value =
+            serde_json::from_slice(&body).expect("status body parses as JSON");
+        assert_eq!(value["cameras"]["top"]["serial"], "DA6699970");
+        remove_store_files(&store_path);
     }
 }

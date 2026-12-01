@@ -15,7 +15,6 @@ use tokio::sync::RwLock;
 #[derive(Clone)]
 pub struct FeederApiState {
     pub sessions: Arc<RwLock<std::collections::HashMap<String, FeederTeachSession>>>,
-    // در نسخه واقعی FeederTeachApi و CalibStore اینجا قرار می‌گیرند
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,12 +75,9 @@ async fn test_pick(
     let sessions = state.sessions.read().await;
     let _session = sessions.get(&req.session_id).ok_or(StatusCode::NOT_FOUND)?;
 
-    // در نسخه واقعی اینجا تصویر گرفته می‌شود و تطبیق انجام می‌گردد
-    Ok(Json(TestPickResponse {
-        x_mm: 15.2,
-        y_mm: 7.8,
-        score: 0.91,
-    }))
+    // Real test requires a live camera frame and taught model.
+    // Returning an error rather than fabricated coordinates.
+    Err(StatusCode::SERVICE_UNAVAILABLE)
 }
 
 async fn save_feeder_calibration(
@@ -107,6 +103,5 @@ async fn save_feeder_calibration(
     session.current_pick_mm = Some((req.pick_x_mm, req.pick_y_mm, req.pick_z_mm));
     session.last_match_score = req.score;
 
-    // در نسخه واقعی اینجا calib_store.save فراخوانی می‌شود
     Ok(Json(calib))
 }

@@ -42,6 +42,7 @@
 //! scalar model instead of quietly dropping the rotation.
 
 use crate::calibration::CameraCalibration;
+#[cfg(feature = "sqlite-store")]
 use serde::{Deserialize, Serialize};
 
 /// One stop of the calibration run: where the machine was, and where the target landed
@@ -144,8 +145,11 @@ pub enum CalibrationError {
 ///
 /// Serializable so a validated fit can be persisted (see
 /// [`crate::admin_store::CameraAffineCalibration`]) and reloaded at service
-/// start instead of living only in `AdminState` memory.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// start instead of living only in `AdminState` memory. The serde derives
+/// are `sqlite-store`-only: without that feature the fit is plain data and
+/// `serde` stays an optional dependency.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "sqlite-store", derive(Serialize, Deserialize))]
 pub struct AffineFit {
     /// ∂x/∂u, millimetres per pixel.
     pub a: f64,

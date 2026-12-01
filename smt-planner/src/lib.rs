@@ -1,3 +1,7 @@
-// existing content will be preserved by the push tool if we only add the mod
-// In practice we declare the new module here.
+//! SMT Planner — motion planning and path optimization for the pick-and-place machine.
+
 pub mod assignment;
+pub mod path;
+
+pub use path::{HybridPathOptimizer, AdvancedGeneticAlgorithm, MaxMinAntSystem, PathPlanningBridge, TimeModel};
+pub use assignment::{AutoAssigner, LoadingPlan};

@@ -1744,6 +1744,11 @@ in-flight command flag, zeroes nozzle 1's Z position and turns its button green.
 loop `102w` → motion → `z1`…`z12` closes. The other 24 have no decoded meaning; `parse_inbound`
 carries them verbatim rather than dropping them.
 
+`B` and `P` left that list on 2026-12-01: the decompiled vendor binary
+(`DSznkj12T.exe`) reads both as motion-complete tokens. `parse_inbound` decodes them as
+`Inbound::MotionComplete { token }`, carrying the token verbatim because whether `B`
+and `P` mean different motions is not established — and nothing acts on them yet.
+
 #### The vendor's own status box, and why a listener still beats it
 
 `W33rcUwOt5` is named `textBoxxxx` but is dressed as a label — `ButtonFace` background, no

@@ -2088,6 +2088,19 @@ pub enum Inbound {
     /// `z1` … `z12` — nozzle *n*'s Z axis has reached zero. The completion signal for
     /// homing, one per nozzle.
     ZeroReached(NozzleIndex),
+    /// `B` / `P` — a motion-complete token on `:6666`.
+    ///
+    /// ⚠ Read from the decompiled vendor binary (`DSznkj12T.exe`, 2026-12-01): both
+    /// tokens mean a motion finished. What is **not** established is whether `B` and
+    /// `P` mean different motions (gantry vs head, or which axis group) — so the token
+    /// is carried verbatim and nothing acts on it yet. Decoded so it can be SEEN,
+    /// never acted on: no wait in `MachineRouter` depends on it, and `z1`…`z12`
+    /// ([`Inbound::ZeroReached`]) plus `z,<pulses>,s` ([`Inbound::ZPosition`]) stay
+    /// the authoritative Z completion/position signals.
+    MotionComplete {
+        /// The token exactly as the board sent it: `B` or `P`.
+        token: char,
+    },
     /// `p` — the message that clears the reset flags.
     ///
     /// ⚠ **The name is an inference and the variant is named more confidently than the
@@ -2242,6 +2255,11 @@ pub fn parse_inbound(buf: &[u8]) -> Option<Inbound> {
         "ok" => return Some(Inbound::LinkEstablished { board: ControllerId::Gantry }),
         "OK" => return Some(Inbound::LinkEstablished { board: ControllerId::Head }),
         "p" => return Some(Inbound::ResetComplete),
+        // ⚠ Case-sensitive on purpose: uppercase `B`/`P` are motion-complete tokens
+        // (decompiled DSznkj12T.exe, 2026-12-01); lowercase `p` is the reset-clear
+        // above and lowercase `b` stays an undecoded word.
+        "B" => return Some(Inbound::MotionComplete { token: 'B' }),
+        "P" => return Some(Inbound::MotionComplete { token: 'P' }),
         // ⚠ Decoded so it can be SEEN, never acted on. See Inbound::StartRequested.
         "KK" => return Some(Inbound::StartRequested),
         "jt" => return Some(Inbound::FeederBounceProtection),
@@ -2915,6 +2933,12 @@ mod tests {
         // classified as an undecoded word -- while the nozzles were descending.
         assert_eq!(parse_inbound(b"z,-8217,s"), Some(Inbound::ZPosition { pulses: -8217 }));
         assert_eq!(parse_inbound(b"z,0,s"), Some(Inbound::ZPosition { pulses: 0 }));
+        // `B` / `P` are motion-complete tokens (decompiled DSznkj12T.exe, 2026-12-01).
+        // Whether they mean different motions is not established, so the token is
+        // carried verbatim; lowercase `b` stays an undecoded word.
+        assert_eq!(parse_inbound(b"B"), Some(Inbound::MotionComplete { token: 'B' }));
+        assert_eq!(parse_inbound(b"P"), Some(Inbound::MotionComplete { token: 'P' }));
+        assert_eq!(parse_inbound(b"b"), Some(Inbound::Word("b".to_owned())));
         // ⚠ `OK` and `x+` were undecoded words until 2026-09-13 and this test asserted
         // that. They are decoded now -- the link handshake and a hardware limit trip -- so
         // the assertions move rather than the meaning being folded away.

@@ -235,6 +235,25 @@ fn main() {
                                 l.z_zeroed.push(n.get());
                             }
                         }
+                        // ⚠ Recorded and displayed. NEVER acted on: whether `B` and `P`
+                        // mean different motions is not established (decompiled
+                        // DSznkj12T.exe, 2026-12-01), so the token is shown, not used.
+                        Inbound::MotionComplete { token } => {
+                            let now = Instant::now();
+                            let w = token.to_string();
+                            let e = l
+                                .signals
+                                .entry(w.clone())
+                                .or_insert(Signal { count: 0, last: now });
+                            e.count = e.count.saturating_add(1);
+                            e.last = now;
+                            if l.words.last() != Some(&w) {
+                                l.words.push(w);
+                                if l.words.len() > 8 {
+                                    l.words.remove(0);
+                                }
+                            }
+                        }
                         Inbound::Word(w) => {
                             let now = Instant::now();
                             let e = l

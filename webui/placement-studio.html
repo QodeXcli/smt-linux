@@ -878,16 +878,10 @@ document.addEventListener("click", async (e) => {
   }
   if (el.id === "ft-save" && window._ftSession) {
     const resEl = document.getElementById("ft-result");
-    try {
-      await fetch(API_BASE + "/api/feeder/teach/save", {
-        method: "POST",
-        headers: {"Content-Type":"application/json"},
-        body: JSON.stringify({session_id: window._ftSession, pick_x_mm: 12.5, pick_y_mm: 8.3, pick_z_mm: 0.5})
-      });
-      if (resEl) resEl.textContent = "Calibration saved";
-    } catch {
-      if (resEl) resEl.textContent = "Save failed";
-    }
+    // Honest: do not send fabricated coordinates.
+    // Real calibration requires measured values from the machine.
+    if (resEl) resEl.textContent = "Save requires measured pick coordinates from machine — not implemented";
+    return;
   }
   if (el.id === "i-runopt") {
     const count = (typeof parts !== "undefined" && parts.length) ? parts.length : 40;

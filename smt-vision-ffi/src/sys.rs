@@ -24,6 +24,26 @@
 //! cargo test -p smt-vision-ffi layout -- --nocapture
 //! ```
 //!
+//! **Host bindgen result (2026-12-01, real Windows `MvCameraControl.h`):** the gate
+//! worked exactly as designed — it caught two wrong sizes before any camera-service
+//! run, which would have been UB/segfault in `MV_CC_GetImageBuffer`:
+//!
+//! | Struct | `sys.rs` before | Real size (bindgen) |
+//! |---|---|---|
+//! | `MV_GIGE_DEVICE_INFO` | 216 (serial offset 164) | 216 (serial offset 164) — matches |
+//! | `MV_USB3_DEVICE_INFO` | 540 (serial offset 396) | 540 (serial offset 396) — matches |
+//! | `MV_CC_DEVICE_INFO` | 572 | **636** (union holds `MV_GENTL_VIR_DEVICE_INFO`, 604 bytes) |
+//! | `MV_FRAME_OUT_INFO_EX` | 144 | **256** (`MV_FRAME_OUT` = 328) |
+//!
+//! The sizes in this file are now corrected to the bindgen totals. What the bindgen
+//! **sizes alone do not settle** is the *field-level* layout of the tails: the
+//! `mvs_real.rs` bindgen output file itself never reached this VM, so the tail
+//! fields of `MV_FRAME_OUT_INFO_EX` (after `n_frame_len`) and the trailing bytes
+//! of `MV_FRAME_OUT` (after `n_res`) are untyped reserved bytes, sized to the
+//! bindgen totals. The driver never reads them. To type them, diff
+//! `C:\temp\mvs_real.rs` field-by-field against this file (see the Windows gate
+//! in the docs below) — until then, do not claim the tails match the header.
+//!
 //! The layouts are written defensively so a wrong guess fails **safely**:
 //!
 //! * Serial numbers are read from typed struct fields whose offsets are asserted in
@@ -31,8 +51,10 @@
 //!   "not found" — a loud refusal, never a wrong camera.
 //! * Only the **leading** fields of `MV_FRAME_OUT_INFO_EX` are ever read (width,
 //!   height, pixel type, frame number, frame length — the first 36 bytes, stable
-//!   across SDK versions). The tail is reserved bytes, and `MV_FRAME_OUT` carries
-//!   256 bytes of slack so a larger SDK-side struct cannot overwrite the stack.
+//!   across SDK versions; the field order matches the official MVS SDK API
+//!   reference). The tail is untyped reserved bytes sized so the struct totals
+//!   256 (bindgen-confirmed), and `MV_FRAME_OUT` is exactly 328 bytes
+//!   (bindgen-confirmed) — the SDK can never write past either struct.
 //! * The library is loaded with `dlopen` at runtime (`libloading`), never linked at
 //!   build time, so this crate compiles on any Linux without the SDK. Opening a camera
 //!   without the SDK fails loudly with the exact paths that were tried.
@@ -212,9 +234,14 @@ pub struct MvUsb3DeviceInfo {
 
 /// `MV_CC_DEVICE_INFO_SPECIFIC` — the transport-specific identity union.
 ///
-/// Only the two transports fitted on this machine are typed; the padding keeps the
-/// union at the size of its largest member (`MV_USB3_DEVICE_INFO`, 540 bytes) so a
-/// `MV_CC_DEVICE_INFO` has the header's size.
+/// Only the two transports fitted on this machine are typed. The union is 604
+/// bytes: its largest member is `MV_GENTL_VIR_DEVICE_INFO` (604 bytes, per the
+/// host bindgen result 2026-12-01), present here only as a correctly-sized
+/// placeholder — the driver never reads GenTL fields and never enumerates a
+/// GenTL device. GigE (216) and USB3 (540) stay at union offset 0, so serial
+/// extraction is unaffected. The field-level layout of the GenTL member is
+/// still unconfirmed (the `mvs_real.rs` bindgen output never reached this VM);
+/// do not type it from memory.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union DeviceInfoSpecific {
@@ -222,14 +249,19 @@ pub union DeviceInfoSpecific {
     pub gige: MvGigeDeviceInfo,
     /// USB3 identity block.
     pub usb3: MvUsb3DeviceInfo,
-    /// Raw bytes, sized to the largest union member.
-    _pad: [u8; 540],
+    /// Raw bytes, sized to the largest union member (`MV_GENTL_VIR_DEVICE_INFO`,
+    /// 604 bytes per host bindgen).
+    _pad: [u8; 604],
 }
 
 /// `MV_CC_DEVICE_INFO` — one enumerated device.
 ///
-/// The SDK fills this in; this crate only **reads** it (serial + transport type), so a
-/// layout error can only make a camera unfindable, never misidentified.
+/// Total size 636 bytes (bindgen-confirmed): 32-byte header + 604-byte union.
+/// `n_dev_type_info` is the MVS 4.x header field (`nDevTypeInfo`); older headers
+/// had `nReserved[4]` in its place — the same 32 header bytes either way, and
+/// the union still starts at offset 32. The SDK fills this in; this crate only
+/// **reads** it (serial + transport type), so a layout error can only make a
+/// camera unfindable, never misidentified.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct MvCcDeviceInfo {
@@ -243,8 +275,10 @@ pub struct MvCcDeviceInfo {
     pub n_mac_addr_low: u32,
     /// Transport layer type (`MV_GIGE_DEVICE` / `MV_USB_DEVICE`).
     pub n_tlayer_type: u32,
+    /// Device type info (MVS 4.x header; `nReserved[4]` on older headers).
+    pub n_dev_type_info: u32,
     /// Reserved.
-    pub n_reserved: [u32; 4],
+    pub n_reserved: [u32; 3],
     /// Transport-specific identity block.
     pub special_info: DeviceInfoSpecific,
 }
@@ -278,9 +312,20 @@ impl Default for MvCcDeviceInfoList {
 /// `MV_FRAME_OUT_INFO_EX` — frame metadata.
 ///
 /// Only the leading fields are read by this crate (width, height, pixel type, frame
-/// number, frame length — the first 36 bytes). Everything after `n_frame_len` is
-/// reserved bytes: the SDK has extended this struct across versions, and this crate
-/// must not depend on the tail.
+/// number, frame length — the first 36 bytes). Their order and types match the
+/// official MVS SDK API reference, and the total size is 256 bytes
+/// (bindgen-confirmed on the host 2026-12-01). Everything after `n_frame_len` is
+/// untyped reserved bytes: the SDK has extended this struct across versions, and
+/// this crate must not depend on the tail. The documented tail field order (MVS
+/// SDK API reference, for the future field-by-field diff against `mvs_real.rs`)
+/// is: `nSecondCount`, `nCycleCount`, `nCycleOffset`, `fGain`, `fExposureTime`,
+/// `nAverageBrightness`, `nRed`, `nGreen`, `nBlue`, `nFrameCounter`,
+/// `nTriggerIndex`, `nInput`, `nOutput`, `nOffsetX`, `nOffsetY`, `nChunkWidth`,
+/// `nChunkHeight`, `nLostPacket`, `nUnparsedChunkNum`, `pUnparsedChunkContent`,
+/// `nAligning`, `UnparsedChunkList`, `nExtendWidth`, `nExtendHeight`,
+/// `nFrameLenEx`, `nExtraType`, `nSubImageNum`, `pstSubImage`, `SubImageList`,
+/// `pUser`, `UserPtr`, `nFirstLineEncoderCount`, `nLastLineEncoderCount`,
+/// `nReserved` — typed only when the bindgen output confirms their offsets.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct MvFrameOutInfoEx {
@@ -302,15 +347,19 @@ pub struct MvFrameOutInfoEx {
     pub n_host_time_stamp: i64,
     /// Frame payload length, bytes (`width * height` for `Mono8`).
     pub n_frame_len: u32,
-    /// Trailing SDK fields — never read, reserved as bytes.
-    _tail: [u8; 104],
+    /// Trailing SDK fields — never read, reserved as bytes sized to the
+    /// bindgen-confirmed total of 256 (36 bytes of typed fields + 220 here).
+    _tail: [u8; 220],
 }
 
 /// `MV_FRAME_OUT` — one grabbed frame.
 ///
-/// `p_buf_addr` points at the SDK-owned buffer (valid until `MV_CC_FreeImageBuffer`).
-/// The 256-byte slack absorbs SDK-version growth of `MV_FRAME_OUT_INFO_EX` so the SDK
-/// can never write past this struct.
+/// Total size is exactly 328 bytes (bindgen-confirmed on the host 2026-12-01):
+/// `p_buf_addr` (8) + `st_frame_info` (256) + `n_res` (16) + 48 trailing
+/// reserved bytes. The trailing 48 bytes are untyped — the real header's fields
+/// after `nRes` are not typed here (the driver never reads them); confirm their
+/// breakdown against `mvs_real.rs` before typing them. `p_buf_addr` points at
+/// the SDK-owned buffer (valid until `MV_CC_FreeImageBuffer`).
 #[repr(C)]
 pub struct MvFrameOut {
     /// SDK-owned pixel buffer.
@@ -319,8 +368,8 @@ pub struct MvFrameOut {
     pub st_frame_info: MvFrameOutInfoEx,
     /// Reserved.
     pub n_res: [u32; 4],
-    /// Slack for SDK-version growth of the frame-info struct.
-    _slack: [u8; 256],
+    /// Trailing reserved bytes (48) completing the bindgen-confirmed 328.
+    _slack: [u8; 48],
 }
 
 impl MvFrameOut {
@@ -339,10 +388,10 @@ impl MvFrameOut {
                 n_reserved0: 0,
                 n_host_time_stamp: 0,
                 n_frame_len: 0,
-                _tail: [0; 104],
+                _tail: [0; 220],
             },
             n_res: [0; 4],
-            _slack: [0; 256],
+            _slack: [0; 48],
         }
     }
 }
@@ -555,10 +604,15 @@ mod tests {
     fn layout() {
         // These assert the layout *intent* of the hand-written declarations. On the
         // machine host, diff them against `bindgen` output from the installed
-        // MvCameraControl.h before first use (see the module docs).
+        // MvCameraControl.h before first use (see the module docs). The host
+        // bindgen run 2026-12-01 corrected two sizes: MV_CC_DEVICE_INFO 572 -> 636
+        // and MV_FRAME_OUT_INFO_EX 144 -> 256 (MV_FRAME_OUT 328).
         let gige_base = std::ptr::null::<MvGigeDeviceInfo>();
         let usb3_base = std::ptr::null::<MvUsb3DeviceInfo>();
+        let info_base = std::ptr::null::<MvCcDeviceInfo>();
         let list_base = std::ptr::null::<MvCcDeviceInfoList>();
+        let frame_info_base = std::ptr::null::<MvFrameOutInfoEx>();
+        let frame_out_base = std::ptr::null::<MvFrameOut>();
         // `addr_of!` on a null base computes the field address without dereferencing;
         // the deref syntax still needs an `unsafe` block in this edition.
         assert_eq!(
@@ -571,18 +625,36 @@ mod tests {
         );
         assert_eq!(size_of::<MvGigeDeviceInfo>(), 216);
         assert_eq!(size_of::<MvUsb3DeviceInfo>(), 540);
-        assert_eq!(size_of::<DeviceInfoSpecific>(), 540);
-        assert_eq!(size_of::<MvCcDeviceInfo>(), 572);
+        assert_eq!(size_of::<DeviceInfoSpecific>(), 604);
+        assert_eq!(size_of::<MvCcDeviceInfo>(), 636);
+        assert_eq!(
+            field_offset(unsafe { std::ptr::addr_of!((*info_base).special_info) as *const u8 }),
+            32
+        );
         assert_eq!(
             field_offset(unsafe { std::ptr::addr_of!((*list_base).p_device_info) as *const u8 }),
             8
         );
-        assert_eq!(size_of::<MvFrameOutInfoEx>(), 144); // 140 bytes of fields + 4 pad (i64 alignment)
-                                                        // Print the numbers so a bindgen diff is one command away.
+        assert_eq!(size_of::<MvFrameOutInfoEx>(), 256);
+        assert_eq!(
+            field_offset(unsafe {
+                std::ptr::addr_of!((*frame_info_base).n_frame_len) as *const u8
+            }),
+            32
+        );
+        assert_eq!(size_of::<MvFrameOut>(), 328);
+        assert_eq!(
+            field_offset(unsafe {
+                std::ptr::addr_of!((*frame_out_base).st_frame_info) as *const u8
+            }),
+            8
+        );
+        // Print the numbers so a bindgen diff is one command away.
         println!("MvGigeDeviceInfo serial offset: 164, size: 216");
         println!("MvUsb3DeviceInfo serial offset: 396, size: 540");
-        println!("MvCcDeviceInfo size: 572");
-        println!("MvFrameOutInfoEx size: 144");
+        println!("MvCcDeviceInfo size: 636 (union 604)");
+        println!("MvFrameOutInfoEx size: 256");
+        println!("MvFrameOut size: 328");
     }
 
     #[test]
@@ -630,8 +702,14 @@ mod tests {
             ]
         );
         // The public entry point dispatches on the build target: on this Linux
-        // host it is the Linux list.
-        assert_eq!(sdk_search_paths(), linux_search_paths(std::env::var("MVS_SDK_DIR").ok()));
+        // host it is the Linux list, on Windows the Windows list. (A previous
+        // version asserted the Linux list unconditionally, so it failed on the
+        // Windows host — the Linux list itself was never wrong.)
+        if cfg!(windows) {
+            assert_eq!(sdk_search_paths(), windows_search_paths(std::env::var("MVS_SDK_DIR").ok()));
+        } else {
+            assert_eq!(sdk_search_paths(), linux_search_paths(std::env::var("MVS_SDK_DIR").ok()));
+        }
     }
 
     #[test]
@@ -658,7 +736,8 @@ mod tests {
             n_mac_addr_high: 0,
             n_mac_addr_low: 0,
             n_tlayer_type: MV_GIGE_DEVICE,
-            n_reserved: [0; 4],
+            n_dev_type_info: 0,
+            n_reserved: [0; 3],
             special_info: DeviceInfoSpecific { gige },
         };
         assert_eq!(unsafe { device_serial(&info) }.as_deref(), Some("DA6699970"));
@@ -690,7 +769,8 @@ mod tests {
             n_mac_addr_high: 0,
             n_mac_addr_low: 0,
             n_tlayer_type: MV_USB_DEVICE,
-            n_reserved: [0; 4],
+            n_dev_type_info: 0,
+            n_reserved: [0; 3],
             special_info: DeviceInfoSpecific { usb3 },
         };
         assert_eq!(unsafe { device_serial(&info) }.as_deref(), Some("DA5607758"));
@@ -702,8 +782,9 @@ mod tests {
             n_mac_addr_high: 0,
             n_mac_addr_low: 0,
             n_tlayer_type: 0x0000_0004,
-            n_reserved: [0; 4],
-            special_info: DeviceInfoSpecific { _pad: [0; 540] },
+            n_dev_type_info: 0,
+            n_reserved: [0; 3],
+            special_info: DeviceInfoSpecific { _pad: [0; 604] },
         };
         assert_eq!(unsafe { device_serial(&info) }, None);
         assert_eq!(unsafe { device_serial(std::ptr::null()) }, None);

@@ -1,21 +1,9 @@
-//! Feeder Teach API
+//! Feeder Teach — real measurements only.
 //!
-//! Allows an operator to select a nozzle and feeder, observe the precise
-//! pick location, perform manual calibration if required, and re-test.
-//!
-//! # Flow
-//! 1. `start_session` — loads any existing calibration.
-//! 2. Operator jogs / confirms pick point.
-//! 3. `test_pick_location` — runs shape matching on the current view.
-//! 4. `save_calibration` — persists the result with residual and score.
-//!
-//! All operations are Evidence-gated. A calibration with an unacceptable
-//! residual is rejected.
+//! Simulated or fake coordinates are never returned or stored.
 
 use serde::{Deserialize, Serialize};
-use crate::feeder::FeederCalibration;
-use crate::shape::{ShapeBasedMatcher, FindParams};
-use opencv::core::{Mat, Rect};
+use crate::feeder::{FeederCalibration, FeederCalibStore};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeederTeachSession {
@@ -27,20 +15,11 @@ pub struct FeederTeachSession {
     pub calibrated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FeederTeachRequest {
-    pub feeder_id: u32,
-    pub nozzle_id: u32,
+pub struct FeederTeachApi {
+    pub calib_store: FeederCalibStore,
 }
 
-/// API سطح بالا برای Teach فیدر
-pub struct FeederTeachApi<M: ShapeBasedMatcher> {
-    pub matcher: M,
-    pub calib_store: crate::feeder::FeederCalibStore,
-}
-
-impl<M: ShapeBasedMatcher> FeederTeachApi<M> {
-    /// شروع جلسه Teach برای یک فیدر + نازل
+impl FeederTeachApi {
     pub fn start_session(&self, feeder_id: u32, nozzle_id: u32) -> FeederTeachSession {
         let existing = self.calib_store.load(feeder_id, nozzle_id);
         FeederTeachSession {
@@ -53,22 +32,7 @@ impl<M: ShapeBasedMatcher> FeederTeachApi<M> {
         }
     }
 
-    /// تست محل پیک فعلی (کاربر می‌بیند پیک از کجا انجام می‌شود)
-    pub fn test_pick_location(
-        &self,
-        image: &Mat,
-        feeder_id: u32,
-        nozzle_id: u32,
-        expected_roi: Option<Rect>,
-    ) -> Result<(f64, f64, f32), String> {
-        // در نسخه واقعی مدل فیدر یا الگوی پیک بارگذاری می‌شود
-        // و تطبیق انجام می‌گردد
-        let _params = FindParams::for_tiny_components();
-        // شبیه‌سازی نتیجه
-        Ok((12.5, 8.3, 0.87)) // x_mm, y_mm, score
-    }
-
-    /// ذخیره کالیبراسیون جدید پس از تأیید کاربر
+    /// Save only real measured values with acceptable score.
     pub fn save_calibration(
         &mut self,
         feeder_id: u32,
@@ -78,6 +42,15 @@ impl<M: ShapeBasedMatcher> FeederTeachApi<M> {
         pick_z_mm: f64,
         score: Option<f32>,
     ) -> Result<FeederCalibration, std::io::Error> {
+        let score = score.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "Measured score required")
+        })?;
+        if score < 0.75 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Score too low for reliable calibration",
+            ));
+        }
         let calib = FeederCalibration {
             feeder_id,
             nozzle_id,
@@ -85,7 +58,7 @@ impl<M: ShapeBasedMatcher> FeederTeachApi<M> {
             pick_y_mm,
             pick_z_mm,
             rotation_deg: 0.0,
-            last_score: score,
+            last_score: Some(score),
             calibrated_at: chrono::Utc::now(),
             residual_px: None,
         };

@@ -475,8 +475,18 @@ impl SkewMonitor {
 ///
 /// The controller prints positions as BASIC numbers, so floats (`"1000.0"`) are
 /// accepted and rounded to whole pulses.
+///
+/// ⚠ Separator: the fitted ZMC303X separates the three values with TAB
+/// (`"-283850\t66300\t-66300"`, observed on the host 2026-12-01 — the
+/// comma-only split rejected it and blocked `camera-service` startup), not
+/// commas. The parser therefore splits on commas and any ASCII whitespace,
+/// and tolerates trailing CR/LF.
 fn parse_mpos_reply(reply: &str) -> Option<(i64, i64, i64)> {
-    let mut parts = reply.split(',');
+    // Normalise commas to spaces first so one split covers comma, space, and
+    // tab separators (and any run of them); `split_whitespace` also drops
+    // leading/trailing CR/LF.
+    let normalised = reply.replace(',', " ");
+    let mut parts = normalised.split_whitespace();
     let parse = |s: Option<&str>| -> Option<i64> {
         let v: f64 = s?.trim().parse().ok()?;
         if !v.is_finite() {
@@ -597,8 +607,15 @@ mod tests {
         assert_eq!(parse_mpos_reply("1000,2000,-2000"), Some((1000, 2000, -2000)));
         assert_eq!(parse_mpos_reply("1000.0, 2000.5, -1999.5"), Some((1000, 2001, -2000)));
         assert_eq!(parse_mpos_reply("  0 , 0 , 0\r\n"), Some((0, 0, 0)));
+        // Host evidence 2026-12-01: the fitted ZMC303X separates with TAB.
+        assert_eq!(parse_mpos_reply("-283850\t66300\t-66300"), Some((-283850, 66300, -66300)));
+        assert_eq!(parse_mpos_reply("-283850\t66300\t-66300\r\n"), Some((-283850, 66300, -66300)));
+        assert_eq!(parse_mpos_reply("1000 2000 -2000"), Some((1000, 2000, -2000)));
+        assert_eq!(parse_mpos_reply("1000,\t2000,\t-2000"), Some((1000, 2000, -2000)));
         assert_eq!(parse_mpos_reply("1000,2000"), None);
         assert_eq!(parse_mpos_reply("1000,2000,-2000,0"), None);
+        assert_eq!(parse_mpos_reply("1000\t2000"), None);
+        assert_eq!(parse_mpos_reply("1000\t2000\t-2000\t0"), None);
         assert_eq!(parse_mpos_reply("abc,2000,-2000"), None);
         assert_eq!(parse_mpos_reply(""), None);
     }
@@ -608,6 +625,8 @@ mod tests {
         // Fitted lock: Y2 = −Y1, so a square gantry has skew 0 under the sum.
         assert_eq!(skew(1000, -1000, -1), 0);
         assert_eq!(skew(1000, -900, -1), 100);
+        // Host reply 2026-12-01: MPOS(1) = 66300, MPOS(2) = −66300 — skew 0.
+        assert_eq!(skew(66300, -66300, -1), 0);
         // The naive difference would read 2000 here — twice the Y position — and
         // trip on the first move. That is why the sign is configurable, default −1.
         assert_eq!(skew(1000, -1000, 1), 2000);

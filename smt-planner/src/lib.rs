@@ -62,6 +62,7 @@ pub mod execution;
 pub mod fiducial;
 pub mod planner;
 pub mod program;
+pub mod path;
 
 pub use limits::MotionLimits;
 pub use planner::{Plan, PlanDefect, Planner};

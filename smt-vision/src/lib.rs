@@ -40,6 +40,7 @@ pub mod camera;
 pub mod matcher;
 pub mod nine_point;
 pub mod pipeline;
+pub mod feeder;
 
 pub mod ffi;
 

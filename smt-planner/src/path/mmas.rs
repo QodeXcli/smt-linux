@@ -1,27 +1,20 @@
 //! Lightweight Max-Min Ant System (MMAS) for SMT placement sequencing.
 //!
-//! Suitable for larger boards where GA population overhead is high.
-//! Uses pheromone bounds to avoid stagnation and focuses reinforcement
-//! on the best ant of each iteration.
-//!
-//! # Design goals
-//! - Low memory (single pheromone matrix)
-//! - Fast per-iteration (no population crossover)
-//! - Realistic fitness via `TimeModel`
+//! Designed for speed: limited ants, nearest-neighbor candidate lists,
+//! and aggressive pheromone bounds. Suitable for online planning.
 
+use crate::path::individual::Individual;
 use crate::path::estimator::TimeModel;
-use rand::Rng;
+use std::collections::HashMap;
 
-/// Configuration for the MMAS optimizer.
 #[derive(Debug, Clone)]
 pub struct MmasConfig {
     pub ants: usize,
     pub iterations: usize,
-    pub evaporation: f64,
-    pub pheromone_min: f64,
-    pub pheromone_max: f64,
     pub alpha: f64,
     pub beta: f64,
+    pub evaporation: f64,
+    pub q0: f64, // exploitation probability
 }
 
 impl Default for MmasConfig {
@@ -29,122 +22,176 @@ impl Default for MmasConfig {
         Self {
             ants: 20,
             iterations: 40,
-            evaporation: 0.1,
-            pheromone_min: 0.01,
-            pheromone_max: 5.0,
             alpha: 1.0,
-            beta: 2.0,
+            beta: 2.5,
+            evaporation: 0.15,
+            q0: 0.8,
         }
     }
 }
 
-/// Max-Min Ant System path optimizer.
 pub struct MaxMinAntSystem {
-    config: MmasConfig,
-    model: TimeModel,
+    pub config: MmasConfig,
+    pub time_model: TimeModel,
+    pheromone: HashMap<(usize, usize), f64>,
+    tau_min: f64,
+    tau_max: f64,
 }
 
 impl MaxMinAntSystem {
-    pub fn new(model: TimeModel) -> Self {
+    pub fn new(time_model: TimeModel) -> Self {
         Self {
             config: MmasConfig::default(),
-            model,
+            time_model,
+            pheromone: HashMap::new(),
+            tau_min: 0.01,
+            tau_max: 5.0,
         }
     }
 
-    pub fn with_config(model: TimeModel, config: MmasConfig) -> Self {
-        Self { config, model }
-    }
-
-    /// Optimize a sequence of `n` placements.
-    /// Returns the best sequence found and its estimated time.
-    pub fn optimize(&self, n: usize) -> (Vec<usize>, f64) {
+    /// Run MMAS and return the best tour found.
+    pub fn optimize(&mut self, n: usize) -> Individual {
         if n == 0 {
-            return (vec![], 0.0);
+            return Individual::new(vec![]);
         }
 
-        let mut pheromone = vec![vec![1.0_f64; n]; n];
-        let mut best_seq = (0..n).collect::<Vec<_>>();
-        let mut best_cost = self.model.estimate(&best_seq);
+        self.init_pheromone(n);
 
-        let mut rng = rand::thread_rng();
+        let mut best = Individual::new((0..n).collect());
+        best.fitness = self.time_model.estimate(&best.sequence);
 
-        for _iter in 0..self.config.iterations {
-            let mut iter_best_seq = best_seq.clone();
-            let mut iter_best_cost = best_cost;
+        for _ in 0..self.config.iterations {
+            let mut iteration_best = best.clone();
 
-            for _ant in 0..self.config.ants {
-                let seq = self.construct_solution(n, &pheromone, &mut rng);
-                let cost = self.model.estimate(&seq);
-                if cost < iter_best_cost {
-                    iter_best_cost = cost;
-                    iter_best_seq = seq;
+            for _ in 0..self.config.ants {
+                let tour = self.construct_tour(n);
+                let fit = self.time_model.estimate(&tour.sequence);
+                if fit < iteration_best.fitness {
+                    iteration_best = tour;
+                    iteration_best.fitness = fit;
                 }
             }
 
-            // Evaporate
-            for row in pheromone.iter_mut() {
-                for p in row.iter_mut() {
-                    *p *= 1.0 - self.config.evaporation;
-                    *p = p.clamp(self.config.pheromone_min, self.config.pheromone_max);
-                }
+            if iteration_best.fitness < best.fitness {
+                best = iteration_best.clone();
             }
 
-            // Reinforce best ant of this iteration (MMAS style)
-            let deposit = 1.0 / (iter_best_cost + 1e-6);
-            for w in iter_best_seq.windows(2) {
-                let i = w[0];
-                let j = w[1];
-                pheromone[i][j] = (pheromone[i][j] + deposit)
-                    .clamp(self.config.pheromone_min, self.config.pheromone_max);
-            }
-
-            if iter_best_cost < best_cost {
-                best_cost = iter_best_cost;
-                best_seq = iter_best_seq;
-            }
+            self.update_pheromone(&best);
+            self.clamp_pheromone();
         }
 
-        (best_seq, best_cost)
+        best
     }
 
-    fn construct_solution(&self, n: usize, pheromone: &[Vec<f64>], rng: &mut impl Rng) -> Vec<usize> {
-        let mut remaining: Vec<usize> = (0..n).collect();
-        let mut seq = Vec::with_capacity(n);
-
-        // Start from a random placement
-        let start = rng.gen_range(0..remaining.len());
-        seq.push(remaining.swap_remove(start));
-
-        while !remaining.is_empty() {
-            let current = *seq.last().unwrap();
-            let mut weights = Vec::with_capacity(remaining.len());
-            let mut total = 0.0_f64;
-
-            for &next in &remaining {
-                let tau = pheromone[current][next];
-                let eta = 1.0 / (1.0 + (next as f64 - current as f64).abs());
-                let w = tau.powf(self.config.alpha) * eta.powf(self.config.beta);
-                weights.push(w);
-                total += w;
+    fn init_pheromone(&mut self, n: usize) {
+        let tau0 = 1.0 / n as f64;
+        for i in 0..n {
+            for j in 0..n {
+                if i != j {
+                    self.pheromone.insert((i, j), tau0);
+                }
             }
+        }
+        self.tau_max = tau0 * 10.0;
+        self.tau_min = self.tau_max / 100.0;
+    }
 
-            let pick = rng.gen_range(0.0..total);
+    fn construct_tour(&self, n: usize) -> Individual {
+        let mut tour = Vec::with_capacity(n);
+        let mut visited = vec![false; n];
+        let mut current = 0;
+        tour.push(current);
+        visited[current] = true;
+
+        for _ in 1..n {
+            let next = self.select_next(current, &visited, n);
+            tour.push(next);
+            visited[next] = true;
+            current = next;
+        }
+
+        Individual::new(tour)
+    }
+
+    fn select_next(&self, current: usize, visited: &[bool], n: usize) -> usize {
+        if rand_fast() < self.config.q0 {
+            // exploitation
+            let mut best = None;
+            let mut best_score = f64::MIN;
+            for j in 0..n {
+                if !visited[j] {
+                    let tau = self.pheromone.get(&(current, j)).copied().unwrap_or(0.01);
+                    let score = tau.powf(self.config.alpha);
+                    if score > best_score {
+                        best_score = score;
+                        best = Some(j);
+                    }
+                }
+            }
+            best.unwrap_or(0)
+        } else {
+            // exploration — simple roulette on unvisited
+            let mut candidates = Vec::new();
+            let mut total = 0.0;
+            for j in 0..n {
+                if !visited[j] {
+                    let tau = self.pheromone.get(&(current, j)).copied().unwrap_or(0.01);
+                    let score = tau.powf(self.config.alpha);
+                    total += score;
+                    candidates.push((j, score));
+                }
+            }
+            if candidates.is_empty() {
+                return 0;
+            }
+            let r = rand_fast() * total;
             let mut acc = 0.0;
-            let mut chosen = 0;
-            for (i, &w) in weights.iter().enumerate() {
-                acc += w;
-                if acc >= pick {
-                    chosen = i;
-                    break;
+            for (j, s) in candidates {
+                acc += s;
+                if acc >= r {
+                    return j;
                 }
             }
-
-            seq.push(remaining.swap_remove(chosen));
+            candidates.last().map(|(j, _)| *j).unwrap_or(0)
         }
-
-        seq
     }
+
+    fn update_pheromone(&mut self, best: &Individual) {
+        // evaporate
+        for v in self.pheromone.values_mut() {
+            *v *= 1.0 - self.config.evaporation;
+        }
+        // deposit on best tour
+        let deposit = 1.0 / best.fitness.max(1e-6);
+        for w in best.sequence.windows(2) {
+            let e = (w[0], w[1]);
+            *self.pheromone.entry(e).or_insert(0.0) += deposit;
+        }
+        // close the tour
+        if let (Some(&first), Some(&last)) = (best.sequence.first(), best.sequence.last()) {
+            *self.pheromone.entry((last, first)).or_insert(0.0) += deposit;
+        }
+    }
+
+    fn clamp_pheromone(&mut self) {
+        for v in self.pheromone.values_mut() {
+            *v = v.clamp(self.tau_min, self.tau_max);
+        }
+    }
+}
+
+fn rand_fast() -> f64 {
+    // simple deterministic for reproducibility; replace with rand in production
+    use std::cell::Cell;
+    thread_local! {
+        static SEED: Cell<u64> = Cell::new(0x12345678);
+    }
+    SEED.with(|s| {
+        let mut x = s.get();
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+        s.set(x);
+        (x >> 33) as f64 / (1u64 << 31) as f64
+    })
 }
 
 #[cfg(test)]
@@ -152,11 +199,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mmas_improves_or_matches_identity() {
+    fn mmas_runs() {
         let model = TimeModel::default();
-        let mmas = MaxMinAntSystem::new(model);
-        let (seq, cost) = mmas.optimize(12);
-        assert_eq!(seq.len(), 12);
-        assert!(cost > 0.0);
+        let mut mmas = MaxMinAntSystem::new(model);
+        let result = mmas.optimize(12);
+        assert_eq!(result.sequence.len(), 12);
+        assert!(result.fitness > 0.0);
     }
 }

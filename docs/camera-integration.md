@@ -1,5 +1,16 @@
 # Camera integration — HikRobot MVS direct in Linux (max power, no vendor MVS app)
 
+> ⚠ **Host OS changed 2026-12-01 (owner): the machine host is now Windows 10 19044
+> LTSC, not Linux** — it was reinstalled for the Delta drive software
+> (ASDA-Soft is Windows-only), and WSL2 is impossible on this LTSC image (no
+> `lxss.sys` / `LxssManager.dll`). The FFI crates therefore load the Windows
+> DLLs natively (`MvCameraControl.dll`, `zmotion.dll`; see `smt-vision-ffi` /
+> `smt-zmc-ffi` `sys.rs` for search order, calling convention, the LLP64 audit,
+> and the Windows bindgen gate). The Linux SDK layout described below is kept
+> for reference — it is what the driver was first written against, and it
+> applies again if a Linux host is ever used. The "direct from the native C
+> SDK, no MVS GUI, no `.NET` wrapper" decision is unchanged.
+
 The machine has **two HikRobot industrial cameras**. The factory currently drives them
 through HikRobot's Windows **MVS** application; the decision (owner, 2026-09) is to drive
 them **directly from Linux via the native MVS SDK** — no MVS GUI, no `.NET` wrapper — so

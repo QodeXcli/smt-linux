@@ -22,9 +22,25 @@
 //!
 //! The crate **compiles with no SDK installed** (the library is loaded at runtime).
 //! Opening a driver without the SDK fails loudly with the exact paths searched
-//! (`/usr/local/lib/libzmotion.so`, `/usr/lib/libzmotion.so`,
-//! `/opt/ZMotion/lib/libzmotion.so`, or `$ZMOTION_LIB_PATH`). Install the ZMotion
-//! Linux SDK on the machine host before running anything against hardware.
+//! (Linux: `/usr/local/lib/libzmotion.so`, `/usr/lib/libzmotion.so`,
+//! `/opt/ZMotion/lib/libzmotion.so`, or `$ZMOTION_LIB_PATH`; Windows:
+//! `$ZMOTION_LIB_PATH` or bare `zmotion.dll` on `PATH`). Install the ZMotion
+//! SDK on the machine host before running anything against hardware.
+//!
+//! ## Windows (native, no WSL)
+//!
+//! The host runs Windows 10 19044 LTSC, where WSL2 is impossible (the LTSC image
+//! ships no `lxss.sys` / `LxssManager.dll`), so this crate also loads
+//! `zmotion.dll` natively. Entry points are `extern "system"` — `__stdcall`
+//! on Windows (exactly as the repo's `.ps1` `DllImport`s declare) and plain C
+//! on Linux. No structs are declared, so there is no LLP64 layout risk (see the
+//! audit in [`sys`]).
+//!
+//! ⚠ **Not verified against the real `zmotion.dll`** — it is not on this VM.
+//! The host gate is the first real driver open against the controller at
+//! `192.168.0.11`: a wrong calling convention would corrupt the call stack on
+//! the first `ZMC_OpenEth`, so run that open with nothing else moving and watch
+//! the return code, never a blind move.
 //!
 //! ## ⚠ This driver commands real motion
 //!

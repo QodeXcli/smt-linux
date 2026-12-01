@@ -3,7 +3,8 @@
 //!
 //! # How it works
 //!
-//! 1. `dlopen` `libMvCameraControl.so` (see `sys::sdk_search_paths` in this crate) — the crate
+//! 1. `dlopen` the MVS library (`libMvCameraControl.so` on Linux,
+//!    `MvCameraControl.dll` on Windows — see `sys::sdk_search_paths`) — the crate
 //!    compiles with no SDK present; opening a camera without it fails loudly.
 //! 2. `MV_CC_EnumDevices(GIGE | USB)` and match the camera **by serial number only**
 //!    (`TOP_MARK_SERIAL` / `BOTTOM_COMPONENT_SERIAL`, `docs/camera-integration.md`).
@@ -39,8 +40,10 @@ use crate::sys::{
 /// Why an MVS camera could not be opened or driven.
 #[derive(Debug)]
 pub enum MvsError {
-    /// `libMvCameraControl.so` was not found at any searched path, or a symbol was
-    /// missing. Install the MVS Linux SDK (`/opt/MVS`) on the machine host.
+    /// The MVS SDK library was not found at any searched path, or a symbol was
+    /// missing. Install the MVS SDK on the machine host (Linux: `/opt/MVS`;
+    /// Windows: the MVS installer runtime,
+    /// `C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64\`).
     SdkNotFound(String),
     /// No enumerated device carries this serial number.
     CameraNotFound(String),
@@ -72,7 +75,8 @@ impl From<MvsError> for CameraError {
     }
 }
 
-/// A loaded `libMvCameraControl.so` with every entry point resolved.
+/// A loaded MVS library (`libMvCameraControl.so` / `MvCameraControl.dll`) with
+/// every entry point resolved.
 ///
 /// The `Library` is kept alive in the `Arc` so the function pointers in `api` can
 /// never dangle.

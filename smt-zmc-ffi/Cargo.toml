@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Quarantined ZMotion ZMC303X driver implementing smt_link::topology::ZmcGantryMotion. The ONLY crate (with smt-vision-ffi) where unsafe is allowed: it loads libzmotion.so at runtime and drives the controller over ZMC_Execute BASIC commands. X, Y1, Y2 only; Y2 follows Y1 through the controller's FPGA CONNECT lock."
+description = "Quarantined ZMotion ZMC303X driver implementing smt_link::topology::ZmcGantryMotion. The ONLY crate (with smt-vision-ffi) where unsafe is allowed: it loads libzmotion.so (Linux) / zmotion.dll (Windows) at runtime and drives the controller over ZMC_Execute BASIC commands. X, Y1, Y2 only; Y2 follows Y1 through the controller's FPGA CONNECT lock."
 
 [dependencies]
 smt-link = { path = "../smt-link" }

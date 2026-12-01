@@ -25,9 +25,27 @@
 //!
 //! The crate **compiles with no SDK installed** (the library is loaded at runtime).
 //! Opening a camera without the SDK fails loudly with the exact paths searched
-//! (`/opt/MVS/lib/64/libMvCameraControl.so` by default, or `$MVS_SDK_DIR/lib/64/...`).
-//! Install the MVS Linux SDK on the machine host per `docs/camera-integration.md`
-//! before running anything against hardware.
+//! (Linux: `/opt/MVS/lib/64/libMvCameraControl.so` by default, or
+//! `$MVS_SDK_DIR/lib/64/...`; Windows: the MVS runtime folder, or
+//! `$MVS_SDK_DIR\MvCameraControl.dll`). Install the MVS SDK on the machine host
+//! per `docs/camera-integration.md` before running anything against hardware.
+//!
+//! ## Windows (native, no WSL)
+//!
+//! The host runs Windows 10 19044 LTSC, where WSL2 is impossible (the LTSC image
+//! ships no `lxss.sys` / `LxssManager.dll`), so this crate also loads
+//! `MvCameraControl.dll` natively: search order is
+//! `$MVS_SDK_DIR\MvCameraControl.dll`, then the canonical runtime
+//! `C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64\MvCameraControl.dll`,
+//! then bare `MvCameraControl.dll` (PATH search). Entry points are
+//! `extern "system"` — `__stdcall` on Windows (`MvCameraControl.h` declares
+//! `__stdcall`; the official Python sample uses `ctypes.WinDLL`) and plain C
+//! on Linux. The struct layouts are LLP64-clean (see the audit in [`sys`]).
+//!
+//! ⚠ **Not verified against the real Windows header or DLL** — neither is on this
+//! VM. Before the first camera-service run on the host, run the Windows bindgen
+//! gate in [`sys`] and diff the struct sizes/offsets; a 4-byte drift is
+//! UB/segfault in `MV_CC_GetImageBuffer`, not a clean error.
 //!
 //! ## ⚠ Layout verification
 //!

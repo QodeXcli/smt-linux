@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Quarantined Hikvision MVS C-SDK driver implementing smt_vision::frame::PixelCamera. The ONLY crate (with smt-zmc-ffi) where unsafe is allowed: it loads libMvCameraControl.so at runtime and speaks the vendor C API. Cameras are matched by serial number only, never by enumeration index."
+description = "Quarantined Hikvision MVS C-SDK driver implementing smt_vision::frame::PixelCamera. The ONLY crate (with smt-zmc-ffi) where unsafe is allowed: it loads libMvCameraControl.so (Linux) / MvCameraControl.dll (Windows) at runtime and speaks the vendor C API. Cameras are matched by serial number only, never by enumeration index."
 
 [dependencies]
 smt-contract = { path = "../smt-contract" }

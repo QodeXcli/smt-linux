@@ -1,5 +1,5 @@
 //! ZMotion ZMC303X driver implementing [`ZmcGantryMotion`] over `ZMC_Execute` BASIC
-//! commands.
+//! commands (library: `libzmotion.so` on Linux, `zmotion.dll` on Windows).
 //!
 //! # Axis map — from the fitted controller program (`autorun.bas`, ZMC303X V4.34)
 //!
@@ -109,7 +109,11 @@ impl Default for ZmcConfig {
 /// Why the ZMC driver could not connect, move, or stop.
 #[derive(Debug)]
 pub enum ZmcError {
-    /// `libzmotion.so` was not found at any searched path, or a symbol was missing.
+    /// The ZMotion library was not found at any searched path, or a symbol was
+    /// missing. Install the ZMotion SDK on the machine host and point
+    /// `ZMOTION_LIB_PATH` at the library when it lives outside the default
+    /// search paths (Linux: `/usr/local/lib/libzmotion.so` et al.; Windows:
+    /// `zmotion.dll` on `PATH` or next to the binary).
     SdkNotFound(String),
     /// `ZMC_OpenEth` failed: (IP, return code).
     OpenFailed(String, i32),
@@ -172,7 +176,8 @@ impl std::fmt::Display for ZmcError {
 
 impl std::error::Error for ZmcError {}
 
-/// A loaded `libzmotion.so` with every entry point resolved.
+/// A loaded ZMotion library (`libzmotion.so` / `zmotion.dll`) with every entry
+/// point resolved.
 struct ZmcLibrary {
     /// Owns the `dlopen` handle (kept alive for the function pointers).
     _lib: Library,

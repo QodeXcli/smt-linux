@@ -1,4 +1,5 @@
-//! Raw Hikvision MVS C-SDK declarations (`MvCameraControl.h` / `libMvCameraControl.so`).
+//! Raw Hikvision MVS C-SDK declarations (`MvCameraControl.h` / `libMvCameraControl.so`
+//! on Linux, `MvCameraControl.dll` on Windows).
 //!
 //! # ⚠ Hand-written, NOT bindgen-verified — read before trusting
 //!
@@ -35,6 +36,64 @@
 //! * The library is loaded with `dlopen` at runtime (`libloading`), never linked at
 //!   build time, so this crate compiles on any Linux without the SDK. Opening a camera
 //!   without the SDK fails loudly with the exact paths that were tried.
+//!
+//! # Windows — native `MvCameraControl.dll` (no WSL)
+//!
+//! The machine host runs Windows 10 19044 LTSC, where WSL2 is impossible (the LTSC
+//! image ships no `lxss.sys` / `LxssManager.dll`), so this crate also loads the
+//! Windows DLL natively. Search order on Windows:
+//!
+//! 1. `$MVS_SDK_DIR\MvCameraControl.dll` — the env var names a directory **holding
+//!    the DLL** (e.g. the runtime folder itself), unlike on Linux where it names
+//!    the SDK root with `lib/64/` beneath it.
+//! 2. `C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64\MvCameraControl.dll`
+//!    — the canonical MVS runtime location (confirmed from the MVS installer layout
+//!    and the repo's own `camera_service.py`, which uses
+//!    `C:\Program Files (x86)\MVS\Development\...`).
+//! 3. Bare `MvCameraControl.dll` — the normal Windows DLL search (the MVS installer
+//!    puts the runtime folder on `PATH`).
+//!
+//! Calling convention is `extern "system"`: `MvCameraControl.h` declares every
+//! `MV_CC_*` entry point `__stdcall`, and the official Python sample loads the
+//! DLL with `ctypes.WinDLL` (stdcall, not `ctypes.CDLL`/cdecl) — and `"system"`
+//! *is* `__stdcall` on Windows and plain C on Linux. The literal `"stdcall"`
+//! spelling is not used: rustc rejects it on `x86_64-pc-windows-msvc`
+//! (`unsupported_calling_conventions`, future incompatible —
+//! rust-lang/rust#137018). ⚠ Still **unverified against the real Windows
+//! header/DLL** (neither is on this VM): the Windows host gate below applies
+//! before the first camera-service run on the host.
+//!
+//! ```powershell
+//! # on the Windows host, with MVS installed (PowerShell):
+//! # 1. diff the Windows header against these declarations (needs bindgen +
+//! #    the x86_64-pc-windows-msvc target; the header lives under Development):
+//! bindgen "C:\Program Files (x86)\MVS\Development\Includes\MvCameraControl.h" `
+//!   --allowlist-type "MV_CC_DEVICE_INFO.*|MV_FRAME_OUT.*|MV_GIGE_DEVICE_INFO|MV_USB3_DEVICE_INFO" `
+//!   --target x86_64-pc-windows-msvc --output C:\temp\mvs_real.rs
+//! # 2. compare the struct sizes/offsets in C:\temp\mvs_real.rs against the
+//! #    `layout` test in this crate; a 4-byte drift is UB/segfault in
+//! #    MV_CC_GetImageBuffer, not a clean error.
+//! # 3. point the driver at the DLL if it is not on PATH:
+//! $env:MVS_SDK_DIR = "C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64"
+//! ```
+//!
+//! # LLP64 audit (Windows x86_64) — no layout change needed
+//!
+//! Windows x86_64 is LLP64: C `long` / `unsigned long` are 32-bit, while on
+//! Linux (LP64) they are 64-bit. Every integer in these declarations is already
+//! a fixed-width Rust type matching a fixed-width C type, so no layout changes
+//! with the platform:
+//!
+//! * All struct fields are `u8` / `u16` / `u32` / `i32` / byte arrays — except
+//!   `MvFrameOutInfoEx::n_host_time_stamp` (`i64`), whose header type is
+//!   `int64_t`, **not** C `long`.
+//! * All function parameters/returns are `u32` / `u16` / `i32` / `f32` /
+//!   pointers. In particular `MV_CC_SetIntValue`'s value is C `unsigned int`
+//!   (`u32`), and `MV_CC_GetOptimalPacketSize` returns C `int` (`i32`).
+//! * No field or parameter anywhere in this module is C `long` / `unsigned long`.
+//!
+//! The `layout` test therefore asserts sizes/offsets that hold on LLP64 as well
+//! as LP64; the host bindgen diff remains the gate for the header itself.
 
 use std::ffi::{c_char, c_void};
 use std::path::PathBuf;
@@ -294,50 +353,64 @@ impl Default for MvFrameOut {
     }
 }
 
-/// The MVS C entry points this driver calls, loaded from `libMvCameraControl.so`.
+/// The MVS C entry points this driver calls, loaded from the SDK library.
 ///
-/// Function-pointer types are `unsafe extern "C" fn` exactly as the SDK declares
-/// them (C ABI on Linux; the Windows `zmotion.dll`-style `StdCall` does not apply —
-/// the Linux `.so` exports plain C symbols).
+/// The function pointers use `extern "system"`: the platform's native ABI —
+/// `__stdcall` on Windows and plain C on Linux. `MvCameraControl.h` declares
+/// every `MV_CC_*` entry point `__stdcall`, and the official Python sample
+/// loads the DLL with `ctypes.WinDLL` (stdcall, not `ctypes.CDLL`/cdecl);
+/// the Linux `.so` exports plain C symbols.
+///
+/// The literal `"stdcall"` spelling is **not** used: rustc rejects it on
+/// `x86_64-pc-windows-msvc` (`unsupported_calling_conventions`, future
+/// incompatible — rust-lang/rust#137018; verified live: the `"stdcall"`
+/// spelling warns on every entry point and "will become a hard error in a
+/// future release"). On x86_64 the two ABIs lower to the same calling
+/// convention anyway, so `"system"` is the faithful declaration. ⚠ Unverified
+/// against the real Windows header/DLL: see the module docs for the host gate.
 pub struct MvsApi {
     /// `MV_CC_EnumDevices(nTLayerType, pstDevList)`.
-    pub enum_devices: unsafe extern "C" fn(u32, *mut MvCcDeviceInfoList) -> i32,
+    pub enum_devices: unsafe extern "system" fn(u32, *mut MvCcDeviceInfoList) -> i32,
     /// `MV_CC_CreateHandle(handle, pstDevInfo)`.
-    pub create_handle: unsafe extern "C" fn(*mut *mut c_void, *const MvCcDeviceInfo) -> i32,
+    pub create_handle: unsafe extern "system" fn(*mut *mut c_void, *const MvCcDeviceInfo) -> i32,
     /// `MV_CC_OpenDevice(handle, nAccessMode, nSwitchoverKey)`.
-    pub open_device: unsafe extern "C" fn(*mut c_void, u32, u16) -> i32,
+    pub open_device: unsafe extern "system" fn(*mut c_void, u32, u16) -> i32,
     /// `MV_CC_CloseDevice(handle)`.
-    pub close_device: unsafe extern "C" fn(*mut c_void) -> i32,
+    pub close_device: unsafe extern "system" fn(*mut c_void) -> i32,
     /// `MV_CC_DestroyHandle(handle)`.
-    pub destroy_handle: unsafe extern "C" fn(*mut c_void) -> i32,
+    pub destroy_handle: unsafe extern "system" fn(*mut c_void) -> i32,
     /// `MV_CC_StartGrabbing(handle)`.
-    pub start_grabbing: unsafe extern "C" fn(*mut c_void) -> i32,
+    pub start_grabbing: unsafe extern "system" fn(*mut c_void) -> i32,
     /// `MV_CC_StopGrabbing(handle)`.
-    pub stop_grabbing: unsafe extern "C" fn(*mut c_void) -> i32,
+    pub stop_grabbing: unsafe extern "system" fn(*mut c_void) -> i32,
     /// `MV_CC_GetImageBuffer(handle, pstFrame, nMsec)`.
-    pub get_image_buffer: unsafe extern "C" fn(*mut c_void, *mut MvFrameOut, u32) -> i32,
+    pub get_image_buffer: unsafe extern "system" fn(*mut c_void, *mut MvFrameOut, u32) -> i32,
     /// `MV_CC_FreeImageBuffer(handle, pstFrame)`.
-    pub free_image_buffer: unsafe extern "C" fn(*mut c_void, *mut MvFrameOut) -> i32,
+    pub free_image_buffer: unsafe extern "system" fn(*mut c_void, *mut MvFrameOut) -> i32,
     /// `MV_CC_ClearImageBuffer(handle)`.
-    pub clear_image_buffer: unsafe extern "C" fn(*mut c_void) -> i32,
+    pub clear_image_buffer: unsafe extern "system" fn(*mut c_void) -> i32,
     /// `MV_CC_SetEnumValueByString(handle, strKey, sValue)`.
     pub set_enum_value_by_string:
-        unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> i32,
+        unsafe extern "system" fn(*mut c_void, *const c_char, *const c_char) -> i32,
     /// `MV_CC_SetFloatValue(handle, strKey, fValue)`.
-    pub set_float_value: unsafe extern "C" fn(*mut c_void, *const c_char, f32) -> i32,
+    pub set_float_value: unsafe extern "system" fn(*mut c_void, *const c_char, f32) -> i32,
     /// `MV_CC_SetIntValue(handle, strKey, nValue)`.
-    pub set_int_value: unsafe extern "C" fn(*mut c_void, *const c_char, u32) -> i32,
+    pub set_int_value: unsafe extern "system" fn(*mut c_void, *const c_char, u32) -> i32,
     /// `MV_CC_SetCommandValue(handle, strKey)`.
-    pub set_command_value: unsafe extern "C" fn(*mut c_void, *const c_char) -> i32,
+    pub set_command_value: unsafe extern "system" fn(*mut c_void, *const c_char) -> i32,
     /// `MV_CC_GetOptimalPacketSize(handle)` — returns the packet size, or `< 0` on error.
-    pub get_optimal_packet_size: unsafe extern "C" fn(*mut c_void) -> i32,
+    pub get_optimal_packet_size: unsafe extern "system" fn(*mut c_void) -> i32,
 }
 
-/// Where the MVS SDK is looked for, in order.
-#[must_use]
-pub fn sdk_search_paths() -> Vec<PathBuf> {
+/// Linux search paths for `libMvCameraControl.so`, in order.
+///
+/// `mvs_sdk_dir` is `$MVS_SDK_DIR` when set: on Linux it names the SDK root,
+/// with `lib/64/` beneath it. Kept separate from
+/// [`windows_search_paths`] so tests can assert each platform's list without
+/// a host of that platform.
+fn linux_search_paths(mvs_sdk_dir: Option<String>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Ok(dir) = std::env::var("MVS_SDK_DIR") {
+    if let Some(dir) = mvs_sdk_dir {
         paths.push(PathBuf::from(dir).join("lib/64/libMvCameraControl.so"));
     }
     paths.push(PathBuf::from("/opt/MVS/lib/64/libMvCameraControl.so"));
@@ -345,7 +418,46 @@ pub fn sdk_search_paths() -> Vec<PathBuf> {
     paths
 }
 
-/// Load `libMvCameraControl.so` and resolve every entry point.
+/// Windows search paths for `MvCameraControl.dll`, in order.
+///
+/// `mvs_sdk_dir` is `$MVS_SDK_DIR` when set: on Windows it names a directory
+/// **holding the DLL** (e.g. the runtime folder itself), not an SDK root.
+/// The fixed entry is the canonical MVS runtime location
+/// (`C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64\`, 64-bit
+/// installer layout); the bare name relies on the MVS installer putting that
+/// folder on `PATH`. This function is compiled on Linux too, so tests can
+/// assert the Windows list here.
+fn windows_search_paths(mvs_sdk_dir: Option<String>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(dir) = mvs_sdk_dir {
+        paths.push(PathBuf::from(dir).join("MvCameraControl.dll"));
+    }
+    paths.push(PathBuf::from(
+        r"C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64\MvCameraControl.dll",
+    ));
+    paths.push(PathBuf::from("MvCameraControl.dll"));
+    paths
+}
+
+/// Where the MVS SDK is looked for, in order.
+///
+/// Linux: `$MVS_SDK_DIR/lib/64/libMvCameraControl.so`, then
+/// `/opt/MVS/lib/64/libMvCameraControl.so`, then bare `libMvCameraControl.so`.
+/// Windows: `$MVS_SDK_DIR\MvCameraControl.dll`, then the canonical runtime
+/// `C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64\MvCameraControl.dll`,
+/// then bare `MvCameraControl.dll` (PATH search).
+#[must_use]
+pub fn sdk_search_paths() -> Vec<PathBuf> {
+    let dir = std::env::var("MVS_SDK_DIR").ok();
+    if cfg!(windows) {
+        windows_search_paths(dir)
+    } else {
+        linux_search_paths(dir)
+    }
+}
+
+/// Load the MVS library (`libMvCameraControl.so` on Linux,
+/// `MvCameraControl.dll` on Windows) and resolve every entry point.
 ///
 /// # Errors
 /// [`libloading::Error`] if the library or any symbol is missing. The caller turns
@@ -471,6 +583,55 @@ mod tests {
         println!("MvUsb3DeviceInfo serial offset: 396, size: 540");
         println!("MvCcDeviceInfo size: 572");
         println!("MvFrameOutInfoEx size: 144");
+    }
+
+    #[test]
+    fn search_paths() {
+        // The Linux list is unchanged by the Windows port: env dir first, then
+        // the canonical /opt/MVS path, then the bare name.
+        assert_eq!(
+            linux_search_paths(None),
+            vec![
+                PathBuf::from("/opt/MVS/lib/64/libMvCameraControl.so"),
+                PathBuf::from("libMvCameraControl.so"),
+            ]
+        );
+        // Env-derived entries are built with `join`, so the expectation uses
+        // the host separator (a literal backslash string would only match on
+        // Windows).
+        assert_eq!(
+            linux_search_paths(Some("/sdk".to_string())),
+            vec![
+                PathBuf::from("/sdk").join("lib/64/libMvCameraControl.so"),
+                PathBuf::from("/opt/MVS/lib/64/libMvCameraControl.so"),
+                PathBuf::from("libMvCameraControl.so"),
+            ]
+        );
+        // The Windows list is asserted here on Linux (the function is compiled
+        // on both platforms): env dir first, then the canonical 64-bit runtime
+        // location, then the bare DLL name for the PATH search.
+        assert_eq!(
+            windows_search_paths(None),
+            vec![
+                PathBuf::from(
+                    r"C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64\MvCameraControl.dll"
+                ),
+                PathBuf::from("MvCameraControl.dll"),
+            ]
+        );
+        assert_eq!(
+            windows_search_paths(Some(r"C:\MVS\Runtime\Win64_x64".to_string())),
+            vec![
+                PathBuf::from(r"C:\MVS\Runtime\Win64_x64").join("MvCameraControl.dll"),
+                PathBuf::from(
+                    r"C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64\MvCameraControl.dll"
+                ),
+                PathBuf::from("MvCameraControl.dll"),
+            ]
+        );
+        // The public entry point dispatches on the build target: on this Linux
+        // host it is the Linux list.
+        assert_eq!(sdk_search_paths(), linux_search_paths(std::env::var("MVS_SDK_DIR").ok()));
     }
 
     #[test]

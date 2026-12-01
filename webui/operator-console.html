@@ -74,12 +74,14 @@ input[type=number]{font:inherit;background:var(--panel-2);border:1px solid var(-
   <div>
     <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
       <h1>SMT operator console</h1>
-      <a href="placement-studio.html" style="color:var(--accent);text-decoration:none;font-size:13px;font-weight:600">📐 Placement Studio</a>
-      <a href="index.html" style="color:var(--dim);text-decoration:none;font-size:13px">🏠 UI Hub</a>
+      <a href="/placement" style="color:var(--accent);text-decoration:none;font-size:13px;font-weight:600">📐 Placement Studio</a>
+      <a href="/" style="color:var(--dim);text-decoration:none;font-size:13px">🏠 Studio</a>
+      <a href="http://localhost:8082/admin" style="color:var(--dim);text-decoration:none;font-size:13px">🔬 Admin Teach</a>
     </div>
     <div class="pills" id="boards"></div>
   </div>
   <button class="stop" onclick="stop()">STOP</button>
+  <button class="stop" onclick="stopAll()" title="Fan out stop to all three controllers (ZMC rapid-stop + both STM32 boards) and disarm the admin session; falls back to the console STOP when camera-service is not running" style="background:#7a1f1f">STOP ALL</button>
 </div>
 
 <div class="grid">
@@ -199,8 +201,8 @@ the ruler is what proves the scale.</div>
         <input type="number" id="zStep" value="500" step="50" style="width:110px">
       </div>
       <div style="display:flex;gap:6px;align-items:flex-end">
-        <button onclick="jogZ(+1)" style="min-height:42px;background:#238636;border-color:#2ea043;font-weight:700">Z Down (+)</button>
-        <button onclick="jogZ(-1)" style="min-height:42px;background:#1f6feb;border-color:#388bfd;font-weight:700">Z Up (-)</button>
+        <button onclick="jogZ(-1)" style="min-height:42px;background:#238636;border-color:#2ea043;font-weight:700">Z Down (−)</button>
+        <button onclick="retractZ()" style="min-height:42px;background:#1f6feb;border-color:#388bfd;font-weight:700" title="The only proven way up is the 102w retract (all 12 Z axes to zero). Positive Z steps are refused: Code00 relative/absolute is unproven.">Z Up — 102w retract</button>
       </div>
       <div class="f" style="margin-left:14px">
         <label for="rStep">R Steps / Angle</label>
@@ -317,8 +319,11 @@ the ruler is what proves the scale.</div>
       ⚠ <code>OK</code> in capitals is a <em>different</em> message and is not this one.</div>
     <div class="note">The twelve chips are the per-nozzle <code>z1</code>…<code>z12</code>
       "Z reached zero" messages — the <strong>only</strong> homing-progress signal this
-      machine gives. Below them are the other words the boards send; 24 of the 36 have no
-      decoded meaning yet and are shown raw rather than dropped.</div>
+      machine gives. Below them are the other words the boards send; 22 of the 36 have no
+      decoded meaning yet and are shown raw rather than dropped. <code>B</code> and
+      <code>P</code> are decoded: both mean <strong>motion complete</strong>
+      (<code>Inbound::MotionComplete</code> — the token is carried verbatim, nothing acts
+      on it).</div>
   </div>
 
   <div class="card span">
@@ -327,7 +332,7 @@ the ruler is what proves the scale.</div>
       <button onclick="clearSignals()">Clear and start watching</button>
       <span class="note" id="watching" style="align-self:center">not watching yet</span>
     </div>
-    <table id="sigs"><thead><tr><th>Word</th><th>Count</th><th>Last heard</th></tr></thead>
+    <table id="sigs"><thead><tr><th>Word</th><th>Meaning</th><th>Count</th><th>Last heard</th></tr></thead>
     <tbody></tbody></table>
     <div class="note"><strong>This sends nothing</strong>, so it works disarmed, and it is
       the whole method: press Clear, block <em>one</em> sensor with your hand, and read
@@ -498,6 +503,28 @@ function nudgeArm(){
 }
 function home(){ api('/api/home'); }
 function stop(){ api('/api/stop'); }
+async function stopAll(){
+  // Full fanout: the admin stop-all stops the ZMC303X too (rapid-stop) and
+  // disarms the admin session. Falls back to the console's own soft stop
+  // (both STM32 boards) when camera-service is not running.
+  try {
+    const r = await fetch('/api/admin/stop-all', {method:'POST'});
+    const j = await r.json().catch(() => ({}));
+    if (r.ok) {
+      const zmc = j.zmc_ok === null || j.zmc_ok === undefined ? 'n/a' : (j.zmc_ok ? 'ok' : 'FAIL');
+      document.getElementById('last').textContent =
+        (j.all_accepted ? 'STOP ALL: all controllers accepted' : 'STOP ALL: PARTIAL — ' + (j.errors || []).join('; '))
+        + ' (gantry ' + (j.gantry_board_ok ? 'ok' : 'FAIL') + ' · head ' + (j.head_board_ok ? 'ok' : 'FAIL') + ' · ZMC ' + zmc + ')';
+      paint(await (await fetch('/api/status')).json());
+      return;
+    }
+    throw new Error(j.error || ('HTTP ' + r.status));
+  } catch(e) {
+    console.warn('admin stop-all unavailable, falling back to console stop:', e);
+    document.getElementById('last').textContent = 'admin stop-all unreachable (' + e.message + ') — falling back to console STOP';
+    api('/api/stop');
+  }
+}
 function arm(){
   const ack = document.getElementById('ack').checked;
   if (!armed && !ack) {
@@ -531,6 +558,13 @@ async function jogZ(sign) {
   await api(`/api/head/z?nozzle=${noz}&steps=${steps}`);
 }
 
+// The only proven way up is the 102w retract (sequence z_zero): positive Z
+// steps are refused by the console, and a signed "up" jog would be a guess
+// about Code00. Retracts all twelve Z axes to zero.
+function retractZ() {
+  api('/api/sequence?name=z_zero&confirm=1');
+}
+
 async function jogR(sign) {
   const noz = document.getElementById('selNoz').value;
   const steps = parseInt(document.getElementById('rStep').value, 10) * sign;
@@ -538,10 +572,8 @@ async function jogR(sign) {
 }
 
 async function allZUp() {
-  if (!confirm("Confirm ALL 12 Z axes UP (-2000 steps)?")) return;
-  for (let n = 1; n <= 12; n++) {
-    await fetch(`/api/head/z?nozzle=${n}&steps=-2000`, {method:'POST'});
-  }
+  if (!confirm("Confirm retract ALL 12 Z axes to zero (102w)?")) return;
+  await api('/api/sequence?name=z_zero&confirm=1');
   const r = await (await fetch('/api/status')).json();
   paint(r);
 }
@@ -668,6 +700,21 @@ async function measure(){
     `${j.verdict}`;
 }
 
+// What a board word means, for the signals table. Only words the parser
+// actually decodes get a meaning; anything else is shown raw (see the note
+// under the log: undecoded words are shown, never dropped).
+function decodeWord(w){
+  if (w === 'B' || w === 'P') return 'motion complete';
+  if (/^z([1-9]|1[0-2])$/.test(w)) return 'Z reached zero';
+  if (w === 'p') return 'reset complete';
+  if (w === 'KK') return 'start requested — never acted on';
+  if (w === 'ok') return 'gantry announce (link handshake)';
+  if (w === 'OK') return 'head announce (link handshake)';
+  if (w === 'jt') return 'feeder bounce protection';
+  if (/^[xy][+-]$/.test(w)) return 'limit tripped';
+  return '';
+}
+
 function paint(s){
   if (!s) return;
   armed = !!s.armed;
@@ -698,7 +745,11 @@ function paint(s){
          + `Z${n} ${hit ? '\u2713' : '\u2014'}</span>`;
   }).join('');
   const w = s.words || [];
-  document.getElementById('words').textContent = w.length ? w.join('  \u00b7  ') : '\u2014';
+  // B/P are the motion-complete tokens (decoded 2026-12-01, Inbound::MotionComplete):
+  // annotate them in the log so a motion-complete is not mistaken for an unknown word.
+  document.getElementById('words').textContent = w.length
+    ? w.map(word => (word === 'B' || word === 'P') ? word + ' (motion complete)' : word).join('  \u00b7  ')
+    : '\u2014';
 
   document.getElementById('resetok').textContent = s.reset_ok_ms === null
     ? 'p \u2014 never heard'
@@ -727,7 +778,7 @@ function paint(s){
   body.innerHTML = '';
   sigs.slice().sort((a, b) => a.age_ms - b.age_ms).forEach(sig => {
     const tr = document.createElement('tr');
-    [sig.word, sig.count, (sig.age_ms / 1000).toFixed(1) + ' s ago'].forEach(v => {
+    [sig.word, decodeWord(sig.word), sig.count, (sig.age_ms / 1000).toFixed(1) + ' s ago'].forEach(v => {
       const td = document.createElement('td');
       td.textContent = v;
       tr.appendChild(td);
@@ -737,7 +788,7 @@ function paint(s){
   if (!sigs.length) {
     const tr = document.createElement('tr');
     const td = document.createElement('td');
-    td.colSpan = 3;
+    td.colSpan = 4;
     td.textContent = s.watching_ms === null
       ? 'Press Clear to start watching.'
       : 'Nothing heard since you cleared.';
@@ -756,7 +807,10 @@ function paint(s){
   }
   const cBtn = document.getElementById('clampBtn');
   if (cBtn && s.clamp !== undefined) {
-    cBtn.textContent = s.clamp ? 'Clamp: CLOSED' : 'Clamp: OPEN';
+    // `clamp` is only which datagram was last sent (10182k/q) — which one
+    // clamps is NOT established (see the /api/clamp route docs), so the button
+    // names the datagram instead of claiming a mechanical state.
+    cBtn.textContent = s.clamp ? 'Clamp: 10182k sent' : 'Clamp: 10182q sent';
     cBtn.style.background = s.clamp ? 'var(--warn)' : '';
   }
 }

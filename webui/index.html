@@ -433,8 +433,18 @@
         <span>Y: <b id="hdrY">0.00</b> mm</span>
       </div>
       <button class="btn-arm on" id="btnArm" onclick="toggleArm()">ARMED (حرکت واقعی)</button>
+      <label style="display:flex;gap:5px;align-items:center;font-size:12px;cursor:pointer" title="تایید می‌کنم که کنار دستگاه هستم و دستم روی E-stop است — بدون این تایید، ARM رد می‌شود">
+        <input type="checkbox" id="armAck"> کنار دستگاهم، دست روی E-stop
+      </label>
       <button class="btn-stop" onclick="emergencyStop()">🛑 توقف اضطراری (STOP)</button>
+      <button class="btn-stop" onclick="stopAll()" title="Fan out stop to all three controllers (ZMC rapid-stop + both STM32 boards) and disarm the admin session; falls back to console STOP when camera-service is not running" style="background:#7a1f1f">🛑 توقف کامل (STOP ALL)</button>
     </div>
+  </div>
+
+  <div style="display:flex;gap:16px;padding:6px 16px;font-size:12.5px;border-top:1px solid var(--hair)">
+    <a href="/console" style="color:var(--accent);text-decoration:none;font-weight:700">🎛 کنسول اپراتور</a>
+    <a href="/placement" style="color:var(--accent);text-decoration:none;font-weight:700">📐 Placement Studio</a>
+    <a href="http://localhost:8082/admin" style="color:var(--dim);text-decoration:none">🔬 Admin Teach (پنل آموزش پیشرفته)</a>
   </div>
 
   <!-- Tab Bar -->
@@ -580,7 +590,27 @@
       <div class="card" style="display:flex;flex-direction:column;gap:14px">
         <div class="card-hd">
           <h2>کنترل‌ها و فرآیندهای کالیبراسیون میکرونی</h2>
-          <span class="badge" style="border-color:var(--accent)">دقت ۳.۷۵ میکرون بر پیکسل</span>
+          <span class="badge" style="border-color:var(--accent)">دقت ۳.۷۵ میکرون بر پیکسل (تاییدنشده)</span>
+        </div>
+
+        <!-- Admin Teach session: the teach flows below (stamp, dry-hover,
+             verify-pick, trial-place) run only under an armed admin session.
+             Separate from the console ARM above: this one acknowledges the
+             standing safety residuals and is recorded in the audit log. -->
+        <div style="background:#090d13;border:1px solid var(--border);border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:8px">
+          <b style="font-size:13px">جلسه آموزش (Admin Teach session)</b>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <input id="teachOperatorId" type="text" placeholder="نام یا کد اپراتور" style="flex:1;min-width:140px;padding:8px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff">
+            <label style="display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer">
+              <input type="checkbox" id="teachAckSafety">
+              <span>ریسک‌های ایمنی باقی‌مانده را خوانده‌ام و می‌پذیرم</span>
+            </label>
+          </div>
+          <div style="display:flex;gap:8px">
+            <button onclick="teachArm()" id="btnTeachArm" style="flex:1;background:var(--accent);color:#fff;padding:8px;font-weight:700">🔓 فعال‌سازی جلسه آموزش</button>
+            <button onclick="teachDisarm()" style="padding:8px 16px">غیرفعال</button>
+          </div>
+          <div id="teachSessionStatus" style="font-size:12px;color:var(--dim)">جلسه آموزش فعال نیست — فرآیندهای آموزش (تمبر، dry-hover، verify-pick، trial-place) تا فعال‌سازی رد می‌شوند. جلسه بعد از ۱۵ دقیقه بی‌کاری خودبه‌خود بسته می‌شود.</div>
         </div>
 
         <!-- Nozzle Selection Row -->
@@ -603,6 +633,18 @@
           <button onclick="moveToBottomCam()" style="background:var(--accent);color:#fff;padding:8px 14px;white-space:nowrap">
             🎯 حرکت نازل به مرکز دوربین و فوکوس
           </button>
+        </div>
+
+        <!-- Autofocus (Tenengrad sweep) + rotation scale -->
+        <div style="display:flex;gap:10px;align-items:center;background:var(--surface-2);padding:10px;border-radius:8px;border:1px solid var(--border);flex-wrap:wrap">
+          <button onclick="runAutofocus()" id="btnAutofocus" style="background:#8957e5;border-color:#a371f7;color:#fff;padding:8px 14px;white-space:nowrap">
+            🔍 فوکوس خودکار (Autofocus)
+          </button>
+          <span style="font-size:12px;color:var(--dim)">روبش Tenengrad روی محور Z از عمیق‌ترین حد ایمن تا صفر؛ نتیجه در تنظیمات ذخیره می‌شود. تا تست Code00 (تست ۳) انجام نشده، این دکمه و teach-depth با صداقت رد می‌شوند.</span>
+          <label style="display:flex;gap:6px;align-items:center;font-size:12px;white-space:nowrap">
+            <span>مقیاس چرخش (steps/°):</span>
+            <input id="rotScaleInput" type="number" step="any" min="0" placeholder="اندازه‌گیری‌شده" title="هیچ مقیاس چرخشی روی دستگاه اندازه‌گیری نشده است — مقدار حدسی وارد نکنید" style="width:110px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff">
+          </label>
         </div>
 
         <!-- Sub-Micron Jog Controls -->
@@ -651,6 +693,24 @@
           </div>
         </div>
 
+        <!-- Stamp nozzle calibration (TopMark ↔ Nozzle[1..12]) -->
+        <div style="display:flex;flex-direction:column;gap:8px;background:var(--surface-2);padding:12px;border-radius:8px;border:1px solid var(--border)">
+          <b>کالیبراسیون تمبر نازل (TopMark ↔ Nozzle) — هدف &lt; 20µm</b>
+          <div style="font-size:12px;color:var(--dim)">نازل روی یک نقطه جوهر/تمبر می‌زند؛ دوربین بالا همان نقطه را می‌بیند و آفست TopMark↔Nozzle محاسبه و ذخیره می‌شود. آفست فقط وقتی «تاییدشده» می‌شود که باقیمانده‌اش زیر ۲۰ میکرون باشد.</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <label style="font-size:12px">X تمبر (mm): <input id="stampX" type="number" step="0.01" style="width:90px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+            <label style="font-size:12px">Y تمبر (mm): <input id="stampY" type="number" step="0.01" style="width:90px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+            <label style="font-size:12px">X مشاهده (mm): <input id="stampViewX" type="number" step="0.01" style="width:90px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+            <label style="font-size:12px">Y مشاهده (mm): <input id="stampViewY" type="number" step="0.01" style="width:90px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+            <label style="font-size:12px">شعاع نقطه (px): <input id="stampRadius" type="number" step="1" value="20" style="width:70px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+          </div>
+          <div style="display:flex;gap:8px">
+            <button onclick="stampCalibrate()" style="flex:1;background:var(--accent);color:#fff;padding:8px;font-weight:700">🔖 کالیبره با تمبر</button>
+            <button onclick="fillStampFromCurrent()" style="padding:8px 12px" title="موقعیت فعلی گانتری را در هر دو فیلد X/Y می‌گذارد">موقعیت فعلی ←</button>
+          </div>
+          <div id="stampResult" style="font-size:12px;color:var(--dim)">هنوز تمبری کالیبره نشده است.</div>
+        </div>
+
       </div>
     </div>
 
@@ -660,6 +720,7 @@
         <h2>ماتریس کالیبراسیون هر ۱۲ نازل برای قطعات میکرونی 0201</h2>
         <span class="badge" style="border-color:var(--ok)">داده‌های فعال روی رام و دیسک</span>
       </div>
+      <div id="ninePointStatus" style="font-size:12px;color:var(--dim);padding:0 12px 8px">در حال خواندن وضعیت کالیبراسیون…</div>
       <div class="tbl-host" style="max-height:260px;overflow-y:auto">
         <table>
           <thead>
@@ -672,6 +733,7 @@
               <th>لنگی دوران (µm)</th>
               <th>فاز لنگی (°)</th>
               <th>ارتفاع فوکوس Z</th>
+              <th>آفست تمبر Top↔Nozzle (mm)</th>
               <th>گواهی 0201</th>
               <th>آخرین کالیبره</th>
               <th>عملیات</th>
@@ -679,6 +741,32 @@
           </thead>
           <tbody id="calibTableBody">
             <!-- Dynamically populated from /api/calibration/get -->
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- FeederBank states (real store, not the grid's static labels) -->
+    <div class="card">
+      <div class="card-hd">
+        <h2>وضعیت فیدرها در بانک کالیبراسیون (FeederBank)</h2>
+        <span class="badge" style="border-color:var(--accent)">از /api/calibration/get</span>
+      </div>
+      <div style="font-size:12px;color:var(--dim);padding:0 12px 8px">فیدر آموزش‌ندیده با صداقت رد می‌شود: چیدمان از فیدری که وضعیتش NotTaught یا Invalidated است برداشت نمی‌کند. فیدری که اینجا نیست یعنی هنوز هیچ رکوردی در بانک ندارد.</div>
+      <div class="tbl-host" style="max-height:220px;overflow-y:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>فیدر</th>
+              <th>قطعه</th>
+              <th>وضعیت</th>
+              <th>دلیل ابطال</th>
+              <th>نقطه برداشت (mm)</th>
+              <th>عمق برداشت (steps)</th>
+              <th>خطاهای پیاپی</th>
+            </tr>
+          </thead>
+          <tbody id="feederStatesBody">
           </tbody>
         </table>
       </div>
@@ -700,10 +788,11 @@
               💡 چراغ قرمز بالا: خاموش
             </button>
             <button onclick="takeSnapshot('top')">📸 ثبت عکس</button>
+            <button onclick="toggleClickCenter()" id="btnClickCenter" title="Click-to-Center: روی نقطه‌ای از تصویر دوربین بالا کلیک کنید تا گانتری آن نقطه را به مرکز بیاورد (جلسه آموزش باید فعال باشد)">🎯 کلیک برای مرکز</button>
           </div>
         </div>
         <div class="camera-box">
-          <img src="http://localhost:8082/stream/top" class="camera-stream" alt="Top Camera Live" onerror="this.src=''; this.alt='در حال اتصال به دوربین بالا...';" />
+          <img id="topCamImg" src="http://localhost:8082/stream/top" class="camera-stream" alt="Top Camera Live" onclick="topCamClick(event)" onerror="this.src=''; this.alt='در حال اتصال به دوربین بالا...';" />
           <div class="camera-overlay">
             <span class="badge" style="background:rgba(0,0,0,0.6);border-color:#388bfd;color:#fff">FOV: Mark & Stage</span>
             <span class="badge" style="background:rgba(0,0,0,0.6)">رزولوشن: 3072x2048</span>
@@ -907,6 +996,37 @@
           کادر نارنجی جهت قطعه در فیدر نوار را نشان می‌دهد و کادر سبز رنگ زاویه چرخش نازل را نمایش می‌دهد تا قطعه دقیقا روی پدهای PCB بنشیند.
         </div>
       </div>
+
+      <!-- Board fiducials (2 marks) → board alignment -->
+      <div class="card">
+        <div class="card-hd">
+          <h2>فیدوشیال‌های برد (۲ نقطه) — تراز برد</h2>
+          <span class="badge" style="border-color:var(--accent)">جلسه آموزش لازم است</span>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:10px">
+          <div style="font-size:12px;color:var(--dim)">دو نقطه فیدوشیال در گوشه‌های مخالف برد را با دوربین بالا اندازه بگیرید (کلیک برای مرکز در زبانه دوربین‌ها) و مختصات اسمی (CAD) و اندازه‌گیری‌شده را اینجا بدهید. برازش affine چرخش و جابه‌جایی برد را برمی‌گرداند؛ نقطه‌ای که اندازه نگرفته‌اید خالی بماند — هرگز حدس زده نمی‌شود.</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <label style="font-size:12px">شناسه برد: <input id="fidBoardId" type="text" value="board-1" style="width:110px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+            <label style="font-size:12px">حداکثر چرخش (°): <input id="fidMaxRot" type="number" step="0.1" value="2" style="width:64px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+            <label style="font-size:12px">حداکثر جابه‌جایی (mm): <input id="fidMaxTrans" type="number" step="0.1" value="5" style="width:64px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+            <label style="font-size:12px">حداکثر باقیمانده (µm): <input id="fidMaxRes" type="number" step="1" value="35" style="width:64px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+            <div style="background:#090d13;border:1px solid var(--border);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:6px">
+              <b style="font-size:12px">فیدوشیال ۱</b>
+              <label style="font-size:12px">اسمی X/Y (mm): <input id="fid1NomX" type="number" step="0.01" style="width:70px;padding:6px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff"> <input id="fid1NomY" type="number" step="0.01" style="width:70px;padding:6px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff"></label>
+              <label style="font-size:12px">اندازه‌گیری‌شده X/Y (mm): <input id="fid1MeasX" type="number" step="0.01" style="width:70px;padding:6px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff"> <input id="fid1MeasY" type="number" step="0.01" style="width:70px;padding:6px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff"></label>
+            </div>
+            <div style="background:#090d13;border:1px solid var(--border);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:6px">
+              <b style="font-size:12px">فیدوشیال ۲</b>
+              <label style="font-size:12px">اسمی X/Y (mm): <input id="fid2NomX" type="number" step="0.01" style="width:70px;padding:6px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff"> <input id="fid2NomY" type="number" step="0.01" style="width:70px;padding:6px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff"></label>
+              <label style="font-size:12px">اندازه‌گیری‌شده X/Y (mm): <input id="fid2MeasX" type="number" step="0.01" style="width:70px;padding:6px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff"> <input id="fid2MeasY" type="number" step="0.01" style="width:70px;padding:6px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff"></label>
+            </div>
+          </div>
+          <button onclick="alignFiducials()" style="background:var(--accent);color:#fff;padding:10px;font-weight:700">📍 تراز برد با ۲ فیدوشیال</button>
+          <div id="fidResult" style="font-size:12px;color:var(--dim)">هنوز ترازی انجام نشده است.</div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -952,6 +1072,43 @@
           </div>
         </div>
       </div>
+
+      <!-- Feeder teach (FeederBank): dry-hover, verify-pick + auto-nudge, part release -->
+      <div class="card">
+        <div class="card-hd">
+          <h2>آموزش فیدر (Teach) — dry-hover، verify-pick، nudge</h2>
+          <span class="badge" style="border-color:var(--accent)">جلسه آموزش لازم است</span>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:10px">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <label style="font-size:12px">فیدر: <input id="teachSlot" type="number" min="1" max="80" value="1" style="width:64px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+            <label style="font-size:12px">نازل: <input id="teachHead" type="number" min="1" max="12" value="1" style="width:64px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+            <label style="font-size:12px">قطعه مورد انتظار: <input id="teachPart" type="text" placeholder="مثلا C0201" style="width:110px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+            <label style="font-size:12px">فاصله hover (steps): <input id="teachClearance" type="number" value="200" style="width:70px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button onclick="teachDryHover()" style="flex:1;background:var(--accent);color:#fff;padding:8px">🛬 Dry-Hover (بدون برداشت)</button>
+            <button onclick="teachVerifyPick()" style="flex:1;background:#8957e5;border-color:#a371f7;color:#fff;padding:8px">✅ Verify-Pick (برداشت + بازرسی)</button>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;border-top:1px solid var(--hair);padding-top:8px">
+            <b style="font-size:12px">Auto-Nudge:</b>
+            <label style="font-size:12px">ΔX (µm): <input id="nudgeDx" type="number" step="0.1" style="width:70px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+            <label style="font-size:12px">ΔY (µm): <input id="nudgeDy" type="number" step="0.1" style="width:70px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+            <label style="font-size:12px">زاویه برداشت (°): <input id="nudgePickA" type="number" step="0.1" value="0" style="width:64px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+            <label style="font-size:12px">زاویه بازرسی (°): <input id="nudgeInspA" type="number" step="0.1" value="0" style="width:64px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+            <button onclick="teachNudge()" style="padding:8px 14px">↩️ اعمال Nudge</button>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;border-top:1px solid var(--hair);padding-top:8px">
+            <b style="font-size:12px">رهاسازی قطعه:</b>
+            <label style="font-size:12px">پارک X (mm): <input id="releaseParkX" type="number" step="0.01" placeholder="خالی = همان‌جا" style="width:90px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+            <label style="font-size:12px">پارک Y (mm): <input id="releaseParkY" type="number" step="0.01" placeholder="خالی = همان‌جا" style="width:90px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+            <button onclick="teachReleasePark()" style="padding:8px 12px">📍 پارک = موقعیت فعلی</button>
+            <button onclick="teachRelease()" style="background:var(--warn);color:#000;padding:8px 14px;font-weight:700">📤 رها کردن قطعه</button>
+          </div>
+          <div style="font-size:12px;color:var(--dim)">⚠️ قطعه از ارتفاع کامل Z رها می‌شود — پارک را روی سینی/جعبه بگذارید، هرگز روی برد یا فیدر.</div>
+          <div id="teachResult" style="font-size:12px;color:var(--dim)">هنوز آموزشی انجام نشده است.</div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -987,6 +1144,38 @@
       <div style="margin-top:14px">
         <div style="font-size:12px;color:var(--dim);margin-bottom:4px">لاگ عملیات در حال انجام:</div>
         <div id="jobLogBox" style="background:#080c12;border:1px solid var(--border);border-radius:8px;padding:10px;font-family:var(--mono);font-size:12px;color:#cbd5e1;height:140px;overflow-y:auto;white-space:pre-wrap">سیستم آماده است. برای شروع فرآیند، فایل قطعات را در زبانه اول بارگذاری کنید.</div>
+      </div>
+    </div>
+
+    <!-- Trial place + dry-verify (one real part, before the full run) -->
+    <div class="card" style="margin-top:14px">
+      <div class="card-hd">
+        <h2>تست واقعی یک قطعه — Dry-Verify و Trial-Place</h2>
+        <span class="badge" style="border-color:var(--accent)">جلسه آموزش لازم است</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:10px">
+        <div style="font-size:12px;color:var(--dim)">اول Dry-Verify: دوربین بالا روی پد پارک می‌کند و روکش پد را نشان می‌دهد. بعد Trial-Place: یک قطعه واقعی از فیدر برداشته و روی همان پد می‌نشیند. هر دو قبل از اجرای کامل، روی یک قطعه آزمایشی انجام شوند.</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <label style="font-size:12px">فیدر: <input id="trialSlot" type="number" min="1" max="80" value="1" style="width:64px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+          <label style="font-size:12px">قطعه: <input id="trialPart" type="text" placeholder="مثلا C0201" style="width:100px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+          <label style="font-size:12px">نازل: <input id="trialHead" type="number" min="1" max="12" value="1" style="width:64px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+          <label style="font-size:12px">RefDes: <input id="trialRefdes" type="text" placeholder="R1" style="width:70px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+          <label style="font-size:12px">پکیج: <input id="trialPackage" type="text" placeholder="0402" style="width:70px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+          <label style="font-size:12px">تریم Z (steps): <input id="trialTrim" type="number" value="0" style="width:70px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <label style="font-size:12px">CAD X (mm): <input id="trialCadX" type="number" step="0.01" style="width:80px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+          <label style="font-size:12px">CAD Y (mm): <input id="trialCadY" type="number" step="0.01" style="width:80px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+          <label style="font-size:12px">زاویه CAD (°): <input id="trialCadRot" type="number" step="0.1" value="0" style="width:70px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+          <label style="font-size:12px">عرض قطعه (mm): <input id="trialWidth" type="number" step="0.01" value="1" style="width:70px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+          <label style="font-size:12px">ارتفاع قطعه (mm): <input id="trialHeight" type="number" step="0.01" value="0.5" style="width:70px;padding:6px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff"></label>
+          <label style="display:flex;gap:6px;align-items:center;font-size:12px"><input type="checkbox" id="trialInspect" checked> بازرسی بعد از چیدمان</label>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button onclick="dryVerifyPad()" style="flex:1;background:#1f6feb;color:#fff;padding:10px;font-weight:700">🔍 Dry-Verify روی پد</button>
+          <button onclick="trialPlace()" style="flex:1;background:#238636;color:#fff;padding:10px;font-weight:700">🧪 Trial-Place (یک قطعه واقعی)</button>
+        </div>
+        <div id="trialResult" style="font-size:12px;color:var(--dim)">هنوز تستی انجام نشده است.</div>
       </div>
     </div>
   </div>
@@ -1072,9 +1261,33 @@ async function emergencyStop() {
   await api(`/api/stop`);
 }
 
+async function stopAll() {
+  // Full fanout: the admin stop-all stops the ZMC303X too (rapid-stop) and
+  // disarms the admin session. Falls back to the console's own soft stop
+  // (both STM32 boards) when camera-service is not running.
+  try {
+    const r = await fetch('/api/admin/stop-all', {method: 'POST'});
+    const j = await r.json().catch(() => ({}));
+    if (r.ok) {
+      const zmc = j.zmc_ok === null || j.zmc_ok === undefined ? 'n/a' : (j.zmc_ok ? 'ok' : 'FAIL');
+      logAction((j.all_accepted ? 'توقف کامل: هر سه کنترلر پذیرفتند' : 'توقف کامل: ناقص — ' + (j.errors || []).join('; '))
+        + ' (gantry ' + (j.gantry_board_ok ? 'ok' : 'FAIL') + ' · head ' + (j.head_board_ok ? 'ok' : 'FAIL') + ' · ZMC ' + zmc + ')');
+      updateUI(await (await fetch('/api/status')).json());
+      return;
+    }
+    throw new Error(j.error || ('HTTP ' + r.status));
+  } catch (e) {
+    console.warn('admin stop-all unavailable, falling back to console stop:', e);
+    logAction('توقف کامل در دسترس نیست (' + e.message + ') — توقف کنسول جایگزین شد');
+    await api(`/api/stop`);
+  }
+}
+
 async function toggleArm() {
   const next = machineState.armed ? 0 : 1;
-  await api(`/api/arm?on=${next}`);
+  // The console refuses to arm without the at-the-machine acknowledgement.
+  const ack = document.getElementById('armAck') ? (document.getElementById('armAck').checked ? 1 : 0) : 0;
+  await api(`/api/arm?on=${next}&ack=${ack}`);
 }
 
 // --- 0201 Micron Calibration Functions ---
@@ -1094,12 +1307,24 @@ function onCalibNozzleChange() {
 async function moveToBottomCam() {
   const noz = parseInt(document.getElementById('calibNozSelect').value, 10) || 1;
   logAction(`در حال هدایت نازل ${noz} به مرکز دوربین پایین و تنظیم فوکوس...`);
-  await api(`/api/calibration/move-to-bottom-cam?nozzle=${noz}`);
+  // The endpoint takes the nozzle in the JSON body (not the query string).
+  try {
+    const r = await fetch('/api/calibration/move-to-bottom-cam', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nozzle: noz })
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    logAction(`نازل ${noz} به مرکز دوربین پایین رسید.`);
+  } catch (e) {
+    logAction('⚠️ خطا در حرکت به مرکز دوربین: ' + e.message);
+  }
 }
 
 async function autoCenterAi() {
   try {
-    const res = await (await fetch('http://localhost:8082/api/vision/nozzle-center')).json();
+    const res = await (await fetch('/api/vision/nozzle-center')).json();
     if (res.detected) {
       const dx_mm = -(res.dx_um / 1000.0);
       const dy_mm = -(res.dy_um / 1000.0);
@@ -1124,7 +1349,7 @@ async function run4PointRunoutTest() {
     await rotateNozDeg(noz, a);
     await new Promise(r => setTimeout(r, 600));
     try {
-      const r = await (await fetch('http://localhost:8082/api/vision/nozzle-center')).json();
+      const r = await (await fetch('/api/vision/nozzle-center')).json();
       if (r.detected) pts.push({ deg: a, dx: r.dx_um, dy: r.dy_um });
     } catch(e) {}
   }
@@ -1142,19 +1367,47 @@ async function run4PointRunoutTest() {
   }
   document.getElementById('wobbleResult').textContent = `لنگی شفت: ${wobble_um} µm`;
   logAction(`تست لنگی نازل ${noz} با موفقیت انجام شد: لنگی شعاعی = ${wobble_um} µm (${wobble_um < 15 ? '0201 Certified' : 'Warning'})`);
-  
-  if (calibData && calibData.nozzles && calibData.nozzles[noz]) {
-    calibData.nozzles[noz].wobble_um = wobble_um;
-    calibData.nozzles[noz].certified_0201 = (wobble_um < 15.0);
-    renderCalibTable(calibData);
-  }
+
+  // Session-only result (not persisted server-side — there is no endpoint
+  // for it). The matrix re-renders from liveWobble.
+  liveWobble[noz] = { wobble_um, certified_0201: (wobble_um < 15.0) };
+  if (calibData) renderCalibTable(calibData);
 }
+
+// --- Static nozzle table (repo nozzle-calibration.json) ---
+// These columns never change on the machine: letter, tip type, head-pitch
+// offset and the 6.5 µm wobble the vendor measured. They are NOT calibration
+// results — the live values (focus, stamp offset, nine-point) come from
+// /api/calibration/get and are merged over this table at render time.
+// focus_z_steps is deliberately NOT in this table: the legacy 600 is an
+// unvalidated camera convention, never a taught value, and the server refuses
+// positive focus outright.
+const STATIC_NOZZLES = {
+  1: {letter:'A', tip_type:'0201/0402 Micro Tip', offset_x_mm:0, offset_y_mm:0, wobble_um:6.5, wobble_phase_deg:0},
+  2: {letter:'B', tip_type:'0201/0402 Micro Tip', offset_x_mm:20, offset_y_mm:0, wobble_um:6.5, wobble_phase_deg:0},
+  3: {letter:'C', tip_type:'0201/0402 Micro Tip', offset_x_mm:40, offset_y_mm:0, wobble_um:6.5, wobble_phase_deg:0},
+  4: {letter:'D', tip_type:'0201/0402 Micro Tip', offset_x_mm:60, offset_y_mm:0, wobble_um:6.5, wobble_phase_deg:0},
+  5: {letter:'E', tip_type:'0603/0805 Precision Tip', offset_x_mm:80, offset_y_mm:0, wobble_um:6.5, wobble_phase_deg:0},
+  6: {letter:'F', tip_type:'0603/0805 Precision Tip', offset_x_mm:100, offset_y_mm:0, wobble_um:6.5, wobble_phase_deg:0},
+  7: {letter:'G', tip_type:'0603/0805 Precision Tip', offset_x_mm:120, offset_y_mm:0, wobble_um:6.5, wobble_phase_deg:0},
+  8: {letter:'H', tip_type:'0603/0805 Precision Tip', offset_x_mm:140, offset_y_mm:0, wobble_um:6.5, wobble_phase_deg:0},
+  9: {letter:'I', tip_type:'SOIC/QFP Multi-Cup', offset_x_mm:160, offset_y_mm:0, wobble_um:6.5, wobble_phase_deg:0},
+  10: {letter:'J', tip_type:'SOIC/QFP Multi-Cup', offset_x_mm:180, offset_y_mm:0, wobble_um:6.5, wobble_phase_deg:0},
+  11: {letter:'M', tip_type:'SOIC/QFP Multi-Cup', offset_x_mm:200, offset_y_mm:0, wobble_um:6.5, wobble_phase_deg:0},
+  12: {letter:'N', tip_type:'SOIC/QFP Multi-Cup', offset_x_mm:220, offset_y_mm:0, wobble_um:6.5, wobble_phase_deg:0},
+};
+// Wobble-test results from this session only (the 4-point runout test).
+// They are NOT persisted server-side — there is no endpoint for them — and
+// they never overwrite the static table above.
+let liveWobble = {};
 
 async function loadCalibrationData() {
   try {
     const res = await (await fetch('/api/calibration/get')).json();
     calibData = res;
     renderCalibTable(res);
+    renderFeederStates(res);
+    renderNinePointStatus(res);
   } catch(e) {}
 }
 
@@ -1163,35 +1416,88 @@ function renderCalibTable(data) {
   if (!tb || !data || !data.nozzles) return;
   let html = '';
   for (let i = 1; i <= 12; i++) {
+    const st = STATIC_NOZZLES[i];
     const n = data.nozzles[i] || {};
-    const lettr = n.letter || NOZZLE_LETTERS[i];
-    const isCert = !!n.certified_0201;
-    const wob = (+n.wobble_um || 0).toFixed(1);
-    const ox = (+n.offset_x_mm || 0).toFixed(3);
-    const oy = (+n.offset_y_mm || 0).toFixed(3);
-    
+    // Wobble/cert come from this session's 4-point test when it ran, else the
+    // static vendor value. "Certified" is only ever set by that test, never by
+    // the stale vendor record.
+    const wob = (+((liveWobble[i] && liveWobble[i].wobble_um) ?? st.wobble_um) || 0).toFixed(1);
+    const isCert = !!(liveWobble[i] && liveWobble[i].certified_0201);
+    // Focus is server state or an honest "not taught" — never the legacy 600.
+    const focus = (n.focus_z_steps === null || n.focus_z_steps === undefined)
+      ? '<span style="color:var(--dim)">— آموزش ندیده</span>'
+      : `<span class="mono">${n.focus_z_steps}</span> <span style="font-size:11px;color:var(--dim)">st${n.focus_calibrated_by ? ' · ' + n.focus_calibrated_by : ''}</span>`;
+    const off = n.top_offset
+      ? `<span class="mono">${(+n.top_offset.dx_mm).toFixed(3)}, ${(+n.top_offset.dy_mm).toFixed(3)}</span> <span style="font-size:11px;color:${n.top_offset.validated ? 'var(--ok)' : 'var(--warn)'}">${n.top_offset.validated ? '✓ تاییدشده' : 'تاییدنشده (' + n.top_offset.method + ')'}</span>`
+      : '<span style="color:var(--dim)">—</span>';
+    const lastCal = n.focus_updated_at_unix_ms
+      ? new Date(n.focus_updated_at_unix_ms).toLocaleDateString('fa-IR') + ' ' + new Date(n.focus_updated_at_unix_ms).toLocaleTimeString('fa-IR')
+      : '-';
     html += `
       <tr>
         <td><b>نازل ${i}</b></td>
-        <td style="font-weight:700;color:var(--accent)">${lettr}</td>
-        <td style="color:var(--dim)">${n.tip_type || 'Micro Tip'}</td>
-        <td class="mono">${ox}</td>
-        <td class="mono">${oy}</td>
+        <td style="font-weight:700;color:var(--accent)">${st.letter}</td>
+        <td style="color:var(--dim)">${st.tip_type}</td>
+        <td class="mono">${(+st.offset_x_mm).toFixed(3)}</td>
+        <td class="mono">${(+st.offset_y_mm).toFixed(3)}</td>
         <td class="mono" style="color:${wob < 15 ? 'var(--ok)' : 'var(--warn)'}">${wob}</td>
-        <td class="mono">${n.wobble_phase_deg || 0}°</td>
-        <td class="mono">${n.focus_z_steps || 600}</td>
+        <td class="mono">${st.wobble_phase_deg}°</td>
+        <td>${focus}</td>
+        <td>${off}</td>
         <td>
           <span class="tag ${isCert ? 'ok' : 'warn'}">
             ${isCert ? '0201 Certified' : 'نیاز به تست'}
           </span>
         </td>
-        <td style="font-size:11px;color:var(--dim)">${n.last_cal || '-'}</td>
+        <td style="font-size:11px;color:var(--dim)">${lastCal}</td>
         <td>
           <button onclick="selectNozzleForCalib(${i})" style="padding:2px 8px;font-size:11px">کالیبره</button>
         </td>
       </tr>`;
   }
   tb.innerHTML = html;
+}
+
+function renderFeederStates(data) {
+  const tb = document.getElementById('feederStatesBody');
+  if (!tb) return;
+  const feeders = (data && data.feeders) || {};
+  const slots = Object.keys(feeders).map(Number).sort((a, b) => a - b);
+  if (!slots.length) {
+    tb.innerHTML = `<tr><td colspan="7" style="color:var(--dim);font-size:12px">هنوز هیچ فیدری در بانک ثبت نشده است — فیدر بدون رکورد یعنی هنوز آموزش ندیده و چیدمان از آن رد می‌شود (honest refusal).</td></tr>`;
+    return;
+  }
+  tb.innerHTML = slots.map(s => {
+    const f = feeders[s];
+    const stateTag = f.state === 'Measured' ? 'ok' : (f.state === 'Invalidated' ? 'warn' : 'dim');
+    const pick = f.pick_xy_mm ? `(${f.pick_xy_mm[0].toFixed(2)}, ${f.pick_xy_mm[1].toFixed(2)})` : '—';
+    const depth = (f.pick_depth_steps === null || f.pick_depth_steps === undefined) ? '—' : String(f.pick_depth_steps);
+    return `<tr>
+      <td><b>${s}</b></td>
+      <td style="color:var(--dim)">${f.loaded_part || '—'}</td>
+      <td><span class="tag ${stateTag}">${f.state}</span></td>
+      <td style="font-size:11px;color:var(--dim)">${f.reason || '—'}</td>
+      <td class="mono">${pick}</td>
+      <td class="mono">${depth}</td>
+      <td class="mono">${f.consecutive_failures ?? 0}</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderNinePointStatus(data) {
+  const el = document.getElementById('ninePointStatus');
+  if (!el || !data || !data.nine_point) return;
+  const fmt = (c, name) => {
+    if (!c) return `${name}: — (ذخیره نشده)`;
+    return `${name}: ${c.validated ? '✓ تاییدشده' : 'تاییدنشده'} · باقیمانده ${(+c.max_residual_mm).toFixed(3)} mm`;
+  };
+  const deepest = (data.deepest_safe_z_steps === null || data.deepest_safe_z_steps === undefined)
+    ? 'عمیق‌ترین حد ایمن Z: — (تنظیمات placement ذخیره نشده — فوکوس خودکار و teach-depth تا آن موقع رد می‌شوند)'
+    : `عمیق‌ترین حد ایمن Z: ${data.deepest_safe_z_steps} steps`;
+  const station = data.bottom_cam_xy_mm
+    ? `مرکز دوربین پایین: (${data.bottom_cam_xy_mm[0].toFixed(2)}, ${data.bottom_cam_xy_mm[1].toFixed(2)}) mm`
+    : 'مرکز دوربین پایین: — (ثبت نشده)';
+  el.textContent = `${fmt(data.nine_point.top, 'Top')} · ${fmt(data.nine_point.bottom, 'Bottom')} · ${deepest} · ${station}`;
 }
 
 function selectNozzleForCalib(i) {
@@ -1205,25 +1511,323 @@ function selectNozzleForCalib(i) {
 
 async function saveCurrentCalibration() {
   if (!calibData) return;
-  const noz = parseInt(document.getElementById('calibNozSelect').value, 10) || 1;
-  if (calibData.nozzles && calibData.nozzles[noz]) {
-    calibData.nozzles[noz].last_cal = new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR');
-    calibData.nozzles[noz].calibrated = true;
+  // Only nozzles with a taught (non-null) focus are sent. The server stores
+  // focus only; every other matrix field is ignored. A positive focus is
+  // refused by the server, never stored — the response says which.
+  const nozzles = {};
+  for (let i = 1; i <= 12; i++) {
+    const n = calibData.nozzles && calibData.nozzles[i];
+    if (n && n.focus_z_steps !== null && n.focus_z_steps !== undefined) {
+      nozzles[String(i)] = { focus_z_steps: n.focus_z_steps };
+    }
   }
-  await fetch('/api/calibration/save', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(calibData)
-  });
-  logAction(`ماتریس کالیبراسیون میکرونی نازل ${noz} روی دیسک ذخیره شد.`);
-  alert("کالیبراسیون میکرونی با موفقیت ذخیره گردید!");
+  try {
+    const r = await (await fetch('/api/calibration/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nozzles })
+    })).json();
+    const saved = (r.saved || []).join(', ') || '—';
+    const refused = (r.refused || []).map(x => `${x.nozzle}: ${x.reason}`).join('; ') || '—';
+    logAction(`ذخیره کالیبراسیون: ذخیره شد [${saved}] · رد شد [${refused}]`);
+  } catch (e) {
+    logAction('⚠️ خطا در ذخیره کالیبراسیون: ' + e.message);
+  }
   loadCalibrationData();
+}
+
+// --- Admin Teach session + teach flows (via the console proxy to :8082) ---
+async function postAdmin(path, body) {
+  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+  return j;
+}
+
+async function teachArm() {
+  try {
+    await postAdmin('/api/admin/session/arm', {
+      operator_id: document.getElementById('teachOperatorId').value,
+      acknowledged_safety_residuals: document.getElementById('teachAckSafety').checked,
+    });
+    document.getElementById('teachSessionStatus').textContent = 'جلسه آموزش فعال است (اپراتور: ' + (document.getElementById('teachOperatorId').value || '—') + '). بعد از ۱۵ دقیقه بی‌کاری بسته می‌شود.';
+    logAction('جلسه آموزش فعال شد.');
+  } catch (e) {
+    document.getElementById('teachSessionStatus').textContent = 'فعال‌سازی جلسه رد شد: ' + e.message;
+    logAction('⚠️ فعال‌سازی جلسه آموزش رد شد: ' + e.message);
+  }
+}
+
+async function teachDisarm() {
+  try {
+    await postAdmin('/api/admin/session/disarm', {});
+    document.getElementById('teachSessionStatus').textContent = 'جلسه آموزش بسته شد.';
+    logAction('جلسه آموزش بسته شد.');
+  } catch (e) {
+    logAction('⚠️ خطا در بستن جلسه: ' + e.message);
+  }
+}
+
+async function runAutofocus() {
+  const noz = parseInt(document.getElementById('calibNozSelect').value, 10) || 1;
+  const btn = document.getElementById('btnAutofocus');
+  // The sweep runs from the stored placement ceiling up to zero. Without
+  // placement settings (deepest_safe_z_steps) the endpoint refuses — the
+  // operator saves them in /admin (place/settings) first.
+  const deepest = calibData && calibData.deepest_safe_z_steps;
+  if (deepest === null || deepest === undefined) {
+    logAction('⚠️ فوکوس خودکار رد شد: تنظیمات placement (عمیق‌ترین حد ایمن Z) ذخیره نشده است — اول در پنل Admin Teach ثبتش کنید.');
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = 'در حال فوکوس خودکار...';
+  logAction(`فوکوس خودکار نازل ${noz}: روبش Tenengrad از ${deepest} تا 0 steps...`);
+  try {
+    const r = await postAdmin('/api/camera/bottom/autofocus', {
+      nozzle: noz,
+      z_min_steps: deepest,
+      z_max_steps: 0,
+    });
+    logAction(`فوکوس خودکار نازل ${noz}: بهترین Z = ${r.best_z_steps} steps (امتیاز ${(+r.best_score).toFixed(1)}، کنتراست ${(+r.contrast_ratio).toFixed(2)}، ${r.samples_taken} نمونه).`);
+    loadCalibrationData();
+  } catch (e) {
+    logAction('⚠️ فوکوس خودکار رد شد: ' + e.message);
+  }
+  btn.disabled = false;
+  btn.textContent = '🔍 فوکوس خودکار (Autofocus)';
+}
+
+function fillStampFromCurrent() {
+  const x = machineState.board_x !== null && machineState.board_x !== undefined ? machineState.board_x : machineState.x;
+  const y = machineState.board_y !== null && machineState.board_y !== undefined ? machineState.board_y : machineState.y;
+  document.getElementById('stampX').value = x.toFixed(2);
+  document.getElementById('stampY').value = y.toFixed(2);
+  document.getElementById('stampViewX').value = x.toFixed(2);
+  document.getElementById('stampViewY').value = y.toFixed(2);
+}
+
+// --- Click-to-Center on the TopMark camera ---
+// A click only moves the gantry while the mode is armed (the button toggles
+// it), and only under an armed admin teach session. The clicked pixel is
+// converted to raw TopMark coordinates with the stream's own natural size
+// (3072×2048 for the MV-CB060-10GM-S-W); the server moves the gantry so the
+// clicked point lands on the optical centre.
+let clickCenterArmed = false;
+function toggleClickCenter() {
+  clickCenterArmed = !clickCenterArmed;
+  const b = document.getElementById('btnClickCenter');
+  b.style.background = clickCenterArmed ? 'var(--accent)' : '';
+  b.textContent = clickCenterArmed ? '🎯 کلیک برای مرکز: فعال — روی تصویر کلیک کنید' : '🎯 کلیک برای مرکز';
+  if (clickCenterArmed) logAction('حالت کلیک برای مرکز فعال شد — روی نقطه‌ای از تصویر دوربین بالا کلیک کنید.');
+}
+async function topCamClick(ev) {
+  if (!clickCenterArmed) return;
+  clickCenterArmed = false;
+  const b = document.getElementById('btnClickCenter');
+  b.style.background = '';
+  b.textContent = '🎯 کلیک برای مرکز';
+  const img = document.getElementById('topCamImg');
+  const scaleX = (img.naturalWidth || 3072) / (img.clientWidth || 1);
+  const scaleY = (img.naturalHeight || 2048) / (img.clientHeight || 1);
+  const u = ev.offsetX * scaleX;
+  const v = ev.offsetY * scaleY;
+  logAction(`کلیک برای مرکز: پیکسل (${u.toFixed(0)}, ${v.toFixed(0)}) — در حال حرکت گانتری...`);
+  try {
+    const r = await postAdmin('/api/admin/click-center', { pixel_u: u, pixel_v: v });
+    logAction(`کلیک برای مرکز: گانتری به (${r.gantry_xy_mm[0].toFixed(2)}, ${r.gantry_xy_mm[1].toFixed(2)}) رفت.`);
+  } catch (e) {
+    logAction('⚠️ کلیک برای مرکز رد شد: ' + e.message);
+  }
+}
+
+// --- Feeder teach flows (FeederBank) ---
+function teachInputs() {
+  return {
+    slot: Number(document.getElementById('teachSlot').value),
+    head: Number(document.getElementById('teachHead').value),
+    part: document.getElementById('teachPart').value,
+  };
+}
+function teachShow(msg, isErr) {
+  const el = document.getElementById('teachResult');
+  el.textContent = msg;
+  el.style.color = isErr ? 'var(--bad)' : 'var(--dim)';
+  logAction(msg);
+}
+async function teachDryHover() {
+  const { slot, head } = teachInputs();
+  try {
+    const r = await postAdmin(`/api/admin/feeder/${slot}/dry-hover`, {
+      head_id: head,
+      clearance_steps: Number(document.getElementById('teachClearance').value),
+    });
+    teachShow(`Dry-hover فیدر ${slot}: نازل ${head} روی (${r.gantry_xy_mm[0].toFixed(2)}, ${r.gantry_xy_mm[1].toFixed(2)}) در Z=${r.hover_z_steps} steps${r.hover_z_clamped ? ' — فاصله به حد ایمن محدود شد' : ''}.`);
+    loadCalibrationData();
+  } catch (e) { teachShow('Dry-hover رد شد: ' + e.message, true); }
+}
+async function teachVerifyPick() {
+  const { slot, head, part } = teachInputs();
+  try {
+    const r = await postAdmin(`/api/admin/feeder/${slot}/verify-pick`, {
+      head_id: head,
+      expected_part: part,
+    });
+    teachShow(`Verify-pick فیدر ${slot}: ΔX ${r.dx_um.toFixed(1)} µm, ΔY ${r.dy_um.toFixed(1)} µm, زاویه ${r.angle_deg.toFixed(2)}° — برای اصلاح، همین مقادیر را در Auto-Nudge بگذارید (هدف < 15µm).`);
+    // Pre-fill the nudge inputs with the measured offset.
+    document.getElementById('nudgeDx').value = r.dx_um.toFixed(1);
+    document.getElementById('nudgeDy').value = r.dy_um.toFixed(1);
+    document.getElementById('nudgeInspA').value = r.angle_deg.toFixed(2);
+    loadCalibrationData();
+  } catch (e) { teachShow('Verify-pick رد شد: ' + e.message, true); }
+}
+async function teachNudge() {
+  const { slot } = teachInputs();
+  try {
+    const r = await postAdmin(`/api/admin/feeder/${slot}/nudge`, {
+      bottom_offset_um: [Number(document.getElementById('nudgeDx').value), Number(document.getElementById('nudgeDy').value)],
+      pick_angle_deg: Number(document.getElementById('nudgePickA').value),
+      inspect_angle_deg: Number(document.getElementById('nudgeInspA').value),
+    });
+    teachShow(`Nudge فیدر ${slot}: نقطه برداشت جدید (${r.pick_xy_mm[0].toFixed(3)}, ${r.pick_xy_mm[1].toFixed(3)}) mm.`);
+    loadCalibrationData();
+  } catch (e) { teachShow('Nudge رد شد: ' + e.message, true); }
+}
+function teachReleasePark() {
+  const x = machineState.board_x !== null && machineState.board_x !== undefined ? machineState.board_x : machineState.x;
+  const y = machineState.board_y !== null && machineState.board_y !== undefined ? machineState.board_y : machineState.y;
+  document.getElementById('releaseParkX').value = x.toFixed(2);
+  document.getElementById('releaseParkY').value = y.toFixed(2);
+}
+async function teachRelease() {
+  const { head } = teachInputs();
+  const px = document.getElementById('releaseParkX').value;
+  const py = document.getElementById('releaseParkY').value;
+  try {
+    const r = await postAdmin('/api/admin/part/release', {
+      head_id: head,
+      park_xy_mm: (px === '' || py === '') ? null : [Number(px), Number(py)],
+    });
+    teachShow(`قطعه رها شد روی (${r.released_over_xy_mm[0].toFixed(2)}, ${r.released_over_xy_mm[1].toFixed(2)})${r.moved_to_park ? ' (پارک)' : ' (همان‌جا)'}.`);
+  } catch (e) { teachShow('رهاسازی رد شد: ' + e.message, true); }
+}
+
+// --- Board fiducials (2 marks) ---
+function fidMark(nomX, nomY, measX, measY) {
+  const nx = Number(document.getElementById(nomX).value);
+  const ny = Number(document.getElementById(nomY).value);
+  const mx = document.getElementById(measX).value;
+  const my = document.getElementById(measY).value;
+  // A mark without a measurement is skipped in the fit, never guessed.
+  const measured = (mx === '' || my === '') ? null : [Number(mx), Number(my)];
+  return [[nx, ny], measured];
+}
+async function alignFiducials() {
+  try {
+    const r = await postAdmin('/api/admin/board/fiducials/align', {
+      board_id: document.getElementById('fidBoardId').value,
+      marks: [fidMark('fid1NomX', 'fid1NomY', 'fid1MeasX', 'fid1MeasY'), fidMark('fid2NomX', 'fid2NomY', 'fid2MeasX', 'fid2MeasY')],
+      max_rotation_deg: Number(document.getElementById('fidMaxRot').value),
+      max_translation_mm: Number(document.getElementById('fidMaxTrans').value),
+      max_residual_um: Number(document.getElementById('fidMaxRes').value),
+    });
+    document.getElementById('fidResult').textContent =
+      `تراز برد: چرخش ${r.rotation_deg.toFixed(3)}°، بیشترین باقیمانده ${r.max_residual_um.toFixed(1)} µm.`;
+    logAction(`تراز برد: rotation ${r.rotation_deg.toFixed(3)}°, max residual ${r.max_residual_um.toFixed(1)} um.`);
+  } catch (e) {
+    document.getElementById('fidResult').textContent = 'خطا: ' + e.message;
+    logAction('⚠️ تراز فیدوشیال رد شد: ' + e.message);
+  }
+}
+
+// --- Dry-verify + trial-place (one real part) ---
+function trialInputs() {
+  return {
+    slot: Number(document.getElementById('trialSlot').value),
+    part: document.getElementById('trialPart').value,
+    head: Number(document.getElementById('trialHead').value),
+    refdes: document.getElementById('trialRefdes').value,
+    package: document.getElementById('trialPackage').value,
+    trim: Number(document.getElementById('trialTrim').value),
+    x: Number(document.getElementById('trialCadX').value),
+    y: Number(document.getElementById('trialCadY').value),
+    rot: Number(document.getElementById('trialCadRot').value),
+    w: Number(document.getElementById('trialWidth').value),
+    h: Number(document.getElementById('trialHeight').value),
+  };
+}
+async function dryVerifyPad() {
+  const t = trialInputs();
+  try {
+    const r = await postAdmin('/api/admin/place/verify-pad', {
+      refdes: t.refdes, package: t.package,
+      place_x_mm: t.x, place_y_mm: t.y, rotation_deg: t.rot,
+      part_width_mm: t.w, part_height_mm: t.h,
+    });
+    document.getElementById('trialResult').textContent =
+      `Dry-verify ${t.refdes}: دوربین بالا روی (${r.target_machine_xy_mm[0].toFixed(2)}, ${r.target_machine_xy_mm[1].toFixed(2)}) پارک شد — روکش پد را در زبانه دوربین‌ها ببینید.`;
+    logAction(`Dry-verify ${t.refdes}: TopMark parked over (${r.target_machine_xy_mm[0].toFixed(2)}, ${r.target_machine_xy_mm[1].toFixed(2)}).`);
+  } catch (e) {
+    document.getElementById('trialResult').textContent = 'خطا: ' + e.message;
+    logAction('⚠️ Dry-verify رد شد: ' + e.message);
+  }
+}
+async function trialPlace() {
+  const t = trialInputs();
+  if (!confirm(`Trial-place: قطعه ${t.part} از فیدر ${t.slot} با نازل ${t.head} روی ${t.refdes} می‌نشیند. ادامه؟`)) return;
+  try {
+    const r = await postAdmin('/api/admin/place/trial-place', {
+      feeder_slot: t.slot, expected_part: t.part, head_id: t.head,
+      refdes: t.refdes, package: t.package, head_z_trim_steps: t.trim,
+      cad_pose: [t.x, t.y, t.rot],
+      inspect_after_place: document.getElementById('trialInspect').checked,
+    });
+    document.getElementById('trialResult').textContent =
+      `Trial-place ${t.refdes}: روی پد (${r.pad_xy_mm[0].toFixed(2)}, ${r.pad_xy_mm[1].toFixed(2)}) با زاویه ${r.target_angle_deg.toFixed(2)}° نشست.`;
+    logAction(`Trial-place ${t.refdes}: placed at (${r.pad_xy_mm[0].toFixed(2)}, ${r.pad_xy_mm[1].toFixed(2)}), angle ${r.target_angle_deg.toFixed(2)}°.`);
+  } catch (e) {
+    document.getElementById('trialResult').textContent = 'خطا: ' + e.message;
+    logAction('⚠️ Trial-place رد شد: ' + e.message);
+  }
+}
+
+async function stampCalibrate() {
+  const noz = parseInt(document.getElementById('calibNozSelect').value, 10) || 1;
+  try {
+    const r = await postAdmin(`/api/admin/nozzle/${noz}/stamp-calibrate`, {
+      head_id: noz,
+      stamp_gantry_xy_mm: [Number(document.getElementById('stampX').value), Number(document.getElementById('stampY').value)],
+      view_gantry_xy_mm: [Number(document.getElementById('stampViewX').value), Number(document.getElementById('stampViewY').value)],
+      manual_click_px: null,
+      expected_radius_px: Number(document.getElementById('stampRadius').value),
+    });
+    document.getElementById('stampResult').textContent =
+      `نازل ${r.head_id}: ΔX ${r.dx_mm.toFixed(3)} mm, ΔY ${r.dy_mm.toFixed(3)} mm, باقیمانده ${r.residual_um.toFixed(1)} µm — ${r.validated ? '✓ تاییدشده (< 20µm)' : 'تاییدنشده'}`;
+    logAction(`تمبر نازل ${noz}: dx ${r.dx_mm.toFixed(3)} dy ${r.dy_mm.toFixed(3)} mm, residual ${r.residual_um.toFixed(1)} um.`);
+    loadCalibrationData();
+  } catch (e) {
+    document.getElementById('stampResult').textContent = 'خطا: ' + e.message;
+    logAction('⚠️ کالیبراسیون تمبر رد شد: ' + e.message);
+  }
 }
 
 async function setBottomCamCenter() {
   if (!confirm("آیا موقعیت فعلی به عنوان مختصات مبنای دوربین پایین ذخیره شود؟")) return;
-  await api('/api/calibration/set-cam-center');
-  logAction("موقعیت مبنای دوربین پایین ذخیره شد.");
+  // The endpoint needs the current gantry XY in the body; it stores a
+  // runtime value (until restart — the CLI flags are the durable source).
+  const x = machineState.board_x !== null && machineState.board_x !== undefined ? machineState.board_x : machineState.x;
+  const y = machineState.board_y !== null && machineState.board_y !== undefined ? machineState.board_y : machineState.y;
+  try {
+    const r = await fetch('/api/calibration/set-cam-center', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ x_mm: x, y_mm: y })
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    logAction(`موقعیت مبنای دوربین پایین ذخیره شد: (${x.toFixed(2)}, ${y.toFixed(2)}) — تا ری‌استارت معتبر است.`);
+  } catch (e) {
+    logAction('⚠️ خطا در ثبت مرکز دوربین: ' + e.message);
+  }
   loadCalibrationData();
 }
 
@@ -1233,7 +1837,17 @@ async function jogNozZ(noz, steps) {
 }
 
 async function rotateNozDeg(noz, deg) {
-  await api(`/api/nozzle/rotate-deg?nozzle=${noz}&deg=${deg}`);
+  // There is NO measured R scale on this machine: the degrees-to-steps scale
+  // lives in the vendor's runtime configuration, not in its binary, and no
+  // value has ever been measured here. The operator enters the scale they
+  // measured (steps per degree); without it the console refuses honestly
+  // instead of guessing.
+  const scale = parseFloat(document.getElementById('rotScaleInput').value);
+  if (!scale || !(scale > 0)) {
+    logAction('⚠️ چرخش نازل به درجه ممکن نیست: مقیاس steps_per_deg وارد نشده است (هنوز هیچ مقیاس چرخشی روی دستگاه اندازه‌گیری نشده — مقدار حدسی وارد نکنید).');
+    return;
+  }
+  await api(`/api/nozzle/rotate-deg?nozzle=${noz}&deg=${deg}&steps_per_deg=${scale}`);
 }
 
 async function zeroNozRot(noz) {
@@ -1260,11 +1874,16 @@ async function allValves(act) {
   await api(`/api/head/all-valves?action=${act}`);
 }
 
+async function retractAllZ() {
+  // The only proven way up is the 102w retract (sequence z_zero): positive Z
+  // steps are refused by the console, and a signed "up" jog would be a guess
+  // about Code00. Retracts all twelve Z axes to zero.
+  await api(`/api/sequence?name=z_zero&confirm=1`);
+}
+
 async function allZUpMaster() {
-  if (!confirm("تایید بالا بردن تمام ۱۲ نازل به حد ایمن (Z Safe)?")) return;
-  for (let i = 1; i <= 12; i++) {
-    await fetch(`/api/head/z?nozzle=${i}&steps=-2000`, {method:'POST'});
-  }
+  if (!confirm("تایید بالا بردن تمام ۱۲ نازل به صفر (102w)؟")) return;
+  await retractAllZ();
   const r = await (await fetch('/api/status')).json();
   updateUI(r);
 }
@@ -1446,7 +2065,10 @@ function updateUI(s) {
 
   const cBtn = document.getElementById('btnClampStatus');
   if (cBtn && s.clamp !== undefined) {
-    cBtn.textContent = s.clamp ? 'جک کلمپ PCB: بسته (Locked)' : 'جک کلمپ PCB: باز (Open)';
+    // `clamp` is only which datagram was last sent (10182k/q) — which one
+    // clamps is NOT established (see the /api/clamp route docs), so the button
+    // names the datagram instead of claiming a mechanical state.
+    cBtn.textContent = s.clamp ? 'جک کلمپ PCB: 10182k ارسال شد' : 'جک کلمپ PCB: 10182q ارسال شد';
     cBtn.style.background = s.clamp ? 'var(--warn)' : '';
   }
 
@@ -1491,9 +2113,13 @@ function renderNozzleCards(s) {
         </div>
 
         <!-- Z-Lift Controls -->
+        <!-- Z signs follow the fitted convention (descent is negative:
+             xzsj.txt place_height −60..0, telemetry z,−8217,s on descent).
+             "Up" is the 102w retract (all 12 Z to zero) — positive Z steps
+             are refused by the console, so there is no per-nozzle "up" jog. -->
         <div style="display:flex;gap:4px">
-          <button onclick="jogNozZ(${i}, 500)" style="flex:1;padding:4px;font-size:11px;background:#238636;color:#fff">▼ Z پایین</button>
-          <button onclick="jogNozZ(${i}, -500)" style="flex:1;padding:4px;font-size:11px;background:#1f6feb;color:#fff">▲ Z بالا</button>
+          <button onclick="jogNozZ(${i}, -500)" style="flex:1;padding:4px;font-size:11px;background:#238636;color:#fff">▼ Z پایین</button>
+          <button onclick="retractAllZ()" style="flex:1;padding:4px;font-size:11px;background:#1f6feb;color:#fff" title="102w — همه ۱۲ نازل به صفر برمی‌گردند">▲ Z بالا (102w)</button>
         </div>
 
         <!-- R-Rotation Angle Controls -->
@@ -1855,12 +2481,14 @@ async function executePlacementStep() {
   await rotateNozDeg(c.nozzle, c.rot || 0);
 
   // 3. Lower Z, engage vacuum, retract, place, and puff release
+  // Z signs follow the fitted convention (descent is negative). The retract
+  // is the 102w sequence, not a signed jog: positive Z steps are refused.
   const isDry = document.getElementById('dryRunCheckbox').checked;
-  await jogNozZ(c.nozzle, 500);
+  await jogNozZ(c.nozzle, -500);
   if (!isDry) {
     await toggleNozValve(c.nozzle, 'vacuum');
   }
-  await jogNozZ(c.nozzle, -500);
+  await retractAllZ();
   if (!isDry) {
     await purgeNozzle(c.nozzle);
   }
@@ -1902,7 +2530,7 @@ async function boot() {
   setInterval(async () => {
     if (currentActiveTab === 'calib' && !document.hidden) {
       try {
-        const res = await (await fetch('http://localhost:8082/api/vision/nozzle-center')).json();
+        const res = await (await fetch('/api/vision/nozzle-center')).json();
         const dx = (+res.dx_um || 0).toFixed(1);
         const dy = (+res.dy_um || 0).toFixed(1);
         const dr = Math.sqrt(dx*dx + dy*dy).toFixed(1);

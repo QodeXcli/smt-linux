@@ -111,6 +111,39 @@ drive's electronic gear ratio is a parameter that, set wrong, produces — in th
 words — *"sudden unintended acceleration"*, on an axis with no software travel limit at
 either board.
 
+**2026-12-01 — the original operator UI's Z-jog signs were backwards, and are corrected
+to the fitted convention.** The restored `webui/` pages (`index.html`, `operator-console.html`)
+labelled a Z jog of **positive** steps as "down" (`▼ Z پایین` / `Z Down (+)`) and negative
+steps as "up". That contradicts the fitted convention the owner confirmed 2026-11-30:
+descent is negative — `place_height` in `xzsj.txt` is −60.0..0.0 (negative downward) and the
+descent incident's own telemetry read `z,-8217,s`, pulses decreasing toward negative.
+Under that convention a positive Z step moves the nozzle **up** (toward and past zero) and a
+negative step moves it **down**, whichever way Code00 turns out to be read (relative delta
+or absolute target — both share the position coordinate's sign).
+
+Consequences, applied in the same commit as this entry:
+
+- The Studio's nozzle cards and the operator console's Z jog now send **negative** steps
+  for "down". "Up" is no longer a signed jog at all: it is the `102w` retract
+  (`/api/sequence?name=z_zero`), the only proven way up, which returns all twelve Z axes
+  to zero. The console's `/api/head/z` refuses positive steps outright, so the old
+  positive "down" buttons could not have moved a nozzle down in any case — they were
+  refused; the danger was the negative "up" buttons, which would have driven a nozzle
+  **down** toward the board while labelled up.
+- The Studio's `allZUpMaster` and the console's `allZUp` no longer send −2000 steps per
+  nozzle (under the fitted convention that is a 2000-step **descent** on every nozzle);
+  both now call the `z_zero` sequence. The auto job runner's pick/retract pair is
+  likewise corrected (pick −500, retract `102w`).
+- The placement studio's jog tab never sent anything (it only echoed the command text);
+  its Z/R jogs are now real console calls with the same signs, and its "Go to selected"
+  and "Home all" buttons now call `/api/moveto` and `/api/home`.
+
+⚠ This correction is a UI alignment to the fitted convention, not a proof of it. The
+on-machine proof is still host truth test 3: send `00-50A` twice and watch `z,<pulses>,s`
+on `:6666` — −50 then −100 means relative, −50 both times means absolute. If that test
+ever shows a positive step descending, this entry and every Z sign in the UI must be
+revisited, not silently reverted.
+
 ## The register
 
 | # | Residual | Status | Effect |

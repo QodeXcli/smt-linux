@@ -191,6 +191,7 @@ tbody tr.tested td:first-child{box-shadow:inset 3px 0 0 var(--pend)}
 <header class="top">
   <div class="top-in">
     <div class="brand"><div class="t">Placement Studio</div><div class="s" id="jobname">pick-and-place.csv · double-sided</div></div>
+    <nav style="display:flex;gap:12px;align-items:center;font-size:13px"><a href="/" style="color:var(--mut)">SMT Studio Pro</a><a href="/console" style="color:var(--mut)">Operator Console</a><a href="http://localhost:8082/admin" style="color:var(--mut)">Admin Teach</a></nav>
     <div class="stat-inline">
       <div class="si"><b id="s-board">61</b><span>Per board</span></div>
       <div class="si"><b id="s-panel">1</b><span>Boards</span></div>
@@ -593,10 +594,24 @@ function inspOpt(){const strat={feeder:"Group by feeder — fewest feeder change
 function inspJog(){return `<div class="grp"><span class="eyebrow">Manual jog</span>
    <div class="field"><label>Axis</label><div class="seg" id="i-jaxis">${["XY","Z","R"].map(a=>`<button class="${S.jogAxis===a?'on':''}" data-ax="${a}">${a}</button>`).join("")}</div></div>
    <div class="field"><label>Step ${S.jogAxis==="R"?"(deg)":"(mm)"}</label><div class="jog-inc" id="i-inc">${[0.01,0.1,1,10,50].map(v=>`<button class="${S.inc===v?'on':''}" data-inc="${v}">${v}</button>`).join("")}</div></div>
+   ${(S.jogAxis==="Z"||S.jogAxis==="R")?`<div class="field"><label>Z/R step (steps — motor steps, not mm; Z is negative-down)</label><input type="number" data-oi="_zsteps" value="${S._zsteps??100}" style="width:90px"></div>
+   <div class="field"><label>Head (nozzle) for Z/R</label><select data-oi="_joghead">${Array.from({length:12},(_,i)=>i+1).map(n=>`<option value="${n}" ${(+S._joghead||1)===n?"selected":""}>${n}</option>`).join("")}</select></div>
+   <div class="field" style="font-size:11px;color:var(--mut)">Z down sends negative steps; Z up is always the 102w retract (never a signed step) — Code00 relative/absolute is unproven until host truth test 3.</div>`:""}
    <div id="jog-controls"></div>
    <div class="row2"><button id="j-home">⌂ Home all</button><button id="j-goto">◎ Go to selected</button></div>
    <div class="field"><label>Command sent</label><div class="cmd-echo" id="cmd-echo">idle — hand on E-Stop before moving</div></div>
-   <div class="mini">Buttons emit the real UDP command (e.g. <b>00-1000x</b>) to the controller when connected — the link validated 2026-09-10. X− = left, X+ = right.</div>
+   <div class="mini">Buttons send real commands to the machine (XY jog / Z steps / 102w retract) — the link validated 2026-09-10. X− = left, X+ = right.</div>
+  </div>
+  <div class="grp" id="liveTrial"><span class="eyebrow">Live trial — selected part (needs an armed Admin Teach session + fiducial alignment + nine-point)</span>
+   <div class="field"><label>Operator ID</label><input type="text" id="ps-op-id" placeholder="operator" style="width:120px"></div>
+   <div class="row2"><label style="font-size:12px"><input type="checkbox" id="ps-ack"> I acknowledge the active safety residuals</label></div>
+   <div class="row2"><button id="ps-arm">Arm teach session</button><button id="ps-disarm">Disarm</button><span id="ps-arm-state" style="font-size:12px;color:var(--mut)">not armed</span></div>
+   <div class="field"><label>Part width / height (mm)</label><div class="row2"><input type="number" id="ps-pw" step="0.01" value="1" style="width:70px"><input type="number" id="ps-ph" step="0.01" value="0.5" style="width:70px"></div></div>
+   <div class="field"><label>Feeder slot / head for trial-place</label><div class="row2"><input type="number" id="ps-slot" min="1" max="80" value="1" style="width:70px"><input type="number" id="ps-head" min="1" max="12" value="1" style="width:70px"></div></div>
+   <div class="field"><label>Expected part name (exact, as loaded in the feeder — see the Studio's FeederBank states card)</label><input type="text" id="ps-expected" placeholder="e.g. C0201/0.1uf" style="width:200px"></div>
+   <div class="row2"><button id="ps-dryverify">Dry-Verify selected pad</button><button id="ps-trial">Trial-Place selected part</button></div>
+   <div class="row2"><button id="ps-release">Part Release (park = current position)</button></div>
+   <div class="cmd-echo" id="ps-trial-echo"></div>
   </div>`;}
 function jogControls(){
   if(S.jogAxis==="XY")return `<div class="jogpad">
@@ -659,14 +674,74 @@ function wireInsp(){
   on("#i-runopt",runOptimize);
   if(S.tab==="opt")computeTravel();
 }
+// POST helper for the console's /api/* (same origin :8080; admin calls are
+// proxied server-side to camera-service :8082). Throws with the server's
+// error message on refusal, so refusals are visible, never silent.
+async function psApi(path, body){
+  const r = await fetch(path, {method:"POST", headers: body ? {"Content-Type":"application/json"} : {}, body: body ? JSON.stringify(body) : undefined});
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(j.error || ("HTTP "+r.status));
+  return j;
+}
+function psTrialEcho(html){const el=$("#ps-trial-echo");if(el)el.innerHTML=html;}
+function psSelPart(){
+  if(!S.sel) throw new Error("select a part first");
+  const c=parts.find(p=>p.ref===S.sel);
+  if(!c) throw new Error("selected part not found");
+  return c;
+}
+async function psArm(){
+  const op=$("#ps-op-id").value.trim();
+  const ack=$("#ps-ack").checked;
+  if(!op){psTrialEcho("operator ID is required");return;}
+  if(!ack){psTrialEcho("acknowledge the active safety residuals first");return;}
+  try{
+    await psApi("/api/admin/session/arm", {operator_id: op, acknowledged_safety_residuals: true});
+    $("#ps-arm-state").textContent="armed ("+op+") — 15-min idle deadman";
+    psTrialEcho("teach session armed.");
+  }catch(e){psTrialEcho("⚠️ arm refused: "+e.message);}
+}
+async function psDisarm(){
+  try{await psApi("/api/admin/session/disarm");
+    $("#ps-arm-state").textContent="not armed";
+    psTrialEcho("teach session disarmed.");
+  }catch(e){psTrialEcho("⚠️ disarm failed: "+e.message);}
+}
+async function psDryVerify(){
+  try{
+    const c=psSelPart();
+    const r=await psApi("/api/admin/place/verify-pad", {refdes:c.ref, package:c.pkg, place_x_mm:c.x, place_y_mm:c.y, rotation_deg:c.rot, part_width_mm:+$("#ps-pw").value||1, part_height_mm:+$("#ps-ph").value||0.5});
+    psTrialEcho("Dry-verify "+c.ref+": TopMark parked over ("+r.target_machine_xy_mm[0].toFixed(2)+", "+r.target_machine_xy_mm[1].toFixed(2)+") — check the pad overlay on the top camera (Studio cameras tab).");
+  }catch(e){psTrialEcho("⚠️ dry-verify refused: "+e.message);}
+}
+async function psTrialPlace(){
+  try{
+    const c=psSelPart();
+    if(!confirm("Trial-place: part "+c.ref+" ("+c.pkg+") from feeder "+$("#ps-slot").value+" with head "+$("#ps-head").value+" onto its pad. Continue?")) return;
+    const expected=$("#ps-expected").value.trim();
+    if(!expected){psTrialEcho("type the exact expected part name (the feeder's loaded part) first");return;}
+    const r=await psApi("/api/admin/place/trial-place", {feeder_slot:+$("#ps-slot").value, expected_part:expected, head_id:+$("#ps-head").value, refdes:c.ref, package:c.pkg, head_z_trim_steps:0, cad_pose:[c.x,c.y,c.rot], inspect_after_place:true});
+    psTrialEcho("Trial-place "+c.ref+": placed at ("+r.pad_xy_mm[0].toFixed(2)+", "+r.pad_xy_mm[1].toFixed(2)+"), angle "+r.target_angle_deg.toFixed(2)+"°.");
+  }catch(e){psTrialEcho("⚠️ trial-place refused: "+e.message);}
+}
+async function psRelease(){
+  try{
+    const r=await psApi("/api/admin/part/release", {head_id:+$("#ps-head").value, park_xy_mm:null});
+    psTrialEcho("Part released over ("+r.released_over_xy_mm[0].toFixed(2)+", "+r.released_over_xy_mm[1].toFixed(2)+") — in place (no park point set).");
+  }catch(e){psTrialEcho("⚠️ release refused: "+e.message);}
+}
 function wireJog(){
   $$("#i-jaxis button").forEach(b=>b.onclick=()=>{S.jogAxis=b.dataset.ax;save();renderInsp();});
   $$("#i-inc button").forEach(b=>b.onclick=()=>{S.inc=+b.dataset.inc;save();renderInsp();});
   $$("#jog-controls [data-jog]").forEach(b=>b.onclick=()=>doJog(b.dataset.jog));
-  $("#j-home").onclick=()=>echoCmd("home","⌂ Home all axes");
-  $("#j-goto").onclick=()=>{if(!S.sel){echoCmd("—","select a part first");return;}
+  $("#j-home").onclick=async()=>{try{await psApi("/api/home");echoCmd("home","⌂ Home all axes — gantry returned to 0, 0");}catch(e){echoCmd("error","⚠️ "+e.message);}};
+  $("#j-goto").onclick=async()=>{if(!S.sel){echoCmd("—","select a part first");return;}
     const c=parts.find(p=>p.ref===S.sel);const m=machinePos(c,0,0);
-    echoCmd("goto","◎ "+c.ref+" → X "+m.x.toFixed(2)+"  Y "+m.y.toFixed(2));};
+    try{await psApi("/api/moveto?x="+m.x.toFixed(2)+"&y="+m.y.toFixed(2));
+      echoCmd("goto","◎ "+c.ref+" → X "+m.x.toFixed(2)+"  Y "+m.y.toFixed(2));
+    }catch(e){echoCmd("error","⚠️ "+e.message);}};
+  const on=(id,fn)=>{const el=$(id);if(el)el.onclick=fn;};
+  on("#ps-arm",psArm); on("#ps-disarm",psDisarm); on("#ps-dryverify",psDryVerify); on("#ps-trial",psTrialPlace); on("#ps-release",psRelease);
 }
 function doJog(dir){
   if(S.tab==="vision"){const st=S.inc,o=S.camOffset;
@@ -676,13 +751,24 @@ function doJog(dir){
     else if(dir[0]==="R")o.th=+(o.th+(dir[1]==="+"?st:-st)).toFixed(2);
     save();renderInsp();draw();return;}
   if(dir==="0"||dir==="C"){echoCmd("—","centred");return;}
-  const ax=dir[0], sign=dir[1]==="+"?1:-1, v=S.inc*sign;let cmd="";
-  if(ax==="X"){cmd="00"+Math.round(v*100)+"x";S.gantry.x=clamp(S.gantry.x+v,TABLE.xmin,TABLE.xmax);}
-  else if(ax==="Y"){cmd="00"+Math.round(v*100)+"y";S.gantry.y=clamp(S.gantry.y+v,TABLE.ymin,TABLE.ymax);}
-  else if(ax==="Z")cmd="Z "+v.toFixed(2)+"mm (port 2000 — not yet captured)";
-  else cmd="R "+v.toFixed(1)+"° (port 2000 — not yet captured)";
-  const human=ax==="X"?(sign>0?"right":"left"):ax==="Y"?(sign>0?"back":"front"):ax==="Z"?(sign>0?"up":"down"):(sign>0?"CW":"CCW");
-  echoCmd(cmd,(ax==="X"||ax==="Y"?`send <b>${cmd}</b>`:cmd)+`  ·  ${Math.abs(v)}${ax==="R"?"°":"mm"} ${human}`);save();draw();
+  const ax=dir[0], sign=dir[1]==="+"?1:-1;
+  const head=+S._joghead||1, steps=Math.abs(Math.round(S._zsteps??100));
+  try{
+    if(ax==="X"||ax==="Y"){
+      const v=S.inc*sign;
+      await psApi(`/api/jog?axis=${ax.toLowerCase()}&mm=${v}`);
+      if(ax==="X")S.gantry.x=clamp(S.gantry.x+v,TABLE.xmin,TABLE.xmax);
+      else S.gantry.y=clamp(S.gantry.y+v,TABLE.ymin,TABLE.ymax);
+      echoCmd("jog",`jog ${ax}${sign>0?"+":"−"} ${Math.abs(v)}mm sent`);
+    } else if(ax==="Z"){
+      if(sign>0){ await psApi("/api/sequence?name=z_zero"); echoCmd("z_zero","Z up: 102w retract sent (all Z to zero)"); }
+      else { await psApi(`/api/head/z?nozzle=${head}&steps=${-steps}`); echoCmd("head/z",`Z down: head ${head} −${steps} steps sent`); }
+    } else {
+      await psApi(`/api/head/r?nozzle=${head}&steps=${sign*steps}`);
+      echoCmd("head/r",`R ${sign>0?"CW":"CCW"}: head ${head} ${sign*steps} steps sent`);
+    }
+  }catch(e){ echoCmd("error","⚠️ "+e.message); }
+  save();draw();
 }
 function echoCmd(_c,html){const el=$("#cmd-echo");if(el)el.innerHTML=html;}
 function randOffset(){return {dx:+(Math.random()*3.4-1.7).toFixed(3),dy:+(Math.random()*3.4-1.7).toFixed(3),th:+(Math.random()*5-2.5).toFixed(2)};}

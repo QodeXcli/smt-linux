@@ -30,7 +30,7 @@ use smt_contract::feeder_bank::{FeederBank, FeederSlotState};
 use smt_contract::pneumatic::HeadId;
 use smt_job::job::JobPlan;
 use smt_vision::camera::CameraId;
-use smt_vision::settings::{SettingsRepository, StoreError};
+use smt_vision::settings::{CameraSettings, SettingsRepository, StoreError};
 
 /// The calibration store: a [`FeederBank`] backed by one SQLite file.
 pub struct BankStore {
@@ -138,6 +138,29 @@ impl BankStore {
             }
         }
         Ok(trims)
+    }
+
+    /// Load the stored settings for one camera + scenario (`"nozzle:N"`).
+    ///
+    /// `None` means never taught — the caller must show "not taught", never a
+    /// default focus position.
+    ///
+    /// # Errors
+    /// When the settings rows cannot be read.
+    pub fn load_camera_settings(
+        &self,
+        camera: CameraId,
+        context_id: &str,
+    ) -> Result<Option<CameraSettings>, String> {
+        self.repo.load(camera, context_id).map_err(store_err)
+    }
+
+    /// Persist one camera's settings (focus position, exposure, gain) + audit.
+    ///
+    /// # Errors
+    /// When the settings rows cannot be written.
+    pub fn save_camera_settings(&mut self, s: &CameraSettings) -> Result<(), String> {
+        self.repo.save(s).map_err(store_err)
     }
 
     /// Load the stored bank and seed the slots the job needs that the store

@@ -73,7 +73,7 @@ use smt_link::udp::MachineLink;
 use smt_vision::admin_store::{
     load_camera_affine_calibration, migrate_to_v3, CameraAffineCalibration, PlacementSettings,
 };
-use smt_vision::camera::CameraId;
+use smt_vision::camera::{CameraError, CameraId};
 use smt_vision::frame::{CancelToken, GrayFrame, PixelCamera};
 use smt_vision_ffi::MvsCamera;
 use smt_zmc_ffi::{ZmcConfig, ZmcDriver};
@@ -81,9 +81,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::admin_api::{
-    AdminState, ArmSessionReq, BoardFiducialAlignReq, ClickCenterReq, DryHoverReq, FeederNudgeReq,
-    JogReq, NinePointSaveReq, PartReleaseReq, StampCalibrateReq, TrialPlaceReq, VerifyPadReq,
-    VerifyPickReq,
+    AdminState, ArmSessionReq, AutofocusReq, BoardFiducialAlignReq, CalibrationSaveReq,
+    ClickCenterReq, DryHoverReq, FeederNudgeReq, JogReq, MoveToBottomCamReq, NinePointSaveReq,
+    PartReleaseReq, SetCamCenterReq, StampCalibrateReq, TrialPlaceReq, VerifyPadReq, VerifyPickReq,
 };
 
 /// Default HTTP port (same as `camera_service.py`).
@@ -842,6 +842,17 @@ async fn handle_conn(
         handle_admin(&mut stream, &state, &admin, path, &body).await;
         return;
     }
+    // SMT Studio calibration tab (`/api/calibration/*`, proxied by the console
+    // on :8080 so the old pages stay same-origin).
+    if (method == "POST" || method == "GET") && path.starts_with("/api/calibration/") {
+        handle_calibration(&mut stream, &admin, method, path, &body).await;
+        return;
+    }
+    // Tenengrad autofocus (`/api/camera/{top|bottom}/autofocus`).
+    if method == "POST" && path.starts_with("/api/camera/") && path.ends_with("/autofocus") {
+        handle_autofocus(&mut stream, &state, &admin, path, &body).await;
+        return;
+    }
     if method != "GET" {
         let _ = write_response(&mut stream, 405, "text/plain", b"Method Not Allowed", true).await;
         return;
@@ -996,6 +1007,214 @@ async fn handle_admin(
         }
         Err(e) => {
             let body = serde_json::json!({"error": format!("admin handler task failed: {e}")});
+            let _ =
+                write_response(stream, 500, "application/json", body.to_string().as_bytes(), true)
+                    .await;
+        }
+    }
+}
+
+/// `PixelCamera` over the capture loop's latest raw frame.
+///
+/// The sweep (`run_autofocus`) needs a camera it can grab from; the service's
+/// cameras are owned by the capture loops, so this adapter reads the shared
+/// slot instead of opening a second driver. A grab waits for a frame newer than
+/// the last one returned (up to `grab_timeout`), discarding `discard_stale`
+/// fresh arrivals first — the same freshness contract the admin handlers use
+/// (`ADMIN_FRAME_MAX_AGE`), applied per grab rather than per request.
+///
+/// Exposure and gain are owned by the capture loop, not by a sweep: setting
+/// them here is refused honestly instead of silently ignored.
+struct LiveCamera {
+    state: Arc<RwLock<SharedState>>,
+    id: CameraId,
+    /// Arrival of the last frame returned (a frame is "new" when it arrived later).
+    last_seen: Option<Instant>,
+    /// How long one grab waits for a new frame.
+    grab_timeout: Duration,
+}
+
+impl PixelCamera for LiveCamera {
+    fn id(&self) -> CameraId {
+        self.id
+    }
+
+    fn set_exposure_us(&mut self, _exposure_us: f64) -> Result<(), CameraError> {
+        Err(CameraError::Sdk(
+            "exposure is owned by the capture loop; a sweep cannot change it".to_owned(),
+        ))
+    }
+
+    fn set_gain_db(&mut self, _gain_db: f64) -> Result<(), CameraError> {
+        Err(CameraError::Sdk(
+            "gain is owned by the capture loop; a sweep cannot change it".to_owned(),
+        ))
+    }
+
+    fn grab_fresh_frame(
+        &mut self,
+        discard_stale: usize,
+        _now: TimePoint,
+    ) -> Result<GrayFrame, CameraError> {
+        let deadline = Instant::now() + self.grab_timeout;
+        let mut fresh_seen = 0usize;
+        loop {
+            let current = {
+                let st = read_state(&self.state);
+                slot(&st, self.id).raw.clone()
+            };
+            if let Some((frame, at)) = current {
+                if at.elapsed() <= ADMIN_FRAME_MAX_AGE && Some(at) != self.last_seen {
+                    self.last_seen = Some(at);
+                    fresh_seen += 1;
+                    if fresh_seen > discard_stale {
+                        return Ok((*frame).clone());
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(CameraError::Timeout);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+async fn handle_calibration(
+    stream: &mut TcpStream,
+    admin: &Arc<AdminState>,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) {
+    let admin = Arc::clone(admin);
+    let method = method.to_owned();
+    let path = path.to_owned();
+    let body = body.to_vec();
+    let result =
+        tokio::task::spawn_blocking(move || dispatch_calibration(&admin, &method, &path, &body))
+            .await;
+    match result {
+        Ok(Ok(json)) => {
+            let _ =
+                write_response(stream, 200, "application/json", json.to_string().as_bytes(), true)
+                    .await;
+        }
+        Ok(Err(e)) => {
+            let body = serde_json::json!({"error": e});
+            let _ =
+                write_response(stream, 400, "application/json", body.to_string().as_bytes(), true)
+                    .await;
+        }
+        Err(e) => {
+            let body =
+                serde_json::json!({"error": format!("calibration handler task failed: {e}")});
+            let _ =
+                write_response(stream, 500, "application/json", body.to_string().as_bytes(), true)
+                    .await;
+        }
+    }
+}
+
+/// Synchronous Studio-calibration dispatcher: path → DTO → [`AdminState`]
+/// handler → JSON. Every arm returns `Ok(json)` on success (HTTP 200) or
+/// `Err(message)` on refusal (HTTP 400); the response field names are exactly
+/// what `webui/index.html` reads.
+fn dispatch_calibration(
+    admin: &AdminState,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<serde_json::Value, String> {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    match (method, segs.as_slice()) {
+        ("GET", ["api", "calibration", "get"]) => admin.calibration_matrix(),
+        ("POST", ["api", "calibration", "save"]) => {
+            let req: CalibrationSaveReq =
+                serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+            admin.save_calibration_focus(&req)
+        }
+        ("POST", ["api", "calibration", "move-to-bottom-cam"]) => {
+            let req: MoveToBottomCamReq =
+                serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+            admin.move_nozzle_to_bottom_cam(&req)
+        }
+        ("POST", ["api", "calibration", "set-cam-center"]) => {
+            let req: SetCamCenterReq =
+                serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;
+            admin.set_bottom_cam_center(&req)
+        }
+        _ => Err(format!("unknown calibration route: {method} {path}")),
+    }
+}
+
+async fn handle_autofocus(
+    stream: &mut TcpStream,
+    state: &Arc<RwLock<SharedState>>,
+    admin: &Arc<AdminState>,
+    path: &str,
+    body: &[u8],
+) {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let cam = match segs.as_slice() {
+        ["api", "camera", cam, "autofocus"] => match *cam {
+            "top" => CameraId::TopMark,
+            "bottom" => CameraId::BottomComponent,
+            _ => {
+                let body = serde_json::json!({"error": format!("unknown camera {cam:?} (expected top|bottom)")});
+                let _ = write_response(
+                    stream,
+                    400,
+                    "application/json",
+                    body.to_string().as_bytes(),
+                    true,
+                )
+                .await;
+                return;
+            }
+        },
+        _ => {
+            let body = serde_json::json!({"error": format!("unknown autofocus route: {path}")});
+            let _ =
+                write_response(stream, 400, "application/json", body.to_string().as_bytes(), true)
+                    .await;
+            return;
+        }
+    };
+    let req: AutofocusReq = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            let body = serde_json::json!({"error": format!("bad JSON: {e}")});
+            let _ =
+                write_response(stream, 400, "application/json", body.to_string().as_bytes(), true)
+                    .await;
+            return;
+        }
+    };
+    let admin = Arc::clone(admin);
+    let state = Arc::clone(state);
+    // The sweep blocks for minutes (Z settle waits + frame grabs), so it runs
+    // on a blocking thread like the other motion handlers.
+    let result = tokio::task::spawn_blocking(move || {
+        let mut live =
+            LiveCamera { state, id: cam, last_seen: None, grab_timeout: Duration::from_secs(5) };
+        admin.run_autofocus_sweep(&mut live, cam, &req)
+    })
+    .await;
+    match result {
+        Ok(Ok(json)) => {
+            let _ =
+                write_response(stream, 200, "application/json", json.to_string().as_bytes(), true)
+                    .await;
+        }
+        Ok(Err(e)) => {
+            let body = serde_json::json!({"error": e});
+            let _ =
+                write_response(stream, 400, "application/json", body.to_string().as_bytes(), true)
+                    .await;
+        }
+        Err(e) => {
+            let body = serde_json::json!({"error": format!("autofocus handler task failed: {e}")});
             let _ =
                 write_response(stream, 500, "application/json", body.to_string().as_bytes(), true)
                     .await;
@@ -1296,7 +1515,7 @@ fn build_admin_state(
         z_retracted: Mutex::new(false),
         active_board_alignment: Mutex::new(None),
         xy_limits_mm: config.xy_limits_mm,
-        bottom_cam_center_xy_mm: config.bottom_cam_center_xy_mm,
+        bottom_cam_center_xy_mm: Mutex::new(config.bottom_cam_center_xy_mm),
         max_single_nudge_mm: 0.50,
     }))
 }
@@ -1327,9 +1546,21 @@ async fn serve(config: CameraServiceConfig) -> Result<(), String> {
     // The router owns the LED path: gantry UDP for the lower LED, head UDP for the
     // upper LED, ZMC303X as the motion backend of the fitted topology. Opening the
     // ZMC driver verifies the controller is reachable before any LED is switched.
-    let link = MachineLink::connect(config.gantry_ip, config.head_ip).map_err(|e| {
+    // The console (port 8080) binds the same telemetry port: whichever process
+    // starts second falls back to loopback :6667 and reads the forwarded copies
+    // (`smt_link::udp::STATUS_PORT_FALLBACK`). The :6666 owner forwards every
+    // datagram it receives, so both processes see the boards.
+    let link = MachineLink::connect_or_fallback(config.gantry_ip, config.head_ip).map_err(|e| {
         format!("MachineLink connect failed ({:?}/{:?}): {e}", config.gantry_ip, config.head_ip)
     })?;
+    eprintln!(
+        "telemetry port: {}",
+        if link.owns_status_port() {
+            ":6666 (owner — forwarding copies to 127.0.0.1:6667)"
+        } else {
+            "127.0.0.1:6667 (fallback — reading forwarded copies)"
+        }
+    );
     let zmc = ZmcDriver::open(ZmcConfig { ip: config.zmc_ip, ..Default::default() })
         .map_err(|e| format!("ZMC303X open failed: {e}"))?;
     let router = Arc::new(
@@ -1674,7 +1905,7 @@ mod tests {
                 z_retracted: Mutex::new(false),
                 active_board_alignment: Mutex::new(None),
                 xy_limits_mm: None,
-                bottom_cam_center_xy_mm: None,
+                bottom_cam_center_xy_mm: Mutex::new(None),
                 max_single_nudge_mm: 0.50,
             },
             store_path,
@@ -1750,6 +1981,51 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_slice(&body).expect("status body parses as JSON");
         assert_eq!(value["cameras"]["top"]["serial"], "DA6699970");
+        remove_store_files(&store_path);
+    }
+
+    #[test]
+    fn live_camera_grabs_only_new_frames() {
+        let state = Arc::new(RwLock::new(SharedState::default()));
+        let first = test_frame(CameraId::BottomComponent, 4, 4, 100);
+        {
+            let mut st = write_state(&state);
+            slot_mut(&mut st, CameraId::BottomComponent).raw =
+                Some((Arc::new(first.clone()), Instant::now()));
+        }
+        let mut live = LiveCamera {
+            state: Arc::clone(&state),
+            id: CameraId::BottomComponent,
+            last_seen: None,
+            grab_timeout: Duration::from_millis(100),
+        };
+        let got =
+            live.grab_fresh_frame(0, TimePoint::from_nanos(0)).expect("first fresh frame grabs");
+        assert_eq!(got.pixels(), first.pixels());
+        // Same frame, no new arrival: the grab waits out its timeout instead of
+        // returning the stale frame again.
+        let err = live.grab_fresh_frame(0, TimePoint::from_nanos(0)).unwrap_err();
+        assert!(matches!(err, CameraError::Timeout), "{err:?}");
+        // A newer arrival is returned.
+        let second = test_frame(CameraId::BottomComponent, 4, 4, 200);
+        {
+            let mut st = write_state(&state);
+            slot_mut(&mut st, CameraId::BottomComponent).raw =
+                Some((Arc::new(second.clone()), Instant::now()));
+        }
+        let got = live.grab_fresh_frame(0, TimePoint::from_nanos(0)).expect("newer frame grabs");
+        assert_eq!(got.pixels(), second.pixels());
+    }
+
+    #[tokio::test]
+    async fn calibration_routes_dispatch_to_the_admin_state() {
+        // The dispatcher is exercised through the admin state in admin_api's
+        // tests; here only the route table is pinned: unknown routes refuse,
+        // and GET on a POST-only route refuses.
+        let (router, _link_guard) = loopback_router().await;
+        let (admin, store_path) = test_admin_state(Arc::clone(&router));
+        assert!(dispatch_calibration(&admin, "GET", "/api/calibration/nope", b"").is_err());
+        assert!(dispatch_calibration(&admin, "GET", "/api/calibration/save", b"{}").is_err());
         remove_store_files(&store_path);
     }
 }

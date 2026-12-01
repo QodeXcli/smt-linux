@@ -48,21 +48,26 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use smt_calibration::bank_store::BankStore;
+use smt_calibration::RouterStepAxis;
 use smt_contract::feeder_bank::{FeederBank, FeederCalibration, FeederSlotState, PickDepth};
 use smt_contract::pneumatic::HeadId;
+use smt_contract::time::TimePoint;
 use smt_link::topology::{MachineRouter, StopFanoutReport};
 use smt_link::udp::{HeadMode, HeadValve, NozzleIndex, ValveBankId, ValveSignal};
 use smt_planner::fiducial::{
     align as align_fiducials, Alignment, AlignmentBounds, Fiducial, ScalePolicy,
 };
 use smt_vision::admin_store::{
-    load_top_nozzle_offset, resolve_placement_settings, save_camera_affine_calibration,
-    save_placement_settings, save_top_nozzle_offset, CameraAffineCalibration, OffsetMethod,
-    PlacementSettings, TopCamNozzleOffset,
+    load_camera_affine_calibration, load_top_nozzle_offset, resolve_placement_settings,
+    save_camera_affine_calibration, save_placement_settings, save_top_nozzle_offset,
+    CameraAffineCalibration, OffsetMethod, PlacementSettings, TopCamNozzleOffset,
 };
-use smt_vision::frame::{CancelToken, GrayFrame};
+use smt_vision::autofocus::{run_autofocus, AutofocusConfig};
+use smt_vision::camera::CameraId;
+use smt_vision::frame::{CancelToken, GrayFrame, PixelCamera, StepFocusAxis};
 use smt_vision::matcher::MatchOutcome;
 use smt_vision::nine_point::{fit_and_accept, AffineFit, CalibrationSample};
+use smt_vision::settings::{camera_db_key, CameraSettings};
 use smt_vision::subpixel::{align_chip_subpixel, detect_fiducial_subpixel};
 use smt_vision::top_nozzle_cal::{
     build_pad_verify_overlay, click_to_center_gantry_delta, compute_feeder_nudge,
@@ -138,8 +143,12 @@ pub struct AdminState {
     /// `None` refuses all XY motion — no default envelope is invented.
     pub xy_limits_mm: Option<((f64, f64), (f64, f64))>,
     /// Gantry XY where a nozzle sits over the `BottomComponent` camera, when taught
-    /// (`--bottom-cam-x/--bottom-cam-y`). `None` refuses verify-pick and trial-place.
-    pub bottom_cam_center_xy_mm: Option<(f64, f64)>,
+    /// (`--bottom-cam-x/--bottom-cam-y`, or the Studio's "set camera centre" at
+    /// runtime — the runtime value applies until restart; the CLI flags are the
+    /// durable source). `None` refuses verify-pick and trial-place. The station is
+    /// used verbatim for the nozzle being taught, exactly as verify-pick and
+    /// trial-place use it: teach it with the nozzle you focus.
+    pub bottom_cam_center_xy_mm: Mutex<Option<(f64, f64)>>,
     /// Hard upper bound on a single feeder auto-nudge (e.g. `0.50` mm).
     pub max_single_nudge_mm: f64,
 }
@@ -403,6 +412,69 @@ pub struct ReadyFitDto {
     pub f: f64,
     /// Worst residual of this fit, millimetres.
     pub max_residual_mm: f64,
+}
+
+/// `POST /api/calibration/move-to-bottom-cam` — move the gantry so the selected
+/// nozzle sits over the `BottomComponent` camera.
+#[derive(Debug, Deserialize)]
+pub struct MoveToBottomCamReq {
+    /// 1-based head index (`1..=12`).
+    pub nozzle: u8,
+}
+
+/// `POST /api/calibration/set-cam-center` — record the gantry XY where a nozzle
+/// sits over the `BottomComponent` camera (runtime value, applies until restart).
+#[derive(Debug, Deserialize)]
+pub struct SetCamCenterReq {
+    /// Gantry X, millimetres.
+    pub x_mm: f64,
+    /// Gantry Y, millimetres.
+    pub y_mm: f64,
+}
+
+/// `POST /api/camera/{cam}/autofocus` — Tenengrad sweep for one nozzle.
+///
+/// The sweep range is validated against the stored placement ceiling
+/// (`deepest_safe_z_steps`): the sweep never goes below it, and the endpoint
+/// refuses outright when no placement settings are saved.
+#[derive(Debug, Deserialize)]
+pub struct AutofocusReq {
+    /// 1-based head index (`1..=12`).
+    pub nozzle: u8,
+    /// Sweep start, motor steps (must be `>= deepest_safe_z_steps`).
+    pub z_min_steps: i64,
+    /// Sweep end, motor steps (must be `<= 0` and `> z_min_steps`).
+    pub z_max_steps: i64,
+    /// Coarse sweep step, motor steps (default 40).
+    #[serde(default)]
+    pub coarse_step: Option<i64>,
+    /// Fine sweep step around the coarse peak, motor steps (default 4).
+    #[serde(default)]
+    pub fine_step: Option<i64>,
+    /// Frames averaged per Z stop (default 3).
+    #[serde(default)]
+    pub frames_to_average: Option<usize>,
+}
+
+/// One nozzle's focus entry in `POST /api/calibration/save`.
+#[derive(Debug, Deserialize)]
+pub struct CalibrationFocusSave {
+    /// Focus Z position in motor steps, axis frame: descent is negative, so a
+    /// taught focus is always `< 0`. A positive value is the unvalidated legacy
+    /// convention (`600` in the page's static table) and is refused, not stored.
+    pub focus_z_steps: i64,
+}
+
+/// `POST /api/calibration/save` — persist taught focus positions.
+///
+/// Only `focus_z_steps` is server state; the page may send its full matrix rows
+/// and every other field is ignored (the static columns — tip type, offsets,
+/// wobble — are not stored here).
+#[derive(Debug, Deserialize)]
+pub struct CalibrationSaveReq {
+    /// Focus positions by 1-based nozzle number (`"1"` … `"12"`).
+    #[serde(default)]
+    pub nozzles: std::collections::HashMap<String, CalibrationFocusSave>,
 }
 
 /// Response for `POST /api/admin/stop-all`.
@@ -973,7 +1045,11 @@ impl AdminState {
         let nozzle =
             NozzleIndex::new(req.head_id).ok_or_else(|| "head_id out of 1..=12".to_owned())?;
         let head_id = HeadId(req.head_id);
-        let bottom_station = self.bottom_cam_center_xy_mm.ok_or_else(|| {
+        let bottom_station = (*self
+            .bottom_cam_center_xy_mm
+            .lock()
+            .map_err(|_| "bottom-cam lock poisoned".to_owned())?)
+        .ok_or_else(|| {
             "bottom camera station is not configured (pass --bottom-cam-x/--bottom-cam-y)"
                 .to_owned()
         })?;
@@ -1392,7 +1468,11 @@ impl AdminState {
         }
 
         // 4. Inspect on BottomComponent camera and align sub-pixel.
-        let bottom_station = self.bottom_cam_center_xy_mm.ok_or_else(|| {
+        let bottom_station = (*self
+            .bottom_cam_center_xy_mm
+            .lock()
+            .map_err(|_| "bottom-cam lock poisoned".to_owned())?)
+        .ok_or_else(|| {
             "bottom camera station is not configured (pass --bottom-cam-x/--bottom-cam-y)"
                 .to_owned()
         })?;
@@ -1487,6 +1567,441 @@ impl AdminState {
 
         Ok((pad_xy.0, pad_xy.1, target_angle))
     }
+
+    // -----------------------------------------------------------------------
+    // SMT Studio calibration tab (`/api/calibration/*`) + autofocus
+    // (`/api/camera/{cam}/autofocus`).
+    //
+    // These surface the same stores the Admin Teach panel uses (FeederBank,
+    // CameraSettings, nine-point fits, PlacementSettings) in the Studio's own
+    // calibration tab. Nothing here duplicates store logic: the bank, the
+    // settings repository and the affine tables stay authoritative, and every
+    // motion goes through the same armed-session gate and 102w retract as the
+    // admin flows.
+    // -----------------------------------------------------------------------
+
+    /// `GET /api/calibration/get` — the Studio calibration tab's real state:
+    /// per-nozzle taught focus (`BottomComponent`), stamp-verified
+    /// TopMark→Nozzle offsets, nine-point fits, the placement ceiling, the
+    /// bottom-camera station, and all 80 feeder slot states.
+    ///
+    /// A nozzle with no stored focus row reports `focus_z_steps: null` — "not
+    /// taught", never a default. The legacy `600` in the page's static table is
+    /// an unvalidated camera-focus estimate, not a measurement.
+    ///
+    /// # Errors
+    /// Lock poisoning or SQLite failure.
+    pub fn calibration_matrix(&self) -> Result<serde_json::Value, String> {
+        let mut nozzles = serde_json::Map::new();
+        for head in 1..=12_u8 {
+            let focus = {
+                let store =
+                    self.bank_store.lock().map_err(|_| "bank store lock poisoned".to_owned())?;
+                store.load_camera_settings(CameraId::BottomComponent, &format!("nozzle:{head}"))?
+            };
+            let offset = {
+                let db = self.db.lock().map_err(|_| "db lock poisoned".to_owned())?;
+                load_top_nozzle_offset(&db, head).map_err(|e| e.to_string())?
+            };
+            nozzles.insert(
+                head.to_string(),
+                serde_json::json!({
+                    "focus_z_steps": focus.as_ref().map(|s| s.focus_z_steps),
+                    "focus_score": focus.as_ref().map(|s| s.last_focus_score),
+                    "focus_calibrated_by": focus.as_ref().map(|s| s.calibrated_by.clone()),
+                    "focus_updated_at_unix_ms": focus.as_ref().map(|s| s.updated_at_unix_ms),
+                    "top_offset": offset.as_ref().map(|o| serde_json::json!({
+                        "dx_mm": o.dx_mm,
+                        "dy_mm": o.dy_mm,
+                        "method": o.method.as_str(),
+                        "residual_um": o.residual_um,
+                        "validated": o.validated,
+                    })),
+                }),
+            );
+        }
+        let mut feeders = serde_json::Map::new();
+        {
+            let bank = self.feeders.lock().map_err(|_| "feeder lock poisoned".to_owned())?;
+            for slot in 1..=80_u8 {
+                let Some(state) = bank.get(slot) else { continue };
+                let (state_name, reason, pick_xy_mm, pick_depth_steps) = match &state.calibration {
+                    FeederCalibration::NotMeasured => ("NotTaught", None, None, None),
+                    FeederCalibration::Measured { pick_x_mm, pick_y_mm, pick_depth, .. } => {
+                        let depth = match pick_depth {
+                            PickDepth::NotTaught => None,
+                            PickDepth::TaughtSteps { baseline_steps, .. } => Some(*baseline_steps),
+                        };
+                        ("Measured", None, Some((*pick_x_mm, *pick_y_mm)), depth)
+                    }
+                    FeederCalibration::Invalidated { reason, .. } => {
+                        ("Invalidated", Some(format!("{reason:?}")), None, None)
+                    }
+                };
+                feeders.insert(
+                    slot.to_string(),
+                    serde_json::json!({
+                        "state": state_name,
+                        "reason": reason,
+                        "pick_xy_mm": pick_xy_mm.map(|(x, y)| [x, y]),
+                        "pick_depth_steps": pick_depth_steps,
+                        "consecutive_failures": state.consecutive_failures,
+                        "loaded_part": state.loaded_part,
+                    }),
+                );
+            }
+        }
+        let (top_nine, bottom_nine, deepest) = {
+            let db = self.db.lock().map_err(|_| "db lock poisoned".to_owned())?;
+            let top = load_camera_affine_calibration(&db, "top").map_err(|e| e.to_string())?;
+            let bottom =
+                load_camera_affine_calibration(&db, "bottom").map_err(|e| e.to_string())?;
+            let deepest = resolve_placement_settings(&db, "", "")
+                .map_err(|e| e.to_string())?
+                .map(|s| s.deepest_safe_z_steps);
+            (top, bottom, deepest)
+        };
+        let nine = |c: Option<CameraAffineCalibration>| {
+            c.map(|c| {
+                serde_json::json!({
+                    "validated": c.validated,
+                    "max_residual_mm": c.max_residual_mm,
+                    "updated_at_unix_ms": c.updated_at_unix_ms,
+                })
+            })
+        };
+        let bottom_station = *self
+            .bottom_cam_center_xy_mm
+            .lock()
+            .map_err(|_| "bottom-cam lock poisoned".to_owned())?;
+        Ok(serde_json::json!({
+            "nozzles": nozzles,
+            "feeders": feeders,
+            "nine_point": { "top": nine(top_nine), "bottom": nine(bottom_nine) },
+            "deepest_safe_z_steps": deepest,
+            "bottom_cam_xy_mm": bottom_station.map(|(x, y)| [x, y]),
+        }))
+    }
+
+    /// `POST /api/calibration/save` — persist taught focus positions from the
+    /// Studio matrix.
+    ///
+    /// Requires the armed session (a calibration write). Each nozzle is
+    /// validated independently: a positive `focus_z_steps` is the unvalidated
+    /// legacy convention and is refused per nozzle, never stored; the response
+    /// lists what was saved and what was refused with the reason, so the page
+    /// can show both.
+    ///
+    /// # Errors
+    /// Refuses unarmed sessions, unknown nozzle keys, or lock/SQLite failure.
+    pub fn save_calibration_focus(
+        &self,
+        req: &CalibrationSaveReq,
+    ) -> Result<serde_json::Value, String> {
+        let operator = self.require_armed_session()?;
+        let mut saved: Vec<u8> = Vec::new();
+        let mut refused = serde_json::Map::new();
+        for (key, entry) in &req.nozzles {
+            let nozzle: u8 = match key.parse() {
+                Ok(n) if (1..=12).contains(&n) => n,
+                _ => {
+                    refused.insert(
+                        key.clone(),
+                        serde_json::Value::String(format!(
+                            "unknown nozzle key {key:?} (expected \"1\"..=\"12\")"
+                        )),
+                    );
+                    continue;
+                }
+            };
+            if entry.focus_z_steps >= 0 {
+                refused.insert(
+                    key.clone(),
+                    serde_json::Value::String(format!(
+                        "focus_z_steps {} is not a descent: focus is in motor steps, \
+                         descent is negative — a positive value is the unvalidated legacy \
+                         convention, not a taught position",
+                        entry.focus_z_steps
+                    )),
+                );
+                continue;
+            }
+            let context = format!("nozzle:{nozzle}");
+            let mut settings = {
+                let store =
+                    self.bank_store.lock().map_err(|_| "bank store lock poisoned".to_owned())?;
+                store.load_camera_settings(CameraId::BottomComponent, &context)?
+            };
+            match settings.as_mut() {
+                Some(s) => {
+                    s.focus_z_steps = entry.focus_z_steps;
+                    s.calibrated_by = format!("operator:{operator}");
+                    s.updated_at_unix_ms = now_unix_ms();
+                }
+                None => {
+                    // First focus for this nozzle: exposure/gain are the capture
+                    // defaults (the capture loop owns exposure until auto-exposure
+                    // lands; the stored values are informational, not a drive).
+                    settings = Some(CameraSettings {
+                        camera_id: camera_db_key(CameraId::BottomComponent).to_owned(),
+                        context_id: context,
+                        exposure_us: 4000.0,
+                        gain_db: 0.0,
+                        focus_z_steps: entry.focus_z_steps,
+                        led_on: true,
+                        last_focus_score: 0.0,
+                        updated_at_unix_ms: now_unix_ms(),
+                        calibrated_by: format!("operator:{operator}"),
+                    });
+                }
+            }
+            let s = settings.expect("set above");
+            {
+                let mut store =
+                    self.bank_store.lock().map_err(|_| "bank store lock poisoned".to_owned())?;
+                store.save_camera_settings(&s)?;
+            }
+            saved.push(nozzle);
+        }
+        saved.sort_unstable();
+        Ok(serde_json::json!({ "saved": saved, "refused": refused }))
+    }
+
+    /// `POST /api/calibration/move-to-bottom-cam` — move the gantry so the
+    /// selected nozzle sits over the `BottomComponent` camera, then return the
+    /// gantry position.
+    ///
+    /// Requires the armed session and a taught bottom-camera station. The
+    /// station is used verbatim (the verify-pick / trial-place convention: the
+    /// station is the taught nozzle's position). The move goes through the
+    /// 102w safe-Z interlock in [`AdminState::safe_move_gantry_to`].
+    ///
+    /// # Errors
+    /// Refuses unarmed sessions, an unknown nozzle, an unconfigured station or
+    /// XY limits, or a target outside the limits.
+    pub fn move_nozzle_to_bottom_cam(
+        &self,
+        req: &MoveToBottomCamReq,
+    ) -> Result<serde_json::Value, String> {
+        let _op = self.require_armed_session()?;
+        let _nozzle =
+            NozzleIndex::new(req.nozzle).ok_or_else(|| "nozzle out of 1..=12".to_owned())?;
+        let station = (*self
+            .bottom_cam_center_xy_mm
+            .lock()
+            .map_err(|_| "bottom-cam lock poisoned".to_owned())?)
+        .ok_or_else(|| {
+            "bottom camera station is not configured (pass --bottom-cam-x/--bottom-cam-y, \
+             or set it in the Studio calibration tab)"
+                .to_owned()
+        })?;
+        self.safe_move_gantry_to(station.0, station.1)?;
+        let (x, y) = *self.gantry_xy_mm.lock().map_err(|_| "gantry lock poisoned".to_owned())?;
+        Ok(serde_json::json!({ "nozzle": req.nozzle, "gantry_xy_mm": [x, y] }))
+    }
+
+    /// `POST /api/calibration/set-cam-center` — record the gantry XY where a
+    /// nozzle sits over the `BottomComponent` camera.
+    ///
+    /// Requires the armed session and XY limits (the point must lie inside
+    /// them). The value is runtime state: it applies until restart; pass
+    /// `--bottom-cam-x/--bottom-cam-y` for a durable station.
+    ///
+    /// # Errors
+    /// Refuses unarmed sessions, an unconfigured XY envelope, non-finite
+    /// values, or a point outside the limits.
+    pub fn set_bottom_cam_center(
+        &self,
+        req: &SetCamCenterReq,
+    ) -> Result<serde_json::Value, String> {
+        let _op = self.require_armed_session()?;
+        let ((xmin, xmax), (ymin, ymax)) = self.xy_limits_mm.ok_or_else(|| {
+            "XY soft limits are not configured (pass --x-min/--x-max/--y-min/--y-max); refusing"
+                .to_owned()
+        })?;
+        if !req.x_mm.is_finite()
+            || !req.y_mm.is_finite()
+            || req.x_mm < xmin
+            || req.x_mm > xmax
+            || req.y_mm < ymin
+            || req.y_mm > ymax
+        {
+            return Err(format!(
+                "camera centre ({:.3}, {:.3}) outside XY soft limits [{xmin}..{xmax}], [{ymin}..{ymax}]",
+                req.x_mm, req.y_mm
+            ));
+        }
+        {
+            let mut station = self
+                .bottom_cam_center_xy_mm
+                .lock()
+                .map_err(|_| "bottom-cam lock poisoned".to_owned())?;
+            *station = Some((req.x_mm, req.y_mm));
+        }
+        Ok(serde_json::json!({
+            "bottom_cam_xy_mm": [req.x_mm, req.y_mm],
+            "note": "runtime value — applies until restart; pass --bottom-cam-x/--bottom-cam-y for a durable station",
+        }))
+    }
+
+    /// `POST /api/camera/{cam}/autofocus` — Tenengrad sweep for one nozzle on
+    /// one camera, persisting the resulting `focus_z_steps`.
+    ///
+    /// Motion is the established teach-depth path only: the sweep drives a
+    /// [`RouterStepAxis`] (Code00 + `z,<pulses>,s` telemetry settle, soft
+    /// limits `[deepest_safe_z_steps, 0]`), starts from a confirmed 102w
+    /// retract, and retracts again afterwards. No new Z mechanism, no positive
+    /// steps, no vision safety decision (Axiom A2: the sweep only scores
+    /// sharpness; the bounds and the probe below are the safety).
+    ///
+    /// **Code00 probe (host truth test 3, automated):** before the sweep the
+    /// axis is driven to −10 then −20 steps. `move_to_step_and_settle` waits
+    /// for the absolute telemetry target, so if Code00 were relative the
+    /// second move lands at −30, the wait times out, and the sweep is refused
+    /// — the endpoint never moves on an unproven descend mechanism. A probe
+    /// failure names test 3 explicitly.
+    ///
+    /// # Errors
+    /// Refuses unarmed sessions, unknown cameras/nozzles, missing placement
+    /// settings (no ceiling to bound the sweep), a sweep range outside
+    /// `[deepest_safe_z_steps, 0]`, a probe failure, a sweep with no trusted
+    /// peak, or a retract failure after the sweep.
+    pub fn run_autofocus_sweep(
+        &self,
+        camera: &mut dyn PixelCamera,
+        cam: CameraId,
+        req: &AutofocusReq,
+    ) -> Result<serde_json::Value, String> {
+        let _op = self.require_armed_session()?;
+        let nozzle =
+            NozzleIndex::new(req.nozzle).ok_or_else(|| "nozzle out of 1..=12".to_owned())?;
+        let deepest = {
+            let db = self.db.lock().map_err(|_| "db lock poisoned".to_owned())?;
+            resolve_placement_settings(&db, "", "")
+                .map_err(|e| e.to_string())?
+                .map(|s| s.deepest_safe_z_steps)
+        }
+        .ok_or_else(|| {
+            "no placement settings saved — set deepest_safe_z_steps first \
+             (Admin Teach → placement settings); autofocus refuses without a ceiling to bound the sweep"
+                .to_owned()
+        })?;
+        if deepest >= 0 {
+            return Err(format!(
+                "stored deepest_safe_z_steps {deepest} is not a descent — refusing the sweep"
+            ));
+        }
+        if deepest > -20 {
+            return Err(format!(
+                "deepest_safe_z_steps {deepest} is too shallow for the Code00 probe \
+                 (needs <= -20 steps); set a deeper ceiling first"
+            ));
+        }
+        if req.z_min_steps >= req.z_max_steps || req.z_max_steps > 0 || req.z_min_steps < deepest {
+            return Err(format!(
+                "sweep range [{}, {}] must lie inside [{}, 0] with min < max",
+                req.z_min_steps, req.z_max_steps, deepest
+            ));
+        }
+        let coarse = req.coarse_step.unwrap_or(40);
+        let fine = req.fine_step.unwrap_or(4);
+        let frames = req.frames_to_average.unwrap_or(3);
+
+        // Start retracted, then prove the descend mechanism before sweeping.
+        self.ensure_z_retracted()?;
+        let mut axis = RouterStepAxis::new(
+            &self.router,
+            nozzle,
+            deepest,
+            0,
+            0,
+            Z_SETTLE_TOL_STEPS,
+            Duration::from_secs(30),
+        )?;
+        if let Err(e) =
+            axis.move_to_step_and_settle(-10).and_then(|()| axis.move_to_step_and_settle(-20))
+        {
+            let _ = self.ensure_z_retracted();
+            return Err(format!(
+                "Code00 probe failed ({e}): the second move did not settle on its absolute \
+                 target — Code00 may be relative, not absolute (host truth test 3: two 00-50A \
+                 on :2000, read :6666). Autofocus refuses until that test settles it."
+            ));
+        }
+        self.ensure_z_retracted()?;
+
+        let cfg = AutofocusConfig {
+            z_min_steps: req.z_min_steps,
+            z_max_steps: req.z_max_steps,
+            coarse_step: coarse,
+            fine_step: fine,
+            roi: None,
+            frames_to_average: frames,
+            discard_stale_frames: 1,
+            min_contrast_ratio: 1.25,
+            min_mean_intensity: 8.0,
+            max_mean_intensity: 247.0,
+        };
+        let origin = Instant::now();
+        let result = run_autofocus(camera, &mut axis, &self.cancel, &cfg, move || {
+            TimePoint::from_nanos(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX))
+        })
+        .map_err(|e| format!("autofocus sweep failed: {e:?}"))?;
+
+        // The sweep ends with the nozzle down at the peak: retract first, and say
+        // so plainly if the retract fails — the focus is measured, the nozzle is not safe.
+        if let Err(e) = self.ensure_z_retracted() {
+            return Err(format!(
+                "autofocus found best_z_steps {} (score {:.1}) but the 102w retract failed: {e} \
+                 — nozzle may still be down",
+                result.best_z_steps, result.best_score
+            ));
+        }
+
+        // Persist the taught focus (merge with the stored row so exposure/gain survive).
+        let context = format!("nozzle:{}", req.nozzle);
+        let mut settings = {
+            let store =
+                self.bank_store.lock().map_err(|_| "bank store lock poisoned".to_owned())?;
+            store.load_camera_settings(cam, &context)?
+        };
+        match settings.as_mut() {
+            Some(s) => {
+                s.focus_z_steps = result.best_z_steps;
+                s.last_focus_score = result.best_score;
+                s.calibrated_by = "autofocus".to_owned();
+                s.updated_at_unix_ms = now_unix_ms();
+            }
+            None => {
+                settings = Some(CameraSettings {
+                    camera_id: camera_db_key(cam).to_owned(),
+                    context_id: context,
+                    exposure_us: 4000.0,
+                    gain_db: 0.0,
+                    focus_z_steps: result.best_z_steps,
+                    led_on: true,
+                    last_focus_score: result.best_score,
+                    updated_at_unix_ms: now_unix_ms(),
+                    calibrated_by: "autofocus".to_owned(),
+                });
+            }
+        }
+        {
+            let mut store =
+                self.bank_store.lock().map_err(|_| "bank store lock poisoned".to_owned())?;
+            store.save_camera_settings(&settings.expect("set above"))?;
+        }
+        Ok(serde_json::json!({
+            "nozzle": req.nozzle,
+            "camera": camera_db_key(cam),
+            "best_z_steps": result.best_z_steps,
+            "best_z_substep": result.best_z_substep,
+            "best_score": result.best_score,
+            "contrast_ratio": result.contrast_ratio,
+            "samples_taken": result.samples_taken,
+            "persisted": true,
+        }))
+    }
 }
 
 fn now_unix_ms() -> i64 {
@@ -1509,6 +2024,7 @@ mod tests {
         load_camera_affine_calibration, migrate_to_v3, save_top_nozzle_offset, OffsetMethod,
         TopCamNozzleOffset,
     };
+    use smt_vision::camera::CameraError;
 
     static STORE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1581,7 +2097,7 @@ mod tests {
                 z_retracted: Mutex::new(false),
                 active_board_alignment: Mutex::new(None),
                 xy_limits_mm: None,
-                bottom_cam_center_xy_mm: None,
+                bottom_cam_center_xy_mm: Mutex::new(None),
                 max_single_nudge_mm: 0.50,
             },
             store_path,
@@ -2000,6 +2516,265 @@ mod tests {
             .handle_save_nine_point("top", &NinePointSaveReq { samples: Some(samples), ..req })
             .unwrap_err();
         assert!(err.contains("exactly 9 samples"), "{err}");
+        remove_store_files(&path);
+    }
+
+    /// A `PixelCamera` that always returns the same synthetic frame. The autofocus
+    /// sweep would score it identically at every Z stop (flat contrast → no
+    /// trusted peak), so it only exercises the refusal paths below; the live sweep
+    /// is host-gated.
+    struct StillCamera {
+        frame: GrayFrame,
+    }
+
+    impl StillCamera {
+        fn new() -> Self {
+            let mut pixels = vec![128u8; 32 * 32];
+            for y in 12..20 {
+                for x in 12..20 {
+                    pixels[y * 32 + x] = 240;
+                }
+            }
+            let handle = smt_vision::camera::FrameHandle {
+                camera: CameraId::BottomComponent,
+                frame_id: 1,
+                triggered_at: TimePoint::from_nanos(0),
+                ready_at: TimePoint::from_nanos(0),
+                width_px: 32,
+                height_px: 32,
+            };
+            Self { frame: GrayFrame::new(handle, pixels).expect("32x32 frame builds") }
+        }
+    }
+
+    impl PixelCamera for StillCamera {
+        fn id(&self) -> CameraId {
+            CameraId::BottomComponent
+        }
+
+        fn set_exposure_us(&mut self, _exposure_us: f64) -> Result<(), CameraError> {
+            Err(CameraError::Sdk("test camera has no exposure".to_owned()))
+        }
+
+        fn set_gain_db(&mut self, _gain_db: f64) -> Result<(), CameraError> {
+            Err(CameraError::Sdk("test camera has no gain".to_owned()))
+        }
+
+        fn grab_fresh_frame(
+            &mut self,
+            _discard_stale: usize,
+            _now: TimePoint,
+        ) -> Result<GrayFrame, CameraError> {
+            Ok(self.frame.clone())
+        }
+    }
+
+    /// Placement settings whose resolved place target (`surface + thickness`)
+    /// lies inside `[deepest, 0]`, so the save itself passes and the test under
+    /// test reaches the autofocus validation.
+    fn placement_settings_with_deepest(
+        deepest: i64,
+        surface: i64,
+        thickness: i64,
+    ) -> PlacementSettings {
+        PlacementSettings {
+            scope_key: "board:default".to_owned(),
+            pcb_surface_z_steps: surface,
+            part_thickness_steps: thickness,
+            deepest_safe_z_steps: deepest,
+            place_dwell_ms: 30,
+            blow_enabled: true,
+            blow_time_ms: 20,
+            trim_x_mm: 0.0,
+            trim_y_mm: 0.0,
+            trim_angle_deg: 0.0,
+            updated_at_unix_ms: 0,
+            calibrated_by: "test".to_owned(),
+        }
+    }
+
+    fn autofocus_req(z_min: i64, z_max: i64) -> AutofocusReq {
+        AutofocusReq {
+            nozzle: 1,
+            z_min_steps: z_min,
+            z_max_steps: z_max,
+            coarse_step: None,
+            fine_step: None,
+            frames_to_average: None,
+        }
+    }
+
+    #[test]
+    fn calibration_matrix_reports_not_taught_on_a_fresh_store() {
+        let (state, path, _link_guard) = test_state();
+        {
+            let mut db = state.db.lock().unwrap();
+            migrate_to_v3(&mut db).unwrap();
+        }
+        let m = state.calibration_matrix().expect("matrix builds");
+        assert!(m["nozzles"]["1"]["focus_z_steps"].is_null(), "{m}");
+        assert!(m["nozzles"]["12"]["focus_z_steps"].is_null(), "{m}");
+        assert!(m["nine_point"]["top"].is_null(), "{m}");
+        assert!(m["nine_point"]["bottom"].is_null(), "{m}");
+        assert!(m["deepest_safe_z_steps"].is_null(), "{m}");
+        assert!(m["bottom_cam_xy_mm"].is_null(), "{m}");
+        assert!(m["feeders"].as_object().expect("feeders map").is_empty(), "{m}");
+        remove_store_files(&path);
+    }
+
+    #[test]
+    fn calibration_save_round_trips_and_refuses_positive_focus() {
+        let (state, path, _link_guard) = test_state();
+        arm(&state);
+        {
+            let mut db = state.db.lock().unwrap();
+            migrate_to_v3(&mut db).unwrap();
+        }
+        let req: CalibrationSaveReq = serde_json::from_value(serde_json::json!({
+            "nozzles": {
+                "1": { "focus_z_steps": 600 },
+                "2": { "focus_z_steps": -600 },
+                "13": { "focus_z_steps": -600 },
+            },
+        }))
+        .expect("req parses");
+        let out = state.save_calibration_focus(&req).expect("save runs");
+        assert_eq!(out["saved"], serde_json::json!([2]), "{out}");
+        assert!(out["refused"]["1"].as_str().unwrap().contains("positive"), "{out}");
+        assert!(out["refused"]["13"].as_str().unwrap().contains("unknown nozzle"), "{out}");
+        let m = state.calibration_matrix().expect("matrix builds");
+        assert_eq!(m["nozzles"]["2"]["focus_z_steps"], serde_json::json!(-600), "{m}");
+        assert_eq!(
+            m["nozzles"]["2"]["focus_calibrated_by"],
+            serde_json::json!("operator:test-op"),
+            "{m}"
+        );
+        assert!(m["nozzles"]["1"]["focus_z_steps"].is_null(), "{m}");
+        remove_store_files(&path);
+    }
+
+    #[test]
+    fn calibration_matrix_shows_invalidated_slot() {
+        let (state, path, _link_guard) = test_state();
+        {
+            let mut db = state.db.lock().unwrap();
+            migrate_to_v3(&mut db).unwrap();
+        }
+        {
+            let mut bank = state.feeders.lock().unwrap();
+            bank.upsert(FeederSlotState {
+                slot: 16,
+                feeder_serial: None,
+                loaded_part: Some("C0201/0.1uf".to_owned()),
+                legacy_seed_xy_mm: Some((-436.15, -402.73)),
+                calibration: FeederCalibration::Invalidated {
+                    reason: InvalidationReason::FeederReplaced,
+                    last_x_mm: -436.15,
+                    last_y_mm: -402.73,
+                    at_unix_millis: 0,
+                },
+                consecutive_failures: 0,
+                max_consecutive_failures: 3,
+            });
+        }
+        let m = state.calibration_matrix().expect("matrix builds");
+        assert_eq!(m["feeders"]["16"]["state"], serde_json::json!("Invalidated"), "{m}");
+        assert!(m["feeders"]["16"]["reason"].as_str().unwrap().contains("FeederReplaced"), "{m}");
+        remove_store_files(&path);
+    }
+
+    #[test]
+    fn move_to_bottom_cam_refuses_without_station() {
+        let (state, path, _link_guard) = test_state();
+        arm(&state);
+        let err = state.move_nozzle_to_bottom_cam(&MoveToBottomCamReq { nozzle: 1 }).unwrap_err();
+        assert!(err.contains("not configured"), "{err}");
+        remove_store_files(&path);
+    }
+
+    #[test]
+    fn set_cam_center_stores_runtime_station_and_enforces_limits() {
+        let (mut state, path, _link_guard) = test_state();
+        arm(&state);
+        {
+            let mut db = state.db.lock().unwrap();
+            migrate_to_v3(&mut db).unwrap();
+        }
+        state.xy_limits_mm = Some(((-500.0, 500.0), (-500.0, 500.0)));
+        let err =
+            state.set_bottom_cam_center(&SetCamCenterReq { x_mm: 600.0, y_mm: 20.0 }).unwrap_err();
+        assert!(err.contains("outside"), "{err}");
+        let out = state
+            .set_bottom_cam_center(&SetCamCenterReq { x_mm: 10.0, y_mm: 20.0 })
+            .expect("in-limits station stores");
+        assert_eq!(out["bottom_cam_xy_mm"], serde_json::json!([10.0, 20.0]), "{out}");
+        let m = state.calibration_matrix().expect("matrix builds");
+        assert_eq!(m["bottom_cam_xy_mm"], serde_json::json!([10.0, 20.0]), "{m}");
+        remove_store_files(&path);
+    }
+
+    #[test]
+    fn autofocus_refuses_unarmed_session() {
+        let (state, path, _link_guard) = test_state();
+        let mut cam = StillCamera::new();
+        let err = state
+            .run_autofocus_sweep(&mut cam, CameraId::BottomComponent, &autofocus_req(-800, -400))
+            .unwrap_err();
+        assert!(err.contains("not armed"), "{err}");
+        remove_store_files(&path);
+    }
+
+    #[test]
+    fn autofocus_refuses_without_placement_settings() {
+        let (state, path, _link_guard) = test_state();
+        arm(&state);
+        {
+            let mut db = state.db.lock().unwrap();
+            migrate_to_v3(&mut db).unwrap();
+        }
+        let mut cam = StillCamera::new();
+        let err = state
+            .run_autofocus_sweep(&mut cam, CameraId::BottomComponent, &autofocus_req(-800, -400))
+            .unwrap_err();
+        assert!(err.contains("no placement settings"), "{err}");
+        remove_store_files(&path);
+    }
+
+    #[test]
+    fn autofocus_refuses_range_outside_ceiling() {
+        let (state, path, _link_guard) = test_state();
+        arm(&state);
+        {
+            let mut db = state.db.lock().unwrap();
+            migrate_to_v3(&mut db).unwrap();
+        }
+        state
+            .handle_save_placement_settings(placement_settings_with_deepest(-60, -50, 10))
+            .expect("settings save");
+        let mut cam = StillCamera::new();
+        let err = state
+            .run_autofocus_sweep(&mut cam, CameraId::BottomComponent, &autofocus_req(-100, 0))
+            .unwrap_err();
+        assert!(err.contains("must lie inside"), "{err}");
+        remove_store_files(&path);
+    }
+
+    #[test]
+    fn autofocus_refuses_shallow_ceiling_before_probe() {
+        let (state, path, _link_guard) = test_state();
+        arm(&state);
+        {
+            let mut db = state.db.lock().unwrap();
+            migrate_to_v3(&mut db).unwrap();
+        }
+        state
+            .handle_save_placement_settings(placement_settings_with_deepest(-10, -8, 0))
+            .expect("settings save");
+        let mut cam = StillCamera::new();
+        let err = state
+            .run_autofocus_sweep(&mut cam, CameraId::BottomComponent, &autofocus_req(-10, 0))
+            .unwrap_err();
+        assert!(err.contains("too shallow"), "{err}");
         remove_store_files(&path);
     }
 }

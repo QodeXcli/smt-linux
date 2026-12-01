@@ -1,5 +1,18 @@
-//! نسخه پیشرفته Genetic Algorithm
-//! با Crossover واقعی (OX) و پذیرش Simulated Annealing
+//! Advanced Genetic Algorithm with Order Crossover and Simulated Annealing.
+//!
+//! This module provides a production-grade GA for large placement sequences.
+//!
+//! # Operators
+//! - **Order Crossover (OX)** — preserves relative order, suitable for TSP-style tours.
+//! - **Simulated Annealing acceptance** — allows controlled acceptance of worse
+//!   solutions early in the search to escape local optima.
+//! - **Tournament selection** + elitism.
+//!
+//! # Adaptive Parameters
+//! - `preset_for(placement_count)` selects population size, generations and
+//!   temperature according to board size.
+//! - `adaptive_initial_temperature` computes an initial temperature from the
+//!   fitness spread of the seed population.
 
 use crate::path::individual::Individual;
 use crate::path::estimator::TimeModel;

@@ -1,5 +1,16 @@
 //! Feeder Teach API
-//! کاربر نازل و فیدر را انتخاب می‌کند، محل پیک را می‌بیند، کالیبره می‌کند و تست می‌زند.
+//!
+//! Allows an operator to select a nozzle and feeder, observe the precise
+//! pick location, perform manual calibration if required, and re-test.
+//!
+//! # Flow
+//! 1. `start_session` — loads any existing calibration.
+//! 2. Operator jogs / confirms pick point.
+//! 3. `test_pick_location` — runs shape matching on the current view.
+//! 4. `save_calibration` — persists the result with residual and score.
+//!
+//! All operations are Evidence-gated. A calibration with an unacceptable
+//! residual is rejected.
 
 use serde::{Deserialize, Serialize};
 use crate::feeder::FeederCalibration;

@@ -1,6 +1,18 @@
-//! بهینه‌ساز ترکیبی فراابتکاری
-//! Nearest Neighbor → 2-Opt → Genetic Algorithm محدود
-//! طراحی‌شده برای تعادل عالی بین سرعت و کیفیت
+//! Hybrid Metaheuristic Path Optimizer for SMT placement sequencing.
+//!
+//! Combines three complementary techniques:
+//!
+//! 1. **Nearest Neighbor** — fast constructive heuristic for an initial tour.
+//! 2. **2-Opt** — local search that removes crossing edges.
+//! 3. **Bounded Genetic Algorithm** — limited generations for final refinement.
+//!
+//! The design prioritises predictable latency over absolute optimality,
+//! which is appropriate for online job planning on the machine.
+//!
+//! # Time Model
+//! Fitness is evaluated by [`TimeModel`], which uses a trapezoidal velocity
+//! profile rather than Euclidean distance. This yields realistic cycle-time
+//! estimates for the gantry.
 
 use crate::path::individual::Individual;
 use crate::path::estimator::TimeModel;

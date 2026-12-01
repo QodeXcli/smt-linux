@@ -1,10 +1,34 @@
+//! Clarity Engine — industrial auto-tune for camera exposure, gain and lighting.
+//!
+//! This module implements a closed-loop controller that iteratively adjusts
+//! camera parameters until a valid [`ClarityProof`] is obtained.
+//!
+//! # Algorithm
+//! 1. Capture a frame with current exposure / gain / light state.
+//! 2. Compute sharpness (Laplacian variance) and brightness.
+//! 3. If both metrics are inside acceptance windows, return the proof.
+//! 4. Otherwise adjust parameters and repeat up to `max_iterations`.
+//!
+//! # Safety
+//! No vision operation may proceed without a valid `ClarityProof`.
+//! The engine is the single source of truth for image clarity gating.
+
 use crate::clarity::ClarityProof;
 use opencv::core::Mat;
 use opencv::imgproc;
 use uuid::Uuid;
 
-/// موتور تنظیم خودکار وضوح (Exposure, Gain, نور)
+/// Industrial auto-tune engine for exposure, gain and illumination.
+///
+/// Targets are intentionally conservative for SMT component inspection.
 pub struct ClarityEngine {
+    /// Minimum acceptable Laplacian variance.
+    pub target_sharpness: f64,
+    /// Desired mean brightness (0–255).
+    pub target_brightness: f64,
+    /// Hard limit on adjustment iterations.
+    pub max_iterations: u8,
+}
     pub target_sharpness: f64,
     pub target_brightness: f64,
     pub max_iterations: u8,

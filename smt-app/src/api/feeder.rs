@@ -1,6 +1,6 @@
 //! Endpointهای صنعتی Feeder Teach
 
-use axum::{extract::State, Json, routing::post, Router};
+use axum::{extract::State, Json, routing::post, Router, http::StatusCode};
 use serde::{Deserialize, Serialize};
 use crate::api::AppState;
 use smt_vision::feeder::{FeederTeachSession, FeederCalibration};
@@ -60,34 +60,25 @@ pub struct SaveRequest {
 async fn save(
     State(state): State<AppState>,
     Json(req): Json<SaveRequest>,
-) -> Json<FeederCalibration> {
+) -> Result<Json<FeederCalibration>, StatusCode> {
     let mut sessions = state.feeder_api.sessions.write().await;
     let session = sessions.get_mut(&req.session_id).cloned();
-    let calib = if let Some(s) = session {
-        FeederCalibration {
-            feeder_id: s.feeder_id,
-            nozzle_id: s.nozzle_id,
-            pick_x_mm: req.pick_x_mm,
-            pick_y_mm: req.pick_y_mm,
-            pick_z_mm: req.pick_z_mm,
-            rotation_deg: 0.0,
-            last_score: req.score,
-            calibrated_at: chrono::Utc::now(),
-            residual_px: None,
-        }
-    } else {
-        FeederCalibration {
-            feeder_id: 0,
-            nozzle_id: 0,
-            pick_x_mm: req.pick_x_mm,
-            pick_y_mm: req.pick_y_mm,
-            pick_z_mm: req.pick_z_mm,
-            rotation_deg: 0.0,
-            last_score: req.score,
-            calibrated_at: chrono::Utc::now(),
-            residual_px: None,
-        }
+    let Some(s) = session else {
+        return Err(StatusCode::NOT_FOUND);
     };
+
+    let calib = FeederCalibration {
+        feeder_id: s.feeder_id,
+        nozzle_id: s.nozzle_id,
+        pick_x_mm: req.pick_x_mm,
+        pick_y_mm: req.pick_y_mm,
+        pick_z_mm: req.pick_z_mm,
+        rotation_deg: 0.0,
+        last_score: req.score,
+        calibrated_at: chrono::Utc::now(),
+        residual_px: None,
+    };
+
     state.feeder_store.write().await.save(calib.clone()).ok();
-    Json(calib)
+    Ok(Json(calib))
 }

@@ -10,3 +10,4 @@ pub mod integration;
 pub use hybrid::HybridPathOptimizer;
 pub use ga_advanced::AdvancedGeneticAlgorithm;
 pub use estimator::{BoardTimeEstimate, TimeModel};
+pub use integration::PathPlanningBridge;

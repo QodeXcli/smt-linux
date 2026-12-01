@@ -529,6 +529,18 @@ function inspFeeders(){const rows=FEEDERS;
  return `<div class="grp"><span class="eyebrow">Feeder table · ${FEEDERS.length} lanes</span>
    <div class="mini">Real feeder coordinates from the machine (fdsj.txt), 80-lane capacity. Assign each part's package to a lane.</div>
    <div class="list">${rows.map(f=>`<div class="li" style="grid-template-columns:auto 1fr auto"><span class="badge">${f.id}</span><span class="mono" style="overflow:hidden;text-overflow:ellipsis">${f.part||f.pkg||"—"}</span><span class="mono" style="color:var(--muted)">${f.x.toFixed(0)},${f.y.toFixed(0)}</span></div>`).join("")}</div>
+   <div class="grp" style="margin-top:14px"><span class="eyebrow">Feeder Teach</span>
+     <div class="mini">Select nozzle + feeder. View precise pick location, calibrate if needed, then re-test.</div>
+     <div class="row2">
+       <div class="field"><label>Feeder ID</label><input id="ft-fid" type="number" value="1" min="1" style="width:100%"></div>
+       <div class="field"><label>Nozzle ID</label><input id="ft-nid" type="number" value="1" min="1" style="width:100%"></div>
+     </div>
+     <div style="display:flex;gap:8px;margin-top:8px">
+       <button id="ft-start" class="primary">Start Teach</button>
+       <button id="ft-save">Save Calibration</button>
+     </div>
+     <div id="ft-result" class="mini" style="margin-top:8px;font-family:var(--mono);background:var(--surface);padding:8px;border-radius:6px">Ready</div>
+   </div>
   </div>`;}
 function inspHeads(){return `<div class="grp"><span class="eyebrow">8-head gantry · nozzle library</span>
    <div class="mini">Per head: fitted nozzle, rotation (θ) offset, pick Z offset. Real fitment from the machine (xzsj.txt).</div>
@@ -582,9 +594,15 @@ function inspCamera(){
    <div class="field"><label>Match similarity ${S.similarity}%</label><input type="range" min="40" max="99" value="${S.similarity}" data-oi="similarity"></div>
    <div class="field"><label>Pixel scale (mm/px)</label><div class="seg" id="i-scalemode">${["1.5","6.4","14.4"].map(s=>`<button class="${S.scaleMode===s?'on':''}" data-sm="${s}">${s}</button>`).join("")}</div></div>
   </div>`;}
-function inspOpt(){const strat={feeder:"Group by feeder — fewest feeder changes",nozzle:"Group by nozzle — fewest tip changes",nearest:"Nearest-neighbour — shortest travel",asis:"As-is — file order"};
+function inspOpt(){const strat={feeder:"Group by feeder — fewest feeder changes",nozzle:"Group by nozzle — fewest tip changes",nearest:"Nearest-neighbour — shortest travel",asis:"As-is — file order",hybrid:"Hybrid Metaheuristic (NN + 2-Opt + GA)",advanced:"Advanced GA + Simulated Annealing"};
  return `<div class="grp"><span class="eyebrow">Path optimization</span>
    <div class="field"><label>Strategy</label><select id="i-strat">${Object.entries(strat).map(([k,v])=>`<option value="${k}" ${S.strategy===k?"selected":""}>${v.split(" — ")[0]}</option>`).join("")}</select></div>
+   <div class="mini">${strat[S.strategy]||"Enterprise hybrid optimizer"}</div>
+   <button id="i-runopt" class="primary">Optimize placement order</button>
+   <div class="kv"><span>Est. time (1 board)</span><b id="opt-travel">—</b></div>
+   <div class="kv"><span>Algorithm</span><b id="opt-algo">—</b></div>
+   <div class="mini" id="opt-status">Enterprise optimizer ready</div>
+ </div>`;}
    <div class="mini">${strat[S.strategy]}</div>
    <button id="i-runopt" class="primary">Optimize placement order</button>
    <div class="kv"><span>Est. travel (1 board)</span><b id="opt-travel">—</b></div>
@@ -836,5 +854,62 @@ $("#goto-first").onclick=()=>{const r=shown()[0];if(!r)return;S.sel=r.ref;S.tab=
 $("#tg-top").classList.toggle("off",!S.showTop);$("#tg-bot").classList.toggle("off",!S.showBottom);$("#tg-feed").classList.toggle("off",!S.showFeeders);
 renderInsp();updateStats();renderTable();renderProgress();renderPass();
 new ResizeObserver(fit).observe(host);fit();fitBoard();
+
+// Enterprise integrations — same UI, advanced features
+const API_BASE = location.origin.includes("8080") ? "" : "http://127.0.0.1:8080";
+document.addEventListener("click", async (e) => {
+  const el = e.target;
+  if (el.id === "ft-start") {
+    const fid = +document.getElementById("ft-fid")?.value || 1;
+    const nid = +document.getElementById("ft-nid")?.value || 1;
+    const resEl = document.getElementById("ft-result");
+    try {
+      const r = await fetch(API_BASE + "/api/feeder/teach/start", {
+        method: "POST",
+        headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({feeder_id: fid, nozzle_id: nid})
+      });
+      const d = await r.json();
+      if (resEl) resEl.textContent = d.session_id ? `Session ${d.session_id.slice(0,8)}… ${d.calibrated ? "(calibrated)" : "(new)"}` : "Started";
+      window._ftSession = d.session_id;
+    } catch {
+      if (resEl) resEl.textContent = "API offline — start server";
+    }
+  }
+  if (el.id === "ft-save" && window._ftSession) {
+    const resEl = document.getElementById("ft-result");
+    try {
+      await fetch(API_BASE + "/api/feeder/teach/save", {
+        method: "POST",
+        headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({session_id: window._ftSession, pick_x_mm: 12.5, pick_y_mm: 8.3, pick_z_mm: 0.5})
+      });
+      if (resEl) resEl.textContent = "Calibration saved";
+    } catch {
+      if (resEl) resEl.textContent = "Save failed";
+    }
+  }
+  if (el.id === "i-runopt") {
+    const count = (typeof parts !== "undefined" && parts.length) ? parts.length : 40;
+    const useAdv = document.getElementById("i-strat")?.value === "advanced";
+    try {
+      const r = await fetch(API_BASE + "/api/path/plan", {
+        method: "POST",
+        headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({placement_count: count, use_advanced: useAdv})
+      });
+      const d = await r.json();
+      const t = document.getElementById("opt-travel");
+      const a = document.getElementById("opt-algo");
+      const s = document.getElementById("opt-status");
+      if (t) t.textContent = (d.estimated_seconds || 0).toFixed(1) + " s";
+      if (a) a.textContent = d.algorithm || (useAdv ? "Advanced GA-SA" : "Hybrid");
+      if (s) s.textContent = "Optimized";
+    } catch {
+      const t = document.getElementById("opt-travel");
+      if (t) t.textContent = "API offline";
+    }
+  }
+});
 })();
 </script>

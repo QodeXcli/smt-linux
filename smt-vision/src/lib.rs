@@ -14,3 +14,6 @@ pub mod clarity;
 pub mod shape;
 pub mod job;
 pub mod image_tracer;
+pub mod board_verify;
+
+pub use board_verify::{BoardVerifier, VerifyRequest, VerifyResult};

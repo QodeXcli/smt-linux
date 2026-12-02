@@ -7,12 +7,11 @@ license.workspace = true
 description = "Parses the legacy placement-program / board files (lswj.txt, tfwj.txt) into a typed JobPlan, and derives a feeder-fetch pick sequence."
 
 [dependencies]
-# smt-job sits above the migration layer (Axiom A8): it reuses the encoding sniffing,
-# comma-field parser, and section splitter, and cross-checks placements against the
-# feeder table those files also carry. It does not depend on smt-link/firmware — a job
-# is planning data, not motion.
 smt-contract = { path = "../smt-contract" }
 smt-migration = { path = "../smt-migration" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
 
 [lints]
 workspace = true

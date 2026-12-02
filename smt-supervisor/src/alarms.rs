@@ -56,5 +56,6 @@ mod tests {
         let mut h = AlarmHistory::new();
         h.record(AlarmSeverity::Error, "PICK_FAIL", "Nozzle failed", Some("B1".into()));
         assert_eq!(h.recent(5).len(), 1);
+        assert_eq!(h.recent(5)[0].code, "PICK_FAIL");
     }
 }

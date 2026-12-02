@@ -1,4 +1,4 @@
-//! Supervisor crate — production control and fault handling.
+//! Supervisor crate
 
 pub mod board_cycle;
 pub mod command;

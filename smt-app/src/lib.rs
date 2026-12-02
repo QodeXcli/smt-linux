@@ -15,6 +15,7 @@ pub mod nozzle_health;
 pub mod predictive_maintenance;
 pub mod remote_support;
 pub mod enterprise;
+pub mod api;
 
 pub use dashboard::ProductionDashboard;
 pub use nozzle_health::NozzleHealthMonitor;

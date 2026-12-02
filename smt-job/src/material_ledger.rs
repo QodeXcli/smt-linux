@@ -1,60 +1,20 @@
-//! Structured Material Ledger — full enterprise inventory tracking.
+//! Enterprise Material Ledger
 //!
-//! Upgrades the previous partial material handling. Tracks:
-//! - current stock per part
-//! - remaining after planned consumption
-//! - MSL (moisture sensitivity level) expiry
-//! - shortfalls
+//! Structured inventory tracking for SMT components:
+//! stock levels, Moisture Sensitivity Level (MSL), and shortfall detection.
 
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Serialize, Deserialize};
 use std::collections::HashMap;
 
-/// One material entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaterialEntry {
     pub part_id: String,
-    pub package: String,
-    /// Current stock count.
-    pub stock: u32,
-    /// Planned consumption for the current job.
-    pub planned: u32,
-    /// MSL level (1-6). None if not moisture-sensitive.
-    pub msl: Option<u8>,
-    /// Expiry time if MSL applies.
-    pub msl_expiry: Option<DateTime<Utc>>,
+    pub quantity: i32,
+    pub msl: u8, // Moisture Sensitivity Level 1-6
+    pub location: Option<String>, // feeder or storage
 }
 
-impl MaterialEntry {
-    pub fn new(part_id: &str, package: &str, stock: u32) -> Self {
-        Self {
-            part_id: part_id.into(),
-            package: package.into(),
-            stock,
-            planned: 0,
-            msl: None,
-            msl_expiry: None,
-        }
-    }
-
-    /// Remaining after planned consumption.
-    pub fn remaining(&self) -> i32 {
-        self.stock as i32 - self.planned as i32
-    }
-
-    /// True if stock is insufficient for planned consumption.
-    pub fn is_short(&self) -> bool {
-        self.remaining() < 0
-    }
-
-    /// True if MSL has expired.
-    pub fn is_msl_expired(&self) -> bool {
-        self.msl_expiry.map(|t| t < Utc::now()).unwrap_or(false)
-    }
-}
-
-/// Material ledger.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct MaterialLedger {
     entries: HashMap<String, MaterialEntry>,
 }
@@ -64,29 +24,37 @@ impl MaterialLedger {
         Self::default()
     }
 
-    pub fn add(&mut self, entry: MaterialEntry) {
-        self.entries.insert(entry.part_id.clone(), entry);
+    pub fn set(&mut self, part_id: &str, quantity: i32, msl: u8) {
+        self.entries.insert(part_id.to_string(), MaterialEntry {
+            part_id: part_id.to_string(),
+            quantity,
+            msl,
+            location: None,
+        });
     }
 
-    pub fn get(&self, part_id: &str) -> Option<&MaterialEntry> {
-        self.entries.get(part_id)
-    }
-
-    /// Set planned consumption for a part.
-    pub fn set_planned(&mut self, part_id: &str, planned: u32) {
-        if let Some(e) = self.entries.get_mut(part_id) {
-            e.planned = planned;
+    pub fn consume(&mut self, part_id: &str, amount: i32) -> Result<(), &'static str> {
+        let entry = self.entries.get_mut(part_id).ok_or("Part not in ledger")?;
+        if entry.quantity < amount {
+            return Err("Insufficient stock");
         }
+        entry.quantity -= amount;
+        Ok(())
     }
 
-    /// All parts that are short.
-    pub fn shortfalls(&self) -> Vec<&MaterialEntry> {
-        self.entries.values().filter(|e| e.is_short()).collect()
+    pub fn quantity(&self, part_id: &str) -> i32 {
+        self.entries.get(part_id).map(|e| e.quantity).unwrap_or(0)
     }
 
-    /// All parts with expired MSL.
-    pub fn msl_expired(&self) -> Vec<&MaterialEntry> {
-        self.entries.values().filter(|e| e.is_msl_expired()).collect()
+    pub fn shortfalls(&self, required: &HashMap<String, i32>) -> Vec<(String, i32)> {
+        let mut result = Vec::new();
+        for (part, needed) in required {
+            let have = self.quantity(part);
+            if have < *needed {
+                result.push((part.clone(), needed - have));
+            }
+        }
+        result
     }
 }
 
@@ -97,18 +65,19 @@ mod tests {
     #[test]
     fn detects_shortfall() {
         let mut ledger = MaterialLedger::new();
-        ledger.add(MaterialEntry::new("R10K", "0402", 100));
-        ledger.set_planned("R10K", 150);
-        assert!(ledger.get("R10K").unwrap().is_short());
-        assert_eq!(ledger.shortfalls().len(), 1);
+        ledger.set("10k", 50, 1);
+        let mut required = HashMap::new();
+        required.insert("10k".into(), 80);
+        let shorts = ledger.shortfalls(&required);
+        assert_eq!(shorts.len(), 1);
+        assert_eq!(shorts[0].1, 30);
     }
 
     #[test]
-    fn no_shortfall_when_sufficient() {
+    fn consume_reduces_stock() {
         let mut ledger = MaterialLedger::new();
-        ledger.add(MaterialEntry::new("C100n", "0603", 500));
-        ledger.set_planned("C100n", 200);
-        assert!(!ledger.get("C100n").unwrap().is_short());
-        assert!(ledger.shortfalls().is_empty());
+        ledger.set("C1", 100, 2);
+        assert!(ledger.consume("C1", 40).is_ok());
+        assert_eq!(ledger.quantity("C1"), 60);
     }
 }

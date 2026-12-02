@@ -22,12 +22,13 @@ pub struct FeederTeachApi {
 impl FeederTeachApi {
     pub fn start_session(&self, feeder_id: u32, nozzle_id: u32) -> FeederTeachSession {
         let existing = self.calib_store.load(feeder_id, nozzle_id);
+        let existing_ref = existing.as_ref();
         FeederTeachSession {
             session_id: uuid::Uuid::new_v4().to_string(),
             feeder_id,
             nozzle_id,
-            current_pick_mm: existing.map(|c| (c.pick_x_mm, c.pick_y_mm, c.pick_z_mm)),
-            last_match_score: existing.and_then(|c| c.last_score),
+            current_pick_mm: existing_ref.map(|c| (c.pick_x_mm, c.pick_y_mm, c.pick_z_mm)),
+            last_match_score: existing_ref.and_then(|c| c.last_score),
             calibrated: existing.is_some(),
         }
     }

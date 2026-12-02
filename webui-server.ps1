@@ -2503,6 +2503,7 @@ function Set-GantryBaseChecked([int]$axis) {
 $script:endSensorInvert = $null
 $script:endStopsApplied = $false
 $script:endStopsNote = ""
+$script:endStopsLive = $null
 
 function Get-EndSensorInputNumbers {
     $nums = @()
@@ -2547,7 +2548,67 @@ function Get-EndStopsStatus {
             y_front_limit = [ordered]@{ input = $homingCfg.y_limit_in; role = "FWD_IN axes 1 and 2 (operator front, positive DPOS)" }
         }
         note = $script:endStopsNote
+        live = $script:endStopsLive
     }
+}
+
+function Update-EndStopsLive {
+    # Read-only: inputs, FWD_IN/REV_IN, AXISSTATUS, Y2 link. No motion, no WDOG, no ARM.
+    $live = [ordered]@{
+        readable = $false
+        in = $null
+        axisstatus = $null
+        fwd_in = $null
+        rev_in = $null
+        datum_in = $null
+        invert = $script:endSensorInvert
+        link_axis_2 = $null
+        active_limits = @()
+        note = ""
+    }
+    $script:endStopsLive = $live
+    if (-not $controllerConnected -or $zmcHandle -eq [IntPtr]::Zero) {
+        $live.note = "ZMC not connected; live end-stop registers were not read."
+        return $live
+    }
+    $ins = [ordered]@{}
+    foreach ($n in 0, 1, 2, 3) {
+        $v = Read-ZmcInputAsRaw $n
+        if ("$v" -match '^-?\d+$') { $ins["in_$n"] = [int]$v } else { $ins["in_$n"] = $v }
+    }
+    $live.in = $ins
+    $stMap = [ordered]@{}; $fwd = [ordered]@{}; $rev = [ordered]@{}; $dat = [ordered]@{}
+    $active = @()
+    foreach ($ax in 0, 1, 2) {
+        $stv = Zmc-Exec ("?AXISSTATUS(" + $ax + ")")
+        $stMap["axis_$ax"] = $stv
+        $fv = Zmc-Exec ("?FWD_IN(" + $ax + ")")
+        $rv = Zmc-Exec ("?REV_IN(" + $ax + ")")
+        $dv = Zmc-Exec ("?DATUM_IN(" + $ax + ")")
+        if (-not ($fv -match '^-?\d+$')) { Zmc-Exec ("BASE(" + $ax + ")") | Out-Null; $fv = Zmc-Exec "?FWD_IN"; $rv = Zmc-Exec "?REV_IN"; $dv = Zmc-Exec "?DATUM_IN" }
+        $fwd["axis_$ax"] = $fv
+        $rev["axis_$ax"] = $rv
+        $dat["axis_$ax"] = $dv
+        if ($stv -match '^\d+$') {
+            $n = [int]$stv
+            if (($n -band 16) -ne 0) { $active += ("axis " + $ax + " forward hardware limit") }
+            if (($n -band 32) -ne 0) { $active += ("axis " + $ax + " reverse hardware limit") }
+        }
+    }
+    $live.axisstatus = $stMap
+    $live.fwd_in = $fwd
+    $live.rev_in = $rev
+    $live.datum_in = $dat
+    $live.link_axis_2 = Zmc-Exec "?LINK_AXIS(2)"
+    $live.active_limits = $active
+    $live.readable = $true
+    if ($active.Count -gt 0) {
+        $live.note = "Directional hardware limit active: " + ($active -join "; ") + ". That direction is stopped on the ZMC; the opposite direction (and Reset Home off that end) is still allowed. This does not disarm the machine."
+    } else {
+        $live.note = "No hardware end-stop bit is active on axes 0/1/2."
+    }
+    $script:endStopsLive = $live
+    return $live
 }
 
 function Apply-GantryEndStops {
@@ -2837,6 +2898,12 @@ function Invoke-Arm {
         # so Y1 cannot run alone; y2_locked stays false.
         Enable-Drives
         Start-Sleep -Milliseconds 200
+        if ((Zmc-Exec "?LINK_AXIS(2)") -ne "1") {
+            # Second try: Enable-Drives already ran STOPTASK 0 and set UNITS=1, which is what
+            # Lock-Gantry needs. A first CONNECT can miss if it raced the task stop.
+            [void](Lock-Gantry)
+            Start-Sleep -Milliseconds 100
+        }
         if ((Zmc-Exec "?LINK_AXIS(2)") -ne "1") {
             # Not a stop cause, so not the stop core (production-cycle plan step 5): an arm whose
             # gantry half did not take. Only the drives this arm just enabled are switched off
@@ -3201,14 +3268,18 @@ $motionLimits = @{
     z_factors = @(1.0, 1.25, 1.5, 2.0)
 }
 
-# ZMC AXISSTATUS bits that stop and disarm, by ZMotion's table (Get-AxisStatusText):
-# remote-axis link error (4), remote drive error (8), forward / reverse hardware limit
-# (16 / 32), HOLD input (128), following error limit (256), forward / reverse soft limit
-# (512 / 1024). ⚠ Corrected 2026-10-18 twice: the comment had named the bits one off, and the
-# value lacked 32 and 1024 - which mattered, because MAIN.BAS (autorun) had set FWD_IN(0) =
-# REV_IN(0) = 0 on the controller. Enable-Drives now assigns the documented IN0-IN3 map with
-# INVERT_IN ON, and these bits are the real end-stop stop.
+# ZMC AXISSTATUS bits, by ZMotion's table (Get-AxisStatusText): remote-axis link error (4),
+# remote drive error (8), forward / reverse hardware limit (16 / 32), HOLD input (128),
+# following error limit (256), forward / reverse soft limit (512 / 1024).
+# $axisAlarmMask names every bit we care about. $axisDisarmMask is what enters the safe
+# state. Hardware end-stop bits 16 and 32 are NOT in the disarm mask: FWD_IN/REV_IN already
+# stop that direction only, and sitting on one end (for example the left reed IN2 raising
+# AXISSTATUS 16) must not abort ARM or Reset. Reset's home search moves the other way,
+# off that sensor, onto the rear-right homes. Both-limits (48) is reported in end_stops
+# and also does not auto-disarm, because clearing the inputs was the old false-trigger
+# path and flipping invert would drop protection. Other alarm bits still safe-state.
 $axisAlarmMask = 4 + 8 + 16 + 32 + 128 + 256 + 512 + 1024
+$axisDisarmMask = 4 + 8 + 128 + 256 + 512 + 1024
 
 # The AXISSTATUS bits as words, so a disarm says WHY instead of a bare number. ZMotion's
 # AXISSTATUS table; 32 (reverse hardware limit), 64 (homing), 512 (+ soft limit, "576 =
@@ -7525,7 +7596,13 @@ function Get-MachineOriginView {
         park_mm = [ordered]@{ x = [double]$gantryCfg.park_x_mm; y = [double]$gantryCfg.park_y_mm }
         soft_limits_mm = [ordered]@{ x_min = [double]$cal.x_min_safe_mm; x_max = [double]$cal.x_max_safe_mm; y_min = [double]$cal.y_min_safe_mm; y_max = [double]$cal.y_max_safe_mm }
         live_datum_set = [bool]$machineState.datum_set
-        note = "These are the configured origin, stop-from-home and park figures already stored in this checkout. The live datum is not set until the operator presses Reset / Home. This object does not move the machine or write DPOS."
+        reset_home_plan = [ordered]@{
+            home_sensors_mm = [ordered]@{ x = [double]$homeX; y = [double]$homeY }
+            after_home_stop_mm = [ordered]@{ x = [Math]::Round([double]$stopX, 2); y = [Math]::Round([double]$stopY, 2) }
+            park_mm = [ordered]@{ x = [double]$gantryCfg.park_x_mm; y = [double]$gantryCfg.park_y_mm }
+            note = "A successful Reset Home names the rear-right sensors as (680, 0) in this frame, then moves to the after-home stop (566.67, 135). Park remains (567.7, 132.6). This plan is what Reset uses; the live datum is not written until that Reset completes."
+        }
+        note = "These are the configured origin, stop-from-home and park figures stored in this checkout and used by Reset Home. The live datum is not set until the operator presses Reset / Home. This object does not move the machine or write DPOS."
     }
 }
 
@@ -8421,7 +8498,7 @@ function Invoke-GantryHome([object[]]$axes) {
             if ($err) { return @{ err = $err } }
             # The same alarm bits that disarm the machine anywhere else end a home as a failure.
             $st = Zmc-Exec ("?AXISSTATUS(" + $a.axis + ")")
-            if ($st -match '^\d+$' -and ([int]$st -band $axisAlarmMask) -ne 0) {
+            if ($st -match '^\d+$' -and ([int]$st -band $axisDisarmMask) -ne 0) {
                 return @{ err = ("Axis " + $a.axis + " ended the home search with AXISSTATUS=$st (" + (Get-AxisStatusText $st) + "): an axis error, not a completed home.") }
             }
             $past = $null
@@ -11052,7 +11129,7 @@ function Test-GantryHealth($link2 = $null) {
         foreach ($ax in 0, 1, 2) {
             $st = Zmc-Exec "?AXISSTATUS($ax)"
             if ($st -match '^\d+') {
-                if (([int]$st -band $axisAlarmMask) -ne 0) {
+                if (([int]$st -band $axisDisarmMask) -ne 0) {
                     Enter-SafeState ("Axis $ax alarm (AXISSTATUS=${st}: " + (Get-AxisStatusText $st) + ")") "axis_alarm"
                     break
                 }
@@ -11084,6 +11161,7 @@ function Sync-Hardware-State {
         $task = Zmc-Exec "?*task"
         if (-not ($task -match 'Task:0 Running')) { [void](Apply-GantryEndStops) }
     }
+    if ($controllerConnected) { [void](Update-EndStopsLive) }
     $machineState.end_stops = Get-EndStopsStatus
     $machineState.link_up[2].status = $(if ($controllerConnected) { "Connected" } else { "Not connected" })
     if (-not $controllerConnected -or $zmcHandle -eq [IntPtr]::Zero) {

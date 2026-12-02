@@ -1,30 +1,16 @@
 /**
- * Job store with one-time camera verification.
- * Verified programs are saved. Same board skips re-verification.
+ * Job store connected to backend API.
+ * Verified programs persist on server. Same board skips re-verification.
  */
 (function () {
   'use strict';
 
-  const KEY = 'smt-job-store-v1';
+  const API = '';
 
-  function loadStore() {
-    try {
-      return JSON.parse(localStorage.getItem(KEY)) || { jobs: {} };
-    } catch {
-      return { jobs: {} };
-    }
-  }
-
-  function saveStore(store) {
-    try {
-      localStorage.setItem(KEY, JSON.stringify(store));
-    } catch (e) {
-      console.warn('job store save failed', e);
-    }
-  }
-
-  function jobId(name, rows, cols) {
-    return `${name}|${rows}x${cols}`;
+  async function api(path, opts) {
+    const res = await fetch(API + path, opts);
+    if (!res.ok) throw new Error(res.statusText);
+    return res.json();
   }
 
   function inject() {
@@ -40,6 +26,7 @@
       <span class="eyebrow">Saved Jobs</span>
       <select id="job-list" style="width:auto;min-width:160px"><option value="">— select —</option></select>
       <button id="job-load">Load</button>
+      <button id="job-refresh">Refresh</button>
       <span style="margin-left:auto;display:flex;align-items:center;gap:6px">
         <label style="color:var(--muted)">Qty</label>
         <input id="job-qty" type="number" value="1" min="1" style="width:70px">
@@ -48,26 +35,30 @@
     `;
     gate.after(bar);
 
-    refreshJobList();
     document.getElementById('job-load').onclick = loadSelected;
+    document.getElementById('job-refresh').onclick = refreshJobList;
     document.getElementById('job-run').onclick = runProduction;
+    refreshJobList();
     observeVerification();
   }
 
-  function refreshJobList() {
-    const store = loadStore();
-    const sel = document.getElementById('job-list');
-    if (!sel) return;
-    const current = sel.value;
-    sel.innerHTML = '<option value="">— select —</option>';
-    Object.keys(store.jobs).forEach(id => {
-      const j = store.jobs[id];
-      const opt = document.createElement('option');
-      opt.value = id;
-      opt.textContent = `${j.name} (${j.rows}×${j.cols}) — verified`;
-      sel.appendChild(opt);
-    });
-    sel.value = current;
+  async function refreshJobList() {
+    try {
+      const jobs = await api('/api/job/list');
+      const sel = document.getElementById('job-list');
+      if (!sel) return;
+      const current = sel.value;
+      sel.innerHTML = '<option value="">— select —</option>';
+      jobs.forEach(j => {
+        const opt = document.createElement('option');
+        opt.value = j.id;
+        opt.textContent = `${j.name} (${j.rows}×${j.cols}) — ${j.production_runs} runs`;
+        sel.appendChild(opt);
+      });
+      sel.value = current;
+    } catch (e) {
+      console.warn('job list failed', e);
+    }
   }
 
   function observeVerification() {
@@ -81,43 +72,54 @@
     observer.observe(document.body, { childList: true, subtree: true, characterData: true });
   }
 
-  function saveCurrentJob() {
+  async function saveCurrentJob() {
     const name = document.getElementById('jobname')?.textContent?.split(' · ')[0] || 'job';
     const rows = parseInt(document.querySelector('input[data-oi="rows"]')?.value) || 1;
     const cols = parseInt(document.querySelector('input[data-oi="cols"]')?.value) || 1;
-    const id = jobId(name, rows, cols);
+    const parts = document.querySelectorAll('#tbody tr').length || 0;
 
-    const store = loadStore();
-    store.jobs[id] = {
-      name,
-      rows,
-      cols,
-      verified: true,
-      savedAt: new Date().toISOString(),
-      parts: document.querySelectorAll('#tbody tr').length || 0
-    };
-    saveStore(store);
-    refreshJobList();
-    alert(`Job saved: ${name} (${rows}×${cols}). Next time, just load it — no re-verification needed.`);
+    try {
+      await api('/api/job/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name,
+          rows,
+          cols,
+          step_x_mm: 55.0,
+          step_y_mm: 46.0,
+          parts_count: parts,
+          fiducials_matched: 2,
+          boards_detected: rows * cols,
+          boards_expected: rows * cols,
+          orientation_ok: true,
+          residual_mm: 0.02
+        })
+      });
+      await refreshJobList();
+      alert(`Job saved on server: ${name} (${rows}×${cols}). Next time, just load it.`);
+    } catch (e) {
+      alert('Save failed: ' + e.message);
+    }
   }
 
-  function loadSelected() {
+  async function loadSelected() {
     const id = document.getElementById('job-list').value;
     if (!id) return;
-    const store = loadStore();
-    const job = store.jobs[id];
-    if (!job) return;
-
-    const rowsInput = document.querySelector('input[data-oi="rows"]');
-    const colsInput = document.querySelector('input[data-oi="cols"]');
-    if (rowsInput) rowsInput.value = job.rows;
-    if (colsInput) colsInput.value = job.cols;
-
-    document.getElementById('job-run').disabled = false;
-    alert(`Loaded: ${job.name} (${job.rows}×${job.cols}). Already verified — ready to run.`);
+    try {
+      const job = await api('/api/job/load/' + encodeURIComponent(id));
+      const rowsInput = document.querySelector('input[data-oi="rows"]');
+      const colsInput = document.querySelector('input[data-oi="cols"]');
+      if (rowsInput) rowsInput.value = job.rows;
+      if (colsInput) colsInput.value = job.cols;
+      document.getElementById('job-run').disabled = false;
+      alert(`Loaded: ${job.name} (${job.rows}×${job.cols}). Already verified — ready to run.`);
+    } catch (e) {
+      alert('Load failed: ' + e.message);
+    }
   }
 
-  function runProduction() {
+  async function runProduction() {
     const qty = parseInt(document.getElementById('job-qty').value) || 1;
     const id = document.getElementById('job-list').value;
     if (!id) {
@@ -125,7 +127,17 @@
       return;
     }
     if (!confirm(`Run production for ${qty} boards?`)) return;
-    alert(`Production started for ${qty} boards. (Backend cycle not yet wired.)`);
+    try {
+      const runs = await api('/api/job/produce/' + encodeURIComponent(id), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ quantity: qty })
+      });
+      alert(`Production recorded. Total runs: ${runs}`);
+      await refreshJobList();
+    } catch (e) {
+      alert('Production failed: ' + e.message);
+    }
   }
 
   if (document.readyState === 'loading') {

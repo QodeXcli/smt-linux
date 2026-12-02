@@ -17,6 +17,8 @@ pub mod setup_verification;
 pub mod traceability;
 pub mod remaining_counter;
 pub mod led_rank;
+pub mod gerber_import;
+pub mod offline_setup;
 
 pub use part_library::PartLibrary;
 pub use setup_verification::SetupVerifier;
@@ -26,3 +28,5 @@ pub use job::{JobParseError, JobPlan, JobDefect};
 pub use traceability::TraceabilityStore;
 pub use remaining_counter::RemainingCounter;
 pub use led_rank::LedRankManager;
+pub use gerber_import::GerberImporter;
+pub use offline_setup::OfflineSetupNavigator;

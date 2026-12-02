@@ -48,7 +48,143 @@ under `docs/`:
 
 ## Hardware — explicit decision, do not revisit without asking
 
-The owner has explicitly decided **not** to replace the motion hardware right now:
+⚠ **Corrected 2026-09-18.** This section used to open "the owner has explicitly decided
+**not** to replace the motion hardware right now". That is no longer true of the **gantry
+drive train**: all three gantry servos and their drives — X, Y1 and Y2 — have been replaced
+with **Delta ASD-A2-0421-F** drives and **ECMA-C20604RS** motors (owner, 2026-09-18). It is
+still true of the **controllers**, which is what the rest of this section is about. The
+change is logged in `docs/SAFETY-RESIDUALS.md` and detailed in `docs/HARDWARE-FINDINGS.md`
+§6, in that order, as the standing rule at the bottom of this file requires.
+
+⚠ **Corrected again 2026-09-26 — the Delta drives are no longer fitted.** The owner bought
+replacement drives **from the machine's own factory**, the same family as the originals, so
+the gantry now runs **`PS100` drives** with the Delta motors set aside. He has also **removed
+the `ZMC304X-1`** and wired the drives back to the **vendor gantry board** (`192.168.1.116:1000`).
+Both changes are logged in `docs/SAFETY-RESIDUALS.md` (2026-09-26) and detailed in
+`docs/HARDWARE-FINDINGS.md` §8, in that order, as the standing rule at the bottom of this file
+requires.
+
+✓ **That retires the `-F` blocker**, which used to stand here as the project's top blocking
+note: an `ASD-A2-0421-F` is the DMCNET model and has no pulse input (manual p. 1-6 model-type
+table, p. 3-79 note 5 "A2-F only supports DMCNET mode"). The finding was correct about the
+Delta hardware and is **moot**, because that hardware is not fitted. It stays on the record in
+`docs/HARDWARE-FINDINGS.md` §8.1 — it is why the exchange happened.
+
+⚠ **The safety conclusion is unchanged, by a different route.** The `PS100` has **no `STO`**
+— no safety function at all. "No drive this machine can use adds a safety function" was true
+of the Delta lineup and is true of what is now fitted.
+
+⚠⚠ **And the 5 V question was answered by connecting rather than by measuring.** A `PS100`'s
+`PULS±`/`SIGN±` inputs are destroyed above 5 V (`docs/MOTION-CONTROLLER-SELECTION.md` §4.4.3).
+What the vendor board emits at its pulse headers was never measured, and the drives are now
+wired to it. That is a one-way test and it has already been taken.
+
+⚠ The old drives' electronic gear ratio is what made `QsDsumaT9L = 100 pulses/mm` true, and
+it is gone. On a `PS100` that scale is **`PA11`** (`电机每旋转1圈的指令脉冲数`, factory default
+`10000`), or `PA12`/`PA13` when `PA11 = 0`. Until it is set and **verified with a ruler**, every
+migrated coordinate — feeder positions, nozzle offsets, the initial stop position — is
+expressed in a unit this project cannot vouch for. ⚠⚠ And Y1 and Y2 must carry *byte-identical*
+values: a mismatch twists the gantry, and `docs/HARDWARE-FINDINGS.md` §3 records that
+**nothing detects racking**.
+
+⚠⚠ **The default does not reconcile with the migrated number.** At `PA11 = 10000`, one motor
+revolution is 10000 command pulses, so `100 pulses/mm` requires **100 mm of travel per motor
+revolution**. §3 has the chain as motor → timing-belt reduction → ball screw, and a 10 mm lead
+at 1:1 gives 10 mm/rev. One of the three — the belt ratio, `PA11`, or the migrated figure —
+is not what this project thinks it is, and only a ruler settles which.
+
+⚠⚠ **`PA53` (`伺服强制使能`) `= 1` energises a gantry servo from the drive keypad**, bypassing
+the `SON` input and every interlock in the path. Useful as a bench test, done with a hand on
+the E-stop, set back to `0` afterwards. ⚠ `PA20` (`驱动禁止输入无效`) also ships at `1`, which
+**disables the drive's own `CWL`/`CCWL` travel limits** — so with neither controller enforcing
+a limit either, an as-shipped `PS100` has hardware travel limits off at both ends of the chain.
+See `docs/SAFETY-RESIDUALS.md` 2026-09-26.
+
+⚖ **Also 2026-09-26, later the same day: the owner is exchanging the `-F` Delta drives for
+`-L`.** Decided, **not fitted** — the machine as it stands still has `PS100` drives on the
+vendor board. Both drive sets are therefore live in the documentation and neither has been
+retired; `docs/HARDWARE-FINDINGS.md` §9.2 tabulates what differs. Logged in
+`docs/SAFETY-RESIDUALS.md` (2026-09-26, later entry) first, per the standing rule.
+
+⚠⚠ **The racking argument for Delta is void on the present topology.**
+`docs/HARDWARE-FINDINGS.md` §7 ranked racking detection first among the things separating
+Delta from the `PS100` — but its mechanism was the **`ZMC`'s** `EA±`/`EB±`/`EZ±` encoder
+inputs, and the `ZMC` was removed this week. The vendor gantry board has **no encoder inputs
+of any kind**, so a `-L`'s `OA`/`OB`/`OZ` outputs have nowhere to land. The exchange restores
+the *possibility* of closing that residual, conditional on a second decision that has not been
+taken. ⚠ Racking stays undetected on every topology currently described here.
+
+⚠ **Measure the vendor board's pulse-header voltage before wiring the Delta drives.** For the
+`PS100` that number was answered by connecting; for the Delta it decides the wiring (`PULL HI`
+is drawn from 24 V throughout the manual). See `docs/HARDWARE-FINDINGS.md` §9.3.
+
+⚠ **`DI6 (32)` `NL`, `DI7 (31)` `PL` and `DI8 (30)` `EMGS` are contact-B on a Delta — an open
+input is an alarm**, and this machine's limit switches are read by the gantry board, so all
+three float. Tie them to `COM− (45)` or set `P2-15 = P2-16 = P2-17 = 0`. ⚠⚠ Zeroing `P2-17`
+disables the drive's own `EMGS` input: a **recorded decision**, not a commissioning shortcut.
+
+✓✓ **The Delta catalogue is now in the repo's evidence** (`ASDA-A2` catalogue, 2023, owner-supplied
+2026-09-26). `docs/HARDWARE-FINDINGS.md` §10 carries the **complete `CN1` block** off Delta's
+own PT-mode wiring diagram (p. 31), including the encoder outputs this project could not cite:
+`OA 21`/`/OA 22`, `OB 25`/`/OB 23`, `OZ 50`/`/OZ 24`, `OCZ 48`. ⚠⚠ That closes the **citation**,
+not the residual — those outputs still have nowhere to land without the `ZMC`.
+
+⚠⚠ **The same read corrected this repo's `CN2` table on three of five pins.** §3 has carried
+`T+` at pin 1, `+5V` at 7, `GND` at 8 since 2026-09-18; Delta's catalogue gives **`T+` 5,
+`T−` 4, `+5V` 14/16, `GND` 13/15** in four independent diagrams. The catalogue supersedes it
+(§10.2), with both readings kept side by side. **`+5V` on the wrong pin destroys the motor's
+encoder** — so no `CN2` on this machine is hand-soldered; buy `ASD-ABEN0003` (§10.4).
+
+✓ **`ECMA-C20604RS` decodes as incremental, 17-bit** (catalogue naming note) — no battery box,
+and ~0.08 µm at a 10 mm lead against the host's 10 µm command step, which **strengthens** §3c's
+conclusion that the imprecision is upstream of the servo.
+
+⚙ **2026-09-26, fourth decision: motion moves to the `ZMC`.** Owner — *"the vendor board no
+longer matters, because the command is going to the `ZMC`."* ⚠ Stated direction, **not fitted**:
+the `ZMC304X-1` was removed from this machine earlier the same day and has not been refitted.
+`docs/HARDWARE-FINDINGS.md` §11, logged after `docs/SAFETY-RESIDUALS.md` (2026-09-26, fourth).
+
+✓✓ **This is the second decision racking detection was waiting on.** §9.1 said a Delta `-L`'s
+encoder outputs had nowhere to land without the `ZMC`. With the `ZMC` back, `OA`/`OB`/`OZ` go
+into its `EA±`/`EB±`/`EZ±` inputs and `Y1` can be compared against `Y2`. ⚠ **A plan, not a
+protection** — nothing wired, no threshold chosen, and racking is **undetected today**. ⚠ It also
+holds only with the Delta: a `PS100` returns `OZ±` only.
+
+⚠⚠ **§9.6's open-collector wiring recipe is now the wrong one.** It assumed the vendor board as
+pulse source. The `ZMC` emits **5 V differential line driver** (its manual §2.2.8.2, and the
+seller's `5V的`), which matches Delta's line-driver input — the one whose option box prints
+*"It requires 5V power supply only. Never apply a 24V power supply."* That path needs **no
+`PULL HI` jumper and no level converter, and runs at 500 kpps instead of 200**. The corrected
+map is §11.2. ⚠ The measurement survives as a confirmation: meter `PUL+` (DB26 23) to `GND` (24)
+before wiring.
+
+✓✓ **Measured 2026-09-26: it reads 5 V.** The owner metered it and connected it. The pulse-path
+voltage moves from two documents to **a measurement on this unit**, and the documents were
+right. **No level converter is needed on the pulse path** — the last electrical unknown between
+this project and a wired gantry, closed by measurement. `docs/SAFETY-RESIDUALS.md` 2026-09-26
+(sixth), which also records the assumption that the reading was taken on the `ZMC`'s `PUL+`
+rather than on the vendor board's headers.
+
+⚠⚠ **A correct pulse voltage says nothing about what is connected to what.** §12.1's rewiring
+hazard is unaffected and may now be *in place* rather than pending: if the vendor board's pulse
+wiring was not removed first, **two line drivers now sit on one differential pair**, which is an
+electrical fault, and a stale datagram to `:1000` commands an axis the `ZMC` also commands.
+⚠ The enable line is still unspecifiable — **whether the `ZMC`'s outputs are NPN or PNP is
+recorded nowhere in this repo** (§12.4) — and hardwiring `DI1 (9)` to `COM− (45)` to get moving
+permanently energises a gantry servo with no controller in the path.
+
+⚠⚠ **But the gantry board has five jobs and this moves one.** It owns X, Y, **the feeders**, the
+conveyor and its clamp, and the vacuum pump. `migration.rs` records **80 feeder positions**;
+the `ZMC304X-1` has **12 general outputs**. 80 feeders, 3 rails, a clamp and a pump do not fit
+in 12. Until something else is identified to drive them, **the vendor board stays in the
+architecture** — including the note that a stop over one link does not reach the other board.
+
+⚠ **And three things the vendor firmware did silently become this project's problem**: homing
+and the **initial stop position** (§10.37's ok-handshake push becomes moot for motion — the
+behaviour it produced is now ours to implement), travel limits (the `ZMC`'s 24 inputs exist;
+nothing reads them yet), and `Y1`/`Y2` coordination on a `-1` that cannot interpolate.
+
+The controller decisions below stand unchanged:
 - **TWO controllers, not one** (owner-confirmed 2026-09-12). Both STM32-class boards on
   two separate subnets, each with its own UDP command port:
   | board | address:port | owns |
@@ -64,9 +200,34 @@ The owner has explicitly decided **not** to replace the motion hardware right no
   `:1000` too, though its board-size→width mapping is still open.
 
   The earlier reading — one board answering on two ports — was wrong, and
-  `docs/udp-protocol.md` §1 records how the decompilation said so all along. ⚠ It also
-  means a stop commanded over one link **does not reach the other board**; only the
-  E-stop stops both.
+  `docs/udp-protocol.md` §1 records how the decompilation said so all along.
+
+  ⚠⚠ **Hardened 2026-09-26: two links became three.** The owner settled the split —
+  *"the feeders and the vacuum stay on the vendor board; only the gantry and its axes move to
+  the motion controller."* So the gantry board keeps the **feeders (80), the conveyor and its
+  clamp, the vacuum pump and the rail width**, and **X / Y1 / Y2 move to the `ZMC304X-1`** on a
+  third link. `docs/HARDWARE-FINDINGS.md` §12, logged after `docs/SAFETY-RESIDUALS.md`
+  (2026-09-26, fifth).
+
+  ⚠⚠ **A stop must now reach three independent controllers over three independent links, and
+  only the E-stop reaches all three.** Any software stop that fails to fan out to all three
+  leaves part of the machine running — and the part that keeps the *gantry* moving is now a
+  different device from the part that keeps a *nozzle* down on a board. ⚠ `smt-contract`'s arm
+  gate and `degraded.rs` admission check are **per-command, not per-link**; nothing models
+  "a stop was accepted by two of three controllers". That is a gap to close in code.
+
+  ⚠⚠ **Rewiring hazard, live this week.** The drives were wired back to the vendor gantry
+  board on 2026-09-26, and that board's X / Y1 / Y2 pulse headers are still there with firmware
+  that still believes it owns three axes. **The vendor board's pulse wiring comes off before
+  the `ZMC` goes on** — two line drivers on one differential pair is an electrical fault, and a
+  stale datagram to `:1000` would command an axis the `ZMC` is also commanding.
+  **Disconnect, label, then wire** (§12.1; §3d records the cables were cut and that unlabelled
+  bundles make X / Y1 / Y2 indistinguishable).
+
+  ✓ This also closes §11.4's arithmetic worry: 80 feeders were never going to the `ZMC`'s
+  12 outputs. And it makes **homing and the initial stop position unconditionally this
+  project's problem** — §10.37's ok-handshake push keeps its link-up half and loses its motion
+  half, since that board no longer moves the gantry.
 - **Neither board will be reflashed. Both keep their factory firmware** (owner decision,
   2026-09-12). The head board's firmware could not be read out over SWD, and Gate 3 of
   `docs/commissioning-gates.md` forbids erasing a chip whose image is not backed up — so
@@ -91,9 +252,14 @@ The owner has explicitly decided **not** to replace the motion hardware right no
   not yet mapped in our own firmware. Flag the *remaining* residuals in any
   safety-relevant code path; do not claim safety functions that are not fitted.
 
-Do not propose EtherCAT, CiA-402 drives, or other hardware replacement. If you
+Do not propose EtherCAT, CiA-402 drives, or replacing the **controllers**. If you
 believe the current hardware is a hard blocker for a specific requirement, say so
-explicitly and ask — don't route around it silently.
+explicitly and ask — don't route around it silently. ⚠ The servo drives were the one
+exception, and not by anyone's design: a `-F` Delta could not be driven at all, and saying so
+was exactly the "say so explicitly and ask" this paragraph asks for. **That exception closed
+on 2026-09-26** — the fitted drives are `PS100`, which take a pulse train from the vendor
+board. The drives are back inside the "do not revisit without asking" rule along with
+everything else.
 
 ## Adaptations already decided (do not re-litigate)
 

@@ -71,22 +71,900 @@ The current type would either forbid legal states or fail to forbid illegal ones
 |---|---|---|
 | Model | CONFIRMED | `60E7L-M01330`, Haijie Jiachuang. `Tn 1.27 N·m`, `Pn 0.4 kW`, `Un 220V`, `In 2.6A`, 60 mm flange. |
 | Closed loop | CONFIRMED | An encoder connector is present on the motor body. |
-| Drive coupling | CONFIRMED | Timing-belt pulley on the shaft. |
-| Three motors present | REPORTED | Owner's observation at the machine. |
-| Assignment X / Y1 / Y2 | INFERRED | Standard for a wide gantry (dual-drive Y prevents racking). Not provable from the photos. |
-| Step/dir differential line driver | REPORTED/INFERRED | Typical for this class of drive; affects interface hardware, not firmware logic. |
+| Drive coupling | ⚠ **CORRECTED 2026-09-18** | **Ball screw, not a belt drive.** The row used to read "timing-belt pulley on the shaft" and stopped there, which was half the chain and led to the wrong half. See below. |
+| Full drive train | CONFIRMED 2026-09-18 | **motor → timing belt (reduction) → ball screw → linear guide rail.** Photographed: the belt is the motor-to-screw reduction; the *linear* drive is the screw. |
+| Home / limit sensor | CONFIRMED 2026-09-18 | A slotted optical interrupter of the OMRON `EE-SX67ₓ` pattern (label reads `EE-SX67?-WR`), mounted on the rail bracket. |
+| ⚠ Corrosion | CONFIRMED 2026-09-18 | Heavy rust on the structural member **immediately beside the rail and screw**. See the note below — this is an accuracy problem, not a cosmetic one. |
+| Three motors present | CONFIRMED | Owner's observation, and the board silkscreen below names three axes. |
+| Assignment X / Y1 / Y2 | **CONFIRMED 2026-09-18** | Photographed board silkscreen: `X 軴`, `Y 軴 1`, `Y 軴 2`, three separate headers. Was INFERRED "standard for a wide gantry"; the guess was right, and it is now read rather than assumed. |
+| Y1 and Y2 are separately wired | CONFIRMED | Each of the three has **its own 4-pad header and its own 4-conductor bundle**. They are not one signal fanned out at the board. |
+| 4 conductors per axis | CONFIRMED | Blue / white / red into a 3-pad box, plus a fourth pad boxed on its own. Same footprint repeated for all three, and a fourth instance of it left unwired. |
+| ~~Step/dir differential line driver~~ | ⚠ **WRONG — corrected 2026-09-18** | It is **single-ended open-collector with a common positive**, not a differential pair. See below. |
+
+#### ⚠ The step/dir interface is open-collector, not a line driver (2026-09-18)
+
+The old drive's own wiring guide (`实物接线图`, vendor listing graphic — the drive **model's**
+interface, not a photograph of this installation) gives two options on its 44-pin `CN1`:
+
+```text
+5V 控制线              24V 控制线
+  5#  5V+               21#  脉冲-   pulse−
+  6#  5V+               22#  方向-   direction−
+ 21#  脉冲-   pulse−     7#  公共端 24V+   common
+ 22#  方向-  direction−
+```
+
+Both are **common-positive, sinking**: the `+` side is tied to the supply and the controller
+pulls `pulse−` and `direction−` **low**. So the gantry board's step/dir outputs are
+open-collector sinks. Nothing here is differential.
+
+⚠ The old table called it a differential line driver, marked REPORTED/INFERRED with the
+reasoning "typical for this class of drive". It was typical, and it was wrong — a category
+guess standing in for an observation. It also said the point "affects interface hardware, not
+firmware logic", which is true and is exactly why it went unchecked for so long.
+
+⚠ **Which of the two voltages this machine used is NOT established.** Reading it off the
+existing control cable settles it: a common wire landing on pins 5 & 6 means the 5 V option,
+one landing on pin 7 means 24 V. That answer decides the new drive's wiring and, on a 24 V
+input, whether a current-limiting arrangement is required.
+
+### ⚠ The gantry is ball-screw driven — corrected 2026-09-18 (owner)
+
+The owner's words: *"the gantry is not belt-driven, it has a screw attached to it."* The
+photographs settle the whole chain:
+
+> **motor → timing belt (reduction) → ball screw → linear guide rail**
+
+⚠ The belt is real, which is why the old row was half-right and therefore misleading: it is
+the **reduction between motor and screw**, not the linear drive. Everything this document
+reasoned "on a belt gantry" has to be re-checked against a screw, and two conclusions move.
+
+**Speed — the ceiling is lower, and it is mechanical.** A ball screw trades speed for
+stiffness. At the motor's rated 3,000 r/min, a 10 mm lead at 1:1 gives **500 mm/s**; a 5 mm
+lead gives 250 mm/s; any belt reduction lowers it further.
+
+⚠ That makes the open-collector pulse ceiling even less of a constraint than §6 already
+said: at 100 pulses/mm and 500 mm/s the link carries **50 kpps against a 200 kpps limit** —
+four times the headroom. **The screw lead and the motor's rated speed are the ceiling on this
+machine's placement rate, and no control bus changes either.**
+
+**Precision — better than assumed, which cuts both ways.** A preloaded ball screw has no belt
+stretch and no tooth slip, so the mechanics are stiffer and more repeatable than this document
+assumed. ⚠ The same fact shrinks what a linear scale can add (see §6).
+
+**The `L` measurement is unchanged.** `L` is now *screw lead × belt reduction*, two unknowns
+instead of one — but marking the **motor** shaft, turning it exactly one revolution by hand
+and measuring the carriage travel measures the whole chain at once and needs neither factor.
+
+✓ **And it gives a sanity check the belt assumption could not.** Screw leads come in round
+numbers, so the resulting gear ratio should be clean:
+
+| screw lead | belt | `P` (pulses/rev) | `P1-44 / P1-45` |
+|---|---|---|---|
+| 10 mm | 1:1 | 1000 | **1280 / 1** |
+| 5 mm | 1:1 | 500 | **2560 / 1** |
+| 20 mm | 1:1 | 2000 | **640 / 1** |
+| 10 mm | 2:1 | 500 | **2560 / 1** |
+
+If the measured `L` produces an ugly ratio, the measurement is wrong — re-measure before
+trusting it.
+
+### ⚠⚠ Rust on the structure beside the rail and screw (2026-09-18)
+
+The same photograph shows heavy corrosion on the structural member **immediately alongside the
+linear rail and the ball screw**. The screw's own raceway still looks bright, but the metal
+next to it does not.
+
+This is not cosmetic on this machine. Rust migrating onto a rail raceway or into a ball nut
+costs exactly the thing this whole project exists to chase: **rail pitting destroys both
+positional repeatability and bearing life**, and it does so gradually, so it will look like a
+calibration that keeps drifting rather than like a mechanical fault.
+
+**Before commissioning:** clean and re-lubricate the screw and both rails, and inspect the
+raceways for pitting under a light. ⚠ A gantry whose rail is pitted will not hold a
+calibration no matter how good the drives, the bus or the software are — and it would be
+absurd to argue about EtherCAT over a machine that is rusting.
 
 ### ⚠ Gantry racking is a mechanical-damage hazard
 
-If Y1 and Y2 are two independently commanded axes, then commanding them to **different**
-targets twists the gantry. This must become a hard invariant in firmware: Y1 and Y2 step
+⚠ **The condition this note was hedged on is now met** (2026-09-18). `Y 軴 1` and `Y 軴 2`
+are separate silkscreened headers with separate bundles, so the controller drives two Y
+channels. This paragraph used to open "*if* Y1 and Y2 are two independently commanded axes";
+they are. The hazard is not hypothetical.
+
+Commanding them to **different** targets twists the gantry. This must become a hard invariant in firmware: Y1 and Y2 step
 targets are equal, save for a calibrated squaring offset. Note that **nothing detects
 racking**: the E-stop cuts the motors when a person presses it, but no sensor and no
 software will notice the gantry twisting.
 
-**Blocking question:** is Y2 slaved to Y1 **inside the servo drive** (electronic gearing),
-or must the controller emit two synchronised pulse trains? This decides whether the
-firmware has one Y axis or two.
+**Blocking question — mostly answered 2026-09-18.** "Is Y2 slaved to Y1 **inside the servo
+drive**, or must the controller emit two synchronised pulse trains?" The board has two
+separate Y headers, so it **emits two**. The firmware has two Y axes, not one.
+
+⚠ What a photograph cannot rule out is the two headers being the same net on the board, fanned
+out for wiring convenience. **Two minutes with an ohmmeter settles it**: continuity between the
+corresponding pads of `Y 軴 1` and `Y 軴 2`, board unpowered. Continuous = one channel;
+open = two. Do this before writing any code that assumes two.
+
+## ✓ 3b. Eight heads — the first migrated number checked against the machine (2026-09-18)
+
+A photograph of the head assembly confirms what `smt_contract::head` already models. Counted
+directly: **8 valves on the manifold, 8 clear tubes, 8 stepper motors, 8 nozzle tips**. The
+head's own PCB is silkscreened **`八头贴`** — `八` is *eight*.
+
+`HeadBank::as_built()` builds `HEAD_POSITIONS` = **8** heads from `xzsj.txt`, and it has been
+right all along. ⚠ This matters beyond the number itself: it is **the first migrated value in
+this project to be checked against the physical machine and found correct.** Every other
+migrated figure — the nozzle offsets, the place heights, `gdsj.txt`'s `156` — is still on the
+report's word alone.
+
+⚠ Note the asymmetry it does *not* resolve: the **protocol and the board support twelve**
+(`00<steps><A…N>`, twelve rotations, two valve banks of twelve). The **machine is fitted with
+eight**. Both are true, and code that confuses "what the wire can address" with "what is
+bolted on" will index a nozzle that is not there.
+
+### ⚠ `xzsj.txt`'s head 5 / 7 / 8 state is the vendor's failure, not the hardware
+
+This document asked whether head 5's `NozzleFitment::None` and the mask on heads 7 and 8 meant
+missing hardware. **Answered by the owner, 2026-09-18:** the machine has had all eight heads
+from the start; *"the factory could not activate them because they did not know how, and could
+not use them properly."* The photograph agrees — all eight positions carry a tip.
+
+So three states have to be kept apart, and the file conflates two of them:
+
+| | what it means | where it comes from |
+|---|---|---|
+| **fitted** | a nozzle is physically on the head | the machine — all **8** |
+| `NozzleFitment::None` on head 5 | no nozzle *type* is recorded | `xzsj.txt`, i.e. what the vendor wrote down |
+| `masked` on heads 7, 8 | the operator's 吸嘴屏蔽 switch is off | `xzsj.txt`, i.e. a vendor **decision** |
+
+⚠ **Neither of the last two is a hardware limit.** They are the previous software's state,
+inherited. This is squarely the case `CLAUDE.md` describes: *"the legacy machine did X is
+evidence about the hardware, never a target to match"* — and here the legacy behaviour is a
+limitation, so it gets replaced.
+
+**What is deliberately NOT changed in code, and why.** It would be one line to give head 5 a
+nozzle id and clear the two mask bits. That line is not written, because:
+
+- ⚠ **Head 5's nozzle *type* is still unknown.** A tip is visible; whether it is a 501, 503 or
+  505 is not. Inventing one is exactly the fabricated calibration `head.rs` exists to refuse.
+- ⚠ **Clearing a mask puts a head into production picks.** That is an operator action with a
+  physical consequence, and it belongs to a commissioning step that can be logged, not to a
+  default buried in `as_built()`.
+
+**What to do instead, when the cover is next off:** read the nozzle type off each of the eight
+tips and record all eight in `xzsj.txt`. Then the calibration work list becomes all eight
+rather than the five `awaiting_calibration()` returns today — and **five of eight heads is a
+37% throughput loss this machine has apparently been carrying since it was built.**
+
+## ⚠ 3e. A bigger same-brand motor — torque helps, rpm does not (2026-09-18)
+
+The owner raised a third option: **a 700 W motor from the old motor's brand**, described as
+*"twice the speed"*. The attraction is real — the interface is the one the gantry board
+already drove, so the 5 V / 24 V question and the level-shifter question both disappear.
+
+⚠ **But "700 W" can mean two opposite things, and they give opposite answers.**
+
+| | torque @ 3000 r/min | what the wire must carry | verdict |
+|---|---|---|---|
+| old `60E7L-M01330`, 400 W | 1.27 N·m | 50 kpps for 500 mm/s | — |
+| **700 W at the same 3000 r/min** | **~2.23 N·m** (+75%) | **unchanged — 50 kpps** | ✅ **real gain** |
+| 700 W at 6000 r/min | ~1.11 N·m (−13%) | **100 kpps** for 1000 mm/s | ❌ throttled, and *worse* acceleration |
+
+**Why torque is the one that helps here.** A placement gantry's moves are **short** — feeder to
+board is of the order of 100–400 mm. On a move that short the axis may never reach top speed
+at all: the whole move is accelerate, then decelerate. So **cycle time is set by acceleration,
+which is torque, not by top speed, which is rpm.**
+
+⚠ And more torque at the *same* rpm needs **no more pulses per second at peak** — it simply
+reaches the same peak sooner. So it is not throttled by the pulse ceiling, and it is not
+throttled by §3c's ISR estimate either.
+
+⚠⚠ **A higher-rpm motor is throttled by both.** At 100 pulses/mm, 1000 mm/s needs 100 kpps,
+which §3c estimates the vendor firmware cannot produce. That variant would be paid for and
+then capped in software.
+
+> **So the question to put to the supplier is "how much torque at 3000 r/min", not "how fast".**
+
+### ⚠ Two risks that come with it either way
+
+1. **Frame size.** 400 W in this class is a **60 mm** frame; 700–750 W is usually **80 mm** —
+   Delta's own table pairs 750 W with `ECMA-C△0807□S`, an 80 mm frame, and the pattern holds
+   across the industry. That means **three new mounting plates and three new couplings**, a
+   different shaft diameter, and a real chance it does not physically fit the existing
+   brackets. ⚠ **Confirm the frame size and shaft diameter before ordering** — this is the
+   larger headache of the two options, not the smaller one.
+2. ⚠ **The noise comes back.** The complaint that started the replacement was an ugly noise,
+   which is normally resonance and drive tuning. Same brand, same drive generation, same
+   likely result. §3c lists exactly one of six precision suspects that the Delta genuinely
+   fixes — tuning, notch filters, low-speed smoothness — and this option is the one that gives
+   that up.
+
+### The actual candidate (listing, 2026-09-18) — and the one number that could invert it
+
+The owner sent the listing: **`60伺服600W套装3000转1.91NM`** — a 600 W kit, not 700 W.
+
+| | old `60E7L-M01330` | candidate |
+|---|---|---|
+| power | 0.4 kW | 0.6 kW |
+| **rated torque** | 1.27 N·m | **1.91 N·m** (+50%) |
+| **rated speed** | 3000 r/min | **3000 r/min** — unchanged |
+| flange | 60 mm | **60 mm** |
+| current | 2.6 A | 4 A |
+| encoder | unrecorded | 17-bit **magnetic** |
+| **rotor inertia** | **unrecorded** | **0.65×10⁻³ kg·m²** |
+| shaft | unrecorded | Ø14 mm, key 5×20, length 28 mm |
+
+✅ **Three worries from the section above are answered by the listing itself.** It is
+**3000 r/min**, so it is the torque case and not the rpm case — no extra pulses per second are
+needed. It is a **60 mm flange**, so the 80 mm re-plating risk is gone. And it lists
+**position mode with a pulse signal cable included**, so unlike the `-F` it takes pulses.
+
+⚠⚠ **But `0.65×10⁻³ kg·m²` of rotor inertia is the number to stop at.** On a ball-screw
+axis the reflected load is *small*, so the **rotor can dominate the total**, and then more
+torque does not mean more acceleration. Estimating the load for this machine — 10 mm lead,
+~15 kg moving mass, a ~Ø16×600 mm steel screw:
+
+```
+J_mass  = m(lead/2π)^2        ≈ 0.038e-3
+J_screw = ½mr^2               ≈ 0.030e-3
+J_coupling                    ≈ 0.020e-3
+J_load                        ≈ 0.088e-3 kg·m²   — far below either rotor
+```
+
+Angular acceleration is `τ / (J_rotor + J_load)`:
+
+| | `J_total` | α (rad/s²) |
+|---|---|---|
+| old, **if** its rotor is 0.25×10⁻³ | 0.34×10⁻³ | **3750** |
+| old, **if** its rotor is 0.45×10⁻³ | 0.54×10⁻³ | 2360 |
+| new 600 W, rotor 0.65×10⁻³ | 0.74×10⁻³ | **2590** |
+
+⚠⚠ **So if the old motor's rotor is around 0.25×10⁻³, the 600 W accelerates roughly 30%
+*slower* despite 50% more torque** — it spends the extra torque turning its own rotor. If the
+old rotor is nearer 0.45×10⁻³ it is a small gain instead. **The whole comparison turns on one
+figure nobody has: the old motor's rotor inertia.**
+
+⚠ These are estimates from assumed mass and screw dimensions, not measurements. They are the
+right *shape* of the calculation; redo them with the real numbers before ordering.
+
+> **Ask the supplier two things: the old motor's rotor inertia, and whether a
+> low-inertia 600 W variant exists.** On a short-move gantry a low-inertia motor of modest
+> torque beats a high-inertia one of greater torque.
+
+### ⚠ And the complaint was never about torque
+
+§3c records why the servos were replaced: *"healthy, but their precision was low"* — and the
+noise. **Neither is a torque problem or a speed problem.** This candidate buys torque, which
+was not the complaint; it keeps the same drive generation, which is where the noise most
+likely came from; and its 17-bit **magnetic** encoder is resolution, not accuracy — and §3c
+already showed the encoder was never the limit, because the command step is 10 µm.
+
+⚠ The listing's **"精确 0.01mm"** is marketing: 0.01 mm is exactly the existing command step,
+and the figure is given with no definition of what is being measured.
+
+### Four things to check before ordering
+
+1. ⚠ **The old motor's rotor inertia** — the calculation above turns on it.
+2. ⚠ **Shaft and mounting**: Ø14 mm, key 5×20 mm, 28 mm long, 60 mm flange, ~49 mm bolt
+   square, 50 mm pilot. **Measure the old motor and compare all five** — the flange matching
+   does not guarantee the shaft does.
+3. **Is it the same brand as the old drive?** If it is, §3's documented `CN1` guide
+   (`5#`/`6#` `5V+`, `21#` pulse−, `22#` direction−, or `7#` `24V+`) applies and the wiring
+   risk is **zero** — which is this option's real advantage over the Delta.
+4. **4 A against 2.6 A** — check the panel wiring and breaker for three of them.
+
+### What decides the rest
+
+§3c's scope measurement on `PA0` / `PA3` / `PA4`. It says how many pulses per second the board
+can actually produce, which bounds what **any** motor can deliver here. ✓ This candidate does
+not depend on it — at 3000 r/min it asks no more of the wire than today's motor does — but
+anything faster would.
+
+## ⚠ 3d. The control cables were cut (2026-09-18) — what that costs and what it does not
+
+Owner, same day: *"I have cut all the wires."* Recorded because it changes what evidence is
+still recoverable, and because this document had asked for the opposite.
+
+⚠ **Narrowed 2026-09-19.** "All the wires" meant the **drive end only**. Asked directly
+whether the board-end terminations had been cut, the owner answered *"I didn't cut these at
+all."* That agrees with the evidence: a 5× comparison of the board photographs taken before
+the swap against one taken after shows all three headers — `X 軴`, `Y 軴 1`, `Y 軴 2` — reading
+**blue, red, red, black** identically, with a white conductor passing *behind* the red without
+landing on a pad. (That last detail is why the low-zoom reading of "white on pad 2" was wrong
+and was never asserted.) So the board end is intact by two independent routes, and the fault
+of §3f below is **not** at the board.
+
+**What is NOT lost — the question that actually blocks the rewiring.** "5 V or 24 V?" was to
+be settled by reading the old cable's common conductor (pins `5#`/`6#` vs `7#`). That route is
+gone, and it does not matter: the question is really *what voltage do the gantry board's
+outputs run at*, and that is measured **at the board**, whose `X 軴` / `Y 軴 1` / `Y 軴 2`
+headers are untouched. Meter from each of the four conductors to board ground, powered and
+idle. ✓ The photograph of those headers also preserves the colour order per pad.
+
+**What IS lost, and how much.** Which old-drive pin each conductor landed on. That is needed
+only to refit the **old** drives — and §3 above documents the old drive's own wiring guide
+(`5#`/`6#` `5V+`, `21#` pulse−, `22#` direction−, or `7#` `24V+`), so it is **re-derivable**
+once the voltage measurement above is done.
+
+⚠ **So the fallback survives; it now costs re-terminating three cables rather than
+re-engineering anything.** That is worth stating plainly, because a cut cable feels more final
+than it is.
+
+⚠ **The one thing still worth protecting, now:** label each cut bundle with the axis it came
+from. If the three bundles are mixed, `X`, `Y1` and `Y2` become indistinguishable at the
+board end, and that *would* be a real loss — the racking invariant depends on knowing which
+side is which.
+
+## ⚠⚠ 3c. Why the servos were replaced — and why that probably was not the cause (2026-09-18)
+
+The owner's reason, asked and answered: *"they were healthy, but their precision was low — I
+wanted to upgrade."* That is the single most useful sentence in this section, because it names
+the symptom the whole project exists to fix, and because **the upgrade probably does not
+address it.** Recorded here before more money is spent on the same theory.
+
+### The encoder was never the limit
+
+| | old `60E7L-M01330` | new `ECMA-C20604RS` |
+|---|---|---|
+| encoder | ✓ **serial, 4 conductors** (2026-09-19) — so a communication-type encoder, not a 2500 ppr quadrature one | **17-bit**, 1,280,000 pulse/rev at the drive |
+
+⚠ **The host commands `100 pulses/mm`. That is a 10 µm step — the finest position this machine
+can even ask for.** Through a 10 mm-lead screw that is 1000 pulses per screw revolution. Even
+the 2500 ppr figure this row used to guess already resolves ~1 µm at the screw, **ten times
+finer than the command step**. The Delta makes it ~0.008 µm.
+
+✓ **Narrowed 2026-09-19, and the conclusion gets stronger.** Asked how many conductors the
+encoder cable carries, the owner counted **four: red, black, blue, yellow.** Four conductors is
+a **serial** encoder — `+5 V`, `0 V`, and a differential data pair — not an incremental
+quadrature one, which needs at least `A±`, `B±`, `Z±` and a supply. Serial encoders in this
+class are typically **17-bit** (131,072 counts/rev) or finer, roughly **50× the guess this row
+carried**. So "the encoder was never the limit" moves from likely to near-certain, and the
+resolution gap between the old motors and the Delta is probably small.
+
+✓ Four conductors also means **no battery pair**, so the encoder is single-turn or serial-
+incremental and loses position at power-off — which is why this machine homes at every
+startup and has home sensors to do it with. The count is consistent with the machine's own
+behaviour, which is the kind of cross-check this document prefers to a datasheet.
+
+⚠ The exact bit depth is **not** established — only that it is serial and therefore not the
+2500 ppr this row guessed. The drive model plate would settle it.
+
+**Neither number matters, because the floor is upstream of both.** Buying encoder resolution to
+fix a 10 µm command quantisation is buying the wrong end of the chain.
+
+### The suspects, and which one the new servo actually reaches
+
+| suspect | does the Delta fix it? | cost to investigate |
+|---|---|---|
+| ⚠ **Vendor step generation** — `FIRMWARE-FINDINGS` Finding 3: pulses made by **software toggling a pin inside a timer ISR, rewriting `ARR` every interrupt**, on TIM2/3/5 sharing one `ARR` word | ❌ **No.** Same board, same pulse train, arriving at a new drive | free — a scope on the STEP pin |
+| Command quantisation at 10 µm | ❌ No — though a `-L` would let the gear ratio raise it | free (a parameter) |
+| ⚠ Rust on the structure beside the rail (§3) | ❌ No | free — clean and inspect |
+| ⚠ **No per-head camera calibration**: `HeadBank::usable_count() == 0`, no head has ever been measured against the flight camera | ❌ No | free — it is calibration work |
+| Drive tuning, resonance suppression, low-speed smoothness | ✅ **Yes** — an A2 is a genuinely better drive than a generic one | the purchase |
+| Encoder resolution | — already ten times finer than the command step, and ✓ **far more than ten** now the encoder is known to be serial | — |
+
+⚠⚠ **Five of six suspects are untouched by the servo swap, and four of those cost nothing to
+investigate.** The purchase is not wasted — the A2's tuning, notch filters and vibration
+suppression are real — but it is not at the top of this list.
+
+### ⚠ And a tighter drive can make a jittery command look *worse*
+
+A loose drive low-pass-filters a ragged pulse train. A tight one **tracks it faithfully.** So
+if the imprecision really is ISR jitter, fitting a better servo can make the vibration more
+visible rather than less. That is counterintuitive enough to be worth writing down before
+somebody concludes the new drives are faulty.
+
+### ⚠ Correcting this document: the pulse link *does* bind, once precision is the goal
+
+§6 said the 200 kpps open-collector ceiling "does not bind". That was true **at 100
+pulses/mm** and it stops being true the moment finer steps are wanted, which is exactly what
+the owner wants. With a 10 mm lead screw and the motor's rated 3,000 r/min (500 mm/s):
+
+| pulses/mm | step | bus-limited speed | screw-limited speed | what limits |
+|---|---|---|---|---|
+| **100** (today) | 10 µm | 2000 mm/s | 500 mm/s | the screw |
+| **400** | **2.5 µm** | **500 mm/s** | 500 mm/s | **balanced — 4× finer, free** |
+| 1000 | 1 µm | 200 mm/s | 500 mm/s | the bus |
+
+✓ So **~400 pulses/mm is the sweet spot**: four times the resolution at no cost in speed.
+⚠ It is not a tweak — it rescales the wire unit under every migrated coordinate, so it is a
+deliberate migration with the ruler check afterwards, not a parameter nudge.
+
+### ⚠⚠ Except the board almost certainly cannot emit 200 kpps — INFERRED, and testable
+
+Finding 3 says each pulse edge is a **software toggle inside an ISR**, so one complete pulse
+costs **two interrupt entries**, and X/Y are **three coordinated channels**. On a 168 MHz
+Cortex-M4:
+
+| pulse rate | interrupts/sec (3 ch × 2) | cycles available per interrupt |
+|---|---|---|
+| 200 kpps | 1,200,000 | **140** — not feasible; entry/exit alone is ~30–40 |
+| 50 kpps | 300,000 | 560 — tight |
+| 20 kpps | 120,000 | 1400 — comfortable |
+
+⚠ At 100 pulses/mm, **50 kpps is 500 mm/s — exactly the screw's limit.** If that estimate is
+near right, the vendor firmware is *already* the binding constraint on speed, and there is
+**no headroom at all** to trade rate for resolution.
+
+⚠⚠ **Which would make the vendor firmware the single cause of both complaints — the speed
+and the precision — and neither a new servo nor a new bus is what removes it.** Own firmware
+removes it; EtherCAT removes it by removing the board. Both are large. Neither is justified by
+this arithmetic alone.
+
+> **⚠ This is an estimate from the instruction count, not a measurement.** It is the cheapest
+> high-value test available: **put an oscilloscope on the STEP pin** (`PA0`, `PA3`, `PA4` —
+> Finding 3) during a fast jog and read the maximum rate and the edge jitter. One afternoon
+> settles whether the vendor firmware is the bottleneck, how much room there is to raise
+> `pulses/mm`, and whether own-firmware or EtherCAT would buy anything real.
+
+## ⚠⚠ 3f. The old servos, refitted — `X` alarms the moment it is commanded (2026-09-19)
+
+The owner refitted the three **old** servos (the `-F` blocker of §6 makes the Delta drives
+uncommandable, so the fallback of §3c was taken). On reset the three axes behave differently:
+**one runs, one does not move, one turns the wrong way.** Swapping the two `Y` cables changed
+nothing — and whether the symptom *followed the motor* or *stayed with the board channel* is
+still unanswered, which is the single question that splits the problem space.
+
+⚠ **Restated 2026-09-19, and it is two facts rather than three.** Asked again, the owner
+described it precisely: *"the X axis does not move at all"* and *"the two Y axes each turn in
+the opposite direction to the other."* That reconciles with the first report — "one runs, one
+does not move, one turns the wrong way" was the two `Y` motors plus a dead `X` — and it
+collapses the list:
+
+| axis | what is actually observed | is it a fault? |
+|---|---|---|
+| `X` | motionless, drive latched in `Er-4` | **yes, one fault** |
+| `Y1` / `Y2` | turn opposite each other | ⚠ **possibly not** — see below |
+
+**`X` is not a second fault.** A servo drive that has latched an alarm switches its power
+stage off and ignores incoming pulses until the alarm is cleared. "It does not move" is the
+*consequence* of `Er-4`, not an independent symptom, and the first diagnostic step is
+therefore to clear the alarm (`RESET`/`ARST`, or a full power cycle) and record which of three
+things happens: it returns immediately with no command (a standing fault — encoder, phase or
+drive), it returns only on a command (the §3f motion-path split below), or it does not return
+(a transient from the rewiring, and nothing more).
+
+### ⚠⚠ Counter-rotating `Y` motors are not by themselves evidence of a miswire
+
+The owner's question was whether the drives are direction-specific and were wired the wrong
+way round. They are not: no servo drive is handed, and shaft direction comes from the `DIR` /
+`SIGN` signal, from a drive parameter, or from the `U`/`V`/`W` order. Two things follow, and
+the second is a safety-adjacent one:
+
+⚠⚠ **Direction must never be reversed by swapping two motor phases on a closed-loop servo.**
+That works on an induction motor. Here it inverts the power stage without inverting the
+encoder, which turns the position loop into positive feedback — runaway or an instant alarm.
+Direction is changed by parameter or by the `DIR` signal, nowhere else.
+
+⚠ **And the observation may be correct behaviour.** On a gantry driven by **two ball screws,
+one per side** (§3, ball screw confirmed 2026-09-18), the two motors are commonly mounted
+**mirrored**. Mirrored mounts mean the gantry travels straight only when the two shafts turn
+**opposite** ways as seen from outside. Two independent things point that way:
+
+- Swapping the two `Y` cables changed nothing. If the board issues the same direction bit to
+  both `Y` channels and the mounts are mirrored, swapping them is a no-op — which is exactly
+  what was observed, and it also retires the "did the symptom follow the motor or the channel"
+  question for the `Y` pair.
+- **The machine ran before with these same drives and motors.** If it counter-rotated then
+  too, this is original geometry and not a fault. That is asked of the owner, not assumed.
+
+**The zero-risk test, with both couplings open.** (1) Power off, turn each `Y` ball screw *by
+hand* and record which way that side of the gantry travels. (2) Command "forward" and watch
+which way each free motor shaft turns. (3) Compare: any motor turning against what step 1
+showed that side needs is the one to reverse — **by parameter or `DIR`, not by phase.** The
+couplings stay open until all three steps are done, because §3 records that **nothing on this
+machine detects racking**: two `Y` axes driven against each other twist the gantry and no
+sensor or software check sees it.
+
+⚠⚠ **Recorded first in `docs/SAFETY-RESIDUALS.md`, 2026-09-19**, per the standing rule — both
+the phase-reversal hazard and a narrowing it forces on that file's racking entry. The
+"racking is prevented by construction" argument covers the host and the step generator and
+silently assumes **both drives translate an identical pulse train into identical motion**. A
+direction or gear-ratio parameter set differently on the two `Y` drives breaks that
+assumption from inside, where no code this project writes can see it.
+
+⚠ **Extended the same day**, after the owner asked whether the **encoder** data pair could be
+swapped on one motor instead: it is the same positive-feedback hazard from the other side, it
+risks scrambling `U`/`V`/`W` commutation into a symptom indistinguishable from the `X` fault
+being chased, and the encoder board lives inside the motor housing. ⚠ The encoder **type** on
+`60E7L-M01330` is not recorded here — conductor count settles it — and was not guessed.
+
+### What the drive displays actually read
+
+Read off the owner's photograph, rotated 90° and contrast-boosted (the drives are mounted on
+their side, so the digits run vertically in the raw frame):
+
+| drive | display | state |
+|---|---|---|
+| top — the one wired to `X` | **`Er-4`** | alarm |
+| middle | `-   0` | no alarm |
+| bottom | `-   0` | no alarm (partly obscured by a cable) |
+
+⚠ **What `Er-4` means on this drive is NOT known, and is not guessed here.** These drives
+carry only a generic `SERVO MOTOR DRIVE` label; this document records the **motor**
+(`60E7L-M01330`, Haijie Jiachuang, §3) but has never recorded the **drive** model. The
+alarm table cannot be looked up until that model plate is photographed. The reading `Er-4`
+itself is from a blurred frame and is **awaiting the owner's confirmation**.
+
+### What the timing establishes without the alarm table
+
+The owner's words: *"as soon as I send a request, the first one, connected to the X axis,
+gives an error."* So the drive is **silent at power-up** and alarms **only on a motion
+command**. That ordering is evidence in its own right:
+
+- An absent or miswired **encoder**, a bad **mains** feed, or a failed **motor-ID** check
+  alarm at power-up. None of those is what is happening.
+- A fault that appears only under command belongs to the motion path:
+  **overcurrent / overload / excessive position deviation / runaway**.
+
+Both roots of that family are cheap to separate:
+
+| root | why it fits | §3 already records |
+|---|---|---|
+| **mechanical** — the `X` ball screw or rail binds | a bound screw draws current on the first commanded move ⇒ overload | **heavy rust on the structure beside the rail and ball screw** |
+| **electrical** — `U`/`V`/`W` order, a loose phase, or a motor↔encoder↔drive mismatch | a swapped phase pair drives the motor against its own feedback ⇒ position error diverges immediately | the machine was rewired between "working" and now |
+
+### ✓ The drives themselves report the counter-rotation (video, 2026-09-19)
+
+The owner filmed the three drive faces while sending an **XY home**. 5.29 s, 1920×1080 at
+60 fps; frames extracted and the displays rotated 90° (the drives are mounted on their side)
+and contrast-boosted. Three things come out of it, and the second is the useful one.
+
+**1. `Er-4` on the `X` drive is now unambiguous.** The blurred-still reading was right: four
+glyphs, `E` `r` `-` `4`. ⚠ It is still only a *string*; its meaning remains unlooked-up,
+because the drive model plate has still not been photographed.
+
+**2. ⚠⚠ Both `Y` drives show the same live quantity, and only one of them shows a minus.**
+
+| drive | display |
+|---|---|
+| `Y` upper | `r` ␣ `190` |
+| `Y` lower | `r` **`-`** `190` |
+
+The value is not static — across consecutive frames the upper drive reads `190`, `189`, `190`,
+`191`. A figure that jitters by ±1 is a **measurement**, not a stored parameter. The lower
+drive carries a lit segment in the character position immediately before the digits, where the
+upper drive's is dark: on a seven-segment cell, a single lit middle bar in that position is a
+minus sign.
+
+⚠ **Stated as a reading, not a certainty.** This is a bloomed, slightly out-of-focus LED seen
+through video compression. What is solid is the *difference*: in every frame checked, the
+lower drive has that segment lit and the upper does not. The owner can confirm it by looking
+at the drive directly, and has been asked to.
+
+**What it establishes.** The two magnitudes are equal and only the sign differs, so:
+
+- ✓ **The electrical side of the `Y` pair is symmetric.** Equal readings mean both drives
+  receive the same pulse rate *and* carry the same electronic gear ratio — unequal ratios
+  would show as unequal numbers. That retires one half of the concern raised in
+  `SAFETY-RESIDUALS.md` (2026-09-19) about differing drive parameters: the **gear** halves
+  match. The **direction** halves do not.
+- ✓ **Only direction differs, and direction is a parameter.** No deep fault is implied.
+- ✓ **The direction check no longer needs an eye on a shaft.** Each drive reports its own
+  sign, which is a better instrument than watching a rotating coupling.
+
+⚠ This conclusion survives not knowing what the quantity *is* (speed in r/min is the natural
+reading of an `r` prefix, but it is not confirmed and is not needed): whatever it measures,
+one drive is positive and the other negative at equal magnitude.
+
+**It does not establish that the counter-rotation is wrong.** The mirrored-mount case above is
+untouched by this evidence, and the hand-turn test is still the thing that settles it.
+
+### ⚠⚠ Both `Y` motors ran continuously for the whole clip — which is either fine or damage
+
+Neither `Y` motor stops during the 5.29 s. Two readings, and they are not equally acceptable:
+
+- **Couplings open** (as this document has been asking): expected and harmless. The gantry
+  never moves, the home sensor never sees it, and a free motor spins until commanded to stop.
+- **Couplings closed**: then the gantry was being **racked for five seconds**, by two motors
+  pulling against each other at full torque, with §3's finding that **nothing detects it** — so
+  no alarm, no stop, just wear on the rails and screws.
+
+⚠ Asked of the owner as the first question on this clip, ahead of the diagnosis, because the
+second reading calls for stopping rather than for more measurement.
+
+✓ **Answered the same day: the couplings were open.** *"I opened the coupling screw and the
+servo is not connected to the ball screw."* Nothing was racked, nothing was loaded, and the
+harmless reading is the one that holds. ⚠ The racking residual is untouched — one occasion was
+ruled out, not the mechanism.
+
+✓ The owner also confirmed the minus sign **by eye on the drive**, so the counter-rotation now
+rests on two independent readings rather than on frame extraction alone. The bloomed-LED
+caveat above is discharged.
+
+### What the video cannot settle
+
+Whether the `X` drive was **already latched in `Er-4` before the home command**. The camera is
+unstable for the first ~2 s and the `X` face is not legible until the frame settles. This
+matters: a latched drive ignores pulses, so "it errors the instant I send the request" and "it
+never received the request" are the same observation from outside, and only a **reset, then
+command** sequence separates them.
+
+### ✓✓ The drive model plate, finally (2026-09-20)
+
+Photographed after three requests. The drive wired to `X` (the one in `Er-4`) carries:
+
+| field | value |
+|---|---|
+| model | **`PS100-40N`** — the plate reads close to `P100S-40N`; the manual's own naming
+  rule (below) confirms the family is spelled `PS100`, so the plate reading is corrected here |
+| manufacturer | **北京海杰嘉创科技有限公司** — Beijing Haijie Jiachuang Technology Co., Ltd |
+| input | 1PH AC200–240V, 50/60Hz |
+| output | 3PH 9A MAX |
+| ingress | IP20 |
+| lot | `TRUD250513` |
+
+✓ **Same manufacturer as the motor** (§3: `60E7L-M01330`, “HAIJIE JIACHUANG TECHNOLOGY
+CO.,LTD”, `Un: 220V`), and the drive's `1PH AC200–240V` input brackets the motor's `220V`
+rating exactly.
+
+### ✓✓✓ The manual, read (2026-09-20) — the owner supplied the actual `PS100` manual PDF
+
+Everything in the previous entry about a blocked network is now moot: the owner uploaded the
+full 98-page `PS100` manual directly. What follows is read from it, page by page, not searched
+for or inferred.
+
+**✓✓✓ `Er-4` is alarm 4, and it is named, sourced, page 85 (fault code table) and page 87
+(alarm handling table):**
+
+| | |
+|---|---|
+| name | **`位置超差`** — *position excess deviation* (a following-error fault) |
+| content | 位置偏差计数器的数值超过设定值 — *the position-deviation counter's value exceeded its set threshold* |
+
+The alarm-handling table (page 87) breaks it down by **when it appears**, and one row is a
+near-exact match for this machine's own words. Under *“main power and control lines
+connected, pulse command applied, motor does not turn or reverses”* — which is `X` not moving
+and the third axis's earlier wrong-direction report, in the manual's own language — the listed
+causes are:
+
+1. **编码器零点变动** (encoder zero point has drifted) → 重新调整编码器零点 (re-adjust the
+   encoder zero point)
+2. **编码器故障** (encoder fault) → 更换伺服电机 (replace the servo motor)
+
+Other rows on the same fault give further causes, all consistent with what §3f already
+suspected: detection range set too tight, position gain too low, insufficient torque (load or a
+mechanical bind), command pulse frequency too high. None of these needs the alarm table
+guessed at any longer — they are the manual's own words.
+
+**✓✓ The encoder connector is documented, and it matches the four wires exactly (§4.2, page
+13).** `CN2` is a 6-pin header, and only four pins are populated:
+
+| pin | signal |
+|---|---|
+| 1 | `SD+` |
+| 2 | `SD−` |
+| 3 | NC |
+| 4 | NC |
+| 5 | `VCC` |
+| 6 | `GND` |
+
+Four live conductors — `VCC`, `GND`, and a differential `SD+`/`SD−` pair — for a *serial*
+absolute encoder. This is the owner's *"red, black, blue, yellow"* read back from the drive's
+own documentation, not inferred from conductor count alone as the 2026-09-19 entry had to do.
+There is no `A`/`B`/`Z` channel on this connector at all, which finally closes that question
+with a citation rather than a pattern.
+
+**✓✓✓ The phase-swap warning is now the manufacturer's own words, not just this project's
+reasoning (§4.1.2, page 12):**
+
+> 电机输出 U、V、W 相序，必须和驱动器相应端子一一对应，接错电机可能不转或者飞车。**不能用调换三相端子的方法
+> 来使电机反转，这一点与异步电机不同。**
+>
+> *"The motor's U, V, W phase sequence must correspond one-to-one with the drive's terminals.
+> Wiring it wrong may cause the motor not to turn, or to run away. **You cannot use the method
+> of swapping two of the three phase terminals to reverse the motor — this is different from an
+> induction motor.**"*
+
+"Not turn, or run away" is the fault-4 language again, word for word. `SAFETY-RESIDUALS.md` is
+updated to cite this directly.
+
+**✓✓ The correct, documented way to reverse a direction — for `Y`, if the hand-turn test
+still finds it wrong — is a parameter, named and numbered (§7.1, page 57):**
+
+| param | name | range | default |
+|---|---|---|---|
+| `PA15` | 指令脉冲方向取反 — *command pulse direction invert* | 0–1 | 0 |
+
+Set it to `1` to reverse that axis's response to the same pulse train, with no wiring touched.
+This is the parameter the 2026-09-19 safety entry described in the abstract (“direction is
+changed by parameter or by `DIR`, nowhere else”); it now has a name.
+
+**✓✓ New: the drive auto-identifies the motor from its encoder, and there is a code to check
+against (§7.1, page 53).** `PA1` (型号代码, *model code*) is read-only — *“驱动器自动识别电机
+型号，不用选择”*, the drive reads it off the encoder link itself. Table 7-1 lists the motor
+codes a `PS100-40` recognises: `40-00130`, `40-00330`, `60-00630`, **`60-01330`**, `60-01930`,
+`80-01330`.
+
+⚠ **`60-01330` is the numeric tail of `60E7L-M01330`.** That is a real match — frame size `60`
+and the same five trailing digits — and it is better evidence for compatibility than the
+input-voltage bracket the previous version of this entry leaned on. It is not a byte-for-byte
+match to the plate (`E7L-M` sits where the current catalogue's motors read `PS-A1C` or `-AC`,
+per §2.3's naming rule — this motor is plainly an older or parallel product line from the same
+maker, not one of the catalogue's current listed SKUs), so it is recorded as **strong
+circumstantial evidence, not a confirmed listing**. The empirical answer is on the drive
+itself: **read `PA1` on the `X` drive and compare it against `60-01330` and against the same
+reading on the two healthy `Y` drives.** A mismatch, or a code the drive shows as unrecognised,
+is direct evidence of an encoder-communication problem — and lines up with alarm `40`
+(不支持机型, *unsupported motor model*) and `41` (需要切换电机型号, *current motor and the drive's
+selected model disagree*), both documented two rows below alarm 4 in the same tables.
+
+⚠⚠ **Correcting this entry's own earlier claim.** The 2026-09-20 version above said the
+nameplate match *“rules out a motor/drive mismatch at the nameplate level.”* That overstated
+it — the naming *scheme* does not match the catalogue's current motors at all, only the
+numeric core does, and that is circumstantial until `PA1` is actually read. Left as a struck
+correction rather than silently edited, per this document's own rule.
+
+⚠ **The `-N` suffix's meaning is settled, and it is not what the previous version guessed.**
+§2.2 (page 6) gives the naming rule as `P-S-100-40-□□□`, and the fifth field is: **特殊规格：
+客户定制** — *“special specification: customer-customised.”* It is not a documented interface
+variant analogous to a sibling company's `-CAN` suffix, as the previous entry inferred from a
+different company's part number. That inference is withdrawn.
+
+✓✓ **Found: alarm clear is a wired input, `DI2` / `CN1` pin `4`, labelled `AIRS`
+(§5.1.2–§5.3.2 wiring diagrams, pages 35/40/43; §7.1 confirms `P3-1` = DI2's function code,
+factory default `2` = 报警清除).** It is **not** a front-panel menu item in Chapter 6, and
+this now says why: on this drive, alarm clear is a hardware signal, not a soft command.
+
+⚠⚠ **And that raises a real question this project has not yet answered: does the gantry
+board's link to each drive carry it at all?** Each `X`/`Y1`/`Y2` header on the gantry board
+was photographed with **four conductors** (§3d). A `PS100` drive's `CN1` needs, at minimum,
+`PULS+`/`PULS−`/`SIGN+`/`SIGN−` for motion alone — already four — before `SON` (enable),
+`AIRS` (alarm clear), `COM` and `E24V` are even considered. ⚠ **If the board's four wires are
+pulse/direction only, there is no path from the board to clear `Er-4` or to assert enable**,
+and both must happen at the drive itself: a physical button wired to `AIRS`/`SON` if one
+exists, or — since several of the alarm table's own rows fire *"at control power-on"* — a
+power cycle, which the alarm-9 table entries suggest re-evaluates several fault classes fresh.
+⚠ Not yet confirmed which; it depends on what those four board wires actually carry, which
+this document has established for the *board* header colours (§3d) but not yet traced through
+to what signal each one is.
+
+⚠⚠ **A related mode exists but is not a self-service fix here.** `PA4` (control-mode
+select, §7.1) lists a sixth value, `6`: `编码器调零模式` — *encoder zero-adjust mode* —
+which is the kind of procedure that re-establishes the phase-to-encoder relationship after a
+motor or cable has been reworked. This manual (a *"简易版"*, simplified edition, per its own
+running header) does not walk through how to run it. More to the point: the alarm-handling
+table's own remedy for *"encoder zero point has drifted"* (alarm 1, page 87) reads **請廠家
+重調編碼器零點** — *"ask the factory to re-adjust the encoder zero point"* — not a user
+procedure. `PA4=6` is recorded as existing, not as a recommended next step.
+
+### ⚠⚠ There is no documented colour code for the `U`/`V`/`W`/`PE` power leads
+
+Unlike `CN2` (§3f above, `SD+`/`SD−`/`VCC`/`GND` from the drive's own pinout), **the drive
+manual names only the terminals** — `U`, `V`, `W`, `PE` — and says nothing about wire colour,
+because it assumes whatever cable a matched motor shipped with. Colour-to-phase mapping, if it
+exists at all, lives in the **motor's** own documentation or tag, not the drive's.
+
+⚠⚠ **The order printed on this drive's main-circuit terminal strip is confirmed**, read
+directly off a photograph of it (2026-09-20), matching §4.3 (page 14) exactly, just read from
+the opposite end: `PE`, `W`, `V`, `U`, `N`, `C`, `D`, `P`, `NC`. ⚠ **Which physical hole sits
+above which printed letter is not asserted from the photograph** — the label strip is set back
+from the hole row at an angle, which parallax can shift in a still photo. That is read by eye,
+in hand, not inferred from a picture.
+
+⚠⚠ Getting the wrong three-phase *permutation* on `U`/`V`/`W` is not only a direction
+question. The alarm-1 table (page 87) lists **`电机 UVW 引线接错`** (*motor UVW leads wired
+wrong*) as its own cause, distinct from an encoder zero-point error — a wrong phase-to-encoder
+relationship can produce weak or absent torque or instability, not just a reversed direction.
+The safe way to find the right permutation without documentation is the zero-risk test already
+in `SERVO-CHECK-WORKSHEET.md` §B2: enable with **no** motion command and watch the shaft —
+rigid hold is correct, a buzz means try a different permutation with power off, a runaway or
+drift means disable immediately. Never trialled under an actual motion command or a load.
+
+### ✓✓✓ The `X` drive alarms with `CN1` disconnected (2026-09-20) — the fault is the drive
+
+Asked whether the alarm persists with the command cable removed, the owner answered plainly:
+*"No — I don't connect the controller's command wire, which is `CN1`, and it still errors."*
+
+That single observation collapses most of this section's open questions, because it is the
+alarm-4 table's **first** row, the one this document had read past while chasing the
+motion-related rows below it (page 87):
+
+| 运行状态 | 原因 | 处理方法 |
+|---|---|---|
+| **接通控制电源时出现** — *occurs when control power is applied* | **电路板故障** — *circuit-board fault* | **换伺服驱动器** — *replace the servo drive* |
+
+A drive that raises `Er-4` with **nothing commanding it** is not reporting a following error
+against a command; there is no command. Per the manufacturer's own table, that is an internal
+fault and the remedy is replacement.
+
+⚠ **Two independent facts exonerate the gantry board**, which is worth stating because the
+owner's working theory that morning was that the board was at fault:
+
+1. The alarm appears with the board **physically disconnected**. A cable that is not attached
+   cannot be the cause.
+2. **Both `Y` axes respond to that same board.** The 2026-09-19 video has both `Y` drives
+   reading a live, jittering ±1 value (`r 190` / `r -190`) while the board commanded a home.
+   A board that emitted nothing valid could not have produced that.
+
+⚠ The board's **`X` channel specifically** is still unverified in isolation — no scope, no
+frequency-counter reading has been taken on it. What is established is that it is not the cause
+of *this* alarm. §5's scope measurement stays open on its own merits.
+
+**What this closes.** The encoder-reseat, `PA1` comparison, `U`/`V`/`W` permutation and
+motor-cable colour investigations were all downstream of "something external is making this
+drive unhappy". They are not wrong, but they are **no longer the leading hypothesis** and
+should not be pursued ahead of simply replacing the drive.
+
+**What it does not close.** Whether the *motor* on `X` is also damaged is untested — a drive
+can fail on its own, but the swap that proves the motor good has not been run. The free
+confirming test remains: connect a known-good `Y` motor and encoder to the `X` drive, leave
+`CN1` off, power up. Still `Er-4` → certain.
+
+### ✓✓ What `CN1` actually carries (§4.4, pages 15–21) — and the one thing it does not
+
+Read in full while answering a controller-selection question. Four findings, and the last one
+has a safety consequence recorded in `SAFETY-RESIDUALS.md`.
+
+**1. Pulse input tops out at 500 kpps — but only differentially** (§4.4.3, page 17):
+
+| mode | max frequency | min pulse width |
+|---|---|---|
+| **差分** differential (line driver) | **500 kpps** | 1 µs |
+| 集电极开路 open collector | 200 kpps | 2.5 µs |
+
+✓ This settles a figure this document had been carrying from the Delta comparison. At the
+migrated `100 pulses/mm` a 500 mm/s move needs 50 kpps; even at **`400 pulses/mm`** — the
+2.5 µm step §3c argued for — it needs 200 kpps, comfortably inside the differential ceiling.
+**The pulse link does not bind, provided the differential input is used.**
+
+⚠⚠ **And a damage warning, same page:** *"`PULS+`/`PULS−` and `SIGN+`/`SIGN−` only support
+signal levels **below 5 V**; above 5 V an external series resistor is required or the drive
+will be damaged."* Any controller chosen for this machine must drive these at 5 V. A 24 V
+open-collector output wired directly destroys the drive.
+
+**2. `CN1` carries `RS485`** — `RSA` pin 26, `RSB` pin 10, and §2.1 lists Modbus RTU as the
+drive's communication method. ✓ This is a path for the host to read alarm codes and position
+**directly from each drive**, instead of photographing a seven-segment display. Not yet used;
+recorded because it removes the blindness this week's debugging ran into.
+
+**3. Alarm clear is `DI2`, `CN1` pin 4 (`AIRS`)** — already recorded above; the full pin list
+confirms it, alongside `DI1` pin 20 (`SON`, servo enable), `DI3` pin 19 / `DI4` pin 3 (`CCWL` /
+`CWL` drive inhibit).
+
+**4. ⚠⚠ The only encoder-related output is the `Z` phase.**
+
+| pin | signal |
+|---|---|
+| `OZ+` 30 / `OZ−` 15 | 编码器 Z 相信号差分输出 — encoder **Z-phase** differential output, 3.5–4 V |
+
+There is **no `A`/`B` frequency-division output**. So no controller fed from these drives can
+read shaft position — only one index pulse per revolution. ⚠ **That makes the racking
+detection in `SAFETY-RESIDUALS.md` unachievable with the drives now fitted**, not merely
+blocked pending investigation, and that entry is hardened accordingly. Closing it needs new
+hardware: drives with `A`/`B` output, external scales on the `Y` axes, or — partially — a
+Modbus poll over the `RS485` above.
+
+### The decisive test, not yet performed
+
+**Uncouple the `X` motor from the ball screw and re-send the same command.**
+Alarm clears → mechanical. Alarm persists → electrical, and then, in order: `U V W` order
+across all three drives compared against each other; every `X` phase terminal re-torqued; the
+motor↔encoder↔drive triples traced by eye; the `X` encoder connector re-seated. A second,
+five-second check runs alongside it: with power off, turn the `X` ball screw **by hand**.
+
+⚠ The "electrical" row and the third axis's **wrong direction of rotation** are the same
+failure mode seen from two sides — a swapped phase pair or a crossed encoder. They should not
+be diagnosed as two separate faults.
+
+### The two axes that do *not* alarm
+
+⚠ **Superseded 2026-09-19 by the restatement above.** This paragraph read *"a drive that
+shows no alarm and still does not turn is not failing — it is not being commanded, or not
+enabled"*, and was written when the report was thought to include a `Y` motor that did not
+turn. It does not: **both** `Y` motors turn. Nothing on this machine is currently in the
+silent-and-still state this paragraph describes, so the `CN1`-and-enable thread it opened has
+no symptom to chase and is withdrawn. Kept rather than deleted because the reasoning is sound
+and will apply if that state ever appears.
+
+⚠ **Racking, restated because this section is about jogging `Y`.** `Y1` and `Y2` turning
+opposite ways twists the gantry, and §3 records that **nothing on this machine detects
+racking** — no sensor, no software check. Both `Y` couplings stay loose until the directions
+are confirmed by eye on the motor shafts. And the standing residuals are unchanged: the
+safety wiring is **single channel**, there is **no external device monitoring** and **no guard
+interlock**, and **the E-stop needs a person** — nothing stops this machine automatically
+except software that may itself have failed.
 
 ## 4. Consequences for the codebase
 
@@ -108,6 +986,25 @@ firmware has one Y axis or two.
 
 ## 5. What to verify next, in priority order
 
+0. ~~**Were the couplings open in the 2026-09-19 video?**~~ ✓ **Answered: open.** No racking
+   occurred. The per-side direction check (`SAFETY-RESIDUALS.md`, same date) can proceed at
+   no risk — but the **first home commanded after re-coupling** is done with a hand on the
+   E-stop, because `NoControllerSideTravelLimit` means nothing stops a gantry homing the
+   wrong way.
+0b. ~~**The old drives' model plate, and the alarm table**~~ ✓✓✓ **Done. `Er-4` =
+   `位置超差` (position excess deviation), page 85/87 of the owner-supplied manual.**
+   **New, from the manual: read `PA1` on the `X` drive and compare it to `60-01330` and to
+   the same reading on the healthy `Y` drives** — a mismatch points straight at the encoder
+   link. **Re-seat the `X` encoder connector at both ends first** (✓ confirmed 4-pin: `SD+`
+   `SD−` `VCC` `GND`, so a half-seated contact on that differential pair is the commonest
+   cause of an encoder alarm — five seconds, costs nothing if wrong). Then clear the `X`
+   alarm (likely a wired `CN1` input, not a panel menu — confirm via the `P3` group), **then**
+   command home, and record whether the alarm returns at once, only on
+   the command, or not at all — that sequence is the only thing separating "it errors
+   instantly" from "it never received the command". Uncouple `X`, re-send, and turn its ball
+   screw by hand with power off. With both `Y` couplings open, hand-turn each `Y` screw and
+   record which rotation moves that side of the gantry forward: **opposite answers mean the
+   counter-rotation is correct and there is nothing to fix.**
 1. **Y2 slaved in the drive, or a second controller axis?** (decides the axis count)
 2. **What do `Z1..Z12` carry — step, or select?** (decides the head control loop)
 3. **Where is R driven from?** (may not exist as we modelled it)
@@ -115,3 +1012,1998 @@ firmware has one Y axis or two.
    UART header and the Ethernet port before the machine is repurposed. The legacy report
    says RS-232; the jack says maybe otherwise. Evidence beats both.
 5. **Locate the second (blow) manifold** and confirm the per-head valve pairing.
+
+---
+
+## 6. Servo replacement — 2026-09-18 (owner)
+
+The owner has fitted **Delta ASD-A2-0421-F** drives and **ECMA-C20604RS** motors (400 W,
+220 V, 60 mm frame) in place of **all three** gantry servos — X, Y1 and Y2 (owner,
+2026-09-18, answering "which axis" with "all three of them").
+
+Everything in this section marked **MANUAL** is read out of the owner's own copy of
+`DELTA_IA-ASD_ASDA-A2_UM_EN_20230510`, with the page number given. That is a stronger
+source than anything else in this file, and it supersedes the guesses the section was
+first written from.
+
+⚠ **`CLAUDE.md` said the owner "has explicitly decided not to replace the motion hardware
+right now". That is no longer true of the gantry drive train** — the whole of it is new. The
+brief is corrected in the same commit as this entry, which is the order the project's own
+standing rule requires. What has *not* changed is the part that bullet was really about: both
+STM32 controller boards keep their factory firmware and are not being replaced.
+
+### ⚠⚠ STOP — an `ASD-A2-0421-F` has no pulse input at all (MANUAL p. 1-6)
+
+This is the first thing to check, before any 220 V goes anywhere, and it may mean the wrong
+part was bought three times over.
+
+The final letter of the drive model is the **Model Type**, and p. 1-6 tabulates what each
+type can do. Reading the **`F`** column:
+
+| capability | `L` | `U` | `E` | **`F`** | `M` |
+|---|---|---|---|---|---|
+| **Pulse Input** | O | O | X | **X** | O |
+| Analog Voltage Control | O | O | X | **X** | O |
+| DMCNET | X | X | X | **O** | X |
+| EtherCAT | X | X | O | X | X |
+| CANopen | X | X | X | X | O |
+| PR mode | O | O | O | O | O |
+| RS-485 (CN3) | O | O | X | O | O |
+| STO | X | X | **O** | X | X |
+
+**`A2-F` is the DMCNET fieldbus model. Pulse input is `X` — it does not accept step/dir.**
+The `CN1` connector still carries the `PULSE` / `SIGN` pins physically, because the pinout is
+shared across the series, but this drive will not act on them.
+
+⚠⚠ **Settled 2026-09-18 by a photograph of the drive's own label: it really is `-F`.**
+
+```
+MODEL: ASD-A2-0421-F        POWER: 400W
+INPUT:  200~230V 3PH 50/60Hz 1.86A
+        200~230V 1PH 50/60Hz 3.22A
+OUTPUT: 110V 0-250Hz 2.6A
+Version: 01.747             A20421FW17210675
+```
+
+The serial decodes (p. 1-2) as Wujiang plant, **year 2017, week 21** — these are not new
+stock, which bears on whether they can be exchanged rather than resold.
+
+#### ⚠ Challenged by the seller on 2026-09-18, and re-verified
+
+The owner relayed the seller's position: *"the `ASD-A2-0421-F` fully supports pulse input;
+it is one of the main control methods of this drive."* That is worth taking seriously rather
+than defending the earlier answer, so the claim was re-checked from scratch. It does not
+survive. **Four places in the owner's own manual say the same thing, and they are independent
+of one another:**
+
+1. **p. 1-6**, model-type table: for the `F` column, **Pulse Input = `X`** and Analog Voltage
+   Control = `X`. `O` for `L`, `U` and `M`.
+2. **p. 3-74 note ∗6** (220 V series) and **p. 3-79 note ∗5** (400 V series), both on the
+   Communication Mode connection example: **"A2-F only supports DMCNET mode."**
+3. **§3.12.5, p. 3-74**, the 220 V Communication Mode wiring diagram — the one that footnote
+   sits on. Its `CN1` block runs `VDD 17`, `COM+ 11`, `COM- 45,47,49`, `DI1`–`DI8`, `DO1`–`DO5`,
+   `OA`/`OB`/`OZ`, `OCZ`. **There is no `PULSE`, no `SIGN`, no `HPULSE`, no `HSIGN`, no
+   `PULL HI` anywhere on it**, and `DI1`–`DI4` read **"Reserved"**. Four pages earlier,
+   §3.12.1 *Position (PT) Control Mode* shows all eight pulse pins and `DI1 = SON`.
+4. **p. 8-40**, `P1-01` (Mode and Control Command): *"Default: `0x000C` (for EtherCAT models),
+   **`0x000B` (for DMCNET models)**, `0x0000` (for other models)"*. `0B` is the DMCNET/CANopen
+   mode row; `00` is `PT`. A DMCNET drive ships in DMCNET mode, not in PT.
+
+⚠ **Where the seller's message is checkable, it is wrong**, which is the reason to weigh it
+lightly rather than a reason to be pleased:
+
+| seller's message | MANUAL p. 3-34 |
+|---|---|
+| "pin 43 (`HPULSE`)" | **43 is `PULSE`**; `HPULSE` is **38** |
+| "pin 36 (`HSIGN`)" | **36 is `SIGN`**; `HSIGN` is **46** |
+| "pin 41 (`Pulse`)" | 41 is **`/PULSE`**, the inverted half |
+
+The "500 kpps line driver / 200 kpps open collector" figures are real, but they are from the
+**series-wide** specification table on p. 11-1, which covers `L`, `U` and `M` as well. Quoting
+them establishes nothing about `-F`. The message reads as generic ASDA-A2 text rather than as
+a reading of this model type.
+
+#### ⚠ The full model matrix — nothing gives both the linear scale and `STO` on a pulse link
+
+Found while answering the owner's EtherCAT question, and it bears directly on the order that
+is about to be placed. There are **two** model-type tables in this manual: p. 1-6 for the
+`A2` series, and p. 1-16 for the **`A2-XN`** series (`LN` / `EN` / `FN` / `MN`). Read together:
+
+| `ASD-A2-0421-` | pulse in | linear scale (`CN5`) | EtherCAT | `STO` |
+|---|---|---|---|---|
+| **`L`** | ✅ | ✅ | — | — |
+| **`U`** | ✅ | ✅ | — | — |
+| **`LN`** | ✅ | ❌ | — | ⚠ ✅ |
+| **`E`** | ❌ | ✅ | ✅ | ⚠ ✅ |
+| **`EN`** | ❌ | ❌ | ✅ | ⚠ ✅ |
+| `F` (fitted) | ❌ | ✅ | — | — |
+
+Every `A2-XN` model has `STO`; **no `A2-XN` model has `CN5`** (p. 1-16, full-closed loop = `X`
+across `LN`, `EN`, `FN`, `MN`).
+
+⚠⚠ **So on a pulse-commanded link you can have the linear scale (`-L`/`-U`) or `STO`
+(`-LN`), not both.** The only model with both is **`-E`**, and `-E` is EtherCAT-only.
+
+⚠ **The `STO` ticks carry a caveat that must travel with them.** The manual's own note 3 on
+p. 1-16, repeated at §3.14.7 and §3.14.8, reads: *"STO certification application is in
+progress."* The `CN-STO` connector is genuinely dual-channel — `STO_A±`, `STO_B±`, plus two
+N.C. relay alarm outputs — and §3.14.8 says the function *"is controlled by the motor current
+from two individual circuits"*. That is the right **architecture** for
+`SafetyResidual::NoRedundantSafetyChannel` and `NoExternalDeviceMonitoring`. It is **not a
+certification**, and a single-channel E-stop button wired into it is not a safety controller.
+Fitting `STO` would be the first real move toward retiring those residuals; it would not
+retire them on its own, and nothing in `SafetyResidual::AS_BUILT` changes on the strength of
+a purchase order.
+
+#### `-L` or `-U`? Either. Buy on availability, not on features (2026-09-18)
+
+The owner asked whether `ASD-A2-0421-U` is the better choice. `-U` is a strict superset of
+`-L`, so it is never *worse*; the two things this machine needs are identical on both:
+
+| | `L` | `U` | does this machine use it? |
+|---|---|---|---|
+| **Pulse Input** | O | O | **yes** — the whole point |
+| **Full-closed loop (`CN5`)** | O | O | **yes** — the linear scale |
+| RS-485 (`CN3`) | O | O | not today |
+| Analog voltage control | O | O | no |
+| DI expansion port (`CN7`) | **X** | **O** | **no** — `CN1` already has 8 DI, and three of them are being *disabled* |
+| E-Cam | **X** | **O** | **no** — `PR`-mode cam profiles (flying shear, rotary cutter); this gantry is commanded in `PT` |
+| `STO` | X | X | neither has it; only `A2-E` does |
+
+`CN7` is *"for ASDA-A2-U only"* (MANUAL p. 3-4, §3.10) and E-Cam is §7.11, headed *"A2-L does
+not support this function"*. Both are real capabilities and both are idle on this machine.
+
+**So: take whichever is in stock or cheaper, and do not pay a premium for `-U`.** If `-U` is
+the one available, that is a fine outcome and nothing downstream changes.
+
+⚠ **Whichever letter is chosen, buy all three the same.** Mixing `-L` and `-U` across X, Y1
+and Y2 is a maintenance trap, and on Y1/Y2 specifically the two drives must behave
+identically — §3 records that a mismatch between them twists the gantry and that **nothing
+detects racking**.
+
+#### The manual names the letters in plain words (MANUAL p. 1-16)
+
+Found while answering a later question, and it is the shortest statement of the whole matter
+— one line, directly under the model-type table:
+
+> **`L: pulse type`   `E: EtherCAT`   `F: DMCNET`   `M: CANopen`**
+
+`L` is *called* "pulse type". `F` is *called* "DMCNET". This is a fifth independent place,
+and it needs no interpretation at all.
+
+#### ⚠ Can the drives be reached over the gantry board's Ethernet port instead? (2026-09-18)
+
+The owner asked whether the pulses could come through the network port on the STM32 board,
+which is a reasonable thing to ask when both the board and the drive have an RJ45 on them.
+**No, for three separate reasons, each sufficient on its own.**
+
+1. **The board's Ethernet port is the host uplink, and no motion leaves through it.**
+   `192.168.1.116:1000` is where this software *sends intent* in the vendor's ASCII datagrams.
+   The step/dir pulses are generated inside the STM32 and leave on the `X 軴` / `Y 軴 1` /
+   `Y 軴 2` headers (§3). There are no pulses on the network port to redirect.
+
+2. ⚠ **DMCNET's RJ45 is not Ethernet.** This is the trap in the question. MANUAL §3.9.2
+   (p. 3-66): `CN6` is *"a standard RJ45 connector"*, but its pins are `DMCNET_1A` / `DMCNET_1B`
+   and `DMCNET_2A` / `DMCNET_2B` — **two differential bus lines at up to 20 Mbps**, Delta's
+   proprietary motion bus, connecting to *"the host controller or motion control card"*. It is
+   not TCP/IP, not Ethernet, not EtherCAT. A PC NIC or a switch cannot speak it. The RJ45
+   shell is the only thing the two connectors share.
+
+3. **Neither board will be reflashed** — this project's own standing decision (`CLAUDE.md`),
+   taken because the head board's image could not be read out for backup and Gate 3 of
+   `docs/commissioning-gates.md` forbids erasing an unbacked-up chip. So even if an STM32
+   could be made to bit-bang a 20 Mbps differential motion bus, we have decided not to touch
+   its firmware.
+
+**What would actually work, cheapest first:**
+
+| | what it costs | verdict |
+|---|---|---|
+| **A. Exchange the drives for `-L` or `-U`** | three drives | ✅ Everything already planned works unchanged. Motors stay, linear-scale plan stays, `C3-1` wiring stays. |
+| **B. Add a Delta motion controller that speaks DMCNET** | a Delta PLC / motion card, plus a new integration | ⚠ Genuinely works — it is what the `-F` is built for — but the gantry board stops doing motion and a second vendor's controller takes over X/Y1/Y2. More expensive than exchanging three drives, and a different project. Named here rather than proposed, per `CLAUDE.md`: a hardware blocker gets said out loud and asked about, not routed around. |
+| **C. RS-485 / Modbus on `CN3`** | nothing | ❌ Closed by the manual. `-F` does have RS-485, but note 1 on p. 1-16 reads *"You can only read PR parameters through communication in DMCNET mode."* And even where Modbus position writes work on an A2, they are register writes at tens of Hz — not the coordinated interpolated motion a placement gantry needs. |
+
+⚠ If exchange turns out to be impossible because the units are 2015/2017 stock, the `-F`
+drives still have real resale value to anyone running a Delta DMCNET or CNC system. That is a
+commercial route to the same place, not an engineering one.
+
+#### ⚠ Round two, 2026-09-18: the seller's own pin numbers changed
+
+Pressed, the seller replied that the claim *"is directly confirmed in Delta's official
+documentation"* and cited Chapter 6 (Control Modes of Operation), Chapter 11
+(Specifications), parameter `P1-00`, and a Delta Brazil support page. Two things are worth
+recording, because both are checkable without trusting either side.
+
+**First, the pin numbers moved between the two messages, and the seller called them the
+same.** Message 2 says *"PULSE (41), /PULSE (43), SIGN (37), /SIGN (36) — exactly the pins I
+gave you before"*:
+
+| pin | seller, msg 1 | seller, msg 2 | MANUAL p. 3-34 |
+|---|---|---|---|
+| 41 | `Pulse` | `/PULSE` | **`/PULSE`** |
+| 43 | `HPULSE` | `PULSE` | **`PULSE`** |
+| 36 | `HSIGN` | `/SIGN` | **`SIGN`** |
+| 37 | `Sign/Direction` | `SIGN` | **`/SIGN`** |
+
+The two messages **contradict each other** on pins 43 and 36, and message 2 inverts all four
+`PULSE`/`SIGN` assignments relative to the manual. A source reading p. 3-34 cannot give two
+different answers for the same pin; a source generating plausible text can. That is not proof
+the conclusion is wrong — it is a reason to want the drive tested rather than the argument
+continued.
+
+**Second, every citation offered is series-level, and the question is model-type-level.**
+
+| cited | what it actually covers |
+|---|---|
+| Ch. 6, Control Modes of Operation | what `PT`, `PR`, `S`, `T` *are*, for the series. It does not map modes to model types — that is Chapter 1's job, and Chapter 1 is p. 1-6. |
+| Ch. 11, Specifications | the table is headed **"11.1.1 ASDA-A2 220V Series"** and spans 100 W to 15 kW. One row per power rating, none per model type. |
+| `P1-00` values 0 / 1 / 2 | correct, and present in the parameter table for every model. Holding a parameter is not holding the hardware path behind it. ⚠ The parameter that *does* distinguish by model type — `P1-01`, default `0x000B` for DMCNET models — goes unmentioned. |
+| Delta Brazil support page, "ASDA-A2 series" | series-level again, by its own wording. |
+
+⚠ **None of the four mentions model type at all**, and none addresses the `F` column of
+p. 1-6, note ∗6 on p. 3-74, the `CN1` block of §3.12.5, or the `P1-01` default. Those are
+still unanswered rather than rebutted.
+
+#### ✓ The free test that settles it at the machine
+
+This is a claim about a drive sitting on a bench, so it is testable without buying anything
+and without the gantry:
+
+1. Apply **control power only** — 220 V to `L1C` / `L2C`. Leave `R`/`S`/`T` unpowered, no
+   motor, no `CN1` wiring. ⚠ It is still 220 V; treat it as live.
+2. On the keypad, read **`P1-01`**. An `-F` should read **`0x000B`** (DMCNET).
+3. Try to set it to **`0x0000`** (`PT`). `P1-01` is marked `●` — *"not effective until
+   re-power"* — so power-cycle and read it back.
+
+If it refuses, reverts, or alarms, **the question is closed.** If it reads back `0000`, go on
+to the physical half, which needs no motor and no main power either:
+
+4. Set **`P0-02 = 4`** — *"Input pulse number of pulse command (before the scaling of
+   electronic gear ratio)"* (MANUAL p. 4-6). `P0-02 = 6` shows the same thing as a frequency
+   in Kpps and is a useful cross-check.
+5. Jumper **`VDD (17)` → `PULL HI_S (35)`** and tap a wire repeatedly between
+   **`/PULSE (41)`** and **`COM− (45)`**. Each contact closure is a burst of (bouncy) pulses,
+   which is all this test needs.
+6. Watch the counter.
+
+**A moving counter means the drive is receiving pulses, and this project was wrong.** A
+counter that stays at zero however long the tapping continues means there is no pulse path,
+and no amount of documentation on either side outranks that.
+
+⚠ This is the whole argument reduced to a number on a keypad, with no motor turning and no
+way for either party to be talked out of the result.
+
+⚠ The reason to run it rather than argue: this project has been wrong before by reading one
+page confidently (§10.28 and §10.37 of `docs/udp-protocol.md` are both corrections of exactly
+that). Four pages agreeing is strong, and the drive itself is stronger.
+
+⚠ There is no wiring or parameter that works around this. The three paths and why each
+is closed:
+
+- **DMCNET** is Delta's proprietary motion bus and needs a Delta motion controller. The
+  gantry board emits step/dir over open-collector outputs; it has no fieldbus of any kind.
+- **PR mode** *is* supported on `-F`, but it selects among stored position registers using
+  digital-input bits. A pick-and-place needs arbitrary coordinates, and the board has no way
+  to express one.
+- **RS-485 on `CN3`** is supported on `-F`, but note 2 on the same page says PR parameters are
+  readable and writable by DMCNET only, and in any case nothing in this machine speaks
+  Modbus to a drive.
+
+#### Why `-F` was chosen, and why `-L` gives the same thing
+
+⚠ **This was not a careless purchase.** The owner picked `-F` deliberately (2026-09-18):
+*"I bought this `F` because it supports a digital scale"* — a linear glass scale closing the
+position loop on the axis itself instead of on the motor shaft. On a belt-driven gantry that is
+a genuinely good idea, and it is the right instinct for a machine whose whole point is
+precision.
+
+⚠ **Revised 2026-09-18: this gantry is ball-screw driven, which shrinks the payoff.** The
+dominant error a linear scale corrects on a belt machine — stretch under acceleration and
+tooth slip — **does not exist on a preloaded ball screw**. What is left for a scale to catch
+is screw lead error (micron-class on a ground screw) and thermal growth. The reasoning behind
+the purchase was sound in general; on *this* mechanics the gain is smaller than it would have
+been. It remains worth having and it is not worth an unusable drive.
+
+The reasoning is sound and the conclusion does not follow, because **full-closed loop is not
+an `-F` feature**:
+
+| | `L` | `U` | `E` | `F` | `M` |
+|---|---|---|---|---|---|
+| Full-closed loop control (`CN5`) | **O** | **O** | O | O | O |
+| Pulse Input | **O** | **O** | X | **X** | O |
+
+MANUAL p. 1-6 marks full-closed loop available on **all five** model types, and the connector
+overview on p. 3-4 lists `CN5` explicitly as a connector of "`ASDA-A2-L`, `-M`, `-U`". What
+`-F` *uniquely* adds is note 1 on the same page: *"In PR mode, only A2-F supports full-closed
+loop control function."* — full-closed loop **in PR mode**.
+
+⚠ And PR mode is the one thing this machine cannot use, because it selects among stored
+position registers by DI bits and cannot express an arbitrary coordinate.
+
+⚠⚠ Worse, the parameter that switches the feature on, **`P1-74` (Full-closed Loop Control
+of Linear Scale), is listed `Control Mode: PT`** (MANUAL p. 8-85) — the external-pulse
+position mode. The feature the `-F` was bought for is configured in exactly the mode the `-F`
+does not have.
+
+**So exchanging for `-L` loses nothing that was wanted.** It keeps the linear scale and adds
+the pulse input the gantry board needs.
+
+#### What the scale itself has to be (MANUAL p. 3-63, §3.8)
+
+`CN5` is a 9-pin connector taking **differential A / B / Z**:
+
+| pin | signal | | pin | signal |
+|---|---|---|---|---|
+| 4 | `Opt_A` | | 5 | `Opt_/A` |
+| 3 | `Opt_B` | | 2 | `Opt_/B` |
+| 9 | `Opt_Z` | | 1 | `Opt_/Z` |
+| 8 | `+5V` (300 mA) | | 6, 7 | `GND` |
+
+⚠ The manual's own notes constrain the purchase: *"It only supports AB phase signal and the
+encoder of 5V, 300 mA."* So the scale must be a **5 V differential incremental A/B/Z** type.
+A 1 Vpp analogue scale will not work, and neither will a serial one (BiSS, EnDat, Fanuc).
+Maximum useful resolution is the same 1,280,000 pulse/rev the drive uses internally.
+
+#### ⚠ What a linear scale does and does not do for racking
+
+Closing the loop on the axis removes one *cause* of gantry racking — belt slip or lost motion
+on one side, which the motor encoder cannot see. That is a real gain.
+
+⚠ It adds **no detector of the twist itself.** Each Y drive would close its own loop on its
+own scale, against its own commanded position; nothing compares Y1's position with Y2's.
+A commanded mismatch still racks the gantry and still nothing notices. The residual in
+`docs/SAFETY-RESIDUALS.md` is unchanged, and a scale must not be read as retiring it.
+
+#### The exchange
+
+**The drives have to be exchanged for `ASD-A2-0421-L` or `-U`.** That is a purchasing
+problem, not an engineering one.
+
+✅ **The motors are correct and stay.** MANUAL p. 1-7 pairs `ECMA-C△0604□S` with
+`ASD-A2-0421-□` — same 2.60 A rated / 7.80 A peak on both sides — and the `□` on the drive
+is exactly the model-type letter being exchanged. The photographed motor plate also matches
+the outgoing Haijie motor on every figure that matters:
+
+| | old `60E7L-M01330` | new `ECMA-C20604RS` |
+|---|---|---|
+| rated torque | 1.27 N·m | 1.27 N·m |
+| rated power | 0.4 kW | 0.4 kW |
+| rated current | 2.6 A | 2.6 A |
+| speed | — | 3000 r/min |
+| frame | 60 mm | 60 mm |
+
+So the mechanical side of this swap is a like-for-like replacement. Only the drive model is
+wrong.
+
+⚠ One thing the same table settles regardless: **`STO` is available only on `A2-E`.** None
+of the pulse-capable variants has a Safe Torque Off input. So no drive this machine could
+plausibly use adds a safety function, and every residual below stands untouched: the E-stop
+remains single-channel, cuts the motor power path, has no external device monitoring and no
+guard interlock, and **needs a person** — nothing stops this machine automatically.
+
+### ⚠ Three axes, not one — what that changes
+
+`docs/HARDWARE-FINDINGS.md` §3 records three gantry motors, assigned X / Y1 / Y2 by
+inference. All three drives and motors are now new, which has consequences the single-axis
+version of this entry did not have:
+
+- **The §3 blocking question is definitively reopened.** "Is Y2 slaved to Y1 inside the servo
+  drive, or must the controller emit two synchronised pulse trains?" — whatever the answer
+  was, it was a setting inside a drive that is no longer fitted. It has to be decided and set
+  again, from scratch, on the new hardware.
+- ⚠⚠ **Y1 and Y2 must end up with byte-identical gear ratios.** If `P1-44`/`P1-45` differ
+  between the two Y drives, the two sides of the gantry travel different distances for the
+  same pulse count and **the gantry twists**. §3 already records that *nothing detects
+  racking* — no sensor, no software. A mismatched pair of parameters is therefore a
+  mechanical-damage path with no alarm on it.
+- **Nothing of the old calibration is anchored in hardware any more.** `QsDsumaT9L` was
+  confirmed against a capture taken with the old drives on all axes, not one.
+
+### What carries over and what does not
+
+| | old drive | Delta ASD-A2 |
+|---|---|---|
+| `CN1` | 44-pin, `5#`/`6#`/`7#`/`21#`/`22#` | **50-pin**, different numbering entirely |
+| step/dir | open-collector, common positive | open-collector **or** line driver — MANUAL p. 3-45/3-47, wiring options `C3-1`…`C3-4` and `C4-1` |
+| encoder | own `CN2` | own `CN2`, 5 conductors — **not** interchangeable |
+| power in | `L1 L2` single-phase 220 V | `L1C`/`L2C` control **plus** `R`/`S` main — MANUAL p. 3-5 |
+
+⚠ **No pin from the old drive transfers.** The connectors differ in pin count and family; the
+old control cable cannot be plugged in, and its numbering means nothing on the new drive.
+
+### ⚠⚠ The "110 V" on the nameplate is the drive's OUTPUT, not its supply
+
+Raised by the owner on 2026-09-18: *"the servo motor is 110 V, not 220"*. The number is
+real and the reading is wrong, and getting this backwards destroys hardware in one
+direction and produces a baffling undervoltage fault in the other. Three lines of the
+manual settle it:
+
+1. **MANUAL p. 1-3**, the drive nameplate: `INPUT : 200~230V 3PH 50/60Hz 1.86A` /
+   `200~230V 1PH 50/60Hz 3.22A`, and on the line below,
+   **`OUTPUT : 110V 0-250Hz 2.6A`**. `OUTPUT` is what the drive sends to the motor.
+2. **MANUAL p. 1-3**, the *motor* nameplate example `ECMA-C10602ES`: `INPUT: VAC 110`.
+   A Delta 220 V-class servo motor's own plate reads 110 V, because the motor is fed from
+   the drive, not from the mains.
+3. **MANUAL p. 1-7**, the model code: the letter straight after `ECMA-` is the voltage.
+   `C = 220V/3,000 rpm`, `E = 220V/2,000`, `F = 220V/1,500`, `G = 220V/1,000`,
+   `J/K/L/M = 400V`. **There is no 110 V motor in the family.** `ECMA-`**`C`**`20604RS`
+   is therefore a 220 V motor, and the `2` that follows is the *encoder* digit, not a
+   voltage.
+
+**MANUAL p. 11-1**, ASDA-A2 220V series: permissible supply `200 to 230 VAC, -15% to 10%`
+— a floor of **170 V**. 110 V is not a low-but-tolerable supply; it is below the range.
+
+⚠ **If the workshop mains is 110 V, this drive cannot be fed from it directly.** That needs
+a step-up transformer sized for the drive's inrush, not for its 400 W rating.
+
+### Decoding the two model numbers (MANUAL p. 1-6, p. 1-7)
+
+`ASD-A2-`**`04`**`21-F` — `04` = 400 W, `21` = 220 V single-/three-phase, `F` = full-function
+(CN1 / CN2 / CN3 as documented here).
+
+`ECMA-`**`C`**`2`**`06`**`04`**`R`**`S`:
+
+| field | value | meaning |
+|---|---|---|
+| `C` | 220 V / 3,000 rpm | **220 V**, see above |
+| `2` | encoder | incremental, **17-bit** — not absolute, so **no battery box is needed** |
+| `06` | frame | 60 mm |
+| `04` | power | 400 W |
+| `R` | shaft | keyway with fixed screw holes, **no brake**, with oil seal |
+| `S` | shaft dia. | standard |
+
+The `R` closes open item 3 below: **the new motor has no holding brake.** The gantry axes
+are horizontal, so this is a fact rather than a hazard — but it means no `BRKR` output is
+required and nothing holds the axis when power drops.
+
+### Wiring, as the manual gives it
+
+**Mains, single-phase (MANUAL p. 3-5, "Wiring Method of Single-phase Power Supply",
+for 1.5 kW and below).** The two supply conductors land on **`R` and `S`**; **`T` is left
+unconnected**. The same two conductors also feed **`L1C` and `L2C`** (control power),
+tapped *upstream* of the main contactor so the control circuit stays alive when the main
+power drops. Earth to the drive's ground terminal. Motor `U V W` and its earth to the
+motor — phase order matters, and a swapped pair runs away rather than failing safe.
+
+**Encoder, `CN2` (MANUAL p. 3-10).** Five conductors, **straight 1:1** — the manual states
+that core 1 at the drive's `CN2` connects to core 1 at the motor's encoder connector:
+
+| pin | signal | wire colour |
+|---|---|---|
+| 1 | `T+` | white |
+| 4 | `T−` | white/red |
+| 7 | `DC+5V` | brown |
+| 8 | `GND` | blue |
+| 9 | shield | — |
+
+Pins 2, 3, 5 and 6 are Reserved. This is a two-wire serial link, not the A/B/Z quadrature
+pairs of the old motor, so **the old encoder cable cannot be reused even conductor by
+conductor**.
+
+**Step/dir, `CN1` — open-collector NPN using the drive's own 24 V (MANUAL p. 3-45,
+option `C3-1`).** ⚠ **This applies only if the drives turn out to be `-L` or `-U`.** On an
+`-F` there is nothing to wire here, because it does not accept pulse input at all — see the
+model-type finding above, which is the thing to settle first. Given a pulse-capable variant,
+`C3-1` is the option that matches the gantry board's outputs as §3 establishes them (common
+positive, controller sinks):
+
+| do | pins |
+|---|---|
+| jumper inside the drive | `VDD (17)` → `PULL HI_S (35)` |
+| board's *pulse−* output | → `/PULSE (41)` |
+| board's *direction−* output | → `/SIGN (37)` |
+| board's signal ground | → `COM− (45)` |
+| servo-on | `DI1 SON (9)` → `COM− (45)`, with `VDD (17)` → `COM+ (11)` |
+
+`PULSE (43)` and `SIGN (36)` stay **unconnected** in this option. Screened cable, screen
+landed at the drive.
+
+⚠ **Open-collector caps the pulse rate at 200 kpps** (MANUAL p. 11-1); line driver would give
+500 kpps but needs a differential source the gantry board does not have. At the migrated
+scale of 100 pulses/mm that ceiling is 2 m/s, so it does not bind — but it is a ceiling this
+project did not previously have.
+
+⚠ **`DI6 (32)`, `DI7 (31)` and `DI8 (30)` default to `NL`, `PL` and `EMGS`, and all three are
+contact-B: an *open* input is an alarm** (MANUAL p. 3-39, p. 5-2). On this machine the limit
+switches are read by the gantry controller board, not by the drive, so those three inputs
+have nothing to drive them. Either wire them closed to `COM−` or set
+**`P2-15 = P2-16 = P2-17 = 0`**. A drive that alarms the moment it is powered is the
+expected symptom if neither is done.
+
+⚠⚠ Disabling `P2-17` disables the drive's own `EMGS` input. That is **not** a safety
+downgrade here only because this machine never used it: the E-stop cuts the motor power
+path directly, ahead of the drive (`docs/SAFETY-RESIDUALS.md`). It remains single-channel,
+with no external device monitoring and no guard interlock, and **it needs a person** —
+nothing stops this machine automatically. Fitting a drive that *has* an `EMGS` input and
+then switching it off should be a recorded decision, not a commissioning shortcut.
+
+**Command type (MANUAL p. 8-37).** `P1-00` defaults to `0x0002` = *pulse + symbol*, i.e.
+pulse/direction. That is already what the gantry board emits; no change needed. Confirm
+`P1-01` is the `PT` position mode before trusting it. (Same caveat: `P1-00` is meaningless on
+an `-F`.)
+
+**The rest of the model code (MANUAL p. 1-5).** `ASD-A2-`**`04`**`21-F`: `04` = 400 W,
+**`21` = 220 V single phase** — so the single-phase mains wiring above is the documented one
+for this part, not a simplification of a three-phase drawing.
+
+### ⚠ The calibration consequence, which is the part that touches this project
+
+`QsDsumaT9L = 100 pulses/mm` for X was confirmed against a **live capture taken with the old
+drive**. Pulses-per-millimetre is set by the drive's **electronic gear ratio**, a parameter on
+the new drive — so the confirmed figure is now a property of hardware that is no longer
+fitted.
+
+The cheap fix is to make the new drive match rather than to re-derive everything:
+
+> Set the Delta's electronic gear ratio so that **100 pulses = 1 mm** still holds.
+
+Then `QsDsumaT9L`, the initial stop position, the feeder coordinates and the nozzle offsets
+all stay valid and nothing needs re-measuring. ⚠ Verify with a ruler afterwards (the console's
+scale check) — a gear ratio that is right in arithmetic and wrong in the drive is not visible
+from the host.
+
+**The arithmetic (MANUAL §7.6; `P1-44` / `P1-45` at p. 8-69).** The ASDA-A2's internal
+encoder unit is **1,280,000 pulse/rev, fixed**, whatever the motor's own encoder bit depth.
+The gear ratio maps commanded pulses onto it, and the manual states the ratio is the same in
+`PT` and `PR` modes:
+
+```
+P1-44 (numerator)     1280000
+─────────────────  =  ───────      P = input pulses the host must send for one motor turn
+P1-45 (denominator)      P
+```
+
+With `L` = the millimetres the axis travels per motor revolution (pulley pitch diameter ×
+π, straight off the belt — it is **not** in any file we hold), the target is
+
+```
+P = 100 × L        →      P1-44 / P1-45  =  1280000 / (100 × L)
+```
+
+⚠ **`L` is the one number this calculation needs and the one number nobody has measured.**
+It is measurable in a minute with the motor uncoupled or unpowered: mark the belt and the
+pulley, turn the shaft exactly one revolution by hand, measure how far the carriage moved.
+Until `L` is known the ratio cannot be set, and until the ratio is set the axis moves on a
+scale this project cannot vouch for.
+
+The factory defaults are `P1-44 = 128`, `P1-45 = 10` — a ratio of 12.8, i.e. **100,000
+pulses per motor revolution**. Against a plausible `L` of 60–100 mm/rev that is roughly a
+thousand times finer than the 100 pulses/mm this machine's coordinates assume, so an axis
+left on defaults will crawl rather than run away.
+
+⚠ The manual's own warning on `P1-45` is worth quoting verbatim: *"If the setting is wrong,
+the servo motor will easily have sudden unintended acceleration."* The error in the other
+direction is not slow — it is a gantry accelerating into a hard stop, on a machine where
+**neither board enforces a travel limit** (`SafetyResidual::NoControllerSideTravelLimit`)
+and nothing stops it automatically. Set this parameter with the belt off the axis, or with
+someone's hand on the E-stop, which on this machine is the only thing that stops it, is
+single-channel, has no external device monitoring and no guard interlock, and **needs a
+person**.
+
+⚠ Until that is done and verified, the axis moves on a scale this project cannot vouch for,
+and **neither board enforces a travel limit** (`SafetyResidual::NoControllerSideTravelLimit`).
+
+### Open
+
+1. ~~Is the drive really `-F`?~~ **Answered 2026-09-18 from the labels: yes**, on two
+   separately photographed units (`A20421FW17210675` v01.747, and `A20421FW15205138` v01.746).
+   The drives are unusable on this machine and must be exchanged for `-L` or `-U`, which keeps
+   the linear-scale capability they were bought for. **This is the blocking item for the whole
+   gantry.**
+2. ~~Which axis was replaced.~~ **Answered 2026-09-18: all three — X, Y1 and Y2.**
+3. ⚠ **Which voltage option** the old control wiring used — 5 V (pins 5 & 6) or 24 V (pin 7).
+
+   The board photograph narrows this and does not close it. Each axis header carries
+   **4 conductors**, and on the old drive's `CN1` the **5 V** option needs exactly four
+   (`5# 5V+`, `6# 5V+`, `21# 脉冲-`, `22# 方向-`) where the **24 V** option needs three
+   (`7# 24V+`, `21#`, `22#`). That is a fit, not a proof — the fourth conductor could be an
+   enable or an alarm return.
+
+   ⚠⚠ **It matters, and it is the next problem after the drive exchange.** Every
+   open-collector option on the A2 (`C3-1`…`C3-4`) is **24 V**; the only 5 V option, `C4-1`,
+   is line-driver and needs a differential source the gantry board does not have. So if the
+   board's outputs really are 5 V parts, a `-L` drive still cannot simply be wired to them:
+   pulling a 5 V transistor up to the drive's 24 V `VDD` is how you destroy it.
+
+   **Measure before buying anything.** Machine powered, axis idle, meter from each of the four
+   conductors at the `X 軴` header to board ground: a conductor sitting near 5 V is the 5 V
+   common, near 24 V is the 24 V common. ✓ With the cables cut at the drive end the board pads
+   are more accessible than before, not less.
+
+   ⚠ **Softening an earlier over-caution in this document.** It said "do not improvise a
+   resistor network … it gets solved as its own problem", which reads as though a 5 V answer
+   were a dead end. It is not, and the distinction matters:
+
+   - ❌ A **resistor divider** on a 100 kpps pulse line is genuinely bad — it degrades edge
+     speed, adds no isolation, and turns a timing problem into a noise problem.
+   - ✅ An **off-the-shelf opto-isolated 5 V → 24 V signal converter** (DIN-rail, sold for
+     exactly this job) is **ordinary industrial practice**, cheap, and is what an integrator
+     fits without a second thought.
+
+   ⚠ Also worth noting rather than acting on: the spec table (p. 11-1) lists the
+   open-collector input as **"24V (Max.)"** and **"< 25 mA"** — both *maxima*, not
+   requirements. Feeding `PULL HI` from 5 V would put roughly 3.6 mA through the internal
+   1 kΩ + 51 Ω into the opto, which is low but not obviously out of range. **That is a
+   question for Delta or for a bench test, not something to assume** — the manual only ever
+   draws 24 V there.
+
+   So a 5 V result costs **one small module per axis**, not a redesign. Neither answer is a
+   dead end, and the measurement is what turns a purchase into a decision.
+4. ~~Whether the new motor's `RS` suffix includes a holding brake.~~ **Answered 2026-09-18
+   from the manual: `R` = no brake, with oil seal.** Whether the *old* motors had one is still
+   unrecorded.
+5. **`Y2` slaved to `Y1`, or two synchronised pulse trains?** — **two**, per the two separate
+   headers (§3). ⚠ Remaining: confirm with an ohmmeter that the two headers are not the same
+   net, and note that Y1 and Y2 must still end up with **identical** gear ratios or the gantry
+   racks, with nothing detecting it.
+6. **`L`, the travel per motor revolution** — see the gear-ratio arithmetic above. Needed
+   **per axis**, so two or three measurements, not one. ⚠ On a ball screw `L` is
+   *screw lead × belt reduction*, two unknowns rather than one — but the measurement is
+   unchanged and measures the whole chain at once, so it does not need either factor
+   separately.
+7. **Is the workshop supply 220 V or 110 V?** Raised by the owner's 2026-09-18 message. The
+   drive's floor is 170 V; on a 110 V supply a step-up transformer is mandatory — and sized
+   for three drives, not one. Settled by a meter across the incoming pair, not by the
+   nameplates.
+
+## ⚖ 7. The fork: new Delta drives, or keep the `PS100` — 2026-09-20 (owner)
+
+The owner put the choice plainly: *"either I buy new Delta drives and use the Delta motors, or
+we get this system running somehow with the `PS100`."* Both are viable. This section records
+what actually separates them, because most of the obvious arguments turn out not to.
+
+### ✗ Three things that look decisive and are not
+
+- **Precision.** ⚠ The servo replacement was undertaken for precision (§3c), and §3c's own
+  conclusion is that the servos were almost certainly not the cause: the host commands
+  `100 pulses/mm`, a **10 µm step**, while a 2500 ppr encoder already resolved ~1 µm at the
+  screw — ten times finer than anything the machine can ask for. The leading suspect is the
+  vendor firmware's software-toggled step generation (`FIRMWARE-FINDINGS.md` Finding 3), and
+  **the new motion controller removes that suspect on either path.** Precision is therefore
+  not an argument for Delta. It was the original reason for all of this, and it does not
+  survive contact with the arithmetic.
+- **Motor quality.** §6's table puts `60E7L-M01330` and `ECMA-C20604RS` at the same 1.27 N·m,
+  0.4 kW, 2.6 A, 60 mm frame. Like for like.
+- **Sunk cost on the Delta hardware.** The motors and the `-F` drives are already bought. That
+  money is spent whichever path is taken; it argues for neither. What *does* count is the
+  **marginal** cost from here, below.
+
+### ✓ Three things that genuinely separate them
+
+**1. ⚠⚠ Racking detection — the project's standing safety residual.**
+
+`SAFETY-RESIDUALS.md` records, hardened 2026-09-20, that gantry racking is **undetectable with
+the `PS100` drives fitted**: `CN1` returns only `OZ±`, one pulse per revolution, ≈10 mm of
+travel at a 10 mm lead against a bound near 0.5 mm. Nothing compares Y1's position against
+Y2's, and nothing can be made to.
+
+⚠ **If the Delta `A2` `CN1` carries a line-driver encoder output (`OA`/`/OA`, `OB`/`/OB`,
+`OZ`/`/OZ`), Path A can close that residual** — the two Y encoder outputs go to two of the
+`ZMC`'s `EA±`/`EB±`/`EZ±` inputs, and the host compares them every cycle. That is not a
+convenience; it is the one standing safety item on this machine that a purchase could retire.
+
+⚠ **Unverified, and it decides the fork.** This project has not read that pin block. The
+owner's manual settles it in one page — the `CN1` pin table around **p. 3-34**, the same page
+already cited here for `PULSE 43` / `SIGN 36`. **Look for `OA`, `OB`, `OZ` and their
+complements.** Present → Path A retires a safety residual. Absent → both paths are equally
+blind and this argument disappears.
+
+**2. Documentation, which is this project's currency.**
+
+`MOTION-CONTROLLER-SELECTION.md` carries the rule *no manual, no purchase*, paid for four
+times. The Delta `A2` manual is **in hand** and has already settled the `-F` question, the
+model matrix, `CN5`, the supply voltage and the motor pairing — each cited to a page. The
+`PS100` manual was hard to obtain, comes from a small maker, and on the one question asked of
+it today (**does a differential input state its current draw?**) it is silent. Over the life of
+this machine that asymmetry compounds.
+
+**3. The linear-scale option (`CN5`), available on `-L`/`-U` and absent on the `PS100`.**
+
+⚠ Worth less here than it first appeared: §6 records that the gantry is **ball-screw driven**,
+and belt stretch and tooth slip — the errors a scale corrects — are largely absent on a screw.
+⚠ And §6 is explicit that a scale **adds no detector of the twist itself**. Counted as a real
+but modest gain, not as a racking answer.
+
+### ⛔ What is ruled out either way
+
+**Do not mix.** Running `X` on one drive family and `Y1`/`Y2` on another, or `Y1` on a `PS100`
+and `Y2` on a Delta, is a mechanical-damage path: §6 already requires that the two Y drives
+behave **identically**, and ⚠ **nothing detects racking**. Whichever path is taken, all three
+gantry drives are the same model.
+
+### The question that actually decides it
+
+**Can the three `ASD-A2-0421-F` be exchanged for `-L` or `-U`?** This has been open since
+2026-09-18 and has not been reported closed.
+
+| | marginal cost from here | racking | manual |
+|---|---|---|---|
+| **A, exchange possible** | the exchange fee | ⚠ possibly closable — check p. 3-34 | ✓ in hand |
+| **A, exchange refused** | **three** new drives | ⚠ possibly closable | ✓ in hand |
+| **B, keep `PS100`** | **one** drive — the dead `X` (§3f) | ⛔ permanently open | ⚠ thin |
+
+⚠ Note the asymmetry that the sunk-cost framing hides: if the exchange is possible, Path A's
+marginal cost may be **lower** than Path B's, because Path B still has to buy a `PS100-40` to
+replace the drive that §3f proved faulty. The fork is not "spend more for better" in that case
+— it is strictly better for less.
+
+**Recommendation: settle the exchange question first; it decides the fork on its own.**
+Exchange possible → Path A. Exchange refused → Path B, buy one `PS100-40`, and accept that
+the racking residual is closed off permanently rather than merely unaddressed. ⚠ Either way
+the motion controller is bought and the `PS100-40` replacement is **not** wasted on Path A —
+it is the spare that lets the machine keep running while a drive is out.
+
+⚠ **The residuals are untouched by this decision.** `SafetyResidual::AS_BUILT` still records
+single-channel safety wiring, no external device monitoring, no guard interlock, and an E-stop
+that **needs a person** — nothing stops this machine automatically. No drive on either path
+adds a safety function: §6 records that `STO` exists only on `A2-E`, which cannot take pulses.
+
+### ✓ Decided 2026-09-20: the exchange is refused, so Path B — conditionally
+
+Owner: *"they won't exchange it. Tomorrow let's test these same old Chinese drives we have; if
+they don't work, then I'll buy `-L`."*
+
+That closes the question §7 said would decide the fork, and it decides it for **Path B**:
+keep the `PS100`. The sequencing the owner adds — test before buying — is right, and cheap:
+Part B of `SERVO-CHECK-WORKSHEET.md` needs **a meter and the drives' own front panels**, no
+controller, no purchase.
+
+⚠⚠ **One trap, and it would cost three drives.** The `X` drive is **already known faulty**
+(§3f: it alarms `Er-4` with `CN1` physically disconnected, which alarm 4's own first row
+attributes to a circuit-board fault). If tomorrow's test is "wire up the old board and jog all
+three", `X` fails **whatever the state of the other two**, and reading that as *"the `PS100`
+system doesn't work, buy Delta"* would be buying three drives to replace one dead unit.
+
+**So `X` is excluded from tomorrow's test by prior knowledge, not by hope.** The test runs on
+`Y1` and `Y2`, and the question it answers is narrow and exactly the right one:
+
+> Is the `PS100` family sound, with one dead unit — or is the whole set at the end of its life?
+
+| tomorrow's result on `Y1` **and** `Y2` (test B2) | reading | action |
+|---|---|---|
+| **both hold rigid** | one dead unit, family sound | ✓ **Path B.** Buy one `PS100-40`. |
+| **either buzzes, drifts or alarms** | not one unit — the set | ⛔ **Path A.** Three `ASD-A2-0421-L`. |
+
+⚠ `Er-4`'s motion row ("motor does not turn or reverses") points at the **encoder**, and §3f
+recorded the counter-rotation the drives themselves reported (`r 190` / `r -190`). A buzz or a
+drift on a `Y` drive is therefore not automatically a dead drive — it can be `PA15`
+(pulse-direction invert) or commutation. ⚠ **Do not convert a direction problem into a
+purchase.** Read the alarm code, and use `PA15` before concluding anything.
+
+⚠ **Consequences of choosing Path B, stated so they are not discovered later:**
+
+- **Gantry racking is now permanently undetectable on this machine**, not merely unaddressed.
+  `CN1` gives `OZ±` only. `SAFETY-RESIDUALS.md` already says so; Path B is the decision that
+  makes it permanent, and it is recorded here as a decision rather than an omission.
+- **No linear-scale option.** `CN5` is a Delta connector.
+- **Drive-level gantry is out**, per §7 above. The gantry is the shared pulse train, with the
+  `ZMC`'s electronic cam as the fallback.
+- ⚠ **The `PS100` manual is thin where it matters.** It does not state a differential input
+  current for `PULS±`/`SIGN±`, which is exactly the figure the fan-out question needs.
+
+✓ **And one thing Path B gains that Path A would not have:** `CN1` carries **RS485 / Modbus
+RTU** (`RSA` 26, `RSB` 10). The host can read each drive's alarm code and position **directly**
+instead of photographing a seven-segment display — which is precisely the blindness this
+week's debugging ran into. Not a substitute for racking detection (the poll rate is nowhere
+near a safety loop), but a real diagnostic gain, and it costs a USB-RS485 adapter.
+
+
+## ✓ 8. The fork resolved, and the `PS100` parameter set read out — 2026-09-26 (owner)
+
+### 8.1 The owner took Path B, and bought from the machine's own factory
+
+Owner, at the bench: *"شبیه همون قبلی‌ها از خود کارخونه خریدم"* — *"I bought ones like the
+previous drives, from the factory itself."* And separately: *"ZMC رو خارج کردم وصلش کردم به برد
+کارخونه"* — the `ZMC304X-1` has been removed and the drives wired back to the **vendor gantry
+board** at `192.168.1.116:1000`.
+
+So §7's fork is closed, and closed further than Path B described: not only `PS100` drives, but
+the **original vendor board** as the pulse source. Both changes are logged in
+`docs/SAFETY-RESIDUALS.md` (2026-09-26) ahead of this section, per the standing rule.
+
+✓ **The Delta `-F` blocker is retired.** PR #17's headline finding — that `ASD-A2-0421-F` has
+no pulse input, supported by four independent manual citations — was correct about the Delta
+hardware and is **moot**, because that hardware is not fitted. The finding is kept on the
+record rather than deleted: it is why the exchange happened.
+
+⚠ **Path B's consequences, listed in §7, are now live rather than hypothetical:** gantry
+racking is permanently undetectable, there is no linear-scale option, and drive-level gantry
+coordination is out. None of that was softened by the purchase; it was chosen.
+
+⚠⚠ **And the 5 V question was answered by connecting, not by measuring.**
+`docs/MOTION-CONTROLLER-SELECTION.md` §4.4.3 records that `PS100`'s `PULS±`/`SIGN±` inputs are
+**destroyed above 5 V**. "What does the vendor board emit at its pulse headers?" was open
+before the `ZMC` was fitted and was still open when the drives were wired back to that board.
+That is a one-way test, and it has already been taken.
+
+### 8.2 The manual, read properly — §6.4 monitor pages (p. 50)
+
+⚠ **Correcting a diagnosis made in this session.** The owner photographed three drive displays
+reading `F-5Fd`, which is `P-SPd` once the seven-segment glyphs are resolved (`P` and `F`
+differ by one segment; `5` and `S` are the same glyph). It was read here as *"the drive is in
+speed mode"*. **That was wrong.**
+
+§6.4 (p. 50) lists `P-SPd` as **entry #1 of the 监视方式 monitor list** — motor speed — and
+`PA3` (`初始显示状态`, range 0–25) has factory default `0` = `显示电机转速`. A drive showing
+`P-SPd` is sitting on its **default monitor page** and says nothing whatsoever about control
+mode.
+
+The pages that do say something, all reached from the `dP-` top-level menu:
+
+| page | reads | decisive value |
+|---|---|---|
+| `P-Cnt` | `当前控制方式` | `Cnt 0` = **位置控制方式**, position mode |
+| `P-CPo` | `位置指令` — accumulated **command pulses** | moves ⇒ the board's pulses arrive |
+| `P-EPo` | `位置偏差` — following error | the quantity whose overflow is `Er-4` |
+| `P-Err` | alarm number | e.g. `Err 4` |
+| `P- rn` | main-circuit state | `rn-on` running · **`rn-CH` charged but servo not enabled** · `rn-oF` not charged · `rn-Er` alarm |
+| `P- In` / `P-oUt` | `输入端子` / `输出端子` state | which `DI`/`DO` are actually asserted |
+| `P-UdC` | bus voltage | settles the 110 V / 220 V supply question at the drive |
+
+✓ **`P-CPo` is the free decisive test.** Sit on it and command a jog from the vendor board: the
+counter moves and the fault is drive configuration; it does not and the fault is wiring or the
+board. One observation halves the search space, with no motion and no risk.
+
+✓ **`P- In` answers the `SON` question directly** — it shows the input terminals' live state,
+so "is the enable input actually asserted?" is readable rather than inferred.
+
+### 8.3 The parameters that matter, with manual page numbers
+
+From §7.1 (`PA` group, pp. 53–69) and §7.2 (`P3` group, pp. 70–72).
+
+**Control mode and pulse interpretation**
+
+| # | name | range | default | note |
+|---|---|---|---|---|
+| `PA4` | `控制方式选择` | 0–6 | **`0`** | 0 位置 · 1 速度 · 2 转矩 · 3 位置/速度 · 4 位置/转矩 · 5 速度/转矩 · 6 编码器调零 |
+| `PA14` | `位置指令脉冲输入方式` | 0–3 | **`0`** | 0 脉冲+方向 · 1 CCW/CW · 2 A/B 正交 · 3 内部位置 |
+| `PA15` | `指令脉冲方向取反` | 0–1 | `0` | the documented way to reverse an axis **without rewiring** |
+| `PA59` | `指令脉冲有效沿` | 0–1 | `0` | 0 rising · 1 falling |
+| `PA80` | `指令方向信号有效电平` | 0–1 | `0` | 0 high = forward |
+| `PA81`/`PA82` | `PULS`/`SIGN` 信号滤波 | 0–15 | `4` | default caps input at **500 kHz**; higher values lower the ceiling |
+
+⚠ `PA14` must match what the vendor board emits. The board drives three pulse headers
+(X / Y1 / Y2, confirmed from silkscreen in §3), and nothing in our record states which of the
+three forms it uses. `P-CPo` under a known commanded distance settles it.
+
+**Scale — and where `100 pulses/mm` now lives**
+
+| # | name | range | default |
+|---|---|---|---|
+| `PA11` | `电机每旋转1圈的指令脉冲数` | 0–30000 | **`10000`** |
+| `PA12` | `位置指令脉冲电子齿轮第一分子` | 0–32767 | `0` |
+| `PA13` | `位置指令脉冲电子齿轮分母` | 1–32767 | `10000` |
+| `PA77`/`PA78`/`PA79` | 第二/三/四分子 | 0–32767 | `0` |
+
+The manual states the relation directly (p. 56): `P×G = N×C×4`, where `P` is input pulses, `G`
+the gear ratio, `N` motor revolutions, and **`C = 2500` lines** for this system — so 10000
+encoder counts per revolution. `PA11` is a shortcut for the common case: set it, and one motor
+revolution takes exactly that many command pulses. **`PA12`/`PA13` are active only when
+`PA11 = 0`.** The four numerators are switched at runtime by the `Gear1`/`Gear2` `DI` inputs.
+
+⚠ **So the project's `100 pulses/mm` is now a claim about `PA11`.** At the default `PA11 =
+10000`, one motor revolution is 10000 command pulses; for that to be 100 pulses/mm the chain
+must advance **100 mm per motor revolution**. §3 (owner-corrected 2026-09-18) has the chain as
+*motor → timing belt reduction → ball screw*, and a 10 mm lead at 1:1 gives 10 mm/rev, not 100.
+**The two do not reconcile at the default.** Either the belt reduction is a step-up of about
+10:1, or `PA11` is not at its default on these drives, or the migrated `100 pulses/mm` does not
+hold on this drive set.
+
+⚠⚠ **This is not resolvable from documents and must be measured with a ruler**: command a known
+pulse count, measure the travel. Until then every migrated coordinate — feeder positions,
+nozzle offsets, the initial stop position — is expressed in a unit this project cannot vouch
+for. That statement has been in `CLAUDE.md` since the drive swap; the parameter it now attaches
+to is `PA11`.
+
+⚠⚠ **`Y1` and `Y2` must carry byte-identical values** for whichever of `PA11` / `PA12`+`PA13`
+is in use. Nothing on this machine detects racking (§3).
+
+**Enable, limits, and following error**
+
+| # | name | range | default | note |
+|---|---|---|---|---|
+| `PA53` | `伺服强制使能` | 0–1 | `0` | 0 = `SON` from `DI` · **1 = software force enable** |
+| `PA20` | `驱动禁止输入无效` | 0–1 | **`1`** | `1` = `CWL`/`CCWL` inputs **ignored**. At `0` with the limit inputs unwired, the drive refuses to move and raises a drive-inhibit alarm |
+| `PA83` | `CWL,CCWL 方向禁止的方式` | 0–1 | `0` | 0 = clamp that direction's torque to zero · 1 = block that direction's pulses |
+| `PA17` | `位置超差范围检测` | 0–30000 (×100 pulses) | `6000` | overflow ⇒ **`Er-4` 位置超差** |
+| `PA18` | `位置超差错误无效` | 0–1 | `0` | `1` disables the `Er-4` check — ⚠ disables a **detector**, not a cause |
+| `PA16` | `定位完成范围` | 0–30000 | `130` | drives the `COIN` output |
+| `PA55` | `输入端子有效电平控制字` | 0000–1111 | `0000` | per-input inversion, bit order `DI4 DI3 DI2 DI1` |
+
+⚠ **`PA20`'s default of `1` means the drive's own travel limits are off as shipped.** Combined
+with `NoControllerSideTravelLimit` — neither controller enforces a travel limit — an as-shipped
+`PS100` on this machine has **hardware travel limits disabled at both ends of the chain**.
+Recorded in `SAFETY-RESIDUALS.md` 2026-09-26.
+
+**`DI` assignment — `P3` group (pp. 70–72)**
+
+| # | terminal | default | function |
+|---|---|---|---|
+| `P3-0` | `DI1` | `1` | **`SON` 伺服使能** — OFF ⇒ drive not enabled, motor not energised |
+| `P3-1` | `DI2` | `2` | `ARST` 报警清除 — clears on the **OFF→ON rising edge**, and only some alarms |
+| `P3-2` | `DI3` | `3` | `CCWL` 正转驱动禁止 |
+| `P3-3` | `DI4` | `4` | `CWL` 反转驱动禁止 |
+
+⚠ The manual states on p. 70: **`输入端子默认低电平有效`** — the input terminals are
+**active-low by default**. `PA55` inverts them per terminal. This is the most likely thing to
+differ between a factory-fresh drive and the tuned units it replaced, and it is directly
+observable on the `P- In` monitor page rather than needing to be reasoned about.
+
+**Factory reset (p. 52, §6.7)** — for a drive that was mis-set during commissioning: with the
+motor connected and powered, set `PA0 = 385` (the model-code password; `315` is the user
+password), then `PA1 = DEF-`, long-press `SET` for 5 s, and power-cycle. ⚠ This also discards
+any tuned value the factory shipped, so it is the step taken **after** reading the parameters
+out, not before.
+
+### 8.4 ✓ Modbus RTU is in the parameter table, which upgrades §7's closing note
+
+§7 noted `CN1` carries RS485 (`RSA` 26, `RSB` 10) as a diagnostic gain. The parameter group
+confirms the protocol side is implemented, not merely wired:
+
+| # | name | range | default |
+|---|---|---|---|
+| `PA71` | `MODBUS 从机地址` | 1–254 | `1` |
+| `PA72` | `MODBUS 通信波特率` | 48–1152 (×100) | `96` = 9600 |
+| `PA73` | `MODBUS 通讯协议选择` | 0–3 | `0` = 8,N,2 RTU |
+| `PA74` | `通讯信号错误处理` | 0–1 | `0` = continue running |
+| `PA104` | `RS 输出功能选择` | 0–1 | `0` = RS485 available |
+
+✓ **Each drive can report its own alarm code, position, following error and enable state over
+Modbus**, instead of being photographed. That is precisely the blindness this session's
+debugging ran into.
+
+⚠ **`PA71` defaults to `1` on every drive.** Three drives on one bus need three distinct slave
+addresses set before anything can be polled, and all three ship identical.
+
+⚠ This is a **diagnostic** channel, not a safety one. At 9600 baud it is nowhere near a control
+loop, and it does not give racking detection. `SafetyResidual::AS_BUILT` is unchanged.
+
+### 8.5 The diagnostic order, as given to the owner
+
+1. `P- rn` — alarmed, or charged-but-not-enabled (`rn-CH`)?
+2. `P-Err` — which alarm, if any.
+3. `P-Cnt` — must read `Cnt 0`.
+4. `P- In` — is `SON` on `DI1` actually asserted?
+5. **`P-CPo` while the vendor board jogs** — do the pulses arrive at all?
+6. `PA4` = 0, `PA14` = 0, `PA20` = 1 — the three settings that silently prevent motion.
+7. ⚠ `PA53 = 1` as a **bench test only**, with a hand on the E-stop, set back to `0` afterwards.
+   It energises a gantry servo outside every interlock this machine has — see
+   `SAFETY-RESIDUALS.md` 2026-09-26.
+8. Ruler on the `PA11` question (§8.3). Nothing migrated is trustworthy until this is done.
+
+⚠ **Standing residuals, because this is a safety-relevant path:** single-channel safety wiring,
+no external device monitoring, no guard interlock, and **the E-stop needs a person** — nothing
+stops this machine automatically except software that may itself have failed. The `PS100` has
+no `STO`; §7's finding that no drive this machine can use adds a safety function holds
+unchanged, now by a different route.
+
+
+## ⚖ 9. The `-F` → `-L` exchange — 2026-09-26 (owner decision, in progress)
+
+Owner: *"بله دارم `-F` رو با `-L` تعویض می‌کنم."* The three `ASD-A2-0421-F` drives are going
+back and `-L` units are coming. Logged in `docs/SAFETY-RESIDUALS.md` (2026-09-26, later entry)
+ahead of this section, per the standing rule.
+
+⚠ **Status: decided, not fitted.** §8.1 still describes the machine as it stands — `PS100`
+drives, vendor gantry board. This section records what the exchange changes and what it does
+not, so the two are not conflated while both drive sets are in play.
+
+✓ **The exchange is correct on its own merits and needs no further argument.** §6.2's finding
+stands: an `-F` is the DMCNET model, has no pulse input on `CN1`, and cannot be commanded by
+anything this machine has. Four independent citations, none rebutted.
+
+### ⚠⚠ 9.1 The racking argument for Delta is void on the present topology
+
+§7 put three things forward as genuinely separating Delta from the `PS100`, and ranked
+**racking detection** first — the one standing safety item on this machine that a purchase
+could retire. Its mechanism was explicit:
+
+> the two Y encoder outputs go to two of the `ZMC`'s `EA±`/`EB±`/`EZ±` inputs, and the host
+> compares them every cycle
+
+Those inputs are the **`ZMC304X-1`'s** — `MOTION-CONTROLLER-SELECTION.md` §11 records them on
+the DB26 at pins 4/5/6 (`EA−`/`EB−`/`EZ−`) and 17/18/19 (`EA+`/`EB+`/`EZ+`). The `ZMC` was
+**removed on 2026-09-26** (§8.1) and the drives wired back to the vendor gantry board.
+
+**The vendor gantry board has no encoder inputs of any kind.** It emits three pulse trains
+(X / Y1 / Y2, confirmed from silkscreen in §3) and reads limit switches. Nothing on it accepts
+a quadrature pair.
+
+⚠ So a `-L` drive's `OA`/`OB`/`OZ` outputs currently have **nowhere to land**. The exchange
+does not close the racking residual. It restores the *possibility* of closing it, conditional
+on the `ZMC` returning to the loop — a decision that has not been taken, and that was taken
+the other way this week.
+
+⚠⚠ **`Y1` and `Y2` must still carry byte-identical gear ratios** — `P1-44`/`P1-45` on the
+Delta, `PA11` (or `PA12`/`PA13`) on the `PS100`. A mismatch twists the gantry and nothing
+reports it. That requirement is topology-independent and survives every option here.
+
+### 9.2 The two drive sets, and the question that is now open
+
+The machine now has, or will shortly have, **two complete sets of gantry drives**: three
+`PS100` bought from the machine's own factory (§8.1), and three Delta `-L` on exchange. The
+motors are `ECMA-C20604RS` for the Delta and the `PS100`'s own for the other, and §6's table
+puts the two motor families at the same 1.27 N·m / 0.4 kW / 60 mm frame.
+
+⚠ **Which set is fitted is not recorded here, because it has not been stated.** Both paths are
+live in the documentation and neither has been retired. The consequences differ enough that
+guessing would be worse than leaving it open:
+
+| | `PS100` + vendor board (as built today) | Delta `-L` + vendor board | Delta `-L` + `ZMC` |
+|---|---|---|---|
+| takes pulses from the vendor board | ✓ | ✓ | n/a |
+| scale parameter | `PA11` / `PA12`+`PA13` | `P1-44` / `P1-45` | `P1-44` / `P1-45` |
+| encoder feedback to host | ✗ | ✗ — board has no input | ✓ `EA±`/`EB±`/`EZ±` |
+| **racking detectable** | ✗ | ✗ | ⚠ possible, unproven |
+| linear scale (`CN5`) | ✗ | ✓ available | ✓ available |
+| Modbus diagnostics | ✓ `PA71`–`PA74` | ✓ series RS485 | ✓ |
+| manual quality | thin | ✓ in hand, four questions already settled | ✓ |
+
+### ⚠ 9.3 One measurement moves from open to blocking
+
+§8.1 records that the 5 V question was **answered by connecting rather than by measuring** when
+the `PS100`s went onto the vendor board. For the Delta that same unmeasured number decides the
+wiring rather than merely risking it:
+
+- `PS100`'s `PULS±`/`SIGN±` are destroyed above 5 V (`MOTION-CONTROLLER-SELECTION.md` §4.4.3).
+- Delta's `PULL HI` is drawn from **24 V** throughout the manual. The spec table's "24V (Max.)"
+  and "< 25 mA" are *maxima*, not requirements — 5 V into the internal 1 kΩ + 51 Ω gives
+  roughly 3.6 mA, low but not obviously out of range. ⚠ **That is a question for a bench test,
+  not an assumption**; the manual only ever draws 24 V there.
+
+**Measure at the board's pulse headers before wiring the Delta drives.** One reading serves
+both paths, and it is the same reading §6 has been asking for since 2026-09-18.
+
+### ⚠ 9.4 Two hazards that arrive with the Delta and not with the `PS100`
+
+Both already in §3; repeated because they are live the moment a Delta drive is powered:
+
+- **`DI6 (32)` `NL`, `DI7 (31)` `PL`, `DI8 (30)` `EMGS` are contact-B** — an *open* input is an
+  alarm (MANUAL p. 3-39, p. 5-2). This machine's limit switches are read by the gantry board,
+  so all three float and the drive alarms at power-up. Either tie them to `COM− (45)` or set
+  `P2-15 = P2-16 = P2-17 = 0`.
+- ⚠⚠ **Zeroing `P2-17` disables the drive's own `EMGS` input.** Not a safety downgrade here
+  only because this machine never used it — the E-stop cuts the motor power path ahead of the
+  drive. It is a **recorded decision**, not a commissioning shortcut.
+
+### 9.5 `CN1` / `CN2` pin numbers — what is held and what is not
+
+Asked for by the owner 2026-09-26. Collected here so it is in one place rather than spread
+across §3 and §6.
+
+**`CN1`, pulse and direction (MANUAL p. 3-34)**
+
+| pin | signal |
+|---|---|
+| 43 | `PULSE` |
+| 41 | `/PULSE` |
+| 36 | `SIGN` |
+| 37 | `/SIGN` |
+| 38 | `HPULSE` |
+| 46 | `HSIGN` |
+| 35 | `PULL HI_S` |
+
+**`CN1`, supply and common (MANUAL p. 3-74)** — `VDD` 17, `COM+` 11, `COM−` 45 / 47 / 49.
+
+**`CN1`, digital inputs (MANUAL p. 3-39, p. 3-45, p. 5-2)** — `DI1` 9 (`SON` by default),
+`DI6` 32 (`NL`), `DI7` 31 (`PL`), `DI8` 30 (`EMGS`).
+
+**`CN2`, encoder (MANUAL p. 3-10)** — five conductors, straight 1:1, core 1 to core 1:
+
+| pin | signal | colour |
+|---|---|---|
+| 1 | `T+` | white |
+| 4 | `T−` | white/red |
+| 7 | `DC +5V` | brown |
+| 8 | `GND` | blue |
+| 9 | shield | — |
+
+Pins 2, 3, 5, 6 Reserved. ⚠ A two-wire serial link, not the `A`/`B`/`Z` quadrature pairs of
+the old motor — **the old encoder cable cannot be reused even conductor by conductor.**
+
+⚠⚠ **Not held: the `OA` / `/OA` / `OB` / `/OB` / `OZ` / `/OZ` / `OCZ` pin numbers.** §3.12.5's
+`CN1` block (p. 3-74) confirms those signals **exist** on `CN1`; their pin numbers have never
+been read out of p. 3-34 into this repo, and the owner's Delta manual is **no longer on the
+session container** (only the `PS100` and `ZMC304X` PDFs survive).
+
+⚠ **They are deliberately not filled in from general knowledge of the series.** §6.2 records
+the seller giving pin numbers twice, calling them "exactly the pins I gave you before", with
+the two messages contradicting each other on pins 43 and 36 and all four `PULSE`/`SIGN`
+assignments inverted relative to the manual. A guessed pin number on a pulse input destroys
+hardware. **Re-read p. 3-34 before anything is wired to those pins.**
+
+### 9.6 The wiring recipe, for when the drives arrive
+
+From §3, MANUAL option `C3-1` (p. 3-45) — open-collector NPN using the drive's own 24 V, which
+matches the gantry board's outputs as §3 establishes them (common positive, controller sinks):
+
+| do | pins |
+|---|---|
+| jumper inside the drive | `VDD (17)` → `PULL HI_S (35)` |
+| board's *pulse−* output | → `/PULSE (41)` |
+| board's *direction−* output | → `/SIGN (37)` |
+| board's signal ground | → `COM− (45)` |
+| servo-on | `DI1 SON (9)` → `COM− (45)`, with `VDD (17)` → `COM+ (11)` |
+
+`PULSE (43)` and `SIGN (36)` stay **unconnected** in this option. Screened cable, screen landed
+at the drive. `P1-00` defaults to `0x0002` = pulse + symbol, which is what the board emits.
+
+⚠ Open-collector caps the rate at **200 kpps** (MANUAL p. 11-1); line driver gives 500 kpps but
+needs a differential source the gantry board does not have.
+
+⚠ **Standing residuals, because this is a safety-relevant path:** single-channel safety wiring,
+no external device monitoring, no guard interlock, and **the E-stop needs a person** — nothing
+stops this machine automatically except software that may itself have failed. Racking is
+undetected on every topology described above.
+
+
+## ✓✓ 10. The Delta catalogue, read — `CN1` complete, and a `CN2` correction — 2026-09-26
+
+Source: `DELTA_IA-ASDA_ASDA-A2_C_EN_20230214.pdf`, Delta's own ASDA-A2 catalogue, 72 pp.,
+dated 2023-02-14, supplied by the owner. Page numbers below are the **printed** page numbers.
+
+This closes §9.5's "not held" list. Every pin here is read off Delta's wiring diagrams, not
+recalled: the `CN1` block is rendered four times — **p. 31 Position (PT) Control Mode**,
+p. 32 (PR), p. 34 (S) and p. 35 (T) — identically each time.
+
+⚠ **p. 31 is the page that matters for this machine**: PT is pulse-command input, which is
+what the vendor gantry board emits.
+
+### 10.1 `CN1` — the complete block (catalogue pp. 31–35)
+
+**Pulse command input**
+
+| pin | signal | | pin | signal |
+|---|---|---|---|---|
+| 43 | `PULSE` | | 41 | `/PULSE` |
+| 36 | `SIGN` | | 37 | `/SIGN` |
+| 38 | `HPULSE` | | 29 | `/HPULSE` |
+| 46 | `HSIGN` | | 40 | `/HSIGN` |
+| 35 | **`PULL HI_S`** | | | |
+
+✓ The open-collector NPN option box on p. 31 shows exactly the recipe §3 already carried:
+`VDD 17` → `Pull-hi_S 35`, controller into `/PULSE 41` and `/SIGN 37`, ground to `COM− 45`,
+**"Max. input pulse frequency is 200 kpps"** printed on the diagram itself.
+
+⚠ The two **line-driver** option boxes on the same page carry Delta's own warning:
+*"It requires 5V power supply only. Never apply a 24V power supply."* That is the line-driver
+path, not the open-collector one this machine uses — but it is the sentence to remember if
+anyone proposes switching to line driver later.
+
+**Supply and common**
+
+| pin | signal |
+|---|---|
+| 17 | `VDD` (drive's internal 24 V) |
+| 11 | `COM+` |
+| 45, 47, 49 | `COM−` |
+| 12, 13, 19 | `GND` |
+
+**Digital inputs — ⚠ the defaults differ between control modes**
+
+| pin | PT mode (p. 31) | PR mode (p. 32) |
+|---|---|---|
+| 9 | `DI1` = **`SON`** | `DI1` = `SON` |
+| 10 | `DI2` = `CCLR` | `DI2` = `CTRG` |
+| 34 | `DI3` = `TCM0` | `DI3` = `POS0` |
+| 8 | `DI4` = `TCM1` | `DI4` = `POS1` |
+| 33 | `DI5` = `ARST` | `DI5` = `ARST` |
+| 32 | `DI6` = **`NL`** | `DI6` = `NL` |
+| 31 | `DI7` = **`PL`** | `DI7` = `PL` |
+| 30 | `DI8` = **`EMGS`** | `DI8` = `EMGS` |
+
+⚠⚠ `DI6` / `DI7` / `DI8` are contact-B — an **open** input is an alarm (§3, MANUAL p. 3-39,
+p. 5-2). This machine's limit switches are read by the gantry board, so all three float and the
+drive alarms at power-up. Tie them to `COM− (45)` or set `P2-15 = P2-16 = P2-17 = 0`.
+⚠ Zeroing `P2-17` disables the drive's own `EMGS` input — a **recorded decision**, not a
+commissioning shortcut. See `SAFETY-RESIDUALS.md` 2026-09-26.
+
+**Digital outputs**
+
+| function | `+` pin | `−` pin |
+|---|---|---|
+| `DO1` `SRDY` | 7 | 6 |
+| `DO2` `ZSPD` | 5 | 4 |
+| `DO3` `HOME` | 3 | 2 |
+| `DO4` `TPOS` | 1 | 26 |
+| `DO5` `ALRM` | 28 | 27 |
+
+Max output current 3 A, voltage 50 V (printed on the diagram).
+
+**✓✓ Encoder pulse output — the pins §7 and §9.5 could not cite**
+
+| signal | pin | | signal | pin |
+|---|---|---|---|---|
+| `OA` (A phase) | **21** | | `/OA` | **22** |
+| `OB` (B phase) | **25** | | `/OB` | **23** |
+| `OZ` (Z phase) | **50** | | `/OZ` | **24** |
+| `OCZ` (Z open collector) | **48** | | `GND` | **13** |
+
+⚠⚠ **This closes the citation, not the residual.** §9.1 records why: the mechanism §7 proposed
+routes these into the **`ZMC`'s** `EA±`/`EB±`/`EZ±` inputs, and the `ZMC` was removed from this
+machine on 2026-09-26. The vendor gantry board has **no encoder inputs**. **Racking remains
+undetected.**
+
+**Analogue**
+
+`V-REF` 42, `T-REF` 18, `GND` 13 / 44, `MON1` 16, `MON2` 15.
+
+### ⚠⚠ 10.2 `CN2` — correcting this repo's own table
+
+§3 has carried a `CN2` encoder pin table since 2026-09-18, cited to "MANUAL p. 3-10". The
+catalogue contradicts it on **three of five pins**, in four independent diagrams.
+
+| signal | ✗ this repo, 2026-09-18 | ✓ Delta catalogue pp. 31–35 | wire colour |
+|---|---|---|---|
+| `T+` | pin 1 | **pin 5** | Blue |
+| `T−` | pin 4 | pin 4 ✓ | Blue/Black |
+| `+5V` | pin 7 | **pins 14, 16** | Red / Red & White |
+| `GND` | pin 8 | **pins 13, 15** | Black / Black & White |
+| — | shield at 9 | pins 7 and 9 shown **unused** | — |
+
+**The catalogue's table is taken as correct** and supersedes the earlier one: it is Delta's own
+published document, carries wire colours, and is rendered four times identically, against a
+single reading of a manual page that is **no longer available on this session's container**.
+
+⚠ Both readings are kept above rather than one silently replaced. A pin table that changed
+without explanation is precisely what this project's standing rule about `⚠` notes exists to
+prevent — and the earlier entry was not wrong about the thing that matters most, which is that
+the link is **two-wire serial, not `A`/`B`/`Z` quadrature**, so *"the old encoder cable cannot
+be reused even conductor by conductor"* still holds.
+
+⚠⚠ **Nothing on this machine is to hand-solder a `CN2`.** `+5V` landing on the wrong pin
+destroys the motor's encoder, which costs more than the drive. §10.4 has the part number for
+the ready-made cable.
+
+### ✓ 10.3 The motor decoded — `ECMA-C20604RS`
+
+The catalogue's naming note (repeated on pp. 20–29, item 4) reads: *"The boxes in the model
+names are for encoder resolution types (`1`: Incremental encoder, 20-bit; `2`: Incremental
+encoder, 17-bit; `A`: Absolute type)."*
+
+`ECMA-C` **`2`** `0604` **`R`** `S` therefore decodes as:
+
+| field | value | meaning |
+|---|---|---|
+| encoder | `2` | **incremental, 17-bit** — 131 072 counts/rev |
+| brake | `R` | no brake, with oil seal (already recorded, §6) |
+
+✓ **Incremental confirms no battery box is needed**, which §3 already stated, and it selects
+the *incremental* encoder cable in §10.4 rather than the absolute one.
+
+⚠ It also sharpens §3c rather than changing it. §3c's argument was that the old motor's
+2500 ppr encoder already resolved ~1 µm at the screw, ten times finer than the host's 10 µm
+command step, so the servos were not the source of the imprecision. A 17-bit encoder on a
+10 mm lead resolves **~0.08 µm**. The new motor is ~13× finer again, against the same 10 µm
+command step. **That strengthens §3c's conclusion: the bottleneck is upstream of the servo.**
+
+### ✓ 10.4 Parts for `ASD-A2-0421-L` + `ECMA-C20604RS` (catalogue p. 61)
+
+The catalogue's combination table lists, under *400 W Servo Drive and 400 W Low Inertia Servo
+Motor* (`ASD-A2-0421-` with `ECMA-C□0604□S`):
+
+| item | part number |
+|---|---|
+| Power cable, **without** brake | `ASD-ABPW0003` (3 m) / `ASD-ABPW0005` (5 m) |
+| Power connector, without brake | `ASDBCAPW0000` |
+| **Incremental encoder cable** | **`ASD-ABEN0003`** (3 m) / `ASD-ABEN0005` (5 m) |
+| Encoder connector | `ASD-ABEN0000` |
+| Absolute encoder cable (not ours) | `ASD-A2EB000X` |
+
+✓ `R` = no brake, so the **without-brake** power cable is the right one.
+
+**`CN1` accessories** (catalogue pp. 42 and 59):
+
+| item | part number | note |
+|---|---|---|
+| I/O signal connector, `CN1` | `ASD-CNSC0050` | the bare 50-pin connector kit — still hand-wiring |
+| **`CN1` I/O connector unit** | **`ASD-IF-SC5020`** | ✓ breakout to a **screw terminal block**, 0.5 m cable included |
+
+✓✓ **`ASD-IF-SC5020` is the answer to "should the technician hand-solder `CN1`?"** — it brings
+the pins out to screw terminals, so the seven wires this machine needs are screwed down instead
+of soldered onto a 50-pin high-density connector. ⚠ Its own terminals are numbered
+independently of `CN1` (its drawing on p. 60 shows `PIN1:VDD`, `PIN11:PULL_HI_PS`,
+`PIN12:/PULSE`, `PIN14:/SIGN`, `PIN3:COM−`, `PIN4:DI1−` …), so **the two numbering schemes must
+not be mixed**. If this unit is bought, wire to *its* numbers, not to `CN1`'s.
+
+### 10.5 ⚠ What is still not settled by this document
+
+- **The 5 V / 24 V question at the vendor board.** §9.3 — still the blocking measurement, and
+  the catalogue cannot answer it because it is a fact about the other end of the wire.
+- **`P1-44` / `P1-45`**, the electronic gear ratio. The catalogue is a selection guide; the
+  parameter chapter is in the user manual, which is not on this container.
+- **The rated-speed / lead arithmetic.** Unchanged and still needs a ruler (§8.3, `CLAUDE.md`).
+
+⚠ **Standing residuals, because this is a safety-relevant path:** single-channel safety wiring,
+no external device monitoring, no guard interlock, and **the E-stop needs a person** — nothing
+stops this machine automatically except software that may itself have failed. Racking is
+undetected on every topology currently described here, and `Y1`/`Y2` must carry identical gear
+ratios.
+
+
+## ⚠⚠ 11. Motion moves to the `ZMC` — and §9.6's wiring recipe is now the wrong one — 2026-09-26
+
+Owner: *"برد کارخونه رو دیگه مهم نیست چون می‌خوایم فرمان رو به `ZMC` بسپریم."* Logged in
+`SAFETY-RESIDUALS.md` (2026-09-26, fourth entry) ahead of this section.
+
+⚠ **Stated direction, not fitted hardware.** The `ZMC304X-1` was removed from this machine
+earlier the same day (§8.1) and has not been refitted. §9.2's topology table gains its third
+column back.
+
+### ⚠⚠ 11.1 Stop: the open-collector recipe in §9.6 no longer applies
+
+§9.6 gave MANUAL option `C3-1` — open-collector NPN off the drive's own 24 V — because the
+**vendor gantry board** was the pulse source and §3 establishes its outputs as common-positive
+with the controller sinking. That premise is gone.
+
+The `ZMC304X-1` emits **5 V differential line driver**, on two independent sources:
+
+- the `ZMC` manual §2.2.8.2: *"脉冲输出有四个端子：`PUL+`、`PUL−`、`DIR+`、`DIR−`"* and
+  *"控制器 5V 脉冲轴和编码器接口采用内部电源"* (`MOTION-CONTROLLER-SELECTION.md` §7)
+- the seller, asked directly whether the output was 5 V differential or 24 V open collector:
+  **`5V的`** (§8)
+
+And Delta's catalogue p. 31 prints, on both line-driver option boxes:
+***"It requires 5V power supply only. Never apply a 24V power supply."***
+
+✓✓ **These match exactly.** A `ZMC` 5 V line driver into Delta's line-driver input is the
+pairing both documents describe, and it is strictly better than the recipe it replaces:
+
+| | §9.6 open-collector (vendor board) | §11.2 line driver (`ZMC`) |
+|---|---|---|
+| max pulse rate | **200 kpps** (catalogue p. 31) | **500 kpps** (MANUAL p. 11-1) |
+| `PULL HI_S 35` jumper | required | **not used** |
+| level converter | ⚠ needed if the board is 5 V | **not needed** |
+| pins used | `/PULSE 41`, `/SIGN 37` only | all four |
+
+⚠ **The open-collector instructions handed to the technician on 2026-09-26 are superseded by
+§11.2 and must not be wired.** They are kept in §9.6 as the recipe for the vendor-board
+topology, which is still the topology the machine is in today.
+
+### ✓ 11.2 `ZMC304X-1` DB26 → Delta `ASD-A2-0421-L` `CN1`, line driver
+
+`ZMC` pins from `MOTION-CONTROLLER-SELECTION.md` §11 (DB26 table); Delta pins from §10.1
+(catalogue p. 31).
+
+| `ZMC` DB26 | signal | → | Delta `CN1` | signal |
+|---|---|---|---|---|
+| **23** | `PUL+` | → | **43** | `PULSE` |
+| **11** | `PUL−` | → | **41** | `/PULSE` |
+| **9** | `DIR+` | → | **36** | `SIGN` |
+| **22** | `DIR−` | → | **37** | `/SIGN` |
+| 10 / 20 / 24 | `GND` | → | `COM− 45` | signal ground |
+
+⚠ The `ZMC` manual's red note, printed twice: *"如果接了高速差分脉冲口或者编码器必须把控制器
+24 脚 `GND` 和 …"* — when the high-speed differential port **or the encoder** is used, the
+controller's pin-24 `GND` must be tied to the drive side. Both are used here.
+
+⚠ §2.2.8.2 also advises *"速度满足要求时优先使用低速差分脉冲口"* — prefer the **low-speed**
+differential port where the speed allows. At the migrated 100 pulses/mm it does.
+
+⚠ `ZMC` DB26 pin 7 (`+5V`) and pin 14 (`0VCC`, a +24 V **output**) are supplies, not signals.
+**Neither is used in this wiring**, and pin 14 in particular must not reach a 5 V input.
+
+**Servo enable:** `ZMC` DB26 pin 3 is `OUT12-17 / ENABLE`, which the manual recommends for
+drive enable, into Delta `DI1 SON (9)` with `VDD 17` → `COM+ 11`. ⚠ `DI6 (32)` / `DI7 (31)` /
+`DI8 (30)` remain contact-B and still float — §9.4 and §10.1 unchanged.
+
+**Encoder feedback — the reason this topology matters:**
+
+| Delta `CN1` | signal | → | `ZMC` DB26 |
+|---|---|---|---|
+| 21 / 22 | `OA` / `/OA` | → | 17 / 4 (`EA+` / `EA−`) |
+| 25 / 23 | `OB` / `/OB` | → | 18 / 5 (`EB+` / `EB−`) |
+| 50 / 24 | `OZ` / `/OZ` | → | 19 / 6 (`EZ+` / `EZ−`) |
+
+✓✓ This is what makes **racking detectable** — see `SAFETY-RESIDUALS.md` 2026-09-26 (fourth).
+⚠ It is a plan, not a protection: nothing is wired and no comparison threshold is chosen.
+
+### ⚠ 11.3 The measurement that survives the change
+
+§9.3 made the pulse-header voltage blocking. The *question* changes — the source is now the
+`ZMC`, not the vendor board — but it does not disappear:
+
+**Meter on DC, `ZMC` DB26 pin 23 (`PUL+`) to pin 24 (`GND`).** Under 5 V → wire as §11.2.
+Near 24 V → stop; the documents are wrong and a level converter is needed.
+(`MOTION-CONTROLLER-SELECTION.md` §14 already carries this step.)
+
+✓ It is now a *confirmation* rather than an unknown: two independent sources say 5 V, where the
+vendor board had none.
+
+### ⚠⚠ 11.4 Four jobs the vendor board is still doing
+
+`CLAUDE.md`'s controller table gives `192.168.1.116:1000` five jobs — **X, Y, the feeders, the
+conveyor and its clamp, and the vacuum pump.** This decision moves one of the five.
+
+| load | count | source |
+|---|---|---|
+| feeder positions | **80** | `smt-contract/src/migration.rs`, `fdsj.txt` |
+| conveyor rails | 3 | `conveyor.rs` (前段进板 / 贴片段传板 / 后段送板) |
+| clamp cylinder | 1 | `udp-protocol.md` §10.21 (`10182k` / `10182q`) |
+| vacuum pump | 1 | `10188q` / `10188k` |
+| rail-width motor | 1 | `10<±mm×400>B` |
+
+Against the `ZMC304X-1`: **4 pulse axes, `IN0`–`IN23` (24 inputs), `OUT0`–`OUT11` (12
+outputs)**, with per-axis outputs the manual restricts to enable (*"轴内输出只能做使能"*).
+
+**80 feeders do not fit in 12 outputs**, and the conveyor, clamp and pump come after them.
+
+⚠ Raised as an open question, not as an objection. For **motion** this decision is
+well-supported and unlocks two residuals. But *"the vendor board no longer matters"* cannot
+hold for the whole machine unless something else drives the feeders, and nothing in this repo
+identifies what. **Until answered, the gantry board stays in the architecture** — with its
+standing note that a stop over one link does not reach the other board.
+
+### ⚠ 11.5 What becomes this project's problem
+
+If the `ZMC` commands X/Y, three things the vendor firmware did silently become ours:
+
+- **Homing.** Including the **initial stop position** and the homing speeds, which
+  `udp-protocol.md` §10.37 identified in the vendor's ok-handshake parameter push — the leading
+  explanation for the owner's original *"the gantry used to stop at the beginning and now does
+  not."* ⚠ That explanation becomes **moot for motion**: the push targeted the vendor board.
+  The behaviour it produced is now ours to implement.
+- **Travel limits.** The switches must reach the `ZMC`'s inputs, and something must act on
+  them. See `SAFETY-RESIDUALS.md` — the inputs exist; nothing reads them yet.
+- **`Y1`/`Y2` coordination.** §12 records `Y` as two independent axes on a `-1` that cannot
+  interpolate, with a 1:1 electronic cam as the fallback. ⚠⚠ Identical gear ratios remain
+  mandatory regardless — `P1-44`/`P1-45` byte-identical on both Delta drives.
+
+⚠ **Standing residuals, because this is a safety-relevant path:** single-channel safety wiring,
+no external device monitoring, no guard interlock, and **the E-stop needs a person** — nothing
+stops this machine automatically except software that may itself have failed. Racking is
+undetected today and travel limits are unenforced at both ends of the chain.
+
+
+## ✓ 12. The split, settled — three controllers, by design — 2026-09-26 (owner)
+
+Owner: *"فیدرها و مکش‌ها قرار شد روی برد کارخونه بمونه، فقط گانتری و محورها بیاد روی `MC`."*
+Logged in `SAFETY-RESIDUALS.md` (2026-09-26, fifth entry) ahead of this section.
+
+✓✓ **§11.4's open question is closed, and closed favourably.** The 80-feeder / 12-output
+arithmetic never arises, because the feeders were never going to the `ZMC`. Each controller
+keeps what it is actually suited to:
+
+| controller | link | owns | why it fits |
+|---|---|---|---|
+| `ZMC304X-1` | its own | **X, Y1, Y2** | 4 pulse axes, encoder inputs, 24 DI |
+| vendor gantry | `192.168.1.116:1000` | feeders (80), conveyor + clamp, vacuum pump, rail width | already has the output count and the tuned firmware |
+| vendor head | `192.168.2.116:2000` | 12 Z lifts, 12 rotations, 24 valves, purge | unchanged |
+
+⚠ **Stated direction, not fitted.** The `ZMC` is out of the machine as of §8.1 and has not been
+refitted; the drives are `PS100` on the vendor board today.
+
+### ⚠⚠ 12.1 The rewiring hazard, because this is the week it can happen
+
+On 2026-09-26 the drives were wired **back to the vendor gantry board**. That board's X / Y1 /
+Y2 pulse headers remain, its firmware still believes it owns three axes, and `udp-protocol.md`
+records live datagrams that command them.
+
+**Remove the vendor board's pulse wiring before connecting the `ZMC`, not after.**
+
+- Electrically: `MOTION-CONTROLLER-SELECTION.md` §10 — *two line drivers on one differential
+  pair is an electrical fault.*
+- Logically: a stale code path, the vendor Windows app, or a hand-typed datagram to `:1000`
+  would command an axis the `ZMC` is also commanding.
+- ⚠ §3d records that the control cables were **cut** and that unlabelled bundles make X / Y1 /
+  Y2 indistinguishable. **Label both the old and the new bundles with their axis.**
+
+**Disconnect, label, then wire.**
+
+### ✓ 12.2 Consequences that resolve
+
+- **The `ZMC`'s fourth axis is genuinely spare.** §5 earmarked it for the rail-width motor;
+  the rail width stays on the gantry board (`10<±mm×400>B` to `:1000`, §10.29), so the axis is
+  free. ⚠ Don't spend it without a reason — it is also the only headroom this controller has.
+- **§10.37's ok-handshake parameter push splits in two.** Its *motion* half — the initial stop
+  position `51…S` / `52…S` and the homing speeds — becomes **moot**, because that board no
+  longer moves the gantry. Its *link-up* half does not: `ok` is still how `:1000` announces
+  itself (§10.38), and the feeders, conveyor and pump are still reached over that link.
+  ⚠ Whether the board needs the push at all when only its non-motion functions are used is
+  **untested** and should not be assumed either way.
+- **Homing and the initial stop position are now unambiguously this project's problem**, on the
+  `ZMC`. §11.5 stated this conditionally; it is now unconditional. ⚠ The owner's original
+  report — *"the gantry used to stop at the beginning and now does not"* — stops being a
+  question about a missing datagram and becomes a feature to implement.
+
+### ⚠ 12.3 What still has to be answered
+
+1. ⚠⚠ **Meter `ZMC` DB26 pin 23 (`PUL+`) to pin 24 (`GND`).** Under 5 V → wire per §11.2.
+   Near 24 V → stop. Two documents say 5 V; neither is this unit.
+2. ⚠⚠ **`P1-44` / `P1-45` against a ruler**, per axis, and **byte-identical on `Y1` and `Y2`**.
+   Nothing detects racking today.
+3. **Where do the X / Y limit and home switches terminate?** They currently reach the vendor
+   gantry board. With motion on the `ZMC`, they have to reach the `ZMC`'s `IN0`–`IN23` instead —
+   a rewire nobody has scoped, and the precondition for closing
+   `NoControllerSideTravelLimit`.
+4. **How does a stop reach three controllers?** See `SAFETY-RESIDUALS.md` — `smt-contract`'s
+   arm gate is per-command, not per-link, and nothing models "two of three accepted the stop".
+
+⚠ **Standing residuals, because this is a safety-relevant path:** single-channel safety wiring,
+no external device monitoring, no guard interlock, and **the E-stop needs a person** — now the
+only thing that reaches all three controllers. Racking is undetected and travel limits are
+unenforced at both ends of the chain.
+
+
+## ✓ 12.4 The cables are bought pre-terminated — the build sheet — 2026-09-26 (owner)
+
+The owner bought two ready-made assemblies rather than hand-soldering, which retires §10.4's
+concern entirely:
+
+| assembly | code | goes to |
+|---|---|---|
+| 伺服 I/O 控制线, **50 芯满焊点**, SCSI 50-pin | `SCSI50-I/O-*-L` | Delta `CN1` |
+| 伺服 I/O 控制线, **20 芯满焊点**, SCSI 20-pin 公头 | `SCSI20-I/O-*-L` | Delta `CN2` |
+
+Both are double-shielded, 0.5–5 m, connector on one end and **numbered ferrules (号码管) on the
+flying-lead end**, one per pin. The product note on both: 《按照图纸接对应的号码管，需短接的脚位
+直接连在一起》 — *wire the numbered sleeve to what the drawing says, and join pins that need
+shorting directly.* So every wire carries its own `CN1`/`CN2` pin number and no pin has to be
+identified by position.
+
+✓✓ **The 20-pin `CN2` cable independently corroborates §10.2's correction.** The table this repo
+carried until today put `CN2` on five conductors at pins 1/4/7/8/9 — a **9-pin** connector.
+Delta's catalogue puts `+5V` at 14/16 and `GND` at 13/15, which requires at least sixteen. The
+part the owner was sold for a Delta `CN2` is a **20-pin SCSI**. The catalogue's reading is the
+one the physical connector agrees with.
+
+### The wire list — Delta `ASD-A2-0421-L` on the `ZMC`, line driver (§11.2)
+
+⚠ This is the **`ZMC` topology** (§11/§12), not the vendor-board topology of §9.6. Only the
+wires below are used; **every other ferrule is cut back and insulated individually** — fifty
+loose conductors behind a drive is its own hazard.
+
+**`CN1` — motion**
+
+| `CN1` ferrule | signal | to |
+|---|---|---|
+| **43** | `PULSE` | `ZMC` DB26 **23** `PUL+` |
+| **41** | `/PULSE` | `ZMC` DB26 **11** `PUL−` |
+| **36** | `SIGN` | `ZMC` DB26 **9** `DIR+` |
+| **37** | `/SIGN` | `ZMC` DB26 **22** `DIR−` |
+| **45** | `COM−` | `ZMC` DB26 **24** `GND` |
+
+⚠ The `ZMC` manual's twice-printed red note: when the differential pulse port **or the encoder**
+is used, controller pin-24 `GND` must be tied to the drive side. Both are used here, so the
+`45`↔`24` tie is mandatory, not optional.
+
+**`CN1` — encoder feedback (this is what makes racking detectable)**
+
+| `CN1` ferrule | signal | to |
+|---|---|---|
+| **21** / **22** | `OA` / `/OA` | `ZMC` DB26 **17** / **4** |
+| **25** / **23** | `OB` / `/OB` | `ZMC` DB26 **18** / **5** |
+| **50** / **24** | `OZ` / `/OZ` | `ZMC` DB26 **19** / **6** |
+
+**`CN1` — enable and the contact-B inputs**
+
+| `CN1` ferrule | signal | to |
+|---|---|---|
+| **17** | `VDD` (internal 24 V) | joined to **11** |
+| **11** | `COM+` | joined to **17** |
+| **9** | `DI1` `SON` | ⚠ see below |
+| **32** / **31** / **30** | `DI6 NL` / `DI7 PL` / `DI8 EMGS` | joined to **45** `COM−`, **or** `P2-15 = P2-16 = P2-17 = 0` |
+
+⚠⚠ **`DI1 SON` is the one line this repo cannot specify yet.** Enabling it means pulling pin 9
+to `COM− 45`, so it needs a **sinking (NPN) output** from the `ZMC` (DB26 pin 3,
+`OUT12-17 / ENABLE`). **Whether the `ZMC`'s outputs are NPN or PNP is not recorded anywhere in
+this repo** — §7's DB26 table names the pin's function, not its type. Meter it, or read it out
+of the `ZMC` manual, before wiring.
+
+⚠⚠ **Do not hardwire `9` to `45` "just to get it running."** That permanently energises a
+gantry servo with no controller in the path — the same hazard as `PA53 = 1` on a `PS100`, and
+on a machine with **no controller-side travel limits, no guard interlock, and an E-stop that
+needs a person** (`SAFETY-RESIDUALS.md`). Enable belongs to the controller.
+
+### ⚠ `CN2` covers the drive end only
+
+The `SCSI20` assembly terminates `CN2` at the **drive**. The **motor** end is the `ECMA`
+encoder connector, which this cable does not carry.
+
+| `CN2` ferrule | signal | colour (catalogue) |
+|---|---|---|
+| **5** | `T+` | Blue |
+| **4** | `T−` | Blue/Black |
+| **14**, **16** | `+5V` | Red / Red & White |
+| **13**, **15** | `GND` | Black / Black & White |
+
+Pins 7 and 9 are shown unused; the rest are unused.
+
+⚠ Either buy `ASD-ABEN0003` complete (§10.4) and skip this cable for `CN2`, or join this cable
+to the motor's own encoder lead **colour to colour** using the catalogue's colours above. ⚠⚠
+`+5V` onto a data pin destroys the encoder, which costs more than the drive — so whichever
+route is taken, **ring the joins out with a meter before the drive is powered.**
+
+⚠ **Standing residuals, because this is a safety-relevant path:** single-channel safety wiring,
+no external device monitoring, no guard interlock, and **the E-stop needs a person** — the only
+thing that reaches all three controllers. Racking is undetected and travel limits are
+unenforced at both ends of the chain.
+
+
+## ✓✓ 13. Is `-M` equivalent to `-L`? — the model-type table, read column by column — 2026-09-26
+
+Owner: *"`ASD-A2-0421-M` این با `L` برابره؟"* Asked before a third drive purchase, so it is
+answered from the table rather than from recollection — the `-F` episode (§6.2) is what that
+caution is for.
+
+Source: Delta's ASDA-A2 catalogue **p. 13, *Model Explanation*** — the same table the owner's
+manual carries at p. 1-6, and which §6.2 already quoted for the `F` row.
+
+| Type | RS-485 (CN3) | Full-closed (CN5) | Ext. DI (CN7) | EtherCAT | CANopen | DMCNET | Analog | **Pulse input port** | PR params | E-CAM |
+|---|---|---|---|---|---|---|---|---|---|---|
+| **L** | ○ | ○ | X | X | X | X | ○ | **○** | ○ | X |
+| U | ○ | ○ | ○ | X | X | X | ○ | ○ | ○ | ○ |
+| E | X | X | ○ | ○ | X | X | X | **X** | ○ | X |
+| F | ○ | ○ | X | X | X | ○ | X | **X** | ○ *2 | X |
+| **M** | ○ | ○ | X | X | **○** | X | ○ | **○** | ○ | **○** |
+
+### ✓✓ `-M` is a strict superset of `-L`
+
+Compared column by column, `M` matches `L` on **every** column this project uses and adds two:
+
+| column | `L` | `M` | matters here? |
+|---|---|---|---|
+| **Pulse input port** | ○ | **○** | ✓✓ **the decisive one** — this is the column that reads `X` on `-F` and killed it |
+| RS-485 (CN3) | ○ | ○ | ✓ the diagnostic channel; **`L` already has it**, so `M` adds nothing here |
+| Full-closed (CN5) | ○ | ○ | linear-scale option, same on both |
+| Analog voltage | ○ | ○ | unused |
+| PR parameters | ○ | ○ | unused — this machine runs PT |
+| Ext. DI (CN7) | X | X | same |
+| EtherCAT / DMCNET | X | X | same |
+| **CANopen** | X | **○** | ⚠ a genuine addition, and **not needed** — the `ZMC` commands by pulse |
+| **E-CAM** | X | **○** | ⚠ *"E-CAM can only be used in PR mode"* (note 3). This machine runs **PT**, so it is **unusable here** |
+
+**So: yes. `-M` has every capability this project needs, and nothing `-L` has is missing from
+it.** Both additions are real but neither is reachable from the topology this project has
+chosen — a fair summary is *"`-M` costs nothing in capability and buys nothing we can use."*
+
+✓ This agrees with what §6.2 already recorded from the owner's manual p. 1-6 while examining
+the `F` row: *"Pulse Input = `X` … `○` for `L`, `U` and `M`."* **Two independent documents, the
+manual and the catalogue, both put `M` in the pulse-capable group.**
+
+### ⚠ The one real caveat: `-M` may ship in CANopen mode
+
+`-M` sits in the catalogue's **Network Model** block alongside `-E` and `-F`, and §6.2 recorded
+from the manual p. 8-40 that `P1-01` (*Mode and Control Command*) has *"Default: `0x000C` (for
+EtherCAT models), `0x000B` (for DMCNET models), `0x0000` (for other models)"*, with `0x000B`
+being the DMCNET/CANopen row and `0x0000` being `PT`.
+
+⚠ **So an `-M` may arrive set to CANopen and refuse pulses until `P1-01` is set to `0x0000`
+and the drive is power-cycled** (`P1-01` is marked `●`, not effective until re-power).
+
+⚠⚠ **This is a parameter, not a hardware limit — which is exactly what makes it different from
+`-F`.** On an `-F` the pins do not exist: §6.2 found no `PULSE`, `SIGN`, `HPULSE`, `HSIGN` or
+`PULL HI` anywhere on its Communication Mode `CN1` block, with `DI1`–`DI4` reading *"Reserved"*.
+On an `-M` the table says the port is fitted; only the mode has to be selected.
+
+⚠ Note 2 (*"when applying communication mode (A2-E, -F, -M models), PR parameters can be read
+and written through DMCNET only"*) is about **PR** mode over the fieldbus. This machine runs
+**PT**, so it does not bite.
+
+### ✓ Prove it on the bench before trusting the table — the test already exists
+
+§6.2 designed a free test for the `-F` dispute. It applies unchanged, and this time a **pass**
+is the expected result:
+
+1. **Control power only** — 220 V on `L1C` / `L2C`. No motor, no main power, no `CN1` wiring.
+   ⚠ Still 220 V; treat it as live.
+2. Read **`P1-01`**. If it reads `0x000B`, set it to **`0x0000`** (`PT`), power-cycle, read
+   back. It should hold.
+3. Set **`P0-02 = 4`** — *input pulse number of pulse command* (manual p. 4-6).
+4. Jumper **`VDD (17)` → `PULL HI_S (35)`** and tap a wire between **`/PULSE (41)`** and
+   **`COM− (45)`**.
+5. **Watch the counter.** It moves ⇒ the drive takes pulses, and `-M` is settled for this
+   machine.
+
+⚠ This is the third drive purchase for this gantry. The table is good evidence and the test
+costs an afternoon; **do the test before the drives are mounted**, not after.
+
+⚠ **Standing residuals, because this is a safety-relevant path:** single-channel safety wiring,
+no external device monitoring, no guard interlock, and **the E-stop needs a person**. ⚠ Neither
+`-L` nor `-M` adds a safety function — `STO` is on `-E` and `-LN` only (§6.2's model matrix),
+and `-E` has no pulse input. **No drive this machine can use adds a safety function**, which
+has now been true of three separate drive families.
+
+---
+
+## ✓✓ 14. Single pulse or double pulse from the `ZMC`? — 2026-09-27 (owner)
+
+Owner, asked plainly: *"از طریق کنترلر `ZMC` تو درخواست تک پالس میفرستی یا دو پالس؟"* — does the
+command go out as **single pulse** (pulse + direction, 脉冲+方向) or **double pulse**
+(`CW`+`CCW`, 双脉冲)?
+
+**Answer: single pulse.** Checked from three independent places in this repo's own evidence, all
+agreeing, and one of the three makes the other option physically impossible.
+
+### 14.1 The `ZMC` hardware has no second pulse pair
+
+`ZMC304X/306X` hardware manual §2.2.8, the `DB26` axis-port pin table (transcribed in
+`MOTION-CONTROLLER-SELECTION.md` under *"The `DB26` axis pinout, from the factory manual"*, and
+quoted in §11.2 above) gives **exactly two signal pairs per axis**:
+
+| pin | signal | manual's own wording |
+|---|---|---|
+| **23** | `PUL+` | 伺服或步进**脉冲**输出 |
+| **11** | `PUL−` | 伺服或步进**脉冲**输出 |
+| **9** | `DIR+` | 伺服或步进**方向**输出 |
+| **22** | `DIR−` | 伺服或步进**方向**输出 |
+
+One pulse pair, one direction pair. **There is no second pulse output**, and a double-pulse
+scheme requires one — `CW`+`CCW` means two pulse trains, not a pulse train plus a level. The
+manual names these 脉冲输出 and 方向输出, not `CW`/`CCW`. So on this controller the question is
+settled by the connector, not by a setting.
+
+✓ This also confirms §11.2's wire map was already drawn for single pulse: `PUL+ → PULSE 43`,
+`DIR+ → SIGN 36` on a Delta `CN1`, and `PUL+ → PULS+ 5`, `DIR+ → SIGN+ 6` on a `PS100`.
+
+⚠ **`DIR±` must actually be wired.** With only `PUL±` connected the axis runs in one direction
+only — which presents as a fault and is not one. §12.4's build sheet carries both pairs; this is
+the reason they are both there.
+
+### 14.2 Both drive families already default to single pulse
+
+Neither drive needs a parameter change for this, which is worth stating because so little else
+on this machine has been free:
+
+| drive | parameter | factory default | means |
+|---|---|---|---|
+| `PS100` (fitted, §8.3) | `PA14` `位置指令脉冲输入方式`, range 0–3 | **`0`** | **脉冲+方向** ✓ |
+| Delta `-L` / `-M` (on exchange, §9) | `P1-00` (MANUAL p. 8-37) | **`0x0002`** | **pulse + direction** ✓ |
+
+On a `PS100`, `PA14 = 1` would be `CCW/CW` (double pulse) and `2` would be `A/B` quadrature;
+on a Delta, `P1-00 = 1` is `CW` + `CCW` and `0` is `AB` phase. **Neither is wanted, and neither
+is the default.** The `ZMC`'s output format and both drives' input defaults coincide.
+
+⚠ On the Delta this still depends on `P1-01` being the `PT` position mode — §13 records that an
+`-M` may ship in CANopen mode at `0x000B`. `P1-00` is meaningless until `P1-01` is `0x0000`.
+
+### ⚠⚠ 14.3 What is *not* confirmed: `ATYPE` on the `ZMC` side
+
+The terminals force single pulse; the **firmware still selects the format**, and this project
+has read `ATYPE = 7` off this unit without the table that decodes it.
+`MOTION-CONTROLLER-SELECTION.md`'s *"The console exists, and the controller answered"*
+(2026-09-21) already stands on this and is not softened here:
+
+> ⚠ `ATYPE = 7` is reported here as read, **not as understood** … an `ATYPE` that selects the
+> wrong pulse format (quadrature rather than pulse+direction, say) moves a motor in a way
+> nobody predicted.
+
+The `ATYPE` code table lives in the **ZBasic software manual**, which this repo does not hold.
+⚠ **No value is guessed here.** The `-F` episode is what that caution is for: four documents
+were needed to establish one letter's meaning, and inventing it would have cost three drives.
+
+**Ask the seller for the `ATYPE` table** — or, more narrowly, what `7` selects. It is one line
+of an answer and it gates the first commanded move.
+
+### ⚠⚠ 14.4 The safety consequence, restated because this is a motion path
+
+⚠⚠ **`ATYPE` must be identical on `Y1` and `Y2`.** Two sides of one gantry given two pulse
+formats is the same failure as two different gear ratios: the sides disagree, the gantry racks,
+and **nothing on this machine detects racking** (§3, and §9.1/§11 for why the encoder route is a
+plan rather than a protection). This joins `PA11` / `P1-44`-`P1-45` on the list of values that
+must be byte-identical across the two `Y` drives.
+
+⚠ And unchanged before any first motion command: **both `Y` couplings stay open** until the
+per-side direction check is done — `NoControllerSideTravelLimit` means nothing in software stops
+a wrong-direction move, and `PA20`'s factory `1` disables the drive's own limits too — and **a
+hand on the E-stop** for the first home with couplings closed. It is the only stopping mechanism
+this machine has, it is single-channel, and **it needs a person**.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person. This section reads manuals;
+it changes no hardware, so there is no `SAFETY-RESIDUALS.md` entry to precede it.
+
+---
+
+## ⚖ 15. The `NPN` and `ATYPE` answers, checked against the manuals — 2026-09-27
+
+The owner relayed two answers to §12.4's and §14.3's open questions. Both are checked here
+against the documents this repo holds rather than accepted. **One is confirmed, one is half
+right in the dangerous half, and one debugging instruction is built on a symptom that does not
+exist.**
+
+### ✓ 15.1 CONFIRMED — the `ZMC`'s general outputs are `NPN` (sinking)
+
+Claim: *the `ZMC304X`'s outputs are `NPN` (leakage type); when ON the pin is pulled to 0 V.*
+
+**Confirmed**, from the `ZMC304X/306X` hardware manual §2.2.5, the **输出电路** diagram: a MOS
+transistor whose source sits on **`EGND`** and whose drain is the `OUT` line, driven through an
+opto-coupler, with a freewheel diode up to **`E24V`**. The output **sinks the pin to `EGND`**.
+That is `NPN` / sinking / 漏型 — a low-side switch, load wired from +24 V down to the `OUT` pin.
+
+✓ **This closes §12.4's open question** and the third item of §12.3.
+
+⚠ One qualification on provenance: the word `NPN` **appears nowhere in the manual's text** — the
+finding is read off the circuit diagram, not off a sentence. Cited that way deliberately.
+
+⚠ The per-axis output (`DB26` pin 3, `OUT12-17/ENABLE`) carries the manual's own warning that it
+is **不带电流放大** — no current amplification — so its drive current is lower than `OUT0-11`'s.
+Check it against the `PS100` `DI` input current before relying on it for `SON`.
+
+### ⚠⚠ 15.2 WRONG in the dangerous half — the **pulse** outputs are not `NPN`
+
+The same claim extended `NPN` to *"the digital **and pulse** outputs"*. **The pulse outputs are
+not in that domain at all.** Manual §2.2.1, red note:
+
+> **`5V 轴和编码器接口采用内部电源，IO 采用外部电源`**
+
+`PUL±`/`DIR±` are a **5 V differential line driver** on the controller's *internal* supply —
+which is what the owner's meter read on 2026-09-26 — while `OUT0-11` sit in the *external* 24 V
+`IO` domain whose circuit §15.1 describes. They are two separate electrical domains and only
+one of them has a sink/source question.
+
+⚠⚠ **Why this matters more than a terminology quibble.** Read as `NPN`, `PUL±` invites an
+open-collector treatment with a pull-up to 24 V. A `PS100`'s `PULS±`/`SIGN±` inputs are
+**destroyed above 5 V** (`MOTION-CONTROLLER-SELECTION.md` §4.4.3). The correction to pass on:
+**脉冲口是 5V 差分，不是 NPN，绝对不能接 24V。**
+
+### ⚠⚠ 15.3 The `COM`/`E0V` recipe — pin numbers right, and it walks into a damage warning
+
+Claim: for an `NPN` controller, tie `COM` (pin 16) to +24 V and `E0V` (pin 43) to system 0 V.
+
+✓ **The pin numbers are correct** (`PS100` manual p. 27): `COM` 16, `E0V` 43, `E24V` 44. ✓ And
+so is the premise — p. 27 states `COM 端为共阳或共阴接口，输入电平为 12V-24V`, so the drive
+genuinely accepts either polarity.
+
+⚠⚠ **But p. 36 carries an explicit damage warning the recipe omits:**
+
+> **`切勿将上位装置的 GND 端子与伺服驱动器 E0V 端子相连接，否则将损坏机器。`**
+> *Never connect the host device's `GND` terminal to the servo drive's `E0V` terminal, or the
+> machine will be damaged.*
+
+p. 42 shows what that `COM`/`E0V` pairing is actually for: an **external** 24 V supply —
+external `+24V` → pin 16, external `0V` → pin 43. `E0V` is that supply's return, not a signal
+ground to be bonded to the controller. Read "system 0 V" as the `ZMC`'s `EGND` and the
+instruction lands on the warning.
+
+✓ **The route that avoids it:** take 24 V from the `ZMC`'s own **`DB26` pin 14 `OVCC`**, which
+the manual labels `+24V 输出（建议仅供伺服 IO）` — recommended for exactly this. Isolation is
+kept and no grounds are bonded. The drive's own isolated `E24V 44` / `E0V 43` pair (20–28 V,
+**100 mA max**) is the alternative.
+
+⚠ **Pin correction to §12.4, which was written for the Delta.** On a `PS100`, `DI1 SON` is
+**pin 20** with `COM` **pin 16** (p. 27, `DI1 20 伺服使能`). Pin 9 is the **Delta** `CN1`'s `DI1`.
+With `PS100` fitted, §12.4's wire list is the wrong list — it is the Delta's.
+
+⚠ The parameters are `PA14` and `PA80`, not `FA-14`/`FA-80`. Trivial in itself; it indicates the
+source was not reading this manual.
+
+### ⚠⚠ 15.4 A debugging instruction aimed at a symptom nobody reported
+
+The relayed answer ends *"look elsewhere for the one-directional-rotation problem"*. **No such
+symptom exists on the `ZMC`.**
+
+That sentence originates in **§14.1 of this document, as a warning**: *"with only `PUL±`
+connected the axis runs one direction only — which presents as a fault and is not one."* It is
+advice about what to avoid when wiring, and it has come back as an observed fault.
+
+The real historical symptom — §3f, 2026-09-19, *one runs, one does not move, one turns the wrong
+way* — was on the **old servos through the vendor board**, and it was **closed on 2026-09-20**:
+one `PS100` was dead, with `Er-4` persisting while `CN1` was physically disconnected. Different
+drives, different controller, already answered.
+
+⚠ Recorded because a fabricated premise costs bench time and, on a machine with no
+controller-side travel limits, aims that time at the wrong subsystem.
+
+### ✓ 15.5 Answered from the manual: `DIR` is per-axis, not shared
+
+The relayed answer suggests asking the seller whether `DIR` is independent per axis. No need —
+each axis has its **own `DB26` connector** carrying its own `PUL±`/`DIR±` (§2.2.8), and §2.2.4 /
+§2.2.5 both note `每轴信号里面另有 1 个通用输入口 / 输出口`. Nothing is shared between axes.
+
+### ⚖ 15.6 `ATYPE = 7` — not verifiable here, but corroborated by two independent facts
+
+Claim: `7` = `脉冲方向方式步进或伺服+EZ信号输入` — pulse+direction, with `EZ` (Z-phase) input.
+
+⚠ **This is not confirmed.** The `ATYPE` code table is in the **ZBasic software manual**, which
+this repo still does not hold, and no value is asserted here on recollection — §14.3's caution
+stands unchanged.
+
+⚖ But the claimed meaning is **consistent with two things this repo does hold**, which is worth
+recording as corroboration rather than proof:
+
+| the claim says | this repo independently has |
+|---|---|
+| 脉冲方向方式 (pulse + direction) | the axis connector carries **only** `PUL±`/`DIR±` (§14.1) |
+| `+EZ` 信号输入 | the same connector carries `EZ+ 19` / `EZ− 6` (§2.2.8 pin table) |
+
+**One photograph of that row settles it.**
+
+### ✓✓ 15.7 If `7` is right, there is a real gain in it: an index pulse for homing
+
+A `PS100` has the matching signal — `OZ+ 30` / `OZ− 15`, Z-phase differential output, 3.5–4 V
+(p. 27) — which lands in the `ZMC`'s `EZ+ 19` / `EZ− 6`. That gives an **index pulse for precise
+homing**, and homing is one of the three jobs §11.5 records as having become this project's
+problem when motion left the vendor board.
+
+⚠ This does **not** revive racking detection. §9.1 and the 2026-09-20 finding stand: one pulse
+per revolution is ≈10 mm of travel at a 10 mm lead, against a bound near 0.5 mm. An index pulse
+homes an axis; it cannot compare `Y1` against `Y2`.
+
+⚠⚠ **And the ground here is a different ground.** The `ZMC` manual requires that when the
+high-speed differential port **or the encoder** is used, `DB26` pin 24 `GND` be tied to the
+drive side. On a `PS100` that is **pin 23 (`内部 0V`)** — the internal 5 V supply's return —
+**not `E0V` pin 43**, which §15.3's warning forbids bonding to the host. Two different grounds,
+and the difference is the difference between working and damaged.
+
+### Still open after this section
+
+1. ⚠⚠ Was the vendor board's pulse wiring removed before the `ZMC` went on (§12.1)? Unchanged
+   and still the most urgent — two line drivers on one differential pair is a fault that would
+   already be in place.
+2. ⚠ Which drives are on the other end. §15.3 makes this sharper, not softer: the `SON` pin,
+   the `COM` scheme and the scale parameter all differ between `PS100` and Delta.
+3. ⚠⚠ `PA11` (or `P1-44`/`P1-45`) against a ruler.
+4. The `ATYPE` table row, to convert §15.6 from corroborated to confirmed.
+
+⚠ **Standing residuals, because this section is entirely about a motion path:** `ATYPE` and the
+scale parameter must be **byte-identical on `Y1` and `Y2`** — nothing detects racking. Both `Y`
+couplings stay open until the per-side direction check is done; `NoControllerSideTravelLimit`
+means nothing in software stops a wrong-direction move, and `PA20`'s factory `1` disables the
+drive's own limits as well. A hand on the E-stop for the first home with couplings closed: it is
+the only stopping mechanism this machine has, it is single-channel, and **it needs a person**.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person. This section reads manuals
+and changes no hardware, so there is no `SAFETY-RESIDUALS.md` entry to precede it.
+
+---
+
+## ⚠⚠ 16. The new control stack, read against this record — 2026-10-17
+
+Two owner commits added a Windows control stack (`a8d6d06`, `6794fbe`): `autorun.bas` for the
+motion controller plus `burn-autorun-to-rom.ps1` to write it to ROM, `webui-server.ps1`, a
+Tauri shell and a Python camera service. The safety claims are in `SAFETY-RESIDUALS.md`
+(2026-10-17), written first per the standing rule. **This section covers the engineering
+facts**, each checked against what this repo holds rather than against recollection.
+
+⚠ Reviewed as written. None of it is changed here — it is the owner's motion code, and
+altering a gantry's gear ratio or axis configuration from a review is not a safe thing to do
+unprompted.
+
+### ⚠⚠ 16.1 Four values are asserted that this record says are unknown
+
+| `autorun.bas` asserts | what this record holds |
+|---|---|
+| `ATYPE = 1` *"Physical pulse & direction mode"* | §15.6: `ATYPE = 7` was **read off this unit**, and the code table is in the **ZBasic software manual, which this repo does not hold** — so §15.6 asserted no meaning at all. `1` is a third value, from neither the unit nor a manual. |
+| `UNITS = 1` *"500 pulses/mm with Delta P1-44=128, P1-45=1"* | **Still open #3**: `PA11` (or `P1-44`/`P1-45`) against a ruler, unmeasured. The migrated host figure is **100 pulses/mm**. `500` is a third number. |
+| `P1-44` / `P1-45` — **Delta** parameters | **Still open #2**: the fitted drives are **`PS100`** (§8.1), where the scale is **`PA11`**. `P1-44` does not exist on a `PS100`. This file is written for drives §15.3 says may not be the ones connected. |
+| `CONNECT(-1, Y1_AXIS)` — a **−1:1** gear ratio | The per-side direction check **has not been done** (2026-09-19 entry), and that entry requires **both `Y` couplings open until it is**. `−1` answers that question by assumption. If it is wrong the two sides drive against each other, and **nothing detects racking**. |
+
+⚠⚠ The `−1` is re-applied at runtime too — `webui-server.ps1` line 113 issues
+`CONNECT(-1, 1)` on its own.
+
+### ⚠ 16.2 The header names a different controller
+
+`autorun.bas` opens *"ZMC303X AUTORUN PROGRAM / Firmware: ZMotion ZMC303X V4.34"*. This
+record's controller is the **`ZMC304X-1`** throughout (§11, §12, and
+`MOTION-CONTROLLER-SELECTION.md`, which also carries a **fifth-suffix warning** that
+`ZMC304X-1` is not the unit that was verified). ⚠ `303X` and `304X` are different models with
+different axis counts and connectors. One of the header, the record, or the fitted unit is
+wrong, and a photograph of the label settles it.
+
+### ⚠ 16.3 A third subnet appears
+
+`webui-server.ps1` defaults `$ZmcIp = "192.168.0.11"`, alongside the two this record holds —
+gantry `192.168.1.116:1000`, head `192.168.2.116:2000`. ✓ Those two match §12 exactly. The
+motion controller's address is simply new to the record; noted so it is not mistaken for a typo
+of `.1.116`.
+
+### ⚠ 16.4 Two robustness notes
+
+- `zmotion.dll` is loaded from a hardcoded absolute path under a personal `Downloads` folder
+  (`C:\Users\easygo\Downloads\RTSys_1.3.02\...`). It will not resolve on another machine, and a
+  failed load degrades to `$controllerConnected = $false` — which, per the safety entry, is the
+  branch that silently skips the axis cancels on the stop path.
+- `burn-autorun-to-rom.ps1` writes `autorun.bas` to the controller's ROM, so every value in
+  §16.1 is applied **automatically at power-on**, before any operator action, including the
+  `AXIS_MODE` setting the safety entry describes.
+
+### What this does not say
+
+✓ The architecture matches the record where it counts: two vendor boards at the addresses §12
+gives, the head board driven with the `00<n>q` valve grammar §10.29 decoded, and the gantry
+split kept. ⚠ The findings above are about **values asserted ahead of their measurements**, not
+about the approach.
+
+`SafetyResidual::AS_BUILT` is **unchanged**, and nothing in this section retires a `⚠`.

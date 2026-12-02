@@ -14,9 +14,13 @@ pub mod raw;
 pub mod tray;
 pub mod part_library;
 pub mod setup_verification;
+pub mod traceability;
+pub mod remaining_counter;
 
 pub use part_library::PartLibrary;
 pub use setup_verification::SetupVerifier;
 pub use board_definition::BoardDefinition;
 pub use material_ledger::MaterialLedger;
 pub use job::{JobParseError, JobPlan, JobDefect};
+pub use traceability::TraceabilityStore;
+pub use remaining_counter::RemainingCounter;

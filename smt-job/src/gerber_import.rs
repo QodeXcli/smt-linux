@@ -41,8 +41,8 @@ impl GerberImporter {
         let mut min_y = f64::MAX;
         let mut max_y = f64::MIN;
 
-        for line in buf.lines() {
-            let line = line?;
+        for line_result in buf.lines() {
+            let line = line_result.map_err(GerberError::Io)?;
             let line = line.trim();
             if line.starts_with("X") && line.contains('Y') {
                 if let Some((x, y)) = parse_coord(line) {

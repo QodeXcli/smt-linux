@@ -108,7 +108,7 @@ mod tests {
             camera_id: "top".into(),
             mm_to_pixel: 100.0,
             roi_half_size_px: 50,
-            origin_offset_px: (0.0, 0.0),
+            origin_offset_px: (0, 0),
         };
         let results = match_board_from_csv(&request, &[]).unwrap();
         assert!(results.is_empty());

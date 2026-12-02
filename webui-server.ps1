@@ -716,6 +716,7 @@ function Try-ConnectZmc([switch]$NoRelink) {
         if ($machineState) { $machineState.datum_set = $false }
         # At startup Lock-Gantry is not defined yet; the first status sync takes the lock. -NoRelink leaves it to the sync.
         if (-not $NoRelink -and (Get-Command Lock-Gantry -ErrorAction SilentlyContinue)) { [void](Lock-Gantry) }
+        if (Get-Command Apply-GantryEndStops -ErrorAction SilentlyContinue) { [void](Apply-GantryEndStops) }
         Write-JournalZmcConnect $true $r "Success"
         return $true
     }
@@ -2484,6 +2485,117 @@ function Set-GantryBaseChecked([int]$axis) {
 # hand-turn test with couplings open) and recorded in machine-state.json as
 #   "gantry": { "y2_connect_ratio": -1, "y2_direction_verified": true }
 # Until then arming is refused.
+# End / limit sensors are on the ZMC itself (IN0..IN3), not the gantry or head UDP boards.
+# Documented map, HARDWARE-FINDINGS.md section 17.8f (owner "decide now", 2026-10-18) and
+# machine-state.json homing.x_datum_in / y1_datum_in / x_limit_in / y_limit_in:
+#   IN0 X home optical, far RIGHT
+#   IN1 Y home optical, far REAR
+#   IN2 X reed limit, far LEFT
+#   IN3 Y reed limit, far FRONT
+# Axis signs (calibration.x_sign = -1): operator right / X+ is negative DPOS(0), so the
+# right-hand sensor is REV_IN on axis 0 and the left-hand sensor is FWD_IN. Operator front
+# is positive DPOS(1), so the front reed is FWD_IN on Y and the rear home is REV_IN.
+# Y2 (axis 2) gets the same Y assignment so a front or back hit still stops that side if
+# CONNECT drops. DATUM_IN is left at -1: Reset Home is the software MOVE search, not DATUM().
+# ZMotion treats FWD_IN/REV_IN as active when the (possibly inverted) input is OFF. The
+# fitted sensors go ON when blocked, so INVERT_IN(n, ON) is required or a clear travel
+# path looks like both limits and AXISSTATUS 48 blocks the axis (found 2026-10-18).
+$script:endSensorInvert = $null
+$script:endStopsApplied = $false
+$script:endStopsNote = ""
+
+function Get-EndSensorInputNumbers {
+    $nums = @()
+    foreach ($n in @($homingCfg.x_datum_in, $homingCfg.y1_datum_in, $homingCfg.x_limit_in, $homingCfg.y_limit_in)) {
+        if ($null -ne $n -and [int]$n -ge 0) { $nums += [int]$n }
+    }
+    if ($nums.Count -eq 0) { return @() }
+    return @($nums | Select-Object -Unique)
+}
+
+function Apply-EndSensorInvert([string]$state) {
+    foreach ($n in (Get-EndSensorInputNumbers)) {
+        Zmc-Exec ("INVERT_IN(" + $n + "," + $state + ")") | Out-Null
+    }
+    $script:endSensorInvert = $state
+}
+
+function Read-ZmcInputAsRaw([int]$n) {
+    # Return the physical input as the controller would with invert off: -1 (or any
+    # non-zero) = ON, 0 = OFF. Does not change INVERT_IN, so hardware FWD_IN/REV_IN
+    # polarity stays put during a home search or a status poll.
+    $v = Zmc-Exec ("?IN(" + $n + ")")
+    if (-not ($v -match '^-?\d+$')) { return $v }
+    if ($script:endSensorInvert -eq "ON") {
+        if ([int]$v -eq 0) { return -1 } else { return 0 }
+    }
+    return [int]$v
+}
+
+function Get-EndStopsStatus {
+    return [ordered]@{
+        controller = "ZMotion ZMC303X"
+        ip = $ZmcIp
+        source = "HARDWARE-FINDINGS.md section 17.8f; machine-state.json homing inputs. Sensors are on the ZMC, not the gantry or head UDP boards."
+        applied = [bool]$script:endStopsApplied
+        invert = $script:endSensorInvert
+        datum_in = -1
+        map = [ordered]@{
+            x_right_home = [ordered]@{ input = $homingCfg.x_datum_in; role = "REV_IN axis 0 (operator right, negative DPOS)" }
+            x_left_limit = [ordered]@{ input = $homingCfg.x_limit_in; role = "FWD_IN axis 0 (operator left, positive DPOS)" }
+            y_rear_home  = [ordered]@{ input = $homingCfg.y1_datum_in; role = "REV_IN axes 1 and 2 (operator rear, negative DPOS)" }
+            y_front_limit = [ordered]@{ input = $homingCfg.y_limit_in; role = "FWD_IN axes 1 and 2 (operator front, positive DPOS)" }
+        }
+        note = $script:endStopsNote
+    }
+}
+
+function Apply-GantryEndStops {
+    # Writes FWD_IN / REV_IN / INVERT_IN on the ZMC. Does not set WDOG, does not ARM,
+    # and does not move. DATUM_IN stays -1.
+    if (-not $controllerConnected -or $zmcHandle -eq [IntPtr]::Zero) {
+        $script:endStopsApplied = $false
+        $script:endStopsNote = "ZMC not connected; end stops were not written to the controller."
+        return $false
+    }
+    $xFwd = $homingCfg.x_limit_in
+    $xRev = $homingCfg.x_datum_in
+    $yFwd = $homingCfg.y_limit_in
+    $yRev = $homingCfg.y1_datum_in
+    if ($null -eq $xFwd -or $null -eq $xRev -or $null -eq $yFwd -or $null -eq $yRev) {
+        $script:endStopsApplied = $false
+        $script:endStopsNote = "A homing input is missing; FWD_IN/REV_IN were not assigned."
+        return $false
+    }
+    Apply-EndSensorInvert "ON"
+    Zmc-Exec "BASE(0)" | Out-Null
+    Zmc-Exec ("FWD_IN=" + [int]$xFwd) | Out-Null
+    Zmc-Exec ("REV_IN=" + [int]$xRev) | Out-Null
+    Zmc-Exec "DATUM_IN=-1" | Out-Null
+    foreach ($ax in 1, 2) {
+        Zmc-Exec ("BASE(" + $ax + ")") | Out-Null
+        Zmc-Exec ("FWD_IN=" + [int]$yFwd) | Out-Null
+        Zmc-Exec ("REV_IN=" + [int]$yRev) | Out-Null
+        Zmc-Exec "DATUM_IN=-1" | Out-Null
+    }
+    $blocked = @()
+    foreach ($ax in 0, 1, 2) {
+        $st = Zmc-Exec ("?AXISSTATUS(" + $ax + ")")
+        if ($st -match '^\d+$' -and (([int]$st -band 48) -eq 48)) { $blocked += $ax }
+    }
+    $script:endStopsApplied = $true
+    if ($blocked.Count -gt 0) {
+        # Leave the assignment in place: clearing it is what used to leave the gantry
+        # unprotected. AXISSTATUS 48 means that axis will not move in either direction
+        # until the inputs read clear or the map is corrected.
+        $script:endStopsNote = "FWD_IN/REV_IN assigned with INVERT_IN ON (IN0 right/X REV, IN2 left/X FWD, IN1 rear/Y REV, IN3 front/Y FWD; DATUM_IN=-1). AXISSTATUS reports both hardware limits already active on axis " + ($blocked -join ",") + " - that axis is blocked in both directions until those inputs read clear. Invert was not flipped off (that is the 2026-10-18 false trigger)."
+        Write-Output $script:endStopsNote
+        return $true
+    }
+    $script:endStopsNote = "FWD_IN/REV_IN assigned with INVERT_IN ON: IN0 right/X REV, IN2 left/X FWD, IN1 rear/Y REV, IN3 front/Y FWD; DATUM_IN=-1. A trip on those inputs stops that axis immediately on the ZMC."
+    return $true
+}
+
 function Enable-Drives {
     if ($controllerConnected -and $zmcHandle -ne [IntPtr]::Zero) {
         Write-Output "Operator arm: configuring axes 0/1/2 and enabling drives..."
@@ -2491,17 +2603,13 @@ function Enable-Drives {
         # behind this server's back.
         Zmc-Exec "STOPTASK 0"
 
-        # MAIN.BAS (another machine's program, autorun at every ZMC boot) maps limit and
-        # origin inputs onto inputs this machine now uses for its home sensors: found
-        # 2026-10-18 FWD_IN(0)=REV_IN(0)=0 (IN0 = X home sensor) and FWD_IN(1)=2 (IN2 = X reed),
-        # which raised AXISSTATUS 48 (both hard limits) on X and blocked every X move.
-        # No input is a controller-side limit or origin on this machine yet, so all are cleared.
-        foreach ($ax in 0, 1, 2) {
-            Zmc-Exec "BASE($ax)" | Out-Null
-            Zmc-Exec "FWD_IN=-1" | Out-Null
-            Zmc-Exec "REV_IN=-1" | Out-Null
-            Zmc-Exec "DATUM_IN=-1" | Out-Null
-        }
+        # MAIN.BAS (another machine's program, autorun at every ZMC boot) used to map limit
+        # and origin inputs onto these home/limit sensors: found 2026-10-18 FWD_IN(0)=REV_IN(0)=0
+        # and FWD_IN(1)=2, which raised AXISSTATUS 48 and blocked X. Those assignments are
+        # no longer cleared. After STOPTASK 0, the documented IN0-IN3 map is applied with
+        # INVERT_IN ON so a trip stops that axis immediately on the ZMC (Apply-GantryEndStops).
+        # DATUM_IN stays -1: Reset Home is the software search, not DATUM().
+        [void](Apply-GantryEndStops)
 
         # The controller's own pulse ceiling: a SPEED above MAX_SPEED is clipped by the ZMC
         # (AXISSTATUS 4096), so a faster level would quietly not be faster.
@@ -2683,6 +2791,10 @@ function Invoke-StartRestState {
         [void](Zmc-Exec "WDOG=0")
         $rest.wdog_rc = $script:zmcLastRc
         $rest.wdog_cleared = ($script:zmcLastRc -eq 0)
+        # Put the documented ZMC end stops and invert in place while remaining DISARMED.
+        # Does not set WDOG=1, does not ARM, and does not move. If vendor Task 0 is still
+        # running it may overwrite these; ARM (STOPTASK 0 then Enable-Drives) reapplies them.
+        [void](Apply-GantryEndStops)
     }
     # The 80 feeders, one frame every gantry.feeder_rest_gap_ms (the owner, 2026-10-21: "with a gap"; a
     # stop's own rest frames, which Clear-FeederQueue sends, are never delayed). Whether the gantry
@@ -3094,7 +3206,8 @@ $motionLimits = @{
 # (16 / 32), HOLD input (128), following error limit (256), forward / reverse soft limit
 # (512 / 1024). ⚠ Corrected 2026-10-18 twice: the comment had named the bits one off, and the
 # value lacked 32 and 1024 - which mattered, because MAIN.BAS (autorun) had set FWD_IN(0) =
-# REV_IN(0) = 0 on the controller; Enable-Drives now clears those inputs.
+# REV_IN(0) = 0 on the controller. Enable-Drives now assigns the documented IN0-IN3 map with
+# INVERT_IN ON, and these bits are the real end-stop stop.
 $axisAlarmMask = 4 + 8 + 16 + 32 + 128 + 256 + 512 + 1024
 
 # The AXISSTATUS bits as words, so a disarm says WHY instead of a bare number. ZMotion's
@@ -7390,6 +7503,33 @@ function Get-HomedCoordinate([string]$axis) {
     return $homingCfg.y_home_gap_mm
 }
 
+function Get-MachineOriginView {
+    # Configuration only, from the repo / machine-state defaults. Does not set datum, write
+    # DPOS, or move. Rear-right corner is X = full stroke, Y = 0. Vendor origin is the
+    # machine origin (no frame offset). HARDWARE-FINDINGS.md sections 17.8d-17.8g.
+    $homeX = Get-HomedCoordinate "x"
+    $homeY = Get-HomedCoordinate "y"
+    $stopX = $homeX - $homingCfg.x_home_dir * $homingCfg.x_stop_from_home_mm
+    $stopY = $homeY - $homingCfg.y_home_dir * $homingCfg.y_stop_from_home_mm
+    return [ordered]@{
+        frame = "rear-right corner: X at full stroke, Y at 0. Vendor origin is the machine origin (no frame offset)."
+        source = "HARDWARE-FINDINGS.md sections 17.8d-17.8g; machine-state.json calibration, homing and gantry; webui-server defaults. No coordinates were invented."
+        controller = "ZMotion ZMC303X"
+        x_sign = [int]$cal.x_sign
+        x_home_dir = [int]$homingCfg.x_home_dir
+        y_home_dir = [int]$homingCfg.y_home_dir
+        x_total_stroke_mm = [double]$cal.x_total_stroke_mm
+        y_total_stroke_mm = [double]$cal.y_total_stroke_mm
+        home_mm = [ordered]@{ x = [double]$homeX; y = [double]$homeY; x_end = "right"; y_end = "rear"; x_gap_mm = [double]$homingCfg.x_home_gap_mm; y_gap_mm = [double]$homingCfg.y_home_gap_mm }
+        sensor_stop_mm = [ordered]@{ x = [Math]::Round([double]$stopX, 2); y = [Math]::Round([double]$stopY, 2); x_from_home_mm = [double]$homingCfg.x_stop_from_home_mm; y_from_home_mm = [double]$homingCfg.y_stop_from_home_mm }
+        park_mm = [ordered]@{ x = [double]$gantryCfg.park_x_mm; y = [double]$gantryCfg.park_y_mm }
+        soft_limits_mm = [ordered]@{ x_min = [double]$cal.x_min_safe_mm; x_max = [double]$cal.x_max_safe_mm; y_min = [double]$cal.y_min_safe_mm; y_max = [double]$cal.y_max_safe_mm }
+        live_datum_set = [bool]$machineState.datum_set
+        note = "These are the configured origin, stop-from-home and park figures already stored in this checkout. The live datum is not set until the operator presses Reset / Home. This object does not move the machine or write DPOS."
+    }
+}
+
+
 # Everything that stops /api/datum/home from being a real homing cycle, as a list of
 # sentences. Empty list = it can run. This is what the UI shows instead of a button that
 # would refuse, so it has to name the missing thing, not just say "not configured".
@@ -7415,6 +7555,11 @@ function Get-HomeActiveLevel([string]$axis) {
     if ($null -ne $homingCfg.y1_home_active_level) { return [int]$homingCfg.y1_home_active_level }
     return -1
 }
+
+# Configured origin and the documented end-stop map, for /api/status. Values come from
+# this checkout only. Neither call moves the machine or sets the live datum.
+$machineState.machine_origin = Get-MachineOriginView
+$machineState.end_stops = Get-EndStopsStatus
 
 # -----------------------------------------------------------------------------
 # Admin Teach session and operator teaching routes (ported onto this Studio).
@@ -8106,7 +8251,7 @@ function Wait-HomeEdge([int]$axis, [int]$datumIn, [int]$activeLevel, [int]$timeo
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $polls = 0
     while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
-        $v = Zmc-Exec ("?IN(" + $datumIn + ")")
+        $v = Read-ZmcInputAsRaw $datumIn
         # A search that cannot see its sensor must not keep moving.
         if (-not ($v -match '^-?\d+$')) { Stop-HomingSearch; return @{ how = "lost" } }
         if ([int]$v -ne $activeLevel) {
@@ -8142,7 +8287,7 @@ function Wait-HomeEdges([object[]]$axes, [int]$base, [int]$timeoutMs) {
     $polls = 0; $reads = 0
     while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
         foreach ($a in @($left)) {
-            $v = Zmc-Exec ("?IN(" + $a.input + ")")
+            $v = Read-ZmcInputAsRaw $a.input
             $reads++
             # A search that cannot see its sensor must not keep moving.
             if (-not ($v -match '^-?\d+$')) { Stop-HomingSearch; return @{ how = "lost"; axis = $a.axis } }
@@ -8212,10 +8357,8 @@ function Invoke-GantryHome([object[]]$axes) {
 
     try {
         foreach ($a in $axes) {
-            # Read the input RAW. An inversion left on by an earlier version of this server,
-            # which homed with DATUM(), would read upside down.
-            Zmc-Exec ("INVERT_IN(" + $a.input + ",OFF)") | Out-Null
-            $raw = Zmc-Exec ("?IN(" + $a.input + ")")
+            # Physical level, without changing INVERT_IN: hardware end stops stay armed.
+            $raw = Read-ZmcInputAsRaw $a.input
             if (-not ($raw -match '^-?\d+$')) { return @{ err = ("Axis " + $a.axis + ": could not read home input " + $a.input + " (answer: '$raw').") } }
             # DECEL explicit, so the stop past a sensor that sits at the mechanical extreme is
             # set here and not by whatever the last jog left behind: 5000 mm/s^2 stops 50 mm/s
@@ -10936,6 +11079,12 @@ function Sync-Hardware-State {
     $machineState.homing_active = $false
     $machineState.homing_blockers = @(Get-HomingBlockers)
     $machineState.switch_home_available = [bool](Test-SwitchHomeAvailable)
+    $machineState.machine_origin = Get-MachineOriginView
+    if ($controllerConnected -and $zmcHandle -ne [IntPtr]::Zero -and -not $script:endStopsApplied) {
+        $task = Zmc-Exec "?*task"
+        if (-not ($task -match 'Task:0 Running')) { [void](Apply-GantryEndStops) }
+    }
+    $machineState.end_stops = Get-EndStopsStatus
     $machineState.link_up[2].status = $(if ($controllerConnected) { "Connected" } else { "Not connected" })
     if (-not $controllerConnected -or $zmcHandle -eq [IntPtr]::Zero) {
         $journalWasEnabled = [bool]$machineState.gantry_enabled
@@ -11731,13 +11880,15 @@ while ($listener.IsListening) {
             # 2. API: Machine Info
             if ($urlPath -eq "/api/machine") {
                 $info = @{
-                    controller = "ZMotion ZMC (IP $ZmcIp)"
+                    controller = "ZMotion ZMC303X (IP $ZmcIp)"
                     gantry_controller = "${GantryIp}:1000"
                     head_controller = "${HeadIp}:2000"
                     gantry_mode = "ZMC software follow: axis 2 CONNECT to axis 1 (ratio from machine-state.json; racking not detected)"
                     limits = $cal
                     nozzles = 12
                     feeders = 80
+                    machine_origin = Get-MachineOriginView
+                    end_stops = Get-EndStopsStatus
                 }
                 Send-Json $info
                 continue
@@ -12090,10 +12241,10 @@ while ($listener.IsListening) {
                 if ($last -le 0 -or $last -gt 31) { $last = 23 }
                 $vals = @{}
                 for ($n = 0; $n -le $last; $n++) {
-                    $v = Zmc-Exec "?IN($n)"
-                    # The controller answers -1 for on and 0 for off; anything else means the
-                    # input does not exist on this unit, and is reported as such rather than as off.
-                    if ($v -match '^-?\d+$') { $vals["in_$n"] = [int]$v } else { $vals["in_$n"] = $null }
+                    $v = Read-ZmcInputAsRaw $n
+                    # Physical level: -1 for on and 0 for off (invert undone in software when
+                    # end-stop invert is ON). Anything else means the input does not exist.
+                    if ("$v" -match '^-?\d+$') { $vals["in_$n"] = [int]$v } else { $vals["in_$n"] = $null }
                 }
                 $obj = @{}
                 foreach ($k in $machineState.Keys) { $obj[$k] = $machineState[$k] }
@@ -12142,12 +12293,11 @@ while ($listener.IsListening) {
                 $reply = @{}
                 foreach ($k in $machineState.Keys) { $reply[$k] = $machineState[$k] }
 
-                # Raw levels only. An inversion left on by an interrupted homing cycle would make the
-                # recorded polarity upside down.
-                Zmc-Exec ("INVERT_IN(" + $want + ",OFF)") | Out-Null
+                # Physical levels only, without changing INVERT_IN, so hardware end stops stay armed.
+                # Read-ZmcInputAsRaw undoes invert in software when it is ON.
 
                 if ($phase -eq "released") {
-                    $v = Zmc-Exec "?IN($want)"
+                    $v = Read-ZmcInputAsRaw $want
                     $lvl = $homingCfg[$levelKey]
                     $reply.check_state = $(if ($v -match '^-?\d+$' -and $null -ne $lvl -and [int]$v -ne [int]$lvl) { "released" } else { "held" })
                     Send-Json $reply
@@ -12156,8 +12306,8 @@ while ($listener.IsListening) {
 
                 $now = @{}
                 for ($n = 0; $n -le 23; $n++) {
-                    $v = Zmc-Exec "?IN($n)"
-                    if ($v -match '^-?\d+$') { $now["$n"] = [int]$v }
+                    $v = Read-ZmcInputAsRaw $n
+                    if ("$v" -match '^-?\d+$') { $now["$n"] = [int]$v }
                 }
                 if ($phase -eq "baseline") {
                     $script:datumCheckBase = @{ axis = $axis; inputs = $now }

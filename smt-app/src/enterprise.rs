@@ -12,7 +12,7 @@ use crate::dashboard::ProductionDashboard;
 use crate::nozzle_health::NozzleHealthMonitor;
 
 /// Enterprise state that sits alongside the core supervisor.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct EnterpriseOrchestrator {
     pub traceability: TraceabilityStore,
     pub remaining: RemainingCounter,
@@ -25,8 +25,12 @@ pub struct EnterpriseOrchestrator {
 impl EnterpriseOrchestrator {
     pub fn new(ideal_cycle_s: f64) -> Self {
         Self {
+            traceability: TraceabilityStore::new(),
+            remaining: RemainingCounter::new(),
+            m2m: M2mFeedback::new(),
             line: LineMonitor::new(ideal_cycle_s),
-            ..Self::default()
+            dashboard: ProductionDashboard::new(),
+            nozzles: NozzleHealthMonitor::new(),
         }
     }
 

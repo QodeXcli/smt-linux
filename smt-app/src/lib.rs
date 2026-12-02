@@ -28,3 +28,8 @@ pub mod config;
 pub mod gates;
 pub mod pipeline;
 pub mod report;
+
+// Enterprise modules
+pub mod production;
+pub mod alarm_history;
+pub mod nozzle_manager;

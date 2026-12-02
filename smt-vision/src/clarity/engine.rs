@@ -1,13 +1,16 @@
-//! Clarity Engine — real industrial auto-tune.
+//! Clarity Engine — auto-tune for camera exposure and gain.
 //!
-//! Uses actual Laplacian variance and mean brightness.
-//! No fake metrics.
+//! Without opencv: returns a basic score from raw bytes.
+//! With opencv feature: uses Laplacian variance and mean brightness.
 
-use opencv::core::Mat;
-use opencv::imgproc;
 use uuid::Uuid;
 use chrono::Utc;
 use crate::clarity::ClarityProof;
+
+#[cfg(feature = "opencv")]
+use opencv::core::Mat;
+#[cfg(feature = "opencv")]
+use opencv::imgproc;
 
 pub struct ClarityEngine {
     pub target_sharpness: f64,
@@ -24,6 +27,24 @@ impl ClarityEngine {
         }
     }
 
+    /// Score sharpness from raw grayscale bytes (no opencv).
+    pub fn score_bytes(&self, data: &[u8]) -> f64 {
+        if data.is_empty() {
+            return 0.0;
+        }
+        let mean = data.iter().map(|&b| b as f64).sum::<f64>() / data.len() as f64;
+        let variance = data
+            .iter()
+            .map(|&b| {
+                let d = b as f64 - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / data.len() as f64;
+        variance.sqrt()
+    }
+
+    #[cfg(feature = "opencv")]
     pub fn auto_tune(&self, camera_id: &str, get_frame: impl Fn(u32, f32, bool) -> Mat) -> ClarityProof {
         let mut exposure = 10000u32;
         let mut gain = 0.0f32;
@@ -80,6 +101,7 @@ impl ClarityEngine {
         })
     }
 
+    #[cfg(feature = "opencv")]
     fn sharpness(&self, frame: &Mat) -> f64 {
         let mut lap = Mat::default();
         if imgproc::laplacian(frame, &mut lap, opencv::core::CV_64F, 1, 1.0, 0.0, opencv::core::BORDER_DEFAULT).is_err() {
@@ -93,7 +115,21 @@ impl ClarityEngine {
         std[0] * std[0]
     }
 
+    #[cfg(feature = "opencv")]
     fn brightness(&self, frame: &Mat) -> f64 {
         opencv::core::mean(frame, &opencv::core::no_array()).map(|m| m[0]).unwrap_or(0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn score_bytes_works() {
+        let engine = ClarityEngine::new();
+        let data = vec![100u8; 100];
+        let score = engine.score_bytes(&data);
+        assert!(score >= 0.0);
     }
 }

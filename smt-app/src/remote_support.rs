@@ -23,7 +23,7 @@ pub struct AuditEntry {
     pub result: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RemoteSupport {
     sessions: HashMap<String, SupportSession>,
     max_duration_minutes: i64,

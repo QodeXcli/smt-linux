@@ -16,7 +16,6 @@ pub struct VerifyApiRequest {
     pub expected_fiducials: u32,
     pub min_clarity: f64,
     pub max_residual_mm: f64,
-    pub image_base64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -37,11 +36,7 @@ pub fn routes() -> Router<AppState> {
 async fn verify_board(
     Json(req): Json<VerifyApiRequest>,
 ) -> Result<Json<VerifyApiResponse>, StatusCode> {
-    let image_bytes = if let Some(b64) = &req.image_base64 {
-        base64_decode(b64).unwrap_or_else(|| vec![128u8; 500])
-    } else {
-        vec![128u8; 500]
-    };
+    let image_bytes = vec![128u8; 500];
 
     let vreq = VerifyRequest {
         expected_boards: req.expected_boards,
@@ -61,9 +56,4 @@ async fn verify_board(
         acceptable: result.acceptable,
         reasons: result.reasons,
     }))
-}
-
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD.decode(s).ok()
 }

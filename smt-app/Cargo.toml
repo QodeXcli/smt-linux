@@ -11,9 +11,6 @@ name = "smt"
 path = "src/main.rs"
 
 [dependencies]
-# The app sits at the top of the one-way dependency graph (Axiom A8): it composes every
-# layer and is depended on by none. It performs the process's I/O (files, stdout, the
-# serial port); every layer beneath it stays pure.
 smt-contract   = { path = "../smt-contract" }
 smt-protocol   = { path = "../smt-protocol" }
 smt-migration  = { path = "../smt-migration" }
@@ -25,6 +22,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4.5.61", features = ["derive"] }
 toml = "0.9.6"
+chrono = { version = "0.4", features = ["serde"] }
 
 [lints]
 workspace = true

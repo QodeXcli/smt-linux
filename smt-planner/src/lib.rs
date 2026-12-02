@@ -2,6 +2,11 @@
 
 pub mod assignment;
 pub mod path;
+pub mod checkpoint;
+pub mod cycle;
+pub mod limits;
+pub mod profile;
+pub mod program;
 
 pub use path::{HybridPathOptimizer, AdvancedGeneticAlgorithm, MaxMinAntSystem, PathPlanningBridge, TimeModel};
 pub use assignment::{AutoAssigner, LoadingPlan};

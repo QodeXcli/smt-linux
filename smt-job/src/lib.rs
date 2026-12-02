@@ -16,6 +16,7 @@ pub mod part_library;
 pub mod setup_verification;
 pub mod traceability;
 pub mod remaining_counter;
+pub mod led_rank;
 
 pub use part_library::PartLibrary;
 pub use setup_verification::SetupVerifier;
@@ -24,3 +25,4 @@ pub use material_ledger::MaterialLedger;
 pub use job::{JobParseError, JobPlan, JobDefect};
 pub use traceability::TraceabilityStore;
 pub use remaining_counter::RemainingCounter;
+pub use led_rank::LedRankManager;

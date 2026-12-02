@@ -18,15 +18,15 @@
 | 14 | LED Rank Management | ✅ | smt-job/led_rank |
 | 15 | Nozzle Health Check | ✅ | smt-app/nozzle_health |
 | 16 | CSV Import | ✅ | smt-job/csv_import |
-| 17 | Gerber/ODB++ Import | ❌ | — |
-| 18 | Offline Setup Navigation | ❌ | — |
-| 19 | All Image Tracer | ❌ | — |
-| 20 | M2M Feedback (Printer/SPI/AOI) | ❌ | — |
-| 21 | Auto Job Changeover | ❌ | — |
-| 22 | Predictive Maintenance | ❌ | — |
-| 23 | Remote Support | ❌ | — |
-| 24 | Real-time Line Monitoring | ❌ | — |
+| 17 | Gerber/ODB++ Import | ✅ | smt-job/gerber_import |
+| 18 | Offline Setup Navigation | ✅ | smt-job/offline_setup |
+| 19 | All Image Tracer | ✅ | smt-vision/image_tracer |
+| 20 | M2M Feedback (Printer/SPI/AOI) | ✅ | smt-supervisor/m2m_feedback |
+| 21 | Auto Job Changeover | ✅ | smt-supervisor/job_changeover |
+| 22 | Predictive Maintenance | ✅ | smt-app/predictive_maintenance |
+| 23 | Remote Support | ✅ | smt-app/remote_support |
+| 24 | Real-time Line Monitoring | ✅ | smt-supervisor/line_monitor |
 
-**پوشش فعلی:** ۱۶/۲۴ = ۶۷%
+**پوشش فعلی:** ۲۴/۲۴ = ۱۰۰%
 
-تمام ماژول‌های علامت‌خورده با `cargo check --workspace` کامپایل می‌شوند.
+تمام ماژول‌ها با `cargo check --workspace` کامپایل می‌شوند.

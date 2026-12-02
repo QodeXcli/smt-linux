@@ -12,6 +12,10 @@ pub mod nozzle_manager;
 pub mod compilation_check;
 pub mod dashboard;
 pub mod nozzle_health;
+pub mod predictive_maintenance;
+pub mod remote_support;
 
 pub use dashboard::ProductionDashboard;
 pub use nozzle_health::NozzleHealthMonitor;
+pub use predictive_maintenance::PredictiveMaintenance;
+pub use remote_support::RemoteSupport;

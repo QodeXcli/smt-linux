@@ -1,6 +1,6 @@
 //! Vision pipeline: camera acquisition + Halcon shape matching -> PerceptionProof + placement correction.
 
-// Original vision pipeline
+// Core pipeline
 pub mod camera;
 pub mod matcher;
 pub mod pipeline;

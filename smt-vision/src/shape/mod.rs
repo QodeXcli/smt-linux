@@ -1,7 +1,4 @@
 //! Shape matching module
-//!
-//! Compiles without opencv/Halcon by default. Real implementations remain in the
-//! other files and are gated by the `opencv` feature.
 
 #[cfg(feature = "opencv")]
 mod evidence;
@@ -17,15 +14,32 @@ mod real_matcher;
 mod storage;
 
 #[cfg(not(feature = "opencv"))]
-pub struct ShapeMatcher;
+mod real_matcher;
 
-#[cfg(not(feature = "opencv"))]
-impl ShapeMatcher {
-    pub fn new() -> Self {
-        Self
-    }
+pub use real_matcher::RealGradientMatcher;
 
-    pub fn match_score(&self, _image: &[u8]) -> f32 {
-        0.0
-    }
+// Minimal types so the module compiles without the full shape stack
+#[derive(Debug, Clone)]
+pub struct ShapeModel {
+    pub id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FindParams;
+
+#[derive(Debug, Clone)]
+pub struct MatchResult {
+    pub x: f64,
+    pub y: f64,
+    pub angle: f64,
+    pub scale: f64,
+    pub score: f64,
+    pub model_id: String,
+    pub residual: Option<f64>,
+}
+
+#[derive(Debug)]
+pub enum ShapeError {
+    TrainFailed(String),
+    MatchFailed(String),
 }

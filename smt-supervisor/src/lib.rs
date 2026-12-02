@@ -17,3 +17,6 @@ pub use command::OperatorCommand;
 pub use m2m_feedback::M2mFeedback;
 pub use job_changeover::JobChangeover;
 pub use line_monitor::LineMonitor;
+pub use board_cycle::{BoardCycle, CycleStatus, PlacementState};
+pub use fault_map::FaultMap;
+pub use statistics::Statistics;

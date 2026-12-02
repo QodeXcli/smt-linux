@@ -48,15 +48,12 @@ impl AutoAssigner {
 
     /// Check if a nozzle can physically reach a feeder slot.
     fn can_reach(nozzle: u32, feeder: u32) -> bool {
-        // Extreme left (feeders 1-6): only nozzles 1-3 can reach
         if feeder <= 6 && nozzle >= 4 {
             return false;
         }
-        // Extreme right (feeders 37-40 on left bank, or equivalent): only nozzles 6-8
         if (37..=40).contains(&feeder) && nozzle <= 3 {
             return false;
         }
-        // Mirror for right bank if numbered 41-80
         if feeder >= 75 && nozzle <= 3 {
             return false;
         }
@@ -77,6 +74,8 @@ impl AutoAssigner {
         let mut sorted: Vec<_> = groups.into_iter().collect();
         sorted.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
 
+        let unique_parts = sorted.len();
+
         let mut assignments = Vec::new();
         let mut feeder = 1u32;
 
@@ -92,7 +91,6 @@ impl AutoAssigner {
                 _ => vec![6, 7, 8],
             };
 
-            // Find a reachable nozzle for this feeder
             let nozzle_id = preferred_nozzles
                 .iter()
                 .find(|&&n| Self::can_reach(n, feeder))
@@ -112,12 +110,12 @@ impl AutoAssigner {
             feeder += 1;
         }
 
-        let complexity = (placements.len() as f64).sqrt() * (sorted.len() as f64).ln_1p();
+        let complexity = (placements.len() as f64).sqrt() * (unique_parts as f64).ln_1p();
 
         LoadingPlan {
             assignments,
             total_placements: placements.len(),
-            unique_parts: sorted.len(),
+            unique_parts,
             complexity_score: complexity,
         }
     }

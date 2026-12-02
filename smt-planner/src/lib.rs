@@ -5,6 +5,7 @@ pub mod path;
 pub mod checkpoint;
 pub mod cycle;
 pub mod limits;
+pub mod moves;
 pub mod profile;
 pub mod program;
 

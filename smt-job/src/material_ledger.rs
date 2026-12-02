@@ -28,7 +28,6 @@ impl MaterialLedger {
         let floor_life_hours = match msl {
             1 => None,
             2 => Some(365 * 24),
-            2 => Some(365 * 24), // duplicate guard
             3 => Some(168),
             4 => Some(72),
             5 => Some(48),
@@ -48,7 +47,7 @@ impl MaterialLedger {
     pub fn open(&mut self, part_id: &str) -> Result<(), &'static str> {
         let entry = self.entries.get_mut(part_id).ok_or("Part not found")?;
         if entry.msl == 1 {
-            return Ok(()); // unlimited
+            return Ok(());
         }
         entry.opened_at = Some(Utc::now());
         Ok(())
@@ -121,7 +120,6 @@ mod tests {
     fn consume_blocks_expired() {
         let mut ledger = MaterialLedger::new();
         ledger.set("IC1", 10, 6);
-        // simulate already opened long ago by manually setting
         if let Some(e) = ledger.entries.get_mut("IC1") {
             e.opened_at = Some(Utc::now() - Duration::hours(48));
         }

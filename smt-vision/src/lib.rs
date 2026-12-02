@@ -1,4 +1,4 @@
-// Vision crate
+//! Vision crate
 pub mod feeder;
 pub mod clarity;
 pub mod calibration;

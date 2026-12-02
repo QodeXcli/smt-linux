@@ -1,6 +1,7 @@
 //! Job crate
 
 pub mod board;
+pub mod board_definition;
 pub mod csv_import;
 pub mod feeder_map;
 pub mod fetch;
@@ -15,3 +16,4 @@ pub mod setup_verification;
 
 pub use part_library::PartLibrary;
 pub use setup_verification::SetupVerifier;
+pub use board_definition::BoardDefinition;

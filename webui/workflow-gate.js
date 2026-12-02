@@ -12,6 +12,12 @@
     assigned: false
   };
 
+  async function api(path, opts) {
+    const res = await fetch(path, opts);
+    if (!res.ok) throw new Error(res.statusText);
+    return res.json();
+  }
+
   function inject() {
     if (document.getElementById('workflow-gate')) return;
 
@@ -94,33 +100,61 @@
     const insp = document.getElementById('insp');
     if (!insp) return;
     insp.innerHTML = `
-      <div class="insp-hd"><h2>Top Camera Verify</h2><p>Confirm board identity and orientation</p></div>
+      <div class="insp-hd"><h2>Top Camera Verify</h2><p>Fiducials, clarity, orientation, residual</p></div>
       <div class="insp-body">
         <div class="grp">
           <span class="eyebrow">Board Check</span>
-          <div class="mini">Top camera scans fiducials and board outline to confirm correct board and orientation.</div>
+          <div class="mini">Verifies fiducials, board count, orientation, clarity, and residual.</div>
           <div class="kv"><span>Expected boards</span><b id="vf-expected">—</b></div>
           <div class="kv"><span>Detected</span><b id="vf-detected">—</b></div>
-          <div class="kv"><span>Match</span><b id="vf-match">—</b></div>
+          <div class="kv"><span>Fiducials</span><b id="vf-fids">—</b></div>
+          <div class="kv"><span>Clarity</span><b id="vf-clarity">—</b></div>
+          <div class="kv"><span>Residual</span><b id="vf-residual">—</b></div>
+          <div class="kv"><span>Result</span><b id="vf-match">—</b></div>
           <button id="vf-run" class="primary">Run Camera Verify</button>
         </div>
       </div>
     `;
 
-    document.getElementById('vf-run').onclick = () => {
+    document.getElementById('vf-run').onclick = async () => {
       document.getElementById('vf-detected').textContent = 'Scanning…';
-      setTimeout(() => {
-        const expected = (parseInt(document.querySelector('input[data-oi="rows"]')?.value) || 1) *
-                         (parseInt(document.querySelector('input[data-oi="cols"]')?.value) || 1);
-        document.getElementById('vf-expected').textContent = expected;
-        document.getElementById('vf-detected').textContent = expected;
-        document.getElementById('vf-match').textContent = 'OK';
-        document.getElementById('vf-match').style.color = 'var(--ok)';
-        workflow.cameraVerified = true;
-        workflow.step = 'assign';
-        updateWorkflow();
-        alert('Board verified. Proceeding to auto-assign feeders and nozzles.');
-      }, 1200);
+      const expected = (parseInt(document.querySelector('input[data-oi="rows"]')?.value) || 1) *
+                       (parseInt(document.querySelector('input[data-oi="cols"]')?.value) || 1);
+      document.getElementById('vf-expected').textContent = expected;
+
+      try {
+        const result = await api('/api/verify/board', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            expected_boards: expected,
+            expected_fiducials: 2,
+            min_clarity: 0.01,
+            max_residual_mm: 0.1
+          })
+        });
+
+        document.getElementById('vf-detected').textContent = result.boards_detected;
+        document.getElementById('vf-fids').textContent = result.fiducials_matched;
+        document.getElementById('vf-clarity').textContent = result.clarity.toFixed(2);
+        document.getElementById('vf-residual').textContent = result.residual_mm.toFixed(3);
+
+        if (result.acceptable) {
+          document.getElementById('vf-match').textContent = 'OK';
+          document.getElementById('vf-match').style.color = 'var(--ok)';
+          workflow.cameraVerified = true;
+          workflow.step = 'assign';
+          updateWorkflow();
+          alert('Board verified. Proceeding to auto-assign.');
+        } else {
+          document.getElementById('vf-match').textContent = 'FAIL';
+          document.getElementById('vf-match').style.color = 'var(--warn)';
+          alert('Verification failed: ' + result.reasons.join(', '));
+        }
+      } catch (e) {
+        document.getElementById('vf-match').textContent = 'ERROR';
+        alert('Verify failed: ' + e.message);
+      }
     };
   }
 
@@ -154,7 +188,7 @@
       <div class="insp-body">
         <div class="grp">
           <span class="eyebrow">Assignment</span>
-          <div class="mini">Assigns feeders by package and nozzles by recommended tip. Respects physical reachability.</div>
+          <div class="mini">Assigns feeders by package and nozzles by recommended tip.</div>
           <div class="kv"><span>Parts</span><b id="as-parts">—</b></div>
           <div class="kv"><span>Feeders used</span><b id="as-feeders">—</b></div>
           <div class="kv"><span>Nozzles used</span><b id="as-nozzles">—</b></div>

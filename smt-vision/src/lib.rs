@@ -13,3 +13,4 @@ pub mod calibration;
 pub mod clarity;
 pub mod shape;
 pub mod job;
+pub mod image_tracer;

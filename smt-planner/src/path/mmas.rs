@@ -14,7 +14,7 @@ pub struct MmasConfig {
     pub alpha: f64,
     pub beta: f64,
     pub evaporation: f64,
-    pub q0: f64, // exploitation probability
+    pub q0: f64,
 }
 
 impl Default for MmasConfig {
@@ -49,7 +49,6 @@ impl MaxMinAntSystem {
         }
     }
 
-    /// Run MMAS and return the best tour found.
     pub fn optimize(&mut self, n: usize) -> Individual {
         if n == 0 {
             return Individual::new(vec![]);
@@ -115,7 +114,6 @@ impl MaxMinAntSystem {
 
     fn select_next(&self, current: usize, visited: &[bool], n: usize) -> usize {
         if rand_fast() < self.config.q0 {
-            // exploitation
             let mut best = None;
             let mut best_score = f64::MIN;
             for j in 0..n {
@@ -130,7 +128,6 @@ impl MaxMinAntSystem {
             }
             best.unwrap_or(0)
         } else {
-            // exploration — simple roulette on unvisited
             let mut candidates = Vec::new();
             let mut total = 0.0;
             for j in 0..n {
@@ -146,7 +143,7 @@ impl MaxMinAntSystem {
             }
             let r = rand_fast() * total;
             let mut acc = 0.0;
-            for (j, s) in candidates {
+            for &(j, s) in &candidates {
                 acc += s;
                 if acc >= r {
                     return j;
@@ -157,17 +154,14 @@ impl MaxMinAntSystem {
     }
 
     fn update_pheromone(&mut self, best: &Individual) {
-        // evaporate
         for v in self.pheromone.values_mut() {
             *v *= 1.0 - self.config.evaporation;
         }
-        // deposit on best tour
         let deposit = 1.0 / best.fitness.max(1e-6);
         for w in best.sequence.windows(2) {
             let e = (w[0], w[1]);
             *self.pheromone.entry(e).or_insert(0.0) += deposit;
         }
-        // close the tour
         if let (Some(&first), Some(&last)) = (best.sequence.first(), best.sequence.last()) {
             *self.pheromone.entry((last, first)).or_insert(0.0) += deposit;
         }
@@ -181,7 +175,6 @@ impl MaxMinAntSystem {
 }
 
 fn rand_fast() -> f64 {
-    // simple deterministic for reproducibility; replace with rand in production
     use std::cell::Cell;
     thread_local! {
         static SEED: Cell<u64> = Cell::new(0x12345678);

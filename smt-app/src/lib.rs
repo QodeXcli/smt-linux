@@ -10,3 +10,6 @@ pub mod production;
 pub mod alarm_history;
 pub mod nozzle_manager;
 pub mod compilation_check;
+pub mod dashboard;
+
+pub use dashboard::ProductionDashboard;

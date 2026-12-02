@@ -2,7 +2,7 @@
 
 use axum::Router;
 use tower_http::cors::CorsLayer;
-use crate::api::{AppState, feeder, path, board, job};
+use crate::api::{AppState, feeder, path, board, job, verify};
 
 pub async fn serve(addr: &str) -> anyhow::Result<()> {
     let state = AppState::new();
@@ -11,6 +11,7 @@ pub async fn serve(addr: &str) -> anyhow::Result<()> {
         .merge(path::routes())
         .merge(board::routes())
         .merge(job::routes())
+        .merge(verify::routes())
         .layer(CorsLayer::permissive())
         .with_state(state);
 

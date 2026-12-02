@@ -10,6 +10,10 @@ description = "The host application: composes migration, job, planner, superviso
 name = "smt"
 path = "src/main.rs"
 
+[[bin]]
+name = "smt-api"
+path = "src/bin/api.rs"
+
 [dependencies]
 smt-contract   = { path = "../smt-contract" }
 smt-protocol   = { path = "../smt-protocol" }
@@ -18,12 +22,18 @@ smt-job        = { path = "../smt-job" }
 smt-planner    = { path = "../smt-planner" }
 smt-link       = { path = "../smt-link" }
 smt-supervisor = { path = "../smt-supervisor" }
+smt-vision     = { path = "../smt-vision" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4.5.61", features = ["derive"] }
 toml = "0.9.6"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1.0", features = ["v4", "serde"] }
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.5", features = ["cors"] }
+tracing = "0.1"
+anyhow = "1"
 
 [lints]
 workspace = true

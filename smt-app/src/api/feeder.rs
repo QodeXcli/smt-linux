@@ -28,7 +28,7 @@ async fn start(
     State(state): State<AppState>,
     Json(req): Json<StartRequest>,
 ) -> Json<StartResponse> {
-    let store = state.feeder_store.read().await;
+    let mut store = state.feeder_store.write().await;
     let existing = store.load(req.feeder_id, req.nozzle_id);
     let session = FeederTeachSession {
         session_id: uuid::Uuid::new_v4().to_string(),

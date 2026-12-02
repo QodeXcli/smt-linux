@@ -5,8 +5,8 @@
 
 use serde::{Serialize, Deserialize};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::io::{self, Write};
+use std::path::PathBuf;
+use std::io;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageRecord {
@@ -110,7 +110,7 @@ fn simple_compress(data: &[u8]) -> Vec<u8> {
     while i < data.len() {
         let b = data[i];
         let mut count = 1u8;
-        while i + count as usize < data.len() && data[i + count as usize] == b && count < 255 {
+        while i + (count as usize) < data.len() && data[i + count as usize] == b && count < 255 {
             count += 1;
         }
         out.push(count);

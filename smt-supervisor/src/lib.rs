@@ -10,3 +10,4 @@ pub mod alarms;
 
 pub use production::ProductionController;
 pub use alarms::AlarmHistory;
+pub use command::OperatorCommand;

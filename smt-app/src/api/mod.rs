@@ -4,6 +4,7 @@
 pub mod feeder;
 pub mod board;
 pub mod path;
+pub mod job;
 pub mod state;
 pub mod server;
 

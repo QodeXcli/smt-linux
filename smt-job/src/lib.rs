@@ -19,4 +19,4 @@ pub use part_library::PartLibrary;
 pub use setup_verification::SetupVerifier;
 pub use board_definition::BoardDefinition;
 pub use material_ledger::MaterialLedger;
-pub use job::{JobParseError, JobPlan};
+pub use job::{JobParseError, JobPlan, JobDefect};

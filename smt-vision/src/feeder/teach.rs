@@ -20,7 +20,7 @@ pub struct FeederTeachApi {
 }
 
 impl FeederTeachApi {
-    pub fn start_session(&self, feeder_id: u32, nozzle_id: u32) -> FeederTeachSession {
+    pub fn start_session(&mut self, feeder_id: u32, nozzle_id: u32) -> FeederTeachSession {
         let existing = self.calib_store.load(feeder_id, nozzle_id);
         let existing_ref = existing.as_ref();
         FeederTeachSession {

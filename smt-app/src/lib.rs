@@ -11,5 +11,7 @@ pub mod alarm_history;
 pub mod nozzle_manager;
 pub mod compilation_check;
 pub mod dashboard;
+pub mod nozzle_health;
 
 pub use dashboard::ProductionDashboard;
+pub use nozzle_health::NozzleHealthMonitor;

@@ -1403,6 +1403,57 @@
           <div class="note" id="wizInfo" style="white-space:pre-line"></div>
         </div>
       </div>
+
+    <!-- Admin Teach + feeder calibration + autofocus (ported from feat/studio-ui-restore onto this Studio). -->
+    <div class="card" id="adminTeachCard">
+      <div class="card-hd"><h2>🔬 جلسه آموزش (Admin Teach)</h2><span class="badge" id="teachSessionBadge">جلسه فعال نیست</span></div>
+      <div class="note">این جلسه جدا از دکمهٔ ARM دستگاه است: فقط ابزارهای آموزش زیر را باز می‌کند و خودش دستگاه را ARM نمی‌کند. دست روی E-Stop باشد.</div>
+      <div class="toolbar" style="flex-wrap:wrap;gap:8px;margin-top:8px">
+        <input id="teachOperatorId" type="text" placeholder="نام یا کد اپراتور" class="fi" style="min-width:160px">
+        <label style="display:flex;gap:6px;align-items:center;font-size:12.5px"><input type="checkbox" id="teachAckSafety"> کنار دستگاه‌ام، دست روی E-Stop</label>
+        <button class="btn btn-primary" id="btnTeachArm" onclick="teachArm()">🔓 فعال‌سازی جلسه آموزش</button>
+        <button class="btn" onclick="teachDisarm()">غیرفعال</button>
+        <button class="btn" style="background:#7a1f1f;color:#fff" onclick="teachStopAll()">🛑 توقف کامل (STOP ALL)</button>
+      </div>
+      <div class="note" id="teachSessionStatus">جلسه آموزش فعال نیست — تمبر، فوکوس، dry-hover، click-to-center و رها کردن قطعه تا فعال‌سازی رد می‌شوند. جلسه بعد از ۱۵ دقیقه بی‌کاری بسته می‌شود.</div>
+
+      <div class="grid-2" style="margin-top:12px">
+        <div class="stack">
+          <div class="sub-title">🔍 فوکوس خودکار (Autofocus)</div>
+          <div class="note">کنتراست Tenengrad همان فریم زندهٔ دوربین پایین را می‌سنجد. محور Z را خودش حرکت نمی‌دهد: Z را با دکمه‌های هد جوگ کنید و دوباره بسنجید.</div>
+          <div class="toolbar">
+            <button class="btn" id="btnAutofocus" onclick="runAutofocus()" style="background:#8957e5;border-color:#a371f7;color:#fff">🔍 سنجش فوکوس (Tenengrad)</button>
+            <span class="note" id="afResult"></span>
+          </div>
+        </div>
+        <div class="stack">
+          <div class="sub-title">🔖 کالیبره با تمبر (Stamp)</div>
+          <div class="note">موقعیت گانتری روی تمبر و موقعیت وقتی همان تمبر زیر دوربین بالا دیده می‌شود. اختلاف، آفست نازل است.</div>
+          <div class="toolbar" style="flex-wrap:wrap">
+            <label class="field"><span class="fl">نازل</span><input id="stampNoz" class="fi num" type="number" min="1" max="12" value="1" style="width:64px"></label>
+            <label class="field"><span class="fl">X تمبر</span><input id="stampX" class="fi num" type="number" step="0.01" style="width:90px"></label>
+            <label class="field"><span class="fl">Y تمبر</span><input id="stampY" class="fi num" type="number" step="0.01" style="width:90px"></label>
+            <label class="field"><span class="fl">X مشاهده</span><input id="stampViewX" class="fi num" type="number" step="0.01" style="width:90px"></label>
+            <label class="field"><span class="fl">Y مشاهده</span><input id="stampViewY" class="fi num" type="number" step="0.01" style="width:90px"></label>
+            <button class="btn" onclick="fillStampFromCurrent()">موقعیت فعلی ←</button>
+            <button class="btn btn-primary" onclick="stampCalibrate()">🔖 محاسبه آفست</button>
+          </div>
+          <div class="note" id="stampResult"></div>
+        </div>
+      </div>
+
+      <div class="sub-title" style="margin-top:12px">📦 آموزش فیدر (Dry-hover / رها کردن قطعه)</div>
+      <div class="note">Dry-hover نازل را روی جیب فیدرِ آموزش‌داده‌شده می‌برد (حرکت واقعی). فیدر باید در کارت «فیدرها و ارتفاع‌ها» آموزش داده شده باشد.</div>
+      <div class="toolbar" style="flex-wrap:wrap">
+        <label class="field"><span class="fl">فیدر</span><input id="teachFeeder" class="fi num" type="number" min="1" max="80" value="1" style="width:70px"></label>
+        <label class="field"><span class="fl">نازل</span><input id="teachNoz" class="fi num" type="number" min="1" max="12" value="1" style="width:64px"></label>
+        <button class="btn" data-motion onclick="teachDryHover()">🖱 Dry-hover (رفتن روی فیدر)</button>
+        <button class="btn" onclick="teachRelease()">💨 رها کردن قطعه (قطع وکیوم)</button>
+        <label style="display:flex;gap:6px;align-items:center;font-size:12.5px"><input type="checkbox" id="clickCenterOn"> کلیک روی تصویر دوربین بالا = رفتن به آن نقطه (نیاز به کالیبرهٔ صفحه شیشه‌ای)</label>
+      </div>
+      <div class="note" id="teachActionStatus"></div>
+    </div>
+
     </div>
     <!-- 0201 accuracy (plan0201 commit C5): the glass-plate calibration of the top camera and the
          gantry (block 1) and the bottom-camera map made with nozzle 1's tip (block 2). Commit C6:
@@ -1850,7 +1901,7 @@
             <span class="note" id="homeBlockers">—</span>
             <hr style="border:0;border-top:1px solid var(--border);margin:8px 0">
             <b style="font-size:12px">🔌 بررسی سنسورهای Home (یک بار، بدون هیچ حرکتی)</b>
-            <span class="note">ریست تا وقتی قفل است که کنترلر خودش تغییر هر دو سنسور را <b>دیده باشد</b>. به سیم‌کشی شک نیست: این بررسی دو چیز را ثبت می‌کند که ریست لازم دارد — اینکه X و Y جابه‌جا نیستند، و اینکه هر سنسور وقتی جلویش گرفته می‌شود ON می‌خواند یا OFF. دکمه را بزنید و وقتی گفت، یک انگشت یا تکه کاغذ را داخل شکاف همان سنسور نگه دارید. اگر گانتری در گوشهٔ عقب-راست است، اول با دست (Disarm) چند سانت از سنسورها دورش کنید.</span>
+            <span class="note">این بررسی اختیاری است و ریست را قفل نمی‌کند. اگر بزنید، کنترلر تغییر هر دو سنسور را می‌بیند و قطبیت را ثبت می‌کند — اینکه X و Y جابه‌جا نیستند، و اینکه هر سنسور وقتی جلویش گرفته می‌شود ON می‌خواند یا OFF. هیچ حرکتی نمی‌فرستد. دکمه را بزنید و وقتی گفت، یک انگشت یا تکه کاغذ را داخل شکاف همان سنسور نگه دارید. اگر گانتری در گوشهٔ عقب-راست است، اول با دست (Disarm) چند سانت از سنسورها دورش کنید.</span>
             <div class="toolbar">
               <button class="btn btn-primary btn-grow" id="sensorCheckBtn" onclick="sensorCheckAll()">🔌 بررسی سنسورها (بدون حرکت)</button>
             </div>
@@ -3138,7 +3189,8 @@ function renderPowerOnBar(st) {
 
   // The corner reference is a workaround. It is offered only while nothing better exists,
   // and the note next to it says which case the machine is in.
-  document.querySelectorAll('.reset-btn').forEach(b => { b.disabled = !avail; });
+  // Reset Home is no longer locked on the sensor-check flags.
+  document.querySelectorAll('.reset-btn').forEach(b => { b.disabled = false; });
   const cornerRow = document.getElementById('cornerRow');
   if (cornerRow) cornerRow.style.display = avail ? 'none' : '';
   const cornerNote = document.getElementById('cornerNote');
@@ -3146,7 +3198,7 @@ function renderPowerOnBar(st) {
     cornerNote.style.opacity = avail ? '0.55' : '1';
     cornerNote.innerHTML = avail
       ? 'سنسورها تأیید شده‌اند: بعد از هر روشن شدن فقط یک بار «⟲ ریست». مرجع دستی گوشه دیگر نشان داده نمی‌شود، و حرکت از روی مرجع دستیِ قدیمی رد می‌شود.'
-      : 'ریست هنوز قفل است چون کنترلر تغییر سنسورهای Home (X → IN0، Y → IN1) را هنوز ندیده. «🔌 بررسی سنسورها» را بالا بزنید — هیچ حرکتی نمی‌فرستد. تا آن موقع فقط مرجع دستی گوشه: Disarm، گانتری را با دست تا ته به عقب و راست ببرید، دکمه را بزنید.';
+      : 'ریست قفل نیست. «🔌 بررسی سنسورها» هنوز مفید است (هیچ حرکتی نمی‌فرستد) ولی برای ریست لازم نیست. اگر بخواهید، مرجع دستی گوشه هم هست: Disarm، گانتری را با دست تا ته به عقب و راست ببرید، دکمه را بزنید.';
   }
 
   if (st.homing_active) {
@@ -3163,8 +3215,8 @@ function renderPowerOnBar(st) {
     title.textContent = '⏻ دستگاه مکان گانتری را نمی‌داند';
     why.textContent = avail
       ? 'یک‌بار «⟲ ریست» (اگر ARM نباشد خودش ARM می‌کند): نازل‌ها بالا، X و Y سریع تا سنسورهای عقب-راست، آهسته از روی سنسور، بعد جلو تا نقطهٔ توقف. ⚠ این یک حرکت است و هیچ حد سخت‌افزاری جلودارش نیست — دست روی دکمهٔ قطع اضطراری.'
-      : 'ریست هنوز قفل است: یک بار «🔌 بررسی سنسورها» را در زبانهٔ کنترل حرکتی بزنید (هیچ حرکتی نمی‌فرستد).';
-    btn.disabled = !avail;
+      : 'یک‌بار «⟲ ریست» (اگر ARM نباشد خودش ARM می‌کند): نازل‌ها بالا، X و Y سریع تا سنسورهای عقب-راست، آهسته از روی سنسور، بعد جلو تا نقطهٔ توقف. ⚠ این یک حرکت است و هیچ حد سخت‌افزاری جلودارش نیست — دست روی دکمهٔ قطع اضطراری. «🔌 بررسی سنسورها» اختیاری است.';
+    btn.disabled = false;
     return;
   }
   if (src === 'corner_manual' && avail) {
@@ -3191,7 +3243,7 @@ function renderPowerOnBar(st) {
   why.textContent = src === 'mark'
     ? 'این همان مرجع دستیِ قبلی است که از روی علامت جلو آورده شده، نه یک چرخهٔ Home.'
     : 'تکرارپذیری‌اش فقط به اندازهٔ ته‌بندهای مکانیکی است و طول کورس X اندازه‌گیری نشده.';
-  btn.disabled = !avail;
+  btn.disabled = false;
 }
 
 // One button (owner, 2026-10-18): when the gantry is not live, Reset arms it first, so this
@@ -3223,6 +3275,150 @@ async function pressResetRun() {
 
 // The head reset's outcome in Persian: which nozzles did not reach their home sensor, or why
 // the board did not answer at all.
+
+// ===== Admin Teach (ported onto this Studio) =====
+async function postAdmin(path, body) {
+  const r = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {})
+  });
+  let j = {};
+  try { j = await r.json(); } catch (e) { j = {}; }
+  if (!r.ok || j.error) {
+    const msg = j.error || ('HTTP ' + r.status);
+    logAction('⚠️ Admin Teach: ' + msg);
+    if (typeof showToast === 'function') showToast(typeof translateRefusal === 'function' ? translateRefusal(msg, j.code) : msg);
+    throw new Error(msg);
+  }
+  if (j.armed === false || j.gantry_enabled !== undefined) {
+    try { updateUI(j); } catch (e) {}
+  }
+  return j;
+}
+async function getAdmin(path) {
+  const r = await fetch(path);
+  let j = {};
+  try { j = await r.json(); } catch (e) { j = {}; }
+  return j;
+}
+function teachShow(msg) {
+  const el = document.getElementById('teachSessionStatus');
+  if (el) el.textContent = msg;
+  const b = document.getElementById('teachSessionBadge');
+  if (b) b.textContent = (msg && msg.indexOf('فعال است') >= 0) ? 'جلسه فعال' : 'جلسه فعال نیست';
+}
+async function refreshTeachSession() {
+  try {
+    const s = await getAdmin('/api/admin/session');
+    if (s && s.armed && s.alive) teachShow('جلسه آموزش فعال است' + (s.operator ? (' — ' + s.operator) : '') + '. بعد از ۱۵ دقیقه بی‌کاری بسته می‌شود.');
+    else teachShow('جلسه آموزش فعال نیست — تمبر، فوکوس، dry-hover، click-to-center و رها کردن قطعه تا فعال‌سازی رد می‌شوند.');
+  } catch (e) {}
+}
+async function teachArm() {
+  const op = (document.getElementById('teachOperatorId') || {}).value || '';
+  const ack = !!(document.getElementById('teachAckSafety') || {}).checked;
+  try {
+    const r = await postAdmin('/api/admin/session/arm', { operator_id: op, ack_safety: ack });
+    teachShow('جلسه آموزش فعال است' + (r.operator ? (' — ' + r.operator) : '') + '. این دستگاه را ARM نکرد.');
+    logAction('جلسه Admin Teach فعال شد (دستگاه ARM نشد).');
+  } catch (e) {}
+}
+async function teachDisarm() {
+  try {
+    await postAdmin('/api/admin/session/disarm', {});
+    teachShow('جلسه آموزش بسته شد.');
+    logAction('جلسه Admin Teach بسته شد.');
+  } catch (e) {}
+}
+async function teachStopAll() {
+  try {
+    const r = await postAdmin('/api/admin/stop-all', {});
+    teachShow('STOP ALL فرستاده شد. جلسه آموزش بسته شد. دستگاه باید Disarm باشد.');
+    logAction('Admin Teach STOP ALL: ' + (r.last || 'stop sent'));
+    if (r.armed) logAction('⚠️ STOP ALL: status still reports armed — press DISARM / E-Stop.');
+  } catch (e) {}
+}
+async function runAutofocus() {
+  try {
+    const r = await postAdmin('/api/camera/bottom/autofocus', {});
+    const el = document.getElementById('afResult');
+    const msg = 'Tenengrad ' + (r.tenengrad != null ? Number(r.tenengrad).toFixed(1) : '?') + (r.mean != null ? ('، میانگین روشنایی ' + Number(r.mean).toFixed(1)) : '') + ' — ' + (r.note || '');
+    if (el) el.textContent = msg;
+    logAction('Autofocus: ' + msg);
+  } catch (e) {}
+}
+function fillStampFromCurrent() {
+  const st = machineState || {};
+  const sx = document.getElementById('stampX');
+  const sy = document.getElementById('stampY');
+  const vx = document.getElementById('stampViewX');
+  const vy = document.getElementById('stampViewY');
+  if (sx && (sx.value === '' || sx.value == null)) sx.value = st.x;
+  if (sy && (sy.value === '' || sy.value == null)) sy.value = st.y;
+  if (vx) vx.value = st.x;
+  if (vy) vy.value = st.y;
+}
+async function stampCalibrate() {
+  const noz = Number((document.getElementById('stampNoz') || {}).value || 1);
+  try {
+    const r = await postAdmin('/api/admin/nozzle/' + noz + '/stamp-calibrate', {
+      stamp_gantry_xy_mm: [Number(document.getElementById('stampX').value), Number(document.getElementById('stampY').value)],
+      view_gantry_xy_mm: [Number(document.getElementById('stampViewX').value), Number(document.getElementById('stampViewY').value)]
+    });
+    const el = document.getElementById('stampResult');
+    const msg = 'آفست نازل ' + noz + ': X ' + r.offset_xy_mm[0] + '، Y ' + r.offset_xy_mm[1] + ' mm. ' + (r.last || '');
+    if (el) el.textContent = msg;
+    logAction(msg);
+  } catch (e) {}
+}
+async function teachDryHover() {
+  const slot = Number((document.getElementById('teachFeeder') || {}).value || 1);
+  const noz = Number((document.getElementById('teachNoz') || {}).value || 1);
+  if (!confirm('Dry-hover: نازل ' + noz + ' روی فیدر ' + slot + ' می‌رود. دست روی E-Stop باشد. ادامه؟')) return;
+  try {
+    const r = await postAdmin('/api/admin/feeder/' + slot + '/dry-hover', { nozzle: noz });
+    const msg = r.message || r.last || ('Dry-hover feeder ' + slot);
+    const el = document.getElementById('teachActionStatus');
+    if (el) el.textContent = msg;
+    logAction('Dry-hover: ' + msg);
+  } catch (e) {}
+}
+async function teachRelease() {
+  const noz = Number((document.getElementById('teachNoz') || {}).value || 1);
+  try {
+    const r = await postAdmin('/api/admin/part/release', { nozzle: noz });
+    const el = document.getElementById('teachActionStatus');
+    if (el) el.textContent = r.last || ('نازل ' + noz + ' رها شد');
+    logAction(r.last || ('part release nozzle ' + noz));
+  } catch (e) {}
+}
+async function topCamClick(ev) {
+  const on = document.getElementById('clickCenterOn');
+  if (!on || !on.checked) return;
+  const img = ev.currentTarget;
+  const rec = img.getBoundingClientRect();
+  if (!rec.width || !rec.height) return;
+  const x = ev.clientX - rec.left;
+  const y = ev.clientY - rec.top;
+  const dx = x - rec.width / 2;
+  const dy = y - rec.height / 2;
+  try {
+    const r = await postAdmin('/api/admin/click-center', { dx_px: dx, dy_px: dy, image_w: rec.width, image_h: rec.height });
+    logAction('Click-to-center: target ' + (r.target_xy_mm || []).join(', ') + ' mm');
+  } catch (e) {}
+}
+function wireAdminTeachClicks() {
+  document.querySelectorAll('img[data-stream="top"]').forEach(img => {
+    if (img.dataset.adminClickWired) return;
+    img.dataset.adminClickWired = '1';
+    img.addEventListener('click', topCamClick);
+  });
+}
+document.addEventListener('DOMContentLoaded', () => { wireAdminTeachClicks(); refreshTeachSession(); });
+setTimeout(() => { wireAdminTeachClicks(); refreshTeachSession(); }, 1500);
+
+
 function headResetFa(msg) {
   const m = /NOT homed: nozzle ([\d, ]+)/.exec(msg || '');
   if (m) return `نازل ${m[1].trim()} در ریست هد به سنسور بالای خود نرسید. سنسور، کابل یا مکانیک آن را ببینید؛ این نازل تا Home نشود فقط بالا می‌رود.\n(${msg})`;
@@ -3870,7 +4066,7 @@ const REFUSAL_FA = [
   // ⚠ The reasons come from Get-HomingBlockers on the server and are appended below by
   // translateRefusal, so this line says what to DO and never restates them - a hard-coded
   // blocker here goes stale the moment the machine changes.
-  [/Homing is not available|Reset cannot home/, 'ریست هنوز قفل است. یک بار «🔌 بررسی سنسورها» را در زبانهٔ کنترل حرکتی بزنید (هیچ حرکتی نمی‌فرستد) و وقتی گفت، انگشت را داخل شکاف هر سنسور نگه دارید. بعد از آن، بعد از هر روشن‌شدن فقط یک بار ریست.'],
+  [/Homing is not available|Reset cannot home/, 'ریست در دسترس است. اگر سرور هنوز خانه‌کردن را رد کرد، پیام همان درخواست را بخوانید. «🔌 بررسی سنسورها» اختیاری است و هیچ حرکتی نمی‌فرستد.'],
   [/Reference mark not taught/, 'علامت مرجع هنوز ثبت نشده: یک بار مرجع گوشه را بگیرید، دوربین را روی علامت ببرید و «ثبت علامت مرجع» را بزنید.'],
   [/Top camera not calibrated/, 'دوربین بالا کالیبره نشده: یک بار «کالیبره‌ی دوربین» را اجرا کنید.'],
   [/mark was not found|degenerate/, 'علامت مرجع در تصویر پیدا نشد یا کالیبراسیون دوربین معتبر نیست.'],

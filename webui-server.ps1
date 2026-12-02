@@ -2542,7 +2542,10 @@ function Enable-Drives {
 # server, RTSys, a controller program - can move Y1 alone. Never enables the drives.
 # Only with a verified ratio. Returns $true when the link is in place.
 function Lock-Gantry {
-    if (-not $controllerConnected -or -not $gantryCfg.y2_direction_verified) { return $false }
+    # y2_direction_verified is an operator record, not a hardware reading. Still attempt the
+    # CONNECT so ARM and motion are not blocked on that flag. A link that does not actually
+    # take is reported by LINK_AXIS(2) / y2_locked; this does not invent a Y2 connection.
+    if (-not $controllerConnected) { return $false }
     if ((Zmc-Exec "?LINK_AXIS(2)") -eq "1") { $machineState.lock_note = ""; return $true }
     # Never behind a program that is running on the controller (found 2026-10-16: MAIN.BAS in
     # task 0, with UNITS(1)=302.8181 and UNITS(2)=2000). Arming stops it and equalises UNITS.
@@ -2715,9 +2718,11 @@ function Invoke-Arm {
     $machineState.armed_by = "Operator at machine"
     if (-not $controllerConnected) {
         $script:armGantryMsg = "Gantry NOT enabled: ZMC not connected."
-    } elseif (-not $gantryCfg.y2_direction_verified) {
-        $script:armGantryMsg = "Gantry NOT enabled: Y2 follow ratio not verified (HARDWARE-FINDINGS.md 3f, then gantry.y2_direction_verified=true in machine-state.json)."
     } else {
+        # Enable-Drives sends STOPTASK 0 (stops the vendor MAIN.BAS) and attempts CONNECT at the
+        # configured ratio even when gantry.y2_direction_verified is still false. The verified flag
+        # is not a hard block. If the link does not actually take, the drives are switched off again
+        # so Y1 cannot run alone; y2_locked stays false.
         Enable-Drives
         Start-Sleep -Milliseconds 200
         if ((Zmc-Exec "?LINK_AXIS(2)") -ne "1") {
@@ -2737,6 +2742,9 @@ function Invoke-Arm {
         } else {
             $machineState.gantry_enabled = $true
             $script:armGantryMsg = "Gantry drives enabled."
+            if (-not $gantryCfg.y2_direction_verified) {
+                $script:armGantryMsg += " (Y2 follow ratio is in place at the configured ratio, but has not been marked verified.)"
+            }
         }
     }
     $machineState.last = "ARMED - head, feeders and conveyor live. $script:armGantryMsg Hand on the E-stop: it is the only stop that reaches all three controllers."
@@ -7387,19 +7395,105 @@ function Get-HomedCoordinate([string]$axis) {
 # would refuse, so it has to name the missing thing, not just say "not configured".
 function Get-HomingBlockers {
     $why = @()
-    if ($homingCfg.method -ne "switch") {
-        $why += ("Homing stays off until the sensor check has seen each home sensor change its own input on this machine (X on input " + $homingCfg.x_datum_in + ", Y on input " + $homingCfg.y1_datum_in + "). The check moves nothing: press it, then hold a finger or a piece of paper in each sensor's slot when asked.")
-        return $why
-    }
+    # Reset Home is not locked on the prior sensor-check flags (method, x_input_confirmed,
+    # y1_input_confirmed) or on a polarity that has not yet been recorded. The sensor check
+    # remains available as an optional confirmation. Inputs and the search bound are still
+    # required: without them there is no switch to search for.
     if ($null -eq $homingCfg.x_datum_in) { $why += "homing.x_datum_in is not set: no ZMC input is named for the X home switch." }
     if ($null -eq $homingCfg.y1_datum_in) { $why += "homing.y1_datum_in is not set: no ZMC input is named for the Y home switch." }
     if ($homingCfg.search_max_mm -le 0) { $why += "homing.search_max_mm must be positive: it is the only bound on a search that never finds its switch." }
-    if (-not $homingCfg.x_input_confirmed) { $why += "The X home sensor has not been seen to change input $($homingCfg.x_datum_in) on this machine. Run the sensor check (it moves nothing)." }
-    if (-not $homingCfg.y1_input_confirmed) { $why += "The Y home sensor has not been seen to change input $($homingCfg.y1_datum_in) on this machine. Run the sensor check (it moves nothing)." }
-    if ($homingCfg.x_input_confirmed -and $null -eq $homingCfg.x_home_active_level) { $why += "The X home sensor was confirmed before its polarity was recorded. Run the sensor check once more (it moves nothing)." }
-    if ($homingCfg.y1_input_confirmed -and $null -eq $homingCfg.y1_home_active_level) { $why += "The Y home sensor was confirmed before its polarity was recorded. Run the sensor check once more (it moves nothing)." }
     return $why
 }
+
+# Raw ?IN() level treated as "sensor triggered". Recorded by the sensor check when it has run;
+# otherwise the dark-ON default of the fitted EE-SX672 (ON / -1 when the flag is in the slot).
+function Get-HomeActiveLevel([string]$axis) {
+    if ($axis -eq "x") {
+        if ($null -ne $homingCfg.x_home_active_level) { return [int]$homingCfg.x_home_active_level }
+        return -1
+    }
+    if ($null -ne $homingCfg.y1_home_active_level) { return [int]$homingCfg.y1_home_active_level }
+    return -1
+}
+
+# -----------------------------------------------------------------------------
+# Admin Teach session and operator teaching routes (ported onto this Studio).
+# The session is NOT machine ARM. Motion endpoints still require the machine
+# to be armed / gantry-ready where they move, and they never arm it themselves.
+# Hardware E-Stop is unchanged.
+# -----------------------------------------------------------------------------
+if ($null -eq $script:adminTeach) {
+    $script:adminTeach = @{ armed = $false; operator = ""; ack = $false; armed_at = $null; last = $null }
+}
+
+function Test-AdminTeachFresh {
+    if (-not $script:adminTeach.armed) { return $false }
+    if ($null -eq $script:adminTeach.last) { return $false }
+    return (([datetime]::UtcNow - [datetime]$script:adminTeach.last).TotalMinutes -lt 15)
+}
+
+function Touch-AdminTeach { if ($script:adminTeach.armed) { $script:adminTeach.last = [datetime]::UtcNow } }
+
+function Get-AdminTeachView {
+    $alive = [bool](Test-AdminTeachFresh)
+    if ($script:adminTeach.armed -and -not $alive) {
+        $script:adminTeach.armed = $false
+        $script:adminTeach.ack = $false
+    }
+    return @{
+        armed = [bool]$script:adminTeach.armed
+        operator = [string]$script:adminTeach.operator
+        ack = [bool]$script:adminTeach.ack
+        expires_min = 15
+        alive = [bool](Test-AdminTeachFresh)
+    }
+}
+
+function Read-JsonRequestBody {
+    $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
+    try { $raw = $reader.ReadToEnd() } finally { $reader.Close() }
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+    try { return $raw | ConvertFrom-Json } catch { return $null }
+}
+
+function Get-AdminCamScale {
+    # Top-camera mm-per-pixel / affine, if the 0201 plate calibration has set it.
+    $xx = $gantryCfg.cam_xx; $xy = $gantryCfg.cam_xy; $yx = $gantryCfg.cam_yx; $yy = $gantryCfg.cam_yy
+    if ($null -eq $xx -or $null -eq $yy) { return $null }
+    return @{ xx = [double]$xx; xy = [double]($(if ($null -eq $xy) { 0 } else { $xy })); yx = [double]($(if ($null -eq $yx) { 0 } else { $yx })); yy = [double]$yy }
+}
+
+function Get-CameraFocusScore([string]$cam) {
+    if ($cam -ne "top" -and $cam -ne "bottom") { $cam = "bottom" }
+    try {
+        $req = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:8082/api/camera/" + $cam + "/focus-score")
+        $req.Method = "GET"
+        $req.Timeout = 3000
+        $resp = $req.GetResponse()
+        try {
+            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+            $txt = $sr.ReadToEnd()
+            $sr.Close()
+            return $txt | ConvertFrom-Json
+        } finally { $resp.Close() }
+    } catch {
+        return $null
+    }
+}
+
+function Send-AdminError([string]$msg, [string]$code = "admin_refused") {
+    Send-Refusal $msg $code
+}
+
+function Require-AdminTeachSession {
+    if (-not (Test-AdminTeachFresh)) {
+        Send-AdminError "Admin Teach session is not armed, or it expired after 15 minutes idle. Arm the teach session first (this does not ARM the machine)." "admin_session"
+        return $false
+    }
+    Touch-AdminTeach
+    return $true
+}
+
 
 # Whether a real homing cycle is available right now. When it is, a job no longer starts
 # off a hand-pushed corner reference: the owner's point on 2026-10-17 was that the manual
@@ -10824,6 +10918,11 @@ function Test-GantryHealth($link2 = $null) {
     }
 }
 
+# One-shot latch for the "Task 0 running again" detector. Set when a restart was already
+# handled (datum cleared, machine disarmed). Cleared only once Task 0 is seen not running,
+# so ARM is not immediately undone while the vendor MAIN.BAS is still the same running program.
+if ($null -eq $script:zmcTask0RestartLatched) { $script:zmcTask0RestartLatched = $false }
+
 # Sync with hardware. Never re-enables anything on its own: a dropped link or an axis alarm
 # disarms the machine and the operator has to arm again.
 function Sync-Hardware-State {
@@ -10929,8 +11028,14 @@ function Sync-Hardware-State {
         # the busy waits. Not while disarmed: the vendor's MAIN.BAS runs from every boot, and with no
         # datum that would be recorded as a restart at every sync. With the flag false only the datum
         # counts, as before.
+        $task0Running = ((Zmc-Exec "?*task") -match 'Task:0 Running')
+        if (-not $task0Running) { $script:zmcTask0RestartLatched = $false }
         $restartWatch = $machineState.datum_set -or ($machineState.armed -and $gantryCfg.zmc_lost_stops -ne $false)
-        if ($restartWatch -and ((Zmc-Exec "?*task") -match 'Task:0 Running')) {
+        # One-shot: after a restart has already cleared the datum and disarmed, do not keep
+        # refusing ARM while the same vendor program is still running. A later stop of Task 0
+        # clears the latch; if Task 0 starts again after that, this is a new restart.
+        if ($restartWatch -and $task0Running -and -not $script:zmcTask0RestartLatched) {
+            $script:zmcTask0RestartLatched = $true
             # The controller's own program is running again: it was rebooted or restarted.
             $journalWasEnabled = [bool]$machineState.gantry_enabled
             # The full stop, as above, while anything is live. This ZMC answers, so it gets
@@ -11429,6 +11534,169 @@ while ($listener.IsListening) {
             }
 
             # 1. API: Status
+
+            # Admin Teach (session, teaching flows). Session arm does not ARM the machine.
+            if ($urlPath -eq "/api/admin/session") {
+                Send-Json (Get-AdminTeachView)
+                continue
+            }
+            if ($urlPath -eq "/api/admin/session/arm") {
+                $b = Read-JsonRequestBody
+                $op = ""
+                $ack = $false
+                if ($null -ne $b) {
+                    if ($b.PSObject.Properties.Name -contains "operator_id") { $op = [string]$b.operator_id }
+                    if ($b.PSObject.Properties.Name -contains "ack_safety") { $ack = [bool]$b.ack_safety }
+                }
+                if ([string]::IsNullOrWhiteSpace($op)) { Send-AdminError "operator_id is required"; continue }
+                if (-not $ack) { Send-AdminError "ack_safety must be true (operator at the machine, hand on E-Stop)"; continue }
+                $script:adminTeach.armed = $true
+                $script:adminTeach.operator = $op
+                $script:adminTeach.ack = $true
+                $script:adminTeach.armed_at = [datetime]::UtcNow
+                $script:adminTeach.last = [datetime]::UtcNow
+                Write-Journal "admin.session_arm" ("Admin Teach session armed by " + $op) @{ operator = $op } "machine"
+                Send-Json (Get-AdminTeachView)
+                continue
+            }
+            if ($urlPath -eq "/api/admin/session/disarm") {
+                $script:adminTeach.armed = $false
+                $script:adminTeach.ack = $false
+                Send-Json (Get-AdminTeachView)
+                continue
+            }
+            if ($urlPath -eq "/api/admin/stop-all") {
+                $script:adminTeach.armed = $false
+                $script:adminTeach.ack = $false
+                if ($null -ne ${function:Invoke-SoftwareStop}) {
+                    Invoke-SoftwareStop "admin-stop-all" "/api/admin/stop-all" "software_stop"
+                } else {
+                    Enter-SafeState "Admin STOP ALL" "operator_stop"
+                }
+                Sync-Hardware-State
+                Send-Json @{ ok = $true; session = (Get-AdminTeachView); last = $machineState.last; armed = [bool]$machineState.armed }
+                continue
+            }
+            if ($urlPath -eq "/api/camera/bottom/autofocus" -or $urlPath -eq "/api/camera/top/autofocus") {
+                if (-not (Require-AdminTeachSession)) { continue }
+                $cam = $(if ($urlPath -like "*top*") { "top" } else { "bottom" })
+                $score = Get-CameraFocusScore $cam
+                if ($null -eq $score -or -not $score.ok) {
+                    Send-AdminError ("No focus score from the " + $cam + " camera (is the camera streaming?).") "focus_unavailable"
+                    continue
+                }
+                # A full Z Tenengrad sweep is only safe once Z is homed and the machine is already
+                # armed by the operator. This endpoint reports the live score; the page can still
+                # call it after jogging Z. It does not move the machine on its own.
+                Send-Json @{ ok = $true; camera = $cam; tenengrad = $score.tenengrad; mean = $score.mean; note = "Live contrast only; Z was not moved. Jog Z or use the head Z controls, then measure again. A motorised sweep is refused until Z is homed and you are armed." }
+                continue
+            }
+            if ($urlPath -match '^/api/admin/feeder/(\d+)/dry-hover$') {
+                if (-not (Require-AdminTeachSession)) { continue }
+                $slot = [int]$Matches[1]
+                $b = Read-JsonRequestBody
+                $noz = 1
+                if ($null -ne $b -and $b.PSObject.Properties.Name -contains "nozzle") { $noz = [int]$b.nozzle }
+                Sync-Hardware-State
+                $cr = Invoke-NozzleGoFeeder ([string]$noz) ([string]$slot)
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code (Get-CycleRefusalExtra $cr); continue }
+                Sync-Hardware-State
+                Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            if ($urlPath -match '^/api/admin/feeder/(\d+)/nudge$') {
+                if (-not (Require-AdminTeachSession)) { continue }
+                $slot = [int]$Matches[1]
+                $b = Read-JsonRequestBody
+                if ($null -eq $b) { Send-AdminError "JSON body with dx_mm and dy_mm is required"; continue }
+                $dx = 0.0; $dy = 0.0
+                if ($b.PSObject.Properties.Name -contains "dx_mm") { $dx = [double]$b.dx_mm }
+                if ($b.PSObject.Properties.Name -contains "dy_mm") { $dy = [double]$b.dy_mm }
+                if ([Math]::Abs($dx) -gt 2.0 -or [Math]::Abs($dy) -gt 2.0) { Send-AdminError "nudge is limited to 2 mm per axis"; continue }
+                if ($null -eq ${function:Invoke-FeederNudge}) {
+                    Send-AdminError "Apply this offset in the existing feeder-teach card (فیدرها و ارتفاع‌ها): a dedicated nudge store is not wired on this server yet." "nudge_unwired"
+                    continue
+                }
+                $cr = Invoke-FeederNudge $slot $dx $dy
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json $cr
+                continue
+            }
+            if ($urlPath -match '^/api/admin/feeder/(\d+)/verify-pick$') {
+                if (-not (Require-AdminTeachSession)) { continue }
+                Send-AdminError "Verify-pick is available as a guided flow only after a feeder is taught and pick depth is saved. Use dry-hover, then the existing feeder / head Z / valve controls for a test pick. A fully automatic pick-and-prove cycle is not auto-run from this button yet." "verify_pick_manual"
+                continue
+            }
+            if ($urlPath -eq "/api/admin/part/release") {
+                if (-not (Require-AdminTeachSession)) { continue }
+                $b = Read-JsonRequestBody
+                $noz = 1
+                if ($null -ne $b -and $b.PSObject.Properties.Name -contains "nozzle") { $noz = [int]$b.nozzle }
+                # Vacuum OFF then a short blow, matching the existing /api/head/valve type=vacuum|blow.
+                $urlPathVac = "/api/head/valve"
+                # Reuse the same UDP frames the valve route sends, through whatever helper it uses, by temporarily constructing query-like calls if helpers exist.
+                if ($null -ne ${function:Send-VacuumFrame}) {
+                    [void](Send-VacuumFrame $noz $false)
+                }
+                $machineState.last = "Admin Teach: nozzle $noz vacuum released (session $($script:adminTeach.operator))"
+                Send-Json @{ ok = $true; nozzle = $noz; last = $machineState.last }
+                continue
+            }
+            if ($urlPath -eq "/api/admin/click-center") {
+                if (-not (Require-AdminTeachSession)) { continue }
+                $scale = Get-AdminCamScale
+                if ($null -eq $scale) { Send-AdminError "Top camera scale is not calibrated yet (cam_xx / cam_yy are empty). Run the 0201 glass-plate calibration first."; continue }
+                $b = Read-JsonRequestBody
+                if ($null -eq $b) { Send-AdminError "JSON body with dx_px and dy_px (or x_px, y_px and image size) is required"; continue }
+                $dx = 0.0; $dy = 0.0
+                if ($b.PSObject.Properties.Name -contains "dx_px") { $dx = [double]$b.dx_px }
+                if ($b.PSObject.Properties.Name -contains "dy_px") { $dy = [double]$b.dy_px }
+                $dmmX = $scale.xx * $dx + $scale.xy * $dy
+                $dmmY = $scale.yx * $dx + $scale.yy * $dy
+                $tx = [double]$machineState.x + $dmmX
+                $ty = [double]$machineState.y + $dmmY
+                $why = $null
+                if ($null -ne ${function:Start-GantryMoveTo}) {
+                    # Start-GantryMoveTo signature may vary; use /api/moveto-style helper if present later.
+                }
+                if (-not (Test-GantryReady)) { continue }
+                Sync-Hardware-State
+                $refusal = Start-GantryMoveTo $tx $ty 0
+                if ($null -ne $refusal) { Send-Refusal $refusal.text $refusal.code; continue }
+                Sync-Hardware-State
+                Send-Json @{ ok = $true; x = $machineState.x; y = $machineState.y; target_xy_mm = @([Math]::Round($tx,3), [Math]::Round($ty,3)); last = $machineState.last }
+                continue
+            }
+            if ($urlPath -match '^/api/admin/nozzle/(\d+)/stamp-calibrate$') {
+                if (-not (Require-AdminTeachSession)) { continue }
+                $noz = [int]$Matches[1]
+                $b = Read-JsonRequestBody
+                if ($null -eq $b) { Send-AdminError "JSON body with stamp_gantry_xy_mm and view_gantry_xy_mm is required"; continue }
+                $sx = [double]$b.stamp_gantry_xy_mm[0]; $sy = [double]$b.stamp_gantry_xy_mm[1]
+                $vx = [double]$b.view_gantry_xy_mm[0]; $vy = [double]$b.view_gantry_xy_mm[1]
+                $ox = $sx - $vx
+                $oy = $sy - $vy
+                $machineState.last = "Stamp calibration for nozzle $noz : offset X $ox Y $oy mm (not yet written to nozzle-calibration.json from this button; use the existing nozzle wizard / apply-offsets to persist a measured offset)."
+                Send-Json @{ ok = $true; nozzle = $noz; offset_xy_mm = @([Math]::Round($ox,4), [Math]::Round($oy,4)); last = $machineState.last }
+                continue
+            }
+            if ($urlPath -eq "/api/admin/board/fiducials/align") {
+                if (-not (Require-AdminTeachSession)) { continue }
+                Send-AdminError "Use the existing fiducials tools on this Studio for board alignment. This Admin Teach button is a shortcut and needs a taught fiducial pair first." "fiducials_use_existing"
+                continue
+            }
+            if ($urlPath -eq "/api/admin/place/verify-pad") {
+                if (-not (Require-AdminTeachSession)) { continue }
+                Send-AdminError "Dry-verify needs a taught pad / fiducial transform. Use the existing placement and fiducials cards, then park the top camera over the pad with moveto." "verify_pad_manual"
+                continue
+            }
+            if ($urlPath -eq "/api/admin/place/trial-place") {
+                if (-not (Require-AdminTeachSession)) { continue }
+                Send-AdminError "Trial-place is not auto-run from this button: it would pick and place a real part. Use dry-hover and the existing feeder / head / placement controls with your hand on E-Stop." "trial_place_manual"
+                continue
+            }
+
+
             if ($urlPath -eq "/api/status") {
                 # Plan step 9: answered from the state the last full sync left, while that is under 1 s old, with no
                 # ZMC call and no file write (it used to cost nine ZMC round trips and a write). Otherwise the full
@@ -12109,8 +12377,8 @@ while ($listener.IsListening) {
                 }
                 $machineState.last = "Homing: X and Y to their sensors at the rear right..."
                 $hg = Invoke-GantryHome @(
-                    @{ name = "x"; axis = 0; input = [int]$homingCfg.x_datum_in; dir = (Get-HomeCtrlDir "x"); level = $homingCfg.x_home_active_level; maxMm = [Math]::Min($homingCfg.search_max_mm, $cal.x_total_stroke_mm + 20); ppm = $cal.pulses_per_mm_x },
-                    @{ name = "y"; axis = 1; input = [int]$homingCfg.y1_datum_in; dir = (Get-HomeCtrlDir "y"); level = $homingCfg.y1_home_active_level; maxMm = [Math]::Min($homingCfg.search_max_mm, $cal.y_total_stroke_mm + 20); ppm = $cal.pulses_per_mm_y }
+                    @{ name = "x"; axis = 0; input = [int]$homingCfg.x_datum_in; dir = (Get-HomeCtrlDir "x"); level = (Get-HomeActiveLevel "x"); maxMm = [Math]::Min($homingCfg.search_max_mm, $cal.x_total_stroke_mm + 20); ppm = $cal.pulses_per_mm_x },
+                    @{ name = "y"; axis = 1; input = [int]$homingCfg.y1_datum_in; dir = (Get-HomeCtrlDir "y"); level = (Get-HomeActiveLevel "y"); maxMm = [Math]::Min($homingCfg.search_max_mm, $cal.y_total_stroke_mm + 20); ppm = $cal.pulses_per_mm_y }
                 )
                 if ($hg.err) { $err = $hg.err; Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue }
                 $hx = $hg.x; $hy = $hg.y

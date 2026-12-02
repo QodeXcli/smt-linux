@@ -774,6 +774,8 @@ class CameraWorker(threading.Thread):
         try:
             opened = cam.MV_CC_OpenDevice(MV_ACCESS_Exclusive, 0) == 0
             if opened:
+                if self.dev_type == MV_GIGE_DEVICE:
+                    self.prepare_gige(cam)
                 grabbing = cam.MV_CC_StartGrabbing() == 0
             if grabbing:
                 self.grab_frames(cam, serial)
@@ -787,6 +789,38 @@ class CameraWorker(threading.Thread):
                     pass
         if not grabbing:
             time.sleep(1)
+
+    def prepare_gige(self, cam):
+        """Best-effort GigE stream setup. A too-large packet size is a common reason
+        MV_CC_StartGrabbing succeeds but no frame ever arrives (online, fps=0, snapshot 503).
+        Failures here are logged and ignored; they must not invent frames."""
+        try:
+            cam.MV_CC_SetEnumValue("TriggerMode", 0)
+        except Exception as e:
+            print(f"[TOP CAMERA] TriggerMode off failed: {e}")
+        try:
+            # Mono8; ignore if the camera rejects it (already Mono, or packed).
+            cam.MV_CC_SetEnumValue("PixelFormat", 0x01080001)
+        except Exception as e:
+            print(f"[TOP CAMERA] PixelFormat Mono8 failed: {e}")
+        pkt = 0
+        try:
+            if hasattr(cam, "MV_CC_GetOptimalPacketSize"):
+                pkt = int(cam.MV_CC_GetOptimalPacketSize() or 0)
+        except Exception as e:
+            print(f"[TOP CAMERA] GetOptimalPacketSize failed: {e}")
+            pkt = 0
+        if pkt <= 0:
+            pkt = 1500
+        try:
+            rc = cam.MV_CC_SetIntValue("GevSCPSPacketSize", int(pkt))
+            print(f"[TOP CAMERA] GevSCPSPacketSize={pkt} rc={rc}")
+        except Exception as e:
+            print(f"[TOP CAMERA] GevSCPSPacketSize failed: {e}")
+        try:
+            cam.MV_CC_SetIntValue("GevHeartbeatTimeout", 5000)
+        except Exception:
+            pass
 
     def grab_frames(self, cam, serial):
         camera_state[self.cam_key]["serial"] = serial
@@ -2880,6 +2914,41 @@ class StreamHandler(BaseHTTPRequestHandler):
             self.send_header('Content-Type', 'application/json')
             self.end_headers()
             self.wfile.write(json.dumps(result).encode('utf-8'))
+            return
+
+        if path in ("/api/camera/top/focus-score", "/api/camera/bottom/focus-score"):
+            cam_key = "top" if "/top/" in path else "bottom"
+            with lock:
+                frame = camera_state[cam_key].get("frame")
+                online = camera_state[cam_key].get("online")
+                gray = camera_state[cam_key].get("gray")
+            if not online or (frame is None and gray is None):
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "reason": "no_frame", "cam": cam_key}).encode("utf-8"))
+                return
+            try:
+                img = gray
+                if img is None:
+                    arr = np.frombuffer(frame, dtype=np.uint8)
+                    img = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+                elif len(getattr(img, "shape", ()) or ()) == 3:
+                    img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+                gx = cv2.Sobel(img, cv2.CV_64F, 1, 0, ksize=3)
+                gy = cv2.Sobel(img, cv2.CV_64F, 0, 1, ksize=3)
+                ten = float(np.mean(gx * gx + gy * gy))
+                mean = float(np.mean(img))
+                body = {"ok": True, "cam": cam_key, "tenengrad": ten, "mean": mean}
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode("utf-8"))
+            except Exception as e:
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "reason": "score_failed", "detail": str(e)}).encode("utf-8"))
             return
 
         if path in ("/snapshot/top", "/snapshot/bottom"):

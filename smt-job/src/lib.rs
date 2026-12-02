@@ -19,6 +19,7 @@ pub mod remaining_counter;
 pub mod led_rank;
 pub mod gerber_import;
 pub mod offline_setup;
+pub mod job_store;
 
 pub use part_library::PartLibrary;
 pub use setup_verification::SetupVerifier;
@@ -30,3 +31,4 @@ pub use remaining_counter::RemainingCounter;
 pub use led_rank::LedRankManager;
 pub use gerber_import::GerberImporter;
 pub use offline_setup::OfflineSetupNavigator;
+pub use job_store::JobStore;

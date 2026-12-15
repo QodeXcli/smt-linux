@@ -7,12 +7,10 @@ license.workspace = true
 description = "Turns a JobPlan + pick sequence into a coordinated, jerk-limited motion program and an engineering-unit checkpoint stream."
 
 [dependencies]
-# The planner is pure host-side logic (no I/O): it consumes a JobPlan/pick sequence
-# (smt-job) and the contract's typed vacuum/pick-phase model (smt-contract), and emits a
-# motion program. It does NOT depend on smt-firmware — the mm/deg -> steps/ticks encoding
-# is a downstream, calibration-dependent concern owned by the app/link layer.
 smt-contract = { path = "../smt-contract" }
 smt-job = { path = "../smt-job" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 
 [lints]
 workspace = true

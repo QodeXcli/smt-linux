@@ -1,0 +1,15 @@
+[Controller]
+TypeName=
+UserVersion=1.0
+IfUpload=0
+PicPack=0
+
+[Files]
+File1=autorun.bas
+FileType1=0
+AutoRun1=0
+
+[FileList]
+File1=autorun.bas
+FileType1=0
+AutoRun1=0

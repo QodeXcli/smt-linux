@@ -42,6 +42,75 @@ firmware.** The legacy controller reads it; we have not identified the pin. Unti
 `docs/SCHEMATIC-WORKSHEET.md` records it, `smt-firmware` must not claim to have read it,
 and `firmware-stm32f407` has no E-stop input configured.
 
+**2026-09-18 — all three gantry servos and drives replaced with Delta ASD-A2-0421-F /
+ECMA-C20604RS.** Owner's statement, in two parts the same day: first the model numbers, then
+"all three of them" when asked which axis. So X, Y1 and Y2 are all new. Full record in
+[HARDWARE-FINDINGS.md §6](HARDWARE-FINDINGS.md). This entry is logged **before**
+`CLAUDE.md`'s hardware paragraph is corrected, per the standing rule below; the correction
+goes in the same commit.
+
+⚠⚠ **Blocking: the `-F` model has no pulse input, and the label confirms it is `-F`**
+(MANUAL p. 1-6, and p. 3-79 note 5, "A2-F only supports DMCNET mode"). The gantry board
+cannot command these drives by any means; they must be exchanged for `-L` or `-U`. The motors
+are correct and stay. Recorded here rather than only in the findings document because the
+machine cannot move on its gantry until it is resolved, and because an unusable drive left
+wired into a panel is a thing someone will eventually energise.
+
+⚠⚠ **Racking is now a live path with no detector on it.** §"Residual: gantry racking is
+prevented by construction, but not detected" below assumed a fixed relationship between the
+two Y drives. Two things changed on 2026-09-18, in opposite directions:
+
+- The relationship was a setting inside drives that are no longer fitted, so it is **gone**.
+- A photograph of the board settles what that section could only assume: the silkscreen reads
+  `X 軴`, `Y 軴 1`, `Y 軴 2` as **three separate headers with three separate bundles**. So
+  the controller really does drive two independent Y channels. The racking hazard was written
+  conditionally — "*if* Y1 and Y2 are two independently commanded axes" — and the condition
+  holds.
+
+Until Y1 and Y2 are re-established with **identical** electronic gear ratios, a mismatch
+twists the gantry, and nothing — no sensor, no software — will notice.
+
+⚠ **A linear scale does not retire this.** The owner's plan is full-closed loop with a glass
+scale per axis (which is why the `-F` was bought). That removes one *cause* of racking — belt
+slip and lost motion, which a motor encoder cannot see — and it is worth having. It adds **no
+detector of the twist**: each Y drive closes its own loop on its own scale against its own
+commanded position, and nothing compares Y1 with Y2. Written down here because "we added
+encoders on the axes" is exactly the kind of improvement that gets mistaken for a safety
+function. This adds no register
+entry; it removes a hedge from an existing one and makes it materially more likely to be
+exercised. ⚠ Per the standing rule, that is a hazard note becoming **more** definite on
+confirmed evidence, never less.
+
+Two safety-relevant properties of the new drive, read from the owner's copy of the manual:
+
+- It **has** an `EMGS` emergency-stop digital input (`DI8`, pin 30), and `NL` / `PL` travel
+  limit inputs (`DI7` pin 31, `DI6` pin 32). All three are contact-B — **an open input is an
+  alarm** — and on this machine nothing drives them, because the limit switches are read by
+  the gantry controller board. Commissioning will therefore either wire them closed or set
+  `P2-15 = P2-16 = P2-17 = 0`.
+  ⚠ **Setting `P2-17 = 0` switches off a real E-stop input on a machine whose only stop is a
+  single-channel power-path button that needs a person.** It does not make the machine less
+  safe than it was yesterday — the old drive had no such input either — but it is the first
+  time this project has had the option and declined it. If it is declined, it is declined
+  here, in writing, and not silently in a parameter table.
+- The motor's `R` shaft code means **no holding brake** (MANUAL p. 1-7). The gantry axes are
+  horizontal, so this is a fact rather than a hazard; it is recorded because "does it have a
+  brake" was an open question and is now answered, and because nothing holds the axis when
+  power drops.
+- **No pulse-capable A2 variant has `STO`** (MANUAL p. 1-6: `STO` is `O` on `A2-E` only, and
+  `A2-E` has no pulse input). So the fitted hardware cannot be made to add a drive-level
+  safety function, whichever way the `-F` question resolves. ⚠ This is worth stating plainly
+  because "we fitted modern servo drives" invites the assumption that safety improved. It did
+  not. The E-stop is still the only thing that stops this machine, still single-channel, still
+  without external device monitoring or a guard interlock, and it still **needs a person**.
+
+⚠ `SafetyResidual::AS_BUILT` is **unchanged** by this entry. Nothing here fits an existing
+residual and nothing here retires one. In particular
+`SafetyResidual::NoControllerSideTravelLimit` still holds and is now more pointed: the new
+drive's electronic gear ratio is a parameter that, set wrong, produces — in the manual's own
+words — *"sudden unintended acceleration"*, on an axis with no software travel limit at
+either board.
+
 ## The register
 
 | # | Residual | Status | Effect |
@@ -196,9 +265,38 @@ merely ceasing to feed setpoints (a running step ISR would otherwise keep pulsin
 The threshold and the period are to be set from the mechanism's real stiffness and
 encoder resolution, not guessed here.
 
-**Status: unresolved.** Blocked on whether both Y encoders are wired back to the MCU. A
-racking condition is detected only by software that is still working; the E-stop stops the
-motors but cannot tell that the gantry racked.
+~~**Status: unresolved.** Blocked on whether both Y encoders are wired back to the MCU.~~
+
+⚠⚠ **Status hardened 2026-09-20: not merely blocked — *unachievable with the drives now
+fitted*.** The `PS100` manual's `CN1` pin list (§4.4.4, page 21) gives the drive's only
+encoder-related output as:
+
+| pin | signal |
+|---|---|
+| `OZ+` 30 / `OZ−` 15 | 编码器 Z 相信号差分输出 — *encoder **Z-phase** differential output*, 3.5–4 V |
+
+**There is no `A`/`B` phase output on this drive at all.** So the detection spec above —
+`Δ_rack = |CNT_Y1 − CNT_Y2|` — cannot be computed by *any* controller fed from these drives,
+new firmware or not. One pulse per motor revolution is ~10 mm of travel at a 10 mm lead; the
+spec calls for a bound on the order of 0.5 mm. Z-phase alone is two orders of magnitude too
+coarse.
+
+⚠ This is a **downgrade in what was thought recoverable**, and it is recorded rather than
+softened. The previous wording invited the reading that wiring the existing encoders through
+would fix it. It would not. Closing this residual now requires **new hardware**, on one of
+three paths:
+
+1. Drives with an `A`/`B` encoder frequency-division output (most servo drives have one; this
+   budget model does not).
+2. **External encoders or linear scales** on the two `Y` axes, read by the controller
+   directly — independent of the drives entirely.
+3. A drive-level `RS485` poll of each `Y` axis's reported position (`CN1` carries `RSA` 26 /
+   `RSB` 10, and §2.1 lists Modbus RTU). ⚠ **Partial at best**: a Modbus poll runs at tens of
+   hertz, not the ~1 kHz the spec asks for, and would detect a slow divergence but not a fast
+   one. Recorded as a possibility, not as a solution.
+
+A racking condition is still detected only by software that is still working; the E-stop stops
+the motors but cannot tell that the gantry racked.
 
 ## Standing rule for this repository
 
@@ -449,3 +547,725 @@ missed push makes the machine behave badly, and a wrong reflex makes it move on 
 
 Nothing in the residual register. `SafetyResidual::AS_BUILT` is unchanged. This is a design
 note about a tension between two correct things, recorded where the next person will look.
+
+## 2026-09-19 — the two Y motors counter-rotate, and what that costs the racking argument
+
+The owner refitted the old servos (`HARDWARE-FINDINGS.md` §3f) and reports that **the two `Y`
+motors each turn opposite to the other**, and asks whether the drives are direction-specific
+and were wired the wrong way round. Two safety-relevant things come out of that question.
+
+### ⚠⚠ Never reverse a closed-loop servo by swapping two motor phases
+
+It is the obvious fix and it is the wrong one. Swapping two of `U`/`V`/`W` inverts the power
+stage without inverting the encoder, so the position loop becomes **positive feedback**: the
+drive sees the error grow, pushes harder in the direction that grows it, and the axis either
+runs away or alarms instantly. On this gantry a runaway `Y` is the racking case below, at
+full torque.
+
+Direction is changed by the drive's own rotation-direction parameter, or by the `DIR`/`SIGN`
+signal. Nowhere else. Recorded here rather than only in the hardware notes because the
+failure it prevents is a moving-machine one.
+
+✓✓✓ **Confirmed 2026-09-20, in the manufacturer's own words.** The owner supplied the actual
+`PS100` drive manual. §4.1.2 (page 12):
+
+> 电机输出 U、V、W 相序，必须和驱动器相应端子一一对应，接错电机可能不转或者飞车。不能用调换三相端子的方法
+> 来使电机反转，这一点与异步电机不同。
+>
+> *“The motor's `U`, `V`, `W` phase sequence must correspond one-to-one with the drive's
+> terminals. Wiring it wrong may cause the motor not to turn, or to run away. You cannot use
+> the method of swapping two of the three phase terminals to reverse the motor — this is
+> different from an induction motor.”*
+
+This was reasoned from first principles before the manual existed for this project to check
+it against; it now has a citation. “Not turn, or run away” is also the drive's own alarm-4
+language (`位置超差`, *position excess deviation*) — see `HARDWARE-FINDINGS.md` §3f — for the
+exact scenario *"main power and pulses applied, motor does not turn or reverses,"* which is
+this machine's own symptom in the manual's own words.
+
+✓✓ **The documented, correct way to reverse a direction now has a name.** `PA15`
+(指令脉冲方向取反, *command pulse direction invert*), range 0–1, default 0. This is the
+parameter this entry meant by “the drive's own rotation-direction parameter” before the
+manual gave it a number. If the `Y` hand-turn test below still finds a direction wrong after
+the couplings are re-closed, `PA15` is the fix — never a wire.
+
+### ⚠⚠ Nor by swapping the encoder's data pair — it is the same hazard from the other side
+
+Asked, the same day, whether the **encoder** wires could be swapped on one motor instead. No,
+and for the same reason inverted: swapping `A+` with `A−` reverses the count the drive sees
+**without** reversing the power stage, so the position loop becomes positive feedback exactly
+as a phase swap does. One inverts power without feedback; the other inverts feedback without
+power; both arrive at a runaway or an instant alarm.
+
+Two further costs specific to the encoder side, neither of which the phase case has:
+
+- **Commutation.** If these motors carry an incremental encoder with `U`/`V`/`W` commutation
+  lines, those lines tell the drive **where the rotor is** so it can energise the right
+  winding. Scrambled, the drive energises the wrong ones: the motor buzzes, heats and does
+  not turn — which is indistinguishable from the `X` symptom now under investigation, and
+  would mask it. If instead the encoder is serial/absolute, there is no direction to swap at
+  all and inverting the data pair merely kills the link.
+- **The encoder is inside the motor.** The connector carries `+5 V`. A wrong pairing can put
+  it on a data line or short the supply, and the encoder board is in the motor housing — so
+  the failure mode is a **replacement motor**, from a stock of three.
+
+⚠ The encoder type on `60E7L-M01330` was **not recorded in this repository** and was not
+guessed: a 4–6 conductor cable is serial, a 10–15 conductor one is incremental with
+commutation. Counting them was named as the prerequisite to discussing this at all.
+
+✓ **Counted, 2026-09-19: four conductors — red, black, blue, yellow.** So `+5 V`, `0 V` and a
+differential data pair: a **serial** encoder. Two consequences, in opposite directions:
+
+- ⚠⚠ **The refusal gets stronger.** On a serial encoder there is no `A`/`B` channel in the
+  cable to invert — direction lives inside the protocol. Swapping blue and yellow reverses
+  the differential pair's polarity, which reverses nothing and instead **drops the encoder
+  link**, giving an encoder-communication alarm. The proposal is not merely inadvisable here;
+  it cannot do what it was meant to do.
+- ✓ **One of the stated hazards does not apply, and that is recorded rather than left
+  standing.** The commutation warning above was conditional on an incremental encoder with
+  `U`/`V`/`W` lines. A serial encoder has none, so that specific risk is **absent on these
+  motors**. The positive-feedback hazard and the `+5 V` damage risk are unaffected. A hazard
+  note that has become false is worse than none — the same rule that governs the ⚠ notes
+  elsewhere in this file governs this one.
+
+⚠ **A new lead, deliberately not promoted to first place.** An encoder-communication fault is
+a common alarm on a serial link and its commonest cause is a **half-seated connector** — one
+weak contact on a four-wire differential pair is enough. That makes re-seating the `X`
+encoder connector at both ends a five-second check worth doing *before* the alarm reset that
+§3f already asks for. It is not the leading hypothesis: the owner reports the alarm appearing
+**on command**, and an encoder-link fault normally announces itself **at power-up**. Which of
+those two it is remains the open question the video could not settle.
+
+**Recorded because it was proposed and declined, not because it was done.** Every legitimate
+way to change direction — the drive's rotation parameter, or the `DIR`/`SIGN` signal — is
+reversible, readable by the next person, and leaves the motor's own wiring standard. A motor
+with re-ordered encoder conductors is a motor nobody can diagnose later, which is the physical
+form of the fabricated calibration this project refuses elsewhere.
+
+### ⚠ Counter-rotation may be correct — and the commissioning check assumes it might be
+
+§3 records the gantry as **ball-screw driven, one screw per side** (confirmed 2026-09-18).
+Mirrored motor mounts are ordinary on such a gantry, and they make straight travel require
+the two shafts to turn **opposite** ways. So the observation is not by itself a miswire, and
+"make both turn the same way" would be the change that causes racking rather than the one
+that cures it.
+
+The direction check therefore runs with **both `Y` couplings open**: hand-turn each screw with
+power off and record which way that side of the gantry travels; then command forward and
+watch each free shaft; reverse only a motor that disagrees with its own side, by parameter.
+Couplings stay open until all three steps agree.
+
+### ⚠⚠ What this costs the "prevented by construction" claim above
+
+The racking residual states that racking is unrepresentable **by command**, because
+`stepgen::GantryAxis` has a single logical `Y` and one register write drives both step pins.
+That argument is sound about *pulses* and it silently assumes something it does not check:
+**that both drives translate an identical pulse train into identical motion.** They need not.
+A rotation-direction parameter, or an electronic gear ratio, set differently on the two `Y`
+drives turns one commanded step into equal and opposite motion — racking, from a command the
+construction argument proves cannot rack.
+
+⚠ This does **not** soften the existing entry; it narrows what that entry was ever proving.
+The construction guarantee covers the host and the step generator. It does not reach into the
+drives, and on this machine the drives are configured by hand, by a person, with no readback
+this software performs. `CLAUDE.md` already requires `Y1` and `Y2` to carry **identical**
+`P1-44`/`P1-45`; this entry records *why* that is a safety requirement and not a tidiness one,
+and extends it to the direction parameter.
+
+**Status: unresolved, and now two-part.** Detection still waits on both `Y` encoders reaching
+the MCU. Prevention now additionally requires that the two `Y` drives' direction and gear
+parameters be **read back and compared**, by a person, and recorded — there is no automatic
+check, and the E-stop stops the motors without knowing the gantry racked.
+
+### What changed
+
+Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+## 2026-09-19 (later) — the drives report the counter-rotation, and a clip that may show racking
+
+A 5.29 s video of the three drive faces during an **XY home** (`HARDWARE-FINDINGS.md` §3f).
+Two things in it belong here rather than only in the hardware notes.
+
+### ⚠⚠ Both Y motors ran without stopping for the whole clip
+
+Neither stops. If the couplings were **open** — which this project has been asking for — that
+is expected and harmless: the gantry does not move, the home sensor never sees it, and a free
+motor spins until told otherwise. If they were **closed**, the gantry was **racked for five
+seconds** by two motors pulling against each other at full torque.
+
+⚠ And nothing would have said so. The racking entry above records that detection waits on both
+Y encoders reaching the MCU; until then a racking event produces **no alarm, no stop and no
+log** — only wear. This is the first occasion on which that residual has had a plausible live
+instance rather than a hypothetical one, which is why it is recorded as an entry and not as a
+note. The owner was asked the coupling question **first**, ahead of the diagnosis, because one
+of the two answers calls for stopping rather than for more measurement.
+
+~~**Unresolved at the time of writing.**~~ ✓ **Answered 2026-09-19, benignly:** *"I opened the
+coupling screw and the servo is not connected to the ball screw."* The couplings were
+**open**. No racking occurred, nothing was loaded, and the constant 190 for the full clip is
+explained exactly as the harmless reading predicted — a free motor, a stationary gantry, and a
+home sensor that never sees anything to stop for.
+
+⚠ The residual itself is untouched by this. What was tested here was one occasion, not the
+mechanism: racking is still undetectable on this machine, and the next time the couplings are
+closed the same absence of alarm, stop and log applies. The entry stays because the *hazard*
+stays; only this instance of it was ruled out.
+
+✓ The owner also independently confirmed the minus sign on the lower drive by eye, so the
+counter-rotation now rests on two independent readings rather than on frame extraction alone.
+
+### ✓ The gear halves of the parameter concern match; the direction halves do not
+
+The entry above warned that "prevented by construction" assumes **both drives translate an
+identical pulse train into identical motion**, and named the direction parameter and the
+electronic gear ratio as the two ways that assumption can fail unseen. The video speaks to
+both:
+
+- Both Y drives display the **same live magnitude** (`190`, jittering `189`/`191` frame to
+  frame, so a measurement and not a stored value). Equal readings under one shared pulse
+  train mean the **electronic gear ratios agree** — unequal ratios would show as unequal
+  numbers. ✓ That half of the concern is evidenced.
+- The lower drive shows a **minus sign** the upper does not. ✓ That half is confirmed present,
+  by the drives' own monitors rather than by eye.
+
+⚠ **This narrows the concern; it does not close it.** Equal displayed magnitude is *evidence*
+that the ratios agree, not a **readback of `P1-44`/`P1-45`** — a different pair of values that
+happened to produce the same output at this one speed would look identical here. The
+requirement stated above stands unchanged: the two Y drives' direction and gear parameters are
+to be **read back and compared by a person, and recorded**. Nothing about this video performs
+that check.
+
+⚠ Nor does it say the counter-rotation is a fault. Mirrored mounts on a two-screw gantry make
+opposite shaft rotation **correct**, and the zero-risk hand-turn test remains the only thing
+that settles it. Both couplings stay open until it is done.
+
+### What changed
+
+Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+
+## 2026-09-19 (later still) — the direction check, and the one hazard in re-coupling
+
+With the couplings open (confirmed above), the per-side direction check is free of risk and
+is written here as three steps, because the step that follows it is not free of risk.
+
+**The check.** Standing in one fixed place and not moving between steps, so that both
+observations share a world frame:
+
+1. Command `XY home` with the couplings still open. For each `Y` motor, note whether the top
+   of its shaft rolls **toward** the observer or **away**.
+2. Power off. Turn each `Y` ball screw by hand until that side of the gantry travels **toward
+   home**. Note, from the same standpoint, whether the top of the screw rolled toward or away.
+3. Compare **per side**. Agreement means that axis is correct; disagreement means that one
+   drive's direction parameter is inverted. Either, neither or both may be wrong, which is why
+   the sides are judged separately.
+
+✓ Framing it per side sidesteps the mirrored-mount question entirely: each axis is judged in
+its own frame against its own screw, and no assumption about the gantry's geometry is needed.
+
+### ⚠⚠ The hazard is the first home **after** re-coupling
+
+If both directions turn out inverted, a home command drives the gantry **away** from the home
+sensor and runs it to the end of its travel. `NoControllerSideTravelLimit` — the residual
+recorded above, that **neither controller enforces a travel limit** — means nothing in
+software stops that. Nor does anything else: the E-stop is the only thing that stops this
+machine, it is single-channel, and it needs a person with a hand on it.
+
+**So the first home commanded with the couplings closed is done with a hand on the E-stop.**
+Not as a precaution about this particular fault, but because it is the only stopping mechanism
+this machine has, and a wrong direction is exactly the case it exists for.
+
+### What changed
+
+Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+
+## 2026-09-26 — two confirmed hardware changes, and the drive that can be enabled from a keypad
+
+Two owner statements at the bench, both confirmed hardware changes, recorded here first as the
+standing rule requires. They are then carried into `docs/HARDWARE-FINDINGS.md` and `CLAUDE.md`,
+in that order.
+
+### Change 1 — the gantry drives are `PS100`, not Delta
+
+The owner replaced the drives again, this time buying **from the machine's own factory**:
+*"شبیه همون قبلی‌ها از خود کارخونه خریدم"* — the same family as the originals. The fitted
+drives are therefore `PS100`, not `ASD-A2-0421-F`.
+
+**This retires the `-F` blocker.** The Delta units could not accept a pulse train by any means
+(PR #17's headline finding, four independent manual citations). A `PS100` accepts pulses on
+`PULS±`/`SIGN±`, which is what the vendor gantry board emits. The finding was correct about the
+Delta hardware and is now moot because that hardware is not fitted.
+
+⚠ **It also retires nothing about safety.** The `PS100` has **no `STO`** — no safety function
+at all. The earlier record noted that no drive this machine can use adds one; that remains
+exactly true, by a different route. The Delta `A2-E`'s "STO certification application is in
+progress" is no longer even a hypothetical here.
+
+### Change 2 — the `ZMC304X-1` is out; the vendor board drives the gantry again
+
+Owner: *"ZMC رو خارج کردم وصلش کردم به برد کارخونه"* — the ZMC motion controller has been
+removed and the drives wired back to the original vendor gantry board at `192.168.1.116:1000`.
+
+⚠ **The 5 V damage threshold recorded in `docs/MOTION-CONTROLLER-SELECTION.md` §4.4.3 does not
+go away with the ZMC.** `PS100`'s `PULS±`/`SIGN±` inputs are destroyed above 5 V. The question
+"what does the vendor board emit at its pulse headers, 5 V or 24 V?" was open before the ZMC
+was fitted and is open now, and it is now being answered by connecting rather than by
+measuring. That is a one-way test.
+
+### ⚠⚠ New residual: the drive can be enabled without the machine's consent
+
+`PA53` (`伺服强制使能`, PS100 manual p. 63) takes the value `1` = **software force enable**.
+Set it, and the drive energises its motor from its own keypad, ignoring the `SON` input on
+`DI1` entirely.
+
+This is genuinely useful for the diagnosis in front of us — it separates "the drive is not
+enabled" from "the pulses do not arrive" in one step. It is also a way to put torque on a
+gantry axis **with no host, no board, and no interlock in the path**, from a panel on the
+electrical cabinet.
+
+The standing residuals are what make that consequential, and none of them has moved:
+
+- safety wiring is **single channel**
+- there is **no external device monitoring**
+- there is **no guard interlock**
+- **the E-stop needs a person** — nothing stops this machine automatically except software
+  that may itself have failed, and with `PA53 = 1` there is no software in the path at all
+
+⚠ And `NoControllerSideTravelLimit` still holds: **neither controller enforces a travel
+limit**. `PA20` (`驱动禁止输入无效`) ships at `1`, which means the drive's own `CWL`/`CCWL`
+limit inputs are **ignored by default**. So on an as-shipped `PS100`, hardware travel limits are
+disabled at both ends of the chain — at the controller because it has none, and at the drive
+because the factory default switches them off.
+
+**So: `PA53 = 1` is a bench test done with a hand on the E-stop, and set back to `0` before the
+machine is used.** It is written here rather than only in the diagnostic notes because a
+parameter that energises a servo outside every interlock belongs in the safety record.
+
+### ⚠ Racking, restated against the parameter that now carries it
+
+`docs/HARDWARE-FINDINGS.md` §3 records that **nothing on this machine detects racking**. On
+the `PS100` the scale factor lives in `PA11` (`电机每旋转1圈的指令脉冲数`, default `10000`), or
+in `PA12`/`PA13` when `PA11 = 0`.
+
+⚠⚠ **`Y1` and `Y2` must carry byte-identical values for whichever of those is in use.** A
+mismatch twists the gantry, and no sensor, no controller and no drive on this machine will
+report it. This is the same requirement previously written against Delta's `P1-44`/`P1-45`;
+only the parameter numbers changed.
+
+### What changed
+
+Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+⚠ The `PA53` note above is a **new hazard note**, not a new residual — it describes a way to
+bypass the interlocks that already do not exist, rather than a new gap in the register.
+
+
+## 2026-09-26 (later) — the `-F` → `-L` exchange, and the racking gain that needs a second decision
+
+Owner, same day as the `PS100` purchase above: *"بله دارم `-F` رو با `-L` تعویض می‌کنم"* — the
+three `ASD-A2-0421-F` drives are being exchanged for `-L`. ⚠ Recorded as a **decision in
+progress**, not as fitted hardware: nothing has arrived, and `HARDWARE-FINDINGS.md` §8.1 still
+describes `PS100` drives on the machine.
+
+The exchange itself is not in question — an `-F` has no pulse input and cannot be commanded by
+anything this machine has. It is recorded here for what it does, and does not, do to the
+safety register.
+
+### ⚠⚠ The racking argument for Delta is currently void, and it is void because of a change made this week
+
+`HARDWARE-FINDINGS.md` §7 argued Path A (Delta) on one genuinely safety-relevant ground:
+
+> If the Delta `A2` `CN1` carries a line-driver encoder output (`OA`/`/OA`, `OB`/`/OB`,
+> `OZ`/`/OZ`), Path A can close that residual — the two Y encoder outputs go to two of the
+> `ZMC`'s `EA±`/`EB±`/`EZ±` inputs, and the host compares them every cycle.
+
+**That sentence has a dependency in it that is no longer satisfied.** The encoder inputs it
+names belong to the `ZMC304X-1` — `MOTION-CONTROLLER-SELECTION.md` §11 records them at DB26
+pins 4/5/6 (`EA−`/`EB−`/`EZ−`) and 17/18/19 (`EA+`/`EB+`/`EZ+`). The `ZMC` was **removed on
+2026-09-26** and the drives wired back to the vendor gantry board, which has **no encoder
+inputs of any kind**.
+
+So on the machine as it now stands, a `-L` drive's `OA`/`OB`/`OZ` outputs have **nowhere to
+go**. Buying `-L` does not close the racking residual; it makes closing it *possible again*,
+and only if the `ZMC` comes back into the loop.
+
+⚠ **This is stated so it is not discovered after the money is spent.** The exchange is correct
+on its own merits. The safety gain that §7 put first among three is contingent on a second
+decision that has not been taken, and as of today has been taken the other way.
+
+### What changed
+
+Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+⚠⚠ **Racking remains undetected**, and remains undetectable on the present topology whichever
+drive is fitted. `Y1` and `Y2` must carry identical gear ratios — `P1-44`/`P1-45` on a Delta
+`-L`, `PA11` (or `PA12`/`PA13`) on a `PS100`. Nothing on this machine reports a mismatch.
+
+### ⚠ Two hazards that arrive with the `-L` and not with the `PS100`
+
+Both are recorded in `HARDWARE-FINDINGS.md` §3 already; they are repeated here because they
+are live again the moment a Delta drive is powered:
+
+- **`DI6 (32)` `NL`, `DI7 (31)` `PL`, `DI8 (30)` `EMGS` are contact-B** — an *open* input is an
+  alarm (MANUAL p. 3-39, p. 5-2). On this machine the limit switches are read by the gantry
+  board, not the drive, so all three float. Either tie them to `COM− (45)` or set
+  `P2-15 = P2-16 = P2-17 = 0`.
+- ⚠⚠ **Zeroing `P2-17` switches off the drive's own `EMGS` input.** That is not a safety
+  downgrade *here* only because this machine never used it — the E-stop cuts the motor power
+  path ahead of the drive. It is still a **recorded decision**, not a commissioning shortcut,
+  and it means a drive that has an emergency-stop input is being fitted with that input
+  disabled.
+
+### ⚠ And one measurement is now blocking that was merely open
+
+`HARDWARE-FINDINGS.md` §8.1 notes the 5 V question was answered by connecting rather than by
+measuring, for the `PS100`. For a Delta `-L` the same unmeasured number decides the wiring:
+`PULL HI` is drawn from 24 V throughout the manual, and the spec table's "24V (Max.)" is a
+maximum, not a requirement. **What the vendor board emits at its pulse headers must be
+measured before the Delta drives are wired**, not after.
+
+
+## 2026-09-26 (third) — the encoder-output pins are known; the topology gap is not closed
+
+The owner supplied Delta's own ASDA-A2 catalogue (`DELTA_IA-ASDA_ASDA-A2_C_EN_20230214.pdf`,
+72 pp., 2023). Its **Position (PT) Control Mode** wiring diagram, p. 31, carries the complete
+`CN1` pin block — including the encoder pulse outputs this project has been unable to cite:
+
+`OA 21` / `/OA 22`, `OB 25` / `/OB 23`, `OZ 50` / `/OZ 24`, `OCZ 48`, `GND 13`.
+
+The same block appears identically on pp. 32, 34 and 35 (PR, S and T control modes), so it is
+four independent renderings, not one.
+
+✓ **That closes the *citation* half of the question `HARDWARE-FINDINGS.md` §7 left open.** The
+line-driver encoder output exists on `CN1` and its pins are now known.
+
+⚠⚠ **It does not close the residual, and nothing here should be read as closing it.** §9.1
+records why: the mechanism §7 proposed routes those outputs into the **`ZMC`'s**
+`EA±`/`EB±`/`EZ±` inputs, and the `ZMC` was removed from this machine on 2026-09-26. The vendor
+gantry board has no encoder inputs. Knowing the pin numbers changes what could be wired if the
+topology changed; it changes nothing about the machine as it stands.
+
+**Racking remains undetected.** `Y1` and `Y2` must carry identical gear ratios — `P1-44` /
+`P1-45` on a Delta, `PA11` (or `PA12`/`PA13`) on a `PS100` — and nothing on this machine
+reports a mismatch.
+
+### ⚠⚠ A wiring contradiction found in the same read, and it can destroy an encoder
+
+`HARDWARE-FINDINGS.md` §3 has carried a `CN2` encoder pin table since 2026-09-18, cited to
+"MANUAL p. 3-10". The catalogue contradicts it on three of five pins:
+
+| signal | this repo's table (since 2026-09-18) | Delta catalogue pp. 31–35 |
+|---|---|---|
+| `T+` | pin 1 | **pin 5** |
+| `T−` | pin 4 | pin 4 ✓ |
+| `+5V` | pin 7 | **pins 14, 16** |
+| `GND` | pin 8 | **pins 13, 15** |
+| shield | pin 9 | (pins 7 and 9 shown unused) |
+
+⚠⚠ **Wiring `+5V` to the wrong pin destroys the motor's encoder**, and an encoder costs more
+than the drive. The repo table is corrected to the catalogue in `HARDWARE-FINDINGS.md` §10.2,
+with both readings kept side by side rather than one quietly overwritten — a pin table that
+changed without explanation is exactly the kind of note the standing rule exists to prevent.
+
+⚠ **No `CN2` connector is to be hand-soldered on this machine.** Delta lists a ready-made
+incremental encoder cable for this motor (`ASD-ABEN0003` / `0005`, catalogue p. 61), and buying
+it removes the contradiction from the critical path entirely.
+
+### What changed
+
+Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+
+## 2026-09-26 (fourth) — motion moves to the `ZMC`, and that makes one residual closable
+
+Owner: *"برد کارخونه رو دیگه مهم نیست چون می‌خوایم فرمان رو به `ZMC` بسپریم"* — the vendor gantry
+board no longer matters, because the command is going to the `ZMC`. ⚠ Recorded as a **stated
+direction**, not as fitted hardware: the `ZMC304X-1` was removed from this machine earlier the
+same day (`HARDWARE-FINDINGS.md` §8.1) and has not been refitted.
+
+### ✓✓ This is the second decision §9.1 said racking detection was waiting on
+
+§9.1 recorded that a Delta `-L`'s `OA`/`OB`/`OZ` outputs had **nowhere to land**, because the
+vendor gantry board has no encoder inputs and the `ZMC` had been removed. It said the exchange
+*"restores the possibility of closing that residual, conditional on a second decision that has
+not been taken."*
+
+**This is that decision.** With the `ZMC` carrying motion:
+
+- Delta `CN1` `OA 21` / `/OA 22`, `OB 25` / `/OB 23`, `OZ 50` / `/OZ 24` (§10.1)
+- into `ZMC` DB26 `EA±` / `EB±` / `EZ±` — pins 4/5/6 and 17/18/19
+  (`MOTION-CONTROLLER-SELECTION.md` §11)
+- host compares `Y1` against `Y2` every cycle
+
+⚠ **Still a plan, not a protection.** Nothing is wired, nothing is written, and no comparison
+threshold has been chosen. `SafetyResidual::AS_BUILT` is **unchanged** and racking is **still
+undetected today**. What has changed is that the path from here to closing it is now made of
+purchases and code rather than of a topology that forbids it.
+
+⚠ And it holds **only with the Delta**. A `PS100` returns `OZ±` only — one pulse per
+revolution, ≈10 mm of travel at a 10 mm lead against a bound near 0.5 mm. On the `PS100` the
+residual stays structurally unclosable whatever the controller.
+
+### ✓ A second residual becomes closable at the same time
+
+`NoControllerSideTravelLimit` records that **neither controller enforces a travel limit**, and
+§8.1 added that `PA20`/`P2-15..17` defaults switch off the drive's own limit inputs too, so
+limits are absent at both ends of the chain.
+
+The `ZMC304X-1` has **`IN0`–`IN23`, 24 general inputs** (`MOTION-CONTROLLER-SELECTION.md` §5).
+X, Y1 and Y2 need at most nine between them (home + two limits each). **The inputs exist.**
+
+⚠ Again: exist, not wired, not read, not acted on. The residual stands until a limit actually
+stops an axis.
+
+### ⚠⚠ What the vendor board is still doing while it "no longer matters"
+
+`CLAUDE.md`'s controller table gives the gantry board at `192.168.1.116:1000` five jobs:
+**X, Y, the feeders, the conveyor and its clamp, and the vacuum pump.** Motion is one of five.
+
+`smt-contract/src/migration.rs` records **80 feeder positions** (`fdsj.txt`), not twelve. The
+`ZMC304X-1` has **12 general outputs** (`OUT0`–`OUT11`), plus per-axis outputs the manual says
+are for drive enable only (*"轴内输出只能做使能"*).
+
+**80 feeders, 3 conveyor rails, 1 clamp cylinder and 1 vacuum pump do not fit into 12 outputs.**
+
+⚠ This is raised as a question, not treated as an objection to the decision: for **motion**,
+moving to the `ZMC` is well-supported and unlocks both items above. But "the vendor board no
+longer matters" cannot be true of the whole machine unless something else drives the feeders,
+and nothing in this repo identifies what that would be. Until it is answered, the gantry board
+stays in the safety picture — including the standing note that **a stop commanded over one link
+does not reach the other board; only the E-stop stops both.**
+
+### What changed
+
+Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+Racking is undetected. Travel limits are unenforced at both ends.
+
+
+## 2026-09-26 (fifth) — the split is settled, and a stop now has three places to reach
+
+Owner: *"فیدرها و مکش‌ها قرار شد روی برد کارخونه بمونه، فقط گانتری و محورها بیاد روی `MC`"* —
+the feeders and the vacuum stay on the vendor gantry board; only the gantry and its axes move
+to the motion controller.
+
+✓ **This closes the open question in `HARDWARE-FINDINGS.md` §11.4.** The 80-feeder / 12-output
+arithmetic does not arise: the feeders were never going to the `ZMC`. The machine becomes a
+**three-controller** machine, deliberately, with each controller keeping what it is suited to.
+
+### ⚠⚠ The stop residual hardens: two links become three
+
+`CLAUDE.md` has carried this since 2026-09-13:
+
+> ⚠ It also means a stop commanded over one link **does not reach the other board**; only the
+> E-stop stops both.
+
+That note is now **more true, and it is rewritten to say so** — the direction the standing rule
+permits, on a confirmed change, and never softened:
+
+| controller | link | owns |
+|---|---|---|
+| `ZMC304X-1` | its own link | **X, Y1, Y2** |
+| vendor gantry board | `192.168.1.116:1000` | feeders, conveyor + clamp, vacuum pump, rail width |
+| vendor head board | `192.168.2.116:2000` | 12 Z lifts, 12 rotations, 24 valves, purge |
+
+**A stop must now reach three independent controllers over three independent links, and only
+the E-stop reaches all three.** Any software stop that fails to fan out to all three leaves
+part of the machine running — and the part that keeps the *gantry* moving is now a different
+device from the part that keeps a *nozzle* down on a board.
+
+⚠ `smt-contract`'s arm gate and `degraded.rs` admission check are per-command, not per-link.
+Nothing in the contract layer currently models "a stop was accepted by two of three
+controllers". That is a gap to close in code, and it is recorded here rather than assumed.
+
+### ⚠⚠ New hazard: two pulse sources on one drive input
+
+This is a rewiring hazard specific to this week, and it destroys hardware silently.
+
+On 2026-09-26 the drives were wired **back to the vendor gantry board** (§8.1). That board's
+X / Y1 / Y2 pulse headers are still there, still driven by firmware that still believes it owns
+three axes, and `udp-protocol.md` records live datagrams that command them.
+
+When the `ZMC` is wired to the same drives, **the vendor board's pulse wiring must be removed
+first, not left connected.** `MOTION-CONTROLLER-SELECTION.md` §10 already states the electrical
+case: *two line drivers on one differential pair is an electrical fault.*
+
+⚠ And the failure is not only electrical. A stale code path, the vendor Windows application, or
+a hand-typed datagram to `:1000` would command an axis the `ZMC` is also commanding. **Both the
+old pulse bundles and the new must be labelled with their axis** — §3d already records that the
+control cables were cut and that unlabelled bundles make X / Y1 / Y2 indistinguishable.
+
+**Disconnect, label, then wire.** Not wire, then disconnect.
+
+### ✓ What this decision makes reachable, restated honestly
+
+Unchanged from the fourth entry today: with the `ZMC` carrying motion and Delta `-L` drives
+fitted, **racking detection becomes reachable** (`OA`/`OB`/`OZ` → `EA±`/`EB±`/`EZ±`) and
+**controller-side travel limits become reachable** (`IN0`–`IN23`).
+
+⚠⚠ Both remain **plans**. Nothing is wired, no threshold is chosen, no limit is read. Racking
+is undetected today and travel limits are unenforced at both ends of the chain.
+
+### What changed
+
+Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+⚠ The three-link stop note above is a **hardening of an existing hazard note**, not a new
+residual — the hazard was already recorded for two links and the change made it worse.
+
+
+## 2026-09-26 (sixth) — the 5 V measurement was taken, and it read 5 V
+
+Owner: *"اینو وصل کردم دیگه ۵ ولت بود"* — measured, it was 5 V, and it is connected.
+
+⚠ **Recorded against the measurement this repo named as blocking twice in the preceding
+exchange** (§11.3 and §12.3 item 1): *meter on DC, `ZMC` DB26 pin 23 (`PUL+`) to pin 24
+(`GND`)*. Stated explicitly so it is falsifiable — if the reading was taken on the **vendor
+gantry board's** pulse headers instead, this entry is about the wrong port and the note below
+does not apply. The owner has been asked which.
+
+### ✓✓ What this closes, if it is the `ZMC`
+
+The pulse-path voltage moves from **two documents** to **a measurement on this unit**:
+
+| source | says |
+|---|---|
+| `ZMC` manual §2.2.8.2 | 5 V, internal supply, differential `PUL±`/`DIR±` |
+| the seller, asked directly | `5V的` |
+| **the owner's meter, 2026-09-26** | **5 V** ✓ |
+
+✓ That is the level Delta's line-driver input requires — its option box prints *"It requires 5V
+power supply only. **Never apply a 24V power supply**"* — and it is also the level a `PS100`
+survives, whose `PULS±`/`SIGN±` are destroyed above 5 V
+(`MOTION-CONTROLLER-SELECTION.md` §4.4.3).
+
+**No level converter is needed on the pulse path.** That was the last electrical unknown
+standing between this project and a wired gantry, and it is now closed by measurement rather
+than by inference.
+
+### ⚠⚠ What is NOT closed by it, and is the more urgent question
+
+**A voltage measurement says nothing about what is connected to what.** Three things this
+repo flagged in the last two entries remain open and at least one is time-critical:
+
+1. ⚠⚠ **Was the vendor board's pulse wiring removed first?** §12.1 records the hazard: the
+   drives were wired back to the vendor gantry board on 2026-09-26, that board's X / Y1 / Y2
+   pulse headers are still live, and its firmware still believes it owns three axes. **Two line
+   drivers on one differential pair is an electrical fault**
+   (`MOTION-CONTROLLER-SELECTION.md` §10), and a stale datagram to `:1000` would command an
+   axis the `ZMC` is also commanding. If both are connected now, that is a fault already in
+   place, not a future risk.
+2. ⚠ **Which drives are on the other end?** The Delta `-L` units are on exchange and have not
+   arrived (§9). The `PS100`s are what is fitted (§8.1). The scale parameter differs —
+   `PA11` on a `PS100`, `P1-44`/`P1-45` on a Delta — and so does everything in §12.4's wire
+   list, which is written for the Delta `CN1`.
+3. ⚠⚠ **`DI1 SON` / the enable line.** §12.4 records that **whether the `ZMC`'s outputs are
+   NPN or PNP is not recorded anywhere in this repo**, and warns against hardwiring pin 9 to
+   `COM− 45` to get moving — that permanently energises a gantry servo with no controller in
+   the path, on a machine with no controller-side travel limits and an E-stop that needs a
+   person.
+
+### ⚠⚠ And before the first motion command
+
+Nothing about a correct pulse voltage makes a first move safe. Still true, all of it:
+
+- **Both `Y` couplings stay open** until the per-side direction check of the 2026-09-19 entry
+  is done. A wrong direction drives the gantry away from home and into the end of its travel,
+  and `NoControllerSideTravelLimit` means nothing in software stops it.
+- **`P1-44`/`P1-45` (or `PA11`) byte-identical on `Y1` and `Y2`.** Nothing detects racking.
+- **A hand on the E-stop** for the first home with couplings closed. It is the only stopping
+  mechanism this machine has, it is single-channel, and it needs a person.
+
+### What changed
+
+Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+---
+
+## ⚠⚠ 2026-10-17 — a review of the new control stack, and three safety claims it makes
+
+Two owner commits (`a8d6d06`, 2026-10-14; `6794fbe`, 2026-10-17) added a Windows control
+stack: `autorun.bas` for the motion controller, `burn-autorun-to-rom.ps1` to write it to ROM,
+`webui-server.ps1`, a Tauri shell and a Python camera service. **This entry reviews only the
+safety-relevant claims.** It changes no code and retires no residual.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.
+
+### ⚠⚠ 1. A software stop is labelled `EMERGENCY STOP` and reaches one controller of three
+
+`webui-server.ps1` `/api/stop` sets `$machineState.last` to
+*"EMERGENCY STOP (ABS Cancel) executed on all axes & valves!"*. What it actually sends:
+
+| it does | it does not |
+|---|---|
+| `BASE(0)` `CANCEL(2)`, `BASE(1)` `CANCEL(2)` — axes 0 and 1 | **axis 2 (`Y2`) is never cancelled** — it is assumed to follow `Y1` through the gear link |
+| `00<n>q` to the head board for valves 1–12 | **nothing to the gantry board `192.168.1.116:1000`** |
+
+⚠⚠ The gantry board owns the **80 feeders, the conveyor and its clamp, and the vacuum pump**
+(§12). None of them is commanded to stop. A feeder mid-advance, the conveyor and the pump keep
+running after the operator presses a control the UI calls an emergency stop.
+
+⚠⚠ **This is the three-link gap, now live under a button.** The record already said
+`smt-contract`'s arm gate is per-command, not per-link, and that nothing models *"a stop was
+accepted by two of three controllers."* Here that gap has a user-facing control attached to it.
+
+⚠⚠ **And it reports success it did not achieve.** The axis cancels sit behind
+`if ($controllerConnected)`. If the link to the motion controller is down, the cancels are
+skipped and the same *"executed on all axes"* string is still written and returned. **A stop
+path that cannot fail is a stop path that cannot be trusted** — the one thing this project's
+`RuntimeContract` exists to refuse: a proof that was not produced is invalid, never valid.
+
+⚠ **The physical E-stop remains the only stop that reaches all three controllers**, it is
+single-channel, and it needs a person. Nothing in these commits changes that, and no software
+control in this stack should be named so as to suggest otherwise.
+
+### ⚠⚠ 2. `autorun.bas` configures the slave gantry to ignore limits and alarms
+
+```
+AXIS_MODE(Y2_AXIS) = 2   ' BIT1=1: Permanent lock maintain (never drops connect on limits/alarms)
+```
+
+The comment is the author's own. Taken at its word, `Y2` stays geared to `Y1` **through a limit
+or a drive alarm**. Put beside what this machine already is:
+
+- `NoControllerSideTravelLimit` — nothing on the controller side enforces a limit;
+- `PA20` ships at `1`, which disables the drive's own `CWL`/`CCWL`;
+- **nothing detects racking** on any topology in this record.
+
+⚠⚠ That is travel limits off at both ends of the chain, racking undetected, and now the one
+remaining per-axis reaction to an alarm configured not to break the link. **Each is recorded
+separately; this is the first time all three are set at once.**
+
+### ⚠⚠ 3. `WDOG = 1` is presented as a safety function
+
+The section is headed *"5. Enable Hardware Safety Watchdog"* and the inline comment reads
+*"Release safety cutoff, enable hardware pulse generators"*. **Those two descriptions are in
+tension**: a line that releases a cutoff and enables pulse output is an *enable*, not a
+protection. ⚠ This repo **cannot adjudicate which is right** — the ZBasic software manual is
+not held, as §15.6 records twice — and no meaning is asserted here from recollection.
+
+⚠ The same applies to `FASTDEC = 3000000 ' Instant safety stop`. A deceleration rate is a ramp
+used when something else triggers a stop; it is not itself a stop, and per item 2 the things
+that would trigger it are disabled.
+
+**The rule this touches is the standing one:** *do not claim safety functions that are not
+fitted*. Naming a control `EMERGENCY STOP`, a parameter a *"safety watchdog"* and a ramp an
+*"instant safety stop"* teaches the next reader that this machine has protections it does not
+have — the same failure mode as a false `⚠`.
+
+### What changed
+
+**Nothing in the register, and nothing is retired.** `SafetyResidual::AS_BUILT` stands:
+single-channel safety wiring, no external device monitoring, no guard interlock, and an E-stop
+that needs a person. The hazards named above are consequences of new code, recorded here so
+they are not discovered at the machine.

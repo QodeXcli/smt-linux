@@ -2631,14 +2631,18 @@ function Apply-GantryEndStops {
     Apply-EndSensorInvert "ON"
     Zmc-Exec "BASE(0)" | Out-Null
     Zmc-Exec ("FWD_IN=" + [int]$xFwd) | Out-Null
-    Zmc-Exec ("REV_IN=" + [int]$xRev) | Out-Null
+    Zmc-Exec "REV_IN=-1" | Out-Null
     Zmc-Exec "DATUM_IN=-1" | Out-Null
-    foreach ($ax in 1, 2) {
-        Zmc-Exec ("BASE(" + $ax + ")") | Out-Null
-        Zmc-Exec ("FWD_IN=" + [int]$yFwd) | Out-Null
-        Zmc-Exec ("REV_IN=" + [int]$yRev) | Out-Null
-        Zmc-Exec "DATUM_IN=-1" | Out-Null
-    }
+    # Y1 (axis 1): operator front is +DPOS(1) -> FWD_IN = y_limit_in (IN2); rear home IN1 is handled by software homing, not REV_IN (which would trip a limit alarm and drop CONNECT).
+    Zmc-Exec "BASE(1)" | Out-Null
+    Zmc-Exec ("FWD_IN=" + [int]$yFwd) | Out-Null
+    Zmc-Exec "REV_IN=-1" | Out-Null
+    Zmc-Exec "DATUM_IN=-1" | Out-Null
+    # Y2 (axis 2, ratio -1): operator front is -DPOS(2) -> REV_IN = y_limit_in (IN2), opposite of Axis 1!
+    Zmc-Exec "BASE(2)" | Out-Null
+    Zmc-Exec "FWD_IN=-1" | Out-Null
+    Zmc-Exec ("REV_IN=" + [int]$yFwd) | Out-Null
+    Zmc-Exec "DATUM_IN=-1" | Out-Null
     $blocked = @()
     foreach ($ax in 0, 1, 2) {
         $st = Zmc-Exec ("?AXISSTATUS(" + $ax + ")")
@@ -2731,12 +2735,12 @@ function Lock-Gantry {
     # Not while Y1 is moving: a link taken mid-move would start Y2 from a different point.
     if ((Zmc-Exec "?IDLE(1)") -ne "-1") { return $false }
     Zmc-Exec "BASE(2)" | Out-Null
-    Zmc-Exec "AXIS_MODE=0" | Out-Null
+    Zmc-Exec "AXIS_MODE=2" | Out-Null
     Zmc-Exec "CLUTCH_RATE=1000000" | Out-Null
     Zmc-Exec ("CONNECT(" + $gantryCfg.y2_connect_ratio + ", 1)") | Out-Null
     # For the journal only: the four commands just sent, as sent, which a software stop lists
     # in its frames_sent (Disable-Drives empties this before it calls here).
-    $script:journalRelinkSent = @("BASE(2)", "AXIS_MODE=0", "CLUTCH_RATE=1000000", ("CONNECT(" + $gantryCfg.y2_connect_ratio + ", 1)"))
+    $script:journalRelinkSent = @("BASE(2)", "AXIS_MODE=2", "CLUTCH_RATE=1000000", ("CONNECT(" + $gantryCfg.y2_connect_ratio + ", 1)"))
     Start-Sleep -Milliseconds 100
     return ((Zmc-Exec "?LINK_AXIS(2)") -eq "1")
 }
@@ -6205,6 +6209,20 @@ $machineState = [hashtable]::Synchronized(@{
     limits = $cal
     pump = $false
     clamp = $false
+    stopper = $false
+    conveyor = @{
+        mode = 'idle'
+        drive = 'auto'
+        active = $false
+        board_present = $false
+        stop_on = 'Cb'
+        auto_clamp = $false
+        stopped_reason = ''
+        last_frames = @()
+        rails = @{ r1 = $false; r2 = $false; r3 = $false }
+        last_sensor = @{ token = ''; utc = ''; seq = [long]0; age_ms = $null }
+        sensors = @{ ca_lo = [long]0; ca_hi = [long]0; cb = [long]0; cc = [long]0; bc = [long]0 }
+    }
     valves = @{}
     rotations = @{}
     # R steps commanded per nozzle since this server started (integer, cumulative). R has no
@@ -7304,7 +7322,8 @@ function End-BlowPair([int]$noz) {
     return $closed
 }
 
-# The camera lamps (as /api/camera/light): upper and top on the head board (1025q on, 1025k off), lower and bottom on the
+# The camera lamps (as /api/camera/light): upper and top on the head board (1025k on, 1025q off - active-low like the
+# head board's vacuum valves 001k/001q, verified live 2026-12-16: 1025k mean=64.2, 1025q mean=1.6), lower and bottom on the
 # gantry board (10190q on, 10190k off), both for 'both'. Each board's port is checked before anything is sent, as
 # before: a board whose port is down refuses the whole request, and the upper lamp is checked first. An ON is refused by
 # a STOP (the gate); an OFF is not. An unknown name sends nothing and is not refused. Returns $null when every frame
@@ -7325,7 +7344,7 @@ function Set-Lamp([string]$cam, [bool]$on) {
     if (-not $portProblem -and $wantGantry) { $portProblem = Get-BoardPortProblem $GantryIp }
     if ($portProblem) { return (New-ActuatorRefusal ("Camera lamp command not delivered: " + $portProblem + ".")) }
     if ($wantHead) {
-        $cmd = $(if ($on) { "1025q" } else { "1025k" })
+        $cmd = $(if ($on) { "1025k" } else { "1025q" })
         if (-not (Send-Head-Udp $cmd)) { return (New-ActuatorRefusal "Camera lamp command not delivered: the upper lamp's datagram did not leave this PC.") }
         $machineState.lights.upper = $on
     }
@@ -8483,6 +8502,7 @@ function Invoke-GantryHome([object[]]$axes) {
             $escPulses = [int][Math]::Round([Math]::Abs($homingCfg.sensor_escape_max_mm) * $a.ppm)
             # A STOP that arrived during the wait before this move ends the search before the move (production-cycle plan step 7).
             if (Test-StopRequested) { return @{ err = "Stopped by the operator during homing." } }
+            if ($a.axis -eq 1 -and (Zmc-Exec "?LINK_AXIS(2)") -ne "1") { return @{ err = "Y2 is not linked to Y1 before creep-off - stopped to protect gantry." } }
             Set-AxisParams $a.axis ([ordered]@{ SPEED = $homingCfg.creep_speed })
             Zmc-Exec ("MOVE(" + (-$a.dir * $escPulses) + ")") | Out-Null
             $creepMs = [int](($escPulses / [Math]::Max(1, $homingCfg.creep_speed)) * 1000) + 5000
@@ -8744,6 +8764,23 @@ function Send-StopBoardFrames($rec) {
     try { $null = Send-StopFrame $rec "gantry" "101n" } catch { }
     try { $null = Send-StopFrame $rec "gantry" "102n" } catch { }
     try { $null = Send-StopFrame $rec "gantry" "106r" } catch { }
+    # Factory main STOP (DSznkj12T.exe jSMgVMDqrk / tl4dL9WGUs) stops all 3 conveyor rail belts with 1041r/1042r/1043r.
+    # Sent only when the conveyor has been commanded active so idle/existing stop paths keep their exact frame set.
+    if ($script:conveyorActive) {
+        try { $null = Send-StopFrame $rec "gantry" "1041r" } catch { }
+        try { $null = Send-StopFrame $rec "gantry" "1042r" } catch { }
+        try { $null = Send-StopFrame $rec "gantry" "1043r" } catch { }
+        $script:conveyorActive = $false
+        if ($null -ne $script:conveyorOp) { $script:conveyorOp.mode = 'idle'; $script:conveyorOp.out_clear_at = [double]0 }
+        if ($null -ne $machineState -and $null -ne $machineState.conveyor) {
+            $machineState.conveyor.mode = 'idle'
+            $machineState.conveyor.active = $false
+            $machineState.conveyor.stopped_reason = 'stop'
+            $machineState.conveyor.rails.r1 = $false
+            $machineState.conveyor.rails.r2 = $false
+            $machineState.conveyor.rails.r3 = $false
+        }
+    }
     # The Z log (plan step 8, review): the head's 106r, stamped with a time read just before it was handed to
     # the network, but written only after every board frame, so that it delays none of them. A lift's z,<pulses>,s after a STOP is
     # then paired with the 106r and timed from it, not from the Z move before it. A record only, and
@@ -11462,6 +11499,125 @@ function Invoke-Supervision($now = $null) {
 
 # Plan step 7: nothing here is a safety function; see Get-ReadyRequests for the standing residuals.
 # The tick is the loop's periodic work, run once per pass and never inside a request. It takes in the boards'
+# ---- Factory Conveyor Sensor Watch & 3-Rail Belt Control (from DSznkj12T.exe) ----
+# Factory protocol verified from DSznkj12T.exe IL:
+#   - Auto Board In:  102D (QqjGDMCpf)   | Auto Board Out: 101D (Sq9mP5JFf) | Auto Exchange: 103D (TanlDPq44)
+#   - 3-Rail ON:      1031r (Rail 1 Infeed), 1032r (Rail 2 Placement), 1033r (Rail 3 Outfeed)
+#   - 3-Rail OFF:     1041r (Rail 1), 1042r (Rail 2), 1043r (Rail 3) — also sent by factory STOP (tl4dL9WGUs / jSMgVMDqrk)
+#   - Stopper pin:    10181k (UP/engage) / 10181q (DOWN/release) (FsXC2UOsH, toggle)
+#   - Clamp cylinder: 10182k (CLAMP/on)  / 10182q (UNCLAMP/off)  (HaRbhix5G, toggle)
+#   - Inbound UDP 6666 tokens from 192.168.1.116: Cb (PCB at placement sensor -> Q2o7STT3sD=1),
+#     Cc (PCB left placement -> Q2o7STT3sD=0), Ca/CA (entrance/rail-A sensor), bc (outfeed blocked).
+# Idle ticks NEVER send frames; belts are only stopped by sensor/timeout while an operator-commanded
+# conveyor move (in/out/exchange) is active.
+# ⚠ Not a safety function. Standing residuals: E-stop is single-channel and needs a person; no EDM;
+# no guard interlock; no controller- or drive-enforced travel limit; racking undetected; vendor boards
+# acknowledge nothing; effect of 106r on a Z lift is unproven.
+$script:conveyorActive = $false
+$script:conveyorOp = @{
+    mode = 'idle'
+    start_seq = [long]0
+    started_mono = [double]0
+    timeout_ms = [double]20000
+    stop_on = 'Cb'
+    auto_clamp = $false
+    out_clear_at = [double]0
+    seen_seq = [long]0
+    last_sensor_mono = [double]-1
+}
+
+function Stop-ConveyorBelts([string]$reason = 'operator_stop', [string]$lastMsg = '') {
+    $ok1 = [bool](Send-Gantry-Udp "1041r")
+    Start-Sleep -Milliseconds 10
+    $ok2 = [bool](Send-Gantry-Udp "1042r")
+    Start-Sleep -Milliseconds 10
+    $ok3 = [bool](Send-Gantry-Udp "1043r")
+    $script:conveyorActive = $false
+    $script:conveyorOp.mode = 'idle'
+    $script:conveyorOp.out_clear_at = [double]0
+    if ($null -ne $machineState -and $null -ne $machineState.conveyor) {
+        $machineState.conveyor.mode = 'idle'
+        $machineState.conveyor.active = $false
+        $machineState.conveyor.stopped_reason = $reason
+        $machineState.conveyor.rails.r1 = $false
+        $machineState.conveyor.rails.r2 = $false
+        $machineState.conveyor.rails.r3 = $false
+    }
+    if ($lastMsg -and $null -ne $machineState) { $machineState.last = $lastMsg }
+    return ($ok1 -and $ok2 -and $ok3)
+}
+
+function Invoke-ConveyorTick {
+    if ($null -eq $machineState -or $null -eq $machineState.conveyor) { return }
+    $op = $script:conveyorOp
+    $cv = $machineState.conveyor
+    $now = Get-BoardRxMonoMs
+    $ring = $script:boardGantryRing
+    if ($null -ne $ring -and $ring.Count -gt 0) {
+        foreach ($rec in $ring) {
+            if ([long]$rec.seq -le [long]$op.seen_seq) { continue }
+            $op.seen_seq = [long]$rec.seq
+            $tok = [string]$rec.text
+            if ($tok -ceq 'Ca' -or $tok -ceq 'CA' -or $tok -ceq 'Cb' -or $tok -ceq 'Cc' -or $tok -ceq 'bc') {
+                $skey = if ($tok -ceq 'Ca') { 'ca_lo' } elseif ($tok -ceq 'CA') { 'ca_hi' } elseif ($tok -ceq 'Cb') { 'cb' } elseif ($tok -ceq 'Cc') { 'cc' } else { 'bc' }
+                $cv.sensors[$skey] = [long]$cv.sensors[$skey] + 1
+                $cv.last_sensor.token = $tok
+                $cv.last_sensor.utc = [string]$rec.utc
+                $cv.last_sensor.seq = [long]$rec.seq
+                $op.last_sensor_mono = [double]$rec.mono_ms
+                if ($tok -ceq 'Cb') { $cv.board_present = $true }
+                elseif ($tok -ceq 'Cc') { $cv.board_present = $false }
+            }
+            # Active operator-commanded Board IN / Exchange -> stop all 3 belts on matching PCB arrival sensor
+            if (($op.mode -eq 'in' -or $op.mode -eq 'exchange') -and [long]$rec.seq -gt [long]$op.start_seq) {
+                $hit = $false
+                if ($op.stop_on -eq 'Cb') { $hit = ($tok -ceq 'Cb') }
+                elseif ($op.stop_on -eq 'Ca') { $hit = ($tok -ceq 'Ca' -or $tok -ceq 'CA') }
+                elseif ($op.stop_on -eq 'any') { $hit = ($tok -ceq 'Cb' -or $tok -ceq 'Ca' -or $tok -ceq 'CA') }
+                if ($hit) {
+                    $didClamp = $false
+                    [void](Stop-ConveyorBelts ("sensor:" + $tok) "")
+                    if ($op.auto_clamp) {
+                        Start-Sleep -Milliseconds 120
+                        if (Send-Gantry-Udp "10182k") {
+                            $machineState.clamp = $true
+                            $didClamp = $true
+                        }
+                    }
+                    $machineState.last = "Conveyor: PCB reached sensor '$tok' -> belts stopped (1041r/1042r/1043r)" + $(if ($didClamp) { " + Clamped (10182k)" } else { "" })
+                    Write-Journal "conveyor.stopped" $machineState.last @{ reason = "sensor"; sensor = $tok; seq = [long]$rec.seq; clamped = $didClamp } "conveyor"
+                }
+            }
+            # Active operator-commanded Board OUT -> when Cc fires, stop infeed & placement belts immediately and clear outfeed after 1.5s
+            elseif ($op.mode -eq 'out' -and [long]$rec.seq -gt [long]$op.start_seq -and $tok -ceq 'Cc' -and [double]$op.out_clear_at -le 0) {
+                [void](Send-Gantry-Udp "1041r")
+                Start-Sleep -Milliseconds 10
+                [void](Send-Gantry-Udp "1042r")
+                $cv.rails.r1 = $false
+                $cv.rails.r2 = $false
+                $op.out_clear_at = $now + 1500.0
+                $machineState.last = "Conveyor: PCB reached exit sensor 'Cc' -> stopping infeed/mid (1041r/1042r), finishing outfeed..."
+            }
+        }
+    }
+    if ([double]$op.last_sensor_mono -ge 0) {
+        $cv.last_sensor.age_ms = [int][Math]::Max(0, $now - [double]$op.last_sensor_mono)
+    }
+    # Complete scheduled outfeed stop after Cc clear delay
+    if ($op.mode -eq 'out' -and [double]$op.out_clear_at -gt 0 -and $now -ge [double]$op.out_clear_at) {
+        [void](Stop-ConveyorBelts "sensor:Cc" "Conveyor: Board OUT complete (Cc) -> belts stopped (1041r/1042r/1043r)")
+        Write-Journal "conveyor.stopped" $machineState.last @{ reason = "sensor"; sensor = "Cc" } "conveyor"
+        return
+    }
+    # Safety timeout: never allow conveyor belts to spin endlessly if sensor is not reached
+    if (($op.mode -eq 'in' -or $op.mode -eq 'out' -or $op.mode -eq 'exchange') -and [double]$op.timeout_ms -gt 0 -and ($now - [double]$op.started_mono) -ge [double]$op.timeout_ms) {
+        $secs = [int][Math]::Round([double]$op.timeout_ms / 1000.0)
+        $m = [string]$op.mode
+        [void](Stop-ConveyorBelts "timeout" ("Conveyor: " + $m.ToUpper() + " timeout (${secs}s, no sensor) -> belts stopped (1041r/1042r/1043r)"))
+        Write-Journal "conveyor.stopped" $machineState.last @{ reason = "timeout"; mode = $m; timeout_s = $secs } "conveyor"
+    }
+}
+
 # reports and fills $machineState.boards (plan step 8, Update-BoardReports); step 9 (supervision) will add to it. Its records
 # carry route 'tick' and request number 0; journalRoute and journalReq are put back afterwards, so the
 # requests keep counting up.
@@ -11477,6 +11633,7 @@ function Invoke-MachineTick {
         try {
             Update-BoardReports
         } catch { try { Write-JournalException $_ "tick" "" } catch {} }
+        try { Invoke-ConveyorTick } catch { Write-TickFault $_ "conveyor" }
         # Plan step 9: each step in its own block, so that one that throws does not stop the others. None of
         # them waits; the ZMC calls inside Invoke-Supervision take milliseconds.
         # Plan step 10: a STOP the second stop door accepted is carried out here if the loop has not yet; the door's
@@ -12258,6 +12415,57 @@ while ($listener.IsListening) {
                 continue
             }
 
+            # Refine the active gantry datum by locking the current Nozzle-1-over-bottom-camera position
+            # to the saved bottom_camera_center in nozzle-calibration.json. Leaves nozzle-calibration.json
+            # and feeders.json untouched and keeps the switch_home datum_id intact when homed on switches.
+            if ($urlPath -eq "/api/datum/from-nozzle1") {
+                if (-not (Test-GantryReady)) { continue }
+                $rd = Read-CalibFile
+                if ($rd.problem) { Send-Refusal $rd.problem ([string]$rd.code); continue }
+                $cdata = $rd.data
+                if (-not $cdata -or -not $cdata.bottom_camera_center -or -not $cdata.bottom_camera_center.set_by_operator) {
+                    Send-Refusal "Bottom camera centre not set by the operator yet - calibrate nozzle 1 once first"
+                    continue
+                }
+                $camX = [double]$cdata.bottom_camera_center.x_mm
+                $camY = [double]$cdata.bottom_camera_center.y_mm
+                if (-not ((Test-FiniteNumber $camX 1e6) -and (Test-FiniteNumber $camY 1e6))) {
+                    Send-Refusal "Saved bottom camera centre is not a valid number"
+                    continue
+                }
+                if ((Zmc-Exec "?IDLE(0)") -ne "-1" -or (Zmc-Exec "?IDLE(1)") -ne "-1") {
+                    Send-Refusal "Axes still moving - wait until gantry stops before locking datum"
+                    continue
+                }
+                Sync-Hardware-State
+                $dx = [Math]::Round([double]$machineState.x - $camX, 3)
+                $dy = [Math]::Round([double]$machineState.y - $camY, 3)
+                $dist = [Math]::Round([Math]::Sqrt($dx * $dx + $dy * $dy), 3)
+                if ($dist -gt 8.0) {
+                    Send-Refusal ("Gantry is " + $dist + " mm away from saved bottom camera centre (max 8.0 mm) - centre Nozzle 1 over the bottom camera first")
+                    continue
+                }
+                $keepSrc = $(if ([string]$machineState.datum_source -eq "switch_home") { "switch_home" } else { "mark" })
+                Set-Datum $camX $camY $keepSrc
+                if ((Zmc-Exec "?LINK_AXIS(2)") -ne "1") {
+                    Enter-SafeState "Y2 did not link to Y1 after locking datum on Nozzle 1" "y2_unlinked"
+                    Send-Refusal "Y2 did not link to Y1 after locking datum on Nozzle 1"
+                    continue
+                }
+                Sync-Hardware-State
+                $machineState.datum_refined = [ordered]@{ dx_mm = $dx; dy_mm = $dy; dist_mm = $dist; at = (Get-Date).ToUniversalTime().ToString("o"); by = "nozzle_1_bottom_cam" }
+                $machineState.last = "Datum locked on Nozzle 1 / bottom camera (shift corrected: dX=$dx mm, dY=$dy mm; now X=$camX, Y=$camY mm)"
+                Write-Journal "datum.refined" $machineState.last @{ dx_mm = $dx; dy_mm = $dy; dist_mm = $dist; x_mm = $camX; y_mm = $camY; datum_id = $machineState.datum_id; source = $keepSrc } "gantry"
+                $ans = @{}
+                foreach ($k in $machineState.Keys) { $ans[$k] = $machineState[$k] }
+                $ans.success = $true
+                $ans.dx_mm = $dx
+                $ans.dy_mm = $dy
+                $ans.dist_mm = $dist
+                Send-Json $ans
+                continue
+            }
+
             # The current position becomes the park position (kept in machine-state.json).
             if ($urlPath -eq "/api/park/set-here") {
                 if (-not $machineState.datum_set) { Send-Refusal "No datum set in this session"; continue }
@@ -12267,6 +12475,103 @@ while ($listener.IsListening) {
                 $machineState.last = "Park position set to X=" + $gantryCfg.park_x_mm + " Y=" + $gantryCfg.park_y_mm + " mm"
                 Write-Journal "config.changed" $machineState.last @{ what = "park_position"; section = "gantry"; park_x_mm = $gantryCfg.park_x_mm; park_y_mm = $gantryCfg.park_y_mm; datum_id = $machineState.datum_id }
                 Send-Json $machineState
+                continue
+            }
+
+            # Live update of software travel bounds (kept in machine-state.json; does NOT change datum_id).
+            if ($urlPath -eq "/api/gantry/limits") {
+                $ci = [System.Globalization.CultureInfo]::InvariantCulture
+                $nxMin = [double]$cal.x_min_safe_mm
+                $nxMax = [double]$cal.x_max_safe_mm
+                $nyMin = [double]$cal.y_min_safe_mm
+                $nyMax = [double]$cal.y_max_safe_mm
+                $badLim = $null
+                $parseLim = {
+                    param($name, $raw, [double]$lo, [double]$hi, [ref]$dest)
+                    if ($null -eq $raw -or [string]$raw -eq "") { return $null }
+                    $v = 0.0
+                    if (-not [double]::TryParse([string]$raw, [System.Globalization.NumberStyles]::Float, $ci, [ref]$v) -or [double]::IsNaN($v) -or [double]::IsInfinity($v)) {
+                        return ($name + " is not a number")
+                    }
+                    if ($v -lt $lo -or $v -gt $hi) { return ($name + " must be between " + $lo + " and " + $hi + " mm") }
+                    $dest.Value = [Math]::Round($v, 2)
+                    return $null
+                }
+                if (-not $badLim) { $badLim = & $parseLim "x_min" $request.QueryString["x_min"] -50.0 800.0 ([ref]$nxMin) }
+                if (-not $badLim) { $badLim = & $parseLim "x_max" $request.QueryString["x_max"] -50.0 800.0 ([ref]$nxMax) }
+                if (-not $badLim) { $badLim = & $parseLim "y_min" $request.QueryString["y_min"] -50.0 700.0 ([ref]$nyMin) }
+                if (-not $badLim) { $badLim = & $parseLim "y_max" $request.QueryString["y_max"] -50.0 700.0 ([ref]$nyMax) }
+                if (-not $badLim -and $nxMin -ge $nxMax) { $badLim = "x_min must be less than x_max" }
+                if (-not $badLim -and $nyMin -ge $nyMax) { $badLim = "y_min must be less than y_max" }
+                if ($badLim) { Send-Refusal ("Gantry limits refused: " + $badLim); continue }
+                $cal.x_min_safe_mm = $nxMin
+                $cal.x_max_safe_mm = $nxMax
+                $cal.y_min_safe_mm = $nyMin
+                $cal.y_max_safe_mm = $nyMax
+                $cal.safety_margin_mm = [Math]::Round([Math]::Max(0.0, [Math]::Min($nxMin, $nyMin)), 2)
+                $machineState.limits = $cal
+                $machineState.last = "Gantry limits set to X=$nxMin..$nxMax mm, Y=$nyMin..$nyMax mm"
+                Write-Journal "config.changed" $machineState.last @{ what = "soft_limits"; section = "calibration"; x_min_safe_mm = $nxMin; x_max_safe_mm = $nxMax; y_min_safe_mm = $nyMin; y_max_safe_mm = $nyMax }
+                Sync-Hardware-State
+                Send-Json $machineState
+                continue
+            }
+
+            # Kinematic 2-Anchor Head-to-Feeder Reach Profile (kinematic-reach.json)
+            # Stores the operator's two physical anchors (Nozzle 1 on leftmost feeder, Nozzle 8 on rightmost feeder,
+            # optional Top Camera on leftmost feeder) and physical edge reach limits (e.g. left_max_nozzle=3, right_min_nozzle=6)
+            # for both 40-feeder banks. Used by the Kinematic Reach & Smart Multi-Nozzle Allocator in the UI.
+            $kreFile = Join-Path $PSScriptRoot "kinematic-reach.json"
+            if ($urlPath -eq "/api/kinematic-reach/get") {
+                $defKre = [ordered]@{
+                    version = 1
+                    updated_at = $null
+                    banks = [ordered]@{
+                        bank1 = [ordered]@{
+                            name = "ردیف جلو (۱ تا ۴۰)"
+                            left_feeder = 1; right_feeder = 40
+                            left_max_nozzle = 3; right_min_nozzle = 6
+                            pitch_mm = 17.0; tolerance_mm = 0.5
+                            n1_left = $null; cam_left = $null; n8_right = $null
+                        }
+                        bank2 = [ordered]@{
+                            name = "ردیف عقب (۴۱ تا ۸۰)"
+                            left_feeder = 41; right_feeder = 80
+                            left_max_nozzle = 3; right_min_nozzle = 6
+                            pitch_mm = 17.0; tolerance_mm = 0.5
+                            n1_left = $null; cam_left = $null; n8_right = $null
+                        }
+                    }
+                }
+                if (Test-Path -LiteralPath $kreFile) {
+                    try {
+                        $loadedKre = Get-Content -LiteralPath $kreFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                        Send-Json @{ ok = $true; exists = $true; config = $loadedKre }
+                    } catch {
+                        Send-Json @{ ok = $true; exists = $false; problem = $_.Exception.Message; config = $defKre }
+                    }
+                } else {
+                    Send-Json @{ ok = $true; exists = $false; config = $defKre }
+                }
+                continue
+            }
+            if ($urlPath -eq "/api/kinematic-reach/save" -and $method -eq "POST") {
+                try {
+                    $srKre = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
+                    $rawKre = $srKre.ReadToEnd()
+                    $srKre.Close()
+                    if ([string]::IsNullOrWhiteSpace($rawKre)) { Send-Refusal "Kinematic reach save refused: empty body"; continue }
+                    $parsedKre = $rawKre | ConvertFrom-Json
+                    if (-not $parsedKre -or -not $parsedKre.banks) { Send-Refusal "Kinematic reach save refused: missing banks object"; continue }
+                    Add-Member -InputObject $parsedKre -NotePropertyName version -NotePropertyValue 1 -Force
+                    Add-Member -InputObject $parsedKre -NotePropertyName updated_at -NotePropertyValue ((Get-Date).ToUniversalTime().ToString("o")) -Force
+                    Write-JsonAtomic $kreFile $parsedKre -Backup
+                    $machineState.last = "Kinematic reach profile saved (kinematic-reach.json)"
+                    Write-Journal "config.changed" $machineState.last @{ what = "kinematic_reach"; file = "kinematic-reach.json" }
+                    Send-Json @{ ok = $true; success = $true; config = $parsedKre }
+                } catch {
+                    Send-Refusal ("Kinematic reach save refused: " + $_.Exception.Message)
+                }
                 continue
             }
 
@@ -13447,34 +13752,227 @@ while ($listener.IsListening) {
                 continue
             }
 
-            # 15. API: Conveyor In / Out
+            # 15. API: Conveyor In / Out / Exchange / Stop (factory DSznkj12T.exe protocol)
             if ($urlPath -eq "/api/conveyor") {
+                $dir = ([string]$request.QueryString["dir"]).ToLower()
+                # Factory STOP (tl4dL9WGUs: 1041r/1042r/1043r) is never refused by armed/live/nozzle-down gates.
+                if ($dir -eq "stop") {
+                    if (-not (Test-GantryBoardReachable)) { continue }
+                    $allOk = Stop-ConveyorBelts "operator_stop" "Conveyor: Stopped all 3 rails (Cmd: 1041r/1042r/1043r)"
+                    if (-not $allOk) {
+                        Send-Refusal ("Gantry board command not delivered: this PC could not send all conveyor stop frames 1041r/1042r/1043r (" + $script:gantryUdpError + ").") "gantry_not_delivered"
+                        continue
+                    }
+                    Send-Json $machineState
+                    continue
+                }
                 if (-not (Test-Armed)) { continue }
-                $dir = $request.QueryString["dir"].ToLower()
-                $cmd = if ($dir -eq "in") { "102D" } else { "101D" }
+                $cmd = if ($dir -eq "in") { "102D" } elseif ($dir -eq "exchange") { "103D" } else { "101D" }
                 if (-not (Test-GantryBoardLive)) { continue }
                 if (-not (Test-GantryBoardReachable)) { continue }
                 # Plan step 13: the conveyor waits while any nozzle is believed below clear (Get-NozzleDownBoardRefusal).
                 $ndGate = Get-NozzleDownBoardRefusal
                 if ($null -ne $ndGate) { Send-Refusal $ndGate.text $ndGate.code; continue }
-                if (-not (Send-Gantry-Udp $cmd)) {
-                    Send-Refusal ("Gantry board command not delivered: this PC could not send " + $cmd + " (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
-                    continue
+
+                $autoStopper = ([string]$request.QueryString["auto_stopper"] -eq "1")
+                $autoRelease = ([string]$request.QueryString["auto_release"] -eq "1")
+                $autoClamp = ([string]$request.QueryString["auto_clamp"] -eq "1")
+                $drive = ([string]$request.QueryString["drive"]).ToLower()
+                if ($drive -ne "direct") { $drive = "auto" }
+                $stopOn = [string]$request.QueryString["stop_on"]
+                if ($stopOn -ne "Cb" -and $stopOn -ne "Ca" -and $stopOn -ne "any") { $stopOn = "Cb" }
+                $timeoutS = 20
+                $tRaw = [string]$request.QueryString["timeout_s"]
+                if ($tRaw) {
+                    $tp = 0
+                    if ([int]::TryParse($tRaw, [ref]$tp) -and $tp -ge 5 -and $tp -le 60) { $timeoutS = $tp }
                 }
-                $machineState.last = "Conveyor: Manual Board " + $dir.ToUpper() + " (Cmd: $cmd)"
+                $sentFrames = New-Object System.Collections.ArrayList
+
+                # Optional cylinder prep before belt motion (OFF by default so exact factory 102D/101D runs untouched).
+                # Uses a 150 ms gap after cylinder frames so the STM32 gantry board never drops the following belt frame.
+                if ($dir -eq "in" -and $autoStopper) {
+                    if (-not (Send-Gantry-Udp "10182q")) {
+                        Send-Refusal ("Gantry board command not delivered: this PC could not send 10182q (" + $script:gantryUdpError + "). Nothing else was sent.") "gantry_not_delivered"
+                        continue
+                    }
+                    [void]$sentFrames.Add("10182q")
+                    $machineState.clamp = $false
+                    Start-Sleep -Milliseconds 120
+                    if (-not (Send-Gantry-Udp "10181k")) {
+                        Send-Refusal ("Gantry board command not delivered: this PC could not send 10181k (" + $script:gantryUdpError + ").") "gantry_not_delivered"
+                        continue
+                    }
+                    [void]$sentFrames.Add("10181k")
+                    $machineState.stopper = $true
+                    Start-Sleep -Milliseconds 150
+                } elseif (($dir -eq "out" -or $dir -eq "exchange") -and $autoRelease) {
+                    if (-not (Send-Gantry-Udp "10182q")) {
+                        Send-Refusal ("Gantry board command not delivered: this PC could not send 10182q (" + $script:gantryUdpError + "). Nothing else was sent.") "gantry_not_delivered"
+                        continue
+                    }
+                    [void]$sentFrames.Add("10182q")
+                    $machineState.clamp = $false
+                    Start-Sleep -Milliseconds 120
+                    if (-not (Send-Gantry-Udp "10181q")) {
+                        Send-Refusal ("Gantry board command not delivered: this PC could not send 10181q (" + $script:gantryUdpError + ").") "gantry_not_delivered"
+                        continue
+                    }
+                    [void]$sentFrames.Add("10181q")
+                    $machineState.stopper = $false
+                    Start-Sleep -Milliseconds 150
+                }
+
+                $startSeq = [long]0
+                if ($null -ne ${function:Get-BoardRxSeq}) { try { $startSeq = [long](Get-BoardRxSeq) } catch { $startSeq = [long]0 } }
+                if ($drive -eq "direct") {
+                    # Direct 3-rail belt drive (factory DSznkj12T groupBox9: 1031r/1032r/1033r), stopped on sensor by Invoke-ConveyorTick.
+                    $beltCmds = if ($dir -eq "in") { @("1031r", "1032r") } else { @("1031r", "1032r", "1033r") }
+                    $beltOk = $true
+                    foreach ($bc in $beltCmds) {
+                        if (-not (Send-Gantry-Udp $bc)) {
+                            Send-Refusal ("Gantry board command not delivered: this PC could not send " + $bc + " (" + $script:gantryUdpError + ").") "gantry_not_delivered"
+                            $beltOk = $false
+                            break
+                        }
+                        [void]$sentFrames.Add($bc)
+                        Start-Sleep -Milliseconds 25
+                    }
+                    if (-not $beltOk) { continue }
+                    if ($null -ne $machineState.conveyor -and $null -ne $machineState.conveyor.rails) {
+                        $machineState.conveyor.rails.r1 = ($beltCmds -contains "1031r")
+                        $machineState.conveyor.rails.r2 = ($beltCmds -contains "1032r")
+                        $machineState.conveyor.rails.r3 = ($beltCmds -contains "1033r")
+                    }
+                    $cmd = ($beltCmds -join "/")
+                } else {
+                    if (-not (Send-Gantry-Udp $cmd)) {
+                        Send-Refusal ("Gantry board command not delivered: this PC could not send " + $cmd + " (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
+                        continue
+                    }
+                    [void]$sentFrames.Add($cmd)
+                }
+                $modeName = if ($dir -eq "in") { "in" } elseif ($dir -eq "exchange") { "exchange" } else { "out" }
+                $script:conveyorActive = $true
+                if ($null -ne $script:conveyorOp) {
+                    $script:conveyorOp.mode = $modeName
+                    $script:conveyorOp.start_seq = [long]$startSeq
+                    $script:conveyorOp.started_mono = $(if ($null -ne ${function:Get-BoardRxMonoMs}) { try { [double](Get-BoardRxMonoMs) } catch { [double]0 } } else { [double]0 })
+                    $script:conveyorOp.timeout_ms = [double]($timeoutS * 1000)
+                    $script:conveyorOp.stop_on = $stopOn
+                    $script:conveyorOp.auto_clamp = $autoClamp
+                    $script:conveyorOp.out_clear_at = [double]0
+                }
+                if ($null -ne $machineState.conveyor) {
+                    $machineState.conveyor.mode = $modeName
+                    $machineState.conveyor.drive = $drive
+                    $machineState.conveyor.active = $true
+                    $machineState.conveyor.stop_on = $stopOn
+                    $machineState.conveyor.auto_clamp = $autoClamp
+                    $machineState.conveyor.stopped_reason = ''
+                    $machineState.conveyor.last_frames = @($sentFrames.ToArray())
+                    if ($modeName -eq "out" -or $modeName -eq "exchange") {
+                        # Exact Sq9mP5JFf: Board OUT clears board_present (Q2o7STT3sD=0)
+                        $machineState.conveyor.board_present = $false
+                    }
+                }
+                $machineState.last = $(if ($drive -eq "auto" -and $sentFrames.Count -eq 1) { "Conveyor: Manual Board " + $dir.ToUpper() + " (Cmd: $cmd)" } else { "Conveyor: Board " + $dir.ToUpper() + " [$drive] (Sent: " + ($sentFrames -join " -> ") + ")" })
+                if ($null -ne ${function:Write-Journal}) {
+                    try { Write-Journal "conveyor.started" $machineState.last @{ mode = $modeName; drive = $drive; frames = @($sentFrames.ToArray()); stop_on = $stopOn; auto_stopper = $autoStopper; auto_clamp = $autoClamp } "conveyor" } catch { }
+                }
                 Send-Json $machineState
                 continue
             }
 
-            # 16. API: PCB Clamp Cylinder
+            # 15b. API: Conveyor 3-Rail Manual Belt Control (factory DSznkj12T.exe groupBox9)
+            # Rail 1 (Infeed): 1031r ON / 1041r OFF | Rail 2 (Placement): 1032r ON / 1042r OFF | Rail 3 (Outfeed): 1033r ON / 1043r OFF
+            if ($urlPath -eq "/api/conveyor/rail") {
+                $rail = 0
+                $st = 0
+                [void][int]::TryParse([string]$request.QueryString["rail"], [ref]$rail)
+                [void][int]::TryParse([string]$request.QueryString["state"], [ref]$st)
+                if ($rail -lt 1 -or $rail -gt 3) {
+                    Send-Refusal "Conveyor rail must be 1, 2 or 3. Nothing was sent."
+                    continue
+                }
+                $on = ($st -eq 1)
+                if ($on) {
+                    if (-not (Test-Armed)) { continue }
+                    if (-not (Test-GantryBoardLive)) { continue }
+                    if (-not (Test-GantryBoardReachable)) { continue }
+                    $ndGate = Get-NozzleDownBoardRefusal
+                    if ($null -ne $ndGate) { Send-Refusal $ndGate.text $ndGate.code; continue }
+                } else {
+                    if (-not (Test-GantryBoardReachable)) { continue }
+                }
+                $cmd = $(if ($on) { "103" + $rail + "r" } else { "104" + $rail + "r" })
+                if (-not (Send-Gantry-Udp $cmd)) {
+                    Send-Refusal ("Gantry board command not delivered: this PC could not send " + $cmd + " (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
+                    continue
+                }
+                if ($null -ne $machineState.conveyor) {
+                    $machineState.conveyor.rails["r$rail"] = $on
+                    $anyOn = ([bool]$machineState.conveyor.rails.r1 -or [bool]$machineState.conveyor.rails.r2 -or [bool]$machineState.conveyor.rails.r3)
+                    if ($on) {
+                        $script:conveyorActive = $true
+                        if ($null -ne $script:conveyorOp) { $script:conveyorOp.mode = 'manual' }
+                        $machineState.conveyor.mode = 'manual'
+                        $machineState.conveyor.active = $true
+                    } elseif (-not $anyOn -and ($null -eq $script:conveyorOp -or $script:conveyorOp.mode -eq 'manual')) {
+                        $script:conveyorActive = $false
+                        if ($null -ne $script:conveyorOp) { $script:conveyorOp.mode = 'idle' }
+                        $machineState.conveyor.mode = 'idle'
+                        $machineState.conveyor.active = $false
+                    }
+                }
+                $machineState.last = "Conveyor Rail $rail " + $(if ($on) { "ON" } else { "OFF" }) + " (Cmd: $cmd)"
+                Send-Json $machineState
+                continue
+            }
+
+            # 15c. API: PCB Stopper Cylinder (factory DSznkj12T.exe FsXC2UOsH: 10181k = UP/ON, 10181q = DOWN/OFF)
+            if ($urlPath -eq "/api/stopper") {
+                if (-not (Test-Armed)) { continue }
+                if (-not (Test-GantryBoardLive)) { continue }
+                if (-not (Test-GantryBoardReachable)) { continue }
+                $ndGate = Get-NozzleDownBoardRefusal
+                if ($null -ne $ndGate) { Send-Refusal $ndGate.text $ndGate.code; continue }
+                $sp = ([string]$request.QueryString["state"]).ToLower()
+                $wantOn = if ($sp -eq "1" -or $sp -eq "on" -or $sp -eq "up") { $true } elseif ($sp -eq "0" -or $sp -eq "off" -or $sp -eq "down") { $false } else { -not [bool]$machineState.stopper }
+                $cmd = if ($wantOn) { "10181k" } else { "10181q" }
+                if (-not (Send-Gantry-Udp $cmd)) {
+                    Send-Refusal ("Gantry board command not delivered: this PC could not send " + $cmd + " (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
+                    continue
+                }
+                $machineState.stopper = $wantOn
+                $machineState.last = "PCB Stopper Cylinder: " + $(if ($wantOn) { "UP / ENGAGED" } else { "DOWN / RELEASED" }) + " (Cmd: $cmd)"
+                Send-Json $machineState
+                continue
+            }
+
+            # 16. API: PCB Clamp Cylinder (factory DSznkj12T.exe HaRbhix5G: 10182k = CLAMP ON, 10182q = CLAMP OFF)
             if ($urlPath -eq "/api/clamp") {
                 if (-not (Test-Armed)) { continue }
-                # HaRbhix5G: 10182k then 10182q
                 if (-not (Test-GantryBoardLive)) { continue }
                 if (-not (Test-GantryBoardReachable)) { continue }
                 # Plan step 13: the clamp waits while any nozzle is believed below clear (Get-NozzleDownBoardRefusal).
                 $ndGate = Get-NozzleDownBoardRefusal
                 if ($null -ne $ndGate) { Send-Refusal $ndGate.text $ndGate.code; continue }
+                $sp = ([string]$request.QueryString["state"]).ToLower()
+                if ($sp -eq "1" -or $sp -eq "on" -or $sp -eq "close" -or $sp -eq "lock" -or $sp -eq "0" -or $sp -eq "off" -or $sp -eq "open" -or $sp -eq "unlock" -or $sp -eq "toggle") {
+                    # Exact HaRbhix5G toggle/state control: 10182k latches clamp ON, 10182q releases clamp OFF.
+                    $wantOn = if ($sp -eq "1" -or $sp -eq "on" -or $sp -eq "close" -or $sp -eq "lock") { $true } elseif ($sp -eq "0" -or $sp -eq "off" -or $sp -eq "open" -or $sp -eq "unlock") { $false } else { -not [bool]$machineState.clamp }
+                    $cmd = if ($wantOn) { "10182k" } else { "10182q" }
+                    if (-not (Send-Gantry-Udp $cmd)) {
+                        Send-Refusal ("Gantry board command not delivered: this PC could not send " + $cmd + " (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
+                        continue
+                    }
+                    $machineState.clamp = $wantOn
+                    $machineState.last = "PCB Clamp Cylinder: " + $(if ($wantOn) { "CLAMPED (ON)" } else { "RELEASED (OFF)" }) + " (Cmd: $cmd)"
+                    Send-Json $machineState
+                    continue
+                }
+                # Legacy pulse path (no state param, kept for existing unit test compatibility): 10182k then 10182q
                 if (-not (Send-Gantry-Udp "10182k")) {
                     Send-Refusal ("Gantry board command not delivered: this PC could not send 10182k (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
                     continue
@@ -14080,6 +14578,83 @@ while ($listener.IsListening) {
                 if ($null -ne $tl) { $parts += "top_link" }
                 $machineState.last = "Offsets applied to nozzle-calibration.json: " + ($parts -join ", ") + $(if ($rid) { " (record " + $rid + ")" } else { "" }) + $(if ($replaced.Count -gt 0) { "; replaced the measured or operator-set offsets of nozzle(s) " + (($replaced | ForEach-Object { [string]$_.nozzle }) -join ", ") } else { "" })
                 Send-Json @{ success = $true; nozzles = $applied; bottom_camera_center = ($null -ne $bcc); top_link = ($null -ne $tl); record_id = $rid; replaced = $replaced; message = $machineState.last }
+                continue
+            }
+
+            # 23b. API: Save top_link (top camera minus nozzle 1) and atomically shift taught feeders by delta_top_link.
+            # Preserves the exact unified gantry formula G_n = X - top_link - off_n across all 80 feeders without re-teaching.
+            # Because it shifts by delta = (new_top_link - old_top_link), refining top_link later can never double-shift.
+            if ($urlPath -eq "/api/calibration/set-top-link" -and $method -eq "POST") {
+                if (Test-RunActive) { Send-Refusal "Cannot change top_link while a run is active. Nothing was written." "run_active"; continue }
+                $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
+                $jsonBody = $reader.ReadToEnd()
+                $body = $null
+                try { $body = $jsonBody | ConvertFrom-Json } catch { $body = $null }
+                if (-not ($body -is [System.Management.Automation.PSCustomObject])) { Send-Refusal "top_link not saved: the request is not a JSON object. Nothing was written."; continue }
+                if (-not ((Test-FiniteNumber $body.x_mm 1000) -and (Test-FiniteNumber $body.y_mm 1000))) {
+                    Send-Refusal "top_link not saved: x_mm and y_mm must be finite numbers within 1000 mm. Nothing was written."
+                    continue
+                }
+                $nx = [Math]::Round([double]$body.x_mm, 4)
+                $ny = [Math]::Round([double]$body.y_mm, 4)
+                $shiftFeeders = ($body.shift_feeders -eq $true)
+                $src = $(if ($body.source -and [string]$body.source) { ([string]$body.source).Trim() } else { "operator top_link calibration " + (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm", [Globalization.CultureInfo]::InvariantCulture) })
+
+                $rd = Read-CalibFile
+                if ($rd.problem) { Send-Refusal ("top_link not saved: " + $rd.problem + ". Nothing was written.") ([string]$rd.code); continue }
+                if (-not $rd.exists) { Send-Refusal "top_link not saved: nozzle-calibration.json does not exist yet. Nothing was written."; continue }
+                $data = $rd.data
+                [void](Convert-CalibToNozzle1Frame $data)
+                $ox = $(if ($null -ne $data.top_link -and (Test-FiniteNumber $data.top_link.x_mm 1000)) { [double]$data.top_link.x_mm } else { 0.0 })
+                $oy = $(if ($null -ne $data.top_link -and (Test-FiniteNumber $data.top_link.y_mm 1000)) { [double]$data.top_link.y_mm } else { 0.0 })
+                $dx = [Math]::Round($nx - $ox, 4)
+                $dy = [Math]::Round($ny - $oy, 4)
+
+                $shifted = 0
+                $prevFeedersBytes = $null
+                $wroteFeeders = $false
+                if ($shiftFeeders -and ([Math]::Abs($dx) -gt 1e-6 -or [Math]::Abs($dy) -gt 1e-6)) {
+                    $fst = Get-FeedersFileState
+                    if ($fst.problem) { Send-Refusal ("top_link not saved: " + $fst.problem + ". Nothing was written.") "feeders_file"; continue }
+                    if ($fst.exists -and (Test-Path -LiteralPath $feedersFile)) {
+                        $prevFeedersBytes = [System.IO.File]::ReadAllBytes($feedersFile)
+                    }
+                    foreach ($fk in @($fst.data.feeders.Keys)) {
+                        $rec = $fst.data.feeders[$fk]
+                        if (Test-FeederTaught $rec) {
+                            $rec.x_mm = [Math]::Round([double]$rec.x_mm + $dx, 3)
+                            $rec.y_mm = [Math]::Round([double]$rec.y_mm + $dy, 3)
+                            $shifted++
+                        }
+                    }
+                    if ($shifted -gt 0) {
+                        $fwhy = Save-CycleFile $feedersFile $fst.data "top_link_sync"
+                        if ($fwhy) { Send-Refusal ("top_link not saved: " + $fwhy + ". Nothing was written.") "feeders_write"; continue }
+                        $wroteFeeders = $true
+                    }
+                }
+
+                Add-Member -InputObject $data -NotePropertyName top_link -NotePropertyValue ([ordered]@{ x_mm = $nx; y_mm = $ny; source = $src }) -Force
+                Add-Member -InputObject $data -NotePropertyName offset_frame -NotePropertyValue "nozzle_1" -Force
+                Add-Member -InputObject $data -NotePropertyName last_updated -NotePropertyValue ((Get-Date).ToUniversalTime().ToString("o")) -Force
+                $cwhy = Write-CalibFile $data
+                if ($cwhy) {
+                    if ($wroteFeeders -and $null -ne $prevFeedersBytes) {
+                        try { [System.IO.File]::WriteAllBytes($feedersFile, $prevFeedersBytes) } catch { }
+                    }
+                    Send-Refusal ("top_link not saved: " + $cwhy + $(if ($wroteFeeders) { " (feeders.json rolled back)" } else { "" }))
+                    continue
+                }
+                $machineState.last = "top_link saved: X=$nx Y=$ny mm (delta X=$dx Y=$dy mm" + $(if ($shifted -gt 0) { ", $shifted feeders shifted in sync" } else { ", feeders unchanged" }) + ")"
+                try { Write-Journal "config.changed" $machineState.last @{ what = "top_link"; old = @{ x_mm = $ox; y_mm = $oy }; new = @{ x_mm = $nx; y_mm = $ny }; delta = @{ x_mm = $dx; y_mm = $dy }; feeders_shifted = $shifted; source = $src } "calibration" } catch { }
+                Send-Json @{
+                    success = $true
+                    old_top_link = @{ x_mm = $ox; y_mm = $oy }
+                    top_link = @{ x_mm = $nx; y_mm = $ny; source = $src }
+                    delta_mm = @{ x_mm = $dx; y_mm = $dy }
+                    feeders_shifted = $shifted
+                    message = $machineState.last
+                }
                 continue
             }
 

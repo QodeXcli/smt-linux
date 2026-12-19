@@ -17,68 +17,68 @@
                     "2":  {
                               "focus_z_steps":  600,
                               "id":  2,
-                              "offset_source":  "bottom camera, centred by the operator 2026-12-15T02:27",
+                              "offset_source":  "bottom camera auto-lock 2026-12-19T02:00",
                               "letter":  "B",
                               "calibrated":  true,
                               "tip_type":  "unknown",
                               "wobble_um":  29.9,
-                              "offset_y_mm":  -0.062,
-                              "last_cal":  "2026-12-15T02:27",
+                              "offset_y_mm":  -0.262,
+                              "last_cal":  "2026-12-19T02:00",
                               "certified_0201":  false,
                               "wobble_phase_deg":  null,
-                              "offset_x_mm":  21.992
+                              "offset_x_mm":  22.05
                           },
                     "3":  {
                               "focus_z_steps":  600,
                               "id":  3,
-                              "offset_source":  "bottom camera, centred by the operator 2026-12-15T02:27",
+                              "offset_source":  "bottom camera auto-lock 2026-12-19T02:00",
                               "letter":  "C",
                               "calibrated":  true,
                               "tip_type":  "unknown",
                               "wobble_um":  6.6,
-                              "offset_y_mm":  0.444,
-                              "last_cal":  "2026-12-15T02:27",
+                              "offset_y_mm":  0.128,
+                              "last_cal":  "2026-12-19T02:00",
                               "certified_0201":  false,
                               "wobble_phase_deg":  null,
-                              "offset_x_mm":  44.09
+                              "offset_x_mm":  44.112
                           },
                     "4":  {
                               "focus_z_steps":  600,
                               "id":  4,
-                              "offset_source":  "bottom camera, centred by the operator 2026-12-15T02:28",
+                              "offset_source":  "bottom camera auto-lock 2026-12-19T02:00",
                               "letter":  "D",
                               "calibrated":  true,
                               "tip_type":  "unknown",
                               "wobble_um":  null,
-                              "offset_y_mm":  0.09,
-                              "last_cal":  "2026-12-15T02:28",
+                              "offset_y_mm":  -0.012,
+                              "last_cal":  "2026-12-19T02:00",
                               "certified_0201":  false,
                               "wobble_phase_deg":  null,
-                              "offset_x_mm":  66.066
+                              "offset_x_mm":  66.218
                           },
                     "5":  {
                               "focus_z_steps":  600,
                               "id":  5,
-                              "offset_source":  "bottom camera, centred by the operator 2026-12-15T02:28",
+                              "offset_source":  "bottom camera auto-lock 2026-12-19T02:00",
                               "letter":  "E",
                               "calibrated":  true,
                               "tip_type":  "unknown",
                               "wobble_um":  63.2,
-                              "offset_y_mm":  0.05,
-                              "last_cal":  "2026-12-15T02:28",
+                              "offset_y_mm":  -0.15,
+                              "last_cal":  "2026-12-19T02:00",
                               "certified_0201":  false,
                               "wobble_phase_deg":  null,
-                              "offset_x_mm":  88.548
+                              "offset_x_mm":  88.464
                           },
                     "6":  {
                               "id":  6,
                               "letter":  "F",
                               "tip_type":  "unknown",
-                              "offset_x_mm":  110.488,
-                              "offset_y_mm":  -0.104,
-                              "offset_source":  "bottom camera, centred by the operator 2026-12-15T02:28",
+                              "offset_x_mm":  110.652,
+                              "offset_y_mm":  -0.374,
+                              "offset_source":  "bottom camera auto-lock 2026-12-19T02:00",
                               "certified_0201":  false,
-                              "last_cal":  "2026-12-15T02:28",
+                              "last_cal":  "2026-12-19T02:00",
                               "focus_z_steps":  636,
                               "calibrated":  true,
                               "wobble_um":  42.92,
@@ -87,30 +87,30 @@
                     "7":  {
                               "focus_z_steps":  600,
                               "id":  7,
-                              "offset_source":  "bottom camera, centred by the operator 2026-12-15T02:29",
+                              "offset_source":  "bottom camera auto-lock 2026-12-19T02:00",
                               "letter":  "G",
                               "calibrated":  true,
                               "tip_type":  "unknown",
                               "wobble_um":  5,
-                              "offset_y_mm":  0.27,
-                              "last_cal":  "2026-12-15T02:29",
+                              "offset_y_mm":  -0.078,
+                              "last_cal":  "2026-12-19T02:00",
                               "certified_0201":  false,
                               "wobble_phase_deg":  null,
-                              "offset_x_mm":  131.83
+                              "offset_x_mm":  131.978
                           },
                     "8":  {
                               "focus_z_steps":  600,
                               "id":  8,
-                              "offset_source":  "bottom camera, centred by the operator 2026-12-15T02:29",
+                              "offset_source":  "bottom camera auto-lock 2026-12-19T02:00",
                               "letter":  "H",
                               "calibrated":  true,
                               "tip_type":  "unknown",
                               "wobble_um":  null,
-                              "offset_y_mm":  -0.95,
-                              "last_cal":  "2026-12-15T02:29",
+                              "offset_y_mm":  -1.342,
+                              "last_cal":  "2026-12-19T02:00",
                               "certified_0201":  false,
                               "wobble_phase_deg":  null,
-                              "offset_x_mm":  155.312
+                              "offset_x_mm":  155.192
                           },
                     "9":  {
                               "focus_z_steps":  600,
@@ -178,10 +178,10 @@
                              },
     "last_record_id":  "nozzle_axes-4cd41f5da936f93d",
     "top_link":  {
-                     "x_mm":  -78.5,
+                     "x_mm":  -78.1,
                      "y_mm":  57.7,
-                     "source":  "two_point_pcb_mark"
+                     "source":  "two_point_pcb_mark (restored after N6 accidental shift)"
                  },
     "offset_frame":  "nozzle_1",
-    "last_updated":  "2026-12-17T02:44:37.8950248Z"
+    "last_updated":  "2026-12-19T02:01:32.976Z"
 }

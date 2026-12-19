@@ -802,11 +802,11 @@ Check ($emittedS.Count -eq 0) "Invoke-Supervision emits nothing to the pipeline"
 
 # --- 22. Every route that sends a board frame is gated against a restart (static, from the code) ---------------
 # Exempt, each with its reason. The gantry-board init is the cure: it sends the parameter set. The camera lamp and
-# the bottom-camera route's gantry frame (10190q) are lamps, not motion, which a restart does not refuse (decision in
+# the bottom-camera route's gantry frame (10190k) are lamps, not motion, which a restart does not refuse (decision in
 # docs/SAFETY-RESIDUALS.md, 2026-10-21, step 9). The bottom-camera route's own head gate is checked below.
 $exemptAll = @{ '/api/gantry-board/init' = 'the cure: it sends the parameter set' }
 $exemptHead = @{ '/api/camera/light' = 'a lamp, not a motion' }
-$exemptGantry = @{ '/api/camera/light' = 'a lamp, not a motion'; '/api/calibration/move-to-bottom-cam' = 'its gantry frame is the lamp 10190q; its gantry motion is ZMC (Test-GantryReady)' }
+$exemptGantry = @{ '/api/camera/light' = 'a lamp, not a motion'; '/api/calibration/move-to-bottom-cam' = 'its gantry frame is the lamp 10190k; its gantry motion is ZMC (Test-GantryReady)' }
 $routeIfs = @($ast.FindAll({ param($n) $n -is $IfAst -and $n.Clauses[0].Item1.Extent.Text -match '^\$urlPath -eq "' }, $true))
 # Plan step 12: the actuators the routes call (Set-NozzleVacuum, Move-NozzleR, Set-Lamp, Invoke-PurgePulse, ...) are
 # top-level functions, and their gates are inside them. A route's text is therefore its own text PLUS the text of

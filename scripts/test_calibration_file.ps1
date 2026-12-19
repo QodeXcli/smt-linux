@@ -502,8 +502,8 @@ $bad = @(
     @('{"record_id":"axes-1","offset_frame":"nozzle_1","nozzles":{"0":{"offset_x_mm":1,"offset_y_mm":0}}}', "nozzle 0", "nozzle '0' is not 1..12"),
     @('{"record_id":"axes-1","offset_frame":"nozzle_1","nozzles":{"3":{"offset_x_mm":44,"offset_y_mm":0},"03":{"offset_x_mm":45,"offset_y_mm":0}}}', "a nozzle listed twice", "nozzle 3 is listed twice"),
     @('{"record_id":"axes-1","offset_frame":"nozzle_1","nozzles":{"1":{"offset_x_mm":0.02,"offset_y_mm":0}}}', "a nonzero nozzle 1 offset", "nozzle 1 offset must be 0 - the imprint goes to top_link"),
-    @('{"record_id":"axes-1","offset_frame":"nozzle_1","nozzles":{"3":{"offset_x_mm":44,"offset_y_mm":0,"focus_z_steps":5000}}}', "a focus depth beyond z_max_down_mm", "nozzle 3 focus_z_steps must be 0..4200"),
-    @('{"record_id":"axes-1","offset_frame":"nozzle_1","nozzles":{"3":{"offset_x_mm":44,"offset_y_mm":0,"focus_z_steps":-1}}}', "a focus depth above Z home", "nozzle 3 focus_z_steps must be 0..4200"),
+    @('{"record_id":"axes-1","offset_frame":"nozzle_1","nozzles":{"3":{"offset_x_mm":44,"offset_y_mm":0,"focus_z_steps":5100}}}', "a focus depth beyond z_max_down_mm", "nozzle 3 focus_z_steps must be 0..5000"),
+    @('{"record_id":"axes-1","offset_frame":"nozzle_1","nozzles":{"3":{"offset_x_mm":44,"offset_y_mm":0,"focus_z_steps":-1}}}', "a focus depth above Z home", "nozzle 3 focus_z_steps must be 0..5000"),
     @('{"record_id":"axes-1","offset_frame":"nozzle_1","nozzles":{"3":{"offset_x_mm":44,"offset_y_mm":0,"wobble_um":-2}}}', "a negative runout", "nozzle 3 wobble_um must be 0..1000"),
     @('{"record_id":"axes-1","offset_frame":"nozzle_1","nozzles":{"3":{"offset_x_mm":44,"offset_y_mm":0,"offset_source":7}}}', "a source that is not text", "nozzle 3 offset_source must be text"),
     @('{"record_id":"axes-1","nozzles":{"3":{"offset_x_mm":44,"offset_y_mm":0}}}', "a body with no offset_frame", "offset_frame must be nozzle_1"),
@@ -580,7 +580,7 @@ $machineState.x = 160.0; $machineState.y = 61.0
 for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
 $script:sent.Clear()
 $r = Invoke-Handler $bottomCamBody @{ nozzle = "1" }
-Check (-not $r.error -and ($script:sent -contains "GANTRY:10190q") -and -not ($script:sent | Where-Object { $_ -like "HEAD:00*A" }) -and [int]$machineState.z_heights["z_1"] -eq 0 -and $machineState.last -like "*Z NOT lowered (nozzle not calibrated)") "move-to-bottom-cam for the uncalibrated reference nozzle 1 positions it, sends no Z frame and leaves Z at 0: being the reference does not make its focus measured"
+Check (-not $r.error -and ($script:sent -contains "GANTRY:10190k") -and -not ($script:sent | Where-Object { $_ -like "HEAD:00*A" }) -and [int]$machineState.z_heights["z_1"] -eq 0 -and $machineState.last -like "*Z NOT lowered (nozzle not calibrated)") "move-to-bottom-cam for the uncalibrated reference nozzle 1 positions it, sends no Z frame and leaves Z at 0: being the reference does not make its focus measured"
 $c1.nozzles."1".calibrated = $true
 [System.IO.File]::WriteAllText($calibFile, ($c1 | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
 $machineState.x = 160.0; $machineState.y = 61.0
@@ -798,7 +798,7 @@ Check ($r.error -eq "Nozzle 6 has no offset in nozzle-calibration.json" -and $sc
 $script:sent.Clear()
 $r = Invoke-Handler $bottomCamBody @{ nozzle = "3" }
 # 231.5 - 44.25 = 187.25 mm: X from 100 is +87.25 mm = -43625 pulses (x_sign -1); Y 61.05 - 100 = -19475 pulses.
-Check (-not $r.error -and ($script:sent -contains "MOVE(-43625)") -and ($script:sent -contains "MOVE(-19475)") -and ($script:sent -contains "GANTRY:10190q")) "move-to-bottom-cam inside the limits moves to centre - offset exactly"
+Check (-not $r.error -and ($script:sent -contains "MOVE(-43625)") -and ($script:sent -contains "MOVE(-19475)") -and ($script:sent -contains "GANTRY:10190k")) "move-to-bottom-cam inside the limits moves to centre - offset exactly"
 Reset-Files
 $script:sent.Clear()
 $r = Invoke-Handler $bottomCamBody @{ nozzle = "3" }
@@ -1071,17 +1071,17 @@ function Put-H3Centre([string]$h3Id, [string]$h3Src) {
 $null = Put-H3Centre "sh-0123456789" "switch_home"
 $machineState.datum_set = $true; $machineState.datum_id = "sh-0123456789"; $machineState.datum_source = "switch_home"
 $r = Move-H3 "3"
-Check (-not $r.error -and $r.bottom_cam_frame.frame -eq "same" -and $r.bottom_cam_frame.how -eq "same_id" -and $r.bottom_cam_frame.frame_fa -like "*تکرارپذیری Home*" -and ($script:sent -contains "MOVE(-43625)") -and ($script:sent -contains "GANTRY:10190q")) "(H3) move-to-bottom-cam, the centre of the frame in force: the answer says same (with the Home caveat) and the move is exactly as before"
+Check (-not $r.error -and $r.bottom_cam_frame.frame -eq "same" -and $r.bottom_cam_frame.how -eq "same_id" -and $r.bottom_cam_frame.frame_fa -like "*تکرارپذیری Home*" -and ($script:sent -contains "MOVE(-43625)") -and ($script:sent -contains "GANTRY:10190k")) "(H3) move-to-bottom-cam, the centre of the frame in force: the answer says same (with the Home caveat) and the move is exactly as before"
 Check ($null -ne $r.x -and $null -ne $r.last -and $null -ne $r.armed -and $r.last -like "*Bottom Camera*") "(H3) the answer is still the machine's state (x, last, armed) with the verdict beside it"
 Check ($machineState.Keys -notcontains "bottom_cam_frame") "(H3) the verdict is carried by a copy of the state: the machine's own state never holds it"
 $machineState.datum_id = "sh-fedcba9876"
 $r = Move-H3 "3"
 Check (-not $r.error -and $r.bottom_cam_frame.frame -eq "other" -and $r.bottom_cam_frame.how -eq "other_frame_changed" -and $r.bottom_cam_frame.other -eq $true -and $r.bottom_cam_frame.frame_fa -like "*sh-0123456789*" -and $r.bottom_cam_frame.frame_fa -like "*sh-fedcba9876*") "(H3) a centre of ANOTHER frame: the answer says other, names both ids in Persian..."
-Check (($script:sent -contains "MOVE(-43625)") -and ($script:sent -contains "MOVE(-19475)") -and ($script:sent -contains "GANTRY:10190q")) "(H3) ...and the gantry still moves to exactly the same target and the light still goes on: shown, never refused, never re-based, never clamped"
+Check (($script:sent -contains "MOVE(-43625)") -and ($script:sent -contains "MOVE(-19475)") -and ($script:sent -contains "GANTRY:10190k")) "(H3) ...and the gantry still moves to exactly the same target and the light still goes on: shown, never refused, never re-based, never clamped"
 Check ($r.bottom_cam_frame.centre_datum_id -ceq "sh-0123456789" -and $r.bottom_cam_frame.datum_id -ceq "sh-fedcba9876") "(H3) the verdict carries both ids, so the page can say which is which"
 $null = Put-H3Centre "" ""
 $r = Move-H3 "3"
-Check (-not $r.error -and $r.bottom_cam_frame.frame -eq "unsigned" -and $r.bottom_cam_frame.other -eq $false -and $r.bottom_cam_frame.unsigned -eq $true -and ($script:sent -contains "MOVE(-43625)") -and ($script:sent -contains "GANTRY:10190q")) "(H3) a centre with no stamp (taught before H3): the answer says UNSIGNED (not another frame) and the move is exactly as before"
+Check (-not $r.error -and $r.bottom_cam_frame.frame -eq "unsigned" -and $r.bottom_cam_frame.other -eq $false -and $r.bottom_cam_frame.unsigned -eq $true -and ($script:sent -contains "MOVE(-43625)") -and ($script:sent -contains "GANTRY:10190k")) "(H3) a centre with no stamp (taught before H3): the answer says UNSIGNED (not another frame) and the move is exactly as before"
 $null = Put-H3Centre "0a1b2c3d4e5f" "mark"
 $machineState.datum_id = "0a1b2c3d4e5f"; $machineState.datum_source = "mark"
 $r = Move-H3 "3"
@@ -1104,11 +1104,11 @@ Check ($r.bottom_cam_frame.frame -eq "other" -and $r.bottom_cam_frame.datum_id -
 # another SOURCE in force (a home-switch centre while a mark is in force, and the reverse) is shown as other_source and is never a refusal either: a verdict, not a gate
 $machineState.datum_id = "ffeeddccbbaa"; $machineState.datum_source = "mark"
 $r = Move-H3 "3"
-Check (-not $r.error -and $r.bottom_cam_frame.frame -eq "other" -and $r.bottom_cam_frame.how -eq "other_source" -and ($script:sent -contains "MOVE(-43625)") -and ($script:sent -contains "MOVE(-19475)") -and ($script:sent -contains "GANTRY:10190q")) "(H3) a home-switch centre while a MARK is in force: other (another source), shown, never a refusal, and the same MOVE frames"
+Check (-not $r.error -and $r.bottom_cam_frame.frame -eq "other" -and $r.bottom_cam_frame.how -eq "other_source" -and ($script:sent -contains "MOVE(-43625)") -and ($script:sent -contains "MOVE(-19475)") -and ($script:sent -contains "GANTRY:10190k")) "(H3) a home-switch centre while a MARK is in force: other (another source), shown, never a refusal, and the same MOVE frames"
 $null = Put-H3Centre "0a1b2c3d4e5f" "mark"
 $machineState.datum_id = "sh-fedcba9876"; $machineState.datum_source = "switch_home"
 $r = Move-H3 "3"
-Check (-not $r.error -and $r.bottom_cam_frame.frame -eq "other" -and $r.bottom_cam_frame.how -eq "other_source" -and ($script:sent -contains "MOVE(-43625)") -and ($script:sent -contains "MOVE(-19475)") -and ($script:sent -contains "GANTRY:10190q")) "(H3) a mark centre while the home switches are in force: other (another source), shown, never a refusal, and the same MOVE frames"
+Check (-not $r.error -and $r.bottom_cam_frame.frame -eq "other" -and $r.bottom_cam_frame.how -eq "other_source" -and ($script:sent -contains "MOVE(-43625)") -and ($script:sent -contains "MOVE(-19475)") -and ($script:sent -contains "GANTRY:10190k")) "(H3) a mark centre while the home switches are in force: other (another source), shown, never a refusal, and the same MOVE frames"
 # a refusal carries no verdict: it is what it always was
 $machineState.datum_id = "sh-0123456789"; $machineState.datum_source = "switch_home"
 $c = Read-Json $calibFile

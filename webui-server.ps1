@@ -3193,12 +3193,15 @@ $homingCfg = @{
 $headCfg = @{
     nozzle_count = 8
     z_pulses_per_mm = 100.0
-    z_max_down_mm = 42.0   # owner 2026-10-18: the feeder pick is 39 mm down; 100 pulses/mm measured
+    z_max_down_mm = 50.0   # admin-configurable downward limit (5..80 mm, i.e. up to 8 cm); default 50 mm (5.0 cm)
+    z_max_set_by_operator = $false
     z_down_sign = -1
-    # How far below home a nozzle goes to pick from a feeder. 33 mm is the owner's figure
-    # (2026-10-18 12:24, "about 33 mm down the nozzle reaches the feeder"); a depth taught on
-    # the machine with 'save pick depth' replaces it.
-    pick_depth_mm = 33.0
+    # Fallback pick & place depths when a nozzle has no individual depth in nozzle_depths_mm / nozzle_place_depths_mm.
+    pick_depth_mm = 31.4
+    place_depth_mm = 26.0
+    # Admin-configured downward pick depth (feeder) and place depth (board) per nozzle ("1".."8" -> mm), persisted in machine-state.json.
+    nozzle_depths_mm = @{}
+    nozzle_place_depths_mm = @{}
 }
 
 # Motion profile (machine-state.json "motion"): gantry speed and acceleration in mm/s and
@@ -3373,11 +3376,39 @@ if (Test-Path $stateFile) {
         if ($loaded.head) {
             if ($loaded.head.nozzle_count) { $headCfg.nozzle_count = [Math]::Max(1, [Math]::Min(12, [int]$loaded.head.nozzle_count)) }
             if ($loaded.head.z_pulses_per_mm) { $headCfg.z_pulses_per_mm = [double]$loaded.head.z_pulses_per_mm }
-            # z_max_down_mm is NOT read back: this file is rewritten with $headCfg on every sync, so
-            # the 15 mm saved before 2026-10-18 would silently override the owner's 42 mm above
-            # and refuse every feeder pick (39 mm). The figure above is the one that counts.
+            # Only read back z_max_down_mm when explicitly set by the operator (so legacy 15/42 figures never override default 50 mm).
+            if ($loaded.head.z_max_set_by_operator -eq $true -and $null -ne $loaded.head.z_max_down_mm) {
+                $zm = [double]$loaded.head.z_max_down_mm
+                if (-not [double]::IsNaN($zm) -and -not [double]::IsInfinity($zm) -and $zm -ge 5.0 -and $zm -le 80.0) {
+                    $headCfg.z_max_down_mm = $zm
+                    $headCfg.z_max_set_by_operator = $true
+                }
+            }
             if ($loaded.head.z_down_sign -eq 1 -or $loaded.head.z_down_sign -eq -1) { $headCfg.z_down_sign = [int]$loaded.head.z_down_sign }
-            if ($null -ne $loaded.head.pick_depth_mm) { $headCfg.pick_depth_mm = [double]$loaded.head.pick_depth_mm }
+            if ($null -ne $loaded.head.pick_depth_mm) { $headCfg.pick_depth_mm = [Math]::Min([double]$loaded.head.pick_depth_mm, [double]$headCfg.z_max_down_mm) }
+            if ($null -ne $loaded.head.place_depth_mm) { $headCfg.place_depth_mm = [Math]::Min([double]$loaded.head.place_depth_mm, [double]$headCfg.z_max_down_mm) }
+            if ($null -ne $loaded.head.nozzle_depths_mm) {
+                foreach ($p in $loaded.head.nozzle_depths_mm.PSObject.Properties) {
+                    $nv = 0
+                    if ([int]::TryParse([string]$p.Name, [ref]$nv) -and $nv -ge 1 -and $nv -le 12 -and $null -ne $p.Value) {
+                        $dv = [double]$p.Value
+                        if (-not [double]::IsNaN($dv) -and -not [double]::IsInfinity($dv) -and $dv -gt 0 -and $dv -le 80.0) {
+                            $headCfg.nozzle_depths_mm[[string]$nv] = [Math]::Round($dv, 3)
+                        }
+                    }
+                }
+            }
+            if ($null -ne $loaded.head.nozzle_place_depths_mm) {
+                foreach ($p in $loaded.head.nozzle_place_depths_mm.PSObject.Properties) {
+                    $nv = 0
+                    if ([int]::TryParse([string]$p.Name, [ref]$nv) -and $nv -ge 1 -and $nv -le 12 -and $null -ne $p.Value) {
+                        $dv = [double]$p.Value
+                        if (-not [double]::IsNaN($dv) -and -not [double]::IsInfinity($dv) -and $dv -gt 0 -and $dv -le 80.0) {
+                            $headCfg.nozzle_place_depths_mm[[string]$nv] = [Math]::Round($dv, 3)
+                        }
+                    }
+                }
+            }
         }
         if ($loaded.motion -and $loaded.motion.set_by_operator -eq $true) {
             foreach ($k in 'level', 'x_speed', 'x_accel', 'x_decel', 'y_speed', 'y_accel', 'y_decel', 'sramp_ms', 'z_factor') {
@@ -4559,7 +4590,7 @@ function Test-CycleShape($d) {
         @('r_timing', @(@('base_ms', 'number', 0, 5000), @('ms_per_deg', 'number', 0, 100), @('source', 'text'))),
         @('place_press_mm', @(@('mm', 'number', 0, 5), @('source', 'text'))),
         @('pick_bite_mm', @(@('mm', 'number', 0, 5), @('source', 'text'))),
-        @('hover_mm', @(@('mm', 'number', 0, 42), @('source', 'text'))),
+        @('hover_mm', @(@('mm', 'number', 0, 50), @('source', 'text'))),
         @('dwell', @(@('pick_ms', 'integer', 0, 5000), @('place_ms', 'integer', 0, 5000), @('source', 'text'))),
         @('blow', @(@('enabled', 'bool'), @('ms', 'integer', 0, 2000), @('source', 'text'))),
         @('first_run_done', @(@('air', 'bool'), @('pick_to_reject', 'bool'), @('production', 'bool')))
@@ -4594,7 +4625,7 @@ function Test-CycleShape($d) {
             $checks = @(
                 (Test-CycleField $rj 'x_mm' 'number' -2000 2000),
                 (Test-CycleField $rj 'y_mm' 'number' -2000 2000),
-                (Test-CycleField $rj 'drop_depth_mm' 'number' 0 42 $true),
+                (Test-CycleField $rj 'drop_depth_mm' 'number' 0 50 $true),
                 (Test-CycleField $rj 'datum_id' 'text' 0 0 $true),
                 (Test-CycleField $rj 'datum_source' 'text' 0 0 $true),
                 (Test-CycleField $rj 'at' 'text' 0 0 $true)
@@ -5138,10 +5169,17 @@ function Test-CyclePackageName([string]$pkg) {
 # ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
 # no controller- or drive-enforced travel limit (the soft limits live only in this host); racking (Y1 against Y2) undetected; the
 # vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven. Teaching moves nothing.
-function Invoke-FeederTeach([string]$idText) {
+function Invoke-FeederTeach([string]$idText, [string]$nozText = "") {
     $id = Read-CycleInteger $idText 1 $cycleFeederCount "feeder"
     if (-not $id.ok) { return (New-CycleProblem $id.why "feeder_id") }
     $fd = [int]$id.value
+    $useNoz = ($null -ne $nozText -and $nozText.Trim() -ne "")
+    $noz = 0
+    if ($useNoz) {
+        $nz = Read-CycleInteger $nozText 1 ([int]$headCfg.nozzle_count) "nozzle"
+        if (-not $nz.ok) { return (New-CycleProblem $nz.why "nozzle_id") }
+        $noz = [int]$nz.value
+    }
     $gate = Get-GantryReadyProblem
     if ($null -ne $gate) { return (New-CycleFailure ([string]$gate.text) ([string]$gate.code)) }
     $off = Get-GantryOffTargetRefusal
@@ -5150,14 +5188,28 @@ function Invoke-FeederTeach([string]$idText) {
     if (-not $pos.ok) { return (New-CycleFailure ([string]$pos.text) ([string]$pos.code)) }
     $sl = Get-CycleSoftLimitProblem $pos.x_mm $pos.y_mm
     if ($sl) { return (New-CycleProblem ("feeder " + $fd + " is not taught: " + $sl) "outside_soft_limits") }
+    $saveX = [double]$pos.x_mm
+    $saveY = [double]$pos.y_mm
+    $xySrc = "taught_topcam"
+    $offsetMeasured = $null
+    if ($useNoz) {
+        # Exact inverse of G_n = P_cam - top_link - offset_n: convert nozzle n's tip position into the canonical
+        # top-camera pocket frame so every nozzle N1..N8 lands on this pocket via its own calibrated offset.
+        $xy = Get-NozzleBoardXy $noz $pos.x_mm $pos.y_mm
+        if (-not $xy.ok) { return (New-CycleProblem $xy.why $xy.code) }
+        $saveX = [double]$xy.x
+        $saveY = [double]$xy.y
+        $xySrc = "taught_nozzle" + $noz
+        $offsetMeasured = [bool]$xy.offset_measured
+    }
     $st = Get-FeedersFileState
     if ($st.problem) { return (New-CycleProblem $st.problem "feeders_file") }
     $key = [string]$fd
     $rec = $st.data.feeders[$key]
     if ($null -eq $rec) { $rec = New-FeederRecord }
-    $rec.x_mm = [Math]::Round($pos.x_mm, 3)
-    $rec.y_mm = [Math]::Round($pos.y_mm, 3)
-    $rec.xy_source = "taught_topcam"
+    $rec.x_mm = [Math]::Round($saveX, 3)
+    $rec.y_mm = [Math]::Round($saveY, 3)
+    $rec.xy_source = $xySrc
     $rec.datum_source = [string]$machineState.datum_source
     $rec.datum_id = [string]$machineState.datum_id
     $rec.taught_at = (Get-Date).ToUniversalTime().ToString("o")
@@ -5166,16 +5218,30 @@ function Invoke-FeederTeach([string]$idText) {
     if ($rb) { return (New-CycleProblem $rb "readback_refused") }
     $why = Save-CycleFile $feedersFile $st.data
     if ($why) { return (New-CycleProblem $why "feeders_write") }
-    $msg = "Feeder " + $fd + " taught at X " + (Format-CycleNum $rec.x_mm) + ", Y " + (Format-CycleNum $rec.y_mm) + " mm, datum " + $rec.datum_id
+    $msg = if ($useNoz) {
+        "Feeder " + $fd + " taught from nozzle " + $noz + " (gantry X " + (Format-CycleNum ([Math]::Round($pos.x_mm, 3))) + ", Y " + (Format-CycleNum ([Math]::Round($pos.y_mm, 3))) + " -> pocket X " + (Format-CycleNum $rec.x_mm) + ", Y " + (Format-CycleNum $rec.y_mm) + " mm), datum " + $rec.datum_id
+    } else {
+        "Feeder " + $fd + " taught at X " + (Format-CycleNum $rec.x_mm) + ", Y " + (Format-CycleNum $rec.y_mm) + " mm, datum " + $rec.datum_id
+    }
     # H1 (2026-11-12): the frame the point was taught in can or cannot recur. A WARNING in the answer and in the journal, never a refusal: the
     # point is saved as it always was (a teach under a mark or a corner reference is still the way to work when the home switches are not available).
     $frameStable = [bool](Test-FeederTeachFrameStable ([string]$rec.datum_source) ([string]$rec.datum_id))
     $frameNote = Get-FeederTeachFrameNote ([string]$rec.datum_source) ([string]$rec.datum_id)
-    Write-Journal "config.changed" $msg @{ what = "feeder_position"; section = "feeders"; file = "feeders.json"; feeder = $fd; x_mm = $rec.x_mm; y_mm = $rec.y_mm; datum_id = $rec.datum_id } "gantry"
-    Write-Journal "feeder.taught" $msg @{ feeder = $fd; x_mm = $rec.x_mm; y_mm = $rec.y_mm; datum_id = $rec.datum_id; datum_source = $rec.datum_source; frame_stable = $frameStable } "gantry"
+    $jCfg = @{ what = "feeder_position"; section = "feeders"; file = "feeders.json"; feeder = $fd; x_mm = $rec.x_mm; y_mm = $rec.y_mm; xy_source = $xySrc; datum_id = $rec.datum_id }
+    $jTgt = @{ feeder = $fd; x_mm = $rec.x_mm; y_mm = $rec.y_mm; xy_source = $xySrc; datum_id = $rec.datum_id; datum_source = $rec.datum_source; frame_stable = $frameStable }
+    if ($useNoz) {
+        $jCfg.nozzle = $noz; $jCfg.gantry_x_mm = [Math]::Round($pos.x_mm, 3); $jCfg.gantry_y_mm = [Math]::Round($pos.y_mm, 3); $jCfg.offset_measured = $offsetMeasured
+        $jTgt.nozzle = $noz; $jTgt.gantry_x_mm = [Math]::Round($pos.x_mm, 3); $jTgt.gantry_y_mm = [Math]::Round($pos.y_mm, 3); $jTgt.offset_measured = $offsetMeasured
+    }
+    Write-Journal "config.changed" $msg $jCfg "gantry"
+    Write-Journal "feeder.taught" $msg $jTgt "gantry"
     $ok = New-CycleSuccess $msg
     $ok.frame_stable = $frameStable
     $ok.frame_note = $frameNote
+    $ok.x_mm = $rec.x_mm
+    $ok.y_mm = $rec.y_mm
+    $ok.xy_source = $xySrc
+    if ($useNoz) { $ok.nozzle = $noz; $ok.offset_measured = $offsetMeasured }
     return $ok
 }
 
@@ -6017,7 +6083,7 @@ function Invoke-CycleSet($values) {
     if ($cs.problem) { return (New-CycleProblem $cs.problem "cycle_file") }
     $fields = @(
         @('blow_enabled', 'bool'), @('blow_ms', 'integer', 0, 2000), @('dwell_pick_ms', 'integer', 0, 5000), @('dwell_place_ms', 'integer', 0, 5000),
-        @('hover_mm', 'number', 0, 42), @('place_press_mm', 'number', 0, 5), @('pick_bite_mm', 'number', 0, 5), @('console_presence_pause', 'bool')
+        @('hover_mm', 'number', 0, 50), @('place_press_mm', 'number', 0, 5), @('pick_bite_mm', 'number', 0, 5), @('console_presence_pause', 'bool')
     )
     foreach ($f in $fields) {
         $k = [string]$f[0]
@@ -6066,7 +6132,7 @@ function Get-FeedersView {
     $st = Get-FeedersFileState
     $list = [ordered]@{}
     if ($st.problem -eq "") { foreach ($k in $st.data.feeders.Keys) { $list[$k] = $st.data.feeders[$k] } }
-    return [ordered]@{ feeder_count = $cycleFeederCount; file = "feeders.json"; exists = $st.exists; problem = $st.problem; feeders = $list }
+    return [ordered]@{ feeder_count = $cycleFeederCount; file = "feeders.json"; exists = $st.exists; problem = $st.problem; feeders = $list; feeder_nozzle_teach = $true }
 }
 
 # The park position: the code's default, the PC's machine-state.json value read at load (when it had one), and the value in use.
@@ -7324,7 +7390,7 @@ function End-BlowPair([int]$noz) {
 
 # The camera lamps (as /api/camera/light): upper and top on the head board (1025k on, 1025q off - active-low like the
 # head board's vacuum valves 001k/001q, verified live 2026-12-16: 1025k mean=64.2, 1025q mean=1.6), lower and bottom on the
-# gantry board (10190q on, 10190k off), both for 'both'. Each board's port is checked before anything is sent, as
+# gantry board (10190k on, 10190q off - active-low, verified live 2026-12-16), both for 'both'. Each board's port is checked before anything is sent, as
 # before: a board whose port is down refuses the whole request, and the upper lamp is checked first. An ON is refused by
 # a STOP (the gate); an OFF is not. An unknown name sends nothing and is not refused. Returns $null when every frame
 # left, else the refusal (a lamp whose frame did not leave keeps its state).
@@ -7349,7 +7415,7 @@ function Set-Lamp([string]$cam, [bool]$on) {
         $machineState.lights.upper = $on
     }
     if ($wantGantry) {
-        $cmd = $(if ($on) { "10190q" } else { "10190k" })
+        $cmd = $(if ($on) { "10190k" } else { "10190q" })
         if (-not (Send-Gantry-Udp $cmd)) { return (New-ActuatorRefusal "Camera lamp command not delivered: the lower lamp's datagram did not leave this PC.") }
         $machineState.lights.lower = $on
     }
@@ -8396,9 +8462,9 @@ function Wait-HomeEdges([object[]]$axes, [int]$base, [int]$timeoutMs) {
         if ($left.Count -eq 0) { return @{ how = "edge"; ms_per_read = [Math]::Round($sw.ElapsedMilliseconds / [Math]::Max(1, $reads), 1) } }
         if ($left.Count -eq 1 -and $base -ne $left[0].axis) { Zmc-Exec ("BASE(" + $left[0].axis + ")") | Out-Null; $base = $left[0].axis }
         # IDLE only catches a move that ran out without meeting its sensor, so it is read every
-        # fourth pass: each read is another round trip between two looks at a sensor.
+        # 20th pass: fewer extra round trips between sensor reads keeps overshoot minimal.
         $polls++
-        if (($polls % 4) -eq 0) {
+        if (($polls % 20) -eq 0) {
             foreach ($a in @($left)) {
                 if ((Zmc-Exec ("?IDLE(" + $a.axis + ")")) -eq "-1") { Stop-HomingSearch; return @{ how = "ended"; axis = $a.axis } }
             }
@@ -8445,7 +8511,7 @@ function Invoke-GantryHome([object[]]$axes) {
     if ($touched -contains 1) { $touched += 2 }
     foreach ($ax in $touched) {
         $saved[$ax] = [ordered]@{}
-        foreach ($p in 'SPEED', 'ACCEL', 'DECEL', 'SRAMP') {
+        foreach ($p in 'SPEED', 'ACCEL', 'DECEL', 'FASTDEC', 'SRAMP') {
             $v = Zmc-Exec ("?" + $p + "(" + $ax + ")")
             if ($v -match '^\d+(\.\d+)?$') { $saved[$ax][$p] = $v }
         }
@@ -8456,11 +8522,11 @@ function Invoke-GantryHome([object[]]$axes) {
             # Physical level, without changing INVERT_IN: hardware end stops stay armed.
             $raw = Read-ZmcInputAsRaw $a.input
             if (-not ($raw -match '^-?\d+$')) { return @{ err = ("Axis " + $a.axis + ": could not read home input " + $a.input + " (answer: '$raw').") } }
-            # DECEL explicit, so the stop past a sensor that sits at the mechanical extreme is
-            # set here and not by whatever the last jog left behind: 5000 mm/s^2 stops 50 mm/s
-            # in 0.25 mm. No S-curve: arming sets SRAMP=50, which would stretch that stop by
-            # ~v*SRAMP/2 (another 1.25 mm at 50 mm/s) if CANCEL honours it.
-            Set-AxisParams $a.axis ([ordered]@{ SPEED = $homingCfg.search_speed; ACCEL = 1000000; DECEL = 2500000; SRAMP = 0 })
+            # Explicit high DECEL + FASTDEC (CANCEL(2) uses FASTDEC on ZMC303X) and gentler Y search speed (30 mm/s max)
+            # so Y stops within ~0.25 mm of IN1 instead of sliding ~1.8 mm into the rear stop and slipping.
+            $axSpeed = $(if ($a.axis -eq 1) { [long][Math]::Min([double]$homingCfg.search_speed, 15000.0) } else { [long]$homingCfg.search_speed })
+            $a.eff_speed = [Math]::Max(1, $axSpeed)
+            Set-AxisParams $a.axis ([ordered]@{ SPEED = $axSpeed; ACCEL = 1000000; DECEL = 5000000; FASTDEC = 5000000; SRAMP = 0 })
 
             # Starting on the sensor ("wherever the gantry is", the owner's words): move off first.
             if ([int]$raw -eq $a.level) {
@@ -8479,7 +8545,8 @@ function Invoke-GantryHome([object[]]$axes) {
             $pulses = [int][Math]::Round([Math]::Abs($a.maxMm) * $a.ppm)
             Zmc-Exec ("BASE(" + $a.axis + ")") | Out-Null
             Zmc-Exec ("MOVE(" + ($a.dir * $pulses) + ")") | Out-Null
-            $timeoutMs = [Math]::Max($timeoutMs, [int](($pulses / [Math]::Max(1, $homingCfg.search_speed)) * 1000) + 5000)
+            $spForTo = $(if ($a.eff_speed) { [double]$a.eff_speed } else { [Math]::Max(1, [double]$homingCfg.search_speed) })
+            $timeoutMs = [Math]::Max($timeoutMs, [int](($pulses / $spForTo) * 1000) + 5000)
         }
         $r = Wait-HomeEdges $axes $axes[0].axis $timeoutMs
         $failed = @($axes | Where-Object { $_.axis -eq $r.axis }) | Select-Object -First 1
@@ -8493,10 +8560,11 @@ function Invoke-GantryHome([object[]]$axes) {
         $err = Wait-IdleServingStop 5000 "stopping on the home sensors"
         if ($err) { return @{ err = $err } }
 
-        # 2. Back off each sensor, slowly, one axis at a time. Where the input reads clear
-        #    again is home: at 2 mm/s one poll of the link is a few micrometres.
+        # 2. Back off each sensor, slowly, one axis at a time — Y (axis 1) first so the gantry
+        #    clears the rear end immediately rather than lingering on the rear stop while X creeps.
         $out = @{ err = ""; ms_per_read = $r.ms_per_read }
-        foreach ($a in $axes) {
+        $creepOrder = @($axes | Sort-Object { if ($_.axis -eq 1) { 0 } else { 1 } })
+        foreach ($a in $creepOrder) {
             # Where it came to rest: against the edge found below, how far it slid past the sensor.
             $stopPos = Zmc-Exec ("?DPOS(" + $a.axis + ")")
             $escPulses = [int][Math]::Round([Math]::Abs($homingCfg.sensor_escape_max_mm) * $a.ppm)
@@ -13019,7 +13087,11 @@ while ($listener.IsListening) {
                 if (-not (Test-HeadReachable)) { continue }
                 $noz = [int]($request.QueryString["nozzle"])
                 $q = "$($request.QueryString["mm"])"
-                $mmTarget = $(if ($q -eq "pick") { $headCfg.pick_depth_mm } else { [double]$q })
+                $mmTarget = $(if ($q -eq "pick") {
+                    if ($headCfg.nozzle_depths_mm -and $headCfg.nozzle_depths_mm.ContainsKey([string]$noz)) { [double]$headCfg.nozzle_depths_mm[[string]$noz] } else { $headCfg.pick_depth_mm }
+                } elseif ($q -eq "place") {
+                    if ($headCfg.nozzle_place_depths_mm -and $headCfg.nozzle_place_depths_mm.ContainsKey([string]$noz)) { [double]$headCfg.nozzle_place_depths_mm[[string]$noz] } else { $headCfg.place_depth_mm }
+                } else { [double]$q })
                 if ($null -eq $mmTarget) { Send-Refusal "No pick depth taught yet: jog a nozzle down onto a part in a feeder, then press 'save pick depth'"; continue }
                 if (-not $machineState.z_homed) { Send-Refusal "Z position unknown - press Reset (or the head reset) first"; continue }
                 # A nozzle the last head reset did not see home has no height to move from.
@@ -13037,15 +13109,106 @@ while ($listener.IsListening) {
                 continue
             }
 
-            # The current height of one nozzle becomes the pick depth (kept in machine-state.json).
+            # The current height of one nozzle becomes that nozzle's own pick depth (and updates global fallback).
             if ($urlPath -eq "/api/head/pick-depth/set") {
                 $noz = [int]($request.QueryString["nozzle"])
                 if (-not $machineState.z_homed -or ($machineState.z_unhomed -and ($machineState.z_unhomed -contains $noz))) { Send-Refusal "Nozzle $noz has no known height - Reset first"; continue }
                 $mm = [Math]::Round([int]$machineState.z_heights["z_$noz"] / $headCfg.z_pulses_per_mm, 2)
                 if ($mm -le 0) { Send-Refusal "Nozzle $noz is at home (0 mm) - jog it down onto a part first"; continue }
+                if ($mm -gt [double]$headCfg.z_max_down_mm) { Send-Refusal ("Nozzle $noz depth $mm mm exceeds z_max_down_mm " + $headCfg.z_max_down_mm + " mm"); continue }
+                if ($null -eq $headCfg.nozzle_depths_mm) { $headCfg.nozzle_depths_mm = @{} }
+                $headCfg.nozzle_depths_mm[[string]$noz] = $mm
                 $headCfg.pick_depth_mm = $mm
-                $machineState.last = "Pick depth saved: $mm mm below home (from nozzle $noz)"
+                $machineState.last = "Pick depth saved for nozzle $noz : $mm mm ($([Math]::Round($mm / 10.0, 3)) cm) below home"
                 Write-Journal "config.changed" $machineState.last @{ what = "pick_depth"; section = "head"; pick_depth_mm = $mm; nozzle = $noz }
+                Send-Json $machineState
+                continue
+            }
+
+            # The current height of one nozzle becomes that nozzle's own place depth on the board (and updates global fallback).
+            if ($urlPath -eq "/api/head/place-depth/set") {
+                $noz = [int]($request.QueryString["nozzle"])
+                if (-not $machineState.z_homed -or ($machineState.z_unhomed -and ($machineState.z_unhomed -contains $noz))) { Send-Refusal "Nozzle $noz has no known height - Reset first"; continue }
+                $mm = [Math]::Round([int]$machineState.z_heights["z_$noz"] / $headCfg.z_pulses_per_mm, 2)
+                if ($mm -le 0) { Send-Refusal "Nozzle $noz is at home (0 mm) - jog it down onto the board first"; continue }
+                if ($mm -gt [double]$headCfg.z_max_down_mm) { Send-Refusal ("Nozzle $noz place depth $mm mm exceeds z_max_down_mm " + $headCfg.z_max_down_mm + " mm"); continue }
+                if ($null -eq $headCfg.nozzle_place_depths_mm) { $headCfg.nozzle_place_depths_mm = @{} }
+                $headCfg.nozzle_place_depths_mm[[string]$noz] = $mm
+                $headCfg.place_depth_mm = $mm
+                $machineState.last = "Place depth saved for nozzle $noz : $mm mm ($([Math]::Round($mm / 10.0, 3)) cm) below home"
+                Write-Journal "config.changed" $machineState.last @{ what = "place_depth"; section = "head"; place_depth_mm = $mm; nozzle = $noz }
+                Send-Json $machineState
+                continue
+            }
+
+            # Admin-configurable downward pick or place depth per nozzle (accepts mm or cm; nozzle=1..8 or all; kind=pick|place).
+            # Automatically raises z_max_down_mm (up to 80 mm = 8 cm) if the admin sets a deeper target.
+            if ($urlPath -eq "/api/head/nozzle-depth/set") {
+                $nq = "$($request.QueryString["nozzle"])".Trim().ToLowerInvariant()
+                $kind = "$($request.QueryString["kind"])".Trim().ToLowerInvariant()
+                if ($kind -ne "place") { $kind = "pick" }
+                $mmRaw = "$($request.QueryString["mm"])".Trim()
+                $cmRaw = "$($request.QueryString["cm"])".Trim()
+                $val = 0.0
+                $okV = $false
+                if ($cmRaw -ne "") {
+                    $okV = [double]::TryParse($cmRaw, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val)
+                    if ($okV) { $val = $val * 10.0 }
+                } elseif ($mmRaw -ne "") {
+                    $okV = [double]::TryParse($mmRaw, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val)
+                }
+                if (-not $okV -or [double]::IsNaN($val) -or [double]::IsInfinity($val) -or $val -le 0 -or $val -gt 80.0) {
+                    Send-Refusal "Nozzle depth must be between 0.1 and 80 mm (0.01 to 8 cm)"
+                    continue
+                }
+                $mm = [Math]::Round($val, 3)
+                if ($null -eq $headCfg.nozzle_depths_mm) { $headCfg.nozzle_depths_mm = @{} }
+                if ($null -eq $headCfg.nozzle_place_depths_mm) { $headCfg.nozzle_place_depths_mm = @{} }
+                if ($mm -gt [double]$headCfg.z_max_down_mm) {
+                    $headCfg.z_max_down_mm = [Math]::Min(80.0, [Math]::Ceiling($mm))
+                    $headCfg.z_max_set_by_operator = $true
+                }
+                $mapRef = $(if ($kind -eq "place") { $headCfg.nozzle_place_depths_mm } else { $headCfg.nozzle_depths_mm })
+                $kindLbl = $(if ($kind -eq "place") { "place" } else { "pick" })
+                if ($nq -eq "all") {
+                    for ($ni = 1; $ni -le [int]$headCfg.nozzle_count; $ni++) { $mapRef[[string]$ni] = $mm }
+                    if ($kind -eq "place") { $headCfg.place_depth_mm = $mm } else { $headCfg.pick_depth_mm = $mm }
+                    $machineState.last = "All nozzle $kindLbl depths set to $mm mm ($([Math]::Round($mm / 10.0, 3)) cm)"
+                    Write-Journal "config.changed" $machineState.last @{ what = ("nozzle_" + $kindLbl + "_depth"); section = "head"; kind = $kindLbl; nozzle = "all"; depth_mm = $mm }
+                } else {
+                    $ni = 0
+                    if (-not [int]::TryParse($nq, [ref]$ni) -or $ni -lt 1 -or $ni -gt [int]$headCfg.nozzle_count) {
+                        Send-Refusal ("Nozzle must be 1.." + $headCfg.nozzle_count + " or 'all'")
+                        continue
+                    }
+                    $mapRef[[string]$ni] = $mm
+                    $machineState.last = "Nozzle $ni $kindLbl depth set to $mm mm ($([Math]::Round($mm / 10.0, 3)) cm)"
+                    Write-Journal "config.changed" $machineState.last @{ what = ("nozzle_" + $kindLbl + "_depth"); section = "head"; kind = $kindLbl; nozzle = $ni; depth_mm = $mm }
+                }
+                Send-Json $machineState
+                continue
+            }
+
+            # Admin-configurable Z downward ceiling (5..80 mm = 0.5..8 cm; persisted in machine-state.json).
+            if ($urlPath -eq "/api/head/z-limit/set") {
+                $mmRaw = "$($request.QueryString["mm"])".Trim()
+                $cmRaw = "$($request.QueryString["cm"])".Trim()
+                $val = 0.0
+                $okV = $false
+                if ($cmRaw -ne "") {
+                    $okV = [double]::TryParse($cmRaw, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val)
+                    if ($okV) { $val = $val * 10.0 }
+                } elseif ($mmRaw -ne "") {
+                    $okV = [double]::TryParse($mmRaw, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val)
+                }
+                if (-not $okV -or [double]::IsNaN($val) -or [double]::IsInfinity($val) -or $val -lt 5.0 -or $val -gt 80.0) {
+                    Send-Refusal "Z downward ceiling must be between 5 and 80 mm (0.5 to 8 cm)"
+                    continue
+                }
+                $headCfg.z_max_down_mm = [Math]::Round($val, 2)
+                $headCfg.z_max_set_by_operator = $true
+                $machineState.last = "Z downward ceiling set to " + $headCfg.z_max_down_mm + " mm (" + [Math]::Round($headCfg.z_max_down_mm / 10.0, 3) + " cm)"
+                Write-Journal "config.changed" $machineState.last @{ what = "z_max_down_mm"; section = "head"; z_max_down_mm = $headCfg.z_max_down_mm }
                 Send-Json $machineState
                 continue
             }
@@ -13128,12 +13291,16 @@ while ($listener.IsListening) {
 
             if ($urlPath -eq "/api/feeder/teach" -and $method -eq "POST") {
                 Sync-Hardware-State
-                $cr = Invoke-FeederTeach ([string]$request.QueryString["id"])
+                $cr = Invoke-FeederTeach ([string]$request.QueryString["id"]) ([string]$request.QueryString["nozzle"])
                 if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
                 # H1: the answer says whether the frame the point was taught in can recur (a warning, never a refusal).
                 $ta = Get-CycleAnswer $cr.message
                 $ta.frame_stable = [bool]$cr.frame_stable
                 $ta.frame_note = [string]$cr.frame_note
+                $ta.x_mm = $cr.x_mm
+                $ta.y_mm = $cr.y_mm
+                $ta.xy_source = [string]$cr.xy_source
+                if ($cr.ContainsKey("nozzle")) { $ta.nozzle = [int]$cr.nozzle; $ta.offset_measured = [bool]$cr.offset_measured }
                 Send-Json $ta
                 continue
             }
@@ -14757,10 +14924,10 @@ while ($listener.IsListening) {
                     continue
                 }
 
-                # Turn on Bottom Camera Red Ring LED (10190q to Gantry board)
+                # Turn on Bottom Camera Red Ring LED (10190k = ON, active-low, to Gantry board)
                 # A STOP that arrived since the wait ended is served before the light is turned on.
                 if (Test-StopRequested) { Send-Json $machineState; continue }
-                Send-Gantry-Udp "10190q"
+                Send-Gantry-Udp "10190k"
                 $machineState.lights.lower = $true
 
                 # Lower the nozzle to the focal plane only for a nozzle whose focus height was

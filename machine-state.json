@@ -1,10 +1,32 @@
 ﻿{
     "head":  {
                  "z_down_sign":  -1,
+                 "z_max_set_by_operator":  true,
+                 "nozzle_depths_mm":  {
+                                          "7":  26,
+                                          "3":  26,
+                                          "2":  26,
+                                          "1":  26,
+                                          "4":  26,
+                                          "6":  26,
+                                          "5":  26,
+                                          "8":  26
+                                      },
                  "z_pulses_per_mm":  100,
-                 "z_max_down_mm":  42,
+                 "z_max_down_mm":  80,
                  "nozzle_count":  8,
-                 "pick_depth_mm":  33
+                 "pick_depth_mm":  26,
+                 "nozzle_place_depths_mm":  {
+                                                "7":  30.4,
+                                                "3":  30.4,
+                                                "2":  30.4,
+                                                "1":  33.9,
+                                                "4":  30.4,
+                                                "6":  30.4,
+                                                "5":  30.4,
+                                                "8":  30.4
+                                            },
+                 "place_depth_mm":  30.4
              },
     "motion":  {
                    "set_by_operator":  true,
@@ -78,15 +100,15 @@
                    "method":  "switch"
                },
     "current_position":  {
-                             "last_saved":  "2026-12-16T18:55:07.4384895-08:00",
-                             "dpos_y1":  198900,
-                             "dpos_x":  -145100,
-                             "x_mm":  290.2,
-                             "y_mm":  397.8
+                             "last_saved":  "2026-12-18T18:11:39.6214198-08:00",
+                             "dpos_y1":  202104,
+                             "dpos_x":  -136704,
+                             "x_mm":  273.408,
+                             "y_mm":  404.208
                          },
     "status":  {
                    "y2_linked":  true,
-                   "datum_set_this_session":  true,
+                   "datum_set_this_session":  false,
                    "controller_ip":  "192.168.0.11"
                }
 }

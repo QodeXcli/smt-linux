@@ -201,7 +201,7 @@ function Reset-Machine {
 }
 Reset-Machine
 Check ([double]$cal.x_min_safe_mm -eq 20 -and [double]$cal.x_max_safe_mm -eq 660 -and [double]$cal.y_min_safe_mm -eq 20 -and [double]$cal.y_max_safe_mm -eq 500) "(0) the server's soft limits are X 20..660, Y 20..500, the figures the plan names"
-Check ([int]$headCfg.nozzle_count -eq 8 -and [double]$headCfg.z_max_down_mm -eq 42 -and [int]$cycleFeederCount -eq 80) "(0) the server has 8 nozzles fitted, z_max_down_mm 42 and 80 feeders"
+Check ([int]$headCfg.nozzle_count -eq 8 -and [double]$headCfg.z_max_down_mm -eq 50 -and [int]$cycleFeederCount -eq 80) "(0) the server has 8 nozzles fitted, z_max_down_mm 50 and 80 feeders"
 
 # --- a JSON writer that does not depend on the shell (ConvertTo-Json differs between 5.1 and 7 on one-element arrays) ---
 function ConvertTo-TestJson($v) {
@@ -672,12 +672,16 @@ Reset-Machine; $w = New-World; $w.plan.placements[0].pkg = 'SOT-23'; $res = Invo
 Expect-Alone $res 'package_thickness_unknown' "(5) a package with no thickness: package_thickness_unknown"
 Check (@(Get-Finding $res.problems 'package_thickness_unknown')[0].args.pkg -eq 'SOT-23') "(5) ... naming the package"
 # depths
-Reset-Machine; $w = New-World; $w.feeders.feeders['7'].pick_depth_mm = 41.95; $res = Invoke-World $w
-Expect-Alone $res 'depth_over_max' "(5) a pick depth deeper than z_max_down_mm 42 (41.95 + tip 0.1): depth_over_max"
+Reset-Machine; $w = New-World; $w.feeders.feeders['7'].pick_depth_mm = 49.95; $res = Invoke-World $w
+Expect-Alone $res 'depth_over_max' "(5) a pick depth deeper than z_max_down_mm 50 (49.95 + tip 0.1): depth_over_max"
 Check (@(Get-Finding $res.problems 'depth_over_max')[0].args.where -eq 'pick') "(5) ... where pick"
-Reset-Machine; $w = New-World; $w.cycle.board.points = @((New-WorldPoint 40 100 48.88 1), (New-WorldPoint 300 100 49.4 1), (New-WorldPoint 40 250 49.03 1), (New-WorldPoint 300 250 49.5 1)); $res = Invoke-World $w
-Expect-Alone $res 'depth_over_max' "(5) a board surface deeper than z_max_down_mm: depth_over_max"
-Check (@(Get-Finding $res.problems 'depth_over_max')[0].args.where -eq 'place' -and @(Get-Finding $res.problems 'depth_over_max').Count -eq 6) "(5) ... where place, for each of the 6 placements"
+$zmaxBoardWas = $headCfg.z_max_down_mm
+try {
+    $headCfg.z_max_down_mm = 45
+    Reset-Machine; $w = New-World; $w.cycle.board.points = @((New-WorldPoint 40 100 48.88 1), (New-WorldPoint 300 100 49.4 1), (New-WorldPoint 40 250 49.03 1), (New-WorldPoint 300 250 49.5 1)); $res = Invoke-World $w
+    Expect-Alone $res 'depth_over_max' "(5) a board surface deeper than z_max_down_mm: depth_over_max"
+    Check (@(Get-Finding $res.problems 'depth_over_max')[0].args.where -eq 'place' -and @(Get-Finding $res.problems 'depth_over_max').Count -eq 6) "(5) ... where place, for each of the 6 placements"
+} finally { $headCfg.z_max_down_mm = $zmaxBoardWas }
 Reset-Machine; $w = New-World; $w.feeders.feeders['7'].pick_depth_mm = -0.5; $res = Invoke-World $w
 Expect-Alone $res 'depth_not_below_home' "(5) a pick depth that is not below home (-0.5 + tip 0.1): depth_not_below_home"
 Check (@(Get-Finding $res.problems 'depth_not_below_home')[0].args.where -eq 'pick') "(5) ... where pick"
@@ -830,41 +834,41 @@ Reset-Machine; $w = New-World; $w.cycle.reject = $null; $res = Invoke-World $w '
 Expect-Problems $res @() "(5) production needs no reject station while the part check is off"
 Reset-Machine; $w = New-World; $w.cycle.reject = $null; $res = Invoke-World $w 'air'
 Expect-Problems $res @() "(5) ... nor does air mode"
-Reset-Machine; $w = New-World; $w.cycle.reject.drop_depth_mm = 41.0
+Reset-Machine; $w = New-World; $w.cycle.reject.drop_depth_mm = 49.0
 $res = Invoke-World $w 'pick_to_reject'
-Expect-Problems $res @() "(5) a reject drop depth of 41 is inside z_max_down_mm 42"
+Expect-Problems $res @() "(5) a reject drop depth of 49.0 is inside z_max_down_mm 50"
 # The drop depth does not say which nozzle it is referred to, so the check refuses if EITHER reading goes past the limit: as taught,
 # or plus a nozzle's tip delta that makes it deeper. Tips here: nozzle 3 +0.2, nozzle 4 +0.1, nozzle 2 -0.35 (shallower, never counted).
-Reset-Machine; $w = New-World; $w.cycle.reject.drop_depth_mm = 41.85
+Reset-Machine; $w = New-World; $w.cycle.reject.drop_depth_mm = 49.85
 $res = Invoke-World $w 'pick_to_reject'
-Expect-Alone $res 'depth_over_max' "(5) a reject drop depth of 41.85 is inside 42 as taught, but nozzle 3's tip +0.2 makes 42.05: depth_over_max"
+Expect-Alone $res 'depth_over_max' "(5) a reject drop depth of 49.85 is inside 50 as taught, but nozzle 3's tip +0.2 makes 50.05: depth_over_max"
 $rf = @(Get-Finding $res.problems 'depth_over_max')
 Check ($rf.Count -eq 1 -and $rf[0].args.where -eq 'reject' -and $rf[0].args.nozzle -eq 3 -and ([string]$rf[0].args.why).Contains('tip delta')) "(5) ... for nozzle 3 only, where reject, and the sentence names the tip delta"
-Reset-Machine; $w = New-World; $w.cycle.reject.drop_depth_mm = 41.95
+Reset-Machine; $w = New-World; $w.cycle.reject.drop_depth_mm = 49.95
 $res = Invoke-World $w 'pick_to_reject'
-Expect-Alone $res 'depth_over_max' "(5) a reject drop depth of 41.95: nozzle 4 (+0.1 makes 42.05) is over as well"
+Expect-Alone $res 'depth_over_max' "(5) a reject drop depth of 49.95: nozzle 4 (+0.1 makes 50.05) is over as well"
 Check ((((@(Get-Finding $res.problems 'depth_over_max') | ForEach-Object { [int]$_.args.nozzle } | Sort-Object)) -join ',') -eq '3,4') "(5) ... nozzles 3 and 4, not 1 or 2"
-Reset-Machine; $w = New-World; $w.cycle.reject.drop_depth_mm = 41.7
+Reset-Machine; $w = New-World; $w.cycle.reject.drop_depth_mm = 49.7
 $res = Invoke-World $w 'pick_to_reject'
-Expect-Problems $res @() "(5) a reject drop depth of 41.7 is inside 42 with every tip delta added (41.9 and 41.8)"
-Reset-Machine; $w = New-World; $w.cycle.reject.drop_depth_mm = 42.5
+Expect-Problems $res @() "(5) a reject drop depth of 49.7 is inside 50 with every tip delta added (49.9 and 49.8)"
+Reset-Machine; $w = New-World; $w.cycle.reject.drop_depth_mm = 50.5
 $res = Invoke-World $w 'pick_to_reject'
-Expect-Alone $res 'cycle_unreadable' "(5) a reject drop depth of 42.5 never reaches the check: cycle.json itself refuses a depth past 42 (cycle_unreadable)"
-Reset-Machine; $w = New-World; $w.cycle.reject.drop_depth_mm = 42.0
+Expect-Alone $res 'cycle_unreadable' "(5) a reject drop depth of 50.5 never reaches the check: cycle.json itself refuses a depth past 50 (cycle_unreadable)"
+Reset-Machine; $w = New-World; $w.cycle.reject.drop_depth_mm = 50.0
 $res = Invoke-World $w 'pick_to_reject'
-Expect-Alone $res 'depth_over_max' "(5) a reject drop depth of 42.0, the deepest the file allows, is not over 42 as taught, but nozzles 3 and 4 add their tips: depth_over_max"
+Expect-Alone $res 'depth_over_max' "(5) a reject drop depth of 50.0, the deepest the file allows, is not over 50 as taught, but nozzles 3 and 4 add their tips: depth_over_max"
 Check ((((@(Get-Finding $res.problems 'depth_over_max') | ForEach-Object { [int]$_.args.nozzle } | Sort-Object)) -join ',') -eq '3,4') "(5) ... for nozzles 3 and 4"
-# The as-taught reading (a drop depth past the Z limit itself) is reachable when the Z limit is lower than the file's own bound of 42.
+# The as-taught reading (a drop depth past the Z limit itself) is reachable when the Z limit is lower than the file's own bound of 50.
 $zmaxWas = $headCfg.z_max_down_mm
 try {
-    $headCfg.z_max_down_mm = 40
-    Reset-Machine; $w = New-World; $w.cycle.reject.drop_depth_mm = 41.0
+    $headCfg.z_max_down_mm = 48
+    Reset-Machine; $w = New-World; $w.cycle.reject.drop_depth_mm = 49.0
     $res = Invoke-World $w 'pick_to_reject'
-    Expect-Alone $res 'depth_over_max' "(5) with z_max_down_mm 40, a reject drop depth of 41 is over it as taught: depth_over_max, said once (not once per nozzle)"
+    Expect-Alone $res 'depth_over_max' "(5) with z_max_down_mm 48, a reject drop depth of 49.0 is over it as taught: depth_over_max, said once (not once per nozzle)"
     Check (@(Get-Finding $res.problems 'depth_over_max').Count -eq 1 -and -not @(Get-Finding $res.problems 'depth_over_max')[0].args.Contains('nozzle')) "(5) ... with no nozzle named"
 } finally { $headCfg.z_max_down_mm = $zmaxWas }
-Check ([double]$headCfg.z_max_down_mm -eq 42) "(5) ... and z_max_down_mm is 42 again"
-Reset-Machine; $w = New-World; $w.cycle.reject.drop_depth_mm = 41.95
+Check ([double]$headCfg.z_max_down_mm -eq 50) "(5) ... and z_max_down_mm is 50 again"
+Reset-Machine; $w = New-World; $w.cycle.reject.drop_depth_mm = 49.95
 $res = Invoke-World $w 'production'
 Expect-Problems $res @() "(5) the same drop depth in production: no reject is visited, no problem"
 # part check

@@ -380,7 +380,7 @@ try {
     }
     $script:portState = "up"
     $r = Invoke-Route "/api/camera/light" @{ cam = "lower"; state = "1" }
-    Check ($null -eq $r.answer.error -and ($r.sent -join ",") -eq "10190q") "(4) ... and the lower lamp sends 10190q as before"
+    Check ($null -eq $r.answer.error -and ($r.sent -join ",") -eq "10190k") "(4) ... and the lower lamp sends 10190k as before"
 
     # (5) a frame that cannot be sent.
     $script:counts.Clear()

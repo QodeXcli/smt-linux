@@ -456,9 +456,9 @@ Set-Gantry 288.5 47.0
 Set-Nozzle 2 19.5
 $dt = Invoke-FeederDepth "3" "2"
 Check (-not $dt.ok -and $dt.code -eq "tip_unknown" -and $null -eq (Read-Json $feedersFile).feeders.'3'.pick_depth_mm) "(4) a pick depth needs the nozzle's tip first: tip_unknown, and nothing is written"
-Set-Nozzle 2 43.0
+Set-Nozzle 2 51.0
 $dz = Invoke-FeederDepth "3" "2"
-Check (-not $dz.ok -and $dz.code -eq "depth_over_max") "(5) a nozzle 43 mm down is deeper than z_max_down_mm 42: depth_over_max"
+Check (-not $dz.ok -and $dz.code -eq "depth_over_max") "(5) a nozzle 51 mm down is deeper than z_max_down_mm 50: depth_over_max"
 $machineState.z_homed = $false
 $dn = Invoke-FeederDepth "3" "2"
 $machineState.z_homed = $true
@@ -515,7 +515,7 @@ $rj2 = Invoke-RejectDropDepth "5"
 Check ($rj2.ok -and [Math]::Abs([double](Read-Json $cycleFile).reject.drop_depth_mm - 5.0) -lt 1e-9) "(8) the drop depth is set once the station is recorded"
 $rj3 = Invoke-RejectSetHere
 Check ($rj3.ok -and [Math]::Abs([double](Read-Json $cycleFile).reject.drop_depth_mm - 5.0) -lt 1e-9) "(8) recording the station again keeps its drop depth"
-$rj4 = Invoke-RejectDropDepth "50"
+$rj4 = Invoke-RejectDropDepth "55"
 Check (-not $rj4.ok -and $rj4.code -eq "drop_depth") "(5) a drop depth deeper than z_max_down_mm is refused"
 $script:switchHome = $false
 $machineState.datum_set = $false
@@ -700,8 +700,8 @@ Check ($fok.ok -and [Math]::Abs([double]$fset.pocket_angle_deg - 15) -lt 1e-9 -a
 Reset-Fixture
 $cz = Invoke-CycleSet @{ blow_enabled = "true" }
 Check (-not $cz.ok -and $cz.code -eq "blow_polarity_unproven" -and -not (Test-Path -LiteralPath $cycleFile)) "(9) the blow valve cannot be switched on, while its polarity is unproven"
-$cz2 = Invoke-CycleSet @{ hover_mm = "50" }
-Check (-not $cz2.ok -and $cz2.code -eq "cycle_value") "(5) a hover deeper than 42 mm is refused"
+$cz2 = Invoke-CycleSet @{ hover_mm = "55" }
+Check (-not $cz2.ok -and $cz2.code -eq "cycle_value") "(5) a hover deeper than 50 mm is refused"
 $cz3 = Invoke-CycleSet @{ hover_mm = "8"; console_presence_pause = "false" }
 $cz3d = Read-Json $cycleFile
 Check ($cz3.ok -and [Math]::Abs([double]$cz3d.hover_mm.mm - 8) -lt 1e-9 -and $cz3d.console_presence_pause -eq $false -and $cz3d.blow.enabled -eq $false) "(9) a hover and the console flag are set; blow stays off"
@@ -771,7 +771,7 @@ Reset-Fixture
 Invoke-CycleRoute "/api/feeders" "GET" @{}
 Check ($null -ne $script:sent -and $script:sent.feeder_count -eq 80) "(13) GET /api/feeders answers the feeder view, with the 80 feeders the machine has"
 Invoke-CycleRoute "/api/cycle/data" "GET" @{}
-Check ($null -ne $script:sent -and $script:sent.park.code_default.x_mm -eq 567.7 -and $script:sent.z_max_down_mm -eq 42.0) "(13) GET /api/cycle/data answers the cycle view, with the park report and the limits in use"
+Check ($null -ne $script:sent -and $script:sent.park.code_default.x_mm -eq 567.7 -and $script:sent.z_max_down_mm -eq 50.0) "(13) GET /api/cycle/data answers the cycle view, with the park report and the limits in use"
 # P1: the datum is named by its stable id, its source, and the event that made it (new at every Set-Datum), and the view says whether the id is stable.
 $dSave = @($machineState.datum_id, $machineState.datum_source, $machineState.datum_event_id, $machineState.datum_stable)
 $machineState.datum_id = "sh-0123456789"; $machineState.datum_source = "switch_home"; $machineState.datum_event_id = "ev0000000001"; $machineState.datum_stable = $true
@@ -952,10 +952,10 @@ Set-Gantry 300.0 50.0
 [void](Invoke-FeederTeach "3")
 Write-TestText $cycleFile '{"version": 1, "tips": {"2": {"delta_mm": -50, "source": "touch"}}}'
 Set-Gantry 288.5 47.0
-Set-Nozzle 2 42.0
+Set-Nozzle 2 50.0
 $rbFeedersBefore = Read-TestBytes $feedersFile
 $rbDepth = Invoke-FeederDepth "3" "2"
-Check (-not $rbDepth.ok -and $rbDepth.code -eq "readback_refused" -and $rbDepth.text -like "Cycle data refused: the change would leave feeders.json unreadable (feeder 3: pick_depth_mm is not a number from -50 to 50)*" -and (Same-Bytes $rbFeedersBefore (Read-TestBytes $feedersFile))) "(18) a pick depth of 92 mm (42 less a tip of -50) would not read back: it is refused as readback_refused, and feeders.json is byte for byte as it was"
+Check (-not $rbDepth.ok -and $rbDepth.code -eq "readback_refused" -and $rbDepth.text -like "Cycle data refused: the change would leave feeders.json unreadable (feeder 3: pick_depth_mm is not a number from -50 to 50)*" -and (Same-Bytes $rbFeedersBefore (Read-TestBytes $feedersFile))) "(18) a pick depth of 100.0 mm (50.0 less a tip of -50) would not read back: it is refused as readback_refused, and feeders.json is byte for byte as it was"
 Reset-Fixture
 $cfRb = [ordered]@{ version = 1; offset_frame = 'nozzle_1'; top_link = [ordered]@{ x_mm = 10.0; y_mm = 5.0 }; nozzles = [ordered]@{ '1' = [ordered]@{ offset_x_mm = 0.0; offset_y_mm = 0.0; calibrated = $true; focus_z_steps = 1000 }; '2' = [ordered]@{ offset_x_mm = 1.5; offset_y_mm = -2.0; calibrated = $true; focus_z_steps = 7000 } } }
 Write-TestText $calibFile ($cfRb | ConvertTo-Json -Depth 6)

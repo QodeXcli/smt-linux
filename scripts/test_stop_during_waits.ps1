@@ -118,9 +118,9 @@ function Send-Head-Udp([string]$c) {
 function Send-Gantry-Udp([string]$c) {
     [void]$script:sent.Add("GANTRY:" + $c)
     if (-not $script:frameAt.ContainsKey("GANTRY:" + $c)) { $script:frameAt["GANTRY:" + $c] = [double]$clock.Elapsed.TotalMilliseconds }
-    # The bottom camera's light (10190q) is sent after its check before the light and before the nozzle's Z move:
+    # The bottom camera's light (10190k) is sent after its check before the light and before the nozzle's Z move:
     # a hook here puts a STOP between that check and the Z move. ⚠ Standing residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a head Z lift unproven.
-    if ($c -eq "10190q" -and $null -ne $script:onLightOn) { & $script:onLightOn }
+    if ($c -eq "10190k" -and $null -ne $script:onLightOn) { & $script:onLightOn }
     return $true
 }
 function Clear-FeederQueue { return @() }
@@ -673,7 +673,7 @@ Report-Check ($camAnsweredMs -lt 1500) "bottom camera: the STOP is answered with
 Report-Check ($null -ne $stopBody -and [string]$stopBody.last -like "SOFTWARE STOP*") "bottom camera: STOP during the move is answered with the stop's state"
 Test-BoardsThenZmc "bottom camera: STOP"
 Check-RapidThenWdog "bottom camera: STOP"
-Report-Check ((Index-Of "GANTRY:10190q") -lt 0 -and $null -ne $camBody -and [string]$camBody.last -like "SOFTWARE STOP*") "bottom camera: the STOP ends the move before the light is turned on"
+Report-Check ((Index-Of "GANTRY:10190k") -lt 0 -and $null -ne $camBody -and [string]$camBody.last -like "SOFTWARE STOP*") "bottom camera: the STOP ends the move before the light is turned on"
 Report-Check ((Work-After-Stop $script:stopFrom).Count -eq 0) ("bottom camera: nothing but the stop's own frames is sent after the STOP (sent after it: " + (Work-Text (Work-After-Stop $script:stopFrom)) + ")")
 Check-StopJournal "bottom camera"
 $firstFrameMs = First-Frame-Ms
@@ -682,7 +682,7 @@ Report-Check ($null -ne (Rapid-Ms) -and (Rapid-Ms) -lt 200) ("bottom camera: RAP
 
 # ------------------------------------- bottom camera, STOP between the move and the light -------------------------------------
 # The move's wait has seen the axes idle and found no STOP, so the STOP arrives after its last check. Only the check before the
-# light can serve it: the light (10190q) must not be turned on after the STOP. ⚠ Not a safety function. Standing residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a head Z lift unproven.
+# light can serve it: the light (10190k) must not be turned on after the STOP. ⚠ Not a safety function. Standing residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a head Z lift unproven.
 # A delay before that check changes no frame and no order, so the order checks do not see it; the first-frame limit below does, since a scratch copy with a 400 ms sleep placed there failed this case at 403.2 ms against the 200 ms limit (mutant M7, docs/SAFETY-RESIDUALS.md, 2026-10-19 review entry).
 Reset-Case
 $script:calibData = [pscustomobject]@{
@@ -708,7 +708,7 @@ Report-Check ($null -ne $stopBody -and [string]$stopBody.last -like "SOFTWARE ST
 Test-BoardsThenZmc "bottom camera, STOP between the move and the light: STOP"
 Check-RapidThenWdog "bottom camera, STOP between the move and the light: STOP"
 Check-StopJournal "bottom camera, STOP between the move and the light"
-Report-Check ((Index-Of "GANTRY:10190q") -lt 0) "bottom camera, STOP between the move and the light: the light is not turned on after the STOP"
+Report-Check ((Index-Of "GANTRY:10190k") -lt 0) "bottom camera, STOP between the move and the light: the light is not turned on after the STOP"
 Report-Check ((Work-After-Stop $script:stopFrom).Count -eq 0) ("bottom camera, STOP between the move and the light: nothing but the stop's own frames is sent after the STOP, no move, light or Z step (sent after it: " + (Work-Text (Work-After-Stop $script:stopFrom)) + ")")
 $betweenLightFirstFrameMs = First-Frame-Ms
 Report-Check ($null -ne $betweenLightFirstFrameMs -and $betweenLightFirstFrameMs -lt 200) ("bottom camera, STOP between the move and the light: the first board stop frame: " + (Ms-Text $betweenLightFirstFrameMs) + " after the press (limit 200 ms)")
@@ -747,7 +747,7 @@ Report-Check ($camLimitMs -ge 20000) "bottom camera, the listener fails in every
 Report-Check ($null -ne $camLimitBody -and [string]$camLimitBody.last -eq "SAFE STATE: Gantry did not reach the bottom camera within 20 s" -and $camLimitBody.armed -eq $false) "bottom camera, the listener fails in every check: the move answers with the safe state its own limit entered"
 Report-Check ($camLimitRecs.Count -eq 1 -and [string]$camLimitRecs[0].msg -eq "Gantry did not reach the bottom camera within 20 s") "bottom camera, the listener fails in every check: that safe state is recorded once, with cause move_timeout"
 Report-Check ($script:repeatFailures -gt 0 -and $camFailRecs.Count -eq $script:repeatFailures) ("bottom camera, the listener fails in every check: one listener record per failed check (" + $camFailRecs.Count + " records for " + $script:repeatFailures + " failures)")
-Report-Check ((Index-Of "GANTRY:10190q") -lt 0) "bottom camera, the listener fails in every check: no light is turned on"
+Report-Check ((Index-Of "GANTRY:10190k") -lt 0) "bottom camera, the listener fails in every check: no light is turned on"
 $longClient.Dispose()
 
 # ------------------------------------- bottom camera, a calibrated nozzle's Z move after the light -------------------------------------
@@ -794,7 +794,7 @@ $script:onIdle = { param($n) if ($n -eq 2) { $script:axisIdle = $true } }
 $script:onIdle = $null
 $camBody = Read-Answer $camTask
 $zFrames = @($script:sent | Where-Object { $_ -like "HEAD:00-300*" })
-Report-Check ($zFrames.Count -eq 1 -and [int]$machineState.z_heights["z_1"] -eq 300 -and (Index-Of "GANTRY:10190q") -ge 0) "bottom camera, a centre with no datum_id and a datum in force: the move is NOT refused (the light is on, the nozzle is lowered once)"
+Report-Check ($zFrames.Count -eq 1 -and [int]$machineState.z_heights["z_1"] -eq 300 -and (Index-Of "GANTRY:10190k") -ge 0) "bottom camera, a centre with no datum_id and a datum in force: the move is NOT refused (the light is on, the nozzle is lowered once)"
 Report-Check ($null -ne $camBody -and $null -ne $camBody.bottom_cam_frame -and [string]$camBody.bottom_cam_frame.frame -eq "unsigned" -and $camBody.bottom_cam_frame.other -eq $false -and $camBody.bottom_cam_frame.unsigned -eq $true -and [string]$camBody.bottom_cam_frame.frame_fa -match '[\u0600-\u06FF]') "bottom camera, a centre with no datum_id: the answer says UNSIGNED (not another frame), in Persian"
 Report-Check ($null -ne $camBody -and [string]$camBody.last -like "*Z=300 steps*" -and $null -ne $camBody.x -and $null -ne $camBody.armed) "bottom camera: the answer is still the machine's state (last, x, armed) with the verdict beside it"
 $machineState.datum_id = ""; $machineState.datum_source = ""
@@ -818,7 +818,7 @@ $calZAnsweredMs = [double]$clock.Elapsed.TotalMilliseconds - $script:stopPostedA
 $script:onIdle = $null; $script:onLightOn = $null
 $camBody = Read-Answer $camTask
 $stopBody = Read-Answer $script:stopTask
-$lightAt = Index-Of "GANTRY:10190q"
+$lightAt = Index-Of "GANTRY:10190k"
 $afterStop = Sent-From $script:stopFrom
 $zAfterStop = @($afterStop | Where-Object { $_ -like "HEAD:*" -and $_ -ne "HEAD:106r" })
 Report-Check ($null -ne $stopBody -and [string]$stopBody.last -like "SOFTWARE STOP*") "bottom camera, calibrated nozzle 1, STOP between the light and the Z move: the STOP is answered with the stop's state"

@@ -17,7 +17,7 @@ function Send-Udp([string]$ip, [int]$port, [string]$cmd) {
 }
 
 # Upper Camera: 1025k (ON) / 1025q (OFF) on 192.168.2.116:2000 (active-low, verified live 2026-12-16)
-# Lower Camera: 10190q (ON) / 10190k (OFF) on 192.168.1.116:1000 (active-high)
+# Lower Camera: 10190k (ON) / 10190q (OFF) on 192.168.1.116:1000 (active-low)
 
 if ($Target -eq "both" -or $Target -eq "upper") {
     $cmd = if ($State -eq "on") { "1025k" } else { "1025q" }
@@ -25,6 +25,6 @@ if ($Target -eq "both" -or $Target -eq "upper") {
 }
 
 if ($Target -eq "both" -or $Target -eq "lower") {
-    $cmd = if ($State -eq "on") { "10190q" } else { "10190k" }
+    $cmd = if ($State -eq "on") { "10190k" } else { "10190q" }
     Send-Udp "192.168.1.116" 1000 $cmd
 }

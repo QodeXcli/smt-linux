@@ -1383,7 +1383,7 @@ def set_camera_light(target, state_on):
         send_udp(HEAD_IP, HEAD_PORT, cmd)
         camera_state["top"]["light"] = state_on
     if target in ("lower", "bottom", "both"):
-        cmd = "10190q" if state_on else "10190k"
+        cmd = "10190k" if state_on else "10190q"
         send_udp(GANTRY_IP, GANTRY_PORT, cmd)
         camera_state["bottom"]["light"] = state_on
 
@@ -1705,25 +1705,11 @@ class CameraWorker(threading.Thread):
 
                 if self.cam_key == "top":
                     preview = cv2.resize(img, (960, 640), interpolation=cv2.INTER_LINEAR)
-                    color_img = cv2.cvtColor(preview, cv2.COLOR_GRAY2BGR)
-                    ch, cw = color_img.shape[:2]
-                    cx, cy = cw // 2, ch // 2
                     with lock:
                         camera_state["top"]["gray"] = preview
+                        camera_state["top"]["full"] = img
                         mk = dict(top_mark)
-                    # Show the last detected mark for 1.5 s (cyan/green for solid fiducial, red for fallback).
-                    if mk["detected"] and time.time() - mk["t"] < 1.5:
-                        mx, my = int(round(cx + mk["dx_px"])), int(round(cy + mk["dy_px"]))
-                        col = (255, 220, 0) if mk.get("kind") == "fiducial" else (0, 0, 255)
-                        cv2.circle(color_img, (mx, my), max(4, int(round(mk["r_px"]))), col, 2)
-                        cv2.drawMarker(color_img, (mx, my), col, cv2.MARKER_CROSS, 16, 2)
-                    
-                    # Top camera crosshair
-                    cv2.line(color_img, (cx, 0), (cx, ch), (0, 255, 120), 1)
-                    cv2.line(color_img, (0, cy), (cw, cy), (0, 255, 120), 1)
-                    cv2.circle(color_img, (cx, cy), 20, (0, 255, 120), 1)
-                    cv2.circle(color_img, (cx, cy), 40, (0, 200, 255), 1)
-
+                    color_img = _render_top_view(preview, 1.0, mk)
                     _, jpeg = cv2.imencode('.jpg', color_img, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
                     with lock:
                         camera_state["top"]["frame"] = jpeg.tobytes()
@@ -3626,6 +3612,1470 @@ def _v2_aoi_jobs(qs):
                  "software": _aoi_software()}
 
 
+def detect_feeder_pocket(gray, raw=None, px_per_mm=18.0, search_mm=4.5, mode="auto"):
+    """Detect the exact centre of an SMT tape feeder pick pocket (or loaded SMD component inside it)
+    under the top camera, rejecting circular tape sprocket holes (~1.5 mm diameter).
+    Uses full-resolution 6MP raw frame when available, returning offsets in 960x640 preview pixels
+    to match the calibrated top-camera Jacobian (cam_xx, cam_xy, cam_yx, cam_yy)."""
+    use = None
+    scale = 1.0
+    if raw is not None and raw.ndim >= 2:
+        use = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY) if raw.ndim == 3 else raw
+        pw = gray.shape[1] if (gray is not None and gray.ndim >= 2) else 960
+        scale = float(use.shape[1]) / max(1.0, float(pw))
+    elif gray is not None and gray.ndim >= 2:
+        use = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY) if gray.ndim == 3 else gray
+        scale = 1.0
+    if use is None or use.shape[0] < 64 or use.shape[1] < 64:
+        return {"detected": False, "reason": "no_image"}
+
+    h, w = use.shape[:2]
+    cx, cy = 0.5 * (w - 1), 0.5 * (h - 1)
+    ppm_prev = max(4.0, min(80.0, float(px_per_mm)))
+    ppm = ppm_prev * scale
+    s_mm = max(1.5, min(8.0, float(search_mm)))
+    rad = int(round(s_mm * ppm))
+    x0 = max(0, int(round(cx)) - rad)
+    y0 = max(0, int(round(cy)) - rad)
+    x1 = min(w, int(round(cx)) + rad + 1)
+    y1 = min(h, int(round(cy)) + rad + 1)
+    roi = use[y0:y1, x0:x1]
+    rh, rw = roi.shape[:2]
+    if rh < 24 or rw < 24:
+        return {"detected": False, "reason": "roi_too_small"}
+
+    blur = cv2.GaussianBlur(roi, (5, 5), 1.2)
+    masks = []
+    if mode in ("auto", "dark"):
+        _, m_dk = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+        masks.append(("dark", m_dk))
+        bk = max(15, int(round(2.6 * ppm)) | 1)
+        m_adk = cv2.adaptiveThreshold(blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, bk, 7)
+        masks.append(("dark_local", m_adk))
+    if mode in ("auto", "bright"):
+        _, m_br = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+        masks.append(("bright", m_br))
+    if mode in ("auto", "edge"):
+        med = float(np.median(blur))
+        lo_c = max(12.0, 0.55 * med)
+        hi_c = max(36.0, 1.45 * med)
+        ed = cv2.Canny(blur, lo_c, hi_c)
+        kc = max(3, int(round(0.28 * ppm)) | 1)
+        ed = cv2.morphologyEx(ed, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (kc, kc)))
+        masks.append(("edge", ed))
+
+    k_open = max(3, int(round(0.14 * ppm)) | 1)
+    ker_open = cv2.getStructuringElement(cv2.MORPH_RECT, (k_open, k_open))
+    k_rim = max(3, int(round(0.25 * ppm)) | 1)
+    ker_rim = cv2.getStructuringElement(cv2.MORPH_RECT, (k_rim, k_rim))
+
+    best = None  # (score, cand_dict)
+    for mname, bw in masks:
+        if mname in ("dark", "dark_local", "bright"):
+            clean = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, ker_open)
+            clean = cv2.morphologyEx(clean, cv2.MORPH_OPEN, ker_open)
+        else:
+            clean = bw
+        # RETR_EXTERNAL ensures internal shiny SMD end-caps / markings inside a pocket never hijack the pocket centre!
+        cnts, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for c in cnts:
+            area = float(cv2.contourArea(c))
+            area_mm2 = area / (ppm * ppm)
+            if not (0.18 <= area_mm2 <= 95.0):
+                continue
+            bx, by, bw0, bh0 = cv2.boundingRect(c)
+            if bx <= 2 or by <= 2 or (bx + bw0) >= (rw - 2) or (by + bh0) >= (rh - 2):
+                continue
+            rect = cv2.minAreaRect(c)
+            (rcx, rcy), (rw_px, rh_px), ang = rect
+            if rw_px < 1.0 or rh_px < 1.0:
+                continue
+            w_mm, h_mm = rw_px / ppm, rh_px / ppm
+            s_min, s_max = min(w_mm, h_mm), max(w_mm, h_mm)
+            if s_min < 0.32 or s_max > 12.5 or (s_max / max(1e-3, s_min)) > 5.2:
+                continue
+            rect_fill = area / max(1.0, rw_px * rh_px)
+            if rect_fill < 0.56:
+                continue
+            per = float(cv2.arcLength(c, True))
+            circ = (4.0 * math.pi * area / (per * per)) if per > 0 else 0.0
+            M = cv2.moments(c)
+            if M["m00"] <= 0:
+                continue
+            mcx, mcy = M["m10"] / M["m00"], M["m01"] / M["m00"]
+            # Blend contour centroid and minAreaRect centre for clean sub-pixel symmetry
+            ucx = 0.5 * (mcx + rcx) + x0
+            ucy = 0.5 * (mcy + rcy) + y0
+            dist_mm = math.hypot(ucx - cx, ucy - cy) / ppm
+            if dist_mm > s_mm * 0.92:
+                continue
+            # Local boundary contrast between pocket interior and immediate rim
+            pad_r = k_rim + 2
+            px0, py0 = max(0, bx - pad_r), max(0, by - pad_r)
+            px1, py1 = min(rw, bx + bw0 + pad_r), min(rh, by + bh0 + pad_r)
+            pm = np.zeros((py1 - py0, px1 - px0), dtype=np.uint8)
+            cv2.drawContours(pm, [c - np.array([[[px0, py0]]])], -1, 255, -1)
+            rim = cv2.subtract(cv2.dilate(pm, ker_rim), pm)
+            in_px = roi[py0:py1, px0:px1][pm > 0]
+            out_px = roi[py0:py1, px0:px1][rim > 0]
+            if in_px.size < 8 or out_px.size < 8:
+                continue
+            contrast = abs(float(in_px.mean()) - float(out_px.mean()))
+            if contrast < 10.0:
+                continue
+            # Reject / strongly penalise EIA-481 round sprocket holes (~1.5 mm diameter, round, off-centre)
+            is_sprocket = (circ >= 0.80 and 1.15 <= s_min <= 1.85 and (s_max / max(1e-3, s_min)) <= 1.22 and dist_mm >= 1.2)
+            # Prefer clean rectangular pockets close to crosshair with strong contrast
+            mode_w = 0.82 if mname == "edge" else (0.95 if mname == "dark_local" else 1.05)
+            shape_w = min(1.0, rect_fill / 0.84) * (0.14 if is_sprocket else 1.0)
+            prox_w = math.exp(-dist_mm / 2.8)
+            # Mild size bonus for typical SMD pockets/parts (0.6..8 mm) over tiny noise specks
+            size_w = 1.0 if s_max >= 0.7 else 0.72
+            score = contrast * shape_w * prox_w * mode_w * size_w
+            box_raw = cv2.boxPoints(rect)
+            box_prev = [[round(float((pt[0] + x0 - cx) / scale), 1), round(float((pt[1] + y0 - cy) / scale), 1)] for pt in box_raw]
+            cand = {
+                "detected": True,
+                "kind": "pocket",
+                "dx_px": round(float((ucx - cx) / scale), 2),
+                "dy_px": round(float((ucy - cy) / scale), 2),
+                "dist_mm": round(float(dist_mm), 3),
+                "w_mm": round(float(w_mm), 2),
+                "h_mm": round(float(h_mm), 2),
+                "angle_deg": round(float(ang), 1),
+                "contrast": round(float(contrast), 1),
+                "rect_fill": round(float(rect_fill), 3),
+                "circularity": round(float(circ), 3),
+                "is_sprocket": bool(is_sprocket),
+                "mode": mname,
+                "score": round(float(score), 2),
+                "box_px": box_prev,
+                "full_res": bool(raw is not None),
+            }
+            if best is None or score > best[0]:
+                best = (score, cand)
+
+    if best is None:
+        return {"detected": False, "reason": "not_found", "full_res": bool(raw is not None)}
+    return best[1]
+
+
+def detect_tip_wide(gray, max_r_frac=0.44):
+    """Wide full-frame nozzle tip finder on the bottom camera (1280x1024 raw).
+    Covers ~+-14 mm around centre (4x wider than the zoomed 400x320 overlay) so power-on
+    home drift is acquired in a single frame without jumping to a neighbour nozzle (22 mm away).
+    Returns (dx_raw, dy_raw) in raw frame pixels from frame centre ((w-1)/2, (h-1)/2)."""
+    if gray is None or gray.ndim != 2:
+        return {"detected": False, "reason": "no_image"}
+    h, w = gray.shape[:2]
+    if h < 128 or w < 128:
+        return {"detected": False, "reason": "image_too_small"}
+    cx, cy = 0.5 * (w - 1), 0.5 * (h - 1)
+    max_dist = float(min(w, h)) * float(max_r_frac)
+    sc = w / 1280.0
+    blur = cv2.GaussianBlur(gray, (5, 5), 1.3)
+    lo_area, hi_area = 180.0 * sc * sc, 26000.0 * sc * sc
+    max_rad = 95.0 * sc
+
+    best = None  # (prio, dist, fx, fy, rad, has_bore)
+    for thr_mode in ("otsu", "p92", "p80"):
+        if thr_mode == "otsu":
+            t_val, bw = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+            if t_val < 20:
+                continue
+        elif thr_mode == "p92":
+            t_val = float(np.percentile(blur, 92))
+            if t_val < 30:
+                continue
+            _, bw = cv2.threshold(blur, t_val, 255, cv2.THRESH_BINARY)
+        else:
+            t_val = float(np.percentile(blur, 80))
+            if t_val < 25:
+                continue
+            _, bw = cv2.threshold(blur, t_val, 255, cv2.THRESH_BINARY)
+        cnts, hier = cv2.findContours(bw, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+        if not cnts or hier is None:
+            continue
+        ha = hier[0]
+        for idx, c in enumerate(cnts):
+            depth = 0
+            par = ha[idx][3]
+            while par != -1:
+                depth += 1
+                par = ha[par][3]
+            if (depth % 2) != 0:
+                continue
+            area = cv2.contourArea(c)
+            if not (lo_area <= area <= hi_area):
+                continue
+            bx0, by0, bw0, bh0 = cv2.boundingRect(c)
+            if bx0 <= 3 or by0 <= 3 or (bx0 + bw0) >= (w - 3) or (by0 + bh0) >= (h - 3):
+                continue
+            per = cv2.arcLength(c, True)
+            if per <= 0:
+                continue
+            circ = 4.0 * math.pi * area / (per * per)
+            if circ < 0.62:
+                continue
+            M = cv2.moments(c)
+            if M["m00"] <= 0:
+                continue
+            fx, fy = M["m10"] / M["m00"], M["m01"] / M["m00"]
+            dist = float(math.hypot(fx - cx, fy - cy))
+            if dist > max_dist:
+                continue
+            (_, _), rad = cv2.minEnclosingCircle(c)
+            if rad > max_rad or rad < 4.5 * sc:
+                continue
+            bore = None
+            ch = ha[idx][2]
+            while ch != -1:
+                hc = cnts[ch]
+                harea = cv2.contourArea(hc)
+                hper = cv2.arcLength(hc, True)
+                hcirc = (4.0 * math.pi * harea / (hper * hper)) if hper > 0 else 0.0
+                if harea >= 14.0 * sc * sc and hcirc >= 0.55:
+                    hM = cv2.moments(hc)
+                    if hM["m00"] > 0:
+                        hx, hy = hM["m10"] / hM["m00"], hM["m01"] / hM["m00"]
+                        if math.hypot(hx - fx, hy - fy) < max(6.0 * sc, 0.45 * rad):
+                            bore = (hx, hy, hcirc)
+                ch = ha[ch][0]
+            if depth >= 2 and bore is not None:
+                prio = 0
+            elif depth >= 2 or bore is not None:
+                prio = 1
+            else:
+                prio = 2
+            use_x, use_y = (bore[0], bore[1]) if (bore is not None and bore[2] >= 0.70) else (fx, fy)
+            cand = (prio, dist, use_x, use_y, float(rad), bore is not None)
+            if best is None or (cand[0], cand[1]) < (best[0], best[1]):
+                best = cand
+        if best is not None and best[0] == 0:
+            break
+
+    if best is None:
+        return {"detected": False, "reason": "not_found", "w": w, "h": h}
+    prio, dist, ux, uy, rad, has_bore = best
+    return {
+        "detected": True,
+        "dx_raw": round(float(ux - cx), 2),
+        "dy_raw": round(float(uy - cy), 2),
+        "dist_px": round(float(dist), 1),
+        "radius_px": round(float(rad), 1),
+        "prio": int(prio),
+        "has_bore": bool(has_bore),
+        "w": w, "h": h,
+    }
+
+
+def _render_top_view(src_gray, zoom=1.0, mk=None):
+    """Render 960x640 top-camera BGR frame with optional lossless 6MP digital zoom (1x..8x) and scaled overlays."""
+    z = max(1.0, min(8.0, float(zoom or 1.0)))
+    h, w = src_gray.shape[:2]
+    if z > 1.01:
+        cw_c = max(120, int(round(w / z)))
+        ch_c = max(80, int(round(h / z)))
+        x0 = max(0, (w - cw_c) // 2)
+        y0 = max(0, (h - ch_c) // 2)
+        crop = src_gray[y0:y0 + ch_c, x0:x0 + cw_c]
+        view = cv2.resize(crop, (960, 640), interpolation=cv2.INTER_LINEAR)
+    elif w != 960 or h != 640:
+        view = cv2.resize(src_gray, (960, 640), interpolation=cv2.INTER_LINEAR)
+    else:
+        view = src_gray
+    color_img = cv2.cvtColor(view, cv2.COLOR_GRAY2BGR)
+    ch, cw = color_img.shape[:2]
+    cx, cy = cw // 2, ch // 2
+    if isinstance(mk, dict) and mk.get("detected") and time.time() - mk.get("t", 0.0) < (2.5 if mk.get("kind") in ("pocket", "part_pads") else 1.5):
+        mx, my = int(round(cx + mk["dx_px"] * z)), int(round(cy + mk["dy_px"] * z))
+        if mk.get("kind") == "pocket":
+            col = (255, 255, 0)
+            box = mk.get("box_px")
+            if isinstance(box, list) and len(box) == 4:
+                pts_b = np.array([[int(round(cx + p[0] * z)), int(round(cy + p[1] * z))] for p in box], dtype=np.int32)
+                cv2.polylines(color_img, [pts_b], True, col, 2)
+            cv2.drawMarker(color_img, (mx, my), (0, 255, 255), cv2.MARKER_CROSS, 20, 2)
+            cv2.line(color_img, (cx, cy), (mx, my), (0, 200, 255), 1)
+        elif mk.get("kind") == "part_pads":
+            pads_p = mk.get("pads_px")
+            if isinstance(pads_p, list) and pads_p:
+                pad_r_draw = max(3, min(10, int(round(4 * math.sqrt(z))))) if len(pads_p) > 10 else max(6, min(18, int(round(6 * math.sqrt(z)))))
+                pts_p = [(int(round(cx + pp[0] * z)), int(round(cy + pp[1] * z))) for pp in pads_p]
+                for px_i, py_i in pts_p:
+                    cv2.circle(color_img, (px_i, py_i), pad_r_draw, (80, 255, 80), 1 if len(pts_p) > 10 else 2)
+                if len(pts_p) == 2:
+                    cv2.line(color_img, pts_p[0], pts_p[1], (80, 255, 80), 1)
+                elif len(pts_p) == 3:
+                    cv2.polylines(color_img, [np.array(pts_p, dtype=np.int32)], True, (80, 255, 80), 1)
+            cv2.drawMarker(color_img, (mx, my), (0, 255, 160), cv2.MARKER_CROSS, 24, 2)
+            cv2.line(color_img, (cx, cy), (mx, my), (0, 220, 120), 1)
+        else:
+            col = (255, 220, 0) if mk.get("kind") == "fiducial" else (0, 0, 255)
+            cv2.circle(color_img, (mx, my), max(4, int(round(mk.get("r_px", 10) * z))), col, 2)
+            cv2.drawMarker(color_img, (mx, my), col, cv2.MARKER_CROSS, 16, 2)
+
+    # Top camera crosshair
+    cv2.line(color_img, (cx, 0), (cx, ch), (0, 255, 120), 1)
+    cv2.line(color_img, (0, cy), (cw, cy), (0, 255, 120), 1)
+    cv2.circle(color_img, (cx, cy), 20, (0, 255, 120), 1)
+    cv2.circle(color_img, (cx, cy), 40, (0, 200, 255), 1)
+    if z > 1.01:
+        tag = f"ZOOM {z:.0f}x (6MP)" if abs(z - round(z)) < 0.05 else f"ZOOM {z:.1f}x (6MP)"
+        cv2.rectangle(color_img, (10, 10), (195, 38), (15, 20, 28), -1)
+        cv2.rectangle(color_img, (10, 10), (195, 38), (80, 255, 140), 1)
+        cv2.putText(color_img, tag, (18, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (80, 255, 140), 2)
+    return color_img
+
+
+def _pkg_pad_footprint(pkg, rot_deg=0.0, axis_shift_deg=0.0, for_closeup=False):
+    """Return (kind, offsets_mm) in board coordinates relative to the component centre.
+    kind is 'pair' (2 opposing pads straddling a dark gap), 'multi' (3+ pads), or 'center' (cluster fallback).
+    for_closeup=True enables dense large-module LGA/thermal arrays (e.g. EC800M) for 6MP single-part alignment
+    without affecting low-res whole-board mosaic polishing."""
+    s = str(pkg or "").strip().upper()
+    if not s:
+        return "center", [(0.0, 0.0)]
+    a = math.radians(float(rot_deg or 0.0) + float(axis_shift_deg or 0.0))
+    ca, sa = math.cos(a), math.sin(a)
+
+    def _rot(dx, dy):
+        return (dx * ca - dy * sa, dx * sa + dy * ca)
+
+    # Standard 2-terminal SMD half-pitch (centre-to-pad-centre, mm)
+    two_pad = (
+        ("0201", 0.35), ("0402", 0.60), ("0603", 0.90), ("0805", 1.08),
+        ("1206", 1.55), ("1210", 1.55), ("2010", 2.40), ("2512", 3.00),
+        ("SOD-323", 1.05), ("SOD323", 1.05), ("SOD-123", 1.65), ("SOD123", 1.65),
+        ("SMA", 2.00), ("SMB", 2.15), ("SMC", 3.30),
+        ("IND-5X5", 1.90), ("HDR-1X2", 1.00),
+    )
+    for key, d in two_pad:
+        if key in s:
+            return "pair", [_rot(-d, 0.0), _rot(d, 0.0)]
+    if "BTN-4MM" in s or ("BTN" in s and "4MM" in s):
+        return "multi", [_rot(-2.1, -1.6), _rot(-2.1, 1.6), _rot(2.1, -1.6), _rot(2.1, 1.6)]
+    if "UFL" in s or "U.FL" in s or "IPEX" in s:
+        # Real Hirose U.FL-R-SMT-1 3-pad RF receptacle (verified from Gerber: 2.95 x 1.52 mm)
+        return "multi", [_rot(-1.48, -0.76), _rot(1.48, -0.76), _rot(0.0, 0.76)]
+    if "SOT-23-5" in s or "SOT23-5" in s or "TSOT-23-5" in s or "SOT-23-6" in s or "SOT23-6" in s:
+        return "multi", [_rot(-0.95, -1.05), _rot(0.0, -1.05), _rot(0.95, -1.05), _rot(-0.95, 1.05), _rot(0.95, 1.05)]
+    if "SOT-323" in s or "SOT323" in s or "SC-70" in s or "SC70" in s:
+        return "multi", [_rot(-0.65, -0.80), _rot(0.65, -0.80), _rot(0.0, 0.80)]
+    if "SOT-89" in s or "SOT89" in s:
+        return "multi", [_rot(-1.50, -1.65), _rot(0.0, -1.65), _rot(1.50, -1.65), _rot(0.0, 1.50)]
+    if "SOT-223" in s or "SOT223" in s:
+        return "multi", [_rot(-2.30, -3.15), _rot(0.0, -3.15), _rot(2.30, -3.15), _rot(0.0, 3.15)]
+    if "TO-252" in s or "DPAK" in s:
+        return "multi", [_rot(-2.28, -4.40), _rot(2.28, -4.40), _rot(0.0, 1.60)]
+    if "SOT-23" in s or "SOT23" in s:
+        return "multi", [_rot(-0.95, -1.05), _rot(0.95, -1.05), _rot(0.0, 1.05)]
+    if "SOIC" in s or "DDA" in s or "SOP-8" in s or "SOP8" in s:
+        pts_m = [_rot(0.0, 0.0)]
+        for k in (-1.905, -0.635, 0.635, 1.905):
+            pts_m.append(_rot(k, -2.70))
+            pts_m.append(_rot(k, 2.70))
+        return "multi", pts_m
+    if for_closeup and ("EC800" in s or "LTE-" in s):
+        # Exact symmetric 52-pad inner thermal/LGA grid of Quectel EC800M-CN (verified from Gerber, centre=(0,0))
+        pts_m = []
+        for xk in (-0.9, 0.9):
+            for yk in (-1.8, 0.0, 1.8):
+                pts_m.append(_rot(xk, yk))
+        for xk in (-3.2, 3.2):
+            for yk in (-4.2, -3.0, -1.8, -0.6, 0.6, 1.8, 3.0, 4.2):
+                pts_m.append(_rot(xk, yk))
+        for xk in (-5.0, 5.0):
+            for yk in (-4.8, -3.6, -2.4, -1.2, 0.0, 1.2, 2.4, 3.6, 4.8):
+                pts_m.append(_rot(xk, yk))
+        for yk in (-5.95, 5.95):
+            for xk in (-3.6, -2.4, -1.2, 1.2, 2.4, 3.6):
+                pts_m.append(_rot(xk, yk))
+        return "multi", pts_m
+    return "center", [(0.0, 0.0)]
+
+
+def detect_part_pads_6mp(
+    gray, raw=None, pkg="C_0402", rot_deg=0.0,
+    bx=(0.0, -1.0), by=(-1.0, 0.0),
+    cam_xx=-17.5, cam_xy=0.0, cam_yx=0.0, cam_yy=-17.9,
+    search_mm=3.5, axis_auto=True,
+):
+    """Close-up 6MP SMD pad-pair / footprint centre detector for direct board-to-CAD alignment.
+    Finds the exact symmetric centre between opposing bright copper pads (with a dark soldermask gap
+    at the centre), rejecting LED glare rings and lone vias. Returns preview-pixel offsets (dx_px, dy_px)."""
+    src = raw if (raw is not None and raw.ndim == 2 and raw.shape[1] >= 960) else gray
+    if src is None or src.ndim != 2 or src.size == 0:
+        return {"detected": False, "reason": "no_frame"}
+    sh, sw = src.shape[:2]
+    scale_raw = float(sw) / 960.0
+    cx_src, cy_src = sw * 0.5, sh * 0.5
+
+    ppm_prev = 0.5 * (math.hypot(cam_xx, cam_xy) + math.hypot(cam_yx, cam_yy))
+    if not math.isfinite(ppm_prev) or ppm_prev < 2.0 or ppm_prev > 120.0:
+        return {"detected": False, "reason": "bad_scale"}
+    ppm_raw = ppm_prev * scale_raw
+    s_mm = max(1.0, min(6.5, float(search_mm)))
+
+    kind0, offs0 = _pkg_pad_footprint(pkg, rot_deg, 0.0, for_closeup=True)
+    is_dense_array = (kind0 == "multi" and len(offs0) >= 12)
+    pad_r_mm = max((math.hypot(ox, oy) for ox, oy in offs0), default=0.8)
+    if kind0 == "center":
+        pad_r_mm = 1.6
+
+    # Crop generous ROI around image centre and work at ~16 px/mm (62 um/px) for fast glare-free top-hat + sub-pixel polish
+    half_roi_px = int(round((s_mm + min(pad_r_mm, 10.0) + 2.2) * ppm_raw))
+    x0 = max(0, int(round(cx_src)) - half_roi_px)
+    y0 = max(0, int(round(cy_src)) - half_roi_px)
+    x1 = min(sw, int(round(cx_src)) + half_roi_px)
+    y1 = min(sh, int(round(cy_src)) + half_roi_px)
+    roi_raw = src[y0:y1, x0:x1]
+    if roi_raw.shape[0] < 40 or roi_raw.shape[1] < 40:
+        return {"detected": False, "reason": "roi_small"}
+
+    ppm_w = min(ppm_raw, 12.0 if is_dense_array else 16.0)
+    ds = ppm_w / ppm_raw
+    if ds < 0.99:
+        nw_r = max(32, int(round(roi_raw.shape[1] * ds)))
+        nh_r = max(32, int(round(roi_raw.shape[0] * ds)))
+        roi = cv2.resize(roi_raw, (nw_r, nh_r), interpolation=cv2.INTER_AREA)
+    else:
+        roi = roi_raw
+    rh, rw = roi.shape[:2]
+    ds_x = float(rw) / float(roi_raw.shape[1])
+    ds_y = float(rh) / float(roi_raw.shape[0])
+    rcx = (cx_src - x0 + 0.5) * ds_x - 0.5
+    rcy = (cy_src - y0 + 0.5) * ds_y - 0.5
+    ppm_w = 0.5 * (ds_x + ds_y) * ppm_raw
+    sc_wx = scale_raw * ds_x
+    sc_wy = scale_raw * ds_y
+
+    # Glare-proof local top-hat: kernel passes copper pads (0.5..2.5 mm) while completely stripping ~15 mm LED glare rings!
+    k_mm = 2.6 if is_dense_array else max(2.2, min(4.8, 2.3 * pad_r_mm))
+    k_px = max(5, int(round(k_mm * ppm_w)) | 1)
+    th = cv2.morphologyEx(roi, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_px, k_px))).astype(np.float32)
+    thr = float(np.percentile(th, 82))
+    nz = th[th > thr]
+    if nz.size < 20:
+        return {"detected": False, "reason": "low_contrast"}
+    med = float(np.median(nz))
+    mad = float(np.median(np.abs(nz - med))) + 1e-3
+    E_raw = np.maximum(0.0, (th - thr) / max(8.0, 2.5 * mad))
+    E_p = cv2.GaussianBlur(np.tanh(E_raw * 0.85), (0, 0), max(0.8, 0.14 * ppm_w))
+
+    # Map board offsets (ox_b, oy_b) -> working ROI image offsets (du_w, dv_w).
+    # Verified sign: a feature at (+dx_m, +dy_m) in machine mm sits at -(J @ [dx_m, dy_m]) in image pixels.
+    J00, J01 = cam_xx * sc_wx, cam_yx * sc_wx
+    J10, J11 = cam_xy * sc_wy, cam_yy * sc_wy
+    bx0, bx1 = float(bx[0]), float(bx[1])
+    by0, by1 = float(by[0]), float(by[1])
+
+    def _board_to_img_w(ox_b, oy_b):
+        dx_m = ox_b * bx0 + oy_b * by0
+        dy_m = ox_b * bx1 + oy_b * by1
+        return -(dx_m * J00 + dy_m * J01), -(dx_m * J10 + dy_m * J11)
+
+    def _sample_p(u, v):
+        if u < 0.0 or v < 0.0 or u >= rw - 1.0 or v >= rh - 1.0:
+            return 0.0
+        ui, vi = int(u), int(v)
+        du, dv = u - ui, v - vi
+        return float(
+            E_p[vi, ui] * (1.0 - du) * (1.0 - dv)
+            + E_p[vi, ui + 1] * du * (1.0 - dv)
+            + E_p[vi + 1, ui] * (1.0 - du) * dv
+            + E_p[vi + 1, ui + 1] * du * dv
+        )
+
+    # Generic cluster fallback for custom/unknown footprints (finds copper pad group centre near crosshair)
+    if kind0 == "center":
+        bw_c = (E_raw >= 1.2).astype(np.uint8)
+        kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, int(round(0.45 * ppm_w)) | 1),) * 2)
+        bw_c = cv2.morphologyEx(bw_c, cv2.MORPH_OPEN, kern)
+        nlab, labels, stats, cents_c = cv2.connectedComponentsWithStats(bw_c)
+        min_a = max(4, int(round((0.18 * ppm_w) ** 2)))
+        max_a = int(round((4.5 * ppm_w) ** 2))
+        sel = []
+        for lb in range(1, nlab):
+            a_px = int(stats[lb, cv2.CC_STAT_AREA])
+            if a_px < min_a or a_px > max_a:
+                continue
+            cu, cv_ = float(cents_c[lb][0]), float(cents_c[lb][1])
+            dm = math.hypot(cu - rcx, cv_ - rcy) / ppm_w
+            if dm <= s_mm:
+                sel.append((cu, cv_, dm, a_px))
+        if not sel:
+            return {"detected": False, "reason": "not_found", "pkg": str(pkg or "")}
+        # Anchor on nearest bright pad cluster and group sibling pads within 3.2 mm
+        sel.sort(key=lambda t: t[2])
+        au, av = sel[0][0], sel[0][1]
+        grp = [t for t in sel if math.hypot(t[0] - au, t[1] - av) / ppm_w <= 3.6]
+        uc = 0.5 * (min(t[0] for t in grp) + max(t[0] for t in grp))
+        vc = 0.5 * (min(t[1] for t in grp) + max(t[1] for t in grp))
+        dist_mm = math.hypot(uc - rcx, vc - rcy) / ppm_w
+        if dist_mm > s_mm:
+            return {"detected": False, "reason": "not_found", "pkg": str(pkg or "")}
+        dx_prev = (uc - rcx) / sc_wx
+        dy_prev = (vc - rcy) / sc_wy
+        pads_prev = [[round(float((t[0] - rcx) / sc_wx), 1), round(float((t[1] - rcy) / sc_wy), 1)] for t in grp[:12]]
+        return {
+            "detected": True,
+            "kind": "part_pads",
+            "dx_px": round(float(dx_prev), 2),
+            "dy_px": round(float(dy_prev), 2),
+            "dist_mm": round(float(dist_mm), 3),
+            "p1_e": 1.0, "p2_e": 1.0, "center_e": 0.0,
+            "score": round(float(len(grp)), 3),
+            "axis_shift_deg": 0.0,
+            "pads_px": pads_prev,
+            "pkg": str(pkg or ""),
+            "full_res": bool(raw is not None),
+        }
+
+    # For asymmetric 3-pin / multi-pad packages (SOT-23, U.FL, SOT-23-5, etc.), search all 4 right-angle rotations!
+    # Symmetric dense LGA/BGA arrays (EC800M) only need (0, 90) degrees.
+    if axis_auto:
+        axis_list = (0.0, 90.0) if (kind0 == "pair" or is_dense_array) else (0.0, 90.0, 180.0, 270.0)
+    else:
+        axis_list = (0.0,)
+    best = None
+
+    for ax_sh in axis_list:
+        kind, offs = _pkg_pad_footprint(pkg, rot_deg, ax_sh, for_closeup=True)
+        pads_w = [_board_to_img_w(ox, oy) for ox, oy in offs]
+        max_r_w = max((math.hypot(u, v) for u, v in pads_w), default=8.0)
+        pad_disk_r = max(2, int(round((0.40 if is_dense_array else max(0.22, min(0.65, 0.38 * min(pad_r_mm, 2.2)))) * ppm_w)))
+        half_t = int(math.ceil(max_r_w)) + pad_disk_r + 3
+        tsize = 2 * half_t + 1
+        if tsize >= min(rh, rw) - 4:
+            continue
+
+        T = np.zeros((tsize, tsize), dtype=np.float32)
+        for pu, pv in pads_w:
+            cv2.circle(T, (int(round(half_t + pu)), int(round(half_t + pv))), pad_disk_r, 1.0, -1)
+        if kind == "pair":
+            gap_r = max(2, int(round(max(0.18, min(0.55, 0.34 * pad_r_mm)) * ppm_w)))
+            cv2.circle(T, (half_t, half_t), gap_r, -0.75, -1)
+        elif not any(math.hypot(pu, pv) < 0.35 * ppm_w for pu, pv in pads_w):
+            # Multi-pad packages without a centre thermal pad have dark soldermask at the centre
+            gap_r = max(2, int(round(max(0.20, min(0.55, 0.28 * min(pad_r_mm, 2.5))) * ppm_w)))
+            cv2.circle(T, (half_t, half_t), gap_r, -0.55, -1)
+        T = cv2.GaussianBlur(T, (0, 0), max(0.8, 0.14 * ppm_w))
+        tnorm = float(np.sqrt(np.sum(T * T))) + 1e-6
+        rmap = cv2.matchTemplate(E_p, T, cv2.TM_CCORR) / tnorm
+        mh_r, mw_r = rmap.shape[:2]
+
+        # Extract top 10 well-separated peaks inside search_mm
+        work = rmap.copy()
+        sup_r = max(4, int(round(max(0.55, 0.75 * min(pad_r_mm, 2.5)) * ppm_w)))
+        peaks = []
+        for _ in range(10):
+            _, pv_max, _, ploc = cv2.minMaxLoc(work)
+            if pv_max <= 0.05:
+                break
+            lx, ly = int(ploc[0]), int(ploc[1])
+            work[max(0, ly - sup_r):min(mh_r, ly + sup_r + 1), max(0, lx - sup_r):min(mw_r, lx + sup_r + 1)] = -1e9
+            uc, vc = float(lx + half_t), float(ly + half_t)
+            dist_mm = math.hypot(uc - rcx, vc - rcy) / ppm_w
+            if dist_mm <= s_mm:
+                peaks.append((uc, vc, dist_mm))
+
+        has_ctr_pad = any(math.hypot(pu, pv) < 0.35 * ppm_w for pu, pv in pads_w)
+
+        def _eval_center(uc, vc):
+            if kind == "pair":
+                e1 = _sample_p(uc + pads_w[0][0], vc + pads_w[0][1])
+                e2 = _sample_p(uc + pads_w[1][0], vc + pads_w[1][1])
+                ec = _sample_p(uc, vc)
+                # Require BOTH pads bright, reasonably balanced, and centre darker than pads
+                if e1 < 0.22 or e2 < 0.22:
+                    return None
+                if min(e1, e2) < 0.35 * max(e1, e2):
+                    return None
+                if ec > 0.80 * min(e1, e2):
+                    return None
+                raw_sc = math.sqrt(e1 * e2) + 0.25 * (e1 + e2) - 0.50 * ec
+                return raw_sc, e1, e2, ec
+            else:
+                vals = [_sample_p(uc + pu, vc + pv) for pu, pv in pads_w]
+                ec = _sample_p(uc, vc)
+                if len(vals) == 3:
+                    # 3-pin package (SOT-23, U.FL, SOT-323, TO-252): require ALL 3 pads clearly bright and balanced!
+                    if min(vals) < 0.18 or max(vals) < 0.26:
+                        return None
+                    if min(vals) < 0.25 * max(vals):
+                        return None
+                    mean_v = sum(vals) / 3.0
+                    if not has_ctr_pad and ec > 0.85 * mean_v:
+                        return None
+                    geo = (vals[0] * vals[1] * vals[2]) ** (1.0 / 3.0)
+                    raw_sc = geo + 0.30 * mean_v - (0.35 * ec if not has_ctr_pad else 0.0)
+                    return raw_sc, min(vals), max(vals), ec
+                hits_m = sum(1 for v in vals if v >= 0.20)
+                min_hits = max(6, int(math.ceil(0.45 * len(vals)))) if is_dense_array else max(2, int(math.ceil(0.60 * len(vals))))
+                if hits_m < min_hits:
+                    return None
+                mean_v = sum(vals) / max(1, len(vals))
+                raw_sc = mean_v - (0.25 * ec if (not has_ctr_pad and not is_dense_array) else 0.0)
+                return raw_sc, min(vals), max(vals), ec
+
+        # Gentle preference for standard rot+0 deg over rotated orientations when scores tie
+        ax_pref = 1.0 if abs(ax_sh) < 1e-3 else 0.90
+        for uc0, vc0, d0 in peaks:
+            ev0 = _eval_center(uc0, vc0)
+            if ev0 is None:
+                continue
+            # Continuous sub-pixel polish directly on E_p (<0.05 px = <3 um)
+            uc, vc = uc0, vc0
+            best_raw = ev0[0]
+            for stp in (0.6, 0.2, 0.06):
+                for _ in range(5):
+                    imp = False
+                    for du, dv in ((-stp, 0.0), (stp, 0.0), (0.0, -stp), (0.0, stp)):
+                        ev = _eval_center(uc + du, vc + dv)
+                        if ev is not None and ev[0] > best_raw + 1e-5:
+                            best_raw = ev[0]
+                            uc, vc = uc + du, vc + dv
+                            imp = True
+                    if not imp:
+                        break
+            ev_f = _eval_center(uc, vc)
+            if ev_f is None:
+                continue
+            # Unclipped connected-component pad-blob centroid refinement for BOTH 2-pad and 3+/multi-pad packages (<20 um!)
+            rad_mm = 0.65 if is_dense_array else max(0.55, min(3.8, (2.1 if pad_r_mm >= 1.6 else 1.45) * min(pad_r_mm, 2.2)))
+            rad_c = max(4, int(round(rad_mm * ppm_w)))
+            sr = max(2, int(round((0.35 if is_dense_array else max(0.24, 0.34 * min(pad_r_mm, 2.0))) * ppm_w)))
+            shifts_u, shifts_v = [], []
+            for pu, pv in pads_w:
+                cx0 = int(round(uc + pu))
+                cy0 = int(round(vc + pv))
+                xa, xb = max(0, cx0 - rad_c), min(rw, cx0 + rad_c + 1)
+                ya, yb = max(0, cy0 - rad_c), min(rh, cy0 + rad_c + 1)
+                patch = E_raw[ya:yb, xa:xb]
+                if patch.size == 0:
+                    continue
+                sxa, sxb = max(0, (cx0 - xa) - sr), min(patch.shape[1], (cx0 - xa) + sr + 1)
+                sya, syb = max(0, (cy0 - ya) - sr), min(patch.shape[0], (cy0 - ya) + sr + 1)
+                sub_p = patch[sya:syb, sxa:sxb]
+                if sub_p.size == 0:
+                    continue
+                pmax = float(sub_p.max())
+                if pmax <= 0.15:
+                    continue
+                py_loc, px_loc = np.unravel_index(int(np.argmax(sub_p)), sub_p.shape)
+                seed_x, seed_y = sxa + int(px_loc), sya + int(py_loc)
+                bw = (patch >= 0.48 * pmax).astype(np.uint8)
+                nlab, labels = cv2.connectedComponents(bw)
+                lbl = int(labels[seed_y, seed_x])
+                if lbl <= 0:
+                    continue
+                mask_c = (labels == lbl)
+                w_p = patch[mask_c]
+                ys_c, xs_c = np.nonzero(mask_c)
+                wsum = float(w_p.sum())
+                if wsum <= 1e-6:
+                    continue
+                bc_u = float(xa + (xs_c * w_p).sum() / wsum)
+                bc_v = float(ya + (ys_c * w_p).sum() / wsum)
+                shifts_u.append(bc_u - (uc + pu))
+                shifts_v.append(bc_v - (vc + pv))
+            if kind == "pair" and len(shifts_u) == 2:
+                du_ref = 0.5 * (shifts_u[0] + shifts_u[1])
+                dv_ref = 0.5 * (shifts_v[0] + shifts_v[1])
+                if math.hypot(du_ref, dv_ref) <= max(0.55, 1.55 * pad_r_mm) * ppm_w:
+                    uc += du_ref
+                    vc += dv_ref
+            elif kind == "multi" and len(shifts_u) >= (max(6, int(math.ceil(0.45 * len(pads_w)))) if is_dense_array else max(2, int(math.ceil(0.60 * len(pads_w))))):
+                du_ref = float(np.median(shifts_u))
+                dv_ref = float(np.median(shifts_v))
+                if math.hypot(du_ref, dv_ref) <= max(0.55, 1.2 * min(pad_r_mm, 2.2)) * ppm_w:
+                    uc += du_ref
+                    vc += dv_ref
+            dist_mm = math.hypot(uc - rcx, vc - rcy) / ppm_w
+            if dist_mm > s_mm:
+                continue
+            # Proximity prior prevents jumping to an adjacent identical resistor 4 mm away
+            rank = ev_f[0] * math.exp(-dist_mm / 4.2) * ax_pref
+            if best is None or rank > best[0]:
+                dx_prev = (uc - rcx) / sc_wx
+                dy_prev = (vc - rcy) / sc_wy
+                pads_prev = [[round(float(dx_prev + pu / sc_wx), 1), round(float(dy_prev + pv / sc_wy), 1)] for pu, pv in pads_w[:32]]
+                best = (rank, {
+                    "detected": True,
+                    "kind": "part_pads",
+                    "dx_px": round(float(dx_prev), 2),
+                    "dy_px": round(float(dy_prev), 2),
+                    "dist_mm": round(float(dist_mm), 3),
+                    "p1_e": round(float(ev_f[1]), 3),
+                    "p2_e": round(float(ev_f[2]), 3),
+                    "center_e": round(float(ev_f[3]), 3),
+                    "score": round(float(ev_f[0]), 3),
+                    "axis_shift_deg": float(ax_sh),
+                    "pads_px": pads_prev,
+                    "pkg": str(pkg or ""),
+                    "full_res": bool(raw is not None),
+                })
+
+    if best is None:
+        return {"detected": False, "reason": "not_found", "pkg": str(pkg or "")}
+    return best[1]
+
+
+def _match_csv_to_mosaic(canvas, xmin, ymin, ppm, parts=None, sol=None, nom_pts=None, max_tilt_deg=15.0):
+    """Match CSV component coordinates against the stitched top-camera mosaic with continuous board tilt (+-max_tilt_deg).
+    Two modes:
+      - Full mode (parts=[{x,y,s}]): searches all 8 D4 orientations x continuous tilt, detects 1x2 / 2x1 panels along
+        the tilted axis, returns clean orthogonal board_origin + live rigid tilt transform (nx,ny,px,py,cos,sin,theta_deg)
+        and flags wrong CSV files.
+      - Locked per-board mode (nom_pts=[{x,y,s}] in nominalMachine mm across all placed copies): searches continuous tilt
+        [-max_tilt_deg, +max_tilt_deg] (plus 180-deg reversed check) in ~0.15 s and returns the exact rigid shift+tilt
+        for THIS incoming board without altering board_origin or panel."""
+    if canvas is None or canvas.ndim != 2 or canvas.size == 0:
+        return {"ok": False, "matched": False, "reason": "no_scan", "error": "هنوز اسکن برد انجام نشده است."}
+    locked_mode = isinstance(nom_pts, list) and len(nom_pts) > 0
+    raw_in = nom_pts if locked_mode else (parts or [])
+    pts = [(float(p["x"]), float(p["y"]), float(p.get("s", 1.0))) for p in raw_in]
+    if len(pts) < 4:
+        return {"ok": False, "matched": False, "reason": "too_few_parts", "error": "حداقل ۴ قطعه برای تطبیق خودکار لازم است."}
+    max_tilt = max(1.0, min(25.0, float(max_tilt_deg)))
+
+    mh, mw = canvas.shape[:2]
+    valid = canvas > 0
+    if int(valid.sum()) < 400:
+        return {"ok": False, "matched": False, "reason": "empty_scan", "error": "تصویر اسکن برد خالی است."}
+
+    # Restrict ROI to scanned fiducial rectangle (+34 mm margin so inner marks or +-15 deg tilt never clip corners).
+    roi_x0, roi_y0, roi_x1, roi_y1 = 0, 0, mw, mh
+    fid_w, fid_h = None, None
+    tilt_prior = None
+    if isinstance(sol, dict) and isinstance(sol.get("marks"), list) and len(sol["marks"]) >= 2:
+        ms = [m for m in sol["marks"] if isinstance(m, dict) and "x_mm" in m and "y_mm" in m]
+        if len(ms) >= 2:
+            mxs = [float(m["x_mm"]) for m in ms]
+            mys = [float(m["y_mm"]) for m in ms]
+            fw, fh = max(mxs) - min(mxs), max(mys) - min(mys)
+            if fw >= 10.0 and fh >= 10.0:
+                fid_w, fid_h = fw, fh
+                margin = 34.0
+                roi_x0 = max(0, int(math.floor((min(mxs) - margin - xmin) * ppm)))
+                roi_y0 = max(0, int(math.floor((min(mys) - margin - ymin) * ppm)))
+                roi_x1 = min(mw, int(math.ceil((max(mxs) + margin - xmin) * ppm)))
+                roi_y1 = min(mh, int(math.ceil((max(mys) + margin - ymin) * ppm)))
+            dxm = float(ms[1]["x_mm"]) - float(ms[0]["x_mm"])
+            dym = float(ms[1]["y_mm"]) - float(ms[0]["y_mm"])
+            if math.hypot(dxm, dym) >= 10.0:
+                ang0 = ((math.degrees(math.atan2(dym, dxm)) + 45.0) % 90.0) - 45.0
+                if abs(ang0) <= max_tilt:
+                    tilt_prior = ang0
+
+    sub = canvas[roi_y0:roi_y1, roi_x0:roi_x1]
+    sub_v = valid[roi_y0:roi_y1, roi_x0:roi_x1]
+    sh, sw = sub.shape[:2]
+    roi_w_mm, roi_h_mm = sw / ppm, sh / ppm
+    roi_x0_mm = xmin + roi_x0 / ppm
+    roi_y0_mm = ymin + roi_y0 / ppm
+
+    k_th = max(5, int(round(ppm * 2.8)) | 1)
+    tophat = cv2.morphologyEx(sub, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_th, k_th))).astype(np.float32)
+    gx = cv2.Sobel(sub, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(sub, cv2.CV_32F, 0, 1, ksize=3)
+    edge = cv2.magnitude(gx, gy)
+    if int(sub_v.sum()) < 200:
+        return {"ok": False, "matched": False, "reason": "empty_roi"}
+    t_v = tophat[sub_v]
+    e_v = edge[sub_v]
+    t_med = float(np.median(t_v))
+    t_mad = float(np.median(np.abs(t_v - t_med))) * 1.4826
+    e_med = float(np.median(e_v))
+    e_mad = float(np.median(np.abs(e_v - e_med))) * 1.4826
+    t_clean = np.maximum(0.0, tophat - (t_med + 2.5 * t_mad))
+    e_clean = np.maximum(0.0, edge - (e_med + 2.5 * e_mad))
+    p98_t = max(25.0, float(np.percentile(t_clean[sub_v], 98)))
+    p98_e = max(35.0, float(np.percentile(e_clean[sub_v], 98)))
+    raw_e = np.clip(0.65 * (t_clean / p98_t) + 0.35 * (e_clean / p98_e), 0.0, 2.0)
+    sig_e = max(0.8, 0.40 * ppm)
+    smooth_e = cv2.GaussianBlur(raw_e, (0, 0), sig_e)
+    mu = float(smooth_e[sub_v].mean())
+    sd = max(1e-4, float(smooth_e[sub_v].std()))
+    E = np.zeros_like(smooth_e, dtype=np.float32)
+    E[sub_v] = np.clip((smooth_e[sub_v] - mu) / sd, -2.5, 6.0)
+    hit_thr = max(0.30, float(np.percentile(raw_e[sub_v], 90)) + 0.12)
+
+    # Half-resolution energy map for fast coarse continuous-angle search
+    if ppm > 2.2 and sw >= 80 and sh >= 80:
+        ppm_c = ppm * 0.5
+        E_c = cv2.resize(E, (max(16, sw // 2), max(16, sh // 2)), interpolation=cv2.INTER_AREA)
+    else:
+        ppm_c = ppm
+        E_c = E
+
+    # Crisp small-kernel top-hat energy map E_fp that preserves the dark soldermask valley between 2-pad chips
+    # (prevents 1-point centroid templates from sliding +1.1..1.3 mm onto one copper pad!).
+    ks_fp = max(3, int(round(ppm * 1.4)) | 1)
+    th_fp = cv2.morphologyEx(sub, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ks_fp, ks_fp))).astype(np.float32)
+    th_fp_v = th_fp[sub_v]
+    thr_fp = float(np.percentile(th_fp_v, 85))
+    nz_fp = th_fp_v[th_fp_v > thr_fp]
+    med_fp = float(np.median(nz_fp)) if nz_fp.size else 1.0
+    mad_fp = float(np.median(np.abs(nz_fp - med_fp))) + 1e-3 if nz_fp.size else 1.0
+    raw_fp = np.zeros_like(th_fp, dtype=np.float32)
+    raw_fp[sub_v] = np.maximum(0.0, (th_fp[sub_v] - thr_fp) / max(6.0, 2.5 * mad_fp))
+    E_fp = cv2.GaussianBlur(np.tanh(raw_fp * 0.85), (0, 0), max(0.55, 0.20 * ppm))
+
+    def _sample_fp(u, v):
+        u0 = np.floor(u).astype(np.int32)
+        v0 = np.floor(v).astype(np.int32)
+        ok = (u0 >= 0) & (v0 >= 0) & (u0 < sw - 1) & (v0 < sh - 1)
+        out = np.zeros_like(u, dtype=np.float32)
+        if not np.any(ok):
+            return out
+        ui, vi = u0[ok], v0[ok]
+        du = (u[ok] - ui).astype(np.float32)
+        dv = (v[ok] - vi).astype(np.float32)
+        out[ok] = (
+            E_fp[vi, ui] * (1.0 - du) * (1.0 - dv)
+            + E_fp[vi, ui + 1] * du * (1.0 - dv)
+            + E_fp[vi + 1, ui] * (1.0 - du) * dv
+            + E_fp[vi + 1, ui + 1] * du * dv
+        )
+        return out
+
+    def _polish_footprints(build_rel_fn, px0, py0, th0, axis_candidates=(0.0, 90.0)):
+        """Escape 1-pad local optima and lock dead-centre between opposing copper pads using
+        symmetric pair energy sqrt(E(p1)*E(p2)) + 0.25*(E(p1)+E(p2)) - 0.35*E(center)."""
+        best_overall = None
+        for ax_sh in axis_candidates:
+            data_fp = build_rel_fn(ax_sh)
+            if data_fp is None:
+                continue
+            p1x, p1y, p2x, p2y, pcx, pcy, mxa, mya, mwa, n_total = data_fp
+            has_pairs = p1x.size > 0
+            if not has_pairs and mxa.size == 0:
+                continue
+
+            def _fp_score(px, py, deg):
+                rad = math.radians(deg)
+                cs, sn = math.cos(rad), math.sin(rad)
+                sc = 0.0
+                if has_pairs:
+                    e1 = _sample_fp((px + cs * p1x - sn * p1y - roi_x0_mm) * ppm, (py + sn * p1x + cs * p1y - roi_y0_mm) * ppm)
+                    e2 = _sample_fp((px + cs * p2x - sn * p2y - roi_x0_mm) * ppm, (py + sn * p2x + cs * p2y - roi_y0_mm) * ppm)
+                    ec = _sample_fp((px + cs * pcx - sn * pcy - roi_x0_mm) * ppm, (py + sn * pcx + cs * pcy - roi_y0_mm) * ppm)
+                    sc += float(np.sum(np.sqrt(np.maximum(0.0, e1 * e2)) + 0.25 * (e1 + e2) - 0.35 * ec))
+                if mxa.size > 0:
+                    em = _sample_fp((px + cs * mxa - sn * mya - roi_x0_mm) * ppm, (py + sn * mxa + cs * mya - roi_y0_mm) * ppm)
+                    sc += float(np.sum(em * mwa))
+                return sc
+
+            # Local grid +-2.4 mm x +-1.2 deg around Stage-1 peak to jump straight from a single pad into the symmetric centre!
+            best_s = -1e9
+            best_p = (px0, py0, th0)
+            for dth in (-1.2, -0.6, 0.0, 0.6, 1.2):
+                th_try = max(-max_tilt, min(max_tilt, th0 + dth))
+                rad = math.radians(th_try)
+                cs, sn = math.cos(rad), math.sin(rad)
+                if has_pairs:
+                    r1x = cs * p1x - sn * p1y
+                    r1y = sn * p1x + cs * p1y
+                    r2x = cs * p2x - sn * p2y
+                    r2y = sn * p2x + cs * p2y
+                    rcx = cs * pcx - sn * pcy
+                    rcy = sn * pcx + cs * pcy
+                if mxa.size > 0:
+                    rmx = cs * mxa - sn * mya
+                    rmy = sn * mxa + cs * mya
+                for dx in (-2.4, -2.1, -1.8, -1.5, -1.2, -0.9, -0.6, -0.3, 0.0, 0.3, 0.6, 0.9, 1.2, 1.5, 1.8, 2.1, 2.4):
+                    qx = px0 + dx - roi_x0_mm
+                    for dy in (-2.4, -2.1, -1.8, -1.5, -1.2, -0.9, -0.6, -0.3, 0.0, 0.3, 0.6, 0.9, 1.2, 1.5, 1.8, 2.1, 2.4):
+                        qy = py0 + dy - roi_y0_mm
+                        sc = 0.0
+                        if has_pairs:
+                            e1 = _sample_fp((qx + r1x) * ppm, (qy + r1y) * ppm)
+                            e2 = _sample_fp((qx + r2x) * ppm, (qy + r2y) * ppm)
+                            ec = _sample_fp((qx + rcx) * ppm, (qy + rcy) * ppm)
+                            sc += float(np.sum(np.sqrt(np.maximum(0.0, e1 * e2)) + 0.25 * (e1 + e2) - 0.35 * ec))
+                        if mxa.size > 0:
+                            em = _sample_fp((qx + rmx) * ppm, (qy + rmy) * ppm)
+                            sc += float(np.sum(em * mwa))
+                        if sc > best_s:
+                            best_s = sc
+                            best_p = (px0 + dx, py0 + dy, th_try)
+            px_f, py_f, th_f = best_p
+            for sxy, sa in ((0.25, 0.25), (0.08, 0.08), (0.025, 0.025), (0.01, 0.01)):
+                for _ in range(5):
+                    improved = False
+                    for dth in (-sa, sa):
+                        nt = max(-max_tilt, min(max_tilt, th_f + dth))
+                        sc = _fp_score(px_f, py_f, nt)
+                        if sc > best_s + 1e-6:
+                            best_s, th_f, improved = sc, nt, True
+                    for ddx, ddy in ((-sxy, 0.0), (sxy, 0.0), (0.0, -sxy), (0.0, sxy)):
+                        sc = _fp_score(px_f + ddx, py_f + ddy, th_f)
+                        if sc > best_s + 1e-6:
+                            best_s, px_f, py_f, improved = sc, px_f + ddx, py_f + ddy, True
+                    if not improved:
+                        break
+            # Compute pad-based hit count at polished pose
+            rad = math.radians(th_f)
+            cs, sn = math.cos(rad), math.sin(rad)
+            fp_hits = 0
+            if has_pairs:
+                e1 = _sample_fp((px_f + cs * p1x - sn * p1y - roi_x0_mm) * ppm, (py_f + sn * p1x + cs * p1y - roi_y0_mm) * ppm)
+                e2 = _sample_fp((px_f + cs * p2x - sn * p2y - roi_x0_mm) * ppm, (py_f + sn * p2x + cs * p2y - roi_y0_mm) * ppm)
+                fp_hits += int(np.sum(((e1 >= 0.16) & (e2 >= 0.16)) | ((np.maximum(e1, e2) >= 0.32) & (np.minimum(e1, e2) >= 0.08))))
+            cand = {
+                "score": best_s, "px": px_f, "py": py_f, "theta": th_f,
+                "cs": cs, "sn": sn, "axis_shift": ax_sh,
+                "pair_hits": fp_hits, "pair_total": int(p1x.size), "n_total": int(n_total),
+            }
+            if best_overall is None or cand["score"] > best_overall["score"]:
+                best_overall = cand
+        return best_overall
+
+    def _pack_fp_arrays(items_spec):
+        p1x, p1y, p2x, p2y, pcx, pcy = [], [], [], [], [], []
+        mx_l, my_l, mw_l = [], [], []
+        for kind, cx, cy, pads in items_spec:
+            if kind == "pair" and len(pads) == 2:
+                p1x.append(pads[0][0]); p1y.append(pads[0][1])
+                p2x.append(pads[1][0]); p2y.append(pads[1][1])
+                pcx.append(cx); pcy.append(cy)
+            elif kind == "multi" and pads:
+                w = 1.0 / len(pads)
+                for ox, oy in pads:
+                    mx_l.append(ox); my_l.append(oy); mw_l.append(w)
+            else:
+                mx_l.append(cx); my_l.append(cy); mw_l.append(0.35)
+        if len(p1x) < 3:
+            return None
+        return (
+            np.array(p1x, dtype=np.float64), np.array(p1y, dtype=np.float64),
+            np.array(p2x, dtype=np.float64), np.array(p2y, dtype=np.float64),
+            np.array(pcx, dtype=np.float64), np.array(pcy, dtype=np.float64),
+            np.array(mx_l, dtype=np.float64), np.array(my_l, dtype=np.float64),
+            np.array(mw_l, dtype=np.float64), len(items_spec),
+        )
+
+    bxs = [p[0] for p in pts]
+    bys = [p[1] for p in pts]
+    csv_w, csv_h = max(bxs) - min(bxs), max(bys) - min(bys)
+
+    def _rot_flip(u, v, rot, sx, sy):
+        if rot == 90:
+            rx, ry = -v, u
+        elif rot == 180:
+            rx, ry = -u, -v
+        elif rot == 270:
+            rx, ry = v, -u
+        else:
+            rx, ry = u, v
+        return sx * rx, sy * ry
+
+    def _inv_rot_flip(dx, dy, rot, sx, sy):
+        rx, ry = sx * dx, sy * dy
+        if rot == 90:
+            return ry, -rx
+        if rot == 180:
+            return -rx, -ry
+        if rot == 270:
+            return -ry, rx
+        return rx, ry
+
+    def _eval_angle(E_map, map_ppm, rel_pts, theta_deg, sig_t_mm, want_hits=False, want_res=False, center_hint=None, hint_margin_mm=8.0):
+        mh_m, mw_m = E_map.shape[:2]
+        rad = math.radians(theta_deg)
+        cs, sn = math.cos(rad), math.sin(rad)
+        rpts = [(cs * dx - sn * dy, sn * dx + cs * dy, wt) for dx, dy, wt in rel_pts]
+        rx0 = min(p[0] for p in rpts)
+        rx1 = max(p[0] for p in rpts)
+        ry0 = min(p[1] for p in rpts)
+        ry1 = max(p[1] for p in rpts)
+        pad_px = max(3, int(round(1.5 * map_ppm)))
+        tw = int(math.ceil((rx1 - rx0) * map_ppm)) + 2 * pad_px + 2
+        th = int(math.ceil((ry1 - ry0) * map_ppm)) + 2 * pad_px + 2
+        if tw >= mw_m - 2 or th >= mh_m - 2 or tw < 5 or th < 5:
+            return None
+        T = np.zeros((th, tw), dtype=np.float32)
+        # Bilinear sub-pixel splatting so T(theta) is smooth down to <0.02 deg with zero pixel stair-stepping
+        for rx, ry, wt in rpts:
+            w_cl = min(2.0, max(0.6, wt))
+            fx = (rx - rx0) * map_ppm + pad_px
+            fy = (ry - ry0) * map_ppm + pad_px
+            ix, iy = int(math.floor(fx)), int(math.floor(fy))
+            ax, ay = fx - ix, fy - iy
+            if 0 <= ix < tw - 1 and 0 <= iy < th - 1:
+                T[iy, ix] += w_cl * (1.0 - ax) * (1.0 - ay)
+                T[iy, ix + 1] += w_cl * ax * (1.0 - ay)
+                T[iy + 1, ix] += w_cl * (1.0 - ax) * ay
+                T[iy + 1, ix + 1] += w_cl * ax * ay
+        sig_t = max(0.85, sig_t_mm * map_ppm)
+        T = cv2.GaussianBlur(T, (0, 0), sig_t)
+        tnorm = float(np.sqrt(np.sum(T * T))) + 1e-6
+        off_x = off_y = 0
+        if center_hint is not None and not want_res:
+            hx, hy = center_hint
+            est_lx = int(round((hx + rx0 - roi_x0_mm) * map_ppm - pad_px))
+            est_ly = int(round((hy + ry0 - roi_y0_mm) * map_ppm - pad_px))
+            mpx = max(6, int(round(hint_margin_mm * map_ppm)))
+            sx0 = max(0, est_lx - mpx)
+            sy0 = max(0, est_ly - mpx)
+            sx1 = min(mw_m, est_lx + tw + mpx)
+            sy1 = min(mh_m, est_ly + th + mpx)
+            if (sx1 - sx0) > tw + 2 and (sy1 - sy0) > th + 2:
+                E_use = E_map[sy0:sy1, sx0:sx1]
+                off_x, off_y = sx0, sy0
+            else:
+                E_use = E_map
+        else:
+            E_use = E_map
+        res = cv2.matchTemplate(E_use, T, cv2.TM_CCORR) / tnorm
+        _, max_v, _, max_loc = cv2.minMaxLoc(res)
+        lx, ly = int(max_loc[0]), int(max_loc[1])
+        dlx = dly = 0.0
+        rh, rw = res.shape[:2]
+        if 0 < lx < rw - 1:
+            a, b, c_ = float(res[ly, lx - 1]), float(res[ly, lx]), float(res[ly, lx + 1])
+            den = (a - 2.0 * b + c_)
+            if abs(den) > 1e-6:
+                dlx = max(-0.5, min(0.5, 0.5 * (a - c_) / den))
+        if 0 < ly < rh - 1:
+            a, b, c_ = float(res[ly - 1, lx]), float(res[ly, lx]), float(res[ly + 1, lx])
+            den = (a - 2.0 * b + c_)
+            if abs(den) > 1e-6:
+                dly = max(-0.5, min(0.5, 0.5 * (a - c_) / den))
+        med = float(np.median(res))
+        r_std = max(1e-4, float(np.std(res)))
+        z_sc = (float(max_v) - med) / r_std
+        glx = off_x + lx + dlx
+        gly = off_y + ly + dly
+        px = roi_x0_mm + (glx + pad_px) / map_ppm - rx0
+        py = roi_y0_mm + (gly + pad_px) / map_ppm - ry0
+        out = {
+            "theta": float(theta_deg), "cs": cs, "sn": sn,
+            "px": px, "py": py, "score": float(max_v), "z": float(z_sc),
+            "lx": glx, "ly": gly, "tw": tw, "th": th, "pad_px": pad_px,
+            "med": med, "r_std": r_std,
+        }
+        if want_hits:
+            rad_px = max(2, int(round(0.95 * ppm)))
+            hits = 0
+            in_cnt = 0
+            for rx, ry, _ in rpts:
+                ux = int(round((px + rx - xmin) * ppm)) - roi_x0
+                uy = int(round((py + ry - ymin) * ppm)) - roi_y0
+                if 0 <= ux < sw and 0 <= uy < sh and sub_v[uy, ux]:
+                    in_cnt += 1
+                    patch = raw_e[max(0, uy - rad_px):min(sh, uy + rad_px + 1), max(0, ux - rad_px):min(sw, ux + rad_px + 1)]
+                    if float(patch.max()) >= hit_thr:
+                        hits += 1
+            out["hits"] = hits
+            out["total"] = len(rel_pts)
+            out["in_cnt"] = in_cnt
+            out["hit_frac"] = hits / max(1, len(rel_pts))
+        if want_res:
+            out["res"] = res
+        return out
+
+    def _score_continuous(rel_arr, px, py, theta_deg):
+        rad = math.radians(theta_deg)
+        cs, sn = math.cos(rad), math.sin(rad)
+        ux = (px + cs * rel_arr[:, 0] - sn * rel_arr[:, 1] - roi_x0_mm) * ppm
+        uy = (py + sn * rel_arr[:, 0] + cs * rel_arr[:, 1] - roi_y0_mm) * ppm
+        ix = np.floor(ux).astype(np.int32)
+        iy = np.floor(uy).astype(np.int32)
+        ok = (ix >= 0) & (ix < sw - 1) & (iy >= 0) & (iy < sh - 1)
+        if not np.any(ok):
+            return -1e9
+        ix, iy = ix[ok], iy[ok]
+        ax = (ux[ok] - ix).astype(np.float32)
+        ay = (uy[ok] - iy).astype(np.float32)
+        v = (smooth_e[iy, ix] * (1.0 - ax) * (1.0 - ay) +
+             smooth_e[iy, ix + 1] * ax * (1.0 - ay) +
+             smooth_e[iy + 1, ix] * (1.0 - ax) * ay +
+             smooth_e[iy + 1, ix + 1] * ax * ay)
+        # Smooth strictly-concave glare-robust saturation on smooth_e (peaks remain sharp, glare rings saturate smoothly)
+        return float(np.sum(rel_arr[ok, 2] * np.tanh(v * 0.85)))
+
+    def _refine_theta(rel_pts, coarse_ev):
+        coarse_th = coarse_ev["theta"]
+        hint = (coarse_ev["px"], coarse_ev["py"])
+        # Fine sweep +-2.0 deg (step 0.40 deg) inside a tight local window around coarse peak
+        lo1, hi1 = max(-max_tilt, coarse_th - 2.0), min(max_tilt, coarse_th + 2.0)
+        n1 = max(3, int(round((hi1 - lo1) / 0.40)) + 1)
+        best1 = None
+        for th in np.linspace(lo1, hi1, n1):
+            ev = _eval_angle(E, ppm, rel_pts, float(th), 0.48, center_hint=hint, hint_margin_mm=7.5)
+            if ev is not None and (best1 is None or ev["score"] > best1["score"]):
+                best1 = ev
+        if best1 is None:
+            return None
+        # Continuous glare-robust coordinate-search polish in (px, py, theta) directly on E (<2 ms, <0.02 deg)
+        rel_arr = np.array(rel_pts, dtype=np.float64)
+        px_f, py_f, th_f = float(best1["px"]), float(best1["py"]), float(best1["theta"])
+        best_s = _score_continuous(rel_arr, px_f, py_f, th_f)
+        for step_xy, step_th in ((0.25, 0.25), (0.10, 0.10), (0.04, 0.04), (0.015, 0.015)):
+            for _ in range(4):
+                improved = False
+                for dth in (-step_th, step_th):
+                    nt = max(-max_tilt, min(max_tilt, th_f + dth))
+                    s = _score_continuous(rel_arr, px_f, py_f, nt)
+                    if s > best_s + 1e-6:
+                        best_s, th_f, improved = s, nt, True
+                for dx, dy in ((-step_xy, 0.0), (step_xy, 0.0), (0.0, -step_xy), (0.0, step_xy)):
+                    s = _score_continuous(rel_arr, px_f + dx, py_f + dy, th_f)
+                    if s > best_s + 1e-6:
+                        best_s, px_f, py_f, improved = s, px_f + dx, py_f + dy, True
+                if not improved:
+                    break
+        ev_out = _eval_angle(E, ppm, rel_pts, th_f, 0.45, want_hits=True, want_res=True)
+        if ev_out is not None and math.hypot(px_f - ev_out["px"], py_f - ev_out["py"]) <= 1.2:
+            dpx, dpy = px_f - ev_out["px"], py_f - ev_out["py"]
+            ev_out["px"] = px_f
+            ev_out["py"] = py_f
+            ev_out["lx"] += dpx * ppm
+            ev_out["ly"] += dpy * ppm
+        return ev_out
+
+    # --- Mode A: Locked per-board continuous tilt alignment (nom_pts already in nominalMachine mm) ---
+    if locked_mode:
+        mu_nx = sum(p[0] for p in pts) / len(pts)
+        mu_ny = sum(p[1] for p in pts) / len(pts)
+        rel = [(p[0] - mu_nx, p[1] - mu_ny, p[2]) for p in pts]
+        step_c = 1.5
+        c_angles = list(np.arange(-max_tilt, max_tilt + 0.01, step_c))
+        if 0.0 not in c_angles:
+            c_angles.append(0.0)
+        if tilt_prior is not None:
+            c_angles.append(tilt_prior)
+        best_c = None
+        for th in c_angles:
+            ev = _eval_angle(E_c, ppm_c, rel, float(th), 0.85)
+            if ev is not None and (best_c is None or ev["z"] > best_c["z"]):
+                best_c = ev
+        if best_c is None:
+            return {
+                "ok": True, "matched": False, "reason": "csv_larger_than_scan",
+                "csv_size_mm": [round(csv_w, 1), round(csv_h, 1)],
+                "scan_size_mm": [round(fid_w or roi_w_mm, 1), round(fid_h or roi_h_mm, 1)],
+                "error": f"ابعاد برد ({csv_w:.1f}×{csv_h:.1f} mm) از محدودهٔ اسکن‌شده ({roi_w_mm:.1f}×{roi_h_mm:.1f} mm) بزرگ‌تر است.",
+            }
+        best = _refine_theta(rel, best_c)
+        if best is None:
+            return {"ok": True, "matched": False, "reason": "weak_correlation"}
+        # If nom_pts carry package+rotation+board-axis vectors, polish dead-centre between opposing copper pads!
+        pad_axis_used = None
+        def _build_locked_fp(ax_sh):
+            spec = []
+            for p_raw in raw_in:
+                pkg = p_raw.get("pkg") or ""
+                bx_v = p_raw.get("bx")
+                by_v = p_raw.get("by")
+                cx = float(p_raw["x"]) - mu_nx
+                cy = float(p_raw["y"]) - mu_ny
+                if pkg and isinstance(bx_v, (list, tuple)) and len(bx_v) == 2 and isinstance(by_v, (list, tuple)) and len(by_v) == 2:
+                    kind, offs = _pkg_pad_footprint(pkg, float(p_raw.get("rot", 0.0)), ax_sh)
+                    pads = [(cx + ox * float(bx_v[0]) + oy * float(by_v[0]), cy + ox * float(bx_v[1]) + oy * float(by_v[1])) for ox, oy in offs]
+                    spec.append((kind, cx, cy, pads))
+                else:
+                    spec.append(("center", cx, cy, [(cx, cy)]))
+            return _pack_fp_arrays(spec)
+
+        fp_res = _polish_footprints(_build_locked_fp, best["px"], best["py"], best["theta"], axis_candidates=(0.0, 90.0))
+        fp_pair_frac_a = 0.0
+        if fp_res is not None and fp_res["pair_total"] >= 3 and fp_res["pair_hits"] >= max(2, int(0.35 * fp_res["pair_total"])):
+            best["px"] = fp_res["px"]
+            best["py"] = fp_res["py"]
+            best["theta"] = fp_res["theta"]
+            best["cs"] = fp_res["cs"]
+            best["sn"] = fp_res["sn"]
+            pad_axis_used = fp_res["axis_shift"]
+            fp_pair_frac_a = fp_res["pair_hits"] / max(1, fp_res["pair_total"])
+            # Re-evaluate hits counting symmetric pair hits
+            non_pair_hits = max(0, best["hits"] - fp_res["pair_total"])
+            best["hits"] = min(best["total"], max(best["hits"], fp_res["pair_hits"] + non_pair_hits))
+            best["hit_frac"] = best["hits"] / max(1, best["total"])
+        # Also check 180-deg reversed board on the rail so we catch backwards boards loudly
+        rev_best = None
+        for dth in (-4.0, -2.0, 0.0, 2.0, 4.0):
+            evr = _eval_angle(E_c, ppm_c, rel, 180.0 + dth, 0.85)
+            if evr is not None and (rev_best is None or evr["z"] > rev_best["z"]):
+                rev_best = evr
+        z_rev = rev_best["z"] if rev_best is not None else 0.0
+        margin = best["z"] / max(1e-4, z_rev) if z_rev > 0 else 2.0
+        flipped_180 = (z_rev >= 6.5 and z_rev > best["z"] * 1.18)
+        z_ok_a = (best["z"] >= 6.5) or (fp_pair_frac_a >= 0.70 and best["z"] >= 5.5 and margin >= 1.25)
+        matched = (not flipped_180) and (best["hit_frac"] >= 0.45) and z_ok_a and (margin >= 1.15 or best["z"] >= 11.0)
+        conf = "high" if (matched and ((best["z"] >= 8.0 and best["hit_frac"] >= 0.65 and margin >= 1.20) or (fp_pair_frac_a >= 0.75 and best["z"] >= 6.0 and margin >= 1.25))) else ("medium" if matched else "low")
+        why = "flipped_180" if flipped_180 else (None if matched else ("low_pad_overlap" if best["hit_frac"] < 0.45 else ("weak_correlation" if not z_ok_a else "ambiguous_orientation")))
+        shift = math.hypot(best["px"] - mu_nx, best["py"] - mu_ny)
+        return {
+            "ok": True,
+            "matched": bool(matched),
+            "confidence": conf,
+            "reason": why,
+            "tilt_deg": round(best["theta"], 3),
+            "shift_mm": round(shift, 3),
+            "rigid": {
+                "nx": round(mu_nx, 4), "ny": round(mu_ny, 4),
+                "px": round(best["px"], 4), "py": round(best["py"], 4),
+                "cos": round(best["cs"], 8), "sin": round(best["sn"], 8),
+                "theta_deg": round(best["theta"], 4),
+                "shift": round(shift, 4),
+            },
+            "z_score": round(best["z"], 2),
+            "pad_hit_frac": round(best["hit_frac"], 3),
+            "hits": int(best["hits"]),
+            "total": int(best["total"]),
+            "margin_ratio": round(margin, 2),
+            "csv_size_mm": [round(csv_w, 1), round(csv_h, 1)],
+            "scan_size_mm": [round(fid_w or roi_w_mm, 1), round(fid_h or roi_h_mm, 1)],
+        }
+
+    # --- Mode B: Full 8-orientation x continuous-tilt CSV auto-match + panel pitch discovery ---
+    # When a clean 4-fiducial rectangle (rect4) already measured the board's physical tilt angle,
+    # constrain the coarse search around tilt_prior +- 3.5 deg (faster AND prevents false +-9 deg cross-panel jumps!).
+    has_rect4_prior = isinstance(sol, dict) and sol.get("kind") == "rect4" and tilt_prior is not None
+    if has_rect4_prior:
+        lo_t = max(-max_tilt, float(tilt_prior) - 3.5)
+        hi_t = min(max_tilt, float(tilt_prior) + 3.5)
+        c_angles = list(np.arange(lo_t, hi_t + 0.01, 1.0))
+        c_angles.append(float(tilt_prior))
+    else:
+        c_angles = list(np.arange(-max_tilt, max_tilt + 0.01, 2.0))
+        if 0.0 not in c_angles:
+            c_angles.append(0.0)
+        if tilt_prior is not None:
+            c_angles.append(tilt_prior)
+
+    coarse_by_orient = []
+    for rot in (0, 90, 180, 270):
+        for sx, sy in ((1, 1), (1, -1)):
+            qpts = [(_rot_flip(x, y, rot, sx, sy), s) for x, y, s in pts]
+            mu_qx = sum(q[0][0] for q in qpts) / len(qpts)
+            mu_qy = sum(q[0][1] for q in qpts) / len(qpts)
+            rel = [(q[0][0] - mu_qx, q[0][1] - mu_qy, q[1]) for q in qpts]
+            best_c = None
+            for th in c_angles:
+                ev = _eval_angle(E_c, ppm_c, rel, float(th), 0.80)
+                if ev is not None and (best_c is None or ev["z"] > best_c["z"]):
+                    best_c = ev
+            if best_c is not None:
+                coarse_by_orient.append({
+                    "rot": rot, "sx": sx, "sy": sy,
+                    "mu_qx": mu_qx, "mu_qy": mu_qy, "rel": rel,
+                    "coarse": best_c,
+                })
+
+    if not coarse_by_orient:
+        return {
+            "ok": True, "matched": False, "reason": "csv_larger_than_scan",
+            "csv_size_mm": [round(csv_w, 1), round(csv_h, 1)],
+            "scan_size_mm": [round(fid_w or roi_w_mm, 1), round(fid_h or roi_h_mm, 1)],
+            "error": f"ابعاد فایل CSV ({csv_w:.1f}×{csv_h:.1f} mm) از محدودهٔ اسکن‌شده ({roi_w_mm:.1f}×{roi_h_mm:.1f} mm) بزرگ‌تر است.",
+        }
+
+    coarse_by_orient.sort(key=lambda o: o["coarse"]["z"], reverse=True)
+    orient_results = []
+    for cand_o in coarse_by_orient[:3]:
+        ev_fin = _refine_theta(cand_o["rel"], cand_o["coarse"])
+        if ev_fin is None:
+            continue
+        ev_fin.update({"rot": cand_o["rot"], "sx": cand_o["sx"], "sy": cand_o["sy"], "mu_qx": cand_o["mu_qx"], "mu_qy": cand_o["mu_qy"]})
+        orient_results.append(ev_fin)
+    if not orient_results:
+        return {"ok": True, "matched": False, "reason": "csv_larger_than_scan"}
+
+    orient_results.sort(key=lambda r: (r["z"] * (0.5 + 0.5 * r["hit_frac"])), reverse=True)
+    best = orient_results[0]
+    sec = orient_results[1] if len(orient_results) > 1 else None
+    margin = best["z"] / max(1e-4, sec["z"]) if sec else 2.0
+
+    # Secondary peak panel detection (e.g. 1x2 / 2x1 2-up panel), un-rotating (dmx, dmy) by -theta into orthogonal CAD pitch!
+    panel = {"cols": 1, "rows": 1, "pitch_x": 0.0, "pitch_y": 0.0, "detected_copies": 1}
+    if best["z"] >= 4.5 and "res" in best:
+        rmap = best["res"].copy()
+        rh, rw = rmap.shape[:2]
+        sup_x = max(8, int(round(0.60 * (best["tw"] - 2 * best["pad_px"]))))
+        sup_y = max(8, int(round(0.60 * (best["th"] - 2 * best["pad_px"]))))
+        ilx, ily = int(round(best["lx"])), int(round(best["ly"]))
+        rmap[max(0, ily - sup_y):min(rh, ily + sup_y + 1), max(0, ilx - sup_x):min(rw, ilx + sup_x + 1)] = -1e9
+        _, v2, _, loc2 = cv2.minMaxLoc(rmap)
+        z2 = (float(v2) - best["med"]) / best["r_std"]
+        if v2 >= 0.55 * best["score"] and z2 >= 4.0:
+            l2x, l2y = int(loc2[0]), int(loc2[1])
+            d2x = d2y = 0.0
+            if 0 < l2x < rw - 1 and rmap[l2y, l2x - 1] > -1e8 and rmap[l2y, l2x + 1] > -1e8:
+                a, b, c_ = float(rmap[l2y, l2x - 1]), float(rmap[l2y, l2x]), float(rmap[l2y, l2x + 1])
+                den = (a - 2.0 * b + c_)
+                if abs(den) > 1e-6:
+                    d2x = max(-0.5, min(0.5, 0.5 * (a - c_) / den))
+            if 0 < l2y < rh - 1 and rmap[l2y - 1, l2x] > -1e8 and rmap[l2y + 1, l2x] > -1e8:
+                a, b, c_ = float(rmap[l2y - 1, l2x]), float(rmap[l2y, l2x]), float(rmap[l2y + 1, l2x])
+                den = (a - 2.0 * b + c_)
+                if abs(den) > 1e-6:
+                    d2y = max(-0.5, min(0.5, 0.5 * (a - c_) / den))
+            dmx = (l2x + d2x - best["lx"]) / ppm
+            dmy = (l2y + d2y - best["ly"]) / ppm
+            if (dmx + 0.25 * dmy) < 0:
+                best["px"] += dmx
+                best["py"] += dmy
+                dmx, dmy = -dmx, -dmy
+            # Un-rotate panel shift by R(-theta) before mapping to orthogonal CAD pitch
+            ux = best["cs"] * dmx + best["sn"] * dmy
+            uy = -best["sn"] * dmx + best["cs"] * dmy
+            px_cad, py_cad = _inv_rot_flip(ux, uy, best["rot"], best["sx"], best["sy"])
+            if abs(py_cad) >= abs(px_cad):
+                panel = {"cols": 1, "rows": 2, "pitch_x": round(px_cad, 2), "pitch_y": round(py_cad, 2), "detected_copies": 2}
+            else:
+                panel = {"cols": 2, "rows": 1, "pitch_x": round(px_cad, 2), "pitch_y": round(py_cad, 2), "detected_copies": 2}
+
+    # Joint 2-pad / multi-pad footprint polish across ALL detected copies (escapes 1-pad +-1.3 mm bias and locks tilt to ~0.04 deg!).
+    pad_axis_used = None
+    copies_cad = [(0.0, 0.0)]
+    if panel["detected_copies"] >= 2 and (abs(panel["pitch_x"]) > 1.0 or abs(panel["pitch_y"]) > 1.0):
+        # On a physical panelized PCB, copies are orthogonal along the panel axis; zero any tiny residual
+        # cross-axis component absorbed from a rough Stage-1 tilt so joint 2-copy polish recovers the true tilt!
+        cpx_0, cpy_0 = float(panel["pitch_x"]), float(panel["pitch_y"])
+        if abs(cpy_0) >= 15.0 and abs(cpx_0) <= 2.5:
+            cpx_0 = 0.0
+        elif abs(cpx_0) >= 15.0 and abs(cpy_0) <= 2.5:
+            cpy_0 = 0.0
+        copies_cad.append((cpx_0, cpy_0))
+
+    def _build_full_fp(ax_sh):
+        spec = []
+        rot_b, sx_b, sy_b = best["rot"], best["sx"], best["sy"]
+        mu_qx_b, mu_qy_b = best["mu_qx"], best["mu_qy"]
+        for cpx, cpy in copies_cad:
+            for p_raw in raw_in:
+                bx, by = float(p_raw["x"]) + cpx, float(p_raw["y"]) + cpy
+                pkg = p_raw.get("pkg") or ""
+                r_deg = float(p_raw.get("rot", 0.0))
+                qx0, qy0 = _rot_flip(bx, by, rot_b, sx_b, sy_b)
+                cx, cy = qx0 - mu_qx_b, qy0 - mu_qy_b
+                kind, offs = _pkg_pad_footprint(pkg, r_deg, ax_sh)
+                if kind in ("pair", "multi"):
+                    pads = []
+                    for ox_b, oy_b in offs:
+                        pqx, pqy = _rot_flip(bx + ox_b, by + oy_b, rot_b, sx_b, sy_b)
+                        pads.append((pqx - mu_qx_b, pqy - mu_qy_b))
+                    spec.append((kind, cx, cy, pads))
+                else:
+                    spec.append(("center", cx, cy, [(cx, cy)]))
+        return _pack_fp_arrays(spec)
+
+    fp_res = _polish_footprints(_build_full_fp, best["px"], best["py"], best["theta"], axis_candidates=(0.0, 90.0))
+    fp_pair_frac = 0.0
+    if fp_res is not None and fp_res["pair_total"] >= 3 and fp_res["pair_hits"] >= max(2, int(0.35 * fp_res["pair_total"])):
+        best["px"] = fp_res["px"]
+        best["py"] = fp_res["py"]
+        best["theta"] = fp_res["theta"]
+        best["cs"] = fp_res["cs"]
+        best["sn"] = fp_res["sn"]
+        pad_axis_used = fp_res["axis_shift"]
+        fp_pair_frac = fp_res["pair_hits"] / max(1, fp_res["pair_total"])
+        # Recompute orthogonal CAD pitch using the polished tilt angle if 2 copies were detected
+        if panel["detected_copies"] >= 2 and "dmx" in locals() and "dmy" in locals():
+            ux2 = best["cs"] * dmx + best["sn"] * dmy
+            uy2 = -best["sn"] * dmx + best["cs"] * dmy
+            px2, py2 = _inv_rot_flip(ux2, uy2, best["rot"], best["sx"], best["sy"])
+            panel["pitch_x"] = round(px2, 2)
+            panel["pitch_y"] = round(py2, 2)
+        pair_per_copy = max(1, fp_res["pair_total"] // len(copies_cad))
+        pair_hits_avg = int(round(fp_res["pair_hits"] / len(copies_cad)))
+        non_pair = max(0, best["total"] - pair_per_copy)
+        best["hits"] = min(best["total"], max(best["hits"], pair_hits_avg + min(non_pair, best["hits"])))
+        best["hit_frac"] = best["hits"] / max(1, best["total"])
+
+    ox = best["px"] - best["mu_qx"]
+    oy = best["py"] - best["mu_qy"]
+    size_bad = False
+    if fid_w is not None and fid_h is not None:
+        if min(csv_w, csv_h) > max(fid_w, fid_h) + 25.0 or max(csv_w, csv_h) > max(fid_w, fid_h) + 32.0:
+            size_bad = True
+    orient_ok = (margin >= 1.18) or (best["z"] >= 11.0)
+    # 2-pad bare PCBs have dark soldermask at component centres (lowering Stage-1 single-dot z slightly);
+    # when symmetric 2-pad footprint verification independently confirms >=70% dual-pad hits with clean margin, allow z >= 5.5.
+    z_ok = (best["z"] >= 6.5) or (fp_pair_frac >= 0.70 and best["z"] >= 5.5 and margin >= 1.25)
+    matched = (not size_bad) and (best["hit_frac"] >= 0.45) and z_ok and orient_ok
+    conf = "high" if (matched and ((best["z"] >= 8.5 and best["hit_frac"] >= 0.65 and margin >= 1.22) or (fp_pair_frac >= 0.75 and best["z"] >= 6.0 and margin >= 1.30))) else ("medium" if (matched and margin >= 1.18) else "low")
+    why = None
+    if size_bad:
+        why = "size_mismatch"
+    elif best["hit_frac"] < 0.45:
+        why = "low_pad_overlap"
+    elif not z_ok:
+        why = "weak_correlation"
+    elif not orient_ok:
+        why = "ambiguous_orientation"
+
+    return {
+        "ok": True,
+        "matched": bool(matched),
+        "confidence": conf,
+        "reason": why,
+        "board_origin": {"x": round(ox, 3), "y": round(oy, 3)},
+        "board_rot": int(best["rot"]),
+        "flip_x": bool(best["sx"] == -1),
+        "flip_y": bool(best["sy"] == -1),
+        "tilt_deg": round(best["theta"], 3),
+        "rigid": {
+            "nx": round(best["px"], 4), "ny": round(best["py"], 4),
+            "px": round(best["px"], 4), "py": round(best["py"], 4),
+            "cos": round(best["cs"], 8), "sin": round(best["sn"], 8),
+            "theta_deg": round(best["theta"], 4),
+            "shift": 0.0,
+        },
+        "panel": panel,
+        "z_score": round(best["z"], 2),
+        "pad_hit_frac": round(best["hit_frac"], 3),
+        "hits": int(best["hits"]),
+        "total": int(best["total"]),
+        "margin_ratio": round(margin, 2),
+        "csv_size_mm": [round(csv_w, 1), round(csv_h, 1)],
+        "scan_size_mm": [round(fid_w or roi_w_mm, 1), round(fid_h or roi_h_mm, 1)],
+    }
+
+
+def _v2_board_scan_match_csv(qs, data):
+    raw_nom = data.get("nom_pts")
+    raw_parts = data.get("parts")
+    use_nom = isinstance(raw_nom, list) and len(raw_nom) > 0
+    src_list = raw_nom if use_nom else raw_parts
+    if not isinstance(src_list, list) or not src_list or len(src_list) > 3000:
+        raise _V2Refusal(400, "bad_request", param="nom_pts" if use_nom else "parts", value=None)
+    clean = []
+    for item in src_list:
+        if not isinstance(item, dict):
+            raise _V2Refusal(400, "bad_request", param="nom_pts" if use_nom else "parts", value=None)
+        x, y = item.get("x"), item.get("y")
+        if not (isinstance(x, (int, float)) and isinstance(y, (int, float)) and math.isfinite(x) and math.isfinite(y)):
+            continue
+        entry = {"x": float(x), "y": float(y), "s": float(item.get("s", 1.0)) if isinstance(item.get("s", 1.0), (int, float)) else 1.0}
+        if isinstance(item.get("pkg"), str) and item["pkg"].strip():
+            entry["pkg"] = item["pkg"].strip()
+        if isinstance(item.get("rot"), (int, float)) and math.isfinite(item["rot"]):
+            entry["rot"] = float(item["rot"])
+        if isinstance(item.get("bx"), list) and len(item["bx"]) == 2 and all(isinstance(v, (int, float)) and math.isfinite(v) for v in item["bx"]):
+            entry["bx"] = [float(item["bx"][0]), float(item["bx"][1])]
+        if isinstance(item.get("by"), list) and len(item["by"]) == 2 and all(isinstance(v, (int, float)) and math.isfinite(v) for v in item["by"]):
+            entry["by"] = [float(item["by"][0]), float(item["by"][1])]
+        clean.append(entry)
+    max_tilt = data.get("max_tilt_deg", 15.0)
+    if not isinstance(max_tilt, (int, float)) or not math.isfinite(max_tilt):
+        max_tilt = 15.0
+    with lock:
+        canvas = board_scan["canvas"].copy() if board_scan["canvas"] is not None else None
+        xmin, ymin, ppm = float(board_scan["x_min"]), float(board_scan["y_min"]), float(board_scan["ppm"])
+        sol = dict(board_scan["result"]) if isinstance(board_scan.get("result"), dict) else None
+    if use_nom:
+        res = _match_csv_to_mosaic(canvas, xmin, ymin, ppm, parts=None, sol=sol, nom_pts=clean, max_tilt_deg=float(max_tilt))
+    else:
+        res = _match_csv_to_mosaic(canvas, xmin, ymin, ppm, parts=clean, sol=sol, nom_pts=None, max_tilt_deg=float(max_tilt))
+    return 200, res
+
+
 _V2_GET = {
     "/api/v2/health": _v2_health,
     "/api/v2/dots": _v2_dots,
@@ -3643,6 +5093,7 @@ _V2_POST = {
     "/api/v2/aoi/capture-fov": _v2_aoi_capture_fov,
     "/api/v2/aoi/inspect": _v2_aoi_inspect,
     "/api/v2/aoi/board": _v2_aoi_board,
+    "/api/v2/board-scan/match-csv": _v2_board_scan_match_csv,
 }
 # /api/v2/session/<id>/<action> -> handler(id, qs, body_dict); GET /api/v2/cal/record/<id> and
 # GET /api/v2/session/<id> -> handler(id, qs)
@@ -3856,6 +5307,38 @@ class StreamHandler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps(res).encode('utf-8'))
             return
 
+        if path == "/api/vision/find-tip-wide":
+            with lock:
+                prev_gray = camera_state["bottom"].get("gray")
+                if prev_gray is not None:
+                    prev_gray = prev_gray.copy()
+                online = bool(camera_state["bottom"]["online"])
+            raw = None
+            if online:
+                try:
+                    got = frame_slots["bottom"].fresh(n=1, skip=0, timeout=0.35)
+                    if got and got[0][1] is not None:
+                        raw = got[0][1]
+                except Exception:
+                    raw = None
+            if raw is not None:
+                use_img = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY) if raw.ndim == 3 else raw
+                res = detect_tip_wide(use_img)
+                res["full_res"] = True
+            elif prev_gray is not None:
+                up = cv2.resize(prev_gray, (prev_gray.shape[1] * 2, prev_gray.shape[0] * 2), interpolation=cv2.INTER_LINEAR)
+                res = detect_tip_wide(up)
+                res["full_res"] = False
+            else:
+                res = {"detected": False, "reason": "camera_offline"}
+            res["ok"] = True
+            res["online"] = online
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(res).encode('utf-8'))
+            return
+
         # Bottom camera: live single-frame part angle, centre offset & correction (full-res raw frame when available).
         if path == "/api/vision/bottom-part":
             pkg = qs.get("pkg", ["auto"])[0]
@@ -3971,6 +5454,94 @@ class StreamHandler(BaseHTTPRequestHandler):
                     top_mark.clear()
                     top_mark.update(res)
                     top_mark["t"] = time.time()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(res).encode('utf-8'))
+            return
+
+        # Top camera: detect exact centre of an SMT feeder pick pocket (rejects tape sprocket holes).
+        if path == "/api/vision/feeder-pocket":
+            mode = (qs.get("mode", ["auto"])[0] or "auto").lower()
+            try:
+                ppm = float(qs.get("ppm", [18.0])[0])
+                search_mm = float(qs.get("search_mm", [4.5])[0])
+            except Exception:
+                ppm, search_mm = 18.0, 4.5
+            with lock:
+                gray = camera_state["top"].get("gray")
+                if gray is not None:
+                    gray = gray.copy()
+                online = bool(camera_state["top"]["online"])
+            raw = None
+            if online:
+                try:
+                    got = frame_slots["top"].fresh(n=1, skip=0, timeout=0.45)
+                    if got and got[0][1] is not None:
+                        raw = got[0][1]
+                except Exception:
+                    raw = None
+            res = {"ok": True, "online": online, "detected": False, "dx_px": 0.0, "dy_px": 0.0}
+            if gray is not None or raw is not None:
+                res.update(detect_feeder_pocket(gray, raw=raw, px_per_mm=ppm, search_mm=search_mm, mode=mode))
+                with lock:
+                    top_mark.clear()
+                    top_mark.update(res)
+                    top_mark["t"] = time.time()
+            else:
+                res["reason"] = "camera_offline"
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(res).encode('utf-8'))
+            return
+
+        # Top camera: 6MP close-up SMD pad-pair centre detector for exact per-part / multi-part board locking.
+        if path == "/api/vision/part-center":
+            pkg = (qs.get("pkg", ["C_0402"])[0] or "C_0402").strip()
+            try:
+                rot_d = float(qs.get("rot", [0.0])[0])
+                bx_x = float(qs.get("bx_x", [0.0])[0])
+                bx_y = float(qs.get("bx_y", [-1.0])[0])
+                by_x = float(qs.get("by_x", [-1.0])[0])
+                by_y = float(qs.get("by_y", [0.0])[0])
+                xx = float(qs.get("xx", [-17.5])[0])
+                xy = float(qs.get("xy", [0.0])[0])
+                yx = float(qs.get("yx", [0.0])[0])
+                yy = float(qs.get("yy", [-17.9])[0])
+                search_mm = float(qs.get("search_mm", [3.5])[0])
+                axis_auto = (qs.get("axis_auto", ["1"])[0] != "0")
+            except Exception:
+                rot_d, bx_x, bx_y, by_x, by_y = 0.0, 0.0, -1.0, -1.0, 0.0
+                xx, xy, yx, yy, search_mm, axis_auto = -17.5, 0.0, 0.0, -17.9, 3.5, True
+            with lock:
+                gray = camera_state["top"].get("gray")
+                if gray is not None:
+                    gray = gray.copy()
+                online = bool(camera_state["top"]["online"])
+            raw = None
+            if online:
+                try:
+                    got = frame_slots["top"].fresh(n=1, skip=0, timeout=0.45)
+                    if got and got[0][1] is not None:
+                        raw = got[0][1]
+                except Exception:
+                    raw = None
+            res = {"ok": True, "online": online, "detected": False, "dx_px": 0.0, "dy_px": 0.0}
+            if gray is not None or raw is not None:
+                res.update(detect_part_pads_6mp(
+                    gray, raw=raw, pkg=pkg, rot_deg=rot_d,
+                    bx=(bx_x, bx_y), by=(by_x, by_y),
+                    cam_xx=xx, cam_xy=xy, cam_yx=yx, cam_yy=yy,
+                    search_mm=search_mm, axis_auto=axis_auto,
+                ))
+                if res.get("detected"):
+                    with lock:
+                        top_mark.clear()
+                        top_mark.update(res)
+                        top_mark["t"] = time.time()
+            else:
+                res["reason"] = "camera_offline"
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.end_headers()
@@ -4278,8 +5849,18 @@ class StreamHandler(BaseHTTPRequestHandler):
 
         if path in ("/snapshot/top", "/snapshot/bottom"):
             cam_key = "top" if "top" in path else "bottom"
+            try:
+                z_req = max(1.0, min(8.0, float(qs.get("zoom", ["1"])[0])))
+            except Exception:
+                z_req = 1.0
             with lock:
                 frame = camera_state[cam_key]["frame"]
+                full_top = camera_state["top"].get("full") if (cam_key == "top" and z_req > 1.01) else None
+                mk_snap = dict(top_mark) if (cam_key == "top" and z_req > 1.01) else None
+            if full_top is not None:
+                cimg = _render_top_view(full_top, z_req, mk_snap)
+                _, jpeg_z = cv2.imencode('.jpg', cimg, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
+                frame = jpeg_z.tobytes()
             if frame:
                 self.send_response(200)
                 self.send_header('Content-Type', 'image/jpeg')
@@ -4291,22 +5872,37 @@ class StreamHandler(BaseHTTPRequestHandler):
                 self.end_headers()
             return
 
-        # 5. MJPEG Live Video Streams
+        # 5. MJPEG Live Video Streams (supports lossless 6MP digital zoom via /stream/top?zoom=1..8)
         if path in ("/stream/top", "/stream/bottom", "/stream/calib"):
             is_calib = (path == "/stream/calib") or (qs.get("calib", ["0"])[0] == "1")
             cam_key = "top" if "top" in path else "bottom"
+            try:
+                z_req = max(1.0, min(8.0, float(qs.get("zoom", ["1"])[0])))
+            except Exception:
+                z_req = 1.0
             self.send_response(200)
             self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=frame')
             self.end_headers()
 
             while True:
                 try:
+                    full_top = None
+                    mk_live = None
                     with lock:
                         if is_calib and camera_state["bottom"]["calib_frame"]:
                             frame = camera_state["bottom"]["calib_frame"]
+                        elif cam_key == "top" and z_req > 1.01 and camera_state["top"].get("full") is not None:
+                            full_top = camera_state["top"]["full"]
+                            mk_live = dict(top_mark)
+                            frame = camera_state["top"]["frame"]
                         else:
                             frame = camera_state[cam_key]["frame"]
                         online = camera_state[cam_key]["online"]
+
+                    if full_top is not None and online:
+                        cimg = _render_top_view(full_top, z_req, mk_live)
+                        _, jpeg_z = cv2.imencode('.jpg', cimg, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
+                        frame = jpeg_z.tobytes()
 
                     if frame is None or not online:
                         blank = np.zeros((480, 640, 3), dtype=np.uint8)
@@ -4321,7 +5917,7 @@ class StreamHandler(BaseHTTPRequestHandler):
                     self.wfile.write(frame)
                     self.wfile.write(b'\r\n')
                     time.sleep(0.04) # ~25 fps
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     break
             return
 

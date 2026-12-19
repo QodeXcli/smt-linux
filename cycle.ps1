@@ -3582,7 +3582,7 @@ function Set-RunFirstDone([string]$mode) {
     }
 }
 
-# The lower camera lamp OFF (10190k to the gantry board, Set-Lamp 'lower'), the one frame a run sends when it ends, and only a pick-mode run
+# The lower camera lamp OFF (10190q to the gantry board, Set-Lamp 'lower'), the one frame a run sends when it ends, and only a pick-mode run
 # that COMPLETED sends it (plan step 20: the lamp is switched off at the end of a run; an air run sends no gantry-board frame, and a run a
 # stop ended sends nothing after the stop). The STOP gate never refuses an OFF, so the gate is asked here: a STOP that the second door has
 # accepted and the tick has not yet carried out (or a machine a STOP has halted) means this frame would follow that STOP's own frames, so

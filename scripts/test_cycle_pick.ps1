@@ -322,7 +322,7 @@ Check ([MachineSim]::Forbidden.Count -eq 0) "(2) none of the frames the cycle ne
 $lamp = @(Get-SimEvents 'gantry' '^10190[kq]$')
 $lastGantry = @(Get-SimEvents 'gantry' '.')
 $lastHead = @(Get-SimEvents 'head' '.')
-Check ($lamp.Count -eq 1 -and $lamp[0].text -ceq '10190k' -and [int]$lamp[0].i -eq [int]$lastGantry[$lastGantry.Count - 1].i -and [int]$lamp[0].i -gt [int]$lastHead[$lastHead.Count - 1].i) "(2) the lower camera lamp is switched OFF once (10190k), after the last placement, and is the last frame sent"
+Check ($lamp.Count -eq 1 -and $lamp[0].text -ceq '10190q' -and [int]$lamp[0].i -eq [int]$lastGantry[$lastGantry.Count - 1].i -and [int]$lamp[0].i -gt [int]$lastHead[$lastHead.Count - 1].i) "(2) the lower camera lamp is switched OFF once (10190q), after the last placement, and is the last frame sent"
 Check (-not [bool]$script:machineState.lights.lower -and [string]$script:run.lamp_off -ceq 'sent') "(2) the server's belief of the lamp is off and the run says it sent that"
 $places = @(Get-SimJournal 'cycle.place')
 Check ($places.Count -eq 4 -and (@($places | Where-Object { $_.data.picked -ne $true -or [string]$_.data.outcome -cne 'test_reject' -or [string]$_.data.mode -cne 'pick_to_reject' }).Count -eq 0)) "(2) four cycle.place events, each picked with the outcome test_reject in mode pick_to_reject"
